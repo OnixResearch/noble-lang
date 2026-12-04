@@ -28,7 +28,7 @@ use crate::pcc_report::{
 use crate::refinement_store::{
     parse_u64_dec_or_hex, resolve_and_check_call, run_propagate_hash, run_register_refinement,
     run_resolve_pinned, ProofScope, PropagateHashArgs, RegisterRefinementArgs,
-    ResolveAndCheckCallArgs, ResolvePinnedArgs, DEFAULT_CALL_STACK_BYTES, DEFAULT_TARGET_CPU,
+    ResolveAndCheckCallArgs, ResolvePinnedArgs, TargetCpuCapabilities, DEFAULT_TARGET_CPU,
 };
 use crate::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 
@@ -96,6 +96,42 @@ pub fn cli_arg_vals(args: &[String], flag: &str) -> Result<Vec<String>, String> 
 
 pub fn cli_has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
+}
+
+fn parse_opt_usize_checked(args: &[String], flag: &str) -> Result<Option<usize>, PccElfError> {
+    match cli_arg_val_checked(args, flag)? {
+        Some(raw) => raw.trim().parse::<usize>().map(Some).map_err(|_| {
+            PccElfError::new(
+                "E_USAGE",
+                format!("invalid {flag} `{raw}` (expected non-negative usize)"),
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+fn parse_opt_u64_checked(args: &[String], flag: &str) -> Result<Option<u64>, PccElfError> {
+    match cli_arg_val_checked(args, flag)? {
+        Some(raw) => raw.trim().parse::<u64>().map(Some).map_err(|_| {
+            PccElfError::new(
+                "E_USAGE",
+                format!("invalid {flag} `{raw}` (expected non-negative u64)"),
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+fn parse_opt_u32_checked(args: &[String], flag: &str) -> Result<Option<u32>, PccElfError> {
+    match cli_arg_val_checked(args, flag)? {
+        Some(raw) => raw.trim().parse::<u32>().map(Some).map_err(|_| {
+            PccElfError::new(
+                "E_USAGE",
+                format!("invalid {flag} `{raw}` (expected non-negative u32)"),
+            )
+        }),
+        None => Ok(None),
+    }
 }
 
 pub fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, PccElfError> {
@@ -375,11 +411,7 @@ pub fn parse_resolve_and_check_call_args(
     let rdx_len = parse_req_u64("--rdx-len")?;
     let out_bytes = parse_req_u64("--out-bytes")?;
     let rsp = parse_req_u64("--rsp")?;
-    let stack_bytes = match cli_arg_val_checked(rest, "--stack-bytes")? {
-        Some(raw) => parse_u64_dec_or_hex(&raw, "--stack-bytes")
-            .map_err(|err| PccElfError::new(err.code, err.message))?,
-        None => DEFAULT_CALL_STACK_BYTES,
-    };
+    let stack_bytes = parse_req_u64("--stack-bytes")?;
     let required_out_bytes = match cli_arg_val_checked(rest, "--required-out-bytes")? {
         Some(raw) => Some(
             parse_u64_dec_or_hex(&raw, "--required-out-bytes")
@@ -392,6 +424,13 @@ pub fn parse_resolve_and_check_call_args(
         .unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
     let target_triple = cli_arg_val_checked(rest, "--target-triple")?
         .unwrap_or_else(|| X86_64_TRIPLE.to_string());
+    let target_caps = TargetCpuCapabilities {
+        has_avx2_popcnt: cli_has_flag(rest, "--target-has-avx2-popcnt"),
+        has_avx512bw: cli_has_flag(rest, "--target-has-avx512bw"),
+        xcr0_ymm_enabled: cli_has_flag(rest, "--target-xcr0-ymm"),
+        xcr0_zmm_enabled: cli_has_flag(rest, "--target-xcr0-zmm"),
+        xcr0_opmask_enabled: cli_has_flag(rest, "--target-xcr0-opmask"),
+    };
     let expected_stmt_blake3 = cli_arg_val_checked(rest, "--expected-stmt-blake3")?;
     let expected_store_blake3 = cli_arg_val_checked(rest, "--expected-store-blake3")?;
     Ok(ResolveAndCheckCallArgs {
@@ -401,6 +440,7 @@ pub fn parse_resolve_and_check_call_args(
         fn_name,
         target_cpu,
         target_triple,
+        target_caps,
         rdi,
         rsi,
         rdx_len,
@@ -528,6 +568,114 @@ pub fn parse_verify_leaf_pcc_args(rest: &[String]) -> Result<VerifyLeafPccArgs, 
         expected_leaf_manifest_blake3,
         independent_kernel,
         timeout_ms,
+        trust,
+    })
+}
+
+/// Strictly parse `prove-mem-btv` arguments using `cli_arg_val_checked` and strict checked
+/// singleton numeric parsing for `--max-unroll`, `--fuel`, and `--timeout-ms` (failing closed
+/// with `E_USAGE` on malformed or duplicate values, R40-P2).
+pub fn parse_prove_mem_btv_args(rest: &[String]) -> Result<ProveMemBtvArgs, PccElfError> {
+    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "prove-mem-btv requires --elf <PATH> --ssa <PATH> --fn <FN_NAME> [--bounds <0,1,2,4>] [--max-unroll <N>] [--fuel <N>] [--timeout-ms <MS>] [--proof-dir <DIR>] [--lean-bin <PATH>] [--out-elf <PATH>]",
+        )
+    })?);
+    let ssa_path = PathBuf::from(cli_arg_val_checked(rest, "--ssa")?.ok_or_else(|| {
+        PccElfError::new("E_USAGE", "prove-mem-btv requires --ssa <PATH>")
+    })?);
+    let fn_name = cli_arg_val_checked(rest, "--fn")?.ok_or_else(|| {
+        PccElfError::new("E_USAGE", "prove-mem-btv requires --fn <FN_NAME>")
+    })?;
+    let bounded_lengths = parse_bounds_cli_arg(rest)?.unwrap_or_default();
+    let max_unroll = parse_opt_usize_checked(rest, "--max-unroll")?.unwrap_or(DEFAULT_MEM_UNROLL);
+    let fuel = parse_opt_usize_checked(rest, "--fuel")?.unwrap_or(DEFAULT_MEM_FUEL);
+    let timeout_ms =
+        parse_opt_u64_checked(rest, "--timeout-ms")?.unwrap_or(DEFAULT_MEM_LEAN_TIMEOUT_MS);
+    let proof_dir = PathBuf::from(
+        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+    );
+    let lean_bin = PathBuf::from(
+        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+    );
+    let out_elf_path = cli_arg_val_checked(rest, "--out-elf")?.map(PathBuf::from);
+    let proof_mode = match cli_arg_val_checked(rest, "--proof-mode")? {
+        Some(raw) => ProofMode::parse_cli(&raw)?,
+        None => ProofMode::Bounded,
+    };
+    let cold_verify =
+        cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
+    let trust = parse_lean_trust_options(rest)?;
+    Ok(ProveMemBtvArgs {
+        elf_path,
+        ssa_path,
+        fn_name,
+        proof_dir,
+        lean_bin,
+        out_elf_path,
+        bounded_lengths,
+        max_unroll,
+        fuel,
+        timeout_ms,
+        proof_mode,
+        cold_verify,
+        trust,
+    })
+}
+
+/// Strictly parse `verify-mem-pcc` arguments using `cli_arg_val_checked` and strict checked
+/// singleton numeric parsing for `--max-unroll`, `--fuel`, and `--timeout-ms` (failing closed
+/// with `E_USAGE` on malformed or duplicate values, R40-P2).
+pub fn parse_verify_mem_pcc_args(rest: &[String]) -> Result<VerifyMemPccArgs, PccElfError> {
+    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "verify-mem-pcc requires --elf <PATH> --expected-ssa <PATH> --fn <FN_NAME> [--bounds <0,1,2,4>] [--max-unroll <N>] [--fuel <N>] [--timeout-ms <MS>] [--proof-dir <DIR>] [--lean-bin <PATH>]",
+        )
+    })?);
+    let expected_ssa_path =
+        PathBuf::from(cli_arg_val_checked(rest, "--expected-ssa")?.ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_MISSING_EXPECTED_SSA",
+                "verify-mem-pcc requires non-empty --expected-ssa <PATH>",
+            )
+        })?);
+    let fn_name = cli_arg_val_checked(rest, "--fn")?.ok_or_else(|| {
+        PccElfError::new("E_USAGE", "verify-mem-pcc requires --fn <FN_NAME>")
+    })?;
+    let bounded_lengths = parse_bounds_cli_arg(rest)?;
+    let max_unroll = parse_opt_usize_checked(rest, "--max-unroll")?;
+    let fuel = parse_opt_usize_checked(rest, "--fuel")?;
+    let timeout_ms =
+        parse_opt_u64_checked(rest, "--timeout-ms")?.unwrap_or(DEFAULT_MEM_LEAN_TIMEOUT_MS);
+    let proof_dir = PathBuf::from(
+        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+    );
+    let lean_bin = PathBuf::from(
+        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+    );
+    let proof_mode = match cli_arg_val_checked(rest, "--proof-mode")? {
+        Some(raw) => Some(ProofMode::parse_cli(&raw)?),
+        None => None,
+    };
+    let cold_verify =
+        cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
+    let independent_kernel = cli_has_flag(rest, "--independent-kernel");
+    let trust = parse_lean_trust_options(rest)?;
+    Ok(VerifyMemPccArgs {
+        elf_path,
+        expected_ssa_path,
+        fn_name,
+        proof_dir,
+        lean_bin,
+        bounded_lengths,
+        max_unroll,
+        fuel,
+        timeout_ms,
+        proof_mode,
+        cold_verify,
+        independent_kernel,
         trust,
     })
 }
@@ -668,7 +816,16 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                 cli_arg_val(rest, "--target-cpu").unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
             let target_triple =
                 cli_arg_val(rest, "--target-triple").unwrap_or_else(|| X86_64_TRIPLE.to_string());
-            let unroll = cli_arg_val(rest, "--unroll").and_then(|s| s.parse::<u32>().ok());
+            let unroll = match parse_opt_u32_checked(rest, "--unroll") {
+                Ok(v) => v,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","verified":false,"code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            };
             let assurance_tier = cli_arg_val(rest, "--assurance-tier");
             let pcc_proof_cache_key = cli_arg_val(rest, "--pcc-cache-key");
             let stmt_blake3 = cli_arg_val(rest, "--stmt-blake3");
@@ -969,102 +1126,20 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             true
         }
         "prove-mem-btv" => {
-            let elf_path = match cli_arg_val(rest, "--elf") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","proved":false,"error_code":"E_USAGE","error":"prove-mem-btv requires --elf <PATH> --ssa <PATH> --fn <FN_NAME> [--bounds <0,1,2,4>] [--max-unroll <N>] [--fuel <N>] [--timeout-ms <MS>] [--proof-dir <DIR>] [--lean-bin <PATH>] [--out-elf <PATH>]"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let ssa_path = match cli_arg_val(rest, "--ssa") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","proved":false,"error_code":"E_USAGE","error":"prove-mem-btv requires --ssa <PATH>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let fn_name = match cli_arg_val(rest, "--fn") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","proved":false,"error_code":"E_USAGE","error":"prove-mem-btv requires --fn <FN_NAME>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let bounded_lengths = match parse_bounds_cli_arg(rest) {
-                Ok(Some(v)) => v,
-                Ok(None) => Vec::new(),
+            let pargs = match parse_prove_mem_btv_args(rest) {
+                Ok(a) => a,
                 Err(err) => {
+                    let status = if err.code == "E_USAGE" {
+                        "error"
+                    } else {
+                        "rejected"
+                    };
                     println!(
                         "{}",
-                        serde_json::json!({"status":"rejected","proved":false,"error_code":err.code,"error":err.message})
+                        serde_json::json!({"status":status,"proved":false,"error_code":err.code,"error":err.message})
                     );
                     std::process::exit(2);
                 }
-            };
-            let max_unroll = cli_arg_val(rest, "--max-unroll")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(DEFAULT_MEM_UNROLL);
-            let fuel = cli_arg_val(rest, "--fuel")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(DEFAULT_MEM_FUEL);
-            let timeout_ms = cli_arg_val(rest, "--timeout-ms")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(DEFAULT_MEM_LEAN_TIMEOUT_MS);
-            let proof_dir = PathBuf::from(
-                cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
-            );
-            let lean_bin = PathBuf::from(
-                cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
-            );
-            let out_elf_path = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
-            let proof_mode = match cli_arg_val(rest, "--proof-mode") {
-                Some(raw) => match ProofMode::parse_cli(&raw) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({"status":"rejected","proved":false,"error_code":err.code,"error":err.message})
-                        );
-                        std::process::exit(2);
-                    }
-                },
-                None => ProofMode::Bounded,
-            };
-            let cold_verify =
-                cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
-            let trust = match parse_lean_trust_options(rest) {
-                Ok(t) => t,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","proved":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let pargs = ProveMemBtvArgs {
-                elf_path,
-                ssa_path,
-                fn_name,
-                proof_dir,
-                lean_bin,
-                out_elf_path,
-                bounded_lengths,
-                max_unroll,
-                fuel,
-                timeout_ms,
-                proof_mode,
-                cold_verify,
-                trust,
             };
             match run_prove_mem_btv(&pargs) {
                 Ok(receipt) => {
@@ -1093,98 +1168,22 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             true
         }
         "verify-mem-pcc" => {
-            let elf_path = match cli_arg_val(rest, "--elf") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-mem-pcc requires --elf <PATH> --expected-ssa <PATH> --fn <FN_NAME> [--bounds <0,1,2,4>] [--max-unroll <N>] [--fuel <N>] [--timeout-ms <MS>] [--proof-dir <DIR>] [--lean-bin <PATH>]"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let expected_ssa_path = match cli_arg_val(rest, "--expected-ssa") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","verified":false,"error_code":"E_PCC_MISSING_EXPECTED_SSA","error":"verify-mem-pcc requires non-empty --expected-ssa <PATH>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let fn_name = match cli_arg_val(rest, "--fn") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-mem-pcc requires --fn <FN_NAME>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let bounded_lengths = match parse_bounds_cli_arg(rest) {
-                Ok(v) => v,
+            let vargs = match parse_verify_mem_pcc_args(rest) {
+                Ok(a) => a,
                 Err(err) => {
+                    let status = if err.code == "E_USAGE" {
+                        "error"
+                    } else {
+                        "rejected"
+                    };
                     println!(
                         "{}",
-                        serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
+                        serde_json::json!({"status":status,"verified":false,"error_code":err.code,"error":err.message})
                     );
                     std::process::exit(2);
                 }
             };
-            let max_unroll = cli_arg_val(rest, "--max-unroll").and_then(|s| s.parse::<usize>().ok());
-            let fuel = cli_arg_val(rest, "--fuel").and_then(|s| s.parse::<usize>().ok());
-            let timeout_ms = cli_arg_val(rest, "--timeout-ms")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(DEFAULT_MEM_LEAN_TIMEOUT_MS);
-            let proof_dir = PathBuf::from(
-                cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
-            );
-            let lean_bin = PathBuf::from(
-                cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
-            );
-            let proof_mode = match cli_arg_val(rest, "--proof-mode") {
-                Some(raw) => match ProofMode::parse_cli(&raw) {
-                    Ok(m) => Some(m),
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
-                        );
-                        std::process::exit(2);
-                    }
-                },
-                None => None,
-            };
-            let cold_verify =
-                cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
-            let independent_kernel = cli_has_flag(rest, "--independent-kernel");
-            let trust = match parse_lean_trust_options(rest) {
-                Ok(t) => t,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let vargs = VerifyMemPccArgs {
-                elf_path,
-                expected_ssa_path,
-                fn_name: fn_name.clone(),
-                proof_dir,
-                lean_bin,
-                bounded_lengths,
-                max_unroll,
-                fuel,
-                timeout_ms,
-                proof_mode,
-                cold_verify,
-                independent_kernel,
-                trust,
-            };
+            let fn_name = vargs.fn_name.clone();
             match run_verify_mem_pcc(&vargs) {
                 Ok(receipt) => {
                     println!(
@@ -1265,9 +1264,17 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             let lean_bin = PathBuf::from(
                 cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
             );
-            let timeout_ms = cli_arg_val(rest, "--timeout-ms")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS);
+            let timeout_ms = match parse_opt_u64_checked(rest, "--timeout-ms") {
+                Ok(Some(v)) => v,
+                Ok(None) => DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","verified":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            };
             let trust = match parse_lean_trust_options(rest) {
                 Ok(t) => t,
                 Err(err) => {
@@ -1367,38 +1374,28 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                     std::process::exit(2);
                 }
             };
-            let require_verified_slots = if cli_has_flag(rest, "--require-verified-slots") {
-                match cli_arg_val(rest, "--require-verified-slots")
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    Some(v) => Some(v),
-                    None => {
+            let require_verified_slots =
+                match parse_opt_usize_checked(rest, "--require-verified-slots") {
+                    Ok(v) => v,
+                    Err(err) => {
                         println!(
                             "{}",
-                            serde_json::json!({"status":"error","passed":false,"error_code":"E_USAGE","error":"check-coverage-gate --require-verified-slots requires <usize>"})
+                            serde_json::json!({"status":"error","passed":false,"error_code":err.code,"error":err.message})
                         );
                         std::process::exit(2);
                     }
-                }
-            } else {
-                None
-            };
-            let min_verified_exec_bytes = if cli_has_flag(rest, "--min-verified-exec-bytes") {
-                match cli_arg_val(rest, "--min-verified-exec-bytes")
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    Some(v) => Some(v),
-                    None => {
+                };
+            let min_verified_exec_bytes =
+                match parse_opt_u64_checked(rest, "--min-verified-exec-bytes") {
+                    Ok(v) => v,
+                    Err(err) => {
                         println!(
                             "{}",
-                            serde_json::json!({"status":"error","passed":false,"error_code":"E_USAGE","error":"check-coverage-gate --min-verified-exec-bytes requires <u64>"})
+                            serde_json::json!({"status":"error","passed":false,"error_code":err.code,"error":err.message})
                         );
                         std::process::exit(2);
                     }
-                }
-            } else {
-                None
-            };
+                };
             let require_provenance = cli_has_flag(rest, "--require-provenance");
             let gate_opts = CoverageGateOptions {
                 require_verified_slots,
@@ -1745,10 +1742,14 @@ mod tests {
             "64",
             "--rsp",
             "0x700008",
+            "--stack-bytes",
+            "4096",
         ];
         let parsed_call = parse_resolve_and_check_call_args(&to_args(&base_call))
-            .expect("valid resolve-and-check-call args with --fn-name must parse");
+            .expect("valid resolve-and-check-call args with --fn-name and --stack-bytes must parse");
         assert_eq!(parsed_call.fn_name, "rwkv_poly");
+        assert_eq!(parsed_call.stack_bytes, 4096);
+        assert_eq!(parsed_call.target_caps, TargetCpuCapabilities::default());
         let mut dup_fn_name: Vec<&str> = base_call.to_vec();
         dup_fn_name.extend_from_slice(&["--fn-name", "other_fn"]);
         assert_eq!(
@@ -2320,5 +2321,131 @@ mod tests {
             cov_args.expected_leaf_manifest_blake3.as_deref(),
             Some(pin_hex.as_str())
         );
+    }
+
+    #[test]
+    fn r41_cli_checked_numeric_parsing_explicit_stack_bytes_and_target_caps() {
+        // 1. Omitted `--stack-bytes` on `resolve-and-check-call` MUST fail closed with `E_USAGE`
+        //    (no silent 4096 fallback!).
+        let missing_stack = to_args(&[
+            "--store",
+            "/tmp/store.json",
+            "--target-hash",
+            &"11".repeat(32),
+            "--fn-name",
+            "scan_sigil_u8",
+            "--rdi",
+            "0x1000",
+            "--rsi",
+            "0x2000",
+            "--rdx-len",
+            "64",
+            "--out-bytes",
+            "64",
+            "--rsp",
+            "0x700008",
+        ]);
+        assert_eq!(
+            parse_resolve_and_check_call_args(&missing_stack)
+                .expect_err("omitting --stack-bytes MUST fail closed with E_USAGE")
+                .code,
+            "E_USAGE"
+        );
+
+        // 2. Explicit `--stack-bytes` + target CPU capability flags parse cleanly (default false).
+        let with_caps = to_args(&[
+            "--store",
+            "/tmp/store.json",
+            "--target-hash",
+            &"11".repeat(32),
+            "--fn-name",
+            "scan_sigil_u8",
+            "--rdi",
+            "0x1000",
+            "--rsi",
+            "0x2000",
+            "--rdx-len",
+            "64",
+            "--out-bytes",
+            "64",
+            "--rsp",
+            "0x700008",
+            "--stack-bytes",
+            "128",
+            "--target-has-avx2-popcnt",
+            "--target-has-avx512bw",
+            "--target-xcr0-ymm",
+            "--target-xcr0-zmm",
+            "--target-xcr0-opmask",
+        ]);
+        let parsed = parse_resolve_and_check_call_args(&with_caps)
+            .expect("valid resolve-and-check-call with explicit --stack-bytes and target caps");
+        assert_eq!(parsed.stack_bytes, 128);
+        assert_eq!(
+            parsed.target_caps,
+            TargetCpuCapabilities {
+                has_avx2_popcnt: true,
+                has_avx512bw: true,
+                xcr0_ymm_enabled: true,
+                xcr0_zmm_enabled: true,
+                xcr0_opmask_enabled: true,
+            }
+        );
+
+        // 3. Malformed or duplicate `--max-unroll` / `--fuel` MUST fail closed with `E_USAGE`
+        //    on BOTH `prove-mem-btv` AND `verify-mem-pcc`!
+        let prove_base = [
+            "--elf", "a.so", "--ssa", "a.nssa", "--fn", "scan_sigil_u8",
+        ];
+        for bad_args in [
+            vec!["--max-unroll", "abc"],
+            vec!["--max-unroll", "4", "--max-unroll", "8"],
+            vec!["--fuel", "xyz"],
+            vec!["--fuel", "100", "--fuel", "200"],
+            vec!["--timeout-ms", "notanint"],
+        ] {
+            let mut full = prove_base.to_vec();
+            full.extend_from_slice(&bad_args);
+            assert_eq!(
+                parse_prove_mem_btv_args(&to_args(&full))
+                    .expect_err("malformed/duplicate prove-mem-btv numeric flag MUST fail with E_USAGE")
+                    .code,
+                "E_USAGE",
+                "expected E_USAGE for prove-mem-btv args {bad_args:?}"
+            );
+        }
+
+        let verify_base = [
+            "--elf",
+            "a.so",
+            "--expected-ssa",
+            "a.nssa",
+            "--fn",
+            "scan_sigil_u8",
+        ];
+        for bad_args in [
+            vec!["--max-unroll", "abc"],
+            vec!["--max-unroll", "4", "--max-unroll", "8"],
+            vec!["--fuel", "xyz"],
+            vec!["--fuel", "100", "--fuel", "200"],
+            vec!["--timeout-ms", "notanint"],
+        ] {
+            let mut full = verify_base.to_vec();
+            full.extend_from_slice(&bad_args);
+            assert_eq!(
+                parse_verify_mem_pcc_args(&to_args(&full))
+                    .expect_err("malformed/duplicate verify-mem-pcc numeric flag MUST fail with E_USAGE")
+                    .code,
+                "E_USAGE",
+                "expected E_USAGE for verify-mem-pcc args {bad_args:?}"
+            );
+        }
+
+        let mut verify_ok = verify_base.to_vec();
+        verify_ok.extend_from_slice(&["--max-unroll", "8", "--fuel", "5000"]);
+        let parsed_verify = parse_verify_mem_pcc_args(&to_args(&verify_ok))
+            .expect("valid verify-mem-pcc numeric flags must parse");
+        assert_eq!(parsed_verify.max_unroll, Some(8));
+        assert_eq!(parsed_verify.fuel, Some(5000));
     }
 }

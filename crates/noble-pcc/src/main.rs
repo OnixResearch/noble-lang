@@ -50,7 +50,7 @@ fn print_usage() {
            verify-elf              Verify FFI ELF64 `.note.noble.cert` integrity receipt\n\
            register-refinement     Register a verified SSA refinement in BLAKE3 store (pinned prover by default; --allow-unpinned-prover for unpinned-dev diagnostics)\n\
            resolve-pinned          Resolve a pinned implementation from BLAKE3 store\n\
-           resolve-and-check-call  Resolve callee by BLAKE3 hash & check call preconditions\n\
+           resolve-and-check-call  Resolve callee by BLAKE3 hash & check call preconditions (requires explicit --stack-bytes, --expected-store-blake3, and target ISA/XCR0 flags for AVX2/AVX-512)\n\
            propagate-hash          Propagate hash updates across namespace/files\n\
            refinement-store        Grouped store commands (register|resolve-pinned|resolve-and-check-call|propagate-hash)"
     );
