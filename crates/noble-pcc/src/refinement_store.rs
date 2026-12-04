@@ -310,6 +310,7 @@ pub const E_CALL_STORE_PIN_REQUIRED: &str = "E_CALL_STORE_PIN_REQUIRED";
 pub const E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED: &str = "E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED";
 pub const E_CALL_ABI_SIGNATURE_MISMATCH: &str = "E_CALL_ABI_SIGNATURE_MISMATCH";
 pub const E_CALL_PRECOND_ALIGNMENT: &str = "E_CALL_PRECOND_ALIGNMENT";
+pub const E_CALL_PRECOND_NULL_POINTER: &str = "E_CALL_PRECOND_NULL_POINTER";
 pub const E_CALL_REF_DEFINEDNESS_UNPROVED: &str = "E_CALL_REF_DEFINEDNESS_UNPROVED";
 pub const E_REFINEMENT_STORE_UNEXPECTED_EXISTING: &str = "E_REFINEMENT_STORE_UNEXPECTED_EXISTING";
 pub const E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH: &str = "E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH";
@@ -385,8 +386,11 @@ impl RefinementError {
     pub fn to_json(&self) -> Value {
         let mut obj = json!({
             "status": "rejected",
+            "admission_status": "rejected",
             "verified": false,
+            "numeric_preflight_ok": false,
             "call_admitted": false,
+            "unconditional_call_admitted": false,
             "code": self.code,
             "error": self.message,
         });
@@ -1035,6 +1039,12 @@ fn scan_llvm_braces_quote_aware(stripped: &str, brace_depth: &mut usize) -> Resu
     Ok(None)
 }
 
+/// Extracts the `define ...` header and raw body lines for `@<fn_name>` from pinned LLVM 21
+/// `opt -S` canonical printer output (one instruction per physical line except multi-line `switch`
+/// tables; `R43-P1-1`, `R44-P2-1`).
+///
+/// Fails closed (`Err`) on non-canonical bare `define` lines, unclosed quotes, malformed braces,
+/// trailing tokens after `}`, missing definitions, or duplicate definitions.
 fn extract_llvm_fn_header_and_body(
     ir: &str,
     fn_name: &str,
@@ -1061,6 +1071,15 @@ fn extract_llvm_fn_header_and_body(
             ));
         };
         let stripped = uncommented.trim();
+        if stripped == "define" {
+            return Err(RefinementError::new(
+                err_code,
+                format!(
+                    "non-canonical bare `define` line at LLVM IR line {} while scanning for `@{fn_name}` (expected pinned LLVM 21 `opt -S` canonical printer output)",
+                    idx + 1
+                ),
+            ));
+        }
         let is_define_start = stripped.starts_with("define")
             && stripped.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace);
         if !is_define_start {
@@ -1952,8 +1971,77 @@ fn update_bracket_depth_outside_quotes(
     Ok(())
 }
 
+/// Scans the operand tail of a non-switch physical LLVM IR instruction line (after the leading
+/// optional `%lhs = ` and opcode token) outside `"..."` quotes, returning `true` (fail-closed)
+/// if a second SSA assignment (`=`) or an embedded terminator/control-flow keyword (`ret`, `br`,
+/// `switch`, `unreachable`, `resume`, `invoke`, `indirectbr`, `callbr`, `catchswitch`, `catchret`,
+/// `cleanupret`, or a second `call`) appears later on the same physical line (`R44-P2-1`).
+fn llvm_rhs_tail_has_second_instruction_outside_quotes(rhs_tail: &str) -> bool {
+    const EMBEDDED_KEYWORDS: &[&str] = &[
+        "ret",
+        "br",
+        "switch",
+        "unreachable",
+        "resume",
+        "invoke",
+        "indirectbr",
+        "callbr",
+        "catchswitch",
+        "catchret",
+        "cleanupret",
+        "call",
+    ];
+    let bytes = rhs_tail.as_bytes();
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'"') {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if b == b'=' {
+            return true;
+        }
+        if b.is_ascii_alphabetic() {
+            let left_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[i - 1], b'_' | b'%' | b'@' | b'!' | b'.' | b'-' | b'$'));
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(bytes[i], b'_' | b'.' | b'-' | b'$'))
+            {
+                i += 1;
+            }
+            if left_ok {
+                let word = &rhs_tail[start..i];
+                if EMBEDDED_KEYWORDS.contains(&word) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    in_quotes
+}
+
 /// Deterministic LLVM IR CFG cycle/back-edge & interprocedural call checker for `@<fn_name>`
-/// (`R41-P1-3`, `R42-P1-B`).
+/// operating strictly on pinned LLVM 21 `opt -S` canonical printer output (one instruction per
+/// physical line except multi-line `switch` tables; `R41-P1-3`, `R42-P1-B`, `R44-P2-1`).
 ///
 /// Parses basic block labels (quote-aware `;` comment stripping), multi-line `switch` tables,
 /// explicit block terminators (`ret`, `br`, `switch`, `unreachable`, `resume`), and `call`
@@ -1964,9 +2052,11 @@ fn update_bracket_depth_outside_quotes(
 ///   allowlist of pure, total, non-looping LLVM scalar/vector intrinsics is permitted!),
 /// - indirect call (`call ... %fp(...)`), inline `asm`, `invoke`, `indirectbr`, `callbr`,
 ///   `blockaddress`, `catchswitch`, `catchret`, `cleanupret`,
+/// - multi-instruction physical lines (a second `=` assignment or embedded terminator/call
+///   keyword outside quotes on a single physical line),
 /// - missing/malformed basic block terminator, trailing instructions after a terminator,
 ///   duplicate block label, unclosed quote/switch table, or unresolved branch target.
-pub fn llvm_ir_function_is_loop_free(ir: &str, fn_name: &str) -> Result<bool, RefinementError> {
+fn llvm_ir_function_is_loop_free(ir: &str, fn_name: &str) -> Result<bool, RefinementError> {
     let (_header, body_lines) = extract_llvm_fn_header_and_body(ir, fn_name, "E_LOWER_FAILED")?;
 
     // Assemble quote-aware stripped logical lines (joining multi-line `switch ... [ ... ]` tables).
@@ -2086,6 +2176,22 @@ pub fn llvm_ir_function_is_loop_free(ir: &str, fn_name: &str) -> Result<bool, Re
         };
         let op2 = ws.next();
 
+        // R44-P2-1: Enforce canonical `opt -S` one-instruction-per-physical-line invariant for
+        // every non-switch instruction (reject any second `=` SSA assignment or embedded
+        // terminator/control-flow/call keyword outside quotes later on the same physical line).
+        if op1 != "switch" {
+            let rhs_tail = if matches!(op1, "tail" | "musttail" | "notail") && op2 == Some("call")
+            {
+                let after_mod = rhs[op1.len()..].trim_start();
+                after_mod.strip_prefix("call").unwrap_or("")
+            } else {
+                &rhs[op1.len()..]
+            };
+            if llvm_rhs_tail_has_second_instruction_outside_quotes(rhs_tail) {
+                return Ok(false);
+            }
+        }
+
         match (had_lhs, op1, op2) {
             (false, "ret", Some(ty_tok)) => {
                 let rest_after_ret = rhs["ret".len()..].trim();
@@ -2159,6 +2265,12 @@ pub fn llvm_ir_function_is_loop_free(ir: &str, fn_name: &str) -> Result<bool, Re
                 let Some((lbracket, rbracket)) = find_matching_brackets_outside_quotes(rhs) else {
                     return Ok(false);
                 };
+                let after_switch = rhs[rbracket + 1..].trim();
+                if !(after_switch.is_empty() || after_switch.starts_with(", !"))
+                    || llvm_rhs_tail_has_second_instruction_outside_quotes(after_switch)
+                {
+                    return Ok(false);
+                }
                 let head = &rhs["switch".len()..lbracket];
                 let table = &rhs[lbracket + 1..rbracket];
                 let Ok(default_targets) = extract_llvm_label_targets_quote_aware(head) else {
@@ -4439,7 +4551,15 @@ pub struct TargetCpuCapabilities {
     pub xcr0_opmask_enabled: bool,
 }
 
-/// Unified 5-precondition checked invocation contract arguments (`resolve-and-check-call`).
+/// Conditional numeric preflight arguments (`resolve-and-check-call`).
+///
+/// Accepts raw numeric `u64` addresses (`rdi`, `rsi`, `rsp`) and caller-asserted CPUID/XCR0 bits —
+/// NOT live Rust/LLVM allocation handles or hardware-probed virtual-memory permission proofs.
+/// Therefore a passing check emits an honest conditional numeric preflight verdict
+/// (`admission_status: "conditional_numeric_preflight_ok"`, `numeric_preflight_ok: true`,
+/// `call_admitted: false`, `unconditional_call_admitted: false`) together with explicit
+/// `residual_caller_obligations` that the external caller/runtime MUST discharge before executing
+/// native machine code (`R44-P1`).
 #[derive(Clone, Debug)]
 pub struct ResolveAndCheckCallArgs {
     pub store_path: PathBuf,
@@ -6679,23 +6799,35 @@ fn map_store_tamper_to_refinement_tampered(mut err: RefinementError) -> Refineme
     err
 }
 
-/// Atomically verifies ALL 5 invocation preconditions + cryptographic store/record integrity
-/// using ONLY the compiled-in release prover pins (`PINNED_ALIVE2_BINARY_SHA256`,
-/// `PINNED_LLVM21_OPT_SHA256`) before admitting a call to a proved refinement implementation.
+/// Atomically runs numeric preflight checks + cryptographic store/record integrity checks using
+/// ONLY the compiled-in release prover pins (`PINNED_ALIVE2_BINARY_SHA256`,
+/// `PINNED_LLVM21_OPT_SHA256`) for a proved refinement implementation.
+///
+/// Because [`ResolveAndCheckCallArgs`] supplies raw numeric `u64` addresses rather than trusted
+/// live allocation handles or hardware permission proofs, this function NEVER claims unconditional
+/// call admission: on success it returns `admission_status: "conditional_numeric_preflight_ok"`,
+/// `numeric_preflight_ok: true`, `call_admitted: false`, `unconditional_call_admitted: false`,
+/// and explicit `residual_caller_obligations` (`R44-P1`).
 ///
 /// When a compiled-in prover release pin is `None`, fails closed with
-/// `E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED` (`verified: false`, `call_admitted: false`).
-/// Use `resolve_and_check_call_with_policy` to authenticate an external store snapshot and
-/// consumer-supplied prover/opt pins explicitly.
+/// `E_REFINEMENT_PROVER_PIN_NOT_CONFIGURED` (`verified: false`, `numeric_preflight_ok: false`,
+/// `call_admitted: false`). Use [`resolve_and_check_call_with_policy`] to authenticate an external
+/// store snapshot and consumer-supplied prover/opt pins explicitly.
 pub fn resolve_and_check_call(args: &ResolveAndCheckCallArgs) -> Result<Value, RefinementError> {
     resolve_and_check_call_impl(args, None)
 }
 
-/// Atomically verifies ALL 5 invocation preconditions + cryptographic store/record integrity
-/// under an explicit consumer-trusted `TrustedRefinementStorePolicy` authenticating BOTH:
+/// Atomically runs numeric preflight checks + cryptographic store/record integrity checks under an
+/// explicit consumer-trusted [`TrustedRefinementStorePolicy`] authenticating BOTH:
 /// 1. `store.store_blake3 == policy.expected_store_blake3` (`E_REFINEMENT_TAMPERED` on mismatch),
 /// 2. `record.prover_binary_sha256 == policy.pinned_prover_sha256` AND
 ///    `record.opt_binary_sha256 == policy.pinned_opt_sha256`.
+///
+/// Because [`ResolveAndCheckCallArgs`] supplies raw numeric `u64` addresses rather than trusted
+/// live allocation handles or hardware permission proofs, a passing check returns an honest
+/// conditional numeric preflight verdict (`admission_status: "conditional_numeric_preflight_ok"`,
+/// `numeric_preflight_ok: true`, `call_admitted: false`, `unconditional_call_admitted: false`)
+/// with explicit `residual_caller_obligations` (`R44-P1`).
 pub fn resolve_and_check_call_with_policy(
     args: &ResolveAndCheckCallArgs,
     policy: &TrustedRefinementStorePolicy,
@@ -7191,6 +7323,44 @@ fn resolve_and_check_call_impl(
         })));
     }
 
+    // Precondition 3c (`R44-P1`): Fail-closed null-pointer / zero-address rejection.
+    // Address-space-zero LLVM `noundef ptr` arguments (`rdi`, `rsi`) and stack pointer / stack
+    // arena (`rsp`, `stack_lo = rsp - stack_bytes`) in Noble `NativePccFixedOut` contracts can
+    // NEVER be null (`0`) or underflow through address `0`.
+    if args.rdi == 0 || args.rsi == 0 || args.rsp == 0 || args.rsp <= args.stack_bytes {
+        let null_reason = if args.rdi == 0 {
+            "input pointer rdi == 0 (null)"
+        } else if args.rsi == 0 {
+            "output pointer rsi == 0 (null)"
+        } else if args.rsp == 0 {
+            "stack pointer rsp == 0 (null)"
+        } else {
+            "stack arena lower bound rsp - stack_bytes <= 0 (null/underflow)"
+        };
+        return Err(RefinementError::new(
+            E_CALL_PRECOND_NULL_POINTER,
+            format!(
+                "null pointer / zero-address precondition violated for `{}`: {null_reason} (rdi=0x{:x}, rsi=0x{:x}, rsp=0x{:x}, stack_bytes={})",
+                rec.fn_name, args.rdi, args.rsi, args.rsp, args.stack_bytes
+            ),
+        )
+        .with_details(json!({
+            "fn_name": rec.fn_name,
+            "reason": null_reason,
+            "rdi_str": args.rdi.to_string(),
+            "rsi_str": args.rsi.to_string(),
+            "rdx_len_str": args.rdx_len.to_string(),
+            "out_bytes_str": args.out_bytes.to_string(),
+            "rsp_str": args.rsp.to_string(),
+            "stack_bytes_str": args.stack_bytes.to_string(),
+            "admission_status": "rejected",
+            "verified": false,
+            "numeric_preflight_ok": false,
+            "call_admitted": false,
+            "unconditional_call_admitted": false,
+        })));
+    }
+
     // Precondition 4: Non-wrapping addresses (`rdi + rdx_len`, `rsi + out_bytes`,
     // `rsp - stack_bytes`, and saved return-address slot `rsp + 8`) (`R37-P1-1`)
     let in_end = args.rdi.checked_add(args.rdx_len).ok_or_else(|| {
@@ -7365,6 +7535,7 @@ fn resolve_and_check_call_impl(
         "call_contract_mode_supported": true,
         "out_bytes_footprint": true,
         "required_stack_bytes_satisfied": true,
+        "non_null_pointers": true,
         "non_wrapping_addresses": true,
         "pairwise_disjoint_buffers_and_stack": true,
         "saved_return_address_slot_disjoint": true,
@@ -7398,10 +7569,24 @@ fn resolve_and_check_call_impl(
         "stack_bytes_str": args.stack_bytes.to_string(),
         "required_stack_bytes_str": contract_required_stack_bytes.to_string(),
     });
+    // R44-P1: Numeric `u64` CLI/policy preflight NEVER establishes live-object allocation
+    // lifetime, extent, virtual-memory permissions, or live host CPUID/XCR0 hardware state.
+    // Always report an honest conditional numeric preflight verdict (`call_admitted: false`,
+    // `unconditional_call_admitted: false`) naming every residual caller obligation.
+    let residual_caller_obligations = json!([
+        "live_readable_llvm_object(rdi, rdx_len): [rdi, rdi + rdx_len) must point to a live, readable, non-freed allocation for the call duration",
+        "live_writable_llvm_object(rsi, out_bytes): [rsi, rsi + out_bytes) must point to a live, writable, non-aliasing allocation for the call duration",
+        "live_writable_stack_frame(rsp - stack_bytes, stack_bytes + 8): stack frame must be live, writable, and satisfy System V ABI 16-byte entry alignment",
+        "host_cpu_isa_and_xcr0_verified: runtime host CPU hardware must actually support the caller-asserted ISA and XCR0 capabilities",
+    ]);
     Ok(json!({
         "status": "ok",
+        "admission_status": "conditional_numeric_preflight_ok",
         "verified": true,
-        "call_admitted": true,
+        "numeric_preflight_ok": true,
+        "call_admitted": false,
+        "unconditional_call_admitted": false,
+        "residual_caller_obligations": residual_caller_obligations,
         "fn_name": rec.fn_name,
         "direction": rec.direction,
         "store_blake3": store.store_blake3,
@@ -7601,13 +7786,20 @@ fn dir_dev_ino(path: &Path) -> Result<(u64, u64), RefinementError> {
 }
 
 /// Atomically replaces an existing regular non-symlink file using an `O_CREAT | O_EXCL` temp file
-/// in its verified canonical parent directory + `sync_all()` + `fs::rename`, enforcing containment
-/// inside `required_root_canon` when supplied (`R42-P2-D`).
+/// (initial Unix mode `0o600` so sensitive content is never briefly world-readable under umask
+/// `022`) in its verified canonical parent directory, preserving `explicit_perms` (or the existing
+/// target's permissions read from `symlink_metadata(target_path)` before replacement) +
+/// `sync_all()` + `fs::rename`, enforcing containment inside `required_root_canon` when supplied
+/// (`R42-P2-D`, `R44-P2-5`).
+///
+/// Returns the target file's pre-replacement [`std::fs::Permissions`] so callers can restore both
+/// original bytes and original permissions on rollback.
 fn write_regular_file_atomic_no_symlink(
     target_path: &Path,
     required_root_canon: Option<&Path>,
     bytes: &[u8],
-) -> Result<(), RefinementError> {
+    explicit_perms: Option<&std::fs::Permissions>,
+) -> Result<std::fs::Permissions, RefinementError> {
     let target_meta = std::fs::symlink_metadata(target_path).map_err(|e| {
         RefinementError::new(
             "E_IO",
@@ -7623,6 +7815,10 @@ fn write_regular_file_atomic_no_symlink(
             ),
         ));
     }
+    let orig_perms = target_meta.permissions();
+    let desired_perms = explicit_perms
+        .cloned()
+        .unwrap_or_else(|| orig_perms.clone());
 
     let parent = target_path.parent().ok_or_else(|| {
         RefinementError::new(
@@ -7690,16 +7886,19 @@ fn write_regular_file_atomic_no_symlink(
         std::process::id(),
         TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut tmp_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|e| {
-            RefinementError::new(
-                "E_IO",
-                format!("failed creating temp file {}: {e}", tmp_path.display()),
-            )
-        })?;
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+    let mut tmp_file = open_opts.open(&tmp_path).map_err(|e| {
+        RefinementError::new(
+            "E_IO",
+            format!("failed creating temp file {}: {e}", tmp_path.display()),
+        )
+    })?;
     if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(RefinementError::new(
@@ -7708,6 +7907,16 @@ fn write_regular_file_atomic_no_symlink(
         ));
     }
     drop(tmp_file);
+    if let Err(e) = std::fs::set_permissions(&tmp_path, desired_perms) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RefinementError::new(
+            "E_IO",
+            format!(
+                "failed restoring permissions on temp file {}: {e}",
+                tmp_path.display()
+            ),
+        ));
+    }
 
     // Re-verify parent identity and non-symlink regular file target immediately before rename!
     #[cfg(unix)]
@@ -7758,7 +7967,7 @@ fn write_regular_file_atomic_no_symlink(
             format!("failed atomically replacing {}: {e}", safe_target.display()),
         )
     })?;
-    Ok(())
+    Ok(orig_perms)
 }
 
 /// Discovers regular `.nssa` files strictly beneath canonical `root_canon` without EVER following
@@ -8107,32 +8316,45 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
             None
         };
 
-        let mut written_sources: Vec<(&PathBuf, &String)> = Vec::with_capacity(pending_writes.len());
+        let mut written_sources: Vec<(&PathBuf, &String, std::fs::Permissions)> =
+            Vec::with_capacity(pending_writes.len());
         for (path, orig, rewritten) in &pending_writes {
-            if let Err(err) =
-                write_regular_file_atomic_no_symlink(path, Some(&root_canon), rewritten.as_bytes())
-            {
-                for (rb_path, rb_orig) in written_sources.iter().rev() {
-                    let _ = write_regular_file_atomic_no_symlink(
-                        rb_path,
-                        Some(&root_canon),
-                        rb_orig.as_bytes(),
-                    );
+            match write_regular_file_atomic_no_symlink(
+                path,
+                Some(&root_canon),
+                rewritten.as_bytes(),
+                None,
+            ) {
+                Ok(orig_perms) => {
+                    written_sources.push((path, orig, orig_perms));
                 }
-                return Err(err);
+                Err(err) => {
+                    for (rb_path, rb_orig, rb_perms) in written_sources.iter().rev() {
+                        let _ = write_regular_file_atomic_no_symlink(
+                            rb_path,
+                            Some(&root_canon),
+                            rb_orig.as_bytes(),
+                            Some(rb_perms),
+                        );
+                    }
+                    return Err(err);
+                }
             }
-            written_sources.push((path, orig));
         }
 
         if let Some(rendered_ns) = rendered_manifest {
-            if let Err(err) =
-                write_regular_file_atomic_no_symlink(&args.ns_path, None, rendered_ns.as_bytes())
-            {
-                for (rb_path, rb_orig) in written_sources.iter().rev() {
+            if let Err(err) = write_regular_file_atomic_no_symlink(
+                &args.ns_path,
+                None,
+                rendered_ns.as_bytes(),
+                None,
+            ) {
+                for (rb_path, rb_orig, rb_perms) in written_sources.iter().rev() {
                     let _ = write_regular_file_atomic_no_symlink(
                         rb_path,
                         Some(&root_canon),
                         rb_orig.as_bytes(),
+                        Some(rb_perms),
                     );
                 }
                 return Err(err);
@@ -8179,6 +8401,31 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
 mod tests {
     use super::*;
     use noble_ssa::ir::X86_64_TRIPLE;
+
+    fn assert_conditional_numeric_preflight_ok(res: &Value) {
+        assert_eq!(res["status"], "ok");
+        assert_eq!(res["verified"], true);
+        assert_eq!(res["numeric_preflight_ok"], true);
+        assert_eq!(res["admission_status"], "conditional_numeric_preflight_ok");
+        assert_eq!(res["call_admitted"], false);
+        assert_eq!(res["unconditional_call_admitted"], false);
+        let obligations = res["residual_caller_obligations"]
+            .as_array()
+            .expect("residual_caller_obligations MUST be a non-empty array");
+        assert_eq!(obligations.len(), 4);
+        assert!(obligations
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("live_readable_llvm_object"))));
+        assert!(obligations
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("live_writable_llvm_object"))));
+        assert!(obligations
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("live_writable_stack_frame"))));
+        assert!(obligations
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("host_cpu_isa_and_xcr0_verified"))));
+    }
 
     fn sample_opt_sha() -> String {
         PINNED_LLVM21_OPT_SHA256
@@ -9010,7 +9257,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
             &policy,
         )
         .unwrap();
-        assert_eq!(ok_max["call_admitted"], true);
+        assert_conditional_numeric_preflight_ok(&ok_max);
         assert_eq!(ok_max["max_admissible_len_str"], "4611686018427387903");
         assert_eq!(ok_max["call_contract"]["rdx_len_str"], "4611686018427387903");
 
@@ -9850,8 +10097,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
         assert_eq!(ok_res["store_authenticated"], true);
 
         let ok_call = resolve_and_check_call_with_policy(&call_args, &valid_policy).unwrap();
-        assert_eq!(ok_call["verified"], true);
-        assert_eq!(ok_call["call_admitted"], true);
+        assert_conditional_numeric_preflight_ok(&ok_call);
 
         // (d) Wrong `expected_store_blake3` MUST fail closed (`E_STORE_TAMPERED` / `E_REFINEMENT_TAMPERED`)!
         let wrong_store_policy = TrustedRefinementStorePolicy {
@@ -10096,7 +10342,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             &policy,
         )
         .expect("disjoint buffers starting at rsp + 8 must pass cleanly");
-        assert_eq!(ok_adj["call_admitted"], true);
+        assert_conditional_numeric_preflight_ok(&ok_adj);
         assert_eq!(
             ok_adj["preconditions_verified"]["saved_return_address_slot_disjoint"],
             true
@@ -10111,7 +10357,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
             &policy,
         )
         .expect("exact non-wrapping boundary rsp = u64::MAX - 8 with disjoint buffers must pass");
-        assert_eq!(ok_max_rsp["call_admitted"], true);
+        assert_conditional_numeric_preflight_ok(&ok_max_rsp);
         assert_eq!(ok_max_rsp["call_contract"]["stack_hi_str"], u64::MAX.to_string());
     }
 
@@ -10204,7 +10450,7 @@ fn rwkv7_offset_poly(%a: i64, %b: i64) -> i64 {
                 &policy,
             )
             .expect("stack_bytes >= required_stack_bytes with disjoint buffers must pass");
-            assert_eq!(ok["call_admitted"], true);
+            assert_conditional_numeric_preflight_ok(&ok);
             assert_eq!(ok["preconditions_verified"]["call_contract_mode_supported"], true);
             assert_eq!(ok["preconditions_verified"]["required_stack_bytes_satisfied"], true);
             assert_eq!(ok["call_contract"]["required_stack_bytes_str"], "64");
@@ -10608,8 +10854,8 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
 
         // Valid exact boundary (`out_bytes == 8`, `stack_bytes == 64`, disjoint `[rsp-64, rsp+8)`).
         let ok = resolve_and_check_call_with_policy(&base_call(8, 64, 0x1000_0000, 0x2000_0000), &policy)
-            .expect("exact native PCC bounds must be admitted");
-        assert_eq!(ok["call_admitted"], true);
+            .expect("exact native PCC bounds must pass numeric preflight");
+        assert_conditional_numeric_preflight_ok(&ok);
         assert_eq!(ok["call_contract"]["required_stack_bytes_str"], "64");
         assert_eq!(ok["call_contract"]["required_out_bytes_str"], "8");
         assert_eq!(ok["call_contract"]["export_blake3"], binding.export_blake3());
@@ -11035,8 +11281,8 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             },
             &policy,
         )
-        .expect("fn_a must admit out_bytes=8, stack_bytes=16");
-        assert_eq!(call_a_ok["call_admitted"], true);
+        .expect("fn_a must pass numeric preflight for out_bytes=8, stack_bytes=16");
+        assert_conditional_numeric_preflight_ok(&call_a_ok);
         assert_eq!(call_a_ok["fn_name"], "fn_a");
         assert_eq!(call_a_ok["call_contract"]["required_out_bytes_str"], "8");
         assert_eq!(call_a_ok["call_contract"]["required_stack_bytes_str"], "16");
@@ -11087,8 +11333,8 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             },
             &policy,
         )
-        .expect("fn_b must admit out_bytes=16, stack_bytes=64");
-        assert_eq!(call_b_ok["call_admitted"], true);
+        .expect("fn_b must pass numeric preflight for out_bytes=16, stack_bytes=64");
+        assert_conditional_numeric_preflight_ok(&call_b_ok);
         assert_eq!(call_b_ok["fn_name"], "fn_b");
         assert_eq!(call_b_ok["call_contract"]["required_out_bytes_str"], "16");
         assert_eq!(call_b_ok["call_contract"]["required_stack_bytes_str"], "64");
@@ -11548,8 +11794,8 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             &make_call((1u64 << 62) - 1),
             &policy,
         )
-        .expect("exact max (2^62 - 1) must be admitted");
-        assert_eq!(ok_max["call_admitted"], true);
+        .expect("exact max (2^62 - 1) must pass numeric preflight");
+        assert_conditional_numeric_preflight_ok(&ok_max);
         assert_eq!(
             ok_max["call_contract"]["native_max_admissible_len_str"],
             DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN_STR
@@ -11720,8 +11966,8 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             ),
             &policy,
         )
-        .expect("AVX2 record with required CPUID+XCR0 bits must be admitted");
-        assert_eq!(ok_avx2["call_admitted"], true);
+        .expect("AVX2 record with required CPUID+XCR0 bits must pass numeric preflight");
+        assert_conditional_numeric_preflight_ok(&ok_avx2);
         assert_eq!(
             ok_avx2["preconditions_verified"]["target_isa_capabilities_satisfied"],
             true
@@ -11808,8 +12054,8 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             ),
             &policy,
         )
-        .expect("AVX-512 record with all 6 CPUID+AVX2+POPCNT+XCR0 bits must be admitted");
-        assert_eq!(ok_avx512["call_admitted"], true);
+        .expect("AVX-512 record with all 6 CPUID+AVX2+POPCNT+XCR0 bits must pass numeric preflight");
+        assert_conditional_numeric_preflight_ok(&ok_avx512);
         assert_eq!(
             ok_avx512["preconditions_verified"]["target_isa_capabilities_satisfied"],
             true
@@ -12235,8 +12481,8 @@ fn scan_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             },
             &ident_policy,
         )
-        .expect("IdenticalOptimizedIr must be admitted cleanly");
-        assert_eq!(ok_ident["call_admitted"], true);
+        .expect("IdenticalOptimizedIr must pass numeric preflight cleanly");
+        assert_conditional_numeric_preflight_ok(&ok_ident);
         assert_eq!(ok_ident["preconditions_verified"]["alive2_cfg_coverage_complete"], true);
     }
 
@@ -12361,7 +12607,7 @@ fn good(buf.u8 %in, buf %out, %n: i64) -> i64 {
             &policy,
         )
         .expect("aligned rsi = 0x2000_0008 with rdi_align=1 MUST pass");
-        assert_eq!(ok_aligned["call_admitted"], true);
+        assert_conditional_numeric_preflight_ok(&ok_aligned);
         assert_eq!(ok_aligned["preconditions_verified"]["buffer_pointer_alignment"], true);
         assert_eq!(ok_aligned["call_contract"]["rdi_align_bytes"], 1);
         assert_eq!(ok_aligned["call_contract"]["rsi_align_bytes"], 8);
@@ -13516,8 +13762,8 @@ fn target_u8(buf.u8 %in, buf %out, %n: i64) -> i64 {
         assert_eq!(err_short.code, E_CALL_REF_DEFINEDNESS_UNPROVED);
 
         let ok_call = resolve_and_check_call_with_policy(&make_call(4), &policy)
-            .expect("rdx_len=4 >= ref_required_in_bytes=4 must be admitted");
-        assert_eq!(ok_call["call_admitted"], true);
+            .expect("rdx_len=4 >= ref_required_in_bytes=4 must pass numeric preflight");
+        assert_conditional_numeric_preflight_ok(&ok_call);
         assert_eq!(ok_call["call_contract"]["ref_required_in_bytes"], 4);
         assert_eq!(ok_call["call_contract"]["ref_required_out_bytes"], 8);
         assert_eq!(
@@ -13798,6 +14044,7 @@ fn add_one(%x: i64) -> i64 {
             &policy,
         )
         .expect("AVX-512 call with all 6 caps must succeed");
+        assert_conditional_numeric_preflight_ok(&ok);
         assert_eq!(ok["requires_avx2"], true);
         assert_eq!(ok["requires_popcnt"], true);
         assert_eq!(ok["requires_avx2_popcnt"], true);
@@ -13820,5 +14067,249 @@ fn add_one(%x: i64) -> i64 {
         assert_eq!(resolved["requires_popcnt"], true);
         assert_eq!(resolved["requires_avx2_popcnt"], true);
         assert_eq!(resolved["requires_avx512bw"], true);
+    }
+
+    #[test]
+    fn r45_p1_numeric_preflight_rejects_null_pointers_and_never_claims_unconditional_admission() {
+        let tmp = TempDirGuard::new("noble_r45_p1_null_and_conditional").unwrap();
+        let h_ref = blake3_domain("noble-test-ref/v1", b"r45_p1_ref");
+        let h_fast = blake3_domain("noble-test-fast/v1", b"r45_p1_fast");
+        let rec = sample_native_pcc_record(
+            &h_ref,
+            &h_fast,
+            "scan_null_check",
+            ProofScope::default_unbounded(),
+            8,
+            64,
+        );
+        let store_path = write_sample_store(&tmp.path, vec![rec]);
+        let policy = sample_policy_for_store(&store_path);
+
+        let make_call = |rdi: u64, rsi: u64, rdx_len: u64, out_bytes: u64, rsp: u64, stack_bytes: u64| {
+            ResolveAndCheckCallArgs {
+                store_path: store_path.clone(),
+                target_hash: h_ref.clone(),
+                pin: Some(h_fast.clone()),
+                fn_name: "scan_null_check".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                target_caps: TargetCpuCapabilities::default(),
+                rdi,
+                rsi,
+                rdx_len,
+                out_bytes,
+                required_out_bytes: None,
+                rsp,
+                stack_bytes,
+                expected_stmt_blake3: None,
+                expected_store_blake3: None,
+            }
+        };
+
+        // 1. Astra's exact counterexample: null `rsi == 0` with `out_bytes == 8` MUST fail closed
+        //    with `E_CALL_PRECOND_NULL_POINTER`!
+        let err_null_rsi = resolve_and_check_call_with_policy(
+            &make_call(0x1000_0000, 0, 128, 8, 0x8000_0000, 64),
+            &policy,
+        )
+        .expect_err("rsi == 0 with out_bytes == 8 MUST fail closed with E_CALL_PRECOND_NULL_POINTER");
+        assert_eq!(err_null_rsi.code, E_CALL_PRECOND_NULL_POINTER);
+        let err_rsi_json = err_null_rsi.to_json();
+        assert_eq!(err_rsi_json["admission_status"], "rejected");
+        assert_eq!(err_rsi_json["numeric_preflight_ok"], false);
+        assert_eq!(err_rsi_json["call_admitted"], false);
+        assert_eq!(err_rsi_json["unconditional_call_admitted"], false);
+
+        // 2. Null `rdi == 0` (both `rdx_len > 0` and `rdx_len == 0`) MUST fail closed with
+        //    `E_CALL_PRECOND_NULL_POINTER`!
+        for rdx_len in [128u64, 0] {
+            let err_null_rdi = resolve_and_check_call_with_policy(
+                &make_call(0, 0x2000_0000, rdx_len, 8, 0x8000_0000, 64),
+                &policy,
+            )
+            .expect_err("rdi == 0 MUST fail closed with E_CALL_PRECOND_NULL_POINTER");
+            assert_eq!(err_null_rdi.code, E_CALL_PRECOND_NULL_POINTER);
+            assert_eq!(err_null_rdi.to_json()["call_admitted"], false);
+            assert_eq!(err_null_rdi.to_json()["numeric_preflight_ok"], false);
+        }
+
+        // 3. Null `rsp == 0`, `stack_lo == 0` (`rsp == stack_bytes`), and `rsp < stack_bytes`
+        //    MUST ALL fail closed with `E_CALL_PRECOND_NULL_POINTER`!
+        for (rsp, stack_bytes) in [(0u64, 64u64), (64, 64), (32, 64)] {
+            let err_null_rsp = resolve_and_check_call_with_policy(
+                &make_call(0x1000_0000, 0x2000_0000, 128, 8, rsp, stack_bytes),
+                &policy,
+            )
+            .expect_err("rsp == 0 or rsp <= stack_bytes MUST fail closed with E_CALL_PRECOND_NULL_POINTER");
+            assert_eq!(err_null_rsp.code, E_CALL_PRECOND_NULL_POINTER);
+            assert_eq!(err_null_rsp.to_json()["call_admitted"], false);
+            assert_eq!(err_null_rsp.to_json()["numeric_preflight_ok"], false);
+            assert_eq!(err_null_rsp.to_json()["admission_status"], "rejected");
+        }
+
+        // 4. Valid non-null call returns honest conditional numeric preflight verdict (NEVER
+        //    unconditional `call_admitted: true`!) naming all 4 residual caller obligations.
+        let ok = resolve_and_check_call_with_policy(
+            &make_call(0x1000_0000, 0x2000_0000, 128, 8, 0x8000_0000, 64),
+            &policy,
+        )
+        .expect("valid non-null call must pass numeric preflight");
+        assert_conditional_numeric_preflight_ok(&ok);
+        assert_eq!(ok["preconditions_verified"]["non_null_pointers"], true);
+        assert_eq!(
+            ok["residual_caller_obligations"],
+            json!([
+                "live_readable_llvm_object(rdi, rdx_len): [rdi, rdi + rdx_len) must point to a live, readable, non-freed allocation for the call duration",
+                "live_writable_llvm_object(rsi, out_bytes): [rsi, rsi + out_bytes) must point to a live, writable, non-aliasing allocation for the call duration",
+                "live_writable_stack_frame(rsp - stack_bytes, stack_bytes + 8): stack frame must be live, writable, and satisfy System V ABI 16-byte entry alignment",
+                "host_cpu_isa_and_xcr0_verified: runtime host CPU hardware must actually support the caller-asserted ISA and XCR0 capabilities",
+            ])
+        );
+    }
+
+    #[test]
+    fn r45_p2_1_bare_define_line_and_multi_instruction_physical_line_rejected() {
+        // 1. Bare `define` line without header on the same line MUST fail closed (`Err`) rather
+        //    than being silently skipped!
+        let bare_define_ir = "define\n  i64 @target(i64 %x) {\nentry:\n  ret i64 %x\n}\n";
+        assert!(
+            extract_llvm_fn_header_and_body(bare_define_ir, "target", "E_BARE_DEFINE").is_err(),
+            "bare `define` line MUST fail closed in extract_llvm_fn_header_and_body"
+        );
+        assert!(
+            llvm_ir_function_is_loop_free(bare_define_ir, "target").is_err(),
+            "bare `define` line MUST fail closed in llvm_ir_function_is_loop_free"
+        );
+
+        let bare_define_with_comment_ir =
+            "define ; comment\n  i64 @target(i64 %x) {\nentry:\n  ret i64 %x\n}\n";
+        assert!(
+            extract_llvm_fn_header_and_body(bare_define_with_comment_ir, "target", "E_BARE_DEFINE")
+                .is_err(),
+            "bare `define ; comment` line MUST fail closed"
+        );
+
+        // 2. Two instructions on one physical line (second `=` SSA assignment OR embedded
+        //    terminator / call keyword outside quotes) MUST fail closed (`Ok(false)`)!
+        let multi_insn_cases = [
+            "define i64 @t(i64 %x) {\nentry:\n  %a = add i64 %x, 1 %b = add i64 %a, 2\n  ret i64 %b\n}\n",
+            "define i64 @t(i64 %x) {\nentry:\n  %a = add i64 %x, 1 br label %entry\n  ret i64 %a\n}\n",
+            "define i64 @t(ptr %p, i64 %x) {\nentry:\n  store i64 %x, ptr %p ret i64 %x\n}\n",
+            "define i64 @t(i64 %x) {\nentry:\n  ret i64 %x br label %entry\n}\n",
+            "define i64 @t(i64 %x) {\nentry:\n  %a = add i64 %x, 1 unreachable\n  ret i64 %a\n}\n",
+            "define i64 @t(i64 %x) {\nentry:\n  %a = add i64 %x, 1 resume i64 %a\n  ret i64 %a\n}\n",
+            "define i64 @t(i64 %x) {\nentry:\n  %a = add i64 %x, 1 invoke void @foo() to label %entry unwind label %entry\n  ret i64 %a\n}\n",
+            "define i64 @t(i64 %x) {\nentry:\n  %a = add i64 %x, 1 switch i64 %a, label %entry []\n  ret i64 %a\n}\n",
+            "define i64 @t(i64 %x) {\nentry:\n  %a = call i64 @llvm.ctpop.i64(i64 %x) call void @evil()\n  ret i64 %a\n}\n",
+            "define i64 @t(i64 %x) {\nentry:\n  switch i64 %x, label %exit [ i64 0, label %exit ] br label %entry\nexit:\n  ret i64 %x\n}\n",
+        ];
+        for ir in multi_insn_cases {
+            assert!(
+                !llvm_ir_function_is_loop_free(ir, "t").unwrap(),
+                "multi-instruction physical line MUST fail closed: {ir}"
+            );
+        }
+
+        // 3. Control: canonical one-instruction-per-line IR with SSA values/labels named `%ret`,
+        //    `%br`, and quoted `"a=b"` MUST still pass!
+        let valid_ir = r#"
+define i64 @t(i64 %ret, i64 %br) {
+entry:
+  %"a=b" = add i64 %ret, %br
+  br label %ret
+ret:
+  %out = tail call i64 @llvm.ctpop.i64(i64 %"a=b")
+  ret i64 %out
+}
+"#;
+        assert!(
+            llvm_ir_function_is_loop_free(valid_ir, "t").unwrap(),
+            "canonical single-instruction-per-line IR with %ret/%br/quoted names must pass"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r45_p2_5_propagate_hash_preserves_0600_file_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDirGuard::new("noble_r45_p2_5_perms").unwrap();
+        let src_dir = tmp.path.join("src");
+        let ns_dir = tmp.path.join("ns_dir");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&ns_dir).unwrap();
+
+        let h_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let ns_path = ns_dir.join("noble-ns.json");
+        let ns_orig = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "schema": NAMESPACE_MANIFEST_SCHEMA,
+                "bindings": { "secret_fn": { "hash": h_old, "history": [] } }
+            }))
+            .unwrap()
+        );
+        std::fs::write(&ns_path, &ns_orig).unwrap();
+        std::fs::set_permissions(&ns_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let f = src_dir.join("secret.nssa");
+        let orig_src = format!(
+            "fn caller(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n"
+        );
+        std::fs::write(&f, &orig_src).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // 1. Rollback path (read-only `ns_dir`) MUST restore BOTH original bytes AND `0o600` mode!
+        std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = run_propagate_hash(&PropagateHashArgs {
+            ns_path: ns_path.clone(),
+            from_hash: h_old.to_string(),
+            to_hash: h_new.to_string(),
+            dir_path: src_dir.clone(),
+            apply: true,
+        })
+        .expect_err("read-only ns_dir MUST trigger rollback");
+        std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(err.code, "E_IO");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), orig_src);
+        assert_eq!(
+            std::fs::symlink_metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "rolled-back .nssa file MUST preserve 0o600 permissions"
+        );
+
+        // 2. Successful `propagate-hash --apply` MUST preserve `0o600` permissions on BOTH `.nssa`
+        //    and `noble-ns.json`!
+        let applied = run_propagate_hash(&PropagateHashArgs {
+            ns_path: ns_path.clone(),
+            from_hash: h_old.to_string(),
+            to_hash: h_new.to_string(),
+            dir_path: src_dir,
+            apply: true,
+        })
+        .unwrap();
+        assert_eq!(applied["applied"], true);
+        assert!(std::fs::read_to_string(&f).unwrap().contains(h_new));
+        assert!(std::fs::read_to_string(&ns_path).unwrap().contains(h_new));
+        assert_eq!(
+            std::fs::symlink_metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "propagate-hash --apply MUST preserve 0o600 permissions on .nssa file"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&ns_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "propagate-hash --apply MUST preserve 0o600 permissions on noble-ns.json"
+        );
     }
 }
