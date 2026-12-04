@@ -193,6 +193,23 @@ static MEM_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 // Data-Only v2/v3 Proof Note, ProofMode & CLI Receipts (`GPU-HW-48B`..`GPU-HW-51B`)
 // ============================================================================
 
+/// Canonical ISA and OS XCR0 capability requirements for a [`ProofMode`] (`R43-P2-5`).
+///
+/// Single source of truth for both receipt disclosure (`requires_avx2_popcnt`,
+/// `requires_avx512bw`) and runtime/call-admission ISA enforcement: AVX-512 templates
+/// also execute AVX2 (`vpmovmskb`/YMM) + `popcnt64`, so `Avx512Unbounded` and
+/// `RespIndexAvx512` require ALL SIX capabilities (`has_avx2`, `has_popcnt`,
+/// `has_avx512bw`, `xcr0_ymm`, `xcr0_zmm`, `xcr0_opmask`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProofModeIsaRequirements {
+    pub requires_avx2: bool,
+    pub requires_popcnt: bool,
+    pub requires_avx512bw: bool,
+    pub requires_xcr0_ymm: bool,
+    pub requires_xcr0_zmm: bool,
+    pub requires_xcr0_opmask: bool,
+}
+
 /// Proof verification regime for memory+loop PCC certificates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -228,12 +245,43 @@ impl ProofMode {
         )
     }
 
-    pub fn requires_avx2_popcnt(self) -> bool {
-        matches!(self, Self::Avx2Unbounded)
+    /// Canonical ISA and OS XCR0 capability requirement set for this [`ProofMode`] (`R43-P2-5`).
+    pub const fn required_isa(self) -> ProofModeIsaRequirements {
+        match self {
+            Self::Bounded | Self::Unbounded => ProofModeIsaRequirements {
+                requires_avx2: false,
+                requires_popcnt: false,
+                requires_avx512bw: false,
+                requires_xcr0_ymm: false,
+                requires_xcr0_zmm: false,
+                requires_xcr0_opmask: false,
+            },
+            Self::Avx2Unbounded => ProofModeIsaRequirements {
+                requires_avx2: true,
+                requires_popcnt: true,
+                requires_avx512bw: false,
+                requires_xcr0_ymm: true,
+                requires_xcr0_zmm: false,
+                requires_xcr0_opmask: false,
+            },
+            Self::Avx512Unbounded | Self::RespIndexAvx512 => ProofModeIsaRequirements {
+                requires_avx2: true,
+                requires_popcnt: true,
+                requires_avx512bw: true,
+                requires_xcr0_ymm: true,
+                requires_xcr0_zmm: true,
+                requires_xcr0_opmask: true,
+            },
+        }
     }
 
-    pub fn requires_avx512bw(self) -> bool {
-        matches!(self, Self::Avx512Unbounded | Self::RespIndexAvx512)
+    pub const fn requires_avx2_popcnt(self) -> bool {
+        let req = self.required_isa();
+        req.requires_avx2 && req.requires_popcnt
+    }
+
+    pub const fn requires_avx512bw(self) -> bool {
+        self.required_isa().requires_avx512bw
     }
 
     pub fn is_pure_kernel_simd(self) -> bool {
@@ -559,9 +607,15 @@ pub fn validate_mem_proof_note_carrier(note: &NoblePccMemProofNote) -> Result<()
                 ),
             ));
         }
+        if spec.max_admissible_len == 0 {
+            return Err(PccElfError::new(
+                "E_PCC_PROOF_SCOPE_MISMATCH",
+                "unbounded_loop_spec.max_admissible_len must be > 0",
+            ));
+        }
         if spec.max_admissible_len > DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN {
             return Err(PccElfError::new(
-                "E_PCC_INVALID_CARRIER_SYNTAX",
+                "E_PCC_PROOF_SCOPE_MISMATCH",
                 format!(
                     "unbounded_loop_spec.max_admissible_len ({}) exceeds {DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN}",
                     spec.max_admissible_len
@@ -649,21 +703,85 @@ pub fn validate_mem_proof_note_carrier(note: &NoblePccMemProofNote) -> Result<()
                 ));
             }
         }
-        Some(ProofScope::Unbounded {
-            max_admissible_len: _,
-        }) if !note.bounded_lengths.is_empty() => {
+        Some(ProofScope::Unbounded { max_admissible_len }) => {
+            if !note.bounded_lengths.is_empty() {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                    format!(
+                        "proof_scope.Unbounded note must have empty bounded_lengths (got {:?})",
+                        note.bounded_lengths
+                    ),
+                ));
+            }
+            if *max_admissible_len == 0 {
+                return Err(PccElfError::new(
+                    "E_PCC_PROOF_SCOPE_MISMATCH",
+                    "proof_scope.Unbounded max_admissible_len must be > 0",
+                ));
+            }
+            if *max_admissible_len > DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN {
+                return Err(PccElfError::new(
+                    "E_PCC_PROOF_SCOPE_MISMATCH",
+                    format!(
+                        "proof_scope.Unbounded max_admissible_len ({max_admissible_len}) exceeds maximum admissible unbounded length {DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN}"
+                    ),
+                ));
+            }
+            if let Some(spec) = &note.unbounded_loop_spec {
+                if *max_admissible_len != spec.max_admissible_len {
+                    return Err(PccElfError::new(
+                        "E_PCC_PROOF_SCOPE_MISMATCH",
+                        format!(
+                            "proof_scope.Unbounded max_admissible_len ({max_admissible_len}) disagrees with unbounded_loop_spec.max_admissible_len ({})",
+                            spec.max_admissible_len
+                        ),
+                    ));
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// R43-P2-6: Enforce exact agreement between a v3 unbounded `.note.noble.proof`'s declared
+/// `proof_scope.Unbounded.max_admissible_len` (and optional `unbounded_loop_spec.max_admissible_len`)
+/// and the consumer-derived theorem domain `derived_max_admissible_len`. Never silently widen OR
+/// narrow a note's claimed unbounded domain into the verified receipt.
+fn validate_unbounded_note_max_admissible_len(
+    note: &NoblePccMemProofNote,
+    fn_name: &str,
+    derived_max_admissible_len: u64,
+) -> Result<(), PccElfError> {
+    let note_max = match &note.proof_scope {
+        Some(ProofScope::Unbounded { max_admissible_len }) => *max_admissible_len,
+        other => {
             return Err(PccElfError::new(
-                "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                "E_PCC_PROOF_SCOPE_MISMATCH",
                 format!(
-                    "proof_scope.Unbounded note must have empty bounded_lengths (got {:?})",
-                    note.bounded_lengths
+                    "unbounded verification for `{fn_name}` requires note proof_scope.Unbounded (got {other:?})"
                 ),
             ));
         }
-        Some(ProofScope::Unbounded {
-            max_admissible_len: _,
-        })
-        | None => {}
+    };
+    if note_max == 0 || note_max != derived_max_admissible_len {
+        return Err(PccElfError::new(
+            "E_PCC_PROOF_SCOPE_MISMATCH",
+            format!(
+                "unbounded note for `{fn_name}` claims max_admissible_len={note_max}, which disagrees with consumer-proved unbounded domain max_admissible_len={derived_max_admissible_len} (refusing silent widening/narrowing)"
+            ),
+        ));
+    }
+    if let Some(note_spec) = &note.unbounded_loop_spec {
+        if note_spec.max_admissible_len != derived_max_admissible_len {
+            return Err(PccElfError::new(
+                "E_PCC_PROOF_SCOPE_MISMATCH",
+                format!(
+                    "unbounded note for `{fn_name}` unbounded_loop_spec.max_admissible_len={} disagrees with consumer-proved unbounded domain max_admissible_len={derived_max_admissible_len}",
+                    note_spec.max_admissible_len
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -7135,6 +7253,18 @@ pub fn run_verify_mem_pcc(
                     Some(expected_ssa_blake3.clone()),
                 )
             })?;
+            validate_unbounded_note_max_admissible_len(
+                &note,
+                &ssa_fn.name,
+                spec.max_admissible_len,
+            )
+            .map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
             let scope = ProofScope::Unbounded {
                 max_admissible_len: spec.max_admissible_len,
             };
@@ -7165,6 +7295,18 @@ pub fn run_verify_mem_pcc(
         }
         ProofMode::Avx2Unbounded => {
             let spec = derive_unbounded_loop_spec(&ssa_fn).map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
+            validate_unbounded_note_max_admissible_len(
+                &note,
+                &ssa_fn.name,
+                spec.max_admissible_len,
+            )
+            .map_err(|e| {
                 verify_fail(
                     e,
                     Some(actual_text_blake3.clone()),
@@ -7207,6 +7349,18 @@ pub fn run_verify_mem_pcc(
                     Some(expected_ssa_blake3.clone()),
                 )
             })?;
+            validate_unbounded_note_max_admissible_len(
+                &note,
+                &ssa_fn.name,
+                spec.max_admissible_len,
+            )
+            .map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
             let scope = ProofScope::Unbounded {
                 max_admissible_len: spec.max_admissible_len,
             };
@@ -7237,6 +7391,18 @@ pub fn run_verify_mem_pcc(
         }
         ProofMode::RespIndexAvx512 => {
             let spec = derive_unbounded_loop_spec(&ssa_fn).map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
+            validate_unbounded_note_max_admissible_len(
+                &note,
+                &ssa_fn.name,
+                spec.max_admissible_len,
+            )
+            .map_err(|e| {
                 verify_fail(
                     e,
                     Some(actual_text_blake3.clone()),
@@ -7881,7 +8047,7 @@ fn slice_copy_u8(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
         );
         assert!(ProofMode::Avx512Unbounded.is_unbounded());
         assert!(ProofMode::Avx512Unbounded.requires_avx512bw());
-        assert!(!ProofMode::Avx512Unbounded.requires_avx2_popcnt());
+        assert!(ProofMode::Avx512Unbounded.requires_avx2_popcnt());
         assert!(ProofMode::Avx512Unbounded.is_pure_kernel_simd());
 
         // Strictly zero native axioms in Avx512Unbounded
@@ -11626,6 +11792,525 @@ fn r43_v3_loop_free(buf %b) -> i64 {
             ok_lf_until_lean.error.code, "E_PCC_LEAN_UNAVAILABLE",
             "matching v3 LoopFree note should clear all note/scope/rendering checks and reach Lean: {}",
             ok_lf_until_lean.error
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn embed_raw_note_in_elf_for_test(base_elf: &[u8], note: &NoblePccMemProofNote) -> Vec<u8> {
+        let (shentsize, shstrndx, sections) = parse_elf64_sections_minimal(base_elf).unwrap();
+        let json = serde_json::to_string(note).unwrap();
+        let owner = b"NOBLE\0";
+        let mut desc = json.into_bytes();
+        desc.push(0);
+        let mut note_payload = Vec::new();
+        note_payload.extend_from_slice(&(owner.len() as u32).to_le_bytes());
+        note_payload.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+        note_payload.extend_from_slice(&PCC_NOTE_TYPE_PROOF.to_le_bytes());
+        note_payload.extend_from_slice(owner);
+        while note_payload.len() % 4 != 0 {
+            note_payload.push(0);
+        }
+        note_payload.extend_from_slice(&desc);
+        while note_payload.len() % 4 != 0 {
+            note_payload.push(0);
+        }
+
+        #[derive(Clone)]
+        struct RawShdr {
+            sh_name: u32,
+            sh_type: u32,
+            sh_flags: u64,
+            sh_addr: u64,
+            sh_offset: u64,
+            sh_size: u64,
+            sh_link: u32,
+            sh_info: u32,
+            sh_addralign: u64,
+            sh_entsize: u64,
+        }
+        let mut shdrs: Vec<RawShdr> = sections
+            .iter()
+            .map(|s| RawShdr {
+                sh_name: s.sh_name,
+                sh_type: s.sh_type,
+                sh_flags: s.sh_flags,
+                sh_addr: s.sh_addr,
+                sh_offset: s.sh_offset,
+                sh_size: s.sh_size,
+                sh_link: s.sh_link,
+                sh_info: s.sh_info,
+                sh_addralign: s.sh_addralign,
+                sh_entsize: s.sh_entsize,
+            })
+            .collect();
+
+        let mut out = base_elf.to_vec();
+        let note_off = align_up(out.len(), 8).unwrap();
+        out.resize(note_off, 0);
+        out.extend_from_slice(&note_payload);
+
+        let mut new_shstrtab = sections[shstrndx].data.to_vec();
+        if new_shstrtab.is_empty() {
+            new_shstrtab.push(0);
+        }
+        let name_off = u32::try_from(new_shstrtab.len()).unwrap();
+        new_shstrtab.extend_from_slice(PCC_NOTE_SECTION.as_bytes());
+        new_shstrtab.push(0);
+
+        let shstr_off = align_up(out.len(), 8).unwrap();
+        out.resize(shstr_off, 0);
+        out.extend_from_slice(&new_shstrtab);
+        shdrs[shstrndx].sh_offset = shstr_off as u64;
+        shdrs[shstrndx].sh_size = new_shstrtab.len() as u64;
+
+        shdrs.push(RawShdr {
+            sh_name: name_off,
+            sh_type: SHT_NOTE,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_offset: note_off as u64,
+            sh_size: note_payload.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 4,
+            sh_entsize: 0,
+        });
+
+        let new_shoff = align_up(out.len(), 8).unwrap();
+        out.resize(new_shoff, 0);
+        let new_shnum = shdrs.len();
+        for s in &shdrs {
+            let start = out.len();
+            out.extend_from_slice(&s.sh_name.to_le_bytes());
+            out.extend_from_slice(&s.sh_type.to_le_bytes());
+            out.extend_from_slice(&s.sh_flags.to_le_bytes());
+            out.extend_from_slice(&s.sh_addr.to_le_bytes());
+            out.extend_from_slice(&s.sh_offset.to_le_bytes());
+            out.extend_from_slice(&s.sh_size.to_le_bytes());
+            out.extend_from_slice(&s.sh_link.to_le_bytes());
+            out.extend_from_slice(&s.sh_info.to_le_bytes());
+            out.extend_from_slice(&s.sh_addralign.to_le_bytes());
+            out.extend_from_slice(&s.sh_entsize.to_le_bytes());
+            while out.len() - start < shentsize {
+                out.push(0);
+            }
+        }
+        out[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
+        out[60..62].copy_from_slice(&(new_shnum as u16).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn r44_p2_5_proof_mode_isa_requirements_and_avx512_note_inference() {
+        let scalar = ProofModeIsaRequirements {
+            requires_avx2: false,
+            requires_popcnt: false,
+            requires_avx512bw: false,
+            requires_xcr0_ymm: false,
+            requires_xcr0_zmm: false,
+            requires_xcr0_opmask: false,
+        };
+        let avx2 = ProofModeIsaRequirements {
+            requires_avx2: true,
+            requires_popcnt: true,
+            requires_avx512bw: false,
+            requires_xcr0_ymm: true,
+            requires_xcr0_zmm: false,
+            requires_xcr0_opmask: false,
+        };
+        let avx512 = ProofModeIsaRequirements {
+            requires_avx2: true,
+            requires_popcnt: true,
+            requires_avx512bw: true,
+            requires_xcr0_ymm: true,
+            requires_xcr0_zmm: true,
+            requires_xcr0_opmask: true,
+        };
+
+        assert_eq!(ProofMode::Bounded.required_isa(), scalar);
+        assert_eq!(ProofMode::Unbounded.required_isa(), scalar);
+        assert_eq!(ProofMode::Avx2Unbounded.required_isa(), avx2);
+        assert_eq!(ProofMode::Avx512Unbounded.required_isa(), avx512);
+        assert_eq!(ProofMode::RespIndexAvx512.required_isa(), avx512);
+
+        for mode in [
+            ProofMode::Bounded,
+            ProofMode::Unbounded,
+            ProofMode::Avx2Unbounded,
+            ProofMode::Avx512Unbounded,
+            ProofMode::RespIndexAvx512,
+        ] {
+            let req = mode.required_isa();
+            assert_eq!(
+                mode.requires_avx2_popcnt(),
+                req.requires_avx2 && req.requires_popcnt
+            );
+            assert_eq!(mode.requires_avx512bw(), req.requires_avx512bw);
+        }
+        assert!(!ProofMode::Bounded.requires_avx2_popcnt());
+        assert!(!ProofMode::Unbounded.requires_avx2_popcnt());
+        assert!(ProofMode::Avx2Unbounded.requires_avx2_popcnt());
+        assert!(ProofMode::Avx512Unbounded.requires_avx2_popcnt());
+        assert!(ProofMode::RespIndexAvx512.requires_avx2_popcnt());
+        assert!(ProofMode::Avx512Unbounded.requires_avx512bw());
+        assert!(ProofMode::RespIndexAvx512.requires_avx512bw());
+
+        // Verify that a v3 AVX-512 note carrying BOTH `requires_avx512bw: Some(true)` AND
+        // `requires_avx2_popcnt: Some(true)` STILL classifies as `ProofMode::Avx512Unbounded`
+        // (never misclassified as `Avx2Unbounded`).
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-r44-p2-5-isa-infer-{}-{}",
+            std::process::id(),
+            MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let loop_src = r#"
+fn r44_avx512_loop(buf.u8 %input, buf %out, %n: i64) -> i64 {
+  %s = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %acc, %b
+    yield %nxt
+  }
+  buf.store %out, 0, %s
+  ret %s
+}
+"#;
+        let fn_bytes = [0xC3u8];
+        let base_elf =
+            crate::pcc_elf::build_synthetic_elf64_obj_for_test("r44_avx512_loop", &fn_bytes);
+        let ssa_path = tmp_dir.join("r44_avx512_loop.nssa");
+        fs::write(&ssa_path, loop_src).unwrap();
+
+        let avx512_note = NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+            fn_name: "r44_avx512_loop".to_string(),
+            text_bytes_hex: noble_ssa::pcc_ssa::bytes_to_hex(&fn_bytes),
+            text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            ssa_source: loop_src.to_string(),
+            ssa_blake3: hash_pcc_ssa_source(loop_src),
+            bounded_lengths: Vec::new(),
+            max_unroll: 0,
+            fuel: 0,
+            writable_buf_params: vec!["%out".to_string()],
+            lean_version: "Lean 4.35.0".to_string(),
+            verified_axioms: Vec::new(),
+            proof_cache_key: "0".repeat(64),
+            assurance_tier: PCC_MEM_ASSURANCE_TIER_AVX512_UNBOUNDED.to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+            proof_scope: Some(ProofScope::default_unbounded()),
+            unbounded_loop_spec: Some(UnboundedLoopSpec {
+                loop_bound_param: "%n".to_string(),
+                max_admissible_len: DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                max_admissible_len_str: Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN.to_string()),
+                writable_words: 1,
+                invariant_kind: PCC_AVX512_UNBOUNDED_INVARIANT_KIND.to_string(),
+            }),
+            requires_avx2_popcnt: Some(true),
+            requires_avx512bw: Some(true),
+        };
+        let elf_with_note = embed_mem_pcc_note_in_elf(&base_elf, &avx512_note).unwrap();
+        let elf_path = tmp_dir.join("r44_avx512_loop.o");
+        fs::write(&elf_path, &elf_with_note).unwrap();
+
+        // Requesting Avx2Unbounded against this note MUST fail closed with E_PCC_PROOF_SCOPE_MISMATCH
+        // because note_mode is Avx512Unbounded (requires_avx512bw checked before requires_avx2_popcnt).
+        let err_wrong_mode = run_verify_mem_pcc(&VerifyMemPccArgs {
+            elf_path: elf_path.clone(),
+            fn_name: "r44_avx512_loop".to_string(),
+            expected_ssa_path: ssa_path.clone(),
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            bounded_lengths: None,
+            max_unroll: None,
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: Some(ProofMode::Avx2Unbounded),
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("AVX-512 note with both requires_avx512bw and requires_avx2_popcnt MUST NOT classify as Avx2Unbounded");
+        assert_eq!(err_wrong_mode.error.code, "E_PCC_PROOF_SCOPE_MISMATCH");
+
+        // Requesting Avx512Unbounded clears mode matching & scope validation and reaches Lean.
+        let ok_until_lean = run_verify_mem_pcc(&VerifyMemPccArgs {
+            elf_path,
+            fn_name: "r44_avx512_loop".to_string(),
+            expected_ssa_path: ssa_path,
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            bounded_lengths: None,
+            max_unroll: None,
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: Some(ProofMode::Avx512Unbounded),
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("synthetic lean path should fail only after clearing mode & scope checks");
+        assert_eq!(
+            ok_until_lean.error.code, "E_PCC_LEAN_UNAVAILABLE",
+            "AVX-512 note with both ISA flags should clear mode/scope/rendering checks: {}",
+            ok_until_lean.error
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r44_p2_6_v3_unbounded_note_rejects_narrower_or_wider_max_admissible_len() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-r44-p2-6-unbounded-max-len-{}-{}",
+            std::process::id(),
+            MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let loop_src = r#"
+fn r44_v3_unbounded_loop(buf.u8 %input, buf %out, %n: i64) -> i64 {
+  %s = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %acc, %b
+    yield %nxt
+  }
+  buf.store %out, 0, %s
+  ret %s
+}
+"#;
+        let fn_bytes = [0xC3u8];
+        let base_elf =
+            crate::pcc_elf::build_synthetic_elf64_obj_for_test("r44_v3_unbounded_loop", &fn_bytes);
+        let ssa_path = tmp_dir.join("r44_v3_unbounded_loop.nssa");
+        fs::write(&ssa_path, loop_src).unwrap();
+
+        let make_unbounded_note = |scope_max: u64,
+                                   spec_max: Option<u64>,
+                                   invariant_kind: &str,
+                                   requires_avx2: Option<bool>,
+                                   requires_avx512: Option<bool>| {
+            NoblePccMemProofNote {
+                schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+                fn_name: "r44_v3_unbounded_loop".to_string(),
+                text_bytes_hex: noble_ssa::pcc_ssa::bytes_to_hex(&fn_bytes),
+                text_blake3: hash_pcc_text_bytes(&fn_bytes),
+                ssa_source: loop_src.to_string(),
+                ssa_blake3: hash_pcc_ssa_source(loop_src),
+                bounded_lengths: Vec::new(),
+                max_unroll: 0,
+                fuel: 0,
+                writable_buf_params: vec!["%out".to_string()],
+                lean_version: "Lean 4.35.0".to_string(),
+                verified_axioms: Vec::new(),
+                proof_cache_key: "0".repeat(64),
+                assurance_tier: PCC_MEM_ASSURANCE_TIER_UNBOUNDED.to_string(),
+                frame_condition_proved: true,
+                btv_proved: true,
+                proof_scope: Some(ProofScope::Unbounded {
+                    max_admissible_len: scope_max,
+                }),
+                unbounded_loop_spec: spec_max.map(|m| UnboundedLoopSpec {
+                    loop_bound_param: "%n".to_string(),
+                    max_admissible_len: m,
+                    max_admissible_len_str: Some(m.to_string()),
+                    writable_words: 1,
+                    invariant_kind: invariant_kind.to_string(),
+                }),
+                requires_avx2_popcnt: requires_avx2,
+                requires_avx512bw: requires_avx512,
+            }
+        };
+
+        // 1. Carrier-invalid max_admissible_len values (`0`, `> 2^62 - 1`, or scope/spec mismatch)
+        //    MUST fail closed with `E_PCC_PROOF_SCOPE_MISMATCH` in carrier validation, encoding,
+        //    AND `run_verify_mem_pcc` (even when raw note bypasses encoder)!
+        let carrier_reject_cases = [
+            ("zero max_admissible_len without spec", 0u64, None),
+            ("zero max_admissible_len with spec", 0u64, Some(0u64)),
+            (
+                "wider than 2^62-1 without spec",
+                DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN + 1,
+                None,
+            ),
+            (
+                "wider than 2^62-1 with spec",
+                DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN + 1,
+                Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN + 1),
+            ),
+            (
+                "scope/spec disagreement (full vs 1024)",
+                DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+                Some(1024u64),
+            ),
+            (
+                "scope/spec disagreement (1024 vs full)",
+                1024u64,
+                Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN),
+            ),
+        ];
+        for (idx, (label, scope_max, spec_max)) in carrier_reject_cases.iter().enumerate() {
+            let note = make_unbounded_note(
+                *scope_max,
+                *spec_max,
+                PCC_UNBOUNDED_INVARIANT_KIND,
+                None,
+                None,
+            );
+            let carrier_err = validate_mem_proof_note_carrier(&note).expect_err(&format!(
+                "carrier validation MUST reject {label}"
+            ));
+            assert_eq!(
+                carrier_err.code, "E_PCC_PROOF_SCOPE_MISMATCH",
+                "unexpected carrier error for {label}: {carrier_err}"
+            );
+            let enc_err = encode_mem_pcc_note_payload(&note).expect_err(&format!(
+                "encode_mem_pcc_note_payload MUST reject {label}"
+            ));
+            assert_eq!(enc_err.code, "E_PCC_PROOF_SCOPE_MISMATCH");
+
+            let raw_elf = embed_raw_note_in_elf_for_test(&base_elf, &note);
+            let raw_path = tmp_dir.join(format!("r44_p2_6_carrier_{idx}.o"));
+            fs::write(&raw_path, &raw_elf).unwrap();
+            let verify_err = run_verify_mem_pcc(&VerifyMemPccArgs {
+                elf_path: raw_path,
+                fn_name: "r44_v3_unbounded_loop".to_string(),
+                expected_ssa_path: ssa_path.clone(),
+                proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+                lean_bin: PathBuf::from("/nonexistent/lean"),
+                bounded_lengths: None,
+                max_unroll: None,
+                fuel: None,
+                timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+                proof_mode: None,
+                cold_verify: false,
+                independent_kernel: false,
+                trust: LeanTrustOptions::default(),
+            })
+            .expect_err(&format!("run_verify_mem_pcc MUST reject {label}"));
+            assert_eq!(
+                verify_err.error.code, "E_PCC_PROOF_SCOPE_MISMATCH",
+                "unexpected verify error for {label}: {}",
+                verify_err.error
+            );
+        }
+
+        // 2. Narrower v3 unbounded note (`max_admissible_len: 1024`) MUST NEVER be silently widened
+        //    to `2^62 - 1` by `run_verify_mem_pcc` across ALL 4 unbounded ProofModes!
+        let mode_cases = [
+            (
+                "Unbounded (no spec)",
+                ProofMode::Unbounded,
+                None,
+                PCC_UNBOUNDED_INVARIANT_KIND,
+                None,
+                None,
+            ),
+            (
+                "Unbounded (matching spec 1024)",
+                ProofMode::Unbounded,
+                Some(1024u64),
+                PCC_UNBOUNDED_INVARIANT_KIND,
+                None,
+                None,
+            ),
+            (
+                "Avx2Unbounded (matching spec 1024)",
+                ProofMode::Avx2Unbounded,
+                Some(1024u64),
+                PCC_AVX2_UNBOUNDED_INVARIANT_KIND,
+                Some(true),
+                None,
+            ),
+            (
+                "Avx512Unbounded (matching spec 1024)",
+                ProofMode::Avx512Unbounded,
+                Some(1024u64),
+                PCC_AVX512_UNBOUNDED_INVARIANT_KIND,
+                Some(true),
+                Some(true),
+            ),
+            (
+                "RespIndexAvx512 (matching spec 1024)",
+                ProofMode::RespIndexAvx512,
+                Some(1024u64),
+                PCC_RESP_INDEX_AVX512_INVARIANT_KIND,
+                Some(true),
+                Some(true),
+            ),
+        ];
+        for (idx, (label, mode, spec_max, inv_kind, req_avx2, req_avx512)) in
+            mode_cases.iter().enumerate()
+        {
+            let narrow_note =
+                make_unbounded_note(1024, *spec_max, inv_kind, *req_avx2, *req_avx512);
+            // Syntactically self-consistent narrow note passes carrier check,
+            // then MUST fail closed in `run_verify_mem_pcc` against derived 2^62 - 1!
+            let elf_with_note = embed_mem_pcc_note_in_elf(&base_elf, &narrow_note).unwrap();
+            let elf_path = tmp_dir.join(format!("r44_p2_6_narrow_{idx}.o"));
+            fs::write(&elf_path, &elf_with_note).unwrap();
+
+            for requested_mode in [None, Some(*mode)] {
+                let verify_err = run_verify_mem_pcc(&VerifyMemPccArgs {
+                    elf_path: elf_path.clone(),
+                    fn_name: "r44_v3_unbounded_loop".to_string(),
+                    expected_ssa_path: ssa_path.clone(),
+                    proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+                    lean_bin: PathBuf::from("/nonexistent/lean"),
+                    bounded_lengths: None,
+                    max_unroll: None,
+                    fuel: None,
+                    timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+                    proof_mode: requested_mode,
+                    cold_verify: false,
+                    independent_kernel: false,
+                    trust: LeanTrustOptions::default(),
+                })
+                .expect_err(&format!(
+                    "narrow v3 unbounded note (1024) MUST fail closed for {label} (requested={requested_mode:?})"
+                ));
+                assert_eq!(
+                    verify_err.error.code, "E_PCC_PROOF_SCOPE_MISMATCH",
+                    "unexpected error for {label} (requested={requested_mode:?}): {}",
+                    verify_err.error
+                );
+            }
+        }
+
+        // 3. Positive control: matching `max_admissible_len == DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN`
+        //    clears carrier validation, domain check, and Lean rendering, stopping only at the
+        //    synthetic Lean path (`E_PCC_LEAN_UNAVAILABLE`).
+        let ok_note = make_unbounded_note(
+            DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN,
+            Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN),
+            PCC_UNBOUNDED_INVARIANT_KIND,
+            None,
+            None,
+        );
+        let ok_elf = embed_mem_pcc_note_in_elf(&base_elf, &ok_note).unwrap();
+        let ok_path = tmp_dir.join("r44_p2_6_ok.o");
+        fs::write(&ok_path, &ok_elf).unwrap();
+        let ok_until_lean = run_verify_mem_pcc(&VerifyMemPccArgs {
+            elf_path: ok_path,
+            fn_name: "r44_v3_unbounded_loop".to_string(),
+            expected_ssa_path: ssa_path,
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            bounded_lengths: None,
+            max_unroll: None,
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: None,
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("synthetic lean path should fail only after passing all domain checks");
+        assert_eq!(
+            ok_until_lean.error.code, "E_PCC_LEAN_UNAVAILABLE",
+            "matching unbounded v3 note should clear all note/scope/rendering checks: {}",
+            ok_until_lean.error
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
