@@ -59,6 +59,11 @@ use crate::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 pub const PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3: &str =
     "6ddcf8098d0c318a7293d0a7703d5ae946c86154e4ae9c3893509c94cf4f977a";
 
+/// Maximum number of distinct bounded length cases permitted in `ProofMode::Bounded` (`R33 P2-3`).
+/// Enforced BEFORE Lean statement rendering in both `pcc_mem` and `pcc_report` fail-closed with
+/// `E_PCC_MEM_BOUNDED_LENGTHS_INVALID`.
+pub(crate) const MAX_MEM_BOUNDED_LENGTH_CASES: usize = 16;
+
 /// Compiled-in BLAKE3 anchor for the frozen zero-library-axiom unbounded memory semantics source closure
 /// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`).
 /// Enforced fail-closed (`E_PCC_SOURCE_CLOSURE_MISMATCH`) in `ProofMode::Unbounded` unless overridden
@@ -531,15 +536,7 @@ pub fn validate_mem_proof_note_carrier(note: &NoblePccMemProofNote) -> Result<()
     for wp in &note.writable_buf_params {
         validate_carrier_ssa_ident(wp)?;
     }
-    if note.bounded_lengths.len() > MAX_MEM_UNROLL + 1 {
-        return Err(PccElfError::new(
-            "E_PCC_INVALID_CARRIER_SYNTAX",
-            format!(
-                "bounded_lengths count ({}) exceeds carrier cap",
-                note.bounded_lengths.len()
-            ),
-        ));
-    }
+    validate_mem_bounded_lengths(&note.bounded_lengths, false)?;
     if note.bounded_lengths.iter().any(|&v| v > MAX_MEM_UNROLL as u64) {
         return Err(PccElfError::new(
             "E_PCC_INVALID_CARRIER_SYNTAX",
@@ -580,9 +577,8 @@ pub fn validate_mem_proof_note_carrier(note: &NoblePccMemProofNote) -> Result<()
         }
     }
     if let Some(ProofScope::Bounded { lengths }) = &note.proof_scope {
-        if lengths.len() > MAX_MEM_UNROLL + 1
-            || lengths.iter().any(|&v| v > MAX_MEM_UNROLL as u64)
-        {
+        validate_mem_bounded_lengths(lengths, true)?;
+        if lengths.iter().any(|&v| v > MAX_MEM_UNROLL as u64) {
             return Err(PccElfError::new(
                 "E_PCC_INVALID_CARRIER_SYNTAX",
                 "proof_scope.bounded lengths violate carrier bounds",
@@ -1978,6 +1974,7 @@ pub(crate) fn recompute_mem_stmt_blake3(
     const DETERMINISTIC_DUMMY_NONCE: &str = "00000000000000000000000000000000";
     match proof_mode {
         ProofMode::Bounded => {
+            validate_mem_bounded_lengths(bounded_lengths, ssa_fn.has_loop)?;
             let eff_bounds = compute_effective_bounded_lengths(ssa_fn, bounded_lengths);
             validate_bounded_mem_loops(ssa_fn, &eff_bounds, max_unroll)?;
             if fuel == 0 || fuel > MAX_MEM_FUEL {
@@ -3284,6 +3281,7 @@ pub fn parse_bounds_csv(raw: &str) -> Result<Vec<u64>, PccElfError> {
         }
         out.push(v);
     }
+    validate_mem_bounded_lengths(&out, false)?;
     Ok(out)
 }
 
@@ -3385,7 +3383,45 @@ pub fn compute_effective_bounded_lengths(
     }
 }
 
+/// Validate a bounded-length case list BEFORE rendering any Lean statement (`R33 P2-2/P2-3`):
+/// - When `require_non_empty` is `true`, rejects empty lists (`E_PCC_MEM_BOUNDED_LENGTHS_INVALID`)
+///   so an empty scope can never silently default to a 4-case theorem on receipt ingestion.
+/// - Rejects lists with length `> MAX_MEM_BOUNDED_LENGTH_CASES` (`E_PCC_MEM_BOUNDED_LENGTHS_INVALID`).
+/// - Rejects duplicate entries in `lengths` (`E_PCC_MEM_BOUNDED_LENGTHS_INVALID`).
+pub(crate) fn validate_mem_bounded_lengths(
+    lengths: &[u64],
+    require_non_empty: bool,
+) -> Result<(), PccElfError> {
+    if require_non_empty && lengths.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+            "bounded_lengths must be non-empty for bounded-loop proof scope",
+        ));
+    }
+    if lengths.len() > MAX_MEM_BOUNDED_LENGTH_CASES {
+        return Err(PccElfError::new(
+            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+            format!(
+                "bounded_lengths count ({}) exceeds MAX_MEM_BOUNDED_LENGTH_CASES ({MAX_MEM_BOUNDED_LENGTH_CASES})",
+                lengths.len()
+            ),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for &len in lengths {
+        if !seen.insert(len) {
+            return Err(PccElfError::new(
+                "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                format!("duplicate bounded length entry `{len}` in bounded_lengths"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates bounded-mode unroll caps and per-loop bound constraints BEFORE rendering Lean:
+/// 0. Enforces case-count budget (`<= MAX_MEM_BOUNDED_LENGTH_CASES`), non-emptiness for looping
+///    functions, and duplicate rejection (`E_PCC_MEM_BOUNDED_LENGTHS_INVALID`, `R33 P2-2/P2-3`).
 /// 1. Enforces `max_unroll <= MAX_MEM_UNROLL` and every `n` in `eff_bounds` `<= MAX_MEM_UNROLL`
 ///    (`E_PCC_BOUND_TOO_LARGE`).
 /// 2. For any function containing loops, requires every `n` in `eff_bounds` to satisfy
@@ -3403,6 +3439,7 @@ pub fn validate_bounded_mem_loops(
     eff_bounds: &[u64],
     max_unroll: usize,
 ) -> Result<(), PccElfError> {
+    validate_mem_bounded_lengths(eff_bounds, ssa_fn.has_loop)?;
     if max_unroll > MAX_MEM_UNROLL || eff_bounds.iter().any(|&n| n > MAX_MEM_UNROLL as u64) {
         return Err(PccElfError::new(
             "E_PCC_BOUND_TOO_LARGE",
@@ -3476,6 +3513,7 @@ pub fn validate_bounded_mem_loops(
 pub fn run_prove_mem_btv(args: &ProveMemBtvArgs) -> Result<ProveMemBtvReceipt, PccElfError> {
     validate_carrier_fn_name(&args.fn_name)?;
     if args.proof_mode == ProofMode::Bounded {
+        validate_mem_bounded_lengths(&args.bounded_lengths, false)?;
         if args.max_unroll > MAX_MEM_UNROLL
             || args
                 .bounded_lengths
@@ -4102,6 +4140,13 @@ pub fn run_verify_mem_pcc(
                 .bounded_lengths
                 .clone()
                 .unwrap_or_else(|| note.bounded_lengths.clone());
+            validate_mem_bounded_lengths(&raw_bounded_lengths, false).map_err(|e| {
+                verify_fail(
+                    e,
+                    Some(actual_text_blake3.clone()),
+                    Some(expected_ssa_blake3.clone()),
+                )
+            })?;
             if raw_bounded_lengths.iter().any(|&n| n > MAX_MEM_UNROLL as u64) {
                 return Err(verify_fail(
                     PccElfError::new(
@@ -5625,5 +5670,72 @@ fn dual_same(buf.u8 %input, %n: i64) -> i64 {
             ProofMode::RespIndexAvx512.proved_symbolic_step_bound(),
             Some("600 + 10*n")
         );
+    }
+
+    #[test]
+    fn r33_p2_2_p2_3_bounded_lengths_reject_empty_duplicates_and_over_budget_before_rendering() {
+        let loop_src = r#"
+fn bounded_scan(buf.u8 %input, %n: i64) -> i64 {
+  %s = iterate %n (%i, %a = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %a, %b
+    yield %nxt
+  }
+  ret %s
+}
+"#;
+        let loop_fn = parse_pcc_mem_ssa_function(loop_src, "bounded_scan").expect("parse loop fn");
+
+        // 1. Empty bounded lengths on a looping function MUST fail closed BEFORE rendering
+        //    (never silently defaulting to a 4-case `[0, 1, 2, 4]` theorem!).
+        let err_empty_recompute =
+            recompute_mem_stmt_blake3(ProofMode::Bounded, &[0xc3], &loop_fn, &[], 4, 256)
+                .expect_err("empty bounded_lengths on looping fn must fail closed");
+        assert_eq!(err_empty_recompute.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
+        let err_empty_validate = validate_bounded_mem_loops(&loop_fn, &[], 4)
+            .expect_err("empty eff_bounds on looping fn must fail closed");
+        assert_eq!(err_empty_validate.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
+
+        // 2. Duplicate entries MUST fail closed BEFORE rendering!
+        let err_dup_recompute = recompute_mem_stmt_blake3(
+            ProofMode::Bounded,
+            &[0xc3],
+            &loop_fn,
+            &[0, 1, 1, 2],
+            4,
+            256,
+        )
+        .expect_err("duplicate bounded_lengths must fail closed");
+        assert_eq!(err_dup_recompute.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
+        let err_dup_csv = parse_bounds_csv("0,1,2,1")
+            .expect_err("duplicate --bounds CSV must fail closed");
+        assert_eq!(err_dup_csv.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
+
+        // 3. Case count exceeding `MAX_MEM_BOUNDED_LENGTH_CASES` (16) MUST fail closed BEFORE rendering!
+        let over_budget: Vec<u64> = (0..=(MAX_MEM_BOUNDED_LENGTH_CASES as u64)).collect();
+        assert_eq!(over_budget.len(), MAX_MEM_BOUNDED_LENGTH_CASES + 1);
+        let err_budget_recompute = recompute_mem_stmt_blake3(
+            ProofMode::Bounded,
+            &[0xc3],
+            &loop_fn,
+            &over_budget,
+            MAX_MEM_BOUNDED_LENGTH_CASES + 1,
+            256,
+        )
+        .expect_err("> 16 bounded_lengths must fail closed");
+        assert_eq!(err_budget_recompute.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
+        let over_csv = over_budget
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let err_budget_csv = parse_bounds_csv(&over_csv)
+            .expect_err("> 16 --bounds CSV must fail closed");
+        assert_eq!(err_budget_csv.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
+
+        // 4. Positive control: exactly `MAX_MEM_BOUNDED_LENGTH_CASES` (16) distinct lengths pass!
+        let at_budget: Vec<u64> = (0..(MAX_MEM_BOUNDED_LENGTH_CASES as u64)).collect();
+        validate_bounded_mem_loops(&loop_fn, &at_budget, MAX_MEM_BOUNDED_LENGTH_CASES)
+            .expect("16 distinct bounded lengths within max_unroll must pass");
     }
 }

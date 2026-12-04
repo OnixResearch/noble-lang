@@ -243,6 +243,66 @@ impl StoreWorldProgram {
     }
 }
 
+/// Construct the canonical structural `StoreWorldSsaProgram` descriptor for a built-in
+/// `StoreWorldProgram` (`wire_echo_be` or `kv_wire_tx`) so `--register-store` can persist
+/// exact `(program, canonical_name, frame_bytes, static_stack_bytes, callees, stmt_blake3,
+/// body_subranges)` into a hash-pinned `StoreWorldCalleeStore` (`R33 P2-4`).
+pub fn canonical_builtin_store_world_ssa_program(
+    program: StoreWorldProgram,
+) -> Result<StoreWorldSsaProgram, PccElfError> {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let src = match program {
+        StoreWorldProgram::WireEchoBe => {
+            let mut s = String::from(
+                "fn wire_echo_be(buf.u8 %a, %b: i64, buf.u8 %c, %d: i64) -> i64 {\n",
+            );
+            for i in 0..8 {
+                s.push_str(&format!("  %t{i} = const {i}\n"));
+            }
+            s.push_str("  ret %t7\n}\n");
+            s
+        }
+        StoreWorldProgram::KvWireTx => {
+            let fnv_ssa = &reg
+                .get_builtin(BuiltinCalleeKind::Fnv1aHashU8)
+                .ssa_blake3;
+            let beq_ssa = &reg
+                .get_builtin(BuiltinCalleeKind::BytesEqAvx512)
+                .ssa_blake3;
+            let mut s = String::from(
+                "fn kv_wire_tx(buf.u8 %tbl, %mask: i64, buf.u8 %frm, %len: i64) -> i64 {\n",
+            );
+            s.push_str(&format!("  %h = call @fnv1a_hash_u8#{fnv_ssa}(%frm, %len)\n"));
+            s.push_str(&format!(
+                "  %eq = call @bytes_eq_avx512#{beq_ssa}(%frm, %frm, %len)\n"
+            ));
+            for i in 0..38 {
+                s.push_str(&format!("  %t{i} = const {i}\n"));
+            }
+            s.push_str("  ret %eq\n}\n");
+            s
+        }
+    };
+    let parsed = parse_store_world_ssa_with_sw_store(&src, &reg, None)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    if parsed.frame_bytes() != program.expected_frame_bytes()
+        || parsed.static_stack_bound_bytes() != program.expected_static_stack_bound_bytes()
+    {
+        return Err(PccElfError::new(
+            "E_PCC_SW_CALLEE_BINDING_MISMATCH",
+            format!(
+                "internal built-in `{}` descriptor frame/stack ({}/{}) disagrees with canonical ({}/{})",
+                program.canonical_name(),
+                parsed.frame_bytes(),
+                parsed.static_stack_bound_bytes(),
+                program.expected_frame_bytes(),
+                program.expected_static_stack_bound_bytes()
+            ),
+        ));
+    }
+    Ok(parsed)
+}
+
 /// Collect verifier-emitted canonical call-site entries (`site_0`, `site_1`, ...) for a built-in
 /// `StoreWorldProgram` (R23 P1 #1).
 pub fn collect_verified_store_world_builtin_call_sites(
@@ -1522,6 +1582,15 @@ fn authenticate_transitive_sw_callees(
                     ),
                 )
             })?;
+        if !rec.program.starts_with("ssa:") {
+            return Err(PccElfError::new(
+                "E_PCC_SW_CALLEE_BINDING_MISMATCH",
+                format!(
+                    "StoreWorld callee `{}` (program=`{}`) is a built-in program record and cannot be bound as an `ssa:*` call_sw AST callee",
+                    rec.canonical_name, rec.program
+                ),
+            ));
+        }
         let admitted = verify_and_read_sw_callee_olean_binding_with_trust(
             rec,
             expected_semantics_blake3,
@@ -1797,31 +1866,43 @@ fn resolve_dest_store_prior_pin(
     }
 }
 
+/// Parameters for serialized, CAS-checked transactional publication of a verified `StoreWorld`
+/// record (`ssa:*` OR canonical built-in `wire_echo_be` / `kv_wire_tx`, `R33 P2-4`).
+pub(crate) struct PublishStoreWorldRecordParams<'a> {
+    pub register_store_path: &'a Path,
+    pub program: &'a str,
+    pub canon_ids: &'a CanonicalStoreWorldCalleeIds,
+    pub verified_olean: &'a VerifiedOleanBytes,
+    pub parsed: &'a StoreWorldSsaProgram,
+    pub linked_image_bytes: &'a [u8],
+    pub callee_target_offsets: Vec<(usize, usize)>,
+    pub body_subranges: Vec<CodeBodySubrange>,
+    pub stmt_blake3: &'a str,
+    pub semantics_blake3: &'a str,
+    pub trust_model: &'a str,
+    pub prior_pin: &'a StoreWorldPriorPin,
+}
+
 /// Serialized, CAS-checked transactional publication of a newly dual-kernel-verified `StoreWorld`
-/// callee's `.olean`, cryptographic binding sidecar, and updated store index (R8 P1 #2 + R9 P1 #3 + R10 P1-1):
-/// 1. Acquires an exclusive `StoreWorldStoreLock` in the canonical store directory (RAII drop).
-/// 2. Under lock, loads the existing store index + `prior_index_blake3`, enforces R10 P1-1
-///    destination provenance (`E_PCC_DEST_STORE_PIN_REQUIRED` / `E_PCC_DEST_STORE_PIN_MISMATCH`),
-///    and dry-runs `register_record` + `verify_recursive_dependencies` BEFORE touching any object!
-/// 3. Publishes immutable `.olean` and `.olean.binding.json` with atomic no-replace `hard_link`
-///    from unique exclusive temp files (never overwriting an existing differing object).
-/// 4. Commits the updated index via `StoreWorldCalleeStore::commit_atomic_cas_with_lock`,
-///    re-verifying on-disk index digest STILL equals `prior_pin` before ONE atomic rename, and
-///    returns `(record, contract_digest, store_index_blake3)`.
-#[allow(clippy::too_many_arguments)]
-fn publish_verified_sw_callee_to_store(
-    register_store_path: &Path,
-    canon_ids: &CanonicalStoreWorldCalleeIds,
-    verified_olean: &VerifiedOleanBytes,
-    parsed: &StoreWorldSsaProgram,
-    linked_image_bytes: &[u8],
-    callee_target_offsets: Vec<(usize, usize)>,
-    body_subranges: Vec<CodeBodySubrange>,
-    stmt_blake3: &str,
-    semantics_blake3: &str,
-    trust_model: &str,
-    prior_pin: &StoreWorldPriorPin,
+/// record (`ssa:*` or built-in `wire_echo_be`/`kv_wire_tx`), `.olean`, cryptographic binding
+/// sidecar, and updated store index (`R8 P1 #2 + R9 P1 #3 + R10 P1-1 + R33 P2-4`).
+pub(crate) fn publish_store_world_record(
+    params: PublishStoreWorldRecordParams<'_>,
 ) -> Result<(StoreWorldCalleeRecord, String, String), PccElfError> {
+    let PublishStoreWorldRecordParams {
+        register_store_path,
+        program,
+        canon_ids,
+        verified_olean,
+        parsed,
+        linked_image_bytes,
+        callee_target_offsets,
+        body_subranges,
+        stmt_blake3,
+        semantics_blake3,
+        trust_model,
+        prior_pin,
+    } = params;
     let (store_json_rel, store_root_dir) =
         StoreWorldCalleeStore::resolve_store_paths(register_store_path);
     fs::create_dir_all(&store_root_dir).map_err(|e| {
@@ -1897,7 +1978,7 @@ fn publish_verified_sw_callee_to_store(
             callee_target_offsets,
             parsed_prog: Box::new(parsed.clone()),
         },
-        program: format!("ssa:{}", parsed.fn_name()),
+        program: program.to_string(),
         canonical_name: parsed.fn_name().to_string(),
         depth: parsed.depth(),
         arity: parsed.arity(),
@@ -3748,6 +3829,11 @@ fn render_store_world_pcc_lean_module_inner(
     if let Some((canon_ids, raw_linked_hash, arity)) = export_lifted {
         let ns = canon_ids.lean_module();
         out.push_str(&format!("end {ns}\n\n"));
+        let (prog_ref, entry_pre_ref) = if parsed_defs.is_some() {
+            (format!("{ns}.{prog_ident}"), format!("{ns}.{entry_pre_ident}"))
+        } else {
+            (prog_ident.to_string(), entry_pre_ident.to_string())
+        };
         let fn_ident = canon_ids.lean_callee_fn();
         let contract_thm = canon_ids.lean_contract_theorem();
         let frame_thm = canon_ids.lean_frame_theorem();
@@ -3761,11 +3847,11 @@ fn render_store_world_pcc_lean_module_inner(
              \x20\x20\x20\x20\"{raw_linked_hash}\"\n\
              \x20\x20\x20\x20{arity}\n\
              \x20\x20\x20\x20targetOff\n\
-             \x20\x20\x20\x20{ns}.{prog_ident}\n\
+             \x20\x20\x20\x20{prog_ref}\n\
              \x20\x20\x20\x20({ns}.swLinkedCallees ymmInit zmmHiInit kInit)\n\
              \x20\x20\x20\x20{ns}.swCallerChunks\n\
              \x20\x20\x20\x20{ns}.swLinkedImageChunks\n\
-             \x20\x20\x20\x20{ns}.{entry_pre_ident}\n\
+             \x20\x20\x20\x20{entry_pre_ref}\n\
              \x20\x20\x20\x20{ns}.swPreMap\n\
              \x20\x20\x20\x20rfl\n\
              \x20\x20\x20\x20({ns}.sw_validate_linked ymmInit zmmHiInit kInit)\n\
@@ -3808,7 +3894,7 @@ fn render_store_world_pcc_lean_module_inner(
              \x20\x20\x20\x20∃ (steps totalSteps : Nat) (post : CallLinkState),\n\
              \x20\x20\x20\x20\x20\x20ExecStoreWorldLinkedWithRes swc.linked.calleeBytes ({ns}.swLinkedCallees ymmInit zmmHiInit kInit) havoc steps totalSteps\n\
              \x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable swc.linked.contract.calleeStackBytes stackMem0) post ∧\n\
-             \x20\x20\x20\x20\x20\x20steps ≤ swStepBound {ns}.{prog_ident} (({ns}.swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) init ∧\n\
+             \x20\x20\x20\x20\x20\x20steps ≤ swStepBound {prog_ref} (({ns}.swLinkedCallees ymmInit zmmHiInit kInit).map LinkedCallee.toLinkEntry) init ∧\n\
              \x20\x20\x20\x20\x20\x20totalSteps ≤ swc.linked.contract.calleeStepBound init.rdi init.rsi init.rdx init.rcx init.mem0 ∧\n\
              \x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
              \x20\x20\x20\x20\x20\x20post.rax = swc.linked.contract.specRet init.rdi init.rsi init.rdx init.rcx init.mem0 ∧\n\
@@ -3823,11 +3909,11 @@ fn render_store_world_pcc_lean_module_inner(
              \x20\x20\x20\x20\"{raw_linked_hash}\"\n\
              \x20\x20\x20\x20{arity}\n\
              \x20\x20\x20\x20targetOff\n\
-             \x20\x20\x20\x20{ns}.{prog_ident}\n\
+             \x20\x20\x20\x20{prog_ref}\n\
              \x20\x20\x20\x20({ns}.swLinkedCallees ymmInit zmmHiInit kInit)\n\
              \x20\x20\x20\x20{ns}.swCallerChunks\n\
              \x20\x20\x20\x20{ns}.swLinkedImageChunks\n\
-             \x20\x20\x20\x20{ns}.{entry_pre_ident}\n\
+             \x20\x20\x20\x20{entry_pre_ref}\n\
              \x20\x20\x20\x20{ns}.swPreMap\n\
              \x20\x20\x20\x20rfl\n\
              \x20\x20\x20\x20({ns}.sw_validate_linked ymmInit zmmHiInit kInit)\n\
@@ -5438,15 +5524,10 @@ pub fn run_verify_store_world_pcc_with_registration(
         admitted_sw_oleans,
         register_canon_ids,
         lean_src,
+        stmt_blake3,
         binding_theorems,
     ) = match &args.spec {
         StoreWorldVerifySpec::Builtin(program) => {
-            if args.register_store.is_some() {
-                return Err(PccElfError::new(
-                    "E_PCC_REGISTER_REQUIRES_SSA",
-                    "--register-store requires --ssa <FILE.nssa> (cannot register built-in --program)",
-                ));
-            }
             let symbol = args
                 .elf_symbol
                 .as_deref()
@@ -5456,12 +5537,46 @@ pub fn run_verify_store_world_pcc_with_registration(
                 validate_store_world_witness(*program, &witness, slice.bytes.len())?;
             let caller_bytes = &slice.bytes[..witness.caller_len];
             let linked_image_bytes = &slice.bytes[..];
-            let lean_src = render_store_world_pcc_lean_module(
+            let canonical_lean_src = render_store_world_pcc_lean_module(
                 *program,
                 caller_bytes,
                 linked_image_bytes,
                 &verified_callees,
             )?;
+            let canonical_stmt_blake3 =
+                blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, canonical_lean_src.as_bytes());
+            let (parsed_opt, register_canon_ids, lean_src) = if args.register_store.is_some() {
+                let parsed = canonical_builtin_store_world_ssa_program(*program)?;
+                let raw_linked_hash = blake3::hash(linked_image_bytes).to_hex().to_string();
+                let raw_linked_hash_hex = Blake3Hex::parse(&raw_linked_hash)
+                    .map_err(|e| PccElfError::new(e.code, e.message))?;
+                let linked_text_b3 = hash_pcc_text_bytes(linked_image_bytes);
+                let core_digest = compute_store_world_contract_core_digest(
+                    &parsed,
+                    &raw_linked_hash,
+                    &linked_text_b3,
+                );
+                let canon_ids = CanonicalStoreWorldCalleeIds::from_identity_hashes(
+                    &core_digest,
+                    &linked_text_b3,
+                    &semantics_blake3,
+                )?;
+                let (lifted_src, _) = render_store_world_pcc_lean_module_inner(
+                    None,
+                    program.lean_prog_ident(),
+                    program.lean_entry_pre_ident(),
+                    program.expected_static_stack_bound_bytes(),
+                    caller_bytes,
+                    linked_image_bytes,
+                    &verified_callees,
+                    &BTreeMap::new(),
+                    None,
+                    Some((&canon_ids, &raw_linked_hash_hex, parsed.arity())),
+                )?;
+                (Some(parsed), Some(canon_ids), lifted_src)
+            } else {
+                (None, None, canonical_lean_src)
+            };
             (
                 program.canonical_name().to_string(),
                 symbol.to_string(),
@@ -5469,10 +5584,11 @@ pub fn run_verify_store_world_pcc_with_registration(
                 program.canonical_name().to_string(),
                 slice,
                 verified_callees,
-                None,
+                parsed_opt,
                 Vec::new(),
-                None,
+                register_canon_ids,
                 lean_src,
+                canonical_stmt_blake3,
                 Vec::new(),
             )
         }
@@ -5536,6 +5652,7 @@ pub fn run_verify_store_world_pcc_with_registration(
                         .as_ref()
                         .map(|ids| (ids, &raw_linked_hash_hex)),
                 )?;
+            let ssa_stmt_blake3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
             let tag: String = parsed
                 .fn_name()
                 .chars()
@@ -5559,6 +5676,7 @@ pub fn run_verify_store_world_pcc_with_registration(
                 admitted_sw_oleans,
                 register_canon_ids,
                 lean_src,
+                ssa_stmt_blake3,
                 binding_theorems,
             )
         }
@@ -5566,7 +5684,6 @@ pub fn run_verify_store_world_pcc_with_registration(
     let vaddr_start = verified_slice.vaddr_start;
     let linked_image_bytes = &verified_slice.bytes[..];
 
-    let stmt_blake3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_src.as_bytes());
     let verified_toolchain = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
     let sandbox = StoreWorldSandbox::create(&sandbox_tag)?;
     let (verified_base_oleans, base_oleans_authenticated) = ensure_store_world_oleans(
@@ -5769,19 +5886,21 @@ pub fn run_verify_store_world_pcc_with_registration(
                 "missing preflight StoreWorldPriorPin for --register-store",
             )
         })?;
-        let (rec, contract_digest, store_index_blake3) = publish_verified_sw_callee_to_store(
-            reg_store_path,
-            canon_ids,
-            &verified_olean,
-            parsed,
-            linked_image_bytes,
-            callee_target_offsets,
-            body_subranges,
-            &stmt_blake3,
-            &semantics_blake3,
-            &trust_model,
-            prior_pin,
-        )?;
+        let (rec, contract_digest, store_index_blake3) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: reg_store_path,
+                program: &program_label,
+                canon_ids,
+                verified_olean: &verified_olean,
+                parsed,
+                linked_image_bytes,
+                callee_target_offsets,
+                body_subranges,
+                stmt_blake3: &stmt_blake3,
+                semantics_blake3: &semantics_blake3,
+                trust_model: &trust_model,
+                prior_pin,
+            })?;
         Some(RegisteredStoreWorldCalleeReceipt {
             lean_module: canon_ids.lean_module().to_string(),
             olean_blake3: olean_b3,
@@ -6675,20 +6794,22 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
         }];
         let stmt_a_b3 = blake3::hash(b"test:sw:stmt:a").to_hex().to_string();
         let stmt_b_b3 = blake3::hash(b"test:sw:stmt:b").to_hex().to_string();
-        let (rec_a, _cd_a, store_b3_a) = publish_verified_sw_callee_to_store(
-            &reg_dir,
-            &ids_a,
-            &vo_a,
-            &prog_a,
-            &shared_bytes,
-            Vec::new(),
-            shared_subranges.clone(),
-            &stmt_a_b3,
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &StoreWorldPriorPin::Absent,
-        )
-        .expect("publish A into absent destination");
+        let (rec_a, _cd_a, store_b3_a) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &reg_dir,
+                program: &format!("ssa:{}", prog_a.fn_name()),
+                canon_ids: &ids_a,
+                verified_olean: &vo_a,
+                parsed: &prog_a,
+                linked_image_bytes: &shared_bytes,
+                callee_target_offsets: Vec::new(),
+                body_subranges: shared_subranges.clone(),
+                stmt_blake3: &stmt_a_b3,
+                semantics_blake3: sem_b3,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+                prior_pin: &StoreWorldPriorPin::Absent,
+            })
+            .expect("publish A into absent destination");
         assert_eq!(store_b3_a.len(), 64);
 
         // R10 P1-1: preflight resolver rejects nonempty destination without a pin (`E_PCC_DEST_STORE_PIN_REQUIRED`)
@@ -6704,19 +6825,20 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
         .expect_err("absent pin on nonempty destination MUST fail with E_PCC_DEST_STORE_PIN_MISMATCH");
         assert_eq!(err_dest_absent.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
         // Under lock, publishing with `StoreWorldPriorPin::Absent` against nonempty destination ALSO fails closed!
-        let err_dest_absent_lock = publish_verified_sw_callee_to_store(
-            &reg_dir,
-            &ids_b,
-            &vo_b,
-            &prog_b,
-            &shared_bytes,
-            Vec::new(),
-            shared_subranges.clone(),
-            &stmt_b_b3,
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &StoreWorldPriorPin::Absent,
-        )
+        let err_dest_absent_lock = publish_store_world_record(PublishStoreWorldRecordParams {
+            register_store_path: &reg_dir,
+            program: &format!("ssa:{}", prog_b.fn_name()),
+            canon_ids: &ids_b,
+            verified_olean: &vo_b,
+            parsed: &prog_b,
+            linked_image_bytes: &shared_bytes,
+            callee_target_offsets: Vec::new(),
+            body_subranges: shared_subranges.clone(),
+            stmt_blake3: &stmt_b_b3,
+            semantics_blake3: sem_b3,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+            prior_pin: &StoreWorldPriorPin::Absent,
+        })
         .expect_err("absent pin on nonempty destination MUST fail with E_PCC_DEST_STORE_PIN_MISMATCH");
         assert_eq!(err_dest_absent_lock.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
 
@@ -6727,20 +6849,22 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
             None,
         )
         .expect("resolve exact pin A");
-        let (rec_b, _cd_b, store_b3_b) = publish_verified_sw_callee_to_store(
-            &reg_dir,
-            &ids_b,
-            &vo_b,
-            &prog_b,
-            &shared_bytes,
-            Vec::new(),
-            shared_subranges.clone(),
-            &stmt_b_b3,
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &pin_a,
-        )
-        .expect("publish B with matching exact prior destination pin");
+        let (rec_b, _cd_b, store_b3_b) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &reg_dir,
+                program: &format!("ssa:{}", prog_b.fn_name()),
+                canon_ids: &ids_b,
+                verified_olean: &vo_b,
+                parsed: &prog_b,
+                linked_image_bytes: &shared_bytes,
+                callee_target_offsets: Vec::new(),
+                body_subranges: shared_subranges.clone(),
+                stmt_blake3: &stmt_b_b3,
+                semantics_blake3: sem_b3,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+                prior_pin: &pin_a,
+            })
+            .expect("publish B with matching exact prior destination pin");
         assert_ne!(store_b3_a, store_b3_b);
 
         let (loaded_store, loaded_b3) =
@@ -6793,19 +6917,20 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
         let vo_conflict =
             VerifiedOleanBytes::from_private_sandbox_build(&olean_conflict_src).unwrap();
         let pin_b = StoreWorldPriorPin::Exact(Blake3Hex::parse(&store_b3_b).unwrap());
-        let err_conflict = publish_verified_sw_callee_to_store(
-            &reg_dir,
-            &ids_a,
-            &vo_conflict,
-            &prog_a,
-            &shared_bytes,
-            Vec::new(),
-            shared_subranges.clone(),
-            &stmt_a_b3,
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &pin_b,
-        )
+        let err_conflict = publish_store_world_record(PublishStoreWorldRecordParams {
+            register_store_path: &reg_dir,
+            program: &format!("ssa:{}", prog_a.fn_name()),
+            canon_ids: &ids_a,
+            verified_olean: &vo_conflict,
+            parsed: &prog_a,
+            linked_image_bytes: &shared_bytes,
+            callee_target_offsets: Vec::new(),
+            body_subranges: shared_subranges.clone(),
+            stmt_blake3: &stmt_a_b3,
+            semantics_blake3: sem_b3,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+            prior_pin: &pin_b,
+        })
         .expect_err("conflicting registration for existing identity MUST fail");
         assert_eq!(err_conflict.code, "E_SW_STORE_HASH_MISMATCH");
         // Verify existing A is 100% undamaged and still authenticates cleanly!
@@ -6832,20 +6957,22 @@ fn bump_a_alpha_renamed(buf.u8 %st, %d: i64) -> i64 {
             noble_ssa::nssa_store_world_ir::parse_store_world_ssa(src_contract_a_renamed, &reg)
                 .expect("parse A renamed");
         assert_eq!(prog_a_ren.ssa_blake3(), prog_a.ssa_blake3());
-        let (_rec_a_ren, _cd_a_ren, _sb3_ren) = publish_verified_sw_callee_to_store(
-            &reg_dir,
-            &ids_a,
-            &vo_a,
-            &prog_a_ren,
-            &shared_bytes,
-            Vec::new(),
-            shared_subranges.clone(),
-            &stmt_a_b3,
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &pin_b,
-        )
-        .expect("alpha-renamed re-registration MUST succeed idempotently");
+        let (_rec_a_ren, _cd_a_ren, _sb3_ren) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &reg_dir,
+                program: &format!("ssa:{}", prog_a_ren.fn_name()),
+                canon_ids: &ids_a,
+                verified_olean: &vo_a,
+                parsed: &prog_a_ren,
+                linked_image_bytes: &shared_bytes,
+                callee_target_offsets: Vec::new(),
+                body_subranges: shared_subranges.clone(),
+                stmt_blake3: &stmt_a_b3,
+                semantics_blake3: sem_b3,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+                prior_pin: &pin_b,
+            })
+            .expect("alpha-renamed re-registration MUST succeed idempotently");
         verify_and_read_sw_callee_olean_binding_with_trust(&rec_a, sem_b3, &strict)
             .expect("existing A MUST remain valid after alpha-renamed re-registration");
 
@@ -6984,39 +7111,42 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
 
         // R10 P1-1: Prior-index mismatch MUST fail closed with E_PCC_DEST_STORE_PIN_MISMATCH!
         let stale_pin = StoreWorldPriorPin::Exact(Blake3Hex::parse(&"ff".repeat(32)).unwrap());
-        let err_cas = publish_verified_sw_callee_to_store(
-            &reg_dir,
-            &ids_a,
-            &vo_a,
-            &prog_a,
-            &shared_bytes,
-            Vec::new(),
-            shared_subranges.clone(),
-            &stmt_a_b3,
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &stale_pin,
-        )
+        let err_cas = publish_store_world_record(PublishStoreWorldRecordParams {
+            register_store_path: &reg_dir,
+            program: &format!("ssa:{}", prog_a.fn_name()),
+            canon_ids: &ids_a,
+            verified_olean: &vo_a,
+            parsed: &prog_a,
+            linked_image_bytes: &shared_bytes,
+            callee_target_offsets: Vec::new(),
+            body_subranges: shared_subranges.clone(),
+            stmt_blake3: &stmt_a_b3,
+            semantics_blake3: sem_b3,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+            prior_pin: &stale_pin,
+        })
         .expect_err("stale prior-index pin MUST fail closed");
         assert_eq!(err_cas.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
 
         // R11 P1 #1: Same-path destination index disappearing between preflight and locked commit
         // MUST fail closed with `E_PCC_DEST_STORE_PIN_MISMATCH` and NEVER weaken to `Absent`!
         let vanish_dir = sandbox.cwd.join("sw_store_vanish");
-        let (_rec_v, _cd_v, store_b3_v) = publish_verified_sw_callee_to_store(
-            &vanish_dir,
-            &ids_a,
-            &vo_a,
-            &prog_a,
-            &shared_bytes,
-            Vec::new(),
-            shared_subranges.clone(),
-            &stmt_a_b3,
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &StoreWorldPriorPin::Absent,
-        )
-        .expect("seed vanish store");
+        let (_rec_v, _cd_v, store_b3_v) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &vanish_dir,
+                program: &format!("ssa:{}", prog_a.fn_name()),
+                canon_ids: &ids_a,
+                verified_olean: &vo_a,
+                parsed: &prog_a,
+                linked_image_bytes: &shared_bytes,
+                callee_target_offsets: Vec::new(),
+                body_subranges: shared_subranges.clone(),
+                stmt_blake3: &stmt_a_b3,
+                semantics_blake3: sem_b3,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+                prior_pin: &StoreWorldPriorPin::Absent,
+            })
+            .expect("seed vanish store");
         let preflight_same_path_pin =
             resolve_dest_store_prior_pin(Some(&store_b3_v), None, Some(&store_b3_v))
                 .expect("preflight same-path pin resolves to Exact");
@@ -7031,19 +7161,20 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
         // Simulate destination index disappearing between preflight and commit:
         let (vanish_json, _) = StoreWorldCalleeStore::resolve_store_paths(&vanish_dir);
         fs::remove_file(&vanish_json).expect("remove destination index between preflight and commit");
-        let err_vanished = publish_verified_sw_callee_to_store(
-            &vanish_dir,
-            &ids_b,
-            &vo_b,
-            &prog_b,
-            &shared_bytes,
-            Vec::new(),
-            shared_subranges,
-            &stmt_b_b3,
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &preflight_same_path_pin,
-        )
+        let err_vanished = publish_store_world_record(PublishStoreWorldRecordParams {
+            register_store_path: &vanish_dir,
+            program: &format!("ssa:{}", prog_b.fn_name()),
+            canon_ids: &ids_b,
+            verified_olean: &vo_b,
+            parsed: &prog_b,
+            linked_image_bytes: &shared_bytes,
+            callee_target_offsets: Vec::new(),
+            body_subranges: shared_subranges,
+            stmt_blake3: &stmt_b_b3,
+            semantics_blake3: sem_b3,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+            prior_pin: &preflight_same_path_pin,
+        })
         .expect_err("disappeared same-path destination index MUST fail closed with E_PCC_DEST_STORE_PIN_MISMATCH");
         assert_eq!(err_vanished.code, "E_PCC_DEST_STORE_PIN_MISMATCH");
         assert!(
@@ -7289,23 +7420,25 @@ fn sw_child_eq(buf.u8 %a, buf.u8 %b, %n: i64) -> i64 {{
         fs::write(&olean_tmp, b"SYNTH_CHILD_OLEAN").expect("write synth olean");
         let vo_child = VerifiedOleanBytes::from_private_sandbox_build(&olean_tmp).expect("vo");
         let reg_dir = sandbox.cwd.join("sw_store_isa");
-        let (child_rec, _cd, _sb3) = publish_verified_sw_callee_to_store(
-            &reg_dir,
-            &child_ids,
-            &vo_child,
-            &child_prog,
-            &child_bytes,
-            vec![(0, 16)],
-            vec![CodeBodySubrange {
-                start_offset: 0,
-                end_offset: child_bytes.len() as u64,
-            }],
-            blake3::hash(b"test:sw:child:stmt").to_hex().as_str(),
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &StoreWorldPriorPin::Absent,
-        )
-        .expect("publish child sw record");
+        let (child_rec, _cd, _sb3) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &reg_dir,
+                program: &format!("ssa:{}", child_prog.fn_name()),
+                canon_ids: &child_ids,
+                verified_olean: &vo_child,
+                parsed: &child_prog,
+                linked_image_bytes: &child_bytes,
+                callee_target_offsets: vec![(0, 16)],
+                body_subranges: vec![CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: child_bytes.len() as u64,
+                }],
+                stmt_blake3: blake3::hash(b"test:sw:child:stmt").to_hex().as_str(),
+                semantics_blake3: sem_b3,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+                prior_pin: &StoreWorldPriorPin::Absent,
+            })
+            .expect("publish child sw record");
         assert_eq!(child_rec.isa_required, IsaRequirement::Avx512BwZmmXcr0);
 
         let (loaded_store, _store_b3) =
@@ -7550,20 +7683,22 @@ fn kv_inner_leaf(buf.u8 %state, %delta: i64) -> i64 {
         );
 
         let store_dir = sandbox.cwd.join("sw_store_depth3");
-        let (d1_rec, _cd1, store_b3_1) = publish_verified_sw_callee_to_store(
-            &store_dir,
-            &d1_ids,
-            &vo_d1,
-            &d1_prog,
-            &d1_bytes,
-            Vec::new(),
-            d1_subranges,
-            blake3::hash(b"test:sw:d1:stmt").to_hex().as_str(),
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &StoreWorldPriorPin::Absent,
-        )
-        .expect("publish depth-1 leaf");
+        let (d1_rec, _cd1, store_b3_1) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &store_dir,
+                program: &format!("ssa:{}", d1_prog.fn_name()),
+                canon_ids: &d1_ids,
+                verified_olean: &vo_d1,
+                parsed: &d1_prog,
+                linked_image_bytes: &d1_bytes,
+                callee_target_offsets: Vec::new(),
+                body_subranges: d1_subranges,
+                stmt_blake3: blake3::hash(b"test:sw:d1:stmt").to_hex().as_str(),
+                semantics_blake3: sem_b3,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+                prior_pin: &StoreWorldPriorPin::Absent,
+            })
+            .expect("publish depth-1 leaf");
         let (store_1, _) =
             StoreWorldCalleeStore::load_from_path_with_blake3(&store_dir).expect("reload store 1");
 
@@ -7641,20 +7776,22 @@ fn kv_batch_apply(buf.u8 %state, %delta: i64) -> i64 {{
         fs::write(&d2_olean, b"D2_FAKE_OLEAN").unwrap();
         let vo_d2 = VerifiedOleanBytes::from_private_sandbox_build(&d2_olean).unwrap();
         let pin_1 = StoreWorldPriorPin::Exact(Blake3Hex::parse(&store_b3_1).unwrap());
-        let (d2_rec, _cd2, _store_b3_2) = publish_verified_sw_callee_to_store(
-            &store_dir,
-            &d2_ids,
-            &vo_d2,
-            &d2_prog,
-            &d2_bytes,
-            vec![(0, 272)],
-            d2_subranges.clone(),
-            blake3::hash(b"test:sw:d2:stmt").to_hex().as_str(),
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &pin_1,
-        )
-        .expect("publish depth-2 composite");
+        let (d2_rec, _cd2, _store_b3_2) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &store_dir,
+                program: &format!("ssa:{}", d2_prog.fn_name()),
+                canon_ids: &d2_ids,
+                verified_olean: &vo_d2,
+                parsed: &d2_prog,
+                linked_image_bytes: &d2_bytes,
+                callee_target_offsets: vec![(0, 272)],
+                body_subranges: d2_subranges.clone(),
+                stmt_blake3: blake3::hash(b"test:sw:d2:stmt").to_hex().as_str(),
+                semantics_blake3: sem_b3,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+                prior_pin: &pin_1,
+            })
+            .expect("publish depth-2 composite");
 
         // Reload store from disk JSON and verify `body_subranges` persisted & sidecar verifies!
         let (store_2, _) =
@@ -7810,20 +7947,22 @@ fn kv_inner_leaf(buf.u8 %state, %delta: i64) -> i64 {
         let d1_subranges = compute_store_world_body_subranges(490, 490, &[]).expect("d1 subranges");
 
         let store_dir = sandbox.cwd.join("sw_store_r28_d3");
-        let (d1_rec, _cd1, store_b3_1) = publish_verified_sw_callee_to_store(
-            &store_dir,
-            &d1_ids,
-            &vo_d1,
-            &d1_prog,
-            &d1_bytes,
-            Vec::new(),
-            d1_subranges,
-            blake3::hash(b"r28_p2_2:d1:stmt").to_hex().as_str(),
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &StoreWorldPriorPin::Absent,
-        )
-        .expect("publish depth-1");
+        let (d1_rec, _cd1, store_b3_1) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &store_dir,
+                program: &format!("ssa:{}", d1_prog.fn_name()),
+                canon_ids: &d1_ids,
+                verified_olean: &vo_d1,
+                parsed: &d1_prog,
+                linked_image_bytes: &d1_bytes,
+                callee_target_offsets: Vec::new(),
+                body_subranges: d1_subranges,
+                stmt_blake3: blake3::hash(b"r28_p2_2:d1:stmt").to_hex().as_str(),
+                semantics_blake3: sem_b3,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+                prior_pin: &StoreWorldPriorPin::Absent,
+            })
+            .expect("publish depth-1");
         let (store_1, _) =
             StoreWorldCalleeStore::load_from_path_with_blake3(&store_dir).expect("reload store 1");
 
@@ -7882,20 +8021,22 @@ fn kv_batch_apply(buf.u8 %state, %delta: i64) -> i64 {{
         fs::write(&d2_olean, b"R28_D2_OLEAN").unwrap();
         let vo_d2 = VerifiedOleanBytes::from_private_sandbox_build(&d2_olean).unwrap();
         let pin_1 = StoreWorldPriorPin::Exact(Blake3Hex::parse(&store_b3_1).unwrap());
-        let (d2_rec, _cd2, store_b3_2) = publish_verified_sw_callee_to_store(
-            &store_dir,
-            &d2_ids,
-            &vo_d2,
-            &d2_prog,
-            &d2_bytes,
-            vec![(0, 272)],
-            d2_subranges.clone(),
-            blake3::hash(b"r28_p2_2:d2:stmt").to_hex().as_str(),
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &pin_1,
-        )
-        .expect("publish depth-2");
+        let (d2_rec, _cd2, store_b3_2) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &store_dir,
+                program: &format!("ssa:{}", d2_prog.fn_name()),
+                canon_ids: &d2_ids,
+                verified_olean: &vo_d2,
+                parsed: &d2_prog,
+                linked_image_bytes: &d2_bytes,
+                callee_target_offsets: vec![(0, 272)],
+                body_subranges: d2_subranges.clone(),
+                stmt_blake3: blake3::hash(b"r28_p2_2:d2:stmt").to_hex().as_str(),
+                semantics_blake3: sem_b3,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+                prior_pin: &pin_1,
+            })
+            .expect("publish depth-2");
 
         // Reload store from disk and resolve depth-3 via actual `pcc_store_world.rs` resolver!
         let (store_2, _) =
@@ -7961,20 +8102,22 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
         let vo_d3 = VerifiedOleanBytes::from_private_sandbox_build(&d3_olean).unwrap();
         let pin_2 = StoreWorldPriorPin::Exact(Blake3Hex::parse(&store_b3_2).unwrap());
         let d3_stmt_b3 = blake3::hash(b"r28_p2_2:d3:stmt").to_hex().to_string();
-        let (_d3_rec, _cd3, store_b3_3) = publish_verified_sw_callee_to_store(
-            &store_dir,
-            &d3_ids,
-            &vo_d3,
-            &d3_prog,
-            &d3_bytes,
-            vec![(0, 144)],
-            d3_subranges,
-            &d3_stmt_b3,
-            sem_b3,
-            "lean4.35+nanoda-8MB+leanchecker-paranoid",
-            &pin_2,
-        )
-        .expect("publish depth-3");
+        let (_d3_rec, _cd3, store_b3_3) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &store_dir,
+                program: &format!("ssa:{}", d3_prog.fn_name()),
+                canon_ids: &d3_ids,
+                verified_olean: &vo_d3,
+                parsed: &d3_prog,
+                linked_image_bytes: &d3_bytes,
+                callee_target_offsets: vec![(0, 144)],
+                body_subranges: d3_subranges,
+                stmt_blake3: &d3_stmt_b3,
+                semantics_blake3: sem_b3,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+                prior_pin: &pin_2,
+            })
+            .expect("publish depth-3");
 
         let pinned_sw = crate::pcc_report::PinnedStoreWorldCalleeStore::load_pinned(
             &store_dir,
@@ -8164,5 +8307,206 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             serde_json::from_value::<StoreWorldCalleeRecord>(rec_no_stmt).is_err(),
             "StoreWorldCalleeRecord JSON omitting stmt_blake3 MUST fail deserialization"
         );
+    }
+
+    #[test]
+    fn r33_p2_4_builtin_wire_echo_be_publish_store_world_record_round_trips_through_pinned_store_and_report() {
+        let sandbox = StoreWorldSandbox::create("r33_p2_4_builtin_reg").expect("sandbox");
+        let sem_b3 = PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
+
+        // 1. Canonical descriptors for BOTH built-in StoreWorld programs match canonical invariants.
+        let echo_prog = canonical_builtin_store_world_ssa_program(StoreWorldProgram::WireEchoBe)
+            .expect("canonical wire_echo_be descriptor");
+        assert_eq!(echo_prog.fn_name(), "wire_echo_be");
+        assert_eq!(echo_prog.frame_bytes(), 96);
+        assert_eq!(echo_prog.static_stack_bound_bytes(), 104);
+        assert!(echo_prog.unified_link_callees().is_empty());
+
+        let kv_prog = canonical_builtin_store_world_ssa_program(StoreWorldProgram::KvWireTx)
+            .expect("canonical kv_wire_tx descriptor");
+        assert_eq!(kv_prog.fn_name(), "kv_wire_tx");
+        assert_eq!(kv_prog.frame_bytes(), 352);
+        assert_eq!(kv_prog.static_stack_bound_bytes(), 368);
+        assert_eq!(kv_prog.unified_link_callees().len(), 2);
+
+        // 2. Publish built-in `StoreWorldProgram::WireEchoBe` via `publish_store_world_record`
+        //    with exact `program = "wire_echo_be"`, consumer-rendered `stmt_blake3`, exact
+        //    `body_subranges`, and exact `code_blake3`/`raw_text_blake3`.
+        let mut echo_bytes = vec![0x90u8; 366];
+        echo_bytes[0] = 0x55;
+        echo_bytes[365] = 0xc3;
+        let echo_raw = blake3::hash(&echo_bytes).to_hex().to_string();
+        let echo_raw_hex = Blake3Hex::parse(&echo_raw).unwrap();
+        let echo_dom = hash_pcc_text_bytes(&echo_bytes);
+        let echo_core = compute_store_world_contract_core_digest(&echo_prog, &echo_raw, &echo_dom);
+        let echo_ids =
+            CanonicalStoreWorldCalleeIds::from_identity_hashes(&echo_core, &echo_dom, sem_b3)
+                .expect("wire_echo_be canon ids");
+        let canonical_lean = render_store_world_pcc_lean_module(
+            StoreWorldProgram::WireEchoBe,
+            &echo_bytes,
+            &echo_bytes,
+            &[],
+        )
+        .expect("render canonical wire_echo_be lean");
+        let echo_stmt_b3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, canonical_lean.as_bytes());
+
+        // Verify lifted built-in Lean renderer references `wireEchoBEProg`/`wireEchoBEEntryPre`
+        // directly (NOT `{ns}.wireEchoBEProg`).
+        let (lifted_lean, _) = render_store_world_pcc_lean_module_inner(
+            None,
+            StoreWorldProgram::WireEchoBe.lean_prog_ident(),
+            StoreWorldProgram::WireEchoBe.lean_entry_pre_ident(),
+            StoreWorldProgram::WireEchoBe.expected_static_stack_bound_bytes(),
+            &echo_bytes,
+            &echo_bytes,
+            &[],
+            &BTreeMap::new(),
+            None,
+            Some((&echo_ids, &echo_raw_hex, echo_prog.arity())),
+        )
+        .expect("render lifted built-in wire_echo_be lean");
+        assert!(lifted_lean.contains("    wireEchoBEProg\n"));
+        assert!(lifted_lean.contains("    wireEchoBEEntryPre\n"));
+        assert!(!lifted_lean.contains(&format!("{}.wireEchoBEProg", echo_ids.lean_module())));
+
+        let olean_path = sandbox.out_olean.join("wire_echo_be.olean");
+        fs::write(&olean_path, b"R33_P2_4_BUILTIN_WIRE_ECHO_OLEAN").unwrap();
+        let vo = VerifiedOleanBytes::from_private_sandbox_build(&olean_path).unwrap();
+        let subranges =
+            compute_store_world_body_subranges(echo_bytes.len(), echo_bytes.len(), &[])
+                .expect("echo subranges");
+        let store_dir = sandbox.cwd.join("sw_store_builtin_echo");
+        let (published_rec, _contract_digest, store_b3) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &store_dir,
+                program: StoreWorldProgram::WireEchoBe.canonical_name(),
+                canon_ids: &echo_ids,
+                verified_olean: &vo,
+                parsed: &echo_prog,
+                linked_image_bytes: &echo_bytes,
+                callee_target_offsets: Vec::new(),
+                body_subranges: subranges,
+                stmt_blake3: &echo_stmt_b3,
+                semantics_blake3: sem_b3,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid",
+                prior_pin: &StoreWorldPriorPin::Absent,
+            })
+            .expect("publish built-in wire_echo_be via publish_store_world_record");
+        assert_eq!(published_rec.program, "wire_echo_be");
+        assert_eq!(published_rec.stmt_blake3, echo_stmt_b3);
+        assert_eq!(published_rec.raw_text_blake3.as_str(), echo_raw);
+        assert_eq!(published_rec.text_blake3.as_str(), echo_dom);
+
+        // 3. Round-trip through `PinnedStoreWorldCalleeStore::load_pinned` + `pcc_report`!
+        let pinned_sw = crate::pcc_report::PinnedStoreWorldCalleeStore::load_pinned(
+            &store_dir,
+            &store_b3,
+        )
+        .expect("load pinned StoreWorld store containing built-in wire_echo_be");
+        let authority = crate::pcc_report::PinnedLayoutAuthority::new(None, Some(pinned_sw));
+
+        let elf = {
+            let phoff = 64u64;
+            let phentsize = 56u16;
+            let phnum = 2u16;
+            let mut buf = vec![0u8; 0x1000 + echo_bytes.len()];
+            buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+            buf[4] = 2;
+            buf[5] = 1;
+            buf[6] = 1;
+            buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+            buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+            buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            buf[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+            buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+            buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+            buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
+            buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+            let phdrs: [(u32, u32, u64, u64, u64); 2] = [
+                (1, 4, 0, 0, 0x200),
+                (1, 4 | 1, 0x1000, 0x1000, echo_bytes.len() as u64),
+            ];
+            for (i, (pt, pf, off, va, sz)) in phdrs.into_iter().enumerate() {
+                let b = (phoff as usize) + i * (phentsize as usize);
+                buf[b..b + 4].copy_from_slice(&pt.to_le_bytes());
+                buf[b + 4..b + 8].copy_from_slice(&pf.to_le_bytes());
+                buf[b + 8..b + 16].copy_from_slice(&off.to_le_bytes());
+                buf[b + 16..b + 24].copy_from_slice(&va.to_le_bytes());
+                buf[b + 24..b + 32].copy_from_slice(&va.to_le_bytes());
+                buf[b + 32..b + 40].copy_from_slice(&sz.to_le_bytes());
+                buf[b + 40..b + 48].copy_from_slice(&sz.to_le_bytes());
+                buf[b + 48..b + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            }
+            buf[0x1000..0x1000 + echo_bytes.len()].copy_from_slice(&echo_bytes);
+            buf
+        };
+        let elf_b3 = blake3::hash(&elf).to_hex().to_string();
+        let receipt = VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            program: "wire_echo_be".to_string(),
+            fn_name: "wire_echo_be".to_string(),
+            ssa_blake3: None,
+            stmt_blake3: echo_stmt_b3,
+            semantics_blake3: sem_b3.to_string(),
+            elf_blake3: elf_b3,
+            extraction_mode: Some(StoreWorldExtractionMode::StaticPvhVaddr),
+            caller_len: echo_bytes.len(),
+            linked_text_len: echo_bytes.len(),
+            frame_bytes: StoreWorldProgram::WireEchoBe.expected_frame_bytes(),
+            static_stack_bound_bytes: StoreWorldProgram::WireEchoBe
+                .expected_static_stack_bound_bytes(),
+            linked_text_blake3: echo_dom,
+            raw_linked_text_blake3: echo_raw,
+            verified_linked_text_hex: bytes_to_hex(&echo_bytes),
+            vaddr_start: 0x1000,
+            vaddr_end: 0x1000 + echo_bytes.len() as u64,
+            callees: Vec::new(),
+            call_sites: Vec::new(),
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 15,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: Some(StoreWorldIndependentKernelReport {
+                nanoda_passed: true,
+                nanoda_ms: 10,
+                nanoda_declarations_checked: 2048,
+                nanoda_stack_size_bytes: STORE_WORLD_NANODA_STACK_BYTES,
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 12,
+                leanchecker_paranoid_sha256:
+                    crate::pcc_elf::PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                leanexport_ms: 5,
+                exported_bytes: 8192,
+                export_blake3: blake3::hash(b"r33:p2_4:echo:export").to_hex().to_string(),
+                export_format_version: "3.1.0".to_string(),
+                exported_theorem_roots: Vec::new(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: crate::pcc_elf::PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: crate::pcc_elf::PINNED_NANODA_435_SHA256.to_string(),
+            }),
+        };
+        let receipt_json = serde_json::to_string(&receipt).unwrap();
+        let report = crate::pcc_report::build_coverage_report_with_authority(
+            &elf,
+            &[receipt_json.as_str()],
+            true,
+            crate::pcc_report::StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
+        )
+        .expect("built-in wire_echo_be published via publish_store_world_record must round-trip through PinnedStoreWorldCalleeStore + pcc_report");
+        assert!(report.provenance_verified);
+        assert_eq!(report.verified_exec_bytes, echo_bytes.len() as u64);
+        assert_eq!(report.unverified_text_bytes, 0);
+        assert_eq!(report.verified_functions.len(), 1);
+        assert_eq!(report.verified_functions[0].fn_name, "wire_echo_be");
+        assert!(report.verified_functions[0].independent_kernel_verified);
     }
 }

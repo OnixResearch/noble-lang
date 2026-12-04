@@ -909,6 +909,8 @@ pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccE
         canonical_name,
         depth,
         ssa_blake3,
+        stmt_blake3,
+        semantics_blake3,
         raw_text_blake3,
         lean_contract_ident,
         lean_theorem,
@@ -943,6 +945,10 @@ pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccE
     buf.extend_from_slice(isa_required.as_str().as_bytes());
     buf.push(0);
     buf.extend_from_slice(ssa_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(stmt_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(semantics_blake3.as_bytes());
     buf.push(0);
     buf.extend_from_slice(raw_text_blake3.as_bytes());
     buf.push(0);
@@ -1415,6 +1421,16 @@ pub fn verify_and_read_certified_callee_olean_binding_with_trust(
             format!("certified callee `{}` record integrity failed: {e}", rec.canonical_name),
         )
     })?;
+
+    if rec.semantics_blake3 != expected_semantics_blake3 {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            format!(
+                "certified callee `{}` record semantics_blake3 ({}) disagrees with expected semantics closure ({expected_semantics_blake3})",
+                rec.canonical_name, rec.semantics_blake3
+            ),
+        ));
+    }
 
     if parsed_fn.canonical_ssa_blake3 != rec.ssa_blake3 {
         return Err(PccElfError::new(
@@ -5224,6 +5240,8 @@ pub fn run_verify_linked_pcc_with_profile(
             canonical_name: parsed.fn_name.clone(),
             depth: parsed.depth,
             ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            stmt_blake3: stmt_blake3.clone(),
+            semantics_blake3: semantics_blake3.clone(),
             raw_text_blake3: raw_linked_blake3.clone(),
             lean_contract_ident: format!(
                 "{}.{}",
@@ -5688,6 +5706,8 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             canonical_name: parsed.fn_name.clone(),
             depth: parsed.depth,
             ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            stmt_blake3: blake3::hash(b"test-stmt-forged-olean").to_hex().to_string(),
+            semantics_blake3: semantics_blake3.clone(),
             raw_text_blake3: raw_text_blake3.clone(),
             lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
             lean_theorem: format!("{mod_name}.{mod_name}_linked_binary_sound"),
@@ -6699,6 +6719,8 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             canonical_name: parsed.fn_name.clone(),
             depth: parsed.depth,
             ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            stmt_blake3: blake3::hash(b"test-stmt-isa-mem").to_hex().to_string(),
+            semantics_blake3: semantics_blake3.clone(),
             raw_text_blake3: raw_text_blake3.clone(),
             lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
             lean_theorem: format!("{mod_name}.{mod_name}_linked_binary_sound"),
@@ -6831,6 +6853,8 @@ fn mid_p11(buf.u8 %buf, %n: i64) -> i64 {
             canonical_name: parsed.fn_name.clone(),
             depth: parsed.depth,
             ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            stmt_blake3: blake3::hash(b"test-stmt-p11").to_hex().to_string(),
+            semantics_blake3: semantics_blake3.clone(),
             raw_text_blake3: raw_text_blake3.clone(),
             lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
             lean_theorem: format!("{mod_name}.{mod_name}_linked_binary_sound"),
@@ -6851,6 +6875,20 @@ fn mid_p11(buf.u8 %buf, %n: i64) -> i64 {
             trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
         };
         let digest_orig = compute_callee_contract_digest(&rec).expect("digest orig");
+        let mut bad_stmt_rec = rec.clone();
+        bad_stmt_rec.stmt_blake3 = blake3::hash(b"test-stmt-p11-mutated").to_hex().to_string();
+        assert_ne!(
+            digest_orig,
+            compute_callee_contract_digest(&bad_stmt_rec).expect("digest bad stmt"),
+            "compute_callee_contract_digest MUST bind stmt_blake3 (R33 P1-2)"
+        );
+        let mut bad_sem_rec = rec.clone();
+        bad_sem_rec.semantics_blake3 = blake3::hash(b"test-sem-p11-mutated").to_hex().to_string();
+        assert_ne!(
+            digest_orig,
+            compute_callee_contract_digest(&bad_sem_rec).expect("digest bad sem"),
+            "compute_callee_contract_digest MUST bind semantics_blake3 (R33 P1-2)"
+        );
         let binding =
             write_callee_olean_binding(&sandbox.cwd, &rec, &olean_hash, &semantics_blake3)
                 .expect("write binding");
@@ -7014,6 +7052,10 @@ fn shared_code_caller(buf.u8 %buf, %n: i64) -> i64 {
                 canonical_name: parsed.fn_name.clone(),
                 depth: parsed.depth,
                 ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+                stmt_blake3: blake3::hash(format!("test-stmt-{mod_name}").as_bytes())
+                    .to_hex()
+                    .to_string(),
+                semantics_blake3: semantics_blake3.clone(),
                 raw_text_blake3: raw_text_blake3.clone(),
                 lean_contract_ident: format!(
                     "{}.{}",
@@ -7165,6 +7207,10 @@ fn callee_b(buf.u8 %buf, %n: i64) -> i64 {
                 canonical_name: parsed.fn_name.clone(),
                 depth: parsed.depth,
                 ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+                stmt_blake3: blake3::hash(format!("test-stmt-r12-{mod_name}").as_bytes())
+                    .to_hex()
+                    .to_string(),
+                semantics_blake3: semantics_blake3.clone(),
                 raw_text_blake3,
                 lean_contract_ident: format!(
                     "{}.{}",
@@ -7401,6 +7447,12 @@ fn callee_b(buf.u8 %buf, %n: i64) -> i64 {
             canonical_name: parsed.fn_name.clone(),
             depth: parsed.depth,
             ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            stmt_blake3: blake3::hash(
+                format!("test-stmt-dedup-{}", parsed.canonical_ssa_blake3).as_bytes(),
+            )
+            .to_hex()
+            .to_string(),
+            semantics_blake3: semantics_blake3.clone(),
             raw_text_blake3: blake3::hash(bytes).to_hex().to_string(),
             lean_contract_ident: format!("{}.{}", canon.lean_module(), canon.lean_linked_callee_fn()),
             lean_theorem: format!("{}.{}_linked_binary_sound", canon.lean_module(), canon.lean_module()),
@@ -7849,6 +7901,8 @@ fn depth2_mid(buf.u8 %buf, %n: i64) -> i64 {{
             canonical_name: d2_parsed.fn_name.clone(),
             depth: d2_parsed.depth,
             ssa_blake3: d2_parsed.canonical_ssa_blake3.clone(),
+            stmt_blake3: blake3::hash(b"test-stmt-r28-d2").to_hex().to_string(),
+            semantics_blake3: sem_b3.to_string(),
             raw_text_blake3: d2_raw.clone(),
             lean_contract_ident: format!(
                 "{}.{}",

@@ -327,6 +327,12 @@ pub struct CalleeRecord {
     pub depth: usize,
     /// Canonical BLAKE3 identity of the callee's Noble SSA function.
     pub ssa_blake3: String,
+    /// Domain-separated 64-hex BLAKE3 digest of the consumer-owned Lean verification statement
+    /// (`stmt_blake3`, `R33 P1-2`). Required (no `#[serde(default)]`).
+    pub stmt_blake3: String,
+    /// Domain-separated 64-hex BLAKE3 digest of the Lean semantics closure under which this
+    /// record was proved (`semantics_blake3`, `R33 P1-2`). Required (no `#[serde(default)]`).
+    pub semantics_blake3: String,
     /// Raw BLAKE3 of `text_bytes` (matching `X86_64CallLinkSem.*Contract` `fnHash`).
     pub raw_text_blake3: String,
     /// Exported Lean `CalleeContract` constructor in `X86_64CallLinkSem` (or imported module).
@@ -844,179 +850,238 @@ impl CalleeRegistry {
             by_ssa_hash: BTreeMap::new(),
         };
 
-        reg.register_builtin(
-            BuiltinCalleeKind::Fnv1aHashU8,
-            "fnv1a_hash_u8",
-            "fnv1aHashU8Contract",
-            "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
-            FNV1A_CANONICAL_SSA,
-            FNV1A_TEXT_HEX,
-            47,
-            "4aff7e77c88a4e9775a1dee5b0f42f2211a6bebdbf502f668df13ca25c708858",
-            2,
-            0,
-            CalleeMemoryEffect::ReadOnly,
-            "0 <= n < 2^62; readable [input, input + n)",
-            IsaRequirement::BaselineX86_64,
-        );
+        struct BuiltinCalleeSpec<'a> {
+            kind: BuiltinCalleeKind,
+            canonical_name: &'a str,
+            lean_contract_ident: &'a str,
+            lean_theorem: &'a str,
+            canonical_ssa_source: &'a str,
+            text_hex: &'a str,
+            expected_len: usize,
+            expected_raw_blake3: &'a str,
+            arity: usize,
+            static_stack_bytes: usize,
+            memory_effect: CalleeMemoryEffect,
+            precond_summary: &'a str,
+            isa_required: IsaRequirement,
+            leaf_lean_spec: Option<(&'a str, &'a str)>,
+            semantics_blake3: &'a str,
+        }
 
-        reg.register_builtin(
-            BuiltinCalleeKind::BytesEqAvx512,
-            "bytes_eq_avx512",
-            "bytesEqAvx512Contract",
-            "X86_64MemEqSem.bytes_eq_avx512_unbounded_refines",
-            BYTES_EQ_CANONICAL_SSA,
-            BYTES_EQ_TEXT_HEX,
-            134,
-            "1686a304de07f40a0ec2e736d7f3aeb2642c7791875d5e1671c5d4d89e23f8f8",
-            3,
-            0,
-            CalleeMemoryEffect::ReadOnly,
-            "0 <= n < 2^62; readable [a, a + n) and [b, b + n)",
-            IsaRequirement::Avx512BwZmmXcr0,
-        );
+        const BUILTIN_CALL_LINK_SEMANTICS_BLAKE3: &str =
+            "05f02cd7e01914224ee9d6925172cfeb38202f4c2a730951c73de52b95dee494";
+        const BUILTIN_LEAF_SEM_FNV1A: &str =
+            "658b7a15650814960020feaba35078b259225eca1037c7e394402772aa1e6ac1";
+        const BUILTIN_LEAF_SEM_BYTES_EQ: &str =
+            "d44c623d8f78883cd8c6981c8186d80f264f3463d64f3497002757f6417d8a42";
+        const BUILTIN_LEAF_SEM_CKSUM: &str =
+            "b4dc49263ba0bba7f82eb2855949ae0a72d98389d16e51b9ed2a077551c33d01";
+        const BUILTIN_LEAF_SEM_RESP_INDEX: &str =
+            "a90c0c8071d1d42f56890d84ad4d4f41d41d0155b2f3b6f3e923aa639d5378b4";
 
-        reg.register_builtin(
-            BuiltinCalleeKind::Rfc1071CksumU8,
-            "rfc1071_cksum_u8",
-            "rfc1071CksumU8Contract",
-            "X86_64CksumSem.rfc1071_cksum_u8_unbounded_refines",
-            RFC1071_CKSUM_CANONICAL_SSA,
-            RFC1071_CKSUM_TEXT_HEX,
-            215,
-            "19d7c52c719b4bbbb35eff4f45f5c3dd0becddec8ef57a212317e7df048f63d6",
-            3,
-            0,
-            CalleeMemoryEffect::ReadOnly,
-            "0 <= n < 2^30, 0 <= init_sum < 2^32; readable [data, data + n)",
-            IsaRequirement::BaselineX86_64,
-        );
+        let specs = [
+            BuiltinCalleeSpec {
+                kind: BuiltinCalleeKind::Fnv1aHashU8,
+                canonical_name: "fnv1a_hash_u8",
+                lean_contract_ident: "fnv1aHashU8Contract",
+                lean_theorem: "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines",
+                canonical_ssa_source: FNV1A_CANONICAL_SSA,
+                text_hex: FNV1A_TEXT_HEX,
+                expected_len: 47,
+                expected_raw_blake3:
+                    "4aff7e77c88a4e9775a1dee5b0f42f2211a6bebdbf502f668df13ca25c708858",
+                arity: 2,
+                static_stack_bytes: 0,
+                memory_effect: CalleeMemoryEffect::ReadOnly,
+                precond_summary: "0 <= n < 2^62; readable [input, input + n)",
+                isa_required: IsaRequirement::BaselineX86_64,
+                leaf_lean_spec: Some(("X86_64Fnv1aSem", "X86_64Fnv1aSem.fnv1aHashU8Bytes")),
+                semantics_blake3: BUILTIN_LEAF_SEM_FNV1A,
+            },
+            BuiltinCalleeSpec {
+                kind: BuiltinCalleeKind::BytesEqAvx512,
+                canonical_name: "bytes_eq_avx512",
+                lean_contract_ident: "bytesEqAvx512Contract",
+                lean_theorem: "X86_64MemEqSem.bytes_eq_avx512_unbounded_refines",
+                canonical_ssa_source: BYTES_EQ_CANONICAL_SSA,
+                text_hex: BYTES_EQ_TEXT_HEX,
+                expected_len: 134,
+                expected_raw_blake3:
+                    "1686a304de07f40a0ec2e736d7f3aeb2642c7791875d5e1671c5d4d89e23f8f8",
+                arity: 3,
+                static_stack_bytes: 0,
+                memory_effect: CalleeMemoryEffect::ReadOnly,
+                precond_summary: "0 <= n < 2^62; readable [a, a + n) and [b, b + n)",
+                isa_required: IsaRequirement::Avx512BwZmmXcr0,
+                leaf_lean_spec: Some(("X86_64MemEqSem", "X86_64MemEqSem.bytesEqAvx512Bytes")),
+                semantics_blake3: BUILTIN_LEAF_SEM_BYTES_EQ,
+            },
+            BuiltinCalleeSpec {
+                kind: BuiltinCalleeKind::Rfc1071CksumU8,
+                canonical_name: "rfc1071_cksum_u8",
+                lean_contract_ident: "rfc1071CksumU8Contract",
+                lean_theorem: "X86_64CksumSem.rfc1071_cksum_u8_unbounded_refines",
+                canonical_ssa_source: RFC1071_CKSUM_CANONICAL_SSA,
+                text_hex: RFC1071_CKSUM_TEXT_HEX,
+                expected_len: 215,
+                expected_raw_blake3:
+                    "19d7c52c719b4bbbb35eff4f45f5c3dd0becddec8ef57a212317e7df048f63d6",
+                arity: 3,
+                static_stack_bytes: 0,
+                memory_effect: CalleeMemoryEffect::ReadOnly,
+                precond_summary: "0 <= n < 2^30, 0 <= init_sum < 2^32; readable [data, data + n)",
+                isa_required: IsaRequirement::BaselineX86_64,
+                leaf_lean_spec: Some(("X86_64CksumSem", "X86_64CksumSem.rfc1071CksumBytes")),
+                semantics_blake3: BUILTIN_LEAF_SEM_CKSUM,
+            },
+            BuiltinCalleeSpec {
+                kind: BuiltinCalleeKind::RespIndexLfAvx512,
+                canonical_name: "resp_index_lf_avx512",
+                lean_contract_ident: "respIndexLfAvx512Contract",
+                lean_theorem: "X86_64RespIndexSem.resp_index_lf_avx512_unbounded_refines",
+                canonical_ssa_source: RESP_INDEX_LF_CANONICAL_SSA,
+                text_hex: RESP_INDEX_LF_TEXT_HEX,
+                expected_len: 191,
+                expected_raw_blake3:
+                    "1d823bea0ade3006df3d14677a16b532aabc415bcf5746f5aea131cf417a1320",
+                arity: 4,
+                static_stack_bytes: 0,
+                memory_effect: CalleeMemoryEffect::WritesOutOffsetsU64,
+                precond_summary: "0 <= n < 2^62, 0 <= max_offsets < 2^59; readable [input, input+n), writable [out, out+8*max_offsets)",
+                isa_required: IsaRequirement::Avx512BwZmmXcr0,
+                leaf_lean_spec: Some((
+                    "X86_64RespIndexSem",
+                    "X86_64RespIndexSem.respIndexLfAvx512Bytes",
+                )),
+                semantics_blake3: BUILTIN_LEAF_SEM_RESP_INDEX,
+            },
+            BuiltinCalleeSpec {
+                kind: BuiltinCalleeKind::K1BaseScalar,
+                canonical_name: "k1_base_scalar",
+                lean_contract_ident: "byteClassScannerContract",
+                lean_theorem: "X86_64ContractSwapSem.k1_base_callee_sound",
+                canonical_ssa_source: K1_BASE_SCALAR_CANONICAL_SSA,
+                text_hex: K1_BASE_SCALAR_TEXT_HEX,
+                expected_len: 101,
+                expected_raw_blake3:
+                    "8eb47303e105588033c27a895935d521a8083c89d9144cf978c52a6eaf5ed178",
+                arity: 3,
+                static_stack_bytes: 8,
+                memory_effect: CalleeMemoryEffect::WritesOutStatsU64,
+                precond_summary: "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
+                isa_required: IsaRequirement::BaselineX86_64,
+                leaf_lean_spec: None,
+                semantics_blake3: BUILTIN_CALL_LINK_SEMANTICS_BLAKE3,
+            },
+            BuiltinCalleeSpec {
+                kind: BuiltinCalleeKind::K1FastBitmask,
+                canonical_name: "k1_fast_bitmask",
+                lean_contract_ident: "byteClassScannerContract",
+                lean_theorem: "X86_64ContractSwapSem.k1_fast_callee_sound",
+                canonical_ssa_source: K1_FAST_BITMASK_CANONICAL_SSA,
+                text_hex: K1_FAST_BITMASK_TEXT_HEX,
+                expected_len: 69,
+                expected_raw_blake3:
+                    "c4173211c0c276f9de62966e8b74fe1c5ad23a4aed9466dbf1a9728850543a50",
+                arity: 3,
+                static_stack_bytes: 0,
+                memory_effect: CalleeMemoryEffect::WritesOutStatsU64,
+                precond_summary: "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
+                isa_required: IsaRequirement::BaselineX86_64,
+                leaf_lean_spec: None,
+                semantics_blake3: BUILTIN_CALL_LINK_SEMANTICS_BLAKE3,
+            },
+            BuiltinCalleeSpec {
+                kind: BuiltinCalleeKind::K1Avx2Lut,
+                canonical_name: "k1_avx2_lut",
+                lean_contract_ident: "byteClassScannerContract",
+                lean_theorem: "X86_64ContractSwapSem.k1_avx2_callee_sound",
+                canonical_ssa_source: K1_AVX2_LUT_CANONICAL_SSA,
+                text_hex: K1_AVX2_LUT_TEXT_HEX,
+                expected_len: 231,
+                expected_raw_blake3:
+                    "679bf300c16de684fec0af4e39823668b6b264f2422dec880bc37b3552680d50",
+                arity: 3,
+                static_stack_bytes: 0,
+                memory_effect: CalleeMemoryEffect::WritesOutStatsU64,
+                precond_summary: "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
+                isa_required: IsaRequirement::Avx2YmmXcr0,
+                leaf_lean_spec: None,
+                semantics_blake3: BUILTIN_CALL_LINK_SEMANTICS_BLAKE3,
+            },
+        ];
 
-        reg.register_builtin(
-            BuiltinCalleeKind::RespIndexLfAvx512,
-            "resp_index_lf_avx512",
-            "respIndexLfAvx512Contract",
-            "X86_64RespIndexSem.resp_index_lf_avx512_unbounded_refines",
-            RESP_INDEX_LF_CANONICAL_SSA,
-            RESP_INDEX_LF_TEXT_HEX,
-            191,
-            "1d823bea0ade3006df3d14677a16b532aabc415bcf5746f5aea131cf417a1320",
-            4,
-            0,
-            CalleeMemoryEffect::WritesOutOffsetsU64,
-            "0 <= n < 2^62, 0 <= max_offsets < 2^59; readable [input, input+n), writable [out, out+8*max_offsets)",
-            IsaRequirement::Avx512BwZmmXcr0,
-        );
-
-        reg.register_builtin(
-            BuiltinCalleeKind::K1BaseScalar,
-            "k1_base_scalar",
-            "byteClassScannerContract",
-            "X86_64ContractSwapSem.k1_base_callee_sound",
-            K1_BASE_SCALAR_CANONICAL_SSA,
-            K1_BASE_SCALAR_TEXT_HEX,
-            101,
-            "8eb47303e105588033c27a895935d521a8083c89d9144cf978c52a6eaf5ed178",
-            3,
-            8,
-            CalleeMemoryEffect::WritesOutStatsU64,
-            "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
-            IsaRequirement::BaselineX86_64,
-        );
-
-        reg.register_builtin(
-            BuiltinCalleeKind::K1FastBitmask,
-            "k1_fast_bitmask",
-            "byteClassScannerContract",
-            "X86_64ContractSwapSem.k1_fast_callee_sound",
-            K1_FAST_BITMASK_CANONICAL_SSA,
-            K1_FAST_BITMASK_TEXT_HEX,
-            69,
-            "c4173211c0c276f9de62966e8b74fe1c5ad23a4aed9466dbf1a9728850543a50",
-            3,
-            0,
-            CalleeMemoryEffect::WritesOutStatsU64,
-            "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
-            IsaRequirement::BaselineX86_64,
-        );
-
-        reg.register_builtin(
-            BuiltinCalleeKind::K1Avx2Lut,
-            "k1_avx2_lut",
-            "byteClassScannerContract",
-            "X86_64ContractSwapSem.k1_avx2_callee_sound",
-            K1_AVX2_LUT_CANONICAL_SSA,
-            K1_AVX2_LUT_TEXT_HEX,
-            231,
-            "679bf300c16de684fec0af4e39823668b6b264f2422dec880bc37b3552680d50",
-            3,
-            0,
-            CalleeMemoryEffect::WritesOutStatsU64,
-            "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
-            IsaRequirement::Avx2YmmXcr0,
-        );
+        for spec in specs {
+            let text_bytes = hex_to_bytes(spec.text_hex).expect("valid builtin callee hex");
+            assert_eq!(
+                text_bytes.len(),
+                spec.expected_len,
+                "builtin callee `{}` byte length mismatch",
+                spec.canonical_name
+            );
+            let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
+            assert_eq!(
+                raw_text_blake3, spec.expected_raw_blake3,
+                "builtin callee `{}` raw BLAKE3 mismatch vs X86_64CallLinkSem",
+                spec.canonical_name
+            );
+            let ssa_blake3 = hash_pcc_ssa_source(spec.canonical_ssa_source);
+            let text_blake3 = hash_pcc_text_bytes(&text_bytes);
+            let text_len = text_bytes.len();
+            let stmt_blake3 = if let Some((mod_name, bytes_ident)) = spec.leaf_lean_spec {
+                let items: Vec<String> = text_bytes.iter().map(|b| format!("0x{b:02x}")).collect();
+                let byte_list = format!("[{}]", items.join(", "));
+                let lean_src = format!(
+                    "import {mod_name}\n\n\
+                     set_option maxRecDepth 4096 in\n\
+                     def emittedBytes_{tag} : List UInt8 := {byte_list}\n\n\
+                     set_option maxRecDepth 4096 in\n\
+                     theorem emittedBytes_eq_proved : emittedBytes_{tag} = {bytes_ident} := rfl\n\n\
+                     #print axioms {thm_ident}\n\
+                     #print axioms emittedBytes_eq_proved\n",
+                    tag = spec.canonical_name,
+                    thm_ident = spec.lean_theorem,
+                );
+                blake3_domain("noble-pcc-leaf-stmt/v1", lean_src.as_bytes())
+            } else {
+                let payload = format!(
+                    "{}:{}:{raw_text_blake3}",
+                    spec.canonical_name, spec.lean_theorem
+                );
+                blake3_domain("noble-pcc-builtin-stmt/v1", payload.as_bytes())
+            };
+            let record = CalleeRecord {
+                origin: CalleeOrigin::Builtin { kind: spec.kind },
+                canonical_name: spec.canonical_name.to_string(),
+                depth: 1,
+                ssa_blake3: ssa_blake3.clone(),
+                stmt_blake3,
+                semantics_blake3: spec.semantics_blake3.to_string(),
+                raw_text_blake3,
+                lean_contract_ident: spec.lean_contract_ident.to_string(),
+                lean_theorem: spec.lean_theorem.to_string(),
+                canonical_ssa_source: spec.canonical_ssa_source.to_string(),
+                text_bytes,
+                text_hex: spec.text_hex.to_string(),
+                text_blake3,
+                body_subranges: vec![CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: text_len as u64,
+                }],
+                arity: spec.arity,
+                static_stack_bytes: spec.static_stack_bytes,
+                memory_effect: spec.memory_effect,
+                precond_summary: spec.precond_summary.to_string(),
+                isa_required: spec.isa_required,
+                independent_kernel_verified: true,
+                trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            };
+            let idx = reg.records.len();
+            reg.records.push(record);
+            reg.by_ssa_hash.insert(ssa_blake3, idx);
+        }
 
         reg
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn register_builtin(
-        &mut self,
-        kind: BuiltinCalleeKind,
-        canonical_name: &str,
-        lean_contract_ident: &str,
-        lean_theorem: &str,
-        canonical_ssa_source: &str,
-        text_hex: &str,
-        expected_len: usize,
-        expected_raw_blake3: &str,
-        arity: usize,
-        static_stack_bytes: usize,
-        memory_effect: CalleeMemoryEffect,
-        precond_summary: &str,
-        isa_required: IsaRequirement,
-    ) {
-        let text_bytes = hex_to_bytes(text_hex).expect("valid builtin callee hex");
-        assert_eq!(
-            text_bytes.len(),
-            expected_len,
-            "builtin callee `{canonical_name}` byte length mismatch"
-        );
-        let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
-        assert_eq!(
-            raw_text_blake3, expected_raw_blake3,
-            "builtin callee `{canonical_name}` raw BLAKE3 mismatch vs X86_64CallLinkSem"
-        );
-        let ssa_blake3 = hash_pcc_ssa_source(canonical_ssa_source);
-        let text_blake3 = hash_pcc_text_bytes(&text_bytes);
-        let text_len = text_bytes.len();
-        let record = CalleeRecord {
-            origin: CalleeOrigin::Builtin { kind },
-            canonical_name: canonical_name.to_string(),
-            depth: 1,
-            ssa_blake3: ssa_blake3.clone(),
-            raw_text_blake3,
-            lean_contract_ident: lean_contract_ident.to_string(),
-            lean_theorem: lean_theorem.to_string(),
-            canonical_ssa_source: canonical_ssa_source.to_string(),
-            text_bytes,
-            text_hex: text_hex.to_string(),
-            text_blake3,
-            body_subranges: vec![CodeBodySubrange {
-                start_offset: 0,
-                end_offset: text_len as u64,
-            }],
-            arity,
-            static_stack_bytes,
-            memory_effect,
-            precond_summary: precond_summary.to_string(),
-            isa_required,
-            independent_kernel_verified: true,
-            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
-        };
-        let idx = self.records.len();
-        self.records.push(record);
-        self.by_ssa_hash.insert(ssa_blake3, idx);
     }
 
     /// Semantic equivalence check for deduplicating certified scalar callee records (R13 #2, R14 #2).
@@ -1160,6 +1225,8 @@ impl CalleeRegistry {
             canonical_name: _,
             depth: a_depth,
             ssa_blake3: a_ssa,
+            stmt_blake3: a_stmt,
+            semantics_blake3: a_sem,
             raw_text_blake3: a_raw,
             lean_contract_ident: _,
             lean_theorem: _,
@@ -1181,6 +1248,8 @@ impl CalleeRegistry {
             canonical_name: _,
             depth: b_depth,
             ssa_blake3: b_ssa,
+            stmt_blake3: b_stmt,
+            semantics_blake3: b_sem,
             raw_text_blake3: b_raw,
             lean_contract_ident: _,
             lean_theorem: _,
@@ -1198,6 +1267,8 @@ impl CalleeRegistry {
             trust_model: b_trust,
         } = b;
         if a_ssa != b_ssa
+            || a_stmt != b_stmt
+            || a_sem != b_sem
             || a_raw != b_raw
             || a_text_blake3 != b_text_blake3
             || a_text_bytes != b_text_bytes
@@ -1786,70 +1857,102 @@ impl CalleeRegistry {
     }
 
     /// Verify a callee record's `.text` bytes still match its cryptographic `text_blake3`
-    /// and `raw_text_blake3` commitments, AND (for `CertifiedCaller`) recompute canonical
-    /// `ssa_blake3` directly from `parsed_fn.prog` (fail-closed `E_CALL_CALLEE_HASH_MISMATCH`).
+    /// and `raw_text_blake3` commitments, validate `stmt_blake3` and `semantics_blake3` as
+    /// lowercase 64-hex BLAKE3 digests (`R33 P1-2`), AND (for `CertifiedCaller`) recompute
+    /// canonical `ssa_blake3` directly from `parsed_fn.prog` (fail-closed
+    /// `E_CALL_CALLEE_HASH_MISMATCH`).
     pub fn verify_record_integrity(rec: &CalleeRecord) -> Result<(), CallError> {
-        let actual_text_blake3 = hash_pcc_text_bytes(&rec.text_bytes);
-        if actual_text_blake3 != rec.text_blake3 {
+        let CalleeRecord {
+            origin,
+            canonical_name,
+            depth: _,
+            ssa_blake3,
+            stmt_blake3,
+            semantics_blake3,
+            raw_text_blake3,
+            lean_contract_ident: _,
+            lean_theorem: _,
+            canonical_ssa_source: _,
+            text_bytes,
+            text_hex,
+            text_blake3,
+            body_subranges,
+            arity,
+            static_stack_bytes: _,
+            memory_effect: _,
+            precond_summary: _,
+            isa_required: _,
+            independent_kernel_verified: _,
+            trust_model: _,
+        } = rec;
+
+        Blake3Hex::parse(stmt_blake3).map_err(|_| {
+            CallError::new(
+                "E_CALL_CALLEE_HASH_MISMATCH",
+                format!(
+                    "callee `{canonical_name}` has invalid stmt_blake3 `{stmt_blake3}` (expected 64-hex lowercase BLAKE3 digest)"
+                ),
+            )
+        })?;
+        Blake3Hex::parse(semantics_blake3).map_err(|_| {
+            CallError::new(
+                "E_CALL_CALLEE_HASH_MISMATCH",
+                format!(
+                    "callee `{canonical_name}` has invalid semantics_blake3 `{semantics_blake3}` (expected 64-hex lowercase BLAKE3 digest)"
+                ),
+            )
+        })?;
+        let actual_text_blake3 = hash_pcc_text_bytes(text_bytes);
+        if actual_text_blake3 != *text_blake3 {
             return Err(CallError::new(
                 "E_CALL_CALLEE_HASH_MISMATCH",
                 format!(
-                    "callee `{}` (#{}) `.text` BLAKE3 mismatch: expected {}, got {}",
-                    rec.canonical_name,
-                    &rec.ssa_blake3[..rec.ssa_blake3.len().min(12)],
-                    rec.text_blake3,
-                    actual_text_blake3
+                    "callee `{canonical_name}` (#{}) `.text` BLAKE3 mismatch: expected {text_blake3}, got {actual_text_blake3}",
+                    &ssa_blake3[..ssa_blake3.len().min(12)],
                 ),
             ));
         }
-        let actual_raw_blake3 = blake3::hash(&rec.text_bytes).to_hex().to_string();
-        if actual_raw_blake3 != rec.raw_text_blake3 {
+        let actual_raw_blake3 = blake3::hash(text_bytes).to_hex().to_string();
+        if actual_raw_blake3 != *raw_text_blake3 {
             return Err(CallError::new(
                 "E_CALL_CALLEE_HASH_MISMATCH",
                 format!(
-                    "callee `{}` raw `.text` BLAKE3 mismatch: expected {}, got {}",
-                    rec.canonical_name, rec.raw_text_blake3, actual_raw_blake3
+                    "callee `{canonical_name}` raw `.text` BLAKE3 mismatch: expected {raw_text_blake3}, got {actual_raw_blake3}"
                 ),
             ));
         }
-        let actual_hex = bytes_to_hex(&rec.text_bytes);
-        if actual_hex != rec.text_hex {
+        let actual_hex = bytes_to_hex(text_bytes);
+        if actual_hex != *text_hex {
             return Err(CallError::new(
                 "E_CALL_CALLEE_HASH_MISMATCH",
                 format!(
-                    "callee `{}` hex representation disagrees with raw `.text` bytes",
-                    rec.canonical_name
+                    "callee `{canonical_name}` hex representation disagrees with raw `.text` bytes"
                 ),
             ));
         }
-        if rec.body_subranges.is_empty() {
+        if body_subranges.is_empty() {
             return Err(CallError::new(
                 "E_PCC_LINKED_MISSING_BODY_SUBRANGES",
-                format!(
-                    "callee `{}` has empty body_subranges",
-                    rec.canonical_name
-                ),
+                format!("callee `{canonical_name}` has empty body_subranges"),
             ));
         }
         validate_code_body_subranges(
-            &rec.body_subranges,
-            rec.text_bytes.len() as u64,
-            &format!("callee `{}`", rec.canonical_name),
+            body_subranges,
+            text_bytes.len() as u64,
+            &format!("callee `{canonical_name}`"),
         )
         .map_err(|e| CallError::new("E_PCC_LINKED_MISSING_BODY_SUBRANGES", e.message))?;
-        if let CalleeOrigin::CertifiedCaller { parsed_fn, .. } = &rec.origin {
-            if rec.arity != parsed_fn.params.len() {
+        if let CalleeOrigin::CertifiedCaller { parsed_fn, .. } = origin {
+            if *arity != parsed_fn.params.len() {
                 return Err(CallError::new(
                     "E_CALL_CALLEE_HASH_MISMATCH",
                     format!(
-                        "callee `{}` arity ({}) disagrees with parsed_fn.params.len() ({})",
-                        rec.canonical_name,
-                        rec.arity,
+                        "callee `{canonical_name}` arity ({arity}) disagrees with parsed_fn.params.len() ({})",
                         parsed_fn.params.len()
                     ),
                 ));
             }
-            Self::verify_parsed_fn_ssa_integrity(parsed_fn, &rec.ssa_blake3, &rec.canonical_name)?;
+            Self::verify_parsed_fn_ssa_integrity(parsed_fn, ssa_blake3, canonical_name)?;
         }
         Ok(())
     }
@@ -4381,6 +4484,8 @@ fn id_plus_one(%x: i64) -> i64 {
             canonical_name: parsed.fn_name.clone(),
             depth: parsed.depth,
             ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            stmt_blake3: blake3::hash(b"test-stmt-id-plus-one").to_hex().to_string(),
+            semantics_blake3: blake3::hash(b"test-sem-id-plus-one").to_hex().to_string(),
             raw_text_blake3,
             lean_contract_ident: "NoblePccLinked_0123456789abcdef.as_linked_callee".to_string(),
             lean_theorem: "NoblePccLinked_0123456789abcdef.sound".to_string(),
@@ -4404,6 +4509,24 @@ fn id_plus_one(%x: i64) -> i64 {
         // Authentic record passes.
         CalleeRegistry::verify_record_integrity(&rec)
             .expect("authentic CertifiedCaller passes verify_record_integrity");
+
+        // Tamper `stmt_blake3` / `semantics_blake3` to non-64-hex -> MUST fail closed (`R33 P1-2`).
+        let mut bad_stmt = rec.clone();
+        bad_stmt.stmt_blake3 = "not-a-valid-64-hex-digest".to_string();
+        assert_eq!(
+            CalleeRegistry::verify_record_integrity(&bad_stmt)
+                .expect_err("non-64-hex stmt_blake3 must fail")
+                .code,
+            "E_CALL_CALLEE_HASH_MISMATCH"
+        );
+        let mut bad_sem = rec.clone();
+        bad_sem.semantics_blake3 = "ABCD".repeat(16);
+        assert_eq!(
+            CalleeRegistry::verify_record_integrity(&bad_sem)
+                .expect_err("uppercase semantics_blake3 must fail")
+                .code,
+            "E_CALL_CALLEE_HASH_MISMATCH"
+        );
 
         // Tamper `parsed_fn.prog.frame_bytes` while leaving BOTH `rec.ssa_blake3` and
         // `parsed_fn.canonical_ssa_blake3` identical to each other!
@@ -4476,6 +4599,8 @@ fn id_plus_one(%x: i64) -> i64 {
             canonical_name: parsed.fn_name.clone(),
             depth: parsed.depth,
             ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            stmt_blake3: blake3::hash(b"test-stmt-r13").to_hex().to_string(),
+            semantics_blake3: blake3::hash(b"test-sem-r13").to_hex().to_string(),
             raw_text_blake3: blake3::hash(&text_bytes).to_hex().to_string(),
             lean_contract_ident: format!("{lean_mod}.as_linked_callee"),
             lean_theorem: format!("{lean_mod}.sound"),
@@ -4646,6 +4771,8 @@ fn id_plus_one(%x: i64) -> i64 {
             canonical_name: parsed.fn_name.clone(),
             depth: parsed.depth,
             ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            stmt_blake3: blake3::hash(b"test-stmt-r14").to_hex().to_string(),
+            semantics_blake3: blake3::hash(b"test-sem-r14").to_hex().to_string(),
             raw_text_blake3: blake3::hash(&dummy_bytes).to_hex().to_string(),
             lean_contract_ident: format!("{lean_mod}.contract"),
             lean_theorem: format!("{lean_mod}.sound"),
