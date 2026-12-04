@@ -4,8 +4,9 @@
 //! - **Data-only `.note.noble.proof` (`noble-pcc-btv/v2`)**: ZERO tactic / Lean code fields.
 //!   Legacy v1 notes or any note smuggling `lean_proof_tactic` / unknown keys fail closed with
 //!   `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
-//! - **Loader-view ELF64 binding**: Parses `PT_LOAD` + `PT_DYNAMIC` + `.dynsym`, unconditionally
-//!   rejects `e_phnum == PN_XNUM` on `ET_DYN`/`ET_EXEC` (`E_PCC_ELF_PN_XNUM_FORBIDDEN`), enforces a
+//! - **Loader-view ELF64 binding**: Parses `PT_LOAD` + `PT_DYNAMIC` + `.dynsym`, enforces
+//!   `EI_VERSION == EV_CURRENT (1)` and `e_version == EV_CURRENT (1)` (`E_PCC_ELF_BAD_VERSION`),
+//!   unconditionally rejects `e_phnum == PN_XNUM` on `ET_DYN`/`ET_EXEC` (`E_PCC_ELF_PN_XNUM_FORBIDDEN`), enforces a
 //!   strict closed program-header allowlist (`PT_NULL`, `PT_LOAD`, `PT_DYNAMIC`, and exactly one
 //!   non-exec `PT_GNU_STACK` on dynamic carriers -> `E_PCC_MISSING_NONEXEC_STACK` /
 //!   `E_PCC_DUPLICATE_GNU_STACK` / `E_PCC_EXEC_STACK_FORBIDDEN`; rejecting `PT_INTERP` ->
@@ -38,8 +39,9 @@
 //!   (`E_PCC_ELF_SYMBOL_NOT_EXPORTED_FUNC`), zero-vaddr loaded symbols (`E_PCC_ELF_SYMBOL_ZERO_VADDR`),
 //!   duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`), `DT_STRTAB`/`DT_STRSZ`/`.dynstr` mismatches,
 //!   physical-span deduplicated (`(sh_offset, sh_size)`) & cumulative file-size-budgeted
-//!   (`E_PCC_ELF_STRTAB_BUDGET_EXCEEDED`) linear `O(elf_len + total_sym_count)` string-table
-//!   indexing across `.shstrtab`, `.strtab`, and `.dynstr` with pre-indexed `SHT_SYMTAB_SHNDX`
+//!   (`E_PCC_ELF_STRTAB_BUDGET_EXCEEDED`) linear `O(elf_len)` string-table indexing across
+//!   `.shstrtab`, `.strtab`, and `.dynstr` plus cumulative physical-capacity-bounded symbol-row
+//!   scanning (`E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED`) with pre-indexed `SHT_SYMTAB_SHNDX`
 //!   (`E_PCC_ELF_DYNSTR_EXTENT_MISMATCH`, `E_PCC_ELF_INVALID_DYNSTR_NAME`),
 //!   runtime-readable (`PF_R`) `PT_LOAD` containment for all loader-dereferenced metadata
 //!   (`PT_DYNAMIC`, `DT_SYMTAB`, `DT_STRTAB`, `DT_HASH`, `DT_GNU_HASH`, `DT_RELA`, `DT_REL`,
@@ -148,6 +150,7 @@ const LEAN_VERSION_TIMEOUT_MS: u64 = 10_000;
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
+const EV_CURRENT: u8 = 1;
 const ET_REL: u16 = 1;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
@@ -955,6 +958,92 @@ impl<'a> StrtabIndexCache<'a> {
     }
 }
 
+/// Cumulative logical symbol-row scan budget across all `SHT_SYMTAB` / `SHT_DYNSYM` tables in an
+/// ELF64 file (`max_sym_rows = elf_bytes.len() / ELF64_SYM_SIZE`).
+///
+/// Guarantees that multiple `SHT_SYMTAB` / `SHT_DYNSYM` section headers aliasing or overlapping
+/// the same physical symbol bytes cannot amplify total symbol-row scanning beyond physical ELF
+/// capacity, failing closed with `E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED` and keeping total symbol
+/// scanning strictly `O(elf_bytes.len() / ELF64_SYM_SIZE)`.
+#[derive(Debug)]
+struct SymtabScanBudget {
+    cumulative_sym_rows: usize,
+    max_sym_rows: usize,
+}
+
+impl SymtabScanBudget {
+    /// Creates a fresh budget capped at the maximum number of 24-byte `Elf64_Sym` records that can
+    /// physically fit in the backing ELF file (`file_len / ELF64_SYM_SIZE`).
+    fn new(file_len: usize) -> Self {
+        Self {
+            cumulative_sym_rows: 0,
+            max_sym_rows: file_len / ELF64_SYM_SIZE,
+        }
+    }
+
+    /// Charges `row_count` symbol rows before scanning a symbol table, failing closed with
+    /// `E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED` on checked-addition overflow or whenever
+    /// `cumulative_sym_rows > max_sym_rows`.
+    fn charge(
+        &mut self,
+        row_count: usize,
+        sh_offset: u64,
+        byte_len: usize,
+        table_label: &str,
+    ) -> Result<(), PccElfError> {
+        let next_rows = self
+            .cumulative_sym_rows
+            .checked_add(row_count)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED",
+                    format!(
+                        "cumulative scanned symbol rows overflowed while charging `{table_label}` ({row_count} rows, budget={} rows)",
+                        self.max_sym_rows
+                    ),
+                )
+            })?;
+        if next_rows > self.max_sym_rows {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED",
+                format!(
+                    "cumulative scanned symbol rows ({next_rows}) exceeds physical ELF capacity ({} rows) while scanning `{table_label}` [0x{sh_offset:x}, +0x{byte_len:x})",
+                    self.max_sym_rows
+                ),
+            ));
+        }
+        self.cumulative_sym_rows = next_rows;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn cumulative_sym_rows(&self) -> usize {
+        self.cumulative_sym_rows
+    }
+
+    #[cfg(test)]
+    fn max_sym_rows(&self) -> usize {
+        self.max_sym_rows
+    }
+}
+
+/// Validates that the ELF64 header declares `e_version == EV_CURRENT (1)` at bytes `[20..24]`,
+/// rejecting any non-current version fail-closed with `E_PCC_ELF_BAD_VERSION` (matching glibc
+/// `elf/dl-load.c:open_verify`).
+pub(crate) fn validate_elf64_e_version(bytes: &[u8]) -> Result<(), PccElfError> {
+    let e_version = read_u32_le(bytes, 20)
+        .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_version"))?;
+    if e_version != u32::from(EV_CURRENT) {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_VERSION",
+            format!(
+                "unsupported ELF header version e_version={e_version} (expected EV_CURRENT={EV_CURRENT})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Unconditionally rejects `e_phnum == PN_XNUM (0xffff)` for `ET_DYN`/`ET_EXEC` loader-view
 /// ELFs BEFORE consulting section 0 (`E_PCC_ELF_PN_XNUM_FORBIDDEN`), matching glibc 2.42
 /// `elf/dl-load.c:1068-1107` which reads `header->e_phnum` directly.
@@ -1052,11 +1141,22 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
             ),
         ));
     }
+    if bytes[6] != EV_CURRENT {
+        return Err(PccElfError::new(
+            "E_PCC_ELF_BAD_VERSION",
+            format!(
+                "unsupported ELF ident version EI_VERSION={} (expected EV_CURRENT={EV_CURRENT})",
+                bytes[6]
+            ),
+        ));
+    }
 
     let e_type = read_u16_le(bytes, 16)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_type"))?;
     let e_machine = read_u16_le(bytes, 18)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_machine"))?;
+    // P2-4 (R35): Require `e_version == EV_CURRENT (1)` (matching glibc `elf/dl-load.c:open_verify`).
+    validate_elf64_e_version(bytes)?;
     let phoff_u64 = read_u64_le(bytes, 32)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_phoff"))?;
     let shoff_u64 = read_u64_le(bytes, 40)
@@ -1899,7 +1999,12 @@ fn find_symbol_in_table<'a>(
     fn_name: &str,
     table_label: &str,
     strtab_mode: SymbolTableStrtab<'_, 'a>,
+    symtab_budget: &mut SymtabScanBudget,
 ) -> Result<Option<ResolvedSymbol>, PccElfError> {
+    let entsize = validate_symtab_stride(symtab, table_label)?;
+    let sym_count = symtab.data.len() / entsize;
+    symtab_budget.charge(sym_count, symtab.sh_offset, symtab.data.len(), table_label)?;
+
     let resolved_strtab = match strtab_mode {
         SymbolTableStrtab::StrictMappedDynstr(validated_dynstr) => {
             ResolvedTableStrtab::StrictMappedDynstr(validated_dynstr)
@@ -1916,9 +2021,6 @@ fn find_symbol_in_table<'a>(
         .get(&symtab.index)
         .and_then(|&idx| elf.sections.get(idx));
 
-    let entsize = validate_symtab_stride(symtab, table_label)?;
-
-    let sym_count = symtab.data.len() / entsize;
     let mut name_hits = 0usize;
     let mut matched: Option<ResolvedSymbol> = None;
 
@@ -3089,9 +3191,11 @@ fn scan_symbol_table_for_ifunc<'a>(
     symtab: &Elf64ShdrFull<'a>,
     table_label: &str,
     strtab_cache: &mut StrtabIndexCache<'a>,
+    symtab_budget: &mut SymtabScanBudget,
 ) -> Result<(), PccElfError> {
     let entsize = validate_symtab_stride(symtab, table_label)?;
     let sym_count = symtab.data.len() / entsize;
+    symtab_budget.charge(sym_count, symtab.sh_offset, symtab.data.len(), table_label)?;
     for sym_idx in 0..sym_count {
         let base = sym_idx * entsize;
         let st_name = read_u32_le(symtab.data, base).ok_or_else(|| {
@@ -4203,6 +4307,7 @@ fn extract_loader_view_symbol_text(
     let validated_hashes =
         validate_dynsym_hash_tables(elf_bytes, &elf.phdrs, &dyn_info, dt_symtab, dynsym_count)?;
     let validated_dynstr = IndexedStrtab::new(mapped_dynstr);
+    let mut symtab_budget = SymtabScanBudget::new(elf.file_len);
 
     let dyn_sym = find_symbol_in_table(
         elf,
@@ -4210,6 +4315,7 @@ fn extract_loader_view_symbol_text(
         fn_name,
         ".dynsym",
         SymbolTableStrtab::StrictMappedDynstr(&validated_dynstr),
+        &mut symtab_budget,
     )?
     .ok_or_else(|| {
         PccElfError::new(
@@ -4364,9 +4470,11 @@ fn extract_loader_view_symbol_text(
     //    `SHT_DYNSYM`/`SHT_SYMTAB` section in the binary to reject any `STT_GNU_IFUNC` symbol
     //    regardless of symbol name (`E_PCC_ELF_IFUNC_FORBIDDEN`).
     //    Cache `IndexedStrtab` per distinct physical span `(sh_offset, sh_size)` (seeded with
-    //    the already verified `.dynstr` span) and cap cumulative indexed bytes to `elf.file_len`
-    //    (`E_PCC_ELF_STRTAB_BUDGET_EXCEEDED`), keeping total preprocessing + lookup strictly
-    //    `O(elf_bytes.len() + total_symbol_count)`.
+    //    the already verified `.dynstr` span), cap cumulative indexed string-table bytes to
+    //    `elf.file_len` (`E_PCC_ELF_STRTAB_BUDGET_EXCEEDED`), and cap cumulative scanned symbol
+    //    rows across all symbol tables to `elf.file_len / ELF64_SYM_SIZE`
+    //    (`E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED`), keeping total preprocessing + lookup strictly
+    //    `O(elf_bytes.len())`.
     let mut strtab_cache = StrtabIndexCache::new(elf.file_len);
     strtab_cache.insert_preindexed(dynstr, validated_dynstr)?;
     for sym_sec in &elf.sections {
@@ -4378,6 +4486,7 @@ fn extract_loader_view_symbol_text(
                     fn_name,
                     sym_sec.name,
                     SymbolTableStrtab::CachedSectionStrtab(&mut strtab_cache),
+                    &mut symtab_budget,
                 )? {
                     validate_exported_func_symbol(
                         &static_sym,
@@ -4405,7 +4514,13 @@ fn extract_loader_view_symbol_text(
                 }
             }
             SHT_DYNSYM if sym_sec.index != dynsym.index => {
-                scan_symbol_table_for_ifunc(elf, sym_sec, sym_sec.name, &mut strtab_cache)?;
+                scan_symbol_table_for_ifunc(
+                    elf,
+                    sym_sec,
+                    sym_sec.name,
+                    &mut strtab_cache,
+                    &mut symtab_budget,
+                )?;
             }
             _ => {}
         }
@@ -4854,12 +4969,14 @@ fn extract_relocatable_symbol_text(
         })?;
 
     let mut strtab_cache = StrtabIndexCache::new(elf.file_len);
+    let mut symtab_budget = SymtabScanBudget::new(elf.file_len);
     let sym = find_symbol_in_table(
         elf,
         symtab,
         fn_name,
         ".symtab",
         SymbolTableStrtab::CachedSectionStrtab(&mut strtab_cache),
+        &mut symtab_budget,
     )?
     .ok_or_else(|| {
         PccElfError::new(
@@ -4875,7 +4992,13 @@ fn extract_relocatable_symbol_text(
     )?;
     for sym_sec in &elf.sections {
         if matches!(sym_sec.sh_type, SHT_SYMTAB | SHT_DYNSYM) && sym_sec.index != symtab.index {
-            scan_symbol_table_for_ifunc(elf, sym_sec, sym_sec.name, &mut strtab_cache)?;
+            scan_symbol_table_for_ifunc(
+                elf,
+                sym_sec,
+                sym_sec.name,
+                &mut strtab_cache,
+                &mut symtab_budget,
+            )?;
         }
     }
 
@@ -11986,9 +12109,10 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 buf[0..4].copy_from_slice(&ELF_MAGIC);
                 buf[4] = ELFCLASS64;
                 buf[5] = ELFDATA2LSB;
-                buf[6] = 1; // EV_CURRENT
+                buf[6] = EV_CURRENT;
                 buf[16..18].copy_from_slice(&e_type.to_le_bytes());
                 buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+                buf[20..24].copy_from_slice(&u32::from(EV_CURRENT).to_le_bytes());
                 buf[32..40].copy_from_slice(&phoff.to_le_bytes());
                 buf[40..48].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes()); // e_shoff = 64
                 buf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes()); // e_ehsize
@@ -15160,6 +15284,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
         //    linked to `alt_strtab_idx` builds a second entry (total 2 builds for 17 symtabs).
         let parsed = parse_elf64_full(&elf).expect("parse multi-symtab ELF");
         let mut cache = StrtabIndexCache::new(parsed.file_len);
+        let mut symtab_budget = SymtabScanBudget::new(parsed.file_len);
         let mut shared_hits = 0usize;
         let mut alt_scans = 0usize;
         for sym_sec in parsed.sections.iter().filter(|s| s.sh_type == SHT_SYMTAB) {
@@ -15169,6 +15294,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 "sum_ab",
                 sym_sec.name,
                 SymbolTableStrtab::CachedSectionStrtab(&mut cache),
+                &mut symtab_budget,
             )
             .expect("cached SHT_SYMTAB scan must succeed");
             if sym_sec.sh_link == shared_strtab_idx {
@@ -15553,6 +15679,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             .filter(|s| s.sh_type == SHT_SYMTAB)
             .collect();
         assert_eq!(symtabs.len(), 3);
+        let mut alias_budget = SymtabScanBudget::new(parsed_alias.file_len);
         for sym_sec in symtabs {
             let found = find_symbol_in_table(
                 &parsed_alias,
@@ -15560,6 +15687,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 "sum_ab",
                 sym_sec.name,
                 SymbolTableStrtab::CachedSectionStrtab(&mut cache),
+                &mut alias_budget,
             )
             .expect("aliased SHT_STRTAB scan must succeed")
             .expect("sum_ab must resolve");
@@ -15736,12 +15864,14 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             "parse_elf64_full must pre-index SHT_SYMTAB_SHNDX by symtab sh_link"
         );
         let mut shndx_cache = StrtabIndexCache::new(parsed_shndx.file_len);
+        let mut shndx_budget = SymtabScanBudget::new(parsed_shndx.file_len);
         let resolved_xindex = find_symbol_in_table(
             &parsed_shndx,
             &parsed_shndx.sections[orig_symtab.index],
             "sum_ab",
             ".symtab",
             SymbolTableStrtab::CachedSectionStrtab(&mut shndx_cache),
+            &mut shndx_budget,
         )
         .expect("SHN_XINDEX resolution must succeed")
         .expect("sum_ab must resolve via SHT_SYMTAB_SHNDX");
@@ -16034,6 +16164,386 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             .expect_err("loader-view-only execute-only PT_LOAD covering PHDR must fail closed")
             .code,
             "E_PCC_ELF_METADATA_NOT_READABLE"
+        );
+    }
+
+    #[test]
+    fn r35_p2_4_rejects_non_current_e_version() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        let dyn_base = build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+        let rel_base = build_synthetic_elf64_obj("sum_ab", &code);
+
+        // Positive controls: `e_version == EV_CURRENT (1)` passes cleanly.
+        validate_elf64_e_version(&dyn_base).expect("ET_DYN e_version=1 must pass");
+        validate_elf64_e_version(&rel_base).expect("ET_REL e_version=1 must pass");
+        assert_eq!(
+            extract_elf_symbol_text(&dyn_base, "sum_ab")
+                .expect("ET_DYN e_version=1 extraction must pass")
+                .bytes,
+            code
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &dyn_base,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("loader-view-only ET_DYN e_version=1 must pass")
+            .bytes,
+            code
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&rel_base, "sum_ab")
+                .expect("ET_REL e_version=1 extraction must pass")
+                .bytes,
+            code
+        );
+
+        // Negative controls: `e_version != 1` (0, 2, u32::MAX) MUST fail closed with
+        // `E_PCC_ELF_BAD_VERSION` across `validate_elf64_e_version`, `parse_elf64_full`,
+        // `extract_elf_symbol_text`, `extract_elf_dynamic_symbol_text_loader_view_only`,
+        // and `read_pcc_note_from_elf`.
+        for bad_version in [0u32, 2u32, u32::MAX] {
+            let mut bad_dyn = dyn_base.clone();
+            bad_dyn[20..24].copy_from_slice(&bad_version.to_le_bytes());
+            assert_eq!(
+                validate_elf64_e_version(&bad_dyn)
+                    .expect_err("non-current e_version must fail validate_elf64_e_version")
+                    .code,
+                "E_PCC_ELF_BAD_VERSION"
+            );
+            assert_eq!(
+                parse_elf64_full(&bad_dyn)
+                    .expect_err("non-current e_version must fail parse_elf64_full")
+                    .code,
+                "E_PCC_ELF_BAD_VERSION"
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&bad_dyn, "sum_ab")
+                    .expect_err("non-current e_version must fail extract_elf_symbol_text")
+                    .code,
+                "E_PCC_ELF_BAD_VERSION"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &bad_dyn,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .expect_err("non-current e_version must fail loader-view-only extraction")
+                .code,
+                "E_PCC_ELF_BAD_VERSION"
+            );
+            assert_eq!(
+                read_pcc_note_from_elf(&bad_dyn)
+                    .expect_err("non-current e_version must fail read_pcc_note_from_elf")
+                    .code,
+                "E_PCC_ELF_BAD_VERSION"
+            );
+
+            let mut bad_rel = rel_base.clone();
+            bad_rel[20..24].copy_from_slice(&bad_version.to_le_bytes());
+            assert_eq!(
+                parse_elf64_full(&bad_rel)
+                    .expect_err("ET_REL non-current e_version must fail parse_elf64_full")
+                    .code,
+                "E_PCC_ELF_BAD_VERSION"
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&bad_rel, "sum_ab")
+                    .expect_err("ET_REL non-current e_version must fail extract_elf_symbol_text")
+                    .code,
+                "E_PCC_ELF_BAD_VERSION"
+            );
+        }
+
+        // Negative controls: `EI_VERSION` (e_ident[6]) != EV_CURRENT (1) also fails closed
+        // with `E_PCC_ELF_BAD_VERSION`.
+        for bad_ei_version in [0u8, 2u8] {
+            let mut bad_ident = dyn_base.clone();
+            bad_ident[6] = bad_ei_version;
+            assert_eq!(
+                parse_elf64_full(&bad_ident)
+                    .expect_err("non-current EI_VERSION must fail parse_elf64_full")
+                    .code,
+                "E_PCC_ELF_BAD_VERSION"
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&bad_ident, "sum_ab")
+                    .expect_err("non-current EI_VERSION must fail extract_elf_symbol_text")
+                    .code,
+                "E_PCC_ELF_BAD_VERSION"
+            );
+        }
+    }
+
+    #[test]
+    fn r35_p2_5_bounds_cumulative_symbol_rows_across_aliased_symtabs() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        // ---------------------------------------------------------------------
+        // (a) Positive control: normal distinct `.dynsym` + `.symtab` pass cleanly
+        //     and stay strictly within physical ELF capacity (`file_len / 24`).
+        // ---------------------------------------------------------------------
+        let base = build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+        let parsed_base = parse_elf64_full(&base).expect("parse base ET_DYN");
+        let orig_dynsym = parsed_base
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_DYNSYM)
+            .expect("base ET_DYN has .dynsym");
+        let orig_symtab = parsed_base
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_SYMTAB)
+            .expect("base ET_DYN has .symtab");
+        let orig_strtab_idx = orig_symtab.sh_link;
+        let orig_shnum = parsed_base.sections.len();
+        let orig_shoff = u64::from_le_bytes(base[40..48].try_into().unwrap()) as usize;
+        let orig_shentsize = u16::from_le_bytes(base[58..60].try_into().unwrap()) as usize;
+        assert_eq!(orig_shentsize, ELF64_SHDR_MIN_SIZE);
+        let orig_shdrs = base[orig_shoff..orig_shoff + orig_shnum * orig_shentsize].to_vec();
+
+        let mut direct_budget = SymtabScanBudget::new(parsed_base.file_len);
+        let mut direct_cache = StrtabIndexCache::new(parsed_base.file_len);
+        let orig_dynstr = &parsed_base.sections[orig_dynsym.sh_link as usize];
+        let indexed_dynstr = IndexedStrtab::new(orig_dynstr.data);
+        find_symbol_in_table(
+            &parsed_base,
+            orig_dynsym,
+            "sum_ab",
+            ".dynsym",
+            SymbolTableStrtab::StrictMappedDynstr(&indexed_dynstr),
+            &mut direct_budget,
+        )
+        .expect("direct .dynsym scan must succeed")
+        .expect("sum_ab in .dynsym");
+        find_symbol_in_table(
+            &parsed_base,
+            orig_symtab,
+            "sum_ab",
+            ".symtab",
+            SymbolTableStrtab::CachedSectionStrtab(&mut direct_cache),
+            &mut direct_budget,
+        )
+        .expect("direct .symtab scan must succeed")
+        .expect("sum_ab in .symtab");
+        let expected_rows =
+            orig_dynsym.data.len() / ELF64_SYM_SIZE + orig_symtab.data.len() / ELF64_SYM_SIZE;
+        assert_eq!(direct_budget.cumulative_sym_rows(), expected_rows);
+        assert!(direct_budget.cumulative_sym_rows() <= direct_budget.max_sym_rows());
+
+        assert_eq!(
+            extract_elf_symbol_text(&base, "sum_ab")
+                .expect("normal distinct .dynsym + .symtab must succeed")
+                .bytes,
+            code
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(&base, "sum_ab", MAX_PCC_TEXT_BYTES)
+                .expect("loader-view-only normal distinct .dynsym + .symtab must succeed")
+                .bytes,
+            code
+        );
+
+        // Checked-addition overflow negative control on `SymtabScanBudget::charge`.
+        let mut overflow_budget = SymtabScanBudget::new(4096);
+        overflow_budget
+            .charge(1, 0, ELF64_SYM_SIZE, ".symtab")
+            .expect("single row fits");
+        assert_eq!(
+            overflow_budget
+                .charge(usize::MAX, 0, ELF64_SYM_SIZE, ".symtab")
+                .expect_err("checked_add overflow must fail closed")
+                .code,
+            "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED"
+        );
+
+        // Helper: appends a single large zeroed `payload_rows * 24` symbol-table payload (all
+        // valid STN_UNDEF-like zero rows so no IFUNC/duplicate errors occur, and sharing the tiny
+        // existing `.strtab` so `StrtabIndexCache` stays far below its byte budget), then appends
+        // `alias_count` section headers of `sh_type` pointing into that payload (either exact
+        // aliases when `step_rows == 0`, or distinct shifted windows when `step_rows > 0`).
+        let build_aliased_dyn = |sh_type: u32, payload_rows: usize, alias_count: usize, step_rows: usize| {
+            let mut elf = base.clone();
+            let payload_off = align_up(elf.len(), 8).unwrap();
+            elf.resize(payload_off, 0);
+            let payload_bytes = payload_rows * ELF64_SYM_SIZE;
+            elf.resize(payload_off + payload_bytes, 0);
+
+            let new_shoff = align_up(elf.len(), 8).unwrap();
+            elf.resize(new_shoff, 0);
+            elf.extend_from_slice(&orig_shdrs);
+            for k in 0..alias_count {
+                let shift_rows = k * step_rows;
+                assert!(shift_rows < payload_rows);
+                let off = payload_off + shift_rows * ELF64_SYM_SIZE;
+                let sz = (payload_rows - shift_rows) * ELF64_SYM_SIZE;
+                write_shdr(
+                    &mut elf,
+                    &ShdrOwned {
+                        sh_name: 0,
+                        sh_type,
+                        sh_flags: 0,
+                        sh_addr: 0,
+                        sh_offset: off as u64,
+                        sh_size: sz as u64,
+                        sh_link: orig_strtab_idx,
+                        sh_info: 1,
+                        sh_addralign: 8,
+                        sh_entsize: ELF64_SYM_SIZE as u64,
+                    },
+                    ELF64_SHDR_MIN_SIZE,
+                );
+            }
+            let total_shnum = (orig_shnum + alias_count) as u16;
+            elf[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
+            elf[60..62].copy_from_slice(&total_shnum.to_le_bytes());
+            elf
+        };
+
+        // ---------------------------------------------------------------------
+        // (b) Negative control 1: exact-aliased `SHT_SYMTAB` headers exceeding
+        //     physical capacity (`file_len / 24`) fail closed with
+        //     `E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED`.
+        // ---------------------------------------------------------------------
+        let exact_aliased_symtab = build_aliased_dyn(SHT_SYMTAB, 200, 10, 0);
+        assert!(
+            200 * 10 > exact_aliased_symtab.len() / ELF64_SYM_SIZE,
+            "10x exact-aliased 200-row SHT_SYMTAB must exceed physical ELF capacity"
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&exact_aliased_symtab, "sum_ab")
+                .expect_err("exact-aliased SHT_SYMTAB exceeding capacity must fail closed")
+                .code,
+            "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &exact_aliased_symtab,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view-only exact-aliased SHT_SYMTAB must fail closed")
+            .code,
+            "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED"
+        );
+
+        // ---------------------------------------------------------------------
+        // (c) Negative control 2: shifted/overlapping `SHT_SYMTAB` headers
+        //     (every header has a distinct `(sh_offset, sh_size)`) exceeding
+        //     physical capacity MUST ALSO fail closed with
+        //     `E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED`.
+        // ---------------------------------------------------------------------
+        let shifted_aliased_symtab = build_aliased_dyn(SHT_SYMTAB, 200, 10, 1);
+        let shifted_rows: usize = (0..10).map(|k| 200 - k).sum();
+        assert!(
+            shifted_rows > shifted_aliased_symtab.len() / ELF64_SYM_SIZE,
+            "10x shifted-overlapping SHT_SYMTAB must exceed physical ELF capacity"
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&shifted_aliased_symtab, "sum_ab")
+                .expect_err("shifted-overlapping SHT_SYMTAB exceeding capacity must fail closed")
+                .code,
+            "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &shifted_aliased_symtab,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view-only shifted-overlapping SHT_SYMTAB must fail closed")
+            .code,
+            "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED"
+        );
+
+        // ---------------------------------------------------------------------
+        // (d) Negative control 3: aliased auxiliary `SHT_DYNSYM` headers scanned
+        //     via `scan_symbol_table_for_ifunc` MUST fail closed with
+        //     `E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED`.
+        // ---------------------------------------------------------------------
+        let aliased_aux_dynsym = build_aliased_dyn(SHT_DYNSYM, 200, 10, 1);
+        assert_eq!(
+            extract_elf_symbol_text(&aliased_aux_dynsym, "sum_ab")
+                .expect_err("aliased auxiliary SHT_DYNSYM exceeding capacity must fail closed")
+                .code,
+            "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &aliased_aux_dynsym,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view-only aliased auxiliary SHT_DYNSYM must fail closed")
+            .code,
+            "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED"
+        );
+
+        // ---------------------------------------------------------------------
+        // (e) Negative control 4: `ET_REL` relocatable object with aliased
+        //     auxiliary `SHT_SYMTAB` headers MUST fail closed in
+        //     `extract_relocatable_symbol_text` with `E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED`.
+        // ---------------------------------------------------------------------
+        let rel_base = build_synthetic_elf64_obj("sum_ab", &code);
+        assert_eq!(
+            extract_elf_symbol_text(&rel_base, "sum_ab")
+                .expect("normal ET_REL must succeed")
+                .bytes,
+            code
+        );
+        let parsed_rel = parse_elf64_full(&rel_base).expect("parse base ET_REL");
+        let rel_shnum = parsed_rel.sections.len();
+        let rel_shoff = u64::from_le_bytes(rel_base[40..48].try_into().unwrap()) as usize;
+        let rel_shdrs = rel_base[rel_shoff..rel_shoff + rel_shnum * ELF64_SHDR_MIN_SIZE].to_vec();
+        let rel_strtab_idx = parsed_rel
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_SYMTAB)
+            .expect("ET_REL has .symtab")
+            .sh_link;
+
+        let mut rel_aliased = rel_base;
+        let rel_payload_off = align_up(rel_aliased.len(), 8).unwrap();
+        let rel_payload_rows = 120usize;
+        rel_aliased.resize(rel_payload_off + rel_payload_rows * ELF64_SYM_SIZE, 0);
+        let rel_new_shoff = align_up(rel_aliased.len(), 8).unwrap();
+        rel_aliased.resize(rel_new_shoff, 0);
+        rel_aliased.extend_from_slice(&rel_shdrs);
+        let rel_aliases = 8usize;
+        for k in 0..rel_aliases {
+            let off = rel_payload_off + k * ELF64_SYM_SIZE;
+            let sz = (rel_payload_rows - k) * ELF64_SYM_SIZE;
+            write_shdr(
+                &mut rel_aliased,
+                &ShdrOwned {
+                    sh_name: 0,
+                    sh_type: SHT_SYMTAB,
+                    sh_flags: 0,
+                    sh_addr: 0,
+                    sh_offset: off as u64,
+                    sh_size: sz as u64,
+                    sh_link: rel_strtab_idx,
+                    sh_info: 1,
+                    sh_addralign: 8,
+                    sh_entsize: ELF64_SYM_SIZE as u64,
+                },
+                ELF64_SHDR_MIN_SIZE,
+            );
+        }
+        rel_aliased[40..48].copy_from_slice(&(rel_new_shoff as u64).to_le_bytes());
+        rel_aliased[60..62].copy_from_slice(&((rel_shnum + rel_aliases) as u16).to_le_bytes());
+        let rel_rows_sum: usize = (0..rel_aliases).map(|k| rel_payload_rows - k).sum();
+        assert!(
+            rel_rows_sum > rel_aliased.len() / ELF64_SYM_SIZE,
+            "ET_REL aliased SHT_SYMTAB rows must exceed physical ELF capacity"
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&rel_aliased, "sum_ab")
+                .expect_err("ET_REL aliased SHT_SYMTAB exceeding capacity must fail closed")
+                .code,
+            "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED"
         );
     }
 }
