@@ -1360,8 +1360,8 @@ fn mem_ranges_disjoint_u64(b1: u64, l1: u64, b2: u64, l2: u64) -> bool {
 ///   `(n + offset_elems) * stride` (checked `u128`),
 /// - `LoopBoundParam { offset_elems, .. }`: when `concrete_bound == Some(n)` ->
 ///   `(n + 1 + offset_elems) * stride` (checked `u128`; indexing directly by `%n` accesses index `n`),
-/// - `MonotoneLoopAcc { offset_elems }`: when `concrete_bound == Some(n)` ->
-///   `(n + 1 + offset_elems) * stride` (checked `u128`).
+/// - `MonotoneLoopAcc { bound, offset_elems }`: in-body pre-yield invariant `0 <= acc <= iv < bound`
+///   means `0` bytes when bound is `0`, and `(bound + offset_elems) * stride` (checked `u128`) when bound > 0 (`R40-P1-4`).
 ///
 /// Takes the exact `max` across all accesses targeting `param.id` and fails closed with
 /// `E_PCC_MEM_VACUOUS_ENTRY_FRAME` on any `u128` > `u64::MAX` overflow or incompatible symbolic extent.
@@ -1545,12 +1545,19 @@ pub fn derive_checked_param_byte_len_u64(
                 offset_elems,
             } => match bound {
                 PccMemLoopBound::Literal(k) => {
-                    // R39-P1-3: Literal-bound monotone accumulators ALWAYS derive their extent
-                    // from `(k + 1 + offset_elems) * stride`, independent of `concrete_bound`.
-                    let bytes = check_elems_to_u64(
-                        u128::from(*k) + 1u128 + u128::from(*offset_elems),
-                        "literal monotone-loop-acc extent",
-                    )?;
+                    // R40-P1-4: `pcc_ssa.rs` enforces the in-body pre-yield invariant
+                    // `0 <= acc <= iv < k`, so a zero-trip loop (`k == 0`) makes NO access
+                    // (`0` bytes), and a `k > 0`-trip loop accesses at most index
+                    // `(k - 1) + offset_elems`, i.e., `(k + offset_elems) * stride` bytes,
+                    // completely independent of any clause's `concrete_bound`.
+                    let bytes = if *k == 0 {
+                        0u64
+                    } else {
+                        check_elems_to_u64(
+                            u128::from(*k) + u128::from(*offset_elems),
+                            "literal monotone-loop-acc extent",
+                        )?
+                    };
                     max_concrete_bytes =
                         Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
                 }
@@ -1565,10 +1572,14 @@ pub fn derive_checked_param_byte_len_u64(
                         ));
                     }
                     if let Some(n) = concrete_bound {
-                        let bytes = check_elems_to_u64(
-                            u128::from(n) + 1u128 + u128::from(*offset_elems),
-                            "monotone-loop-acc extent",
-                        )?;
+                        let bytes = if n == 0 {
+                            0u64
+                        } else {
+                            check_elems_to_u64(
+                                u128::from(n) + u128::from(*offset_elems),
+                                "monotone-loop-acc extent",
+                            )?
+                        };
                         max_concrete_bytes =
                             Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
                     } else {
@@ -1689,9 +1700,9 @@ pub fn derive_frame_ranges_lean(
     Ok((read_only, writable))
 }
 
-/// Skip ModRM (+ optional SIB + disp8/disp32) starting at `pos`, returning byte length consumed.
-/// Mirrors `X86_64MemSem.skipModRM` exactly.
-fn skip_x86_modrm_bytes(bs: &[u8], pos: usize) -> Option<usize> {
+/// Skip ModRM (+ optional SIB + disp8/disp32) starting at `pos` for multi-byte `0F 1F /0` NOPs,
+/// returning byte length consumed. Mirrors `X86_64MemSem.skipModRM` (`X86_64MemSem.lean:1303-1329`).
+fn skip_x86_nop_modrm_bytes(bs: &[u8], pos: usize) -> Option<usize> {
     let m = *bs.get(pos)?;
     let mod_bits = m >> 6;
     let rm3 = m & 7;
@@ -1735,12 +1746,263 @@ fn skip_x86_modrm_bytes(bs: &[u8], pos: usize) -> Option<usize> {
     }
 }
 
-/// Internal single-stream x86_64 stack-footprint candidate estimator (`R37-P1-2`, `R38-P1-1`).
+/// Strict ModRM (+ optional SIB + disp8/disp32) decoder for non-NOP instructions (`R40-P2`).
+/// Mirrors `X86_64MemSem.decodeModRM` (`X86_64MemSem.lean:1280-1283`), `X86_64Avx2Sem.decodeModRM`
+/// (`X86_64Avx2Sem.lean:1072`), and `X86_64RespIndexSem.decodeMemOperandWith`:
+/// rejects RIP-relative addressing (`mod == 0 && rm == 5`) fail-closed (`None`).
+fn skip_modrm_strict(bs: &[u8], pos: usize) -> Option<usize> {
+    let m = *bs.get(pos)?;
+    let mod_bits = m >> 6;
+    let rm3 = m & 7;
+    if mod_bits == 3 {
+        return Some(1);
+    }
+    if rm3 == 4 {
+        let sib = *bs.get(pos + 1)?;
+        let base3 = sib & 7;
+        let len = if mod_bits == 0 && base3 == 5 {
+            6
+        } else {
+            match mod_bits {
+                0 => 2,
+                1 => 3,
+                _ => 6,
+            }
+        };
+        if pos.checked_add(len)? <= bs.len() {
+            Some(len)
+        } else {
+            None
+        }
+    } else if mod_bits == 0 && rm3 == 5 {
+        None
+    } else {
+        let len = match mod_bits {
+            0 => 1,
+            1 => 2,
+            _ => 5,
+        };
+        if pos.checked_add(len)? <= bs.len() {
+            Some(len)
+        } else {
+            None
+        }
+    }
+}
+
+/// Closed ISA mode for strict full-stream stack-bound scanning (`R40-P2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StackScanIsa {
+    /// Strict scalar x86_64 subset matching `X86_64MemSem.lean::decodeOne`.
+    ScalarOnly,
+    /// Strict scalar + VEX (`0xC5`/`0xC4`) + EVEX (`0x62`) + `0xF3` POPCNT/TZCNT subset matching
+    /// `X86_64Avx2Sem.lean` and `X86_64RespIndexSem.lean`.
+    VectorSimd,
+}
+
+/// Decoded fields from a 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix.
+#[derive(Clone, Copy, Debug)]
+struct VexPrefixFields {
+    ext_r: u8,
+    ext_x: u8,
+    ext_b: u8,
+    vex_w: bool,
+    vvvv: u8,
+    is256: bool,
+    pp: u8,
+    mm: u8,
+}
+
+/// Strict VEX (`0xC5`/`0xC4`) body decoder matching `X86_64Avx2Sem.lean::decodeVexBody` and
+/// `X86_64RespIndexSem.lean::decodeVex3With`. Returns `next_pos` in `bs` or a failure reason.
+fn skip_vex_body_strict(bs: &[u8], op_pos: usize, vex: VexPrefixFields) -> Result<usize, String> {
+    let VexPrefixFields {
+        ext_r,
+        ext_x,
+        ext_b,
+        vex_w,
+        vvvv,
+        is256,
+        pp,
+        mm,
+    } = vex;
+    let Some(&op) = bs.get(op_pos) else {
+        return Err("truncated VEX opcode".to_string());
+    };
+    let pos1 = op_pos + 1;
+    // `vzeroupper`: VEX.128.0F.WIG 77 (`mm=1, pp=0, L=0, vvvv=0`)
+    if mm == 1 && pp == 0 && op == 0x77 && !is256 && vvvv == 0 {
+        return Ok(pos1);
+    }
+    let Some(&m) = bs.get(pos1) else {
+        return Err(format!("truncated VEX ModRM for opcode 0x{op:02x}"));
+    };
+    let Some(mlen) = skip_modrm_strict(bs, pos1) else {
+        return Err(format!(
+            "invalid, truncated, or RIP-relative VEX ModRM for opcode 0x{op:02x}"
+        ));
+    };
+    let pos2 = pos1 + mlen;
+    let mod_bits = m >> 6;
+    let reg3 = (m >> 3) & 7;
+    let rm3 = m & 7;
+    let reg_f = reg3 + 8 * ext_r;
+    let rm_f = rm3 + 8 * ext_b;
+
+    match (mm, pp, op) {
+        // 0F map (`mm = 1`)
+        (1, 2, 0x6F) | (1, 2, 0x7F) | (1, 1, 0x6F) | (1, 1, 0x7F) if vvvv == 0 => Ok(pos2),
+        (1, 1, 0x6E) if !is256 && vvvv == 0 && mod_bits == 3 => Ok(pos2),
+        (1, 1, 0x6C) | (1, 1, 0x74) | (1, 1, 0xDB) | (1, 1, 0xEB) | (1, 1, 0xEF) => Ok(pos2),
+        (1, 1, 0x71) if reg3 == 2 && mod_bits == 3 => {
+            if pos2 < bs.len() {
+                Ok(pos2 + 1)
+            } else {
+                Err("truncated VEX vpsrlw imm8".to_string())
+            }
+        }
+        (1, 1, 0xD7) if vvvv == 0 && mod_bits == 3 => Ok(pos2),
+        // AVX-512BW VEX-encoded 64-bit opmask instructions (`kmovq`, `knotq`)
+        (1, 3, 0x92) if vex_w && !is256 && vvvv == 0 && reg_f < 8 && mod_bits == 3 => Ok(pos2),
+        (1, 3, 0x93) if vex_w && !is256 && vvvv == 0 && rm_f < 8 && mod_bits == 3 => Ok(pos2),
+        (1, 0, 0x90) | (1, 0, 0x44)
+            if vex_w && !is256 && vvvv == 0 && reg_f < 8 && rm_f < 8 && mod_bits == 3 =>
+        {
+            Ok(pos2)
+        }
+        // 0F 38 map (`mm = 2`)
+        (2, 1, 0x00) => Ok(pos2),
+        (2, 1, 0x78) if vvvv == 0 => Ok(pos2),
+        // BMI1 `blsr r64, r64` & BMI2 `shrx r64, r64, r64` (RESP AVX-512 template)
+        (2, 0, 0xF3) if vex_w && !is256 && ext_r == 0 && ext_x == 0 && reg3 == 1 && mod_bits == 3 => {
+            Ok(pos2)
+        }
+        (2, 3, 0xF7) if vex_w && !is256 && ext_x == 0 && mod_bits == 3 => Ok(pos2),
+        // 0F 3A map (`mm = 3`)
+        (3, 1, 0x38) if is256 => {
+            if pos2 < bs.len() {
+                Ok(pos2 + 1)
+            } else {
+                Err("truncated VEX vinserti128 imm8".to_string())
+            }
+        }
+        _ => Err(format!(
+            "unsupported VEX instruction (mm={mm}, pp={pp}, op=0x{op:02x}, L={}, W={}, vvvv={vvvv}, mod={mod_bits}, reg=/{reg3})",
+            u8::from(is256),
+            u8::from(vex_w)
+        )),
+    }
+}
+
+/// Strict 4-byte EVEX (`0x62 P0 P1 P2`) decoder matching `X86_64Avx2Sem.lean::decodeEvexBody` and
+/// `X86_64RespIndexSem.lean::decodeEvexWith`. Returns `next_pos` in `bs` or a failure reason.
+fn skip_evex_strict(bs: &[u8], pos: usize) -> Result<usize, String> {
+    let (Some(&p0), Some(&p1), Some(&p2), Some(&op)) = (
+        bs.get(pos + 1),
+        bs.get(pos + 2),
+        bs.get(pos + 3),
+        bs.get(pos + 4),
+    ) else {
+        return Err("truncated 4-byte EVEX prefix/opcode".to_string());
+    };
+    let p0_fixed_ok = ((p0 >> 2) & 3) == 0;
+    let p1_fixed_ok = ((p1 >> 2) & 1) == 1;
+    let ext_r = 1 - ((p0 >> 7) & 1);
+    let ext_r_prime = 1 - ((p0 >> 4) & 1);
+    let mm = p0 & 3;
+    let evex_w = (p1 & 0x80) != 0;
+    let vvvv = 15 - ((p1 >> 3) & 0x0F);
+    let pp = p1 & 3;
+    let zeroing = (p2 & 0x80) != 0;
+    let ll = (p2 >> 5) & 3;
+    let evex_b = (p2 & 0x10) != 0;
+    let ext_v_prime = 1 - ((p2 >> 3) & 1);
+    let aaa = p2 & 7;
+
+    if !p0_fixed_ok
+        || !p1_fixed_ok
+        || ext_r_prime != 0
+        || ext_v_prime != 0
+        || evex_b
+        || ll != 2
+        || (aaa == 0 && zeroing)
+    {
+        return Err(format!(
+            "invalid or unsupported EVEX header bytes (P0=0x{p0:02x}, P1=0x{p1:02x}, P2=0x{p2:02x})"
+        ));
+    }
+
+    let pos1 = pos + 5;
+    let Some(&m) = bs.get(pos1) else {
+        return Err(format!("truncated EVEX ModRM for opcode 0x{op:02x}"));
+    };
+    let Some(mlen) = skip_modrm_strict(bs, pos1) else {
+        return Err(format!(
+            "invalid, truncated, or RIP-relative EVEX ModRM for opcode 0x{op:02x}"
+        ));
+    };
+    let pos2 = pos1 + mlen;
+    let mod_bits = m >> 6;
+    let reg3 = (m >> 3) & 7;
+    let reg_f = reg3 + 8 * ext_r;
+    let unmasked = aaa == 0 && !zeroing;
+
+    match (mm, pp, op) {
+        // 0F map (`mm = 1`)
+        (1, 3, 0x6F) if !evex_w && vvvv == 0 => Ok(pos2),
+        (1, 3, 0x7F) if !evex_w && vvvv == 0 && unmasked => Ok(pos2),
+        (1, 2, 0x6F) if evex_w && vvvv == 0 => Ok(pos2),
+        (1, 2, 0x7F) if evex_w && vvvv == 0 && unmasked => Ok(pos2),
+        (1, 1, 0x71) if reg3 == 2 && unmasked && mod_bits == 3 => {
+            if pos2 < bs.len() {
+                Ok(pos2 + 1)
+            } else {
+                Err("truncated EVEX vpsrlw imm8".to_string())
+            }
+        }
+        (1, 1, 0xDB) | (1, 1, 0xEB) | (1, 1, 0xEF) if unmasked => Ok(pos2),
+        (1, 1, 0x74) if !zeroing && reg_f < 8 => Ok(pos2),
+        // 0F 38 map (`mm = 2`)
+        (2, 1, 0x00) if unmasked => Ok(pos2),
+        (2, 1, 0x26) if !evex_w && !zeroing && reg_f < 8 => Ok(pos2),
+        (2, 1, 0x78) if !evex_w && vvvv == 0 && unmasked => Ok(pos2),
+        (2, 1, 0x7A) if !evex_w && vvvv == 0 && unmasked && mod_bits == 3 => Ok(pos2),
+        (2, 1, 0x7C) if evex_w && vvvv == 0 && unmasked && mod_bits == 3 => Ok(pos2),
+        // 0F 3A map (`mm = 3`)
+        (3, 1, 0x43) if evex_w && unmasked => {
+            if pos2 < bs.len() {
+                Ok(pos2 + 1)
+            } else {
+                Err("truncated EVEX vshufi64x2 imm8".to_string())
+            }
+        }
+        (3, 1, 0x3F) if !evex_w && !zeroing && reg_f < 8 => {
+            if pos2 < bs.len() {
+                Ok(pos2 + 1)
+            } else {
+                Err("truncated EVEX vpcmpb imm8".to_string())
+            }
+        }
+        _ => Err(format!(
+            "unsupported EVEX instruction (mm={mm}, pp={pp}, op=0x{op:02x}, W={}, vvvv={vvvv}, aaa={aaa}, z={})",
+            u8::from(evex_w),
+            u8::from(zeroing)
+        )),
+    }
+}
+
+/// Strict full-stream x86_64 (scalar or SIMD vector) stack-footprint candidate estimator
+/// (`R37-P1-2`, `R38-P1-1`, `R40-P2`).
 ///
 /// Sums:
-/// - `8` bytes per `push reg` (`0x50..=0x57` without `0x66`), plus
+/// - `8` bytes per `push reg` (`0x50..=0x57` without `0x66`),
 /// - `imm` bytes per positive `sub $imm, %rsp` (`REX.W=1, REX.B=0` with opcode `0x83`/`0x81`,
-///   ModRM `mod=3, reg=5, rm=4`).
+///   ModRM `mod=3, reg=5, rm=4`), and
+/// - `|imm|` bytes per negative `add $imm, %rsp` (`REX.W=1, REX.B=0` with opcode `0x83`/`0x81`,
+///   ModRM `mod=3, reg=0, rm=4`).
+///
+/// Always fails closed with `E_PCC_MEM_UNSUPPORTED_OPCODE` on ANY truncated, invalid, RIP-relative,
+/// or unrecognized instruction (NEVER silently stopping on unknown opcodes).
 ///
 /// **TCB Note (`R38-P1-1`):** This Rust scanner is ONLY an untrusted candidate hint — NEVER a
 /// stack-safety certificate! Inside the Lean 4.35 kernel:
@@ -1749,29 +2011,25 @@ fn skip_x86_modrm_bytes(bs: &[u8], pos: usize) -> Option<usize> {
 /// - `ProofMode::Unbounded` proves `peakStack ≤ stackBound` via
 ///   `X86_64LoopInv.checkUnboundedStackBound bytes stackBound = true` (`rfl` inside
 ///   `X86_64LoopInv.memAbiRefinesUnbounded_to_stackAware`).
-///
-/// When `strict_scalar == true`, ANY unrecognized or truncated instruction (including `0x0F 0x1F`
-/// with ModRM `reg != 0` or `REX.B=1` on `0x90`) fails closed with `E_PCC_MEM_UNSUPPORTED_OPCODE`
-/// instead of returning a partial accumulated count.
 fn scan_static_stack_bound_bytes(
     text_bytes: &[u8],
-    strict_scalar: bool,
+    isa: StackScanIsa,
 ) -> Result<u64, PccElfError> {
     let mut pos = 0usize;
     let mut stack_bytes = 0u64;
+    let mode_label = match isa {
+        StackScanIsa::ScalarOnly => "scalar",
+        StackScanIsa::VectorSimd => "vector",
+    };
 
-    let fail_or_stop = |cur_stack: u64, offset: usize, reason: &str| -> Result<u64, PccElfError> {
-        if strict_scalar {
-            Err(PccElfError::new(
-                "E_PCC_MEM_UNSUPPORTED_OPCODE",
-                format!(
-                    "scalar stack-bound scan failed at byte offset {offset} (len {}): {reason}",
-                    text_bytes.len()
-                ),
-            ))
-        } else {
-            Ok(cur_stack)
-        }
+    let fail_unsupported = |offset: usize, reason: &str| -> PccElfError {
+        PccElfError::new(
+            "E_PCC_MEM_UNSUPPORTED_OPCODE",
+            format!(
+                "{mode_label} stack-bound scan failed at byte offset {offset} (len {}): {reason}",
+                text_bytes.len()
+            ),
+        )
     };
 
     while pos < text_bytes.len() {
@@ -1780,6 +2038,98 @@ fn scan_static_stack_bound_bytes(
             pos += 4;
             continue;
         }
+
+        // 1b. Vector-mode prefixes: EVEX (`0x62`), VEX 2-byte (`0xC5`), VEX 3-byte (`0xC4`),
+        //     and `0xF3` POPCNT (`F3 [REX] 0F B8 /r`) / TZCNT (`F3 [REX] 0F BC /r`).
+        if isa == StackScanIsa::VectorSimd {
+            match text_bytes[pos] {
+                0x62 => {
+                    pos = skip_evex_strict(text_bytes, pos)
+                        .map_err(|reason| fail_unsupported(pos, &reason))?;
+                    continue;
+                }
+                0xC5 => {
+                    let Some(&b1) = text_bytes.get(pos + 1) else {
+                        return Err(fail_unsupported(pos, "truncated 2-byte VEX (0xC5) prefix"));
+                    };
+                    let vex = VexPrefixFields {
+                        ext_r: 1 - ((b1 >> 7) & 1),
+                        ext_x: 0,
+                        ext_b: 0,
+                        vex_w: false,
+                        vvvv: 15 - ((b1 >> 3) & 0x0F),
+                        is256: (b1 & 0x04) != 0,
+                        pp: b1 & 3,
+                        mm: 1,
+                    };
+                    pos = skip_vex_body_strict(text_bytes, pos + 2, vex)
+                        .map_err(|reason| fail_unsupported(pos, &reason))?;
+                    continue;
+                }
+                0xC4 => {
+                    let (Some(&b1), Some(&b2)) = (text_bytes.get(pos + 1), text_bytes.get(pos + 2))
+                    else {
+                        return Err(fail_unsupported(pos, "truncated 3-byte VEX (0xC4) prefix"));
+                    };
+                    let vex = VexPrefixFields {
+                        ext_r: 1 - ((b1 >> 7) & 1),
+                        ext_x: 1 - ((b1 >> 6) & 1),
+                        ext_b: 1 - ((b1 >> 5) & 1),
+                        mm: b1 & 0x1F,
+                        vex_w: (b2 & 0x80) != 0,
+                        vvvv: 15 - ((b2 >> 3) & 0x0F),
+                        is256: (b2 & 0x04) != 0,
+                        pp: b2 & 3,
+                    };
+                    pos = skip_vex_body_strict(text_bytes, pos + 3, vex)
+                        .map_err(|reason| fail_unsupported(pos, &reason))?;
+                    continue;
+                }
+                0xF3 => {
+                    let mut cur = pos + 1;
+                    let (rex_w, rex_x) = match text_bytes.get(cur).copied() {
+                        Some(b) if (b & 0xF0) == 0x40 => {
+                            cur += 1;
+                            ((b & 0x08) != 0, (b & 0x02) != 0)
+                        }
+                        _ => (false, false),
+                    };
+                    let (Some(&op0), Some(&op1)) = (text_bytes.get(cur), text_bytes.get(cur + 1))
+                    else {
+                        return Err(fail_unsupported(pos, "truncated 0xF3 prefix instruction"));
+                    };
+                    if op0 != 0x0F || !matches!(op1, 0xB8 | 0xBC) {
+                        return Err(fail_unsupported(
+                            pos,
+                            &format!("unsupported 0xF3 0x{op0:02x} 0x{op1:02x} instruction"),
+                        ));
+                    }
+                    if op1 == 0xBC && (!rex_w || rex_x) {
+                        return Err(fail_unsupported(
+                            pos,
+                            "tzcnt (F3 0F BC) requires REX.W=1 and REX.X=0",
+                        ));
+                    }
+                    let modrm_pos = cur + 2;
+                    let Some(&m) = text_bytes.get(modrm_pos) else {
+                        return Err(fail_unsupported(pos, "truncated 0xF3 popcnt/tzcnt ModRM"));
+                    };
+                    if (m >> 6) != 3 {
+                        return Err(fail_unsupported(
+                            pos,
+                            "0xF3 popcnt/tzcnt requires register operand (mod=3)",
+                        ));
+                    }
+                    let Some(mlen) = skip_modrm_strict(text_bytes, modrm_pos) else {
+                        return Err(fail_unsupported(pos, "invalid 0xF3 popcnt/tzcnt ModRM"));
+                    };
+                    pos = modrm_pos + mlen;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
         // 2. Multi-byte NOP prefixes (`66* [2E] 0F 1F /0 <ModRM>` or `66* 90`, up to 4 `0x66`s)
         {
             let mut n66 = 0usize;
@@ -1790,13 +2140,16 @@ fn scan_static_stack_bound_bytes(
             if tail.starts_with(&[0x2E, 0x0F, 0x1F]) {
                 let modrm_pos = pos + n66 + 3;
                 let Some(&m) = text_bytes.get(modrm_pos) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 2E 0F 1F NOP ModRM");
+                    return Err(fail_unsupported(pos, "truncated 2E 0F 1F NOP ModRM"));
                 };
                 if ((m >> 3) & 7) != 0 {
-                    return fail_or_stop(stack_bytes, pos, "non-/0 ModRM reg field on 2E 0F 1F NOP");
+                    return Err(fail_unsupported(
+                        pos,
+                        "non-/0 ModRM reg field on 2E 0F 1F NOP",
+                    ));
                 }
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, modrm_pos) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 2E 0F 1F NOP");
+                let Some(mlen) = skip_x86_nop_modrm_bytes(text_bytes, modrm_pos) else {
+                    return Err(fail_unsupported(pos, "truncated 2E 0F 1F NOP"));
                 };
                 pos = modrm_pos + mlen;
                 continue;
@@ -1804,13 +2157,16 @@ fn scan_static_stack_bound_bytes(
             if tail.starts_with(&[0x0F, 0x1F]) {
                 let modrm_pos = pos + n66 + 2;
                 let Some(&m) = text_bytes.get(modrm_pos) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0F 1F NOP ModRM");
+                    return Err(fail_unsupported(pos, "truncated 0F 1F NOP ModRM"));
                 };
                 if ((m >> 3) & 7) != 0 {
-                    return fail_or_stop(stack_bytes, pos, "non-/0 ModRM reg field on 0F 1F NOP");
+                    return Err(fail_unsupported(
+                        pos,
+                        "non-/0 ModRM reg field on 0F 1F NOP",
+                    ));
                 }
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, modrm_pos) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0F 1F NOP");
+                let Some(mlen) = skip_x86_nop_modrm_bytes(text_bytes, modrm_pos) else {
+                    return Err(fail_unsupported(pos, "truncated 0F 1F NOP"));
                 };
                 pos = modrm_pos + mlen;
                 continue;
@@ -1837,84 +2193,134 @@ fn scan_static_stack_bound_bytes(
             _ => (false, false),
         };
         let Some(op) = text_bytes.get(cur).copied() else {
-            return fail_or_stop(stack_bytes, pos, "truncated prefix with no opcode");
+            return Err(fail_unsupported(pos, "truncated prefix with no opcode"));
         };
         cur += 1;
 
         match op {
             0x0F => {
                 let Some(op2) = text_bytes.get(cur).copied() else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0x0F two-byte opcode");
+                    return Err(fail_unsupported(pos, "truncated 0x0F two-byte opcode"));
                 };
                 cur += 1;
                 match op2 {
                     0x1F => {
                         let Some(&m) = text_bytes.get(cur) else {
-                            return fail_or_stop(stack_bytes, pos, "truncated 0F 1F ModRM");
+                            return Err(fail_unsupported(pos, "truncated 0F 1F ModRM"));
                         };
                         if ((m >> 3) & 7) != 0 {
-                            return fail_or_stop(stack_bytes, pos, "non-/0 ModRM reg field on 0F 1F NOP");
+                            return Err(fail_unsupported(
+                                pos,
+                                "non-/0 ModRM reg field on 0F 1F NOP",
+                            ));
                         }
-                        let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                            return fail_or_stop(stack_bytes, pos, "truncated 0F 1F operand");
+                        let Some(mlen) = skip_x86_nop_modrm_bytes(text_bytes, cur) else {
+                            return Err(fail_unsupported(pos, "truncated 0F 1F operand"));
                         };
                         pos = cur + mlen;
                     }
                     0xAF | 0xB6 | 0xB7 | 0xBE | 0xBF | 0x40..=0x4F | 0x90..=0x9F => {
-                        let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                            return fail_or_stop(stack_bytes, pos, "truncated 0x0F ModRM operand");
+                        let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                            return Err(fail_unsupported(
+                                pos,
+                                "invalid, truncated, or RIP-relative 0x0F ModRM operand",
+                            ));
                         };
                         pos = cur + mlen;
                     }
                     0x80..=0x8F => {
                         if cur + 4 > text_bytes.len() {
-                            return fail_or_stop(stack_bytes, pos, "truncated 0x0F Jcc rel32");
+                            return Err(fail_unsupported(pos, "truncated 0x0F Jcc rel32"));
                         }
                         pos = cur + 4;
                     }
                     _ => {
-                        return fail_or_stop(
-                            stack_bytes,
+                        return Err(fail_unsupported(
                             pos,
                             &format!("unsupported 0x0F 0x{op2:02x} opcode"),
-                        );
+                        ));
                     }
                 }
             }
             0xC3 => {
                 if has66 {
-                    return fail_or_stop(stack_bytes, pos, "0x66 prefix forbidden on ret (0xC3)");
+                    return Err(fail_unsupported(pos, "0x66 prefix forbidden on ret (0xC3)"));
                 }
                 pos = cur;
             }
             0x90 => {
                 if rex_b {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         "REX.B=1 on 0x90 encodes xchg, not nop",
-                    );
+                    ));
                 }
                 pos = cur;
             }
             0xEB | 0x70..=0x7F | 0x04 | 0x0C | 0x24 | 0x2C | 0x34 | 0x3C | 0xA8
             | 0xB0..=0xB7 => {
                 if cur + 1 > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 1-byte immediate/rel8 operand");
+                    return Err(fail_unsupported(
+                        pos,
+                        "truncated 1-byte immediate/rel8 operand",
+                    ));
                 }
                 pos = cur + 1;
             }
             0xE9 | 0x05 | 0x0D | 0x25 | 0x2D | 0x35 | 0x3D | 0xA9 => {
                 if cur + 4 > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 4-byte immediate/rel32 operand");
+                    return Err(fail_unsupported(
+                        pos,
+                        "truncated 4-byte immediate/rel32 operand",
+                    ));
                 }
                 pos = cur + 4;
             }
-            0x8D | 0x89 | 0x8B | 0x88 | 0x8A | 0x63 | 0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39
-            | 0x03 | 0x0B | 0x23 | 0x2B | 0x33 | 0x3B | 0x00 | 0x08 | 0x20 | 0x28 | 0x30
-            | 0x38 | 0x02 | 0x0A | 0x22 | 0x2A | 0x32 | 0x3A | 0x84 | 0x85 => {
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated ModRM operand");
+            // R40-P2: `LEA` (`0x8D`) matches `X86_64MemSem.lean:1480-1484`: forbids `0x66`,
+            // rejects RIP-relative ModRM, and REQUIRES a memory operand (`mod != 3`).
+            0x8D => {
+                if has66 {
+                    return Err(fail_unsupported(pos, "0x66 prefix forbidden on LEA (0x8D)"));
+                }
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative ModRM operand on LEA (0x8D)",
+                    ));
+                };
+                if (text_bytes[cur] >> 6) == 3 {
+                    return Err(fail_unsupported(
+                        pos,
+                        "register operand (mod=3) forbidden on LEA (0x8D)",
+                    ));
+                }
+                pos = cur + mlen;
+            }
+            // R40-P2: `MOVSXD` (`0x63`) matches `X86_64MemSem.lean:1533-1538`: REQUIRES `REX.W=1`
+            // and rejects RIP-relative ModRM.
+            0x63 => {
+                if !rex_w {
+                    return Err(fail_unsupported(
+                        pos,
+                        "REX.W=1 required on MOVSXD (0x63)",
+                    ));
+                }
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative ModRM operand on MOVSXD (0x63)",
+                    ));
+                };
+                pos = cur + mlen;
+            }
+            0x89 | 0x8B | 0x88 | 0x8A | 0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 | 0x03 | 0x0B
+            | 0x23 | 0x2B | 0x33 | 0x3B | 0x00 | 0x08 | 0x20 | 0x28 | 0x30 | 0x38 | 0x02 | 0x0A
+            | 0x22 | 0x2A | 0x32 | 0x3A | 0x84 | 0x85 => {
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative ModRM operand",
+                    ));
                 };
                 pos = cur + mlen;
             }
@@ -1923,154 +2329,169 @@ fn scan_static_stack_bound_bytes(
             // rejecting `/2` call, `/6` push r/m64, etc. fail-closed!).
             0xFE | 0xFF => {
                 if op == 0xFF && has66 {
-                    return fail_or_stop(stack_bytes, pos, "0x66 prefix forbidden on 0xFF");
+                    return Err(fail_unsupported(pos, "0x66 prefix forbidden on 0xFF"));
                 }
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xFE/0xFF ModRM operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative 0xFE/0xFF ModRM operand",
+                    ));
                 };
                 let ext = (text_bytes[cur] >> 3) & 7;
                 if !matches!(ext, 0 | 1) {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         &format!("unsupported ModRM /{ext} extension on 0x{op:02x} (only /0, /1 supported)"),
-                    );
+                    ));
                 }
                 pos = cur + mlen;
             }
             // R39-P2-1: `0xD1` / `0xD3` shifts match `X86_64MemSem.lean::shiftOpOfExt`
             // (`/0` rol, `/1` ror, `/4` shl, `/5` shr, `/7` sar) on register operands (`mod == 3`).
             0xD1 | 0xD3 => {
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xD1/0xD3 ModRM operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid or truncated 0xD1/0xD3 ModRM operand",
+                    ));
                 };
                 let m = text_bytes[cur];
                 let ext = (m >> 3) & 7;
                 if (m >> 6) != 3 || !matches!(ext, 0 | 1 | 4 | 5 | 7) {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         &format!("unsupported 0x{op:02x} shift encoding (mod={}, /{ext})", m >> 6),
-                    );
+                    ));
                 }
                 pos = cur + mlen;
             }
             0x6B => {
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0x6B ModRM+imm8 operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative 0x6B ModRM+imm8 operand",
+                    ));
                 };
                 if cur + mlen + 1 > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0x6B imm8 operand");
+                    return Err(fail_unsupported(pos, "truncated 0x6B imm8 operand"));
                 }
                 pos = cur + mlen + 1;
             }
             // R39-P2-1: `0xC6` supports ONLY `/0` (`mov r/m8, imm8`).
             0xC6 => {
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xC6 ModRM+imm8 operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative 0xC6 ModRM+imm8 operand",
+                    ));
                 };
                 let ext = (text_bytes[cur] >> 3) & 7;
                 if ext != 0 {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         &format!("unsupported ModRM /{ext} extension on 0xC6 (only /0 supported)"),
-                    );
+                    ));
                 }
                 if cur + mlen + 1 > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xC6 imm8 operand");
+                    return Err(fail_unsupported(pos, "truncated 0xC6 imm8 operand"));
                 }
                 pos = cur + mlen + 1;
             }
             // R39-P2-1: `0x80` supports ONLY `X86_64MemSem.lean::aluOpOfExt` (`/0, /1, /4, /5, /6, /7`).
             0x80 => {
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0x80 ModRM+imm8 operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative 0x80 ModRM+imm8 operand",
+                    ));
                 };
                 let ext = (text_bytes[cur] >> 3) & 7;
                 if !matches!(ext, 0 | 1 | 4 | 5 | 6 | 7) {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         &format!("unsupported ModRM /{ext} extension on 0x80 (only /0,/1,/4,/5,/6,/7 supported)"),
-                    );
+                    ));
                 }
                 if cur + mlen + 1 > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0x80 imm8 operand");
+                    return Err(fail_unsupported(pos, "truncated 0x80 imm8 operand"));
                 }
                 pos = cur + mlen + 1;
             }
             // R39-P2-1: `0xC1` shift-by-imm8 matches `X86_64MemSem.lean::shiftOpOfExt` (`/0,/1,/4,/5,/7`)
             // on register operands (`mod == 3`).
             0xC1 => {
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xC1 ModRM+imm8 operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid or truncated 0xC1 ModRM+imm8 operand",
+                    ));
                 };
                 let m = text_bytes[cur];
                 let ext = (m >> 3) & 7;
                 if (m >> 6) != 3 || !matches!(ext, 0 | 1 | 4 | 5 | 7) {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         &format!("unsupported 0xC1 shift encoding (mod={}, /{ext})", m >> 6),
-                    );
+                    ));
                 }
                 if cur + mlen + 1 > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xC1 imm8 operand");
+                    return Err(fail_unsupported(pos, "truncated 0xC1 imm8 operand"));
                 }
                 pos = cur + mlen + 1;
             }
             // R39-P2-1: `0x83` supports `!has66` and ONLY `aluOpOfExt` (`/0, /1, /4, /5, /6, /7`).
             0x83 => {
                 if has66 {
-                    return fail_or_stop(stack_bytes, pos, "0x66 prefix forbidden on 0x83");
+                    return Err(fail_unsupported(pos, "0x66 prefix forbidden on 0x83"));
                 }
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0x83 ModRM operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative 0x83 ModRM operand",
+                    ));
                 };
                 let m = text_bytes[cur];
                 let ext = (m >> 3) & 7;
                 if !matches!(ext, 0 | 1 | 4 | 5 | 6 | 7) {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         &format!("unsupported ModRM /{ext} extension on 0x83 (only /0,/1,/4,/5,/6,/7 supported)"),
-                    );
+                    ));
                 }
                 if cur + mlen + 1 > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0x83 imm8 operand");
+                    return Err(fail_unsupported(pos, "truncated 0x83 imm8 operand"));
                 }
                 let imm_i8 = text_bytes[cur + mlen] as i8;
-                if rex_w
-                    && !rex_b
-                    && (m >> 6) == 3
-                    && ext == 5
-                    && (m & 7) == 4
-                    && imm_i8 > 0
-                {
-                    stack_bytes = stack_bytes.saturating_add(imm_i8 as u64);
+                if rex_w && !rex_b && (m >> 6) == 3 && (m & 7) == 4 {
+                    if ext == 5 && imm_i8 > 0 {
+                        stack_bytes = stack_bytes.saturating_add(imm_i8 as u64);
+                    } else if ext == 0 && imm_i8 < 0 {
+                        stack_bytes = stack_bytes.saturating_add(u64::from(imm_i8.unsigned_abs()));
+                    }
                 }
                 pos = cur + mlen + 1;
             }
             // R39-P2-1: `0x81` supports `!has66` and ONLY `aluOpOfExt` (`/0, /1, /4, /5, /6, /7`).
             0x81 => {
                 if has66 {
-                    return fail_or_stop(stack_bytes, pos, "0x66 prefix forbidden on 0x81");
+                    return Err(fail_unsupported(pos, "0x66 prefix forbidden on 0x81"));
                 }
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0x81 ModRM operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative 0x81 ModRM operand",
+                    ));
                 };
                 let m = text_bytes[cur];
                 let ext = (m >> 3) & 7;
                 if !matches!(ext, 0 | 1 | 4 | 5 | 6 | 7) {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         &format!("unsupported ModRM /{ext} extension on 0x81 (only /0,/1,/4,/5,/6,/7 supported)"),
-                    );
+                    ));
                 }
                 if cur + mlen + 4 > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0x81 imm32 operand");
+                    return Err(fail_unsupported(pos, "truncated 0x81 imm32 operand"));
                 }
                 let imm_bytes: [u8; 4] = [
                     text_bytes[cur + mlen],
@@ -2079,37 +2500,36 @@ fn scan_static_stack_bound_bytes(
                     text_bytes[cur + mlen + 3],
                 ];
                 let imm_i32 = i32::from_le_bytes(imm_bytes);
-                if rex_w
-                    && !rex_b
-                    && (m >> 6) == 3
-                    && ext == 5
-                    && (m & 7) == 4
-                    && imm_i32 > 0
-                {
-                    stack_bytes = stack_bytes.saturating_add(imm_i32 as u64);
+                if rex_w && !rex_b && (m >> 6) == 3 && (m & 7) == 4 {
+                    if ext == 5 && imm_i32 > 0 {
+                        stack_bytes = stack_bytes.saturating_add(imm_i32 as u64);
+                    } else if ext == 0 && imm_i32 < 0 {
+                        stack_bytes = stack_bytes.saturating_add(u64::from(imm_i32.unsigned_abs()));
+                    }
                 }
                 pos = cur + mlen + 4;
             }
             // R39-P2-1: `0xC7` supports ONLY `/0` (and forbids `has66 && !rex_w` on register dst).
             0xC7 => {
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xC7 ModRM operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative 0xC7 ModRM operand",
+                    ));
                 };
                 let m = text_bytes[cur];
                 let ext = (m >> 3) & 7;
                 if ext != 0 {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         &format!("unsupported ModRM /{ext} extension on 0xC7 (only /0 supported)"),
-                    );
+                    ));
                 }
                 if has66 && !rex_w && (m >> 6) == 3 {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         "0x66 without REX.W forbidden on register-dest 0xC7",
-                    );
+                    ));
                 }
                 let imm_len = if has66 && !rex_w && (m >> 6) != 3 {
                     2
@@ -2117,89 +2537,98 @@ fn scan_static_stack_bound_bytes(
                     4
                 };
                 if cur + mlen + imm_len > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xC7 immediate operand");
+                    return Err(fail_unsupported(pos, "truncated 0xC7 immediate operand"));
                 }
                 pos = cur + mlen + imm_len;
             }
             0x69 => {
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0x69 ModRM operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative 0x69 ModRM operand",
+                    ));
                 };
                 if cur + mlen + 4 > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0x69 imm32 operand");
+                    return Err(fail_unsupported(pos, "truncated 0x69 imm32 operand"));
                 }
                 pos = cur + mlen + 4;
             }
             // R39-P2-1: `0xF6` supports ONLY `/0` (test8), `/2` (not8), `/3` (neg8).
             0xF6 => {
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xF6 ModRM operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative 0xF6 ModRM operand",
+                    ));
                 };
                 let ext = (text_bytes[cur] >> 3) & 7;
                 if !matches!(ext, 0 | 2 | 3) {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         &format!("unsupported ModRM /{ext} extension on 0xF6 (only /0,/2,/3 supported)"),
-                    );
+                    ));
                 }
                 let imm_len = if ext == 0 { 1 } else { 0 };
                 if cur + mlen + imm_len > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xF6 immediate operand");
+                    return Err(fail_unsupported(pos, "truncated 0xF6 immediate operand"));
                 }
                 pos = cur + mlen + imm_len;
             }
             // R39-P2-1: `0xF7` supports `!has66` and ONLY `/0` (test), `/2` (not), `/3` (neg).
             0xF7 => {
                 if has66 {
-                    return fail_or_stop(stack_bytes, pos, "0x66 prefix forbidden on 0xF7");
+                    return Err(fail_unsupported(pos, "0x66 prefix forbidden on 0xF7"));
                 }
-                let Some(mlen) = skip_x86_modrm_bytes(text_bytes, cur) else {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xF7 ModRM operand");
+                let Some(mlen) = skip_modrm_strict(text_bytes, cur) else {
+                    return Err(fail_unsupported(
+                        pos,
+                        "invalid, truncated, or RIP-relative 0xF7 ModRM operand",
+                    ));
                 };
                 let ext = (text_bytes[cur] >> 3) & 7;
                 if !matches!(ext, 0 | 2 | 3) {
-                    return fail_or_stop(
-                        stack_bytes,
+                    return Err(fail_unsupported(
                         pos,
                         &format!("unsupported ModRM /{ext} extension on 0xF7 (only /0,/2,/3 supported)"),
-                    );
+                    ));
                 }
                 let imm_len = if ext == 0 { 4 } else { 0 };
                 if cur + mlen + imm_len > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated 0xF7 immediate operand");
+                    return Err(fail_unsupported(pos, "truncated 0xF7 immediate operand"));
                 }
                 pos = cur + mlen + imm_len;
             }
             0x50..=0x57 => {
                 if has66 {
-                    return fail_or_stop(stack_bytes, pos, "0x66 prefix forbidden on push");
+                    return Err(fail_unsupported(pos, "0x66 prefix forbidden on push"));
                 }
                 stack_bytes = stack_bytes.saturating_add(8);
                 pos = cur;
             }
             0x58..=0x5F => {
                 if has66 {
-                    return fail_or_stop(stack_bytes, pos, "0x66 prefix forbidden on pop");
+                    return Err(fail_unsupported(pos, "0x66 prefix forbidden on pop"));
                 }
                 pos = cur;
             }
             0xB8..=0xBF => {
                 if has66 && !rex_w {
-                    return fail_or_stop(stack_bytes, pos, "0x66 without REX.W forbidden on mov imm");
+                    return Err(fail_unsupported(
+                        pos,
+                        "0x66 without REX.W forbidden on mov imm",
+                    ));
                 }
                 let imm_len = if rex_w { 8 } else { 4 };
                 if cur + imm_len > text_bytes.len() {
-                    return fail_or_stop(stack_bytes, pos, "truncated mov imm operand");
+                    return Err(fail_unsupported(pos, "truncated mov imm operand"));
                 }
                 pos = cur + imm_len;
             }
             _ => {
-                return fail_or_stop(
-                    stack_bytes,
+                return Err(fail_unsupported(
                     pos,
-                    &format!("unsupported scalar opcode 0x{op:02x}"),
-                );
+                    &format!("unsupported {mode_label} opcode 0x{op:02x}"),
+                ));
             }
         }
     }
@@ -2207,22 +2636,33 @@ fn scan_static_stack_bound_bytes(
     Ok(stack_bytes)
 }
 
-/// Strict full-stream scalar candidate stack-bound hint derivation (`R38-P1-1`).
+/// Strict full-stream scalar candidate stack-bound hint derivation (`R38-P1-1`, `R40-P2`).
 ///
-/// Fails closed with `E_PCC_MEM_UNSUPPORTED_OPCODE` on ANY unrecognized or truncated opcode
-/// instead of silently returning a partial accumulated count. Used by both scalar `ProofMode::Bounded`
-/// and scalar `ProofMode::Unbounded`; the Lean 4.35 kernel independently certifies `peakStack ≤ stackBound`
-/// via `X86_64MemSem.execX86MemAbiWithStack` (bounded) or `X86_64LoopInv.checkUnboundedStackBound`
+/// Fails closed with `E_PCC_MEM_UNSUPPORTED_OPCODE` on ANY unrecognized, truncated, RIP-relative,
+/// register-operand `LEA`, or non-`REX.W` `MOVSXD` opcode instead of silently returning a partial
+/// accumulated count. Used by both scalar `ProofMode::Bounded` and scalar `ProofMode::Unbounded`;
+/// the Lean 4.35 kernel independently certifies `peakStack ≤ stackBound` via
+/// `X86_64MemSem.execX86MemAbiWithStack` (bounded) or `X86_64LoopInv.checkUnboundedStackBound`
 /// (`rfl` inside `memAbiRefinesUnbounded_to_stackAware` for scalar unbounded).
 pub fn derive_scalar_stack_bound_bytes(text_bytes: &[u8]) -> Result<u64, PccElfError> {
-    scan_static_stack_bound_bytes(text_bytes, true)
+    scan_static_stack_bound_bytes(text_bytes, StackScanIsa::ScalarOnly)
 }
 
-/// Best-effort candidate stack-bound hint for SIMD (`Avx2Unbounded` / `Avx512Unbounded` /
-/// `RespIndexAvx512`) machine-code streams whose bodies contain VEX/EVEX opcodes after scalar
-/// prologues. Strictly an untrusted candidate hint, NEVER a stack certificate.
+/// Strict full-stream vector SIMD candidate stack-bound hint derivation (`R40-P2`).
+///
+/// Strictly decodes ALL instructions used in Noble's AVX2, AVX-512BW, and RESP AVX-512+BMI
+/// templates (standard scalar ops + VEX 2-byte `0xC5` / 3-byte `0xC4` + EVEX 4-byte `0x62`
+/// prefixes + `0xF3` POPCNT/TZCNT + exact `push`/`pop`/`sub rsp`/`add rsp` accounting), failing
+/// closed with `E_PCC_MEM_UNSUPPORTED_OPCODE` on ANY truncated, invalid, or unrecognized
+/// instruction rather than silently stopping.
+pub fn derive_vector_stack_bound_bytes(text_bytes: &[u8]) -> Result<u64, PccElfError> {
+    scan_static_stack_bound_bytes(text_bytes, StackScanIsa::VectorSimd)
+}
+
+/// Compatibility wrapper returning `0` on invalid streams for legacy callers; production vector
+/// renderers call `derive_vector_stack_bound_bytes` directly so invalid streams fail closed.
 pub fn derive_static_stack_bound_bytes(text_bytes: &[u8]) -> u64 {
-    scan_static_stack_bound_bytes(text_bytes, false).unwrap_or(0)
+    derive_vector_stack_bound_bytes(text_bytes).unwrap_or(0)
 }
 
 /// Formats the callee stack arena + 8-byte saved return-address slot interval in Lean syntax:
@@ -3329,6 +3769,7 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
     }
 
     let mut per_buf_static_elems: BTreeMap<usize, u128> = BTreeMap::new();
+    let mut dynamic_buf_ids: BTreeSet<usize> = BTreeSet::new();
     for access in &ssa_fn.accesses {
         let PccMemAccessSummary {
             buf_param_id,
@@ -3398,9 +3839,18 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
                 offset_elems,
             } => match bound {
                 PccMemLoopBound::Literal(k) => {
+                    let entry = per_buf_static_elems.entry(*buf_param_id).or_insert(0);
                     if *k > 0 {
                         let elems = u128::from(*k) + u128::from(*offset_elems);
-                        let bytes = elems * stride;
+                        let bytes = elems.checked_mul(stride).ok_or_else(|| {
+                            PccElfError::new(
+                                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                                format!(
+                                    "function `{}` buffer param `{}` literal loop-iv extent ({elems} elems * stride {stride}) overflows u128",
+                                    ssa_fn.name, param.name
+                                ),
+                            )
+                        })?;
                         if bytes > u128::from(u64::MAX) {
                             return Err(PccElfError::new(
                                 "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
@@ -3410,7 +3860,6 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
                                 ),
                             ));
                         }
-                        let entry = per_buf_static_elems.entry(*buf_param_id).or_insert(0);
                         *entry = (*entry).max(elems);
                     }
                 }
@@ -3424,6 +3873,7 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
                             ),
                         ));
                     }
+                    dynamic_buf_ids.insert(*buf_param_id);
                     let bytes = (u128::from(*offset_elems) + 1u128) * stride;
                     if bytes > u128::from(u64::MAX) {
                         return Err(PccElfError::new(
@@ -3441,19 +3891,31 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
                 offset_elems,
             } => match bound {
                 PccMemLoopBound::Literal(k) => {
-                    let elems = u128::from(*k) + 1u128 + u128::from(*offset_elems);
-                    let bytes = elems * stride;
-                    if bytes > u128::from(u64::MAX) {
-                        return Err(PccElfError::new(
-                            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
-                            format!(
-                                "function `{}` buffer param `{}` literal monotone-acc extent ({elems} elems * stride {stride} = {bytes} bytes) overflows u64",
-                                ssa_fn.name, param.name
-                            ),
-                        ));
-                    }
+                    // R40-P1-4: Pre-yield monotone accumulator satisfies `0 <= acc <= iv < k`,
+                    // so `k == 0` yields `0` elements and `k > 0` yields `(k + offset_elems)`.
                     let entry = per_buf_static_elems.entry(*buf_param_id).or_insert(0);
-                    *entry = (*entry).max(elems);
+                    if *k > 0 {
+                        let elems = u128::from(*k) + u128::from(*offset_elems);
+                        let bytes = elems.checked_mul(stride).ok_or_else(|| {
+                            PccElfError::new(
+                                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                                format!(
+                                    "function `{}` buffer param `{}` literal monotone-acc extent ({elems} elems * stride {stride}) overflows u128",
+                                    ssa_fn.name, param.name
+                                ),
+                            )
+                        })?;
+                        if bytes > u128::from(u64::MAX) {
+                            return Err(PccElfError::new(
+                                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                                format!(
+                                    "function `{}` buffer param `{}` literal monotone-acc extent ({elems} elems * stride {stride} = {bytes} bytes) overflows u64",
+                                    ssa_fn.name, param.name
+                                ),
+                            ));
+                        }
+                        *entry = (*entry).max(elems);
+                    }
                 }
                 PccMemLoopBound::Param(pid) => {
                     if *pid != bp {
@@ -3465,6 +3927,7 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
                             ),
                         ));
                     }
+                    dynamic_buf_ids.insert(*buf_param_id);
                     let bytes = (u128::from(*offset_elems) + 1u128) * stride;
                     if bytes > u128::from(u64::MAX) {
                         return Err(PccElfError::new(
@@ -3508,7 +3971,10 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
         .filter(|p| p.kind == PccMemParamKind::BufWord64 && p.written)
     {
         let from_param = p.max_const_elem_idx.map(|m| u128::from(m) + 1u128);
-        let from_accesses = per_buf_static_elems.get(&p.id).copied();
+        let from_accesses = match per_buf_static_elems.get(&p.id).copied() {
+            Some(0) if dynamic_buf_ids.contains(&p.id) => None,
+            other => other,
+        };
         let elems_u128 = match (from_param, from_accesses) {
             (Some(a), Some(b)) => a.max(b),
             (Some(a), None) => a,
@@ -3728,7 +4194,7 @@ pub fn render_avx2_unbounded_mem_btv_lean_module_with_nonce(
     let spec = derive_unbounded_loop_spec(ssa_fn)?;
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, 0);
-    let stack_bound_bytes = derive_static_stack_bound_bytes(text_bytes);
+    let stack_bound_bytes = derive_vector_stack_bound_bytes(text_bytes)?;
     let out_bytes =
         checked_unbounded_out_bytes(&ssa_fn.name, spec.writable_words, stack_bound_bytes)?;
     let (slot_safe_expr, inhabitation_prop, inhabitation_thm) =
@@ -3781,7 +4247,7 @@ pub fn render_avx512_unbounded_mem_btv_lean_module_with_nonce(
     let spec = derive_unbounded_loop_spec(ssa_fn)?;
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, 0);
-    let stack_bound_bytes = derive_static_stack_bound_bytes(text_bytes);
+    let stack_bound_bytes = derive_vector_stack_bound_bytes(text_bytes)?;
     let out_bytes =
         checked_unbounded_out_bytes(&ssa_fn.name, spec.writable_words, stack_bound_bytes)?;
     let (slot_safe_expr, inhabitation_prop, inhabitation_thm) =
@@ -3835,7 +4301,7 @@ pub fn render_resp_index_avx512_mem_btv_lean_module_with_nonce(
     let _spec = derive_unbounded_loop_spec(ssa_fn)?;
     let byte_list = emit_lean_byte_list(text_bytes);
     let prog_term = emit_lean_mem_program(ssa_fn, 0);
-    let stack_bound_bytes = derive_static_stack_bound_bytes(text_bytes);
+    let stack_bound_bytes = derive_vector_stack_bound_bytes(text_bytes)?;
     let (stack_range, stack_arena_len) =
         format_stack_arena_range_lean(&ssa_fn.name, stack_bound_bytes)?;
     if 8u128 + u128::from(stack_arena_len) > (1u128 << 64) {
@@ -6176,6 +6642,28 @@ pub fn run_verify_mem_pcc(
             Some(expected_ssa_blake3),
         ));
     }
+    // R40-P2: Validate the original embedded note's `(bounded_lengths, max_unroll)` pair BEFORE
+    // considering any caller override (`args.bounded_lengths` / `args.max_unroll`) so an explicit
+    // override can NEVER mask a malformed note whose own `bounded_lengths` exceeds `note.max_unroll`!
+    if ssa_fn.has_loop && !note.bounded_lengths.is_empty() {
+        if let Some(&bad_len) = note
+            .bounded_lengths
+            .iter()
+            .find(|&&l| l > note.max_unroll as u64)
+        {
+            return Err(verify_fail(
+                PccElfError::new(
+                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                    format!(
+                        "embedded note for `{}` has bounded length {bad_len} exceeding note max_unroll ({})",
+                        ssa_fn.name, note.max_unroll
+                    ),
+                ),
+                Some(actual_text_blake3),
+                Some(expected_ssa_blake3),
+            ));
+        }
+    }
     if let Some(ref caller_bounds) = args.bounded_lengths {
         validate_mem_bounded_lengths(caller_bounds, true).map_err(|e| {
             verify_fail(
@@ -6227,7 +6715,9 @@ pub fn run_verify_mem_pcc(
         symbolic_step_bound,
     ) = match effective_mode {
         ProofMode::Bounded => {
-            if note.bounded_lengths.iter().any(|&n| n > MAX_MEM_UNROLL as u64) {
+            if note.max_unroll > MAX_MEM_UNROLL
+                || note.bounded_lengths.iter().any(|&n| n > MAX_MEM_UNROLL as u64)
+            {
                 return Err(verify_fail(
                     PccElfError::new(
                         "E_PCC_BOUND_TOO_LARGE",
@@ -9281,8 +9771,9 @@ fn r40_lit_zero_and_off(buf.u8 %buf_zero, buf.u8 %buf_off, %n: i64) -> i64 {
         assert!(!zoff_lean.contains("(init.rdi, 4#64)"));
         assert!(!zoff_lean.contains("(init.rsi, 7#64)"));
 
-        // 3. Literal monotone accumulator (`iterate 2 (%j, %acc = 0)`) -> `(2 + 1) * 1 = 3` bytes,
-        //    independent of `n`.
+        // 3. R40-P1-4: Exact `MonotoneLoopAcc` extent (`0` on zero trips, `(bound + offset) * stride`
+        //    on positive trips — NEVER `bound + 1 + offset`!).
+        // 3a. Literal 2-trip loop storing at `%acc` (indices 0 and 1, unit stride) -> EXACTLY `2#64` bytes (NOT `3#64`!).
         let lit_acc_src = r#"
 fn r40_lit_acc(buf.u8 %out, %n: i64) -> i64 {
   for %i = 0 .. %n {
@@ -9301,10 +9792,143 @@ fn r40_lit_acc(buf.u8 %out, %n: i64) -> i64 {
             assert_eq!(
                 derive_checked_param_byte_len_u64(&lit_acc_fn.params[0], &lit_acc_fn, clause_n)
                     .unwrap(),
-                Some(3),
-                "literal monotone acc with k=2 must yield (2+1)*1=3 bytes for clause_n={clause_n:?}"
+                Some(2),
+                "literal monotone acc with k=2 must yield EXACTLY 2 bytes (NOT 3!) for clause_n={clause_n:?}"
             );
         }
+        let lit_acc_scope = ValidatedBoundedMemScope::new(&lit_acc_fn, &[0, 4], 4).unwrap();
+        let (lit_acc_lean, _) =
+            render_mem_btv_lean_module_with_nonce(&[0xC3], &lit_acc_scope, 64, nonce).unwrap();
+        assert!(
+            lit_acc_lean.contains("(init.rdi, 2#64)"),
+            "literal 2-trip MonotoneLoopAcc must emit 2#64, got:\n{lit_acc_lean}"
+        );
+        assert!(
+            !lit_acc_lean.contains("(init.rdi, 3#64)"),
+            "literal 2-trip MonotoneLoopAcc must NOT emit 3#64"
+        );
+
+        // 3b. Zero-trip loop (`bound = 0`) storing at `%acc` -> EXACTLY `0#64` bytes (NOT `1#64`!),
+        //     and positive `bound = 2` with `offset = 3` -> EXACTLY `5#64` bytes (NOT `6#64`!).
+        let acc_zero_and_off_src = r#"
+fn r41_acc_zero_and_off(buf.u8 %out_zero, buf.u8 %out_off, %n: i64) -> i64 {
+  for %i = 0 .. %n {
+    %nop = i64.add %i, 0
+  }
+  %r0 = iterate 0 (%j, %a0 = 0) {
+    buf.store.u8 %out_zero, %a0, %j
+    %n0 = i64.add %a0, 1
+    yield %n0
+  }
+  %s_off = slice.view.u8 %out_off, 3, 2
+  %r1 = iterate 2 (%k, %a1 = 0) {
+    slice.store.u8 %s_off, %a1, %k
+    %n1 = i64.add %a1, 1
+    yield %n1
+  }
+  ret %r1
+}
+"#;
+        let acc_zoff_fn =
+            parse_pcc_mem_ssa_function(acc_zero_and_off_src, "r41_acc_zero_and_off").unwrap();
+        for clause_n in [None, Some(0), Some(4)] {
+            assert_eq!(
+                derive_checked_param_byte_len_u64(&acc_zoff_fn.params[0], &acc_zoff_fn, clause_n)
+                    .unwrap(),
+                Some(0),
+                "zero-trip MonotoneLoopAcc must yield EXACTLY 0 bytes (NOT 1!) for clause_n={clause_n:?}"
+            );
+            assert_eq!(
+                derive_checked_param_byte_len_u64(&acc_zoff_fn.params[1], &acc_zoff_fn, clause_n)
+                    .unwrap(),
+                Some(5),
+                "k=2 offset=3 MonotoneLoopAcc must yield EXACTLY 5 bytes (NOT 6!) for clause_n={clause_n:?}"
+            );
+        }
+        let acc_zoff_scope = ValidatedBoundedMemScope::new(&acc_zoff_fn, &[0, 4], 4).unwrap();
+        let (acc_zoff_lean, _) =
+            render_mem_btv_lean_module_with_nonce(&[0xC3], &acc_zoff_scope, 64, nonce).unwrap();
+        assert!(acc_zoff_lean.contains("(init.rdi, 0#64)"));
+        assert!(!acc_zoff_lean.contains("(init.rdi, 1#64)"));
+        assert!(acc_zoff_lean.contains("(init.rsi, 5#64)"));
+        assert!(!acc_zoff_lean.contains("(init.rsi, 6#64)"));
+
+        // 3c. Parameter-bound `MonotoneLoopAcc` at `n = 0` -> `0#64` bytes; at `n = 4` -> `4#64` bytes!
+        let param_acc_src = r#"
+fn r41_param_acc(buf.u8 %out, %n: i64) -> i64 {
+  %res = iterate %n (%i, %acc = 0) {
+    buf.store.u8 %out, %acc, %i
+    %nxt = i64.add %acc, 1
+    yield %nxt
+  }
+  ret %res
+}
+"#;
+        let param_acc_fn = parse_pcc_mem_ssa_function(param_acc_src, "r41_param_acc").unwrap();
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&param_acc_fn.params[0], &param_acc_fn, Some(0))
+                .unwrap(),
+            Some(0),
+            "param-bound MonotoneLoopAcc at n=0 must yield 0 bytes"
+        );
+        assert_eq!(
+            derive_checked_param_byte_len_u64(&param_acc_fn.params[0], &param_acc_fn, Some(4))
+                .unwrap(),
+            Some(4),
+            "param-bound MonotoneLoopAcc at n=4 must yield 4 bytes (NOT 5!)"
+        );
+        let param_acc_scope = ValidatedBoundedMemScope::new(&param_acc_fn, &[0, 4], 4).unwrap();
+        let (param_acc_lean, _) =
+            render_mem_btv_lean_module_with_nonce(&[0xC3], &param_acc_scope, 64, nonce).unwrap();
+        assert!(param_acc_lean.contains("(init.rdi, 0#64)"));
+        assert!(param_acc_lean.contains("(init.rdi, 4#64)"));
+        assert!(!param_acc_lean.contains("(init.rdi, 5#64)"));
+
+        // 3d. `derive_unbounded_loop_spec` also computes exact `MonotoneLoopAcc` writable words:
+        //     `Literal(0)` -> `0` words; `Literal(2)` with `offset = 3` -> `5` words (NOT 6!).
+        let unb_acc_zero_src = r#"
+fn r41_unb_acc_zero(buf %out, %n: i64) -> i64 {
+  for %i = 0 .. %n {
+    %nop = i64.add %i, 0
+  }
+  %r0 = iterate 0 (%j, %acc = 0) {
+    buf.store %out, %acc, %j
+    %nxt = i64.add %acc, 1
+    yield %nxt
+  }
+  ret %r0
+}
+"#;
+        let unb_acc_zero_fn =
+            parse_pcc_mem_ssa_function(unb_acc_zero_src, "r41_unb_acc_zero").unwrap();
+        assert_eq!(
+            derive_unbounded_loop_spec(&unb_acc_zero_fn)
+                .unwrap()
+                .writable_words,
+            0
+        );
+        let unb_acc_off_src = r#"
+fn r41_unb_acc_off(buf %out, %n: i64) -> i64 {
+  for %i = 0 .. %n {
+    %nop = i64.add %i, 0
+  }
+  %s_off = slice.view %out, 3, 2
+  %r1 = iterate 2 (%j, %acc = 0) {
+    slice.store %s_off, %acc, %j
+    %nxt = i64.add %acc, 1
+    yield %nxt
+  }
+  ret %r1
+}
+"#;
+        let unb_acc_off_fn =
+            parse_pcc_mem_ssa_function(unb_acc_off_src, "r41_unb_acc_off").unwrap();
+        assert_eq!(
+            derive_unbounded_loop_spec(&unb_acc_off_fn)
+                .unwrap()
+                .writable_words,
+            5
+        );
 
         // 4. Two distinct parameter loop bounds MUST fail closed with `E_PCC_MEM_UNBOUNDED_INDEX_EXPR`
         //    in `derive_checked_param_byte_len_u64` (never substituting `concrete_bound` for a
@@ -9569,5 +10193,348 @@ fn r40_p2_2_loop(buf.u8 %input, buf %out, %n: i64) -> i64 {
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r41_p2_validates_note_bounded_lengths_against_note_max_unroll_before_caller_override() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-r41-p2-note-pair-{}-{}",
+            std::process::id(),
+            MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let loop_src = r#"
+fn r41_note_pair_loop(buf.u8 %input, buf %out, %n: i64) -> i64 {
+  %s = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %acc, %b
+    yield %nxt
+  }
+  buf.store %out, 0, %s
+  ret %s
+}
+"#;
+        let fn_bytes = [0xC3u8];
+        let loop_elf =
+            crate::pcc_elf::build_synthetic_elf64_obj_for_test("r41_note_pair_loop", &fn_bytes);
+        let loop_ssa_path = tmp_dir.join("r41_loop.nssa");
+        fs::write(&loop_ssa_path, loop_src).unwrap();
+
+        // Embedded note claims `bounded_lengths: [8], max_unroll: 4` (invalid: 8 > 4!).
+        let bad_note = NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA.to_string(),
+            fn_name: "r41_note_pair_loop".to_string(),
+            text_bytes_hex: noble_ssa::pcc_ssa::bytes_to_hex(&fn_bytes),
+            text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            ssa_source: loop_src.to_string(),
+            ssa_blake3: hash_pcc_ssa_source(loop_src),
+            bounded_lengths: vec![8],
+            max_unroll: 4,
+            fuel: 64,
+            writable_buf_params: vec!["%out".to_string()],
+            lean_version: "Lean 4.35.0".to_string(),
+            verified_axioms: Vec::new(),
+            proof_cache_key: "0".repeat(64),
+            assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+            proof_scope: None,
+            unbounded_loop_spec: None,
+            requires_avx2_popcnt: None,
+            requires_avx512bw: None,
+        };
+        let bad_elf = embed_mem_pcc_note_in_elf(&loop_elf, &bad_note).unwrap();
+        let bad_elf_path = tmp_dir.join("r41_bad_note_pair.o");
+        fs::write(&bad_elf_path, &bad_elf).unwrap();
+
+        // 1. Caller override `args.bounded_lengths = Some(vec![1, 2])` MUST NOT mask the invalid
+        //    embedded note `(bounded_lengths: [8], max_unroll: 4)`!
+        let err_override_bounds = run_verify_mem_pcc(&VerifyMemPccArgs {
+            elf_path: bad_elf_path.clone(),
+            fn_name: "r41_note_pair_loop".to_string(),
+            expected_ssa_path: loop_ssa_path.clone(),
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            bounded_lengths: Some(vec![1, 2]),
+            max_unroll: None,
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: Some(ProofMode::Bounded),
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("note with bounded_lengths=[8], max_unroll=4 MUST fail even with caller override [1, 2]");
+        assert_eq!(
+            err_override_bounds.error.code,
+            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID"
+        );
+        assert!(
+            err_override_bounds.error.message.contains("exceeding note max_unroll"),
+            "expected note max_unroll error message, got: {}",
+            err_override_bounds.error.message
+        );
+
+        // 2. Caller override `args.max_unroll = Some(8)` MUST ALSO fail closed on the invalid note!
+        let err_override_unroll = run_verify_mem_pcc(&VerifyMemPccArgs {
+            elf_path: bad_elf_path,
+            fn_name: "r41_note_pair_loop".to_string(),
+            expected_ssa_path: loop_ssa_path,
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+            bounded_lengths: None,
+            max_unroll: Some(8),
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: Some(ProofMode::Bounded),
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("note with bounded_lengths=[8], max_unroll=4 MUST fail even with caller max_unroll=8");
+        assert_eq!(
+            err_override_unroll.error.code,
+            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r41_p2_tightens_lea_movsxd_and_rip_relative_modrm_in_stack_scanner() {
+        let forbidden_cases: &[(&str, &[u8])] = &[
+            ("register-operand LEA (mod=3)", &[0x48, 0x8D, 0xC0, 0xC3]),
+            (
+                "0x66-prefixed LEA",
+                &[0x66, 0x48, 0x8D, 0x47, 0x08, 0xC3],
+            ),
+            ("non-REX.W MOVSXD reg", &[0x63, 0xC0, 0xC3]),
+            ("non-REX.W MOVSXD mem", &[0x63, 0x07, 0xC3]),
+            (
+                "RIP-relative MOV (mod=0, rm=5)",
+                &[0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            (
+                "RIP-relative LEA (mod=0, rm=5)",
+                &[0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            (
+                "RIP-relative MOVSXD (mod=0, rm=5)",
+                &[0x48, 0x63, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            (
+                "RIP-relative 0x0F 0xB6 movzx (mod=0, rm=5)",
+                &[0x0F, 0xB6, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3],
+            ),
+        ];
+        for (label, bytes) in forbidden_cases {
+            let err_scalar = derive_scalar_stack_bound_bytes(bytes)
+                .expect_err(&format!("scalar scanner MUST reject {label}"));
+            assert_eq!(
+                err_scalar.code, "E_PCC_MEM_UNSUPPORTED_OPCODE",
+                "wrong scalar error code for {label}: {err_scalar}"
+            );
+            let err_vec = derive_vector_stack_bound_bytes(bytes)
+                .expect_err(&format!("vector scanner MUST reject {label}"));
+            assert_eq!(
+                err_vec.code, "E_PCC_MEM_UNSUPPORTED_OPCODE",
+                "wrong vector error code for {label}: {err_vec}"
+            );
+        }
+
+        // Positive controls: valid memory-operand `LEA` and `REX.W MOVSXD` succeed.
+        let valid_lea_movsxd: &[u8] = &[
+            0x48, 0x8D, 0x47, 0x08, // lea rax, [rdi + 8]
+            0x48, 0x63, 0xC0, // movsxd rax, eax
+            0x48, 0x63, 0x07, // movsxd rax, dword ptr [rdi]
+            0xC3, // ret
+        ];
+        assert_eq!(derive_scalar_stack_bound_bytes(valid_lea_movsxd).unwrap(), 0);
+        assert_eq!(derive_vector_stack_bound_bytes(valid_lea_movsxd).unwrap(), 0);
+    }
+
+    #[test]
+    fn r41_p2_strict_vector_stack_bound_scanner_decodes_all_simd_templates_and_fails_closed() {
+        // Real Noble 231-byte AVX2 nibble-LUT template (`AVX2_TEMPLATE_BASE`).
+        let avx2_template: &[u8] = &[
+            0x31, 0xC0, 0x48, 0x85, 0xD2, 0x0F, 0x8E, 0xD8, 0x00, 0x00, 0x00, 0x45, 0x31, 0xC0,
+            0x48, 0x83, 0xFA, 0x20, 0x0F, 0x82, 0x9D, 0x00, 0x00, 0x00, 0xB9, 0x0F, 0x00, 0x00,
+            0x00, 0xC5, 0xF9, 0x6E, 0xC1, 0xC4, 0xE2, 0x7D, 0x78, 0xC0, 0x48, 0xB9, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0xC4, 0xE1, 0xF9, 0x6E, 0xC9, 0x48, 0xB9, 0x00,
+            0x00, 0x07, 0x02, 0x00, 0x03, 0x00, 0x00, 0xC4, 0xE1, 0xF9, 0x6E, 0xD1, 0xC5, 0xF1,
+            0x6C, 0xCA, 0xC4, 0xE3, 0x75, 0x38, 0xC9, 0x01, 0xB9, 0x01, 0x00, 0x02, 0x04, 0xC5,
+            0xF9, 0x6E, 0xD1, 0xC4, 0xE3, 0x6D, 0x38, 0xD2, 0x01, 0xC5, 0xE1, 0xEF, 0xDB, 0x48,
+            0x89, 0xD1, 0x48, 0x83, 0xE1, 0xE0, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xC4, 0xA1, 0x7E, 0x6F, 0x24, 0x07, 0xC5, 0xD5, 0x71, 0xD4, 0x04, 0xC5, 0xDD, 0xDB,
+            0xE0, 0xC4, 0xE2, 0x75, 0x00, 0xE4, 0xC5, 0xD5, 0xDB, 0xE8, 0xC4, 0xE2, 0x6D, 0x00,
+            0xED, 0xC5, 0xD5, 0xDB, 0xE4, 0xC5, 0xDD, 0x74, 0xE3, 0xC5, 0x7D, 0xD7, 0xCC, 0x41,
+            0xF7, 0xD1, 0xF3, 0x45, 0x0F, 0xB8, 0xC9, 0x4C, 0x01, 0xC8, 0x49, 0x83, 0xC0, 0x20,
+            0x49, 0x39, 0xC8, 0x72, 0xC3, 0xC5, 0xF8, 0x77, 0x49, 0x39, 0xD0, 0x73, 0x2E, 0x49,
+            0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x42, 0x0F, 0xB6, 0x0C,
+            0x07, 0x45, 0x31, 0xD2, 0x80, 0xF9, 0x40, 0x41, 0x0F, 0x92, 0xC2, 0x4D, 0x89, 0xCB,
+            0x49, 0xD3, 0xEB, 0x45, 0x21, 0xDA, 0x4C, 0x01, 0xD0, 0x49, 0xFF, 0xC0, 0x49, 0x39,
+            0xD0, 0x72, 0xDD, 0x48, 0x89, 0x06, 0xC3,
+        ];
+        assert_eq!(avx2_template.len(), 231);
+        assert_eq!(
+            derive_vector_stack_bound_bytes(avx2_template)
+                .expect("strict vector scanner must accept real 231-byte AVX2 template"),
+            0
+        );
+
+        // Real Noble 283-byte AVX-512BW full-u8 nibble-LUT template (`AVX512_SEG0..4`).
+        let mut avx512_template: Vec<u8> = Vec::with_capacity(283);
+        avx512_template.extend_from_slice(&[
+            0x31, 0xC0, 0x48, 0x85, 0xD2, 0x0F, 0x8E, 0x0C, 0x01, 0x00, 0x00, 0xB9, 0x0F, 0x00,
+            0x00, 0x00, 0x62, 0xF2, 0x7D, 0x48, 0x7A, 0xC1, 0x48, 0xB9,
+        ]);
+        avx512_template.extend_from_slice(&[0u8; 8]);
+        avx512_template.extend_from_slice(&[0xC4, 0xE1, 0xF9, 0x6E, 0xC9, 0x48, 0xB9]);
+        avx512_template.extend_from_slice(&[0u8; 8]);
+        avx512_template.extend_from_slice(&[
+            0xC4, 0xE1, 0xF9, 0x6E, 0xD1, 0xC5, 0xF1, 0x6C, 0xCA, 0x62, 0xF3, 0xF5, 0x48, 0x43,
+            0xC9, 0x00, 0x48, 0xB9,
+        ]);
+        avx512_template.extend_from_slice(&[0u8; 8]);
+        avx512_template.extend_from_slice(&[0xC4, 0xE1, 0xF9, 0x6E, 0xD1, 0x48, 0xB9]);
+        avx512_template.extend_from_slice(&[0u8; 8]);
+        avx512_template.extend_from_slice(&[
+            0xC4, 0xE1, 0xF9, 0x6E, 0xD9, 0xC5, 0xE9, 0x6C, 0xD3, 0x62, 0xF3, 0xED, 0x48, 0x43,
+            0xD2, 0x00, 0x45, 0x31, 0xC0, 0x48, 0x89, 0xD1, 0x48, 0x83, 0xE1, 0xC0, 0x74, 0x4E,
+            0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00, 0x62, 0xB1,
+            0x7F, 0x48, 0x6F, 0x24, 0x07, 0x62, 0xF1, 0x55, 0x48, 0x71, 0xD4, 0x04, 0x62, 0xF1,
+            0xDD, 0x48, 0xDB, 0xE0, 0x62, 0xF2, 0x75, 0x48, 0x00, 0xE4, 0x62, 0xF1, 0xD5, 0x48,
+            0xDB, 0xE8, 0x62, 0xF2, 0x6D, 0x48, 0x00, 0xED, 0x62, 0xF2, 0x55, 0x48, 0x26, 0xCC,
+            0xC4, 0x61, 0xFB, 0x93, 0xC9, 0xF3, 0x4D, 0x0F, 0xB8, 0xC9, 0x4C, 0x01, 0xC8, 0x49,
+            0x83, 0xC0, 0x40, 0x49, 0x39, 0xC8, 0x72, 0xBE, 0x48, 0x89, 0xD1, 0x4C, 0x29, 0xC1,
+            0x74, 0x4A, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x49, 0xD3, 0xE1, 0x49, 0xFF, 0xC9,
+            0xC4, 0xC1, 0xFB, 0x92, 0xD1, 0x62, 0xB1, 0x7F, 0xCA, 0x6F, 0x24, 0x07, 0x62, 0xF1,
+            0x55, 0x48, 0x71, 0xD4, 0x04, 0x62, 0xF1, 0xDD, 0x48, 0xDB, 0xE0, 0x62, 0xF2, 0x75,
+            0x48, 0x00, 0xE4, 0x62, 0xF1, 0xD5, 0x48, 0xDB, 0xE8, 0x62, 0xF2, 0x6D, 0x48, 0x00,
+            0xED, 0x62, 0xF2, 0x55, 0x4A, 0x26, 0xCC, 0xC4, 0x61, 0xFB, 0x93, 0xC9, 0xF3, 0x4D,
+            0x0F, 0xB8, 0xC9, 0x4C, 0x01, 0xC8, 0xC5, 0xF8, 0x77, 0x48, 0x89, 0x06, 0xC3,
+        ]);
+        assert_eq!(avx512_template.len(), 283);
+        assert_eq!(
+            derive_vector_stack_bound_bytes(&avx512_template)
+                .expect("strict vector scanner must accept real 283-byte AVX-512BW template"),
+            0
+        );
+
+        // Real Noble 191-byte RESP AVX-512BW + BMI1/BMI2 template (`RESP_INDEX_AVX512_TEMPLATE_BASE`).
+        let resp_template: &[u8] = &[
+            0x31, 0xC0, 0x48, 0x85, 0xD2, 0x0F, 0x8E, 0xB3, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC9,
+            0x0F, 0x8E, 0xAA, 0x00, 0x00, 0x00, 0x41, 0xB8, 0x0A, 0x00, 0x00, 0x00, 0x62, 0xD2,
+            0x7D, 0x48, 0x7A, 0xC0, 0x45, 0x31, 0xC9, 0x49, 0x89, 0xD0, 0x49, 0x83, 0xE0, 0xC0,
+            0x74, 0x3B, 0x62, 0xB1, 0x7F, 0x48, 0x6F, 0x0C, 0x0F, 0x62, 0xF1, 0x75, 0x48, 0x74,
+            0xC8, 0xC4, 0x61, 0xFB, 0x93, 0xD1, 0x4D, 0x85, 0xD2, 0x74, 0x1B, 0xF3, 0x4D, 0x0F,
+            0xBC, 0xDA, 0x4D, 0x01, 0xCB, 0x4C, 0x89, 0x1C, 0xC6, 0x48, 0xFF, 0xC0, 0x48, 0x39,
+            0xC8, 0x74, 0x64, 0xC4, 0xC2, 0xA8, 0xF3, 0xCA, 0x75, 0xE5, 0x49, 0x83, 0xC1, 0x40,
+            0x4D, 0x39, 0xC1, 0x72, 0xC5, 0x49, 0x89, 0xD0, 0x4D, 0x29, 0xC8, 0x74, 0x4C, 0x49,
+            0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF, 0x41, 0xBB, 0x40, 0x00, 0x00, 0x00, 0x4D, 0x29,
+            0xC3, 0xC4, 0x42, 0xA3, 0xF7, 0xD2, 0xC4, 0xC1, 0xFB, 0x92, 0xD2, 0x62, 0xB1, 0x7F,
+            0xCA, 0x6F, 0x0C, 0x0F, 0x62, 0xF1, 0x75, 0x4A, 0x74, 0xC8, 0xC4, 0x61, 0xFB, 0x93,
+            0xD1, 0x4D, 0x85, 0xD2, 0x74, 0x1B, 0xF3, 0x4D, 0x0F, 0xBC, 0xDA, 0x4D, 0x01, 0xCB,
+            0x4C, 0x89, 0x1C, 0xC6, 0x48, 0xFF, 0xC0, 0x48, 0x39, 0xC8, 0x74, 0x07, 0xC4, 0xC2,
+            0xA8, 0xF3, 0xCA, 0x75, 0xE5, 0xC5, 0xF8, 0x77, 0xC3,
+        ];
+        assert_eq!(resp_template.len(), 191);
+        assert_eq!(
+            derive_vector_stack_bound_bytes(resp_template)
+                .expect("strict vector scanner must accept real 191-byte RESP AVX-512 template"),
+            0
+        );
+
+        // Strict scalar scanner MUST still reject all three vector templates!
+        for (label, bytes) in [
+            ("AVX2", avx2_template),
+            ("AVX-512BW", avx512_template.as_slice()),
+            ("RESP-AVX512", resp_template),
+        ] {
+            assert_eq!(
+                derive_scalar_stack_bound_bytes(bytes)
+                    .expect_err(&format!("scalar scanner MUST reject {label} template"))
+                    .code,
+                "E_PCC_MEM_UNSUPPORTED_OPCODE"
+            );
+        }
+
+        // Exact stack accounting across VEX + EVEX instructions (`push` before + `sub rsp` after
+        // VEX/EVEX + negative `add rsp` after EVEX -> 8 + 16 + 8 = 32 bytes; never stopping early!).
+        let mut stacked_vec: Vec<u8> = Vec::new();
+        stacked_vec.push(0x53); // push rbx (+8)
+        stacked_vec.extend_from_slice(&[0xC5, 0xF9, 0x6E, 0xC1]); // vmovd xmm0, ecx (VEX2)
+        stacked_vec.extend_from_slice(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16 (+16)
+        stacked_vec.extend_from_slice(&[0x62, 0xF2, 0x7D, 0x48, 0x7A, 0xC1]); // vpbroadcastb zmm0, ecx (EVEX)
+        stacked_vec.extend_from_slice(&[0x48, 0x83, 0xC4, 0xF8]); // add rsp, -8 (+8)
+        stacked_vec.extend_from_slice(&[0x48, 0x83, 0xC4, 0x18]); // add rsp, 24 (+0)
+        stacked_vec.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
+        stacked_vec.push(0x5B); // pop rbx (+0)
+        stacked_vec.push(0xC3); // ret
+        assert_eq!(
+            derive_vector_stack_bound_bytes(&stacked_vec).unwrap(),
+            32,
+            "vector scanner must decode past VEX/EVEX and sum push + sub rsp + negative add rsp"
+        );
+
+        // Negative controls: truncated/invalid VEX/EVEX or unrecognized opcode after VEX/EVEX MUST
+        // fail closed with `E_PCC_MEM_UNSUPPORTED_OPCODE` in BOTH `derive_vector_stack_bound_bytes`
+        // AND all 3 vector renderers!
+        let bad_vec_cases: &[(&str, &[u8])] = &[
+            ("truncated VEX2", &[0xC5]),
+            ("truncated VEX3", &[0xC4, 0xE2]),
+            ("truncated EVEX", &[0x62, 0xF2, 0x7D]),
+            (
+                "invalid EVEX header (ll != 2)",
+                &[0x62, 0xF2, 0x7D, 0x08, 0x7A, 0xC1, 0xC3],
+            ),
+            (
+                "RIP-relative VEX vmovdqu",
+                &[0xC4, 0xE1, 0x7E, 0x6F, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3],
+            ),
+            (
+                "unrecognized INT3 after VEX",
+                &[0x53, 0xC5, 0xF8, 0x77, 0xCC, 0x5B, 0xC3],
+            ),
+        ];
+        let loop_src = r#"
+fn r41_vec_scan_loop(buf.u8 %input, buf %out, %n: i64) -> i64 {
+  %s = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %acc, %b
+    yield %nxt
+  }
+  buf.store %out, 0, %s
+  ret %s
+}
+"#;
+        let loop_fn = parse_pcc_mem_ssa_function(loop_src, "r41_vec_scan_loop").unwrap();
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        for (label, bytes) in bad_vec_cases {
+            let err = derive_vector_stack_bound_bytes(bytes)
+                .expect_err(&format!("{label} MUST fail closed in vector scanner"));
+            assert_eq!(err.code, "E_PCC_MEM_UNSUPPORTED_OPCODE", "{label}: {err}");
+
+            assert_eq!(
+                render_avx2_unbounded_mem_btv_lean_module_with_nonce(bytes, &loop_fn, nonce)
+                    .expect_err(&format!("{label} MUST fail Avx2Unbounded render"))
+                    .code,
+                "E_PCC_MEM_UNSUPPORTED_OPCODE"
+            );
+            assert_eq!(
+                render_avx512_unbounded_mem_btv_lean_module_with_nonce(bytes, &loop_fn, nonce)
+                    .expect_err(&format!("{label} MUST fail Avx512Unbounded render"))
+                    .code,
+                "E_PCC_MEM_UNSUPPORTED_OPCODE"
+            );
+            assert_eq!(
+                render_resp_index_avx512_mem_btv_lean_module_with_nonce(bytes, &loop_fn, nonce)
+                    .expect_err(&format!("{label} MUST fail RespIndexAvx512 render"))
+                    .code,
+                "E_PCC_MEM_UNSUPPORTED_OPCODE"
+            );
+        }
     }
 }
