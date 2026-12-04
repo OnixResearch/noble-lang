@@ -2916,7 +2916,11 @@ fn validate_receipt_call_sites(
 }
 
 /// Enforce physically realizable embedded-callee geometry in production on
-/// `VerifyLinkedPccReceipt` and `VerifyStoreWorldPccReceipt` (R25 P2 #1 + R26 P2 #2):
+/// `VerifyLinkedPccReceipt` and `VerifyStoreWorldPccReceipt` (R25 P2 #1 + R26 P2 #2 + R31 P2):
+/// 0. Caller prefix `caller_len` satisfies `0 < caller_len <= parent_bytes.len()` (when
+///    `!parent_bytes.is_empty()`), equals `parent_bytes.len()` when `embedded_callees.is_empty()`,
+///    and EVERY embedded callee has `text_offset >= caller_len` so no child span intersects the
+///    caller prefix `[0, caller_len)` (`E_LINKSET_INVALID_EMBEDDED_GEOMETRY`),
 /// 1. Every embedded child `(text_offset, text_size_bytes)` has non-zero size and checked
 ///    `end = text_offset + text_size_bytes <= parent_bytes.len()` (`E_LINKSET_INVALID_EMBEDDED_GEOMETRY`),
 /// 2. Sort and reject ANY pairwise overlapping child intervals in `O(n log n)` time
@@ -2928,9 +2932,43 @@ fn validate_receipt_call_sites(
 fn validate_embedded_callee_geometry(
     receipt_kind: &str,
     fn_name: &str,
+    caller_len: usize,
     parent_bytes: &[u8],
     embedded_callees: &[VerifiedEmbeddedCallee],
 ) -> Result<(), LinksetError> {
+    let parent_len = parent_bytes.len();
+    if parent_len > 0 {
+        if caller_len == 0 || caller_len > parent_len {
+            return Err(LinksetError::new(
+                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                format!(
+                    "{receipt_kind} `{fn_name}` caller_len ({caller_len}) outside [1, {parent_len}]"
+                ),
+            ));
+        }
+        if embedded_callees.is_empty() && caller_len != parent_len {
+            return Err(LinksetError::new(
+                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                format!(
+                    "{receipt_kind} `{fn_name}` declares 0 embedded callees but caller_len ({caller_len}) != linked_text_len ({parent_len})"
+                ),
+            ));
+        }
+    } else if caller_len != 0 {
+        return Err(LinksetError::new(
+            E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+            format!(
+                "{receipt_kind} `{fn_name}` caller_len ({caller_len}) exceeds empty parent_bytes"
+            ),
+        ));
+    }
+    let caller_len_u64 = u64::try_from(caller_len).map_err(|_| {
+        LinksetError::new(
+            E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+            format!("{receipt_kind} `{fn_name}` caller_len ({caller_len}) overflows u64"),
+        )
+    })?;
+
     struct CheckedEmbeddedSpan<'a> {
         off_u64: u64,
         end_u64: u64,
@@ -2973,6 +3011,15 @@ fn validate_embedded_callee_geometry(
                 E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
                 format!(
                     "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) has zero text_size_bytes"
+                ),
+            ));
+        }
+
+        if off_u64 < caller_len_u64 {
+            return Err(LinksetError::new(
+                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                format!(
+                    "{receipt_kind} `{fn_name}` embedded callee[{idx}] (`{callee_name}`) target_offset ({off_u64}) overlaps caller prefix [0..{caller_len_u64})"
                 ),
             ));
         }
@@ -3276,6 +3323,7 @@ fn verify_pcc_receipt_value(
             validate_embedded_callee_geometry(
                 "linked PCC receipt",
                 &receipt.fn_name,
+                receipt.caller_len,
                 &code_bytes,
                 &embedded_callees,
             )?;
@@ -3475,6 +3523,7 @@ fn verify_pcc_receipt_value(
             validate_embedded_callee_geometry(
                 "StoreWorld PCC receipt",
                 &receipt.fn_name,
+                receipt.caller_len,
                 &code_bytes,
                 &embedded_callees,
             )?;
@@ -12628,6 +12677,7 @@ mod tests {
             let err_geom = validate_embedded_callee_geometry(
                 "direct geometry test",
                 "parent",
+                caller_stub.len(),
                 &linked_bytes,
                 &[emb],
             )
@@ -12637,6 +12687,236 @@ mod tests {
             assert_eq!(
                 err_geom.code, E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
                 "direct geometry {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn r31_p2_linkset_geometry_enforces_caller_len_bounds_and_disjointness() {
+        let caller_stub = vec![0x90u8; 32];
+        let child_bytes = vec![0x42u8; 48];
+        let mut linked_bytes = Vec::new();
+        linked_bytes.extend_from_slice(&caller_stub);
+        let child_off = linked_bytes.len();
+        linked_bytes.extend_from_slice(&child_bytes);
+
+        let raw_child = blake3::hash(&child_bytes).to_hex().to_string();
+        let dom_child = hash_pcc_text_bytes(&child_bytes);
+        let ssa_child = blake3_domain("noble-r31-p2-ssa/v1", b"child");
+        let valid_sub = vec![CodeBodySubrange {
+            start_offset: 0,
+            end_offset: child_bytes.len() as u64,
+        }];
+
+        let mk_linked = |caller_len: usize, with_child: bool| {
+            let (callees, call_sites) = if with_child {
+                (
+                    vec![crate::pcc_linked::VerifiedLinkedCalleeInfo {
+                        callee_idx: 0,
+                        name: "child_fn".to_string(),
+                        depth: 1,
+                        ssa_blake3: ssa_child.clone(),
+                        raw_text_blake3: raw_child.clone(),
+                        text_blake3: dom_child.clone(),
+                        target_offset: child_off,
+                        byte_len: child_bytes.len(),
+                        arity: 1,
+                        static_stack_bytes: 0,
+                        contract_blake3: None,
+                        selected_impl_ssa_blake3: None,
+                        selected_impl_text_blake3: None,
+                        isa_required: IsaRequirement::BaselineX86_64,
+                        contract_max_stack_bytes: None,
+                        body_subranges: valid_sub.clone(),
+                    }],
+                    vec![VerifiedCallSiteInfo {
+                        site_id: "site_0".to_string(),
+                        callee_index: 0,
+                        callee_fn: "child_fn".to_string(),
+                        callee_code_blake3: raw_child.clone(),
+                        callee_ssa_blake3: ssa_child.clone(),
+                        callee_contract_blake3: None,
+                    }],
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            VerifyLinkedPccReceipt {
+                schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
+                status: "verified".to_string(),
+                verified: true,
+                trust_model: PCC_TRUST_MODEL_DUAL_KERNEL.to_string(),
+                fn_name: "r31_linked_caller_len".to_string(),
+                depth: if with_child { 2 } else { 1 },
+                ssa_blake3: blake3_domain("noble-r31-p2-ssa/v1", b"linked_parent"),
+                stmt_blake3: blake3_domain("noble-r31-p2-stmt/v1", b"linked_parent"),
+                semantics_blake3: PINNED_CALL_LINK_SEMANTICS_BLAKE3.to_string(),
+                caller_len,
+                linked_text_len: linked_bytes.len(),
+                frame_bytes: 32,
+                static_stack_bound_bytes: 40,
+                linked_text_blake3: hash_pcc_text_bytes(&linked_bytes),
+                raw_linked_text_blake3: blake3::hash(&linked_bytes).to_hex().to_string(),
+                verified_linked_text_hex: noble_ssa::pcc_ssa::bytes_to_hex(&linked_bytes),
+                vaddr_start: Some(0x20_b000),
+                vaddr_end: Some(0x20_b000 + linked_bytes.len() as u64),
+                static_step_bound: Some(64),
+                callees,
+                call_sites,
+                transitive_isa_required: vec![],
+                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                lean_ms: 15,
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                inclusive_resource_verified: true,
+                entry_pre_nonvacuous_verified: true,
+                base_olean_pins: BTreeMap::new(),
+                authenticated_base_olean_pins: None,
+                independent_kernel_recheck: Some(crate::pcc_linked::LinkedNanodaReport {
+                    nanoda_passed: true,
+                    nanoda_ms: 10,
+                    nanoda_declarations_checked: 64,
+                    nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                    leanchecker_paranoid_passed: true,
+                    leanchecker_paranoid_ms: 20,
+                    leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                    leanexport_ms: 5,
+                    exported_bytes: 2048,
+                    export_blake3: blake3_domain("noble-r31-p2-exp/v1", b"linked_parent"),
+                    export_format_version: "3.1.2".to_string(),
+                    axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                    leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                    nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                }),
+                registered_in_store: false,
+                registered_lean_module: None,
+                store_index_blake3: None,
+            }
+        };
+
+        let mk_sw = |caller_len: usize, with_child: bool| {
+            let (callees, call_sites) = if with_child {
+                (
+                    vec![crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                        callee_idx: 0,
+                        name: "child_fn".to_string(),
+                        builtin_kind: None,
+                        ssa_blake3: ssa_child.clone(),
+                        raw_text_blake3: raw_child.clone(),
+                        text_blake3: dom_child.clone(),
+                        target_offset: child_off,
+                        byte_len: child_bytes.len(),
+                        arity: 1,
+                        static_stack_bytes: 0,
+                        isa_required: vec![],
+                        body_subranges: valid_sub.clone(),
+                    }],
+                    vec![VerifiedCallSiteInfo {
+                        site_id: "site_0".to_string(),
+                        callee_index: 0,
+                        callee_fn: "child_fn".to_string(),
+                        callee_code_blake3: raw_child.clone(),
+                        callee_ssa_blake3: ssa_child.clone(),
+                        callee_contract_blake3: None,
+                    }],
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            VerifyStoreWorldPccReceipt {
+                schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+                status: "verified".to_string(),
+                verified: true,
+                trust_model: PCC_TRUST_MODEL_DUAL_KERNEL.to_string(),
+                program: "ssa:r31_sw_caller_len".to_string(),
+                fn_name: "r31_sw_caller_len".to_string(),
+                ssa_blake3: Some(blake3_domain("noble-r31-p2-ssa/v1", b"sw_parent")),
+                stmt_blake3: blake3_domain("noble-r31-p2-stmt/v1", b"sw_parent"),
+                semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+                elf_blake3: blake3_domain("noble-r31-p2-elf/v1", b"sw_parent"),
+                extraction_mode: Some(
+                    crate::pcc_store_world::StoreWorldExtractionMode::DynamicSymbol,
+                ),
+                caller_len,
+                linked_text_len: linked_bytes.len(),
+                frame_bytes: 96,
+                static_stack_bound_bytes: 104,
+                linked_text_blake3: hash_pcc_text_bytes(&linked_bytes),
+                raw_linked_text_blake3: blake3::hash(&linked_bytes).to_hex().to_string(),
+                verified_linked_text_hex: noble_ssa::pcc_ssa::bytes_to_hex(&linked_bytes),
+                vaddr_start: 0x20_c000,
+                vaddr_end: 0x20_c000 + linked_bytes.len() as u64,
+                callees,
+                call_sites,
+                transitive_isa_required: vec![],
+                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                lean_ms: 15,
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                inclusive_resource_verified: true,
+                entry_pre_nonvacuous_verified: true,
+                base_olean_pins: BTreeMap::new(),
+                authenticated_base_olean_pins: None,
+                independent_kernel_recheck: Some(
+                    crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                        nanoda_passed: true,
+                        nanoda_ms: 10,
+                        nanoda_declarations_checked: 64,
+                        nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                        leanexport_ms: 5,
+                        exported_bytes: 2048,
+                        export_blake3: blake3_domain("noble-r31-p2-exp/v1", b"sw_parent"),
+                        export_format_version: "3.1.2".to_string(),
+                        axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                        leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                        nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                        leanchecker_paranoid_passed: true,
+                        leanchecker_paranoid_ms: 20,
+                        leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
+                            .to_string(),
+                        exported_theorem_roots: vec![],
+                    },
+                ),
+            }
+        };
+
+        // Positive sanity checks:
+        verify_pcc_receipt_value(&serde_json::to_value(mk_linked(caller_stub.len(), true)).unwrap(), true)
+            .expect("valid composite linked caller_len passes");
+        verify_pcc_receipt_value(&serde_json::to_value(mk_linked(linked_bytes.len(), false)).unwrap(), true)
+            .expect("valid 0-callee linked caller_len == linked_text_len passes");
+        verify_pcc_receipt_value(&serde_json::to_value(mk_sw(caller_stub.len(), true)).unwrap(), true)
+            .expect("valid composite StoreWorld caller_len passes");
+        verify_pcc_receipt_value(&serde_json::to_value(mk_sw(linked_bytes.len(), false)).unwrap(), true)
+            .expect("valid 0-callee StoreWorld caller_len == linked_text_len passes");
+
+        // Negative controls (all MUST fail closed with E_LINKSET_INVALID_EMBEDDED_GEOMETRY):
+        let bad_cases = [
+            ("child overlaps caller prefix [0, caller_len)", child_off + 1, true),
+            ("caller_len == 0 with child", 0, true),
+            ("caller_len == 0 without child", 0, false),
+            ("caller_len > parent_code_len with child", linked_bytes.len() + 1, true),
+            ("caller_len > parent_code_len without child", linked_bytes.len() + 1, false),
+            ("0 callees with caller_len < parent_code_len", caller_stub.len(), false),
+        ];
+
+        for (label, bad_caller_len, with_child) in bad_cases {
+            let err_l = verify_pcc_receipt_value(
+                &serde_json::to_value(mk_linked(bad_caller_len, with_child)).unwrap(),
+                true,
+            )
+            .expect_err(&format!("linked receipt with {label} must fail closed"));
+            assert_eq!(
+                err_l.code, E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                "linked {label}"
+            );
+
+            let err_sw = verify_pcc_receipt_value(
+                &serde_json::to_value(mk_sw(bad_caller_len, with_child)).unwrap(),
+                true,
+            )
+            .expect_err(&format!("StoreWorld receipt with {label} must fail closed"));
+            assert_eq!(
+                err_sw.code, E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                "StoreWorld {label}"
             );
         }
     }

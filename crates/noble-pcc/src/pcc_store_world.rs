@@ -8084,6 +8084,22 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
         .expect_err("depth-3 composite receipt with builtins_only() MUST fail closed");
         assert_eq!(err_unpinned.code, "E_PCC_REPORT_UNPINNED_CHILD_LAYOUT");
 
+        // R31 P1-1 negative control: forging `callees: []`, `call_sites: []`, `caller_len == 906`
+        // on the real depth-3 StoreWorld receipt MUST fail closed against the real pinned store!
+        let mut forged_empty_callees = receipt.clone();
+        forged_empty_callees.callees.clear();
+        forged_empty_callees.call_sites.clear();
+        forged_empty_callees.caller_len = 906;
+        let err_forged_empty = crate::pcc_report::build_coverage_report_with_authority(
+            &elf,
+            &[serde_json::to_string(&forged_empty_callees).unwrap().as_str()],
+            false,
+            crate::pcc_report::StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
+        )
+        .expect_err("forged callees=[] on real depth-3 StoreWorld receipt MUST fail closed");
+        assert_eq!(err_forged_empty.code, "E_PCC_REPORT_LAYOUT_MISMATCH");
+
         // Negative controls: empty/missing `body_subranges` MUST fail closed unconditionally!
         let mut empty_callee = d3_verified_callees[0].clone();
         empty_callee.body_subranges.clear();
