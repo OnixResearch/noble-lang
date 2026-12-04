@@ -361,6 +361,8 @@ function verifyFinalElfStoreWorldPcc({
   outPath,
   oleanDir,
   expectedOleanPinsCsv = null,
+  registerStoreDir = null,
+  expectedDestStoreBlake3 = null,
   verifyEnv,
   label,
 }) {
@@ -378,6 +380,12 @@ function verifyFinalElfStoreWorldPcc({
   ];
   if (expectedOleanPinsCsv) {
     args.push('--require-pinned-oleans', '--expected-olean-blake3', expectedOleanPinsCsv);
+  }
+  if (registerStoreDir) {
+    args.push('--register-store', registerStoreDir);
+  }
+  if (expectedDestStoreBlake3) {
+    args.push('--expected-dest-store-blake3', expectedDestStoreBlake3);
   }
   const res = runCmd(
     NOBLE_PCC_BIN,
@@ -1024,8 +1032,11 @@ async function main() {
       qemuReceiptArgs.push('--receipt', qemuLeafPaths[i]);
     }
 
-    // Slot 6 (`resp_cmd_router`, 3,984 B): Consumer-owned `verify-store-world-pcc --vaddr --independent-kernel`
-    // directly inside BOTH final booted PVH ELFs!
+    // Slot 6 (`resp_cmd_router`, 3,984 B): Consumer-owned `verify-store-world-pcc --vaddr
+    // --independent-kernel --register-store` directly inside BOTH final booted PVH ELFs so
+    // `coverage-report` authenticates Slot 6 against the hash-pinned `PinnedStoreWorldCalleeStore`
+    // (`R32 P2-D`).
+    const swStoreDir = path.join(workDir, 'sw-callee-store');
     const chSlot6Path = path.join(workDir, 'pcc-ch-slot6-resp_cmd_router.json');
     const chSlot6Res = verifyFinalElfStoreWorldPcc({
       ssaPath: ROUTER_SSA_PATH,
@@ -1034,6 +1045,8 @@ async function main() {
       vaddr: chSlot6Vaddr,
       outPath: chSlot6Path,
       oleanDir: swOleanDir,
+      registerStoreDir: swStoreDir,
+      expectedDestStoreBlake3: 'absent',
       verifyEnv,
       label: 'CH Slot 6 resp_cmd_router',
     });
@@ -1044,11 +1057,16 @@ async function main() {
         Object.keys(chSlot6Res.receipt.authenticated_base_olean_pins).length > 0,
       'CH cold Slot 6 verification MUST emit authenticated_base_olean_pins'
     );
+    const swStorePin = chSlot6Res.receipt.store_index_blake3;
+    assert.ok(
+      typeof swStorePin === 'string' && /^[0-9a-f]{64}$/.test(swStorePin),
+      `CH Slot 6 --register-store MUST emit 64-hex store_index_blake3 (got ${swStorePin})`,
+    );
     const swBaseOleanPinsCsv = Object.entries(chSlot6Res.receipt.authenticated_base_olean_pins)
       .map(([mod, hash]) => `${mod}=${hash}`)
       .join(',');
     console.log(
-      `  [PASS] CH   Slot 6 resp_cmd_router            (3984 B @ 0x${chSlot6Vaddr.toString(16)}): nanoda=${chSlot6Ind.nanoda_ms}ms + paranoid=${chSlot6Ind.leanchecker_paranoid_ms}ms | inclusive_res=${chSlot6Res.receipt.inclusive_resource_verified} nonvacuous=${chSlot6Res.receipt.entry_pre_nonvacuous_verified}`,
+      `  [PASS] CH   Slot 6 resp_cmd_router            (3984 B @ 0x${chSlot6Vaddr.toString(16)}): nanoda=${chSlot6Ind.nanoda_ms}ms + paranoid=${chSlot6Ind.leanchecker_paranoid_ms}ms | inclusive_res=${chSlot6Res.receipt.inclusive_resource_verified} nonvacuous=${chSlot6Res.receipt.entry_pre_nonvacuous_verified} | sw_store=${swStorePin.slice(0, 16)}...`,
     );
 
     const qemuSlot6Path = path.join(workDir, 'pcc-qemu-slot6-resp_cmd_router.json');
@@ -1060,13 +1078,20 @@ async function main() {
       outPath: qemuSlot6Path,
       oleanDir: swOleanDir,
       expectedOleanPinsCsv: swBaseOleanPinsCsv,
+      registerStoreDir: swStoreDir,
+      expectedDestStoreBlake3: swStorePin,
       verifyEnv,
       label: 'QEMU Slot 6 resp_cmd_router',
     });
+    assert.equal(
+      qemuSlot6Res.receipt.store_index_blake3,
+      swStorePin,
+      'QEMU Slot 6 idempotent --register-store MUST preserve exact store_index_blake3 pin',
+    );
     qemuReceiptArgs.push('--receipt', qemuSlot6Path);
     const qemuSlot6Ind = qemuSlot6Res.receipt.independent_kernel_recheck;
     console.log(
-      `  [PASS] QEMU Slot 6 resp_cmd_router            (3984 B @ 0x${qemuSlot6Vaddr.toString(16)}): nanoda=${qemuSlot6Ind.nanoda_ms}ms + paranoid=${qemuSlot6Ind.leanchecker_paranoid_ms}ms | inclusive_res=${qemuSlot6Res.receipt.inclusive_resource_verified} nonvacuous=${qemuSlot6Res.receipt.entry_pre_nonvacuous_verified}`,
+      `  [PASS] QEMU Slot 6 resp_cmd_router            (3984 B @ 0x${qemuSlot6Vaddr.toString(16)}): nanoda=${qemuSlot6Ind.nanoda_ms}ms + paranoid=${qemuSlot6Ind.leanchecker_paranoid_ms}ms | inclusive_res=${qemuSlot6Res.receipt.inclusive_resource_verified} nonvacuous=${qemuSlot6Res.receipt.entry_pre_nonvacuous_verified} | sw_store=${swStorePin.slice(0, 16)}...`,
     );
 
     // Coverage report on matched-`-O2` 6-kernel baseline + BOTH 7-kernel ELFs + Gate G2 monotonicity!
@@ -1097,6 +1122,8 @@ async function main() {
       'coverage-report',
       '--elf', chElf7Path,
       '--require-independent-kernel',
+      '--store-world-callee-store', swStoreDir,
+      '--expected-store-world-callee-store-blake3', swStorePin,
       ...chReceiptArgs,
       '--out', reportCh7Path,
     ]);
@@ -1114,6 +1141,8 @@ async function main() {
       'coverage-report',
       '--elf', qemuElf7Path,
       '--require-independent-kernel',
+      '--store-world-callee-store', swStoreDir,
+      '--expected-store-world-callee-store-blake3', swStorePin,
       ...qemuReceiptArgs,
       '--out', reportQemu7Path,
     ]);

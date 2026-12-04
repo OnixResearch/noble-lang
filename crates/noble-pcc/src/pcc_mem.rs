@@ -1950,6 +1950,87 @@ pub fn render_resp_index_avx512_mem_btv_lean_module_with_nonce(
     Ok((lines.join("\n"), stmt_blake3))
 }
 
+/// Compute the canonical domain-separated BLAKE3 digest of a `verify-mem-pcc` `.nssa` source
+/// string (used by `pcc_report` to authenticate `PinnedMemProofManifest` entries, `R32 P1-B`).
+pub(crate) fn compute_mem_ssa_blake3(ssa_source: &str) -> String {
+    hash_pcc_ssa_source(ssa_source)
+}
+
+/// Parse a `verify-mem-pcc` `.nssa` function for offline report authority authentication
+/// (`R32 P1-B`).
+pub(crate) fn parse_mem_ssa_for_report(
+    ssa_source: &str,
+    fn_name: &str,
+) -> Result<PccMemFunction, PccElfError> {
+    parse_pcc_mem_ssa_function(ssa_source, fn_name)
+}
+
+/// Deterministically recompute the consumer-owned Lean `stmt_blake3` commitment for a
+/// `verify-mem-pcc` entry across all 5 `ProofMode`s without invoking Lean (`R32 P1-B`).
+pub(crate) fn recompute_mem_stmt_blake3(
+    proof_mode: ProofMode,
+    text_bytes: &[u8],
+    ssa_fn: &PccMemFunction,
+    bounded_lengths: &[u64],
+    max_unroll: usize,
+    fuel: usize,
+) -> Result<String, PccElfError> {
+    const DETERMINISTIC_DUMMY_NONCE: &str = "00000000000000000000000000000000";
+    match proof_mode {
+        ProofMode::Bounded => {
+            let eff_bounds = compute_effective_bounded_lengths(ssa_fn, bounded_lengths);
+            validate_bounded_mem_loops(ssa_fn, &eff_bounds, max_unroll)?;
+            if fuel == 0 || fuel > MAX_MEM_FUEL {
+                return Err(PccElfError::new(
+                    "E_PCC_FUEL_INVALID",
+                    format!("fuel {fuel} must be in 1..={MAX_MEM_FUEL}"),
+                ));
+            }
+            let (_src, stmt_blake3) = render_mem_btv_lean_module_with_nonce(
+                text_bytes,
+                ssa_fn,
+                &eff_bounds,
+                max_unroll,
+                fuel,
+                DETERMINISTIC_DUMMY_NONCE,
+            );
+            Ok(stmt_blake3)
+        }
+        ProofMode::Unbounded => {
+            let (_src, stmt_blake3) = render_unbounded_mem_btv_lean_module_with_nonce(
+                text_bytes,
+                ssa_fn,
+                DETERMINISTIC_DUMMY_NONCE,
+            )?;
+            Ok(stmt_blake3)
+        }
+        ProofMode::Avx2Unbounded => {
+            let (_src, stmt_blake3) = render_avx2_unbounded_mem_btv_lean_module_with_nonce(
+                text_bytes,
+                ssa_fn,
+                DETERMINISTIC_DUMMY_NONCE,
+            )?;
+            Ok(stmt_blake3)
+        }
+        ProofMode::Avx512Unbounded => {
+            let (_src, stmt_blake3) = render_avx512_unbounded_mem_btv_lean_module_with_nonce(
+                text_bytes,
+                ssa_fn,
+                DETERMINISTIC_DUMMY_NONCE,
+            )?;
+            Ok(stmt_blake3)
+        }
+        ProofMode::RespIndexAvx512 => {
+            let (_src, stmt_blake3) = render_resp_index_avx512_mem_btv_lean_module_with_nonce(
+                text_bytes,
+                ssa_fn,
+                DETERMINISTIC_DUMMY_NONCE,
+            )?;
+            Ok(stmt_blake3)
+        }
+    }
+}
+
 /// Splits a consumer-owned Lean verification module into:
 /// 1. Pure theorem module (`VerifyMemThm.lean`) with `import Lean` and `section NobleMemPccAudit`
 ///    stripped (so `leanchecker-paranoid --fresh` and `leanexport -> nanoda_bin` replay ONLY the

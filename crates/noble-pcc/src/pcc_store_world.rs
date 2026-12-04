@@ -47,10 +47,10 @@ use noble_ssa::nssa_call_ir::{
 };
 pub use noble_ssa::nssa_store_world_ir::CodeBodySubrange;
 use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa_with_sw_store, resolve_and_validate_builtin_callee,
-    validate_code_body_subranges, StoreWorldCalleeOrigin, StoreWorldCalleeRecord,
-    StoreWorldCalleeStore, StoreWorldEntryPre, StoreWorldPriorPin, StoreWorldSsaProgram,
-    StoreWorldStmt, StoreWorldStoreLock, UnifiedStoreWorldCallee,
+    canonical_sw_program_kind, parse_store_world_ssa_with_sw_store,
+    resolve_and_validate_builtin_callee, validate_code_body_subranges, StoreWorldCalleeOrigin,
+    StoreWorldCalleeRecord, StoreWorldCalleeStore, StoreWorldEntryPre, StoreWorldPriorPin,
+    StoreWorldSsaProgram, StoreWorldStmt, StoreWorldStoreLock, UnifiedStoreWorldCallee,
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
@@ -964,6 +964,7 @@ pub fn compute_store_world_callee_contract_digest(
 ) -> Result<String, PccElfError> {
     let StoreWorldCalleeRecord {
         origin,
+        program,
         canonical_name,
         depth,
         arity,
@@ -971,6 +972,7 @@ pub fn compute_store_world_callee_contract_digest(
         static_stack_bytes,
         isa_required,
         ssa_blake3,
+        stmt_blake3,
         raw_text_blake3,
         text_blake3,
         text_bytes,
@@ -987,7 +989,11 @@ pub fn compute_store_world_callee_contract_digest(
     // R8 P1 #2: `canonical_name` is a non-semantic alpha-renamable display label; excluded so
     // module ID, store index key, and sidecar binding digest are 100% alpha-invariant and
     // two alpha-equivalent functions share ONE immutable content-addressed entry.
+    // R32 P1-C: bind explicit canonical program kind (`"ssa"` vs built-in `"wire_echo_be"` /
+    // `"kv_wire_tx"`) AND consumer-owned Lean `stmt_blake3` directly into the contract digest!
     let _ = canonical_name;
+    buf.extend_from_slice(canonical_sw_program_kind(program).as_bytes());
+    buf.push(0);
     buf.extend_from_slice(&(*depth as u64).to_le_bytes());
     buf.extend_from_slice(&(*arity as u64).to_le_bytes());
     buf.extend_from_slice(&(*frame_bytes as u64).to_le_bytes());
@@ -995,6 +1001,8 @@ pub fn compute_store_world_callee_contract_digest(
     buf.extend_from_slice(isa_required.as_str().as_bytes());
     buf.push(0);
     buf.extend_from_slice(ssa_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(stmt_blake3.as_bytes());
     buf.push(0);
     buf.extend_from_slice(raw_text_blake3.as_bytes());
     buf.push(0);
@@ -1809,6 +1817,7 @@ fn publish_verified_sw_callee_to_store(
     linked_image_bytes: &[u8],
     callee_target_offsets: Vec<(usize, usize)>,
     body_subranges: Vec<CodeBodySubrange>,
+    stmt_blake3: &str,
     semantics_blake3: &str,
     trust_model: &str,
     prior_pin: &StoreWorldPriorPin,
@@ -1888,6 +1897,7 @@ fn publish_verified_sw_callee_to_store(
             callee_target_offsets,
             parsed_prog: Box::new(parsed.clone()),
         },
+        program: format!("ssa:{}", parsed.fn_name()),
         canonical_name: parsed.fn_name().to_string(),
         depth: parsed.depth(),
         arity: parsed.arity(),
@@ -1895,6 +1905,7 @@ fn publish_verified_sw_callee_to_store(
         static_stack_bytes: parsed.static_stack_bound_bytes(),
         isa_required: parsed.derived_isa_required(),
         ssa_blake3,
+        stmt_blake3: stmt_blake3.to_string(),
         raw_text_blake3,
         text_blake3,
         text_bytes: linked_image_bytes.to_vec(),
@@ -5766,6 +5777,7 @@ pub fn run_verify_store_world_pcc_with_registration(
             linked_image_bytes,
             callee_target_offsets,
             body_subranges,
+            &stmt_blake3,
             &semantics_blake3,
             &trust_model,
             prior_pin,
@@ -6661,6 +6673,8 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
             start_offset: 0,
             end_offset: shared_bytes.len() as u64,
         }];
+        let stmt_a_b3 = blake3::hash(b"test:sw:stmt:a").to_hex().to_string();
+        let stmt_b_b3 = blake3::hash(b"test:sw:stmt:b").to_hex().to_string();
         let (rec_a, _cd_a, store_b3_a) = publish_verified_sw_callee_to_store(
             &reg_dir,
             &ids_a,
@@ -6669,6 +6683,7 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
             &shared_bytes,
             Vec::new(),
             shared_subranges.clone(),
+            &stmt_a_b3,
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &StoreWorldPriorPin::Absent,
@@ -6697,6 +6712,7 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
             &shared_bytes,
             Vec::new(),
             shared_subranges.clone(),
+            &stmt_b_b3,
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &StoreWorldPriorPin::Absent,
@@ -6719,6 +6735,7 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
             &shared_bytes,
             Vec::new(),
             shared_subranges.clone(),
+            &stmt_b_b3,
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &pin_a,
@@ -6784,6 +6801,7 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
             &shared_bytes,
             Vec::new(),
             shared_subranges.clone(),
+            &stmt_a_b3,
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &pin_b,
@@ -6822,6 +6840,7 @@ fn bump_a_alpha_renamed(buf.u8 %st, %d: i64) -> i64 {
             &shared_bytes,
             Vec::new(),
             shared_subranges.clone(),
+            &stmt_a_b3,
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &pin_b,
@@ -6973,6 +6992,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
             &shared_bytes,
             Vec::new(),
             shared_subranges.clone(),
+            &stmt_a_b3,
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &stale_pin,
@@ -6991,6 +7011,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
             &shared_bytes,
             Vec::new(),
             shared_subranges.clone(),
+            &stmt_a_b3,
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &StoreWorldPriorPin::Absent,
@@ -7018,6 +7039,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
             &shared_bytes,
             Vec::new(),
             shared_subranges,
+            &stmt_b_b3,
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &preflight_same_path_pin,
@@ -7278,6 +7300,7 @@ fn sw_child_eq(buf.u8 %a, buf.u8 %b, %n: i64) -> i64 {{
                 start_offset: 0,
                 end_offset: child_bytes.len() as u64,
             }],
+            blake3::hash(b"test:sw:child:stmt").to_hex().as_str(),
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &StoreWorldPriorPin::Absent,
@@ -7535,6 +7558,7 @@ fn kv_inner_leaf(buf.u8 %state, %delta: i64) -> i64 {
             &d1_bytes,
             Vec::new(),
             d1_subranges,
+            blake3::hash(b"test:sw:d1:stmt").to_hex().as_str(),
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &StoreWorldPriorPin::Absent,
@@ -7625,6 +7649,7 @@ fn kv_batch_apply(buf.u8 %state, %delta: i64) -> i64 {{
             &d2_bytes,
             vec![(0, 272)],
             d2_subranges.clone(),
+            blake3::hash(b"test:sw:d2:stmt").to_hex().as_str(),
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &pin_1,
@@ -7793,6 +7818,7 @@ fn kv_inner_leaf(buf.u8 %state, %delta: i64) -> i64 {
             &d1_bytes,
             Vec::new(),
             d1_subranges,
+            blake3::hash(b"r28_p2_2:d1:stmt").to_hex().as_str(),
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &StoreWorldPriorPin::Absent,
@@ -7864,6 +7890,7 @@ fn kv_batch_apply(buf.u8 %state, %delta: i64) -> i64 {{
             &d2_bytes,
             vec![(0, 272)],
             d2_subranges.clone(),
+            blake3::hash(b"r28_p2_2:d2:stmt").to_hex().as_str(),
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &pin_1,
@@ -7933,6 +7960,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
         fs::write(&d3_olean, b"R30_D3_OLEAN").unwrap();
         let vo_d3 = VerifiedOleanBytes::from_private_sandbox_build(&d3_olean).unwrap();
         let pin_2 = StoreWorldPriorPin::Exact(Blake3Hex::parse(&store_b3_2).unwrap());
+        let d3_stmt_b3 = blake3::hash(b"r28_p2_2:d3:stmt").to_hex().to_string();
         let (_d3_rec, _cd3, store_b3_3) = publish_verified_sw_callee_to_store(
             &store_dir,
             &d3_ids,
@@ -7941,6 +7969,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             &d3_bytes,
             vec![(0, 144)],
             d3_subranges,
+            &d3_stmt_b3,
             sem_b3,
             "lean4.35+nanoda-8MB+leanchecker-paranoid",
             &pin_2,
@@ -8122,6 +8151,18 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
         assert!(
             serde_json::from_value::<StoreWorldCalleeRecord>(rec_val).is_err(),
             "StoreWorldCalleeRecord JSON omitting body_subranges MUST fail deserialization"
+        );
+        let mut rec_no_prog = serde_json::to_value(&d2_rec).unwrap();
+        rec_no_prog.as_object_mut().unwrap().remove("program");
+        assert!(
+            serde_json::from_value::<StoreWorldCalleeRecord>(rec_no_prog).is_err(),
+            "StoreWorldCalleeRecord JSON omitting program MUST fail deserialization"
+        );
+        let mut rec_no_stmt = serde_json::to_value(&d2_rec).unwrap();
+        rec_no_stmt.as_object_mut().unwrap().remove("stmt_blake3");
+        assert!(
+            serde_json::from_value::<StoreWorldCalleeRecord>(rec_no_stmt).is_err(),
+            "StoreWorldCalleeRecord JSON omitting stmt_blake3 MUST fail deserialization"
         );
     }
 }

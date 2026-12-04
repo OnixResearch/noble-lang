@@ -129,7 +129,7 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         None => {
             return Err(PccElfError::new(
                 "E_USAGE",
-                "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>] [--callee-store <PATH> --expected-callee-store-blake3 <64-HEX>] [--store-world-callee-store <PATH> --expected-store-world-callee-store-blake3 <64-HEX>]",
+                "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>] [--callee-store <PATH> --expected-callee-store-blake3 <64-HEX>] [--store-world-callee-store <PATH> --expected-store-world-callee-store-blake3 <64-HEX>] [--mem-manifest <PATH> --expected-mem-manifest-blake3 <64-HEX>]",
             ));
         }
     };
@@ -149,6 +149,9 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         cli_arg_val_checked(rest, "--store-world-callee-store")?.map(PathBuf::from);
     let expected_store_world_callee_store_blake3 =
         cli_arg_val_checked(rest, "--expected-store-world-callee-store-blake3")?;
+    let mem_manifest = cli_arg_val_checked(rest, "--mem-manifest")?.map(PathBuf::from);
+    let expected_mem_manifest_blake3 =
+        cli_arg_val_checked(rest, "--expected-mem-manifest-blake3")?;
 
     if callee_store.is_some() != expected_callee_store_blake3.is_some() {
         return Err(PccElfError::new(
@@ -162,6 +165,12 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
             "coverage-report requires --store-world-callee-store and --expected-store-world-callee-store-blake3 to be supplied together",
         ));
     }
+    if mem_manifest.is_some() != expected_mem_manifest_blake3.is_some() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_STORE",
+            "coverage-report requires --mem-manifest and --expected-mem-manifest-blake3 to be supplied together",
+        ));
+    }
 
     Ok(CoverageReportArgs {
         elf_path,
@@ -173,6 +182,8 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         expected_callee_store_blake3,
         store_world_callee_store,
         expected_store_world_callee_store_blake3,
+        mem_manifest,
+        expected_mem_manifest_blake3,
     })
 }
 
@@ -1864,6 +1875,49 @@ mod tests {
         let err_mismatch = run_coverage_report(&args_bad_pin)
             .expect_err("mismatched --expected-store-world-callee-store-blake3 MUST fail closed");
         assert_eq!(err_mismatch.code, "E_PCC_REPORT_STORE_PIN_MISMATCH");
+
+        // 6. R32 P1-B: `--mem-manifest` and `--expected-mem-manifest-blake3` MUST be paired,
+        //    and mismatched manifest BLAKE3 MUST fail closed with `E_PCC_REPORT_STORE_PIN_MISMATCH`!
+        let err_mem_no_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--mem-manifest",
+            "/tmp/mem_manifest.json",
+        ]))
+        .expect_err("unpinned --mem-manifest MUST fail closed");
+        assert_eq!(err_mem_no_pin.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        let err_mem_pin_only = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--expected-mem-manifest-blake3",
+            &valid_pin,
+        ]))
+        .expect_err("orphan --expected-mem-manifest-blake3 MUST fail closed");
+        assert_eq!(err_mem_pin_only.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        let manifest_path = tmp_dir.join("mem-manifest.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "schema": crate::pcc_report::PCC_MEM_MANIFEST_SCHEMA,
+                "entries": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args_bad_mem_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            tmp_dir.join("nonexistent.elf").to_str().unwrap(),
+            "--mem-manifest",
+            manifest_path.to_str().unwrap(),
+            "--expected-mem-manifest-blake3",
+            &wrong_pin,
+        ]))
+        .expect("paired --mem-manifest + pin flags must parse");
+        let err_mem_mismatch = run_coverage_report(&args_bad_mem_pin)
+            .expect_err("mismatched --expected-mem-manifest-blake3 MUST fail closed");
+        assert_eq!(err_mem_mismatch.code, "E_PCC_REPORT_STORE_PIN_MISMATCH");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

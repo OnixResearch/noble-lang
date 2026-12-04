@@ -597,11 +597,26 @@ pub fn validate_code_body_subranges(
     Ok(())
 }
 
+/// Canonical alpha-invariant program kind tag (`R32 P1-C`):
+/// - `"ssa"` for any `"ssa:<fn_name>"` record (the suffix after `"ssa:"` is the alpha-renamable
+///   display name while the exact SSA semantics is committed by `ssa_blake3` and `stmt_blake3`),
+/// - the exact built-in program name (`"wire_echo_be"`, `"kv_wire_tx"`) otherwise.
+pub fn canonical_sw_program_kind(program: &str) -> &str {
+    if program.starts_with("ssa:") {
+        "ssa"
+    } else {
+        program
+    }
+}
+
 /// Content-addressed certified mutable `StoreWorld` callee record (`NSSA-2C`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreWorldCalleeRecord {
     pub origin: StoreWorldCalleeOrigin,
+    /// Explicit verified program specification identity (`"wire_echo_be"`, `"kv_wire_tx"`, or
+    /// `"ssa:<fn_name>"`; required with NO `#[serde(default)]`, `R32 P1-C`).
+    pub program: String,
     pub canonical_name: String,
     pub depth: usize,
     pub arity: usize,
@@ -610,6 +625,9 @@ pub struct StoreWorldCalleeRecord {
     #[serde(default)]
     pub isa_required: IsaRequirement,
     pub ssa_blake3: Blake3Hex,
+    /// 64-hex consumer-owned proved Lean statement digest (`PCC_STORE_WORLD_STMT_DOMAIN`; required
+    /// with NO `#[serde(default)]`, `R32 P1-C`).
+    pub stmt_blake3: String,
     pub raw_text_blake3: Blake3Hex,
     pub text_blake3: Blake3Hex,
     pub text_bytes: Vec<u8>,
@@ -753,15 +771,20 @@ impl StoreWorldCalleeStore {
     }
 
     /// Compute the immutable contract-and-implementation identity key for a `StoreWorldCalleeRecord`,
-    /// binding `(arity, ssa_blake3, raw_text_blake3, semantics_closure_blake3)` and excluding
-    /// non-semantic alpha-renamable function names (R8 P1 #2).
+    /// binding `(arity, canonical_program_kind, ssa_blake3, raw_text_blake3, stmt_blake3,
+    /// semantics_closure_blake3)` and excluding non-semantic alpha-renamable function names
+    /// (`R8 P1 #2` + `R32 P1-C`).
     pub fn record_identity_key(rec: &StoreWorldCalleeRecord) -> String {
-        let mut buf = Vec::with_capacity(256);
+        let mut buf = Vec::with_capacity(384);
         buf.extend_from_slice(&(rec.arity as u64).to_le_bytes());
+        buf.push(0);
+        buf.extend_from_slice(canonical_sw_program_kind(&rec.program).as_bytes());
         buf.push(0);
         buf.extend_from_slice(rec.ssa_blake3.as_bytes());
         buf.push(0);
         buf.extend_from_slice(rec.raw_text_blake3.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(rec.stmt_blake3.as_bytes());
         buf.push(0);
         buf.extend_from_slice(rec.semantics_closure_blake3.as_bytes());
         buf.push(0);
@@ -777,6 +800,7 @@ impl StoreWorldCalleeStore {
     ) -> bool {
         let StoreWorldCalleeRecord {
             origin: a_origin,
+            program: a_program,
             canonical_name: _,
             depth: a_depth,
             arity: a_arity,
@@ -784,6 +808,7 @@ impl StoreWorldCalleeStore {
             static_stack_bytes: a_static_stack_bytes,
             isa_required: a_isa_required,
             ssa_blake3: a_ssa_blake3,
+            stmt_blake3: a_stmt_blake3,
             raw_text_blake3: a_raw_text_blake3,
             text_blake3: a_text_blake3,
             text_bytes: a_text_bytes,
@@ -797,6 +822,7 @@ impl StoreWorldCalleeStore {
         } = a;
         let StoreWorldCalleeRecord {
             origin: b_origin,
+            program: b_program,
             canonical_name: _,
             depth: b_depth,
             arity: b_arity,
@@ -804,6 +830,7 @@ impl StoreWorldCalleeStore {
             static_stack_bytes: b_static_stack_bytes,
             isa_required: b_isa_required,
             ssa_blake3: b_ssa_blake3,
+            stmt_blake3: b_stmt_blake3,
             raw_text_blake3: b_raw_text_blake3,
             text_blake3: b_text_blake3,
             text_bytes: b_text_bytes,
@@ -815,12 +842,14 @@ impl StoreWorldCalleeStore {
             semantics_closure_blake3: b_sem,
             dependency_sw_hashes: b_deps,
         } = b;
-        if a_depth != b_depth
+        if canonical_sw_program_kind(a_program) != canonical_sw_program_kind(b_program)
+            || a_depth != b_depth
             || a_arity != b_arity
             || a_frame_bytes != b_frame_bytes
             || a_static_stack_bytes != b_static_stack_bytes
             || a_isa_required != b_isa_required
             || a_ssa_blake3 != b_ssa_blake3
+            || a_stmt_blake3 != b_stmt_blake3
             || a_raw_text_blake3 != b_raw_text_blake3
             || a_text_blake3 != b_text_blake3
             || a_text_bytes != b_text_bytes
@@ -911,6 +940,7 @@ impl StoreWorldCalleeStore {
     pub fn verify_record_integrity(rec: &StoreWorldCalleeRecord) -> Result<(), CallError> {
         let StoreWorldCalleeRecord {
             origin,
+            program,
             canonical_name,
             depth,
             arity,
@@ -918,6 +948,7 @@ impl StoreWorldCalleeStore {
             static_stack_bytes,
             isa_required,
             ssa_blake3,
+            stmt_blake3,
             raw_text_blake3,
             text_blake3,
             text_bytes,
@@ -936,6 +967,37 @@ impl StoreWorldCalleeStore {
                 "StoreWorld callee record has empty canonical_name",
             ));
         }
+        if program.trim().is_empty() {
+            return Err(CallError::new(
+                "E_SW_STORE_INVALID",
+                format!("StoreWorld callee `{canonical_name}` has empty program"),
+            ));
+        }
+        if let Some(ssa_fn_name) = program.strip_prefix("ssa:") {
+            if ssa_fn_name != canonical_name {
+                return Err(CallError::new(
+                    "E_SW_STORE_INVALID",
+                    format!(
+                        "StoreWorld callee `{canonical_name}` program `{program}` disagrees with canonical_name"
+                    ),
+                ));
+            }
+        } else if !matches!(program.as_str(), "wire_echo_be" | "kv_wire_tx") {
+            return Err(CallError::new(
+                "E_SW_STORE_INVALID",
+                format!(
+                    "StoreWorld callee `{canonical_name}` has unrecognized program `{program}` (expected `wire_echo_be`, `kv_wire_tx`, or `ssa:{canonical_name}`)"
+                ),
+            ));
+        }
+        Blake3Hex::parse(stmt_blake3).map_err(|_| {
+            CallError::new(
+                "E_SW_STORE_INVALID",
+                format!(
+                    "StoreWorld callee `{canonical_name}` has invalid stmt_blake3 `{stmt_blake3}` (expected 64-hex BLAKE3 digest)"
+                ),
+            )
+        })?;
         if *arity == 0 || *arity > 4 {
             return Err(CallError::new(
                 "E_SW_STORE_INVALID",
@@ -4446,6 +4508,7 @@ fn self_read(%a: i64) -> i64 {
                 callee_target_offsets: Vec::new(),
                 parsed_prog: Box::new(prog.clone()),
             },
+            program: format!("ssa:{}", prog.fn_name),
             canonical_name: prog.fn_name.clone(),
             depth: prog.depth(),
             arity: prog.arity,
@@ -4453,6 +4516,11 @@ fn self_read(%a: i64) -> i64 {
             static_stack_bytes: prog.static_stack_bound_bytes(),
             isa_required: prog.derived_isa_required(),
             ssa_blake3: prog.ssa_blake3.clone(),
+            stmt_blake3: blake3::hash(
+                format!("test-sw-stmt:{}:{raw_b3}", prog.ssa_blake3.as_str()).as_bytes(),
+            )
+            .to_hex()
+            .to_string(),
             raw_text_blake3: Blake3Hex::parse(&raw_b3).expect("valid raw_b3"),
             text_blake3: Blake3Hex::parse(&text_b3).expect("valid text_b3"),
             text_bytes: fake_bytes.to_vec(),

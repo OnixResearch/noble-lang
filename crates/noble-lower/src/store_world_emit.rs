@@ -1845,6 +1845,7 @@ mod tests {
                 callee_target_offsets: Vec::new(),
                 parsed_prog: Box::new(inner_parsed.clone()),
             },
+            program: format!("ssa:{}", inner_parsed.fn_name()),
             canonical_name: inner_parsed.fn_name().to_string(),
             depth: inner_parsed.depth(),
             arity: inner_parsed.arity(),
@@ -1852,6 +1853,16 @@ mod tests {
             static_stack_bytes: inner_parsed.static_stack_bound_bytes(),
             isa_required: inner_parsed.derived_isa_required(),
             ssa_blake3: Blake3Hex::parse(inner_parsed.ssa_blake3()).expect("valid ssa"),
+            stmt_blake3: blake3::hash(
+                format!(
+                    "test-sw-emit-stmt:{}:{}",
+                    inner_parsed.ssa_blake3(),
+                    inner_art.raw_linked_text_blake3
+                )
+                .as_bytes(),
+            )
+            .to_hex()
+            .to_string(),
             raw_text_blake3: Blake3Hex::parse(&inner_art.raw_linked_text_blake3)
                 .expect("valid raw"),
             text_blake3: Blake3Hex::parse(&inner_art.linked_text_blake3).expect("valid text"),
