@@ -36,12 +36,14 @@
 //!   `E_PCC_ELF_BAD_RELCOUNT`), `STT_GNU_IFUNC` (`E_PCC_IFUNC_FORBIDDEN`), `STB_WEAK`
 //!   (`E_PCC_WEAK_SYMBOL_FORBIDDEN`), non-exported/non-function/non-default-visibility targets
 //!   (`E_PCC_ELF_SYMBOL_NOT_EXPORTED_FUNC`), zero-vaddr loaded symbols (`E_PCC_ELF_SYMBOL_ZERO_VADDR`),
-//!   duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`), `DT_STRTAB`/`DT_STRSZ`/`.dynstr` mismatches and
-//!   linear `O(sum(distinct strtab_len) + total_sym_count)` per-section cached pre-indexed
-//!   string-table lookups across `.shstrtab`, `.strtab`, and `.dynstr`
+//!   duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`), `DT_STRTAB`/`DT_STRSZ`/`.dynstr` mismatches,
+//!   physical-span deduplicated (`(sh_offset, sh_size)`) & cumulative file-size-budgeted
+//!   (`E_PCC_ELF_STRTAB_BUDGET_EXCEEDED`) linear `O(elf_len + total_sym_count)` string-table
+//!   indexing across `.shstrtab`, `.strtab`, and `.dynstr` with pre-indexed `SHT_SYMTAB_SHNDX`
 //!   (`E_PCC_ELF_DYNSTR_EXTENT_MISMATCH`, `E_PCC_ELF_INVALID_DYNSTR_NAME`),
-//!   runtime-readable (`PF_R`) `PT_LOAD` containment for all loader-dereferenced dynamic metadata
-//!   (`PT_DYNAMIC`, `DT_SYMTAB`, `DT_STRTAB`, `DT_HASH`, `DT_GNU_HASH`, `DT_RELA`, `DT_REL` ->
+//!   runtime-readable (`PF_R`) `PT_LOAD` containment for all loader-dereferenced metadata
+//!   (`PT_DYNAMIC`, `DT_SYMTAB`, `DT_STRTAB`, `DT_HASH`, `DT_GNU_HASH`, `DT_RELA`, `DT_REL`,
+//!   and any loader-mapped program-header table `[e_phoff, e_phoff + e_phnum * 56)` ->
 //!   `E_PCC_ELF_METADATA_NOT_READABLE`),
 //!   `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/`.text`/`PT_LOAD`
 //!   splits (`E_PCC_LOADER_VIEW_MISMATCH`), missing/mismatched/cyclic `DT_HASH`/`DT_GNU_HASH` tables
@@ -546,6 +548,7 @@ struct Elf64ShdrFull<'a> {
 
 #[derive(Clone, Debug)]
 struct Elf64Parsed<'a> {
+    file_len: usize,
     e_type: u16,
     e_machine: u16,
     e_phoff: u64,
@@ -554,6 +557,11 @@ struct Elf64Parsed<'a> {
     e_shstrndx: usize,
     phdrs: Vec<Elf64Phdr>,
     sections: Vec<Elf64ShdrFull<'a>>,
+    /// Pre-indexed `SHT_SYMTAB_SHNDX` lookup: `symtab_sh_idx -> shndx_sh_idx`.
+    /// Built once in `parse_elf64_full` (rejecting duplicate `SHT_SYMTAB_SHNDX` for the same
+    /// `sh_link`) so `find_symbol_in_table` resolves `SHN_XINDEX` in `O(log s)` without
+    /// rescanning all sections per symbol table.
+    symtab_shndx_by_symtab: BTreeMap<usize, usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -736,28 +744,107 @@ impl<'a> IndexedStrtab<'a> {
     }
 }
 
-/// Per-section lazy cache of pre-indexed `SHT_STRTAB` tables (`BTreeMap<usize, IndexedStrtab<'a>>`).
+/// Backing physical file byte span `(file_offset, byte_len)` of an ELF string table section.
 ///
-/// Guarantees that across any number of `SHT_SYMTAB` / `SHT_DYNSYM` sections sharing the same
-/// backing `SHT_STRTAB` section index, each distinct string table is indexed at most ONCE,
-/// keeping total preprocessing + lookup strictly
-/// `O(sum of distinct string-table sizes + total symbol count)`.
-#[derive(Debug, Default)]
+/// Keying `StrtabIndexCache` by physical span guarantees that multiple distinct `SHT_STRTAB`
+/// section headers aliasing the exact same file bytes share a SINGLE `IndexedStrtab` allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct StrtabPhysicalSpan {
+    file_offset: usize,
+    byte_len: usize,
+}
+
+impl StrtabPhysicalSpan {
+    fn for_section(sh: &Elf64ShdrFull<'_>) -> Self {
+        if sh.data.is_empty() {
+            Self {
+                file_offset: 0,
+                byte_len: 0,
+            }
+        } else {
+            // `parse_elf64_full` already proved `sh_offset` fits in `usize` and
+            // `sh_offset + sh_size <= elf_bytes.len()` for every non-NOBITS non-empty section.
+            Self {
+                file_offset: sh.sh_offset as usize,
+                byte_len: sh.data.len(),
+            }
+        }
+    }
+}
+
+/// Physical-span deduplicated, file-size-budgeted lazy cache of pre-indexed `SHT_STRTAB` tables
+/// (`BTreeMap<StrtabPhysicalSpan, IndexedStrtab<'a>>`).
+///
+/// Guarantees:
+/// 1. Any number of distinct `SHT_STRTAB` section headers aliasing the same physical byte span
+///    `(sh_offset, sh_size)` share ONE single `IndexedStrtab`.
+/// 2. Across all non-identical physical spans indexed in the cache, `cumulative_indexed_bytes`
+///    never exceeds `max_indexed_bytes` (`elf_bytes.len()`), failing closed with
+///    `E_PCC_ELF_STRTAB_BUDGET_EXCEEDED` against pathological overlapping string-table attacks.
+/// 3. Total preprocessing + lookup remains strictly `O(elf_bytes.len() + total_symbol_count)`.
+#[derive(Debug)]
 struct StrtabIndexCache<'a> {
-    by_section_idx: BTreeMap<usize, IndexedStrtab<'a>>,
+    by_physical_span: BTreeMap<StrtabPhysicalSpan, IndexedStrtab<'a>>,
+    cumulative_indexed_bytes: usize,
+    max_indexed_bytes: usize,
     #[cfg(test)]
     build_count: usize,
 }
 
 impl<'a> StrtabIndexCache<'a> {
-    /// Seeds the cache with an already-indexed string table (e.g., the validated `.dynstr`
-    /// slice whose bytes were already verified equal to `elf.sections[strtab_idx].data`).
-    fn insert_preindexed(&mut self, strtab_idx: usize, indexed: IndexedStrtab<'a>) {
-        self.by_section_idx.insert(strtab_idx, indexed);
+    /// Creates an empty cache bounded by the backing ELF file size (`elf_bytes.len()`).
+    fn new(max_indexed_bytes: usize) -> Self {
+        Self {
+            by_physical_span: BTreeMap::new(),
+            cumulative_indexed_bytes: 0,
+            max_indexed_bytes,
+            #[cfg(test)]
+            build_count: 0,
+        }
     }
 
-    /// Resolves and validates `elf.sections[strtab_idx]` as `SHT_STRTAB`, building and caching
-    /// its `IndexedStrtab` lazily on first access.
+    /// Seeds the cache with an already-indexed string table (e.g., the validated `.dynstr`
+    /// slice whose bytes were already verified equal to `dynstr.data`), keyed by its backing
+    /// physical span `(sh_offset, sh_size)` and accounted against `max_indexed_bytes`.
+    fn insert_preindexed(
+        &mut self,
+        strtab: &Elf64ShdrFull<'a>,
+        indexed: IndexedStrtab<'a>,
+    ) -> Result<(), PccElfError> {
+        use std::collections::btree_map::Entry;
+
+        let span = StrtabPhysicalSpan::for_section(strtab);
+        if let Entry::Vacant(vac) = self.by_physical_span.entry(span) {
+            let next_bytes = self
+                .cumulative_indexed_bytes
+                .checked_add(indexed.byte_len)
+                .ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_ELF_STRTAB_BUDGET_EXCEEDED",
+                        format!(
+                            "cumulative indexed SHT_STRTAB bytes overflowed while seeding `{}` ({} bytes, budget={} bytes)",
+                            strtab.name, indexed.byte_len, self.max_indexed_bytes
+                        ),
+                    )
+                })?;
+            if next_bytes > self.max_indexed_bytes {
+                return Err(PccElfError::new(
+                    "E_PCC_ELF_STRTAB_BUDGET_EXCEEDED",
+                    format!(
+                        "cumulative indexed SHT_STRTAB bytes ({next_bytes}) exceeds ELF file size budget ({}) while seeding `{}` [0x{:x}, +0x{:x})",
+                        self.max_indexed_bytes, strtab.name, span.file_offset, span.byte_len
+                    ),
+                ));
+            }
+            self.cumulative_indexed_bytes = next_bytes;
+            vac.insert(indexed);
+        }
+        Ok(())
+    }
+
+    /// Resolves and validates `elf.sections[strtab_idx]` as `SHT_STRTAB`, deduplicating by
+    /// backing physical byte span `(sh_offset, sh_size)` and enforcing `cumulative_indexed_bytes
+    /// <= max_indexed_bytes` (`E_PCC_ELF_STRTAB_BUDGET_EXCEEDED`).
     fn get_or_build_required(
         &mut self,
         elf: &Elf64Parsed<'a>,
@@ -781,10 +868,33 @@ impl<'a> StrtabIndexCache<'a> {
                 ),
             ));
         }
+        let span = StrtabPhysicalSpan::for_section(strtab);
         let data = strtab.data;
-        let entry = match self.by_section_idx.entry(strtab_idx) {
+        let entry = match self.by_physical_span.entry(span) {
             Entry::Occupied(occ) => occ.into_mut(),
             Entry::Vacant(vac) => {
+                let next_bytes = self
+                    .cumulative_indexed_bytes
+                    .checked_add(span.byte_len)
+                    .ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_ELF_STRTAB_BUDGET_EXCEEDED",
+                            format!(
+                                "cumulative indexed SHT_STRTAB bytes overflowed while indexing `{}` ({} bytes, budget={} bytes)",
+                                strtab.name, span.byte_len, self.max_indexed_bytes
+                            ),
+                        )
+                    })?;
+                if next_bytes > self.max_indexed_bytes {
+                    return Err(PccElfError::new(
+                        "E_PCC_ELF_STRTAB_BUDGET_EXCEEDED",
+                        format!(
+                            "cumulative indexed SHT_STRTAB bytes ({next_bytes}) exceeds ELF file size budget ({}) while indexing `{}` [0x{:x}, +0x{:x})",
+                            self.max_indexed_bytes, strtab.name, span.file_offset, span.byte_len
+                        ),
+                    ));
+                }
+                self.cumulative_indexed_bytes = next_bytes;
                 #[cfg(test)]
                 {
                     self.build_count += 1;
@@ -796,7 +906,8 @@ impl<'a> StrtabIndexCache<'a> {
     }
 
     /// Optional variant for diagnostic naming (e.g., formatting an IFUNC error message when
-    /// scanning auxiliary symbol tables): returns `None` if `sh_link` is not a valid `SHT_STRTAB`.
+    /// scanning auxiliary symbol tables): returns `None` if `sh_link` is not a valid `SHT_STRTAB`
+    /// or if indexing it would exceed `max_indexed_bytes`.
     fn get_or_build_optional(
         &mut self,
         elf: &Elf64Parsed<'a>,
@@ -808,10 +919,16 @@ impl<'a> StrtabIndexCache<'a> {
             .sections
             .get(strtab_idx)
             .filter(|s| s.sh_type == SHT_STRTAB)?;
+        let span = StrtabPhysicalSpan::for_section(strtab);
         let data = strtab.data;
-        let entry = match self.by_section_idx.entry(strtab_idx) {
+        let entry = match self.by_physical_span.entry(span) {
             Entry::Occupied(occ) => occ.into_mut(),
             Entry::Vacant(vac) => {
+                let next_bytes = self.cumulative_indexed_bytes.checked_add(span.byte_len)?;
+                if next_bytes > self.max_indexed_bytes {
+                    return None;
+                }
+                self.cumulative_indexed_bytes = next_bytes;
                 #[cfg(test)]
                 {
                     self.build_count += 1;
@@ -829,7 +946,12 @@ impl<'a> StrtabIndexCache<'a> {
 
     #[cfg(test)]
     fn cached_strtab_count(&self) -> usize {
-        self.by_section_idx.len()
+        self.by_physical_span.len()
+    }
+
+    #[cfg(test)]
+    fn cumulative_indexed_bytes(&self) -> usize {
+        self.cumulative_indexed_bytes
     }
 }
 
@@ -1130,6 +1252,7 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
     let shstrtab_indexed = IndexedStrtab::new(shstrtab);
 
     let mut sections = Vec::with_capacity(shnum);
+    let mut symtab_shndx_by_symtab: BTreeMap<usize, usize> = BTreeMap::new();
     for index in 0..shnum {
         let base = shoff + index * shentsize;
         let sh_name = read_u32_le(bytes, base)
@@ -1186,6 +1309,17 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
             })?
         };
 
+        if sh_type == SHT_SYMTAB_SHNDX {
+            if let Some(prev_idx) = symtab_shndx_by_symtab.insert(sh_link as usize, index) {
+                return Err(PccElfError::new(
+                    "E_PCC_SYMTAB_INVALID",
+                    format!(
+                        "duplicate SHT_SYMTAB_SHNDX sections ({prev_idx} and {index}) linked to symbol table section {sh_link}"
+                    ),
+                ));
+            }
+        }
+
         sections.push(Elf64ShdrFull {
             index,
             name,
@@ -1204,6 +1338,7 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
     }
 
     Ok(Elf64Parsed {
+        file_len: bytes.len(),
         e_type,
         e_machine,
         e_phoff: phoff_u64,
@@ -1212,6 +1347,7 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
         e_shstrndx: shstrndx,
         phdrs,
         sections,
+        symtab_shndx_by_symtab,
     })
 }
 
@@ -1776,9 +1912,9 @@ fn find_symbol_in_table<'a>(
     };
 
     let shndx_table = elf
-        .sections
-        .iter()
-        .find(|s| s.sh_type == SHT_SYMTAB_SHNDX && s.sh_link as usize == symtab.index);
+        .symtab_shndx_by_symtab
+        .get(&symtab.index)
+        .and_then(|&idx| elf.sections.get(idx));
 
     let entsize = validate_symtab_stride(symtab, table_label)?;
 
@@ -1864,7 +2000,7 @@ fn find_symbol_in_table<'a>(
 
         let sec_idx = if st_shndx_raw == SHN_XINDEX {
             let ext = shndx_table
-                .and_then(|t| read_u32_le(t.data, sym_idx * 4))
+                .and_then(|t| sym_idx.checked_mul(4).and_then(|off| read_u32_le(t.data, off)))
                 .ok_or_else(|| {
                     PccElfError::new(
                         "E_PCC_SYMTAB_INVALID",
@@ -3167,6 +3303,54 @@ impl DynamicRelocDestPolicy {
     }
 }
 
+/// Validates that any `PT_LOAD` segment covering the on-disk program-header table
+/// `[e_phoff, e_phoff + phdr_table_bytes)` — either directly via `[p_offset, p_offset + p_filesz)`
+/// or via glibc's 4 KiB page-rounded file mapping `[p_offset & !0xfff, p_offset + p_filesz)` —
+/// has runtime read permission (`PF_R`).
+///
+/// Matches glibc 2.42 `elf/dl-load.h:81-95` (`c->mapoff <= e_phoff && c->dataend - c->mapstart +
+/// c->mapoff >= e_phoff + e_phnum * sizeof(Elf64_Phdr)` -> `p_offset + p_filesz` under 4 KiB
+/// congruence), which sets `l->l_phdr` inside that `PT_LOAD` and dereferences it during post-map
+/// processing (`elf/dl-load.c:1337-1345`). When NO `PT_LOAD` covers the PHDR table, returns `Ok`
+/// to match glibc's file-copy fallback.
+fn validate_mapped_phdr_table_readable(
+    phdrs: &[Elf64Phdr],
+    e_phoff: u64,
+    phdr_table_bytes: u64,
+) -> Result<(), PccElfError> {
+    if phdr_table_bytes == 0 {
+        return Ok(());
+    }
+    let phdr_file_end = e_phoff.checked_add(phdr_table_bytes).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            "program header table file end overflow",
+        )
+    })?;
+    for (idx, ph) in phdrs.iter().enumerate() {
+        if ph.p_type != PT_LOAD {
+            continue;
+        }
+        let seg_file_end = ph.p_offset.checked_add(ph.p_filesz).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                format!("PT_LOAD segment {idx} p_offset+p_filesz overflow"),
+            )
+        })?;
+        let mapoff = ph.p_offset & !ELF_PAGE_MASK;
+        if mapoff <= e_phoff && phdr_file_end <= seg_file_end && (ph.p_flags & PF_R) == 0 {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_METADATA_NOT_READABLE",
+                format!(
+                    "program header table [0x{e_phoff:x}, 0x{phdr_file_end:x}) is mapped by non-readable PT_LOAD segment {idx} (p_offset=0x{:x}, mapoff=0x{mapoff:x}, p_filesz=0x{:x}, p_vaddr=0x{:x}, p_flags=0x{:x}, missing PF_R)",
+                    ph.p_offset, ph.p_filesz, ph.p_vaddr, ph.p_flags
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn push_file_range_mapped_vaddrs(
     phdrs: &[Elf64Phdr],
     file_start: u64,
@@ -3178,24 +3362,24 @@ fn push_file_range_mapped_vaddrs(
         return Ok(());
     }
     for ph in phdrs {
-        if ph.p_type != PT_LOAD || ph.p_filesz == 0 {
+        if ph.p_type != PT_LOAD {
             continue;
         }
         let seg_file_end = ph.p_offset.checked_add(ph.p_filesz).ok_or_else(|| {
             PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_LOAD p_offset+p_filesz overflow")
         })?;
-        let ov_start = file_start.max(ph.p_offset);
+        let mapoff = ph.p_offset & !ELF_PAGE_MASK;
+        let mapstart = ph.p_vaddr & !ELF_PAGE_MASK;
+        let ov_start = file_start.max(mapoff);
         let ov_end = file_end.min(seg_file_end);
         if ov_start < ov_end {
-            let v_start = ph
-                .p_vaddr
-                .checked_add(ov_start - ph.p_offset)
+            let v_start = mapstart
+                .checked_add(ov_start - mapoff)
                 .ok_or_else(|| {
                     PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "mapped header vaddr overflow")
                 })?;
-            let v_end = ph
-                .p_vaddr
-                .checked_add(ov_end - ph.p_offset)
+            let v_end = mapstart
+                .checked_add(ov_end - mapoff)
                 .ok_or_else(|| {
                     PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "mapped header vaddr overflow")
                 })?;
@@ -4179,11 +4363,12 @@ fn extract_loader_view_symbol_text(
     // 6. If `.symtab` exists, cross-check exact agreement with `.dynsym`, AND scan EVERY
     //    `SHT_DYNSYM`/`SHT_SYMTAB` section in the binary to reject any `STT_GNU_IFUNC` symbol
     //    regardless of symbol name (`E_PCC_ELF_IFUNC_FORBIDDEN`).
-    //    Cache `IndexedStrtab` per distinct `SHT_STRTAB` section index (seeded with the already
-    //    verified `.dynstr` index) so total string-table preprocessing stays strictly
-    //    `O(sum of distinct string-table sizes + total symbol count)`.
-    let mut strtab_cache = StrtabIndexCache::default();
-    strtab_cache.insert_preindexed(dynstr.index, validated_dynstr);
+    //    Cache `IndexedStrtab` per distinct physical span `(sh_offset, sh_size)` (seeded with
+    //    the already verified `.dynstr` span) and cap cumulative indexed bytes to `elf.file_len`
+    //    (`E_PCC_ELF_STRTAB_BUDGET_EXCEEDED`), keeping total preprocessing + lookup strictly
+    //    `O(elf_bytes.len() + total_symbol_count)`.
+    let mut strtab_cache = StrtabIndexCache::new(elf.file_len);
+    strtab_cache.insert_preindexed(dynstr, validated_dynstr)?;
     for sym_sec in &elf.sections {
         match sym_sec.sh_type {
             SHT_SYMTAB => {
@@ -4426,6 +4611,7 @@ fn extract_loader_view_symbol_text(
         &mut loader_metadata,
     )?;
     if elf.phdr_table_bytes > 0 {
+        validate_mapped_phdr_table_readable(&elf.phdrs, elf.e_phoff, elf.phdr_table_bytes)?;
         let phdr_file_end = elf
             .e_phoff
             .checked_add(elf.phdr_table_bytes)
@@ -4667,7 +4853,7 @@ fn extract_relocatable_symbol_text(
             )
         })?;
 
-    let mut strtab_cache = StrtabIndexCache::default();
+    let mut strtab_cache = StrtabIndexCache::new(elf.file_len);
     let sym = find_symbol_in_table(
         elf,
         symtab,
@@ -14973,7 +15159,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
         //    `shared_strtab_idx` builds `IndexedStrtab` ONCE; scanning the 17th SHT_SYMTAB
         //    linked to `alt_strtab_idx` builds a second entry (total 2 builds for 17 symtabs).
         let parsed = parse_elf64_full(&elf).expect("parse multi-symtab ELF");
-        let mut cache = StrtabIndexCache::default();
+        let mut cache = StrtabIndexCache::new(parsed.file_len);
         let mut shared_hits = 0usize;
         let mut alt_scans = 0usize;
         for sym_sec in parsed.sections.iter().filter(|s| s.sh_type == SHT_SYMTAB) {
@@ -15232,5 +15418,622 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 "PT_DYNAMIC in PT_LOAD(flags=0x{bad_flags:x}) must fail with E_PCC_ELF_METADATA_NOT_READABLE"
             );
         }
+    }
+
+    #[test]
+    fn r34_p2_3_physical_span_strtab_cache_budget_and_preindexed_shndx() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+
+        // ---------------------------------------------------------------------
+        // (a) Physical-span deduplication: distinct SHT_STRTAB section headers
+        //     aliasing the exact same physical `(sh_offset, sh_size)` share ONE
+        //     single `IndexedStrtab` build (both for `.strtab` aliases and for
+        //     `.dynstr` aliases seeded via `insert_preindexed`).
+        // ---------------------------------------------------------------------
+        let base = build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+        let parsed_base = parse_elf64_full(&base).unwrap();
+        let orig_shoff = u64::from_le_bytes(base[40..48].try_into().unwrap()) as usize;
+        let orig_shentsize = u16::from_le_bytes(base[58..60].try_into().unwrap()) as usize;
+        let orig_shnum = u16::from_le_bytes(base[60..62].try_into().unwrap()) as usize;
+        let orig_symtab = parsed_base
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_SYMTAB)
+            .unwrap();
+        let orig_strtab = &parsed_base.sections[orig_symtab.sh_link as usize];
+        let orig_dynsym = parsed_base
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_DYNSYM)
+            .unwrap();
+        let orig_dynstr = &parsed_base.sections[orig_dynsym.sh_link as usize];
+        assert_ne!(
+            orig_strtab.sh_offset, orig_dynstr.sh_offset,
+            "synthetic ELF .strtab and .dynstr should occupy distinct physical offsets"
+        );
+
+        let mut alias_elf = base.clone();
+        let alias_shoff = align_up(alias_elf.len(), 8).unwrap();
+        alias_elf.resize(alias_shoff, 0);
+        let orig_shdrs = base[orig_shoff..orig_shoff + orig_shnum * orig_shentsize].to_vec();
+        alias_elf.extend_from_slice(&orig_shdrs);
+
+        // Append alias SHT_STRTAB #1 -> exact same physical span as `.strtab`
+        let strtab_alias_idx = orig_shnum as u32;
+        write_shdr(
+            &mut alias_elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_STRTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: orig_strtab.sh_offset,
+                sh_size: orig_strtab.sh_size,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 1,
+                sh_entsize: 0,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+        // Append extra SHT_SYMTAB pointing to `strtab_alias_idx`
+        write_shdr(
+            &mut alias_elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_SYMTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: orig_symtab.sh_offset,
+                sh_size: orig_symtab.sh_size,
+                sh_link: strtab_alias_idx,
+                sh_info: orig_symtab.sh_info,
+                sh_addralign: 8,
+                sh_entsize: ELF64_SYM_SIZE as u64,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+        // Append alias SHT_STRTAB #2 -> exact same physical span as `.dynstr`
+        let dynstr_alias_idx = (orig_shnum + 2) as u32;
+        write_shdr(
+            &mut alias_elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_STRTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: orig_dynstr.sh_offset,
+                sh_size: orig_dynstr.sh_size,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 1,
+                sh_entsize: 0,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+        // Append extra SHT_SYMTAB pointing to `dynstr_alias_idx`
+        write_shdr(
+            &mut alias_elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_SYMTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: orig_symtab.sh_offset,
+                sh_size: orig_symtab.sh_size,
+                sh_link: dynstr_alias_idx,
+                sh_info: orig_symtab.sh_info,
+                sh_addralign: 8,
+                sh_entsize: ELF64_SYM_SIZE as u64,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+        let alias_shnum = (orig_shnum + 4) as u16;
+        alias_elf[40..48].copy_from_slice(&(alias_shoff as u64).to_le_bytes());
+        alias_elf[60..62].copy_from_slice(&alias_shnum.to_le_bytes());
+
+        let parsed_alias = parse_elf64_full(&alias_elf).expect("parse aliased strtab ELF");
+        let mut cache = StrtabIndexCache::new(parsed_alias.file_len);
+        // Seed `.dynstr` first (matching `extract_loader_view_symbol_text`).
+        let dynstr_sec = &parsed_alias.sections[orig_dynstr.index];
+        cache
+            .insert_preindexed(dynstr_sec, IndexedStrtab::new(dynstr_sec.data))
+            .expect("seeding .dynstr must fit budget");
+        assert_eq!(cache.build_count(), 0);
+        assert_eq!(cache.cached_strtab_count(), 1);
+        assert_eq!(cache.cumulative_indexed_bytes(), dynstr_sec.data.len());
+
+        // Scan all three SHT_SYMTAB sections:
+        //  1. original `.symtab` -> `.strtab` (builds 1 new index)
+        //  2. alias symtab #1 -> `strtab_alias_idx` (same physical span as `.strtab` -> 0 new builds!)
+        //  3. alias symtab #2 -> `dynstr_alias_idx` (same physical span as `.dynstr` -> 0 new builds!)
+        let symtabs: Vec<&Elf64ShdrFull<'_>> = parsed_alias
+            .sections
+            .iter()
+            .filter(|s| s.sh_type == SHT_SYMTAB)
+            .collect();
+        assert_eq!(symtabs.len(), 3);
+        for sym_sec in symtabs {
+            let found = find_symbol_in_table(
+                &parsed_alias,
+                sym_sec,
+                "sum_ab",
+                sym_sec.name,
+                SymbolTableStrtab::CachedSectionStrtab(&mut cache),
+            )
+            .expect("aliased SHT_STRTAB scan must succeed")
+            .expect("sum_ab must resolve");
+            assert_eq!(found.st_value, 0x1000);
+        }
+        assert_eq!(
+            cache.build_count(),
+            1,
+            "two distinct SHT_STRTAB headers aliasing `.strtab` + one aliasing `.dynstr` must perform ONLY 1 new IndexedStrtab build"
+        );
+        assert_eq!(cache.cached_strtab_count(), 2);
+        assert_eq!(
+            cache.cumulative_indexed_bytes(),
+            dynstr_sec.data.len() + orig_strtab.data.len()
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&alias_elf, "sum_ab")
+                .expect("extract_elf_symbol_text must succeed with aliased SHT_STRTABs")
+                .bytes,
+            code
+        );
+
+        // ---------------------------------------------------------------------
+        // (b) Cumulative budget enforcement: overlapping non-identical string
+        //     tables whose total indexed bytes exceed `elf_bytes.len()` MUST
+        //     fail closed with `E_PCC_ELF_STRTAB_BUDGET_EXCEEDED`.
+        // ---------------------------------------------------------------------
+        let mut budget_elf = base.clone();
+        // Append a valid single-entry (STN_UNDEF only) symtab payload so extra symtabs scan cleanly.
+        let empty_symtab_off = align_up(budget_elf.len(), 8).unwrap();
+        budget_elf.resize(empty_symtab_off, 0);
+        budget_elf.extend_from_slice(&[0u8; ELF64_SYM_SIZE]);
+
+        let budget_shoff = align_up(budget_elf.len(), 8).unwrap();
+        budget_elf.resize(budget_shoff, 0);
+        let budget_shnum = (orig_shnum + 4) as u16;
+        let final_budget_len = budget_shoff + (budget_shnum as usize) * ELF64_SHDR_MIN_SIZE;
+        let overlap_len = (final_budget_len - 16) as u64;
+        assert!(
+            (overlap_len as usize) * 2 > final_budget_len,
+            "two overlapping spans must exceed total ELF file length"
+        );
+
+        budget_elf.extend_from_slice(&orig_shdrs);
+        let ov_strtab_0 = orig_shnum as u32;
+        write_shdr(
+            &mut budget_elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_STRTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: 0,
+                sh_size: overlap_len,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 1,
+                sh_entsize: 0,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+        write_shdr(
+            &mut budget_elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_SYMTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: empty_symtab_off as u64,
+                sh_size: ELF64_SYM_SIZE as u64,
+                sh_link: ov_strtab_0,
+                sh_info: 1,
+                sh_addralign: 8,
+                sh_entsize: ELF64_SYM_SIZE as u64,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+        let ov_strtab_1 = (orig_shnum + 2) as u32;
+        write_shdr(
+            &mut budget_elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_STRTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: 1,
+                sh_size: overlap_len,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 1,
+                sh_entsize: 0,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+        write_shdr(
+            &mut budget_elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_SYMTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: empty_symtab_off as u64,
+                sh_size: ELF64_SYM_SIZE as u64,
+                sh_link: ov_strtab_1,
+                sh_info: 1,
+                sh_addralign: 8,
+                sh_entsize: ELF64_SYM_SIZE as u64,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+        assert_eq!(budget_elf.len(), final_budget_len);
+        budget_elf[40..48].copy_from_slice(&(budget_shoff as u64).to_le_bytes());
+        budget_elf[60..62].copy_from_slice(&budget_shnum.to_le_bytes());
+
+        assert_eq!(
+            extract_elf_symbol_text(&budget_elf, "sum_ab")
+                .expect_err("overlapping string tables exceeding file size must fail closed")
+                .code,
+            "E_PCC_ELF_STRTAB_BUDGET_EXCEEDED"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &budget_elf,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view-only overlapping string tables must fail closed")
+            .code,
+            "E_PCC_ELF_STRTAB_BUDGET_EXCEEDED"
+        );
+
+        // ---------------------------------------------------------------------
+        // (c) Pre-indexed `SHT_SYMTAB_SHNDX` map: resolves `SHN_XINDEX` in
+        //     O(log s) without rescanning all sections, and rejects duplicate
+        //     `SHT_SYMTAB_SHNDX` sections linked to the same `sh_link`.
+        // ---------------------------------------------------------------------
+        let mut shndx_elf = base.clone();
+        // Patch `.symtab` entry 1 (`sum_ab`) `st_shndx` to `SHN_XINDEX` (0xffff).
+        let sym1_shndx_off = orig_symtab.sh_offset as usize + ELF64_SYM_SIZE + 6;
+        shndx_elf[sym1_shndx_off..sym1_shndx_off + 2].copy_from_slice(&SHN_XINDEX.to_le_bytes());
+        // Append SHT_SYMTAB_SHNDX payload: [0 (STN_UNDEF), 3 (.text)]
+        let shndx_data_off = align_up(shndx_elf.len(), 4).unwrap();
+        shndx_elf.resize(shndx_data_off, 0);
+        shndx_elf.extend_from_slice(&0u32.to_le_bytes());
+        shndx_elf.extend_from_slice(&3u32.to_le_bytes());
+
+        let shndx_shoff = align_up(shndx_elf.len(), 8).unwrap();
+        shndx_elf.resize(shndx_shoff, 0);
+        shndx_elf.extend_from_slice(&orig_shdrs);
+        let shndx_sec_idx = orig_shnum;
+        write_shdr(
+            &mut shndx_elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_SYMTAB_SHNDX,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: shndx_data_off as u64,
+                sh_size: 8,
+                sh_link: orig_symtab.index as u32,
+                sh_info: 0,
+                sh_addralign: 4,
+                sh_entsize: 4,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+        shndx_elf[40..48].copy_from_slice(&(shndx_shoff as u64).to_le_bytes());
+        shndx_elf[60..62].copy_from_slice(&((orig_shnum + 1) as u16).to_le_bytes());
+
+        let parsed_shndx = parse_elf64_full(&shndx_elf).expect("parse SHT_SYMTAB_SHNDX ELF");
+        assert_eq!(
+            parsed_shndx.symtab_shndx_by_symtab.get(&orig_symtab.index),
+            Some(&shndx_sec_idx),
+            "parse_elf64_full must pre-index SHT_SYMTAB_SHNDX by symtab sh_link"
+        );
+        let mut shndx_cache = StrtabIndexCache::new(parsed_shndx.file_len);
+        let resolved_xindex = find_symbol_in_table(
+            &parsed_shndx,
+            &parsed_shndx.sections[orig_symtab.index],
+            "sum_ab",
+            ".symtab",
+            SymbolTableStrtab::CachedSectionStrtab(&mut shndx_cache),
+        )
+        .expect("SHN_XINDEX resolution must succeed")
+        .expect("sum_ab must resolve via SHT_SYMTAB_SHNDX");
+        assert_eq!(resolved_xindex.st_shndx_raw, SHN_XINDEX);
+        assert_eq!(resolved_xindex.sec_idx, 3);
+        assert_eq!(
+            extract_elf_symbol_text(&shndx_elf, "sum_ab")
+                .expect("extract_elf_symbol_text must succeed with pre-indexed SHT_SYMTAB_SHNDX")
+                .bytes,
+            code
+        );
+
+        // Negative control: duplicate `SHT_SYMTAB_SHNDX` linked to the same symbol table MUST
+        // fail closed with `E_PCC_SYMTAB_INVALID` in `parse_elf64_full`.
+        let mut dup_shndx_elf = shndx_elf;
+        write_shdr(
+            &mut dup_shndx_elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_SYMTAB_SHNDX,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: shndx_data_off as u64,
+                sh_size: 8,
+                sh_link: orig_symtab.index as u32,
+                sh_info: 0,
+                sh_addralign: 4,
+                sh_entsize: 4,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+        dup_shndx_elf[60..62].copy_from_slice(&((orig_shnum + 2) as u16).to_le_bytes());
+        assert_eq!(
+            parse_elf64_full(&dup_shndx_elf)
+                .expect_err("duplicate SHT_SYMTAB_SHNDX for same sh_link must fail closed")
+                .code,
+            "E_PCC_SYMTAB_INVALID"
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&dup_shndx_elf, "sum_ab")
+                .expect_err("extract_elf_symbol_text must reject duplicate SHT_SYMTAB_SHNDX")
+                .code,
+            "E_PCC_SYMTAB_INVALID"
+        );
+    }
+
+    #[test]
+    fn r34_p2_4_rejects_non_readable_pt_load_covering_phdr_table_and_allows_unmapped_fallback() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        let meta_vaddr: u64 = 0x4000;
+        let meta_size: u64 = 0x400;
+
+        // Build a synthetic ET_DYN where ALL dynamic metadata (`.dynsym`, `.dynstr`, `DT_HASH`)
+        // resides in a dedicated readable `PF_R` PT_LOAD at `0x4000`, so page-0 `PT_LOAD[0]`
+        // ONLY maps the header region containing `Elf64_Ehdr` + `Elf64_Phdr`.
+        let mut base = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                extra_phdrs: vec![(
+                    PT_LOAD,
+                    PF_R,
+                    meta_vaddr,
+                    meta_vaddr,
+                    meta_size,
+                    meta_size,
+                    0x1000,
+                )],
+                ..Default::default()
+            },
+        );
+        let min_len = (meta_vaddr + meta_size) as usize;
+        if base.len() < min_len {
+            base.resize(min_len, 0);
+        }
+
+        let patch_dt_val = |elf: &mut [u8], dyn_off: usize, dyn_sz: usize, target_tag: i64, new_val: u64| {
+            let mut patched = false;
+            for off in (dyn_off..dyn_off + dyn_sz).step_by(ELF64_DYN_SIZE) {
+                let tag = i64::from_le_bytes(elf[off..off + 8].try_into().unwrap());
+                if tag == target_tag {
+                    elf[off + 8..off + 16].copy_from_slice(&new_val.to_le_bytes());
+                    patched = true;
+                }
+                if tag == DT_NULL {
+                    break;
+                }
+            }
+            assert!(patched, "failed to find DT tag {target_tag}");
+        };
+        let patch_section_addr_off = |elf: &mut [u8], sec_idx: usize, new_addr: u64, new_off: u64| {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let base_off = shoff + sec_idx * shentsize;
+            elf[base_off + 16..base_off + 24].copy_from_slice(&new_addr.to_le_bytes());
+            elf[base_off + 24..base_off + 32].copy_from_slice(&new_off.to_le_bytes());
+        };
+        let patch_phdr = |elf: &mut [u8],
+                          ph_idx: usize,
+                          p_type: u32,
+                          p_flags: u32,
+                          p_offset: u64,
+                          p_vaddr: u64,
+                          p_filesz: u64,
+                          p_memsz: u64| {
+            let phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+            let off = phoff + ph_idx * ELF64_PHDR_MIN_SIZE;
+            elf[off..off + 4].copy_from_slice(&p_type.to_le_bytes());
+            elf[off + 4..off + 8].copy_from_slice(&p_flags.to_le_bytes());
+            elf[off + 8..off + 16].copy_from_slice(&p_offset.to_le_bytes());
+            elf[off + 16..off + 24].copy_from_slice(&p_vaddr.to_le_bytes());
+            elf[off + 24..off + 32].copy_from_slice(&p_vaddr.to_le_bytes());
+            elf[off + 32..off + 40].copy_from_slice(&p_filesz.to_le_bytes());
+            elf[off + 40..off + 48].copy_from_slice(&p_memsz.to_le_bytes());
+        };
+
+        // Relocate `.dynsym`, `.dynstr`, and `DT_HASH` into `[0x4000, 0x4400)`.
+        let parsed = parse_elf64_full(&base).unwrap();
+        let phdr_end = parsed.e_phoff + parsed.phdr_table_bytes;
+        let dyn_ph = parsed.phdrs.iter().find(|p| p.p_type == PT_DYNAMIC).unwrap();
+        let dyn_off = dyn_ph.p_offset as usize;
+        let dyn_sz = dyn_ph.p_filesz as usize;
+        let dyn_info = scan_dynamic_entries(&base[dyn_off..dyn_off + dyn_sz]).unwrap();
+
+        let dynsym = parsed.sections.iter().find(|s| s.sh_type == SHT_DYNSYM).unwrap();
+        let dynsym_bytes = dynsym.data.to_vec();
+        let dynsym_idx = dynsym.index;
+        let dynstr = &parsed.sections[dynsym.sh_link as usize];
+        let dynstr_bytes = dynstr.data.to_vec();
+        let dynstr_idx = dynstr.index;
+        let hash_vaddr = dyn_info.dt_hash.unwrap() as usize;
+        let hash_bytes = base[hash_vaddr..hash_vaddr + 64].to_vec();
+
+        let new_dynsym = meta_vaddr as usize;
+        let new_dynstr = new_dynsym + 0x100;
+        let new_hash = new_dynsym + 0x200;
+        base[new_dynsym..new_dynsym + dynsym_bytes.len()].copy_from_slice(&dynsym_bytes);
+        base[new_dynstr..new_dynstr + dynstr_bytes.len()].copy_from_slice(&dynstr_bytes);
+        base[new_hash..new_hash + hash_bytes.len()].copy_from_slice(&hash_bytes);
+
+        patch_dt_val(&mut base, dyn_off, dyn_sz, DT_SYMTAB, new_dynsym as u64);
+        patch_dt_val(&mut base, dyn_off, dyn_sz, DT_STRTAB, new_dynstr as u64);
+        patch_dt_val(&mut base, dyn_off, dyn_sz, DT_HASH, new_hash as u64);
+        patch_section_addr_off(&mut base, dynsym_idx, new_dynsym as u64, new_dynsym as u64);
+        patch_section_addr_off(&mut base, dynstr_idx, new_dynstr as u64, new_dynstr as u64);
+
+        assert!(
+            phdr_end <= 0x200,
+            "synthetic PHDR table end 0x{phdr_end:x} must fit below 0x200 for page-rounding test"
+        );
+
+        // 1. Positive control: page-0 PT_LOAD maps `[0, 0x300)` with `PF_R` -> succeeds.
+        assert_eq!(
+            extract_elf_symbol_text(&base, "sum_ab")
+                .expect("readable PF_R PHDR PT_LOAD must succeed")
+                .bytes,
+            code
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(&base, "sum_ab", MAX_PCC_TEXT_BYTES)
+                .expect("loader-view-only readable PF_R PHDR PT_LOAD must succeed")
+                .bytes,
+            code
+        );
+
+        // 2. Positive control (glibc file-copy fallback): NO `PT_LOAD` covers
+        //    `[e_phoff, e_phoff + e_phnum * 56)` (replace page-0 `PT_LOAD` with `PT_NULL`).
+        let mut unmapped_phdr = base.clone();
+        patch_phdr(&mut unmapped_phdr, 0, PT_NULL, 0, 0, 0, 0, 0);
+        assert_eq!(
+            extract_elf_symbol_text(&unmapped_phdr, "sum_ab")
+                .expect("unmapped PHDR table (glibc file-copy fallback) must succeed")
+                .bytes,
+            code
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &unmapped_phdr,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("loader-view-only unmapped PHDR table (glibc file-copy fallback) must succeed")
+            .bytes,
+            code
+        );
+
+        // 3. Negative controls (direct containment `[p_offset, p_offset + p_filesz)`):
+        //    page-0 `PT_LOAD` covering `[e_phoff, phdr_end)` with `PF_R == 0` (`0` or `PF_W`)
+        //    MUST fail closed with `E_PCC_ELF_METADATA_NOT_READABLE`.
+        for bad_flags in [0u32, PF_W] {
+            let mut bad_direct = base.clone();
+            patch_phdr(&mut bad_direct, 0, PT_LOAD, bad_flags, 0, 0, 0x300, 0x300);
+            assert_eq!(
+                extract_elf_symbol_text(&bad_direct, "sum_ab")
+                    .expect_err("non-readable PT_LOAD covering PHDR table must fail closed")
+                    .code,
+                "E_PCC_ELF_METADATA_NOT_READABLE",
+                "direct PHDR PT_LOAD(flags=0x{bad_flags:x}) must fail with E_PCC_ELF_METADATA_NOT_READABLE"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &bad_direct,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .expect_err("loader-view-only non-readable PT_LOAD covering PHDR table must fail")
+                .code,
+                "E_PCC_ELF_METADATA_NOT_READABLE",
+                "loader-view-only direct PHDR PT_LOAD(flags=0x{bad_flags:x}) must fail with E_PCC_ELF_METADATA_NOT_READABLE"
+            );
+        }
+
+        // 4. Negative controls (4 KiB page-rounded containment `[p_offset & !0xfff, p_offset + p_filesz)`):
+        //    `p_offset = 0x200 > e_phoff (0x40)` so direct containment is false, YET glibc maps
+        //    from `mapoff = 0x0` through `p_offset + p_filesz = 0x400 >= phdr_end` and selects
+        //    `l_phdr` inside this segment. With `PF_R == 0`, MUST fail closed with
+        //    `E_PCC_ELF_METADATA_NOT_READABLE`; with `PF_R`, MUST succeed.
+        let mut page_rounded_ok = base.clone();
+        patch_phdr(&mut page_rounded_ok, 0, PT_LOAD, PF_R, 0x200, 0x200, 0x200, 0x200);
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &page_rounded_ok,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect("page-rounded PF_R PT_LOAD covering PHDR table must succeed")
+            .bytes,
+            code
+        );
+        for bad_flags in [0u32, PF_W] {
+            let mut bad_page_rounded = base.clone();
+            patch_phdr(
+                &mut bad_page_rounded,
+                0,
+                PT_LOAD,
+                bad_flags,
+                0x200,
+                0x200,
+                0x200,
+                0x200,
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&bad_page_rounded, "sum_ab")
+                    .expect_err("page-rounded non-readable PT_LOAD covering PHDR must fail closed")
+                    .code,
+                "E_PCC_ELF_METADATA_NOT_READABLE",
+                "page-rounded PHDR PT_LOAD(flags=0x{bad_flags:x}) must fail with E_PCC_ELF_METADATA_NOT_READABLE"
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &bad_page_rounded,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .expect_err("loader-view-only page-rounded non-readable PT_LOAD covering PHDR must fail")
+                .code,
+                "E_PCC_ELF_METADATA_NOT_READABLE",
+                "loader-view-only page-rounded PHDR PT_LOAD(flags=0x{bad_flags:x}) must fail with E_PCC_ELF_METADATA_NOT_READABLE"
+            );
+        }
+
+        // 5. Negative control: execute-only (`PF_X` without `PF_R`) single `PT_LOAD` mapping
+        //    both `[e_phoff, phdr_end)` and `.text` MUST also fail closed with
+        //    `E_PCC_ELF_METADATA_NOT_READABLE`.
+        let mut exec_only_phdr = base;
+        patch_phdr(&mut exec_only_phdr, 0, PT_NULL, 0, 0, 0, 0, 0);
+        let combined_sz = 0x1000u64 + (code.len() as u64);
+        patch_phdr(
+            &mut exec_only_phdr,
+            1,
+            PT_LOAD,
+            PF_X,
+            0,
+            0,
+            combined_sz,
+            combined_sz,
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&exec_only_phdr, "sum_ab")
+                .expect_err("execute-only (PF_X, !PF_R) PT_LOAD covering PHDR must fail closed")
+                .code,
+            "E_PCC_ELF_METADATA_NOT_READABLE"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &exec_only_phdr,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view-only execute-only PT_LOAD covering PHDR must fail closed")
+            .code,
+            "E_PCC_ELF_METADATA_NOT_READABLE"
+        );
     }
 }
