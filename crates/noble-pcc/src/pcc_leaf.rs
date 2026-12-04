@@ -116,7 +116,7 @@ const EV_CURRENT: u8 = 1;
 const ET_EXEC: u16 = 2;
 const EM_X86_64: u16 = 62;
 const ELF64_EHDR_SIZE: usize = 64;
-const ELF64_PHDR_MIN_SIZE: usize = 56;
+const ELF64_PHDR_SIZE: usize = 56;
 const ELF64_SHDR_MIN_SIZE: usize = 64;
 const PN_XNUM: u16 = 0xffff;
 const PT_LOAD: u32 = 1;
@@ -529,6 +529,9 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
 /// Enforce the explicit static-PVH / no-relocation loader policy required for `--vaddr`:
 /// - ELF64 little-endian `EM_X86_64` with `e_type == ET_EXEC` (`E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN`
 ///   on `ET_DYN` / `ET_REL` / any non-`ET_EXEC` image)
+/// - Exact 56-byte program header stride `e_phentsize == 56` (`E_PCC_ELF_BAD_PHENTSIZE`),
+///   matching QEMU's fixed `sizeof(Elf64_Phdr)` stride (`include/hw/elf_ops.h.inc`) so Noble and
+///   the VMM never read different program headers
 /// - Zero `PT_DYNAMIC` (`2`) or `PT_INTERP` (`3`) program headers
 ///   (`E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN`)
 /// - On EVERY `PT_LOAD` segment (executable AND non-executable), `p_paddr == p_vaddr`
@@ -629,17 +632,17 @@ pub fn enforce_static_pvh_vaddr_policy(elf_bytes: &[u8]) -> Result<(), PccElfErr
         ));
     }
     let phentsize = usize::from(e_phentsize);
-    if phentsize < ELF64_PHDR_MIN_SIZE {
+    if phentsize != ELF64_PHDR_SIZE {
         return Err(PccElfError::new(
-            "E_PCC_NOT_ELF64",
-            format!("invalid e_phentsize {phentsize} (expected >= {ELF64_PHDR_MIN_SIZE})"),
+            "E_PCC_ELF_BAD_PHENTSIZE",
+            format!("invalid e_phentsize {phentsize} (expected exact {ELF64_PHDR_SIZE})"),
         ));
     }
     let phoff = usize::try_from(e_phoff)
         .map_err(|_| PccElfError::new("E_PCC_NOT_ELF64", "e_phoff overflows usize"))?;
     let phnum = usize::from(e_phnum);
     let ph_table_end = phnum
-        .checked_mul(phentsize)
+        .checked_mul(ELF64_PHDR_SIZE)
         .and_then(|sz| phoff.checked_add(sz))
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "program header table overflow"))?;
     if ph_table_end > elf_bytes.len() {
@@ -654,7 +657,7 @@ pub fn enforce_static_pvh_vaddr_policy(elf_bytes: &[u8]) -> Result<(), PccElfErr
 
     let mut pt_load_paddr_ranges: Vec<(u64, u64, usize)> = Vec::new();
     for i in 0..phnum {
-        let base = phoff + i * phentsize;
+        let base = phoff + i * ELF64_PHDR_SIZE;
         let p_type = read_u32_le(elf_bytes, base)
             .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_type"))?;
         let _p_flags = read_u32_le(elf_bytes, base + 4)
@@ -3710,5 +3713,94 @@ mod tests {
         assert_eq!(vs, 0x10_0000);
         assert_eq!(ve, 0x10_0000 + 47);
         assert_eq!(out.len(), 47);
+    }
+
+    #[test]
+    fn r33_p0_static_pvh_rejects_oversized_e_phentsize() {
+        // Build an otherwise completely valid static PVH ET_EXEC ELF with configurable
+        // `e_phentsize` and 2 PT_LOAD segments (so stride > 56 would make QEMU's fixed
+        // 56-byte `phdr[1]` read diverge from a stride-aware parser).
+        let build_pvh_with_phentsize = |phentsize: u16, phnum: u16| -> Vec<u8> {
+            let phoff = 64u64;
+            let stride = usize::from(phentsize).max(ELF64_PHDR_SIZE);
+            let min_len = (phoff as usize) + usize::from(phnum) * stride;
+            let mut buf = vec![0u8; min_len.max(0x3000)];
+            buf[0..4].copy_from_slice(&ELF_MAGIC);
+            buf[4] = ELFCLASS64;
+            buf[5] = ELFDATA2LSB;
+            buf[6] = EV_CURRENT;
+            buf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+            buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+            buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            buf[24..32].copy_from_slice(&0x10_0000u64.to_le_bytes());
+            buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+            buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+            buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
+            buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+
+            // PHDR 0: executable PF_R|PF_X PT_LOAD at 0x10_0000 (file off 0x1000, len 64)
+            let p0 = phoff as usize;
+            buf[p0..p0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            buf[p0 + 4..p0 + 8].copy_from_slice(&(4u32 | PF_X).to_le_bytes());
+            buf[p0 + 8..p0 + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+            buf[p0 + 16..p0 + 24].copy_from_slice(&0x10_0000u64.to_le_bytes());
+            buf[p0 + 24..p0 + 32].copy_from_slice(&0x10_0000u64.to_le_bytes());
+            buf[p0 + 32..p0 + 40].copy_from_slice(&64u64.to_le_bytes());
+            buf[p0 + 40..p0 + 48].copy_from_slice(&64u64.to_le_bytes());
+            buf[p0 + 48..p0 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+            // PHDR 1 (if phnum >= 2): disjoint PF_R|PF_W PT_LOAD at 0x10_1000 placed at stride
+            if phnum >= 2 {
+                let p1 = (phoff as usize) + stride;
+                buf[p1..p1 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+                buf[p1 + 4..p1 + 8].copy_from_slice(&(4u32 | PF_W).to_le_bytes());
+                buf[p1 + 8..p1 + 16].copy_from_slice(&0x2000u64.to_le_bytes());
+                buf[p1 + 16..p1 + 24].copy_from_slice(&0x10_1000u64.to_le_bytes());
+                buf[p1 + 24..p1 + 32].copy_from_slice(&0x10_1000u64.to_le_bytes());
+                buf[p1 + 32..p1 + 40].copy_from_slice(&64u64.to_le_bytes());
+                buf[p1 + 40..p1 + 48].copy_from_slice(&64u64.to_le_bytes());
+                buf[p1 + 48..p1 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            }
+
+            buf[0x1000..0x1040].fill(0x90);
+            buf
+        };
+
+        // Positive control: exact 56-byte e_phentsize succeeds cleanly.
+        let valid_56 = build_pvh_with_phentsize(56, 2);
+        enforce_static_pvh_vaddr_policy(&valid_56)
+            .expect("exact 56-byte e_phentsize static PVH ELF must pass");
+        let (_name, vs, ve, bytes) = extract_leaf_bytes_from_elf(
+            &valid_56,
+            LeafKernel::Fnv1aHashU8,
+            &LeafElfTarget::Vaddr(0x10_0000),
+        )
+        .expect("exact 56-byte e_phentsize leaf extraction must pass");
+        assert_eq!((vs, ve, bytes.len()), (0x10_0000, 0x10_0000 + 47, 47));
+
+        // Negative controls: oversized (64, 128) AND undersized (0, 40, 55) e_phentsize
+        // MUST fail closed with E_PCC_ELF_BAD_PHENTSIZE before iterating program headers.
+        for phnum in [1u16, 2u16] {
+            for bad_phentsize in [64u16, 128u16, 55u16, 40u16, 0u16] {
+                let bad_elf = build_pvh_with_phentsize(bad_phentsize, phnum);
+                let err_policy = enforce_static_pvh_vaddr_policy(&bad_elf).expect_err(
+                    "non-56 e_phentsize must fail closed in enforce_static_pvh_vaddr_policy",
+                );
+                assert_eq!(
+                    err_policy.code, "E_PCC_ELF_BAD_PHENTSIZE",
+                    "expected E_PCC_ELF_BAD_PHENTSIZE for e_phentsize={bad_phentsize}, phnum={phnum}"
+                );
+                let err_extract = extract_leaf_bytes_from_elf(
+                    &bad_elf,
+                    LeafKernel::Fnv1aHashU8,
+                    &LeafElfTarget::Vaddr(0x10_0000),
+                )
+                .expect_err("non-56 e_phentsize must fail closed in extract_leaf_bytes_from_elf");
+                assert_eq!(
+                    err_extract.code, "E_PCC_ELF_BAD_PHENTSIZE",
+                    "expected E_PCC_ELF_BAD_PHENTSIZE for e_phentsize={bad_phentsize}, phnum={phnum}"
+                );
+            }
+        }
     }
 }

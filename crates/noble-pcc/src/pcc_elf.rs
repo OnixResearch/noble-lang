@@ -37,8 +37,12 @@
 //!   (`E_PCC_WEAK_SYMBOL_FORBIDDEN`), non-exported/non-function/non-default-visibility targets
 //!   (`E_PCC_ELF_SYMBOL_NOT_EXPORTED_FUNC`), zero-vaddr loaded symbols (`E_PCC_ELF_SYMBOL_ZERO_VADDR`),
 //!   duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`), `DT_STRTAB`/`DT_STRSZ`/`.dynstr` mismatches and
-//!   linear `O(strtab_len + count)` pre-indexed string-table lookups across `.shstrtab`, `.strtab`,
-//!   and `.dynstr` (`E_PCC_ELF_DYNSTR_EXTENT_MISMATCH`, `E_PCC_ELF_INVALID_DYNSTR_NAME`),
+//!   linear `O(sum(distinct strtab_len) + total_sym_count)` per-section cached pre-indexed
+//!   string-table lookups across `.shstrtab`, `.strtab`, and `.dynstr`
+//!   (`E_PCC_ELF_DYNSTR_EXTENT_MISMATCH`, `E_PCC_ELF_INVALID_DYNSTR_NAME`),
+//!   runtime-readable (`PF_R`) `PT_LOAD` containment for all loader-dereferenced dynamic metadata
+//!   (`PT_DYNAMIC`, `DT_SYMTAB`, `DT_STRTAB`, `DT_HASH`, `DT_GNU_HASH`, `DT_RELA`, `DT_REL` ->
+//!   `E_PCC_ELF_METADATA_NOT_READABLE`),
 //!   `DT_SYMTAB`/`DT_STRTAB`/`.symtab`/`.dynsym`/`.text`/`PT_LOAD`
 //!   splits (`E_PCC_LOADER_VIEW_MISMATCH`), missing/mismatched/cyclic `DT_HASH`/`DT_GNU_HASH` tables
 //!   (with exact glibc power-of-two `bloom_size`, `bloom_shift < 32`, and shared `st_value != 0`
@@ -729,6 +733,103 @@ impl<'a> IndexedStrtab<'a> {
                 ),
             )
         })
+    }
+}
+
+/// Per-section lazy cache of pre-indexed `SHT_STRTAB` tables (`BTreeMap<usize, IndexedStrtab<'a>>`).
+///
+/// Guarantees that across any number of `SHT_SYMTAB` / `SHT_DYNSYM` sections sharing the same
+/// backing `SHT_STRTAB` section index, each distinct string table is indexed at most ONCE,
+/// keeping total preprocessing + lookup strictly
+/// `O(sum of distinct string-table sizes + total symbol count)`.
+#[derive(Debug, Default)]
+struct StrtabIndexCache<'a> {
+    by_section_idx: BTreeMap<usize, IndexedStrtab<'a>>,
+    #[cfg(test)]
+    build_count: usize,
+}
+
+impl<'a> StrtabIndexCache<'a> {
+    /// Seeds the cache with an already-indexed string table (e.g., the validated `.dynstr`
+    /// slice whose bytes were already verified equal to `elf.sections[strtab_idx].data`).
+    fn insert_preindexed(&mut self, strtab_idx: usize, indexed: IndexedStrtab<'a>) {
+        self.by_section_idx.insert(strtab_idx, indexed);
+    }
+
+    /// Resolves and validates `elf.sections[strtab_idx]` as `SHT_STRTAB`, building and caching
+    /// its `IndexedStrtab` lazily on first access.
+    fn get_or_build_required(
+        &mut self,
+        elf: &Elf64Parsed<'a>,
+        strtab_idx: usize,
+        table_label: &str,
+    ) -> Result<&IndexedStrtab<'a>, PccElfError> {
+        use std::collections::btree_map::Entry;
+
+        let strtab = elf.sections.get(strtab_idx).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_STRTAB_MISSING",
+                format!("{table_label} sh_link ({strtab_idx}) out of bounds"),
+            )
+        })?;
+        if strtab.sh_type != SHT_STRTAB {
+            return Err(PccElfError::new(
+                "E_PCC_STRTAB_MISSING",
+                format!(
+                    "{table_label} linked string table `{}` has sh_type {} (expected SHT_STRTAB={SHT_STRTAB})",
+                    strtab.name, strtab.sh_type
+                ),
+            ));
+        }
+        let data = strtab.data;
+        let entry = match self.by_section_idx.entry(strtab_idx) {
+            Entry::Occupied(occ) => occ.into_mut(),
+            Entry::Vacant(vac) => {
+                #[cfg(test)]
+                {
+                    self.build_count += 1;
+                }
+                vac.insert(IndexedStrtab::new(data))
+            }
+        };
+        Ok(entry)
+    }
+
+    /// Optional variant for diagnostic naming (e.g., formatting an IFUNC error message when
+    /// scanning auxiliary symbol tables): returns `None` if `sh_link` is not a valid `SHT_STRTAB`.
+    fn get_or_build_optional(
+        &mut self,
+        elf: &Elf64Parsed<'a>,
+        strtab_idx: usize,
+    ) -> Option<&IndexedStrtab<'a>> {
+        use std::collections::btree_map::Entry;
+
+        let strtab = elf
+            .sections
+            .get(strtab_idx)
+            .filter(|s| s.sh_type == SHT_STRTAB)?;
+        let data = strtab.data;
+        let entry = match self.by_section_idx.entry(strtab_idx) {
+            Entry::Occupied(occ) => occ.into_mut(),
+            Entry::Vacant(vac) => {
+                #[cfg(test)]
+                {
+                    self.build_count += 1;
+                }
+                vac.insert(IndexedStrtab::new(data))
+            }
+        };
+        Some(entry)
+    }
+
+    #[cfg(test)]
+    fn build_count(&self) -> usize {
+        self.build_count
+    }
+
+    #[cfg(test)]
+    fn cached_strtab_count(&self) -> usize {
+        self.by_section_idx.len()
     }
 }
 
@@ -1561,15 +1662,20 @@ fn validate_symtab_stride(
     Ok(ELF64_SYM_SIZE)
 }
 
-#[derive(Clone, Copy, Debug)]
-enum SymbolTableStrtab<'a> {
+enum SymbolTableStrtab<'b, 'a> {
     /// Pre-indexed loader-mapped authoritative `DT_STRTAB`/`DT_STRSZ` table for `.dynsym`.
     /// Every symbol `0..sym_count` MUST have a valid NUL-terminated UTF-8 name within this table
     /// (`E_PCC_ELF_INVALID_DYNSTR_NAME`), validated in O(1) per symbol after an O(dynstr_len) prepass.
-    StrictMappedDynstr(&'a IndexedStrtab<'a>),
-    /// Linked `SHT_STRTAB` section for offline `.symtab` inspection (pre-indexed once in
-    /// `O(strtab_len)` time for `O(1)` per-symbol lookups).
-    SectionStrtab,
+    StrictMappedDynstr(&'b IndexedStrtab<'a>),
+    /// Per-section cached `SHT_STRTAB` lookup for offline `.symtab` inspection (each distinct
+    /// `SHT_STRTAB` section is indexed at most ONCE across all symbol tables).
+    CachedSectionStrtab(&'b mut StrtabIndexCache<'a>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ResolvedTableStrtab<'b, 'a> {
+    StrictMappedDynstr(&'b IndexedStrtab<'a>),
+    SectionStrtab(&'b IndexedStrtab<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1651,33 +1757,21 @@ fn validate_exported_func_symbol(
     Ok(())
 }
 
-fn find_symbol_in_table(
-    elf: &Elf64Parsed<'_>,
-    symtab: &Elf64ShdrFull<'_>,
+fn find_symbol_in_table<'a>(
+    elf: &Elf64Parsed<'a>,
+    symtab: &Elf64ShdrFull<'a>,
     fn_name: &str,
     table_label: &str,
-    strtab_mode: SymbolTableStrtab<'_>,
+    strtab_mode: SymbolTableStrtab<'_, 'a>,
 ) -> Result<Option<ResolvedSymbol>, PccElfError> {
-    let section_strtab = match strtab_mode {
-        SymbolTableStrtab::StrictMappedDynstr(_) => None,
-        SymbolTableStrtab::SectionStrtab => {
-            let strtab_idx = symtab.sh_link as usize;
-            let strtab = elf.sections.get(strtab_idx).ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_STRTAB_MISSING",
-                    format!("{table_label} sh_link ({strtab_idx}) out of bounds"),
-                )
-            })?;
-            if strtab.sh_type != SHT_STRTAB {
-                return Err(PccElfError::new(
-                    "E_PCC_STRTAB_MISSING",
-                    format!(
-                        "{table_label} linked string table `{}` has sh_type {} (expected SHT_STRTAB={SHT_STRTAB})",
-                        strtab.name, strtab.sh_type
-                    ),
-                ));
-            }
-            Some(IndexedStrtab::new(strtab.data))
+    let resolved_strtab = match strtab_mode {
+        SymbolTableStrtab::StrictMappedDynstr(validated_dynstr) => {
+            ResolvedTableStrtab::StrictMappedDynstr(validated_dynstr)
+        }
+        SymbolTableStrtab::CachedSectionStrtab(strtab_cache) => {
+            let indexed =
+                strtab_cache.get_or_build_required(elf, symtab.sh_link as usize, table_label)?;
+            ResolvedTableStrtab::SectionStrtab(indexed)
         }
     };
 
@@ -1716,13 +1810,13 @@ fn find_symbol_in_table(
         let st_bind = st_info >> 4;
         let st_type = st_info & 0x0f;
         let st_vis = st_other & 0x03;
-        let sym_name = match strtab_mode {
-            SymbolTableStrtab::StrictMappedDynstr(validated_dynstr) => {
+        let sym_name = match resolved_strtab {
+            ResolvedTableStrtab::StrictMappedDynstr(validated_dynstr) => {
                 Some(validated_dynstr.get_cstr(st_name, sym_idx, table_label)?)
             }
-            SymbolTableStrtab::SectionStrtab => section_strtab
-                .as_ref()
-                .and_then(|s| s.get_cstr_opt(st_name)),
+            ResolvedTableStrtab::SectionStrtab(section_strtab) => {
+                section_strtab.get_cstr_opt(st_name)
+            }
         };
 
         // Whole-table STT_GNU_IFUNC rejection: reject ANY IFUNC symbol in the table regardless
@@ -1808,27 +1902,82 @@ fn find_symbol_in_table(
     Ok(matched)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MappedMetadataLookup<'a> {
+    /// Range `[vaddr, vaddr + size)` is wholly contained in a runtime-readable (`PF_R`)
+    /// `PT_LOAD` segment's file-backed extent.
+    Readable(&'a [u8]),
+    /// Range `[vaddr, vaddr + size)` is contained in a `PT_LOAD` segment whose `p_flags`
+    /// lacks `PF_R` (non-readable at runtime).
+    NotReadable { p_vaddr: u64, p_flags: u32 },
+    /// Range is not contained in any `PT_LOAD` segment's file-backed extent (or overflows /
+    /// exceeds file bounds).
+    NotMapped,
+}
+
 fn vaddr_range_to_file_slice<'a>(
     elf_bytes: &'a [u8],
     phdrs: &[Elf64Phdr],
     vaddr: u64,
     size: u64,
-) -> Option<&'a [u8]> {
-    let end_vaddr = vaddr.checked_add(size)?;
+) -> MappedMetadataLookup<'a> {
+    let Some(end_vaddr) = vaddr.checked_add(size) else {
+        return MappedMetadataLookup::NotMapped;
+    };
     for ph in phdrs {
         if ph.p_type != PT_LOAD {
             continue;
         }
-        let seg_end = ph.p_vaddr.checked_add(ph.p_filesz)?;
+        let Some(seg_end) = ph.p_vaddr.checked_add(ph.p_filesz) else {
+            return MappedMetadataLookup::NotMapped;
+        };
         if vaddr >= ph.p_vaddr && end_vaddr <= seg_end {
             let rel = vaddr - ph.p_vaddr;
-            let file_off = usize::try_from(ph.p_offset.checked_add(rel)?).ok()?;
-            let size_u = usize::try_from(size).ok()?;
-            let file_end = file_off.checked_add(size_u)?;
-            return elf_bytes.get(file_off..file_end);
+            let Some(file_off_u64) = ph.p_offset.checked_add(rel) else {
+                return MappedMetadataLookup::NotMapped;
+            };
+            let Ok(file_off) = usize::try_from(file_off_u64) else {
+                return MappedMetadataLookup::NotMapped;
+            };
+            let Ok(size_u) = usize::try_from(size) else {
+                return MappedMetadataLookup::NotMapped;
+            };
+            let Some(file_end) = file_off.checked_add(size_u) else {
+                return MappedMetadataLookup::NotMapped;
+            };
+            let Some(slice) = elf_bytes.get(file_off..file_end) else {
+                return MappedMetadataLookup::NotMapped;
+            };
+            if (ph.p_flags & PF_R) == 0 {
+                return MappedMetadataLookup::NotReadable {
+                    p_vaddr: ph.p_vaddr,
+                    p_flags: ph.p_flags,
+                };
+            }
+            return MappedMetadataLookup::Readable(slice);
         }
     }
-    None
+    MappedMetadataLookup::NotMapped
+}
+
+fn vaddr_range_to_readable_file_slice<'a>(
+    elf_bytes: &'a [u8],
+    phdrs: &[Elf64Phdr],
+    vaddr: u64,
+    size: u64,
+    metadata_label: &str,
+    unmapped_err: impl FnOnce() -> PccElfError,
+) -> Result<&'a [u8], PccElfError> {
+    match vaddr_range_to_file_slice(elf_bytes, phdrs, vaddr, size) {
+        MappedMetadataLookup::Readable(slice) => Ok(slice),
+        MappedMetadataLookup::NotReadable { p_vaddr, p_flags } => Err(PccElfError::new(
+            "E_PCC_ELF_METADATA_NOT_READABLE",
+            format!(
+                "{metadata_label} range [0x{vaddr:x}, +0x{size:x}) resides in non-readable PT_LOAD segment at 0x{p_vaddr:x} (p_flags=0x{p_flags:x}, missing PF_R)"
+            ),
+        )),
+        MappedMetadataLookup::NotMapped => Err(unmapped_err()),
+    }
 }
 
 /// Standard System V ELF symbol hash (`_dl_elf_hash`).
@@ -2181,12 +2330,19 @@ fn validate_dt_hash_extent<'a>(
     dt_symtab_vaddr: u64,
     dynsym_count: u64,
 ) -> Result<ValidatedSysvHash<'a>, PccElfError> {
-    let hdr = vaddr_range_to_file_slice(elf_bytes, phdrs, dt_hash_vaddr, 8).ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_ELF_BAD_DYNSYM_HASH",
-            format!("DT_HASH header at 0x{dt_hash_vaddr:x} (8 bytes) is not mapped by PT_LOAD"),
-        )
-    })?;
+    let hdr = vaddr_range_to_readable_file_slice(
+        elf_bytes,
+        phdrs,
+        dt_hash_vaddr,
+        8,
+        "DT_HASH",
+        || {
+            PccElfError::new(
+                "E_PCC_ELF_BAD_DYNSYM_HASH",
+                format!("DT_HASH header at 0x{dt_hash_vaddr:x} (8 bytes) is not mapped by PT_LOAD"),
+            )
+        },
+    )?;
     let nbucket = read_u32_le(hdr, 0).ok_or_else(|| {
         PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_HASH.nbucket")
     })?;
@@ -2219,17 +2375,21 @@ fn validate_dt_hash_extent<'a>(
             format!("DT_HASH total byte length overflows u64 (entries_bytes={entries_bytes})"),
         )
     })?;
-    let table =
-        vaddr_range_to_file_slice(elf_bytes, phdrs, dt_hash_vaddr, table_bytes).ok_or_else(
-            || {
-                PccElfError::new(
-                    "E_PCC_ELF_BAD_DYNSYM_HASH",
-                    format!(
-                        "DT_HASH table at 0x{dt_hash_vaddr:x} ({table_bytes} bytes, nbucket={nbucket}, nchain={nchain}) exceeds mapped PT_LOAD file extent"
-                    ),
-                )
-            },
-        )?;
+    let table = vaddr_range_to_readable_file_slice(
+        elf_bytes,
+        phdrs,
+        dt_hash_vaddr,
+        table_bytes,
+        "DT_HASH",
+        || {
+            PccElfError::new(
+                "E_PCC_ELF_BAD_DYNSYM_HASH",
+                format!(
+                    "DT_HASH table at 0x{dt_hash_vaddr:x} ({table_bytes} bytes, nbucket={nbucket}, nchain={nchain}) exceeds mapped PT_LOAD file extent"
+                ),
+            )
+        },
+    )?;
 
     let nbucket_usize = usize::try_from(nbucket).map_err(|_| {
         PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH nbucket overflows usize")
@@ -2349,14 +2509,21 @@ fn validate_dt_hash_extent<'a>(
                 format!("DT_HASH nchain ({nchain_u64}) * {ELF64_SYM_SIZE} overflows u64"),
             )
         })?;
-    if vaddr_range_to_file_slice(elf_bytes, phdrs, dt_symtab_vaddr, nchain_sym_bytes).is_none() {
-        return Err(PccElfError::new(
-            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
-            format!(
-                "DT_SYMTAB at 0x{dt_symtab_vaddr:x} ({nchain_sym_bytes} bytes for DT_HASH nchain={nchain_u64}) is not mapped by PT_LOAD"
-            ),
-        ));
-    }
+    let _ = vaddr_range_to_readable_file_slice(
+        elf_bytes,
+        phdrs,
+        dt_symtab_vaddr,
+        nchain_sym_bytes,
+        "DT_SYMTAB",
+        || {
+            PccElfError::new(
+                "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                format!(
+                    "DT_SYMTAB at 0x{dt_symtab_vaddr:x} ({nchain_sym_bytes} bytes for DT_HASH nchain={nchain_u64}) is not mapped by PT_LOAD"
+                ),
+            )
+        },
+    )?;
     Ok(ValidatedSysvHash {
         vaddr: dt_hash_vaddr,
         byte_len: table_bytes,
@@ -2374,15 +2541,21 @@ fn validate_dt_gnu_hash_extent<'a>(
     dt_symtab_vaddr: u64,
     dynsym_count: u64,
 ) -> Result<ValidatedGnuHash<'a>, PccElfError> {
-    let hdr =
-        vaddr_range_to_file_slice(elf_bytes, phdrs, dt_gnu_hash_vaddr, 16).ok_or_else(|| {
+    let hdr = vaddr_range_to_readable_file_slice(
+        elf_bytes,
+        phdrs,
+        dt_gnu_hash_vaddr,
+        16,
+        "DT_GNU_HASH",
+        || {
             PccElfError::new(
                 "E_PCC_ELF_BAD_DYNSYM_HASH",
                 format!(
                     "DT_GNU_HASH header at 0x{dt_gnu_hash_vaddr:x} (16 bytes) is not mapped by PT_LOAD"
                 ),
             )
-        })?;
+        },
+    )?;
     let nbuckets = read_u32_le(hdr, 0).ok_or_else(|| {
         PccElfError::new("E_PCC_ELF_BAD_DYNSYM_HASH", "truncated DT_GNU_HASH.nbuckets")
     })?;
@@ -2450,17 +2623,21 @@ fn validate_dt_gnu_hash_extent<'a>(
         )
     })?;
 
-    let prefix_slice =
-        vaddr_range_to_file_slice(elf_bytes, phdrs, dt_gnu_hash_vaddr, chains_rel).ok_or_else(
-            || {
-                PccElfError::new(
-                    "E_PCC_ELF_BAD_DYNSYM_HASH",
-                    format!(
-                        "DT_GNU_HASH header+bloom+buckets at 0x{dt_gnu_hash_vaddr:x} ({chains_rel} bytes) exceeds mapped PT_LOAD file extent"
-                    ),
-                )
-            },
-        )?;
+    let prefix_slice = vaddr_range_to_readable_file_slice(
+        elf_bytes,
+        phdrs,
+        dt_gnu_hash_vaddr,
+        chains_rel,
+        "DT_GNU_HASH",
+        || {
+            PccElfError::new(
+                "E_PCC_ELF_BAD_DYNSYM_HASH",
+                format!(
+                    "DT_GNU_HASH header+bloom+buckets at 0x{dt_gnu_hash_vaddr:x} ({chains_rel} bytes) exceeds mapped PT_LOAD file extent"
+                ),
+            )
+        },
+    )?;
 
     let symoffset_u64 = u64::from(symoffset);
     if symoffset_u64 > dynsym_count {
@@ -2485,16 +2662,21 @@ fn validate_dt_gnu_hash_extent<'a>(
             "DT_GNU_HASH total byte length overflows u64",
         )
     })?;
-    let full_table =
-        vaddr_range_to_file_slice(elf_bytes, phdrs, dt_gnu_hash_vaddr, full_table_bytes)
-            .ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
-                    format!(
-                        "DT_GNU_HASH chains array for .dynsym count {dynsym_count} (symoffset={symoffset_u64}, total {full_table_bytes} bytes) exceeds mapped PT_LOAD file extent"
-                    ),
-                )
-            })?;
+    let full_table = vaddr_range_to_readable_file_slice(
+        elf_bytes,
+        phdrs,
+        dt_gnu_hash_vaddr,
+        full_table_bytes,
+        "DT_GNU_HASH",
+        || {
+            PccElfError::new(
+                "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                format!(
+                    "DT_GNU_HASH chains array for .dynsym count {dynsym_count} (symoffset={symoffset_u64}, total {full_table_bytes} bytes) exceeds mapped PT_LOAD file extent"
+                ),
+            )
+        },
+    )?;
 
     let sym_bytes = dynsym_count
         .checked_mul(ELF64_SYM_SIZE as u64)
@@ -2504,14 +2686,21 @@ fn validate_dt_gnu_hash_extent<'a>(
                 format!("dynsym_count ({dynsym_count}) * {ELF64_SYM_SIZE} overflows u64"),
             )
         })?;
-    if vaddr_range_to_file_slice(elf_bytes, phdrs, dt_symtab_vaddr, sym_bytes).is_none() {
-        return Err(PccElfError::new(
-            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
-            format!(
-                "DT_SYMTAB at 0x{dt_symtab_vaddr:x} ({sym_bytes} bytes for .dynsym count={dynsym_count}) is not mapped by PT_LOAD"
-            ),
-        ));
-    }
+    let _ = vaddr_range_to_readable_file_slice(
+        elf_bytes,
+        phdrs,
+        dt_symtab_vaddr,
+        sym_bytes,
+        "DT_SYMTAB",
+        || {
+            PccElfError::new(
+                "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
+                format!(
+                    "DT_SYMTAB at 0x{dt_symtab_vaddr:x} ({sym_bytes} bytes for .dynsym count={dynsym_count}) is not mapped by PT_LOAD"
+                ),
+            )
+        },
+    )?;
 
     let buckets_rel_usize = usize::try_from(buckets_rel).map_err(|_| {
         PccElfError::new(
@@ -2759,16 +2948,13 @@ fn classify_x86_64_reloc_type(
     })
 }
 
-fn scan_symbol_table_for_ifunc(
-    elf: &Elf64Parsed<'_>,
-    symtab: &Elf64ShdrFull<'_>,
+fn scan_symbol_table_for_ifunc<'a>(
+    elf: &Elf64Parsed<'a>,
+    symtab: &Elf64ShdrFull<'a>,
     table_label: &str,
+    strtab_cache: &mut StrtabIndexCache<'a>,
 ) -> Result<(), PccElfError> {
     let entsize = validate_symtab_stride(symtab, table_label)?;
-    let strtab = elf
-        .sections
-        .get(symtab.sh_link as usize)
-        .filter(|s| s.sh_type == SHT_STRTAB);
     let sym_count = symtab.data.len() / entsize;
     for sym_idx in 0..sym_count {
         let base = sym_idx * entsize;
@@ -2780,8 +2966,9 @@ fn scan_symbol_table_for_ifunc(
         })?;
         let st_type = st_info & 0x0f;
         if st_type == STT_GNU_IFUNC {
-            let sym_name = strtab
-                .and_then(|s| IndexedStrtab::new(s.data).get_cstr_opt(st_name))
+            let sym_name = strtab_cache
+                .get_or_build_optional(elf, symtab.sh_link as usize)
+                .and_then(|s| s.get_cstr_opt(st_name))
                 .unwrap_or("<unnamed>");
             return Err(PccElfError::new(
                 "E_PCC_ELF_IFUNC_FORBIDDEN",
@@ -3643,18 +3830,23 @@ fn extract_loader_view_symbol_text(
     let dyn_slice = elf_bytes.get(off..dyn_end).ok_or_else(|| {
         PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_DYNAMIC out of file bounds")
     })?;
-    let mapped_dyn_slice =
-        vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, dyn_ph.p_vaddr, dyn_ph.p_filesz)
-            .ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_LOADER_VIEW_MISMATCH",
-                    format!(
-                        "PT_DYNAMIC range [0x{:x}, 0x{:x}) is not mapped by any PT_LOAD segment",
-                        dyn_ph.p_vaddr,
-                        dyn_ph.p_vaddr.saturating_add(dyn_ph.p_filesz)
-                    ),
-                )
-            })?;
+    let mapped_dyn_slice = vaddr_range_to_readable_file_slice(
+        elf_bytes,
+        &elf.phdrs,
+        dyn_ph.p_vaddr,
+        dyn_ph.p_filesz,
+        "PT_DYNAMIC",
+        || {
+            PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                format!(
+                    "PT_DYNAMIC range [0x{:x}, 0x{:x}) is not mapped by any PT_LOAD segment",
+                    dyn_ph.p_vaddr,
+                    dyn_ph.p_vaddr.saturating_add(dyn_ph.p_filesz)
+                ),
+            )
+        },
+    )?;
     if mapped_dyn_slice != dyn_slice {
         return Err(PccElfError::new(
             "E_PCC_LOADER_VIEW_MISMATCH",
@@ -3783,28 +3975,40 @@ fn extract_loader_view_symbol_text(
     let dynsym_count = (dynsym.data.len() / dynsym_entsize) as u64;
 
     // Cross-check PT_LOAD backing bytes for DT_SYMTAB & authoritative DT_STRTAB/DT_STRSZ.
-    let pt_dynsym = vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, dt_symtab, dynsym.sh_size)
-        .ok_or_else(|| {
+    let pt_dynsym = vaddr_range_to_readable_file_slice(
+        elf_bytes,
+        &elf.phdrs,
+        dt_symtab,
+        dynsym.sh_size,
+        "DT_SYMTAB",
+        || {
             PccElfError::new(
                 "E_PCC_LOADER_VIEW_MISMATCH",
                 "DT_SYMTAB range is not mapped by PT_LOAD",
             )
-        })?;
+        },
+    )?;
     if pt_dynsym != dynsym.data {
         return Err(PccElfError::new(
             "E_PCC_LOADER_VIEW_MISMATCH",
             "PT_LOAD bytes at DT_SYMTAB disagree with .dynsym section bytes",
         ));
     }
-    let mapped_dynstr = vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, dt_strtab, dt_strsz)
-        .ok_or_else(|| {
+    let mapped_dynstr = vaddr_range_to_readable_file_slice(
+        elf_bytes,
+        &elf.phdrs,
+        dt_strtab,
+        dt_strsz,
+        "DT_STRTAB",
+        || {
             PccElfError::new(
                 "E_PCC_ELF_DYNSTR_EXTENT_MISMATCH",
                 format!(
                     "DT_STRTAB/DT_STRSZ range [0x{dt_strtab:x}, +0x{dt_strsz:x}) is not mapped by PT_LOAD"
                 ),
             )
-        })?;
+        },
+    )?;
     if mapped_dynstr != dynstr.data {
         return Err(PccElfError::new(
             "E_PCC_LOADER_VIEW_MISMATCH",
@@ -3975,6 +4179,11 @@ fn extract_loader_view_symbol_text(
     // 6. If `.symtab` exists, cross-check exact agreement with `.dynsym`, AND scan EVERY
     //    `SHT_DYNSYM`/`SHT_SYMTAB` section in the binary to reject any `STT_GNU_IFUNC` symbol
     //    regardless of symbol name (`E_PCC_ELF_IFUNC_FORBIDDEN`).
+    //    Cache `IndexedStrtab` per distinct `SHT_STRTAB` section index (seeded with the already
+    //    verified `.dynstr` index) so total string-table preprocessing stays strictly
+    //    `O(sum of distinct string-table sizes + total symbol count)`.
+    let mut strtab_cache = StrtabIndexCache::default();
+    strtab_cache.insert_preindexed(dynstr.index, validated_dynstr);
     for sym_sec in &elf.sections {
         match sym_sec.sh_type {
             SHT_SYMTAB => {
@@ -3983,7 +4192,7 @@ fn extract_loader_view_symbol_text(
                     sym_sec,
                     fn_name,
                     sym_sec.name,
-                    SymbolTableStrtab::SectionStrtab,
+                    SymbolTableStrtab::CachedSectionStrtab(&mut strtab_cache),
                 )? {
                     validate_exported_func_symbol(
                         &static_sym,
@@ -4011,7 +4220,7 @@ fn extract_loader_view_symbol_text(
                 }
             }
             SHT_DYNSYM if sym_sec.index != dynsym.index => {
-                scan_symbol_table_for_ifunc(elf, sym_sec, sym_sec.name)?;
+                scan_symbol_table_for_ifunc(elf, sym_sec, sym_sec.name, &mut strtab_cache)?;
             }
             _ => {}
         }
@@ -4304,7 +4513,12 @@ fn extract_loader_view_symbol_text(
                     ));
                 }
             };
-            let slice = vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, addr, sz).ok_or_else(
+            let slice = vaddr_range_to_readable_file_slice(
+                elf_bytes,
+                &elf.phdrs,
+                addr,
+                sz,
+                "DT_RELA",
                 || {
                     PccElfError::new(
                         "E_PCC_LOADER_VIEW_MISMATCH",
@@ -4344,7 +4558,12 @@ fn extract_loader_view_symbol_text(
                     ));
                 }
             };
-            let slice = vaddr_range_to_file_slice(elf_bytes, &elf.phdrs, addr, sz).ok_or_else(
+            let slice = vaddr_range_to_readable_file_slice(
+                elf_bytes,
+                &elf.phdrs,
+                addr,
+                sz,
+                "DT_REL",
                 || {
                     PccElfError::new(
                         "E_PCC_LOADER_VIEW_MISMATCH",
@@ -4448,12 +4667,13 @@ fn extract_relocatable_symbol_text(
             )
         })?;
 
+    let mut strtab_cache = StrtabIndexCache::default();
     let sym = find_symbol_in_table(
         elf,
         symtab,
         fn_name,
         ".symtab",
-        SymbolTableStrtab::SectionStrtab,
+        SymbolTableStrtab::CachedSectionStrtab(&mut strtab_cache),
     )?
     .ok_or_else(|| {
         PccElfError::new(
@@ -4469,7 +4689,7 @@ fn extract_relocatable_symbol_text(
     )?;
     for sym_sec in &elf.sections {
         if matches!(sym_sec.sh_type, SHT_SYMTAB | SHT_DYNSYM) && sym_sec.index != symtab.index {
-            scan_symbol_table_for_ifunc(elf, sym_sec, sym_sec.name)?;
+            scan_symbol_table_for_ifunc(elf, sym_sec, sym_sec.name, &mut strtab_cache)?;
         }
     }
 
@@ -14277,14 +14497,45 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             code
         );
 
-        // 2. Negative controls -> E_PCC_ELF_DYNAMIC_PERMS_MISMATCH:
-        for (label, load_flags, dyn_flags) in [
-            ("writable PT_DYNAMIC in RO PT_LOAD", PF_R, PF_R | PF_W),
-            ("RO PT_DYNAMIC in RW PT_LOAD", PF_R | PF_W, PF_R),
-            ("executable PT_DYNAMIC (PF_R|PF_X) in RO PT_LOAD", PF_R, PF_R | PF_X),
-            ("executable PT_DYNAMIC (PF_R|PF_W|PF_X) in RW PT_LOAD", PF_R | PF_W, PF_R | PF_W | PF_X),
-            ("non-readable PT_DYNAMIC (PF_W) in RW PT_LOAD", PF_R | PF_W, PF_W),
-            ("writable PT_DYNAMIC in non-readable PT_LOAD (PF_W)", PF_W, PF_R | PF_W),
+        // 2. Negative controls -> E_PCC_ELF_DYNAMIC_PERMS_MISMATCH (and E_PCC_ELF_METADATA_NOT_READABLE
+        //    when the containing PT_LOAD itself lacks PF_R, caught earlier by R33 P2-5):
+        for (label, load_flags, dyn_flags, expected_code) in [
+            (
+                "writable PT_DYNAMIC in RO PT_LOAD",
+                PF_R,
+                PF_R | PF_W,
+                "E_PCC_ELF_DYNAMIC_PERMS_MISMATCH",
+            ),
+            (
+                "RO PT_DYNAMIC in RW PT_LOAD",
+                PF_R | PF_W,
+                PF_R,
+                "E_PCC_ELF_DYNAMIC_PERMS_MISMATCH",
+            ),
+            (
+                "executable PT_DYNAMIC (PF_R|PF_X) in RO PT_LOAD",
+                PF_R,
+                PF_R | PF_X,
+                "E_PCC_ELF_DYNAMIC_PERMS_MISMATCH",
+            ),
+            (
+                "executable PT_DYNAMIC (PF_R|PF_W|PF_X) in RW PT_LOAD",
+                PF_R | PF_W,
+                PF_R | PF_W | PF_X,
+                "E_PCC_ELF_DYNAMIC_PERMS_MISMATCH",
+            ),
+            (
+                "non-readable PT_DYNAMIC (PF_W) in RW PT_LOAD",
+                PF_R | PF_W,
+                PF_W,
+                "E_PCC_ELF_DYNAMIC_PERMS_MISMATCH",
+            ),
+            (
+                "writable PT_DYNAMIC in non-readable PT_LOAD (PF_W)",
+                PF_W,
+                PF_R | PF_W,
+                "E_PCC_ELF_METADATA_NOT_READABLE",
+            ),
         ] {
             let bad = build_synthetic_elf64_dyn(
                 "sum_ab",
@@ -14297,7 +14548,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             );
             assert_eq!(
                 extract_elf_symbol_text(&bad, "sum_ab").unwrap_err().code,
-                "E_PCC_ELF_DYNAMIC_PERMS_MISMATCH",
+                expected_code,
                 "extract_elf_symbol_text must reject {label}"
             );
             assert_eq!(
@@ -14308,7 +14559,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 )
                 .unwrap_err()
                 .code,
-                "E_PCC_ELF_DYNAMIC_PERMS_MISMATCH",
+                expected_code,
                 "loader-view-only must reject {label}"
             );
         }
@@ -14622,5 +14873,364 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             SymbolAddressMode::LoadedVirtualAddress,
         )
         .expect("valid global default STT_FUNC with non-zero vaddr must pass");
+    }
+
+    #[test]
+    fn r33_p2_1_caches_indexed_strtab_across_multiple_symtabs_sharing_strtab() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        let base = build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
+        let parsed_base = parse_elf64_full(&base).unwrap();
+        let orig_symtab = parsed_base
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_SYMTAB)
+            .expect("synthetic ELF has .symtab");
+        let shared_strtab_idx = orig_symtab.sh_link;
+        let orig_shnum = parsed_base.sections.len();
+        let orig_shoff = u64::from_le_bytes(base[40..48].try_into().unwrap()) as usize;
+        let orig_shentsize = u16::from_le_bytes(base[58..60].try_into().unwrap()) as usize;
+        assert_eq!(orig_shentsize, ELF64_SHDR_MIN_SIZE);
+
+        // Append 15 additional `SHT_SYMTAB` section headers pointing to the SAME `shared_strtab_idx`,
+        // plus one distinct `SHT_STRTAB` + `SHT_SYMTAB` pair to prove distinct string tables are
+        // cached independently.
+        let extra_shared_symtabs = 15usize;
+        let mut elf = base.clone();
+
+        // Build a second distinct string table + matching symtab with a benign non-target symbol.
+        let mut alt_strtab = Vec::new();
+        alt_strtab.push(0);
+        let alt_name_off = alt_strtab.len() as u32;
+        alt_strtab.extend_from_slice(b"other_helper\0");
+        let alt_strtab_off = align_up(elf.len(), 8).unwrap();
+        elf.resize(alt_strtab_off, 0);
+        elf.extend_from_slice(&alt_strtab);
+
+        let mut alt_symtab = vec![0u8; ELF64_SYM_SIZE];
+        alt_symtab.extend_from_slice(&alt_name_off.to_le_bytes());
+        alt_symtab.push((STB_GLOBAL << 4) | STT_FUNC);
+        alt_symtab.push(STV_DEFAULT);
+        alt_symtab.extend_from_slice(&3u16.to_le_bytes());
+        alt_symtab.extend_from_slice(&0x1000u64.to_le_bytes());
+        alt_symtab.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        let alt_symtab_off = align_up(elf.len(), 8).unwrap();
+        elf.resize(alt_symtab_off, 0);
+        elf.extend_from_slice(&alt_symtab);
+
+        // Relocate the section header table to the end of `elf` with all original shdrs +
+        // 15 duplicate `SHT_SYMTAB`s sharing `shared_strtab_idx` + `alt_strtab` + `alt_symtab`.
+        let new_shoff = align_up(elf.len(), 8).unwrap();
+        elf.resize(new_shoff, 0);
+        let orig_shdr_bytes = base[orig_shoff..orig_shoff + orig_shnum * orig_shentsize].to_vec();
+        elf.extend_from_slice(&orig_shdr_bytes);
+
+        let symtab_shdr_start = orig_symtab.index * orig_shentsize;
+        let symtab_shdr_template =
+            orig_shdr_bytes[symtab_shdr_start..symtab_shdr_start + orig_shentsize].to_vec();
+        for _ in 0..extra_shared_symtabs {
+            elf.extend_from_slice(&symtab_shdr_template);
+        }
+
+        let alt_strtab_idx = (orig_shnum + extra_shared_symtabs) as u32;
+        write_shdr(
+            &mut elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_STRTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: alt_strtab_off as u64,
+                sh_size: alt_strtab.len() as u64,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 1,
+                sh_entsize: 0,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+        write_shdr(
+            &mut elf,
+            &ShdrOwned {
+                sh_name: 0,
+                sh_type: SHT_SYMTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: alt_symtab_off as u64,
+                sh_size: alt_symtab.len() as u64,
+                sh_link: alt_strtab_idx,
+                sh_info: 1,
+                sh_addralign: 8,
+                sh_entsize: ELF64_SYM_SIZE as u64,
+            },
+            ELF64_SHDR_MIN_SIZE,
+        );
+
+        let total_shnum = (orig_shnum + extra_shared_symtabs + 2) as u16;
+        elf[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
+        elf[60..62].copy_from_slice(&total_shnum.to_le_bytes());
+
+        // 1. Direct cache verification: scanning all 16 SHT_SYMTAB sections sharing
+        //    `shared_strtab_idx` builds `IndexedStrtab` ONCE; scanning the 17th SHT_SYMTAB
+        //    linked to `alt_strtab_idx` builds a second entry (total 2 builds for 17 symtabs).
+        let parsed = parse_elf64_full(&elf).expect("parse multi-symtab ELF");
+        let mut cache = StrtabIndexCache::default();
+        let mut shared_hits = 0usize;
+        let mut alt_scans = 0usize;
+        for sym_sec in parsed.sections.iter().filter(|s| s.sh_type == SHT_SYMTAB) {
+            let found = find_symbol_in_table(
+                &parsed,
+                sym_sec,
+                "sum_ab",
+                sym_sec.name,
+                SymbolTableStrtab::CachedSectionStrtab(&mut cache),
+            )
+            .expect("cached SHT_SYMTAB scan must succeed");
+            if sym_sec.sh_link == shared_strtab_idx {
+                let sym = found.expect("shared-strtab SHT_SYMTAB must resolve `sum_ab`");
+                assert_eq!(sym.st_value, 0x1000);
+                assert_eq!(sym.st_size, code.len() as u64);
+                shared_hits += 1;
+                assert_eq!(
+                    cache.build_count(),
+                    1,
+                    "shared SHT_STRTAB must be indexed at most ONCE across all sharing SHT_SYMTABs"
+                );
+            } else {
+                assert!(found.is_none());
+                alt_scans += 1;
+            }
+        }
+        assert_eq!(shared_hits, 1 + extra_shared_symtabs);
+        assert_eq!(alt_scans, 1);
+        assert_eq!(cache.build_count(), 2);
+        assert_eq!(cache.cached_strtab_count(), 2);
+
+        // 2. End-to-end dynamic extraction succeeds cleanly with all 17 SHT_SYMTAB sections.
+        assert_eq!(
+            extract_elf_symbol_text(&elf, "sum_ab")
+                .expect("extract_elf_symbol_text must succeed with cached multi-symtab ELF")
+                .bytes,
+            code
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(&elf, "sum_ab", MAX_PCC_TEXT_BYTES)
+                .expect("loader-view-only must succeed with cached multi-symtab ELF")
+                .bytes,
+            code
+        );
+
+        // 3. Negative control: corrupting a single symbol in the 17th symtab to STT_GNU_IFUNC
+        //    STILL fails closed with `E_PCC_ELF_IFUNC_FORBIDDEN` even with caching active.
+        let mut bad_ifunc = elf;
+        bad_ifunc[alt_symtab_off + ELF64_SYM_SIZE + 4] = (STB_GLOBAL << 4) | STT_GNU_IFUNC;
+        assert_eq!(
+            extract_elf_symbol_text(&bad_ifunc, "sum_ab")
+                .unwrap_err()
+                .code,
+            "E_PCC_ELF_IFUNC_FORBIDDEN"
+        );
+    }
+
+    #[test]
+    fn r33_p2_5_rejects_non_readable_pt_load_for_dynamic_metadata() {
+        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
+        let meta_vaddr: u64 = 0x4000;
+        let meta_size: u64 = 0x400;
+
+        // Helper: rewrite a single dynamic entry `(target_tag -> new_val)` inside `PT_DYNAMIC`.
+        let patch_dt_val = |elf: &mut [u8], dyn_off: usize, dyn_sz: usize, target_tag: i64, new_val: u64| {
+            let mut patched = false;
+            for off in (dyn_off..dyn_off + dyn_sz).step_by(ELF64_DYN_SIZE) {
+                let tag = i64::from_le_bytes(elf[off..off + 8].try_into().unwrap());
+                if tag == target_tag {
+                    elf[off + 8..off + 16].copy_from_slice(&new_val.to_le_bytes());
+                    patched = true;
+                }
+                if tag == DT_NULL {
+                    break;
+                }
+            }
+            assert!(patched, "failed to find DT tag {target_tag} in PT_DYNAMIC");
+        };
+
+        // Helper: rewrite `sh_addr` and `sh_offset` of a named section header.
+        let patch_section_addr_off = |elf: &mut [u8], sec_idx: usize, new_addr: u64, new_off: u64| {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let base = shoff + sec_idx * shentsize;
+            elf[base + 16..base + 24].copy_from_slice(&new_addr.to_le_bytes());
+            elf[base + 24..base + 32].copy_from_slice(&new_off.to_le_bytes());
+        };
+
+        // Helper: build a dynamic ELF with an extra `PT_LOAD` at `meta_vaddr = 0x4000` carrying
+        // `meta_load_flags`, then relocate ONLY the selected metadata table to `0x4000` so every
+        // other dynamic table remains in readable `PF_R` segments.
+        let build_relocated_meta_elf = |target: &str, meta_load_flags: u32| -> Vec<u8> {
+            let mut opts = SyntheticDynOpts {
+                extra_phdrs: vec![(
+                    PT_LOAD,
+                    meta_load_flags,
+                    meta_vaddr,
+                    meta_vaddr,
+                    meta_size,
+                    meta_size,
+                    0x1000,
+                )],
+                ..Default::default()
+            };
+            if target == ".rela.dyn" {
+                opts.rela_dyn_entries = vec![(SYNTHETIC_GOT_VADDR, u64::from(R_X86_64_RELATIVE))];
+                opts.publish_dt_rela = true;
+            } else if target == ".rel.dyn" {
+                opts.dt_rel_entries = vec![(SYNTHETIC_GOT_VADDR, u64::from(R_X86_64_RELATIVE))];
+            } else if target == ".gnu.hash" {
+                let mut gh = Vec::new();
+                gh.extend_from_slice(&1u32.to_le_bytes()); // nbuckets
+                gh.extend_from_slice(&1u32.to_le_bytes()); // symoffset
+                gh.extend_from_slice(&1u32.to_le_bytes()); // bloom_size
+                gh.extend_from_slice(&6u32.to_le_bytes()); // bloom_shift
+                gh.extend_from_slice(&u64::MAX.to_le_bytes()); // bloom[0]
+                gh.extend_from_slice(&1u32.to_le_bytes()); // bucket[0] -> sym 1
+                let chain0 = (gnu_hash(b"sum_ab") & !1u32) | 1u32;
+                gh.extend_from_slice(&chain0.to_le_bytes()); // chain[0] with stop bit
+                opts.omit_dt_hash = true;
+                opts.dt_gnu_hash_raw_override = Some(gh);
+            }
+
+            let mut elf = build_synthetic_elf64_dyn("sum_ab", &code, &opts);
+            let min_len = (meta_vaddr + meta_size) as usize;
+            if elf.len() < min_len {
+                elf.resize(min_len, 0);
+            }
+            let parsed = parse_elf64_full(&elf).unwrap();
+            let dyn_ph = parsed
+                .phdrs
+                .iter()
+                .find(|p| p.p_type == PT_DYNAMIC)
+                .unwrap();
+            let dyn_off = dyn_ph.p_offset as usize;
+            let dyn_sz = dyn_ph.p_filesz as usize;
+            let dyn_info = scan_dynamic_entries(&elf[dyn_off..dyn_off + dyn_sz]).unwrap();
+
+            match target {
+                ".dynsym" => {
+                    let sec = parsed.sections.iter().find(|s| s.sh_type == SHT_DYNSYM).unwrap();
+                    let data = sec.data.to_vec();
+                    let sec_idx = sec.index;
+                    elf[meta_vaddr as usize..meta_vaddr as usize + data.len()]
+                        .copy_from_slice(&data);
+                    patch_dt_val(&mut elf, dyn_off, dyn_sz, DT_SYMTAB, meta_vaddr);
+                    patch_section_addr_off(&mut elf, sec_idx, meta_vaddr, meta_vaddr);
+                }
+                ".dynstr" => {
+                    let dynsym = parsed.sections.iter().find(|s| s.sh_type == SHT_DYNSYM).unwrap();
+                    let sec = &parsed.sections[dynsym.sh_link as usize];
+                    let data = sec.data.to_vec();
+                    let sec_idx = sec.index;
+                    elf[meta_vaddr as usize..meta_vaddr as usize + data.len()]
+                        .copy_from_slice(&data);
+                    patch_dt_val(&mut elf, dyn_off, dyn_sz, DT_STRTAB, meta_vaddr);
+                    patch_section_addr_off(&mut elf, sec_idx, meta_vaddr, meta_vaddr);
+                }
+                ".hash" => {
+                    let hash_vaddr = dyn_info.dt_hash.unwrap() as usize;
+                    // Copy 64 bytes (well past the 20-byte synthetic SysV hash table).
+                    let hash_bytes = elf[hash_vaddr..hash_vaddr + 64].to_vec();
+                    elf[meta_vaddr as usize..meta_vaddr as usize + hash_bytes.len()]
+                        .copy_from_slice(&hash_bytes);
+                    patch_dt_val(&mut elf, dyn_off, dyn_sz, DT_HASH, meta_vaddr);
+                }
+                ".gnu.hash" => {
+                    let ghash_vaddr = dyn_info.dt_gnu_hash.unwrap() as usize;
+                    let ghash_bytes = elf[ghash_vaddr..ghash_vaddr + 64].to_vec();
+                    elf[meta_vaddr as usize..meta_vaddr as usize + ghash_bytes.len()]
+                        .copy_from_slice(&ghash_bytes);
+                    patch_dt_val(&mut elf, dyn_off, dyn_sz, DT_GNU_HASH, meta_vaddr);
+                }
+                ".rela.dyn" => {
+                    let rela_vaddr = dyn_info.dt_rela.unwrap() as usize;
+                    let rela_sz = dyn_info.dt_relasz.unwrap() as usize;
+                    let rela_bytes = elf[rela_vaddr..rela_vaddr + rela_sz].to_vec();
+                    let sec = parsed.sections.iter().find(|s| s.sh_type == SHT_RELA).unwrap();
+                    let sec_idx = sec.index;
+                    elf[meta_vaddr as usize..meta_vaddr as usize + rela_bytes.len()]
+                        .copy_from_slice(&rela_bytes);
+                    patch_dt_val(&mut elf, dyn_off, dyn_sz, DT_RELA, meta_vaddr);
+                    patch_section_addr_off(&mut elf, sec_idx, meta_vaddr, meta_vaddr);
+                }
+                ".rel.dyn" => {
+                    let rel_vaddr = dyn_info.dt_rel.unwrap() as usize;
+                    let rel_sz = dyn_info.dt_relsz.unwrap() as usize;
+                    let rel_bytes = elf[rel_vaddr..rel_vaddr + rel_sz].to_vec();
+                    elf[meta_vaddr as usize..meta_vaddr as usize + rel_bytes.len()]
+                        .copy_from_slice(&rel_bytes);
+                    patch_dt_val(&mut elf, dyn_off, dyn_sz, DT_REL, meta_vaddr);
+                }
+                other => panic!("unexpected metadata target {other}"),
+            }
+            elf
+        };
+
+        for target in [".dynsym", ".dynstr", ".hash", ".gnu.hash", ".rela.dyn", ".rel.dyn"] {
+            // 1. Positive control: identical relocated layout with `PF_R` set succeeds cleanly.
+            let readable_elf = build_relocated_meta_elf(target, PF_R);
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &readable_elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_or_else(|e| panic!("readable PF_R {target} must succeed, got: {e}"))
+                .bytes,
+                code
+            );
+
+            // 2. Negative controls: removing `PF_R` (`p_flags = 0` or `PF_W`) MUST fail closed
+            //    with `E_PCC_ELF_METADATA_NOT_READABLE` on both extraction entrypoints!
+            for bad_flags in [0u32, PF_W] {
+                let unreadable_elf = build_relocated_meta_elf(target, bad_flags);
+                let err_sym = extract_elf_symbol_text(&unreadable_elf, "sum_ab")
+                    .expect_err("non-readable PT_LOAD metadata must fail closed");
+                assert_eq!(
+                    err_sym.code, "E_PCC_ELF_METADATA_NOT_READABLE",
+                    "extract_elf_symbol_text for {target} in PT_LOAD(flags=0x{bad_flags:x}) must fail with E_PCC_ELF_METADATA_NOT_READABLE"
+                );
+                let err_lv = extract_elf_dynamic_symbol_text_loader_view_only(
+                    &unreadable_elf,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES,
+                )
+                .expect_err("loader-view-only non-readable PT_LOAD metadata must fail closed");
+                assert_eq!(
+                    err_lv.code, "E_PCC_ELF_METADATA_NOT_READABLE",
+                    "loader-view-only for {target} in PT_LOAD(flags=0x{bad_flags:x}) must fail with E_PCC_ELF_METADATA_NOT_READABLE"
+                );
+            }
+        }
+
+        // 3. PT_DYNAMIC itself in a `PF_R == 0` `PT_LOAD` (`p_flags = 0` or `PF_W`) also fails
+        //    closed with `E_PCC_ELF_METADATA_NOT_READABLE`.
+        for bad_flags in [0u32, PF_W] {
+            let bad_dyn = build_synthetic_elf64_dyn(
+                "sum_ab",
+                &code,
+                &SyntheticDynOpts {
+                    rw_load_flags_override: Some(bad_flags),
+                    pt_dynamic_flags_override: Some(bad_flags),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                extract_elf_dynamic_symbol_text_loader_view_only(
+                    &bad_dyn,
+                    "sum_ab",
+                    MAX_PCC_TEXT_BYTES
+                )
+                .unwrap_err()
+                .code,
+                "E_PCC_ELF_METADATA_NOT_READABLE",
+                "PT_DYNAMIC in PT_LOAD(flags=0x{bad_flags:x}) must fail with E_PCC_ELF_METADATA_NOT_READABLE"
+            );
+        }
     }
 }
