@@ -360,15 +360,15 @@ private theorem execMemInstr_nonAlloc_inv {st st' : MemState} {ins : X86MemInstr
       cases hrd : st.rspDirty with
       | true => rw [hrd] at hex; cases hex
       | false =>
-          rw [hrd] at hex
+          rw [hrd, halloc] at hex
           cases hst : st.stack with
           | nil => rw [hst] at hex; cases hex
-          | cons v rest =>
+          | cons _ rest =>
               rw [hst] at hex hrsp hpeak
               simp only [List.length_cons] at hrsp hpeak
               simp only [Option.some.injEq] at hex; subst hex
-              have hs := mem_setReg64_stack_ne { st with rsp := st.rsp + 8#64, stack := rest, rspDirty := false } dst v hno
-              refine ⟨hs.2.2.trans halloc, ?_, ?_⟩
+              have hs := mem_setReg64_stack_ne { st with rsp := st.rsp + 8#64, stackAlloc := 0, stack := rest, rspDirty := false } dst (readU64 st.stackMem st.rsp) hno
+              refine ⟨hs.2.2, ?_, ?_⟩
               · rw [hs.1, hs.2.1]; dsimp only; rw [hrsp]; exact bv64_sub_succ8_add8 rsp0 rest.length
               · rw [hs.2.1]; dsimp only; omega
   | testRR sz lhs rhs =>
@@ -960,16 +960,16 @@ private theorem k1Base_byte_tree_exact (b : BitVec 8) :
 private theorem k1Base_epilogue (f : Nat) (retAddr : BitVec 64) (st : MemState) (rbxOrig : BitVec 64)
     (hwr : st.writable = [(st.rsi, 8#64)])
     (hflt : st.fault = false) (hrd : st.rspDirty = false)
-    (hstk : st.stack = [rbxOrig]) (hsa : st.stackAlloc = 0) :
+    (hstk : st.stack = [0#64]) (hsm : readU64 st.stackMem st.rsp = rbxOrig) (hsa : st.stackAlloc = 0) :
     execMemLoop (f + 3) k1BaseDecoded 90 retAddr st =
       some { rax := st.rax, rbx := rbxOrig, rbp := st.rbp, r12 := st.r12, r13 := st.r13,
              r14 := st.r14, r15 := st.r15, rsp := st.rsp + 8#64 + 8#64, retPc := retAddr,
              flags := st.flags, mem := writeU64 st.mem st.rsi st.rax } := by
   rw [execMemLoop_step find_k1Base_90]; dsimp only
-  simp only [execMemInstr, hrd, hstk, setReg64]
+  simp only [execMemInstr, hrd, hsa, hstk, hsm, setReg64]
   rw [execMemLoop_step find_k1Base_91]; dsimp only
   simp only [execMemInstr, evalMemAddr, getReg64, writeMem64Checked, hwr, inAnyRangeSpanB_self8,
-    writeU64Cond_true, hsa, hflt, Bool.not_true, Bool.or_false]
+    writeU64Cond_true, hflt, Bool.not_true, Bool.or_false]
   rw [execMemLoop_step find_k1Base_94]; dsimp only
   simp only [cond]
 
@@ -996,7 +996,7 @@ private theorem k1Base_body_step_p1 (f : Nat) (retAddr : BitVec 64) (st : MemSta
       st1.rax = st.rax ∧ st1.rdi = st.rdi ∧ st1.rdx = st.rdx ∧
       st1.rsi = st.rsi ∧ st1.rbp = st.rbp ∧
       st1.r12 = st.r12 ∧ st1.r13 = st.r13 ∧ st1.r14 = st.r14 ∧ st1.r15 = st.r15 ∧
-      st1.rsp = st.rsp ∧ st1.mem = st.mem ∧ st1.readable = st.readable ∧
+      st1.rsp = st.rsp ∧ st1.mem = st.mem ∧ st1.stackMem = st.stackMem ∧ st1.readable = st.readable ∧
       st1.writable = st.writable ∧ st1.fault = false ∧
       st1.rspDirty = st.rspDirty ∧ st1.stack = st.stack ∧ st1.stackAlloc = st.stackAlloc := by
   have hauth : inAnyRangeSpanB (base + BitVec.ofNat 64 k) 1 st.readable = true := by
@@ -1031,7 +1031,7 @@ private theorem k1Base_body_step_p1 (f : Nat) (retAddr : BitVec 64) (st : MemSta
   refine ⟨_, rfl, hb8,
     extract8_set8_lo _ _, extract8_set8_lo _ _, extract8_set8_lo _ _,
     extract8_set8_lo _ _, extract8_set8_lo _ _,
-    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 private theorem k1Base_body_step_p2_gen (f : Nat) (retAddr : BitVec 64) (st1 : MemState)
     (base n : BitVec 64) (k : Nat) (hk : k < n.toNat)
@@ -1053,7 +1053,7 @@ private theorem k1Base_body_step_p2_gen (f : Nat) (retAddr : BitVec 64) (st1 : M
       st2.rdx = n - BitVec.ofNat 64 (k + 1) ∧
       st2.rsi = st1.rsi ∧ st2.rbp = st1.rbp ∧
       st2.r12 = st1.r12 ∧ st2.r13 = st1.r13 ∧ st2.r14 = st1.r14 ∧ st2.r15 = st1.r15 ∧
-      st2.rsp = st1.rsp ∧ st2.mem = st1.mem ∧ st2.readable = st1.readable ∧
+      st2.rsp = st1.rsp ∧ st2.mem = st1.mem ∧ st2.stackMem = st1.stackMem ∧ st2.readable = st1.readable ∧
       st2.writable = st1.writable ∧ st2.fault = st1.fault ∧
       st2.rspDirty = st1.rspDirty ∧ st2.stack = st1.stack ∧ st2.stackAlloc = st1.stackAlloc := by
   rw [execMemLoop_step find_k1Base_53]; dsimp only
@@ -1086,11 +1086,11 @@ private theorem k1Base_body_step_p2_gen (f : Nat) (retAddr : BitVec 64) (st1 : M
   · have hite : (if k + 1 = n.toNat then 90 else 16) = 90 := by simp [hlast]
     rw [decide_eq_true hlast, hite]; dsimp only [Bool.not_true, cond]
     exact ⟨_, rfl, rfl, bv64_add_ofNat_succ base k, bv64_sub_ofNat_succ n k,
-      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   · have hite : (if k + 1 = n.toNat then 90 else 16) = 16 := by simp [hlast]
     rw [decide_eq_false hlast, hite]; dsimp only [Bool.not_false, cond]
     exact ⟨_, rfl, rfl, bv64_add_ofNat_succ base k, bv64_sub_ofNat_succ n k,
-      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 private theorem k1Base_body_step_p2 (f : Nat) (retAddr : BitVec 64) (st1 : MemState)
     (base n : BitVec 64) (k : Nat) (hk : k < n.toNat) (b : BitVec 8)
@@ -1110,7 +1110,7 @@ private theorem k1Base_body_step_p2 (f : Nat) (retAddr : BitVec 64) (st1 : MemSt
       st2.rdx = n - BitVec.ofNat 64 (k + 1) ∧
       st2.rsi = st1.rsi ∧ st2.rbp = st1.rbp ∧
       st2.r12 = st1.r12 ∧ st2.r13 = st1.r13 ∧ st2.r14 = st1.r14 ∧ st2.r15 = st1.r15 ∧
-      st2.rsp = st1.rsp ∧ st2.mem = st1.mem ∧ st2.readable = st1.readable ∧
+      st2.rsp = st1.rsp ∧ st2.mem = st1.mem ∧ st2.stackMem = st1.stackMem ∧ st2.readable = st1.readable ∧
       st2.writable = st1.writable ∧ st2.fault = st1.fault ∧
       st2.rspDirty = st1.rspDirty ∧ st2.stack = st1.stack ∧ st2.stackAlloc = st1.stackAlloc := by
   rcases k1Base_body_step_p2_gen f retAddr st1 base n k hk b _ _ _ _ _
@@ -1126,7 +1126,8 @@ private theorem k1Base_loop_run (rem : Nat) :
       st.writable = [(st.rsi, 8#64)] →
       st.rdi = base + BitVec.ofNat 64 k →
       st.rdx = n - BitVec.ofNat 64 k →
-      st.fault = false → st.rspDirty = false → st.stack = [rbxOrig] → st.stackAlloc = 0 →
+      st.fault = false → st.rspDirty = false →
+      st.stack = [0#64] → readU64 st.stackMem st.rsp = rbxOrig → st.stackAlloc = 0 →
       ∃ post,
         execMemLoop (rem * 24 + 3) k1BaseDecoded 16 retAddr st = some post ∧
         post.rax = countRespRange st.mem base 0 n.toNat ∧
@@ -1138,21 +1139,23 @@ private theorem k1Base_loop_run (rem : Nat) :
   induction rem with
   | zero => intro _ _ _ _ _ _ _ h1; omega
   | succ r ih =>
-    intro k retAddr st base n rbxOrig hsum _ hrax hread hwr hrdi hrdx hflt hrd hstk hsa
+    intro k retAddr st base n rbxOrig hsum _ hrax hread hwr hrdi hrdx hflt hrd hstk hsm hsa
     have hk : k < n.toNat := by omega
     have hfuel_eq : (r + 1) * 24 + 3 = ((r * 24 + 3) + 13) + 11 := by omega
     rw [hfuel_eq]
     rcases k1Base_body_step_p1 ((r * 24 + 3) + 13) retAddr st base n k hk hread hrdi hflt hsa with
       ⟨st1, hp1, hrcx1, hr81, hr91, hr101, hr111, hrbx1, hrax1, hrdi1, hrdx1, hrsi1, hrbp1,
-        hr121, hr131, hr141, hr151, hrsp1, hmem1, hread1, hwr1, hflt1, hrd1, hstk1, hsa1⟩
+        hr121, hr131, hr141, hr151, hrsp1, hmem1, hsm1, hread1, hwr1, hflt1, hrd1, hstk1, hsa1⟩
     rw [hp1]
     rcases k1Base_body_step_p2 (r * 24 + 3) retAddr st1 base n k hk
         (readU8Bv st.mem (base + BitVec.ofNat 64 k))
         hrcx1 hr81 hr91 hr101 hr111 hrbx1 (hrdi1.trans hrdi) (hrdx1.trans hrdx) with
       ⟨st2, hp2, hrax2, hrdi2, hrdx2, hrsi2, hrbp2, hr122, hr132, hr142, hr152,
-        hrsp2, hmem2, hread2, hwr2, hflt2, hrd2, hstk2, hsa2⟩
+        hrsp2, hmem2, hsm2, hread2, hwr2, hflt2, hrd2, hstk2, hsa2⟩
     have hcnt2 : st2.rax = countRespRange st.mem base 0 (k + 1) := by
       rw [hrax2, hrax1, hrax]; simp [countRespRange, countPredRange]
+    have hsm' : readU64 st2.stackMem st2.rsp = rbxOrig := by
+      rw [hsm2, hsm1, hrsp2, hrsp1]; exact hsm
     cases r with
     | zero =>
       have hlast : k + 1 = n.toNat := by omega
@@ -1160,7 +1163,7 @@ private theorem k1Base_loop_run (rem : Nat) :
       rw [hp2]
       have hwr'' : st2.writable = [(st2.rsi, 8#64)] := by rw [hwr2, hwr1, hrsi2, hrsi1]; exact hwr
       have hepi := k1Base_epilogue 0 retAddr st2 rbxOrig hwr'' (hflt2.trans hflt1)
-        (hrd2.trans (hrd1.trans hrd)) (hstk2.trans (hstk1.trans hstk)) (hsa2.trans (hsa1.trans hsa))
+        (hrd2.trans (hrd1.trans hrd)) (hstk2.trans (hstk1.trans hstk)) hsm' (hsa2.trans (hsa1.trans hsa))
       rw [Nat.zero_add] at hepi
       refine ⟨_, hepi, ?_, ?_, rfl, hrbp2.trans hrbp1, hr122.trans hr121, hr132.trans hr131,
         hr142.trans hr141, hr152.trans hr151, by rw [hrsp2, hrsp1], rfl⟩
@@ -1174,7 +1177,7 @@ private theorem k1Base_loop_run (rem : Nat) :
       rcases ih (k + 1) retAddr st2 base n rbxOrig (by omega) (by omega)
           (by rw [hmem2, hmem1]; exact hcnt2) (hread2.trans (hread1.trans hread)) hwr'' hrdi2 hrdx2
           (hflt2.trans hflt1) (hrd2.trans (hrd1.trans hrd))
-          (hstk2.trans (hstk1.trans hstk)) (hsa2.trans (hsa1.trans hsa)) with
+          (hstk2.trans (hstk1.trans hstk)) hsm' (hsa2.trans (hsa1.trans hsa)) with
         ⟨post, hloop, hp_rax, hp_mem, hp_rbx, hp_rbp, hp_r12, hp_r13, hp_r14, hp_r15, hp_rsp, hp_ret⟩
       exact ⟨post, hloop, by rw [hp_rax, hmem2, hmem1],
         by rw [hp_mem, hmem2, hmem1, hrsi2, hrsi1],
@@ -1287,7 +1290,9 @@ theorem k1_base_resource_sound (contractHash : String := byteClassScannerContrac
     · intro addr; simp [byteClassScannerContract, h0, countRespRange, countPredRange]
   · have hpos : 0 < init.rdx.toNat := Nat.pos_of_ne_zero h0
     let st16 : MemState :=
-      { st0 with rax := 0#64, rsp := init.rsp0 - 8#64, stack := [init.rbx0],
+      { st0 with rax := 0#64, rsp := init.rsp0 - 8#64,
+                 stackMem := writeU64 st0.stackMem (init.rsp0 - 8#64) init.rbx0,
+                 stack := [0#64],
                  flags := { zf := some true, sf := some false, of := some false, cf := some false } }
     have hstep0 : ∀ f, execMemLoop (f + 5) k1BaseDecoded 0 init.retAddr st0 =
         execMemLoop f k1BaseDecoded 16 init.retAddr st16 := by
@@ -1321,7 +1326,8 @@ theorem k1_base_resource_sound (contractHash : String := byteClassScannerContrac
       rfl
     rcases k1Base_loop_run init.rdx.toNat 0 init.retAddr st16
         init.rdi init.rdx init.rbx0 (Nat.zero_add _) hpos (by simp [st16, countRespRange, countPredRange])
-        rfl rfl (by simp [st16, st0]) (by simp [st16, st0]) rfl rfl rfl rfl with
+        rfl rfl (by simp [st16, st0]) (by simp [st16, st0]) rfl rfl rfl
+        (by dsimp only [st16]; exact X86_64MemSem.readU64_writeU64_same _ _ _) rfl with
       ⟨post, hloop, hrax, hmem, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
     have hpeak : execK1MemPeakStack k1BaseBytes _writable ((init.rdx.toNat * 24 + 3) + 5) init = some 8 := by
       rw [hpeak_top, hpeakStep0]

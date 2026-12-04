@@ -360,7 +360,7 @@ preventing proofs that rely on uninitialized local stack slots being zero-filled
 /-! ## Frame-Checked Memory Access Primitives -/
 
 @[simp] def localStackRange (st : MemState) : MemRange :=
-  (st.rsp0 - BitVec.ofNat 64 st.stackAlloc, BitVec.ofNat 64 st.stackAlloc)
+  (st.rsp, BitVec.ofNat 64 st.stackAlloc)
 
 @[simp] def canReadCaller (st : MemState) (addr : BitVec 64) (w : Nat) : Bool :=
   inAnyRangeSpanB addr w st.readable || inAnyRangeSpanB addr w st.writable
@@ -681,11 +681,11 @@ preventing proofs that rely on uninitialized local stack slots being zero-filled
           match op with
           | .shl =>
               let r := v <<< c
-              let cfOpt := if Nat.ble m 16 then some ((v >>> (16#16 - c)).getLsbD 0) else none
+              let cfOpt := if Nat.blt m 16 then some ((v >>> (16#16 - c)).getLsbD 0) else none
               (r, { zf := some (r == 0#16), sf := some r.msb, of := none, cf := cfOpt })
           | .shr =>
               let r := v >>> c
-              let cfOpt := if Nat.ble m 16 then some ((v >>> (c - 1#16)).getLsbD 0) else none
+              let cfOpt := if Nat.blt m 16 then some ((v >>> (c - 1#16)).getLsbD 0) else none
               (r, { zf := some (r == 0#16), sf := some r.msb, of := none, cf := cfOpt })
           | .sar =>
               let r := BitVec.sshiftRight' v c
@@ -703,14 +703,14 @@ preventing proofs that rely on uninitialized local stack slots being zero-filled
       match op with
       | .shl =>
           let r := v <<< c; let cfBit := (v >>> (16#16 - c)).getLsbD 0
-          let cfDef := cond (BitVec.ule c 16#16) (some cfBit) none
+          let cfDef := cond (BitVec.ult c 16#16) (some cfBit) none
           (r, { zf := optCond isZero st.flags.zf (some (r == 0#16)),
                 sf := optCond isZero st.flags.sf (some r.msb),
                 of := optCond isZero st.flags.of (cond isOne (some (r.msb != cfBit)) none),
                 cf := optCond isZero st.flags.cf cfDef })
       | .shr =>
           let r := v >>> c; let cfBit := (v >>> (c - 1#16)).getLsbD 0
-          let cfDef := cond (BitVec.ule c 16#16) (some cfBit) none
+          let cfDef := cond (BitVec.ult c 16#16) (some cfBit) none
           (r, { zf := optCond isZero st.flags.zf (some (r == 0#16)),
                 sf := optCond isZero st.flags.sf (some r.msb),
                 of := optCond isZero st.flags.of (cond isOne (some v.msb) none),
@@ -1129,16 +1129,21 @@ def regEqb : Reg → Reg → Bool
       | some b => some (writeMem8Checked st (evalMemAddr st ea) (cond b 1#8 0#8))
       | none => none
   | .push src =>
-      match st.rspDirty, Nat.ble 64 st.stack.length with
-      | false, false =>
-          some { st with rsp := st.rsp - 8#64, stack := getReg64 st src :: st.stack }
-      | _, _ => none
+      match st.rspDirty, st.stackAlloc, Nat.ble 64 st.stack.length with
+      | false, 0, false =>
+          let newRsp := st.rsp - 8#64
+          some { st with
+            rsp := newRsp
+            stackMem := writeU64 st.stackMem newRsp (getReg64 st src)
+            stack := 0#64 :: st.stack }
+      | _, _, _ => none
   | .pop dst =>
-      match st.rspDirty, st.stack with
-      | false, v :: rest =>
+      match st.rspDirty, st.stackAlloc, st.stack with
+      | false, 0, _ :: rest =>
+          let v := readU64 st.stackMem st.rsp
           let st1 := { st with rsp := st.rsp + 8#64, stack := rest }
           some (setReg64 st1 dst v)
-      | _, _ => none
+      | _, _, _ => none
   | .nop     => some st
   | .jcc _ _ => some st
   | .jmp _   => some st
@@ -1293,14 +1298,17 @@ def decodeModRM (rexX rexB : Bool) (bs : List UInt8) :
             | none => none
   | [] => none
 
-/-- Skip a ModRM (+ optional SIB + disp8/disp32) for multi-byte `0F 1F` NOP encodings in O(1). -/
+/-- Skip a ModRM (+ optional SIB + disp8/disp32) for multi-byte `0F 1F /0` NOP encodings in O(1).
+Intel SDM Vol. 2B (`NOP`): ONLY `reg == 0` (`/0`) is architectural NOP; `/1`..`/7` fail closed (`none`). -/
 def skipModRM (bs : List UInt8) : Option (Nat × List UInt8) :=
   match bs with
   | m :: rest =>
       let mn := m.toNat
       let mod := mn / 64
+      let reg3 := (mn / 8) % 8
       let rm3 := mn % 8
-      if mod == 3 then some (1, rest)
+      if reg3 != 0 then none
+      else if mod == 3 then some (1, rest)
       else if rm3 == 4 then
         match rest with
         | sib :: rest1 =>
@@ -2360,20 +2368,16 @@ theorem execMemInstr_frame_preserved (st st' : MemState) (ins : X86MemInstr)
       · subst h; exact writeMem8Checked_preserves_frame st _ _
   | push src =>
       simp only [execMemInstr] at h
-      cases hd : st.rspDirty <;> cases hb : Nat.ble 64 st.stack.length <;>
-        simp only [hd, hb] at h
-      · cases h; exact ⟨memFramePreserved_refl _ _, rfl⟩
-      · cases h
-      · cases h
-      · cases h
+      cases hd : st.rspDirty <;> cases ha : st.stackAlloc <;> cases hb : Nat.ble 64 st.stack.length <;>
+        simp only [hd, ha, hb] at h
+      all_goals try cases h
+      exact ⟨memFramePreserved_refl _ _, rfl⟩
   | pop dst =>
       simp only [execMemInstr] at h
-      cases hd : st.rspDirty <;> cases hs : st.stack <;>
-        simp only [hd, hs] at h
-      · cases h
-      · cases h; exact ⟨by rw [(setReg64_mem_writable ..).1]; exact memFramePreserved_refl _ _, (setReg64_mem_writable ..).2⟩
-      · cases h
-      · cases h
+      cases hd : st.rspDirty <;> cases ha : st.stackAlloc <;> cases hs : st.stack <;>
+        simp only [hd, ha, hs] at h
+      all_goals try cases h
+      exact ⟨by rw [(setReg64_mem_writable ..).1]; exact memFramePreserved_refl _ _, (setReg64_mem_writable ..).2⟩
   | nop | jcc _ _ | jmp _ | ret =>
       simp only [execMemInstr, Option.some.injEq] at h; subst h
       exact ⟨memFramePreserved_refl _ _, rfl⟩
@@ -2686,6 +2690,49 @@ theorem readU8Bv_writeU8Bv_ranges_disjoint (m : Mem) (r1 r2 : MemRange) (p q : B
     readU8Bv (writeU8Bv m p v) q = readU8Bv m q :=
   readU8Bv_writeU8BvCond_ranges_disjoint true m r1 r2 p q v hw1 hw2 hdisj hp hq
 
+/-! ## Pure-Kernel Unified `st.stackMem` Read/Write & Pointer Lemmas (`R38-P0-1`, 0 Extra Axioms) -/
+
+@[simp] theorem readU64_writeU64_same (m : Mem) (a v : BitVec 64) :
+    readU64 (writeU64 m a v) a = v :=
+  NobleMemSem.readU64_writeU64_same m a v
+
+theorem readU64_writeU64_disjoint (m : Mem) (p q v : BitVec 64)
+    (h : (BitVec.ule 8#64 (q - p) && BitVec.ule 8#64 (p - q)) = true) :
+    readU64 (writeU64 m p v) q = readU64 m q :=
+  NobleMemSem.readU64_writeU64Cond_disjoint true m p q v h
+
+@[simp] theorem bv64_sub_sub_ofNat (x : BitVec 64) (a b : Nat) :
+    (x - BitVec.ofNat 64 a) - BitVec.ofNat 64 b = x - BitVec.ofNat 64 (a + b) := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_sub, BitVec.toNat_ofNat]
+  have hx := x.isLt
+  omega
+
+theorem bv64_sub_add_ofNat_le (x : BitVec 64) (a b : Nat) (h : b ≤ a) :
+    (x - BitVec.ofNat 64 a) + BitVec.ofNat 64 b = x - BitVec.ofNat 64 (a - b) := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]
+  have hx := x.isLt
+  omega
+
+/-- Any two distinct 8-byte stack slots `a - 8*k1` and `a - 8*k2` (`k1 ≠ k2`, `k1, k2 ≤ 64`)
+are unconditionally byte-disjoint in `BitVec 64` for EVERY `a : BitVec 64` (pure kernel, 0 `bv_decide`). -/
+theorem readU64_writeU64_sub_disjoint_8 (m : Mem) (a v : BitVec 64) (k1 k2 : Nat)
+    (hne : k1 ≠ k2) (h1 : k1 ≤ 64) (h2 : k2 ≤ 64) :
+    readU64 (writeU64 m (a - BitVec.ofNat 64 (8 * k1)) v) (a - BitVec.ofNat 64 (8 * k2)) =
+    readU64 m (a - BitVec.ofNat 64 (8 * k2)) := by
+  apply readU64_writeU64_disjoint
+  simp only [Bool.and_eq_true, BitVec.ule, decide_eq_true_eq, BitVec.toNat_sub, BitVec.toNat_ofNat]
+  have ha := a.isLt
+  omega
+
+/-- Reading `a` past a push at `a - 8*k` (`1 ≤ k ≤ 64`) is unconditionally unaffected (pure kernel). -/
+@[simp] theorem readU64_writeU64_disjoint_8 (m : Mem) (a v : BitVec 64) (k : Nat)
+    (h1 : 1 ≤ k) (h2 : k ≤ 64) :
+    readU64 (writeU64 m (a - BitVec.ofNat 64 (8 * k)) v) a = readU64 m a := by
+  have h := readU64_writeU64_sub_disjoint_8 m a v k 0 (by omega) h2 (by omega)
+  simpa [BitVec.sub_zero] using h
+
 /-- Peel matching 64-bit stores on `hmem` goals into independent word-level subgoals,
 avoiding 64-layer byte-level `cond` bit-blasting in SAT. -/
 theorem writeU64Cond_eq_writeU64_congr {ok : Bool} {m1 m2 : Mem} {p1 p2 v1 v2 addr : BitVec 64}
@@ -2767,7 +2814,7 @@ private def isAllowedMemBtvStep (c : ConstantInfo) : Bool :=
           n == ``HAnd.hAnd || n == ``HOr.hOr || n == ``HXor.hXor ||
           n == ``HShiftLeft.hShiftLeft || n == ``HShiftRight.hShiftRight ||
           n == ``Complement.complement || n == ``Neg.neg ||
-          n == ``BEq.beq || n == ``bne || n == ``cond ||
+          n == ``BEq.beq || n == ``bne || n == ``cond || n == ``ite ||
           n == ``X86_64MemSem.execMemLoop ||
           n == ``X86_64MemSem.execMemLoopWithPeakAux ||
           n == ``X86_64MemSem.execMemLoopWithPeak ||
@@ -2974,6 +3021,15 @@ where
       let unfolded ← withCanUnfoldPred (fun _ c => pure (c.name == ``NobleMemSem.condVals || isAllowedMemBtvStep c)) do
         whnf (mkApp3 fn c' args[1]! args[2]!)
       return ← reduceMemTreeAux cache unfolded
+    -- Short-circuit `if b then t else e` (`ite (b = true) t e`, e.g. `sub/add $N, %rsp`)
+    if fn.constName? == some ``ite && args.size == 5 && args[1]!.isAppOfArity ``Eq 3 then
+      let eqArgs := args[1]!.getAppArgs
+      if eqArgs[0]!.isConstOf ``Bool && eqArgs[2]!.isConstOf ``Bool.true then
+        let b' ← reduceMemTreeAux cache eqArgs[1]!
+        if b'.isConstOf ``Bool.true then
+          return ← reduceMemTreeAux cache args[3]!
+        else if b'.isConstOf ``Bool.false then
+          return ← reduceMemTreeAux cache args[4]!
     -- Short-circuit `cond c t e` by reducing `c` first; drop dead branch immediately!
     if fn.constName? == some ``cond && args.size == 4 then
       let c' ← reduceMemTreeAux cache args[1]!
@@ -4018,7 +4074,9 @@ elab "mem_btv_reduce" : tactic => do
         X86_64MemSem.cond_memAbiPost_r15, X86_64MemSem.cond_memAbiPost_rsp,
         X86_64MemSem.cond_memAbiPost_retPc, X86_64MemSem.cond_memAbiPost_mem,
         X86_64MemSem.cond_prod_fst, X86_64MemSem.cond_prod_snd,
-        X86_64MemSem.cond_same, BitVec.sub_add_cancel])))
+        X86_64MemSem.cond_same,
+        BitVec.sub_zero, BitVec.sub_add_cancel,
+        X86_64MemSem.readU64_writeU64_same])))
     evalTactic (← `(tactic|
       all_goals (try with_reducible rfl)))
     evalTactic (← `(tactic|
@@ -4130,7 +4188,9 @@ elab "mem_btv_reduce" : tactic => do
       X86_64MemSem.cond_memAbiPost_r13, X86_64MemSem.cond_memAbiPost_r14,
       X86_64MemSem.cond_memAbiPost_r15, X86_64MemSem.cond_memAbiPost_rsp,
       X86_64MemSem.cond_memAbiPost_retPc, X86_64MemSem.cond_memAbiPost_mem,
-      X86_64MemSem.cond_same])))
+      X86_64MemSem.cond_same,
+      BitVec.sub_zero, BitVec.sub_add_cancel,
+      X86_64MemSem.readU64_writeU64_same])))
   evalTactic (← `(tactic| all_goals (try with_reducible rfl)))
 
 private def extractNatLit? (e : Expr) : MetaM (Option Nat) := do
@@ -4179,6 +4239,85 @@ simproc_decl simpInRangeSpanB (NobleMemSem.inRangeSpanB _ _ _) := fun e => do
           let pf := mkApp6 (mkConst ``X86_64MemSem.inRangeSpanB_base_off)
             baseE (mkNatLit offNat) (mkNatLit wNat) (mkNatLit lenNat) h1 h2
           return .done { expr := mkConst ``Bool.true, proof? := some pf }
+  return .continue
+
+/-- Normalize `(x - c1) - c2` into `x - BitVec.ofNat 64 (c1 + c2)` for stack pointer chains. -/
+simproc_decl simpStackSubSub (((_ : BitVec 64) - (_ : BitVec 64)) - (_ : BitVec 64)) := fun e => do
+  let args := e.getAppArgs
+  if args.size != 6 then return .continue
+  let lhs := args[4]!
+  let bE := args[5]!
+  if !lhs.isAppOfArity ``HSub.hSub 6 then return .continue
+  let lArgs := lhs.getAppArgs
+  let xE := lArgs[4]!
+  let aE := lArgs[5]!
+  let some aNat ← extractBv64NatLit? aE | return .continue
+  let some bNat ← extractBv64NatLit? bE | return .continue
+  if aNat + bNat >= 18446744073709551616 then return .continue
+  let sumE := mkNatLit (aNat + bNat)
+  let rhs ← mkAppM ``HSub.hSub #[xE, mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) sumE]
+  let pf := mkApp3 (mkConst ``X86_64MemSem.bv64_sub_sub_ofNat) xE (mkNatLit aNat) (mkNatLit bNat)
+  return .visit { expr := rhs, proof? := some pf }
+
+/-- Normalize `(x - c1) + c2` into `x - BitVec.ofNat 64 (c1 - c2)` when `c2 ≤ c1 < 2^64`. -/
+simproc_decl simpStackSubAdd (((_ : BitVec 64) - (_ : BitVec 64)) + (_ : BitVec 64)) := fun e => do
+  let args := e.getAppArgs
+  if args.size != 6 then return .continue
+  let lhs := args[4]!
+  let bE := args[5]!
+  if !lhs.isAppOfArity ``HSub.hSub 6 then return .continue
+  let lArgs := lhs.getAppArgs
+  let xE := lArgs[4]!
+  let aE := lArgs[5]!
+  let some aNat ← extractBv64NatLit? aE | return .continue
+  let some bNat ← extractBv64NatLit? bE | return .continue
+  if !(bNat <= aNat && aNat < 18446744073709551616) then return .continue
+  let hle ← mkDecideProof (← mkAppM ``LE.le #[mkNatLit bNat, mkNatLit aNat])
+  let diffE := mkNatLit (aNat - bNat)
+  let rhs ← mkAppM ``HSub.hSub #[xE, mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) diffE]
+  let pf := mkApp4 (mkConst ``X86_64MemSem.bv64_sub_add_ofNat_le) xE (mkNatLit aNat) (mkNatLit bNat) hle
+  return .visit { expr := rhs, proof? := some pf }
+
+/-- Pure-kernel O(1) reduction of `readU64 (writeU64 m p v) q` for 8-byte aligned stack slots
+`a - 8*k1` vs `a - 8*k2` (`k1, k2 ≤ 64`), eliminating nested stack-push byte blasting in `mem_btv_prove`. -/
+simproc_decl simpReadU64WriteU64Stack (NobleMemSem.readU64 (NobleMemSem.writeU64 _ _ _) _) := fun e => do
+  let args := e.getAppArgs
+  if args.size != 2 then return .continue
+  let wE := args[0]!
+  let qE := args[1]!
+  if !wE.isAppOfArity ``NobleMemSem.writeU64 3 then return .continue
+  let wArgs := wE.getAppArgs
+  let mE := wArgs[0]!
+  let pE := wArgs[1]!
+  let vE := wArgs[2]!
+  let parseSlot (addr : Expr) : MetaM (Option (Expr × Nat)) := do
+    if addr.isAppOfArity ``HSub.hSub 6 then
+      let sArgs := addr.getAppArgs
+      if let some cNat ← extractBv64NatLit? sArgs[5]! then
+        if cNat % 8 == 0 && cNat / 8 <= 64 then
+          return some (sArgs[4]!, cNat / 8)
+    return none
+  if let some (base1, k1) ← parseSlot pE then
+    if let some (base2, k2) ← parseSlot qE then
+      if base1 == base2 then
+        if k1 == k2 then
+          let pf := mkApp3 (mkConst ``X86_64MemSem.readU64_writeU64_same) mE pE vE
+          return .done { expr := vE, proof? := some pf }
+        else
+          let hne ← mkDecideProof (← mkAppM ``Ne #[mkNatLit k1, mkNatLit k2])
+          let h1 ← mkDecideProof (← mkAppM ``LE.le #[mkNatLit k1, mkNatLit 64])
+          let h2 ← mkDecideProof (← mkAppM ``LE.le #[mkNatLit k2, mkNatLit 64])
+          let rhs := mkApp2 (mkConst ``NobleMemSem.readU64) mE qE
+          let pf := mkAppN (mkConst ``X86_64MemSem.readU64_writeU64_sub_disjoint_8)
+            #[mE, base1, vE, mkNatLit k1, mkNatLit k2, hne, h1, h2]
+          return .visit { expr := rhs, proof? := some pf }
+    else if base1 == qE && 1 <= k1 then
+      let h1 ← mkDecideProof (← mkAppM ``LE.le #[mkNatLit 1, mkNatLit k1])
+      let h2 ← mkDecideProof (← mkAppM ``LE.le #[mkNatLit k1, mkNatLit 64])
+      let rhs := mkApp2 (mkConst ``NobleMemSem.readU64) mE qE
+      let pf := mkAppN (mkConst ``X86_64MemSem.readU64_writeU64_disjoint_8)
+        #[mE, base1, vE, mkNatLit k1, h1, h2]
+      return .visit { expr := rhs, proof? := some pf }
   return .continue
 
 /-- Abstract large 64-bit constant multipliers (`x * k` with `k > 256`) into fresh 1-arg
@@ -4233,6 +4372,9 @@ macro "mem_btv_prove" : tactic =>
     all_goals (try intro addr)
     all_goals (try simp only [
       X86_64MemSem.simpInRangeSpanB,
+      X86_64MemSem.simpStackSubSub, X86_64MemSem.simpStackSubAdd,
+      BitVec.sub_zero, BitVec.sub_add_cancel,
+      X86_64MemSem.readU64_writeU64_same, X86_64MemSem.simpReadU64WriteU64Stack,
       Bool.or_false, Bool.false_or, Bool.true_or, Bool.or_true, Bool.not_true, Bool.not_false,
       X86_64MemSem.writeU64Cond_true, X86_64MemSem.writeU32Cond_true,
       X86_64MemSem.writeU16Cond_true, NobleMemSem.writeU8Cond_true,
@@ -4626,5 +4768,97 @@ theorem neg_uninit_stack_read_refuted :
   simp only [Option.map_some, Option.some.injEq] at hval
   rw [hrax] at hval
   exact absurd hval (by decide)
+
+/-! ## Round-39 Regression Theorems (`R38-P0-1`, `R38-P1-4`, `R38-P2-1`, Pure Kernel / 0 Extra Axioms) -/
+
+/-- `R38-P0-1` exact stack-slot reuse binary:
+`sub $8, %rsp; mov %rdi, (%rsp); add $8, %rsp; push %rsi; pop %rcx; sub $8, %rsp; mov (%rsp), %rax; add $8, %rsp; ret`
+Stores `rdi` at `[rsp0 - 8]`, frees scratch, pushes `rsi` onto the SAME hardware address `[rsp0 - 8]`,
+pops into `rcx`, re-allocates scratch, and loads `[rsp0 - 8]` into `rax`. -/
+def r38StackReuseBytes : List UInt8 :=
+  [0x48, 0x83, 0xEC, 0x08,
+   0x48, 0x89, 0x3C, 0x24,
+   0x48, 0x83, 0xC4, 0x08,
+   0x56,
+   0x59,
+   0x48, 0x83, 0xEC, 0x08,
+   0x48, 0x8B, 0x04, 0x24,
+   0x48, 0x83, 0xC4, 0x08,
+   0xC3]
+
+/-- `R38-P0-1` Reuse Regression Theorem (pure Lean 4.35 kernel, 0 `bv_decide`, 0 `sorryAx`):
+For EVERY `init : MemAbiInitState` (with `init.readable = []`) and EVERY `stackMem0 : Mem`,
+executing `r38StackReuseBytes` observes `post.rax = init.rsi` (the value written by `push %rsi`
+to unified `st.stackMem[rsp0 - 8]`, NEVER the stale earlier `init.rdi`!), with `peakStack = 8`. -/
+theorem r38_p0_1_stack_reuse_after_push_pop (stackMem0 : Mem) (init : MemAbiInitState)
+    (h_rd : init.readable = []) :
+    memAbiRefinesStackAware
+      r38StackReuseBytes
+      ({ stmts := [], ret := .var 1 } : MemProgram)
+      [] 8 32 stackMem0 init := by
+  noble_mem_btv_stack_aware
+
+/-- `R38-P1-4` (imm): 16-bit `SHL` and `SHR` immediate counts `15`, `16`, `17` fed into `jb`:
+count `15` defines `CF = some ...` and `jb` succeeds; counts `16` and `17` poison `CF = none`
+and `jb` fails closed (`none`). `SAR` remains separate (`count = 16` still defines `CF`). -/
+theorem r38_p1_4_shift16_imm_cf_boundary :
+    ((execShift16 .shl 0x0002#16 (.imm 15) (initMemStateFromAbi [] (defaultMemAbiInit 0x0002#64 0#64 0#64 0#64))).2.cf = some true) ∧
+    ((execX86MemAbi [0x66, 0xC1, 0xE7, 0x0F, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x0002#64 0#64 0#64 0#64)).isSome = true) ∧
+    ((execShift16 .shl 0x0002#16 (.imm 16) (initMemStateFromAbi [] (defaultMemAbiInit 0x0002#64 0#64 0#64 0#64))).2.cf = none) ∧
+    (execX86MemAbi [0x66, 0xC1, 0xE7, 0x10, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x0002#64 0#64 0#64 0#64) = none) ∧
+    ((execShift16 .shl 0x0002#16 (.imm 17) (initMemStateFromAbi [] (defaultMemAbiInit 0x0002#64 0#64 0#64 0#64))).2.cf = none) ∧
+    (execX86MemAbi [0x66, 0xC1, 0xE7, 0x11, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x0002#64 0#64 0#64 0#64) = none) ∧
+    ((execShift16 .shr 0x4000#16 (.imm 15) (initMemStateFromAbi [] (defaultMemAbiInit 0x4000#64 0#64 0#64 0#64))).2.cf = some true) ∧
+    ((execX86MemAbi [0x66, 0xC1, 0xEF, 0x0F, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x4000#64 0#64 0#64 0#64)).isSome = true) ∧
+    ((execShift16 .shr 0x4000#16 (.imm 16) (initMemStateFromAbi [] (defaultMemAbiInit 0x4000#64 0#64 0#64 0#64))).2.cf = none) ∧
+    (execX86MemAbi [0x66, 0xC1, 0xEF, 0x10, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x4000#64 0#64 0#64 0#64) = none) ∧
+    ((execShift16 .shr 0x4000#16 (.imm 17) (initMemStateFromAbi [] (defaultMemAbiInit 0x4000#64 0#64 0#64 0#64))).2.cf = none) ∧
+    (execX86MemAbi [0x66, 0xC1, 0xEF, 0x11, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x4000#64 0#64 0#64 0#64) = none) ∧
+    ((execShift16 .sar 0x8000#16 (.imm 16) (initMemStateFromAbi [] (defaultMemAbiInit 0x8000#64 0#64 0#64 0#64))).2.cf = some true) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `R38-P1-4` (`CL`): 16-bit `SHL` and `SHR` via `%cl` for counts `15`, `16`, `17` fed into `jb`:
+count `15` defines `CF = some ...` and `jb` succeeds; counts `16` and `17` poison `CF = none`
+and `jb` fails closed (`none`). `SAR` remains separate (`count = 16` still defines `CF`). -/
+theorem r38_p1_4_shift16_cl_cf_boundary :
+    ((execShift16 .shl 0x0002#16 .cl (initMemStateFromAbi [] (defaultMemAbiInit 0x0002#64 0#64 0#64 15#64))).2.cf = some true) ∧
+    ((execX86MemAbi [0x66, 0xD3, 0xE7, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x0002#64 0#64 0#64 15#64)).isSome = true) ∧
+    ((execShift16 .shl 0x0002#16 .cl (initMemStateFromAbi [] (defaultMemAbiInit 0x0002#64 0#64 0#64 16#64))).2.cf = none) ∧
+    (execX86MemAbi [0x66, 0xD3, 0xE7, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x0002#64 0#64 0#64 16#64) = none) ∧
+    ((execShift16 .shl 0x0002#16 .cl (initMemStateFromAbi [] (defaultMemAbiInit 0x0002#64 0#64 0#64 17#64))).2.cf = none) ∧
+    (execX86MemAbi [0x66, 0xD3, 0xE7, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x0002#64 0#64 0#64 17#64) = none) ∧
+    ((execShift16 .shr 0x4000#16 .cl (initMemStateFromAbi [] (defaultMemAbiInit 0x4000#64 0#64 0#64 15#64))).2.cf = some true) ∧
+    ((execX86MemAbi [0x66, 0xD3, 0xEF, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x4000#64 0#64 0#64 15#64)).isSome = true) ∧
+    ((execShift16 .shr 0x4000#16 .cl (initMemStateFromAbi [] (defaultMemAbiInit 0x4000#64 0#64 0#64 16#64))).2.cf = none) ∧
+    (execX86MemAbi [0x66, 0xD3, 0xEF, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x4000#64 0#64 0#64 16#64) = none) ∧
+    ((execShift16 .shr 0x4000#16 .cl (initMemStateFromAbi [] (defaultMemAbiInit 0x4000#64 0#64 0#64 17#64))).2.cf = none) ∧
+    (execX86MemAbi [0x66, 0xD3, 0xEF, 0x72, 0x02, 0x31, 0xC0, 0xC3] [] 16
+        (defaultMemAbiInit 0x4000#64 0#64 0#64 17#64) = none) ∧
+    ((execShift16 .sar 0x8000#16 .cl (initMemStateFromAbi [] (defaultMemAbiInit 0x8000#64 0#64 0#64 16#64))).2.cf = some true) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `R38-P2-1`: Multi-byte NOP `0F 1F /0` requires ModRM `reg == 0` in BOTH `decodeNopPrefix`
+and `decodeOne`: `/1` encodings fail closed (`none`), while true `/0` encodings decode to `.nop`. -/
+theorem r38_p2_1_multibyte_nop_modrm_reg0 :
+    decodeNopPrefix 0 [0x0F, 0x1F, 0x08] = none ∧
+    decodeOne 0 3 [0x0F, 0x1F, 0x08] = none ∧
+    decodeNopPrefix 0 [0x0F, 0x1F, 0x48, 0x00] = none ∧
+    decodeOne 0 4 [0x0F, 0x1F, 0x48, 0x00] = none ∧
+    decodeNopPrefix 0 [0x66, 0x0F, 0x1F, 0x48, 0x00] = none ∧
+    decodeOne 0 5 [0x66, 0x0F, 0x1F, 0x48, 0x00] = none ∧
+    decodeOne 0 3 [0x0F, 0x1F, 0x00] = some ({ offset := 0, nextPc := 3, instr := .nop }, []) ∧
+    decodeOne 0 5 [0x0F, 0x1F, 0x44, 0x00, 0x00] = some ({ offset := 0, nextPc := 5, instr := .nop }, []) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 end X86_64MemSem

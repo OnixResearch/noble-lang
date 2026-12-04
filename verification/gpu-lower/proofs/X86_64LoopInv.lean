@@ -94,6 +94,37 @@ def memAbiRefinesUnbounded
       post.rsp = init.rsp0 + 8#64 ∧
       post.retPc = init.retAddr
 
+/-- Stack-aware unbounded arbitrary-`n` binary translation validation refinement relation (`R38-P1-1`):
+for EVERY universally quantified `init : MemAbiInitState`, EVERY arbitrary initial local stack
+memory `stackMem0 : Mem` (never hardcoded `emptyMem`), and EVERY `n : BitVec 64` satisfying
+`unboundedPrecond` plus non-wrapping/disjoint stack reservation `[init.rsp0 - stackBound, init.rsp0 + 8)`,
+executing `bytes` under `execX86MemAbiWithStack` terminates cleanly within `fuelFn n.toNat` steps with
+Lean-checked dynamic `peakStack ≤ stackBound`, exact `RAX` + byte-for-byte memory equivalence,
+caller-memory frame preservation, all 6 callee-saved GPRs preserved, `RSP' = rsp0 + 8`, and intact `retPc`. -/
+def memAbiRefinesUnboundedStackAware
+    (bytes : List UInt8)
+    (spec : MemAbiInitState → BitVec 64 → (BitVec 64 × Mem))
+    (writable : MemAbiInitState → List MemRange)
+    (outBytes : BitVec 64)
+    (stackBound : Nat)
+    (fuelFn : Nat → Nat) : Prop :=
+  ∀ (init : MemAbiInitState) (stackMem0 : Mem) (n : BitVec 64),
+    unboundedPrecond init n outBytes →
+    noWrapB (init.rsp0 - BitVec.ofNat 64 stackBound, BitVec.ofNat 64 (stackBound + 8)) = true →
+    rangesDisjointB (init.rsp0 - BitVec.ofNat 64 stackBound, BitVec.ofNat 64 (stackBound + 8)) (init.rdi, n) = true →
+    rangesDisjointB (init.rsp0 - BitVec.ofNat 64 stackBound, BitVec.ofNat 64 (stackBound + 8)) (init.rsi, outBytes) = true →
+    ∃ post peakStack,
+      execX86MemAbiWithStack bytes (writable init) (fuelFn n.toNat) stackMem0 init = some (post, peakStack) ∧
+      peakStack ≤ stackBound ∧
+      post.rax = (spec init n).1 ∧
+      (∀ addr : BitVec 64, post.mem addr = (spec init n).2 addr) ∧
+      memFramePreserved init.mem0 post.mem (writable init) ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧
+      post.retPc = init.retAddr
+
 mutual
   /-- Unbounded arbitrary-`n` evaluator for `NobleMemSem.MemStmt`: identical to
   `NobleMemSem.evalMemStmt` on every statement except `.forLoop`, which evaluates the exact
@@ -215,6 +246,18 @@ abbrev memAbiRefinesUnboundedProg
     (evalMemProgramUnboundedSpec prog)
     (fun init => [(init.rsi, outBytes)])
     outBytes
+    fuelFn
+
+/-- Primary stack-aware consumer theorem proposition for `pcc_mem.rs --proof-mode unbounded`:
+takes raw `.text` bytes, parsed `NobleMemSem.MemProgram`, `outBytes`, `stackBound`, and `fuelFn`. -/
+abbrev memAbiRefinesUnboundedProgStackAware
+    (bytes : List UInt8) (prog : MemProgram)
+    (outBytes : BitVec 64) (stackBound : Nat) (fuelFn : Nat → Nat) : Prop :=
+  memAbiRefinesUnboundedStackAware bytes
+    (evalMemProgramUnboundedSpec prog)
+    (fun init => [(init.rsi, outBytes)])
+    outBytes
+    stackBound
     fuelFn
 
 /-- Canonical structured single-counted-loop view of a `NobleMemSem.MemProgram` (guaranteed
@@ -1387,7 +1430,8 @@ private def buildInvExpr
     | .acc =>
         props := props.push (← mkEq proj accValE)
     | .scratch => pure ()
-  -- Memory, stack, fault, readable, writable invariants
+  -- Memory, stackMem, stack, fault, readable, writable invariants
+  let stEntryStackMem ← reduceLoopExpr (mkProj ``X86_64MemSem.MemState 18 stEntry)
   let stEntryStack ← reduceLoopExpr (mkProj ``X86_64MemSem.MemState 21 stEntry)
   let rdiE := mkProj ``X86_64MemSem.MemAbiInitState 0 initFVar
   let rsiE := mkProj ``X86_64MemSem.MemAbiInitState 1 initFVar
@@ -1399,6 +1443,7 @@ private def buildInvExpr
   let rdList := mkApp3 (mkConst ``List.cons [0]) rangeTy rdRange nilR
   let wrList := mkApp3 (mkConst ``List.cons [0]) rangeTy wrRange nilR
   props := props.push (← mkEq (mkProj ``X86_64MemSem.MemState 17 stFVar) mem0E)
+  props := props.push (← mkEq (mkProj ``X86_64MemSem.MemState 18 stFVar) stEntryStackMem)
   props := props.push (← mkEq (mkProj ``X86_64MemSem.MemState 19 stFVar) rsp0E)
   props := props.push (← mkEq (mkProj ``X86_64MemSem.MemState 20 stFVar) (mkNatLit 0))
   props := props.push (← mkEq (mkProj ``X86_64MemSem.MemState 21 stFVar) stEntryStack)
@@ -1859,9 +1904,11 @@ elab "unbounded_loop_btv_prove" : tactic => do
           NobleMemSem.evalIterN, NobleMemSem.bindMany,
           List.map,
           X86_64MemSem.writeU64Cond_true,
+          X86_64MemSem.simpStackSubSub, X86_64MemSem.simpStackSubAdd,
+          X86_64MemSem.readU64_writeU64_same, X86_64MemSem.simpReadU64WriteU64Stack,
           X86_64LoopInv.bv64_shift3_0, X86_64LoopInv.bv64_shift3_1,
           X86_64LoopInv.bv64_shift3_2, X86_64LoopInv.bv64_shift3_3,
-          BitVec.add_zero, BitVec.sub_add_cancel]
+          BitVec.add_zero, BitVec.sub_zero, BitVec.sub_add_cancel]
         try (repeat apply X86_64MemSem.writeU64_eq_writeU64_congr)
         all_goals (try with_reducible rfl)
         all_goals (try bv_decide)))))
@@ -1964,9 +2011,11 @@ elab "unbounded_loop_btv_prove" : tactic => do
           List.map,
           hslt, ite_true,
           X86_64MemSem.writeU64Cond_true,
+          X86_64MemSem.simpStackSubSub, X86_64MemSem.simpStackSubAdd,
+          X86_64MemSem.readU64_writeU64_same, X86_64MemSem.simpReadU64WriteU64Stack,
           X86_64LoopInv.bv64_shift3_0, X86_64LoopInv.bv64_shift3_1,
           X86_64LoopInv.bv64_shift3_2, X86_64LoopInv.bv64_shift3_3,
-          BitVec.add_zero, BitVec.sub_add_cancel]
+          BitVec.add_zero, BitVec.sub_zero, BitVec.sub_add_cancel]
         try rw [X86_64LoopInv.evalIterN_snd_const _ (fun _ _ _ => rfl)]
         try (
           conv => rhs; rw [X86_64LoopInv.evalIterN_fst_eq_singleton_getD _ (fun _ _ _ => rfl)]
@@ -2678,5 +2727,1522 @@ theorem unbounded_call_contract_satisfiable_1mb :
       concreteUnboundedWitness, defaultMemAbiInit]
     exact ⟨⟨trivial, by decide, trivial, by decide, by decide, by decide⟩,
            ⟨by decide, by decide, by decide, by decide⟩⟩
+
+/-! ## 10. Pure-Kernel Certified Stack-Bound Verifier & Unbounded Stack-Aware Lifting (`R38-P1-1`)
+
+Closes `R38-P1-1` in 100% pure Lean 4.35 kernel (ZERO `bv_decide` axioms, ZERO `sorryAx`):
+- Decidable per-PC abstract stack-depth verifier `checkPcDepths` + top-level
+  `checkUnboundedStackBound (bytes : List UInt8) (stackBound : Nat) : Bool` covering both
+  stack-free kernels (`stackBound = 0`) AND push/pop callee-save kernels (e.g. `k1BaseBytes`,
+  `stackBound = 8`).
+- Generic simulation invariant `StackMemSim` proving that for EVERY arbitrary initial local
+  stack memory `stackMem0 : Mem` (never hardcoded `emptyMem`), `execX86MemAbiWithStack` produces
+  the exact same `MemAbiPostState` as `execX86MemAbi` with Lean-checked dynamic
+  `peakStack ≤ stackBound`!
+- Generic lifting theorem `memAbiRefinesUnbounded_to_stackAware` upgrading ANY
+  `memAbiRefinesUnbounded` proof to `memAbiRefinesUnboundedStackAware`, applied to all 6 RESP
+  unbounded kernels plus a fail-closed negative theorem refuting `stackBound = 0` on `k1BaseBytes`. -/
+
+/-- Decidable check whether an 8-bit register targets `%rsp`/`%spl`. -/
+@[simp] def reg8IsRsp : Reg8 → Bool
+  | .lo .rsp => true
+  | .hi .rsp => true
+  | _ => false
+
+/-- Decidable check whether a non-control-flow, non-push/pop instruction leaves `rsp`,
+`rsp0`, `rspDirty`, `stack`, `stackAlloc`, and (when `stackAlloc = 0`) `stackMem` unchanged. -/
+def instrNonStackSafe : X86MemInstr → Bool
+  | .movRR _ dst _ => dst != .rsp
+  | .movImm _ dst _ => dst != .rsp
+  | .mov8RR dst _ => !reg8IsRsp dst
+  | .mov8Imm dst _ => !reg8IsRsp dst
+  | .movzx8 dst _ => dst != .rsp
+  | .movzx16 dst _ => dst != .rsp
+  | .movsx8 _ dst _ => dst != .rsp
+  | .movsx16 _ dst _ => dst != .rsp
+  | .movsxd dst _ => dst != .rsp
+  | .lea _ dst _ => dst != .rsp
+  | .aluRR _ op dst _ => op == .cmp || dst != .rsp
+  | .aluRI _ op dst _ => op == .cmp || dst != .rsp
+  | .alu8RR op dst _ => op == .cmp || !reg8IsRsp dst
+  | .alu8RI op dst _ => op == .cmp || !reg8IsRsp dst
+  | .testRR _ _ _ => true
+  | .testRI _ _ _ => true
+  | .test8RR _ _ => true
+  | .test8RI _ _ => true
+  | .imul2 _ dst _ => dst != .rsp
+  | .imul3 _ dst _ _ => dst != .rsp
+  | .neg _ dst => dst != .rsp
+  | .neg8 dst => !reg8IsRsp dst
+  | .not _ dst => dst != .rsp
+  | .not8 dst => !reg8IsRsp dst
+  | .inc _ dst => dst != .rsp
+  | .dec _ dst => dst != .rsp
+  | .inc8 dst => !reg8IsRsp dst
+  | .dec8 dst => !reg8IsRsp dst
+  | .shift _ _ dst _ => dst != .rsp
+  | .cmov _ _ dst _ => dst != .rsp
+  | .setcc _ dst => !reg8IsRsp dst
+  | .load _ dst _ => dst != .rsp
+  | .load16 dst _ => dst != .rsp
+  | .load8 dst _ => !reg8IsRsp dst
+  | .loadZx8 dst _ => dst != .rsp
+  | .loadZx16 dst _ => dst != .rsp
+  | .loadSx8 _ dst _ => dst != .rsp
+  | .loadSx16 _ dst _ => dst != .rsp
+  | .loadSxd dst _ => dst != .rsp
+  | .store _ _ _ => true
+  | .store16 _ _ => true
+  | .store8 _ _ => true
+  | .storeImm _ _ _ => true
+  | .store16Imm _ _ => true
+  | .store8Imm _ _ => true
+  | .aluRM _ op dst _ => op == .cmp || dst != .rsp
+  | .aluMR _ _ _ _ => true
+  | .aluMI _ _ _ _ => true
+  | .alu8RM op dst _ => op == .cmp || !reg8IsRsp dst
+  | .alu8MR _ _ _ => true
+  | .alu8MI _ _ _ => true
+  | .testMR _ _ _ => true
+  | .testMI _ _ _ => true
+  | .test8MR _ _ => true
+  | .test8MI _ _ => true
+  | .incM _ _ => true
+  | .decM _ _ => true
+  | .inc8M _ => true
+  | .dec8M _ => true
+  | .negM _ _ => true
+  | .neg8M _ => true
+  | .notM _ _ => true
+  | .not8M _ => true
+  | .imul2M _ dst _ => dst != .rsp
+  | .imul3M _ dst _ _ => dst != .rsp
+  | .cmovM _ _ dst _ => dst != .rsp
+  | .setccM _ _ => true
+  | .nop => true
+  | .jcc _ _ => false
+  | .jmp _ => false
+  | .push _ => false
+  | .pop _ => false
+  | .ret => false
+
+private theorem getReg64_withStackMem (st : MemState) (sm2 : Mem) (r : Reg) :
+    getReg64 { st with stackMem := sm2 } r = getReg64 st r := by
+  cases r <;> rfl
+
+private theorem getReg32_withStackMem (st : MemState) (sm2 : Mem) (r : Reg) :
+    getReg32 { st with stackMem := sm2 } r = getReg32 st r := by
+  simp only [getReg32, getReg64_withStackMem]
+
+private theorem getReg16_withStackMem (st : MemState) (sm2 : Mem) (r : Reg) :
+    getReg16 { st with stackMem := sm2 } r = getReg16 st r := by
+  simp only [getReg16, getReg64_withStackMem]
+
+private theorem getReg8_withStackMem (st : MemState) (sm2 : Mem) (r : Reg8) :
+    getReg8 { st with stackMem := sm2 } r = getReg8 st r := by
+  cases r <;> simp only [getReg8, getReg64_withStackMem]
+
+private theorem setReg64_withStackMem (st : MemState) (sm2 : Mem) (r : Reg) (v : BitVec 64) :
+    setReg64 { st with stackMem := sm2 } r v = { setReg64 st r v with stackMem := sm2 } := by
+  cases r <;> rfl
+
+private theorem setReg32_withStackMem (st : MemState) (sm2 : Mem) (r : Reg) (v : BitVec 32) :
+    setReg32 { st with stackMem := sm2 } r v = { setReg32 st r v with stackMem := sm2 } :=
+  setReg64_withStackMem st sm2 r _
+
+private theorem setReg16_withStackMem (st : MemState) (sm2 : Mem) (r : Reg) (v : BitVec 16) :
+    setReg16 { st with stackMem := sm2 } r v = { setReg16 st r v with stackMem := sm2 } := by
+  simp only [setReg16, getReg64_withStackMem, setReg64_withStackMem]
+
+private theorem setReg8_withStackMem (st : MemState) (sm2 : Mem) (r : Reg8) (v : BitVec 8) :
+    setReg8 { st with stackMem := sm2 } r v = { setReg8 st r v with stackMem := sm2 } := by
+  cases r <;> simp only [setReg8, getReg64_withStackMem, setReg64_withStackMem]
+
+private theorem evalMemAddr_withStackMem (st : MemState) (sm2 : Mem) (ea : MemAddr) :
+    evalMemAddr { st with stackMem := sm2 } ea = evalMemAddr st ea := by
+  rcases ea with ⟨b, idx, d⟩
+  cases b <;> cases idx <;> simp only [evalMemAddr, getReg64_withStackMem]
+
+private theorem execShift64_withStackMem (op : ShiftOp) (v : BitVec 64) (cnt : ShiftCount)
+    (st : MemState) (sm2 : Mem) :
+    execShift64 op v cnt { st with stackMem := sm2 } = execShift64 op v cnt st := by
+  cases cnt <;> simp only [execShift64, getReg64_withStackMem]
+
+private theorem execShift32_withStackMem (op : ShiftOp) (v : BitVec 32) (cnt : ShiftCount)
+    (st : MemState) (sm2 : Mem) :
+    execShift32 op v cnt { st with stackMem := sm2 } = execShift32 op v cnt st := by
+  cases cnt <;> simp only [execShift32, getReg32_withStackMem]
+
+private theorem execShift16_withStackMem (op : ShiftOp) (v : BitVec 16) (cnt : ShiftCount)
+    (st : MemState) (sm2 : Mem) :
+    execShift16 op v cnt { st with stackMem := sm2 } = execShift16 op v cnt st := by
+  cases cnt <;> simp only [execShift16, getReg64_withStackMem]
+
+private theorem readMem8Checked_withStackMem (st : MemState) (sm2 : Mem) (a : BitVec 64)
+    (ha : st.stackAlloc = 0) :
+    readMem8Checked { st with stackMem := sm2 } a =
+    ((readMem8Checked st a).1, { (readMem8Checked st a).2 with stackMem := sm2 }) := by
+  simp only [readMem8Checked, canReadCaller, ha]
+
+private theorem readMem16Checked_withStackMem (st : MemState) (sm2 : Mem) (a : BitVec 64)
+    (ha : st.stackAlloc = 0) :
+    readMem16Checked { st with stackMem := sm2 } a =
+    ((readMem16Checked st a).1, { (readMem16Checked st a).2 with stackMem := sm2 }) := by
+  simp only [readMem16Checked, canReadCaller, ha]
+
+private theorem readMem32Checked_withStackMem (st : MemState) (sm2 : Mem) (a : BitVec 64)
+    (ha : st.stackAlloc = 0) :
+    readMem32Checked { st with stackMem := sm2 } a =
+    ((readMem32Checked st a).1, { (readMem32Checked st a).2 with stackMem := sm2 }) := by
+  simp only [readMem32Checked, canReadCaller, ha]
+
+private theorem readMem64Checked_withStackMem (st : MemState) (sm2 : Mem) (a : BitVec 64)
+    (ha : st.stackAlloc = 0) :
+    readMem64Checked { st with stackMem := sm2 } a =
+    ((readMem64Checked st a).1, { (readMem64Checked st a).2 with stackMem := sm2 }) := by
+  simp only [readMem64Checked, canReadCaller, ha]
+
+private theorem writeMem8Checked_withStackMem (st : MemState) (sm2 : Mem) (a : BitVec 64) (v : BitVec 8)
+    (ha : st.stackAlloc = 0) :
+    writeMem8Checked { st with stackMem := sm2 } a v =
+    { writeMem8Checked st a v with stackMem := sm2 } := by
+  simp only [writeMem8Checked, ha]
+
+private theorem writeMem16Checked_withStackMem (st : MemState) (sm2 : Mem) (a : BitVec 64) (v : BitVec 16)
+    (ha : st.stackAlloc = 0) :
+    writeMem16Checked { st with stackMem := sm2 } a v =
+    { writeMem16Checked st a v with stackMem := sm2 } := by
+  simp only [writeMem16Checked, ha]
+
+private theorem writeMem32Checked_withStackMem (st : MemState) (sm2 : Mem) (a : BitVec 64) (v : BitVec 32)
+    (ha : st.stackAlloc = 0) :
+    writeMem32Checked { st with stackMem := sm2 } a v =
+    { writeMem32Checked st a v with stackMem := sm2 } := by
+  simp only [writeMem32Checked, ha]
+
+private theorem writeMem64Checked_withStackMem (st : MemState) (sm2 : Mem) (a v : BitVec 64)
+    (ha : st.stackAlloc = 0) :
+    writeMem64Checked { st with stackMem := sm2 } a v =
+    { writeMem64Checked st a v with stackMem := sm2 } := by
+  simp only [writeMem64Checked, ha]
+
+private theorem setReg64_nonRsp_stackFields (st : MemState) (r : Reg) (v : BitVec 64) (hr : r ≠ .rsp) :
+    (setReg64 st r v).rsp = st.rsp ∧
+    (setReg64 st r v).rsp0 = st.rsp0 ∧
+    (setReg64 st r v).rspDirty = st.rspDirty ∧
+    (setReg64 st r v).stack = st.stack ∧
+    (setReg64 st r v).stackAlloc = st.stackAlloc ∧
+    (setReg64 st r v).stackMem = st.stackMem := by
+  cases r with
+  | rsp => exact absurd rfl hr
+  | _ => exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem setReg8_nonRsp_stackFields (st : MemState) (r : Reg8) (v : BitVec 8)
+    (hr : reg8IsRsp r = false) :
+    (setReg8 st r v).rsp = st.rsp ∧
+    (setReg8 st r v).rsp0 = st.rsp0 ∧
+    (setReg8 st r v).rspDirty = st.rspDirty ∧
+    (setReg8 st r v).stack = st.stack ∧
+    (setReg8 st r v).stackAlloc = st.stackAlloc ∧
+    (setReg8 st r v).stackMem = st.stackMem := by
+  cases r with
+  | lo reg =>
+      have hne : reg ≠ .rsp := by intro h; subst h; simp at hr
+      exact setReg64_nonRsp_stackFields st reg _ hne
+  | hi reg =>
+      have hne : reg ≠ .rsp := by intro h; subst h; simp at hr
+      exact setReg64_nonRsp_stackFields st reg _ hne
+
+private theorem readMem8Checked_stackFields (st : MemState) (a : BitVec 64) :
+    (readMem8Checked st a).2.rsp = st.rsp ∧
+    (readMem8Checked st a).2.rsp0 = st.rsp0 ∧
+    (readMem8Checked st a).2.rspDirty = st.rspDirty ∧
+    (readMem8Checked st a).2.stack = st.stack ∧
+    (readMem8Checked st a).2.stackAlloc = st.stackAlloc ∧
+    (readMem8Checked st a).2.stackMem = st.stackMem := by
+  unfold readMem8Checked; cases st.stackAlloc <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem readMem16Checked_stackFields (st : MemState) (a : BitVec 64) :
+    (readMem16Checked st a).2.rsp = st.rsp ∧
+    (readMem16Checked st a).2.rsp0 = st.rsp0 ∧
+    (readMem16Checked st a).2.rspDirty = st.rspDirty ∧
+    (readMem16Checked st a).2.stack = st.stack ∧
+    (readMem16Checked st a).2.stackAlloc = st.stackAlloc ∧
+    (readMem16Checked st a).2.stackMem = st.stackMem := by
+  unfold readMem16Checked; cases st.stackAlloc <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem readMem32Checked_stackFields (st : MemState) (a : BitVec 64) :
+    (readMem32Checked st a).2.rsp = st.rsp ∧
+    (readMem32Checked st a).2.rsp0 = st.rsp0 ∧
+    (readMem32Checked st a).2.rspDirty = st.rspDirty ∧
+    (readMem32Checked st a).2.stack = st.stack ∧
+    (readMem32Checked st a).2.stackAlloc = st.stackAlloc ∧
+    (readMem32Checked st a).2.stackMem = st.stackMem := by
+  unfold readMem32Checked; cases st.stackAlloc <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem readMem64Checked_stackFields (st : MemState) (a : BitVec 64) :
+    (readMem64Checked st a).2.rsp = st.rsp ∧
+    (readMem64Checked st a).2.rsp0 = st.rsp0 ∧
+    (readMem64Checked st a).2.rspDirty = st.rspDirty ∧
+    (readMem64Checked st a).2.stack = st.stack ∧
+    (readMem64Checked st a).2.stackAlloc = st.stackAlloc ∧
+    (readMem64Checked st a).2.stackMem = st.stackMem := by
+  unfold readMem64Checked; cases st.stackAlloc <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem writeMem8Checked_stackFields0 (st : MemState) (a : BitVec 64)
+    (ha : st.stackAlloc = 0) (v : BitVec 8) :
+    (writeMem8Checked st a v).rsp = st.rsp ∧
+    (writeMem8Checked st a v).rsp0 = st.rsp0 ∧
+    (writeMem8Checked st a v).rspDirty = st.rspDirty ∧
+    (writeMem8Checked st a v).stack = st.stack ∧
+    (writeMem8Checked st a v).stackAlloc = 0 ∧
+    (writeMem8Checked st a v).stackMem = st.stackMem := by
+  simp [writeMem8Checked, ha]
+
+private theorem writeMem16Checked_stackFields0 (st : MemState) (a : BitVec 64)
+    (ha : st.stackAlloc = 0) (v : BitVec 16) :
+    (writeMem16Checked st a v).rsp = st.rsp ∧
+    (writeMem16Checked st a v).rsp0 = st.rsp0 ∧
+    (writeMem16Checked st a v).rspDirty = st.rspDirty ∧
+    (writeMem16Checked st a v).stack = st.stack ∧
+    (writeMem16Checked st a v).stackAlloc = 0 ∧
+    (writeMem16Checked st a v).stackMem = st.stackMem := by
+  simp [writeMem16Checked, ha]
+
+private theorem writeMem32Checked_stackFields0 (st : MemState) (a : BitVec 64)
+    (ha : st.stackAlloc = 0) (v : BitVec 32) :
+    (writeMem32Checked st a v).rsp = st.rsp ∧
+    (writeMem32Checked st a v).rsp0 = st.rsp0 ∧
+    (writeMem32Checked st a v).rspDirty = st.rspDirty ∧
+    (writeMem32Checked st a v).stack = st.stack ∧
+    (writeMem32Checked st a v).stackAlloc = 0 ∧
+    (writeMem32Checked st a v).stackMem = st.stackMem := by
+  simp [writeMem32Checked, ha]
+
+private theorem writeMem64Checked_stackFields0 (st : MemState) (a : BitVec 64)
+    (ha : st.stackAlloc = 0) (v : BitVec 64) :
+    (writeMem64Checked st a v).rsp = st.rsp ∧
+    (writeMem64Checked st a v).rsp0 = st.rsp0 ∧
+    (writeMem64Checked st a v).rspDirty = st.rspDirty ∧
+    (writeMem64Checked st a v).stack = st.stack ∧
+    (writeMem64Checked st a v).stackAlloc = 0 ∧
+    (writeMem64Checked st a v).stackMem = st.stackMem := by
+  simp [writeMem64Checked, ha]
+
+private theorem setReg64_nonRsp_all (st : MemState) (r : Reg) (hr : r ≠ .rsp) (ha : st.stackAlloc = 0)
+    (v : BitVec 64) :
+    (setReg64 st r v).rsp = st.rsp ∧ (setReg64 st r v).rsp0 = st.rsp0 ∧
+    (setReg64 st r v).rspDirty = st.rspDirty ∧ (setReg64 st r v).stack = st.stack ∧
+    (setReg64 st r v).stackAlloc = 0 ∧ (setReg64 st r v).stackMem = st.stackMem := by
+  have hf := setReg64_nonRsp_stackFields st r v hr
+  exact ⟨hf.1, hf.2.1, hf.2.2.1, hf.2.2.2.1, hf.2.2.2.2.1.trans ha, hf.2.2.2.2.2⟩
+
+private theorem setReg32_nonRsp_all (st : MemState) (r : Reg) (hr : r ≠ .rsp) (ha : st.stackAlloc = 0)
+    (v : BitVec 32) :
+    (setReg32 st r v).rsp = st.rsp ∧ (setReg32 st r v).rsp0 = st.rsp0 ∧
+    (setReg32 st r v).rspDirty = st.rspDirty ∧ (setReg32 st r v).stack = st.stack ∧
+    (setReg32 st r v).stackAlloc = 0 ∧ (setReg32 st r v).stackMem = st.stackMem :=
+  setReg64_nonRsp_all st r hr ha _
+
+private theorem setReg16_nonRsp_all (st : MemState) (r : Reg) (hr : r ≠ .rsp) (ha : st.stackAlloc = 0)
+    (v : BitVec 16) :
+    (setReg16 st r v).rsp = st.rsp ∧ (setReg16 st r v).rsp0 = st.rsp0 ∧
+    (setReg16 st r v).rspDirty = st.rspDirty ∧ (setReg16 st r v).stack = st.stack ∧
+    (setReg16 st r v).stackAlloc = 0 ∧ (setReg16 st r v).stackMem = st.stackMem :=
+  setReg64_nonRsp_all st r hr ha _
+
+private theorem setReg8_nonRsp_all (st : MemState) (r : Reg8) (hr : reg8IsRsp r = false) (ha : st.stackAlloc = 0)
+    (v : BitVec 8) :
+    (setReg8 st r v).rsp = st.rsp ∧ (setReg8 st r v).rsp0 = st.rsp0 ∧
+    (setReg8 st r v).rspDirty = st.rspDirty ∧ (setReg8 st r v).stack = st.stack ∧
+    (setReg8 st r v).stackAlloc = 0 ∧ (setReg8 st r v).stackMem = st.stackMem := by
+  have hf := setReg8_nonRsp_stackFields st r v hr
+  exact ⟨hf.1, hf.2.1, hf.2.2.1, hf.2.2.2.1, hf.2.2.2.2.1.trans ha, hf.2.2.2.2.2⟩
+
+set_option maxHeartbeats 1200000 in
+/-- Any instruction satisfying `instrNonStackSafe ins = true` executes identically modulo
+an arbitrary `stackMem` replacement `sm2` whenever `st.stackAlloc = 0`, and leaves
+`rsp`, `rsp0`, `rspDirty`, `stack`, `stackAlloc`, and `stackMem` completely unchanged. -/
+private theorem execMemInstr_nonStackSafe_sim (st st' : MemState) (sm2 : Mem) (ins : X86MemInstr)
+    (hsafe : instrNonStackSafe ins = true)
+    (ha : st.stackAlloc = 0)
+    (hex : execMemInstr st ins = some st') :
+    execMemInstr { st with stackMem := sm2 } ins = some { st' with stackMem := sm2 } ∧
+    st'.rsp = st.rsp ∧ st'.rsp0 = st.rsp0 ∧ st'.rspDirty = st.rspDirty ∧
+    st'.stack = st.stack ∧ st'.stackAlloc = 0 ∧ st'.stackMem = st.stackMem := by
+  cases ins with
+  | movRR sz dst src =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by rw [getReg32_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by rw [getReg64_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | movImm sz dst imm =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by rw [setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by rw [setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | mov8RR dst src =>
+      simp only [instrNonStackSafe, Bool.not_eq_true'] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by rw [getReg8_withStackMem, setReg8_withStackMem], setReg8_nonRsp_all st dst hsafe ha _⟩
+  | mov8Imm dst imm =>
+      simp only [instrNonStackSafe, Bool.not_eq_true'] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by rw [setReg8_withStackMem], setReg8_nonRsp_all st dst hsafe ha _⟩
+  | movzx8 dst src =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by rw [getReg8_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | movzx16 dst src =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by rw [getReg16_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | movsx8 sz dst src =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by rw [getReg8_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by rw [getReg8_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | movsx16 sz dst src =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by rw [getReg16_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by rw [getReg16_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | movsxd dst src =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by rw [getReg32_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | lea sz dst ea =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by rw [evalMemAddr_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by rw [evalMemAddr_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | aluRR sz op dst src =>
+      simp only [instrNonStackSafe, Bool.or_eq_true, beq_iff_eq, bne_iff_ne] at hsafe
+      cases sz <;> cases op <;> simp only [execMemInstr] at hex ⊢
+      all_goals
+        first
+        | (simp only [Option.some.injEq] at hex; subst hex
+           first
+           | exact ⟨by simp only [getReg32_withStackMem, getReg64_withStackMem], rfl, rfl, rfl, rfl, ha, rfl⟩
+           | (have hne : dst ≠ .rsp := by rcases hsafe with h | h <;> first | exact h | cases h
+              exact ⟨by simp only [getReg32_withStackMem, getReg64_withStackMem, setReg32_withStackMem, setReg64_withStackMem],
+                by first | exact setReg32_nonRsp_all st dst hne ha _ | exact setReg64_nonRsp_all st dst hne ha _⟩))
+        | (have hne : dst ≠ .rsp := by rcases hsafe with h | h <;> first | exact h | cases h
+           cases hreg : regEqb dst src <;> simp only [hreg, Option.some.injEq] at hex ⊢ <;> subst hex
+           · exact ⟨by simp only [getReg32_withStackMem, getReg64_withStackMem, setReg32_withStackMem, setReg64_withStackMem],
+               by first | exact setReg32_nonRsp_all st dst hne ha _ | exact setReg64_nonRsp_all st dst hne ha _⟩
+           · exact ⟨by simp only [setReg64_withStackMem], setReg64_nonRsp_all st dst hne ha _⟩)
+  | aluRI sz op dst imm =>
+      simp only [instrNonStackSafe, Bool.or_eq_true, beq_iff_eq, bne_iff_ne] at hsafe
+      cases sz <;> cases op <;> cases dst <;> simp only [execMemInstr] at hex ⊢
+      all_goals
+        first
+        | (simp only [Option.some.injEq] at hex; subst hex
+           exact ⟨by simp only [getReg32, getReg64, setReg32, setReg64], rfl, rfl, rfl, rfl, ha, rfl⟩)
+        | (rcases hsafe with h | h <;> first | cases h | exact absurd rfl h)
+  | alu8RR op dst src =>
+      simp only [instrNonStackSafe, Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true'] at hsafe
+      cases op <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      all_goals
+        first
+        | exact ⟨by simp only [getReg8_withStackMem], rfl, rfl, rfl, rfl, ha, rfl⟩
+        | (have hnr : reg8IsRsp dst = false := by rcases hsafe with h | h <;> first | exact h | cases h
+           exact ⟨by simp only [getReg8_withStackMem, setReg8_withStackMem], setReg8_nonRsp_all st dst hnr ha _⟩)
+  | alu8RI op dst imm =>
+      simp only [instrNonStackSafe, Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true'] at hsafe
+      cases op <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      all_goals
+        first
+        | exact ⟨by simp only [getReg8_withStackMem], rfl, rfl, rfl, rfl, ha, rfl⟩
+        | (have hnr : reg8IsRsp dst = false := by rcases hsafe with h | h <;> first | exact h | cases h
+           exact ⟨by simp only [getReg8_withStackMem, setReg8_withStackMem], setReg8_nonRsp_all st dst hnr ha _⟩)
+  | testRR sz _ _ =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex <;>
+        exact ⟨by simp only [getReg32_withStackMem, getReg64_withStackMem], rfl, rfl, rfl, rfl, ha, rfl⟩
+  | testRI sz _ _ =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex <;>
+        exact ⟨by simp only [getReg32_withStackMem, getReg64_withStackMem], rfl, rfl, rfl, rfl, ha, rfl⟩
+  | test8RR _ _ =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by simp only [getReg8_withStackMem], rfl, rfl, rfl, rfl, ha, rfl⟩
+  | test8RI _ _ =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by simp only [getReg8_withStackMem], rfl, rfl, rfl, rfl, ha, rfl⟩
+  | imul2 sz dst _ =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by simp only [getReg32_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by simp only [getReg64_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | imul3 sz dst _ _ =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by simp only [getReg32_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by simp only [getReg64_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | neg sz dst =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by simp only [getReg32_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by simp only [getReg64_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | neg8 dst =>
+      simp only [instrNonStackSafe, Bool.not_eq_true'] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by simp only [getReg8_withStackMem, setReg8_withStackMem], setReg8_nonRsp_all st dst hsafe ha _⟩
+  | not sz dst =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by simp only [getReg32_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by simp only [getReg64_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | not8 dst =>
+      simp only [instrNonStackSafe, Bool.not_eq_true'] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by simp only [getReg8_withStackMem, setReg8_withStackMem], setReg8_nonRsp_all st dst hsafe ha _⟩
+  | inc sz dst =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by simp only [getReg32_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by simp only [getReg64_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | dec sz dst =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by simp only [getReg32_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by simp only [getReg64_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | inc8 dst =>
+      simp only [instrNonStackSafe, Bool.not_eq_true'] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by simp only [getReg8_withStackMem, setReg8_withStackMem], setReg8_nonRsp_all st dst hsafe ha _⟩
+  | dec8 dst =>
+      simp only [instrNonStackSafe, Bool.not_eq_true'] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by simp only [getReg8_withStackMem, setReg8_withStackMem], setReg8_nonRsp_all st dst hsafe ha _⟩
+  | shift sz op dst cnt =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by simp only [getReg16_withStackMem, execShift16_withStackMem, setReg16_withStackMem], setReg16_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by simp only [getReg32_withStackMem, execShift32_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · exact ⟨by simp only [getReg64_withStackMem, execShift64_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | cmov sz cc dst src =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr] at hex ⊢
+      · cases hc : evalCond cc st.flags <;> simp only [hc, Option.some.injEq] at hex ⊢
+        · cases hex
+        · subst hex; exact ⟨by simp only [getReg32_withStackMem, setReg32_withStackMem], setReg32_nonRsp_all st dst hsafe ha _⟩
+      · cases hc : evalCond cc st.flags <;> simp only [hc, Option.some.injEq] at hex ⊢
+        · cases hex
+        · subst hex; exact ⟨by simp only [getReg64_withStackMem, setReg64_withStackMem], setReg64_nonRsp_all st dst hsafe ha _⟩
+  | setcc cc dst =>
+      simp only [instrNonStackSafe, Bool.not_eq_true'] at hsafe
+      simp only [execMemInstr] at hex ⊢
+      cases hc : evalCond cc st.flags <;> simp only [hc, Option.some.injEq] at hex ⊢
+      · cases hex
+      · subst hex; exact ⟨by simp only [setReg8_withStackMem], setReg8_nonRsp_all st dst hsafe ha _⟩
+  | load sz dst ea =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+        have hf := setReg32_nonRsp_all (readMem32Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha) (readMem32Checked st (evalMemAddr st ea)).1
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, setReg32_withStackMem],
+          hf.1.trans hr.1, hf.2.1.trans hr.2.1, hf.2.2.1.trans hr.2.2.1,
+          hf.2.2.2.1.trans hr.2.2.2.1, hf.2.2.2.2.1, hf.2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+        have hf := setReg64_nonRsp_all (readMem64Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha) (readMem64Checked st (evalMemAddr st ea)).1
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, setReg64_withStackMem],
+          hf.1.trans hr.1, hf.2.1.trans hr.2.1, hf.2.2.1.trans hr.2.2.1,
+          hf.2.2.2.1.trans hr.2.2.2.1, hf.2.2.2.2.1, hf.2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | load16 dst ea =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      have hr := readMem16Checked_stackFields st (evalMemAddr st ea)
+      have hf := setReg16_nonRsp_all (readMem16Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha) (readMem16Checked st (evalMemAddr st ea)).1
+      exact ⟨by rw [evalMemAddr_withStackMem, readMem16Checked_withStackMem _ _ _ ha, setReg16_withStackMem],
+        hf.1.trans hr.1, hf.2.1.trans hr.2.1, hf.2.2.1.trans hr.2.2.1,
+        hf.2.2.2.1.trans hr.2.2.2.1, hf.2.2.2.2.1, hf.2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | load8 dst ea =>
+      simp only [instrNonStackSafe, Bool.not_eq_true'] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+      have hf := setReg8_nonRsp_all (readMem8Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha) (readMem8Checked st (evalMemAddr st ea)).1
+      exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, setReg8_withStackMem],
+        hf.1.trans hr.1, hf.2.1.trans hr.2.1, hf.2.2.1.trans hr.2.2.1,
+        hf.2.2.2.1.trans hr.2.2.2.1, hf.2.2.2.2.1, hf.2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | loadZx8 dst ea =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+      have hf := setReg64_nonRsp_all (readMem8Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+      exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, setReg64_withStackMem],
+        (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+        (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | loadZx16 dst ea =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      have hr := readMem16Checked_stackFields st (evalMemAddr st ea)
+      have hf := setReg64_nonRsp_all (readMem16Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+      exact ⟨by rw [evalMemAddr_withStackMem, readMem16Checked_withStackMem _ _ _ ha, setReg64_withStackMem],
+        (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+        (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | loadSx8 sz dst ea =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+        have hf := setReg32_nonRsp_all (readMem8Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, setReg32_withStackMem],
+          (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+          (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+        have hf := setReg64_nonRsp_all (readMem8Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, setReg64_withStackMem],
+          (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+          (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | loadSx16 sz dst ea =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · have hr := readMem16Checked_stackFields st (evalMemAddr st ea)
+        have hf := setReg32_nonRsp_all (readMem16Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem16Checked_withStackMem _ _ _ ha, setReg32_withStackMem],
+          (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+          (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · have hr := readMem16Checked_stackFields st (evalMemAddr st ea)
+        have hf := setReg64_nonRsp_all (readMem16Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem16Checked_withStackMem _ _ _ ha, setReg64_withStackMem],
+          (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+          (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | loadSxd dst ea =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+      have hf := setReg64_nonRsp_all (readMem32Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+      exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, setReg64_withStackMem],
+        (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+        (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | store sz ea src =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by rw [evalMemAddr_withStackMem, getReg32_withStackMem, writeMem32Checked_withStackMem _ _ _ _ ha],
+          writeMem32Checked_stackFields0 st _ ha _⟩
+      · exact ⟨by rw [evalMemAddr_withStackMem, getReg64_withStackMem, writeMem64Checked_withStackMem _ _ _ _ ha],
+          writeMem64Checked_stackFields0 st _ ha _⟩
+  | store16 ea src =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by rw [evalMemAddr_withStackMem, getReg16_withStackMem, writeMem16Checked_withStackMem _ _ _ _ ha],
+        writeMem16Checked_stackFields0 st _ ha _⟩
+  | store8 ea src =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by rw [evalMemAddr_withStackMem, getReg8_withStackMem, writeMem8Checked_withStackMem _ _ _ _ ha],
+        writeMem8Checked_stackFields0 st _ ha _⟩
+  | storeImm sz ea imm =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · exact ⟨by rw [evalMemAddr_withStackMem, writeMem32Checked_withStackMem _ _ _ _ ha],
+          writeMem32Checked_stackFields0 st _ ha _⟩
+      · exact ⟨by rw [evalMemAddr_withStackMem, writeMem64Checked_withStackMem _ _ _ _ ha],
+          writeMem64Checked_stackFields0 st _ ha _⟩
+  | store16Imm ea imm =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by rw [evalMemAddr_withStackMem, writeMem16Checked_withStackMem _ _ _ _ ha],
+        writeMem16Checked_stackFields0 st _ ha _⟩
+  | store8Imm ea imm =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨by rw [evalMemAddr_withStackMem, writeMem8Checked_withStackMem _ _ _ _ ha],
+        writeMem8Checked_stackFields0 st _ ha _⟩
+  | aluRM sz op dst ea =>
+      simp only [instrNonStackSafe, Bool.or_eq_true, beq_iff_eq, bne_iff_ne] at hsafe
+      cases sz
+      · cases op with
+        | cmp =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, getReg32_withStackMem],
+              hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1.trans ha, hr.2.2.2.2.2⟩
+        | _ =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hne : dst ≠ .rsp := by rcases hsafe with h | h <;> first | exact h | cases h
+            have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+            have hf := setReg32_nonRsp_all (readMem32Checked st (evalMemAddr st ea)).2 dst hne (hr.2.2.2.2.1.trans ha)
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, getReg32_withStackMem, setReg32_withStackMem],
+              (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+              (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · cases op with
+        | cmp =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, getReg64_withStackMem],
+              hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1.trans ha, hr.2.2.2.2.2⟩
+        | _ =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hne : dst ≠ .rsp := by rcases hsafe with h | h <;> first | exact h | cases h
+            have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+            have hf := setReg64_nonRsp_all (readMem64Checked st (evalMemAddr st ea)).2 dst hne (hr.2.2.2.2.1.trans ha)
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, getReg64_withStackMem, setReg64_withStackMem],
+              (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+              (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | aluMR sz op ea src =>
+      cases sz
+      · cases op with
+        | cmp =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+            have ha1 : (readMem32Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, getReg32_withStackMem],
+              hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, ha1, hr.2.2.2.2.2⟩
+        | _ =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+            have ha1 : (readMem32Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+            have hw := writeMem32Checked_stackFields0 _ (evalMemAddr st ea) ha1
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, getReg32_withStackMem, writeMem32Checked_withStackMem _ _ _ _ ha1],
+              (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+              (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · cases op with
+        | cmp =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+            have ha1 : (readMem64Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, getReg64_withStackMem],
+              hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, ha1, hr.2.2.2.2.2⟩
+        | _ =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+            have ha1 : (readMem64Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+            have hw := writeMem64Checked_stackFields0 _ (evalMemAddr st ea) ha1
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, getReg64_withStackMem, writeMem64Checked_withStackMem _ _ _ _ ha1],
+              (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+              (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | aluMI sz op ea imm =>
+      cases sz
+      · cases op with
+        | cmp =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+            have ha1 : (readMem32Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha],
+              hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, ha1, hr.2.2.2.2.2⟩
+        | _ =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+            have ha1 : (readMem32Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+            have hw := writeMem32Checked_stackFields0 _ (evalMemAddr st ea) ha1
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, writeMem32Checked_withStackMem _ _ _ _ ha1],
+              (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+              (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · cases op with
+        | cmp =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+            have ha1 : (readMem64Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha],
+              hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, ha1, hr.2.2.2.2.2⟩
+        | _ =>
+            simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+            have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+            have ha1 : (readMem64Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+            have hw := writeMem64Checked_stackFields0 _ (evalMemAddr st ea) ha1
+            exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, writeMem64Checked_withStackMem _ _ _ _ ha1],
+              (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+              (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | alu8RM op dst ea =>
+      simp only [instrNonStackSafe, Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true'] at hsafe
+      cases op with
+      | cmp =>
+          simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+          have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+          exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, getReg8_withStackMem],
+            hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1.trans ha, hr.2.2.2.2.2⟩
+      | _ =>
+          simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+          have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+          have hnr : reg8IsRsp dst = false := by rcases hsafe with h | h <;> first | exact h | cases h
+          have hf := setReg8_nonRsp_all (readMem8Checked st (evalMemAddr st ea)).2 dst hnr (hr.2.2.2.2.1.trans ha)
+          exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, getReg8_withStackMem, setReg8_withStackMem],
+            (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+            (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | alu8MR op ea src =>
+      cases op with
+      | cmp =>
+          simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+          have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+          have ha1 : (readMem8Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+          exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, getReg8_withStackMem],
+            hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, ha1, hr.2.2.2.2.2⟩
+      | _ =>
+          simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+          have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+          have ha1 : (readMem8Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+          have hw := writeMem8Checked_stackFields0 _ (evalMemAddr st ea) ha1
+          exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, getReg8_withStackMem, writeMem8Checked_withStackMem _ _ _ _ ha1],
+            (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+            (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | alu8MI op ea imm =>
+      cases op with
+      | cmp =>
+          simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+          have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+          have ha1 : (readMem8Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+          exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha],
+            hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, ha1, hr.2.2.2.2.2⟩
+      | _ =>
+          simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+          have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+          have ha1 : (readMem8Checked st (evalMemAddr st ea)).2.stackAlloc = 0 := hr.2.2.2.2.1.trans ha
+          have hw := writeMem8Checked_stackFields0 _ (evalMemAddr st ea) ha1
+          exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, writeMem8Checked_withStackMem _ _ _ _ ha1],
+            (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+            (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | testMR sz ea _ =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, getReg32_withStackMem],
+          hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1.trans ha, hr.2.2.2.2.2⟩
+      · have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, getReg64_withStackMem],
+          hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1.trans ha, hr.2.2.2.2.2⟩
+  | testMI sz ea _ =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha],
+          hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1.trans ha, hr.2.2.2.2.2⟩
+      · have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha],
+          hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1.trans ha, hr.2.2.2.2.2⟩
+  | test8MR ea _ =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+      exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, getReg8_withStackMem],
+        hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1.trans ha, hr.2.2.2.2.2⟩
+  | test8MI ea _ =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+      exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha],
+        hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1.trans ha, hr.2.2.2.2.2⟩
+  | incM sz ea =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+        have ha1 := hr.2.2.2.2.1.trans ha
+        have hw := writeMem32Checked_stackFields0 _ (evalMemAddr st ea) ha1
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, writeMem32Checked_withStackMem _ _ _ _ ha1],
+          (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+          (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+        have ha1 := hr.2.2.2.2.1.trans ha
+        have hw := writeMem64Checked_stackFields0 _ (evalMemAddr st ea) ha1
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, writeMem64Checked_withStackMem _ _ _ _ ha1],
+          (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+          (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | decM sz ea =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+        have ha1 := hr.2.2.2.2.1.trans ha
+        have hw := writeMem32Checked_stackFields0 _ (evalMemAddr st ea) ha1
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, writeMem32Checked_withStackMem _ _ _ _ ha1],
+          (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+          (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+        have ha1 := hr.2.2.2.2.1.trans ha
+        have hw := writeMem64Checked_stackFields0 _ (evalMemAddr st ea) ha1
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, writeMem64Checked_withStackMem _ _ _ _ ha1],
+          (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+          (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | inc8M ea =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+      have ha1 := hr.2.2.2.2.1.trans ha
+      have hw := writeMem8Checked_stackFields0 _ (evalMemAddr st ea) ha1
+      exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, writeMem8Checked_withStackMem _ _ _ _ ha1],
+        (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+        (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | dec8M ea =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+      have ha1 := hr.2.2.2.2.1.trans ha
+      have hw := writeMem8Checked_stackFields0 _ (evalMemAddr st ea) ha1
+      exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, writeMem8Checked_withStackMem _ _ _ _ ha1],
+        (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+        (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | negM sz ea =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+        have ha1 := hr.2.2.2.2.1.trans ha
+        have hw := writeMem32Checked_stackFields0 _ (evalMemAddr st ea) ha1
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, writeMem32Checked_withStackMem _ _ _ _ ha1],
+          (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+          (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+        have ha1 := hr.2.2.2.2.1.trans ha
+        have hw := writeMem64Checked_stackFields0 _ (evalMemAddr st ea) ha1
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, writeMem64Checked_withStackMem _ _ _ _ ha1],
+          (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+          (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | neg8M ea =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+      have ha1 := hr.2.2.2.2.1.trans ha
+      have hw := writeMem8Checked_stackFields0 _ (evalMemAddr st ea) ha1
+      exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, writeMem8Checked_withStackMem _ _ _ _ ha1],
+        (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+        (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | notM sz ea =>
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+        have ha1 := hr.2.2.2.2.1.trans ha
+        have hw := writeMem32Checked_stackFields0 _ (evalMemAddr st ea) ha1
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, writeMem32Checked_withStackMem _ _ _ _ ha1],
+          (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+          (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+        have ha1 := hr.2.2.2.2.1.trans ha
+        have hw := writeMem64Checked_stackFields0 _ (evalMemAddr st ea) ha1
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, writeMem64Checked_withStackMem _ _ _ _ ha1],
+          (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+          (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | not8M ea =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      have hr := readMem8Checked_stackFields st (evalMemAddr st ea)
+      have ha1 := hr.2.2.2.2.1.trans ha
+      have hw := writeMem8Checked_stackFields0 _ (evalMemAddr st ea) ha1
+      exact ⟨by rw [evalMemAddr_withStackMem, readMem8Checked_withStackMem _ _ _ ha, writeMem8Checked_withStackMem _ _ _ _ ha1],
+        (hw _).1.trans hr.1, (hw _).2.1.trans hr.2.1, (hw _).2.2.1.trans hr.2.2.1,
+        (hw _).2.2.2.1.trans hr.2.2.2.1, (hw _).2.2.2.2.1, (hw _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | imul2M sz dst ea =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+        have hf := setReg32_nonRsp_all (readMem32Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, getReg32_withStackMem, setReg32_withStackMem],
+          (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+          (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+        have hf := setReg64_nonRsp_all (readMem64Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, getReg64_withStackMem, setReg64_withStackMem],
+          (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+          (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | imul3M sz dst ea _ =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr, Option.some.injEq] at hex ⊢ <;> subst hex
+      · have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+        have hf := setReg32_nonRsp_all (readMem32Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha, setReg32_withStackMem],
+          (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+          (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+        have hf := setReg64_nonRsp_all (readMem64Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+        exact ⟨by rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha, setReg64_withStackMem],
+          (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+          (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | cmovM sz cc dst ea =>
+      simp only [instrNonStackSafe, bne_iff_ne] at hsafe
+      cases sz <;> simp only [execMemInstr] at hex ⊢
+      · have hr := readMem32Checked_stackFields st (evalMemAddr st ea)
+        rw [evalMemAddr_withStackMem, readMem32Checked_withStackMem _ _ _ ha]
+        cases hc : evalCond cc (readMem32Checked st (evalMemAddr st ea)).2.flags <;>
+          simp only [hc, Option.some.injEq] at hex ⊢
+        · cases hex
+        · subst hex
+          have hf := setReg32_nonRsp_all (readMem32Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+          exact ⟨by rw [getReg32_withStackMem, setReg32_withStackMem],
+            (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+            (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+      · have hr := readMem64Checked_stackFields st (evalMemAddr st ea)
+        rw [evalMemAddr_withStackMem, readMem64Checked_withStackMem _ _ _ ha]
+        cases hc : evalCond cc (readMem64Checked st (evalMemAddr st ea)).2.flags <;>
+          simp only [hc, Option.some.injEq] at hex ⊢
+        · cases hex
+        · subst hex
+          have hf := setReg64_nonRsp_all (readMem64Checked st (evalMemAddr st ea)).2 dst hsafe (hr.2.2.2.2.1.trans ha)
+          exact ⟨by rw [getReg64_withStackMem, setReg64_withStackMem],
+            (hf _).1.trans hr.1, (hf _).2.1.trans hr.2.1, (hf _).2.2.1.trans hr.2.2.1,
+            (hf _).2.2.2.1.trans hr.2.2.2.1, (hf _).2.2.2.2.1, (hf _).2.2.2.2.2.trans hr.2.2.2.2.2⟩
+  | setccM cc ea =>
+      simp only [execMemInstr] at hex ⊢
+      cases hc : evalCond cc st.flags <;> simp only [hc, Option.some.injEq] at hex ⊢
+      · cases hex
+      · subst hex
+        exact ⟨by rw [evalMemAddr_withStackMem, writeMem8Checked_withStackMem _ _ _ _ ha],
+          writeMem8Checked_stackFields0 st _ ha _⟩
+  | nop =>
+      simp only [execMemInstr, Option.some.injEq] at hex ⊢; subst hex
+      exact ⟨rfl, rfl, rfl, rfl, rfl, ha, rfl⟩
+  | jcc _ _ | jmp _ | push _ | pop _ | ret =>
+      simp [instrNonStackSafe] at hsafe
+
+/-- Simulation invariant relating `st1` (starting from `emptyMem`) and `st2` (starting from
+arbitrary `stackMem0 : Mem`) for any `stackAlloc = 0` program with arbitrary balanced `push`/`pop`:
+all architectural fields match, `st1.rsp = st1.rsp0 - 8 * st1.stack.length`, and every live pushed
+qword slot in `st2.stackMem` agrees identically with `st1.stackMem`. -/
+def StackMemSim (st1 st2 : MemState) : Prop :=
+  st2 = { st1 with stackMem := st2.stackMem } ∧
+  st1.stackAlloc = 0 ∧
+  st1.stack.length ≤ 64 ∧
+  st1.rsp = st1.rsp0 - BitVec.ofNat 64 (8 * st1.stack.length) ∧
+  (∀ k : Nat, k < st1.stack.length →
+    readU64 st2.stackMem (st1.rsp0 - BitVec.ofNat 64 (8 * (k + 1))) =
+    readU64 st1.stackMem (st1.rsp0 - BitVec.ofNat 64 (8 * (k + 1))))
+
+private theorem stackMemSim_init (writable : List MemRange) (stackMem0 : Mem) (init : MemAbiInitState) :
+    StackMemSim (initMemStateFromAbi writable init)
+      (initMemStateFromAbiWithStack writable stackMem0 init) := by
+  refine ⟨rfl, rfl, Nat.zero_le 64, ?_, ?_⟩
+  · simp only [initMemStateFromAbi, List.length_nil, Nat.mul_zero, BitVec.sub_zero]
+  · intro k hk; simp [initMemStateFromAbi] at hk
+
+private theorem stackMemSim_push {st1 st2 st1' : MemState} {src : Reg}
+    (hsim : StackMemSim st1 st2)
+    (hex : execMemInstr st1 (.push src) = some st1') :
+    ∃ st2', execMemInstr st2 (.push src) = some st2' ∧
+      StackMemSim st1' st2' ∧
+      st1'.stack.length = st1.stack.length + 1 := by
+  rcases hsim with ⟨heq, ha, hlen, hrsp, hslots⟩
+  simp only [execMemInstr] at hex
+  cases hd : st1.rspDirty with
+  | true => simp [hd] at hex
+  | false =>
+      rw [hd, ha] at hex
+      cases hb : Nat.ble 64 st1.stack.length with
+      | true => simp [hb] at hex
+      | false =>
+          rw [hb] at hex
+          simp only [Option.some.injEq] at hex; subst hex
+          have hlt64 : st1.stack.length < 64 := by
+            have : ¬ (64 ≤ st1.stack.length) := by
+              intro hge
+              have : Nat.ble 64 st1.stack.length = true := Nat.ble_eq.mpr hge
+              rw [this] at hb; cases hb
+            omega
+          have hnewRsp : st1.rsp - 8#64 = st1.rsp0 - BitVec.ofNat 64 (8 * (st1.stack.length + 1)) := by
+            rw [hrsp]
+            have h8 : (8#64 : BitVec 64) = BitVec.ofNat 64 8 := rfl
+            rw [h8, X86_64MemSem.bv64_sub_sub_ofNat]
+            have hmul : 8 * st1.stack.length + 8 = 8 * (st1.stack.length + 1) := by omega
+            rw [hmul]
+          have hex2 : execMemInstr st2 (.push src) =
+              some { st1 with
+                rsp := st1.rsp - 8#64
+                stackMem := writeU64 st2.stackMem (st1.rsp - 8#64) (getReg64 st1 src)
+                stackAlloc := 0
+                rspDirty := false
+                stack := 0#64 :: st1.stack } := by
+            conv => lhs; rw [heq]
+            simp only [execMemInstr, hd, ha, hb]
+            cases src <;> rfl
+          refine ⟨_, hex2, ?_, rfl⟩
+          refine ⟨rfl, rfl, by simp only [List.length_cons]; omega, by simp only [List.length_cons]; exact hnewRsp, ?_⟩
+          intro k hk
+          simp only [List.length_cons] at hk
+          rw [hnewRsp]
+          by_cases htop : k = st1.stack.length
+          · subst htop
+            rw [X86_64MemSem.readU64_writeU64_same, X86_64MemSem.readU64_writeU64_same]
+          · have hklt : k < st1.stack.length := by omega
+            have hne : st1.stack.length + 1 ≠ k + 1 := by omega
+            rw [X86_64MemSem.readU64_writeU64_sub_disjoint_8 _ _ _ (st1.stack.length + 1) (k + 1) hne (by omega) (by omega)]
+            rw [X86_64MemSem.readU64_writeU64_sub_disjoint_8 _ _ _ (st1.stack.length + 1) (k + 1) hne (by omega) (by omega)]
+            exact hslots k hklt
+
+private theorem stackMemSim_pop {st1 st2 st1' : MemState} {dst : Reg}
+    (hnd : dst ≠ .rsp)
+    (hsim : StackMemSim st1 st2)
+    (hex : execMemInstr st1 (.pop dst) = some st1') :
+    ∃ st2', execMemInstr st2 (.pop dst) = some st2' ∧
+      StackMemSim st1' st2' ∧
+      st1'.stack.length + 1 = st1.stack.length := by
+  rcases hsim with ⟨heq, ha, hlen, hrsp, hslots⟩
+  simp only [execMemInstr] at hex
+  cases hd : st1.rspDirty with
+  | true => simp [hd] at hex
+  | false =>
+      rw [hd, ha] at hex
+      cases hs : st1.stack with
+      | nil => simp [hs] at hex
+      | cons _ rest =>
+          rw [hs] at hex hlen hrsp hslots
+          simp only [Option.some.injEq] at hex; subst hex
+          simp only [List.length_cons] at hlen hrsp hslots
+          have htop : readU64 st2.stackMem st1.rsp = readU64 st1.stackMem st1.rsp := by
+            rw [hrsp]
+            exact hslots rest.length (Nat.lt_succ_self rest.length)
+          have hnewRsp : st1.rsp + 8#64 = st1.rsp0 - BitVec.ofNat 64 (8 * rest.length) := by
+            rw [hrsp]
+            have h8 : (8#64 : BitVec 64) = BitVec.ofNat 64 8 := rfl
+            rw [h8, X86_64MemSem.bv64_sub_add_ofNat_le _ (8 * (rest.length + 1)) 8 (by omega)]
+            have hsub : 8 * (rest.length + 1) - 8 = 8 * rest.length := by omega
+            rw [hsub]
+          let base1 : MemState := { st1 with rsp := st1.rsp + 8#64, stackAlloc := 0, stack := rest, rspDirty := false }
+          have hex2 : execMemInstr st2 (.pop dst) =
+              some { setReg64 base1 dst (readU64 st1.stackMem st1.rsp) with stackMem := st2.stackMem } := by
+            conv => lhs; rw [heq]
+            simp only [execMemInstr, hd, ha, hs]
+            rw [htop]
+            exact congrArg Option.some (setReg64_withStackMem base1 st2.stackMem dst _)
+          have hf := setReg64_nonRsp_stackFields base1 dst (readU64 st1.stackMem st1.rsp) hnd
+          refine ⟨_, hex2, ?_, by rw [hf.2.2.2.1]; simp [base1]⟩
+          refine ⟨rfl, hf.2.2.2.2.1, by rw [hf.2.2.2.1]; dsimp only [base1]; omega, ?_, ?_⟩
+          · rw [hf.1, hf.2.1, hf.2.2.2.1]; exact hnewRsp
+          · intro k hk
+            rw [hf.2.2.2.1] at hk
+            rw [hf.2.1, hf.2.2.2.2.2]
+            exact hslots k (Nat.lt_trans hk (Nat.lt_succ_self rest.length))
+
+/-- Lookup the certified abstract push-depth at PC `pc` in a finite depth table. -/
+@[simp] def lookupPcDepth (depths : List (Nat × Nat)) (pc : Nat) : Option Nat :=
+  match depths with
+  | [] => none
+  | (p, d) :: rest => if Nat.beq p pc then some d else lookupPcDepth rest pc
+
+/-- Check one decoded instruction against a per-PC push-depth certificate and `stackBound`.
+Unreachable PCs (`lookupPcDepth = none`) are skipped; every reachable PC MUST satisfy
+`d * 8 ≤ stackBound`, `d ≤ 64`, and transition every successor PC to the exact expected depth. -/
+def checkInstrDepth (depths : List (Nat × Nat)) (stackBound : Nat) (di : DecodedMemInstr) : Bool :=
+  match lookupPcDepth depths di.offset with
+  | none => true
+  | some d =>
+      Nat.ble (d * 8) stackBound &&
+      Nat.ble d 64 &&
+      match di.instr with
+      | .ret => true
+      | .jmp target => lookupPcDepth depths target == some d
+      | .jcc _ target =>
+          lookupPcDepth depths target == some d &&
+          lookupPcDepth depths di.nextPc == some d
+      | .push _ =>
+          Nat.ble (d + 1) 64 &&
+          Nat.ble ((d + 1) * 8) stackBound &&
+          lookupPcDepth depths di.nextPc == some (d + 1)
+      | .pop dst =>
+          (dst != .rsp) &&
+          Nat.ble 1 d &&
+          lookupPcDepth depths di.nextPc == some (d - 1)
+      | other =>
+          instrNonStackSafe other &&
+          lookupPcDepth depths di.nextPc == some d
+
+/-- Decidable certificate checker verifying that PC `0` starts at depth `0` and every
+instruction in `prog` preserves push-depth consistency within `stackBound`. -/
+def checkPcDepths (prog : List DecodedMemInstr) (depths : List (Nat × Nat)) (stackBound : Nat) : Bool :=
+  (lookupPcDepth depths 0 == some 0) &&
+  prog.all (checkInstrDepth depths stackBound)
+
+/-- Untrusted worklist depth-table generator (its output is validated strictly by `checkPcDepths`). -/
+private def inferPcDepthsAux (prog : List DecodedMemInstr) :
+    Nat → List (Nat × Nat) → List (Nat × Nat) → List (Nat × Nat)
+  | 0, _, visited => visited
+  | _ + 1, [], visited => visited
+  | fuel + 1, (pc, d) :: work, visited =>
+      match lookupPcDepth visited pc with
+      | some _ => inferPcDepthsAux prog fuel work visited
+      | none =>
+          let visited' := (pc, d) :: visited
+          match findInstr prog pc with
+          | none => inferPcDepthsAux prog fuel work visited'
+          | some di =>
+              let nexts : List (Nat × Nat) :=
+                match di.instr with
+                | .ret => []
+                | .jmp target => [(target, d)]
+                | .jcc _ target => [(target, d), (di.nextPc, d)]
+                | .push _ => [(di.nextPc, d + 1)]
+                | .pop _ => [(di.nextPc, d - 1)]
+                | _ => [(di.nextPc, d)]
+              inferPcDepthsAux prog fuel (nexts ++ work) visited'
+
+/-- Infer candidate per-PC stack-depth table for `prog` starting from `(pc = 0, depth = 0)`. -/
+def inferPcDepths (prog : List DecodedMemInstr) : List (Nat × Nat) :=
+  inferPcDepthsAux prog (prog.length * 2 + 4) [(0, 0)] []
+
+/-- Top-level decidable static stack-bound checker for raw `.text` bytes (`R38-P1-1`). -/
+def checkUnboundedStackBound (bytes : List UInt8) (stackBound : Nat) : Bool :=
+  match decodeProgram bytes with
+  | none => false
+  | some prog => checkPcDepths prog (inferPcDepths prog) stackBound
+
+private theorem findInstr_mem_and_offset {prog : List DecodedMemInstr} {pc : Nat} {di : DecodedMemInstr}
+    (hf : findInstr prog pc = some di) :
+    di ∈ prog ∧ di.offset = pc := by
+  induction prog with
+  | nil => simp [findInstr] at hf
+  | cons x rest ih =>
+      simp only [findInstr] at hf
+      cases hbeq : Nat.beq x.offset pc
+      · rw [hbeq] at hf
+        rcases ih hf with ⟨hmem, hoff⟩
+        exact ⟨List.Mem.tail _ hmem, hoff⟩
+      · rw [hbeq] at hf
+        simp only [Option.some.injEq] at hf; subst hf
+        exact ⟨List.Mem.head _, Nat.eq_of_beq_eq_true hbeq⟩
+
+private theorem checkPcDepths_findInstr {prog : List DecodedMemInstr} {depths : List (Nat × Nat)}
+    {stackBound pc : Nat} {di : DecodedMemInstr}
+    (hchk : checkPcDepths prog depths stackBound = true)
+    (hf : findInstr prog pc = some di) :
+    checkInstrDepth depths stackBound di = true ∧ di.offset = pc := by
+  rcases findInstr_mem_and_offset hf with ⟨hmem, hoff⟩
+  simp only [checkPcDepths, Bool.and_eq_true, List.all_eq_true] at hchk
+  exact ⟨hchk.2 di hmem, hoff⟩
+
+private theorem checkInstrDepth_other_eq (depths : List (Nat × Nat)) (stackBound : Nat)
+    (di : DecodedMemInstr) (d : Nat)
+    (hl : lookupPcDepth depths di.offset = some d)
+    (hnb : di.instr.isBranchOrRet = false)
+    (hnp : ∀ r, di.instr ≠ .push r) (hnpo : ∀ r, di.instr ≠ .pop r) :
+    checkInstrDepth depths stackBound di =
+      (Nat.ble (d * 8) stackBound && Nat.ble d 64 &&
+       (instrNonStackSafe di.instr && (lookupPcDepth depths di.nextPc == some d))) := by
+  unfold checkInstrDepth
+  rw [hl]
+  cases h : di.instr <;>
+    simp only [h, X86MemInstr.isBranchOrRet, Bool.true_eq_false] at hnb
+  all_goals
+    first
+    | exact absurd h (hnp _)
+    | exact absurd h (hnpo _)
+    | rfl
+
+private theorem execMemLoop_of_other {f : Nat} {prog : List DecodedMemInstr} {pc : Nat}
+    {retAddr : BitVec 64} {st : MemState} {di : DecodedMemInstr}
+    (hf : findInstr prog pc = some di)
+    (hnb : di.instr.isBranchOrRet = false) :
+    execMemLoop (f + 1) prog pc retAddr st =
+      match execMemInstr st di.instr with
+      | none => none
+      | some st' => execMemLoop f prog di.nextPc retAddr st' := by
+  conv => lhs; unfold execMemLoop
+  rw [hf]; dsimp only
+  cases h : di.instr <;>
+    simp only [h, X86MemInstr.isBranchOrRet, Bool.true_eq_false] at hnb <;> rfl
+
+private theorem execMemLoopWithPeakAux_of_other {f : Nat} {prog : List DecodedMemInstr} {pc : Nat}
+    {retAddr : BitVec 64} {st : MemState} {curPeak : Nat} {di : DecodedMemInstr}
+    (hf : findInstr prog pc = some di)
+    (hnb : di.instr.isBranchOrRet = false) :
+    execMemLoopWithPeakAux (f + 1) prog pc retAddr st curPeak =
+      match execMemInstr st di.instr with
+      | none => none
+      | some st' => execMemLoopWithPeakAux f prog di.nextPc retAddr st' (Nat.max curPeak (curStackBytes st')) := by
+  conv => lhs; unfold execMemLoopWithPeakAux
+  rw [hf]; dsimp only
+  cases h : di.instr <;>
+    simp only [h, X86MemInstr.isBranchOrRet, Bool.true_eq_false] at hnb <;> rfl
+
+/-- **Master Pure-Kernel Stack-Aware Simulation Theorem (`execMemLoop_to_withPeak_of_checkPcDepths`)**:
+For any decoded program `prog` passing `checkPcDepths prog depths stackBound = true`, any clean
+execution `execMemLoop fuel prog pc retAddr st1 = some post` lifts directly to
+`execMemLoopWithPeakAux fuel prog pc retAddr st2 curPeak = some (post, peakStack)` with
+`peakStack ≤ stackBound` for EVERY simulating `st2` (arbitrary initial `stackMem0 : Mem`)!
+100% pure Lean 4.35 kernel (0 `bv_decide`, 0 `sorryAx`). -/
+theorem execMemLoop_to_withPeak_of_checkPcDepths
+    (fuel : Nat) (prog : List DecodedMemInstr) (depths : List (Nat × Nat))
+    (stackBound : Nat) (pc : Nat) (retAddr : BitVec 64)
+    (st1 st2 : MemState) (curPeak : Nat) (post : MemAbiPostState)
+    (hchk : checkPcDepths prog depths stackBound = true)
+    (hsim : StackMemSim st1 st2)
+    (hpc : lookupPcDepth depths pc = some st1.stack.length)
+    (hpeak : curPeak ≤ stackBound)
+    (hexec : execMemLoop fuel prog pc retAddr st1 = some post) :
+    ∃ peakStack,
+      execMemLoopWithPeakAux fuel prog pc retAddr st2 curPeak = some (post, peakStack) ∧
+      peakStack ≤ stackBound := by
+  induction fuel generalizing pc st1 st2 curPeak with
+  | zero => simp [execMemLoop] at hexec
+  | succ f ih =>
+      cases hf : findInstr prog pc with
+      | none =>
+          unfold execMemLoop at hexec
+          rw [hf] at hexec; cases hexec
+      | some di =>
+          rcases checkPcDepths_findInstr hchk hf with ⟨hdi, hoff⟩
+          have hl : lookupPcDepth depths di.offset = some st1.stack.length := by rw [hoff]; exact hpc
+          by_cases hret : di.instr = .ret
+          · unfold execMemLoop at hexec
+            unfold execMemLoopWithPeakAux
+            rw [hf] at hexec ⊢; dsimp only at hexec ⊢
+            rw [hret] at hexec ⊢; dsimp only at hexec ⊢
+            rcases hsim with ⟨heq, _, _, _, _⟩
+            cases hrd : st1.rspDirty <;> cases hstk : st1.stack <;> cases hsa : st1.stackAlloc
+            all_goals
+              simp only [hrd, hstk, hsa] at hexec
+              try cases hexec
+            have h2rd : st2.rspDirty = false := by rw [heq]; exact hrd
+            have h2stk : st2.stack = [] := by rw [heq]; exact hstk
+            have h2sa : st2.stackAlloc = 0 := by rw [heq]; exact hsa
+            have h2flt : st2.fault = st1.fault := by rw [heq]
+            simp only [h2rd, h2stk, h2sa, h2flt]
+            cases hflt : st1.fault
+            · simp only [hflt, Bool.cond_false, Option.some.injEq] at hexec ⊢
+              subst hexec
+              refine ⟨curPeak, ?_, hpeak⟩
+              rw [heq]
+            · simp only [hflt, Bool.cond_true] at hexec; cases hexec
+          · by_cases hjmp : ∃ target, di.instr = .jmp target
+            · rcases hjmp with ⟨target, hins⟩
+              unfold execMemLoop at hexec
+              unfold execMemLoopWithPeakAux
+              rw [hf] at hexec ⊢; dsimp only at hexec ⊢
+              rw [hins] at hexec ⊢; dsimp only at hexec ⊢
+              unfold checkInstrDepth at hdi
+              rw [hl, hins] at hdi
+              simp only [Bool.and_eq_true, beq_iff_eq] at hdi
+              exact ih target st1 st2 curPeak hsim hdi.2 hpeak hexec
+            · by_cases hjcc : ∃ cc target, di.instr = .jcc cc target
+              · rcases hjcc with ⟨cc, target, hins⟩
+                unfold execMemLoop at hexec
+                unfold execMemLoopWithPeakAux
+                rw [hf] at hexec ⊢; dsimp only at hexec ⊢
+                rw [hins] at hexec ⊢; dsimp only at hexec ⊢
+                unfold checkInstrDepth at hdi
+                rw [hl, hins] at hdi
+                simp only [Bool.and_eq_true, beq_iff_eq] at hdi
+                have hfl : st2.flags = st1.flags := by rw [hsim.1]
+                rw [hfl]
+                cases hc : evalCond cc st1.flags with
+                | none => rw [hc] at hexec; cases hexec
+                | some b =>
+                    rw [hc] at hexec
+                    cases b
+                    · exact ih di.nextPc st1 st2 curPeak hsim hdi.2.2 hpeak (by simpa using hexec)
+                    · exact ih target st1 st2 curPeak hsim hdi.2.1 hpeak (by simpa using hexec)
+              · have hnb : di.instr.isBranchOrRet = false := by
+                  cases h : di.instr <;> try rfl
+                  · exact absurd ⟨_, _, h⟩ hjcc
+                  · exact absurd ⟨_, h⟩ hjmp
+                  · exact absurd h hret
+                rw [execMemLoop_of_other hf hnb] at hexec
+                rw [execMemLoopWithPeakAux_of_other hf hnb]
+                by_cases hpush : ∃ src, di.instr = .push src
+                · rcases hpush with ⟨src, hins⟩
+                  rw [hins] at hexec ⊢
+                  unfold checkInstrDepth at hdi
+                  rw [hl, hins] at hdi
+                  simp only [Bool.and_eq_true, Nat.ble_eq, beq_iff_eq] at hdi
+                  cases hex1 : execMemInstr st1 (.push src) with
+                  | none => rw [hex1] at hexec; cases hexec
+                  | some st1' =>
+                      rw [hex1] at hexec
+                      rcases stackMemSim_push hsim hex1 with ⟨st2', hex2, hsim', hlen'⟩
+                      rw [hex2]
+                      have hnextPeak : Nat.max curPeak (curStackBytes st2') ≤ stackBound := by
+                        have hst2_stk : st2'.stack = st1'.stack := by rw [hsim'.1]
+                        have hst2_sa : st2'.stackAlloc = 0 := by rw [hsim'.1]; exact hsim'.2.1
+                        have hcur2 : curStackBytes st2' = (st1.stack.length + 1) * 8 := by
+                          simp only [curStackBytes, hst2_stk, hst2_sa, hlen', Nat.add_zero]
+                        rw [hcur2]
+                        exact Nat.max_le.mpr ⟨hpeak, hdi.2.1.2⟩
+                      have hpc' : lookupPcDepth depths di.nextPc = some st1'.stack.length := by
+                        rw [hlen']; exact hdi.2.2
+                      exact ih di.nextPc st1' st2' (Nat.max curPeak (curStackBytes st2')) hsim' hpc' hnextPeak hexec
+                · by_cases hpop : ∃ dst, di.instr = .pop dst
+                  · rcases hpop with ⟨dst, hins⟩
+                    rw [hins] at hexec ⊢
+                    unfold checkInstrDepth at hdi
+                    rw [hl, hins] at hdi
+                    simp only [Bool.and_eq_true, bne_iff_ne, Nat.ble_eq, beq_iff_eq] at hdi
+                    cases hex1 : execMemInstr st1 (.pop dst) with
+                    | none => rw [hex1] at hexec; cases hexec
+                    | some st1' =>
+                        rw [hex1] at hexec
+                        rcases stackMemSim_pop hdi.2.1.1 hsim hex1 with ⟨st2', hex2, hsim', hlen'⟩
+                        rw [hex2]
+                        have hnextPeak : Nat.max curPeak (curStackBytes st2') ≤ stackBound := by
+                          have hst2_stk : st2'.stack = st1'.stack := by rw [hsim'.1]
+                          have hst2_sa : st2'.stackAlloc = 0 := by rw [hsim'.1]; exact hsim'.2.1
+                          have hcur2 : curStackBytes st2' = st1'.stack.length * 8 := by
+                            simp only [curStackBytes, hst2_stk, hst2_sa, Nat.add_zero]
+                          rw [hcur2]
+                          have hcurLe : st1.stack.length * 8 ≤ stackBound := hdi.1.1
+                          exact Nat.max_le.mpr ⟨hpeak, by omega⟩
+                        have hpc' : lookupPcDepth depths di.nextPc = some st1'.stack.length := by
+                          have hsub : st1.stack.length - 1 = st1'.stack.length := by omega
+                          rw [← hsub]; exact hdi.2.2
+                        exact ih di.nextPc st1' st2' (Nat.max curPeak (curStackBytes st2')) hsim' hpc' hnextPeak hexec
+                  · have hnp : ∀ r, di.instr ≠ .push r := fun r hr => hpush ⟨r, hr⟩
+                    have hnpo : ∀ r, di.instr ≠ .pop r := fun r hr => hpop ⟨r, hr⟩
+                    rw [checkInstrDepth_other_eq depths stackBound di st1.stack.length hl hnb hnp hnpo] at hdi
+                    simp only [Bool.and_eq_true, Nat.ble_eq, beq_iff_eq] at hdi
+                    cases hex1 : execMemInstr st1 di.instr with
+                    | none => rw [hex1] at hexec; cases hexec
+                    | some st1' =>
+                        rw [hex1] at hexec
+                        rcases hsim with ⟨heq, ha, hlen, hrsp, hslots⟩
+                        rcases execMemInstr_nonStackSafe_sim st1 st1' st2.stackMem di.instr hdi.2.1 ha hex1 with
+                          ⟨hex2, hrsp', hrsp0', _, hstk', ha', hsm'⟩
+                        rw [heq, hex2]
+                        have hsim' : StackMemSim st1' { st1' with stackMem := st2.stackMem } :=
+                          ⟨rfl, ha', by rw [hstk']; exact hlen, by rw [hrsp', hrsp0', hstk']; exact hrsp,
+                            fun k hk => by rw [hrsp0', hsm']; rw [hstk'] at hk; exact hslots k hk⟩
+                        have hnextPeak : Nat.max curPeak (curStackBytes { st1' with stackMem := st2.stackMem }) ≤ stackBound := by
+                          have hcur2 : curStackBytes { st1' with stackMem := st2.stackMem } = st1.stack.length * 8 := by
+                            simp only [curStackBytes, hstk', ha', Nat.add_zero]
+                          rw [hcur2]
+                          exact Nat.max_le.mpr ⟨hpeak, hdi.1.1⟩
+                        have hpc' : lookupPcDepth depths di.nextPc = some st1'.stack.length := by
+                          rw [hstk']; exact hdi.2.2
+                        exact ih di.nextPc st1' { st1' with stackMem := st2.stackMem }
+                          (Nat.max curPeak (curStackBytes { st1' with stackMem := st2.stackMem }))
+                          hsim' hpc' hnextPeak hexec
+
+/-- **Certified Unbounded Stack-Aware Lifting Theorem (`memAbiRefinesUnbounded_to_stackAware`)**:
+Upgrades ANY `memAbiRefinesUnbounded` proof to full `memAbiRefinesUnboundedStackAware`
+(universally quantified over ALL arbitrary `stackMem0 : Mem` AND proving Lean-checked dynamic
+`peakStack ≤ stackBound`!) whenever `checkUnboundedStackBound bytes stackBound = true`.
+100% pure Lean 4.35 kernel (0 `bv_decide`, 0 `sorryAx`). -/
+theorem memAbiRefinesUnbounded_to_stackAware
+    {bytes : List UInt8}
+    {spec : MemAbiInitState → BitVec 64 → (BitVec 64 × Mem)}
+    {writable : MemAbiInitState → List MemRange}
+    {outBytes : BitVec 64} {stackBound : Nat} {fuelFn : Nat → Nat}
+    (href : memAbiRefinesUnbounded bytes spec writable outBytes fuelFn)
+    (hchk : checkUnboundedStackBound bytes stackBound = true) :
+    memAbiRefinesUnboundedStackAware bytes spec writable outBytes stackBound fuelFn := by
+  intro init stackMem0 n hpre _ _ _
+  rcases href init n hpre with
+    ⟨post, hexec, hrax, hmem, hfr, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
+  unfold checkUnboundedStackBound at hchk
+  unfold execX86MemAbi at hexec
+  unfold execX86MemAbiWithStack
+  cases hdec : decodeProgram bytes with
+  | none =>
+      rw [hdec] at hchk
+      cases hchk
+  | some prog =>
+      rw [hdec] at hchk hexec
+      simp only [execDecodedMemAbi] at hexec
+      simp only [execDecodedMemAbiWithStack, execMemLoopWithPeak]
+      have h0 : lookupPcDepth (inferPcDepths prog) 0 = some 0 := by
+        simp only [checkPcDepths, Bool.and_eq_true, beq_iff_eq] at hchk
+        exact hchk.1
+      rcases execMemLoop_to_withPeak_of_checkPcDepths
+          (fuelFn n.toNat) prog (inferPcDepths prog) stackBound 0 init.retAddr
+          (initMemStateFromAbi (writable init) init)
+          (initMemStateFromAbiWithStack (writable init) stackMem0 init)
+          0 post hchk (stackMemSim_init (writable init) stackMem0 init)
+          (by simpa [initMemStateFromAbi] using h0) (Nat.zero_le stackBound) hexec with
+        ⟨peakStack, hexPeak, hpeakLe⟩
+      exact ⟨post, peakStack, hexPeak, hpeakLe, hrax, hmem, hfr,
+        hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret⟩
+
+set_option maxRecDepth 4096 in
+/-- `R38-P1-1` End-to-End Stack-Aware Unbounded Refinement for `K1` baseline (`k1BaseBytes`,
+uses `push %rbx`/`pop %rbx`, `stackBound = 8`, arbitrary `stackMem0 : Mem`, ALL `n < 2^62`). -/
+theorem k1_base_unbounded_stack_aware :
+    memAbiRefinesUnboundedProgStackAware k1BaseBytes (k1BaseProg 0) 8#64 8 (linearFuel 32 32) :=
+  memAbiRefinesUnbounded_to_stackAware k1_base_unbounded_refines rfl
+
+set_option maxRecDepth 4096 in
+/-- `R38-P1-1` End-to-End Stack-Aware Unbounded Refinement for `K1` fast (`stackBound = 0`). -/
+theorem k1_fast_unbounded_stack_aware :
+    memAbiRefinesUnboundedProgStackAware k1FastBytes (k1FastProg 0) 8#64 0 (linearFuel 32 32) :=
+  memAbiRefinesUnbounded_to_stackAware k1_fast_unbounded_refines rfl
+
+set_option maxRecDepth 4096 in
+/-- `R38-P1-1` End-to-End Stack-Aware Unbounded Refinement for `K2` baseline (`stackBound = 0`). -/
+theorem k2_base_unbounded_stack_aware :
+    memAbiRefinesUnboundedProgStackAware k2BaseBytes (k2BaseProg 0) 8#64 0 (linearFuel 32 32) :=
+  memAbiRefinesUnbounded_to_stackAware k2_base_unbounded_refines rfl
+
+set_option maxRecDepth 4096 in
+/-- `R38-P1-1` End-to-End Stack-Aware Unbounded Refinement for `K2` fast (`stackBound = 0`). -/
+theorem k2_fast_unbounded_stack_aware :
+    memAbiRefinesUnboundedProgStackAware k2FastBytes (k2FastProg 0) 8#64 0 (linearFuel 32 32) :=
+  memAbiRefinesUnbounded_to_stackAware k2_fast_unbounded_refines rfl
+
+set_option maxRecDepth 4096 in
+/-- `R38-P1-1` End-to-End Stack-Aware Unbounded Refinement for `K3` baseline (`k3BaseBytes`,
+uses `push %rbp; push %r14; push %rbx` / `pop %rbx; pop %r14; pop %rbp`, `stackBound = 24`). -/
+theorem k3_base_unbounded_stack_aware :
+    memAbiRefinesUnboundedProgStackAware k3BaseBytes (k3BaseProg 0) 16#64 24 (linearFuel 32 32) :=
+  memAbiRefinesUnbounded_to_stackAware k3_base_unbounded_refines rfl
+
+set_option maxRecDepth 4096 in
+/-- `R38-P1-1` End-to-End Stack-Aware Unbounded Refinement for `K3` fast (`stackBound = 0`). -/
+theorem k3_fast_unbounded_stack_aware :
+    memAbiRefinesUnboundedProgStackAware k3FastBytes (k3FastProg 0) 16#64 0 (linearFuel 32 32) :=
+  memAbiRefinesUnbounded_to_stackAware k3_fast_unbounded_refines rfl
+
+/-- `R38-P1-1` Negative Soundness Theorem (pure kernel, 0 `bv_decide`):
+`k1BaseBytes` executes `push %rbx` on `n = 1` (reaching `peakStack = 8 > 0`), and therefore
+CANNOT satisfy `memAbiRefinesUnboundedProgStackAware` with `stackBound = 0` for ANY fuel function! -/
+theorem neg_k1_base_unbounded_stack_bound_0_refuted :
+    ∀ fuelFn : Nat → Nat,
+      ¬ memAbiRefinesUnboundedProgStackAware k1BaseBytes (k1BaseProg 0) 8#64 0 fuelFn := by
+  intro fuelFn h
+  let init1 := concreteUnboundedWitness 1#64 emptyMem
+  have hpre1 : unboundedPrecond init1 1#64 8#64 := by
+    simp only [unboundedPrecond, init1, concreteUnboundedWitness, defaultMemAbiInit]
+    exact ⟨trivial, by decide, trivial, by decide, by decide, by decide⟩
+  have hnw : noWrapB (init1.rsp0 - BitVec.ofNat 64 0, BitVec.ofNat 64 (0 + 8)) = true := by decide
+  have hd1 : rangesDisjointB (init1.rsp0 - BitVec.ofNat 64 0, BitVec.ofNat 64 (0 + 8)) (init1.rdi, 1#64) = true := by decide
+  have hd2 : rangesDisjointB (init1.rsp0 - BitVec.ofNat 64 0, BitVec.ofNat 64 (0 + 8)) (init1.rsi, 8#64) = true := by decide
+  rcases h init1 emptyMem 1#64 hpre1 hnw hd1 hd2 with ⟨post, peakStack, hexec, hpeak, _⟩
+  have hex64 : (execX86MemAbiWithStack k1BaseBytes [(init1.rsi, 8#64)] 64 emptyMem init1).map Prod.snd = some 8 := by
+    decide
+  have hexec_eq : execX86MemAbiWithStack k1BaseBytes [(init1.rsi, 8#64)] (fuelFn 1) emptyMem init1 = some (post, peakStack) := hexec
+  have hpeak8 : peakStack = 8 := by
+    -- Fuel monotonicity on `execMemLoopWithPeakAux`: any two terminating fuels produce identical `(post, peakStack)`!
+    have hdet : ∀ (f1 f2 : Nat) (prog : List DecodedMemInstr) (pc : Nat) (retAddr : BitVec 64)
+        (st : MemState) (curPeak : Nat) (r1 r2 : MemAbiPostState × Nat),
+        execMemLoopWithPeakAux f1 prog pc retAddr st curPeak = some r1 →
+        execMemLoopWithPeakAux f2 prog pc retAddr st curPeak = some r2 →
+        r1 = r2 := by
+      intro f1
+      induction f1 with
+      | zero => intro _ _ _ _ _ _ _ _ h1 _; simp [execMemLoopWithPeakAux] at h1
+      | succ f1 ih =>
+          intro f2 prog pc retAddr st curPeak r1 r2 h1 h2
+          cases f2 with
+          | zero => simp [execMemLoopWithPeakAux] at h2
+          | succ f2 =>
+              unfold execMemLoopWithPeakAux at h1 h2
+              cases hf : findInstr prog pc with
+              | none => rw [hf] at h1; cases h1
+              | some di =>
+                  by_cases hret : di.instr = .ret
+                  · rw [hf] at h1 h2; dsimp only at h1 h2
+                    rw [hret] at h1 h2; rw [h1] at h2; exact Option.some.inj h2
+                  · by_cases hjmp : ∃ target, di.instr = .jmp target
+                    · rcases hjmp with ⟨target, hins⟩
+                      rw [hf] at h1 h2; dsimp only at h1 h2; rw [hins] at h1 h2
+                      exact ih f2 prog target retAddr st curPeak r1 r2 h1 h2
+                    · by_cases hjcc : ∃ cc target, di.instr = .jcc cc target
+                      · rcases hjcc with ⟨cc, target, hins⟩
+                        rw [hf] at h1 h2; dsimp only at h1 h2; rw [hins] at h1 h2; dsimp only at h1 h2
+                        cases hc : evalCond cc st.flags with
+                        | none => rw [hc] at h1; cases h1
+                        | some b =>
+                            rw [hc] at h1 h2
+                            cases b
+                            · exact ih f2 prog di.nextPc retAddr st curPeak r1 r2 (by simpa using h1) (by simpa using h2)
+                            · exact ih f2 prog target retAddr st curPeak r1 r2 (by simpa using h1) (by simpa using h2)
+                      · have hnb : di.instr.isBranchOrRet = false := by
+                          cases h : di.instr <;> try rfl
+                          · exact absurd ⟨_, _, h⟩ hjcc
+                          · exact absurd ⟨_, h⟩ hjmp
+                          · exact absurd h hret
+                        have h1' : (match execMemInstr st di.instr with
+                            | none => none
+                            | some st' => execMemLoopWithPeakAux f1 prog di.nextPc retAddr st' (Nat.max curPeak (curStackBytes st'))) = some r1 := by
+                          rw [← execMemLoopWithPeakAux_of_other hf hnb]; exact h1
+                        have h2' : (match execMemInstr st di.instr with
+                            | none => none
+                            | some st' => execMemLoopWithPeakAux f2 prog di.nextPc retAddr st' (Nat.max curPeak (curStackBytes st'))) = some r2 := by
+                          rw [← execMemLoopWithPeakAux_of_other hf hnb]; exact h2
+                        cases hex : execMemInstr st di.instr with
+                        | none => rw [hex] at h1'; cases h1'
+                        | some st' =>
+                            rw [hex] at h1' h2'
+                            exact ih f2 prog di.nextPc retAddr st' (Nat.max curPeak (curStackBytes st')) r1 r2 h1' h2'
+    unfold execX86MemAbiWithStack at hexec_eq hex64
+    cases hdec : decodeProgram k1BaseBytes with
+    | none => rw [hdec] at hexec_eq; cases hexec_eq
+    | some prog =>
+        rw [hdec] at hexec_eq hex64
+        simp only [execDecodedMemAbiWithStack, execMemLoopWithPeak] at hexec_eq hex64
+        cases h64 : execMemLoopWithPeakAux 64 prog 0 init1.retAddr
+            (initMemStateFromAbiWithStack [(init1.rsi, 8#64)] emptyMem init1)
+            (curStackBytes (initMemStateFromAbiWithStack [(init1.rsi, 8#64)] emptyMem init1)) with
+        | none => rw [h64] at hex64; cases hex64
+        | some r64 =>
+            rw [h64] at hex64
+            simp only [Option.map_some, Option.some.injEq] at hex64
+            have heqr := hdet (fuelFn 1) 64 prog 0 init1.retAddr
+              (initMemStateFromAbiWithStack [(init1.rsi, 8#64)] emptyMem init1)
+              (curStackBytes (initMemStateFromAbiWithStack [(init1.rsi, 8#64)] emptyMem init1))
+              (post, peakStack) r64 hexec_eq h64
+            have := congrArg Prod.snd heqr
+            exact this.trans hex64
+  omega
 
 end X86_64LoopInv

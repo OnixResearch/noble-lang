@@ -627,11 +627,11 @@ Fails closed returning `none` if ANY flag inspected by `cc` is `none` (poison). 
           match op with
           | .shl =>
               let r := v <<< c
-              let cfOpt := if Nat.ble m 16 then some ((v >>> (16#16 - c)).getLsbD 0) else none
+              let cfOpt := if Nat.blt m 16 then some ((v >>> (16#16 - c)).getLsbD 0) else none
               (r, { zf := some (r == 0#16), sf := some r.msb, of := none, cf := cfOpt })
           | .shr =>
               let r := v >>> c
-              let cfOpt := if Nat.ble m 16 then some ((v >>> (c - 1#16)).getLsbD 0) else none
+              let cfOpt := if Nat.blt m 16 then some ((v >>> (c - 1#16)).getLsbD 0) else none
               (r, { zf := some (r == 0#16), sf := some r.msb, of := none, cf := cfOpt })
           | .sar =>
               let r := BitVec.sshiftRight' v c
@@ -654,7 +654,7 @@ Fails closed returning `none` if ANY flag inspected by `cc` is `none` (poison). 
           let r := v <<< c
           let cfBit := (v >>> (16#16 - c)).getLsbD 0
           let of1 := r.msb != cfBit
-          let cfDef := cond (BitVec.ule c 16#16) (some cfBit) none
+          let cfDef := cond (BitVec.ult c 16#16) (some cfBit) none
           let fl : Flags :=
             { zf := optCond isZero st.flags.zf (some (r == 0#16))
               sf := optCond isZero st.flags.sf (some r.msb)
@@ -664,7 +664,7 @@ Fails closed returning `none` if ANY flag inspected by `cc` is `none` (poison). 
       | .shr =>
           let r := v >>> c
           let cfBit := (v >>> (c - 1#16)).getLsbD 0
-          let cfDef := cond (BitVec.ule c 16#16) (some cfBit) none
+          let cfDef := cond (BitVec.ult c 16#16) (some cfBit) none
           let fl : Flags :=
             { zf := optCond isZero st.flags.zf (some (r == 0#16))
               sf := optCond isZero st.flags.sf (some r.msb)
@@ -1008,14 +1008,17 @@ instruction reads a poison (`none`) flag or if a stack push/pop overflows/underf
             | none => none
   | [] => none
 
-/-- Skip a ModRM (+ optional SIB + optional disp8/disp32) sequence for multi-byte `0F 1F` NOPs. -/
+/-- Skip a ModRM (+ optional SIB + optional disp8/disp32) sequence for multi-byte `0F 1F /0` NOPs.
+Intel SDM Vol. 2B (`NOP`): ONLY `reg == 0` (`/0`) is architectural NOP; `/1`..`/7` fail closed (`none`). -/
 @[simp] def skipModRM (bs : List UInt8) : Option (List UInt8) :=
   match bs with
   | m :: rest =>
       let mn := m.toNat
       let mod := mn / 64
+      let reg3 := (mn / 8) % 8
       let rm3 := mn % 8
-      if mod == 3 then some rest
+      if reg3 != 0 then none
+      else if mod == 3 then some rest
       else if rm3 == 4 then
         match rest with
         | sib :: rest1 =>
@@ -1892,5 +1895,73 @@ theorem pos_true_nops_decode :
     decodeOne 0 2 [0x66, 0x90] = some ({ offset := 0, nextPc := 2, instr := .nop }, []) ∧
     decodeOne 0 2 [0x48, 0x90] = some ({ offset := 0, nextPc := 2, instr := .nop }, []) :=
   ⟨rfl, rfl, rfl⟩
+
+/-! ## Round-39 Regression Theorems (`R38-P1-4` 16-bit Shift CF & `R38-P2-1` `0F 1F /0`, Pure Kernel) -/
+
+/-- `R38-P1-4` (imm): 16-bit `SHL` and `SHR` immediate counts `15`, `16`, `17` fed into `jb`:
+count `15` defines `CF = some ...` and `jb` succeeds; counts `16` and `17` poison `CF = none`
+and `jb` fails closed (`none`). `SAR` remains separate (`count = 16` still defines `CF`). -/
+theorem r38_p1_4_shift16_imm_cf_boundary :
+    -- shlw $15/$16/$17, %di; jb +2; xor %eax, %eax; ret (bit 1 of 0x0002 is shifted out at count 15 -> CF=true)
+    ((execShift16 .shl 0x0002#16 (.imm 15) (initStateFromAbi (defaultAbiInit 0x0002#64 0#64 0#64 0#64))).2.cf = some true) ∧
+    ((execX86Abi [0x66, 0xC1, 0xE7, 0x0F, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x0002#64 0#64 0#64 0#64)).isSome = true) ∧
+    ((execShift16 .shl 0x0002#16 (.imm 16) (initStateFromAbi (defaultAbiInit 0x0002#64 0#64 0#64 0#64))).2.cf = none) ∧
+    (execX86Abi [0x66, 0xC1, 0xE7, 0x10, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x0002#64 0#64 0#64 0#64) = none) ∧
+    ((execShift16 .shl 0x0002#16 (.imm 17) (initStateFromAbi (defaultAbiInit 0x0002#64 0#64 0#64 0#64))).2.cf = none) ∧
+    (execX86Abi [0x66, 0xC1, 0xE7, 0x11, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x0002#64 0#64 0#64 0#64) = none) ∧
+    -- shrw $15/$16/$17, %di; jb +2; xor %eax, %eax; ret (bit 14 of 0x4000 is shifted out at count 15 -> CF=true)
+    ((execShift16 .shr 0x4000#16 (.imm 15) (initStateFromAbi (defaultAbiInit 0x4000#64 0#64 0#64 0#64))).2.cf = some true) ∧
+    ((execX86Abi [0x66, 0xC1, 0xEF, 0x0F, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x4000#64 0#64 0#64 0#64)).isSome = true) ∧
+    ((execShift16 .shr 0x4000#16 (.imm 16) (initStateFromAbi (defaultAbiInit 0x4000#64 0#64 0#64 0#64))).2.cf = none) ∧
+    (execX86Abi [0x66, 0xC1, 0xEF, 0x10, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x4000#64 0#64 0#64 0#64) = none) ∧
+    ((execShift16 .shr 0x4000#16 (.imm 17) (initStateFromAbi (defaultAbiInit 0x4000#64 0#64 0#64 0#64))).2.cf = none) ∧
+    (execX86Abi [0x66, 0xC1, 0xEF, 0x11, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x4000#64 0#64 0#64 0#64) = none) ∧
+    -- sarw $16, %di remains defined (CF = sign bit)
+    ((execShift16 .sar 0x8000#16 (.imm 16) (initStateFromAbi (defaultAbiInit 0x8000#64 0#64 0#64 0#64))).2.cf = some true) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `R38-P1-4` (`CL`): 16-bit `SHL` and `SHR` via `%cl` for counts `15`, `16`, `17` fed into `jb`:
+count `15` defines `CF = some ...` and `jb` succeeds; counts `16` and `17` poison `CF = none`
+and `jb` fails closed (`none`). `SAR` remains separate (`count = 16` still defines `CF`). -/
+theorem r38_p1_4_shift16_cl_cf_boundary :
+    -- shlw %cl, %di; jb +2; xor %eax, %eax; ret
+    ((execShift16 .shl 0x0002#16 .cl (initStateFromAbi (defaultAbiInit 0x0002#64 0#64 0#64 15#64))).2.cf = some true) ∧
+    ((execX86Abi [0x66, 0xD3, 0xE7, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x0002#64 0#64 0#64 15#64)).isSome = true) ∧
+    ((execShift16 .shl 0x0002#16 .cl (initStateFromAbi (defaultAbiInit 0x0002#64 0#64 0#64 16#64))).2.cf = none) ∧
+    (execX86Abi [0x66, 0xD3, 0xE7, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x0002#64 0#64 0#64 16#64) = none) ∧
+    ((execShift16 .shl 0x0002#16 .cl (initStateFromAbi (defaultAbiInit 0x0002#64 0#64 0#64 17#64))).2.cf = none) ∧
+    (execX86Abi [0x66, 0xD3, 0xE7, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x0002#64 0#64 0#64 17#64) = none) ∧
+    -- shrw %cl, %di; jb +2; xor %eax, %eax; ret
+    ((execShift16 .shr 0x4000#16 .cl (initStateFromAbi (defaultAbiInit 0x4000#64 0#64 0#64 15#64))).2.cf = some true) ∧
+    ((execX86Abi [0x66, 0xD3, 0xEF, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x4000#64 0#64 0#64 15#64)).isSome = true) ∧
+    ((execShift16 .shr 0x4000#16 .cl (initStateFromAbi (defaultAbiInit 0x4000#64 0#64 0#64 16#64))).2.cf = none) ∧
+    (execX86Abi [0x66, 0xD3, 0xEF, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x4000#64 0#64 0#64 16#64) = none) ∧
+    ((execShift16 .shr 0x4000#16 .cl (initStateFromAbi (defaultAbiInit 0x4000#64 0#64 0#64 17#64))).2.cf = none) ∧
+    (execX86Abi [0x66, 0xD3, 0xEF, 0x72, 0x02, 0x31, 0xC0, 0xC3]
+        (defaultAbiInit 0x4000#64 0#64 0#64 17#64) = none) ∧
+    -- sarw %cl, %di with cl=16 remains defined
+    ((execShift16 .sar 0x8000#16 .cl (initStateFromAbi (defaultAbiInit 0x8000#64 0#64 0#64 16#64))).2.cf = some true) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `R38-P2-1`: Multi-byte NOP `0F 1F /0` requires ModRM `reg == 0`: `/1` encodings fail closed
+(`none`), while true `/0` encodings decode to `.nop`. -/
+theorem r38_p2_1_multibyte_nop_modrm_reg0 :
+    decodeOne 0 3 [0x0F, 0x1F, 0x08] = none ∧
+    decodeOne 0 4 [0x0F, 0x1F, 0x48, 0x00] = none ∧
+    decodeOne 0 5 [0x66, 0x0F, 0x1F, 0x48, 0x00] = none ∧
+    decodeOne 0 3 [0x0F, 0x1F, 0x00] = some ({ offset := 0, nextPc := 3, instr := .nop }, []) ∧
+    decodeOne 0 5 [0x0F, 0x1F, 0x44, 0x00, 0x00] = some ({ offset := 0, nextPc := 5, instr := .nop }, []) :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 end X86_64Sem
