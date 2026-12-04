@@ -580,14 +580,90 @@ pub fn validate_mem_proof_note_carrier(note: &NoblePccMemProofNote) -> Result<()
             }
         }
     }
-    if let Some(ProofScope::Bounded { lengths }) = &note.proof_scope {
-        validate_mem_bounded_lengths(lengths, true)?;
-        if lengths.iter().any(|&v| v > MAX_MEM_UNROLL as u64) {
+    if note.schema == PCC_MEM_PROOF_SCHEMA
+        && (note.proof_scope.is_some() || note.unbounded_loop_spec.is_some())
+    {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            "v2 memory proof note cannot carry v3 proof_scope/unbounded_loop_spec fields",
+        ));
+    }
+    if note.schema == PCC_MEM_PROOF_SCHEMA_V3 && note.proof_scope.is_none() {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            "v3 memory proof note requires explicit proof_scope",
+        ));
+    }
+    match &note.proof_scope {
+        Some(ProofScope::Bounded { lengths }) => {
+            validate_mem_bounded_lengths(lengths, true)?;
+            if lengths.iter().any(|&v| v > MAX_MEM_UNROLL as u64) {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_CARRIER_SYNTAX",
+                    "proof_scope.bounded lengths violate carrier bounds",
+                ));
+            }
+            // R43-P2-C: A v3 bounded note carries both `proof_scope.Bounded.lengths` and
+            // `bounded_lengths`; enforce exact fail-closed agreement (including rejecting empty
+            // `bounded_lengths` against explicit `proof_scope.Bounded.lengths`) AND `<= note.max_unroll`
+            // at the carrier boundary so a contradictory carrier can never survive parsing/encoding.
+            if &note.bounded_lengths != lengths {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                    format!(
+                        "proof_scope.Bounded lengths ({lengths:?}) disagree with note.bounded_lengths ({:?})",
+                        note.bounded_lengths
+                    ),
+                ));
+            }
+            if let Some(&bad_len) = lengths.iter().find(|&&v| v > note.max_unroll as u64) {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                    format!(
+                        "proof_scope.Bounded length {bad_len} exceeds note max_unroll ({})",
+                        note.max_unroll
+                    ),
+                ));
+            }
+            if note.unbounded_loop_spec.is_some() {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_CARRIER_SYNTAX",
+                    "proof_scope.Bounded note cannot carry unbounded_loop_spec",
+                ));
+            }
+        }
+        Some(ProofScope::LoopFree) => {
+            if !note.bounded_lengths.is_empty() {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                    format!(
+                        "proof_scope.LoopFree note must have empty bounded_lengths (got {:?})",
+                        note.bounded_lengths
+                    ),
+                ));
+            }
+            if note.unbounded_loop_spec.is_some() {
+                return Err(PccElfError::new(
+                    "E_PCC_INVALID_CARRIER_SYNTAX",
+                    "proof_scope.LoopFree note cannot carry unbounded_loop_spec",
+                ));
+            }
+        }
+        Some(ProofScope::Unbounded {
+            max_admissible_len: _,
+        }) if !note.bounded_lengths.is_empty() => {
             return Err(PccElfError::new(
-                "E_PCC_INVALID_CARRIER_SYNTAX",
-                "proof_scope.bounded lengths violate carrier bounds",
+                "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                format!(
+                    "proof_scope.Unbounded note must have empty bounded_lengths (got {:?})",
+                    note.bounded_lengths
+                ),
             ));
         }
+        Some(ProofScope::Unbounded {
+            max_admissible_len: _,
+        })
+        | None => {}
     }
     Ok(())
 }
@@ -6597,9 +6673,23 @@ pub fn run_verify_mem_pcc(
         )
     })?;
     let note_mode = match note.schema.as_str() {
-        PCC_MEM_PROOF_SCHEMA => ProofMode::Bounded,
-        PCC_MEM_PROOF_SCHEMA_V3 => match note.proof_scope {
-            Some(ProofScope::Unbounded { .. }) => {
+        PCC_MEM_PROOF_SCHEMA => {
+            if note.proof_scope.is_some() || note.unbounded_loop_spec.is_some() {
+                return Err(verify_fail(
+                    PccElfError::new(
+                        "E_PCC_INVALID_CARRIER_SYNTAX",
+                        "v2 memory proof note cannot carry v3 proof_scope/unbounded_loop_spec fields",
+                    ),
+                    Some(actual_text_blake3),
+                    Some(expected_ssa_blake3),
+                ));
+            }
+            ProofMode::Bounded
+        }
+        PCC_MEM_PROOF_SCHEMA_V3 => match &note.proof_scope {
+            Some(ProofScope::Unbounded {
+                max_admissible_len: _,
+            }) => {
                 if note
                     .unbounded_loop_spec
                     .as_ref()
@@ -6624,9 +6714,30 @@ pub fn run_verify_mem_pcc(
                     ProofMode::Unbounded
                 }
             }
-            _ => ProofMode::Bounded,
+            Some(ProofScope::Bounded { lengths: _ }) | Some(ProofScope::LoopFree) => {
+                ProofMode::Bounded
+            }
+            None => {
+                return Err(verify_fail(
+                    PccElfError::new(
+                        "E_PCC_INVALID_CARRIER_SYNTAX",
+                        "v3 `.note.noble.proof` requires explicit `proof_scope`",
+                    ),
+                    Some(actual_text_blake3),
+                    Some(expected_ssa_blake3),
+                ));
+            }
         },
-        _ => ProofMode::Bounded,
+        other => {
+            return Err(verify_fail(
+                PccElfError::new(
+                    "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
+                    format!("unexpected memory proof note schema `{other}`"),
+                ),
+                Some(actual_text_blake3),
+                Some(expected_ssa_blake3),
+            ));
+        }
     };
     let effective_mode = match args.proof_mode {
         Some(ProofMode::RespIndexAvx512) => {
@@ -6750,6 +6861,114 @@ pub fn run_verify_mem_pcc(
     // defaulted `[0, 1, 2, 4]` has `4 > 2`).
     if note_mode == ProofMode::Bounded {
         let note_eff_lengths = compute_effective_bounded_lengths(&ssa_fn, &note.bounded_lengths);
+        // R43-P2-C: For v3 bounded/loop-free notes, enforce strict fail-closed agreement between
+        // `note.proof_scope`, `ssa_fn.has_loop`, `note.bounded_lengths`, `note_eff_lengths`, and
+        // `note.max_unroll` BEFORE any caller override (`args.bounded_lengths` / `args.max_unroll`).
+        match &note.proof_scope {
+            Some(ProofScope::Bounded { lengths }) => {
+                if !ssa_fn.has_loop {
+                    return Err(verify_fail(
+                        PccElfError::new(
+                            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                            format!(
+                                "loop-free function `{}` embedded note cannot claim proof_scope.Bounded ({lengths:?})",
+                                ssa_fn.name
+                            ),
+                        ),
+                        Some(actual_text_blake3),
+                        Some(expected_ssa_blake3),
+                    ));
+                }
+                validate_mem_bounded_lengths(lengths, true).map_err(|e| {
+                    verify_fail(
+                        e,
+                        Some(actual_text_blake3.clone()),
+                        Some(expected_ssa_blake3.clone()),
+                    )
+                })?;
+                if lengths != &note.bounded_lengths || lengths != &note_eff_lengths {
+                    return Err(verify_fail(
+                        PccElfError::new(
+                            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                            format!(
+                                "embedded note for `{}` has proof_scope.Bounded lengths ({lengths:?}) disagreeing with bounded_lengths ({:?})",
+                                ssa_fn.name, note.bounded_lengths
+                            ),
+                        ),
+                        Some(actual_text_blake3),
+                        Some(expected_ssa_blake3),
+                    ));
+                }
+                if let Some(&bad_len) = lengths.iter().find(|&&l| l > note.max_unroll as u64) {
+                    return Err(verify_fail(
+                        PccElfError::new(
+                            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                            format!(
+                                "embedded note for `{}` has proof_scope.Bounded length {bad_len} exceeding note max_unroll ({})",
+                                ssa_fn.name, note.max_unroll
+                            ),
+                        ),
+                        Some(actual_text_blake3),
+                        Some(expected_ssa_blake3),
+                    ));
+                }
+            }
+            Some(ProofScope::LoopFree) => {
+                if ssa_fn.has_loop {
+                    return Err(verify_fail(
+                        PccElfError::new(
+                            "E_PCC_PROOF_SCOPE_MISMATCH",
+                            format!(
+                                "looping function `{}` embedded note cannot claim proof_scope.LoopFree (expected proof_scope.Bounded)",
+                                ssa_fn.name
+                            ),
+                        ),
+                        Some(actual_text_blake3),
+                        Some(expected_ssa_blake3),
+                    ));
+                }
+                if !note.bounded_lengths.is_empty() {
+                    return Err(verify_fail(
+                        PccElfError::new(
+                            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                            format!(
+                                "loop-free function `{}` embedded note with proof_scope.LoopFree must have empty bounded_lengths (got {:?})",
+                                ssa_fn.name, note.bounded_lengths
+                            ),
+                        ),
+                        Some(actual_text_blake3),
+                        Some(expected_ssa_blake3),
+                    ));
+                }
+            }
+            Some(ProofScope::Unbounded {
+                max_admissible_len: _,
+            }) => {
+                return Err(verify_fail(
+                    PccElfError::new(
+                        "E_PCC_PROOF_SCOPE_MISMATCH",
+                        format!(
+                            "bounded note mode for `{}` is incompatible with proof_scope.Unbounded",
+                            ssa_fn.name
+                        ),
+                    ),
+                    Some(actual_text_blake3),
+                    Some(expected_ssa_blake3),
+                ));
+            }
+            None => {
+                if note.schema == PCC_MEM_PROOF_SCHEMA_V3 {
+                    return Err(verify_fail(
+                        PccElfError::new(
+                            "E_PCC_INVALID_CARRIER_SYNTAX",
+                            "v3 `.note.noble.proof` requires explicit `proof_scope`",
+                        ),
+                        Some(actual_text_blake3),
+                        Some(expected_ssa_blake3),
+                    ));
+                }
+            }
+        }
         if ssa_fn.has_loop {
             if let Some(&bad_len) = note_eff_lengths
                 .iter()
@@ -10935,5 +11154,480 @@ fn r42_const_loop(buf.u8 %input, buf %out) -> i64 {
         ];
         assert_eq!(derive_scalar_stack_bound_bytes(valid_cases).unwrap(), 0);
         assert_eq!(derive_vector_stack_bound_bytes(valid_cases).unwrap(), 0);
+    }
+
+    #[test]
+    fn r43_p2_c_v3_bounded_note_rejects_proof_scope_and_bounded_lengths_disagreement() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-r43-p2-c-v3-bounded-scope-{}-{}",
+            std::process::id(),
+            MEM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let loop_src = r#"
+fn r43_v3_bounded_loop(buf.u8 %input, buf %out, %n: i64) -> i64 {
+  %s = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %nxt = i64.add %acc, %b
+    yield %nxt
+  }
+  buf.store %out, 0, %s
+  ret %s
+}
+"#;
+        let lf_src = r#"
+fn r43_v3_loop_free(buf %b) -> i64 {
+  %v = buf.load %b, 0
+  ret %v
+}
+"#;
+        let fn_bytes = [0xC3u8];
+        let loop_elf =
+            crate::pcc_elf::build_synthetic_elf64_obj_for_test("r43_v3_bounded_loop", &fn_bytes);
+        let lf_elf =
+            crate::pcc_elf::build_synthetic_elf64_obj_for_test("r43_v3_loop_free", &fn_bytes);
+        let loop_ssa_path = tmp_dir.join("r43_v3_bounded_loop.nssa");
+        let lf_ssa_path = tmp_dir.join("r43_v3_loop_free.nssa");
+        fs::write(&loop_ssa_path, loop_src).unwrap();
+        fs::write(&lf_ssa_path, lf_src).unwrap();
+
+        // Helper that embeds a raw unvalidated note JSON directly into `.note.noble.proof`
+        // (simulating an adversarial producer bypassing `encode_mem_pcc_note_payload`).
+        let embed_raw_note_in_elf = |base_elf: &[u8], note: &NoblePccMemProofNote| -> Vec<u8> {
+            let (shentsize, shstrndx, sections) = parse_elf64_sections_minimal(base_elf).unwrap();
+            let json = serde_json::to_string(note).unwrap();
+            let owner = b"NOBLE\0";
+            let mut desc = json.into_bytes();
+            desc.push(0);
+            let mut note_payload = Vec::new();
+            note_payload.extend_from_slice(&(owner.len() as u32).to_le_bytes());
+            note_payload.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+            note_payload.extend_from_slice(&PCC_NOTE_TYPE_PROOF.to_le_bytes());
+            note_payload.extend_from_slice(owner);
+            while note_payload.len() % 4 != 0 {
+                note_payload.push(0);
+            }
+            note_payload.extend_from_slice(&desc);
+            while note_payload.len() % 4 != 0 {
+                note_payload.push(0);
+            }
+
+            #[derive(Clone)]
+            struct RawShdr {
+                sh_name: u32,
+                sh_type: u32,
+                sh_flags: u64,
+                sh_addr: u64,
+                sh_offset: u64,
+                sh_size: u64,
+                sh_link: u32,
+                sh_info: u32,
+                sh_addralign: u64,
+                sh_entsize: u64,
+            }
+            let mut shdrs: Vec<RawShdr> = sections
+                .iter()
+                .map(|s| RawShdr {
+                    sh_name: s.sh_name,
+                    sh_type: s.sh_type,
+                    sh_flags: s.sh_flags,
+                    sh_addr: s.sh_addr,
+                    sh_offset: s.sh_offset,
+                    sh_size: s.sh_size,
+                    sh_link: s.sh_link,
+                    sh_info: s.sh_info,
+                    sh_addralign: s.sh_addralign,
+                    sh_entsize: s.sh_entsize,
+                })
+                .collect();
+
+            let mut out = base_elf.to_vec();
+            let note_off = align_up(out.len(), 8).unwrap();
+            out.resize(note_off, 0);
+            out.extend_from_slice(&note_payload);
+
+            let mut new_shstrtab = sections[shstrndx].data.to_vec();
+            if new_shstrtab.is_empty() {
+                new_shstrtab.push(0);
+            }
+            let name_off = u32::try_from(new_shstrtab.len()).unwrap();
+            new_shstrtab.extend_from_slice(PCC_NOTE_SECTION.as_bytes());
+            new_shstrtab.push(0);
+
+            let shstr_off = align_up(out.len(), 8).unwrap();
+            out.resize(shstr_off, 0);
+            out.extend_from_slice(&new_shstrtab);
+            shdrs[shstrndx].sh_offset = shstr_off as u64;
+            shdrs[shstrndx].sh_size = new_shstrtab.len() as u64;
+
+            shdrs.push(RawShdr {
+                sh_name: name_off,
+                sh_type: SHT_NOTE,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: note_off as u64,
+                sh_size: note_payload.len() as u64,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 4,
+                sh_entsize: 0,
+            });
+
+            let new_shoff = align_up(out.len(), 8).unwrap();
+            out.resize(new_shoff, 0);
+            let new_shnum = shdrs.len();
+            for s in &shdrs {
+                let start = out.len();
+                out.extend_from_slice(&s.sh_name.to_le_bytes());
+                out.extend_from_slice(&s.sh_type.to_le_bytes());
+                out.extend_from_slice(&s.sh_flags.to_le_bytes());
+                out.extend_from_slice(&s.sh_addr.to_le_bytes());
+                out.extend_from_slice(&s.sh_offset.to_le_bytes());
+                out.extend_from_slice(&s.sh_size.to_le_bytes());
+                out.extend_from_slice(&s.sh_link.to_le_bytes());
+                out.extend_from_slice(&s.sh_info.to_le_bytes());
+                out.extend_from_slice(&s.sh_addralign.to_le_bytes());
+                out.extend_from_slice(&s.sh_entsize.to_le_bytes());
+                while out.len() - start < shentsize {
+                    out.push(0);
+                }
+            }
+            out[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
+            out[60..62].copy_from_slice(&(new_shnum as u16).to_le_bytes());
+            out
+        };
+
+        let make_loop_v3_note =
+            |proof_scope: Option<ProofScope>, bounded_lengths: Vec<u64>, max_unroll: usize| {
+                NoblePccMemProofNote {
+                    schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+                    fn_name: "r43_v3_bounded_loop".to_string(),
+                    text_bytes_hex: noble_ssa::pcc_ssa::bytes_to_hex(&fn_bytes),
+                    text_blake3: hash_pcc_text_bytes(&fn_bytes),
+                    ssa_source: loop_src.to_string(),
+                    ssa_blake3: hash_pcc_ssa_source(loop_src),
+                    bounded_lengths,
+                    max_unroll,
+                    fuel: 64,
+                    writable_buf_params: vec!["%out".to_string()],
+                    lean_version: "Lean 4.35.0".to_string(),
+                    verified_axioms: Vec::new(),
+                    proof_cache_key: "0".repeat(64),
+                    assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+                    frame_condition_proved: true,
+                    btv_proved: true,
+                    proof_scope,
+                    unbounded_loop_spec: None,
+                    requires_avx2_popcnt: None,
+                    requires_avx512bw: None,
+                }
+            };
+
+        // 1. Contradictory v3 bounded notes MUST fail closed at carrier validation, note encoding,
+        //    note parsing, AND `run_verify_mem_pcc` BEFORE any caller overrides are applied!
+        struct ContradictionCase {
+            label: &'static str,
+            scope: ProofScope,
+            bounded_lengths: &'static [u64],
+            max_unroll: usize,
+            expected_code: &'static str,
+        }
+        let contradiction_cases = [
+            ContradictionCase {
+                label: "explicit subset mismatch ([0, 1] vs [0, 1, 2, 4])",
+                scope: ProofScope::Bounded {
+                    lengths: vec![0, 1],
+                },
+                bounded_lengths: &[0, 1, 2, 4],
+                max_unroll: 8,
+                expected_code: "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+            },
+            ContradictionCase {
+                label: "explicit element mismatch ([0, 2] vs [0, 1])",
+                scope: ProofScope::Bounded {
+                    lengths: vec![0, 2],
+                },
+                bounded_lengths: &[0, 1],
+                max_unroll: 8,
+                expected_code: "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+            },
+            ContradictionCase {
+                label: "explicit ordering mismatch ([1, 0] vs [0, 1])",
+                scope: ProofScope::Bounded {
+                    lengths: vec![1, 0],
+                },
+                bounded_lengths: &[0, 1],
+                max_unroll: 8,
+                expected_code: "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+            },
+            ContradictionCase {
+                label: "explicit vs empty bounded_lengths ([0, 1] vs [])",
+                scope: ProofScope::Bounded {
+                    lengths: vec![0, 1],
+                },
+                bounded_lengths: &[],
+                max_unroll: 8,
+                expected_code: "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+            },
+            ContradictionCase {
+                label: "explicit default suite vs empty bounded_lengths ([0, 1, 2, 4] vs [])",
+                scope: ProofScope::Bounded {
+                    lengths: vec![0, 1, 2, 4],
+                },
+                bounded_lengths: &[],
+                max_unroll: 8,
+                expected_code: "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+            },
+            ContradictionCase {
+                label: "matching proof_scope.Bounded exceeding note max_unroll ([0, 4] vs max_unroll=2)",
+                scope: ProofScope::Bounded {
+                    lengths: vec![0, 4],
+                },
+                bounded_lengths: &[0, 4],
+                max_unroll: 2,
+                expected_code: "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+            },
+            ContradictionCase {
+                label: "proof_scope.LoopFree with non-empty bounded_lengths ([0, 1])",
+                scope: ProofScope::LoopFree,
+                bounded_lengths: &[0, 1],
+                max_unroll: 4,
+                expected_code: "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+            },
+            ContradictionCase {
+                label: "proof_scope.Unbounded with non-empty bounded_lengths ([0, 1])",
+                scope: ProofScope::default_unbounded(),
+                bounded_lengths: &[0, 1],
+                max_unroll: 4,
+                expected_code: "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+            },
+        ];
+
+        for (idx, case) in contradiction_cases.iter().enumerate() {
+            let note = make_loop_v3_note(
+                Some(case.scope.clone()),
+                case.bounded_lengths.to_vec(),
+                case.max_unroll,
+            );
+            let carrier_err = validate_mem_proof_note_carrier(&note).expect_err(&format!(
+                "carrier validation MUST reject contradictory v3 note: {}",
+                case.label
+            ));
+            assert_eq!(
+                carrier_err.code, case.expected_code,
+                "unexpected carrier error code for {}: {}",
+                case.label, carrier_err
+            );
+            let enc_err = encode_mem_pcc_note_payload(&note).expect_err(&format!(
+                "encode_mem_pcc_note_payload MUST reject contradictory v3 note: {}",
+                case.label
+            ));
+            assert_eq!(enc_err.code, case.expected_code);
+
+            // Bypass encoder by writing raw `.note.noble.proof` bytes into ELF and invoke
+            // `run_verify_mem_pcc` BOTH without AND with caller overrides (`args.bounded_lengths`
+            // and `args.max_unroll`) — MUST fail closed before caller overrides!
+            let raw_elf = embed_raw_note_in_elf(&loop_elf, &note);
+            let raw_elf_path = tmp_dir.join(format!("r43_bad_{idx}.o"));
+            fs::write(&raw_elf_path, &raw_elf).unwrap();
+
+            for (override_bounds, override_unroll) in [
+                (None, None),
+                (Some(vec![0, 1]), None),
+                (Some(vec![0, 1]), Some(8)),
+            ] {
+                let verify_err = run_verify_mem_pcc(&VerifyMemPccArgs {
+                    elf_path: raw_elf_path.clone(),
+                    fn_name: "r43_v3_bounded_loop".to_string(),
+                    expected_ssa_path: loop_ssa_path.clone(),
+                    proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+                    lean_bin: PathBuf::from("/nonexistent/lean"),
+                    bounded_lengths: override_bounds.clone(),
+                    max_unroll: override_unroll,
+                    fuel: None,
+                    timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+                    proof_mode: Some(ProofMode::Bounded),
+                    cold_verify: false,
+                    independent_kernel: false,
+                    trust: LeanTrustOptions::default(),
+                })
+                .expect_err(&format!(
+                    "run_verify_mem_pcc MUST fail closed for {} (overrides bounds={override_bounds:?}, unroll={override_unroll:?})",
+                    case.label
+                ));
+                assert_eq!(
+                    verify_err.error.code, case.expected_code,
+                    "unexpected verify error code for {}: {}",
+                    case.label, verify_err.error
+                );
+            }
+        }
+
+        // 2. Semantic AST-vs-proof_scope contradictions:
+        // 2a. Looping function with v3 `proof_scope: LoopFree` and `bounded_lengths: []` MUST fail
+        //     closed with `E_PCC_PROOF_SCOPE_MISMATCH` (never silently default to Bounded!).
+        let loop_claiming_lf = make_loop_v3_note(Some(ProofScope::LoopFree), Vec::new(), 4);
+        let loop_claiming_lf_elf = embed_mem_pcc_note_in_elf(&loop_elf, &loop_claiming_lf).unwrap();
+        let loop_claiming_lf_path = tmp_dir.join("r43_loop_claiming_lf.o");
+        fs::write(&loop_claiming_lf_path, &loop_claiming_lf_elf).unwrap();
+        let err_loop_lf = run_verify_mem_pcc(&VerifyMemPccArgs {
+            elf_path: loop_claiming_lf_path,
+            fn_name: "r43_v3_bounded_loop".to_string(),
+            expected_ssa_path: loop_ssa_path.clone(),
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            bounded_lengths: Some(vec![0, 1]),
+            max_unroll: Some(8),
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: Some(ProofMode::Bounded),
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("looping function claiming v3 proof_scope.LoopFree MUST fail closed");
+        assert_eq!(err_loop_lf.error.code, "E_PCC_PROOF_SCOPE_MISMATCH");
+
+        // 2b. Loop-free function with v3 `proof_scope: Bounded { [0, 1] }` and `bounded_lengths: [0, 1]`
+        //     MUST fail closed with `E_PCC_MEM_BOUNDED_LENGTHS_INVALID`!
+        let lf_claiming_bounded = NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+            fn_name: "r43_v3_loop_free".to_string(),
+            text_bytes_hex: noble_ssa::pcc_ssa::bytes_to_hex(&fn_bytes),
+            text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            ssa_source: lf_src.to_string(),
+            ssa_blake3: hash_pcc_ssa_source(lf_src),
+            bounded_lengths: vec![0, 1],
+            max_unroll: 4,
+            fuel: 64,
+            writable_buf_params: Vec::new(),
+            lean_version: "Lean 4.35.0".to_string(),
+            verified_axioms: Vec::new(),
+            proof_cache_key: "0".repeat(64),
+            assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+            proof_scope: Some(ProofScope::Bounded {
+                lengths: vec![0, 1],
+            }),
+            unbounded_loop_spec: None,
+            requires_avx2_popcnt: None,
+            requires_avx512bw: None,
+        };
+        let lf_claiming_bounded_elf =
+            embed_mem_pcc_note_in_elf(&lf_elf, &lf_claiming_bounded).unwrap();
+        let lf_claiming_bounded_path = tmp_dir.join("r43_lf_claiming_bounded.o");
+        fs::write(&lf_claiming_bounded_path, &lf_claiming_bounded_elf).unwrap();
+        let err_lf_bounded = run_verify_mem_pcc(&VerifyMemPccArgs {
+            elf_path: lf_claiming_bounded_path,
+            fn_name: "r43_v3_loop_free".to_string(),
+            expected_ssa_path: lf_ssa_path.clone(),
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            bounded_lengths: None,
+            max_unroll: None,
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: Some(ProofMode::Bounded),
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("loop-free function claiming v3 proof_scope.Bounded MUST fail closed");
+        assert_eq!(
+            err_lf_bounded.error.code,
+            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID"
+        );
+
+        // 3. Positive controls: matching v3 Bounded (`proof_scope.Bounded.lengths == bounded_lengths`)
+        //    and matching v3 LoopFree (`proof_scope.LoopFree` + `bounded_lengths == []`) MUST pass
+        //    carrier validation, ELF round-trip, AND all note/scope/theorem-rendering checks in
+        //    `run_verify_mem_pcc` (only reaching `E_PCC_LEAN_UNAVAILABLE` on the synthetic lean path).
+        let matching_bounded_note = make_loop_v3_note(
+            Some(ProofScope::Bounded {
+                lengths: vec![0, 1],
+            }),
+            vec![0, 1],
+            4,
+        );
+        validate_mem_proof_note_carrier(&matching_bounded_note)
+            .expect("matching v3 bounded note MUST pass carrier validation");
+        let matching_bounded_elf =
+            embed_mem_pcc_note_in_elf(&loop_elf, &matching_bounded_note).unwrap();
+        let roundtrip_bounded = read_mem_pcc_note_from_elf(&matching_bounded_elf).unwrap();
+        assert_eq!(roundtrip_bounded, matching_bounded_note);
+        let matching_bounded_path = tmp_dir.join("r43_matching_bounded.o");
+        fs::write(&matching_bounded_path, &matching_bounded_elf).unwrap();
+        let ok_until_lean = run_verify_mem_pcc(&VerifyMemPccArgs {
+            elf_path: matching_bounded_path,
+            fn_name: "r43_v3_bounded_loop".to_string(),
+            expected_ssa_path: loop_ssa_path,
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            bounded_lengths: None,
+            max_unroll: None,
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: None,
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("synthetic lean path should fail only after passing all note & scope checks");
+        assert_eq!(
+            ok_until_lean.error.code, "E_PCC_LEAN_UNAVAILABLE",
+            "matching v3 bounded note should clear all note/scope/rendering checks and reach Lean: {}",
+            ok_until_lean.error
+        );
+
+        let matching_lf_note = NoblePccMemProofNote {
+            schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+            fn_name: "r43_v3_loop_free".to_string(),
+            text_bytes_hex: noble_ssa::pcc_ssa::bytes_to_hex(&fn_bytes),
+            text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            ssa_source: lf_src.to_string(),
+            ssa_blake3: hash_pcc_ssa_source(lf_src),
+            bounded_lengths: Vec::new(),
+            max_unroll: 4,
+            fuel: 64,
+            writable_buf_params: Vec::new(),
+            lean_version: "Lean 4.35.0".to_string(),
+            verified_axioms: Vec::new(),
+            proof_cache_key: "0".repeat(64),
+            assurance_tier: PCC_MEM_ASSURANCE_TIER.to_string(),
+            frame_condition_proved: true,
+            btv_proved: true,
+            proof_scope: Some(ProofScope::LoopFree),
+            unbounded_loop_spec: None,
+            requires_avx2_popcnt: None,
+            requires_avx512bw: None,
+        };
+        let matching_lf_elf = embed_mem_pcc_note_in_elf(&lf_elf, &matching_lf_note).unwrap();
+        let matching_lf_path = tmp_dir.join("r43_matching_lf.o");
+        fs::write(&matching_lf_path, &matching_lf_elf).unwrap();
+        let ok_lf_until_lean = run_verify_mem_pcc(&VerifyMemPccArgs {
+            elf_path: matching_lf_path,
+            fn_name: "r43_v3_loop_free".to_string(),
+            expected_ssa_path: lf_ssa_path,
+            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            bounded_lengths: None,
+            max_unroll: None,
+            fuel: None,
+            timeout_ms: DEFAULT_MEM_LEAN_TIMEOUT_MS,
+            proof_mode: None,
+            cold_verify: false,
+            independent_kernel: false,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("synthetic lean path should fail only after passing all note & scope checks");
+        assert_eq!(
+            ok_lf_until_lean.error.code, "E_PCC_LEAN_UNAVAILABLE",
+            "matching v3 LoopFree note should clear all note/scope/rendering checks and reach Lean: {}",
+            ok_lf_until_lean.error
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
