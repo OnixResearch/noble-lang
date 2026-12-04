@@ -40,8 +40,10 @@
 //!   duplicate symbols (`E_PCC_DUPLICATE_SYMBOL`), `DT_STRTAB`/`DT_STRSZ`/`.dynstr` mismatches,
 //!   physical-span deduplicated (`(sh_offset, sh_size)`) & cumulative file-size-budgeted
 //!   (`E_PCC_ELF_STRTAB_BUDGET_EXCEEDED`) linear `O(elf_len)` string-table indexing across
-//!   `.shstrtab`, `.strtab`, and `.dynstr` plus cumulative physical-capacity-bounded symbol-row
-//!   scanning (`E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED`) with pre-indexed `SHT_SYMTAB_SHNDX`
+//!   `.shstrtab`, `.strtab`, and `.dynstr`, cumulative physical-capacity-bounded symbol-row
+//!   scanning (`E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED`) with pre-indexed `SHT_SYMTAB_SHNDX`, and
+//!   cumulative relocation-byte scan budgeting (`E_PCC_ELF_RELOC_BUDGET_EXCEEDED`, capped at
+//!   `2 * elf_len` across `DT_RELA`/`DT_REL` and `SHT_RELA`/`SHT_REL`)
 //!   (`E_PCC_ELF_DYNSTR_EXTENT_MISMATCH`, `E_PCC_ELF_INVALID_DYNSTR_NAME`),
 //!   runtime-readable (`PF_R`) `PT_LOAD` containment for all loader-dereferenced metadata
 //!   (`PT_DYNAMIC`, `DT_SYMTAB`, `DT_STRTAB`, `DT_HASH`, `DT_GNU_HASH`, `DT_RELA`, `DT_REL`,
@@ -1024,6 +1026,85 @@ impl SymtabScanBudget {
     #[cfg(test)]
     fn max_sym_rows(&self) -> usize {
         self.max_sym_rows
+    }
+}
+
+/// Cumulative relocation-byte scan budget across all `DT_RELA` / `DT_REL` dynamic tables and
+/// `SHT_RELA` / `SHT_REL` sections in an ELF64 file (`max_reloc_bytes = file_len.saturating_mul(2)`).
+///
+/// Every legitimate physical relocation table in a dynamic ELF is scanned at most twice — once via
+/// authoritative `PT_DYNAMIC` (`DT_RELA`/`DT_REL`) and once via its matching section header
+/// (`SHT_RELA`/`SHT_REL`) — so capping cumulative scanned relocation bytes at `2 * file_len`
+/// admits every well-formed ELF while guaranteeing that multiple `SHT_RELA`/`SHT_REL` section
+/// headers aliasing or overlapping the same physical bytes cannot amplify total relocation scan
+/// work beyond `O(file_len)`, failing closed with `E_PCC_ELF_RELOC_BUDGET_EXCEEDED`.
+#[derive(Debug)]
+struct RelocScanBudget {
+    cumulative_reloc_bytes: usize,
+    max_reloc_bytes: usize,
+}
+
+impl RelocScanBudget {
+    /// Creates a fresh budget capped at `2 * file_len` scanned relocation bytes (accounting for
+    /// one dynamic-table view plus one section-header view of the backing ELF file).
+    fn new(file_len: usize) -> Self {
+        Self {
+            cumulative_reloc_bytes: 0,
+            max_reloc_bytes: file_len.saturating_mul(2),
+        }
+    }
+
+    /// Charges `entry_count * entry_size` bytes before scanning a relocation table, failing closed
+    /// with `E_PCC_ELF_RELOC_BUDGET_EXCEEDED` on checked-multiplication overflow, checked-addition
+    /// overflow, or whenever `cumulative_reloc_bytes > max_reloc_bytes`.
+    fn charge(
+        &mut self,
+        entry_count: usize,
+        entry_size: usize,
+        table_label: &str,
+    ) -> Result<(), PccElfError> {
+        let charge_bytes = entry_count.checked_mul(entry_size).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_ELF_RELOC_BUDGET_EXCEEDED",
+                format!(
+                    "relocation scan byte charge overflowed while charging `{table_label}` ({entry_count} entries * {entry_size} bytes, budget={} bytes)",
+                    self.max_reloc_bytes
+                ),
+            )
+        })?;
+        let next_bytes = self
+            .cumulative_reloc_bytes
+            .checked_add(charge_bytes)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_PCC_ELF_RELOC_BUDGET_EXCEEDED",
+                    format!(
+                        "cumulative scanned relocation bytes overflowed while charging `{table_label}` ({charge_bytes} bytes, budget={} bytes)",
+                        self.max_reloc_bytes
+                    ),
+                )
+            })?;
+        if next_bytes > self.max_reloc_bytes {
+            return Err(PccElfError::new(
+                "E_PCC_ELF_RELOC_BUDGET_EXCEEDED",
+                format!(
+                    "cumulative scanned relocation bytes ({next_bytes}) exceeds ELF relocation scan budget ({} bytes) while scanning `{table_label}` ({entry_count} entries * {entry_size} bytes)",
+                    self.max_reloc_bytes
+                ),
+            ));
+        }
+        self.cumulative_reloc_bytes = next_bytes;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn cumulative_reloc_bytes(&self) -> usize {
+        self.cumulative_reloc_bytes
+    }
+
+    #[cfg(test)]
+    fn max_reloc_bytes(&self) -> usize {
+        self.max_reloc_bytes
     }
 }
 
@@ -3527,6 +3608,7 @@ fn scan_reloc_table(
     entsize: usize,
     expected_entsize: usize,
     ctx: RelocTableScanCtx<'_>,
+    reloc_budget: &mut RelocScanBudget,
     label: &str,
 ) -> Result<(), PccElfError> {
     let RelocTableScanCtx {
@@ -3576,6 +3658,7 @@ fn scan_reloc_table(
         })
         | None => None,
     };
+    reloc_budget.charge(count, expected_entsize, label)?;
     if table_bytes.is_empty() {
         return Ok(());
     }
@@ -4801,6 +4884,7 @@ fn extract_loader_view_symbol_text(
     // before section-header scans; `DT_JMPREL` / PLT/GOT tags are already rejected fail-closed in
     // `scan_dynamic_entries`).
     validate_dynamic_reloc_groups_and_counts(&dyn_info)?;
+    let mut reloc_budget = RelocScanBudget::new(elf.file_len);
     if let (Some(addr), Some(sz)) = (dyn_info.dt_rela, dyn_info.dt_relasz) {
         if sz > 0 {
             let ent = match dyn_info.dt_relaent {
@@ -4842,6 +4926,7 @@ fn extract_loader_view_symbol_text(
                     policy: RelocTablePolicy::DynamicSelfContained(&reloc_dest_policy),
                     relative_prefix,
                 },
+                &mut reloc_budget,
                 "DT_RELA",
             )?;
         }
@@ -4887,6 +4972,7 @@ fn extract_loader_view_symbol_text(
                     policy: RelocTablePolicy::DynamicSelfContained(&reloc_dest_policy),
                     relative_prefix,
                 },
+                &mut reloc_budget,
                 "DT_REL",
             )?;
         }
@@ -4910,6 +4996,7 @@ fn extract_loader_view_symbol_text(
                         policy: RelocTablePolicy::DynamicSelfContained(&reloc_dest_policy),
                         relative_prefix: None,
                     },
+                    &mut reloc_budget,
                     rsec.name,
                 )?;
             }
@@ -4929,6 +5016,7 @@ fn extract_loader_view_symbol_text(
                         policy: RelocTablePolicy::DynamicSelfContained(&reloc_dest_policy),
                         relative_prefix: None,
                     },
+                    &mut reloc_budget,
                     rsec.name,
                 )?;
             }
@@ -5056,6 +5144,7 @@ fn extract_relocatable_symbol_text(
 
     let fn_start = sym.st_value;
     let fn_end = sym.st_value.saturating_add(sym.st_size);
+    let mut reloc_budget = RelocScanBudget::new(elf.file_len);
     for rsec in &elf.sections {
         if rsec.sh_type == SHT_RELR {
             return Err(PccElfError::new(
@@ -5088,6 +5177,7 @@ fn extract_relocatable_symbol_text(
                         policy: RelocTablePolicy::Relocatable,
                         relative_prefix: None,
                     },
+                    &mut reloc_budget,
                     rsec.name,
                 )?;
             }
@@ -5107,6 +5197,7 @@ fn extract_relocatable_symbol_text(
                         policy: RelocTablePolicy::Relocatable,
                         relative_prefix: None,
                     },
+                    &mut reloc_budget,
                     rsec.name,
                 )?;
             }
@@ -10942,6 +11033,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             rela_entry.extend_from_slice(&outside_vaddr.to_le_bytes());
             rela_entry.extend_from_slice(&r_info.to_le_bytes());
             rela_entry.extend_from_slice(&0i64.to_le_bytes());
+            let mut reloc_budget = RelocScanBudget::new(parsed.file_len);
             let scan_err = scan_reloc_table(
                 &rela_entry,
                 ELF64_RELA_SIZE,
@@ -10952,6 +11044,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                     policy: RelocTablePolicy::Relocatable,
                     relative_prefix: None,
                 },
+                &mut reloc_budget,
                 ".rela.dyn",
             )
             .unwrap_err();
@@ -11080,6 +11173,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
         oob_rela_entry.extend_from_slice(&outside_vaddr.to_le_bytes());
         oob_rela_entry.extend_from_slice(&oob_r_info.to_le_bytes());
         oob_rela_entry.extend_from_slice(&0i64.to_le_bytes());
+        let mut oob_reloc_budget = RelocScanBudget::new(parsed_oob.file_len);
         assert_eq!(
             scan_reloc_table(
                 &oob_rela_entry,
@@ -11091,6 +11185,7 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                     policy: RelocTablePolicy::Relocatable,
                     relative_prefix: None,
                 },
+                &mut oob_reloc_budget,
                 ".rela.text",
             )
             .unwrap_err()
@@ -16545,5 +16640,305 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 .code,
             "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED"
         );
+    }
+
+    #[test]
+    fn r36_p2_3_bounds_cumulative_relocation_scan_across_aliased_reloc_sections() {
+        let code = [0x48u8, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0xc3];
+
+        // ---------------------------------------------------------------------
+        // (a) Positive control: normal `ET_DYN` with `DT_RELA` + matching
+        //     `.rela.dyn` (`SHT_RELA`) section scans the physical relocation
+        //     table twice (well within `2 * file_len`) and passes cleanly.
+        // ---------------------------------------------------------------------
+        let base = build_synthetic_elf64_dyn(
+            "sum_ab",
+            &code,
+            &SyntheticDynOpts {
+                rela_dyn_entries: vec![
+                    (SYNTHETIC_GOT_VADDR, u64::from(R_X86_64_RELATIVE)),
+                    (SYNTHETIC_GOT_VADDR + 8, u64::from(R_X86_64_NONE)),
+                ],
+                publish_dt_rela: true,
+                ..Default::default()
+            },
+        );
+        let parsed_base = parse_elf64_full(&base).expect("parse base ET_DYN with DT_RELA");
+        let orig_rela = parsed_base
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_RELA)
+            .expect("base ET_DYN has .rela.dyn");
+        let orig_dynsym = parsed_base
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_DYNSYM)
+            .expect("base ET_DYN has .dynsym");
+        let orig_shnum = parsed_base.sections.len();
+        let orig_shoff = u64::from_le_bytes(base[40..48].try_into().unwrap()) as usize;
+        let orig_shentsize = u16::from_le_bytes(base[58..60].try_into().unwrap()) as usize;
+        assert_eq!(orig_shentsize, ELF64_SHDR_MIN_SIZE);
+        let orig_shdrs = base[orig_shoff..orig_shoff + orig_shnum * orig_shentsize].to_vec();
+
+        // Direct `RelocScanBudget` check across both DT_RELA and `.rela.dyn` views.
+        let mut direct_budget = RelocScanBudget::new(parsed_base.file_len);
+        assert_eq!(
+            direct_budget.max_reloc_bytes(),
+            parsed_base.file_len.saturating_mul(2)
+        );
+        let dest_policy = DynamicRelocDestPolicy::new(
+            vec![VaddrInterval::new(SYNTHETIC_GOT_VADDR, SYNTHETIC_GOT_VADDR + 0x100).unwrap()],
+            Vec::new(),
+        );
+        scan_reloc_table(
+            orig_rela.data,
+            ELF64_RELA_SIZE,
+            ELF64_RELA_SIZE,
+            RelocTableScanCtx {
+                symtab: Some(orig_dynsym),
+                fn_overlap: None,
+                policy: RelocTablePolicy::DynamicSelfContained(&dest_policy),
+                relative_prefix: None,
+            },
+            &mut direct_budget,
+            "DT_RELA",
+        )
+        .expect("DT_RELA scan within budget must succeed");
+        scan_reloc_table(
+            orig_rela.data,
+            ELF64_RELA_SIZE,
+            ELF64_RELA_SIZE,
+            RelocTableScanCtx {
+                symtab: Some(orig_dynsym),
+                fn_overlap: None,
+                policy: RelocTablePolicy::DynamicSelfContained(&dest_policy),
+                relative_prefix: None,
+            },
+            &mut direct_budget,
+            ".rela.dyn",
+        )
+        .expect("matching .rela.dyn scan within budget must succeed");
+        assert_eq!(direct_budget.cumulative_reloc_bytes(), orig_rela.data.len() * 2);
+        assert!(direct_budget.cumulative_reloc_bytes() <= direct_budget.max_reloc_bytes());
+
+        assert_eq!(
+            extract_elf_symbol_text(&base, "sum_ab")
+                .expect("normal DT_RELA + matching .rela.dyn must succeed")
+                .bytes,
+            code
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(&base, "sum_ab", MAX_PCC_TEXT_BYTES)
+                .expect("loader-view-only normal DT_RELA + matching .rela.dyn must succeed")
+                .bytes,
+            code
+        );
+
+        // ---------------------------------------------------------------------
+        // (b) Checked-mul and checked-add overflow negative controls on
+        //     `RelocScanBudget::charge` fail closed with
+        //     `E_PCC_ELF_RELOC_BUDGET_EXCEEDED`.
+        // ---------------------------------------------------------------------
+        let mut mul_overflow_budget = RelocScanBudget::new(4096);
+        assert_eq!(
+            mul_overflow_budget
+                .charge(usize::MAX, ELF64_RELA_SIZE, ".rela.dyn")
+                .expect_err("checked_mul overflow must fail closed")
+                .code,
+            "E_PCC_ELF_RELOC_BUDGET_EXCEEDED"
+        );
+        let mut add_overflow_budget = RelocScanBudget::new(4096);
+        add_overflow_budget
+            .charge(1, ELF64_RELA_SIZE, ".rela.dyn")
+            .expect("single relocation entry fits");
+        assert_eq!(
+            add_overflow_budget
+                .charge(usize::MAX, 1, ".rela.dyn")
+                .expect_err("checked_add overflow must fail closed")
+                .code,
+            "E_PCC_ELF_RELOC_BUDGET_EXCEEDED"
+        );
+
+        // Helper: appends a zeroed `payload_entries * entry_size` relocation payload (all valid
+        // `R_X86_64_NONE` entries with `r_sym == 0`, so no reloc-policy or symbol errors trigger)
+        // and `alias_count` non-ALLOC relocation section headers pointing into that payload
+        // (exact aliases when `step_entries == 0`, shifted overlapping windows when `step_entries > 0`).
+        let build_aliased_dyn_reloc =
+            |sh_type: u32, entry_size: usize, payload_entries: usize, alias_count: usize, step_entries: usize| {
+                let mut elf = base.clone();
+                let payload_off = align_up(elf.len(), 8).unwrap();
+                elf.resize(payload_off + payload_entries * entry_size, 0);
+
+                let new_shoff = align_up(elf.len(), 8).unwrap();
+                elf.resize(new_shoff, 0);
+                elf.extend_from_slice(&orig_shdrs);
+                for k in 0..alias_count {
+                    let shift = k * step_entries;
+                    assert!(shift < payload_entries);
+                    let off = payload_off + shift * entry_size;
+                    let sz = (payload_entries - shift) * entry_size;
+                    write_shdr(
+                        &mut elf,
+                        &ShdrOwned {
+                            sh_name: 0,
+                            sh_type,
+                            sh_flags: 0,
+                            sh_addr: 0,
+                            sh_offset: off as u64,
+                            sh_size: sz as u64,
+                            sh_link: orig_dynsym.index as u32,
+                            sh_info: 0,
+                            sh_addralign: 8,
+                            sh_entsize: entry_size as u64,
+                        },
+                        ELF64_SHDR_MIN_SIZE,
+                    );
+                }
+                let total_shnum = (orig_shnum + alias_count) as u16;
+                elf[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
+                elf[60..62].copy_from_slice(&total_shnum.to_le_bytes());
+                elf
+            };
+
+        // ---------------------------------------------------------------------
+        // (c) Negative control: aliased/duplicate `SHT_RELA` (both exact and
+        //     shifted-overlapping) and `SHT_REL` headers on `ET_DYN` exceeding
+        //     `2 * file_len` fail closed with `E_PCC_ELF_RELOC_BUDGET_EXCEEDED`.
+        // ---------------------------------------------------------------------
+        let exact_aliased_rela = build_aliased_dyn_reloc(SHT_RELA, ELF64_RELA_SIZE, 500, 10, 0);
+        assert!(
+            500 * ELF64_RELA_SIZE * 10 > exact_aliased_rela.len() * 2,
+            "10x exact-aliased 500-entry SHT_RELA must exceed 2 * file_len budget"
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&exact_aliased_rela, "sum_ab")
+                .expect_err("exact-aliased SHT_RELA exceeding budget must fail closed")
+                .code,
+            "E_PCC_ELF_RELOC_BUDGET_EXCEEDED"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &exact_aliased_rela,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view-only exact-aliased SHT_RELA must fail closed")
+            .code,
+            "E_PCC_ELF_RELOC_BUDGET_EXCEEDED"
+        );
+
+        let shifted_aliased_rela = build_aliased_dyn_reloc(SHT_RELA, ELF64_RELA_SIZE, 500, 10, 1);
+        let shifted_rela_bytes: usize = (0..10).map(|k| (500 - k) * ELF64_RELA_SIZE).sum();
+        assert!(
+            shifted_rela_bytes > shifted_aliased_rela.len() * 2,
+            "10x shifted-overlapping SHT_RELA must exceed 2 * file_len budget"
+        );
+        assert_eq!(
+            extract_elf_symbol_text(&shifted_aliased_rela, "sum_ab")
+                .expect_err("shifted-overlapping SHT_RELA exceeding budget must fail closed")
+                .code,
+            "E_PCC_ELF_RELOC_BUDGET_EXCEEDED"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &shifted_aliased_rela,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view-only shifted-overlapping SHT_RELA must fail closed")
+            .code,
+            "E_PCC_ELF_RELOC_BUDGET_EXCEEDED"
+        );
+
+        let aliased_dyn_rel = build_aliased_dyn_reloc(SHT_REL, ELF64_REL_SIZE, 800, 10, 1);
+        let shifted_dyn_rel_bytes: usize = (0..10).map(|k| (800 - k) * ELF64_REL_SIZE).sum();
+        assert!(
+            shifted_dyn_rel_bytes > aliased_dyn_rel.len() * 2,
+            "10x shifted-overlapping SHT_REL on ET_DYN must exceed 2 * file_len budget"
+        );
+        assert_eq!(
+            extract_elf_dynamic_symbol_text_loader_view_only(
+                &aliased_dyn_rel,
+                "sum_ab",
+                MAX_PCC_TEXT_BYTES
+            )
+            .expect_err("loader-view-only aliased SHT_REL must fail closed")
+            .code,
+            "E_PCC_ELF_RELOC_BUDGET_EXCEEDED"
+        );
+
+        // ---------------------------------------------------------------------
+        // (d) Negative control: aliased/duplicate `SHT_RELA` and `SHT_REL`
+        //     headers on `ET_REL` exceeding `2 * file_len` fail closed in
+        //     `extract_relocatable_symbol_text` with
+        //     `E_PCC_ELF_RELOC_BUDGET_EXCEEDED`.
+        // ---------------------------------------------------------------------
+        let rel_base = build_synthetic_elf64_obj("sum_ab", &code);
+        assert_eq!(
+            extract_elf_symbol_text(&rel_base, "sum_ab")
+                .expect("normal ET_REL must succeed")
+                .bytes,
+            code
+        );
+        let parsed_rel = parse_elf64_full(&rel_base).expect("parse base ET_REL");
+        let rel_shnum = parsed_rel.sections.len();
+        let rel_shoff = u64::from_le_bytes(rel_base[40..48].try_into().unwrap()) as usize;
+        let rel_shdrs = rel_base[rel_shoff..rel_shoff + rel_shnum * ELF64_SHDR_MIN_SIZE].to_vec();
+        let rel_symtab_idx = parsed_rel
+            .sections
+            .iter()
+            .find(|s| s.sh_type == SHT_SYMTAB)
+            .expect("ET_REL has .symtab")
+            .index as u32;
+
+        for &(sh_type, entry_size, label) in &[
+            (SHT_RELA, ELF64_RELA_SIZE, "SHT_RELA"),
+            (SHT_REL, ELF64_REL_SIZE, "SHT_REL"),
+        ] {
+            let mut rel_aliased = rel_base.clone();
+            let payload_off = align_up(rel_aliased.len(), 8).unwrap();
+            let payload_entries = 200usize;
+            rel_aliased.resize(payload_off + payload_entries * entry_size, 0);
+            let new_shoff = align_up(rel_aliased.len(), 8).unwrap();
+            rel_aliased.resize(new_shoff, 0);
+            rel_aliased.extend_from_slice(&rel_shdrs);
+            let alias_count = 10usize;
+            for k in 0..alias_count {
+                let off = payload_off + k * entry_size;
+                let sz = (payload_entries - k) * entry_size;
+                write_shdr(
+                    &mut rel_aliased,
+                    &ShdrOwned {
+                        sh_name: 0,
+                        sh_type,
+                        sh_flags: 0,
+                        sh_addr: 0,
+                        sh_offset: off as u64,
+                        sh_size: sz as u64,
+                        sh_link: rel_symtab_idx,
+                        sh_info: 0,
+                        sh_addralign: 8,
+                        sh_entsize: entry_size as u64,
+                    },
+                    ELF64_SHDR_MIN_SIZE,
+                );
+            }
+            rel_aliased[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
+            rel_aliased[60..62].copy_from_slice(&((rel_shnum + alias_count) as u16).to_le_bytes());
+            let total_bytes: usize = (0..alias_count)
+                .map(|k| (payload_entries - k) * entry_size)
+                .sum();
+            assert!(
+                total_bytes > rel_aliased.len() * 2,
+                "ET_REL aliased {label} bytes ({total_bytes}) must exceed 2 * file_len ({})",
+                rel_aliased.len() * 2
+            );
+            assert_eq!(
+                extract_elf_symbol_text(&rel_aliased, "sum_ab")
+                    .expect_err("ET_REL aliased relocation section exceeding budget must fail closed")
+                    .code,
+                "E_PCC_ELF_RELOC_BUDGET_EXCEEDED"
+            );
+        }
     }
 }
