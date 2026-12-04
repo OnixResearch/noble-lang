@@ -27,7 +27,9 @@ use serde_json::{json, Value};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_module::lower_nssa_module_to_llvm;
 use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccMemParamKind};
-use noble_ssa::ssa_surface::{alpha_normalize_ssa, lower_noble_ssa_to_native_llvm};
+use noble_ssa::ssa_surface::{
+    alpha_normalize_ssa, lower_noble_ssa_to_native_llvm, OrderedSsaParam, OrderedSsaParamKind,
+};
 
 use crate::linkset::{PCC_TRUST_MODEL_DUAL_KERNEL, PCC_TRUST_MODEL_LEAN_ONLY};
 use crate::pcc_elf::{
@@ -304,6 +306,7 @@ pub const E_CALL_ABI_SIGNATURE_MISMATCH: &str = "E_CALL_ABI_SIGNATURE_MISMATCH";
 pub const E_CALL_PRECOND_ALIGNMENT: &str = "E_CALL_PRECOND_ALIGNMENT";
 pub const E_REFINEMENT_STORE_UNEXPECTED_EXISTING: &str = "E_REFINEMENT_STORE_UNEXPECTED_EXISTING";
 pub const E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH: &str = "E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH";
+pub const E_PROPAGATE_SYMLINK_FORBIDDEN: &str = "E_PROPAGATE_SYMLINK_FORBIDDEN";
 pub const TRUST_MODEL_PINNED_PROVER: &str = "pinned-prover";
 pub const TRUST_MODEL_UNPINNED_DEV: &str = "unpinned-dev";
 
@@ -420,16 +423,36 @@ pub fn canonicalize_module_llvm_ir_for_entry_hash(llvm_x86_64_ir: &str) -> Strin
         .join("\n")
 }
 
-/// Cryptographically binds a selected entry function name into a lowered multi-function `.nssa`
-/// module's pre-opt LLVM IR (`BLAKE3("noble-module-entry-ir/v1", canon_ir || "\0" || fn_name)`),
-/// preserving ALL resolved `#hex` callee identities and NEVER stripping `#hex` via
-/// `alpha_normalize_ssa` (`R41-P1-1`).
-pub fn compute_module_entry_ir_hash(llvm_x86_64_ir: &str, fn_name: &str) -> String {
+/// Cryptographically binds a selected entry function name AND its exact parsed AST source-order
+/// parameter kinds into a lowered multi-function `.nssa` module's pre-opt LLVM IR
+/// (`BLAKE3("noble-module-entry-ir/v1", canon_ir || "\0" || fn_name || "\0" || param_kind_tags)`),
+/// preserving ALL resolved `#hex` callee identities AND exact source parameter declaration order
+/// even after LLVM IR buffer/scalar partitioning (`R41-P1-1`, `R42-P1-D`).
+pub fn compute_module_entry_ir_hash(
+    llvm_x86_64_ir: &str,
+    fn_name: &str,
+    ordered_params: &[OrderedSsaParam],
+) -> String {
     let canon_ir = canonicalize_module_llvm_ir_for_entry_hash(llvm_x86_64_ir);
-    let mut payload = Vec::with_capacity(canon_ir.len() + 1 + fn_name.len());
+    let mut payload =
+        Vec::with_capacity(canon_ir.len() + 2 + fn_name.len() + ordered_params.len() * 12);
     payload.extend_from_slice(canon_ir.as_bytes());
     payload.push(0u8);
     payload.extend_from_slice(fn_name.as_bytes());
+    payload.push(0u8);
+    for param in ordered_params {
+        match &param.kind {
+            OrderedSsaParamKind::BufWord64 => payload.extend_from_slice(b"buf.u64"),
+            OrderedSsaParamKind::BufU8 => payload.extend_from_slice(b"buf.u8"),
+            OrderedSsaParamKind::I64 => payload.extend_from_slice(b"i64"),
+            OrderedSsaParamKind::F64 => payload.extend_from_slice(b"f64"),
+            OrderedSsaParamKind::Other(ty) => {
+                payload.extend_from_slice(b"other:");
+                payload.extend_from_slice(ty.as_bytes());
+            }
+        }
+        payload.push(0u8);
+    }
     blake3_domain(MODULE_ENTRY_IR_IDENTITY_DOMAIN, &payload)
 }
 
@@ -584,138 +607,98 @@ pub fn validate_fixed_unbounded_abi_and_alignments(
     })
 }
 
-/// Validates the raw `.nssa` `fn <fn_name>(...) -> i64` declaration parameter order directly in
-/// source text (works for both `ssa_surface` and multi-function `nssa_module` reference files),
-/// preventing `ssa_surface`/`nssa_module` buffer-before-scalar reordering from masking an
-/// interleaved signature (`R41-P1-4`).
-fn validate_nssa_fn_header_fixed_unbounded_abi(
-    ssa_src: &str,
+/// Validates exact non-interleaved fixed 3-argument ABI directly from the parsed `noble-ssa` AST
+/// `ordered_params` (`[BufU8|BufWord64, BufWord64|BufU8, I64]` in declaration order, ZERO ad-hoc
+/// text scanning and ZERO buffer/scalar interleaving), returning required per-pointer alignments
+/// (`BufU8 => 1`, `BufWord64 => 8`) or failing closed with `E_CALL_ABI_SIGNATURE_MISMATCH`
+/// (`R42-P1-D`, `R42-P2-B`).
+pub fn validate_ordered_params_fixed_unbounded_abi(
+    ordered_params: &[OrderedSsaParam],
     fn_name: &str,
 ) -> Result<VerifiedFixedAbiProfile, RefinementError> {
-    let stripped: String = ssa_src
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or(l))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let bytes = stripped.as_bytes();
-    let mut i = 0usize;
-    let mut found_params: Option<String> = None;
-    while i < bytes.len() {
-        let rest = &stripped[i..];
-        let at_word_start =
-            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if at_word_start && rest.starts_with("fn") {
-            let after_fn = &rest[2..];
-            if after_fn
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_whitespace())
-            {
-                let trimmed_after_fn = after_fn.trim_start();
-                if let Some(after_name) = trimmed_after_fn.strip_prefix(fn_name) {
-                    let next_ok = after_name
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_whitespace() || c == '(');
-                    if next_ok {
-                        let after_name_ws = after_name.trim_start();
-                        if let Some(after_lparen) = after_name_ws.strip_prefix('(') {
-                            let Some(close_idx) = after_lparen.find(')') else {
-                                return Err(RefinementError::new(
-                                    E_CALL_ABI_SIGNATURE_MISMATCH,
-                                    format!("unclosed parameter list for `{fn_name}` in .nssa source"),
-                                ));
-                            };
-                            let params_str = after_lparen[..close_idx].to_string();
-                            let after_rparen = after_lparen[close_idx + 1..].trim_start();
-                            let Some(after_arrow) = after_rparen.strip_prefix("->") else {
-                                return Err(RefinementError::new(
-                                    E_CALL_ABI_SIGNATURE_MISMATCH,
-                                    format!("missing `-> i64` return type on `{fn_name}` in .nssa source"),
-                                ));
-                            };
-                            let ret_tok = after_arrow
-                                .trim_start()
-                                .split(|c: char| c.is_ascii_whitespace() || c == '{')
-                                .next()
-                                .unwrap_or("");
-                            if ret_tok != "i64" {
-                                return Err(RefinementError::new(
-                                    E_CALL_ABI_SIGNATURE_MISMATCH,
-                                    format!("function `{fn_name}` return type `{ret_tok}` != `i64`"),
-                                ));
-                            }
-                            if found_params.is_some() {
-                                return Err(RefinementError::new(
-                                    E_CALL_ABI_SIGNATURE_MISMATCH,
-                                    format!("duplicate function definition `{fn_name}` in .nssa source"),
-                                ));
-                            }
-                            found_params = Some(params_str);
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let params_str = found_params.ok_or_else(|| {
-        RefinementError::new(
-            E_CALL_ABI_SIGNATURE_MISMATCH,
-            format!("function header `{fn_name}` not found in .nssa source"),
-        )
-    })?;
-    let params: Vec<&str> = params_str
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if params.len() != 3 {
+    if ordered_params.len() != 3 {
         return Err(RefinementError::new(
             E_CALL_ABI_SIGNATURE_MISMATCH,
             format!(
-                "function `{fn_name}` source header has {} params (expected exact 3-arg `(buf/buf.u8, buf/buf.u8, i64)`)",
-                params.len()
+                "function `{fn_name}` has {} AST parameters (expected exact 3-arg `(buf/buf.u8, buf/buf.u8, i64)`)",
+                ordered_params.len()
             ),
         ));
     }
-
-    let parse_buf_param_align = |raw: &str, pos: usize| -> Result<u64, RefinementError> {
-        let toks: Vec<&str> = raw.split_whitespace().collect();
-        if toks.len() == 2 && toks[1].starts_with('%') {
-            match toks[0] {
-                "buf.u8" => return Ok(1),
-                "buf" => return Ok(8),
-                _ => {}
-            }
+    let rdi_align_bytes = match &ordered_params[0].kind {
+        OrderedSsaParamKind::BufU8 => 1,
+        OrderedSsaParamKind::BufWord64 => 8,
+        other => {
+            return Err(RefinementError::new(
+                E_CALL_ABI_SIGNATURE_MISMATCH,
+                format!(
+                    "function `{fn_name}` param 0 (`{}`) has kind `{other:?}` (interleaved non-buffer ABI forbidden; expected `buf.u8` or `buf` in rdi)",
+                    ordered_params[0].name
+                ),
+            ));
         }
-        Err(RefinementError::new(
-            E_CALL_ABI_SIGNATURE_MISMATCH,
-            format!(
-                "function `{fn_name}` param {pos} `{raw}` is not a non-interleaved buffer parameter (`buf.u8 %name` or `buf %name`)"
-            ),
-        ))
     };
-
-    let rdi_align_bytes = parse_buf_param_align(params[0], 0)?;
-    let rsi_align_bytes = parse_buf_param_align(params[1], 1)?;
-
-    let p2_parts: Vec<&str> = params[2].split(':').map(str::trim).collect();
-    if p2_parts.len() != 2 || !p2_parts[0].starts_with('%') || p2_parts[1] != "i64" {
-        return Err(RefinementError::new(
-            E_CALL_ABI_SIGNATURE_MISMATCH,
-            format!(
-                "function `{fn_name}` param 2 `{}` must be scalar `%name: i64`",
-                params[2]
-            ),
-        ));
+    let rsi_align_bytes = match &ordered_params[1].kind {
+        OrderedSsaParamKind::BufWord64 => 8,
+        OrderedSsaParamKind::BufU8 => 1,
+        other => {
+            return Err(RefinementError::new(
+                E_CALL_ABI_SIGNATURE_MISMATCH,
+                format!(
+                    "function `{fn_name}` param 1 (`{}`) has kind `{other:?}` (interleaved non-buffer ABI forbidden; expected `buf` or `buf.u8` in rsi)",
+                    ordered_params[1].name
+                ),
+            ));
+        }
+    };
+    match &ordered_params[2].kind {
+        OrderedSsaParamKind::I64 => {}
+        other => {
+            return Err(RefinementError::new(
+                E_CALL_ABI_SIGNATURE_MISMATCH,
+                format!(
+                    "function `{fn_name}` param 2 (`{}`) has kind `{other:?}` (expected scalar `i64` in rdx)",
+                    ordered_params[2].name
+                ),
+            ));
+        }
     }
-
     Ok(VerifiedFixedAbiProfile {
         rdi_align_bytes,
         rsi_align_bytes,
     })
+}
+
+/// Quote-aware LLVM IR `;` line-comment stripper (`R42-P1-B`).
+///
+/// Never treats `;` inside `"..."` quoted identifiers/strings as a comment start; returns
+/// `Err(())` if a line has an unclosed `"` quote so callers fail closed.
+fn strip_llvm_line_comment_quote_aware(line: &str) -> Result<&str, ()> {
+    let mut in_quotes = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => return Ok(&line[..idx]),
+            _ => {}
+        }
+    }
+    if in_quotes {
+        Err(())
+    } else {
+        Ok(line)
+    }
+}
+
+fn find_char_outside_quotes(s: &str, needle: char) -> Option<usize> {
+    let mut in_quotes = false;
+    for (idx, ch) in s.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch == needle {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 fn find_llvm_fn_symbol_pos(header: &str, fn_name: &str) -> Option<(usize, usize)> {
@@ -748,11 +731,13 @@ fn extract_llvm_fn_header_and_body(
     let lines: Vec<&str> = ir.lines().collect();
     let mut idx = 0usize;
     while idx < lines.len() {
-        let stripped = lines[idx].split(';').next().unwrap_or("").trim();
+        let stripped = strip_llvm_line_comment_quote_aware(lines[idx])
+            .unwrap_or("")
+            .trim();
         if stripped.starts_with("define ") {
             let mut header = stripped.to_string();
             let mut cur = idx;
-            while !header.contains('{') {
+            while find_char_outside_quotes(&header, '{').is_none() {
                 cur += 1;
                 if cur >= lines.len() {
                     return Err(RefinementError::new(
@@ -760,7 +745,9 @@ fn extract_llvm_fn_header_and_body(
                         format!("unterminated LLVM IR `define` header while scanning for `@{fn_name}`"),
                     ));
                 }
-                let next_s = lines[cur].split(';').next().unwrap_or("").trim();
+                let next_s = strip_llvm_line_comment_quote_aware(lines[cur])
+                    .unwrap_or("")
+                    .trim();
                 if !next_s.is_empty() {
                     header.push(' ');
                     header.push_str(next_s);
@@ -768,7 +755,7 @@ fn extract_llvm_fn_header_and_body(
             }
             if find_llvm_fn_symbol_pos(&header, fn_name).is_some() {
                 let mut body = Vec::new();
-                if let Some(brace_pos) = header.find('{') {
+                if let Some(brace_pos) = find_char_outside_quotes(&header, '{') {
                     let trailing = header[brace_pos + 1..].trim();
                     if !trailing.is_empty() {
                         if trailing == "}" {
@@ -779,7 +766,9 @@ fn extract_llvm_fn_header_and_body(
                     let header_only = header[..brace_pos].trim().to_string();
                     cur += 1;
                     while cur < lines.len() {
-                        let b_stripped = lines[cur].split(';').next().unwrap_or("").trim();
+                        let b_stripped = strip_llvm_line_comment_quote_aware(lines[cur])
+                            .unwrap_or("")
+                            .trim();
                         if b_stripped == "}" {
                             return Ok((header_only, body));
                         }
@@ -1039,11 +1028,18 @@ fn normalize_llvm_bb_label(raw: &str) -> String {
 
 fn parse_llvm_block_label_def(stripped_line: &str) -> Option<String> {
     let before_colon = stripped_line.strip_suffix(':')?;
-    if before_colon.is_empty() || before_colon.contains('=') {
+    if before_colon.is_empty() {
         return None;
     }
     if before_colon.starts_with('"') && before_colon.ends_with('"') && before_colon.len() >= 2 {
-        return Some(normalize_llvm_bb_label(before_colon));
+        let inner = &before_colon[1..before_colon.len() - 1];
+        if inner.contains('"') {
+            return None;
+        }
+        return Some(inner.to_string());
+    }
+    if before_colon.contains('=') {
+        return None;
     }
     if before_colon
         .bytes()
@@ -1054,39 +1050,307 @@ fn parse_llvm_block_label_def(stripped_line: &str) -> Option<String> {
     None
 }
 
-fn line_has_llvm_word(line: &str, word: &str) -> bool {
+fn line_has_llvm_word_outside_quotes(line: &str, word: &str) -> bool {
     let bytes = line.as_bytes();
-    let mut offset = 0usize;
-    while let Some(rel) = line[offset..].find(word) {
-        let start = offset + rel;
-        let end = start + word.len();
-        let left_ok =
-            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-        let right_ok =
-            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-        if left_ok && right_ok {
-            return true;
+    let word_bytes = word.as_bytes();
+    if word_bytes.is_empty() {
+        return false;
+    }
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
         }
-        offset = end;
+        if !in_quotes
+            && i + word_bytes.len() <= bytes.len()
+            && &bytes[i..i + word_bytes.len()] == word_bytes
+        {
+            let left_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let end = i + word_bytes.len();
+            let right_ok =
+                end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
     }
     false
 }
 
-fn extract_llvm_label_targets(stripped_line: &str) -> Vec<String> {
+/// Closed allowlist of pure, total, non-looping LLVM scalar/vector intrinsics permitted inside
+/// a `LoopFreeBothSides` function body (`R42-P1-B`). ALL user helper calls, indirect calls,
+/// inline `asm`, and non-allowlisted intrinsics fail closed!
+const ALLOWED_PURE_LLVM_INTRINSIC_PREFIXES: &[&str] = &[
+    "@llvm.ctpop.",
+    "@llvm.ctlz.",
+    "@llvm.cttz.",
+    "@llvm.bswap.",
+    "@llvm.bitreverse.",
+    "@llvm.fshl.",
+    "@llvm.fshr.",
+    "@llvm.umin.",
+    "@llvm.umax.",
+    "@llvm.smin.",
+    "@llvm.smax.",
+    "@llvm.abs.",
+    "@llvm.expect.",
+    "@llvm.usub.sat.",
+    "@llvm.uadd.sat.",
+    "@llvm.ssub.sat.",
+    "@llvm.sadd.sat.",
+    "@llvm.vector.reduce.",
+];
+const ALLOWED_PURE_LLVM_INTRINSIC_EXACT: &[&str] = &["@llvm.assume"];
+
+fn is_allowed_pure_llvm_intrinsic(callee: &str) -> bool {
+    if ALLOWED_PURE_LLVM_INTRINSIC_EXACT.contains(&callee) {
+        return true;
+    }
+    ALLOWED_PURE_LLVM_INTRINSIC_PREFIXES.iter().any(|prefix| {
+        callee.strip_prefix(prefix).is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+        })
+    })
+}
+
+/// Strips an optional `%<ssa_id> = ` LHS assignment from a trimmed LLVM IR instruction,
+/// returning `Some((had_lhs, rhs))` or `None` if malformed.
+fn strip_llvm_optional_lhs(stmt: &str) -> Option<(bool, &str)> {
+    let trimmed = stmt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with('%') {
+        return Some((false, trimmed));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut pos = 1usize;
+    if pos < bytes.len() && bytes[pos] == b'"' {
+        pos += 1;
+        while pos < bytes.len() && bytes[pos] != b'"' {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        pos += 1;
+    } else {
+        let id_start = pos;
+        while pos < bytes.len()
+            && (bytes[pos].is_ascii_alphanumeric()
+                || matches!(bytes[pos], b'_' | b'.' | b'$' | b'-'))
+        {
+            pos += 1;
+        }
+        if pos == id_start {
+            return None;
+        }
+    }
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b'=' {
+        return None;
+    }
+    pos += 1;
+    let rhs = trimmed[pos..].trim_start();
+    if rhs.is_empty() {
+        return None;
+    }
+    Some((true, rhs))
+}
+
+/// Validates that the operand tail of an LLVM `call` instruction (everything after `[tail|musttail|notail] call `)
+/// invokes ONLY a direct allowlisted pure LLVM intrinsic (`@llvm.<allowed>(...)`), rejecting
+/// ALL user helper calls `@helper(...)`, ALL indirect calls `%fp(...)`, ALL inline `asm`, and
+/// ALL constant-expression callees (`R42-P1-B`).
+fn llvm_call_tail_is_allowed_pure_intrinsic(after_call: &str) -> bool {
+    let bytes = after_call.as_bytes();
+    let mut i = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    let mut in_quotes = false;
+    let mut found_allowed_callee = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if paren > 0 || bracket > 0 || brace > 0 || angle > 0 {
+            match b {
+                b'(' => paren += 1,
+                b')' => {
+                    let Some(next) = paren.checked_sub(1) else {
+                        return false;
+                    };
+                    paren = next;
+                }
+                b'[' => bracket += 1,
+                b']' => {
+                    let Some(next) = bracket.checked_sub(1) else {
+                        return false;
+                    };
+                    bracket = next;
+                }
+                b'{' => brace += 1,
+                b'}' => {
+                    let Some(next) = brace.checked_sub(1) else {
+                        return false;
+                    };
+                    brace = next;
+                }
+                b'<' => angle += 1,
+                b'>' => {
+                    let Some(next) = angle.checked_sub(1) else {
+                        return false;
+                    };
+                    angle = next;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' => {
+                paren += 1;
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+                continue;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+                continue;
+            }
+            b'<' => {
+                angle += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' | b'}' | b'>' => return false,
+            _ => {}
+        }
+
+        if !found_allowed_callee {
+            if b == b'%' {
+                // Indirect call `%fp(...)` or named aggregate return type — fail closed!
+                return false;
+            }
+            if b == b'@' {
+                let start = i;
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'"' {
+                    return false;
+                }
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || matches!(bytes[i], b'_' | b'.' | b'$' | b'-'))
+                {
+                    i += 1;
+                }
+                let callee = &after_call[start..i];
+                let mut look = i;
+                while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                    look += 1;
+                }
+                if look >= bytes.len() || bytes[look] != b'(' {
+                    return false;
+                }
+                if !is_allowed_pure_llvm_intrinsic(callee) {
+                    return false;
+                }
+                found_allowed_callee = true;
+                i = look;
+                continue;
+            }
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-'))
+                {
+                    i += 1;
+                }
+                let word = &after_call[start..i];
+                if matches!(
+                    word,
+                    "asm"
+                        | "inttoptr"
+                        | "bitcast"
+                        | "ptrtoint"
+                        | "select"
+                        | "getelementptr"
+                        | "null"
+                        | "undef"
+                        | "poison"
+                ) {
+                    return false;
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    found_allowed_callee
+        && !in_quotes
+        && paren == 0
+        && bracket == 0
+        && brace == 0
+        && angle == 0
+}
+
+fn extract_llvm_label_targets_quote_aware(stripped_line: &str) -> Result<Vec<String>, ()> {
     let mut targets = Vec::new();
     let bytes = stripped_line.as_bytes();
-    let mut offset = 0usize;
-    while let Some(rel) = stripped_line[offset..].find("label") {
-        let start = offset + rel;
-        let end = start + 5;
-        let left_ok =
-            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-        if left_ok && end < bytes.len() && bytes[end].is_ascii_whitespace() {
-            let mut pos = end;
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos < bytes.len() && bytes[pos] == b'%' {
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes && i + 5 <= bytes.len() && &bytes[i..i + 5] == b"label" {
+            let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let end = i + 5;
+            if left_ok && end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                let mut pos = end;
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos >= bytes.len() || bytes[pos] != b'%' {
+                    return Err(());
+                }
                 pos += 1;
                 if pos < bytes.len() && bytes[pos] == b'"' {
                     let q_start = pos;
@@ -1094,10 +1358,11 @@ fn extract_llvm_label_targets(stripped_line: &str) -> Vec<String> {
                     while pos < bytes.len() && bytes[pos] != b'"' {
                         pos += 1;
                     }
-                    if pos < bytes.len() {
-                        pos += 1;
-                        targets.push(normalize_llvm_bb_label(&stripped_line[q_start..pos]));
+                    if pos >= bytes.len() {
+                        return Err(());
                     }
+                    pos += 1;
+                    targets.push(normalize_llvm_bb_label(&stripped_line[q_start..pos]));
                 } else {
                     let id_start = pos;
                     while pos < bytes.len()
@@ -1106,77 +1371,319 @@ fn extract_llvm_label_targets(stripped_line: &str) -> Vec<String> {
                     {
                         pos += 1;
                     }
-                    if pos > id_start {
-                        targets.push(stripped_line[id_start..pos].to_string());
+                    if pos == id_start {
+                        return Err(());
                     }
+                    targets.push(stripped_line[id_start..pos].to_string());
                 }
-                offset = pos;
+                i = pos;
                 continue;
             }
         }
-        offset = end;
+        i += 1;
     }
-    targets
+    if in_quotes {
+        return Err(());
+    }
+    Ok(targets)
 }
 
-/// Deterministic LLVM IR CFG cycle/back-edge checker for `@<fn_name>` (`R41-P1-3`).
+fn find_matching_brackets_outside_quotes(s: &str) -> Option<(usize, usize)> {
+    let mut in_quotes = false;
+    let mut depth = 0usize;
+    let mut open_idx = None;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '[' if !in_quotes => {
+                if depth == 0 {
+                    open_idx = Some(idx);
+                }
+                depth += 1;
+            }
+            ']' if !in_quotes => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return open_idx.map(|o| (o, idx));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn count_commas_outside_quotes(s: &str) -> usize {
+    let mut in_quotes = false;
+    let mut count = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+fn update_bracket_depth_outside_quotes(
+    line: &str,
+    depth: &mut usize,
+    saw_open: &mut bool,
+) -> Result<(), ()> {
+    let mut in_quotes = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '[' if !in_quotes => {
+                *saw_open = true;
+                *depth += 1;
+            }
+            ']' if !in_quotes => {
+                *depth = depth.checked_sub(1).ok_or(())?;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Deterministic LLVM IR CFG cycle/back-edge & interprocedural call checker for `@<fn_name>`
+/// (`R41-P1-3`, `R42-P1-B`).
 ///
-/// Parses basic block labels and all `label %<target>` branch/switch/invoke/catch targets inside
-/// `define ... @<fn_name>(...)` and runs standard 3-color DFS cycle detection. Returns `Ok(false)`
-/// (fail-closed) on ANY CFG cycle, self-loop, self-recursive call, unparseable `indirectbr` /
-/// `callbr` / `blockaddress`, or unresolved branch target.
+/// Parses basic block labels (quote-aware `;` comment stripping), multi-line `switch` tables,
+/// explicit block terminators (`ret`, `br`, `switch`, `unreachable`, `resume`), and `call`
+/// instructions inside `define ... @<fn_name>(...)`, then runs 3-color DFS cycle detection.
+/// Returns `Ok(false)` (fail-closed) on ANY:
+/// - CFG cycle or self-loop,
+/// - residual non-intrinsic `call` / `tail call` / `musttail call` / `notail call` (only a closed
+///   allowlist of pure, total, non-looping LLVM scalar/vector intrinsics is permitted!),
+/// - indirect call (`call ... %fp(...)`), inline `asm`, `invoke`, `indirectbr`, `callbr`,
+///   `blockaddress`, `catchswitch`, `catchret`, `cleanupret`,
+/// - missing/malformed basic block terminator, trailing instructions after a terminator,
+///   duplicate block label, unclosed quote/switch table, or unresolved branch target.
 pub fn llvm_ir_function_is_loop_free(ir: &str, fn_name: &str) -> Result<bool, RefinementError> {
     let (_header, body_lines) = extract_llvm_fn_header_and_body(ir, fn_name, "E_LOWER_FAILED")?;
-    let mut blocks: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut block_order: Vec<String> = Vec::new();
-    let mut current_block: Option<String> = None;
 
+    // Assemble quote-aware stripped logical lines (joining multi-line `switch ... [ ... ]` tables).
+    let mut logical_items: Vec<String> = Vec::new();
+    let mut pending_switch: Option<(String, usize, bool)> = None;
     for raw_line in &body_lines {
-        let stripped = raw_line.split(';').next().unwrap_or("").trim();
+        let Ok(uncommented) = strip_llvm_line_comment_quote_aware(raw_line) else {
+            return Ok(false);
+        };
+        let stripped = uncommented.trim();
         if stripped.is_empty() {
             continue;
         }
-        if let Some(label) = parse_llvm_block_label_def(stripped) {
-            if !blocks.contains_key(&label) {
-                blocks.insert(label.clone(), Vec::new());
-                block_order.push(label.clone());
+        if let Some((mut acc, mut depth, mut saw_open)) = pending_switch.take() {
+            if parse_llvm_block_label_def(stripped).is_some() {
+                return Ok(false);
             }
+            acc.push(' ');
+            acc.push_str(stripped);
+            if update_bracket_depth_outside_quotes(stripped, &mut depth, &mut saw_open).is_err() {
+                return Ok(false);
+            }
+            if saw_open && depth == 0 {
+                logical_items.push(acc);
+            } else {
+                pending_switch = Some((acc, depth, saw_open));
+            }
+            continue;
+        }
+        if stripped.starts_with("switch")
+            && stripped.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace)
+        {
+            let mut depth = 0usize;
+            let mut saw_open = false;
+            if update_bracket_depth_outside_quotes(stripped, &mut depth, &mut saw_open).is_err() {
+                return Ok(false);
+            }
+            if saw_open && depth == 0 {
+                logical_items.push(stripped.to_string());
+            } else {
+                pending_switch = Some((stripped.to_string(), depth, saw_open));
+            }
+            continue;
+        }
+        logical_items.push(stripped.to_string());
+    }
+    if pending_switch.is_some() {
+        // Unterminated `switch [ ...` block -> fail closed!
+        return Ok(false);
+    }
+
+    struct CfgBlock {
+        edges: Vec<String>,
+        terminated: bool,
+    }
+
+    let mut blocks: BTreeMap<String, CfgBlock> = BTreeMap::new();
+    let mut block_order: Vec<String> = Vec::new();
+    let mut current_block: Option<String> = None;
+
+    for item in &logical_items {
+        if let Some(label) = parse_llvm_block_label_def(item) {
+            // Prior block MUST have ended with an explicit recognized terminator!
+            if let Some(prev_label) = &current_block {
+                if !blocks.get(prev_label).is_some_and(|b| b.terminated) {
+                    return Ok(false);
+                }
+            }
+            // Duplicate basic block labels in the same function are invalid -> fail closed!
+            if blocks.contains_key(&label) {
+                return Ok(false);
+            }
+            blocks.insert(
+                label.clone(),
+                CfgBlock {
+                    edges: Vec::new(),
+                    terminated: false,
+                },
+            );
+            block_order.push(label.clone());
             current_block = Some(label);
             continue;
         }
+
         let cur_label = match &current_block {
             Some(l) => l.clone(),
             None => {
                 let implicit = "__entry__".to_string();
-                blocks.insert(implicit.clone(), Vec::new());
+                blocks.insert(
+                    implicit.clone(),
+                    CfgBlock {
+                        edges: Vec::new(),
+                        terminated: false,
+                    },
+                );
                 block_order.push(implicit.clone());
                 current_block = Some(implicit.clone());
                 implicit
             }
         };
-        if line_has_llvm_word(stripped, "indirectbr")
-            || line_has_llvm_word(stripped, "callbr")
-            || line_has_llvm_word(stripped, "blockaddress")
-        {
+
+        // Instructions after a terminator inside the same basic block are invalid -> fail closed!
+        if blocks.get(&cur_label).is_some_and(|b| b.terminated) {
             return Ok(false);
         }
-        // Reject self-recursion (`call ... @<fn_name>(...)`) conservatively as a cycle.
-        if (line_has_llvm_word(stripped, "call") || line_has_llvm_word(stripped, "invoke"))
-            && find_llvm_fn_symbol_pos(stripped, fn_name).is_some()
-        {
+
+        if line_has_llvm_word_outside_quotes(item, "blockaddress") {
             return Ok(false);
         }
-        let targets = extract_llvm_label_targets(stripped);
-        if !targets.is_empty() {
-            if let Some(edges) = blocks.get_mut(&cur_label) {
-                edges.extend(targets);
+
+        let Some((had_lhs, rhs)) = strip_llvm_optional_lhs(item) else {
+            return Ok(false);
+        };
+        let mut ws = rhs.split_whitespace();
+        let Some(op1) = ws.next() else {
+            return Ok(false);
+        };
+        let op2 = ws.next();
+
+        match (had_lhs, op1, op2) {
+            (false, "ret" | "unreachable" | "resume", _) => {
+                if let Some(b) = blocks.get_mut(&cur_label) {
+                    b.terminated = true;
+                }
             }
+            (true, "ret" | "br" | "switch" | "unreachable" | "resume", _) => {
+                // Terminators cannot carry an SSA `%x =` assignment -> fail closed!
+                return Ok(false);
+            }
+            (false, "br", _) => {
+                let rest = rhs["br".len()..].trim_start();
+                let Ok(targets) = extract_llvm_label_targets_quote_aware(rest) else {
+                    return Ok(false);
+                };
+                let valid_br = if rest.starts_with("label")
+                    && rest.as_bytes().get(5).is_some_and(u8::is_ascii_whitespace)
+                {
+                    targets.len() == 1
+                } else if rest.starts_with("i1")
+                    && rest.as_bytes().get(2).is_some_and(u8::is_ascii_whitespace)
+                {
+                    targets.len() == 2
+                } else {
+                    false
+                };
+                if !valid_br {
+                    return Ok(false);
+                }
+                if let Some(b) = blocks.get_mut(&cur_label) {
+                    b.edges.extend(targets);
+                    b.terminated = true;
+                }
+            }
+            (false, "switch", _) => {
+                let Some((lbracket, rbracket)) = find_matching_brackets_outside_quotes(rhs) else {
+                    return Ok(false);
+                };
+                let head = &rhs["switch".len()..lbracket];
+                let table = &rhs[lbracket + 1..rbracket];
+                let Ok(default_targets) = extract_llvm_label_targets_quote_aware(head) else {
+                    return Ok(false);
+                };
+                if default_targets.len() != 1 {
+                    return Ok(false);
+                }
+                let Ok(case_targets) = extract_llvm_label_targets_quote_aware(table) else {
+                    return Ok(false);
+                };
+                if !table.trim().is_empty()
+                    && (case_targets.is_empty()
+                        || count_commas_outside_quotes(table) != case_targets.len())
+                {
+                    return Ok(false);
+                }
+                if let Some(b) = blocks.get_mut(&cur_label) {
+                    b.edges.extend(default_targets);
+                    b.edges.extend(case_targets);
+                    b.terminated = true;
+                }
+            }
+            (_, "indirectbr" | "callbr" | "invoke" | "catchswitch" | "catchret" | "cleanupret", _) => {
+                return Ok(false);
+            }
+            (_, "call", _) => {
+                let after_call = rhs["call".len()..].trim_start();
+                if !llvm_call_tail_is_allowed_pure_intrinsic(after_call) {
+                    return Ok(false);
+                }
+            }
+            (_, "tail" | "musttail" | "notail", Some("call")) => {
+                let after_mod = rhs[op1.len()..].trim_start();
+                let Some(after_call) = after_mod.strip_prefix("call") else {
+                    return Ok(false);
+                };
+                if !llvm_call_tail_is_allowed_pure_intrinsic(after_call.trim_start()) {
+                    return Ok(false);
+                }
+            }
+            (_, "tail" | "musttail" | "notail", _) => {
+                return Ok(false);
+            }
+            _ => {}
         }
     }
 
-    // Any unresolved target label fails closed as non-loop-free.
-    for edges in blocks.values() {
-        for target in edges {
+    if block_order.is_empty() {
+        return Ok(false);
+    }
+
+    // Every basic block MUST end with a recognized explicit terminator and every target MUST exist.
+    for node in &block_order {
+        let Some(block) = blocks.get(node) else {
+            return Ok(false);
+        };
+        if !block.terminated {
+            return Ok(false);
+        }
+        for target in &block.edges {
             if !blocks.contains_key(target) {
                 return Ok(false);
             }
@@ -1187,12 +1694,12 @@ pub fn llvm_ir_function_is_loop_free(ir: &str, fn_name: &str) -> Result<bool, Re
     let mut color: BTreeMap<&str, u8> = BTreeMap::new();
     fn dfs<'a>(
         node: &'a str,
-        blocks: &'a BTreeMap<String, Vec<String>>,
+        blocks: &'a BTreeMap<String, CfgBlock>,
         color: &mut BTreeMap<&'a str, u8>,
     ) -> bool {
         color.insert(node, 1);
-        if let Some(edges) = blocks.get(node) {
-            for next in edges {
+        if let Some(block) = blocks.get(node) {
+            for next in &block.edges {
                 match color.get(next.as_str()).copied().unwrap_or(0) {
                     1 => return false, // Back-edge or self-loop!
                     0 if !dfs(next.as_str(), blocks, color) => return false,
@@ -1907,6 +2414,18 @@ impl NativePccContractBinding {
             noble_ssa::ir::X86_64_TRIPLE,
             "certified",
         )?;
+        let lowered_abi = validate_ordered_params_fixed_unbounded_abi(
+            &lowered_certified.ordered_params,
+            fn_name,
+        )?;
+        if lowered_abi != abi_profile {
+            return Err(RefinementError::new(
+                E_CALL_ABI_SIGNATURE_MISMATCH,
+                format!(
+                    "lowered AST ABI profile {lowered_abi:?} disagrees with PCC ABI profile {abi_profile:?} for `{fn_name}`"
+                ),
+            ));
+        }
         verify_llvm_ir_fixed_unbounded_abi(
             &lowered_certified.llvm_x86_64_ir,
             fn_name,
@@ -3370,6 +3889,7 @@ struct LoweredNssaFn {
     content_hash: String,
     raw_ssa_blake3: String,
     raw_src: String,
+    ordered_params: Vec<OrderedSsaParam>,
     llvm_x86_64_ir: String,
     lowering_backend: &'static str,
 }
@@ -3396,6 +3916,7 @@ fn lower_nssa_src_for_refinement(
                     content_hash,
                     raw_ssa_blake3,
                     raw_src: src.to_string(),
+                    ordered_params: art.ordered_params,
                     llvm_x86_64_ir: art.llvm_x86_64_ir,
                     lowering_backend: "ssa_surface",
                 });
@@ -3416,15 +3937,29 @@ fn lower_nssa_src_for_refinement(
             format!("function `{fn_name}` not found in {role} source `{filename}`"),
         ));
     }
+    let ordered_params = mod_art
+        .fn_ordered_params
+        .get(fn_name)
+        .cloned()
+        .ok_or_else(|| {
+            RefinementError::new(
+                "E_LOWER_FAILED",
+                format!(
+                    "parsed AST ordered_params missing for function `{fn_name}` in {role} source `{filename}`"
+                ),
+            )
+        })?;
 
-    // R41-P1-1: Derive module-aware entry identity directly from the lowered module LLVM IR +
-    // `fn_name` under `"noble-module-entry-ir/v1"` — retaining ALL resolved `#hex` callees and
-    // NEVER running `alpha_normalize_ssa` (which strips `#` to EOL)!
-    let content_hash = compute_module_entry_ir_hash(&mod_art.llvm_x86_64_ir, fn_name);
+    // R41-P1-1 & R42-P1-D: Derive module-aware entry identity directly from the lowered module
+    // LLVM IR + `fn_name` + exact AST `ordered_params` under `"noble-module-entry-ir/v1"` —
+    // retaining ALL resolved `#hex` callees AND exact source parameter declaration order!
+    let content_hash =
+        compute_module_entry_ir_hash(&mod_art.llvm_x86_64_ir, fn_name, &ordered_params);
     Ok(LoweredNssaFn {
         content_hash,
         raw_ssa_blake3,
         raw_src: src.to_string(),
+        ordered_params,
         llvm_x86_64_ir: mod_art.llvm_x86_64_ir,
         lowering_backend: "nssa_module",
     })
@@ -3649,19 +4184,25 @@ pub fn run_register_refinement_with_options(
             })));
         }
         let expected_abi = binding.abi_profile();
-        let impl_abi =
+        let impl_pcc_abi =
             validate_fixed_unbounded_abi_and_alignments(&lowered_impl.raw_src, &args.fn_name)?;
-        if impl_abi != expected_abi {
+        let impl_ast_abi = validate_ordered_params_fixed_unbounded_abi(
+            &lowered_impl.ordered_params,
+            &args.fn_name,
+        )?;
+        if impl_pcc_abi != expected_abi || impl_ast_abi != expected_abi {
             return Err(RefinementError::new(
                 E_CALL_ABI_SIGNATURE_MISMATCH,
                 format!(
-                    "implementation ABI profile {impl_abi:?} disagrees with native PCC binding ABI profile {expected_abi:?} for `{}`",
+                    "implementation ABI profile (pcc={impl_pcc_abi:?}, ast={impl_ast_abi:?}) disagrees with native PCC binding ABI profile {expected_abi:?} for `{}`",
                     args.fn_name
                 ),
             ));
         }
-        let ref_abi =
-            validate_nssa_fn_header_fixed_unbounded_abi(&lowered_ref.raw_src, &args.fn_name)?;
+        let ref_abi = validate_ordered_params_fixed_unbounded_abi(
+            &lowered_ref.ordered_params,
+            &args.fn_name,
+        )?;
         if ref_abi.rdi_align_bytes > expected_abi.rdi_align_bytes
             || ref_abi.rsi_align_bytes > expected_abi.rsi_align_bytes
         {
@@ -3983,23 +4524,31 @@ pub fn run_register_refinement_with_options(
         .as_ref()
         .map(ProofScope::format_relation_op)
         .unwrap_or_else(|| "⊑".to_string());
-    // Derive from FULL admission policy: diagnostic/unpinned registration (`prover_pinned == false`)
-    // or `UnrolledDiagnosticOnly` CFG coverage MUST NEVER emit `native_pcc_call_admissible: true`!
-    let native_pcc_call_admissible = record.prover_pinned
-        && record.alive2_cfg_coverage.is_call_admissible()
+    // Derive from FULL admission policy (`R42-P1-C`): diagnostic/unpinned registration
+    // (`prover_pinned == false`) OR `UnrolledDiagnosticOnly` CFG coverage MUST NEVER emit
+    // `verified: true`, `diagnostic_only: false`, `admissible_for_pinned_resolution: true`, or
+    // `native_pcc_call_admissible: true`!
+    let verified_complete =
+        record.prover_pinned && record.alive2_cfg_coverage.is_call_admissible();
+    let native_pcc_call_admissible = verified_complete
         && record
             .call_admission_contract
             .is_native_pcc_call_admissible();
+    let outcome = if verified_complete {
+        "registered_verified"
+    } else {
+        "registered_diagnostic_only"
+    };
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     Ok(json!({
         "status": "ok",
-        "verified": record.prover_pinned,
-        "diagnostic_only": !record.prover_pinned || !record.alive2_cfg_coverage.is_call_admissible(),
-        "admissible_for_pinned_resolution": record.prover_pinned,
+        "verified": verified_complete,
+        "diagnostic_only": !verified_complete,
+        "admissible_for_pinned_resolution": verified_complete,
         "native_pcc_call_admissible": native_pcc_call_admissible,
         "alive2_cfg_coverage": record.alive2_cfg_coverage,
         "call_admission_contract": record.call_admission_contract,
-        "outcome": "sound",
+        "outcome": outcome,
         "schema": REFINEMENT_STORE_SCHEMA,
         "store_path": args.store_path.display().to_string(),
         "store_blake3": store.store_blake3,
@@ -4523,6 +5072,47 @@ fn check_call_len_scope(rec: &RefinementRecord, call_len: Option<u64>) -> Result
     Ok(())
 }
 
+/// Enforces complete Alive2 CFG coverage (`LoopFreeBothSides` or `IdenticalOptimizedIr`) on
+/// verified pinned resolution (`R42-P1-C`, exhaustive match with zero `..` wildcards).
+///
+/// `UnrolledDiagnosticOnly` ALWAYS fails closed with `E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED` so
+/// ordinary pinned resolution can NEVER emit `verified: true` / `diagnostic_only: false` /
+/// `scope_admitted: true` for a bounded-unroll diagnostic record!
+fn check_record_complete_cfg_coverage(rec: &RefinementRecord) -> Result<(), RefinementError> {
+    match &rec.alive2_cfg_coverage {
+        Alive2CfgCoverage::LoopFreeBothSides => Ok(()),
+        Alive2CfgCoverage::IdenticalOptimizedIr => {
+            if rec.ref_o3_llvm_blake3 != rec.impl_o3_llvm_blake3 {
+                return Err(RefinementError::new(
+                    "E_STORE_TAMPERED",
+                    format!(
+                        "refinement record `{}` claims IdenticalOptimizedIr while ref_o3_llvm_blake3 != impl_o3_llvm_blake3",
+                        rec.fn_name
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Alive2CfgCoverage::UnrolledDiagnosticOnly { unroll_factor } => Err(RefinementError::new(
+            E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED,
+            format!(
+                "refinement record `{}` has Alive2CfgCoverage::UnrolledDiagnosticOnly (unroll_factor={unroll_factor:?}): bounded Alive2 CFG unrolling is diagnostic only and cannot resolve as verified",
+                rec.fn_name
+            ),
+        )
+        .with_details(json!({
+            "fn_name": rec.fn_name,
+            "target_ref_hash": rec.target_ref_hash,
+            "impl_fast_hash": rec.impl_fast_hash,
+            "alive2_cfg_coverage": rec.alive2_cfg_coverage,
+            "verified": false,
+            "diagnostic_only": true,
+            "scope_admitted": false,
+            "call_admitted": false,
+        }))),
+    }
+}
+
 fn format_resolved_record_json(
     store: &RefinementStore,
     rec: &RefinementRecord,
@@ -4549,6 +5139,7 @@ fn format_resolved_record_json(
             ),
             "diagnostic_only": false,
             "fn_name": rec.fn_name,
+            "alive2_cfg_coverage": rec.alive2_cfg_coverage,
             "call_admission_contract": rec.call_admission_contract,
             "prover_pinned": rec.prover_pinned,
             "trust_model": rec.trust_model,
@@ -4574,6 +5165,7 @@ fn format_resolved_record_json(
             "call_admitted": false,
             "diagnostic_only": true,
             "fn_name": rec.fn_name,
+            "alive2_cfg_coverage": rec.alive2_cfg_coverage,
             "call_admission_contract": rec.call_admission_contract,
             "pinned": explicit_pin,
             "prover_pinned": rec.prover_pinned,
@@ -4763,6 +5355,7 @@ fn resolve_in_store_with_mode(
         }
         if let ResolutionMode::PinnedOnly(pins) = mode {
             check_record_pinned_provenance(rec, pins)?;
+            check_record_complete_cfg_coverage(rec)?;
         }
         check_record_preconditions(rec)?;
         check_call_len_scope(rec, args.call_len)?;
@@ -4875,6 +5468,7 @@ fn resolve_in_store_with_mode(
     }
     if let ResolutionMode::PinnedOnly(pins) = mode {
         check_record_pinned_provenance(rec, pins)?;
+        check_record_complete_cfg_coverage(rec)?;
     }
     check_record_preconditions(rec)?;
     check_call_len_scope(rec, args.call_len)?;
@@ -5325,10 +5919,11 @@ fn resolve_and_check_call_impl(
         }
     };
 
-    // Precondition 2c (`R40-P1-5`, `R41-P1-2`): Consumer-owned target CPU ISA & OS XCR0 capability
-    // check BEFORE granting `call_admitted: true` (exhaustive destructuring, zero `..` wildcards).
-    // BOTH AVX2 and AVX-512 templates execute `popcnt64`, so `has_popcnt` is required separately
-    // on BOTH profiles!
+    // Precondition 2c (`R40-P1-5`, `R41-P1-2`, `R42-P1-A`): Consumer-owned target CPU ISA & OS
+    // XCR0 capability check BEFORE granting `call_admitted: true` (exhaustive destructuring,
+    // zero `..` wildcards). AVX-512 templates also execute AVX2 (`vpmovmskb`/YMM) + `popcnt64`,
+    // so BOTH `has_avx2` AND `has_popcnt` are strictly required alongside `has_avx512bw` and all
+    // three XCR0 bits!
     let needs_avx2_popcnt = rec.requires_avx2_popcnt == Some(true)
         || ANCHORED_AVX2_SOURCE_CLOSURE == Some(contract_semantics_blake3);
     let needs_avx512bw = rec.requires_avx512bw == Some(true)
@@ -5360,6 +5955,7 @@ fn resolve_and_check_call_impl(
     }
     if needs_avx512bw
         && !(has_avx512bw
+            && has_avx2
             && has_popcnt
             && xcr0_ymm_enabled
             && xcr0_zmm_enabled
@@ -5368,7 +5964,7 @@ fn resolve_and_check_call_impl(
         return Err(RefinementError::new(
             E_CALL_PRECOND_ISA_UNSUPPORTED,
             format!(
-                "refinement record `{}` requires AVX-512BW+POPCNT and OS XCR0 YMM+ZMM+opmask state, but target_caps are insufficient (has_avx512bw={has_avx512bw}, has_popcnt={has_popcnt}, xcr0_ymm_enabled={xcr0_ymm_enabled}, xcr0_zmm_enabled={xcr0_zmm_enabled}, xcr0_opmask_enabled={xcr0_opmask_enabled})",
+                "refinement record `{}` requires AVX-512BW+AVX2+POPCNT and OS XCR0 YMM+ZMM+opmask state, but target_caps are insufficient (has_avx512bw={has_avx512bw}, has_avx2={has_avx2}, has_popcnt={has_popcnt}, xcr0_ymm_enabled={xcr0_ymm_enabled}, xcr0_zmm_enabled={xcr0_zmm_enabled}, xcr0_opmask_enabled={xcr0_opmask_enabled})",
                 rec.fn_name
             ),
         )
@@ -5692,10 +6288,310 @@ pub struct FileDiff {
     pub replacements: Vec<FileSiteDiff>,
 }
 
-fn collect_nssa_files_sorted(root: &Path) -> Result<Vec<PathBuf>, RefinementError> {
+/// Canonicalizes `dir_path` into a verified real directory root (`R42-P2-D`).
+fn canonicalize_propagate_root_dir(dir_path: &Path) -> Result<PathBuf, RefinementError> {
+    let root_canon = std::fs::canonicalize(dir_path).map_err(|e| {
+        RefinementError::new(
+            "E_IO",
+            format!(
+                "failed canonicalizing source directory {}: {e}",
+                dir_path.display()
+            ),
+        )
+    })?;
+    let meta = std::fs::symlink_metadata(&root_canon).map_err(|e| {
+        RefinementError::new(
+            "E_IO",
+            format!(
+                "failed stating canonical source directory {}: {e}",
+                root_canon.display()
+            ),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(RefinementError::new(
+            "E_IO",
+            format!(
+                "source directory {} is not a real directory",
+                root_canon.display()
+            ),
+        ));
+    }
+    Ok(root_canon)
+}
+
+/// Verifies that every path component strictly beneath `root_canon` down to `target` is a real
+/// non-symlink entry (`R42-P2-D`), failing closed with `E_PROPAGATE_SYMLINK_FORBIDDEN` on any
+/// symlink or escape outside `root_canon`.
+fn verify_no_symlink_components_under_root(
+    root_canon: &Path,
+    target: &Path,
+) -> Result<(), RefinementError> {
+    let rel = target.strip_prefix(root_canon).map_err(|_| {
+        RefinementError::new(
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            format!(
+                "target path {} escapes canonical source directory {}",
+                target.display(),
+                root_canon.display()
+            ),
+        )
+    })?;
+    if rel.as_os_str().is_empty() {
+        return Err(RefinementError::new(
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            format!(
+                "target path {} equals source directory root {}",
+                target.display(),
+                root_canon.display()
+            ),
+        ));
+    }
+    let mut cur = root_canon.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        match comp {
+            std::path::Component::Normal(seg) => cur.push(seg),
+            _ => {
+                return Err(RefinementError::new(
+                    E_PROPAGATE_SYMLINK_FORBIDDEN,
+                    format!(
+                        "non-normal path component in {} beneath {}",
+                        target.display(),
+                        root_canon.display()
+                    ),
+                ));
+            }
+        }
+        let meta = std::fs::symlink_metadata(&cur).map_err(|e| {
+            RefinementError::new(
+                "E_IO",
+                format!("failed stating path component {}: {e}", cur.display()),
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(RefinementError::new(
+                E_PROPAGATE_SYMLINK_FORBIDDEN,
+                format!(
+                    "refusing to traverse or modify symlink {} beneath {}",
+                    cur.display(),
+                    root_canon.display()
+                ),
+            ));
+        }
+        let is_last = idx + 1 == comps.len();
+        if is_last {
+            if !meta.is_file() {
+                return Err(RefinementError::new(
+                    E_PROPAGATE_SYMLINK_FORBIDDEN,
+                    format!("target {} is not a regular file", cur.display()),
+                ));
+            }
+        } else if !meta.is_dir() {
+            return Err(RefinementError::new(
+                E_PROPAGATE_SYMLINK_FORBIDDEN,
+                format!("intermediate component {} is not a directory", cur.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn dir_dev_ino(path: &Path) -> Result<(u64, u64), RefinementError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        RefinementError::new(
+            "E_IO",
+            format!("failed stating directory {}: {e}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(RefinementError::new(
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            format!("directory {} is a symlink or non-directory", path.display()),
+        ));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Atomically replaces an existing regular non-symlink file using an `O_CREAT | O_EXCL` temp file
+/// in its verified canonical parent directory + `sync_all()` + `fs::rename`, enforcing containment
+/// inside `required_root_canon` when supplied (`R42-P2-D`).
+fn write_regular_file_atomic_no_symlink(
+    target_path: &Path,
+    required_root_canon: Option<&Path>,
+    bytes: &[u8],
+) -> Result<(), RefinementError> {
+    let target_meta = std::fs::symlink_metadata(target_path).map_err(|e| {
+        RefinementError::new(
+            "E_IO",
+            format!("failed stating target file {}: {e}", target_path.display()),
+        )
+    })?;
+    if target_meta.file_type().is_symlink() || !target_meta.is_file() {
+        return Err(RefinementError::new(
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            format!(
+                "refusing to write non-regular or symlinked target {}",
+                target_path.display()
+            ),
+        ));
+    }
+
+    let parent = target_path.parent().ok_or_else(|| {
+        RefinementError::new(
+            "E_IO",
+            format!("target path {} has no parent directory", target_path.display()),
+        )
+    })?;
+    let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
+        RefinementError::new(
+            "E_IO",
+            format!(
+                "failed canonicalizing parent directory {}: {e}",
+                parent.display()
+            ),
+        )
+    })?;
+    let file_name = target_path.file_name().ok_or_else(|| {
+        RefinementError::new(
+            "E_IO",
+            format!("target path {} has no file name", target_path.display()),
+        )
+    })?;
+    let safe_target = parent_canon.join(file_name);
+
+    if let Some(root_canon) = required_root_canon {
+        if !parent_canon.starts_with(root_canon) || !safe_target.starts_with(root_canon) {
+            return Err(RefinementError::new(
+                E_PROPAGATE_SYMLINK_FORBIDDEN,
+                format!(
+                    "target {} escapes canonical source directory {}",
+                    safe_target.display(),
+                    root_canon.display()
+                ),
+            ));
+        }
+        verify_no_symlink_components_under_root(root_canon, &safe_target)?;
+    }
+
+    let canon_target = std::fs::canonicalize(&safe_target).map_err(|e| {
+        RefinementError::new(
+            "E_IO",
+            format!(
+                "failed canonicalizing target file {}: {e}",
+                safe_target.display()
+            ),
+        )
+    })?;
+    if canon_target != safe_target {
+        return Err(RefinementError::new(
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            format!(
+                "canonical path {} disagrees with confined target {}",
+                canon_target.display(),
+                safe_target.display()
+            ),
+        ));
+    }
+
+    #[cfg(unix)]
+    let expected_parent_id = dir_dev_ino(&parent_canon)?;
+
+    let file_name_str = file_name.to_string_lossy();
+    let tmp_path = parent_canon.join(format!(
+        ".{file_name_str}.noble-prop.tmp.{}.{}",
+        std::process::id(),
+        TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut tmp_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            RefinementError::new(
+                "E_IO",
+                format!("failed creating temp file {}: {e}", tmp_path.display()),
+            )
+        })?;
+    if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RefinementError::new(
+            "E_IO",
+            format!("failed writing temp file {}: {e}", tmp_path.display()),
+        ));
+    }
+    drop(tmp_file);
+
+    // Re-verify parent identity and non-symlink regular file target immediately before rename!
+    #[cfg(unix)]
+    {
+        match dir_dev_ino(&parent_canon) {
+            Ok(cur_id) if cur_id == expected_parent_id => {}
+            Ok(_) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(RefinementError::new(
+                    E_PROPAGATE_SYMLINK_FORBIDDEN,
+                    format!(
+                        "parent directory {} changed (dev, ino) before atomic rename",
+                        parent_canon.display()
+                    ),
+                ));
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+    }
+    if let Some(root_canon) = required_root_canon {
+        if let Err(err) = verify_no_symlink_components_under_root(root_canon, &safe_target) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    } else {
+        match std::fs::symlink_metadata(&safe_target) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_file() => {}
+            _ => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(RefinementError::new(
+                    E_PROPAGATE_SYMLINK_FORBIDDEN,
+                    format!(
+                        "target {} became a symlink or non-regular file before rename",
+                        safe_target.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    std::fs::rename(&tmp_path, &safe_target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        RefinementError::new(
+            "E_IO",
+            format!("failed atomically replacing {}: {e}", safe_target.display()),
+        )
+    })?;
+    Ok(())
+}
+
+/// Discovers regular `.nssa` files strictly beneath canonical `root_canon` without EVER following
+/// symlinks (`fs::symlink_metadata` only, skipping symlinked files and symlinked directories, and
+/// checking `canonicalize(p).starts_with(root_canon)`, `R42-P2-D`).
+fn collect_nssa_files_sorted(root_canon: &Path) -> Result<Vec<PathBuf>, RefinementError> {
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![root_canon.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        let dir_meta = std::fs::symlink_metadata(&dir).map_err(|e| {
+            RefinementError::new(
+                "E_IO",
+                format!("failed stating directory {}: {e}", dir.display()),
+            )
+        })?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() || !dir.starts_with(root_canon) {
+            continue;
+        }
         let entries = std::fs::read_dir(&dir).map_err(|e| {
             RefinementError::new(
                 "E_IO",
@@ -5707,15 +6603,38 @@ fn collect_nssa_files_sorted(root: &Path) -> Result<Vec<PathBuf>, RefinementErro
                 RefinementError::new("E_IO", format!("failed iterating directory entry: {e}"))
             })?;
             let p = entry.path();
+            let meta = std::fs::symlink_metadata(&p).map_err(|e| {
+                RefinementError::new("E_IO", format!("failed stating {}: {e}", p.display()))
+            })?;
+            // NEVER follow symlinks (files OR directories) during propagation discovery!
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
-            if p.is_dir() {
+            if meta.is_dir() {
                 if name_s.starts_with('.') || name_s == "target" || name_s == "node_modules" {
                     continue;
                 }
-                stack.push(p);
-            } else if p.extension().and_then(|e| e.to_str()) == Some("nssa") {
-                out.push(p);
+                let sub_canon = std::fs::canonicalize(&p).map_err(|e| {
+                    RefinementError::new(
+                        "E_IO",
+                        format!("failed canonicalizing subdirectory {}: {e}", p.display()),
+                    )
+                })?;
+                if sub_canon.starts_with(root_canon) {
+                    stack.push(sub_canon);
+                }
+            } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("nssa") {
+                let file_canon = std::fs::canonicalize(&p).map_err(|e| {
+                    RefinementError::new(
+                        "E_IO",
+                        format!("failed canonicalizing file {}: {e}", p.display()),
+                    )
+                })?;
+                if file_canon.starts_with(root_canon) && file_canon == p {
+                    out.push(file_canon);
+                }
             }
         }
     }
@@ -5748,12 +6667,12 @@ fn rewrite_line_hash_sites(
             i += 1;
             continue;
         }
-        if i + 1 < bytes.len() && &code_part[i..i + 2] == "|>" {
+        if i + 1 < bytes.len() && &bytes[i..i + 2] == b"|>" {
             prev_tok = "|>".to_string();
             i += 2;
             continue;
         }
-        if i + 1 < bytes.len() && (&code_part[i..i + 2] == "->" || &code_part[i..i + 2] == "=>") {
+        if i + 1 < bytes.len() && (&bytes[i..i + 2] == b"->" || &bytes[i..i + 2] == b"=>") {
             prev_tok = code_part[i..i + 2].to_string();
             i += 2;
             continue;
@@ -5826,9 +6745,9 @@ fn rewrite_line_hash_sites(
                 break;
             }
             if i + 1 < bytes.len()
-                && (&code_part[i..i + 2] == "|>"
-                    || &code_part[i..i + 2] == "->"
-                    || &code_part[i..i + 2] == "=>")
+                && (&bytes[i..i + 2] == b"|>"
+                    || &bytes[i..i + 2] == b"->"
+                    || &bytes[i..i + 2] == b"=>")
             {
                 break;
             }
@@ -5876,6 +6795,27 @@ fn rewrite_nssa_source(src: &str, from_hex: &str, to_hex: &str) -> (String, Vec<
 pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementError> {
     let from_hex = normalize_hex_hash(&args.from_hash, "from")?;
     let to_hex = normalize_hex_hash(&args.to_hash, "to")?;
+
+    let ns_meta = std::fs::symlink_metadata(&args.ns_path).map_err(|e| {
+        RefinementError::new(
+            "E_IO",
+            format!(
+                "failed stating namespace manifest {}: {e}",
+                args.ns_path.display()
+            ),
+        )
+    })?;
+    if ns_meta.file_type().is_symlink() || !ns_meta.is_file() {
+        return Err(RefinementError::new(
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            format!(
+                "refusing to read/modify symlinked or non-regular namespace manifest {}",
+                args.ns_path.display()
+            ),
+        ));
+    }
+
+    let root_canon = canonicalize_propagate_root_dir(&args.dir_path)?;
 
     let ns_raw = std::fs::read_to_string(&args.ns_path).map_err(|e| {
         RefinementError::new(
@@ -5927,11 +6867,12 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
         }
     }
 
-    let nssa_files = collect_nssa_files_sorted(&args.dir_path)?;
+    let nssa_files = collect_nssa_files_sorted(&root_canon)?;
     let mut file_diffs: Vec<FileDiff> = Vec::new();
     let mut pending_writes: Vec<(PathBuf, String)> = Vec::new();
 
     for file_path in &nssa_files {
+        verify_no_symlink_components_under_root(&root_canon, file_path)?;
         let orig = std::fs::read_to_string(file_path).map_err(|e| {
             RefinementError::new(
                 "E_IO",
@@ -5941,7 +6882,7 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
         let (rewritten, replacements) = rewrite_nssa_source(&orig, &from_hex, &to_hex);
         if !replacements.is_empty() {
             let rel_path = file_path
-                .strip_prefix(&args.dir_path)
+                .strip_prefix(&root_canon)
                 .unwrap_or(file_path)
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -5969,20 +6910,10 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
                 )
             })?;
             rendered.push('\n');
-            std::fs::write(&args.ns_path, rendered.as_bytes()).map_err(|e| {
-                RefinementError::new(
-                    "E_IO",
-                    format!(
-                        "failed writing namespace manifest {}: {e}",
-                        args.ns_path.display()
-                    ),
-                )
-            })?;
+            write_regular_file_atomic_no_symlink(&args.ns_path, None, rendered.as_bytes())?;
         }
         for (path, content) in &pending_writes {
-            std::fs::write(path, content.as_bytes()).map_err(|e| {
-                RefinementError::new("E_IO", format!("failed writing {}: {e}", path.display()))
-            })?;
+            write_regular_file_atomic_no_symlink(path, Some(&root_canon), content.as_bytes())?;
         }
     }
 
@@ -8782,30 +9713,32 @@ fn fn_b(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         let rec_b = loaded.records.iter().find(|r| r.fn_name == "fn_b").unwrap();
 
         // Assert STRICTLY DISTINCT module-aware entry identities (`compute_module_entry_ir_hash`,
-        // `R41-P1-1`), NEVER stripping `#hex` via `alpha_normalize_ssa`!
-        let ref_mod_ir_a =
+        // `R41-P1-1`, `R42-P1-D`), NEVER stripping `#hex` via `alpha_normalize_ssa`!
+        let ref_mod_art =
             lower_nssa_module_to_llvm(multi_ref_src, "fn_a", "multi_ref.nssa", ".", false)
-                .unwrap()
-                .llvm_x86_64_ir;
-        let impl_mod_ir_a =
+                .unwrap();
+        let impl_mod_art =
             lower_nssa_module_to_llvm(multi_impl_src, "fn_a", "multi_impl.nssa", ".", false)
-                .unwrap()
-                .llvm_x86_64_ir;
+                .unwrap();
+        let ref_params_a = ref_mod_art.fn_ordered_params.get("fn_a").unwrap();
+        let impl_params_a = impl_mod_art.fn_ordered_params.get("fn_a").unwrap();
+        let ref_params_b = ref_mod_art.fn_ordered_params.get("fn_b").unwrap();
+        let impl_params_b = impl_mod_art.fn_ordered_params.get("fn_b").unwrap();
         assert_eq!(
             rec_a.target_ref_hash,
-            compute_module_entry_ir_hash(&ref_mod_ir_a, "fn_a")
+            compute_module_entry_ir_hash(&ref_mod_art.llvm_x86_64_ir, "fn_a", ref_params_a)
         );
         assert_eq!(
             rec_a.impl_fast_hash,
-            compute_module_entry_ir_hash(&impl_mod_ir_a, "fn_a")
+            compute_module_entry_ir_hash(&impl_mod_art.llvm_x86_64_ir, "fn_a", impl_params_a)
         );
         assert_eq!(
             rec_b.target_ref_hash,
-            compute_module_entry_ir_hash(&ref_mod_ir_a, "fn_b")
+            compute_module_entry_ir_hash(&ref_mod_art.llvm_x86_64_ir, "fn_b", ref_params_b)
         );
         assert_eq!(
             rec_b.impl_fast_hash,
-            compute_module_entry_ir_hash(&impl_mod_ir_a, "fn_b")
+            compute_module_entry_ir_hash(&impl_mod_art.llvm_x86_64_ir, "fn_b", impl_params_b)
         );
         assert_ne!(rec_a.target_ref_hash, rec_b.target_ref_hash);
         assert_ne!(rec_a.impl_fast_hash, rec_b.impl_fast_hash);
@@ -9482,32 +10415,32 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             };
 
         // AVX2 record: MUST fail closed when target_caps lacks `has_avx2`, `has_popcnt`, OR
-        // `xcr0_ymm_enabled` (even though `target_cpu == "native"`!).
+        // `xcr0_ymm_enabled` (even when EVERY other bit including AVX-512 is true!).
         for bad_caps in [
             TargetCpuCapabilities::default(),
             TargetCpuCapabilities {
                 has_avx2: true,
                 has_popcnt: false,
-                has_avx512bw: false,
+                has_avx512bw: true,
                 xcr0_ymm_enabled: true,
-                xcr0_zmm_enabled: false,
-                xcr0_opmask_enabled: false,
+                xcr0_zmm_enabled: true,
+                xcr0_opmask_enabled: true,
             },
             TargetCpuCapabilities {
                 has_avx2: false,
                 has_popcnt: true,
-                has_avx512bw: false,
+                has_avx512bw: true,
                 xcr0_ymm_enabled: true,
-                xcr0_zmm_enabled: false,
-                xcr0_opmask_enabled: false,
+                xcr0_zmm_enabled: true,
+                xcr0_opmask_enabled: true,
             },
             TargetCpuCapabilities {
                 has_avx2: true,
                 has_popcnt: true,
-                has_avx512bw: false,
+                has_avx512bw: true,
                 xcr0_ymm_enabled: false,
-                xcr0_zmm_enabled: false,
-                xcr0_opmask_enabled: false,
+                xcr0_zmm_enabled: true,
+                xcr0_opmask_enabled: true,
             },
         ] {
             let err = resolve_and_check_call_with_policy(
@@ -9543,12 +10476,21 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             true
         );
 
-        // AVX-512 record (`R41-P1-2`): MUST fail closed when ANY of the 5 required bits is absent —
-        // INCLUDING when `has_popcnt: false` even if `has_avx512bw` and all 3 XCR0 bits are true!
+        // AVX-512 record (`R41-P1-2`, `R42-P1-A`): MUST fail closed when ANY of the 6 required
+        // bits (`has_avx512bw`, `has_avx2`, `has_popcnt`, `xcr0_ymm`, `xcr0_zmm`, `xcr0_opmask`)
+        // is independently absent while every other bit is true!
         for bad_caps in [
             TargetCpuCapabilities::default(),
             TargetCpuCapabilities {
                 has_avx2: false,
+                has_popcnt: true,
+                has_avx512bw: true,
+                xcr0_ymm_enabled: true,
+                xcr0_zmm_enabled: true,
+                xcr0_opmask_enabled: true,
+            },
+            TargetCpuCapabilities {
+                has_avx2: true,
                 has_popcnt: false,
                 has_avx512bw: true,
                 xcr0_ymm_enabled: true,
@@ -9564,7 +10506,7 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 xcr0_opmask_enabled: true,
             },
             TargetCpuCapabilities {
-                has_avx2: false,
+                has_avx2: true,
                 has_popcnt: true,
                 has_avx512bw: true,
                 xcr0_ymm_enabled: false,
@@ -9572,7 +10514,7 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 xcr0_opmask_enabled: true,
             },
             TargetCpuCapabilities {
-                has_avx2: false,
+                has_avx2: true,
                 has_popcnt: true,
                 has_avx512bw: true,
                 xcr0_ymm_enabled: true,
@@ -9580,7 +10522,7 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 xcr0_opmask_enabled: true,
             },
             TargetCpuCapabilities {
-                has_avx2: false,
+                has_avx2: true,
                 has_popcnt: true,
                 has_avx512bw: true,
                 xcr0_ymm_enabled: true,
@@ -9592,20 +10534,20 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
                 &make_call(&h_ref_avx512, &h_fast_avx512, "scan_avx512", bad_caps),
                 &policy,
             )
-            .expect_err("AVX-512 record with missing CPUID/POPCNT/XCR0 caps MUST fail closed");
+            .expect_err("AVX-512 record with missing CPUID/AVX2/POPCNT/XCR0 caps MUST fail closed");
             assert_eq!(err.code, E_CALL_PRECOND_ISA_UNSUPPORTED);
             assert_eq!(err.to_json()["call_admitted"], false);
         }
 
-        // AVX-512 record succeeds ONLY when ALL 5 required bits (`has_avx512bw`, `has_popcnt`,
-        // `xcr0_ymm_enabled`, `xcr0_zmm_enabled`, `xcr0_opmask_enabled`) are explicitly enabled!
+        // AVX-512 record succeeds ONLY when ALL 6 required bits (`has_avx512bw`, `has_avx2`,
+        // `has_popcnt`, `xcr0_ymm_enabled`, `xcr0_zmm_enabled`, `xcr0_opmask_enabled`) are enabled!
         let ok_avx512 = resolve_and_check_call_with_policy(
             &make_call(
                 &h_ref_avx512,
                 &h_fast_avx512,
                 "scan_avx512",
                 TargetCpuCapabilities {
-                    has_avx2: false,
+                    has_avx2: true,
                     has_popcnt: true,
                     has_avx512bw: true,
                     xcr0_ymm_enabled: true,
@@ -9615,7 +10557,7 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             ),
             &policy,
         )
-        .expect("AVX-512 record with all 5 CPUID+POPCNT+XCR0 bits must be admitted");
+        .expect("AVX-512 record with all 6 CPUID+AVX2+POPCNT+XCR0 bits must be admitted");
         assert_eq!(ok_avx512["call_admitted"], true);
         assert_eq!(
             ok_avx512["preconditions_verified"]["target_isa_capabilities_satisfied"],
@@ -10070,9 +11012,14 @@ fn bad(%n: i64, buf.u8 %in, buf %out) -> i64 {
             let err_pcc = validate_fixed_unbounded_abi_and_alignments(bad_src, "bad")
                 .expect_err("interleaved signature MUST fail closed with E_CALL_ABI_SIGNATURE_MISMATCH");
             assert_eq!(err_pcc.code, E_CALL_ABI_SIGNATURE_MISMATCH);
-            let err_hdr = validate_nssa_fn_header_fixed_unbounded_abi(bad_src, "bad")
-                .expect_err("interleaved source header MUST fail closed with E_CALL_ABI_SIGNATURE_MISMATCH");
-            assert_eq!(err_hdr.code, E_CALL_ABI_SIGNATURE_MISMATCH);
+            if let Ok(lowered) =
+                lower_nssa_src_for_refinement(bad_src, "bad", "bad.nssa", ".", X86_64_TRIPLE, "test")
+            {
+                let err_ast =
+                    validate_ordered_params_fixed_unbounded_abi(&lowered.ordered_params, "bad")
+                        .expect_err("interleaved AST ordered_params MUST fail closed");
+                assert_eq!(err_ast.code, E_CALL_ABI_SIGNATURE_MISMATCH);
+            }
         }
 
         // Valid fixed 3-arg `(buf.u8, buf, i64)` derives `(rdi_align = 1, rsi_align = 8)`.
@@ -10267,5 +11214,724 @@ fn good(buf.u8 %in, buf %out, %n: i64) -> i64 {
             .expect("matching prior pin2 must deduplicate cleanly");
         assert_eq!(res3["store_record_count"], 2);
         assert_eq!(res3["deduplicated"], true);
+    }
+
+    #[test]
+    fn r43_p1_b_llvm_cfg_checker_rejects_helper_calls_indirect_asm_and_malformed_blocks() {
+        // 1. Acyclic wrapper calling a surviving helper `@helper_loop` MUST return Ok(false)!
+        let wrapper_calling_helper = r#"
+define i64 @wrapper(i64 %x) {
+entry:
+  %r = call i64 @helper_loop(i64 %x)
+  ret i64 %r
+}
+"#;
+        assert!(
+            !llvm_ir_function_is_loop_free(wrapper_calling_helper, "wrapper").unwrap(),
+            "surviving user helper call MUST fail closed to non-loop-free"
+        );
+
+        let tail_helper = r#"
+define i64 @wrapper(i64 %x) {
+entry:
+  %r = tail call i64 @helper_loop(i64 %x)
+  ret i64 %r
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(tail_helper, "wrapper").unwrap());
+
+        // Spoofing an allowlisted intrinsic in argument position MUST fail closed!
+        let spoof_arg = r#"
+define i64 @wrapper(i64 %x) {
+entry:
+  %r = call i64 @helper_loop(ptr @llvm.ctpop.i64)
+  ret i64 %r
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(spoof_arg, "wrapper").unwrap());
+
+        // 2. Indirect call `%fp(...)` and inline `asm` MUST return Ok(false)!
+        let indirect_call = r#"
+define i64 @ind_call(ptr %fp, i64 %x) {
+entry:
+  %r = call i64 %fp(i64 %x)
+  ret i64 %r
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(indirect_call, "ind_call").unwrap());
+
+        let inline_asm = r#"
+define i64 @asm_fn(i64 %x) {
+entry:
+  %r = call i64 asm sideeffect "nop", "=r"()
+  ret i64 %r
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(inline_asm, "asm_fn").unwrap());
+
+        let invoke_ir = r#"
+define i64 @inv_fn(i64 %x) {
+entry:
+  %r = invoke i64 @llvm.ctpop.i64(i64 %x) to label %ok unwind label %bad
+ok:
+  ret i64 %r
+bad:
+  unreachable
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(invoke_ir, "inv_fn").unwrap());
+
+        // 3. Allowlisted pure intrinsic (`@llvm.ctpop.i64`, `@llvm.umin.i64`, `@llvm.assume`,
+        //    `@llvm.vector.reduce.add.v4i64`) AND SSA var named `%call` MUST return Ok(true)!
+        let pure_intrinsic_ir = r#"
+define i64 @pop(i64 %x) {
+entry:
+  %call = add i64 %x, 1
+  %c = tail call noundef range(i64 0, 65) i64 @llvm.ctpop.i64(i64 %call)
+  %m = call i64 @llvm.umin.i64(i64 %c, i64 64)
+  %ok = icmp ule i64 %m, 64
+  call void @llvm.assume(i1 %ok)
+  ret i64 %m
+}
+"#;
+        assert!(llvm_ir_function_is_loop_free(pure_intrinsic_ir, "pop").unwrap());
+
+        // Non-allowlisted LLVM intrinsic (`@llvm.memcpy.p0.p0.i64`) MUST fail closed!
+        let disallowed_intrinsic = r#"
+define i64 @bad_intr(i64 %x) {
+entry:
+  %r = call i64 @llvm.assume.evil(i64 %x)
+  ret i64 %r
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(disallowed_intrinsic, "bad_intr").unwrap());
+
+        // 4. Multi-line `switch` table: acyclic passes, cyclic fails closed!
+        let acyclic_switch = r#"
+define i64 @sw_ok(i64 %x) {
+entry:
+  switch i64 %x, label %def [
+    i64 0, label %b0 ; comment
+    i64 1, label %b1
+  ]
+b0:
+  ret i64 10
+b1:
+  ret i64 20
+def:
+  ret i64 30
+}
+"#;
+        assert!(llvm_ir_function_is_loop_free(acyclic_switch, "sw_ok").unwrap());
+
+        let cyclic_switch = r#"
+define i64 @sw_loop(i64 %x) {
+entry:
+  br label %hdr
+hdr:
+  switch i64 %x, label %exit [
+    i64 0, label %hdr
+  ]
+exit:
+  ret i64 0
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(cyclic_switch, "sw_loop").unwrap());
+
+        // 5. Missing explicit basic block terminator MUST fail closed!
+        let missing_term = r#"
+define i64 @no_term(i64 %x) {
+entry:
+  %y = add i64 %x, 1
+next:
+  ret i64 %y
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(missing_term, "no_term").unwrap());
+
+        let trailing_unterminated = r#"
+define i64 @no_term_end(i64 %x) {
+entry:
+  %y = add i64 %x, 1
+}
+"#;
+        assert!(!llvm_ir_function_is_loop_free(trailing_unterminated, "no_term_end").unwrap());
+
+        // 6. `;` inside a quoted basic block label MUST NOT truncate the label or hide a back-edge!
+        let quoted_semicolon_acyclic = r#"
+define i64 @q_ok(i64 %x) {
+entry:
+  br label %"bb;next" ; real comment
+"bb;next": ; preds = %entry
+  ret i64 %x
+}
+"#;
+        assert!(llvm_ir_function_is_loop_free(quoted_semicolon_acyclic, "q_ok").unwrap());
+
+        let quoted_semicolon_cyclic = r#"
+define i64 @q_loop(i64 %x) {
+entry:
+  br label %"hdr;1"
+"hdr;1": ; preds = %entry, %"hdr;1"
+  %c = icmp eq i64 %x, 0
+  br i1 %c, label %exit, label %"hdr;1"
+exit:
+  ret i64 %x
+}
+"#;
+        assert!(
+            !llvm_ir_function_is_loop_free(quoted_semicolon_cyclic, "q_loop").unwrap(),
+            "quoted label containing `;` MUST NOT hide back-edge cycle"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r43_p1_c_resolve_pinned_and_register_reject_unrolled_diagnostic_as_verified() {
+        let tmp = TempDirGuard::new("noble_r43_p1_c_cfg_res").unwrap();
+        let marker_path = tmp.path.join("marker");
+        let (fake_opt, fake_alive) = write_fake_unpinned_tools(&tmp.path, &marker_path);
+
+        let loop_ref = r#"
+fn scan_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %hit = i64.eq %b, 36
+    %next = i64.add %acc, %hit
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let loop_impl = r#"
+fn scan_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %hit = i64.eq %b, 36
+    %hit2 = i64.add %hit, 0
+    %next = i64.add %acc, %hit2
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let ref_path = tmp.path.join("ref.nssa");
+        let impl_path = tmp.path.join("impl.nssa");
+        std::fs::write(&ref_path, loop_ref).unwrap();
+        std::fs::write(&impl_path, loop_impl).unwrap();
+        let store_path = tmp.path.join("store.json");
+
+        // 1. Registration of `UnrolledDiagnosticOnly` MUST report `verified: false`,
+        //    `diagnostic_only: true`, `admissible_for_pinned_resolution: false`, and
+        //    `outcome: "registered_diagnostic_only"`.
+        let reg = run_register_refinement_with_options(
+            &RegisterRefinementArgs {
+                store_path: store_path.clone(),
+                ref_path,
+                impl_path,
+                fn_name: "scan_u8".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                unroll: Some(8),
+                assurance_tier: None,
+                pcc_proof_cache_key: None,
+                proof_scope: Some(ProofScope::Bounded {
+                    lengths: vec![0, 4, 8],
+                }),
+                stmt_blake3: None,
+                required_out_bytes: None,
+                requires_avx2_popcnt: None,
+                requires_avx512bw: None,
+                expected_prior_store_blake3: ExpectedManifestPin::Absent,
+            },
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt),
+                alive_bin_override: Some(fake_alive),
+                native_pcc_binding: None,
+            },
+        )
+        .expect("diagnostic unrolled registration succeeds with honest diagnostic flags");
+        assert_eq!(reg["verified"], false);
+        assert_eq!(reg["diagnostic_only"], true);
+        assert_eq!(reg["admissible_for_pinned_resolution"], false);
+        assert_eq!(reg["outcome"], "registered_diagnostic_only");
+        assert_eq!(reg["alive2_cfg_coverage"]["kind"], "unrolled_diagnostic_only");
+
+        // 2. Even if prover provenance is pinned, BOTH pinned resolution branches (with `--pin`
+        //    and without `--pin`) MUST FAIL CLOSED with `E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED`
+        //    and NEVER emit `verified: true` / `diagnostic_only: false` / `scope_admitted: true`!
+        let mut rec = load_and_verify_store(&store_path).unwrap().records[0].clone();
+        rec.prover_pinned = true;
+        rec.trust_model = Some(TRUST_MODEL_PINNED_PROVER.to_string());
+        rec.prover_binary_path = Some(DEFAULT_ALIVE2_BIN.to_string());
+        rec.prover_binary_sha256 = Some(sample_alive_sha());
+        rec.opt_binary_path = Some(format!("{DEFAULT_LLVM21_BIN_DIR}/opt"));
+        rec.opt_binary_sha256 = Some(sample_opt_sha());
+        rec.record_blake3 = compute_record_blake3(&rec);
+        let pinned_store = write_sample_store(&tmp.path, vec![rec.clone()]);
+        let policy = sample_policy_for_store(&pinned_store);
+
+        for pin_opt in [Some(rec.impl_fast_hash.clone()), None] {
+            let err = run_resolve_pinned_with_policy(
+                &ResolvePinnedArgs {
+                    store_path: pinned_store.clone(),
+                    ref_hash: rec.target_ref_hash.clone(),
+                    pin: pin_opt,
+                    fn_name: Some("scan_u8".to_string()),
+                    target_cpu: "native".to_string(),
+                    target_triple: X86_64_TRIPLE.to_string(),
+                    call_len: Some(4),
+                },
+                &policy,
+            )
+            .expect_err("UnrolledDiagnosticOnly MUST NOT resolve as verified via run_resolve_pinned_with_policy");
+            assert_eq!(err.code, E_CALL_ALIVE2_LOOP_COVERAGE_UNPROVED);
+            assert_eq!(err.to_json()["verified"], false);
+        }
+
+        // 3. Explicit diagnostic inspection STILL works and stays honestly diagnostic-only!
+        let diag = resolve_diagnostic_refinement(&ResolvePinnedArgs {
+            store_path: pinned_store,
+            ref_hash: rec.target_ref_hash,
+            pin: Some(rec.impl_fast_hash),
+            fn_name: Some("scan_u8".to_string()),
+            target_cpu: "native".to_string(),
+            target_triple: X86_64_TRIPLE.to_string(),
+            call_len: Some(4),
+        })
+        .expect("resolve_diagnostic_refinement may inspect UnrolledDiagnosticOnly records");
+        assert_eq!(diag["verified"], false);
+        assert_eq!(diag["diagnostic_only"], true);
+        assert_eq!(diag["scope_admitted"], false);
+        assert_eq!(diag["call_admitted"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r43_p1_d_ast_ordered_params_and_comment_immune_entry_hash() {
+        // 1. A `#`-commented fake `fn target(buf.u8 %in, buf %out, %n: i64) -> i64` header BEFORE
+        //    a real interleaved `fn target(%n: i64, buf.u8 %in, buf %out) -> i64` MUST NOT spoof
+        //    the ABI check, AND multi-byte UTF-8 characters inside comments/strings NEVER panic!
+        let spoofed_interleaved_ref = r#"
+# fn target(buf.u8 %in, buf %out, %n: i64) -> i64 { ret %n } — UTF-8: λ∀∃⊑🚀
+// Also UTF-8 in slash comment: αβγδ
+fn helper(%x: i64) -> i64 {
+  %r = i64.add %x, 0
+  ret %r
+}
+
+fn target(%n: i64, buf.u8 %in, buf %out) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %in, %i
+    %next = i64.add %acc, %b
+    yield %next
+  }
+  buf.store %out, 0, %sum
+  ret %sum
+}
+"#;
+        let clean_ordered_mod = r#"
+# UTF-8 comment: λ∀∃⊑🚀
+fn helper(%x: i64) -> i64 {
+  %r = i64.add %x, 0
+  ret %r
+}
+
+fn target(buf.u8 %in, buf %out, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %in, %i
+    %next = i64.add %acc, %b
+    yield %next
+  }
+  buf.store %out, 0, %sum
+  ret %sum
+}
+"#;
+
+        let lowered_interleaved = lower_nssa_src_for_refinement(
+            spoofed_interleaved_ref,
+            "target",
+            "spoof.nssa",
+            ".",
+            X86_64_TRIPLE,
+            "reference",
+        )
+        .unwrap();
+        let lowered_ordered = lower_nssa_src_for_refinement(
+            clean_ordered_mod,
+            "target",
+            "ordered.nssa",
+            ".",
+            X86_64_TRIPLE,
+            "reference",
+        )
+        .unwrap();
+
+        // AST-derived ABI check MUST reject the spoofed interleaved module fail-closed!
+        let err_abi = validate_ordered_params_fixed_unbounded_abi(
+            &lowered_interleaved.ordered_params,
+            "target",
+        )
+        .expect_err("#-commented fake header MUST NOT spoof AST ordered_params ABI check");
+        assert_eq!(err_abi.code, E_CALL_ABI_SIGNATURE_MISMATCH);
+
+        // Clean ordered module passes AST ABI check with `(rdi_align=1, rsi_align=8)`.
+        let ok_abi =
+            validate_ordered_params_fixed_unbounded_abi(&lowered_ordered.ordered_params, "target")
+                .unwrap();
+        assert_eq!(
+            ok_abi,
+            VerifiedFixedAbiProfile {
+                rdi_align_bytes: 1,
+                rsi_align_bytes: 8,
+            }
+        );
+
+        // 2. Two multi-function modules differing ONLY in source parameter interleaving MUST
+        //    produce STRICTLY DISTINCT `compute_module_entry_ir_hash` digests even though LLVM IR
+        //    emits buffers-before-scalars!
+        assert_eq!(lowered_interleaved.lowering_backend, "nssa_module");
+        assert_eq!(lowered_ordered.lowering_backend, "nssa_module");
+        assert_ne!(
+            lowered_interleaved.content_hash, lowered_ordered.content_hash,
+            "interleaved vs non-interleaved module entry hashes MUST be distinct"
+        );
+
+        // 3. End-to-end registration with native PCC binding rejects `spoofed_interleaved_ref`
+        //    fail-closed with `E_CALL_ABI_SIGNATURE_MISMATCH`!
+        let tmp = TempDirGuard::new("noble_r43_p1_d_e2e").unwrap();
+        let marker_path = tmp.path.join("marker");
+        let (fake_opt, fake_alive) = write_fake_unpinned_tools(&tmp.path, &marker_path);
+        let impl_src = r#"
+fn target(buf.u8 %in, buf %out, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %in, %i
+    %next = i64.add %acc, %b
+    yield %next
+  }
+  buf.store %out, 0, %sum
+  ret %sum
+}
+"#;
+        let code_16: &[u8] = &[0x53, 0x48, 0x83, 0xec, 0x08, 0x48, 0x83, 0xc4, 0x08, 0x5b, 0xc3];
+        let receipt = build_verified_mem_receipt_for_test(
+            impl_src,
+            "target",
+            code_16,
+            ProofMode::Unbounded,
+            true,
+        );
+        let manifest = build_pinned_mem_manifest_for_test(
+            &tmp.path,
+            "r43_p1_d_manifest",
+            vec![mem_manifest_entry_from_receipt(&receipt, impl_src)],
+        );
+        let binding =
+            NativePccContractBinding::from_verified_mem_receipt(&receipt, impl_src, &manifest)
+                .unwrap();
+        let ref_path = tmp.path.join("spoof_ref.nssa");
+        let impl_path = tmp.path.join("impl.nssa");
+        std::fs::write(&ref_path, spoofed_interleaved_ref).unwrap();
+        std::fs::write(&impl_path, impl_src).unwrap();
+        let err_reg = run_register_refinement_with_options(
+            &RegisterRefinementArgs {
+                store_path: tmp.path.join("store.json"),
+                ref_path,
+                impl_path,
+                fn_name: "target".to_string(),
+                target_cpu: "native".to_string(),
+                target_triple: X86_64_TRIPLE.to_string(),
+                unroll: None,
+                assurance_tier: None,
+                pcc_proof_cache_key: None,
+                proof_scope: Some(ProofScope::default_unbounded()),
+                stmt_blake3: None,
+                required_out_bytes: None,
+                requires_avx2_popcnt: None,
+                requires_avx512bw: None,
+                expected_prior_store_blake3: ExpectedManifestPin::Absent,
+            },
+            &RegisterRefinementOptions {
+                allow_unpinned_prover: true,
+                opt_bin_override: Some(fake_opt),
+                alive_bin_override: Some(fake_alive),
+                native_pcc_binding: Some(binding),
+            },
+        )
+        .expect_err("interleaved reference with #-commented fake header MUST fail closed");
+        assert_eq!(err_reg.code, E_CALL_ABI_SIGNATURE_MISMATCH);
+    }
+
+    #[test]
+    fn r43_p1_e_pcc_and_llvm_slice_view_negative_len_parity() {
+        use noble_ssa::pcc_ssa::{PccMemBinOp, PccMemOperand, PccMemStmt};
+
+        fn eval_pcc_scalar_stmts(
+            stmts: &[PccMemStmt],
+            ret: &PccMemOperand,
+            initial_vars: &[(usize, i64)],
+        ) -> i64 {
+            let mut env: BTreeMap<usize, i64> = initial_vars.iter().copied().collect();
+            let eval_op = |op: &PccMemOperand, env: &BTreeMap<usize, i64>| -> i64 {
+                match op {
+                    PccMemOperand::Var(id) => *env.get(id).expect("defined var"),
+                    PccMemOperand::Imm(v) => *v,
+                }
+            };
+            fn run_block(
+                stmts: &[PccMemStmt],
+                env: &mut BTreeMap<usize, i64>,
+                eval_op: &dyn Fn(&PccMemOperand, &BTreeMap<usize, i64>) -> i64,
+            ) {
+                for stmt in stmts {
+                    match stmt {
+                        PccMemStmt::Bin { dst, op, lhs, rhs } => {
+                            let l = eval_op(lhs, env);
+                            let r = eval_op(rhs, env);
+                            let v = match op {
+                                PccMemBinOp::Add => l.wrapping_add(r),
+                                PccMemBinOp::Sub => l.wrapping_sub(r),
+                                PccMemBinOp::Lt => i64::from(l < r),
+                                other => panic!("unexpected bin op {other:?} in parity test"),
+                            };
+                            env.insert(*dst, v);
+                        }
+                        PccMemStmt::Ite {
+                            dst,
+                            cond,
+                            then_stmts,
+                            then_yield,
+                            else_stmts,
+                            else_yield,
+                        } => {
+                            let c = eval_op(cond, env);
+                            let val = if c != 0 {
+                                run_block(then_stmts, env, eval_op);
+                                eval_op(then_yield, env)
+                            } else {
+                                run_block(else_stmts, env, eval_op);
+                                eval_op(else_yield, env)
+                            };
+                            env.insert(*dst, val);
+                        }
+                        other => panic!("unexpected stmt {other:?} in parity test"),
+                    }
+                }
+            }
+            run_block(stmts, &mut env, &eval_op);
+            eval_op(ret, &env)
+        }
+
+        // 1. Constant negative length: `slice.view.u8 %in, 0, -1; slice.len.u8` -> clamped `0`
+        //    on BOTH PCC (`parse_pcc_mem_ssa_function`) AND LLVM (`lower_nssa_module_to_llvm`)!
+        let neg_src = r#"
+fn neg_slice(buf.u8 %in, buf %out, %n: i64) -> i64 {
+  %s = slice.view.u8 %in, 0, -1
+  %l = slice.len.u8 %s
+  ret %l
+}
+"#;
+        let pcc_neg = parse_pcc_mem_ssa_function(neg_src, "neg_slice").unwrap();
+        let llvm_neg =
+            lower_nssa_module_to_llvm(neg_src, "neg_slice", "neg_slice.nssa", ".", false).unwrap();
+        for n in [-100i64, -1, 0, 1, 7, 1024] {
+            let pcc_val = eval_pcc_scalar_stmts(&pcc_neg.stmts, &pcc_neg.ret, &[(2, n)]);
+            assert_eq!(pcc_val, 0, "PCC neg_slice must clamp -1 -> 0 for n={n}");
+        }
+        assert!(llvm_neg.llvm_x86_64_ir.contains("icmp slt i64 -1, 0"));
+        assert!(llvm_neg.llvm_x86_64_ir.contains("select i1 "));
+        assert!(llvm_neg.llvm_x86_64_ir.contains(", i64 0, i64 -1"));
+
+        // 2. Dynamic `%n` length: `slice.view.u8 %in, 0, %n; slice.len.u8` -> `max(0, %n)`
+        //    on BOTH PCC AND LLVM!
+        let dyn_src = r#"
+fn dyn_slice(buf.u8 %in, buf %out, %n: i64) -> i64 {
+  %s = slice.view.u8 %in, 0, %n
+  %l = slice.len.u8 %s
+  ret %l
+}
+"#;
+        let pcc_dyn = parse_pcc_mem_ssa_function(dyn_src, "dyn_slice").unwrap();
+        let llvm_dyn =
+            lower_nssa_module_to_llvm(dyn_src, "dyn_slice", "dyn_slice.nssa", ".", false).unwrap();
+        for n in [-100i64, -1, 0, 1, 7, 1024] {
+            let pcc_val = eval_pcc_scalar_stmts(&pcc_dyn.stmts, &pcc_dyn.ret, &[(2, n)]);
+            let expected = n.max(0);
+            assert_eq!(
+                pcc_val, expected,
+                "PCC dyn_slice must clamp negative n -> 0 and preserve non-negative n={n}"
+            );
+        }
+        let (dyn_header, _dyn_body) =
+            extract_llvm_fn_header_and_body(&llvm_dyn.llvm_x86_64_ir, "dyn_slice", "E_TEST")
+                .unwrap();
+        let dyn_n_ir_name = dyn_header
+            .split(')')
+            .next()
+            .unwrap()
+            .split(',')
+            .next_back()
+            .unwrap()
+            .split_whitespace()
+            .next_back()
+            .unwrap();
+        assert!(
+            llvm_dyn
+                .llvm_x86_64_ir
+                .contains(&format!("icmp slt i64 {dyn_n_ir_name}, 0")),
+            "LLVM dyn_slice must test `{dyn_n_ir_name} < 0`, got:\n{}",
+            llvm_dyn.llvm_x86_64_ir
+        );
+        assert!(
+            llvm_dyn
+                .llvm_x86_64_ir
+                .contains(&format!(", i64 0, i64 {dyn_n_ir_name}")),
+            "LLVM dyn_slice must clamp negative `{dyn_n_ir_name}` -> 0, got:\n{}",
+            llvm_dyn.llvm_x86_64_ir
+        );
+
+        // If pinned LLVM 21 `opt` is present on host, also verify `-passes=default<O3>` folds
+        // `neg_slice` directly to `ret i64 0` AND `dyn_slice` to `smax(n, 0)`!
+        let pinned_opt = PathBuf::from(format!("{DEFAULT_LLVM21_BIN_DIR}/opt"));
+        if pinned_opt.exists() {
+            let tmp = TempDirGuard::new("noble_r43_p1_e_opt").unwrap();
+            let raw_ll = tmp.path.join("neg.raw.ll");
+            let o3_ll = tmp.path.join("neg.o3.ll");
+            std::fs::write(&raw_ll, &llvm_neg.llvm_x86_64_ir).unwrap();
+            let (rc, _out, err) = run_cmd_capture(
+                &pinned_opt.to_string_lossy(),
+                &[
+                    "-passes=default<O3>",
+                    "-S",
+                    &raw_ll.to_string_lossy(),
+                    "-o",
+                    &o3_ll.to_string_lossy(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(rc, 0, "pinned opt failed: {err}");
+            let o3_ir = std::fs::read_to_string(&o3_ll).unwrap();
+            assert!(
+                o3_ir.contains("ret i64 0"),
+                "LLVM O3 neg_slice must fold to `ret i64 0`, got:\n{o3_ir}"
+            );
+
+            let dyn_raw_ll = tmp.path.join("dyn.raw.ll");
+            let dyn_o3_ll = tmp.path.join("dyn.o3.ll");
+            std::fs::write(&dyn_raw_ll, &llvm_dyn.llvm_x86_64_ir).unwrap();
+            let (rc2, _out2, err2) = run_cmd_capture(
+                &pinned_opt.to_string_lossy(),
+                &[
+                    "-passes=default<O3>",
+                    "-S",
+                    &dyn_raw_ll.to_string_lossy(),
+                    "-o",
+                    &dyn_o3_ll.to_string_lossy(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(rc2, 0, "pinned opt failed on dyn_slice: {err2}");
+            let dyn_o3_ir = std::fs::read_to_string(&dyn_o3_ll).unwrap();
+            assert!(
+                dyn_o3_ir.contains("@llvm.smax.i64(")
+                    || (dyn_o3_ir.contains("icmp slt i64 ") && dyn_o3_ir.contains("select i1 ")),
+                "LLVM O3 dyn_slice must preserve signed-max(n, 0) clamping, got:\n{dyn_o3_ir}"
+            );
+            // Also confirm our upgraded CFG checker accepts the LLVM O3 output containing `@llvm.smax.i64`!
+            assert!(
+                llvm_ir_function_is_loop_free(&dyn_o3_ir, "dyn_slice").unwrap(),
+                "LLVM O3 dyn_slice with @llvm.smax.i64 must be classified loop-free"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r43_p2_d_propagate_hash_apply_confined_to_src_dir_no_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDirGuard::new("noble_r43_p2_d_confined").unwrap();
+        let src_dir = tmp.path.join("src");
+        let outside_dir = tmp.path.join("outside");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let h_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let ns_path = tmp.path.join("noble-ns.json");
+        let ns_json = json!({
+            "schema": NAMESPACE_MANIFEST_SCHEMA,
+            "bindings": {
+                "target_fn": { "hash": h_old, "history": [] }
+            }
+        });
+        std::fs::write(&ns_path, serde_json::to_string_pretty(&ns_json).unwrap()).unwrap();
+
+        // In-tree regular file (with UTF-8 comment too!) MUST be updated cleanly.
+        let in_tree_file = src_dir.join("in_tree.nssa");
+        let in_tree_orig = format!(
+            "// UTF-8 comment λ∀∃🚀\nfn caller(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n"
+        );
+        std::fs::write(&in_tree_file, &in_tree_orig).unwrap();
+
+        // Outside files referenced via (a) symlinked `.nssa` file AND (b) symlinked subdirectory!
+        let outside_file = outside_dir.join("secret_outside.nssa");
+        let outside_sub_dir = outside_dir.join("sub");
+        std::fs::create_dir_all(&outside_sub_dir).unwrap();
+        let outside_sub_file = outside_sub_dir.join("nested_outside.nssa");
+        let outside_orig = format!("fn ext(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n");
+        std::fs::write(&outside_file, &outside_orig).unwrap();
+        std::fs::write(&outside_sub_file, &outside_orig).unwrap();
+
+        symlink(&outside_file, src_dir.join("escape_file.nssa")).unwrap();
+        symlink(&outside_sub_dir, src_dir.join("escape_dir")).unwrap();
+
+        let res = run_propagate_hash(&PropagateHashArgs {
+            ns_path: ns_path.clone(),
+            from_hash: h_old.to_string(),
+            to_hash: h_new.to_string(),
+            dir_path: src_dir.clone(),
+            apply: true,
+        })
+        .expect("propagate-hash --apply must succeed on in-tree files while skipping symlinks");
+        assert_eq!(res["applied"], true);
+        assert_eq!(res["site_replacements_count"], 1);
+        assert_eq!(res["files_modified"], 1);
+        assert_eq!(res["files_scanned"], 1);
+
+        // In-tree regular file updated!
+        let in_tree_after = std::fs::read_to_string(&in_tree_file).unwrap();
+        assert!(in_tree_after.contains(&format!("call #{h_new}(%x)")));
+
+        // BOTH outside files (symlinked file AND symlinked directory target) MUST be 100% UNMODIFIED!
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            outside_orig,
+            "symlinked outside .nssa file MUST NOT be modified"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_sub_file).unwrap(),
+            outside_orig,
+            "outside .nssa file inside symlinked subdirectory MUST NOT be modified"
+        );
+
+        // Symlinked `--ns` target MUST fail closed with `E_PROPAGATE_SYMLINK_FORBIDDEN`!
+        let outside_ns = outside_dir.join("outside-ns.json");
+        std::fs::write(&outside_ns, serde_json::to_string_pretty(&ns_json).unwrap()).unwrap();
+        let sym_ns = tmp.path.join("sym-ns.json");
+        symlink(&outside_ns, &sym_ns).unwrap();
+        let err_ns = run_propagate_hash(&PropagateHashArgs {
+            ns_path: sym_ns,
+            from_hash: h_old.to_string(),
+            to_hash: h_new.to_string(),
+            dir_path: src_dir,
+            apply: true,
+        })
+        .expect_err("symlinked --ns manifest MUST fail closed");
+        assert_eq!(err_ns.code, E_PROPAGATE_SYMLINK_FORBIDDEN);
     }
 }

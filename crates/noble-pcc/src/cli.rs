@@ -964,53 +964,33 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             true
         }
         "propagate-hash" => {
-            let ns_path = match cli_arg_val(rest, "--ns") {
-                Some(p) => PathBuf::from(p),
-                None => {
+            let parse_req = |flag: &str, msg: &str| -> Result<String, PccElfError> {
+                cli_arg_val_checked(rest, flag)?
+                    .ok_or_else(|| PccElfError::new("E_USAGE", msg))
+            };
+            let parsed = (|| -> Result<PropagateHashArgs, PccElfError> {
+                let ns_path = PathBuf::from(parse_req("--ns", "propagate-hash requires --ns <NS.json>")?);
+                let from_hash = parse_req("--from", "propagate-hash requires --from <H_OLD>")?;
+                let to_hash = parse_req("--to", "propagate-hash requires --to <H_NEW>")?;
+                let dir_path = PathBuf::from(parse_req("--dir", "propagate-hash requires --dir <DIR>")?);
+                let apply = cli_has_flag(rest, "--apply");
+                Ok(PropagateHashArgs {
+                    ns_path,
+                    from_hash,
+                    to_hash,
+                    dir_path,
+                    apply,
+                })
+            })();
+            let pargs = match parsed {
+                Ok(a) => a,
+                Err(err) => {
                     println!(
                         "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"propagate-hash requires --ns <NS.json>"})
+                        serde_json::json!({"status":"error","verified":false,"code":err.code,"error":err.message})
                     );
                     std::process::exit(2);
                 }
-            };
-            let from_hash = match cli_arg_val(rest, "--from") {
-                Some(h) => h,
-                None => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"propagate-hash requires --from <H_OLD>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let to_hash = match cli_arg_val(rest, "--to") {
-                Some(h) => h,
-                None => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"propagate-hash requires --to <H_NEW>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let dir_path = match cli_arg_val(rest, "--dir") {
-                Some(p) => PathBuf::from(p),
-                None => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"propagate-hash requires --dir <DIR>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let apply = cli_has_flag(rest, "--apply");
-            let pargs = PropagateHashArgs {
-                ns_path,
-                from_hash,
-                to_hash,
-                dir_path,
-                apply,
             };
             match run_propagate_hash(&pargs) {
                 Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
