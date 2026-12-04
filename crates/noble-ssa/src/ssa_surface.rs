@@ -364,10 +364,16 @@ impl<'a> Parser<'a> {
         self.expect("{")?;
         let mut stmts = Vec::new();
         let mut yielded = None;
+        let mut seen_ret = false;
         loop {
             self.skip_semis();
             match self.peek() {
                 Some("}") => {
+                    if block_kind == BlockKind::TopLevelFn && !seen_ret {
+                        return Err(
+                            "E_MISSING_RET: top-level function body must end with `ret`".to_string(),
+                        );
+                    }
                     self.next()?;
                     break;
                 }
@@ -409,6 +415,7 @@ impl<'a> Parser<'a> {
                     self.next()?;
                     let op = self.parse_operand()?;
                     stmts.push(SsaStmt::Ret(op));
+                    seen_ret = true;
                     self.skip_semis();
                     match self.peek() {
                         Some("}") => {
@@ -558,6 +565,9 @@ impl<'a> Parser<'a> {
         }
         if block_kind == BlockKind::YieldingBranch && yielded.is_none() {
             return Err("expected `yield <val>` at end of branch block".into());
+        }
+        if block_kind == BlockKind::TopLevelFn && !seen_ret {
+            return Err("E_MISSING_RET: top-level function body must end with `ret`".to_string());
         }
         Ok((stmts, yielded))
     }
@@ -1654,6 +1664,39 @@ fn second(%y: i64) -> i64 {
             assert!(
                 err.contains("E_OP_ARITY"),
                 "wrong error for {label}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn r45_p2_2_rejects_returnless_top_level_fn() {
+        for (label, src) in [
+            ("empty body", "fn empty(buf %b) -> i64 { }"),
+            ("semicolon-only body", "fn empty(buf %b) -> i64 { ; }"),
+            (
+                "non-empty body without ret",
+                "fn no_ret(%x: i64) -> i64 { %y = i64.add %x, 1 }",
+            ),
+        ] {
+            let toks = tokenize_ssa(src);
+            let mut parser = Parser {
+                toks: &toks,
+                pos: 0,
+                all_defined_vars: BTreeSet::new(),
+            };
+            let parse_err = parser
+                .parse_fn()
+                .expect_err(&format!("{label} MUST be rejected at parse time"));
+            assert!(
+                parse_err.contains("E_MISSING_RET"),
+                "expected E_MISSING_RET from parse_fn for {label}, got: {parse_err}"
+            );
+
+            let lower_err = lower_noble_ssa_to_native_llvm(src)
+                .expect_err(&format!("{label} MUST be rejected by lowering"));
+            assert!(
+                lower_err.contains("E_MISSING_RET"),
+                "expected E_MISSING_RET from lower_noble_ssa_to_native_llvm for {label}, got: {lower_err}"
             );
         }
     }

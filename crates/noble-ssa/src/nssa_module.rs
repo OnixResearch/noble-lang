@@ -874,11 +874,18 @@ impl<'a> Parser<'a> {
         self.expect("{")?;
         let mut stmts = Vec::new();
         let mut yielded = None;
+        let mut seen_ret = false;
         loop {
             self.skip_semis();
             let loc = self.peek_loc();
             match self.peek() {
                 Some("}") => {
+                    if block_kind == BlockKind::TopLevelFn && !seen_ret {
+                        return Err(format!(
+                            "E_MISSING_RET (line {}): top-level function body must end with `ret`",
+                            loc.line
+                        ));
+                    }
                     self.next()?;
                     break;
                 }
@@ -925,6 +932,7 @@ impl<'a> Parser<'a> {
                         loc,
                         kind: StmtKind::Ret(op),
                     });
+                    seen_ret = true;
                     self.skip_semis();
                     match self.peek() {
                         Some("}") => {
@@ -1406,6 +1414,12 @@ impl<'a> Parser<'a> {
         if block_kind == BlockKind::YieldingBranch && yielded.is_none() {
             return Err("E_PARSE_YIELD: expected `yield <val>` at end of branch block".into());
         }
+        if block_kind == BlockKind::TopLevelFn && !seen_ret {
+            return Err(format!(
+                "E_MISSING_RET (line {}): top-level function body must end with `ret`",
+                self.peek_loc().line
+            ));
+        }
         Ok((stmts, yielded))
     }
 
@@ -1690,12 +1704,13 @@ impl MetadataPool {
 }
 
 fn escape_llvm_str(s: &str) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            c => out.push(c),
+    for &byte in s.as_bytes() {
+        if (0x20..=0x7E).contains(&byte) && byte != b'"' && byte != b'\\' {
+            out.push(byte as char);
+        } else {
+            let _ = write!(&mut out, "\\{byte:02X}");
         }
     }
     out
@@ -3941,7 +3956,7 @@ pub fn lower_nssa_module_to_llvm(
 
     let render = |triple: &str, dl: &str| {
         format!(
-            "; Noble multi-function .nssa module (source={source_filename}, raw_blake3={raw_b3})\n\
+            "; Noble multi-function .nssa module (raw_blake3={raw_b3})\n\
 source_filename = \"{}\"\n\
 target datalayout = \"{dl}\"\n\
 target triple = \"{triple}\"\n\n\
@@ -4608,6 +4623,116 @@ fn entry(buf %words, buf.u8 %bytes, %hdr: PairI64, %fl: Flag, %k: i64) -> i64 {
                 lower_nssa_module_to_llvm(bad_utf8, "f", "utf8.nssa", ".", false).is_err(),
                 "invalid UTF-8 input `{bad_utf8}` must return Err without panicking"
             );
+        }
+    }
+
+    #[test]
+    fn r45_p2_2_rejects_returnless_top_level_fn() {
+        for (label, src) in [
+            ("empty body", "fn empty(buf %b) -> i64 { }"),
+            ("semicolon-only body", "fn empty(buf %b) -> i64 { ; }"),
+            (
+                "non-empty body without ret",
+                "fn no_ret(%x: i64) -> i64 { %y = i64.add %x, 1 }",
+            ),
+        ] {
+            let parse_err = parse_nssa_module(src)
+                .expect_err(&format!("{label} MUST be rejected by parse_nssa_module"));
+            assert!(
+                parse_err.contains("E_MISSING_RET"),
+                "expected E_MISSING_RET from parse_nssa_module for {label}, got: {parse_err}"
+            );
+
+            let lower_err = lower_nssa_module_to_llvm(src, "empty", "empty.nssa", ".", false)
+                .expect_err(&format!(
+                    "{label} MUST be rejected by lower_nssa_module_to_llvm"
+                ));
+            assert!(
+                lower_err.contains("E_MISSING_RET"),
+                "expected E_MISSING_RET from lower_nssa_module_to_llvm for {label}, got: {lower_err}"
+            );
+
+            let merkle_err = crate::nssa_merkle::hash_nssa_source(src)
+                .expect_err(&format!("{label} MUST be rejected by hash_nssa_source"));
+            assert!(
+                merkle_err.contains("E_MISSING_RET"),
+                "expected E_MISSING_RET from hash_nssa_source for {label}, got: {merkle_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn r45_p2_6_newline_in_source_name_cannot_inject_llvm_ir() {
+        let src = "fn f(%x: i64) -> i64 { ret %x }";
+        let evil_name = "evil\ndefine i64 @spoof() {\n  ret i64 0\n}\n.nssa";
+        let evil_dir = "/tmp/dir\r\n!999 = !{\"pwn\"}\0\"\\é";
+
+        for debug_dwarf in [false, true] {
+            let art = lower_nssa_module_to_llvm(src, "f", evil_name, evil_dir, debug_dwarf)
+                .expect("malicious filename must be safely escaped, not inject IR");
+
+            for (target_label, ir) in [
+                ("x86_64", &art.llvm_x86_64_ir),
+                ("aarch64_darwin", &art.llvm_aarch64_darwin_ir),
+            ] {
+                let sf_line = ir
+                    .lines()
+                    .find(|l| l.starts_with("source_filename = \""))
+                    .expect("source_filename line must exist");
+                assert!(
+                    sf_line.contains("\\0A"),
+                    "{target_label} source_filename must hex-escape LF as \\0A: {sf_line}"
+                );
+                assert!(
+                    !sf_line.contains('\n') && !sf_line.contains('\r'),
+                    "{target_label} source_filename must contain zero raw CR/LF: {sf_line}"
+                );
+                assert!(
+                    sf_line.ends_with('"'),
+                    "{target_label} source_filename must be a single quoted literal: {sf_line}"
+                );
+
+                // Comment lines must never contain untrusted filename text.
+                for line in ir.lines().filter(|l| l.trim_start().starts_with(';')) {
+                    assert!(
+                        !line.contains("evil") && !line.contains("@spoof"),
+                        "{target_label} comment line must not interpolate untrusted source_name: {line}"
+                    );
+                }
+
+                // No non-quoted-metadata line may contain `@spoof` or an injected `define`.
+                for line in ir.lines() {
+                    if line.starts_with("source_filename = \"")
+                        || line.contains("= !DIFile(")
+                    {
+                        continue;
+                    }
+                    assert!(
+                        !line.contains("@spoof"),
+                        "{target_label} injected @spoof line found in LLVM IR: {line}"
+                    );
+                    assert!(
+                        !line.contains("!{\"pwn\"}"),
+                        "{target_label} injected metadata line found in LLVM IR: {line}"
+                    );
+                }
+
+                if debug_dwarf {
+                    let di_file_line = ir
+                        .lines()
+                        .find(|l| l.contains("= !DIFile("))
+                        .expect("DIFile metadata line must exist when debug_dwarf=true");
+                    assert!(
+                        di_file_line.contains("\\0A")
+                            && di_file_line.contains("\\0D")
+                            && di_file_line.contains("\\00")
+                            && di_file_line.contains("\\22")
+                            && di_file_line.contains("\\5C")
+                            && di_file_line.contains("\\C3\\A9"),
+                        "{target_label} DIFile must hex-escape control, quote, backslash, and UTF-8 bytes: {di_file_line}"
+                    );
+                }
+            }
         }
     }
 }
