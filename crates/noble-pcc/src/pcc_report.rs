@@ -127,7 +127,7 @@ pub const PCC_STORE_WORLD_PROGRAM_SPEC_DOMAIN: &str = "noble-pcc-store-world-pro
 /// Compiled-in BLAKE3 pin of `verify-mem-pcc --proof-mode resp-index-avx512` semantics closure
 /// (`noble-pcc-mem-semantics/v6-resp-index-avx512`) on `HEAD`.
 pub const PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3: &str =
-    "beceb47f054036e0263456288e30b60dbffe9a726368586593086e807dbcb643";
+    "e869c82420ee1b0de0bf60052b17d6de962b2fcd60b8e65af10dd98eeac7c232";
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
@@ -4435,6 +4435,15 @@ fn verify_mem_manifest_authority(
                     format!(
                         "mem PCC receipt `{}` claims unbounded mode {:?} for loop-free SSA function",
                         receipt.fn_name, entry.proof_mode
+                    ),
+                ));
+            }
+            if !receipt.bounded_lengths.is_empty() {
+                return Err(PccElfError::new(
+                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+                    format!(
+                        "mem PCC receipt `{}` unbounded mode {:?} must have empty bounded_lengths (got {:?})",
+                        receipt.fn_name, entry.proof_mode, receipt.bounded_lengths
                     ),
                 ));
             }
@@ -18340,6 +18349,112 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             &authority,
         )
         .expect_err("loop-free receipt with non-empty bounded_lengths MUST fail closed");
+        assert_eq!(err.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
+        let _ = fs::remove_dir_all(&mem_dir);
+    }
+
+    #[test]
+    fn r38_p2_3_unbounded_mem_receipt_with_non_empty_bounded_lengths_fails_closed() {
+        let mut exec = vec![0x90u8; 64];
+        let fn_bytes = [0x48u8, 0x89, 0xF8, 0x48, 0x01, 0xF0, 0xC3, 0x90];
+        exec[16..24].copy_from_slice(&fn_bytes);
+        let mut elf = make_standard_exec_elf(&exec);
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        let lv = parse_elf64_loader_view(&elf).expect("loader view");
+        let loop_src = test_mem_ssa_looping("r38_p2_3_unb");
+
+        let unb_sem = ANCHORED_SOURCE_CLOSURE.expect("anchored unbounded source closure");
+        let (entry_unb, ssa_unb, stmt_unb) = build_test_pinned_mem_entry(TestMemEntrySpec {
+            fn_name: "r38_p2_3_unb",
+            ssa_source: &loop_src,
+            proof_mode: ProofMode::Unbounded,
+            bytes: &fn_bytes,
+            bounded_lengths: &[],
+            max_unroll: 0,
+            fuel: 0,
+            semantics_blake3: unb_sem,
+            independent_kernel_verified: false,
+            export_blake3: None,
+        });
+        let (mem_dir, pinned_manifest) =
+            pin_test_mem_manifest("r38_p2_3_unb_mem", vec![entry_unb]);
+        let authority =
+            PinnedLayoutAuthority::builtins_only().with_mem_manifest(Some(pinned_manifest));
+
+        let contradictory_unb_receipt = VerifyMemPccReceipt {
+            status: "verified".to_string(),
+            verified: true,
+            schema: PCC_MEM_PROOF_SCHEMA_V3.to_string(),
+            proof_mode: ProofMode::Unbounded,
+            proof_scope: ProofScope::default_unbounded(),
+            max_admissible_len_str: Some(DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN.to_string()),
+            error_code: None,
+            error: None,
+            fn_name: "r38_p2_3_unb".to_string(),
+            elf_path: "test.elf".to_string(),
+            text_section: ".text".to_string(),
+            text_file_offset: 0x1010,
+            text_size_bytes: fn_bytes.len(),
+            text_bytes_hex: bytes_to_hex(&fn_bytes),
+            verified_text_bytes_hex: bytes_to_hex(&fn_bytes),
+            text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            ssa_blake3: ssa_unb,
+            semantics_blake3: unb_sem.to_string(),
+            proof_cache_key: blake3::hash(b"r38:p2_3:unb:cache").to_hex().to_string(),
+            assurance_tier: "Tier A".to_string(),
+            bounded_lengths: vec![0, 1],
+            max_unroll: 0,
+            fuel: 0,
+            symbolic_step_bound: ProofMode::Unbounded
+                .proved_symbolic_step_bound()
+                .map(str::to_string),
+            writable_buf_params: vec!["%out_stats".to_string()],
+            frame_condition_proved: true,
+            requires_avx2_popcnt: false,
+            requires_avx512bw: false,
+            lean_version: "Lean 4.35.0".to_string(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            libleanshared_sha256: String::new(),
+            libinit_shared_sha256: String::new(),
+            nix_store_anchored: true,
+            source_closure_anchored: true,
+            olean_manifest_pinned: true,
+            olean_module_blake3: std::collections::BTreeMap::new(),
+            lean_ms: 10,
+            axioms: vec!["propext".to_string()],
+            standard_axioms_count: 1,
+            consumer_native_axioms_count: 0,
+            library_native_axioms_count: 0,
+            total_axioms_count: 1,
+            audit_nonce: "0123456789abcdef0123456789abcdef".to_string(),
+            stmt_blake3: stmt_unb,
+            olean_cache_mode: "authenticated".to_string(),
+            independent_kernel_recheck: None,
+            tcb_disclosure: crate::pcc_elf::build_mem_tcb_disclosure(
+                "Lean 4.35.0",
+                PINNED_LEAN_435_BINARY_SHA256,
+                "",
+                "",
+                true,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            trust_model: "lean4.35-pinned".to_string(),
+        };
+        let err = extract_verified_record_from_receipt_json_with_authority(
+            &elf,
+            &lv,
+            &serde_json::to_string(&contradictory_unb_receipt).unwrap(),
+            false,
+            StoreWorldCoveragePolicy::StrictMatchElf,
+            &authority,
+        )
+        .expect_err("unbounded receipt with non-empty bounded_lengths MUST fail closed");
         assert_eq!(err.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID");
         let _ = fs::remove_dir_all(&mem_dir);
     }

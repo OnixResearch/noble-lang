@@ -88,7 +88,7 @@ pub const PCC_STORE_WORLD_SEMANTICS_DOMAIN: &str = "noble-pcc-store-world-semant
 /// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `--allow-unpinned-semantics` is explicitly passed (which
 /// marks `trust_model = "unpinned-dev"`).
 pub const PINNED_STORE_WORLD_SEMANTICS_BLAKE3: &str =
-    "08fa148ae79d39f187d916f6fbbc87157adf09b7342ef0ed0b962034924d0fbc";
+    "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729";
 
 /// Schema tag for the base `.olean` cache sidecar manifest written by `ensure_store_world_oleans`.
 pub const STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-storeworld-base-oleans/v1";
