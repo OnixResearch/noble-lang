@@ -67,7 +67,7 @@ async function main() {
   assert.match(peerA.endpointId, /^[0-9a-f]{64}$/);
   assert.equal(peerA.shortId.length, 12);
   assert.notEqual(peerA.endpointId, peerB.endpointId);
-  console.log(`[PASS] 2/4 BLAKE3 Peer EndpointId generation (${peerA.shortId} != ${peerB.shortId})`);
+  console.log(`[PASS] 2/5 BLAKE3 Peer EndpointId generation (${peerA.shortId} != ${peerB.shortId})`);
 
   // 3. Client-side BLAKE3 /store/<blake3> verification + tamper rejection BEFORE WASM instantiation
   const server = startDevServer({ host: '127.0.0.1', port: 0, rootDir: __dirname });
@@ -100,7 +100,7 @@ async function main() {
   } finally {
     server.stop(true);
   }
-  console.log('[PASS] 3/4 Client-side BLAKE3 /store/<blake3> verification + fail-closed tamper control');
+  console.log('[PASS] 3/5 Client-side BLAKE3 /store/<blake3> verification + fail-closed tamper control');
 
   // 4. Live os_cont_suspend.nssa -> wasm32 64-byte POD token suspend -> teleport -> single-use resume -> -64
   const contSrc = fs.readFileSync(path.join(REPO_ROOT, 'kernels', 'os', 'os_cont_suspend.nssa'), 'utf8');
@@ -181,10 +181,10 @@ async function main() {
   const ms = (performance.now() - t0).toFixed(1);
   console.log(`[PASS] 4/5 Live wasm32 64-byte POD continuation suspend -> teleport -> resume -> double-resume (-64) (${tabA.wasmBytes.length} B wasm32)`);
 
-  // 5. Real ISO/IEC 18004 QR SVG generation + 3-node Snake chaos-kill migration parity (100 ticks, 15 kills, #snake= roundtrip, -64)
+  // 5. Real ISO/IEC 18004 QR SVG generation + 3-node RWKV chaos-kill parity across all 8 presets (#rwkv= roundtrip, -64)
   {
     // 5a. QR SVG validation across Versions 1..15
-    const qrShort = renderQrSvg('NOBLE-SNAKE');
+    const qrShort = renderQrSvg('NOBLE-RWKV');
     assert.equal(qrShort.version, 1);
     assert.equal(qrShort.size, 21);
     assert.ok(qrShort.svg.startsWith('<svg ') && qrShort.svg.endsWith('</svg>'));
@@ -198,189 +198,179 @@ async function main() {
       assert.equal(qrShort.modules[i * 21 + 6], 1, 'TL finder right border');
     }
 
-    const qrMedium = renderQrSvg('noble-lang.org/join/#snake=' + 'A'.repeat(120));
-    assert.ok(qrMedium.version >= 6 && qrMedium.version <= 9, `Expected medium QR V6..V9, got V${qrMedium.version}`);
+    const qrMedium = renderQrSvg('noble-lang.org/join/#rwkv=' + 'A'.repeat(263));
+    assert.ok(qrMedium.version >= 10 && qrMedium.version <= 13, `Expected RWKV QR V10..V13, got V${qrMedium.version}`);
     assert.ok(qrMedium.svg.includes('<path d="M'));
 
     const qrLong = encodeQrMatrix('B'.repeat(400));
     assert.ok(qrLong.version >= 13 && qrLong.version <= 15, `Expected long QR V13..V15, got V${qrLong.version}`);
 
-    // 5b. 3-Node Snake chaos-kill migration parity
-    const snakeSrc = fs.readFileSync(path.join(__dirname, 'demos', 'game', 'noble_snake.nssa'), 'utf8');
-    const compiledSnake = compileNssaToWasm(snakeSrc, { memoryMinPages: 1 });
-    const STATE_PTR = 0;
-    const FB_PTR = 8192;
-    const CAP_TICKET = 0x90b1e5a1n;
+    // 5b. 3-Node RWKV chaos-kill migration parity across all 8 presets
+    const rwkvSrc = fs.readFileSync(path.join(__dirname, 'demos', 'rwkv', 'rwkv_tiny.nssa'), 'utf8');
+    const weightsJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'demos', 'rwkv', 'rwkv-weights.json'), 'utf8'));
+    const compiledRwkv = compileNssaToWasm(rwkvSrc, { memoryMinPages: 4 });
 
-    const nodes = [];
-    for (let i = 0; i < 3; i++) {
-      const memory = new WebAssembly.Memory({ initial: 1 });
-      const { instance } = await WebAssembly.instantiate(compiledSnake.wasmBytes, { env: { memory } });
+    const STATE_BYTE_OFF = 0;
+    const WEIGHTS_BYTE_OFF = 4096;
+    const CAP_TICKET = 0x90b1e777n;
+    const HEADER_BYTES = 5;
+    const BRAIN_SLOTS = 64;
+    const BRAIN_BYTES = BRAIN_SLOTS * 2; // 128 B Int16
+    const dim = weightsJson.dim;
+    const vocab = weightsJson.vocab;
+    const charToId = new Map(weightsJson.vocabChars.map((c, idx) => [c, idx]));
+
+    const makeRwkvNode = async (id) => {
+      const memory = new WebAssembly.Memory({ initial: 4 });
+      const { instance } = await WebAssembly.instantiate(compiledRwkv.wasmBytes, { env: { memory } });
+      const wView = new BigInt64Array(memory.buffer, WEIGHTS_BYTE_OFF, weightsJson.weights.length);
+      for (let k = 0; k < weightsJson.weights.length; k++) wView[k] = BigInt(weightsJson.weights[k]);
       const cont = await ContinuationWasmEngine.fromSource(contSrc);
-      nodes.push({
-        id: i,
-        exports: instance.exports,
-        state: new BigInt64Array(memory.buffer, STATE_PTR, 528),
+      return {
+        id,
+        memory,
+        rwkvReset: instance.exports.rwkv_reset,
+        rwkvStep: instance.exports.rwkv_step,
         cont,
-      });
-    }
+      };
+    };
+
+    const baselineNode = await makeRwkvNode(99);
+    const nodes = [await makeRwkvNode(0), await makeRwkvNode(1), await makeRwkvNode(2)];
     const auditVm = await ContinuationWasmEngine.fromSource(contSrc);
 
     const toB64Url = (bytes) => Buffer.from(bytes).toString('base64url');
     const fromB64Url = (str) => new Uint8Array(Buffer.from(str, 'base64url'));
 
-    const packSnake = (node) => {
-      const s = node.state;
-      const score = Number(s[0]) & 0xffff;
-      const highScore = Number(s[1]) & 0xffff;
-      const length = Math.max(1, Math.min(256, Number(s[2])));
-      const dir = Number(s[5]) & 0xff;
-      const tailIdx = Number(s[7]) & 255;
-      const appleX = Number(s[10]) & 15;
-      const appleY = Number(s[11]) & 15;
-      const ticks = Number(s[4] & 0xffffffffn) >>> 0;
-      const rngLo = Number(s[12] & 0xffffffffn) >>> 0;
+    const encodePrompt = (text) => {
+      const lower = String(text).toLowerCase();
+      return Array.from(lower, (ch) => charToId.get(ch) ?? 1);
+    };
 
-      let sus = node.cont.suspend({
-        ownerSip: BigInt(node.id + 1),
+    const packRwkv = (srcNode, presetIdx, generatedLen, nextToken, stepCount) => {
+      let sus = srcNode.cont.suspend({
+        ownerSip: BigInt(srcNode.id + 1),
         tag: CONT_TAGS.AFTER_MIGRATE,
         capTicket: CAP_TICKET,
-        state0: BigInt(score),
-        state1: BigInt(ticks),
+        state0: BigInt(stepCount),
+        state1: BigInt(nextToken),
       });
       if (!sus.ok && sus.result === CONT_ERRORS.TABLE_FULL) {
-        node.cont.resetTable();
-        sus = node.cont.suspend({
-          ownerSip: BigInt(node.id + 1),
+        srcNode.cont.resetTable();
+        sus = srcNode.cont.suspend({
+          ownerSip: BigInt(srcNode.id + 1),
           tag: CONT_TAGS.AFTER_MIGRATE,
           capTicket: CAP_TICKET,
-          state0: BigInt(score),
-          state1: BigInt(ticks),
+          state0: BigInt(stepCount),
+          state1: BigInt(nextToken),
         });
       }
       assert.equal(sus.ok, true);
       assert.equal(sus.tokenBytes.length, CONT_SLOT_BYTES);
+      srcNode.cont.cancel({ tokenId: sus.tokenId, callerSip: BigInt(srcNode.id + 1) });
 
-      const out = new Uint8Array(16 + CONT_SLOT_BYTES + length);
-      const dv = new DataView(out.buffer);
-      dv.setUint8(0, 1);
-      dv.setUint16(1, score, true);
-      dv.setUint16(3, highScore, true);
-      dv.setUint8(5, length === 256 ? 0 : length);
-      dv.setUint8(6, dir);
-      dv.setUint8(7, (appleY << 4) | appleX);
-      dv.setUint32(8, ticks, true);
-      dv.setUint32(12, rngLo, true);
-      out.set(sus.tokenBytes, 16);
-      for (let k = 0; k < length; k++) {
-        out[80 + k] = Number(s[16 + ((tailIdx + k) & 255)]) & 0xff;
+      const out = new Uint8Array(HEADER_BYTES + CONT_SLOT_BYTES + BRAIN_BYTES);
+      out[0] = 1;
+      out[1] = presetIdx & 0xff;
+      out[2] = generatedLen & 0xff;
+      out[3] = nextToken & 0xff;
+      out[4] = srcNode.id & 0xff;
+      out.set(sus.tokenBytes, HEADER_BYTES);
+
+      const srcState = new BigInt64Array(srcNode.memory.buffer, STATE_BYTE_OFF, BRAIN_SLOTS);
+      const dv = new DataView(out.buffer, out.byteOffset + HEADER_BYTES + CONT_SLOT_BYTES, BRAIN_BYTES);
+      for (let i = 0; i < BRAIN_SLOTS; i++) {
+        const val = Number(srcState[i]);
+        assert.ok(val >= -32768 && val <= 32767, `RWKV state slot ${i} out of Int16 range: ${val}`);
+        dv.setInt16(i * 2, val, true);
       }
       return out;
     };
 
-    const unpackSnake = (dest, payload) => {
-      const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-      assert.equal(dv.getUint8(0), 1);
-      const score = dv.getUint16(1, true);
-      const highScore = dv.getUint16(3, true);
-      const rawLen = dv.getUint8(5);
-      const length = rawLen === 0 ? 256 : rawLen;
-      const dir = dv.getUint8(6);
-      const appleCell = dv.getUint8(7);
-      const ticks = dv.getUint32(8, true);
-      const rngLo = dv.getUint32(12, true);
-      const tokenBytes = payload.subarray(16, 16 + CONT_SLOT_BYTES);
+    const unpackRwkv = (dstNode, payload) => {
+      assert.equal(payload.length, HEADER_BYTES + CONT_SLOT_BYTES + BRAIN_BYTES);
+      assert.equal(payload[0], 1);
+      const tokenBytes = payload.subarray(HEADER_BYTES, HEADER_BYTES + CONT_SLOT_BYTES);
 
-      dest.cont.resetTable();
-      const slot = dest.cont.importTokenBytes(tokenBytes, 0);
-      const res = dest.cont.resume({ tokenId: slot, capTicket: CAP_TICKET, replyVal: BigInt(dest.id + 1) });
+      dstNode.cont.resetTable();
+      const slot = dstNode.cont.importTokenBytes(tokenBytes, 0);
+      const res = dstNode.cont.resume({ tokenId: slot, capTicket: CAP_TICKET, replyVal: BigInt(dstNode.id + 1) });
       assert.equal(res.ok, true);
 
       auditVm.resetTable();
       const auditSlot = auditVm.importTokenBytes(tokenBytes, 0);
-      const auditRes1 = auditVm.resume({ tokenId: auditSlot, capTicket: CAP_TICKET, replyVal: BigInt(dest.id + 1) });
+      const auditRes1 = auditVm.resume({ tokenId: auditSlot, capTicket: CAP_TICKET, replyVal: BigInt(dstNode.id + 1) });
       assert.equal(auditRes1.ok, true);
 
-      const s = dest.state;
-      for (let i = 0; i < 256; i++) { s[16 + i] = 0n; s[272 + i] = 0n; }
-      for (let k = 0; k < length; k++) {
-        const cell = payload[80 + k];
-        s[16 + k] = BigInt(cell);
-        s[272 + cell] = BigInt(k + 1);
+      dstNode.rwkvReset(STATE_BYTE_OFF, BigInt(dim), BigInt(vocab));
+      const dstState = new BigInt64Array(dstNode.memory.buffer, STATE_BYTE_OFF, BRAIN_SLOTS);
+      const dv = new DataView(payload.buffer, payload.byteOffset + HEADER_BYTES + CONT_SLOT_BYTES, BRAIN_BYTES);
+      for (let i = 0; i < BRAIN_SLOTS; i++) {
+        dstState[i] = BigInt(dv.getInt16(i * 2, true));
       }
-      const lastCell = payload[80 + length - 1];
-      s[0] = BigInt(score);
-      s[1] = BigInt(highScore);
-      s[2] = BigInt(length);
-      s[3] = 0n;
-      s[4] = BigInt(ticks);
-      s[5] = BigInt(dir);
-      s[6] = BigInt(length - 1);
-      s[7] = 0n;
-      s[8] = BigInt(lastCell & 15);
-      s[9] = BigInt((lastCell >> 4) & 15);
-      s[10] = BigInt(appleCell & 15);
-      s[11] = BigInt((appleCell >> 4) & 15);
-      s[12] = BigInt(rngLo);
-      s[13] = BigInt(length);
-      s[14] = 0n;
-      s[15] = 0n;
+      return { presetIdx: payload[1], generatedLen: payload[2], nextToken: payload[3] };
     };
 
-    nodes[0].exports.snake_init(STATE_PTR, FB_PTR, 1337n);
-    let active = 0;
-    let kills = 0;
+    let totalKills = 0;
+    for (let pIdx = 0; pIdx < weightsJson.presets.length; pIdx++) {
+      const preset = weightsJson.presets[pIdx];
+      const promptIds = encodePrompt(preset.prompt);
 
-    for (let tick = 1; tick <= 100; tick++) {
-      const cur = nodes[active];
-      if (cur.state[3] === 1n) {
-        cur.exports.snake_tick(STATE_PTR, FB_PTR, 5n);
-      } else {
-        cur.exports.snake_tick(STATE_PTR, FB_PTR, 0n);
+      // Uninterrupted single-node baseline
+      baselineNode.rwkvReset(STATE_BYTE_OFF, BigInt(dim), BigInt(vocab));
+      let baseTok = 0;
+      for (const id of promptIds) {
+        baseTok = Number(baselineNode.rwkvStep(WEIGHTS_BYTE_OFF, STATE_BYTE_OFF, BigInt(id), BigInt(dim), BigInt(vocab)));
       }
-
-      if (kills < 15 && tick % 6 === 0) {
-        const next = (active + 1) % 3;
-        const snapBefore = {
-          score: cur.state[0],
-          highScore: cur.state[1],
-          length: cur.state[2],
-          dir: cur.state[5],
-          headX: cur.state[8],
-          headY: cur.state[9],
-          appleX: cur.state[10],
-          appleY: cur.state[11],
-          ticks: cur.state[4],
-        };
-
-        const packed = packSnake(cur);
-        // Roundtrip through #snake=<base64url> + QR encoder on every kill!
-        const b64 = toB64Url(packed);
-        const qr = renderQrSvg(`noble-lang.org/join/#snake=${b64}`);
-        assert.ok(qr.version >= 1 && qr.version <= 15);
-        const unpacked = fromB64Url(b64);
-
-        unpackSnake(nodes[next], unpacked);
-        assert.equal(nodes[next].state[0], snapBefore.score, 'score parity across node kill');
-        assert.equal(nodes[next].state[2], snapBefore.length, 'length parity across node kill');
-        assert.equal(nodes[next].state[5], snapBefore.dir, 'dir parity across node kill');
-        assert.equal(nodes[next].state[8], snapBefore.headX, 'head_x parity across node kill');
-        assert.equal(nodes[next].state[9], snapBefore.headY, 'head_y parity across node kill');
-        assert.equal(nodes[next].state[10], snapBefore.appleX, 'apple_x parity across node kill');
-        assert.equal(nodes[next].state[11], snapBefore.appleY, 'apple_y parity across node kill');
-        assert.equal(nodes[next].state[4], snapBefore.ticks, 'ticks parity across node kill');
-
-        // Verify -64 double-resume rejection on auditVm
-        const doubled = auditVm.resume({ tokenId: 0, capTicket: CAP_TICKET, replyVal: BigInt(next + 1) });
-        assert.equal(doubled.alreadyConsumed, true);
-        assert.equal(doubled.result, CONT_ERRORS.ALREADY_CONSUMED);
-
-        active = next;
-        kills++;
+      let baseGenerated = '';
+      for (let s = 0; s < 64 && baseTok !== 0; s++) {
+        baseGenerated += weightsJson.vocabChars[baseTok];
+        baseTok = Number(baselineNode.rwkvStep(WEIGHTS_BYTE_OFF, STATE_BYTE_OFF, BigInt(baseTok), BigInt(dim), BigInt(vocab)));
       }
+      const baseFull = preset.prompt + baseGenerated;
+      assert.equal(baseFull, preset.expected, `Baseline preset ${pIdx} must match expected`);
+
+      // 3-node chaos-kill generation (kill active node every 5 tokens mid-word!)
+      let active = 0;
+      nodes[active].rwkvReset(STATE_BYTE_OFF, BigInt(dim), BigInt(vocab));
+      let tok = 0;
+      for (const id of promptIds) {
+        tok = Number(nodes[active].rwkvStep(WEIGHTS_BYTE_OFF, STATE_BYTE_OFF, BigInt(id), BigInt(dim), BigInt(vocab)));
+      }
+      let chaosGenerated = '';
+      for (let s = 0; s < 64 && tok !== 0; s++) {
+        chaosGenerated += weightsJson.vocabChars[tok];
+        tok = Number(nodes[active].rwkvStep(WEIGHTS_BYTE_OFF, STATE_BYTE_OFF, BigInt(tok), BigInt(dim), BigInt(vocab)));
+
+        if (tok !== 0 && (s + 1) % 5 === 0) {
+          const next = (active + 1) % 3;
+          const packed = packRwkv(nodes[active], pIdx, s + 1, tok, promptIds.length + s + 1);
+          const b64 = toB64Url(packed);
+          const qrUrl = `noble-lang.org/join/#rwkv=${b64}`;
+          const qr = renderQrSvg(qrUrl);
+          assert.ok(qr.version >= 1 && qr.version <= 13, `QR version out of scannable range: V${qr.version}`);
+          assert.ok(qr.svg.startsWith('<svg ') && qr.svg.endsWith('</svg>'));
+
+          const unpacked = unpackRwkv(nodes[next], fromB64Url(b64));
+          assert.equal(unpacked.presetIdx, pIdx);
+          assert.equal(unpacked.generatedLen, s + 1);
+          assert.equal(unpacked.nextToken, tok);
+
+          // Verify -64 double-resume rejection on auditVm
+          const doubled = auditVm.resume({ tokenId: 0, capTicket: CAP_TICKET, replyVal: BigInt(next + 1) });
+          assert.equal(doubled.alreadyConsumed, true);
+          assert.equal(doubled.result, CONT_ERRORS.ALREADY_CONSUMED);
+
+          active = next;
+          totalKills++;
+        }
+      }
+      const chaosFull = preset.prompt + chaosGenerated;
+      assert.equal(chaosFull, baseFull, `Chaos-kill output mismatch for preset "${preset.prompt}"`);
     }
-    assert.equal(kills, 15, 'Must complete all 15 node kills');
-    console.log(`[PASS] 5/5 Offline QR SVG (V1..V15) + 3-node Snake chaos-kill (100 ticks, ${kills} kills, #snake= roundtrip, -64 replay blocked)`);
+
+    assert.ok(totalKills >= 40, `Expected >= 40 mid-word kills across 8 presets, got ${totalKills}`);
+    console.log(`[PASS] 5/5 Offline QR SVG (V1..V15) + 3-node RWKV chaos-kill (8/8 presets 100% bit-identical, ${totalKills} mid-word kills, #rwkv= roundtrip, -64 replay blocked)`);
   }
 
   console.log(`\nALL 5 CHECKS PASSED in ${(performance.now() - t0).toFixed(1)} ms.`);
