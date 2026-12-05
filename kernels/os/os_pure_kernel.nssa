@@ -1,0 +1,890 @@
+// NOS-3 Part A: Pure Noble OS Compositional Top-Level Kernel (100% Pure Noble SSA — ZERO C11, ZERO Clang!)
+//
+// Composes ALL 7 already-certified Pure Noble OS StoreWorld engines via `NSSA-2C` compositional
+// `call_sw` (bound by canonical BLAKE3 `raw_text_blake3` identity) into ONE interactive bare-metal
+// OS kernel — compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` and formally
+// verified down to exact loader-view machine bytes by `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid --fresh`, ZERO bespoke Lean).
+//
+// ABI (System V AMD64, StoreWorld 4-arg — invoked directly by NOS-3 Part B's zero-C PVH trampoline):
+//   rdi = %world : u8* (16,384 B, 4 x 4 KiB linear OS World arena, writable)
+//   rsi = %io    : u8* ( 1,024 B, COM1 serial I/O mailbox, writable)
+//   rdx = %op    : i64 (0 = BOOT_INIT, 1 = SHELL_STEP)
+//   rcx = %arg   : i64 (rx_len for op=1; ignored for op=0)
+//   rax = status : i64 (0 = CONTINUE, 1 = POWEROFF on `shutdown`, -2 = ERR_INVALID_OP)
+//
+// `%world` layout (16,384 B, disjoint sub-arenas passed via `.ptrPlusConst` to `call_sw`):
+//   [    0.. 2048)  cap_arena    (2048 B -> `os_cap_arena_exec`)
+//   [ 2048.. 4096)  linear_ring  (2048 B -> `os_linear_ring_exec`)
+//   [ 4096.. 8192)  cafs_fs      (4096 B -> `os_cafs_engine_exec`)
+//   [ 8192..12288)  kv_table     (4096 B -> `os_kv_engine_exec`)
+//   [12288..14336)  sip_table    (2048 B -> `os_sip_exec_step`)
+//   [14336..14592)  mesh_pkt     ( 256 B -> `os_mesh_proto_exec`)
+//   [14592..14848)  cmd_line     ( 256 B -> `os_shell_parse_exec`)
+//   [14848..14912)  sub_io       (  64 B -> callee request/response mailbox)
+//   [14912..16384)  os_globals   (+0: booted, +8: cmd_count, +16: last_status)
+//
+// `%io` layout (1,024 B):
+//   [0..8)    u64 length (`rx_len` on input for op=1; `tx_len <= 512` written on output)
+//   [8..520)  ASCII RX command line on input / ASCII TX output + `\nnoble> ` prompt on output
+@pre writable_const 0 16384
+@pre writable_const 1 1024
+fn os_pure_kernel_step(buf.u8 %world, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c12 = const 12
+  %c14 = const 14
+  %c16 = const 16
+  %c24 = const 24
+  %c31 = const 31
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c255 = const 255
+  %c1000 = const 1000
+  %c4096 = const 4096
+  %m1 = const -1
+  %e_xfer = const -17
+  %e_esc = const -19
+  %m_cafs = const 0x7C0
+  %fnv_pri = const 0x100000001B3
+  %w_prompt = const 0x203E656C626F6E0A
+
+  // Disjoint linear sub-arena pointers (`.ptrPlusConst` checked statically by `checkSWStmtSafe`).
+  %p_ring = i64.add %world, 2048
+  %p_cafs = i64.add %world, %c4096
+  %p_cafs_dir = i64.add %world, 4160
+  %p_kv = i64.add %world, 8192
+  %p_sip = i64.add %world, 12288
+  %p_mesh = i64.add %world, 14336
+  %p_cmd = i64.add %world, 14592
+  %p_sio = i64.add %world, 14848
+  %p_glob = i64.add %world, 14912
+  %p_io8 = i64.add %io, %c8
+
+  // Compact shared state & scratch slots.
+  let mut %ret = const -2
+  let mut %tx_len = copy %c0
+  let mut %add_prompt = copy %c0
+  let mut %do_ring = copy %c0
+  let mut %do_mkfs = copy %c0
+  let mut %do_kv_op = copy %c0
+  let mut %do_mesh = copy %c0
+  let mut %do_spawn = copy %c0
+  let mut %sip_op = copy %c0
+  let mut %cafs_op = copy %c0
+  let mut %slot_arg = copy %c0
+  let mut %has_slot = copy %c0
+  let mut %k_hash = copy %c0
+  let mut %k_len = copy %c0
+  let mut %k_w0 = copy %c0
+  let mut %k_w1 = copy %c0
+  let mut %v_hash = copy %c0
+  let mut %v_len = copy %c0
+  let mut %v_w0 = copy %c0
+  let mut %v_w1 = copy %c0
+  let mut %w = copy %c0
+  let mut %t0 = copy %c0
+  let mut %t1 = copy %c0
+  let mut %m = copy %c0
+  let mut %rc = copy %c0
+  let mut %cmd_cnt = buf.load.u64 %p_glob, %c8
+
+  // ==================== %op == 0: BOOT_INIT ====================
+  %is_boot = i64.eq %op, %c0
+  if %is_boot {
+    %ret = copy %c0
+    %add_prompt = copy %c1
+
+    // 1. Init cap_arena (next_epoch=1) and mint 2 capabilities (TTY all-rights, FS R|W) in 1 call site.
+    buf.store.u64 %world, %c0, %c1
+    for %a in 0..%c2 {
+      if %a {
+        buf.store.u64 %p_sio, %c0, %c6
+        buf.store.u64 %p_sio, %c8, %c3
+      } else {
+        buf.store.u64 %p_sio, %c0, %c0
+        buf.store.u64 %p_sio, %c8, %c31
+      }
+      %rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_sio, %c1, %c0)
+    }
+
+    // 2/3/4/5. Schedule shared ring self-test, CAFS mkfs+validate, SIP 0 spawn, and NMSH v1 self-check.
+    buf.store.u64 %p_sip, %c0, %c8
+    %do_ring = copy %c1
+    %do_mkfs = copy %c1
+    %do_spawn = copy %c1
+    %do_mesh = copy %c1
+
+    // 6. Boot banner: "NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8" (56 B).
+    %w = const 0x55505F454C424F4E
+    buf.store.u64 %p_io8, %c0, %w
+    %w = const 0x45525F534F5F4552
+    buf.store.u64 %p_io8, %c8, %w
+    %w = const 0x696C5F6320594441
+    buf.store.u64 %p_io8, %c16, %w
+    %w = const 0x6C6320303D73656E
+    buf.store.u64 %p_io8, %c24, %w
+    %w = const 0x657620303D676E61
+    buf.store.u64 %p_io8, %c32, %w
+    %w = const 0x6B5F646569666972
+    buf.store.u64 %p_io8, %c40, %w
+    %w = const 0x383D736C656E7265
+    buf.store.u64 %p_io8, %c48, %w
+    %tx_len = copy %c56
+    buf.store.u64 %p_glob, %c0, %c1
+  } else {
+  }
+
+  // ==================== %op == 1: SHELL_STEP ====================
+  %is_shell = i64.eq %op, %c1
+  if %is_shell {
+    %ret = copy %c0
+    %add_prompt = copy %c1
+    %cmd_cnt = i64.add %cmd_cnt, %c1
+    buf.store.u64 %p_glob, %c8, %cmd_cnt
+
+    // Clamp rx_len <= 255 with static `.range 0 255` bound and copy io[8..] -> cmd_line[0..].
+    let mut %clamped = copy %arg
+    %t0 = i64.ult %c255, %arg
+    if %t0 {
+      %clamped = copy %c255
+    } else {
+    }
+    %rx_len = i64.and %clamped, %c255
+    for %i in 0..%rx_len {
+      %ch = buf.load.u8 %p_io8, %i
+      buf.store.u8 %p_cmd, %i, %ch
+    }
+
+    // Parse verb & `<scheme>:<path>` via certified `os_shell_parse_exec`.
+    %cmd_id = call_sw @os_shell_parse_exec#77f19b87eab42b0ee9697f6160af1e13436c33d299fcd7b22c8bda7f97055de5(%p_cmd, %p_sio, %c1, %rx_len)
+    %arg_off = buf.load.u64 %p_sio, %c8
+    %arg_len = buf.load.u64 %p_sio, %c16
+    %scheme_id = buf.load.u64 %p_sio, %c24
+    %path_off = buf.load.u64 %p_sio, %c32
+    %path_len = buf.load.u64 %p_sio, %c40
+
+    // Compact 2-token scanner (tok1 -> k_w0/k_w1/k_len, tok2 -> v_w0/v_w1/v_len).
+    let mut %do_tok = copy %c0
+    let mut %scan_st = copy %c0
+    %t0 = i64.ne %scheme_id, %m1
+    if %t0 {
+      if %path_len {
+        %scan_st = i64.and %path_off, %c255
+        %do_tok = copy %c1
+      } else {
+      }
+    } else {
+      if %arg_len {
+        %scan_st = i64.and %arg_off, %c255
+        %do_tok = copy %c1
+      } else {
+      }
+    }
+
+    if %do_tok {
+      let mut %tst = copy %c0
+      for %j in 0..%rx_len {
+        %t0 = i64.ule %scan_st, %j
+        if %t0 {
+          %tc = buf.load.u8 %p_cmd, %j
+          %t1 = i64.ule %tc, %c32
+          if %t1 {
+            %t0 = i64.eq %tst, %c0
+            if %t0 {
+              if %k_len {
+                %tst = copy %c1
+              } else {
+              }
+            } else {
+              %t0 = i64.eq %tst, %c2
+              if %t0 {
+                %tst = copy %c3
+              } else {
+              }
+            }
+          } else {
+            %t0 = i64.eq %tst, %c0
+            if %t0 {
+              %t1 = i64.and %k_len, %c7
+              %t1 = i64.shl %t1, %c3
+              %w = i64.shl %tc, %t1
+              %t1 = i64.ult %k_len, %c8
+              if %t1 {
+                %k_w0 = i64.or %k_w0, %w
+                %k_len = i64.add %k_len, %c1
+              } else {
+                %t1 = i64.ult %k_len, %c16
+                if %t1 {
+                  %k_w1 = i64.or %k_w1, %w
+                  %k_len = i64.add %k_len, %c1
+                } else {
+                }
+              }
+            } else {
+              %t0 = i64.ult %tst, %c3
+              if %t0 {
+                %tst = copy %c2
+                %t1 = i64.and %v_len, %c7
+                %t1 = i64.shl %t1, %c3
+                %w = i64.shl %tc, %t1
+                %t1 = i64.ult %v_len, %c8
+                if %t1 {
+                  %v_w0 = i64.or %v_w0, %w
+                  %v_len = i64.add %v_len, %c1
+                } else {
+                  %t1 = i64.ult %v_len, %c16
+                  if %t1 {
+                    %v_w1 = i64.or %v_w1, %w
+                    %v_len = i64.add %v_len, %c1
+                  } else {
+                  }
+                }
+              } else {
+              }
+            }
+          }
+        } else {
+        }
+      }
+      // Deterministic 64-bit hashes for tok1 & tok2 + optional single-digit slot ('0'..'3').
+      %t0 = i64.xor %k_w0, %k_w1
+      %t0 = i64.xor %t0, %k_len
+      %k_hash = i64.mul %t0, %fnv_pri
+      %t0 = i64.xor %v_w0, %v_w1
+      %t0 = i64.xor %t0, %v_len
+      %v_hash = i64.mul %t0, %fnv_pri
+      %t0 = i64.eq %k_len, %c1
+      if %t0 {
+        %t0 = i64.sub %k_w0, %c48
+        %t1 = i64.ult %t0, %c4
+        if %t1 {
+          %slot_arg = copy %t0
+          %has_slot = copy %c1
+        } else {
+        }
+      } else {
+      }
+    } else {
+    }
+
+    // Default reply: ERR_UNKNOWN_CMD (15 B).
+    %w = const 0x4E4B4E555F525245
+    buf.store.u64 %p_io8, %c0, %w
+    %w = const 0x444D435F4E574F
+    buf.store.u64 %p_io8, %c8, %w
+    %tx_len = const 15
+
+    // 0: empty -> "noble> "
+    %m = i64.eq %cmd_id, %c0
+    if %m {
+      %w = const 0x203E656C626F6E
+      buf.store.u64 %p_io8, %c0, %w
+      %tx_len = copy %c7
+      %add_prompt = copy %c0
+    } else {
+    }
+
+    // 1: help
+    %m = i64.eq %cmd_id, %c1
+    if %m {
+      %w = const 0x6568203A53444D43
+      buf.store.u64 %p_io8, %c0, %w
+      %w = const 0x637320737020706C
+      buf.store.u64 %p_io8, %c8, %w
+      %w = const 0x656D2073656D6568
+      buf.store.u64 %p_io8, %c16, %w
+      %w = const 0x74616320736C206D
+      buf.store.u64 %p_io8, %c24, %w
+      %w = const 0x6D20657469727720
+      buf.store.u64 %p_io8, %c32, %w
+      %w = const 0x207465672073666B
+      buf.store.u64 %p_io8, %c40, %w
+      %w = const 0x206C656420746573
+      buf.store.u64 %p_io8, %c48, %w
+      %w = const 0x7473206E77617073
+      buf.store.u64 %p_io8, %c56, %w
+      %w = const 0x7773746F68207065
+      buf.store.u64 %p_io8, %c64, %w
+      %w = const 0x206873656D207061
+      buf.store.u64 %p_io8, %c72, %w
+      %w = const 0x6E776F6474756873
+      buf.store.u64 %p_io8, %c80, %w
+      %tx_len = const 88
+    } else {
+    }
+
+    // 2: ps -> "PS OK a=<d> h=<d> m=<d> s=<d> w=<d>" (25 B)
+    %m = i64.eq %cmd_id, %c2
+    if %m {
+      %w = const 0x3D61204B4F205350
+      buf.store.u64 %p_io8, %c0, %w
+      %w = const 0x3D6D20303D682030
+      buf.store.u64 %p_io8, %c8, %w
+      %w = const 0x3D7720303D732030
+      buf.store.u64 %p_io8, %c16, %w
+      %t0 = buf.load.u64 %p_sip, %c8
+      %t0 = i64.and %t0, %c7
+      %t0 = i64.add %t0, %c48
+      buf.store.u8 %p_io8, %c8, %t0
+      %t0 = buf.load.u64 %p_sip, %c16
+      %t0 = i64.and %t0, %c7
+      %t0 = i64.add %t0, %c48
+      buf.store.u8 %p_io8, %c12, %t0
+      %t0 = buf.load.u64 %p_sip, %c24
+      %t0 = i64.and %t0, %c7
+      %t0 = i64.add %t0, %c48
+      buf.store.u8 %p_io8, %c16, %t0
+      %t0 = buf.load.u64 %p_sip, %c72
+      %t0 = i64.and %t0, %c7
+      %t0 = i64.add %t0, %c48
+      buf.store.u8 %p_io8, 20, %t0
+      %t0 = buf.load.u64 %p_sip, 136
+      %t0 = i64.and %t0, %c7
+      %t0 = i64.add %t0, %c48
+      buf.store.u8 %p_io8, %c24, %t0
+      %tx_len = const 25
+    } else {
+    }
+
+    // 3: schemes
+    %m = i64.eq %cmd_id, %c3
+    if %m {
+      %w = const 0x3A53454D45484353
+      buf.store.u64 %p_io8, %c0, %w
+      %w = const 0x7973203A79747420
+      buf.store.u64 %p_io8, %c8, %w
+      %w = const 0x203A74656E203A73
+      buf.store.u64 %p_io8, %c16, %w
+      %w = const 0x636F7270203A766B
+      buf.store.u64 %p_io8, %c24, %w
+      %w = const 0x66203A6B6C62203A
+      buf.store.u64 %p_io8, %c32, %w
+      %w = const 0x3A63657865203A73
+      buf.store.u64 %p_io8, %c40, %w
+      %w = const 0x3A6873656D20
+      buf.store.u64 %p_io8, %c48, %w
+      %tx_len = const 54
+    } else {
+    }
+
+    // 4: mem
+    %m = i64.eq %cmd_id, %c4
+    if %m {
+      %w = const 0x525550203A4D454D
+      buf.store.u64 %p_io8, %c0, %w
+      %w = const 0x5F454C424F4E5F45
+      buf.store.u64 %p_io8, %c8, %w
+      %w = const 0x6E696C5F63205857
+      buf.store.u64 %p_io8, %c16, %w
+      %w = const 0x616C6320303D7365
+      buf.store.u64 %p_io8, %c24, %w
+      %w = const 0x726F7720303D676E
+      buf.store.u64 %p_io8, %c32, %w
+      %w = const 0x34383336313D646C
+      buf.store.u64 %p_io8, %c40, %w
+      %w = const 0x42
+      buf.store.u64 %p_io8, %c48, %w
+      %tx_len = const 49
+    } else {
+    }
+
+    // 5: ls -> "LS OK count=<d>" (13 B)
+    %m = i64.eq %cmd_id, %c5
+    if %m {
+      %w = const 0x6F63204B4F20534C
+      buf.store.u64 %p_io8, %c0, %w
+      %w = const 0x303D746E75
+      buf.store.u64 %p_io8, %c8, %w
+      %t0 = buf.load.u64 %p_cafs, %c40
+      %t0 = i64.and %t0, %c7
+      %t0 = i64.add %t0, %c48
+      buf.store.u8 %p_io8, %c12, %t0
+      %tx_len = const 13
+    } else {
+    }
+
+    // 6: cat (sys:, fs:, kv:, generic)
+    %m = i64.eq %cmd_id, %c6
+    if %m {
+      %w = const 0x4B4F5F544143
+      buf.store.u64 %p_io8, %c0, %w
+      %tx_len = copy %c6
+      %t0 = i64.eq %scheme_id, %c1
+      if %t0 {
+        %do_ring = copy %c1
+        %w = const 0x4B4F2053474E4952
+        buf.store.u64 %p_io8, %c0, %w
+        %tx_len = copy %c8
+      } else {
+      }
+      %t0 = i64.eq %scheme_id, %c6
+      if %t0 {
+        buf.store.u64 %p_sio, %c0, %k_hash
+        buf.store.u64 %p_sio, %c8, %c0
+        buf.store.u64 %p_sio, %c16, %c0
+        buf.store.u64 %p_sio, %c24, %c0
+        %cafs_op = copy %c3
+      } else {
+      }
+      %t0 = i64.eq %scheme_id, %c3
+      if %t0 {
+        %do_kv_op = copy %c1
+      } else {
+      }
+    } else {
+    }
+
+    // 7: write -> CAFS ALLOC_COMMIT
+    %m = i64.eq %cmd_id, %c7
+    if %m {
+      %t0 = copy %v_len
+      if %t0 {
+      } else {
+        %t0 = copy %k_len
+      }
+      if %t0 {
+      } else {
+        %t0 = copy %c1
+      }
+      %t1 = i64.xor %k_hash, %v_hash
+      buf.store.u64 %p_sio, %c0, %k_hash
+      buf.store.u64 %p_sio, %c8, %t0
+      buf.store.u64 %p_sio, %c16, %v_hash
+      buf.store.u64 %p_sio, %c24, %t1
+      %cafs_op = copy %c2
+    } else {
+    }
+
+    // 8: mkfs
+    %m = i64.eq %cmd_id, %c8
+    if %m {
+      %do_mkfs = copy %c1
+      %w = const 0x4B4F5F53464B4D
+      buf.store.u64 %p_io8, %c0, %w
+      %tx_len = copy %c7
+    } else {
+    }
+
+    // 9/10/11: get / set / del
+    %m = i64.eq %cmd_id, 9
+    if %m {
+      %do_kv_op = copy %c1
+    } else {
+    }
+    %m = i64.eq %cmd_id, 10
+    if %m {
+      %do_kv_op = copy %c2
+    } else {
+    }
+    %m = i64.eq %cmd_id, 11
+    if %m {
+      %do_kv_op = copy %c3
+    } else {
+    }
+
+    // 12: spawn
+    %m = i64.eq %cmd_id, %c12
+    if %m {
+      if %has_slot {
+      } else {
+        %slot_arg = buf.load.u64 %p_sip, %c8
+      }
+      %do_spawn = copy %c1
+    } else {
+    }
+
+    // 13: step
+    %m = i64.eq %cmd_id, 13
+    if %m {
+      buf.store.u64 %p_sio, %c0, %slot_arg
+      buf.store.u64 %p_sio, %c8, %cmd_cnt
+      %sip_op = copy %c2
+    } else {
+    }
+
+    // 14: hotswap
+    %m = i64.eq %cmd_id, %c14
+    if %m {
+      %w = const 0x6574616C61637365
+      %t0 = i64.eq %k_w0, %w
+      %t1 = i64.eq %v_w0, %w
+      %t0 = i64.or %t0, %t1
+      buf.store.u64 %p_sio, %c0, %slot_arg
+      buf.store.u64 %p_sio, %c8, %c2
+      %w = const 0x4E4F424C45535750
+      buf.store.u64 %p_sio, %c16, %w
+      buf.store.u64 %p_sio, %c24, %cmd_cnt
+      if %t0 {
+        buf.store.u64 %p_sio, %c32, %c31
+        %w = const 8192
+        buf.store.u64 %p_sio, %c40, %w
+        %w = const 2000
+        buf.store.u64 %p_sio, %c48, %w
+      } else {
+        %w = const 15
+        buf.store.u64 %p_sio, %c32, %w
+        %w = const 2048
+        buf.store.u64 %p_sio, %c40, %w
+        %w = const 500
+        buf.store.u64 %p_sio, %c48, %w
+      }
+      %sip_op = copy %c3
+    } else {
+    }
+
+    // 15: mesh / mesh deny / mesh migrate [slot]
+    %m = i64.eq %cmd_id, 15
+    if %m {
+      %do_mesh = copy %c1
+      %w = const 0x796E6564
+      %t0 = i64.eq %k_w0, %w
+      if %t0 {
+        %do_mesh = copy %c2
+      } else {
+      }
+      %w = const 0x6574617267696D
+      %t0 = i64.eq %k_w0, %w
+      if %t0 {
+        %do_mesh = copy %c3
+        %t1 = i64.eq %v_len, %c1
+        if %t1 {
+          %t0 = i64.sub %v_w0, %c48
+          %t1 = i64.ult %t0, %c4
+          if %t1 {
+            %slot_arg = copy %t0
+          } else {
+          }
+        } else {
+        }
+      } else {
+      }
+    } else {
+    }
+
+    // 16: shutdown -> POWEROFF (returns 1)
+    %m = i64.eq %cmd_id, %c16
+    if %m {
+      %w = const 0x55505F454C424F4E
+      buf.store.u64 %p_io8, %c0, %w
+      %w = const 0x48535F534F5F4552
+      buf.store.u64 %p_io8, %c8, %w
+      %w = const 0xA4E574F445455
+      buf.store.u64 %p_io8, %c16, %w
+      %tx_len = const 23
+      %add_prompt = copy %c0
+      %ret = copy %c1
+    } else {
+    }
+  } else {
+  }
+
+  // ==================== Shared Certified Sub-Engine Invocations ====================
+
+  // 1. Shared linear_ring self-test (`BOOT_INIT` & `cat sys:`).
+  if %do_ring {
+    buf.store.u64 %p_sio, %c0, %c1
+    %rc = call_sw @os_linear_ring_exec#1f1cbbe002bc65bcb0777b3b2245e992f82281db874a6e0e7f7fc5a6627ec471(%p_ring, %p_sio, %c1, %c0)
+    %t0 = buf.load.u64 %p_sio, %c32
+    buf.store.u64 %p_sio, %c0, %t0
+    buf.store.u64 %p_sio, %c8, %c1
+    buf.store.u64 %p_sio, %c16, %c1
+    buf.store.u64 %p_sio, %c24, %c8
+    %w = const 0x4E4F5333
+    buf.store.u64 %p_sio, %c32, %w
+    %rc = call_sw @os_linear_ring_exec#1f1cbbe002bc65bcb0777b3b2245e992f82281db874a6e0e7f7fc5a6627ec471(%p_ring, %p_sio, %c2, %c0)
+    buf.store.u64 %p_sio, %c0, %c2
+    %rc = call_sw @os_linear_ring_exec#1f1cbbe002bc65bcb0777b3b2245e992f82281db874a6e0e7f7fc5a6627ec471(%p_ring, %p_sio, %c3, %c0)
+    %t0 = buf.load.u64 %p_sio, %c32
+    buf.store.u64 %p_sio, %c0, %t0
+    buf.store.u64 %p_sio, %c8, %c2
+    %rc = call_sw @os_linear_ring_exec#1f1cbbe002bc65bcb0777b3b2245e992f82281db874a6e0e7f7fc5a6627ec471(%p_ring, %p_sio, %c4, %c0)
+  } else {
+  }
+
+  // 2. Shared CAFS mkfs + VALIDATE_SB / ALLOC_COMMIT / LOOKUP_VERIFY (1 single call_sw site!).
+  if %do_mkfs {
+    %w = const 0x534641434C424F4E
+    buf.store.u64 %p_cafs, %c0, %w
+    buf.store.u64 %p_cafs, %c8, %c1
+    %w = const 8192
+    buf.store.u64 %p_cafs, %c16, %w
+    buf.store.u64 %p_cafs, %c24, %c16
+    buf.store.u64 %p_cafs, %c32, %c16
+    buf.store.u64 %p_cafs, %c40, %c0
+    buf.store.u64 %p_cafs, %c48, %c0
+    %w = const 0xCD7138FA3308135A
+    buf.store.u64 %p_cafs, %c56, %w
+    for %k in 0..%c32 {
+      %t0 = i64.shl %k, %c6
+      %t1 = i64.and %t0, %m_cafs
+      buf.store.u64 %p_cafs_dir, %t1, %c0
+    }
+    %cafs_op = copy %c1
+  } else {
+  }
+
+  if %cafs_op {
+    %rc = call_sw @os_cafs_engine_exec#f4196242ed01760aec15d4f79abc5aedc93f273951cb891bca8eea401a0aa21f(%p_cafs, %p_sio, %cafs_op, %c0)
+    %t0 = i64.eq %cafs_op, %c2
+    if %t0 {
+      %t1 = i64.eq %rc, %c0
+      if %t1 {
+        %w = const 0x4B4F5F4554495257
+        buf.store.u64 %p_io8, %c0, %w
+        %tx_len = copy %c8
+      } else {
+        %w = const 0x52455F4554495257
+        buf.store.u64 %p_io8, %c0, %w
+        %w = const 0x52
+        buf.store.u64 %p_io8, %c8, %w
+        %tx_len = const 9
+      }
+    } else {
+      %t0 = i64.eq %cafs_op, %c3
+      if %t0 {
+        %t1 = i64.eq %rc, %c0
+        if %t1 {
+          %w = const 0x4B4F5F5346
+          buf.store.u64 %p_io8, %c0, %w
+          %tx_len = copy %c5
+        } else {
+          %w = const 0x534641435F525245
+          buf.store.u64 %p_io8, %c0, %w
+          %w = const 0x554F465F544F4E5F
+          buf.store.u64 %p_io8, %c8, %w
+          %w = const 0x444E
+          buf.store.u64 %p_io8, %c16, %w
+          %tx_len = const 18
+        }
+      } else {
+      }
+    }
+  } else {
+  }
+
+  // 3. Shared KV engine (`get`, `set`, `del`, `cat kv:<key>`).
+  if %do_kv_op {
+    buf.store.u64 %p_sio, %c0, %k_hash
+    buf.store.u64 %p_sio, %c8, %k_len
+    buf.store.u64 %p_sio, %c16, %k_w0
+    buf.store.u64 %p_sio, %c24, %k_w1
+    buf.store.u64 %p_sio, %c32, %v_len
+    buf.store.u64 %p_sio, %c40, %v_w0
+    buf.store.u64 %p_sio, %c48, %v_w1
+    %rc = call_sw @os_kv_engine_exec#d788cb5c723288b0ad989bfffd1f060e991e0e3216773405681307c04088cfcb(%p_kv, %p_sio, %do_kv_op, %c0)
+    %t1 = i64.eq %rc, %c0
+    if %t1 {
+      %w = const 0x204B4F5F564B
+      buf.store.u64 %p_io8, %c0, %w
+      %tx_len = copy %c5
+      %t0 = i64.eq %do_kv_op, %c1
+      if %t0 {
+        %t1 = buf.load.u64 %p_sio, %c32
+        %t1 = i64.and %t1, %c31
+        if %t1 {
+          %w = buf.load.u64 %p_sio, %c40
+          buf.store.u64 %p_io8, %c6, %w
+          %w = buf.load.u64 %p_sio, %c48
+          buf.store.u64 %p_io8, %c14, %w
+          %tx_len = i64.add %c6, %t1
+        } else {
+        }
+      } else {
+      }
+    } else {
+      %w = const 0x5353494D5F564B
+      buf.store.u64 %p_io8, %c0, %w
+      %tx_len = copy %c7
+    }
+  } else {
+  }
+
+  // 4. Shared NMSH v1 mesh handler (3 call_sw sites total across BOOT_INIT / mesh / deny / migrate).
+  if %do_mesh {
+    buf.store.u64 %p_sio, %c0, %c2
+    buf.store.u64 %p_sio, %c8, %c31
+    %t0 = i64.eq %do_mesh, %c2
+    if %t0 {
+      buf.store.u64 %p_sio, %c0, %c3
+      buf.store.u64 %p_sio, %c8, %c1
+    } else {
+      %t0 = i64.eq %do_mesh, %c3
+      if %t0 {
+        buf.store.u64 %p_sio, %c0, %c7
+        %w = const 10
+        buf.store.u64 %p_sio, %c8, %w
+      } else {
+      }
+    }
+    buf.store.u64 %p_sio, %c16, %c0
+    buf.store.u64 %p_sio, %c24, %c1
+    buf.store.u64 %p_sio, %c32, %c0
+    buf.store.u64 %p_sio, %c40, %c1
+    %rc = call_sw @os_mesh_proto_exec#18e31aa9ada6c3a7d7645e0a1ac95712dd889f8a4d78f63fe903d4c92196960a(%p_mesh, %p_sio, %c1, %c0)
+    %rc = call_sw @os_mesh_proto_exec#18e31aa9ada6c3a7d7645e0a1ac95712dd889f8a4d78f63fe903d4c92196960a(%p_mesh, %p_sio, %c2, %c24)
+    %t0 = i64.eq %do_mesh, %c1
+    if %t0 {
+      buf.store.u64 %p_sio, %c0, %c31
+      buf.store.u64 %p_sio, %c8, %c3
+      buf.store.u64 %p_sio, %c16, %c0
+      %rc = call_sw @os_mesh_proto_exec#18e31aa9ada6c3a7d7645e0a1ac95712dd889f8a4d78f63fe903d4c92196960a(%p_mesh, %p_sio, %c3, %c0)
+    } else {
+      %t0 = i64.eq %do_mesh, %c3
+      if %t0 {
+        buf.store.u64 %p_sio, %c0, %slot_arg
+        buf.store.u64 %p_sio, %c8, %c2
+        %sip_op = copy %c4
+      } else {
+      }
+    }
+    if %is_shell {
+      %t1 = i64.eq %rc, %c0
+      if %t1 {
+        %w = const 0x4B4F5F4853454D
+        buf.store.u64 %p_io8, %c0, %w
+        %tx_len = copy %c7
+      } else {
+        %w = const 0x5F5041435F525245
+        buf.store.u64 %p_io8, %c0, %w
+        %w = const 0x4445494E4544
+        buf.store.u64 %p_io8, %c8, %w
+        %tx_len = copy %c14
+      }
+    } else {
+    }
+  } else {
+  }
+
+  // 5. Shared SIP execution engine (`BOOT_INIT` spawn, `spawn`, `step`, `hotswap`, `mesh migrate`).
+  if %do_spawn {
+    buf.store.u64 %p_sio, %c0, %slot_arg
+    buf.store.u64 %p_sio, %c8, %c1
+    %w = const 0x4E4F424C45534950
+    buf.store.u64 %p_sio, %c16, %w
+    buf.store.u64 %p_sio, %c24, %slot_arg
+    buf.store.u64 %p_sio, %c32, %c31
+    buf.store.u64 %p_sio, %c40, %c4096
+    buf.store.u64 %p_sio, %c48, %c1000
+    buf.store.u64 %p_sio, %c56, %c1
+    %sip_op = copy %c1
+  } else {
+  }
+
+  if %sip_op {
+    %rc = call_sw @os_sip_exec_step#cbbaded6e14173e464dee722ef51838d808be644941b7a4d615952b0f879d928(%p_sip, %p_sio, %sip_op, %c0)
+    %t0 = i64.eq %sip_op, %c4
+    if %t0 {
+      %t1 = i64.eq %rc, %c0
+      if %t1 {
+        buf.store.u64 %p_sio, %c0, %slot_arg
+        buf.store.u64 %p_sio, %c8, %c3
+        %rc = call_sw @os_sip_exec_step#cbbaded6e14173e464dee722ef51838d808be644941b7a4d615952b0f879d928(%p_sip, %p_sio, %c4, %c0)
+      } else {
+      }
+    } else {
+    }
+    if %is_shell {
+      %t0 = i64.eq %sip_op, %c1
+      if %t0 {
+        %t1 = i64.eq %rc, %c0
+        if %t1 {
+          %w = const 0x4B4F5F4E57415053
+          buf.store.u64 %p_io8, %c0, %w
+          %tx_len = copy %c8
+        } else {
+          %w = const 0x52455F4E57415053
+          buf.store.u64 %p_io8, %c0, %w
+          %w = const 0x52
+          buf.store.u64 %p_io8, %c8, %w
+          %tx_len = const 9
+        }
+      } else {
+      }
+      %t0 = i64.eq %sip_op, %c2
+      if %t0 {
+        %t1 = i64.eq %rc, %c0
+        if %t1 {
+          %w = const 0x4B4F5F50455453
+          buf.store.u64 %p_io8, %c0, %w
+          %tx_len = copy %c7
+        } else {
+          %w = const 0x5252455F50455453
+          buf.store.u64 %p_io8, %c0, %w
+          %tx_len = copy %c8
+        }
+      } else {
+      }
+      %t0 = i64.eq %sip_op, %c3
+      if %t0 {
+        %t1 = i64.eq %rc, %c0
+        if %t1 {
+          %w = const 0x5F50415753544F48
+          buf.store.u64 %p_io8, %c0, %w
+          %w = const 0x4B4F
+          buf.store.u64 %p_io8, %c8, %w
+          %tx_len = const 10
+        } else {
+          %t1 = i64.eq %rc, %e_esc
+          if %t1 {
+            %w = const 0x53544F485F525245
+            buf.store.u64 %p_io8, %c0, %w
+            %w = const 0x414353455F504157
+            buf.store.u64 %p_io8, %c8, %w
+            %w = const 0x4E4F4954414C
+            buf.store.u64 %p_io8, %c16, %w
+            %tx_len = const 22
+          } else {
+            %w = const 0x5F50415753544F48
+            buf.store.u64 %p_io8, %c0, %w
+            %w = const 0x525245
+            buf.store.u64 %p_io8, %c8, %w
+            %tx_len = const 11
+          }
+        }
+      } else {
+      }
+      %t0 = i64.eq %rc, %e_xfer
+      if %t0 {
+        %w = const 0x5F5049535F525245
+        buf.store.u64 %p_io8, %c0, %w
+        %w = const 0x524546534E415254
+        buf.store.u64 %p_io8, %c8, %w
+        %w = const 0x444552
+        buf.store.u64 %p_io8, %c16, %w
+        %tx_len = const 19
+      } else {
+      }
+    } else {
+    }
+  } else {
+  }
+
+  // Shared TX prompt append (`\nnoble> `) and `io[0] = tx_len` commit.
+  %valid_op = i64.or %is_boot, %is_shell
+  if %valid_op {
+    if %add_prompt {
+      %tx_m = i64.and %tx_len, %c255
+      buf.store.u64 %p_io8, %tx_m, %w_prompt
+      %tx_len = i64.add %tx_m, %c8
+    } else {
+    }
+    buf.store.u64 %io, %c0, %tx_len
+    buf.store.u64 %p_glob, %c16, %ret
+  } else {
+  }
+
+  ret %ret
+}
