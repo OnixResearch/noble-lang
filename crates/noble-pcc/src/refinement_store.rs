@@ -73,6 +73,8 @@ pub const UNBOUNDED_MAX_N_EXCLUSIVE: u64 = 1u64 << 62;
 pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN: u64 = UNBOUNDED_MAX_N_EXCLUSIVE - 1;
 pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN_STR: &str = "4611686018427387903";
 pub const PROPAGATE_CONFINEMENT_MODEL: &str = "safe-rust-canonical-no-symlink-atomic-replace";
+pub const PROPAGATE_WRITER_SERIALIZATION: &str = "advisory-manifest-lock+pre-stage-content-digest+pre-rename-inode-and-mode-check (requires cooperating writers; safe-Rust fs::rename is not kernel atomic CAS)";
+pub const PROPAGATE_DEST_BYTES_DOMAIN: &str = "noble-propagate-dest-bytes/v1";
 /// Default caller-side `--stack-bytes` CLI headroom for `resolve-and-check-call` (NEVER used to
 /// fabricate a callee's `required_stack_bytes` on `RefinementRecord`!).
 pub const DEFAULT_CALL_STACK_BYTES: u64 = 4096;
@@ -318,7 +320,12 @@ pub const E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH: &str = "E_REFINEMENT_STORE_PRIO
 pub const E_PROPAGATE_SYMLINK_FORBIDDEN: &str = "E_PROPAGATE_SYMLINK_FORBIDDEN";
 pub const E_PROPAGATE_UNSAFE_PARENT_DIR: &str = "E_PROPAGATE_UNSAFE_PARENT_DIR";
 pub const E_PROPAGATE_GROUP_ACCESS_WIDENING: &str = "E_PROPAGATE_GROUP_ACCESS_WIDENING";
+pub const E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN: &str = "E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN";
 pub const E_PROPAGATE_DEST_IDENTITY_CHANGED: &str = "E_PROPAGATE_DEST_IDENTITY_CHANGED";
+pub const E_PROPAGATE_DEST_PERMS_CHANGED: &str = "E_PROPAGATE_DEST_PERMS_CHANGED";
+pub const E_PROPAGATE_DEST_CONTENT_CHANGED: &str = "E_PROPAGATE_DEST_CONTENT_CHANGED";
+pub const E_PROPAGATE_NOFOLLOW_UNSUPPORTED: &str = "E_PROPAGATE_NOFOLLOW_UNSUPPORTED";
+pub const E_PROPAGATE_AMBIGUOUS_PATH: &str = "E_PROPAGATE_AMBIGUOUS_PATH";
 pub const TRUST_MODEL_PINNED_PROVER: &str = "pinned-prover";
 pub const TRUST_MODEL_UNPINNED_DEV: &str = "unpinned-dev";
 
@@ -7657,6 +7664,13 @@ pub struct FileSiteDiff {
     pub kind: String,
     pub old_ref: String,
     pub new_ref: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FileLineDiff {
+    pub line: u32,
+    pub columns: Vec<u32>,
+    pub site_count: usize,
     pub old_line: String,
     pub new_line: String,
 }
@@ -7667,6 +7681,77 @@ pub struct FileDiff {
     pub old_blake3: String,
     pub new_blake3: String,
     pub replacements: Vec<FileSiteDiff>,
+    pub modified_lines: Vec<FileLineDiff>,
+}
+
+/// Computes a strictly injective, canonical `/`-delimited relative path for propagation receipts
+/// (`R47-P2-5`):
+/// - Requires `bound_path` to be strictly beneath `root_canon` (`strip_prefix` non-empty).
+/// - Accepts ONLY `Component::Normal(os)` segments.
+/// - Converts each segment strictly via `os.to_str()` (failing closed with
+///   `E_PROPAGATE_AMBIGUOUS_PATH` on non-UTF-8 names rather than lossy replacement).
+/// - Rejects any segment containing `'/'` or `'\\'` (e.g., a literal backslash in a Unix filename
+///   that would collide with a nested subdirectory path in receipt diffs).
+fn canonical_relative_receipt_path(
+    root_canon: &Path,
+    bound_path: &Path,
+) -> Result<String, RefinementError> {
+    let rel = bound_path.strip_prefix(root_canon).map_err(|_| {
+        RefinementError::new(
+            E_PROPAGATE_AMBIGUOUS_PATH,
+            format!(
+                "bound path {} escapes canonical source directory {}",
+                bound_path.display(),
+                root_canon.display()
+            ),
+        )
+    })?;
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in rel.components() {
+        let seg = match comp {
+            std::path::Component::Normal(os) => os.to_str().ok_or_else(|| {
+                RefinementError::new(
+                    E_PROPAGATE_AMBIGUOUS_PATH,
+                    format!(
+                        "non-UTF-8 path component in {} beneath {} cannot be represented injectively in receipt",
+                        bound_path.display(),
+                        root_canon.display()
+                    ),
+                )
+            })?,
+            _ => {
+                return Err(RefinementError::new(
+                    E_PROPAGATE_AMBIGUOUS_PATH,
+                    format!(
+                        "non-normal path component in {} beneath {}",
+                        bound_path.display(),
+                        root_canon.display()
+                    ),
+                ));
+            }
+        };
+        if seg.is_empty() || seg.contains('/') || seg.contains('\\') {
+            return Err(RefinementError::new(
+                E_PROPAGATE_AMBIGUOUS_PATH,
+                format!(
+                    "ambiguous path component `{seg}` in {} contains `/` or `\\` separator",
+                    bound_path.display()
+                ),
+            ));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err(RefinementError::new(
+            E_PROPAGATE_AMBIGUOUS_PATH,
+            format!(
+                "bound path {} equals canonical source directory {}",
+                bound_path.display(),
+                root_canon.display()
+            ),
+        ));
+    }
+    Ok(parts.join("/"))
 }
 
 /// Canonicalizes `dir_path` into a verified real directory root (`R42-P2-D`).
@@ -7851,6 +7936,22 @@ const UNIX_O_NOFOLLOW: Option<i32> = Some(0x0100);
     ))
 ))]
 const UNIX_O_NOFOLLOW: Option<i32> = None;
+
+#[cfg(unix)]
+fn unix_o_nofollow_from_opt(flag: Option<i32>) -> Result<i32, RefinementError> {
+    match flag {
+        Some(o_nofollow) => Ok(o_nofollow),
+        None => Err(RefinementError::new(
+            E_PROPAGATE_NOFOLLOW_UNSUPPORTED,
+            "O_NOFOLLOW flag constant is not defined for this Unix target; refusing to open without kernel O_NOFOLLOW protection",
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn unix_o_nofollow_required() -> Result<i32, RefinementError> {
+    unix_o_nofollow_from_opt(UNIX_O_NOFOLLOW)
+}
 
 #[cfg(unix)]
 fn is_eloop_io_error(e: &std::io::Error) -> bool {
@@ -8051,25 +8152,24 @@ fn verify_safe_parent_dir_chain(
     Ok(())
 }
 
-/// Fail-closed Unix group/ACL/ownership safety guard (`R46-P1-2`):
-/// ensures atomic replacement with a newly created `0o600` temp inode can NEVER widen access to
-/// another group or inherited POSIX.1e default ACL entries in pure safe Rust:
+/// Fail-closed Unix owner-only / POSIX-ACL non-widening guard (`R47-P1-1`, `R46-P1-2`):
+/// ensures atomic replacement with a newly created `0o600` temp inode can NEVER drop restrictive
+/// POSIX.1e access ACLs or widen access to any non-owner principal in pure safe Rust
+/// (`#![forbid(unsafe_code)]`):
 /// 1. Target MUST be owned by `expected_uid` (`orig_uid == expected_uid`).
 /// 2. Special mode bits (`setuid`/`setgid`/`sticky`, `0o7000`) MUST be zero.
-/// 3. Group-writable and world-writable bits (`0o022`) MUST be zero.
-/// 4. Group permission bits MUST NOT exceed world/other permission bits (`(group_bits & !other_bits) == 0`),
-///    so raising `ACL_MASK` (`mode & 0o070`) on a newly created inode can never grant any permission
-///    not already granted to everyone via `other` (failing closed on `0o640`, `0o750`, etc.).
-/// 5. Whenever any non-owner bit is set (`(group_bits | other_bits) != 0`, e.g., `0o644` or `0o604`),
-///    the newly created temp inode's GID MUST equal the original target's GID (`orig_gid == tmp_gid`).
+/// 3. Non-owner permission bits (`group` and `other`, `0o077`) MUST ALL be zero (strictly
+///    owner-only: e.g., `0o600`, `0o400`, `0o700`), failing closed with
+///    `E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN` on any `0o644`/`0o640`/`0o664`/`0o666`/`0o755` target!
+///    Because `(mode & 0o077) == 0` enforces BOTH `ACL_MASK == 0` AND `other == 0` on both the
+///    original and staged inodes, ZERO non-owner access existed before or can exist after,
+///    regardless of POSIX.1e access ACLs, inherited default ACLs, or GIDs.
 #[cfg(unix)]
 fn verify_regular_file_mode_and_owner_safe(
     path: &Path,
     orig_uid: u32,
-    orig_gid: u32,
     mode_bits: u32,
     expected_uid: u32,
-    tmp_gid: Option<u32>,
 ) -> Result<(), RefinementError> {
     let mode = mode_bits & 0o7777;
     if orig_uid != expected_uid {
@@ -8093,45 +8193,15 @@ fn verify_regular_file_mode_and_owner_safe(
             ),
         ));
     }
-    if (mode & 0o022) != 0 {
+    if (mode & 0o077) != 0 {
         return Err(RefinementError::new(
-            E_PROPAGATE_GROUP_ACCESS_WIDENING,
+            E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN,
             format!(
-                "refusing atomic replacement of group- or world-writable target {} (mode {:04o})",
+                "refusing atomic replacement of non-owner-accessible target {} (mode {:04o}): safe-Rust (#![forbid(unsafe_code)]) propagate-hash --apply cannot inspect or copy POSIX.1e access ACLs on non-owner-accessible files; restrict target files to owner-only permissions (e.g., 0600) before applying",
                 path.display(),
                 mode
             ),
         ));
-    }
-    let group_bits = (mode >> 3) & 0o7;
-    let other_bits = mode & 0o7;
-    if (group_bits & !other_bits) != 0 {
-        return Err(RefinementError::new(
-            E_PROPAGATE_GROUP_ACCESS_WIDENING,
-            format!(
-                "refusing atomic replacement of {} (mode {:04o}): group bits {:01o} exceed other bits {:01o} and could widen GID/POSIX-ACL access on a new inode",
-                path.display(),
-                mode,
-                group_bits,
-                other_bits
-            ),
-        ));
-    }
-    if (group_bits | other_bits) != 0 {
-        if let Some(tgid) = tmp_gid {
-            if orig_gid != tgid {
-                return Err(RefinementError::new(
-                    E_PROPAGATE_GROUP_ACCESS_WIDENING,
-                    format!(
-                        "refusing atomic replacement of {} (mode {:04o}): target gid {} differs from new temp inode gid {}",
-                        path.display(),
-                        mode,
-                        orig_gid,
-                        tgid
-                    ),
-                ));
-            }
-        }
     }
     Ok(())
 }
@@ -8151,8 +8221,6 @@ struct BoundRegularFile {
     ino: u64,
     #[cfg(unix)]
     uid: u32,
-    #[cfg(unix)]
-    gid: u32,
     #[cfg(unix)]
     mode: u32,
     perms: std::fs::Permissions,
@@ -8242,8 +8310,9 @@ fn open_bound_regular_file_no_symlink(
     let mut open_opts = std::fs::OpenOptions::new();
     open_opts.read(true);
     #[cfg(unix)]
-    if let Some(o_nofollow) = UNIX_O_NOFOLLOW {
+    {
         use std::os::unix::fs::OpenOptionsExt as _;
+        let o_nofollow = unix_o_nofollow_required()?;
         open_opts.custom_flags(o_nofollow);
     }
     let mut file = open_opts.open(&bound_path).map_err(|e| {
@@ -8283,7 +8352,7 @@ fn open_bound_regular_file_no_symlink(
     }
 
     #[cfg(unix)]
-    let (dev, ino, uid, gid, mode) = {
+    let (dev, ino, uid, mode) = {
         use std::os::unix::fs::MetadataExt as _;
         let sym_id = (sym_meta.dev(), sym_meta.ino());
         let fd_id = (fd_meta.dev(), fd_meta.ino());
@@ -8298,13 +8367,7 @@ fn open_bound_regular_file_no_symlink(
                 ),
             ));
         }
-        (
-            fd_meta.dev(),
-            fd_meta.ino(),
-            fd_meta.uid(),
-            fd_meta.gid(),
-            fd_meta.mode(),
-        )
+        (fd_meta.dev(), fd_meta.ino(), fd_meta.uid(), fd_meta.mode())
     };
     let perms = fd_meta.permissions();
 
@@ -8327,8 +8390,6 @@ fn open_bound_regular_file_no_symlink(
         ino,
         #[cfg(unix)]
         uid,
-        #[cfg(unix)]
-        gid,
         #[cfg(unix)]
         mode,
         perms,
@@ -8357,10 +8418,17 @@ struct AtomicReplaceOutcome {
 /// Atomically replaces an existing regular non-symlink file using an `O_CREAT | O_EXCL` temp file
 /// (initial Unix mode `0o600` so sensitive content is never briefly world-readable under umask
 /// `022`) in its verified owner-only non-group/world-writable non-setgid canonical parent directory,
-/// enforcing `R46-P1-2` group/ACL non-widening and `R46-P1-1`/`R46-P2-3` destination `(dev, ino)`
-/// identity binding immediately before `fs::rename`, restoring `explicit_perms` (or the existing
-/// target's permissions) strictly through the open `File` descriptor (`fchmod`, NEVER pathname
-/// `chmod`) + `sync_all()`.
+/// enforcing:
+/// - `R47-P1-1`: strictly owner-only target mode (`(mode & 0o077) == 0`, `(mode & 0o7000) == 0`,
+///   `uid == expected_uid`) so POSIX.1e access ACLs can NEVER be dropped to widen access;
+/// - `R47-P1-2`: exact destination permission preservation (`expected_dest_mode` verified BOTH
+///   before staging AND immediately before `fs::rename`, failing closed with
+///   `E_PROPAGATE_DEST_PERMS_CHANGED` on any permission drift);
+/// - `R47-P2-1`: pre-staging `O_NOFOLLOW` destination content BLAKE3 verification
+///   (`E_PROPAGATE_DEST_CONTENT_CHANGED`) so concurrent in-place edits fail closed;
+/// - `R46-P1-1`/`R46-P2-3`: destination `(dev, ino)` identity binding immediately before `fs::rename`,
+///   restoring owner-only permissions strictly through the open `File` descriptor (`fchmod`, NEVER
+///   pathname `chmod`) + `sync_all()`.
 ///
 /// Used identically on both `--apply` AND rollback so both enforce the exact same invariants.
 fn write_regular_file_atomic_no_symlink(
@@ -8369,6 +8437,8 @@ fn write_regular_file_atomic_no_symlink(
     bytes: &[u8],
     explicit_perms: Option<&std::fs::Permissions>,
     expected_dest_identity: Option<(u64, u64)>,
+    expected_dest_mode: Option<u32>,
+    expected_dest_blake3: Option<&str>,
 ) -> Result<AtomicReplaceOutcome, RefinementError> {
     let expected_uid = current_propagate_effective_uid()?;
 
@@ -8464,12 +8534,13 @@ fn write_regular_file_atomic_no_symlink(
     }
 
     let orig_perms = target_meta.permissions();
+    #[cfg(not(unix))]
     let desired_perms = explicit_perms
         .cloned()
         .unwrap_or_else(|| orig_perms.clone());
 
     #[cfg(unix)]
-    let (orig_dev_ino, orig_uid, orig_gid, orig_mode, desired_mode) = {
+    let (orig_dev_ino, orig_uid, staged_mode) = {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let cur_id = (target_meta.dev(), target_meta.ino());
         if let Some(exp_id) = expected_dest_identity {
@@ -8486,27 +8557,148 @@ fn write_regular_file_atomic_no_symlink(
             }
         }
         let orig_uid = target_meta.uid();
-        let orig_gid = target_meta.gid();
-        let orig_mode = target_meta.mode();
-        let desired_mode = desired_perms.mode();
-        verify_regular_file_mode_and_owner_safe(
-            &safe_target,
-            orig_uid,
-            orig_gid,
-            orig_mode,
-            expected_uid,
-            None,
-        )?;
-        verify_regular_file_mode_and_owner_safe(
-            &safe_target,
-            orig_uid,
-            orig_gid,
-            desired_mode,
-            expected_uid,
-            None,
-        )?;
-        (cur_id, orig_uid, orig_gid, orig_mode, desired_mode)
+        let orig_mode = target_meta.mode() & 0o7777;
+        // R47-P1-2: Reject ANY destination permission drift before staging!
+        if let Some(exp_mode_raw) = expected_dest_mode {
+            let exp_mode = exp_mode_raw & 0o7777;
+            if orig_mode != exp_mode {
+                return Err(RefinementError::new(
+                    E_PROPAGATE_DEST_PERMS_CHANGED,
+                    format!(
+                        "destination {} changed permissions from {:04o} to {:04o} before staging",
+                        safe_target.display(),
+                        exp_mode,
+                        orig_mode
+                    ),
+                ));
+            }
+        }
+        if let Some(exp_perms) = explicit_perms {
+            let desired_mode = exp_perms.mode() & 0o7777;
+            if desired_mode != orig_mode {
+                return Err(RefinementError::new(
+                    E_PROPAGATE_DEST_PERMS_CHANGED,
+                    format!(
+                        "destination {} current permissions {:04o} disagree with planned permissions {:04o} before staging",
+                        safe_target.display(),
+                        orig_mode,
+                        desired_mode
+                    ),
+                ));
+            }
+        }
+        // R47-P1-1: Fail closed unless destination is owned by `expected_uid`, has zero special
+        // bits (`0o7000`), and is strictly owner-only (`(mode & 0o077) == 0`).
+        verify_regular_file_mode_and_owner_safe(&safe_target, orig_uid, orig_mode, expected_uid)?;
+        (cur_id, orig_uid, orig_mode & 0o700)
     };
+
+    // R47-P2-1: Pre-staging `O_NOFOLLOW` destination content BLAKE3 verification so concurrent
+    // in-place edits between planning and apply fail closed instead of silently being overwritten!
+    if let Some(expected_digest) = expected_dest_blake3 {
+        let mut read_opts = std::fs::OpenOptions::new();
+        read_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let o_nofollow = unix_o_nofollow_required()?;
+            read_opts.custom_flags(o_nofollow);
+        }
+        let mut cur_file = read_opts.open(&safe_target).map_err(|e| {
+            #[cfg(unix)]
+            if is_eloop_io_error(&e) {
+                return RefinementError::new(
+                    E_PROPAGATE_SYMLINK_FORBIDDEN,
+                    format!(
+                        "refusing to follow symlink while verifying destination {}: {e}",
+                        safe_target.display()
+                    ),
+                );
+            }
+            RefinementError::new(
+                "E_IO",
+                format!(
+                    "failed opening destination {} for pre-stage digest verification: {e}",
+                    safe_target.display()
+                ),
+            )
+        })?;
+        let cur_fd_meta = cur_file.metadata().map_err(|e| {
+            RefinementError::new(
+                "E_IO",
+                format!(
+                    "failed stating open destination descriptor {}: {e}",
+                    safe_target.display()
+                ),
+            )
+        })?;
+        if !cur_fd_meta.is_file() {
+            return Err(RefinementError::new(
+                E_PROPAGATE_SYMLINK_FORBIDDEN,
+                format!(
+                    "open destination descriptor {} is not a regular file",
+                    safe_target.display()
+                ),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let cur_fd_id = (cur_fd_meta.dev(), cur_fd_meta.ino());
+            let required_id = expected_dest_identity.unwrap_or(orig_dev_ino);
+            if cur_fd_id != required_id {
+                return Err(RefinementError::new(
+                    E_PROPAGATE_DEST_IDENTITY_CHANGED,
+                    format!(
+                        "destination {} changed (dev, ino) from {:?} to {:?} during pre-stage digest check",
+                        safe_target.display(),
+                        required_id,
+                        cur_fd_id
+                    ),
+                ));
+            }
+            let cur_fd_mode = cur_fd_meta.mode() & 0o7777;
+            if cur_fd_mode != staged_mode {
+                return Err(RefinementError::new(
+                    E_PROPAGATE_DEST_PERMS_CHANGED,
+                    format!(
+                        "destination {} changed permissions from {:04o} to {:04o} during pre-stage digest check",
+                        safe_target.display(),
+                        staged_mode,
+                        cur_fd_mode
+                    ),
+                ));
+            }
+            verify_regular_file_mode_and_owner_safe(
+                &safe_target,
+                cur_fd_meta.uid(),
+                cur_fd_mode,
+                expected_uid,
+            )?;
+        }
+        let mut cur_bytes = Vec::new();
+        cur_file.read_to_end(&mut cur_bytes).map_err(|e| {
+            RefinementError::new(
+                "E_IO",
+                format!(
+                    "failed reading destination {} for pre-stage digest verification: {e}",
+                    safe_target.display()
+                ),
+            )
+        })?;
+        let actual_digest = blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, &cur_bytes);
+        if actual_digest != expected_digest {
+            return Err(RefinementError::new(
+                E_PROPAGATE_DEST_CONTENT_CHANGED,
+                format!(
+                    "destination {} content changed before staging (expected blake3 {}, observed {})",
+                    safe_target.display(),
+                    expected_digest,
+                    actual_digest
+                ),
+            ));
+        }
+    }
 
     let file_name_str = file_name.to_string_lossy();
     let tmp_path = parent_canon.join(format!(
@@ -8519,7 +8711,8 @@ fn write_regular_file_atomic_no_symlink(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        open_opts.mode(0o600);
+        let o_nofollow = unix_o_nofollow_required()?;
+        open_opts.mode(0o600).custom_flags(o_nofollow);
     }
     let mut tmp_file = open_opts.open(&tmp_path).map_err(|e| {
         RefinementError::new(
@@ -8529,7 +8722,7 @@ fn write_regular_file_atomic_no_symlink(
     })?;
 
     #[cfg(unix)]
-    let (effective_uid, tmp_gid, expected_tmp_id) = {
+    let (effective_uid, expected_tmp_id) = {
         use std::os::unix::fs::MetadataExt as _;
         let tmp_meta = tmp_file.metadata().map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
@@ -8538,11 +8731,7 @@ fn write_regular_file_atomic_no_symlink(
                 format!("failed stating open temp file {}: {e}", tmp_path.display()),
             )
         })?;
-        (
-            tmp_meta.uid(),
-            tmp_meta.gid(),
-            (tmp_meta.dev(), tmp_meta.ino()),
-        )
+        (tmp_meta.uid(), (tmp_meta.dev(), tmp_meta.ino()))
     };
     let cleanup_tmp = || {
         #[cfg(unix)]
@@ -8551,8 +8740,8 @@ fn write_regular_file_atomic_no_symlink(
         let _ = std::fs::remove_file(&tmp_path);
     };
 
-    // R45-P1-1 & R46-P1-2: Verify parent directory chain AND authoritative GID/ACL/owner/mode
-    // non-widening against the newly created `0o600` temp inode BEFORE calling `set_permissions`!
+    // R45-P1-1 & R47-P1-1: Verify parent directory chain and effective UID of the newly created
+    // `0o600` temp inode BEFORE writing/setting permissions!
     #[cfg(unix)]
     {
         if effective_uid != expected_uid {
@@ -8576,32 +8765,28 @@ fn write_regular_file_atomic_no_symlink(
         if let Err(err) = verify_regular_file_mode_and_owner_safe(
             &safe_target,
             orig_uid,
-            orig_gid,
-            orig_mode,
+            staged_mode,
             effective_uid,
-            Some(tmp_gid),
-        ) {
-            cleanup_tmp();
-            return Err(err);
-        }
-        if let Err(err) = verify_regular_file_mode_and_owner_safe(
-            &safe_target,
-            orig_uid,
-            orig_gid,
-            desired_mode,
-            effective_uid,
-            Some(tmp_gid),
         ) {
             cleanup_tmp();
             return Err(err);
         }
     }
 
-    // R45-P1-1: Write bytes, restore permissions STRICTLY through the open `File` fd (`fchmod`,
-    // NEVER pathname `std::fs::set_permissions`), and `sync_all()` while `tmp_file` is open!
+    // R45-P1-1: Write bytes, restore exact verified owner-only permissions STRICTLY through the
+    // open `File` fd (`fchmod`, NEVER pathname `std::fs::set_permissions`), and `sync_all()` while
+    // `tmp_file` is open!
+    #[cfg(unix)]
+    let staged_perms = {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::Permissions::from_mode(staged_mode & 0o700)
+    };
+    #[cfg(not(unix))]
+    let staged_perms = desired_perms;
+
     if let Err(e) = tmp_file
         .write_all(bytes)
-        .and_then(|()| tmp_file.set_permissions(desired_perms))
+        .and_then(|()| tmp_file.set_permissions(staged_perms))
         .and_then(|()| tmp_file.sync_all())
     {
         cleanup_tmp();
@@ -8614,12 +8799,38 @@ fn write_regular_file_atomic_no_symlink(
         ));
     }
 
-    // R45-P1-1: Re-verify parent directory safety, parent `(dev, ino)`, AND confirm `&tmp_path`
-    // still resolves (without following symlinks) to our exact open `tmp_file` `(dev, ino)` right
+    // R45-P1-1 & R47-P1-1 & R47-P1-2: Confirm open temp fd carries the exact verified owner-only
+    // mode, re-verify parent directory safety and `(dev, ino)`, AND confirm `&tmp_path` still
+    // resolves (without following symlinks) to our exact open `tmp_file` `(dev, ino)` right
     // before atomic rename!
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
+        match tmp_file.metadata() {
+            Ok(fd_m) if (fd_m.mode() & 0o7777) == (staged_mode & 0o700) => {}
+            Ok(fd_m) => {
+                cleanup_tmp();
+                return Err(RefinementError::new(
+                    E_PROPAGATE_DEST_PERMS_CHANGED,
+                    format!(
+                        "staged temp file {} mode {:04o} disagrees with verified owner-only mode {:04o}",
+                        tmp_path.display(),
+                        fd_m.mode() & 0o7777,
+                        staged_mode & 0o700
+                    ),
+                ));
+            }
+            Err(e) => {
+                cleanup_tmp();
+                return Err(RefinementError::new(
+                    "E_IO",
+                    format!(
+                        "failed fstat on staged temp file {} before rename: {e}",
+                        tmp_path.display()
+                    ),
+                ));
+            }
+        }
         if let Err(err) =
             verify_safe_parent_dir_chain(&parent_canon, required_root_canon, Some(effective_uid))
         {
@@ -8716,13 +8927,40 @@ fn write_regular_file_atomic_no_symlink(
                 ),
             ));
         }
+        // R47-P1-2: Reject ANY destination permission drift immediately before `fs::rename`!
+        let final_dest_mode = dest_meta.mode() & 0o7777;
+        if let Some(exp_mode_raw) = expected_dest_mode {
+            let exp_mode = exp_mode_raw & 0o7777;
+            if final_dest_mode != exp_mode {
+                cleanup_tmp();
+                return Err(RefinementError::new(
+                    E_PROPAGATE_DEST_PERMS_CHANGED,
+                    format!(
+                        "destination {} changed permissions from {:04o} to {:04o} immediately before rename",
+                        safe_target.display(),
+                        exp_mode,
+                        final_dest_mode
+                    ),
+                ));
+            }
+        }
+        if final_dest_mode != staged_mode {
+            cleanup_tmp();
+            return Err(RefinementError::new(
+                E_PROPAGATE_DEST_PERMS_CHANGED,
+                format!(
+                    "destination {} permissions {:04o} disagree with staged mode {:04o} immediately before rename",
+                    safe_target.display(),
+                    final_dest_mode,
+                    staged_mode
+                ),
+            ));
+        }
         if let Err(err) = verify_regular_file_mode_and_owner_safe(
             &safe_target,
             dest_meta.uid(),
-            dest_meta.gid(),
-            dest_meta.mode(),
+            final_dest_mode,
             effective_uid,
-            Some(tmp_gid),
         ) {
             cleanup_tmp();
             return Err(err);
@@ -8742,6 +8980,7 @@ fn write_regular_file_atomic_no_symlink(
     #[cfg(not(unix))]
     let new_identity = {
         let _ = expected_dest_identity;
+        let _ = expected_dest_mode;
         let _ = expected_uid;
         None
     };
@@ -8834,9 +9073,9 @@ fn rewrite_line_hash_sites(
     line_no: u32,
     from_hex: &str,
     to_hex: &str,
-) -> (String, Vec<FileSiteDiff>) {
+) -> (String, Vec<FileSiteDiff>, Option<FileLineDiff>) {
     if line.trim_start().starts_with('#') {
-        return (line.to_string(), Vec::new());
+        return (line.to_string(), Vec::new(), None);
     }
 
     let bytes = line.as_bytes();
@@ -8929,12 +9168,15 @@ fn rewrite_line_hash_sites(
             };
             if let Some(site_kind) = kind {
                 let site_hex_lower = site_hex_raw.to_ascii_lowercase();
-                if site_hex_lower.len() >= 8
+                let hex_len = site_hex_lower.len();
+                // R47-P2-4: Enforce `8 <= hex_len <= 64` (matching `nssa_module.rs` max 64 hex
+                // chars) so overlong 65+ hex tokens beginning with `from_hex` are NEVER rewritten!
+                if (8..=64).contains(&hex_len)
                     && (from_hex.starts_with(&site_hex_lower)
                         || site_hex_lower.starts_with(from_hex))
                 {
-                    let repl_hex = if site_hex_lower.len() < to_hex.len() {
-                        &to_hex[..site_hex_lower.len()]
+                    let repl_hex = if hex_len < to_hex.len() {
+                        &to_hex[..hex_len]
                     } else {
                         to_hex
                     };
@@ -8950,8 +9192,6 @@ fn rewrite_line_hash_sites(
                             kind: site_kind.to_string(),
                             old_ref,
                             new_ref,
-                            old_line: line.to_string(),
-                            new_line: String::new(),
                         });
                     }
                 }
@@ -8983,19 +9223,30 @@ fn rewrite_line_hash_sites(
     }
 
     if diffs.is_empty() {
-        return (line.to_string(), diffs);
+        return (line.to_string(), diffs, None);
     }
 
     new_code.push_str(&line[last_copied..]);
-    for d in &mut diffs {
-        d.new_line = new_code.clone();
-    }
-    (new_code, diffs)
+    // R47-P2-6: Store each modified line's `old_line`/`new_line` ONCE (`O(L + k)` linear storage).
+    let columns: Vec<u32> = diffs.iter().map(|d| d.col).collect();
+    let line_diff = FileLineDiff {
+        line: line_no,
+        columns,
+        site_count: diffs.len(),
+        old_line: line.to_string(),
+        new_line: new_code.clone(),
+    };
+    (new_code, diffs, Some(line_diff))
 }
 
-fn rewrite_nssa_source(src: &str, from_hex: &str, to_hex: &str) -> (String, Vec<FileSiteDiff>) {
+fn rewrite_nssa_source(
+    src: &str,
+    from_hex: &str,
+    to_hex: &str,
+) -> (String, Vec<FileSiteDiff>, Vec<FileLineDiff>) {
     let mut out = String::with_capacity(src.len());
     let mut all_diffs = Vec::new();
+    let mut modified_lines = Vec::new();
 
     for (line_no, segment) in (1u32..).zip(src.split_inclusive('\n')) {
         let (body, ending) = if let Some(b) = segment.strip_suffix("\r\n") {
@@ -9005,19 +9256,24 @@ fn rewrite_nssa_source(src: &str, from_hex: &str, to_hex: &str) -> (String, Vec<
         } else {
             (segment, "")
         };
-        let (rewritten, diffs) = rewrite_line_hash_sites(body, line_no, from_hex, to_hex);
+        let (rewritten, diffs, line_diff) = rewrite_line_hash_sites(body, line_no, from_hex, to_hex);
         out.push_str(&rewritten);
         out.push_str(ending);
         all_diffs.extend(diffs);
+        if let Some(ld) = line_diff {
+            modified_lines.push(ld);
+        }
     }
 
-    (out, all_diffs)
+    (out, all_diffs, modified_lines)
 }
 
 struct PendingSourceWrite {
     bound: BoundRegularFile,
     orig: String,
+    orig_dest_blake3: String,
     rewritten: String,
+    rewritten_dest_blake3: String,
 }
 
 struct WrittenSourceRollback<'a> {
@@ -9025,6 +9281,9 @@ struct WrittenSourceRollback<'a> {
     orig_bytes: &'a [u8],
     orig_perms: std::fs::Permissions,
     new_identity: Option<(u64, u64)>,
+    #[cfg(unix)]
+    expected_mode: u32,
+    written_dest_blake3: &'a str,
 }
 
 /// Rolls back previously written `.nssa` source files in reverse order without discarding any
@@ -9042,12 +9301,18 @@ fn rollback_written_sources(
 
     let mut rollback_errors: Vec<String> = Vec::new();
     for rb in written_sources.iter().rev() {
+        #[cfg(unix)]
+        let rb_expected_mode = Some(rb.expected_mode);
+        #[cfg(not(unix))]
+        let rb_expected_mode = None;
         if let Err(rb_err) = write_regular_file_atomic_no_symlink(
             &rb.bound.bound_path,
             Some(root_canon),
             rb.orig_bytes,
             Some(&rb.orig_perms),
             rb.new_identity,
+            rb_expected_mode,
+            Some(rb.written_dest_blake3),
         ) {
             rollback_errors.push(format!(
                 "{}: {}: {}",
@@ -9102,6 +9367,7 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
     // via safe `O_NOFOLLOW` descriptor read before parsing JSON — never re-resolve raw `args.ns_path`!
     let my_uid = current_propagate_effective_uid()?;
     let ns_bound = open_bound_regular_file_no_symlink(&args.ns_path, None, Some(my_uid))?;
+    let ns_orig_dest_blake3 = blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, &ns_bound.bytes);
     #[cfg(unix)]
     verify_safe_parent_dir_chain(&ns_bound.parent_canon, Some(&ns_bound.parent_canon), Some(my_uid))?;
 
@@ -9136,7 +9402,8 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
             .strip_prefix('#')
             .unwrap_or(binding.hash.trim())
             .to_ascii_lowercase();
-        let matched = cur_norm.len() >= 8
+        let matched = (8..=64).contains(&cur_norm.len())
+            && cur_norm.bytes().all(|b| b.is_ascii_hexdigit())
             && (cur_norm == from_hex
                 || cur_norm.starts_with(&from_hex)
                 || from_hex.starts_with(&cur_norm));
@@ -9163,11 +9430,13 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
     let mut file_diffs: Vec<FileDiff> = Vec::new();
     let mut pending_writes: Vec<PendingSourceWrite> = Vec::new();
 
-    // R46-P2-3: Confine source reads in BOTH `--dry-run` AND `--apply` modes via
+    // R46-P2-3 & R47-P2-5: Confine source reads in BOTH `--dry-run` AND `--apply` modes via
     // `open_bound_regular_file_no_symlink` (`verify_safe_parent_dir_chain` + `O_NOFOLLOW` +
-    // `(dev, ino)` verification BEFORE reading bytes)!
+    // `(dev, ino)` verification BEFORE reading bytes) and enforce strictly injective canonical
+    // relative receipt paths!
     for file_path in &nssa_files {
         let bound = open_bound_regular_file_no_symlink(file_path, Some(&root_canon), Some(my_uid))?;
+        let rel_path = canonical_relative_receipt_path(&root_canon, &bound.bound_path)?;
         let orig = String::from_utf8(bound.bytes.clone()).map_err(|e| {
             RefinementError::new(
                 "E_IO",
@@ -9177,26 +9446,27 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
                 ),
             )
         })?;
-        let (rewritten, replacements) = rewrite_nssa_source(&orig, &from_hex, &to_hex);
+        let (rewritten, replacements, modified_lines) =
+            rewrite_nssa_source(&orig, &from_hex, &to_hex);
         if !replacements.is_empty() {
-            let rel_path = bound
-                .bound_path
-                .strip_prefix(&root_canon)
-                .unwrap_or(&bound.bound_path)
-                .to_string_lossy()
-                .replace('\\', "/");
             let old_blake3 = blake3_domain("noble-nssa-file/v1", orig.as_bytes());
             let new_blake3 = blake3_domain("noble-nssa-file/v1", rewritten.as_bytes());
+            let orig_dest_blake3 = blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, &bound.bytes);
+            let rewritten_dest_blake3 =
+                blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, rewritten.as_bytes());
             file_diffs.push(FileDiff {
                 path: rel_path,
                 old_blake3,
                 new_blake3,
                 replacements,
+                modified_lines,
             });
             pending_writes.push(PendingSourceWrite {
                 bound,
                 orig,
+                orig_dest_blake3,
                 rewritten,
+                rewritten_dest_blake3,
             });
         }
     }
@@ -9205,10 +9475,10 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
     let total_changes = namespace_updates.len() + total_site_replacements;
 
     if args.apply && total_changes > 0 {
-        // R43-P2-4, R45-P1-1, R46-P1-1, R46-P1-2, R46-P2-1:
+        // R43-P2-4, R45-P1-1, R46-P1-1, R47-P1-1, R47-P1-2, R47-P2-1:
         // Preflight ALL bound source targets AND the bound namespace manifest (owner UID,
-        // non-group/world-writable, non-setgid parent dir chain, and target mode/group-ACL
-        // non-widening) BEFORE modifying ANY file on disk!
+        // non-group/world-writable, non-setgid parent dir chain, and strictly owner-only
+        // `(mode & 0o077) == 0` target mode) BEFORE acquiring the lock or modifying ANY file!
         for pending in &pending_writes {
             if pending.bound.parent_canon.join(&pending.bound.file_name) != pending.bound.bound_path
             {
@@ -9231,10 +9501,8 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
                 verify_regular_file_mode_and_owner_safe(
                     &pending.bound.bound_path,
                     pending.bound.uid,
-                    pending.bound.gid,
                     pending.bound.mode,
                     my_uid,
-                    None,
                 )?;
             }
         }
@@ -9259,10 +9527,8 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
                 verify_regular_file_mode_and_owner_safe(
                     &ns_bound.bound_path,
                     ns_bound.uid,
-                    ns_bound.gid,
                     ns_bound.mode,
                     my_uid,
-                    None,
                 )?;
             }
             let mut rendered = serde_json::to_string_pretty(&manifest).map_err(|e| {
@@ -9277,6 +9543,12 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
             None
         };
 
+        // R47-P2-1: Acquire exclusive advisory `ManifestFileLock` on `ns_bound.bound_path` and
+        // hold it across ALL source writes, manifest publication, and rollback!
+        let _ns_lock =
+            ManifestFileLock::acquire(&ns_bound.bound_path, 100, Duration::from_millis(20))
+                .map_err(|e| RefinementError::new(e.code, e.message))?;
+
         let mut written_sources: Vec<WrittenSourceRollback<'_>> =
             Vec::with_capacity(pending_writes.len());
         for pending in &pending_writes {
@@ -9284,12 +9556,18 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
             let expected_id = Some((pending.bound.dev, pending.bound.ino));
             #[cfg(not(unix))]
             let expected_id = None;
+            #[cfg(unix)]
+            let expected_mode = Some(pending.bound.mode & 0o7777);
+            #[cfg(not(unix))]
+            let expected_mode = None;
             match write_regular_file_atomic_no_symlink(
                 &pending.bound.bound_path,
                 Some(&root_canon),
                 pending.rewritten.as_bytes(),
                 Some(&pending.bound.perms),
                 expected_id,
+                expected_mode,
+                Some(pending.orig_dest_blake3.as_str()),
             ) {
                 Ok(outcome) => {
                     written_sources.push(WrittenSourceRollback {
@@ -9297,6 +9575,9 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
                         orig_bytes: pending.orig.as_bytes(),
                         orig_perms: outcome.orig_perms,
                         new_identity: outcome.new_identity,
+                        #[cfg(unix)]
+                        expected_mode: pending.bound.mode & 0o7777,
+                        written_dest_blake3: pending.rewritten_dest_blake3.as_str(),
                     });
                 }
                 Err(err) => {
@@ -9310,12 +9591,18 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
             let ns_expected_id = Some((ns_bound.dev, ns_bound.ino));
             #[cfg(not(unix))]
             let ns_expected_id = None;
+            #[cfg(unix)]
+            let ns_expected_mode = Some(ns_bound.mode & 0o7777);
+            #[cfg(not(unix))]
+            let ns_expected_mode = None;
             if let Err(err) = write_regular_file_atomic_no_symlink(
                 &ns_bound.bound_path,
                 Some(&ns_bound.parent_canon),
                 rendered_ns.as_bytes(),
                 Some(&ns_bound.perms),
                 ns_expected_id,
+                ns_expected_mode,
+                Some(ns_orig_dest_blake3.as_str()),
             ) {
                 return Err(rollback_written_sources(&written_sources, &root_canon, err));
             }
@@ -9337,6 +9624,7 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
         "status": "ok",
         "schema": PROPAGATION_RECEIPT_SCHEMA,
         "confinement_model": PROPAGATE_CONFINEMENT_MODEL,
+        "writer_serialization": PROPAGATE_WRITER_SERIALIZATION,
         "mode": if args.apply { "apply" } else { "dry-run" },
         "applied": args.apply && total_changes > 0,
         "idempotent_noop": total_changes == 0,
@@ -9361,6 +9649,18 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
 mod tests {
     use super::*;
     use noble_ssa::ir::X86_64_TRIPLE;
+
+    fn set_mode_0600(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+    }
 
     fn assert_conditional_numeric_preflight_ok(res: &Value) {
         assert_eq!(res["status"], "ok");
@@ -10083,7 +10383,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         )
         .unwrap();
 
-        // Dry-run must NOT modify files
+        // Dry-run must NOT modify files (and works on default 0o644 repo files!)
         let dry = run_propagate_hash(&PropagateHashArgs {
             ns_path: ns_path.clone(),
             from_hash: h_old.to_string(),
@@ -10099,6 +10399,11 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         assert!(std::fs::read_to_string(&f1)
             .unwrap()
             .contains(&format!("call #{h_old}")));
+
+        // R47-P1-1: `--apply` requires strictly owner-only permissions (`0o600`).
+        set_mode_0600(&ns_path);
+        set_mode_0600(&f1);
+        set_mode_0600(&f2);
 
         // Apply must match dry-run receipt bit-for-bit and update files + history[]
         let applied = run_propagate_hash(&PropagateHashArgs {
@@ -14401,6 +14706,7 @@ fn dyn_slice(buf.u8 %in, buf %out, %n: i64) -> i64 {
             }
         });
         std::fs::write(&ns_path, serde_json::to_string_pretty(&ns_json).unwrap()).unwrap();
+        set_mode_0600(&ns_path);
 
         // In-tree regular file (with UTF-8 comment too!) MUST be updated cleanly.
         let in_tree_file = src_dir.join("in_tree.nssa");
@@ -14408,6 +14714,7 @@ fn dyn_slice(buf.u8 %in, buf %out, %n: i64) -> i64 {
             "// UTF-8 comment λ∀∃🚀\nfn caller(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n"
         );
         std::fs::write(&in_tree_file, &in_tree_orig).unwrap();
+        set_mode_0600(&in_tree_file);
 
         // Outside files referenced via (a) symlinked `.nssa` file AND (b) symlinked subdirectory!
         let outside_file = outside_dir.join("secret_outside.nssa");
@@ -14861,15 +15168,20 @@ fn add_one(%x: i64) -> i64 {
             .unwrap()
         );
         std::fs::write(&ns_path, &ns_orig).unwrap();
+        set_mode_0600(&ns_path);
 
+        let sub_dir = src_dir.join("z_sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
         let file_a = src_dir.join("a.nssa");
-        let file_b = src_dir.join("b.nssa");
+        let file_b = sub_dir.join("b.nssa");
         let orig_a = format!("fn a(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n");
         let orig_b = format!("fn b(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n");
         std::fs::write(&file_a, &orig_a).unwrap();
         std::fs::write(&file_b, &orig_b).unwrap();
+        set_mode_0600(&file_a);
+        set_mode_0600(&file_b);
 
-        // 1. Dry-run exposes honest confinement_model!
+        // 1. Dry-run exposes honest confinement_model + writer_serialization!
         let dry = run_propagate_hash(&PropagateHashArgs {
             ns_path: ns_path.clone(),
             from_hash: h_old.to_string(),
@@ -14879,10 +15191,12 @@ fn add_one(%x: i64) -> i64 {
         })
         .unwrap();
         assert_eq!(dry["confinement_model"], PROPAGATE_CONFINEMENT_MODEL);
+        assert_eq!(dry["writer_serialization"], PROPAGATE_WRITER_SERIALIZATION);
 
-        // 2. Make `ns_dir` read-only (0o555) so source writes succeed FIRST, then `noble-ns.json`
-        //    temp-file creation fails -> BOTH source files MUST roll back cleanly to `orig_a`/`orig_b`!
-        std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // 2. Make `z_sub` read-only (0o555) so `a.nssa` writes FIRST while holding the advisory
+        //    manifest lock, then `z_sub/b.nssa` temp-file creation fails -> `a.nssa` MUST roll
+        //    back cleanly to `orig_a` and `noble-ns.json` MUST remain untouched!
+        std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let res_fail = run_propagate_hash(&PropagateHashArgs {
             ns_path: ns_path.clone(),
             from_hash: h_old.to_string(),
@@ -14891,19 +15205,19 @@ fn add_one(%x: i64) -> i64 {
             apply: true,
         });
         // Restore permissions immediately so TempDirGuard cleans up cleanly even on assertion failure!
-        std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let err = res_fail.expect_err("read-only manifest dir MUST fail apply");
+        let err = res_fail.expect_err("read-only source subdir MUST fail apply and roll back");
         assert_eq!(err.code, "E_IO");
         assert_eq!(
             std::fs::read_to_string(&file_a).unwrap(),
             orig_a,
-            "a.nssa MUST be rolled back when manifest write fails"
+            "a.nssa MUST be rolled back when later source write fails"
         );
         assert_eq!(
             std::fs::read_to_string(&file_b).unwrap(),
             orig_b,
-            "b.nssa MUST be rolled back when manifest write fails"
+            "z_sub/b.nssa MUST remain untouched on failure"
         );
         assert_eq!(
             std::fs::read_to_string(&ns_path).unwrap(),
@@ -14911,7 +15225,8 @@ fn add_one(%x: i64) -> i64 {
             "noble-ns.json MUST remain untouched on failure"
         );
 
-        // 3. With writable `ns_dir`, `--apply` succeeds and exposes `confinement_model`!
+        // 3. With writable `z_sub`, `--apply` succeeds and exposes `confinement_model` +
+        //    `writer_serialization`!
         let ok = run_propagate_hash(&PropagateHashArgs {
             ns_path: ns_path.clone(),
             from_hash: h_old.to_string(),
@@ -14922,6 +15237,7 @@ fn add_one(%x: i64) -> i64 {
         .unwrap();
         assert_eq!(ok["applied"], true);
         assert_eq!(ok["confinement_model"], PROPAGATE_CONFINEMENT_MODEL);
+        assert_eq!(ok["writer_serialization"], PROPAGATE_WRITER_SERIALIZATION);
         assert!(std::fs::read_to_string(&file_a).unwrap().contains(h_new));
         assert!(std::fs::read_to_string(&file_b).unwrap().contains(h_new));
         assert!(std::fs::read_to_string(&ns_path).unwrap().contains(h_new));
@@ -15218,7 +15534,7 @@ ret:
         std::fs::write(&ns_path, &ns_orig).unwrap();
         std::fs::set_permissions(&ns_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        let f = src_dir.join("secret.nssa");
+        let f = src_dir.join("a_secret.nssa");
         let orig_src = format!(
             "fn caller(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n"
         );
@@ -15229,8 +15545,15 @@ ret:
             0o600
         );
 
-        // 1. Rollback path (read-only `ns_dir`) MUST restore BOTH original bytes AND `0o600` mode!
-        std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_sub = src_dir.join("z_ro_sub");
+        std::fs::create_dir_all(&ro_sub).unwrap();
+        let f_sub = ro_sub.join("b.nssa");
+        std::fs::write(&f_sub, &orig_src).unwrap();
+        std::fs::set_permissions(&f_sub, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 1. Rollback path (read-only `z_ro_sub` fails AFTER `a_secret.nssa` is written while
+        //    holding the manifest lock) MUST restore BOTH original bytes AND `0o600` mode!
+        std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
         let err = run_propagate_hash(&PropagateHashArgs {
             ns_path: ns_path.clone(),
             from_hash: h_old.to_string(),
@@ -15238,8 +15561,8 @@ ret:
             dir_path: src_dir.clone(),
             apply: true,
         })
-        .expect_err("read-only ns_dir MUST trigger rollback");
-        std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        .expect_err("read-only z_ro_sub MUST trigger rollback");
+        std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(err.code, "E_IO");
         assert_eq!(std::fs::read_to_string(&f).unwrap(), orig_src);
         assert_eq!(
@@ -15366,11 +15689,12 @@ ret:
         std::fs::create_dir_all(&inner).unwrap();
         let f = inner.join("a.nssa");
         std::fs::write(&f, "orig\n").unwrap();
+        set_mode_0600(&f);
         std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o777)).unwrap();
 
         let err_anc =
-            write_regular_file_atomic_no_symlink(&f, Some(&inner), b"new\n", None, None)
+            write_regular_file_atomic_no_symlink(&f, Some(&inner), b"new\n", None, None, Some(0o600), None)
                 .unwrap_err();
         std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(err_anc.code, E_PROPAGATE_UNSAFE_PARENT_DIR);
@@ -15518,6 +15842,7 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             ),
         )
         .unwrap();
+        set_mode_0600(&ns_path);
 
         let salt_line = format!(
             "type Tag = \" call #{h_old} |> #{h_old} slice.map #{h_old} \\\" call #{h_old} \\\" \" i64"
@@ -15536,6 +15861,7 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
 
         let f = src_dir.join("nominal.nssa");
         std::fs::write(&f, &orig_src).unwrap();
+        set_mode_0600(&f);
 
         let res = run_propagate_hash(&PropagateHashArgs {
             ns_path,
@@ -15622,6 +15948,8 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             b"should-not-overwrite\n",
             Some(&bound.perms),
             Some((bound.dev, bound.ino)),
+            Some(bound.mode & 0o7777),
+            Some(&blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, &bound.bytes)),
         )
         .expect_err("swapped destination inode MUST fail closed");
         assert_eq!(err_id.code, E_PROPAGATE_DEST_IDENTITY_CHANGED);
@@ -15661,32 +15989,33 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
 
         // 1. Unit check of `verify_regular_file_mode_and_owner_safe`:
         let p = Path::new("/tmp/check.nssa");
-        // Rejects mismatched owner UID, special bits, group/world-writable, group-exclusive, and
-        // GID mismatch on any non-owner-accessible mode (`0o644`, `0o604`).
-        for (uid, gid, mode, exp_uid, tmp_gid) in [
-            (1001, 100, 0o600, 1000, Some(100)),
-            (1000, 100, 0o4600, 1000, Some(100)),
-            (1000, 100, 0o2644, 1000, Some(100)),
-            (1000, 100, 0o1644, 1000, Some(100)),
-            (1000, 100, 0o664, 1000, Some(100)),
-            (1000, 100, 0o666, 1000, Some(100)),
-            (1000, 100, 0o646, 1000, Some(100)),
-            (1000, 100, 0o640, 1000, Some(100)),
-            (1000, 100, 0o750, 1000, Some(100)),
-            (1000, 100, 0o644, 1000, Some(200)),
-            (1000, 100, 0o604, 1000, Some(200)),
+        // Rejects mismatched owner UID and special bits (`0o7000`) with
+        // `E_PROPAGATE_GROUP_ACCESS_WIDENING`.
+        for (uid, mode, exp_uid) in [
+            (1001, 0o600, 1000),
+            (1000, 0o4600, 1000),
+            (1000, 0o2644, 1000),
+            (1000, 0o1644, 1000),
         ] {
-            let err = verify_regular_file_mode_and_owner_safe(p, uid, gid, mode, exp_uid, tmp_gid)
-                .expect_err("unsafe mode/owner/gid MUST fail closed");
+            let err = verify_regular_file_mode_and_owner_safe(p, uid, mode, exp_uid)
+                .expect_err("unsafe owner/special mode MUST fail closed");
             assert_eq!(err.code, E_PROPAGATE_GROUP_ACCESS_WIDENING);
         }
-        // Allows `0o600` (even if GID differs, since ACL_MASK == 0 and other == 0) and `0o644`
-        // when `orig_gid == tmp_gid`.
-        verify_regular_file_mode_and_owner_safe(p, 1000, 100, 0o600, 1000, Some(200)).unwrap();
-        verify_regular_file_mode_and_owner_safe(p, 1000, 100, 0o644, 1000, Some(100)).unwrap();
+        // R47-P1-1: Rejects ALL non-owner-accessible modes (`(mode & 0o077) != 0`, including
+        // `0o644`, `0o640`, `0o664`, `0o666`, `0o646`, `0o750`, `0o755`, `0o604`) with
+        // `E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN`!
+        for mode in [0o644u32, 0o640, 0o664, 0o666, 0o646, 0o750, 0o755, 0o604] {
+            let err = verify_regular_file_mode_and_owner_safe(p, 1000, mode, 1000)
+                .expect_err("non-owner-accessible mode MUST fail closed");
+            assert_eq!(err.code, E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN);
+        }
+        // Allows strictly owner-only modes (`0o600`, `0o400`, `0o700`).
+        for mode in [0o600u32, 0o400, 0o700] {
+            verify_regular_file_mode_and_owner_safe(p, 1000, mode, 1000).unwrap();
+        }
 
-        // 2. A `0o640` `.nssa` file MUST fail closed with `E_PROPAGATE_GROUP_ACCESS_WIDENING` in
-        //    preflight BEFORE modifying ANY file (including an earlier `0o600` file or manifest)!
+        // 2. Both `0o640` AND `0o644` `.nssa` / `noble-ns.json` files MUST fail closed with
+        //    `E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN` in preflight BEFORE modifying ANY file!
         let tmp = TempDirGuard::new("noble_r47_p1_2_0640").unwrap();
         let src_dir = tmp.path.join("src");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -15704,42 +16033,46 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         std::fs::set_permissions(&ns_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let f_ok = src_dir.join("a_owner_only.nssa");
-        let f_640 = src_dir.join("b_group_only.nssa");
+        let f_bad = src_dir.join("b_non_owner.nssa");
         let orig_a = format!("fn a(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n");
         let orig_b = format!("fn b(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n");
         std::fs::write(&f_ok, &orig_a).unwrap();
-        std::fs::write(&f_640, &orig_b).unwrap();
+        std::fs::write(&f_bad, &orig_b).unwrap();
         std::fs::set_permissions(&f_ok, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::set_permissions(&f_640, std::fs::Permissions::from_mode(0o640)).unwrap();
 
-        let err_640 = run_propagate_hash(&PropagateHashArgs {
-            ns_path: ns_path.clone(),
-            from_hash: h_old.to_string(),
-            to_hash: h_new.to_string(),
-            dir_path: src_dir.clone(),
-            apply: true,
-        })
-        .expect_err("0o640 .nssa file MUST fail closed before touching any file");
-        assert_eq!(err_640.code, E_PROPAGATE_GROUP_ACCESS_WIDENING);
-        assert_eq!(std::fs::read_to_string(&f_ok).unwrap(), orig_a);
-        assert_eq!(std::fs::read_to_string(&f_640).unwrap(), orig_b);
-        assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), ns_orig);
+        for bad_mode in [0o640u32, 0o644] {
+            std::fs::set_permissions(&f_bad, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err_bad = run_propagate_hash(&PropagateHashArgs {
+                ns_path: ns_path.clone(),
+                from_hash: h_old.to_string(),
+                to_hash: h_new.to_string(),
+                dir_path: src_dir.clone(),
+                apply: true,
+            })
+            .expect_err("non-owner .nssa file MUST fail closed before touching any file");
+            assert_eq!(err_bad.code, E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN);
+            assert_eq!(std::fs::read_to_string(&f_ok).unwrap(), orig_a);
+            assert_eq!(std::fs::read_to_string(&f_bad).unwrap(), orig_b);
+            assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), ns_orig);
+        }
 
-        // Also test `0o640` on `noble-ns.json` itself!
-        std::fs::set_permissions(&f_640, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::set_permissions(&ns_path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        let err_ns_640 = run_propagate_hash(&PropagateHashArgs {
-            ns_path: ns_path.clone(),
-            from_hash: h_old.to_string(),
-            to_hash: h_new.to_string(),
-            dir_path: src_dir.clone(),
-            apply: true,
-        })
-        .expect_err("0o640 noble-ns.json MUST fail closed before touching any .nssa file");
-        assert_eq!(err_ns_640.code, E_PROPAGATE_GROUP_ACCESS_WIDENING);
-        assert_eq!(std::fs::read_to_string(&f_ok).unwrap(), orig_a);
-        assert_eq!(std::fs::read_to_string(&f_640).unwrap(), orig_b);
-        assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), ns_orig);
+        // Also test `0o640` and `0o644` on `noble-ns.json` itself!
+        std::fs::set_permissions(&f_bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for bad_mode in [0o640u32, 0o644] {
+            std::fs::set_permissions(&ns_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err_ns = run_propagate_hash(&PropagateHashArgs {
+                ns_path: ns_path.clone(),
+                from_hash: h_old.to_string(),
+                to_hash: h_new.to_string(),
+                dir_path: src_dir.clone(),
+                apply: true,
+            })
+            .expect_err("non-owner noble-ns.json MUST fail closed before touching any .nssa file");
+            assert_eq!(err_ns.code, E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN);
+            assert_eq!(std::fs::read_to_string(&f_ok).unwrap(), orig_a);
+            assert_eq!(std::fs::read_to_string(&f_bad).unwrap(), orig_b);
+            assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), ns_orig);
+        }
 
         // 3. A `0o2755` (setgid) parent directory MUST fail closed BEFORE touching any file!
         std::fs::set_permissions(&ns_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -15760,11 +16093,12 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         std::fs::set_permissions(&src_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(err_setgid.code, E_PROPAGATE_UNSAFE_PARENT_DIR);
         assert_eq!(std::fs::read_to_string(&f_ok).unwrap(), orig_a);
-        assert_eq!(std::fs::read_to_string(&f_640).unwrap(), orig_b);
+        assert_eq!(std::fs::read_to_string(&f_bad).unwrap(), orig_b);
         assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), ns_orig);
 
-        // 4. Both `0o600` and `0o644` regular files in an owner-only `0o700`/`0o755` directory
-        //    MUST succeed and preserve their exact modes!
+        // 4. Strictly owner-only (`0o600` and `0o400`) regular files in an owner-only `0o755`/`0o700`
+        //    directory MUST succeed and preserve their exact modes!
+        std::fs::set_permissions(&f_bad, std::fs::Permissions::from_mode(0o400)).unwrap();
         let ok = run_propagate_hash(&PropagateHashArgs {
             ns_path: ns_path.clone(),
             from_hash: h_old.to_string(),
@@ -15772,7 +16106,7 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             dir_path: src_dir,
             apply: true,
         })
-        .expect("0o600 and 0o644 files in safe 0o755/0o700 dirs MUST succeed");
+        .expect("0o600 and 0o400 owner-only files in safe dirs MUST succeed");
         assert_eq!(ok["applied"], true);
         assert_eq!(
             std::fs::symlink_metadata(&f_ok)
@@ -15783,12 +16117,12 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             0o600
         );
         assert_eq!(
-            std::fs::symlink_metadata(&f_640)
+            std::fs::symlink_metadata(&f_bad)
                 .unwrap()
                 .permissions()
                 .mode()
                 & 0o777,
-            0o644
+            0o400
         );
         assert_eq!(
             std::fs::symlink_metadata(&ns_path)
@@ -15807,8 +16141,9 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
 
         let tmp = TempDirGuard::new("noble_r47_p2_1_rollback").unwrap();
         let src_dir = tmp.path.join("src");
+        let ro_sub = src_dir.join("z_ro_sub");
         let ns_dir = tmp.path.join("ns");
-        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&ro_sub).unwrap();
         std::fs::create_dir_all(&ns_dir).unwrap();
 
         let h_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -15827,14 +16162,20 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             ),
         )
         .unwrap();
+        set_mode_0600(&ns_path);
 
         let f = src_dir.join("a.nssa");
+        let f_sub = ro_sub.join("b.nssa");
         let orig = format!("fn a(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n");
         std::fs::write(&f, &orig).unwrap();
+        std::fs::write(&f_sub, &orig).unwrap();
+        set_mode_0600(&f);
+        set_mode_0600(&f_sub);
 
-        // 1. Clean rollback surfaces `rollback_attempted: true`, `rollback_succeeded: true`,
-        //    `rollback_errors: []` in structured error details.
-        std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // 1. Clean rollback (triggered when `z_ro_sub` is `0o555` AFTER `a.nssa` is written while
+        //    holding the advisory manifest lock) surfaces `rollback_attempted: true`,
+        //    `rollback_succeeded: true`, `rollback_errors: []` in structured error details.
+        std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
         let err_ok_rb = run_propagate_hash(&PropagateHashArgs {
             ns_path,
             from_hash: h_old.to_string(),
@@ -15842,8 +16183,8 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             dir_path: src_dir.clone(),
             apply: true,
         })
-        .expect_err("read-only ns_dir MUST trigger rollback");
-        std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        .expect_err("read-only z_ro_sub MUST trigger rollback");
+        std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let details = err_ok_rb
             .details
             .as_ref()
@@ -15857,18 +16198,24 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         //    `rollback_errors`, and explicit `"ROLLBACK FAILED"` summary in `err.message`!
         let my_uid = current_propagate_effective_uid().unwrap();
         let bound = open_bound_regular_file_no_symlink(&f, Some(&src_dir), Some(my_uid)).unwrap();
+        let orig_digest = blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, &bound.bytes);
+        let updated_bytes = b"updated\n";
+        let updated_digest = blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, updated_bytes);
         let outcome = write_regular_file_atomic_no_symlink(
             &bound.bound_path,
             Some(&src_dir),
-            b"updated\n",
+            updated_bytes,
             Some(&bound.perms),
             Some((bound.dev, bound.ino)),
+            Some(bound.mode & 0o7777),
+            Some(&orig_digest),
         )
         .unwrap();
 
         // Swap the inode so rollback fails closed with `E_PROPAGATE_DEST_IDENTITY_CHANGED`!
         let swapped = src_dir.join("swap.tmp");
         std::fs::write(&swapped, "external-write\n").unwrap();
+        set_mode_0600(&swapped);
         std::fs::rename(&swapped, &f).unwrap();
 
         let written = vec![WrittenSourceRollback {
@@ -15876,6 +16223,8 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             orig_bytes: orig.as_bytes(),
             orig_perms: outcome.orig_perms,
             new_identity: outcome.new_identity,
+            expected_mode: bound.mode & 0o7777,
+            written_dest_blake3: &updated_digest,
         }];
         let err_failed_rb = rollback_written_sources(
             &written,
@@ -15924,6 +16273,7 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             ),
         )
         .unwrap();
+        set_mode_0600(&ns_path);
 
         // Astra's exact example (`fn call # note: call #<old_hash>`) plus additional non-hex
         // inline `#` comment forms (`#note:`, `#deadbeef_foo`, `#dead!`, `|> # note:`,
@@ -15946,6 +16296,7 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
 
         let f = src_dir.join("inline_hash.nssa");
         std::fs::write(&f, &orig_src).unwrap();
+        set_mode_0600(&f);
 
         let res = run_propagate_hash(&PropagateHashArgs {
             ns_path,
@@ -16043,5 +16394,437 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         )
         .expect_err("file reached through symlinked subdirectory under root MUST fail closed");
         assert_eq!(err_sym_sub.code, E_PROPAGATE_SYMLINK_FORBIDDEN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r48_p1_1_propagate_hash_rejects_non_owner_0644_and_0640_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDirGuard::new("noble_r48_p1_1_owner_only").unwrap();
+        let src_dir = tmp.path.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let h_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let ns_path = tmp.path.join("noble-ns.json");
+        let ns_orig = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "schema": NAMESPACE_MANIFEST_SCHEMA,
+                "bindings": { "k": { "hash": h_old, "history": [] } }
+            }))
+            .unwrap()
+        );
+        std::fs::write(&ns_path, &ns_orig).unwrap();
+
+        let f_src = src_dir.join("caller.nssa");
+        let orig_src = format!("fn caller(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n");
+        std::fs::write(&f_src, &orig_src).unwrap();
+
+        // 1. `--dry-run` STILL succeeds on normal `0o644` files (no file replacement!).
+        std::fs::set_permissions(&ns_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&f_src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let dry = run_propagate_hash(&PropagateHashArgs {
+            ns_path: ns_path.clone(),
+            from_hash: h_old.to_string(),
+            to_hash: h_new.to_string(),
+            dir_path: src_dir.clone(),
+            apply: false,
+        })
+        .expect("dry-run on 0o644 repo files must succeed");
+        assert_eq!(dry["applied"], false);
+        assert_eq!(dry["site_replacements_count"], 1);
+
+        // 2. `--apply` MUST fail closed with `E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN` on BOTH
+        //    `0o644` AND `0o640` (and `0o664`, `0o755`) before touching ANY file!
+        set_mode_0600(&ns_path);
+        for forbidden_mode in [0o644u32, 0o640, 0o664, 0o755] {
+            std::fs::set_permissions(&f_src, std::fs::Permissions::from_mode(forbidden_mode))
+                .unwrap();
+            let err = run_propagate_hash(&PropagateHashArgs {
+                ns_path: ns_path.clone(),
+                from_hash: h_old.to_string(),
+                to_hash: h_new.to_string(),
+                dir_path: src_dir.clone(),
+                apply: true,
+            })
+            .expect_err("non-owner target mode MUST fail closed on apply");
+            assert_eq!(
+                err.code, E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN,
+                "mode {:04o} MUST return E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN",
+                forbidden_mode
+            );
+            assert_eq!(std::fs::read_to_string(&f_src).unwrap(), orig_src);
+            assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), ns_orig);
+        }
+
+        // 3. Restricting to `0o600` succeeds and stays `0o600`!
+        set_mode_0600(&f_src);
+        let ok = run_propagate_hash(&PropagateHashArgs {
+            ns_path: ns_path.clone(),
+            from_hash: h_old.to_string(),
+            to_hash: h_new.to_string(),
+            dir_path: src_dir,
+            apply: true,
+        })
+        .expect("0o600 owner-only targets MUST succeed on apply");
+        assert_eq!(ok["applied"], true);
+        assert_eq!(
+            std::fs::symlink_metadata(&f_src).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&ns_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r48_p1_2_propagate_hash_rejects_destination_permission_drift() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDirGuard::new("noble_r48_p1_2_perm_drift").unwrap();
+        let src_dir = tmp.path.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let f = src_dir.join("a.nssa");
+        let orig = "fn a(%x: i64) -> i64 { ret %x }\n";
+        std::fs::write(&f, orig).unwrap();
+        set_mode_0600(&f);
+
+        let my_uid = current_propagate_effective_uid().unwrap();
+        let bound = open_bound_regular_file_no_symlink(&f, Some(&src_dir), Some(my_uid)).unwrap();
+        let orig_digest = blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, &bound.bytes);
+
+        // 1. Tighten destination inode from `0o600` to `0o400` between bind and apply ->
+        //    MUST fail closed with `E_PROPAGATE_DEST_PERMS_CHANGED` leaving `0o400` file untouched!
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let err_drift = write_regular_file_atomic_no_symlink(
+            &bound.bound_path,
+            Some(&src_dir),
+            b"overwritten\n",
+            Some(&bound.perms),
+            Some((bound.dev, bound.ino)),
+            Some(bound.mode & 0o7777),
+            Some(&orig_digest),
+        )
+        .expect_err("destination mode drift 0o600 -> 0o400 MUST fail closed");
+        assert_eq!(err_drift.code, E_PROPAGATE_DEST_PERMS_CHANGED);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), orig);
+        assert_eq!(
+            std::fs::symlink_metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o400,
+            "tightened 0o400 permissions MUST remain untouched"
+        );
+
+        // 2. Rollback permission drift: apply succeeds at `0o600`, then destination is tightened
+        //    to `0o400` before rollback -> rollback MUST fail closed with
+        //    `E_PROPAGATE_DEST_PERMS_CHANGED` instead of widening back to `0o600`!
+        set_mode_0600(&f);
+        let new_bytes = b"updated-apply\n";
+        let new_digest = blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, new_bytes);
+        let outcome = write_regular_file_atomic_no_symlink(
+            &bound.bound_path,
+            Some(&src_dir),
+            new_bytes,
+            Some(&bound.perms),
+            Some((bound.dev, bound.ino)),
+            Some(bound.mode & 0o7777),
+            Some(&orig_digest),
+        )
+        .expect("matching 0o600 apply must succeed");
+
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let written = vec![WrittenSourceRollback {
+            bound: &bound,
+            orig_bytes: orig.as_bytes(),
+            orig_perms: outcome.orig_perms,
+            new_identity: outcome.new_identity,
+            expected_mode: bound.mode & 0o7777,
+            written_dest_blake3: &new_digest,
+        }];
+        let rb_err = rollback_written_sources(
+            &written,
+            &src_dir,
+            RefinementError::new("E_IO", "simulated failure"),
+        );
+        let details = rb_err.details.as_ref().unwrap();
+        assert_eq!(details["rollback_succeeded"], false);
+        let rb_errs = details["rollback_errors"].as_array().unwrap();
+        assert!(
+            rb_errs[0]
+                .as_str()
+                .unwrap()
+                .contains(E_PROPAGATE_DEST_PERMS_CHANGED),
+            "rollback MUST fail closed on permission drift: {:?}",
+            rb_errs
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert_eq!(std::fs::read(&f).unwrap(), new_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r48_p2_1_propagate_hash_advisory_lock_content_digest_and_serialization_disclosure() {
+        let tmp = TempDirGuard::new("noble_r48_p2_1_lock_digest").unwrap();
+        let src_dir = tmp.path.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let h_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let ns_path = tmp.path.join("noble-ns.json");
+        std::fs::write(
+            &ns_path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json!({
+                    "schema": NAMESPACE_MANIFEST_SCHEMA,
+                    "bindings": { "k": { "hash": h_old, "history": [] } }
+                }))
+                .unwrap()
+            ),
+        )
+        .unwrap();
+        set_mode_0600(&ns_path);
+
+        let f = src_dir.join("a.nssa");
+        let orig = format!("fn a(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n");
+        std::fs::write(&f, &orig).unwrap();
+        set_mode_0600(&f);
+
+        // 1. In-place edit (SAME inode `(dev, ino)` AND SAME `0o600` mode!) between bind and
+        //    staging MUST fail closed with `E_PROPAGATE_DEST_CONTENT_CHANGED`!
+        let my_uid = current_propagate_effective_uid().unwrap();
+        let bound = open_bound_regular_file_no_symlink(&f, Some(&src_dir), Some(my_uid)).unwrap();
+        let orig_digest = blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, &bound.bytes);
+
+        // Truncate/overwrite IN PLACE (preserves dev/ino and mode!).
+        let edited_in_place = "fn a(%x: i64) -> i64 { /* concurrent edit */ ret %x }\n";
+        std::fs::write(&f, edited_in_place).unwrap();
+        let err_content = write_regular_file_atomic_no_symlink(
+            &bound.bound_path,
+            Some(&src_dir),
+            b"stale-plan-output\n",
+            Some(&bound.perms),
+            Some((bound.dev, bound.ino)),
+            Some(bound.mode & 0o7777),
+            Some(&orig_digest),
+        )
+        .expect_err("in-place content edit MUST fail closed with E_PROPAGATE_DEST_CONTENT_CHANGED");
+        assert_eq!(err_content.code, E_PROPAGATE_DEST_CONTENT_CHANGED);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), edited_in_place);
+
+        // Restore `f` and verify cooperating writers serialize via `ManifestFileLock` and disclose
+        // `writer_serialization` honestly in the receipt JSON!
+        std::fs::write(&f, &orig).unwrap();
+        let lock = ManifestFileLock::acquire(&ns_path, 5, Duration::from_millis(10))
+            .expect("acquiring manifest lock in test");
+        let ns_clone = ns_path.clone();
+        let dir_clone = src_dir.clone();
+        let handle = std::thread::spawn(move || {
+            run_propagate_hash(&PropagateHashArgs {
+                ns_path: ns_clone,
+                from_hash: h_old.to_string(),
+                to_hash: h_new.to_string(),
+                dir_path: dir_clone,
+                apply: true,
+            })
+        });
+        // Hold the lock briefly so `run_propagate_hash` observes contention, then release!
+        std::thread::sleep(Duration::from_millis(80));
+        drop(lock);
+        let res = handle
+            .join()
+            .expect("worker thread must not panic")
+            .expect("apply must succeed once manifest lock is released");
+        assert_eq!(res["applied"], true);
+        assert_eq!(res["writer_serialization"], PROPAGATE_WRITER_SERIALIZATION);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r48_p2_2_nofollow_none_fails_closed() {
+        let err = unix_o_nofollow_from_opt(None)
+            .expect_err("missing O_NOFOLLOW constant MUST fail closed");
+        assert_eq!(err.code, E_PROPAGATE_NOFOLLOW_UNSUPPORTED);
+        let flag = unix_o_nofollow_required()
+            .expect("supported Unix target must provide non-zero O_NOFOLLOW");
+        assert_ne!(flag, 0);
+    }
+
+    #[test]
+    fn r48_p2_4_overlong_65_hex_token_is_not_rewritten() {
+        let h_old = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        let h_new = "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321";
+        let h_overlong = format!("{h_old}a"); // 65 hex chars — invalid hash token!
+        assert_eq!(h_overlong.len(), 65);
+        let h_short7 = &h_old[..7]; // 7 hex chars — below 8-char minimum!
+
+        let src = format!(
+            "fn caller(%x: i64) -> i64 {{\n\
+  %bad1 = call #{h_overlong}(%x)\n\
+  %bad2 = %x |> #{h_overlong}\n\
+  %bad3 = slice.map #{h_overlong}(%x)\n\
+  %bad4 = call #{h_short7}(%x)\n\
+  %ok1 = call #{h_old}(%x)\n\
+  %ok2 = call #{}(%x)\n\
+  ret %ok1\n\
+}}\n",
+            &h_old[..16]
+        );
+        let (rewritten, diffs, mod_lines) = rewrite_nssa_source(&src, h_old, h_new);
+        assert_eq!(diffs.len(), 2, "ONLY valid 8..=64 hex sites may be rewritten");
+        assert_eq!(mod_lines.len(), 2);
+        assert!(rewritten.contains(&format!("call #{h_overlong}(%x)")));
+        assert!(rewritten.contains(&format!("|> #{h_overlong}")));
+        assert!(rewritten.contains(&format!("slice.map #{h_overlong}(%x)")));
+        assert!(rewritten.contains(&format!("call #{h_short7}(%x)")));
+        assert!(rewritten.contains(&format!("call #{h_new}(%x)")));
+        assert!(rewritten.contains(&format!("call #{}(%x)", &h_new[..16])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r48_p2_5_rejects_ambiguous_backslash_and_non_utf8_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let tmp = TempDirGuard::new("noble_r48_p2_5_ambiguous_path").unwrap();
+        let src_dir = tmp.path.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let h_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let ns_path = tmp.path.join("noble-ns.json");
+        std::fs::write(
+            &ns_path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json!({
+                    "schema": NAMESPACE_MANIFEST_SCHEMA,
+                    "bindings": { "k": { "hash": h_old, "history": [] } }
+                }))
+                .unwrap()
+            ),
+        )
+        .unwrap();
+        set_mode_0600(&ns_path);
+
+        // 1. Literal backslash inside a Unix filename (`foo\bar.nssa`) MUST fail closed with
+        //    `E_PROPAGATE_AMBIGUOUS_PATH` so it can NEVER collide with `foo/bar.nssa`!
+        let bs_file = src_dir.join(r"foo\bar.nssa");
+        std::fs::write(
+            &bs_file,
+            format!("fn f(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n"),
+        )
+        .unwrap();
+        set_mode_0600(&bs_file);
+
+        for apply in [false, true] {
+            let err = run_propagate_hash(&PropagateHashArgs {
+                ns_path: ns_path.clone(),
+                from_hash: h_old.to_string(),
+                to_hash: h_new.to_string(),
+                dir_path: src_dir.clone(),
+                apply,
+            })
+            .expect_err("literal backslash in filename MUST fail closed");
+            assert_eq!(err.code, E_PROPAGATE_AMBIGUOUS_PATH);
+        }
+
+        // 2. Non-UTF-8 filename component MUST fail closed with `E_PROPAGATE_AMBIGUOUS_PATH`!
+        let non_utf8_path = src_dir.join(OsStr::from_bytes(b"bad_\xff.nssa"));
+        let err_utf8 = canonical_relative_receipt_path(&src_dir, &non_utf8_path)
+            .expect_err("non-UTF-8 path component MUST fail closed");
+        assert_eq!(err_utf8.code, E_PROPAGATE_AMBIGUOUS_PATH);
+
+        // 3. Valid nested UTF-8 path maps cleanly to `/`-delimited canonical relative path.
+        let valid_nested = src_dir.join("sub").join("ok.nssa");
+        assert_eq!(
+            canonical_relative_receipt_path(&src_dir, &valid_nested).unwrap(),
+            "sub/ok.nssa"
+        );
+    }
+
+    #[test]
+    fn r48_p2_6_linear_diff_storage_stores_each_modified_line_once() {
+        let tmp = TempDirGuard::new("noble_r48_p2_6_linear_diff").unwrap();
+        let src_dir = tmp.path.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let h_old = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        let h_new = "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321";
+
+        let ns_path = tmp.path.join("noble-ns.json");
+        std::fs::write(
+            &ns_path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json!({
+                    "schema": NAMESPACE_MANIFEST_SCHEMA,
+                    "bindings": { "k": { "hash": h_old, "history": [] } }
+                }))
+                .unwrap()
+            ),
+        )
+        .unwrap();
+        set_mode_0600(&ns_path);
+
+        // Build ONE physical line containing 50 `call #<h_old>(%x)` sites!
+        let many_calls: String = (0..50)
+            .map(|idx| format!("%r{idx} = call #{h_old}(%x);"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let single_line_len = many_calls.len();
+        let orig_src = format!("fn dense(%x: i64) -> i64 {{\n  {many_calls}\n  ret %r0\n}}\n");
+
+        let f = src_dir.join("dense.nssa");
+        std::fs::write(&f, &orig_src).unwrap();
+        set_mode_0600(&f);
+
+        let res = run_propagate_hash(&PropagateHashArgs {
+            ns_path,
+            from_hash: h_old.to_string(),
+            to_hash: h_new.to_string(),
+            dir_path: src_dir,
+            apply: true,
+        })
+        .expect("50-site single-line propagation must succeed");
+
+        assert_eq!(res["site_replacements_count"], 50);
+        let file_diffs = res["file_diffs"].as_array().unwrap();
+        assert_eq!(file_diffs.len(), 1);
+        let replacements = file_diffs[0]["replacements"].as_array().unwrap();
+        let modified_lines = file_diffs[0]["modified_lines"].as_array().unwrap();
+        assert_eq!(replacements.len(), 50);
+        assert_eq!(
+            modified_lines.len(),
+            1,
+            "modified line text MUST be stored EXACTLY ONCE (O(L + k), NOT 50 copies!)"
+        );
+        assert_eq!(modified_lines[0]["site_count"], 50);
+        assert_eq!(modified_lines[0]["columns"].as_array().unwrap().len(), 50);
+        assert_eq!(modified_lines[0]["line"], 2);
+        // Individual site entries MUST NOT duplicate `old_line` / `new_line`!
+        for site in replacements {
+            assert!(site.get("old_line").is_none());
+            assert!(site.get("new_line").is_none());
+        }
+        // Receipt JSON size MUST be linear O(L + k) (far smaller than quadratic 50 * 2 * L)!
+        let serialized = serde_json::to_string(&res).unwrap();
+        assert!(
+            serialized.len() < single_line_len * 8,
+            "serialized receipt size {} MUST be linear in line length {} (not quadratic O(kL))",
+            serialized.len(),
+            single_line_len
+        );
     }
 }

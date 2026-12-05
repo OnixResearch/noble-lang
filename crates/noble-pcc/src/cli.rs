@@ -822,6 +822,66 @@ pub fn parse_verify_mem_pcc_args(rest: &[String]) -> Result<VerifyMemPccArgs, Pc
     })
 }
 
+/// Strictly parse `propagate-hash` CLI arguments (`R47-P2-3`):
+/// - Requires singleton `--ns`, `--from`, `--to`, `--dir` via `cli_arg_val_checked`.
+/// - Accepts optional `--apply` OR `--dry-run` (defaulting to dry-run when omitted), rejecting
+///   contradictory `--apply --dry-run`, duplicate boolean flags, or unknown/unexpected arguments
+///   fail-closed with `E_USAGE`.
+pub fn parse_propagate_hash_args(rest: &[String]) -> Result<PropagateHashArgs, PccElfError> {
+    let mut has_apply = false;
+    let mut has_dry_run = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--ns" | "--from" | "--to" | "--dir" => {
+                // Value & singleton validation is enforced below via `cli_arg_val_checked`.
+                i += 2;
+            }
+            "--apply" => {
+                if has_apply {
+                    return Err(PccElfError::new("E_USAGE", "duplicate flag --apply"));
+                }
+                has_apply = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                if has_dry_run {
+                    return Err(PccElfError::new("E_USAGE", "duplicate flag --dry-run"));
+                }
+                has_dry_run = true;
+                i += 1;
+            }
+            other => {
+                return Err(PccElfError::new(
+                    "E_USAGE",
+                    format!("unknown or unexpected argument `{other}` for propagate-hash"),
+                ));
+            }
+        }
+    }
+    if has_apply && has_dry_run {
+        return Err(PccElfError::new(
+            "E_USAGE",
+            "propagate-hash cannot combine --apply and --dry-run",
+        ));
+    }
+    let parse_req = |flag: &str, msg: &str| -> Result<String, PccElfError> {
+        cli_arg_val_checked(rest, flag)?
+            .ok_or_else(|| PccElfError::new("E_USAGE", msg))
+    };
+    let ns_path = PathBuf::from(parse_req("--ns", "propagate-hash requires --ns <NS.json>")?);
+    let from_hash = parse_req("--from", "propagate-hash requires --from <H_OLD>")?;
+    let to_hash = parse_req("--to", "propagate-hash requires --to <H_NEW>")?;
+    let dir_path = PathBuf::from(parse_req("--dir", "propagate-hash requires --dir <DIR>")?);
+    Ok(PropagateHashArgs {
+        ns_path,
+        from_hash,
+        to_hash,
+        dir_path,
+        apply: has_apply,
+    })
+}
+
 pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
     let sub = match args.get(1).map(String::as_str) {
         Some(s) => s,
@@ -964,25 +1024,7 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             true
         }
         "propagate-hash" => {
-            let parse_req = |flag: &str, msg: &str| -> Result<String, PccElfError> {
-                cli_arg_val_checked(rest, flag)?
-                    .ok_or_else(|| PccElfError::new("E_USAGE", msg))
-            };
-            let parsed = (|| -> Result<PropagateHashArgs, PccElfError> {
-                let ns_path = PathBuf::from(parse_req("--ns", "propagate-hash requires --ns <NS.json>")?);
-                let from_hash = parse_req("--from", "propagate-hash requires --from <H_OLD>")?;
-                let to_hash = parse_req("--to", "propagate-hash requires --to <H_NEW>")?;
-                let dir_path = PathBuf::from(parse_req("--dir", "propagate-hash requires --dir <DIR>")?);
-                let apply = cli_has_flag(rest, "--apply");
-                Ok(PropagateHashArgs {
-                    ns_path,
-                    from_hash,
-                    to_hash,
-                    dir_path,
-                    apply,
-                })
-            })();
-            let pargs = match parsed {
+            let pargs = match parse_propagate_hash_args(rest) {
                 Ok(a) => a,
                 Err(err) => {
                     println!(
@@ -2569,5 +2611,56 @@ mod tests {
             .expect("valid verify-mem-pcc numeric flags must parse");
         assert_eq!(parsed_verify.max_unroll, Some(8));
         assert_eq!(parsed_verify.fuel, Some(5000));
+    }
+
+    #[test]
+    fn r48_p2_3_cli_propagate_hash_rejects_apply_with_dry_run() {
+        let h_old = "11".repeat(32);
+        let h_new = "22".repeat(32);
+        let base = [
+            "--ns",
+            "/tmp/noble-ns.json",
+            "--from",
+            h_old.as_str(),
+            "--to",
+            h_new.as_str(),
+            "--dir",
+            "/tmp/src",
+        ];
+
+        // 1. Default (neither flag), explicit `--dry-run`, and explicit `--apply` all parse cleanly.
+        let p_default = parse_propagate_hash_args(&to_args(&base)).expect("default dry-run parses");
+        assert!(!p_default.apply);
+
+        let mut with_dry = base.to_vec();
+        with_dry.push("--dry-run");
+        let p_dry = parse_propagate_hash_args(&to_args(&with_dry)).expect("--dry-run parses");
+        assert!(!p_dry.apply);
+
+        let mut with_apply = base.to_vec();
+        with_apply.push("--apply");
+        let p_apply = parse_propagate_hash_args(&to_args(&with_apply)).expect("--apply parses");
+        assert!(p_apply.apply);
+
+        // 2. Contradictory `--apply --dry-run` (in either order), duplicate boolean flags, and
+        //    unknown flags MUST fail closed with `E_USAGE`!
+        for bad_extra in [
+            vec!["--apply", "--dry-run"],
+            vec!["--dry-run", "--apply"],
+            vec!["--apply", "--apply"],
+            vec!["--dry-run", "--dry-run"],
+            vec!["--unknown-flag"],
+            vec!["stray-positional"],
+        ] {
+            let mut full = base.to_vec();
+            full.extend_from_slice(&bad_extra);
+            let err = parse_propagate_hash_args(&to_args(&full))
+                .expect_err("contradictory/duplicate/unknown propagate-hash flags MUST fail closed");
+            assert_eq!(
+                err.code, "E_USAGE",
+                "expected E_USAGE for extra args {bad_extra:?}, got {:?}",
+                err
+            );
+        }
     }
 }
