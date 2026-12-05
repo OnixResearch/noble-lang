@@ -91,6 +91,8 @@ pub enum SchemeKind {
     Proc,
     Blk,
     Fs,
+    Exec,
+    Mesh,
 }
 
 /// Entry binding a [`SchemeKind`] to a provider SIP and its backing capability slot.
@@ -827,6 +829,8 @@ pub fn scheme_kind_eq(a: SchemeKind, b: SchemeKind) -> bool {
             | (SchemeKind::Proc, SchemeKind::Proc)
             | (SchemeKind::Blk, SchemeKind::Blk)
             | (SchemeKind::Fs, SchemeKind::Fs)
+            | (SchemeKind::Exec, SchemeKind::Exec)
+            | (SchemeKind::Mesh, SchemeKind::Mesh)
     )
 }
 

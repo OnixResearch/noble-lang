@@ -8,6 +8,8 @@ pub mod elf64_loader;
 pub mod extent_math;
 pub mod interval_math;
 pub mod linear_ring;
+pub mod mesh_proto;
+pub mod sip_loader;
 
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
@@ -21,10 +23,21 @@ mod tests {
     };
     use crate::cap_arena::{
         attenuate_rights, delegate_cap_handle, lookup_cap_handle, lookup_scheme_provider,
+        scheme_kind_eq,
         transfer_arena_ownership, validate_arena_table_disjoint, validate_scheme_registry,
         ArenaDescriptor, CapArenaError, CapEntry, CapHandle, SchemeBinding, SchemeKind,
         ARENA_FLAG_EXEC, ARENA_FLAG_READ, ARENA_FLAG_WRITE, CAP_RIGHT_ALL, CAP_RIGHT_DELEGATE,
         CAP_RIGHT_EXEC, CAP_RIGHT_READ, CAP_RIGHT_SCHEME_BIND, CAP_RIGHT_WRITE, PAGE_SIZE_4K,
+    };
+    use crate::mesh_proto::{
+        check_mesh_delegation_attenuated, decode_mesh_header, delegate_mesh_capability,
+        encode_mesh_header, mesh_op_from_u8, mesh_op_to_u8, MeshHeader, MeshOp, MeshProtoError,
+        MESH_HEADER_BYTES, MESH_MAGIC, MESH_MAX_HOPS, MESH_MAX_PAYLOAD_BYTES, MESH_VERSION,
+    };
+    use crate::sip_loader::{
+        check_hotswap_subsumption, transition_migration_state, validate_sip_admission,
+        validate_sip_contract, SipContract, SipLoaderError, SipRunState, SIP_CODE_FLAGS,
+        SIP_LOADER_OWNER, SIP_MAX_CODE_BYTES, SIP_MAX_WORLD_PAGES, SIP_WORLD_FLAGS,
     };
     use crate::linear_ring::{
         init_linear_ring, ring_in_flight, ring_try_consume, ring_try_produce,
@@ -1002,5 +1015,218 @@ mod tests {
             plan_append_extent(&sb, u64::MAX),
             Err(CaFsError::FileTooLarge)
         );
+    }
+
+    fn base_sip_contract() -> SipContract {
+        SipContract {
+            code_len: 1024,
+            world_arena_pages: 4,
+            max_stack_bytes: 8192,
+            required_caps: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
+            step_budget: 10_000,
+        }
+    }
+
+    #[test]
+    fn sip_loader_admission_wx_disjointness_and_conflicts() {
+        let c = base_sip_contract();
+        let existing = [
+            ArenaDescriptor { base: 0x10_0000, len: 0x2000, owner_sip: 1, flags: ARENA_FLAG_READ | ARENA_FLAG_EXEC },
+            ArenaDescriptor { base: 0x20_0000, len: 0x4000, owner_sip: 2, flags: ARENA_FLAG_READ | ARENA_FLAG_WRITE },
+        ];
+        assert_eq!(validate_arena_table_disjoint(&existing), Ok(()));
+
+        let (rx, rw) = validate_sip_admission(&c, 0x30_0000, 0x40_0000, &existing).expect("admit");
+        assert_eq!(rx, ArenaDescriptor { base: 0x30_0000, len: PAGE_SIZE_4K, owner_sip: SIP_LOADER_OWNER, flags: SIP_CODE_FLAGS });
+        assert_eq!(rw, ArenaDescriptor { base: 0x40_0000, len: 4 * PAGE_SIZE_4K, owner_sip: SIP_LOADER_OWNER, flags: SIP_WORLD_FLAGS });
+        assert_eq!(rx.flags & ARENA_FLAG_WRITE, 0);
+        assert_ne!(rx.flags & ARENA_FLAG_EXEC, 0);
+        assert_eq!(rw.flags & ARENA_FLAG_EXEC, 0);
+        assert_ne!(rw.flags & ARENA_FLAG_WRITE, 0);
+        let extended = [existing[0], existing[1], rx, rw];
+        assert_eq!(validate_arena_table_disjoint(&extended), Ok(()));
+
+        // Adjacent placement (touching, not overlapping) is admitted.
+        assert!(validate_sip_admission(&c, 0x10_2000, 0x20_4000, &existing).is_ok());
+        // Empty existing table and max-size contract.
+        let max_c = SipContract { code_len: SIP_MAX_CODE_BYTES, world_arena_pages: SIP_MAX_WORLD_PAGES, ..c };
+        let (_, max_rw) = validate_sip_admission(&max_c, 0x1000, 0x2000, &[]).expect("max admit");
+        assert_eq!(max_rw.len, 64 * PAGE_SIZE_4K);
+
+        // Contract shape errors.
+        assert_eq!(validate_sip_admission(&SipContract { code_len: 0, ..c }, 0x30_0000, 0x40_0000, &existing), Err(SipLoaderError::InvalidCodeLen));
+        assert_eq!(validate_sip_admission(&SipContract { code_len: 4097, ..c }, 0x30_0000, 0x40_0000, &existing), Err(SipLoaderError::InvalidCodeLen));
+        assert_eq!(validate_sip_admission(&SipContract { world_arena_pages: 0, ..c }, 0x30_0000, 0x40_0000, &existing), Err(SipLoaderError::InvalidWorldArena));
+        assert_eq!(validate_sip_admission(&SipContract { world_arena_pages: 65, ..c }, 0x30_0000, 0x40_0000, &existing), Err(SipLoaderError::InvalidWorldArena));
+        assert_eq!(validate_sip_admission(&SipContract { required_caps: 0x20, ..c }, 0x30_0000, 0x40_0000, &existing), Err(SipLoaderError::InvalidCaps));
+        assert_eq!(validate_sip_contract(&c), Ok(()));
+
+        // Base placement errors.
+        assert_eq!(validate_sip_admission(&c, 0, 0x40_0000, &existing), Err(SipLoaderError::CodePageUnalignedOrNull));
+        assert_eq!(validate_sip_admission(&c, 0x30_0010, 0x40_0000, &existing), Err(SipLoaderError::CodePageUnalignedOrNull));
+        assert_eq!(validate_sip_admission(&c, u64::MAX - 0xFFF, 0x40_0000, &existing), Err(SipLoaderError::CodePageUnalignedOrNull));
+        assert_eq!(validate_sip_admission(&c, 0x30_0000, 0, &existing), Err(SipLoaderError::WorldArenaUnalignedOrNull));
+        assert_eq!(validate_sip_admission(&c, 0x30_0000, 0x40_0800, &existing), Err(SipLoaderError::WorldArenaUnalignedOrNull));
+        assert_eq!(validate_sip_admission(&c, 0x30_0000, u64::MAX - 0x2FFF, &existing), Err(SipLoaderError::WorldArenaUnalignedOrNull));
+
+        // Code/world overlap and conflicts with existing arenas.
+        assert_eq!(validate_sip_admission(&c, 0x40_1000, 0x40_0000, &existing), Err(SipLoaderError::CodeWorldOverlap));
+        assert_eq!(validate_sip_admission(&c, 0x30_0000, 0x30_0000, &existing), Err(SipLoaderError::CodeWorldOverlap));
+        assert_eq!(validate_sip_admission(&c, 0x10_1000, 0x40_0000, &existing), Err(SipLoaderError::ArenaConflict));
+        assert_eq!(validate_sip_admission(&c, 0x30_0000, 0x1F_F000, &existing), Err(SipLoaderError::ArenaConflict));
+        // An invalid (wrapping) existing arena still conflicts with anything above its base.
+        let wrapping = [ArenaDescriptor { base: 0x50_0000, len: u64::MAX, owner_sip: 3, flags: ARENA_FLAG_READ }];
+        assert_eq!(validate_sip_admission(&c, 0x60_0000, 0x1000, &wrapping), Err(SipLoaderError::ArenaConflict));
+        assert!(validate_sip_admission(&c, 0x2000, 0x10_0000, &wrapping).is_ok());
+    }
+
+    #[test]
+    fn sip_loader_hotswap_subsumption_and_split_brain_rejection() {
+        let old_c = base_sip_contract();
+        assert_eq!(check_hotswap_subsumption(&old_c, &old_c), Ok(()));
+        let smaller = SipContract { code_len: 4096, world_arena_pages: 2, max_stack_bytes: 4096, required_caps: CAP_RIGHT_READ, step_budget: 5_000 };
+        assert_eq!(check_hotswap_subsumption(&old_c, &smaller), Ok(()));
+        // Transitivity witness: smallest ⊑ smaller ⊑ old.
+        let smallest = SipContract { required_caps: 0, step_budget: 1, ..smaller };
+        assert_eq!(check_hotswap_subsumption(&smaller, &smallest), Ok(()));
+        assert_eq!(check_hotswap_subsumption(&old_c, &smallest), Ok(()));
+
+        assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { required_caps: CAP_RIGHT_READ | CAP_RIGHT_EXEC, ..old_c }), Err(SipLoaderError::SubsumptionCapEscalation));
+        assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { required_caps: CAP_RIGHT_ALL, ..old_c }), Err(SipLoaderError::SubsumptionCapEscalation));
+        assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { max_stack_bytes: 8193, ..old_c }), Err(SipLoaderError::SubsumptionStackExceeded));
+        assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { step_budget: 10_001, ..old_c }), Err(SipLoaderError::SubsumptionBudgetExceeded));
+        assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { world_arena_pages: 5, ..old_c }), Err(SipLoaderError::SubsumptionArenaExceeded));
+        assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { code_len: 0, ..old_c }), Err(SipLoaderError::InvalidCodeLen));
+        assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { required_caps: 0x40, ..old_c }), Err(SipLoaderError::InvalidCaps));
+        assert_eq!(check_hotswap_subsumption(&SipContract { world_arena_pages: 0, ..old_c }, &smaller), Err(SipLoaderError::InvalidWorldArena));
+
+        use SipRunState::{ActiveOnPeer, Frozen, Running, Transferred};
+        // Full linear migration path.
+        let s = transition_migration_state(Running, Frozen).expect("freeze");
+        let s = transition_migration_state(s, Transferred).expect("transfer");
+        let s = transition_migration_state(s, ActiveOnPeer).expect("activate on peer");
+        assert_eq!(s, ActiveOnPeer);
+        // Abort before transfer.
+        assert_eq!(transition_migration_state(Frozen, Running), Ok(Running));
+        // Skipping freeze and split-brain resume are rejected.
+        let all = [Running, Frozen, Transferred, ActiveOnPeer];
+        let allowed = [(Running, Frozen), (Frozen, Transferred), (Transferred, ActiveOnPeer), (Frozen, Running)];
+        for cur in all {
+            for target in all {
+                let res = transition_migration_state(cur, target);
+                if allowed.contains(&(cur, target)) {
+                    assert_eq!(res, Ok(target));
+                } else {
+                    assert_eq!(res, Err(SipLoaderError::InvalidMigrationTransition), "{cur:?} -> {target:?}");
+                }
+            }
+        }
+        assert_eq!(transition_migration_state(Running, ActiveOnPeer), Err(SipLoaderError::InvalidMigrationTransition));
+        assert_eq!(transition_migration_state(Transferred, Running), Err(SipLoaderError::InvalidMigrationTransition));
+        assert_eq!(transition_migration_state(ActiveOnPeer, Running), Err(SipLoaderError::InvalidMigrationTransition));
+        assert!(scheme_kind_eq(SchemeKind::Exec, SchemeKind::Exec));
+        assert!(scheme_kind_eq(SchemeKind::Mesh, SchemeKind::Mesh));
+        assert!(!scheme_kind_eq(SchemeKind::Mesh, SchemeKind::Exec));
+        assert!(!scheme_kind_eq(SchemeKind::Fs, SchemeKind::Exec));
+    }
+
+    #[test]
+    fn mesh_proto_header_roundtrip_validation_and_delegation() {
+        for b in 0u8..=255 {
+            match mesh_op_from_u8(b) {
+                Some(op) => assert_eq!(mesh_op_to_u8(op), b),
+                None => assert!(b == 0 || b > 8),
+            }
+        }
+        let ops = [MeshOp::Ping, MeshOp::KvGet, MeshOp::KvSet, MeshOp::FsRead, MeshOp::FsWrite, MeshOp::SipLoad, MeshOp::SipMigrate, MeshOp::CapDelegate];
+        for (i, op) in ops.iter().enumerate() {
+            assert_eq!(mesh_op_to_u8(*op) as usize, i + 1);
+            assert_eq!(*op as u8, mesh_op_to_u8(*op));
+        }
+
+        let hdr = MeshHeader { op: MeshOp::KvSet, src_node: 0x1234, dst_node: 0xABCD, hop_count: 3, cap_rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE, seq: 0xDEAD_BEEF, payload_len: 512 };
+        let mut out = [0xEEu8; 32];
+        assert_eq!(encode_mesh_header(&hdr, &mut out), Ok(MESH_HEADER_BYTES));
+        assert_eq!(&out[0..4], &MESH_MAGIC.to_le_bytes());
+        assert_eq!(&out[0..4], b"HSMN");
+        assert_eq!(&out[4..6], &MESH_VERSION.to_le_bytes());
+        assert_eq!(out[6], 3);
+        assert_eq!(out[7], 3);
+        assert_eq!(&out[8..10], &[0x34, 0x12]);
+        assert_eq!(&out[10..12], &[0xCD, 0xAB]);
+        assert_eq!(&out[12..16], &3u32.to_le_bytes());
+        assert_eq!(&out[16..20], &[0xEF, 0xBE, 0xAD, 0xDE]);
+        assert_eq!(&out[20..24], &512u32.to_le_bytes());
+        assert_eq!(&out[24..], &[0xEE; 8]);
+        assert_eq!(decode_mesh_header(&out), Ok(hdr));
+        assert_eq!(decode_mesh_header(&out[0..24]), Ok(hdr));
+
+        // Boundary round-trips for every op.
+        for op in ops {
+            let h = MeshHeader { op, src_node: u16::MAX, dst_node: 0, hop_count: MESH_MAX_HOPS, cap_rights: CAP_RIGHT_ALL, seq: u32::MAX, payload_len: MESH_MAX_PAYLOAD_BYTES };
+            let mut buf = [0u8; 24];
+            assert_eq!(encode_mesh_header(&h, &mut buf), Ok(24));
+            assert_eq!(decode_mesh_header(&buf), Ok(h));
+        }
+
+        // Encode fails closed and leaves `out` untouched.
+        let mut untouched = [0x55u8; 24];
+        assert_eq!(encode_mesh_header(&MeshHeader { hop_count: 9, ..hdr }, &mut untouched), Err(MeshProtoError::HopLimitExceeded));
+        assert_eq!(encode_mesh_header(&MeshHeader { cap_rights: 0x20, ..hdr }, &mut untouched), Err(MeshProtoError::InvalidCapRights));
+        assert_eq!(encode_mesh_header(&MeshHeader { payload_len: MESH_MAX_PAYLOAD_BYTES + 1, ..hdr }, &mut untouched), Err(MeshProtoError::PayloadTooLarge));
+        assert_eq!(untouched, [0x55u8; 24]);
+        let mut short = [0u8; 23];
+        assert_eq!(encode_mesh_header(&hdr, &mut short), Err(MeshProtoError::BufferTooShort));
+        assert_eq!(short, [0u8; 23]);
+
+        // Decode rejects every malformed field.
+        let good = out;
+        assert_eq!(decode_mesh_header(&good[0..23]), Err(MeshProtoError::BufferTooShort));
+        assert_eq!(decode_mesh_header(&[]), Err(MeshProtoError::BufferTooShort));
+        let mut bad = good;
+        bad[3] ^= 1;
+        assert_eq!(decode_mesh_header(&bad), Err(MeshProtoError::BadMagic));
+        let mut bad = good;
+        bad[4] = 2;
+        assert_eq!(decode_mesh_header(&bad), Err(MeshProtoError::BadVersion));
+        let mut bad = good;
+        bad[6] = 0;
+        assert_eq!(decode_mesh_header(&bad), Err(MeshProtoError::UnknownOp));
+        bad[6] = 9;
+        assert_eq!(decode_mesh_header(&bad), Err(MeshProtoError::UnknownOp));
+        let mut bad = good;
+        bad[7] = MESH_MAX_HOPS + 1;
+        assert_eq!(decode_mesh_header(&bad), Err(MeshProtoError::HopLimitExceeded));
+        let mut bad = good;
+        bad[12] = 0x20;
+        assert_eq!(decode_mesh_header(&bad), Err(MeshProtoError::InvalidCapRights));
+        let mut bad = good;
+        bad[20..24].copy_from_slice(&(MESH_MAX_PAYLOAD_BYTES + 1).to_le_bytes());
+        assert_eq!(decode_mesh_header(&bad), Err(MeshProtoError::PayloadTooLarge));
+
+        // Cross-node capability delegation: monotone attenuation + strict hop increment.
+        let parent = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_DELEGATE;
+        let (child, hops) = delegate_mesh_capability(parent, CAP_RIGHT_READ | CAP_RIGHT_EXEC, 0).expect("delegate");
+        assert_eq!(child, CAP_RIGHT_READ);
+        assert_eq!(hops, 1);
+        assert_eq!(child & !parent, 0);
+        assert_eq!(check_mesh_delegation_attenuated(parent, child), Ok(()));
+        assert_eq!(check_mesh_delegation_attenuated(CAP_RIGHT_READ, CAP_RIGHT_READ | CAP_RIGHT_WRITE), Err(MeshProtoError::DelegationEscalation));
+        assert_eq!(check_mesh_delegation_attenuated(0x40, 0), Err(MeshProtoError::InvalidCapRights));
+        let mut rights = CAP_RIGHT_ALL;
+        let mut h = 0u8;
+        while h < MESH_MAX_HOPS {
+            let (r, nh) = delegate_mesh_capability(rights, CAP_RIGHT_ALL & !(1 << (h % 5)), h).expect("hop");
+            assert_eq!(r & !rights, 0);
+            assert_eq!(nh, h + 1);
+            rights = r;
+            h = nh;
+        }
+        assert_eq!(h, MESH_MAX_HOPS);
+        assert_eq!(rights, 0);
+        assert_eq!(delegate_mesh_capability(CAP_RIGHT_ALL, CAP_RIGHT_ALL, MESH_MAX_HOPS), Err(MeshProtoError::HopLimitExceeded));
+        assert_eq!(delegate_mesh_capability(0x20, CAP_RIGHT_READ, 0), Err(MeshProtoError::InvalidCapRights));
+        assert_eq!(delegate_mesh_capability(CAP_RIGHT_READ, 0x80, 0), Err(MeshProtoError::InvalidCapRights));
+        assert_eq!(delegate_mesh_capability(CAP_RIGHT_ALL, CAP_RIGHT_ALL, MESH_MAX_HOPS - 1), Ok((CAP_RIGHT_ALL, MESH_MAX_HOPS)));
     }
 }
