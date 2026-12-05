@@ -2,22 +2,33 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+pub mod ca_fs;
 pub mod cap_arena;
 pub mod elf64_loader;
 pub mod extent_math;
 pub mod interval_math;
+pub mod linear_ring;
 
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     extern crate std;
     use std::vec;
 
+    use crate::ca_fs::{
+        blocks_for_bytes, plan_append_extent, validate_cafs_extents, validate_superblock,
+        CaFsError, CaFsFileExtent, CaFsSuperblock, CAFS_BLOCK_SIZE, CAFS_DATA_START_BLOCK,
+        CAFS_MAGIC, CAFS_MAX_ENTRIES, CAFS_MAX_FILE_BYTES, CAFS_VERSION,
+    };
     use crate::cap_arena::{
         attenuate_rights, delegate_cap_handle, lookup_cap_handle, lookup_scheme_provider,
         transfer_arena_ownership, validate_arena_table_disjoint, validate_scheme_registry,
         ArenaDescriptor, CapArenaError, CapEntry, CapHandle, SchemeBinding, SchemeKind,
         ARENA_FLAG_EXEC, ARENA_FLAG_READ, ARENA_FLAG_WRITE, CAP_RIGHT_ALL, CAP_RIGHT_DELEGATE,
         CAP_RIGHT_EXEC, CAP_RIGHT_READ, CAP_RIGHT_SCHEME_BIND, CAP_RIGHT_WRITE, PAGE_SIZE_4K,
+    };
+    use crate::linear_ring::{
+        init_linear_ring, ring_in_flight, ring_try_consume, ring_try_produce,
+        validate_ring_ownership, LinearRingError, LinearRingState, RingDescriptor, SlotOwner,
     };
     use crate::elf64_loader::{
         elf_gnu_hash, elf_sysv_hash, find_containing_pt_load, parse_elf64_header, read_u16_le,
@@ -655,6 +666,341 @@ mod tests {
         assert_eq!(
             validate_scheme_registry(&dup_schemes),
             Err(CapArenaError::DuplicateSchemeBinding)
+        );
+
+        // All 7 OS-2 schemes including Blk and Fs are distinct and first-class
+        let all_seven = [
+            SchemeBinding { active: true, scheme: SchemeKind::Tty, provider_sip: 1, cap_slot: 0 },
+            SchemeBinding { active: true, scheme: SchemeKind::Sys, provider_sip: 2, cap_slot: 1 },
+            SchemeBinding { active: true, scheme: SchemeKind::Net, provider_sip: 3, cap_slot: 2 },
+            SchemeBinding { active: true, scheme: SchemeKind::Kv, provider_sip: 4, cap_slot: 3 },
+            SchemeBinding { active: true, scheme: SchemeKind::Proc, provider_sip: 5, cap_slot: 4 },
+            SchemeBinding { active: true, scheme: SchemeKind::Blk, provider_sip: 6, cap_slot: 5 },
+            SchemeBinding { active: true, scheme: SchemeKind::Fs, provider_sip: 7, cap_slot: 6 },
+        ];
+        assert_eq!(validate_scheme_registry(&all_seven), Ok(()));
+        assert_eq!(
+            lookup_scheme_provider(&all_seven, SchemeKind::Blk),
+            Ok(all_seven[5])
+        );
+        assert_eq!(
+            lookup_scheme_provider(&all_seven, SchemeKind::Fs),
+            Ok(all_seven[6])
+        );
+        let dup_fs = [all_seven[5], all_seven[6], all_seven[6]];
+        assert_eq!(
+            validate_scheme_registry(&dup_fs),
+            Err(CapArenaError::DuplicateSchemeBinding)
+        );
+    }
+
+    #[test]
+    fn linear_ring_wraparound_produce_consume_and_ownership_conservation() {
+        assert_eq!(init_linear_ring(0), Err(LinearRingError::InvalidCapacity));
+        assert_eq!(init_linear_ring(15), Err(LinearRingError::InvalidCapacity));
+        assert_eq!(init_linear_ring(512), Err(LinearRingError::InvalidCapacity));
+
+        let mut state = init_linear_ring(16).expect("cap=16 valid");
+        assert_eq!(state.cap, 16);
+        assert_eq!(state.mask, 15);
+        assert_eq!(ring_in_flight(&state), 0);
+
+        let empty_desc = RingDescriptor {
+            owner: SlotOwner::Producer,
+            arena_id: 0,
+            byte_len: 0,
+            seq: 0,
+        };
+        let mut slots = [empty_desc; 16];
+        assert_eq!(validate_ring_ownership(&state, &slots), Ok(()));
+        assert_eq!(
+            ring_try_consume(&mut state, &mut slots),
+            Err(LinearRingError::RingEmpty)
+        );
+
+        // Fill ring completely and verify RingFull + exact conservation
+        for i in 0..16u32 {
+            let slot_idx =
+                ring_try_produce(&mut state, &mut slots, i as u16, 64 + i).expect("produce ok");
+            assert_eq!(slot_idx, i as usize);
+            assert_eq!(slots[slot_idx].owner, SlotOwner::Consumer);
+            assert_eq!(slots[slot_idx].seq, i);
+            let prod_n = slots.iter().filter(|s| s.owner == SlotOwner::Producer).count();
+            let cons_n = slots.iter().filter(|s| s.owner == SlotOwner::Consumer).count();
+            assert_eq!(prod_n + cons_n, slots.len());
+            assert_eq!(cons_n, ring_in_flight(&state) as usize);
+            assert_eq!(validate_ring_ownership(&state, &slots), Ok(()));
+        }
+        assert_eq!(
+            ring_try_produce(&mut state, &mut slots, 99, 128),
+            Err(LinearRingError::RingFull)
+        );
+
+        // Drain all 16 slots
+        for i in 0..16u32 {
+            let (slot_idx, arena_id, byte_len) =
+                ring_try_consume(&mut state, &mut slots).expect("consume ok");
+            assert_eq!(slot_idx, i as usize);
+            assert_eq!(arena_id, i as u16);
+            assert_eq!(byte_len, 64 + i);
+            assert_eq!(slots[slot_idx].owner, SlotOwner::Producer);
+            assert_eq!(validate_ring_ownership(&state, &slots), Ok(()));
+        }
+        assert_eq!(ring_in_flight(&state), 0);
+
+        // Exact u32::MAX -> 0 wraparound test
+        let mut wrap_state = LinearRingState {
+            cap: 16,
+            mask: 15,
+            prod_idx: u32::MAX - 2,
+            cons_idx: u32::MAX - 2,
+        };
+        let mut wrap_slots = [empty_desc; 16];
+        for step in 0..8u32 {
+            let expected_seq = (u32::MAX - 2).wrapping_add(step);
+            let expected_slot = (expected_seq as usize) & 15;
+            let s = ring_try_produce(&mut wrap_state, &mut wrap_slots, 100 + step as u16, 4096)
+                .expect("wrap produce ok");
+            assert_eq!(s, expected_slot);
+            assert_eq!(wrap_slots[s].seq, expected_seq);
+            assert_eq!(ring_in_flight(&wrap_state), step + 1);
+            assert_eq!(validate_ring_ownership(&wrap_state, &wrap_slots), Ok(()));
+        }
+        assert!(wrap_state.prod_idx < wrap_state.cons_idx);
+        assert_eq!(ring_in_flight(&wrap_state), 8);
+
+        for step in 0..8u32 {
+            let expected_slot = ((u32::MAX - 2).wrapping_add(step) as usize) & 15;
+            let (s, arena_id, byte_len) =
+                ring_try_consume(&mut wrap_state, &mut wrap_slots).expect("wrap consume ok");
+            assert_eq!(s, expected_slot);
+            assert_eq!(arena_id, 100 + step as u16);
+            assert_eq!(byte_len, 4096);
+            assert_eq!(validate_ring_ownership(&wrap_state, &wrap_slots), Ok(()));
+        }
+        assert_eq!(ring_in_flight(&wrap_state), 0);
+        assert_eq!(wrap_state.prod_idx, 5);
+        assert_eq!(wrap_state.cons_idx, 5);
+
+        // Corrupted slot ownership rejected fail-closed without mutation
+        let bad_slot = (wrap_state.prod_idx as usize) & wrap_state.mask;
+        wrap_slots[bad_slot].owner = SlotOwner::Consumer;
+        assert_eq!(
+            validate_ring_ownership(&wrap_state, &wrap_slots),
+            Err(LinearRingError::OwnershipCorrupted)
+        );
+        let snap_state = wrap_state;
+        let snap_slots = wrap_slots;
+        assert_eq!(
+            ring_try_produce(&mut wrap_state, &mut wrap_slots, 1, 1),
+            Err(LinearRingError::SlotNotOwnedByProducer)
+        );
+        assert_eq!(wrap_state, snap_state);
+        assert_eq!(wrap_slots, snap_slots);
+
+        wrap_slots[bad_slot].owner = SlotOwner::Producer;
+        let _ = ring_try_produce(&mut wrap_state, &mut wrap_slots, 7, 128).expect("produce ok");
+        wrap_slots[bad_slot].owner = SlotOwner::Producer;
+        let snap_state2 = wrap_state;
+        let snap_slots2 = wrap_slots;
+        assert_eq!(
+            ring_try_consume(&mut wrap_state, &mut wrap_slots),
+            Err(LinearRingError::SlotNotOwnedByConsumer)
+        );
+        assert_eq!(wrap_state, snap_state2);
+        assert_eq!(wrap_slots, snap_slots2);
+    }
+
+    #[test]
+    fn cafs_geometry_validation_overlap_rejection_and_crash_safe_append() {
+        assert_eq!(blocks_for_bytes(0), Ok(0));
+        assert_eq!(blocks_for_bytes(1), Ok(1));
+        assert_eq!(blocks_for_bytes(CAFS_BLOCK_SIZE), Ok(1));
+        assert_eq!(blocks_for_bytes(CAFS_BLOCK_SIZE + 1), Ok(2));
+        assert_eq!(blocks_for_bytes(CAFS_MAX_FILE_BYTES), Ok(u64::MAX / CAFS_BLOCK_SIZE));
+        assert_eq!(
+            blocks_for_bytes(CAFS_MAX_FILE_BYTES + 1),
+            Err(CaFsError::FileTooLarge)
+        );
+        assert_eq!(blocks_for_bytes(u64::MAX), Err(CaFsError::FileTooLarge));
+
+        let sb = CaFsSuperblock {
+            magic: CAFS_MAGIC,
+            version: CAFS_VERSION,
+            total_blocks: 128,
+            data_start_block: CAFS_DATA_START_BLOCK,
+            next_free_block: 14,
+            entry_count: 2,
+        };
+        assert_eq!(validate_superblock(&sb, 128), Ok(()));
+        assert_eq!(
+            validate_superblock(&CaFsSuperblock { magic: 0, ..sb }, 128),
+            Err(CaFsError::BadMagic)
+        );
+        assert_eq!(
+            validate_superblock(&CaFsSuperblock { version: 2, ..sb }, 128),
+            Err(CaFsError::BadVersion)
+        );
+        assert_eq!(
+            validate_superblock(&sb, 127),
+            Err(CaFsError::InvalidBlockGeometry)
+        );
+        assert_eq!(
+            validate_superblock(&CaFsSuperblock { data_start_block: 7, ..sb }, 128),
+            Err(CaFsError::InvalidBlockGeometry)
+        );
+        assert_eq!(
+            validate_superblock(&CaFsSuperblock { next_free_block: 7, ..sb }, 128),
+            Err(CaFsError::InvalidBlockGeometry)
+        );
+        assert_eq!(
+            validate_superblock(&CaFsSuperblock { next_free_block: 129, ..sb }, 128),
+            Err(CaFsError::InvalidBlockGeometry)
+        );
+        assert_eq!(
+            validate_superblock(
+                &CaFsSuperblock {
+                    entry_count: (CAFS_MAX_ENTRIES as u32) + 1,
+                    ..sb
+                },
+                128
+            ),
+            Err(CaFsError::EntryCountExceedsMax)
+        );
+
+        let valid_entries = [
+            CaFsFileExtent {
+                active: true,
+                start_block: 8,
+                block_count: 2,
+                byte_len: 5000,
+            },
+            CaFsFileExtent {
+                active: true,
+                start_block: 10,
+                block_count: 4,
+                byte_len: 16_384,
+            },
+            CaFsFileExtent {
+                active: true,
+                start_block: 0,
+                block_count: 0,
+                byte_len: 0,
+            },
+            CaFsFileExtent {
+                active: false,
+                start_block: 0,
+                block_count: 999,
+                byte_len: 999_999,
+            },
+        ];
+        assert_eq!(validate_cafs_extents(&valid_entries, &sb), Ok(()));
+
+        // Reject out-of-range, length-exceeds-blocks, overflow, and overlap
+        assert_eq!(
+            validate_cafs_extents(
+                &[CaFsFileExtent {
+                    active: true,
+                    start_block: 7,
+                    block_count: 1,
+                    byte_len: 100,
+                }],
+                &sb
+            ),
+            Err(CaFsError::FileExtentOutOfRange)
+        );
+        assert_eq!(
+            validate_cafs_extents(
+                &[CaFsFileExtent {
+                    active: true,
+                    start_block: 13,
+                    block_count: 2,
+                    byte_len: 5000,
+                }],
+                &sb
+            ),
+            Err(CaFsError::FileExtentOutOfRange)
+        );
+        assert_eq!(
+            validate_cafs_extents(
+                &[CaFsFileExtent {
+                    active: true,
+                    start_block: 8,
+                    block_count: 1,
+                    byte_len: CAFS_BLOCK_SIZE + 1,
+                }],
+                &sb
+            ),
+            Err(CaFsError::FileLengthExceedsBlocks)
+        );
+        assert_eq!(
+            validate_cafs_extents(
+                &[CaFsFileExtent {
+                    active: true,
+                    start_block: 8,
+                    block_count: u64::MAX,
+                    byte_len: 1,
+                }],
+                &sb
+            ),
+            Err(CaFsError::FileTooLarge)
+        );
+        let overlapping = [
+            valid_entries[0],
+            CaFsFileExtent {
+                active: true,
+                start_block: 9,
+                block_count: 2,
+                byte_len: 5000,
+            },
+        ];
+        assert_eq!(
+            validate_cafs_extents(&overlapping, &sb),
+            Err(CaFsError::FileExtentsOverlap)
+        );
+
+        // Crash-safe append planning: new extent starts strictly at next_free_block (14),
+        // disjoint from all committed extents [8, 10) and [10, 14)
+        let (new_ext, new_next_free) =
+            plan_append_extent(&sb, 10_000).expect("append 10_000 bytes succeeds");
+        assert!(new_ext.active);
+        assert_eq!(new_ext.start_block, 14);
+        assert_eq!(new_ext.block_count, 3);
+        assert_eq!(new_ext.byte_len, 10_000);
+        assert_eq!(new_next_free, 17);
+
+        let updated_sb = CaFsSuperblock {
+            next_free_block: new_next_free,
+            entry_count: sb.entry_count + 1,
+            ..sb
+        };
+        assert_eq!(validate_superblock(&updated_sb, 128), Ok(()));
+        let extended = [valid_entries[0], valid_entries[1], valid_entries[2], new_ext];
+        assert_eq!(validate_cafs_extents(&extended, &updated_sb), Ok(()));
+
+        // Zero-byte append advances 0 blocks and remains valid
+        let (zero_ext, zero_next) = plan_append_extent(&updated_sb, 0).expect("zero-byte append");
+        assert_eq!(zero_ext.block_count, 0);
+        assert_eq!(zero_next, updated_sb.next_free_block);
+
+        // NoSpaceLeft, DirectoryFull, and FileTooLarge fail closed
+        assert_eq!(
+            plan_append_extent(&sb, (128 - 14) * CAFS_BLOCK_SIZE + 1),
+            Err(CaFsError::NoSpaceLeft)
+        );
+        assert_eq!(
+            plan_append_extent(
+                &CaFsSuperblock {
+                    entry_count: CAFS_MAX_ENTRIES as u32,
+                    ..sb
+                },
+                16
+            ),
+            Err(CaFsError::DirectoryFull)
+        );
+        assert_eq!(
+            plan_append_extent(&sb, u64::MAX),
+            Err(CaFsError::FileTooLarge)
         );
     }
 }
