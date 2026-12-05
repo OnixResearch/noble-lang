@@ -1,0 +1,274 @@
+{
+  "schema": "noble-r6-rtl-verilog-receipt/v1",
+  "status": "PASS",
+  "verification_tier": "T1_RTL_HARDWARE",
+  "zero_c11": true,
+  "zero_clang": true,
+  "zero_microcode": true,
+  "verilog_standard": "IEEE 1364-2005 / SystemVerilog synthesizable subset",
+  "simulator_mode": {
+    "structural_verilog_parser_nba_sim": true,
+    "iverilog_available": false,
+    "verilator_available": false
+  },
+  "summary": {
+    "pipelines_lowered": 3,
+    "total_vectors_verified_3way": 1200,
+    "mismatches_rtl_vs_x86_64": 0,
+    "mismatches_rtl_vs_wasm32": 0,
+    "all_pipelines_ii_eq_1": true,
+    "negative_controls_caught": "3/3",
+    "elapsed_ms": 54555.91
+  },
+  "pipelines": [
+    {
+      "fn_name": "fnv1a_hash_u8",
+      "module_name": "noble_fnv1a_hash_u8",
+      "source_path": "tools/noble-wasm-unikernel/kernels/fnv1a_hash_u8.nssa",
+      "kind": "streaming_fnv1a",
+      "grade": {
+        "latency_cycles": 1,
+        "initiation_interval": 1,
+        "throughput_bytes_per_cycle": 1,
+        "lut_estimate": 384,
+        "ff_estimate": 141,
+        "bram_blocks": 0,
+        "dsp_slices": 0
+      },
+      "identity": {
+        "ssa_blake3": "55aaab21418ad429d9331dcaff04ea0fa4974fb4a6b24a3a8be823fafbeca8e6",
+        "rtl_blake3": "e24ca4bc01fd39e0b2ab1572768d6420605fa232fb843645661b1f59580cb080",
+        "spec_id": "df6ee32afec6c96a4cc5c8499600930e40bdf66dcb30026c33b04fc54622dfb6",
+        "contract_id": "ef39e3aae2e7a003f88bae1d9b2f781df7171961d90b70e624b23c3b2b746305",
+        "abi_id": "c34328b8a359d097ea8aeec0706b4f504409f8e12750a128545cb1be33e9f418",
+        "impl_cert": {
+          "ok": true,
+          "layer": 4,
+          "domain": "noble-impl-cert/v1",
+          "impl_cert": {
+            "abi_id": "c34328b8a359d097ea8aeec0706b4f504409f8e12750a128545cb1be33e9f418",
+            "artifact_blake3": "e24ca4bc01fd39e0b2ab1572768d6420605fa232fb843645661b1f59580cb080",
+            "canonical_tier": "T1_RTL_HARDWARE",
+            "checker_id": "nssa-to-verilog/v1+FpgaRtlPipelineSem.lean+nanoda_bin-8MB",
+            "core_sem_id": "NobleMemSem/v1",
+            "isa_required": [
+              "fpga_ff",
+              "fpga_lut6"
+            ],
+            "residual_assumptions": [
+              "synchronous_posedge_clk_single_clock_domain",
+              "synthesis_tool_preserves_ieee1364_2005_rtl_semantics"
+            ],
+            "target_sem_id": "FpgaRtlPipelineSem/v1",
+            "verification_tier": "T1_RTL_HARDWARE"
+          },
+          "impl_cert_blake3": "92b5b1590887101910f49c2e9444acd7b7c4ff43ecba5ac34c1264f9a503e668",
+          "canonical_json": "{\"abi_id\":\"c34328b8a359d097ea8aeec0706b4f504409f8e12750a128545cb1be33e9f418\",\"artifact_blake3\":\"e24ca4bc01fd39e0b2ab1572768d6420605fa232fb843645661b1f59580cb080\",\"canonical_tier\":\"T1_RTL_HARDWARE\",\"checker_id\":\"nssa-to-verilog/v1+FpgaRtlPipelineSem.lean+nanoda_bin-8MB\",\"core_sem_id\":\"NobleMemSem/v1\",\"isa_required\":[\"fpga_ff\",\"fpga_lut6\"],\"residual_assumptions\":[\"synchronous_posedge_clk_single_clock_domain\",\"synthesis_tool_preserves_ieee1364_2005_rtl_semantics\"],\"target_sem_id\":\"FpgaRtlPipelineSem/v1\",\"verification_tier\":\"T1_RTL_HARDWARE\"}"
+        }
+      },
+      "verilog_lines": 87,
+      "verilog_bytes": 3508,
+      "x86_64_text_bytes": 47,
+      "x86_64_text_blake3": "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43",
+      "wasm32_bytes": 143,
+      "differential": {
+        "vectors": 400,
+        "total_bytes_streamed": 19472,
+        "total_clock_cycles": 19473,
+        "exact_latency_verified": true,
+        "ii_verified": 1,
+        "mismatches": 0
+      }
+    },
+    {
+      "fn_name": "rfc1071_cksum_u8",
+      "module_name": "noble_rfc1071_cksum_u8",
+      "source_path": "tools/noble-wasm-unikernel/kernels/rfc1071_cksum_u8.nssa",
+      "kind": "streaming_rfc1071",
+      "grade": {
+        "latency_cycles": 2,
+        "initiation_interval": 1,
+        "throughput_bytes_per_cycle": 2,
+        "lut_estimate": 296,
+        "ff_estimate": 196,
+        "bram_blocks": 0,
+        "dsp_slices": 0
+      },
+      "identity": {
+        "ssa_blake3": "45c2b0b248b207f1f7c9a08997bd7186374524e84dee6b0deb7546cb4bc7d849",
+        "rtl_blake3": "79f541e0ae76cb949e3a0f9241277405152af89f90eceeaa3717e0da43b28453",
+        "spec_id": "c502720f164c7e550554acf4c424407cdee030f29e6d39614e653b8c912e66c4",
+        "contract_id": "d040ffac8695e2d37a9e4c62fbddf721a7b1d7d9332e85b9a728233c74ca6a0f",
+        "abi_id": "b5c1836858f2fe109fa59798a021a9c3d268f59eed242e8c43401b664a7b9bd0",
+        "impl_cert": {
+          "ok": true,
+          "layer": 4,
+          "domain": "noble-impl-cert/v1",
+          "impl_cert": {
+            "abi_id": "b5c1836858f2fe109fa59798a021a9c3d268f59eed242e8c43401b664a7b9bd0",
+            "artifact_blake3": "79f541e0ae76cb949e3a0f9241277405152af89f90eceeaa3717e0da43b28453",
+            "canonical_tier": "T1_RTL_HARDWARE",
+            "checker_id": "nssa-to-verilog/v1+FpgaRtlPipelineSem.lean+nanoda_bin-8MB",
+            "core_sem_id": "NobleMemSem/v1",
+            "isa_required": [
+              "fpga_ff",
+              "fpga_lut6"
+            ],
+            "residual_assumptions": [
+              "synchronous_posedge_clk_single_clock_domain",
+              "synthesis_tool_preserves_ieee1364_2005_rtl_semantics"
+            ],
+            "target_sem_id": "FpgaRtlPipelineSem/v1",
+            "verification_tier": "T1_RTL_HARDWARE"
+          },
+          "impl_cert_blake3": "994918184def2f4a8b5b066f6feb11eedff7f82b44277f0495d7f65c97af287f",
+          "canonical_json": "{\"abi_id\":\"b5c1836858f2fe109fa59798a021a9c3d268f59eed242e8c43401b664a7b9bd0\",\"artifact_blake3\":\"79f541e0ae76cb949e3a0f9241277405152af89f90eceeaa3717e0da43b28453\",\"canonical_tier\":\"T1_RTL_HARDWARE\",\"checker_id\":\"nssa-to-verilog/v1+FpgaRtlPipelineSem.lean+nanoda_bin-8MB\",\"core_sem_id\":\"NobleMemSem/v1\",\"isa_required\":[\"fpga_ff\",\"fpga_lut6\"],\"residual_assumptions\":[\"synchronous_posedge_clk_single_clock_domain\",\"synthesis_tool_preserves_ieee1364_2005_rtl_semantics\"],\"target_sem_id\":\"FpgaRtlPipelineSem/v1\",\"verification_tier\":\"T1_RTL_HARDWARE\"}"
+        }
+      },
+      "verilog_lines": 103,
+      "verilog_bytes": 3956,
+      "x86_64_text_bytes": 215,
+      "x86_64_text_blake3": "944bc483b348e19cf23ce823e79ac3124cb1368c4ee6a11c62a69d66e168c0ca",
+      "wasm32_bytes": 245,
+      "differential": {
+        "vectors": 400,
+        "total_bytes_streamed": 23614,
+        "total_2byte_beats": 11907,
+        "total_clock_cycles": 11909,
+        "exact_latency_verified": true,
+        "ii_verified": 1,
+        "mismatches": 0
+      }
+    },
+    {
+      "fn_name": "pkt_cap_filter",
+      "module_name": "noble_pkt_cap_filter",
+      "source_path": "tools/noble-rtl/nssa-to-verilog.mjs#CANONICAL_PKT_CAP_FILTER_NSSA",
+      "kind": "pipelined_dag",
+      "ssa_op_count": 54,
+      "grade": {
+        "latency_cycles": 3,
+        "initiation_interval": 1,
+        "throughput_tx_per_cycle": 1,
+        "lut_estimate": 756,
+        "ff_estimate": 1347,
+        "bram_blocks": 0,
+        "dsp_slices": 0
+      },
+      "identity": {
+        "ssa_blake3": "ba7b3ac10cb48bb73260d78e325d204da525f208e07d2965ce97384ef09be13d",
+        "rtl_blake3": "5611313f3270793d189834a4f1f853d2fdef2f70a5ca3caee3d1ece9ee2d1197",
+        "spec_id": "fd709deeea8480d2b9e18ab21d7ef384f070148640f3c2b090cf4f585817e94d",
+        "contract_id": "9fd2bcf89403f8d62a75e5eee64c6b351977855449570b12102502deea4959bd",
+        "abi_id": "0a8aaeb9ba7287b74b1ca7f76cc9a4a3e8206135a44a4ef8186c8fe1f6ee2f34",
+        "impl_cert": {
+          "ok": true,
+          "layer": 4,
+          "domain": "noble-impl-cert/v1",
+          "impl_cert": {
+            "abi_id": "0a8aaeb9ba7287b74b1ca7f76cc9a4a3e8206135a44a4ef8186c8fe1f6ee2f34",
+            "artifact_blake3": "5611313f3270793d189834a4f1f853d2fdef2f70a5ca3caee3d1ece9ee2d1197",
+            "canonical_tier": "T1_RTL_HARDWARE",
+            "checker_id": "nssa-to-verilog/v1+FpgaRtlPipelineSem.lean+nanoda_bin-8MB",
+            "core_sem_id": "NobleMemSem/v1",
+            "isa_required": [
+              "fpga_ff",
+              "fpga_lut6"
+            ],
+            "residual_assumptions": [
+              "synchronous_posedge_clk_single_clock_domain",
+              "synthesis_tool_preserves_ieee1364_2005_rtl_semantics"
+            ],
+            "target_sem_id": "FpgaRtlPipelineSem/v1",
+            "verification_tier": "T1_RTL_HARDWARE"
+          },
+          "impl_cert_blake3": "f6b2395874b86a7e8f9c89d4964711b42fd89fb9097c8c3b3be01e4bebc43d47",
+          "canonical_json": "{\"abi_id\":\"0a8aaeb9ba7287b74b1ca7f76cc9a4a3e8206135a44a4ef8186c8fe1f6ee2f34\",\"artifact_blake3\":\"5611313f3270793d189834a4f1f853d2fdef2f70a5ca3caee3d1ece9ee2d1197\",\"canonical_tier\":\"T1_RTL_HARDWARE\",\"checker_id\":\"nssa-to-verilog/v1+FpgaRtlPipelineSem.lean+nanoda_bin-8MB\",\"core_sem_id\":\"NobleMemSem/v1\",\"isa_required\":[\"fpga_ff\",\"fpga_lut6\"],\"residual_assumptions\":[\"synchronous_posedge_clk_single_clock_domain\",\"synthesis_tool_preserves_ieee1364_2005_rtl_semantics\"],\"target_sem_id\":\"FpgaRtlPipelineSem/v1\",\"verification_tier\":\"T1_RTL_HARDWARE\"}"
+        }
+      },
+      "verilog_lines": 232,
+      "verilog_bytes": 8946,
+      "x86_64_text_bytes": 2142,
+      "x86_64_text_blake3": "adb9363cf6ef468f86421fc09fba878cd0a76161cac30d5835fd573d104ae6b8",
+      "wasm32_bytes": 461,
+      "differential": {
+        "vectors": 400,
+        "pass_verdicts": 136,
+        "drop_verdicts": 264,
+        "total_clock_cycles": 403,
+        "exact_latency_verified": true,
+        "ii_verified": 1,
+        "mismatches": 0
+      }
+    }
+  ],
+  "negative_controls": [
+    {
+      "name": "tampered_verilog_fnv1a_offset_basis",
+      "caught": true,
+      "expected_hex": "0xaf63fc4c860222ec",
+      "observed_tampered_hex": "0xaf63fd4c8602249f"
+    },
+    {
+      "name": "tampered_verilog_pkt_ethertype_const",
+      "caught": true,
+      "expected_hex": "0x46000ff",
+      "observed_tampered_hex": "0x46000fc"
+    },
+    {
+      "name": "reject_non_synthesizable_delay_initial",
+      "caught": true,
+      "errors_count": 3
+    }
+  ],
+  "lean_verification": {
+    "module": "FpgaRtlPipelineSem",
+    "lean_file": "verification/gpu-lower/proofs/FpgaRtlPipelineSem.lean",
+    "lean_file_blake3": "5fb963832dd8582f05a0cc9db028ed7ef285001d0a18631aa9044ed6d2601f8d",
+    "lean_version": "4.35.0",
+    "zero_sorry_ax": true,
+    "permitted_axioms_only": true,
+    "audited_theorems": {
+      "FpgaRtlPipelineSem.rtl_fnv1a_stream_sound": [
+        "propext",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_fnv1a_exact_latency": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_fnv1a_ii1_throughput": [
+        "propext",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_fnv1a_backpressure_invariant": [
+        "propext",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_k1_stream_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.rtl_k1_ii1_throughput": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "FpgaRtlPipelineSem.fpga_rtl_pipeline_master_certificate": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    },
+    "lean_compile_ms": 957.11,
+    "leanexport_ms": 745.23,
+    "export_blake3": "141694e176c24e3575548c1247ee7841ecec6abb964aee66f8fda958bf52a9ae",
+    "nanoda_bin_8mb_passed": true,
+    "nanoda_declarations_checked": 2608,
+    "nanoda_ms": 386.21,
+    "leanchecker_paranoid_fresh_passed": true,
+    "leanchecker_paranoid_ms": 51932.5
+  }
+}
