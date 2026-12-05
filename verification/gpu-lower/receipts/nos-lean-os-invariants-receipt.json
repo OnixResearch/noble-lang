@@ -1,0 +1,251 @@
+{
+  "schema": "noble-os-lean-invariants-receipt/v1",
+  "milestone": "NOS-TRACK-2-LEAN-OS-INVARIANTS",
+  "title": "Pure Noble OS End-to-End Lean 4.35 Security Invariants (Cap Arena, 16-Slot Linear Ring, CAFS, SIP Hot-Swap/Migration, NMSH v1 Mesh & X86_64StoreWorldSem Machine-Code Bridge)",
+  "timestamp_utc": "2026-12-05T11:20:07.570Z",
+  "host": "aspen3",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "status": "PASS",
+  "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid-fresh",
+  "proof_module": {
+    "path": "verification/gpu-lower/proofs/NobleOsInvariantsSem.lean",
+    "sha256": "3ef40f733df7ae464911aac710b6e024d00042a51c4bff15f34a9c91e3985313",
+    "line_count": 2197,
+    "imports": [
+      "X86_64StoreWorldSem"
+    ],
+    "base_closure_modules": [
+      "NobleMemSem",
+      "X86_64MemSem",
+      "X86_64LoopInv",
+      "X86_64Avx2Sem",
+      "X86_64Fnv1aSem",
+      "X86_64MemEqSem",
+      "X86_64CksumSem",
+      "X86_64RespIndexSem",
+      "X86_64CallLinkSem",
+      "X86_64StoreWorldSem"
+    ],
+    "exported_theorem_count": 27,
+    "theorem_groups": {
+      "cap_arena_non_escalation_and_epoch_isolation": [
+        "NobleOsInvariantsSem.os_cap_attenuate_monotone",
+        "NobleOsInvariantsSem.os_cap_attenuate_step_no_escalation",
+        "NobleOsInvariantsSem.os_cap_revoke_invalidates_stale",
+        "NobleOsInvariantsSem.os_cap_check_read_only"
+      ],
+      "linear_ipc_ring_16_slot_ownership_conservation": [
+        "NobleOsInvariantsSem.os_linear_ring_slot_states_disjoint",
+        "NobleOsInvariantsSem.os_linear_ring_init_inv",
+        "NobleOsInvariantsSem.os_linear_ring_step_preserves_invariant",
+        "NobleOsInvariantsSem.os_linear_ring_no_double_consume",
+        "NobleOsInvariantsSem.os_linear_ring_fail_no_mutation"
+      ],
+      "cafs_crash_safe_geometry_and_tamper_rejection": [
+        "NobleOsInvariantsSem.os_cafs_folded_cksum_const_exact",
+        "NobleOsInvariantsSem.os_cafs_alloc_within_bounds",
+        "NobleOsInvariantsSem.os_cafs_tamper_fails_closed",
+        "NobleOsInvariantsSem.os_cafs_corrupt_sb_fails_closed"
+      ],
+      "sip_hotswap_subsumption_and_no_split_brain_migration": [
+        "NobleOsInvariantsSem.os_sip_hotswap_subsumption_refl",
+        "NobleOsInvariantsSem.os_sip_hotswap_subsumption_trans",
+        "NobleOsInvariantsSem.os_sip_hotswap_escalation_rejected",
+        "NobleOsInvariantsSem.os_sip_hotswap_preserves_world",
+        "NobleOsInvariantsSem.os_sip_no_split_brain_trace",
+        "NobleOsInvariantsSem.os_sip_no_split_brain_any_op_trace"
+      ],
+      "mesh_nmsh_v1_roundtrip_and_hop_bounded_delegation": [
+        "NobleOsInvariantsSem.os_mesh_hdr_encode_len",
+        "NobleOsInvariantsSem.os_mesh_hdr_roundtrip",
+        "NobleOsInvariantsSem.os_mesh_delegate_attenuated_and_bounded",
+        "NobleOsInvariantsSem.os_mesh_decode_truncated_fails_closed"
+      ],
+      "store_world_pcc_machine_code_bridge": [
+        "NobleOsInvariantsSem.store_world_pcc_preserves_os_invariant",
+        "NobleOsInvariantsSem.store_world_pcc_refines_abstract_os_step",
+        "NobleOsInvariantsSem.store_world_pcc_inclusive_preserves_os_invariant",
+        "NobleOsInvariantsSem.store_world_pcc_preserves_os_invariant_trace"
+      ]
+    },
+    "fail_closed_negative_controls": [
+      "NobleOsInvariantsSem.os_cap_revoke_invalidates_stale",
+      "NobleOsInvariantsSem.os_linear_ring_no_double_consume",
+      "NobleOsInvariantsSem.os_linear_ring_fail_no_mutation",
+      "NobleOsInvariantsSem.os_cafs_tamper_fails_closed",
+      "NobleOsInvariantsSem.os_cafs_corrupt_sb_fails_closed",
+      "NobleOsInvariantsSem.os_sip_hotswap_escalation_rejected",
+      "NobleOsInvariantsSem.os_sip_no_split_brain_trace",
+      "NobleOsInvariantsSem.os_mesh_delegate_attenuated_and_bounded",
+      "NobleOsInvariantsSem.os_mesh_decode_truncated_fails_closed"
+    ]
+  },
+  "covered_pure_noble_os_kernels": [
+    "kernels/os/os_cap_arena.nssa",
+    "kernels/os/os_linear_ring.nssa",
+    "kernels/os/os_cafs_engine.nssa",
+    "kernels/os/os_sip_exec.nssa",
+    "kernels/os/os_mesh_proto.nssa"
+  ],
+  "formal_verification": {
+    "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "toolchain_sha256": {
+      "lean": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+      "leanexport": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+      "nanoda_bin": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+      "leanchecker_paranoid": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+    },
+    "base_closure_reused_cache": true,
+    "base_closure_build_ms": 0,
+    "lean_compile_ms": 2684.3,
+    "lean_warnings": 0,
+    "sorry_count": 0,
+    "native_axioms": 0,
+    "permitted_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "observed_axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "theorem_axioms": {
+      "NobleOsInvariantsSem.os_cap_attenuate_monotone": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_cap_attenuate_step_no_escalation": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_cap_revoke_invalidates_stale": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_cap_check_read_only": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_linear_ring_slot_states_disjoint": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_linear_ring_step_preserves_invariant": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_linear_ring_no_double_consume": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_linear_ring_fail_no_mutation": [
+        "propext"
+      ],
+      "NobleOsInvariantsSem.os_cafs_folded_cksum_const_exact": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_cafs_alloc_within_bounds": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_cafs_tamper_fails_closed": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_cafs_corrupt_sb_fails_closed": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_sip_hotswap_subsumption_refl": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_sip_hotswap_subsumption_trans": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_sip_hotswap_escalation_rejected": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_sip_hotswap_preserves_world": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_sip_no_split_brain_trace": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_sip_no_split_brain_any_op_trace": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_mesh_hdr_roundtrip": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_mesh_delegate_attenuated_and_bounded": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_mesh_decode_truncated_fails_closed": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.store_world_pcc_preserves_os_invariant": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.store_world_pcc_refines_abstract_os_step": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.store_world_pcc_inclusive_preserves_os_invariant": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.store_world_pcc_preserves_os_invariant_trace": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsInvariantsSem.os_linear_ring_init_inv": [],
+      "NobleOsInvariantsSem.os_mesh_hdr_encode_len": []
+    },
+    "leanexport": {
+      "status": "PASS",
+      "wall_ms": 2520.2,
+      "export_lines": 947035,
+      "export_bytes": 48609318,
+      "export_sha256": "dd51c89303b90e05056fe2f46910a5967cb63355ef6b4506d96c6b1e3a26aa57",
+      "exported_roots": 27
+    },
+    "nanoda_bin": {
+      "status": "PASS",
+      "ulimit_s_kb": 8192,
+      "stack_size_bytes": 8388608,
+      "unpermitted_axiom_hard_error": true,
+      "declarations_checked": 5051,
+      "wall_ms": 4619.8,
+      "stdout": "Checked 5051 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "leanchecker_paranoid_fresh": {
+      "status": "PASS",
+      "wall_ms": 256625.9
+    },
+    "proofs_dir_olean_count": 0
+  }
+}
