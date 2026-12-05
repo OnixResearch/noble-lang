@@ -1,18 +1,18 @@
 //! Bare-Metal VirtIO 1.0 Modern PCI MMIO Block Driver (`blk:`) &
-//! Crash-Safe Content-Addressed BLAKE3 Filesystem (`fs:`) for Noble OS (`OS-2` Part B).
+//! Crash-Safe Content-Addressed BLAKE3 Filesystem (`fs:`) for Noble OS (`OS-2` / `NOS-1`).
 //!
 //! Exports [`NOBLE_BLK_H`] and [`NOBLE_BLK_C`] as freestanding zero-libc C11 sources
 //! compiled exclusively under `-DNOBLE_OS_MODE` (keeping standard 2/4/6/7/9-kernel
 //! `build-pvh-unikernel` builds 100% byte-identical).
 //!
-//! Layout matches Verus `crates/noble-pcc-core/src/ca_fs.rs`:
-//! - Block 0 (4 KiB, sectors 0..7): `NOBLCAFS` superblock (`magic`, `version=1`,
-//!   `total_blocks`, `data_start_block=8`, `next_free_block`, `entry_count`,
-//!   `dir_blake3[32]`, `sb_blake3[32]`).
-//! - Blocks 1..7 (28 KiB, sectors 8..63): directory of `64` entries (`active`,
-//!   `name_len`, `name[48]`, `start_block`, `block_count`, `byte_len`,
-//!   `content_blake3[32]`).
-//! - Blocks `8..total_blocks-1`: append-only 4 KiB content-addressed file data blocks.
+//! All CAFS superblock validation, append-only sector allocation, directory updates, extent
+//! bounds checking, and 128-bit content hash verification execute directly inside the
+//! Lean-proved pure Noble SSA `os_cafs_engine_exec` kernel (`noble_os_cafs_engine_verified_rx`,
+//! `.text.noble_verified` Slot 11):
+//! - Block 0 (4 KiB, sectors 0..7): `os_cafs_engine_exec` 4096 B metadata block (`NOBLCAFS` LE
+//!   superblock + 32 directory entries with FNV-1a name hashes, sector extents & BLAKE3 halves).
+//! - Block 1 (4 KiB, sectors 8..15): 32-entry filename & full 32-byte BLAKE3 sidecar table.
+//! - Sectors `16..total_sectors-1`: append-only 512 B content-addressed file data sectors.
 
 /// Freestanding C11 integration header (`unikernel_blk.h`).
 pub const NOBLE_BLK_H: &str = r#"#ifndef NOBLE_UNIKERNEL_BLK_H
@@ -26,15 +26,21 @@ extern "C" {
 #endif
 
 #define NOBLE_BLK_SECTOR_SIZE        512u
-#define NOBLE_CAFS_MAGIC             0x4E4F424C43414653ULL /* "NOBLCAFS" */
+#define NOBLE_CAFS_MAGIC             0x534641434C424F4EULL /* "NOBLCAFS" LE */
 #define NOBLE_CAFS_VERSION           1u
 #define NOBLE_CAFS_BLOCK_SIZE        4096u
-#define NOBLE_CAFS_DATA_START_BLOCK  8ULL
-#define NOBLE_CAFS_MAX_ENTRIES       64u
+#define NOBLE_CAFS_DATA_START_SECTOR 16ULL
+#define NOBLE_CAFS_DATA_START_BLOCK  2ULL
+#define NOBLE_CAFS_MAX_ENTRIES       32u
 #define NOBLE_CAFS_MAX_NAME_LEN      47u
 #define NOBLE_CAFS_MAX_FILE_BYTES    16384u
-#define NOBLE_CAFS_DIR_BLOCKS        7u
-#define NOBLE_CAFS_DIR_BYTES         (NOBLE_CAFS_DIR_BLOCKS * NOBLE_CAFS_BLOCK_SIZE)
+
+/* Lean-proved Pure Noble SSA CAFS metadata engine (`.text.noble_verified` Slot 11). */
+extern int64_t noble_os_cafs_engine_verified_rx(
+    uint8_t *fs_meta,
+    uint8_t *io_buf,
+    int64_t op,
+    int64_t arg);
 
 #define NOBLE_FS_ERR_NOT_MOUNTED     (-1)
 #define NOBLE_FS_ERR_INVALID_ARG     (-2)
@@ -810,42 +816,53 @@ void noble_blk_get_stats(noble_blk_stats_t *out) {
 
 /* ============================================================================
  * Crash-Safe Content-Addressed BLAKE3 Filesystem (`fs:` on top of `blk:`)
+ * Driven directly by Lean-proved Pure Noble SSA `os_cafs_engine_exec` (Slot 11).
  * ============================================================================ */
-typedef struct __attribute__((packed)) {
-    uint64_t magic;
-    uint32_t version;
-    uint32_t _pad0;
-    uint64_t total_blocks;
-    uint64_t data_start_block;
-    uint64_t next_free_block;
-    uint32_t entry_count;
-    uint32_t _pad1;
-    uint8_t  dir_blake3[32];
-    uint8_t  sb_blake3[32];
-} cafs_superblock_t;
+#define CAFS_OP_VALIDATE_SB    1LL
+#define CAFS_OP_ALLOC_COMMIT   2LL
+#define CAFS_OP_LOOKUP_VERIFY  3LL
+#define CAFS_SB_CKSUM_SALT     0x9E3779B97F4A7C15ULL
 
-typedef struct __attribute__((packed)) {
-    uint32_t active;
+typedef struct {
     uint32_t name_len;
+    uint32_t _pad;
     char     name[48];
-    uint64_t start_block;
-    uint64_t block_count;
-    uint64_t byte_len;
     uint8_t  content_blake3[32];
-} cafs_dir_entry_t;
+} cafs_name_rec_t;
 
-typedef char blk_assert_sb_sz[(sizeof(cafs_superblock_t) == 112u) ? 1 : -1];
-typedef char blk_assert_de_sz[(sizeof(cafs_dir_entry_t) == 112u) ? 1 : -1];
-typedef char blk_assert_dir_fit[(sizeof(cafs_dir_entry_t) * NOBLE_CAFS_MAX_ENTRIES <= NOBLE_CAFS_DIR_BYTES) ? 1 : -1];
+typedef char blk_assert_names_fit[(sizeof(cafs_name_rec_t) * NOBLE_CAFS_MAX_ENTRIES <= NOBLE_CAFS_BLOCK_SIZE) ? 1 : -1];
 
-static cafs_superblock_t g_fs_sb;
-static uint8_t           g_fs_dir_blocks[NOBLE_CAFS_DIR_BYTES]    __attribute__((aligned(4096)));
-static uint8_t           g_fs_staging_dir[NOBLE_CAFS_DIR_BYTES]   __attribute__((aligned(4096)));
-static uint8_t           g_fs_blk_tmp[NOBLE_CAFS_BLOCK_SIZE]      __attribute__((aligned(4096)));
-static uint8_t           g_fs_io_buf[NOBLE_CAFS_MAX_FILE_BYTES]   __attribute__((aligned(4096)));
-static uint8_t           g_fs_last_write_b3[32];
-static uint32_t          g_fs_mounted = 0u;
-static uint32_t          g_fs_corrupt = 0u;
+static uint8_t  g_cafs_meta[NOBLE_CAFS_BLOCK_SIZE]      __attribute__((aligned(4096)));
+static uint8_t  g_cafs_staging[NOBLE_CAFS_BLOCK_SIZE]   __attribute__((aligned(4096)));
+static uint8_t  g_cafs_names_blk[NOBLE_CAFS_BLOCK_SIZE] __attribute__((aligned(4096)));
+static uint8_t  g_fs_io_buf[NOBLE_CAFS_MAX_FILE_BYTES]  __attribute__((aligned(4096)));
+static uint8_t  g_fs_sec_tmp[NOBLE_BLK_SECTOR_SIZE]     __attribute__((aligned(512)));
+static uint8_t  g_fs_last_write_b3[32];
+static uint32_t g_fs_mounted = 0u;
+static uint32_t g_fs_corrupt = 0u;
+
+static uint64_t cafs_rd_u64(const uint8_t *p) {
+    uint64_t v = 0ULL;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        v |= (uint64_t)p[i] << (8u * i);
+    }
+    return v;
+}
+
+static void cafs_wr_u64(uint8_t *p, uint64_t v) {
+    for (uint32_t i = 0u; i < 8u; i++) {
+        p[i] = (uint8_t)((v >> (8u * i)) & 0xFFu);
+    }
+}
+
+static uint64_t cafs_fnv1a(const char *s, size_t n) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint64_t)(uint8_t)s[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
 
 static int cafs_valid_name(const char *name, size_t *out_len) {
     if (name == NULL) {
@@ -867,122 +884,44 @@ static int cafs_valid_name(const char *name, size_t *out_len) {
     return 1;
 }
 
-static int cafs_name_eq(const cafs_dir_entry_t *e, const char *name, size_t nlen) {
-    if (e->name_len != (uint32_t)nlen) {
-        return 0;
-    }
-    for (size_t i = 0u; i < nlen; i++) {
-        if (e->name[i] != name[i]) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static void cafs_compute_sb_blake3(const uint8_t block0[NOBLE_CAFS_BLOCK_SIZE], uint8_t out32[32]) {
-    uint8_t copy[NOBLE_CAFS_BLOCK_SIZE];
-    blk_memcpy(copy, block0, NOBLE_CAFS_BLOCK_SIZE);
-    /* Zero sb_blake3 field (offset 80..112) before hashing the full 4 KiB Block 0 */
-    blk_memset(copy + 80u, 0u, 32u);
-    g_blk_blake3_fn(copy, NOBLE_CAFS_BLOCK_SIZE, out32);
-}
-
-static int cafs_validate_dir_extents(
-    const uint8_t *dir_bytes,
-    const cafs_superblock_t *sb) {
-    const cafs_dir_entry_t *entries = (const cafs_dir_entry_t *)(const void *)dir_bytes;
-    uint32_t active_seen = 0u;
-
-    for (uint32_t i = 0u; i < NOBLE_CAFS_MAX_ENTRIES; i++) {
-        const cafs_dir_entry_t *ei = &entries[i];
-        if (ei->active == 0u) {
-            continue;
-        }
-        if (ei->active != 1u) {
-            return 0;
-        }
-        active_seen++;
-        if (ei->name_len == 0u || ei->name_len > NOBLE_CAFS_MAX_NAME_LEN) {
-            return 0;
-        }
-        for (uint32_t k = 0u; k < ei->name_len; k++) {
-            uint8_t ch = (uint8_t)ei->name[k];
-            if (ch < 0x21u || ch > 0x7Eu || ch == (uint8_t)'/') {
-                return 0;
-            }
-        }
-        uint64_t cap_bytes = 0ULL;
-        if (__builtin_mul_overflow(ei->block_count, (uint64_t)NOBLE_CAFS_BLOCK_SIZE, &cap_bytes)) {
-            return 0;
-        }
-        if (ei->byte_len > cap_bytes) {
-            return 0;
-        }
-        if (ei->block_count > 0ULL) {
-            uint64_t end_i = 0ULL;
-            if (ei->start_block < sb->data_start_block ||
-                __builtin_add_overflow(ei->start_block, ei->block_count, &end_i) ||
-                end_i > sb->next_free_block) {
-                return 0;
-            }
-            for (uint32_t j = 0u; j < i; j++) {
-                const cafs_dir_entry_t *ej = &entries[j];
-                if (ej->active == 0u || ej->block_count == 0ULL) {
-                    continue;
-                }
-                uint64_t end_j = ej->start_block + ej->block_count;
-                if (ei->start_block < end_j && ej->start_block < end_i) {
-                    return 0; /* Overlapping extents rejected */
-                }
-            }
-        }
-    }
-
-    return (active_seen == sb->entry_count) ? 1 : 0;
-}
-
 int noble_fs_mkfs(void) {
-    if (!g_blk_ready || g_blk_sectors < 128ULL || g_blk_blake3_fn == NULL) {
+    if (!g_blk_ready || g_blk_sectors < 64ULL || g_blk_blake3_fn == NULL) {
         return NOBLE_FS_ERR_NOT_MOUNTED;
     }
-    uint64_t total_blocks = g_blk_sectors / 8ULL;
-    if (total_blocks < 16ULL) {
-        return NOBLE_FS_ERR_NO_SPACE;
+    uint64_t total_sectors = (g_blk_sectors > 65536ULL) ? 65536ULL : g_blk_sectors;
+    uint64_t w0 = NOBLE_CAFS_MAGIC;
+    uint64_t w1 = (uint64_t)NOBLE_CAFS_VERSION;
+    uint64_t w2 = total_sectors;
+    uint64_t w3 = NOBLE_CAFS_DATA_START_SECTOR;
+    uint64_t w4 = NOBLE_CAFS_DATA_START_SECTOR;
+    uint64_t w5 = 0ULL;
+    uint64_t w6 = 0ULL;
+    uint64_t w7 = w0 ^ w1 ^ w2 ^ w3 ^ w4 ^ w5 ^ w6 ^ CAFS_SB_CKSUM_SALT;
+
+    blk_memset(g_cafs_staging, 0u, NOBLE_CAFS_BLOCK_SIZE);
+    cafs_wr_u64(g_cafs_staging + 0u,  w0);
+    cafs_wr_u64(g_cafs_staging + 8u,  w1);
+    cafs_wr_u64(g_cafs_staging + 16u, w2);
+    cafs_wr_u64(g_cafs_staging + 24u, w3);
+    cafs_wr_u64(g_cafs_staging + 32u, w4);
+    cafs_wr_u64(g_cafs_staging + 40u, w5);
+    cafs_wr_u64(g_cafs_staging + 48u, w6);
+    cafs_wr_u64(g_cafs_staging + 56u, w7);
+
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    if (noble_os_cafs_engine_verified_rx(g_cafs_staging, (uint8_t *)io, CAFS_OP_VALIDATE_SB, 0LL) != 0LL) {
+        return NOBLE_FS_ERR_CORRUPT;
     }
 
-    blk_memset(g_fs_staging_dir, 0u, NOBLE_CAFS_DIR_BYTES);
-    uint8_t dir_b3[32];
-    g_blk_blake3_fn(g_fs_staging_dir, NOBLE_CAFS_DIR_BYTES, dir_b3);
-
-    /* Write directory blocks 1..7 first */
-    for (uint64_t b = 0ULL; b < (uint64_t)NOBLE_CAFS_DIR_BLOCKS; b++) {
-        if (noble_blk_write_block_4k(1ULL + b, g_fs_staging_dir + b * NOBLE_CAFS_BLOCK_SIZE) != 0) {
-            return NOBLE_FS_ERR_IO;
-        }
-    }
-
-    cafs_superblock_t sb;
-    blk_memset(&sb, 0u, sizeof(sb));
-    sb.magic            = NOBLE_CAFS_MAGIC;
-    sb.version          = NOBLE_CAFS_VERSION;
-    sb.total_blocks     = total_blocks;
-    sb.data_start_block = NOBLE_CAFS_DATA_START_BLOCK;
-    sb.next_free_block  = NOBLE_CAFS_DATA_START_BLOCK;
-    sb.entry_count      = 0u;
-    blk_memcpy(sb.dir_blake3, dir_b3, 32u);
-
-    blk_memset(g_fs_blk_tmp, 0u, NOBLE_CAFS_BLOCK_SIZE);
-    blk_memcpy(g_fs_blk_tmp, &sb, sizeof(sb));
-    cafs_compute_sb_blake3(g_fs_blk_tmp, sb.sb_blake3);
-    blk_memcpy(g_fs_blk_tmp, &sb, sizeof(sb));
-
-    /* Commit Block 0 LAST */
-    if (noble_blk_write_block_4k(0ULL, g_fs_blk_tmp) != 0) {
+    blk_memset(g_cafs_names_blk, 0u, NOBLE_CAFS_BLOCK_SIZE);
+    /* Write Block 1 (name sidecar) first, commit Block 0 (CAFS metadata) LAST. */
+    if (noble_blk_write_block_4k(1ULL, g_cafs_names_blk) != 0 ||
+        noble_blk_write_block_4k(0ULL, g_cafs_staging) != 0) {
         return NOBLE_FS_ERR_IO;
     }
 
-    blk_memcpy(&g_fs_sb, &sb, sizeof(sb));
-    blk_memset(g_fs_dir_blocks, 0u, NOBLE_CAFS_DIR_BYTES);
+    blk_memcpy(g_cafs_meta, g_cafs_staging, NOBLE_CAFS_BLOCK_SIZE);
     blk_memset(g_fs_last_write_b3, 0u, 32u);
     g_fs_mounted = 1u;
     g_fs_corrupt = 0u;
@@ -992,22 +931,19 @@ int noble_fs_mkfs(void) {
 int noble_fs_init(void) {
     g_fs_mounted = 0u;
     g_fs_corrupt = 0u;
-    blk_memset(&g_fs_sb, 0u, sizeof(g_fs_sb));
-    blk_memset(g_fs_dir_blocks, 0u, NOBLE_CAFS_DIR_BYTES);
+    blk_memset(g_cafs_meta, 0u, NOBLE_CAFS_BLOCK_SIZE);
+    blk_memset(g_cafs_names_blk, 0u, NOBLE_CAFS_BLOCK_SIZE);
 
-    if (!g_blk_ready || g_blk_sectors < 128ULL || g_blk_blake3_fn == NULL) {
+    if (!g_blk_ready || g_blk_sectors < 64ULL || g_blk_blake3_fn == NULL) {
         return NOBLE_FS_ERR_NOT_MOUNTED;
     }
-    uint64_t disk_blocks = g_blk_sectors / 8ULL;
-
-    if (noble_blk_read_block_4k(0ULL, g_fs_blk_tmp) != 0) {
+    if (noble_blk_read_block_4k(0ULL, g_cafs_staging) != 0) {
         return NOBLE_FS_ERR_IO;
     }
 
-    /* Check if Block 0 is completely zeroed (blank fresh disk -> auto-format) */
     int all_zero = 1;
     for (size_t i = 0u; i < NOBLE_CAFS_BLOCK_SIZE; i++) {
-        if (g_fs_blk_tmp[i] != 0u) {
+        if (g_cafs_staging[i] != 0u) {
             all_zero = 0;
             break;
         }
@@ -1016,50 +952,41 @@ int noble_fs_init(void) {
         return noble_fs_mkfs();
     }
 
-    cafs_superblock_t sb;
-    blk_memcpy(&sb, g_fs_blk_tmp, sizeof(sb));
-    if (sb.magic != NOBLE_CAFS_MAGIC || sb.version != NOBLE_CAFS_VERSION) {
-        g_fs_corrupt = 1u;
-        return NOBLE_FS_ERR_CORRUPT;
-    }
-    if (sb.total_blocks < 16ULL ||
-        sb.total_blocks > disk_blocks ||
-        sb.data_start_block != NOBLE_CAFS_DATA_START_BLOCK ||
-        sb.next_free_block < sb.data_start_block ||
-        sb.next_free_block > sb.total_blocks ||
-        sb.entry_count > NOBLE_CAFS_MAX_ENTRIES) {
+    /* Superblock validation via Lean-proved `os_cafs_engine_exec` (VALIDATE_SB). */
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    if (noble_os_cafs_engine_verified_rx(g_cafs_staging, (uint8_t *)io, CAFS_OP_VALIDATE_SB, 0LL) != 0LL ||
+        cafs_rd_u64(g_cafs_staging + 16u) > g_blk_sectors) {
         g_fs_corrupt = 1u;
         return NOBLE_FS_ERR_CORRUPT;
     }
 
-    uint8_t expected_sb_b3[32];
-    cafs_compute_sb_blake3(g_fs_blk_tmp, expected_sb_b3);
-    if (!blk_ct_eq32(expected_sb_b3, sb.sb_blake3)) {
-        g_fs_corrupt = 1u;
-        return NOBLE_FS_ERR_CORRUPT;
+    if (noble_blk_read_block_4k(1ULL, g_cafs_names_blk) != 0) {
+        return NOBLE_FS_ERR_IO;
     }
 
-    /* Read Directory Blocks 1..7 and verify dir_blake3 */
-    for (uint64_t b = 0ULL; b < (uint64_t)NOBLE_CAFS_DIR_BLOCKS; b++) {
-        if (noble_blk_read_block_4k(1ULL + b, g_fs_staging_dir + b * NOBLE_CAFS_BLOCK_SIZE) != 0) {
-            return NOBLE_FS_ERR_IO;
+    /* Cross-check Block 1 sidecar names/hashes against validated Block 0 entries. */
+    const cafs_name_rec_t *recs = (const cafs_name_rec_t *)(const void *)g_cafs_names_blk;
+    for (uint32_t i = 0u; i < NOBLE_CAFS_MAX_ENTRIES; i++) {
+        const uint8_t *ent = g_cafs_staging + 64u + (size_t)i * 64u;
+        uint64_t used = cafs_rd_u64(ent + 0u);
+        if (used == 0ULL) {
+            if (recs[i].name_len != 0u) {
+                g_fs_corrupt = 1u;
+                return NOBLE_FS_ERR_CORRUPT;
+            }
+            continue;
+        }
+        if (recs[i].name_len == 0u || recs[i].name_len > NOBLE_CAFS_MAX_NAME_LEN ||
+            cafs_fnv1a(recs[i].name, (size_t)recs[i].name_len) != cafs_rd_u64(ent + 8u) ||
+            cafs_rd_u64(recs[i].content_blake3 + 0u) != cafs_rd_u64(ent + 40u) ||
+            cafs_rd_u64(recs[i].content_blake3 + 8u) != cafs_rd_u64(ent + 48u)) {
+            g_fs_corrupt = 1u;
+            return NOBLE_FS_ERR_CORRUPT;
         }
     }
 
-    uint8_t actual_dir_b3[32];
-    g_blk_blake3_fn(g_fs_staging_dir, NOBLE_CAFS_DIR_BYTES, actual_dir_b3);
-    if (!blk_ct_eq32(actual_dir_b3, sb.dir_blake3)) {
-        g_fs_corrupt = 1u;
-        return NOBLE_FS_ERR_CORRUPT;
-    }
-
-    if (!cafs_validate_dir_extents(g_fs_staging_dir, &sb)) {
-        g_fs_corrupt = 1u;
-        return NOBLE_FS_ERR_CORRUPT;
-    }
-
-    blk_memcpy(&g_fs_sb, &sb, sizeof(sb));
-    blk_memcpy(g_fs_dir_blocks, g_fs_staging_dir, NOBLE_CAFS_DIR_BYTES);
+    blk_memcpy(g_cafs_meta, g_cafs_staging, NOBLE_CAFS_BLOCK_SIZE);
     g_fs_mounted = 1u;
     g_fs_corrupt = 0u;
     return 0;
@@ -1077,99 +1004,74 @@ int64_t noble_fs_write(const char *name, const uint8_t *data, size_t len, uint8_
         return NOBLE_FS_ERR_INVALID_ARG;
     }
 
-    uint64_t blocks_needed = (len == 0u) ? 0ULL : (((uint64_t)len + (uint64_t)(NOBLE_CAFS_BLOCK_SIZE - 1u)) / (uint64_t)NOBLE_CAFS_BLOCK_SIZE);
-    uint64_t new_next_free = 0ULL;
-    if (__builtin_add_overflow(g_fs_sb.next_free_block, blocks_needed, &new_next_free) ||
-        new_next_free > g_fs_sb.total_blocks) {
-        return NOBLE_FS_ERR_NO_SPACE;
-    }
-
-    const cafs_dir_entry_t *cur_entries = (const cafs_dir_entry_t *)(const void *)g_fs_dir_blocks;
-    int existing_idx = -1;
-    int free_idx = -1;
-    for (uint32_t i = 0u; i < NOBLE_CAFS_MAX_ENTRIES; i++) {
-        if (cur_entries[i].active) {
-            if (cafs_name_eq(&cur_entries[i], name, nlen)) {
-                existing_idx = (int)i;
-                break;
-            }
-        } else if (free_idx < 0) {
-            free_idx = (int)i;
-        }
-    }
-
-    int target_idx = (existing_idx >= 0) ? existing_idx : free_idx;
-    if (target_idx < 0) {
-        return NOBLE_FS_ERR_DIR_FULL;
-    }
-    uint32_t new_entry_count = g_fs_sb.entry_count + ((existing_idx >= 0) ? 0u : 1u);
-    if (new_entry_count > NOBLE_CAFS_MAX_ENTRIES) {
-        return NOBLE_FS_ERR_DIR_FULL;
-    }
-
     uint8_t content_b3[32];
     static const uint8_t k_empty_dummy[1] = {0u};
     g_blk_blake3_fn((len > 0u) ? data : k_empty_dummy, len, content_b3);
 
-    /* Step 1: Write ALL new data blocks to [next_free_block .. next_free_block + blocks_needed) FIRST */
-    uint64_t start_blk = g_fs_sb.next_free_block;
-    for (uint64_t b = 0ULL; b < blocks_needed; b++) {
-        blk_memset(g_fs_blk_tmp, 0u, NOBLE_CAFS_BLOCK_SIZE);
-        size_t off = (size_t)(b * (uint64_t)NOBLE_CAFS_BLOCK_SIZE);
-        size_t chunk = len - off;
-        if (chunk > NOBLE_CAFS_BLOCK_SIZE) {
-            chunk = NOBLE_CAFS_BLOCK_SIZE;
+    /* Stage metadata and invoke Lean-proved `os_cafs_engine_exec` (ALLOC_COMMIT). */
+    blk_memcpy(g_cafs_staging, g_cafs_meta, NOBLE_CAFS_BLOCK_SIZE);
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    io[0] = cafs_fnv1a(name, nlen);
+    io[1] = (uint64_t)len;
+    io[2] = cafs_rd_u64(content_b3 + 0u);
+    io[3] = cafs_rd_u64(content_b3 + 8u);
+
+    int64_t rc = noble_os_cafs_engine_verified_rx(
+        g_cafs_staging, (uint8_t *)io, CAFS_OP_ALLOC_COMMIT, 0LL);
+    if (rc != 0LL) {
+        if (rc == -41LL) {
+            return NOBLE_FS_ERR_NO_SPACE;
         }
-        if (chunk > 0u) {
-            blk_memcpy(g_fs_blk_tmp, data + off, chunk);
+        if (rc == -42LL) {
+            return NOBLE_FS_ERR_DIR_FULL;
         }
-        if (noble_blk_write_block_4k(start_blk + b, g_fs_blk_tmp) != 0) {
+        return NOBLE_FS_ERR_CORRUPT;
+    }
+
+    uint64_t slot         = io[4];
+    uint64_t start_sector = io[5];
+    uint64_t sector_count = io[6];
+    if (slot >= (uint64_t)NOBLE_CAFS_MAX_ENTRIES) {
+        return NOBLE_FS_ERR_CORRUPT;
+    }
+
+    /* Step 1: Append data sectors [start_sector .. start_sector + sector_count) FIRST. */
+    for (uint64_t s = 0ULL; s < sector_count; s++) {
+        blk_memset(g_fs_sec_tmp, 0u, NOBLE_BLK_SECTOR_SIZE);
+        size_t off = (size_t)(s * (uint64_t)NOBLE_BLK_SECTOR_SIZE);
+        if (off < len) {
+            size_t chunk = len - off;
+            if (chunk > NOBLE_BLK_SECTOR_SIZE) {
+                chunk = NOBLE_BLK_SECTOR_SIZE;
+            }
+            blk_memcpy(g_fs_sec_tmp, data + off, chunk);
+        }
+        if (noble_blk_write_sector(start_sector + s, g_fs_sec_tmp) != 0) {
             return NOBLE_FS_ERR_IO;
         }
     }
 
-    /* Step 2: Update staging directory and write Blocks 1..7 */
-    blk_memcpy(g_fs_staging_dir, g_fs_dir_blocks, NOBLE_CAFS_DIR_BYTES);
-    cafs_dir_entry_t *stg_entries = (cafs_dir_entry_t *)(void *)g_fs_staging_dir;
-    cafs_dir_entry_t *slot = &stg_entries[target_idx];
-    blk_memset(slot, 0u, sizeof(*slot));
-    slot->active      = 1u;
-    slot->name_len    = (uint32_t)nlen;
-    blk_memcpy(slot->name, name, nlen);
-    slot->start_block = start_blk;
-    slot->block_count = blocks_needed;
-    slot->byte_len    = (uint64_t)len;
-    blk_memcpy(slot->content_blake3, content_b3, 32u);
-
-    uint8_t new_dir_b3[32];
-    g_blk_blake3_fn(g_fs_staging_dir, NOBLE_CAFS_DIR_BYTES, new_dir_b3);
-
-    for (uint64_t b = 0ULL; b < (uint64_t)NOBLE_CAFS_DIR_BLOCKS; b++) {
-        if (noble_blk_write_block_4k(1ULL + b, g_fs_staging_dir + b * NOBLE_CAFS_BLOCK_SIZE) != 0) {
-            return NOBLE_FS_ERR_IO;
-        }
-    }
-
-    /* Step 3: Commit Block 0 Superblock LAST */
-    cafs_superblock_t new_sb;
-    blk_memcpy(&new_sb, &g_fs_sb, sizeof(new_sb));
-    new_sb.next_free_block = new_next_free;
-    new_sb.entry_count     = new_entry_count;
-    blk_memcpy(new_sb.dir_blake3, new_dir_b3, 32u);
-    blk_memset(new_sb.sb_blake3, 0u, 32u);
-
-    blk_memset(g_fs_blk_tmp, 0u, NOBLE_CAFS_BLOCK_SIZE);
-    blk_memcpy(g_fs_blk_tmp, &new_sb, sizeof(new_sb));
-    cafs_compute_sb_blake3(g_fs_blk_tmp, new_sb.sb_blake3);
-    blk_memcpy(g_fs_blk_tmp, &new_sb, sizeof(new_sb));
-
-    if (noble_blk_write_block_4k(0ULL, g_fs_blk_tmp) != 0) {
+    /* Step 2: Update Block 1 filename/BLAKE3 sidecar and write Block 1. */
+    cafs_name_rec_t *recs = (cafs_name_rec_t *)(void *)g_cafs_names_blk;
+    cafs_name_rec_t saved;
+    blk_memcpy(&saved, &recs[slot], sizeof(saved));
+    blk_memset(&recs[slot], 0u, sizeof(recs[slot]));
+    recs[slot].name_len = (uint32_t)nlen;
+    blk_memcpy(recs[slot].name, name, nlen);
+    blk_memcpy(recs[slot].content_blake3, content_b3, 32u);
+    if (noble_blk_write_block_4k(1ULL, g_cafs_names_blk) != 0) {
+        blk_memcpy(&recs[slot], &saved, sizeof(saved));
         return NOBLE_FS_ERR_IO;
     }
 
-    /* Step 4: Commit in-memory mirror */
-    blk_memcpy(&g_fs_sb, &new_sb, sizeof(new_sb));
-    blk_memcpy(g_fs_dir_blocks, g_fs_staging_dir, NOBLE_CAFS_DIR_BYTES);
+    /* Step 3: Commit Block 0 metadata LAST (atomic crash boundary). */
+    if (noble_blk_write_block_4k(0ULL, g_cafs_staging) != 0) {
+        blk_memcpy(&recs[slot], &saved, sizeof(saved));
+        return NOBLE_FS_ERR_IO;
+    }
+
+    blk_memcpy(g_cafs_meta, g_cafs_staging, NOBLE_CAFS_BLOCK_SIZE);
     blk_memcpy(g_fs_last_write_b3, content_b3, 32u);
     if (out_blake3 != NULL) {
         blk_memcpy(out_blake3, content_b3, 32u);
@@ -1194,51 +1096,57 @@ int64_t noble_fs_read(
         return NOBLE_FS_ERR_INVALID_ARG;
     }
 
-    const cafs_dir_entry_t *entries = (const cafs_dir_entry_t *)(const void *)g_fs_dir_blocks;
-    const cafs_dir_entry_t *found = NULL;
-    for (uint32_t i = 0u; i < NOBLE_CAFS_MAX_ENTRIES; i++) {
-        if (entries[i].active && cafs_name_eq(&entries[i], name, nlen)) {
-            found = &entries[i];
-            break;
-        }
-    }
-    if (found == NULL) {
+    /* Pass 1: Locate entry & verify extent bounds via Lean-proved `os_cafs_engine_exec`. */
+    uint64_t name_hash = cafs_fnv1a(name, nlen);
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    io[0] = name_hash;
+    int64_t rc = noble_os_cafs_engine_verified_rx(
+        g_cafs_meta, (uint8_t *)io, CAFS_OP_LOOKUP_VERIFY, 0LL);
+    if (rc == -43LL) {
         return NOBLE_FS_ERR_NOT_FOUND;
     }
-
-    if (found->byte_len > (uint64_t)NOBLE_CAFS_MAX_FILE_BYTES) {
-        return NOBLE_FS_ERR_CORRUPT;
-    }
-    uint64_t cap_bytes = 0ULL;
-    if (__builtin_mul_overflow(found->block_count, (uint64_t)NOBLE_CAFS_BLOCK_SIZE, &cap_bytes) ||
-        found->byte_len > cap_bytes) {
+    if (rc != 0LL) {
         return NOBLE_FS_ERR_CORRUPT;
     }
 
-    if (found->block_count > 0ULL) {
-        uint64_t end_blk = 0ULL;
-        if (found->start_block < g_fs_sb.data_start_block ||
-            __builtin_add_overflow(found->start_block, found->block_count, &end_blk) ||
-            end_blk > g_fs_sb.next_free_block ||
-            found->block_count > 4ULL) {
-            return NOBLE_FS_ERR_CORRUPT;
-        }
-        for (uint64_t b = 0ULL; b < found->block_count; b++) {
-            if (noble_blk_read_block_4k(found->start_block + b, g_fs_io_buf + b * NOBLE_CAFS_BLOCK_SIZE) != 0) {
-                return NOBLE_FS_ERR_IO;
-            }
+    uint64_t start_sector = io[4];
+    uint64_t sector_count = io[5];
+    uint64_t byte_len     = io[6];
+    uint64_t slot         = io[7];
+    if (byte_len > (uint64_t)NOBLE_CAFS_MAX_FILE_BYTES ||
+        sector_count > (uint64_t)(NOBLE_CAFS_MAX_FILE_BYTES / NOBLE_BLK_SECTOR_SIZE) ||
+        slot >= (uint64_t)NOBLE_CAFS_MAX_ENTRIES) {
+        return NOBLE_FS_ERR_CORRUPT;
+    }
+
+    for (uint64_t s = 0ULL; s < sector_count; s++) {
+        if (noble_blk_read_sector(start_sector + s, g_fs_io_buf + s * NOBLE_BLK_SECTOR_SIZE) != 0) {
+            return NOBLE_FS_ERR_IO;
         }
     }
 
-    /* Cryptographic BLAKE3 integrity verification over full file bytes — FAIL CLOSED! */
+    /* Compute BLAKE3 over read file bytes, then verify via Lean-proved `os_cafs_engine_exec`! */
     uint8_t actual_b3[32];
     static const uint8_t k_empty_dummy[1] = {0u};
-    g_blk_blake3_fn((found->byte_len > 0ULL) ? g_fs_io_buf : k_empty_dummy, (size_t)found->byte_len, actual_b3);
-    if (!blk_ct_eq32(actual_b3, found->content_blake3)) {
+    g_blk_blake3_fn((byte_len > 0ULL) ? g_fs_io_buf : k_empty_dummy, (size_t)byte_len, actual_b3);
+
+    blk_memset(io, 0u, sizeof(io));
+    io[0] = name_hash;
+    io[1] = cafs_rd_u64(actual_b3 + 0u);
+    io[2] = cafs_rd_u64(actual_b3 + 8u);
+    io[3] = 1ULL; /* verify_hash_flag = 1 */
+    if (noble_os_cafs_engine_verified_rx(
+            g_cafs_meta, (uint8_t *)io, CAFS_OP_LOOKUP_VERIFY, 0LL) != 0LL) {
         return NOBLE_FS_ERR_CORRUPT;
     }
 
-    size_t take = (size_t)found->byte_len;
+    const cafs_name_rec_t *recs = (const cafs_name_rec_t *)(const void *)g_cafs_names_blk;
+    if (!blk_ct_eq32(actual_b3, recs[slot].content_blake3)) {
+        return NOBLE_FS_ERR_CORRUPT;
+    }
+
+    size_t take = (size_t)byte_len;
     if (take > max_len) {
         take = max_len;
     }
@@ -1260,27 +1168,28 @@ void noble_fs_get_stats(noble_fs_stats_t *out) {
     }
     out->mounted         = g_fs_mounted;
     out->corrupt         = g_fs_corrupt;
-    out->entry_count     = g_fs_mounted ? g_fs_sb.entry_count : 0u;
+    out->entry_count     = g_fs_mounted ? (uint32_t)cafs_rd_u64(g_cafs_meta + 40u) : 0u;
     out->_pad            = 0u;
-    out->total_blocks    = g_fs_mounted ? g_fs_sb.total_blocks : 0ULL;
-    out->next_free_block = g_fs_mounted ? g_fs_sb.next_free_block : 0ULL;
+    out->total_blocks    = g_fs_mounted ? (cafs_rd_u64(g_cafs_meta + 16u) / 8ULL) : 0ULL;
+    out->next_free_block = g_fs_mounted ? cafs_rd_u64(g_cafs_meta + 32u) : 0ULL;
 }
 
 int noble_fs_get_entry(uint32_t idx, noble_fs_dirent_info_t *out) {
     if (!g_fs_mounted || idx >= NOBLE_CAFS_MAX_ENTRIES || out == NULL) {
         return -1;
     }
-    const cafs_dir_entry_t *entries = (const cafs_dir_entry_t *)(const void *)g_fs_dir_blocks;
-    const cafs_dir_entry_t *e = &entries[idx];
+    const uint8_t *ent = g_cafs_meta + 64u + (size_t)idx * 64u;
+    uint64_t used = cafs_rd_u64(ent + 0u);
+    const cafs_name_rec_t *recs = (const cafs_name_rec_t *)(const void *)g_cafs_names_blk;
     blk_memset(out, 0u, sizeof(*out));
-    out->active      = e->active;
-    out->name_len    = e->name_len;
-    blk_memcpy(out->name, e->name, 48u);
-    out->start_block = e->start_block;
-    out->block_count = e->block_count;
-    out->byte_len    = e->byte_len;
-    blk_memcpy(out->content_blake3, e->content_blake3, 32u);
-    return e->active ? 1 : 0;
+    out->active      = (used != 0ULL) ? 1u : 0u;
+    out->name_len    = recs[idx].name_len;
+    blk_memcpy(out->name, recs[idx].name, 48u);
+    out->start_block = cafs_rd_u64(ent + 16u);
+    out->block_count = cafs_rd_u64(ent + 24u);
+    out->byte_len    = cafs_rd_u64(ent + 32u);
+    blk_memcpy(out->content_blake3, recs[idx].content_blake3, 32u);
+    return out->active ? 1 : 0;
 }
 
 void noble_fs_get_last_write_blake3(uint8_t out32[32]) {
@@ -1388,10 +1297,16 @@ mod tests {
         if let Ok(nm_out) = Command::new("nm").args(["-u"]).arg(&blk_o).output() {
             if nm_out.status.success() {
                 let undef = String::from_utf8_lossy(&nm_out.stdout);
-                assert!(
-                    undef.trim().is_empty(),
-                    "unikernel_blk.o must have zero undefined external symbols, found:\n{undef}"
-                );
+                for line in undef.lines() {
+                    let sym = line.trim().trim_start_matches('U').trim();
+                    if sym.is_empty() {
+                        continue;
+                    }
+                    assert_eq!(
+                        sym, "noble_os_cafs_engine_verified_rx",
+                        "unexpected undefined external symbol in unikernel_blk.o: `{sym}`"
+                    );
+                }
             }
         }
 
@@ -1405,11 +1320,54 @@ mod tests {
         let blk_h = dir.join("unikernel_blk.h");
         let blk_c = dir.join("unikernel_blk.c");
         let blk_o = dir.join("unikernel_blk.o");
+        let cafs_s = dir.join("os_cafs_engine.S");
+        let cafs_o = dir.join("os_cafs_engine.o");
         let harness_c = dir.join("harness.c");
         let harness_bin = dir.join("harness");
 
         std::fs::write(&blk_h, NOBLE_BLK_H).expect("write unikernel_blk.h");
         std::fs::write(&blk_c, NOBLE_BLK_C).expect("write unikernel_blk.c");
+
+        /* Compile the REAL Lean-proved `os_cafs_engine.nssa` straight to x86-64 bytes! */
+        let cafs_nssa = include_str!("../../../kernels/os/os_cafs_engine.nssa");
+        let compiled = crate::store_world_emit::compile_store_world_ssa_with_sw_store(
+            cafs_nssa,
+            Some("os_cafs_engine_exec"),
+            None,
+        )
+        .expect("compile os_cafs_engine.nssa");
+        let extracted =
+            noble_pcc::pcc_elf::extract_elf_symbol_text(&compiled.elf_bytes, "os_cafs_engine_exec")
+                .expect("extract os_cafs_engine_exec .text");
+        let mut asm = String::from(
+            ".text\n.p2align 4\n.globl noble_os_cafs_engine_verified_rx\n\
+             .type noble_os_cafs_engine_verified_rx, @function\n\
+             noble_os_cafs_engine_verified_rx:\n",
+        );
+        for chunk in extracted.bytes.chunks(16) {
+            asm.push_str("  .byte ");
+            for (idx, b) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    asm.push_str(", ");
+                }
+                asm.push_str(&format!("0x{b:02x}"));
+            }
+            asm.push('\n');
+        }
+        asm.push_str(".section .note.GNU-stack,\"\",@progbits\n");
+        std::fs::write(&cafs_s, asm).expect("write os_cafs_engine.S");
+        let asm_out = Command::new(&clang)
+            .args(["-c"])
+            .arg(&cafs_s)
+            .args(["-o"])
+            .arg(&cafs_o)
+            .output()
+            .expect("assemble os_cafs_engine.S");
+        assert!(
+            asm_out.status.success(),
+            "assemble os_cafs_engine.S failed:\n{}",
+            String::from_utf8_lossy(&asm_out.stderr)
+        );
 
         let c_out = Command::new(&clang)
             .env("NIX_HARDENING_ENABLE", "")
@@ -1569,14 +1527,14 @@ int main(void) {
     noble_blk_register_blake3_fn(host_blake3);
     noble_blk_host_attach_mock(MOCK_SECTORS, mock_disk_io);
 
-    /* 1. Blank disk -> auto-format and mount */
+    /* 1. Blank disk -> auto-format and mount via `os_cafs_engine_exec` */
     assert(noble_fs_init() == 0);
     noble_fs_stats_t st;
     noble_fs_get_stats(&st);
     assert(st.mounted == 1u && st.corrupt == 0u && st.entry_count == 0u);
-    assert(st.total_blocks == 256ULL && st.next_free_block == 8ULL);
+    assert(st.total_blocks == 256ULL && st.next_free_block == 16ULL);
 
-    /* 2. Write hello.txt -> verify BLAKE3 + read back */
+    /* 2. Write hello.txt (14B -> 1 sector at LBA 16) -> verify BLAKE3 + read back */
     const char *msg = "noble_os_lives";
     uint8_t wb3[32], rb3[32], expected_b3[32];
     host_blake3((const uint8_t *)msg, 14u, expected_b3);
@@ -1588,7 +1546,7 @@ int main(void) {
     assert(noble_fs_read("hello.txt", rbuf, sizeof(rbuf), &rlen, rb3) == 14);
     assert(rlen == 14u && memcmp(rbuf, msg, 14u) == 0 && memcmp(rb3, expected_b3, 32u) == 0);
 
-    /* 3. Multi-block file (5000B -> 2 blocks) + empty file (0B -> 0 blocks) */
+    /* 3. Multi-sector file (5000B -> 10 sectors: 17..26) + empty file (0B -> 1 sector: 27) */
     uint8_t big[5000], big_out[5000];
     for (size_t i = 0; i < sizeof(big); i++) big[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
     assert(noble_fs_write("big.bin", big, sizeof(big), NULL) == 5000);
@@ -1605,27 +1563,27 @@ int main(void) {
     /* 5. Simulated reboot (remount from same disk image) -> all 3 files persist */
     assert(noble_fs_init() == 0);
     noble_fs_get_stats(&st);
-    assert(st.mounted == 1u && st.entry_count == 3u && st.next_free_block == 11ULL);
+    assert(st.mounted == 1u && st.entry_count == 3u && st.next_free_block == 28ULL);
     memset(rbuf, 0, sizeof(rbuf));
     assert(noble_fs_read("hello.txt", rbuf, sizeof(rbuf), &rlen, NULL) == 14);
     assert(memcmp(rbuf, msg, 14u) == 0);
 
-    /* 6. Append-only overwrite: old Block 8 stays intact while hello.txt points to Block 11 */
+    /* 6. Append-only overwrite: old sector 16 stays intact while hello.txt points to sector 28 */
     const char *msg2 = "noble_os_v2";
     assert(noble_fs_write("hello.txt", (const uint8_t *)msg2, 11u, NULL) == 11);
-    assert(memcmp(&g_disk[8ULL * 4096ULL], msg, 14u) == 0); /* old block untouched! */
+    assert(memcmp(&g_disk[16ULL * 512ULL], msg, 14u) == 0); /* old sector untouched! */
     noble_fs_get_stats(&st);
-    assert(st.entry_count == 3u && st.next_free_block == 12ULL);
+    assert(st.entry_count == 3u && st.next_free_block == 29ULL);
     assert(noble_fs_read("hello.txt", rbuf, sizeof(rbuf), &rlen, NULL) == 11);
     assert(memcmp(rbuf, msg2, 11u) == 0);
 
-    /* 7. Bit-flip in data block 11 -> FAIL CLOSED with NOBLE_FS_ERR_CORRUPT (-10) */
-    g_disk[11ULL * 4096ULL + 3u] ^= 0x01u;
+    /* 7. Bit-flip in data sector 28 -> FAIL CLOSED with NOBLE_FS_ERR_CORRUPT (-10) */
+    g_disk[28ULL * 512ULL + 3u] ^= 0x01u;
     assert(noble_fs_read("hello.txt", rbuf, sizeof(rbuf), &rlen, NULL) == NOBLE_FS_ERR_CORRUPT);
-    g_disk[11ULL * 4096ULL + 3u] ^= 0x01u;
+    g_disk[28ULL * 512ULL + 3u] ^= 0x01u;
     assert(noble_fs_read("hello.txt", rbuf, sizeof(rbuf), &rlen, NULL) == 11);
 
-    /* 8. Bit-flip in directory block 1 -> remount fails closed */
+    /* 8. Bit-flip in Block 1 name sidecar -> remount fails closed */
     g_disk[1ULL * 4096ULL + 12u] ^= 0x80u;
     assert(noble_fs_init() == NOBLE_FS_ERR_CORRUPT);
     noble_fs_get_stats(&st);
@@ -1633,7 +1591,7 @@ int main(void) {
     g_disk[1ULL * 4096ULL + 12u] ^= 0x80u;
     assert(noble_fs_init() == 0);
 
-    /* 9. Bit-flip in superblock block 0 -> remount fails closed; mkfs recovers cleanly */
+    /* 9. Bit-flip in Block 0 superblock -> `os_cafs_engine_exec` fails closed; mkfs recovers cleanly */
     g_disk[20u] ^= 0x01u;
     assert(noble_fs_init() == NOBLE_FS_ERR_CORRUPT);
     assert(noble_fs_mkfs() == 0);
@@ -1658,6 +1616,7 @@ int main(void) {
             .arg(&dir)
             .arg(&harness_c)
             .arg(&blk_o)
+            .arg(&cafs_o)
             .args(["-o"])
             .arg(&harness_bin)
             .output()

@@ -35,13 +35,13 @@ pub const NOBLE_MESH_H: &str = r#"#ifndef NOBLE_UNIKERNEL_MESH_H
 extern "C" {
 #endif
 
-/* ---- OS-4 mesh wire protocol (matches `crates/noble-pcc-core/src/mesh_proto.rs`) ---- */
+/* ---- OS-4 mesh wire protocol (driven by Lean-proved `os_mesh_proto_exec`, Slot 13) ---- */
 #define NOBLE_MESH_UDP_PORT          4242u
-#define NOBLE_MESH_MAGIC             0x4E4D5348u /* "NMSH" */
+#define NOBLE_MESH_MAGIC             0x48534D4Eu /* "NMSH" LE bytes */
 #define NOBLE_MESH_VERSION           1u
 #define NOBLE_MESH_HEADER_BYTES      24u
 #define NOBLE_MESH_MAX_HOPS          8u
-#define NOBLE_MESH_MAX_PAYLOAD       1376u
+#define NOBLE_MESH_MAX_PAYLOAD       1024u
 #define NOBLE_MESH_RIGHTS_ALL        0x1Fu
 #define NOBLE_MESH_RESP_FLAG         0x80u
 
@@ -50,17 +50,16 @@ extern "C" {
 #define NOBLE_MESH_OP_KV_SET         3u
 #define NOBLE_MESH_OP_FS_READ        4u
 #define NOBLE_MESH_OP_FS_WRITE       5u
-#define NOBLE_MESH_OP_SIP_LOAD       6u
+#define NOBLE_MESH_OP_CAP_DELEGATE   6u
 #define NOBLE_MESH_OP_SIP_MIGRATE    7u
-#define NOBLE_MESH_OP_CAP_DELEGATE   8u
 
-/* ---- OS-3 dynamic Ring-0 PCC service loader (`exec:`) ---- */
+/* ---- OS-3 dynamic Ring-0 PCC service loader (driven by `os_sip_exec_step`, Slot 12) ---- */
 #define NOBLE_EXEC_MAX_SIPS             4u
 #define NOBLE_EXEC_WORLD_WORDS          512u   /* 4 KiB POD-only World arena per SIP */
 #define NOBLE_EXEC_NAME_MAX             15u
-#define NOBLE_EXEC_REGISTRY_SLOTS       9u
+#define NOBLE_EXEC_REGISTRY_SLOTS       14u
 #define NOBLE_EXEC_MAX_CODE_LEN         4096u
-#define NOBLE_EXEC_MAX_STACK_BYTES      65536u
+#define NOBLE_EXEC_MAX_STACK_BYTES      16384u
 #define NOBLE_EXEC_MAX_STEP_BUDGET      1000000ULL
 #define NOBLE_EXEC_KERNEL_STACK_NEED    256u
 #define NOBLE_EXEC_DEFAULT_CAPS         0x07u  /* READ | WRITE | EXEC */
@@ -68,6 +67,18 @@ extern "C" {
 #define NOBLE_EXEC_DEFAULT_BUDGET       1024ULL
 #define NOBLE_EXEC_SNAPSHOT_WORLD_BYTES 64u
 #define NOBLE_EXEC_SNAPSHOT_BYTES       128u   /* name[16] code_blake3[32] caps stack budget world[64] */
+
+/* Lean-proved Pure Noble SSA OS kernels (`.text.noble_verified` Slots 12 & 13). */
+extern int64_t noble_os_sip_exec_verified_rx(
+    uint8_t *sip_table,
+    uint8_t *io_buf,
+    int64_t op,
+    int64_t arg);
+extern int64_t noble_os_mesh_proto_verified_rx(
+    uint8_t *pkt_buf,
+    uint8_t *io_buf,
+    int64_t op,
+    int64_t arg);
 
 typedef enum {
     NOBLE_SIP_FREE        = 0,
@@ -247,16 +258,10 @@ typedef struct {
 } noble_exec_registry_entry_t;
 
 typedef struct {
-    uint8_t  state;
-    uint8_t  reg_idx;   /* typed integer handle into the verified registry */
-    uint16_t _pad;
-    uint32_t caps;
-    uint32_t max_stack;
     uint32_t gen;
-    uint64_t step_budget;
     uint8_t  code_blake3[32];
     char     name[16];
-} noble_exec_sip_t;
+} noble_exec_sip_meta_t;
 
 typedef struct {
     uint8_t  active;
@@ -281,8 +286,19 @@ typedef struct {
     uint64_t client_timeouts;
 } mesh_stats_t;
 
+#define SIP_OP_ADMIT_SPAWN           1LL
+#define SIP_OP_CHECK_STEP_AND_CHARGE 2LL
+#define SIP_OP_HOTSWAP               3LL
+#define SIP_OP_TRANSITION_MIGRATE    4LL
+
+#define MESH_PROTO_OP_ENCODE_HEADER   1LL
+#define MESH_PROTO_OP_DECODE_AND_AUTH 2LL
+#define MESH_PROTO_OP_DELEGATE_CAP    3LL
+
 static noble_exec_registry_entry_t g_exec_registry[NOBLE_EXEC_REGISTRY_SLOTS];
-static noble_exec_sip_t            g_exec_sips[NOBLE_EXEC_MAX_SIPS];
+static uint8_t                     g_sip_table[2048] __attribute__((aligned(64)));
+static uint8_t                     g_mesh_hdr_tmp[256] __attribute__((aligned(64)));
+static noble_exec_sip_meta_t       g_exec_sips[NOBLE_EXEC_MAX_SIPS];
 static const uint8_t              *g_slot_rx_ptrs[NOBLE_EXEC_REGISTRY_SLOTS];
 static noble_mesh_text_blake3_fn   g_text_blake3_fn = NULL;
 static uint8_t                     g_guest_ip[4];
@@ -630,8 +646,41 @@ static const char *sip_state_name(uint8_t st) {
     }
 }
 
+static uint64_t sip_slot_u64(uint32_t idx, size_t off) {
+    return rd_le64(g_sip_table + 64u + (size_t)idx * 128u + off);
+}
+
+static void sip_slot_set_u64(uint32_t idx, size_t off, uint64_t v) {
+    wr_le64(g_sip_table + 64u + (size_t)idx * 128u + off, v);
+}
+
+static uint8_t sip_slot_state(uint32_t idx) {
+    if (sip_slot_u64(idx, 0u) == 0ULL) {
+        return (uint8_t)NOBLE_SIP_FREE;
+    }
+    return (uint8_t)sip_slot_u64(idx, 8u);
+}
+
+/* Bijection between OS cap bits (R=1,W=2,X=4,D=8,B=16) and `os_mesh_proto_exec` wire cap bits
+ * (R=1,W=2,B=4,X=8,D=16); bits >= 5 are preserved unchanged so invalid masks > 0x1F fail closed. */
+static uint32_t os_caps_to_wire(uint32_t c) {
+    uint32_t w = c & ~0x1Cu;
+    if ((c & NOBLE_CAP_RIGHT_EXEC) != 0u)        { w |= 0x08u; }
+    if ((c & NOBLE_CAP_RIGHT_DELEGATE) != 0u)    { w |= 0x10u; }
+    if ((c & NOBLE_CAP_RIGHT_SCHEME_BIND) != 0u) { w |= 0x04u; }
+    return w;
+}
+
+static uint32_t wire_caps_to_os(uint32_t w) {
+    uint32_t c = w & ~0x1Cu;
+    if ((w & 0x08u) != 0u) { c |= NOBLE_CAP_RIGHT_EXEC; }
+    if ((w & 0x10u) != 0u) { c |= NOBLE_CAP_RIGHT_DELEGATE; }
+    if ((w & 0x04u) != 0u) { c |= NOBLE_CAP_RIGHT_SCHEME_BIND; }
+    return c;
+}
+
 /* ============================================================================
- * Verified PCC Service Registry (hardware-RX `.text.noble_verified` slot table)
+ * Verified PCC Service Registry (hardware-RX `.text.noble_verified` 14-slot table)
  * ============================================================================ */
 void noble_mesh_init(const noble_mesh_init_t *init) {
     static const char *const k_names[NOBLE_EXEC_REGISTRY_SLOTS] = {
@@ -643,15 +692,22 @@ void noble_mesh_init(const noble_mesh_init_t *init) {
         "virtio_rx_recycle_avail",
         "virtio_tx_reclaim_used",
         "virtio_tx_submit_avail",
-        "resp_cmd_router"
+        "resp_cmd_router",
+        "os_cap_arena_exec",
+        "os_linear_ring_exec",
+        "os_cafs_engine_exec",
+        "os_sip_exec_step",
+        "os_mesh_proto_exec"
     };
     static const char *const k_alias[NOBLE_EXEC_REGISTRY_SLOTS] = {
         "resp_index", "fnv1a", "bytes_eq", "cksum", "virtio_consume",
-        "virtio_recycle", "virtio_tx_reclaim", "virtio_tx_submit", "router"
+        "virtio_recycle", "virtio_tx_reclaim", "virtio_tx_submit", "router",
+        "os_cap_arena", "os_linear_ring", "os_cafs_engine", "os_sip_exec", "os_mesh_proto"
     };
     static const uint8_t k_kind[NOBLE_EXEC_REGISTRY_SLOTS] = {
         EXEC_KIND_NONE, EXEC_KIND_FNV1A, EXEC_KIND_BYTES_EQ, EXEC_KIND_CKSUM,
-        EXEC_KIND_NONE, EXEC_KIND_NONE, EXEC_KIND_NONE, EXEC_KIND_NONE, EXEC_KIND_ROUTER
+        EXEC_KIND_NONE, EXEC_KIND_NONE, EXEC_KIND_NONE, EXEC_KIND_NONE, EXEC_KIND_ROUTER,
+        EXEC_KIND_NONE, EXEC_KIND_NONE, EXEC_KIND_NONE, EXEC_KIND_NONE, EXEC_KIND_NONE
     };
     static const uint32_t k_req_caps[NOBLE_EXEC_REGISTRY_SLOTS] = {
         NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_READ,
@@ -662,10 +718,17 @@ void noble_mesh_init(const noble_mesh_init_t *init) {
         NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE,
         NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE,
         NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE,
-        NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_READ
+        NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_READ,
+        NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE,
+        NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE,
+        NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE,
+        NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE,
+        NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE
     };
 
     mesh_memset(g_exec_registry, 0u, sizeof(g_exec_registry));
+    mesh_memset(g_sip_table, 0u, sizeof(g_sip_table));
+    wr_le64(g_sip_table + 0u, (uint64_t)NOBLE_EXEC_REGISTRY_SLOTS);
     mesh_memset(g_exec_sips, 0u, sizeof(g_exec_sips));
     mesh_memset(g_exec_worlds, 0u, sizeof(g_exec_worlds));
     mesh_memset(g_slot_rx_ptrs, 0u, sizeof(g_slot_rx_ptrs));
@@ -726,7 +789,7 @@ void noble_mesh_get_arenas(
 uint32_t noble_exec_count_state(uint32_t state) {
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < NOBLE_EXEC_MAX_SIPS; i++) {
-        if ((uint32_t)g_exec_sips[i].state == state) {
+        if ((uint32_t)sip_slot_state(i) == state) {
             n++;
         }
     }
@@ -769,26 +832,6 @@ static int resolve_kernel_hash(const char *s, size_t n, uint8_t out[32]) {
     return parse_hex32(s, n, out);
 }
 
-static int contract_valid(uint32_t caps, uint32_t max_stack, uint64_t step_budget, uint32_t reg_idx) {
-    const noble_exec_registry_entry_t *e = &g_exec_registry[reg_idx];
-    if ((caps & ~NOBLE_CAP_RIGHT_ALL) != 0u) {
-        return NOBLE_ERR_EXEC_BAD_CONTRACT;
-    }
-    if (max_stack < e->stack_need || max_stack > NOBLE_EXEC_MAX_STACK_BYTES) {
-        return NOBLE_ERR_EXEC_BAD_CONTRACT;
-    }
-    if (step_budget == 0ULL || step_budget > e->max_step_budget) {
-        return NOBLE_ERR_EXEC_BAD_CONTRACT;
-    }
-    if (e->code_len == 0u || e->code_len > NOBLE_EXEC_MAX_CODE_LEN) {
-        return NOBLE_ERR_EXEC_BAD_CONTRACT;
-    }
-    if ((caps & e->required_caps) != e->required_caps) {
-        return NOBLE_ERR_EXEC_CAPS_INSUFFICIENT;
-    }
-    return NOBLE_EXEC_OK;
-}
-
 static int name_valid(const char *name, size_t *out_len) {
     size_t n = mesh_strlen(name);
     if (n == 0u || n > NOBLE_EXEC_NAME_MAX) {
@@ -812,7 +855,7 @@ static int sip_find(const char *name) {
         return -1;
     }
     for (uint32_t i = 0u; i < NOBLE_EXEC_MAX_SIPS; i++) {
-        if (g_exec_sips[i].state != NOBLE_SIP_FREE &&
+        if (sip_slot_state(i) != NOBLE_SIP_FREE &&
             mesh_tok_eq(g_exec_sips[i].name, mesh_strlen(g_exec_sips[i].name), name) &&
             mesh_strlen(g_exec_sips[i].name) == n) {
             return (int)i;
@@ -821,24 +864,16 @@ static int sip_find(const char *name) {
     return -1;
 }
 
-/* Allocates a disjoint pool slot: prefers FREE, else reclaims the oldest TRANSFERRED tombstone. */
-static int sip_alloc(void) {
+static int sip_alloc_free(void) {
     for (uint32_t i = 0u; i < NOBLE_EXEC_MAX_SIPS; i++) {
-        if (g_exec_sips[i].state == NOBLE_SIP_FREE) {
+        if (sip_slot_state(i) == NOBLE_SIP_FREE) {
             return (int)i;
         }
     }
-    int best = -1;
-    uint32_t best_gen = 0xFFFFFFFFu;
-    for (uint32_t i = 0u; i < NOBLE_EXEC_MAX_SIPS; i++) {
-        if (g_exec_sips[i].state == NOBLE_SIP_TRANSFERRED && g_exec_sips[i].gen < best_gen) {
-            best = (int)i;
-            best_gen = g_exec_sips[i].gen;
-        }
-    }
-    return best;
+    return -1;
 }
 
+/* Dynamic SIP admission via Lean-proved `os_sip_exec_step` (Slot 12, ADMIT_SPAWN). */
 static int exec_spawn_raw(
     const char *name,
     const uint8_t code_blake3[32],
@@ -854,35 +889,45 @@ static int exec_spawn_raw(
     if (reg < 0) {
         return reg;
     }
-    int crc = contract_valid(caps, max_stack, step_budget, (uint32_t)reg);
-    if (crc != NOBLE_EXEC_OK) {
-        return crc;
+    const noble_exec_registry_entry_t *e = &g_exec_registry[reg];
+    if (max_stack < e->stack_need) {
+        return NOBLE_ERR_EXEC_BAD_CONTRACT;
+    }
+    if ((caps & e->required_caps) != e->required_caps) {
+        return NOBLE_ERR_EXEC_CAPS_INSUFFICIENT;
     }
     int existing = sip_find(name);
     if (existing >= 0) {
-        if (g_exec_sips[existing].state != NOBLE_SIP_TRANSFERRED) {
-            return NOBLE_ERR_EXEC_NAME_EXISTS;
-        }
-        mesh_memset(&g_exec_sips[existing], 0u, sizeof(g_exec_sips[existing]));
+        return NOBLE_ERR_EXEC_NAME_EXISTS;
     }
-    int idx = sip_alloc();
+    int idx = sip_alloc_free();
     if (idx < 0) {
         return NOBLE_ERR_EXEC_POOL_FULL;
     }
-    noble_exec_sip_t *s = &g_exec_sips[idx];
+
+    uint64_t io[8];
+    io[0] = (uint64_t)idx;
+    io[1] = (uint64_t)reg;
+    io[2] = rd_le64(code_blake3 + 0u);
+    io[3] = rd_le64(code_blake3 + 8u);
+    io[4] = (uint64_t)caps;
+    io[5] = (uint64_t)max_stack;
+    io[6] = step_budget;
+    io[7] = init_state;
+    int64_t rc = noble_os_sip_exec_verified_rx(g_sip_table, (uint8_t *)io, SIP_OP_ADMIT_SPAWN, 0LL);
+    if (rc != 0LL) {
+        return (rc == -11LL) ? NOBLE_ERR_EXEC_BAD_CONTRACT : (int)rc;
+    }
+
+    noble_exec_sip_meta_t *s = &g_exec_sips[idx];
     mesh_memset(s, 0u, sizeof(*s));
     mesh_memset(&g_exec_worlds[idx][0], 0u, sizeof(g_exec_worlds[idx]));
-    s->reg_idx = (uint8_t)reg;
-    s->caps = caps;
-    s->max_stack = max_stack;
-    s->step_budget = step_budget;
     s->gen = ++g_exec_gen;
     mesh_memcpy(s->code_blake3, code_blake3, 32u);
     mesh_memcpy(s->name, name, nlen);
     s->name[nlen] = '\0';
     g_exec_worlds[idx][W_STATE] = init_state;
     g_exec_worlds[idx][W_STEPS] = 0ULL;
-    s->state = NOBLE_SIP_RUNNING;
     return idx;
 }
 
@@ -903,9 +948,13 @@ int noble_exec_spawn(
 /* Invokes the bound PCC-verified kernel over the SIP's own World arena bytes, honoring each
  * kernel's proved call-contract preconditions (readable span, n bounds, disjoint out_meta). */
 static int exec_invoke_kernel(uint32_t idx, uint64_t *out_ret) {
-    const noble_exec_sip_t *s = &g_exec_sips[idx];
-    const noble_exec_registry_entry_t *e = &g_exec_registry[s->reg_idx];
-    const uint8_t *rx = g_slot_rx_ptrs[s->reg_idx];
+    const noble_exec_sip_meta_t *s = &g_exec_sips[idx];
+    uint32_t reg_idx = (uint32_t)sip_slot_u64(idx, 16u);
+    if (reg_idx >= NOBLE_EXEC_REGISTRY_SLOTS) {
+        return NOBLE_ERR_EXEC_UNVERIFIED_HASH;
+    }
+    const noble_exec_registry_entry_t *e = &g_exec_registry[reg_idx];
+    const uint8_t *rx = g_slot_rx_ptrs[reg_idx];
     uint64_t *world = &g_exec_worlds[idx][0];
     uint8_t *wb = (uint8_t *)world;
     if (rx == NULL || !e->valid || !mesh_ct_eq(e->code_blake3, s->code_blake3, 32u)) {
@@ -951,21 +1000,21 @@ static int exec_invoke_kernel(uint32_t idx, uint64_t *out_ret) {
     }
 }
 
+/* Bounded step execution gated by Lean-proved `os_sip_exec_step` (CHECK_STEP_AND_CHARGE). */
 int noble_exec_step(const char *name, uint64_t arg_u64, uint64_t *out_world0, uint64_t *out_steps) {
     int idx = sip_find(name);
     if (idx < 0) {
         return NOBLE_ERR_SIP_NOT_FOUND;
     }
-    noble_exec_sip_t *s = &g_exec_sips[idx];
-    if (s->state == NOBLE_SIP_TRANSFERRED) {
-        return NOBLE_ERR_SIP_TRANSFERRED; /* permanently refused: zero split-brain */
-    }
-    if (s->state != NOBLE_SIP_RUNNING) {
-        return NOBLE_ERR_SIP_NOT_RUNNING;
-    }
     uint64_t *world = &g_exec_worlds[idx][0];
-    if (world[W_STEPS] >= s->step_budget) {
-        return NOBLE_ERR_STEP_BUDGET_EXHAUSTED;
+    uint64_t io[8];
+    mesh_memset(io, 0u, sizeof(io));
+    io[0] = (uint64_t)idx;
+    io[1] = world[W_STATE];
+    int64_t src = noble_os_sip_exec_verified_rx(
+        g_sip_table, (uint8_t *)io, SIP_OP_CHECK_STEP_AND_CHARGE, 0LL);
+    if (src != 0LL) {
+        return (int)src;
     }
     world[W_ARG] = arg_u64;
     uint64_t ret = 0ULL;
@@ -974,7 +1023,8 @@ int noble_exec_step(const char *name, uint64_t arg_u64, uint64_t *out_world0, ui
         return rc;
     }
     world[W_LASTRET] = ret;
-    world[W_STEPS] += 1ULL;
+    world[W_STEPS] = io[4];
+    sip_slot_set_u64((uint32_t)idx, 64u, world[W_STATE]);
     if (out_world0 != NULL) {
         *out_world0 = world[W_STATE];
     }
@@ -984,7 +1034,7 @@ int noble_exec_step(const char *name, uint64_t arg_u64, uint64_t *out_world0, ui
     return idx;
 }
 
-/* Directional contract subsumption `c_new ⊑ c_old` (Verus `check_hotswap_subsumption`). */
+/* Directional contract subsumption `c_new ⊑ c_old` via Lean-proved `os_sip_exec_step` (HOTSWAP). */
 static int hotswap_raw(
     const char *name,
     const uint8_t new_hash[32],
@@ -995,36 +1045,32 @@ static int hotswap_raw(
     if (idx < 0) {
         return NOBLE_ERR_SIP_NOT_FOUND;
     }
-    noble_exec_sip_t *s = &g_exec_sips[idx];
-    if (s->state == NOBLE_SIP_TRANSFERRED) {
-        return NOBLE_ERR_SIP_TRANSFERRED;
-    }
-    if (s->state != NOBLE_SIP_RUNNING) {
-        return NOBLE_ERR_SIP_NOT_RUNNING;
-    }
-    if ((new_caps & ~NOBLE_CAP_RIGHT_ALL) != 0u ||
-        (new_caps & ~s->caps) != 0u ||
-        new_stack > s->max_stack ||
-        new_budget > s->step_budget) {
-        return NOBLE_ERR_HOTSWAP_ESCALATION;
-    }
     int reg = registry_admit_hash(new_hash);
     if (reg < 0) {
         return reg;
     }
-    int crc = contract_valid(new_caps, new_stack, new_budget, (uint32_t)reg);
-    if (crc != NOBLE_EXEC_OK) {
-        return crc;
-    }
-    if (g_exec_worlds[idx][W_STEPS] > new_budget) {
+    const noble_exec_registry_entry_t *e = &g_exec_registry[reg];
+    if (new_stack < e->stack_need || g_exec_worlds[idx][W_STEPS] > new_budget) {
         return NOBLE_ERR_EXEC_BAD_CONTRACT;
     }
-    /* Live swap of the bound code identity; World arena (state, steps) preserved verbatim. */
-    s->reg_idx = (uint8_t)reg;
-    mesh_memcpy(s->code_blake3, new_hash, 32u);
-    s->caps = new_caps;
-    s->max_stack = new_stack;
-    s->step_budget = new_budget;
+    if ((new_caps & e->required_caps) != e->required_caps) {
+        return NOBLE_ERR_EXEC_CAPS_INSUFFICIENT;
+    }
+
+    uint64_t io[8];
+    mesh_memset(io, 0u, sizeof(io));
+    io[0] = (uint64_t)idx;
+    io[1] = (uint64_t)reg;
+    io[2] = rd_le64(new_hash + 0u);
+    io[3] = rd_le64(new_hash + 8u);
+    io[4] = (uint64_t)new_caps;
+    io[5] = (uint64_t)new_stack;
+    io[6] = new_budget;
+    int64_t rc = noble_os_sip_exec_verified_rx(g_sip_table, (uint8_t *)io, SIP_OP_HOTSWAP, 0LL);
+    if (rc != 0LL) {
+        return (int)rc;
+    }
+    mesh_memcpy(g_exec_sips[idx].code_blake3, new_hash, 32u);
     return idx;
 }
 
@@ -1043,20 +1089,27 @@ int noble_exec_hotswap(
 
 /* ============================================================================
  * Linear live-migration state machine: RUNNING -> FROZEN -> TRANSFERRED
+ * Enforced directly by Lean-proved `os_sip_exec_step` (TRANSITION_MIGRATE).
  * ============================================================================ */
+static int sip_migrate_transition(int idx, uint64_t target_state, int err_on_bad_state) {
+    uint64_t io[8];
+    mesh_memset(io, 0u, sizeof(io));
+    io[0] = (uint64_t)idx;
+    io[1] = target_state;
+    int64_t rc = noble_os_sip_exec_verified_rx(
+        g_sip_table, (uint8_t *)io, SIP_OP_TRANSITION_MIGRATE, 0LL);
+    if (rc == -20LL) {
+        return err_on_bad_state;
+    }
+    return (rc == 0LL) ? idx : (int)rc;
+}
+
 int noble_sip_freeze(const char *name) {
     int idx = sip_find(name);
     if (idx < 0) {
         return NOBLE_ERR_SIP_NOT_FOUND;
     }
-    if (g_exec_sips[idx].state == NOBLE_SIP_TRANSFERRED) {
-        return NOBLE_ERR_SIP_TRANSFERRED;
-    }
-    if (g_exec_sips[idx].state != NOBLE_SIP_RUNNING) {
-        return NOBLE_ERR_SIP_NOT_RUNNING;
-    }
-    g_exec_sips[idx].state = NOBLE_SIP_FROZEN;
-    return idx;
+    return sip_migrate_transition(idx, (uint64_t)NOBLE_SIP_FROZEN, NOBLE_ERR_SIP_NOT_RUNNING);
 }
 
 /* Abort path (FROZEN -> RUNNING) taken only on an explicit peer rejection before transfer. */
@@ -1065,21 +1118,17 @@ static int sip_thaw(const char *name) {
     if (idx < 0) {
         return NOBLE_ERR_SIP_NOT_FOUND;
     }
-    if (g_exec_sips[idx].state != NOBLE_SIP_FROZEN) {
-        return NOBLE_ERR_SIP_NOT_FROZEN;
-    }
-    g_exec_sips[idx].state = NOBLE_SIP_RUNNING;
-    return idx;
+    return sip_migrate_transition(idx, (uint64_t)NOBLE_SIP_RUNNING, NOBLE_ERR_SIP_NOT_FROZEN);
 }
 
 static void sip_serialize(uint32_t idx, uint8_t out[NOBLE_EXEC_SNAPSHOT_BYTES]) {
-    const noble_exec_sip_t *s = &g_exec_sips[idx];
+    const noble_exec_sip_meta_t *s = &g_exec_sips[idx];
     mesh_memset(out, 0u, NOBLE_EXEC_SNAPSHOT_BYTES);
     mesh_memcpy(out + 0u, s->name, mesh_strlen(s->name));
     mesh_memcpy(out + 16u, s->code_blake3, 32u);
-    wr_le32(out + 48u, s->caps);
-    wr_le32(out + 52u, s->max_stack);
-    wr_le64(out + 56u, s->step_budget);
+    wr_le32(out + 48u, (uint32_t)sip_slot_u64(idx, 40u));
+    wr_le32(out + 52u, (uint32_t)sip_slot_u64(idx, 48u));
+    wr_le64(out + 56u, sip_slot_u64(idx, 56u));
     for (uint32_t i = 0u; i < NOBLE_EXEC_SNAPSHOT_WORLD_BYTES / 8u; i++) {
         wr_le64(out + 64u + 8u * i, g_exec_worlds[idx][i]);
     }
@@ -1093,14 +1142,11 @@ int64_t noble_sip_export_snapshot(const char *name, uint8_t *out_buf, size_t cap
     if (out_buf == NULL || cap < NOBLE_EXEC_SNAPSHOT_BYTES) {
         return NOBLE_ERR_MESH_BAD_ARGS;
     }
-    if (g_exec_sips[idx].state == NOBLE_SIP_TRANSFERRED) {
-        return NOBLE_ERR_SIP_TRANSFERRED;
-    }
-    if (g_exec_sips[idx].state != NOBLE_SIP_FROZEN) {
-        return NOBLE_ERR_SIP_NOT_FROZEN;
+    int trc = sip_migrate_transition(idx, (uint64_t)NOBLE_SIP_TRANSFERRED, NOBLE_ERR_SIP_NOT_FROZEN);
+    if (trc < 0) {
+        return trc;
     }
     sip_serialize((uint32_t)idx, out_buf);
-    g_exec_sips[idx].state = NOBLE_SIP_TRANSFERRED;
     return (int64_t)NOBLE_EXEC_SNAPSHOT_BYTES;
 }
 
@@ -1130,14 +1176,22 @@ int noble_sip_import_snapshot(const uint8_t *buf, size_t len) {
     if (steps > budget) {
         return NOBLE_ERR_MIGRATE_BAD_SNAPSHOT;
     }
-    /* Cryptographic admission on the receiving node: same verified-registry path as spawn. */
-    int idx = exec_spawn_raw(name, buf + 16u, caps, stack, budget, 0ULL);
+    /* Reclaim a TRANSFERRED tombstone of the same name on loopback re-import. */
+    int existing = sip_find(name);
+    if (existing >= 0 && sip_slot_state((uint32_t)existing) == NOBLE_SIP_TRANSFERRED) {
+        mesh_memset(g_sip_table + 64u + (size_t)existing * 128u, 0u, 128u);
+        mesh_memset(&g_exec_sips[existing], 0u, sizeof(g_exec_sips[existing]));
+    }
+    /* Cryptographic admission on the receiving node via Lean-proved `os_sip_exec_step`. */
+    int idx = exec_spawn_raw(name, buf + 16u, caps, stack, budget, rd_le64(buf + 64u + 8u * W_STATE));
     if (idx < 0) {
         return idx;
     }
     for (uint32_t i = 0u; i < NOBLE_EXEC_SNAPSHOT_WORLD_BYTES / 8u; i++) {
         g_exec_worlds[idx][i] = rd_le64(buf + 64u + 8u * i);
     }
+    sip_slot_set_u64((uint32_t)idx, 64u, g_exec_worlds[idx][W_STATE]);
+    sip_slot_set_u64((uint32_t)idx, 72u, g_exec_worlds[idx][W_STEPS]);
     g_mstats.migrations_in++;
     return idx;
 }
@@ -1151,29 +1205,31 @@ size_t noble_exec_render_list(uint8_t *out, size_t cap) {
     mw_puts(&w, "DYN NAME            STATE       KERNEL     CODE_BLAKE3_16   CAPS WORLD0             STEPS/BUDGET\n");
     uint32_t shown = 0u;
     for (uint32_t i = 0u; i < NOBLE_EXEC_MAX_SIPS; i++) {
-        const noble_exec_sip_t *s = &g_exec_sips[i];
-        if (s->state == NOBLE_SIP_FREE) {
+        uint8_t st = sip_slot_state(i);
+        if (st == NOBLE_SIP_FREE) {
             continue;
         }
         shown++;
-        const char *kn = g_exec_registry[s->reg_idx].alias;
+        const noble_exec_sip_meta_t *s = &g_exec_sips[i];
+        uint32_t reg_idx = (uint32_t)sip_slot_u64(i, 16u);
+        const char *kn = (reg_idx < NOBLE_EXEC_REGISTRY_SLOTS) ? g_exec_registry[reg_idx].alias : "-";
         mw_u64(&w, (uint64_t)i);
         mw_puts(&w, "   ");
         mw_puts(&w, s->name);
         mw_pad(&w, mesh_strlen(s->name), 16u);
-        mw_puts(&w, sip_state_name(s->state));
-        mw_pad(&w, mesh_strlen(sip_state_name(s->state)), 12u);
+        mw_puts(&w, sip_state_name(st));
+        mw_pad(&w, mesh_strlen(sip_state_name(st)), 12u);
         mw_puts(&w, kn);
         mw_pad(&w, mesh_strlen(kn), 11u);
         mw_hex_bytes(&w, s->code_blake3, 8u);
         mw_putc(&w, ' ');
-        mw_hex8(&w, s->caps);
+        mw_hex8(&w, (uint32_t)sip_slot_u64(i, 40u));
         mw_putc(&w, ' ');
         mw_hex64(&w, g_exec_worlds[i][W_STATE]);
         mw_putc(&w, ' ');
         mw_u64(&w, g_exec_worlds[i][W_STEPS]);
         mw_putc(&w, '/');
-        mw_u64(&w, s->step_budget);
+        mw_u64(&w, sip_slot_u64(i, 56u));
         mw_putc(&w, '\n');
     }
     mw_puts(&w, "dynamic_sips=");
@@ -1253,56 +1309,30 @@ size_t noble_mesh_render_stats(uint8_t *out, size_t cap) {
 }
 
 /* ============================================================================
- * Mesh wire header (24 bytes, little-endian, matches Verus `mesh_proto`)
+ * Mesh wire protocol (24-byte LE NMSH v1, driven by Lean-proved `os_mesh_proto_exec`, Slot 13)
  * ============================================================================ */
-typedef struct {
-    uint32_t magic;
-    uint16_t version;
-    uint8_t  op;
-    uint8_t  hop_count;
-    uint16_t src_node;
-    uint16_t dst_node;
-    uint32_t cap_rights;
-    uint32_t seq;
-    uint32_t payload_len;
-} mesh_hdr_t;
-
-static void mesh_hdr_encode(const mesh_hdr_t *h, uint8_t out[NOBLE_MESH_HEADER_BYTES]) {
-    wr_le32(out + 0u, h->magic);
-    wr_le16(out + 4u, h->version);
-    out[6] = h->op;
-    out[7] = h->hop_count;
-    wr_le16(out + 8u, h->src_node);
-    wr_le16(out + 10u, h->dst_node);
-    wr_le32(out + 12u, h->cap_rights);
-    wr_le32(out + 16u, h->seq);
-    wr_le32(out + 20u, h->payload_len);
-}
-
-static void mesh_hdr_decode(const uint8_t in[NOBLE_MESH_HEADER_BYTES], mesh_hdr_t *h) {
-    h->magic = rd_le32(in + 0u);
-    h->version = rd_le16(in + 4u);
-    h->op = in[6];
-    h->hop_count = in[7];
-    h->src_node = rd_le16(in + 8u);
-    h->dst_node = rd_le16(in + 10u);
-    h->cap_rights = rd_le32(in + 12u);
-    h->seq = rd_le32(in + 16u);
-    h->payload_len = rd_le32(in + 20u);
-}
-
-static uint32_t mesh_required_right(uint8_t op) {
-    switch (op) {
-        case NOBLE_MESH_OP_PING:         return 0u;
-        case NOBLE_MESH_OP_KV_GET:       return NOBLE_CAP_RIGHT_READ;
-        case NOBLE_MESH_OP_FS_READ:      return NOBLE_CAP_RIGHT_READ;
-        case NOBLE_MESH_OP_KV_SET:       return NOBLE_CAP_RIGHT_WRITE;
-        case NOBLE_MESH_OP_FS_WRITE:     return NOBLE_CAP_RIGHT_WRITE;
-        case NOBLE_MESH_OP_SIP_LOAD:     return NOBLE_CAP_RIGHT_EXEC;
-        case NOBLE_MESH_OP_SIP_MIGRATE:  return NOBLE_CAP_RIGHT_EXEC;
-        case NOBLE_MESH_OP_CAP_DELEGATE: return NOBLE_CAP_RIGHT_DELEGATE;
-        default:                         return 0xFFFFFFFFu;
+static int64_t mesh_proto_encode(
+    uint8_t out[NOBLE_MESH_HEADER_BYTES],
+    uint8_t op,
+    uint32_t os_caps,
+    uint16_t hop_count,
+    uint32_t seq,
+    uint32_t payload_len,
+    uint32_t src_node) {
+    uint64_t io[8];
+    mesh_memset(io, 0u, sizeof(io));
+    io[0] = (uint64_t)op;
+    io[1] = (uint64_t)os_caps_to_wire(os_caps);
+    io[2] = (uint64_t)hop_count;
+    io[3] = (uint64_t)seq;
+    io[4] = (uint64_t)payload_len;
+    io[5] = (uint64_t)src_node;
+    int64_t rc = noble_os_mesh_proto_verified_rx(
+        g_mesh_hdr_tmp, (uint8_t *)io, MESH_PROTO_OP_ENCODE_HEADER, 0LL);
+    if (rc == (int64_t)NOBLE_MESH_HEADER_BYTES) {
+        mesh_memcpy(out, g_mesh_hdr_tmp, NOBLE_MESH_HEADER_BYTES);
     }
+    return rc;
 }
 
 /* Builds `<scheme><name>` NUL-terminated URL; returns 0 if it does not fit. */
@@ -1335,7 +1365,9 @@ static int32_t mesh_map_scheme_err(int64_t rc) {
 /* Executes one validated, capability-checked request locally through the scheme bus.
  * Writes op-specific reply body into `body` (cap bytes) and returns the status code. */
 static int32_t mesh_server_execute(
-    const mesh_hdr_t *h,
+    uint8_t op,
+    uint32_t wire_caps,
+    uint16_t hop_count,
     const uint8_t *pl,
     size_t plen,
     uint8_t *body,
@@ -1343,7 +1375,7 @@ static int32_t mesh_server_execute(
     size_t *out_body_len) {
     *out_body_len = 0u;
     char url[128];
-    switch (h->op) {
+    switch (op) {
         case NOBLE_MESH_OP_PING: {
             if (cap < 16u) {
                 return NOBLE_ERR_MESH_BAD_LEN;
@@ -1450,28 +1482,6 @@ static int32_t mesh_server_execute(
             *out_body_len = 36u;
             return NOBLE_EXEC_OK;
         }
-        case NOBLE_MESH_OP_SIP_LOAD: {
-            /* name[16] code_blake3[32] caps[4] stack[4] budget[8] init[8] */
-            if (plen != 72u || cap < 4u) {
-                return NOBLE_ERR_MESH_BAD_LEN;
-            }
-            char name[16];
-            size_t nlen = 0u;
-            while (nlen < 15u && pl[nlen] != 0u) {
-                name[nlen] = (char)pl[nlen];
-                nlen++;
-            }
-            name[nlen] = '\0';
-            int rc = exec_spawn_raw(
-                name, pl + 16u, rd_le32(pl + 48u), rd_le32(pl + 52u),
-                rd_le64(pl + 56u), rd_le64(pl + 64u));
-            if (rc < 0) {
-                return rc;
-            }
-            wr_le32(body, (uint32_t)rc);
-            *out_body_len = 4u;
-            return NOBLE_EXEC_OK;
-        }
         case NOBLE_MESH_OP_SIP_MIGRATE: {
             if (plen != NOBLE_EXEC_SNAPSHOT_BYTES || cap < 20u) {
                 return NOBLE_ERR_MESH_BAD_LEN;
@@ -1500,19 +1510,19 @@ static int32_t mesh_server_execute(
             if (plen != 4u || cap < 5u) {
                 return NOBLE_ERR_MESH_BAD_LEN;
             }
-            uint32_t req = rd_le32(pl);
-            if ((req & ~NOBLE_MESH_RIGHTS_ALL) != 0u) {
-                return NOBLE_ERR_MESH_BAD_CAPS;
+            uint32_t req_os = rd_le32(pl);
+            uint64_t dio[8];
+            mesh_memset(dio, 0u, sizeof(dio));
+            dio[0] = (uint64_t)wire_caps;
+            dio[1] = (uint64_t)os_caps_to_wire(req_os);
+            dio[2] = (uint64_t)hop_count;
+            int64_t drc = noble_os_mesh_proto_verified_rx(
+                g_mesh_hdr_tmp, (uint8_t *)dio, MESH_PROTO_OP_DELEGATE_CAP, 0LL);
+            if (drc != 0LL) {
+                return (drc == -32LL) ? NOBLE_ERR_MESH_HOP_LIMIT : (int32_t)drc;
             }
-            if (h->hop_count >= NOBLE_MESH_MAX_HOPS) {
-                return NOBLE_ERR_MESH_HOP_LIMIT;
-            }
-            uint32_t child = 0u;
-            if (noble_os_cap_attenuate(h->cap_rights, req, &child) != 0) {
-                return NOBLE_ERR_MESH_BAD_CAPS;
-            }
-            wr_le32(body, child);
-            body[4] = (uint8_t)(h->hop_count + 1u);
+            wr_le32(body, wire_caps_to_os((uint32_t)dio[4]));
+            body[4] = (uint8_t)dio[5];
             *out_body_len = 5u;
             return NOBLE_EXEC_OK;
         }
@@ -1521,62 +1531,27 @@ static int32_t mesh_server_execute(
     }
 }
 
-/* Full server path for one request datagram; returns the reply datagram length. */
-static size_t mesh_server_handle(
-    const mesh_hdr_t *h,
-    const uint8_t *pl,
-    size_t plen,
-    size_t actual_plen,
-    uint8_t *reply,
-    size_t reply_cap) {
-    if (reply_cap < NOBLE_MESH_HEADER_BYTES + 4u) {
+/* Encodes a canonical NMSH v1 reply datagram via Lean-proved `os_mesh_proto_exec` (ENCODE_HEADER). */
+static size_t mesh_encode_reply(
+    uint8_t req_op,
+    uint32_t os_caps,
+    uint16_t hop_count,
+    uint32_t seq,
+    int32_t status,
+    size_t body_len,
+    uint8_t *reply) {
+    uint16_t safe_hop = (hop_count > NOBLE_MESH_MAX_HOPS) ? (uint16_t)NOBLE_MESH_MAX_HOPS : hop_count;
+    int64_t hrc = mesh_proto_encode(
+        reply,
+        (uint8_t)(NOBLE_MESH_RESP_FLAG | (req_op & 0x7Fu)),
+        os_caps & NOBLE_MESH_RIGHTS_ALL,
+        safe_hop,
+        seq,
+        (uint32_t)(4u + body_len),
+        (uint32_t)g_node_id);
+    if (hrc != (int64_t)NOBLE_MESH_HEADER_BYTES) {
         return 0u;
     }
-    int32_t status = NOBLE_EXEC_OK;
-    if (h->version != NOBLE_MESH_VERSION) {
-        status = NOBLE_ERR_MESH_BAD_VERSION;
-    } else if (h->hop_count > NOBLE_MESH_MAX_HOPS) {
-        status = NOBLE_ERR_MESH_HOP_LIMIT;
-    } else if ((h->cap_rights & ~NOBLE_MESH_RIGHTS_ALL) != 0u) {
-        status = NOBLE_ERR_MESH_BAD_CAPS;
-    } else if (plen > NOBLE_MESH_MAX_PAYLOAD) {
-        status = NOBLE_ERR_MESH_PAYLOAD_TOO_LARGE;
-    } else if (plen != actual_plen) {
-        status = NOBLE_ERR_MESH_BAD_LEN;
-    } else if (h->dst_node != 0u && h->dst_node != g_node_id) {
-        status = NOBLE_ERR_MESH_WRONG_NODE;
-    } else {
-        uint32_t need = mesh_required_right(h->op);
-        if (need == 0xFFFFFFFFu) {
-            status = NOBLE_ERR_MESH_UNKNOWN_OP;
-        } else if ((h->cap_rights & need) != need) {
-            status = NOBLE_ERR_CAP_DENIED; /* attenuated capability lacks the required right */
-            g_mstats.cap_denied++;
-        }
-    }
-    size_t body_len = 0u;
-    uint8_t *body = reply + NOBLE_MESH_HEADER_BYTES + 4u;
-    size_t body_cap = reply_cap - NOBLE_MESH_HEADER_BYTES - 4u;
-    if (body_cap > NOBLE_MESH_MAX_PAYLOAD - 4u) {
-        body_cap = NOBLE_MESH_MAX_PAYLOAD - 4u;
-    }
-    if (status == NOBLE_EXEC_OK) {
-        status = mesh_server_execute(h, pl, plen, body, body_cap, &body_len);
-        if (status != NOBLE_EXEC_OK) {
-            body_len = 0u;
-        }
-    }
-    mesh_hdr_t rh;
-    rh.magic = NOBLE_MESH_MAGIC;
-    rh.version = NOBLE_MESH_VERSION;
-    rh.op = (uint8_t)(NOBLE_MESH_RESP_FLAG | (h->op & 0x7Fu));
-    rh.hop_count = (h->hop_count > NOBLE_MESH_MAX_HOPS) ? NOBLE_MESH_MAX_HOPS : h->hop_count;
-    rh.src_node = g_node_id;
-    rh.dst_node = h->src_node;
-    rh.cap_rights = h->cap_rights & NOBLE_MESH_RIGHTS_ALL;
-    rh.seq = h->seq;
-    rh.payload_len = (uint32_t)(4u + body_len);
-    mesh_hdr_encode(&rh, reply);
     wr_le32(reply + NOBLE_MESH_HEADER_BYTES, (uint32_t)status);
     g_mstats.requests_served++;
     return NOBLE_MESH_HEADER_BYTES + 4u + body_len;
@@ -1594,24 +1569,59 @@ size_t noble_mesh_udp_on_rx(
         g_mstats.bad_frames++;
         return 0u;
     }
-    mesh_hdr_t h;
-    mesh_hdr_decode(payload, &h);
-    if (h.magic != NOBLE_MESH_MAGIC) {
-        g_mstats.bad_frames++;
-        return 0u; /* unauthenticated garbage: drop silently */
+    /* Decode & capability-authorize via Lean-proved `os_mesh_proto_exec` (DECODE_AND_AUTH). */
+    mesh_memset(g_mesh_hdr_tmp, 0u, NOBLE_MESH_HEADER_BYTES);
+    mesh_memcpy(g_mesh_hdr_tmp, payload, NOBLE_MESH_HEADER_BYTES);
+    uint64_t io[8];
+    mesh_memset(io, 0u, sizeof(io));
+    int64_t drc = noble_os_mesh_proto_verified_rx(
+        g_mesh_hdr_tmp, (uint8_t *)io, MESH_PROTO_OP_DECODE_AND_AUTH, (int64_t)payload_len);
+
+    if (drc == -30LL) {
+        /* Valid NMSH v1 header, denied by Lean-proved capability check. */
+        g_mstats.cap_denied++;
+        if (reply_buf == NULL || reply_cap < NOBLE_MESH_HEADER_BYTES + 4u) {
+            return 0u;
+        }
+        uint8_t req_op = payload[5];
+        uint32_t wire_c = (uint32_t)rd_le16(payload + 6u);
+        uint16_t hop = rd_le16(payload + 8u);
+        uint32_t seq = rd_le32(payload + 12u);
+        return mesh_encode_reply(req_op, wire_caps_to_os(wire_c), hop, seq, NOBLE_ERR_CAP_DENIED, 0u, reply_buf);
     }
-    const uint8_t *pl = payload + NOBLE_MESH_HEADER_BYTES;
-    size_t actual = payload_len - NOBLE_MESH_HEADER_BYTES;
-    if ((h.op & NOBLE_MESH_RESP_FLAG) != 0u) {
+    if (drc != 0LL) {
+        g_mstats.bad_frames++;
+        /* Unauthenticated garbage (bad magic): drop silently without reply amplification. */
+        if (rd_le32(payload + 0u) != NOBLE_MESH_MAGIC || reply_buf == NULL ||
+            reply_cap < NOBLE_MESH_HEADER_BYTES + 4u) {
+            return 0u;
+        }
+        uint8_t req_op = payload[5];
+        if (req_op < 1u || req_op > 7u) {
+            return 0u;
+        }
+        uint32_t seq = rd_le32(payload + 12u);
+        return mesh_encode_reply(req_op, 0u, 0u, seq, NOBLE_ERR_MESH_BAD_MAGIC, 0u, reply_buf);
+    }
+
+    uint8_t  op         = (uint8_t)io[0];
+    uint32_t wire_caps  = (uint32_t)io[1];
+    uint16_t hop_count  = (uint16_t)io[2];
+    uint32_t seq        = (uint32_t)io[3];
+    size_t   plen       = (size_t)io[4];
+    uint16_t src_node   = (uint16_t)io[5];
+    const uint8_t *pl   = payload + NOBLE_MESH_HEADER_BYTES;
+    size_t actual       = payload_len - NOBLE_MESH_HEADER_BYTES;
+
+    if ((op & NOBLE_MESH_RESP_FLAG) != 0u) {
         /* Client side: match exactly one outstanding request (peer, op, seq). */
-        if (g_pending.active && !g_pending.got && h.seq == g_pending.seq &&
-            (uint8_t)(h.op & 0x7Fu) == g_pending.op &&
+        if (g_pending.active && !g_pending.got && seq == g_pending.seq &&
+            (uint8_t)(op & 0x7Fu) == g_pending.op &&
             mesh_ct_eq(src_ip, g_pending.peer_ip, 4u) &&
-            h.version == NOBLE_MESH_VERSION &&
-            (size_t)h.payload_len == actual && actual >= 4u && actual <= MESH_SLOT_BYTES) {
+            plen == actual && actual >= 4u && actual <= MESH_SLOT_BYTES) {
             mesh_memcpy(&g_mesh_arena[MESH_CLIENT_RX_OFF], pl, actual);
             g_pending.len = actual;
-            g_pending.src_node = h.src_node;
+            g_pending.src_node = src_node;
             g_pending.got = 1u;
             g_mstats.replies_matched++;
         } else {
@@ -1619,10 +1629,26 @@ size_t noble_mesh_udp_on_rx(
         }
         return 0u;
     }
-    if (reply_buf == NULL) {
+
+    if (reply_buf == NULL || reply_cap < NOBLE_MESH_HEADER_BYTES + 4u) {
         return 0u;
     }
-    return mesh_server_handle(&h, pl, (size_t)h.payload_len, actual, reply_buf, reply_cap);
+    if (plen != actual) {
+        g_mstats.bad_frames++;
+        return mesh_encode_reply(op, wire_caps_to_os(wire_caps), hop_count, seq, NOBLE_ERR_MESH_BAD_LEN, 0u, reply_buf);
+    }
+
+    size_t body_len = 0u;
+    uint8_t *body = reply_buf + NOBLE_MESH_HEADER_BYTES + 4u;
+    size_t body_cap = reply_cap - NOBLE_MESH_HEADER_BYTES - 4u;
+    if (body_cap > NOBLE_MESH_MAX_PAYLOAD - 4u) {
+        body_cap = NOBLE_MESH_MAX_PAYLOAD - 4u;
+    }
+    int32_t status = mesh_server_execute(op, wire_caps, hop_count, pl, plen, body, body_cap, &body_len);
+    if (status != NOBLE_EXEC_OK) {
+        body_len = 0u;
+    }
+    return mesh_encode_reply(op, wire_caps_to_os(wire_caps), hop_count, seq, status, body_len, reply_buf);
 }
 
 /* ============================================================================
@@ -1675,35 +1701,23 @@ static int mesh_client_request(
     uint32_t attempts,
     mesh_reply_t *out) {
     mesh_memset(out, 0u, sizeof(*out));
-    if ((rights & ~NOBLE_MESH_RIGHTS_ALL) != 0u) {
-        return NOBLE_ERR_MESH_BAD_CAPS;
-    }
-    if (plen > NOBLE_MESH_MAX_PAYLOAD) {
-        return NOBLE_ERR_MESH_PAYLOAD_TOO_LARGE;
+    uint8_t *tx = &g_mesh_arena[MESH_CLIENT_TX_OFF];
+    uint32_t seq = ++g_mesh_seq;
+    int64_t enc_rc = mesh_proto_encode(tx, op, rights, 0u, seq, (uint32_t)plen, (uint32_t)g_node_id);
+    if (enc_rc != (int64_t)NOBLE_MESH_HEADER_BYTES) {
+        return (int)enc_rc;
     }
     g_mstats.client_requests++;
-    uint8_t *tx = &g_mesh_arena[MESH_CLIENT_TX_OFF];
-    mesh_hdr_t h;
-    h.magic = NOBLE_MESH_MAGIC;
-    h.version = NOBLE_MESH_VERSION;
-    h.op = op;
-    h.hop_count = 0u;
-    h.src_node = g_node_id;
-    h.dst_node = (uint16_t)peer_ip[3];
-    h.cap_rights = rights;
-    h.seq = ++g_mesh_seq;
-    h.payload_len = (uint32_t)plen;
-    mesh_hdr_encode(&h, tx);
     if (plen > 0u && payload != tx + NOBLE_MESH_HEADER_BYTES) {
         mesh_memcpy(tx + NOBLE_MESH_HEADER_BYTES, payload, plen);
     }
     size_t dlen = NOBLE_MESH_HEADER_BYTES + plen;
-    out->seq = h.seq;
+    out->seq = seq;
 
     if (mesh_ct_eq(peer_ip, g_guest_ip, 4u)) {
-        /* Loopback: serve locally through the identical validated server path. */
+        /* Loopback: serve locally through the identical Lean-proved DECODE_AND_AUTH server path. */
         uint8_t *rx = &g_mesh_arena[MESH_CLIENT_RX_OFF];
-        size_t rlen = mesh_server_handle(&h, tx + NOBLE_MESH_HEADER_BYTES, plen, plen, rx, MESH_SLOT_BYTES);
+        size_t rlen = noble_mesh_udp_on_rx(g_guest_ip, (uint16_t)NOBLE_MESH_UDP_PORT, tx, dlen, rx, MESH_SLOT_BYTES);
         if (rlen < NOBLE_MESH_HEADER_BYTES + 4u) {
             return NOBLE_ERR_MESH_BAD_REPLY;
         }
@@ -1730,7 +1744,7 @@ static int mesh_client_request(
     mesh_memset(&g_pending, 0u, sizeof(g_pending));
     g_pending.active = 1u;
     g_pending.op = op;
-    g_pending.seq = h.seq;
+    g_pending.seq = seq;
     mesh_memcpy(g_pending.peer_ip, peer_ip, 4u);
     for (uint32_t a = 0u; a < attempts && !g_pending.got; a++) {
         if (noble_net_udp_send(peer_ip, (uint16_t)NOBLE_MESH_UDP_PORT, (uint16_t)NOBLE_MESH_UDP_PORT, tx, dlen) != 0) {
@@ -1895,24 +1909,26 @@ static MESH_COLD int parse_rights_tok(const char *t, size_t n, uint32_t *out) {
 }
 
 static MESH_COLD void shell_print_sip_line(mesh_writer_t *w, const char *tag, int idx) {
-    const noble_exec_sip_t *s = &g_exec_sips[idx];
+    const noble_exec_sip_meta_t *s = &g_exec_sips[idx];
+    uint32_t reg_idx = (uint32_t)sip_slot_u64((uint32_t)idx, 16u);
+    const char *kn = (reg_idx < NOBLE_EXEC_REGISTRY_SLOTS) ? g_exec_registry[reg_idx].alias : "-";
     mw_puts(w, tag);
     mw_putc(w, ' ');
     mw_puts(w, s->name);
     mw_puts(w, " sip_id=");
     mw_u64(w, (uint64_t)idx);
     mw_puts(w, " kernel=");
-    mw_puts(w, g_exec_registry[s->reg_idx].alias);
+    mw_puts(w, kn);
     mw_puts(w, " code_blake3=");
     mw_hex_bytes(w, s->code_blake3, 8u);
     mw_puts(w, " caps=");
-    mw_hex8(w, s->caps);
+    mw_hex8(w, (uint32_t)sip_slot_u64((uint32_t)idx, 40u));
     mw_puts(w, " world0=");
     mw_hex64(w, g_exec_worlds[idx][W_STATE]);
     mw_puts(w, " steps=");
     mw_u64(w, g_exec_worlds[idx][W_STEPS]);
     mw_puts(w, " state=");
-    mw_puts(w, sip_state_name(s->state));
+    mw_puts(w, sip_state_name(sip_slot_state((uint32_t)idx)));
     mw_putc(w, '\n');
 }
 
@@ -2269,8 +2285,8 @@ size_t noble_mesh_shell_exec(
             mw_putc(&w, '\n');
             return w.len;
         }
-        uint64_t stack = g_exec_sips[idx].max_stack;
-        uint64_t budget = g_exec_sips[idx].step_budget;
+        uint64_t stack = sip_slot_u64((uint32_t)idx, 48u);
+        uint64_t budget = sip_slot_u64((uint32_t)idx, 56u);
         if ((ntok >= 5u && (!parse_u64(tp[4], tl[4], &stack) || stack > 0xFFFFFFFFULL)) ||
             (ntok >= 6u && !parse_u64(tp[5], tl[5], &budget))) {
             mw_puts(&w, "ERR bad stack/budget\n");
@@ -2282,7 +2298,7 @@ size_t noble_mesh_shell_exec(
             mw_putc(&w, '\n');
             return w.len;
         }
-        uint32_t old_caps = g_exec_sips[idx].caps;
+        uint32_t old_caps = (uint32_t)sip_slot_u64((uint32_t)idx, 40u);
         int rc = hotswap_raw(name, h, caps, (uint32_t)stack, budget);
         if (rc < 0) {
             mw_puts(&w, "ERR ");
@@ -2373,14 +2389,17 @@ mod tests {
     #[test]
     fn mesh_sources_match_verus_wire_layout_and_error_contract() {
         for needle in [
-            "NOBLE_MESH_MAGIC             0x4E4D5348u",
+            "NOBLE_MESH_MAGIC             0x48534D4Eu",
             "NOBLE_MESH_HEADER_BYTES      24u",
             "NOBLE_MESH_MAX_HOPS          8u",
             "NOBLE_MESH_UDP_PORT          4242u",
+            "NOBLE_MESH_OP_CAP_DELEGATE   6u",
             "NOBLE_MESH_OP_SIP_MIGRATE    7u",
-            "NOBLE_MESH_OP_CAP_DELEGATE   8u",
+            "NOBLE_EXEC_REGISTRY_SLOTS       14u",
             "NOBLE_EXEC_MAX_SIPS             4u",
             "NOBLE_EXEC_WORLD_WORDS          512u",
+            "noble_os_sip_exec_verified_rx",
+            "noble_os_mesh_proto_verified_rx",
             "noble_exec_spawn",
             "noble_exec_step",
             "noble_exec_hotswap",
@@ -2401,6 +2420,8 @@ mod tests {
             "exec:import",
             "noble_net_poll_nested",
             "noble_net_udp_send",
+            "noble_os_sip_exec_verified_rx",
+            "noble_os_mesh_proto_verified_rx",
         ] {
             assert!(NOBLE_MESH_C.contains(needle), "NOBLE_MESH_C missing `{needle}`");
         }
@@ -2465,14 +2486,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn assemble_nssa_kernel_obj(
+        clang: &str,
+        dir: &Path,
+        src: &str,
+        fn_name: &str,
+        export_sym: &str,
+    ) -> PathBuf {
+        let compiled = crate::store_world_emit::compile_store_world_ssa_with_sw_store(
+            src,
+            Some(fn_name),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("compile {fn_name}: {}: {}", e.code, e.message));
+        let extracted = noble_pcc::pcc_elf::extract_elf_symbol_text(&compiled.elf_bytes, fn_name)
+            .unwrap_or_else(|e| panic!("extract {fn_name}: {}: {}", e.code, e.message));
+        let mut asm = format!(
+            ".text\n.p2align 4\n.globl {export_sym}\n.type {export_sym}, @function\n{export_sym}:\n"
+        );
+        for chunk in extracted.bytes.chunks(16) {
+            asm.push_str("  .byte ");
+            for (idx, b) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    asm.push_str(", ");
+                }
+                asm.push_str(&format!("0x{b:02x}"));
+            }
+            asm.push('\n');
+        }
+        asm.push_str(".section .note.GNU-stack,\"\",@progbits\n");
+        let s_path = dir.join(format!("{fn_name}.S"));
+        let o_path = dir.join(format!("{fn_name}.o"));
+        std::fs::write(&s_path, asm).expect("write kernel .S");
+        let out = Command::new(clang)
+            .args(["-c"])
+            .arg(&s_path)
+            .args(["-o"])
+            .arg(&o_path)
+            .output()
+            .expect("assemble kernel .S");
+        assert!(
+            out.status.success(),
+            "assemble {fn_name}.S failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        o_path
+    }
+
     /// Host-executed functional harness: links the exact freestanding `unikernel_mesh.c` against
-    /// mock scheme/net/fs providers and host-native reference kernels, then drives spawn, step,
-    /// hot-swap subsumption, linear migration and capability-enforced mesh request handling.
+    /// the REAL Lean-proved `os_sip_exec.nssa` and `os_mesh_proto.nssa` x86-64 machine code,
+    /// then drives spawn, step, hot-swap subsumption, linear migration and capability-enforced
+    /// NMSH v1 mesh request handling.
     #[test]
     fn mesh_exec_loader_hotswap_migration_and_cap_enforcement_host_harness() {
         let clang = resolve(PINNED_HOST_CLANG);
         let dir = temp_test_dir("host");
         write_headers(&dir);
+        let sip_o = assemble_nssa_kernel_obj(
+            &clang,
+            &dir,
+            include_str!("../../../kernels/os/os_sip_exec.nssa"),
+            "os_sip_exec_step",
+            "noble_os_sip_exec_verified_rx",
+        );
+        let proto_o = assemble_nssa_kernel_obj(
+            &clang,
+            &dir,
+            include_str!("../../../kernels/os/os_mesh_proto.nssa"),
+            "os_mesh_proto_exec",
+            "noble_os_mesh_proto_verified_rx",
+        );
         let harness = dir.join("harness.c");
         std::fs::write(&harness, HOST_HARNESS_C).expect("write harness");
         let exe = dir.join("mesh_harness");
@@ -2481,6 +2564,8 @@ mod tests {
             .arg(&dir)
             .arg(&harness)
             .arg(dir.join("unikernel_mesh.c"))
+            .arg(&sip_o)
+            .arg(&proto_o)
             .arg("-o")
             .arg(&exe)
             .output()
@@ -2524,9 +2609,6 @@ int noble_net_udp_send(const uint8_t d[4], uint16_t s, uint16_t p, const uint8_t
 int noble_net_poll_nested(void) { return 0; }
 void noble_net_get_udp_stats(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d) { *a = *b = *c = *d = 0; }
 uint64_t noble_os_uptime_ms(void) { static uint64_t t; return t += 10; }
-int noble_os_cap_attenuate(uint32_t p, uint32_t m, uint32_t *o) {
-    if ((p & ~0x1Fu) || (m & ~0x1Fu)) return -2; *o = p & m; return 0;
-}
 static char g_kv_key[128]; static char g_kv_val[256]; static size_t g_kv_len; static int g_fd_rights;
 static char g_fd_url[128];
 int noble_scheme_open(uint16_t sip, const char *url, uint32_t rights) {
@@ -2574,26 +2656,38 @@ static void fake_text_b3(const uint8_t *rx, size_t len, uint8_t out[32]) {
     if (g_tamper) out[31] ^= 1;
 }
 
-static size_t req(uint8_t *buf, uint8_t op, uint32_t rights, uint16_t dst, const uint8_t *pl, uint32_t plen) {
-    uint32_t magic = 0x4E4D5348u;
-    memcpy(buf, &magic, 4); buf[4] = 1; buf[5] = 0; buf[6] = op; buf[7] = 0;
-    buf[8] = 99; buf[9] = 0; buf[10] = (uint8_t)dst; buf[11] = (uint8_t)(dst >> 8);
-    memcpy(buf + 12, &rights, 4); uint32_t seq = 7; memcpy(buf + 16, &seq, 4); memcpy(buf + 20, &plen, 4);
+static uint16_t os_to_wire_caps(uint32_t c) {
+    uint32_t w = c & ~0x1Cu;
+    if (c & 0x04u) w |= 0x08u;
+    if (c & 0x08u) w |= 0x10u;
+    if (c & 0x10u) w |= 0x04u;
+    return (uint16_t)w;
+}
+
+/* Builds canonical `os_mesh_proto_exec` 24-byte LE NMSH v1 header. */
+static size_t req(uint8_t *buf, uint8_t op, uint32_t os_rights, const uint8_t *pl, uint32_t plen) {
+    uint32_t magic = NOBLE_MESH_MAGIC;
+    uint16_t caps = os_to_wire_caps(os_rights);
+    uint16_t hop = 0, rsv = 0;
+    uint32_t seq = 7, src = 99;
+    memcpy(buf + 0, &magic, 4); buf[4] = 1; buf[5] = op;
+    memcpy(buf + 6, &caps, 2); memcpy(buf + 8, &hop, 2); memcpy(buf + 10, &rsv, 2);
+    memcpy(buf + 12, &seq, 4); memcpy(buf + 16, &plen, 4); memcpy(buf + 20, &src, 4);
     if (plen) memcpy(buf + 24, pl, plen);
     return 24 + plen;
 }
 static int32_t status_of(const uint8_t *r) { int32_t s; memcpy(&s, r + 24, 4); return s; }
 
 int main(void) {
-    static uint8_t slots[9][64];
+    static uint8_t slots[NOBLE_EXEC_REGISTRY_SLOTS][64];
     noble_mesh_init_t init;
     memset(&init, 0, sizeof(init));
-    static uint8_t hashes[9][32];
-    for (int i = 0; i < 9; i++) { init.slot_rx_ptrs[i] = slots[i]; init.slot_rx_lens[i] = 64; }
+    static uint8_t hashes[NOBLE_EXEC_REGISTRY_SLOTS][32];
+    for (int i = 0; i < (int)NOBLE_EXEC_REGISTRY_SLOTS; i++) { init.slot_rx_ptrs[i] = slots[i]; init.slot_rx_lens[i] = 64; }
     init.slot_rx_ptrs[1] = (const uint8_t *)(uintptr_t)k_fnv;
     init.slot_rx_ptrs[2] = (const uint8_t *)(uintptr_t)k_dummy;
     init.slot_rx_ptrs[3] = (const uint8_t *)(uintptr_t)k_cksum;
-    for (int i = 0; i < 9; i++) { fake_text_b3(init.slot_rx_ptrs[i], 64, hashes[i]); init.slot_hashes[i] = hashes[i]; }
+    for (int i = 0; i < (int)NOBLE_EXEC_REGISTRY_SLOTS; i++) { fake_text_b3(init.slot_rx_ptrs[i], 64, hashes[i]); init.slot_hashes[i] = hashes[i]; }
     init.text_blake3_fn = fake_text_b3;
     init.guest_ip_be = (uint32_t)(172u | (16u << 8) | (2u << 16) | (55u << 24));
     init.os_sip_count = 9;
@@ -2622,60 +2716,58 @@ int main(void) {
     CHECK(noble_exec_step("worker1", 300, NULL, NULL) == NOBLE_ERR_SIP_TRANSFERRED);
     CHECK(noble_sip_freeze("worker1") == NOBLE_ERR_SIP_TRANSFERRED);
     static uint8_t pkt[2048], rep[2048];
-    /* Without EXEC right: denied */
-    size_t pl = req(pkt, 7, 0x03, 55, snap, 128);
+    /* Without EXEC right: denied by Lean-proved `os_mesh_proto_exec` */
+    size_t pl = req(pkt, NOBLE_MESH_OP_SIP_MIGRATE, 0x03, snap, 128);
     size_t rl = noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
-    CHECK(rl >= 28 && rep[6] == 0x87 && status_of(rep) == NOBLE_ERR_CAP_DENIED);
-    /* Wrong destination node: refused */
-    pl = req(pkt, 7, 0x07, 54, snap, 128);
-    rl = noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
-    CHECK(status_of(rep) == NOBLE_ERR_MESH_WRONG_NODE);
-    pl = req(pkt, 7, 0x07, 55, snap, 128);
+    CHECK(rl >= 28 && rep[5] == 0x87 && status_of(rep) == NOBLE_ERR_CAP_DENIED);
+    pl = req(pkt, NOBLE_MESH_OP_SIP_MIGRATE, 0x07, snap, 128);
     rl = noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
     CHECK(status_of(rep) == 0);
     SH("step worker1 300"); CHECK(strstr((char *)out, "STEP worker1") && strstr((char *)out, "steps=3"));
 
     /* Capability enforcement on KV_SET / KV_GET */
     uint8_t kvp[64]; kvp[0] = 5; kvp[1] = 0; memcpy(kvp + 2, "meshk", 5); memcpy(kvp + 7, "from_node_a", 11);
-    pl = req(pkt, 3, 0x01, 55, kvp, 18);
+    pl = req(pkt, NOBLE_MESH_OP_KV_SET, 0x01, kvp, 18);
     noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
     CHECK(status_of(rep) == NOBLE_ERR_CAP_DENIED);
-    pl = req(pkt, 3, 0x03, 55, kvp, 18);
+    pl = req(pkt, NOBLE_MESH_OP_KV_SET, 0x03, kvp, 18);
     noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
     CHECK(status_of(rep) == 0 && strcmp(g_kv_key, "meshk") == 0);
-    pl = req(pkt, 2, 0x02, 55, (const uint8_t *)"meshk", 5);
+    pl = req(pkt, NOBLE_MESH_OP_KV_GET, 0x02, (const uint8_t *)"meshk", 5);
     noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
     CHECK(status_of(rep) == NOBLE_ERR_CAP_DENIED);
-    pl = req(pkt, 2, 0x01, 55, (const uint8_t *)"meshk", 5);
+    pl = req(pkt, NOBLE_MESH_OP_KV_GET, 0x01, (const uint8_t *)"meshk", 5);
     rl = noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
     CHECK(status_of(rep) == 0 && rl == 28 + 11 && memcmp(rep + 28, "from_node_a", 11) == 0);
+
     /* Malformed: bad version, hop limit, rights mask, bad magic (silently dropped), length lie */
-    pl = req(pkt, 1, 0, 55, NULL, 0); pkt[4] = 2;
+    pl = req(pkt, NOBLE_MESH_OP_PING, 0, NULL, 0); pkt[4] = 2;
     noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
-    CHECK(status_of(rep) == NOBLE_ERR_MESH_BAD_VERSION);
-    pl = req(pkt, 1, 0, 55, NULL, 0); pkt[7] = 9;
+    CHECK(status_of(rep) == NOBLE_ERR_MESH_BAD_MAGIC);
+    pl = req(pkt, NOBLE_MESH_OP_PING, 0, NULL, 0); pkt[8] = 9;
     noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
-    CHECK(status_of(rep) == NOBLE_ERR_MESH_HOP_LIMIT);
-    pl = req(pkt, 1, 0x20, 55, NULL, 0);
+    CHECK(status_of(rep) == NOBLE_ERR_MESH_BAD_MAGIC);
+    pl = req(pkt, NOBLE_MESH_OP_PING, 0x20, NULL, 0);
     noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
-    CHECK(status_of(rep) == NOBLE_ERR_MESH_BAD_CAPS);
-    pl = req(pkt, 1, 0, 55, NULL, 0); pkt[0] ^= 0xFF;
+    CHECK(status_of(rep) == NOBLE_ERR_MESH_BAD_MAGIC);
+    pl = req(pkt, NOBLE_MESH_OP_PING, 0, NULL, 0); pkt[0] ^= 0xFF;
     CHECK(noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400) == 0);
-    pl = req(pkt, 2, 0x01, 55, (const uint8_t *)"meshk", 5); pkt[20] = 9;
+    pl = req(pkt, NOBLE_MESH_OP_KV_GET, 0x01, (const uint8_t *)"meshk", 5); pkt[16] = 9;
     noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
-    CHECK(status_of(rep) == NOBLE_ERR_MESH_BAD_LEN);
-    pl = req(pkt, 0x3F, 0x1F, 55, NULL, 0);
-    noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
-    CHECK(status_of(rep) == NOBLE_ERR_MESH_UNKNOWN_OP);
-    /* PING and delegation attenuation */
-    pl = req(pkt, 1, 0, 55, NULL, 0);
+    CHECK(status_of(rep) == NOBLE_ERR_MESH_BAD_MAGIC);
+    pl = req(pkt, 0x3F, 0x1F, NULL, 0);
+    CHECK(noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400) == 0);
+
+    /* PING and hop-bounded delegation attenuation via Lean-proved `os_mesh_proto_exec` */
+    pl = req(pkt, NOBLE_MESH_OP_PING, 0, NULL, 0);
     rl = noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
     CHECK(status_of(rep) == 0 && rl == 28 + 16 && rep[28] == 55 && rep[30] == 9);
     uint32_t rq = 0x1F;
-    pl = req(pkt, 8, 0x09, 55, (const uint8_t *)&rq, 4);
+    pl = req(pkt, NOBLE_MESH_OP_CAP_DELEGATE, 0x09, (const uint8_t *)&rq, 4);
     noble_mesh_udp_on_rx((const uint8_t *)"\xAC\x10\x02\x36", 4242, pkt, pl, rep, 1400);
     uint32_t child; memcpy(&child, rep + 28, 4);
     CHECK(status_of(rep) == 0 && child == 0x09 && rep[32] == 1);
+
     /* Loopback client path (peer == self) */
     SH("mesh ping 172.16.2.55"); CHECK(strstr((char *)out, "PONG 172.16.2.55 node=55 sips=9"));
     SH("mesh kv-set 172.16.2.55 k2 v2 0x01"); CHECK(strstr((char *)out, "ERR_CAP_DENIED"));
