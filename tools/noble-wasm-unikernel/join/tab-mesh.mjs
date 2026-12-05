@@ -401,17 +401,37 @@ export class TabMeshPeer {
     }
   }
 
-  teleportToken({ tokenHex, capTicketHex, replyVal = '0', targetEndpointId = null }) {
+  teleportToken({ tokenHex, capTicketHex, replyVal = '0', targetEndpointId = null, meta = null }) {
     const payload = {
       type: 'TELEPORT_TOKEN',
       tokenHex,
       capTicketHex: String(capTicketHex),
       replyVal: String(replyVal),
       targetEndpointId,
+      sentWallMs: Date.now(),
+      meta,
     };
     this._broadcast(payload);
     this._sendRelay(payload);
     this.onEvent({ type: 'TELEPORT_SENT', payload });
+  }
+
+  requestTeleport(targetEndpointId = null) {
+    const payload = {
+      type: 'TELEPORT_REQUEST',
+      targetEndpointId,
+    };
+    this._broadcast(payload);
+    this._sendRelay(payload);
+  }
+
+  setAutoBounce(enabled) {
+    const payload = {
+      type: 'AUTO_BOUNCE',
+      enabled: Boolean(enabled),
+    };
+    this._broadcast(payload);
+    this._sendRelay(payload);
   }
 
   sendTeleportAck({ toEndpointId, result, checksum }) {
@@ -484,6 +504,11 @@ export class TabMeshPeer {
       this.onEvent({ type: 'TELEPORT_RECEIVED', msg, transport });
     } else if (msg.type === 'TELEPORT_ACK') {
       this.onEvent({ type: 'TELEPORT_ACK', msg, transport });
+    } else if (msg.type === 'TELEPORT_REQUEST') {
+      if (msg.targetEndpointId && msg.targetEndpointId !== this.identity.endpointId) return;
+      this.onEvent({ type: 'TELEPORT_REQUESTED', msg, transport });
+    } else if (msg.type === 'AUTO_BOUNCE') {
+      this.onEvent({ type: 'AUTO_BOUNCE_CHANGED', enabled: Boolean(msg.enabled), msg, transport });
     }
   }
 }

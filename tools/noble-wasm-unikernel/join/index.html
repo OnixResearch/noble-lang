@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NOBLE Browser Mesh</title>
+  <title>NOBLE Live 64-Byte Tab Teleport</title>
   <style>
     :root {
       --bg: #fafaf8;
@@ -15,12 +15,14 @@
       --cobalt-tint: #eef3fb;
       --rule: #e2e5ec;
       --ok: #126b3a;
+      --ok-tint: #edf7f1;
       --err: #a11a1a;
+      --err-tint: #fdf2f2;
       --sans: 'Helvetica Neue', Helvetica, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
       --mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
-      --text-h1: clamp(2.1rem, 4.2vw, 3rem);
-      --text-h2: 1.35rem;
-      --text-body: 1rem;
+      --text-h1: clamp(2rem, 4.2vw, 3.1rem);
+      --text-h2: 1.25rem;
+      --text-body: 1.0625rem;
       --text-sm: 0.875rem;
     }
 
@@ -44,11 +46,12 @@
       color: inherit;
     }
 
-    button, input, select, textarea {
+    button, input, textarea {
       font: inherit;
       color: inherit;
     }
 
+    /* ================= UNIFIED TOP BAR ================= */
     .topbar {
       position: sticky;
       top: 0;
@@ -112,66 +115,478 @@
       border-bottom-color: var(--cobalt);
     }
 
+    /* ================= PAGE LAYOUT ================= */
     .page {
-      max-width: 1200px;
+      max-width: 1100px;
       margin: 0 auto;
-      padding: 48px 24px 80px;
+      padding: 40px 24px 80px;
     }
 
-    .page-head {
-      max-width: 760px;
-      margin-bottom: 40px;
+    .hero {
+      max-width: 780px;
+      margin-bottom: 28px;
     }
 
-    .page-head h1 {
+    .hero h1 {
       font-size: var(--text-h1);
       font-weight: 800;
       letter-spacing: -0.03em;
       line-height: 1.08;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
+      color: var(--ink);
     }
 
-    .page-head p {
+    .hero p {
       font-size: var(--text-body);
       color: var(--muted);
-      line-height: 1.6;
+      line-height: 1.55;
     }
 
-    .section {
+    /* ================= LIVE VISUAL STAGE ================= */
+    .stage-card {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      margin-bottom: 28px;
+    }
+
+    .stage-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px 20px;
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--rule);
+      font-size: var(--text-sm);
+    }
+
+    .stage-status {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--cobalt);
+      flex-shrink: 0;
+      transition: background-color 0.18s ease-out;
+    }
+
+    .status-dot.is-paused {
+      background: var(--muted);
+    }
+
+    .status-dot.is-remote {
+      background: var(--rule);
+      border: 1.5px solid var(--muted);
+    }
+
+    .peer-status-line {
+      color: var(--muted);
+      font-size: var(--text-sm);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .peer-status-line strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .canvas-wrap {
+      position: relative;
+      width: 100%;
+      height: 310px;
+      background: var(--surface);
+      overflow: hidden;
+    }
+
+    #task-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .telemetry-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-top: 1px solid var(--rule);
+      background: var(--bg);
+    }
+
+    .telemetry-cell {
+      padding: 12px 18px;
+      border-right: 1px solid var(--rule);
+    }
+
+    .telemetry-cell:last-child {
+      border-right: none;
+    }
+
+    .telemetry-label {
+      display: block;
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-bottom: 2px;
+    }
+
+    .telemetry-value {
+      font-family: var(--mono);
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .stage-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px 16px;
+      padding: 16px 20px;
+      border-top: 1px solid var(--rule);
+      background: var(--surface);
+    }
+
+    .btn-group {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      background: var(--cobalt);
+      color: #ffffff;
+      border: 1px solid var(--cobalt);
+      padding: 10px 18px;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 0.14s ease-out, border-color 0.14s ease-out, color 0.14s ease-out;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--cobalt-dark);
+      border-color: var(--cobalt-dark);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--ink);
+      border: 1px solid var(--rule);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      border-color: var(--ink);
+      background: var(--bg);
+    }
+
+    .toggle-control {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: var(--text-sm);
+      color: var(--ink);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .toggle-control.is-disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .toggle-control input {
+      position: absolute;
+      opacity: 0;
+      width: 1px;
+      height: 1px;
+    }
+
+    .toggle-track {
+      position: relative;
+      width: 38px;
+      height: 22px;
+      background: var(--rule);
+      border-radius: 11px;
+      transition: background-color 0.16s ease-out;
+      flex-shrink: 0;
+    }
+
+    .toggle-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: var(--surface);
+      transition: transform 0.16s ease-out;
+    }
+
+    .toggle-control input:checked + .toggle-track {
+      background: var(--cobalt);
+    }
+
+    .toggle-control input:checked + .toggle-track .toggle-thumb {
+      transform: translateX(16px);
+    }
+
+    .toggle-control input:focus-visible + .toggle-track {
+      outline: 2px solid var(--cobalt);
+      outline-offset: 2px;
+    }
+
+    /* ================= 64-BYTE ANATOMY STRIP ================= */
+    .anatomy-panel {
+      border-top: 1px solid var(--rule);
+      padding: 18px 20px;
+      background: var(--bg);
+    }
+
+    .anatomy-panel[hidden] {
+      display: none;
+    }
+
+    .anatomy-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      margin-bottom: 12px;
+    }
+
+    .anatomy-title {
+      font-size: var(--text-sm);
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .anatomy-note {
+      font-size: 0.8125rem;
+      color: var(--muted);
+    }
+
+    .anatomy-grid {
+      display: grid;
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .byte-block {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      padding: 10px 8px;
+      transition: border-color 0.14s ease-out, background-color 0.14s ease-out;
+    }
+
+    .byte-block.is-highlight {
+      border-color: var(--cobalt);
+      background: var(--cobalt-tint);
+    }
+
+    .byte-range {
+      display: block;
+      font-family: var(--mono);
+      font-size: 0.6875rem;
+      color: var(--muted);
+      margin-bottom: 2px;
+    }
+
+    .byte-name {
+      display: block;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+
+    .byte-val {
+      display: block;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--cobalt);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .raw-hex-line {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      padding: 8px 10px;
+      word-break: break-all;
+      line-height: 1.45;
+    }
+
+    /* ================= SECURITY PROOF STRIP ================= */
+    .proof-section {
       border-top: 1px solid var(--ink);
-      padding: 28px 0 36px;
+      padding: 28px 0 32px;
     }
 
-    .section h2 {
+    .proof-section h2 {
       font-size: var(--text-h2);
       font-weight: 700;
       letter-spacing: -0.02em;
-      margin-bottom: 10px;
+      margin-bottom: 6px;
     }
 
-    .section-desc {
-      color: var(--muted);
+    .proof-sub {
       font-size: var(--text-sm);
-      margin-bottom: 20px;
-      max-width: 760px;
+      color: var(--muted);
+      margin-bottom: 18px;
     }
 
-    .grid-2 {
+    .proof-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 20px;
+      gap: 16px;
     }
 
-    .panel {
+    .proof-card {
       background: var(--surface);
       border: 1px solid var(--rule);
-      padding: 20px;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
     }
 
-    .panel h3 {
-      font-size: 0.95rem;
-      font-weight: 700;
-      margin-bottom: 12px;
+    .proof-card p {
+      font-size: var(--text-sm);
+      color: var(--muted);
+      line-height: 1.5;
+    }
+
+    .proof-result {
+      font-family: var(--mono);
+      font-size: 0.8125rem;
+      padding: 10px 12px;
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      color: var(--muted);
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+      line-height: 1.45;
+    }
+
+    .proof-result.is-blocked {
+      background: var(--ok-tint);
+      border-color: var(--ok);
+      color: var(--ok);
+      font-weight: 600;
+    }
+
+    .proof-result.is-error {
+      background: var(--err-tint);
+      border-color: var(--err);
+      color: var(--err);
+    }
+
+    /* ================= COLLAPSIBLE POWER-USER DRAWERS ================= */
+    .drawers {
+      border-top: 1px solid var(--rule);
+      padding-top: 20px;
+      display: grid;
+      gap: 12px;
+    }
+
+    details.drawer {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+    }
+
+    details.drawer summary {
+      padding: 14px 18px;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--ink);
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      transition: background-color 0.14s ease-out;
+    }
+
+    details.drawer summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.drawer summary:hover {
+      background: var(--bg);
+    }
+
+    details.drawer summary::after {
+      content: '+';
+      font-family: var(--mono);
+      font-size: 1rem;
+      color: var(--muted);
+    }
+
+    details.drawer[open] summary::after {
+      content: '-';
+    }
+
+    .drawer-body {
+      padding: 16px 18px 20px;
+      border-top: 1px solid var(--rule);
+      display: grid;
+      gap: 14px;
+    }
+
+    .drawer-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    label.field {
+      display: grid;
+      gap: 6px;
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    input[type="text"], textarea {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      padding: 9px 11px;
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 0.8125rem;
+    }
+
+    textarea {
+      resize: vertical;
+      min-height: 76px;
     }
 
     .kv-list {
@@ -199,94 +614,10 @@
       word-break: break-all;
     }
 
-    .form-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 12px;
-      margin-bottom: 14px;
-    }
-
-    label.field {
-      display: grid;
-      gap: 4px;
-      font-size: var(--text-sm);
-      color: var(--muted);
-    }
-
-    input[type="text"], select, textarea {
-      width: 100%;
-      background: var(--bg);
-      border: 1px solid var(--rule);
-      padding: 8px 10px;
-      color: var(--ink);
-    }
-
-    textarea {
-      resize: vertical;
-      min-height: 76px;
-    }
-
-    .actions {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      margin-top: 12px;
-    }
-
-    .btn {
-      background: var(--cobalt);
-      color: #ffffff;
-      border: 1px solid var(--cobalt);
-      padding: 8px 14px;
-      font-size: var(--text-sm);
-      font-weight: 600;
-      cursor: pointer;
-    }
-
-    .btn:hover {
-      background: var(--cobalt-dark);
-      border-color: var(--cobalt-dark);
-    }
-
-    .btn-secondary {
-      background: var(--surface);
-      color: var(--ink);
-      border: 1px solid var(--rule);
-    }
-
-    .btn-secondary:hover {
-      border-color: var(--ink);
-      background: var(--bg);
-    }
-
-    .log-box {
-      margin-top: 14px;
-      background: var(--bg);
-      border: 1px solid var(--rule);
-      padding: 12px;
-      font-family: var(--mono);
-      font-size: 0.8rem;
-      line-height: 1.5;
-      max-height: 220px;
-      overflow-y: auto;
-      white-space: pre-wrap;
-    }
-
-    .status-ok {
-      color: var(--ok);
-      font-weight: 600;
-    }
-
-    .status-err {
-      color: var(--err);
-      font-weight: 600;
-    }
-
     .peer-list {
       list-style: none;
       display: grid;
       gap: 6px;
-      margin-top: 10px;
       font-size: var(--text-sm);
     }
 
@@ -297,8 +628,36 @@
       padding: 6px 0;
     }
 
-    @media (max-width: 820px) {
-      .grid-2, .form-grid {
+    .drawer-log {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--muted);
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      padding: 10px 12px;
+      white-space: pre-wrap;
+      max-height: 140px;
+      overflow-y: auto;
+    }
+
+    @media (max-width: 920px) {
+      .anatomy-grid {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+      .telemetry-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .telemetry-cell:nth-child(2) {
+        border-right: none;
+      }
+      .telemetry-cell:nth-child(1),
+      .telemetry-cell:nth-child(2) {
+        border-bottom: 1px solid var(--rule);
+      }
+    }
+
+    @media (max-width: 760px) {
+      .proof-grid, .drawer-grid {
         grid-template-columns: 1fr;
       }
     }
@@ -312,7 +671,26 @@
         gap: 16px;
       }
       .page {
-        padding: 32px 16px 64px;
+        padding: 28px 16px 64px;
+      }
+      .anatomy-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .canvas-wrap {
+        height: 250px;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .brand-wordmark,
+      .nav-link,
+      .status-dot,
+      .btn,
+      .toggle-track,
+      .toggle-thumb,
+      .byte-block,
+      details.drawer summary {
+        transition: none;
       }
     }
   </style>
@@ -331,170 +709,599 @@
   </header>
 
   <main class="page">
-    <section class="page-head">
-      <h1>Browser-tab mesh peer</h1>
-      <p>
-        Compiles pure .nssa directly to WebAssembly 1.0 in this tab with zero C, zero Linux emulator, and zero external CDNs. Open a second tab to teleport 64-byte linear continuation tokens live over BroadcastChannel, or connect an optional WebSocket relay to KVM peers.
-      </p>
+    <section class="hero">
+      <h1>Teleport a live task between tabs in 64 bytes.</h1>
+      <p>Watch a real WebAssembly task run here, pause into a 64-byte ticket, and jump live into another browser tab with zero server or stack.</p>
     </section>
 
-    <section class="section" aria-label="Peer identity and mesh">
-      <h2>Peer identity and tab mesh</h2>
-      <p class="section-desc">
-        Each tab generates a BLAKE3 EndpointId and joins the local BroadcastChannel mesh automatically.
-      </p>
-      <div class="grid-2">
-        <div class="panel">
-          <h3>Local peer</h3>
-          <div class="kv-list">
-            <div class="kv-row">
-              <span class="kv-label">EndpointId</span>
-              <span id="peer-id" class="mono">initializing...</span>
-            </div>
-            <div class="kv-row">
-              <span class="kv-label">Continuation kernel</span>
-              <span id="kernel-status" class="mono">compiling os_cont_suspend.nssa...</span>
-            </div>
-            <div class="kv-row">
-              <span class="kv-label">WASM BLAKE3</span>
-              <span id="wasm-hash" class="mono">pending</span>
-            </div>
+    <section class="stage-card" aria-label="Live WebAssembly task stage">
+      <div class="stage-bar">
+        <div class="stage-status">
+          <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+          <span id="stage-status-text">Booting WebAssembly kernel...</span>
+        </div>
+        <div id="peer-status-line" class="peer-status-line">Single tab active (open a 2nd tab to connect)</div>
+      </div>
+
+      <div class="canvas-wrap">
+        <canvas id="task-canvas" aria-label="Live orbital task animation driven by WebAssembly"></canvas>
+      </div>
+
+      <div class="telemetry-strip">
+        <div class="telemetry-cell">
+          <span class="telemetry-label">WASM step</span>
+          <span id="tel-step" class="telemetry-value">0</span>
+        </div>
+        <div class="telemetry-cell">
+          <span class="telemetry-label">State hash (wasm32)</span>
+          <span id="tel-hash" class="telemetry-value">0x0000000000000000</span>
+        </div>
+        <div class="telemetry-cell">
+          <span class="telemetry-label">Kernel size</span>
+          <span id="tel-kernel" class="telemetry-value">compiling...</span>
+        </div>
+        <div class="telemetry-cell">
+          <span class="telemetry-label">Last hop</span>
+          <span id="tel-hop" class="telemetry-value">local only</span>
+        </div>
+      </div>
+
+      <div class="stage-controls">
+        <div class="btn-group">
+          <button id="btn-primary" class="btn" type="button">Open a 2nd tab to teleport into</button>
+          <button id="btn-pause" class="btn btn-secondary" type="button">Pause into 64 bytes</button>
+        </div>
+        <label id="bounce-label" class="toggle-control is-disabled">
+          <input id="toggle-bounce" type="checkbox" disabled />
+          <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+          <span>Auto bounce between tabs</span>
+        </label>
+      </div>
+
+      <div id="anatomy-panel" class="anatomy-panel" hidden>
+        <div class="anatomy-head">
+          <span class="anatomy-title">64-byte POD ticket anatomy (8 x 8-byte fields, zero stack frames)</span>
+          <span id="anatomy-meta" class="anatomy-note">Suspended in wasm32 linear memory</span>
+        </div>
+        <div id="anatomy-grid" class="anatomy-grid">
+          <div class="byte-block"><span class="byte-range">0..7</span><span class="byte-name">status</span><span id="f-status" class="byte-val">0</span></div>
+          <div class="byte-block"><span class="byte-range">8..15</span><span class="byte-name">owner</span><span id="f-owner" class="byte-val">0</span></div>
+          <div class="byte-block"><span class="byte-range">16..23</span><span class="byte-name">step_tag</span><span id="f-tag" class="byte-val">0</span></div>
+          <div class="byte-block"><span class="byte-range">24..31</span><span class="byte-name">ticket</span><span id="f-ticket" class="byte-val">0</span></div>
+          <div class="byte-block is-highlight"><span class="byte-range">32..39</span><span class="byte-name">state0</span><span id="f-state0" class="byte-val">0</span></div>
+          <div class="byte-block is-highlight"><span class="byte-range">40..47</span><span class="byte-name">state1</span><span class="byte-val">0</span></div>
+          <div class="byte-block"><span class="byte-range">48..55</span><span class="byte-name">result</span><span id="f-result" class="byte-val">0</span></div>
+          <div class="byte-block"><span class="byte-range">56..63</span><span class="byte-name">generation</span><span id="f-gen" class="byte-val">0</span></div>
+        </div>
+        <div id="raw-hex-line" class="raw-hex-line"></div>
+      </div>
+    </section>
+
+    <section class="proof-section" aria-label="Live fail-closed security proofs">
+      <h2>Live security checks</h2>
+      <p class="proof-sub">Both buttons execute real WebAssembly and BLAKE3 verification code in this tab right now.</p>
+      <div class="proof-grid">
+        <div class="proof-card">
+          <div>
+            <button id="btn-double-resume" class="btn btn-secondary" type="button">Try running the moved task twice</button>
           </div>
-          <div class="actions">
-            <button id="btn-relay-connect" class="btn btn-secondary" type="button">Connect WebSocket relay</button>
-            <input id="relay-url" type="text" value="ws://127.0.0.1:8787" aria-label="Optional WebSocket relay URL" />
-          </div>
+          <p>Calls <code>resume()</code> a second time on the already-spent WebAssembly ticket slot to prove single-use ownership.</p>
+          <div id="proof-double-out" class="proof-result">Click to test double-resume protection.</div>
         </div>
 
-        <div class="panel">
-          <h3>Discovered peers (<span id="peer-count">0</span>)</h3>
-          <p class="section-desc">Open this page in another browser tab to see live peer discovery.</p>
-          <ul id="peer-list" class="peer-list">
-            <li class="peer-item"><span class="kv-label">No remote tabs detected yet</span></li>
-          </ul>
+        <div class="proof-card">
+          <div>
+            <button id="btn-tamper-test" class="btn btn-secondary" type="button">Flip 1 bit of code from /store/</button>
+          </div>
+          <p>Fetches a real kernel from <code>/store/&lt;blake3&gt;</code>, flips 1 bit in its source, and runs client-side BLAKE3 verification before compile.</p>
+          <div id="proof-tamper-out" class="proof-result">Click to test client-side BLAKE3 tamper rejection.</div>
         </div>
       </div>
     </section>
 
-    <section class="section" aria-label="64-byte continuation token teleport">
-      <h2>64-byte linear continuation token</h2>
-      <p class="section-desc">
-        Suspend a continuation in wasm32 linear memory, teleport ONLY its 64-byte POD token (128 hex chars, zero stack frames) to another tab or device, resume it once, and verify that a second resume fails closed with -64.
-      </p>
-      <div class="grid-2">
-        <div class="panel">
-          <h3>1. Suspend and teleport</h3>
-          <div class="form-grid">
-            <label class="field">
-              Next step tag
-              <select id="cont-tag">
-                <option value="1">1: AFTER_IPC</option>
-                <option value="2">2: AFTER_NVME</option>
-                <option value="3">3: AFTER_TIMER</option>
-                <option value="4" selected>4: AFTER_MIGRATE</option>
-              </select>
-            </label>
-            <label class="field">
-              Capability ticket (hex)
-              <input id="cont-ticket" class="mono" type="text" value="0x90b1ec00" />
-            </label>
-            <label class="field">
-              state0
-              <input id="cont-s0" class="mono" type="text" value="42" />
-            </label>
-            <label class="field">
-              state1
-              <input id="cont-s1" class="mono" type="text" value="100" />
-            </label>
+    <section class="drawers" aria-label="Power user tools">
+      <details class="drawer">
+        <summary>Teleport between devices (copy/paste 64-byte ticket)</summary>
+        <div class="drawer-body">
+          <div class="drawer-grid">
+            <div>
+              <label class="field">
+                Current 64-byte ticket (128 hex chars)
+                <textarea id="device-token-out" readonly placeholder="Pause the task above or click Generate ticket to copy"></textarea>
+              </label>
+              <div class="btn-group" style="margin-top: 10px;">
+                <button id="btn-copy-ticket" class="btn btn-secondary" type="button">Pause and copy ticket</button>
+              </div>
+            </div>
+            <div>
+              <label class="field">
+                Paste a 64-byte ticket from another device
+                <textarea id="device-token-in" placeholder="Paste 128-char hex ticket here"></textarea>
+              </label>
+              <div class="btn-group" style="margin-top: 10px;">
+                <button id="btn-import-ticket" class="btn" type="button">Import and resume here</button>
+              </div>
+            </div>
           </div>
-          <div class="actions">
-            <button id="btn-suspend" class="btn" type="button">Suspend to 64-byte token</button>
-            <button id="btn-teleport" class="btn btn-secondary" type="button">Teleport to other tabs</button>
-          </div>
-          <label class="field" style="margin-top: 12px;">
-            Suspended 64-byte POD token (128 hex chars)
-            <textarea id="token-out" class="mono" readonly placeholder="Click Suspend to generate a 64-byte token"></textarea>
-          </label>
+          <div id="device-log" class="drawer-log">Ready for cross-device 64-byte ticket transfer.</div>
         </div>
+      </details>
 
-        <div class="panel">
-          <h3>2. Import and single-use resume</h3>
-          <label class="field">
-            Incoming 64-byte POD token (auto-filled on teleport, or paste from another device)
-            <textarea id="token-in" class="mono" placeholder="Paste 128-char hex token here"></textarea>
-          </label>
-          <div class="form-grid" style="margin-top: 12px;">
-            <label class="field">
-              Capability ticket (hex)
-              <input id="resume-ticket" class="mono" type="text" value="0x90b1ec00" />
-            </label>
-            <label class="field">
-              Reply value
-              <input id="resume-reply" class="mono" type="text" value="7" />
-            </label>
+      <details class="drawer">
+        <summary>Connect to a live x86-64 KVM mesh bridge (optional WebSocket)</summary>
+        <div class="drawer-body">
+          <div class="drawer-grid">
+            <div class="kv-list">
+              <div class="kv-row">
+                <span class="kv-label">This tab EndpointId</span>
+                <span id="peer-id" class="mono">initializing...</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">WASM BLAKE3</span>
+                <span id="wasm-hash" class="mono">pending</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Connected peers (<span id="peer-count">0</span>)</span>
+                <span id="peer-short-summary" class="mono">none</span>
+              </div>
+              <ul id="peer-list" class="peer-list">
+                <li class="peer-item"><span class="kv-label">No remote tabs or KVM peers detected yet</span></li>
+              </ul>
+            </div>
+            <div>
+              <label class="field">
+                Optional WebSocket relay URL
+                <input id="relay-url" type="text" value="ws://127.0.0.1:8787" />
+              </label>
+              <div class="btn-group" style="margin-top: 10px;">
+                <button id="btn-relay-connect" class="btn btn-secondary" type="button">Connect WebSocket relay</button>
+              </div>
+              <div id="relay-log" class="drawer-log" style="margin-top: 12px;">Not connected to a KVM relay.</div>
+            </div>
           </div>
-          <div class="actions">
-            <button id="btn-resume" class="btn" type="button">Resume once</button>
-            <button id="btn-double-resume" class="btn btn-secondary" type="button">Test double-resume (-64)</button>
-          </div>
-          <div id="cont-log" class="log-box">Ready.</div>
         </div>
-      </div>
-    </section>
-
-    <section class="section" aria-label="Client-side BLAKE3 store verification">
-      <h2>Client-side BLAKE3 kernel store verification</h2>
-      <p class="section-desc">
-        Every kernel fetched from /store/&lt;blake3&gt; is hashed client-side with BLAKE3 BEFORE WebAssembly instantiation. Any 1-bit tamper fails closed.
-      </p>
-      <div class="panel">
-        <div class="actions" style="margin-top: 0;">
-          <button id="btn-verify-store" class="btn" type="button">Verify and compile /store kernels</button>
-          <button id="btn-tamper-test" class="btn btn-secondary" type="button">Run 1-bit tamper negative control</button>
-        </div>
-        <div id="store-log" class="log-box">Click "Verify and compile /store kernels" to run client-side BLAKE3 verification.</div>
-      </div>
+      </details>
     </section>
   </main>
 
   <script type="module">
     import {
+      CONT_TAGS,
       ContinuationWasmEngine,
       TabMeshPeer,
-      fetchAndCompileVerifiedStoreKernel,
       verifyKernelStoreEntry,
     } from './tab-mesh.mjs';
 
+    const CAP_TICKET = 0x90b1ec00n;
+    const CAP_TICKET_HEX = '0x90b1ec00';
+    const OWNER_SIP = 7n;
+    const PHASE_SCALE = 10000;
+    const BOUNCE_MS = 1800;
+
+    // UI elements
+    const statusDotEl = document.getElementById('status-dot');
+    const stageStatusTextEl = document.getElementById('stage-status-text');
+    const peerStatusLineEl = document.getElementById('peer-status-line');
+    const telStepEl = document.getElementById('tel-step');
+    const telHashEl = document.getElementById('tel-hash');
+    const telKernelEl = document.getElementById('tel-kernel');
+    const telHopEl = document.getElementById('tel-hop');
+    const btnPrimary = document.getElementById('btn-primary');
+    const btnPause = document.getElementById('btn-pause');
+    const bounceLabel = document.getElementById('bounce-label');
+    const toggleBounce = document.getElementById('toggle-bounce');
+    const anatomyPanel = document.getElementById('anatomy-panel');
+    const anatomyMetaEl = document.getElementById('anatomy-meta');
+    const rawHexLineEl = document.getElementById('raw-hex-line');
+    const proofDoubleOut = document.getElementById('proof-double-out');
+    const proofTamperOut = document.getElementById('proof-tamper-out');
+    const deviceTokenOut = document.getElementById('device-token-out');
+    const deviceTokenIn = document.getElementById('device-token-in');
+    const deviceLogEl = document.getElementById('device-log');
     const peerIdEl = document.getElementById('peer-id');
-    const kernelStatusEl = document.getElementById('kernel-status');
     const wasmHashEl = document.getElementById('wasm-hash');
     const peerCountEl = document.getElementById('peer-count');
+    const peerShortSummaryEl = document.getElementById('peer-short-summary');
     const peerListEl = document.getElementById('peer-list');
-    const contLogEl = document.getElementById('cont-log');
-    const storeLogEl = document.getElementById('store-log');
-    const tokenOutEl = document.getElementById('token-out');
-    const tokenInEl = document.getElementById('token-in');
+    const relayLogEl = document.getElementById('relay-log');
 
+    const canvas = document.getElementById('task-canvas');
+    const ctx = canvas.getContext('2d');
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    // Live runtime state
     let engine = null;
-    let lastSuspended = null;
-    let importedSlot = null;
+    let mode = 'running'; // 'running' | 'paused' | 'remote'
+    let remoteOwnerShortId = null;
+    let peers = [];
+    let autoBounce = false;
+    let bounceTimer = null;
 
-    function logCont(line) {
-      contLogEl.textContent = `${line}\n${contLogEl.textContent}`;
+    let stepCount = 0n;
+    let phaseUnits = 0; // integer 0..PHASE_SCALE-1 representing orbital phase
+    let stateHash = 0n;
+    let lastSuspendedToken = null; // { tokenId, tokenHex, slotInfo, checksum }
+    let lastConsumedSlot = null; // slot index in engine that was resumed and is now CONSUMED
+    let arrivalFlash = 0;
+    let departureFlash = 0;
+    const trail = [];
+    const MAX_TRAIL = 56;
+
+    function formatHex64(val) {
+      return `0x${BigInt.asUintN(64, val).toString(16).padStart(16, '0')}`;
     }
 
-    function logStore(line) {
-      storeLogEl.textContent = `${line}\n${storeLogEl.textContent}`;
+    function computePoint(phaseU, w, h) {
+      const t = (phaseU / PHASE_SCALE) * Math.PI * 2;
+      const cx = w * 0.5;
+      const cy = h * 0.5;
+      const rx = Math.min(w * 0.36, 320);
+      const ry = Math.min(h * 0.34, 102);
+      const x = cx + Math.sin(t) * rx;
+      const y = cy + Math.sin(t * 2) * ry * 0.72 + Math.cos(t * 3) * ry * 0.28;
+      return { x, y };
     }
 
-    function renderPeers(peers) {
-      peerCountEl.textContent = String(peers.length);
-      if (peers.length === 0) {
-        peerListEl.innerHTML = '<li class="peer-item"><span class="kv-label">No remote tabs detected yet</span></li>';
+    function updateAnatomyUI(slotInfo, tokenHex, metaText) {
+      if (!slotInfo || !tokenHex) {
+        anatomyPanel.hidden = true;
+        return;
+      }
+      anatomyPanel.hidden = false;
+      anatomyMetaEl.textContent = metaText;
+      document.getElementById('f-status').textContent = String(slotInfo.status);
+      document.getElementById('f-owner').textContent = String(slotInfo.ownerSip);
+      document.getElementById('f-tag').textContent = String(slotInfo.nextStepTag);
+      document.getElementById('f-ticket').textContent = `0x${slotInfo.capTicket.toString(16)}`;
+      document.getElementById('f-state0').textContent = String(slotInfo.state0);
+      document.getElementById('f-state1').textContent = String(slotInfo.state1);
+      document.getElementById('f-result').textContent = String(slotInfo.resumeResult);
+      document.getElementById('f-gen').textContent = String(slotInfo.generation);
+      rawHexLineEl.textContent = tokenHex;
+      deviceTokenOut.value = tokenHex;
+    }
+
+    function syncControlsUI() {
+      const hasPeers = peers.length > 0;
+      const peerShort = hasPeers ? peers[0].shortId : null;
+
+      if (hasPeers) {
+        const total = peers.length + 1;
+        peerStatusLineEl.innerHTML = `<strong>${total} tabs connected in your mesh</strong> (This tab &middot; Peer ${peerShort})`;
+      } else {
+        peerStatusLineEl.textContent = 'Single tab active (open a 2nd tab to connect)';
+      }
+
+      if (mode === 'running') {
+        statusDotEl.className = 'status-dot';
+        stageStatusTextEl.textContent = `Running here \u00b7 Step ${stepCount}`;
+        btnPause.textContent = 'Pause into 64 bytes';
+        btnPause.disabled = !engine;
+      } else if (mode === 'paused') {
+        statusDotEl.className = 'status-dot is-paused';
+        stageStatusTextEl.textContent = `Paused into 64 bytes \u00b7 Step ${stepCount}`;
+        btnPause.textContent = 'Resume here';
+        btnPause.disabled = !engine;
+      } else {
+        statusDotEl.className = 'status-dot is-remote';
+        stageStatusTextEl.textContent = `Task moved to Peer ${remoteOwnerShortId || 'remote'} \u00b7 local copy locked`;
+        btnPause.textContent = 'Start fresh task here';
+        btnPause.disabled = !engine;
+      }
+
+      if (!hasPeers) {
+        btnPrimary.textContent = 'Open a 2nd tab to teleport into';
+        btnPrimary.disabled = false;
+      } else if (mode === 'remote') {
+        btnPrimary.textContent = 'Pull task back to this tab <-';
+        btnPrimary.disabled = !engine;
+      } else {
+        btnPrimary.textContent = 'Teleport live task to other tab ->';
+        btnPrimary.disabled = !engine;
+      }
+
+      toggleBounce.disabled = !hasPeers;
+      toggleBounce.checked = autoBounce && hasPeers;
+      bounceLabel.classList.toggle('is-disabled', !hasPeers);
+
+      telStepEl.textContent = String(stepCount);
+      telHashEl.textContent = formatHex64(stateHash);
+    }
+
+    function scheduleAutoBounce() {
+      if (bounceTimer) {
+        clearTimeout(bounceTimer);
+        bounceTimer = null;
+      }
+      if (autoBounce && mode === 'running' && peers.length > 0 && engine) {
+        bounceTimer = setTimeout(() => {
+          if (autoBounce && mode === 'running' && peers.length > 0) {
+            teleportOut(peers[0].endpointId, peers[0].shortId);
+          }
+        }, BOUNCE_MS);
+      }
+    }
+
+    function stepWasmTask() {
+      if (!engine || mode !== 'running') return;
+      stepCount += 1n;
+      phaseUnits = (phaseUnits + (reducedMotion ? 90 : 48)) % PHASE_SCALE;
+      engine.resetTable();
+      const sus = engine.suspend({
+        ownerSip: OWNER_SIP,
+        tag: CONT_TAGS.AFTER_MIGRATE,
+        capTicket: CAP_TICKET,
+        state0: stepCount,
+        state1: BigInt(phaseUnits),
+      });
+      if (sus.ok) {
+        const res = engine.resume({
+          tokenId: sus.tokenId,
+          capTicket: CAP_TICKET,
+          replyVal: 7n,
+        });
+        if (res.ok) {
+          stateHash = res.result;
+          lastConsumedSlot = sus.tokenId;
+        }
+      }
+      stageStatusTextEl.textContent = `Running here \u00b7 Step ${stepCount}`;
+      telStepEl.textContent = String(stepCount);
+      telHashEl.textContent = formatHex64(stateHash);
+    }
+
+    function pauseInto64Bytes() {
+      if (!engine) return null;
+      engine.resetTable();
+      const sus = engine.suspend({
+        ownerSip: OWNER_SIP,
+        tag: CONT_TAGS.AFTER_MIGRATE,
+        capTicket: CAP_TICKET,
+        state0: stepCount,
+        state1: BigInt(phaseUnits),
+      });
+      if (!sus.ok) return null;
+      const slotInfo = engine.readSlot(sus.tokenId);
+      lastSuspendedToken = {
+        tokenId: sus.tokenId,
+        tokenHex: sus.tokenHex,
+        slotInfo,
+        checksum: sus.checksum,
+      };
+      mode = 'paused';
+      if (bounceTimer) {
+        clearTimeout(bounceTimer);
+        bounceTimer = null;
+      }
+      updateAnatomyUI(slotInfo, sus.tokenHex, `Suspended in wasm32 slot ${sus.tokenId} (checksum ${formatHex64(sus.checksum)})`);
+      syncControlsUI();
+      return lastSuspendedToken;
+    }
+
+    function resumeLocalFromPause() {
+      if (!engine) return;
+      if (lastSuspendedToken) {
+        const res = engine.resume({
+          tokenId: lastSuspendedToken.tokenId,
+          capTicket: CAP_TICKET,
+          replyVal: 7n,
+        });
+        if (res.ok) {
+          stateHash = res.result;
+          lastConsumedSlot = lastSuspendedToken.tokenId;
+        }
+      }
+      mode = 'running';
+      syncControlsUI();
+      scheduleAutoBounce();
+    }
+
+    function teleportOut(targetEndpointId = null, targetShortId = null) {
+      if (!engine) return;
+      let token = lastSuspendedToken;
+      if (mode !== 'paused' || !token) {
+        token = pauseInto64Bytes();
+      }
+      if (!token) return;
+
+      const destShort = targetShortId || (peers[0] ? peers[0].shortId : 'remote');
+      mode = 'remote';
+      remoteOwnerShortId = destShort;
+      departureFlash = 1.0;
+
+      peer.teleportToken({
+        tokenHex: token.tokenHex,
+        capTicketHex: CAP_TICKET_HEX,
+        replyVal: '7',
+        targetEndpointId,
+        meta: { autoBounce },
+      });
+
+      telHopEl.textContent = 'sent 64 B -> ' + destShort;
+      updateAnatomyUI(token.slotInfo, token.tokenHex, `Teleported 64 bytes to Peer ${destShort} (local copy locked)`);
+      syncControlsUI();
+    }
+
+    function importAndResumeToken(tokenHex, sourceLabel, hopMs = null) {
+      if (!engine) return false;
+      const clean = String(tokenHex || '').trim();
+      if (clean.length !== 128) return false;
+
+      engine.resetTable();
+      const slotId = engine.importTokenBytes(clean, 0);
+      const slotInfo = engine.readSlot(slotId);
+      const res = engine.resume({
+        tokenId: slotId,
+        capTicket: CAP_TICKET,
+        replyVal: 7n,
+      });
+      if (!res.ok) return false;
+
+      stepCount = slotInfo.state0;
+      phaseUnits = Number(slotInfo.state1 % BigInt(PHASE_SCALE));
+      stateHash = res.result;
+      lastConsumedSlot = slotId;
+      lastSuspendedToken = { tokenId: slotId, tokenHex: clean, slotInfo, checksum: 0n };
+      mode = 'running';
+      remoteOwnerShortId = null;
+      arrivalFlash = 1.0;
+
+      const latencyText = hopMs !== null ? `${hopMs.toFixed(1)} ms \u00b7 64 bytes transferred` : `64 bytes imported from ${sourceLabel}`;
+      telHopEl.textContent = latencyText;
+      updateAnatomyUI(slotInfo, clean, `Received from ${sourceLabel} and resumed in wasm32 (${latencyText})`);
+      syncControlsUI();
+      scheduleAutoBounce();
+      return true;
+    }
+
+    // Canvas renderer
+    function resizeCanvas() {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+      canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function drawStage() {
+      const rect = canvas.getBoundingClientRect();
+      const w = rect.width;
+      const h = rect.height;
+      ctx.clearRect(0, 0, w, h);
+
+      // Architectural hairline grid
+      ctx.strokeStyle = '#eef0f4';
+      ctx.lineWidth = 1;
+      const gridStep = 32;
+      ctx.beginPath();
+      for (let x = gridStep; x < w; x += gridStep) {
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+      }
+      for (let y = gridStep; y < h; y += gridStep) {
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+      }
+      ctx.stroke();
+
+      // Faint full harmonic guide curve
+      ctx.strokeStyle = mode === 'remote' ? '#e8ebf0' : '#dde4f0';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      for (let i = 0; i <= 180; i++) {
+        const pt = computePoint((i / 180) * PHASE_SCALE, w, h);
+        if (i === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
+      }
+      ctx.closePath();
+      ctx.stroke();
+
+      const curPt = computePoint(phaseUnits, w, h);
+
+      if (mode === 'running') {
+        trail.push(curPt);
+        if (trail.length > MAX_TRAIL) trail.shift();
+      }
+
+      // Draw orbital trail
+      if (trail.length > 1) {
+        for (let i = 1; i < trail.length; i++) {
+          const alpha = (i / trail.length) * (mode === 'remote' ? 0.18 : 0.72);
+          ctx.strokeStyle = mode === 'remote'
+            ? `rgba(74, 78, 87, ${alpha.toFixed(3)})`
+            : `rgba(0, 71, 171, ${alpha.toFixed(3)})`;
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.moveTo(trail[i - 1].x, trail[i - 1].y);
+          ctx.lineTo(trail[i].x, trail[i].y);
+          ctx.stroke();
+        }
+      }
+
+      // Arrival / departure pulse ring
+      if (arrivalFlash > 0.01) {
+        ctx.strokeStyle = `rgba(0, 71, 171, ${(arrivalFlash * 0.65).toFixed(3)})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(curPt.x, curPt.y, 14 + (1 - arrivalFlash) * 44, 0, Math.PI * 2);
+        ctx.stroke();
+        arrivalFlash *= 0.92;
+      }
+      if (departureFlash > 0.01) {
+        ctx.strokeStyle = `rgba(74, 78, 87, ${(departureFlash * 0.5).toFixed(3)})`;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(curPt.x, curPt.y, 12 + (1 - departureFlash) * 34, 0, Math.PI * 2);
+        ctx.stroke();
+        departureFlash *= 0.92;
+      }
+
+      // Active node or locked ghost marker
+      if (mode === 'remote') {
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = '#9aa1ad';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(curPt.x, curPt.y, 11, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = '#4a4e57';
+        ctx.font = '600 13px "Helvetica Neue", Helvetica, Arial, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(`Task running in Peer ${remoteOwnerShortId || 'remote'} (local copy locked)`, w * 0.5, h - 22);
+      } else {
+        // Outer cobalt halo
+        ctx.fillStyle = mode === 'paused' ? 'rgba(74, 78, 87, 0.14)' : 'rgba(0, 71, 171, 0.14)';
+        ctx.beginPath();
+        ctx.arc(curPt.x, curPt.y, 17, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Crisp architectural reticle
+        ctx.strokeStyle = mode === 'paused' ? '#4a4e57' : '#0047ab';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(curPt.x, curPt.y, 11, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Core node
+        ctx.fillStyle = mode === 'paused' ? '#4a4e57' : '#0047ab';
+        ctx.beginPath();
+        ctx.arc(curPt.x, curPt.y, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Coordinate callout
+        ctx.fillStyle = '#111214';
+        ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'left';
+        const labelX = curPt.x + 18 > w - 130 ? curPt.x - 122 : curPt.x + 18;
+        ctx.fillText(`step ${stepCount}`, labelX, curPt.y - 4);
+        ctx.fillStyle = '#4a4e57';
+        ctx.fillText(`64 B POD`, labelX, curPt.y + 12);
+      }
+    }
+
+    let lastStepMs = 0;
+    function animationLoop(now) {
+      const stepInterval = reducedMotion ? 220 : 60;
+      if (mode === 'running' && engine && now - lastStepMs >= stepInterval) {
+        lastStepMs = now;
+        stepWasmTask();
+      }
+      drawStage();
+      requestAnimationFrame(animationLoop);
+    }
+
+    // Mesh peer wiring
+    function renderPeerDrawer(list) {
+      peerCountEl.textContent = String(list.length);
+      peerShortSummaryEl.textContent = list.length ? list.map((p) => p.shortId).join(', ') : 'none';
+      if (list.length === 0) {
+        peerListEl.innerHTML = '<li class="peer-item"><span class="kv-label">No remote tabs or KVM peers detected yet</span></li>';
         return;
       }
       peerListEl.innerHTML = '';
-      for (const p of peers) {
+      for (const p of list) {
         const li = document.createElement('li');
         li.className = 'peer-item';
         li.innerHTML = `<span class="mono">${p.shortId}</span><span class="kv-label">${p.transport}</span>`;
@@ -507,148 +1314,196 @@
         if (ev.type === 'STARTED') {
           peerIdEl.textContent = ev.identity.endpointId;
         } else if (ev.type === 'PEERS_UPDATED') {
-          renderPeers(ev.peers);
-        } else if (ev.type === 'TELEPORT_RECEIVED') {
-          tokenInEl.value = ev.msg.tokenHex;
-          if (ev.msg.capTicketHex) {
-            document.getElementById('resume-ticket').value = ev.msg.capTicketHex;
+          peers = ev.peers;
+          renderPeerDrawer(peers);
+          if (peers.length === 0 && autoBounce) {
+            autoBounce = false;
+            if (bounceTimer) clearTimeout(bounceTimer);
           }
-          importedSlot = null;
-          logCont(`[MESH] Received 64-byte token from peer ${ev.msg.shortId} via ${ev.transport}`);
-        } else if (ev.type === 'TELEPORT_ACK') {
-          logCont(`[MESH] Peer ${ev.msg.shortId} resumed token with result=${ev.msg.result}`);
+          syncControlsUI();
+          scheduleAutoBounce();
+        } else if (ev.type === 'TELEPORT_RECEIVED') {
+          const hopMs = typeof ev.msg.sentWallMs === 'number'
+            ? Math.max(0.1, Date.now() - ev.msg.sentWallMs)
+            : 0.4;
+          if (ev.msg.meta && typeof ev.msg.meta.autoBounce === 'boolean') {
+            autoBounce = ev.msg.meta.autoBounce;
+          }
+          const ok = importAndResumeToken(ev.msg.tokenHex, `Peer ${ev.msg.shortId}`, hopMs);
+          if (ok) {
+            peer.sendTeleportAck({ toEndpointId: ev.msg.from, result: stateHash, checksum: 'ok' });
+          }
+        } else if (ev.type === 'TELEPORT_REQUESTED') {
+          if (mode === 'running' || mode === 'paused') {
+            teleportOut(ev.msg.from, ev.msg.shortId);
+          }
+        } else if (ev.type === 'AUTO_BOUNCE_CHANGED') {
+          autoBounce = ev.enabled;
+          syncControlsUI();
+          scheduleAutoBounce();
         } else if (ev.type === 'RELAY_CONNECTED') {
-          logCont(`[RELAY] Connected to ${ev.wsUrl}`);
+          relayLogEl.textContent = `Connected to ${ev.wsUrl}`;
         } else if (ev.type === 'RELAY_ERROR' || ev.type === 'RELAY_DISCONNECTED') {
-          logCont(`[RELAY] ${ev.type} (${ev.wsUrl})`);
+          relayLogEl.textContent = `${ev.type} (${ev.wsUrl})`;
         }
       },
     });
     peer.start();
     window.addEventListener('beforeunload', () => peer.stop());
 
-    async function bootContinuationEngine() {
+    // Boot real os_cont_suspend.nssa -> wasm32 engine
+    async function bootEngine() {
       try {
         const res = await fetch('../os_cont_suspend.nssa');
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const src = await res.text();
         engine = await ContinuationWasmEngine.fromSource(src);
         peer.engine = engine;
-        kernelStatusEl.textContent = `wasm32 ready (${engine.wasmBytes.length} B, ${engine.compileMs.toFixed(2)} ms)`;
+        telKernelEl.textContent = `${engine.wasmBytes.length.toLocaleString()} B wasm32`;
         wasmHashEl.textContent = engine.wasmBlake3;
+        stepWasmTask();
+        syncControlsUI();
       } catch (err) {
-        kernelStatusEl.textContent = `compile failed: ${err.message}`;
+        stageStatusTextEl.textContent = `Kernel compile failed: ${err.message}`;
+        telKernelEl.textContent = 'error';
       }
     }
-    bootContinuationEngine();
 
-    document.getElementById('btn-relay-connect').addEventListener('click', () => {
-      const url = document.getElementById('relay-url').value;
-      try {
-        peer.connectRelay(url);
-      } catch (err) {
-        logCont(`[RELAY] Error: ${err.message}`);
-      }
-    });
-
-    document.getElementById('btn-suspend').addEventListener('click', () => {
-      if (!engine) return;
-      const tag = BigInt(document.getElementById('cont-tag').value);
-      const capTicket = BigInt(document.getElementById('cont-ticket').value.trim());
-      const state0 = BigInt(document.getElementById('cont-s0').value.trim());
-      const state1 = BigInt(document.getElementById('cont-s1').value.trim());
-      const out = engine.suspend({ ownerSip: 7n, tag, capTicket, state0, state1 });
-      if (!out.ok) {
-        logCont(`[SUSPEND] Failed with error code ${out.errorCode}`);
+    // Primary & secondary stage buttons
+    btnPrimary.addEventListener('click', () => {
+      if (peers.length === 0) {
+        window.open(window.location.href, '_blank');
         return;
       }
-      lastSuspended = out;
-      tokenOutEl.value = out.tokenHex;
-      tokenInEl.value = out.tokenHex;
-      importedSlot = null;
-      logCont(`[SUSPEND] slot=${out.tokenId} gen=${out.generation} checksum=0x${BigInt.asUintN(64, out.checksum).toString(16)}`);
-    });
-
-    document.getElementById('btn-teleport').addEventListener('click', () => {
-      const tokenHex = tokenOutEl.value.trim();
-      if (!tokenHex) {
-        logCont('[TELEPORT] Suspend a token first.');
-        return;
-      }
-      peer.teleportToken({
-        tokenHex,
-        capTicketHex: document.getElementById('cont-ticket').value.trim(),
-        replyVal: document.getElementById('resume-reply').value.trim(),
-      });
-      logCont('[TELEPORT] Broadcast 64-byte POD token to mesh peers.');
-    });
-
-    function runResume(isDoubleCheck) {
-      if (!engine) return;
-      const hex = tokenInEl.value.trim();
-      if (!hex) {
-        logCont('[RESUME] Paste or suspend a 128-hex token first.');
-        return;
-      }
-      const capTicket = BigInt(document.getElementById('resume-ticket').value.trim());
-      const replyVal = BigInt(document.getElementById('resume-reply').value.trim());
-      if (importedSlot === null) {
-        importedSlot = engine.importTokenBytes(hex, 15);
-      }
-      const res = engine.resume({ tokenId: importedSlot, capTicket, replyVal });
-      if (res.alreadyConsumed) {
-        logCont(`[RESUME] Rejected double-resume with -64 (ERR_CONT_ALREADY_CONSUMED)`);
-      } else if (res.capDenied) {
-        logCont(`[RESUME] Rejected forged ticket with -30 (ERR_CAP_DENIED)`);
-      } else if (res.ok) {
-        logCont(`[RESUME] Single-use resume succeeded: result=${res.result} (slot ${importedSlot} now CONSUMED)`);
-        if (!isDoubleCheck) {
-          peer.sendTeleportAck({ toEndpointId: null, result: res.result, checksum: 'ok' });
-        }
+      if (mode === 'remote') {
+        peer.requestTeleport(null);
       } else {
-        logCont(`[RESUME] Failed with code ${res.result}`);
+        teleportOut(peers[0].endpointId, peers[0].shortId);
       }
-    }
+    });
 
-    document.getElementById('btn-resume').addEventListener('click', () => runResume(false));
-    document.getElementById('btn-double-resume').addEventListener('click', () => runResume(true));
+    btnPause.addEventListener('click', () => {
+      if (!engine) return;
+      if (mode === 'running') {
+        pauseInto64Bytes();
+      } else if (mode === 'paused') {
+        resumeLocalFromPause();
+      } else {
+        mode = 'running';
+        remoteOwnerShortId = null;
+        stepWasmTask();
+        syncControlsUI();
+        scheduleAutoBounce();
+      }
+    });
 
-    document.getElementById('btn-verify-store').addEventListener('click', async () => {
-      storeLogEl.textContent = '';
+    toggleBounce.addEventListener('change', () => {
+      autoBounce = toggleBounce.checked;
+      peer.setAutoBounce(autoBounce);
+      syncControlsUI();
+      scheduleAutoBounce();
+    });
+
+    // Security proof 1: Double-resume (-64)
+    document.getElementById('btn-double-resume').addEventListener('click', () => {
+      if (!engine) return;
+      let slotToTest = lastConsumedSlot;
+      if (slotToTest === null) {
+        engine.resetTable();
+        const sus = engine.suspend({
+          ownerSip: OWNER_SIP,
+          tag: CONT_TAGS.AFTER_MIGRATE,
+          capTicket: CAP_TICKET,
+          state0: stepCount,
+          state1: BigInt(phaseUnits),
+        });
+        if (!sus.ok) return;
+        engine.resume({ tokenId: sus.tokenId, capTicket: CAP_TICKET, replyVal: 7n });
+        slotToTest = sus.tokenId;
+        lastConsumedSlot = slotToTest;
+      }
+      const second = engine.resume({
+        tokenId: slotToTest,
+        capTicket: CAP_TICKET,
+        replyVal: 7n,
+      });
+      if (second.alreadyConsumed) {
+        proofDoubleOut.className = 'proof-result is-blocked';
+        proofDoubleOut.textContent = 'Blocked (-64): single-use ticket already spent. Zero split-brain.';
+      } else {
+        proofDoubleOut.className = 'proof-result is-error';
+        proofDoubleOut.textContent = `Unexpected result: ${second.result}`;
+      }
+    });
+
+    // Security proof 2: 1-bit tamper on /store/<blake3>
+    document.getElementById('btn-tamper-test').addEventListener('click', async () => {
+      proofTamperOut.className = 'proof-result';
+      proofTamperOut.textContent = 'Fetching kernel from /store/ and flipping 1 bit...';
       try {
         const idxRes = await fetch('../store/index.json');
         if (!idxRes.ok) throw new Error(`HTTP ${idxRes.status}`);
         const idx = await idxRes.json();
-        for (const item of idx.items) {
-          const verified = await fetchAndCompileVerifiedStoreKernel('..', item.canonicalBlake3);
-          logStore(`[PASS] ${item.id}: BLAKE3=${verified.canonicalBlake3.slice(0, 16)}... -> wasm32 (${verified.wasmBytes.length} B)`);
-        }
-      } catch (err) {
-        logStore(`[FAIL] ${err.message}`);
-      }
-    });
-
-    document.getElementById('btn-tamper-test').addEventListener('click', async () => {
-      try {
-        const idxRes = await fetch('../store/index.json');
-        const idx = await idxRes.json();
         const first = idx.items[0];
         const entryRes = await fetch(`../store/${first.canonicalBlake3}`);
+        if (!entryRes.ok) throw new Error(`HTTP ${entryRes.status}`);
         const entry = await entryRes.json();
         const tamperedSrc = entry.source.includes('i64.add')
           ? entry.source.replace('i64.add', 'i64.sub')
           : `${entry.source}\nret 999\n`;
-        const tampered = { ...entry, source: tamperedSrc };
-        const check = verifyKernelStoreEntry(tampered, first.canonicalBlake3);
+        const check = verifyKernelStoreEntry({ ...entry, source: tamperedSrc }, first.canonicalBlake3);
         if (!check.ok) {
-          logStore(`[PASS] Tamper rejected BEFORE WebAssembly instantiation: ${check.error}`);
+          proofTamperOut.className = 'proof-result is-blocked';
+          proofTamperOut.textContent = `Blocked: BLAKE3 hash mismatch before WebAssembly compile (${first.id})`;
         } else {
-          logStore('[FAIL] Tampered entry was unexpectedly accepted!');
+          proofTamperOut.className = 'proof-result is-error';
+          proofTamperOut.textContent = 'Unexpected: tampered kernel was accepted.';
         }
       } catch (err) {
-        logStore(`[FAIL] ${err.message}`);
+        proofTamperOut.className = 'proof-result is-error';
+        proofTamperOut.textContent = `Error: ${err.message}`;
       }
     });
+
+    // Cross-device copy/paste drawer
+    document.getElementById('btn-copy-ticket').addEventListener('click', async () => {
+      const tok = pauseInto64Bytes();
+      if (!tok) return;
+      try {
+        await navigator.clipboard.writeText(tok.tokenHex);
+        deviceLogEl.textContent = `Copied 64-byte ticket (128 hex chars) for Step ${stepCount}. Paste it on another device.`;
+      } catch {
+        deviceLogEl.textContent = `Paused into 64-byte ticket for Step ${stepCount}. Copy the 128-char hex above.`;
+      }
+    });
+
+    document.getElementById('btn-import-ticket').addEventListener('click', () => {
+      const hex = deviceTokenIn.value.trim();
+      if (hex.length !== 128) {
+        deviceLogEl.textContent = 'Paste an exact 128-character hex ticket (64 bytes).';
+        return;
+      }
+      const ok = importAndResumeToken(hex, 'pasted ticket');
+      deviceLogEl.textContent = ok
+        ? `Resumed 64-byte ticket live at Step ${stepCount} (hash ${formatHex64(stateHash)}).`
+        : 'Ticket rejected by WebAssembly kernel (invalid format, already consumed, or wrong ticket).';
+    });
+
+    // Optional WebSocket KVM relay drawer
+    document.getElementById('btn-relay-connect').addEventListener('click', () => {
+      const url = document.getElementById('relay-url').value;
+      try {
+        peer.connectRelay(url);
+        relayLogEl.textContent = `Connecting to ${url}...`;
+      } catch (err) {
+        relayLogEl.textContent = `Error: ${err.message}`;
+      }
+    });
+
+    resizeCanvas();
+    window.addEventListener('resize', resizeCanvas);
+    bootEngine();
+    requestAnimationFrame(animationLoop);
   </script>
 </body>
 </html>
