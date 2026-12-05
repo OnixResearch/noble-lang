@@ -1,0 +1,275 @@
+// Round 6 Track 3: Adaptive Zero-IRQ NAPI Polling + Proven DMA Descriptor Conservation
+// (`os_napi_dma_ring_exec`).
+//
+// Compiled directly to x86-64 ELF64 (<= 4,096 B, single 4 KiB W^X RX page) by
+// `noble-lower compile-store-world` (zero Clang/LLVM, zero C11, zero `.ncore`) and
+// formally verified down to exact loader-view machine bytes by
+// `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` strict 8 MiB stack + `leanchecker-paranoid --fresh`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ring : u8* (4096 B, writable)   rsi = %io : u8* (64 B, writable)
+//   rdx = %op   : i64                      rcx = %arg : i64
+//   rax = result : i64
+//
+// Descriptor ownership typestate (`RING_SIZE = 16`):
+//   0 = CPU_FREE         (owned by CPU; eligible for OP_SUBMIT_DMA / OP_CPU_READ_INFLIGHT)
+//   1 = DEVICE_INFLIGHT  (owned by DMA device; CPU reads fail closed -73; double-submit -71)
+//   2 = CPU_COMPLETED    (completed by device, rx_len copied-out once; eligible for OP_NAPI_POLL)
+//
+// Conservation invariant (preserved by every op):
+//   free_count + inflight_count + completed_count == 16
+//
+// Adaptive IRQ <-> Zero-IRQ Poll mode:
+//   0 = MODE_IRQ_ARMED     (irq_masked = 0; 0% CPU when idle)
+//   1 = MODE_ZERO_IRQ_POLL (irq_masked = 1; zero hardware interrupts during bursts)
+//
+// `%ring` layout (little-endian; 640 B used of 4096 B):
+//   Header [0..96) (u64 words):
+//     [0..8)   ring_size       must be 16
+//     [8..16)  free_count      0..16 (init 16)
+//     [16..24) inflight_count  0..16 (init 0)
+//     [24..32) completed_count 0..16 (init 0)
+//     [32..40) mode            0=MODE_IRQ_ARMED, 1=MODE_ZERO_IRQ_POLL
+//     [40..48) irq_masked      0 or 1
+//     [48..56) idle_polls      consecutive polls with drained < idle_threshold
+//     [56..64) poll_threshold  burst threshold -> ZERO_IRQ_POLL (1..=16)
+//     [64..72) idle_threshold  drained < idle_threshold -> idle poll (1..=16)
+//     [72..80) k_rearm         consecutive idle polls K -> IRQ_ARMED (1..=16)
+//     [80..88) dma_base        DMA physical window base address
+//     [88..96) dma_size        DMA physical window size (bytes)
+//   Descriptor table [128..640) (16 * 32 B):
+//     entry d (0..15) at 128 + ((d << 5) & 0x1E0):
+//       +0..8   u64 owner      (0=CPU_FREE, 1=DEVICE_INFLIGHT, 2=CPU_COMPLETED)
+//       +8..16  u64 phys_addr
+//       +16..24 u64 submit_len
+//       +24..32 u64 rx_len     (copied-out once on OP_DEVICE_COMPLETE)
+//
+// Operations (`%op`, inputs in `%io` u64[8] / `%arg`):
+//   1 = OP_SUBMIT_DMA:
+//       in: io[0]=desc_id (0..15), io[8]=phys_addr, io[16]=len (1..=4096), %arg=batch_hint
+//       returns 0, -71 (ERR_DMA_DOUBLE_SUBMIT), or -95 (ERR_DMA_OOB)
+//   2 = OP_DEVICE_COMPLETE:
+//       in: io[0]=desc_id (0..15), io[8]=rx_len (<= submit_len; single copy-out)
+//       returns 0, -72 (ERR_DMA_SPURIOUS_CPL), or -95 (ERR_DMA_OOB)
+//   3 = OP_NAPI_POLL:
+//       in: %arg=budget (drains up to budget CPU_COMPLETED descriptors -> CPU_FREE)
+//       returns drained count (>=0) or -95 (ERR_DMA_OOB)
+//   4 = OP_IRQ_NOTIFY:
+//       transitions MODE_IRQ_ARMED -> MODE_ZERO_IRQ_POLL (irq_masked=1, idle_polls=0)
+//       returns 1 (MODE_ZERO_IRQ_POLL) or -95 (ERR_DMA_OOB)
+//   5 = OP_CPU_READ_INFLIGHT:
+//       in: io[0]=desc_id (0..15)
+//       fails closed -73 (ERR_DMA_DEVICE_OWNED) if owner==DEVICE_INFLIGHT;
+//       otherwise writes io[32]=owner, io[40]=phys_addr and returns rx_len.
+//   other: returns -2 (ERR_INVALID_OP)
+@pre writable_const 0 4096
+@pre writable_const 1 64
+fn os_napi_dma_ring_exec(buf.u8 %ring, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c88 = const 88
+  %c4096 = const 4096
+  %m_desc = const 0x1E0
+  %e_inv_op = const -2
+  %e_dbl_sub = const -71
+  %e_spur_cpl = const -72
+  %e_dev_own = const -73
+  %e_oob = const -95
+
+  // Descriptor table section base pointers [128..640) (16 * 32 B).
+  %p_own = i64.add %ring, 128
+  %p_addr = i64.add %ring, 136
+  %p_slen = i64.add %ring, 144
+  %p_rlen = i64.add %ring, 152
+
+  %a0 = buf.load.u64 %io, %c0
+  %a1 = buf.load.u64 %io, %c8
+  %a2 = buf.load.u64 %io, %c16
+
+  %id_ok = i64.ult %a0, %c16
+  %d_sh = i64.shl %a0, %c5
+  %d_off = i64.and %d_sh, %m_desc
+  %cur_own = buf.load.u64 %p_own, %d_off
+
+  %rsize = buf.load.u64 %ring, %c0
+  %r_ok = i64.eq %rsize, %c16
+
+  let mut %rc = copy %e_oob
+
+  if %r_ok {
+    // ---------------- op 1: OP_SUBMIT_DMA ----------------
+    %is_op1 = i64.eq %op, %c1
+    if %is_op1 {
+      if %id_ok {
+        %dma_base = buf.load.u64 %ring, %c80
+        %dma_size = buf.load.u64 %ring, %c88
+        %lm1 = i64.sub %a2, %c1
+        %l_ok = i64.ult %lm1, %c4096
+        %addr_ge = i64.ule %dma_base, %a1
+        %rel = i64.sub %a1, %dma_base
+        %rel_le = i64.ule %rel, %dma_size
+        %rem = i64.sub %dma_size, %rel
+        %fit = i64.ule %a2, %rem
+        %b0 = i64.and %l_ok, %addr_ge
+        %b1 = i64.and %b0, %rel_le
+        %win_ok = i64.and %b1, %fit
+
+        if %win_ok {
+          %is_free = i64.eq %cur_own, %c0
+          if %is_free {
+            buf.store.u64 %p_own, %d_off, %c1
+            buf.store.u64 %p_addr, %d_off, %a1
+            buf.store.u64 %p_slen, %d_off, %a2
+            buf.store.u64 %p_rlen, %d_off, %c0
+
+            %fc0 = buf.load.u64 %ring, %c8
+            %fc1 = i64.sub %fc0, %c1
+            buf.store.u64 %ring, %c8, %fc1
+            %ic0 = buf.load.u64 %ring, %c16
+            %ic1 = i64.add %ic0, %c1
+            buf.store.u64 %ring, %c16, %ic1
+
+            // Adaptive burst check: batch_hint (%arg) >= poll_threshold or inflight >= poll_threshold
+            %pth = buf.load.u64 %ring, %c56
+            %b_ge = i64.ule %pth, %arg
+            %i_ge = i64.ule %pth, %ic1
+            %burst = i64.or %b_ge, %i_ge
+            if %burst {
+              buf.store.u64 %ring, %c32, %c1
+              buf.store.u64 %ring, %c40, %c1
+              buf.store.u64 %ring, %c48, %c0
+            }
+            %rc = copy %c0
+          } else {
+            %rc = copy %e_dbl_sub
+          }
+        } else {
+        }
+      } else {
+      }
+    } else {
+      // ---------------- op 2: OP_DEVICE_COMPLETE ----------------
+      %is_op2 = i64.eq %op, %c2
+      if %is_op2 {
+        if %id_ok {
+          %is_inf = i64.eq %cur_own, %c1
+          if %is_inf {
+            %slen = buf.load.u64 %p_slen, %d_off
+            %rx_ok = i64.ule %a1, %slen
+            if %rx_ok {
+              buf.store.u64 %p_own, %d_off, %c2
+              buf.store.u64 %p_rlen, %d_off, %a1
+
+              %ic20 = buf.load.u64 %ring, %c16
+              %ic21 = i64.sub %ic20, %c1
+              buf.store.u64 %ring, %c16, %ic21
+              %cc0 = buf.load.u64 %ring, %c24
+              %cc1 = i64.add %cc0, %c1
+              buf.store.u64 %ring, %c24, %cc1
+              %rc = copy %c0
+            } else {
+            }
+          } else {
+            %rc = copy %e_spur_cpl
+          }
+        } else {
+        }
+      } else {
+        // ---------------- op 3: OP_NAPI_POLL ----------------
+        %is_op3 = i64.eq %op, %c3
+        if %is_op3 {
+          let mut %drained = copy %c0
+          for %j in 0..%c16 {
+            %jsh = i64.shl %j, %c5
+            %joff = i64.and %jsh, %m_desc
+            %jown = buf.load.u64 %p_own, %joff
+            %j_cpl = i64.eq %jown, %c2
+            %j_bud = i64.ult %drained, %arg
+            %j_take = i64.and %j_cpl, %j_bud
+            if %j_take {
+              buf.store.u64 %p_own, %joff, %c0
+              %drained = i64.add %drained, %c1
+            }
+          }
+
+          %cc30 = buf.load.u64 %ring, %c24
+          %cc31 = i64.sub %cc30, %drained
+          buf.store.u64 %ring, %c24, %cc31
+          %fc30 = buf.load.u64 %ring, %c8
+          %fc31 = i64.add %fc30, %drained
+          buf.store.u64 %ring, %c8, %fc31
+
+          // Adaptive ZERO_IRQ_POLL -> IRQ_ARMED re-arm check
+          %m3 = buf.load.u64 %ring, %c32
+          %in_poll = i64.eq %m3, %c1
+          if %in_poll {
+            %ith = buf.load.u64 %ring, %c64
+            %is_idle = i64.ult %drained, %ith
+            if %is_idle {
+              %ip0 = buf.load.u64 %ring, %c48
+              %ip1 = i64.add %ip0, %c1
+              %krearm = buf.load.u64 %ring, %c72
+              %do_rearm = i64.ule %krearm, %ip1
+              if %do_rearm {
+                buf.store.u64 %ring, %c32, %c0
+                buf.store.u64 %ring, %c40, %c0
+                buf.store.u64 %ring, %c48, %c0
+              } else {
+                buf.store.u64 %ring, %c48, %ip1
+              }
+            } else {
+              buf.store.u64 %ring, %c48, %c0
+            }
+          }
+          %rc = copy %drained
+        } else {
+          // ---------------- op 4: OP_IRQ_NOTIFY ----------------
+          %is_op4 = i64.eq %op, %c4
+          if %is_op4 {
+            buf.store.u64 %ring, %c32, %c1
+            buf.store.u64 %ring, %c40, %c1
+            buf.store.u64 %ring, %c48, %c0
+            %rc = copy %c1
+          } else {
+            // ---------------- op 5: OP_CPU_READ_INFLIGHT ----------------
+            %is_op5 = i64.eq %op, %c5
+            if %is_op5 {
+              if %id_ok {
+                %dev_owns = i64.eq %cur_own, %c1
+                if %dev_owns {
+                  %rc = copy %e_dev_own
+                } else {
+                  %pa5 = buf.load.u64 %p_addr, %d_off
+                  %rl5 = buf.load.u64 %p_rlen, %d_off
+                  buf.store.u64 %io, %c32, %cur_own
+                  buf.store.u64 %io, %c40, %pa5
+                  %rc = copy %rl5
+                }
+              } else {
+              }
+            } else {
+              %rc = copy %e_inv_op
+            }
+          }
+        }
+      }
+    }
+  }
+
+  ret %rc
+}
