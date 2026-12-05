@@ -1,0 +1,129 @@
+{
+  "schema": "noble-nos8-riscv-gossip-receipt/v1",
+  "milestone": "NOS-8",
+  "status": "passed",
+  "wall_ms": 551863.743,
+  "kernel": {
+    "ssa_relpath": "kernels/os/os_gossip_peer.nssa",
+    "fn_name": "os_gossip_peer_exec",
+    "c_lines": 0,
+    "clang_invocations": 0,
+    "x86_64": {
+      "verification_tier": "T1_NATIVE_BYTES",
+      "linked_text_len": 4096,
+      "max_text_budget_bytes": 4096,
+      "wx_rx_pages_4kib": 1,
+      "stmt_count": 164,
+      "num_slots": 98,
+      "frame_bytes": 784,
+      "static_stack_bound_bytes": 792,
+      "ssa_blake3": "d160ae62254955e39f067f82157ffbc2eea1204b7019094ce0379e754bb16ca0",
+      "raw_linked_text_blake3": "87ece83f291c6c7fae51c9694d3ab3f31cdc32fc75b0eec0166731ea569d5d62",
+      "linked_text_blake3": "fee56c21ab631b4f6810c2fcb075d4ad537b646bcf99b438e4bbf473c791842c",
+      "compile_wall_ms": 1.906
+    },
+    "wasm32": {
+      "verification_tier": "T2_PORTABLE_BYTECODE",
+      "wasm_byte_length": 1285,
+      "webassembly_validate": true,
+      "wasm_blake3": "3be5aee45a0db30ddb6256a611fe56f5efa73cd55acf0de03d30e69e4a3cff19",
+      "exports": [
+        "memory",
+        "os_gossip_peer_exec"
+      ],
+      "memory_pages": 2,
+      "compile_wall_ms": 4.399
+    }
+  },
+  "formal_pcc_x86_64": {
+    "verified": true,
+    "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "lean_ms": 9400,
+    "leanexport_ms": 2304,
+    "nanoda_ms": 6670,
+    "nanoda_declarations_checked": 5350,
+    "nanoda_stack_size_bytes": 8388608,
+    "leanchecker_paranoid_ms": 232469,
+    "exported_theorem_roots": [
+      "sw_store_world_pcc_sound",
+      "sw_inclusive_resource_sound",
+      "sw_entry_pre_nonvacuous"
+    ],
+    "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+    "stmt_blake3": "819a6c262c094e50b5da97feb7f7c51222e5f33676bd4182fbee89a2b7e0acfe",
+    "export_blake3": "074bc8ce17eb9138f11fc7f73cce55c216726bae05082ec81cbb131b123556b2",
+    "elf_blake3": "2437ffdcb7186b400f41145ccae9a70bfc5290ec168ace016809611b4190b33c",
+    "wall_ms": 496348.224
+  },
+  "negative_controls": [
+    {
+      "id": "nc1_elf_1bit_text_tamper",
+      "tampered_elf_offset": 4112,
+      "rejected": true,
+      "error_code": "E_PCC_SW_BYTES_MISMATCH",
+      "wall_ms": 9132.98
+    }
+  ],
+  "riscv64_target_semantics": {
+    "verified": true,
+    "proof_relpath": "verification/gpu-lower/proofs/Riscv64InOrderSem.lean",
+    "proof_sha256": "2b4836b855fafbe476c6d278ed7016de5a1346d7c9b55bb574b8855ff0866197",
+    "line_count": 2024,
+    "target_fabric": "riscv64-inorder",
+    "verification_tier": "T1_NATIVE_BYTES",
+    "exact_cycle_wcet_provable": true,
+    "exported_theorem_count": 21,
+    "sorry_count": 0,
+    "lean_warnings": 0,
+    "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "lean_compile_ms": 3098.344,
+    "axiom_audit_ms": 133.319,
+    "leanexport_ms": 642.141,
+    "export_lines": 239369,
+    "export_bytes": 12193515,
+    "nanoda_passed": true,
+    "nanoda_ms": 976.73,
+    "nanoda_declarations_checked": 3117,
+    "nanoda_stack_size_bytes": 8388608,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 41375.785,
+    "wall_ms": 46246.698
+  },
+  "tri_fabric_live_parity": {
+    "total_calls": 5000,
+    "lo_guard_calls": 2500,
+    "hi_guard_calls": 2500,
+    "x86_wasm_divergences": 0,
+    "x86_oracle_divergences": 0,
+    "fail_closed_mutations": 0,
+    "upsert_ok": 1699,
+    "evict_calls": 550,
+    "peers_evicted_total": 1449,
+    "pick_ok": 446,
+    "pick_x86_64": 98,
+    "pick_wasm32": 108,
+    "pick_riscv64": 118,
+    "pick_aarch64": 122,
+    "merge_ok": 1017,
+    "stale_ignored_1": 83,
+    "err_bad_arg_60": 494,
+    "err_table_full_61": 62,
+    "err_no_eligible_62": 649,
+    "epochs_executed": 19,
+    "guard_pages_prot_none": true,
+    "tbl_bytes": 2048,
+    "io_bytes": 64,
+    "sigsegv_count": 0,
+    "wall_ms": 114.748,
+    "ns_per_tri_fabric_call": 22949.6
+  }
+}

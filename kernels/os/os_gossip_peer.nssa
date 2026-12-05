@@ -1,0 +1,272 @@
+// NOS-8: Pure Noble SSA Multi-ISA Peer Discovery & Gossip Fabric (`os_gossip_peer_exec`).
+//
+// Compiled straight to x86-64 ELF64 (<= 4,096 B, single 4 KiB W^X RX page) by
+// `noble-lower compile-store-world` (zero Clang/LLVM) AND directly to spec-valid
+// WebAssembly 1.0 (`wasm32`) by `tools/noble-wasm-unikernel/pure-os-wasm-peer.mjs`.
+// Verified down to exact loader-view bytes by `noble-pcc verify-store-world-pcc
+// --independent-kernel` (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB + `leanchecker-paranoid`).
+//
+// ABI (System V AMD64 & wasm32 StoreWorld 4-arg):
+//   rdi = %tbl : u8* (2048 B, writable)   rsi = %io : u8* (64 B, writable)
+//   rdx = %op  : i64                      rcx = %arg : i64 (ttl_epochs for op 2)
+//   rax = result : i64 (0 = OK, 1 = STALE_IGNORED, negative = error)
+//
+// `%tbl` layout (little-endian u64; 64 + 16 * 64 = 1088 B used of 2048 B):
+//   Header [0..64):
+//     +0   local_node_id
+//     +8   local_isa         (1=x86_64, 2=wasm32, 3=riscv64, 4=aarch64)
+//     +16  lamport_epoch
+//     +24  live_peers
+//     +32  total_heartbeats
+//     +40  total_evictions
+//   Peer slot i (0..16) at 64 + i * 64:
+//     +0   state             (0=EMPTY, 1=ALIVE, 2=SUSPECT)
+//     +8   node_id
+//     +16  ipv4_be
+//     +24  udp_port
+//     +32  isa_kind          (1..=4)
+//     +40  cap_mask          (<= 0x1F)
+//     +48  last_seen_epoch
+//     +56  free_sip_slots    (<= 16)
+//
+// Operations (`%op`):
+//   1 = UPSERT_HEARTBEAT
+//       io[0]=node_id(!=0), io[8]=ipv4_be, io[16]=udp_port, io[24]=isa_kind(1..=4),
+//       io[32]=cap_mask(<=0x1F), io[40]=free_sip_slots(<=16).
+//       Increments lamport_epoch & total_heartbeats, updates existing node_id or inserts
+//       into lowest EMPTY slot, writes io[48]=slot_idx, io[56]=lamport_epoch, returns 0.
+//       Errors: -60 ERR_GOSSIP_BAD_ARG, -61 ERR_GOSSIP_TABLE_FULL.
+//   2 = EVICT_STALE (`%arg = ttl_epochs`)
+//       Evicts every ALIVE peer with (lamport_epoch >= last_seen_epoch) and
+//       (lamport_epoch - last_seen_epoch > ttl_epochs): state=0, live_peers--, total_evictions++.
+//       Writes io[32]=evicted_count, io[40]=live_peers, returns evicted_count.
+//   3 = PICK_MIGRATION_TARGET
+//       io[0]=required_caps(<=0x1F), io[8]=preferred_isa(0=ANY, 1..=4), io[16]=exclude_node_id.
+//       Selects ALIVE peer with node_id != exclude_node_id, (cap_mask & req) == req,
+//       free_sip_slots >= 1, matching preferred_isa (if != 0), maximizing free_sip_slots.
+//       Writes io[32]=best_node_id, io[40]=best_ipv4_be, io[48]=best_isa_kind,
+//       io[56]=best_free_slots, returns 0 (or -62 ERR_NO_ELIGIBLE_PEER, -60 bad arg).
+//   4 = MERGE_GOSSIP_DELTA
+//       io[0]=peer_node_id(!=0), io[8]=peer_epoch, io[16]=peer_isa(1..=4),
+//       io[24]=peer_caps(<=0x1F), io[32]=peer_free_slots(<=16), io[40]=peer_ipv4_be.
+//       If peer_node_id exists with last_seen_epoch >= peer_epoch, returns 1 (STALE_IGNORED)
+//       without mutating state; else merges state, sets lamport_epoch=max(ep,peer_epoch)+1,
+//       returns 0 (or -60 bad arg, -61 table full).
+//
+// Memory safety: every slot byte offset is formed as (idx << 6) & 0x3C0 in [0, 960], and
+// every slot field base pointer is `tbl + const` (`.ptrPlusConst 0 off`, off in 64..=120),
+// so `checkStoreWorldSafe` statically proves all accesses stay inside `%tbl[64..1088)`.
+@pre writable_const 0 2048
+@pre writable_const 1 64
+fn os_gossip_peer_exec(buf.u8 %tbl, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c4 = const 4
+  %c6 = const 6
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %m_slot = const 0x3C0
+
+  // Direct `.ptrPlusConst` slot field base pointers (tbl + 64 + field_offset).
+  %p_state = i64.add %tbl, 64
+  %p_node  = i64.add %tbl, 72
+  %p_ip    = i64.add %tbl, 80
+  %p_port  = i64.add %tbl, 88
+  %p_isa   = i64.add %tbl, 96
+  %p_caps  = i64.add %tbl, 104
+  %p_epoch = i64.add %tbl, 112
+  %p_free  = i64.add %tbl, 120
+
+  // Request words.
+  %r0 = buf.load.u64 %io, %c0
+  %r1 = buf.load.u64 %io, 8
+  let mut %r2 = buf.load.u64 %io, %c16
+  let mut %r3 = buf.load.u64 %io, %c24
+  let mut %r4 = buf.load.u64 %io, %c32
+  let mut %r5 = buf.load.u64 %io, %c40
+
+  // Table header words.
+  %ep = buf.load.u64 %tbl, %c16
+  let mut %live = buf.load.u64 %tbl, %c24
+
+  let mut %ret = -60
+
+  // Op decode & fail-closed pre-validation.
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, 2
+  %is_op3 = i64.eq %op, 3
+  %is_op4 = i64.eq %op, %c4
+  %is_up  = i64.or %is_op1, %is_op4
+
+  let mut %u_port = %c0
+  if %is_op1 {
+    %u_port = copy %r2
+    %r2 = copy %r3
+    %r3 = copy %r4
+    %r4 = copy %r5
+    %r5 = copy %r1
+  }
+
+  let mut %run_up = %c0
+  if %r0 {
+    %isa_m1 = i64.sub %r2, %c1
+    %v_isa  = i64.ult %isa_m1, %c4
+    %v_caps = i64.ult %r3, %c32
+    %v_free = i64.ule %r4, %c16
+    %v0 = i64.and %is_up, %v_isa
+    %v1 = i64.and %v_caps, %v_free
+    %run_up = i64.and %v0, %v1
+  }
+
+  %p_c = i64.ult %r0, %c32
+  %p_i = i64.ule %r1, %c4
+  %p_ci = i64.and %p_c, %p_i
+  %run_p3 = i64.and %is_op3, %p_ci
+  if %run_p3 {
+    %ret = const -62
+  }
+
+  // Unified single-pass 16-slot scan shared across Ops 1, 2, 3, and 4.
+  // Invalid op/args keep %run_up=%is_op2=%run_p3=0 -> zero writes, returns -60.
+  let mut %match_i = %c16
+  let mut %empty_i = %c16
+  let mut %w_live = i64.add %live, %c1
+  let mut %evicted = %c0
+  let mut %best_free = %c0
+
+  %c15 = const 15
+  for %i in 0..%c16 {
+    %j = i64.sub %c15, %i
+    %j_sh = i64.shl %j, %c6
+    %j_off = i64.and %j_sh, %m_slot
+    %j_st = buf.load.u64 %p_state, %j_off
+    %j_alive = i64.eq %j_st, %c1
+    %j_nid = buf.load.u64 %p_node, %j_off
+    %j_ep = buf.load.u64 %p_epoch, %j_off
+
+    if %run_up {
+      if %j_st {
+        %j_diff = i64.xor %j_nid, %r0
+        if %j_diff {
+        } else {
+          %match_i = copy %j
+          %w_live = i64.sub %w_live, %j_alive
+          if %is_op4 {
+            %u_port = buf.load.u64 %p_port, %j_off
+            %ep_ge = i64.uge %j_ep, %r1
+            if %ep_ge {
+              %ret = copy %c1
+              %match_i = copy %c32
+            }
+          }
+        }
+      } else {
+        %empty_i = copy %j
+      }
+    }
+
+    if %j_alive {
+      if %is_op2 {
+        %e_ge = i64.uge %ep, %j_ep
+        if %e_ge {
+          %e_diff = i64.sub %ep, %j_ep
+          %e_stale = i64.ugt %e_diff, %arg
+          if %e_stale {
+            buf.store.u64 %p_state, %j_off, %c0
+            %evicted = i64.add %evicted, %c1
+            if %live {
+              %live = i64.sub %live, %c1
+            }
+          }
+        }
+      }
+
+      if %run_p3 {
+        %k_neq = i64.xor %j_nid, %r2
+        if %k_neq {
+          %k_caps = buf.load.u64 %p_caps, %j_off
+          %k_cand = i64.and %k_caps, %r0
+          let mut %k_bad = i64.xor %k_cand, %r0
+          %k_isa = buf.load.u64 %p_isa, %j_off
+          if %r1 {
+            %k_idiff = i64.xor %k_isa, %r1
+            %k_bad = i64.or %k_bad, %k_idiff
+          }
+          if %k_bad {
+          } else {
+            %k_free = buf.load.u64 %p_free, %j_off
+            %k_better = i64.ugt %k_free, %best_free
+            if %k_better {
+              %best_free = copy %k_free
+              %k_ip = buf.load.u64 %p_ip, %j_off
+              buf.store.u64 %io, %c32, %j_nid
+              buf.store.u64 %io, %c40, %k_ip
+              buf.store.u64 %io, %c48, %k_isa
+              buf.store.u64 %io, %c56, %k_free
+              %ret = copy %c0
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------- Post-scan commit: Ops 1 & 4 ----------------
+  if %run_up {
+    %has_m = i64.xor %match_i, %c16
+    if %has_m {
+    } else {
+      %match_i = copy %empty_i
+      %ret = const -61
+    }
+
+    %do_write = i64.ult %match_i, %c16
+    if %do_write {
+      %w_sh = i64.shl %match_i, %c6
+      %w_off = i64.and %w_sh, %m_slot
+      let mut %new_ep = i64.add %ep, %c1
+      if %is_op1 {
+        %hb = buf.load.u64 %tbl, %c32
+        %hb1 = i64.add %hb, %c1
+        buf.store.u64 %tbl, %c32, %hb1
+        buf.store.u64 %io, %c48, %match_i
+        buf.store.u64 %io, %c56, %new_ep
+        buf.store.u64 %p_epoch, %w_off, %new_ep
+      } else {
+        %r1_gt = i64.ugt %r1, %ep
+        if %r1_gt {
+          %new_ep = i64.add %r1, %c1
+        }
+        buf.store.u64 %p_epoch, %w_off, %r1
+      }
+
+      buf.store.u64 %tbl, %c16, %new_ep
+      buf.store.u64 %tbl, %c24, %w_live
+      buf.store.u64 %p_state, %w_off, %c1
+      buf.store.u64 %p_node, %w_off, %r0
+      buf.store.u64 %p_ip, %w_off, %r5
+      buf.store.u64 %p_port, %w_off, %u_port
+      buf.store.u64 %p_isa, %w_off, %r2
+      buf.store.u64 %p_caps, %w_off, %r3
+      buf.store.u64 %p_free, %w_off, %r4
+      %ret = copy %c0
+    }
+  }
+
+  // ---------------- Post-scan commit: Op 2 (EVICT_STALE) ----------------
+  if %is_op2 {
+    %ev = buf.load.u64 %tbl, %c40
+    %ev1 = i64.add %ev, %evicted
+    buf.store.u64 %tbl, %c24, %live
+    buf.store.u64 %tbl, %c40, %ev1
+    buf.store.u64 %io, %c32, %evicted
+    buf.store.u64 %io, %c40, %live
+    %ret = copy %evicted
+  }
+
+  ret %ret
+}
