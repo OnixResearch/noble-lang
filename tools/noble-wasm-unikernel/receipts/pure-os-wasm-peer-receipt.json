@@ -1,0 +1,184 @@
+{
+  "schema": "noble-pure-os-wasm-mesh-peer-receipt/v1",
+  "status": "passed",
+  "c_lines": 0,
+  "clang_invocations": 0,
+  "wasm_ld_invocations": 0,
+  "verification_tier": "T2_PORTABLE_BYTECODE_CROSS_ISA_DIFFERENTIAL_TO_T1_NATIVE_BYTES",
+  "residual_assumptions": [
+    "WebAssembly host/browser JIT/interpreter runtime is outside the Lean TCB (T2_PORTABLE_BYTECODE).",
+    "Bit-exact equivalence against Lean 4.35 + nanoda_bin proved x86_64 ELF64 verified across 1,030 steps (including 16,384 B os_world snapshots)."
+  ],
+  "stage1_wasm_compilation": {
+    "kernel_count": 8,
+    "kernels": [
+      "os_cap_arena",
+      "os_linear_ring",
+      "os_cafs_engine",
+      "os_kv_engine",
+      "os_sip_exec",
+      "os_mesh_proto",
+      "os_shell_parse",
+      "os_pure_kernel"
+    ],
+    "wasm_valid": true,
+    "wasm_byte_length": 13214,
+    "wasm_blake3": "de3eac0ac66f98fcf1513ec1caac24e066fe0937e94f5becf4cf4c82b51e770e",
+    "wasm_sha256": "881f2fbfe9aecc0981de54f07babea44b3c26444b042b4f5dbd9a4ffcb4d6c97",
+    "compile_ms": 13.208,
+    "memory_pages": 2,
+    "exports": [
+      "memory",
+      "os_cap_arena_exec",
+      "os_linear_ring_exec",
+      "os_cafs_engine_exec",
+      "os_kv_engine_exec",
+      "os_sip_exec_step",
+      "os_mesh_proto_exec",
+      "os_shell_parse_exec",
+      "os_pure_kernel_step"
+    ],
+    "functions": [
+      {
+        "name": "os_cap_arena_exec",
+        "funcIdx": 0,
+        "arity": 4,
+        "localCount": 75,
+        "bodyBytes": 804,
+        "callCount": 0
+      },
+      {
+        "name": "os_linear_ring_exec",
+        "funcIdx": 1,
+        "arity": 4,
+        "localCount": 79,
+        "bodyBytes": 944,
+        "callCount": 0
+      },
+      {
+        "name": "os_cafs_engine_exec",
+        "funcIdx": 2,
+        "arity": 4,
+        "localCount": 112,
+        "bodyBytes": 1219,
+        "callCount": 0
+      },
+      {
+        "name": "os_kv_engine_exec",
+        "funcIdx": 3,
+        "arity": 4,
+        "localCount": 97,
+        "bodyBytes": 1188,
+        "callCount": 0
+      },
+      {
+        "name": "os_sip_exec_step",
+        "funcIdx": 4,
+        "arity": 4,
+        "localCount": 93,
+        "bodyBytes": 1201,
+        "callCount": 0
+      },
+      {
+        "name": "os_mesh_proto_exec",
+        "funcIdx": 5,
+        "arity": 4,
+        "localCount": 98,
+        "bodyBytes": 1112,
+        "callCount": 0
+      },
+      {
+        "name": "os_shell_parse_exec",
+        "funcIdx": 6,
+        "arity": 4,
+        "localCount": 66,
+        "bodyBytes": 1109,
+        "callCount": 0
+      },
+      {
+        "name": "os_pure_kernel_step",
+        "funcIdx": 7,
+        "arity": 4,
+        "localCount": 95,
+        "bodyBytes": 5401,
+        "callCount": 13
+      }
+    ],
+    "call_sw_sites_resolved": 13,
+    "be_and_signed_cmp_parity": {
+      "cases_checked": 5,
+      "os_net_frame_wasm_bytes": 1635
+    }
+  },
+  "stage2_cross_isa_differential": {
+    "x86_64_linked_text_bytes": 41219,
+    "x86_64_raw_linked_text_blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191",
+    "boot_banner_exact": "NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8",
+    "deterministic_commands_checked": 27,
+    "randomized_fuzz_steps": 1000,
+    "total_bit_exact_steps": 1030,
+    "world_snapshot_bytes_compared_per_step": 16384,
+    "total_world_bytes_compared": 16875520,
+    "divergences": 0,
+    "negative_controls_bit_exact": [
+      "ERR_HOTSWAP_ESCALATION",
+      "ERR_CAP_DENIED",
+      "ERR_SIP_TRANSFERRED",
+      "ERR_UNKNOWN_CMD",
+      "INVALID_OP_MINUS_2"
+    ],
+    "fuzz_wall_ms": 15.007
+  },
+  "stage3_live_cross_isa_mesh_and_migration": {
+    "nmsh_header_bytes": 24,
+    "sip_migration_payload_bytes": 72,
+    "mesh_rpcs_verified": {
+      "ping_x86_to_wasm_echo": "X86_TO_WASM",
+      "kv_set_and_get_x86_to_wasm": "cross_isa=x86_to_wasm32",
+      "unauthorized_kv_set_rc": -30,
+      "unauthorized_migrate_wasm_rc": -30,
+      "unauthorized_migrate_x86_rc": -30
+    },
+    "bidirectional_sip_migration": {
+      "code_hash_lo_hex": "0xcafebabe11223344",
+      "code_hash_hi_hex": "0x9988776655443322",
+      "hops": [
+        {
+          "hop": 1,
+          "from_isa": "x86_64",
+          "to_isa": "wasm32",
+          "world0_before": 250,
+          "steps_before": 2,
+          "source_post_transfer_step_rc": -17,
+          "dest_admitted_slot": 1,
+          "dest_world0_after_step": 375,
+          "dest_steps_after_step": 3
+        },
+        {
+          "hop": 2,
+          "from_isa": "wasm32",
+          "to_isa": "x86_64",
+          "world0_before": 375,
+          "steps_before": 3,
+          "source_post_transfer_step_rc": -17,
+          "dest_admitted_slot": 1,
+          "dest_world0_after_step": 500,
+          "dest_steps_after_step": 4
+        },
+        {
+          "hop": 3,
+          "from_isa": "x86_64",
+          "to_isa": "wasm32",
+          "world0_before": 500,
+          "steps_before": 4,
+          "source_post_transfer_step_rc": -17,
+          "dest_admitted_slot": 1,
+          "dest_world0_after_step": 625,
+          "dest_steps_after_step": 5
+        }
+      ],
+      "zero_split_brain_verified": true
+    }
+  },
+  "total_wall_ms": 64.83
+}
