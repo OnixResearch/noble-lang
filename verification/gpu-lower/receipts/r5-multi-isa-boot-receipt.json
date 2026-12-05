@@ -1,0 +1,110 @@
+{
+  "milestone": "R5-MULTI-ISA-LIVE-BOOT",
+  "status": "PASS",
+  "zero_c11": true,
+  "zero_clang": true,
+  "zero_lld": true,
+  "zero_uefi": true,
+  "canonical_kernels": {
+    "os_sip_exec_path": "kernels/os/os_sip_exec.nssa",
+    "os_sip_exec_blake3": "194baa010a2a3d1ded8f6985c96e1fe63b35786eb3df4b816bc18dc9a908dfca",
+    "os_kv_engine_path": "kernels/os/os_kv_engine.nssa",
+    "os_kv_engine_blake3": "933d5a62125da58e5ec0f1fbc999c3dd2bb5e8833fd1c88c1b4e49d3b7d72eef"
+  },
+  "targets": {
+    "riscv64": {
+      "artifact_bytes": 13648,
+      "artifact_blake3": "ee059f0f8dba8b8a5fe268f36608b9eef0d6824772b3f2cdd41ab7dea6a46f59",
+      "rx_bytes": 9552,
+      "rx_blake3": "3af96a49283261eb857411d1de03d0f37ece689e92e7b3a562b9a52f8fcab95b",
+      "wx_enforced": true,
+      "qemu_machine": "virt",
+      "bios": "none",
+      "uart": "NS16550@0x10000000",
+      "poweroff": "SiFiveTestFinisher@0x100000",
+      "live_boot_exit_code": 0,
+      "live_boot_wall_ms": 46.648,
+      "kv_roundtrip_verified": true,
+      "pddb_verified": true,
+      "post_export_split_brain_rc": -17
+    },
+    "aarch64": {
+      "artifact_bytes": 12640,
+      "artifact_blake3": "f607c582284ca1711488f441277c8d0c33fef452f1ccfe13eaee2e106b37319a",
+      "rx_bytes": 8544,
+      "rx_blake3": "44554dd7a3f6ab3adf74ef1513ca7b49445d56b3f29e3b5412845f3c789bd4c8",
+      "wx_enforced": true,
+      "qemu_machine": "virt",
+      "cpu": "cortex-a57",
+      "bios": "none",
+      "uart": "PL011@0x09000000",
+      "poweroff": "PSCI_SYSTEM_OFF_HVC_0x84000008",
+      "live_boot_exit_code": 0,
+      "live_boot_wall_ms": 57.132,
+      "kv_roundtrip_verified": true,
+      "pddb_verified": true,
+      "post_export_split_brain_rc": -17
+    },
+    "oreboot_x86_64": {
+      "artifact_bytes": 12057,
+      "artifact_blake3": "35dd81114d1d3fa870575566e1f4b13dd1ec89b90e4fec531dca4211b390567f",
+      "rx_bytes": 7961,
+      "rx_blake3": "f8c75e6a2a5aeaecdc1f782e26e8d02eb952b06dfc9b860466e3523a223a632b",
+      "header_blake3": "fb62c73ee8e42652d21b760b543182c9a6daf55949c63acbb7aa1a35e5d653dc",
+      "magic": "NOBLE_OREBOOT_PAYLOAD",
+      "load_addr": "0x00100000",
+      "segment_count": 2,
+      "zero_uefi": true,
+      "wx_enforced": true,
+      "sip_code_bytes": 4035,
+      "sip_code_blake3": "cbbaded6e14173e464dee722ef51838d808be644941b7a4d615952b0f879d928",
+      "tamper_rx_rejected_code": "E_OREBOOT_RX_TAMPER",
+      "tamper_header_rejected_code": "E_OREBOOT_HEADER_TAMPER"
+    },
+    "wasm32": {
+      "wasm_bundle_bytes": 1266,
+      "wasm_bundle_blake3": "02f0799d2da0364f00ac65424619d81c21c240bb37e91c74bafcf926a178a595",
+      "nssa_to_wasm_bytes": 99,
+      "nssa_to_wasm_blake3": "5502edebd77fd888074948f51e6149dbe1bc2778e31ccd3c5f2a4d69bcc4e579"
+    }
+  },
+  "cross_isa_sip_migration_4way": {
+    "path": [
+      "riscv64",
+      "aarch64",
+      "x86_64",
+      "wasm32"
+    ],
+    "bit_identical_verified": true,
+    "initial_world0": "4e4f424c00000001",
+    "hop1_riscv64": {
+      "step_transition": "0 -> 1",
+      "world0": "ec86bc057f4a7c17",
+      "snapshot_bytes": 80,
+      "snapshot_blake3": "8d17a57929e9cdae9af9af48d0f7c4edbc1e232c555ca6c64d1e70159f9d906c"
+    },
+    "hop2_aarch64": {
+      "imported_snapshot_blake3": "8d17a57929e9cdae9af9af48d0f7c4edbc1e232c555ca6c64d1e70159f9d906c",
+      "step_transition": "1 -> 2",
+      "world0": "8abe35befe94f82e",
+      "snapshot_bytes": 80,
+      "snapshot_blake3": "affa37b8726be142fa5f29d07a2f6eebb81b2fa0377720ed6deaafcc11a526ba"
+    },
+    "hop3_x86_64": {
+      "imported_snapshot_blake3": "affa37b8726be142fa5f29d07a2f6eebb81b2fa0377720ed6deaafcc11a526ba",
+      "step_transition": "2 -> 3",
+      "world0": "28f5af787ddf7440",
+      "snapshot_bytes": 80,
+      "snapshot_blake3": "8a014c5a2ccbe4b2776a5a2460e4fba35675642d630faab4fef774c7c2551267",
+      "post_export_split_brain_rc": -17
+    },
+    "hop4_wasm32": {
+      "imported_snapshot_blake3": "8a014c5a2ccbe4b2776a5a2460e4fba35675642d630faab4fef774c7c2551267",
+      "step_transition": "3 -> 4",
+      "world0": "c72d2931fd29f051",
+      "snapshot_bytes": 80,
+      "snapshot_blake3": "162405d93fa3339975ebc3e6f17f6d728731568a28d3c0863cde8b36d751372e"
+    }
+  },
+  "total_wall_ms": 128.567
+}
