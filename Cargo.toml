@@ -4,7 +4,6 @@ members = [
     "crates/noble-pcc-core",
     "crates/noble-pcc",
     "crates/noble-lower",
-    "crates/noble-core",
 ]
 resolver = "2"
 

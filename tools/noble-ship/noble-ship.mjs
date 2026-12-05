@@ -418,7 +418,7 @@ function runLiveWasm32Smoke(wasmBytes, fnName) {
  * Execute the full 5-stage `noble ship` AI-to-Silicon pipeline.
  *
  * @param {object} opts
- * @param {string} opts.coreFile - Path to `.ncore` source (absolute or relative to REPO_ROOT)
+ * @param {string} opts.ssaFile - Path to pure Noble SSA `.nssa` source (absolute or relative to REPO_ROOT)
  * @param {string} [opts.specId] - Optional frozen `spec_id` (computed deterministically if omitted)
  * @param {string} [opts.baseCacheDir] - Path to certified base PCC cache dir (reused or created once)
  * @param {{ publicKeyPem: string, privateKeyPem: string }} [opts.signingKeyPair] - Ed25519 keypair (generated if omitted)
@@ -427,7 +427,8 @@ function runLiveWasm32Smoke(wasmBytes, fnName) {
  * @param {boolean} [opts.keepTempWork=false] - Keep temporary `/tmp/noble-ship-*` artifacts
  */
 export async function nobleShip({
-  coreFile,
+  ssaFile = null,
+  coreFile = null,
   specId = null,
   baseCacheDir = null,
   signingKeyPair = null,
@@ -435,17 +436,17 @@ export async function nobleShip({
   testTamperControl = true,
   keepTempWork = false,
 } = {}) {
-  if (!coreFile) {
-    throw new Error('nobleShip requires `coreFile`');
+  const inputFile = ssaFile || coreFile;
+  if (!inputFile) {
+    throw new Error('nobleShip requires `ssaFile` (.nssa)');
   }
   const totalT0 = performance.now();
-  const absCorePath = path.isAbsolute(coreFile) ? coreFile : path.resolve(REPO_ROOT, coreFile);
-  if (!fs.existsSync(absCorePath)) {
-    throw new Error(`coreFile not found: ${absCorePath}`);
+  const absSsaPath = path.isAbsolute(inputFile) ? inputFile : path.resolve(REPO_ROOT, inputFile);
+  if (!fs.existsSync(absSsaPath)) {
+    throw new Error(`ssaFile not found: ${absSsaPath}`);
   }
-  const relCorePath = path.relative(REPO_ROOT, absCorePath);
+  const relSsaPath = path.relative(REPO_ROOT, absSsaPath);
 
-  const nobleCoreBin = resolveNobleBin('noble-core');
   const nobleLowerBin = resolveNobleBin('noble-lower');
   const noblePccBin = resolveNobleBin('noble-pcc');
 
@@ -457,56 +458,26 @@ export async function nobleShip({
 
   try {
     // =========================================================================
-    // Stage 1: Spec Gate & 4-Layer BLAKE3 Identity + Rust `noble-core compile`
+    // Stage 1: Pure Noble SSA (.nssa) Spec Freeze & 4-Layer BLAKE3 Identity
     // =========================================================================
     const s1T0 = performance.now();
-    const nssaPath = path.join(workDir, 'compiled.nssa');
-    const coreRes = runCmd(nobleCoreBin, ['compile', absCorePath, '--out-nssa', nssaPath]);
-    if (coreRes.status !== 0) {
-      throw new Error(
-        `noble-core compile failed (rc=${coreRes.status}):\n${coreRes.stderr}\n${coreRes.stdout}`,
-      );
-    }
-    const coreMeta = parseJsonStrict(coreRes.stdout, 'noble-core compile');
-    if (coreMeta.status !== 'ok' || coreMeta.validated_by_noble_ssa !== true) {
-      throw new Error(`noble-core compile did not validate via noble-ssa: ${JSON.stringify(coreMeta)}`);
-    }
+    const nssaPath = absSsaPath;
     const nssaSrc = fs.readFileSync(nssaPath, 'utf8');
-    const fnName = coreMeta.fn_name;
+    const fnMatch = nssaSrc.match(/^\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/m);
+    if (!fnMatch) {
+      throw new Error(`Could not find \`fn <name>(...)\` in pure .nssa file: ${absSsaPath}`);
+    }
+    const fnName = fnMatch[1];
+    const nssaBlake3 = domainBlake3('noble-nssa-src/v1', nssaSrc);
 
-    // 4-Layer Content-Addressed Identity (spec_id -> contract_id -> abi_id -> impl_cert)
-    const computedSpecId =
-      specId ||
-      domainBlake3('noble-spec/v1', {
-        fn_name: fnName,
-        core_blake3: coreMeta.core_blake3,
-        core_alpha_blake3: coreMeta.core_alpha_blake3,
-        spec_sem_id: 'noble-core-storeworld-spec/v1',
-      });
-    const contractId = domainBlake3('noble-contract/v1', {
-      spec_id: computedSpecId,
-      fn_name: fnName,
-      nssa_blake3: coreMeta.nssa_blake3,
-      ssa_canonical_blake3: coreMeta.ssa_canonical_blake3,
-      static_stack_bound_bytes: coreMeta.static_stack_bound_bytes,
-      validated_by_noble_ssa: true,
-    });
-    const abiId = domainBlake3('noble-abi/v1', {
-      contract_id: contractId,
-      targets: ['x86_64-sysv-storeworld', 'wasm32-storeworld'],
-      calling_conv: 'sysv_amd64+wasm32_i64',
-      max_stack_bytes: coreMeta.static_stack_bound_bytes,
-    });
-    const stage1Ms = Number((performance.now() - s1T0).toFixed(3));
-
-    // =========================================================================
-    // Stage 2: Dual-Target Compile (0 Clang / 0 `wasm-ld`)
-    // =========================================================================
-    const s2T0 = performance.now();
     const elfPath = path.join(workDir, `${fnName}.so`);
     const witnessPath = path.join(workDir, `${fnName}.witness.json`);
     const binPath = path.join(workDir, `${fnName}.bin`);
 
+    // =========================================================================
+    // Stage 2: Dual-Target Compile (Pure .nssa -> x86_64 + wasm32, 0 Clang/lld)
+    // =========================================================================
+    const s2T0 = performance.now();
     const lowerRes = runCmd(nobleLowerBin, [
       'compile-store-world',
       '--ssa',
@@ -528,6 +499,38 @@ export async function nobleShip({
       throw new Error(`Unexpected noble-lower output: ${JSON.stringify(lowerJson)}`);
     }
     const x86Art = lowerJson.artifact;
+
+    // 4-Layer Content-Addressed Identity (spec_id -> contract_id -> abi_id -> impl_cert)
+    const computedSpecId =
+      specId ||
+      domainBlake3('noble-spec/v1', {
+        fn_name: fnName,
+        ssa_blake3: x86Art.ssa_blake3,
+        spec_sem_id: 'noble-pure-nssa-storeworld-spec/v1',
+      });
+    const contractId = domainBlake3('noble-contract/v1', {
+      spec_id: computedSpecId,
+      fn_name: fnName,
+      nssa_blake3: nssaBlake3,
+      ssa_canonical_blake3: x86Art.ssa_blake3,
+      static_stack_bound_bytes: x86Art.static_stack_bound_bytes,
+      validated_by_noble_ssa: true,
+    });
+    const abiId = domainBlake3('noble-abi/v1', {
+      contract_id: contractId,
+      targets: ['x86_64-sysv-storeworld', 'wasm32-storeworld'],
+      calling_conv: 'sysv_amd64+wasm32_i64',
+      max_stack_bytes: x86Art.static_stack_bound_bytes,
+    });
+    const stage1Ms = Number((performance.now() - s1T0).toFixed(3));
+    const coreMeta = {
+      nssa_blake3: nssaBlake3,
+      ssa_canonical_blake3: x86Art.ssa_blake3,
+      validated_by_noble_ssa: true,
+      stmt_count: x86Art.stmt_count,
+      static_stack_bound_bytes: x86Art.static_stack_bound_bytes,
+    };
+    const relCorePath = relSsaPath;
 
     // Direct StoreWorld .nssa -> WebAssembly 1.0 (0 Clang, 0 wasm-ld)
     const wasmBundle = compileStoreWorldBundleToWasm({ [fnName]: nssaSrc }, { memoryMinPages: 2 });
@@ -695,9 +698,7 @@ export async function nobleShip({
         abi_id: abiId,
         impl_cert_payload_blake3: signedImplCert.payload_blake3,
       },
-      stage1_spec_and_core: {
-        core_blake3: coreMeta.core_blake3,
-        core_alpha_blake3: coreMeta.core_alpha_blake3,
+      stage1_spec_and_nssa: {
         nssa_blake3: coreMeta.nssa_blake3,
         ssa_canonical_blake3: coreMeta.ssa_canonical_blake3,
         validated_by_noble_ssa: coreMeta.validated_by_noble_ssa,

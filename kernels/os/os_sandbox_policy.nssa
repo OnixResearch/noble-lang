@@ -1,0 +1,182 @@
+// Pure Noble SSA AI Agent Sandbox Isolation & Quota Enforcer (`sandbox_policy_exec`)
+// Single canonical source language: Noble SSA (`.nssa`) — zero `.ncore` frontend!
+@pre writable_const 0 1024
+@pre writable_const 1 64
+fn sandbox_policy_exec(buf.u8 %table, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 1
+  %c1 = const 16
+  %c2 = const 24
+  %c3 = const 32
+  %c4 = const 31
+  %c5 = const 64
+  %c6 = const 0
+  %c7 = const 0xFFFFFFFF
+  %c8 = const 5
+  %c9 = const 480
+  %c10 = const 58
+  %c11 = const 40
+  %c12 = const 48
+  %c13 = const 52
+  %c14 = const 56
+  %c15 = const 0x53424F58
+  %c16 = const 62
+  %c17 = const 2
+  %c18 = const 8
+  %c19 = const 3
+  %p0 = i64.add %table, %c10
+  %p1 = i64.add %table, %c3
+  %p2 = i64.add %table, %c11
+  %p3 = i64.add %table, %c12
+  %p4 = i64.add %table, %c13
+  %p5 = i64.add %table, %c14
+  let mut %__ret_val = 0
+  %t0 = i64.eq %op, %c0
+  if %t0 {
+    %t1 = buf.load.u64 %io, %c1
+    %t2 = buf.load.u64 %io, %c2
+    %t3 = buf.load.u64 %io, %c3
+    %t4 = i64.ule %t1, %c4
+    %t5 = i64.ule %t2, %c5
+    %t6 = i64.and %t4, %t5
+    %t7 = i64.ne %t3, %c6
+    %t8 = i64.and %t6, %t7
+    %t9 = i64.ule %t3, %c7
+    %t10 = i64.and %t8, %t9
+    if %t10 {
+      let mut %v_found_0 = 0
+      let mut %v_alloc_slot_1 = 0
+      for %v_i_2 in 0..%c1 {
+        %t11 = i64.eq %v_found_0, %c6
+        if %t11 {
+          %t12 = i64.shl %v_i_2, %c8
+          %t13 = i64.and %t12, %c9
+          %t14 = buf.load.u8 %p0, %t13
+          %t15 = i64.eq %t14, %c6
+          if %t15 {
+            %v_found_0 = const 1
+            %v_alloc_slot_1 = copy %v_i_2
+          } else {
+          }
+        } else {
+        }
+      }
+      %t16 = i64.eq %v_found_0, %c0
+      if %t16 {
+        %t17 = i64.shl %v_alloc_slot_1, %c8
+        %t18 = i64.and %t17, %c9
+        %t19 = buf.load.u64 %p1, %t18
+        %t20 = i64.add %t19, %c0
+        buf.store.u64 %p1, %t18, %t20
+        buf.store.u64 %p2, %t18, %t1
+        buf.store.u32 %p3, %t18, %t3
+        buf.store.u32 %p4, %t18, %c6
+        buf.store.u16 %p5, %t18, %t2
+        buf.store.u8 %p0, %t18, %c0
+        %t21 = buf.load.u64 %table, %c6
+        %t22 = i64.add %t21, %c0
+        buf.store.u64 %table, %c6, %t22
+        buf.store.u64 %io, %c11, %t20
+        buf.store.u64 %io, %c12, %t3
+        buf.store_be.u32 %io, %c14, %c15
+        buf.store_be.u16 %io, %c16, %c17
+        %__ret_val = copy %v_alloc_slot_1
+      } else {
+        %__ret_val = const -1
+      }
+    } else {
+      %__ret_val = const -1
+    }
+  } else {
+    %t23 = i64.eq %op, %c17
+    if %t23 {
+      %t24 = buf.load.u64 %io, %c6
+      %t25 = buf.load.u64 %io, %c18
+      %t26 = buf.load.u64 %io, %c1
+      %t27 = buf.load.u64 %io, %c2
+      %t28 = i64.ult %t24, %c1
+      if %t28 {
+        %t29 = i64.shl %t24, %c8
+        %t30 = i64.and %t29, %c9
+        %t31 = buf.load.u8 %p0, %t30
+        %t32 = buf.load.u64 %p1, %t30
+        %t33 = buf.load.u64 %p2, %t30
+        %t34 = buf.load.u16 %p5, %t30
+        %t35 = i64.and %t26, %t33
+        %t36 = i64.eq %t35, %t26
+        %t37 = i64.eq %t31, %c0
+        %t38 = i64.eq %t32, %t25
+        %t39 = i64.and %t37, %t38
+        %t40 = i64.and %t39, %t36
+        %t41 = i64.ule %t27, %t34
+        %t42 = i64.and %t40, %t41
+        if %t42 {
+          %t43 = buf.load.u32 %p4, %t30
+          %t44 = buf.load.u32 %p3, %t30
+          %t45 = i64.ult %t43, %t44
+          if %t45 {
+            %t46 = i64.add %t43, %c0
+            %t47 = i64.sub %t44, %t46
+            buf.store.u32 %p4, %t30, %t46
+            %t48 = buf.load.u64 %table, %c18
+            %t49 = i64.add %t48, %c0
+            buf.store.u64 %table, %c18, %t49
+            buf.store.u64 %io, %c11, %t32
+            buf.store.u64 %io, %c12, %t47
+            buf.store_be.u32 %io, %c14, %c15
+            buf.store_be.u16 %io, %c16, %c0
+            %__ret_val = copy %t47
+          } else {
+            %t50 = buf.load.u64 %table, %c2
+            %t51 = i64.add %t50, %c0
+            buf.store.u64 %table, %c2, %t51
+            buf.store.u64 %io, %c11, %t32
+            buf.store.u64 %io, %c12, %c6
+            %__ret_val = const -36
+          }
+        } else {
+          %t52 = buf.load.u64 %table, %c1
+          %t53 = i64.add %t52, %c0
+          buf.store.u64 %table, %c1, %t53
+          %__ret_val = const -30
+        }
+      } else {
+        %t54 = buf.load.u64 %table, %c1
+        %t55 = i64.add %t54, %c0
+        buf.store.u64 %table, %c1, %t55
+        %__ret_val = const -30
+      }
+    } else {
+      %t56 = i64.eq %op, %c19
+      if %t56 {
+        %t57 = buf.load.u64 %io, %c6
+        %t58 = i64.ult %t57, %c1
+        if %t58 {
+          %t59 = i64.shl %t57, %c8
+          %t60 = i64.and %t59, %c9
+          %t61 = buf.load.u8 %p0, %t60
+          %t62 = buf.load.u64 %p1, %t60
+          %t63 = i64.add %t62, %c0
+          buf.store.u64 %p1, %t60, %t63
+          buf.store.u8 %p0, %t60, %c6
+          %t64 = i64.eq %t61, %c0
+          if %t64 {
+            %t65 = buf.load.u64 %table, %c6
+            %t66 = i64.sub %t65, %c0
+            buf.store.u64 %table, %c6, %t66
+          } else {
+          }
+          buf.store.u64 %io, %c11, %t63
+          buf.store.u64 %io, %c12, %c6
+          buf.store_be.u32 %io, %c14, %c15
+          buf.store_be.u16 %io, %c16, %c19
+          %__ret_val = const 0
+        } else {
+          %__ret_val = const -30
+        }
+      } else {
+        %__ret_val = const -30
+      }
+    }
+  }
+  ret %__ret_val
+}

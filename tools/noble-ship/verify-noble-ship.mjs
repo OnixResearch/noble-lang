@@ -41,7 +41,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const CORE_FILE = 'crates/noble-core/examples/sandbox_policy.ncore';
+const SSA_FILE = 'kernels/os/os_sandbox_policy.nssa';
 const RECEIPT_PATH = path.join(__dirname, 'receipts', 'goat-noble-ship-receipt.json');
 const MAX_PCC_WALL_MS = 25_000;
 const PERMITTED_AXIOM_SET = new Set(PERMITTED_AXIOMS);
@@ -86,10 +86,10 @@ async function main() {
       `  PASS certify-sw-base: wall=${baseInfo.wall_ms} ms, paranoid=${baseInfo.cert.paranoid_elapsed_ms} ms, nanoda=${baseInfo.cert.nanoda_elapsed_ms} ms (${baseInfo.cert.nanoda_decl_count} decls), cert_blake3=${baseInfo.cert.cert_blake3.slice(0, 16)}...`,
     );
 
-    console.log(`\n=== [Pipeline] Running full 5-stage \`nobleShip\` on ${CORE_FILE} ===`);
+    console.log(`\n=== [Pipeline] Running full 5-stage \`nobleShip\` on ${SSA_FILE} ===`);
     const signingKeyPair = generateSigningKeyPair();
     const shipRes = await nobleShip({
-      coreFile: CORE_FILE,
+      ssaFile: SSA_FILE,
       baseCacheDir,
       signingKeyPair,
       clusterTarget: 'nos7-cluster',
@@ -99,12 +99,12 @@ async function main() {
     // Stage 1 assertions
     assert.equal(shipRes.ok, true);
     assert.equal(shipRes.fn_name, 'sandbox_policy_exec');
-    assert.equal(shipRes.stage1_spec_and_core.validated_by_noble_ssa, true);
+    assert.equal(shipRes.stage1_spec_and_nssa.validated_by_noble_ssa, true);
     assert.match(shipRes.identity.spec_id, /^[0-9a-f]{64}$/);
     assert.match(shipRes.identity.contract_id, /^[0-9a-f]{64}$/);
     assert.match(shipRes.identity.abi_id, /^[0-9a-f]{64}$/);
     console.log(
-      `  [Stage 1] PASS spec_id=${shipRes.identity.spec_id.slice(0, 16)}... contract_id=${shipRes.identity.contract_id.slice(0, 16)}... abi_id=${shipRes.identity.abi_id.slice(0, 16)}... (${shipRes.stage1_spec_and_core.wall_ms} ms)`,
+      `  [Stage 1] PASS spec_id=${shipRes.identity.spec_id.slice(0, 16)}... contract_id=${shipRes.identity.contract_id.slice(0, 16)}... abi_id=${shipRes.identity.abi_id.slice(0, 16)}... (${shipRes.stage1_spec_and_nssa.wall_ms} ms)`,
     );
 
     // Stage 2 assertions
@@ -209,7 +209,7 @@ async function main() {
       timestamp_utc: new Date().toISOString(),
       git_commit: getGitCommit(),
       cpu_model: getCpuModel(),
-      core_file: CORE_FILE,
+      ssa_file: SSA_FILE,
       fn_name: shipRes.fn_name,
       total_verification_wall_ms: totalWallMs,
       pipeline_wall_ms: shipRes.total_wall_ms,
@@ -225,7 +225,7 @@ async function main() {
         total_certify_wall_ms: baseInfo.wall_ms,
       },
       identity: shipRes.identity,
-      stage1_spec_and_core: shipRes.stage1_spec_and_core,
+      stage1_spec_and_nssa: shipRes.stage1_spec_and_nssa,
       stage2_dual_target: shipRes.stage2_dual_target,
       stage3_fast_pcc: shipRes.stage3_fast_pcc,
       stage4_ed25519_impl_cert: {
