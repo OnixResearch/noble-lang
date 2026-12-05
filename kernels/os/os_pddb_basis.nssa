@@ -1,0 +1,263 @@
+// Round 5 Track 2, Kernel 1: Lean-Proved Plausibly Deniable Multi-Basis Encrypted Dict-KV Store (PDDB).
+//
+// Compiles directly to a single 4 KiB W^X RX x86-64 page via `noble-lower compile-store-world`
+// (0 Clang/LLVM, 0 C11, 0 .ncore) and independently proved down to exact loader-view machine bytes
+// via `noble-pcc verify-store-world-pcc --independent-kernel` (Lean 4.35 `0 sorryAx` + `nanoda_bin`
+// 8 MiB stack + `leanchecker-paranoid --fresh`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %disk : u8* (4096 B, writable)   rsi = %io : u8* (64 B, writable)
+//   rdx = %op   : i64                      rcx = %arg : i64 (basis_id 0..3 for ops 2,3,4)
+//   rax = result : i64 (0 = OK, negative = error)
+//
+// `%disk` layout (4096 B, all words u64 LE):
+//   [0..512)      Volatile RAM (100% zero-wiped in 64 constant steps on PDDB_LOCK_WIPE):
+//     [0..128)    4 Unlocked Basis RAM Descriptors (32 B each, b in 0..3 at b*32):
+//                   +0  unlock_prio  (0 = locked, >= 1 = unlocked; higher wins overlay resolution)
+//                   +8  basis_key    (key ^ nonce mixed basis key)
+//                   +16 commit_gen   (monotonic generation >= 1; active_bank = (commit_gen ^ 1) & 1)
+//     [128..136)  prio_ctr       monotonic overlay priority counter
+//     [256..512)  Volatile Plaintext Scratch Bank (32 x u64: words 0..15 = 8 (key,val) slots, word 16 [384] = gen)
+//
+//   [512..2560)   On-Disk Plausibly Deniable Ciphertext Region (2048 B = 4 bases x 2 banks x 256 B):
+//                 ZERO plaintext headers, ZERO cleartext basis count, ZERO magic bytes!
+//                 Basis b (0..3), Bank bk (0..1) at 512 + (b << 9) + (bk << 8):
+//                   words 0..30  Duplex ARX-Sponge AEAD ciphertext (8 O(1) (key,val) slots indexed by key&7, word 16 = gen)
+//                   word 31      64-bit keyed Duplex ARX-Sponge MAC tag (written LAST for atomic commit)
+//                 Dual-superblock invariant: odd gen commits to Bank 0, even gen commits to Bank 1.
+//                 Writes ONLY touch the inactive shadow bank; crash mid-write always recovers intact prior bank.
+//
+// Operations (`%op`):
+//   0 PDDB_LOCK_WIPE     Constant-step zero-wipe of all 512 B volatile RAM (keys + decrypted scratch).
+//   1 PDDB_FORMAT_NOISE  a0 = seed0, a1 = seed1. Wipes RAM [0..512) & fills disk [512..2560) with CSPRNG noise.
+//   2 PDDB_CREATE_BASIS  %arg = basis_id (0..3), a0 = key, a1 = nonce. Commits Bank 0 (gen=1, empty) & unlocks.
+//   3 PDDB_UNLOCK        %arg = basis_id (0..3), a0 = key, a1 = nonce. Verifies Bank 0 & 1 MACs, selects highest valid gen.
+//   4 PDDB_PUT           %arg = basis_id (0..3), a0 = key (nonzero), a1 = val. Writes shadow bank + MAC, atomically commits.
+//   5 PDDB_GET           a0 = key (nonzero). Overlay resolution across unlocked bases (highest unlock_prio wins). Locked invisible.
+//
+// `%io` outputs: r0 [16] = val (GET) or commit_gen (CREATE/UNLOCK/PUT); r1 [8] = winning_basis (GET).
+// Error codes: 0 OK, -2 ERR_INVALID_OP, -4 ERR_NOT_FOUND, -30 ERR_BASIS_LOCKED, -38 ERR_AUTH_FAILED, -90 ERR_BAD_BASIS.
+@pre writable_const 0 4096
+@pre writable_const 1 64
+fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c16 = const 16
+  %c128 = const 128
+  %m96 = const 96
+  %m248 = const 248
+  %m2040 = const 2040
+  %sip0 = const 0x736F6D6570736575
+
+  %p_key = i64.add %disk, %c8
+  %p_gen = i64.add %disk, %c16
+  %p_scr = i64.add %disk, 256
+  %p_sv = i64.add %disk, 264
+  %p_sto = i64.add %disk, 512
+
+  %a0 = buf.load.u64 %io, %c0
+  %a1 = buf.load.u64 %io, %c8
+
+  %is_fmt = i64.eq %op, %c1
+  %is_c = i64.eq %op, %c2
+  %is_u = i64.eq %op, %c3
+  %is_put = i64.eq %op, %c4
+  %is_get = i64.eq %op, %c5
+  %do_wipe = i64.ule %op, %c1
+
+  let mut %rc = -2
+  let mut %n_passes = copy %c0
+  let mut %sp_b = i64.and %arg, %c3
+  let mut %sp_k = i64.xor %a0, %a1
+  let mut %sp_gen = copy %c1
+  let mut %best_gen = copy %c0
+  %boff_s = i64.shl %sp_b, %c5
+  %boff = i64.and %boff_s, %m96
+  %b_ok = i64.ult %arg, %c4
+
+  if %do_wipe {
+    for %i in 0..64 {
+      %wo0 = i64.shl %i, %c3
+      %wom0 = i64.and %wo0, 504
+      buf.store.u64 %disk, %wom0, %c0
+    }
+    %rc = copy %c0
+    %sp_b = copy %c0
+    if %is_fmt {
+      %n_passes = copy %c8
+    } else {
+    }
+  } else {
+    if %is_get {
+      %n_passes = copy %c4
+      %rc = const -4
+    } else {
+      %op234 = i64.sub %op, %c2
+      %is_234 = i64.ult %op234, %c3
+      if %is_234 {
+        %rc = const -90
+        if %b_ok {
+          %rc = const -38
+          if %is_c {
+            %n_passes = copy %c1
+            %best_gen = copy %c1
+          } else {
+            if %is_u {
+              %n_passes = copy %c2
+            } else {
+              %pr = buf.load.u64 %disk, %boff
+              if %pr {
+                %sp_k = buf.load.u64 %p_key, %boff
+                %sp_gen = buf.load.u64 %p_gen, %boff
+                %n_passes = copy %c2
+              } else {
+                %rc = const -30
+              }
+            }
+          }
+        } else {
+        }
+      } else {
+      }
+    }
+  }
+
+  let mut %best_prio = copy %c0
+
+  for %p in 0..%n_passes {
+    let mut %run = copy %c1
+    %put_p1 = i64.and %is_put, %p
+    %is_enc = i64.or %put_p1, %is_fmt
+    %is_enc = i64.or %is_enc, %is_c
+    let mut %cur_bk = copy %p
+    let mut %cur_prio = copy %c0
+
+    if %is_get {
+      %sp_b = copy %p
+      %gbo_s = i64.shl %p, %c5
+      %gbo = i64.and %gbo_s, %m96
+      %cur_prio = buf.load.u64 %disk, %gbo
+      %run = i64.ult %best_prio, %cur_prio
+      %sp_k = buf.load.u64 %p_key, %gbo
+      %sp_gen = buf.load.u64 %p_gen, %gbo
+    } else {
+      if %put_p1 {
+        %run = i64.eq %rc, %c0
+      } else {
+      }
+    }
+
+    %use_gen_bk = i64.or %is_put, %is_get
+    if %use_gen_bk {
+      %cur_bk = i64.xor %sp_gen, %c1
+      %cur_bk = i64.and %cur_bk, %c1
+    } else {
+    }
+
+    if %run {
+      %base = i64.shl %sp_b, %c1
+      %base = i64.or %base, %cur_bk
+      %base = i64.shl %base, %c8
+
+      let mut %s0 = i64.xor %sp_k, %base
+      let mut %s1 = i64.xor %sp_k, %sip0
+
+      for %w in 0..31 {
+        %s0 = i64.add %s0, %s1
+        %s0 = i64.mul %s0, %sip0
+        %ra = i64.shr %s0, %c16
+        %s1 = i64.xor %s1, %ra
+        %s0 = i64.xor %s0, %w
+
+        %wo_s = i64.shl %w, %c3
+        %wom = i64.and %wo_s, %m248
+        %da_s = i64.add %base, %wom
+        %dam = i64.and %da_s, %m2040
+        if %is_enc {
+          let mut %pt = i64.eq %w, %c16
+          %pt = i64.and %pt, %is_c
+          if %is_put {
+            %pt = buf.load.u64 %p_scr, %wom
+          } else {
+          }
+          %ct = i64.xor %pt, %s0
+          buf.store.u64 %p_sto, %dam, %ct
+          %s1 = i64.xor %s1, %ct
+        } else {
+          %ct = buf.load.u64 %p_sto, %dam
+          %pt = i64.xor %ct, %s0
+          buf.store.u64 %p_scr, %wom, %pt
+          %s1 = i64.xor %s1, %ct
+        }
+      }
+
+      %mac = i64.xor %s0, %s1
+      %ma_s = i64.add %base, %m248
+      %mam = i64.and %ma_s, %m2040
+
+      if %is_enc {
+        buf.store.u64 %p_sto, %mam, %mac
+        if %is_put {
+          buf.store.u64 %p_gen, %boff, %sp_gen
+          buf.store.u64 %io, %c16, %sp_gen
+        } else {
+        }
+      } else {
+        %st_mac = buf.load.u64 %p_sto, %mam
+        %mac_eq = i64.eq %mac, %st_mac
+        if %mac_eq {
+          if %is_u {
+            %dg = buf.load.u64 %p_scr, %c128
+            %gbet = i64.ult %best_gen, %dg
+            if %gbet {
+              %best_gen = copy %dg
+            } else {
+            }
+          } else {
+            %eo_s = i64.shl %a0, %c4
+            %eom = i64.and %eo_s, 112
+            if %is_put {
+              buf.store.u64 %p_scr, %eom, %a0
+              buf.store.u64 %p_sv, %eom, %a1
+              %sp_gen = i64.add %sp_gen, %c1
+              buf.store.u64 %p_scr, %c128, %sp_gen
+              %rc = copy %c0
+            } else {
+              %ek = buf.load.u64 %p_scr, %eom
+              %eqk = i64.eq %ek, %a0
+              if %eqk {
+                %val = buf.load.u64 %p_sv, %eom
+                buf.store.u64 %io, %c16, %val
+                buf.store.u64 %io, %c8, %sp_b
+                %best_prio = copy %cur_prio
+                %rc = copy %c0
+              } else {
+              }
+            }
+          }
+        } else {
+        }
+      }
+    } else {
+    }
+  }
+
+  if %best_gen {
+    %pc = buf.load.u64 %disk, %c128
+    %pc = i64.add %pc, %c1
+    buf.store.u64 %disk, %c128, %pc
+    buf.store.u64 %disk, %boff, %pc
+    buf.store.u64 %p_key, %boff, %sp_k
+    buf.store.u64 %p_gen, %boff, %best_gen
+    buf.store.u64 %io, %c16, %best_gen
+    %rc = copy %c0
+  } else {
+  }
+
+  ret %rc
+}
