@@ -1,0 +1,247 @@
+// GOAT Track 5: Lean-Proved Pure Noble HTTP/1.1 Request-Line Router & Wire Formatter
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (zero Clang/LLVM,
+// <= 4,096 B `.text` — single 4 KiB W^X RX page) and independently verified down to exact
+// loader-view machine bytes by `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid --fresh`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %req     : u8* (1024 B, writable) — raw HTTP/1.1 ASCII request bytes [0..req_len)
+//   rsi = %resp    : u8* (256 B, writable)  — structured route metadata + formatted HTTP/1.1 wire header
+//   rdx = %req_len : i64                    — request length in bytes
+//   rcx = %unused  : i64                    — reserved (0)
+//   rax = result   : i64                    — (route_id << 16) | status_code
+//
+// Output layout in `%resp` (256 B):
+//   [0..8)   status_code   : u64 (200 | 400 | 404 | 405 | 413)
+//   [8..16)  route_id      : u64 (0=NONE, 1=HEALTH, 2=KV_GET, 3=KV_PUT, 4=EXEC_POST)
+//   [16..24) key_off       : u64 (byte offset of `<key>` in `%req` for KV_GET/KV_PUT, else 0)
+//   [24..32) key_len       : u64 (byte length of `<key>` in `%req` for KV_GET/KV_PUT, else 0)
+//   [32..40) resp_wire_len : u64 (byte length of formatted HTTP/1.1 status line + headers at resp[40..])
+//   [40..200)              : formatted ASCII `HTTP/1.1 <code> <reason>\r\n\r\n`
+@pre writable_const 0 1024
+@pre writable_const 1 256
+fn os_http1_router_exec(buf.u8 %req, buf.u8 %resp, %req_len: i64, %unused: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c16 = const 16
+  %c32 = const 32
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c200 = const 200
+  %c405 = const 405
+  %http_le = const 0x312E312F50545448
+
+  let mut %status = const 400
+  let mut %route_id = copy %c0
+  let mut %key_off = copy %c0
+  let mut %key_len = copy %c0
+
+  %len_ok = i64.ule %req_len, 1024
+  if %len_ok {
+    // Single-pass scan for first two ASCII spaces before any control char (< 0x20):
+    //   st: 0 = before sp1, 1 = between sp1 and sp2, 2 = found both, 3 = bad control char
+    let mut %st = copy %c0
+    let mut %sp1 = copy %c0
+    let mut %sp2 = copy %c0
+
+    for %i in 0..%req_len {
+      %active = i64.ult %st, %c2
+      if %active {
+        %ch = buf.load.u8 %req, %i
+        %is_sp = i64.eq %ch, %c32
+        if %is_sp {
+          if %st {
+            %sp2 = copy %i
+            %st = copy %c2
+          } else {
+            %sp1 = copy %i
+            %st = copy %c1
+          }
+        } else {
+          %is_ctl = i64.ult %ch, %c32
+          if %is_ctl {
+            %st = copy %c3
+          } else {
+          }
+        }
+      } else {
+      }
+    }
+
+    %len_ge16 = i64.ule %c16, %req_len
+    if %len_ge16 {
+      %saw_both = i64.eq %st, %c2
+      if %saw_both {
+        if %sp1 {
+          %path_start = i64.add %sp1, %c1
+          %path_len = i64.sub %sp2, %path_start
+          %ver_off = i64.add %sp2, %c1
+          %ver_end = i64.add %ver_off, 10
+          %off_tail = i64.add %ver_off, 6
+
+          %ver_fits = i64.ule %ver_end, %req_len
+          if %ver_fits {
+            %v_in = i64.ule %ver_off, 1014
+            if %v_in {
+              %t_in = i64.ule %off_tail, 1020
+              if %t_in {
+                %p_in = i64.ule %path_start, 1016
+                if %p_in {
+                  %v8 = buf.load.u64 %req, %ver_off
+                  %ok_v = i64.eq %v8, %http_le
+                  if %ok_v {
+                    %v_tail = buf.load.u32 %req, %off_tail
+                    %ok_t = i64.eq %v_tail, 0x0A0D312E
+                    if %ok_t {
+                      %p8 = buf.load.u64 %req, %path_start
+                      %b_p0 = i64.and %p8, 255
+                      %ok_sl = i64.eq %b_p0, 47
+                      if %ok_sl {
+                        %status = copy %c405
+                        %m4 = buf.load.u32 %req, %c0
+                        let mut %m_id = copy %c0
+                        %is_get = i64.eq %m4, 0x20544547
+                        if %is_get {
+                          %m_id = copy %c1
+                        } else {
+                          %is_put = i64.eq %m4, 0x20545550
+                          if %is_put {
+                            %m_id = copy %c2
+                          } else {
+                            %m_post = i64.eq %m4, 0x54534F50
+                            if %m_post {
+                              %sp1_4 = i64.eq %sp1, %c4
+                              if %sp1_4 {
+                                %m_id = copy %c3
+                              } else {
+                              }
+                            } else {
+                            }
+                          }
+                        }
+
+                        if %m_id {
+                          %is_h = i64.eq %p8, 0x2068746C6165682F
+                          if %is_h {
+                            %m1 = i64.eq %m_id, %c1
+                            if %m1 {
+                              %status = copy %c200
+                              %route_id = copy %c1
+                            } else {
+                            }
+                          } else {
+                            %p6 = i64.and %p8, 0xFFFFFFFFFFFF
+                            %is_e = i64.eq %p6, 0x20636578652F
+                            if %is_e {
+                              %m3 = i64.eq %m_id, %c3
+                              if %m3 {
+                                %status = copy %c200
+                                %route_id = copy %c4
+                              } else {
+                              }
+                            } else {
+                              %p4 = i64.and %p8, 0xFFFFFFFF
+                              %p4_kv = i64.eq %p4, 0x2F766B2F
+                              %pl_gt4 = i64.ult %c4, %path_len
+                              %is_kv = i64.and %p4_kv, %pl_gt4
+                              if %is_kv {
+                                %m_gp = i64.ule %m_id, %c2
+                                if %m_gp {
+                                  %status = copy %c200
+                                  %route_id = i64.add %m_id, %c1
+                                  %key_off = i64.add %path_start, %c4
+                                  %key_len = i64.sub %path_len, %c4
+                                } else {
+                                }
+                              } else {
+                                %status = const 404
+                              }
+                            }
+                          }
+                        } else {
+                        }
+                      } else {
+                      }
+                    } else {
+                    }
+                  } else {
+                  }
+                } else {
+                }
+              } else {
+              }
+            } else {
+            }
+          } else {
+          }
+        } else {
+        }
+      } else {
+      }
+    } else {
+    }
+  } else {
+    %status = const 413
+  }
+
+  // Write formatted HTTP/1.1 status line + `\r\n\r\n` into resp[40..]
+  buf.store.u64 %resp, 40, %http_le
+  let mut %end_off = copy %c64
+
+  %s200 = i64.eq %status, %c200
+  if %s200 {
+    // "HTTP/1.1 200 OK\r\n\r\n" (19 B)
+    buf.store.u64 %resp, %c48, 0x0D4B4F2030303220
+    %end_off = const 55
+  } else {
+    %s404 = i64.eq %status, 404
+    if %s404 {
+      // "HTTP/1.1 404 Not Found\r\n\r\n" (26 B)
+      buf.store.u64 %resp, %c48, 0x746F4E2034303420
+      buf.store.u64 %resp, %c56, 0x0A0D646E756F4620
+      %end_off = const 62
+    } else {
+      %s405 = i64.eq %status, %c405
+      if %s405 {
+        // "HTTP/1.1 405 Not Allowed\r\n\r\n" (28 B, end_off=64)
+        buf.store.u64 %resp, %c48, 0x746F4E2035303420
+        buf.store.u64 %resp, %c56, 0x6465776F6C6C4120
+      } else {
+        %s413 = i64.eq %status, 413
+        if %s413 {
+          // "HTTP/1.1 413 Too Large\r\n\r\n" (26 B)
+          buf.store.u64 %resp, %c48, 0x6F6F542033313420
+          buf.store.u64 %resp, %c56, 0x0A0D656772614C20
+          %end_off = const 62
+        } else {
+          // "HTTP/1.1 400 Bad Request\r\n\r\n" (28 B)
+          buf.store.u64 %resp, %c48, 0x6461422030303420
+          buf.store.u64 %resp, %c56, 0x7473657571655220
+        }
+      }
+    }
+  }
+
+  // Append `\r\n\r\n` at %end_off (55..=71) -> resp_wire_len = (end_off + 4) - 40 = end_off - 36
+  %e_in = i64.ule %end_off, 252
+  if %e_in {
+    buf.store.u32 %resp, %end_off, 0x0A0D0A0D
+  } else {
+  }
+  %wire_len = i64.sub %end_off, 36
+
+  buf.store.u64 %resp, %c0, %status
+  buf.store.u64 %resp, 8, %route_id
+  buf.store.u64 %resp, %c16, %key_off
+  buf.store.u64 %resp, 24, %key_len
+  buf.store.u64 %resp, %c32, %wire_len
+
+  %route_hi = i64.shl %route_id, %c16
+  %ret_val = i64.or %route_hi, %status
+  ret %ret_val
+}

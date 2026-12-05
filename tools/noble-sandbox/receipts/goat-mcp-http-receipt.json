@@ -1,0 +1,141 @@
+{
+  "schema": "noble-goat-mcp-http-receipt/v1",
+  "milestone": "GOAT-Track-5-MCP-Sandbox-HTTP-Router",
+  "status": "passed",
+  "timestamp_utc": "2026-12-05T19:11:17.745Z",
+  "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "vmm_version": "cloud-hypervisor v54.0.0",
+  "stage1_http1_router_pcc": {
+    "source": "kernels/os/os_http1_router.nssa",
+    "fn_name": "os_http1_router_exec",
+    "c_lines": 0,
+    "clang_invocations": 0,
+    "linked_text_len_bytes": 4081,
+    "fits_single_4kib_wx_page": true,
+    "stmt_count": 172,
+    "frame_bytes": 864,
+    "static_stack_bound_bytes": 872,
+    "ssa_blake3": "ab3fbbd135a00d91ac1740e0390d1ae8ed5c56b470b9f44a38a9c6f0c0bba3cb",
+    "raw_linked_text_blake3": "8e2def25694db23f90fcda1d2e33cd47388476f76f980710f662147d8641814c",
+    "linked_text_blake3": "0b38b053661965b3b8285c7835f8cac28b19ac61308f57f053803e5e12c96e38",
+    "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "entry_pre_nonvacuous_verified": true,
+    "inclusive_resource_verified": true,
+    "nanoda_passed": true,
+    "nanoda_stack_size_bytes": 8388608,
+    "leanchecker_paranoid_passed": true,
+    "compile_wall_ms": 1.405,
+    "lean_ms": 9457,
+    "nanoda_ms": 6834,
+    "leanchecker_paranoid_ms": 249758,
+    "pcc_wall_ms": 527397.129,
+    "tamper_negative_control": {
+      "bit_flip_offset_in_text": 2040,
+      "verified": false,
+      "error_code": "E_PCC_SW_BYTES_MISMATCH",
+      "wall_ms": 9339.942
+    }
+  },
+  "stage2_zen5_prot_none_fuzz": {
+    "total_calls": 5000,
+    "hi_guard_calls": 2500,
+    "lo_guard_calls": 2500,
+    "mismatches": 0,
+    "sigsegv_count": 0,
+    "wall_ms": 33.716,
+    "status_counts": {
+      "200": 1931,
+      "400": 546,
+      "404": 1040,
+      "405": 992,
+      "413": 491
+    },
+    "route_counts": {
+      "0": 3069,
+      "1": 509,
+      "2": 450,
+      "3": 492,
+      "4": 480
+    }
+  },
+  "stage3_mcp_http_sandbox": {
+    "server_name": "noble-sandbox-mcp",
+    "server_version": "1.0.0",
+    "tools_exposed": [
+      "noble_sandbox_run",
+      "noble_sandbox_bench",
+      "noble_os_verify_http"
+    ],
+    "rest_health": {
+      "status": "ok",
+      "c_lines": 0,
+      "clang_invocations": 0,
+      "verified_noble_os_bytes": 41219,
+      "http_router_text_bytes": 4081
+    },
+    "rest_run": {
+      "ok": true,
+      "exit_code": 0,
+      "boot_ms": 8.219,
+      "total_ms": 33.967,
+      "verified_kv_ok": true,
+      "verified_hotswap_escalation_blocked": true
+    },
+    "http_mcp_run": {
+      "ok": true,
+      "rc": 0,
+      "boot_ms": 6.887,
+      "total_ms": 30.649,
+      "verified_kv_ok": true,
+      "verified_hotswap_escalation_blocked": true
+    },
+    "http_mcp_bench_3x": {
+      "ok": true,
+      "iterations": 3,
+      "boot_ms": {
+        "min": 3.527,
+        "p50": 3.58,
+        "p95": 5.131,
+        "max": 5.131,
+        "mean": 4.079
+      },
+      "total_ms": {
+        "min": 29.034,
+        "p50": 30.183,
+        "p95": 36.885,
+        "max": 36.885,
+        "mean": 32.034
+      }
+    },
+    "http_mcp_router_calls": {
+      "put_kv_agent42": {
+        "status_code": 200,
+        "route_id": 3,
+        "key": "agent42"
+      },
+      "delete_kv_405": {
+        "status_code": 405,
+        "route_id": 0
+      }
+    },
+    "stdio_mcp_session": {
+      "initialize_ok": true,
+      "tools_list_count": 3,
+      "noble_sandbox_run_rc": 0,
+      "noble_sandbox_run_boot_ms": 6.898,
+      "noble_sandbox_run_total_ms": 35.258,
+      "noble_os_verify_http_health_status": 200
+    },
+    "stage3_wall_ms": 268.938
+  },
+  "hygiene": {
+    "oleans_in_proofs_dir": 0,
+    "host_local_paths_in_receipt": 0
+  },
+  "total_wall_ms": 537072.91
+}
