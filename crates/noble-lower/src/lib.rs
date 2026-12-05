@@ -13,6 +13,7 @@
 //! independently verified by trusted `noble-pcc` + pure Lean 4.35 + `nanoda_bin`.
 
 pub mod avx2_emit;
+pub mod bp_o1_dispatch;
 pub mod build_ffi;
 pub mod certify_pipeline;
 pub mod crossover_search;

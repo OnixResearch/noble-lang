@@ -1,0 +1,33 @@
+{
+  "milestone": "R6D",
+  "title": "Block-Parameter SSA x86-64 Lowering + Zero-Symbol O(1) BLAKE3 Contract-Slot Dispatch Table",
+  "status": "PASS",
+  "module_relpath": "crates/noble-lower/src/bp_o1_dispatch.rs",
+  "module_sha256": "cafc9e94698c7cf9cdabcc50b7a99df29f36502d12b0a66e636ad0517989d1c5",
+  "forbid_unsafe_code": true,
+  "allow_attributes_count": 0,
+  "cargo_test": {
+    "command": "cargo test --locked -p noble-lower bp_o1_dispatch",
+    "exit_status": 0,
+    "passed": 13,
+    "failed": 0,
+    "ignored": 0,
+    "wall_ms": 7841.697
+  },
+  "cargo_clippy": {
+    "command": "cargo clippy --locked --workspace --all-targets -- -D warnings",
+    "exit_status": 0,
+    "warnings": 0,
+    "wall_ms": 6212.93
+  },
+  "invariants": {
+    "block_param_x86_parity_verified": true,
+    "cyclic_swap_preservation_verified": true,
+    "o1_slot_resolution_verified": true,
+    "zero_indirect_call_gadgets_verified": true,
+    "directional_subsumption_hot_swap_verified": true,
+    "fail_closed_tamper_and_escalation_rejected": true,
+    "deterministic_table_blake3_verified": true
+  },
+  "total_wall_ms": 14056.035
+}
