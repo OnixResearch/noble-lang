@@ -1,0 +1,238 @@
+// NOS-2 Part A, kernel 1: Ethernet / ARP / IPv4 / ICMP / TCP / UDP frame classifier
+// and canonical UDP/IPv4/Ethernet TX header builder (Pure Noble OS network engine).
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (zero Clang/LLVM) and
+// formally verified down to exact loader-view bytes by `noble-pcc verify-store-world-pcc
+// --independent-kernel` (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %pkt : u8* (2048 B, writable)   rsi = %io : u8* (64 B, writable)
+//   rdx = %op  : i64                      rcx = %arg : i64 (frame_len for CLASSIFY_RX)
+//   rax = result : i64
+//
+// `%pkt` layout (packed big-endian network byte order, `[0..2048)`):
+//   Ethernet II header [0..14):
+//     [0..6)   dst_mac
+//     [6..12)  src_mac
+//     [12..14) ethertype (BE u16): 0x0806 = ARP, 0x0800 = IPv4
+//   ARP payload [14..42) when ethertype == 0x0806 (requires frame_len >= 42):
+//     [20..22) oper (BE u16: 1=request, 2=reply)
+//     [28..32) sender protocol address (src_ip, BE u32)
+//     [38..42) target protocol address (dst_ip, BE u32)
+//   IPv4 header [14..34) when ethertype == 0x0800 (ver==4, ihl==5 => byte[14]==0x45):
+//     [16..18) total_len (BE u16, >= 20, 14 + total_len <= frame_len)
+//     [23]     protocol (u8: 1=ICMP, 6=TCP, 17=UDP)
+//     [26..30) src_ip (BE u32)
+//     [30..34) dst_ip (BE u32)
+//   L4 headers starting at [34..):
+//     ICMP (proto=1, requires total_len >= 28): [34..36) type/code (BE u16), payload at 42
+//     TCP  (proto=6, requires total_len >= 40): [34..36) src_port, [36..38) dst_port,
+//          [46] data_off (hdr_len = (b >> 4) * 4, 20 <= hdr_len <= total_len - 20),
+//          [47] flags, payload at 34 + hdr_len
+//     UDP  (proto=17, requires total_len >= 28): [34..36) src_port, [36..38) dst_port,
+//          [38..40) udp_len (8 <= udp_len <= total_len - 20), payload at 42
+//
+// `%io` layout (little-endian u64[8]):
+//   op 1 (CLASSIFY_RX) output (written only on success):
+//     io[0]=tag (1=ARP, 2=ICMP, 3=TCP, 4=UDP), io[8]=src_ip, io[16]=dst_ip,
+//     io[24]=src_port, io[32]=dst_port, io[40]=l4_payload_off, io[48]=l4_payload_len,
+//     io[56]=flags_or_op (ARP oper / ICMP (type<<8)|code / TCP flags / UDP length)
+//   op 2 (BUILD_UDP_ETH_IP_HDR) input:
+//     io[0]=src_ip, io[8]=dst_ip, io[16]=src_port, io[24]=dst_port,
+//     io[32]=payload_len (<= 1472), io[40]=ipv4_hdr_cksum
+//     (dst_mac/src_mac already populated in pkt[0..12); writes canonical pkt[12..42))
+//
+// Return codes (fail-closed; `%pkt` and `%io` untouched on every negative return):
+//   op 1: 1..=4 (tag) on success, -1 ERR_NET_MALFORMED on any truncation/header error
+//   op 2: 42 on success, -1 ERR_NET_MALFORMED if payload_len > 1472
+//   other: -2 ERR_NET_INVALID_OP
+@pre writable_const 0 2048
+@pre writable_const 1 64
+fn os_net_frame_exec(buf.u8 %pkt, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c12 = const 12
+  %c14 = const 14
+  %c16 = const 16
+  %c17 = const 17
+  %c20 = const 20
+  %c23 = const 23
+  %c24 = const 24
+  %c26 = const 26
+  %c28 = const 28
+  %c30 = const 30
+  %c32 = const 32
+  %c34 = const 34
+  %c36 = const 36
+  %c38 = const 38
+  %c40 = const 40
+  %c42 = const 42
+  %et_ipv4 = const 0x0800
+  %ipv4_v4_ihl5 = const 0x45
+  %e_mal = const -1
+
+  let mut %rc = -2
+
+  // ---------------- 1 = CLASSIFY_RX ----------------
+  %is_rx = i64.eq %op, %c1
+  if %is_rx {
+    %rc = copy %e_mal
+    // 14 <= frame_len <= 1518  <=>  (frame_len - 14) <=u 1504
+    %len_sub = i64.sub %arg, %c14
+    %len_ok = i64.ule %len_sub, 1504
+    if %len_ok {
+      %et = buf.load_be.u16 %pkt, %c12
+      let mut %tag = 0
+      let mut %src_ip = 0
+      let mut %dst_ip = 0
+      let mut %src_port = 0
+      let mut %dst_port = 0
+      let mut %pay_off = 0
+      let mut %pay_len = 0
+      let mut %flags_op = 0
+
+      %is_arp = i64.eq %et, 0x0806
+      if %is_arp {
+        %arp_fit = i64.ule %c42, %arg
+        if %arp_fit {
+          %tag = copy %c1
+          %src_ip = buf.load_be.u32 %pkt, %c28
+          %dst_ip = buf.load_be.u32 %pkt, %c38
+          %pay_off = copy %c14
+          %pay_len = copy %c28
+          %flags_op = buf.load_be.u16 %pkt, %c20
+        } else {
+        }
+      } else {
+        %is_ip = i64.eq %et, %et_ipv4
+        if %is_ip {
+          %vi = buf.load.u8 %pkt, %c14
+          %tot = buf.load_be.u16 %pkt, %c16
+          %vi_ok = i64.eq %vi, %ipv4_v4_ihl5
+          %tot_ge = i64.ule %c20, %tot
+          %end_off = i64.add %tot, %c14
+          %tot_fit = i64.ule %end_off, %arg
+          %ip_t0 = i64.and %vi_ok, %tot_ge
+          %ip_ok = i64.and %ip_t0, %tot_fit
+          if %ip_ok {
+            %proto = buf.load.u8 %pkt, %c23
+            %src_ip = buf.load_be.u32 %pkt, %c26
+            %dst_ip = buf.load_be.u32 %pkt, %c30
+            %l4_avail = i64.sub %tot, %c20
+
+            %is_icmp = i64.eq %proto, %c1
+            if %is_icmp {
+              %icmp_ok = i64.ule %c8, %l4_avail
+              if %icmp_ok {
+                %tag = copy %c2
+                %pay_off = copy %c42
+                %pay_len = i64.sub %l4_avail, %c8
+                %flags_op = buf.load_be.u16 %pkt, %c34
+              } else {
+              }
+            } else {
+              %is_tcp = i64.eq %proto, %c6
+              if %is_tcp {
+                %doff_b = buf.load.u8 %pkt, 46
+                %doff_w = i64.shr %doff_b, %c4
+                %tcp_hl = i64.shl %doff_w, %c2
+                %hl_ge = i64.ule %c20, %tcp_hl
+                %hl_le = i64.ule %tcp_hl, %l4_avail
+                %tcp_ok = i64.and %hl_ge, %hl_le
+                if %tcp_ok {
+                  %tag = copy %c3
+                  %src_port = buf.load_be.u16 %pkt, %c34
+                  %dst_port = buf.load_be.u16 %pkt, %c36
+                  %pay_off = i64.add %c34, %tcp_hl
+                  %pay_len = i64.sub %l4_avail, %tcp_hl
+                  %flags_op = buf.load.u8 %pkt, 47
+                } else {
+                }
+              } else {
+                %is_udp = i64.eq %proto, %c17
+                if %is_udp {
+                  %ulen = buf.load_be.u16 %pkt, %c38
+                  %ul_ge = i64.ule %c8, %ulen
+                  %ul_le = i64.ule %ulen, %l4_avail
+                  %udp_ok = i64.and %ul_ge, %ul_le
+                  if %udp_ok {
+                    %tag = copy %c4
+                    %src_port = buf.load_be.u16 %pkt, %c34
+                    %dst_port = buf.load_be.u16 %pkt, %c36
+                    %pay_off = copy %c42
+                    %pay_len = i64.sub %ulen, %c8
+                    %flags_op = copy %ulen
+                  } else {
+                  }
+                } else {
+                }
+              }
+            }
+          } else {
+          }
+        } else {
+        }
+      }
+
+      if %tag {
+        buf.store.u64 %io, %c0, %tag
+        buf.store.u64 %io, %c8, %src_ip
+        buf.store.u64 %io, %c16, %dst_ip
+        buf.store.u64 %io, %c24, %src_port
+        buf.store.u64 %io, %c32, %dst_port
+        buf.store.u64 %io, %c40, %pay_off
+        buf.store.u64 %io, 48, %pay_len
+        buf.store.u64 %io, 56, %flags_op
+        %rc = copy %tag
+      } else {
+      }
+    } else {
+    }
+  } else {
+    // ---------------- 2 = BUILD_UDP_ETH_IP_HDR ----------------
+    %is_tx = i64.eq %op, %c2
+    if %is_tx {
+      %b_plen = buf.load.u64 %io, %c32
+      %b_ok = i64.ule %b_plen, 1472
+      if %b_ok {
+        %b_sip = buf.load.u64 %io, %c0
+        %b_dip = buf.load.u64 %io, %c8
+        %b_sp = buf.load.u64 %io, %c16
+        %b_dp = buf.load.u64 %io, %c24
+        %b_ck = buf.load.u64 %io, %c40
+        %b_iptot = i64.add %b_plen, %c28
+        %b_ulen = i64.add %b_plen, %c8
+
+        // Ethernet EtherType = 0x0800 (MACs already in pkt[0..12))
+        buf.store_be.u16 %pkt, %c12, %et_ipv4
+        // IPv4 header [14..34): ver=4/ihl=5, dscp=0, total_len, id=0, DF, ttl=64, proto=17, cksum, src, dst
+        buf.store.u8 %pkt, %c14, %ipv4_v4_ihl5
+        buf.store.u8 %pkt, 15, %c0
+        buf.store_be.u16 %pkt, %c16, %b_iptot
+        buf.store_be.u16 %pkt, 18, %c0
+        buf.store_be.u16 %pkt, %c20, 0x4000
+        buf.store.u8 %pkt, 22, 64
+        buf.store.u8 %pkt, %c23, %c17
+        buf.store_be.u16 %pkt, %c24, %b_ck
+        buf.store_be.u32 %pkt, %c26, %b_sip
+        buf.store_be.u32 %pkt, %c30, %b_dip
+        // UDP header [34..42): src_port, dst_port, udp_len, cksum=0
+        buf.store_be.u16 %pkt, %c34, %b_sp
+        buf.store_be.u16 %pkt, %c36, %b_dp
+        buf.store_be.u16 %pkt, %c38, %b_ulen
+        buf.store_be.u16 %pkt, %c40, %c0
+        %rc = copy %c42
+      } else {
+        %rc = copy %e_mal
+      }
+    } else {
+    }
+  }
+
+  ret %rc
+}

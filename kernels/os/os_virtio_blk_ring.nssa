@@ -1,0 +1,225 @@
+// NOS-2 Part A, kernel 3: VirtIO 1.0 split-ring block request descriptor chain builder
+// and used-ring completion validator (Pure Noble OS `blk:` scheme engine).
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (zero Clang/LLVM) and
+// formally verified down to exact loader-view bytes by `noble-pcc verify-store-world-pcc
+// --independent-kernel` (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %vq : u8* (4096 B, writable)    rsi = %io : u8* (64 B, writable)
+//   rdx = %op : i64                       rcx = %arg : i64 (reserved, ignored)
+//   rax = result : i64
+//
+// `%vq` layout (little-endian; 1792 B used of 4096 B):
+//   Header [0..64) (u64 words):
+//     [0..8)   qsize            power of 2 in 4..=64
+//     [8..16)  avail_idx        monotonic available ring index
+//     [16..24) last_used_idx    monotonic last consumed used-ring index
+//     [24..32) inflight_mask    bitmask of in-flight head descriptors (bit d0)
+//     [32..40) total_submitted  monotonic submitted request counter
+//     [40..48) total_completed  monotonic completed request counter
+//     [48..64) reserved (never touched)
+//   Descriptor table [64..1088) (64 * 16 B, VirtIO 1.0 split-ring vring_desc):
+//     desc d (0..64) at 64 + d * 16:
+//       +0..8   u64 addr
+//       +8..12  u32 len
+//       +12..14 u16 flags (VRING_DESC_F_NEXT=1, VRING_DESC_F_WRITE=2)
+//       +14..16 u16 next
+//   Avail ring [1088..1216) (64 * 2 B):
+//     entry k (0..64) at 1088 + k * 2: u16 head_desc
+//   Used ring [1280..1792) (64 * 8 B, vring_used_elem):
+//     entry k (0..64) at 1280 + k * 8:
+//       +0..4   u32 id
+//       +4..8   u32 len
+//
+// `%io` layout (little-endian u64[8]):
+//   op 1 (BUILD_3DESC_CHAIN):
+//     in:  io[0]=head_desc (0..=qsize-3), io[8]=hdr_gpa, io[16]=data_gpa,
+//          io[24]=data_len (512..=4096, multiple of 512), io[32]=status_gpa,
+//          io[40]=is_write (0=READ, 1=WRITE)
+//     builds 3-descriptor chain (d0: 16B hdr NEXT; d1: data_len NEXT | (is_write?0:WRITE);
+//     d2: 1B status WRITE), writes head_desc to avail[avail_idx % qsize], sets bit head_desc in
+//     inflight_mask, increments avail_idx and total_submitted, returns new avail_idx.
+//     Returns -1 on any invalid qsize / head_desc / data_len / is_write (leaves %vq untouched).
+//   op 2 (VALIDATE_USED):
+//     in:  io[0]=cur_used_idx, io[8]=blk_status_byte
+//     validates qsize and last_used_idx != cur_used_idx (else -1), reads used[last_used_idx % qsize],
+//     checks used_id < qsize (else -3 ERR_BLK_BAD_USED) and blk_status_byte == 0 (else -2 ERR_BLK_IO).
+//     On success increments last_used_idx and total_completed, clears bit used_id in inflight_mask,
+//     writes io[32]=used_id, io[40]=used_len, returns 0.
+//   other: returns -1 and writes nothing.
+//
+// Memory safety: descriptor offsets masked by 0x3F0 (<= 1008), avail offsets masked by 0x7E
+// (<= 126), used offsets masked by 0x1F8 (<= 504); all accesses lie strictly inside [0..1792) <= 4096.
+@pre writable_const 0 4096
+@pre writable_const 1 64
+fn os_virtio_blk_ring_exec(buf.u8 %vq, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c64 = const 64
+  %c511 = const 511
+  %c512 = const 512
+  %c3584 = const 3584
+  %m_desc = const 0x3F0
+  %m_avail = const 0x7E
+  %m_used = const 0x1F8
+  %all_ones = const 0xFFFFFFFFFFFFFFFF
+  %e_inv = const -1
+  %e_io = const -2
+  %e_bad_used = const -3
+
+  // Section base pointers.
+  %p_d_addr = i64.add %vq, 64
+  %p_d_len = i64.add %vq, 72
+  %p_d_flags = i64.add %vq, 76
+  %p_d_next = i64.add %vq, 78
+  %p_avail = i64.add %vq, 1088
+  %p_u_id = i64.add %vq, 1280
+  %p_u_len = i64.add %vq, 1284
+
+  // Validate qsize is a power of 2 in 4..=64.
+  %qsize = buf.load.u64 %vq, %c0
+  %q_ge4 = i64.ule %c4, %qsize
+  %q_le64 = i64.ule %qsize, %c64
+  %qmask = i64.sub %qsize, %c1
+  %q_pow_and = i64.and %qsize, %qmask
+  %q_pow2 = i64.eq %q_pow_and, %c0
+  %q_t0 = i64.and %q_ge4, %q_le64
+  %q_ok = i64.and %q_t0, %q_pow2
+
+  let mut %rc = copy %e_inv
+
+  if %q_ok {
+    // ---------------- 1 = BUILD_3DESC_CHAIN ----------------
+    %is_build = i64.eq %op, %c1
+    if %is_build {
+      %head = buf.load.u64 %io, %c0
+      %hdr_gpa = buf.load.u64 %io, %c8
+      %data_gpa = buf.load.u64 %io, %c16
+      %data_len = buf.load.u64 %io, %c24
+      %stat_gpa = buf.load.u64 %io, %c32
+      %is_wr = buf.load.u64 %io, %c40
+
+      // head + 2 < qsize  <=>  head <= qsize - 3 (qsize >= 4)
+      %max_head = i64.sub %qsize, %c3
+      %hd_ok = i64.ule %head, %max_head
+      // 512 <= data_len <= 4096 and (data_len & 511) == 0
+      %dl_sub = i64.sub %data_len, %c512
+      %dl_rng = i64.ule %dl_sub, %c3584
+      %dl_rem = i64.and %data_len, %c511
+      %dl_aln = i64.eq %dl_rem, %c0
+      %wr_ok = i64.ule %is_wr, %c1
+      %b_k0 = i64.and %hd_ok, %dl_rng
+      %b_k1 = i64.and %b_k0, %dl_aln
+      %b_ok = i64.and %b_k1, %wr_ok
+
+      if %b_ok {
+        %d1 = i64.add %head, %c1
+        %d2 = i64.add %head, %c2
+        %o0_sh = i64.shl %head, %c4
+        %o0 = i64.and %o0_sh, %m_desc
+        %o1_sh = i64.shl %d1, %c4
+        %o1 = i64.and %o1_sh, %m_desc
+        %o2_sh = i64.shl %d2, %c4
+        %o2 = i64.and %o2_sh, %m_desc
+
+        // d0: 16 B request header, device-readable, NEXT -> d1
+        buf.store.u64 %p_d_addr, %o0, %hdr_gpa
+        buf.store.u32 %p_d_len, %o0, %c16
+        buf.store.u16 %p_d_flags, %o0, %c1
+        buf.store.u16 %p_d_next, %o0, %d1
+
+        // d1: data buffer, NEXT | (is_write ? 0 : WRITE), NEXT -> d2
+        let mut %d1_flags = copy %c3
+        if %is_wr {
+          %d1_flags = copy %c1
+        } else {
+        }
+        buf.store.u64 %p_d_addr, %o1, %data_gpa
+        buf.store.u32 %p_d_len, %o1, %data_len
+        buf.store.u16 %p_d_flags, %o1, %d1_flags
+        buf.store.u16 %p_d_next, %o1, %d2
+
+        // d2: 1 B status byte, device-writable (WRITE), terminal
+        buf.store.u64 %p_d_addr, %o2, %stat_gpa
+        buf.store.u32 %p_d_len, %o2, %c1
+        buf.store.u16 %p_d_flags, %o2, %c2
+        buf.store.u16 %p_d_next, %o2, %c0
+
+        // Publish head_desc into avail[avail_idx % qsize].
+        %av0 = buf.load.u64 %vq, %c8
+        %av_slot = i64.and %av0, %qmask
+        %av_sh = i64.shl %av_slot, %c1
+        %av_off = i64.and %av_sh, %m_avail
+        buf.store.u16 %p_avail, %av_off, %head
+
+        %av1 = i64.add %av0, %c1
+        buf.store.u64 %vq, %c8, %av1
+        %inf0 = buf.load.u64 %vq, %c24
+        %hbit = i64.shl %c1, %head
+        %inf1 = i64.or %inf0, %hbit
+        buf.store.u64 %vq, %c24, %inf1
+        %sub0 = buf.load.u64 %vq, %c32
+        %sub1 = i64.add %sub0, %c1
+        buf.store.u64 %vq, %c32, %sub1
+
+        %rc = copy %av1
+      } else {
+        %rc = copy %e_inv
+      }
+    } else {
+      // ---------------- 2 = VALIDATE_USED ----------------
+      %is_val = i64.eq %op, %c2
+      if %is_val {
+        %cur_used = buf.load.u64 %io, %c0
+        %blk_st = buf.load.u64 %io, %c8
+        %lu0 = buf.load.u64 %vq, %c16
+        %has_used = i64.ne %lu0, %cur_used
+        if %has_used {
+          %u_slot = i64.and %lu0, %qmask
+          %u_sh = i64.shl %u_slot, %c3
+          %u_off = i64.and %u_sh, %m_used
+          %uid = buf.load.u32 %p_u_id, %u_off
+          %ulen = buf.load.u32 %p_u_len, %u_off
+          %uid_ok = i64.ult %uid, %qsize
+          if %uid_ok {
+            %st_ok = i64.eq %blk_st, %c0
+            if %st_ok {
+              %lu1 = i64.add %lu0, %c1
+              buf.store.u64 %vq, %c16, %lu1
+              %inf2 = buf.load.u64 %vq, %c24
+              %ubit = i64.shl %c1, %uid
+              %unot = i64.xor %ubit, %all_ones
+              %inf3 = i64.and %inf2, %unot
+              buf.store.u64 %vq, %c24, %inf3
+              %cmp0 = buf.load.u64 %vq, %c40
+              %cmp1 = i64.add %cmp0, %c1
+              buf.store.u64 %vq, %c40, %cmp1
+              buf.store.u64 %io, %c32, %uid
+              buf.store.u64 %io, %c40, %ulen
+              %rc = copy %c0
+            } else {
+              %rc = copy %e_io
+            }
+          } else {
+            %rc = copy %e_bad_used
+          }
+        } else {
+          %rc = copy %e_inv
+        }
+      } else {
+      }
+    }
+  } else {
+  }
+
+  ret %rc
+}

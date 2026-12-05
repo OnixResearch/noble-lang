@@ -1,0 +1,253 @@
+// NOS-2 Part A, kernel 4: ASCII shell command tokenizer, exact command classifier,
+// and Redox-style `<scheme>:<path>` URI parser (Pure Noble OS shell engine).
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (zero Clang/LLVM) and
+// formally verified down to exact loader-view bytes by `noble-pcc verify-store-world-pcc
+// --independent-kernel` (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %line : u8* (256 B, writable)   rsi = %io : u8* (64 B, writable)
+//   rdx = %op   : i64                     rcx = %arg : i64 (line_len <= 256)
+//   rax = result : i64 (cmd_id on op 1, -2 on bad op/line_len > 256)
+//
+// Operation (`%op`):
+//   1 PARSE_CMD (%arg = line_len, must be <= 256):
+//     Strips leading spaces/CR/LF and trailing CR/LF/spaces, splits first verb token and
+//     remaining argument slice [arg_off..arg_off+arg_len), classifies all 16 core Noble OS
+//     commands by exact bijective big-endian ASCII word match (rejecting verbs > 8 bytes):
+//       0=empty, 1=help, 2=ps, 3=schemes, 4=mem, 5=ls, 6=cat, 7=write, 8=mkfs, 9=get,
+//       10=set, 11=del, 12=spawn, 13=step, 14=hotswap, 15=mesh, 16=shutdown, -1=unknown
+//     Detects `<scheme>:<path>` URI prefix in the first argument token and classifies scheme ID:
+//       0=tty:, 1=sys:, 2=net:, 3=kv:, 4=proc:, 5=blk:, 6=fs:, 7=exec:, 8=mesh:, -1=none
+//     Writes io[0]=cmd_id, io[8]=arg_off, io[16]=arg_len, io[24]=scheme_id,
+//     io[32]=path_off, io[40]=path_len, and returns cmd_id.
+//   other or line_len > 256: returns -2 (ERR_BAD_ARGS) and leaves %io untouched.
+@pre writable_const 0 256
+@pre writable_const 1 64
+fn os_shell_parse_exec(buf.u8 %line, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c8 = const 8
+  %c32 = const 32
+  %w_mesh = const 0x6D657368
+  %poison = const 0xFF00000000000000
+
+  let mut %rc = -2
+
+  %op_ok = i64.eq %op, %c1
+  if %op_ok {
+    %len_ok = i64.ule %arg, 256
+    if %len_ok {
+      // Compact single-pass 5-state lexer:
+      //   0=LEADING_WS, 1=IN_VERB, 2=GAP_OR_SCHEME_PREFIX (arg_off==0 iff in gap),
+      //   3=IN_SCHEME_PATH, 4=IN_ARG_REST
+      // Overflow past 8 B (verb) or 4 B (scheme) latches %poison (top byte 0xFF),
+      // which never matches any valid ASCII command/scheme word.
+      let mut %st = copy %c0
+      let mut %verb_w = copy %c0
+      let mut %arg_off = copy %c0
+      let mut %arg_end = copy %c0
+      let mut %sch_w = copy %c0
+      let mut %path_off = copy %c0
+      let mut %path_end = copy %c0
+
+      for %i in 0..%arg {
+        %ch = buf.load.u8 %line, %i
+        %is_ws = i64.ule %ch, %c32
+        if %is_ws {
+          if %arg_off {
+            %st = copy %c4
+          } else {
+            if %st {
+              %st = copy %c2
+            } else {
+            }
+          }
+        } else {
+          %ip1 = i64.add %i, %c1
+          %in_v = i64.ule %st, %c1
+          if %in_v {
+            %st = copy %c1
+            %v_hi = i64.shr %verb_w, 56
+            if %v_hi {
+              %verb_w = copy %poison
+            } else {
+              %vw_sh = i64.shl %verb_w, %c8
+              %verb_w = i64.or %vw_sh, %ch
+            }
+          } else {
+            %arg_end = copy %ip1
+            %in_s = i64.eq %st, %c2
+            if %in_s {
+              if %arg_off {
+              } else {
+                %arg_off = copy %i
+              }
+              %is_col = i64.eq %ch, 58
+              if %is_col {
+                %path_off = copy %ip1
+                %path_end = copy %ip1
+                %st = copy %c3
+              } else {
+                %s_hi = i64.shr %sch_w, %c32
+                if %s_hi {
+                  %sch_w = copy %poison
+                } else {
+                  %sw_sh = i64.shl %sch_w, %c8
+                  %sch_w = i64.or %sw_sh, %ch
+                }
+              }
+            } else {
+              %in_p = i64.eq %st, %c3
+              if %in_p {
+                %path_end = copy %ip1
+              } else {
+              }
+            }
+          }
+        }
+      }
+
+      // Classify verb (1..=16, 0=empty when st==0, -1=unknown).
+      let mut %cmd_id = copy %c0
+      if %st {
+        %cmd_id = const -1
+        %m1 = i64.eq %verb_w, 0x68656C70
+        if %m1 {
+          %cmd_id = copy %c1
+        }
+        %m2 = i64.eq %verb_w, 0x7073
+        if %m2 {
+          %cmd_id = copy %c2
+        }
+        %m3 = i64.eq %verb_w, 0x736368656D6573
+        if %m3 {
+          %cmd_id = copy %c3
+        }
+        %m4 = i64.eq %verb_w, 0x6D656D
+        if %m4 {
+          %cmd_id = copy %c4
+        }
+        %m5 = i64.eq %verb_w, 0x6C73
+        if %m5 {
+          %cmd_id = const 5
+        }
+        %m6 = i64.eq %verb_w, 0x636174
+        if %m6 {
+          %cmd_id = const 6
+        }
+        %m7 = i64.eq %verb_w, 0x7772697465
+        if %m7 {
+          %cmd_id = const 7
+        }
+        %m8 = i64.eq %verb_w, 0x6D6B6673
+        if %m8 {
+          %cmd_id = copy %c8
+        }
+        %m9 = i64.eq %verb_w, 0x676574
+        if %m9 {
+          %cmd_id = const 9
+        }
+        %m10 = i64.eq %verb_w, 0x736574
+        if %m10 {
+          %cmd_id = const 10
+        }
+        %m11 = i64.eq %verb_w, 0x64656C
+        if %m11 {
+          %cmd_id = const 11
+        }
+        %m12 = i64.eq %verb_w, 0x737061776E
+        if %m12 {
+          %cmd_id = const 12
+        }
+        %m13 = i64.eq %verb_w, 0x73746570
+        if %m13 {
+          %cmd_id = const 13
+        }
+        %m14 = i64.eq %verb_w, 0x686F7473776170
+        if %m14 {
+          %cmd_id = const 14
+        }
+        %m15 = i64.eq %verb_w, %w_mesh
+        if %m15 {
+          %cmd_id = const 15
+        }
+        %m16 = i64.eq %verb_w, 0x73687574646F776E
+        if %m16 {
+          %cmd_id = const 16
+        } else {
+        }
+      } else {
+      }
+
+      // Argument length (0 when no argument was seen since arg_off == arg_end == 0).
+      %arg_len = i64.sub %arg_end, %arg_off
+
+      // Classify `<scheme>:<path>` prefix (sch_p1: 1..=9 for schemes 0..=8, 0=none).
+      let mut %sch_p1 = copy %c0
+      if %path_off {
+        %k0 = i64.eq %sch_w, 0x747479
+        if %k0 {
+          %sch_p1 = copy %c1
+        }
+        %k1 = i64.eq %sch_w, 0x737973
+        if %k1 {
+          %sch_p1 = copy %c2
+        }
+        %k2 = i64.eq %sch_w, 0x6E6574
+        if %k2 {
+          %sch_p1 = copy %c3
+        }
+        %k3 = i64.eq %sch_w, 0x6B76
+        if %k3 {
+          %sch_p1 = copy %c4
+        }
+        %k4 = i64.eq %sch_w, 0x70726F63
+        if %k4 {
+          %sch_p1 = const 5
+        }
+        %k5 = i64.eq %sch_w, 0x626C6B
+        if %k5 {
+          %sch_p1 = const 6
+        }
+        %k6 = i64.eq %sch_w, 0x6673
+        if %k6 {
+          %sch_p1 = const 7
+        }
+        %k7 = i64.eq %sch_w, 0x65786563
+        if %k7 {
+          %sch_p1 = copy %c8
+        }
+        %k8 = i64.eq %sch_w, %w_mesh
+        if %k8 {
+          %sch_p1 = const 9
+        } else {
+        }
+      } else {
+      }
+
+      let mut %path_len = copy %c0
+      if %sch_p1 {
+        %path_len = i64.sub %path_end, %path_off
+      } else {
+        %path_off = copy %c0
+      }
+      %scheme_id = i64.sub %sch_p1, %c1
+
+      buf.store.u64 %io, %c0, %cmd_id
+      buf.store.u64 %io, %c8, %arg_off
+      buf.store.u64 %io, 16, %arg_len
+      buf.store.u64 %io, 24, %scheme_id
+      buf.store.u64 %io, %c32, %path_off
+      buf.store.u64 %io, 40, %path_len
+      %rc = copy %cmd_id
+    } else {
+    }
+  } else {
+  }
+
+  ret %rc
+}

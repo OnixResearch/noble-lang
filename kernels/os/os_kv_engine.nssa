@@ -1,0 +1,242 @@
+// NOS-2 Part A, kernel 2: fixed-capacity 32-slot open-addressing KV store engine
+// with linear probing and tombstones (Pure Noble OS `kv:` scheme engine).
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (zero Clang/LLVM) and
+// formally verified down to exact loader-view bytes by `noble-pcc verify-store-world-pcc
+// --independent-kernel` (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %tbl : u8* (4096 B, writable)   rsi = %io : u8* (64 B, writable)
+//   rdx = %op  : i64                      rcx = %arg : i64 (reserved, ignored)
+//   rax = result : i64 (0 = OK, negative = error)
+//
+// `%tbl` layout (little-endian u64; header 64 B + 32 slots * 64 B = 2112 B used of 4096 B):
+//   [0..8)   count       number of OCCUPIED entries (0..=32)
+//   [8..16)  total_gets  monotonic GET counter
+//   [16..24) total_sets  monotonic successful SET counter
+//   [24..32) total_dels  monotonic successful DEL counter
+//   [32..64) reserved (never touched)
+//   slot s (0..32) at 64 + s * 64:
+//     +0   state      0 = EMPTY, 1 = OCCUPIED, 2 = TOMBSTONE
+//     +8   key_hash
+//     +16  key_len    1..=16
+//     +24  val_len    0..=16
+//     +32  key_w0
+//     +40  key_w1
+//     +48  val_w0
+//     +56  val_w1
+//
+// `%io` layout (little-endian u64[8]):
+//   [0]  key_hash    [8]  key_len    [16] key_w0    [24] key_w1
+//   [32] val_len     [40] val_w0     [48] val_w1    [56] slot_out
+//
+// Operations (`%op`):
+//   1 GET  Linear probe up to 32 slots starting at (key_hash & 31); stops on EMPTY or exact match
+//          (key_hash && key_len && key_w0 && key_w1). Increments total_gets. On hit writes
+//          io[32]=val_len, io[40]=val_w0, io[48]=val_w1, io[56]=slot and returns 0; else -1 (MISS).
+//   2 SET  Validates 1 <= key_len <= 16 and val_len <= 16 (else -3 INVALID, untouched). Updates
+//          existing key in place or inserts into first EMPTY/TOMBSTONE slot encountered during
+//          linear probe (increments count on new insert). Increments total_sets, writes
+//          io[56]=slot, returns 0. Returns -2 (FULL) if all 32 slots are occupied.
+//   3 DEL  Linear probe for exact key. On hit marks slot TOMBSTONE (2), decrements count,
+//          increments total_dels, writes io[56]=slot, returns 0. Else -1 (MISS, untouched).
+//   other  Returns -3 (ERR_KV_INVALID) and writes nothing.
+//
+// Memory safety: every slot byte offset is formed as (idx << 6) & 0x7C0 (<= 1984), so all field
+// accesses lie strictly within [64..2112) <= 4096.
+@pre writable_const 0 4096
+@pre writable_const 1 64
+fn os_kv_engine_exec(buf.u8 %tbl, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c6 = const 6
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c31 = const 31
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %m_slot = const 0x7C0
+  %e_miss = const -1
+  %e_full = const -2
+  %e_inv = const -3
+
+  // Slot field base pointers (tbl + 64 + field offset).
+  %p_state = i64.add %tbl, 64
+  %p_hash = i64.add %tbl, 72
+  %p_klen = i64.add %tbl, 80
+  %p_vlen = i64.add %tbl, 88
+  %p_kw0 = i64.add %tbl, 96
+  %p_kw1 = i64.add %tbl, 104
+  %p_vw0 = i64.add %tbl, 112
+  %p_vw1 = i64.add %tbl, 120
+
+  // Request key words.
+  %k_hash = buf.load.u64 %io, %c0
+  %k_len = buf.load.u64 %io, %c8
+  %k_w0 = buf.load.u64 %io, %c16
+  %k_w1 = buf.load.u64 %io, %c24
+
+  // Shared read-only linear probe up to 32 slots from (k_hash & 31).
+  let mut %found = copy %c32
+  let mut %free_s = copy %c32
+  let mut %stopped = copy %c0
+  for %step in 0..%c32 {
+    if %stopped {
+    } else {
+      %raw_s = i64.add %k_hash, %step
+      %s = i64.and %raw_s, %c31
+      %s_sh = i64.shl %s, %c6
+      %s_off = i64.and %s_sh, %m_slot
+      %st = buf.load.u64 %p_state, %s_off
+      %is_empty = i64.eq %st, %c0
+      if %is_empty {
+        %no_free = i64.eq %free_s, %c32
+        if %no_free {
+          %free_s = copy %s
+        } else {
+        }
+        %stopped = copy %c1
+      } else {
+        %is_occ = i64.eq %st, %c1
+        if %is_occ {
+          %sh = buf.load.u64 %p_hash, %s_off
+          %skl = buf.load.u64 %p_klen, %s_off
+          %sk0 = buf.load.u64 %p_kw0, %s_off
+          %sk1 = buf.load.u64 %p_kw1, %s_off
+          %m0 = i64.eq %sh, %k_hash
+          %m1 = i64.eq %skl, %k_len
+          %m2 = i64.eq %sk0, %k_w0
+          %m3 = i64.eq %sk1, %k_w1
+          %m01 = i64.and %m0, %m1
+          %m23 = i64.and %m2, %m3
+          %matched = i64.and %m01, %m23
+          if %matched {
+            %found = copy %s
+            %stopped = copy %c1
+          } else {
+          }
+        } else {
+          %is_tomb = i64.eq %st, %c2
+          if %is_tomb {
+            %no_free2 = i64.eq %free_s, %c32
+            if %no_free2 {
+              %free_s = copy %s
+            } else {
+            }
+          } else {
+          }
+        }
+      }
+    }
+  }
+
+  let mut %rc = copy %e_inv
+  %has_found = i64.ult %found, %c32
+  %klen_m1 = i64.sub %k_len, %c1
+  %klen_ok = i64.ult %klen_m1, %c16
+
+  // ---------------- 1 = GET ----------------
+  %is_get = i64.eq %op, %c1
+  if %is_get {
+    %tg0 = buf.load.u64 %tbl, %c8
+    %tg1 = i64.add %tg0, %c1
+    buf.store.u64 %tbl, %c8, %tg1
+    %get_hit = i64.and %has_found, %klen_ok
+    if %get_hit {
+      %f_sh = i64.shl %found, %c6
+      %f_off = i64.and %f_sh, %m_slot
+      %gv_len = buf.load.u64 %p_vlen, %f_off
+      %gv_w0 = buf.load.u64 %p_vw0, %f_off
+      %gv_w1 = buf.load.u64 %p_vw1, %f_off
+      buf.store.u64 %io, %c32, %gv_len
+      buf.store.u64 %io, %c40, %gv_w0
+      buf.store.u64 %io, %c48, %gv_w1
+      buf.store.u64 %io, %c56, %found
+      %rc = copy %c0
+    } else {
+      %rc = copy %e_miss
+    }
+  } else {
+    // ---------------- 2 = SET ----------------
+    %is_set = i64.eq %op, %c2
+    if %is_set {
+      %v_len = buf.load.u64 %io, %c32
+      %v_w0 = buf.load.u64 %io, %c40
+      %v_w1 = buf.load.u64 %io, %c48
+      %vlen_ok = i64.ule %v_len, %c16
+      %set_args_ok = i64.and %klen_ok, %vlen_ok
+      if %set_args_ok {
+        if %has_found {
+          %u_sh = i64.shl %found, %c6
+          %u_off = i64.and %u_sh, %m_slot
+          buf.store.u64 %p_vlen, %u_off, %v_len
+          buf.store.u64 %p_vw0, %u_off, %v_w0
+          buf.store.u64 %p_vw1, %u_off, %v_w1
+          %ts0 = buf.load.u64 %tbl, %c16
+          %ts1 = i64.add %ts0, %c1
+          buf.store.u64 %tbl, %c16, %ts1
+          buf.store.u64 %io, %c56, %found
+          %rc = copy %c0
+        } else {
+          %has_free = i64.ult %free_s, %c32
+          if %has_free {
+            %n_sh = i64.shl %free_s, %c6
+            %n_off = i64.and %n_sh, %m_slot
+            buf.store.u64 %p_state, %n_off, %c1
+            buf.store.u64 %p_hash, %n_off, %k_hash
+            buf.store.u64 %p_klen, %n_off, %k_len
+            buf.store.u64 %p_vlen, %n_off, %v_len
+            buf.store.u64 %p_kw0, %n_off, %k_w0
+            buf.store.u64 %p_kw1, %n_off, %k_w1
+            buf.store.u64 %p_vw0, %n_off, %v_w0
+            buf.store.u64 %p_vw1, %n_off, %v_w1
+            %cnt0 = buf.load.u64 %tbl, %c0
+            %cnt1 = i64.add %cnt0, %c1
+            buf.store.u64 %tbl, %c0, %cnt1
+            %ts2 = buf.load.u64 %tbl, %c16
+            %ts3 = i64.add %ts2, %c1
+            buf.store.u64 %tbl, %c16, %ts3
+            buf.store.u64 %io, %c56, %free_s
+            %rc = copy %c0
+          } else {
+            %rc = copy %e_full
+          }
+        }
+      } else {
+        %rc = copy %e_inv
+      }
+    } else {
+      // ---------------- 3 = DEL ----------------
+      %is_del = i64.eq %op, %c3
+      if %is_del {
+        %del_hit = i64.and %has_found, %klen_ok
+        if %del_hit {
+          %d_sh = i64.shl %found, %c6
+          %d_off = i64.and %d_sh, %m_slot
+          buf.store.u64 %p_state, %d_off, %c2
+          %dc0 = buf.load.u64 %tbl, %c0
+          if %dc0 {
+            %dc1 = i64.sub %dc0, %c1
+            buf.store.u64 %tbl, %c0, %dc1
+          } else {
+          }
+          %td0 = buf.load.u64 %tbl, %c24
+          %td1 = i64.add %td0, %c1
+          buf.store.u64 %tbl, %c24, %td1
+          buf.store.u64 %io, %c56, %found
+          %rc = copy %c0
+        } else {
+          %rc = copy %e_miss
+        }
+      } else {
+      }
+    }
+  }
+
+  ret %rc
+}
