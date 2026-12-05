@@ -33,6 +33,7 @@ pub mod rwkv7_constrained_decode;
 pub mod rwkv7_tensor_superopt;
 pub mod store_world_emit;
 pub mod unikernel;
+pub mod unikernel_blk;
 pub mod unikernel_net;
 pub mod unikernel_os;
 pub mod unikernel_resp;

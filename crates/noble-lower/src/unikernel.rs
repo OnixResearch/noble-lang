@@ -42,6 +42,7 @@ use crate::emit_kernels::{
     FNV1A_STD_OFFSET_BASIS, FNV1A_STD_PRIME,
 };
 use crate::store_world_emit::compile_store_world_ssa_with_sw_store;
+use crate::unikernel_blk::{NOBLE_BLK_C, NOBLE_BLK_H};
 use crate::unikernel_net::{UNIKERNEL_NET_C, UNIKERNEL_NET_H};
 use crate::unikernel_os::{NOBLE_OS_C, NOBLE_OS_H, NOBLE_OS_IDT_ASM};
 use crate::unikernel_resp::{UNIKERNEL_RESP_C, UNIKERNEL_RESP_H};
@@ -2811,6 +2812,7 @@ const UNIKERNEL_MAIN_C: &str = r#"/* Noble Bare-Metal x86_64 PVH Unikernel (Zero
 #include "unikernel_net.h"
 #include "unikernel_resp.h"
 #ifdef NOBLE_OS_MODE
+#include "unikernel_blk.h"
 #include "unikernel_os.h"
 #endif
 #endif
@@ -4301,6 +4303,12 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
 #endif
   os_info.poweroff_fn            = vm_poweroff;
 
+  noble_blk_register_mmio_map_cb(noble_map_mmio_region);
+  noble_blk_register_blake3_fn(noble_blake3_hash);
+  if (noble_blk_init(com1_puts) == 0) {
+    (void)noble_fs_init();
+  }
+
   noble_os_init(&os_info);
   noble_net_register_shell_port(
       NOBLE_OS_SHELL_TCP_PORT,
@@ -5482,6 +5490,9 @@ fn build_unikernel_from_payloads(
         let os_o = build_dir.join("unikernel_os.o");
         let os_idt_s = build_dir.join("noble_os_idt.S");
         let os_idt_o = build_dir.join("noble_os_idt.o");
+        let blk_h = build_dir.join("unikernel_blk.h");
+        let blk_c = build_dir.join("unikernel_blk.c");
+        let blk_o = build_dir.join("unikernel_blk.o");
 
         if mode.uses_net_resp() {
             std::fs::write(&net_h, UNIKERNEL_NET_H).map_err(|e| {
@@ -5529,6 +5540,18 @@ fn build_unikernel_from_payloads(
                     format!("write noble_os_idt.S: {e}"),
                 )
             })?;
+            std::fs::write(&blk_h, NOBLE_BLK_H).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_BUILD_FAILED",
+                    format!("write unikernel_blk.h: {e}"),
+                )
+            })?;
+            std::fs::write(&blk_c, NOBLE_BLK_C).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_BUILD_FAILED",
+                    format!("write unikernel_blk.c: {e}"),
+                )
+            })?;
         }
 
         let boot_s_str = boot_s.to_string_lossy().to_string();
@@ -5538,6 +5561,7 @@ fn build_unikernel_from_payloads(
         let resp_c_str = resp_c.to_string_lossy().to_string();
         let os_c_str = os_c.to_string_lossy().to_string();
         let os_idt_s_str = os_idt_s.to_string_lossy().to_string();
+        let blk_c_str = blk_c.to_string_lossy().to_string();
         let build_dir_str = build_dir.to_string_lossy().to_string();
         let boot_o_str = boot_o.to_string_lossy().to_string();
         let payload_o_str = payload_o.to_string_lossy().to_string();
@@ -5546,6 +5570,7 @@ fn build_unikernel_from_payloads(
         let resp_o_str = resp_o.to_string_lossy().to_string();
         let os_o_str = os_o.to_string_lossy().to_string();
         let os_idt_o_str = os_idt_o.to_string_lossy().to_string();
+        let blk_o_str = blk_o.to_string_lossy().to_string();
         let linker_ld_str = linker_ld.to_string_lossy().to_string();
         let out_elf_tmp_str = out_elf_tmp.to_string_lossy().to_string();
 
@@ -5697,12 +5722,18 @@ fn build_unikernel_from_payloads(
                 "clang(noble_os_idt.S)",
             )?;
 
+            let mut blk_args: Vec<&str> = freestanding_c_flags.clone();
+            blk_args.push("-DNOBLE_OS_MODE");
+            blk_args.extend([blk_c_str.as_str(), "-o", blk_o_str.as_str()]);
+            run_tool(clang_bin, &blk_args, "clang(unikernel_blk.c)")?;
+
             let mut os_args: Vec<&str> = freestanding_c_flags.clone();
             os_args.push("-DNOBLE_OS_MODE");
             os_args.extend([os_c_str.as_str(), "-o", os_o_str.as_str()]);
             run_tool(clang_bin, &os_args, "clang(unikernel_os.c)")?;
 
             link_objs.push(os_idt_o_str.as_str());
+            link_objs.push(blk_o_str.as_str());
             link_objs.push(os_o_str.as_str());
         }
 
