@@ -1,0 +1,276 @@
+// NOS-1 Part B / OS-3: Dynamic SIP Admission, Hot-Swap Subsumption (c_new ⊑ c_old) &
+// Linear Migration Engine — pure Noble SSA `StoreWorld` kernel.
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (zero Clang/LLVM) and
+// verified down to exact loader-view bytes by `noble-pcc verify-store-world-pcc
+// --independent-kernel` (zero hand-written per-function Lean).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn os_sip_exec_step(buf.u8 %table, buf.u8 %io, %op: i64, %arg: i64) -> i64
+//   %table : writable 2048 B SIP table (576 B used), all fields u64 little-endian
+//   %io    : writable 64 B request/result words io[0..8] (u64 LE, byte offsets 0,8,..,56)
+//   %op    : 1=ADMIT_SPAWN 2=CHECK_STEP_AND_CHARGE 3=HOTSWAP 4=TRANSITION_MIGRATE
+//   %arg   : reserved (ignored)
+//
+// %table layout (u64 LE):
+//   Header [0..64):
+//     0  verified_slot_count   (<= 16; kernel_slot_id must be < min(this, 16))
+//     8  active_dynamic_sips   (0..=4, incremented by ADMIT_SPAWN)
+//     16 total_hotswaps        (incremented by HOTSWAP)
+//     24 total_migrations_out  (incremented by FROZEN -> TRANSFERRED)
+//   Dynamic SIP slot s (0..4) at 64 + s*128:
+//     +0  in_use          (0=empty, 1=occupied)
+//     +8  run_state       (0=EMPTY 1=RUNNING 2=FROZEN 3=TRANSFERRED 4=ACTIVE_REMOTE)
+//     +16 kernel_slot_id  (< verified_slot_count)
+//     +24 code_hash_lo    (BLAKE3 bytes 0..8)
+//     +32 code_hash_hi    (BLAKE3 bytes 8..16)
+//     +40 required_caps   (<= 0x1F)
+//     +48 max_stack_bytes (1..=16384)
+//     +56 step_budget     (1..=1000000)
+//     +64 world_state0    (POD World word 0; preserved across hot-swap & migration)
+//     +72 world_steps     (POD World step counter; preserved across hot-swap & migration)
+//
+// Operations (io[k] = u64 at byte offset 8*k):
+//   1 ADMIT_SPAWN: io[0]=slot_idx io[1]=kernel_slot_id io[2]=hash_lo io[3]=hash_hi io[4]=caps
+//                  io[5]=max_stack io[6]=step_budget io[7]=init_world0
+//   2 CHECK_STEP_AND_CHARGE: io[0]=slot_idx io[1]=new_world_state0 -> io[4]=world_steps
+//   3 HOTSWAP: io[0]=slot_idx io[1]=new_kernel_slot_id io[2]=new_hash_lo io[3]=new_hash_hi
+//              io[4]=new_caps io[5]=new_max_stack io[6]=new_step_budget
+//              (directional subsumption: new_caps ⊆ old_caps, 1 <= new_stack <= old_stack,
+//               1 <= new_budget <= old_budget; World words untouched)
+//   4 TRANSITION_MIGRATE: io[0]=slot_idx io[1]=target_state
+//              RUNNING->FROZEN, FROZEN->TRANSFERRED (+total_migrations_out),
+//              FROZEN->RUNNING (peer-rejection abort). Anything out of TRANSFERRED is refused
+//              forever with -17 (zero split-brain); every other transition is -20.
+//
+// Return codes (fail-closed: the table is untouched on every negative return):
+//     0  OK
+//   -10  ERR_EXEC_UNVERIFIED_HASH    (kernel_slot_id >= verified_slot_count or >= 16)
+//   -11  ERR_CONTRACT_INVALID        (caps > 0x1F, stack/budget out of range on admit)
+//   -12  ERR_EXEC_POOL_FULL          (admit into an occupied slot)
+//   -15  ERR_SIP_NOT_FOUND           (slot_idx >= 4, or slot not in use)
+//   -16  ERR_SIP_NOT_RUNNING
+//   -17  ERR_SIP_TRANSFERRED         (zero split-brain)
+//   -18  ERR_STEP_BUDGET_EXCEEDED
+//   -19  ERR_HOTSWAP_ESCALATION      (c_new ⋢ c_old)
+//   -20  ERR_INVALID_MIGRATION_STATE
+//   -44  ERR_BAD_ARGS                (unknown %op)
+//
+// Memory safety: the slot base is computed as 64 + ((slot_idx << 7) & 0x180), which the
+// reflective `checkStoreWorldSafe` bounds to [64, 448] independently of the slot_idx < 4
+// guard, so every slot access provably stays inside `table[0..528)`.
+@pre writable_const 0 2048
+@pre writable_const 1 64
+fn os_sip_exec_step(buf.u8 %table, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %cap_all = const 0x1F
+  %max_kslots = const 16
+  %max_stack = const 16384
+  %max_budget = const 1000000
+
+  // Request words.
+  %r0 = buf.load.u64 %io, %c0
+  %r1 = buf.load.u64 %io, %c8
+  %r2 = buf.load.u64 %io, %c16
+  %r3 = buf.load.u64 %io, %c24
+  %r4 = buf.load.u64 %io, %c32
+  %r5 = buf.load.u64 %io, %c40
+  %r6 = buf.load.u64 %io, %c48
+  %r7 = buf.load.u64 %io, %c56
+
+  // Table header.
+  %verified = buf.load.u64 %table, %c0
+  %active = buf.load.u64 %table, %c8
+  %hotswaps = buf.load.u64 %table, %c16
+  %migrations = buf.load.u64 %table, %c24
+
+  // Masked slot addressing: %sb in [64, 448].
+  %sh = i64.shl %r0, 7
+  %soff = i64.and %sh, 0x180
+  %sb = i64.add %soff, 64
+  %f_state = i64.add %sb, %c8
+  %f_ksid = i64.add %sb, %c16
+  %f_hlo = i64.add %sb, %c24
+  %f_hhi = i64.add %sb, %c32
+  %f_caps = i64.add %sb, %c40
+  %f_stack = i64.add %sb, %c48
+  %f_budget = i64.add %sb, %c56
+  %f_w0 = i64.add %sb, 64
+  %f_steps = i64.add %sb, 72
+
+  %s_inuse = buf.load.u64 %table, %sb
+  %s_state = buf.load.u64 %table, %f_state
+  %s_caps = buf.load.u64 %table, %f_caps
+  %s_stack = buf.load.u64 %table, %f_stack
+  %s_budget = buf.load.u64 %table, %f_budget
+  %s_steps = buf.load.u64 %table, %f_steps
+
+  %slot_ok = i64.ult %r0, %c4
+  %is_used = i64.eq %s_inuse, %c1
+  %live = i64.and %slot_ok, %is_used
+  %is_xfer = i64.eq %s_state, %c3
+  %is_running = i64.eq %s_state, %c1
+
+  // Shared contract predicates over io[1], io[4..6].
+  %ks_lt_v = i64.ult %r1, %verified
+  %ks_lt_16 = i64.ult %r1, %max_kslots
+  %ks_ok = i64.and %ks_lt_v, %ks_lt_16
+  %caps_ok = i64.ule %r4, %cap_all
+  %st_m1 = i64.sub %r5, %c1
+  %bg_m1 = i64.sub %r6, %c1
+
+  let mut %rc = -44
+
+  // ---------------- 1 = ADMIT_SPAWN ----------------
+  %is_admit = i64.eq %op, %c1
+  if %is_admit {
+    %free = i64.eq %s_inuse, %c0
+    %adm_slot = i64.and %slot_ok, %free
+    if %adm_slot {
+      if %ks_ok {
+        %a_st_ok = i64.ult %st_m1, %max_stack
+        %a_bg_ok = i64.ult %bg_m1, %max_budget
+        %a_c1 = i64.and %caps_ok, %a_st_ok
+        %a_ok = i64.and %a_c1, %a_bg_ok
+        if %a_ok {
+          buf.store.u64 %table, %sb, %c1
+          buf.store.u64 %table, %f_state, %c1
+          buf.store.u64 %table, %f_ksid, %r1
+          buf.store.u64 %table, %f_hlo, %r2
+          buf.store.u64 %table, %f_hhi, %r3
+          buf.store.u64 %table, %f_caps, %r4
+          buf.store.u64 %table, %f_stack, %r5
+          buf.store.u64 %table, %f_budget, %r6
+          buf.store.u64 %table, %f_w0, %r7
+          buf.store.u64 %table, %f_steps, %c0
+          %active1 = i64.add %active, %c1
+          buf.store.u64 %table, %c8, %active1
+          %rc = const 0
+        } else {
+          %rc = const -11
+        }
+      } else {
+        %rc = const -10
+      }
+    } else {
+      if %slot_ok {
+        %rc = const -12
+      } else {
+        %rc = const -15
+      }
+    }
+  }
+
+  // ---------------- 2 = CHECK_STEP_AND_CHARGE ----------------
+  %is_step = i64.eq %op, %c2
+  if %is_step {
+    if %live {
+      if %is_xfer {
+        %rc = const -17
+      } else {
+        if %is_running {
+          %has_budget = i64.ult %s_steps, %s_budget
+          if %has_budget {
+            %steps1 = i64.add %s_steps, %c1
+            buf.store.u64 %table, %f_w0, %r1
+            buf.store.u64 %table, %f_steps, %steps1
+            buf.store.u64 %io, %c32, %steps1
+            %rc = const 0
+          } else {
+            %rc = const -18
+          }
+        } else {
+          %rc = const -16
+        }
+      }
+    } else {
+      %rc = const -15
+    }
+  }
+
+  // ---------------- 3 = HOTSWAP (c_new ⊑ c_old) ----------------
+  %is_swap = i64.eq %op, %c3
+  if %is_swap {
+    if %live {
+      if %is_xfer {
+        %rc = const -17
+      } else {
+        if %is_running {
+          if %ks_ok {
+            %h_cap_and = i64.and %r4, %s_caps
+            %h_cap_sub = i64.eq %h_cap_and, %r4
+            %h_st_ok = i64.ult %st_m1, %s_stack
+            %h_bg_ok = i64.ult %bg_m1, %s_budget
+            %h_c1 = i64.and %caps_ok, %h_cap_sub
+            %h_c2 = i64.and %h_c1, %h_st_ok
+            %h_ok = i64.and %h_c2, %h_bg_ok
+            if %h_ok {
+              buf.store.u64 %table, %f_ksid, %r1
+              buf.store.u64 %table, %f_hlo, %r2
+              buf.store.u64 %table, %f_hhi, %r3
+              buf.store.u64 %table, %f_caps, %r4
+              buf.store.u64 %table, %f_stack, %r5
+              buf.store.u64 %table, %f_budget, %r6
+              %hotswaps1 = i64.add %hotswaps, %c1
+              buf.store.u64 %table, %c16, %hotswaps1
+              %rc = const 0
+            } else {
+              %rc = const -19
+            }
+          } else {
+            %rc = const -10
+          }
+        } else {
+          %rc = const -16
+        }
+      }
+    } else {
+      %rc = const -15
+    }
+  }
+
+  // ---------------- 4 = TRANSITION_MIGRATE ----------------
+  %is_mig = i64.eq %op, %c4
+  if %is_mig {
+    if %live {
+      if %is_xfer {
+        %rc = const -17
+      } else {
+        %m_cur_frz = i64.eq %s_state, %c2
+        %m_t_run = i64.eq %r1, %c1
+        %m_t_frz = i64.eq %r1, %c2
+        %m_t_xfer = i64.eq %r1, %c3
+        %m_freeze = i64.and %is_running, %m_t_frz
+        %m_transfer = i64.and %m_cur_frz, %m_t_xfer
+        %m_abort = i64.and %m_cur_frz, %m_t_run
+        %m_ft = i64.or %m_freeze, %m_transfer
+        %m_ok = i64.or %m_ft, %m_abort
+        if %m_ok {
+          buf.store.u64 %table, %f_state, %r1
+          if %m_transfer {
+            %migrations1 = i64.add %migrations, %c1
+            buf.store.u64 %table, %c24, %migrations1
+          }
+          %rc = const 0
+        } else {
+          %rc = const -20
+        }
+      }
+    } else {
+      %rc = const -15
+    }
+  }
+
+  ret %rc
+}

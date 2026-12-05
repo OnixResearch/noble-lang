@@ -1,0 +1,240 @@
+// NOS-1 Part B / OS-4: NMSH v1 Mesh Wire Codec, Remote Capability Authorization &
+// Hop-Bounded Capability Delegation — pure Noble SSA `StoreWorld` kernel.
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (zero Clang/LLVM) and
+// verified down to exact loader-view bytes by `noble-pcc verify-store-world-pcc
+// --independent-kernel` (zero hand-written per-function Lean).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn os_mesh_proto_exec(buf.u8 %pkt, buf.u8 %io, %op: i64, %arg: i64) -> i64
+//   %pkt : writable 256 B packet buffer (24 B NMSH v1 header at [0..24) + payload space)
+//   %io  : writable 64 B request/result words io[0..8] (u64 LE, byte offsets 0,8,..,56)
+//   %op  : 1=ENCODE_HEADER 2=DECODE_AND_AUTH 3=DELEGATE_CAP
+//   %arg : pkt_len for DECODE_AND_AUTH (ignored otherwise)
+//
+// Canonical 24-byte little-endian NMSH v1 header at %pkt[0..24):
+//   [0..4)   u32 magic 0x48534D4E (bytes "NMSH")
+//   [4..5)   u8  version (1)
+//   [5..6)   u8  opcode  (1=PING 2=KV_GET 3=KV_SET 4=FS_READ 5=FS_WRITE 6=DELEGATE 7=MIGRATE,
+//                         replies 0x80|op = 0x81..=0x87)
+//   [6..8)   u16 cap_mask    (<= 0x1F: READ=0x01 WRITE=0x02 0x04 EXEC=0x08 DELEGATE=0x10)
+//   [8..10)  u16 hop_count   (<= 8)
+//   [10..12) u16 reserved    (0, canonical)
+//   [12..16) u32 seq
+//   [16..20) u32 payload_len (<= 1024)
+//   [20..24) u32 src_node_id
+//
+// Operations (io[k] = u64 at byte offset 8*k):
+//   1 ENCODE_HEADER: io[0]=opcode io[1]=cap_mask io[2]=hop_count io[3]=seq io[4]=payload_len
+//                    io[5]=src_node_id. Validates everything BEFORE writing; %pkt is untouched
+//                    on any error. Writes the canonical header to %pkt[0..24) and returns 24.
+//   2 DECODE_AND_AUTH: %arg=pkt_len. Requires pkt_len >= 24, magic, version 1, reserved 0,
+//                    valid opcode, hop_count <= 8, cap_mask <= 0x1F, payload_len <= 1024,
+//                    24 + payload_len <= pkt_len (else -31). Request opcodes must carry their
+//                    required capability (PING: none, KV_GET/FS_READ: READ, KV_SET/FS_WRITE:
+//                    WRITE, DELEGATE: DELEGATE, MIGRATE: EXEC|WRITE; replies: none), else -30.
+//                    On success writes io[0..6] = opcode, cap_mask, hop_count, seq,
+//                    payload_len, src_node_id and returns 0.
+//   3 DELEGATE_CAP:  io[0]=parent_caps io[1]=requested_caps io[2]=cur_hops.
+//                    child_caps = parent & requested (strict attenuation), next_hops = cur+1;
+//                    writes io[4]=child_caps io[5]=next_hops, returns 0.
+//
+// Return codes (fail-closed; %pkt / %io result words untouched on every negative return):
+//    24  ENCODE_HEADER OK (header bytes written)
+//     0  OK
+//   -30  ERR_CAP_DENIED              (missing required cap / parent lacks CAP_DELEGATE)
+//   -31  ERR_MESH_BAD_HEADER         (any DECODE_AND_AUTH framing violation)
+//   -32  ERR_DELEGATION_HOPS         (cur_hops >= 8)
+//   -33  ERR_MESH_HOP_LIMIT          (encode hop_count > 8)
+//   -34  ERR_MESH_BAD_CAPS           (cap mask > 0x1F on encode / delegate)
+//   -35  ERR_MESH_UNKNOWN_OP         (encode opcode not in 1..=7 / 0x81..=0x87)
+//   -39  ERR_MESH_PAYLOAD_TOO_LARGE  (encode payload_len > 1024)
+//   -44  ERR_BAD_ARGS                (unknown %op; encode seq/src_node_id > u32::MAX)
+@pre writable_const 0 256
+@pre writable_const 1 64
+fn os_mesh_proto_exec(buf.u8 %pkt, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c10 = const 10
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %cap_all = const 0x1F
+  %max_payload = const 1024
+  %u32_max = const 0xFFFFFFFF
+  %magic = const 0x48534D4E
+  %reply_base = const 0x81
+
+  let mut %rc = -44
+
+  // ---------------- 1 = ENCODE_HEADER ----------------
+  %is_enc = i64.eq %op, %c1
+  if %is_enc {
+    %e_opc = buf.load.u64 %io, %c0
+    %e_cap = buf.load.u64 %io, %c8
+    %e_hop = buf.load.u64 %io, %c16
+    %e_seq = buf.load.u64 %io, %c24
+    %e_pl = buf.load.u64 %io, %c32
+    %e_src = buf.load.u64 %io, %c40
+    %e_req_m1 = i64.sub %e_opc, %c1
+    %e_is_req = i64.ult %e_req_m1, %c7
+    %e_rep_m = i64.sub %e_opc, %reply_base
+    %e_is_rep = i64.ult %e_rep_m, %c7
+    %e_opc_ok = i64.or %e_is_req, %e_is_rep
+    if %e_opc_ok {
+      %e_cap_ok = i64.ule %e_cap, %cap_all
+      if %e_cap_ok {
+        %e_hop_ok = i64.ule %e_hop, %c8
+        if %e_hop_ok {
+          %e_pl_ok = i64.ule %e_pl, %max_payload
+          if %e_pl_ok {
+            %e_seq_ok = i64.ule %e_seq, %u32_max
+            %e_src_ok = i64.ule %e_src, %u32_max
+            %e_w_ok = i64.and %e_seq_ok, %e_src_ok
+            if %e_w_ok {
+              buf.store.u32 %pkt, %c0, %magic
+              buf.store.u8 %pkt, %c4, %c1
+              buf.store.u8 %pkt, %c5, %e_opc
+              buf.store.u16 %pkt, %c6, %e_cap
+              buf.store.u16 %pkt, %c8, %e_hop
+              buf.store.u16 %pkt, %c10, %c0
+              buf.store.u32 %pkt, %c12, %e_seq
+              buf.store.u32 %pkt, %c16, %e_pl
+              buf.store.u32 %pkt, %c20, %e_src
+              %rc = const 24
+            } else {
+              %rc = const -44
+            }
+          } else {
+            %rc = const -39
+          }
+        } else {
+          %rc = const -33
+        }
+      } else {
+        %rc = const -34
+      }
+    } else {
+      %rc = const -35
+    }
+  }
+
+  // ---------------- 2 = DECODE_AND_AUTH ----------------
+  %is_dec = i64.eq %op, %c2
+  if %is_dec {
+    %d_magic = buf.load.u32 %pkt, %c0
+    %d_ver = buf.load.u8 %pkt, %c4
+    %d_opc = buf.load.u8 %pkt, %c5
+    %d_cap = buf.load.u16 %pkt, %c6
+    %d_hop = buf.load.u16 %pkt, %c8
+    %d_rsv = buf.load.u16 %pkt, %c10
+    %d_seq = buf.load.u32 %pkt, %c12
+    %d_pl = buf.load.u32 %pkt, %c16
+    %d_src = buf.load.u32 %pkt, %c20
+
+    %d_len_ok = i64.ule %c24, %arg
+    %d_mg_ok = i64.eq %d_magic, %magic
+    %d_v_ok = i64.eq %d_ver, %c1
+    %d_rsv_ok = i64.eq %d_rsv, %c0
+    %d_hop_ok = i64.ule %d_hop, %c8
+    %d_cap_ok = i64.ule %d_cap, %cap_all
+    %d_pl_ok = i64.ule %d_pl, %max_payload
+    %d_end = i64.add %d_pl, %c24
+    %d_fit = i64.ule %d_end, %arg
+    %d_req_m1 = i64.sub %d_opc, %c1
+    %d_is_req = i64.ult %d_req_m1, %c7
+    %d_rep_m = i64.sub %d_opc, %reply_base
+    %d_is_rep = i64.ult %d_rep_m, %c7
+    %d_opc_ok = i64.or %d_is_req, %d_is_rep
+
+    %d_k1 = i64.and %d_len_ok, %d_mg_ok
+    %d_k2 = i64.and %d_k1, %d_v_ok
+    %d_k3 = i64.and %d_k2, %d_rsv_ok
+    %d_k4 = i64.and %d_k3, %d_hop_ok
+    %d_k5 = i64.and %d_k4, %d_cap_ok
+    %d_k6 = i64.and %d_k5, %d_pl_ok
+    %d_k7 = i64.and %d_k6, %d_fit
+    %d_ok = i64.and %d_k7, %d_opc_ok
+    if %d_ok {
+      // Required capability per request opcode (replies and PING require none).
+      let mut %d_need = 0
+      %d_o2 = i64.eq %d_opc, %c2
+      %d_o3 = i64.eq %d_opc, %c3
+      %d_o4 = i64.eq %d_opc, %c4
+      %d_o5 = i64.eq %d_opc, %c5
+      %d_o6 = i64.eq %d_opc, %c6
+      %d_o7 = i64.eq %d_opc, %c7
+      %d_rd = i64.or %d_o2, %d_o4
+      %d_wr = i64.or %d_o3, %d_o5
+      if %d_rd {
+        %d_need = const 0x01
+      }
+      if %d_wr {
+        %d_need = const 0x02
+      }
+      if %d_o6 {
+        %d_need = const 0x10
+      }
+      if %d_o7 {
+        %d_need = const 0x0A
+      }
+      %d_have = i64.and %d_cap, %d_need
+      %d_auth = i64.eq %d_have, %d_need
+      if %d_auth {
+        buf.store.u64 %io, %c0, %d_opc
+        buf.store.u64 %io, %c8, %d_cap
+        buf.store.u64 %io, %c16, %d_hop
+        buf.store.u64 %io, %c24, %d_seq
+        buf.store.u64 %io, %c32, %d_pl
+        buf.store.u64 %io, %c40, %d_src
+        %rc = const 0
+      } else {
+        %rc = const -30
+      }
+    } else {
+      %rc = const -31
+    }
+  }
+
+  // ---------------- 3 = DELEGATE_CAP ----------------
+  %is_del = i64.eq %op, %c3
+  if %is_del {
+    %g_parent = buf.load.u64 %io, %c0
+    %g_req = buf.load.u64 %io, %c8
+    %g_hops = buf.load.u64 %io, %c16
+    %g_p_ok = i64.ule %g_parent, %cap_all
+    %g_r_ok = i64.ule %g_req, %cap_all
+    %g_ok = i64.and %g_p_ok, %g_r_ok
+    if %g_ok {
+      %g_dbit = i64.and %g_parent, %c16
+      if %g_dbit {
+        %g_hops_ok = i64.ult %g_hops, %c8
+        if %g_hops_ok {
+          %g_child = i64.and %g_parent, %g_req
+          %g_next = i64.add %g_hops, %c1
+          buf.store.u64 %io, %c32, %g_child
+          buf.store.u64 %io, %c40, %g_next
+          %rc = const 0
+        } else {
+          %rc = const -32
+        }
+      } else {
+        %rc = const -30
+      }
+    } else {
+      %rc = const -34
+    }
+  }
+
+  ret %rc
+}
