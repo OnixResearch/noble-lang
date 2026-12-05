@@ -42,6 +42,13 @@ extern int64_t noble_os_cafs_engine_verified_rx(
     int64_t op,
     int64_t arg);
 
+/* Lean-proved Pure Noble SSA VirtIO 1.0 split-ring block engine (`.text.noble_verified` Slot 16). */
+extern int64_t noble_os_virtio_blk_ring_verified_rx(
+    uint8_t *vq_buf,
+    uint8_t *io_buf,
+    int64_t op,
+    int64_t arg);
+
 #define NOBLE_FS_ERR_NOT_MOUNTED     (-1)
 #define NOBLE_FS_ERR_INVALID_ARG     (-2)
 #define NOBLE_FS_ERR_NOT_FOUND       (-3)
@@ -166,6 +173,20 @@ static int blk_ct_eq32(const uint8_t a[32], const uint8_t b[32]) {
         diff |= (uint8_t)(a[i] ^ b[i]);
     }
     return diff == 0u;
+}
+
+static uint64_t cafs_rd_u64(const uint8_t *p) {
+    uint64_t v = 0ULL;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        v |= (uint64_t)p[i] << (8u * i);
+    }
+    return v;
+}
+
+static void cafs_wr_u64(uint8_t *p, uint64_t v) {
+    for (uint32_t i = 0u; i < 8u; i++) {
+        p[i] = (uint8_t)((v >> (8u * i)) & 0xFFu);
+    }
 }
 
 /* ============================================================================
@@ -300,19 +321,20 @@ typedef char blk_assert_common_sz[(sizeof(blk_virtio_common_cfg_t) == 56u) ? 1 :
 typedef char blk_assert_req_hdr_sz[(sizeof(blk_virtio_req_hdr_t) == 16u) ? 1 : -1];
 typedef char blk_assert_desc_sz[(sizeof(blk_virtq_desc_t) == 16u) ? 1 : -1];
 
+#define BLK_VQ_OP_BUILD_3DESC_CHAIN 1LL
+#define BLK_VQ_OP_VALIDATE_USED     2LL
+
 /* Static 4 KiB-aligned split virtqueue rings & DMA bounce buffers in .bss */
 static blk_virtq_desc_t     g_blk_desc[BLK_QSIZE] __attribute__((aligned(4096)));
 static blk_virtq_avail_t    g_blk_avail           __attribute__((aligned(4096)));
 static blk_virtq_used_t     g_blk_used            __attribute__((aligned(4096)));
+static uint8_t              g_blk_vq_state[4096]  __attribute__((aligned(64)));
 static blk_virtio_req_hdr_t g_blk_req_hdr         __attribute__((aligned(64)));
 static uint8_t              g_blk_bounce[512]     __attribute__((aligned(512)));
 static volatile uint8_t     g_blk_req_status      __attribute__((aligned(64)));
-static uint8_t              g_blk_owner[BLK_QSIZE]; /* 0 = CPU-owned, 1 = Device-owned */
 
 static volatile uint16_t   *g_blk_notify_mmio     = NULL;
 static uint16_t             g_blk_qsz             = 0u;
-static uint16_t             g_blk_avail_idx       = 0u;
-static uint16_t             g_blk_last_used_idx   = 0u;
 
 static uint32_t             g_blk_ready           = 0u;
 static uint64_t             g_blk_sectors         = 0ULL;
@@ -395,8 +417,7 @@ int noble_blk_init(noble_blk_log_fn log_fn) {
     g_blk_errors        = 0ULL;
     g_blk_notify_mmio   = NULL;
     g_blk_qsz           = 0u;
-    g_blk_avail_idx     = 0u;
-    g_blk_last_used_idx = 0u;
+    blk_memset(g_blk_vq_state, 0u, sizeof(g_blk_vq_state));
 
     int found = 0;
     uint8_t found_bus = 0u;
@@ -582,7 +603,8 @@ int noble_blk_init(noble_blk_log_fn log_fn) {
     blk_memset(g_blk_desc, 0u, sizeof(g_blk_desc));
     blk_memset(&g_blk_avail, 0u, sizeof(g_blk_avail));
     blk_memset(&g_blk_used, 0u, sizeof(g_blk_used));
-    blk_memset(g_blk_owner, 0u, sizeof(g_blk_owner)); /* All CPU-owned (0) */
+    blk_memset(g_blk_vq_state, 0u, sizeof(g_blk_vq_state));
+    cafs_wr_u64(g_blk_vq_state, (uint64_t)qsz);
 
     g_blk_avail.flags = BLK_VRING_AVAIL_F_NO_INT;
     blk_mfence();
@@ -658,8 +680,8 @@ static int blk_rw_sector_internal(uint64_t lba, uint8_t *buf512, int is_write) {
         g_blk_errors++;
         return -2;
     }
-    /* Enforce linear ownership: descriptor 0 must be CPU-owned (0) */
-    if (g_blk_owner[0] != 0u) {
+    /* Enforce linear ownership via Lean-proved vq state inflight_mask (bit 0) */
+    if ((cafs_rd_u64(g_blk_vq_state + 24u) & 1ULL) != 0ULL) {
         g_blk_errors++;
         return -3;
     }
@@ -675,33 +697,32 @@ static int blk_rw_sector_internal(uint64_t lba, uint8_t *buf512, int is_write) {
     }
     g_blk_req_status = 0xFFu;
 
-    /* Chain 3 descriptors: 0 (hdr) -> 1 (512B bounce) -> 2 (1B status) */
-    volatile blk_virtq_desc_t *desc = g_blk_desc;
-    desc[0].addr  = (uint64_t)(uintptr_t)&g_blk_req_hdr;
-    desc[0].len   = (uint32_t)sizeof(blk_virtio_req_hdr_t);
-    desc[0].flags = BLK_VRING_DESC_F_NEXT;
-    desc[0].next  = 1u;
+    /* Build 3-descriptor chain & publish avail entry via Lean-proved `os_virtio_blk_ring_exec` */
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    io[0] = 0ULL;
+    io[1] = (uint64_t)(uintptr_t)&g_blk_req_hdr;
+    io[2] = (uint64_t)(uintptr_t)&g_blk_bounce[0];
+    io[3] = (uint64_t)NOBLE_BLK_SECTOR_SIZE;
+    io[4] = (uint64_t)(uintptr_t)&g_blk_req_status;
+    io[5] = is_write ? 1ULL : 0ULL;
+    int64_t new_avail = noble_os_virtio_blk_ring_verified_rx(
+        g_blk_vq_state, (uint8_t *)io, BLK_VQ_OP_BUILD_3DESC_CHAIN, 0LL);
+    if (new_avail < 0LL) {
+        g_blk_errors++;
+        return -3;
+    }
 
-    desc[1].addr  = (uint64_t)(uintptr_t)&g_blk_bounce[0];
-    desc[1].len   = NOBLE_BLK_SECTOR_SIZE;
-    desc[1].flags = (uint16_t)(BLK_VRING_DESC_F_NEXT | (is_write ? 0u : BLK_VRING_DESC_F_WRITE));
-    desc[1].next  = 2u;
-
-    desc[2].addr  = (uint64_t)(uintptr_t)&g_blk_req_status;
-    desc[2].len   = 1u;
-    desc[2].flags = BLK_VRING_DESC_F_WRITE;
-    desc[2].next  = 0u;
-
-    /* Transfer ownership cpu -> device */
-    g_blk_owner[0] = 1u;
-
+    /* Sync verified descriptors & avail entry into hardware VirtIO DMA ring */
     uint16_t mask = (uint16_t)(g_blk_qsz - 1u);
-    uint16_t avail_slot = (uint16_t)(g_blk_avail_idx & mask);
+    uint16_t avail_slot = (uint16_t)(((uint64_t)(new_avail - 1LL)) & (uint64_t)mask);
+    blk_memcpy((void *)&g_blk_desc[0], g_blk_vq_state + 64u, 3u * sizeof(blk_virtq_desc_t));
     volatile blk_virtq_avail_t *avail = &g_blk_avail;
-    avail->ring[avail_slot] = 0u;
+    avail->ring[avail_slot] = (uint16_t)(
+        (uint16_t)g_blk_vq_state[1088u + (size_t)avail_slot * 2u] |
+        ((uint16_t)g_blk_vq_state[1088u + (size_t)avail_slot * 2u + 1u] << 8));
     blk_sfence();
-    g_blk_avail_idx++;
-    avail->idx = g_blk_avail_idx;
+    avail->idx = (uint16_t)new_avail;
     blk_mfence();
 
     /* Ring queue 0 doorbell via MMIO */
@@ -709,9 +730,12 @@ static int blk_rw_sector_internal(uint64_t lba, uint8_t *buf512, int is_write) {
 
     /* Bounded poll on used->idx */
     volatile blk_virtq_used_t *used = &g_blk_used;
+    uint64_t last_used = cafs_rd_u64(g_blk_vq_state + 16u);
+    uint16_t cur_used_u16 = (uint16_t)last_used;
     int completed = 0;
     for (uint32_t spin = 0u; spin < BLK_POLL_TIMEOUT_SPINS; spin++) {
-        if (used->idx != g_blk_last_used_idx) {
+        cur_used_u16 = used->idx;
+        if (cur_used_u16 != (uint16_t)last_used) {
             completed = 1;
             break;
         }
@@ -724,22 +748,18 @@ static int blk_rw_sector_internal(uint64_t lba, uint8_t *buf512, int is_write) {
     }
 
     blk_lfence();
-    uint16_t used_slot = (uint16_t)(g_blk_last_used_idx & mask);
-    uint32_t used_id = used->ring[used_slot].id;
-    g_blk_last_used_idx++;
-
-    if (used_id != 0u) {
+    /* Copy completed hardware used-ring entry and validate via Lean-proved `os_virtio_blk_ring_exec` */
+    uint16_t used_slot = (uint16_t)(last_used & (uint64_t)mask);
+    blk_virtq_used_elem_t uelem = used->ring[used_slot];
+    blk_memcpy(g_blk_vq_state + 1280u + (size_t)used_slot * 8u, &uelem, sizeof(uelem));
+    blk_memset(io, 0u, sizeof(io));
+    io[0] = last_used + (uint64_t)(uint16_t)(cur_used_u16 - (uint16_t)last_used);
+    io[1] = (uint64_t)g_blk_req_status;
+    int64_t vrc = noble_os_virtio_blk_ring_verified_rx(
+        g_blk_vq_state, (uint8_t *)io, BLK_VQ_OP_VALIDATE_USED, 0LL);
+    if (vrc != 0LL || io[4] != 0ULL) {
         g_blk_errors++;
-        return -5;
-    }
-
-    /* Transfer ownership device -> cpu */
-    g_blk_owner[0] = 0u;
-
-    uint8_t status = g_blk_req_status;
-    if (status != BLK_VIRTIO_S_OK) {
-        g_blk_errors++;
-        return -6;
+        return (vrc == -2LL) ? -6 : -5;
     }
 
     if (!is_write) {
@@ -840,20 +860,6 @@ static uint8_t  g_fs_sec_tmp[NOBLE_BLK_SECTOR_SIZE]     __attribute__((aligned(5
 static uint8_t  g_fs_last_write_b3[32];
 static uint32_t g_fs_mounted = 0u;
 static uint32_t g_fs_corrupt = 0u;
-
-static uint64_t cafs_rd_u64(const uint8_t *p) {
-    uint64_t v = 0ULL;
-    for (uint32_t i = 0u; i < 8u; i++) {
-        v |= (uint64_t)p[i] << (8u * i);
-    }
-    return v;
-}
-
-static void cafs_wr_u64(uint8_t *p, uint64_t v) {
-    for (uint32_t i = 0u; i < 8u; i++) {
-        p[i] = (uint8_t)((v >> (8u * i)) & 0xFFu);
-    }
-}
 
 static uint64_t cafs_fnv1a(const char *s, size_t n) {
     uint64_t h = 0xCBF29CE484222325ULL;
@@ -1302,8 +1308,9 @@ mod tests {
                     if sym.is_empty() {
                         continue;
                     }
-                    assert_eq!(
-                        sym, "noble_os_cafs_engine_verified_rx",
+                    assert!(
+                        sym == "noble_os_cafs_engine_verified_rx"
+                            || sym == "noble_os_virtio_blk_ring_verified_rx",
                         "unexpected undefined external symbol in unikernel_blk.o: `{sym}`"
                     );
                 }
@@ -1322,52 +1329,70 @@ mod tests {
         let blk_o = dir.join("unikernel_blk.o");
         let cafs_s = dir.join("os_cafs_engine.S");
         let cafs_o = dir.join("os_cafs_engine.o");
+        let vq_s = dir.join("os_virtio_blk_ring.S");
+        let vq_o = dir.join("os_virtio_blk_ring.o");
         let harness_c = dir.join("harness.c");
         let harness_bin = dir.join("harness");
 
         std::fs::write(&blk_h, NOBLE_BLK_H).expect("write unikernel_blk.h");
         std::fs::write(&blk_c, NOBLE_BLK_C).expect("write unikernel_blk.c");
 
-        /* Compile the REAL Lean-proved `os_cafs_engine.nssa` straight to x86-64 bytes! */
-        let cafs_nssa = include_str!("../../../kernels/os/os_cafs_engine.nssa");
-        let compiled = crate::store_world_emit::compile_store_world_ssa_with_sw_store(
-            cafs_nssa,
-            Some("os_cafs_engine_exec"),
-            None,
-        )
-        .expect("compile os_cafs_engine.nssa");
-        let extracted =
-            noble_pcc::pcc_elf::extract_elf_symbol_text(&compiled.elf_bytes, "os_cafs_engine_exec")
-                .expect("extract os_cafs_engine_exec .text");
-        let mut asm = String::from(
-            ".text\n.p2align 4\n.globl noble_os_cafs_engine_verified_rx\n\
-             .type noble_os_cafs_engine_verified_rx, @function\n\
-             noble_os_cafs_engine_verified_rx:\n",
-        );
-        for chunk in extracted.bytes.chunks(16) {
-            asm.push_str("  .byte ");
-            for (idx, b) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    asm.push_str(", ");
+        /* Compile the REAL Lean-proved `os_cafs_engine.nssa` + `os_virtio_blk_ring.nssa`! */
+        for (nssa_src, fn_name, sym_name, s_path, o_path) in [
+            (
+                include_str!("../../../kernels/os/os_cafs_engine.nssa"),
+                "os_cafs_engine_exec",
+                "noble_os_cafs_engine_verified_rx",
+                &cafs_s,
+                &cafs_o,
+            ),
+            (
+                include_str!("../../../kernels/os/os_virtio_blk_ring.nssa"),
+                "os_virtio_blk_ring_exec",
+                "noble_os_virtio_blk_ring_verified_rx",
+                &vq_s,
+                &vq_o,
+            ),
+        ] {
+            let compiled = crate::store_world_emit::compile_store_world_ssa_with_sw_store(
+                nssa_src,
+                Some(fn_name),
+                None,
+            )
+            .expect("compile embedded os blk/cafs nssa");
+            let extracted =
+                noble_pcc::pcc_elf::extract_elf_symbol_text(&compiled.elf_bytes, fn_name)
+                    .expect("extract symbol .text");
+            let mut asm = format!(
+                ".text\n.p2align 4\n.globl {sym_name}\n\
+                 .type {sym_name}, @function\n\
+                 {sym_name}:\n"
+            );
+            for chunk in extracted.bytes.chunks(16) {
+                asm.push_str("  .byte ");
+                for (idx, b) in chunk.iter().enumerate() {
+                    if idx > 0 {
+                        asm.push_str(", ");
+                    }
+                    asm.push_str(&format!("0x{b:02x}"));
                 }
-                asm.push_str(&format!("0x{b:02x}"));
+                asm.push('\n');
             }
-            asm.push('\n');
+            asm.push_str(".section .note.GNU-stack,\"\",@progbits\n");
+            std::fs::write(s_path, asm).expect("write kernel .S");
+            let asm_out = Command::new(&clang)
+                .args(["-c"])
+                .arg(s_path)
+                .args(["-o"])
+                .arg(o_path)
+                .output()
+                .expect("assemble kernel .S");
+            assert!(
+                asm_out.status.success(),
+                "assemble {sym_name} failed:\n{}",
+                String::from_utf8_lossy(&asm_out.stderr)
+            );
         }
-        asm.push_str(".section .note.GNU-stack,\"\",@progbits\n");
-        std::fs::write(&cafs_s, asm).expect("write os_cafs_engine.S");
-        let asm_out = Command::new(&clang)
-            .args(["-c"])
-            .arg(&cafs_s)
-            .args(["-o"])
-            .arg(&cafs_o)
-            .output()
-            .expect("assemble os_cafs_engine.S");
-        assert!(
-            asm_out.status.success(),
-            "assemble os_cafs_engine.S failed:\n{}",
-            String::from_utf8_lossy(&asm_out.stderr)
-        );
 
         let c_out = Command::new(&clang)
             .env("NIX_HARDENING_ENABLE", "")
@@ -1617,6 +1642,7 @@ int main(void) {
             .arg(&harness_c)
             .arg(&blk_o)
             .arg(&cafs_o)
+            .arg(&vq_o)
             .args(["-o"])
             .arg(&harness_bin)
             .output()

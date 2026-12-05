@@ -50,9 +50,9 @@ extern "C" {
 #define NOBLE_OS_MAX_FDS            16u
 #define NOBLE_OS_IPC_RING_CAP       16u
 #define NOBLE_OS_KV_LOOPBACK_CONN   7u
-#define NOBLE_OS_VERIFIED_SLOTS     14u
+#define NOBLE_OS_VERIFIED_SLOTS     18u
 
-/* Lean-proved Pure Noble SSA OS kernels (`.text.noble_verified` Slots 9 & 10). */
+/* Lean-proved Pure Noble SSA OS kernels (`.text.noble_verified` Slots 9, 10 & 17). */
 extern int64_t noble_os_cap_arena_verified_rx(
     uint8_t *arena_buf,
     uint8_t *io_buf,
@@ -60,6 +60,11 @@ extern int64_t noble_os_cap_arena_verified_rx(
     int64_t arg);
 extern int64_t noble_os_linear_ring_verified_rx(
     uint8_t *ring_buf,
+    uint8_t *io_buf,
+    int64_t op,
+    int64_t arg);
+extern int64_t noble_os_shell_parse_verified_rx(
+    uint8_t *line_buf,
     uint8_t *io_buf,
     int64_t op,
     int64_t arg);
@@ -407,17 +412,6 @@ static OS_COLD int os_streq_n(const char *a, size_t alen, const char *lit) {
         if (a[i] != lit[i]) {
             return 0;
         }
-    }
-    return 1;
-}
-
-static OS_COLD int os_starts_with(const char *s, const char *prefix) {
-    size_t i = 0u;
-    while (prefix[i] != '\0') {
-        if (s[i] != prefix[i]) {
-            return 0;
-        }
-        i++;
     }
     return 1;
 }
@@ -1258,42 +1252,31 @@ static int64_t kv_scheme_del_via_resp(const char *key) {
     return -2;
 }
 
+#define SHELL_OP_PARSE_CMD 1LL
+
 int noble_scheme_open(uint16_t caller_sip, const char *url, uint32_t req_rights) {
     if (url == NULL || (req_rights & ~NOBLE_CAP_RIGHT_ALL) != 0u) {
         return -1;
     }
-    int scheme = -1;
-    const char *path = "";
-    if (os_starts_with(url, "tty:")) {
-        scheme = (int)NOBLE_SCHEME_TTY;
-        path = url + 4u;
-    } else if (os_starts_with(url, "sys:")) {
-        scheme = (int)NOBLE_SCHEME_SYS;
-        path = url + 4u;
-    } else if (os_starts_with(url, "net:")) {
-        scheme = (int)NOBLE_SCHEME_NET;
-        path = url + 4u;
-    } else if (os_starts_with(url, "kv:")) {
-        scheme = (int)NOBLE_SCHEME_KV;
-        path = url + 3u;
-    } else if (os_starts_with(url, "proc:")) {
-        scheme = (int)NOBLE_SCHEME_PROC;
-        path = url + 5u;
-    } else if (os_starts_with(url, "blk:")) {
-        scheme = (int)NOBLE_SCHEME_BLK;
-        path = url + 4u;
-    } else if (os_starts_with(url, "fs:")) {
-        scheme = (int)NOBLE_SCHEME_FS;
-        path = url + 3u;
-    } else if (os_starts_with(url, "exec:")) {
-        scheme = (int)NOBLE_SCHEME_EXEC;
-        path = url + 5u;
-    } else if (os_starts_with(url, "mesh:")) {
-        scheme = (int)NOBLE_SCHEME_MESH;
-        path = url + 5u;
-    } else {
+    /* Parse `<scheme>:<path>` directly via Lean-proved `os_shell_parse_exec` (Slot 17). */
+    size_t ulen = os_strlen(url);
+    if (ulen == 0u || ulen > 250u) {
+        return -2;
+    }
+    uint8_t pbuf[256];
+    pbuf[0] = (uint8_t)'c';
+    pbuf[1] = (uint8_t)' ';
+    os_memcpy(pbuf + 2u, url, ulen);
+    uint64_t pio[8];
+    os_memset(pio, 0u, sizeof(pio));
+    (void)noble_os_shell_parse_verified_rx(pbuf, (uint8_t *)pio, SHELL_OP_PARSE_CMD, (int64_t)(ulen + 2u));
+    int64_t scheme = (int64_t)pio[3];
+    uint64_t path_off = pio[4];
+    if (scheme < 0LL || scheme >= (int64_t)NOBLE_OS_SCHEME_COUNT ||
+        path_off < 2ULL || path_off > (uint64_t)(ulen + 2u)) {
         return -2; /* Unknown scheme */
     }
+    const char *path = url + (size_t)(path_off - 2ULL);
 
     const noble_scheme_binding_t *bind = &g_schemes[scheme];
     if (!bind->active) {
@@ -1702,7 +1685,7 @@ static void shell_cat_url(os_writer_t *w, const char *url) {
     if (n < 0) {
         if (n == NOBLE_FS_ERR_CORRUPT) {
             ow_puts(w, "ERR_CAFS_CORRUPT\n");
-        } else if ((os_starts_with(url, "kv:") || os_starts_with(url, "fs:")) && n == -3) {
+        } else if ((url[0] == 'k' || url[0] == 'f') && n == -3) {
             ow_puts(w, "ERR not found\n");
         } else {
             ow_puts(w, "ERR read failed for ");
@@ -1717,41 +1700,39 @@ static void shell_cat_url(os_writer_t *w, const char *url) {
     }
 }
 
-static size_t split_tokens(
+static void os_split_arg_tail(
     const char *line,
-    size_t len,
-    const char *tok_ptr[4],
-    size_t tok_len[4]) {
-    size_t pos = 0u;
-    size_t ntok = 0u;
-    while (pos < len && ntok < 4u) {
-        while (pos < len && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\r' || line[pos] == '\n')) {
-            pos++;
-        }
-        if (pos >= len) {
-            break;
-        }
-        if (ntok == 2u && (os_streq_n(tok_ptr[0], tok_len[0], "set") ||
-                           os_streq_n(tok_ptr[0], tok_len[0], "write"))) {
-            /* Remainder of line is the value for `set <key> <val>` or `write <name> <content...>` */
-            size_t end = len;
-            while (end > pos && (line[end - 1u] == '\r' || line[end - 1u] == '\n')) {
-                end--;
-            }
-            tok_ptr[ntok] = line + pos;
-            tok_len[ntok] = end - pos;
-            ntok++;
-            break;
-        }
-        size_t start = pos;
-        while (pos < len && line[pos] != ' ' && line[pos] != '\t' && line[pos] != '\r' && line[pos] != '\n') {
-            pos++;
-        }
-        tok_ptr[ntok] = line + start;
-        tok_len[ntok] = pos - start;
-        ntok++;
+    size_t line_len,
+    size_t arg_off,
+    size_t arg_len,
+    const char **a1,
+    size_t *a1_len,
+    const char **rest,
+    size_t *rest_len) {
+    *a1 = NULL;
+    *a1_len = 0u;
+    *rest = NULL;
+    *rest_len = 0u;
+    if (arg_len == 0u || arg_off >= line_len) {
+        return;
     }
-    return ntok;
+    size_t p = arg_off;
+    while (p < line_len && (uint8_t)line[p] > 0x20u) {
+        p++;
+    }
+    *a1 = line + arg_off;
+    *a1_len = p - arg_off;
+    while (p < line_len && (line[p] == ' ' || line[p] == '\t')) {
+        p++;
+    }
+    size_t end = line_len;
+    while (end > p && (line[end - 1u] == '\r' || line[end - 1u] == '\n')) {
+        end--;
+    }
+    if (end > p) {
+        *rest = line + p;
+        *rest_len = end - p;
+    }
 }
 
 size_t noble_os_shell_exec_line(
@@ -1771,16 +1752,29 @@ size_t noble_os_shell_exec_line(
     os_writer_t w;
     ow_init(&w, out_buf, out_cap);
 
-    const char *tok_p[4];
-    size_t      tok_l[4];
-    size_t ntok = split_tokens(line, line_len, tok_p, tok_l);
-    if (ntok == 0u) {
+    /* Tokenize & classify command directly via Lean-proved `os_shell_parse_exec` (Slot 17). */
+    size_t plen = (line_len > 256u) ? 256u : line_len;
+    uint8_t pbuf[256];
+    if (plen > 0u) {
+        os_memcpy(pbuf, line, plen);
+    }
+    uint64_t pio[8];
+    os_memset(pio, 0u, sizeof(pio));
+    int64_t cmd_id = noble_os_shell_parse_verified_rx(pbuf, (uint8_t *)pio, SHELL_OP_PARSE_CMD, (int64_t)plen);
+    if (cmd_id == 0LL) {
         return 0u;
     }
 
+    const char *a1 = NULL;
+    size_t      a1_len = 0u;
+    const char *rest = NULL;
+    size_t      rest_len = 0u;
+    os_split_arg_tail(line, line_len, (size_t)pio[1], (size_t)pio[2], &a1, &a1_len, &rest, &rest_len);
+
     g_sips[4].calls++;
 
-    if (os_streq_n(tok_p[0], tok_l[0], "help")) {
+    switch (cmd_id) {
+    case 1: /* help */
         ow_puts(&w,
             "NobleOS 0.1.0 commands:\n"
             "  help                  - show commands and schemes\n"
@@ -1808,77 +1802,12 @@ size_t noble_os_shell_exec_line(
             "  shutdown | halt       - cleanly power off the VM\n"
             "Schemes: tty: sys: net: kv: proc: blk: fs: exec: mesh:\n");
         return w.len;
-    }
 
-    if (os_streq_n(tok_p[0], tok_l[0], "uname")) {
-        ow_puts(&w, "NobleOS 0.1.0 x86_64 PVH Ring-0 PCC-SIP (14 verified kernels, 9 SIPs, Lean-proved cap-arena + linear-ring + CAFS + sip-exec + mesh-proto)\n");
-        return w.len;
-    }
-
-    if (os_streq_n(tok_p[0], tok_l[0], "ls")) {
-        shell_cat_url(&w, "fs:");
-        return w.len;
-    }
-
-    if (os_streq_n(tok_p[0], tok_l[0], "write")) {
-        if (ntok < 3u || tok_l[1] == 0u || tok_l[1] > NOBLE_CAFS_MAX_NAME_LEN) {
-            ow_puts(&w, "ERR usage: write <name> <content>\n");
-            return w.len;
-        }
-        char url[128];
-        url[0] = 'f'; url[1] = 's'; url[2] = ':';
-        os_memcpy(url + 3u, tok_p[1], tok_l[1]);
-        url[3u + tok_l[1]] = '\0';
-        int fd = noble_scheme_open(4u, url, NOBLE_CAP_RIGHT_WRITE);
-        if (fd < 0) {
-            ow_puts(&w, "ERR cannot open fs: scheme\n");
-            return w.len;
-        }
-        int64_t wn = noble_scheme_write(fd, (const uint8_t *)tok_p[2], tok_l[2]);
-        (void)noble_scheme_close(fd);
-        if (wn < 0) {
-            ow_puts(&w, "ERR fs write failed\n");
-        } else {
-            uint8_t b3[32];
-            noble_fs_get_last_write_blake3(b3);
-            ow_puts(&w, "OK ");
-            ow_raw(&w, tok_p[1], tok_l[1]);
-            ow_putc(&w, ' ');
-            ow_u64(&w, (uint64_t)wn);
-            ow_puts(&w, "B blake3=");
-            ow_hex_bytes(&w, b3, 32u);
-            ow_putc(&w, '\n');
-        }
-        return w.len;
-    }
-
-    if (os_streq_n(tok_p[0], tok_l[0], "mkfs")) {
-        g_sips[6].calls++;
-        int mrc = noble_fs_mkfs();
-        if (mrc != 0) {
-            ow_puts(&w, "ERR mkfs failed\n");
-        } else {
-            g_sips[6].status = "running";
-            noble_fs_stats_t fst;
-            noble_fs_get_stats(&fst);
-            ow_puts(&w, "OK mkfs total_blocks=");
-            ow_u64(&w, fst.total_blocks);
-            ow_puts(&w, " data_start=16\n");
-        }
-        return w.len;
-    }
-
-    if (os_streq_n(tok_p[0], tok_l[0], "ps")) {
+    case 2: /* ps */
         shell_cat_url(&w, "proc:list");
         return w.len;
-    }
 
-    if (os_streq_n(tok_p[0], tok_l[0], "mem")) {
-        shell_cat_url(&w, "sys:mem");
-        return w.len;
-    }
-
-    if (os_streq_n(tok_p[0], tok_l[0], "schemes")) {
+    case 3: /* schemes */
         ow_puts(&w, "SCHEME PROVIDER_SIP CAP_SLOT RIGHTS\n");
         for (uint32_t i = 0u; i < NOBLE_OS_SCHEME_COUNT; i++) {
             const noble_scheme_binding_t *sb = &g_schemes[i];
@@ -1904,9 +1833,174 @@ size_t noble_os_shell_exec_line(
             ow_puts(&w, "\n");
         }
         return w.len;
+
+    case 4: /* mem */
+        shell_cat_url(&w, "sys:mem");
+        return w.len;
+
+    case 5: /* ls */
+        shell_cat_url(&w, "fs:");
+        return w.len;
+
+    case 6: { /* cat */
+        if (a1_len == 0u || a1_len >= 128u) {
+            ow_puts(&w, "ERR usage: cat <scheme:path>\n");
+            return w.len;
+        }
+        char url[128];
+        os_memcpy(url, a1, a1_len);
+        url[a1_len] = '\0';
+        shell_cat_url(&w, url);
+        return w.len;
     }
 
-    if (os_streq_n(tok_p[0], tok_l[0], "caps")) {
+    case 7: { /* write */
+        if (a1_len == 0u || rest_len == 0u || a1_len > NOBLE_CAFS_MAX_NAME_LEN) {
+            ow_puts(&w, "ERR usage: write <name> <content>\n");
+            return w.len;
+        }
+        char url[128];
+        url[0] = 'f'; url[1] = 's'; url[2] = ':';
+        os_memcpy(url + 3u, a1, a1_len);
+        url[3u + a1_len] = '\0';
+        int fd = noble_scheme_open(4u, url, NOBLE_CAP_RIGHT_WRITE);
+        if (fd < 0) {
+            ow_puts(&w, "ERR cannot open fs: scheme\n");
+            return w.len;
+        }
+        int64_t wn = noble_scheme_write(fd, (const uint8_t *)rest, rest_len);
+        (void)noble_scheme_close(fd);
+        if (wn < 0) {
+            ow_puts(&w, "ERR fs write failed\n");
+        } else {
+            uint8_t b3[32];
+            noble_fs_get_last_write_blake3(b3);
+            ow_puts(&w, "OK ");
+            ow_raw(&w, a1, a1_len);
+            ow_putc(&w, ' ');
+            ow_u64(&w, (uint64_t)wn);
+            ow_puts(&w, "B blake3=");
+            ow_hex_bytes(&w, b3, 32u);
+            ow_putc(&w, '\n');
+        }
+        return w.len;
+    }
+
+    case 8: { /* mkfs */
+        g_sips[6].calls++;
+        int mrc = noble_fs_mkfs();
+        if (mrc != 0) {
+            ow_puts(&w, "ERR mkfs failed\n");
+        } else {
+            g_sips[6].status = "running";
+            noble_fs_stats_t fst;
+            noble_fs_get_stats(&fst);
+            ow_puts(&w, "OK mkfs total_blocks=");
+            ow_u64(&w, fst.total_blocks);
+            ow_puts(&w, " data_start=16\n");
+        }
+        return w.len;
+    }
+
+    case 9: { /* get */
+        if (a1_len == 0u || a1_len >= 120u) {
+            ow_puts(&w, "ERR usage: get <key>\n");
+            return w.len;
+        }
+        char url[128];
+        url[0] = 'k'; url[1] = 'v'; url[2] = ':';
+        os_memcpy(url + 3u, a1, a1_len);
+        url[3u + a1_len] = '\0';
+        shell_cat_url(&w, url);
+        return w.len;
+    }
+
+    case 10: { /* set */
+        if (a1_len == 0u || rest_len == 0u || a1_len >= 120u) {
+            ow_puts(&w, "ERR usage: set <key> <val>\n");
+            return w.len;
+        }
+        char url[128];
+        url[0] = 'k'; url[1] = 'v'; url[2] = ':';
+        os_memcpy(url + 3u, a1, a1_len);
+        url[3u + a1_len] = '\0';
+        int fd = noble_scheme_open(4u, url, NOBLE_CAP_RIGHT_WRITE);
+        if (fd < 0) {
+            ow_puts(&w, "ERR cannot open kv: scheme\n");
+            return w.len;
+        }
+        int64_t wn = noble_scheme_write(fd, (const uint8_t *)rest, rest_len);
+        (void)noble_scheme_close(fd);
+        if (wn < 0) {
+            ow_puts(&w, "ERR kv write failed\n");
+        } else {
+            ow_puts(&w, "OK\n");
+        }
+        return w.len;
+    }
+
+    case 11: { /* del */
+        if (a1_len == 0u || a1_len >= 120u) {
+            ow_puts(&w, "ERR usage: del <key>\n");
+            return w.len;
+        }
+        char key[128];
+        os_memcpy(key, a1, a1_len);
+        key[a1_len] = '\0';
+        g_sips[3].calls++;
+        int64_t drc = kv_scheme_del_via_resp(key);
+        if (drc < 0) {
+            ow_puts(&w, "ERR del failed\n");
+        } else {
+            ow_u64(&w, (uint64_t)drc);
+            ow_putc(&w, '\n');
+        }
+        return w.len;
+    }
+
+    case 12: /* spawn */
+    case 13: /* step */
+    case 14: /* hotswap */
+    case 15: { /* mesh */
+        int mesh_handled = 0;
+        size_t mlen = noble_mesh_shell_exec(line, line_len, out_buf, out_cap, &mesh_handled);
+        if (mesh_handled) {
+            g_sips[(cmd_id == 15LL) ? 8u : 7u].calls++;
+            return mlen;
+        }
+        break;
+    }
+
+    case 16: /* shutdown */
+        ow_puts(&w, "NobleOS shutting down...\n");
+        if (out_shutdown != NULL) {
+            *out_shutdown = 1;
+        }
+        return w.len;
+
+    default:
+        break;
+    }
+
+    /* Secondary commands not in the 16-verb core table (`uname`, `caps`, `verify`, `uptime`,
+     * `halt`, `exit`, `quit`, `freeze`, `sips`, `registry`). */
+    size_t vs = 0u;
+    while (vs < line_len && (uint8_t)line[vs] <= 0x20u) {
+        vs++;
+    }
+    size_t ve = vs;
+    while (ve < line_len && (uint8_t)line[ve] > 0x20u) {
+        ve++;
+    }
+    const char *verb = line + vs;
+    size_t vlen = ve - vs;
+
+    if (os_streq_n(verb, vlen, "uname")) {
+        ow_puts(&w, "NobleOS 0.1.0 x86_64 PVH Ring-0 PCC-SIP (18 verified kernels, 9 SIPs, 9 Lean-proved Noble SSA OS engines)\n");
+        return w.len;
+    }
+
+    if (os_streq_n(verb, vlen, "caps")) {
         ow_puts(&w, "SLOT GEN OWNER ARENA RIGHTS\n");
         for (uint32_t i = 0u; i < NOBLE_OS_MAX_CAPS; i++) {
             const uint8_t *slot_p = g_cap_arena_buf + 64u + (size_t)i * 32u;
@@ -1927,75 +2021,7 @@ size_t noble_os_shell_exec_line(
         return w.len;
     }
 
-    if (os_streq_n(tok_p[0], tok_l[0], "cat")) {
-        if (ntok < 2u || tok_l[1] >= 128u) {
-            ow_puts(&w, "ERR usage: cat <scheme:path>\n");
-            return w.len;
-        }
-        char url[128];
-        os_memcpy(url, tok_p[1], tok_l[1]);
-        url[tok_l[1]] = '\0';
-        shell_cat_url(&w, url);
-        return w.len;
-    }
-
-    if (os_streq_n(tok_p[0], tok_l[0], "set")) {
-        if (ntok < 3u || tok_l[1] >= 120u) {
-            ow_puts(&w, "ERR usage: set <key> <val>\n");
-            return w.len;
-        }
-        char url[128];
-        url[0] = 'k'; url[1] = 'v'; url[2] = ':';
-        os_memcpy(url + 3u, tok_p[1], tok_l[1]);
-        url[3u + tok_l[1]] = '\0';
-        int fd = noble_scheme_open(4u, url, NOBLE_CAP_RIGHT_WRITE);
-        if (fd < 0) {
-            ow_puts(&w, "ERR cannot open kv: scheme\n");
-            return w.len;
-        }
-        int64_t wn = noble_scheme_write(fd, (const uint8_t *)tok_p[2], tok_l[2]);
-        (void)noble_scheme_close(fd);
-        if (wn < 0) {
-            ow_puts(&w, "ERR kv write failed\n");
-        } else {
-            ow_puts(&w, "OK\n");
-        }
-        return w.len;
-    }
-
-    if (os_streq_n(tok_p[0], tok_l[0], "get")) {
-        if (ntok < 2u || tok_l[1] >= 120u) {
-            ow_puts(&w, "ERR usage: get <key>\n");
-            return w.len;
-        }
-        char url[128];
-        url[0] = 'k'; url[1] = 'v'; url[2] = ':';
-        os_memcpy(url + 3u, tok_p[1], tok_l[1]);
-        url[3u + tok_l[1]] = '\0';
-        shell_cat_url(&w, url);
-        return w.len;
-    }
-
-    if (os_streq_n(tok_p[0], tok_l[0], "del")) {
-        if (ntok < 2u || tok_l[1] >= 120u) {
-            ow_puts(&w, "ERR usage: del <key>\n");
-            return w.len;
-        }
-        char key[128];
-        os_memcpy(key, tok_p[1], tok_l[1]);
-        key[tok_l[1]] = '\0';
-        g_sips[3].calls++;
-        int64_t drc = kv_scheme_del_via_resp(key);
-        if (drc < 0) {
-            ow_puts(&w, "ERR del failed\n");
-        } else {
-            ow_u64(&w, (uint64_t)drc);
-            ow_putc(&w, '\n');
-        }
-        return w.len;
-    }
-
-    if (os_streq_n(tok_p[0], tok_l[0], "verify")) {
+    if (os_streq_n(verb, vlen, "verify")) {
         static const char *const k_slot_names[NOBLE_OS_VERIFIED_SLOTS] = {
             "resp_index_lf_avx512",
             "fnv1a_hash_u8",
@@ -2010,9 +2036,13 @@ size_t noble_os_shell_exec_line(
             "os_linear_ring_exec",
             "os_cafs_engine_exec",
             "os_sip_exec_step",
-            "os_mesh_proto_exec"
+            "os_mesh_proto_exec",
+            "os_net_frame_exec",
+            "os_kv_engine_exec",
+            "os_virtio_blk_ring_exec",
+            "os_shell_parse_exec"
         };
-        ow_puts(&w, "verified_slots=14/14 verified_exec_bytes=");
+        ow_puts(&w, "verified_slots=18/18 verified_exec_bytes=");
         ow_u64(&w, g_boot_info.verified_exec_bytes);
         ow_puts(&w, " idt_entries=");
         ow_u64(&w, (uint64_t)g_idt_entries);
@@ -2035,7 +2065,7 @@ size_t noble_os_shell_exec_line(
         return w.len;
     }
 
-    if (os_streq_n(tok_p[0], tok_l[0], "uptime")) {
+    if (os_streq_n(verb, vlen, "uptime")) {
         ow_puts(&w, "uptime_ms=");
         ow_u64(&w, noble_os_uptime_ms());
         ow_puts(&w, " tsc=");
@@ -2046,7 +2076,7 @@ size_t noble_os_shell_exec_line(
         return w.len;
     }
 
-    if (os_streq_n(tok_p[0], tok_l[0], "shutdown") || os_streq_n(tok_p[0], tok_l[0], "halt")) {
+    if (os_streq_n(verb, vlen, "halt")) {
         ow_puts(&w, "NobleOS shutting down...\n");
         if (out_shutdown != NULL) {
             *out_shutdown = 1;
@@ -2054,7 +2084,7 @@ size_t noble_os_shell_exec_line(
         return w.len;
     }
 
-    if (os_streq_n(tok_p[0], tok_l[0], "exit") || os_streq_n(tok_p[0], tok_l[0], "quit")) {
+    if (os_streq_n(verb, vlen, "exit") || os_streq_n(verb, vlen, "quit")) {
         if (is_tcp) {
             ow_puts(&w, "bye\n");
             if (out_close != NULL) {
@@ -2070,17 +2100,13 @@ size_t noble_os_shell_exec_line(
         int mesh_handled = 0;
         size_t mlen = noble_mesh_shell_exec(line, line_len, out_buf, out_cap, &mesh_handled);
         if (mesh_handled) {
-            if (os_streq_n(tok_p[0], tok_l[0], "mesh")) {
-                g_sips[8].calls++;
-            } else {
-                g_sips[7].calls++;
-            }
+            g_sips[7].calls++;
             return mlen;
         }
     }
 
     ow_puts(&w, "ERR unknown command: ");
-    ow_raw(&w, tok_p[0], tok_l[0]);
+    ow_raw(&w, verb, vlen);
     ow_puts(&w, " (try 'help')\n");
     return w.len;
 }
@@ -2266,7 +2292,7 @@ void noble_os_init(const noble_os_boot_info_t *info) {
     {
         noble_mesh_init_t mi;
         os_memset(&mi, 0u, sizeof(mi));
-        for (uint32_t i = 0u; i < NOBLE_OS_VERIFIED_SLOTS; i++) {
+        for (uint32_t i = 0u; i < NOBLE_EXEC_REGISTRY_SLOTS; i++) {
             mi.slot_rx_ptrs[i] = g_boot_info.slot_rx_ptrs[i];
             mi.slot_rx_lens[i] = g_boot_info.slot_rx_lens[i];
             mi.slot_hashes[i]  = (info != NULL && info->slot_hashes[i] != NULL) ? g_slot_hashes_copy[i] : NULL;
@@ -2297,7 +2323,7 @@ void noble_os_init(const noble_os_boot_info_t *info) {
     ow_u64(&w, (uint64_t)g_boot_info.verified_kernels_count);
     ow_puts(&w, ",\"verified_exec_bytes\":");
     ow_u64(&w, g_boot_info.verified_exec_bytes);
-    ow_puts(&w, ",\"noble_os_pcc_engines\":[\"os_cap_arena\",\"os_linear_ring\",\"os_cafs_engine\",\"os_sip_exec\",\"os_mesh_proto\"]");
+    ow_puts(&w, ",\"noble_os_pcc_engines\":[\"os_cap_arena\",\"os_linear_ring\",\"os_cafs_engine\",\"os_sip_exec\",\"os_mesh_proto\",\"os_net_frame\",\"os_kv_engine\",\"os_virtio_blk_ring\",\"os_shell_parse\"]");
     ow_puts(&w, ",\"arena_disjoint_ok\":");
     ow_u64(&w, (uint64_t)g_arena_disjoint_ok);
     ow_puts(&w, ",\"shell_tcp_port\":");

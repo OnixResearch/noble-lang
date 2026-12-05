@@ -137,6 +137,16 @@ void noble_resp_on_close(uint32_t conn_id);
 /* Copies a snapshot of live engine telemetry into `out_stats`. */
 void noble_resp_get_stats(noble_resp_stats_t *out_stats);
 
+#ifdef NOBLE_OS_MODE
+/* Lean-proved Pure Noble SSA 32-slot open-addressing KV store engine
+ * (`.text.noble_verified` Slot 15, `kernels/os/os_kv_engine.nssa`). */
+extern int64_t noble_os_kv_engine_verified_rx(
+    uint8_t *tbl,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
+#endif
+
 #ifdef __cplusplus
 }
 #endif
@@ -202,6 +212,31 @@ typedef struct {
 } noble_resp_arg_t;
 
 static noble_resp_conn_t  g_conns[NOBLE_RESP_MAX_CONNS];
+#ifdef NOBLE_OS_MODE
+#define OS_KV_OP_GET        1LL
+#define OS_KV_OP_SET        2LL
+#define OS_KV_OP_DEL        3LL
+#define OS_KV_LONG_SLOTS    8u
+#define OS_KV_LONG_MAX_KEY  64u
+#define OS_KV_LONG_MAX_VAL  256u
+
+typedef struct {
+    uint8_t  used;
+    uint8_t  _pad[3];
+    uint32_t key_len;
+    uint32_t val_len;
+    uint32_t _pad2;
+    uint64_t hash;
+    uint8_t  key[OS_KV_LONG_MAX_KEY];
+    uint8_t  val[OS_KV_LONG_MAX_VAL];
+} os_kv_long_slot_t;
+
+static uint8_t            g_os_kv_tbl[4096] __attribute__((aligned(64)));
+static uint8_t            g_os_kv_val_buf[16];
+static os_kv_long_slot_t  g_os_kv_long[OS_KV_LONG_SLOTS];
+static uint32_t           g_os_kv_long_live;
+static uint32_t           g_live_keys;
+#else
 static noble_kv_slot_t    g_kv_table[NOBLE_KV_SLOTS];
 static noble_kv_slot_t    g_kv_rehash_tmp[NOBLE_KV_SLOTS];
 static uint8_t            g_kv_slabs[2][NOBLE_KV_SEMISPACE_BYTES];
@@ -209,6 +244,7 @@ static uint8_t            g_active_space;
 static uint32_t           g_slab_used;
 static uint32_t           g_live_keys;
 static uint32_t           g_tombstones;
+#endif
 
 static noble_resp_arg_t   g_parsed_args[NOBLE_RESP_MAX_ARGS];
 static uint8_t            g_info_scratch[1024];
@@ -582,6 +618,150 @@ static int kv_key_eq(const uint8_t *a, const uint8_t *b, size_t len) {
 #endif
 }
 
+#ifdef NOBLE_OS_MODE
+static void os_kv_pack16(const uint8_t *p, size_t n, uint64_t *w0, uint64_t *w1) {
+    uint64_t a = 0ULL;
+    uint64_t b = 0ULL;
+    for (size_t i = 0u; i < n && i < 16u; i++) {
+        if (i < 8u) {
+            a |= (uint64_t)p[i] << (8u * i);
+        } else {
+            b |= (uint64_t)p[i] << (8u * (i - 8u));
+        }
+    }
+    *w0 = a;
+    *w1 = b;
+}
+
+static void os_kv_unpack16(uint64_t w0, uint64_t w1, uint8_t out[16]) {
+    for (size_t i = 0u; i < 8u; i++) {
+        out[i]      = (uint8_t)((w0 >> (8u * i)) & 0xFFu);
+        out[i + 8u] = (uint8_t)((w1 >> (8u * i)) & 0xFFu);
+    }
+}
+
+static void os_kv_sync_live_count(void) {
+    uint64_t tbl_cnt = 0ULL;
+    for (size_t i = 0u; i < 8u; i++) {
+        tbl_cnt |= (uint64_t)g_os_kv_tbl[i] << (8u * i);
+    }
+    g_live_keys = (uint32_t)tbl_cnt + g_os_kv_long_live;
+    g_stats.live_keys = (uint64_t)g_live_keys;
+}
+
+static int os_kv_long_del(const uint8_t *key, size_t key_len, uint64_t hash) {
+    for (uint32_t i = 0u; i < OS_KV_LONG_SLOTS; i++) {
+        if (g_os_kv_long[i].used && g_os_kv_long[i].hash == hash &&
+            (size_t)g_os_kv_long[i].key_len == key_len &&
+            kv_key_eq(g_os_kv_long[i].key, key, key_len)) {
+            g_os_kv_long[i].used = 0u;
+            if (g_os_kv_long_live > 0u) {
+                g_os_kv_long_live--;
+            }
+            os_kv_sync_live_count();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int kv_set(const uint8_t *key, size_t key_len, const uint8_t *val, size_t val_len) {
+    uint64_t hash = kv_fnv1a_64(key, key_len);
+    if (key_len >= 1u && key_len <= 16u && val_len <= 16u) {
+        (void)os_kv_long_del(key, key_len, hash);
+        uint64_t io[8];
+        resp_memset(io, 0u, sizeof(io));
+        io[0] = hash;
+        io[1] = (uint64_t)key_len;
+        os_kv_pack16(key, key_len, &io[2], &io[3]);
+        io[4] = (uint64_t)val_len;
+        os_kv_pack16(val, val_len, &io[5], &io[6]);
+        int64_t rc = noble_os_kv_engine_verified_rx(g_os_kv_tbl, (uint8_t *)io, OS_KV_OP_SET, 0LL);
+        os_kv_sync_live_count();
+        return (rc == 0LL) ? 1 : 0;
+    }
+    if (key_len > OS_KV_LONG_MAX_KEY || val_len > OS_KV_LONG_MAX_VAL) {
+        return 0;
+    }
+    if (key_len >= 1u && key_len <= 16u) {
+        uint64_t dio[8];
+        resp_memset(dio, 0u, sizeof(dio));
+        dio[0] = hash;
+        dio[1] = (uint64_t)key_len;
+        os_kv_pack16(key, key_len, &dio[2], &dio[3]);
+        (void)noble_os_kv_engine_verified_rx(g_os_kv_tbl, (uint8_t *)dio, OS_KV_OP_DEL, 0LL);
+    }
+    uint32_t free_idx = OS_KV_LONG_SLOTS;
+    for (uint32_t i = 0u; i < OS_KV_LONG_SLOTS; i++) {
+        if (g_os_kv_long[i].used && g_os_kv_long[i].hash == hash &&
+            (size_t)g_os_kv_long[i].key_len == key_len &&
+            kv_key_eq(g_os_kv_long[i].key, key, key_len)) {
+            resp_memcpy(g_os_kv_long[i].val, val, val_len);
+            g_os_kv_long[i].val_len = (uint32_t)val_len;
+            os_kv_sync_live_count();
+            return 1;
+        }
+        if (!g_os_kv_long[i].used && free_idx == OS_KV_LONG_SLOTS) {
+            free_idx = i;
+        }
+    }
+    if (free_idx == OS_KV_LONG_SLOTS) {
+        return 0;
+    }
+    g_os_kv_long[free_idx].used = 1u;
+    g_os_kv_long[free_idx].hash = hash;
+    g_os_kv_long[free_idx].key_len = (uint32_t)key_len;
+    g_os_kv_long[free_idx].val_len = (uint32_t)val_len;
+    resp_memcpy(g_os_kv_long[free_idx].key, key, key_len);
+    resp_memcpy(g_os_kv_long[free_idx].val, val, val_len);
+    g_os_kv_long_live++;
+    os_kv_sync_live_count();
+    return 1;
+}
+
+static int kv_get(const uint8_t *key, size_t key_len, const uint8_t **out_val, size_t *out_len) {
+    uint64_t hash = kv_fnv1a_64(key, key_len);
+    if (key_len >= 1u && key_len <= 16u) {
+        uint64_t io[8];
+        resp_memset(io, 0u, sizeof(io));
+        io[0] = hash;
+        io[1] = (uint64_t)key_len;
+        os_kv_pack16(key, key_len, &io[2], &io[3]);
+        if (noble_os_kv_engine_verified_rx(g_os_kv_tbl, (uint8_t *)io, OS_KV_OP_GET, 0LL) == 0LL) {
+            os_kv_unpack16(io[5], io[6], g_os_kv_val_buf);
+            *out_val = g_os_kv_val_buf;
+            *out_len = (size_t)io[4];
+            return 1;
+        }
+    }
+    for (uint32_t i = 0u; i < OS_KV_LONG_SLOTS; i++) {
+        if (g_os_kv_long[i].used && g_os_kv_long[i].hash == hash &&
+            (size_t)g_os_kv_long[i].key_len == key_len &&
+            kv_key_eq(g_os_kv_long[i].key, key, key_len)) {
+            *out_val = g_os_kv_long[i].val;
+            *out_len = (size_t)g_os_kv_long[i].val_len;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int kv_del(const uint8_t *key, size_t key_len) {
+    uint64_t hash = kv_fnv1a_64(key, key_len);
+    if (key_len >= 1u && key_len <= 16u) {
+        uint64_t io[8];
+        resp_memset(io, 0u, sizeof(io));
+        io[0] = hash;
+        io[1] = (uint64_t)key_len;
+        os_kv_pack16(key, key_len, &io[2], &io[3]);
+        if (noble_os_kv_engine_verified_rx(g_os_kv_tbl, (uint8_t *)io, OS_KV_OP_DEL, 0LL) == 0LL) {
+            os_kv_sync_live_count();
+            return 1;
+        }
+    }
+    return os_kv_long_del(key, key_len, hash);
+}
+#else
 static void kv_compact_semispace(void) {
     uint8_t next_space = (uint8_t)(g_active_space ^ 1u);
     uint8_t *dst = g_kv_slabs[next_space];
@@ -805,6 +985,7 @@ static int kv_del(const uint8_t *key, size_t key_len) {
     g_stats.live_keys = (uint64_t)g_live_keys;
     return 1;
 }
+#endif
 
 /* ============================================================================
  * RESP2 Wire Writers (zero libc, strict bounds checking)
@@ -1434,11 +1615,18 @@ void noble_resp_engine_init(
     noble_k1_scan_fn k1_opt_fn,
     int is_verified_indexer) {
     resp_memset(g_conns, 0u, sizeof(g_conns));
+#ifdef NOBLE_OS_MODE
+    resp_memset(g_os_kv_tbl, 0u, sizeof(g_os_kv_tbl));
+    resp_memset(g_os_kv_long, 0u, sizeof(g_os_kv_long));
+    g_os_kv_long_live = 0u;
+    g_live_keys = 0u;
+#else
     resp_memset(g_kv_table, 0u, sizeof(g_kv_table));
     g_active_space = 0u;
     g_slab_used = 0u;
     g_live_keys = 0u;
     g_tombstones = 0u;
+#endif
     g_k1_out_stats[0] = 0;
     g_k1_out_stats[1] = 0;
     g_resp_index_fn = resp_index_fn;

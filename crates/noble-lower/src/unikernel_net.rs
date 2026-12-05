@@ -245,6 +245,14 @@ void noble_net_get_udp_stats(
     uint64_t *udp_tx,
     uint64_t *udp_bad,
     uint64_t *arp_learned);
+
+/* Lean-proved Pure Noble SSA Ethernet/ARP/IPv4/ICMP/TCP/UDP frame classifier &
+ * canonical UDP/IPv4/Eth TX header builder (`.text.noble_verified` Slot 14). */
+extern int64_t noble_os_net_frame_verified_rx(
+    uint8_t *pkt,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
 #endif
 
 #endif /* NOBLE_UNIKERNEL_NET_H */
@@ -481,6 +489,14 @@ void noble_net_get_udp_stats(
     uint64_t *udp_tx,
     uint64_t *udp_bad,
     uint64_t *arp_learned);
+
+/* Lean-proved Pure Noble SSA Ethernet/ARP/IPv4/ICMP/TCP/UDP frame classifier &
+ * canonical UDP/IPv4/Eth TX header builder (`.text.noble_verified` Slot 14). */
+extern int64_t noble_os_net_frame_verified_rx(
+    uint8_t *pkt,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
 #endif
 
 #endif /* NOBLE_UNIKERNEL_NET_H */
@@ -645,7 +661,12 @@ static uint16_t tcp_ipv4_csum(
 #define NOBLE_ETH_FRAME_MAX   1536u
 
 static uint8_t g_tx_scratch[NOBLE_TX_SCRATCH_CAP];
+#ifdef NOBLE_OS_MODE
+static uint8_t g_eth_tx_frame[2048] __attribute__((aligned(64)));
+static uint8_t g_net_rx_cls_buf[2048] __attribute__((aligned(64)));
+#else
 static uint8_t g_eth_tx_frame[NOBLE_ETH_FRAME_MAX];
+#endif
 static int g_rx_want_close = 0;
 static int g_rx_want_shutdown = 0;
 static noble_tcp_close_cb g_global_close_cb = NULL;
@@ -970,10 +991,14 @@ static void handle_arp(
     size_t frame_len,
     noble_emit_frame_fn emit_frame,
     void *emit_ctx) {
+#ifdef NOBLE_OS_MODE
+    (void)frame_len;
+#else
     if (frame_len < ETH_HDR_LEN + ARP_PKT_LEN) {
         st->rx_bad_frames++;
         return;
     }
+#endif
     const uint8_t *arp = frame + ETH_HDR_LEN;
     uint16_t htype = rd_be16(arp + 0u);
     uint16_t ptype = rd_be16(arp + 2u);
@@ -1026,10 +1051,12 @@ static void handle_icmp(
     size_t icmp_len,
     noble_emit_frame_fn emit_frame,
     void *emit_ctx) {
+#ifndef NOBLE_OS_MODE
     if (icmp_len < 8u) {
         st->rx_bad_frames++;
         return;
     }
+#endif
     if (noble_cksum16(icmp, icmp_len, 0u) != 0u) {
         st->rx_bad_frames++;
         return;
@@ -1138,6 +1165,9 @@ static int handle_tcp(
     size_t tcp_len,
     noble_emit_frame_fn emit_frame,
     void *emit_ctx) {
+#ifdef NOBLE_OS_MODE
+    size_t data_off = (size_t)((tcp[12] >> 4) & 0x0Fu) * 4u;
+#else
     if (tcp_len < 20u) {
         st->rx_bad_frames++;
         return 0;
@@ -1147,6 +1177,7 @@ static int handle_tcp(
         st->rx_bad_frames++;
         return 0;
     }
+#endif
     if (tcp_ipv4_csum(src_ip, st->guest_ip, tcp, tcp_len) != 0u) {
         st->rx_bad_frames++;
         return 0;
@@ -1489,7 +1520,8 @@ static uint16_t udp_ipv4_csum(
     return noble_cksum16(udp_seg, udp_len, pseudo);
 }
 
-/* Builds Ethernet + IPv4 (proto 17) + UDP into g_eth_tx_frame and emits it. Returns 0 or -3. */
+/* Builds Ethernet + IPv4 (proto 17) + UDP into g_eth_tx_frame via Lean-proved
+ * `os_net_frame_exec` (op 2 = BUILD_UDP_ETH_IP_HDR) and emits it. Returns 0 or -3. */
 static int emit_udp_datagram(
     noble_net_state_t *st,
     const uint8_t dst_mac[6],
@@ -1500,46 +1532,37 @@ static int emit_udp_datagram(
     size_t payload_len,
     noble_emit_frame_fn emit_frame,
     void *emit_ctx) {
-    if (payload_len > NOBLE_NET_UDP_MAX_PAYLOAD ||
-        payload_len > NOBLE_ETH_FRAME_MAX - ETH_HDR_LEN - 20u - UDP_HDR_LEN) {
+    if (payload_len > NOBLE_NET_UDP_MAX_PAYLOAD) {
         return -3;
     }
-    size_t udp_total = UDP_HDR_LEN + payload_len;
-    size_t ip_total = 20u + udp_total;
-    size_t eth_total = ETH_HDR_LEN + ip_total;
-
     uint8_t *f = g_eth_tx_frame;
     noble_net_memcpy(f + 0u, dst_mac, 6u);
     noble_net_memcpy(f + 6u, st->mac, 6u);
-    wr_be16(f + 12u, ETH_TYPE_IPV4);
 
-    uint8_t *ip = f + ETH_HDR_LEN;
-    ip[0] = 0x45u;
-    ip[1] = 0x00u;
-    wr_be16(ip + 2u, (uint16_t)ip_total);
-    wr_be16(ip + 4u, st->ip_id++);
-    wr_be16(ip + 6u, 0x4000u);
-    ip[8] = 64u;
-    ip[9] = IP_PROTO_UDP;
-    ip[10] = 0u;
-    ip[11] = 0u;
-    noble_net_memcpy(ip + 12u, st->guest_ip, 4u);
-    noble_net_memcpy(ip + 16u, dst_ip, 4u);
-    wr_be16(ip + 10u, ipv4_hdr_csum(ip, 20u));
+    uint64_t nio[8];
+    noble_net_memset(nio, 0u, sizeof(nio));
+    nio[0] = (uint64_t)rd_be32(st->guest_ip);
+    nio[1] = (uint64_t)rd_be32(dst_ip);
+    nio[2] = (uint64_t)src_port;
+    nio[3] = (uint64_t)dst_port;
+    nio[4] = (uint64_t)payload_len;
+    nio[5] = 0ULL;
+    if (noble_os_net_frame_verified_rx(f, (uint8_t *)nio, 2LL, 0LL) != 42LL) {
+        return -3;
+    }
+    /* Compute RFC 1071 IPv4 header checksum via PCC-verified kernel and finalize header */
+    nio[5] = (uint64_t)ipv4_hdr_csum(f + ETH_HDR_LEN, 20u);
+    (void)noble_os_net_frame_verified_rx(f, (uint8_t *)nio, 2LL, 0LL);
 
-    uint8_t *udp = ip + 20u;
-    wr_be16(udp + 0u, src_port);
-    wr_be16(udp + 2u, dst_port);
-    wr_be16(udp + 4u, (uint16_t)udp_total);
-    udp[6] = 0u;
-    udp[7] = 0u;
+    size_t udp_total = UDP_HDR_LEN + payload_len;
+    uint8_t *udp = f + 34u;
     if (payload_len > 0u && payload != NULL) {
-        noble_net_memcpy(udp + UDP_HDR_LEN, payload, payload_len);
+        noble_net_memcpy(f + 42u, payload, payload_len);
     }
     uint16_t cs = udp_ipv4_csum(st->guest_ip, dst_ip, udp, udp_total);
     wr_be16(udp + 6u, (cs == 0u) ? 0xFFFFu : cs);
     g_udp_tx++;
-    emit_eth_wrapper(st, emit_frame, emit_ctx, f, eth_total);
+    emit_eth_wrapper(st, emit_frame, emit_ctx, f, 42u + payload_len);
     return 0;
 }
 
@@ -1548,24 +1571,13 @@ static void handle_udp(
     const uint8_t src_mac[6],
     const uint8_t src_ip[4],
     const uint8_t *udp,
-    size_t udp_len,
+    uint16_t src_port,
+    uint16_t dst_port,
+    size_t ulen,
     noble_emit_frame_fn emit_frame,
     void *emit_ctx) {
-    if (udp_len < UDP_HDR_LEN) {
-        g_udp_bad++;
-        st->rx_bad_frames++;
-        return;
-    }
-    uint16_t src_port = rd_be16(udp + 0u);
-    uint16_t dst_port = rd_be16(udp + 2u);
-    uint16_t ulen     = rd_be16(udp + 4u);
-    uint16_t ucsum    = rd_be16(udp + 6u);
-    if ((size_t)ulen < UDP_HDR_LEN || (size_t)ulen > udp_len) {
-        g_udp_bad++;
-        st->rx_bad_frames++;
-        return;
-    }
-    if (ucsum != 0u && udp_ipv4_csum(src_ip, st->guest_ip, udp, (size_t)ulen) != 0u) {
+    uint16_t ucsum = rd_be16(udp + 6u);
+    if (ucsum != 0u && udp_ipv4_csum(src_ip, st->guest_ip, udp, ulen) != 0u) {
         g_udp_bad++;
         st->rx_bad_frames++;
         return;
@@ -1576,7 +1588,7 @@ static void handle_udp(
     }
     g_udp_rx++;
     size_t rlen = g_udp_on_rx(
-        src_ip, src_port, udp + UDP_HDR_LEN, (size_t)ulen - UDP_HDR_LEN,
+        src_ip, src_port, udp + UDP_HDR_LEN, ulen - UDP_HDR_LEN,
         g_udp_reply, NOBLE_NET_UDP_MAX_PAYLOAD);
     if (rlen > 0u && rlen <= NOBLE_NET_UDP_MAX_PAYLOAD) {
         (void)emit_udp_datagram(
@@ -1585,6 +1597,7 @@ static void handle_udp(
 }
 #endif
 
+#ifndef NOBLE_OS_MODE
 static int handle_ipv4(
     noble_net_state_t *st,
     const uint8_t *frame,
@@ -1637,20 +1650,12 @@ static int handle_ipv4(
         handle_icmp(st, src_mac, src_ip, l4, l4_len, emit_frame, emit_ctx);
         return 0;
     }
-#ifdef NOBLE_OS_MODE
-    if (proto == IP_PROTO_UDP) {
-        handle_udp(st, src_mac, src_ip, l4, l4_len, emit_frame, emit_ctx);
-        return 0;
-    }
-    if (proto == IP_PROTO_TCP && g_net_nested != 0) {
-        return 0; /* deferred during bounded nested mesh-client polls (peer retransmits) */
-    }
-#endif
     if (proto == IP_PROTO_TCP) {
         return handle_tcp(st, src_mac, src_ip, l4, l4_len, emit_frame, emit_ctx);
     }
     return 0;
 }
+#endif
 
 int noble_net_process_eth_frame(
     noble_net_state_t *st,
@@ -1672,6 +1677,56 @@ int noble_net_process_eth_frame(
         return 0;
     }
 
+#ifdef NOBLE_OS_MODE
+    /* Classify Ethernet/ARP/IPv4/ICMP/TCP/UDP via Lean-proved `os_net_frame_exec` (op 1) */
+    size_t hdr_n = (frame_len < 64u) ? frame_len : 64u;
+    noble_net_memcpy(g_net_rx_cls_buf, frame, hdr_n);
+    if (hdr_n < 64u) {
+        noble_net_memset(g_net_rx_cls_buf + hdr_n, 0u, 64u - hdr_n);
+    }
+    uint64_t nio[8];
+    noble_net_memset(nio, 0u, sizeof(nio));
+    int64_t tag = noble_os_net_frame_verified_rx(
+        g_net_rx_cls_buf, (uint8_t *)nio, 1LL, (int64_t)frame_len);
+    if (tag < 0LL) {
+        st->rx_bad_frames++;
+        return 0;
+    }
+    if (tag == 1LL) {
+        handle_arp(st, frame, frame_len, emit_frame, emit_ctx);
+        return 0;
+    }
+    const uint8_t *ip = frame + ETH_HDR_LEN;
+    if (ipv4_hdr_csum(ip, 20u) != 0u || (rd_be16(ip + 6u) & 0x3FFFu) != 0u) {
+        st->rx_bad_frames++;
+        return 0;
+    }
+    if ((uint32_t)nio[2] != rd_be32(st->guest_ip)) {
+        return 0;
+    }
+    const uint8_t *src_mac = frame + 6u;
+    const uint8_t *src_ip  = ip + 12u;
+    const uint8_t *l4      = frame + 34u;
+    if (tag == 2LL) {
+        handle_icmp(st, src_mac, src_ip, l4, 8u + (size_t)nio[6], emit_frame, emit_ctx);
+        return 0;
+    }
+    if (tag == 4LL) {
+        handle_udp(
+            st, src_mac, src_ip, l4,
+            (uint16_t)nio[3], (uint16_t)nio[4], (size_t)nio[7],
+            emit_frame, emit_ctx);
+        return 0;
+    }
+    if (tag == 3LL) {
+        if (g_net_nested != 0) {
+            return 0; /* deferred during bounded nested mesh-client polls */
+        }
+        size_t tcp_len = ((size_t)nio[5] - 34u) + (size_t)nio[6];
+        return handle_tcp(st, src_mac, src_ip, l4, tcp_len, emit_frame, emit_ctx);
+    }
+    return 0;
+#else
     uint16_t ethertype = rd_be16(frame + 12u);
     if (ethertype == ETH_TYPE_ARP) {
         handle_arp(st, frame, frame_len, emit_frame, emit_ctx);
@@ -1681,6 +1736,7 @@ int noble_net_process_eth_frame(
         return handle_ipv4(st, frame, frame_len, emit_frame, emit_ctx);
     }
     return 0;
+#endif
 }
 
 /* =========================================================================

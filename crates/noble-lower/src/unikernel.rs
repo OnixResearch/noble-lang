@@ -218,9 +218,9 @@ pub fn format_ipv4_octets(octets: [u8; 4]) -> String {
 
 pub const UNIKERNEL_MAX_ELF_BYTES: usize = 65_536;
 pub const UNIKERNEL_RESP_MAX_ELF_BYTES: usize = 81_920;
-/// Noble OS ELF budget (224 KiB: OS-1..OS-4 + 5 additional 4 KiB hardware-RX `.text.noble_verified`
-/// pages for the 5 Lean-proved Pure Noble SSA OS engines). Standard PVH/RESP budgets are unchanged.
-pub const UNIKERNEL_OS_MAX_ELF_BYTES: usize = 229_376;
+/// Noble OS ELF budget (256 KiB: OS-1..OS-4 + 9 additional 4 KiB hardware-RX `.text.noble_verified`
+/// pages for the 9 Lean-proved Pure Noble SSA OS engines). Standard PVH/RESP budgets are unchanged.
+pub const UNIKERNEL_OS_MAX_ELF_BYTES: usize = 262_144;
 const EMBEDDED_RESP_CMD_ROUTER_NSSA: &str =
     include_str!("../../../kernels/nssa2/resp_cmd_router.nssa");
 const EMBEDDED_OS_CAP_ARENA_NSSA: &str =
@@ -233,11 +233,23 @@ const EMBEDDED_OS_SIP_EXEC_NSSA: &str =
     include_str!("../../../kernels/os/os_sip_exec.nssa");
 const EMBEDDED_OS_MESH_PROTO_NSSA: &str =
     include_str!("../../../kernels/os/os_mesh_proto.nssa");
+const EMBEDDED_OS_NET_FRAME_NSSA: &str =
+    include_str!("../../../kernels/os/os_net_frame.nssa");
+const EMBEDDED_OS_KV_ENGINE_NSSA: &str =
+    include_str!("../../../kernels/os/os_kv_engine.nssa");
+const EMBEDDED_OS_VIRTIO_BLK_RING_NSSA: &str =
+    include_str!("../../../kernels/os/os_virtio_blk_ring.nssa");
+const EMBEDDED_OS_SHELL_PARSE_NSSA: &str =
+    include_str!("../../../kernels/os/os_shell_parse.nssa");
 pub const DEFAULT_OS_CAP_ARENA_FN: &str = "os_cap_arena_exec";
 pub const DEFAULT_OS_LINEAR_RING_FN: &str = "os_linear_ring_exec";
 pub const DEFAULT_OS_CAFS_ENGINE_FN: &str = "os_cafs_engine_exec";
 pub const DEFAULT_OS_SIP_EXEC_FN: &str = "os_sip_exec_step";
 pub const DEFAULT_OS_MESH_PROTO_FN: &str = "os_mesh_proto_exec";
+pub const DEFAULT_OS_NET_FRAME_FN: &str = "os_net_frame_exec";
+pub const DEFAULT_OS_KV_ENGINE_FN: &str = "os_kv_engine_exec";
+pub const DEFAULT_OS_VIRTIO_BLK_RING_FN: &str = "os_virtio_blk_ring_exec";
+pub const DEFAULT_OS_SHELL_PARSE_FN: &str = "os_shell_parse_exec";
 pub const UNIKERNEL_VERIFIED_SLOT_BYTES: usize = 2_048;
 pub const UNIKERNEL_VERIFIED_4SLOT_BYTES: usize = 1_024;
 pub const UNIKERNEL_VERIFIED_6SLOT_BYTES: usize = 512;
@@ -245,6 +257,7 @@ pub const UNIKERNEL_VERIFIED_PAGE_BYTES: usize = 4_096;
 pub const UNIKERNEL_VERIFIED_7SLOT_PAGE_BYTES: usize = 2 * UNIKERNEL_VERIFIED_PAGE_BYTES;
 pub const UNIKERNEL_VERIFIED_9SLOT_PAGE_BYTES: usize = 2 * UNIKERNEL_VERIFIED_PAGE_BYTES;
 pub const UNIKERNEL_VERIFIED_14SLOT_PAGE_BYTES: usize = 7 * UNIKERNEL_VERIFIED_PAGE_BYTES;
+pub const UNIKERNEL_VERIFIED_18SLOT_PAGE_BYTES: usize = 11 * UNIKERNEL_VERIFIED_PAGE_BYTES;
 pub const XEN_ELFNOTE_PHYS32_ENTRY: u32 = 18;
 pub const XEN_NOTE_OWNER: &[u8] = b"Xen\0";
 
@@ -603,6 +616,8 @@ pub struct UnikernelElfAudit {
     pub verified_9slot_exact_match: Option<[bool; 9]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_14slot_exact_match: Option<[bool; 14]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_18slot_exact_match: Option<[bool; 18]>,
     pub pt_load_segments: Vec<UnikernelSegmentInfo>,
 }
 
@@ -1137,7 +1152,7 @@ enum ExpectedVerifiedSlots<'a> {
     Six([&'a [u8]; 6]),
     Seven([&'a [u8]; 7]),
     Nine([&'a [u8]; 9]),
-    Fourteen([&'a [u8]; 14]),
+    Eighteen([&'a [u8]; 18]),
 }
 
 pub fn validate_pvh_unikernel_elf_with_limit(
@@ -1214,15 +1229,15 @@ fn validate_pvh_unikernel_elf_9slot(
     )
 }
 
-fn validate_pvh_unikernel_elf_14slot(
+fn validate_pvh_unikernel_elf_18slot(
     elf_bytes: &[u8],
-    expected_14slots: [&[u8]; 14],
+    expected_18slots: [&[u8]; 18],
     diagnostic_mode: UnikernelDiagnosticMode,
     max_elf_bytes: usize,
 ) -> Result<UnikernelElfAudit, PccElfError> {
     validate_pvh_unikernel_elf_inner(
         elf_bytes,
-        ExpectedVerifiedSlots::Fourteen(expected_14slots),
+        ExpectedVerifiedSlots::Eighteen(expected_18slots),
         diagnostic_mode,
         max_elf_bytes,
     )
@@ -1450,14 +1465,14 @@ fn validate_pvh_unikernel_elf_inner(
         expected_6slots,
         expected_7slots,
         expected_9slots,
-        expected_14slots,
+        expected_18slots,
     ) = match expected_slots {
         ExpectedVerifiedSlots::Two { k1, k5 } => (k1, k5, None, None, None, None, None),
         ExpectedVerifiedSlots::Four(s) => (None, None, Some(s), None, None, None, None),
         ExpectedVerifiedSlots::Six(s) => (None, None, None, Some(s), None, None, None),
         ExpectedVerifiedSlots::Seven(s) => (None, None, None, None, Some(s), None, None),
         ExpectedVerifiedSlots::Nine(s) => (None, None, None, None, None, Some(s), None),
-        ExpectedVerifiedSlots::Fourteen(s) => (None, None, None, None, None, None, Some(s)),
+        ExpectedVerifiedSlots::Eighteen(s) => (None, None, None, None, None, None, Some(s)),
     };
 
     let mut verified_section_vaddr = 0u64;
@@ -1470,9 +1485,11 @@ fn validate_pvh_unikernel_elf_inner(
     let mut verified_7slot_exact_match: Option<[bool; 7]> = expected_7slots.map(|_| [false; 7]);
     let mut verified_9slot_exact_match: Option<[bool; 9]> = expected_9slots.map(|_| [false; 9]);
     let mut verified_14slot_exact_match: Option<[bool; 14]> =
-        expected_14slots.map(|_| [false; 14]);
-    let expected_verified_sec_bytes = if expected_14slots.is_some() {
-        UNIKERNEL_VERIFIED_14SLOT_PAGE_BYTES
+        expected_18slots.map(|_| [false; 14]);
+    let mut verified_18slot_exact_match: Option<[bool; 18]> =
+        expected_18slots.map(|_| [false; 18]);
+    let expected_verified_sec_bytes = if expected_18slots.is_some() {
+        UNIKERNEL_VERIFIED_18SLOT_PAGE_BYTES
     } else if expected_9slots.is_some() {
         UNIKERNEL_VERIFIED_9SLOT_PAGE_BYTES
     } else if expected_7slots.is_some() {
@@ -1535,9 +1552,9 @@ fn validate_pvh_unikernel_elf_inner(
                                     ".text.noble_verified file slice out of bounds",
                                 )
                             })?;
-                        if let Some(slots) = expected_14slots {
+                        if let Some(slots) = expected_18slots {
                             let tampered_slot = diagnostic_mode.tampered_slot_index_9slot();
-                            let mut matches = [false; 14];
+                            let mut matches = [false; 18];
                             for (slot_idx, expected_bytes) in slots.iter().enumerate().take(8) {
                                 let base = slot_idx * UNIKERNEL_VERIFIED_6SLOT_BYTES;
                                 let slice = &sec_bytes[base..base + expected_bytes.len()];
@@ -1548,7 +1565,7 @@ fn validate_pvh_unikernel_elf_inner(
                                         return Err(PccElfError::new(
                                             "E_UNIKERNEL_BUILD_FAILED",
                                             format!(
-                                                "tamper diagnostic mode failed to mutate 14-slot RX slot {slot_idx} byte"
+                                                "tamper diagnostic mode failed to mutate 18-slot RX slot {slot_idx} byte"
                                             ),
                                         ));
                                     }
@@ -1556,7 +1573,7 @@ fn validate_pvh_unikernel_elf_inner(
                                     return Err(PccElfError::new(
                                         "E_UNIKERNEL_TEXT_HASH_MISMATCH",
                                         format!(
-                                            "emitted .text.noble_verified 14-slot slot {slot_idx} bytes do not match verified payload"
+                                            "emitted .text.noble_verified 18-slot slot {slot_idx} bytes do not match verified payload"
                                         ),
                                     ));
                                 }
@@ -1568,12 +1585,12 @@ fn validate_pvh_unikernel_elf_inner(
                                     return Err(PccElfError::new(
                                         "E_UNIKERNEL_INVALID_ELF",
                                         format!(
-                                            "emitted .text.noble_verified 14-slot slot {slot_idx} trailing padding is not 0xCC INT3"
+                                            "emitted .text.noble_verified 18-slot slot {slot_idx} trailing padding is not 0xCC INT3"
                                         ),
                                     ));
                                 }
                             }
-                            for page_idx in 0..6usize {
+                            for page_idx in 0..10usize {
                                 let slot_idx = 8 + page_idx;
                                 let expected_bytes = slots[slot_idx];
                                 let page_base = (1 + page_idx) * UNIKERNEL_VERIFIED_PAGE_BYTES;
@@ -1586,7 +1603,7 @@ fn validate_pvh_unikernel_elf_inner(
                                         return Err(PccElfError::new(
                                             "E_UNIKERNEL_BUILD_FAILED",
                                             format!(
-                                                "tamper diagnostic mode failed to mutate 14-slot RX slot {slot_idx} byte"
+                                                "tamper diagnostic mode failed to mutate 18-slot RX slot {slot_idx} byte"
                                             ),
                                         ));
                                     }
@@ -1594,7 +1611,7 @@ fn validate_pvh_unikernel_elf_inner(
                                     return Err(PccElfError::new(
                                         "E_UNIKERNEL_TEXT_HASH_MISMATCH",
                                         format!(
-                                            "emitted .text.noble_verified 14-slot slot {slot_idx} bytes do not match verified payload"
+                                            "emitted .text.noble_verified 18-slot slot {slot_idx} bytes do not match verified payload"
                                         ),
                                     ));
                                 }
@@ -1605,13 +1622,18 @@ fn validate_pvh_unikernel_elf_inner(
                                     return Err(PccElfError::new(
                                         "E_UNIKERNEL_INVALID_ELF",
                                         format!(
-                                            "emitted .text.noble_verified 14-slot page {} trailing padding is not 0xCC INT3",
+                                            "emitted .text.noble_verified 18-slot page {} trailing padding is not 0xCC INT3",
                                             1 + page_idx
                                         ),
                                     ));
                                 }
                             }
-                            verified_14slot_exact_match = Some(matches);
+                            verified_18slot_exact_match = Some(matches);
+                            verified_14slot_exact_match = Some([
+                                matches[0], matches[1], matches[2], matches[3], matches[4],
+                                matches[5], matches[6], matches[7], matches[8], matches[9],
+                                matches[10], matches[11], matches[12], matches[13],
+                            ]);
                             verified_9slot_exact_match = Some([
                                 matches[0], matches[1], matches[2], matches[3], matches[4],
                                 matches[5], matches[6], matches[7], matches[8],
@@ -1885,7 +1907,7 @@ fn validate_pvh_unikernel_elf_inner(
         || expected_6slots.is_some()
         || expected_7slots.is_some()
         || expected_9slots.is_some()
-        || expected_14slots.is_some())
+        || expected_18slots.is_some())
         && verified_section_vaddr == 0
     {
         return Err(PccElfError::new(
@@ -1917,6 +1939,7 @@ fn validate_pvh_unikernel_elf_inner(
         verified_7slot_exact_match,
         verified_9slot_exact_match,
         verified_14slot_exact_match,
+        verified_18slot_exact_match,
         pt_load_segments,
     })
 }
@@ -2018,13 +2041,17 @@ struct NineKernelBundle<'a> {
     resp_cmd_router: &'a VerifiedKernelPayload,
 }
 
-struct FourteenKernelBundle<'a> {
+struct EighteenKernelBundle<'a> {
     base: NineKernelBundle<'a>,
     os_cap_arena: &'a VerifiedKernelPayload,
     os_linear_ring: &'a VerifiedKernelPayload,
     os_cafs_engine: &'a VerifiedKernelPayload,
     os_sip_exec: &'a VerifiedKernelPayload,
     os_mesh_proto: &'a VerifiedKernelPayload,
+    os_net_frame: &'a VerifiedKernelPayload,
+    os_kv_engine: &'a VerifiedKernelPayload,
+    os_virtio_blk_ring: &'a VerifiedKernelPayload,
+    os_shell_parse: &'a VerifiedKernelPayload,
 }
 
 struct PayloadAsmParams<'a> {
@@ -2035,7 +2062,7 @@ struct PayloadAsmParams<'a> {
     six_kernels: Option<&'a SixKernelBundle<'a>>,
     seven_kernels: Option<&'a SevenKernelBundle<'a>>,
     nine_kernels: Option<&'a NineKernelBundle<'a>>,
-    fourteen_kernels: Option<&'a FourteenKernelBundle<'a>>,
+    eighteen_kernels: Option<&'a EighteenKernelBundle<'a>>,
     diagnostic_mode: UnikernelDiagnosticMode,
 }
 
@@ -2047,10 +2074,10 @@ fn generate_verified_payload_asm(params: &PayloadAsmParams<'_>) -> String {
     let six_kernels = params.six_kernels;
     let seven_kernels = params.seven_kernels;
     let nine_kernels = params.nine_kernels;
-    let fourteen_kernels = params.fourteen_kernels;
+    let eighteen_kernels = params.eighteen_kernels;
     let diagnostic_mode = params.diagnostic_mode;
 
-    if let Some(fk14) = fourteen_kernels {
+    if let Some(ek18) = eighteen_kernels {
         let base_asm = generate_verified_payload_asm(&PayloadAsmParams {
             k1: None,
             k5: None,
@@ -2058,32 +2085,52 @@ fn generate_verified_payload_asm(params: &PayloadAsmParams<'_>) -> String {
             four_kernels: None,
             six_kernels: None,
             seven_kernels: None,
-            nine_kernels: Some(&fk14.base),
-            fourteen_kernels: None,
+            nine_kernels: Some(&ek18.base),
+            eighteen_kernels: None,
             diagnostic_mode,
         });
         let cap_asm = format_asm_byte_array(
-            &fk14.os_cap_arena.text_bytes,
+            &ek18.os_cap_arena.text_bytes,
             UNIKERNEL_VERIFIED_PAGE_BYTES,
             0xCC,
         );
         let ring_asm = format_asm_byte_array(
-            &fk14.os_linear_ring.text_bytes,
+            &ek18.os_linear_ring.text_bytes,
             UNIKERNEL_VERIFIED_PAGE_BYTES,
             0xCC,
         );
         let cafs_asm = format_asm_byte_array(
-            &fk14.os_cafs_engine.text_bytes,
+            &ek18.os_cafs_engine.text_bytes,
             UNIKERNEL_VERIFIED_PAGE_BYTES,
             0xCC,
         );
         let sip_asm = format_asm_byte_array(
-            &fk14.os_sip_exec.text_bytes,
+            &ek18.os_sip_exec.text_bytes,
             UNIKERNEL_VERIFIED_PAGE_BYTES,
             0xCC,
         );
         let mesh_asm = format_asm_byte_array(
-            &fk14.os_mesh_proto.text_bytes,
+            &ek18.os_mesh_proto.text_bytes,
+            UNIKERNEL_VERIFIED_PAGE_BYTES,
+            0xCC,
+        );
+        let net_asm = format_asm_byte_array(
+            &ek18.os_net_frame.text_bytes,
+            UNIKERNEL_VERIFIED_PAGE_BYTES,
+            0xCC,
+        );
+        let kv_asm = format_asm_byte_array(
+            &ek18.os_kv_engine.text_bytes,
+            UNIKERNEL_VERIFIED_PAGE_BYTES,
+            0xCC,
+        );
+        let blk_asm = format_asm_byte_array(
+            &ek18.os_virtio_blk_ring.text_bytes,
+            UNIKERNEL_VERIFIED_PAGE_BYTES,
+            0xCC,
+        );
+        let shell_asm = format_asm_byte_array(
+            &ek18.os_shell_parse.text_bytes,
             UNIKERNEL_VERIFIED_PAGE_BYTES,
             0xCC,
         );
@@ -2123,6 +2170,34 @@ noble_os_sip_exec_verified_rx:
 noble_os_mesh_proto_verified_rx:
 {mesh_asm}
 .size noble_os_mesh_proto_verified_rx, {page}
+
+.p2align 12
+.globl noble_os_net_frame_verified_rx
+.type noble_os_net_frame_verified_rx, @function
+noble_os_net_frame_verified_rx:
+{net_asm}
+.size noble_os_net_frame_verified_rx, {page}
+
+.p2align 12
+.globl noble_os_kv_engine_verified_rx
+.type noble_os_kv_engine_verified_rx, @function
+noble_os_kv_engine_verified_rx:
+{kv_asm}
+.size noble_os_kv_engine_verified_rx, {page}
+
+.p2align 12
+.globl noble_os_virtio_blk_ring_verified_rx
+.type noble_os_virtio_blk_ring_verified_rx, @function
+noble_os_virtio_blk_ring_verified_rx:
+{blk_asm}
+.size noble_os_virtio_blk_ring_verified_rx, {page}
+
+.p2align 12
+.globl noble_os_shell_parse_verified_rx
+.type noble_os_shell_parse_verified_rx, @function
+noble_os_shell_parse_verified_rx:
+{shell_asm}
+.size noble_os_shell_parse_verified_rx, {page}
 "#,
             page = UNIKERNEL_VERIFIED_PAGE_BYTES,
         );
@@ -2484,7 +2559,7 @@ struct ConfigHeaderParams<'a> {
     six_kernels: Option<&'a SixKernelBundle<'a>>,
     seven_kernels: Option<&'a SevenKernelBundle<'a>>,
     nine_kernels: Option<&'a NineKernelBundle<'a>>,
-    fourteen_kernels: Option<&'a FourteenKernelBundle<'a>>,
+    eighteen_kernels: Option<&'a EighteenKernelBundle<'a>>,
     guest_ip: [u8; 4],
     gateway_ip: [u8; 4],
     mode: UnikernelMode,
@@ -2499,10 +2574,10 @@ fn generate_config_header(params: &ConfigHeaderParams<'_>) -> Result<String, Pcc
     let six_kernels = params.six_kernels;
     let seven_kernels = params.seven_kernels;
     let nine_kernels = params
-        .fourteen_kernels
-        .map(|fk| &fk.base)
+        .eighteen_kernels
+        .map(|ek| &ek.base)
         .or(params.nine_kernels);
-    let fourteen_kernels = params.fourteen_kernels;
+    let eighteen_kernels = params.eighteen_kernels;
     let guest_ip = params.guest_ip;
     let gateway_ip = params.gateway_ip;
     let mode = params.mode;
@@ -2612,38 +2687,58 @@ fn generate_config_header(params: &ConfigHeaderParams<'_>) -> Result<String, Pcc
     let gateway_ip_be = u32::from_le_bytes(gateway_ip);
     let guest_ip_str = format_ipv4_octets(guest_ip);
 
-    let os_extra_block = if let Some(fk14) = fourteen_kernels {
-        let cap_b3 = hex_to_32_bytes(&fk14.os_cap_arena.text_blake3)?;
-        let ring_b3 = hex_to_32_bytes(&fk14.os_linear_ring.text_blake3)?;
-        let cafs_b3 = hex_to_32_bytes(&fk14.os_cafs_engine.text_blake3)?;
-        let sip_b3 = hex_to_32_bytes(&fk14.os_sip_exec.text_blake3)?;
-        let mesh_b3 = hex_to_32_bytes(&fk14.os_mesh_proto.text_blake3)?;
+    let os_extra_block = if let Some(ek18) = eighteen_kernels {
+        let cap_b3 = hex_to_32_bytes(&ek18.os_cap_arena.text_blake3)?;
+        let ring_b3 = hex_to_32_bytes(&ek18.os_linear_ring.text_blake3)?;
+        let cafs_b3 = hex_to_32_bytes(&ek18.os_cafs_engine.text_blake3)?;
+        let sip_b3 = hex_to_32_bytes(&ek18.os_sip_exec.text_blake3)?;
+        let mesh_b3 = hex_to_32_bytes(&ek18.os_mesh_proto.text_blake3)?;
+        let net_b3 = hex_to_32_bytes(&ek18.os_net_frame.text_blake3)?;
+        let kv_b3 = hex_to_32_bytes(&ek18.os_kv_engine.text_blake3)?;
+        let blk_b3 = hex_to_32_bytes(&ek18.os_virtio_blk_ring.text_blake3)?;
+        let shell_b3 = hex_to_32_bytes(&ek18.os_shell_parse.text_blake3)?;
         format!(
             r#"
 #ifdef NOBLE_OS_MODE
-#define NOBLE_HAS_14KERNELS              1u
-#define NOBLE_OS_CAP_ARENA_TEXT_LEN      {cap_len}u
-#define NOBLE_OS_LINEAR_RING_TEXT_LEN    {ring_len}u
-#define NOBLE_OS_CAFS_ENGINE_TEXT_LEN    {cafs_len}u
-#define NOBLE_OS_SIP_EXEC_TEXT_LEN       {sip_len}u
-#define NOBLE_OS_MESH_PROTO_TEXT_LEN     {mesh_len}u
-static const uint8_t NOBLE_OS_CAP_ARENA_EXPECTED_BLAKE3[32]   = {{ {cap_arr} }};
-static const uint8_t NOBLE_OS_LINEAR_RING_EXPECTED_BLAKE3[32] = {{ {ring_arr} }};
-static const uint8_t NOBLE_OS_CAFS_ENGINE_EXPECTED_BLAKE3[32] = {{ {cafs_arr} }};
-static const uint8_t NOBLE_OS_SIP_EXEC_EXPECTED_BLAKE3[32]    = {{ {sip_arr} }};
-static const uint8_t NOBLE_OS_MESH_PROTO_EXPECTED_BLAKE3[32]  = {{ {mesh_arr} }};
+#define NOBLE_HAS_18KERNELS                  1u
+#define NOBLE_OS_CAP_ARENA_TEXT_LEN          {cap_len}u
+#define NOBLE_OS_LINEAR_RING_TEXT_LEN        {ring_len}u
+#define NOBLE_OS_CAFS_ENGINE_TEXT_LEN        {cafs_len}u
+#define NOBLE_OS_SIP_EXEC_TEXT_LEN           {sip_len}u
+#define NOBLE_OS_MESH_PROTO_TEXT_LEN         {mesh_len}u
+#define NOBLE_OS_NET_FRAME_TEXT_LEN          {net_len}u
+#define NOBLE_OS_KV_ENGINE_TEXT_LEN          {kv_len}u
+#define NOBLE_OS_VIRTIO_BLK_RING_TEXT_LEN    {blk_len}u
+#define NOBLE_OS_SHELL_PARSE_TEXT_LEN        {shell_len}u
+static const uint8_t NOBLE_OS_CAP_ARENA_EXPECTED_BLAKE3[32]       = {{ {cap_arr} }};
+static const uint8_t NOBLE_OS_LINEAR_RING_EXPECTED_BLAKE3[32]     = {{ {ring_arr} }};
+static const uint8_t NOBLE_OS_CAFS_ENGINE_EXPECTED_BLAKE3[32]     = {{ {cafs_arr} }};
+static const uint8_t NOBLE_OS_SIP_EXEC_EXPECTED_BLAKE3[32]        = {{ {sip_arr} }};
+static const uint8_t NOBLE_OS_MESH_PROTO_EXPECTED_BLAKE3[32]      = {{ {mesh_arr} }};
+static const uint8_t NOBLE_OS_NET_FRAME_EXPECTED_BLAKE3[32]       = {{ {net_arr} }};
+static const uint8_t NOBLE_OS_KV_ENGINE_EXPECTED_BLAKE3[32]       = {{ {kv_arr} }};
+static const uint8_t NOBLE_OS_VIRTIO_BLK_RING_EXPECTED_BLAKE3[32] = {{ {blk_arr} }};
+static const uint8_t NOBLE_OS_SHELL_PARSE_EXPECTED_BLAKE3[32]     = {{ {shell_arr} }};
 #endif
 "#,
-            cap_len = fk14.os_cap_arena.text_bytes.len(),
-            ring_len = fk14.os_linear_ring.text_bytes.len(),
-            cafs_len = fk14.os_cafs_engine.text_bytes.len(),
-            sip_len = fk14.os_sip_exec.text_bytes.len(),
-            mesh_len = fk14.os_mesh_proto.text_bytes.len(),
+            cap_len = ek18.os_cap_arena.text_bytes.len(),
+            ring_len = ek18.os_linear_ring.text_bytes.len(),
+            cafs_len = ek18.os_cafs_engine.text_bytes.len(),
+            sip_len = ek18.os_sip_exec.text_bytes.len(),
+            mesh_len = ek18.os_mesh_proto.text_bytes.len(),
+            net_len = ek18.os_net_frame.text_bytes.len(),
+            kv_len = ek18.os_kv_engine.text_bytes.len(),
+            blk_len = ek18.os_virtio_blk_ring.text_bytes.len(),
+            shell_len = ek18.os_shell_parse.text_bytes.len(),
             cap_arr = format_c_byte_array(&cap_b3),
             ring_arr = format_c_byte_array(&ring_b3),
             cafs_arr = format_c_byte_array(&cafs_b3),
             sip_arr = format_c_byte_array(&sip_b3),
             mesh_arr = format_c_byte_array(&mesh_b3),
+            net_arr = format_c_byte_array(&net_b3),
+            kv_arr = format_c_byte_array(&kv_b3),
+            blk_arr = format_c_byte_array(&blk_b3),
+            shell_arr = format_c_byte_array(&shell_b3),
         )
     } else {
         String::new()
@@ -4140,40 +4235,44 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
 #endif
 
   /* 4. Mandatory In-Guest BLAKE3 Verification of Hardware-RX .text.noble_verified Page(s) */
-#if defined(NOBLE_OS_MODE) && defined(NOBLE_HAS_14KERNELS)
+#if defined(NOBLE_OS_MODE) && defined(NOBLE_HAS_18KERNELS)
   typedef struct {
     const uint8_t *rx_ptr;
     size_t len;
     const uint8_t *expected_b3;
     const char *match_field;
   } rx_slot_desc_t;
-  const rx_slot_desc_t rx_slots[14] = {
-    { noble_resp_index_verified_rx,                            NOBLE_RESP_INDEX_TEXT_LEN,       NOBLE_RESP_INDEX_EXPECTED_BLAKE3,       "resp_index_hash_match"       },
-    { noble_fnv1a_verified_rx,                                 NOBLE_FNV1A_TEXT_LEN,            NOBLE_FNV1A_EXPECTED_BLAKE3,            "fnv1a_hash_match"            },
-    { noble_bytes_eq_verified_rx,                              NOBLE_BYTES_EQ_TEXT_LEN,         NOBLE_BYTES_EQ_EXPECTED_BLAKE3,         "bytes_eq_hash_match"         },
-    { noble_cksum_verified_rx,                                 NOBLE_CKSUM_TEXT_LEN,            NOBLE_CKSUM_EXPECTED_BLAKE3,            "cksum_hash_match"            },
-    { noble_virtio_consume_verified_rx,                        NOBLE_VIRTIO_CONSUME_TEXT_LEN,   NOBLE_VIRTIO_CONSUME_EXPECTED_BLAKE3,   "virtio_consume_hash_match"   },
-    { noble_virtio_recycle_verified_rx,                        NOBLE_VIRTIO_RECYCLE_TEXT_LEN,   NOBLE_VIRTIO_RECYCLE_EXPECTED_BLAKE3,   "virtio_recycle_hash_match"   },
-    { noble_virtio_tx_reclaim_verified_rx,                     NOBLE_VIRTIO_TX_RECLAIM_TEXT_LEN, NOBLE_VIRTIO_TX_RECLAIM_EXPECTED_BLAKE3, "virtio_tx_reclaim_hash_match" },
-    { noble_virtio_tx_submit_verified_rx,                      NOBLE_VIRTIO_TX_SUBMIT_TEXT_LEN, NOBLE_VIRTIO_TX_SUBMIT_EXPECTED_BLAKE3, "virtio_tx_submit_hash_match" },
-    { noble_resp_cmd_router_verified_rx,                       NOBLE_RESP_CMD_ROUTER_TEXT_LEN,  NOBLE_RESP_CMD_ROUTER_EXPECTED_BLAKE3,  "resp_cmd_router_hash_match"  },
-    { (const uint8_t *)(uintptr_t)noble_os_cap_arena_verified_rx,   NOBLE_OS_CAP_ARENA_TEXT_LEN,   NOBLE_OS_CAP_ARENA_EXPECTED_BLAKE3,   "os_cap_arena_hash_match"     },
-    { (const uint8_t *)(uintptr_t)noble_os_linear_ring_verified_rx, NOBLE_OS_LINEAR_RING_TEXT_LEN, NOBLE_OS_LINEAR_RING_EXPECTED_BLAKE3, "os_linear_ring_hash_match"   },
-    { (const uint8_t *)(uintptr_t)noble_os_cafs_engine_verified_rx, NOBLE_OS_CAFS_ENGINE_TEXT_LEN, NOBLE_OS_CAFS_ENGINE_EXPECTED_BLAKE3, "os_cafs_engine_hash_match"   },
-    { (const uint8_t *)(uintptr_t)noble_os_sip_exec_verified_rx,    NOBLE_OS_SIP_EXEC_TEXT_LEN,    NOBLE_OS_SIP_EXEC_EXPECTED_BLAKE3,    "os_sip_exec_hash_match"      },
-    { (const uint8_t *)(uintptr_t)noble_os_mesh_proto_verified_rx,  NOBLE_OS_MESH_PROTO_TEXT_LEN,  NOBLE_OS_MESH_PROTO_EXPECTED_BLAKE3,  "os_mesh_proto_hash_match"    },
+  const rx_slot_desc_t rx_slots[18] = {
+    { noble_resp_index_verified_rx,                                      NOBLE_RESP_INDEX_TEXT_LEN,          NOBLE_RESP_INDEX_EXPECTED_BLAKE3,          "resp_index_hash_match"          },
+    { noble_fnv1a_verified_rx,                                           NOBLE_FNV1A_TEXT_LEN,               NOBLE_FNV1A_EXPECTED_BLAKE3,               "fnv1a_hash_match"               },
+    { noble_bytes_eq_verified_rx,                                        NOBLE_BYTES_EQ_TEXT_LEN,            NOBLE_BYTES_EQ_EXPECTED_BLAKE3,            "bytes_eq_hash_match"            },
+    { noble_cksum_verified_rx,                                           NOBLE_CKSUM_TEXT_LEN,               NOBLE_CKSUM_EXPECTED_BLAKE3,               "cksum_hash_match"               },
+    { noble_virtio_consume_verified_rx,                                  NOBLE_VIRTIO_CONSUME_TEXT_LEN,      NOBLE_VIRTIO_CONSUME_EXPECTED_BLAKE3,      "virtio_consume_hash_match"      },
+    { noble_virtio_recycle_verified_rx,                                  NOBLE_VIRTIO_RECYCLE_TEXT_LEN,      NOBLE_VIRTIO_RECYCLE_EXPECTED_BLAKE3,      "virtio_recycle_hash_match"      },
+    { noble_virtio_tx_reclaim_verified_rx,                               NOBLE_VIRTIO_TX_RECLAIM_TEXT_LEN,   NOBLE_VIRTIO_TX_RECLAIM_EXPECTED_BLAKE3,   "virtio_tx_reclaim_hash_match"   },
+    { noble_virtio_tx_submit_verified_rx,                                NOBLE_VIRTIO_TX_SUBMIT_TEXT_LEN,    NOBLE_VIRTIO_TX_SUBMIT_EXPECTED_BLAKE3,    "virtio_tx_submit_hash_match"    },
+    { noble_resp_cmd_router_verified_rx,                                 NOBLE_RESP_CMD_ROUTER_TEXT_LEN,     NOBLE_RESP_CMD_ROUTER_EXPECTED_BLAKE3,     "resp_cmd_router_hash_match"     },
+    { (const uint8_t *)(uintptr_t)noble_os_cap_arena_verified_rx,        NOBLE_OS_CAP_ARENA_TEXT_LEN,        NOBLE_OS_CAP_ARENA_EXPECTED_BLAKE3,        "os_cap_arena_hash_match"        },
+    { (const uint8_t *)(uintptr_t)noble_os_linear_ring_verified_rx,      NOBLE_OS_LINEAR_RING_TEXT_LEN,      NOBLE_OS_LINEAR_RING_EXPECTED_BLAKE3,      "os_linear_ring_hash_match"      },
+    { (const uint8_t *)(uintptr_t)noble_os_cafs_engine_verified_rx,      NOBLE_OS_CAFS_ENGINE_TEXT_LEN,      NOBLE_OS_CAFS_ENGINE_EXPECTED_BLAKE3,      "os_cafs_engine_hash_match"      },
+    { (const uint8_t *)(uintptr_t)noble_os_sip_exec_verified_rx,         NOBLE_OS_SIP_EXEC_TEXT_LEN,         NOBLE_OS_SIP_EXEC_EXPECTED_BLAKE3,         "os_sip_exec_hash_match"         },
+    { (const uint8_t *)(uintptr_t)noble_os_mesh_proto_verified_rx,       NOBLE_OS_MESH_PROTO_TEXT_LEN,       NOBLE_OS_MESH_PROTO_EXPECTED_BLAKE3,       "os_mesh_proto_hash_match"       },
+    { (const uint8_t *)(uintptr_t)noble_os_net_frame_verified_rx,        NOBLE_OS_NET_FRAME_TEXT_LEN,        NOBLE_OS_NET_FRAME_EXPECTED_BLAKE3,        "os_net_frame_hash_match"        },
+    { (const uint8_t *)(uintptr_t)noble_os_kv_engine_verified_rx,        NOBLE_OS_KV_ENGINE_TEXT_LEN,        NOBLE_OS_KV_ENGINE_EXPECTED_BLAKE3,        "os_kv_engine_hash_match"        },
+    { (const uint8_t *)(uintptr_t)noble_os_virtio_blk_ring_verified_rx,  NOBLE_OS_VIRTIO_BLK_RING_TEXT_LEN,  NOBLE_OS_VIRTIO_BLK_RING_EXPECTED_BLAKE3,  "os_virtio_blk_ring_hash_match"  },
+    { (const uint8_t *)(uintptr_t)noble_os_shell_parse_verified_rx,      NOBLE_OS_SHELL_PARSE_TEXT_LEN,      NOBLE_OS_SHELL_PARSE_EXPECTED_BLAKE3,      "os_shell_parse_hash_match"      },
   };
-  uint8_t actual_rx_b3[14][32];
-  int rx_b3_ok[14];
-  int all_14_ok = 1;
-  for (size_t si = 0u; si < 14u; si++) {
+  uint8_t actual_rx_b3[18][32];
+  int rx_b3_ok[18];
+  int all_18_ok = 1;
+  for (size_t si = 0u; si < 18u; si++) {
     noble_pcc_text_blake3(rx_slots[si].rx_ptr, rx_slots[si].len, actual_rx_b3[si]);
     rx_b3_ok[si] = b3_ct_equal(actual_rx_b3[si], rx_slots[si].expected_b3);
-    if (!rx_b3_ok[si]) all_14_ok = 0;
+    if (!rx_b3_ok[si]) all_18_ok = 0;
   }
-  if (!all_14_ok) {
+  if (!all_18_ok) {
     com1_puts("\n{\"event\":\"IN_GUEST_RX_HASH_MISMATCH\"");
-    for (size_t si = 0u; si < 14u; si++) {
+    for (size_t si = 0u; si < 18u; si++) {
       com1_puts(",\"");
       com1_puts(rx_slots[si].match_field);
       com1_puts("\":");
@@ -4621,14 +4720,16 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
       NOBLE_CKSUM_TEXT_LEN + NOBLE_VIRTIO_CONSUME_TEXT_LEN +
       NOBLE_VIRTIO_RECYCLE_TEXT_LEN + NOBLE_VIRTIO_TX_RECLAIM_TEXT_LEN +
       NOBLE_VIRTIO_TX_SUBMIT_TEXT_LEN + NOBLE_RESP_CMD_ROUTER_TEXT_LEN
-#ifdef NOBLE_HAS_14KERNELS
+#ifdef NOBLE_HAS_18KERNELS
       + NOBLE_OS_CAP_ARENA_TEXT_LEN + NOBLE_OS_LINEAR_RING_TEXT_LEN +
       NOBLE_OS_CAFS_ENGINE_TEXT_LEN + NOBLE_OS_SIP_EXEC_TEXT_LEN +
-      NOBLE_OS_MESH_PROTO_TEXT_LEN
+      NOBLE_OS_MESH_PROTO_TEXT_LEN + NOBLE_OS_NET_FRAME_TEXT_LEN +
+      NOBLE_OS_KV_ENGINE_TEXT_LEN + NOBLE_OS_VIRTIO_BLK_RING_TEXT_LEN +
+      NOBLE_OS_SHELL_PARSE_TEXT_LEN
 #endif
   );
-#ifdef NOBLE_HAS_14KERNELS
-  os_info.verified_kernels_count = 14u;
+#ifdef NOBLE_HAS_18KERNELS
+  os_info.verified_kernels_count = 18u;
 #else
   os_info.verified_kernels_count = 9u;
 #endif
@@ -4638,8 +4739,8 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
   k_memcpy(os_info.mac, mac, 6u);
   os_info.guest_ip_str           = NOBLE_GUEST_IP_STR;
   os_info.transport_name         = transport;
-#ifdef NOBLE_HAS_14KERNELS
-  for (size_t si = 0u; si < 14u; si++) {
+#ifdef NOBLE_HAS_18KERNELS
+  for (size_t si = 0u; si < 18u; si++) {
     os_info.slot_hashes[si] = actual_rx_b3[si];
     os_info.slot_rx_ptrs[si] = rx_slots[si].rx_ptr;
     os_info.slot_rx_lens[si] = (uint32_t)rx_slots[si].len;
@@ -5355,6 +5456,10 @@ pub fn run_build_unikernel(
         os_cafs_engine: None,
         os_sip_exec: None,
         os_mesh_proto: None,
+        os_net_frame: None,
+        os_kv_engine: None,
+        os_virtio_blk_ring: None,
+        os_shell_parse: None,
     };
     build_unikernel_from_payloads(&BuildFromPayloadsCtx {
         payloads: &payloads,
@@ -5407,6 +5512,10 @@ struct UnikernelBuildPayloads {
     os_cafs_engine: Option<VerifiedKernelPayload>,
     os_sip_exec: Option<VerifiedKernelPayload>,
     os_mesh_proto: Option<VerifiedKernelPayload>,
+    os_net_frame: Option<VerifiedKernelPayload>,
+    os_kv_engine: Option<VerifiedKernelPayload>,
+    os_virtio_blk_ring: Option<VerifiedKernelPayload>,
+    os_shell_parse: Option<VerifiedKernelPayload>,
 }
 
 fn compile_embedded_os_store_world_kernel(
@@ -5672,6 +5781,26 @@ pub fn run_build_noble_os(args: &BuildNobleOsArgs) -> Result<BuildUnikernelRecei
         DEFAULT_OS_MESH_PROTO_FN,
         "OS_MESH_PROTO",
     )?;
+    let os_net_frame = compile_embedded_os_store_world_kernel(
+        EMBEDDED_OS_NET_FRAME_NSSA,
+        DEFAULT_OS_NET_FRAME_FN,
+        "OS_NET_FRAME",
+    )?;
+    let os_kv_engine = compile_embedded_os_store_world_kernel(
+        EMBEDDED_OS_KV_ENGINE_NSSA,
+        DEFAULT_OS_KV_ENGINE_FN,
+        "OS_KV_ENGINE",
+    )?;
+    let os_virtio_blk_ring = compile_embedded_os_store_world_kernel(
+        EMBEDDED_OS_VIRTIO_BLK_RING_NSSA,
+        DEFAULT_OS_VIRTIO_BLK_RING_FN,
+        "OS_VIRTIO_BLK_RING",
+    )?;
+    let os_shell_parse = compile_embedded_os_store_world_kernel(
+        EMBEDDED_OS_SHELL_PARSE_NSSA,
+        DEFAULT_OS_SHELL_PARSE_FN,
+        "OS_SHELL_PARSE",
+    )?;
 
     let payloads = UnikernelBuildPayloads {
         k1: None,
@@ -5690,6 +5819,10 @@ pub fn run_build_noble_os(args: &BuildNobleOsArgs) -> Result<BuildUnikernelRecei
         os_cafs_engine: Some(os_cafs_engine),
         os_sip_exec: Some(os_sip_exec),
         os_mesh_proto: Some(os_mesh_proto),
+        os_net_frame: Some(os_net_frame),
+        os_kv_engine: Some(os_kv_engine),
+        os_virtio_blk_ring: Some(os_virtio_blk_ring),
+        os_shell_parse: Some(os_shell_parse),
     };
 
     build_unikernel_from_payloads(&BuildFromPayloadsCtx {
@@ -5731,8 +5864,12 @@ fn build_unikernel_from_payloads(
     let os_cafs_engine_kernel = payloads.os_cafs_engine.as_ref();
     let os_sip_exec_kernel = payloads.os_sip_exec.as_ref();
     let os_mesh_proto_kernel = payloads.os_mesh_proto.as_ref();
+    let os_net_frame_kernel = payloads.os_net_frame.as_ref();
+    let os_kv_engine_kernel = payloads.os_kv_engine.as_ref();
+    let os_virtio_blk_ring_kernel = payloads.os_virtio_blk_ring.as_ref();
+    let os_shell_parse_kernel = payloads.os_shell_parse.as_ref();
 
-    let fourteen_kernels = match (
+    let eighteen_kernels = match (
         resp_index,
         fnv1a_kernel,
         bytes_eq_kernel,
@@ -5747,6 +5884,10 @@ fn build_unikernel_from_payloads(
         os_cafs_engine_kernel,
         os_sip_exec_kernel,
         os_mesh_proto_kernel,
+        os_net_frame_kernel,
+        os_kv_engine_kernel,
+        os_virtio_blk_ring_kernel,
+        os_shell_parse_kernel,
     ) {
         (
             Some(ri),
@@ -5763,7 +5904,11 @@ fn build_unikernel_from_payloads(
             Some(os_cafs),
             Some(os_sip),
             Some(os_mesh),
-        ) => Some(FourteenKernelBundle {
+            Some(os_net),
+            Some(os_kv),
+            Some(os_blk),
+            Some(os_shell),
+        ) => Some(EighteenKernelBundle {
             base: NineKernelBundle {
                 resp_index: ri,
                 fnv1a: fnv,
@@ -5780,11 +5925,15 @@ fn build_unikernel_from_payloads(
             os_cafs_engine: os_cafs,
             os_sip_exec: os_sip,
             os_mesh_proto: os_mesh,
+            os_net_frame: os_net,
+            os_kv_engine: os_kv,
+            os_virtio_blk_ring: os_blk,
+            os_shell_parse: os_shell,
         }),
         _ => None,
     };
 
-    let nine_kernels = if fourteen_kernels.is_none() {
+    let nine_kernels = if eighteen_kernels.is_none() {
         match (
             resp_index,
             fnv1a_kernel,
@@ -5823,7 +5972,7 @@ fn build_unikernel_from_payloads(
         None
     };
 
-    let has_9_or_more = nine_kernels.is_some() || fourteen_kernels.is_some();
+    let has_9_or_more = nine_kernels.is_some() || eighteen_kernels.is_some();
 
     let seven_kernels = if !has_9_or_more {
         match (
@@ -5917,7 +6066,7 @@ fn build_unikernel_from_payloads(
                 six_kernels: six_kernels.as_ref(),
                 seven_kernels: seven_kernels.as_ref(),
                 nine_kernels: nine_kernels.as_ref(),
-                fourteen_kernels: fourteen_kernels.as_ref(),
+                eighteen_kernels: eighteen_kernels.as_ref(),
                 diagnostic_mode,
             }),
         )
@@ -5937,7 +6086,7 @@ fn build_unikernel_from_payloads(
                 six_kernels: six_kernels.as_ref(),
                 seven_kernels: seven_kernels.as_ref(),
                 nine_kernels: nine_kernels.as_ref(),
-                fourteen_kernels: fourteen_kernels.as_ref(),
+                eighteen_kernels: eighteen_kernels.as_ref(),
                 guest_ip,
                 gateway_ip,
                 mode,
@@ -6196,6 +6345,9 @@ fn build_unikernel_from_payloads(
             if has_9_or_more {
                 resp_args.push("-DNOBLE_VERIFIED_VIRTIO_TX");
             }
+            if mode.is_noble_os() {
+                resp_args.push("-DNOBLE_OS_MODE");
+            }
             resp_args.extend([resp_c_str.as_str(), "-o", resp_o_str.as_str()]);
             run_tool(clang_bin, &resp_args, "clang(unikernel_resp.c)")?;
 
@@ -6267,24 +6419,28 @@ fn build_unikernel_from_payloads(
         })?;
 
         // Post-link pure safe Rust ELF64 audit (PVH note, strict W^X, size cap, verified bytes!)
-        let elf_audit = if let Some(ref fk14) = fourteen_kernels {
-            validate_pvh_unikernel_elf_14slot(
+        let elf_audit = if let Some(ref ek18) = eighteen_kernels {
+            validate_pvh_unikernel_elf_18slot(
                 &elf_bytes,
                 [
-                    fk14.base.resp_index.text_bytes.as_slice(),
-                    fk14.base.fnv1a.text_bytes.as_slice(),
-                    fk14.base.bytes_eq.text_bytes.as_slice(),
-                    fk14.base.cksum.text_bytes.as_slice(),
-                    fk14.base.virtio_consume.text_bytes.as_slice(),
-                    fk14.base.virtio_recycle.text_bytes.as_slice(),
-                    fk14.base.virtio_tx_reclaim.text_bytes.as_slice(),
-                    fk14.base.virtio_tx_submit.text_bytes.as_slice(),
-                    fk14.base.resp_cmd_router.text_bytes.as_slice(),
-                    fk14.os_cap_arena.text_bytes.as_slice(),
-                    fk14.os_linear_ring.text_bytes.as_slice(),
-                    fk14.os_cafs_engine.text_bytes.as_slice(),
-                    fk14.os_sip_exec.text_bytes.as_slice(),
-                    fk14.os_mesh_proto.text_bytes.as_slice(),
+                    ek18.base.resp_index.text_bytes.as_slice(),
+                    ek18.base.fnv1a.text_bytes.as_slice(),
+                    ek18.base.bytes_eq.text_bytes.as_slice(),
+                    ek18.base.cksum.text_bytes.as_slice(),
+                    ek18.base.virtio_consume.text_bytes.as_slice(),
+                    ek18.base.virtio_recycle.text_bytes.as_slice(),
+                    ek18.base.virtio_tx_reclaim.text_bytes.as_slice(),
+                    ek18.base.virtio_tx_submit.text_bytes.as_slice(),
+                    ek18.base.resp_cmd_router.text_bytes.as_slice(),
+                    ek18.os_cap_arena.text_bytes.as_slice(),
+                    ek18.os_linear_ring.text_bytes.as_slice(),
+                    ek18.os_cafs_engine.text_bytes.as_slice(),
+                    ek18.os_sip_exec.text_bytes.as_slice(),
+                    ek18.os_mesh_proto.text_bytes.as_slice(),
+                    ek18.os_net_frame.text_bytes.as_slice(),
+                    ek18.os_kv_engine.text_bytes.as_slice(),
+                    ek18.os_virtio_blk_ring.text_bytes.as_slice(),
+                    ek18.os_shell_parse.text_bytes.as_slice(),
                 ],
                 diagnostic_mode,
                 mode.max_elf_bytes(),
@@ -6398,54 +6554,90 @@ fn build_unikernel_from_payloads(
         } else {
             None
         };
-        let noble_os_pcc_engines = fourteen_kernels.as_ref().map(|fk14| {
+        let noble_os_pcc_engines = eighteen_kernels.as_ref().map(|ek18| {
             let base = elf_audit.verified_section_vaddr;
             let page = UNIKERNEL_VERIFIED_PAGE_BYTES as u64;
             vec![
                 NobleOsPccEngineReceipt {
                     slot: 9,
                     engine: "os_cap_arena".to_string(),
-                    fn_name: fk14.os_cap_arena.fn_name.clone(),
+                    fn_name: ek18.os_cap_arena.fn_name.clone(),
                     symbol: "noble_os_cap_arena_verified_rx".to_string(),
                     vaddr: format!("0x{:08x}", base + 2 * page),
-                    text_bytes: fk14.os_cap_arena.text_bytes.len(),
-                    text_blake3: fk14.os_cap_arena.text_blake3.clone(),
+                    text_bytes: ek18.os_cap_arena.text_bytes.len(),
+                    text_blake3: ek18.os_cap_arena.text_blake3.clone(),
                 },
                 NobleOsPccEngineReceipt {
                     slot: 10,
                     engine: "os_linear_ring".to_string(),
-                    fn_name: fk14.os_linear_ring.fn_name.clone(),
+                    fn_name: ek18.os_linear_ring.fn_name.clone(),
                     symbol: "noble_os_linear_ring_verified_rx".to_string(),
                     vaddr: format!("0x{:08x}", base + 3 * page),
-                    text_bytes: fk14.os_linear_ring.text_bytes.len(),
-                    text_blake3: fk14.os_linear_ring.text_blake3.clone(),
+                    text_bytes: ek18.os_linear_ring.text_bytes.len(),
+                    text_blake3: ek18.os_linear_ring.text_blake3.clone(),
                 },
                 NobleOsPccEngineReceipt {
                     slot: 11,
                     engine: "os_cafs_engine".to_string(),
-                    fn_name: fk14.os_cafs_engine.fn_name.clone(),
+                    fn_name: ek18.os_cafs_engine.fn_name.clone(),
                     symbol: "noble_os_cafs_engine_verified_rx".to_string(),
                     vaddr: format!("0x{:08x}", base + 4 * page),
-                    text_bytes: fk14.os_cafs_engine.text_bytes.len(),
-                    text_blake3: fk14.os_cafs_engine.text_blake3.clone(),
+                    text_bytes: ek18.os_cafs_engine.text_bytes.len(),
+                    text_blake3: ek18.os_cafs_engine.text_blake3.clone(),
                 },
                 NobleOsPccEngineReceipt {
                     slot: 12,
                     engine: "os_sip_exec".to_string(),
-                    fn_name: fk14.os_sip_exec.fn_name.clone(),
+                    fn_name: ek18.os_sip_exec.fn_name.clone(),
                     symbol: "noble_os_sip_exec_verified_rx".to_string(),
                     vaddr: format!("0x{:08x}", base + 5 * page),
-                    text_bytes: fk14.os_sip_exec.text_bytes.len(),
-                    text_blake3: fk14.os_sip_exec.text_blake3.clone(),
+                    text_bytes: ek18.os_sip_exec.text_bytes.len(),
+                    text_blake3: ek18.os_sip_exec.text_blake3.clone(),
                 },
                 NobleOsPccEngineReceipt {
                     slot: 13,
                     engine: "os_mesh_proto".to_string(),
-                    fn_name: fk14.os_mesh_proto.fn_name.clone(),
+                    fn_name: ek18.os_mesh_proto.fn_name.clone(),
                     symbol: "noble_os_mesh_proto_verified_rx".to_string(),
                     vaddr: format!("0x{:08x}", base + 6 * page),
-                    text_bytes: fk14.os_mesh_proto.text_bytes.len(),
-                    text_blake3: fk14.os_mesh_proto.text_blake3.clone(),
+                    text_bytes: ek18.os_mesh_proto.text_bytes.len(),
+                    text_blake3: ek18.os_mesh_proto.text_blake3.clone(),
+                },
+                NobleOsPccEngineReceipt {
+                    slot: 14,
+                    engine: "os_net_frame".to_string(),
+                    fn_name: ek18.os_net_frame.fn_name.clone(),
+                    symbol: "noble_os_net_frame_verified_rx".to_string(),
+                    vaddr: format!("0x{:08x}", base + 7 * page),
+                    text_bytes: ek18.os_net_frame.text_bytes.len(),
+                    text_blake3: ek18.os_net_frame.text_blake3.clone(),
+                },
+                NobleOsPccEngineReceipt {
+                    slot: 15,
+                    engine: "os_kv_engine".to_string(),
+                    fn_name: ek18.os_kv_engine.fn_name.clone(),
+                    symbol: "noble_os_kv_engine_verified_rx".to_string(),
+                    vaddr: format!("0x{:08x}", base + 8 * page),
+                    text_bytes: ek18.os_kv_engine.text_bytes.len(),
+                    text_blake3: ek18.os_kv_engine.text_blake3.clone(),
+                },
+                NobleOsPccEngineReceipt {
+                    slot: 16,
+                    engine: "os_virtio_blk_ring".to_string(),
+                    fn_name: ek18.os_virtio_blk_ring.fn_name.clone(),
+                    symbol: "noble_os_virtio_blk_ring_verified_rx".to_string(),
+                    vaddr: format!("0x{:08x}", base + 9 * page),
+                    text_bytes: ek18.os_virtio_blk_ring.text_bytes.len(),
+                    text_blake3: ek18.os_virtio_blk_ring.text_blake3.clone(),
+                },
+                NobleOsPccEngineReceipt {
+                    slot: 17,
+                    engine: "os_shell_parse".to_string(),
+                    fn_name: ek18.os_shell_parse.fn_name.clone(),
+                    symbol: "noble_os_shell_parse_verified_rx".to_string(),
+                    vaddr: format!("0x{:08x}", base + 10 * page),
+                    text_bytes: ek18.os_shell_parse.text_bytes.len(),
+                    text_blake3: ek18.os_shell_parse.text_blake3.clone(),
                 },
             ]
         });
@@ -6453,23 +6645,27 @@ fn build_unikernel_from_payloads(
         let c_text_section_bytes = elf_audit.elf_text_section_bytes_diagnostic;
         let verified_section_bytes = elf_audit.verified_section_size;
         let (verified_kernels_count, verified_total_text_bytes) =
-            if let Some(ref fk14) = fourteen_kernels {
+            if let Some(ref ek18) = eighteen_kernels {
                 (
-                    14usize,
-                    fk14.base.resp_index.text_bytes.len()
-                        + fk14.base.fnv1a.text_bytes.len()
-                        + fk14.base.bytes_eq.text_bytes.len()
-                        + fk14.base.cksum.text_bytes.len()
-                        + fk14.base.virtio_consume.text_bytes.len()
-                        + fk14.base.virtio_recycle.text_bytes.len()
-                        + fk14.base.virtio_tx_reclaim.text_bytes.len()
-                        + fk14.base.virtio_tx_submit.text_bytes.len()
-                        + fk14.base.resp_cmd_router.text_bytes.len()
-                        + fk14.os_cap_arena.text_bytes.len()
-                        + fk14.os_linear_ring.text_bytes.len()
-                        + fk14.os_cafs_engine.text_bytes.len()
-                        + fk14.os_sip_exec.text_bytes.len()
-                        + fk14.os_mesh_proto.text_bytes.len(),
+                    18usize,
+                    ek18.base.resp_index.text_bytes.len()
+                        + ek18.base.fnv1a.text_bytes.len()
+                        + ek18.base.bytes_eq.text_bytes.len()
+                        + ek18.base.cksum.text_bytes.len()
+                        + ek18.base.virtio_consume.text_bytes.len()
+                        + ek18.base.virtio_recycle.text_bytes.len()
+                        + ek18.base.virtio_tx_reclaim.text_bytes.len()
+                        + ek18.base.virtio_tx_submit.text_bytes.len()
+                        + ek18.base.resp_cmd_router.text_bytes.len()
+                        + ek18.os_cap_arena.text_bytes.len()
+                        + ek18.os_linear_ring.text_bytes.len()
+                        + ek18.os_cafs_engine.text_bytes.len()
+                        + ek18.os_sip_exec.text_bytes.len()
+                        + ek18.os_mesh_proto.text_bytes.len()
+                        + ek18.os_net_frame.text_bytes.len()
+                        + ek18.os_kv_engine.text_bytes.len()
+                        + ek18.os_virtio_blk_ring.text_bytes.len()
+                        + ek18.os_shell_parse.text_bytes.len(),
                 )
             } else if let Some(ref nk) = nine_kernels {
                 (
@@ -7470,15 +7666,24 @@ mod tests {
         assert_eq!(rec.mode, "noble-os");
         assert_eq!(rec.guest_ip, "172.16.2.54");
         assert_eq!(rec.gateway_ip, "172.16.2.1");
-        assert_eq!(rec.verified_kernels_count, 14);
-        assert_eq!(rec.verified_total_text_bytes, 22_669);
-        assert_eq!(rec.verified_section_bytes, 28_672);
+        assert_eq!(rec.verified_kernels_count, 18);
+        assert_eq!(rec.verified_total_text_bytes, 37_876);
+        assert_eq!(rec.verified_section_bytes, 45_056);
+        assert!(
+            rec.c_text_section_bytes < 91_762,
+            "expected monotonic c_text_section_bytes drop below 91,762 B, got {}",
+            rec.c_text_section_bytes
+        );
         assert_eq!(rec.c_opt_flag, UNIKERNEL_C_OPT_FLAG);
         assert!(rec.has_verified_cmd_router_only);
         assert!(rec.has_verified_virtio_tx_only);
         assert!(rec.cflags.iter().any(|f| f == "-DNOBLE_OS_MODE"));
         assert!(rec.cflags.iter().any(|f| f == "-DNOBLE_VERIFIED_CMD_ROUTER"));
         assert!(rec.cflags.iter().any(|f| f == "-DNOBLE_VERIFIED_VIRTIO_TX"));
+        assert_eq!(
+            rec.elf_audit.verified_18slot_exact_match,
+            Some([true; 18])
+        );
         assert_eq!(
             rec.elf_audit.verified_14slot_exact_match,
             Some([true; 14])
@@ -7491,12 +7696,16 @@ mod tests {
             .noble_os_pcc_engines
             .as_ref()
             .expect("noble_os_pcc_engines must be populated");
-        assert_eq!(engines.len(), 5);
+        assert_eq!(engines.len(), 9);
         assert_eq!(engines[0].engine, "os_cap_arena");
         assert_eq!(engines[1].engine, "os_linear_ring");
         assert_eq!(engines[2].engine, "os_cafs_engine");
         assert_eq!(engines[3].engine, "os_sip_exec");
         assert_eq!(engines[4].engine, "os_mesh_proto");
+        assert_eq!(engines[5].engine, "os_net_frame");
+        assert_eq!(engines[6].engine, "os_kv_engine");
+        assert_eq!(engines[7].engine, "os_virtio_blk_ring");
+        assert_eq!(engines[8].engine, "os_shell_parse");
         assert_eq!(rec.elf_audit.wx_segments_count, 0);
         assert!(rec.elf_audit.pt_note_found);
         assert!(rec.elf_audit.elf_size_bytes < UNIKERNEL_OS_MAX_ELF_BYTES);
