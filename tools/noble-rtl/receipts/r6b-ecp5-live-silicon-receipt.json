@@ -1,0 +1,258 @@
+{
+  "schema_version": "noble-r6b-ecp5-live-silicon-receipt/v1",
+  "milestone": "R6B_ECP5_LIVE_SILICON_VERIFICATION",
+  "verification_tier": "T1_RTL_HARDWARE",
+  "status": "PASS",
+  "zero_c11": true,
+  "zero_clang_llvm": true,
+  "zero_microcode": true,
+  "sram_volatile_only": true,
+  "spi_flash_untouched": true,
+  "hardware": {
+    "board": "ULX3S",
+    "manufacturer": "Lattice",
+    "family": "ECP5",
+    "device": "LFE5U-25F",
+    "detected_model": "LFE5U-25",
+    "package": "CABGA381",
+    "speed_grade": 6,
+    "idcode": "0x41111043",
+    "clock_mhz": 25,
+    "host_transport": "ECP5 JTAGG (ER1=0x32 / ER2=0x38) over ULX3S FTDI FT231X SYNCBB JTAG",
+    "lpf_file": "tools/noble-rtl/ulx3s_v20.lpf",
+    "top_module": "ulx3s_noble_top",
+    "top_verilog_file": "tools/noble-rtl/ulx3s_noble_top.v"
+  },
+  "toolchains": {
+    "yosys": "0.70",
+    "nextpnr_ecp5": "0.11.1",
+    "trellis_ecppack": "2025-01-30",
+    "openfpgaloader": "1.2.0",
+    "iverilog": "13.0"
+  },
+  "kernels": {
+    "fnv1a_hash_u8": {
+      "source_nssa": "tools/noble-wasm-unikernel/kernels/fnv1a_hash_u8.nssa",
+      "verilog_module": "noble_fnv1a_hash_u8",
+      "latency_cycles": 1,
+      "initiation_interval": 1,
+      "throughput_bytes_per_cycle": 1,
+      "ssa_blake3": "55aaab21418ad429d9331dcaff04ea0fa4974fb4a6b24a3a8be823fafbeca8e6",
+      "rtl_blake3": "e24ca4bc01fd39e0b2ab1572768d6420605fa232fb843645661b1f59580cb080",
+      "spec_id": "df6ee32afec6c96a4cc5c8499600930e40bdf66dcb30026c33b04fc54622dfb6",
+      "contract_id": "ef39e3aae2e7a003f88bae1d9b2f781df7171961d90b70e624b23c3b2b746305",
+      "abi_id": "c34328b8a359d097ea8aeec0706b4f504409f8e12750a128545cb1be33e9f418"
+    },
+    "rfc1071_cksum_u8": {
+      "source_nssa": "tools/noble-wasm-unikernel/kernels/rfc1071_cksum_u8.nssa",
+      "verilog_module": "noble_rfc1071_cksum_u8",
+      "latency_cycles": 2,
+      "initiation_interval": 1,
+      "throughput_bytes_per_cycle": 2,
+      "ssa_blake3": "45c2b0b248b207f1f7c9a08997bd7186374524e84dee6b0deb7546cb4bc7d849",
+      "rtl_blake3": "79f541e0ae76cb949e3a0f9241277405152af89f90eceeaa3717e0da43b28453",
+      "spec_id": "c502720f164c7e550554acf4c424407cdee030f29e6d39614e653b8c912e66c4",
+      "contract_id": "d040ffac8695e2d37a9e4c62fbddf721a7b1d7d9332e85b9a728233c74ca6a0f",
+      "abi_id": "b5c1836858f2fe109fa59798a021a9c3d268f59eed242e8c43401b664a7b9bd0"
+    }
+  },
+  "icarus_simulation": {
+    "top_jtagg_testbench": {
+      "compile_ms": 9.03,
+      "sim_ms": 6.52,
+      "ping_verified": true,
+      "fnv1a_jtagg_verified": true,
+      "rfc1071_jtagg_verified": true
+    },
+    "batch_vectors_total": 240,
+    "batch_vectors_passed": 240,
+    "batch_compile_ms": 307.77,
+    "batch_sim_ms": 85.31
+  },
+  "synthesis_yosys": {
+    "total_cells": 0,
+    "lut4_count": 1172,
+    "trellis_ff_count": 484,
+    "ccu2c_carry_count": 112,
+    "jtagg_count": 1,
+    "dp16kd_ebr_count": 0,
+    "mult18x18d_dsp_count": 0,
+    "elapsed_ms": 2207.35
+  },
+  "place_and_route_nextpnr": {
+    "achieved_fmax_mhz": 75.67,
+    "timing_status": "PASS",
+    "target_clock_mhz": 12,
+    "trellis_comb_used": 1418,
+    "trellis_comb_total": 24288,
+    "trellis_comb_pct": 5,
+    "trellis_ff_used": 484,
+    "trellis_ff_total": 24288,
+    "trellis_ff_pct": 1,
+    "trellis_slice_used": null,
+    "trellis_slice_total": null,
+    "trellis_slice_pct": null,
+    "elapsed_ms": 4279.3
+  },
+  "bitstream": {
+    "compressed": true,
+    "size_bytes": 118043,
+    "sha256": "0a8e7606b7eada1c43453db11fbb535cb0658a3ddb4878aebdeb0162145c5a86",
+    "blake3": "5bc60b656953fb18cdba69cb5d9b170bfd103fb9cb84c5278c9d6399e3eb5f92",
+    "ecppack_ms": 199.07,
+    "sram_program_ms": 2171.53
+  },
+  "live_silicon_verification": {
+    "live_jtag_idcode": "0x41111043",
+    "ping_reply_magic": "NOBLEECP",
+    "total_vectors": 240,
+    "total_passed": 240,
+    "mismatches": 0,
+    "fnv1a_vectors_passed": 120,
+    "fnv1a_total_bytes": 3552,
+    "rfc1071_vectors_passed": 120,
+    "rfc1071_total_bytes": 3639,
+    "four_way_targets": [
+      "Physical Lattice ECP5 LFE5U-25F Silicon (ULX3S)",
+      "Icarus Verilog 13.0 RTL Simulation",
+      "Live AMD Zen 5 x86-64 (noble-lower)",
+      "Live wasm32 (nssa-to-wasm.mjs)"
+    ],
+    "jtagg_roundtrip_elapsed_ms": 4786.04,
+    "fnv1a_sample_witnesses": [
+      {
+        "vector_index": 0,
+        "input_len": 0,
+        "input_hex": "",
+        "ecp5_silicon_u64": "0xcbf29ce484222325",
+        "icarus_verilog_u64": "0xcbf29ce484222325",
+        "amd_zen5_x86_64_u64": "0xcbf29ce484222325",
+        "wasm32_u64": "0xcbf29ce484222325",
+        "four_way_bit_identical": true
+      },
+      {
+        "vector_index": 1,
+        "input_len": 1,
+        "input_hex": "0f",
+        "ecp5_silicon_u64": "0xaf63c24c8601c05e",
+        "icarus_verilog_u64": "0xaf63c24c8601c05e",
+        "amd_zen5_x86_64_u64": "0xaf63c24c8601c05e",
+        "wasm32_u64": "0xaf63c24c8601c05e",
+        "four_way_bit_identical": true
+      },
+      {
+        "vector_index": 2,
+        "input_len": 2,
+        "input_hex": "374d",
+        "ecp5_silicon_u64": "0x07f23b07b4b50921",
+        "icarus_verilog_u64": "0x07f23b07b4b50921",
+        "amd_zen5_x86_64_u64": "0x07f23b07b4b50921",
+        "wasm32_u64": "0x07f23b07b4b50921",
+        "four_way_bit_identical": true
+      },
+      {
+        "vector_index": 3,
+        "input_len": 3,
+        "input_hex": "b1f0e7",
+        "ecp5_silicon_u64": "0x9afee61a8cd35019",
+        "icarus_verilog_u64": "0x9afee61a8cd35019",
+        "amd_zen5_x86_64_u64": "0x9afee61a8cd35019",
+        "wasm32_u64": "0x9afee61a8cd35019",
+        "four_way_bit_identical": true
+      },
+      {
+        "vector_index": 4,
+        "input_len": 4,
+        "input_hex": "ecf19eff",
+        "ecp5_silicon_u64": "0x38346bd6864a86fd",
+        "icarus_verilog_u64": "0x38346bd6864a86fd",
+        "amd_zen5_x86_64_u64": "0x38346bd6864a86fd",
+        "wasm32_u64": "0x38346bd6864a86fd",
+        "four_way_bit_identical": true
+      },
+      {
+        "vector_index": 18,
+        "input_len": 64,
+        "input_hex": "daf79e153f617f29bfd87d1751bd6e4e18a0154d7371939a6ffb4ee88f4a8a5b55ff68f441e17c5232e079e11aac25c72450768877d584eb022c748255e7f4f1",
+        "ecp5_silicon_u64": "0x665b148eb6fc6341",
+        "icarus_verilog_u64": "0x665b148eb6fc6341",
+        "amd_zen5_x86_64_u64": "0x665b148eb6fc6341",
+        "wasm32_u64": "0x665b148eb6fc6341",
+        "four_way_bit_identical": true
+      }
+    ],
+    "rfc1071_sample_witnesses": [
+      {
+        "vector_index": 0,
+        "input_len": 0,
+        "input_hex": "",
+        "ecp5_silicon_u16": "0xffff",
+        "icarus_verilog_u16": "0xffff",
+        "amd_zen5_x86_64_u16": "0xffff",
+        "wasm32_u16": "0xffff",
+        "four_way_bit_identical": true
+      },
+      {
+        "vector_index": 1,
+        "input_len": 1,
+        "input_hex": "e1",
+        "ecp5_silicon_u16": "0x1eff",
+        "icarus_verilog_u16": "0x1eff",
+        "amd_zen5_x86_64_u16": "0x1eff",
+        "wasm32_u16": "0x1eff",
+        "four_way_bit_identical": true
+      },
+      {
+        "vector_index": 2,
+        "input_len": 2,
+        "input_hex": "d4a9",
+        "ecp5_silicon_u16": "0x2b56",
+        "icarus_verilog_u16": "0x2b56",
+        "amd_zen5_x86_64_u16": "0x2b56",
+        "wasm32_u16": "0x2b56",
+        "four_way_bit_identical": true
+      },
+      {
+        "vector_index": 3,
+        "input_len": 3,
+        "input_hex": "dce75a",
+        "ecp5_silicon_u16": "0xc917",
+        "icarus_verilog_u16": "0xc917",
+        "amd_zen5_x86_64_u16": "0xc917",
+        "wasm32_u16": "0xc917",
+        "four_way_bit_identical": true
+      },
+      {
+        "vector_index": 4,
+        "input_len": 4,
+        "input_hex": "7ebec584",
+        "ecp5_silicon_u16": "0xbbbc",
+        "icarus_verilog_u16": "0xbbbc",
+        "amd_zen5_x86_64_u16": "0xbbbc",
+        "wasm32_u16": "0xbbbc",
+        "four_way_bit_identical": true
+      },
+      {
+        "vector_index": 17,
+        "input_len": 63,
+        "input_hex": "b085aab7f2875c5642b8c18251a3a4938ced4892e570e45f29dd94e5385af6495b4543ff1086c560ba5f357b697fb96aac85e27f6d71df32e49b6a68e4a30a",
+        "ecp5_silicon_u16": "0x2d78",
+        "icarus_verilog_u16": "0x2d78",
+        "amd_zen5_x86_64_u16": "0x2d78",
+        "wasm32_u16": "0x2d78",
+        "four_way_bit_identical": true
+      },
+      {
+        "vector_index": 18,
+        "input_len": 64,
+        "input_hex": "2a70a20735754b9f36740452c8574dfba8ad8a59df3648dccb8a394541f366501c6618ec07c72c7e80f55c500458f6a7269493c605712929e5e8c3366eaa9d64",
+        "ecp5_silicon_u16": "0x792b",
+        "icarus_verilog_u16": "0x792b",
+        "amd_zen5_x86_64_u16": "0x792b",
+        "wasm32_u16": "0x792b",
+        "four_way_bit_identical": true
+      }
+    ]
+  },
+  "total_pipeline_elapsed_ms": 14168.85
+}
