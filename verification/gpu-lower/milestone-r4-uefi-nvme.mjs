@@ -64,7 +64,6 @@ function resolveBin(name) {
   const candidates = [
     process.env[envKey],
     process.env.CARGO_TARGET_DIR ? path.join(process.env.CARGO_TARGET_DIR, 'release', name) : null,
-    path.join('/tmp/noble-target-r4-uefi', 'release', name),
     path.join(REPO_ROOT, 'target', 'release', name),
     path.join(os.homedir(), '.cargo-target', 'release', name),
   ].filter(Boolean);
