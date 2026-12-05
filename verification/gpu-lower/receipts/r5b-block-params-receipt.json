@@ -1,0 +1,96 @@
+{
+  "milestone": "R5B-T1-BLOCK-PARAMS-SSA",
+  "schema": "noble-block-param-ssa/v1",
+  "status": "PASS",
+  "module_path": "crates/noble-ssa/src/block_params.rs",
+  "tcb_hygiene": {
+    "forbid_unsafe_code": true,
+    "allow_attribute_count": 0,
+    "unsafe_keyword_count": 0,
+    "struct_wildcard_count": 0,
+    "zero_new_external_deps": true,
+    "proofs_dir_olean_count": 0
+  },
+  "rust_unit_tests": {
+    "command": "cargo test --locked -p noble-ssa block_params",
+    "exit_code": 0,
+    "passed_count": 14,
+    "wall_ms": 28.32,
+    "tests": [
+      "block_params::tests::test_01_parse_validate_and_eval_fib_loop",
+      "block_params::tests::test_02_cyclic_swap_no_lost_copy_in_lowering",
+      "block_params::tests::test_03_three_cycle_rotation_lowering_equivalence",
+      "block_params::tests::test_04_critical_edge_diamond_with_conditional_args",
+      "block_params::tests::test_05_alpha_rename_vars_and_block_labels_invariance",
+      "block_params::tests::test_06_opcode_constant_and_edge_arg_tamper_sensitivity",
+      "block_params::tests::test_07_reject_phi_nodes_fail_closed",
+      "block_params::tests::test_08_reject_arity_mismatch_fail_closed",
+      "block_params::tests::test_09_reject_unknown_block_fail_closed",
+      "block_params::tests::test_10_reject_duplicate_block_and_duplicate_param",
+      "block_params::tests::test_11_reject_non_dominating_use_and_use_before_def",
+      "block_params::tests::test_12_euclidean_gcd_loop_and_budget_enforcement",
+      "block_params::tests::test_13_reject_unreachable_block_and_entry_params",
+      "block_params::tests::test_14_parallel_copy_self_move_and_fanout_with_cycle"
+    ]
+  },
+  "workspace_clippy": {
+    "command": "cargo clippy --locked --workspace --all-targets -- -D warnings",
+    "exit_code": 0,
+    "warnings": 0,
+    "wall_ms": 73.38
+  },
+  "verified_properties": {
+    "zero_phi_nodes_enforced": true,
+    "alpha_rename_invariance": {
+      "verified_by": "block_params::tests::test_05_alpha_rename_vars_and_block_labels_invariance",
+      "covers": [
+        "ssa_variable_renaming",
+        "block_label_renaming",
+        "function_name_renaming",
+        "non_entry_block_reordering"
+      ]
+    },
+    "tamper_sensitivity": {
+      "verified_by": "block_params::tests::test_06_opcode_constant_and_edge_arg_tamper_sensitivity",
+      "covers": [
+        "opcode_mutation",
+        "constant_mutation",
+        "edge_arg_position_swap"
+      ]
+    },
+    "parallel_copy_lowering": {
+      "verified_by": [
+        "block_params::tests::test_02_cyclic_swap_no_lost_copy_in_lowering",
+        "block_params::tests::test_03_three_cycle_rotation_lowering_equivalence",
+        "block_params::tests::test_04_critical_edge_diamond_with_conditional_args",
+        "block_params::tests::test_14_parallel_copy_self_move_and_fanout_with_cycle"
+      ],
+      "covers": [
+        "cyclic_2_swap_no_lost_copy",
+        "cyclic_3_rotation_no_lost_copy",
+        "critical_edge_trampoline_splitting",
+        "fresh_temp_collision_avoidance",
+        "bp_vs_flat_evaluator_equivalence"
+      ]
+    },
+    "fail_closed_error_codes": [
+      "E_BP_ARG_ARITY",
+      "E_BP_ARITY_MISMATCH",
+      "E_BP_DIV_BY_ZERO",
+      "E_BP_DUP_BLOCK",
+      "E_BP_DUP_DEF",
+      "E_BP_DUP_PARAM",
+      "E_BP_EMPTY_FN",
+      "E_BP_ENTRY_BLOCK_PARAMS",
+      "E_BP_INPUT_TOO_LARGE",
+      "E_BP_PARSE_ERROR",
+      "E_BP_PHI_FORBIDDEN",
+      "E_BP_STEP_BUDGET",
+      "E_BP_TYPE_MISMATCH",
+      "E_BP_UNDEF_VAR",
+      "E_BP_UNKNOWN_BLOCK",
+      "E_BP_UNREACHABLE_BLOCK"
+    ]
+  },
+  "total_wall_ms": 103.06
+}
