@@ -1,8 +1,8 @@
-= Noble Audit Postmortems & TCB Invariants (HW-45 through Round-6 Audits)
+= Noble Audit Postmortems & TCB Invariants (HW-45 through Round-50 & Verus/NSSA-3C)
 :scope: noble
 :repo: OnixResearch/noble-lang
-:tags: noble, audit, postmortem, tcb, pcc, elf, olean, lean, nanoda, invariants, security, checklist
-:updated: 2026-12-03
+:tags: noble, audit, postmortem, tcb, pcc, elf, olean, lean, nanoda, verus, virtio, invariants, security, checklist
+:updated: 2026-12-04
 
 == 1. Purpose & Core Soundness Principle
 
@@ -188,6 +188,15 @@ Astra 6.2 audited `374f16e8` (confirming `NSSA-2C` Lean lifting `B` and `R7 P1 #
 * **`R8 P1 #2` (Non-Transactional Publication & Key Mismatch -> Closed in `76f0fb54`):** Aligned `arity` into `canonical_ssa_blake3` and store index keys, excluded non-semantic alpha-renamable names from sidecar contract digests (`records_semantically_equivalent`), and enforced conflict/immutability checks BEFORE touching disk with one atomic index rename.
 * **`R8 P1 #3` (`pcc_report.rs` CLI Policy, 256 KiB Cap & Honest Offline Evidence -> Closed in `bf751dd8`):** Exposed `--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>` on `noble-pcc coverage-report`, enforced `MAX_STATIC_STORE_WORLD_BYTES = 262_144` (`E_PCC_REPORT_STATIC_LEN_EXCEEDED`), added `CertEvidenceKind::OfflineReceiptConsistencyOnly`, and added strict built-in min-length + recomputed `stmt_blake3` checks.
 * **`R8 P1 #4`, `P2`, `P3` (`ffabbff1`, `76f0fb54`):** Clarified `readable` vs `writable` ABI permission in `kernels/nssa2/kv_batch_apply.nssa`; replaced unchecked deserialization arithmetic/narrowings in `nssa_store_world_ir.rs` with `checked_mul`/`checked_add`/`u32::try_from` + explicit bounds; resolved symlink ancestors in `tools/site.mjs::assertSafeOutDir`; scoped `classify_store_world_lean_failure` to co-occurrence within the same Lean diagnostic block.
+
+=== 6.9 Rounds 15–50 Hardening, Verus `#![no_std]` TCB Core, TCB Slimming & `NSSA-3B`/`3C` (`14224cbb..1796edcb`)
+
+Across Rounds 15–50 of adversarial GPT-6.2 Astra source audits, every core PCC/SSA/ELF/Report/CLI/Memory component achieved **`A`** grades with **0 P0 / 0 P1**, followed by three structural TCB & unikernel upgrades:
+
+* **ELF64 Loader-View & Store Authority Hardening (`pcc_elf.rs`, `pcc_leaf.rs`, `pcc_report.rs`, `pcc_mem.rs`, `pcc_ssa.rs`):** Closed glibc-exact SysV/GNU hash lookup agreement + cycle detection, strict closed `PT_DYNAMIC`/PHDR allowlists, self-contained dynamic relocations (`R_X86_64_NONE`/`RELATIVE` only), recursive `v2` non-padding `body_subranges`, universal buffers-first ABI (`E_ABI_INTERLEAVED_PARAMS`) + separate buffer/scalar namespaces (`E_PCC_TYPE_MISMATCH`) + single final top-level `ret`/`yield` + UTF-8-safe lexers across `pcc_ssa`/`ssa_surface`/`nssa_module`, unified `slice.view`/`slice.len` negative clamping, honest conditional numeric call preflight (`call_admitted: false`, explicit `residual_caller_obligations`, null-pointer rejection), 8-bit `ProofMode::required_isa()` (including BMI1/BMI2 for `RespIndexAvx512`) enforced consistently across receipts/reports/binders, and strict duplicate-key/object-only JSON parsing.
+* **Verus-Verified `#![no_std]` TCB Island (`crates/noble-pcc-core`, `scripts/verify-verus.sh`, `c1a4511f`):** Extracted the pure, zero-I/O, zero-dependency mathematical TCB core (`elf64_loader.rs`, `interval_math.rs`, `extent_math.rs`) using single-source zero-duplication `#[cfg_attr(verus_keep_ghost, verus_spec(...))]` verified by Verus `0.2026.05.17.e479cce` (**`98 verified, 0 errors`**, `0` `assume`/`admit`/`external_body`/`unsafe`/`#[allow]`, `0` external Cargo dependencies), and wired `crates/noble-pcc` to execute those verified functions directly in production.
+* **TCB Slimming (`eccf7b4f`):** Relocated the workspace-mutating developer utility `propagate-hash` (including all Rounds 45–50 Unix `O_NOFOLLOW`/owner-only/Dekker workspace-lock invariants and 25 unit tests) out of trusted `crates/noble-pcc` into untrusted `crates/noble-lower/src/propagate_hash.rs`, cutting **`-4,913` lines** from `crates/noble-pcc`.
+* **`NSSA-3B` & `NSSA-3C` Live 9-Kernel VirtIO 1.0 RX+TX PVH Unikernel (`78985789`, `4b2d33a7`, `1796edcb`):** Proved standalone PIC x86-64 `virtio_tx_reclaim_used` (96 B, `lfence`, zero double-fetch) and `virtio_tx_submit_avail` (84 B, `sfence` before `tx_avail->idx`) in `verification/gpu-lower/proofs/X86_64VirtioTxSem.lean` (Lean 4.35 `0 sorryAx`, `nanoda_bin` 8 MiB `3,930` decls, `leanchecker-paranoid --fresh`, `13,381` live Zen 5 `PROT_NONE` calls at `11.314 ns/cycle`, concrete double-fetch & missing-`sfence` refutations). Wired both into `noble-pcc verify-leaf-pcc` and the live Cloud Hypervisor 54.0 + QEMU 11.1.2 KVM **9-kernel PVH unikernel** at equal `-O2` (`-DNOBLE_VERIFIED_VIRTIO_TX`, `-336 B` C `.text`, `0` extra RX pages): `verified_exec_bytes` grew `4,774 B -> 4,954 B` (`+180 B`), `unverified_text_bytes` dropped `48,474 B -> 48,294 B` (`-180 B`, `provenance_verified: true`), `13/13` live TCP RESP2 conformance on both VMMs (`143`/`142` live TX submits, `2.34M`/`2.09M` live TX reclaims, `0` rejects), and `4/4` host + in-guest TX slot tamper controls rejected (`E_PCC_LEAF_BYTES_MISMATCH` + `IN_GUEST_RX_HASH_MISMATCH`).
 
 == 7. Never-Regress Swarm & Audit Invariant Checklist
 
