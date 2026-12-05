@@ -2,7 +2,7 @@
   "schema": "noble-nos3-pure-noble-os-receipt/v1",
   "milestone": "NOS-3-Part-B",
   "status": "passed",
-  "wall_ms": 297.196,
+  "wall_ms": 282.963,
   "build": {
     "c_lines": 0,
     "clang_invocations": 0,
@@ -73,7 +73,7 @@
   },
   "live_cloud_hypervisor": {
     "vmm": "cloud-hypervisor v54.0.0",
-    "boot_to_banner_ms": 19.513,
+    "boot_to_banner_ms": 5.478,
     "boot_banner": "NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8",
     "commands_passed": 24,
     "commands_total": 24,
@@ -204,7 +204,7 @@
   },
   "live_qemu_kvm": {
     "vmm": "QEMU emulator version 11.1.2",
-    "boot_to_banner_ms": 99.939,
+    "boot_to_banner_ms": 100.89,
     "boot_banner": "NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8",
     "commands_passed": 24,
     "commands_total": 24,

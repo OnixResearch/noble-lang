@@ -42,8 +42,8 @@ function resolveBin(envVar, candidates) {
 
 const NOBLE_LOWER_BIN = resolveBin('NOBLE_LOWER_BIN', [
   process.env.CARGO_TARGET_DIR ? path.join(process.env.CARGO_TARGET_DIR, 'release', 'noble-lower') : null,
-  '/tmp/noble-target-nos3-b/release/noble-lower',
   path.join(REPO_ROOT, 'target', 'release', 'noble-lower'),
+  path.join(os.homedir(), '.cargo-target', 'release', 'noble-lower'),
 ]);
 const CLOUD_HYPERVISOR_BIN =
   process.env.NOBLE_CLOUD_HYPERVISOR_BIN || '/run/current-system/sw/bin/cloud-hypervisor';
