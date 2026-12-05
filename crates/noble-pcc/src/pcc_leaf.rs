@@ -45,6 +45,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use noble_pcc_core::elf64_loader::{
+    read_u16_le as core_read_u16_le, read_u32_le as core_read_u32_le,
+    read_u64_le as core_read_u64_le,
+    validate_pvh_physical_placement as core_validate_pvh_physical_placement, ElfCoreError,
+    PtLoadEntry,
+};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
     canonical_store_lock_path, hex_to_bytes, parse_strict_json_object,
@@ -1632,18 +1638,15 @@ fn slice_wx_clean_exec_vaddr<'a>(
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let slice: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
-    Some(u16::from_le_bytes(slice))
+    core_read_u16_le(bytes, off)
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let slice: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(slice))
+    core_read_u32_le(bytes, off)
 }
 
 fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
-    let slice: [u8; 8] = bytes.get(off..off.checked_add(8)?)?.try_into().ok()?;
-    Some(u64::from_le_bytes(slice))
+    core_read_u64_le(bytes, off)
 }
 
 /// Enforce the explicit static-PVH / no-relocation loader policy required for `--vaddr`:
@@ -1783,17 +1786,21 @@ pub fn enforce_static_pvh_vaddr_policy(elf_bytes: &[u8]) -> Result<(), PccElfErr
         ));
     }
 
-    let mut pt_load_paddr_ranges: Vec<(u64, u64, usize)> = Vec::new();
+    let mut pt_load_entries: Vec<PtLoadEntry> = Vec::new();
     for i in 0..phnum {
         let base = phoff + i * ELF64_PHDR_SIZE;
         let p_type = read_u32_le(elf_bytes, base)
             .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_type"))?;
-        let _p_flags = read_u32_le(elf_bytes, base + 4)
+        let p_flags = read_u32_le(elf_bytes, base + 4)
             .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_flags"))?;
+        let p_offset = read_u64_le(elf_bytes, base + 8)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_offset"))?;
         let p_vaddr = read_u64_le(elf_bytes, base + 16)
             .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_vaddr"))?;
         let p_paddr = read_u64_le(elf_bytes, base + 24)
             .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_paddr"))?;
+        let p_filesz = read_u64_le(elf_bytes, base + 32)
+            .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_filesz"))?;
         let p_memsz = read_u64_le(elf_bytes, base + 40)
             .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_memsz"))?;
         if matches!(p_type, PT_DYNAMIC | PT_INTERP) {
@@ -1805,41 +1812,37 @@ pub fn enforce_static_pvh_vaddr_policy(elf_bytes: &[u8]) -> Result<(), PccElfErr
             ));
         }
         if p_type == PT_LOAD {
-            if p_paddr != p_vaddr {
-                return Err(PccElfError::new(
-                    "E_PCC_LEAF_PADDR_VADDR_MISMATCH",
-                    format!(
-                        "PT_LOAD segment {i} has p_paddr (0x{p_paddr:x}) != p_vaddr (0x{p_vaddr:x}); static PVH --vaddr requires p_paddr == p_vaddr on every PT_LOAD segment"
-                    ),
-                ));
-            }
-            let paddr_end = p_paddr.checked_add(p_memsz).ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_LEAF_PADDR_OVERLAP",
-                    format!(
-                        "PT_LOAD segment {i} physical range p_paddr (0x{p_paddr:x}) + p_memsz (0x{p_memsz:x}) overflows u64"
-                    ),
-                )
-            })?;
-            if p_memsz > 0 {
-                pt_load_paddr_ranges.push((p_paddr, paddr_end, i));
-            }
+            pt_load_entries.push(PtLoadEntry {
+                p_flags,
+                p_offset,
+                p_vaddr,
+                p_paddr,
+                p_filesz,
+                p_memsz,
+            });
         }
     }
 
-    pt_load_paddr_ranges.sort_by_key(|&(start, end, idx)| (start, end, idx));
-    for win in pt_load_paddr_ranges.windows(2) {
-        let (s0, e0, i0) = win[0];
-        let (s1, e1, i1) = win[1];
-        if s1 < e0 {
-            return Err(PccElfError::new(
-                "E_PCC_LEAF_PADDR_OVERLAP",
-                format!(
-                    "PT_LOAD segment {i0} physical range [0x{s0:x}, 0x{e0:x}) overlaps PT_LOAD segment {i1} [0x{s1:x}, 0x{e1:x}) in guest physical address space"
-                ),
-            ));
-        }
-    }
+    // Delegate static PVH `p_paddr == p_vaddr`, physical range no-overflow, and pairwise
+    // physical non-overlap directly to Verus-verified `noble_pcc_core`.
+    core_validate_pvh_physical_placement(&pt_load_entries).map_err(|err| match err {
+        ElfCoreError::PvhPaddrVaddrMismatch => PccElfError::new(
+            "E_PCC_LEAF_PADDR_VADDR_MISMATCH",
+            "static PVH --vaddr requires p_paddr == p_vaddr on every PT_LOAD segment",
+        ),
+        ElfCoreError::SegmentPaddrOverflow => PccElfError::new(
+            "E_PCC_LEAF_PADDR_OVERLAP",
+            "PT_LOAD segment physical range p_paddr + p_memsz overflows u64",
+        ),
+        ElfCoreError::PvhPhysicalOverlap => PccElfError::new(
+            "E_PCC_LEAF_PADDR_OVERLAP",
+            "PT_LOAD segments overlap in guest physical address space",
+        ),
+        other => PccElfError::new(
+            "E_PCC_LOADER_VIEW_MISMATCH",
+            format!("PT_LOAD PVH physical placement rejected: {other:?}"),
+        ),
+    })?;
 
     if e_shnum > 0 || e_shoff != 0 {
         if e_shoff == 0 {

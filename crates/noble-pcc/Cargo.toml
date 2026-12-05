@@ -17,6 +17,7 @@ name = "noble-pcc"
 path = "src/main.rs"
 
 [dependencies]
+noble-pcc-core = { path = "../noble-pcc-core" }
 noble-ssa = { path = "../noble-ssa" }
 blake3.workspace = true
 serde.workspace = true

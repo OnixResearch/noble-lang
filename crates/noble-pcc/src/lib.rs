@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 //! TRUSTED minimal Proof-Carrying Code consumer (`noble-pcc`).
 //!
-//! Strict one-way dependency boundary: `noble-pcc` depends ONLY on `noble-ssa`, `blake3`,
-//! `serde`, and `serde_json` — **never** on untrusted `noble-lower`!
+//! Strict one-way dependency boundary: `noble-pcc` depends ONLY on `noble-pcc-core`
+//! (Verus-verified `#![no_std]` zero-dependency TCB core), `noble-ssa`, `blake3`, `serde`,
+//! and `serde_json` — **never** on untrusted `noble-lower`!
 //!
 //! Responsibilities:
 //! - Zero-trust loader-view ELF64 extraction (`pcc_elf`, `verify_elf`)
@@ -40,7 +41,7 @@ mod tcb_boundary_tests {
             .nth(1)
             .expect("missing [dependencies] section in crates/noble-pcc/Cargo.toml");
         let deps_section = deps_section.split('[').next().unwrap_or(deps_section);
-        let allowed = ["noble-ssa", "blake3", "serde", "serde_json"];
+        let allowed = ["noble-pcc-core", "noble-ssa", "blake3", "serde", "serde_json"];
         for line in deps_section.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {

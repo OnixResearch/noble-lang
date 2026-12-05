@@ -95,10 +95,15 @@ name = "noble-pcc"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-pcc-core",
  "noble-ssa",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "noble-pcc-core"
+version = "0.1.0"
 
 [[package]]
 name = "noble-ssa"

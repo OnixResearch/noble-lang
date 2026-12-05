@@ -1,0 +1,13 @@
+[package]
+name = "noble-pcc-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Verus-verified #![no_std] zero-dependency TCB core for Noble PCC (ELF64 loader geometry, canonical interval union, checked memory extents)."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_pcc_core"
+path = "src/lib.rs"

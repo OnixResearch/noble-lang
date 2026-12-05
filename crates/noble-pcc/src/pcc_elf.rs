@@ -84,6 +84,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use noble_pcc_core::elf64_loader::{
+    elf_gnu_hash as core_elf_gnu_hash, elf_sysv_hash as core_elf_sysv_hash,
+    find_containing_pt_load as core_find_containing_pt_load,
+    parse_elf64_header as core_parse_elf64_header, read_u16_le as core_read_u16_le,
+    read_u32_le as core_read_u32_le, read_u64_le as core_read_u64_le,
+    validate_pt_load_geometry as core_validate_pt_load_geometry, ElfCoreError, PtLoadEntry,
+};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
 
@@ -530,6 +537,7 @@ struct Elf64Phdr {
     p_flags: u32,
     p_offset: u64,
     p_vaddr: u64,
+    p_paddr: u64,
     p_filesz: u64,
     p_memsz: u64,
     p_align: u64,
@@ -603,20 +611,15 @@ struct DynamicInfo {
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let s = bytes.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
+    core_read_u16_le(bytes, off)
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let s = bytes.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    core_read_u32_le(bytes, off)
 }
 
 fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
-    let s = bytes.get(off..off.checked_add(8)?)?;
-    Some(u64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
+    core_read_u64_le(bytes, off)
 }
 
 fn read_i64_le(bytes: &[u8], off: usize) -> Option<i64> {
@@ -1250,9 +1253,41 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_phnum"))?;
     // P0 (R31): For ET_DYN / ET_EXEC loader-view ELFs, unconditionally reject `e_phnum == PN_XNUM`
     // BEFORE consulting section header 0 (`E_PCC_ELF_PN_XNUM_FORBIDDEN`), matching glibc 2.42
-    // `elf/dl-load.c:1068-1107` which reads `header->e_phnum` directly.
+    // `elf/dl-load.c:1068-1107` which reads `header->e_phnum` directly, and cross-validate the
+    // ELF64 header + PHDR table bounds directly with the Verus-verified `noble_pcc_core` parser.
     if matches!(e_type, ET_DYN | ET_EXEC) {
         reject_pn_xnum_for_loader_view(phnum_raw)?;
+        if e_machine == EM_X86_64 && phnum_raw > 0 {
+            core_parse_elf64_header(bytes).map_err(|err| match err {
+                ElfCoreError::BadVersion => PccElfError::new(
+                    "E_PCC_ELF_BAD_VERSION",
+                    "unsupported ELF header version (expected EV_CURRENT=1)",
+                ),
+                ElfCoreError::BadMachine => PccElfError::new(
+                    "E_PCC_UNSUPPORTED_ARCH",
+                    format!("unsupported ELF machine {e_machine} (expected EM_X86_64={EM_X86_64})"),
+                ),
+                ElfCoreError::ExtendedPhnum => PccElfError::new(
+                    "E_PCC_ELF_PN_XNUM_FORBIDDEN",
+                    "extended program header count e_phnum == PN_XNUM is forbidden in loader-view mode",
+                ),
+                ElfCoreError::BadPhentsize => PccElfError::new(
+                    "E_PCC_NOT_ELF64",
+                    format!("invalid e_phentsize {phentsize} (expected {ELF64_PHDR_MIN_SIZE})"),
+                ),
+                ElfCoreError::PhdrTableOutOfBounds => PccElfError::new(
+                    "E_PCC_NOT_ELF64",
+                    format!(
+                        "program header table out of bounds for file size {}",
+                        bytes.len()
+                    ),
+                ),
+                other => PccElfError::new(
+                    "E_PCC_NOT_ELF64",
+                    format!("ELF64 header validation failed: {other:?}"),
+                ),
+            })?;
+        }
     }
     let shentsize = read_u16_le(bytes, 58)
         .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "failed reading e_shentsize"))?
@@ -1377,6 +1412,8 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
                 .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_offset"))?;
             let p_vaddr = read_u64_le(bytes, base + 16)
                 .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_vaddr"))?;
+            let p_paddr = read_u64_le(bytes, base + 24)
+                .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_paddr"))?;
             let p_filesz = read_u64_le(bytes, base + 32)
                 .ok_or_else(|| PccElfError::new("E_PCC_NOT_ELF64", "truncated p_filesz"))?;
             let p_memsz = read_u64_le(bytes, base + 40)
@@ -1410,6 +1447,7 @@ fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
                 p_flags,
                 p_offset,
                 p_vaddr,
+                p_paddr,
                 p_filesz,
                 p_memsz,
                 p_align,
@@ -2235,6 +2273,21 @@ enum MappedMetadataLookup<'a> {
     NotMapped,
 }
 
+fn collect_pt_load_entries(phdrs: &[Elf64Phdr]) -> Vec<PtLoadEntry> {
+    phdrs
+        .iter()
+        .filter(|ph| ph.p_type == PT_LOAD)
+        .map(|ph| PtLoadEntry {
+            p_flags: ph.p_flags,
+            p_offset: ph.p_offset,
+            p_vaddr: ph.p_vaddr,
+            p_paddr: ph.p_paddr,
+            p_filesz: ph.p_filesz,
+            p_memsz: ph.p_memsz,
+        })
+        .collect()
+}
+
 fn vaddr_range_to_file_slice<'a>(
     elf_bytes: &'a [u8],
     phdrs: &[Elf64Phdr],
@@ -2244,6 +2297,46 @@ fn vaddr_range_to_file_slice<'a>(
     let Some(end_vaddr) = vaddr.checked_add(size) else {
         return MappedMetadataLookup::NotMapped;
     };
+    if size > 0 {
+        let pt_loads = collect_pt_load_entries(phdrs);
+        if core_validate_pt_load_geometry(&pt_loads, elf_bytes.len() as u64).is_ok() {
+            let slice_from_seg = |seg: &PtLoadEntry| -> Option<&'a [u8]> {
+                let seg_file_end = seg.p_vaddr.checked_add(seg.p_filesz)?;
+                if end_vaddr > seg_file_end {
+                    return None;
+                }
+                let rel = vaddr - seg.p_vaddr;
+                let file_off_u64 = seg.p_offset.checked_add(rel)?;
+                let file_off = usize::try_from(file_off_u64).ok()?;
+                let size_u = usize::try_from(size).ok()?;
+                let file_end = file_off.checked_add(size_u)?;
+                elf_bytes.get(file_off..file_end)
+            };
+            return match core_find_containing_pt_load(&pt_loads, vaddr, size, PF_R, 0) {
+                Ok(idx) => match slice_from_seg(&pt_loads[idx]) {
+                    Some(slice) => MappedMetadataLookup::Readable(slice),
+                    None => MappedMetadataLookup::NotMapped,
+                },
+                Err(ElfCoreError::SegmentFlagsMismatch) => {
+                    match core_find_containing_pt_load(&pt_loads, vaddr, size, 0, 0) {
+                        Ok(idx) => {
+                            let seg = &pt_loads[idx];
+                            if slice_from_seg(seg).is_some() {
+                                MappedMetadataLookup::NotReadable {
+                                    p_vaddr: seg.p_vaddr,
+                                    p_flags: seg.p_flags,
+                                }
+                            } else {
+                                MappedMetadataLookup::NotMapped
+                            }
+                        }
+                        Err(_) => MappedMetadataLookup::NotMapped,
+                    }
+                }
+                Err(_) => MappedMetadataLookup::NotMapped,
+            };
+        }
+    }
     for ph in phdrs {
         if ph.p_type != PT_LOAD {
             continue;
@@ -2300,27 +2393,14 @@ fn vaddr_range_to_readable_file_slice<'a>(
     }
 }
 
-/// Standard System V ELF symbol hash (`_dl_elf_hash`).
+/// Standard System V ELF symbol hash (`_dl_elf_hash`), delegated to Verus-verified `noble-pcc-core`.
 fn elf_hash(name: &[u8]) -> u32 {
-    let mut h: u32 = 0;
-    for &b in name {
-        h = (h << 4).wrapping_add(u32::from(b));
-        let g = h & 0xf000_0000;
-        if g != 0 {
-            h ^= g >> 24;
-        }
-        h &= !g;
-    }
-    h
+    core_elf_sysv_hash(name)
 }
 
-/// Standard GNU ELF symbol hash (`dl_new_hash` / DJB2).
+/// Standard GNU ELF symbol hash (`dl_new_hash` / DJB2), delegated to Verus-verified `noble-pcc-core`.
 fn gnu_hash(name: &[u8]) -> u32 {
-    let mut h: u32 = 5381;
-    for &b in name {
-        h = h.wrapping_mul(33).wrapping_add(u32::from(b));
-    }
-    h
+    core_elf_gnu_hash(name)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4021,48 +4101,78 @@ fn extract_elf_symbol_text_impl(
             ),
         ));
     }
-    // P1-5 (R31): Walk `PT_LOAD` entries in their ORIGINAL program-header order (matching glibc
-    // `dl-load.c:1255-1268` / `dl-map-segments.h:83-150`) and enforce in O(n) time:
-    //   1. Non-decreasing `p_vaddr` (`E_PCC_ELF_PT_LOAD_UNORDERED` on any descending `p_vaddr`),
-    //   2. Strictly ascending byte-range disjointness (`prev_end <= cur_start`, implying
-    //      `prev_start < prev_end <= cur_start`, else `E_PCC_OVERLAPPING_PT_LOAD`),
-    //   3. 4 KiB page-rounded disjointness (`prev_page_end <= cur_page_start`, else
-    //      `E_PCC_ELF_PAGE_OVERLAP`).
-    for win in load_ranges.windows(2) {
-        let (prev_idx, prev_start, _, _, _) = win[0];
-        let (cur_idx, cur_start, _, _, _) = win[1];
-        if cur_start < prev_start {
-            return Err(PccElfError::new(
-                "E_PCC_ELF_PT_LOAD_UNORDERED",
-                format!(
-                    "PT_LOAD segment {cur_idx} (p_vaddr=0x{cur_start:x}) appears out of ascending order after PT_LOAD segment {prev_idx} (p_vaddr=0x{prev_start:x})"
-                ),
-            ));
-        }
-    }
-    for win in load_ranges.windows(2) {
-        let (prev_idx, prev_start, prev_end, _, _) = win[0];
-        let (cur_idx, cur_start, cur_end, _, _) = win[1];
-        if prev_end > cur_start {
-            return Err(PccElfError::new(
-                "E_PCC_OVERLAPPING_PT_LOAD",
-                format!(
-                    "PT_LOAD segment {cur_idx} [0x{cur_start:x}, 0x{cur_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})"
-                ),
-            ));
-        }
-    }
-    for win in load_ranges.windows(2) {
-        let (prev_idx, prev_start, prev_end, prev_page_start, prev_page_end) = win[0];
-        let (cur_idx, cur_start, cur_end, cur_page_start, cur_page_end) = win[1];
-        if prev_page_end > cur_page_start {
-            return Err(PccElfError::new(
-                "E_PCC_ELF_PAGE_OVERLAP",
-                format!(
-                    "PT_LOAD segment {cur_idx} page-rounded range [0x{cur_page_start:x}, 0x{cur_page_end:x}) (vaddr [0x{cur_start:x}, 0x{cur_end:x})) overlaps PT_LOAD segment {prev_idx} page-rounded range [0x{prev_page_start:x}, 0x{prev_page_end:x}) (vaddr [0x{prev_start:x}, 0x{prev_end:x}))"
-                ),
-            ));
-        }
+    // P1-5 (R31): Delegate authoritative `PT_LOAD` geometry, W^X, strictly ascending order,
+    // byte disjointness, and 4 KiB page-rounded disjointness in original program-header order
+    // directly to the Verus-verified `noble_pcc_core::elf64_loader::validate_pt_load_geometry`,
+    // classifying `SegmentUnsortedOrPageOverlap` onto the exact fine-grained `E_PCC_*` codes.
+    let pt_load_entries = collect_pt_load_entries(&elf.phdrs);
+    if let Err(core_err) = core_validate_pt_load_geometry(&pt_load_entries, elf_bytes.len() as u64) {
+        return Err(match core_err {
+            ElfCoreError::SegmentWxViolation => PccElfError::new(
+                "E_PCC_WX_SEGMENT",
+                "PT_LOAD segment has forbidden W+X flags",
+            ),
+            ElfCoreError::SegmentFileszExceedsMemsz => PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                "PT_LOAD segment has p_filesz > p_memsz",
+            ),
+            ElfCoreError::SegmentFileOutOfBounds => PccElfError::new(
+                "E_PCC_NOT_ELF64",
+                "PT_LOAD segment file range exceeds ELF file bounds",
+            ),
+            ElfCoreError::SegmentVaddrOverflow | ElfCoreError::SegmentPaddrOverflow => {
+                PccElfError::new(
+                    "E_PCC_LOADER_VIEW_MISMATCH",
+                    format!("PT_LOAD segment address range overflow: {core_err:?}"),
+                )
+            }
+            ElfCoreError::SegmentUnsortedOrPageOverlap => {
+                for win in load_ranges.windows(2) {
+                    let (prev_idx, prev_start, _, _, _) = win[0];
+                    let (cur_idx, cur_start, _, _, _) = win[1];
+                    if cur_start < prev_start {
+                        return Err(PccElfError::new(
+                            "E_PCC_ELF_PT_LOAD_UNORDERED",
+                            format!(
+                                "PT_LOAD segment {cur_idx} (p_vaddr=0x{cur_start:x}) appears out of ascending order after PT_LOAD segment {prev_idx} (p_vaddr=0x{prev_start:x})"
+                            ),
+                        ));
+                    }
+                }
+                for win in load_ranges.windows(2) {
+                    let (prev_idx, prev_start, prev_end, _, _) = win[0];
+                    let (cur_idx, cur_start, cur_end, _, _) = win[1];
+                    if prev_end > cur_start {
+                        return Err(PccElfError::new(
+                            "E_PCC_OVERLAPPING_PT_LOAD",
+                            format!(
+                                "PT_LOAD segment {cur_idx} [0x{cur_start:x}, 0x{cur_end:x}) overlaps PT_LOAD segment {prev_idx} [0x{prev_start:x}, 0x{prev_end:x})"
+                            ),
+                        ));
+                    }
+                }
+                for win in load_ranges.windows(2) {
+                    let (prev_idx, prev_start, prev_end, prev_page_start, prev_page_end) = win[0];
+                    let (cur_idx, cur_start, cur_end, cur_page_start, cur_page_end) = win[1];
+                    if prev_page_end > cur_page_start {
+                        return Err(PccElfError::new(
+                            "E_PCC_ELF_PAGE_OVERLAP",
+                            format!(
+                                "PT_LOAD segment {cur_idx} page-rounded range [0x{cur_page_start:x}, 0x{cur_page_end:x}) (vaddr [0x{cur_start:x}, 0x{cur_end:x})) overlaps PT_LOAD segment {prev_idx} page-rounded range [0x{prev_page_start:x}, 0x{prev_page_end:x}) (vaddr [0x{prev_start:x}, 0x{prev_end:x}))"
+                            ),
+                        ));
+                    }
+                }
+                PccElfError::new(
+                    "E_PCC_OVERLAPPING_PT_LOAD",
+                    "PT_LOAD segments are unsorted or overlap at byte/page granularity",
+                )
+            }
+            other => PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                format!("PT_LOAD geometry validation failed: {other:?}"),
+            ),
+        });
     }
     if exec_load_count > 1 {
         return Err(PccElfError::new(
@@ -4438,8 +4548,9 @@ fn extract_loader_view_symbol_text(
         PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "symbol vaddr+size overflow")
     })?;
 
-    // 5. Map `[st_value, st_value + st_size)` through executable `PT_LOAD` (`PF_X`) program header,
-    //    verifying disjointness at both byte and 4 KiB page granularity.
+    // 5. Map `[st_value, st_value + st_size)` through executable `PT_LOAD` (`PF_X && !PF_W`) via
+    //    Verus-verified `O(log n)` `find_containing_pt_load` (since `pt_loads` is already certified
+    //    strictly sorted and 4 KiB page-disjoint by `validate_pt_load_geometry`).
     let fn_page_start = fn_start & !ELF_PAGE_MASK;
     let fn_page_end = fn_end
         .checked_add(ELF_PAGE_MASK)
@@ -4450,38 +4561,55 @@ fn extract_loader_view_symbol_text(
                 "symbol page-rounded end overflow",
             )
         })?;
-    let mut matching_phdr: Option<&Elf64Phdr> = None;
-    for (idx, ph) in elf.phdrs.iter().enumerate() {
-        if ph.p_type != PT_LOAD {
-            continue;
+    let pt_loads = collect_pt_load_entries(&elf.phdrs);
+    let exec_phdr = match core_find_containing_pt_load(&pt_loads, fn_start, dyn_sym.st_size, PF_X, PF_W)
+    {
+        Ok(idx) => {
+            let seg = pt_loads[idx];
+            let seg_file_end = seg.p_vaddr.checked_add(seg.p_filesz).ok_or_else(|| {
+                PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_LOAD vaddr+filesz overflow")
+            })?;
+            if fn_start < seg.p_vaddr || fn_end > seg_file_end {
+                return Err(PccElfError::new(
+                    "E_PCC_LOADER_VIEW_MISMATCH",
+                    format!(
+                        "symbol `{fn_name}` range [0x{fn_start:x}, 0x{fn_end:x}) exceeds executable PT_LOAD file range [0x{:x}, 0x{seg_file_end:x})",
+                        seg.p_vaddr
+                    ),
+                ));
+            }
+            seg
         }
-        if ph.p_memsz == 0 {
+        Err(ElfCoreError::VaddrRangeOverflow) => {
             return Err(PccElfError::new(
-                "E_PCC_ELF_EMPTY_PT_LOAD",
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                "symbol vaddr+size overflow",
+            ));
+        }
+        Err(ElfCoreError::SegmentFlagsMismatch) => {
+            return Err(PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
                 format!(
-                    "PT_LOAD segment {idx} (vaddr=0x{:x}, offset=0x{:x}) has forbidden zero p_memsz",
-                    ph.p_vaddr, ph.p_offset
+                    "symbol `{fn_name}` resides in non-executable or W+X PT_LOAD segment"
                 ),
             ));
         }
-        let seg_mem_end = ph.p_vaddr.checked_add(ph.p_memsz.max(ph.p_filesz)).ok_or_else(|| {
-            PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_LOAD vaddr+memsz overflow")
-        })?;
-        let seg_page_start = ph.p_vaddr & !ELF_PAGE_MASK;
-        let seg_page_end = seg_mem_end
-            .checked_add(ELF_PAGE_MASK)
-            .map(|v| v & !ELF_PAGE_MASK)
-            .ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_LOADER_VIEW_MISMATCH",
-                    "PT_LOAD page-rounded end overflow",
-                )
-            })?;
-        // Check any byte- or page-level overlap with [fn_start, fn_end)
-        if (fn_start < seg_mem_end && fn_end > ph.p_vaddr)
-            || (fn_page_start < seg_page_end && fn_page_end > seg_page_start)
-        {
-            if matching_phdr.is_some() {
+        Err(_) => {
+            let mut page_hits = 0usize;
+            for seg in &pt_loads {
+                let seg_mem_end = seg.p_vaddr.saturating_add(seg.p_memsz.max(seg.p_filesz));
+                let seg_page_start = seg.p_vaddr & !ELF_PAGE_MASK;
+                let seg_page_end = seg_mem_end
+                    .checked_add(ELF_PAGE_MASK)
+                    .map(|v| v & !ELF_PAGE_MASK)
+                    .unwrap_or(u64::MAX);
+                if (fn_start < seg_mem_end && fn_end > seg.p_vaddr)
+                    || (fn_page_start < seg_page_end && fn_page_end > seg_page_start)
+                {
+                    page_hits += 1;
+                }
+            }
+            if page_hits > 1 {
                 return Err(PccElfError::new(
                     "E_PCC_ELF_PAGE_OVERLAP",
                     format!(
@@ -4489,39 +4617,14 @@ fn extract_loader_view_symbol_text(
                     ),
                 ));
             }
-            if (ph.p_flags & PF_X) == 0 {
-                return Err(PccElfError::new(
-                    "E_PCC_LOADER_VIEW_MISMATCH",
-                    format!(
-                        "symbol `{fn_name}` resides in or shares a 4 KiB page with non-executable PT_LOAD segment (flags=0x{:x})",
-                        ph.p_flags
-                    ),
-                ));
-            }
-            let seg_file_end = ph.p_vaddr.checked_add(ph.p_filesz).ok_or_else(|| {
-                PccElfError::new("E_PCC_LOADER_VIEW_MISMATCH", "PT_LOAD vaddr+filesz overflow")
-            })?;
-            if fn_start < ph.p_vaddr || fn_end > seg_file_end {
-                return Err(PccElfError::new(
-                    "E_PCC_LOADER_VIEW_MISMATCH",
-                    format!(
-                        "symbol `{fn_name}` range [0x{fn_start:x}, 0x{fn_end:x}) exceeds executable PT_LOAD file range [0x{:x}, 0x{seg_file_end:x})",
-                        ph.p_vaddr
-                    ),
-                ));
-            }
-            matching_phdr = Some(ph);
+            return Err(PccElfError::new(
+                "E_PCC_LOADER_VIEW_MISMATCH",
+                format!(
+                    "symbol `{fn_name}` [0x{fn_start:x}, 0x{fn_end:x}) is not mapped by any executable PT_LOAD segment"
+                ),
+            ));
         }
-    }
-
-    let exec_phdr = matching_phdr.ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_LOADER_VIEW_MISMATCH",
-            format!(
-                "symbol `{fn_name}` [0x{fn_start:x}, 0x{fn_end:x}) is not mapped by any executable PT_LOAD segment"
-            ),
-        )
-    })?;
+    };
 
     let loader_file_off = exec_phdr
         .p_offset

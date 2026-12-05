@@ -34,6 +34,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use noble_pcc_core::extent_math::{
+    checked_const_access_end_bytes as core_checked_const_access_end_bytes,
+    checked_loop_iter_extent_bytes as core_checked_loop_iter_extent_bytes,
+    checked_monotone_loop_acc_extent_bytes as core_checked_monotone_loop_acc_extent_bytes,
+    checked_stack_arena_range as core_checked_stack_arena_range,
+};
 use noble_ssa::ir::blake3_domain;
 use crate::pcc_elf::{
     apply_scrubbed_lean_env, apply_scrubbed_lean_env_with_paths, build_mem_tcb_disclosure,
@@ -1614,7 +1620,7 @@ pub fn derive_checked_param_byte_len_u64(
         max_const_slice_base_elems,
         const_idx_overflow,
     } = param;
-    let stride: u128 = match kind {
+    let stride: u64 = match kind {
         PccMemParamKind::BufU8 => 1,
         PccMemParamKind::BufWord64 => 8,
         PccMemParamKind::I64 => return Ok(Some(0)),
@@ -1629,33 +1635,22 @@ pub fn derive_checked_param_byte_len_u64(
         ));
     }
 
-    let check_elems_to_u64 = |elems: u128, desc: &str| -> Result<u64, PccElfError> {
-        let byte_len = elems.checked_mul(stride).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
-                format!(
-                    "function `{}` buffer param `{name}` {desc} ({elems} elems * stride {stride}) overflows u128",
-                    ssa_fn.name
-                ),
-            )
-        })?;
-        u64::try_from(byte_len).map_err(|_| {
-            PccElfError::new(
-                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
-                format!(
-                    "function `{}` buffer param `{name}` {desc} ({elems} elems * stride {stride} = {byte_len} bytes) overflows u64",
-                    ssa_fn.name
-                ),
-            )
-        })
+    let map_extent_err = |desc: &str| {
+        PccElfError::new(
+            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+            format!(
+                "function `{}` buffer param `{name}` {desc} (stride {stride}) overflows u64",
+                ssa_fn.name
+            ),
+        )
     };
 
-    // Defense-in-depth check on `param.max_const_elem_idx`.
+    // Defense-in-depth check on `param.max_const_elem_idx` via Verus-verified `extent_math`.
     let mut max_concrete_bytes: Option<u64> = match *max_const_elem_idx {
-        Some(m) => Some(check_elems_to_u64(
-            u128::from(m) + 1u128,
-            "static extent",
-        )?),
+        Some(m) => Some(
+            core_checked_const_access_end_bytes(m, 0, stride, u64::MAX)
+                .map_err(|_| map_extent_err("static extent"))?,
+        ),
         None => None,
     };
 
@@ -1674,20 +1669,17 @@ pub fn derive_checked_param_byte_len_u64(
         saw_param_access = true;
         match origin {
             PccMemAccessOrigin::Const { elem_idx } => {
-                let bytes = check_elems_to_u64(
-                    u128::from(*elem_idx) + 1u128,
-                    "constant access extent",
-                )?;
+                let bytes = core_checked_const_access_end_bytes(*elem_idx, 0, stride, u64::MAX)
+                    .map_err(|_| map_extent_err("constant access extent"))?;
                 max_concrete_bytes = Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
             }
             PccMemAccessOrigin::ScalarParam {
                 param_id: _,
                 offset_elems,
             } => {
-                let bytes = check_elems_to_u64(
-                    16u128 + u128::from(*offset_elems),
-                    "scalar-param dynamic extent",
-                )?;
+                let bytes =
+                    core_checked_loop_iter_extent_bytes(16, *offset_elems, stride, u64::MAX)
+                        .map_err(|_| map_extent_err("scalar-param dynamic extent"))?;
                 max_concrete_bytes = Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
             }
             PccMemAccessOrigin::LoopIv {
@@ -1697,14 +1689,9 @@ pub fn derive_checked_param_byte_len_u64(
                 PccMemLoopBound::Literal(k) => {
                     // R39-P1-3: Literal-bound loops ALWAYS derive their frame extent from `k`,
                     // completely independent of any clause's `concrete_bound`.
-                    let bytes = if *k == 0 {
-                        0u64
-                    } else {
-                        check_elems_to_u64(
-                            u128::from(*k) + u128::from(*offset_elems),
-                            "literal loop-iv extent",
-                        )?
-                    };
+                    let bytes =
+                        core_checked_loop_iter_extent_bytes(*k, *offset_elems, stride, u64::MAX)
+                            .map_err(|_| map_extent_err("literal loop-iv extent"))?;
                     max_concrete_bytes =
                         Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
                 }
@@ -1719,14 +1706,9 @@ pub fn derive_checked_param_byte_len_u64(
                         ));
                     }
                     if let Some(n) = concrete_bound {
-                        let bytes = if n == 0 {
-                            0u64
-                        } else {
-                            check_elems_to_u64(
-                                u128::from(n) + u128::from(*offset_elems),
-                                "loop-iv dynamic extent",
-                            )?
-                        };
+                        let bytes =
+                            core_checked_loop_iter_extent_bytes(n, *offset_elems, stride, u64::MAX)
+                                .map_err(|_| map_extent_err("loop-iv dynamic extent"))?;
                         max_concrete_bytes =
                             Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
                     } else {
@@ -1757,10 +1739,9 @@ pub fn derive_checked_param_byte_len_u64(
                     ));
                 }
                 if let Some(n) = concrete_bound {
-                    let bytes = check_elems_to_u64(
-                        u128::from(n) + 1u128 + u128::from(*offset_elems),
-                        "loop-bound-param extent",
-                    )?;
+                    let bytes =
+                        core_checked_const_access_end_bytes(n, *offset_elems, stride, u64::MAX)
+                            .map_err(|_| map_extent_err("loop-bound-param extent"))?;
                     max_concrete_bytes =
                         Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
                 } else {
@@ -1778,19 +1759,15 @@ pub fn derive_checked_param_byte_len_u64(
                 offset_elems,
             } => match bound {
                 PccMemLoopBound::Literal(k) => {
-                    // R40-P1-4: `pcc_ssa.rs` enforces the in-body pre-yield invariant
-                    // `0 <= acc <= iv < k`, so a zero-trip loop (`k == 0`) makes NO access
-                    // (`0` bytes), and a `k > 0`-trip loop accesses at most index
-                    // `(k - 1) + offset_elems`, i.e., `(k + offset_elems) * stride` bytes,
-                    // completely independent of any clause's `concrete_bound`.
-                    let bytes = if *k == 0 {
-                        0u64
-                    } else {
-                        check_elems_to_u64(
-                            u128::from(*k) + u128::from(*offset_elems),
-                            "literal monotone-loop-acc extent",
-                        )?
-                    };
+                    // R40-P1-4: Delegated directly to Verus-verified `checked_monotone_loop_acc_extent_bytes`:
+                    // `0` bytes when `k == 0`, and exact `(k + offset_elems) * stride` bytes when `k > 0`.
+                    let bytes = core_checked_monotone_loop_acc_extent_bytes(
+                        *k,
+                        *offset_elems,
+                        stride,
+                        u64::MAX,
+                    )
+                    .map_err(|_| map_extent_err("literal monotone-loop-acc extent"))?;
                     max_concrete_bytes =
                         Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
                 }
@@ -1805,14 +1782,13 @@ pub fn derive_checked_param_byte_len_u64(
                         ));
                     }
                     if let Some(n) = concrete_bound {
-                        let bytes = if n == 0 {
-                            0u64
-                        } else {
-                            check_elems_to_u64(
-                                u128::from(n) + u128::from(*offset_elems),
-                                "monotone-loop-acc extent",
-                            )?
-                        };
+                        let bytes = core_checked_monotone_loop_acc_extent_bytes(
+                            n,
+                            *offset_elems,
+                            stride,
+                            u64::MAX,
+                        )
+                        .map_err(|_| map_extent_err("monotone-loop-acc extent"))?;
                         max_concrete_bytes =
                             Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
                     } else {
@@ -1849,10 +1825,12 @@ pub fn derive_checked_param_byte_len_u64(
     // populating `ssa_fn.accesses`.
     if !saw_param_access && *has_dynamic_idx {
         if let Some(n) = concrete_bound {
-            let bytes = check_elems_to_u64(
-                u128::from(*max_const_slice_base_elems) + u128::from(n),
-                "dynamic extent",
-            )?;
+            let bytes = if n == 0 {
+                core_checked_loop_iter_extent_bytes(*max_const_slice_base_elems, 0, stride, u64::MAX)
+            } else {
+                core_checked_loop_iter_extent_bytes(n, *max_const_slice_base_elems, stride, u64::MAX)
+            }
+            .map_err(|_| map_extent_err("dynamic extent"))?;
             max_concrete_bytes = Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
         } else if ssa_fn.loop_bound_param.is_some() {
             if *max_const_slice_base_elems > 0 || max_concrete_bytes.is_some() {
@@ -1866,15 +1844,18 @@ pub fn derive_checked_param_byte_len_u64(
             }
             return Ok(None);
         } else {
-            let bytes = check_elems_to_u64(
-                u128::from(*max_const_slice_base_elems) + 16u128,
-                "non-loop dynamic extent",
-            )?;
+            let bytes = core_checked_loop_iter_extent_bytes(
+                16,
+                *max_const_slice_base_elems,
+                stride,
+                u64::MAX,
+            )
+            .map_err(|_| map_extent_err("non-loop dynamic extent"))?;
             max_concrete_bytes = Some(max_concrete_bytes.map_or(bytes, |cur| cur.max(bytes)));
         }
     }
 
-    Ok(Some(max_concrete_bytes.unwrap_or(stride as u64)))
+    Ok(Some(max_concrete_bytes.unwrap_or(stride)))
 }
 
 /// Computes the byte-length Lean expression for a buffer parameter given an optional
@@ -3305,7 +3286,20 @@ pub fn compute_mem_clause_entry_witness_with_stack(
             ),
         )
     })?;
-    let stack_arena_base = rsp0.wrapping_sub(stack_bound_bytes);
+    let (stack_arena_base, stack_arena_len_u64) =
+        if rsp0 > stack_bound_bytes && rsp0 <= u64::MAX - 8 {
+            core_checked_stack_arena_range(rsp0, stack_bound_bytes).map_err(|err| {
+                PccElfError::new(
+                    "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                    format!(
+                        "function `{}` witness stack arena (rsp0=0x{rsp0:x}, stack_bound={stack_bound_bytes}) failed checked_stack_arena_range: {err:?}",
+                        ssa_fn.name
+                    ),
+                )
+            })?
+        } else {
+            (rsp0.wrapping_sub(stack_bound_bytes), stack_arena_len_u64)
+        };
 
     // Explicitly verify every witness precondition matching `NobleMemSem` bit-for-bit.
     if let (Some(n), Some(bp)) = (concrete_bound, ssa_fn.loop_bound_param) {
@@ -4168,29 +4162,24 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
                 offset_elems,
             } => match bound {
                 PccMemLoopBound::Literal(k) => {
+                    let stride_u64 = stride as u64;
+                    let bytes = core_checked_loop_iter_extent_bytes(
+                        *k,
+                        *offset_elems,
+                        stride_u64,
+                        u64::MAX,
+                    )
+                    .map_err(|_| {
+                        PccElfError::new(
+                            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                            format!(
+                                "function `{}` buffer param `{}` literal loop-iv extent (k={k}, offset={offset_elems}, stride={stride}) overflows u64",
+                                ssa_fn.name, param.name
+                            ),
+                        )
+                    })?;
                     let entry = per_buf_static_elems.entry(*buf_param_id).or_insert(0);
-                    if *k > 0 {
-                        let elems = u128::from(*k) + u128::from(*offset_elems);
-                        let bytes = elems.checked_mul(stride).ok_or_else(|| {
-                            PccElfError::new(
-                                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
-                                format!(
-                                    "function `{}` buffer param `{}` literal loop-iv extent ({elems} elems * stride {stride}) overflows u128",
-                                    ssa_fn.name, param.name
-                                ),
-                            )
-                        })?;
-                        if bytes > u128::from(u64::MAX) {
-                            return Err(PccElfError::new(
-                                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
-                                format!(
-                                    "function `{}` buffer param `{}` literal loop-iv extent ({elems} elems * stride {stride} = {bytes} bytes) overflows u64",
-                                    ssa_fn.name, param.name
-                                ),
-                            ));
-                        }
-                        *entry = (*entry).max(elems);
-                    }
+                    *entry = (*entry).max(u128::from(bytes / stride_u64));
                 }
                 PccMemLoopBound::Param(pid) => {
                     if *pid != bp {
@@ -4203,16 +4192,21 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
                         ));
                     }
                     dynamic_buf_ids.insert(*buf_param_id);
-                    let bytes = (u128::from(*offset_elems) + 1u128) * stride;
-                    if bytes > u128::from(u64::MAX) {
-                        return Err(PccElfError::new(
+                    let _ = core_checked_const_access_end_bytes(
+                        *offset_elems,
+                        0,
+                        stride as u64,
+                        u64::MAX,
+                    )
+                    .map_err(|_| {
+                        PccElfError::new(
                             "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
                             format!(
                                 "function `{}` buffer param `{}` dynamic loop offset ({offset_elems} elems * stride {stride}) overflows u64",
                                 ssa_fn.name, param.name
                             ),
-                        ));
-                    }
+                        )
+                    })?;
                 }
             },
             PccMemAccessOrigin::MonotoneLoopAcc {
@@ -4220,31 +4214,25 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
                 offset_elems,
             } => match bound {
                 PccMemLoopBound::Literal(k) => {
-                    // R40-P1-4: Pre-yield monotone accumulator satisfies `0 <= acc <= iv < k`,
-                    // so `k == 0` yields `0` elements and `k > 0` yields `(k + offset_elems)`.
+                    // R40-P1-4: Delegated directly to Verus-verified `checked_monotone_loop_acc_extent_bytes`.
+                    let stride_u64 = stride as u64;
+                    let bytes = core_checked_monotone_loop_acc_extent_bytes(
+                        *k,
+                        *offset_elems,
+                        stride_u64,
+                        u64::MAX,
+                    )
+                    .map_err(|_| {
+                        PccElfError::new(
+                            "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                            format!(
+                                "function `{}` buffer param `{}` literal monotone-acc extent (k={k}, offset={offset_elems}, stride={stride}) overflows u64",
+                                ssa_fn.name, param.name
+                            ),
+                        )
+                    })?;
                     let entry = per_buf_static_elems.entry(*buf_param_id).or_insert(0);
-                    if *k > 0 {
-                        let elems = u128::from(*k) + u128::from(*offset_elems);
-                        let bytes = elems.checked_mul(stride).ok_or_else(|| {
-                            PccElfError::new(
-                                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
-                                format!(
-                                    "function `{}` buffer param `{}` literal monotone-acc extent ({elems} elems * stride {stride}) overflows u128",
-                                    ssa_fn.name, param.name
-                                ),
-                            )
-                        })?;
-                        if bytes > u128::from(u64::MAX) {
-                            return Err(PccElfError::new(
-                                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
-                                format!(
-                                    "function `{}` buffer param `{}` literal monotone-acc extent ({elems} elems * stride {stride} = {bytes} bytes) overflows u64",
-                                    ssa_fn.name, param.name
-                                ),
-                            ));
-                        }
-                        *entry = (*entry).max(elems);
-                    }
+                    *entry = (*entry).max(u128::from(bytes / stride_u64));
                 }
                 PccMemLoopBound::Param(pid) => {
                     if *pid != bp {
@@ -4257,16 +4245,21 @@ pub fn derive_unbounded_loop_spec(ssa_fn: &PccMemFunction) -> Result<UnboundedLo
                         ));
                     }
                     dynamic_buf_ids.insert(*buf_param_id);
-                    let bytes = (u128::from(*offset_elems) + 1u128) * stride;
-                    if bytes > u128::from(u64::MAX) {
-                        return Err(PccElfError::new(
+                    let _ = core_checked_const_access_end_bytes(
+                        *offset_elems,
+                        0,
+                        stride as u64,
+                        u64::MAX,
+                    )
+                    .map_err(|_| {
+                        PccElfError::new(
                             "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
                             format!(
                                 "function `{}` buffer param `{}` dynamic loop offset ({offset_elems} elems * stride {stride}) overflows u64",
                                 ssa_fn.name, param.name
                             ),
-                        ));
-                    }
+                        )
+                    })?;
                 }
             },
             PccMemAccessOrigin::LoopBoundParam {
@@ -4424,6 +4417,16 @@ fn build_unbounded_slot_safe_and_inhabitation(
             ),
         )
     })?;
+    if out_bytes > 0 && witness_rsp0 <= u64::MAX - 8 {
+        let _ = core_checked_stack_arena_range(witness_rsp0, stack_bound_bytes).map_err(|err| {
+            PccElfError::new(
+                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                format!(
+                    "function `{ssa_fn_name}` unbounded witness stack arena failed checked_stack_arena_range: {err:?}"
+                ),
+            )
+        })?;
+    }
     let inhabitation_prop = format!(
         "(∃ (init : X86_64MemSem.MemAbiInitState) (n : BitVec 64), X86_64LoopInv.unboundedPrecond init n {out_bytes}#64 ∧ {slot_safe_expr})"
     );
@@ -4651,6 +4654,17 @@ pub fn render_resp_index_avx512_mem_btv_lean_module_with_nonce(
             ),
         )
     })?;
+    if witness_rsp0 <= u64::MAX - 8 {
+        let _ = core_checked_stack_arena_range(witness_rsp0, stack_bound_bytes).map_err(|err| {
+            PccElfError::new(
+                "E_PCC_MEM_VACUOUS_ENTRY_FRAME",
+                format!(
+                    "function `{}` RESP witness stack arena failed checked_stack_arena_range: {err:?}",
+                    ssa_fn.name
+                ),
+            )
+        })?;
+    }
     let slot_safe_expr = build_unbounded_slot_safe_expr(
         &stack_range,
         "(init.rsi, maxOff <<< 3#64)",

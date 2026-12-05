@@ -20,6 +20,14 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use noble_pcc_core::extent_math::{
+    check_ptr_nonnull_aligned_nowrap as core_check_ptr_nonnull_aligned_nowrap,
+    check_three_region_call_geometry as core_check_three_region_call_geometry,
+    checked_stack_arena_range as core_checked_stack_arena_range,
+    half_open_ranges_disjoint as core_half_open_ranges_disjoint, ExtentCoreError,
+    ThreeRegionCallGeometry, MAX_ADMISSIBLE_UNBOUNDED_LEN as CORE_MAX_ADMISSIBLE_UNBOUNDED_LEN,
+    UNBOUNDED_MAX_N_EXCLUSIVE as CORE_UNBOUNDED_MAX_N_EXCLUSIVE,
+};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_module::lower_nssa_module_to_llvm;
 use noble_ssa::pcc_ssa::{
@@ -60,8 +68,8 @@ pub const DEFAULT_PROVER: &str = "alive2";
 pub const DEFAULT_PROVER_VERSION: &str = "21.0";
 pub const DEFAULT_PRECONDITIONS: [&str; 2] = ["--disable-poison-input", "--disable-undef-input"];
 pub const DEFAULT_TARGET_CPU: &str = "native";
-pub const UNBOUNDED_MAX_N_EXCLUSIVE: u64 = 1u64 << 62;
-pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN: u64 = UNBOUNDED_MAX_N_EXCLUSIVE - 1;
+pub const UNBOUNDED_MAX_N_EXCLUSIVE: u64 = CORE_UNBOUNDED_MAX_N_EXCLUSIVE;
+pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN: u64 = CORE_MAX_ADMISSIBLE_UNBOUNDED_LEN;
 pub const DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN_STR: &str = "4611686018427387903";
 /// Default caller-side `--stack-bytes` CLI headroom for `resolve-and-check-call` (NEVER used to
 /// fabricate a callee's `required_stack_bytes` on `RefinementRecord`!).
@@ -6772,10 +6780,6 @@ pub fn parse_u64_dec_or_hex(raw: &str, flag: &str) -> Result<u64, RefinementErro
     }
 }
 
-fn half_open_ranges_overlap(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> bool {
-    a_lo < a_hi && b_lo < b_hi && a_lo < b_hi && b_lo < a_hi
-}
-
 fn map_store_tamper_to_refinement_tampered(mut err: RefinementError) -> RefinementError {
     if err.code == "E_STORE_TAMPERED" {
         err.code = "E_REFINEMENT_TAMPERED".to_string();
@@ -7350,8 +7354,9 @@ fn resolve_and_check_call_impl(
     }
 
     // Precondition 4: Non-wrapping addresses (`rdi + rdx_len`, `rsi + out_bytes`,
-    // `rsp - stack_bytes`, and saved return-address slot `rsp + 8`) (`R37-P1-1`)
-    let in_end = args.rdi.checked_add(args.rdx_len).ok_or_else(|| {
+    // `rsp - stack_bytes`, and saved return-address slot `rsp + 8`) delegated directly to
+    // Verus-verified `noble_pcc_core::extent_math` (`R37-P1-1`).
+    let in_end = core_check_ptr_nonnull_aligned_nowrap(args.rdi, args.rdx_len, 1).map_err(|_| {
         RefinementError::new(
             "E_CALL_PRECOND_WRAP",
             format!(
@@ -7365,51 +7370,55 @@ fn resolve_and_check_call_impl(
             "rdx_len_str": args.rdx_len.to_string(),
         }))
     })?;
-    let out_end = args.rsi.checked_add(args.out_bytes).ok_or_else(|| {
-        RefinementError::new(
-            "E_CALL_PRECOND_WRAP",
-            format!(
-                "output buffer range [0x{:x}, 0x{:x} + {}) wraps 64-bit address space",
-                args.rsi, args.rsi, args.out_bytes
-            ),
-        )
-        .with_details(json!({
-            "buffer": "output_rsi",
-            "rsi_str": args.rsi.to_string(),
-            "out_bytes_str": args.out_bytes.to_string(),
-        }))
-    })?;
-    let stack_lo = args.rsp.checked_sub(args.stack_bytes).ok_or_else(|| {
-        RefinementError::new(
-            "E_CALL_PRECOND_WRAP",
-            format!(
-                "stack arena [0x{:x} - {}, 0x{:x}) underflows 64-bit address space",
-                args.rsp, args.stack_bytes, args.rsp
-            ),
-        )
-        .with_details(json!({
-            "buffer": "stack_rsp",
-            "rsp_str": args.rsp.to_string(),
-            "stack_bytes_str": args.stack_bytes.to_string(),
-        }))
-    })?;
-    let stack_hi = args.rsp.checked_add(8).ok_or_else(|| {
-        RefinementError::new(
-            "E_CALL_PRECOND_WRAP",
-            format!(
-                "saved return-address slot [0x{:x}, 0x{:x} + 8) wraps 64-bit address space",
-                args.rsp, args.rsp
-            ),
-        )
-        .with_details(json!({
-            "buffer": "stack_ret_addr",
-            "rsp_str": args.rsp.to_string(),
-            "ret_slot_bytes": 8,
-        }))
-    })?;
+    let out_end =
+        core_check_ptr_nonnull_aligned_nowrap(args.rsi, args.out_bytes, 1).map_err(|_| {
+            RefinementError::new(
+                "E_CALL_PRECOND_WRAP",
+                format!(
+                    "output buffer range [0x{:x}, 0x{:x} + {}) wraps 64-bit address space",
+                    args.rsi, args.rsi, args.out_bytes
+                ),
+            )
+            .with_details(json!({
+                "buffer": "output_rsi",
+                "rsi_str": args.rsi.to_string(),
+                "out_bytes_str": args.out_bytes.to_string(),
+            }))
+        })?;
+    let (stack_lo, stack_arena_len) = core_checked_stack_arena_range(args.rsp, args.stack_bytes)
+        .map_err(|_| {
+            if args.rsp.checked_sub(args.stack_bytes).is_none() {
+                RefinementError::new(
+                    "E_CALL_PRECOND_WRAP",
+                    format!(
+                        "stack arena [0x{:x} - {}, 0x{:x}) underflows 64-bit address space",
+                        args.rsp, args.stack_bytes, args.rsp
+                    ),
+                )
+                .with_details(json!({
+                    "buffer": "stack_rsp",
+                    "rsp_str": args.rsp.to_string(),
+                    "stack_bytes_str": args.stack_bytes.to_string(),
+                }))
+            } else {
+                RefinementError::new(
+                    "E_CALL_PRECOND_WRAP",
+                    format!(
+                        "saved return-address slot [0x{:x}, 0x{:x} + 8) wraps 64-bit address space",
+                        args.rsp, args.rsp
+                    ),
+                )
+                .with_details(json!({
+                    "buffer": "stack_ret_addr",
+                    "rsp_str": args.rsp.to_string(),
+                    "ret_slot_bytes": 8,
+                }))
+            }
+        })?;
+    let stack_hi = stack_lo + stack_arena_len;
 
     // Precondition 5a: Disjointness between input `[rdi, rdi+rdx_len)` and output `[rsi, rsi+out_bytes)`
-    if half_open_ranges_overlap(args.rdi, in_end, args.rsi, out_end) {
+    if !core_half_open_ranges_disjoint(args.rdi, in_end, args.rsi, out_end) {
         return Err(RefinementError::new(
             "E_CALL_PRECOND_ALIASING",
             format!(
@@ -7427,7 +7436,7 @@ fn resolve_and_check_call_impl(
 
     // Precondition 5b: Disjointness between stack arena + 8-byte saved return-address slot
     // `[rsp - stack_bytes, rsp + 8)` and BOTH buffers (`R37-P1-1`)
-    if half_open_ranges_overlap(stack_lo, stack_hi, args.rdi, in_end) {
+    if !core_half_open_ranges_disjoint(stack_lo, stack_hi, args.rdi, in_end) {
         return Err(RefinementError::new(
             "E_CALL_PRECOND_STACK_OVERLAP",
             format!(
@@ -7441,7 +7450,7 @@ fn resolve_and_check_call_impl(
             "conflicting_buffer": "input_rdi",
         })));
     }
-    if half_open_ranges_overlap(stack_lo, stack_hi, args.rsi, out_end) {
+    if !core_half_open_ranges_disjoint(stack_lo, stack_hi, args.rsi, out_end) {
         return Err(RefinementError::new(
             "E_CALL_PRECOND_STACK_OVERLAP",
             format!(
@@ -7458,26 +7467,64 @@ fn resolve_and_check_call_impl(
 
     // Precondition 5c (`R41-P1-5`): Enforce committed per-argument pointer alignment
     // (`args.rdi % rdi_align_bytes == 0` AND `args.rsi % rsi_align_bytes == 0`) matching the
-    // `align N` assumptions emitted into LLVM IR for Alive2 (`BufWord64` => `align 8`).
-    if !args.rdi.is_multiple_of(contract_rdi_align_bytes)
-        || !args.rsi.is_multiple_of(contract_rsi_align_bytes)
-    {
-        return Err(RefinementError::new(
-            E_CALL_PRECOND_ALIGNMENT,
-            format!(
-                "buffer pointer alignment violated for `{}` (rdi=0x{:x} requires align {}, rsi=0x{:x} requires align {})",
-                rec.fn_name, args.rdi, contract_rdi_align_bytes, args.rsi, contract_rsi_align_bytes
+    // `align N` assumptions emitted into LLVM IR for Alive2 (`BufWord64` => `align 8`),
+    // plus unified Verus-verified 3-region geometry gate (`check_three_region_call_geometry`).
+    let geom = ThreeRegionCallGeometry {
+        rdi: args.rdi,
+        rdx_len: args.rdx_len,
+        rdi_align: contract_rdi_align_bytes,
+        rsi: args.rsi,
+        out_bytes: args.out_bytes,
+        rsi_align: contract_rsi_align_bytes,
+        rsp: args.rsp,
+        stack_bytes: args.stack_bytes,
+    };
+    if let Err(err) = core_check_three_region_call_geometry(geom) {
+        return Err(match err {
+            ExtentCoreError::MisalignedPointer | ExtentCoreError::InvalidAlignment => {
+                RefinementError::new(
+                    E_CALL_PRECOND_ALIGNMENT,
+                    format!(
+                        "buffer pointer alignment violated for `{}` (rdi=0x{:x} requires align {}, rsi=0x{:x} requires align {})",
+                        rec.fn_name,
+                        args.rdi,
+                        contract_rdi_align_bytes,
+                        args.rsi,
+                        contract_rsi_align_bytes
+                    ),
+                )
+                .with_details(json!({
+                    "fn_name": rec.fn_name,
+                    "rdi_str": args.rdi.to_string(),
+                    "rdi_align_bytes": contract_rdi_align_bytes,
+                    "rsi_str": args.rsi.to_string(),
+                    "rsi_align_bytes": contract_rsi_align_bytes,
+                    "verified": false,
+                    "call_admitted": false,
+                }))
+            }
+            ExtentCoreError::NullOrZeroStackFrame => RefinementError::new(
+                E_CALL_PRECOND_NULL_POINTER,
+                format!("null pointer precondition violated for `{}`", rec.fn_name),
             ),
-        )
-        .with_details(json!({
-            "fn_name": rec.fn_name,
-            "rdi_str": args.rdi.to_string(),
-            "rdi_align_bytes": contract_rdi_align_bytes,
-            "rsi_str": args.rsi.to_string(),
-            "rsi_align_bytes": contract_rsi_align_bytes,
-            "verified": false,
-            "call_admitted": false,
-        })));
+            ExtentCoreError::ExtentOverflow | ExtentCoreError::StackArenaOverflow => {
+                RefinementError::new(
+                    "E_CALL_PRECOND_WRAP",
+                    format!("address range wrap violated for `{}`", rec.fn_name),
+                )
+            }
+            ExtentCoreError::RegionOverlap => RefinementError::new(
+                "E_CALL_PRECOND_ALIASING",
+                format!("3-region disjointness violated for `{}`", rec.fn_name),
+            ),
+            other => RefinementError::new(
+                "E_CALL_PRECOND_WRAP",
+                format!(
+                    "3-region preflight geometry rejected for `{}`: {other:?}",
+                    rec.fn_name
+                ),
+            ),
+        });
     }
 
     let rel_op = rec

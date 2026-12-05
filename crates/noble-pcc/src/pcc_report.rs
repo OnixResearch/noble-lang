@@ -32,6 +32,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use noble_pcc_core::interval_math::{
+    check_monotonic_unverified_gate as core_check_monotonic_unverified_gate,
+    compute_unverified_exec_bytes as core_compute_unverified_exec_bytes,
+    merge_sorted_intervals_in_place as core_merge_sorted_intervals_in_place,
+    validate_canonical_intervals as core_validate_canonical_intervals, HalfOpenInterval,
+    IntervalCoreError,
+};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
     hex_to_bytes, parse_strict_json_object, validate_strict_json_object_rows, Blake3Hex,
@@ -1925,29 +1932,28 @@ pub fn compute_contract_hash(
 
 /// Compute the exact deduplicated set union of half-open `[vaddr_start, vaddr_end)` ranges.
 ///
-/// Merges overlapping and adjacent intervals so aliased/overlapping symbols can NEVER be
-/// double-counted or subtracted twice.
+/// Merges overlapping and adjacent intervals via Verus-verified
+/// `noble_pcc_core::interval_math::merge_sorted_intervals_in_place` so aliased/overlapping
+/// symbols can NEVER be double-counted or subtracted twice.
 pub fn merge_vaddr_ranges(ranges: &[VaddrRange]) -> Vec<VaddrRange> {
-    let mut non_empty: Vec<VaddrRange> = ranges
+    let mut intervals: Vec<HalfOpenInterval> = ranges
         .iter()
-        .copied()
         .filter(|r| r.vaddr_start < r.vaddr_end)
+        .map(|r| HalfOpenInterval {
+            lo: r.vaddr_start,
+            hi: r.vaddr_end,
+        })
         .collect();
-    non_empty.sort_by_key(|r| (r.vaddr_start, r.vaddr_end));
+    intervals.sort_by_key(|iv| (iv.lo, iv.hi));
 
-    let mut merged: Vec<VaddrRange> = Vec::with_capacity(non_empty.len());
-    for r in non_empty {
-        if let Some(last) = merged.last_mut() {
-            if r.vaddr_start <= last.vaddr_end {
-                if r.vaddr_end > last.vaddr_end {
-                    last.vaddr_end = r.vaddr_end;
-                }
-                continue;
-            }
-        }
-        merged.push(r);
-    }
-    merged
+    let out_len = core_merge_sorted_intervals_in_place(&mut intervals).unwrap_or_default();
+    intervals[..out_len]
+        .iter()
+        .map(|iv| VaddrRange {
+            vaddr_start: iv.lo,
+            vaddr_end: iv.hi,
+        })
+        .collect()
 }
 
 /// Exact set difference `a \ b` of two sorted, merged `VaddrRange` sets.
@@ -6684,28 +6690,38 @@ pub(crate) fn compute_coverage_report(
     });
 
     let merged_verified_ranges = merge_vaddr_ranges(&raw_ranges);
-    let mut verified_exec_bytes = 0u64;
-    for r in &merged_verified_ranges {
-        verified_exec_bytes = verified_exec_bytes.checked_add(r.len()).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_VERIFIED_RANGE",
-                "verified_exec_bytes summation overflow",
-            )
-        })?;
-    }
+    let merged_intervals: Vec<HalfOpenInterval> = merged_verified_ranges
+        .iter()
+        .map(|r| HalfOpenInterval {
+            lo: r.vaddr_start,
+            hi: r.vaddr_end,
+        })
+        .collect();
+    let verified_exec_bytes = core_validate_canonical_intervals(&merged_intervals).map_err(|err| {
+        let detail = match err {
+            IntervalCoreError::EmptyOrInvertedInterval => {
+                "merged_verified_ranges contains empty/inverted interval"
+            }
+            IntervalCoreError::UnsortedOrUnmergedIntervals => {
+                "merged_verified_ranges is unsorted or unmerged"
+            }
+            IntervalCoreError::LengthSumOverflow => "verified_exec_bytes summation overflow",
+            _ => "merged_verified_ranges validation failed",
+        };
+        PccElfError::new("E_PCC_INVALID_VERIFIED_RANGE", detail)
+    })?;
 
-    let unverified_text_bytes = loader_view
-        .total_exec_bytes
-        .checked_sub(verified_exec_bytes)
-        .ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_VERIFIED_RANGE",
-                format!(
-                    "verified_exec_bytes ({verified_exec_bytes}) exceeds total_exec_bytes ({})",
-                    loader_view.total_exec_bytes
-                ),
-            )
-        })?;
+    let unverified_text_bytes =
+        core_compute_unverified_exec_bytes(loader_view.total_exec_bytes, verified_exec_bytes)
+            .map_err(|_| {
+                PccElfError::new(
+                    "E_PCC_INVALID_VERIFIED_RANGE",
+                    format!(
+                        "verified_exec_bytes ({verified_exec_bytes}) exceeds total_exec_bytes ({})",
+                        loader_view.total_exec_bytes
+                    ),
+                )
+            })?;
 
     let provenance_verified = !verified_functions.is_empty()
         && verified_functions
@@ -6972,31 +6988,29 @@ fn validate_coverage_report_invariants(
         ));
     }
 
-    let mut prev_end: Option<u64> = None;
-    let mut merged_sum = 0u64;
-    for r in &report.merged_verified_ranges {
-        if r.vaddr_start >= r.vaddr_end {
-            return Err(PccElfError::new(
-                "E_PCC_INVALID_COVERAGE_REPORT",
-                format!("{label} merged_verified_ranges contains empty/inverted range"),
-            ));
-        }
-        if let Some(pe) = prev_end {
-            if r.vaddr_start <= pe {
-                return Err(PccElfError::new(
-                    "E_PCC_INVALID_COVERAGE_REPORT",
-                    format!("{label} merged_verified_ranges is unsorted, overlapping, or unmerged adjacent"),
-                ));
+    let merged_intervals: Vec<HalfOpenInterval> = report
+        .merged_verified_ranges
+        .iter()
+        .map(|r| HalfOpenInterval {
+            lo: r.vaddr_start,
+            hi: r.vaddr_end,
+        })
+        .collect();
+    let merged_sum = core_validate_canonical_intervals(&merged_intervals).map_err(|err| {
+        let msg = match err {
+            IntervalCoreError::EmptyOrInvertedInterval => {
+                format!("{label} merged_verified_ranges contains empty/inverted range")
             }
-        }
-        prev_end = Some(r.vaddr_end);
-        merged_sum = merged_sum.checked_add(r.len()).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_COVERAGE_REPORT",
-                format!("{label} merged_verified_ranges byte sum overflow"),
-            )
-        })?;
-    }
+            IntervalCoreError::UnsortedOrUnmergedIntervals => {
+                format!("{label} merged_verified_ranges is unsorted, overlapping, or unmerged adjacent")
+            }
+            IntervalCoreError::LengthSumOverflow => {
+                format!("{label} merged_verified_ranges byte sum overflow")
+            }
+            _ => format!("{label} merged_verified_ranges failed canonical validation"),
+        };
+        PccElfError::new("E_PCC_INVALID_COVERAGE_REPORT", msg)
+    })?;
     if merged_sum != report.verified_exec_bytes {
         return Err(PccElfError::new(
             "E_PCC_INVALID_COVERAGE_REPORT",
@@ -7006,18 +7020,17 @@ fn validate_coverage_report_invariants(
             ),
         ));
     }
-    let expected_unverified = report
-        .total_exec_bytes
-        .checked_sub(report.verified_exec_bytes)
-        .ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_COVERAGE_REPORT",
-                format!(
-                    "{label} verified_exec_bytes ({}) exceeds total_exec_bytes ({})",
-                    report.verified_exec_bytes, report.total_exec_bytes
-                ),
-            )
-        })?;
+    let expected_unverified =
+        core_compute_unverified_exec_bytes(report.total_exec_bytes, report.verified_exec_bytes)
+            .map_err(|_| {
+                PccElfError::new(
+                    "E_PCC_INVALID_COVERAGE_REPORT",
+                    format!(
+                        "{label} verified_exec_bytes ({}) exceeds total_exec_bytes ({})",
+                        report.verified_exec_bytes, report.total_exec_bytes
+                    ),
+                )
+            })?;
     if report.unverified_text_bytes != expected_unverified {
         return Err(PccElfError::new(
             "E_PCC_INVALID_COVERAGE_REPORT",
@@ -7141,7 +7154,7 @@ pub fn check_coverage_gate_with_options(
         );
     }
 
-    if new_u > old_u {
+    if !core_check_monotonic_unverified_gate(old_u, new_u) {
         return fail_with(
             "E_PCC_UNVERIFIED_BYTES_REGRESSION",
             format!(

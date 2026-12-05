@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/noble-ssa",
+    "crates/noble-pcc-core",
     "crates/noble-pcc",
     "crates/noble-lower",
 ]
@@ -16,6 +17,7 @@ documentation = "https://noble-lang.org/spec/"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
 
 [workspace.dependencies]
 blake3 = "1.5"
