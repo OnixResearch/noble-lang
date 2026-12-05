@@ -19,13 +19,17 @@ TAP_NAME="${NOBLE_OS_TAP:-tap0}"
 GUEST_MAC="${NOBLE_OS_MAC:-52:54:00:12:34:56}"
 QEMU_SHELL_PORT="${NOBLE_OS_QEMU_SHELL_PORT:-2323}"
 QEMU_RESP_PORT="${NOBLE_OS_QEMU_RESP_PORT:-6379}"
+DISK_PATH="${NOBLE_OS_DISK:-/tmp/noble-os-disk.img}"
+DISK_SIZE_BYTES=$((4 * 1024 * 1024))
+NO_DISK=0
 
 usage() {
     cat <<'EOF'
 Usage: scripts/run-noble-os-chv.sh [OPTIONS]
 
 Build and boot bare-metal Noble OS (Ring-0 PVH microkernel, 9 PCC-verified
-kernels, 256-entry IDT, 5 SIPs, Redox-style scheme bus, interactive serial +
+kernels, 256-entry IDT, 7 SIPs, Redox-style scheme bus incl. blk: + fs:,
+persistent VirtIO-blk BLAKE3 content-addressed filesystem, interactive serial +
 TCP 2323 shell + TCP 6379 RESP2 KV server) interactively in Cloud Hypervisor
 54.0 (default) or QEMU KVM.
 
@@ -34,6 +38,10 @@ Options:
   --out <ELF>                    Output PVH ELF path (default: /tmp/noble-os-chv.elf,
                                  or /tmp/noble-os-qemu.elf when --vmm qemu)
   --no-net                       Disable VirtIO networking (serial-only console)
+  --disk <PATH>                  Raw VirtIO-blk disk image for the persistent fs:
+                                 (default: /tmp/noble-os-disk.img; a 4 MiB sparse
+                                 raw image is created automatically if missing)
+  --no-disk                      Do not attach a VirtIO-blk disk (fs: unmounted)
   --rebuild                      Force rebuilding release noble-lower binary
   -h, --help                     Show this help message and exit
 
@@ -42,6 +50,13 @@ Networking:
     automatically when tap0 is present; falls back to serial-only if absent.
   - qemu: attaches user-mode VirtIO 1.0 net with hostfwd on
     127.0.0.1:2323 (shell) and 127.0.0.1:6379 (RESP2) unless --no-net.
+
+Storage:
+  - cloud-hypervisor: --disk path=<PATH>,image_type=raw
+  - qemu: -drive file=<PATH>,format=raw,if=none,id=d0
+          -device virtio-blk-pci,drive=d0,disable-legacy=on
+  A blank (all-zero) disk is auto-formatted as NOBLCAFS on first boot; files
+  written with 'write <name> <text>' persist across reboots on the same image.
 
 Type 'help' at the 'noble> ' prompt, or 'shutdown' to cleanly power off the VM.
 EOF
@@ -59,6 +74,22 @@ while [[ $# -gt 0 ]]; do
             ;;
         --rebuild)
             REBUILD=1
+            shift
+            ;;
+        --no-disk)
+            NO_DISK=1
+            shift
+            ;;
+        --disk)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --disk requires a file path" >&2
+                exit 2
+            fi
+            DISK_PATH="$2"
+            shift 2
+            ;;
+        --disk=*)
+            DISK_PATH="${1#--disk=}"
             shift
             ;;
         --vmm)
@@ -109,6 +140,21 @@ case "${VMM}" in
         exit 2
         ;;
 esac
+
+if [[ ${NO_DISK} -eq 0 ]]; then
+    if [[ -z "${DISK_PATH}" ]]; then
+        echo "ERROR: --disk path must not be empty (use --no-disk to disable storage)" >&2
+        exit 2
+    fi
+    if [[ ! -e "${DISK_PATH}" ]]; then
+        mkdir -p "$(dirname "${DISK_PATH}")"
+        truncate -s "${DISK_SIZE_BYTES}" "${DISK_PATH}"
+        echo "[noble-os] Created 4 MiB sparse raw disk image: ${DISK_PATH}" >&2
+    elif [[ ! -f "${DISK_PATH}" ]]; then
+        echo "ERROR: --disk path is not a regular file: ${DISK_PATH}" >&2
+        exit 2
+    fi
+fi
 
 if [[ -d "${PINNED_RUST_BIN}" ]]; then
     export PATH="${PINNED_RUST_BIN}:${PATH}"
@@ -173,6 +219,13 @@ if [[ "${VMM}" == "cloud-hypervisor" ]]; then
         fi
     fi
 
+    if [[ ${NO_DISK} -eq 0 ]]; then
+        CH_ARGS+=(--disk "path=${DISK_PATH},image_type=raw")
+        echo "[noble-os] Attaching VirtIO-blk disk: ${DISK_PATH}" >&2
+    else
+        echo "[noble-os] No VirtIO-blk disk attached (--no-disk)." >&2
+    fi
+
     exec "${CLOUD_HYPERVISOR_BIN}" "${CH_ARGS[@]}"
 else
     if [[ ! -x "${QEMU_BIN}" ]]; then
@@ -197,6 +250,16 @@ else
         echo "[noble-os] Booting in QEMU KVM (TCP shell: 127.0.0.1:${QEMU_SHELL_PORT} | RESP2: 127.0.0.1:${QEMU_RESP_PORT})" >&2
     else
         echo "[noble-os] Booting in QEMU KVM (serial-only mode, --no-net)." >&2
+    fi
+
+    if [[ ${NO_DISK} -eq 0 ]]; then
+        QEMU_ARGS+=(
+            -drive "file=${DISK_PATH},format=raw,if=none,id=d0"
+            -device virtio-blk-pci,drive=d0,disable-legacy=on
+        )
+        echo "[noble-os] Attaching VirtIO-blk disk: ${DISK_PATH}" >&2
+    else
+        echo "[noble-os] No VirtIO-blk disk attached (--no-disk)." >&2
     fi
 
     exec "${QEMU_BIN}" "${QEMU_ARGS[@]}"
