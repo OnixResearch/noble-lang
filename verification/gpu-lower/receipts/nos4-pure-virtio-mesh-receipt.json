@@ -1,0 +1,124 @@
+{
+  "milestone": "NOS-4",
+  "status": "pass",
+  "architecture": "zero_c11_zero_clang_zero_lld_pure_noble_os_virtio_mesh",
+  "build": {
+    "c_lines": 0,
+    "clang_invocations": 0,
+    "lld_invocations": 0,
+    "verified_noble_os_bytes": 48444,
+    "verified_kernels_count": 10,
+    "trampoline_bytes": 2497,
+    "verified_code_pct": 95.098,
+    "virtio_blk_driver_enabled": true,
+    "virtio_net_mesh_enabled": true,
+    "idt_vectors": 32,
+    "raw_linked_text_blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191",
+    "linked_text_blake3": "01ee69922fe2afda489a460fa5a60bc7e59d4cacdc161bf4ed33fa7dd38b87b6",
+    "elf_blake3": "d9eb91665d9ec5baac96085caaf776e852aed18aac5246a9510b6a597c7164bd",
+    "wx_enforced": true,
+    "zero_wx_segments": true,
+    "stack_guard_unmapped": true,
+    "callees": [
+      {
+        "name": "os_cap_arena",
+        "fn_name": "os_cap_arena_exec",
+        "byte_len": 2727,
+        "raw_text_blake3": "5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c"
+      },
+      {
+        "name": "os_shell_parse",
+        "fn_name": "os_shell_parse_exec",
+        "byte_len": 4069,
+        "raw_text_blake3": "77f19b87eab42b0ee9697f6160af1e13436c33d299fcd7b22c8bda7f97055de5"
+      },
+      {
+        "name": "os_linear_ring",
+        "fn_name": "os_linear_ring_exec",
+        "byte_len": 3116,
+        "raw_text_blake3": "1f1cbbe002bc65bcb0777b3b2245e992f82281db874a6e0e7f7fc5a6627ec471"
+      },
+      {
+        "name": "os_cafs_engine",
+        "fn_name": "os_cafs_engine_exec",
+        "byte_len": 4070,
+        "raw_text_blake3": "f4196242ed01760aec15d4f79abc5aedc93f273951cb891bca8eea401a0aa21f"
+      },
+      {
+        "name": "os_kv_engine",
+        "fn_name": "os_kv_engine_exec",
+        "byte_len": 3913,
+        "raw_text_blake3": "d788cb5c723288b0ad989bfffd1f060e991e0e3216773405681307c04088cfcb"
+      },
+      {
+        "name": "os_mesh_proto",
+        "fn_name": "os_mesh_proto_exec",
+        "byte_len": 3767,
+        "raw_text_blake3": "18e31aa9ada6c3a7d7645e0a1ac95712dd889f8a4d78f63fe903d4c92196960a"
+      },
+      {
+        "name": "os_sip_exec",
+        "fn_name": "os_sip_exec_step",
+        "byte_len": 4035,
+        "raw_text_blake3": "cbbaded6e14173e464dee722ef51838d808be644941b7a4d615952b0f879d928"
+      },
+      {
+        "name": "os_net_frame",
+        "fn_name": "os_net_frame_exec",
+        "byte_len": 3797,
+        "raw_text_blake3": "066bd3898b653fc3c6da1086edcbb1a3a898aafed90f7c8210b907ed9a74d92d"
+      },
+      {
+        "name": "os_virtio_blk_ring",
+        "fn_name": "os_virtio_blk_ring_exec",
+        "byte_len": 3428,
+        "raw_text_blake3": "bf77bebfa233c9f225bf4484e2d37614e70ba35e7df2763c845ec780c5f5e708"
+      }
+    ],
+    "js_elf_audit": {
+      "elf_size_bytes": 81920,
+      "pt_load_count": 2,
+      "wx_segments": 0,
+      "pvh_phys32_entry_hex": "0x00200000",
+      "stack_guard_unmapped": true,
+      "idt_gates_verified": 32
+    }
+  },
+  "stage2_cloud_hypervisor_virtio_blk_persistence": {
+    "vmm": "cloud-hypervisor-54.0",
+    "disk_format": "raw-4MiB",
+    "boot1_ms": 18.683,
+    "boot1_mkfs": "MKFS_OK",
+    "boot1_write": "WRITE_OK",
+    "boot1_ls": "LS OK count=1",
+    "boot1_cat": "FS_OK",
+    "boot1_exit_code": 0,
+    "boot2_ms": 16.17,
+    "boot2_persisted_ls": "LS OK count=1",
+    "boot2_persisted_cat": "FS_OK",
+    "boot2_exit_code": 0
+  },
+  "stage3_qemu_kvm_2node_virtio_net_mesh": {
+    "vmm": "qemu-11.1.2-kvm",
+    "transport": "virtio-net-pci-modern-udp-4242-nmsh-v1",
+    "node_a_boot_ms": 106.542,
+    "node_b_boot_ms": 101.294,
+    "ping_reply": "MESH_NET_RX op=0x81 PONG",
+    "remote_kv_set_reply": "MESH_NET_RX op=0x83 KV_OK",
+    "node_b_local_kv_get": "KV_OK pure_mesh",
+    "remote_kv_get_reply": "MESH_NET_RX op=0x82 KV_OK pure_mesh",
+    "node_b_ps_before_migrate": "PS OK a=1 h=0 m=0 s=1 w=0",
+    "live_sip_migrate_reply": "MESH_OK MESH_NET_RX op=0x87 SPAWN_OK",
+    "node_a_post_migrate_step": "ERR_SIP_TRANSFERRED",
+    "node_b_ps_after_migrate": "PS OK a=2 h=0 m=0 s=1 w=0",
+    "node_b_migrated_sip_step": "STEP_OK",
+    "node_a_blk_coexist_ls": "LS OK count=1",
+    "node_a_exit_code": 0,
+    "node_b_exit_code": 0
+  },
+  "stage4_nos3_backwards_compatibility": {
+    "passed": true,
+    "wall_ms": 10259.74
+  },
+  "total_wall_ms": 10750.647
+}
