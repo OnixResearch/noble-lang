@@ -122,6 +122,83 @@ enum SlotLoc {
     Dead,
 }
 
+/// Serializable per-slot storage assignment aligned with `X86_64RegAllocSem.lean`
+/// (`SlotLoc.reg` vs `SlotLoc.spill disp8`, plus compile-time folded/dead slots).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RegallocSlotLocation {
+    Reg { reg: String },
+    Spill { disp8: u32, fits_disp8: bool },
+    Const { value: u64 },
+    FusedCond,
+    Dead,
+}
+
+/// Single slot entry in [`RegallocAllocationMap`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegallocSlotEntry {
+    pub slot: usize,
+    #[serde(flatten)]
+    pub location: RegallocSlotLocation,
+}
+
+/// Exportable register-allocation map aligned with `X86_64RegAllocSem.lean` (`RegAllocPlan`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegallocAllocationMap {
+    pub schema: String,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub num_slots: usize,
+    pub ret_slot: usize,
+    pub slot_locations: Vec<RegallocSlotEntry>,
+    pub callee_saved_pushed: Vec<String>,
+    pub frame_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub reg_pool: Vec<String>,
+    pub regs_allocated: usize,
+    pub spilled_slots: usize,
+    pub spill_frame_slots: usize,
+    pub const_folded_slots: usize,
+    pub fused_cond_slots: usize,
+    pub dead_slots: usize,
+}
+
+/// Output file paths written by `noble-lower compile-store-world-regalloc`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegallocCliOutputs {
+    pub elf_path: Option<String>,
+    pub bin_path: Option<String>,
+    pub alloc_map_path: Option<String>,
+}
+
+/// Clean JSON CLI output for `noble-lower compile-store-world-regalloc`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RegallocCliOutput {
+    pub schema: String,
+    pub status: String,
+    pub trust_role: String,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub regalloc_text_len: usize,
+    pub baseline_text_len: usize,
+    pub size_reduction_pct: f64,
+    pub compression_ratio: f64,
+    pub regalloc_frame_bytes: usize,
+    pub baseline_frame_bytes: usize,
+    pub regalloc_text_blake3: String,
+    pub raw_text_blake3: String,
+    pub elf_blake3: String,
+    pub regs_allocated: usize,
+    pub spilled_slots: usize,
+    pub spill_frame_slots: usize,
+    pub const_folded_slots: usize,
+    pub fused_cond_slots: usize,
+    pub dead_slots: usize,
+    pub callee_saved_pushed: Vec<String>,
+    pub static_stack_bound_bytes: usize,
+    pub outputs: RegallocCliOutputs,
+}
+
 /// Compiled register-allocated `StoreWorld` artifact (executable PIC ELF64 `.so` + diagnostics).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegallocStoreWorldArtifact {
@@ -141,11 +218,58 @@ pub struct RegallocStoreWorldArtifact {
     pub text_len: usize,
     pub text_blake3: String,
     pub raw_text_blake3: String,
+    pub elf_blake3: String,
     pub stmt_count: usize,
+    pub alloc_map: RegallocAllocationMap,
     #[serde(skip)]
     pub text_bytes: Vec<u8>,
     #[serde(skip)]
     pub elf_bytes: Vec<u8>,
+}
+
+/// Construct the clean CLI JSON summary comparing register-allocated codegen against baseline.
+pub fn build_regalloc_cli_output(
+    artifact: &RegallocStoreWorldArtifact,
+    baseline_text_len: usize,
+    baseline_frame_bytes: usize,
+    outputs: RegallocCliOutputs,
+) -> RegallocCliOutput {
+    let size_reduction_pct = if baseline_text_len > 0 {
+        ((baseline_text_len as f64 - artifact.text_len as f64) * 100.0)
+            / (baseline_text_len as f64)
+    } else {
+        0.0
+    };
+    let compression_ratio = if artifact.text_len > 0 {
+        (baseline_text_len as f64) / (artifact.text_len as f64)
+    } else {
+        0.0
+    };
+    RegallocCliOutput {
+        schema: "noble-lower-compile-store-world-regalloc/v1".to_string(),
+        status: "ok".to_string(),
+        trust_role: "untrusted_compiler_zero_lean_emission".to_string(),
+        fn_name: artifact.fn_name.clone(),
+        ssa_blake3: artifact.ssa_blake3.clone(),
+        regalloc_text_len: artifact.text_len,
+        baseline_text_len,
+        size_reduction_pct,
+        compression_ratio,
+        regalloc_frame_bytes: artifact.frame_bytes,
+        baseline_frame_bytes,
+        regalloc_text_blake3: artifact.text_blake3.clone(),
+        raw_text_blake3: artifact.raw_text_blake3.clone(),
+        elf_blake3: artifact.elf_blake3.clone(),
+        regs_allocated: artifact.reg_allocated_slots,
+        spilled_slots: artifact.spilled_slots,
+        spill_frame_slots: artifact.spill_frame_slots,
+        const_folded_slots: artifact.const_folded_slots,
+        fused_cond_slots: artifact.fused_cond_slots,
+        dead_slots: artifact.dead_slots,
+        callee_saved_pushed: artifact.saved_callee_regs.clone(),
+        static_stack_bound_bytes: artifact.static_stack_bound_bytes,
+        outputs,
+    }
 }
 
 // ============================================================================
@@ -1654,11 +1778,58 @@ pub fn compile_store_world_regalloc(
     let elf_bytes = package_linked_pic_elf64_so(prog.fn_name(), &text_bytes, &[])?;
     let text_blake3 = hash_pcc_text_bytes(&text_bytes);
     let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
+    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
     let static_stack_bound_bytes = plan
         .saved_callee_regs
         .len()
         .saturating_mul(8)
         .saturating_add(plan.frame_bytes);
+    let saved_callee_regs: Vec<String> = plan
+        .saved_callee_regs
+        .iter()
+        .map(|r| r.name().to_string())
+        .collect();
+    let slot_locations: Vec<RegallocSlotEntry> = plan
+        .slot_locs
+        .iter()
+        .enumerate()
+        .map(|(slot, &loc)| {
+            let location = match loc {
+                SlotLoc::Reg(r) => RegallocSlotLocation::Reg {
+                    reg: r.name().to_string(),
+                },
+                SlotLoc::Stack(off) => RegallocSlotLocation::Spill {
+                    disp8: off,
+                    fits_disp8: i8::try_from(off).is_ok(),
+                },
+                SlotLoc::Const(value) => RegallocSlotLocation::Const { value },
+                SlotLoc::FusedCond => RegallocSlotLocation::FusedCond,
+                SlotLoc::Dead => RegallocSlotLocation::Dead,
+            };
+            RegallocSlotEntry { slot, location }
+        })
+        .collect();
+    let alloc_map = RegallocAllocationMap {
+        schema: "noble-regalloc-map/v1".to_string(),
+        fn_name: prog.fn_name().to_string(),
+        ssa_blake3: prog.ssa_blake3().to_string(),
+        num_slots: prog.num_slots(),
+        ret_slot: prog.ret_slot(),
+        slot_locations,
+        callee_saved_pushed: saved_callee_regs.clone(),
+        frame_bytes: plan.frame_bytes,
+        static_stack_bound_bytes,
+        reg_pool: ALLOCATABLE_REGS
+            .iter()
+            .map(|r| r.name().to_string())
+            .collect(),
+        regs_allocated: plan.reg_allocated_slots,
+        spilled_slots: plan.spilled_slots,
+        spill_frame_slots: plan.spill_frame_slots,
+        const_folded_slots: plan.const_folded_slots,
+        fused_cond_slots: plan.fused_cond_slots,
+        dead_slots: plan.dead_slots,
+    };
 
     Ok(RegallocStoreWorldArtifact {
         program: format!("ssa:{}", prog.fn_name()),
@@ -1671,17 +1842,15 @@ pub fn compile_store_world_regalloc(
         spilled_slots: plan.spilled_slots,
         spill_frame_slots: plan.spill_frame_slots,
         dead_slots: plan.dead_slots,
-        saved_callee_regs: plan
-            .saved_callee_regs
-            .iter()
-            .map(|r| r.name().to_string())
-            .collect(),
+        saved_callee_regs,
         frame_bytes: plan.frame_bytes,
         static_stack_bound_bytes,
         text_len: text_bytes.len(),
         text_blake3,
         raw_text_blake3,
+        elf_blake3,
         stmt_count: prog.body().stmt_count(),
+        alloc_map,
         text_bytes,
         elf_bytes,
     })
@@ -1698,7 +1867,9 @@ pub fn compile_store_world_ssa_regalloc(
     if let Some(custom) = fn_name_override.map(str::trim).filter(|s| !s.is_empty()) {
         if custom != art.fn_name {
             art.fn_name = custom.to_string();
+            art.alloc_map.fn_name = custom.to_string();
             art.elf_bytes = package_linked_pic_elf64_so(custom, &art.text_bytes, &[])?;
+            art.elf_blake3 = blake3::hash(&art.elf_bytes).to_hex().to_string();
         }
     }
     Ok(art)
@@ -1739,8 +1910,44 @@ mod tests {
             include_str!("../../../kernels/os/os_kv_engine.nssa"),
         ),
         (
+            "os_virtio_blk_ring",
+            include_str!("../../../kernels/os/os_virtio_blk_ring.nssa"),
+        ),
+        (
             "os_shell_parse",
             include_str!("../../../kernels/os/os_shell_parse.nssa"),
+        ),
+        (
+            "os_blake3_auth",
+            include_str!("../../../kernels/os/os_blake3_auth.nssa"),
+        ),
+        (
+            "os_smp_sched",
+            include_str!("../../../kernels/os/os_smp_sched.nssa"),
+        ),
+        (
+            "os_gossip_peer",
+            include_str!("../../../kernels/os/os_gossip_peer.nssa"),
+        ),
+        (
+            "os_aead_chacha",
+            include_str!("../../../kernels/os/os_aead_chacha.nssa"),
+        ),
+        (
+            "os_merkle_cafs",
+            include_str!("../../../kernels/os/os_merkle_cafs.nssa"),
+        ),
+        (
+            "os_sandbox_policy",
+            include_str!("../../../kernels/os/os_sandbox_policy.nssa"),
+        ),
+        (
+            "os_curve25519_id",
+            include_str!("../../../kernels/os/os_curve25519_id.nssa"),
+        ),
+        (
+            "os_http1_router",
+            include_str!("../../../kernels/os/os_http1_router.nssa"),
         ),
     ];
 
@@ -1770,7 +1977,7 @@ mod tests {
     }
 
     #[test]
-    fn regalloc_shrinks_all_8_pure_noble_os_kernels_and_produces_valid_elf() {
+    fn regalloc_shrinks_all_17_leaf_pure_noble_os_kernels_and_produces_valid_elf_and_alloc_map() {
         let reg = CalleeRegistry::with_builtin_proved_kernels();
         let mut total_base_bytes = 0usize;
         let mut total_opt_bytes = 0usize;
@@ -1799,7 +2006,7 @@ mod tests {
             );
             assert!(
                 opt.text_len * 2 <= base.caller_len,
-                "{label}: expected >= 2x reduction, got regalloc={} vs baseline={}",
+                "{label}: expected >= 50% reduction (>= 2x), got regalloc={} vs baseline={}",
                 opt.text_len,
                 base.caller_len
             );
@@ -1813,6 +2020,50 @@ mod tests {
                 opt.reg_allocated_slots > 0,
                 "{label}: expected hardware registers allocated"
             );
+
+            // Verify allocation map invariants matching `X86_64RegAllocSem.lean`
+            assert_eq!(opt.alloc_map.schema, "noble-regalloc-map/v1");
+            assert_eq!(opt.alloc_map.fn_name, opt.fn_name);
+            assert_eq!(opt.alloc_map.ssa_blake3, opt.ssa_blake3);
+            assert_eq!(opt.alloc_map.slot_locations.len(), opt.num_slots);
+            assert_eq!(opt.alloc_map.callee_saved_pushed, opt.saved_callee_regs);
+            assert_eq!(opt.alloc_map.frame_bytes, opt.frame_bytes);
+            assert_eq!(opt.alloc_map.regs_allocated, opt.reg_allocated_slots);
+            assert_eq!(opt.alloc_map.spilled_slots, opt.spilled_slots);
+            for (idx, entry) in opt.alloc_map.slot_locations.iter().enumerate() {
+                assert_eq!(entry.slot, idx);
+                if let RegallocSlotLocation::Reg { ref reg } = entry.location {
+                    assert!(
+                        opt.alloc_map.reg_pool.contains(reg),
+                        "{label}: allocated register `{reg}` not in allocatable pool"
+                    );
+                    if matches!(reg.as_str(), "rbx" | "r12" | "r13" | "r14" | "r15") {
+                        assert!(
+                            opt.alloc_map.callee_saved_pushed.contains(reg),
+                            "{label}: callee-saved register `{reg}` allocated but missing from callee_saved_pushed"
+                        );
+                    }
+                }
+            }
+
+            let cli_out = build_regalloc_cli_output(
+                &opt,
+                base.caller_len,
+                base.frame_bytes,
+                RegallocCliOutputs {
+                    elf_path: None,
+                    bin_path: None,
+                    alloc_map_path: None,
+                },
+            );
+            assert_eq!(cli_out.status, "ok");
+            assert!(
+                cli_out.size_reduction_pct >= 50.0,
+                "{label}: expected >= 50% size reduction, got {:.2}%",
+                cli_out.size_reduction_pct
+            );
+            assert!(cli_out.compression_ratio >= 2.0);
+            assert_eq!(cli_out.elf_blake3.len(), 64);
 
             assert_eq!(&opt.elf_bytes[0..4], b"\x7fELF");
             let extracted = noble_pcc::pcc_elf::extract_elf_symbol_text_with_max_bytes(

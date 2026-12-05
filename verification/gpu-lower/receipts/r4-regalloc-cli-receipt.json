@@ -1,0 +1,611 @@
+{
+  "schema": "noble-r4-regalloc-cli-receipt/v1",
+  "milestone": "R4-Track4-Regalloc-CLI-Silicon-Audit",
+  "status": "PASS",
+  "pure_nssa_only": true,
+  "zero_clang_llvm": true,
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "leaf_kernels_compiled": 17,
+  "aggregate_codegen": {
+    "total_baseline_text_bytes": 67970,
+    "total_regalloc_text_bytes": 23272,
+    "aggregate_size_reduction_pct": 65.76,
+    "aggregate_compression_ratio": 2.921,
+    "total_baseline_frame_bytes": 14144,
+    "total_regalloc_frame_bytes": 2368,
+    "aggregate_frame_reduction_pct": 83.26
+  },
+  "negative_controls": {
+    "non_leaf_os_pure_kernel_rejected": true,
+    "error_code": "E_REGALLOC_NON_LEAF"
+  },
+  "zen5_silicon_parity": {
+    "kernels_audited": 12,
+    "total_live_calls": 12000,
+    "total_mismatches": 0,
+    "total_sigsegv": 0,
+    "prot_none_guard_pages": true,
+    "bench_calls_per_kernel": 20000,
+    "geomean_speedup_x": 1.41,
+    "aggregate_speedup_x": 1.771,
+    "per_kernel": [
+      {
+        "kernel": "os_cap_arena",
+        "fn_name": "os_cap_arena_exec",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 156.73,
+        "regalloc_ns_per_call": 143.45,
+        "speedup_x": 1.093,
+        "bench_sink_xor_parity": 0
+      },
+      {
+        "kernel": "os_linear_ring",
+        "fn_name": "os_linear_ring_exec",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 116.49,
+        "regalloc_ns_per_call": 110.65,
+        "speedup_x": 1.053,
+        "bench_sink_xor_parity": 0
+      },
+      {
+        "kernel": "os_cafs_engine",
+        "fn_name": "os_cafs_engine_exec",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 160.87,
+        "regalloc_ns_per_call": 118,
+        "speedup_x": 1.363,
+        "bench_sink_xor_parity": 0
+      },
+      {
+        "kernel": "os_sip_exec",
+        "fn_name": "os_sip_exec_step",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 185.95,
+        "regalloc_ns_per_call": 144.72,
+        "speedup_x": 1.285,
+        "bench_sink_xor_parity": 0
+      },
+      {
+        "kernel": "os_mesh_proto",
+        "fn_name": "os_mesh_proto_exec",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 106.3,
+        "regalloc_ns_per_call": 117.91,
+        "speedup_x": 0.902,
+        "bench_sink_xor_parity": 0
+      },
+      {
+        "kernel": "os_kv_engine",
+        "fn_name": "os_kv_engine_exec",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 159.73,
+        "regalloc_ns_per_call": 111.14,
+        "speedup_x": 1.437,
+        "bench_sink_xor_parity": 0
+      },
+      {
+        "kernel": "os_blake3_auth",
+        "fn_name": "os_blake3_auth_exec",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 1538.61,
+        "regalloc_ns_per_call": 736.65,
+        "speedup_x": 2.089,
+        "bench_sink_xor_parity": 0
+      },
+      {
+        "kernel": "os_aead_chacha",
+        "fn_name": "os_aead_chacha_exec",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 4033.06,
+        "regalloc_ns_per_call": 2125.15,
+        "speedup_x": 1.898,
+        "bench_sink_xor_parity": 0
+      },
+      {
+        "kernel": "os_merkle_cafs",
+        "fn_name": "os_merkle_cafs_exec",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 253.42,
+        "regalloc_ns_per_call": 121.23,
+        "speedup_x": 2.09,
+        "bench_sink_xor_parity": 0
+      },
+      {
+        "kernel": "os_gossip_peer",
+        "fn_name": "os_gossip_peer_exec",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 136.68,
+        "regalloc_ns_per_call": 106.31,
+        "speedup_x": 1.286,
+        "bench_sink_xor_parity": 0
+      },
+      {
+        "kernel": "os_http1_router",
+        "fn_name": "os_http1_router_exec",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 197.96,
+        "regalloc_ns_per_call": 114.74,
+        "speedup_x": 1.725,
+        "bench_sink_xor_parity": 0
+      },
+      {
+        "kernel": "os_curve25519_id",
+        "fn_name": "os_curve25519_id_exec",
+        "live_calls": 1000,
+        "mismatches": 0,
+        "sigsegv": 0,
+        "guard_alignments": [
+          "lo_prot_none",
+          "hi_prot_none"
+        ],
+        "baseline_ns_per_call": 134.03,
+        "regalloc_ns_per_call": 104.53,
+        "speedup_x": 1.282,
+        "bench_sink_xor_parity": 0
+      }
+    ]
+  },
+  "per_kernel_codegen": [
+    {
+      "kernel": "os_aead_chacha",
+      "source_path": "kernels/os/os_aead_chacha.nssa",
+      "fn_name": "os_aead_chacha_exec",
+      "ssa_blake3": "b2574118e25822f8ef021f3d83bde6ae80c1037a564b1fffaf4eff52ef6136d6",
+      "baseline_text_bytes": 4027,
+      "regalloc_text_bytes": 1622,
+      "size_reduction_pct": 59.72,
+      "compression_ratio": 2.483,
+      "baseline_frame_bytes": 816,
+      "regalloc_frame_bytes": 192,
+      "regs_allocated": 53,
+      "spilled_slots": 27,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "3ac1409f8c72db6062ad450e1e0cbcffe9bac78497909d6d02bb3baaadf5e33d",
+      "elf_blake3": "2fb46cd8944c16311be749335a09cf0af33219ae2558fe7c20138658d4f641da"
+    },
+    {
+      "kernel": "os_blake3_auth",
+      "source_path": "kernels/os/os_blake3_auth.nssa",
+      "fn_name": "os_blake3_auth_exec",
+      "ssa_blake3": "9d56f4a44925eb4c48629760f34f073402fd363f08091db361fbd58ea61b8665",
+      "baseline_text_bytes": 4060,
+      "regalloc_text_bytes": 1504,
+      "size_reduction_pct": 62.96,
+      "compression_ratio": 2.699,
+      "baseline_frame_bytes": 736,
+      "regalloc_frame_bytes": 176,
+      "regs_allocated": 36,
+      "spilled_slots": 25,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "ae116a344fa8f69ee5635299618d488d039e224918f58e81b7619239cc8e0ed3",
+      "elf_blake3": "ea263a512e673c74b985215010597ddfc2a6d6245926eba411dec76b32161f98"
+    },
+    {
+      "kernel": "os_cafs_engine",
+      "source_path": "kernels/os/os_cafs_engine.nssa",
+      "fn_name": "os_cafs_engine_exec",
+      "ssa_blake3": "0ca4ca8e6521ea6519b844341acbff9d991d62fe7877082c682b05941b55b73e",
+      "baseline_text_bytes": 4070,
+      "regalloc_text_bytes": 1611,
+      "size_reduction_pct": 60.42,
+      "compression_ratio": 2.526,
+      "baseline_frame_bytes": 944,
+      "regalloc_frame_bytes": 192,
+      "regs_allocated": 49,
+      "spilled_slots": 42,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "6cabcb7af5f8145899820e7865cd3bb2e7647e288be5f4597f53845c934a9334",
+      "elf_blake3": "70df21b2e565a6a328510642c9766d5bd80097d98f0a494fb6b8da309a3a97cf"
+    },
+    {
+      "kernel": "os_cap_arena",
+      "source_path": "kernels/os/os_cap_arena.nssa",
+      "fn_name": "os_cap_arena_exec",
+      "ssa_blake3": "056cf61cec5852e2796f523ec3e7994741e2410ff6a7a54545669b0330ed0ad7",
+      "baseline_text_bytes": 2727,
+      "regalloc_text_bytes": 833,
+      "size_reduction_pct": 69.45,
+      "compression_ratio": 3.274,
+      "baseline_frame_bytes": 624,
+      "regalloc_frame_bytes": 112,
+      "regs_allocated": 38,
+      "spilled_slots": 13,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "07038f4ad084dbd3e38963b77afe17c5cfa97b2c4d09d132c63d2988145032e7",
+      "elf_blake3": "7c23e94bf757d5ca87be276a92ff85415c12e16cf8c1b1a7068db40c93967281"
+    },
+    {
+      "kernel": "os_curve25519_id",
+      "source_path": "kernels/os/os_curve25519_id.nssa",
+      "fn_name": "os_curve25519_id_exec",
+      "ssa_blake3": "a34557ae85cf069d92e19da146701423e39f6305abdbdbf19f5759ac9ad536cc",
+      "baseline_text_bytes": 4096,
+      "regalloc_text_bytes": 1625,
+      "size_reduction_pct": 60.33,
+      "compression_ratio": 2.521,
+      "baseline_frame_bytes": 880,
+      "regalloc_frame_bytes": 144,
+      "regs_allocated": 40,
+      "spilled_slots": 50,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "f74b7653e2ea5364e11249417df55b892f5ef3e08738bc026d6f3f1c0c10f736",
+      "elf_blake3": "07d2f323a559e6d2055a3f8bf34af8a073cab37f92d4e3b11d46656502b6027c"
+    },
+    {
+      "kernel": "os_gossip_peer",
+      "source_path": "kernels/os/os_gossip_peer.nssa",
+      "fn_name": "os_gossip_peer_exec",
+      "ssa_blake3": "d160ae62254955e39f067f82157ffbc2eea1204b7019094ce0379e754bb16ca0",
+      "baseline_text_bytes": 4096,
+      "regalloc_text_bytes": 1612,
+      "size_reduction_pct": 60.64,
+      "compression_ratio": 2.541,
+      "baseline_frame_bytes": 784,
+      "regalloc_frame_bytes": 240,
+      "regs_allocated": 37,
+      "spilled_slots": 32,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "731f570287fc8271658feca9ba2b26e089768982459d9731db7d63b976709d91",
+      "elf_blake3": "1fa80d735b72f020a09b8331b8806bd6c7e0dcaa38650839c35ff77ac679ab94"
+    },
+    {
+      "kernel": "os_http1_router",
+      "source_path": "kernels/os/os_http1_router.nssa",
+      "fn_name": "os_http1_router_exec",
+      "ssa_blake3": "ab3fbbd135a00d91ac1740e0390d1ae8ed5c56b470b9f44a38a9c6f0c0bba3cb",
+      "baseline_text_bytes": 4081,
+      "regalloc_text_bytes": 1076,
+      "size_reduction_pct": 73.63,
+      "compression_ratio": 3.793,
+      "baseline_frame_bytes": 864,
+      "regalloc_frame_bytes": 48,
+      "regs_allocated": 55,
+      "spilled_slots": 5,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "cc242412c6147ca13977e0a2bb795f1107c9e35ac037e2d721493473b971120e",
+      "elf_blake3": "c73e410d62787c62a0c7bd4bec65d194012493ed674be5179a843e9cb33133cb"
+    },
+    {
+      "kernel": "os_kv_engine",
+      "source_path": "kernels/os/os_kv_engine.nssa",
+      "fn_name": "os_kv_engine_exec",
+      "ssa_blake3": "f004195eebaae2685e5ab5d3b29a8ac9f0106c6a8017e88988fa5aed65ccd385",
+      "baseline_text_bytes": 3913,
+      "regalloc_text_bytes": 1283,
+      "size_reduction_pct": 67.21,
+      "compression_ratio": 3.05,
+      "baseline_frame_bytes": 832,
+      "regalloc_frame_bytes": 144,
+      "regs_allocated": 39,
+      "spilled_slots": 30,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "bc5cf01a147ebe1e3ce5bef84c453cc55cb5f3597b98a4e2c773284a1c5e5e4d",
+      "elf_blake3": "383de1556643285a708bbaa842af352303cb3ae8e3f96db29a01218c8cf8f7a5"
+    },
+    {
+      "kernel": "os_linear_ring",
+      "source_path": "kernels/os/os_linear_ring.nssa",
+      "fn_name": "os_linear_ring_exec",
+      "ssa_blake3": "d868989b90381c69b07fff82d0b4fa173b17a8c99dddacae47cc002c00a0e556",
+      "baseline_text_bytes": 3116,
+      "regalloc_text_bytes": 981,
+      "size_reduction_pct": 68.52,
+      "compression_ratio": 3.176,
+      "baseline_frame_bytes": 672,
+      "regalloc_frame_bytes": 96,
+      "regs_allocated": 24,
+      "spilled_slots": 31,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "298b31fe8556ecf71e4c3bb14676c2ddfbd8a287844cce65bbfbb318dc72312c",
+      "elf_blake3": "4cf2479c8b3f72d338b50919295e72a4b1ec472e8c0890f923bcd1e61f4d2e7f"
+    },
+    {
+      "kernel": "os_merkle_cafs",
+      "source_path": "kernels/os/os_merkle_cafs.nssa",
+      "fn_name": "os_merkle_cafs_exec",
+      "ssa_blake3": "6d3090ea8afc777af8bbb7a2650980b2d9122d1a5bdfb7aadb2a226d4c0ea7d0",
+      "baseline_text_bytes": 4094,
+      "regalloc_text_bytes": 1244,
+      "size_reduction_pct": 69.61,
+      "compression_ratio": 3.291,
+      "baseline_frame_bytes": 848,
+      "regalloc_frame_bytes": 96,
+      "regs_allocated": 64,
+      "spilled_slots": 16,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "e3cb306e92216d1022ab1b550bc68df86ea4395b5839ef8399fb97c4ca176181",
+      "elf_blake3": "c167b9682cbf81dfd0fc44601300953e88de6e2b80b679e1290e32eddc68d69d"
+    },
+    {
+      "kernel": "os_mesh_proto",
+      "source_path": "kernels/os/os_mesh_proto.nssa",
+      "fn_name": "os_mesh_proto_exec",
+      "ssa_blake3": "f722349c59519563296d9f6efa98b06f00df8504211947b929958a89c359bd2c",
+      "baseline_text_bytes": 3767,
+      "regalloc_text_bytes": 1225,
+      "size_reduction_pct": 67.48,
+      "compression_ratio": 3.075,
+      "baseline_frame_bytes": 784,
+      "regalloc_frame_bytes": 96,
+      "regs_allocated": 36,
+      "spilled_slots": 33,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "d2d6daf2169967b79561444a4ab5281db6600b567fb053f403f24a994acdd7c8",
+      "elf_blake3": "43fed0a6da3afbcf72c6594097a525beb6028cc31ee02fe3cfa8b1d4196acdf8"
+    },
+    {
+      "kernel": "os_net_frame",
+      "source_path": "kernels/os/os_net_frame.nssa",
+      "fn_name": "os_net_frame_exec",
+      "ssa_blake3": "79ad560fb0464774f0e8320e85869932d1be8ae3e9a02cb65f423e6298d48591",
+      "baseline_text_bytes": 3797,
+      "regalloc_text_bytes": 1131,
+      "size_reduction_pct": 70.21,
+      "compression_ratio": 3.357,
+      "baseline_frame_bytes": 736,
+      "regalloc_frame_bytes": 80,
+      "regs_allocated": 34,
+      "spilled_slots": 21,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "883e70b925a60bbc4b7b0ba866d09bca53c0510a009846e071b268931750ddeb",
+      "elf_blake3": "48ff4e2675e8f612b576357ed8dd2c0c8de3f7f62d076cfaafc571edf0266d82"
+    },
+    {
+      "kernel": "os_sandbox_policy",
+      "source_path": "kernels/os/os_sandbox_policy.nssa",
+      "fn_name": "sandbox_policy_exec",
+      "ssa_blake3": "98db7e64aaacfd0a1ee32e81242529453000a99ba9062fb7257763cdc41c9cac",
+      "baseline_text_bytes": 3943,
+      "regalloc_text_bytes": 1091,
+      "size_reduction_pct": 72.33,
+      "compression_ratio": 3.614,
+      "baseline_frame_bytes": 816,
+      "regalloc_frame_bytes": 80,
+      "regs_allocated": 55,
+      "spilled_slots": 15,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "df5524486b48a2716aacc1e81cfa7347a35cb946ddcdc5722ff737ee05b351dd",
+      "elf_blake3": "9f7565b24639d3196a8593949b862a6481dc0afc51812560f297f8f48a1377c8"
+    },
+    {
+      "kernel": "os_shell_parse",
+      "source_path": "kernels/os/os_shell_parse.nssa",
+      "fn_name": "os_shell_parse_exec",
+      "ssa_blake3": "b75e9c809a1d117f9ea824ae5a29df65aa1dc2115944f42c223089aa2e6b72d0",
+      "baseline_text_bytes": 4069,
+      "regalloc_text_bytes": 1127,
+      "size_reduction_pct": 72.3,
+      "compression_ratio": 3.61,
+      "baseline_frame_bytes": 752,
+      "regalloc_frame_bytes": 64,
+      "regs_allocated": 46,
+      "spilled_slots": 7,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "fd6a60341ed2fb84f73fb4c0ea5ad621e6cb69425f51156091e890734549fc51",
+      "elf_blake3": "7eea99dff8f50699af543068008833dd8e885debae7bf67db34b1d1860b4179d"
+    },
+    {
+      "kernel": "os_sip_exec",
+      "source_path": "kernels/os/os_sip_exec.nssa",
+      "fn_name": "os_sip_exec_step",
+      "ssa_blake3": "cb0e2378e2db1a40f4d21d9d5c25c3add0c6a6ef42ee08706949b06478c1db5f",
+      "baseline_text_bytes": 4035,
+      "regalloc_text_bytes": 1643,
+      "size_reduction_pct": 59.28,
+      "compression_ratio": 2.456,
+      "baseline_frame_bytes": 784,
+      "regalloc_frame_bytes": 256,
+      "regs_allocated": 31,
+      "spilled_slots": 40,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "64e87b462e96e18afdc6598999324923c2cd1af262c0e20362f174683afc155d",
+      "elf_blake3": "2ac970691bd4a4d354beb0be2c38c3cce7fec4d88a187301606696a24c9f5d69"
+    },
+    {
+      "kernel": "os_smp_sched",
+      "source_path": "kernels/os/os_smp_sched.nssa",
+      "fn_name": "os_smp_sched_exec",
+      "ssa_blake3": "277666d0f075b4910cc712c15b5e22a0b711d390031debce6c96f036f5493975",
+      "baseline_text_bytes": 6651,
+      "regalloc_text_bytes": 2676,
+      "size_reduction_pct": 59.77,
+      "compression_ratio": 2.485,
+      "baseline_frame_bytes": 1440,
+      "regalloc_frame_bytes": 224,
+      "regs_allocated": 91,
+      "spilled_slots": 62,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "f6e0c914c25f99240e7bc1ed0807856b2dec11135e5ccee75dfd3bcd25531cb9",
+      "elf_blake3": "fca65c504328d03322d828b1d5619963fa81346543f4430b84d856056a762de5"
+    },
+    {
+      "kernel": "os_virtio_blk_ring",
+      "source_path": "kernels/os/os_virtio_blk_ring.nssa",
+      "fn_name": "os_virtio_blk_ring_exec",
+      "ssa_blake3": "30f315651bdc8ecb6d2e1134f623e3aeaf57bb2a26b478884e8d69873b569a49",
+      "baseline_text_bytes": 3428,
+      "regalloc_text_bytes": 988,
+      "size_reduction_pct": 71.18,
+      "compression_ratio": 3.47,
+      "baseline_frame_bytes": 832,
+      "regalloc_frame_bytes": 128,
+      "regs_allocated": 51,
+      "spilled_slots": 18,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "regalloc_text_blake3": "cbfe524b19c734a0291d569e823db1b63d3513c4194a6f0afa19a79dbb7c5dea",
+      "elf_blake3": "4bc9f5053b57a601d6e0b2e569d5cafde69157bfd3a8946f61baad2b0c61dfc9"
+    }
+  ],
+  "hygiene": {
+    "olean_files_in_proofs_dir": 0,
+    "zero_host_local_paths": true
+  }
+}
