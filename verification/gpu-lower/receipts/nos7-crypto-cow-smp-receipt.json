@@ -1,0 +1,150 @@
+{
+  "milestone": "NOS-7",
+  "status": "pass",
+  "architecture": "zero_c11_13kernel_pure_noble_os_crypto_policy_cow_wx_smp",
+  "build": {
+    "c_lines": 0,
+    "clang_invocations": 0,
+    "lld_invocations": 0,
+    "verified_noble_os_bytes": 62988,
+    "verified_kernels_count": 13,
+    "trampoline_bytes": 3784,
+    "verified_code_pct": 94.333,
+    "boot_rx_self_verify_enabled": true,
+    "crypto_mesh_auth_enabled": true,
+    "noble_core_policy_enabled": true,
+    "code_over_wire_wx_enabled": true,
+    "smp_sched_enabled": true,
+    "idt_vectors": 32,
+    "raw_linked_text_blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191",
+    "linked_text_blake3": "01ee69922fe2afda489a460fa5a60bc7e59d4cacdc161bf4ed33fa7dd38b87b6",
+    "elf_blake3": "14e02cadba783023b55672a349bcb3535ffd90d25130d7b954e6c3768187d412",
+    "wx_enforced": true,
+    "zero_wx_segments": true,
+    "stack_guard_unmapped": true,
+    "callees": [
+      {
+        "name": "os_cap_arena",
+        "fn_name": "os_cap_arena_exec",
+        "byte_len": 2727,
+        "raw_text_blake3": "5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c"
+      },
+      {
+        "name": "os_shell_parse",
+        "fn_name": "os_shell_parse_exec",
+        "byte_len": 4069,
+        "raw_text_blake3": "77f19b87eab42b0ee9697f6160af1e13436c33d299fcd7b22c8bda7f97055de5"
+      },
+      {
+        "name": "os_linear_ring",
+        "fn_name": "os_linear_ring_exec",
+        "byte_len": 3116,
+        "raw_text_blake3": "1f1cbbe002bc65bcb0777b3b2245e992f82281db874a6e0e7f7fc5a6627ec471"
+      },
+      {
+        "name": "os_cafs_engine",
+        "fn_name": "os_cafs_engine_exec",
+        "byte_len": 4070,
+        "raw_text_blake3": "f4196242ed01760aec15d4f79abc5aedc93f273951cb891bca8eea401a0aa21f"
+      },
+      {
+        "name": "os_kv_engine",
+        "fn_name": "os_kv_engine_exec",
+        "byte_len": 3913,
+        "raw_text_blake3": "d788cb5c723288b0ad989bfffd1f060e991e0e3216773405681307c04088cfcb"
+      },
+      {
+        "name": "os_mesh_proto",
+        "fn_name": "os_mesh_proto_exec",
+        "byte_len": 3767,
+        "raw_text_blake3": "18e31aa9ada6c3a7d7645e0a1ac95712dd889f8a4d78f63fe903d4c92196960a"
+      },
+      {
+        "name": "os_sip_exec",
+        "fn_name": "os_sip_exec_step",
+        "byte_len": 4035,
+        "raw_text_blake3": "cbbaded6e14173e464dee722ef51838d808be644941b7a4d615952b0f879d928"
+      },
+      {
+        "name": "os_net_frame",
+        "fn_name": "os_net_frame_exec",
+        "byte_len": 3797,
+        "raw_text_blake3": "066bd3898b653fc3c6da1086edcbb1a3a898aafed90f7c8210b907ed9a74d92d"
+      },
+      {
+        "name": "os_virtio_blk_ring",
+        "fn_name": "os_virtio_blk_ring_exec",
+        "byte_len": 3428,
+        "raw_text_blake3": "bf77bebfa233c9f225bf4484e2d37614e70ba35e7df2763c845ec780c5f5e708"
+      },
+      {
+        "name": "os_blake3_auth",
+        "fn_name": "os_blake3_auth_exec",
+        "byte_len": 4060,
+        "raw_text_blake3": "217e840ec04b6ab47ffb8df0fe87c5198f1dddca5115d8b160760fbc54ea07db"
+      },
+      {
+        "name": "os_cap_policy",
+        "fn_name": "os_cap_policy_exec",
+        "byte_len": 3833,
+        "raw_text_blake3": "4952e332b5b37a3db14c688bf38bd963f8c016154d42140c7ed5eda0fe3fa7e4"
+      },
+      {
+        "name": "os_smp_sched",
+        "fn_name": "os_smp_sched_exec",
+        "byte_len": 6651,
+        "raw_text_blake3": "4598ee1d9ec1f72c631d10e49e89a2eba4662655b9ac95bd4bbac6eb6dfa0a4d"
+      }
+    ],
+    "js_elf_audit": {
+      "elf_size_bytes": 102400,
+      "pt_load_count": 2,
+      "wx_segments": 0,
+      "pvh_phys32_entry_hex": "0x00200000",
+      "unseen_capsule_absent_from_rx": true,
+      "staging_page_starts_rw_nx": true,
+      "stack_guard_unmapped": true,
+      "idt_gates_verified": 32
+    }
+  },
+  "stage2_cloud_hypervisor_4vcpu_smp_and_boot_hash": {
+    "vmm": "cloud-hypervisor-54.0",
+    "vcpus": 4,
+    "boot_ms": 19.54,
+    "boot_rx_self_hash_ok": true,
+    "smp_command_output": "SMP_OK cores=4 preempts=8 msgs=2 mig=1 neg_run=-54 neg_cap=-30",
+    "shutdown_exit_code": 0,
+    "boot_rx_1bit_tamper_nc": {
+      "tampered_elf_file_offset": 8292,
+      "serial_output": "BOOT_RX_TAMPER",
+      "halted_before_shell": true,
+      "exit_code": 0
+    }
+  },
+  "stage3_qemu_kvm_2node_crypto_policy_cow_mesh": {
+    "vmm": "qemu-11.1.2-kvm",
+    "transport": "virtio-net-pci-modern-udp-4242-nmsh-v1-signed",
+    "node_a_boot_ms": 164.203,
+    "node_b_boot_ms": 123.963,
+    "auth_ping_reply": "MESH_NET_RX op=0x91 AUTH_PONG",
+    "auth_forged_mac_reply": "MESH_NET_RX op=0x91 ERR_MESH_BAD_MAC -33",
+    "auth_replay_reply": "MESH_NET_RX op=0x91 ERR_MESH_REPLAY -34",
+    "auth_set_reply": "MESH_NET_RX op=0x93 KV_OK",
+    "node_b_local_kv_get": "KV_OK crypto_ok",
+    "noble_core_policy_deny_reply": "MESH_NET_RX op=0x91 ERR_CAP_DENIED -30",
+    "noble_core_policy_quota_1": "MESH_NET_RX op=0x91 AUTH_PONG",
+    "noble_core_policy_quota_2": "MESH_NET_RX op=0x91 AUTH_PONG",
+    "noble_core_policy_quota_3_rate_limited": "MESH_NET_RX op=0x91 ERR_RATE_LIMIT -36",
+    "cow_tampered_capsule_reply": "MESH_NET_RX op=0x88 ERR_CAPSULE_TAMPER -35",
+    "cow_valid_capsule_wx_exec_reply": "MESH_NET_RX op=0x88 DEPLOY_EXEC_OK val=55",
+    "node_a_exit_code": 0,
+    "node_b_exit_code": 0
+  },
+  "stage4_backwards_compatibility": {
+    "nos3_passed": true,
+    "nos3_wall_ms": 10262.013,
+    "nos4_passed": true,
+    "nos4_wall_ms": 10773.408
+  },
+  "total_wall_ms": 21562.055
+}

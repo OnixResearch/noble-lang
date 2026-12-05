@@ -39,6 +39,187 @@ const OS_SIP_EXEC_SSA: &str = include_str!("../../../kernels/os/os_sip_exec.nssa
 const OS_PURE_KERNEL_SSA: &str = include_str!("../../../kernels/os/os_pure_kernel.nssa");
 const OS_NET_FRAME_SSA: &str = include_str!("../../../kernels/os/os_net_frame.nssa");
 const OS_VIRTIO_BLK_RING_SSA: &str = include_str!("../../../kernels/os/os_virtio_blk_ring.nssa");
+const OS_BLAKE3_AUTH_SSA: &str = include_str!("../../../kernels/os/os_blake3_auth.nssa");
+const OS_SMP_SCHED_SSA: &str = include_str!("../../../kernels/os/os_smp_sched.nssa");
+
+/// Canonical deterministic StoreWorld `.nssa` compiled from
+/// `tools/noble-core/examples/os_cap_policy.ncore` via `tools/noble-core/noble-core-storeworld.mjs`
+/// (Lean 4.35 + `nanoda_bin` 8 MiB + `leanchecker-paranoid --fresh` verified, `3,833 B`).
+const OS_CAP_POLICY_SSA: &str = r#"// Generated deterministically by tools/noble-core/noble-core-storeworld.mjs
+// Source function: os_cap_policy_exec (3 packed structs, 1 enums, 8 consts)
+@pre writable_const 0 1024
+@pre writable_const 1 64
+fn os_cap_policy_exec(buf.u8 %table, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 1
+  %c1 = const 0
+  %c2 = const 8
+  %c3 = const 16
+  %c4 = const 24
+  %c5 = const 32
+  %c6 = const 31
+  %c7 = const 0xFFFFFFFF
+  %c8 = const 5
+  %c9 = const 480
+  %c10 = const 58
+  %c11 = const 60
+  %c12 = const 40
+  %c13 = const 48
+  %c14 = const 52
+  %c15 = const 56
+  %c16 = const 59
+  %c17 = const 2
+  %c18 = const 0x504F4C59
+  %c19 = const -36
+  %c20 = const 3
+  %p0 = i64.add %table, %c10
+  %p1 = i64.add %table, %c11
+  %p2 = i64.add %table, %c5
+  %p3 = i64.add %table, %c12
+  %p4 = i64.add %table, %c13
+  %p5 = i64.add %table, %c14
+  %p6 = i64.add %table, %c15
+  %p7 = i64.add %table, %c16
+  let mut %v_rc_0 = -30
+  %t0 = i64.eq %op, %c0
+  if %t0 {
+    %t1 = buf.load.u64 %io, %c1
+    %t2 = buf.load.u64 %io, %c2
+    %t3 = buf.load.u64 %io, %c3
+    %t4 = buf.load.u64 %io, %c4
+    %t5 = buf.load.u64 %io, %c5
+    %t6 = i64.ult %t1, %c3
+    %t7 = i64.ule %t3, %c6
+    %t8 = i64.and %t6, %t7
+    %t9 = i64.ule %t4, %c2
+    %t10 = i64.and %t8, %t9
+    %t11 = i64.ule %t5, %c7
+    %t12 = i64.and %t10, %t11
+    if %t12 {
+      %t13 = i64.shl %t1, %c8
+      %t14 = i64.and %t13, %c9
+      %t15 = buf.load.u8 %p0, %t14
+      %t16 = buf.load.u32 %p1, %t14
+      %t17 = i64.eq %t15, %c1
+      if %t17 {
+        %t18 = buf.load.u64 %table, %c1
+        %t19 = i64.add %t18, %c0
+        buf.store.u64 %table, %c1, %t19
+      }
+      buf.store.u64 %p2, %t14, %t2
+      buf.store.u64 %p3, %t14, %t3
+      buf.store.u32 %p4, %t14, %t5
+      buf.store.u32 %p5, %t14, %c1
+      buf.store.u16 %p6, %t14, %t4
+      buf.store.u8 %p0, %t14, %c0
+      buf.store.u8 %p7, %t14, %c0
+      %t20 = i64.add %t16, %c0
+      buf.store.u32 %p1, %t14, %t20
+      %v_rc_0 = const 0
+    } else {
+      %v_rc_0 = const -37
+    }
+  } else {
+    %t21 = i64.eq %op, %c17
+    if %t21 {
+      %t22 = buf.load.u64 %io, %c2
+      %t23 = buf.load.u64 %io, %c3
+      %t24 = buf.load.u64 %io, %c4
+      let mut %v_matched_1 = 0
+      let mut %v_matched_slot_2 = 0
+      let mut %v_rem_quota_3 = 0
+      for %v_i_4 in 0..%c3 {
+        %t25 = i64.eq %v_matched_1, %c1
+        if %t25 {
+          %t26 = i64.shl %v_i_4, %c8
+          %t27 = i64.and %t26, %c9
+          %t28 = buf.load.u8 %p0, %t27
+          %t29 = buf.load.u64 %p2, %t27
+          %t30 = i64.eq %t28, %c0
+          %t31 = i64.eq %t29, %t22
+          %t32 = i64.and %t30, %t31
+          if %t32 {
+            %t33 = buf.load.u64 %p3, %t27
+            %t34 = buf.load.u16 %p6, %t27
+            %t35 = buf.load.u32 %p4, %t27
+            %t36 = buf.load.u32 %p5, %t27
+            %t37 = i64.and %t23, %t33
+            %t38 = i64.eq %t37, %t23
+            %t39 = i64.ule %t24, %t34
+            %v_matched_1 = const 1
+            %v_matched_slot_2 = copy %v_i_4
+            %t40 = i64.and %t38, %t39
+            if %t40 {
+              %t41 = i64.ult %t36, %t35
+              if %t41 {
+                %t42 = i64.add %t36, %c0
+                buf.store.u32 %p5, %t27, %t42
+                %t43 = i64.sub %t35, %t42
+                %v_rem_quota_3 = copy %t43
+                %v_rc_0 = const 0
+              } else {
+                %v_rem_quota_3 = const 0
+                %v_rc_0 = const -36
+              }
+            } else {
+              %v_rc_0 = const -30
+            }
+          }
+        }
+      }
+      %t44 = i64.eq %v_rc_0, %c1
+      if %t44 {
+        %t45 = buf.load.u64 %table, %c2
+        %t46 = i64.add %t45, %c0
+        buf.store.u64 %table, %c2, %t46
+        buf.store.u64 %io, %c12, %v_matched_slot_2
+        buf.store.u64 %io, %c13, %v_rem_quota_3
+        buf.store_be.u32 %io, %c15, %c18
+        buf.store_be.u16 %io, %c11, %c0
+      } else {
+        %t47 = i64.eq %v_rc_0, %c19
+        if %t47 {
+          %t48 = buf.load.u64 %table, %c4
+          %t49 = i64.add %t48, %c0
+          buf.store.u64 %table, %c4, %t49
+          buf.store.u64 %io, %c12, %v_matched_slot_2
+          buf.store.u64 %io, %c13, %c1
+        } else {
+          %t50 = buf.load.u64 %table, %c3
+          %t51 = i64.add %t50, %c0
+          buf.store.u64 %table, %c3, %t51
+        }
+      }
+    } else {
+      %t52 = i64.eq %op, %c20
+      if %t52 {
+        %t53 = buf.load.u64 %io, %c2
+        let mut %v_revoked_5 = 0
+        for %v_i_6 in 0..%c3 {
+          %t54 = i64.shl %v_i_6, %c8
+          %t55 = i64.and %t54, %c9
+          %t56 = buf.load.u8 %p0, %t55
+          %t57 = buf.load.u64 %p2, %t55
+          %t58 = i64.eq %t56, %c0
+          %t59 = i64.eq %t57, %t53
+          %t60 = i64.and %t58, %t59
+          if %t60 {
+            buf.store.u8 %p0, %t55, %c1
+            buf.store.u32 %p5, %t55, %c1
+            %t61 = i64.add %v_revoked_5, %c0
+            %v_revoked_5 = copy %t61
+            %t62 = buf.load.u64 %table, %c1
+            %t63 = i64.sub %t62, %c0
+            buf.store.u64 %table, %c1, %t63
+          }
+        }
+        buf.store.u64 %io, %c12, %v_revoked_5
+        %v_rc_0 = const 0
+      }
+    }
+  }
+  ret %v_rc_0
+}
+"#;
 
 const PURE_OS_CALLEE_SOURCES: [(&str, &str); 7] = [
     ("os_cap_arena", OS_CAP_ARENA_SSA),
@@ -71,13 +252,38 @@ pub const EXPECTED_OS_VIRTIO_BLK_RING_RAW_TEXT_BLAKE3: &str =
 pub const EXPECTED_NOS4_VERIFIED_BYTES: usize =
     EXPECTED_PURE_OS_KERNEL_LEN + EXPECTED_OS_NET_FRAME_LEN + EXPECTED_OS_VIRTIO_BLK_RING_LEN;
 
+/// Exact byte length and BLAKE3 digest of Lean-proved `os_blake3_auth_exec` (`NOS-5`).
+pub const EXPECTED_OS_BLAKE3_AUTH_LEN: usize = 4_060;
+pub const EXPECTED_OS_BLAKE3_AUTH_RAW_TEXT_BLAKE3: &str =
+    "217e840ec04b6ab47ffb8df0fe87c5198f1dddca5115d8b160760fbc54ea07db";
+
+/// Exact byte length and BLAKE3 digest of Lean-proved `os_cap_policy_exec` (`Noble Core` Track 4).
+pub const EXPECTED_OS_CAP_POLICY_LEN: usize = 3_833;
+pub const EXPECTED_OS_CAP_POLICY_RAW_TEXT_BLAKE3: &str =
+    "4952e332b5b37a3db14c688bf38bd963f8c016154d42140c7ed5eda0fe3fa7e4";
+
+/// Exact byte length and BLAKE3 digest of Lean-proved `os_smp_sched_exec` (`NOS-6`).
+pub const EXPECTED_OS_SMP_SCHED_LEN: usize = 6_651;
+pub const EXPECTED_OS_SMP_SCHED_RAW_TEXT_BLAKE3: &str =
+    "4598ee1d9ec1f72c631d10e49e89a2eba4662655b9ac95bd4bbac6eb6dfa0a4d";
+
+/// Combined Lean-proved machine-code bytes in NOS-7 (`48,444 + 4,060 + 3,833 + 6,651 = 62,988 B`, 13 kernels).
+pub const EXPECTED_NOS7_VERIFIED_BYTES: usize = EXPECTED_NOS4_VERIFIED_BYTES
+    + EXPECTED_OS_BLAKE3_AUTH_LEN
+    + EXPECTED_OS_CAP_POLICY_LEN
+    + EXPECTED_OS_SMP_SCHED_LEN;
+
 /// Maximum permitted raw trampoline size in bytes (NOS-3).
 pub const MAX_TRAMPOLINE_BYTES: usize = 511;
 
 /// Maximum permitted raw hardware-bridge trampoline size in bytes (NOS-4: IDT + VirtIO-blk + VirtIO-net).
 pub const MAX_NOS4_TRAMPOLINE_BYTES: usize = 2_500;
 
-/// Number of 64-bit IDT exception vectors wired in NOS-4 (`0..31`).
+/// Maximum permitted raw hardware-bridge trampoline size in bytes (NOS-7: must fit before PVH note at 0x0F00
+/// and maintain `> 94%` verified executable machine-code ratio over `62,988 B`).
+pub const MAX_NOS7_TRAMPOLINE_BYTES: usize = 3_840;
+
+/// Number of 64-bit IDT exception vectors wired in NOS-4 / NOS-7 (`0..31`).
 pub const NOS4_IDT_VECTORS: usize = 32;
 
 // ============================================================================
@@ -213,7 +419,169 @@ const ST_PCI_DEVICE: i8 = 0x70;
 const ST_PCI_NOTIFY_MUL: i8 = 0x78;
 const ST_BLK_REQ_HDR_OFF: i32 = 0x80; // 16 B (+0x10 = status byte, +0x20 = 64 B io)
 const ST_BLK_IO_OFF: i32 = 0xA0; // 64 B
+// Compact disp8 TX control fields packed into unused bytes [0x49..0x50) right after 1-byte ST_NET_REPLY_READY (0x48)
+const ST_TX_AUTH_MODE: i8 = 0x49; // u8: 0=unsigned, 1=signed, 2=signed+1bit-forged
+const ST_TX_CAP_MASK: i8 = 0x4a; // u8: cap_mask (<= 0x1F)
+const ST_TX_SCHEME_ID: i8 = 0x4b; // u8: scheme_id in NMSH reserved [10..12)
+const ST_TX_SEQ_OVERRIDE: i8 = 0x4c; // u32: 0=auto-inc ST_NET_SEQ, nonzero=explicit seq
 const ST_NET_REPLY_BUF_OFF: i32 = 0x200; // 512 B
+
+// ============================================================================
+// NOS-7 Fixed 4 KiB Page-Aligned Hardware W^X Memory Map (13 Kernels + Crypto + Policy + CoW + SMP)
+// ============================================================================
+
+/// NOS-7 `PT_LOAD[0]` (`PF_R | PF_X`): 18 pages = 73,728 B (`0x0020_0000..0x0021_2000`).
+/// - Page 0 (`0x0020_0000`): Pure-Rust NOS-7 trampoline (`<= 3,840 B`) + XEN PVH note at `+0x0F00`
+/// - Pages 1..12 (`0x0020_1000..0x0020_C000`): Lean-proved `os_pure_kernel_step` + 7 callees (`41,219 B`)
+/// - Page 12 (`0x0020_C000..0x0020_D000`): Lean-proved `os_net_frame_exec` (`3,797 B`)
+/// - Page 13 (`0x0020_D000..0x0020_E000`): Lean-proved `os_virtio_blk_ring_exec` (`3,428 B`)
+/// - Page 14 (`0x0020_E000..0x0020_F000`): Lean-proved `os_blake3_auth_exec` (`4,060 B`)
+/// - Page 15 (`0x0020_F000..0x0021_0000`): Lean-proved `os_cap_policy_exec` (`3,833 B`)
+/// - Pages 16..18 (`0x0021_0000..0x0021_2000`): Lean-proved `os_smp_sched_exec` (`6,651 B`)
+pub const NOS7_RX_LOAD_PAGES: usize = 18;
+pub const NOS7_RX_LOAD_SIZE: usize = NOS7_RX_LOAD_PAGES * PAGE_SIZE; // 73,728 B
+pub const NOS7_BLAKE3_AUTH_VADDR: u64 = 0x0020_E000;
+pub const NOS7_BLAKE3_AUTH_OFFSET_IN_RX: usize = 14 * PAGE_SIZE;
+pub const NOS7_CAP_POLICY_VADDR: u64 = 0x0020_F000;
+pub const NOS7_CAP_POLICY_OFFSET_IN_RX: usize = 15 * PAGE_SIZE;
+pub const NOS7_SMP_SCHED_CODE_VADDR: u64 = 0x0021_0000;
+pub const NOS7_SMP_SCHED_CODE_OFFSET_IN_RX: usize = 16 * PAGE_SIZE;
+
+/// NOS-7 `PT_LOAD[1]` (`PF_R | PF_W`, strictly `NX`):
+/// `0x0021_2000..0x0024_4000` (50 pages = 204,800 B memsz; 6 file-backed pages = 24,576 B filesz).
+pub const NOS7_RW_LOAD_VADDR: u64 = 0x0021_2000;
+pub const NOS7_RW_LOAD_FILE_OFFSET: u64 = RX_LOAD_FILE_OFFSET + NOS7_RX_LOAD_SIZE as u64; // 0x0001_3000
+pub const NOS7_RW_LOAD_FILE_PAGES: usize = 6; // PML4, PDPT, PD, PT, GDT+IDT, NOS7_CONFIG
+pub const NOS7_RW_LOAD_FILESZ: usize = NOS7_RW_LOAD_FILE_PAGES * PAGE_SIZE; // 24,576 B
+pub const NOS7_RW_LOAD_MEM_PAGES: usize = 50; // pages 18..68 (0x0021_2000..0x0024_4000)
+pub const NOS7_RW_LOAD_MEMSZ: usize = NOS7_RW_LOAD_MEM_PAGES * PAGE_SIZE; // 204,800 B
+pub const NOS7_ELF_TOTAL_BYTES: usize =
+    RX_LOAD_FILE_OFFSET as usize + NOS7_RX_LOAD_SIZE + NOS7_RW_LOAD_FILESZ; // 102,400 B
+
+pub const NOS7_PML4_VADDR: u64 = 0x0021_2000;
+pub const NOS7_PDPT_VADDR: u64 = 0x0021_3000;
+pub const NOS7_PD_VADDR: u64 = 0x0021_4000;
+pub const NOS7_PT_VADDR: u64 = 0x0021_5000;
+pub const NOS7_GDT_VADDR: u64 = 0x0021_6000;
+pub const NOS7_GDTR_VADDR: u64 = 0x0021_6018;
+pub const NOS7_IDTR_VADDR: u64 = 0x0021_6028;
+pub const NOS7_IDT_VADDR: u64 = 0x0021_6100;
+pub const NOS7_CONFIG_VADDR: u64 = 0x0021_7000;
+
+// NOS-7 BSS zeroed at boot (0x0021_8000..0x0023_F000 = 39 pages = 159,744 B = 19,968 qwords)
+pub const NOS7_OS_WORLD_VADDR: u64 = 0x0021_8000;
+pub const NOS7_CAFS_VADDR: u64 = 0x0021_9000;
+pub const NOS7_IO_BUF_VADDR: u64 = 0x0021_C000;
+pub const NOS7_ST_VADDR: u64 = 0x0021_D000;
+pub const NOS7_MMIO_PT_POOL_VADDR: u64 = 0x0021_E000; // 8 pages
+pub const NOS7_BLK_VQ_STATE_VADDR: u64 = 0x0022_6000;
+pub const NOS7_BLK_DESC_VADDR: u64 = 0x0022_7000;
+pub const NOS7_BLK_AVAIL_VADDR: u64 = 0x0022_8000;
+pub const NOS7_BLK_USED_VADDR: u64 = 0x0022_9000;
+pub const NOS7_BLK_BOUNCE_VADDR: u64 = 0x0022_A000;
+pub const NOS7_NET_RX_DESC_VADDR: u64 = 0x0022_B000;
+pub const NOS7_NET_RX_AVAIL_VADDR: u64 = 0x0022_C000;
+pub const NOS7_NET_RX_USED_VADDR: u64 = 0x0022_D000;
+pub const NOS7_NET_TX_DESC_VADDR: u64 = 0x0022_E000;
+pub const NOS7_NET_TX_AVAIL_VADDR: u64 = 0x0022_F000;
+pub const NOS7_NET_TX_USED_VADDR: u64 = 0x0023_0000;
+pub const NOS7_NET_RX_BUFS_VADDR: u64 = 0x0023_1000; // 8 pages
+pub const NOS7_NET_TX_BUF_VADDR: u64 = 0x0023_9000;
+pub const NOS7_NET_PKT_BUF_VADDR: u64 = 0x0023_900C;
+pub const NOS7_NET_KERNEL_IO_VADDR: u64 = 0x0023_A000; // 1024 B
+pub const NOS7_NET_IO_VADDR: u64 = 0x0023_A400; // 64 B
+pub const NOS7_SMP_IO_VADDR: u64 = 0x0023_A600; // 64 B
+pub const NOS7_TX_PAYLOAD_SCRATCH_VADDR: u64 = 0x0023_A800; // 512 B
+pub const NOS7_AUTH_CTX_VADDR: u64 = 0x0023_B000; // 2048 B `%ctx`
+pub const NOS7_AUTH_PKT_VADDR: u64 = 0x0023_B800; // 1024 B `%pkt`
+pub const NOS7_POLICY_TABLE_VADDR: u64 = 0x0023_C000; // 1024 B `%table`
+pub const NOS7_POLICY_IO_VADDR: u64 = 0x0023_C800; // 64 B `%io`
+pub const NOS7_SMP_SCHED_STATE_VADDR: u64 = 0x0023_D000; // 4096 B `%sched`
+pub const NOS7_CODE_STAGE_PAGE_IDX: usize = 62; // 0x0023_E000: RW+NX -> verified -> R+X + invlpg!
+pub const NOS7_CODE_STAGE_VADDR: u64 = 0x0023_E000;
+pub const NOS7_STACK_GUARD_PAGE_IDX: usize = 63; // 0x0023_F000 UNMAPPED P=0
+pub const NOS7_STACK_GUARD_VADDR: u64 = 0x0023_F000;
+pub const NOS7_STACK_TOP_VADDR: u64 = 0x0024_4000; // 16 KiB stack: 0x0024_0000..0x0024_4000
+
+/// Unseen x86-64 Code-Over-Wire capsule machine code (`imul rax, rdi, 7; add rax, 13; ret; int3*7`).
+/// NEVER placed in `PT_LOAD[0]`; transmitted over UDP 4242 (`NMSH` opcode `0x08`) and verified by
+/// Lean-proved `os_blake3_auth_exec` (`op=3`) before flipping `PT[62]` from `RW+NX` to `R+X` + `invlpg`.
+/// For `rdi = 6`, computes `6 * 7 + 13 = 55`.
+pub const NOS7_UNSEEN_CAPSULE_CODE: [u8; 16] = [
+    0x48, 0x6b, 0xc7, 0x07, // imul rax, rdi, 7
+    0x48, 0x83, 0xc0, 0x0d, // add rax, 13
+    0xc3, // ret
+    0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+];
+
+/// Shared 256-bit mesh authentication secret key (`k0..k3`) for NOS-7 `os_blake3_auth_exec`.
+const NOS7_MESH_SHARED_KEY: [u64; 4] = [
+    0x4e4f_424c_455f_4b30,
+    0x4e4f_424c_455f_4b31,
+    0x4e4f_424c_455f_4b32,
+    0x4e4f_424c_455f_4b33,
+];
+
+/// Byte length of the `os_pure_kernel_step` RX prefix self-hashed at boot via `os_blake3_auth_exec(op=3)`.
+pub const NOS7_BOOT_RX_HASH_LEN: usize = 960;
+
+// Fixed offsets inside `NOS7_CONFIG_VADDR` (Page 23, `0x0021_7000`, strictly `RW+NX`)
+const NOS7_CFG_BOOT_DIGEST_OFF: usize = 0x000; // 32 B
+const NOS7_CFG_MESH_KEY_OFF: usize = 0x020; // 32 B
+const NOS7_CFG_CAPSULE_OFF: usize = 0x040; // 80 B: [32 B digest | sel=1 | arg=6 | len=16 | 0 | 16 B code]
+const NOS7_CFG_POLICY_RULES_OFF: usize = 0x090; // 3 * 40 B = 120 B
+const NOS7_CFG_SMP_OPS_OFF: usize = 0x110; // 8 * 72 B = 576 B
+const NOS7_CFG_STRINGS_OFF: usize = 0x360;
+
+/// Internal hardware-bridge address layout shared cleanly between NOS-4 and NOS-7 emitters.
+#[derive(Clone, Copy)]
+struct HwLayout {
+    pml4: u64,
+    io_buf: u64,
+    cafs: u64,
+    mmio_pt_pool: u64,
+    blk_vq_state: u64,
+    blk_desc: u64,
+    blk_avail: u64,
+    blk_used: u64,
+    blk_bounce: u64,
+    net_rx_desc: u64,
+    net_rx_avail: u64,
+    net_rx_bufs: u64,
+    net_tx_desc: u64,
+}
+
+const NOS4_HW_LAYOUT: HwLayout = HwLayout {
+    pml4: NOS4_PML4_VADDR,
+    io_buf: NOS4_IO_BUF_VADDR,
+    cafs: NOS4_CAFS_VADDR,
+    mmio_pt_pool: NOS4_MMIO_PT_POOL_VADDR,
+    blk_vq_state: NOS4_BLK_VQ_STATE_VADDR,
+    blk_desc: NOS4_BLK_DESC_VADDR,
+    blk_avail: NOS4_BLK_AVAIL_VADDR,
+    blk_used: NOS4_BLK_USED_VADDR,
+    blk_bounce: NOS4_BLK_BOUNCE_VADDR,
+    net_rx_desc: NOS4_NET_RX_DESC_VADDR,
+    net_rx_avail: NOS4_NET_RX_AVAIL_VADDR,
+    net_rx_bufs: NOS4_NET_RX_BUFS_VADDR,
+    net_tx_desc: NOS4_NET_TX_DESC_VADDR,
+};
+
+const NOS7_HW_LAYOUT: HwLayout = HwLayout {
+    pml4: NOS7_PML4_VADDR,
+    io_buf: NOS7_IO_BUF_VADDR,
+    cafs: NOS7_CAFS_VADDR,
+    mmio_pt_pool: NOS7_MMIO_PT_POOL_VADDR,
+    blk_vq_state: NOS7_BLK_VQ_STATE_VADDR,
+    blk_desc: NOS7_BLK_DESC_VADDR,
+    blk_avail: NOS7_BLK_AVAIL_VADDR,
+    blk_used: NOS7_BLK_USED_VADDR,
+    blk_bounce: NOS7_BLK_BOUNCE_VADDR,
+    net_rx_desc: NOS7_NET_RX_DESC_VADDR,
+    net_rx_avail: NOS7_NET_RX_AVAIL_VADDR,
+    net_rx_bufs: NOS7_NET_RX_BUFS_VADDR,
+    net_tx_desc: NOS7_NET_TX_DESC_VADDR,
+};
 
 const NOS4_VIRTIO_QSZ: u16 = 16;
 const NOS4_MESH_UDP_PORT: u16 = 4242;
@@ -282,6 +650,11 @@ pub struct PureNobleOsBuildReceipt {
     pub stack_guard_unmapped: bool,
     pub virtio_blk_driver_enabled: bool,
     pub virtio_net_mesh_enabled: bool,
+    pub boot_rx_self_verify_enabled: bool,
+    pub crypto_mesh_auth_enabled: bool,
+    pub noble_core_policy_enabled: bool,
+    pub code_over_wire_wx_enabled: bool,
+    pub smp_sched_enabled: bool,
     pub idt_vectors: usize,
     pub callees: Vec<PureNobleOsCalleeSummary>,
 }
@@ -294,11 +667,19 @@ pub struct CompiledPureNobleOsImage {
     pub verified_kernel_bytes: Vec<u8>,
     pub net_frame_kernel_bytes: Option<Vec<u8>>,
     pub blk_ring_kernel_bytes: Option<Vec<u8>>,
+    pub blake3_auth_kernel_bytes: Option<Vec<u8>>,
+    pub cap_policy_kernel_bytes: Option<Vec<u8>>,
+    pub smp_sched_kernel_bytes: Option<Vec<u8>>,
     pub raw_linked_text_blake3: String,
     pub linked_text_blake3: String,
     pub elf_blake3: String,
     pub virtio_blk_driver_enabled: bool,
     pub virtio_net_mesh_enabled: bool,
+    pub boot_rx_self_verify_enabled: bool,
+    pub crypto_mesh_auth_enabled: bool,
+    pub noble_core_policy_enabled: bool,
+    pub code_over_wire_wx_enabled: bool,
+    pub smp_sched_enabled: bool,
     pub idt_vectors: usize,
     pub callees: Vec<PureNobleOsCalleeSummary>,
 }
@@ -492,6 +873,122 @@ fn compile_nos4_extra_kernels() -> Result<
         blk_art.linked_text_bytes,
         blk_summary,
     ))
+}
+
+/// Pure-Rust implementation of the exact 256-bit ARX capsule sponge inside Lean-proved
+/// `kernels/os/os_blake3_auth.nssa` (`op=3 HASH_AND_CHECK_CAPSULE`), used at build time to
+/// compute the expected boot RX digest and deployable capsule digest baked into `NOS7_CONFIG_VADDR`.
+pub fn compute_arx_capsule_digest(bytes: &[u8]) -> [u64; 4] {
+    const IV0: u64 = 0x244A_A737_BBD8_9A40;
+    const IV1: u64 = 0xF52A_FDBD_C98B_E40A;
+    let ml_m = (bytes.len() as u64) & 1023;
+    let mut v0 = IV0;
+    let mut v1 = IV1 ^ ml_m;
+    let mut v2 = IV0;
+    let mut v3 = IV1;
+
+    for step in 0..(ml_m + 16) {
+        if step < ml_m {
+            v0 ^= u64::from(bytes[step as usize]);
+        } else {
+            v2 ^= 0x1f;
+        }
+        v3 ^= step;
+        v0 = v0.wrapping_add(v1);
+        v3 ^= v0;
+        v3 = v3.rotate_right(32);
+        v2 = v2.wrapping_add(v3);
+        v1 ^= v2;
+        v1 = v1.rotate_right(61);
+        std::mem::swap(&mut v1, &mut v3);
+    }
+
+    [v0, v1, v2, v3]
+}
+
+/// Compile and fail-closed BLAKE3-check a single Lean-proved StoreWorld kernel.
+fn compile_checked_extra_kernel(
+    module_name: &str,
+    fn_name: &str,
+    src: &str,
+    expected_len: usize,
+    expected_raw_b3: &str,
+    err_prefix: &str,
+) -> Result<(Vec<u8>, PureNobleOsCalleeSummary), CallError> {
+    let art = compile_store_world_ssa_with_sw_store(src, None, None)?;
+    if art.linked_text_bytes.len() != expected_len {
+        return Err(CallError::new(
+            format!("{err_prefix}_LEN_DRIFT"),
+            format!(
+                "compiled {fn_name} len {} != Lean-proved expected {expected_len}",
+                art.linked_text_bytes.len()
+            ),
+        ));
+    }
+    if art.raw_linked_text_blake3 != expected_raw_b3 {
+        return Err(CallError::new(
+            format!("{err_prefix}_HASH_DRIFT"),
+            format!(
+                "compiled {fn_name} raw_linked_text_blake3 `{}` != Lean-proved expected `{expected_raw_b3}`",
+                art.raw_linked_text_blake3
+            ),
+        ));
+    }
+    let summary = PureNobleOsCalleeSummary {
+        name: module_name.to_string(),
+        fn_name: fn_name.to_string(),
+        byte_len: art.linked_text_bytes.len(),
+        raw_text_blake3: art.raw_linked_text_blake3,
+    };
+    Ok((art.linked_text_bytes, summary))
+}
+
+/// Compiled NOS-7 extra Lean-proved kernels (`os_blake3_auth_exec`, `os_cap_policy_exec`, `os_smp_sched_exec`).
+struct Nos7ExtraKernels {
+    blake3_auth: Vec<u8>,
+    blake3_auth_summary: PureNobleOsCalleeSummary,
+    cap_policy: Vec<u8>,
+    cap_policy_summary: PureNobleOsCalleeSummary,
+    smp_sched: Vec<u8>,
+    smp_sched_summary: PureNobleOsCalleeSummary,
+}
+
+/// Compile and fail-closed BLAKE3-check all 3 additional Lean-proved NOS-7 Pure Noble SSA kernels
+/// (`4,060 + 3,833 + 6,651 = 14,544 B`, bringing total verified code to `62,988 B` across 13 kernels).
+fn compile_nos7_extra_kernels() -> Result<Nos7ExtraKernels, CallError> {
+    let (blake3_auth, blake3_auth_summary) = compile_checked_extra_kernel(
+        "os_blake3_auth",
+        "os_blake3_auth_exec",
+        OS_BLAKE3_AUTH_SSA,
+        EXPECTED_OS_BLAKE3_AUTH_LEN,
+        EXPECTED_OS_BLAKE3_AUTH_RAW_TEXT_BLAKE3,
+        "E_PURE_OS_BLAKE3_AUTH",
+    )?;
+    let (cap_policy, cap_policy_summary) = compile_checked_extra_kernel(
+        "os_cap_policy",
+        "os_cap_policy_exec",
+        OS_CAP_POLICY_SSA,
+        EXPECTED_OS_CAP_POLICY_LEN,
+        EXPECTED_OS_CAP_POLICY_RAW_TEXT_BLAKE3,
+        "E_PURE_OS_CAP_POLICY",
+    )?;
+    let (smp_sched, smp_sched_summary) = compile_checked_extra_kernel(
+        "os_smp_sched",
+        "os_smp_sched_exec",
+        OS_SMP_SCHED_SSA,
+        EXPECTED_OS_SMP_SCHED_LEN,
+        EXPECTED_OS_SMP_SCHED_RAW_TEXT_BLAKE3,
+        "E_PURE_OS_SMP_SCHED",
+    )?;
+
+    Ok(Nos7ExtraKernels {
+        blake3_auth,
+        blake3_auth_summary,
+        cap_policy,
+        cap_policy_summary,
+        smp_sched,
+        smp_sched_summary,
+    })
 }
 
 // ============================================================================
@@ -917,11 +1414,15 @@ fn emit_nos4_com1_putc(a: &mut TrampolineAsm) -> Result<usize, CallError> {
     Ok(fn_off)
 }
 
-/// Helper: emit `drain_tx` reading `tx_len = min([NOS4_IO_BUF_VADDR], 512)` to COM1.
-fn emit_nos4_drain_tx(a: &mut TrampolineAsm, fn_com1_putc: usize) -> Result<usize, CallError> {
+/// Helper: emit `drain_tx` reading `tx_len = min([io_buf], 512)` to COM1.
+fn emit_nos4_drain_tx(
+    a: &mut TrampolineAsm,
+    fn_com1_putc: usize,
+    layout: &HwLayout,
+) -> Result<usize, CallError> {
     let fn_off = a.pos();
-    a.emit(&[0xbe]); // mov esi, NOS4_IO_BUF_VADDR
-    a.emit_u32(NOS4_IO_BUF_VADDR as u32);
+    a.emit(&[0xbe]); // mov esi, io_buf
+    a.emit_u32(layout.io_buf as u32);
     a.emit(&[0x48, 0xad, 0x89, 0xc1, 0x66, 0x81, 0xf9]); // lodsq; mov ecx, eax; cmp cx, 512
     a.emit_u16(512);
     let jbe_ok = a.emit_jcc_rel8_placeholder(0x76);
@@ -1005,12 +1506,12 @@ fn emit_nos4_idt_stubs(
 /// Helper: emit compact `map_mmio_2m(rdi = phys_addr)` dynamic 2 MiB UC RW+NX page-table mapper.
 /// Single unified loop over PML4 (shift 39) -> PDPT (shift 30) -> PD (shift 21).
 /// Requires `rbp = NOS4_ST_VADDR`. Clobbers `rax, rcx, rdx, r8, r9`.
-fn emit_nos4_map_mmio_2m(a: &mut TrampolineAsm) -> Result<usize, CallError> {
+fn emit_nos4_map_mmio_2m(a: &mut TrampolineAsm, layout: &HwLayout) -> Result<usize, CallError> {
     let fn_off = a.pos();
     a.emit(&[0x48, 0x89, 0xf8, 0x48, 0x25]); // mov rax, rdi; and rax, ~0x1fffff
     a.emit_u32(0xffe0_0000);
-    a.emit(&[0x41, 0xb8]); // mov r8d, NOS4_PML4_VADDR
-    a.emit_u32(NOS4_PML4_VADDR as u32);
+    a.emit(&[0x41, 0xb8]); // mov r8d, pml4
+    a.emit_u32(layout.pml4 as u32);
     a.emit(&[0x41, 0xb1, 39]); // r9b = shift (39 -> 30 -> 21)
 
     let lvl_loop = a.pos();
@@ -1090,11 +1591,12 @@ fn emit_nos4_virtio_init_all(
     fn_pci_write32: usize,
     fn_map_mmio: usize,
     fn_setup_q: usize,
+    layout: &HwLayout,
 ) -> Result<usize, CallError> {
     let fn_off = a.pos();
     a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
     a.emit(&[0x48, 0xc7, 0x45, ST_MMIO_PT_NEXT as u8]);
-    a.emit_u32(NOS4_MMIO_PT_POOL_VADDR as u32);
+    a.emit_u32(layout.mmio_pt_pool as u32);
 
     a.emit(&[0x41, 0xbc]); // mov r12d, 0x8000_0000 (step r12w by 0x0800 -> slots 0..31!)
     a.emit_u32(0x8000_0000);
@@ -1195,9 +1697,9 @@ fn emit_nos4_virtio_init_all(
 
     // ---- VirtIO-Blk Queue 0 ----
     a.emit(&[0xb8]);
-    a.emit_u32(NOS4_BLK_VQ_STATE_VADDR as u32);
+    a.emit_u32(layout.blk_vq_state as u32);
     a.emit(&[0xc6, 0x00, NOS4_VIRTIO_QSZ as u8, 0x31, 0xf6, 0xba]);
-    a.emit_u32(NOS4_BLK_DESC_VADDR as u32);
+    a.emit_u32(layout.blk_desc as u32);
     a.emit_call_rel32_to(fn_setup_q)?;
     a.emit(&[0x48, 0x89, 0x45, ST_BLK_NOTIFY as u8]);
     let jmp_drv_ok = a.emit_jcc_rel8_placeholder(0xeb);
@@ -1211,11 +1713,11 @@ fn emit_nos4_virtio_init_all(
 
     // Populate 16 RX descriptors & avail ring (BSS zeroed -> byte [rdi+9]=8 sets len=2048!)
     a.emit(&[0xbf]);
-    a.emit_u32(NOS4_NET_RX_DESC_VADDR as u32);
+    a.emit_u32(layout.net_rx_desc as u32);
     a.emit(&[0xbe]);
-    a.emit_u32(NOS4_NET_RX_BUFS_VADDR as u32);
+    a.emit_u32(layout.net_rx_bufs as u32);
     a.emit(&[0xba]);
-    a.emit_u32(NOS4_NET_RX_AVAIL_VADDR as u32);
+    a.emit_u32(layout.net_rx_avail as u32);
     a.emit(&[0xc6, 0x42, 2, NOS4_VIRTIO_QSZ as u8, 0x31, 0xc9]);
     let rx_pop = a.pos();
     a.emit(&[0x48, 0x89, 0x37, 0xc6, 0x47, 9, 8, 0xc6, 0x47, 12, 2, 0x66, 0x89, 0x4c, 0x4a, 4]);
@@ -1225,10 +1727,10 @@ fn emit_nos4_virtio_init_all(
     a.emit_jcc_rel8_to(0x72, rx_pop)?;
 
     a.emit(&[0x31, 0xf6, 0xba]);
-    a.emit_u32(NOS4_NET_RX_DESC_VADDR as u32);
+    a.emit_u32(layout.net_rx_desc as u32);
     a.emit_call_rel32_to(fn_setup_q)?;
     a.emit(&[0x48, 0x89, 0x45, ST_NET_RX_NOTIFY as u8, 0x6a, 1, 0x5e, 0xba]);
-    a.emit_u32(NOS4_NET_TX_DESC_VADDR as u32);
+    a.emit_u32(layout.net_tx_desc as u32);
     a.emit_call_rel32_to(fn_setup_q)?;
     a.emit(&[0x48, 0x89, 0x45, ST_NET_TX_NOTIFY as u8]);
 
@@ -1253,7 +1755,11 @@ fn emit_nos4_virtio_init_all(
 /// Uses zero-copy WRITE from `NOS4_CAFS_VADDR` and safe READ via `NOS4_BLK_BOUNCE_VADDR` + magic check.
 /// Calls Lean-proved `os_virtio_blk_ring_exec` (`BUILD_3DESC_CHAIN` + `VALIDATE_USED`).
 /// Pushes 1 reg (`rbx`) -> 16-byte stack aligned before every `call`.
-fn emit_nos4_blk_xfer_4k(a: &mut TrampolineAsm, fn_vring_kick: usize) -> Result<usize, CallError> {
+fn emit_nos4_blk_xfer_4k(
+    a: &mut TrampolineAsm,
+    fn_vring_kick: usize,
+    layout: &HwLayout,
+) -> Result<usize, CallError> {
     let fn_off = a.pos();
     a.emit(&[0x53, 0x89, 0xfb, 0x48, 0x83, 0x7d, ST_BLK_NOTIFY as u8, 0]);
     let jnz_pres = a.emit_jcc_rel8_placeholder(0x75);
@@ -1267,34 +1773,34 @@ fn emit_nos4_blk_xfer_4k(a: &mut TrampolineAsm, fn_vring_kick: usize) -> Result<
 
     a.emit(&[0x48, 0x8d, 0x7a, 32, 0x48, 0xab, 0x48, 0x89, 0xd0, 0x48, 0xab]); // io[0]=0, io[8]=hdr_gpa
     a.emit(&[0xb8]);
-    a.emit_u32(NOS4_BLK_BOUNCE_VADDR as u32);
+    a.emit_u32(layout.blk_bounce as u32);
     a.emit(&[0x85, 0xdb]);
     let jz_rd_buf = a.emit_jcc_rel8_placeholder(0x74);
     a.emit(&[0xb8]);
-    a.emit_u32(NOS4_CAFS_VADDR as u32);
+    a.emit_u32(layout.cafs as u32);
     a.patch_rel8_here(jz_rd_buf)?;
     a.emit(&[0x48, 0xab, 0x31, 0xc0, 0xb4, 16, 0x48, 0xab, 0x48, 0x8d, 0x42, 16, 0x48, 0xab, 0x89, 0xd8, 0x48, 0xab]);
 
     a.emit(&[0xbf]);
-    a.emit_u32(NOS4_BLK_VQ_STATE_VADDR as u32);
+    a.emit_u32(layout.blk_vq_state as u32);
     a.emit(&[0x48, 0x8d, 0x72, 32, 0x6a, 1, 0x5a, 0x31, 0xc9]);
     a.emit_call_abs_vaddr(NOS4_BLK_RING_VADDR)?;
     a.emit(&[0x48, 0x85, 0xc0]);
     a.emit_jcc_rel8_to(0x78, ret_m1)?;
 
     a.emit(&[0xbe]);
-    a.emit_u32((NOS4_BLK_VQ_STATE_VADDR + 64) as u32);
+    a.emit_u32((layout.blk_vq_state + 64) as u32);
     a.emit(&[0xbf]);
-    a.emit_u32(NOS4_BLK_DESC_VADDR as u32);
+    a.emit_u32(layout.blk_desc as u32);
     a.emit(&[0x6a, 6, 0x59, 0xf3, 0x48, 0xa5, 0xbe]);
-    a.emit_u32(NOS4_BLK_AVAIL_VADDR as u32);
+    a.emit_u32(layout.blk_avail as u32);
     a.emit(&[0x31, 0xd2, 0x48, 0x8b, 0x7d, ST_BLK_NOTIFY as u8, 0x31, 0xc0]);
     a.emit_call_rel32_to(fn_vring_kick)?;
 
     a.emit(&[0xb8]);
-    a.emit_u32((NOS4_BLK_VQ_STATE_VADDR + 16) as u32);
+    a.emit_u32((layout.blk_vq_state + 16) as u32);
     a.emit(&[0x48, 0x8b, 0x30, 0xbf]);
-    a.emit_u32(NOS4_BLK_USED_VADDR as u32);
+    a.emit_u32(layout.blk_used as u32);
     a.emit(&[0x31, 0xc9, 0xff, 0xc9]); // rcx = 0xFFFF_FFFF timeout
     let poll_used = a.pos();
     a.emit(&[0x0f, 0xb7, 0x47, 2, 0x66, 0x39, 0xf0]);
@@ -1305,14 +1811,14 @@ fn emit_nos4_blk_xfer_4k(a: &mut TrampolineAsm, fn_vring_kick: usize) -> Result<
 
     a.patch_rel8_here(jne_used)?;
     a.emit(&[0x0f, 0xae, 0xe8, 0x89, 0xf2, 0x83, 0xe2, 15, 0x48, 0x8b, 0x4c, 0xd7, 4, 0xbf]);
-    a.emit_u32((NOS4_BLK_VQ_STATE_VADDR + 1280) as u32);
+    a.emit_u32((layout.blk_vq_state + 1280) as u32);
     a.emit(&[0x48, 0x89, 0x0c, 0xd7, 0x29, 0xf0, 0x0f, 0xb7, 0xc0, 0x48, 0x01, 0xf0]);
     a.emit(&[0x48, 0x8d, 0xb5]);
     a.emit_i32(ST_BLK_IO_OFF);
     a.emit(&[0x48, 0x89, 0x06, 0x0f, 0xb6, 0x46, 0xf0, 0x48, 0x89, 0x46, 8]);
 
     a.emit(&[0xbf]);
-    a.emit_u32(NOS4_BLK_VQ_STATE_VADDR as u32);
+    a.emit_u32(layout.blk_vq_state as u32);
     a.emit(&[0x6a, 2, 0x5a, 0x31, 0xc9]);
     a.emit_call_abs_vaddr(NOS4_BLK_RING_VADDR)?;
     a.emit(&[0x85, 0xc0]);
@@ -1321,13 +1827,13 @@ fn emit_nos4_blk_xfer_4k(a: &mut TrampolineAsm, fn_vring_kick: usize) -> Result<
     a.emit(&[0x85, 0xdb]);
     let jnz_ok = a.emit_jcc_rel8_placeholder(0x75);
     a.emit(&[0xbe]);
-    a.emit_u32(NOS4_BLK_BOUNCE_VADDR as u32);
+    a.emit_u32(layout.blk_bounce as u32);
     a.emit(&[0x48, 0xb8]);
     a.emit_u64(NOS4_CAFS_MAGIC);
     a.emit(&[0x48, 0x39, 0x06]);
     let jne_ok = a.emit_jcc_rel8_placeholder(0x75);
     a.emit(&[0xbf]);
-    a.emit_u32(NOS4_CAFS_VADDR as u32);
+    a.emit_u32(layout.cafs as u32);
     a.emit(&[0x31, 0xc9, 0xb5, 2, 0xf3, 0x48, 0xa5]);
 
     a.patch_rel8_here(jnz_ok)?;
@@ -1675,11 +2181,11 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
 
     // 3. Hardware Bridge Subroutines
     let fn_com1_putc = emit_nos4_com1_putc(&mut a)?;
-    let fn_drain_tx = emit_nos4_drain_tx(&mut a, fn_com1_putc)?;
+    let fn_drain_tx = emit_nos4_drain_tx(&mut a, fn_com1_putc, &NOS4_HW_LAYOUT)?;
     let fn_vring_kick = emit_nos4_vring_kick(&mut a)?;
     let fn_poweroff = emit_nos4_poweroff(&mut a)?;
     let idt_stubs_off = emit_nos4_idt_stubs(&mut a, fn_com1_putc, fn_poweroff)?;
-    let fn_map_mmio = emit_nos4_map_mmio_2m(&mut a)?;
+    let fn_map_mmio = emit_nos4_map_mmio_2m(&mut a, &NOS4_HW_LAYOUT)?;
     let (fn_pci_read32, fn_pci_write32) = emit_nos4_pci_helpers(&mut a)?;
     let fn_setup_q = emit_nos4_virtio_setup_queue(&mut a, fn_map_mmio)?;
     let fn_virtio_init = emit_nos4_virtio_init_all(
@@ -1688,8 +2194,9 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
         fn_pci_write32,
         fn_map_mmio,
         fn_setup_q,
+        &NOS4_HW_LAYOUT,
     )?;
-    let fn_blk_xfer_4k = emit_nos4_blk_xfer_4k(&mut a, fn_vring_kick)?;
+    let fn_blk_xfer_4k = emit_nos4_blk_xfer_4k(&mut a, fn_vring_kick, &NOS4_HW_LAYOUT)?;
     let fn_net_tx_nmsh = emit_nos4_net_tx_nmsh(&mut a, fn_vring_kick)?;
     let fn_net_poll_rx = emit_nos4_net_poll_rx(&mut a, fn_vring_kick, fn_net_tx_nmsh)?;
     let fn_net_rpc = emit_nos4_net_rpc_and_format(&mut a, fn_net_tx_nmsh, fn_net_poll_rx)?;
@@ -1835,6 +2342,1232 @@ pub fn assemble_nos4_trampoline() -> Result<(Vec<u8>, usize), CallError> {
                 fn_net_poll_rx,
                 fn_net_rpc,
                 main_loop,
+            ),
+        ));
+    }
+
+    Ok((a.code, idt_stubs_off))
+}
+
+// ============================================================================
+// 2C. NOS-7 Pure-Rust Config Page & x86-64 Hardware Bridge
+//     (Boot RX Self-Hash + Crypto Mesh Auth + Noble Core Firewall + CoW W^X + 4-Core SMP)
+// ============================================================================
+
+/// Exact virtual addresses of NUL-terminated static strings inside `NOS7_CONFIG_VADDR` (Page 23).
+#[derive(Clone, Copy)]
+struct Nos7StrAddrs {
+    boot_ok: u32,
+    boot_tamper: u32,
+    auth_pong: u32,
+    err_mac: u32,
+    err_replay: u32,
+    err_auth: u32,
+    err_cap: u32,
+    err_rate: u32,
+    err_capsule: u32,
+    deploy_ok: u32,
+    smp_prefix: u32,
+    smp_preempts: u32,
+    smp_msgs: u32,
+    smp_mig: u32,
+    smp_neg: u32,
+    smp_err: u32,
+    prompt: u32,
+    mesh_ok_pfx: u32,
+    mesh_rx_pfx: u32,
+    mesh_err: u32,
+}
+
+/// Build the 4 KiB static `RW+NX` NOS-7 config page (`NOS7_CONFIG_VADDR`) and return its exact
+/// string virtual addresses so the trampoline assembler never hardcodes string offsets.
+fn build_nos7_config_page(verified_kernel: &[u8]) -> Result<([u8; PAGE_SIZE], Nos7StrAddrs), CallError> {
+    if verified_kernel.len() < NOS7_BOOT_RX_HASH_LEN {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            "verified kernel shorter than 960 B boot RX hash slice",
+        ));
+    }
+    let mut page = [0u8; PAGE_SIZE];
+
+    // 1. Baked 256-bit expected ARX digest of `os_pure_kernel_step[0..960)` at +0x000
+    let boot_digest = compute_arx_capsule_digest(&verified_kernel[..NOS7_BOOT_RX_HASH_LEN]);
+    for (i, w) in boot_digest.iter().enumerate() {
+        write_u64_le(&mut page, NOS7_CFG_BOOT_DIGEST_OFF + i * 8, *w);
+    }
+
+    // 2. Shared 256-bit mesh secret key at +0x020
+    for (i, w) in NOS7_MESH_SHARED_KEY.iter().enumerate() {
+        write_u64_le(&mut page, NOS7_CFG_MESH_KEY_OFF + i * 8, *w);
+    }
+
+    // 3. Deployable unseen PCC Code Capsule template (80 B) at +0x040 (TX-only data in PT_LOAD[1] NX!)
+    //    [0..32) expected digest | [32..40) selector=1 | [40..48) input_arg=6 | [48..56) code_len=16
+    //    [56..64) reserved=0 | [64..80) 16 B machine code (`imul rax,rdi,7; add rax,13; ret; int3*7`)
+    let cap_digest = compute_arx_capsule_digest(&NOS7_UNSEEN_CAPSULE_CODE);
+    for (i, w) in cap_digest.iter().enumerate() {
+        write_u64_le(&mut page, NOS7_CFG_CAPSULE_OFF + i * 8, *w);
+    }
+    write_u64_le(&mut page, NOS7_CFG_CAPSULE_OFF + 32, 1);
+    write_u64_le(&mut page, NOS7_CFG_CAPSULE_OFF + 40, 6);
+    write_u64_le(
+        &mut page,
+        NOS7_CFG_CAPSULE_OFF + 48,
+        NOS7_UNSEEN_CAPSULE_CODE.len() as u64,
+    );
+    write_u64_le(&mut page, NOS7_CFG_CAPSULE_OFF + 56, 0);
+    page[NOS7_CFG_CAPSULE_OFF + 64..NOS7_CFG_CAPSULE_OFF + 80]
+        .copy_from_slice(&NOS7_UNSEEN_CAPSULE_CODE);
+
+    // 4. Default Noble Core `os_cap_policy_exec` rules (3 * 40 B = 120 B) at +0x090:
+    //    [slot_idx, scheme_id, max_caps, max_hops, quota_limit]
+    let policy_rules: [[u64; 5]; 3] = [
+        [0, 1, 0x07, 4, 10], // scheme 1 (auth-ping / auth-set): caps <= 0x07, quota 10 (denies 0x1F -> -30)
+        [1, 2, 0x07, 4, 2],  // scheme 2 (auth-quota): quota 2 (3rd call -> -36 RATE_LIMIT)
+        [2, 8, 0x0f, 2, 4],  // scheme 8 (DEPLOY_CAPSULE): caps <= 0x0F, hops <= 2, quota 4
+    ];
+    for (r_idx, rule) in policy_rules.iter().enumerate() {
+        let base = NOS7_CFG_POLICY_RULES_OFF + r_idx * 40;
+        for (w_idx, w) in rule.iter().enumerate() {
+            write_u64_le(&mut page, base + w_idx * 8, *w);
+        }
+    }
+
+    // 5. Table-driven SMP verification script (8 * 72 B = 576 B) at +0x110:
+    //    Each entry: [io0, io1, io2, io3, io4, io5, op, arg, expected_rc]
+    let smp_ops: [[u64; 9]; 8] = [
+        // 0: Reject capability escalation (actor 0 has caps=0x07, requests 0x0F -> -30 ERR_CAP_DENIED)
+        [0, 1, 0x42, 111, 222, 0x0f, 3, 0, (-30i64) as u64],
+        // 1: Cross-core linear send: actor 0 (core 0) -> actor 1 (core 1), caps=0x03 -> 0
+        [0, 1, 0x10, 0xcafe, 0xbeef, 0x03, 3, 0, 0],
+        // 2: Cross-core linear send: actor 2 (core 2) -> actor 3 (core 3), caps=0x01 -> 0
+        [2, 3, 0x20, 42, 99, 0x01, 3, 0, 0],
+        // 3: Cross-core linear recv on running actor 1 -> 0
+        [0, 0, 0, 0, 0, 0, 4, 1, 0],
+        // 4: Verify linear single-delivery (second recv on actor 1 -> -53 ERR_SMP_NO_MSG)
+        [0, 0, 0, 0, 0, 0, 4, 1, (-53i64) as u64],
+        // 5: Cross-core linear recv on running actor 3 -> 0
+        [0, 0, 0, 0, 0, 0, 4, 3, 0],
+        // 6: Reject migrating RUNNING actor 0 -> -54 ERR_SMP_ACTOR_RUNNING
+        [0, 3, 0, 0, 0, 0, 5, 0, (-54i64) as u64],
+        // 7: Migrate READY actor 4 from core 0 -> core 1 -> 0
+        [4, 1, 0, 0, 0, 0, 5, 0, 0],
+    ];
+    for (idx, op) in smp_ops.iter().enumerate() {
+        let base = NOS7_CFG_SMP_OPS_OFF + idx * 72;
+        for (w_idx, w) in op.iter().enumerate() {
+            write_u64_le(&mut page, base + w_idx * 8, *w);
+        }
+    }
+
+    // 6. NUL-terminated static ASCII strings starting at +0x360
+    let mut cursor = NOS7_CFG_STRINGS_OFF;
+    let mut push_str = |s: &[u8]| -> Result<u32, CallError> {
+        let off = cursor;
+        let end = off + s.len() + 1;
+        if end > PAGE_SIZE {
+            return Err(CallError::new(
+                "E_PURE_OS_LAYOUT",
+                "NOS-7 config string table overflow",
+            ));
+        }
+        page[off..off + s.len()].copy_from_slice(s);
+        page[off + s.len()] = 0;
+        cursor = end;
+        Ok((NOS7_CONFIG_VADDR + off as u64) as u32)
+    };
+
+    let addrs = Nos7StrAddrs {
+        boot_ok: push_str(b"BOOT_RX_OK\n")?,
+        boot_tamper: push_str(b"BOOT_RX_TAMPER\n")?,
+        auth_pong: push_str(b"AUTH_PONG")?,
+        err_mac: push_str(b"ERR_MESH_BAD_MAC -33")?,
+        err_replay: push_str(b"ERR_MESH_REPLAY -34")?,
+        err_auth: push_str(b"ERR_MESH_AUTH")?,
+        err_cap: push_str(b"ERR_CAP_DENIED -30")?,
+        err_rate: push_str(b"ERR_RATE_LIMIT -36")?,
+        err_capsule: push_str(b"ERR_CAPSULE_TAMPER -35")?,
+        deploy_ok: push_str(b"DEPLOY_EXEC_OK val=")?,
+        smp_prefix: push_str(b"SMP_OK cores=")?,
+        smp_preempts: push_str(b" preempts=")?,
+        smp_msgs: push_str(b" msgs=")?,
+        smp_mig: push_str(b" mig=")?,
+        smp_neg: push_str(b" neg_run=-54 neg_cap=-30")?,
+        smp_err: push_str(b"SMP_ERR")?,
+        prompt: push_str(b"\nnoble> ")?,
+        mesh_ok_pfx: push_str(b"MESH_OK ")?,
+        mesh_rx_pfx: push_str(b"MESH_NET_RX op=0x")?,
+        mesh_err: push_str(b"MESH_NET_ERR")?,
+    };
+
+    Ok((page, addrs))
+}
+
+/// Emit NOS-7 compact string/number formatting helpers:
+/// `(fn_print_cstr, fn_append_cstr, fn_append_u64_dec, fn_append_hex_byte)`.
+fn emit_nos7_str_helpers(
+    a: &mut TrampolineAsm,
+    fn_com1_putc: usize,
+) -> Result<(usize, usize, usize, usize), CallError> {
+    // 1. print_cstr(rsi = NUL-terminated ptr)
+    let fn_print_cstr = a.pos();
+    a.emit(&[0xac, 0x84, 0xc0]); // lodsb; test al, al
+    let jz_p = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit_call_rel32_to(fn_com1_putc)?;
+    a.emit_jcc_rel8_to(0xeb, fn_print_cstr)?;
+    a.patch_rel8_here(jz_p)?;
+    a.emit(&[0xc3]);
+
+    // 2. append_cstr(rsi = NUL-terminated ptr, rdi = dst) -> rdi = new_dst
+    let fn_append_cstr = a.pos();
+    a.emit(&[0xac, 0x84, 0xc0]); // lodsb; test al, al
+    let jz_a = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0xaa]); // stosb
+    a.emit_jcc_rel8_to(0xeb, fn_append_cstr)?;
+    a.patch_rel8_here(jz_a)?;
+    a.emit(&[0xc3]);
+
+    // 3. append_u64_dec(rax = val, rdi = dst) -> rdi = new_dst (clobbers rax, rcx, rdx, r8)
+    let fn_append_u64_dec = a.pos();
+    a.emit(&[0x31, 0xc9, 0x41, 0xb8]); // xor ecx, ecx; mov r8d, 10
+    a.emit_u32(10);
+    let div_lp = a.pos();
+    a.emit(&[0x31, 0xd2, 0x49, 0xf7, 0xf0, 0x80, 0xc2, b'0', 0x52, 0xff, 0xc1, 0x48, 0x85, 0xc0]);
+    a.emit_jcc_rel8_to(0x75, div_lp)?;
+    let pop_lp = a.pos();
+    a.emit(&[0x58, 0xaa]); // pop rax; stosb
+    a.emit_jcc_rel8_to(0xe2, pop_lp)?;
+    a.emit(&[0xc3]);
+
+    // 4. append_hex_byte(al = byte, rdi = dst) -> rdi = new_dst (clobbers rax, rdx)
+    let fn_append_hex_byte = a.pos();
+    a.emit(&[0x89, 0xc2, 0xc0, 0xe8, 4]); // mov edx, eax; shr al, 4
+    let call_nib = a.emit_call_rel32_placeholder();
+    a.emit(&[0x89, 0xd0]); // mov eax, edx
+    a.patch_call_rel32_here(call_nib)?;
+    a.emit(&[0x24, 0x0f, 0x04, b'0', 0x3c, b'9', 0x76, 2, 0x04, 39, 0xaa, 0xc3]);
+
+    Ok((
+        fn_print_cstr,
+        fn_append_cstr,
+        fn_append_u64_dec,
+        fn_append_hex_byte,
+    ))
+}
+
+/// Emit NOS-7 boot self-verification (`os_blake3_auth_exec` `op=3` over 960 B of `os_pure_kernel_step`)
+/// plus fail-closed `BOOT_RX_TAMPER` poweroff and default `Noble Core` `os_cap_policy_exec` rule seeding.
+///
+/// Pushes 1 reg (`rbx`) -> 16-byte stack aligned before every `call`.
+fn emit_nos7_boot_verify_and_policy_init(
+    a: &mut TrampolineAsm,
+    fn_print_cstr: usize,
+    fn_poweroff: usize,
+    strs: &Nos7StrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53]); // push rbx
+
+    // Copy 32 B mesh key (NOS7_CONFIG + 0x20) -> NOS7_AUTH_CTX + 0x00
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS7_CONFIG_VADDR + NOS7_CFG_MESH_KEY_OFF as u64) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_AUTH_CTX_VADDR as u32);
+    a.emit(&[0x6a, 4, 0x59, 0xf3, 0x48, 0xa5]);
+
+    // Copy 32 B expected boot RX digest (NOS7_CONFIG + 0x00) -> NOS7_AUTH_CTX + 0x60
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS7_CONFIG_VADDR + NOS7_CFG_BOOT_DIGEST_OFF as u64) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS7_AUTH_CTX_VADDR + 96) as u32);
+    a.emit(&[0x6a, 4, 0x59, 0xf3, 0x48, 0xa5]);
+
+    // Copy 960 B (120 qwords) of `os_pure_kernel_step` (0x0020_1000) -> NOS7_AUTH_PKT + 64
+    // (NOS7_AUTH_PKT[0..64) is zero from BSS clear, so selector=0 => compares against ctx[96..128)!)
+    a.emit(&[0xbe]);
+    a.emit_u32(KERNEL_TEXT_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS7_AUTH_PKT_VADDR + 64) as u32);
+    a.emit(&[0x6a, (NOS7_BOOT_RX_HASH_LEN / 8) as u8, 0x59, 0xf3, 0x48, 0xa5]);
+
+    // Call Lean-proved `os_blake3_auth_exec(AUTH_CTX, AUTH_PKT, op=3, arg=960)`
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_AUTH_CTX_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_AUTH_PKT_VADDR as u32);
+    a.emit(&[0x6a, 3, 0x5a, 0xb9]);
+    a.emit_u32(NOS7_BOOT_RX_HASH_LEN as u32);
+    a.emit_call_abs_vaddr(NOS7_BLAKE3_AUTH_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jz_ok = a.emit_jcc_rel8_placeholder(0x74);
+
+    // Fail-closed tamper halt!
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.boot_tamper);
+    a.emit_call_rel32_to(fn_print_cstr)?;
+    a.emit_jmp_rel32_to(fn_poweroff)?;
+
+    // Print BOOT_RX_OK\n and seed 3 Noble Core `os_cap_policy_exec` rules via OP_ADD_RULE=1
+    a.patch_rel8_here(jz_ok)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.boot_ok);
+    a.emit_call_rel32_to(fn_print_cstr)?;
+
+    a.emit(&[0xbb]); // mov ebx, NOS7_CONFIG + CFG_POLICY_RULES_OFF
+    a.emit_u32((NOS7_CONFIG_VADDR + NOS7_CFG_POLICY_RULES_OFF as u64) as u32);
+    let rule_lp = a.pos();
+    a.emit(&[0x48, 0x89, 0xde, 0xbf]); // mov rsi, rbx; mov edi, NOS7_POLICY_IO
+    a.emit_u32(NOS7_POLICY_IO_VADDR as u32);
+    a.emit(&[0x6a, 5, 0x59, 0xf3, 0x48, 0xa5, 0x48, 0x89, 0xf3]); // rep movsq; mov rbx, rsi
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_POLICY_TABLE_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_POLICY_IO_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a, 0x31, 0xc9]); // op=1 ADD_RULE, arg=0
+    a.emit_call_abs_vaddr(NOS7_CAP_POLICY_VADDR)?;
+    a.emit(&[0x81, 0xfb]); // cmp ebx, end_of_rules
+    a.emit_u32((NOS7_CONFIG_VADDR + (NOS7_CFG_POLICY_RULES_OFF + 120) as u64) as u32);
+    a.emit_jcc_rel8_to(0x72, rule_lp)?;
+
+    a.emit(&[0x5b, 0xc3]); // pop rbx; ret
+    Ok(fn_off)
+}
+
+/// Emit NOS-7 `run_smp_command()` exercising Lean-proved `os_smp_sched_exec` across all 4 cores:
+/// spawns 8 actors (2/core), runs 20 preemptive APIC ticks (8 preemptions across 4 cores),
+/// verifies cap-escalation denial (-30), cross-core linear message send/recv + no double delivery (-53),
+/// running-actor migration refusal (-54), and ready-actor migration (0).
+/// Writes `"SMP_OK cores=4 preempts=8 msgs=2 mig=1 neg_run=-54 neg_cap=-30\nnoble> "` into `NOS7_IO_BUF_VADDR`.
+/// Pushes 3 regs (`rbx, r12, r13`) -> 16-byte stack aligned before every `call`.
+fn emit_nos7_run_smp_command(
+    a: &mut TrampolineAsm,
+    fn_append_cstr: usize,
+    fn_append_u64_dec: usize,
+    strs: &Nos7StrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13
+
+    // Zero 4096 B `NOS7_SMP_SCHED_STATE_VADDR` (512 qwords)
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(512);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+
+    // sched[0] = 4 (num_cores = 4); core[0..4].current_actor_id = 0xFFFF (IDLE)
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x07]);
+    a.emit_u32(4);
+    a.emit(&[0x48, 0x83, 0xc7, 64, 0xb8]);
+    a.emit_u32(0xffff);
+    a.emit(&[0x6a, 4, 0x59]);
+    let init_c = a.pos();
+    a.emit(&[0x48, 0x89, 0x07, 0x48, 0x83, 0xc7, 64]);
+    a.emit_jcc_rel8_to(0xe2, init_c)?;
+
+    // Spawn 8 actors (`r12 = 0..8`) across cores `0..3` (`home_core = r12 & 3`)
+    a.emit(&[0x45, 0x31, 0xe4]); // xor r12d, r12d
+    let sp_lp = a.pos();
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_SMP_IO_VADDR as u32);
+    a.emit(&[
+        0x4c, 0x89, 0xe0, 0x48, 0xab, // io[0] = actor_id (r12)
+        0x83, 0xe0, 3, 0x48, 0xab, // io[8] = home_core (r12 & 3)
+        0x31, 0xc0, 0xff, 0xc0, 0x48, 0xab, // io[16] = priority (1)
+        0xff, 0xc0, 0x48, 0xab, // io[24] = quantum_budget (2)
+        0xb0, 100, 0x48, 0xab, // io[32] = step_limit (100)
+        0xb0, 7, 0x48, 0xab, // io[40] = cap_mask (0x07)
+    ]);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_SMP_IO_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a, 0x31, 0xc9]); // op=1 SPAWN_ACTOR
+    a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jnz_err0 = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0x41, 0xff, 0xc4, 0x41, 0x83, 0xfc, 8]);
+    a.emit_jcc_rel8_to(0x72, sp_lp)?;
+
+    // Run 5 rounds x 4 cores = 20 `APIC_TICK_PREEMPT` (`op=2`) ticks across cores 0..3
+    a.emit(&[0x45, 0x31, 0xe4]); // xor r12d, r12d
+    let tk_lp = a.pos();
+    a.emit(&[0x44, 0x89, 0xe1, 0x83, 0xe1, 3]); // ecx = r12d & 3 (core_id)
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_SMP_IO_VADDR as u32);
+    a.emit(&[0x6a, 2, 0x5a]); // op=2 APIC_TICK_PREEMPT
+    a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jnz_err1 = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0x41, 0xff, 0xc4, 0x41, 0x83, 0xfc, 20]);
+    a.emit_jcc_rel8_to(0x72, tk_lp)?;
+
+    // Execute 8-entry table-driven SMP checks from `NOS7_CONFIG_VADDR + NOS7_CFG_SMP_OPS_OFF`
+    a.emit(&[0xbb]);
+    a.emit_u32((NOS7_CONFIG_VADDR + NOS7_CFG_SMP_OPS_OFF as u64) as u32);
+    let op_lp = a.pos();
+    a.emit(&[0x48, 0x89, 0xde, 0xbf]); // mov rsi, rbx; mov edi, NOS7_SMP_IO
+    a.emit_u32(NOS7_SMP_IO_VADDR as u32);
+    a.emit(&[0x6a, 6, 0x59, 0xf3, 0x48, 0xa5]); // copy 6 qwords -> NOS7_SMP_IO
+    a.emit(&[0x48, 0x8b, 0x16, 0x48, 0x8b, 0x4e, 8, 0x4c, 0x8b, 0x6e, 16]); // rdx=op, rcx=arg, r13=expected_rc
+    a.emit(&[0x48, 0x8d, 0x5e, 24]); // rbx = next table entry
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_SMP_IO_VADDR as u32);
+    a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
+    a.emit(&[0x4c, 0x39, 0xe8]); // cmp rax, r13
+    let jne_err2 = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0x81, 0xfb]);
+    a.emit_u32((NOS7_CONFIG_VADDR + (NOS7_CFG_SMP_OPS_OFF + 8 * 72) as u64) as u32);
+    a.emit_jcc_rel8_to(0x72, op_lp)?;
+
+    // Format `SMP_OK cores=<num_cores> preempts=<preempts> msgs=<msgs> mig=<mig> neg_run=-54 neg_cap=-30\nnoble> `
+    a.emit(&[0xbb]); // rbx = NOS7_SMP_SCHED_STATE_VADDR
+    a.emit_u32(NOS7_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0xbf]); // rdi = NOS7_IO_BUF_VADDR + 8
+    a.emit_u32((NOS7_IO_BUF_VADDR + 8) as u32);
+
+    for (str_vaddr, sched_off) in [
+        (strs.smp_prefix, 0u8),
+        (strs.smp_preempts, 16u8),
+        (strs.smp_msgs, 24u8),
+        (strs.smp_mig, 32u8),
+    ] {
+        a.emit(&[0xbe]);
+        a.emit_u32(str_vaddr);
+        a.emit_call_rel32_to(fn_append_cstr)?;
+        a.emit(&[0x48, 0x8b, 0x43, sched_off]); // mov rax, [rbx + sched_off]
+        a.emit_call_rel32_to(fn_append_u64_dec)?;
+    }
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.smp_neg);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    let jmp_prompt = a.emit_jcc_rel8_placeholder(0xeb);
+
+    // Error path: `SMP_ERR\nnoble> `
+    for p in [jnz_err0, jnz_err1, jne_err2] {
+        a.patch_call_rel32_here(p)?;
+    }
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS7_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.smp_err);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+
+    a.patch_rel8_here(jmp_prompt)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_IO_BUF_VADDR as u32);
+    a.emit(&[0x48, 0x8d, 0x46, 8, 0x48, 0x29, 0xc7, 0x48, 0x89, 0x3e]);
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Emit NOS-7 zero-copy `net_tx_nmsh(rdi=op, rsi=pay, rdx=len, rcx=dst_ip_or_0, r8=dst_mac_or_0, r9=seq_or_0)`.
+/// Supports both unsigned replies/legacy frames (`ST_TX_AUTH_MODE == 0`) and Lean-proved
+/// `os_blake3_auth_exec` (`op=1 SIGN_NMSH_CAP`) signed frames (`ST_TX_AUTH_MODE == 1`, or `== 2`
+/// for 1-bit MAC forgery negative control). Pushes 3 regs (`rbx, r12, r13`) -> 16B aligned.
+fn emit_nos7_net_tx_nmsh(a: &mut TrampolineAsm, fn_vring_kick: usize) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0x7d, ST_NET_TX_NOTIFY as u8, 0]);
+    let jnz_tx = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+
+    a.patch_rel8_here(jnz_tx)?;
+    a.emit(&[0x49, 0x89, 0xfd, 0x49, 0x89, 0xd4, 0x48, 0x89, 0xf3, 0x85, 0xc9]); // r13=op, r12=len, rbx=pay
+    let jnz_ip = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x48, 0x8b, 0x4d, ST_NET_PEER_IP as u8]);
+    a.patch_rel8_here(jnz_ip)?;
+
+    // Fill NET_IO[0..32] (src_ip, dst_ip, 4242, 4242); NET_IO[32] (udp_len) filled AFTER optional signing!
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_NET_IO_VADDR as u32);
+    a.emit(&[0x48, 0x8b, 0x45, ST_NET_OUR_IP as u8, 0x48, 0xab, 0x48, 0x89, 0xc8, 0x48, 0xab]);
+    a.emit(&[0xb8]);
+    a.emit_u32(u32::from(NOS4_MESH_UDP_PORT));
+    a.emit(&[0x48, 0xab, 0x48, 0xab]);
+
+    // Zero 12 B virtio_net_hdr_v1 + write dst/src MACs at NET_PKT_BUF
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_NET_PKT_BUF_VADDR as u32);
+    a.emit(&[0x31, 0xc0, 0x48, 0x89, 0x47, 0xf4, 0x89, 0x47, 0xfc, 0x4d, 0x85, 0xc0]);
+    let jnz_uc = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x6a, 0xff, 0x58, 0xab, 0x66, 0xab]);
+    let jmp_sm = a.emit_jcc_rel8_placeholder(0xeb);
+    a.patch_rel8_here(jnz_uc)?;
+    a.emit(&[0x4c, 0x89, 0xc6, 0xa5, 0x66, 0xa5]);
+    a.patch_rel8_here(jmp_sm)?;
+    a.emit(&[0x48, 0x8d, 0x75, ST_NET_MAC as u8, 0xa5, 0x66, 0xa5]);
+
+    // Write 24 B NMSH v1 header at NET_PKT_BUF + 42 (`rdi += 30`):
+    // magic(4), version=1(1), op(1), cap_mask(2), hop_count=0(2), scheme_id(2), seq(4), plen(4), src_id(4)
+    a.emit(&[0x48, 0x83, 0xc7, 30, 0xb8]);
+    a.emit_u32(NOS4_NMSH_MAGIC);
+    a.emit(&[0xab, 0xb0, 1, 0xaa, 0x44, 0x89, 0xe8, 0xaa]); // magic, ver=1, op=r13b
+    // cap_mask: if ST_TX_AUTH_MODE == 0 use 0x1F else u8 [rbp + ST_TX_CAP_MASK]
+    a.emit(&[0x6a, 0x1f, 0x58, 0x80, 0x7d, ST_TX_AUTH_MODE as u8, 0]);
+    let jz_defcap = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x0f, 0xb6, 0x45, ST_TX_CAP_MASK as u8]);
+    a.patch_rel8_here(jz_defcap)?;
+    a.emit(&[0x66, 0xab, 0x31, 0xc0, 0x66, 0xab]); // cap_mask (2 B), hop_count = 0 (2 B)
+    a.emit(&[0x0f, 0xb6, 0x45, ST_TX_SCHEME_ID as u8, 0x66, 0xab]); // scheme_id in reserved [10..12)
+
+    // Sequence number: check r9, then u32 ST_TX_SEQ_OVERRIDE, else auto-inc ST_NET_SEQ
+    a.emit(&[0x4d, 0x85, 0xc9]);
+    let jnz_sq = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x44, 0x8b, 0x4d, ST_TX_SEQ_OVERRIDE as u8, 0x83, 0x65, ST_TX_SEQ_OVERRIDE as u8, 0, 0x4d, 0x85, 0xc9]);
+    let jnz_sq2 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x48, 0xff, 0x45, ST_NET_SEQ as u8, 0x4c, 0x8b, 0x4d, ST_NET_SEQ as u8]);
+    a.patch_rel8_here(jnz_sq)?;
+    a.patch_rel8_here(jnz_sq2)?;
+    a.emit(&[0x44, 0x89, 0xc8, 0xab, 0x44, 0x89, 0xe0, 0xab]); // seq(4), orig_plen(4)
+    a.emit(&[0x0f, 0xb6, 0x45, (ST_NET_MAC + 5) as u8, 0xab]); // src_node_id(4)
+    a.emit(&[0x48, 0x89, 0xde, 0x4c, 0x89, 0xe1, 0xf3, 0xa4]); // copy payload (r12 B)
+
+    // Optional Lean-proved `os_blake3_auth_exec` (`op=1 SIGN_NMSH_CAP`)
+    a.emit(&[0x0f, 0xb6, 0x5d, ST_TX_AUTH_MODE as u8, 0xc6, 0x45, ST_TX_AUTH_MODE as u8, 0, 0x85, 0xdb]);
+    let jz_nosign = a.emit_jcc_rel8_placeholder(0x74);
+
+    // Copy `24 + r12` bytes from NET_PKT_BUF + 42 -> NOS7_AUTH_PKT
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS7_NET_PKT_BUF_VADDR + 42) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_AUTH_PKT_VADDR as u32);
+    a.emit(&[0x49, 0x8d, 0x4c, 0x24, 24, 0xf3, 0xa4]); // lea rcx, [r12 + 24]; rep movsb
+
+    // Call `os_blake3_auth_exec(AUTH_CTX, AUTH_PKT, op=1, arg=r12)`
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_AUTH_CTX_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_AUTH_PKT_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a, 0x4c, 0x89, 0xe1]); // op=1, rcx=orig_plen
+    a.emit_call_abs_vaddr(NOS7_BLAKE3_AUTH_VADDR)?;
+
+    // If auth_mode == 2 (`auth-forged`), flip 1 bit in MAC byte 0 at AUTH_PKT[24 + r12]
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS7_AUTH_PKT_VADDR + 24) as u32);
+    a.emit(&[0x4c, 0x01, 0xe6]); // rsi = AUTH_PKT + 24 + r12
+    a.emit(&[0x83, 0xfb, 2]);
+    let jne_noforge = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x80, 0x36, 0x01]); // xor byte ptr [rsi], 1
+    a.patch_rel8_here(jne_noforge)?;
+
+    // Copy 32 B MAC from AUTH_PKT + 24 + r12 -> NET_PKT_BUF + 66 + r12; add r12, 32
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS7_NET_PKT_BUF_VADDR + 66) as u32);
+    a.emit(&[0x4c, 0x01, 0xe7, 0x6a, 4, 0x59, 0xf3, 0x48, 0xa5, 0x49, 0x83, 0xc4, 32]);
+
+    a.patch_rel8_here(jz_nosign)?;
+
+    // Finish NET_IO[32..48]: udp_payload_len = r12 + 24, zero = 0
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS7_NET_IO_VADDR + 32) as u32);
+    a.emit(&[0x49, 0x8d, 0x44, 0x24, 24, 0x48, 0xab, 0x31, 0xc0, 0x48, 0xab]);
+
+    // Call Lean-proved os_net_frame_exec(BUILD_UDP_ETH_IP_HDR)
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_NET_PKT_BUF_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_NET_IO_VADDR as u32);
+    a.emit(&[0x6a, 2, 0x5a, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(NOS4_NET_FRAME_VADDR)?;
+
+    // Exact RFC 1071 IPv4 header checksum over pkt[14..34] -> patch pkt[24..26]
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS7_NET_PKT_BUF_VADDR + 14) as u32);
+    a.emit(&[0x31, 0xc0, 0x31, 0xd2, 0x6a, 10, 0x59]);
+    let ck_lp = a.pos();
+    a.emit(&[0x66, 0xad, 0x86, 0xc4, 0x01, 0xc2]);
+    a.emit_jcc_rel8_to(0xe2, ck_lp)?;
+    a.emit(&[0x89, 0xd0, 0xc1, 0xe8, 16, 0x66, 0x01, 0xc2, 0x66, 0x83, 0xd2, 0]);
+    a.emit(&[0x66, 0xf7, 0xd2, 0x86, 0xd6, 0x66, 0x89, 0x56, 0xf6]);
+
+    // Submit synchronous VirtIO-net TX desc 0 (len = 78 + r12)
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_NET_TX_DESC_VADDR as u32);
+    a.emit(&[0xb8]);
+    a.emit_u32(NOS7_NET_TX_BUF_VADDR as u32);
+    a.emit(&[0x48, 0xab, 0x41, 0x8d, 0x44, 0x24, 78, 0xab, 0x31, 0xc0, 0xab, 0xbe]);
+    a.emit_u32(NOS7_NET_TX_AVAIL_VADDR as u32);
+    a.emit(&[0x31, 0xd2, 0x48, 0x8b, 0x7d, ST_NET_TX_NOTIFY as u8, 0xb0, 1]);
+    a.emit_call_rel32_to(fn_vring_kick)?;
+    a.emit(&[0x81, 0xc6]);
+    a.emit_u32(0x1000);
+    a.emit(&[0x31, 0xc9, 0xff, 0xc9]);
+    let tx_w = a.pos();
+    a.emit(&[0x66, 0x39, 0x46, 2]);
+    let je_tx = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0xf3, 0x90]);
+    a.emit_jcc_rel8_to(0xe2, tx_w)?;
+    a.patch_rel8_here(je_tx)?;
+
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Emit NOS-7 zero-copy `net_poll_rx()`:
+/// - Classifies VirtIO-net RX frame via Lean-proved `os_net_frame_exec(CLASSIFY_RX)`
+/// - Latches replies (`op & 0x80`) into `ST_NET_REPLY_*`
+/// - Authenticates signed requests (`0x11 AUTH_PING`, `0x13 AUTH_KV_SET`, `0x08 DEPLOY_CAPSULE`)
+///   via Lean-proved `os_blake3_auth_exec(op=2 VERIFY_NMSH_CAP)` (-33 forged MAC, -34 replay)
+///   AND Lean-proved `Noble Core` `os_cap_policy_exec(op=2 EVAL_REQUEST)` (-30 cap denied, -36 rate limit)
+/// - For `0x08 DEPLOY_CAPSULE`: verifies 256-bit capsule digest via `os_blake3_auth_exec(op=3)`
+///   (-35 tamper fail-closed without ever marking page executable!), copies verified code into
+///   `NOS7_CODE_STAGE_VADDR` (`RW+NX`), flips `PT[62]` strictly to `R+X` (`P=1, RW=0, NX=0`) + `invlpg`,
+///   invokes deployed machine code (`call rax`), and replies `"DEPLOY_EXEC_OK val=<n>"`!
+///
+/// Pushes 5 regs (`rbx, r12, r13, r14, r15`) -> 16B aligned.
+fn emit_nos7_net_poll_rx(
+    a: &mut TrampolineAsm,
+    fn_vring_kick: usize,
+    fn_net_tx_nmsh: usize,
+    fn_append_cstr: usize,
+    fn_append_u64_dec: usize,
+    strs: &Nos7StrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]); // push rbx, r12..r15
+
+    a.emit(&[0x48, 0x83, 0x7d, ST_NET_RX_NOTIFY as u8, 0]);
+    let jz_r0 = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_NET_RX_USED_VADDR as u32);
+    a.emit(&[0x0f, 0xb7, 0x46, 2, 0x48, 0x8b, 0x55, ST_NET_RX_LAST_USED as u8, 0x66, 0x39, 0xd0]);
+    let je_r1 = a.emit_jcc_rel8_placeholder(0x74);
+
+    a.emit(&[0x0f, 0xae, 0xe8, 0x48, 0xff, 0x45, ST_NET_RX_LAST_USED as u8, 0x83, 0xe2, 15]);
+    a.emit(&[0x44, 0x8b, 0x64, 0xd6, 4, 0x8b, 0x4c, 0xd6, 8, 0x41, 0x83, 0xfc, NOS4_VIRTIO_QSZ as u8]);
+    let jb_valid_desc = a.emit_jcc_rel8_placeholder(0x72);
+
+    a.patch_rel8_here(jz_r0)?;
+    a.patch_rel8_here(je_r1)?;
+    a.emit(&[0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+
+    // Zero-copy RX pointer: rbx = RX_BUFS + (r12d << 11) + 12; rcx = used_len - 12
+    a.patch_rel8_here(jb_valid_desc)?;
+    a.emit(&[0x44, 0x89, 0xe3, 0xc1, 0xe3, 11, 0x81, 0xc3]);
+    a.emit_u32((NOS7_NET_RX_BUFS_VADDR + 12) as u32);
+    a.emit(&[0x83, 0xe9, 12]);
+    let jb_rec0 = a.emit_jcc_rel8_placeholder(0x72);
+    a.emit(&[0x81, 0xf9]);
+    a.emit_u32(1520);
+    let ja_rec1 = a.emit_jcc_rel8_placeholder(0x77);
+
+    // Lean-proved os_net_frame_exec(CLASSIFY_RX, pkt=rbx, io=NET_IO, len=rcx)
+    a.emit(&[0x48, 0x89, 0xdf, 0xbe]);
+    a.emit_u32(NOS7_NET_IO_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a]);
+    a.emit_call_abs_vaddr(NOS4_NET_FRAME_VADDR)?;
+
+    // Validate UDP (al==4), dst_port==4242, udp_len>=24, NMSH v1, 24+plen<=udp_len, plen<=512
+    a.emit(&[0x3c, 4]);
+    let jne_rec2 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_NET_IO_VADDR as u32);
+    a.emit(&[0x66, 0x81, 0x7e, 32]);
+    a.emit_u16(NOS4_MESH_UDP_PORT);
+    let jne_rec3 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x4c, 0x8b, 0x7e, 48, 0x49, 0x83, 0xff, 24]); // r15 = udp_len; cmp r15, 24
+    let jb_rec4 = a.emit_jcc_rel8_placeholder(0x72);
+    a.emit(&[0x81, 0x7b, 42]);
+    a.emit_u32(NOS4_NMSH_MAGIC);
+    let jne_rec5 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x80, 0x7b, 46, 1]);
+    let jne_rec6 = a.emit_jcc_rel8_placeholder(0x75);
+
+    a.emit(&[0x44, 0x0f, 0xb6, 0x6b, 47]); // r13d = opcode
+    a.emit(&[0x44, 0x8b, 0x73, 58]); // r14d = plen
+    a.emit(&[0x49, 0x8d, 0x46, 24, 0x4c, 0x39, 0xf8]); // rax = r14 + 24; cmp rax, r15
+    let ja_rec7 = a.emit_jcc_rel8_placeholder(0x77);
+    a.emit(&[0x41, 0x81, 0xfe]);
+    a.emit_u32(512);
+    let ja_rec8 = a.emit_jcc_rel8_placeholder(0x77);
+    let jmp_valid = a.emit_jcc_rel8_placeholder(0xeb);
+
+    // Mid-function recycle + return pad
+    let recycle_pad = a.pos();
+    for p in [
+        jb_rec0, ja_rec1, jne_rec2, jne_rec3, jb_rec4, jne_rec5, jne_rec6, ja_rec7, ja_rec8,
+    ] {
+        a.patch_rel8_here(p)?;
+    }
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_NET_RX_AVAIL_VADDR as u32);
+    a.emit(&[0x44, 0x89, 0xe2, 0x48, 0x8b, 0x7d, ST_NET_RX_NOTIFY as u8, 0x31, 0xc0]);
+    a.emit_call_rel32_to(fn_vring_kick)?;
+    a.emit(&[0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+
+    // ---- Valid NMSH v1 packet: reply vs request ----
+    a.patch_rel8_here(jmp_valid)?;
+    a.emit(&[0x41, 0xf6, 0xc5, 0x80]);
+    let jz_req = a.emit_jcc_rel8_placeholder(0x74);
+
+    // REPLY: latch into ST_NET_REPLY_* and recycle
+    a.emit(&[0x4c, 0x89, 0x6d, ST_NET_REPLY_OP as u8, 0x4c, 0x89, 0x75, ST_NET_REPLY_LEN as u8]);
+    a.emit(&[0x48, 0x8d, 0x73, 66, 0x48, 0x8d, 0xbd]);
+    a.emit_i32(ST_NET_REPLY_BUF_OFF);
+    a.emit(&[0x4c, 0x89, 0xf1, 0xf3, 0xa4, 0xfe, 0x45, ST_NET_REPLY_READY as u8]);
+    a.emit_jmp_rel32_to(recycle_pad)?;
+
+    // ---- REQUEST: signed NOS-7 opcodes (0x08, 0x11, 0x13) vs legacy unsigned (0x01, 0x02, 0x03) ----
+    a.patch_rel8_here(jz_req)?;
+    a.emit(&[0x44, 0x89, 0xe8, 0x3c, 0x08]); // DEPLOY_CAPSULE
+    let je_signed0 = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x3c, 0x11]); // AUTH_PING
+    let je_signed1 = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x3c, 0x13]); // AUTH_KV_SET
+    let je_signed2 = a.emit_jcc_rel8_placeholder(0x74);
+
+    // Legacy unsigned PING(1), KV_GET(2), KV_SET(3)
+    a.emit(&[0x3c, 1]);
+    let jne_leg_kv = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0xba]);
+    a.emit_u32(NOS7_NET_KERNEL_IO_VADDR as u32);
+    a.emit(&[0xc7, 0x42, 8]);
+    a.emit_u32(0x474e_4f50); // "PONG"
+    a.emit(&[0x48, 0x8d, 0x72, 8, 0x6a, 4, 0x5a]);
+    let jmp_tx_rep0 = a.emit_jmp_rel32_placeholder();
+
+    a.patch_rel8_here(jne_leg_kv)?;
+    a.emit(&[0x2c, 2, 0x3c, 1]);
+    let jbe_leg_kv = a.emit_jcc_rel8_placeholder(0x76);
+    a.emit_jmp_rel32_to(recycle_pad)?;
+
+    // Shared KV execution block (legacy KV_GET/KV_SET + authenticated AUTH_KV_SET)
+    a.patch_rel8_here(jbe_leg_kv)?;
+    let run_kv_kernel = a.pos();
+    a.emit(&[0xba]);
+    a.emit_u32(NOS7_NET_KERNEL_IO_VADDR as u32);
+    a.emit(&[0x4c, 0x89, 0x32, 0x48, 0x8d, 0x73, 66, 0x48, 0x8d, 0x7a, 8, 0x4c, 0x89, 0xf1, 0xf3, 0xa4]);
+    a.emit(&[0x48, 0x89, 0xd6, 0x4c, 0x89, 0xf1, 0xbf]);
+    a.emit_u32(NOS7_OS_WORLD_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a]);
+    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_NET_KERNEL_IO_VADDR as u32);
+    a.emit(&[0x48, 0xad, 0x89, 0xc2, 0x83, 0xea, 7]);
+    let jae_ns = a.emit_jcc_rel8_placeholder(0x73);
+    a.emit(&[0x31, 0xd2]);
+    a.patch_rel8_here(jae_ns)?;
+    let jmp_tx_rep1 = a.emit_jmp_rel32_placeholder();
+
+    // ---- SIGNED NOS-7 PATH (0x08 / 0x11 / 0x13) ----
+    a.patch_rel8_here(je_signed0)?;
+    a.patch_rel8_here(je_signed1)?;
+    a.patch_rel8_here(je_signed2)?;
+
+    // Require 56 + plen <= udp_len (24 B hdr + plen + 32 B MAC)
+    a.emit(&[0x49, 0x8d, 0x4e, 56, 0x4c, 0x39, 0xf9]); // rcx = r14 + 56; cmp rcx, r15
+    a.emit_jcc_rel32_to(0x87, recycle_pad)?; // ja recycle_pad
+
+    // Copy `56 + r14` bytes from rx_pkt + 42 -> NOS7_AUTH_PKT
+    a.emit(&[0x48, 0x8d, 0x73, 42, 0xbf]);
+    a.emit_u32(NOS7_AUTH_PKT_VADDR as u32);
+    a.emit(&[0xf3, 0xa4]);
+
+    // 1. Lean-proved `os_blake3_auth_exec(AUTH_CTX, AUTH_PKT, op=2 VERIFY_NMSH_CAP, arg=r14)`
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_AUTH_CTX_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_AUTH_PKT_VADDR as u32);
+    a.emit(&[0x6a, 2, 0x5a, 0x4c, 0x89, 0xf1]);
+    a.emit_call_abs_vaddr(NOS7_BLAKE3_AUTH_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jz_auth_ok = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.err_mac);
+    a.emit(&[0x48, 0x83, 0xf8, (-33i8) as u8]);
+    let je_rep_mac = a.emit_jcc_rel32_placeholder(0x84);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.err_replay);
+    a.emit(&[0x48, 0x83, 0xf8, (-34i8) as u8]);
+    let je_rep_rep = a.emit_jcc_rel32_placeholder(0x84);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.err_auth);
+    let jmp_rep_auth = a.emit_jmp_rel32_placeholder();
+
+    // 2. Lean-proved Noble Core `os_cap_policy_exec(POLICY_TABLE, POLICY_IO, op=2 EVAL_REQUEST, 0)`
+    a.patch_rel8_here(jz_auth_ok)?;
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_POLICY_IO_VADDR as u32);
+    a.emit(&[0x0f, 0xb7, 0x43, 52, 0x48, 0x89, 0x47, 8]); // io.scheme_id = u16 [rbx+42+10]
+    a.emit(&[0x0f, 0xb7, 0x43, 48, 0x48, 0x89, 0x47, 16]); // io.caps      = u16 [rbx+42+6]
+    a.emit(&[0x0f, 0xb7, 0x43, 50, 0x48, 0x89, 0x47, 24]); // io.hops      = u16 [rbx+42+8]
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_POLICY_TABLE_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_POLICY_IO_VADDR as u32);
+    a.emit(&[0x6a, 2, 0x5a, 0x31, 0xc9]); // op=2 EVAL_REQUEST
+    a.emit_call_abs_vaddr(NOS7_CAP_POLICY_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jz_pol_ok = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.err_rate);
+    a.emit(&[0x48, 0x83, 0xf8, (-36i8) as u8]);
+    let je_rep_rate = a.emit_jcc_rel32_placeholder(0x84);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.err_cap);
+    let jmp_rep_cap = a.emit_jmp_rel32_placeholder();
+
+    // 3. Verified & policy-approved dispatch: 0x11 AUTH_PING, 0x13 AUTH_KV_SET, 0x08 DEPLOY_CAPSULE
+    a.patch_rel8_here(jz_pol_ok)?;
+    a.emit(&[0x41, 0x80, 0xfd, 0x13]); // cmp r13b, 0x13 (AUTH_KV_SET)
+    a.emit_jcc_rel32_to(0x84, run_kv_kernel)?; // je run_kv_kernel
+    a.emit(&[0x41, 0x80, 0xfd, 0x11]); // cmp r13b, 0x11 (AUTH_PING)
+    let jne_deploy = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.auth_pong);
+    let jmp_rep_pong = a.emit_jmp_rel32_placeholder();
+
+    // ---- 0x08 DEPLOY_CAPSULE: True Code-Over-Wire Strict W^X Execution ----
+    a.patch_rel8_here(jne_deploy)?;
+    a.emit(&[0x41, 0x83, 0xfe, 65]); // plen >= 65
+    let jb_badcap0 = a.emit_jcc_rel8_placeholder(0x72);
+    // Copy capsule payload (r14 B) from rx_pkt + 66 -> NOS7_AUTH_PKT
+    a.emit(&[0x48, 0x8d, 0x73, 66, 0xbf]);
+    a.emit_u32(NOS7_AUTH_PKT_VADDR as u32);
+    a.emit(&[0x4c, 0x89, 0xf1, 0xf3, 0xa4]);
+    // Validate code_len = [AUTH_PKT + 48]: 1 <= code_len <= 960 and 64 + code_len <= r14
+    a.emit(&[0xb8]);
+    a.emit_u32((NOS7_AUTH_PKT_VADDR + 48) as u32);
+    a.emit(&[0x48, 0x8b, 0x08, 0x48, 0x85, 0xc9]); // rcx = code_len
+    let jz_badcap1 = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x48, 0x81, 0xf9]);
+    a.emit_u32(NOS7_BOOT_RX_HASH_LEN as u32);
+    let ja_badcap2 = a.emit_jcc_rel8_placeholder(0x77);
+    a.emit(&[0x48, 0x8d, 0x41, 64, 0x4c, 0x39, 0xf0]); // cmp rcx+64, r14
+    let ja_badcap3 = a.emit_jcc_rel8_placeholder(0x77);
+
+    // Call Lean-proved `os_blake3_auth_exec(AUTH_CTX, AUTH_PKT, op=3 HASH_AND_CHECK_CAPSULE, arg=code_len)`
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_AUTH_CTX_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_AUTH_PKT_VADDR as u32);
+    a.emit(&[0x6a, 3, 0x5a]); // op=3, rcx=code_len
+    a.emit_call_abs_vaddr(NOS7_BLAKE3_AUTH_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jz_cap_ok = a.emit_jcc_rel8_placeholder(0x74);
+
+    // Fail-closed capsule tamper rejection (-35) — staging page NEVER marked executable!
+    for p in [jb_badcap0, jz_badcap1, ja_badcap2, ja_badcap3] {
+        a.patch_rel8_here(p)?;
+    }
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.err_capsule);
+    let jmp_rep_tamper = a.emit_jcc_rel8_placeholder(0xeb);
+
+    // Capsule digest verified! Stage bytes into RW+NX page -> flip PT[62] strictly to R+X + invlpg -> call!
+    a.patch_rel8_here(jz_cap_ok)?;
+    // Ensure PT[62] is RW+NX before writing (`P=1, RW=1, NX=1`) + invlpg
+    a.emit(&[0xba]);
+    a.emit_u32((NOS7_PT_VADDR + (NOS7_CODE_STAGE_PAGE_IDX * 8) as u64) as u32);
+    a.emit(&[0x48, 0xb8]);
+    a.emit_u64(NOS7_CODE_STAGE_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_NX);
+    a.emit(&[0x48, 0x89, 0x02, 0xb8]);
+    a.emit_u32(NOS7_CODE_STAGE_VADDR as u32);
+    a.emit(&[0x0f, 0x01, 0x38]); // invlpg [rax]
+
+    // Trap-fill 128 B with 0xcc, then copy verified `code_len` bytes from AUTH_PKT + 64 -> CODE_STAGE
+    a.emit(&[0x48, 0x89, 0xc7, 0xb9]); // rdi = CODE_STAGE; ecx = 128
+    a.emit_u32(128);
+    a.emit(&[0xb0, 0xcc, 0xf3, 0xaa]); // rep stosb (0xcc)
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS7_AUTH_PKT_VADDR + 64) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_CODE_STAGE_VADDR as u32);
+    a.emit(&[0x8b, 0x4e, 0xf0, 0xf3, 0xa4]); // mov ecx, [rsi - 16] (AUTH_PKT + 48 = code_len); rep movsb
+
+    // Strict W^X Flip: PT[62] = CODE_STAGE | PTE_PRESENT (P=1, RW=0, NX=0 => R+X, NEVER W+X!) + mfence + invlpg
+    a.emit(&[0xba]);
+    a.emit_u32((NOS7_PT_VADDR + (NOS7_CODE_STAGE_PAGE_IDX * 8) as u64) as u32);
+    a.emit(&[0xb8]);
+    a.emit_u32((NOS7_CODE_STAGE_VADDR | PTE_PRESENT) as u32);
+    a.emit(&[0x48, 0x89, 0x02, 0x0f, 0xae, 0xf0, 0xb8]);
+    a.emit_u32(NOS7_CODE_STAGE_VADDR as u32);
+    a.emit(&[0x0f, 0x01, 0x38]); // invlpg [rax]
+
+    // Execute newly deployed machine code: `rax = NOS7_CODE_STAGE_VADDR([AUTH_PKT + 40])`
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS7_AUTH_PKT_VADDR + 40) as u32);
+    a.emit(&[0x48, 0x8b, 0x3f, 0xff, 0xd0]); // mov rdi, [rdi]; call rax
+    a.emit(&[0x49, 0x89, 0xc6]); // r14 = return value (e.g. 55)
+
+    // Format `"DEPLOY_EXEC_OK val=<r14>"` into NET_KERNEL_IO + 8
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS7_NET_KERNEL_IO_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.deploy_ok);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xf0]); // mov rax, r14
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS7_NET_KERNEL_IO_VADDR + 8) as u32);
+    a.emit(&[0x48, 0x89, 0xfa, 0x48, 0x29, 0xf2]); // rdx = rdi - rsi
+    let jmp_tx_rep2 = a.emit_jcc_rel8_placeholder(0xeb);
+
+    // Shared NUL-terminated string reply builder (`rsi = cstr_vaddr`)
+    for p in [je_rep_mac, je_rep_rep, jmp_rep_auth, je_rep_rate, jmp_rep_cap, jmp_rep_pong] {
+        a.patch_call_rel32_here(p)?;
+    }
+    a.patch_rel8_here(jmp_rep_tamper)?;
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS7_NET_KERNEL_IO_VADDR + 8) as u32);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS7_NET_KERNEL_IO_VADDR + 8) as u32);
+    a.emit(&[0x48, 0x89, 0xfa, 0x48, 0x29, 0xf2]); // rdx = rdi - rsi
+
+    // Transmit reply `(op | 0x80, rsi=buf, rdx=len)` back to rx_src_ip / rx_src_mac / rx_seq
+    a.patch_call_rel32_here(jmp_tx_rep0)?;
+    a.patch_call_rel32_here(jmp_tx_rep1)?;
+    a.patch_rel8_here(jmp_tx_rep2)?;
+    a.emit(&[0x44, 0x89, 0xe8, 0x0c, 0x80, 0x89, 0xc7, 0xb8]);
+    a.emit_u32(NOS7_NET_IO_VADDR as u32);
+    a.emit(&[0x48, 0x8b, 0x48, 8, 0x4c, 0x8d, 0x43, 6, 0x44, 0x8b, 0x4b, 54]);
+    a.emit_call_rel32_to(fn_net_tx_nmsh)?;
+    a.emit_jmp_rel32_to(recycle_pad)?;
+    Ok(fn_off)
+}
+
+/// Emit NOS-7 `net_rpc_and_format(rdi=op, rsi=pay, rdx=len, rcx=prefix_mesh_ok)` with full
+/// two-hex-digit opcode formatting (`MESH_NET_RX op=0xXX <reply>\nnoble> `).
+/// Pushes 3 regs (`rbx, r12, r13`) -> 16B aligned.
+fn emit_nos7_net_rpc_and_format(
+    a: &mut TrampolineAsm,
+    fn_net_tx_nmsh: usize,
+    fn_net_poll_rx: usize,
+    fn_append_cstr: usize,
+    fn_append_hex_byte: usize,
+    strs: &Nos7StrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]);
+    a.emit(&[0x89, 0xcb, 0x31, 0xc9, 0x88, 0x4d, ST_NET_REPLY_READY as u8, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9]);
+    a.emit_call_rel32_to(fn_net_tx_nmsh)?;
+
+    a.emit(&[0x41, 0xbc]);
+    a.emit_u32(20_000_000);
+    let wait_rep = a.pos();
+    a.emit_call_rel32_to(fn_net_poll_rx)?;
+    a.emit(&[0x80, 0x7d, ST_NET_REPLY_READY as u8, 0]);
+    let jnz_got = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0xf3, 0x90, 0x41, 0xff, 0xcc]);
+    a.emit_jcc_rel8_to(0x75, wait_rep)?;
+
+    a.patch_rel8_here(jnz_got)?;
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS7_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0x85, 0xdb]);
+    let jz_nopfx = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.mesh_ok_pfx);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.patch_rel8_here(jz_nopfx)?;
+
+    a.emit(&[0x80, 0x7d, ST_NET_REPLY_READY as u8, 0]);
+    let jnz_ok = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.mesh_err);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    let jmp_tail = a.emit_jcc_rel8_placeholder(0xeb);
+
+    a.patch_rel8_here(jnz_ok)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.mesh_rx_pfx);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x0f, 0xb6, 0x45, ST_NET_REPLY_OP as u8]);
+    a.emit_call_rel32_to(fn_append_hex_byte)?;
+    a.emit(&[0xb0, b' ', 0xaa]); // space
+    a.emit(&[0x8b, 0x4d, ST_NET_REPLY_LEN as u8, 0x48, 0x8d, 0xb5]);
+    a.emit_i32(ST_NET_REPLY_BUF_OFF);
+    a.emit(&[0xf3, 0xa4]);
+
+    a.patch_rel8_here(jmp_tail)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_IO_BUF_VADDR as u32);
+    a.emit(&[0x48, 0x8d, 0x46, 8, 0x48, 0x29, 0xc7, 0x48, 0x89, 0x3e]);
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Assemble the complete NOS-7 zero-C11, zero-Clang, zero-`ld.lld` pure-Rust x86-64 hardware
+/// bridge trampoline (`<= 3,840 B`, maintaining `> 94%` verified executable code over `62,988 B`).
+///
+/// Returns `(trampoline_bytes, idt_stubs_offset_in_rx)`.
+fn assemble_nos7_trampoline(strs: &Nos7StrAddrs) -> Result<(Vec<u8>, usize), CallError> {
+    let mut a = TrampolineAsm::with_capacity(3_600);
+
+    // 1. 32-bit Protected Mode PVH Entry (`_pvh_start` at 0x0020_0000)
+    a.emit(&[0xfa, 0xfc, 0x0f, 0x20, 0xe0, 0x83, 0xc8, 0x20, 0x0f, 0x22, 0xe0, 0xb8]);
+    a.emit_u32(NOS7_PML4_VADDR as u32);
+    a.emit(&[0x0f, 0x22, 0xd8, 0xb9]);
+    a.emit_u32(0xc000_0080);
+    a.emit(&[0x0f, 0x32, 0x0d]);
+    a.emit_u32(0x0000_0900);
+    a.emit(&[0x0f, 0x30, 0x0f, 0x20, 0xc0, 0x83, 0xe0, 0xfb, 0x0d]);
+    a.emit_u32(0x8001_0002);
+    a.emit(&[0x0f, 0x22, 0xc0, 0x0f, 0x01, 0x15]);
+    a.emit_u32(NOS7_GDTR_VADDR as u32);
+    let start64_vaddr = RX_LOAD_VADDR + (a.pos() as u64) + 7;
+    a.emit(&[0xea]);
+    a.emit_u32(start64_vaddr as u32);
+    a.emit_u16(0x0008);
+
+    // 2. 64-bit Long Mode Entry + IDT Load + BSS Zero (`0x0021_8000..0x0023_F000`) + COM1 Init
+    a.emit(&[0xbc]);
+    a.emit_u32(NOS7_STACK_TOP_VADDR as u32);
+    a.emit(&[0x6a, 0x10, 0x58, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0]);
+    a.emit(&[0xb8]);
+    a.emit_u32(NOS7_IDTR_VADDR as u32);
+    a.emit(&[0x0f, 0x01, 0x18, 0xbf]);
+    a.emit_u32(NOS7_OS_WORLD_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(((NOS7_STACK_GUARD_VADDR - NOS7_OS_WORLD_VADDR) / 8) as u32);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab, 0xbd]);
+    a.emit_u32(NOS7_ST_VADDR as u32);
+
+    a.emit(&[0x66, 0xba]);
+    a.emit_u16(0x03f9);
+    for (dl, val) in [(0xf9u8, 0x00u8), (0xfb, 0x03), (0xfa, 0xc7), (0xfc, 0x03)] {
+        a.emit(&[0xb2, dl, 0xb0, val, 0xee]);
+    }
+
+    let jmp_boot_main = a.emit_jmp_rel32_placeholder();
+
+    // 3. Hardware Bridge & NOS-7 Subroutines
+    let fn_com1_putc = emit_nos4_com1_putc(&mut a)?;
+    let fn_drain_tx = emit_nos4_drain_tx(&mut a, fn_com1_putc, &NOS7_HW_LAYOUT)?;
+    let fn_vring_kick = emit_nos4_vring_kick(&mut a)?;
+    let fn_poweroff = emit_nos4_poweroff(&mut a)?;
+    let idt_stubs_off = emit_nos4_idt_stubs(&mut a, fn_com1_putc, fn_poweroff)?;
+    let (fn_print_cstr, fn_append_cstr, fn_append_u64_dec, fn_append_hex_byte) =
+        emit_nos7_str_helpers(&mut a, fn_com1_putc)?;
+    let fn_map_mmio = emit_nos4_map_mmio_2m(&mut a, &NOS7_HW_LAYOUT)?;
+    let (fn_pci_read32, fn_pci_write32) = emit_nos4_pci_helpers(&mut a)?;
+    let fn_setup_q = emit_nos4_virtio_setup_queue(&mut a, fn_map_mmio)?;
+    let fn_virtio_init = emit_nos4_virtio_init_all(
+        &mut a,
+        fn_pci_read32,
+        fn_pci_write32,
+        fn_map_mmio,
+        fn_setup_q,
+        &NOS7_HW_LAYOUT,
+    )?;
+    let fn_blk_xfer_4k = emit_nos4_blk_xfer_4k(&mut a, fn_vring_kick, &NOS7_HW_LAYOUT)?;
+    let fn_boot_verify =
+        emit_nos7_boot_verify_and_policy_init(&mut a, fn_print_cstr, fn_poweroff, strs)?;
+    let fn_run_smp =
+        emit_nos7_run_smp_command(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
+    let fn_net_tx_nmsh = emit_nos7_net_tx_nmsh(&mut a, fn_vring_kick)?;
+    let fn_net_poll_rx = emit_nos7_net_poll_rx(
+        &mut a,
+        fn_vring_kick,
+        fn_net_tx_nmsh,
+        fn_append_cstr,
+        fn_append_u64_dec,
+        strs,
+    )?;
+    let fn_net_rpc = emit_nos7_net_rpc_and_format(
+        &mut a,
+        fn_net_tx_nmsh,
+        fn_net_poll_rx,
+        fn_append_cstr,
+        fn_append_hex_byte,
+        strs,
+    )?;
+
+    // 4. `_boot_main`: Boot RX Self-Hash (BEFORE VirtIO/Shell!) -> Policy Init -> VirtIO -> BOOT_INIT
+    a.patch_call_rel32_here(jmp_boot_main)?;
+    a.emit_call_rel32_to(fn_boot_verify)?;
+    a.emit_call_rel32_to(fn_virtio_init)?;
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_OS_WORLD_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_IO_BUF_VADDR as u32);
+    a.emit(&[0x31, 0xd2, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
+    a.emit(&[0x31, 0xff]);
+    a.emit_call_rel32_to(fn_blk_xfer_4k)?;
+    a.emit_call_rel32_to(fn_drain_tx)?;
+
+    // 5. Main Interactive Serial + VirtIO-Net Live Crypto/CoW/SMP Loop
+    let main_loop = a.pos();
+    a.emit(&[0x31, 0xdb]);
+
+    let rx_wait = a.pos();
+    a.emit_call_rel32_to(fn_net_poll_rx)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_IO_BUF_VADDR as u32);
+    a.emit(&[0x66, 0xba]);
+    a.emit_u16(0x03fd);
+    a.emit(&[0xec, 0xa8, 1]);
+    a.emit_jcc_rel8_to(0x74, rx_wait)?;
+    a.emit(&[0xb2, 0xf8, 0xec, 0x3c, 0x0d]);
+    a.emit_jcc_rel8_to(0x74, rx_wait)?;
+    a.emit(&[0x3c, 0x0a]);
+    let je_rx_done = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x80, 0xfb, 255]);
+    a.emit_jcc_rel8_to(0x73, rx_wait)?;
+    a.emit(&[0x88, 0x44, 0x1e, 8, 0xff, 0xc3]);
+    a.emit_jcc_rel8_to(0xeb, rx_wait)?;
+
+    a.patch_rel8_here(je_rx_done)?;
+    a.emit(&[0x48, 0x89, 0x1e]); // [IO_BUF] = rx_len
+
+    // Command 1: `smp` (exact 3 bytes "smp") -> run Lean-proved 4-core `os_smp_sched_exec`
+    a.emit(&[0x83, 0xfb, 3]);
+    let jne_smp0 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x66, 0x81, 0x7e, 8]);
+    a.emit_u16(0x6d73); // "sm"
+    let jne_smp1 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x80, 0x7e, 10, b'p']);
+    let jne_smp2 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit_call_rel32_to(fn_run_smp)?;
+    a.emit_call_rel32_to(fn_drain_tx)?;
+    a.emit_jmp_rel32_to(main_loop)?;
+
+    for p in [jne_smp0, jne_smp1, jne_smp2] {
+        a.patch_rel8_here(p)?;
+    }
+
+    // Command 2: Live VirtIO-net `mesh-tx ...` / `mesh ...` dispatcher
+    a.emit(&[0x48, 0x83, 0x7d, ST_NET_TX_NOTIFY as u8, 0]);
+    let jz_sh0 = a.emit_jcc_rel32_placeholder(0x84);
+    a.emit(&[0x83, 0xfb, 9]);
+    let jb_sh1 = a.emit_jcc_rel32_placeholder(0x82);
+    a.emit(&[0x81, 0x7e, 8]);
+    a.emit_u32(0x6873_656d); // "mesh"
+    let jne_sh2 = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0x80, 0x7e, 12, b'-']);
+    let jne_dash = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Check `mesh-tx auth-*` (`byte[16..21] == "auth-"`)
+    a.emit(&[0x81, 0x7e, 16]);
+    a.emit_u32(0x6874_7561); // "auth"
+    let jne_auth = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Common defaults for `mesh-tx auth-*`: auth_mode=1, cap_mask=0x03, scheme=1, op=0x11, len=0
+    a.emit(&[0xc7, 0x45, ST_TX_AUTH_MODE as u8, 1, 0x03, 1, 0]); // packed 3 bytes + 0
+    a.emit(&[0x6a, 0x11, 0x5f, 0x31, 0xd2, 0x31, 0xc9]); // op=0x11, len=0, prefix=0
+
+    // Dispatch on 1st char after `"auth-"` at `[rsi + 21]`: 'p','s','f','r','d','q'
+    a.emit(&[0x8a, 0x46, 21]);
+    a.emit(&[0x3c, b'p']); // auth-ping
+    let je_go_rpc0 = a.emit_jcc_rel32_placeholder(0x84);
+    a.emit(&[0x3c, b's']); // auth-set <k> <v> (`[rsi + 21]` is ALREADY `"set <k> <v>"`!)
+    let jne_aset = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x6a, 0x13, 0x5f, 0x48, 0x83, 0xc6, 21, 0x8d, 0x53, (-13i8) as u8]); // op=0x13, rsi+=21, edx=ebx-13
+    let jmp_go_rpc1 = a.emit_jmp_rel32_placeholder();
+
+    a.patch_rel8_here(jne_aset)?;
+    a.emit(&[0x3c, b'f']); // auth-forged: mode=2, seq_override = ST_NET_SEQ + 1 (keeps ST_NET_SEQ unchanged)
+    let jne_aforge = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0xc6, 0x45, ST_TX_AUTH_MODE as u8, 2]);
+    a.emit(&[0x8b, 0x45, ST_NET_SEQ as u8, 0xff, 0xc0, 0x89, 0x45, ST_TX_SEQ_OVERRIDE as u8]);
+    let jmp_go_rpc2 = a.emit_jmp_rel32_placeholder();
+
+    a.patch_rel8_here(jne_aforge)?;
+    a.emit(&[0x3c, b'r']); // auth-replay: seq_override = ST_NET_SEQ (replays last accepted seq!)
+    let jne_arep = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x8b, 0x45, ST_NET_SEQ as u8, 0x89, 0x45, ST_TX_SEQ_OVERRIDE as u8]);
+    let jmp_go_rpc3 = a.emit_jmp_rel32_placeholder();
+
+    a.patch_rel8_here(jne_arep)?;
+    a.emit(&[0x3c, b'd']); // auth-deny: cap_mask = 0x1F (exceeds Rule 0 ceiling 0x07 -> -30)
+    let jne_adeny = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0xc6, 0x45, ST_TX_CAP_MASK as u8, 0x1f]);
+    let jmp_go_rpc4 = a.emit_jmp_rel32_placeholder();
+
+    a.patch_rel8_here(jne_adeny)?;
+    a.emit(&[0x3c, b'q']); // auth-quota: scheme_id = 2 (Rule 1 quota=2 -> 3rd call -36)
+    let jne_aquota = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0xc6, 0x45, ST_TX_SCHEME_ID as u8, 2]);
+    let jmp_go_rpc5 = a.emit_jmp_rel32_placeholder();
+
+    // Check `mesh-tx deploy` / `mesh-tx deploy-tamper` (`[rsi + 16] == "depl"`)
+    a.patch_call_rel32_here(jne_auth)?;
+    a.emit(&[0x81, 0x7e, 16]);
+    a.emit_u32(0x6c70_6564); // "depl"
+    let jne_deploy_cmd = a.emit_jcc_rel32_placeholder(0x85);
+    // Copy 80 B capsule template from NOS7_CONFIG + 0x40 -> NOS7_TX_PAYLOAD_SCRATCH
+    // `"mesh-tx deploy"` has len 14; `"mesh-tx deploy-tamper"` has len 21 (>= 15).
+    a.emit(&[0x83, 0xfb, 15, 0x0f, 0x93, 0xc3]); // cmp ebx, 15; setae bl (immune to stale IO_BUF bytes!)
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS7_CONFIG_VADDR + NOS7_CFG_CAPSULE_OFF as u64) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_TX_PAYLOAD_SCRATCH_VADDR as u32);
+    a.emit(&[0x6a, 10, 0x59, 0xf3, 0x48, 0xa5]); // 10 qwords = 80 B
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_TX_PAYLOAD_SCRATCH_VADDR as u32);
+    a.emit(&[0x84, 0xdb]); // test bl, bl
+    let jz_notamper = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x80, 0x76, 64, 0x01]); // xor byte ptr [rsi + 64], 1 (1-bit tamper in capsule code!)
+    a.patch_rel8_here(jz_notamper)?;
+    a.emit(&[0xc7, 0x45, ST_TX_AUTH_MODE as u8, 1, 0x04, 8, 0]); // auth_mode=1, cap=0x04, scheme=8, seq_ovr_lo=0
+    a.emit(&[0x6a, 0x08, 0x5f, 0x6a, 80, 0x5a, 0x31, 0xc9]); // op=0x08, rsi=SCRATCH, rdx=80, rcx=0
+
+    // Shared RPC call + drain + loop
+    for p in [
+        je_go_rpc0,
+        jmp_go_rpc1,
+        jmp_go_rpc2,
+        jmp_go_rpc3,
+        jmp_go_rpc4,
+        jmp_go_rpc5,
+    ] {
+        a.patch_call_rel32_here(p)?;
+    }
+    a.emit_call_rel32_to(fn_net_rpc)?;
+    a.emit_call_rel32_to(fn_drain_tx)?;
+    a.emit_jmp_rel32_to(main_loop)?;
+
+    // Normal shell dispatch into Lean-proved `os_pure_kernel_step`
+    for p in [jz_sh0, jb_sh1, jne_sh2, jne_dash, jne_aquota, jne_deploy_cmd] {
+        a.patch_call_rel32_here(p)?;
+    }
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS7_IO_BUF_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS7_OS_WORLD_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a, 0x89, 0xd9]);
+    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
+    a.emit(&[0x93, 0xbe]); // xchg eax, ebx; mov esi, IO_BUF
+    a.emit_u32(NOS7_IO_BUF_VADDR as u32);
+
+    // Persist CAFS 4 KiB snapshot to VirtIO-blk on "WRITE_OK" ("WR") or "MKFS_OK" ("MK")
+    a.emit(&[0x66, 0x8b, 0x46, 8, 0x66, 0x3d]);
+    a.emit_u16(0x5257);
+    let je_fl = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x66, 0x3d]);
+    a.emit_u16(0x4b4d);
+    let jne_no_fl = a.emit_jcc_rel8_placeholder(0x75);
+    a.patch_rel8_here(je_fl)?;
+    a.emit(&[0x6a, 1, 0x5f]);
+    a.emit_call_rel32_to(fn_blk_xfer_4k)?;
+
+    a.patch_rel8_here(jne_no_fl)?;
+    a.emit_call_rel32_to(fn_drain_tx)?;
+    a.emit(&[0x85, 0xdb]);
+    a.emit_jcc_rel32_to(0x84, main_loop)?;
+    a.emit_jmp_rel32_to(fn_poweroff)?;
+
+    if a.code.len() > MAX_NOS7_TRAMPOLINE_BYTES || a.code.len() > PVH_NOTE_OFFSET_IN_RX {
+        return Err(CallError::new(
+            "E_PURE_OS_TRAMPOLINE_TOO_LARGE",
+            format!(
+                "NOS-7 trampoline size {} exceeds budget {}",
+                a.code.len(),
+                MAX_NOS7_TRAMPOLINE_BYTES
             ),
         ));
     }
@@ -2688,6 +4421,450 @@ pub fn audit_nos4_pvh_elf(
 }
 
 // ============================================================================
+// 4C. NOS-7 Static 4-Level W^X Page Tables + GDT + IDT + Config + PVH ELF64
+// ============================================================================
+
+fn populate_nos7_static_wx_page_tables_gdt_idt_cfg(
+    rw_segment: &mut [u8],
+    idt_stubs_off: usize,
+    cfg_page: &[u8; PAGE_SIZE],
+) {
+    debug_assert_eq!(rw_segment.len(), NOS7_RW_LOAD_FILESZ);
+
+    // Page 0 (0x0021_2000): PML4 -> PDPT at 0x0021_3000
+    write_u64_le(rw_segment, 0, NOS7_PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE);
+
+    // Page 1 (0x0021_3000): PDPT -> PD at 0x0021_4000
+    write_u64_le(
+        rw_segment,
+        PAGE_SIZE,
+        NOS7_PD_VADDR | PTE_PRESENT | PTE_WRITABLE,
+    );
+
+    // Page 2 (0x0021_4000): PD
+    write_u64_le(
+        rw_segment,
+        2 * PAGE_SIZE,
+        PTE_PRESENT | PTE_WRITABLE | PTE_PS_2M | PTE_NX,
+    );
+    write_u64_le(
+        rw_segment,
+        2 * PAGE_SIZE + 8,
+        NOS7_PT_VADDR | PTE_PRESENT | PTE_WRITABLE,
+    );
+
+    // Page 3 (0x0021_5000): 4 KiB PT for 0x0020_0000..0x0040_0000
+    let pt_off = 3 * PAGE_SIZE;
+    // Pages 0..18 (0x0020_0000..0x0021_2000): strict R+X (P=1, RW=0, NX=0)
+    for i in 0..NOS7_RX_LOAD_PAGES {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(rw_segment, pt_off + i * 8, paddr | PTE_PRESENT);
+    }
+    // Pages 18..63 (0x0021_2000..0x0023_F000): strict R+W+NX (includes CODE_STAGE at page 62!)
+    for i in NOS7_RX_LOAD_PAGES..NOS7_STACK_GUARD_PAGE_IDX {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(
+            rw_segment,
+            pt_off + i * 8,
+            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+    }
+    // Page 63 (0x0023_F000): UNMAPPED P=0 hardware stack guard page
+    write_u64_le(rw_segment, pt_off + NOS7_STACK_GUARD_PAGE_IDX * 8, 0);
+
+    // Pages 64..68 (0x0024_0000..0x0024_4000): 16 KiB Ring-0 stack, strict R+W+NX
+    for i in (NOS7_STACK_GUARD_PAGE_IDX + 1)..(NOS7_RX_LOAD_PAGES + NOS7_RW_LOAD_MEM_PAGES) {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(
+            rw_segment,
+            pt_off + i * 8,
+            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+    }
+
+    // Page 4 (0x0021_6000): 64-bit GDT + GDTR + IDTR + 32-entry 64-bit IDT
+    let gdt_off = 4 * PAGE_SIZE;
+    write_u64_le(rw_segment, gdt_off, 0x0000_0000_0000_0000);
+    write_u64_le(rw_segment, gdt_off + 8, 0x00af_9a00_0000_ffff);
+    write_u64_le(rw_segment, gdt_off + 16, 0x00cf_9200_0000_ffff);
+    write_u16_le(rw_segment, gdt_off + 24, 23);
+    write_u64_le(rw_segment, gdt_off + 26, NOS7_GDT_VADDR);
+    write_u16_le(
+        rw_segment,
+        gdt_off + 0x28,
+        (NOS4_IDT_VECTORS * 16 - 1) as u16,
+    );
+    write_u64_le(rw_segment, gdt_off + 0x2a, NOS7_IDT_VADDR);
+
+    for vec in 0..NOS4_IDT_VECTORS {
+        let handler_vaddr = RX_LOAD_VADDR + (idt_stubs_off + nos4_idt_stub_delta(vec)) as u64;
+        let off = gdt_off + 0x100 + vec * 16;
+        write_u16_le(rw_segment, off, (handler_vaddr & 0xffff) as u16);
+        write_u16_le(rw_segment, off + 2, 0x0008);
+        rw_segment[off + 4] = 0x00;
+        rw_segment[off + 5] = 0x8e;
+        write_u16_le(rw_segment, off + 6, ((handler_vaddr >> 16) & 0xffff) as u16);
+        write_u32_le(rw_segment, off + 8, (handler_vaddr >> 32) as u32);
+        write_u32_le(rw_segment, off + 12, 0);
+    }
+
+    // Page 5 (0x0021_7000): NOS-7 static config data page (RW+NX)
+    rw_segment[5 * PAGE_SIZE..6 * PAGE_SIZE].copy_from_slice(cfg_page);
+}
+
+struct Nos7ElfPayloads<'a> {
+    trampoline: &'a [u8],
+    verified_kernel: &'a [u8],
+    net_frame_kernel: &'a [u8],
+    blk_ring_kernel: &'a [u8],
+    blake3_auth_kernel: &'a [u8],
+    cap_policy_kernel: &'a [u8],
+    smp_sched_kernel: &'a [u8],
+    cfg_page: &'a [u8; PAGE_SIZE],
+    idt_stubs_off: usize,
+}
+
+fn emit_nos7_pvh_elf64(p: &Nos7ElfPayloads<'_>) -> Result<Vec<u8>, CallError> {
+    if p.trampoline.len() > MAX_NOS7_TRAMPOLINE_BYTES || p.trampoline.len() > PVH_NOTE_OFFSET_IN_RX {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            format!(
+                "NOS-7 trampoline size {} exceeds page-0 budget",
+                p.trampoline.len()
+            ),
+        ));
+    }
+    if KERNEL_TEXT_OFFSET_IN_RX + p.verified_kernel.len() > NOS4_NET_FRAME_OFFSET_IN_RX {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            "os_pure_kernel overflows into os_net_frame page",
+        ));
+    }
+    if p.net_frame_kernel.len() > PAGE_SIZE
+        || p.blk_ring_kernel.len() > PAGE_SIZE
+        || p.blake3_auth_kernel.len() > PAGE_SIZE
+        || p.cap_policy_kernel.len() > PAGE_SIZE
+        || p.smp_sched_kernel.len() > 2 * PAGE_SIZE
+    {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            "NOS-7 extra Lean-proved kernel exceeds page slot",
+        ));
+    }
+
+    let mut elf = vec![0u8; NOS7_ELF_TOTAL_BYTES];
+
+    // ELF64 Header (64 B)
+    elf[0..4].copy_from_slice(&ELF_MAGIC);
+    elf[4] = ELFCLASS64;
+    elf[5] = ELFDATA2LSB;
+    elf[6] = EV_CURRENT;
+    write_u16_le(&mut elf, 16, ET_EXEC);
+    write_u16_le(&mut elf, 18, EM_X86_64);
+    write_u32_le(&mut elf, 20, 1);
+    write_u64_le(&mut elf, 24, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, 32, 64);
+    write_u64_le(&mut elf, 40, 0);
+    write_u32_le(&mut elf, 48, 0);
+    write_u16_le(&mut elf, 52, 64);
+    write_u16_le(&mut elf, 54, 56);
+    write_u16_le(&mut elf, 56, 3);
+    write_u16_le(&mut elf, 58, 0);
+    write_u16_le(&mut elf, 60, 0);
+    write_u16_le(&mut elf, 62, 0);
+
+    // PHDR 0: PT_LOAD (PF_R | PF_X) — trampoline + PVH note + 62,988 B Lean-proved kernels (13 kernels!)
+    let ph0 = 64usize;
+    write_u32_le(&mut elf, ph0, PT_LOAD);
+    write_u32_le(&mut elf, ph0 + 4, PF_R | PF_X);
+    write_u64_le(&mut elf, ph0 + 8, RX_LOAD_FILE_OFFSET);
+    write_u64_le(&mut elf, ph0 + 16, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, ph0 + 24, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, ph0 + 32, NOS7_RX_LOAD_SIZE as u64);
+    write_u64_le(&mut elf, ph0 + 40, NOS7_RX_LOAD_SIZE as u64);
+    write_u64_le(&mut elf, ph0 + 48, PAGE_SIZE as u64);
+
+    // PHDR 1: PT_LOAD (PF_R | PF_W) — page tables + GDT/IDT + config + BSS + staging + guard + stack
+    let ph1 = ph0 + 56;
+    write_u32_le(&mut elf, ph1, PT_LOAD);
+    write_u32_le(&mut elf, ph1 + 4, PF_R | PF_W);
+    write_u64_le(&mut elf, ph1 + 8, NOS7_RW_LOAD_FILE_OFFSET);
+    write_u64_le(&mut elf, ph1 + 16, NOS7_RW_LOAD_VADDR);
+    write_u64_le(&mut elf, ph1 + 24, NOS7_RW_LOAD_VADDR);
+    write_u64_le(&mut elf, ph1 + 32, NOS7_RW_LOAD_FILESZ as u64);
+    write_u64_le(&mut elf, ph1 + 40, NOS7_RW_LOAD_MEMSZ as u64);
+    write_u64_le(&mut elf, ph1 + 48, PAGE_SIZE as u64);
+
+    // PHDR 2: PT_NOTE (PF_R) — XEN_ELFNOTE_PHYS32_ENTRY
+    let ph2 = ph1 + 56;
+    write_u32_le(&mut elf, ph2, PT_NOTE);
+    write_u32_le(&mut elf, ph2 + 4, PF_R);
+    write_u64_le(&mut elf, ph2 + 8, PVH_NOTE_FILE_OFFSET);
+    write_u64_le(&mut elf, ph2 + 16, PVH_NOTE_VADDR);
+    write_u64_le(&mut elf, ph2 + 24, PVH_NOTE_VADDR);
+    write_u64_le(&mut elf, ph2 + 32, PVH_NOTE_SIZE as u64);
+    write_u64_le(&mut elf, ph2 + 40, PVH_NOTE_SIZE as u64);
+    write_u64_le(&mut elf, ph2 + 48, 4);
+
+    // PT_LOAD[0] RX payload: int3 trap sled, then trampoline + PVH note + all 6 Lean-proved kernel slots
+    let rx_start = RX_LOAD_FILE_OFFSET as usize;
+    let rx_end = rx_start + NOS7_RX_LOAD_SIZE;
+    elf[rx_start..rx_end].fill(0xcc);
+    elf[rx_start..rx_start + p.trampoline.len()].copy_from_slice(p.trampoline);
+
+    let note_off = PVH_NOTE_FILE_OFFSET as usize;
+    write_u32_le(&mut elf, note_off, 4);
+    write_u32_le(&mut elf, note_off + 4, 4);
+    write_u32_le(&mut elf, note_off + 8, XEN_ELFNOTE_PHYS32_ENTRY);
+    elf[note_off + 12..note_off + 16].copy_from_slice(XEN_NOTE_OWNER);
+    write_u32_le(&mut elf, note_off + 16, RX_LOAD_VADDR as u32);
+
+    for (off_in_rx, bytes) in [
+        (KERNEL_TEXT_OFFSET_IN_RX, p.verified_kernel),
+        (NOS4_NET_FRAME_OFFSET_IN_RX, p.net_frame_kernel),
+        (NOS4_BLK_RING_OFFSET_IN_RX, p.blk_ring_kernel),
+        (NOS7_BLAKE3_AUTH_OFFSET_IN_RX, p.blake3_auth_kernel),
+        (NOS7_CAP_POLICY_OFFSET_IN_RX, p.cap_policy_kernel),
+        (NOS7_SMP_SCHED_CODE_OFFSET_IN_RX, p.smp_sched_kernel),
+    ] {
+        let dst = rx_start + off_in_rx;
+        elf[dst..dst + bytes.len()].copy_from_slice(bytes);
+    }
+
+    // PT_LOAD[1] RW payload: static W^X page tables + GDT + IDT + NOS-7 config page
+    let rw_start = NOS7_RW_LOAD_FILE_OFFSET as usize;
+    let rw_end = rw_start + NOS7_RW_LOAD_FILESZ;
+    populate_nos7_static_wx_page_tables_gdt_idt_cfg(
+        &mut elf[rw_start..rw_end],
+        p.idt_stubs_off,
+        p.cfg_page,
+    );
+
+    Ok(elf)
+}
+
+/// Fail-closed post-emission loader-view, W^X, 6-slot (13-kernel) BLAKE3, unseen-capsule-absent-from-RX,
+/// and 64-bit IDT self-audit for NOS-7.
+fn audit_nos7_pvh_elf(elf_bytes: &[u8], p: &Nos7ElfPayloads<'_>) -> Result<(), CallError> {
+    if elf_bytes.len() < 64
+        || elf_bytes[0..4] != ELF_MAGIC
+        || elf_bytes[4] != ELFCLASS64
+        || elf_bytes[5] != ELFDATA2LSB
+        || elf_bytes[6] != EV_CURRENT
+        || read_u16_le(elf_bytes, 16)? != ET_EXEC
+        || read_u16_le(elf_bytes, 18)? != EM_X86_64
+        || read_u64_le(elf_bytes, 24)? != RX_LOAD_VADDR
+    {
+        return Err(CallError::new(
+            "E_PURE_OS_ELF_AUDIT",
+            "invalid NOS-7 ELF64 header",
+        ));
+    }
+
+    let phoff = read_u64_le(elf_bytes, 32)? as usize;
+    let phentsize = read_u16_le(elf_bytes, 54)? as usize;
+    let phnum = read_u16_le(elf_bytes, 56)? as usize;
+    if phentsize != 56 || phnum != 3 {
+        return Err(CallError::new(
+            "E_PURE_OS_ELF_AUDIT",
+            "unexpected NOS-7 program header count",
+        ));
+    }
+
+    let mut rx_file_off: Option<usize> = None;
+    let mut rw_file_off: Option<usize> = None;
+    let mut pvh_entry32: Option<u32> = None;
+
+    for idx in 0..phnum {
+        let base = phoff + idx * phentsize;
+        let p_type = read_u32_le(elf_bytes, base)?;
+        let p_flags = read_u32_le(elf_bytes, base + 4)?;
+        let p_offset = read_u64_le(elf_bytes, base + 8)?;
+        let p_vaddr = read_u64_le(elf_bytes, base + 16)?;
+        let p_paddr = read_u64_le(elf_bytes, base + 24)?;
+        let p_filesz = read_u64_le(elf_bytes, base + 32)?;
+        let p_memsz = read_u64_le(elf_bytes, base + 40)?;
+        let file_end = (p_offset as usize)
+            .checked_add(p_filesz as usize)
+            .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "segment range overflow"))?;
+        if file_end > elf_bytes.len() {
+            return Err(CallError::new(
+                "E_PURE_OS_ELF_AUDIT",
+                "NOS-7 segment exceeds ELF bounds",
+            ));
+        }
+
+        match p_type {
+            PT_LOAD => {
+                if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                    return Err(CallError::new(
+                        "E_PURE_OS_WX_VIOLATION",
+                        format!("NOS-7 PT_LOAD[{idx}] violates W^X"),
+                    ));
+                }
+                if p_vaddr != p_paddr || p_memsz < p_filesz {
+                    return Err(CallError::new(
+                        "E_PURE_OS_ELF_AUDIT",
+                        format!("NOS-7 PT_LOAD[{idx}] failed identity/size check"),
+                    ));
+                }
+                if (p_flags & PF_X) != 0 && p_vaddr == RX_LOAD_VADDR {
+                    rx_file_off = Some(p_offset as usize);
+                } else if (p_flags & PF_W) != 0 && p_vaddr == NOS7_PML4_VADDR {
+                    rw_file_off = Some(p_offset as usize);
+                }
+            }
+            PT_NOTE => {
+                let note = &elf_bytes[p_offset as usize..file_end];
+                if note.len() >= 20
+                    && read_u32_le(note, 0)? == 4
+                    && read_u32_le(note, 4)? == 4
+                    && read_u32_le(note, 8)? == XEN_ELFNOTE_PHYS32_ENTRY
+                    && &note[12..16] == XEN_NOTE_OWNER
+                {
+                    pvh_entry32 = Some(read_u32_le(note, 16)?);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if pvh_entry32 != Some(RX_LOAD_VADDR as u32) {
+        return Err(CallError::new(
+            "E_PURE_OS_MISSING_PVH_NOTE",
+            "missing or invalid NOS-7 XEN_ELFNOTE_PHYS32_ENTRY",
+        ));
+    }
+
+    let rx_off = rx_file_off
+        .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "missing NOS-7 RX segment"))?;
+    let rw_off = rw_file_off
+        .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "missing NOS-7 RW segment"))?;
+
+    // Verify the unseen Code-Over-Wire kernel bytes are NOT present anywhere inside PT_LOAD[0]!
+    let rx_slice = &elf_bytes[rx_off..rx_off + NOS7_RX_LOAD_SIZE];
+    if rx_slice
+        .windows(9)
+        .any(|w| w == &NOS7_UNSEEN_CAPSULE_CODE[..9])
+    {
+        return Err(CallError::new(
+            "E_PURE_OS_CAPSULE_IN_RX",
+            "unseen Code-Over-Wire capsule bytes MUST NOT exist in PT_LOAD[0]",
+        ));
+    }
+
+    // Verify all 6 Lean-proved kernel slots (13 kernels total) & BLAKE3 digests inside PT_LOAD[0]
+    let checks: [(&str, usize, &[u8], &str); 6] = [
+        (
+            "os_pure_kernel",
+            KERNEL_TEXT_OFFSET_IN_RX,
+            p.verified_kernel,
+            EXPECTED_PURE_OS_RAW_LINKED_TEXT_BLAKE3,
+        ),
+        (
+            "os_net_frame",
+            NOS4_NET_FRAME_OFFSET_IN_RX,
+            p.net_frame_kernel,
+            EXPECTED_OS_NET_FRAME_RAW_TEXT_BLAKE3,
+        ),
+        (
+            "os_virtio_blk_ring",
+            NOS4_BLK_RING_OFFSET_IN_RX,
+            p.blk_ring_kernel,
+            EXPECTED_OS_VIRTIO_BLK_RING_RAW_TEXT_BLAKE3,
+        ),
+        (
+            "os_blake3_auth",
+            NOS7_BLAKE3_AUTH_OFFSET_IN_RX,
+            p.blake3_auth_kernel,
+            EXPECTED_OS_BLAKE3_AUTH_RAW_TEXT_BLAKE3,
+        ),
+        (
+            "os_cap_policy",
+            NOS7_CAP_POLICY_OFFSET_IN_RX,
+            p.cap_policy_kernel,
+            EXPECTED_OS_CAP_POLICY_RAW_TEXT_BLAKE3,
+        ),
+        (
+            "os_smp_sched",
+            NOS7_SMP_SCHED_CODE_OFFSET_IN_RX,
+            p.smp_sched_kernel,
+            EXPECTED_OS_SMP_SCHED_RAW_TEXT_BLAKE3,
+        ),
+    ];
+    for (name, off_in_rx, expected, expected_b3) in checks {
+        let start = rx_off + off_in_rx;
+        let payload = &elf_bytes[start..start + expected.len()];
+        if payload != expected || blake3::hash(payload).to_hex().as_str() != expected_b3 {
+            return Err(CallError::new(
+                "E_PURE_OS_PAYLOAD_MISMATCH",
+                format!("NOS-7 {name} payload or BLAKE3 mismatch in PT_LOAD[0]"),
+            ));
+        }
+    }
+
+    // Verify static 4 KiB W^X PTEs (including staging page 62 strictly RW+NX and guard page 63 P=0)
+    let pt_off = rw_off + 3 * PAGE_SIZE;
+    for i in 0..NOS7_RX_LOAD_PAGES {
+        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
+        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) != 0 || (pte & PTE_NX) != 0 {
+            return Err(CallError::new(
+                "E_PURE_OS_PAGETABLE_WX",
+                format!("NOS-7 RX page {i} PTE 0x{pte:016x} failed strict P=1,RW=0,NX=0"),
+            ));
+        }
+    }
+    for i in NOS7_RX_LOAD_PAGES..NOS7_STACK_GUARD_PAGE_IDX {
+        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
+        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) == 0 || (pte & PTE_NX) == 0 {
+            return Err(CallError::new(
+                "E_PURE_OS_PAGETABLE_WX",
+                format!("NOS-7 RW page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1"),
+            ));
+        }
+    }
+    let guard_pte = read_u64_le(elf_bytes, pt_off + NOS7_STACK_GUARD_PAGE_IDX * 8)?;
+    if (guard_pte & PTE_PRESENT) != 0 {
+        return Err(CallError::new(
+            "E_PURE_OS_GUARD_PAGE",
+            format!("NOS-7 stack guard page PTE 0x{guard_pte:016x} MUST be unmapped (P=0)"),
+        ));
+    }
+    for i in (NOS7_STACK_GUARD_PAGE_IDX + 1)..(NOS7_RX_LOAD_PAGES + NOS7_RW_LOAD_MEM_PAGES) {
+        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
+        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) == 0 || (pte & PTE_NX) == 0 {
+            return Err(CallError::new(
+                "E_PURE_OS_PAGETABLE_WX",
+                format!("NOS-7 stack page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1"),
+            ));
+        }
+    }
+
+    // Verify all 32 64-bit IDT gates point to exact exception stubs in Page 0
+    let idt_off = rw_off + 4 * PAGE_SIZE + 0x100;
+    for vec in 0..NOS4_IDT_VECTORS {
+        let gate = idt_off + vec * 16;
+        let lo = u64::from(read_u16_le(elf_bytes, gate)?);
+        let sel = read_u16_le(elf_bytes, gate + 2)?;
+        let attr = elf_bytes[gate + 5];
+        let mid = u64::from(read_u16_le(elf_bytes, gate + 6)?);
+        let hi = u64::from(read_u32_le(elf_bytes, gate + 8)?);
+        let target = lo | (mid << 16) | (hi << 32);
+        let expected_target = RX_LOAD_VADDR + (p.idt_stubs_off + nos4_idt_stub_delta(vec)) as u64;
+        if sel != 0x0008 || attr != 0x8e || target != expected_target {
+            return Err(CallError::new(
+                "E_PURE_OS_IDT_AUDIT",
+                format!(
+                    "NOS-7 IDT vector {vec} invalid (sel=0x{sel:x}, attr=0x{attr:x}, target=0x{target:x})"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
 // 5. Public Entrypoints
 // ============================================================================
 
@@ -2707,11 +4884,19 @@ pub fn build_pure_noble_os_image() -> Result<CompiledPureNobleOsImage, CallError
         verified_kernel_bytes,
         net_frame_kernel_bytes: None,
         blk_ring_kernel_bytes: None,
+        blake3_auth_kernel_bytes: None,
+        cap_policy_kernel_bytes: None,
+        smp_sched_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
         elf_blake3,
         virtio_blk_driver_enabled: false,
         virtio_net_mesh_enabled: false,
+        boot_rx_self_verify_enabled: false,
+        crypto_mesh_auth_enabled: false,
+        noble_core_policy_enabled: false,
+        code_over_wire_wx_enabled: false,
+        smp_sched_enabled: false,
         idt_vectors: 0,
         callees,
     })
@@ -2750,27 +4935,85 @@ pub fn build_pure_noble_os_virtio_image() -> Result<CompiledPureNobleOsImage, Ca
         verified_kernel_bytes,
         net_frame_kernel_bytes: Some(net_frame_bytes),
         blk_ring_kernel_bytes: Some(blk_ring_bytes),
+        blake3_auth_kernel_bytes: None,
+        cap_policy_kernel_bytes: None,
+        smp_sched_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
         elf_blake3,
         virtio_blk_driver_enabled: true,
         virtio_net_mesh_enabled: true,
+        boot_rx_self_verify_enabled: false,
+        crypto_mesh_auth_enabled: false,
+        noble_core_policy_enabled: false,
+        code_over_wire_wx_enabled: false,
+        smp_sched_enabled: false,
         idt_vectors: NOS4_IDT_VECTORS,
         callees,
     })
 }
 
-/// Build and write the standalone Pure Noble OS PVH ELF64 binary to disk (`enable_virtio = false`
-/// for NOS-3 8-kernel mode, `enable_virtio = true` for NOS-4 10-kernel VirtIO + IDT mode).
-pub fn run_build_pure_noble_os_with_virtio(
-    args: &BuildPureNobleOsArgs,
-    enable_virtio: bool,
-) -> Result<PureNobleOsBuildReceipt, CallError> {
-    let img = if enable_virtio {
-        build_pure_noble_os_virtio_image()?
-    } else {
-        build_pure_noble_os_image()?
+/// Compile all 13 verified Pure Noble OS kernels (`62,988 B` Lean-proved machine code, `> 94%`
+/// verified executable code) and assemble the NOS-7 zero-C11, zero-Clang, zero-`ld.lld` PVH ELF64
+/// image with Boot RX self-hash, authenticated UDP `4242` mesh (`os_blake3_auth_exec`), `Noble Core`
+/// firewall (`os_cap_policy_exec`), strict W^X Code-Over-Wire execution, and 4-core SMP scheduler
+/// (`os_smp_sched_exec`).
+pub fn build_pure_noble_os_nos7_image() -> Result<CompiledPureNobleOsImage, CallError> {
+    let (verified_kernel_bytes, raw_linked_text_blake3, linked_text_blake3, mut callees) =
+        compile_pure_os_kernel_bytes()?;
+    let (net_frame_bytes, net_summary, blk_ring_bytes, blk_summary) = compile_nos4_extra_kernels()?;
+    let nos7_extra = compile_nos7_extra_kernels()?;
+    callees.push(net_summary);
+    callees.push(blk_summary);
+    callees.push(nos7_extra.blake3_auth_summary);
+    callees.push(nos7_extra.cap_policy_summary);
+    callees.push(nos7_extra.smp_sched_summary);
+
+    let (cfg_page, strs) = build_nos7_config_page(&verified_kernel_bytes)?;
+    let (trampoline_bytes, idt_stubs_off) = assemble_nos7_trampoline(&strs)?;
+    let payloads = Nos7ElfPayloads {
+        trampoline: &trampoline_bytes,
+        verified_kernel: &verified_kernel_bytes,
+        net_frame_kernel: &net_frame_bytes,
+        blk_ring_kernel: &blk_ring_bytes,
+        blake3_auth_kernel: &nos7_extra.blake3_auth,
+        cap_policy_kernel: &nos7_extra.cap_policy,
+        smp_sched_kernel: &nos7_extra.smp_sched,
+        cfg_page: &cfg_page,
+        idt_stubs_off,
     };
+    let elf_bytes = emit_nos7_pvh_elf64(&payloads)?;
+    audit_nos7_pvh_elf(&elf_bytes, &payloads)?;
+    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
+
+    Ok(CompiledPureNobleOsImage {
+        elf_bytes,
+        trampoline_bytes,
+        verified_kernel_bytes,
+        net_frame_kernel_bytes: Some(net_frame_bytes),
+        blk_ring_kernel_bytes: Some(blk_ring_bytes),
+        blake3_auth_kernel_bytes: Some(nos7_extra.blake3_auth),
+        cap_policy_kernel_bytes: Some(nos7_extra.cap_policy),
+        smp_sched_kernel_bytes: Some(nos7_extra.smp_sched),
+        raw_linked_text_blake3,
+        linked_text_blake3,
+        elf_blake3,
+        virtio_blk_driver_enabled: true,
+        virtio_net_mesh_enabled: true,
+        boot_rx_self_verify_enabled: true,
+        crypto_mesh_auth_enabled: true,
+        noble_core_policy_enabled: true,
+        code_over_wire_wx_enabled: true,
+        smp_sched_enabled: true,
+        idt_vectors: NOS4_IDT_VECTORS,
+        callees,
+    })
+}
+
+fn write_image_and_receipt(
+    args: &BuildPureNobleOsArgs,
+    img: CompiledPureNobleOsImage,
+) -> Result<PureNobleOsBuildReceipt, CallError> {
     if let Some(parent) = args.output_path.parent() {
         if !parent.as_os_str().is_empty() && parent != Path::new(".") {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -2793,7 +5036,10 @@ pub fn run_build_pure_noble_os_with_virtio(
 
     let tramp_len = img.trampoline_bytes.len();
     let extra_len = img.net_frame_kernel_bytes.as_ref().map_or(0, Vec::len)
-        + img.blk_ring_kernel_bytes.as_ref().map_or(0, Vec::len);
+        + img.blk_ring_kernel_bytes.as_ref().map_or(0, Vec::len)
+        + img.blake3_auth_kernel_bytes.as_ref().map_or(0, Vec::len)
+        + img.cap_policy_kernel_bytes.as_ref().map_or(0, Vec::len)
+        + img.smp_sched_kernel_bytes.as_ref().map_or(0, Vec::len);
     let verified_total_len = img.verified_kernel_bytes.len() + extra_len;
     let total_code = (tramp_len + verified_total_len) as f64;
     let verified_code_pct = (((verified_total_len as f64) / total_code) * 100_000.0).round() / 1000.0;
@@ -2820,17 +5066,49 @@ pub fn run_build_pure_noble_os_with_virtio(
         stack_guard_unmapped: true,
         virtio_blk_driver_enabled: img.virtio_blk_driver_enabled,
         virtio_net_mesh_enabled: img.virtio_net_mesh_enabled,
+        boot_rx_self_verify_enabled: img.boot_rx_self_verify_enabled,
+        crypto_mesh_auth_enabled: img.crypto_mesh_auth_enabled,
+        noble_core_policy_enabled: img.noble_core_policy_enabled,
+        code_over_wire_wx_enabled: img.code_over_wire_wx_enabled,
+        smp_sched_enabled: img.smp_sched_enabled,
         idt_vectors: img.idt_vectors,
         callees: img.callees,
     })
 }
 
+/// Build and write the standalone Pure Noble OS PVH ELF64 binary to disk (`enable_virtio = false`
+/// for NOS-3 8-kernel mode, `enable_virtio = true` for NOS-4 10-kernel VirtIO + IDT mode).
+pub fn run_build_pure_noble_os_with_virtio(
+    args: &BuildPureNobleOsArgs,
+    enable_virtio: bool,
+) -> Result<PureNobleOsBuildReceipt, CallError> {
+    let img = if enable_virtio {
+        build_pure_noble_os_virtio_image()?
+    } else {
+        build_pure_noble_os_image()?
+    };
+    write_image_and_receipt(args, img)
+}
+
+/// Build and write the standalone NOS-7 13-kernel (`62,988 B`) Pure Noble OS PVH ELF64 binary to disk.
+pub fn run_build_pure_noble_os_nos7(
+    args: &BuildPureNobleOsArgs,
+) -> Result<PureNobleOsBuildReceipt, CallError> {
+    let img = build_pure_noble_os_nos7_image()?;
+    write_image_and_receipt(args, img)
+}
+
 /// Build and write the standalone Pure Noble OS PVH ELF64 binary to disk and return a structured receipt.
-/// Pass `--virtio` (or `--nos4`) on the CLI to emit the 10-kernel NOS-4 VirtIO-blk + VirtIO-net + IDT image;
-/// default stays 100% backwards-compatible with NOS-3 (`41,219 B`, 8 kernels, `< 512 B` trampoline).
+/// - `--nos7`: 13-kernel (`62,988 B`) NOS-7 Boot RX Self-Hash + Crypto Mesh Auth + Noble Core Firewall
+///   + Strict W^X Code-Over-Wire + 4-Core SMP PVH image.
+/// - `--virtio` / `--nos4`: 10-kernel (`48,444 B`) NOS-4 VirtIO-blk + VirtIO-net + IDT PVH image.
+/// - default: 8-kernel (`41,219 B`, `< 512 B` trampoline) NOS-3 PVH image (100% backwards-compatible).
 pub fn run_build_pure_noble_os(
     args: &BuildPureNobleOsArgs,
 ) -> Result<PureNobleOsBuildReceipt, CallError> {
+    if std::env::args().any(|a| a == "--nos7") {
+        return run_build_pure_noble_os_nos7(args);
+    }
     let enable_virtio = std::env::args().any(|a| a == "--virtio" || a == "--nos4");
     run_build_pure_noble_os_with_virtio(args, enable_virtio)
 }
@@ -2978,5 +5256,93 @@ mod tests {
         let err = audit_nos4_pvh_elf(&bad_idt, &img.verified_kernel_bytes, nf, br, idt_stubs_off)
             .expect_err("corrupted IDT gate must fail audit");
         assert_eq!(err.code, "E_PURE_OS_IDT_AUDIT");
+    }
+
+    #[test]
+    fn builds_and_audits_nos7_crypto_cow_smp_pure_noble_os_pvh_elf() {
+        let img =
+            build_pure_noble_os_nos7_image().expect("NOS-7 Pure Noble OS build must succeed");
+        let nf = img.net_frame_kernel_bytes.as_ref().expect("os_net_frame");
+        let br = img.blk_ring_kernel_bytes.as_ref().expect("os_virtio_blk_ring");
+        let auth = img.blake3_auth_kernel_bytes.as_ref().expect("os_blake3_auth");
+        let pol = img.cap_policy_kernel_bytes.as_ref().expect("os_cap_policy");
+        let smp = img.smp_sched_kernel_bytes.as_ref().expect("os_smp_sched");
+
+        let verified_total =
+            img.verified_kernel_bytes.len() + nf.len() + br.len() + auth.len() + pol.len() + smp.len();
+        assert_eq!(verified_total, EXPECTED_NOS7_VERIFIED_BYTES);
+        assert_eq!(verified_total, 62_988);
+        assert_eq!(img.callees.len() + 1, 13);
+        assert!(img.boot_rx_self_verify_enabled);
+        assert!(img.crypto_mesh_auth_enabled);
+        assert!(img.noble_core_policy_enabled);
+        assert!(img.code_over_wire_wx_enabled);
+        assert!(img.smp_sched_enabled);
+        assert!(
+            img.trampoline_bytes.len() <= MAX_NOS7_TRAMPOLINE_BYTES,
+            "NOS-7 trampoline {} B exceeds {} B budget",
+            img.trampoline_bytes.len(),
+            MAX_NOS7_TRAMPOLINE_BYTES
+        );
+        let verified_pct =
+            (verified_total as f64) / ((verified_total + img.trampoline_bytes.len()) as f64) * 100.0;
+        assert!(
+            verified_pct > 94.0,
+            "NOS-7 verified code ratio {verified_pct:.3}% must exceed 94%"
+        );
+
+        // Verify call sites to all 6 Lean-proved kernel entrypoints
+        assert!(count_call_targets(&img.trampoline_bytes, KERNEL_TEXT_VADDR) >= 3);
+        assert!(count_call_targets(&img.trampoline_bytes, NOS4_NET_FRAME_VADDR) >= 2);
+        assert!(count_call_targets(&img.trampoline_bytes, NOS4_BLK_RING_VADDR) >= 2);
+        assert!(count_call_targets(&img.trampoline_bytes, NOS7_BLAKE3_AUTH_VADDR) >= 4);
+        assert!(count_call_targets(&img.trampoline_bytes, NOS7_CAP_POLICY_VADDR) >= 2);
+        assert!(count_call_targets(&img.trampoline_bytes, NOS7_SMP_SCHED_CODE_VADDR) >= 3);
+
+        // Verify unseen capsule machine code is NOT anywhere in PT_LOAD[0]
+        let rx_off = RX_LOAD_FILE_OFFSET as usize;
+        let rx_slice = &img.elf_bytes[rx_off..rx_off + NOS7_RX_LOAD_SIZE];
+        assert!(
+            !rx_slice
+                .windows(9)
+                .any(|w| w == &NOS7_UNSEEN_CAPSULE_CODE[..9]),
+            "unseen Code-Over-Wire capsule bytes must not exist in PT_LOAD[0]"
+        );
+
+        // Verify Code-Over-Wire staging page (page 62) starts strictly RW+NX (never W+X!)
+        let pt_off = NOS7_RW_LOAD_FILE_OFFSET as usize + 3 * PAGE_SIZE;
+        let stage_pte = read_u64_le(&img.elf_bytes, pt_off + NOS7_CODE_STAGE_PAGE_IDX * 8)
+            .expect("read stage PTE");
+        assert_eq!(
+            stage_pte,
+            NOS7_CODE_STAGE_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_NX
+        );
+
+        // Negative controls: tampering any of the 3 new Lean-proved kernels fails audit
+        let (cfg_page, strs) =
+            build_nos7_config_page(&img.verified_kernel_bytes).expect("cfg page");
+        let (_, idt_stubs_off) = assemble_nos7_trampoline(&strs).expect("reassemble");
+        let payloads = Nos7ElfPayloads {
+            trampoline: &img.trampoline_bytes,
+            verified_kernel: &img.verified_kernel_bytes,
+            net_frame_kernel: nf,
+            blk_ring_kernel: br,
+            blake3_auth_kernel: auth,
+            cap_policy_kernel: pol,
+            smp_sched_kernel: smp,
+            cfg_page: &cfg_page,
+            idt_stubs_off,
+        };
+        for off in [
+            NOS7_BLAKE3_AUTH_OFFSET_IN_RX,
+            NOS7_CAP_POLICY_OFFSET_IN_RX,
+            NOS7_SMP_SCHED_CODE_OFFSET_IN_RX,
+        ] {
+            let mut tampered = img.elf_bytes.clone();
+            tampered[rx_off + off] ^= 0x01;
+            let err = audit_nos7_pvh_elf(&tampered, &payloads)
+                .expect_err("tampered NOS-7 kernel must fail audit");
+            assert_eq!(err.code, "E_PURE_OS_PAYLOAD_MISMATCH");
+        }
     }
 }
