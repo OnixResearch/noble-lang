@@ -1,0 +1,137 @@
+{
+  "schema": "noble-r5-real-wasi-net-apps-receipt/v1",
+  "status": "verified",
+  "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "total_elapsed_ms": 384.38,
+  "stage1_real_wasi_apps": {
+    "elapsed_ms": 228.75,
+    "bridge_kernel": {
+      "ssa_path": "kernels/os/os_wasi_cap_bridge.nssa",
+      "text_bytes": 4023,
+      "ssa_blake3": null
+    },
+    "mini_sql_app": {
+      "wasm_bytes": 5243,
+      "exit_code": 0,
+      "elapsed_ms": 2.8,
+      "result": {
+        "engine": "mini_sql_wasm32",
+        "where_region": "us-east",
+        "where_status": "paid",
+        "rows_scanned": 5,
+        "rows_matched": 3,
+        "sum_amount": 1000,
+        "max_amount": 400,
+        "ro_write_errno": 76,
+        "clock_ns": 1764960000000000000
+      },
+      "syscalls_allowed": 10,
+      "syscalls_denied": 1
+    },
+    "json_digest_app": {
+      "wasm_bytes": 6615,
+      "exit_code": 0,
+      "elapsed_ms": 0.947,
+      "result": {
+        "tool": "json_digest_wasm32",
+        "total_records": 4,
+        "filtered_records": 2,
+        "score_sum": 183,
+        "env_count": 2,
+        "nonce_hex": "60566e8dd60c4629",
+        "fnv1a_64": "91b87332b3e80bda",
+        "arx_digest_128": "3bdb1a4cd3077bb8da816b1a28e67d3e",
+        "projection": [
+          {
+            "user": "alice",
+            "score": 95
+          },
+          {
+            "user": "carol",
+            "score": 88
+          }
+        ]
+      },
+      "output_fd5_matched_stdout": true,
+      "syscalls_allowed": 12,
+      "syscalls_denied": 0
+    },
+    "adversarial_exploit_app": {
+      "wasm_bytes": 3773,
+      "exit_code": 0,
+      "elapsed_ms": 0.317,
+      "blocked_errnos": {
+        "traversal": 2,
+        "symlink_escape": 2,
+        "ro_open": 76,
+        "ro_write": 76,
+        "exhaust_10mb": 28,
+        "quota_bomb": 2
+      },
+      "traversal_blocked": 2,
+      "syscalls_denied": 6,
+      "post_exit_fail_closed_errno": 2
+    },
+    "wasi_preview2_adapter": {
+      "opened_fd": 4,
+      "read_text": "ok=1\n",
+      "traversal_errno": 2,
+      "write_bytes": 13,
+      "wall_clock_sec": 1764960000,
+      "header": {
+        "exited": 0,
+        "exit_code": 0,
+        "byte_quota": 1024,
+        "bytes_used": 85,
+        "syscalls_allowed": 7,
+        "syscalls_denied": 1,
+        "traversal_blocked": 1
+      }
+    }
+  },
+  "stage2_live_net_microvm": {
+    "elapsed_ms": 151.38,
+    "microvm": {
+      "vmm": "cloud-hypervisor-54.0",
+      "mode": "nos3",
+      "c_lines": 0,
+      "clang_invocations": 0,
+      "build_ms": 8.82,
+      "boot_ms": 4.419,
+      "shutdown_ms": 28.866,
+      "shutdown_exit_code": 0
+    },
+    "native_kernels": {
+      "os_http1_router_bytes": 4081,
+      "os_quic_tls13_bytes": 3593,
+      "os_aead_chacha_bytes": 4027
+    },
+    "http1_gateway": {
+      "health_status": 200,
+      "post_kv_status": 200,
+      "get_kv_status": 200,
+      "get_kv_matched": true,
+      "post_wasi_run_status": 200,
+      "post_wasi_sql_sum": 1000,
+      "smuggling_rejected_status": 400,
+      "oversized_rejected_status": 413,
+      "benchmark_samples": 15,
+      "latency_p50_ms": 0.711,
+      "latency_p95_ms": 1.282
+    },
+    "quic_aead_udp_gateway": {
+      "set_kv_ok": true,
+      "get_kv_ok": true,
+      "key_phase_rotated_to": 1,
+      "replay_blocked_rc": -34,
+      "tamper_auth_failed_rc": -38,
+      "benchmark_samples": 15,
+      "latency_p50_ms": 0.527,
+      "latency_p95_ms": 1.264
+    }
+  },
+  "hygiene": {
+    "leaked_proofs_oleans": 0,
+    "host_local_paths_in_receipt": 0
+  }
+}
