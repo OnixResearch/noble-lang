@@ -28,6 +28,7 @@ pub mod lower_rwkv7_scaled;
 pub mod lower_wkv7_scan;
 pub mod lsp_server;
 pub mod nssa_call_emit;
+pub mod propagate_hash;
 pub mod rwkv7_constrained_decode;
 pub mod rwkv7_tensor_superopt;
 pub mod store_world_emit;

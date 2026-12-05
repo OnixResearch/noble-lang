@@ -562,6 +562,16 @@ fn main() {
         println!("noble-lower 0.1.0");
         return;
     }
+    if args.get(1).map(String::as_str) == Some("propagate-hash") {
+        noble_lower::propagate_hash::run_propagate_hash_cli(&args[2..]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("refinement-store")
+        && args.get(2).map(String::as_str) == Some("propagate-hash")
+    {
+        noble_lower::propagate_hash::run_propagate_hash_cli(&args[3..]);
+        return;
+    }
     if try_dispatch_pcc_cli(&args) {
         return;
     }

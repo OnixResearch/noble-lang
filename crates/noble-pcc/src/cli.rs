@@ -27,10 +27,9 @@ use crate::pcc_report::{
     CoverageReportArgs, StoreWorldCoveragePolicy,
 };
 use crate::refinement_store::{
-    parse_u64_dec_or_hex, resolve_and_check_call, run_propagate_hash,
-    run_register_refinement_with_options, run_resolve_pinned, ProofScope, PropagateHashArgs,
-    RegisterRefinementArgs, RegisterRefinementOptions, ResolveAndCheckCallArgs, ResolvePinnedArgs,
-    TargetCpuCapabilities, DEFAULT_TARGET_CPU,
+    parse_u64_dec_or_hex, resolve_and_check_call, run_register_refinement_with_options,
+    run_resolve_pinned, ProofScope, RegisterRefinementArgs, RegisterRefinementOptions,
+    ResolveAndCheckCallArgs, ResolvePinnedArgs, TargetCpuCapabilities, DEFAULT_TARGET_CPU,
 };
 use crate::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 
@@ -822,80 +821,31 @@ pub fn parse_verify_mem_pcc_args(rest: &[String]) -> Result<VerifyMemPccArgs, Pc
     })
 }
 
-/// Strictly parse `propagate-hash` CLI arguments (`R47-P2-3`):
-/// - Requires singleton `--ns`, `--from`, `--to`, `--dir` via `cli_arg_val_checked`.
-/// - Accepts optional `--apply` OR `--dry-run` (defaulting to dry-run when omitted), rejecting
-///   contradictory `--apply --dry-run`, duplicate boolean flags, or unknown/unexpected arguments
-///   fail-closed with `E_USAGE`.
-pub fn parse_propagate_hash_args(rest: &[String]) -> Result<PropagateHashArgs, PccElfError> {
-    let mut has_apply = false;
-    let mut has_dry_run = false;
-    let mut i = 0usize;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--ns" | "--from" | "--to" | "--dir" => {
-                // Value & singleton validation is enforced below via `cli_arg_val_checked`.
-                i += 2;
-            }
-            "--apply" => {
-                if has_apply {
-                    return Err(PccElfError::new("E_USAGE", "duplicate flag --apply"));
-                }
-                has_apply = true;
-                i += 1;
-            }
-            "--dry-run" => {
-                if has_dry_run {
-                    return Err(PccElfError::new("E_USAGE", "duplicate flag --dry-run"));
-                }
-                has_dry_run = true;
-                i += 1;
-            }
-            other => {
-                return Err(PccElfError::new(
-                    "E_USAGE",
-                    format!("unknown or unexpected argument `{other}` for propagate-hash"),
-                ));
-            }
-        }
-    }
-    if has_apply && has_dry_run {
-        return Err(PccElfError::new(
-            "E_USAGE",
-            "propagate-hash cannot combine --apply and --dry-run",
-        ));
-    }
-    let parse_req = |flag: &str, msg: &str| -> Result<String, PccElfError> {
-        cli_arg_val_checked(rest, flag)?
-            .ok_or_else(|| PccElfError::new("E_USAGE", msg))
-    };
-    let ns_path = PathBuf::from(parse_req("--ns", "propagate-hash requires --ns <NS.json>")?);
-    let from_hash = parse_req("--from", "propagate-hash requires --from <H_OLD>")?;
-    let to_hash = parse_req("--to", "propagate-hash requires --to <H_NEW>")?;
-    let dir_path = PathBuf::from(parse_req("--dir", "propagate-hash requires --dir <DIR>")?);
-    Ok(PropagateHashArgs {
-        ns_path,
-        from_hash,
-        to_hash,
-        dir_path,
-        apply: has_apply,
-    })
-}
-
 pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
     let sub = match args.get(1).map(String::as_str) {
         Some(s) => s,
         None => return false,
     };
 
-    // Support `noble-pcc refinement-store <register|resolve-pinned|resolve-and-check-call|propagate-hash> ...`
+    // Support `noble-pcc refinement-store <register|resolve-pinned|resolve-and-check-call> ...`
     if sub == "refinement-store" {
         let action = args.get(2).map(String::as_str).unwrap_or("");
         let mapped = match action {
             "register" | "register-refinement" => "register-refinement",
             "resolve-pinned" => "resolve-pinned",
             "resolve-and-check-call" => "resolve-and-check-call",
-            "propagate-hash" => "propagate-hash",
+            "propagate-hash" => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "verified": false,
+                        "code": "E_USAGE",
+                        "error": "workspace-mutating `propagate-hash` is not part of trusted `noble-pcc` (read-only verification TCB); invoke untrusted `noble-lower propagate-hash` instead",
+                    })
+                );
+                std::process::exit(2);
+            }
             other => {
                 println!(
                     "{}",
@@ -903,7 +853,7 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                         "status": "error",
                         "verified": false,
                         "code": "E_USAGE",
-                        "error": format!("refinement-store requires subcommand <register|resolve-pinned|resolve-and-check-call|propagate-hash>, got `{other}`"),
+                        "error": format!("refinement-store requires subcommand <register|resolve-pinned|resolve-and-check-call>, got `{other}`"),
                     })
                 );
                 std::process::exit(2);
@@ -1024,27 +974,16 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             true
         }
         "propagate-hash" => {
-            let pargs = match parse_propagate_hash_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            match run_propagate_hash(&pargs) {
-                Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
-            }
-            true
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "verified": false,
+                    "code": "E_USAGE",
+                    "error": "workspace-mutating `propagate-hash` is not part of trusted `noble-pcc` (read-only verification TCB); invoke untrusted `noble-lower propagate-hash` instead",
+                })
+            );
+            std::process::exit(2);
         }
         "prove-elf-btv" => {
             let elf_path = match cli_arg_val(rest, "--elf") {
@@ -2611,56 +2550,5 @@ mod tests {
             .expect("valid verify-mem-pcc numeric flags must parse");
         assert_eq!(parsed_verify.max_unroll, Some(8));
         assert_eq!(parsed_verify.fuel, Some(5000));
-    }
-
-    #[test]
-    fn r48_p2_3_cli_propagate_hash_rejects_apply_with_dry_run() {
-        let h_old = "11".repeat(32);
-        let h_new = "22".repeat(32);
-        let base = [
-            "--ns",
-            "/tmp/noble-ns.json",
-            "--from",
-            h_old.as_str(),
-            "--to",
-            h_new.as_str(),
-            "--dir",
-            "/tmp/src",
-        ];
-
-        // 1. Default (neither flag), explicit `--dry-run`, and explicit `--apply` all parse cleanly.
-        let p_default = parse_propagate_hash_args(&to_args(&base)).expect("default dry-run parses");
-        assert!(!p_default.apply);
-
-        let mut with_dry = base.to_vec();
-        with_dry.push("--dry-run");
-        let p_dry = parse_propagate_hash_args(&to_args(&with_dry)).expect("--dry-run parses");
-        assert!(!p_dry.apply);
-
-        let mut with_apply = base.to_vec();
-        with_apply.push("--apply");
-        let p_apply = parse_propagate_hash_args(&to_args(&with_apply)).expect("--apply parses");
-        assert!(p_apply.apply);
-
-        // 2. Contradictory `--apply --dry-run` (in either order), duplicate boolean flags, and
-        //    unknown flags MUST fail closed with `E_USAGE`!
-        for bad_extra in [
-            vec!["--apply", "--dry-run"],
-            vec!["--dry-run", "--apply"],
-            vec!["--apply", "--apply"],
-            vec!["--dry-run", "--dry-run"],
-            vec!["--unknown-flag"],
-            vec!["stray-positional"],
-        ] {
-            let mut full = base.to_vec();
-            full.extend_from_slice(&bad_extra);
-            let err = parse_propagate_hash_args(&to_args(&full))
-                .expect_err("contradictory/duplicate/unknown propagate-hash flags MUST fail closed");
-            assert_eq!(
-                err.code, "E_USAGE",
-                "expected E_USAGE for extra args {bad_extra:?}, got {:?}",
-                err
-            );
-        }
     }
 }
