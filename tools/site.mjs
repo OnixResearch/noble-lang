@@ -33,6 +33,7 @@ export const STUDIO_STATIC_FILES = [
   'join/index.html',
   'join/tab-mesh.mjs',
   'join/qr.mjs',
+  'join/mandelbrot.nssa',
   'protocols/resp.mjs',
   'noble-http.wasm',
   'noble-resp.wasm',

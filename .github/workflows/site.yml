@@ -54,3 +54,13 @@ jobs:
           wranglerVersion: 4.72.0
           packageManager: npm
           command: pages deploy site-dist --project-name=noble-lang --branch=main --commit-hash=${{ github.sha }}
+      - name: Deploy Cloudflare Durable Object WebSocket room relay
+        if: env.PUBLISH_CONFIGURED == 'true'
+        continue-on-error: true
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: 4.72.0
+          packageManager: npm
+          command: deploy --config tools/noble-mesh-relay/wrangler.toml

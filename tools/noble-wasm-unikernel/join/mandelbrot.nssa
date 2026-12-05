@@ -1,0 +1,136 @@
+// Pure Noble SSA Fixed-Point Q16.16 Mandelbrot Tile Renderer
+// Compiles directly to WebAssembly 1.0 (wasm32) via nssa-to-wasm.mjs.
+// Zero JS fractal math, zero C, zero Clang/LLVM.
+//
+// %params (i64 slots):
+//   [0] x0_q16         (signed Q16.16 left edge of tile)
+//   [1] y0_q16         (signed Q16.16 top edge of tile)
+//   [2] dx_q16         (Q16.16 step per pixel X)
+//   [3] dy_q16         (Q16.16 step per pixel Y)
+//   [4] tile_w         (pixels, e.g. 64)
+//   [5] tile_h         (pixels, e.g. 64)
+//   [6] max_iter       (iteration cap, e.g. 80)
+//   [7] node_color_id  (0..3)
+//   [8] scratch zr
+//   [9] scratch zi
+//   [10] scratch total_iters
+//
+// %out_rgba (buf.u8): tile_w * tile_h * 4 bytes (RGBA)
+
+fn mandelbrot_tile(buf %params, buf.u8 %out_rgba) -> i64 {
+  %x0 = buf.load %params, 0
+  %y0 = buf.load %params, 1
+  %dx = buf.load %params, 2
+  %dy = buf.load %params, 3
+  %tile_w = buf.load %params, 4
+  %tile_h = buf.load %params, 5
+  %max_iter = buf.load %params, 6
+  buf.store %params, 10, 0
+
+  for %py = 0..%tile_h {
+    %dy_py = i64.mul %py, %dy
+    %cy = i64.add %y0, %dy_py
+    %row_px = i64.mul %py, %tile_w
+
+    for %px = 0..%tile_w {
+      %dx_px = i64.mul %px, %dx
+      %cx = i64.add %x0, %dx_px
+
+      buf.store %params, 8, 0
+      buf.store %params, 9, 0
+
+      %esc = iterate %max_iter (%it, %done = 0) {
+        %is_active = i64.eq %done, 0
+        %next_done = if %is_active {
+          %zr = buf.load %params, 8
+          %zi = buf.load %params, 9
+
+          %zr2_raw = i64.mul %zr, %zr
+          %zr2 = i64.shr_s %zr2_raw, 16
+          %zi2_raw = i64.mul %zi, %zi
+          %zi2 = i64.shr_s %zi2_raw, 16
+          %mag2 = i64.add %zr2, %zi2
+          %escaped = i64.gt %mag2, 262144
+
+          %res = if %escaped {
+            %it1 = i64.add %it, 1
+            yield %it1
+          } else {
+            %zri_raw = i64.mul %zr, %zi
+            %zri = i64.shr_s %zri_raw, 15
+            %nzi = i64.add %zri, %cy
+            %diff = i64.sub %zr2, %zi2
+            %nzr = i64.add %diff, %cx
+            buf.store %params, 8, %nzr
+            buf.store %params, 9, %nzi
+            yield 0
+          }
+          yield %res
+        } else {
+          yield %done
+        }
+        yield %next_done
+      }
+
+      %prev_tot = buf.load %params, 10
+      %add_it = if %esc { yield %esc } else { yield %max_iter }
+      %new_tot = i64.add %prev_tot, %add_it
+      buf.store %params, 10, %new_tot
+
+      %pix_idx = i64.add %row_px, %px
+      %off0 = i64.shl %pix_idx, 2
+      %off1 = i64.add %off0, 1
+      %off2 = i64.add %off0, 2
+      %off3 = i64.add %off0, 3
+
+      %in_set = i64.eq %esc, 0
+      if %in_set {
+        buf.store.u8 %out_rgba, %off0, 11
+        buf.store.u8 %out_rgba, %off1, 15
+        buf.store.u8 %out_rgba, %off2, 26
+        buf.store.u8 %out_rgba, %off3, 255
+      } else {
+        // Smooth triangle-wave cobalt/cyan/gold palette
+        %t0 = i64.mul %esc, 13
+        %t_r = i64.and %t0, 511
+        %r_hi = i64.gt %t_r, 255
+        %r_tri = if %r_hi {
+          %r_inv = i64.sub 511, %t_r
+          yield %r_inv
+        } else {
+          yield %t_r
+        }
+
+        %t1_a = i64.mul %esc, 9
+        %t1 = i64.add %t1_a, 80
+        %t_g = i64.and %t1, 511
+        %g_hi = i64.gt %t_g, 255
+        %g_tri = if %g_hi {
+          %g_inv = i64.sub 511, %t_g
+          yield %g_inv
+        } else {
+          yield %t_g
+        }
+
+        %t2_a = i64.mul %esc, 7
+        %t2 = i64.add %t2_a, 180
+        %t_b = i64.and %t2, 511
+        %b_hi = i64.gt %t_b, 255
+        %b_tri = if %b_hi {
+          %b_inv = i64.sub 511, %t_b
+          yield %b_inv
+        } else {
+          yield %t_b
+        }
+
+        buf.store.u8 %out_rgba, %off0, %r_tri
+        buf.store.u8 %out_rgba, %off1, %g_tri
+        buf.store.u8 %out_rgba, %off2, %b_tri
+        buf.store.u8 %out_rgba, %off3, 255
+      }
+    }
+  }
+
+  %final_tot = buf.load %params, 10
+  ret %final_tot
+}

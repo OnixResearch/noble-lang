@@ -130,6 +130,7 @@ describe('noble-lang.org WASM Studio static site build', () => {
         '/demos/game/index.html',
         '/join/index.html',
         '/join/tab-mesh.mjs',
+        '/join/mandelbrot.nssa',
         '/os_cont_suspend.nssa',
         '/store/index.json',
       ]) {

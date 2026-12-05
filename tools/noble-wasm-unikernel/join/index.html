@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NOBLE Live RWKV AI Chaos Failover &amp; QR Beam</title>
+  <title>NOBLE Multi-Device WASM Compute Cluster</title>
   <style>
     :root {
       --bg: #fafaf8;
@@ -19,10 +19,11 @@
       --emerald-tint: #ecfdf5;
       --amber: #b45309;
       --amber-tint: #fffbeb;
+      --violet: #6d28d9;
+      --violet-tint: #f5f3ff;
       --err: #b91c1c;
-      --err-dark: #991b1b;
       --err-tint: #fef2f2;
-      --err-rule: #e6a6a6;
+      --err-rule: #fecaca;
       --ok: #14532d;
       --ok-tint: #f0fdf4;
       --ok-rule: #bbf7d0;
@@ -44,7 +45,7 @@
       -webkit-font-smoothing: antialiased;
     }
 
-    button, input { font: inherit; color: inherit; }
+    button, input, textarea { font: inherit; color: inherit; }
 
     /* ================= UNIFIED 60PX TOP BAR ================= */
     .topbar {
@@ -68,7 +69,6 @@
       color: var(--ink);
       text-decoration: none;
       white-space: nowrap;
-      transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1);
     }
 
     .brand-wordmark:hover { color: var(--cobalt); }
@@ -89,7 +89,6 @@
       text-decoration: none;
       border-bottom: 2px solid transparent;
       white-space: nowrap;
-      transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
     }
 
     .nav-link:hover { color: var(--ink); }
@@ -101,271 +100,216 @@
 
     /* ================= LAYOUT ================= */
     .wrap {
-      max-width: 1080px;
+      max-width: 1120px;
       margin: 0 auto;
-      padding: 32px 28px 72px;
+      padding: 28px 24px 64px;
     }
 
     .hero {
-      text-align: center;
-      max-width: 800px;
-      margin: 0 auto 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
     }
 
     .hero h1 {
-      font-size: clamp(2rem, 4.2vw, 3.05rem);
+      font-size: clamp(1.75rem, 3.4vw, 2.5rem);
       font-weight: 800;
-      line-height: 1.06;
-      letter-spacing: -0.035em;
+      line-height: 1.08;
+      letter-spacing: -0.03em;
       color: var(--ink);
-      margin-bottom: 12px;
     }
 
     .hero p {
-      font-size: var(--text-body);
+      margin-top: 6px;
       color: var(--muted);
-      max-width: 68ch;
-      margin: 0 auto;
+      font-size: 0.95rem;
+      max-width: 660px;
     }
 
-    .beam-banner {
-      display: none;
-      margin: 0 auto 20px;
-      padding: 12px 16px;
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .status-pill.live {
       background: var(--ok-tint);
-      border: 1px solid var(--ok-rule);
+      border-color: var(--ok-rule);
       color: var(--ok);
-      font-size: var(--text-sm);
-      font-weight: 600;
-      text-align: center;
     }
 
-    .beam-banner.is-visible { display: block; }
-
-    /* ================= LIVE TOKEN STREAM CENTERPIECE ================= */
-    .stream-stage {
-      background: var(--surface);
-      border: 1px solid var(--rule);
-      padding: 20px 22px;
-      margin-bottom: 20px;
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--amber);
     }
 
-    .prompt-tabs {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding-bottom: 14px;
-      margin-bottom: 16px;
-      border-bottom: 1px solid var(--rule);
+    .status-pill.live .status-dot {
+      background: var(--emerald);
     }
 
-    .prompt-tab-list {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
-
-    .prompt-tab {
-      border: 1px solid var(--rule);
-      background: var(--bg);
-      color: var(--muted);
-      font-family: var(--mono);
-      font-size: 0.8125rem;
-      font-weight: 600;
-      padding: 5px 11px;
-      cursor: pointer;
-      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
-    }
-
-    .prompt-tab:hover {
-      color: var(--ink);
-      border-color: var(--ink);
-    }
-
-    .prompt-tab.is-active {
-      background: var(--ink);
-      color: #ffffff;
-      border-color: var(--ink);
-    }
-
-    .stream-controls {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .stream-box {
-      min-height: 92px;
-      padding: 18px 20px;
-      background: var(--bg);
-      border: 1px solid var(--rule);
-      font-family: var(--mono);
-      font-size: clamp(1.35rem, 2.5vw, 1.72rem);
-      line-height: 1.45;
-      letter-spacing: -0.01em;
-      word-break: break-word;
-      display: flex;
-      align-items: center;
-      flex-wrap: wrap;
-    }
-
-    .tok-prompt { color: var(--ink); font-weight: 600; }
-    .tok-n0 { color: var(--cobalt); font-weight: 700; }
-    .tok-n1 { color: var(--emerald); font-weight: 700; }
-    .tok-n2 { color: var(--amber); font-weight: 700; }
-
-    .handoff-tick {
-      display: inline-block;
-      color: var(--err);
-      font-weight: 800;
-      margin: 0 2px;
-      user-select: none;
-    }
-
-    .stream-cursor {
-      display: inline-block;
-      width: 10px;
-      height: 1.35em;
-      background: var(--ink);
-      margin-left: 3px;
-      vertical-align: -0.18em;
-      animation: blink 900ms steps(2, start) infinite;
-    }
-
-    .stream-cursor.is-paused {
-      animation: none;
-      opacity: 0.35;
-    }
-
-    @keyframes blink {
-      0%, 49% { opacity: 1; }
-      50%, 100% { opacity: 0; }
-    }
-
-    /* ================= 3-NODE LIVE AI STAGE ================= */
-    .nodes-grid {
+    /* ================= CLUSTER TOP GRID (ROSTER + QR) ================= */
+    .cluster-grid {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-columns: 1.45fr 1fr;
       gap: 18px;
-      margin-bottom: 20px;
+      margin-bottom: 24px;
     }
 
-    .node-card {
+    @media (max-width: 860px) {
+      .cluster-grid { grid-template-columns: 1fr; }
+    }
+
+    .card {
       background: var(--surface);
       border: 1px solid var(--rule);
-      padding: 16px;
+      border-radius: 12px;
+      padding: 18px 20px;
+    }
+
+    .card-head {
       display: flex;
-      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
       gap: 12px;
-      transition: border-color 160ms ease, background-color 160ms ease;
+      margin-bottom: 14px;
     }
 
-    .node-card.node-0.is-active {
-      border-color: var(--cobalt);
-      box-shadow: inset 0 3px 0 0 var(--cobalt);
-    }
-
-    .node-card.node-1.is-active {
-      border-color: var(--emerald);
-      box-shadow: inset 0 3px 0 0 var(--emerald);
-    }
-
-    .node-card.node-2.is-active {
-      border-color: var(--amber);
-      box-shadow: inset 0 3px 0 0 var(--amber);
-    }
-
-    .node-card.is-dead {
-      background: var(--err-tint);
-      border-color: var(--err-rule);
-      box-shadow: inset 0 3px 0 0 var(--err);
-    }
-
-    .node-head {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 8px;
-      padding-bottom: 10px;
-      border-bottom: 1px solid var(--rule);
-    }
-
-    .node-title {
-      font-size: 0.9375rem;
+    .card-title {
+      font-size: 0.95rem;
       font-weight: 700;
-      letter-spacing: -0.015em;
+      letter-spacing: -0.01em;
     }
 
-    .node-status {
-      font-size: 0.8125rem;
-      font-weight: 600;
-      color: var(--muted);
-    }
-
-    .node-card.node-0.is-active .node-status { color: var(--cobalt); }
-    .node-card.node-1.is-active .node-status { color: var(--emerald); }
-    .node-card.node-2.is-active .node-status { color: var(--amber); }
-    .node-card.is-dead .node-status { color: var(--err); }
-
-    .wkv-bars {
-      height: 76px;
-      display: grid;
-      grid-template-columns: repeat(32, minmax(0, 1fr));
-      align-items: end;
-      gap: 2px;
-      padding: 8px 6px;
-      background: var(--bg);
-      border: 1px solid var(--rule);
-    }
-
-    .wkv-bar {
-      width: 100%;
-      min-height: 3px;
-      background: #cbd5e1;
-      transition: height 90ms linear, background-color 140ms ease;
-    }
-
-    .node-card.node-0.is-active .wkv-bar { background: var(--cobalt); }
-    .node-card.node-1.is-active .wkv-bar { background: var(--emerald); }
-    .node-card.node-2.is-active .wkv-bar { background: var(--amber); }
-    .node-card.is-dead .wkv-bar { background: #9ca3af; }
-
-    .node-meta {
-      display: flex;
-      justify-content: space-between;
+    .room-badge {
       font-family: var(--mono);
       font-size: 0.78rem;
-      color: var(--muted);
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--surface-soft);
+      border: 1px solid var(--rule);
+      color: var(--ink);
     }
 
-    /* ================= BUTTONS ================= */
+    /* Roster Table */
+    .roster-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+    }
+
+    .roster-table th {
+      text-align: left;
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      padding: 6px 8px 8px;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .roster-table td {
+      padding: 10px 8px;
+      border-bottom: 1px solid var(--rule);
+      vertical-align: middle;
+    }
+
+    .roster-table tr:last-child td { border-bottom: none; }
+
+    .node-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 700;
+    }
+
+    .node-swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      flex-shrink: 0;
+    }
+
+    .mono { font-family: var(--mono); font-size: 0.82rem; }
+    .muted { color: var(--muted); }
+
+    /* QR Box */
+    .qr-panel {
+      display: flex;
+      gap: 16px;
+      align-items: center;
+    }
+
+    @media (max-width: 520px) {
+      .qr-panel { flex-direction: column; align-items: flex-start; }
+    }
+
+    .qr-frame {
+      width: 136px;
+      height: 136px;
+      padding: 8px;
+      background: #ffffff;
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .qr-frame svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .qr-copy h3 {
+      font-size: 0.92rem;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+
+    .qr-copy p {
+      font-size: 0.83rem;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 6px;
-      padding: 8px 14px;
+      padding: 7px 13px;
+      border-radius: 8px;
       border: 1px solid var(--rule);
       background: var(--surface);
       color: var(--ink);
-      font-size: var(--text-sm);
+      font-size: 0.84rem;
       font-weight: 600;
       cursor: pointer;
-      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+      transition: background 140ms ease, border-color 140ms ease;
     }
 
-    .btn:hover:not(:disabled) {
-      border-color: var(--ink);
-      background: var(--surface-soft);
-    }
-
-    .btn:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-    }
+    .btn:hover { background: var(--surface-soft); }
 
     .btn-primary {
       background: var(--cobalt);
@@ -373,192 +317,184 @@
       color: #ffffff;
     }
 
-    .btn-primary:hover:not(:disabled) {
+    .btn-primary:hover {
       background: var(--cobalt-dark);
       border-color: var(--cobalt-dark);
-      color: #ffffff;
     }
 
-    .btn-kill {
-      width: 100%;
-      background: var(--err);
-      border-color: var(--err);
-      color: #ffffff;
-    }
-
-    .btn-kill:hover:not(:disabled) {
-      background: var(--err-dark);
-      border-color: var(--err-dark);
-      color: #ffffff;
-    }
-
-    .btn-toggle.is-on {
-      background: var(--cobalt-tint);
-      border-color: var(--cobalt);
-      color: var(--cobalt);
-    }
-
-    /* ================= TELEMETRY & COMPARISON ================= */
-    .telemetry-strip {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+    /* ================= SEGMENTED MODE TOGGLE ================= */
+    .mode-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
       gap: 12px;
       margin-bottom: 16px;
     }
 
-    .metric-box {
-      background: var(--surface);
+    .segmented {
+      display: inline-flex;
+      background: var(--surface-soft);
       border: 1px solid var(--rule);
-      padding: 12px 14px;
+      border-radius: 10px;
+      padding: 3px;
+    }
+
+    .seg-btn {
+      padding: 7px 16px;
+      border-radius: 7px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .seg-btn.active {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+
+    /* ================= WORKLOAD 1: MANDELBROT ================= */
+    .fractal-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 560px) 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+
+    @media (max-width: 920px) {
+      .fractal-layout { grid-template-columns: 1fr; }
+    }
+
+    .canvas-wrap {
+      background: #0b0f1a;
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      overflow: hidden;
+      position: relative;
+    }
+
+    #mandelbrotCanvas {
+      width: 100%;
+      height: auto;
+      display: block;
+      cursor: zoom-in;
+      image-rendering: pixelated;
+    }
+
+    .canvas-hint {
+      padding: 8px 12px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      background: var(--surface-soft);
+      border-top: 1px solid var(--rule);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .controls-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .metric-box {
+      background: var(--surface-soft);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 10px 12px;
     }
 
     .metric-label {
-      font-size: 0.75rem;
+      font-size: 0.74rem;
       color: var(--muted);
-      margin-bottom: 3px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
     }
 
     .metric-val {
       font-family: var(--mono);
-      font-size: 1rem;
+      font-size: 1.15rem;
       font-weight: 700;
-      color: var(--ink);
+      margin-top: 2px;
     }
 
-    .compare-row {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 12px;
-      margin-bottom: 22px;
-    }
-
-    .compare-cell {
-      background: var(--surface);
-      border: 1px solid var(--rule);
-      padding: 12px 14px;
-      font-size: var(--text-sm);
-      color: var(--muted);
-    }
-
-    .compare-cell.is-noble {
-      border-color: var(--cobalt);
-      background: var(--cobalt-tint);
-      color: var(--ink);
-    }
-
-    .compare-cell strong {
-      display: block;
-      color: var(--ink);
-      margin-bottom: 2px;
-    }
-
-    /* ================= SECURITY PROOFS ================= */
-    .security-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 14px;
-    }
-
-    .proof-box {
-      background: var(--surface);
-      border: 1px solid var(--rule);
-      padding: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-
-    .proof-out {
-      min-height: 44px;
-      padding: 10px 12px;
-      background: var(--bg);
-      border: 1px solid var(--rule);
-      font-family: var(--mono);
-      font-size: 0.8125rem;
-      color: var(--muted);
-    }
-
-    .proof-out.is-blocked {
-      background: var(--ok-tint);
-      border-color: var(--ok-rule);
-      color: var(--ok);
-      font-weight: 600;
-    }
-
-    /* ================= QR MODAL ================= */
-    .modal-backdrop {
-      display: none;
-      position: fixed;
-      inset: 0;
-      z-index: 40;
-      background: rgba(17, 18, 20, 0.56);
+    .checkbox-row {
+      display: inline-flex;
       align-items: center;
-      justify-content: center;
-      padding: 20px;
+      gap: 8px;
+      font-size: 0.86rem;
+      font-weight: 500;
+      cursor: pointer;
     }
 
-    .modal-backdrop.is-open { display: flex; }
-
-    .modal-card {
+    /* ================= WORKLOAD 2: CUSTOM .NSSA ================= */
+    .nssa-editor {
       width: 100%;
-      max-width: 440px;
-      background: var(--surface);
-      border: 1px solid var(--rule);
-      padding: 22px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-      text-align: center;
-    }
-
-    .modal-card h2 {
-      font-size: 1.2rem;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-    }
-
-    .qr-wrap {
-      display: flex;
-      justify-content: center;
-      padding: 10px;
-      background: #ffffff;
-      border: 1px solid var(--rule);
-    }
-
-    .qr-wrap svg {
-      width: 248px;
-      height: 248px;
-      display: block;
-    }
-
-    .qr-meta {
+      min-height: 210px;
+      padding: 12px 14px;
       font-family: var(--mono);
-      font-size: 0.78rem;
-      color: var(--muted);
+      font-size: 0.83rem;
+      line-height: 1.5;
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      background: var(--surface-soft);
+      resize: vertical;
     }
 
-    .modal-actions {
+    .input-row {
       display: flex;
       flex-wrap: wrap;
-      justify-content: center;
-      gap: 8px;
+      align-items: center;
+      gap: 10px;
+      margin: 12px 0;
     }
 
-    @media (max-width: 860px) {
-      .nodes-grid, .telemetry-strip, .compare-row, .security-grid {
-        grid-template-columns: 1fr;
-      }
-      .topbar { padding: 0 16px; }
-      .wrap { padding: 24px 16px 56px; }
+    .text-input {
+      flex: 1;
+      min-width: 180px;
+      padding: 7px 12px;
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      font-family: var(--mono);
+      font-size: 0.85rem;
+      background: var(--surface);
     }
 
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after {
-        animation-duration: 0.01ms !important;
-        animation-iteration-count: 1 !important;
-        transition-duration: 0.01ms !important;
-      }
+    .badge-ok {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 0.76rem;
+      font-weight: 700;
+      background: var(--ok-tint);
+      color: var(--ok);
+      border: 1px solid var(--ok-rule);
     }
+
+    .badge-err {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 0.76rem;
+      font-weight: 700;
+      background: var(--err-tint);
+      color: var(--err);
+      border: 1px solid var(--err-rule);
+    }
+
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
@@ -567,675 +503,430 @@
     <nav class="site-nav" aria-label="Primary">
       <a class="nav-link" href="../index.html">Overview</a>
       <a class="nav-link" href="../studio.html">Studio</a>
-      <a class="nav-link" href="../unikernel.html">Pure OS</a>
+      <a class="nav-link" href="../pure-noble-mvp/index.html">Pure OS</a>
       <a class="nav-link active" href="../demos/index.html">Demos</a>
     </nav>
   </header>
 
   <main class="wrap">
     <section class="hero">
-      <h1>Kill an AI server mid-sentence. Drop zero tokens.</h1>
-      <p>A live pure-Noble RWKV language model streams tokens across 3 isolated WebAssembly nodes. Unplug any server mid-word and watch its 192-byte state jump to the next machine without missing a character.</p>
+      <div>
+        <h1>Multi-Device WASM Compute Cluster</h1>
+        <p>Every connected device verifies canonical BLAKE3 hashes client-side, compiles pure Noble SSA directly to WebAssembly, and executes real distributed compute tiles.</p>
+      </div>
+      <div id="relayPill" class="status-pill">
+        <span class="status-dot"></span>
+        <span id="relayStatusText">Local multi-tab mode (open a 2nd tab)</span>
+      </div>
     </section>
 
-    <div id="beamBanner" class="beam-banner" role="status" aria-live="polite">
-      Resumed mid-sentence from QR code with zero backend server!
+    <section class="cluster-grid">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Connected Devices (<span id="deviceCount">1</span>)</div>
+          <span class="room-badge">Room: <strong id="roomIdLabel">...</strong></span>
+        </div>
+        <table class="roster-table">
+          <thead>
+            <tr>
+              <th>Node</th>
+              <th>Platform</th>
+              <th>EndpointId</th>
+              <th>RTT</th>
+              <th>Speed</th>
+              <th>Tiles</th>
+            </tr>
+          </thead>
+          <tbody id="rosterBody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="qr-panel">
+          <div id="qrBox" class="qr-frame" aria-label="Room join QR code"></div>
+          <div class="qr-copy">
+            <h3>Scan with your phone to join as a live worker node</h3>
+            <p>Phones join over the WebSocket room relay; extra tabs on this computer also connect instantly over BroadcastChannel.</p>
+            <div class="btn-row">
+              <button id="copyLinkBtn" class="btn btn-primary" type="button">Copy join link</button>
+              <button id="openTabBtn" class="btn" type="button">Open 2nd tab</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="mode-bar">
+      <div class="segmented" role="tablist" aria-label="Cluster workload">
+        <button id="tabFractal" class="seg-btn active" type="button" role="tab" aria-selected="true">Distributed Fractal</button>
+        <button id="tabCustom" class="seg-btn" type="button" role="tab" aria-selected="false">Run Custom .nssa Across Peers</button>
+      </div>
+      <div class="mono muted" id="kernelHashLine">mandelbrot.nssa BLAKE3: loading...</div>
     </div>
 
-    <section class="stream-stage" aria-label="Live AI token stream">
-      <div class="prompt-tabs">
-        <div id="promptTabs" class="prompt-tab-list" role="tablist" aria-label="RWKV prompt presets"></div>
-        <div class="stream-controls">
-          <button id="btnAutoChaos" class="btn btn-toggle is-on" type="button">Auto-chaos: ON</button>
-          <button id="btnRestart" class="btn" type="button">Restart stream</button>
-          <button id="btnBeamQr" class="btn btn-primary" type="button">Beam mid-sentence to phone (QR)</button>
+    <!-- WORKLOAD 1: DISTRIBUTED MANDELBROT -->
+    <section id="panelFractal" class="card">
+      <div class="fractal-layout">
+        <div class="canvas-wrap">
+          <canvas id="mandelbrotCanvas" width="512" height="320"></canvas>
+          <div class="canvas-hint">
+            <span>Click to zoom 2x. Right-click to zoom out.</span>
+            <span class="mono" id="viewportCoords">cx=-0.5000 cy=0.0000 scale=3.0000</span>
+          </div>
         </div>
-      </div>
 
-      <div id="streamBox" class="stream-box" aria-live="polite">
-        <span class="tok-prompt">Booting 3 isolated pure-Noble RWKV WebAssembly nodes...</span>
+        <div class="controls-stack">
+          <div class="btn-row">
+            <button id="presetFull" class="btn" type="button">Full Set</button>
+            <button id="presetSeahorse" class="btn" type="button">Seahorse Valley</button>
+            <button id="presetSpiral" class="btn" type="button">Spiral</button>
+            <button id="zoomOutBtn" class="btn" type="button">Zoom out</button>
+            <button id="rerenderBtn" class="btn btn-primary" type="button">Render 40 tiles</button>
+          </div>
+
+          <label class="checkbox-row">
+            <input id="showBordersToggle" type="checkbox" checked />
+            <span>Show node borders (color-coded by physical device)</span>
+          </label>
+
+          <div class="telemetry-grid">
+            <div class="metric-box">
+              <div class="metric-label">Render time</div>
+              <div class="metric-val" id="metricRenderMs">-- ms</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Effective speedup</div>
+              <div class="metric-val" id="metricSpeedup">1.0x</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Tiles by this device</div>
+              <div class="metric-val" id="metricLocalTiles">0 / 40</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Tiles by remote peers</div>
+              <div class="metric-val" id="metricRemoteTiles">0 / 40</div>
+            </div>
+          </div>
+
+          <p class="muted" style="font-size: 0.83rem;">
+            40 tiles (64x64 each) are compiled from pure Q16.16 fixed-point <code>mandelbrot.nssa</code> into 761 bytes of WebAssembly on each node. If a remote device disconnects mid-render, uncompleted tiles fail over automatically within 1.5s.
+          </p>
+        </div>
       </div>
     </section>
 
-    <section class="nodes-grid" aria-label="Isolated WebAssembly AI nodes">
-      <article id="nodeCard0" class="node-card node-0 is-active">
-        <div class="node-head">
-          <span class="node-title">Node 1 (US-East · Cobalt)</span>
-          <span id="nodeStatus0" class="node-status">Booting...</span>
-        </div>
-        <div id="wkvBars0" class="wkv-bars" aria-label="Node 1 wkv_state activations"></div>
-        <div class="node-meta">
-          <span id="nodeTok0">Tokens: 0</span>
-          <span id="nodeMem0">WASM mem: 256 KB</span>
-        </div>
-        <button id="btnKill0" class="btn btn-kill" type="button">Kill Node 1</button>
-      </article>
+    <!-- WORKLOAD 2: RUN CUSTOM .NSSA ACROSS PEERS -->
+    <section id="panelCustom" class="card hidden">
+      <div class="card-head">
+        <div class="card-title">Edit Pure Noble SSA &amp; Execute on All Connected Devices</div>
+        <span class="mono muted" id="customHashBadge">BLAKE3: ...</span>
+      </div>
 
-      <article id="nodeCard1" class="node-card node-1">
-        <div class="node-head">
-          <span class="node-title">Node 2 (EU-West · Emerald)</span>
-          <span id="nodeStatus1" class="node-status">Standing by</span>
-        </div>
-        <div id="wkvBars1" class="wkv-bars" aria-label="Node 2 wkv_state activations"></div>
-        <div class="node-meta">
-          <span id="nodeTok1">Tokens: 0</span>
-          <span id="nodeMem1">WASM mem: 256 KB</span>
-        </div>
-        <button id="btnKill1" class="btn btn-kill" type="button" disabled>Kill Node 2</button>
-      </article>
+      <textarea id="customNssaInput" class="nssa-editor" spellcheck="false">// 64-bit FNV-1a Hash in Pure Noble SSA
+fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 {
+  %hash = iterate %n (%i, %acc = 0xcbf29ce484222325) {
+    %b = buf.load.u8 %input, %i
+    %x = i64.xor %acc, %b
+    %next = i64.mul %x, 0x100000001b3
+    yield %next
+  }
+  ret %hash
+}</textarea>
 
-      <article id="nodeCard2" class="node-card node-2">
-        <div class="node-head">
-          <span class="node-title">Node 3 (Edge · Amber)</span>
-          <span id="nodeStatus2" class="node-status">Standing by</span>
-        </div>
-        <div id="wkvBars2" class="wkv-bars" aria-label="Node 3 wkv_state activations"></div>
-        <div class="node-meta">
-          <span id="nodeTok2">Tokens: 0</span>
-          <span id="nodeMem2">WASM mem: 256 KB</span>
-        </div>
-        <button id="btnKill2" class="btn btn-kill" type="button" disabled>Kill Node 3</button>
-      </article>
-    </section>
+      <div class="input-row">
+        <input id="customArgInput" class="text-input" type="text" value="noble-wasm-cluster" aria-label="Kernel input string" />
+        <label class="checkbox-row">
+          <input id="tamperToggle" type="checkbox" />
+          <span>Simulate 1-bit wire tamper</span>
+        </label>
+        <button id="runCustomBtn" class="btn btn-primary" type="button">Compile, hash &amp; run on all connected nodes</button>
+      </div>
 
-    <div style="display:flex; justify-content:flex-end; margin-bottom:14px;">
-      <button id="btnReviveAll" class="btn" type="button" style="display:none;">Revive all</button>
-    </div>
-
-    <section class="telemetry-strip" aria-label="Failover telemetry">
-      <div class="metric-box">
-        <div class="metric-label">Failover</div>
-        <div id="metricFailover" class="metric-val">0.00 ms</div>
-      </div>
-      <div class="metric-box">
-        <div class="metric-label">Transferred</div>
-        <div id="metricBytes" class="metric-val">192 B (64 B token + 128 B brain)</div>
-      </div>
-      <div class="metric-box">
-        <div class="metric-label">Dropped tokens</div>
-        <div id="metricDropped" class="metric-val">0</div>
-      </div>
-      <div class="metric-box">
-        <div class="metric-label">Servers killed</div>
-        <div id="metricKills" class="metric-val">0</div>
-      </div>
-    </section>
-
-    <section class="compare-row" aria-label="Architecture comparison">
-      <div class="compare-cell">
-        <strong>Transformer GPU failover</strong>
-        Gigabytes of KV cache, seconds to re-prefill, broken stream.
-      </div>
-      <div class="compare-cell is-noble">
-        <strong>Noble RWKV + linear continuation</strong>
-        192 bytes, &lt; 0.2 ms, zero dropped tokens, any CPU or browser.
-      </div>
-    </section>
-
-    <section class="security-grid" aria-label="Live fail-closed security proofs">
-      <div class="proof-box">
-        <button id="btnReplayProof" class="btn" type="button">Try resuming the killed AI node</button>
-        <div id="replayOut" class="proof-out">Kill any active node, then click to attempt a 2nd resume on the spent 64-byte POD token.</div>
-      </div>
-      <div class="proof-box">
-        <button id="btnTamperProof" class="btn" type="button">Flip 1 bit of kernel code from /store/</button>
-        <div id="tamperOut" class="proof-out">Fetches a live kernel from /store/, flips 1 bit in memory, and runs client-side BLAKE3 before WASM compile.</div>
-      </div>
+      <table class="roster-table">
+        <thead>
+          <tr>
+            <th>Device</th>
+            <th>BLAKE3 Verification</th>
+            <th>Result</th>
+            <th>WASM Size</th>
+            <th>Exec Time</th>
+          </tr>
+        </thead>
+        <tbody id="customResultsBody">
+          <tr>
+            <td colspan="5" class="muted">Click "Compile, hash &amp; run on all connected nodes" to execute across the cluster.</td>
+          </tr>
+        </tbody>
+      </table>
     </section>
   </main>
 
-  <div id="qrModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
-    <div class="modal-card">
-      <h2 id="qrModalTitle">Mid-Sentence QR Beam</h2>
-      <p style="font-size:0.875rem; color:var(--muted);">Laptop node is locked. Scan on your phone to finish the exact same sentence with zero backend server.</p>
-      <div id="qrWrap" class="qr-wrap"></div>
-      <div id="qrMeta" class="qr-meta"></div>
-      <div class="modal-actions">
-        <button id="btnCopyBeam" class="btn btn-primary" type="button">Copy beam link</button>
-        <a id="btnOpenBeam" class="btn" href="#rwkv=" target="_blank" rel="noopener">Open in new tab</a>
-        <button id="btnCloseQr" class="btn" type="button">Close</button>
-      </div>
-    </div>
-  </div>
-
   <script type="module">
-    import { compileNssaToWasm } from '../nssa-to-wasm.mjs';
-    import {
-      CONT_ERRORS,
-      CONT_SLOT_BYTES,
-      CONT_TAGS,
-      ContinuationWasmEngine,
-      verifyKernelStoreEntry,
-    } from './tab-mesh.mjs';
     import { renderQrSvg } from './qr.mjs';
+    import {
+      RoomClusterPeer,
+      computeAlphaNormalizedBlake3,
+      generateRoomId,
+    } from './tab-mesh.mjs';
 
-    const STATE_BYTE_OFF = 0;
-    const WEIGHTS_BYTE_OFF = 4096;
-    const CAP_TICKET = 0x90b1e777n;
-    const RWKV_MAGIC_VER = 1;
-    const HEADER_BYTES = 5;
-    const BRAIN_SLOTS = 64;
-    const BRAIN_BYTES = BRAIN_SLOTS * 2; // 128 B Int16 (prev_x[0..31] + wkv_state[0..31])
-    const STREAM_INTERVAL_MS = 140;
-    const AUTO_CHAOS_INTERVAL_MS = 1400;
-
-    const $ = (id) => document.getElementById(id);
-
-    const state = {
-      weightsJson: null,
-      presets: [],
-      dim: 32,
-      vocab: 48,
-      charToId: new Map(),
-      nodes: [],
-      auditVm: null,
-      activeNode: 0,
-      presetIdx: 0,
-      nextToken: 0,
-      generatedLen: 0,
-      stepCount: 0,
-      segments: [],
-      kills: 0,
-      lastFailoverMs: 0,
-      autoChaos: true,
-      paused: false,
-      streamTimer: null,
-      chaosTimer: null,
-      nextSentenceTimer: null,
-      lastBeamUrl: '',
-      hasSpentAuditToken: false,
+    const PRESETS = {
+      full: { cx: -0.5, cy: 0.0, scale: 3.0 },
+      seahorse: { cx: -0.7436, cy: 0.1318, scale: 0.08 },
+      spiral: { cx: -0.7615, cy: -0.0847, scale: 0.05 },
     };
 
-    function bytesToBase64Url(bytes) {
-      let bin = '';
-      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+    let view = { ...PRESETS.full };
+    let lastRenderedTiles = [];
+    let isRendering = false;
+
+    // 1. Room ID from ?room= or fresh 6-char room ID
+    const params = new URLSearchParams(location.search);
+    let roomId = (params.get('room') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+    if (roomId.length < 2) {
+      roomId = generateRoomId(6);
+      params.set('room', roomId);
+      const nextUrl = `${location.pathname}?${params.toString()}${location.hash}`;
+      history.replaceState(null, '', nextUrl);
     }
 
-    function base64UrlToBytes(str) {
-      const pad = '='.repeat((4 - (str.length % 4)) % 4);
-      const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + pad;
-      const bin = atob(b64);
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-      return out;
-    }
+    const joinUrl = `${location.origin}${location.pathname}?room=${roomId}`;
+    document.getElementById('roomIdLabel').textContent = roomId;
 
-    function safeSuspend(contVm, opts) {
-      let sus = contVm.suspend(opts);
-      if (!sus.ok && sus.result === CONT_ERRORS.TABLE_FULL) {
-        contVm.resetTable();
-        sus = contVm.suspend(opts);
-      }
-      return sus;
-    }
+    // 2. Render offline SVG QR code
+    const qr = renderQrSvg(joinUrl);
+    document.getElementById('qrBox').innerHTML = qr.svg;
 
-    function encodePrompt(text) {
-      const lower = String(text).toLowerCase();
-      const ids = [];
-      for (let i = 0; i < lower.length; i++) {
-        const id = state.charToId.get(lower[i]);
-        ids.push(id !== undefined ? id : 1);
-      }
-      return ids;
-    }
-
-    function decodeToken(id) {
-      return state.weightsJson.vocabChars[id] ?? '?';
-    }
-
-    function initWkvBars() {
-      for (let n = 0; n < 3; n++) {
-        const wrap = $(`wkvBars${n}`);
-        wrap.innerHTML = '';
-        for (let c = 0; c < 32; c++) {
-          const bar = document.createElement('div');
-          bar.className = 'wkv-bar';
-          bar.style.height = '4px';
-          wrap.appendChild(bar);
-        }
-      }
-    }
-
-    function updateWkvBars(nodeIdx) {
-      const node = state.nodes[nodeIdx];
-      if (!node) return;
-      const wrap = $(`wkvBars${nodeIdx}`);
-      const view = new BigInt64Array(node.memory.buffer, STATE_BYTE_OFF + state.dim * 8, state.dim);
-      for (let c = 0; c < 32; c++) {
-        const val = Math.abs(Number(view[c])) / 256;
-        const pct = Math.max(6, Math.min(100, Math.round((val / 3.0) * 100)));
-        wrap.children[c].style.height = `${pct}%`;
-      }
-    }
-
-    function renderStreamBox() {
-      const box = $('streamBox');
-      box.innerHTML = '';
-      for (const seg of state.segments) {
-        const span = document.createElement('span');
-        if (seg.type === 'tick') {
-          span.className = 'handoff-tick';
-          span.textContent = '|';
-        } else if (seg.type === 'prompt') {
-          span.className = 'tok-prompt';
-          span.textContent = seg.text;
-        } else {
-          span.className = `tok-n${seg.node}`;
-          span.textContent = seg.text;
-        }
-        box.appendChild(span);
-      }
-      const cursor = document.createElement('span');
-      cursor.className = `stream-cursor${state.paused ? ' is-paused' : ''}`;
-      box.appendChild(cursor);
-    }
-
-    function renderNodesAndMetrics() {
-      let anyDead = false;
-      for (let i = 0; i < 3; i++) {
-        const node = state.nodes[i];
-        const card = $(`nodeCard${i}`);
-        const statusEl = $(`nodeStatus${i}`);
-        const btn = $(`btnKill${i}`);
-        const tokEl = $(`nodeTok${i}`);
-
-        card.classList.toggle('is-active', !node.dead && state.activeNode === i);
-        card.classList.toggle('is-dead', node.dead);
-
-        if (node.dead) {
-          anyDead = true;
-          statusEl.textContent = 'POWER CUT - locked';
-          btn.disabled = true;
-        } else if (state.activeNode === i) {
-          statusEl.textContent = state.paused ? 'Frozen for QR beam' : 'Streaming live';
-          btn.disabled = state.paused;
-        } else {
-          statusEl.textContent = 'Standing by';
-          btn.disabled = true;
-        }
-        tokEl.textContent = `Tokens: ${node.tokensProduced}`;
-      }
-
-      $('btnReviveAll').style.display = anyDead ? 'inline-flex' : 'none';
-      $('metricFailover').textContent = `${state.lastFailoverMs.toFixed(2)} ms`;
-      $('metricKills').textContent = String(state.kills);
-      $('metricDropped').textContent = '0';
-
-      const tabs = $('promptTabs').children;
-      for (let i = 0; i < tabs.length; i++) {
-        tabs[i].classList.toggle('is-active', i === state.presetIdx);
-      }
-    }
-
-    function packRwkvMigrationState(srcNode) {
-      const sus = safeSuspend(srcNode.contVm, {
-        ownerSip: BigInt(srcNode.id + 1),
-        tag: CONT_TAGS.AFTER_MIGRATE,
-        capTicket: CAP_TICKET,
-        state0: BigInt(state.stepCount),
-        state1: BigInt(state.nextToken),
-      });
-      if (!sus.ok) throw new Error(`Suspend failed: ${sus.result}`);
-      srcNode.contVm.cancel({ tokenId: sus.tokenId, callerSip: BigInt(srcNode.id + 1) });
-
-      const out = new Uint8Array(HEADER_BYTES + CONT_SLOT_BYTES + BRAIN_BYTES);
-      out[0] = RWKV_MAGIC_VER;
-      out[1] = state.presetIdx & 0xff;
-      out[2] = state.generatedLen & 0xff;
-      out[3] = state.nextToken & 0xff;
-      out[4] = srcNode.id & 0xff;
-      out.set(sus.tokenBytes, HEADER_BYTES);
-
-      const srcState = new BigInt64Array(srcNode.memory.buffer, STATE_BYTE_OFF, BRAIN_SLOTS);
-      const dv = new DataView(out.buffer, out.byteOffset + HEADER_BYTES + CONT_SLOT_BYTES, BRAIN_BYTES);
-      for (let i = 0; i < BRAIN_SLOTS; i++) {
-        dv.setInt16(i * 2, Number(srcState[i]), true);
-      }
-      return out;
-    }
-
-    function unpackRwkvMigrationState(dstNode, payload) {
-      if (payload.length !== HEADER_BYTES + CONT_SLOT_BYTES + BRAIN_BYTES || payload[0] !== RWKV_MAGIC_VER) {
-        throw new Error('Invalid RWKV migration payload');
-      }
-      const presetIdx = payload[1] % state.presets.length;
-      const generatedLen = payload[2];
-      const nextToken = payload[3];
-      const tokenBytes = payload.subarray(HEADER_BYTES, HEADER_BYTES + CONT_SLOT_BYTES);
-
-      dstNode.contVm.resetTable();
-      const slot = dstNode.contVm.importTokenBytes(tokenBytes, 0);
-      const res = dstNode.contVm.resume({
-        tokenId: slot,
-        capTicket: CAP_TICKET,
-        replyVal: BigInt(dstNode.id + 1),
-      });
-      if (!res.ok) throw new Error(`Resume failed: ${res.result}`);
-
-      state.auditVm.resetTable();
-      const auditSlot = state.auditVm.importTokenBytes(tokenBytes, 0);
-      state.auditVm.resume({
-        tokenId: auditSlot,
-        capTicket: CAP_TICKET,
-        replyVal: BigInt(dstNode.id + 1),
-      });
-      state.hasSpentAuditToken = true;
-
-      dstNode.rwkvReset(STATE_BYTE_OFF, BigInt(state.dim), BigInt(state.vocab));
-      const dstState = new BigInt64Array(dstNode.memory.buffer, STATE_BYTE_OFF, BRAIN_SLOTS);
-      const dv = new DataView(payload.buffer, payload.byteOffset + HEADER_BYTES + CONT_SLOT_BYTES, BRAIN_BYTES);
-      for (let i = 0; i < BRAIN_SLOTS; i++) {
-        dstState[i] = BigInt(dv.getInt16(i * 2, true));
-      }
-
-      return { presetIdx, generatedLen, nextToken };
-    }
-
-    function pickNextAliveNode(excludeIdx) {
-      for (let offset = 1; offset <= 3; offset++) {
-        const cand = (excludeIdx + offset) % 3;
-        if (!state.nodes[cand].dead) return cand;
-      }
-      // All other nodes were dead: auto-revive the next node in ring so failover never stalls
-      const next = (excludeIdx + 1) % 3;
-      state.nodes[next].dead = false;
-      return next;
-    }
-
-    function killNode(idx) {
-      if (state.paused || idx !== state.activeNode) return;
-      const src = state.nodes[idx];
-      if (!src || src.dead) return;
-
-      const t0 = performance.now();
-      const payload = packRwkvMigrationState(src);
-      src.dead = true;
-
-      const dstIdx = pickNextAliveNode(idx);
-      const dst = state.nodes[dstIdx];
-      unpackRwkvMigrationState(dst, payload);
-      state.lastFailoverMs = Math.max(0.01, performance.now() - t0);
-
-      state.activeNode = dstIdx;
-      state.kills += 1;
-      state.segments.push({ type: 'tick' });
-
-      updateWkvBars(dstIdx);
-      renderStreamBox();
-      renderNodesAndMetrics();
-    }
-
-    function reviveAllNodes() {
-      for (const n of state.nodes) n.dead = false;
-      renderNodesAndMetrics();
-    }
-
-    function startPreset(idx) {
-      clearTimeout(state.nextSentenceTimer);
-      state.presetIdx = idx % state.presets.length;
-      state.paused = false;
-
-      if (state.nodes[state.activeNode].dead) {
-        state.nodes[state.activeNode].dead = false;
-      }
-
-      const node = state.nodes[state.activeNode];
-      const preset = state.presets[state.presetIdx];
-      node.rwkvReset(STATE_BYTE_OFF, BigInt(state.dim), BigInt(state.vocab));
-
-      const ids = encodePrompt(preset.prompt);
-      let pred = 0;
-      for (const id of ids) {
-        pred = Number(node.rwkvStep(WEIGHTS_BYTE_OFF, STATE_BYTE_OFF, BigInt(id), BigInt(state.dim), BigInt(state.vocab)));
-      }
-      state.nextToken = pred;
-      state.generatedLen = 0;
-      state.stepCount = ids.length;
-      state.segments = [{ type: 'prompt', text: preset.prompt }];
-
-      updateWkvBars(state.activeNode);
-      renderStreamBox();
-      renderNodesAndMetrics();
-    }
-
-    function stepStreamTick() {
-      if (state.paused || state.nodes.length === 0) return;
-      if (state.nextToken === 0 || state.generatedLen >= 64) {
-        // Sentence complete: pause briefly then cycle to next preset
-        state.paused = true;
-        renderStreamBox();
-        state.nextSentenceTimer = setTimeout(() => {
-          startPreset((state.presetIdx + 1) % state.presets.length);
-        }, 1600);
-        return;
-      }
-
-      const node = state.nodes[state.activeNode];
-      const ch = decodeToken(state.nextToken);
-      const lastSeg = state.segments[state.segments.length - 1];
-      if (lastSeg && lastSeg.type === 'tok' && lastSeg.node === state.activeNode) {
-        lastSeg.text += ch;
-      } else {
-        state.segments.push({ type: 'tok', node: state.activeNode, text: ch });
-      }
-
-      const predBig = node.rwkvStep(
-        WEIGHTS_BYTE_OFF,
-        STATE_BYTE_OFF,
-        BigInt(state.nextToken),
-        BigInt(state.dim),
-        BigInt(state.vocab),
-      );
-      state.nextToken = Number(predBig);
-      state.generatedLen += 1;
-      state.stepCount += 1;
-      node.tokensProduced += 1;
-
-      updateWkvBars(state.activeNode);
-      renderStreamBox();
-      renderNodesAndMetrics();
-    }
-
-    function openQrBeam() {
-      clearTimeout(state.nextSentenceTimer);
-      state.paused = true;
-      const src = state.nodes[state.activeNode];
-      const payload = packRwkvMigrationState(src);
-      src.dead = true;
-      renderStreamBox();
-      renderNodesAndMetrics();
-
-      const encoded = bytesToBase64Url(payload);
-      const beamUrl = `${window.location.origin}${window.location.pathname}#rwkv=${encoded}`;
-      state.lastBeamUrl = beamUrl;
-
-      const qr = renderQrSvg(beamUrl);
-      $('qrWrap').innerHTML = qr.svg;
-      $('qrMeta').textContent = `QR V${qr.version} (${qr.size}x${qr.size}) · ${payload.length} B payload · ${beamUrl.length} chars`;
-      $('btnOpenBeam').href = beamUrl;
-      $('qrModal').classList.add('is-open');
-    }
-
-    function tryRestoreFromHash() {
-      const hash = window.location.hash || '';
-      if (!hash.startsWith('#rwkv=')) return false;
+    document.getElementById('copyLinkBtn').addEventListener('click', async () => {
       try {
-        const b64 = hash.slice('#rwkv='.length).trim();
-        if (!b64) return false;
-        const payload = base64UrlToBytes(b64);
-        const restored = unpackRwkvMigrationState(state.nodes[0], payload);
-        state.activeNode = 0;
-        state.presetIdx = restored.presetIdx;
-        state.generatedLen = restored.generatedLen;
-        state.nextToken = restored.nextToken;
-        state.stepCount = restored.generatedLen;
-
-        const preset = state.presets[state.presetIdx];
-        const prefixLen = Math.min(preset.expected.length, preset.prompt.length + restored.generatedLen);
-        const alreadyGenerated = preset.expected.slice(preset.prompt.length, prefixLen);
-        state.segments = [{ type: 'prompt', text: preset.prompt }];
-        if (alreadyGenerated.length > 0) {
-          state.segments.push({ type: 'tok', node: 1, text: alreadyGenerated });
-          state.segments.push({ type: 'tick' });
-        }
-
-        $('beamBanner').classList.add('is-visible');
-        updateWkvBars(0);
-        renderStreamBox();
-        renderNodesAndMetrics();
-        return true;
-      } catch (err) {
-        console.error('Failed to restore #rwkv= hash:', err);
-        return false;
+        await navigator.clipboard.writeText(joinUrl);
+        const btn = document.getElementById('copyLinkBtn');
+        btn.textContent = 'Copied link';
+        setTimeout(() => { btn.textContent = 'Copy join link'; }, 1500);
+      } catch {
+        prompt('Copy join link:', joinUrl);
       }
-    }
-
-    async function boot() {
-      initWkvBars();
-
-      const [nssaRes, weightsRes, contRes] = await Promise.all([
-        fetch('/demos/rwkv/rwkv_tiny.nssa'),
-        fetch('/demos/rwkv/rwkv-weights.json'),
-        fetch('/os_cont_suspend.nssa'),
-      ]);
-      const nssaSrc = await nssaRes.text();
-      const weightsJson = await weightsRes.json();
-      const contSrc = await contRes.text();
-
-      state.weightsJson = weightsJson;
-      state.presets = weightsJson.presets;
-      state.dim = weightsJson.dim;
-      state.vocab = weightsJson.vocab;
-      state.charToId = new Map(weightsJson.vocabChars.map((c, idx) => [c, idx]));
-
-      const compiledRwkv = compileNssaToWasm(nssaSrc, { memoryMinPages: 4 });
-
-      for (let i = 0; i < 3; i++) {
-        const memory = new WebAssembly.Memory({ initial: 4 });
-        const { instance } = await WebAssembly.instantiate(compiledRwkv.wasmBytes, { env: { memory } });
-        const wView = new BigInt64Array(memory.buffer, WEIGHTS_BYTE_OFF, weightsJson.weights.length);
-        for (let k = 0; k < weightsJson.weights.length; k++) {
-          wView[k] = BigInt(weightsJson.weights[k]);
-        }
-        const contVm = await ContinuationWasmEngine.fromSource(contSrc);
-        state.nodes.push({
-          id: i,
-          memory,
-          rwkvReset: instance.exports.rwkv_reset,
-          rwkvStep: instance.exports.rwkv_step,
-          contVm,
-          dead: false,
-          tokensProduced: 0,
-        });
-      }
-      state.auditVm = await ContinuationWasmEngine.fromSource(contSrc);
-
-      const tabsEl = $('promptTabs');
-      tabsEl.innerHTML = '';
-      state.presets.forEach((p, idx) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'prompt-tab';
-        btn.textContent = p.prompt.trim();
-        btn.addEventListener('click', () => startPreset(idx));
-        tabsEl.appendChild(btn);
-      });
-
-      $('btnKill0').addEventListener('click', () => killNode(0));
-      $('btnKill1').addEventListener('click', () => killNode(1));
-      $('btnKill2').addEventListener('click', () => killNode(2));
-      $('btnReviveAll').addEventListener('click', reviveAllNodes);
-      $('btnRestart').addEventListener('click', () => {
-        reviveAllNodes();
-        startPreset(state.presetIdx);
-      });
-
-      $('btnAutoChaos').addEventListener('click', () => {
-        state.autoChaos = !state.autoChaos;
-        $('btnAutoChaos').textContent = `Auto-chaos: ${state.autoChaos ? 'ON' : 'OFF'}`;
-        $('btnAutoChaos').classList.toggle('is-on', state.autoChaos);
-      });
-
-      $('btnBeamQr').addEventListener('click', openQrBeam);
-      $('btnCloseQr').addEventListener('click', () => {
-        $('qrModal').classList.remove('is-open');
-        reviveAllNodes();
-        state.paused = false;
-        renderStreamBox();
-        renderNodesAndMetrics();
-      });
-
-      $('btnCopyBeam').addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(state.lastBeamUrl);
-          $('btnCopyBeam').textContent = 'Copied!';
-          setTimeout(() => { $('btnCopyBeam').textContent = 'Copy beam link'; }, 1200);
-        } catch {
-          $('btnCopyBeam').textContent = 'Copy failed';
-        }
-      });
-
-      $('btnReplayProof').addEventListener('click', () => {
-        const out = $('replayOut');
-        if (!state.hasSpentAuditToken) {
-          killNode(state.activeNode);
-        }
-        const doubled = state.auditVm.resume({
-          tokenId: 0,
-          capTicket: CAP_TICKET,
-          replyVal: 99n,
-        });
-        if (doubled.alreadyConsumed && doubled.result === CONT_ERRORS.ALREADY_CONSUMED) {
-          out.classList.add('is-blocked');
-          out.textContent = 'Blocked (-64 ERR_CONT_ALREADY_CONSUMED): zero duplicate token generation';
-        } else {
-          out.textContent = `Unexpected result: ${doubled.result}`;
-        }
-      });
-
-      $('btnTamperProof').addEventListener('click', async () => {
-        const out = $('tamperOut');
-        try {
-          const idxRes = await fetch('/store/index.json');
-          const storeIdx = await idxRes.json();
-          const first = storeIdx.items[0];
-          const entryRes = await fetch(`/store/${first.canonicalBlake3}`);
-          const entry = await entryRes.json();
-          const tampered = {
-            ...entry,
-            source: entry.source.includes('i64.add')
-              ? entry.source.replace('i64.add', 'i64.sub')
-              : `${entry.source}\nret 999\n`,
-          };
-          const check = verifyKernelStoreEntry(tampered, first.canonicalBlake3);
-          if (!check.ok && check.error.includes('E_STORE_TAMPER_DETECTED')) {
-            out.classList.add('is-blocked');
-            out.textContent = 'Blocked (E_STORE_TAMPER_DETECTED): tampered code rejected before WebAssembly compile';
-          } else {
-            out.textContent = `Unexpected check result: ${JSON.stringify(check)}`;
-          }
-        } catch (err) {
-          out.textContent = `Store check error: ${err.message}`;
-        }
-      });
-
-      if (!tryRestoreFromHash()) {
-        startPreset(0);
-      }
-
-      state.streamTimer = setInterval(stepStreamTick, STREAM_INTERVAL_MS);
-      state.chaosTimer = setInterval(() => {
-        if (state.autoChaos && !state.paused && state.generatedLen > 2 && state.nextToken !== 0) {
-          killNode(state.activeNode);
-        }
-      }, AUTO_CHAOS_INTERVAL_MS);
-    }
-
-    boot().catch((err) => {
-      $('streamBox').textContent = `Boot error: ${err.message}`;
-      console.error(err);
     });
+
+    document.getElementById('openTabBtn').addEventListener('click', () => {
+      window.open(joinUrl, '_blank', 'noopener');
+    });
+
+    // 3. Construct WebSocket relay URL cleanly (zero hardcoded http/https strings)
+    const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${wsProto}//${location.host}/ws/room/${roomId}`;
+
+    // 4. Load mandelbrot.nssa and start RoomClusterPeer
+    const mandelbrotSource = await fetch('./mandelbrot.nssa').then((r) => r.text());
+    const mandelbrotHash = computeAlphaNormalizedBlake3(mandelbrotSource).canonicalBlake3;
+    document.getElementById('kernelHashLine').textContent =
+      `mandelbrot.nssa BLAKE3: ${mandelbrotHash.slice(0, 16)}...`;
+
+    const peer = new RoomClusterPeer({
+      roomId,
+      wsUrl,
+      mandelbrotSource,
+      mandelbrotBlake3: mandelbrotHash,
+      onEvent: (ev) => {
+        if (ev.type === 'RELAY_STATUS') {
+          const pill = document.getElementById('relayPill');
+          const txt = document.getElementById('relayStatusText');
+          if (ev.connected) {
+            pill.classList.add('live');
+            txt.textContent = 'Relay connected (phone QR live)';
+          } else {
+            pill.classList.remove('live');
+            txt.textContent = 'Local multi-tab mode (open a 2nd tab)';
+          }
+        } else if (ev.type === 'ROSTER_UPDATED') {
+          renderRoster(ev.roster);
+        }
+      },
+    });
+
+    await peer.initLocalMandelbrot(mandelbrotSource, mandelbrotHash);
+    peer.start();
+    window.addEventListener('beforeunload', () => peer.stop());
+
+    function renderRoster(roster) {
+      document.getElementById('deviceCount').textContent = String(roster.length);
+      const tbody = document.getElementById('rosterBody');
+      tbody.innerHTML = roster
+        .map((n) => {
+          const rttLabel = n.isSelf ? 'local' : (n.rttMs === null ? '...' : `${n.rttMs} ms`);
+          const speedLabel = n.mpixels > 0 ? `${n.mpixels.toFixed(1)} Mp/s` : '--';
+          const tag = n.isSelf ? `${n.palette.label} (This device)` : n.palette.label;
+          return `<tr>
+            <td><span class="node-tag"><span class="node-swatch" style="background:${n.palette.color}"></span>${tag}</span></td>
+            <td>${n.platform}</td>
+            <td class="mono">${n.shortId}</td>
+            <td class="mono">${rttLabel}</td>
+            <td class="mono">${speedLabel}</td>
+            <td class="mono">${n.tilesExecuted}</td>
+          </tr>`;
+        })
+        .join('');
+    }
+
+    // 5. Mandelbrot Canvas Rendering
+    const canvas = document.getElementById('mandelbrotCanvas');
+    const ctx = canvas.getContext('2d');
+    const showBordersEl = document.getElementById('showBordersToggle');
+
+    function drawTile(tile) {
+      const img = new ImageData(new Uint8ClampedArray(tile.rgba), tile.tileW, tile.tileH);
+      ctx.putImageData(img, tile.px, tile.py);
+      if (showBordersEl.checked) {
+        ctx.strokeStyle = tile.palette.color;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(tile.px + 0.75, tile.py + 0.75, tile.tileW - 1.5, tile.tileH - 1.5);
+        ctx.fillStyle = tile.palette.color;
+        ctx.fillRect(tile.px + 2, tile.py + 2, 42, 13);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 9px ui-monospace, Menlo, monospace';
+        ctx.fillText(tile.palette.label, tile.px + 5, tile.py + 11.5);
+      }
+    }
+
+    async function renderFrame() {
+      if (isRendering) return;
+      isRendering = true;
+      lastRenderedTiles = [];
+      document.getElementById('viewportCoords').textContent =
+        `cx=${view.cx.toFixed(4)} cy=${view.cy.toFixed(4)} scale=${view.scale.toFixed(4)}`;
+      try {
+        const res = await peer.renderMandelbrotFrame({
+          cx: view.cx,
+          cy: view.cy,
+          scale: view.scale,
+          width: 512,
+          height: 320,
+          tileW: 64,
+          tileH: 64,
+          maxIter: 80,
+          onTile: (tile) => {
+            lastRenderedTiles.push(tile);
+            drawTile(tile);
+          },
+        });
+        document.getElementById('metricRenderMs').textContent = `${res.elapsedMs.toFixed(1)} ms`;
+        document.getElementById('metricLocalTiles').textContent = `${res.localTiles} / ${res.totalTiles}`;
+        document.getElementById('metricRemoteTiles').textContent = `${res.remoteTiles} / ${res.totalTiles}`;
+        const activeNodes = peer.getRoster().length;
+        const speedup = res.remoteTiles > 0 ? Math.min(activeNodes, 1 + res.remoteTiles / Math.max(1, res.localTiles)) : 1.0;
+        document.getElementById('metricSpeedup').textContent = `${speedup.toFixed(1)}x`;
+      } finally {
+        isRendering = false;
+      }
+    }
+
+    showBordersEl.addEventListener('change', () => {
+      for (const tile of lastRenderedTiles) drawTile(tile);
+    });
+
+    canvas.addEventListener('click', (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const nx = (ev.clientX - rect.left) / rect.width;
+      const ny = (ev.clientY - rect.top) / rect.height;
+      const aspect = canvas.height / canvas.width;
+      view.cx = view.cx + (nx - 0.5) * view.scale;
+      view.cy = view.cy + (ny - 0.5) * view.scale * aspect;
+      view.scale *= 0.5;
+      renderFrame();
+    });
+
+    canvas.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      view.scale = Math.min(4.0, view.scale * 2.0);
+      renderFrame();
+    });
+
+    document.getElementById('presetFull').addEventListener('click', () => {
+      view = { ...PRESETS.full };
+      renderFrame();
+    });
+    document.getElementById('presetSeahorse').addEventListener('click', () => {
+      view = { ...PRESETS.seahorse };
+      renderFrame();
+    });
+    document.getElementById('presetSpiral').addEventListener('click', () => {
+      view = { ...PRESETS.spiral };
+      renderFrame();
+    });
+    document.getElementById('zoomOutBtn').addEventListener('click', () => {
+      view.scale = Math.min(4.0, view.scale * 2.0);
+      renderFrame();
+    });
+    document.getElementById('rerenderBtn').addEventListener('click', () => renderFrame());
+
+    // 6. Segmented Mode Toggle
+    const tabFractal = document.getElementById('tabFractal');
+    const tabCustom = document.getElementById('tabCustom');
+    const panelFractal = document.getElementById('panelFractal');
+    const panelCustom = document.getElementById('panelCustom');
+
+    tabFractal.addEventListener('click', () => {
+      tabFractal.classList.add('active');
+      tabCustom.classList.remove('active');
+      tabFractal.setAttribute('aria-selected', 'true');
+      tabCustom.setAttribute('aria-selected', 'false');
+      panelFractal.classList.remove('hidden');
+      panelCustom.classList.add('hidden');
+    });
+
+    tabCustom.addEventListener('click', () => {
+      tabCustom.classList.add('active');
+      tabFractal.classList.remove('active');
+      tabCustom.setAttribute('aria-selected', 'true');
+      tabFractal.setAttribute('aria-selected', 'false');
+      panelCustom.classList.remove('hidden');
+      panelFractal.classList.add('hidden');
+      updateCustomHash();
+    });
+
+    // 7. Custom .nssa Cluster Execution
+    const customInput = document.getElementById('customNssaInput');
+    const customHashBadge = document.getElementById('customHashBadge');
+
+    function updateCustomHash() {
+      try {
+        const h = computeAlphaNormalizedBlake3(customInput.value).canonicalBlake3;
+        customHashBadge.textContent = `BLAKE3: ${h.slice(0, 16)}...`;
+      } catch {
+        customHashBadge.textContent = 'BLAKE3: (invalid syntax)';
+      }
+    }
+
+    customInput.addEventListener('input', updateCustomHash);
+    updateCustomHash();
+
+    document.getElementById('runCustomBtn').addEventListener('click', async () => {
+      const source = customInput.value;
+      const inputText = document.getElementById('customArgInput').value;
+      const tamper = document.getElementById('tamperToggle').checked;
+      const tbody = document.getElementById('customResultsBody');
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">Dispatching to all connected devices...</td></tr>';
+
+      const out = await peer.runCustomNssaAcrossCluster({ source, inputText, tamper });
+      tbody.innerHTML = out.results
+        .map((r) => {
+          const badge = r.ok && r.verified
+            ? '<span class="badge-ok">BLAKE3 Verified</span>'
+            : `<span class="badge-err">${r.error ? r.error.split(':')[0] : 'REJECTED'}</span>`;
+          const resCell = r.ok ? `<span class="mono">${r.result}</span>` : `<span class="mono muted">${r.error}</span>`;
+          const timeCell = r.ok ? `${(r.elapsedNs / 1000).toFixed(1)} us` : '--';
+          return `<tr>
+            <td><span class="node-tag"><span class="node-swatch" style="background:${r.palette.color}"></span>${r.platform}</span></td>
+            <td>${badge}</td>
+            <td>${resCell}</td>
+            <td class="mono">${r.wasmBytes} B</td>
+            <td class="mono">${timeCell}</td>
+          </tr>`;
+        })
+        .join('');
+    });
+
+    // Initial render
+    renderFrame();
   </script>
 </body>
 </html>

@@ -22,6 +22,8 @@ import {
   CONT_SLOT_BYTES,
   CONT_TAGS,
   ContinuationWasmEngine,
+  MandelbrotWasmWorker,
+  RoomClusterPeer,
   fetchAndCompileVerifiedStoreKernel,
   generatePeerEndpointId,
   verifyKernelStoreEntry,
@@ -370,10 +372,169 @@ async function main() {
     }
 
     assert.ok(totalKills >= 40, `Expected >= 40 mid-word kills across 8 presets, got ${totalKills}`);
-    console.log(`[PASS] 5/5 Offline QR SVG (V1..V15) + 3-node RWKV chaos-kill (8/8 presets 100% bit-identical, ${totalKills} mid-word kills, #rwkv= roundtrip, -64 replay blocked)`);
+    console.log(`[PASS] 5/6 Offline QR SVG (V1..V15) + 3-node RWKV chaos-kill (8/8 presets 100% bit-identical, ${totalKills} mid-word kills, #rwkv= roundtrip, -64 replay blocked)`);
   }
 
-  console.log(`\nALL 5 CHECKS PASSED in ${(performance.now() - t0).toFixed(1)} ms.`);
+  // 6. Real Multi-Device WASM Compute Cluster: mandelbrot.nssa -> wasm32 + 2-peer WebSocket room relay
+  //    (40-tile split, arbitrary .nssa execution, 1-bit wire tamper fail-closed, mid-render disconnect failover)
+  {
+    const mandelbrotSrc = fs.readFileSync(path.join(__dirname, 'join', 'mandelbrot.nssa'), 'utf8');
+    const worker = await MandelbrotWasmWorker.fromVerifiedSource(mandelbrotSrc);
+    assert.ok(worker.wasmBytes.length > 0 && worker.wasmBytes.length < 4096);
+    const singleTile = worker.renderTile({
+      x0Q16: Math.round(-2.0 * 65536),
+      y0Q16: Math.round(-1.2 * 65536),
+      dxQ16: Math.round((3.0 / 512) * 65536),
+      dyQ16: Math.round((2.4 / 320) * 65536),
+      tileW: 64,
+      tileH: 64,
+      maxIter: 80,
+    });
+    assert.equal(singleTile.rgba.length, 64 * 64 * 4);
+    assert.ok(singleTile.totalIters > 4096n, 'Mandelbrot tile must execute real iterations');
+    assert.equal(singleTile.rgba[3], 255, 'Alpha channel must be 255');
+
+    // Start real local Bun WebSocket room relay mirroring tools/noble-mesh-relay/worker.mjs
+    const rooms = new Map();
+    const relayServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req, srv) {
+        const url = new URL(req.url);
+        const m = url.pathname.match(/^\/ws\/room\/([a-zA-Z0-9_-]{2,32})$/);
+        if (m && srv.upgrade(req, { data: { roomId: m[1] } })) return undefined;
+        return new Response('Not Found', { status: 404 });
+      },
+      websocket: {
+        open(ws) {
+          const rid = ws.data.roomId;
+          if (!rooms.has(rid)) rooms.set(rid, new Set());
+          rooms.get(rid).add(ws);
+        },
+        message(ws, message) {
+          const set = rooms.get(ws.data.roomId);
+          if (!set) return;
+          for (const other of set) {
+            if (other !== ws) other.send(message);
+          }
+        },
+        close(ws) {
+          const set = rooms.get(ws.data.roomId);
+          if (set) set.delete(ws);
+        },
+      },
+    });
+
+    const wsUrl = `ws://127.0.0.1:${relayServer.port}/ws/room/verifyroom`;
+    const peerA = new RoomClusterPeer({
+      roomId: 'verifyroom',
+      wsUrl,
+      mandelbrotSource: mandelbrotSrc,
+      platform: 'PeerA macOS',
+      useBroadcastChannel: false,
+    });
+    const peerB = new RoomClusterPeer({
+      roomId: 'verifyroom',
+      wsUrl,
+      mandelbrotSource: mandelbrotSrc,
+      platform: 'PeerB iOS',
+      useBroadcastChannel: false,
+    });
+
+    try {
+      await peerA.initLocalMandelbrot();
+      await peerB.initLocalMandelbrot();
+      peerA.start();
+      peerB.start();
+
+      // Wait for real WebSocket handshake + roster discovery
+      const deadline = Date.now() + 3000;
+      while ((peerA.getRoster().length < 2 || peerB.getRoster().length < 2) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(peerA.getRoster().length, 2, 'Peer A must see Peer B over real WebSocket relay');
+      assert.equal(peerB.getRoster().length, 2, 'Peer B must see Peer A over real WebSocket relay');
+
+      // 6a. Split 40 Mandelbrot tiles across Peer A and Peer B
+      const seenTiles = new Set();
+      const frameRes = await peerA.renderMandelbrotFrame({
+        cx: -0.5,
+        cy: 0.0,
+        scale: 3.0,
+        width: 512,
+        height: 320,
+        tileW: 64,
+        tileH: 64,
+        maxIter: 80,
+        onTile: (t) => {
+          assert.equal(t.rgba.length, 64 * 64 * 4);
+          seenTiles.add(t.tileIdx);
+        },
+      });
+      assert.equal(frameRes.completedTiles, 40, 'All 40 Mandelbrot tiles must complete');
+      assert.equal(seenTiles.size, 40, 'Every tile index 0..39 must be rendered');
+      assert.equal(frameRes.localTiles, 20, 'Peer A must render 20 tiles locally');
+      assert.equal(frameRes.remoteTiles, 20, 'Peer B must render 20 tiles remotely over WebSocket');
+
+      // 6b. Execute user-edited arbitrary .nssa across both peers with BLAKE3 verification
+      const customSrc = `fn custom_poly(%x: i64) -> i64 {\n  %a = i64.mul %x, %x\n  %b = i64.add %a, 17\n  ret %b\n}\n`;
+      const execOk = await peerA.runCustomNssaAcrossCluster({
+        source: customSrc,
+        inputText: '12',
+        tamper: false,
+      });
+      assert.equal(execOk.results.length, 2, 'Both Peer A and Peer B must execute custom .nssa');
+      for (const r of execOk.results) {
+        assert.equal(r.ok, true);
+        assert.equal(r.verified, true);
+        assert.equal(r.result, '161'); // 12*12 + 17 = 161
+      }
+
+      // 6c. 1-bit wire tamper must fail closed on BOTH peers BEFORE WebAssembly compilation
+      const execTamper = await peerA.runCustomNssaAcrossCluster({
+        source: customSrc,
+        inputText: '12',
+        tamper: true,
+      });
+      assert.equal(execTamper.results.length, 2, 'Both peers must report tamper rejection');
+      for (const r of execTamper.results) {
+        assert.equal(r.ok, false);
+        assert.equal(r.verified, false);
+        assert.equal(r.wasmBytes, 0);
+        assert.ok(String(r.error).includes('E_STORE_TAMPER_DETECTED'));
+      }
+
+      // 6d. Mid-render disconnect failover: Peer B disconnects right as render begins -> 40/40 tiles, 0 blank
+      const failoverSeen = new Set();
+      const failoverPromise = peerA.renderMandelbrotFrame({
+        cx: -0.7436,
+        cy: 0.1318,
+        scale: 0.08,
+        width: 512,
+        height: 320,
+        tileW: 64,
+        tileH: 64,
+        maxIter: 80,
+        tileTimeoutMs: 500,
+        onTile: (t) => failoverSeen.add(t.tileIdx),
+      });
+      peerB.stop();
+      const failoverRes = await failoverPromise;
+      assert.equal(failoverRes.completedTiles, 40, 'Failover render must complete all 40/40 tiles');
+      assert.equal(failoverSeen.size, 40, 'Zero blank tiles allowed after Peer B disconnect');
+      assert.ok(failoverRes.failoverCount > 0, 'At least one in-flight tile must have failed over');
+
+      console.log(
+        `[PASS] 6/6 Real 2-peer WebSocket room relay: mandelbrot.nssa (${worker.wasmBytes.length} B wasm32), 20+20 tile split, custom .nssa verified (161), 1-bit tamper rejected, disconnect failover (${failoverRes.failoverCount} tiles recovered, 40/40 complete)`,
+      );
+    } finally {
+      peerA.stop();
+      peerB.stop();
+      relayServer.stop(true);
+    }
+  }
+
+  console.log(`\nALL 6 CHECKS PASSED in ${(performance.now() - t0).toFixed(1)} ms.`);
 }
 
 main().catch((err) => {

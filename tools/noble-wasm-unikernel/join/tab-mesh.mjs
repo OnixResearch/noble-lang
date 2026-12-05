@@ -512,3 +512,826 @@ export class TabMeshPeer {
     }
   }
 }
+
+// =============================================================================
+// Real Multi-Device WASM Compute Cluster (WebSocket Room Relay + BroadcastChannel)
+// =============================================================================
+
+export const NODE_PALETTE = Object.freeze([
+  { index: 0, label: 'Node 1', color: '#0047ab', tint: '#eef3fb' },
+  { index: 1, label: 'Node 2', color: '#047857', tint: '#ecfdf5' },
+  { index: 2, label: 'Node 3', color: '#b45309', tint: '#fffbeb' },
+  { index: 3, label: 'Node 4', color: '#6d28d9', tint: '#f5f3ff' },
+]);
+
+export function detectPlatformLabel() {
+  if (typeof navigator === 'undefined' || !navigator.userAgent) {
+    return typeof Bun !== 'undefined' ? 'Bun Runtime' : 'Node Runtime';
+  }
+  const ua = navigator.userAgent;
+  let os = 'Desktop';
+  if (/iPhone/i.test(ua)) os = 'iOS';
+  else if (/iPad/i.test(ua)) os = 'iPadOS';
+  else if (/Android/i.test(ua)) os = 'Android';
+  else if (/Mac OS X|Macintosh/i.test(ua)) os = 'macOS';
+  else if (/Windows/i.test(ua)) os = 'Windows';
+  else if (/Linux/i.test(ua)) os = 'Linux';
+
+  let browser = 'Browser';
+  if (/Edg\//i.test(ua)) browser = 'Edge';
+  else if (/Firefox\//i.test(ua)) browser = 'Firefox';
+  else if (/CriOS|Chrome\//i.test(ua)) browser = 'Chrome';
+  else if (/Safari\//i.test(ua)) browser = 'Safari';
+  return `${os} ${browser}`;
+}
+
+export function generateRoomId(length = 6) {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const bytes = new Uint8Array(length);
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i++) bytes[i] = (Date.now() + i * 73) & 0xff;
+  }
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return out;
+}
+
+export function bytesToBase64(bytes) {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+export function base64ToBytes(b64) {
+  if (typeof Buffer !== 'undefined') {
+    return new Uint8Array(Buffer.from(b64, 'base64'));
+  }
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/**
+ * Pure-WASM Mandelbrot tile renderer compiled from `mandelbrot.nssa`
+ * after client-side canonical BLAKE3 verification.
+ */
+export class MandelbrotWasmWorker {
+  constructor({ instance, memory, wasmBytes, canonicalBlake3 }) {
+    this.instance = instance;
+    this.memory = memory;
+    this.wasmBytes = wasmBytes;
+    this.canonicalBlake3 = canonicalBlake3;
+    this.fn = instance.exports.mandelbrot_tile;
+    if (typeof this.fn !== 'function') {
+      throw new Error('Missing export `mandelbrot_tile` in compiled wasm32 module');
+    }
+  }
+
+  static async fromVerifiedSource(source, expectedBlake3 = null) {
+    const expected = expectedBlake3 || computeAlphaNormalizedBlake3(source).canonicalBlake3;
+    const check = verifyKernelStoreEntry({ source }, expected);
+    if (!check.ok) {
+      throw new Error(check.error);
+    }
+    const compiled = compileNssaToWasm(source, { memoryMinPages: 2 });
+    if (!WebAssembly.validate(compiled.wasmBytes)) {
+      throw new Error('E_WASM_VALIDATE_FAILED: mandelbrot.nssa failed WebAssembly.validate');
+    }
+    const memory = new WebAssembly.Memory({ initial: 2 });
+    const { instance } = await WebAssembly.instantiate(compiled.wasmBytes, {
+      env: { memory },
+    });
+    return new MandelbrotWasmWorker({
+      instance,
+      memory,
+      wasmBytes: compiled.wasmBytes,
+      canonicalBlake3: check.canonicalBlake3,
+    });
+  }
+
+  renderTile({ x0Q16, y0Q16, dxQ16, dyQ16, tileW = 64, tileH = 64, maxIter = 80, nodeColorId = 0 }) {
+    const params = new BigInt64Array(this.memory.buffer, 0, 16);
+    params[0] = BigInt(x0Q16);
+    params[1] = BigInt(y0Q16);
+    params[2] = BigInt(dxQ16);
+    params[3] = BigInt(dyQ16);
+    params[4] = BigInt(tileW);
+    params[5] = BigInt(tileH);
+    params[6] = BigInt(maxIter);
+    params[7] = BigInt(nodeColorId);
+    const outOff = 256;
+    const t0 = performance.now();
+    const totalIters = BigInt(this.fn(0, outOff));
+    const elapsedMs = performance.now() - t0;
+    const byteLen = tileW * tileH * 4;
+    const rgba = new Uint8Array(this.memory.buffer.slice(outOff, outOff + byteLen));
+    return { rgba, totalIters, elapsedMs };
+  }
+
+  benchmarkMpixelsPerSec() {
+    const res = this.renderTile({
+      x0Q16: Math.round(-2.0 * 65536),
+      y0Q16: Math.round(-1.2 * 65536),
+      dxQ16: Math.round((3.0 / 512) * 65536),
+      dyQ16: Math.round((2.4 / 320) * 65536),
+      tileW: 64,
+      tileH: 64,
+      maxIter: 80,
+      nodeColorId: 0,
+    });
+    const sec = Math.max(res.elapsedMs / 1000, 0.00005);
+    return (64 * 64) / sec / 1e6;
+  }
+}
+
+/**
+ * Verifies canonical BLAKE3 of arbitrary `.nssa` source BEFORE compiling to `wasm32`
+ * and executing on this device's CPU. Fails closed on any 1-bit tamper.
+ */
+export async function executeVerifiedCustomNssa({ source, expectedBlake3, inputText = 'noble-mesh' }) {
+  const check = verifyKernelStoreEntry({ source }, expectedBlake3);
+  if (!check.ok) {
+    return {
+      ok: false,
+      verified: false,
+      error: check.error,
+      result: null,
+      elapsedNs: 0,
+      wasmBytes: 0,
+      canonicalBlake3: check.computed || null,
+    };
+  }
+  try {
+    const compiled = compileNssaToWasm(source);
+    if (!WebAssembly.validate(compiled.wasmBytes)) {
+      return {
+        ok: false,
+        verified: false,
+        error: 'E_WASM_VALIDATE_FAILED: compiled module failed WebAssembly.validate',
+        result: null,
+        elapsedNs: 0,
+        wasmBytes: compiled.wasmBytes.length,
+        canonicalBlake3: check.canonicalBlake3,
+      };
+    }
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const { instance } = await WebAssembly.instantiate(compiled.wasmBytes, {
+      env: { memory },
+    });
+    const fnName =
+      (compiled.fnName && typeof instance.exports[compiled.fnName] === 'function' ? compiled.fnName : null) ||
+      Object.keys(instance.exports).find((k) => typeof instance.exports[k] === 'function');
+    const fn = fnName ? instance.exports[fnName] : null;
+    if (typeof fn !== 'function') {
+      throw new Error('No exported function found in compiled wasm32 module');
+    }
+    const encoded = new TextEncoder().encode(String(inputText ?? ''));
+    const memView = new Uint8Array(memory.buffer);
+    memView.set(encoded.subarray(0, 4096), 0);
+
+    const t0 = performance.now();
+    let res;
+    if (fn.length === 2) {
+      // e.g. fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64
+      const firstIsBuf = /\(\s*buf(?:\.u8)?\s+/.test(source);
+      if (firstIsBuf) {
+        res = fn(0, BigInt(encoded.length));
+      } else {
+        const parsed = BigInt(parseInt(String(inputText), 10) || encoded.length);
+        res = fn(parsed, BigInt(encoded.length));
+      }
+    } else if (fn.length === 1) {
+      const parsed = /^-?\d+$/.test(String(inputText).trim())
+        ? BigInt(String(inputText).trim())
+        : BigInt(encoded.length);
+      res = fn(parsed);
+    } else {
+      res = fn();
+    }
+    const elapsedNs = Math.max(1, Math.round((performance.now() - t0) * 1e6));
+    return {
+      ok: true,
+      verified: true,
+      fnName,
+      result: String(res),
+      elapsedNs,
+      wasmBytes: compiled.wasmBytes.length,
+      canonicalBlake3: check.canonicalBlake3,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      verified: true,
+      error: String(err?.message || err),
+      result: null,
+      elapsedNs: 0,
+      wasmBytes: 0,
+      canonicalBlake3: check.canonicalBlake3,
+    };
+  }
+}
+
+/**
+ * Real Multi-Device Room Cluster Peer.
+ * Connects over BOTH a WebSocket room relay (`/ws/room/<roomId>`) and local
+ * `BroadcastChannel('noble-mesh-room-' + roomId)` with zero simulated/fake peers.
+ */
+export class RoomClusterPeer {
+  constructor({
+    roomId,
+    wsUrl = null,
+    mandelbrotSource = null,
+    mandelbrotBlake3 = null,
+    platform = detectPlatformLabel(),
+    onEvent = null,
+    useBroadcastChannel = true,
+  }) {
+    this.roomId = roomId;
+    this.wsUrl = wsUrl;
+    this.platform = platform;
+    this.onEvent = typeof onEvent === 'function' ? onEvent : () => {};
+    this.useBroadcastChannel = useBroadcastChannel;
+    this.identity = generatePeerEndpointId();
+    this.mandelbrotSource = mandelbrotSource;
+    this.mandelbrotBlake3 = mandelbrotBlake3 || (mandelbrotSource ? computeAlphaNormalizedBlake3(mandelbrotSource).canonicalBlake3 : null);
+    this._mandelbrotCache = new Map();
+    this.localMpixelsPerSec = 0;
+    this.localTilesExecuted = 0;
+
+    this.peers = new Map();
+    this._nextColorSlot = 1;
+    this.channel = null;
+    this.ws = null;
+    this.relayConnected = false;
+    this._pingTimer = null;
+    this._pendingTiles = new Map();
+    this._pendingExecs = new Map();
+    this._jobSeq = 0;
+  }
+
+  async initLocalMandelbrot(source = this.mandelbrotSource, expectedBlake3 = this.mandelbrotBlake3) {
+    if (!source) return null;
+    const hash = expectedBlake3 || computeAlphaNormalizedBlake3(source).canonicalBlake3;
+    this.mandelbrotSource = source;
+    this.mandelbrotBlake3 = hash;
+    let worker = this._mandelbrotCache.get(hash);
+    if (!worker) {
+      worker = await MandelbrotWasmWorker.fromVerifiedSource(source, hash);
+      this._mandelbrotCache.set(hash, worker);
+    }
+    this.localMpixelsPerSec = worker.benchmarkMpixelsPerSec();
+    return worker;
+  }
+
+  start() {
+    if (this.useBroadcastChannel && typeof globalThis.BroadcastChannel === 'function') {
+      this.channel = new globalThis.BroadcastChannel(`noble-mesh-room-${this.roomId}`);
+      this.channel.onmessage = (ev) => this._handleEnvelope(ev.data, 'tab');
+    }
+    if (this.wsUrl && typeof globalThis.WebSocket === 'function') {
+      this._connectWs(this.wsUrl);
+    }
+    this._sendAll({
+      type: 'HELLO',
+      platform: this.platform,
+      mpixels: this.localMpixelsPerSec,
+    });
+    this._pingTimer = setInterval(() => {
+      this._prunePeers();
+      this._sendAll({ type: 'PING', sentAt: Date.now() });
+    }, 3000);
+    this._emitRoster();
+  }
+
+  stop() {
+    if (this._pingTimer) {
+      clearInterval(this._pingTimer);
+      this._pingTimer = null;
+    }
+    this._sendAll({ type: 'BYE' });
+    if (this.channel) {
+      try { this.channel.close(); } catch { /* ignore */ }
+      this.channel = null;
+    }
+    if (this.ws) {
+      try { this.ws.close(); } catch { /* ignore */ }
+      this.ws = null;
+    }
+    this.relayConnected = false;
+  }
+
+  _connectWs(url) {
+    try {
+      const ws = new globalThis.WebSocket(url);
+      this.ws = ws;
+      ws.onopen = () => {
+        this.relayConnected = true;
+        this.onEvent({ type: 'RELAY_STATUS', connected: true, wsUrl: url });
+        this._sendWs({
+          type: 'HELLO',
+          platform: this.platform,
+          mpixels: this.localMpixelsPerSec,
+        });
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data));
+          this._handleEnvelope(msg, 'ws');
+        } catch {
+          // ignore malformed frames
+        }
+      };
+      ws.onerror = () => {
+        if (this.relayConnected) {
+          this.relayConnected = false;
+          this.onEvent({ type: 'RELAY_STATUS', connected: false, wsUrl: url });
+        }
+      };
+      ws.onclose = () => {
+        this.relayConnected = false;
+        this.onEvent({ type: 'RELAY_STATUS', connected: false, wsUrl: url });
+      };
+    } catch {
+      this.relayConnected = false;
+      this.onEvent({ type: 'RELAY_STATUS', connected: false, wsUrl: url });
+    }
+  }
+
+  _wrap(body) {
+    return {
+      ...body,
+      roomId: this.roomId,
+      from: this.identity.endpointId,
+      shortId: this.identity.shortId,
+      ts: Date.now(),
+    };
+  }
+
+  _sendTab(body) {
+    if (!this.channel) return;
+    try {
+      this.channel.postMessage(this._wrap(body));
+    } catch {
+      // ignore closed channel
+    }
+  }
+
+  _sendWs(body) {
+    if (!this.ws || this.ws.readyState !== 1) return;
+    try {
+      this.ws.send(JSON.stringify(this._wrap(body)));
+    } catch {
+      // ignore closed socket
+    }
+  }
+
+  _sendAll(body) {
+    this._sendTab(body);
+    this._sendWs(body);
+  }
+
+  getRoster() {
+    const selfEntry = {
+      endpointId: this.identity.endpointId,
+      shortId: this.identity.shortId,
+      isSelf: true,
+      platform: this.platform,
+      transport: 'local',
+      rttMs: 0,
+      mpixels: this.localMpixelsPerSec,
+      tilesExecuted: this.localTilesExecuted,
+      palette: NODE_PALETTE[0],
+    };
+    const remotes = Array.from(this.peers.values());
+    return [selfEntry, ...remotes];
+  }
+
+  _emitRoster() {
+    this.onEvent({ type: 'ROSTER_UPDATED', roster: this.getRoster() });
+  }
+
+  _prunePeers() {
+    const cutoff = Date.now() - 12000;
+    let changed = false;
+    for (const [id, info] of this.peers.entries()) {
+      if (info.lastSeen < cutoff) {
+        this.peers.delete(id);
+        this._failoverPeerTiles(id);
+        changed = true;
+      }
+    }
+    if (changed) this._emitRoster();
+  }
+
+  _upsertPeer(msg, transport) {
+    if (!msg.from || msg.from === this.identity.endpointId) return null;
+    const existing = this.peers.get(msg.from);
+    if (existing) {
+      existing.lastSeen = Date.now();
+      if (msg.platform) existing.platform = msg.platform;
+      if (typeof msg.mpixels === 'number' && msg.mpixels > 0) existing.mpixels = msg.mpixels;
+      if (transport === 'ws' || existing.transport !== 'ws') existing.transport = transport;
+      return existing;
+    }
+    const slot = this._nextColorSlot++;
+    const palette = NODE_PALETTE[slot % NODE_PALETTE.length];
+    const peer = {
+      endpointId: msg.from,
+      shortId: msg.shortId || String(msg.from).slice(0, 12),
+      isSelf: false,
+      platform: msg.platform || 'Remote Device',
+      transport,
+      rttMs: null,
+      mpixels: typeof msg.mpixels === 'number' ? msg.mpixels : 0,
+      tilesExecuted: 0,
+      palette: { ...palette, label: `Node ${slot + 1}` },
+      lastSeen: Date.now(),
+    };
+    this.peers.set(msg.from, peer);
+    this._emitRoster();
+    return peer;
+  }
+
+  async _handleEnvelope(msg, transport) {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.from === this.identity.endpointId) return;
+    if (msg.roomId && msg.roomId !== this.roomId) return;
+
+    if (msg.type === 'BYE') {
+      if (this.peers.delete(msg.from)) {
+        this._failoverPeerTiles(msg.from);
+        this._emitRoster();
+      }
+      return;
+    }
+
+    const peer = this._upsertPeer(msg, transport);
+
+    if (msg.type === 'HELLO') {
+      this._sendAll({
+        type: 'HELLO_ACK',
+        to: msg.from,
+        platform: this.platform,
+        mpixels: this.localMpixelsPerSec,
+      });
+      this._sendAll({ type: 'PING', to: msg.from, sentAt: Date.now() });
+    } else if (msg.type === 'HELLO_ACK') {
+      if (!msg.to || msg.to === this.identity.endpointId) {
+        this._sendAll({ type: 'PING', to: msg.from, sentAt: Date.now() });
+      }
+    } else if (msg.type === 'PING') {
+      if (!msg.to || msg.to === this.identity.endpointId) {
+        this._sendAll({ type: 'PONG', to: msg.from, sentAt: msg.sentAt });
+      }
+    } else if (msg.type === 'PONG') {
+      if (msg.to === this.identity.endpointId && peer && typeof msg.sentAt === 'number') {
+        peer.rttMs = Math.max(0, Date.now() - msg.sentAt);
+        this._emitRoster();
+      }
+    } else if (msg.type === 'TILE_REQ') {
+      if (msg.to !== this.identity.endpointId) return;
+      try {
+        let worker = this._mandelbrotCache.get(msg.mandelbrotBlake3);
+        if (!worker) {
+          worker = await MandelbrotWasmWorker.fromVerifiedSource(msg.mandelbrotSource, msg.mandelbrotBlake3);
+          this._mandelbrotCache.set(msg.mandelbrotBlake3, worker);
+        }
+        const rendered = worker.renderTile({
+          x0Q16: msg.x0Q16,
+          y0Q16: msg.y0Q16,
+          dxQ16: msg.dxQ16,
+          dyQ16: msg.dyQ16,
+          tileW: msg.tileW,
+          tileH: msg.tileH,
+          maxIter: msg.maxIter,
+          nodeColorId: msg.nodeColorId || 0,
+        });
+        this.localTilesExecuted += 1;
+        this._sendAll({
+          type: 'TILE_RES',
+          to: msg.from,
+          jobId: msg.jobId,
+          tileIdx: msg.tileIdx,
+          rgbaB64: bytesToBase64(rendered.rgba),
+          totalIters: String(rendered.totalIters),
+          elapsedMs: rendered.elapsedMs,
+        });
+        this._emitRoster();
+      } catch (err) {
+        this._sendAll({
+          type: 'TILE_RES',
+          to: msg.from,
+          jobId: msg.jobId,
+          tileIdx: msg.tileIdx,
+          error: String(err?.message || err),
+        });
+      }
+    } else if (msg.type === 'TILE_RES') {
+      if (msg.to !== this.identity.endpointId) return;
+      const key = `${msg.jobId}:${msg.tileIdx}`;
+      const pending = this._pendingTiles.get(key);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this._pendingTiles.delete(key);
+      if (msg.error) {
+        pending.reject(new Error(msg.error));
+      } else {
+        if (peer) {
+          peer.tilesExecuted += 1;
+          this._emitRoster();
+        }
+        pending.resolve({
+          rgba: base64ToBytes(msg.rgbaB64),
+          totalIters: BigInt(msg.totalIters || '0'),
+          elapsedMs: Number(msg.elapsedMs || 0),
+          workerId: msg.from,
+        });
+      }
+    } else if (msg.type === 'EXEC_NSSA_REQ') {
+      const execRes = await executeVerifiedCustomNssa({
+        source: msg.source,
+        expectedBlake3: msg.expectedBlake3,
+        inputText: msg.inputText,
+      });
+      this._sendAll({
+        type: 'EXEC_NSSA_RES',
+        to: msg.from,
+        execId: msg.execId,
+        platform: this.platform,
+        ...execRes,
+      });
+    } else if (msg.type === 'EXEC_NSSA_RES') {
+      if (msg.to !== this.identity.endpointId) return;
+      const collector = this._pendingExecs.get(msg.execId);
+      if (collector) {
+        collector.onResponse({
+          endpointId: msg.from,
+          shortId: msg.shortId || String(msg.from).slice(0, 12),
+          platform: msg.platform || (peer ? peer.platform : 'Remote Device'),
+          palette: peer ? peer.palette : NODE_PALETTE[1],
+          ok: Boolean(msg.ok),
+          verified: Boolean(msg.verified),
+          result: msg.result,
+          error: msg.error || null,
+          elapsedNs: Number(msg.elapsedNs || 0),
+          wasmBytes: Number(msg.wasmBytes || 0),
+        });
+      }
+    }
+  }
+
+  _failoverPeerTiles(peerId) {
+    for (const [key, pending] of this._pendingTiles.entries()) {
+      if (pending.assignedPeerId === peerId) {
+        clearTimeout(pending.timer);
+        this._pendingTiles.delete(key);
+        pending.reject(new Error(`Peer ${peerId.slice(0, 12)} disconnected mid-render`));
+      }
+    }
+  }
+
+  /**
+   * Splits a Mandelbrot frame (default 512x320 = 40 tiles of 64x64) across ALL
+   * real connected devices with automatic 1.5s timeout + disconnect failover.
+   */
+  async renderMandelbrotFrame({
+    cx = -0.5,
+    cy = 0.0,
+    scale = 3.0,
+    width = 512,
+    height = 320,
+    tileW = 64,
+    tileH = 64,
+    maxIter = 80,
+    tileTimeoutMs = 1500,
+    onTile = null,
+  } = {}) {
+    const localWorker = await this.initLocalMandelbrot();
+    if (!localWorker) {
+      throw new Error('Mandelbrot worker not initialized');
+    }
+    const jobId = `job-${++this._jobSeq}-${Date.now()}`;
+    const cols = Math.floor(width / tileW);
+    const rows = Math.floor(height / tileH);
+    const totalTiles = cols * rows;
+    const aspect = height / width;
+    const spanX = scale;
+    const spanY = scale * aspect;
+    const minX = cx - spanX / 2;
+    const minY = cy - spanY / 2;
+    const dx = spanX / width;
+    const dy = spanY / height;
+    const dxQ16 = Math.round(dx * 65536);
+    const dyQ16 = Math.round(dy * 65536);
+
+    const roster = this.getRoster();
+    const t0 = performance.now();
+    let localTiles = 0;
+    let remoteTiles = 0;
+    let failoverCount = 0;
+    const perNodeCounts = new Map();
+    for (const node of roster) perNodeCounts.set(node.endpointId, 0);
+
+    const executeLocalTile = (tile) => {
+      const rendered = localWorker.renderTile({
+        x0Q16: tile.x0Q16,
+        y0Q16: tile.y0Q16,
+        dxQ16,
+        dyQ16,
+        tileW,
+        tileH,
+        maxIter,
+        nodeColorId: 0,
+      });
+      this.localTilesExecuted += 1;
+      localTiles += 1;
+      perNodeCounts.set(this.identity.endpointId, (perNodeCounts.get(this.identity.endpointId) || 0) + 1);
+      const out = {
+        ...tile,
+        rgba: rendered.rgba,
+        totalIters: rendered.totalIters,
+        elapsedMs: rendered.elapsedMs,
+        workerId: this.identity.endpointId,
+        palette: NODE_PALETTE[0],
+        isRemote: false,
+      };
+      if (typeof onTile === 'function') onTile(out);
+      return out;
+    };
+
+    const dispatchRemoteTile = (tile, targetPeer) => {
+      return new Promise((resolve, reject) => {
+        const key = `${jobId}:${tile.tileIdx}`;
+        const timer = setTimeout(() => {
+          this._pendingTiles.delete(key);
+          reject(new Error(`Tile ${tile.tileIdx} timed out on ${targetPeer.shortId}`));
+        }, tileTimeoutMs);
+        this._pendingTiles.set(key, {
+          assignedPeerId: targetPeer.endpointId,
+          timer,
+          resolve,
+          reject,
+        });
+        this._sendAll({
+          type: 'TILE_REQ',
+          to: targetPeer.endpointId,
+          jobId,
+          tileIdx: tile.tileIdx,
+          col: tile.col,
+          row: tile.row,
+          x0Q16: tile.x0Q16,
+          y0Q16: tile.y0Q16,
+          dxQ16,
+          dyQ16,
+          tileW,
+          tileH,
+          maxIter,
+          nodeColorId: targetPeer.palette.index,
+          mandelbrotSource: this.mandelbrotSource,
+          mandelbrotBlake3: this.mandelbrotBlake3,
+        });
+      });
+    };
+
+    const tiles = [];
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const tileIdx = row * cols + col;
+        const x0 = minX + col * tileW * dx;
+        const y0 = minY + row * tileH * dy;
+        tiles.push({
+          tileIdx,
+          col,
+          row,
+          px: col * tileW,
+          py: row * tileH,
+          tileW,
+          tileH,
+          x0Q16: Math.round(x0 * 65536),
+          y0Q16: Math.round(y0 * 65536),
+        });
+      }
+    }
+
+    const tasks = tiles.map(async (tile, idx) => {
+      const target = roster[idx % roster.length];
+      if (target.isSelf) {
+        return executeLocalTile(tile);
+      }
+      try {
+        const res = await dispatchRemoteTile(tile, target);
+        remoteTiles += 1;
+        perNodeCounts.set(target.endpointId, (perNodeCounts.get(target.endpointId) || 0) + 1);
+        const out = {
+          ...tile,
+          rgba: res.rgba,
+          totalIters: res.totalIters,
+          elapsedMs: res.elapsedMs,
+          workerId: target.endpointId,
+          palette: target.palette,
+          isRemote: true,
+        };
+        if (typeof onTile === 'function') onTile(out);
+        return out;
+      } catch {
+        // Automatic failover to local surviving node: zero blank tiles.
+        failoverCount += 1;
+        return executeLocalTile(tile);
+      }
+    });
+
+    const completed = await Promise.all(tasks);
+    const elapsedMs = performance.now() - t0;
+    this._emitRoster();
+    return {
+      jobId,
+      totalTiles,
+      completedTiles: completed.length,
+      localTiles,
+      remoteTiles,
+      failoverCount,
+      elapsedMs,
+      perNodeCounts,
+    };
+  }
+
+  /**
+   * Broadcasts user-edited `.nssa` source + canonical BLAKE3 hash to all connected
+   * real devices. Every peer verifies BLAKE3 BEFORE compiling to wasm32.
+   */
+  async runCustomNssaAcrossCluster({
+    source,
+    expectedBlake3 = null,
+    inputText = 'noble-mesh',
+    tamper = false,
+    timeoutMs = 2500,
+  }) {
+    const canonical = expectedBlake3 || computeAlphaNormalizedBlake3(source).canonicalBlake3;
+    let wireSource = source;
+    if (tamper) {
+      wireSource = source.includes('i64.add')
+        ? source.replace('i64.add', 'i64.sub')
+        : source.includes('i64.mul')
+          ? source.replace('i64.mul', 'i64.xor')
+          : `${source}\n// tamper-bit\nret 999\n`;
+    }
+
+    const localRes = await executeVerifiedCustomNssa({
+      source: wireSource,
+      expectedBlake3: canonical,
+      inputText,
+    });
+    const results = [
+      {
+        endpointId: this.identity.endpointId,
+        shortId: this.identity.shortId,
+        platform: `${this.platform} (This device)`,
+        palette: NODE_PALETTE[0],
+        ...localRes,
+      },
+    ];
+
+    const remoteIds = Array.from(this.peers.keys());
+    if (remoteIds.length === 0) {
+      return { canonicalBlake3: canonical, tampered: tamper, results };
+    }
+
+    const execId = `exec-${++this._jobSeq}-${Date.now()}`;
+    await new Promise((resolve) => {
+      const received = new Set();
+      const timer = setTimeout(() => {
+        this._pendingExecs.delete(execId);
+        resolve();
+      }, timeoutMs);
+      this._pendingExecs.set(execId, {
+        onResponse: (row) => {
+          if (received.has(row.endpointId)) return;
+          received.add(row.endpointId);
+          results.push(row);
+          if (received.size >= remoteIds.length) {
+            clearTimeout(timer);
+            this._pendingExecs.delete(execId);
+            resolve();
+          }
+        },
+      });
+      this._sendAll({
+        type: 'EXEC_NSSA_REQ',
+        execId,
+        source: wireSource,
+        expectedBlake3: canonical,
+        inputText,
+      });
+    });
+
+    return { canonicalBlake3: canonical, tampered: tamper, results };
+  }
+}

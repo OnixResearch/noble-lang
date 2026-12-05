@@ -1,0 +1,16 @@
+name = "noble-mesh-relay"
+main = "worker.mjs"
+compatibility_date = "2025-02-01"
+
+[[routes]]
+pattern = "noble-lang.org/ws/*"
+zone_name = "noble-lang.org"
+
+[durable_objects]
+bindings = [
+  { name = "MESH_ROOM", class_name = "MeshRoom" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MeshRoom"]
