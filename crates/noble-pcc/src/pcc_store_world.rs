@@ -3641,12 +3641,18 @@ pub fn compute_store_world_semantics_blake3(proof_dir: &Path) -> Result<String, 
     read_and_hash_store_world_semantics_snapshot(proof_dir).map(|(hash, _)| hash)
 }
 
-fn format_lean_byte_chunks(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
+fn format_lean_byte_chunk_slice(chunks: &[&[u8]]) -> String {
+    if chunks.is_empty() {
         return "[]".to_string();
     }
+    if chunks.len() > 128 {
+        let mid = chunks.len() / 2;
+        let left = format_lean_byte_chunk_slice(&chunks[..mid]);
+        let right = format_lean_byte_chunk_slice(&chunks[mid..]);
+        return format!("({left} ++\n{right})");
+    }
     let mut out = String::from("[\n");
-    for (ci, chunk) in bytes.chunks(STORE_WORLD_LEAN_CHUNK_BYTES).enumerate() {
+    for (ci, chunk) in chunks.iter().enumerate() {
         if ci > 0 {
             out.push_str(",\n");
         }
@@ -3661,6 +3667,14 @@ fn format_lean_byte_chunks(bytes: &[u8]) -> String {
     }
     out.push_str("\n]");
     out
+}
+
+fn format_lean_byte_chunks(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "[]".to_string();
+    }
+    let chunks: Vec<&[u8]> = bytes.chunks(STORE_WORLD_LEAN_CHUNK_BYTES).collect();
+    format_lean_byte_chunk_slice(&chunks)
 }
 
 fn fmt_lean_sw_stmt(stmt: &StoreWorldStmt, out: &mut String, indent: usize) {
@@ -4136,11 +4150,19 @@ fn emit_consumer_owned_sw_callee_binding(
          \x20\x20\x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
          \x20\x20\x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
          \x20\x20\x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
-         \x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ childContract.calleeStackBytes) :=\n\
-         \x20\x20{} {target_offset} ymmInit zmmHiInit kInit\n\n",
+         \x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ childContract.calleeStackBytes) := by\n\
+         \x20\x20have hb := sw_callee_binding_{tag} ymmInit zmmHiInit kInit\n\
+         \x20\x20have hraw := {} {target_offset} ymmInit zmmHiInit kInit\n\
+         \x20\x20have hprog : {}.swParsedProg = swChildProg_{tag} := rfl\n\
+         \x20\x20have hcal : {}.swLinkedCallees ymmInit zmmHiInit kInit = swChildLinkedCallees_{tag} ymmInit zmmHiInit kInit := rfl\n\
+         \x20\x20dsimp only at hb hraw ⊢\n\
+         \x20\x20rw [hb.2.2.1, hb.2.2.2.1, hb.2.2.2.2.1, hb.2.2.2.2.2, hprog, hcal] at hraw\n\
+         \x20\x20exact hraw\n\n",
         rec.raw_text_blake3,
         rec.arity,
         canon_ids.lean_contract_theorem(),
+        canon_ids.lean_module(),
+        canon_ids.lean_module(),
     ));
     binding_theorems.push(universal_res_thm);
     Ok(())
@@ -4195,7 +4217,7 @@ fn render_store_world_pcc_lean_module_inner(
     out.push_str("open X86_64Avx2Sem\n");
     out.push_str("open X86_64CallLinkSem\n");
     out.push_str("open X86_64StoreWorldSem\n\n");
-    out.push_str("set_option maxRecDepth 32768\n");
+    out.push_str("set_option maxRecDepth 65536\n");
     out.push_str("set_option maxHeartbeats 16000000\n\n");
 
     // When exporting a reusable `--register-store` callee module, scope all internal helper
