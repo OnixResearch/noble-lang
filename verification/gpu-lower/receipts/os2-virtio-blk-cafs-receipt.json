@@ -1,0 +1,1429 @@
+{
+  "schema": "noble-os2-virtio-blk-cafs-receipt/v1",
+  "milestone": "OS-2",
+  "status": "PASS",
+  "git_commit": "613bb441ca1d6c2b33bc01c8f291baf80fb20a81",
+  "git_dirty": false,
+  "noble_pcc_sha256": "c4f64c5ddde65e73486fe24b986e2ff37e7859ded32b05470be117a4da13922d",
+  "noble_lower_sha256": "299d1acefc0749576fd810ee7d97d4fd5eededaf16e09ec663abe7df00eb2cee",
+  "generated_at_utc": "2026-12-05T07:25:36.192Z",
+  "total_wall_ms": 1700639.3,
+  "host_environment": {
+    "kvm_available": true,
+    "cloud_hypervisor_version": "cloud-hypervisor v54.0.0",
+    "qemu_version": "QEMU emulator version 11.1.2",
+    "tap_interface": "tap0",
+    "guest_ip_chv": "172.16.2.54",
+    "ch_disk_args": "path=<img>,image_type=raw",
+    "qemu_disk_args": "-drive file=<img>,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-legacy=on",
+    "disk_size_bytes": 4194304,
+    "disk_sectors": 8192,
+    "proof_dir_olean_count": 0
+  },
+  "stage1_verus_tcb_core": {
+    "script": "scripts/verify-verus.sh",
+    "verified_count": 194,
+    "errors_count": 0,
+    "wall_ms": 2333.749,
+    "modules": [
+      "crates/noble-pcc-core/src/cap_arena.rs",
+      "crates/noble-pcc-core/src/elf64_loader.rs",
+      "crates/noble-pcc-core/src/interval_math.rs",
+      "crates/noble-pcc-core/src/extent_math.rs",
+      "crates/noble-pcc-core/src/linear_ring.rs",
+      "crates/noble-pcc-core/src/ca_fs.rs",
+      "crates/noble-pcc-core/src/lib.rs"
+    ]
+  },
+  "stage2_noble_os_pvh_builds": {
+    "resp_cmd_router_text_blake3": "3eeb90c9416a6f5f5bf1a64445569cca23e47c9c04e999e47657d2a9869da1a7",
+    "cloud_hypervisor": {
+      "schema": "noble-os-pvh/v1",
+      "mode": "noble-os",
+      "guest_ip": "172.16.2.54",
+      "gateway_ip": "172.16.2.1",
+      "c_opt_flag": "-O2",
+      "elf_size_bytes": 131224,
+      "elf_blake3": "6aa0debddfd7c196640c05a6a1ee9c8f68d46beea731e2271d908682b57badbe",
+      "verified_kernels_count": 9,
+      "verified_exec_bytes": 4954,
+      "verified_section_bytes": 8192,
+      "verified_section_vaddr": "0x00216000",
+      "wx_pt_load_count": 0,
+      "readelf_audit": {
+        "pt_load_lines": [
+          "LOAD           0x001000 0x0000000000200000 0x0000000000200000 0x018000 0x018000 R E 0x1000",
+          "LOAD           0x019000 0x0000000000218000 0x0000000000218000 0x002b88 0x002b88 R   0x1000",
+          "LOAD           0x01c000 0x000000000021b000 0x000000000021b000 0x000010 0x515000 RW  0x1000"
+        ],
+        "wx_pt_load_count": 0,
+        "xen_pvh_note_confirmed": true,
+        "verified_section_line": "[ 2] .text.noble_verified PROGBITS     0000000000216000 017000 002000 00  AX  0   0 4096"
+      },
+      "slots": [
+        {
+          "slot": 0,
+          "leaf": "resp_index_lf_avx512",
+          "fn_name": "resp_index_lf",
+          "offset": 0,
+          "vaddr": 2187264,
+          "vaddr_hex": "0x216000",
+          "size_bytes": 191,
+          "blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+          "kind": "leaf"
+        },
+        {
+          "slot": 1,
+          "leaf": "fnv1a_hash_u8",
+          "fn_name": "fnv1a_hash_u8",
+          "offset": 512,
+          "vaddr": 2187776,
+          "vaddr_hex": "0x216200",
+          "size_bytes": 47,
+          "blake3": "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43",
+          "kind": "leaf"
+        },
+        {
+          "slot": 2,
+          "leaf": "bytes_eq_avx512",
+          "fn_name": "noble_bytes_eq_avx512",
+          "offset": 1024,
+          "vaddr": 2188288,
+          "vaddr_hex": "0x216400",
+          "size_bytes": 134,
+          "blake3": "a23d4a786ad006b36f0a10b8927b3c52da07de4f93e41f075e8abdb592ac8d6f",
+          "kind": "leaf"
+        },
+        {
+          "slot": 3,
+          "leaf": "rfc1071_cksum_u8",
+          "fn_name": "rfc1071_cksum_u8",
+          "offset": 1536,
+          "vaddr": 2188800,
+          "vaddr_hex": "0x216600",
+          "size_bytes": 215,
+          "blake3": "944bc483b348e19cf23ce823e79ac3124cb1368c4ee6a11c62a69d66e168c0ca",
+          "kind": "leaf"
+        },
+        {
+          "slot": 4,
+          "leaf": "virtio_rx_consume_validate",
+          "fn_name": "virtio_rx_consume_validate",
+          "offset": 2048,
+          "vaddr": 2189312,
+          "vaddr_hex": "0x216800",
+          "size_bytes": 119,
+          "blake3": "a8d8c2dc2ad708e55dc4947230266c7d762299c049ed40ff59e225542325e1d6",
+          "kind": "leaf"
+        },
+        {
+          "slot": 5,
+          "leaf": "virtio_rx_recycle_avail",
+          "fn_name": "virtio_rx_recycle_avail",
+          "offset": 2560,
+          "vaddr": 2189824,
+          "vaddr_hex": "0x216a00",
+          "size_bytes": 84,
+          "blake3": "2852a9914d71fbcd89309127b5be24f14aa64dd7ae2430a4e9a39fd0fc3f0fe0",
+          "kind": "leaf"
+        },
+        {
+          "slot": 6,
+          "leaf": "virtio_tx_reclaim_used",
+          "fn_name": "virtio_tx_reclaim_used",
+          "offset": 3072,
+          "vaddr": 2190336,
+          "vaddr_hex": "0x216c00",
+          "size_bytes": 96,
+          "blake3": "a6f0b80226d8bdab5525524240b7457b65a8540a04f4982066665eec4c134433",
+          "kind": "leaf"
+        },
+        {
+          "slot": 7,
+          "leaf": "virtio_tx_submit_avail",
+          "fn_name": "virtio_tx_submit_avail",
+          "offset": 3584,
+          "vaddr": 2190848,
+          "vaddr_hex": "0x216e00",
+          "size_bytes": 84,
+          "blake3": "2852a9914d71fbcd89309127b5be24f14aa64dd7ae2430a4e9a39fd0fc3f0fe0",
+          "kind": "leaf"
+        },
+        {
+          "slot": 8,
+          "leaf": "resp_cmd_router",
+          "fn_name": "resp_cmd_router",
+          "offset": 4096,
+          "vaddr": 2191360,
+          "vaddr_hex": "0x217000",
+          "size_bytes": 3984,
+          "blake3": "3eeb90c9416a6f5f5bf1a64445569cca23e47c9c04e999e47657d2a9869da1a7",
+          "kind": "store_world"
+        }
+      ]
+    },
+    "qemu_kvm": {
+      "schema": "noble-os-pvh/v1",
+      "mode": "noble-os",
+      "guest_ip": "10.0.2.15",
+      "gateway_ip": "10.0.2.2",
+      "c_opt_flag": "-O2",
+      "elf_size_bytes": 131224,
+      "elf_blake3": "297376960471447c1a5766dde2dac165f5ab8d3f6e5536ab0e8777cca0fbebd9",
+      "verified_kernels_count": 9,
+      "verified_exec_bytes": 4954,
+      "verified_section_bytes": 8192,
+      "verified_section_vaddr": "0x00216000",
+      "wx_pt_load_count": 0,
+      "readelf_audit": {
+        "pt_load_lines": [
+          "LOAD           0x001000 0x0000000000200000 0x0000000000200000 0x018000 0x018000 R E 0x1000",
+          "LOAD           0x019000 0x0000000000218000 0x0000000000218000 0x002b98 0x002b98 R   0x1000",
+          "LOAD           0x01c000 0x000000000021b000 0x000000000021b000 0x000010 0x515000 RW  0x1000"
+        ],
+        "wx_pt_load_count": 0,
+        "xen_pvh_note_confirmed": true,
+        "verified_section_line": "[ 2] .text.noble_verified PROGBITS     0000000000216000 017000 002000 00  AX  0   0 4096"
+      },
+      "slots": [
+        {
+          "slot": 0,
+          "leaf": "resp_index_lf_avx512",
+          "fn_name": "resp_index_lf",
+          "offset": 0,
+          "vaddr": 2187264,
+          "vaddr_hex": "0x216000",
+          "size_bytes": 191,
+          "blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+          "kind": "leaf"
+        },
+        {
+          "slot": 1,
+          "leaf": "fnv1a_hash_u8",
+          "fn_name": "fnv1a_hash_u8",
+          "offset": 512,
+          "vaddr": 2187776,
+          "vaddr_hex": "0x216200",
+          "size_bytes": 47,
+          "blake3": "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43",
+          "kind": "leaf"
+        },
+        {
+          "slot": 2,
+          "leaf": "bytes_eq_avx512",
+          "fn_name": "noble_bytes_eq_avx512",
+          "offset": 1024,
+          "vaddr": 2188288,
+          "vaddr_hex": "0x216400",
+          "size_bytes": 134,
+          "blake3": "a23d4a786ad006b36f0a10b8927b3c52da07de4f93e41f075e8abdb592ac8d6f",
+          "kind": "leaf"
+        },
+        {
+          "slot": 3,
+          "leaf": "rfc1071_cksum_u8",
+          "fn_name": "rfc1071_cksum_u8",
+          "offset": 1536,
+          "vaddr": 2188800,
+          "vaddr_hex": "0x216600",
+          "size_bytes": 215,
+          "blake3": "944bc483b348e19cf23ce823e79ac3124cb1368c4ee6a11c62a69d66e168c0ca",
+          "kind": "leaf"
+        },
+        {
+          "slot": 4,
+          "leaf": "virtio_rx_consume_validate",
+          "fn_name": "virtio_rx_consume_validate",
+          "offset": 2048,
+          "vaddr": 2189312,
+          "vaddr_hex": "0x216800",
+          "size_bytes": 119,
+          "blake3": "a8d8c2dc2ad708e55dc4947230266c7d762299c049ed40ff59e225542325e1d6",
+          "kind": "leaf"
+        },
+        {
+          "slot": 5,
+          "leaf": "virtio_rx_recycle_avail",
+          "fn_name": "virtio_rx_recycle_avail",
+          "offset": 2560,
+          "vaddr": 2189824,
+          "vaddr_hex": "0x216a00",
+          "size_bytes": 84,
+          "blake3": "2852a9914d71fbcd89309127b5be24f14aa64dd7ae2430a4e9a39fd0fc3f0fe0",
+          "kind": "leaf"
+        },
+        {
+          "slot": 6,
+          "leaf": "virtio_tx_reclaim_used",
+          "fn_name": "virtio_tx_reclaim_used",
+          "offset": 3072,
+          "vaddr": 2190336,
+          "vaddr_hex": "0x216c00",
+          "size_bytes": 96,
+          "blake3": "a6f0b80226d8bdab5525524240b7457b65a8540a04f4982066665eec4c134433",
+          "kind": "leaf"
+        },
+        {
+          "slot": 7,
+          "leaf": "virtio_tx_submit_avail",
+          "fn_name": "virtio_tx_submit_avail",
+          "offset": 3584,
+          "vaddr": 2190848,
+          "vaddr_hex": "0x216e00",
+          "size_bytes": 84,
+          "blake3": "2852a9914d71fbcd89309127b5be24f14aa64dd7ae2430a4e9a39fd0fc3f0fe0",
+          "kind": "leaf"
+        },
+        {
+          "slot": 8,
+          "leaf": "resp_cmd_router",
+          "fn_name": "resp_cmd_router",
+          "offset": 4096,
+          "vaddr": 2191360,
+          "vaddr_hex": "0x217000",
+          "size_bytes": 3984,
+          "blake3": "3eeb90c9416a6f5f5bf1a64445569cca23e47c9c04e999e47657d2a9869da1a7",
+          "kind": "store_world"
+        }
+      ]
+    }
+  },
+  "stage3_pcc_independent_kernel_verification": {
+    "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+    "nanoda_stack_size_bytes": 8388608,
+    "leaf_manifest_blake3": "b6528ddbe8ccb6c6fc90c6318fd16c2c197ee6b52b649c17641089b64ab57b5f",
+    "cloud_hypervisor": {
+      "verified_slots": 9,
+      "verified_exec_bytes": 4954,
+      "total_exec_bytes": 98304,
+      "unverified_text_bytes": 93350,
+      "provenance_verified": true,
+      "gate_passed": true,
+      "sw_store_index_blake3": "f36de88b084da464f17cab14b070fff7cc0a7fab83b3b992f52f6506344d2867",
+      "leaf_slots": [
+        {
+          "slot": 0,
+          "fn_name": "resp_index_lf_avx512",
+          "vaddr": "0x216000",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 191,
+          "text_blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 1,
+          "fn_name": "fnv1a_hash_u8",
+          "vaddr": "0x216200",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 47,
+          "text_blake3": "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 2,
+          "fn_name": "bytes_eq_avx512",
+          "vaddr": "0x216400",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 134,
+          "text_blake3": "a23d4a786ad006b36f0a10b8927b3c52da07de4f93e41f075e8abdb592ac8d6f",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 3,
+          "fn_name": "rfc1071_cksum_u8",
+          "vaddr": "0x216600",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 215,
+          "text_blake3": "944bc483b348e19cf23ce823e79ac3124cb1368c4ee6a11c62a69d66e168c0ca",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 4,
+          "fn_name": "virtio_rx_consume_validate",
+          "vaddr": "0x216800",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 119,
+          "text_blake3": "a8d8c2dc2ad708e55dc4947230266c7d762299c049ed40ff59e225542325e1d6",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 5,
+          "fn_name": "virtio_rx_recycle_avail",
+          "vaddr": "0x216a00",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 84,
+          "text_blake3": "2852a9914d71fbcd89309127b5be24f14aa64dd7ae2430a4e9a39fd0fc3f0fe0",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 6,
+          "fn_name": "virtio_tx_reclaim_used",
+          "vaddr": "0x216c00",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 96,
+          "text_blake3": "a6f0b80226d8bdab5525524240b7457b65a8540a04f4982066665eec4c134433",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 7,
+          "fn_name": "virtio_tx_submit_avail",
+          "vaddr": "0x216e00",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 84,
+          "text_blake3": "2852a9914d71fbcd89309127b5be24f14aa64dd7ae2430a4e9a39fd0fc3f0fe0",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        }
+      ],
+      "slot8_resp_cmd_router": {
+        "vaddr": "0x217000",
+        "wall_ms": 682105.163,
+        "status": "verified",
+        "verified": true,
+        "inclusive_resource_verified": true,
+        "entry_pre_nonvacuous_verified": true,
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "nanoda_passed": true,
+        "leanchecker_paranoid_passed": true
+      },
+      "coverage_report": {
+        "schema": "noble-pcc-coverage-report/v2",
+        "image_id": "11dc4bf6d4eb40209c7b1b36c9128f33f5a14493d54db26c58ad2b5c38df16d6",
+        "total_exec_bytes": 98304,
+        "verified_exec_bytes": 4954,
+        "unverified_text_bytes": 93350,
+        "provenance_verified": true,
+        "cert_evidence_kind": "offline_receipt_consistency_only",
+        "offline_receipt_consistency_only": true,
+        "exec_segments": [
+          {
+            "p_vaddr": 2097152,
+            "p_offset": 4096,
+            "p_filesz": 98304,
+            "p_memsz": 98304,
+            "p_flags": 5
+          }
+        ],
+        "merged_verified_ranges": [
+          {
+            "vaddr_start": 2187264,
+            "vaddr_end": 2187455
+          },
+          {
+            "vaddr_start": 2187776,
+            "vaddr_end": 2187823
+          },
+          {
+            "vaddr_start": 2188288,
+            "vaddr_end": 2188422
+          },
+          {
+            "vaddr_start": 2188800,
+            "vaddr_end": 2189015
+          },
+          {
+            "vaddr_start": 2189312,
+            "vaddr_end": 2189431
+          },
+          {
+            "vaddr_start": 2189824,
+            "vaddr_end": 2189908
+          },
+          {
+            "vaddr_start": 2190336,
+            "vaddr_end": 2190432
+          },
+          {
+            "vaddr_start": 2190848,
+            "vaddr_end": 2190932
+          },
+          {
+            "vaddr_start": 2191360,
+            "vaddr_end": 2195344
+          }
+        ],
+        "verified_functions": [
+          {
+            "fn_name": "resp_index_lf_avx512",
+            "vaddr_start": 2187264,
+            "vaddr_end": 2187455,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2187264,
+                "vaddr_end": 2187455
+              }
+            ],
+            "code_blake3": "1d823bea0ade3006df3d14677a16b532aabc415bcf5746f5aea131cf417a1320",
+            "ssa_blake3": "2a974a992be7f2014bd5ad9869b82a4569cf826c046cf8165ad606ff8e413dfe",
+            "contract_hash": "c31fefe4a4e36230745062ac112ba4c494d44012e90f74a3f709557c47ce8732",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "fnv1a_hash_u8",
+            "vaddr_start": 2187776,
+            "vaddr_end": 2187823,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2187776,
+                "vaddr_end": 2187823
+              }
+            ],
+            "code_blake3": "4aff7e77c88a4e9775a1dee5b0f42f2211a6bebdbf502f668df13ca25c708858",
+            "ssa_blake3": "7ffcbdfac707f0ef4e66ed095116b6d14a1a0b7e89b9bb7b00e7ec56d7451980",
+            "contract_hash": "8d1dda7719bc4eb4e605804cbd95a65bab6ad70ae1bea85464f6969c98a10902",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "bytes_eq_avx512",
+            "vaddr_start": 2188288,
+            "vaddr_end": 2188422,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2188288,
+                "vaddr_end": 2188422
+              }
+            ],
+            "code_blake3": "1686a304de07f40a0ec2e736d7f3aeb2642c7791875d5e1671c5d4d89e23f8f8",
+            "ssa_blake3": "07c55d6804be6775238d672f7862d7c7449985607f37b2d2cbcaec80b6123a53",
+            "contract_hash": "527e7df74bf1eb47dfcebad313f196d3be647198569dbdd26b3a0e59a3df2030",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "rfc1071_cksum_u8",
+            "vaddr_start": 2188800,
+            "vaddr_end": 2189015,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2188800,
+                "vaddr_end": 2189015
+              }
+            ],
+            "code_blake3": "19d7c52c719b4bbbb35eff4f45f5c3dd0becddec8ef57a212317e7df048f63d6",
+            "ssa_blake3": "7b8bcf7dc6596f59340167650caf8d44fe608520cef9ae20e309f7a5c7863787",
+            "contract_hash": "394a6a31a715f668325fd05cc38ea94e1aeb08833e8473e00b2f00260b695375",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "virtio_rx_consume_validate",
+            "vaddr_start": 2189312,
+            "vaddr_end": 2189431,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2189312,
+                "vaddr_end": 2189431
+              }
+            ],
+            "code_blake3": "d4f7329bb55dbac8b1570183a1425d38dfeeb6bd734018f5c955ab4d6b49389d",
+            "ssa_blake3": "9a4c41d9b2b49e8f5fe4f225e47c4c009db35b32ed6c7ace843ecd5e1d3b224f",
+            "contract_hash": "751306d963553089c3db76b1d925d2da572a60956ebe3d20f5b7dc8873d0f50a",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "virtio_rx_recycle_avail",
+            "vaddr_start": 2189824,
+            "vaddr_end": 2189908,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2189824,
+                "vaddr_end": 2189908
+              }
+            ],
+            "code_blake3": "3c4ef0248426a2240b1ba04ef99aec628723fe44d92a2dd030e3f2cdff2da134",
+            "ssa_blake3": "ee8686730048d66d90aea421d2c96678e1088c4fb48f645b613608ef7e2ffb6a",
+            "contract_hash": "3952c8ca8873f1a169544bc4984a203acb70c97da99f531e3d5321b2918e6de4",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "virtio_tx_reclaim_used",
+            "vaddr_start": 2190336,
+            "vaddr_end": 2190432,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2190336,
+                "vaddr_end": 2190432
+              }
+            ],
+            "code_blake3": "2c3bcc9b00e017b7c35a5b52cf669be617783099d103963cc6e72bc94d509da2",
+            "ssa_blake3": "ecd06018bd29395dd9326aa92d4e31139d65ed64eeed3ea5c0454836046a7369",
+            "contract_hash": "0191eb0d192a7360956c8588719e2562b3d29bc4abd15918af5f9ae67707593d",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "virtio_tx_submit_avail",
+            "vaddr_start": 2190848,
+            "vaddr_end": 2190932,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2190848,
+                "vaddr_end": 2190932
+              }
+            ],
+            "code_blake3": "3c4ef0248426a2240b1ba04ef99aec628723fe44d92a2dd030e3f2cdff2da134",
+            "ssa_blake3": "4dffb2d27d5994a8fcf03d48be573264cc12fbf0d6d3508a5490627be7ec2baf",
+            "contract_hash": "6ccb415f879daed475a0436e4ae7ad2db08e39f03569a5ee12316c99125c192b",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "resp_cmd_router",
+            "vaddr_start": 2191360,
+            "vaddr_end": 2195344,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2191360,
+                "vaddr_end": 2195344
+              }
+            ],
+            "code_blake3": "6543ef3dad7abee239b859f1434aa0708576e73984bdfe89d03f088c9c3c40c8",
+            "ssa_blake3": "a6da88faf0cafd04a443e8a82b85dbbfe66a882fdee54e3a810da3067bd40121",
+            "contract_hash": "45598e550955efcee180d1b067dedfeebc4542a8d3d1774d9fb2f957c09df847",
+            "stack_bound": 856,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          }
+        ]
+      }
+    },
+    "qemu_kvm": {
+      "verified_slots": 9,
+      "verified_exec_bytes": 4954,
+      "total_exec_bytes": 98304,
+      "unverified_text_bytes": 93350,
+      "provenance_verified": true,
+      "gate_passed": true,
+      "sw_store_index_blake3": "66f1d10c6320d061e0dd9f19ceea00d65484e62fbf3187a14f20fac6c395134c",
+      "leaf_slots": [
+        {
+          "slot": 0,
+          "fn_name": "resp_index_lf_avx512",
+          "vaddr": "0x216000",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 191,
+          "text_blake3": "b9121db447ad32af9bcc1e9270ea30e7ebb9cb223795439cbe85b2a77c0cc920",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 1,
+          "fn_name": "fnv1a_hash_u8",
+          "vaddr": "0x216200",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 47,
+          "text_blake3": "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 2,
+          "fn_name": "bytes_eq_avx512",
+          "vaddr": "0x216400",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 134,
+          "text_blake3": "a23d4a786ad006b36f0a10b8927b3c52da07de4f93e41f075e8abdb592ac8d6f",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 3,
+          "fn_name": "rfc1071_cksum_u8",
+          "vaddr": "0x216600",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 215,
+          "text_blake3": "944bc483b348e19cf23ce823e79ac3124cb1368c4ee6a11c62a69d66e168c0ca",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 4,
+          "fn_name": "virtio_rx_consume_validate",
+          "vaddr": "0x216800",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 119,
+          "text_blake3": "a8d8c2dc2ad708e55dc4947230266c7d762299c049ed40ff59e225542325e1d6",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 5,
+          "fn_name": "virtio_rx_recycle_avail",
+          "vaddr": "0x216a00",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 84,
+          "text_blake3": "2852a9914d71fbcd89309127b5be24f14aa64dd7ae2430a4e9a39fd0fc3f0fe0",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 6,
+          "fn_name": "virtio_tx_reclaim_used",
+          "vaddr": "0x216c00",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 96,
+          "text_blake3": "a6f0b80226d8bdab5525524240b7457b65a8540a04f4982066665eec4c134433",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        },
+        {
+          "slot": 7,
+          "fn_name": "virtio_tx_submit_avail",
+          "vaddr": "0x216e00",
+          "status": "verified",
+          "verified": true,
+          "text_size_bytes": 84,
+          "text_blake3": "2852a9914d71fbcd89309127b5be24f14aa64dd7ae2430a4e9a39fd0fc3f0fe0",
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "nanoda_passed": true,
+          "nanoda_stack_size_bytes": 8388608,
+          "leanchecker_paranoid_passed": true
+        }
+      ],
+      "slot8_resp_cmd_router": {
+        "vaddr": "0x217000",
+        "wall_ms": 314773.51,
+        "status": "verified",
+        "verified": true,
+        "inclusive_resource_verified": true,
+        "entry_pre_nonvacuous_verified": true,
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "nanoda_passed": true,
+        "leanchecker_paranoid_passed": true
+      },
+      "coverage_report": {
+        "schema": "noble-pcc-coverage-report/v2",
+        "image_id": "1041a15b86b769fa43161db9d3eb9b79feb4673d7072433bf1b73a3bc3387200",
+        "total_exec_bytes": 98304,
+        "verified_exec_bytes": 4954,
+        "unverified_text_bytes": 93350,
+        "provenance_verified": true,
+        "cert_evidence_kind": "offline_receipt_consistency_only",
+        "offline_receipt_consistency_only": true,
+        "exec_segments": [
+          {
+            "p_vaddr": 2097152,
+            "p_offset": 4096,
+            "p_filesz": 98304,
+            "p_memsz": 98304,
+            "p_flags": 5
+          }
+        ],
+        "merged_verified_ranges": [
+          {
+            "vaddr_start": 2187264,
+            "vaddr_end": 2187455
+          },
+          {
+            "vaddr_start": 2187776,
+            "vaddr_end": 2187823
+          },
+          {
+            "vaddr_start": 2188288,
+            "vaddr_end": 2188422
+          },
+          {
+            "vaddr_start": 2188800,
+            "vaddr_end": 2189015
+          },
+          {
+            "vaddr_start": 2189312,
+            "vaddr_end": 2189431
+          },
+          {
+            "vaddr_start": 2189824,
+            "vaddr_end": 2189908
+          },
+          {
+            "vaddr_start": 2190336,
+            "vaddr_end": 2190432
+          },
+          {
+            "vaddr_start": 2190848,
+            "vaddr_end": 2190932
+          },
+          {
+            "vaddr_start": 2191360,
+            "vaddr_end": 2195344
+          }
+        ],
+        "verified_functions": [
+          {
+            "fn_name": "resp_index_lf_avx512",
+            "vaddr_start": 2187264,
+            "vaddr_end": 2187455,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2187264,
+                "vaddr_end": 2187455
+              }
+            ],
+            "code_blake3": "1d823bea0ade3006df3d14677a16b532aabc415bcf5746f5aea131cf417a1320",
+            "ssa_blake3": "2a974a992be7f2014bd5ad9869b82a4569cf826c046cf8165ad606ff8e413dfe",
+            "contract_hash": "c31fefe4a4e36230745062ac112ba4c494d44012e90f74a3f709557c47ce8732",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "fnv1a_hash_u8",
+            "vaddr_start": 2187776,
+            "vaddr_end": 2187823,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2187776,
+                "vaddr_end": 2187823
+              }
+            ],
+            "code_blake3": "4aff7e77c88a4e9775a1dee5b0f42f2211a6bebdbf502f668df13ca25c708858",
+            "ssa_blake3": "7ffcbdfac707f0ef4e66ed095116b6d14a1a0b7e89b9bb7b00e7ec56d7451980",
+            "contract_hash": "8d1dda7719bc4eb4e605804cbd95a65bab6ad70ae1bea85464f6969c98a10902",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "bytes_eq_avx512",
+            "vaddr_start": 2188288,
+            "vaddr_end": 2188422,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2188288,
+                "vaddr_end": 2188422
+              }
+            ],
+            "code_blake3": "1686a304de07f40a0ec2e736d7f3aeb2642c7791875d5e1671c5d4d89e23f8f8",
+            "ssa_blake3": "07c55d6804be6775238d672f7862d7c7449985607f37b2d2cbcaec80b6123a53",
+            "contract_hash": "527e7df74bf1eb47dfcebad313f196d3be647198569dbdd26b3a0e59a3df2030",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "rfc1071_cksum_u8",
+            "vaddr_start": 2188800,
+            "vaddr_end": 2189015,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2188800,
+                "vaddr_end": 2189015
+              }
+            ],
+            "code_blake3": "19d7c52c719b4bbbb35eff4f45f5c3dd0becddec8ef57a212317e7df048f63d6",
+            "ssa_blake3": "7b8bcf7dc6596f59340167650caf8d44fe608520cef9ae20e309f7a5c7863787",
+            "contract_hash": "394a6a31a715f668325fd05cc38ea94e1aeb08833e8473e00b2f00260b695375",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "virtio_rx_consume_validate",
+            "vaddr_start": 2189312,
+            "vaddr_end": 2189431,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2189312,
+                "vaddr_end": 2189431
+              }
+            ],
+            "code_blake3": "d4f7329bb55dbac8b1570183a1425d38dfeeb6bd734018f5c955ab4d6b49389d",
+            "ssa_blake3": "9a4c41d9b2b49e8f5fe4f225e47c4c009db35b32ed6c7ace843ecd5e1d3b224f",
+            "contract_hash": "751306d963553089c3db76b1d925d2da572a60956ebe3d20f5b7dc8873d0f50a",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "virtio_rx_recycle_avail",
+            "vaddr_start": 2189824,
+            "vaddr_end": 2189908,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2189824,
+                "vaddr_end": 2189908
+              }
+            ],
+            "code_blake3": "3c4ef0248426a2240b1ba04ef99aec628723fe44d92a2dd030e3f2cdff2da134",
+            "ssa_blake3": "ee8686730048d66d90aea421d2c96678e1088c4fb48f645b613608ef7e2ffb6a",
+            "contract_hash": "3952c8ca8873f1a169544bc4984a203acb70c97da99f531e3d5321b2918e6de4",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "virtio_tx_reclaim_used",
+            "vaddr_start": 2190336,
+            "vaddr_end": 2190432,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2190336,
+                "vaddr_end": 2190432
+              }
+            ],
+            "code_blake3": "2c3bcc9b00e017b7c35a5b52cf669be617783099d103963cc6e72bc94d509da2",
+            "ssa_blake3": "ecd06018bd29395dd9326aa92d4e31139d65ed64eeed3ea5c0454836046a7369",
+            "contract_hash": "0191eb0d192a7360956c8588719e2562b3d29bc4abd15918af5f9ae67707593d",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "virtio_tx_submit_avail",
+            "vaddr_start": 2190848,
+            "vaddr_end": 2190932,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2190848,
+                "vaddr_end": 2190932
+              }
+            ],
+            "code_blake3": "3c4ef0248426a2240b1ba04ef99aec628723fe44d92a2dd030e3f2cdff2da134",
+            "ssa_blake3": "4dffb2d27d5994a8fcf03d48be573264cc12fbf0d6d3508a5490627be7ec2baf",
+            "contract_hash": "6ccb415f879daed475a0436e4ae7ad2db08e39f03569a5ee12316c99125c192b",
+            "stack_bound": 0,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          },
+          {
+            "fn_name": "resp_cmd_router",
+            "vaddr_start": 2191360,
+            "vaddr_end": 2195344,
+            "verified_code_ranges": [
+              {
+                "vaddr_start": 2191360,
+                "vaddr_end": 2195344
+              }
+            ],
+            "code_blake3": "6543ef3dad7abee239b859f1434aa0708576e73984bdfe89d03f088c9c3c40c8",
+            "ssa_blake3": "a6da88faf0cafd04a443e8a82b85dbbfe66a882fdee54e3a810da3067bd40121",
+            "contract_hash": "45598e550955efcee180d1b067dedfeebc4542a8d3d1774d9fb2f957c09df847",
+            "stack_bound": 856,
+            "step_bound": null,
+            "callee_hashes": [],
+            "independent_kernel_verified": true
+          }
+        ]
+      }
+    }
+  },
+  "stage4_live_cloud_hypervisor_disk_persistence": {
+    "disk_create": {
+      "size_bytes": 4194304,
+      "allocated_bytes_at_create": 0
+    },
+    "boot1_fresh_disk": {
+      "boot_to_ready_ms": 53.28,
+      "noble_os_ready": {
+        "event": "noble_os_ready",
+        "os": "NobleOS",
+        "version": "0.1.0",
+        "idt_entries": 256,
+        "sips": 7,
+        "schemes": [
+          "tty",
+          "sys",
+          "net",
+          "kv",
+          "proc",
+          "blk",
+          "fs"
+        ],
+        "verified_kernels": 9,
+        "verified_exec_bytes": 4954,
+        "arena_disjoint_ok": 1,
+        "shell_tcp_port": 2323,
+        "resp_tcp_port": 6379,
+        "net_ready": true,
+        "blk_ready": true,
+        "blk_sectors": 8192,
+        "fs_mounted": true,
+        "fs_files": 0,
+        "transport": "virtio_pci_modern_mmio"
+      },
+      "writes": [
+        {
+          "name": "hello.txt",
+          "bytes": 24,
+          "guest_blake3": "6de03ab25f3a5f5c24524eab2ce6fdd327dc96234c86b369826d7dc1c4573222",
+          "host_b3sum_blake3": "6de03ab25f3a5f5c24524eab2ce6fdd327dc96234c86b369826d7dc1c4573222",
+          "blake3_match": true
+        },
+        {
+          "name": "cfg.txt",
+          "bytes": 16,
+          "guest_blake3": "57178f644c2384aac98c4dbe03dcbe701a8c23eb9395337f535cf87eceae4167",
+          "host_b3sum_blake3": "57178f644c2384aac98c4dbe03dcbe701a8c23eb9395337f535cf87eceae4167",
+          "blake3_match": true
+        }
+      ],
+      "ls": [
+        {
+          "name": "hello.txt",
+          "bytes": 24,
+          "block": 8,
+          "blake3_16": "6de03ab25f3a5f5c"
+        },
+        {
+          "name": "cfg.txt",
+          "bytes": 16,
+          "block": 9,
+          "blake3_16": "57178f644c2384aa"
+        }
+      ],
+      "cat_hello": "noble_os_persistent_cafs",
+      "blk_info": {
+        "ready": 1,
+        "sectors": 8192,
+        "capacity_kib": 4096,
+        "reads": 16,
+        "writes": 208,
+        "errors": 0
+      },
+      "sys_rings": {
+        "cap": "16",
+        "produced": "7",
+        "consumed": "7",
+        "in_flight": "0",
+        "owner_conserved": "1"
+      },
+      "tcp_2323": {
+        "cat_cfg": "ring0_pcc_sip_v2",
+        "ls_entries": 2,
+        "exit": "bye"
+      },
+      "tcp_6379_resp2": {
+        "ping": "PONG",
+        "set": "OK",
+        "get": "from_6379_os2"
+      },
+      "serial_get_os2_k_from_6379": "from_6379_os2",
+      "verify_9_of_9_blake3_matched": true,
+      "net_stats": {
+        "rx_frames": 16,
+        "tx_frames": 14
+      },
+      "clean_shutdown": {
+        "exit_code": 0,
+        "serve_rc": 0
+      }
+    },
+    "host_image_after_boot1": {
+      "superblock_magic_ok": true,
+      "size_bytes": 4194304,
+      "data_blocks": {
+        "hello.txt": {
+          "block": 8,
+          "plaintext_match": true
+        },
+        "cfg.txt": {
+          "block": 9,
+          "plaintext_match": true
+        }
+      }
+    },
+    "boot2_reboot_persistence": {
+      "boot_to_ready_ms": 48.148,
+      "fs_mounted": true,
+      "fs_files": 2,
+      "ls": [
+        {
+          "name": "hello.txt",
+          "bytes": 24,
+          "block": 8,
+          "blake3_16": "6de03ab25f3a5f5c"
+        },
+        {
+          "name": "cfg.txt",
+          "bytes": 16,
+          "block": 9,
+          "blake3_16": "57178f644c2384aa"
+        }
+      ],
+      "reads": {
+        "hello.txt": "noble_os_persistent_cafs",
+        "cfg.txt": "ring0_pcc_sip_v2"
+      },
+      "blk_info": {
+        "ready": 1,
+        "sectors": 8192,
+        "capacity_kib": 4096,
+        "reads": 80,
+        "writes": 0,
+        "errors": 0
+      },
+      "clean_shutdown": {
+        "exit_code": 0,
+        "serve_rc": 0
+      }
+    },
+    "bit_flip": {
+      "block": 8,
+      "offset": 32768,
+      "offset_hex": "0x8000",
+      "xor_mask": "0x01",
+      "bits_flipped": 1,
+      "byte_before": "0x6e",
+      "byte_after": "0x6f"
+    },
+    "boot3_bit_flip_fail_closed": {
+      "boot_to_ready_ms": 50.306,
+      "fs_mounted": true,
+      "fs_files": 2,
+      "corrupted_file": "hello.txt",
+      "corrupted_read": "ERR_CAFS_CORRUPT",
+      "corrupted_reread": "ERR_CAFS_CORRUPT",
+      "intact_reads": {
+        "cfg.txt": "ring0_pcc_sip_v2"
+      },
+      "blk_info": {
+        "ready": 1,
+        "sectors": 8192,
+        "capacity_kib": 4096,
+        "reads": 88,
+        "writes": 0,
+        "errors": 0
+      },
+      "clean_shutdown": {
+        "exit_code": 0,
+        "serve_rc": 0
+      }
+    }
+  },
+  "stage5_live_qemu_kvm_disk_persistence": {
+    "disk_create": {
+      "size_bytes": 4194304,
+      "allocated_bytes_at_create": 0
+    },
+    "boot1_fresh_disk": {
+      "boot_to_ready_ms": 155.758,
+      "noble_os_ready": {
+        "event": "noble_os_ready",
+        "os": "NobleOS",
+        "version": "0.1.0",
+        "idt_entries": 256,
+        "sips": 7,
+        "schemes": [
+          "tty",
+          "sys",
+          "net",
+          "kv",
+          "proc",
+          "blk",
+          "fs"
+        ],
+        "verified_kernels": 9,
+        "verified_exec_bytes": 4954,
+        "arena_disjoint_ok": 1,
+        "shell_tcp_port": 2323,
+        "resp_tcp_port": 6379,
+        "net_ready": true,
+        "blk_ready": true,
+        "blk_sectors": 8192,
+        "fs_mounted": true,
+        "fs_files": 0,
+        "transport": "virtio_pci_modern_mmio"
+      },
+      "write": {
+        "name": "qemu_file.txt",
+        "bytes": 28,
+        "guest_blake3": "14076422c5188e265b8a5aaadf6048e9d46659b53d0b0f8a9f95b9bb9fc537e5",
+        "host_b3sum_blake3": "14076422c5188e265b8a5aaadf6048e9d46659b53d0b0f8a9f95b9bb9fc537e5",
+        "blake3_match": true
+      },
+      "cat": "qemu_kvm_virtio_blk_pci_cafs",
+      "tcp_2323_cat": "qemu_kvm_virtio_blk_pci_cafs",
+      "resp2_ping": "PONG",
+      "blk_info": {
+        "ready": 1,
+        "sectors": 8192,
+        "capacity_kib": 4096,
+        "reads": 16,
+        "writes": 136,
+        "errors": 0
+      },
+      "sys_rings": {
+        "cap": "16",
+        "produced": "4",
+        "consumed": "4",
+        "in_flight": "0",
+        "owner_conserved": "1"
+      },
+      "clean_shutdown": {
+        "exit_code": 0,
+        "serve_rc": 0
+      }
+    },
+    "host_image_after_boot1": {
+      "superblock_magic_ok": true,
+      "size_bytes": 4194304,
+      "data_blocks": {
+        "qemu_file.txt": {
+          "block": 8,
+          "plaintext_match": true
+        }
+      }
+    },
+    "boot2_reboot_persistence": {
+      "boot_to_ready_ms": 147.28,
+      "fs_mounted": true,
+      "fs_files": 1,
+      "ls": [
+        {
+          "name": "qemu_file.txt",
+          "bytes": 28,
+          "block": 8,
+          "blake3_16": "14076422c5188e26"
+        }
+      ],
+      "reads": {
+        "qemu_file.txt": "qemu_kvm_virtio_blk_pci_cafs"
+      },
+      "blk_info": {
+        "ready": 1,
+        "sectors": 8192,
+        "capacity_kib": 4096,
+        "reads": 72,
+        "writes": 0,
+        "errors": 0
+      },
+      "clean_shutdown": {
+        "exit_code": 0,
+        "serve_rc": 0
+      }
+    },
+    "cross_vmm_ch_reads_qemu_disk": {
+      "boot_to_ready_ms": 48.578,
+      "fs_mounted": true,
+      "fs_files": 1,
+      "ls": [
+        {
+          "name": "qemu_file.txt",
+          "bytes": 28,
+          "block": 8,
+          "blake3_16": "14076422c5188e26"
+        }
+      ],
+      "reads": {
+        "qemu_file.txt": "qemu_kvm_virtio_blk_pci_cafs"
+      },
+      "blk_info": {
+        "ready": 1,
+        "sectors": 8192,
+        "capacity_kib": 4096,
+        "reads": 72,
+        "writes": 0,
+        "errors": 0
+      },
+      "clean_shutdown": {
+        "exit_code": 0,
+        "serve_rc": 0
+      }
+    },
+    "cross_vmm_qemu_reads_tampered_ch_disk": {
+      "boot_to_ready_ms": 144.548,
+      "fs_mounted": true,
+      "fs_files": 2,
+      "corrupted_file": "hello.txt",
+      "corrupted_read": "ERR_CAFS_CORRUPT",
+      "corrupted_reread": "ERR_CAFS_CORRUPT",
+      "intact_reads": {
+        "cfg.txt": "ring0_pcc_sip_v2"
+      },
+      "blk_info": {
+        "ready": 1,
+        "sectors": 8192,
+        "capacity_kib": 4096,
+        "reads": 88,
+        "writes": 0,
+        "errors": 0
+      },
+      "clean_shutdown": {
+        "exit_code": 0,
+        "serve_rc": 0
+      }
+    },
+    "bit_flip": {
+      "block": 8,
+      "offset": 32768,
+      "offset_hex": "0x8000",
+      "xor_mask": "0x01",
+      "bits_flipped": 1,
+      "byte_before": "0x71",
+      "byte_after": "0x70"
+    },
+    "boot3_bit_flip_fail_closed": {
+      "boot_to_ready_ms": 150.844,
+      "fs_mounted": true,
+      "fs_files": 1,
+      "corrupted_file": "qemu_file.txt",
+      "corrupted_read": "ERR_CAFS_CORRUPT",
+      "corrupted_reread": "ERR_CAFS_CORRUPT",
+      "intact_reads": {},
+      "blk_info": {
+        "ready": 1,
+        "sectors": 8192,
+        "capacity_kib": 4096,
+        "reads": 80,
+        "writes": 0,
+        "errors": 0
+      },
+      "clean_shutdown": {
+        "exit_code": 0,
+        "serve_rc": 0
+      }
+    }
+  }
+}
