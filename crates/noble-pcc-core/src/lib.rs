@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+pub mod cap_arena;
 pub mod elf64_loader;
 pub mod extent_math;
 pub mod interval_math;
@@ -11,6 +12,13 @@ mod tests {
     extern crate std;
     use std::vec;
 
+    use crate::cap_arena::{
+        attenuate_rights, delegate_cap_handle, lookup_cap_handle, lookup_scheme_provider,
+        transfer_arena_ownership, validate_arena_table_disjoint, validate_scheme_registry,
+        ArenaDescriptor, CapArenaError, CapEntry, CapHandle, SchemeBinding, SchemeKind,
+        ARENA_FLAG_EXEC, ARENA_FLAG_READ, ARENA_FLAG_WRITE, CAP_RIGHT_ALL, CAP_RIGHT_DELEGATE,
+        CAP_RIGHT_EXEC, CAP_RIGHT_READ, CAP_RIGHT_SCHEME_BIND, CAP_RIGHT_WRITE, PAGE_SIZE_4K,
+    };
     use crate::elf64_loader::{
         elf_gnu_hash, elf_sysv_hash, find_containing_pt_load, parse_elf64_header, read_u16_le,
         read_u32_le, read_u64_le, validate_pt_load_geometry, validate_pvh_physical_placement,
@@ -318,6 +326,335 @@ mod tests {
         assert_eq!(
             check_three_region_call_geometry(overlap_geom),
             Err(ExtentCoreError::RegionOverlap)
+        );
+    }
+
+    #[test]
+    fn cap_arena_attenuation_and_disjoint_wx_arenas() {
+        assert_eq!(
+            CAP_RIGHT_READ
+                | CAP_RIGHT_WRITE
+                | CAP_RIGHT_EXEC
+                | CAP_RIGHT_DELEGATE
+                | CAP_RIGHT_SCHEME_BIND,
+            CAP_RIGHT_ALL
+        );
+
+        // Monotone capability attenuation
+        let parent = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_DELEGATE;
+        let child = attenuate_rights(parent, CAP_RIGHT_READ | CAP_RIGHT_EXEC)
+            .expect("valid attenuation");
+        assert_eq!(child, CAP_RIGHT_READ);
+        assert_eq!(child & !parent, 0);
+        assert_eq!(
+            attenuate_rights(parent, 0),
+            Ok(0)
+        );
+        assert_eq!(
+            attenuate_rights(CAP_RIGHT_ALL | (1 << 5), CAP_RIGHT_READ),
+            Err(CapArenaError::InvalidRightsMask)
+        );
+        assert_eq!(
+            attenuate_rights(parent, 1 << 31),
+            Err(CapArenaError::InvalidRightsMask)
+        );
+
+        // Valid disjoint W^X arena table (adjacent 4 KiB arenas are disjoint)
+        let mut arenas = [
+            ArenaDescriptor {
+                base: 0x10_0000,
+                len: PAGE_SIZE_4K * 4,
+                owner_sip: 1,
+                flags: ARENA_FLAG_READ | ARENA_FLAG_EXEC,
+            },
+            ArenaDescriptor {
+                base: 0x10_4000,
+                len: PAGE_SIZE_4K * 2,
+                owner_sip: 1,
+                flags: ARENA_FLAG_READ | ARENA_FLAG_WRITE,
+            },
+            ArenaDescriptor {
+                base: 0x20_0000,
+                len: PAGE_SIZE_4K,
+                owner_sip: 2,
+                flags: ARENA_FLAG_READ,
+            },
+        ];
+        assert_eq!(validate_arena_table_disjoint(&[]), Ok(()));
+        assert_eq!(validate_arena_table_disjoint(&arenas), Ok(()));
+
+        // Null or zero length rejected
+        assert_eq!(
+            validate_arena_table_disjoint(&[ArenaDescriptor {
+                base: 0,
+                ..arenas[0]
+            }]),
+            Err(CapArenaError::NullOrZeroArena)
+        );
+        assert_eq!(
+            validate_arena_table_disjoint(&[ArenaDescriptor {
+                len: 0,
+                ..arenas[0]
+            }]),
+            Err(CapArenaError::NullOrZeroArena)
+        );
+
+        // Unaligned base or length rejected
+        assert_eq!(
+            validate_arena_table_disjoint(&[ArenaDescriptor {
+                base: 0x10_0001,
+                ..arenas[0]
+            }]),
+            Err(CapArenaError::UnalignedArena)
+        );
+        assert_eq!(
+            validate_arena_table_disjoint(&[ArenaDescriptor {
+                len: PAGE_SIZE_4K + 64,
+                ..arenas[0]
+            }]),
+            Err(CapArenaError::UnalignedArena)
+        );
+
+        // Overflow rejected
+        assert_eq!(
+            validate_arena_table_disjoint(&[ArenaDescriptor {
+                base: u64::MAX - (PAGE_SIZE_4K - 1),
+                len: PAGE_SIZE_4K * 2,
+                owner_sip: 1,
+                flags: ARENA_FLAG_READ,
+            }]),
+            Err(CapArenaError::ArenaOverflow)
+        );
+
+        // Strict W^X violation rejected
+        assert_eq!(
+            validate_arena_table_disjoint(&[ArenaDescriptor {
+                flags: ARENA_FLAG_READ | ARENA_FLAG_WRITE | ARENA_FLAG_EXEC,
+                ..arenas[0]
+            }]),
+            Err(CapArenaError::ArenaWxViolation)
+        );
+
+        // Pairwise overlap rejected
+        let overlapping = [
+            arenas[0],
+            ArenaDescriptor {
+                base: 0x10_3000,
+                len: PAGE_SIZE_4K * 2,
+                owner_sip: 2,
+                flags: ARENA_FLAG_READ | ARENA_FLAG_WRITE,
+            },
+        ];
+        assert_eq!(
+            validate_arena_table_disjoint(&overlapping),
+            Err(CapArenaError::ArenaOverlap)
+        );
+
+        // Linear arena ownership transfer & conservation
+        assert_eq!(transfer_arena_ownership(&mut arenas, 1, 1, 3), Ok(()));
+        assert_eq!(arenas[1].owner_sip, 3);
+        assert_eq!(arenas[0].owner_sip, 1);
+        assert_eq!(arenas[2].owner_sip, 2);
+        assert_eq!(validate_arena_table_disjoint(&arenas), Ok(()));
+
+        // Out-of-bounds index and wrong owner rejected without mutation
+        let snapshot = arenas;
+        assert_eq!(
+            transfer_arena_ownership(&mut arenas, 3, 1, 2),
+            Err(CapArenaError::InvalidArenaIndex)
+        );
+        assert_eq!(
+            transfer_arena_ownership(&mut arenas, 1, 1, 2),
+            Err(CapArenaError::NotArenaOwner)
+        );
+        assert_eq!(arenas, snapshot);
+    }
+
+    #[test]
+    fn cap_arena_generational_handles_delegation_and_scheme_registry() {
+        let mut table = [
+            CapEntry {
+                active: true,
+                gen: 7,
+                owner_sip: 10,
+                arena_id: 2,
+                rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_DELEGATE,
+            },
+            CapEntry {
+                active: false,
+                gen: 4,
+                owner_sip: 0,
+                arena_id: 0,
+                rights: 0,
+            },
+            CapEntry {
+                active: false,
+                gen: u32::MAX,
+                owner_sip: 0,
+                arena_id: 0,
+                rights: 0,
+            },
+        ];
+
+        let root_handle = CapHandle {
+            slot: 0,
+            gen: 7,
+            rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_DELEGATE,
+        };
+        assert_eq!(
+            lookup_cap_handle(&table, root_handle, 10, CAP_RIGHT_READ | CAP_RIGHT_WRITE),
+            Ok(table[0])
+        );
+
+        // Generational ABA, inactive, slot OOB, owner mismatch, rights & mask rejections
+        assert_eq!(
+            lookup_cap_handle(
+                &table,
+                CapHandle { gen: 6, ..root_handle },
+                10,
+                CAP_RIGHT_READ
+            ),
+            Err(CapArenaError::GenerationMismatch)
+        );
+        assert_eq!(
+            lookup_cap_handle(
+                &table,
+                CapHandle { slot: 1, gen: 4, rights: CAP_RIGHT_READ },
+                10,
+                CAP_RIGHT_READ
+            ),
+            Err(CapArenaError::InactiveCap)
+        );
+        assert_eq!(
+            lookup_cap_handle(
+                &table,
+                CapHandle { slot: 9, ..root_handle },
+                10,
+                CAP_RIGHT_READ
+            ),
+            Err(CapArenaError::InvalidCapSlot)
+        );
+        assert_eq!(
+            lookup_cap_handle(&table, root_handle, 99, CAP_RIGHT_READ),
+            Err(CapArenaError::NotArenaOwner)
+        );
+        assert_eq!(
+            lookup_cap_handle(&table, root_handle, 10, CAP_RIGHT_EXEC),
+            Err(CapArenaError::InsufficientRights)
+        );
+        assert_eq!(
+            lookup_cap_handle(
+                &table,
+                CapHandle { rights: CAP_RIGHT_READ, ..root_handle },
+                10,
+                CAP_RIGHT_WRITE
+            ),
+            Err(CapArenaError::InsufficientRights)
+        );
+        assert_eq!(
+            lookup_cap_handle(&table, root_handle, 10, 1 << 10),
+            Err(CapArenaError::InvalidRightsMask)
+        );
+
+        // Delegate with attenuation into inactive slot 1 -> gen advances 4 -> 5
+        let child_handle = delegate_cap_handle(
+            &mut table,
+            root_handle,
+            10,
+            1,
+            20,
+            CAP_RIGHT_READ | CAP_RIGHT_EXEC,
+        )
+        .expect("delegation succeeds");
+        assert_eq!(child_handle.slot, 1);
+        assert_eq!(child_handle.gen, 5);
+        assert_eq!(child_handle.rights, CAP_RIGHT_READ);
+        assert!(table[1].active);
+        assert_eq!(table[1].gen, 5);
+        assert_eq!(table[1].owner_sip, 20);
+        assert_eq!(table[1].arena_id, 2);
+        assert_eq!(table[1].rights, CAP_RIGHT_READ);
+
+        // Child handle validates for SIP 20 with READ, but NOT WRITE or DELEGATE
+        assert_eq!(
+            lookup_cap_handle(&table, child_handle, 20, CAP_RIGHT_READ),
+            Ok(table[1])
+        );
+        assert_eq!(
+            lookup_cap_handle(&table, child_handle, 20, CAP_RIGHT_WRITE),
+            Err(CapArenaError::InsufficientRights)
+        );
+
+        // Stale ABA handle to slot 1 (gen 4) is rejected
+        let stale_slot1 = CapHandle {
+            slot: 1,
+            gen: 4,
+            rights: CAP_RIGHT_ALL,
+        };
+        assert_eq!(
+            lookup_cap_handle(&table, stale_slot1, 20, CAP_RIGHT_READ),
+            Err(CapArenaError::GenerationMismatch)
+        );
+
+        // Saturated generation slot 2, occupied slot 1, and non-delegatable child fail closed
+        let snapshot = table;
+        assert_eq!(
+            delegate_cap_handle(&mut table, root_handle, 10, 2, 30, CAP_RIGHT_READ),
+            Err(CapArenaError::GenerationMismatch)
+        );
+        assert_eq!(
+            delegate_cap_handle(&mut table, root_handle, 10, 1, 30, CAP_RIGHT_READ),
+            Err(CapArenaError::InvalidCapSlot)
+        );
+        assert_eq!(
+            delegate_cap_handle(&mut table, child_handle, 20, 2, 30, CAP_RIGHT_READ),
+            Err(CapArenaError::InsufficientRights)
+        );
+        assert_eq!(table, snapshot);
+
+        // Scheme registry uniqueness and provider lookup
+        let valid_schemes = [
+            SchemeBinding {
+                active: false,
+                scheme: SchemeKind::Net,
+                provider_sip: 1,
+                cap_slot: 0,
+            },
+            SchemeBinding {
+                active: true,
+                scheme: SchemeKind::Net,
+                provider_sip: 2,
+                cap_slot: 1,
+            },
+            SchemeBinding {
+                active: true,
+                scheme: SchemeKind::Kv,
+                provider_sip: 3,
+                cap_slot: 2,
+            },
+        ];
+        assert_eq!(validate_scheme_registry(&valid_schemes), Ok(()));
+        assert_eq!(
+            lookup_scheme_provider(&valid_schemes, SchemeKind::Net),
+            Ok(valid_schemes[1])
+        );
+        assert_eq!(
+            lookup_scheme_provider(&valid_schemes, SchemeKind::Tty),
+            Err(CapArenaError::SchemeNotBound)
+        );
+
+        let dup_schemes = [
+            valid_schemes[1],
+            SchemeBinding {
+                active: true,
+                scheme: SchemeKind::Net,
+                provider_sip: 9,
+                cap_slot: 4,
+            },
+        ];
+        assert_eq!(
+            validate_scheme_registry(&dup_schemes),
+            Err(CapArenaError::DuplicateSchemeBinding)
         );
     }
 }
