@@ -21,6 +21,7 @@ pub mod pcc_linked;
 pub mod pcc_mem;
 pub mod pcc_report;
 pub mod pcc_store_world;
+pub mod pcc_store_world_regalloc;
 pub mod refinement_store;
 pub mod verify_elf;
 

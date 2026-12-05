@@ -22,6 +22,10 @@ use noble_pcc::pcc_store_world::{
     run_verify_store_world_pcc_with_registration, StoreWorldProgram, StoreWorldVerifySpec,
     VerifyStoreWorldPccArgs, DEFAULT_STORE_WORLD_LEAN_TIMEOUT_MS,
 };
+use noble_pcc::pcc_store_world_regalloc::{
+    run_verify_store_world_regalloc_pcc, VerifyStoreWorldRegallocPccArgs,
+    DEFAULT_REGALLOC_LEAN_TIMEOUT_MS,
+};
 use noble_ssa::nssa_call_ir::TargetIsaProfile;
 
 fn print_usage() {
@@ -33,6 +37,7 @@ fn print_usage() {
            verify-leaf-pcc         Verify one of the 6 HW-56 proved leaf kernels directly against a final ELF64 (--vaddr or --symbol) + nanoda_bin 8MB + leanchecker-paranoid\n\
            verify-linked-pcc       Verify compositional linked ELF64 binary (validateLinkedBinary + checkProgSafe + nanoda_bin 8MB + --target-profile)\n\
            verify-store-world-pcc  Verify NSSA-2A StoreWorld linked ELF64 binary (validateStoreWorldLinked_sound + checkStoreWorldSafe_sound + nanoda_bin 8MB + leanchecker-paranoid / --certified-base-cache)\n\
+           verify-store-world-regalloc-pcc Verify register-allocated leaf StoreWorld ELF64 binary (X86_64RegAllocSem.validateRegAllocProg_sound + nanoda_bin 8MB + leanchecker-paranoid)\n\
            certify-sw-base         Build & certify X86_64StoreWorldSem base .olean closure ONCE with leanchecker-paranoid --fresh + nanoda_bin 8MB into --cache-dir <DIR>\n\
            check-linkset           Verify locked linkset manifest C1–C4, C6–C7 + noble-linkset/v1 BLAKE3 integrity\n\
            admit-linkset           Verify locked linkset + C5 runtime policy admission (--policy <POLICY.json> [--receipt-bundle <BUNDLE.json>]... [--trusted-commitments <COMMITMENTS.json>] [--require-independent-kernel]) without mutating linkset_blake3\n\
@@ -904,6 +909,163 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
     }
 }
 
+fn dispatch_verify_store_world_regalloc_pcc(rest: &[String]) {
+    let checked_arg = |flag: &str| -> Option<String> {
+        match cli_arg_val_checked(rest, flag) {
+            Ok(v) => v,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "verified": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    })
+                );
+                std::process::exit(2);
+            }
+        }
+    };
+    let ssa_path = match parse_store_world_ssa_arg(rest) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "verified": false,
+                    "error_code": "E_USAGE",
+                    "error": "verify-store-world-regalloc-pcc requires --ssa <FILE.nssa> --elf <FILE.elf> --alloc-map <FILE.json> [--out-lean <FILE>] [--elf-symbol <SYM>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]"
+                })
+            );
+            std::process::exit(2);
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "verified": false,
+                    "error_code": err.code,
+                    "error": err.message,
+                })
+            );
+            std::process::exit(2);
+        }
+    };
+    let elf_path = match checked_arg("--elf") {
+        Some(p) => PathBuf::from(p),
+        None => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "verified": false,
+                    "error_code": "E_USAGE",
+                    "error": "verify-store-world-regalloc-pcc requires --elf <FILE.elf>"
+                })
+            );
+            std::process::exit(2);
+        }
+    };
+    let alloc_map_path = match checked_arg("--alloc-map") {
+        Some(p) => PathBuf::from(p),
+        None => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "verified": false,
+                    "error_code": "E_USAGE",
+                    "error": "verify-store-world-regalloc-pcc requires --alloc-map <FILE.json>"
+                })
+            );
+            std::process::exit(2);
+        }
+    };
+    let out_lean = checked_arg("--out-lean").map(PathBuf::from);
+    let elf_symbol = checked_arg("--elf-symbol");
+    let proof_dir = PathBuf::from(
+        checked_arg("--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+    );
+    let lean_bin = PathBuf::from(
+        checked_arg("--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+    );
+    let olean_dir = checked_arg("--olean-dir").map(PathBuf::from);
+    let independent_kernel = cli_has_flag(rest, "--independent-kernel");
+    let timeout_ms = match checked_arg("--timeout-ms") {
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "verified": false,
+                        "error_code": "E_USAGE",
+                        "error": format!("invalid --timeout-ms `{s}` (expected unsigned integer)")
+                    })
+                );
+                std::process::exit(2);
+            }
+        },
+        None => DEFAULT_REGALLOC_LEAN_TIMEOUT_MS,
+    };
+    let trust = match parse_lean_trust_options(rest) {
+        Ok(t) => t,
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "rejected",
+                    "verified": false,
+                    "error_code": err.code,
+                    "error": err.message,
+                })
+            );
+            std::process::exit(2);
+        }
+    };
+    let rargs = VerifyStoreWorldRegallocPccArgs {
+        ssa_path,
+        elf_path,
+        alloc_map_path,
+        out_lean,
+        elf_symbol,
+        proof_dir,
+        lean_bin,
+        olean_dir,
+        independent_kernel,
+        timeout_ms,
+        trust,
+    };
+    match run_verify_store_world_regalloc_pcc(&rargs) {
+        Ok(receipt) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&receipt).unwrap_or_default()
+            );
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "rejected",
+                    "verified": false,
+                    "error_code": err.code,
+                    "error": err.message,
+                    "lean_ms": err.lean_ms.unwrap_or(0),
+                    "axioms": err.axioms,
+                    "lean_output": err.lean_output,
+                }))
+                .unwrap_or_default()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--version" {
@@ -935,6 +1097,10 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("verify-store-world-pcc") {
         dispatch_verify_store_world_pcc(&args[2..]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("verify-store-world-regalloc-pcc") {
+        dispatch_verify_store_world_regalloc_pcc(&args[2..]);
         return;
     }
     if args.get(1).map(String::as_str) == Some("register-refinement") {
