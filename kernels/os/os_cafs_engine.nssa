@@ -1,0 +1,283 @@
+// NOS-1 Part A, kernel 3: content-addressed file-system metadata engine (Pure Noble OS core engine).
+//
+// Compiled straight to x86-64 ELF64 by `noble-lower compile-store-world` (no Clang/LLVM) and
+// checked down to the loader-view bytes by `noble-pcc verify-store-world-pcc --independent-kernel`.
+// There is no per-function Lean.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %fs : u8* (4096 B metadata block, writable)   rsi = %io : u8* (64 B, writable)
+//   rdx = %op : i64                                     rcx = %arg : i64 (reserved, ignored)
+//   rax = result : i64 (0 = OK, negative = error)
+//
+// `%fs` layout (all fields little-endian u64; 64 + 32 * 64 = 2112 B used of 4096 B):
+//   superblock words w0..w7 at fs[0..64):
+//     w0 [0]   magic              0x534641434C424F4E ("NOBLCAFS" as LE bytes)
+//     w1 [8]   version            1
+//     w2 [16]  total_sectors      64..=65536 (512 B sectors)
+//     w3 [24]  data_start_sector  16
+//     w4 [32]  next_free_sector   data_start_sector..=total_sectors (append-only bump pointer)
+//     w5 [40]  entry_count        0..=32 live directory entries
+//     w6 [48]  seq_no             monotonic commit sequence
+//     w7 [56]  sb_checksum        w0 ^ w1 ^ w2 ^ w3 ^ w4 ^ w5 ^ w6 ^ 0x9E3779B97F4A7C15
+//   directory entry i (0..32) at 64 + i * 64:
+//     +0   used             0 = empty, nonzero = live (ALLOC_COMMIT writes 1)
+//     +8   name_hash        64-bit key id (e.g. FNV-1a of the path)
+//     +16  start_sector
+//     +24  sector_count
+//     +32  byte_len
+//     +40  content_hash_lo  BLAKE3 digest bytes 0..8 (LE u64)
+//     +48  content_hash_hi  BLAKE3 digest bytes 8..16 (LE u64)
+//     +56  entry_version    seq_no of the commit that last wrote this entry (strictly increasing)
+//
+// `%io` layout (little-endian u64[8]): request words a0..a3 at [0] [8] [16] [24];
+//   result words at [32] [40] [48] [56].
+//
+// SB_VALID means: magic matches, version == 1, 64 <= total_sectors <= 65536,
+// data_start_sector == 16, 16 <= next_free_sector <= total_sectors, entry_count <= 32, and
+// sb_checksum is exact.
+//
+// Operations (`%op`):
+//   1 VALIDATE_SB    returns 0 when SB_VALID holds, otherwise -40. Never writes.
+//   2 ALLOC_COMMIT   a0 = name_hash, a1 = byte_len, a2 = content_hash_lo, a3 = content_hash_hi.
+//                    Returns -40 unless SB_VALID. sectors = max(1, ceil(byte_len / 512)).
+//                    Returns -41 when byte_len > 65536 or
+//                    next_free_sector + sectors > total_sectors.
+//                    Picks a slot: the lowest live entry with this name_hash (updated in place;
+//                    data sectors are always freshly appended, never overwritten). If there is
+//                    none, it takes the lowest empty slot, which needs entry_count < 32. Returns
+//                    -42 when neither exists.
+//                    Sets seq_no += 1 and writes the entry {1, a0, next_free_sector, sectors, a1,
+//                    a2, a3, seq_no}. Then next_free_sector += sectors, entry_count += 1 (new
+//                    entry only), and sb_checksum is recomputed. Writes io[32] = slot,
+//                    io[40] = start_sector, io[48] = sectors, and returns 0.
+//   3 LOOKUP_VERIFY  a0 = name_hash, a1 = observed_hash_lo, a2 = observed_hash_hi,
+//                    a3 = verify_hash_flag.
+//                    Returns -40 unless SB_VALID, and -43 when there is no live entry with this
+//                    name_hash. It then requires start_sector >= 16 and
+//                    start_sector + sector_count <= next_free_sector. That check is written
+//                    overflow-free as sector_count <= next_free_sector - 16 and
+//                    start_sector - 16 <= next_free_sector - 16 - sector_count. When a3 != 0 it
+//                    also requires an exact 128-bit match of the observed hash against the stored
+//                    hash, so a 1-bit tamper fails closed. Any failed check returns -40.
+//                    Writes io[32] = start_sector, io[40] = sector_count, io[48] = byte_len,
+//                    io[56] = slot, and returns 0.
+//   other            returns -44 (ERR_CAFS_INVALID_OP) and writes nothing.
+//
+// Error codes: 0 OK, -40 ERR_CAFS_CORRUPT, -41 ERR_CAFS_NO_SPACE, -42 ERR_CAFS_DIR_FULL,
+//              -43 ERR_CAFS_NOT_FOUND, -44 ERR_CAFS_INVALID_OP. No failing operation writes
+//              `%fs` or `%io`.
+//
+// Memory safety for any input: every directory byte offset is formed as (idx << 6) & 0x7C0, so
+// it is statically bounded by 1984. For validated indices (idx < 32) the mask changes nothing.
+//
+// Parser note: an `if` with no `else`, closed by a bare `}` and followed directly by `} else {`,
+// would take that `else` as its own. Such `if`s therefore carry an explicit empty `else`, which
+// costs no extra bytes.
+@pre writable_const 0 4096
+@pre writable_const 1 64
+fn os_cafs_engine_exec(buf.u8 %fs, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c6 = const 6
+  %c8 = const 8
+  %c9 = const 9
+  %c16 = const 16
+  %c24 = const 24
+  %c31 = const 31
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c511 = const 511
+  %c65472 = const 65472
+  %c65536 = const 65536
+  %m_ent = const 0x7C0
+  %magic = const 0x534641434C424F4E
+  // Folded constant = magic ^ version(1) ^ data_start_sector(16) ^ 0x9E3779B97F4A7C15.
+  // Valid whenever k_mag && k_ver && k_ds hold (and sb_ok requires all three).
+  %ck_fold = const 0xCD7138FA3308334A
+
+  // Directory entry field base pointers (fs + 64 + field offset).
+  %p_used = i64.add %fs, %c64
+  %p_name = i64.add %fs, 72
+  %p_start = i64.add %fs, 80
+  %p_count = i64.add %fs, 88
+  %p_blen = i64.add %fs, 96
+  %p_hlo = i64.add %fs, 104
+  %p_hhi = i64.add %fs, 112
+  %p_ver = i64.add %fs, 120
+
+  // Request words.
+  %a0 = buf.load.u64 %io, %c0
+  %a1 = buf.load.u64 %io, %c8
+  %a2 = buf.load.u64 %io, %c16
+  %a3 = buf.load.u64 %io, %c24
+
+  // Superblock validation (shared by every operation).
+  %w0 = buf.load.u64 %fs, %c0
+  %w1 = buf.load.u64 %fs, %c8
+  %w2 = buf.load.u64 %fs, %c16
+  %w3 = buf.load.u64 %fs, %c24
+  %w4 = buf.load.u64 %fs, %c32
+  %w5 = buf.load.u64 %fs, %c40
+  %w6 = buf.load.u64 %fs, %c48
+  %w7 = buf.load.u64 %fs, %c56
+  %k_mag = i64.eq %w0, %magic
+  %k_ver = i64.eq %w1, %c1
+  // 64 <= w2 <= 65536  <=>  (w2 - 64) <=u 65472
+  %r2 = i64.sub %w2, %c64
+  %k_ts = i64.ule %r2, %c65472
+  %k_ds = i64.eq %w3, %c16
+  // 16 <= w4 <= w2  <=>  (w4 - 16) <=u (w2 - 16), given w2 >= 64
+  %r4 = i64.sub %w4, %c16
+  %r2b = i64.sub %w2, %c16
+  %k_nf = i64.ule %r4, %r2b
+  %k_ec = i64.ule %w5, %c32
+  %p03 = i64.xor %w2, %ck_fold
+  %x4 = i64.xor %p03, %w4
+  %x5 = i64.xor %x4, %w5
+  %x6 = i64.xor %x5, %w6
+  %k_ck = i64.eq %x6, %w7
+  %s1 = i64.and %k_mag, %k_ver
+  %s2 = i64.and %s1, %k_ts
+  %s3 = i64.and %s2, %k_ds
+  %s4 = i64.and %s3, %k_nf
+  %s5 = i64.and %s4, %k_ec
+  %sb_ok = i64.and %s5, %k_ck
+
+  // Directory scan for a0 = name_hash (high-to-low, so the final hits are the lowest indices).
+  let mut %match_i = copy %c32
+  let mut %empty_i = copy %c32
+  for %i in 0..%c32 {
+    %j = i64.sub %c31, %i
+    %j_sh = i64.shl %j, %c6
+    %j_off = i64.and %j_sh, %m_ent
+    %j_used = buf.load.u64 %p_used, %j_off
+    if %j_used {
+      %j_name = buf.load.u64 %p_name, %j_off
+      %j_diff = i64.xor %j_name, %a0
+      if %j_diff {
+      } else {
+        %match_i = copy %j
+      }
+    } else {
+      %empty_i = copy %j
+    }
+  }
+  %has_match = i64.ult %match_i, %c32
+
+  let mut %ret = -40
+
+  %d1 = i64.sub %op, %c1
+  if %d1 {
+    %d2 = i64.sub %d1, %c1
+    if %d2 {
+      %d3 = i64.sub %d2, %c1
+      if %d3 {
+        %ret = const -44
+      } else {
+        // 3 = LOOKUP_VERIFY
+        if %sb_ok {
+          if %has_match {
+            %m_sh = i64.shl %match_i, %c6
+            %m_off = i64.and %m_sh, %m_ent
+            %l_st = buf.load.u64 %p_start, %m_off
+            %l_cnt = buf.load.u64 %p_count, %m_off
+            %l_len = buf.load.u64 %p_blen, %m_off
+            %l_cok = i64.ule %l_cnt, %r4
+            %l_lim = i64.sub %r4, %l_cnt
+            %l_s = i64.sub %l_st, %c16
+            %l_sok = i64.ule %l_s, %l_lim
+            let mut %l_ok = i64.and %l_cok, %l_sok
+            if %a3 {
+              %l_hlo = buf.load.u64 %p_hlo, %m_off
+              %l_hhi = buf.load.u64 %p_hhi, %m_off
+              %l_d0 = i64.xor %l_hlo, %a1
+              %l_d1 = i64.xor %l_hhi, %a2
+              %l_d = i64.or %l_d0, %l_d1
+              if %l_d {
+                %l_ok = copy %c0
+              } else {
+              }
+            } else {
+            }
+            if %l_ok {
+              buf.store.u64 %io, %c32, %l_st
+              buf.store.u64 %io, %c40, %l_cnt
+              buf.store.u64 %io, %c48, %l_len
+              buf.store.u64 %io, %c56, %match_i
+              %ret = copy %c0
+            } else {
+            }
+          } else {
+            %ret = const -43
+          }
+        } else {
+        }
+      }
+    } else {
+      // 2 = ALLOC_COMMIT
+      if %sb_ok {
+        %len_ok = i64.ule %a1, %c65536
+        %sz0 = i64.add %a1, %c511
+        %sz1 = i64.shr %sz0, %c9
+        %sz_z = i64.eq %a1, %c0
+        %sects = i64.or %sz1, %sz_z
+        %end = i64.add %w4, %sects
+        %sp_ok = i64.ule %end, %w2
+        %fit = i64.and %len_ok, %sp_ok
+        if %fit {
+          // New entry needs both an empty slot and entry_count < 32: (empty_i | w5) <u 32.
+          %new_or = i64.or %empty_i, %w5
+          %new_ok = i64.ult %new_or, %c32
+          %dir_ok = i64.or %has_match, %new_ok
+          if %dir_ok {
+            let mut %tgt = copy %empty_i
+            let mut %ec_new = i64.add %w5, %c1
+            if %has_match {
+              %tgt = copy %match_i
+              %ec_new = copy %w5
+            } else {
+            }
+            %t_sh = i64.shl %tgt, %c6
+            %t_off = i64.and %t_sh, %m_ent
+            %sq = i64.add %w6, %c1
+            buf.store.u64 %p_used, %t_off, %c1
+            buf.store.u64 %p_name, %t_off, %a0
+            buf.store.u64 %p_start, %t_off, %w4
+            buf.store.u64 %p_count, %t_off, %sects
+            buf.store.u64 %p_blen, %t_off, %a1
+            buf.store.u64 %p_hlo, %t_off, %a2
+            buf.store.u64 %p_hhi, %t_off, %a3
+            buf.store.u64 %p_ver, %t_off, %sq
+            buf.store.u64 %fs, %c32, %end
+            buf.store.u64 %fs, %c40, %ec_new
+            buf.store.u64 %fs, %c48, %sq
+            %y4 = i64.xor %p03, %end
+            %y5 = i64.xor %y4, %ec_new
+            %y6 = i64.xor %y5, %sq
+            buf.store.u64 %fs, %c56, %y6
+            buf.store.u64 %io, %c32, %tgt
+            buf.store.u64 %io, %c40, %w4
+            buf.store.u64 %io, %c48, %sects
+            %ret = copy %c0
+          } else {
+            %ret = const -42
+          }
+        } else {
+          %ret = const -41
+        }
+      } else {
+      }
+    }
+  } else {
+    // 1 = VALIDATE_SB
+    if %sb_ok {
+      %ret = copy %c0
+    } else {
+    }
+  }
+
+  ret %ret
+}

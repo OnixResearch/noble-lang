@@ -1,0 +1,207 @@
+// NOS-1 Part A, kernel 2: linear-ownership SPSC descriptor ring (Pure Noble OS core engine).
+//
+// Compiled straight to x86-64 ELF64 by `noble-lower compile-store-world` (no Clang/LLVM) and
+// checked down to the loader-view bytes by `noble-pcc verify-store-world-pcc --independent-kernel`.
+// There is no per-function Lean.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ring : u8* (2048 B, writable)    rsi = %io : u8* (64 B, writable)
+//   rdx = %op   : i64                       rcx = %arg : i64 (reserved, ignored)
+//   rax = result : i64 (0 = OK, negative = error)
+//
+// `%ring` layout (all fields little-endian u64; 64 + 16 * 64 = 1088 B used of 2048 B):
+//   [0..8)    head             consumer index, always in 0..16
+//   [8..16)   tail             producer index, always in 0..16
+//   [16..24)  count_ready      number of READY slots (0..=16)
+//   [24..32)  total_published  monotonic counter
+//   [32..40)  total_consumed   monotonic counter
+//   [40..64)  reserved (never touched)
+//   slot s (0..16) at 64 + s * 64:
+//     +0   state        0 = FREE, 1 = OWNED_TX, 2 = READY, 3 = OWNED_RX
+//     +8   owner_sip    owning SIP id while OWNED_TX / OWNED_RX
+//     +16  scheme_id
+//     +24  payload_len
+//     +32  payload_tag  opaque token
+//     +40..+64 reserved (never touched)
+//
+// `%io` layout (little-endian u64[8]): request words a0..a4 at [0] [8] [16] [24] [32];
+//   result words at [32] [40] [48] [56].
+//
+// The slot lifecycle is linear:
+//   FREE -ACQUIRE_TX-> OWNED_TX -PUBLISH-> READY -CONSUME_RX-> OWNED_RX -RECYCLE-> FREE
+// Each slot has exactly one owner at a time, and producers publish in strict FIFO order
+// (slot == tail).
+//
+// Operations (`%op`):
+//   1 ACQUIRE_TX  a0 = owner_sip. Uses the producer slot s = tail. Requires count_ready < 16 and
+//                 slot[s].state == FREE. Sets FREE -> OWNED_TX, owner_sip := a0, writes
+//                 io[32] = s, returns 0. Otherwise returns -1 (ERR_RING_FULL).
+//   2 PUBLISH     a0 = slot_idx, a1 = owner_sip, a2 = scheme_id, a3 = payload_len, a4 = tag.
+//                 Requires slot_idx < 16, state == OWNED_TX, owner_sip == a1,
+//                 slot_idx == (tail & 15) and count_ready < 16. Sets OWNED_TX -> READY, stores
+//                 scheme/len/tag, tail := (tail + 1) & 15, increments count_ready and
+//                 total_published, returns 0. Otherwise returns -2 (ERR_RING_OWNERSHIP).
+//   3 CONSUME_RX  a0 = rx_sip. Returns -3 (ERR_RING_EMPTY) when count_ready == 0. Otherwise
+//                 s = head & 15 must be READY (else -2). Sets READY -> OWNED_RX, owner_sip := a0,
+//                 head := (head + 1) & 15, decrements count_ready, increments total_consumed,
+//                 writes io[32] = s, io[40] = scheme_id, io[48] = payload_len, io[56] = tag,
+//                 returns 0.
+//   4 RECYCLE     a0 = slot_idx, a1 = rx_sip. Requires slot_idx < 16, state == OWNED_RX and
+//                 owner_sip == a1. Zeroes owner/scheme/len/tag, sets OWNED_RX -> FREE,
+//                 returns 0. Otherwise returns -2.
+//   other         returns -4 (ERR_RING_INVALID_OP) and writes nothing.
+//
+// No failing operation writes `%ring` or `%io`.
+//
+// Memory safety for any input: every slot byte offset is formed as (idx << 6) & 0x3C0, so it is
+// statically bounded by 960. For validated indices (idx < 16) the mask changes nothing.
+@pre writable_const 0 2048
+@pre writable_const 1 64
+fn os_linear_ring_exec(buf.u8 %ring, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c15 = const 15
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %m_slot = const 0x3C0
+  %e_full = const -1
+  %e_own = const -2
+  %e_empty = const -3
+
+  // Slot field base pointers (ring + 64 + field offset).
+  %p_state = i64.add %ring, 64
+  %p_owner = i64.add %ring, 72
+  %p_scheme = i64.add %ring, 80
+  %p_len = i64.add %ring, 88
+  %p_tag = i64.add %ring, 96
+
+  // Ring header.
+  %head = buf.load.u64 %ring, %c0
+  %tail = buf.load.u64 %ring, %c8
+  %cnt = buf.load.u64 %ring, %c16
+  %tail_m = i64.and %tail, %c15
+  %has_room = i64.ult %cnt, %c16
+
+  // Request words.
+  %a0 = buf.load.u64 %io, %c0
+  %a1 = buf.load.u64 %io, %c8
+
+  // Decode a0 as a slot index for PUBLISH / RECYCLE.
+  %x_in = i64.ult %a0, %c16
+  %x_sh = i64.shl %a0, %c6
+  %x_off = i64.and %x_sh, %m_slot
+  %x_st = buf.load.u64 %p_state, %x_off
+  %x_own = buf.load.u64 %p_owner, %x_off
+  %x_owok = i64.eq %x_own, %a1
+  %x_t0 = i64.and %x_in, %x_owok
+
+  let mut %ret = -4
+
+  %is_acq = i64.eq %op, %c1
+  if %is_acq {
+    %t_sh = i64.shl %tail_m, %c6
+    %t_off = i64.and %t_sh, %m_slot
+    %t_st = buf.load.u64 %p_state, %t_off
+    %t_free = i64.eq %t_st, %c0
+    %acq_ok = i64.and %t_free, %has_room
+    if %acq_ok {
+      buf.store.u64 %p_state, %t_off, %c1
+      buf.store.u64 %p_owner, %t_off, %a0
+      buf.store.u64 %io, %c32, %tail_m
+      %ret = copy %c0
+    } else {
+      %ret = copy %e_full
+    }
+  } else {
+    %is_pub = i64.eq %op, %c2
+    if %is_pub {
+      %pb_tx = i64.eq %x_st, %c1
+      %pb_fifo = i64.eq %a0, %tail_m
+      %pb_t1 = i64.and %x_t0, %pb_tx
+      %pb_t2 = i64.and %pb_t1, %pb_fifo
+      %pb_ok = i64.and %pb_t2, %has_room
+      if %pb_ok {
+        %a2 = buf.load.u64 %io, %c16
+        %a3 = buf.load.u64 %io, %c24
+        %a4 = buf.load.u64 %io, %c32
+        buf.store.u64 %p_state, %x_off, %c2
+        buf.store.u64 %p_scheme, %x_off, %a2
+        buf.store.u64 %p_len, %x_off, %a3
+        buf.store.u64 %p_tag, %x_off, %a4
+        %tl1 = i64.add %tail_m, %c1
+        %tl2 = i64.and %tl1, %c15
+        buf.store.u64 %ring, %c8, %tl2
+        %cn1 = i64.add %cnt, %c1
+        buf.store.u64 %ring, %c16, %cn1
+        %tp0 = buf.load.u64 %ring, %c24
+        %tp1 = i64.add %tp0, %c1
+        buf.store.u64 %ring, %c24, %tp1
+        %ret = copy %c0
+      } else {
+        %ret = copy %e_own
+      }
+    } else {
+      %is_con = i64.eq %op, %c3
+      if %is_con {
+        if %cnt {
+          %h_m = i64.and %head, %c15
+          %h_sh = i64.shl %h_m, %c6
+          %h_off = i64.and %h_sh, %m_slot
+          %h_st = buf.load.u64 %p_state, %h_off
+          %h_rdy = i64.eq %h_st, %c2
+          if %h_rdy {
+            buf.store.u64 %p_state, %h_off, %c3
+            buf.store.u64 %p_owner, %h_off, %a0
+            %hd1 = i64.add %h_m, %c1
+            %hd2 = i64.and %hd1, %c15
+            buf.store.u64 %ring, %c0, %hd2
+            %cn2 = i64.sub %cnt, %c1
+            buf.store.u64 %ring, %c16, %cn2
+            %tc0 = buf.load.u64 %ring, %c32
+            %tc1 = i64.add %tc0, %c1
+            buf.store.u64 %ring, %c32, %tc1
+            %o_sch = buf.load.u64 %p_scheme, %h_off
+            %o_len = buf.load.u64 %p_len, %h_off
+            %o_tag = buf.load.u64 %p_tag, %h_off
+            buf.store.u64 %io, %c32, %h_m
+            buf.store.u64 %io, %c40, %o_sch
+            buf.store.u64 %io, %c48, %o_len
+            buf.store.u64 %io, %c56, %o_tag
+            %ret = copy %c0
+          } else {
+            %ret = copy %e_own
+          }
+        } else {
+          %ret = copy %e_empty
+        }
+      } else {
+        %is_rec = i64.eq %op, %c4
+        if %is_rec {
+          %rc_rx = i64.eq %x_st, %c3
+          %rc_ok = i64.and %x_t0, %rc_rx
+          if %rc_ok {
+            buf.store.u64 %p_owner, %x_off, %c0
+            buf.store.u64 %p_scheme, %x_off, %c0
+            buf.store.u64 %p_len, %x_off, %c0
+            buf.store.u64 %p_tag, %x_off, %c0
+            buf.store.u64 %p_state, %x_off, %c0
+            %ret = copy %c0
+          } else {
+            %ret = copy %e_own
+          }
+        }
+      }
+    }
+  }
+
+  ret %ret
+}

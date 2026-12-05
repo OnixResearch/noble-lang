@@ -1,0 +1,187 @@
+// NOS-1 Part A, kernel 1: generational capability arena (Pure Noble OS core engine).
+//
+// Compiled straight to x86-64 ELF64 by `noble-lower compile-store-world` (no Clang/LLVM) and
+// checked down to the loader-view bytes by `noble-pcc verify-store-world-pcc --independent-kernel`.
+// There is no per-function Lean: the consumer-owned `checkStoreWorldSafe` + `validateStoreWorldLinked`
+// theorems cover this source.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %arena : u8* (2048 B, writable)   rsi = %io : u8* (64 B, writable)
+//   rdx = %op    : i64                      rcx = %arg : i64 (reserved, ignored)
+//   rax = result : i64 (0 = OK, negative = error)
+//
+// `%arena` layout (all fields little-endian u64; 64 + 32 * 32 = 1088 B used of 2048 B):
+//   [0..8)    next_epoch     global generation counter (initialise to >= 1)
+//   [8..16)   active_count   number of live slots
+//   [16..64)  reserved (never touched)
+//   slot i (0..32) at 64 + i * 32:
+//     +0   in_use       0 = free, nonzero = live (MINT writes 1)
+//     +8   scheme_id    0..=8 (TTY, SYS, NET, KV, PROC, BLK, FS, EXEC, MESH)
+//     +16  rights_mask  5-bit mask (bits 0..4; live OS NOBLE_CAP_RIGHT_*: READ=1, WRITE=2,
+//                       EXEC=4, DELEGATE=8, SCHEME_BIND=16). Must satisfy (rights & ~0x1F) == 0.
+//     +24  epoch        generation tag. A handle is (slot_idx, epoch); stale epochs fail closed.
+//
+// `%io` layout (little-endian u64[8]):
+//   [0] [8] [16] [24] request words a0..a3,  [32] [40] result words r0, r1
+//
+// Operations (`%op`):
+//   1 MINT       a0 = scheme_id, a1 = rights.
+//                Fails with -30 when scheme_id > 8 or rights has bits outside 0x1F,
+//                or -1 when no slot is free. Otherwise it takes the lowest free slot i, sets
+//                next_epoch += 1, writes slot {1, scheme_id, rights, next_epoch},
+//                increments active_count, writes r0 = i, r1 = epoch, and returns 0.
+//   2 CHECK      a0 = slot_idx, a1 = expected_epoch, a2 = expected_scheme, a3 = required_rights.
+//                Returns 0 iff slot_idx < 32, in_use == 1, epoch == a1, scheme_id == a2 and
+//                (rights & a3) == a3. Otherwise returns -30. Never writes.
+//   3 ATTENUATE  a0 = slot_idx, a1 = expected_epoch, a2 = mask.
+//                Requires a live handle with matching epoch and (mask & ~0x1F) == 0. Sets
+//                rights := rights & mask, so rights can only shrink. Writes r0 = new rights and
+//                returns 0. Otherwise returns -30 and writes nothing.
+//   4 REVOKE     a0 = slot_idx, a1 = expected_epoch.
+//                Requires a live handle with matching epoch. Sets in_use := 0 and epoch += 1
+//                (old handles become stale), decrements active_count, returns 0. Otherwise returns
+//                -30 and writes nothing.
+//   other        returns -2 (ERR_INVALID_OP) and writes nothing.
+//
+// Error codes: 0 OK, -1 ERR_CAP_FULL, -2 ERR_INVALID_OP, -30 ERR_CAP_DENIED.
+//
+// Memory safety for any input: every slot byte offset is formed as (idx << 5) & 0x3E0, so it is
+// statically bounded by 992. For validated indices (idx < 32) the mask changes nothing.
+@pre writable_const 0 2048
+@pre writable_const 1 64
+fn os_cap_arena_exec(buf.u8 %arena, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c9 = const 9
+  %c16 = const 16
+  %c24 = const 24
+  %c31 = const 31
+  %c32 = const 32
+  %c40 = const 40
+  %m_slot = const 0x3E0
+  %m_badrights = const 0xFFFFFFFFFFFFFFE0
+  %e_full = const -1
+  %e_denied = const -30
+
+  // Slot field base pointers (arena + 64 + field offset).
+  %p_inuse = i64.add %arena, 64
+  %p_scheme = i64.add %arena, 72
+  %p_rights = i64.add %arena, 80
+  %p_epoch = i64.add %arena, 88
+
+  // Request words.
+  %a0 = buf.load.u64 %io, %c0
+  %a1 = buf.load.u64 %io, %c8
+  %a2 = buf.load.u64 %io, %c16
+  %a3 = buf.load.u64 %io, %c24
+
+  // Handle decode for CHECK / ATTENUATE / REVOKE: (a0 = slot_idx, a1 = expected_epoch).
+  %h_in = i64.ult %a0, %c32
+  %h_sh = i64.shl %a0, %c5
+  %h_off = i64.and %h_sh, %m_slot
+  %h_use = buf.load.u64 %p_inuse, %h_off
+  %h_sch = buf.load.u64 %p_scheme, %h_off
+  %h_rig = buf.load.u64 %p_rights, %h_off
+  %h_epo = buf.load.u64 %p_epoch, %h_off
+  %h_live = i64.eq %h_use, %c1
+  %h_epok = i64.eq %h_epo, %a1
+  %h_t0 = i64.and %h_in, %h_live
+  %h_ok = i64.and %h_t0, %h_epok
+
+  let mut %ret = -2
+
+  %is_mint = i64.eq %op, %c1
+  if %is_mint {
+    %sch_ok = i64.ult %a0, %c9
+    %rig_x = i64.and %a1, %m_badrights
+    %rig_ok = i64.eq %rig_x, %c0
+    %mint_ok = i64.and %sch_ok, %rig_ok
+    if %mint_ok {
+      // Lowest free slot: scan high-to-low, so the final hit is the lowest index.
+      let mut %free_i = 32
+      for %i in 0..%c32 {
+        %j = i64.sub %c31, %i
+        %j_sh = i64.shl %j, %c5
+        %j_off = i64.and %j_sh, %m_slot
+        %j_use = buf.load.u64 %p_inuse, %j_off
+        if %j_use {
+        } else {
+          %free_i = copy %j
+        }
+      }
+      %has_free = i64.ult %free_i, %c32
+      if %has_free {
+        %f_sh = i64.shl %free_i, %c5
+        %f_off = i64.and %f_sh, %m_slot
+        %ne0 = buf.load.u64 %arena, %c0
+        %ne1 = i64.add %ne0, %c1
+        buf.store.u64 %arena, %c0, %ne1
+        buf.store.u64 %p_inuse, %f_off, %c1
+        buf.store.u64 %p_scheme, %f_off, %a0
+        buf.store.u64 %p_rights, %f_off, %a1
+        buf.store.u64 %p_epoch, %f_off, %ne1
+        %ac0 = buf.load.u64 %arena, %c8
+        %ac1 = i64.add %ac0, %c1
+        buf.store.u64 %arena, %c8, %ac1
+        buf.store.u64 %io, %c32, %free_i
+        buf.store.u64 %io, %c40, %ne1
+        %ret = copy %c0
+      } else {
+        %ret = copy %e_full
+      }
+    } else {
+      %ret = copy %e_denied
+    }
+  } else {
+    %is_check = i64.eq %op, %c2
+    if %is_check {
+      %ck_sch = i64.eq %h_sch, %a2
+      %ck_and = i64.and %h_rig, %a3
+      %ck_rig = i64.eq %ck_and, %a3
+      %ck_t0 = i64.and %h_ok, %ck_sch
+      %ck_ok = i64.and %ck_t0, %ck_rig
+      if %ck_ok {
+        %ret = copy %c0
+      } else {
+        %ret = copy %e_denied
+      }
+    } else {
+      %is_att = i64.eq %op, %c3
+      if %is_att {
+        %at_x = i64.and %a2, %m_badrights
+        %at_mok = i64.eq %at_x, %c0
+        %at_ok = i64.and %h_ok, %at_mok
+        if %at_ok {
+          %at_new = i64.and %h_rig, %a2
+          buf.store.u64 %p_rights, %h_off, %at_new
+          buf.store.u64 %io, %c32, %at_new
+          %ret = copy %c0
+        } else {
+          %ret = copy %e_denied
+        }
+      } else {
+        %is_rev = i64.eq %op, %c4
+        if %is_rev {
+          if %h_ok {
+            buf.store.u64 %p_inuse, %h_off, %c0
+            %rv_ep = i64.add %h_epo, %c1
+            buf.store.u64 %p_epoch, %h_off, %rv_ep
+            %rv_ac0 = buf.load.u64 %arena, %c8
+            %rv_ac1 = i64.sub %rv_ac0, %c1
+            buf.store.u64 %arena, %c8, %rv_ac1
+            %ret = copy %c0
+          } else {
+            %ret = copy %e_denied
+          }
+        }
+      }
+    }
+  }
+
+  ret %ret
+}
