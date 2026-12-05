@@ -1,0 +1,62 @@
+{
+  "schema": "noble-r4-gpu-display-receipt/v1",
+  "milestone": "R4-Track1-GPU-Display-NSSA",
+  "status": "passed",
+  "timestamp_utc": "2026-12-05T20:18:20.678Z",
+  "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "compiler_chain": "noble-lower compile-store-world (0 Clang/LLVM, 0 .ncore, 0 C11)",
+  "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+  "kernel": {
+    "source_relpath": "kernels/os/os_gpu_compositor.nssa",
+    "fn_name": "os_gpu_compositor_exec",
+    "ssa_blake3": "13ba6055e1ae2940597f629b40af2d5bdf66a0c03a93e68578c480bdd4f60e2c",
+    "raw_linked_text_blake3": "65a431c33add34d2c67dd910ed5e95f2a2ef33350bb48bc0858190fcf4ddffdb",
+    "linked_text_blake3": "db6c383f3bb50fd42b76839bcc893b26b076ccd9ee1883e4b0671c0862829e9d",
+    "linked_text_len_bytes": 4043,
+    "single_4kib_wx_page": true,
+    "stmt_count": 153,
+    "frame_bytes": 864,
+    "static_stack_bound_bytes": 872,
+    "compile_wall_ms": 2.689
+  },
+  "pcc_verification": {
+    "verified": true,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "entry_pre_nonvacuous_verified": true,
+    "inclusive_resource_verified": true,
+    "lean_ms": 7406,
+    "nanoda_passed": true,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_ms": 6129,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 251103,
+    "pcc_wall_ms": 558642.262,
+    "tamper_negative_control": {
+      "bit_flip_offset_in_text": 2021,
+      "verified": false,
+      "error_code": "E_PCC_SW_BYTES_MISMATCH",
+      "wall_ms": 7328.461
+    }
+  },
+  "silicon_fuzz_prot_none": {
+    "total_calls": 5000,
+    "hi_guard_calls": 2517,
+    "lo_guard_calls": 2483,
+    "mismatches": 0,
+    "sigsegv_count": 0,
+    "composite_calls": 252,
+    "total_pixels_written": 6575,
+    "gpu_jobs_completed": 517,
+    "surface_migrations": 153,
+    "oob_rejected_minus90": 807,
+    "cross_sip_rejected_minus30": 1864,
+    "gpu_cap_rejected_minus30": 321,
+    "invalid_op_rejected_minus2": 245,
+    "wall_ms": 25.758
+  },
+  "total_wall_ms": 566026.506
+}

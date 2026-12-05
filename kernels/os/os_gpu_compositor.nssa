@@ -1,0 +1,250 @@
+// Round 4 Track 1: Pure Noble SSA Verified 2D Framebuffer Compositor
+// + `gpu:` Capability-Gated Compute Scheme (`os_gpu_compositor_exec`).
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (0 Clang/LLVM,
+// <= 4,096 B `.text` — single 4 KiB W^X RX page) and independently proven down to exact
+// loader-view machine bytes by `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` strict 8 MiB stack + `leanchecker-paranoid --fresh`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %disp : u8* (4096 B, writable)
+//   rsi = %io   : u8* (64 B, writable)
+//   rdx = %op   : i64
+//   rcx = %arg  : i64 (caller_sip for op=2 UPDATE_AND_COMPOSITE)
+//   rax = result: i64 (0 or pixel count >= 0 on success; negative error code on failure)
+//
+// `%disp` memory layout (4096 B total, little-endian):
+//   Header [0..64):
+//     +0   fb_width (16)
+//     +8   fb_height (16)
+//     +16  surface_count
+//     +24  gpu_jobs_submitted
+//     +32  gpu_jobs_completed
+//     +40  frame_seq
+//   Surface s (0..8) at 64 + s*64 [64..576):
+//     +0   active (0=free, 1=active)
+//     +8   owner_sip
+//     +16  x (0..15)
+//     +24  y (0..15)
+//     +32  w (1..16)
+//     +40  h (1..16)
+//     +48  rgba_color (u32 zero-extended in u64)
+//     +56  z_order
+//   GPU Job j (0..8) at 576 + j*64 [576..1088):
+//     +0   state (0=FREE, 1=QUEUED, 2=DONE)
+//     +8   owner_sip
+//     +16  cap_mask
+//     +24  kernel_hash_lo
+//     +32  tensor_elems (1..=4096)
+//     +40  input_word
+//     +48  result_word
+//     +56  cost_budget (1..=100000)
+//   Framebuffer tile [1088..2112):
+//     16x16 RGBA32 linear tile = 1024 B, pixel (col, row) at 1088 + (row*16 + col)*4.
+//
+// Error codes:
+//   -2   ERR_INVALID_OP
+//   -30  ERR_CAP_DENIED (cross-SIP ownership violation or missing CAP_EXEC=0x08)
+//   -90  ERR_FB_OOB     (surface/job ID or rectangle/tensor/budget bounds out of range)
+//
+// Static memory safety:
+//   - Surface/job slot offsets are masked by `& 0x1C0` (max 448 -> base + 448 + 56 + 8 <= 1088).
+//   - Framebuffer pixel offsets are masked by `& 0x3FC` (max 1020 -> 1088 + 1020 + 4 = 2112 <= 4096).
+@pre writable_const 0 4096
+@pre writable_const 1 64
+fn os_gpu_compositor_exec(buf.u8 %disp, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c4096 = const 4096
+  %c100000 = const 100000
+  %m_slot = const 0x1C0
+  %m_fb = const 0x3FC
+  %m_u32 = const 0xFFFFFFFF
+  %e_denied = const -30
+  %e_oob = const -90
+
+  // Base pointers for surfaces [64..576), GPU jobs [576..1088), framebuffer [1088..2112).
+  %p_surf = i64.add %disp, 64
+  %p_job = i64.add %disp, 576
+  %p_fb = i64.add %disp, 1088
+
+  // Load request words from %io.
+  %a0 = buf.load.u64 %io, %c0
+  %a1 = buf.load.u64 %io, %c8
+  %a2 = buf.load.u64 %io, %c16
+  %a3 = buf.load.u64 %io, %c24
+  %a4 = buf.load.u64 %io, %c32
+  %a5 = buf.load.u64 %io, %c40
+  %a6 = buf.load.u64 %io, %c48
+  %a7 = buf.load.u64 %io, %c56
+
+  // Common slot index & masked field byte offsets (shared by surfaces and GPU jobs).
+  %id_ok = i64.ult %a0, %c8
+  %id_sh = i64.shl %a0, %c6
+  %o0 = i64.and %id_sh, %m_slot
+  %o1 = i64.add %o0, %c8
+  %o2 = i64.add %o0, %c16
+  %o3 = i64.add %o0, %c24
+  %o4 = i64.add %o0, %c32
+  %o5 = i64.add %o0, %c40
+  %o6 = i64.add %o0, %c48
+  %o7 = i64.add %o0, %c56
+
+  // Preload surface metadata (safe for any %a0 due to `& 0x1C0` mask;
+  // w and h are in 1..=16 so little-endian u8 loads are exact and statically bounded <= 255).
+  %s_act = buf.load.u64 %p_surf, %o0
+  %s_own = buf.load.u64 %p_surf, %o1
+  %sx = buf.load.u64 %p_surf, %o2
+  %sy = buf.load.u64 %p_surf, %o3
+  %sw = buf.load.u8 %p_surf, %o4
+  %sh = buf.load.u8 %p_surf, %o5
+  %s_live = i64.eq %s_act, %c1
+  %s_valid = i64.and %id_ok, %s_live
+
+  let mut %ret = -2
+
+  // op 1: CREATE_SURFACE
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    // Exact unsigned bounds check: x < 16, y < 16, 1 <= w <= 16, 1 <= h <= 16, x+w <= 16, y+h <= 16
+    // iff (x | y | (w-1) | (h-1) | (x+w-1) | (y+h-1)) < 16.
+    %wm1 = i64.sub %a4, %c1
+    %hm1 = i64.sub %a5, %c1
+    %xend = i64.add %a2, %wm1
+    %yend = i64.add %a3, %hm1
+    %u0 = i64.or %a2, %a3
+    %u1 = i64.or %u0, %wm1
+    %u2 = i64.or %u1, %hm1
+    %u3 = i64.or %u2, %xend
+    %u4 = i64.or %u3, %yend
+    %rect_ok = i64.ult %u4, %c16
+    %ok1 = i64.and %id_ok, %rect_ok
+
+    if %ok1 {
+      buf.store.u64 %disp, %c0, %c16
+      buf.store.u64 %disp, %c8, %c16
+      %was_free = i64.eq %s_act, %c0
+      if %was_free {
+        %sc0 = buf.load.u64 %disp, %c16
+        %sc1 = i64.add %sc0, %c1
+        buf.store.u64 %disp, %c16, %sc1
+      }
+      %rgba32 = i64.and %a6, %m_u32
+      buf.store.u64 %p_surf, %o0, %c1
+      buf.store.u64 %p_surf, %o1, %a1
+      buf.store.u64 %p_surf, %o2, %a2
+      buf.store.u64 %p_surf, %o3, %a3
+      buf.store.u64 %p_surf, %o4, %a4
+      buf.store.u64 %p_surf, %o5, %a5
+      buf.store.u64 %p_surf, %o6, %rgba32
+      buf.store.u64 %p_surf, %o7, %a7
+      %ret = copy %c0
+    } else {
+      %ret = copy %e_oob
+    }
+  } else {
+    // op 2: UPDATE_AND_COMPOSITE (%arg = caller_sip)
+    %is_op2 = i64.eq %op, %c2
+    if %is_op2 {
+      %own_ok = i64.eq %s_own, %arg
+      %cap_ok = i64.and %s_valid, %own_ok
+
+      if %cap_ok {
+        %new_rgba = i64.and %a1, %m_u32
+        buf.store.u64 %p_surf, %o6, %new_rgba
+        %fseq0 = buf.load.u64 %disp, %c40
+        %fseq1 = i64.add %fseq0, %c1
+        buf.store.u64 %disp, %c40, %fseq1
+
+        for %r in 0..%sh {
+          %row = i64.add %sy, %r
+          %row_base = i64.shl %row, %c4
+          for %c in 0..%sw {
+            %col = i64.add %sx, %c
+            %pix_idx = i64.add %row_base, %col
+            %pix_sh = i64.shl %pix_idx, %c2
+            %pix_off = i64.and %pix_sh, %m_fb
+            buf.store.u32 %p_fb, %pix_off, %new_rgba
+          }
+        }
+        %ret = i64.mul %sw, %sh
+      } else {
+        %ret = copy %e_denied
+      }
+    } else {
+      // op 3: SUBMIT_GPU_JOB
+      %is_op3 = i64.eq %op, %c3
+      if %is_op3 {
+        %has_exec = i64.and %a2, %c8
+        %exec_ok = i64.eq %has_exec, %c8
+        if %exec_ok {
+          %el_m1 = i64.sub %a4, %c1
+          %el_ok = i64.ult %el_m1, %c4096
+          %bd_m1 = i64.sub %a6, %c1
+          %bd_ok = i64.ult %bd_m1, %c100000
+          %j0 = i64.and %id_ok, %el_ok
+          %j_ok = i64.and %j0, %bd_ok
+          if %j_ok {
+            %prod = i64.mul %a5, %a4
+            %res_w = i64.xor %prod, %a3
+            buf.store.u64 %p_job, %o0, %c2
+            buf.store.u64 %p_job, %o1, %a1
+            buf.store.u64 %p_job, %o2, %a2
+            buf.store.u64 %p_job, %o3, %a3
+            buf.store.u64 %p_job, %o4, %a4
+            buf.store.u64 %p_job, %o5, %a5
+            buf.store.u64 %p_job, %o6, %res_w
+            buf.store.u64 %p_job, %o7, %a6
+
+            %js0 = buf.load.u64 %disp, %c24
+            %js1 = i64.add %js0, %c1
+            buf.store.u64 %disp, %c24, %js1
+            %jc0 = buf.load.u64 %disp, %c32
+            %jc1 = i64.add %jc0, %c1
+            buf.store.u64 %disp, %c32, %jc1
+            %ret = copy %c0
+          } else {
+            %ret = copy %e_oob
+          }
+        } else {
+          %ret = copy %e_denied
+        }
+      } else {
+        // op 4: MIGRATE_SURFACE_SNAPSHOT
+        %is_op4 = i64.eq %op, %c4
+        if %is_op4 {
+          %mo_ok = i64.eq %s_own, %a1
+          %m_ok = i64.and %s_valid, %mo_ok
+          if %m_ok {
+            %mcol = buf.load.u64 %p_surf, %o6
+            %mz = buf.load.u64 %p_surf, %o7
+
+            buf.store.u64 %io, %c16, %sx
+            buf.store.u64 %io, %c24, %sy
+            buf.store.u64 %io, %c32, %sw
+            buf.store.u64 %io, %c40, %sh
+            buf.store.u64 %io, %c48, %mcol
+            buf.store.u64 %io, %c56, %mz
+            buf.store.u64 %p_surf, %o1, %a2
+            %ret = copy %c0
+          } else {
+            %ret = copy %e_denied
+          }
+        }
+      }
+    }
+  }
+
+  ret %ret
+}
