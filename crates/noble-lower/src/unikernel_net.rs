@@ -205,6 +205,46 @@ void noble_net_get_live_stats(
     uint64_t *tx_frames,
     uint64_t *tcp_rx_bytes,
     uint64_t *tcp_tx_bytes);
+
+/* OS-4 lightweight UDP (IPv4 protocol 17) datagram layer for the `mesh:` scheme (port 4242).
+ * Reuses the exact Ethernet/ARP/IPv4 path, PCC-verified rfc1071_cksum_u8 checksums and the
+ * PCC-verified VirtIO TX split-ring submit/reclaim kernels. */
+#define NOBLE_NET_UDP_MAX_PAYLOAD 1400u
+#define NOBLE_NET_ARP_CACHE_SIZE  8u
+
+/* Datagram handler bound to one local UDP port. Returns the reply payload length written to
+ * `reply_buf` (0 = no reply); replies are sent back to (src_ip, src_port) from the bound port. */
+typedef size_t (*noble_udp_rx_cb)(
+    const uint8_t src_ip[4],
+    uint16_t src_port,
+    const uint8_t *payload,
+    size_t payload_len,
+    uint8_t *reply_buf,
+    size_t reply_cap);
+
+void noble_net_register_udp_port(uint16_t port, noble_udp_rx_cb on_rx);
+int  noble_net_is_ready(void);
+void noble_net_get_guest_ip(uint8_t out_ip[4]);
+/* Returns 1 and fills out_mac if `ip` is in the learned ARP cache, else 0. */
+int  noble_net_arp_lookup(const uint8_t ip[4], uint8_t out_mac[6]);
+/* Broadcasts one ARP who-has request for `ip`. Returns 0 on submit, negative if net not ready. */
+int  noble_net_arp_request(const uint8_t ip[4]);
+/* Sends one UDP datagram to an ARP-resolved peer. Returns 0 on submit; -1 net not ready,
+ * -2 peer MAC not in ARP cache, -3 payload too large. */
+int  noble_net_udp_send(
+    const uint8_t dst_ip[4],
+    uint16_t src_port,
+    uint16_t dst_port,
+    const uint8_t *payload,
+    size_t len);
+/* Bounded nested RX poll used by blocking mesh clients: processes ARP/ICMP/UDP frames while
+ * deferring TCP segments (peers retransmit). Returns 1 if any frame was consumed. */
+int  noble_net_poll_nested(void);
+void noble_net_get_udp_stats(
+    uint64_t *udp_rx,
+    uint64_t *udp_tx,
+    uint64_t *udp_bad,
+    uint64_t *arp_learned);
 #endif
 
 #endif /* NOBLE_UNIKERNEL_NET_H */
@@ -401,6 +441,46 @@ void noble_net_get_live_stats(
     uint64_t *tx_frames,
     uint64_t *tcp_rx_bytes,
     uint64_t *tcp_tx_bytes);
+
+/* OS-4 lightweight UDP (IPv4 protocol 17) datagram layer for the `mesh:` scheme (port 4242).
+ * Reuses the exact Ethernet/ARP/IPv4 path, PCC-verified rfc1071_cksum_u8 checksums and the
+ * PCC-verified VirtIO TX split-ring submit/reclaim kernels. */
+#define NOBLE_NET_UDP_MAX_PAYLOAD 1400u
+#define NOBLE_NET_ARP_CACHE_SIZE  8u
+
+/* Datagram handler bound to one local UDP port. Returns the reply payload length written to
+ * `reply_buf` (0 = no reply); replies are sent back to (src_ip, src_port) from the bound port. */
+typedef size_t (*noble_udp_rx_cb)(
+    const uint8_t src_ip[4],
+    uint16_t src_port,
+    const uint8_t *payload,
+    size_t payload_len,
+    uint8_t *reply_buf,
+    size_t reply_cap);
+
+void noble_net_register_udp_port(uint16_t port, noble_udp_rx_cb on_rx);
+int  noble_net_is_ready(void);
+void noble_net_get_guest_ip(uint8_t out_ip[4]);
+/* Returns 1 and fills out_mac if `ip` is in the learned ARP cache, else 0. */
+int  noble_net_arp_lookup(const uint8_t ip[4], uint8_t out_mac[6]);
+/* Broadcasts one ARP who-has request for `ip`. Returns 0 on submit, negative if net not ready. */
+int  noble_net_arp_request(const uint8_t ip[4]);
+/* Sends one UDP datagram to an ARP-resolved peer. Returns 0 on submit; -1 net not ready,
+ * -2 peer MAC not in ARP cache, -3 payload too large. */
+int  noble_net_udp_send(
+    const uint8_t dst_ip[4],
+    uint16_t src_port,
+    uint16_t dst_port,
+    const uint8_t *payload,
+    size_t len);
+/* Bounded nested RX poll used by blocking mesh clients: processes ARP/ICMP/UDP frames while
+ * deferring TCP segments (peers retransmit). Returns 1 if any frame was consumed. */
+int  noble_net_poll_nested(void);
+void noble_net_get_udp_stats(
+    uint64_t *udp_rx,
+    uint64_t *udp_tx,
+    uint64_t *udp_bad,
+    uint64_t *arp_learned);
 #endif
 
 #endif /* NOBLE_UNIKERNEL_NET_H */
@@ -590,6 +670,84 @@ void noble_net_register_shell_port(
 
 void noble_net_register_os_poll_cb(noble_os_poll_cb poll_cb) {
     g_os_poll_cb = poll_cb;
+}
+
+/* OS-4 UDP datagram layer state (single bound port, learned ARP cache, nested-poll flag) */
+typedef struct {
+    uint8_t valid;
+    uint8_t mac[6];
+    uint8_t ip[4];
+    uint8_t _pad;
+} noble_arp_entry_t;
+
+static noble_arp_entry_t g_arp_cache[NOBLE_NET_ARP_CACHE_SIZE];
+static uint32_t          g_arp_next          = 0u;
+static uint16_t          g_udp_port          = 0u;
+static noble_udp_rx_cb   g_udp_on_rx         = NULL;
+static int               g_net_nested        = 0;
+static int               g_serve_ready       = 0;
+static uint64_t          g_udp_rx            = 0ULL;
+static uint64_t          g_udp_tx            = 0ULL;
+static uint64_t          g_udp_bad           = 0ULL;
+static uint64_t          g_arp_learned       = 0ULL;
+static uint8_t           g_udp_reply[NOBLE_NET_UDP_MAX_PAYLOAD + 72u];
+
+void noble_net_register_udp_port(uint16_t port, noble_udp_rx_cb on_rx) {
+    g_udp_port  = port;
+    g_udp_on_rx = on_rx;
+}
+
+static void arp_cache_learn(const uint8_t ip[4], const uint8_t mac[6]) {
+    static const uint8_t k_zero_ip[4] = {0u, 0u, 0u, 0u};
+    if (noble_net_memcmp(ip, k_zero_ip, 4u) == 0 || (mac[0] & 0x01u) != 0u) {
+        return; /* never learn 0.0.0.0 or multicast/broadcast MACs */
+    }
+    for (uint32_t i = 0u; i < NOBLE_NET_ARP_CACHE_SIZE; i++) {
+        if (g_arp_cache[i].valid && noble_net_memcmp(g_arp_cache[i].ip, ip, 4u) == 0) {
+            noble_net_memcpy(g_arp_cache[i].mac, mac, 6u);
+            return;
+        }
+    }
+    uint32_t slot = g_arp_next % NOBLE_NET_ARP_CACHE_SIZE;
+    g_arp_next++;
+    g_arp_cache[slot].valid = 1u;
+    noble_net_memcpy(g_arp_cache[slot].ip, ip, 4u);
+    noble_net_memcpy(g_arp_cache[slot].mac, mac, 6u);
+    g_arp_learned++;
+}
+
+int noble_net_arp_lookup(const uint8_t ip[4], uint8_t out_mac[6]) {
+    if (ip == NULL) {
+        return 0;
+    }
+    for (uint32_t i = 0u; i < NOBLE_NET_ARP_CACHE_SIZE; i++) {
+        if (g_arp_cache[i].valid && noble_net_memcmp(g_arp_cache[i].ip, ip, 4u) == 0) {
+            if (out_mac != NULL) {
+                noble_net_memcpy(out_mac, g_arp_cache[i].mac, 6u);
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void noble_net_get_udp_stats(
+    uint64_t *udp_rx,
+    uint64_t *udp_tx,
+    uint64_t *udp_bad,
+    uint64_t *arp_learned) {
+    if (udp_rx != NULL) {
+        *udp_rx = g_udp_rx;
+    }
+    if (udp_tx != NULL) {
+        *udp_tx = g_udp_tx;
+    }
+    if (udp_bad != NULL) {
+        *udp_bad = g_udp_bad;
+    }
+    if (arp_learned != NULL) {
+        *arp_learned = g_arp_learned;
+    }
 }
 #endif
 
@@ -826,6 +984,10 @@ static void handle_arp(
     if (htype != 1u || ptype != ETH_TYPE_IPV4 || hlen != 6u || plen != 4u) {
         return;
     }
+#ifdef NOBLE_OS_MODE
+    /* Learn (sender IP -> sender MAC) from every well-formed ARP request/reply/gratuitous ARP */
+    arp_cache_learn(arp + 14u, arp + 8u);
+#endif
     if (oper != ARP_OPER_REQ) {
         return;
     }
@@ -1308,6 +1470,121 @@ static int handle_tcp(
     return shutdown_req;
 }
 
+#ifdef NOBLE_OS_MODE
+#define IP_PROTO_UDP 17u
+#define UDP_HDR_LEN  8u
+
+static uint16_t udp_ipv4_csum(
+    const uint8_t src_ip[4],
+    const uint8_t dst_ip[4],
+    const uint8_t *udp_seg,
+    size_t udp_len) {
+    uint32_t pseudo = 0u;
+    pseudo += ((uint32_t)src_ip[0] << 8) | (uint32_t)src_ip[1];
+    pseudo += ((uint32_t)src_ip[2] << 8) | (uint32_t)src_ip[3];
+    pseudo += ((uint32_t)dst_ip[0] << 8) | (uint32_t)dst_ip[1];
+    pseudo += ((uint32_t)dst_ip[2] << 8) | (uint32_t)dst_ip[3];
+    pseudo += IP_PROTO_UDP;
+    pseudo += (uint32_t)udp_len;
+    return noble_cksum16(udp_seg, udp_len, pseudo);
+}
+
+/* Builds Ethernet + IPv4 (proto 17) + UDP into g_eth_tx_frame and emits it. Returns 0 or -3. */
+static int emit_udp_datagram(
+    noble_net_state_t *st,
+    const uint8_t dst_mac[6],
+    const uint8_t dst_ip[4],
+    uint16_t src_port,
+    uint16_t dst_port,
+    const uint8_t *payload,
+    size_t payload_len,
+    noble_emit_frame_fn emit_frame,
+    void *emit_ctx) {
+    if (payload_len > NOBLE_NET_UDP_MAX_PAYLOAD ||
+        payload_len > NOBLE_ETH_FRAME_MAX - ETH_HDR_LEN - 20u - UDP_HDR_LEN) {
+        return -3;
+    }
+    size_t udp_total = UDP_HDR_LEN + payload_len;
+    size_t ip_total = 20u + udp_total;
+    size_t eth_total = ETH_HDR_LEN + ip_total;
+
+    uint8_t *f = g_eth_tx_frame;
+    noble_net_memcpy(f + 0u, dst_mac, 6u);
+    noble_net_memcpy(f + 6u, st->mac, 6u);
+    wr_be16(f + 12u, ETH_TYPE_IPV4);
+
+    uint8_t *ip = f + ETH_HDR_LEN;
+    ip[0] = 0x45u;
+    ip[1] = 0x00u;
+    wr_be16(ip + 2u, (uint16_t)ip_total);
+    wr_be16(ip + 4u, st->ip_id++);
+    wr_be16(ip + 6u, 0x4000u);
+    ip[8] = 64u;
+    ip[9] = IP_PROTO_UDP;
+    ip[10] = 0u;
+    ip[11] = 0u;
+    noble_net_memcpy(ip + 12u, st->guest_ip, 4u);
+    noble_net_memcpy(ip + 16u, dst_ip, 4u);
+    wr_be16(ip + 10u, ipv4_hdr_csum(ip, 20u));
+
+    uint8_t *udp = ip + 20u;
+    wr_be16(udp + 0u, src_port);
+    wr_be16(udp + 2u, dst_port);
+    wr_be16(udp + 4u, (uint16_t)udp_total);
+    udp[6] = 0u;
+    udp[7] = 0u;
+    if (payload_len > 0u && payload != NULL) {
+        noble_net_memcpy(udp + UDP_HDR_LEN, payload, payload_len);
+    }
+    uint16_t cs = udp_ipv4_csum(st->guest_ip, dst_ip, udp, udp_total);
+    wr_be16(udp + 6u, (cs == 0u) ? 0xFFFFu : cs);
+    g_udp_tx++;
+    emit_eth_wrapper(st, emit_frame, emit_ctx, f, eth_total);
+    return 0;
+}
+
+static void handle_udp(
+    noble_net_state_t *st,
+    const uint8_t src_mac[6],
+    const uint8_t src_ip[4],
+    const uint8_t *udp,
+    size_t udp_len,
+    noble_emit_frame_fn emit_frame,
+    void *emit_ctx) {
+    if (udp_len < UDP_HDR_LEN) {
+        g_udp_bad++;
+        st->rx_bad_frames++;
+        return;
+    }
+    uint16_t src_port = rd_be16(udp + 0u);
+    uint16_t dst_port = rd_be16(udp + 2u);
+    uint16_t ulen     = rd_be16(udp + 4u);
+    uint16_t ucsum    = rd_be16(udp + 6u);
+    if ((size_t)ulen < UDP_HDR_LEN || (size_t)ulen > udp_len) {
+        g_udp_bad++;
+        st->rx_bad_frames++;
+        return;
+    }
+    if (ucsum != 0u && udp_ipv4_csum(src_ip, st->guest_ip, udp, (size_t)ulen) != 0u) {
+        g_udp_bad++;
+        st->rx_bad_frames++;
+        return;
+    }
+    arp_cache_learn(src_ip, src_mac);
+    if (g_udp_on_rx == NULL || g_udp_port == 0u || dst_port != g_udp_port) {
+        return;
+    }
+    g_udp_rx++;
+    size_t rlen = g_udp_on_rx(
+        src_ip, src_port, udp + UDP_HDR_LEN, (size_t)ulen - UDP_HDR_LEN,
+        g_udp_reply, NOBLE_NET_UDP_MAX_PAYLOAD);
+    if (rlen > 0u && rlen <= NOBLE_NET_UDP_MAX_PAYLOAD) {
+        (void)emit_udp_datagram(
+            st, src_mac, src_ip, g_udp_port, src_port, g_udp_reply, rlen, emit_frame, emit_ctx);
+    }
+}
+#endif
+
 static int handle_ipv4(
     noble_net_state_t *st,
     const uint8_t *frame,
@@ -1360,6 +1637,15 @@ static int handle_ipv4(
         handle_icmp(st, src_mac, src_ip, l4, l4_len, emit_frame, emit_ctx);
         return 0;
     }
+#ifdef NOBLE_OS_MODE
+    if (proto == IP_PROTO_UDP) {
+        handle_udp(st, src_mac, src_ip, l4, l4_len, emit_frame, emit_ctx);
+        return 0;
+    }
+    if (proto == IP_PROTO_TCP && g_net_nested != 0) {
+        return 0; /* deferred during bounded nested mesh-client polls (peer retransmits) */
+    }
+#endif
     if (proto == IP_PROTO_TCP) {
         return handle_tcp(st, src_mac, src_ip, l4, l4_len, emit_frame, emit_ctx);
     }
@@ -2612,6 +2898,70 @@ void noble_net_get_live_stats(
         *tcp_tx_bytes = g_serve_state.tcp_tx_bytes;
     }
 }
+
+int noble_net_is_ready(void) {
+    return (g_virtio.initialized && g_serve_ready) ? 1 : 0;
+}
+
+void noble_net_get_guest_ip(uint8_t out_ip[4]) {
+    if (out_ip != NULL) {
+        noble_net_memcpy(out_ip, g_serve_state.guest_ip, 4u);
+    }
+}
+
+int noble_net_arp_request(const uint8_t ip[4]) {
+    if (ip == NULL || !noble_net_is_ready()) {
+        return -1;
+    }
+    noble_net_state_t *st = &g_serve_state;
+    uint8_t *f = g_eth_tx_frame;
+    noble_net_memset(f + 0u, 0xFFu, 6u);
+    noble_net_memcpy(f + 6u, st->mac, 6u);
+    wr_be16(f + 12u, ETH_TYPE_ARP);
+    uint8_t *arp = f + ETH_HDR_LEN;
+    wr_be16(arp + 0u, 1u);
+    wr_be16(arp + 2u, ETH_TYPE_IPV4);
+    arp[4] = 6u;
+    arp[5] = 4u;
+    wr_be16(arp + 6u, ARP_OPER_REQ);
+    noble_net_memcpy(arp + 8u, st->mac, 6u);
+    noble_net_memcpy(arp + 14u, st->guest_ip, 4u);
+    noble_net_memset(arp + 18u, 0u, 6u);
+    noble_net_memcpy(arp + 24u, ip, 4u);
+    emit_eth_wrapper(st, virtio_emit_frame_cb, NULL, f, ETH_HDR_LEN + ARP_PKT_LEN);
+    return 0;
+}
+
+int noble_net_udp_send(
+    const uint8_t dst_ip[4],
+    uint16_t src_port,
+    uint16_t dst_port,
+    const uint8_t *payload,
+    size_t len) {
+    if (dst_ip == NULL || !noble_net_is_ready()) {
+        return -1;
+    }
+    if (len > NOBLE_NET_UDP_MAX_PAYLOAD) {
+        return -3;
+    }
+    uint8_t mac[6];
+    if (!noble_net_arp_lookup(dst_ip, mac)) {
+        return -2;
+    }
+    return emit_udp_datagram(
+        &g_serve_state, mac, dst_ip, src_port, dst_port, payload, len, virtio_emit_frame_cb, NULL);
+}
+
+int noble_net_poll_nested(void) {
+    if (!noble_net_is_ready() || g_net_nested != 0) {
+        return 0;
+    }
+    g_net_nested = 1;
+    int res = virtio_poll_rx_once(&g_serve_state);
+    virtio_tx_reclaim();
+    g_net_nested = 0;
+    return res & 1;
+}
 #endif
 
 int noble_net_serve_loop(const noble_net_config_t *cfg) {
@@ -2623,6 +2973,9 @@ int noble_net_serve_loop(const noble_net_config_t *cfg) {
     }
 
     noble_net_state_init(&g_serve_state, g_virtio.mac, cfg);
+#ifdef NOBLE_OS_MODE
+    g_serve_ready = 1;
+#endif
     /* Pre-warm peer/SLIRP ARP cache for minimum cold-boot-to-first-PONG latency */
     send_gratuitous_arp(&g_serve_state);
     if (cfg->log_fn != NULL) {

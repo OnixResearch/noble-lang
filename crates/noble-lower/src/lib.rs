@@ -4,6 +4,8 @@
 //! Includes:
 //! - Direct x86_64 / AVX2 / AVX-512BW PCC kernel emitters (`avx2_emit`, `emit_kernels`)
 //! - Bare-metal x86_64 PVH unikernel builder (`unikernel`, `unikernel_net`, `unikernel_resp`)
+//! - Noble OS Ring-0 microkernel (`unikernel_os`, `unikernel_blk`) with the OS-3 live PCC service
+//!   loader and OS-4 UDP 4242 multi-node mesh (`unikernel_mesh`)
 //! - Native FFI / LLVM / MLIR / CUDA / HIP / MLX / RWKV-7 lowering pipelines
 //! - Noble SSA LSP server & crossover search
 //!
@@ -34,6 +36,7 @@ pub mod rwkv7_tensor_superopt;
 pub mod store_world_emit;
 pub mod unikernel;
 pub mod unikernel_blk;
+pub mod unikernel_mesh;
 pub mod unikernel_net;
 pub mod unikernel_os;
 pub mod unikernel_resp;

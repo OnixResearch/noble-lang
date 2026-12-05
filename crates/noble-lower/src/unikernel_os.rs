@@ -7,10 +7,13 @@
 //! Subsystems provided on top of the 9 PCC-verified Noble kernels:
 //! - Real 256-entry 64-bit x86-64 IDT (`#DE`, `#UD`, `#DF`, `#GP`, `#PF` reading `CR2`, default)
 //! - Real monotonic `RDTSC` hardware timer (CPUID `0x15`/`0x16` + bounded PIT Ch2 + KVM fallback)
-//! - Ring-0 5-SIP task table (`kernel`, `ttyd`, `netd`, `kvd`, `shd`) & disjoint 4 KiB W^X
-//!   arena/generational capability table matching `noble-pcc-core::cap_arena`
-//! - Redox-style URL scheme bus (`tty:`, `sys:`, `net:`, `kv:`, `proc:`), with `kv:` routed
-//!   directly through the live PCC-verified RESP2/KV engine (`noble_resp_on_rx`)
+//! - Ring-0 9-SIP task table (`kernel`, `ttyd`, `netd`, `kvd`, `shd`, `blkd`, `fsd`, `execd`,
+//!   `meshd`) & 12 disjoint 4 KiB W^X arenas/generational capability table matching
+//!   `noble-pcc-core::cap_arena`
+//! - Redox-style URL scheme bus (`tty:`, `sys:`, `net:`, `kv:`, `proc:`, `blk:`, `fs:`, `exec:`,
+//!   `mesh:`), with `kv:` routed directly through the live PCC-verified RESP2/KV engine
+//!   (`noble_resp_on_rx`), `exec:` backed by the OS-3 dynamic PCC service loader and `mesh:` by
+//!   the OS-4 UDP port `4242` multi-node mesh (`unikernel_mesh`)
 //! - Interactive `noble> ` shell served concurrently on COM1 serial (`tty:`) AND TCP port `2323`
 
 /// Freestanding C11 integration header (`unikernel_os.h`).
@@ -40,9 +43,9 @@ extern "C" {
 
 #define NOBLE_OS_SHELL_TCP_PORT     2323u
 #define NOBLE_OS_RESP_TCP_PORT      6379u
-#define NOBLE_OS_SIP_COUNT          7u
-#define NOBLE_OS_SCHEME_COUNT       7u
-#define NOBLE_OS_MAX_ARENAS         10u
+#define NOBLE_OS_SIP_COUNT          9u
+#define NOBLE_OS_SCHEME_COUNT       9u
+#define NOBLE_OS_MAX_ARENAS         12u
 #define NOBLE_OS_MAX_CAPS           16u
 #define NOBLE_OS_MAX_FDS            16u
 #define NOBLE_OS_IPC_RING_CAP       16u
@@ -103,7 +106,9 @@ typedef enum {
     NOBLE_SCHEME_KV   = 3,
     NOBLE_SCHEME_PROC = 4,
     NOBLE_SCHEME_BLK  = 5,
-    NOBLE_SCHEME_FS   = 6
+    NOBLE_SCHEME_FS   = 6,
+    NOBLE_SCHEME_EXEC = 7,
+    NOBLE_SCHEME_MESH = 8
 } noble_scheme_kind_t;
 
 typedef struct {
@@ -116,6 +121,8 @@ typedef struct {
 } noble_scheme_binding_t;
 
 typedef void (*noble_os_poweroff_fn)(void);
+/* In-guest `noble-pcc-text/v1` BLAKE3 over one hardware-RX `.text.noble_verified` slot. */
+typedef void (*noble_os_text_blake3_fn)(const uint8_t *rx_bytes, size_t len, uint8_t out32[32]);
 
 typedef struct {
     uint64_t             text_start;
@@ -136,6 +143,11 @@ typedef struct {
     const char          *transport_name;
     const uint8_t       *slot_hashes[9];
     noble_os_poweroff_fn poweroff_fn;
+    /* OS-3 `exec:` loader: live hardware-RX slot spans + in-guest PCC text hasher */
+    const uint8_t          *slot_rx_ptrs[9];
+    uint32_t                slot_rx_lens[9];
+    noble_os_text_blake3_fn text_blake3_fn;
+    uint32_t                guest_ip_be;
 } noble_os_boot_info_t;
 
 /* Core microkernel init: 256-entry IDT, monotonic RDTSC timer, SIP/arena/cap table,
@@ -163,7 +175,7 @@ int  noble_ring_produce(uint16_t arena_id, uint32_t byte_len);
 int  noble_ring_consume(uint16_t *out_arena_id, uint32_t *out_byte_len);
 void noble_ring_get_stats(noble_ipc_ring_stats_t *out);
 
-/* Redox-style URL scheme bus (`tty:`, `sys:`, `net:`, `kv:`, `proc:`, `blk:`, `fs:`) */
+/* Redox-style URL scheme bus (`tty:`, `sys:`, `net:`, `kv:`, `proc:`, `blk:`, `fs:`, `exec:`, `mesh:`) */
 int     noble_scheme_open(uint16_t caller_sip, const char *url, uint32_t req_rights);
 int64_t noble_scheme_read(int fd, uint8_t *out_buf, size_t cap);
 int64_t noble_scheme_write(int fd, const uint8_t *data, size_t len);
@@ -318,6 +330,7 @@ noble_os_isr_stub_table:
 /// Freestanding zero-libc C11 Noble OS implementation (`unikernel_os.c`).
 pub const NOBLE_OS_C: &str = r##"#include "unikernel_os.h"
 #include "unikernel_blk.h"
+#include "unikernel_mesh.h"
 #include "unikernel_net.h"
 #include "unikernel_resp.h"
 
@@ -874,8 +887,10 @@ static void init_sips_arenas_caps_schemes(void) {
     g_sips[4] = (noble_sip_t){ 4u, 2u, 0ULL, "shd",    "proc:", "running" };
     g_sips[5] = (noble_sip_t){ 5u, 1u, 0ULL, "blkd",   "blk:",  bst.ready ? "running" : "standby" };
     g_sips[6] = (noble_sip_t){ 6u, 1u, 0ULL, "fsd",    "fs:",   fst.mounted ? "running" : "standby" };
+    g_sips[7] = (noble_sip_t){ 7u, 1u, 0ULL, "execd",  "exec:", "running" };
+    g_sips[8] = (noble_sip_t){ 8u, 1u, 0ULL, "meshd",  "mesh:", g_boot_info.net_ready ? "running" : "standby" };
 
-    /* 10 real, 4 KiB page-aligned, W^X-compliant, pairwise disjoint arenas */
+    /* 12 real, 4 KiB page-aligned, W^X-compliant, pairwise disjoint arenas */
     uint64_t ktext_len = (g_boot_info.verified_start > g_boot_info.text_start)
                              ? (g_boot_info.verified_start - g_boot_info.text_start)
                              : NOBLE_PAGE_SIZE_4K;
@@ -896,6 +911,10 @@ static void init_sips_arenas_caps_schemes(void) {
     g_arenas[7] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_shd_arena,  (uint64_t)sizeof(g_sip_shd_arena),  4u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "shd.buf"     };
     g_arenas[8] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_blkd_arena, (uint64_t)sizeof(g_sip_blkd_arena), 5u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "blkd.dma"    };
     g_arenas[9] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_fsd_arena,  (uint64_t)sizeof(g_sip_fsd_arena),  6u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "fsd.cache"   };
+    uint64_t exec_base = 0ULL, exec_len = 0ULL, mesh_base = 0ULL, mesh_len = 0ULL;
+    noble_mesh_get_arenas(&exec_base, &exec_len, &mesh_base, &mesh_len);
+    g_arenas[10] = (noble_arena_desc_t){ exec_base, exec_len, 7u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "execd.worlds" };
+    g_arenas[11] = (noble_arena_desc_t){ mesh_base, mesh_len, 8u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "meshd.pkt"    };
     g_arena_count = NOBLE_OS_MAX_ARENAS;
     g_arena_disjoint_ok = (uint32_t)validate_arena_table_disjoint(g_arenas, g_arena_count);
 
@@ -916,8 +935,10 @@ static void init_sips_arenas_caps_schemes(void) {
     }
     g_cap_table[9]  = (noble_cap_entry_t){ 1u, 0u, 5u, 8u, 0u, 1u, NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE | NOBLE_CAP_RIGHT_DELEGATE | NOBLE_CAP_RIGHT_SCHEME_BIND };
     g_cap_table[10] = (noble_cap_entry_t){ 1u, 0u, 6u, 9u, 0u, 1u, NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE | NOBLE_CAP_RIGHT_DELEGATE | NOBLE_CAP_RIGHT_SCHEME_BIND };
+    g_cap_table[11] = (noble_cap_entry_t){ 1u, 0u, 7u, 10u, 0u, 1u, NOBLE_CAP_RIGHT_ALL };
+    g_cap_table[12] = (noble_cap_entry_t){ 1u, 0u, 8u, 11u, 0u, 1u, NOBLE_CAP_RIGHT_ALL };
 
-    /* Unique Redox-style scheme registry (7 schemes) */
+    /* Unique Redox-style scheme registry (9 schemes) */
     g_schemes[0] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_TTY,  1u, 4u,  0u, "tty:"  };
     g_schemes[1] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_SYS,  0u, 2u,  0u, "sys:"  };
     g_schemes[2] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_NET,  2u, 5u,  0u, "net:"  };
@@ -925,6 +946,8 @@ static void init_sips_arenas_caps_schemes(void) {
     g_schemes[4] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_PROC, 4u, 7u,  0u, "proc:" };
     g_schemes[5] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_BLK,  5u, 9u,  0u, "blk:"  };
     g_schemes[6] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_FS,   6u, 10u, 0u, "fs:"   };
+    g_schemes[7] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_EXEC, 7u, 11u, 0u, "exec:" };
+    g_schemes[8] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_MESH, 8u, 12u, 0u, "mesh:" };
     g_scheme_registry_ok = (uint32_t)validate_scheme_registry_unique(g_schemes, NOBLE_OS_SCHEME_COUNT);
 }
 
@@ -1184,6 +1207,12 @@ int noble_scheme_open(uint16_t caller_sip, const char *url, uint32_t req_rights)
     } else if (os_starts_with(url, "fs:")) {
         scheme = (int)NOBLE_SCHEME_FS;
         path = url + 3u;
+    } else if (os_starts_with(url, "exec:")) {
+        scheme = (int)NOBLE_SCHEME_EXEC;
+        path = url + 5u;
+    } else if (os_starts_with(url, "mesh:")) {
+        scheme = (int)NOBLE_SCHEME_MESH;
+        path = url + 5u;
     } else {
         return -2; /* Unknown scheme */
     }
@@ -1511,6 +1540,18 @@ int64_t noble_scheme_read(int fd, uint8_t *out_buf, size_t cap) {
                 }
                 return (int64_t)take;
             }
+        case NOBLE_SCHEME_EXEC:
+            g_sips[7].calls++;
+            if (path[0] == '\0' || os_streq_n(path, os_strlen(path), "list")) {
+                return (int64_t)noble_exec_render_list(out_buf, cap);
+            }
+            if (os_streq_n(path, os_strlen(path), "registry")) {
+                return (int64_t)noble_exec_render_registry(out_buf, cap);
+            }
+            return -3;
+        case NOBLE_SCHEME_MESH:
+            g_sips[8].calls++;
+            return noble_mesh_scheme_read(path, g_fds[fd].rights, out_buf, cap);
         default:
             return -4;
     }
@@ -1544,6 +1585,15 @@ int64_t noble_scheme_write(int fd, const uint8_t *data, size_t len) {
             return kv_scheme_write_via_resp(g_fds[fd].path, data, len);
         case NOBLE_SCHEME_FS:
             return noble_fs_write(g_fds[fd].path, data, len, NULL);
+        case NOBLE_SCHEME_EXEC:
+            g_sips[7].calls++;
+            if (os_streq_n(g_fds[fd].path, os_strlen(g_fds[fd].path), "import")) {
+                return (int64_t)noble_sip_import_snapshot(data, len);
+            }
+            return -3;
+        case NOBLE_SCHEME_MESH:
+            g_sips[8].calls++;
+            return noble_mesh_scheme_write(g_fds[fd].path, g_fds[fd].rights, data, len);
         default:
             return -3;
     }
@@ -1670,13 +1720,20 @@ size_t noble_os_shell_exec_line(
             "  del <key>             - delete key via kv: scheme\n"
             "  verify                - show in-guest RX BLAKE3 hashes & hardware invariants\n"
             "  uptime                - show monotonic hardware RDTSC uptime_ms and tsc\n"
+            "  spawn <n> <k> [init]  - admit dynamic SIP bound to verified kernel (fnv1a|cksum|router|bytes_eq|blake3)\n"
+            "  step <n> [arg]        - run one bounded step of dynamic SIP over its 4 KiB World arena\n"
+            "  hotswap <n> <k> <caps>- live code swap under contract subsumption c_new <= c_old\n"
+            "  freeze <n> | sips     - freeze SIP / list dynamic SIPs (cat exec:list, exec:registry)\n"
+            "  registry              - list hardware-RX verified PCC service registry\n"
+            "  mesh ping <ip>        - UDP 4242 mesh ping (also: kv-get kv-set fs-read fs-write delegate)\n"
+            "  mesh migrate <n> <ip> - live SIP migration (World arena + code BLAKE3) to peer node\n"
             "  shutdown | halt       - cleanly power off the VM\n"
-            "Schemes: tty: sys: net: kv: proc: blk: fs:\n");
+            "Schemes: tty: sys: net: kv: proc: blk: fs: exec: mesh:\n");
         return w.len;
     }
 
     if (os_streq_n(tok_p[0], tok_l[0], "uname")) {
-        ow_puts(&w, "NobleOS 0.1.0 x86_64 PVH Ring-0 PCC-SIP (9 verified kernels, 7 SIPs, Verus cap-arena + linear-ring + CAFS)\n");
+        ow_puts(&w, "NobleOS 0.1.0 x86_64 PVH Ring-0 PCC-SIP (9 verified kernels, 9 SIPs, Verus cap-arena + linear-ring + CAFS + exec loader + mesh)\n");
         return w.len;
     }
 
@@ -1926,6 +1983,19 @@ size_t noble_os_shell_exec_line(
         return w.len;
     }
 
+    {
+        int mesh_handled = 0;
+        size_t mlen = noble_mesh_shell_exec(line, line_len, out_buf, out_cap, &mesh_handled);
+        if (mesh_handled) {
+            if (os_streq_n(tok_p[0], tok_l[0], "mesh")) {
+                g_sips[8].calls++;
+            } else {
+                g_sips[7].calls++;
+            }
+            return mlen;
+        }
+    }
+
     ow_puts(&w, "ERR unknown command: ");
     ow_raw(&w, tok_p[0], tok_l[0]);
     ow_puts(&w, " (try 'help')\n");
@@ -2109,7 +2179,22 @@ void noble_os_init(const noble_os_boot_info_t *info) {
     /* 3. Initialize Zero-Copy Linear-Ownership Ring Scheme Bus */
     noble_ring_init();
 
-    /* 4. Build 7 SIPs, 10 disjoint 4 KiB W^X arenas, generational cap table & 7 schemes */
+    /* 4. OS-3/OS-4: verified PCC service registry, dynamic SIP pool & UDP 4242 mesh binding */
+    {
+        noble_mesh_init_t mi;
+        os_memset(&mi, 0u, sizeof(mi));
+        for (uint32_t i = 0u; i < 9u; i++) {
+            mi.slot_rx_ptrs[i] = g_boot_info.slot_rx_ptrs[i];
+            mi.slot_rx_lens[i] = g_boot_info.slot_rx_lens[i];
+            mi.slot_hashes[i]  = (info != NULL && info->slot_hashes[i] != NULL) ? g_slot_hashes_copy[i] : NULL;
+        }
+        mi.text_blake3_fn = g_boot_info.text_blake3_fn;
+        mi.guest_ip_be    = g_boot_info.guest_ip_be;
+        mi.os_sip_count   = NOBLE_OS_SIP_COUNT;
+        noble_mesh_init(&mi);
+    }
+
+    /* 5. Build 9 SIPs, 12 disjoint 4 KiB W^X arenas, generational cap table & 9 schemes */
     init_sips_arenas_caps_schemes();
 
     noble_blk_stats_t bst;
@@ -2117,7 +2202,7 @@ void noble_os_init(const noble_os_boot_info_t *info) {
     noble_blk_get_stats(&bst);
     noble_fs_get_stats(&fst);
 
-    /* 5. Emit structured `noble_os_ready` JSON boot banner + initial `noble> ` prompt */
+    /* 6. Emit structured `noble_os_ready` JSON boot banner + initial `noble> ` prompt */
     uint8_t *banner = &g_sip_ttyd_arena[0];
     os_writer_t w;
     ow_init(&w, banner, sizeof(g_sip_ttyd_arena));
@@ -2125,7 +2210,7 @@ void noble_os_init(const noble_os_boot_info_t *info) {
     ow_u64(&w, (uint64_t)g_idt_entries);
     ow_puts(&w, ",\"sips\":");
     ow_u64(&w, (uint64_t)NOBLE_OS_SIP_COUNT);
-    ow_puts(&w, ",\"schemes\":[\"tty\",\"sys\",\"net\",\"kv\",\"proc\",\"blk\",\"fs\"],\"verified_kernels\":");
+    ow_puts(&w, ",\"schemes\":[\"tty\",\"sys\",\"net\",\"kv\",\"proc\",\"blk\",\"fs\",\"exec\",\"mesh\"],\"verified_kernels\":");
     ow_u64(&w, (uint64_t)g_boot_info.verified_kernels_count);
     ow_puts(&w, ",\"verified_exec_bytes\":");
     ow_u64(&w, g_boot_info.verified_exec_bytes);
@@ -2135,6 +2220,12 @@ void noble_os_init(const noble_os_boot_info_t *info) {
     ow_u64(&w, (uint64_t)NOBLE_OS_SHELL_TCP_PORT);
     ow_puts(&w, ",\"resp_tcp_port\":");
     ow_u64(&w, (uint64_t)NOBLE_OS_RESP_TCP_PORT);
+    ow_puts(&w, ",\"mesh_udp_port\":");
+    ow_u64(&w, (uint64_t)NOBLE_MESH_UDP_PORT);
+    ow_puts(&w, ",\"guest_ip\":\"");
+    ow_puts(&w, g_boot_info.guest_ip_str ? g_boot_info.guest_ip_str : "none");
+    ow_puts(&w, "\",\"exec_pool\":");
+    ow_u64(&w, (uint64_t)NOBLE_EXEC_MAX_SIPS);
     ow_puts(&w, ",\"net_ready\":");
     ow_puts(&w, g_boot_info.net_ready ? "true" : "false");
     ow_puts(&w, ",\"blk_ready\":");
@@ -2158,6 +2249,7 @@ mod tests {
     use super::*;
     use crate::unikernel::UNIKERNEL_C_OPT_FLAG;
     use crate::unikernel_blk::NOBLE_BLK_H;
+    use crate::unikernel_mesh::NOBLE_MESH_H;
     use crate::unikernel_net::UNIKERNEL_NET_H;
     use crate::unikernel_resp::UNIKERNEL_RESP_H;
     use std::path::PathBuf;
@@ -2228,6 +2320,14 @@ mod tests {
             "proc:",
             "blk:",
             "fs:",
+            "exec:",
+            "mesh:",
+            "execd",
+            "meshd",
+            "mesh_udp_port",
+            "noble_mesh_init",
+            "noble_mesh_shell_exec",
+            "noble_sip_import_snapshot",
             "ERR_CAFS_CORRUPT",
             "blk_ready",
             "blk_sectors",
@@ -2263,6 +2363,7 @@ mod tests {
         let net_h = dir.join("unikernel_net.h");
         let resp_h = dir.join("unikernel_resp.h");
         let blk_h = dir.join("unikernel_blk.h");
+        let mesh_h = dir.join("unikernel_mesh.h");
 
         std::fs::write(&os_h, NOBLE_OS_H).expect("write unikernel_os.h");
         std::fs::write(&os_c, NOBLE_OS_C).expect("write unikernel_os.c");
@@ -2270,6 +2371,7 @@ mod tests {
         std::fs::write(&net_h, UNIKERNEL_NET_H).expect("write unikernel_net.h");
         std::fs::write(&resp_h, UNIKERNEL_RESP_H).expect("write unikernel_resp.h");
         std::fs::write(&blk_h, NOBLE_BLK_H).expect("write unikernel_blk.h");
+        std::fs::write(&mesh_h, NOBLE_MESH_H).expect("write unikernel_mesh.h");
 
         let out_c = Command::new(&clang)
             .env("NIX_HARDENING_ENABLE", "")

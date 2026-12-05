@@ -43,6 +43,7 @@ use crate::emit_kernels::{
 };
 use crate::store_world_emit::compile_store_world_ssa_with_sw_store;
 use crate::unikernel_blk::{NOBLE_BLK_C, NOBLE_BLK_H};
+use crate::unikernel_mesh::{NOBLE_MESH_C, NOBLE_MESH_H};
 use crate::unikernel_net::{UNIKERNEL_NET_C, UNIKERNEL_NET_H};
 use crate::unikernel_os::{NOBLE_OS_C, NOBLE_OS_H, NOBLE_OS_IDT_ASM};
 use crate::unikernel_resp::{UNIKERNEL_RESP_C, UNIKERNEL_RESP_H};
@@ -217,7 +218,9 @@ pub fn format_ipv4_octets(octets: [u8; 4]) -> String {
 
 pub const UNIKERNEL_MAX_ELF_BYTES: usize = 65_536;
 pub const UNIKERNEL_RESP_MAX_ELF_BYTES: usize = 81_920;
-pub const UNIKERNEL_OS_MAX_ELF_BYTES: usize = 163_840;
+/// Noble OS ELF budget (160 KiB OS-1/OS-2 + 32 KiB for the OS-3 `exec:` PCC service loader and the
+/// OS-4 UDP 4242 `mesh:` stack in `unikernel_mesh.c`). Standard PVH/RESP budgets are unchanged.
+pub const UNIKERNEL_OS_MAX_ELF_BYTES: usize = 196_608;
 const EMBEDDED_RESP_CMD_ROUTER_NSSA: &str =
     include_str!("../../../kernels/nssa2/resp_cmd_router.nssa");
 pub const UNIKERNEL_VERIFIED_SLOT_BYTES: usize = 2_048;
@@ -4299,8 +4302,12 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
 #if NOBLE_HAS_9KERNELS
   for (size_t si = 0u; si < 9u; si++) {
     os_info.slot_hashes[si] = actual_rx_b3[si];
+    os_info.slot_rx_ptrs[si] = rx_slots[si].rx_ptr;
+    os_info.slot_rx_lens[si] = (uint32_t)rx_slots[si].len;
   }
+  os_info.text_blake3_fn         = noble_pcc_text_blake3;
 #endif
+  os_info.guest_ip_be            = NOBLE_GUEST_IP_BE;
   os_info.poweroff_fn            = vm_poweroff;
 
   noble_blk_register_mmio_map_cb(noble_map_mmio_region);
@@ -5104,8 +5111,10 @@ fn load_or_default_extra_kernel(
 
 /// Builds, links, and post-link-audits the bare-metal **Noble OS** Ring-0 PVH microkernel ELF64
 /// embedding all 9 PCC-verified Noble kernels alongside the 256-entry x86-64 IDT, monotonic
-/// RDTSC timer, 5-SIP disjoint arena/capability table, Redox-style scheme bus (`tty:`, `sys:`,
-/// `net:`, `kv:`, `proc:`), and interactive serial + TCP port `2323` shell!
+/// RDTSC timer, 9-SIP disjoint arena/capability table, Redox-style scheme bus (`tty:`, `sys:`,
+/// `net:`, `kv:`, `proc:`, `blk:`, `fs:`, `exec:`, `mesh:`), the OS-3 dynamic PCC service loader,
+/// the OS-4 UDP port `4242` multi-node mesh, and interactive serial + TCP port `2323` shell!
+/// `guest_ip` (`--ip`) is baked per node so multiple Noble OS nodes can share one L2 segment.
 pub fn run_build_noble_os(args: &BuildNobleOsArgs) -> Result<BuildUnikernelReceipt, PccElfError> {
     let guest_ip = args.guest_ip.unwrap_or_else(|| args.vmm.default_guest_ip());
     let gateway_ip = args
@@ -5493,6 +5502,9 @@ fn build_unikernel_from_payloads(
         let blk_h = build_dir.join("unikernel_blk.h");
         let blk_c = build_dir.join("unikernel_blk.c");
         let blk_o = build_dir.join("unikernel_blk.o");
+        let mesh_h = build_dir.join("unikernel_mesh.h");
+        let mesh_c = build_dir.join("unikernel_mesh.c");
+        let mesh_o = build_dir.join("unikernel_mesh.o");
 
         if mode.uses_net_resp() {
             std::fs::write(&net_h, UNIKERNEL_NET_H).map_err(|e| {
@@ -5552,6 +5564,18 @@ fn build_unikernel_from_payloads(
                     format!("write unikernel_blk.c: {e}"),
                 )
             })?;
+            std::fs::write(&mesh_h, NOBLE_MESH_H).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_BUILD_FAILED",
+                    format!("write unikernel_mesh.h: {e}"),
+                )
+            })?;
+            std::fs::write(&mesh_c, NOBLE_MESH_C).map_err(|e| {
+                PccElfError::new(
+                    "E_UNIKERNEL_BUILD_FAILED",
+                    format!("write unikernel_mesh.c: {e}"),
+                )
+            })?;
         }
 
         let boot_s_str = boot_s.to_string_lossy().to_string();
@@ -5562,6 +5586,7 @@ fn build_unikernel_from_payloads(
         let os_c_str = os_c.to_string_lossy().to_string();
         let os_idt_s_str = os_idt_s.to_string_lossy().to_string();
         let blk_c_str = blk_c.to_string_lossy().to_string();
+        let mesh_c_str = mesh_c.to_string_lossy().to_string();
         let build_dir_str = build_dir.to_string_lossy().to_string();
         let boot_o_str = boot_o.to_string_lossy().to_string();
         let payload_o_str = payload_o.to_string_lossy().to_string();
@@ -5571,6 +5596,7 @@ fn build_unikernel_from_payloads(
         let os_o_str = os_o.to_string_lossy().to_string();
         let os_idt_o_str = os_idt_o.to_string_lossy().to_string();
         let blk_o_str = blk_o.to_string_lossy().to_string();
+        let mesh_o_str = mesh_o.to_string_lossy().to_string();
         let linker_ld_str = linker_ld.to_string_lossy().to_string();
         let out_elf_tmp_str = out_elf_tmp.to_string_lossy().to_string();
 
@@ -5732,9 +5758,15 @@ fn build_unikernel_from_payloads(
             os_args.extend([os_c_str.as_str(), "-o", os_o_str.as_str()]);
             run_tool(clang_bin, &os_args, "clang(unikernel_os.c)")?;
 
+            let mut mesh_args: Vec<&str> = freestanding_c_flags.clone();
+            mesh_args.push("-DNOBLE_OS_MODE");
+            mesh_args.extend([mesh_c_str.as_str(), "-o", mesh_o_str.as_str()]);
+            run_tool(clang_bin, &mesh_args, "clang(unikernel_mesh.c)")?;
+
             link_objs.push(os_idt_o_str.as_str());
             link_objs.push(blk_o_str.as_str());
             link_objs.push(os_o_str.as_str());
+            link_objs.push(mesh_o_str.as_str());
         }
 
         // Link strict W^X PVH ELF64 with 4 KB segment alignment via ld.lld
