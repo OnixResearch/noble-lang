@@ -1,0 +1,87 @@
+{
+  "schema": "noble-nos6-smp-actors-receipt/v1",
+  "milestone": "NOS-6",
+  "status": "passed",
+  "wall_ms": 561726.588,
+  "kernel": {
+    "ssa_relpath": "kernels/os/os_smp_sched.nssa",
+    "fn_name": "os_smp_sched_exec",
+    "c_lines": 0,
+    "clang_invocations": 0,
+    "linked_text_len": 6651,
+    "wx_rx_pages_4kib": 2,
+    "stmt_count": 266,
+    "num_slots": 179,
+    "frame_bytes": 1440,
+    "static_stack_bound_bytes": 1448,
+    "ssa_blake3": "277666d0f075b4910cc712c15b5e22a0b711d390031debce6c96f036f5493975",
+    "raw_linked_text_blake3": "4598ee1d9ec1f72c631d10e49e89a2eba4662655b9ac95bd4bbac6eb6dfa0a4d",
+    "linked_text_blake3": "517c92e797522555bfbd2d901b8c52f6f695a7aa9a67e161a2ab2da042e5926f",
+    "compile_wall_ms": 2.693
+  },
+  "formal_pcc": {
+    "verified": true,
+    "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "lean_ms": 20976,
+    "leanexport_ms": 2304,
+    "nanoda_ms": 9826,
+    "nanoda_declarations_checked": 5350,
+    "nanoda_stack_size_bytes": 8388608,
+    "leanchecker_paranoid_ms": 251201,
+    "exported_theorem_roots": [
+      "sw_store_world_pcc_sound",
+      "sw_inclusive_resource_sound",
+      "sw_entry_pre_nonvacuous"
+    ],
+    "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+    "stmt_blake3": "5cd917deb1fd5536ba01cd95b5fcc813239021bfb210c906bf73b005760bef8a",
+    "export_blake3": "8d128a9d7322327698096154db3741933b6eabf0e84c02e9818588dd62e5c7fd",
+    "elf_blake3": "da19d14b4dce4c0ca82074473e2c567643349bfa950b57277940710145b7f221",
+    "wall_ms": 543653.652
+  },
+  "negative_controls": [
+    {
+      "id": "nc1_elf_1bit_text_tamper",
+      "tampered_elf_offset": 4112,
+      "rejected": true,
+      "error_code": "E_PCC_SW_BYTES_MISMATCH",
+      "wall_ms": 17740.629
+    }
+  ],
+  "live_zen5_prot_none": {
+    "total_calls": 10000,
+    "lo_guard_io_calls": 5000,
+    "hi_guard_io_calls": 5000,
+    "spawn_ok": 224,
+    "tick_ok": 3634,
+    "preemptions_observed": 1014,
+    "exhaustions_observed": 88,
+    "send_ok": 307,
+    "waiting_wakeups_observed": 10,
+    "recv_ok": 144,
+    "migrate_ok": 130,
+    "err_cap_denied_30": 95,
+    "err_bad_arg_50": 4354,
+    "err_slot_busy_51": 208,
+    "err_mailbox_full_52": 24,
+    "err_no_msg_53": 771,
+    "err_actor_running_54": 109,
+    "mismatches": 0,
+    "invariant_violations": 0,
+    "fail_closed_mutations": 0,
+    "double_deliveries_blocked": 13,
+    "cross_core_shard_checks": 21267,
+    "rr_fairness_checks": 4,
+    "epochs_executed": 20,
+    "guard_pages_prot_none": true,
+    "sched_bytes": 4096,
+    "io_bytes": 64,
+    "wall_ms": 322.778,
+    "ns_per_call_with_oracle": 32277.8
+  }
+}

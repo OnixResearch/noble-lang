@@ -1,0 +1,425 @@
+// NOS-6: Pure Noble SSA 4-Core Share-Nothing Preemptive SMP Actor Scheduler.
+//
+// Compiled directly to x86-64 ELF64 (6,651 B <= 8,192 B, 2 x 4 KiB W^X RX pages) by
+// `noble-lower compile-store-world` (zero Clang/LLVM) and formally verified down to
+// exact loader-view bytes by `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid --fresh`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %sched : u8* (4096 B, writable)   rsi = %io : u8* (64 B, writable)
+//   rdx = %op    : i64                      rcx = %arg : i64
+//   rax = result : i64 (0 = OK, negative = error)
+//
+// `%sched` layout (all fields little-endian u64; 2368 B used of 4096 B):
+//   Header [0..64):
+//     +0   num_cores                 (1..=4)
+//     +8   global_tick
+//     +16  total_preemptions
+//     +24  total_msgs_routed
+//     +32  total_affinity_migrations
+//     +40  active_actors
+//   Per-Core State (4 cores * 64 B at [64..320)):
+//     +0   current_actor_id          (0..15 or 0xFFFF=IDLE)
+//     +8   quantum_remaining
+//     +16  core_ticks
+//     +24  rr_cursor
+//     +32  shard_base_page           (disjoint W^X memory shard per core)
+//     +40  shard_pages
+//   Actor Table (16 actors * 64 B at [320..1344)):
+//     +0   state                     (0=EMPTY, 1=READY, 2=RUNNING, 3=WAITING_MSG, 4=EXHAUSTED)
+//     +8   home_core                 (0..3)
+//     +16  priority                  (0..3)
+//     +24  quantum_budget            (1..=1000)
+//     +32  total_steps
+//     +40  step_limit                (1..=1000000)
+//     +48  inbox_pending
+//     +56  cap_mask                  (<= 0x1F)
+//   Cross-Core Share-Nothing Linear Message Slots (16 slots * 64 B at [1344..2368)):
+//     +0   state                     (0=FREE, 1=IN_TRANSIT)
+//     +8   src_actor
+//     +16  dst_actor
+//     +24  dst_core
+//     +32  msg_tag
+//     +40  msg_word0
+//     +48  msg_word1
+//     +56  cap_mask                  (strictly attenuated: delegated_caps subseteq src.cap_mask)
+//
+// Operations (`%op`):
+//   1 SPAWN_ACTOR        io[0]=actor_id(0..15) io[8]=home_core(<num_cores) io[16]=priority(0..3)
+//                        io[24]=quantum_budget(1..=1000) io[32]=step_limit(1..=1000000)
+//                        io[40]=cap_mask(<=0x1F)
+//   2 APIC_TICK_PREEMPT  %arg=core_id(<num_cores) -> io[32]=selected_actor, io[40]=preempted_flag
+//   3 SEND_LINEAR_MSG    io[0]=src_actor io[8]=dst_actor io[16]=msg_tag io[24]=w0 io[32]=w1
+//                        io[40]=delegated_caps
+//   4 RECV_LINEAR_MSG    %arg=dst_actor -> io[32]=src_actor io[40]=msg_tag io[48]=w0 io[56]=w1
+//   5 MIGRATE_ACTOR_CORE io[0]=actor_id io[8]=new_core(<num_cores); READY only (never RUNNING)
+//
+// Error codes (fail-closed: zero mutations on any error):
+//     0  OK
+//   -30  ERR_CAP_DENIED        (delegated_caps not subset of src_actor.cap_mask or > 0x1F)
+//   -50  ERR_SMP_BAD_ARG       (invalid op, bounds, num_cores, or non-existent/invalid actor)
+//   -51  ERR_SMP_SLOT_BUSY     (SPAWN_ACTOR target slot != EMPTY)
+//   -52  ERR_SMP_MAILBOX_FULL  (no FREE message slot in 0..16)
+//   -53  ERR_SMP_NO_MSG        (no IN_TRANSIT message targeting dst_actor)
+//   -54  ERR_SMP_ACTOR_RUNNING (MIGRATE_ACTOR_CORE refused while actor is RUNNING)
+//
+// Memory safety: all core/actor/message slot offsets are masked with 0x3C0 (<= 960),
+// and the unified 8-word writer offset lies in [0..2304] (max access 2368 <= 4096).
+@pre writable_const 0 4096
+@pre writable_const 1 64
+fn os_smp_sched_exec(buf.u8 %sched, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c15 = const 15
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %m_slot = const 0x3C0
+  %idle = const 0xFFFF
+
+  %p_core = i64.add %sched, %c64
+  %c320 = const 320
+  %pa_st = i64.add %sched, %c320
+  %c328 = const 328
+  %pa_core = i64.add %sched, %c328
+  %c1344 = const 1344
+  %pm_st = i64.add %sched, %c1344
+  %c1360 = const 1360
+  %pm_dst = i64.add %sched, %c1360
+
+  %num_cores = buf.load.u64 %sched, %c0
+  %nc_m1 = i64.sub %num_cores, %c1
+  %nc_ok = i64.ult %nc_m1, %c4
+
+  %r0 = buf.load.u64 %io, %c0
+  %r1 = buf.load.u64 %io, %c8
+  %r2 = buf.load.u64 %io, %c16
+  %r3 = buf.load.u64 %io, %c24
+  %r4 = buf.load.u64 %io, %c32
+  %r5 = buf.load.u64 %io, %c40
+
+  %r0_ok = i64.ult %r0, %c16
+  %r0_sh = i64.shl %r0, %c6
+  %r0_off = i64.and %r0_sh, %m_slot
+  %r0_st = buf.load.u64 %pa_st, %r0_off
+
+  %arg_sh = i64.shl %arg, %c6
+  %arg_off = i64.and %arg_sh, %m_slot
+  %c_o24 = i64.add %arg_off, %c24
+  %rr = buf.load.u64 %p_core, %c_o24
+
+  // Single unified 0..16 scan for SEND (free_m), RECV (recv_m), and TICK (rr_sel).
+  let mut %free_m = copy %idle
+  let mut %recv_m = copy %idle
+  let mut %rr_sel = copy %idle
+  for %i in 0..%c16 {
+    %j = i64.sub %c15, %i
+    %mj_sh = i64.shl %j, %c6
+    %mjo = i64.and %mj_sh, %m_slot
+    %mst = buf.load.u64 %pm_st, %mjo
+    if %mst {
+      %md = buf.load.u64 %pm_dst, %mjo
+      %m_t1 = i64.xor %mst, %c1
+      %m_t2 = i64.xor %md, %arg
+      %m_bad = i64.or %m_t1, %m_t2
+      if %m_bad {
+      } else {
+        %recv_m = copy %mjo
+      }
+    } else {
+      %free_m = copy %mjo
+    }
+    %raw_c = i64.add %rr, %j
+    %ca_sh = i64.shl %raw_c, %c6
+    %cao = i64.and %ca_sh, %m_slot
+    %cst = buf.load.u64 %pa_st, %cao
+    %chc = buf.load.u64 %pa_core, %cao
+    %c_t1 = i64.xor %cst, %c1
+    %c_t2 = i64.xor %chc, %arg
+    %c_bad = i64.or %c_t1, %c_t2
+    if %c_bad {
+    } else {
+      %rr_sel = i64.and %raw_c, %c15
+    }
+  }
+
+  let mut %rc = -50
+  let mut %w_off = copy %c0
+  let mut %inc_hdr = copy %c0
+  let mut %w1 = copy %r1
+  let mut %w2 = copy %r2
+  let mut %w3 = copy %r3
+  let mut %w4 = copy %c0
+  let mut %w5 = copy %r4
+  let mut %w6 = copy %c0
+
+  if %nc_ok {
+    %op1 = i64.sub %op, %c1
+    if %op1 {
+      %op2 = i64.sub %op1, %c1
+      if %op2 {
+        %op3 = i64.sub %op2, %c1
+        if %op3 {
+          %op4 = i64.sub %op3, %c1
+          if %op4 {
+            %op5 = i64.sub %op4, %c1
+            if %op5 {
+            } else {
+              // 5 = MIGRATE_ACTOR_CORE
+              %r1_c = i64.ult %r1, %num_cores
+              %mg_ok = i64.and %r0_ok, %r1_c
+              if %mg_ok {
+                %mg_nr = i64.xor %r0_st, %c1
+                if %mg_nr {
+                  %mg_nrun = i64.xor %r0_st, %c2
+                  if %mg_nrun {
+                  } else {
+                    %rc = const -54
+                  }
+                } else {
+                  buf.store.u64 %pa_core, %r0_off, %r1
+                  %inc_hdr = copy %c32
+                  %rc = copy %c0
+                }
+              } else {
+              }
+            }
+          } else {
+            // 4 = RECV_LINEAR_MSG
+            %rv_st = buf.load.u64 %pa_st, %arg_off
+            %rv_hi = i64.shr %arg, %c4
+            %rv_nr = i64.xor %rv_st, %c2
+            %rv_bad = i64.or %rv_hi, %rv_nr
+            if %rv_bad {
+            } else {
+              %has_rs = i64.ult %recv_m, %idle
+              if %has_rs {
+                %rso = i64.and %recv_m, %m_slot
+                %rs8 = i64.add %rso, %c8
+                %rs32 = i64.add %rso, %c32
+                %rs40 = i64.add %rso, %c40
+                %rs48 = i64.add %rso, %c48
+                %o_src = buf.load.u64 %pm_st, %rs8
+                %o_tag = buf.load.u64 %pm_st, %rs32
+                %o_w0 = buf.load.u64 %pm_st, %rs40
+                %o_w1 = buf.load.u64 %pm_st, %rs48
+                buf.store.u64 %pm_st, %rso, %c0
+                %ao48 = i64.add %arg_off, %c48
+                %ri0 = buf.load.u64 %pa_st, %ao48
+                if %ri0 {
+                  %ri1 = i64.sub %ri0, %c1
+                  buf.store.u64 %pa_st, %ao48, %ri1
+                } else {
+                }
+                buf.store.u64 %io, %c32, %o_src
+                buf.store.u64 %io, %c40, %o_tag
+                buf.store.u64 %io, %c48, %o_w0
+                buf.store.u64 %io, %c56, %o_w1
+                %rc = copy %c0
+              } else {
+                %rc = const -53
+              }
+            }
+          }
+        } else {
+          // 3 = SEND_LINEAR_MSG
+          %d_in = i64.ult %r1, %c16
+          %d_sh = i64.shl %r1, %c6
+          %d_off = i64.and %d_sh, %m_slot
+          %d_st = buf.load.u64 %pa_st, %d_off
+          %sd_ok = i64.and %r0_ok, %d_in
+          if %sd_ok {
+            if %r0_st {
+              if %d_st {
+                %s_o56 = i64.add %r0_off, %c56
+                %s_cap = buf.load.u64 %pa_st, %s_o56
+                %cap_rng = i64.ult %r5, %c32
+                %cap_and = i64.and %r5, %s_cap
+                %cap_sub = i64.eq %cap_and, %r5
+                %cap_ok = i64.and %cap_rng, %cap_sub
+                if %cap_ok {
+                  %has_ms = i64.ult %free_m, %idle
+                  if %has_ms {
+                    %mso = i64.and %free_m, %m_slot
+                    %w_off = i64.add %mso, %c1344
+                    %w1 = copy %r0
+                    %w2 = copy %r1
+                    %w3 = buf.load.u64 %pa_core, %d_off
+                    %w4 = copy %r2
+                    %w5 = copy %r3
+                    %w6 = copy %r4
+                    %d_o48 = i64.add %d_off, %c48
+                    %inb0 = buf.load.u64 %pa_st, %d_o48
+                    %inb1 = i64.add %inb0, %c1
+                    buf.store.u64 %pa_st, %d_o48, %inb1
+                    %d_nw = i64.xor %d_st, %c3
+                    if %d_nw {
+                    } else {
+                      buf.store.u64 %pa_st, %d_off, %c1
+                    }
+                    %inc_hdr = copy %c24
+                    %rc = copy %c0
+                  } else {
+                    %rc = const -52
+                  }
+                } else {
+                  %rc = const -30
+                }
+              } else {
+              }
+            } else {
+            }
+          } else {
+          }
+        }
+      } else {
+        // 2 = APIC_TICK_PREEMPT
+        %tk_ok = i64.ult %arg, %num_cores
+        if %tk_ok {
+          %inc_hdr = copy %c8
+          %c_o8 = i64.add %arg_off, %c8
+          %c_o16 = i64.add %arg_off, %c16
+          %ct0 = buf.load.u64 %p_core, %c_o16
+          %ct1 = i64.add %ct0, %c1
+          buf.store.u64 %p_core, %c_o16, %ct1
+
+          %cur = buf.load.u64 %p_core, %arg_off
+          %qrem = buf.load.u64 %p_core, %c_o8
+
+          let mut %preempted = copy %c0
+          let mut %sel = copy %rr_sel
+          let mut %new_q = copy %c0
+          let mut %do_pick = copy %c1
+
+          %ao_sh = i64.shl %cur, %c6
+          %ao = i64.and %ao_sh, %m_slot
+          %ast = buf.load.u64 %pa_st, %ao
+          %ahc = buf.load.u64 %pa_core, %ao
+          %cb1 = i64.shr %cur, %c4
+          %cb2 = i64.xor %ast, %c2
+          %cb3 = i64.xor %ahc, %arg
+          %cb12 = i64.or %cb1, %cb2
+          %cur_bad = i64.or %cb12, %cb3
+          if %cur_bad {
+          } else {
+            %ao32 = i64.add %ao, %c32
+            %ao40 = i64.add %ao, %c40
+            %stp0 = buf.load.u64 %pa_st, %ao32
+            %lim0 = buf.load.u64 %pa_st, %ao40
+            %stp1 = i64.add %stp0, %c1
+            buf.store.u64 %pa_st, %ao32, %stp1
+            %under_lim = i64.ult %stp1, %lim0
+            if %under_lim {
+              %keep = i64.ult %c1, %qrem
+              if %keep {
+                %new_q = i64.sub %qrem, %c1
+                %sel = copy %cur
+                %do_pick = copy %c0
+              } else {
+                buf.store.u64 %pa_st, %ao, %c1
+                %tp0 = buf.load.u64 %sched, %c16
+                %tp1 = i64.add %tp0, %c1
+                buf.store.u64 %sched, %c16, %tp1
+                %preempted = copy %c1
+                %has_rr = i64.xor %sel, %idle
+                if %has_rr {
+                } else {
+                  %sel = copy %cur
+                }
+              }
+            } else {
+              buf.store.u64 %pa_st, %ao, %c4
+            }
+          }
+
+          %got = i64.ult %sel, %c16
+          %pick_ok = i64.and %do_pick, %got
+          if %pick_ok {
+            %sa_sh = i64.shl %sel, %c6
+            %sao = i64.and %sa_sh, %m_slot
+            %sao24 = i64.add %sao, %c24
+            buf.store.u64 %pa_st, %sao, %c2
+            %new_q = buf.load.u64 %pa_st, %sao24
+            %rr_n0 = i64.add %sel, %c1
+            %rr_n1 = i64.and %rr_n0, %c15
+            buf.store.u64 %p_core, %c_o24, %rr_n1
+          } else {
+          }
+
+          buf.store.u64 %p_core, %arg_off, %sel
+          buf.store.u64 %p_core, %c_o8, %new_q
+          buf.store.u64 %io, %c32, %sel
+          buf.store.u64 %io, %c40, %preempted
+          %rc = copy %c0
+        } else {
+        }
+      }
+    } else {
+      // 1 = SPAWN_ACTOR
+      %c1000 = const 1000
+      %c1m = const 1000000
+      %r1_c2 = i64.ult %r1, %num_cores
+      %pr_ok = i64.ult %r2, %c4
+      %qb_m1 = i64.sub %r3, %c1
+      %qb_ok = i64.ult %qb_m1, %c1000
+      %sl_m1 = i64.sub %r4, %c1
+      %sl_ok = i64.ult %sl_m1, %c1m
+      %cp_ok = i64.ult %r5, %c32
+      %s1 = i64.and %r0_ok, %r1_c2
+      %s2 = i64.and %pr_ok, %qb_ok
+      %s3 = i64.and %sl_ok, %cp_ok
+      %s12 = i64.and %s1, %s2
+      %sp_ok = i64.and %s12, %s3
+      if %sp_ok {
+        if %r0_st {
+          %rc = const -51
+        } else {
+          %w_off = i64.add %r0_off, %c320
+          %inc_hdr = copy %c40
+          %rc = copy %c0
+        }
+      } else {
+      }
+    }
+  } else {
+  }
+
+  // Shared 8-word slot writer (SPAWN_ACTOR & SEND_LINEAR_MSG).
+  if %w_off {
+    %wo8 = i64.add %w_off, %c8
+    %wo16 = i64.add %w_off, %c16
+    %wo24 = i64.add %w_off, %c24
+    %wo32 = i64.add %w_off, %c32
+    %wo40 = i64.add %w_off, %c40
+    %wo48 = i64.add %w_off, %c48
+    %wo56 = i64.add %w_off, %c56
+    buf.store.u64 %sched, %w_off, %c1
+    buf.store.u64 %sched, %wo8, %w1
+    buf.store.u64 %sched, %wo16, %w2
+    buf.store.u64 %sched, %wo24, %w3
+    buf.store.u64 %sched, %wo32, %w4
+    buf.store.u64 %sched, %wo40, %w5
+    buf.store.u64 %sched, %wo48, %w6
+    buf.store.u64 %sched, %wo56, %r5
+  } else {
+  }
+
+  // Shared header counter incrementer (SPAWN/TICK/SEND/MIGRATE).
+  if %inc_hdr {
+    %hc0 = buf.load.u64 %sched, %inc_hdr
+    %hc1 = i64.add %hc0, %c1
+    buf.store.u64 %sched, %inc_hdr, %hc1
+  } else {
+  }
+
+  ret %rc
+}
