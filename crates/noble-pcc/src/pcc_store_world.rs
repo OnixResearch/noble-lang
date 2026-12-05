@@ -4195,7 +4195,8 @@ fn render_store_world_pcc_lean_module_inner(
     out.push_str("open X86_64Avx2Sem\n");
     out.push_str("open X86_64CallLinkSem\n");
     out.push_str("open X86_64StoreWorldSem\n\n");
-    out.push_str("set_option maxRecDepth 4096\n\n");
+    out.push_str("set_option maxRecDepth 32768\n");
+    out.push_str("set_option maxHeartbeats 16000000\n\n");
 
     // When exporting a reusable `--register-store` callee module, scope all internal helper
     // defs/theorems inside `namespace <lean_module>` so arbitrary multi-layer callers importing
