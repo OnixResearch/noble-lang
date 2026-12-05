@@ -1,0 +1,87 @@
+{
+  "schema": "noble-r4-quic-wan-receipt/v1",
+  "milestone": "R4-Track3-QUIC-TLS13-WAN-Mesh",
+  "status": "PASS",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "clang_invocations": 0,
+  "c_lines": 0,
+  "stage1_compile_and_pcc": {
+    "ssa_path": "kernels/os/os_quic_tls13.nssa",
+    "fn_name": "os_quic_tls13_exec",
+    "linked_text_bytes": 3593,
+    "fits_single_4kib_wx_page": true,
+    "frame_bytes": 784,
+    "static_stack_bound_bytes": 792,
+    "stmt_count": 138,
+    "ssa_blake3": "432cffc76fa4a5a5d73845006bacfd60fa74631349218f039159ee1ae4bd1ef6",
+    "raw_linked_text_blake3": "1278be462400efcd0159d247fae4f89920860c8f25a82c4b9d387694644a1ea2",
+    "linked_text_blake3": "a55d7a8f73cd96d123b13aa611475d0cd37bd5b1a05e4d3a59dd45013ed34903",
+    "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "nanoda_passed": true,
+    "nanoda_stack_size_bytes": 8388608,
+    "leanchecker_paranoid_passed": true,
+    "lean_ms": 5413,
+    "nanoda_ms": 6081,
+    "leanchecker_paranoid_ms": 238492,
+    "tamper_1bit_elf_error_code": "E_PCC_SW_BYTES_MISMATCH",
+    "tamper_1bit_elf_rejected": true
+  },
+  "stage2_prot_none_silicon_fuzz": {
+    "total_live_calls": 5000,
+    "high_guard_calls": 2500,
+    "low_guard_calls": 2500,
+    "mismatches": 0,
+    "sigsegv": 0,
+    "wall_ms": 17.759,
+    "rc_distribution": {
+      "0": 1760,
+      "24": 1469,
+      "-80": 449,
+      "-81": 877,
+      "-34": 320,
+      "-44": 125
+    }
+  },
+  "stage3_live_3node_udp_fleet": {
+    "daemon_path": "tools/noble-sandbox/wan-mesh-daemon.mjs",
+    "node_count": 3,
+    "transport": "real_os_udp_dgram_ipv4",
+    "compiled_pure_nssa_kernels": {
+      "os_curve25519_id": 4096,
+      "os_aead_chacha": 4027,
+      "os_quic_tls13": 3593,
+      "os_gossip_peer": 4096,
+      "os_pure_kernel_wasm_bytes": 13214
+    },
+    "gossip_live_peers": [
+      2,
+      2,
+      2
+    ],
+    "quic_sessions_established": 6,
+    "ping_1_to_2": "r4-quic-wan-ping-1-to-2",
+    "ping_2_to_3": "r4-quic-wan-ping-2-to-3",
+    "kv_roundtrip_value": "noble_v1_ok",
+    "tamper_1bit_udp_rejected_minus38": true,
+    "tamper_1bit_udp_zero_wiped": true,
+    "replay_udp_rejected_minus34": true,
+    "key_phase_rotated_to": 1,
+    "post_rotation_quic_flags_hex": "0x44",
+    "sip_migration": {
+      "source_post_migrate_rc": -17,
+      "target_admitted_world_steps": 2,
+      "target_resumed_world_steps": 3,
+      "target_preserved_world_state0": 779
+    },
+    "encrypted_gossip_deltas_rx": 1,
+    "total_udp_tx": 28,
+    "total_udp_rx": 28,
+    "wall_ms": 332.916
+  },
+  "total_wall_ms": 259335.701
+}
