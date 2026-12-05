@@ -4315,8 +4315,10 @@ fn verify_store_world_layout_authority(
 
 /// Enforce exact consistency between `VerifyMemPccReceipt`'s serialized ISA disclosure booleans
 /// (`requires_avx2_popcnt`, `requires_avx512bw`) and the canonical requirements of
-/// `receipt.proof_mode` (`R44-P2-3`).
-fn verify_mem_receipt_isa_consistency(receipt: &VerifyMemPccReceipt) -> Result<(), PccElfError> {
+/// `receipt.proof_mode` (`R44-P2-3`, `R45-P2-2`).
+pub(crate) fn verify_mem_receipt_isa_consistency(
+    receipt: &VerifyMemPccReceipt,
+) -> Result<(), PccElfError> {
     if receipt.requires_avx2_popcnt != receipt.proof_mode.requires_avx2_popcnt()
         || receipt.requires_avx512bw != receipt.proof_mode.requires_avx512bw()
     {

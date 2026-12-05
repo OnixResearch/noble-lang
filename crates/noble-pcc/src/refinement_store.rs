@@ -315,6 +315,7 @@ pub const E_CALL_REF_DEFINEDNESS_UNPROVED: &str = "E_CALL_REF_DEFINEDNESS_UNPROV
 pub const E_REFINEMENT_STORE_UNEXPECTED_EXISTING: &str = "E_REFINEMENT_STORE_UNEXPECTED_EXISTING";
 pub const E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH: &str = "E_REFINEMENT_STORE_PRIOR_PIN_MISMATCH";
 pub const E_PROPAGATE_SYMLINK_FORBIDDEN: &str = "E_PROPAGATE_SYMLINK_FORBIDDEN";
+pub const E_PROPAGATE_UNSAFE_PARENT_DIR: &str = "E_PROPAGATE_UNSAFE_PARENT_DIR";
 pub const TRUST_MODEL_PINNED_PROVER: &str = "pinned-prover";
 pub const TRUST_MODEL_UNPINNED_DEV: &str = "unpinned-dev";
 
@@ -1973,9 +1974,10 @@ fn update_bracket_depth_outside_quotes(
 
 /// Scans the operand tail of a non-switch physical LLVM IR instruction line (after the leading
 /// optional `%lhs = ` and opcode token) outside `"..."` quotes, returning `true` (fail-closed)
-/// if a second SSA assignment (`=`) or an embedded terminator/control-flow keyword (`ret`, `br`,
-/// `switch`, `unreachable`, `resume`, `invoke`, `indirectbr`, `callbr`, `catchswitch`, `catchret`,
-/// `cleanupret`, or a second `call`) appears later on the same physical line (`R44-P2-1`).
+/// if a second SSA assignment (`=`) or an embedded terminator/control-flow/resultless instruction
+/// keyword (`ret`, `br`, `switch`, `unreachable`, `resume`, `invoke`, `indirectbr`, `callbr`,
+/// `catchswitch`, `catchret`, `cleanupret`, `call`, `store`, `fence`) appears later on the same
+/// physical line (`R44-P2-1`, `R45-P2-1`).
 fn llvm_rhs_tail_has_second_instruction_outside_quotes(rhs_tail: &str) -> bool {
     const EMBEDDED_KEYWORDS: &[&str] = &[
         "ret",
@@ -1990,6 +1992,8 @@ fn llvm_rhs_tail_has_second_instruction_outside_quotes(rhs_tail: &str) -> bool {
         "catchret",
         "cleanupret",
         "call",
+        "store",
+        "fence",
     ];
     let bytes = rhs_tail.as_bytes();
     let mut in_quotes = false;
@@ -3025,6 +3029,12 @@ impl NativePccContractBinding {
             }
         };
 
+        // R45-P2-2: Share the exact `pcc_report::verify_mem_receipt_isa_consistency` check so
+        // contradictory `requires_avx2_popcnt` / `requires_avx512bw` disclosures fail closed with
+        // `E_PCC_REPORT_ISA_MISMATCH` rather than being silently ORed with `proof_mode`.
+        crate::pcc_report::verify_mem_receipt_isa_consistency(receipt)
+            .map_err(|e| RefinementError::new(&e.code, &e.message))?;
+
         let native_max_admissible_len = match proof_scope {
             ProofScope::Unbounded { max_admissible_len }
                 if *max_admissible_len <= DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN =>
@@ -3479,19 +3489,13 @@ impl NativePccContractBinding {
         validate_native_contract_digest(&certified_impl_entry_hash, "certified_impl_entry_hash")?;
         validate_native_contract_digest(&actual_ssa_blake3, "certified_raw_ssa_blake3")?;
 
-        let mode_isa = proof_mode.required_isa();
-        let effective_requires_avx512bw = *requires_avx512bw || mode_isa.requires_avx512bw;
-        let effective_requires_avx2_popcnt = *requires_avx2_popcnt
-            || effective_requires_avx512bw
-            || (mode_isa.requires_avx2 && mode_isa.requires_popcnt);
-
         Ok(Self {
             fn_name: fn_name.clone(),
             certified_impl_entry_hash: certified_impl_entry_hash.clone(),
             certified_raw_ssa_blake3: actual_ssa_blake3.clone(),
             proof_scope: proof_scope.clone(),
-            requires_avx2_popcnt: effective_requires_avx2_popcnt,
-            requires_avx512bw: effective_requires_avx512bw,
+            requires_avx2_popcnt: *requires_avx2_popcnt,
+            requires_avx512bw: *requires_avx512bw,
             contract: RefinementCallAdmissionContract::NativePccFixedOut {
                 code_blake3: code_blake3.into_boxed_str(),
                 stmt_blake3: stmt_blake3.clone().into_boxed_str(),
@@ -7789,12 +7793,171 @@ fn dir_dev_ino(path: &Path) -> Result<(u64, u64), RefinementError> {
     Ok((meta.dev(), meta.ino()))
 }
 
+/// Verifies that the staging/target parent directory chain cannot have entries substituted by
+/// another non-root principal (`R45-P1-1`):
+/// - Every directory from `required_root_canon` (when present) down to `parent_canon` inclusive
+///   MUST be a real non-symlink directory, MUST NOT be group- or world-writable
+///   (`(mode & 0o022) == 0`), and when `expected_uid` is known MUST be owned by `expected_uid`.
+/// - Every strict ancestor above that top directory up to `/` MUST be a real non-symlink
+///   directory that is either non-group/world-writable (`(mode & 0o022) == 0`) or sticky
+///   (`(mode & 0o1000) != 0`, e.g., `/tmp` `1777`), and when `expected_uid` is known MUST be
+///   owned by `0` (root) or `expected_uid`.
+#[cfg(unix)]
+fn verify_safe_parent_dir_chain(
+    parent_canon: &Path,
+    required_root_canon: Option<&Path>,
+    expected_uid: Option<u32>,
+) -> Result<(), RefinementError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let top_dir = required_root_canon.unwrap_or(parent_canon);
+    let mut managed_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(root_canon) = required_root_canon {
+        let rel = parent_canon.strip_prefix(root_canon).map_err(|_| {
+            RefinementError::new(
+                E_PROPAGATE_SYMLINK_FORBIDDEN,
+                format!(
+                    "parent directory {} escapes canonical source directory {}",
+                    parent_canon.display(),
+                    root_canon.display()
+                ),
+            )
+        })?;
+        let mut cur = root_canon.to_path_buf();
+        managed_dirs.push(cur.clone());
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    cur.push(seg);
+                    managed_dirs.push(cur.clone());
+                }
+                _ => {
+                    return Err(RefinementError::new(
+                        E_PROPAGATE_SYMLINK_FORBIDDEN,
+                        format!(
+                            "non-normal path component in parent {} beneath {}",
+                            parent_canon.display(),
+                            root_canon.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    } else {
+        managed_dirs.push(parent_canon.to_path_buf());
+    }
+
+    for dir in &managed_dirs {
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| {
+            RefinementError::new(
+                "E_IO",
+                format!("failed stating parent directory {}: {e}", dir.display()),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(RefinementError::new(
+                E_PROPAGATE_SYMLINK_FORBIDDEN,
+                format!(
+                    "parent directory {} is a symlink or non-directory",
+                    dir.display()
+                ),
+            ));
+        }
+        let mode = meta.mode();
+        if (mode & 0o022) != 0 {
+            return Err(RefinementError::new(
+                E_PROPAGATE_UNSAFE_PARENT_DIR,
+                format!(
+                    "refusing apply/rollback in group- or world-writable directory {} (mode {:04o})",
+                    dir.display(),
+                    mode & 0o7777
+                ),
+            ));
+        }
+        if let Some(uid) = expected_uid {
+            if meta.uid() != uid {
+                return Err(RefinementError::new(
+                    E_PROPAGATE_UNSAFE_PARENT_DIR,
+                    format!(
+                        "refusing apply/rollback in directory {} owned by uid {} (expected effective uid {})",
+                        dir.display(),
+                        meta.uid(),
+                        uid
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut cur_anc = top_dir.parent();
+    while let Some(anc) = cur_anc {
+        let meta = std::fs::symlink_metadata(anc).map_err(|e| {
+            RefinementError::new(
+                "E_IO",
+                format!("failed stating ancestor directory {}: {e}", anc.display()),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(RefinementError::new(
+                E_PROPAGATE_SYMLINK_FORBIDDEN,
+                format!(
+                    "ancestor directory {} is a symlink or non-directory",
+                    anc.display()
+                ),
+            ));
+        }
+        let mode = meta.mode();
+        if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+            return Err(RefinementError::new(
+                E_PROPAGATE_UNSAFE_PARENT_DIR,
+                format!(
+                    "refusing apply/rollback beneath non-sticky group- or world-writable ancestor directory {} (mode {:04o})",
+                    anc.display(),
+                    mode & 0o7777
+                ),
+            ));
+        }
+        if let Some(uid) = expected_uid {
+            if meta.uid() != 0 && meta.uid() != uid {
+                return Err(RefinementError::new(
+                    E_PROPAGATE_UNSAFE_PARENT_DIR,
+                    format!(
+                        "refusing apply/rollback beneath ancestor directory {} owned by uid {} (expected 0 or effective uid {})",
+                        anc.display(),
+                        meta.uid(),
+                        uid
+                    ),
+                ));
+            }
+        }
+        cur_anc = anc.parent();
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_tmp_if_same_inode(tmp_path: &Path, expected_id: (u64, u64)) {
+    use std::os::unix::fs::MetadataExt as _;
+    if let Ok(meta) = std::fs::symlink_metadata(tmp_path) {
+        if !meta.file_type().is_symlink()
+            && meta.is_file()
+            && (meta.dev(), meta.ino()) == expected_id
+        {
+            let _ = std::fs::remove_file(tmp_path);
+        }
+    }
+}
+
 /// Atomically replaces an existing regular non-symlink file using an `O_CREAT | O_EXCL` temp file
 /// (initial Unix mode `0o600` so sensitive content is never briefly world-readable under umask
-/// `022`) in its verified canonical parent directory, preserving `explicit_perms` (or the existing
-/// target's permissions read from `symlink_metadata(target_path)` before replacement) +
-/// `sync_all()` + `fs::rename`, enforcing containment inside `required_root_canon` when supplied
-/// (`R42-P2-D`, `R44-P2-5`).
+/// `022`) in its verified owner-only non-group/world-writable canonical parent directory, restoring
+/// `explicit_perms` (or the existing target's permissions read from `symlink_metadata(target_path)`
+/// before replacement) strictly through the open `File` descriptor (`fchmod`, NEVER pathname
+/// `chmod`) + `sync_all()` + inode identity re-verification + `fs::rename`, enforcing containment
+/// inside `required_root_canon` when supplied (`R42-P2-D`, `R44-P2-5`, `R45-P1-1`).
+///
+/// Used identically on both `--apply` AND rollback so both enforce the exact same invariants.
 ///
 /// Returns the target file's pre-replacement [`std::fs::Permissions`] so callers can restore both
 /// original bytes and original permissions on rollback.
@@ -7824,12 +7987,17 @@ fn write_regular_file_atomic_no_symlink(
         .cloned()
         .unwrap_or_else(|| orig_perms.clone());
 
-    let parent = target_path.parent().ok_or_else(|| {
+    let parent_raw = target_path.parent().ok_or_else(|| {
         RefinementError::new(
             "E_IO",
             format!("target path {} has no parent directory", target_path.display()),
         )
     })?;
+    let parent = if parent_raw.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent_raw
+    };
     let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
         RefinementError::new(
             "E_IO",
@@ -7881,6 +8049,9 @@ fn write_regular_file_atomic_no_symlink(
         ));
     }
 
+    // R45-P1-1: Refuse group/world-writable parent directories BEFORE even creating a temp file!
+    #[cfg(unix)]
+    verify_safe_parent_dir_chain(&parent_canon, required_root_canon, None)?;
     #[cfg(unix)]
     let expected_parent_id = dir_dev_ino(&parent_canon)?;
 
@@ -7903,32 +8074,70 @@ fn write_regular_file_atomic_no_symlink(
             format!("failed creating temp file {}: {e}", tmp_path.display()),
         )
     })?;
-    if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+
+    #[cfg(unix)]
+    let (effective_uid, expected_tmp_id) = {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp_meta = tmp_file.metadata().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            RefinementError::new(
+                "E_IO",
+                format!("failed stating open temp file {}: {e}", tmp_path.display()),
+            )
+        })?;
+        (tmp_meta.uid(), (tmp_meta.dev(), tmp_meta.ino()))
+    };
+    let cleanup_tmp = || {
+        #[cfg(unix)]
+        remove_tmp_if_same_inode(&tmp_path, expected_tmp_id);
+        #[cfg(not(unix))]
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(RefinementError::new(
-            "E_IO",
-            format!("failed writing temp file {}: {e}", tmp_path.display()),
-        ));
+    };
+
+    // R45-P1-1: Now that we have our process's effective UID from `fstat(tmp_file)` in pure safe
+    // Rust, verify owner-only ownership AND non-group/world-writable permissions across the parent
+    // directory chain!
+    #[cfg(unix)]
+    if let Err(err) =
+        verify_safe_parent_dir_chain(&parent_canon, required_root_canon, Some(effective_uid))
+    {
+        cleanup_tmp();
+        return Err(err);
     }
-    drop(tmp_file);
-    if let Err(e) = std::fs::set_permissions(&tmp_path, desired_perms) {
-        let _ = std::fs::remove_file(&tmp_path);
+
+    // R45-P1-1: Write bytes, restore permissions STRICTLY through the open `File` fd (`fchmod`,
+    // NEVER pathname `std::fs::set_permissions`), and `sync_all()` while `tmp_file` is open!
+    if let Err(e) = tmp_file
+        .write_all(bytes)
+        .and_then(|()| tmp_file.set_permissions(desired_perms))
+        .and_then(|()| tmp_file.sync_all())
+    {
+        cleanup_tmp();
         return Err(RefinementError::new(
             "E_IO",
             format!(
-                "failed restoring permissions on temp file {}: {e}",
+                "failed writing/restoring permissions/syncing temp file {}: {e}",
                 tmp_path.display()
             ),
         ));
     }
 
-    // Re-verify parent identity and non-symlink regular file target immediately before rename!
+    // R45-P1-1: Re-verify parent directory safety, parent `(dev, ino)`, AND confirm `&tmp_path`
+    // still resolves (without following symlinks) to our exact open `tmp_file` `(dev, ino)` right
+    // before atomic rename!
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Err(err) =
+            verify_safe_parent_dir_chain(&parent_canon, required_root_canon, Some(effective_uid))
+        {
+            cleanup_tmp();
+            return Err(err);
+        }
         match dir_dev_ino(&parent_canon) {
             Ok(cur_id) if cur_id == expected_parent_id => {}
             Ok(_) => {
-                let _ = std::fs::remove_file(&tmp_path);
+                cleanup_tmp();
                 return Err(RefinementError::new(
                     E_PROPAGATE_SYMLINK_FORBIDDEN,
                     format!(
@@ -7938,21 +8147,47 @@ fn write_regular_file_atomic_no_symlink(
                 ));
             }
             Err(err) => {
-                let _ = std::fs::remove_file(&tmp_path);
+                cleanup_tmp();
                 return Err(err);
             }
         }
+        match std::fs::symlink_metadata(&tmp_path) {
+            Ok(m)
+                if !m.file_type().is_symlink()
+                    && m.is_file()
+                    && (m.dev(), m.ino()) == expected_tmp_id => {}
+            Ok(_) => {
+                return Err(RefinementError::new(
+                    E_PROPAGATE_SYMLINK_FORBIDDEN,
+                    format!(
+                        "staging temp path {} changed inode or became a symlink before rename",
+                        tmp_path.display()
+                    ),
+                ));
+            }
+            Err(e) => {
+                return Err(RefinementError::new(
+                    "E_IO",
+                    format!(
+                        "failed re-stating temp file {} before rename: {e}",
+                        tmp_path.display()
+                    ),
+                ));
+            }
+        }
     }
+    drop(tmp_file);
+
     if let Some(root_canon) = required_root_canon {
         if let Err(err) = verify_no_symlink_components_under_root(root_canon, &safe_target) {
-            let _ = std::fs::remove_file(&tmp_path);
+            cleanup_tmp();
             return Err(err);
         }
     } else {
         match std::fs::symlink_metadata(&safe_target) {
             Ok(m) if !m.file_type().is_symlink() && m.is_file() => {}
             _ => {
-                let _ = std::fs::remove_file(&tmp_path);
+                cleanup_tmp();
                 return Err(RefinementError::new(
                     E_PROPAGATE_SYMLINK_FORBIDDEN,
                     format!(
@@ -7965,7 +8200,7 @@ fn write_regular_file_atomic_no_symlink(
     }
 
     std::fs::rename(&tmp_path, &safe_target).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
+        cleanup_tmp();
         RefinementError::new(
             "E_IO",
             format!("failed atomically replacing {}: {e}", safe_target.display()),
@@ -8040,27 +8275,56 @@ fn collect_nssa_files_sorted(root_canon: &Path) -> Result<Vec<PathBuf>, Refineme
     Ok(out)
 }
 
+/// Rewrites `#<from_hex>` references at unquoted non-comment `call #<hash>`, `|> #<hash>`, and
+/// `slice.map #<hash>` sites on a single physical `.nssa` line (`R45-P2-3`):
+/// - Whole-line `#` comments (`line.trim_start().starts_with('#')`) are returned unchanged.
+/// - Quoted string literals (`"..."` supporting `\"` / `\\` escapes, e.g. nominal type salts) are
+///   skipped verbatim so quoted text is NEVER rewritten and `//` or `#` inside quotes never starts
+///   a comment.
+/// - Scanning stops at the first unquoted `//` or non-call-site `#` comment, preserving all
+///   comment suffixes byte-for-byte.
 fn rewrite_line_hash_sites(
     line: &str,
     line_no: u32,
     from_hex: &str,
     to_hex: &str,
 ) -> (String, Vec<FileSiteDiff>) {
-    // Split off `//` line comments so we never touch comments.
-    let (code_part, slash_comment) = match line.find("//") {
-        Some(idx) => (&line[..idx], &line[idx..]),
-        None => (line, ""),
-    };
+    if line.trim_start().starts_with('#') {
+        return (line.to_string(), Vec::new());
+    }
 
-    let bytes = code_part.as_bytes();
+    let bytes = line.as_bytes();
     let mut i = 0usize;
     let mut prev_tok = String::new();
-    let mut new_code = String::with_capacity(code_part.len());
+    let mut new_code = String::with_capacity(line.len());
     let mut last_copied = 0usize;
     let mut diffs: Vec<FileSiteDiff> = Vec::new();
 
     while i < bytes.len() {
-        let ch = bytes[i] as char;
+        let b = bytes[i];
+        if b == b'"' {
+            // Skip quoted string literal (`"..."` with `\"` / `\\` escapes) verbatim.
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_tok = line[start..i].to_string();
+            continue;
+        }
+        if i + 1 < bytes.len() && &bytes[i..i + 2] == b"//" {
+            // First unquoted `//` line comment; preserve the entire comment suffix verbatim.
+            break;
+        }
+        let ch = b as char;
         if ch.is_ascii_whitespace() {
             i += 1;
             continue;
@@ -8071,7 +8335,7 @@ fn rewrite_line_hash_sites(
             continue;
         }
         if i + 1 < bytes.len() && (&bytes[i..i + 2] == b"->" || &bytes[i..i + 2] == b"=>") {
-            prev_tok = code_part[i..i + 2].to_string();
+            prev_tok = line[i..i + 2].to_string();
             i += 2;
             continue;
         }
@@ -8099,7 +8363,7 @@ fn rewrite_line_hash_sites(
             }
             let boundary_ok = j == bytes.len()
                 || !((bytes[j] as char).is_ascii_alphanumeric() || bytes[j] == b'_');
-            let site_hex_raw = &code_part[hash_start..j];
+            let site_hex_raw = &line[hash_start..j];
             let site_hex_lower = site_hex_raw.to_ascii_lowercase();
 
             if boundary_ok
@@ -8114,7 +8378,7 @@ fn rewrite_line_hash_sites(
                 let old_ref = format!("#{site_hex_raw}");
                 let new_ref = format!("#{repl_hex}");
                 if old_ref != new_ref {
-                    new_code.push_str(&code_part[last_copied..i]);
+                    new_code.push_str(&line[last_copied..i]);
                     new_code.push_str(&new_ref);
                     last_copied = j;
                     diffs.push(FileSiteDiff {
@@ -8138,28 +8402,28 @@ fn rewrite_line_hash_sites(
         while i < bytes.len() {
             let c = bytes[i] as char;
             if c.is_ascii_whitespace()
-                || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';' | '#')
+                || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';' | '#' | '"')
             {
                 break;
             }
             if i + 1 < bytes.len()
                 && (&bytes[i..i + 2] == b"|>"
                     || &bytes[i..i + 2] == b"->"
-                    || &bytes[i..i + 2] == b"=>")
+                    || &bytes[i..i + 2] == b"=>"
+                    || &bytes[i..i + 2] == b"//")
             {
                 break;
             }
             i += 1;
         }
-        prev_tok = code_part[start..i].to_string();
+        prev_tok = line[start..i].to_string();
     }
 
     if diffs.is_empty() {
         return (line.to_string(), diffs);
     }
 
-    new_code.push_str(&code_part[last_copied..]);
-    new_code.push_str(slash_comment);
+    new_code.push_str(&line[last_copied..]);
     for d in &mut diffs {
         d.new_line = new_code.clone();
     }
@@ -8300,14 +8564,45 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
     let total_changes = namespace_updates.len() + total_site_replacements;
 
     if args.apply && total_changes > 0 {
-        // R43-P2-4: Source-first atomic publication with best-effort reverse rollback!
-        // Pre-validate all target source paths and pre-serialize `noble-ns.json` before modifying
-        // any file on disk; write ALL modified `.nssa` source files FIRST, and publish
-        // `noble-ns.json` LAST only after every source file succeeds.
+        // R43-P2-4 & R45-P1-1: Source-first atomic publication with best-effort reverse rollback!
+        // Pre-validate all target source paths, parent directory permissions, and pre-serialize
+        // `noble-ns.json` before modifying any file on disk; write ALL modified `.nssa` source
+        // files FIRST, and publish `noble-ns.json` LAST only after every source file succeeds.
         for (path, _orig, _rewritten) in &pending_writes {
             verify_no_symlink_components_under_root(&root_canon, path)?;
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
+                    RefinementError::new(
+                        "E_IO",
+                        format!(
+                            "failed canonicalizing parent directory {}: {e}",
+                            parent.display()
+                        ),
+                    )
+                })?;
+                verify_safe_parent_dir_chain(&parent_canon, Some(&root_canon), None)?;
+            }
         }
         let rendered_manifest = if !namespace_updates.is_empty() {
+            #[cfg(unix)]
+            if let Some(ns_parent_raw) = args.ns_path.parent() {
+                let ns_parent = if ns_parent_raw.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    ns_parent_raw
+                };
+                let ns_parent_canon = std::fs::canonicalize(ns_parent).map_err(|e| {
+                    RefinementError::new(
+                        "E_IO",
+                        format!(
+                            "failed canonicalizing namespace parent directory {}: {e}",
+                            ns_parent.display()
+                        ),
+                    )
+                })?;
+                verify_safe_parent_dir_chain(&ns_parent_canon, None, None)?;
+            }
             let mut rendered = serde_json::to_string_pretty(&manifest).map_err(|e| {
                 RefinementError::new(
                     "E_IO",
@@ -14206,6 +14501,8 @@ fn add_one(%x: i64) -> i64 {
             "define i64 @t(i64 %x) {\nentry:\n  %a = add i64 %x, 1 switch i64 %a, label %entry []\n  ret i64 %a\n}\n",
             "define i64 @t(i64 %x) {\nentry:\n  %a = call i64 @llvm.ctpop.i64(i64 %x) call void @evil()\n  ret i64 %a\n}\n",
             "define i64 @t(i64 %x) {\nentry:\n  switch i64 %x, label %exit [ i64 0, label %exit ] br label %entry\nexit:\n  ret i64 %x\n}\n",
+            "define i64 @t(ptr %p) {\nentry:\n  store i64 0, ptr %p store i64 1, ptr %p\n  ret i64 0\n}\n",
+            "define i64 @t() {\nentry:\n  fence seq_cst fence seq_cst\n  ret i64 0\n}\n",
         ];
         for ir in multi_insn_cases {
             assert!(
@@ -14215,11 +14512,13 @@ fn add_one(%x: i64) -> i64 {
         }
 
         // 3. Control: canonical one-instruction-per-line IR with SSA values/labels named `%ret`,
-        //    `%br`, and quoted `"a=b"` MUST still pass!
+        //    `%br`, `%store`, `%fence`, quoted `"a=b"`, and single `store`/`fence` lines MUST still pass!
         let valid_ir = r#"
-define i64 @t(i64 %ret, i64 %br) {
+define i64 @t(i64 %ret, i64 %br, ptr %store, i64 %fence) {
 entry:
   %"a=b" = add i64 %ret, %br
+  store i64 %fence, ptr %store
+  fence seq_cst
   br label %ret
 ret:
   %out = tail call i64 @llvm.ctpop.i64(i64 %"a=b")
@@ -14228,7 +14527,7 @@ ret:
 "#;
         assert!(
             llvm_ir_function_is_loop_free(valid_ir, "t").unwrap(),
-            "canonical single-instruction-per-line IR with %ret/%br/quoted names must pass"
+            "canonical single-instruction-per-line IR with %ret/%br/%store/%fence/quoted names must pass"
         );
     }
 
@@ -14314,6 +14613,286 @@ ret:
                 & 0o777,
             0o600,
             "propagate-hash --apply MUST preserve 0o600 permissions on noble-ns.json"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r46_p1_1_propagate_hash_refuses_group_or_world_writable_parent_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let h_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        for unsafe_mode in [0o777u32, 0o775u32] {
+            let tmp = TempDirGuard::new("noble_r46_p1_1_unsafe_dir").unwrap();
+            let dir = tmp.path.join("shared");
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let ns_path = dir.join("noble-ns.json");
+            let ns_orig = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json!({
+                    "schema": NAMESPACE_MANIFEST_SCHEMA,
+                    "bindings": { "k": { "hash": h_old, "history": [] } }
+                }))
+                .unwrap()
+            );
+            std::fs::write(&ns_path, &ns_orig).unwrap();
+            std::fs::set_permissions(&ns_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let nssa_path = dir.join("caller.nssa");
+            let nssa_orig = format!(
+                "fn caller(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n"
+            );
+            std::fs::write(&nssa_path, &nssa_orig).unwrap();
+            std::fs::set_permissions(&nssa_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(unsafe_mode)).unwrap();
+
+            let err = run_propagate_hash(&PropagateHashArgs {
+                ns_path: ns_path.clone(),
+                from_hash: h_old.to_string(),
+                to_hash: h_new.to_string(),
+                dir_path: dir.clone(),
+                apply: true,
+            })
+            .expect_err("group/world-writable parent directory MUST fail closed on apply");
+
+            // Restore safe permissions before assertions so TempDirGuard always cleans up cleanly.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert_eq!(
+                err.code, E_PROPAGATE_UNSAFE_PARENT_DIR,
+                "mode {:04o} MUST fail closed with E_PROPAGATE_UNSAFE_PARENT_DIR",
+                unsafe_mode
+            );
+            assert_eq!(
+                std::fs::read_to_string(&nssa_path).unwrap(),
+                nssa_orig,
+                "caller.nssa MUST remain unmodified when parent dir is unsafe"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&ns_path).unwrap(),
+                ns_orig,
+                "noble-ns.json MUST remain unmodified when parent dir is unsafe"
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&nssa_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "caller.nssa permissions MUST remain unmodified"
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&ns_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "noble-ns.json permissions MUST remain unmodified"
+            );
+        }
+
+        // Also verify direct `write_regular_file_atomic_no_symlink` (used on rollback as well as
+        // apply) refuses a `0o775` / `0o777` parent directory AND a non-sticky `0o777` ancestor!
+        let tmp = TempDirGuard::new("noble_r46_p1_1_ancestor").unwrap();
+        let outer = tmp.path.join("outer_writable");
+        let inner = outer.join("inner_private");
+        std::fs::create_dir_all(&inner).unwrap();
+        let f = inner.join("a.nssa");
+        std::fs::write(&f, "orig\n").unwrap();
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let err_anc =
+            write_regular_file_atomic_no_symlink(&f, Some(&inner), b"new\n", None).unwrap_err();
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(err_anc.code, E_PROPAGATE_UNSAFE_PARENT_DIR);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "orig\n");
+    }
+
+    #[test]
+    fn r46_p2_2_native_binding_rejects_contradictory_isa_disclosure() {
+        let tmp = TempDirGuard::new("noble_r46_p2_2_isa").unwrap();
+        let ssa_src = r#"
+fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
+  %sum = iterate %n (%i, %acc = 0) {
+    %b = buf.load.u8 %input, %i
+    %is_bulk = i64.eq %b, 36
+    %next = i64.add %acc, %is_bulk
+    yield %next
+  }
+  buf.store %out_stats, 0, %sum
+  ret %sum
+}
+"#;
+        let code_64_stack: &[u8] = &[
+            0x53, 0x48, 0x83, 0xec, 0x38, 0x48, 0x83, 0xc4, 0x38, 0x5b, 0xc3,
+        ];
+
+        // 1. Avx2Unbounded: consistent receipt succeeds; `requires_avx2_popcnt: false` fails closed
+        //    with `E_PCC_REPORT_ISA_MISMATCH`!
+        let avx2_receipt = build_verified_mem_receipt_for_test(
+            ssa_src,
+            "scan_sigil_u8",
+            code_64_stack,
+            ProofMode::Avx2Unbounded,
+            true,
+        );
+        let avx2_manifest = build_pinned_mem_manifest_for_test(
+            &tmp.path,
+            "avx2_manifest",
+            vec![mem_manifest_entry_from_receipt(&avx2_receipt, ssa_src)],
+        );
+        let ok_avx2 = NativePccContractBinding::from_verified_mem_receipt(
+            &avx2_receipt,
+            ssa_src,
+            &avx2_manifest,
+        )
+        .expect("consistent Avx2Unbounded receipt must succeed");
+        assert!(ok_avx2.requires_avx2_popcnt());
+        assert!(!ok_avx2.requires_avx512bw());
+
+        let mut bad_avx2 = avx2_receipt.clone();
+        bad_avx2.requires_avx2_popcnt = false;
+        let err_avx2 = NativePccContractBinding::from_verified_mem_receipt(
+            &bad_avx2,
+            ssa_src,
+            &avx2_manifest,
+        )
+        .expect_err("Avx2Unbounded with requires_avx2_popcnt=false MUST fail closed");
+        assert_eq!(err_avx2.code, "E_PCC_REPORT_ISA_MISMATCH");
+
+        // 2. Avx512Unbounded: consistent receipt succeeds; either `requires_avx2_popcnt: false` OR
+        //    `requires_avx512bw: false` fails closed with `E_PCC_REPORT_ISA_MISMATCH`!
+        let avx512_receipt = build_verified_mem_receipt_for_test(
+            ssa_src,
+            "scan_sigil_u8",
+            code_64_stack,
+            ProofMode::Avx512Unbounded,
+            true,
+        );
+        let avx512_manifest = build_pinned_mem_manifest_for_test(
+            &tmp.path,
+            "avx512_manifest",
+            vec![mem_manifest_entry_from_receipt(&avx512_receipt, ssa_src)],
+        );
+        let ok_avx512 = NativePccContractBinding::from_verified_mem_receipt(
+            &avx512_receipt,
+            ssa_src,
+            &avx512_manifest,
+        )
+        .expect("consistent Avx512Unbounded receipt must succeed");
+        assert!(ok_avx512.requires_avx2_popcnt());
+        assert!(ok_avx512.requires_avx512bw());
+
+        let mut bad_avx512_a = avx512_receipt.clone();
+        bad_avx512_a.requires_avx2_popcnt = false;
+        let err_avx512_a = NativePccContractBinding::from_verified_mem_receipt(
+            &bad_avx512_a,
+            ssa_src,
+            &avx512_manifest,
+        )
+        .expect_err("Avx512Unbounded with requires_avx2_popcnt=false MUST fail closed");
+        assert_eq!(err_avx512_a.code, "E_PCC_REPORT_ISA_MISMATCH");
+
+        let mut bad_avx512_b = avx512_receipt.clone();
+        bad_avx512_b.requires_avx512bw = false;
+        let err_avx512_b = NativePccContractBinding::from_verified_mem_receipt(
+            &bad_avx512_b,
+            ssa_src,
+            &avx512_manifest,
+        )
+        .expect_err("Avx512Unbounded with requires_avx512bw=false MUST fail closed");
+        assert_eq!(err_avx512_b.code, "E_PCC_REPORT_ISA_MISMATCH");
+
+        // 3. Unbounded (scalar): falsely claiming `requires_avx2_popcnt: true` also fails closed!
+        let scalar_receipt = build_verified_mem_receipt_for_test(
+            ssa_src,
+            "scan_sigil_u8",
+            code_64_stack,
+            ProofMode::Unbounded,
+            true,
+        );
+        let scalar_manifest = build_pinned_mem_manifest_for_test(
+            &tmp.path,
+            "scalar_manifest",
+            vec![mem_manifest_entry_from_receipt(&scalar_receipt, ssa_src)],
+        );
+        let mut bad_scalar = scalar_receipt;
+        bad_scalar.requires_avx2_popcnt = true;
+        let err_scalar = NativePccContractBinding::from_verified_mem_receipt(
+            &bad_scalar,
+            ssa_src,
+            &scalar_manifest,
+        )
+        .expect_err("Unbounded scalar receipt with requires_avx2_popcnt=true MUST fail closed");
+        assert_eq!(err_scalar.code, "E_PCC_REPORT_ISA_MISMATCH");
+    }
+
+    #[test]
+    fn r46_p2_3_propagate_hash_never_rewrites_quoted_nominal_salt_or_comments() {
+        let tmp = TempDirGuard::new("noble_r46_p2_3_quotes").unwrap();
+        let src_dir = tmp.path.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let h_old = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        let h_new = "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321";
+
+        let ns_path = tmp.path.join("noble-ns.json");
+        std::fs::write(
+            &ns_path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json!({
+                    "schema": NAMESPACE_MANIFEST_SCHEMA,
+                    "bindings": { "target_fn": { "hash": h_old, "history": [] } }
+                }))
+                .unwrap()
+            ),
+        )
+        .unwrap();
+
+        let salt_line = format!(
+            "type Tag = \" call #{h_old} |> #{h_old} slice.map #{h_old} \\\" call #{h_old} \\\" \" i64"
+        );
+        let slash_comment_line = format!("// call #{h_old} |> #{h_old}");
+        let hash_comment_line = format!("  # call #{h_old} |> #{h_old}");
+        let call_line_before = format!("  %r = call #{h_old}(%x) // call #{h_old}");
+        let call_line_after = format!("  %r = call #{h_new}(%x) // call #{h_old}");
+
+        let orig_src = format!(
+            "{salt_line}\n{slash_comment_line}\n{hash_comment_line}\nfn caller(%x: i64) -> i64 {{\n{call_line_before}\n  ret %r\n}}\n"
+        );
+        let expected_src = format!(
+            "{salt_line}\n{slash_comment_line}\n{hash_comment_line}\nfn caller(%x: i64) -> i64 {{\n{call_line_after}\n  ret %r\n}}\n"
+        );
+
+        let f = src_dir.join("nominal.nssa");
+        std::fs::write(&f, &orig_src).unwrap();
+
+        let res = run_propagate_hash(&PropagateHashArgs {
+            ns_path,
+            from_hash: h_old.to_string(),
+            to_hash: h_new.to_string(),
+            dir_path: src_dir,
+            apply: true,
+        })
+        .expect("propagate-hash --apply must succeed");
+
+        assert_eq!(res["applied"], true);
+        assert_eq!(
+            res["site_replacements_count"], 1,
+            "ONLY the single real unquoted call site MUST be rewritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            expected_src,
+            "quoted nominal type salt and // / # comments MUST be preserved byte-for-byte"
         );
     }
 }
