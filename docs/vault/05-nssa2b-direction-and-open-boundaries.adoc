@@ -153,3 +153,14 @@ Following the dual adversarial Round-6 audit of `899881f3`, all P0/P1 findings (
 * **StoreWorld multi-level chaining:** Queued as `NSSA-2C` above.
 * **Residual `bv_decide` in non-root legacy helpers:** Still present in unused helper lemmas in `X86_64LoopInv.lean` / `X86_64MemSem.lean` (`0` native axioms in any exported theorem closure).
 * **Standalone target prototypes:** `NobleCoreWasmT2Sem`, `Riscv64InOrderSem`, `FpgaRtlPipelineSem`, `NobleJsonPortableSem`, `X86_64CheckEnvSem`, `X86_64PccTcbSem`, `NobleAccBoundsSem`, `NobleOmniActorsSem`, `NobleHintCutSem` remain standalone `.mjs`-verified modules pending Rust pipeline wiring.
+
+== 6. Queued Post-UEFI Boot Architecture & Pure-`.nssa` OS Direction
+
+Settled architectural queue (2026-12-05, strictly **pure `.nssa` + BLAKE3 CA store**, zero `.ncore` frontend, zero C11/Clang in Pure Noble OS):
+
+1. **Move Past UEFI as Primary Firmware (Post-UEFI Boot Hierarchy):**
+   * **VMs / Cloud / MicroVMs (First-Class):** Direct PVH boot (already live at `3.58 ms` p50 on Cloud Hypervisor 54.0 — zero BIOS, zero UEFI, zero bootloader).
+   * **Bare-Metal x86-64 Servers (Queued):** **`oreboot` / `coreboot` direct SPI-flash payload** jumping straight into Noble OS's flat 64-bit entry (zero EDK2/DXE/SMM in TCB, sub-200 ms bare-metal boot).
+   * **RISC-V / Open Hardware / FPGA (Queued):** **Direct hardware reset-vector boot** (zero third-party firmware; first instruction out of reset is Lean-proved `.nssa`).
+   * **Locked Retail x86-64 PCs/Laptops (Disposable Bridge Only):** Minimal zero-C11 `.efi` launchpad that immediately calls `ExitBootServices()` and never invokes UEFI Runtime Services thereafter.
+2. **Active Round-4 All-OS Swarm (In Flight):** Verified 2D framebuffer + `gpu:` compute scheme (`os_gpu_compositor.nssa`), live EDK2/OVMF UEFI launchpad + NVMe 1.4 SQ/CQ driver (`os_nvme_queue.nssa`), QUIC v1 / TLS 1.3 + live AEAD-encrypted UDP `4242` WAN mesh (`os_quic_tls13.nssa` + `wan-mesh-daemon.mjs`), first-class `compile-store-world-regalloc` CLI (`3.0x`-smaller OS code), and WASI Preview-1 capability sandbox bridge (`os_wasi_cap_bridge.nssa`).
