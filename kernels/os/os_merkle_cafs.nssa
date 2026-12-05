@@ -1,0 +1,258 @@
+// NOS-9 (Round 3 Track 3, Kernel 2): Pure Noble SSA Multi-Block Merkle-Tree Copy-on-Write CAFS
+// & Refcounted W^X Page-Frame Allocator.
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (0 Clang/LLVM,
+// <= 4,096 B `.text` — single 4 KiB W^X RX page) and independently verified down to exact
+// loader-view machine bytes by `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid --fresh`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn os_merkle_cafs_exec(buf.u8 %fs, buf.u8 %io, %op: i64, %arg: i64) -> i64
+//   %fs  : writable 4096 B page-frame allocator + 8-leaf binary Merkle-tree CAFS + 4 CoW snapshots
+//   %io  : writable 64 B request/response block (a0..a3 at [0..32), outputs at [32..64))
+//   %op  : 1=ALLOC_LEAF_WRITE | 2=COW_SNAPSHOT | 3=VERIFY_MERKLE_PROOF | 4=FREE_SNAPSHOT
+//   %arg : reserved
+//
+// `%fs` layout (4096 B, all words u64 LE):
+//   Header [0..64):
+//     [0]   total_frames (64)
+//     [8]   free_frames (0..=64)
+//     [16]  snapshot_count (0..=4)
+//     [24]  active_merkle_root (u64)
+//     [32]  total_cow_clones (u64)
+//     [40]  total_cow_splits (u64)
+//   Frame refcount table [64..576) (64 x 8 B):
+//     refcount[f] at 64 + f*8 (0=FREE, >=1=ALLOCATED, >=2=SHARED_COW)
+//   Leaf block digests [576..704) (8 x 16 B):
+//     leaf[i] at 576 + i*16: +0 frame_id (0..63, or >=64 unallocated), +8 block_digest_u64
+//   Internal Merkle tree nodes [704..760) (7 x 8 B, 1-indexed binary heap h in 1..7 at 696 + h*8):
+//     [704..712) root    node  (h=1)
+//     [712..728) level-2 nodes (h=2..3)
+//     [728..760) level-1 nodes (h=4..7)
+//   Snapshots [768..1280) (4 x 128 B):
+//     snap[s] at 768 + s*128: +0 live (0/1), +8 merkle_root, +16..+80 8 leaf frame_ids
+//
+// Return codes:
+//     0  OK / MERKLE_OK
+//   -41  ERR_NO_FREE_FRAMES
+//   -42  ERR_BAD_SNAPSHOT (invalid snap_id or already occupied / not live)
+//   -44  ERR_BAD_ARGS (invalid op or leaf_idx >= 8)
+//   -45  ERR_MERKLE_CORRUPT (1-bit tamper in leaf, internal node, or root)
+@pre writable_const 0 4096
+@pre writable_const 1 64
+fn os_merkle_cafs_exec(buf.u8 %fs, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c3 = const 3
+  %c4 = const 4
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c64 = const 64
+  %m_ref = const 0x1F8
+  %m_leaf = const 0x70
+  %m_nodes = const 0x38
+  %miv0 = const 0x6A09E667F3BCC908
+
+  // Derived base pointers inside %fs (directly from entry arg %fs for reflective `checkStoreWorldSafe`).
+  // %p_nodes = fs + 696 so 1-indexed heap node h in 1..7 sits at 696 + h*8 = [704..760).
+  %p_ref = i64.add %fs, %c64
+  %p_lfid = i64.add %fs, 576
+  %p_ldig = i64.add %fs, 584
+  %p_nodes = i64.add %fs, 696
+  %p_snaps = i64.add %fs, 768
+  %p_sroot = i64.add %fs, 776
+  %p_sfr = i64.add %fs, 784
+
+  %a0 = buf.load.u64 %io, %c0
+  %a1 = buf.load.u64 %io, %c8
+
+  let mut %rc = -44
+
+  %op_m1 = i64.sub %op, %c1
+  %op_ok = i64.ult %op_m1, %c4
+
+  if %op_ok {
+    %is_snap = i64.and %op_m1, %c1
+    if %is_snap {
+      // ---------------- Ops 2 (COW_SNAPSHOT) & 4 (FREE_SNAPSHOT) ----------------
+      %rc = const -42
+      %s_ok = i64.ult %a0, %c4
+      %is_op2 = i64.eq %op_m1, %c1
+      %s_sh = i64.shl %a0, 7
+      %s_off = i64.and %s_sh, 0x180
+      %slive = buf.load.u64 %p_snaps, %s_off
+      // Valid iff a0 < 4 and ((live==0 && op==2) || (live==1 && op==4)), i.e., (live ^ is_op2) == 1.
+      %st_xor = i64.xor %slive, %is_op2
+      %snap_go = i64.and %s_ok, %st_xor
+      if %snap_go {
+        buf.store.u64 %p_snaps, %s_off, %is_op2
+        // delta = +1 for op 2 (3-2), -1 for op 4 (3-4).
+        %delta = i64.sub %c3, %op
+        let mut %ff_snap = buf.load.u64 %fs, %c8
+        for %si in 0..%c8 {
+          %sfo0 = i64.shl %si, %c3
+          %sfo1 = i64.or %s_off, %sfo0
+          %sfo = i64.and %sfo1, 0x1B8
+          let mut %fid = buf.load.u64 %p_sfr, %sfo
+          if %is_op2 {
+            %sio = i64.shl %si, %c4
+            %sim = i64.and %sio, %m_leaf
+            %fid = buf.load.u64 %p_lfid, %sim
+            buf.store.u64 %p_sfr, %sfo, %fid
+          } else {
+          }
+          %fv = i64.ult %fid, %c64
+          if %fv {
+            %rfo = i64.shl %fid, %c3
+            %rfm = i64.and %rfo, %m_ref
+            %rval = buf.load.u64 %p_ref, %rfm
+            %rnew = i64.add %rval, %delta
+            buf.store.u64 %p_ref, %rfm, %rnew
+            if %rnew {
+            } else {
+              %ff_snap = i64.add %ff_snap, %c1
+            }
+          } else {
+          }
+        }
+        %sc = buf.load.u64 %fs, %c16
+        %sc_new = i64.add %sc, %delta
+        buf.store.u64 %fs, %c16, %sc_new
+        buf.store.u64 %fs, %c8, %ff_snap
+        if %is_op2 {
+          %cur_rt = buf.load.u64 %fs, %c24
+          buf.store.u64 %p_sroot, %s_off, %cur_rt
+          buf.store.u64 %io, %c32, %cur_rt
+          %cl = buf.load.u64 %fs, %c32
+          %cl1 = i64.add %cl, %c1
+          buf.store.u64 %fs, %c32, %cl1
+        } else {
+        }
+        %rc = copy %c0
+      } else {
+      }
+    } else {
+      // ---------------- Ops 1 (ALLOC_LEAF_WRITE, op_m1==0) & 3 (VERIFY_MERKLE_PROOF, op_m1==2) ----------------
+      %l_ok = i64.ult %a0, %c8
+      if %l_ok {
+        %rc = copy %c0
+        %l_sh = i64.shl %a0, %c4
+        %l_off = i64.and %l_sh, %m_leaf
+        let mut %out_fid = buf.load.u64 %p_lfid, %l_off
+
+        if %op_m1 {
+        } else {
+          %ofo = i64.shl %out_fid, %c3
+          %ofm = i64.and %ofo, %m_ref
+          %old_valid = i64.ult %out_fid, %c64
+          let mut %old_rc = 0
+          if %old_valid {
+            %old_rc = buf.load.u64 %p_ref, %ofm
+          } else {
+          }
+          %reuse = i64.eq %old_rc, %c1
+          if %reuse {
+          } else {
+            // Forward scan 0..64: deterministic fresh FREE frame (or 64 if full).
+            %out_fid = copy %c64
+            for %fi in 0..%c64 {
+              %fo = i64.shl %fi, %c3
+              %fom = i64.and %fo, %m_ref
+              %frc = buf.load.u64 %p_ref, %fom
+              if %frc {
+              } else {
+                %out_fid = copy %fi
+              }
+            }
+            %has_free = i64.ult %out_fid, %c64
+            if %has_free {
+              // Inside !reuse (old_rc != 1), old_rc != 0 iff old_rc >= 2 (CoW split!).
+              if %old_rc {
+                %orc1 = i64.sub %old_rc, %c1
+                buf.store.u64 %p_ref, %ofm, %orc1
+                %sp = buf.load.u64 %fs, %c40
+                %sp1 = i64.add %sp, %c1
+                buf.store.u64 %fs, %c40, %sp1
+              } else {
+              }
+              %nfo = i64.shl %out_fid, %c3
+              %nfm = i64.and %nfo, %m_ref
+              buf.store.u64 %p_ref, %nfm, %c1
+              %ff = buf.load.u64 %fs, %c8
+              %ff1 = i64.sub %ff, %c1
+              buf.store.u64 %fs, %c8, %ff1
+              buf.store.u64 %p_lfid, %l_off, %out_fid
+            } else {
+              %rc = const -41
+            }
+          }
+        }
+
+        // Shared 3-level binary Merkle walk (skipped if Op 1 hit -41 ERR_NO_FREE_FRAMES).
+        if %rc {
+        } else {
+          let mut %cur = copy %a1
+          let mut %h = i64.add %a0, %c8
+          for %lvl in 0..%c3 {
+            %sib_h = i64.xor %h, %c1
+            %s0o = i64.shl %sib_h, %c4
+            %s0m = i64.and %s0o, %m_leaf
+            let mut %sib = buf.load.u64 %p_ldig, %s0m
+            if %lvl {
+              %so = i64.shl %sib_h, %c3
+              %sm = i64.and %so, %m_nodes
+              %sib = buf.load.u64 %p_nodes, %sm
+            } else {
+            }
+
+            %is_r = i64.and %h, %c1
+            %h = i64.shr %h, %c1
+            if %is_r {
+              %sw = copy %cur
+              %cur = copy %sib
+              %sib = copy %sw
+            } else {
+            }
+            %cur = i64.xor %cur, %miv0
+            // Deterministic 16-round 64-bit ARX hash H(left, right) (rotl 3 / rotr 61).
+            for %mr in 0..%c16 {
+              %cur = i64.add %cur, %sib
+              %sib = i64.xor %sib, %cur
+              %r0 = i64.shr %sib, 61
+              %r1 = i64.shl %sib, %c3
+              %sib = i64.or %r0, %r1
+            }
+
+            if %op_m1 {
+            } else {
+              %po = i64.shl %h, %c3
+              %pm = i64.and %po, %m_nodes
+              buf.store.u64 %p_nodes, %pm, %cur
+            }
+          }
+
+          if %op_m1 {
+            %aroot = buf.load.u64 %fs, %c24
+            %mdiff = i64.xor %cur, %aroot
+            if %mdiff {
+              %rc = const -45
+            } else {
+            }
+          } else {
+            buf.store.u64 %p_ldig, %l_off, %a1
+            buf.store.u64 %fs, %c24, %cur
+            buf.store.u64 %io, %c32, %out_fid
+            buf.store.u64 %io, %c40, %cur
+          }
+        }
+      } else {
+      }
+    }
+  } else {
+  }
+
+  ret %rc
+}

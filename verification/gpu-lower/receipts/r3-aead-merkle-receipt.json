@@ -1,0 +1,150 @@
+{
+  "schema": "noble-r3-aead-merkle-receipt/v1",
+  "milestone": "NOS-9-Round3-Track3",
+  "status": "passed",
+  "wall_ms": 786608.834,
+  "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "kernels": {
+    "os_aead_chacha_exec": {
+      "source_relpath": "kernels/os/os_aead_chacha.nssa",
+      "fn_name": "os_aead_chacha_exec",
+      "ssa_blake3": "b2574118e25822f8ef021f3d83bde6ae80c1037a564b1fffaf4eff52ef6136d6",
+      "caller_len_bytes": 4027,
+      "linked_text_len_bytes": 4027,
+      "fits_single_4k_wx_page": true,
+      "frame_bytes": 816,
+      "static_stack_bound_bytes": 824,
+      "stmt_count": 157,
+      "linked_text_blake3": "cd37dfbe044ef3212f6afcef62be6d9c8691081ed09d411f04afbe035adb8f47",
+      "raw_linked_text_blake3": "47b1240e77365627ab37447d453a6f5b5d14408fed275c285742dd835b436e83",
+      "compile_wall_ms": 2.153,
+      "c_lines": 0,
+      "clang_invocations": 0,
+      "pcc_proof": {
+        "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+        "verified": true,
+        "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+        "stmt_blake3": "e3e734abef292ae8114160476220d7c6003136f92b07624436494ae84a8b2b66",
+        "elf_blake3": "ef118e347f8e1991db53f8e7e979c378d5b60f415dfb704aebd6b243aed753e2",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "zero_sorry_ax": true,
+        "entry_pre_nonvacuous_verified": true,
+        "inclusive_resource_verified": true,
+        "lean_ms": 7990,
+        "leanexport_ms": 2304,
+        "export_blake3": "d6e1a27f98c50284a1828d0792c15223debb06fbc6d71448b1a4af49c9a10444",
+        "exported_bytes": 57587467,
+        "nanoda_passed": true,
+        "nanoda_ms": 6197,
+        "nanoda_declarations_checked": 5350,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanchecker_paranoid_passed": true,
+        "leanchecker_paranoid_ms": 231097,
+        "proof_wall_ms": 522808.688,
+        "tamper_negative_control": {
+          "bit_flipped_offset_in_text": 2013,
+          "rejected_fail_closed": true,
+          "error_code": "E_PCC_SW_BYTES_MISMATCH",
+          "wall_ms": 8329.521
+        }
+      }
+    },
+    "os_merkle_cafs_exec": {
+      "source_relpath": "kernels/os/os_merkle_cafs.nssa",
+      "fn_name": "os_merkle_cafs_exec",
+      "ssa_blake3": "6d3090ea8afc777af8bbb7a2650980b2d9122d1a5bdfb7aadb2a226d4c0ea7d0",
+      "caller_len_bytes": 4094,
+      "linked_text_len_bytes": 4094,
+      "fits_single_4k_wx_page": true,
+      "frame_bytes": 848,
+      "static_stack_bound_bytes": 856,
+      "stmt_count": 158,
+      "linked_text_blake3": "13ffeb32801748015e3e010fc419e36f1bbf01929345755c544ca899ec52298d",
+      "raw_linked_text_blake3": "4418eea842305fd14c8af5cb70e1a371ae57b83bb725d99ae5a34040bb727c54",
+      "compile_wall_ms": 2.142,
+      "c_lines": 0,
+      "clang_invocations": 0,
+      "pcc_proof": {
+        "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+        "verified": true,
+        "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+        "stmt_blake3": "eb582ca737b8e774fadbbf156da1e0f9d608161fd8aebb66e06fe675ceac87cd",
+        "elf_blake3": "626df0479967a049c10a4e9fa74c76938e4dc58f51648489549a897d1cbc9eeb",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "zero_sorry_ax": true,
+        "entry_pre_nonvacuous_verified": true,
+        "inclusive_resource_verified": true,
+        "lean_ms": 8543,
+        "leanexport_ms": 2273,
+        "export_blake3": "d50e5f820a5aa156bde3d5118f0a195cecb100ea14ac03b566899b288728822e",
+        "exported_bytes": 57591041,
+        "nanoda_passed": true,
+        "nanoda_ms": 6240,
+        "nanoda_declarations_checked": 5350,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanchecker_paranoid_passed": true,
+        "leanchecker_paranoid_ms": 227184,
+        "proof_wall_ms": 245700.276,
+        "tamper_negative_control": {
+          "bit_flipped_offset_in_text": 2047,
+          "rejected_fail_closed": true,
+          "error_code": "E_PCC_SW_BYTES_MISMATCH",
+          "wall_ms": 8727.598
+        }
+      }
+    }
+  },
+  "live_zen5_silicon": {
+    "execution_mode": "bun_ffi_wx_mmap_prot_none_guards",
+    "total_live_calls": 10000,
+    "mismatches": 0,
+    "sigsegv_count": 0,
+    "os_aead_chacha_exec": {
+      "live_calls": 5000,
+      "hi_guard_calls": 1049,
+      "lo_guard_calls": 3951,
+      "round_trip_lengths_tested": [
+        0,
+        1,
+        7,
+        8,
+        9,
+        15,
+        16,
+        31,
+        32,
+        63,
+        64,
+        127,
+        255,
+        511,
+        512
+      ],
+      "tamper_rejected_minus38_and_zero_wiped": 1588,
+      "avg_mac_avalanche_bits_of_256": 127.82,
+      "anti_replay_rejected_minus34": 211,
+      "wall_ms": 969.616
+    },
+    "os_merkle_cafs_exec": {
+      "live_calls": 5000,
+      "hi_guard_calls": 2820,
+      "lo_guard_calls": 2180,
+      "exact_frame_conservation_verified": true,
+      "exhaustion_no_free_frames_minus41_zero_mutation": true,
+      "merkle_tamper_rejected_minus45": 1076,
+      "fuzz_cow_splits": 1061,
+      "fuzz_cow_clones": 454,
+      "fuzz_snapshot_frees": 450,
+      "fuzz_merkle_verify_ok": 407,
+      "wall_ms": 64.91
+    }
+  }
+}
