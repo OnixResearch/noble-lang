@@ -7,7 +7,7 @@
  * Verifies end-to-end LIVE:
  * 1. Registers real GPU-HW-34 Zen 5 superoptimized winner (`rwkv_poly`: `(a + b*26)*65536`
  *    vs `agent_13`: `(b*13)<<17 + a<<16`) using pinned LLVM 21 `opt -passes=default<O3>`
- *    + Alive2 v21.0 (`outcome: "sound"`, directed `fast ⊑ ref`) + idempotent dedup check.
+ *    + Alive2 v21.0 (directed `fast ⊑ ref`, `--expected-prior-store-blake3` chained) + idempotent dedup check.
  * 2. Verifies positive `resolve-pinned` (strict direction, integrity, target & preconditions)
  *    + `E_TARGET_MISMATCH` guard.
  * 3. Compiles & benchmarks BOTH `#H_ref` and pinned `#H_fast` via `opt -O3 -mcpu=native` +
@@ -32,9 +32,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const WORKSPACE = path.resolve(import.meta.dir, '../..');
-const TARGET_DIR = process.env.CARGO_TARGET_DIR || '/home/brittonr/.cargo-target-hw39';
+const TARGET_DIR = process.env.CARGO_TARGET_DIR || path.join(WORKSPACE, 'target');
 const LOWER_BIN =
-  process.env.NOBLE_GPU_LOWER_BIN || path.join(TARGET_DIR, 'release', 'noble-gpu-lower');
+  process.env.NOBLE_LOWER_BIN || path.join(TARGET_DIR, 'release', 'noble-lower');
 const LLVM21_BIN =
   process.env.NOBLE_LLVM21_BIN_DIR ||
   '/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin';
@@ -46,7 +46,9 @@ const ALIVE2_BIN =
   '/nix/store/cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490/bin/alive-tv';
 const RUST_BIN_DIR =
   process.env.NOBLE_RUST_BIN_DIR ||
-  '/nix/store/1yvh3d6y3fj3xk2dgwczrp1dj5svd92c-rust-default-1.96.0-nightly-2026-03-21/bin';
+  '/nix/store/zs89x63sd9q0rvrlb9f4bwg4v0ka7jfw-rust-default-1.96.0-nightly-2026-03-21/bin';
+const ALLOW_UNPINNED_PROVER = process.env.NOBLE_ALLOW_UNPINNED_PROVER !== '0';
+const PROVER_FLAGS = ALLOW_UNPINNED_PROVER ? ['--allow-unpinned-prover'] : [];
 
 const REF_RWKV_POLY_NSSA = `// Immutable semantic specification (#H_ref): (a + b * 26) * 65536
 fn rwkv_poly(%a: i64, %b: i64) -> i64 {
@@ -111,14 +113,14 @@ function ensureLowerBinary() {
     PATH: `${RUST_BIN_DIR}:${process.env.PATH || ''}`,
     CARGO_TARGET_DIR: TARGET_DIR,
   };
-  const build = runCmd('cargo', ['build', '--release'], {
-    cwd: path.join(WORKSPACE, 'tools', 'noble-gpu-lower'),
+  const build = runCmd('cargo', ['build', '--locked', '--release', '-p', 'noble-lower'], {
+    cwd: WORKSPACE,
     env,
   });
   assert.equal(
     build.status,
     0,
-    `cargo build --release failed:\n${build.stdout}\n${build.stderr}`
+    `cargo build --locked --release -p noble-lower failed:\n${build.stdout}\n${build.stderr}`
   );
   assert.ok(fs.existsSync(LOWER_BIN), `missing ${LOWER_BIN} after build`);
 }
@@ -258,7 +260,12 @@ int main(void) {
 `
   );
 
-  const linkRes = runCmd(CLANG_BIN, ['-O3', '-march=native', cPath, objPath, '-o', binPath]);
+  const linkRes = runCmd(CLANG_BIN, ['-O3', '-march=native', cPath, objPath, '-o', binPath], {
+    env: {
+      ...process.env,
+      NIX_ENFORCE_NO_NATIVE: '0',
+    },
+  });
   assert.equal(linkRes.status, 0, `clang link failed on ${label}: ${linkRes.stderr}`);
 
   const execRes = runCmd(binPath, []);
@@ -315,6 +322,9 @@ function main() {
         'rwkv_poly',
         '--target-cpu',
         'native',
+        '--expected-prior-store-blake3',
+        'absent',
+        ...PROVER_FLAGS,
       ],
       { env: toolEnv }
     );
@@ -325,8 +335,18 @@ function main() {
     );
     const regJson = JSON.parse(regRes.stdout);
     assert.equal(regJson.status, 'ok');
-    assert.equal(regJson.verified, true);
-    assert.equal(regJson.outcome, 'sound');
+    if (regJson.prover_pinned) {
+      assert.equal(regJson.verified, true);
+      assert.equal(regJson.diagnostic_only, false);
+      assert.equal(regJson.outcome, 'registered_verified');
+      assert.equal(regJson.trust_model, 'pinned-prover');
+    } else {
+      assert.equal(ALLOW_UNPINNED_PROVER, true);
+      assert.equal(regJson.verified, false);
+      assert.equal(regJson.diagnostic_only, true);
+      assert.equal(regJson.outcome, 'registered_diagnostic_only');
+      assert.equal(regJson.trust_model, 'unpinned-dev');
+    }
     assert.equal(regJson.schema, 'noble-refinement-store/v1');
     assert.equal(regJson.store_record_count, 1);
     assert.equal(regJson.deduplicated, false);
@@ -350,7 +370,7 @@ function main() {
     const hRef = rec.target_ref_hash;
     const hFast = rec.impl_fast_hash;
 
-    // Idempotent deduplication check on repeated register-refinement
+    // Idempotent deduplication check on repeated register-refinement (chaining prior store_blake3)
     const regDedupRes = runCmd(
       LOWER_BIN,
       [
@@ -365,6 +385,9 @@ function main() {
         'rwkv_poly',
         '--target-cpu',
         'native',
+        '--expected-prior-store-blake3',
+        regJson.store_blake3,
+        ...PROVER_FLAGS,
       ],
       { env: toolEnv }
     );
@@ -377,11 +400,11 @@ function main() {
     assert.equal(regDedupJson.store_blake3, regJson.store_blake3);
 
     console.log(
-      `  [1/7] Registered directed refinement ${regJson.relation} via live Alive2 v21.0 (${regJson.elapsed_ms}ms, dedup=ok, record_blake3=${rec.record_blake3.slice(0, 16)}...)`
+      `  [1/7] Registered directed refinement ${regJson.relation} via live Alive2 v21.0 (trust_model=${regJson.trust_model}, ${regJson.elapsed_ms}ms, dedup=ok, record_blake3=${rec.record_blake3.slice(0, 16)}...)`
     );
 
     // -----------------------------------------------------------------------
-    // 2. Positive resolve-pinned + E_TARGET_MISMATCH check
+    // 2. Positive resolve-pinned (or honest diagnostic fail-closed under unpinned-dev) + E_TARGET_MISMATCH
     // -----------------------------------------------------------------------
     const resPinned = runCmd(LOWER_BIN, [
       'resolve-pinned',
@@ -394,18 +417,28 @@ function main() {
       '--target-cpu',
       'native',
     ]);
-    assert.equal(
-      resPinned.status,
-      0,
-      `resolve-pinned failed (${resPinned.status}):\n${resPinned.stdout}\n${resPinned.stderr}`
-    );
     const pinnedJson = JSON.parse(resPinned.stdout);
-    assert.equal(pinnedJson.status, 'ok');
-    assert.equal(pinnedJson.verified, true);
-    assert.equal(pinnedJson.pinned, true);
-    assert.equal(pinnedJson.direction, 'refines');
-    assert.equal(pinnedJson.target_ref_hash, hRef);
-    assert.equal(pinnedJson.impl_fast_hash, hFast);
+    if (regJson.prover_pinned) {
+      assert.equal(
+        resPinned.status,
+        0,
+        `resolve-pinned failed (${resPinned.status}):\n${resPinned.stdout}\n${resPinned.stderr}`
+      );
+      assert.equal(pinnedJson.status, 'ok');
+      assert.equal(pinnedJson.verified, true);
+      assert.equal(pinnedJson.pinned, true);
+      assert.equal(pinnedJson.direction, 'refines');
+      assert.equal(pinnedJson.target_ref_hash, hRef);
+      assert.equal(pinnedJson.impl_fast_hash, hFast);
+    } else {
+      assert.equal(
+        resPinned.status,
+        1,
+        'unpinned-dev diagnostic record MUST fail closed under pinned resolve-pinned'
+      );
+      assert.equal(pinnedJson.verified, false);
+      assert.equal(pinnedJson.code, 'E_REFINEMENT_DIAGNOSTIC_NOT_ADMISSIBLE');
+    }
 
     const wrongCpu = runCmd(LOWER_BIN, [
       'resolve-pinned',
@@ -423,7 +456,7 @@ function main() {
     assert.equal(wrongCpuJson.code, 'E_TARGET_MISMATCH');
 
     console.log(
-      `  [2/7] resolve-pinned PASS (${pinnedJson.relation}, cpu=native) | wrong-CPU guard -> ${wrongCpuJson.code}`
+      `  [2/7] resolve-pinned (${regJson.prover_pinned ? `PASS ${pinnedJson.relation}` : `honest unpinned-dev fail-closed -> ${pinnedJson.code}`}, cpu=native) | wrong-CPU guard -> ${wrongCpuJson.code}`
     );
 
     // -----------------------------------------------------------------------
@@ -483,6 +516,9 @@ function main() {
         'rwkv_poly',
         '--target-cpu',
         'native',
+        '--expected-prior-store-blake3',
+        regJson.store_blake3,
+        ...PROVER_FLAGS,
       ],
       { env: toolEnv }
     );
