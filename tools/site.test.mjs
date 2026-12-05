@@ -117,12 +117,14 @@ describe('noble-lang.org WASM Studio static site build', () => {
       const base = `http://127.0.0.1:${server.port}`;
       for (const ep of [
         '/',
+        '/studio.html',
         '/studio.mjs',
         '/nssa-to-wasm.mjs',
         '/noble-spec-dossier/blake3.mjs',
         '/protocols/resp.mjs',
         '/unikernel.html',
         '/pure-noble-mvp/index.html',
+        '/demos/index.html',
         '/demos/dashboard/index.html',
         '/demos/rwkv/index.html',
         '/demos/game/index.html',

@@ -41,24 +41,42 @@ async function main() {
   console.log('=== Pure Noble SSA Studio Verification Suite ===\n');
 
   // -------------------------------------------------------------------------
-  // 1. Offline / Zero-CDN & Separation Audit (`index.html` vs `unikernel.html`)
+  // 1. Offline / Zero-CDN & Separation Audit (`index.html`, `studio.html`, `demos/index.html`, `unikernel.html`)
   // -------------------------------------------------------------------------
   const indexHtml = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const studioHtml = fs.readFileSync(path.join(__dirname, 'studio.html'), 'utf8');
+  const demosIndexHtml = fs.readFileSync(path.join(__dirname, 'demos', 'index.html'), 'utf8');
   const unikernelHtml = fs.readFileSync(path.join(__dirname, 'unikernel.html'), 'utf8');
 
   assert.ok(!/https?:\/\//i.test(indexHtml), 'index.html must contain ZERO external http:// or https:// URLs');
-  assert.ok(indexHtml.includes('NOBLE'), 'index.html must be the NOBLE Studio');
-  assert.ok(indexHtml.includes('./studio.mjs'), 'index.html must import ./studio.mjs');
-  assert.ok(indexHtml.includes('./unikernel.html'), 'index.html must link to ./unikernel.html');
-  assert.ok(indexHtml.includes('bootFromLocation'), 'index.html must auto-boot from URL params');
-  assert.ok(indexHtml.includes('fetchVerifiedStoreEntry'), 'index.html must verify /store/<hash> client-side');
+  assert.ok(indexHtml.includes('NOBLE'), 'index.html must be the NOBLE Overview');
+  assert.ok(indexHtml.includes('./studio.mjs'), 'index.html must import ./studio.mjs for the live pipeline stage');
+  assert.ok(indexHtml.includes('./studio.html'), 'index.html must link to ./studio.html');
+  assert.ok(indexHtml.includes('./pure-noble-mvp/index.html'), 'index.html must link to ./pure-noble-mvp/index.html');
+  assert.ok(indexHtml.includes('./demos/index.html'), 'index.html must link to ./demos/index.html');
   assert.ok(!indexHtml.includes('noble-resp.wasm'), 'index.html must NOT load legacy C-shell noble-resp.wasm');
   assert.ok(!indexHtml.includes('noble-http.wasm'), 'index.html must NOT load legacy C-shell noble-http.wasm');
+  assert.ok(!/\.ncore|Noble Core/i.test(indexHtml), 'index.html must NOT mention retired .ncore or Noble Core');
+
+  assert.ok(!/https?:\/\//i.test(studioHtml), 'studio.html must contain ZERO external http:// or https:// URLs');
+  assert.ok(studioHtml.includes('NOBLE Studio'), 'studio.html must be the NOBLE Studio');
+  assert.ok(studioHtml.includes('./studio.mjs'), 'studio.html must import ./studio.mjs');
+  assert.ok(studioHtml.includes('./index.html'), 'studio.html must link to ./index.html');
+  assert.ok(studioHtml.includes('bootFromLocation'), 'studio.html must auto-boot from URL params');
+  assert.ok(studioHtml.includes('fetchVerifiedStoreEntry'), 'studio.html must verify /store/<hash> client-side');
+  assert.ok(!studioHtml.includes('noble-resp.wasm'), 'studio.html must NOT load legacy C-shell noble-resp.wasm');
+  assert.ok(!studioHtml.includes('noble-http.wasm'), 'studio.html must NOT load legacy C-shell noble-http.wasm');
+
+  assert.ok(!/https?:\/\//i.test(demosIndexHtml), 'demos/index.html must contain ZERO external http:// or https:// URLs');
+  assert.ok(demosIndexHtml.includes('./rwkv/index.html'), 'demos/index.html must link to ./rwkv/index.html');
+  assert.ok(demosIndexHtml.includes('./game/index.html'), 'demos/index.html must link to ./game/index.html');
+  assert.ok(demosIndexHtml.includes('./dashboard/index.html'), 'demos/index.html must link to ./dashboard/index.html');
+  assert.ok(demosIndexHtml.includes('../unikernel.html'), 'demos/index.html must link to ../unikernel.html');
 
   assert.ok(unikernelHtml.includes('noble-resp.wasm'), 'unikernel.html must preserve legacy noble-resp.wasm');
   assert.ok(unikernelHtml.includes('noble-http.wasm'), 'unikernel.html must preserve legacy noble-http.wasm');
   assert.ok(unikernelHtml.includes('./noble-vm.mjs'), 'unikernel.html must preserve ./noble-vm.mjs');
-  console.log('[PASS] 1/5 Offline zero-CDN check & Pure Noble / Legacy Unikernel separation');
+  console.log('[PASS] 1/5 Offline zero-CDN check & Overview / Studio / Demos / Legacy Unikernel separation');
 
   // -------------------------------------------------------------------------
   // 2. HTTP Routes & Content-Addressed `/store/<blake3>` Checks
@@ -72,6 +90,8 @@ async function main() {
 
     const routes = [
       ['/', 'text/html'],
+      ['/studio.html', 'text/html'],
+      ['/demos/index.html', 'text/html'],
       ['/studio.mjs', 'text/javascript'],
       ['/unikernel.html', 'text/html'],
       ['/nssa-to-wasm.mjs', 'text/javascript'],

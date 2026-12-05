@@ -59,11 +59,11 @@
       display: flex;
       align-items: stretch;
       justify-content: space-between;
-      gap: 20px;
-      padding: 0 18px;
-      min-height: 44px;
-      background: var(--bg);
-      border-bottom: 1px solid var(--rule-strong);
+      gap: 24px;
+      padding: 0 24px;
+      min-height: 60px;
+      background: #fafaf8;
+      border-bottom: 1px solid #e2e5ec;
       flex-wrap: wrap;
     }
 
@@ -72,12 +72,13 @@
       align-items: center;
       font-family: var(--sans);
       font-weight: 800;
-      font-size: 15px;
-      letter-spacing: -0.02em;
-      color: var(--ink);
+      font-size: 17px;
+      letter-spacing: -0.025em;
+      color: #111214;
       text-decoration: none;
       padding: 10px 0;
       white-space: nowrap;
+      transition: color 0.14s ease-out;
     }
 
     .brand-wordmark:hover {
@@ -87,7 +88,7 @@
     .site-nav {
       display: flex;
       align-items: stretch;
-      gap: 18px;
+      gap: 28px;
       flex-wrap: wrap;
     }
 
@@ -95,9 +96,9 @@
       display: inline-flex;
       align-items: center;
       font-family: var(--sans);
-      font-size: var(--text-body);
+      font-size: 14px;
       font-weight: 500;
-      color: var(--ink-2);
+      color: #4a4e57;
       text-decoration: none;
       border-bottom: 2px solid transparent;
       padding: 10px 0 8px;
@@ -106,11 +107,11 @@
     }
 
     .nav-link:hover {
-      color: var(--ink);
+      color: #111214;
     }
 
     .nav-link.active {
-      color: var(--ink);
+      color: #111214;
       font-weight: 700;
       border-bottom-color: var(--cobalt);
     }
@@ -585,17 +586,15 @@
     <header class="topbar">
       <a class="brand-wordmark" href="../index.html">NOBLE</a>
       <nav class="site-nav" aria-label="Primary navigation">
-        <a class="nav-link" href="../index.html">Studio</a>
-        <a class="nav-link" href="../demos/dashboard/index.html">Dashboard</a>
-        <a class="nav-link active" aria-current="page" href="./index.html">Unikernel</a>
-        <a class="nav-link" href="../demos/rwkv/index.html">RWKV</a>
-        <a class="nav-link" href="../demos/game/index.html">Snake</a>
-        <a class="nav-link" href="../unikernel.html">Hybrid C</a>
+        <a class="nav-link" href="../index.html">Overview</a>
+        <a class="nav-link" href="../studio.html">Studio</a>
+        <a class="nav-link active" aria-current="page" href="./index.html">Pure OS</a>
+        <a class="nav-link" href="../demos/index.html">Demos</a>
       </nav>
     </header>
 
     <div class="intro-bar">
-      A minimal network server written in Noble, compiled to WebAssembly, and connected to a virtual network inside this tab. Send commands below to test it.
+      A zero-C network unikernel compiled directly from pure .nssa to WebAssembly, handling Ethernet, ARP, ICMP, UDP, TCP, and key-value commands live in your browser.
     </div>
 
     <div class="meta-strip">

@@ -56,11 +56,11 @@
       display: flex;
       align-items: stretch;
       justify-content: space-between;
-      gap: 20px;
-      padding: 0 20px;
-      min-height: 48px;
-      background: var(--bg);
-      border-bottom: 1px solid var(--rule-strong);
+      gap: 24px;
+      padding: 0 24px;
+      min-height: 60px;
+      background: #fafaf8;
+      border-bottom: 1px solid #e2e5ec;
       flex-wrap: wrap;
     }
 
@@ -69,12 +69,13 @@
       align-items: center;
       font-family: var(--sans);
       font-weight: 800;
-      font-size: 15px;
-      letter-spacing: -0.02em;
-      color: var(--ink);
+      font-size: 17px;
+      letter-spacing: -0.025em;
+      color: #111214;
       text-decoration: none;
       white-space: nowrap;
       padding: 10px 0;
+      transition: color 0.14s ease-out;
     }
 
     .brand:hover {
@@ -84,7 +85,7 @@
     .nav {
       display: flex;
       align-items: stretch;
-      gap: 18px;
+      gap: 28px;
       flex-wrap: wrap;
     }
 
@@ -92,25 +93,53 @@
       display: inline-flex;
       align-items: center;
       padding: 0 2px;
-      min-height: 46px;
+      min-height: 58px;
       border-bottom: 2px solid transparent;
       font-family: var(--sans);
-      font-size: 13px;
+      font-size: 14px;
       font-weight: 500;
-      color: var(--muted);
+      color: #4a4e57;
       text-decoration: none;
       white-space: nowrap;
       transition: color 0.14s ease-out, border-color 0.14s ease-out;
     }
 
     .nav-link:hover {
-      color: var(--ink);
+      color: #111214;
     }
 
     .nav-link.active {
-      color: var(--ink);
+      color: #111214;
       font-weight: 700;
       border-bottom: 2px solid var(--cobalt);
+    }
+
+    .demos-subnav {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 24px;
+      background: #ffffff;
+      border-bottom: 1px solid #e2e5ec;
+      font-size: 13px;
+      color: #4a4e57;
+      flex-wrap: wrap;
+    }
+
+    .demos-subnav a {
+      color: #4a4e57;
+      text-decoration: none;
+      font-weight: 500;
+      transition: color 0.14s ease-out;
+    }
+
+    .demos-subnav a:hover {
+      color: #111214;
+    }
+
+    .demos-subnav a.active {
+      color: var(--cobalt);
+      font-weight: 700;
     }
 
     /* ================= PAGE SHELL ================= */
@@ -779,14 +808,22 @@
   <header class="topbar">
     <a class="brand" href="../../index.html">NOBLE</a>
     <nav class="nav" aria-label="Primary navigation">
-      <a class="nav-link" href="../../index.html">Studio</a>
-      <a class="nav-link" href="../dashboard/index.html">Dashboard</a>
-      <a class="nav-link" href="../../pure-noble-mvp/index.html">Unikernel</a>
-      <a class="nav-link active" href="../rwkv/index.html">RWKV</a>
-      <a class="nav-link" href="../game/index.html">Snake</a>
-      <a class="nav-link" href="../../unikernel.html">Hybrid C</a>
+      <a class="nav-link" href="../../index.html">Overview</a>
+      <a class="nav-link" href="../../studio.html">Studio</a>
+      <a class="nav-link" href="../../pure-noble-mvp/index.html">Pure OS</a>
+      <a class="nav-link active" aria-current="page" href="../index.html">Demos</a>
     </nav>
   </header>
+
+  <nav class="demos-subnav" aria-label="Demos navigation">
+    <a href="../index.html">All demos</a>
+    <span aria-hidden="true">·</span>
+    <a class="active" aria-current="page" href="./index.html">RWKV</a>
+    <span aria-hidden="true">·</span>
+    <a href="../game/index.html">Snake</a>
+    <span aria-hidden="true">·</span>
+    <a href="../dashboard/index.html">Proofs</a>
+  </nav>
 
   <main class="container">
     <section class="page-head">

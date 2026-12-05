@@ -24,6 +24,7 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
  */
 export const STUDIO_STATIC_FILES = [
   'index.html',
+  'studio.html',
   'unikernel.html',
   'studio.mjs',
   'nssa-to-wasm.mjs',
@@ -43,6 +44,7 @@ export const STUDIO_STATIC_FILES = [
   'pure-noble-mvp/pure_unikernel.nssa',
   'pure-noble-mvp/pure-vm.mjs',
   'pure-noble-mvp/receipt.json',
+  'demos/index.html',
   'demos/dashboard/index.html',
   'demos/dashboard/dashboard.mjs',
   'demos/dashboard/receipt.json',
@@ -277,7 +279,9 @@ export function buildSite({ root = ROOT, outDir, revision = 'main' } = {}) {
     'sitemap.txt',
     [
       `${ORIGIN}/`,
+      `${ORIGIN}/studio.html`,
       `${ORIGIN}/pure-noble-mvp/index.html`,
+      `${ORIGIN}/demos/index.html`,
       `${ORIGIN}/demos/dashboard/index.html`,
       `${ORIGIN}/demos/rwkv/index.html`,
       `${ORIGIN}/demos/game/index.html`,

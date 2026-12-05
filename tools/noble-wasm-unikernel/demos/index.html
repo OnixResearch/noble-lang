@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NOBLE Demos</title>
+  <style>
+    :root {
+      --bg: #fafaf8;
+      --surface: #ffffff;
+      --ink: #111214;
+      --muted: #4a4e57;
+      --cobalt: #0047ab;
+      --cobalt-dark: #003580;
+      --rule: #e2e5ec;
+      --sans: 'Helvetica Neue', Helvetica, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+      --text-h1: clamp(2.25rem, 4.5vw, 3.25rem);
+      --text-body: 1.0625rem;
+      --text-sm: 0.875rem;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 16px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: inherit;
+    }
+
+    /* ================= UNIFIED TOP BAR ================= */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .topbar-inner {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 0 24px;
+      height: 60px;
+      display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+      gap: 24px;
+    }
+
+    .brand-wordmark {
+      display: inline-flex;
+      align-items: center;
+      font-size: 1.0625rem;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+      text-decoration: none;
+      white-space: nowrap;
+      transition: color 0.14s ease-out;
+    }
+
+    .brand-wordmark:hover {
+      color: var(--cobalt);
+    }
+
+    .site-nav {
+      display: flex;
+      align-items: stretch;
+      gap: 28px;
+    }
+
+    .nav-link {
+      display: inline-flex;
+      align-items: center;
+      font-size: var(--text-sm);
+      font-weight: 500;
+      color: var(--muted);
+      text-decoration: none;
+      border-bottom: 2px solid transparent;
+      white-space: nowrap;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out;
+    }
+
+    .nav-link:hover {
+      color: var(--ink);
+    }
+
+    .nav-link.active {
+      color: var(--ink);
+      font-weight: 700;
+      border-bottom-color: var(--cobalt);
+    }
+
+    /* ================= PAGE CONTENT ================= */
+    .page {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 56px 24px 88px;
+    }
+
+    .page-head {
+      max-width: 720px;
+      margin-bottom: 48px;
+    }
+
+    .page-head h1 {
+      font-size: var(--text-h1);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.06;
+      color: var(--ink);
+      margin-bottom: 16px;
+    }
+
+    .page-head p {
+      font-size: var(--text-body);
+      color: var(--muted);
+      line-height: 1.6;
+    }
+
+    .demo-list {
+      border-top: 1px solid var(--ink);
+    }
+
+    .demo-row {
+      display: grid;
+      grid-template-columns: minmax(220px, 0.36fr) minmax(0, 1fr) auto;
+      align-items: baseline;
+      gap: 24px;
+      padding: 28px 8px;
+      border-bottom: 1px solid var(--rule);
+      text-decoration: none;
+      transition: background-color 0.14s ease-out;
+    }
+
+    .demo-row:hover {
+      background: var(--surface);
+    }
+
+    .demo-title {
+      font-size: var(--text-body);
+      font-weight: 700;
+      color: var(--ink);
+      transition: color 0.14s ease-out;
+    }
+
+    .demo-row:hover .demo-title {
+      color: var(--cobalt);
+    }
+
+    .demo-desc {
+      font-size: var(--text-body);
+      color: var(--muted);
+      line-height: 1.55;
+    }
+
+    .demo-action {
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--cobalt);
+      white-space: nowrap;
+    }
+
+    .archive-block {
+      margin-top: 56px;
+      padding-top: 24px;
+      border-top: 1px solid var(--rule);
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .archive-link {
+      font-weight: 600;
+      color: var(--cobalt);
+      text-decoration: none;
+      transition: color 0.14s ease-out;
+    }
+
+    .archive-link:hover {
+      color: var(--cobalt-dark);
+      text-decoration: underline;
+    }
+
+    @media (max-width: 820px) {
+      .demo-row {
+        grid-template-columns: 1fr;
+        gap: 8px;
+        padding: 24px 4px;
+      }
+    }
+
+    @media (max-width: 520px) {
+      .topbar-inner {
+        padding: 0 16px;
+        gap: 12px;
+      }
+
+      .site-nav {
+        gap: 16px;
+      }
+
+      .page {
+        padding: 36px 16px 64px;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand-wordmark" href="../index.html">NOBLE</a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a class="nav-link" href="../index.html">Overview</a>
+        <a class="nav-link" href="../studio.html">Studio</a>
+        <a class="nav-link" href="../pure-noble-mvp/index.html">Pure OS</a>
+        <a class="nav-link active" aria-current="page" href="./index.html">Demos</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <section class="page-head">
+      <h1>Demos and proofs</h1>
+      <p>
+        Every program below compiles from pure .nssa directly to WebAssembly inside your browser, alongside formal Lean 4 and nanoda verification receipts.
+      </p>
+    </section>
+
+    <section class="demo-list" aria-label="Interactive Noble demos">
+      <a class="demo-row" href="./rwkv/index.html">
+        <span class="demo-title">RWKV language model</span>
+        <span class="demo-desc">A compact recurrent language model written in pure .nssa, compiled to WebAssembly, and generating text token by token in your browser.</span>
+        <span class="demo-action">Launch RWKV</span>
+      </a>
+
+      <a class="demo-row" href="./game/index.html">
+        <span class="demo-title">Verified Snake</span>
+        <span class="demo-desc">A deterministic arcade game compiled directly from pure .nssa to WebAssembly with a 64x64 RGBA framebuffer and live keyboard controls.</span>
+        <span class="demo-action">Play Snake</span>
+      </a>
+
+      <a class="demo-row" href="./dashboard/index.html">
+        <span class="demo-title">Verification proofs and benchmarks</span>
+        <span class="demo-desc">Live WebAssembly benchmarks paired with committed Lean 4.35, nanoda, and AMD Zen 5 hardware verification receipts.</span>
+        <span class="demo-action">Open Proofs</span>
+      </a>
+    </section>
+
+    <aside class="archive-block" aria-label="Archived comparison">
+      <span>Archived comparison pairing a C network shell with verified Noble kernels:</span>
+      <a class="archive-link" href="../unikernel.html">Legacy Hybrid C comparison</a>
+    </aside>
+  </main>
+</body>
+</html>

@@ -1,0 +1,2346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NOBLE Studio</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f7f7f8;
+      --surface-alt: #f0f0f2;
+      --ink: #0b0b0c;
+      --ink-2: #3a3a40;
+      --muted: #64646c;
+      --rule: #d8d8de;
+      --rule-light: #e9e9ee;
+      --rule-strong: #0b0b0c;
+      --cobalt: #0047ab;
+      --cobalt-dark: #003580;
+      --cobalt-tint: #eef3fb;
+      --cobalt-rule: #9eb8e4;
+      --err: #b91c1c;
+      --err-tint: #fef2f2;
+      --err-rule: #e6a6a6;
+      --sans: 'Helvetica Neue', Helvetica, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+      --mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
+      --text-body: 13px;
+      --text-sm: 12px;
+      --text-code: 12.5px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: var(--text-body);
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: auto auto auto 1fr;
+      height: 100vh;
+      overflow: hidden;
+      background: var(--bg);
+    }
+
+    /* ================= TOP BAR ================= */
+    .topbar {
+      display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+      gap: 24px;
+      padding: 0 24px;
+      min-height: 60px;
+      background: #fafaf8;
+      border-bottom: 1px solid #e2e5ec;
+      flex-wrap: wrap;
+    }
+
+    .brand-wordmark {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--sans);
+      font-weight: 800;
+      font-size: 17px;
+      letter-spacing: -0.025em;
+      color: #111214;
+      text-decoration: none;
+      padding: 10px 0;
+      white-space: nowrap;
+      transition: color 0.14s ease-out;
+    }
+
+    .brand-wordmark:hover {
+      color: var(--cobalt);
+    }
+
+    .site-nav {
+      display: flex;
+      align-items: stretch;
+      gap: 28px;
+      flex-wrap: wrap;
+    }
+
+    .nav-link {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--sans);
+      font-size: 14px;
+      font-weight: 500;
+      color: #4a4e57;
+      text-decoration: none;
+      border-bottom: 2px solid transparent;
+      padding: 10px 0 8px;
+      white-space: nowrap;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out;
+    }
+
+    .nav-link:hover {
+      color: #111214;
+    }
+
+    .nav-link.active {
+      color: #111214;
+      font-weight: 700;
+      border-bottom-color: var(--cobalt);
+    }
+
+    .intro-bar {
+      padding: 8px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      font-size: var(--text-body);
+      color: var(--ink-2);
+    }
+
+    .program-bar {
+      display: flex;
+      align-items: stretch;
+      gap: 12px;
+      padding: 0 18px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
+      flex-wrap: wrap;
+    }
+
+    .program-bar-label {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+      white-space: nowrap;
+      padding: 6px 0;
+    }
+
+    .program-pills {
+      display: flex;
+      align-items: stretch;
+      gap: 0;
+      flex-wrap: wrap;
+    }
+
+    .prog-pill {
+      appearance: none;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: var(--text-body);
+      font-weight: 500;
+      padding: 0 12px;
+      min-height: 36px;
+      cursor: pointer;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out, background-color 0.14s ease-out;
+      white-space: nowrap;
+    }
+
+    .prog-pill:hover {
+      color: var(--ink);
+      background: var(--surface);
+    }
+
+    .prog-pill.active {
+      color: var(--cobalt);
+      font-weight: 700;
+      border-bottom-color: var(--cobalt);
+      background: transparent;
+    }
+
+    /* ================= 3-COLUMN SWISS GRID ================= */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(320px, 1.05fr) minmax(340px, 1.12fr) minmax(340px, 1.12fr);
+      gap: 1px;
+      background: var(--rule);
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .col {
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .col-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      flex-shrink: 0;
+      min-height: 44px;
+    }
+
+    .col-title {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .col-title h2 {
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .col-meta {
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .col-meta.err {
+      color: var(--err);
+      font-weight: 600;
+    }
+
+    .col-meta.ok {
+      color: var(--cobalt);
+      font-weight: 600;
+    }
+
+    /* ================= CONTROLS ================= */
+    .btn {
+      appearance: none;
+      border: 1px solid var(--rule);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: var(--text-sm);
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 0;
+      cursor: pointer;
+      transition: background-color 0.14s ease-out, border-color 0.14s ease-out, color 0.14s ease-out;
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) {
+      border-color: var(--ink);
+      background: var(--surface);
+    }
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .btn-primary {
+      border-color: var(--cobalt);
+      background: var(--cobalt);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      border-color: var(--cobalt-dark);
+      background: var(--cobalt-dark);
+      color: #ffffff;
+    }
+
+    .btn-cobalt-outline {
+      border-color: var(--cobalt);
+      background: var(--bg);
+      color: var(--cobalt);
+    }
+
+    .btn-cobalt-outline:hover:not(:disabled) {
+      background: var(--cobalt-tint);
+      border-color: var(--cobalt-dark);
+      color: var(--cobalt-dark);
+    }
+
+    .action-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      border: 1px solid var(--rule);
+      background: var(--bg);
+    }
+
+    .seg-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--sans);
+      font-size: var(--text-sm);
+      font-weight: 600;
+      padding: 4px 10px;
+      cursor: pointer;
+      transition: background-color 0.14s ease-out, color 0.14s ease-out;
+      white-space: nowrap;
+    }
+
+    .seg-btn + .seg-btn {
+      border-left: 1px solid var(--rule);
+    }
+
+    .seg-btn:hover {
+      color: var(--ink);
+      background: var(--surface);
+    }
+
+    .seg-btn.active {
+      background: var(--ink);
+      color: #ffffff;
+    }
+
+    /* ================= COLUMN 1: SOURCE & IDENTITY ================= */
+    .prog-desc {
+      padding: 9px 16px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule-light);
+      font-size: var(--text-body);
+      color: var(--ink-2);
+      flex-shrink: 0;
+    }
+
+    .prog-desc strong {
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    .editor-shell {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 40px 1fr;
+      min-height: 0;
+      background: var(--bg);
+      overflow: hidden;
+    }
+
+    .line-gutter {
+      background: var(--surface);
+      border-right: 1px solid var(--rule-light);
+      padding: 12px 8px 12px 0;
+      text-align: right;
+      font-family: var(--mono);
+      font-size: var(--text-code);
+      line-height: 1.55;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: pre;
+      user-select: none;
+      overflow: hidden;
+    }
+
+    .code-editor {
+      width: 100%;
+      height: 100%;
+      resize: none;
+      border: 0;
+      outline: none;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: var(--text-code);
+      line-height: 1.55;
+      padding: 12px 14px;
+      tab-size: 2;
+      white-space: pre;
+      overflow: auto;
+    }
+
+    .editor-shell:focus-within .line-gutter {
+      border-right-color: var(--cobalt);
+      color: var(--cobalt);
+    }
+
+    .compile-error-box {
+      display: none;
+      padding: 10px 16px;
+      background: var(--err-tint);
+      border-top: 2px solid var(--err);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      flex-shrink: 0;
+    }
+
+    .compile-error-box.visible {
+      display: block;
+    }
+
+    .compile-error-box strong {
+      color: var(--err);
+    }
+
+    .identity-section {
+      padding: 12px 16px;
+      background: var(--surface);
+      border-top: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      flex-shrink: 0;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .section-label {
+      font-family: var(--sans);
+      font-size: var(--text-body);
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .hash-table {
+      display: flex;
+      flex-direction: column;
+      border-top: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
+      background: var(--bg);
+    }
+
+    .hash-row {
+      display: grid;
+      grid-template-columns: 120px 1fr;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 10px;
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+    }
+
+    .hash-row + .hash-row {
+      border-top: 1px solid var(--rule-light);
+    }
+
+    .hash-row.canonical {
+      border-left: 3px solid var(--cobalt);
+      padding-left: 8px;
+    }
+
+    .hash-row.flash {
+      animation: hashPulse 0.7s ease-out;
+    }
+
+    @keyframes hashPulse {
+      0% { background-color: var(--cobalt-tint); }
+      100% { background-color: var(--bg); }
+    }
+
+    .hash-label {
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .hash-row.canonical .hash-label {
+      color: var(--ink);
+    }
+
+    .hash-val {
+      color: var(--cobalt);
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+
+    .hash-val.muted {
+      color: var(--muted);
+      font-weight: 400;
+    }
+
+    .rename-banner {
+      display: none;
+      padding: 7px 10px;
+      background: var(--cobalt-tint);
+      border-left: 3px solid var(--cobalt);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--ink);
+    }
+
+    .rename-banner.visible {
+      display: block;
+    }
+
+    .rename-banner b {
+      color: var(--cobalt);
+    }
+
+    details.alpha-details {
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    details.alpha-details summary {
+      cursor: pointer;
+      user-select: none;
+      color: var(--ink-2);
+    }
+
+    details.alpha-details summary:hover {
+      color: var(--cobalt);
+    }
+
+    .alpha-ir-pre {
+      margin-top: 6px;
+      padding: 8px 10px;
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      max-height: 120px;
+      overflow: auto;
+      color: var(--ink);
+      font-size: var(--text-sm);
+      line-height: 1.45;
+    }
+
+    /* ================= COLUMN 2: COMPILED OUTPUT ================= */
+    .tabs {
+      display: flex;
+      gap: 0;
+      padding: 0 16px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
+      flex-shrink: 0;
+    }
+
+    .tab-btn {
+      appearance: none;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--sans);
+      font-size: var(--text-body);
+      font-weight: 600;
+      padding: 9px 12px;
+      cursor: pointer;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out;
+      white-space: nowrap;
+    }
+
+    .tab-btn:hover {
+      color: var(--ink);
+    }
+
+    .tab-btn.active {
+      color: var(--cobalt);
+      border-bottom-color: var(--cobalt);
+    }
+
+    .tab-pane {
+      display: none;
+      flex: 1;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .tab-pane.active {
+      display: flex;
+    }
+
+    .code-view {
+      flex: 1;
+      overflow: auto;
+      padding: 14px 16px;
+      background: var(--bg);
+      font-family: var(--mono);
+      font-size: var(--text-code);
+      line-height: 1.55;
+      white-space: pre;
+      color: var(--ink);
+    }
+
+    /* Swiss monochrome + cobalt syntax emphasis */
+    .wat-kw  { color: var(--cobalt); font-weight: 700; }
+    .wat-op  { color: var(--ink); }
+    .wat-mem { color: var(--ink); font-weight: 700; text-decoration: underline; text-decoration-color: var(--cobalt-rule); text-underline-offset: 2px; }
+    .wat-var { color: var(--ink-2); }
+    .wat-num { color: var(--cobalt-dark); }
+    .wat-str { color: var(--muted); }
+    .wat-ty  { color: var(--muted); }
+
+    /* Raw WASM bytes */
+    .sec-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding: 9px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .sec-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sec-item b {
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    .sec-item.sec-code-item {
+      color: var(--cobalt);
+    }
+
+    .sec-item.sec-code-item b {
+      color: var(--cobalt);
+    }
+
+    .hex-dump-wrap {
+      flex: 1;
+      overflow: auto;
+      padding: 12px 16px;
+      background: var(--bg);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      line-height: 1.75;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .hex-line {
+      display: grid;
+      grid-template-columns: 44px 1fr 112px;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 2px;
+    }
+
+    .hex-off {
+      color: var(--muted);
+    }
+
+    .hex-bytes {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 3px;
+    }
+
+    .hb {
+      padding: 0 3px;
+      color: var(--ink-2);
+    }
+
+    .hb.sec-header {
+      color: var(--ink);
+      font-weight: 700;
+      background: var(--surface-alt);
+    }
+
+    .hb.sec-code {
+      color: var(--cobalt);
+      background: var(--cobalt-tint);
+      font-weight: 600;
+    }
+
+    .hex-ascii {
+      color: var(--muted);
+      letter-spacing: 0.04em;
+      white-space: pre;
+    }
+
+    .wasm-footer {
+      padding: 8px 16px;
+      background: var(--surface);
+      border-top: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .wasm-footer b {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .wasm-footer span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Proved x86_64 counterpart */
+    .x86-wrap {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+      background: var(--bg);
+    }
+
+    .x86-status-strip {
+      padding: 9px 16px;
+      border-bottom: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+
+    .x86-status-strip.matched {
+      background: var(--cobalt-tint);
+      color: var(--ink);
+      border-left: 3px solid var(--cobalt);
+    }
+
+    .x86-status-strip.matched b {
+      color: var(--cobalt);
+    }
+
+    .x86-status-strip.edited {
+      background: var(--surface);
+      color: var(--ink-2);
+      border-left: 3px solid var(--ink);
+    }
+
+    .x86-metrics {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--rule);
+      border-bottom: 1px solid var(--rule);
+      flex-shrink: 0;
+    }
+
+    .x86-stat {
+      padding: 10px 16px;
+      background: var(--bg);
+    }
+
+    .x86-stat-label {
+      font-family: var(--sans);
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .x86-stat-val {
+      font-family: var(--mono);
+      font-size: var(--text-body);
+      font-weight: 700;
+      color: var(--ink);
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .x86-stat-sub {
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+      margin-top: 2px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .x86-subbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .x86-subbar b {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .x86-code {
+      flex: 1;
+      overflow: auto;
+      padding: 12px 16px;
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      line-height: 1.55;
+      color: var(--ink);
+      white-space: pre;
+    }
+
+    .asm-addr { color: var(--muted); }
+    .asm-bytes { color: var(--muted); }
+    .asm-mnem { color: var(--cobalt); font-weight: 700; }
+    .asm-simd { color: var(--ink); font-weight: 700; background: var(--cobalt-tint); padding: 0 2px; }
+
+    /* ================= COLUMN 3: EXECUTION & MEMORY ================= */
+    .exec-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow-y: auto;
+      background: var(--bg);
+    }
+
+    .exec-section {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .exec-section:last-child {
+      border-bottom: 0;
+    }
+
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .preset-link {
+      appearance: none;
+      border: 0;
+      border-bottom: 1px solid var(--rule);
+      background: transparent;
+      color: var(--ink-2);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      padding: 1px 0;
+      cursor: pointer;
+      transition: color 0.14s ease-out, border-color 0.14s ease-out;
+    }
+
+    .preset-link:hover {
+      color: var(--cobalt);
+      border-bottom-color: var(--cobalt);
+    }
+
+    .input-group {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .input-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .field-label {
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .text-input, .num-input {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      border-radius: 0;
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: var(--text-body);
+      padding: 7px 10px;
+      outline: none;
+      transition: border-color 0.14s ease-out;
+    }
+
+    .text-input:focus, .num-input:focus {
+      border-color: var(--cobalt);
+    }
+
+    .num-input {
+      width: 96px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Result block */
+    .result-block {
+      padding: 14px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      border-left: 3px solid var(--cobalt);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .result-block.warn {
+      border-left-color: var(--ink);
+    }
+
+    .result-block.err {
+      background: var(--err-tint);
+      border-left-color: var(--err);
+    }
+
+    .result-primary {
+      font-family: var(--mono);
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      word-break: break-all;
+    }
+
+    .result-block.err .result-primary {
+      color: var(--err);
+      font-size: 14px;
+    }
+
+    .result-secondary {
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--ink-2);
+    }
+
+    .perf-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--rule);
+    }
+
+    .perf-box {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .perf-k {
+      font-family: var(--sans);
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .perf-v {
+      font-family: var(--mono);
+      font-size: var(--text-body);
+      font-weight: 700;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Live WASM Linear Memory Visualizer */
+    .mem-section-title {
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--ink-2);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .mem-legend {
+      color: var(--muted);
+    }
+
+    .mem-legend-accent {
+      color: var(--cobalt);
+      font-weight: 600;
+    }
+
+    .mem-legend-err {
+      color: var(--err);
+      font-weight: 600;
+    }
+
+    .byte-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 3px;
+    }
+
+    .byte-cell {
+      width: 44px;
+      padding: 4px 3px;
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      position: relative;
+    }
+
+    .byte-cell .b-idx {
+      align-self: flex-start;
+      padding-left: 1px;
+      font-size: 9px;
+      color: var(--muted);
+      line-height: 1;
+    }
+
+    .byte-cell .b-ch {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink);
+      margin: 2px 0 1px;
+      line-height: 1.1;
+    }
+
+    .byte-cell .b-hex {
+      font-size: 9.5px;
+      color: var(--muted);
+      line-height: 1;
+    }
+
+    .byte-cell.hit {
+      border-color: var(--cobalt);
+      background: var(--cobalt-tint);
+    }
+
+    .byte-cell.hit .b-ch,
+    .byte-cell.hit .b-idx,
+    .byte-cell.hit .b-hex {
+      color: var(--cobalt);
+    }
+
+    .byte-cell.capped {
+      border-color: var(--ink);
+      background: var(--surface-alt);
+    }
+
+    .byte-cell.cr {
+      border-color: var(--cobalt-rule);
+      background: var(--surface);
+    }
+
+    .byte-cell.diff {
+      border-color: var(--err);
+      background: var(--err-tint);
+    }
+
+    .byte-cell.diff .b-ch {
+      color: var(--err);
+    }
+
+    .byte-cell.match {
+      border-color: var(--rule);
+      background: var(--surface);
+    }
+
+    .slot-tag {
+      position: absolute;
+      top: -1px;
+      right: -1px;
+      background: var(--cobalt);
+      color: #ffffff;
+      font-size: 8.5px;
+      font-weight: 700;
+      padding: 0 3px;
+      line-height: 1.3;
+    }
+
+    .offset-table {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .offset-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .offset-cell .op-slot {
+      color: var(--cobalt);
+      font-weight: 700;
+    }
+
+    /* Bytes Eq dual strip */
+    .eq-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .eq-col {
+      width: 44px;
+      padding: 4px 3px;
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .eq-col.diff {
+      border-color: var(--err);
+      background: var(--err-tint);
+    }
+
+    .eq-idx { font-size: 9px; color: var(--muted); }
+    .eq-a { font-size: 11px; font-weight: 700; color: var(--ink); }
+    .eq-b { font-size: 11px; font-weight: 700; color: var(--cobalt); }
+    .eq-col.diff .eq-b { color: var(--err); }
+
+    .eq-xor {
+      font-size: 9px;
+      padding: 0 3px;
+      color: var(--muted);
+    }
+
+    .eq-col.diff .eq-xor {
+      color: #ffffff;
+      background: var(--err);
+      font-weight: 700;
+    }
+
+    /* RFC 1071 word pairs & carry fold */
+    .word-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .word-card {
+      padding: 5px 8px;
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 82px;
+    }
+
+    .word-card.odd {
+      border-color: var(--cobalt);
+      background: var(--cobalt-tint);
+    }
+
+    .wc-idx { font-size: 9.5px; color: var(--muted); }
+    .wc-val { font-size: 12px; font-weight: 700; color: var(--ink); }
+    .wc-bytes { font-size: 10px; color: var(--muted); }
+
+    .fold-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 10px;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .fold-step {
+      padding: 2px 6px;
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      color: var(--ink-2);
+    }
+
+    .fold-step.final {
+      border-color: var(--cobalt);
+      background: var(--cobalt);
+      color: #ffffff;
+      font-weight: 700;
+    }
+
+    .fold-arrow { color: var(--muted); }
+
+    /* FNV-1a trace table */
+    .trace-table-wrap {
+      max-height: 220px;
+      overflow-y: auto;
+      border: 1px solid var(--rule);
+      background: var(--bg);
+    }
+
+    table.trace-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      font-variant-numeric: tabular-nums;
+    }
+
+    table.trace-table th {
+      position: sticky;
+      top: 0;
+      background: var(--surface);
+      color: var(--ink);
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--rule);
+      font-weight: 700;
+    }
+
+    table.trace-table td {
+      padding: 4px 8px;
+      border-bottom: 1px solid var(--rule-light);
+      color: var(--ink-2);
+    }
+
+    table.trace-table td.acc-col {
+      color: var(--cobalt);
+      font-weight: 600;
+    }
+
+    @media (max-width: 1120px) {
+      .app { height: auto; overflow: auto; }
+      .topbar { gap: 4px 14px; padding: 0 14px; }
+      .site-nav { gap: 12px; }
+      .intro-bar { padding: 8px 14px; }
+      .program-bar { padding: 0 14px; gap: 8px; }
+      .workspace {
+        grid-template-columns: 1fr;
+        overflow: visible;
+      }
+      .col { min-height: 440px; }
+      .editor-shell { min-height: 260px; }
+      .prog-pill { min-height: 32px; padding: 4px 9px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <a class="brand-wordmark" href="./index.html">NOBLE</a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a class="nav-link" href="./index.html">Overview</a>
+        <a class="nav-link active" aria-current="page" href="./studio.html">Studio</a>
+        <a class="nav-link" href="./pure-noble-mvp/index.html">Pure OS</a>
+        <a class="nav-link" href="./demos/index.html">Demos</a>
+      </nav>
+    </header>
+
+    <div class="intro-bar">
+      Edit pure .nssa source on the left, inspect its canonical BLAKE3 identity and compiled WebAssembly in the center, and run it live on the right.
+    </div>
+
+    <div class="program-bar">
+      <span class="program-bar-label">Programs</span>
+      <nav class="program-pills" id="programPills" aria-label="Noble Programs"></nav>
+    </div>
+
+    <main class="workspace">
+      <!-- COLUMN 1: SOURCE & CONTENT IDENTITY -->
+      <section class="col" aria-label="Noble SSA Source">
+        <div class="col-head">
+          <div class="col-title">
+            <h2>Source</h2>
+            <span class="col-meta" id="fileBadge">kernels/resp_index_lf.nssa</span>
+          </div>
+          <button class="btn" id="btnResetSource" title="Restore original kernel source">Reset</button>
+        </div>
+
+        <div class="prog-desc" id="progDesc">Loading Noble SSA kernel...</div>
+
+        <div class="editor-shell">
+          <div class="line-gutter" id="lineGutter" aria-hidden="true">1</div>
+          <textarea
+            id="codeEditor"
+            class="code-editor"
+            spellcheck="false"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            aria-label="Noble SSA Source Code Editor"
+          ></textarea>
+        </div>
+
+        <div class="compile-error-box" id="compileErrorBox" role="alert"></div>
+
+        <div class="identity-section">
+          <div class="section-head">
+            <span class="section-label">Program hash (content-addressed)</span>
+            <div class="action-bar">
+              <button class="btn" id="btnCopyHashUrl" title="Copy permalink for this content-addressed program hash">Copy permalink</button>
+              <button class="btn btn-cobalt-outline" id="btnRenameDemo">Rename variables</button>
+            </div>
+          </div>
+
+          <div class="hash-table">
+            <div class="hash-row canonical" id="canonHashRow" title="Click to copy program hash (BLAKE3)">
+              <span class="hash-label">Program hash</span>
+              <span class="hash-val" id="canonHashVal">--</span>
+            </div>
+            <div class="hash-row" title="Raw UTF-8 source bytes BLAKE3">
+              <span class="hash-label">Raw text hash</span>
+              <span class="hash-val muted" id="rawHashVal">--</span>
+            </div>
+          </div>
+
+          <div class="rename-banner" id="renameBanner"></div>
+
+          <details class="alpha-details">
+            <summary>Normalized IR (ignores variable names)</summary>
+            <pre class="alpha-ir-pre" id="alphaIrPre"></pre>
+          </details>
+        </div>
+      </section>
+
+      <!-- COLUMN 2: COMPILED TARGETS -->
+      <section class="col" aria-label="Compiled Targets">
+        <div class="col-head">
+          <div class="col-title">
+            <h2>Compiled output</h2>
+            <span class="col-meta ok" id="wasmSizeBadge">-- B .wasm</span>
+          </div>
+          <span class="col-meta" id="compileTimeBadge">-- ms</span>
+        </div>
+
+        <div class="tabs" id="targetTabs" role="tablist">
+          <button class="tab-btn active" data-tab="wat" role="tab" aria-selected="true">WAT</button>
+          <button class="tab-btn" data-tab="bytes" role="tab" aria-selected="false">Raw bytes</button>
+          <button class="tab-btn" data-tab="x86" role="tab" aria-selected="false">Proved x86_64</button>
+        </div>
+
+        <div class="tab-pane active" id="tab-wat">
+          <pre class="code-view" id="watView"></pre>
+          <div class="wasm-footer">
+            <span>Emitter: <b>nssa-to-wasm.mjs</b></span>
+            <span id="watExportSummary">--</span>
+          </div>
+        </div>
+
+        <div class="tab-pane" id="tab-bytes">
+          <div class="sec-legend" id="wasmSecLegend"></div>
+          <div class="hex-dump-wrap" id="wasmHexDump"></div>
+          <div class="wasm-footer">
+            <span>WASM BLAKE3: <b id="wasmBlake3Footer">--</b></span>
+            <span id="wasmBytesTotalFooter">--</span>
+          </div>
+        </div>
+
+        <div class="tab-pane" id="tab-x86">
+          <div class="x86-wrap">
+            <div class="x86-status-strip matched" id="x86StatusStrip"></div>
+            <div class="x86-metrics" id="x86Metrics"></div>
+            <div class="x86-subbar">
+              <span id="x86ProofRef">--</span>
+              <div class="seg-group" role="group" aria-label="x86 view format">
+                <button class="seg-btn active" id="btnX86Asm">Disassembly</button>
+                <button class="seg-btn" id="btnX86Hex">Bytes</button>
+              </div>
+            </div>
+            <pre class="x86-code" id="x86CodeView"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- COLUMN 3: LIVE EXECUTION & MEMORY -->
+      <section class="col" aria-label="Live Execution and Memory Visualizer">
+        <div class="col-head">
+          <div class="col-title">
+            <h2>Execution</h2>
+            <span class="col-meta ok" id="execStateBadge">Ready</span>
+          </div>
+          <div class="action-bar">
+            <button class="btn btn-primary" id="btnRun">Run</button>
+            <button class="btn" id="btnBench">Benchmark 10,000x</button>
+          </div>
+        </div>
+
+        <div class="exec-body">
+          <div class="exec-section">
+            <div class="section-head">
+              <span class="section-label" id="inputCardTitle">Inputs</span>
+              <div class="preset-row" id="presetRow"></div>
+            </div>
+            <div id="inputControls"></div>
+          </div>
+
+          <div class="result-block" id="resultCard">
+            <div class="section-head">
+              <span class="section-label">Return value</span>
+              <span class="col-meta" id="resultExportBadge">--</span>
+            </div>
+            <div class="result-primary" id="resultPrimary">--</div>
+            <div class="result-secondary" id="resultSecondary">--</div>
+            <div class="perf-strip">
+              <div class="perf-box">
+                <span class="perf-k">Single call</span>
+                <span class="perf-v" id="perfSingle">--</span>
+              </div>
+              <div class="perf-box">
+                <span class="perf-k">10,000x avg</span>
+                <span class="perf-v" id="perfBenchAvg">Not run</span>
+              </div>
+              <div class="perf-box">
+                <span class="perf-k">Throughput</span>
+                <span class="perf-v" id="perfBenchTput">--</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="exec-section">
+            <div class="section-head">
+              <span class="section-label">Linear memory</span>
+              <span class="col-meta" id="memAddrBadge">env.memory</span>
+            </div>
+            <div id="memoryVisualizer"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module">
+    import {
+      PROGRAMS,
+      applyRenameInvarianceDemo,
+      benchmarkKernelWasm,
+      compileAndAnalyze,
+      executeKernelWasm,
+      fetchVerifiedStoreEntry,
+      getProgramById,
+    } from './studio.mjs';
+
+    const state = {
+      programId: PROGRAMS[0].id,
+      sources: new Map(),
+      originals: new Map(),
+      baselineCanonHash: new Map(),
+      inputs: new Map(),
+      activeTab: 'wat',
+      x86View: 'asm',
+      lastAnalysis: null,
+      lastExec: null,
+      lastBench: null,
+    };
+
+    for (const p of PROGRAMS) {
+      state.inputs.set(p.id, structuredClone(p.defaultInputs));
+    }
+
+    const $programPills = document.getElementById('programPills');
+    const $fileBadge = document.getElementById('fileBadge');
+    const $progDesc = document.getElementById('progDesc');
+    const $btnResetSource = document.getElementById('btnResetSource');
+    const $lineGutter = document.getElementById('lineGutter');
+    const $codeEditor = document.getElementById('codeEditor');
+    const $compileErrorBox = document.getElementById('compileErrorBox');
+
+    const $btnCopyHashUrl = document.getElementById('btnCopyHashUrl');
+    const $btnRenameDemo = document.getElementById('btnRenameDemo');
+    const $canonHashRow = document.getElementById('canonHashRow');
+    const $canonHashVal = document.getElementById('canonHashVal');
+    const $rawHashVal = document.getElementById('rawHashVal');
+    const $renameBanner = document.getElementById('renameBanner');
+    const $alphaIrPre = document.getElementById('alphaIrPre');
+
+    const $wasmSizeBadge = document.getElementById('wasmSizeBadge');
+    const $compileTimeBadge = document.getElementById('compileTimeBadge');
+    const $targetTabs = document.getElementById('targetTabs');
+    const $watView = document.getElementById('watView');
+    const $watExportSummary = document.getElementById('watExportSummary');
+    const $wasmSecLegend = document.getElementById('wasmSecLegend');
+    const $wasmHexDump = document.getElementById('wasmHexDump');
+    const $wasmBlake3Footer = document.getElementById('wasmBlake3Footer');
+    const $wasmBytesTotalFooter = document.getElementById('wasmBytesTotalFooter');
+
+    const $x86StatusStrip = document.getElementById('x86StatusStrip');
+    const $x86Metrics = document.getElementById('x86Metrics');
+    const $x86ProofRef = document.getElementById('x86ProofRef');
+    const $btnX86Asm = document.getElementById('btnX86Asm');
+    const $btnX86Hex = document.getElementById('btnX86Hex');
+    const $x86CodeView = document.getElementById('x86CodeView');
+
+    const $execStateBadge = document.getElementById('execStateBadge');
+    const $btnRun = document.getElementById('btnRun');
+    const $btnBench = document.getElementById('btnBench');
+    const $inputCardTitle = document.getElementById('inputCardTitle');
+    const $presetRow = document.getElementById('presetRow');
+    const $inputControls = document.getElementById('inputControls');
+
+    const $resultCard = document.getElementById('resultCard');
+    const $resultExportBadge = document.getElementById('resultExportBadge');
+    const $resultPrimary = document.getElementById('resultPrimary');
+    const $resultSecondary = document.getElementById('resultSecondary');
+    const $perfSingle = document.getElementById('perfSingle');
+    const $perfBenchAvg = document.getElementById('perfBenchAvg');
+    const $perfBenchTput = document.getElementById('perfBenchTput');
+
+    const $memAddrBadge = document.getElementById('memAddrBadge');
+    const $memoryVisualizer = document.getElementById('memoryVisualizer');
+
+    function escHtml(s) {
+      return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function updateLineGutter() {
+      const lines = $codeEditor.value.split('\n').length;
+      const nums = [];
+      for (let i = 1; i <= lines; i++) nums.push(String(i));
+      $lineGutter.textContent = nums.join('\n');
+    }
+
+    function highlightWat(wat) {
+      return escHtml(wat)
+        .replace(/(&quot;[^&]*&quot;)/g, '<span class="wat-str">$1</span>')
+        .replace(/\b(module|import|memory|func|export|param|result|local|block|loop|if|else|end|br_if|br)\b/g, '<span class="wat-kw">$1</span>')
+        .replace(/\b(i64\.load8_u|i64\.load|i64\.store8|i64\.store)\b/g, '<span class="wat-mem">$1</span>')
+        .replace(/\b(i32|i64)\b/g, '<span class="wat-ty">$1</span>')
+        .replace(/(\$[A-Za-z0-9_]+)/g, '<span class="wat-var">$1</span>')
+        .replace(/(?<=\s)(-?(?:0x[0-9a-fA-F]+|\d+))\b/g, '<span class="wat-num">$1</span>');
+    }
+
+    function highlightX86Disasm(lines) {
+      return lines
+        .map((line) => {
+          const m = line.match(/^([0-9a-fA-F]+:\s+)((?:[0-9a-fA-F]{2}\s)+)(\s*)([a-z0-9]+)(.*)$/i);
+          if (!m) return escHtml(line);
+          const [, addr, bytes, pad, mnem, rest] = m;
+          const isSimd = /^(v|k|tzcnt|blsr|shrx|popcnt)/i.test(mnem);
+          return (
+            `<span class="asm-addr">${escHtml(addr)}</span>` +
+            `<span class="asm-bytes">${escHtml(bytes)}</span>${escHtml(pad)}` +
+            `<span class="${isSimd ? 'asm-simd' : 'asm-mnem'}">${escHtml(mnem)}</span>` +
+            `${escHtml(rest)}`
+          );
+        })
+        .join('\n');
+    }
+
+    function renderRawWasmBytes(compiled, sections) {
+      $wasmSecLegend.innerHTML = sections.sections
+        .map(
+          (s) =>
+            `<span class="sec-item ${s.key === 'code' ? 'sec-code-item' : ''}" title="Bytes 0x${s.start.toString(16)}..0x${s.end.toString(16)}">` +
+            `${escHtml(s.name)} <b>${s.length} B</b></span>`,
+        )
+        .join('');
+
+      const bytes = compiled.wasmBytes;
+      const rows = [];
+      for (let off = 0; off < bytes.length; off += 16) {
+        const end = Math.min(bytes.length, off + 16);
+        let hexHtml = '';
+        let ascii = '';
+        for (let i = off; i < end; i++) {
+          const b = bytes[i];
+          const secKey = sections.byteKeys[i] || 'custom';
+          hexHtml += `<span class="hb sec-${secKey}">${b.toString(16).padStart(2, '0')}</span>`;
+          ascii += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+        }
+        rows.push(
+          `<div class="hex-line">` +
+            `<span class="hex-off">${off.toString(16).padStart(4, '0')}</span>` +
+            `<span class="hex-bytes">${hexHtml}</span>` +
+            `<span class="hex-ascii">${escHtml(ascii)}</span>` +
+          `</div>`,
+        );
+      }
+      $wasmHexDump.innerHTML = rows.join('');
+      $wasmBlake3Footer.textContent = compiled.blake3.slice(0, 24) + '...';
+      $wasmBytesTotalFooter.textContent = `${bytes.length} B total`;
+    }
+
+    function renderX86Counterpart(prog, currentCanonHash) {
+      const x = prog.x86Counterpart;
+      const baseHash = state.baselineCanonHash.get(prog.id);
+      const matchesBaseline = !baseHash || !currentCanonHash || baseHash === currentCanonHash;
+
+      $x86StatusStrip.className = 'x86-status-strip ' + (matchesBaseline ? 'matched' : 'edited');
+      $x86StatusStrip.innerHTML = matchesBaseline
+        ? `<span><b>Canonical hash matches proved x86_64 artifact</b></span><span>nanoda_bin 8 MB pass</span>`
+        : `<span><b>Source edited</b> (showing baseline for <code>${escHtml(prog.kernelFile)}</code>)</span><span>WASM live</span>`;
+
+      $x86Metrics.innerHTML = `
+        <div class="x86-stat">
+          <div class="x86-stat-label">Proved machine code</div>
+          <div class="x86-stat-val">${x.sizeBytes} B · ${x.instructionCount} insns</div>
+          <div class="x86-stat-sub">${escHtml(x.isa)}</div>
+        </div>
+        <div class="x86-stat">
+          <div class="x86-stat-label">Independent kernel check</div>
+          <div class="x86-stat-val">nanoda_bin ${(x.nanodaMs / 1000).toFixed(2)} s (8 MB)</div>
+          <div class="x86-stat-sub">0 native axioms · 0 sorryAx · ${x.axioms.length} std axioms</div>
+        </div>
+        <div class="x86-stat">
+          <div class="x86-stat-label">AMD Zen 5 silicon fuzz</div>
+          <div class="x86-stat-val">${x.zen5FuzzChecks.toLocaleString()} checks · 0 err</div>
+          <div class="x86-stat-sub">${escHtml(x.zen5ProtNone)}</div>
+        </div>
+        <div class="x86-stat">
+          <div class="x86-stat-label">Bare-metal throughput</div>
+          <div class="x86-stat-val">${escHtml(x.zen5Throughput)}</div>
+          <div class="x86-stat-sub">SHA-256 ${x.sha256.slice(0, 18)}...</div>
+        </div>
+      `;
+
+      $x86ProofRef.innerHTML = `Theorem: <b>${escHtml(x.theorem)}</b>`;
+      $btnX86Asm.classList.toggle('active', state.x86View === 'asm');
+      $btnX86Hex.classList.toggle('active', state.x86View === 'hex');
+
+      if (state.x86View === 'asm') {
+        $x86CodeView.innerHTML = highlightX86Disasm(x.disasm);
+      } else {
+        const pairs = x.hex.match(/../g) || [];
+        const lines = [];
+        for (let off = 0; off < pairs.length; off += 16) {
+          lines.push(
+            `${off.toString(16).padStart(4, '0')}:  ${pairs.slice(off, off + 16).join(' ')}`,
+          );
+        }
+        lines.push('');
+        lines.push(`Proof module: ${x.proofFile}`);
+        lines.push(`SHA-256:      ${x.sha256}`);
+        if (x.textBlake3) lines.push(`Text BLAKE3:  ${x.textBlake3}`);
+        lines.push(`Axioms:       [${x.axioms.join(', ')}]`);
+        $x86CodeView.textContent = lines.join('\n');
+      }
+    }
+
+    function renderInputControls(prog) {
+      const inp = state.inputs.get(prog.id);
+      $inputCardTitle.textContent = `Inputs (${prog.exportName})`;
+
+      $presetRow.innerHTML = prog.presets
+        .map((pr, idx) => `<button class="preset-link" data-preset="${idx}">${escHtml(pr.label)}</button>`)
+        .join('');
+      for (const btn of $presetRow.querySelectorAll('.preset-link')) {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.dataset.preset);
+          state.inputs.set(prog.id, structuredClone(prog.presets[idx].inputs));
+          state.lastBench = null;
+          renderInputControls(prog);
+          runCurrentWasm();
+        });
+      }
+
+      if (prog.id === 'resp_index_lf') {
+        $inputControls.innerHTML = `
+          <div class="input-group">
+            <label class="field-label" for="inpWire">RESP2 wire input (supports \\r \\n escapes)</label>
+            <input id="inpWire" class="text-input" type="text" value="${escHtml(inp.text)}" />
+          </div>
+          <div class="input-row" style="margin-top:8px">
+            <label class="field-label" for="inpMaxOff">%max_offsets capacity</label>
+            <input id="inpMaxOff" class="num-input" type="number" min="0" max="256" value="${escHtml(inp.maxOffsets)}" />
+          </div>
+        `;
+        document.getElementById('inpWire').addEventListener('input', (e) => {
+          inp.text = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+        document.getElementById('inpMaxOff').addEventListener('input', (e) => {
+          inp.maxOffsets = Number.parseInt(e.target.value, 10) || 0;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+      } else if (prog.id === 'bytes_eq') {
+        $inputControls.innerHTML = `
+          <div class="input-group">
+            <label class="field-label" for="inpA">Buffer A @ 0x1000</label>
+            <input id="inpA" class="text-input" type="text" value="${escHtml(inp.a)}" />
+          </div>
+          <div class="input-group" style="margin-top:8px">
+            <label class="field-label" for="inpB">Buffer B @ 0x2000</label>
+            <input id="inpB" class="text-input" type="text" value="${escHtml(inp.b)}" />
+          </div>
+          <div class="action-bar" style="margin-top:8px">
+            <button class="btn btn-cobalt-outline" id="btnFlipBit">Flip 1 bit in B</button>
+            <button class="btn" id="btnMakeEqual">Make equal</button>
+          </div>
+        `;
+        const $a = document.getElementById('inpA');
+        const $b = document.getElementById('inpB');
+        $a.addEventListener('input', (e) => {
+          inp.a = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+        $b.addEventListener('input', (e) => {
+          inp.b = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+        document.getElementById('btnFlipBit').addEventListener('click', () => {
+          const base = inp.b.length > 0 ? inp.b : inp.a || 'noble';
+          const chars = Array.from(base);
+          const idx = Math.floor(chars.length / 2);
+          chars[idx] = String.fromCharCode(chars[idx].charCodeAt(0) ^ 1);
+          inp.b = chars.join('');
+          $b.value = inp.b;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+        document.getElementById('btnMakeEqual').addEventListener('click', () => {
+          inp.b = inp.a;
+          $b.value = inp.b;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+      } else if (prog.id === 'rfc1071_cksum_u8') {
+        const isHex = inp.mode !== 'text';
+        $inputControls.innerHTML = `
+          <div class="input-row" style="margin-bottom:8px">
+            <div class="seg-group" role="group" aria-label="Input encoding">
+              <button class="seg-btn ${isHex ? 'active' : ''}" id="btnModeHex">Hex bytes</button>
+              <button class="seg-btn ${!isHex ? 'active' : ''}" id="btnModeText">UTF-8 text</button>
+            </div>
+            <label class="field-label" for="inpInitSum" style="margin-left:auto">%init_sum</label>
+            <input id="inpInitSum" class="num-input" type="number" min="0" value="${escHtml(inp.initSum)}" />
+          </div>
+          <div class="input-group">
+            <label class="field-label" for="inpCksumData">${isHex ? 'Header / packet bytes (hex)' : 'Payload text (UTF-8)'}</label>
+            <input id="inpCksumData" class="text-input" type="text" value="${escHtml(isHex ? inp.hex : inp.text)}" />
+          </div>
+        `;
+        document.getElementById('btnModeHex').addEventListener('click', () => {
+          inp.mode = 'hex';
+          renderInputControls(prog);
+          runCurrentWasm();
+        });
+        document.getElementById('btnModeText').addEventListener('click', () => {
+          inp.mode = 'text';
+          renderInputControls(prog);
+          runCurrentWasm();
+        });
+        document.getElementById('inpCksumData').addEventListener('input', (e) => {
+          if (inp.mode === 'text') inp.text = e.target.value;
+          else inp.hex = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+        document.getElementById('inpInitSum').addEventListener('input', (e) => {
+          inp.initSum = Number.parseInt(e.target.value, 10) || 0;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+      } else if (prog.id === 'fnv1a_hash_u8') {
+        $inputControls.innerHTML = `
+          <div class="input-group">
+            <label class="field-label" for="inpKey">Key bytes @ 0x1000 (UTF-8)</label>
+            <input id="inpKey" class="text-input" type="text" value="${escHtml(inp.text)}" />
+          </div>
+        `;
+        document.getElementById('inpKey').addEventListener('input', (e) => {
+          inp.text = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+      } else if (prog.id === 'k1_resp_ctrl_scan') {
+        $inputControls.innerHTML = `
+          <div class="input-group">
+            <label class="field-label" for="inpK1">RESP2 wire input @ 0x1000 (supports \\r \\n escapes)</label>
+            <input id="inpK1" class="text-input" type="text" value="${escHtml(inp.text)}" />
+          </div>
+        `;
+        document.getElementById('inpK1').addEventListener('input', (e) => {
+          inp.text = e.target.value;
+          state.lastBench = null;
+          runCurrentWasm();
+        });
+      }
+    }
+
+    function renderMemoryVisualizer(execRes) {
+      const mv = execRes.memoryView;
+
+      if (mv.kind === 'resp_index_lf') {
+        $memAddrBadge.textContent = `in: 0x${mv.inputAddr.toString(16)} · out: 0x${mv.outputAddr.toString(16)}`;
+        const gridHtml = mv.cells.length
+          ? mv.cells
+              .map(
+                (c) =>
+                  `<div class="byte-cell ${c.role}" title="input[${c.idx}] = 0x${c.hex} (${c.byte})">` +
+                  (c.outSlot !== null ? `<span class="slot-tag">#${c.outSlot}</span>` : '') +
+                  `<span class="b-idx">${c.idx}</span>` +
+                  `<span class="b-ch">${escHtml(c.label)}</span>` +
+                  `<span class="b-hex">${c.hex}</span>` +
+                  `</div>`,
+              )
+              .join('')
+          : `<span class="mem-legend">(empty buffer)</span>`;
+
+        const outHtml = mv.offsets.length
+          ? mv.offsets
+              .map((off, j) => `<span class="offset-cell"><span class="op-slot">out[${j}]</span> = ${off}</span>`)
+              .join('')
+          : `<span class="mem-legend">(0 offsets written)</span>`;
+
+        $memoryVisualizer.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="mem-section-title">
+              <span>buf.u8 %input @ 0x${mv.inputAddr.toString(16)} (${mv.cells.length} B)</span>
+              <span class="mem-legend-accent">Cobalt = '\\n' (0x0a)${mv.truncated ? ' · black border = capped' : ''}</span>
+            </div>
+            <div class="byte-grid">${gridHtml}</div>
+            <div class="mem-section-title" style="margin-top:4px">
+              <span>buf %out_offsets @ 0x${mv.outputAddr.toString(16)}</span>
+              <span class="mem-legend">${mv.offsets.length} / ${mv.maxOffsets} slots</span>
+            </div>
+            <div class="offset-table">${outHtml}</div>
+          </div>
+        `;
+        return;
+      }
+
+      if (mv.kind === 'k1_resp_ctrl_scan') {
+        $memAddrBadge.textContent = `in: 0x${mv.inputAddr.toString(16)} · out_stats: 0x${mv.outputAddr.toString(16)}`;
+        const breakdownHtml = Object.entries(mv.breakdown).length
+          ? Object.entries(mv.breakdown)
+              .map(([sym, cnt]) => `<span class="offset-cell"><span class="op-slot">${escHtml(sym)}</span> x ${cnt}</span>`)
+              .join('')
+          : `<span class="mem-legend">(no control bytes matched)</span>`;
+
+        const gridHtml = mv.cells
+          .map(
+            (c) =>
+              `<div class="byte-cell ${c.role}" title="input[${c.idx}] = 0x${c.hex}${c.ctrlLabel ? ' · ' + c.ctrlLabel : ''}">` +
+              `<span class="b-idx">${c.idx}</span>` +
+              `<span class="b-ch">${escHtml(c.label)}</span>` +
+              `<span class="b-hex">${c.hex}</span>` +
+              `</div>`,
+          )
+          .join('');
+
+        $memoryVisualizer.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="mem-section-title">
+              <span>buf.u8 %input @ 0x${mv.inputAddr.toString(16)} (${mv.cells.length} B)</span>
+              <span class="mem-legend-accent">Cobalt = {'$', '+', ':', '-', '*', '\\r', '\\n'}</span>
+            </div>
+            <div class="byte-grid">${gridHtml}</div>
+            <div class="mem-section-title" style="margin-top:4px">
+              <span>buf %out_stats[0] @ 0x${mv.outputAddr.toString(16)} = ${mv.storedStat}</span>
+              <span class="mem-legend">Matched counts</span>
+            </div>
+            <div class="offset-table">${breakdownHtml}</div>
+          </div>
+        `;
+        return;
+      }
+
+      if (mv.kind === 'bytes_eq') {
+        $memAddrBadge.textContent = `A: 0x${mv.addrA.toString(16)} vs B: 0x${mv.addrB.toString(16)}`;
+        const colsHtml = mv.rows.length
+          ? mv.rows
+              .map(
+                (r) =>
+                  `<div class="eq-col ${r.diff ? 'diff' : ''}" title="i=${r.idx}: A=0x${r.aHex} B=0x${r.bHex} XOR=0x${r.xorHex}">` +
+                  `<span class="eq-idx">${r.idx}</span>` +
+                  `<span class="eq-a">${escHtml(r.aLabel)}</span>` +
+                  `<span class="eq-b">${escHtml(r.bLabel)}</span>` +
+                  `<span class="eq-xor">${r.diff ? '^' + r.xorHex : '=='}</span>` +
+                  `</div>`,
+              )
+              .join('')
+          : `<span class="mem-legend">(0 bytes compared, vacuously equal)</span>`;
+
+        $memoryVisualizer.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div class="mem-section-title">
+              <span>A @ 0x${mv.addrA.toString(16)} · B @ 0x${mv.addrB.toString(16)} · A ^ B</span>
+              <span class="${mv.diffCount ? 'mem-legend-err' : 'mem-legend-accent'}">${mv.diffCount} mismatch${mv.diffCount === 1 ? '' : 'es'}</span>
+            </div>
+            <div class="eq-grid">${colsHtml}</div>
+          </div>
+        `;
+        return;
+      }
+
+      if (mv.kind === 'rfc1071_cksum_u8') {
+        $memAddrBadge.textContent = `data: 0x${mv.inputAddr.toString(16)}`;
+        const wordsHtml = mv.words.length
+          ? mv.words
+              .map(
+                (w) =>
+                  `<div class="word-card ${w.lo === null ? 'odd' : ''}">` +
+                  `<span class="wc-idx">w[${w.wordIdx}] @ +${w.byteStart}${w.lo === null ? ' (odd)' : ''}</span>` +
+                  `<span class="wc-val">${w.wordHex}</span>` +
+                  `<span class="wc-bytes">[${w.hi.toString(16).padStart(2, '0')}, ${w.lo === null ? '00*' : w.lo.toString(16).padStart(2, '0')}]</span>` +
+                  `</div>`,
+              )
+              .join('')
+          : `<span class="mem-legend">(0 bytes)</span>`;
+
+        $memoryVisualizer.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="mem-section-title">
+              <span>Big-endian 16-bit word pairs @ 0x${mv.inputAddr.toString(16)}</span>
+              <span class="mem-legend">init_sum = ${mv.initSum}</span>
+            </div>
+            <div class="word-grid">${wordsHtml}</div>
+            <div class="mem-section-title" style="margin-top:4px">
+              <span>One's-complement 16-bit carry fold</span>
+            </div>
+            <div class="fold-strip">
+              <span class="fold-step">raw ${mv.folds.raw}</span>
+              <span class="fold-arrow">-&gt;</span>
+              <span class="fold-step">fold1 ${mv.folds.s1}</span>
+              <span class="fold-arrow">-&gt;</span>
+              <span class="fold-step">fold2 ${mv.folds.s2}</span>
+              <span class="fold-arrow">-&gt;</span>
+              <span class="fold-step">fold3 ${mv.folds.s3}</span>
+              <span class="fold-arrow">-&gt;</span>
+              <span class="fold-step final">~sum ${mv.folds.inverted}</span>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (mv.kind === 'fnv1a_hash_u8') {
+        $memAddrBadge.textContent = `input: 0x${mv.inputAddr.toString(16)}`;
+        const byteGridHtml = mv.trace.length
+          ? mv.trace
+              .map(
+                (t) =>
+                  `<div class="byte-cell match" title="i=${t.idx}: 0x${t.hex} -> ${t.nextHex}">` +
+                  `<span class="b-idx">${t.idx}</span>` +
+                  `<span class="b-ch">${escHtml(t.label)}</span>` +
+                  `<span class="b-hex">${t.hex}</span>` +
+                  `</div>`,
+              )
+              .join('')
+          : `<span class="mem-legend">(empty input, returns basis ${mv.offsetBasis})</span>`;
+
+        const rowsHtml = mv.trace
+          .map(
+            (t) =>
+              `<tr>` +
+              `<td>${t.idx}</td>` +
+              `<td><b>${escHtml(t.label)}</b> (0x${t.hex})</td>` +
+              `<td>${t.xoredHex}</td>` +
+              `<td class="acc-col">${t.nextHex}</td>` +
+              `</tr>`,
+          )
+          .join('');
+
+        $memoryVisualizer.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="mem-section-title">
+              <span>buf.u8 %input @ 0x${mv.inputAddr.toString(16)} (${mv.totalBytes} B)</span>
+              <span class="mem-legend">basis = ${mv.offsetBasis}</span>
+            </div>
+            <div class="byte-grid">${byteGridHtml}</div>
+            ${
+              mv.trace.length
+                ? `<div class="trace-table-wrap">
+                    <table class="trace-table">
+                      <thead><tr><th>i</th><th>Byte</th><th>acc ^ byte</th><th>x 0x100000001b3 (mod 2^64)</th></tr></thead>
+                      <tbody>${rowsHtml}</tbody>
+                    </table>
+                  </div>`
+                : ''
+            }
+          </div>
+        `;
+      }
+    }
+
+    function showCompileFailure(err) {
+      state.lastAnalysis = null;
+      state.lastExec = null;
+      $compileErrorBox.innerHTML = `<strong>Fail-closed compiler error:</strong> ${escHtml(err.message)}`;
+      $compileErrorBox.classList.add('visible');
+
+      $execStateBadge.className = 'col-meta err';
+      $execStateBadge.textContent = 'Fail-closed';
+      $resultCard.className = 'result-block err';
+      $resultPrimary.textContent = 'Execution halted (invalid Noble SSA)';
+      $resultSecondary.textContent = err.message;
+      $perfSingle.textContent = '--';
+      $perfBenchAvg.textContent = '--';
+      $perfBenchTput.textContent = '--';
+    }
+
+    function clearCompileFailure() {
+      $compileErrorBox.classList.remove('visible');
+      $execStateBadge.className = 'col-meta ok';
+      $execStateBadge.textContent = 'Ready';
+    }
+
+    async function compileAndRunCurrent({ flashCanonical = false } = {}) {
+      const prog = getProgramById(state.programId);
+      const src = $codeEditor.value;
+      state.sources.set(prog.id, src);
+      updateLineGutter();
+
+      try {
+        const analysis = compileAndAnalyze(src);
+        state.lastAnalysis = analysis;
+        clearCompileFailure();
+
+        $canonHashVal.textContent = analysis.identity.canonicalBlake3;
+        $rawHashVal.textContent = analysis.identity.rawSourceBlake3;
+        $alphaIrPre.textContent = analysis.identity.alphaIr;
+
+        if (flashCanonical) {
+          $canonHashRow.classList.remove('flash');
+          void $canonHashRow.offsetWidth;
+          $canonHashRow.classList.add('flash');
+        }
+
+        $wasmSizeBadge.textContent = `${analysis.compiled.wasmBytes.length} B .wasm`;
+        $compileTimeBadge.textContent = `${analysis.compiled.compileMs.toFixed(2)} ms`;
+
+        $watView.innerHTML = highlightWat(analysis.compiled.wat);
+        $watExportSummary.textContent = `Exports: ${analysis.compiled.exports.join(', ')}`;
+
+        renderRawWasmBytes(analysis.compiled, analysis.sections);
+        renderX86Counterpart(prog, analysis.identity.canonicalBlake3);
+
+        await runCurrentWasm();
+      } catch (err) {
+        showCompileFailure(err);
+      }
+    }
+
+    async function runCurrentWasm() {
+      if (!state.lastAnalysis) return;
+      const prog = getProgramById(state.programId);
+      const inp = state.inputs.get(prog.id);
+
+      try {
+        const execRes = await executeKernelWasm(state.lastAnalysis.compiled, prog.id, inp);
+        state.lastExec = execRes;
+
+        $resultCard.className = 'result-block' + (execRes.statusTone === 'warn' ? ' warn' : '');
+        $resultExportBadge.textContent = `${execRes.exportName}()`;
+        $resultPrimary.textContent = execRes.primaryValue;
+        $resultSecondary.textContent = execRes.secondaryValue;
+        $perfSingle.textContent = `${execRes.elapsedUs} us`;
+        if (state.lastBench) {
+          $perfBenchAvg.textContent = `${state.lastBench.perCallUs} us/call`;
+          $perfBenchTput.textContent = `${state.lastBench.throughputDisplay} (${state.lastBench.opsPerSec.toLocaleString()} ops/s)`;
+        } else {
+          $perfBenchAvg.textContent = 'Not run';
+          $perfBenchTput.textContent = '--';
+        }
+        renderMemoryVisualizer(execRes);
+      } catch (err) {
+        showCompileFailure(err);
+      }
+    }
+
+    async function selectProgram(programId, { updateUrl = true, overrideSource = null, storeBanner = null } = {}) {
+      const prog = getProgramById(programId);
+      state.programId = prog.id;
+      state.lastBench = null;
+      if (storeBanner) {
+        $renameBanner.innerHTML = storeBanner;
+        $renameBanner.classList.add('visible');
+      } else {
+        $renameBanner.classList.remove('visible');
+      }
+
+      for (const pill of $programPills.querySelectorAll('.prog-pill')) {
+        pill.classList.toggle('active', pill.dataset.prog === prog.id);
+      }
+
+      $fileBadge.textContent = `kernels/${prog.kernelFile}`;
+      $progDesc.innerHTML = `<strong>${escHtml(prog.shortTitle)}:</strong> ${escHtml(prog.tagline)}`;
+
+      if (overrideSource !== null) {
+        state.originals.set(prog.id, overrideSource);
+        state.sources.set(prog.id, overrideSource);
+        try {
+          const base = compileAndAnalyze(overrideSource);
+          state.baselineCanonHash.set(prog.id, base.identity.canonicalBlake3);
+        } catch {
+          // handled by compileAndRunCurrent
+        }
+      } else if (!state.sources.has(prog.id)) {
+        const res = await fetch(`./kernels/${prog.kernelFile}`);
+        if (!res.ok) throw new Error(`Failed to fetch ./kernels/${prog.kernelFile}: ${res.status}`);
+        const text = await res.text();
+        state.originals.set(prog.id, text);
+        state.sources.set(prog.id, text);
+        try {
+          const base = compileAndAnalyze(text);
+          state.baselineCanonHash.set(prog.id, base.identity.canonicalBlake3);
+        } catch {
+          // ignore
+        }
+      }
+
+      if (updateUrl && window.history && typeof window.history.replaceState === 'function') {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete('hash');
+        nextUrl.searchParams.set('kernel', prog.id);
+        window.history.replaceState(null, '', nextUrl.pathname + nextUrl.search);
+      }
+
+      $codeEditor.value = state.sources.get(prog.id);
+      $btnRenameDemo.textContent = 'Rename variables';
+      renderInputControls(prog);
+      await compileAndRunCurrent({ flashCanonical: Boolean(storeBanner) });
+    }
+
+    async function bootFromLocation() {
+      const params = new URLSearchParams(window.location.search);
+      const hashParam = params.get('hash');
+      const kernelParam = params.get('kernel');
+
+      if (hashParam) {
+        try {
+          const verified = await fetchVerifiedStoreEntry('.', hashParam);
+          const matchedProg =
+            PROGRAMS.find((p) => p.id === verified.programId || p.exportName === verified.programId) ||
+            PROGRAMS[0];
+          const banner =
+            `<b>Verified /store/${escHtml(verified.expectedHash.slice(0, 12))}...</b> ` +
+            `(${escHtml(verified.matchKind)} BLAKE3 matched before WebAssembly.instantiate)`;
+          await selectProgram(matchedProg.id, {
+            updateUrl: false,
+            overrideSource: verified.source,
+            storeBanner: banner,
+          });
+          return;
+        } catch (err) {
+          $fileBadge.textContent = `store/${hashParam.slice(0, 12)}...`;
+          $progDesc.innerHTML = `<strong>Content-addressed boot halted:</strong> Client-side BLAKE3 verification failed before instantiation.`;
+          showCompileFailure(err);
+          return;
+        }
+      }
+
+      if (kernelParam) {
+        const target =
+          PROGRAMS.find(
+            (p) =>
+              p.id === kernelParam ||
+              p.exportName === kernelParam ||
+              p.kernelFile === kernelParam ||
+              p.kernelFile === `${kernelParam}.nssa`,
+          ) || PROGRAMS[0];
+        await selectProgram(target.id, { updateUrl: false });
+        return;
+      }
+
+      await selectProgram(PROGRAMS[0].id, { updateUrl: false });
+    }
+
+    $programPills.innerHTML = PROGRAMS.map(
+      (p) => `<button class="prog-pill" data-prog="${p.id}" title="${escHtml(p.shortTitle)}">${escHtml(p.pillLabel)}</button>`,
+    ).join('');
+    for (const pill of $programPills.querySelectorAll('.prog-pill')) {
+      pill.addEventListener('click', () => selectProgram(pill.dataset.prog));
+    }
+
+    $codeEditor.addEventListener('scroll', () => {
+      $lineGutter.scrollTop = $codeEditor.scrollTop;
+    });
+    $codeEditor.addEventListener('input', () => {
+      state.lastBench = null;
+      $renameBanner.classList.remove('visible');
+      compileAndRunCurrent();
+    });
+    $codeEditor.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const start = $codeEditor.selectionStart;
+        const end = $codeEditor.selectionEnd;
+        $codeEditor.value = $codeEditor.value.slice(0, start) + '  ' + $codeEditor.value.slice(end);
+        $codeEditor.selectionStart = $codeEditor.selectionEnd = start + 2;
+        compileAndRunCurrent();
+      }
+    });
+
+    $btnResetSource.addEventListener('click', () => {
+      const orig = state.originals.get(state.programId);
+      if (orig !== undefined) {
+        $codeEditor.value = orig;
+        state.lastBench = null;
+        $renameBanner.classList.remove('visible');
+        $btnRenameDemo.textContent = 'Rename variables';
+        compileAndRunCurrent();
+      }
+    });
+
+    $btnRenameDemo.addEventListener('click', () => {
+      const prevCanon = state.lastAnalysis ? state.lastAnalysis.identity.canonicalBlake3 : null;
+      const prevRaw = state.lastAnalysis ? state.lastAnalysis.identity.rawSourceBlake3 : null;
+
+      const demo = applyRenameInvarianceDemo($codeEditor.value);
+      if (demo.renamesApplied.length === 0) return;
+
+      $codeEditor.value = demo.renamedSource;
+      compileAndRunCurrent({ flashCanonical: true }).then(() => {
+        const nextCanon = state.lastAnalysis ? state.lastAnalysis.identity.canonicalBlake3 : null;
+        const nextRaw = state.lastAnalysis ? state.lastAnalysis.identity.rawSourceBlake3 : null;
+        const swaps = demo.renamesApplied.map((r) => `${r.from} -> ${r.to}`).join(', ');
+        const invariant = prevCanon && nextCanon && prevCanon === nextCanon;
+        const rawChanged = prevRaw && nextRaw && prevRaw !== nextRaw;
+
+        $btnRenameDemo.textContent =
+          demo.direction === 'forward'
+            ? 'Restore variable names'
+            : 'Rename variables';
+
+        $renameBanner.innerHTML =
+          `<b>${invariant ? 'Program hash unchanged (0 proofs invalidated)' : 'Updated'}</b>` +
+          ` · Renamed <code>${escHtml(swaps)}</code>` +
+          (rawChanged ? ' · Raw text hash changed' : '');
+        $renameBanner.classList.add('visible');
+      });
+    });
+
+    $btnCopyHashUrl.addEventListener('click', () => {
+      const h = state.lastAnalysis ? state.lastAnalysis.identity.canonicalBlake3 : null;
+      if (!h) return;
+      const shareUrl = `${window.location.origin}${window.location.pathname}?hash=${h}`;
+      if (window.history && typeof window.history.replaceState === 'function') {
+        window.history.replaceState(null, '', `${window.location.pathname}?hash=${h}`);
+      }
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(shareUrl).catch(() => {});
+      }
+      $btnCopyHashUrl.textContent = 'Copied';
+      setTimeout(() => {
+        $btnCopyHashUrl.textContent = 'Copy permalink';
+      }, 1500);
+    });
+
+    $canonHashRow.addEventListener('click', () => {
+      const h = $canonHashVal.textContent;
+      if (h && h.length === 64 && navigator.clipboard) {
+        navigator.clipboard.writeText(h).catch(() => {});
+      }
+    });
+
+    for (const btn of $targetTabs.querySelectorAll('.tab-btn')) {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.tab;
+        state.activeTab = tab;
+        for (const b of $targetTabs.querySelectorAll('.tab-btn')) {
+          const active = b.dataset.tab === tab;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', String(active));
+        }
+        for (const pane of document.querySelectorAll('.tab-pane')) {
+          pane.classList.toggle('active', pane.id === `tab-${tab}`);
+        }
+      });
+    }
+
+    $btnX86Asm.addEventListener('click', () => {
+      state.x86View = 'asm';
+      renderX86Counterpart(getProgramById(state.programId), state.lastAnalysis?.identity.canonicalBlake3);
+    });
+    $btnX86Hex.addEventListener('click', () => {
+      state.x86View = 'hex';
+      renderX86Counterpart(getProgramById(state.programId), state.lastAnalysis?.identity.canonicalBlake3);
+    });
+
+    $btnRun.addEventListener('click', () => runCurrentWasm());
+    $btnBench.addEventListener('click', async () => {
+      if (!state.lastAnalysis) return;
+      const prog = getProgramById(state.programId);
+      const inp = state.inputs.get(prog.id);
+      $btnBench.disabled = true;
+      $btnBench.textContent = 'Running 10,000x...';
+      try {
+        const b = await benchmarkKernelWasm(state.lastAnalysis.compiled, prog.id, inp, 10000);
+        state.lastBench = b;
+        $perfBenchAvg.textContent = `${b.perCallUs} us/call`;
+        $perfBenchTput.textContent = `${b.throughputDisplay} (${b.opsPerSec.toLocaleString()} ops/s)`;
+      } finally {
+        $btnBench.disabled = false;
+        $btnBench.textContent = 'Benchmark 10,000x';
+      }
+    });
+
+    bootFromLocation();
+  </script>
+</body>
+</html>
