@@ -627,14 +627,17 @@ fn pipeline_a(%a: i64, %b: i64) -> i64 {
 }
 `;
     const caller2Orig = `fn pipeline_b(%x: i64, %y: i64) -> i64 {
-  %v = call #${hRef.slice(0, 16)}(%x, %y)
+  %v = call #${hRef}(%x, %y)
   ret %v
 }
 `;
     fs.writeFileSync(caller1Path, caller1Orig);
     fs.writeFileSync(caller2Path, caller2Orig);
+    fs.chmodSync(nsPath, 0o644);
+    fs.chmodSync(caller1Path, 0o644);
+    fs.chmodSync(caller2Path, 0o644);
 
-    // 7a. Dry-run
+    // 7a. Dry-run (MUST succeed on default 0o644 repo files)
     const propDryRes = runCmd(LOWER_BIN, [
       'propagate-hash',
       '--ns',
@@ -666,6 +669,36 @@ fn pipeline_a(%a: i64, %b: i64) -> i64 {
     assert.equal(fs.readFileSync(caller1Path, 'utf8'), caller1Orig);
     assert.equal(fs.readFileSync(caller2Path, 'utf8'), caller2Orig);
     assert.equal(JSON.parse(fs.readFileSync(nsPath, 'utf8')).bindings.rwkv_poly.hash, hRef);
+
+    // 7a-neg. --apply MUST fail closed with E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN on 0o644 files
+    const propNonOwnerRes = runCmd(LOWER_BIN, [
+      'propagate-hash',
+      '--ns',
+      nsPath,
+      '--from',
+      hRef,
+      '--to',
+      hFast,
+      '--dir',
+      nsWs,
+      '--apply',
+    ]);
+    assert.notEqual(
+      propNonOwnerRes.status,
+      0,
+      'propagate-hash --apply MUST refuse 0o644 files fail-closed'
+    );
+    const propNonOwnerJson = JSON.parse(propNonOwnerRes.stdout);
+    assert.equal(propNonOwnerJson.code, 'E_PROPAGATE_NON_OWNER_MODE_FORBIDDEN');
+    assert.equal(fs.readFileSync(caller1Path, 'utf8'), caller1Orig);
+    assert.equal(fs.readFileSync(caller2Path, 'utf8'), caller2Orig);
+    assert.equal(JSON.parse(fs.readFileSync(nsPath, 'utf8')).bindings.rwkv_poly.hash, hRef);
+
+    // Restrict directory and target files to strictly owner-only permissions before --apply
+    fs.chmodSync(nsWs, 0o700);
+    fs.chmodSync(nsPath, 0o600);
+    fs.chmodSync(caller1Path, 0o600);
+    fs.chmodSync(caller2Path, 0o600);
 
     // 7b. Apply
     const propApplyRes = runCmd(LOWER_BIN, [
@@ -707,8 +740,8 @@ fn pipeline_a(%a: i64, %b: i64) -> i64 {
     assert.ok(caller1After.includes(`call #${hFast}(%a, %b)`));
     assert.ok(caller1After.includes(`# Note: audit comment citing #${hRef}`));
     assert.ok(caller1After.includes(`// inline comment #${hRef}`));
-    assert.ok(caller2After.includes(`call #${hFast.slice(0, 16)}(%x, %y)`));
-    assert.ok(!caller2After.includes(`call #${hRef.slice(0, 16)}`));
+    assert.ok(caller2After.includes(`call #${hFast}(%x, %y)`));
+    assert.ok(!caller2After.includes(`call #${hRef}`));
 
     // 7c. Re-running MUST be idempotent (0 diffs)
     const propRerunRes = runCmd(LOWER_BIN, [

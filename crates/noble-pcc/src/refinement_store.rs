@@ -326,6 +326,9 @@ pub const E_PROPAGATE_DEST_PERMS_CHANGED: &str = "E_PROPAGATE_DEST_PERMS_CHANGED
 pub const E_PROPAGATE_DEST_CONTENT_CHANGED: &str = "E_PROPAGATE_DEST_CONTENT_CHANGED";
 pub const E_PROPAGATE_NOFOLLOW_UNSUPPORTED: &str = "E_PROPAGATE_NOFOLLOW_UNSUPPORTED";
 pub const E_PROPAGATE_AMBIGUOUS_PATH: &str = "E_PROPAGATE_AMBIGUOUS_PATH";
+pub const E_PROPAGATE_ABBREVIATED_HASH: &str = "E_PROPAGATE_ABBREVIATED_HASH";
+pub const E_PROPAGATE_UNSUPPORTED_PLATFORM: &str = "E_PROPAGATE_UNSUPPORTED_PLATFORM";
+pub const E_NS_SCHEMA_UNSUPPORTED: &str = "E_NS_SCHEMA_UNSUPPORTED";
 pub const TRUST_MODEL_PINNED_PROVER: &str = "pinned-prover";
 pub const TRUST_MODEL_UNPINNED_DEV: &str = "unpinned-dev";
 
@@ -5197,6 +5200,23 @@ fn normalize_hex_hash(raw: &str, label: &str) -> Result<String, RefinementError>
     Ok(stripped.to_ascii_lowercase())
 }
 
+/// Validates and normalizes an exact 64-character BLAKE3 hex digest for `propagate-hash`
+/// (`R48-P1-2`): fails closed with `E_PROPAGATE_ABBREVIATED_HASH` on any abbreviated (`< 64`),
+/// overlong (`> 64`), or non-hex digest so hash propagation NEVER guesses ambiguous prefixes.
+fn normalize_propagate_exact_64hex(raw: &str, label: &str) -> Result<String, RefinementError> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if stripped.len() != 64 || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(RefinementError::new(
+            E_PROPAGATE_ABBREVIATED_HASH,
+            format!(
+                "{label} hash `{raw}` must be an exact 64-character ASCII hex BLAKE3 digest (optional leading `#`); abbreviated or malformed hashes are refused fail-closed"
+            ),
+        ));
+    }
+    Ok(stripped.to_ascii_lowercase())
+}
+
 fn hash_matches(full_hash: &str, query_hash: &str) -> bool {
     full_hash == query_hash || full_hash.starts_with(query_hash)
 }
@@ -7631,11 +7651,8 @@ fn resolve_and_check_call_impl(
 // 3. Mutable Namespace Manifest (`noble-ns.json`) & `propagate-hash`
 // ---------------------------------------------------------------------------
 
-fn default_ns_schema() -> String {
-    NAMESPACE_MANIFEST_SCHEMA.to_string()
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NamespaceBinding {
     pub hash: String,
     #[serde(default)]
@@ -7643,8 +7660,8 @@ pub struct NamespaceBinding {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NamespaceManifest {
-    #[serde(default = "default_ns_schema")]
     pub schema: String,
     pub bindings: BTreeMap<String, NamespaceBinding>,
 }
@@ -8431,6 +8448,26 @@ struct AtomicReplaceOutcome {
 ///   pathname `chmod`) + `sync_all()`.
 ///
 /// Used identically on both `--apply` AND rollback so both enforce the exact same invariants.
+///
+/// `R48-P1-3`: On non-Unix platforms, fails closed with `E_PROPAGATE_UNSUPPORTED_PLATFORM`
+/// because pure safe Rust cannot preserve native ACLs/DACLs via fd-bound permissions.
+#[cfg(not(unix))]
+fn write_regular_file_atomic_no_symlink(
+    _target_path: &Path,
+    _required_root_canon: Option<&Path>,
+    _bytes: &[u8],
+    _explicit_perms: Option<&std::fs::Permissions>,
+    _expected_dest_identity: Option<(u64, u64)>,
+    _expected_dest_mode: Option<u32>,
+    _expected_dest_blake3: Option<&str>,
+) -> Result<AtomicReplaceOutcome, RefinementError> {
+    Err(RefinementError::new(
+        E_PROPAGATE_UNSUPPORTED_PLATFORM,
+        "propagate-hash --apply requires Unix owner-only fd-bound permission preservation; non-Unix mutation is refused fail-closed because safe Rust cannot preserve native ACLs/DACLs",
+    ))
+}
+
+#[cfg(unix)]
 fn write_regular_file_atomic_no_symlink(
     target_path: &Path,
     required_root_canon: Option<&Path>,
@@ -8534,12 +8571,7 @@ fn write_regular_file_atomic_no_symlink(
     }
 
     let orig_perms = target_meta.permissions();
-    #[cfg(not(unix))]
-    let desired_perms = explicit_perms
-        .cloned()
-        .unwrap_or_else(|| orig_perms.clone());
 
-    #[cfg(unix)]
     let (orig_dev_ino, orig_uid, staged_mode) = {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let cur_id = (target_meta.dev(), target_meta.ino());
@@ -8734,10 +8766,7 @@ fn write_regular_file_atomic_no_symlink(
         (tmp_meta.uid(), (tmp_meta.dev(), tmp_meta.ino()))
     };
     let cleanup_tmp = || {
-        #[cfg(unix)]
         remove_tmp_if_same_inode(&tmp_path, expected_tmp_id);
-        #[cfg(not(unix))]
-        let _ = std::fs::remove_file(&tmp_path);
     };
 
     // R45-P1-1 & R47-P1-1: Verify parent directory chain and effective UID of the newly created
@@ -8776,13 +8805,10 @@ fn write_regular_file_atomic_no_symlink(
     // R45-P1-1: Write bytes, restore exact verified owner-only permissions STRICTLY through the
     // open `File` fd (`fchmod`, NEVER pathname `std::fs::set_permissions`), and `sync_all()` while
     // `tmp_file` is open!
-    #[cfg(unix)]
     let staged_perms = {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::Permissions::from_mode(staged_mode & 0o700)
     };
-    #[cfg(not(unix))]
-    let staged_perms = desired_perms;
 
     if let Err(e) = tmp_file
         .write_all(bytes)
@@ -8975,15 +9001,7 @@ fn write_regular_file_atomic_no_symlink(
         )
     })?;
 
-    #[cfg(unix)]
     let new_identity = Some(expected_tmp_id);
-    #[cfg(not(unix))]
-    let new_identity = {
-        let _ = expected_dest_identity;
-        let _ = expected_dest_mode;
-        let _ = expected_uid;
-        None
-    };
 
     Ok(AtomicReplaceOutcome {
         orig_perms,
@@ -9057,8 +9075,9 @@ fn collect_nssa_files_sorted(root_canon: &Path) -> Result<Vec<PathBuf>, Refineme
     Ok(out)
 }
 
-/// Rewrites `#<from_hex>` references at unquoted non-comment `call #<hash>`, `|> #<hash>`, and
-/// `slice.map #<hash>` sites on a single physical `.nssa` line (`R45-P2-3`, `R46-P2-2`):
+/// Rewrites exact 64-hex `#<from_hex>` references at unquoted non-comment `call #<hash>`,
+/// `|> #<hash>`, and `slice.map #<hash>` sites on a single physical `.nssa` line (`R45-P2-3`,
+/// `R46-P2-2`, `R47-P2-4`, `R48-P1-2`):
 /// - Whole-line `#` comments (`line.trim_start().starts_with('#')`) are returned unchanged.
 /// - Quoted string literals (`"..."` supporting `\"` / `\\` escapes, e.g. nominal type salts) are
 ///   skipped verbatim so quoted text is NEVER rewritten and `//` or `#` inside quotes never starts
@@ -9068,14 +9087,17 @@ fn collect_nssa_files_sorted(root_canon: &Path) -> Result<Vec<PathBuf>, Refineme
 ///   - Any unquoted `#` NOT immediately followed by a nonempty, entirely ASCII-hexadecimal token
 ///     (terminated by EOF, whitespace, `( ) { } , : = ;`, `->`, `=>`, `|>`, or `//`) starts an
 ///     inline `#` comment to EOL and preserves the remainder verbatim!
+/// - `R48-P1-2`: Exact 64-hex matches are rewritten to `#<to_hex>`. Any abbreviated `8..64`-hex
+///   token that matches a prefix of `from_hex` FAILS CLOSED with `E_PROPAGATE_ABBREVIATED_HASH`
+///   rather than guessing. Distinct full 64-hex hashes and `< 8` / `> 64` hex tokens are untouched.
 fn rewrite_line_hash_sites(
     line: &str,
     line_no: u32,
     from_hex: &str,
     to_hex: &str,
-) -> (String, Vec<FileSiteDiff>, Option<FileLineDiff>) {
+) -> Result<(String, Vec<FileSiteDiff>, Option<FileLineDiff>), RefinementError> {
     if line.trim_start().starts_with('#') {
-        return (line.to_string(), Vec::new(), None);
+        return Ok((line.to_string(), Vec::new(), None));
     }
 
     let bytes = line.as_bytes();
@@ -9169,31 +9191,37 @@ fn rewrite_line_hash_sites(
             if let Some(site_kind) = kind {
                 let site_hex_lower = site_hex_raw.to_ascii_lowercase();
                 let hex_len = site_hex_lower.len();
-                // R47-P2-4: Enforce `8 <= hex_len <= 64` (matching `nssa_module.rs` max 64 hex
-                // chars) so overlong 65+ hex tokens beginning with `from_hex` are NEVER rewritten!
-                if (8..=64).contains(&hex_len)
-                    && (from_hex.starts_with(&site_hex_lower)
-                        || site_hex_lower.starts_with(from_hex))
-                {
-                    let repl_hex = if hex_len < to_hex.len() {
-                        &to_hex[..hex_len]
-                    } else {
-                        to_hex
-                    };
-                    let old_ref = format!("#{site_hex_raw}");
-                    let new_ref = format!("#{repl_hex}");
-                    if old_ref != new_ref {
-                        new_code.push_str(&line[last_copied..i]);
-                        new_code.push_str(&new_ref);
-                        last_copied = end;
-                        diffs.push(FileSiteDiff {
-                            line: line_no,
-                            col: (i + 1) as u32,
-                            kind: site_kind.to_string(),
-                            old_ref,
-                            new_ref,
-                        });
+                // R47-P2-4 + R48-P1-2:
+                // - Exact 64-hex match is rewritten to `#<to_hex>`.
+                // - Abbreviated `8..64`-hex token matching prefix of `from_hex` fails closed with
+                //   `E_PROPAGATE_ABBREVIATED_HASH` (never guess which function an abbreviation
+                //   targets!).
+                // - Distinct full 64-hex hashes and `< 8` / `> 64` hex tokens remain untouched!
+                if hex_len == 64 {
+                    if site_hex_lower == from_hex && site_hex_lower != to_hex {
+                        let old_ref = format!("#{site_hex_raw}");
+                        let new_ref = format!("#{to_hex}");
+                        if old_ref != new_ref {
+                            new_code.push_str(&line[last_copied..i]);
+                            new_code.push_str(&new_ref);
+                            last_copied = end;
+                            diffs.push(FileSiteDiff {
+                                line: line_no,
+                                col: (i + 1) as u32,
+                                kind: site_kind.to_string(),
+                                old_ref,
+                                new_ref,
+                            });
+                        }
                     }
+                } else if (8..64).contains(&hex_len) && from_hex.starts_with(&site_hex_lower) {
+                    return Err(RefinementError::new(
+                        E_PROPAGATE_ABBREVIATED_HASH,
+                        format!(
+                            "line {line_no} col {}: abbreviated {site_kind} hash reference `#{site_hex_raw}` ({hex_len} hex chars) matches prefix of --from `{from_hex}`; refusing to guess whether it aliases --from or another function",
+                            i + 1
+                        ),
+                    ));
                 }
             }
             prev_tok = line[i..end].to_string();
@@ -9223,7 +9251,7 @@ fn rewrite_line_hash_sites(
     }
 
     if diffs.is_empty() {
-        return (line.to_string(), diffs, None);
+        return Ok((line.to_string(), diffs, None));
     }
 
     new_code.push_str(&line[last_copied..]);
@@ -9236,14 +9264,17 @@ fn rewrite_line_hash_sites(
         old_line: line.to_string(),
         new_line: new_code.clone(),
     };
-    (new_code, diffs, Some(line_diff))
+    Ok((new_code, diffs, Some(line_diff)))
 }
 
 fn rewrite_nssa_source(
     src: &str,
     from_hex: &str,
     to_hex: &str,
-) -> (String, Vec<FileSiteDiff>, Vec<FileLineDiff>) {
+) -> Result<(String, Vec<FileSiteDiff>, Vec<FileLineDiff>), RefinementError> {
+    let from_norm = normalize_propagate_exact_64hex(from_hex, "from")?;
+    let to_norm = normalize_propagate_exact_64hex(to_hex, "to")?;
+
     let mut out = String::with_capacity(src.len());
     let mut all_diffs = Vec::new();
     let mut modified_lines = Vec::new();
@@ -9256,7 +9287,8 @@ fn rewrite_nssa_source(
         } else {
             (segment, "")
         };
-        let (rewritten, diffs, line_diff) = rewrite_line_hash_sites(body, line_no, from_hex, to_hex);
+        let (rewritten, diffs, line_diff) =
+            rewrite_line_hash_sites(body, line_no, &from_norm, &to_norm)?;
         out.push_str(&rewritten);
         out.push_str(ending);
         all_diffs.extend(diffs);
@@ -9265,7 +9297,7 @@ fn rewrite_nssa_source(
         }
     }
 
-    (out, all_diffs, modified_lines)
+    Ok((out, all_diffs, modified_lines))
 }
 
 struct PendingSourceWrite {
@@ -9360,16 +9392,97 @@ fn rollback_written_sources(
 /// namespace manifest (preserving old hashes in append-only `history[]`) and all `.nssa`
 /// files under `<DIR>`, returning a deterministic dry-run/apply diff and `propagation_blake3` receipt.
 pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementError> {
-    let from_hex = normalize_hex_hash(&args.from_hash, "from")?;
-    let to_hex = normalize_hex_hash(&args.to_hash, "to")?;
+    // R48-P1-2: Require exact 64-character ASCII hex BLAKE3 digests for both `--from` and `--to`
+    // (never guess ambiguous prefixes!).
+    let from_hex = normalize_propagate_exact_64hex(&args.from_hash, "from")?;
+    let to_hex = normalize_propagate_exact_64hex(&args.to_hash, "to")?;
 
-    // R46-P1-1, R46-P2-1, R46-P2-3: Obtain effective UID UP FRONT and bind `noble-ns.json` ONCE
-    // via safe `O_NOFOLLOW` descriptor read before parsing JSON — never re-resolve raw `args.ns_path`!
+    // R48-P1-3: On non-Unix platforms, fail closed immediately on `--apply` because pure safe Rust
+    // cannot preserve native ACLs/DACLs via fd-bound permissions.
+    #[cfg(not(unix))]
+    if args.apply {
+        return Err(RefinementError::new(
+            E_PROPAGATE_UNSUPPORTED_PLATFORM,
+            "propagate-hash --apply requires Unix owner-only fd-bound permission preservation; non-Unix mutation is refused fail-closed because safe Rust cannot preserve native ACLs/DACLs",
+        ));
+    }
+
+    // R46-P1-1, R46-P2-1, R46-P2-3, R48-P1-1:
+    // Obtain effective UID UP FRONT, resolve and validate `ns_parent_canon` + `ns_file_name`, and
+    // on `--apply` acquire the exclusive advisory `ManifestFileLock` BEFORE opening/reading the
+    // namespace manifest, BEFORE discovering/reading `.nssa` files, BEFORE planning, BEFORE
+    // preflight, and BEFORE publishing sources/manifest (holding `_manifest_lock` across the
+    // ENTIRE read -> plan -> preflight -> write sources -> write manifest -> rollback section)!
     let my_uid = current_propagate_effective_uid()?;
-    let ns_bound = open_bound_regular_file_no_symlink(&args.ns_path, None, Some(my_uid))?;
+    let ns_parent_raw = args.ns_path.parent().ok_or_else(|| {
+        RefinementError::new(
+            "E_IO",
+            format!(
+                "namespace manifest path {} has no parent directory",
+                args.ns_path.display()
+            ),
+        )
+    })?;
+    let ns_parent = if ns_parent_raw.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        ns_parent_raw
+    };
+    let ns_parent_canon = std::fs::canonicalize(ns_parent).map_err(|e| {
+        RefinementError::new(
+            "E_IO",
+            format!(
+                "failed canonicalizing namespace manifest parent directory {}: {e}",
+                ns_parent.display()
+            ),
+        )
+    })?;
+    let ns_file_name = args
+        .ns_path
+        .file_name()
+        .ok_or_else(|| {
+            RefinementError::new(
+                "E_IO",
+                format!(
+                    "namespace manifest path {} has no file name",
+                    args.ns_path.display()
+                ),
+            )
+        })?
+        .to_os_string();
+    #[cfg(unix)]
+    verify_safe_parent_dir_chain(&ns_parent_canon, Some(&ns_parent_canon), Some(my_uid))?;
+    let ns_canonical_target = ns_parent_canon.join(&ns_file_name);
+
+    let _manifest_lock = if args.apply {
+        Some(
+            ManifestFileLock::acquire(&ns_canonical_target, 100, Duration::from_millis(20))
+                .map_err(|e| RefinementError::new(e.code, e.message))?,
+        )
+    } else {
+        None
+    };
+
+    // Bind `noble-ns.json` ONCE via safe `O_NOFOLLOW` descriptor read against the locked canonical
+    // target before parsing JSON — never re-resolve raw `args.ns_path`!
+    let ns_bound = open_bound_regular_file_no_symlink(&ns_canonical_target, None, Some(my_uid))?;
+    if ns_bound.bound_path != ns_canonical_target {
+        return Err(RefinementError::new(
+            E_PROPAGATE_SYMLINK_FORBIDDEN,
+            format!(
+                "bound namespace path {} disagrees with locked canonical target {}",
+                ns_bound.bound_path.display(),
+                ns_canonical_target.display()
+            ),
+        ));
+    }
     let ns_orig_dest_blake3 = blake3_domain(PROPAGATE_DEST_BYTES_DOMAIN, &ns_bound.bytes);
     #[cfg(unix)]
-    verify_safe_parent_dir_chain(&ns_bound.parent_canon, Some(&ns_bound.parent_canon), Some(my_uid))?;
+    verify_safe_parent_dir_chain(
+        &ns_bound.parent_canon,
+        Some(&ns_bound.parent_canon),
+        Some(my_uid),
+    )?;
 
     let root_canon = canonicalize_propagate_root_dir(&args.dir_path)?;
     #[cfg(unix)]
@@ -9393,6 +9506,17 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
             ),
         )
     })?;
+    // R48-P2-1: Reject any unsupported namespace manifest schema fail-closed!
+    if manifest.schema != NAMESPACE_MANIFEST_SCHEMA {
+        return Err(RefinementError::new(
+            E_NS_SCHEMA_UNSUPPORTED,
+            format!(
+                "unsupported namespace manifest schema `{}` in {} (expected `{NAMESPACE_MANIFEST_SCHEMA}`)",
+                manifest.schema,
+                ns_bound.bound_path.display()
+            ),
+        ));
+    }
 
     let mut namespace_updates: Vec<NamespaceDiff> = Vec::new();
     for (name, binding) in &mut manifest.bindings {
@@ -9402,27 +9526,35 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
             .strip_prefix('#')
             .unwrap_or(binding.hash.trim())
             .to_ascii_lowercase();
-        let matched = (8..=64).contains(&cur_norm.len())
-            && cur_norm.bytes().all(|b| b.is_ascii_hexdigit())
-            && (cur_norm == from_hex
-                || cur_norm.starts_with(&from_hex)
-                || from_hex.starts_with(&cur_norm));
-        if matched && cur_norm != to_hex {
-            let old_hash = binding.hash.clone();
-            let had_prefix = old_hash.trim().starts_with('#');
-            let new_hash = if had_prefix {
-                format!("#{to_hex}")
-            } else {
-                to_hex.clone()
-            };
-            binding.history.push(old_hash.clone());
-            binding.hash = new_hash.clone();
-            namespace_updates.push(NamespaceDiff {
-                name: name.clone(),
-                old_hash,
-                new_hash,
-                history_len_after: binding.history.len(),
-            });
+        if cur_norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if cur_norm.len() == 64 {
+                if cur_norm == from_hex && cur_norm != to_hex {
+                    let old_hash = binding.hash.clone();
+                    let had_prefix = old_hash.trim().starts_with('#');
+                    let new_hash = if had_prefix {
+                        format!("#{to_hex}")
+                    } else {
+                        to_hex.clone()
+                    };
+                    binding.history.push(old_hash.clone());
+                    binding.hash = new_hash.clone();
+                    namespace_updates.push(NamespaceDiff {
+                        name: name.clone(),
+                        old_hash,
+                        new_hash,
+                        history_len_after: binding.history.len(),
+                    });
+                }
+            } else if (8..64).contains(&cur_norm.len()) && from_hex.starts_with(&cur_norm) {
+                return Err(RefinementError::new(
+                    E_PROPAGATE_ABBREVIATED_HASH,
+                    format!(
+                        "namespace binding `{name}` uses abbreviated hash `{}` ({} hex chars) matching prefix of --from `{from_hex}`; refusing to guess whether it aliases --from or another function",
+                        binding.hash,
+                        cur_norm.len()
+                    ),
+                ));
+            }
         }
     }
 
@@ -9447,7 +9579,7 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
             )
         })?;
         let (rewritten, replacements, modified_lines) =
-            rewrite_nssa_source(&orig, &from_hex, &to_hex);
+            rewrite_nssa_source(&orig, &from_hex, &to_hex)?;
         if !replacements.is_empty() {
             let old_blake3 = blake3_domain("noble-nssa-file/v1", orig.as_bytes());
             let new_blake3 = blake3_domain("noble-nssa-file/v1", rewritten.as_bytes());
@@ -9475,10 +9607,10 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
     let total_changes = namespace_updates.len() + total_site_replacements;
 
     if args.apply && total_changes > 0 {
-        // R43-P2-4, R45-P1-1, R46-P1-1, R47-P1-1, R47-P1-2, R47-P2-1:
-        // Preflight ALL bound source targets AND the bound namespace manifest (owner UID,
-        // non-group/world-writable, non-setgid parent dir chain, and strictly owner-only
-        // `(mode & 0o077) == 0` target mode) BEFORE acquiring the lock or modifying ANY file!
+        // R43-P2-4, R45-P1-1, R46-P1-1, R47-P1-1, R47-P1-2, R47-P2-1, R48-P1-1:
+        // While holding `_manifest_lock`, preflight ALL bound source targets AND the bound
+        // namespace manifest (owner UID, non-group/world-writable, non-setgid parent dir chain,
+        // and strictly owner-only `(mode & 0o077) == 0` target mode) BEFORE modifying ANY file!
         for pending in &pending_writes {
             if pending.bound.parent_canon.join(&pending.bound.file_name) != pending.bound.bound_path
             {
@@ -9543,12 +9675,6 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
             None
         };
 
-        // R47-P2-1: Acquire exclusive advisory `ManifestFileLock` on `ns_bound.bound_path` and
-        // hold it across ALL source writes, manifest publication, and rollback!
-        let _ns_lock =
-            ManifestFileLock::acquire(&ns_bound.bound_path, 100, Duration::from_millis(20))
-                .map_err(|e| RefinementError::new(e.code, e.message))?;
-
         let mut written_sources: Vec<WrittenSourceRollback<'_>> =
             Vec::with_capacity(pending_writes.len());
         for pending in &pending_writes {
@@ -9608,6 +9734,7 @@ pub fn run_propagate_hash(args: &PropagateHashArgs) -> Result<Value, RefinementE
             }
         }
     }
+    drop(_manifest_lock);
 
     // Deterministic BLAKE3 propagation receipt (identical between dry-run and `--apply`!)
     let receipt_payload = json!({
@@ -10375,10 +10502,9 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
             &f2,
             format!(
                 "fn caller_b(%x: i64, %y: i64) -> i64 {{\n\
-  %r = call #{}(%x, %y)\n\
+  %r = call #{h_old}(%x, %y)\n\
   ret %r\n\
-}}\n",
-                &h_old[..16]
+}}\n"
             ),
         )
         .unwrap();
@@ -10424,7 +10550,7 @@ fn caller_a(%a: i64, %b: i64) -> i64 {{\n\
         assert!(f1_after.contains(&format!("// inline comment #{h_old}")));
 
         let f2_after = std::fs::read_to_string(&f2).unwrap();
-        assert!(f2_after.contains(&format!("call #{}(%x, %y)", &h_new[..16])));
+        assert!(f2_after.contains(&format!("call #{h_new}(%x, %y)")));
 
         let ns_after: NamespaceManifest =
             serde_json::from_str(&std::fs::read_to_string(&ns_path).unwrap()).unwrap();
@@ -16654,9 +16780,19 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         let err = unix_o_nofollow_from_opt(None)
             .expect_err("missing O_NOFOLLOW constant MUST fail closed");
         assert_eq!(err.code, E_PROPAGATE_NOFOLLOW_UNSUPPORTED);
-        let flag = unix_o_nofollow_required()
-            .expect("supported Unix target must provide non-zero O_NOFOLLOW");
-        assert_ne!(flag, 0);
+        match UNIX_O_NOFOLLOW {
+            Some(expected_flag) => {
+                let flag = unix_o_nofollow_required()
+                    .expect("supported Unix target must provide non-zero O_NOFOLLOW");
+                assert_eq!(flag, expected_flag);
+                assert_ne!(flag, 0);
+            }
+            None => {
+                let err = unix_o_nofollow_required()
+                    .expect_err("unsupported Unix target without O_NOFOLLOW MUST fail closed");
+                assert_eq!(err.code, E_PROPAGATE_NOFOLLOW_UNSUPPORTED);
+            }
+        }
     }
 
     #[test]
@@ -16674,20 +16810,20 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
   %bad3 = slice.map #{h_overlong}(%x)\n\
   %bad4 = call #{h_short7}(%x)\n\
   %ok1 = call #{h_old}(%x)\n\
-  %ok2 = call #{}(%x)\n\
-  ret %ok1\n\
-}}\n",
-            &h_old[..16]
+  %ok2 = %ok1 |> #{h_old}\n\
+  ret %ok2\n\
+}}\n"
         );
-        let (rewritten, diffs, mod_lines) = rewrite_nssa_source(&src, h_old, h_new);
-        assert_eq!(diffs.len(), 2, "ONLY valid 8..=64 hex sites may be rewritten");
+        let (rewritten, diffs, mod_lines) =
+            rewrite_nssa_source(&src, h_old, h_new).expect("exact 64-hex rewrite must succeed");
+        assert_eq!(diffs.len(), 2, "ONLY exact 64-hex sites may be rewritten");
         assert_eq!(mod_lines.len(), 2);
         assert!(rewritten.contains(&format!("call #{h_overlong}(%x)")));
         assert!(rewritten.contains(&format!("|> #{h_overlong}")));
         assert!(rewritten.contains(&format!("slice.map #{h_overlong}(%x)")));
         assert!(rewritten.contains(&format!("call #{h_short7}(%x)")));
         assert!(rewritten.contains(&format!("call #{h_new}(%x)")));
-        assert!(rewritten.contains(&format!("call #{}(%x)", &h_new[..16])));
+        assert!(rewritten.contains(&format!("|> #{h_new}")));
     }
 
     #[cfg(unix)]
@@ -16826,5 +16962,392 @@ fn scan_sigil_u8(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             serialized.len(),
             single_line_len
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r49_p1_1_propagate_hash_apply_acquires_lock_before_reading_or_planning() {
+        let tmp = TempDirGuard::new("noble_r49_p1_1_lock_before_plan").unwrap();
+        let src_dir = tmp.path.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let h_x = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h_y = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let h_z = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        let ns_path = tmp.path.join("noble-ns.json");
+        let invalid_ns = "{ invalid json that must NOT be parsed while manifest lock is held";
+        std::fs::write(&ns_path, invalid_ns).unwrap();
+        set_mode_0600(&ns_path);
+
+        let f = src_dir.join("caller.nssa");
+        let src_x = format!("fn c(%x: i64) -> i64 {{\n  %r = call #{h_x}(%x)\n  ret %r\n}}\n");
+        std::fs::write(&f, &src_x).unwrap();
+        set_mode_0600(&f);
+
+        // 1. Hold `ManifestFileLock` BEFORE calling `run_propagate_hash(..., apply: true)`.
+        //    Even though `noble-ns.json` contains invalid JSON (which would fail with
+        //    `E_NAMESPACE_INVALID` if read first), `--apply` MUST fail closed on lock contention
+        //    (`E_PCC_MANIFEST_LOCK_BUSY`) BEFORE reading the manifest or scanning/modifying files!
+        let lock = ManifestFileLock::acquire(&ns_path, 5, Duration::from_millis(10))
+            .expect("test lock acquisition must succeed");
+        let err_busy = run_propagate_hash(&PropagateHashArgs {
+            ns_path: ns_path.clone(),
+            from_hash: h_x.to_string(),
+            to_hash: h_y.to_string(),
+            dir_path: src_dir.clone(),
+            apply: true,
+        })
+        .expect_err("propagate-hash --apply MUST fail on lock contention before reading/planning");
+        assert_eq!(
+            err_busy.code, "E_PCC_MANIFEST_LOCK_BUSY",
+            "expected lock contention BEFORE manifest read/parse, got: {}: {}",
+            err_busy.code, err_busy.message
+        );
+        assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), invalid_ns);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), src_x);
+        drop(lock);
+
+        // 2. Concurrent `X->Y` + `Y->Z` race serialization:
+        //    Writer A holds the lock while files are still at `X`. Writer B (`Y->Z`, `apply: true`)
+        //    starts while the lock is held and MUST block BEFORE reading `X`. Once Writer A
+        //    publishes `Y` and drops the lock, Writer B reads authoritative `Y` and transitions
+        //    BOTH manifest AND source to `Z` (never torn `Y`/`Z` or stale no-op!).
+        let ns_x = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "schema": NAMESPACE_MANIFEST_SCHEMA,
+                "bindings": { "k": { "hash": h_x, "history": [] } }
+            }))
+            .unwrap()
+        );
+        std::fs::write(&ns_path, &ns_x).unwrap();
+        set_mode_0600(&ns_path);
+
+        let writer_a_lock = ManifestFileLock::acquire(&ns_path, 5, Duration::from_millis(10))
+            .expect("writer A lock acquisition must succeed");
+        let ns_b = ns_path.clone();
+        let dir_b = src_dir.clone();
+        let writer_b = std::thread::spawn(move || {
+            run_propagate_hash(&PropagateHashArgs {
+                ns_path: ns_b,
+                from_hash: h_y.to_string(),
+                to_hash: h_z.to_string(),
+                dir_path: dir_b,
+                apply: true,
+            })
+        });
+
+        // Give Writer B time to enter `run_propagate_hash` and block at `ManifestFileLock::acquire`.
+        std::thread::sleep(Duration::from_millis(80));
+        let ns_y = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "schema": NAMESPACE_MANIFEST_SCHEMA,
+                "bindings": { "k": { "hash": h_y, "history": [h_x] } }
+            }))
+            .unwrap()
+        );
+        let src_y = format!("fn c(%x: i64) -> i64 {{\n  %r = call #{h_y}(%x)\n  ret %r\n}}\n");
+        std::fs::write(&f, &src_y).unwrap();
+        set_mode_0600(&f);
+        std::fs::write(&ns_path, &ns_y).unwrap();
+        set_mode_0600(&ns_path);
+        drop(writer_a_lock);
+
+        let res_b = writer_b
+            .join()
+            .expect("writer B thread must not panic")
+            .expect("writer B must succeed after writer A releases lock");
+        assert_eq!(res_b["applied"], true);
+        assert_eq!(res_b["namespace_updates_count"], 1);
+        assert_eq!(res_b["site_replacements_count"], 1);
+        let ns_final: NamespaceManifest =
+            serde_json::from_str(&std::fs::read_to_string(&ns_path).unwrap()).unwrap();
+        assert_eq!(ns_final.bindings["k"].hash, h_z);
+        assert_eq!(
+            ns_final.bindings["k"].history,
+            vec![h_x.to_string(), h_y.to_string()]
+        );
+        assert!(std::fs::read_to_string(&f)
+            .unwrap()
+            .contains(&format!("call #{h_z}(%x)")));
+    }
+
+    #[test]
+    fn r49_p1_2_propagate_hash_requires_exact_64hex_and_rejects_prefix_ambiguity() {
+        let tmp = TempDirGuard::new("noble_r49_p1_2_exact_64hex").unwrap();
+        let src_dir = tmp.path.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let shared_prefix_32 = "abcdef0123456789abcdef0123456789";
+        let h_from = format!("{shared_prefix_32}00000000000000000000000000000001");
+        let h_sibling = format!("{shared_prefix_32}ffffffffffffffffffffffffffffffff");
+        let h_to = "1111111122222222333333334444444455555555666666667777777788888888";
+        assert_eq!(h_from.len(), 64);
+        assert_eq!(h_sibling.len(), 64);
+        assert_eq!(h_to.len(), 64);
+        assert_ne!(h_from, h_sibling);
+
+        let ns_path = tmp.path.join("noble-ns.json");
+        let ns_valid = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "schema": NAMESPACE_MANIFEST_SCHEMA,
+                "bindings": {
+                    "fn_target": { "hash": h_from, "history": [] },
+                    "fn_sibling": { "hash": h_sibling, "history": [] }
+                }
+            }))
+            .unwrap()
+        );
+        std::fs::write(&ns_path, &ns_valid).unwrap();
+        set_mode_0600(&ns_path);
+
+        let f = src_dir.join("caller.nssa");
+        let src_both = format!(
+            "fn caller(%x: i64) -> i64 {{\n\
+  %a = call #{h_from}(%x)\n\
+  %b = call #{h_sibling}(%a)\n\
+  %c = %b |> #{h_from}\n\
+  %d = slice.map #{h_sibling}(%c)\n\
+  ret %d\n\
+}}\n"
+        );
+        std::fs::write(&f, &src_both).unwrap();
+        set_mode_0600(&f);
+
+        // 1. Abbreviated 8-hex and 16-hex `--from` or `--to` MUST fail closed with
+        //    `E_PROPAGATE_ABBREVIATED_HASH` without touching any file!
+        for (bad_from, bad_to) in [
+            (&h_from[..8], h_to),
+            (&h_from[..16], h_to),
+            (h_from.as_str(), &h_to[..8]),
+            (h_from.as_str(), &h_to[..16]),
+        ] {
+            for apply in [false, true] {
+                let err = run_propagate_hash(&PropagateHashArgs {
+                    ns_path: ns_path.clone(),
+                    from_hash: bad_from.to_string(),
+                    to_hash: bad_to.to_string(),
+                    dir_path: src_dir.clone(),
+                    apply,
+                })
+                .expect_err("abbreviated --from/--to MUST fail closed");
+                assert_eq!(err.code, E_PROPAGATE_ABBREVIATED_HASH);
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), ns_valid);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), src_both);
+
+        // 2. Abbreviated `#<16-hex>` call/pipe/slice.map site matching prefix of `--from` MUST
+        //    fail closed with `E_PROPAGATE_ABBREVIATED_HASH` without modifying any file!
+        for abbrev_site in [
+            format!("  %r = call #{}(%x)\n", &h_from[..16]),
+            format!("  %r = %x |> #{}\n", &h_from[..16]),
+            format!("  %r = slice.map #{}(%x)\n", &h_from[..16]),
+        ] {
+            let src_abbrev = format!("fn c(%x: i64) -> i64 {{\n{abbrev_site}  ret %r\n}}\n");
+            std::fs::write(&f, &src_abbrev).unwrap();
+            set_mode_0600(&f);
+            for apply in [false, true] {
+                let err = run_propagate_hash(&PropagateHashArgs {
+                    ns_path: ns_path.clone(),
+                    from_hash: h_from.clone(),
+                    to_hash: h_to.to_string(),
+                    dir_path: src_dir.clone(),
+                    apply,
+                })
+                .expect_err("abbreviated source call-site prefix match MUST fail closed");
+                assert_eq!(err.code, E_PROPAGATE_ABBREVIATED_HASH);
+                assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), ns_valid);
+                assert_eq!(std::fs::read_to_string(&f).unwrap(), src_abbrev);
+            }
+        }
+
+        // 3. Abbreviated `<16-hex>` manifest binding matching prefix of `--from` MUST fail closed
+        //    with `E_PROPAGATE_ABBREVIATED_HASH` without modifying any file!
+        std::fs::write(&f, &src_both).unwrap();
+        set_mode_0600(&f);
+        let ns_abbrev = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "schema": NAMESPACE_MANIFEST_SCHEMA,
+                "bindings": {
+                    "fn_abbrev": { "hash": &h_from[..16], "history": [] }
+                }
+            }))
+            .unwrap()
+        );
+        std::fs::write(&ns_path, &ns_abbrev).unwrap();
+        set_mode_0600(&ns_path);
+        for apply in [false, true] {
+            let err = run_propagate_hash(&PropagateHashArgs {
+                ns_path: ns_path.clone(),
+                from_hash: h_from.clone(),
+                to_hash: h_to.to_string(),
+                dir_path: src_dir.clone(),
+                apply,
+            })
+            .expect_err("abbreviated manifest binding matching --from prefix MUST fail closed");
+            assert_eq!(err.code, E_PROPAGATE_ABBREVIATED_HASH);
+            assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), ns_abbrev);
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), src_both);
+        }
+
+        // 4. Two distinct 64-hex hashes sharing their first 32 hex chars:
+        //    ONLY exact `h_from` is rewritten to `h_to`; `h_sibling` is 100% UNTOUCHED in BOTH
+        //    `noble-ns.json` AND `.nssa`!
+        std::fs::write(&ns_path, &ns_valid).unwrap();
+        set_mode_0600(&ns_path);
+        let applied = run_propagate_hash(&PropagateHashArgs {
+            ns_path: ns_path.clone(),
+            from_hash: h_from.clone(),
+            to_hash: h_to.to_string(),
+            dir_path: src_dir,
+            apply: true,
+        })
+        .expect("exact 64-hex propagation with 32-char-shared sibling MUST succeed");
+        assert_eq!(applied["applied"], true);
+        assert_eq!(applied["namespace_updates_count"], 1);
+        assert_eq!(applied["site_replacements_count"], 2);
+
+        let ns_after: NamespaceManifest =
+            serde_json::from_str(&std::fs::read_to_string(&ns_path).unwrap()).unwrap();
+        assert_eq!(ns_after.bindings["fn_target"].hash, h_to);
+        assert_eq!(ns_after.bindings["fn_target"].history, vec![h_from.clone()]);
+        assert_eq!(
+            ns_after.bindings["fn_sibling"].hash, h_sibling,
+            "distinct 64-hex sibling sharing 32-char prefix MUST remain 100% untouched"
+        );
+        assert!(ns_after.bindings["fn_sibling"].history.is_empty());
+
+        let src_after = std::fs::read_to_string(&f).unwrap();
+        assert!(src_after.contains(&format!("call #{h_to}(%x)")));
+        assert!(src_after.contains(&format!("|> #{h_to}")));
+        assert!(src_after.contains(&format!("call #{h_sibling}(%a)")));
+        assert!(src_after.contains(&format!("slice.map #{h_sibling}(%c)")));
+        assert!(!src_after.contains(&h_from));
+    }
+
+    #[test]
+    fn r49_p2_1_namespace_manifest_rejects_unknown_fields_and_wrong_schema() {
+        let tmp = TempDirGuard::new("noble_r49_p2_1_ns_schema").unwrap();
+        let src_dir = tmp.path.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let h_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let f = src_dir.join("caller.nssa");
+        let orig_src = format!("fn c(%x: i64) -> i64 {{\n  %r = call #{h_old}(%x)\n  ret %r\n}}\n");
+        std::fs::write(&f, &orig_src).unwrap();
+        set_mode_0600(&f);
+
+        let ns_path = tmp.path.join("noble-ns.json");
+
+        // 1. Unknown top-level field MUST fail closed with `E_NAMESPACE_INVALID`.
+        let unknown_top = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "schema": NAMESPACE_MANIFEST_SCHEMA,
+                "bindings": { "k": { "hash": h_old, "history": [] } },
+                "unexpected_top_field": true
+            }))
+            .unwrap()
+        );
+        std::fs::write(&ns_path, &unknown_top).unwrap();
+        set_mode_0600(&ns_path);
+        for apply in [false, true] {
+            let err = run_propagate_hash(&PropagateHashArgs {
+                ns_path: ns_path.clone(),
+                from_hash: h_old.to_string(),
+                to_hash: h_new.to_string(),
+                dir_path: src_dir.clone(),
+                apply,
+            })
+            .expect_err("unknown top-level field in noble-ns.json MUST fail closed");
+            assert_eq!(err.code, "E_NAMESPACE_INVALID");
+            assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), unknown_top);
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), orig_src);
+        }
+
+        // 2. Unknown field inside `NamespaceBinding` MUST fail closed with `E_NAMESPACE_INVALID`.
+        let unknown_binding = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "schema": NAMESPACE_MANIFEST_SCHEMA,
+                "bindings": {
+                    "k": { "hash": h_old, "history": [], "unexpected_binding_field": 42 }
+                }
+            }))
+            .unwrap()
+        );
+        std::fs::write(&ns_path, &unknown_binding).unwrap();
+        set_mode_0600(&ns_path);
+        for apply in [false, true] {
+            let err = run_propagate_hash(&PropagateHashArgs {
+                ns_path: ns_path.clone(),
+                from_hash: h_old.to_string(),
+                to_hash: h_new.to_string(),
+                dir_path: src_dir.clone(),
+                apply,
+            })
+            .expect_err("unknown binding field in noble-ns.json MUST fail closed");
+            assert_eq!(err.code, "E_NAMESPACE_INVALID");
+            assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), unknown_binding);
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), orig_src);
+        }
+
+        // 3. Missing `schema` MUST fail closed with `E_NAMESPACE_INVALID`.
+        let missing_schema = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "bindings": { "k": { "hash": h_old, "history": [] } }
+            }))
+            .unwrap()
+        );
+        std::fs::write(&ns_path, &missing_schema).unwrap();
+        set_mode_0600(&ns_path);
+        for apply in [false, true] {
+            let err = run_propagate_hash(&PropagateHashArgs {
+                ns_path: ns_path.clone(),
+                from_hash: h_old.to_string(),
+                to_hash: h_new.to_string(),
+                dir_path: src_dir.clone(),
+                apply,
+            })
+            .expect_err("missing schema in noble-ns.json MUST fail closed");
+            assert_eq!(err.code, "E_NAMESPACE_INVALID");
+            assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), missing_schema);
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), orig_src);
+        }
+
+        // 4. Wrong/unsupported `schema` MUST fail closed with `E_NS_SCHEMA_UNSUPPORTED`.
+        for bad_schema in ["noble-namespace/v2", "noble-namespace/v0", ""] {
+            let wrong_schema = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json!({
+                    "schema": bad_schema,
+                    "bindings": { "k": { "hash": h_old, "history": [] } }
+                }))
+                .unwrap()
+            );
+            std::fs::write(&ns_path, &wrong_schema).unwrap();
+            set_mode_0600(&ns_path);
+            for apply in [false, true] {
+                let err = run_propagate_hash(&PropagateHashArgs {
+                    ns_path: ns_path.clone(),
+                    from_hash: h_old.to_string(),
+                    to_hash: h_new.to_string(),
+                    dir_path: src_dir.clone(),
+                    apply,
+                })
+                .expect_err("unsupported namespace manifest schema MUST fail closed");
+                assert_eq!(err.code, E_NS_SCHEMA_UNSUPPORTED);
+                assert_eq!(std::fs::read_to_string(&ns_path).unwrap(), wrong_schema);
+                assert_eq!(std::fs::read_to_string(&f).unwrap(), orig_src);
+            }
+        }
     }
 }
