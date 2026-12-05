@@ -128,6 +128,9 @@ describe('noble-lang.org WASM Studio static site build', () => {
         '/demos/dashboard/index.html',
         '/demos/rwkv/index.html',
         '/demos/game/index.html',
+        '/join/index.html',
+        '/join/tab-mesh.mjs',
+        '/os_cont_suspend.nssa',
         '/store/index.json',
       ]) {
         const res = await fetch(`${base}${ep}`);

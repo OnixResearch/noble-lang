@@ -28,7 +28,10 @@ export const STUDIO_STATIC_FILES = [
   'unikernel.html',
   'studio.mjs',
   'nssa-to-wasm.mjs',
+  'pure-os-wasm-peer.mjs',
   'noble-vm.mjs',
+  'join/index.html',
+  'join/tab-mesh.mjs',
   'protocols/resp.mjs',
   'noble-http.wasm',
   'noble-resp.wasm',
@@ -69,6 +72,11 @@ export const SHARED_RUNTIME_ASSETS = [
     subtreeRel: 'tools/noble-spec-dossier',
     fileRel: 'blake3.mjs',
     outRel: 'noble-spec-dossier/blake3.mjs',
+  },
+  {
+    subtreeRel: 'kernels/os',
+    fileRel: 'os_cont_suspend.nssa',
+    outRel: 'os_cont_suspend.nssa',
   },
 ];
 
