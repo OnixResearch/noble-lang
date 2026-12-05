@@ -1,0 +1,241 @@
+// Round 4 Track 5: Pure Noble SSA WASI Preview-1 Capability Sandbox Bridge (`os_wasi_cap_bridge_exec`)
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (zero Clang/LLVM,
+// <= 4,096 B `.text` — single 4 KiB W^X RX page) and independently verified down to exact
+// loader-view machine bytes by `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid --fresh`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %tbl : u8* (2048 B, writable) — WASI sandbox state & 16-slot FD capability table
+//   rsi = %io  : u8* (128 B, writable)  — [0..64) req/resp u64 words, [64..128) ASCII path buf
+//   rdx = %op  : i64                    — 1=WASI_OPEN_FD, 2=WASI_FD_RW, 3=WASI_PATH_OPEN, 4=WASI_PROC_EXIT
+//   rcx = %arg : i64                    — op 2: right (1=READ, 2=WRITE); op 4: exit_code
+//   rax = ret  : i64                    — WASI Preview-1 errno (0=ESUCCESS, 2=EACCES, 8=EBADF, 28=EINVAL, 76=ENOTCAPABLE)
+//
+// `%tbl` layout (2048 B):
+//   Header [0..64):
+//     [0..8)   exited            : u64 (0 or 1; once 1, all subsequent syscalls fail closed with 2 EACCES)
+//     [8..16)  exit_code         : u64
+//     [16..24) byte_quota        : u64
+//     [24..32) bytes_used        : u64
+//     [32..40) syscalls_allowed  : u64
+//     [40..48) syscalls_denied   : u64
+//     [48..56) traversal_blocked : u64
+//     [56..64) reserved          : u64
+//   FD Table [64..576): 16 entries x 32 B (`base = 64 + fd * 32`):
+//     +0  open        : u64 (0 or 1)
+//     +8  scheme_id   : u64 (0=tty, 1=sys, 6=fs)
+//     +16 rights_mask : u64 (bitmask <= 7: 1=READ, 2=WRITE, 4=STAT)
+//     +24 offset      : u64
+@pre writable_const 0 2048
+@pre writable_const 1 128
+fn os_wasi_cap_bridge_exec(buf.u8 %tbl, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c64 = const 64
+  %c480 = const 480
+
+  %p_open = i64.add %tbl, %c64
+  %p_scheme = i64.add %tbl, 72
+  %p_rights = i64.add %tbl, 80
+  %p_off = i64.add %tbl, 88
+  %p_path = i64.add %io, %c64
+
+  let mut %ret_err = const 28
+
+  %exited = buf.load.u64 %tbl, %c0
+  if %exited {
+    %ret_err = copy %c2
+  } else {
+    %is_op1 = i64.eq %op, %c1
+    if %is_op1 {
+      // OP 1: WASI_OPEN_FD — io[0]=fd (0..15), io[8]=scheme_id, io[16]=rights (<= 7)
+      %fd = buf.load.u64 %io, %c0
+      %scheme = buf.load.u64 %io, %c8
+      %rights = buf.load.u64 %io, %c16
+      %fd_ok = i64.ult %fd, %c16
+      %rt_ok = i64.ule %rights, %c7
+      %ok1 = i64.and %fd_ok, %rt_ok
+      if %ok1 {
+        %sh1 = i64.shl %fd, %c5
+        %slot1 = i64.and %sh1, %c480
+        buf.store.u64 %p_open, %slot1, %c1
+        buf.store.u64 %p_scheme, %slot1, %scheme
+        buf.store.u64 %p_rights, %slot1, %rights
+        buf.store.u64 %p_off, %slot1, %c0
+        %ret_err = copy %c0
+      } else {
+      }
+    } else {
+      %is_op2 = i64.eq %op, %c2
+      if %is_op2 {
+        // OP 2: WASI_FD_RW — %arg: 1=READ, 2=WRITE; io[0]=fd, io[8]=req_bytes (<= 4096)
+        %is_rd = i64.eq %arg, %c1
+        %is_wr = i64.eq %arg, %c2
+        %arg_ok = i64.or %is_rd, %is_wr
+        %req_b = buf.load.u64 %io, %c8
+        %len_ok = i64.ule %req_b, 4096
+        %basic_ok = i64.and %arg_ok, %len_ok
+        if %basic_ok {
+          %ret_err = copy %c8
+          %fd2 = buf.load.u64 %io, %c0
+          %fd2_ok = i64.ult %fd2, %c16
+          if %fd2_ok {
+            %sh2 = i64.shl %fd2, %c5
+            %slot2 = i64.and %sh2, %c480
+            %f_open = buf.load.u64 %p_open, %slot2
+            %is_open = i64.eq %f_open, %c1
+            if %is_open {
+              %f_rights = buf.load.u64 %p_rights, %slot2
+              %has_rt = i64.and %f_rights, %arg
+              if %has_rt {
+                %ret_err = copy %c2
+                %quota = buf.load.u64 %tbl, %c16
+                %used = buf.load.u64 %tbl, %c24
+                %used_le = i64.ule %used, %quota
+                if %used_le {
+                  %rem = i64.sub %quota, %used
+                  %fits = i64.ule %req_b, %rem
+                  if %fits {
+                    %new_used = i64.add %used, %req_b
+                    buf.store.u64 %tbl, %c24, %new_used
+                    %cur_off = buf.load.u64 %p_off, %slot2
+                    %new_off = i64.add %cur_off, %req_b
+                    buf.store.u64 %p_off, %slot2, %new_off
+                    %f_scheme = buf.load.u64 %p_scheme, %slot2
+                    buf.store.u64 %io, %c32, %f_scheme
+                    %ret_err = copy %c0
+                  } else {
+                  }
+                } else {
+                }
+              } else {
+                %ret_err = const 76
+              }
+            } else {
+            }
+          } else {
+          }
+        } else {
+        }
+      } else {
+        %is_op3 = i64.eq %op, 3
+        if %is_op3 {
+          // OP 3: WASI_PATH_OPEN — io[0]=dir_fd, io[8]=req_rights (<=7), io[16]=path_len (1..=64), io[24]=new_fd
+          %dir_fd = buf.load.u64 %io, %c0
+          %req_rt = buf.load.u64 %io, %c8
+          %plen = buf.load.u64 %io, %c16
+          %new_fd = buf.load.u64 %io, %c24
+
+          %rt3_ok = i64.ule %req_rt, %c7
+          %pl_lo = i64.ule %c1, %plen
+          %pl_hi = i64.ule %plen, %c64
+          %nfd_ok = i64.ult %new_fd, %c16
+          %p_ok1 = i64.and %rt3_ok, %pl_lo
+          %p_ok = i64.and %p_ok1, %nfd_ok
+          if %pl_hi {
+            if %p_ok {
+              %ret_err = copy %c8
+              %dfd_ok = i64.ult %dir_fd, %c16
+              if %dfd_ok {
+                %sh3 = i64.shl %dir_fd, %c5
+                %slot3 = i64.and %sh3, %c480
+                %d_open = buf.load.u64 %p_open, %slot3
+                %d_is_open = i64.eq %d_open, %c1
+                if %d_is_open {
+                  %d_scheme = buf.load.u64 %p_scheme, %slot3
+                  %is_fs = i64.eq %d_scheme, %c6
+                  %d_rights = buf.load.u64 %p_rights, %slot3
+                  %sub_rt = i64.and %req_rt, %d_rights
+                  %mono_ok = i64.eq %sub_rt, %req_rt
+                  %cap_ok = i64.and %is_fs, %mono_ok
+                  if %cap_ok {
+                    // Scan ALL path_len bytes in io[64..64+path_len):
+                    // Reject leading '/' (0x2F), ANY '..' (0x2E, 0x2E), or NUL (0x00)
+                    let mut %bad = copy %c0
+                    let mut %prev_dot = copy %c0
+                    %b0 = buf.load.u8 %p_path, %c0
+                    %is_slash0 = i64.eq %b0, 47
+                    if %is_slash0 {
+                      %bad = copy %c1
+                    } else {
+                    }
+                    for %i in 0..%plen {
+                      %ch = buf.load.u8 %p_path, %i
+                      %is_nul = i64.eq %ch, %c0
+                      if %is_nul {
+                        %bad = copy %c1
+                      } else {
+                      }
+                      %is_dot = i64.eq %ch, 46
+                      if %is_dot {
+                        if %prev_dot {
+                          %bad = copy %c1
+                        } else {
+                        }
+                        %prev_dot = copy %c1
+                      } else {
+                        %prev_dot = copy %c0
+                      }
+                    }
+                    if %bad {
+                      %tb0 = buf.load.u64 %tbl, %c48
+                      %tb1 = i64.add %tb0, %c1
+                      buf.store.u64 %tbl, %c48, %tb1
+                      %ret_err = copy %c2
+                    } else {
+                      %sh_n = i64.shl %new_fd, %c5
+                      %slot_n = i64.and %sh_n, %c480
+                      buf.store.u64 %p_open, %slot_n, %c1
+                      buf.store.u64 %p_scheme, %slot_n, %c6
+                      buf.store.u64 %p_rights, %slot_n, %req_rt
+                      buf.store.u64 %p_off, %slot_n, %c0
+                      buf.store.u64 %io, %c32, %new_fd
+                      %ret_err = copy %c0
+                    }
+                  } else {
+                    %ret_err = const 76
+                  }
+                } else {
+                }
+              } else {
+              }
+            } else {
+            }
+          } else {
+          }
+        } else {
+          %is_op4 = i64.eq %op, 4
+          if %is_op4 {
+            // OP 4: WASI_PROC_EXIT — %arg = exit_code
+            buf.store.u64 %tbl, %c0, %c1
+            buf.store.u64 %tbl, %c8, %arg
+            %ret_err = copy %c0
+          } else {
+          }
+        }
+      }
+    }
+  }
+
+  if %ret_err {
+    %dn = buf.load.u64 %tbl, %c40
+    %dn_n = i64.add %dn, %c1
+    buf.store.u64 %tbl, %c40, %dn_n
+  } else {
+    %al = buf.load.u64 %tbl, %c32
+    %al_n = i64.add %al, %c1
+    buf.store.u64 %tbl, %c32, %al_n
+  }
+  ret %ret_err
+}

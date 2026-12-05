@@ -1,0 +1,101 @@
+{
+  "schema": "noble-r4-wasi-compat-sip-receipt/v1",
+  "status": "verified",
+  "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "total_elapsed_ms": 594694.56,
+  "stage1_pcc_proof": {
+    "ssa_path": "kernels/os/os_wasi_cap_bridge.nssa",
+    "fn_name": "os_wasi_cap_bridge_exec",
+    "c_lines": 0,
+    "clang_invocations": 0,
+    "linked_text_len_bytes": 4023,
+    "single_wx_page_ok": true,
+    "stmt_count": 157,
+    "frame_bytes": 848,
+    "static_stack_bound_bytes": 856,
+    "ssa_blake3": "e372806b729e246b5cb072ac6023335a187c0038f629f297a3df222171f3adea",
+    "raw_linked_text_blake3": "a20c3061b249266f00414a9c50cb46f15491ffcaf28ff89612662d0da27f2ee3",
+    "linked_text_blake3": "e9beb0a73cb53d5d50d945f44a73eee22d734aba94a80fb203dd2c6e400a3290",
+    "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "lean_ms": 9072,
+    "entry_pre_nonvacuous_verified": true,
+    "inclusive_resource_verified": true,
+    "nanoda_passed": true,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_ms": 7427,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 268979,
+    "tamper_negative_control": {
+      "bit_flip_offset_in_text": 2011,
+      "verified": false,
+      "error_code": "E_PCC_SW_BYTES_MISMATCH"
+    }
+  },
+  "stage2_zen5_prot_none_fuzz": {
+    "total_calls": 5000,
+    "mismatches": 0,
+    "sigsegv_count": 0,
+    "hi_guard_calls": 2500,
+    "lo_guard_calls": 2500,
+    "elapsed_ms": 22.27,
+    "errno_counts": {
+      "0": 358,
+      "2": 3483,
+      "8": 503,
+      "28": 616,
+      "76": 40
+    },
+    "op_counts": {
+      "1": 1195,
+      "2": 1813,
+      "3": 1484,
+      "4": 321,
+      "other": 187
+    }
+  },
+  "stage3_live_wasi_sip_guests": {
+    "runner": "tools/noble-sandbox/wasi-sip-runner.mjs",
+    "elapsed_ms": 13.32,
+    "benign_guest": {
+      "wasm_bytes": 327,
+      "stdout": "hello from WASI in Noble OS\n",
+      "opened_fd": 4,
+      "exit_code": 0,
+      "bytes_used": 28,
+      "syscalls_allowed": 5,
+      "syscalls_denied": 0,
+      "post_exit_fail_closed_errno": 2
+    },
+    "hostile_traversal_guest": {
+      "wasm_bytes": 264,
+      "attack_path": "../etc/passwd",
+      "errno": 2,
+      "traversal_blocked": 1,
+      "syscalls_denied": 1
+    },
+    "hostile_readonly_write_guest": {
+      "wasm_bytes": 260,
+      "target_fd": 3,
+      "errno": 76,
+      "bytes_used": 0,
+      "syscalls_denied": 1
+    },
+    "hostile_quota_bomb_guest": {
+      "wasm_bytes": 249,
+      "attempted_bytes": 2048,
+      "byte_quota": 256,
+      "errno": 2,
+      "bytes_used": 0,
+      "syscalls_denied": 1
+    }
+  },
+  "hygiene": {
+    "leaked_proofs_oleans": 0,
+    "host_local_paths_in_receipt": 0
+  }
+}
