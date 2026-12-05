@@ -1,0 +1,112 @@
+{
+  "schema": "noble-browser-kvm-bridge-receipt/v1",
+  "milestone": "ROUND2-TRACK4-BROWSER-KVM-BRIDGE",
+  "status": "passed",
+  "c_lines": 0,
+  "clang_invocations": 0,
+  "lld_invocations": 0,
+  "wasm_ld_invocations": 0,
+  "verification_tier": "T1_NATIVE_BYTES_KVM_BRIDGED_TO_T2_PORTABLE_BYTECODE_WASM32",
+  "residual_assumptions": [
+    "Browser/Bun WebAssembly runtime executing PureNobleWasmPeer is outside the Lean TCB (T2_PORTABLE_BYTECODE).",
+    "QEMU 11.1.2 KVM VMM, VirtIO-net PCI device emulation, and the Bun WebSocket/L2 relay process are host transport infrastructure outside the Lean TCB.",
+    "In NOS-4 build-pure-noble-os --virtio, the 2.4 KiB KVM VirtIO-net RX trampoline validates L2/L3/L4 via Lean-proved os_net_frame_exec plus NMSH magic/version/length; WS->KVM capability authorization (0x01 KV_SET -> ERR_CAP_DENIED -30) is enforced fail-closed by ws-udp-mesh-bridge.mjs (matching Lean-proved os_mesh_proto_exec), while in-guest os_mesh_proto_exec is independently verified via KVM mesh deny and wasm32 PureNobleWasmPeer.handleMeshPacket.",
+    "NOS-4 KVM mesh migrate emits a compact 24-byte header-only NMSH v1 MIGRATE frame (payload_len=0) after transitioning local SIP 0 to TRANSFERRED; PureNobleWasmPeer authenticates the wire header via WASM os_mesh_proto_exec, admits the SIP via WASM os_sip_exec_step with the exact KVM ps-verified world_steps count, and returns 0x87 SPAWN_OK over WebSocket -> VirtIO-net."
+  ],
+  "kvm_vm": {
+    "vmm": "qemu-11.1.2-kvm",
+    "transport": "virtio-net-pci-modern-socket-l2-eth-ipv4-rfc1071-udp-4242-nmsh-v1",
+    "verified_noble_os_bytes": 48444,
+    "verified_kernels_count": 10,
+    "trampoline_bytes": 2497,
+    "verified_code_pct": 95.098,
+    "raw_linked_text_blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191",
+    "elf_blake3": "d9eb91665d9ec5baac96085caaf776e852aed18aac5246a9510b6a597c7164bd",
+    "boot_ms": 99.665,
+    "boot_banner": "NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8",
+    "shutdown_exit_code": 0
+  },
+  "wasm32_peer": {
+    "kernel_count": 8,
+    "wasm_byte_length": 13214,
+    "wasm_blake3": "de3eac0ac66f98fcf1513ec1caac24e066fe0937e94f5becf4cf4c82b51e770e",
+    "compile_ms": 13.705,
+    "boot_banner": "NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8"
+  },
+  "bridge": {
+    "http_root_served_pure_os_mesh_html": true,
+    "http_root_bytes": 32315,
+    "mesh_udp_port": 4242,
+    "kvm_learned_mac": "52:54:00:12:34:01",
+    "kvm_learned_ip": "10.42.0.1",
+    "bridge_mac": "52:54:00:12:34:02",
+    "bridge_ip": "10.42.0.2",
+    "stats": {
+      "wsConnectionsTotal": 1,
+      "wsToKvmPackets": 4,
+      "wsToKvmBytes": 166,
+      "kvmToWsPackets": 5,
+      "kvmToWsBytes": 156,
+      "udpRxPackets": 1,
+      "udpTxPackets": 1,
+      "capDeniedPackets": 1,
+      "badHeaderPackets": 0,
+      "ethernetFramesRx": 5,
+      "ethernetFramesTx": 5
+    }
+  },
+  "live_cross_isa_wire_checks": {
+    "ws_ping": {
+      "opcode_tx": 1,
+      "opcode_rx": 129,
+      "seq": 101,
+      "reply": "PONG",
+      "rtt_ms": 0.968
+    },
+    "ws_kv_set_and_get": {
+      "key": "ws_bridge_k",
+      "value": "wasm32_kvm_live",
+      "kv_set_reply": "KV_OK",
+      "kv_set_rtt_ms": 0.252,
+      "kvm_serial_get_output": "KV_OK wasm32_kvm_live",
+      "kv_get_reply": "KV_OK wasm32_kvm_live",
+      "kv_get_rtt_ms": 0.225
+    },
+    "fail_closed_cap_control": {
+      "attempted_opcode": 3,
+      "attempted_cap_mask_hex": "0x01",
+      "ws_rejection_reply": "ERR_CAP_DENIED (-30)",
+      "ws_rejection_rtt_ms": 0.041,
+      "kvm_serial_get_evil_key": "KV_MISS",
+      "kvm_in_guest_mesh_deny": "ERR_CAP_DENIED",
+      "wasm_local_handle_rc": -30
+    },
+    "live_kvm_to_wasm_sip_migration": {
+      "kvm_ps_before": "PS OK a=1 h=0 m=0 s=1 w=2",
+      "kvm_migrate_output": "MESH_OK MESH_NET_RX op=0x87 SPAWN_OK",
+      "kvm_ps_after": "PS OK a=1 h=0 m=1 s=3 w=2",
+      "kvm_post_migrate_step": "ERR_SIP_TRANSFERRED",
+      "zero_split_brain_verified": true,
+      "wire_migrate_opcode_rx": 7,
+      "wire_migrate_cap_mask_hex": "0x1f",
+      "wire_migrate_seq": 1,
+      "wire_ack_opcode_tx": 135,
+      "wasm_admitted_slot": 1,
+      "wasm_admitted_state": "RUNNING",
+      "preserved_world0": 7,
+      "preserved_world_steps": 2,
+      "wasm_resumed_world0": 107,
+      "wasm_resumed_world_steps": 3,
+      "wasm_handle_ms": 0.51,
+      "end_to_end_migrate_rtt_ms": 39.346
+    },
+    "direct_udp_ping": {
+      "opcode_tx": 1,
+      "opcode_rx": 129,
+      "seq": 201,
+      "reply": "PONG",
+      "rtt_ms": 0.593
+    }
+  },
+  "total_wall_ms": 237.379
+}
