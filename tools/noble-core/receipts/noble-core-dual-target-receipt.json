@@ -1,0 +1,184 @@
+{
+  "schema_version": "noble-core-dual-target-receipt/v1",
+  "generated_at_utc": "2026-12-05T13:18:33.650Z",
+  "verification_tiers": {
+    "x86_64": "T1_NATIVE_BYTES",
+    "wasm32": "T2_PORTABLE_BYTECODE"
+  },
+  "pipeline": "Noble Core (.ncore, import + call_sw) -> StoreWorld (.nssa) -> [T1 x86_64 ELF64 (Lean 4.35 + nanoda_bin 8 MiB + leanchecker-paranoid --fresh) || T2 wasm32 (WebAssembly.validate)] -> 5,000-call Cross-ISA Bit-Exact Differential Parity",
+  "source_files": {
+    "cli": "tools/noble-core/noble-core-cli.mjs",
+    "callee_example": "tools/noble-core/examples/os_cap_policy.ncore",
+    "service_example": "tools/noble-core/examples/os_mesh_service.ncore",
+    "verifier": "tools/noble-core/verify-core-dual-target.mjs"
+  },
+  "toolchain": {
+    "lean_version": "4.35.0",
+    "independent_kernels": [
+      "nanoda_bin (strict 8 MiB stack)",
+      "leanchecker-paranoid --fresh"
+    ],
+    "clang_used": false,
+    "llvm_used": false,
+    "wasm_ld_used": false,
+    "zero_c_code": true,
+    "zero_npm_deps": true
+  },
+  "stage1_callee_registration": {
+    "fn_name": "os_cap_policy_exec",
+    "core_blake3": "b961aa1f4c17067d56aaea6301374e6d926fdd716174305cba3164bf5b0a88b4",
+    "nssa_blake3": "2af2d0a1ffd820908c548b311c193b087547d49a79a7999d233216b3b1a3e905",
+    "raw_text_blake3": "4952e332b5b37a3db14c688bf38bd963f8c016154d42140c7ed5eda0fe3fa7e4",
+    "store_index_blake3": "f3148eb16a917dd5b66fa3f525d5958adcf92abf52989d130150ecc618b881d4",
+    "x86_64_text_bytes": 3833,
+    "frame_bytes": 832,
+    "static_stack_bound_bytes": 840,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "sorry_count": 0,
+    "lean_ms": 6399,
+    "nanoda_ms": 5851,
+    "nanoda_declarations_checked": 5503,
+    "nanoda_stack_size_bytes": 8388608,
+    "leanchecker_paranoid_ms": 250018,
+    "total_pcc_ms": 507318,
+    "frontend_negative_controls": {
+      "unresolved_import": "E_CORE_IMPORT_UNRESOLVED",
+      "undeclared_callee": "E_CORE_UNDECLARED_CALLEE",
+      "call_sw_arity_overflow": "E_CORE_CALL_SW_ARITY",
+      "non_pod_pointer": "E_CORE_NON_POD_FIELD",
+      "unbounded_loop": "E_CORE_UNBOUNDED_LOOP"
+    }
+  },
+  "stage2_dual_target_build": {
+    "manifest": {
+      "schema_version": "noble-core-dual-manifest/v1",
+      "fn_name": "os_mesh_service_exec",
+      "core_blake3": "20295e152768df96b64bcfa908409690a7c3e2c56886235798ae9f26211427b2",
+      "core_alpha_blake3": "7e676d9ee4ce7eb98f0308c0ee3c4f0a4ffd056257049a1bbbe81ce9fb984e8f",
+      "nssa_blake3": "66c49a7e559cc83e24b671c392d24a76e0daaf7d36a4d4e742bcf4629e2272ac",
+      "imports": [
+        {
+          "callee_name": "os_cap_policy_exec",
+          "from": "tools/noble-core/examples/os_cap_policy.ncore",
+          "raw_text_blake3": "4952e332b5b37a3db14c688bf38bd963f8c016154d42140c7ed5eda0fe3fa7e4"
+        }
+      ],
+      "call_sites": [
+        {
+          "id": 0,
+          "callee_name": "os_cap_policy_exec",
+          "raw_text_blake3": "4952e332b5b37a3db14c688bf38bd963f8c016154d42140c7ed5eda0fe3fa7e4",
+          "arity": 4
+        },
+        {
+          "id": 1,
+          "callee_name": "os_cap_policy_exec",
+          "raw_text_blake3": "4952e332b5b37a3db14c688bf38bd963f8c016154d42140c7ed5eda0fe3fa7e4",
+          "arity": 4
+        },
+        {
+          "id": 2,
+          "callee_name": "os_cap_policy_exec",
+          "raw_text_blake3": "4952e332b5b37a3db14c688bf38bd963f8c016154d42140c7ed5eda0fe3fa7e4",
+          "arity": 4
+        }
+      ],
+      "x86_64_text_bytes": 6425,
+      "x86_64_caller_bytes": 2589,
+      "x86_64_linked_text_blake3": "c21dbdae934a5df0e83f43a071d0f66dc2a240db5f6ad9fda6a61191907b202e",
+      "x86_64_raw_linked_text_blake3": "318ddeeeeba3a12d4babb7465c7f8f17e2b287b1178e27f203a1290f7c9f6253",
+      "x86_64_elf_blake3": "3f33075a2016fb899470048d928408cbe495d56620645c5f264d5b8f1686207c",
+      "x86_64_frame_bytes": 496,
+      "x86_64_static_stack_bound_bytes": 1352,
+      "x86_64_lower_ms": 19,
+      "wasm32_bytes": 2328,
+      "wasm32_blake3": "609678954a48acab165d6d5e5426fcb85cdd93660da9457714bd15f1c648b3c3",
+      "wasm32_valid": true,
+      "wasm32_exports": [
+        "memory",
+        "os_cap_policy_exec",
+        "os_mesh_service_exec"
+      ],
+      "wasm32_compile_ms": 5.572,
+      "pcc_verified": true,
+      "pcc": {
+        "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+        "stmt_blake3": "69b53db1b3b226cde60c6f3f0deadd84bbee0b6231c8537155d0d6d8eaed27af",
+        "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "sorry_count": 0,
+        "entry_pre_nonvacuous_verified": true,
+        "inclusive_resource_verified": true,
+        "lean_ms": 7120,
+        "leanexport_ms": 3150,
+        "leanexport_blake3": "058af151ab37d17f81f3176ad94912e4a8bc34887ce253025275a5d5a24371aa",
+        "nanoda_passed": true,
+        "nanoda_ms": 10003,
+        "nanoda_declarations_checked": 5533,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanchecker_paranoid_passed": true,
+        "leanchecker_paranoid_ms": 246633,
+        "exported_theorem_roots": [
+          "sw_store_world_pcc_sound",
+          "sw_inclusive_resource_sound",
+          "sw_entry_pre_nonvacuous",
+          "sw_callee_binding_0",
+          "sw_callee_universal_res_0"
+        ],
+        "total_pcc_ms": 269076
+      }
+    },
+    "cli_subprocess_parity": {
+      "nssa_blake3_match": true,
+      "x86_64_linked_text_blake3_match": true,
+      "wasm32_blake3_match": true
+    },
+    "tamper_negative_controls": {
+      "caller_bit_flip": {
+        "relative_text_offset": 1294,
+        "rejected_fail_closed": true,
+        "error_code": "E_PCC_SW_BYTES_MISMATCH"
+      },
+      "embedded_callee_bit_flip": {
+        "relative_text_offset": 2608,
+        "rejected_fail_closed": true,
+        "error_code": "E_PCC_SW_BYTES_MISMATCH"
+      }
+    }
+  },
+  "stage3_cross_isa_differential_5000": {
+    "total_calls": 5000,
+    "x86_hi_flush_calls": 2500,
+    "x86_lo_flush_calls": 2500,
+    "configure_ok": 947,
+    "configure_bad": 131,
+    "gate_allow": 828,
+    "gate_deny": 1874,
+    "gate_rate_limit": 473,
+    "revoke_calls": 437,
+    "invalid_op_rejected": 310,
+    "return_divergences": 0,
+    "io_byte_divergences": 0,
+    "state_byte_divergences": 0,
+    "oracle_mismatches": 0,
+    "bit_identical_all_5000": true,
+    "final_2048b_state_blake3": "249c0df591e4675040218fff42c40e15925ed8555c3199ba5e5053cea5dc960a",
+    "x86_ns_per_call": 252,
+    "wasm_ns_per_call": 185,
+    "total_elapsed_ms": 32.45,
+    "guard_pages_active": true,
+    "big_endian_audit_verified": true
+  },
+  "hygiene": {
+    "zero_oleans_in_proofs_dir": true,
+    "zero_host_local_paths_in_receipt": true
+  }
+}
