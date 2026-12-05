@@ -1,0 +1,76 @@
+{
+  "schema": "noble-nos5-crypto-auth-receipt/v1",
+  "milestone": "NOS-5-Track-3",
+  "status": "passed",
+  "wall_ms": 508148.551,
+  "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "kernel": {
+    "source_relpath": "kernels/os/os_blake3_auth.nssa",
+    "fn_name": "os_blake3_auth_exec",
+    "ssa_blake3": "9d56f4a44925eb4c48629760f34f073402fd363f08091db361fbd58ea61b8665",
+    "caller_len_bytes": 4060,
+    "linked_text_len_bytes": 4060,
+    "fits_single_4k_wx_page": true,
+    "frame_bytes": 736,
+    "static_stack_bound_bytes": 744,
+    "stmt_count": 168,
+    "linked_text_blake3": "51c69b86e2624058ed995cf36ae9a9b8a4a8e381fef55a438a9b4191a3e568b0",
+    "raw_linked_text_blake3": "217e840ec04b6ab47ffb8df0fe87c5198f1dddca5115d8b160760fbc54ea07db",
+    "compile_wall_ms": 2.354,
+    "c_lines": 0,
+    "clang_invocations": 0
+  },
+  "pcc_proof": {
+    "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+    "verified": true,
+    "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+    "stmt_blake3": "a4a53b43a4571a4cf2f235a507895baed50633c2bd39558d387406529fb1a6e7",
+    "elf_blake3": "dfcf50e5685c339db4bb9cdc39d6a58fa1d6f72a7d498083971bceb3326debde",
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "zero_sorry_ax": true,
+    "entry_pre_nonvacuous_verified": true,
+    "inclusive_resource_verified": true,
+    "lean_ms": 8303,
+    "leanexport_ms": 2314,
+    "export_blake3": "3625bede48fd1b217aa9c14c0d7307735138f3990f2b65f2e7413fbc526ded62",
+    "exported_bytes": 57589947,
+    "nanoda_passed": true,
+    "nanoda_ms": 6367,
+    "nanoda_declarations_checked": 5350,
+    "nanoda_stack_size_bytes": 8388608,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 226364,
+    "proof_wall_ms": 499184.993,
+    "tamper_negative_control": {
+      "bit_flipped_offset_in_text": 2030,
+      "rejected_fail_closed": true,
+      "error_code": "E_PCC_SW_BYTES_MISMATCH",
+      "wall_ms": 7945.946
+    }
+  },
+  "live_zen5_silicon": {
+    "execution_mode": "bun_ffi_wx_mmap_prot_none_guards",
+    "total_live_calls": 10000,
+    "hi_guard_calls": 5679,
+    "lo_guard_calls": 4321,
+    "mismatches": 0,
+    "sigsegv_count": 0,
+    "wall_ms": 1012.062,
+    "exhaustive_bit_flip_sweep": {
+      "header_bits_flipped_rejected_minus33": 192,
+      "payload_bits_flipped_rejected_minus33": 512,
+      "mac_bits_flipped_rejected_minus33": 256,
+      "total_bits_tested": 960,
+      "avg_avalanche_bits_of_256": 127.99
+    },
+    "anti_replay_checks_rejected_minus34": 6,
+    "forged_capability_escalation_rejected_minus33": 11,
+    "signed_bad_header_rejected_minus31": 4,
+    "delegation_hop_chain_0_to_8_then_9th_minus32": true,
+    "capsule_tamper_checks_rejected_minus35": 311
+  }
+}
