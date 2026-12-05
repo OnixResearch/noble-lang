@@ -6477,46 +6477,168 @@ fn audit_nos10_pvh_elf(elf_bytes: &[u8], p: &Nos10ElfPayloads<'_>) -> Result<(),
 // 4E. Zero-C11 Bare-Metal UEFI PE32+ Emitter (`--uefi`)
 // ============================================================================
 
-/// Assemble position-independent x86-64 UEFI `efi_main(rcx=ImageHandle, rdx=SystemTable) -> EFI_STATUS`
-/// (MS x64 ABI -> System V AMD64 ABI bridge) calling the embedded `41,219 B` Lean-proved
-/// `os_pure_kernel_step` at `.text + 0x100` (`RVA 0x1100`) with `.data` `os_world` + `io_buf`.
+/// Assemble 100% position-independent x86-64 UEFI `efi_main(rcx=ImageHandle, rdx=SystemTable) -> EFI_STATUS`
+/// (MS x64 ABI -> System V AMD64 ABI bridge) that boots live under real EDK2/OVMF UEFI firmware:
+/// initializes COM1 (`0x3F8`), resolves `.data` `os_world` + `io_buf` via `RIP`-relative `lea`,
+/// invokes the embedded `41,219 B` Lean-proved `os_pure_kernel_step` (`BOOT_INIT` + interactive
+/// COM1 serial shell loop), prints `NOBLE_UEFI_SHUTDOWN`, and powers off cleanly via ACPI S5
+/// (`outw 0x604, 0x2000`) / `SystemTable->RuntimeServices->ResetSystem(EfiResetShutdown=2, 0, 0, NULL)`.
 pub fn assemble_uefi_efi_main() -> Result<Vec<u8>, CallError> {
-    let mut code = Vec::with_capacity(64);
-    // Prologue: save MS x64 callee-saved rdi, rsi + 32 B shadow space + 8 B alignment (total 56 B -> rsp 16B aligned)
-    // push rdi (57); push rsi (56); sub rsp, 40 (48 83 ec 28)
-    code.extend_from_slice(&[0x57, 0x56, 0x48, 0x83, 0xec, 0x28]);
+    let mut a = TrampolineAsm::with_capacity(UEFI_KERNEL_OFFSET_IN_TEXT);
 
-    // lea rdi, [rip + disp32] -> &os_world at UEFI_DATA_RVA
-    let next_rva_rdi = UEFI_TEXT_RVA + (code.len() as u32) + 7;
-    let disp_rdi = (UEFI_DATA_RVA as i64 - next_rva_rdi as i64) as i32;
-    code.extend_from_slice(&[0x48, 0x8d, 0x3d]);
-    code.extend_from_slice(&disp_rdi.to_le_bytes());
+    // 1. Prologue: save MS x64 callee-saved regs (rbx, rbp, rdi, rsi, r12..r15).
+    //    On entry rsp % 16 == 8; 8 pushes -> rsp % 16 == 8; sub rsp, 40 -> rsp % 16 == 0 + 32 B shadow space.
+    a.emit(&[
+        0x53, // push rbx
+        0x55, // push rbp
+        0x57, // push rdi
+        0x56, // push rsi
+        0x41, 0x54, // push r12
+        0x41, 0x55, // push r13
+        0x41, 0x56, // push r14
+        0x41, 0x57, // push r15
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+        0x49, 0x89, 0xd7, // mov r15, rdx (save EFI_SYSTEM_TABLE*)
+        0xfa, // cli (prevent OVMF timer tick from polling COM1)
+        0xfc, // cld (ensure lodsq/lodsb increment rsi)
+    ]);
 
-    // lea rsi, [rip + disp32] -> &io_buf at UEFI_DATA_RVA + 16384
-    let next_rva_rsi = UEFI_TEXT_RVA + (code.len() as u32) + 7;
-    let disp_rsi = ((UEFI_DATA_RVA + 16_384) as i64 - next_rva_rsi as i64) as i32;
-    code.extend_from_slice(&[0x48, 0x8d, 0x35]);
-    code.extend_from_slice(&disp_rsi.to_le_bytes());
+    // 2. RIP-relative pointers to .data: r14 = &os_world, rbp = &io_buf (zero fixed physical addresses!)
+    let next_rva_r14 = UEFI_TEXT_RVA + (a.pos() as u32) + 7;
+    let disp_r14 = (UEFI_DATA_RVA as i64 - next_rva_r14 as i64) as i32;
+    a.emit(&[0x4c, 0x8d, 0x35]); // lea r14, [rip + disp32]
+    a.emit_i32(disp_r14);
 
-    // xor edx, edx (op = 0 BOOT_INIT); xor ecx, ecx (arg = 0)
-    code.extend_from_slice(&[0x31, 0xd2, 0x31, 0xc9]);
+    let next_rva_rbp = UEFI_TEXT_RVA + (a.pos() as u32) + 7;
+    let disp_rbp = ((UEFI_DATA_RVA + 16_384) as i64 - next_rva_rbp as i64) as i32;
+    a.emit(&[0x48, 0x8d, 0x2d]); // lea rbp, [rip + disp32]
+    a.emit_i32(disp_rbp);
 
-    // call rel32 -> UEFI_KERNEL_RVA (`os_pure_kernel_step`)
-    let next_rva_call = UEFI_TEXT_RVA + (code.len() as u32) + 5;
+    // 3. Initialize COM1 (0x3F8, 115200 8N1, FIFO enabled) via compact (dl, al) table
+    a.emit(&[0x48, 0x8d, 0x35, 0, 0, 0, 0]); // lea rsi, [rip + com1_init_tbl]
+    let disp_com1_tbl = a.pos() - 4;
+    a.emit(&[0x66, 0xba, 0x00, 0x03]); // mov dx, 0x0300
+    a.emit(&[0x6a, 0x07, 0x59]); // push 7; pop rcx
+    let com1_loop = a.pos();
+    a.emit(&[0xac, 0x88, 0xc2]); // lodsb; mov dl, al
+    a.emit(&[0xac, 0xee]); // lodsb; out dx, al
+    a.emit_jcc_rel8_to(0xe2, com1_loop)?; // loop com1_loop (exits with rcx == 0!)
+
+    // 4. Boot Init: os_pure_kernel_step(os_world, io_buf, BOOT_INIT=0, arg=0) + drain_tx
+    //    (rcx is already 0 from com1_loop!)
+    a.emit(&[0x31, 0xd2]); // xor edx, edx (op = 0)
+    let call_boot_step = a.emit_call_rel32_placeholder();
+
+    // 5. Main Interactive COM1 Serial Loop (exact parity with PVH trampoline; dh == 0x03 from drain_tx)
+    let main_loop = a.pos();
+    a.emit(&[0x31, 0xdb]); // xor ebx, ebx (rx_len = 0)
+
+    let rx_wait = a.pos();
+    a.emit(&[0xb2, 0xfd, 0xec, 0xa8, 0x01]); // mov dl, 0xfd; in al, dx; test al, 0x01
+    a.emit_jcc_rel8_to(0x74, rx_wait)?; // jz rx_wait
+    a.emit(&[0xb2, 0xf8, 0xec]); // mov dl, 0xf8; in al, dx
+    a.emit(&[0x3c, 0x0d]); // cmp al, '\r'
+    a.emit_jcc_rel8_to(0x74, rx_wait)?; // je rx_wait
+    a.emit(&[0x3c, 0x0a]); // cmp al, '\n'
+    let je_rx_done = a.emit_jcc_rel8_placeholder(0x74); // je rx_done
+    a.emit(&[0x80, 0xfb, 0xff]); // cmp bl, 255
+    a.emit_jcc_rel8_to(0x73, rx_wait)?; // jae rx_wait
+    a.emit(&[0x88, 0x44, 0x1d, 0x08]); // mov [rbp + rbx + 8], al
+    a.emit(&[0xff, 0xc3]); // inc ebx
+    a.emit_jcc_rel8_to(0xeb, rx_wait)?; // jmp rx_wait
+
+    // rx_done:
+    a.patch_rel8_here(je_rx_done)?;
+    a.emit(&[0x48, 0x89, 0x5d, 0x00]); // mov [rbp], rbx (io_buf[0] = rx_len)
+    a.emit(&[0x6a, 0x01, 0x5a]); // push 1; pop rdx (op = 1 SHELL_STEP)
+    a.emit(&[0x89, 0xd9]); // mov ecx, ebx (arg = rx_len)
+    let call_shell_step = a.emit_call_rel32_placeholder();
+    a.emit(&[0x84, 0xdb]); // test bl, bl (0 = continue, 1 = shutdown)
+    a.emit_jcc_rel8_to(0x74, main_loop)?; // jz main_loop
+
+    // 6. Clean UEFI Shutdown: print "NOBLE_UEFI_SHUTDOWN\n", flush COM1, ACPI S5 + ResetSystem
+    a.emit(&[0x48, 0x8d, 0x35, 0, 0, 0, 0]); // lea rsi, [rip + shutdown_str]
+    let disp_shutdown_str = a.pos() - 4;
+    a.emit(&[0xb1, 20]); // mov cl, 20 (rcx == 0 after drain_tx!)
+    let call_drain_shutdown = a.emit_call_rel32_placeholder();
+
+    // Flush COM1 transmitter (LSR.TEMT bit 6 == 1)
+    a.emit(&[0xb2, 0xfd]); // mov dl, 0xfd (dh == 0x03 from drain_tx_buf)
+    let flush_wait = a.pos();
+    a.emit(&[0xec, 0xa8, 0x40]); // in al, dx; test al, 0x40 (TEMT)
+    a.emit_jcc_rel8_to(0x74, flush_wait)?; // jz flush_wait
+
+    // ACPI S5 poweroff (QEMU PIIX4/Q35)
+    a.emit_outw_imm(0x0604, 0x2000);
+
+    // UEFI SystemTable->RuntimeServices->ResetSystem(EfiResetShutdown=2, 0, 0, NULL)
+    a.emit(&[
+        0x49, 0x8b, 0x47, 0x58, // mov rax, [r15 + 0x58] (RuntimeServices)
+        0x6a, 0x02, 0x59, // push 2; pop rcx (EfiResetShutdown = 2)
+        0x31, 0xd2, // xor edx, edx (EFI_SUCCESS = 0)
+        0x45, 0x31, 0xc0, // xor r8d, r8d (DataSize = 0)
+        0x45, 0x31, 0xc9, // xor r9d, r9d (ResetData = NULL)
+        0xff, 0x50, 0x68, // call [rax + 0x68] (ResetSystem)
+    ]);
+
+    // Fallback halt loop
+    let halt_off = a.pos();
+    a.emit(&[0xfa, 0xf4]); // cli; hlt
+    a.emit_jcc_rel8_to(0xeb, halt_off)?;
+
+    // 7. Helper: step_and_drain(edx=op, rcx=arg) -> ebx=action; drains io_buf[8..8+tx_len] to COM1
+    a.patch_call_rel32_here(call_boot_step)?;
+    a.patch_call_rel32_here(call_shell_step)?;
+    a.emit(&[0x4c, 0x89, 0xf7, 0x48, 0x89, 0xee]); // mov rdi, r14; mov rsi, rbp
+    a.emit(&[0x53]); // push rbx (align rsp % 16 == 0 before SysV call!)
+    let next_rva_call = UEFI_TEXT_RVA + (a.pos() as u32) + 5;
     let rel_call = (UEFI_KERNEL_RVA as i64 - next_rva_call as i64) as i32;
-    code.push(0xe8);
-    code.extend_from_slice(&rel_call.to_le_bytes());
+    a.emit(&[0xe8]); // call rel32 -> UEFI_KERNEL_RVA (`os_pure_kernel_step`)
+    a.emit_i32(rel_call);
+    a.emit(&[0x5a, 0x89, 0xc3]); // pop rdx; mov ebx, eax (save action)
+    a.emit(&[0x48, 0x89, 0xee, 0x48, 0xad, 0x48, 0x91]); // mov rsi, rbp; lodsq; xchg rax, rcx
+    a.emit(&[0xb8, 0x00, 0x02, 0x00, 0x00]); // mov eax, 512
+    a.emit(&[0x48, 0x39, 0xc1]); // cmp rcx, rax
+    a.emit(&[0x48, 0x0f, 0x47, 0xc8]); // cmova rcx, rax
 
-    // xor eax, eax (EFI_SUCCESS = 0); add rsp, 40; pop rsi; pop rdi; ret
-    code.extend_from_slice(&[0x31, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0x5e, 0x5f, 0xc3]);
+    // Alternate entry: drain_tx_buf(rsi=ptr, rcx=len) -> unconditionally leaves rcx=0, dh=0x03
+    a.patch_call_rel32_here(call_drain_shutdown)?;
+    a.emit(&[0x66, 0xba, 0xfd, 0x03]); // mov dx, 0x03FD
+    let jrcxz_done = a.emit_jcc_rel8_placeholder(0xe3); // jrcxz done
+    let tx_loop = a.pos();
+    a.emit(&[0xb2, 0xfd, 0xec, 0xa8, 0x20]); // mov dl, 0xfd; in al, dx; test al, 0x20
+    a.emit_jcc_rel8_to(0x74, tx_loop)?; // jz tx_loop
+    a.emit(&[0xac, 0xb2, 0xf8, 0xee]); // lodsb; mov dl, 0xf8; out dx, al
+    a.emit_jcc_rel8_to(0xe2, tx_loop)?; // loop tx_loop
+    a.patch_rel8_here(jrcxz_done)?;
+    a.emit(&[0xc3]); // ret
 
-    if code.len() > UEFI_KERNEL_OFFSET_IN_TEXT {
+    // 8. Embedded read-only data inside `.text` stub slot (strictly R+X, RIP-relative)
+    a.patch_call_rel32_here(disp_com1_tbl)?;
+    a.emit(&[
+        0xf9, 0x00, // IER = 0 (polling mode)
+        0xfb, 0x80, // LCR = 0x80 (DLAB = 1)
+        0xf8, 0x01, // DLL = 1 (115200 baud)
+        0xf9, 0x00, // DLM = 0
+        0xfb, 0x03, // LCR = 0x03 (8N1, DLAB = 0)
+        0xfa, 0xc7, // FCR = 0xC7 (FIFO enable + clear)
+        0xfc, 0x03, // MCR = 0x03 (DTR | RTS)
+    ]);
+
+    a.patch_call_rel32_here(disp_shutdown_str)?;
+    a.emit(b"NOBLE_UEFI_SHUTDOWN\n");
+
+    if a.code.len() > UEFI_KERNEL_OFFSET_IN_TEXT {
         return Err(CallError::new(
             "E_PURE_OS_UEFI_LAYOUT",
-            "UEFI efi_main exceeds 256 B stub slot",
+            format!(
+                "UEFI efi_main ({} B) exceeds {} B stub slot",
+                a.code.len(),
+                UEFI_KERNEL_OFFSET_IN_TEXT
+            ),
         ));
     }
-    Ok(code)
+    Ok(a.code)
 }
 
 /// Emit a spec-valid, strict W^X x86-64 UEFI PE32+ executable (`*.efi`) directly in pure Rust

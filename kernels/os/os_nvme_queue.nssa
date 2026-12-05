@@ -1,0 +1,203 @@
+// Round 4 Track 2: Pure-Noble-SSA NVMe 1.4 Submission/Completion Queue Driver (`os_nvme_queue_exec`).
+//
+// Compiled directly to x86-64 ELF64 (<= 4,096 B, single 4 KiB W^X RX page) by
+// `noble-lower compile-store-world` (zero Clang/LLVM) and formally verified down to exact
+// loader-view bytes by `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid --fresh`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %nvme : u8* (4096 B, writable)   rsi = %io : u8* (64 B, writable)
+//   rdx = %op   : i64                      rcx = %arg : i64 (reserved)
+//   rax = result : i64
+//
+// `%nvme` layout (little-endian; 1344 B used of 4096 B):
+//   Header [0..64) (u64 words):
+//     [0..8)   qsize       must be 16
+//     [8..16)  sq_tail     0..15
+//     [16..24) cq_head     0..15
+//     [24..32) cq_phase    0 or 1
+//     [32..40) max_lba     namespace capacity in LBAs
+//     [40..48) submitted   monotonic submitted counter (cid = submitted & 0xFFFF)
+//     [48..56) completed   monotonic completed counter
+//     [56..64) reserved
+//   Submission Queue [64..1088) (16 * 64 B NVMe 1.4 SQE):
+//     entry k (0..15) at 64 + k * 64:
+//       +0..4   u32 CDW0 = (cid << 16) | opcode
+//       +4..8   u32 NSID
+//       +8..24  u64[2] reserved / MPTR (0)
+//       +24..32 u64 PRP1 (4096-aligned GPA)
+//       +32..40 u64 PRP2 (0)
+//       +40..48 u64 CDW10/CDW11 = slba
+//       +48..52 u32 CDW12 = nlb - 1
+//       +52..64 u32 CDW13 + u64 CDW14/15 (0)
+//   Completion Queue [1088..1344) (16 * 16 B NVMe 1.4 CQE):
+//     entry k (0..15) at 1088 + k * 16:
+//       +0..12  DW0, DW1, SQHD, SQID
+//       +12..14 u16 CID
+//       +14..16 u16 STATUS (bit 0 = Phase Tag P, bits 15..1 = Status Field SF)
+//
+// `%io` layout (little-endian u64[8]):
+//   op 1 (SUBMIT_NVME_CMD):
+//     in:  io[0]=opcode (0=FLUSH, 1=WRITE, 2=READ), io[8]=nsid (1), io[16]=slba,
+//          io[24]=nlb (1..=8), io[32]=prp1_gpa (4096-aligned)
+//     out: io[40]=cid, io[48]=new_sq_tail; returns 0 (or -95 ERR_NVME_BAD_CMD with ZERO mutation)
+//   op 2 (POLL_NVME_CQ):
+//     out: io[32]=cid, io[40]=new_cq_head, io[48]=new_cq_phase;
+//     returns 0 on valid completion, 1 (NVME_NO_CQE) if phase mismatch, -96 (ERR_NVME_IO_STATUS) if SF != 0.
+//
+// Memory safety: SQ offsets masked by 0x3C0 (<= 960, 64+960+64 = 1088 <= 4096);
+// CQ offsets masked by 0xF0 (<= 240, 1088+240+16 = 1344 <= 4096).
+@pre writable_const 0 4096
+@pre writable_const 1 64
+fn os_nvme_queue_exec(buf.u8 %nvme, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c15 = const 15
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c4095 = const 4095
+  %m_cid = const 0xFFFF
+  %m_sf = const 0xFFFE
+  %m_sq = const 0x3C0
+  %m_cq = const 0xF0
+  %e_bad_cmd = const -95
+  %e_io_status = const -96
+
+  // Section base pointers for SQE fields (64..1088) and CQE fields (1088..1344).
+  %p_sq_cdw0 = i64.add %nvme, 64
+  %p_sq_nsid = i64.add %nvme, 68
+  %p_sq_res0 = i64.add %nvme, 72
+  %p_sq_mptr = i64.add %nvme, 80
+  %p_sq_prp1 = i64.add %nvme, 88
+  %p_sq_prp2 = i64.add %nvme, 96
+  %p_sq_slba = i64.add %nvme, 104
+  %p_sq_cdw12 = i64.add %nvme, 112
+  %p_sq_cdw13 = i64.add %nvme, 116
+  %p_sq_cdw14 = i64.add %nvme, 120
+  %p_cq_cid = i64.add %nvme, 1100
+  %p_cq_stat = i64.add %nvme, 1102
+
+  %qsize = buf.load.u64 %nvme, %c0
+  %q_ok = i64.eq %qsize, %c16
+
+  let mut %rc = copy %e_bad_cmd
+
+  if %q_ok {
+    // ---------------- 1 = SUBMIT_NVME_CMD ----------------
+    %is_sub = i64.eq %op, %c1
+    if %is_sub {
+      %opcode = buf.load.u64 %io, %c0
+      %nsid = buf.load.u64 %io, %c8
+      %slba = buf.load.u64 %io, %c16
+      %nlb = buf.load.u64 %io, %c24
+      %prp1 = buf.load.u64 %io, %c32
+      %max_lba = buf.load.u64 %nvme, %c32
+
+      %op_ok = i64.ule %opcode, %c2
+      %ns_ok = i64.eq %nsid, %c1
+      %prp_rem = i64.and %prp1, %c4095
+      %prp_ok = i64.eq %prp_rem, %c0
+      %nlb_ge1 = i64.ule %c1, %nlb
+      %nlb_le8 = i64.ule %nlb, %c8
+      %slba_le = i64.ule %slba, %max_lba
+      %lba_rem = i64.sub %max_lba, %slba
+      %lba_ok = i64.ule %nlb, %lba_rem
+
+      %v0 = i64.and %op_ok, %ns_ok
+      %v1 = i64.and %v0, %prp_ok
+      %v2 = i64.and %v1, %nlb_ge1
+      %v3 = i64.and %v2, %nlb_le8
+      %v4 = i64.and %v3, %slba_le
+      %v_ok = i64.and %v4, %lba_ok
+
+      if %v_ok {
+        %sq_tail = buf.load.u64 %nvme, %c8
+        %slot = i64.and %sq_tail, %c15
+        %sq_sh = i64.shl %slot, %c6
+        %sq_off = i64.and %sq_sh, %m_sq
+
+        %sub0 = buf.load.u64 %nvme, %c40
+        %cid = i64.and %sub0, %m_cid
+        %cid_hi = i64.shl %cid, %c16
+        %cdw0 = i64.or %cid_hi, %opcode
+        %cdw12 = i64.sub %nlb, %c1
+
+        // Write exact 64-byte NVMe 1.4 Submission Queue Entry.
+        buf.store.u32 %p_sq_cdw0, %sq_off, %cdw0
+        buf.store.u32 %p_sq_nsid, %sq_off, %nsid
+        buf.store.u64 %p_sq_res0, %sq_off, %c0
+        buf.store.u64 %p_sq_mptr, %sq_off, %c0
+        buf.store.u64 %p_sq_prp1, %sq_off, %prp1
+        buf.store.u64 %p_sq_prp2, %sq_off, %c0
+        buf.store.u64 %p_sq_slba, %sq_off, %slba
+        buf.store.u32 %p_sq_cdw12, %sq_off, %cdw12
+        buf.store.u32 %p_sq_cdw13, %sq_off, %c0
+        buf.store.u64 %p_sq_cdw14, %sq_off, %c0
+
+        %tail_inc = i64.add %sq_tail, %c1
+        %new_tail = i64.and %tail_inc, %c15
+        buf.store.u64 %nvme, %c8, %new_tail
+        %sub1 = i64.add %sub0, %c1
+        buf.store.u64 %nvme, %c40, %sub1
+
+        buf.store.u64 %io, %c40, %cid
+        buf.store.u64 %io, %c48, %new_tail
+        %rc = copy %c0
+      } else {
+        %rc = copy %e_bad_cmd
+      }
+    } else {
+      // ---------------- 2 = POLL_NVME_CQ ----------------
+      %is_poll = i64.eq %op, %c2
+      if %is_poll {
+        %cq_head = buf.load.u64 %nvme, %c16
+        %cq_phase = buf.load.u64 %nvme, %c24
+        %cslot = i64.and %cq_head, %c15
+        %cq_sh = i64.shl %cslot, %c4
+        %cq_off = i64.and %cq_sh, %m_cq
+
+        %c_cid = buf.load.u16 %p_cq_cid, %cq_off
+        %c_stat = buf.load.u16 %p_cq_stat, %cq_off
+        %phase_bit = i64.and %c_stat, %c1
+        %phase_ok = i64.eq %phase_bit, %cq_phase
+
+        if %phase_ok {
+          %sf = i64.and %c_stat, %m_sf
+          %sf_ok = i64.eq %sf, %c0
+          if %sf_ok {
+            %head_inc = i64.add %cq_head, %c1
+            %new_head = i64.and %head_inc, %c15
+            %wrapped = i64.eq %new_head, %c0
+            %new_phase = i64.xor %cq_phase, %wrapped
+
+            buf.store.u64 %nvme, %c16, %new_head
+            buf.store.u64 %nvme, %c24, %new_phase
+            %cmp0 = buf.load.u64 %nvme, %c48
+            %cmp1 = i64.add %cmp0, %c1
+            buf.store.u64 %nvme, %c48, %cmp1
+
+            buf.store.u64 %io, %c32, %c_cid
+            buf.store.u64 %io, %c40, %new_head
+            buf.store.u64 %io, %c48, %new_phase
+            %rc = copy %c0
+          } else {
+            %rc = copy %e_io_status
+          }
+        } else {
+          %rc = copy %c1
+        }
+      } else {
+      }
+    }
+  } else {
+  }
+
+  ret %rc
+}
