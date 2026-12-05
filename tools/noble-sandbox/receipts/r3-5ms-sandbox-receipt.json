@@ -1,0 +1,353 @@
+{
+  "schema": "noble-r3-5ms-sandbox-receipt/v1",
+  "milestone": "ROUND3-TRACK4-AGENT-SANDBOX-OS-AND-3NODE-CLUSTER",
+  "status": "pass",
+  "c_lines": 0,
+  "clang_invocations": 0,
+  "lld_invocations": 0,
+  "wasm_ld_invocations": 0,
+  "vmm_versions": {
+    "cloud_hypervisor": "cloud-hypervisor v54.0.0",
+    "qemu_kvm": "QEMU emulator version 11.1.2"
+  },
+  "residual_assumptions": [
+    "Cloud Hypervisor 54.0, QEMU 11.1.2 KVM, Bun 1.3.10 WebAssembly runtime, and the L2/WebSocket relay are host infrastructure outside the Lean TCB.",
+    "wasm32 peers (PureNobleWasmPeer and compiled os_gossip_peer.nssa) execute at T2_PORTABLE_BYTECODE (WebAssembly JIT outside Lean TCB).",
+    "In NOS-7 (`build-pure-noble-os --nos7`), `mesh migrate` executes locally inside Lean-proved `os_pure_kernel_step` (transitioning SIP 0 RUNNING -> FROZEN -> TRANSFERRED and enforcing ERR_SIP_TRANSFERRED on any subsequent local step); ClusterOrchestrator packages the ps-verified snapshot into an Ethernet II + IPv4 (RFC 1071) + UDP 4242 NMSH v1 MIGRATE frame relayed through ws-udp-mesh-bridge.mjs over live WebSocket into PureNobleWasmPeer."
+  ],
+  "stage1_cloud_hypervisor_10x_agent_sandbox": {
+    "vmm": "cloud-hypervisor-54.0",
+    "mode": "nos3",
+    "vcpus": 1,
+    "iterations": 10,
+    "passed": 10,
+    "all_rc_zero": true,
+    "verified_noble_os_bytes": 41219,
+    "verified_kernels_count": 8,
+    "raw_linked_text_blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191",
+    "elf_blake3": "5e8274564ff80e7465405b14c43ba7d9c411814852883483eaa30707c3446380",
+    "commands_per_vm": [
+      "set agent_k1 sandbox_ok",
+      "get agent_k1",
+      "spawn",
+      "step",
+      "hotswap",
+      "hotswap escalate",
+      "shutdown"
+    ],
+    "negative_control_verified": "hotswap escalate -> ERR_HOTSWAP_ESCALATION (10/10)",
+    "boot_ms": {
+      "min": 3.175,
+      "p50": 3.748,
+      "p95": 5.461,
+      "max": 5.461,
+      "mean": 3.907
+    },
+    "exec_ms": {
+      "min": 2.827,
+      "p50": 2.982,
+      "p95": 3.668,
+      "max": 3.668,
+      "mean": 3.106
+    },
+    "shutdown_ms": {
+      "min": 18.527,
+      "p50": 24.825,
+      "p95": 28.354,
+      "max": 28.354,
+      "mean": 23.777
+    },
+    "total_lifecycle_ms": {
+      "min": 25.853,
+      "p50": 31.602,
+      "p95": 34.974,
+      "max": 34.974,
+      "mean": 30.91
+    },
+    "runs": [
+      {
+        "run": 1,
+        "boot_ms": 5.461,
+        "exec_ms": 3.432,
+        "shutdown_ms": 25.394,
+        "total_ms": 34.892,
+        "exit_code": 0
+      },
+      {
+        "run": 2,
+        "boot_ms": 3.69,
+        "exec_ms": 3.026,
+        "shutdown_ms": 19.694,
+        "total_ms": 26.469,
+        "exit_code": 0
+      },
+      {
+        "run": 3,
+        "boot_ms": 3.343,
+        "exec_ms": 2.827,
+        "shutdown_ms": 23.864,
+        "total_ms": 30.152,
+        "exit_code": 0
+      },
+      {
+        "run": 4,
+        "boot_ms": 3.175,
+        "exec_ms": 2.938,
+        "shutdown_ms": 26.507,
+        "total_ms": 32.702,
+        "exit_code": 0
+      },
+      {
+        "run": 5,
+        "boot_ms": 3.771,
+        "exec_ms": 2.85,
+        "shutdown_ms": 24.543,
+        "total_ms": 31.235,
+        "exit_code": 0
+      },
+      {
+        "run": 6,
+        "boot_ms": 4.302,
+        "exec_ms": 3.668,
+        "shutdown_ms": 26.773,
+        "total_ms": 34.798,
+        "exit_code": 0
+      },
+      {
+        "run": 7,
+        "boot_ms": 3.929,
+        "exec_ms": 2.856,
+        "shutdown_ms": 25.106,
+        "total_ms": 31.968,
+        "exit_code": 0
+      },
+      {
+        "run": 8,
+        "boot_ms": 3.725,
+        "exec_ms": 2.845,
+        "shutdown_ms": 28.354,
+        "total_ms": 34.974,
+        "exit_code": 0
+      },
+      {
+        "run": 9,
+        "boot_ms": 3.652,
+        "exec_ms": 3.156,
+        "shutdown_ms": 19.004,
+        "total_ms": 25.853,
+        "exit_code": 0
+      },
+      {
+        "run": 10,
+        "boot_ms": 4.02,
+        "exec_ms": 3.459,
+        "shutdown_ms": 18.527,
+        "total_ms": 26.053,
+        "exit_code": 0
+      }
+    ]
+  },
+  "stage2_cloud_hypervisor_4vcpu_nos7_smp": {
+    "vmm": "cloud-hypervisor-54.0",
+    "mode": "nos7",
+    "vcpus": 4,
+    "verified_noble_os_bytes": 62988,
+    "verified_kernels_count": 13,
+    "raw_linked_text_blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191",
+    "elf_blake3": "14e02cadba783023b55672a349bcb3535ffd90d25130d7b954e6c3768187d412",
+    "boot_rx_ok": true,
+    "boot_ms": 5.057,
+    "exec_ms": 1.287,
+    "shutdown_ms": 19.224,
+    "total_ms": 25.619,
+    "smp_output": "SMP_OK cores=4 preempts=8 msgs=2 mig=1 neg_run=-54 neg_cap=-30",
+    "shutdown_banner": "NOBLE_PURE_OS_SHUTDOWN",
+    "exit_code": 0
+  },
+  "stage3_live_3node_heterogeneous_cluster": {
+    "gossip_engine": {
+      "source": "kernels/os/os_gossip_peer.nssa",
+      "source_blake3": "88f17d398d2f8c4a5e7756ab1fa816f9ef34dd26dca961746517a4a222694d97",
+      "wasm_byte_length": 1285,
+      "wasm_blake3": "3be5aee45a0db30ddb6256a611fe56f5efa73cd55acf0de03d30e69e4a3cff19",
+      "compile_ms": 3.479,
+      "final_header": {
+        "localNodeId": 1,
+        "localIsa": 1,
+        "localIsaName": "x86_64",
+        "lamportEpoch": 5,
+        "livePeers": 3,
+        "totalHeartbeats": 5,
+        "totalEvictions": 0
+      },
+      "peers": [
+        {
+          "slot": 0,
+          "state": 1,
+          "stateName": "ALIVE",
+          "nodeId": 1,
+          "ipv4": "10.42.0.1",
+          "udpPort": 4242,
+          "isaKind": 1,
+          "isaName": "x86_64",
+          "capMask": 31,
+          "capMaskHex": "0x1f",
+          "lastSeenEpoch": 4,
+          "freeSipSlots": 5
+        },
+        {
+          "slot": 1,
+          "state": 1,
+          "stateName": "ALIVE",
+          "nodeId": 2,
+          "ipv4": "10.42.0.2",
+          "udpPort": 4242,
+          "isaKind": 1,
+          "isaName": "x86_64",
+          "capMask": 31,
+          "capMaskHex": "0x1f",
+          "lastSeenEpoch": 2,
+          "freeSipSlots": 8
+        },
+        {
+          "slot": 2,
+          "state": 1,
+          "stateName": "ALIVE",
+          "nodeId": 3,
+          "ipv4": "10.42.0.3",
+          "udpPort": 4242,
+          "isaKind": 2,
+          "isaName": "wasm32",
+          "capMask": 31,
+          "capMaskHex": "0x1f",
+          "lastSeenEpoch": 5,
+          "freeSipSlots": 11
+        }
+      ]
+    },
+    "nodes": [
+      {
+        "node_id": 1,
+        "name": "node-a",
+        "vmm": "qemu-11.1.2-kvm",
+        "isa": "x86_64",
+        "verification_tier": "T1_NATIVE_BYTES",
+        "ipv4": "10.42.0.1",
+        "boot_ms": 101.568,
+        "boot_rx_ok": true,
+        "verified_bytes": 62988,
+        "verified_kernels": 13,
+        "blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191"
+      },
+      {
+        "node_id": 2,
+        "name": "node-b",
+        "vmm": "qemu-11.1.2-kvm",
+        "isa": "x86_64",
+        "verification_tier": "T1_NATIVE_BYTES",
+        "ipv4": "10.42.0.2",
+        "boot_ms": 101.765,
+        "boot_rx_ok": true,
+        "verified_bytes": 62988,
+        "verified_kernels": 13,
+        "blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191"
+      },
+      {
+        "node_id": 3,
+        "name": "node-c",
+        "vmm": "bun-wasm32-sandbox",
+        "isa": "wasm32",
+        "verification_tier": "T2_PORTABLE_BYTECODE",
+        "ipv4": "10.42.0.3",
+        "boot_ms": 0.16,
+        "boot_rx_ok": true,
+        "verified_bytes": 13214,
+        "verified_kernels": 8,
+        "blake3": "de3eac0ac66f98fcf1513ec1caac24e066fe0937e94f5becf4cf4c82b51e770e"
+      }
+    ],
+    "console_http_verified": {
+      "cluster_console_html_bytes": 29331,
+      "api_topology_nodes": 3,
+      "api_topology_gossip_peers": 3
+    },
+    "signed_kvm_auth_ping": "MESH_NET_RX op=0x91 AUTH_PONG",
+    "wasm_to_kvm_bridge_wire": {
+      "ping_reply": "PONG",
+      "ping_rtt_ms": 0.658,
+      "kv_set_reply": "KV_OK",
+      "kv_set_rtt_ms": 0.167,
+      "kvm_serial_get": "KV_OK gossip_live",
+      "cap_deny_reply": "ERR_CAP_DENIED (-30)",
+      "cap_deny_rtt_ms": 0.122,
+      "kvm_evil_get": "KV_MISS"
+    },
+    "auto_placed_cow_wx_deploy": {
+      "picked_node_id": 2,
+      "picked_node_name": "node-b",
+      "picked_isa": "x86_64",
+      "tamper_negative_control": "MESH_NET_RX op=0x88 ERR_CAPSULE_TAMPER -35",
+      "deploy_output": "MESH_NET_RX op=0x88 DEPLOY_EXEC_OK val=55",
+      "wx_page_transition": "PT[62] RW+NX -> R+X (invlpg)",
+      "result_value": 55,
+      "elapsed_ms": 2.528
+    },
+    "auto_placed_kvm_to_wasm_sip_migration": {
+      "picked_node_id": 3,
+      "picked_node_name": "node-c",
+      "picked_isa": "wasm32",
+      "source_kvm": {
+        "node_id": 1,
+        "name": "node-a",
+        "ps_before": "PS OK a=1 h=0 m=0 s=1 w=2",
+        "migrate_output": "MESH_OK",
+        "ps_after": "PS OK a=1 h=0 m=1 s=3 w=2",
+        "post_migrate_step": "ERR_SIP_TRANSFERRED",
+        "zero_split_brain_enforced": true
+      },
+      "wire_transfer": {
+        "transport": "eth-ipv4-rfc1071-udp4242-ws-udp-mesh-bridge-websocket-nmsh-v1",
+        "opcode": 7,
+        "seq": 503,
+        "packet_bytes": 96,
+        "reply_opcode": 135
+      },
+      "target_wasm32": {
+        "node_id": 3,
+        "name": "node-c",
+        "admitted_slot": 1,
+        "admitted_state": "RUNNING",
+        "steps_before_resume": 2,
+        "steps_after_resume": 3,
+        "resumed_world0": 107,
+        "resumed_state": "RUNNING"
+      },
+      "elapsed_ms": 3.395
+    },
+    "bridge_stats": {
+      "wsConnectionsTotal": 1,
+      "wsToKvmPackets": 2,
+      "wsToKvmBytes": 85,
+      "kvmToWsPackets": 6,
+      "kvmToWsBytes": 386,
+      "udpRxPackets": 0,
+      "udpTxPackets": 0,
+      "capDeniedPackets": 1,
+      "badHeaderPackets": 0,
+      "ethernetFramesRx": 6,
+      "ethernetFramesTx": 2
+    },
+    "l2_switch_stats": {
+      "framesSwitched": 10,
+      "framesBroadcast": 3,
+      "framesUnicast": 7,
+      "framesInjected": 1,
+      "bytesSwitched": 1153
+    },
+    "clean_shutdown_exit_codes": {
+      "node-a": 0,
+      "node-b": 0
+    }
+  },
+  "total_wall_ms": 712.538
+}

@@ -1,0 +1,929 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NOBLE — Cluster Topology &amp; MicroVM Sandbox Console</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f7f7f8;
+      --surface-alt: #f0f0f2;
+      --ink: #0b0b0c;
+      --ink-2: #3a3a40;
+      --muted: #64646c;
+      --rule: #d8d8de;
+      --rule-light: #e9e9ee;
+      --rule-strong: #0b0b0c;
+      --cobalt: #0047ab;
+      --cobalt-dark: #003580;
+      --cobalt-tint: #eef3fb;
+      --cobalt-rule: #9eb8e4;
+      --ok: #15803d;
+      --ok-tint: #f0fdf4;
+      --ok-rule: #86efac;
+      --warn: #b45309;
+      --warn-tint: #fffbeb;
+      --err: #b91c1c;
+      --err-tint: #fef2f2;
+      --err-rule: #e6a6a6;
+      --sans: 'Helvetica Neue', Helvetica, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+      --mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
+      --text-body: 13px;
+      --text-sm: 12px;
+      --text-xs: 11px;
+      --text-code: 12.5px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: var(--text-body);
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, select { font: inherit; color: inherit; }
+
+    .app {
+      display: grid;
+      grid-template-rows: auto auto auto 1fr;
+      height: 100vh;
+      overflow: hidden;
+      background: var(--bg);
+    }
+
+    /* ================= TOP BAR ================= */
+    .topbar {
+      display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+      gap: 20px;
+      padding: 0 18px;
+      min-height: 44px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule-strong);
+      flex-wrap: wrap;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: stretch;
+      gap: 24px;
+    }
+
+    .brand-wordmark {
+      display: inline-flex;
+      align-items: center;
+      font-weight: 800;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+      padding: 10px 0;
+    }
+
+    .site-nav {
+      display: flex;
+      align-items: stretch;
+      gap: 18px;
+    }
+
+    .nav-link {
+      display: inline-flex;
+      align-items: center;
+      font-size: var(--text-body);
+      font-weight: 500;
+      color: var(--ink-2);
+      text-decoration: none;
+      border-bottom: 2px solid transparent;
+      padding: 10px 0 8px;
+    }
+
+    .nav-link.active {
+      color: var(--ink);
+      font-weight: 700;
+      border-bottom-color: var(--cobalt);
+    }
+
+    .topbar-status {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: var(--text-xs);
+      color: var(--muted);
+    }
+
+    .badge {
+      padding: 2px 8px;
+      border: 1px solid var(--cobalt-rule);
+      background: var(--cobalt-tint);
+      color: var(--cobalt);
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 10.5px;
+      letter-spacing: 0.02em;
+    }
+
+    .badge.ok {
+      border-color: var(--ok-rule);
+      background: var(--ok-tint);
+      color: var(--ok);
+    }
+
+    .badge.err {
+      border-color: var(--err-rule);
+      background: var(--err-tint);
+      color: var(--err);
+    }
+
+    .intro-bar {
+      padding: 8px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      font-size: var(--text-sm);
+      color: var(--ink-2);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .intro-meta {
+      font-family: var(--mono);
+      font-size: var(--text-xs);
+      color: var(--muted);
+    }
+
+    .action-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 6px 18px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
+      flex-wrap: wrap;
+    }
+
+    .action-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .strip-label {
+      font-family: var(--mono);
+      font-size: var(--text-xs);
+      color: var(--muted);
+      font-weight: 700;
+      margin-right: 4px;
+    }
+
+    /* ================= 3-COLUMN SWISS GRID ================= */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(340px, 1.15fr) minmax(360px, 1.05fr) minmax(340px, 1.05fr);
+      gap: 1px;
+      background: var(--rule);
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .col {
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .col-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      flex-shrink: 0;
+      min-height: 40px;
+    }
+
+    .col-title {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .col-title h2 {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+
+    .col-meta {
+      font-family: var(--mono);
+      font-size: var(--text-xs);
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .col-body {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ================= CONTROLS ================= */
+    .btn {
+      appearance: none;
+      border: 1px solid var(--rule);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: var(--text-xs);
+      font-weight: 600;
+      padding: 4px 9px;
+      border-radius: 0;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) {
+      border-color: var(--ink);
+      background: var(--surface);
+    }
+
+    .btn:disabled { opacity: 0.45; cursor: default; }
+
+    .btn-primary {
+      border-color: var(--cobalt);
+      background: var(--cobalt);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      border-color: var(--cobalt-dark);
+      background: var(--cobalt-dark);
+    }
+
+    .btn-mono {
+      font-family: var(--mono);
+      font-weight: 500;
+      padding: 3px 7px;
+    }
+
+    .select-box {
+      border: 1px solid var(--rule);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: var(--text-xs);
+      padding: 3px 6px;
+      border-radius: 0;
+    }
+
+    /* ================= SECTIONS & CARDS ================= */
+    .pane-section {
+      border-bottom: 1px solid var(--rule);
+      padding: 10px 14px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      gap: 8px;
+    }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+
+    .metric-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 1px;
+      background: var(--rule);
+      border: 1px solid var(--rule);
+    }
+
+    .metric-cell {
+      background: var(--bg);
+      padding: 7px 9px;
+    }
+
+    .metric-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+
+    .metric-val {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-top: 2px;
+    }
+
+    .node-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 14px;
+    }
+
+    .node-card {
+      border: 1px solid var(--rule);
+      background: var(--bg);
+      padding: 10px 12px;
+    }
+
+    .node-card.x86 { border-left: 3px solid var(--cobalt); }
+    .node-card.wasm { border-left: 3px solid var(--ok); }
+
+    .node-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .node-name {
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 13px;
+    }
+
+    .node-badges {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-block;
+      padding: 1px 6px;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      color: var(--muted);
+    }
+
+    .pill.t1 { border-color: var(--cobalt-rule); background: var(--cobalt-tint); color: var(--cobalt); }
+    .pill.t2 { border-color: var(--ok-rule); background: var(--ok-tint); color: var(--ok); }
+    .pill.running { border-color: var(--ok-rule); background: var(--ok-tint); color: var(--ok); }
+    .pill.transferred { border-color: var(--err-rule); background: var(--err-tint); color: var(--err); }
+
+    .node-meta-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 4px 10px;
+      font-family: var(--mono);
+      font-size: var(--text-xs);
+      color: var(--ink-2);
+      margin-bottom: 6px;
+    }
+
+    .digest-line {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--rule-light);
+      padding: 3px 6px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    table.data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: var(--text-xs);
+    }
+
+    table.data-table th {
+      text-align: left;
+      font-family: var(--sans);
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      padding: 5px 6px;
+      border-bottom: 1px solid var(--rule-strong);
+      background: var(--surface);
+    }
+
+    table.data-table td {
+      padding: 5px 6px;
+      border-bottom: 1px solid var(--rule-light);
+      vertical-align: middle;
+    }
+
+    /* ================= TERMINAL ================= */
+    .term-output {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px 14px;
+      background: #0b0b0c;
+      color: #e8e8ec;
+      font-family: var(--mono);
+      font-size: var(--text-code);
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .term-line-cmd { color: #7db4ff; }
+    .term-line-ok  { color: #86efac; }
+    .term-line-err { color: #f87171; }
+    .term-line-sys { color: #9ca3af; }
+
+    .term-input-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      background: #141418;
+      border-top: 1px solid #2b2b33;
+      color: #e8e8ec;
+      font-family: var(--mono);
+      font-size: var(--text-code);
+    }
+
+    .term-prompt {
+      color: #7db4ff;
+      font-weight: 700;
+      user-select: none;
+    }
+
+    .term-input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: #ffffff;
+      font-family: var(--mono);
+      font-size: var(--text-code);
+    }
+
+    .event-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .event-card {
+      border: 1px solid var(--rule);
+      padding: 6px 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      background: var(--bg);
+    }
+
+    .event-head {
+      display: flex;
+      justify-content: space-between;
+      color: var(--ink);
+      font-weight: 700;
+      margin-bottom: 2px;
+    }
+
+    .event-body {
+      color: var(--muted);
+      word-break: break-word;
+    }
+
+    @media (max-width: 1100px) {
+      .workspace {
+        grid-template-columns: 1fr;
+        grid-template-rows: auto auto 420px;
+        overflow-y: auto;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand-group">
+        <a class="brand-wordmark" href="/">NOBLE</a>
+        <nav class="site-nav">
+          <span class="nav-link active">Cluster Topology Console</span>
+          <span class="nav-link">MicroVM Sandbox (&lt; 20 ms)</span>
+        </nav>
+      </div>
+      <div class="topbar-status">
+        <span id="gossipMeta">os_gossip_peer.nssa · loading...</span>
+        <span class="badge ok">0 C11 · 0 Clang</span>
+        <span id="clusterBadge" class="badge">CONNECTING</span>
+      </div>
+    </header>
+
+    <div class="intro-bar">
+      <div>
+        <strong>Pure Noble Heterogeneous Cluster &amp; AI Agent MicroVM Sandbox</strong> —
+        Hardware-enforced W^X Ring-0 PVH microVMs (Cloud Hypervisor 54.0 + QEMU KVM <code>--nos7</code>)
+        and WebAssembly <code>PureNobleWasmPeer</code> orchestrated by Lean-proved
+        <code>kernels/os/os_gossip_peer.nssa</code>.
+      </div>
+      <div id="switchMeta" class="intro-meta">L2 Switch + WS/UDP 4242 Bridge: pending...</div>
+    </div>
+
+    <div class="action-strip">
+      <div class="action-group">
+        <span class="strip-label">AUTO-PLACEMENT (os_gossip_peer):</span>
+        <button id="btnAutoCow" class="btn btn-primary">Auto-Deploy CoW Capsule (x86_64)</button>
+        <button id="btnAutoMigrate" class="btn">Auto-Migrate SIP (KVM → wasm32)</button>
+        <button id="btnSpawnSandbox" class="btn">Spawn &lt;20ms CHV Sandbox</button>
+      </div>
+      <div class="action-group">
+        <span class="strip-label">TELEMETRY:</span>
+        <button id="btnRefresh" class="btn btn-mono">Refresh /api/topology</button>
+      </div>
+    </div>
+
+    <main class="workspace">
+      <!-- Column 1: Live Cluster Nodes & Verification Badges -->
+      <section class="col">
+        <div class="col-head">
+          <div class="col-title">
+            <h2>Live Cluster Nodes</h2>
+            <span id="nodeCountMeta" class="col-meta">0 nodes</span>
+          </div>
+          <span class="pill t1">Lean 4.35 + nanoda_bin</span>
+        </div>
+        <div class="col-body">
+          <div id="nodeList" class="node-list">
+            <div class="event-card">Connecting to <code>/api/topology</code>...</div>
+          </div>
+          <div class="pane-section">
+            <div class="section-head">
+              <span class="section-title">On-Demand Cloud Hypervisor 54.0 MicroVM Sandbox</span>
+              <span id="sandboxLatencyMeta" class="col-meta">ready</span>
+            </div>
+            <div id="sandboxSummary" class="digest-line">
+              Click "Spawn &lt;20ms CHV Sandbox" to cold-boot a fresh 0-C11 Pure Noble PVH microVM, run isolated SIP commands + escalation negative control, and measure boot/exec/shutdown latency.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Column 2: Compiled os_gossip_peer.nssa Placement Table & SIP States -->
+      <section class="col">
+        <div class="col-head">
+          <div class="col-title">
+            <h2>os_gossip_peer.nssa Placement Brain</h2>
+            <span id="gossipDigestMeta" class="col-meta">wasm32</span>
+          </div>
+        </div>
+        <div class="col-body">
+          <div class="pane-section">
+            <div class="section-head">
+              <span class="section-title">Gossip Fabric Header (Linear Memory)</span>
+              <span id="bridgeStatsMeta" class="col-meta">bridge: --</span>
+            </div>
+            <div class="metric-grid">
+              <div class="metric-cell">
+                <div class="metric-label">Lamport Epoch</div>
+                <div id="mEpoch" class="metric-val">0</div>
+              </div>
+              <div class="metric-cell">
+                <div class="metric-label">Live Peers</div>
+                <div id="mLivePeers" class="metric-val">0</div>
+              </div>
+              <div class="metric-cell">
+                <div class="metric-label">Heartbeats</div>
+                <div id="mHeartbeats" class="metric-val">0</div>
+              </div>
+              <div class="metric-cell">
+                <div class="metric-label">Evictions</div>
+                <div id="mEvictions" class="metric-val">0</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="pane-section">
+            <div class="section-head">
+              <span class="section-title">Active Gossip Peer Slots (PICK_MIGRATION_TARGET)</span>
+            </div>
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Slot</th>
+                  <th>Node</th>
+                  <th>ISA</th>
+                  <th>IPv4:Port</th>
+                  <th>Caps</th>
+                  <th>Free SIPs</th>
+                  <th>Epoch</th>
+                </tr>
+              </thead>
+              <tbody id="gossipTableBody"></tbody>
+            </table>
+          </div>
+
+          <div class="pane-section">
+            <div class="section-head">
+              <span class="section-title">Cluster Events &amp; Placement Audit Trail</span>
+            </div>
+            <div id="eventList" class="event-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Column 3: Interactive Cluster Shell -->
+      <section class="col">
+        <div class="col-head">
+          <div class="col-title">
+            <h2>Interactive Cluster Shell</h2>
+            <span class="col-meta">KVM serial + wasm32</span>
+          </div>
+          <select id="nodeSelect" class="select-box">
+            <option value="1">node-a (x86_64 KVM)</option>
+            <option value="2">node-b (x86_64 KVM)</option>
+            <option value="3">node-c (wasm32 peer)</option>
+          </select>
+        </div>
+        <div class="pane-section" style="padding: 6px 12px; display: flex; gap: 6px; flex-wrap: wrap;">
+          <button class="btn btn-mono" data-quick="ps">ps</button>
+          <button class="btn btn-mono" data-quick="mem">mem</button>
+          <button class="btn btn-mono" data-quick="smp">smp</button>
+          <button class="btn btn-mono" data-quick="step">step</button>
+          <button class="btn btn-mono" data-quick="hotswap">hotswap</button>
+          <button class="btn btn-mono" data-quick="mesh-tx auth-ping">auth-ping</button>
+          <button class="btn btn-mono" data-quick="mesh-tx deploy">deploy</button>
+        </div>
+        <div id="termOutput" class="term-output"></div>
+        <form id="termForm" class="term-input-row" autocomplete="off">
+          <span id="termPrompt" class="term-prompt">node-a&gt;</span>
+          <input id="termInput" class="term-input" type="text" placeholder="Run command on selected cluster node..." />
+          <button type="submit" class="btn btn-primary">Exec</button>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <script type="module">
+    const nodeListEl = document.getElementById('nodeList');
+    const gossipTableBody = document.getElementById('gossipTableBody');
+    const eventListEl = document.getElementById('eventList');
+    const termOutput = document.getElementById('termOutput');
+    const termForm = document.getElementById('termForm');
+    const termInput = document.getElementById('termInput');
+    const termPrompt = document.getElementById('termPrompt');
+    const nodeSelect = document.getElementById('nodeSelect');
+    const clusterBadge = document.getElementById('clusterBadge');
+    const gossipMeta = document.getElementById('gossipMeta');
+    const switchMeta = document.getElementById('switchMeta');
+    const nodeCountMeta = document.getElementById('nodeCountMeta');
+    const gossipDigestMeta = document.getElementById('gossipDigestMeta');
+    const bridgeStatsMeta = document.getElementById('bridgeStatsMeta');
+    const sandboxLatencyMeta = document.getElementById('sandboxLatencyMeta');
+    const sandboxSummary = document.getElementById('sandboxSummary');
+
+    function appendTerm(text, cls = '') {
+      const span = document.createElement('span');
+      if (cls) span.className = cls;
+      span.textContent = text;
+      termOutput.appendChild(span);
+      termOutput.scrollTop = termOutput.scrollHeight;
+    }
+
+    function shortHash(h) {
+      if (!h) return 'n/a';
+      return h.length > 20 ? `${h.slice(0, 12)}...${h.slice(-8)}` : h;
+    }
+
+    function renderTopology(data) {
+      const nodes = data.nodes || [];
+      const gossip = data.gossip;
+      clusterBadge.textContent = (data.status || 'LIVE').toUpperCase();
+      clusterBadge.className = `badge ${data.status === 'running' ? 'ok' : ''}`;
+      nodeCountMeta.textContent = `${nodes.length} active peers`;
+
+      if (gossip) {
+        gossipMeta.textContent = `os_gossip_peer.nssa (${gossip.wasmByteLength} B wasm32) · epoch=${gossip.header.lamportEpoch}`;
+        gossipDigestMeta.textContent = `BLAKE3 ${shortHash(gossip.wasmBlake3)}`;
+        document.getElementById('mEpoch').textContent = String(gossip.header.lamportEpoch);
+        document.getElementById('mLivePeers').textContent = String(gossip.header.livePeers);
+        document.getElementById('mHeartbeats').textContent = String(gossip.header.totalHeartbeats);
+        document.getElementById('mEvictions').textContent = String(gossip.header.totalEvictions);
+
+        gossipTableBody.innerHTML = '';
+        for (const p of gossip.peers || []) {
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td>#${p.slot}</td>
+            <td><strong>node-${p.nodeId}</strong></td>
+            <td><span class="pill ${p.isaKind === 1 ? 't1' : 't2'}">${p.isaName}</span></td>
+            <td>${p.ipv4}:${p.udpPort}</td>
+            <td>${p.capMaskHex}</td>
+            <td><strong>${p.freeSipSlots}</strong></td>
+            <td>${p.lastSeenEpoch}</td>
+          `;
+          gossipTableBody.appendChild(tr);
+        }
+      }
+
+      if (data.l2Switch && data.bridge) {
+        switchMeta.textContent = `L2 Switch :${data.l2Switch.port} (${data.l2Switch.stats.framesSwitched} frames) · WS Bridge :${data.bridge.wsPort} (UDP ${data.bridge.meshUdpPort})`;
+        bridgeStatsMeta.textContent = `WS→KVM ${data.bridge.stats.wsToKvmPackets} · KVM→WS ${data.bridge.stats.kvmToWsPackets}`;
+      }
+
+      nodeListEl.innerHTML = '';
+      for (const n of nodes) {
+        const card = document.createElement('div');
+        card.className = `node-card ${n.isaName === 'x86_64' ? 'x86' : 'wasm'}`;
+        const sipBadges = (n.sips?.slots || [])
+          .filter((s) => s.inUse)
+          .map(
+            (s) =>
+              `<span class="pill ${s.state === 'RUNNING' ? 'running' : s.state === 'TRANSFERRED' ? 'transferred' : ''}">SIP#${s.slot} ${s.state} (steps=${s.steps})</span>`,
+          )
+          .join(' ');
+        card.innerHTML = `
+          <div class="node-head">
+            <span class="node-name">${n.name} · id=${n.nodeId}</span>
+            <div class="node-badges">
+              <span class="pill ${n.isaName === 'x86_64' ? 't1' : 't2'}">${n.isaName}</span>
+              <span class="pill">${n.verificationTier}</span>
+              ${n.bootRxOk ? '<span class="pill running">BOOT_RX_OK</span>' : ''}
+            </div>
+          </div>
+          <div class="node-meta-grid">
+            <span>VMM: ${n.vmm}</span>
+            <span>Boot: ${n.bootMs} ms</span>
+            <span>Addr: ${n.ipv4}:${n.udpPort}</span>
+            <span>Free SIPs: ${n.freeSipSlots} · Caps ${n.capMaskHex}</span>
+            <span>Verified: ${n.verifiedBytes} B (${n.verifiedKernels} kernels)</span>
+            <span>C11 / Clang: ${n.cLines} / ${n.clangInvocations}</span>
+          </div>
+          <div class="digest-line">BLAKE3: ${n.blake3 || 'n/a'}</div>
+          ${sipBadges ? `<div style="margin-top:6px; display:flex; gap:4px; flex-wrap:wrap;">${sipBadges}</div>` : ''}
+        `;
+        nodeListEl.appendChild(card);
+      }
+
+      if (data.lastSandboxBenchmark) {
+        const b = data.lastSandboxBenchmark;
+        sandboxLatencyMeta.textContent = `boot ${b.boot_ms} ms · rc=${b.exit_code}`;
+        sandboxSummary.textContent = `Last CHV 54.0 Sandbox (${b.mode}, ${b.cpus} vCPU): boot=${b.boot_ms} ms, exec=${b.exec_ms} ms, shutdown=${b.shutdown_ms} ms, total=${b.total_ms} ms, rc=${b.exit_code}`;
+      }
+
+      eventListEl.innerHTML = '';
+      for (const ev of data.events || []) {
+        const div = document.createElement('div');
+        div.className = 'event-card';
+        const { id, ts, type, ...rest } = ev;
+        div.innerHTML = `
+          <div class="event-head">
+            <span>#${id} ${type}</span>
+            <span>${ts.slice(11, 19)}Z</span>
+          </div>
+          <div class="event-body">${JSON.stringify(rest)}</div>
+        `;
+        eventListEl.appendChild(div);
+      }
+    }
+
+    async function refreshTopology() {
+      try {
+        const res = await fetch('/api/topology');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        renderTopology(data);
+      } catch (err) {
+        clusterBadge.textContent = 'OFFLINE';
+        clusterBadge.className = 'badge err';
+        switchMeta.textContent = `Serve via: bun tools/noble-sandbox/noble-sandbox.mjs cluster (${err.message})`;
+      }
+    }
+
+    async function runShell(cmd) {
+      const nodeId = Number(nodeSelect.value);
+      const label = nodeSelect.options[nodeSelect.selectedIndex].text.split(' ')[0];
+      appendTerm(`${label}> ${cmd}\n`, 'term-line-cmd');
+      try {
+        const res = await fetch('/api/exec', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nodeId, cmd }),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          appendTerm(`${data.output}  [${data.elapsed_ms} ms]\n`, 'term-line-ok');
+        } else {
+          appendTerm(`ERR: ${data.error}\n`, 'term-line-err');
+        }
+      } catch (err) {
+        appendTerm(`ERR: ${err.message}\n`, 'term-line-err');
+      }
+      await refreshTopology();
+    }
+
+    nodeSelect.addEventListener('change', () => {
+      const label = nodeSelect.options[nodeSelect.selectedIndex].text.split(' ')[0];
+      termPrompt.textContent = `${label}>`;
+    });
+
+    termForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const cmd = termInput.value.trim();
+      if (!cmd) return;
+      termInput.value = '';
+      await runShell(cmd);
+    });
+
+    for (const btn of document.querySelectorAll('[data-quick]')) {
+      btn.addEventListener('click', () => runShell(btn.dataset.quick));
+    }
+
+    document.getElementById('btnRefresh').addEventListener('click', refreshTopology);
+
+    document.getElementById('btnAutoCow').addEventListener('click', async () => {
+      appendTerm('[GOSSIP] deploy({ kind: "cow_capsule", preferredIsa: 1 (x86_64) })\n', 'term-line-sys');
+      const res = await fetch('/api/deploy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'cow-wx-capsule',
+          kind: 'cow_capsule',
+          requiredCaps: 0x04,
+          preferredIsa: 1,
+          excludeNodeId: 1,
+        }),
+      });
+      const data = await res.json();
+      appendTerm(
+        `${data.ok ? 'OK' : 'ERR'} selected=${data.placement?.selected_node_name} -> ${data.execution?.deploy_output || data.error}\n`,
+        data.ok ? 'term-line-ok' : 'term-line-err',
+      );
+      await refreshTopology();
+    });
+
+    document.getElementById('btnAutoMigrate').addEventListener('click', async () => {
+      appendTerm('[GOSSIP] migrateSip({ fromNodeId: 1, preferredIsa: 2 (wasm32) })\n', 'term-line-sys');
+      const res = await fetch('/api/migrate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fromNodeId: 1, preferredIsa: 2, requiredCaps: 0x0a, slot: 0 }),
+      });
+      const data = await res.json();
+      appendTerm(
+        `${data.ok ? 'OK' : 'ERR'} -> ${data.placement?.selected_node_name} slot#${data.target_wasm32?.admitted_slot} steps=${data.target_wasm32?.steps_before_resume}->${data.target_wasm32?.steps_after_resume} (KVM: ${data.source_kvm?.post_migrate_step})\n`,
+        data.ok ? 'term-line-ok' : 'term-line-err',
+      );
+      await refreshTopology();
+    });
+
+    document.getElementById('btnSpawnSandbox').addEventListener('click', async () => {
+      appendTerm('[SANDBOX] Cold-booting Cloud Hypervisor 54.0 0-C11 Pure Noble microVM...\n', 'term-line-sys');
+      const res = await fetch('/api/sandbox', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vmm: 'cloud-hypervisor', mode: 'nos3', cpus: 1 }),
+      });
+      const data = await res.json();
+      appendTerm(
+        `CHV Sandbox rc=${data.exit_code} boot=${data.boot_ms} ms exec=${data.exec_ms} ms shutdown=${data.shutdown_ms} ms total=${data.total_ms} ms\n`,
+        data.ok ? 'term-line-ok' : 'term-line-err',
+      );
+      await refreshTopology();
+    });
+
+    appendTerm('NOBLE Cluster Topology Console ready.\n', 'term-line-sys');
+    refreshTopology();
+    setInterval(refreshTopology, 3000);
+  </script>
+</body>
+</html>
