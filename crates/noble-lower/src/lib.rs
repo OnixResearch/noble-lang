@@ -34,6 +34,7 @@ pub mod rwkv7_tensor_superopt;
 pub mod store_world_emit;
 pub mod unikernel;
 pub mod unikernel_net;
+pub mod unikernel_os;
 pub mod unikernel_resp;
 
 pub use noble_pcc::{certify, equiv, pcc_elf, pcc_mem, refinement_store, verify_elf};

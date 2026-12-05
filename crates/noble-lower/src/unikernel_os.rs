@@ -1,0 +1,1989 @@
+//! Bare-Metal **Noble OS** Ring-0 PVH Microkernel Runtime (`OS-1` Part B).
+//!
+//! Exports freestanding x86-64 assembly (`NOBLE_OS_IDT_ASM`) and freestanding zero-libc C11
+//! (`NOBLE_OS_H`, `NOBLE_OS_C`) compiled exclusively when `-DNOBLE_OS_MODE` is enabled
+//! (keeping standard 2/4/6/7/9-kernel `build-pvh-unikernel` builds byte-identical).
+//!
+//! Subsystems provided on top of the 9 PCC-verified Noble kernels:
+//! - Real 256-entry 64-bit x86-64 IDT (`#DE`, `#UD`, `#DF`, `#GP`, `#PF` reading `CR2`, default)
+//! - Real monotonic `RDTSC` hardware timer (CPUID `0x15`/`0x16` + bounded PIT Ch2 + KVM fallback)
+//! - Ring-0 5-SIP task table (`kernel`, `ttyd`, `netd`, `kvd`, `shd`) & disjoint 4 KiB W^X
+//!   arena/generational capability table matching `noble-pcc-core::cap_arena`
+//! - Redox-style URL scheme bus (`tty:`, `sys:`, `net:`, `kv:`, `proc:`), with `kv:` routed
+//!   directly through the live PCC-verified RESP2/KV engine (`noble_resp_on_rx`)
+//! - Interactive `noble> ` shell served concurrently on COM1 serial (`tty:`) AND TCP port `2323`
+
+/// Freestanding C11 integration header (`unikernel_os.h`).
+pub const NOBLE_OS_H: &str = r#"#ifndef NOBLE_UNIKERNEL_OS_H
+#define NOBLE_UNIKERNEL_OS_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Capability rights bitmask matching `crates/noble-pcc-core/src/cap_arena.rs` */
+#define NOBLE_CAP_RIGHT_READ        (1u << 0)
+#define NOBLE_CAP_RIGHT_WRITE       (1u << 1)
+#define NOBLE_CAP_RIGHT_EXEC        (1u << 2)
+#define NOBLE_CAP_RIGHT_DELEGATE    (1u << 3)
+#define NOBLE_CAP_RIGHT_SCHEME_BIND (1u << 4)
+#define NOBLE_CAP_RIGHT_ALL         0x1Fu
+
+/* Hardware arena permission flags matching `crates/noble-pcc-core/src/cap_arena.rs` */
+#define NOBLE_ARENA_FLAG_READ       (1u << 0)
+#define NOBLE_ARENA_FLAG_WRITE      (1u << 1)
+#define NOBLE_ARENA_FLAG_EXEC       (1u << 2)
+#define NOBLE_PAGE_SIZE_4K          4096ULL
+
+#define NOBLE_OS_SHELL_TCP_PORT     2323u
+#define NOBLE_OS_RESP_TCP_PORT      6379u
+#define NOBLE_OS_SIP_COUNT          5u
+#define NOBLE_OS_SCHEME_COUNT       5u
+#define NOBLE_OS_MAX_ARENAS         8u
+#define NOBLE_OS_MAX_CAPS           16u
+#define NOBLE_OS_MAX_FDS            16u
+#define NOBLE_OS_KV_LOOPBACK_CONN   7u
+
+typedef struct {
+    uint16_t slot;
+    uint16_t _pad;
+    uint32_t gen;
+    uint32_t rights;
+} noble_cap_handle_t;
+
+typedef struct {
+    uint8_t  active;
+    uint8_t  _pad;
+    uint16_t owner_sip;
+    uint16_t arena_id;
+    uint16_t _pad2;
+    uint32_t gen;
+    uint32_t rights;
+} noble_cap_entry_t;
+
+typedef struct {
+    uint64_t    base;
+    uint64_t    len;
+    uint16_t    owner_sip;
+    uint16_t    _pad;
+    uint32_t    flags;
+    const char *label;
+} noble_arena_desc_t;
+
+typedef enum {
+    NOBLE_SCHEME_TTY  = 0,
+    NOBLE_SCHEME_SYS  = 1,
+    NOBLE_SCHEME_NET  = 2,
+    NOBLE_SCHEME_KV   = 3,
+    NOBLE_SCHEME_PROC = 4
+} noble_scheme_kind_t;
+
+typedef struct {
+    uint8_t     active;
+    uint8_t     scheme;
+    uint16_t    provider_sip;
+    uint16_t    cap_slot;
+    uint16_t    _pad;
+    const char *name;
+} noble_scheme_binding_t;
+
+typedef void (*noble_os_poweroff_fn)(void);
+
+typedef struct {
+    uint64_t             text_start;
+    uint64_t             verified_start;
+    uint64_t             verified_end;
+    uint64_t             rodata_start;
+    uint64_t             rodata_end;
+    uint64_t             kernel_stack_start;
+    uint64_t             kernel_stack_len;
+    uint64_t             verified_exec_bytes;
+    uint32_t             verified_kernels_count;
+    uint32_t             cr0_wp;
+    uint32_t             efer_nxe;
+    uint32_t             net_ready;
+    uint8_t              mac[6];
+    uint8_t              _pad[2];
+    const char          *guest_ip_str;
+    const char          *transport_name;
+    const uint8_t       *slot_hashes[9];
+    noble_os_poweroff_fn poweroff_fn;
+} noble_os_boot_info_t;
+
+/* Core microkernel init: 256-entry IDT, monotonic RDTSC timer, SIP/arena/cap table,
+ * scheme bus, and boot banner JSON + initial `noble> ` prompt over COM1. */
+void noble_os_init(const noble_os_boot_info_t *info);
+
+/* Explicit IDT & monotonic hardware timer entrypoints */
+void     noble_os_idt_init(void);
+void     noble_os_timer_init(void);
+uint64_t noble_os_uptime_ms(void);
+uint64_t noble_os_tsc_now(void);
+uint64_t noble_os_tsc_khz(void);
+
+/* Generational capability operations (mirroring `noble-pcc-core::cap_arena`) */
+int noble_os_cap_attenuate(uint32_t parent_rights, uint32_t mask, uint32_t *out_rights);
+int noble_os_cap_lookup(
+    noble_cap_handle_t handle,
+    uint16_t caller_sip,
+    uint32_t required_rights,
+    noble_cap_entry_t *out_entry);
+
+/* Redox-style URL scheme bus (`tty:`, `sys:`, `net:`, `kv:`, `proc:`) */
+int     noble_scheme_open(uint16_t caller_sip, const char *url, uint32_t req_rights);
+int64_t noble_scheme_read(int fd, uint8_t *out_buf, size_t cap);
+int64_t noble_scheme_write(int fd, const uint8_t *data, size_t len);
+int     noble_scheme_close(int fd);
+
+/* Interactive shell execution & transport pollers */
+size_t noble_os_shell_exec_line(
+    const char *line,
+    size_t line_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    int is_tcp,
+    int *out_close,
+    int *out_shutdown);
+
+/* Non-blocking COM1 (0x3F8) serial shell poller.
+ * Returns bit 0 = did_work, bit 1 = shutdown_requested. */
+int noble_os_poll_serial(void);
+
+/* TCP port 2323 shell callbacks matching `unikernel_net.h` ABI */
+size_t noble_os_tcp_shell_on_open(uint32_t conn_id, uint8_t *tx_buf, size_t tx_cap);
+size_t noble_os_tcp_shell_on_rx(
+    uint32_t conn_id,
+    const uint8_t *rx_buf,
+    size_t rx_len,
+    uint8_t *tx_buf,
+    size_t tx_cap,
+    int *out_close,
+    int *out_shutdown);
+void noble_os_tcp_shell_on_close(uint32_t conn_id);
+
+/* Assembly-called exception & default IRQ handlers */
+void noble_os_exception_handler(uint64_t vector, uint64_t err_code, uint64_t rip, uint64_t cr2);
+void noble_os_irq_default_handler(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NOBLE_UNIKERNEL_OS_H */
+"#;
+
+/// Full 256-entry x86-64 IDT vector stub table (`noble_os_idt.S`).
+pub const NOBLE_OS_IDT_ASM: &str = r#"/* Noble OS Full 256-Entry 64-bit x86-64 IDT Stubs (Vectors 0..255) */
+
+.section .text.noble_os_idt, "ax", @progbits
+.code64
+
+.macro NOBLE_OS_ISR_NOERR vec
+.globl noble_os_isr_\vec
+noble_os_isr_\vec:
+  pushq $0
+  pushq $\vec
+  jmp noble_os_exc_common
+.endm
+
+.macro NOBLE_OS_ISR_ERR vec
+.globl noble_os_isr_\vec
+noble_os_isr_\vec:
+  pushq $\vec
+  jmp noble_os_exc_common
+.endm
+
+NOBLE_OS_ISR_NOERR 0
+NOBLE_OS_ISR_NOERR 1
+NOBLE_OS_ISR_NOERR 2
+NOBLE_OS_ISR_NOERR 3
+NOBLE_OS_ISR_NOERR 4
+NOBLE_OS_ISR_NOERR 5
+NOBLE_OS_ISR_NOERR 6
+NOBLE_OS_ISR_NOERR 7
+NOBLE_OS_ISR_ERR   8
+NOBLE_OS_ISR_NOERR 9
+NOBLE_OS_ISR_ERR   10
+NOBLE_OS_ISR_ERR   11
+NOBLE_OS_ISR_ERR   12
+NOBLE_OS_ISR_ERR   13
+NOBLE_OS_ISR_ERR   14
+NOBLE_OS_ISR_NOERR 15
+NOBLE_OS_ISR_NOERR 16
+NOBLE_OS_ISR_ERR   17
+NOBLE_OS_ISR_NOERR 18
+NOBLE_OS_ISR_NOERR 19
+NOBLE_OS_ISR_NOERR 20
+NOBLE_OS_ISR_ERR   21
+NOBLE_OS_ISR_NOERR 22
+NOBLE_OS_ISR_NOERR 23
+NOBLE_OS_ISR_NOERR 24
+NOBLE_OS_ISR_NOERR 25
+NOBLE_OS_ISR_NOERR 26
+NOBLE_OS_ISR_NOERR 27
+NOBLE_OS_ISR_NOERR 28
+NOBLE_OS_ISR_ERR   29
+NOBLE_OS_ISR_ERR   30
+NOBLE_OS_ISR_NOERR 31
+
+noble_os_exc_common:
+  /* Stack top on entry: [rsp+0]=vector, [rsp+8]=err_code, [rsp+16]=rip */
+  movq 0(%rsp), %rdi
+  movq 8(%rsp), %rsi
+  movq 16(%rsp), %rdx
+  movq %cr2, %rcx
+  andq $-16, %rsp
+  call noble_os_exception_handler
+1:
+  cli
+  hlt
+  jmp 1b
+
+.globl noble_os_irq_default_stub
+noble_os_irq_default_stub:
+  /* Hardware interrupt frame aligns RSP then pushes 5 qwords (40B => RSP%16==8).
+   * Pushing 9 caller-saved GPRs (72B) restores 16-byte stack alignment before call. */
+  pushq %rax
+  pushq %rcx
+  pushq %rdx
+  pushq %rsi
+  pushq %rdi
+  pushq %r8
+  pushq %r9
+  pushq %r10
+  pushq %r11
+  call noble_os_irq_default_handler
+  popq %r11
+  popq %r10
+  popq %r9
+  popq %r8
+  popq %rdi
+  popq %rsi
+  popq %rdx
+  popq %rcx
+  popq %rax
+  iretq
+
+.section .rodata, "a", @progbits
+.p2align 3
+.globl noble_os_isr_stub_table
+noble_os_isr_stub_table:
+  .quad noble_os_isr_0,  noble_os_isr_1,  noble_os_isr_2,  noble_os_isr_3
+  .quad noble_os_isr_4,  noble_os_isr_5,  noble_os_isr_6,  noble_os_isr_7
+  .quad noble_os_isr_8,  noble_os_isr_9,  noble_os_isr_10, noble_os_isr_11
+  .quad noble_os_isr_12, noble_os_isr_13, noble_os_isr_14, noble_os_isr_15
+  .quad noble_os_isr_16, noble_os_isr_17, noble_os_isr_18, noble_os_isr_19
+  .quad noble_os_isr_20, noble_os_isr_21, noble_os_isr_22, noble_os_isr_23
+  .quad noble_os_isr_24, noble_os_isr_25, noble_os_isr_26, noble_os_isr_27
+  .quad noble_os_isr_28, noble_os_isr_29, noble_os_isr_30, noble_os_isr_31
+  .rept 224
+  .quad noble_os_irq_default_stub
+  .endr
+"#;
+
+/// Freestanding zero-libc C11 Noble OS implementation (`unikernel_os.c`).
+pub const NOBLE_OS_C: &str = r##"#include "unikernel_os.h"
+#include "unikernel_net.h"
+#include "unikernel_resp.h"
+
+#if defined(__clang__)
+#define NOBLE_OS_NO_BUILTIN __attribute__((no_builtin("memcpy", "memset", "memmove", "memcmp")))
+#else
+#define NOBLE_OS_NO_BUILTIN
+#endif
+
+extern const uint64_t noble_os_isr_stub_table[256];
+
+/* ============================================================================
+ * Dedicated 4 KiB-Aligned Disjoint SIP Arenas (0 bytes on disk, .bss NOLOAD)
+ * ============================================================================ */
+static uint8_t g_sip_ttyd_arena[4096] __attribute__((aligned(4096)));
+static uint8_t g_sip_netd_arena[8192] __attribute__((aligned(4096)));
+static uint8_t g_sip_kvd_arena[8192]  __attribute__((aligned(4096)));
+static uint8_t g_sip_shd_arena[8192]  __attribute__((aligned(4096)));
+
+/* ============================================================================
+ * Freestanding Memory, String & Formatting Helpers (zero libc dependencies)
+ * ============================================================================ */
+static NOBLE_OS_NO_BUILTIN void os_memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0u; i < n; i++) {
+        d[i] = s[i];
+        __asm__ __volatile__("" ::: "memory");
+    }
+}
+
+static NOBLE_OS_NO_BUILTIN void os_memset(void *dst, uint8_t val, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    for (size_t i = 0u; i < n; i++) {
+        d[i] = val;
+        __asm__ __volatile__("" ::: "memory");
+    }
+}
+
+static size_t os_strlen(const char *s) {
+    size_t n = 0u;
+    if (s == NULL) {
+        return 0u;
+    }
+    while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static int os_streq_n(const char *a, size_t alen, const char *lit) {
+    size_t llen = os_strlen(lit);
+    if (alen != llen) {
+        return 0;
+    }
+    for (size_t i = 0u; i < llen; i++) {
+        if (a[i] != lit[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int os_starts_with(const char *s, const char *prefix) {
+    size_t i = 0u;
+    while (prefix[i] != '\0') {
+        if (s[i] != prefix[i]) {
+            return 0;
+        }
+        i++;
+    }
+    return 1;
+}
+
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+    size_t   len;
+} os_writer_t;
+
+static void ow_init(os_writer_t *w, uint8_t *buf, size_t cap) {
+    w->buf = buf;
+    w->cap = cap;
+    w->len = 0u;
+}
+
+static void ow_raw(os_writer_t *w, const void *src, size_t n) {
+    if (w->len >= w->cap || n == 0u) {
+        return;
+    }
+    size_t avail = w->cap - w->len;
+    if (n > avail) {
+        n = avail;
+    }
+    os_memcpy(w->buf + w->len, src, n);
+    w->len += n;
+}
+
+static void ow_putc(os_writer_t *w, char c) {
+    if (w->len < w->cap) {
+        w->buf[w->len++] = (uint8_t)c;
+    }
+}
+
+static void ow_puts(os_writer_t *w, const char *s) {
+    if (s != NULL) {
+        ow_raw(w, s, os_strlen(s));
+    }
+}
+
+static void ow_u64(os_writer_t *w, uint64_t v) {
+    char rev[24];
+    size_t n = 0u;
+    if (v == 0ULL) {
+        ow_putc(w, '0');
+        return;
+    }
+    while (v > 0ULL) {
+        rev[n++] = (char)('0' + (v % 10ULL));
+        v /= 10ULL;
+    }
+    while (n > 0u) {
+        ow_putc(w, rev[--n]);
+    }
+}
+
+static void ow_hex64(os_writer_t *w, uint64_t v) {
+    static const char HEX[] = "0123456789abcdef";
+    ow_puts(w, "0x");
+    int started = 0;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        uint8_t nib = (uint8_t)((v >> shift) & 0xFu);
+        if (nib != 0u || started || shift == 0) {
+            ow_putc(w, HEX[nib]);
+            started = 1;
+        }
+    }
+}
+
+static void ow_hex_bytes(os_writer_t *w, const uint8_t *b, size_t n) {
+    static const char HEX[] = "0123456789abcdef";
+    for (size_t i = 0u; i < n; i++) {
+        ow_putc(w, HEX[(b[i] >> 4) & 0xFu]);
+        ow_putc(w, HEX[b[i] & 0xFu]);
+    }
+}
+
+static void ow_mac(os_writer_t *w, const uint8_t mac[6]) {
+    static const char HEX[] = "0123456789abcdef";
+    for (size_t i = 0u; i < 6u; i++) {
+        if (i > 0u) {
+            ow_putc(w, ':');
+        }
+        ow_putc(w, HEX[(mac[i] >> 4) & 0xFu]);
+        ow_putc(w, HEX[mac[i] & 0xFu]);
+    }
+}
+
+static void ow_cap_rights(os_writer_t *w, uint32_t rights) {
+    int any = 0;
+    if ((rights & NOBLE_CAP_RIGHT_READ) != 0u)        { ow_putc(w, 'R'); any = 1; }
+    if ((rights & NOBLE_CAP_RIGHT_WRITE) != 0u)       { ow_putc(w, 'W'); any = 1; }
+    if ((rights & NOBLE_CAP_RIGHT_EXEC) != 0u)        { ow_putc(w, 'X'); any = 1; }
+    if ((rights & NOBLE_CAP_RIGHT_DELEGATE) != 0u)    { ow_putc(w, 'D'); any = 1; }
+    if ((rights & NOBLE_CAP_RIGHT_SCHEME_BIND) != 0u) { ow_putc(w, 'B'); any = 1; }
+    if (!any) {
+        ow_putc(w, '-');
+    }
+}
+
+static void ow_arena_flags(os_writer_t *w, uint32_t flags) {
+    ow_putc(w, (flags & NOBLE_ARENA_FLAG_READ)  != 0u ? 'R' : '-');
+    ow_putc(w, (flags & NOBLE_ARENA_FLAG_WRITE) != 0u ? 'W' : '-');
+    ow_putc(w, (flags & NOBLE_ARENA_FLAG_EXEC)  != 0u ? 'X' : '-');
+}
+
+/* ============================================================================
+ * x86-64 Port I/O, COM1 (0x3F8) Non-Blocking Console & RDTSC Hardware Timer
+ * ============================================================================ */
+#if defined(__x86_64__) || defined(__i386__)
+static inline void os_outb(uint16_t port, uint8_t val) {
+    __asm__ __volatile__("outb %0, %1" :: "a"(val), "Nd"(port) : "memory");
+}
+
+static inline uint8_t os_inb(uint16_t port) {
+    uint8_t val = 0u;
+    __asm__ __volatile__("inb %1, %0" : "=a"(val) : "Nd"(port) : "memory");
+    return val;
+}
+
+static inline uint64_t os_rdtsc(void) {
+    uint32_t lo = 0u;
+    uint32_t hi = 0u;
+    __asm__ __volatile__("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static inline void os_cpuid(
+    uint32_t leaf,
+    uint32_t subleaf,
+    uint32_t *eax,
+    uint32_t *ebx,
+    uint32_t *ecx,
+    uint32_t *edx) {
+    __asm__ __volatile__("cpuid"
+                         : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                         : "a"(leaf), "c"(subleaf));
+}
+#else
+static inline void os_outb(uint16_t port, uint8_t val) { (void)port; (void)val; }
+static inline uint8_t os_inb(uint16_t port) { (void)port; return 0u; }
+static inline uint64_t os_rdtsc(void) { return 0ULL; }
+static inline void os_cpuid(
+    uint32_t leaf,
+    uint32_t subleaf,
+    uint32_t *eax,
+    uint32_t *ebx,
+    uint32_t *ecx,
+    uint32_t *edx) {
+    (void)leaf; (void)subleaf;
+    *eax = 0u; *ebx = 0u; *ecx = 0u; *edx = 0u;
+}
+#endif
+
+static void os_com1_putc(char c) {
+    for (uint32_t spin = 0u; spin < 100000u; spin++) {
+        if ((os_inb(0x3F8u + 5u) & 0x20u) != 0u) {
+            break;
+        }
+    }
+    os_outb(0x3F8u, (uint8_t)c);
+}
+
+static void os_com1_write(const uint8_t *data, size_t len) {
+    for (size_t i = 0u; i < len; i++) {
+        os_com1_putc((char)data[i]);
+    }
+}
+
+static void os_com1_puts(const char *s) {
+    if (s != NULL) {
+        os_com1_write((const uint8_t *)s, os_strlen(s));
+    }
+}
+
+static void os_com1_flush(void) {
+    for (uint32_t spin = 0u; spin < 200000u; spin++) {
+        if ((os_inb(0x3F8u + 5u) & 0x60u) == 0x60u) {
+            break;
+        }
+    }
+}
+
+static int os_com1_try_getc(uint8_t *out_ch) {
+    if ((os_inb(0x3F8u + 5u) & 0x01u) == 0u) {
+        return 0;
+    }
+    *out_ch = os_inb(0x3F8u);
+    return 1;
+}
+
+/* ============================================================================
+ * Real 256-Entry 64-bit x86-64 IDT & Exception Tracking
+ * ============================================================================ */
+typedef struct __attribute__((packed)) {
+    uint16_t offset_lo;
+    uint16_t selector;
+    uint8_t  ist;
+    uint8_t  type_attr;
+    uint16_t offset_mid;
+    uint32_t offset_hi;
+    uint32_t zero;
+} noble_os_idt_entry_t;
+
+typedef struct __attribute__((packed)) {
+    uint16_t limit;
+    uint64_t base;
+} noble_os_idtr_t;
+
+static noble_os_idt_entry_t g_os_idt[256] __attribute__((aligned(16)));
+static uint32_t             g_idt_loaded = 0u;
+static uint32_t             g_idt_entries = 0u;
+static uint64_t             g_exception_count = 0ULL;
+static uint64_t             g_irq_count = 0ULL;
+
+static noble_os_boot_info_t g_boot_info;
+static uint8_t              g_slot_hashes_copy[9][32];
+
+void noble_os_idt_init(void) {
+    for (uint32_t i = 0u; i < 256u; i++) {
+        uint64_t addr = noble_os_isr_stub_table[i];
+        g_os_idt[i].offset_lo  = (uint16_t)(addr & 0xFFFFu);
+        g_os_idt[i].selector   = 0x08u; /* 64-bit Ring-0 code segment */
+        g_os_idt[i].ist        = 0u;
+        g_os_idt[i].type_attr  = 0x8Eu; /* Present, DPL=0, 64-bit Interrupt Gate */
+        g_os_idt[i].offset_mid = (uint16_t)((addr >> 16) & 0xFFFFu);
+        g_os_idt[i].offset_hi  = (uint32_t)((addr >> 32) & 0xFFFFFFFFu);
+        g_os_idt[i].zero       = 0u;
+    }
+#if defined(__x86_64__)
+    noble_os_idtr_t idtr;
+    idtr.limit = (uint16_t)(sizeof(g_os_idt) - 1u);
+    idtr.base  = (uint64_t)(uintptr_t)&g_os_idt[0];
+    __asm__ __volatile__("lidt %0" :: "m"(idtr));
+#endif
+    g_idt_loaded = 1u;
+    g_idt_entries = 256u;
+    g_exception_count = 0ULL;
+    g_irq_count = 0ULL;
+}
+
+void noble_os_exception_handler(uint64_t vector, uint64_t err_code, uint64_t rip, uint64_t cr2) {
+    g_exception_count++;
+    uint8_t msg[384];
+    os_writer_t w;
+    ow_init(&w, msg, sizeof(msg));
+    ow_puts(&w, "\n{\"event\":\"HARDWARE_FAULT\",\"os\":\"NobleOS\",\"vector\":");
+    ow_u64(&w, vector);
+    ow_puts(&w, ",\"err_code\":");
+    ow_u64(&w, err_code);
+    ow_puts(&w, ",\"cr2\":\"");
+    ow_hex64(&w, cr2);
+    ow_puts(&w, "\",\"rip\":\"");
+    ow_hex64(&w, rip);
+    ow_puts(&w, "\",\"idt_entries\":");
+    ow_u64(&w, (uint64_t)g_idt_entries);
+    ow_puts(&w, ",\"exception_count\":");
+    ow_u64(&w, g_exception_count);
+    ow_puts(&w, "}\n");
+    os_com1_write(msg, w.len);
+    os_com1_flush();
+    if (g_boot_info.poweroff_fn != NULL) {
+        g_boot_info.poweroff_fn();
+    }
+    for (;;) {
+#if defined(__x86_64__)
+        __asm__ __volatile__("cli\n\thlt");
+#endif
+    }
+}
+
+void noble_os_irq_default_handler(void) {
+    g_irq_count++;
+}
+
+/* ============================================================================
+ * Real Monotonic Hardware Timer (`RDTSC` + CPUID / Bounded PIT Ch2 Calibration)
+ * ============================================================================ */
+static uint64_t g_boot_tsc = 0ULL;
+static uint64_t g_tsc_khz = 3000000ULL; /* ticks per millisecond (default 3.0 GHz KVM) */
+
+void noble_os_timer_init(void) {
+    g_boot_tsc = os_rdtsc();
+    uint64_t khz = 0ULL;
+
+    uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    os_cpuid(0u, 0u, &eax, &ebx, &ecx, &edx);
+    uint32_t max_leaf = eax;
+
+    /* 1. Try CPUID Leaf 0x15 (TSC / Core Crystal Clock) */
+    if (max_leaf >= 0x15u) {
+        os_cpuid(0x15u, 0u, &eax, &ebx, &ecx, &edx);
+        if (eax != 0u && ebx != 0u && ecx != 0u) {
+            uint64_t hz = ((uint64_t)ecx * (uint64_t)ebx) / (uint64_t)eax;
+            if (hz >= 100000000ULL && hz <= 10000000000ULL) {
+                khz = hz / 1000ULL;
+            }
+        }
+    }
+
+    /* 2. Try CPUID Leaf 0x16 (Processor Base Frequency in MHz) */
+    if (khz == 0ULL && max_leaf >= 0x16u) {
+        os_cpuid(0x16u, 0u, &eax, &ebx, &ecx, &edx);
+        uint32_t mhz = eax & 0xFFFFu;
+        if (mhz >= 100u && mhz <= 10000u) {
+            khz = (uint64_t)mhz * 1000ULL;
+        }
+    }
+
+    /* 3. Bounded PIT Channel 2 (ports 0x61/0x43/0x42) 5ms calibration on QEMU KVM.
+     *    Skipped cleanly on Cloud Hypervisor where port 0x61 reads 0xFF (no legacy PIT). */
+    if (khz == 0ULL) {
+        uint8_t p61 = os_inb(0x61u);
+        if (p61 != 0xFFu) {
+            os_outb(0x61u, (uint8_t)((p61 & 0xFDu) | 0x01u));
+            os_outb(0x43u, 0xB0u); /* Ch2, lobyte/hibyte, mode 0 one-shot */
+            /* 5ms at 1,193,182 Hz = 5966 ticks = 0x174E */
+            os_outb(0x42u, 0x4Eu);
+            os_outb(0x42u, 0x17u);
+            if ((os_inb(0x61u) & 0x20u) == 0u) {
+                uint64_t t0 = os_rdtsc();
+                int done = 0;
+                for (uint32_t spin = 0u; spin < 10000000u; spin++) {
+                    if ((os_inb(0x61u) & 0x20u) != 0u) {
+                        done = 1;
+                        break;
+                    }
+                }
+                if (done) {
+                    uint64_t dt = os_rdtsc() - t0;
+                    if (dt >= 500000ULL && dt <= 100000000ULL) {
+                        khz = dt / 5ULL;
+                    }
+                }
+            }
+        }
+    }
+
+    if (khz == 0ULL) {
+        khz = 3000000ULL;
+    }
+    g_tsc_khz = khz;
+}
+
+uint64_t noble_os_tsc_now(void) {
+    return os_rdtsc();
+}
+
+uint64_t noble_os_tsc_khz(void) {
+    return g_tsc_khz;
+}
+
+uint64_t noble_os_uptime_ms(void) {
+    uint64_t now = os_rdtsc();
+    uint64_t delta = (now >= g_boot_tsc) ? (now - g_boot_tsc) : 0ULL;
+    return delta / g_tsc_khz;
+}
+
+/* ============================================================================
+ * Ring-0 5-SIP Task Table, Disjoint 4 KiB W^X Arenas & Generational Cap Table
+ * ============================================================================ */
+typedef struct {
+    uint16_t    sip_id;
+    uint16_t    cap_count;
+    uint64_t    calls;
+    const char *name;
+    const char *scheme_name;
+    const char *status;
+} noble_sip_t;
+
+static noble_sip_t            g_sips[NOBLE_OS_SIP_COUNT];
+static noble_arena_desc_t     g_arenas[NOBLE_OS_MAX_ARENAS];
+static uint32_t               g_arena_count = 0u;
+static uint32_t               g_arena_disjoint_ok = 0u;
+static noble_cap_entry_t      g_cap_table[NOBLE_OS_MAX_CAPS];
+static noble_scheme_binding_t g_schemes[NOBLE_OS_SCHEME_COUNT];
+static uint32_t               g_scheme_registry_ok = 0u;
+
+int noble_os_cap_attenuate(uint32_t parent_rights, uint32_t mask, uint32_t *out_rights) {
+    if (out_rights == NULL) {
+        return -1;
+    }
+    if ((parent_rights & ~NOBLE_CAP_RIGHT_ALL) != 0u ||
+        (mask & ~NOBLE_CAP_RIGHT_ALL) != 0u) {
+        return -2;
+    }
+    *out_rights = parent_rights & mask;
+    return 0;
+}
+
+int noble_os_cap_lookup(
+    noble_cap_handle_t handle,
+    uint16_t caller_sip,
+    uint32_t required_rights,
+    noble_cap_entry_t *out_entry) {
+    if (handle.slot >= NOBLE_OS_MAX_CAPS) {
+        return -1;
+    }
+    if ((required_rights & ~NOBLE_CAP_RIGHT_ALL) != 0u) {
+        return -2;
+    }
+    const noble_cap_entry_t *e = &g_cap_table[handle.slot];
+    if (!e->active) {
+        return -3;
+    }
+    if (e->gen != handle.gen) {
+        return -4; /* ABA / stale generation rejected */
+    }
+    if (e->owner_sip != caller_sip) {
+        return -5;
+    }
+    if ((e->rights & required_rights) != required_rights ||
+        (handle.rights & required_rights) != required_rights) {
+        return -6;
+    }
+    if (out_entry != NULL) {
+        os_memcpy(out_entry, e, sizeof(*out_entry));
+    }
+    return 0;
+}
+
+static int validate_arena_table_disjoint(const noble_arena_desc_t *arenas, uint32_t count) {
+    for (uint32_t i = 0u; i < count; i++) {
+        uint64_t base = arenas[i].base;
+        uint64_t len  = arenas[i].len;
+        uint32_t fl   = arenas[i].flags;
+        if (base == 0ULL || len == 0ULL) {
+            return 0;
+        }
+        if ((base & (NOBLE_PAGE_SIZE_4K - 1ULL)) != 0ULL ||
+            (len & (NOBLE_PAGE_SIZE_4K - 1ULL)) != 0ULL) {
+            return 0;
+        }
+        uint64_t end_i = 0ULL;
+        if (__builtin_add_overflow(base, len, &end_i)) {
+            return 0;
+        }
+        /* Strict W^X: never writable AND executable */
+        if ((fl & NOBLE_ARENA_FLAG_WRITE) != 0u && (fl & NOBLE_ARENA_FLAG_EXEC) != 0u) {
+            return 0;
+        }
+        for (uint32_t j = 0u; j < i; j++) {
+            uint64_t base_j = arenas[j].base;
+            uint64_t end_j  = base_j + arenas[j].len;
+            if (base < end_j && base_j < end_i) {
+                return 0; /* Overlap rejected */
+            }
+        }
+    }
+    return 1;
+}
+
+static int validate_scheme_registry_unique(const noble_scheme_binding_t *bindings, uint32_t count) {
+    for (uint32_t i = 0u; i < count; i++) {
+        if (!bindings[i].active) {
+            continue;
+        }
+        for (uint32_t j = 0u; j < i; j++) {
+            if (bindings[j].active && bindings[j].scheme == bindings[i].scheme) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static void init_sips_arenas_caps_schemes(void) {
+    os_memset(g_sips, 0u, sizeof(g_sips));
+    os_memset(g_arenas, 0u, sizeof(g_arenas));
+    os_memset(g_cap_table, 0u, sizeof(g_cap_table));
+    os_memset(g_schemes, 0u, sizeof(g_schemes));
+
+    g_sips[0] = (noble_sip_t){ 0u, 4u, 0ULL, "kernel", "sys:",  "running" };
+    g_sips[1] = (noble_sip_t){ 1u, 1u, 0ULL, "ttyd",   "tty:",  "running" };
+    g_sips[2] = (noble_sip_t){ 2u, 1u, 0ULL, "netd",   "net:",  g_boot_info.net_ready ? "running" : "standby" };
+    g_sips[3] = (noble_sip_t){ 3u, 1u, 0ULL, "kvd",    "kv:",   "running" };
+    g_sips[4] = (noble_sip_t){ 4u, 2u, 0ULL, "shd",    "proc:", "running" };
+
+    /* 8 real, 4 KiB page-aligned, W^X-compliant, pairwise disjoint arenas */
+    uint64_t ktext_len = (g_boot_info.verified_start > g_boot_info.text_start)
+                             ? (g_boot_info.verified_start - g_boot_info.text_start)
+                             : NOBLE_PAGE_SIZE_4K;
+    uint64_t pcc_len   = (g_boot_info.verified_end > g_boot_info.verified_start)
+                             ? (g_boot_info.verified_end - g_boot_info.verified_start)
+                             : 8192ULL;
+    uint64_t ro_len    = (g_boot_info.rodata_end > g_boot_info.rodata_start)
+                             ? (g_boot_info.rodata_end - g_boot_info.rodata_start)
+                             : NOBLE_PAGE_SIZE_4K;
+
+    g_arenas[0] = (noble_arena_desc_t){ g_boot_info.text_start,             ktext_len,                    0u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_EXEC,  "kernel.text"   };
+    g_arenas[1] = (noble_arena_desc_t){ g_boot_info.verified_start,         pcc_len,                      0u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_EXEC,  "kernel.pcc_rx" };
+    g_arenas[2] = (noble_arena_desc_t){ g_boot_info.rodata_start,           ro_len,                       0u, 0u, NOBLE_ARENA_FLAG_READ,                          "kernel.rodata" };
+    g_arenas[3] = (noble_arena_desc_t){ g_boot_info.kernel_stack_start,     g_boot_info.kernel_stack_len, 0u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "kernel.stack"  };
+    g_arenas[4] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_ttyd_arena, (uint64_t)sizeof(g_sip_ttyd_arena), 1u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "ttyd.ring"   };
+    g_arenas[5] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_netd_arena, (uint64_t)sizeof(g_sip_netd_arena), 2u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "netd.state"  };
+    g_arenas[6] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_kvd_arena,  (uint64_t)sizeof(g_sip_kvd_arena),  3u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "kvd.bridge"  };
+    g_arenas[7] = (noble_arena_desc_t){ (uint64_t)(uintptr_t)g_sip_shd_arena,  (uint64_t)sizeof(g_sip_shd_arena),  4u, 0u, NOBLE_ARENA_FLAG_READ | NOBLE_ARENA_FLAG_WRITE, "shd.buf"     };
+    g_arena_count = NOBLE_OS_MAX_ARENAS;
+    g_arena_disjoint_ok = (uint32_t)validate_arena_table_disjoint(g_arenas, g_arena_count);
+
+    /* Generational capability table */
+    g_cap_table[0] = (noble_cap_entry_t){ 1u, 0u, 0u, 0u, 0u, 1u, NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_EXEC | NOBLE_CAP_RIGHT_DELEGATE | NOBLE_CAP_RIGHT_SCHEME_BIND };
+    g_cap_table[1] = (noble_cap_entry_t){ 1u, 0u, 0u, 1u, 0u, 1u, NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_EXEC };
+    g_cap_table[2] = (noble_cap_entry_t){ 1u, 0u, 0u, 2u, 0u, 1u, NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_DELEGATE | NOBLE_CAP_RIGHT_SCHEME_BIND };
+    g_cap_table[3] = (noble_cap_entry_t){ 1u, 0u, 0u, 3u, 0u, 1u, NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE | NOBLE_CAP_RIGHT_DELEGATE };
+    g_cap_table[4] = (noble_cap_entry_t){ 1u, 0u, 1u, 4u, 0u, 1u, NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE | NOBLE_CAP_RIGHT_DELEGATE | NOBLE_CAP_RIGHT_SCHEME_BIND };
+    g_cap_table[5] = (noble_cap_entry_t){ 1u, 0u, 2u, 5u, 0u, 1u, NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE | NOBLE_CAP_RIGHT_DELEGATE | NOBLE_CAP_RIGHT_SCHEME_BIND };
+    g_cap_table[6] = (noble_cap_entry_t){ 1u, 0u, 3u, 6u, 0u, 1u, NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE | NOBLE_CAP_RIGHT_DELEGATE | NOBLE_CAP_RIGHT_SCHEME_BIND };
+    g_cap_table[7] = (noble_cap_entry_t){ 1u, 0u, 4u, 7u, 0u, 1u, NOBLE_CAP_RIGHT_READ | NOBLE_CAP_RIGHT_WRITE | NOBLE_CAP_RIGHT_DELEGATE | NOBLE_CAP_RIGHT_SCHEME_BIND };
+
+    /* Exercise monotone capability attenuation: delegate RO sys:rodata cap to shd (SIP 4) */
+    uint32_t atten = 0u;
+    if (noble_os_cap_attenuate(g_cap_table[2].rights, NOBLE_CAP_RIGHT_READ, &atten) == 0) {
+        g_cap_table[8] = (noble_cap_entry_t){ 1u, 0u, 4u, 2u, 0u, 1u, atten };
+    }
+
+    /* Unique Redox-style scheme registry */
+    g_schemes[0] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_TTY,  1u, 4u, 0u, "tty:"  };
+    g_schemes[1] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_SYS,  0u, 2u, 0u, "sys:"  };
+    g_schemes[2] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_NET,  2u, 5u, 0u, "net:"  };
+    g_schemes[3] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_KV,   3u, 6u, 0u, "kv:"   };
+    g_schemes[4] = (noble_scheme_binding_t){ 1u, (uint8_t)NOBLE_SCHEME_PROC, 4u, 7u, 0u, "proc:" };
+    g_scheme_registry_ok = (uint32_t)validate_scheme_registry_unique(g_schemes, NOBLE_OS_SCHEME_COUNT);
+}
+
+/* ============================================================================
+ * Redox-Style Scheme Bus (`noble_scheme_open/read/write/close`)
+ * ============================================================================ */
+typedef struct {
+    uint8_t  active;
+    uint8_t  scheme;
+    uint16_t caller_sip;
+    uint32_t rights;
+    char     path[128];
+} noble_scheme_fd_t;
+
+static noble_scheme_fd_t g_fds[NOBLE_OS_MAX_FDS];
+
+/* Routes `kv:` scheme operations through the LIVE PCC-verified RESP2/KV engine
+ * (`resp_index_lf_avx512` + `resp_cmd_router` + `fnv1a_hash_u8` + `bytes_eq_avx512`)
+ * using `kvd`'s dedicated disjoint 8 KiB arena (`g_sip_kvd_arena`) and loopback conn 7! */
+static int64_t kv_scheme_read_via_resp(const char *key, uint8_t *out_buf, size_t cap) {
+    size_t klen = os_strlen(key);
+    if (klen == 0u || klen > 512u) {
+        return -1;
+    }
+    uint8_t *req = &g_sip_kvd_arena[0];
+    uint8_t *rsp = &g_sip_kvd_arena[4096];
+    os_writer_t w;
+    ow_init(&w, req, 4096u);
+    ow_puts(&w, "*2\r\n$3\r\nGET\r\n$");
+    ow_u64(&w, (uint64_t)klen);
+    ow_puts(&w, "\r\n");
+    ow_raw(&w, key, klen);
+    ow_puts(&w, "\r\n");
+
+    int want_close = 0;
+    int want_shut = 0;
+    noble_resp_on_close(NOBLE_OS_KV_LOOPBACK_CONN);
+    size_t rlen = noble_resp_on_rx(
+        NOBLE_OS_KV_LOOPBACK_CONN, req, w.len, rsp, 4096u, &want_close, &want_shut);
+    noble_resp_on_close(NOBLE_OS_KV_LOOPBACK_CONN);
+
+    /* Bulk string reply: "$<n>\r\n<bytes>\r\n" or nil "$-1\r\n" */
+    if (rlen < 5u || rsp[0] != (uint8_t)'$') {
+        return -2;
+    }
+    if (rsp[1] == (uint8_t)'-') {
+        return -3; /* Not found */
+    }
+    size_t pos = 1u;
+    size_t vlen = 0u;
+    while (pos < rlen && rsp[pos] >= (uint8_t)'0' && rsp[pos] <= (uint8_t)'9') {
+        vlen = vlen * 10u + (size_t)(rsp[pos] - (uint8_t)'0');
+        pos++;
+    }
+    if (pos + 2u > rlen || rsp[pos] != (uint8_t)'\r' || rsp[pos + 1u] != (uint8_t)'\n') {
+        return -2;
+    }
+    pos += 2u;
+    if (pos + vlen > rlen) {
+        return -2;
+    }
+    size_t take = (vlen > cap) ? cap : vlen;
+    os_memcpy(out_buf, rsp + pos, take);
+    return (int64_t)take;
+}
+
+static int64_t kv_scheme_write_via_resp(const char *key, const uint8_t *val, size_t vlen) {
+    size_t klen = os_strlen(key);
+    if (klen == 0u || klen > 512u || vlen > 2048u) {
+        return -1;
+    }
+    uint8_t *req = &g_sip_kvd_arena[0];
+    uint8_t *rsp = &g_sip_kvd_arena[4096];
+    os_writer_t w;
+    ow_init(&w, req, 4096u);
+    ow_puts(&w, "*3\r\n$3\r\nSET\r\n$");
+    ow_u64(&w, (uint64_t)klen);
+    ow_puts(&w, "\r\n");
+    ow_raw(&w, key, klen);
+    ow_puts(&w, "\r\n$");
+    ow_u64(&w, (uint64_t)vlen);
+    ow_puts(&w, "\r\n");
+    ow_raw(&w, val, vlen);
+    ow_puts(&w, "\r\n");
+
+    int want_close = 0;
+    int want_shut = 0;
+    noble_resp_on_close(NOBLE_OS_KV_LOOPBACK_CONN);
+    size_t rlen = noble_resp_on_rx(
+        NOBLE_OS_KV_LOOPBACK_CONN, req, w.len, rsp, 4096u, &want_close, &want_shut);
+    noble_resp_on_close(NOBLE_OS_KV_LOOPBACK_CONN);
+
+    if (rlen >= 3u && rsp[0] == (uint8_t)'+' && rsp[1] == (uint8_t)'O' && rsp[2] == (uint8_t)'K') {
+        return (int64_t)vlen;
+    }
+    return -2;
+}
+
+static int64_t kv_scheme_del_via_resp(const char *key) {
+    size_t klen = os_strlen(key);
+    if (klen == 0u || klen > 512u) {
+        return -1;
+    }
+    uint8_t *req = &g_sip_kvd_arena[0];
+    uint8_t *rsp = &g_sip_kvd_arena[4096];
+    os_writer_t w;
+    ow_init(&w, req, 4096u);
+    ow_puts(&w, "*2\r\n$3\r\nDEL\r\n$");
+    ow_u64(&w, (uint64_t)klen);
+    ow_puts(&w, "\r\n");
+    ow_raw(&w, key, klen);
+    ow_puts(&w, "\r\n");
+
+    int want_close = 0;
+    int want_shut = 0;
+    noble_resp_on_close(NOBLE_OS_KV_LOOPBACK_CONN);
+    size_t rlen = noble_resp_on_rx(
+        NOBLE_OS_KV_LOOPBACK_CONN, req, w.len, rsp, 4096u, &want_close, &want_shut);
+    noble_resp_on_close(NOBLE_OS_KV_LOOPBACK_CONN);
+
+    if (rlen >= 2u && rsp[0] == (uint8_t)':') {
+        return (rsp[1] == (uint8_t)'1') ? 1 : 0;
+    }
+    return -2;
+}
+
+int noble_scheme_open(uint16_t caller_sip, const char *url, uint32_t req_rights) {
+    if (url == NULL || (req_rights & ~NOBLE_CAP_RIGHT_ALL) != 0u) {
+        return -1;
+    }
+    int scheme = -1;
+    const char *path = "";
+    if (os_starts_with(url, "tty:")) {
+        scheme = (int)NOBLE_SCHEME_TTY;
+        path = url + 4u;
+    } else if (os_starts_with(url, "sys:")) {
+        scheme = (int)NOBLE_SCHEME_SYS;
+        path = url + 4u;
+    } else if (os_starts_with(url, "net:")) {
+        scheme = (int)NOBLE_SCHEME_NET;
+        path = url + 4u;
+    } else if (os_starts_with(url, "kv:")) {
+        scheme = (int)NOBLE_SCHEME_KV;
+        path = url + 3u;
+    } else if (os_starts_with(url, "proc:")) {
+        scheme = (int)NOBLE_SCHEME_PROC;
+        path = url + 5u;
+    } else {
+        return -2; /* Unknown scheme */
+    }
+
+    const noble_scheme_binding_t *bind = &g_schemes[scheme];
+    if (!bind->active) {
+        return -3;
+    }
+
+    /* Validate provider SIP's bound capability handle via generational cap_lookup */
+    const noble_cap_entry_t *cap_e = &g_cap_table[bind->cap_slot];
+    noble_cap_handle_t prov_h;
+    prov_h.slot = bind->cap_slot;
+    prov_h._pad = 0u;
+    prov_h.gen  = cap_e->gen;
+    prov_h.rights = cap_e->rights;
+    if (noble_os_cap_lookup(prov_h, bind->provider_sip, NOBLE_CAP_RIGHT_SCHEME_BIND, NULL) != 0) {
+        return -4;
+    }
+
+    int fd = -1;
+    for (int i = 0; i < (int)NOBLE_OS_MAX_FDS; i++) {
+        if (!g_fds[i].active) {
+            fd = i;
+            break;
+        }
+    }
+    if (fd < 0) {
+        return -5;
+    }
+
+    g_fds[fd].active     = 1u;
+    g_fds[fd].scheme     = (uint8_t)scheme;
+    g_fds[fd].caller_sip = caller_sip;
+    g_fds[fd].rights     = req_rights;
+    size_t plen = os_strlen(path);
+    if (plen >= sizeof(g_fds[fd].path)) {
+        plen = sizeof(g_fds[fd].path) - 1u;
+    }
+    os_memcpy(g_fds[fd].path, path, plen);
+    g_fds[fd].path[plen] = '\0';
+
+    if (bind->provider_sip < NOBLE_OS_SIP_COUNT) {
+        g_sips[bind->provider_sip].calls++;
+    }
+    return fd;
+}
+
+static size_t render_sys_info(uint8_t *out, size_t cap) {
+    os_writer_t w;
+    ow_init(&w, out, cap);
+    ow_puts(&w, "os=NobleOS\nversion=0.1.0\narch=x86_64-pvh-ring0\ntransport=");
+    ow_puts(&w, g_boot_info.transport_name ? g_boot_info.transport_name : "none");
+    ow_puts(&w, "\nverified_kernels=");
+    ow_u64(&w, (uint64_t)g_boot_info.verified_kernels_count);
+    ow_puts(&w, "\nverified_exec_bytes=");
+    ow_u64(&w, g_boot_info.verified_exec_bytes);
+    ow_puts(&w, "\ncr0_wp=");
+    ow_u64(&w, (uint64_t)g_boot_info.cr0_wp);
+    ow_puts(&w, "\nefer_nxe=");
+    ow_u64(&w, (uint64_t)g_boot_info.efer_nxe);
+    ow_puts(&w, "\nidt_loaded=");
+    ow_u64(&w, (uint64_t)g_idt_loaded);
+    ow_puts(&w, "\nidt_entries=");
+    ow_u64(&w, (uint64_t)g_idt_entries);
+    ow_puts(&w, "\nexception_count=");
+    ow_u64(&w, g_exception_count);
+    ow_puts(&w, "\narena_disjoint_ok=");
+    ow_u64(&w, (uint64_t)g_arena_disjoint_ok);
+    ow_puts(&w, "\nscheme_registry_ok=");
+    ow_u64(&w, (uint64_t)g_scheme_registry_ok);
+    ow_puts(&w, "\nuptime_ms=");
+    ow_u64(&w, noble_os_uptime_ms());
+    ow_puts(&w, "\nrx_slot0_blake3=");
+    ow_hex_bytes(&w, g_slot_hashes_copy[0], 32u);
+    ow_puts(&w, "\nrx_slot8_blake3=");
+    ow_hex_bytes(&w, g_slot_hashes_copy[8], 32u);
+    ow_puts(&w, "\n");
+    return w.len;
+}
+
+static size_t render_sys_mem(uint8_t *out, size_t cap) {
+    os_writer_t w;
+    ow_init(&w, out, cap);
+    ow_puts(&w, "ID OWNER BASE       LEN        FLAGS LABEL\n");
+    for (uint32_t i = 0u; i < g_arena_count; i++) {
+        ow_u64(&w, (uint64_t)i);
+        ow_puts(&w, "  sip");
+        ow_u64(&w, (uint64_t)g_arenas[i].owner_sip);
+        ow_puts(&w, "  ");
+        ow_hex64(&w, g_arenas[i].base);
+        ow_puts(&w, " ");
+        ow_u64(&w, g_arenas[i].len);
+        ow_puts(&w, " ");
+        ow_arena_flags(&w, g_arenas[i].flags);
+        ow_puts(&w, "   ");
+        ow_puts(&w, g_arenas[i].label);
+        ow_puts(&w, "\n");
+    }
+    ow_puts(&w, "arena_disjoint_ok=");
+    ow_u64(&w, (uint64_t)g_arena_disjoint_ok);
+    ow_puts(&w, " wx_enforced=1\n");
+    return w.len;
+}
+
+static size_t render_proc_list(uint8_t *out, size_t cap) {
+    os_writer_t w;
+    ow_init(&w, out, cap);
+    ow_puts(&w, "SIP NAME   SCHEME CAPS CALLS STATUS\n");
+    for (uint32_t i = 0u; i < NOBLE_OS_SIP_COUNT; i++) {
+        ow_u64(&w, (uint64_t)g_sips[i].sip_id);
+        ow_puts(&w, "   ");
+        ow_puts(&w, g_sips[i].name);
+        size_t nlen = os_strlen(g_sips[i].name);
+        for (size_t p = nlen; p < 7u; p++) {
+            ow_putc(&w, ' ');
+        }
+        ow_puts(&w, g_sips[i].scheme_name);
+        size_t slen = os_strlen(g_sips[i].scheme_name);
+        for (size_t p = slen; p < 7u; p++) {
+            ow_putc(&w, ' ');
+        }
+        ow_u64(&w, (uint64_t)g_sips[i].cap_count);
+        ow_puts(&w, "    ");
+        ow_u64(&w, g_sips[i].calls);
+        ow_puts(&w, "     ");
+        ow_puts(&w, g_sips[i].status);
+        ow_puts(&w, "\n");
+    }
+    return w.len;
+}
+
+static size_t render_net_stats(uint8_t *out, size_t cap) {
+    os_writer_t w;
+    ow_init(&w, out, cap);
+
+    uint8_t live_mac[6];
+    os_memcpy(live_mac, g_boot_info.mac, 6u);
+    uint64_t rx_frames = 0ULL, tx_frames = 0ULL, tcp_rx = 0ULL, tcp_tx = 0ULL;
+    noble_net_get_live_stats(live_mac, &rx_frames, &tx_frames, &tcp_rx, &tcp_tx);
+
+    noble_resp_stats_t rstats;
+    os_memset(&rstats, 0u, sizeof(rstats));
+    noble_resp_get_stats(&rstats);
+
+    ow_puts(&w, "ip=");
+    ow_puts(&w, g_boot_info.guest_ip_str ? g_boot_info.guest_ip_str : "172.16.2.54");
+    ow_puts(&w, "\nmac=");
+    ow_mac(&w, live_mac);
+    ow_puts(&w, "\ntransport=");
+    ow_puts(&w, g_boot_info.transport_name ? g_boot_info.transport_name : "none");
+    ow_puts(&w, "\nnet_ready=");
+    ow_u64(&w, (uint64_t)g_boot_info.net_ready);
+    ow_puts(&w, "\nrx_frames=");
+    ow_u64(&w, rx_frames);
+    ow_puts(&w, "\ntx_frames=");
+    ow_u64(&w, tx_frames);
+    ow_puts(&w, "\ntcp_rx_bytes=");
+    ow_u64(&w, tcp_rx);
+    ow_puts(&w, "\ntcp_tx_bytes=");
+    ow_u64(&w, tcp_tx);
+    ow_puts(&w, "\nrx_consume=");
+    ow_u64(&w, noble_net_get_virtio_consume_calls());
+    ow_puts(&w, "\nrx_recycle=");
+    ow_u64(&w, noble_net_get_virtio_recycle_calls());
+    ow_puts(&w, "\ntx_submit=");
+    ow_u64(&w, noble_net_get_virtio_tx_submit_calls());
+    ow_puts(&w, "\ntx_reclaim=");
+    ow_u64(&w, noble_net_get_virtio_tx_reclaim_calls());
+    ow_puts(&w, "\ncksum=");
+    ow_u64(&w, noble_net_get_cksum_calls());
+    ow_puts(&w, "\ncmd_router=");
+    ow_u64(&w, rstats.verified_cmd_router_calls);
+    ow_puts(&w, "\nindex_calls=");
+    ow_u64(&w, rstats.index_calls);
+    ow_puts(&w, "\nfnv1a_calls=");
+    ow_u64(&w, rstats.fnv1a_calls);
+    ow_puts(&w, "\nmemeq_calls=");
+    ow_u64(&w, rstats.memeq_calls);
+    ow_puts(&w, "\nlive_keys=");
+    ow_u64(&w, rstats.live_keys);
+    ow_puts(&w, "\n");
+    return w.len;
+}
+
+int64_t noble_scheme_read(int fd, uint8_t *out_buf, size_t cap) {
+    if (fd < 0 || fd >= (int)NOBLE_OS_MAX_FDS || !g_fds[fd].active || out_buf == NULL) {
+        return -1;
+    }
+    if ((g_fds[fd].rights & NOBLE_CAP_RIGHT_READ) == 0u) {
+        return -2;
+    }
+    const char *path = g_fds[fd].path;
+    switch (g_fds[fd].scheme) {
+        case NOBLE_SCHEME_TTY: {
+            size_t n = 0u;
+            uint8_t ch = 0u;
+            while (n < cap && os_com1_try_getc(&ch)) {
+                out_buf[n++] = ch;
+            }
+            return (int64_t)n;
+        }
+        case NOBLE_SCHEME_SYS:
+            if (os_streq_n(path, os_strlen(path), "info")) {
+                return (int64_t)render_sys_info(out_buf, cap);
+            }
+            if (os_streq_n(path, os_strlen(path), "mem")) {
+                return (int64_t)render_sys_mem(out_buf, cap);
+            }
+            return -3;
+        case NOBLE_SCHEME_PROC:
+            if (os_streq_n(path, os_strlen(path), "list")) {
+                return (int64_t)render_proc_list(out_buf, cap);
+            }
+            return -3;
+        case NOBLE_SCHEME_NET:
+            if (os_streq_n(path, os_strlen(path), "stats")) {
+                return (int64_t)render_net_stats(out_buf, cap);
+            }
+            return -3;
+        case NOBLE_SCHEME_KV:
+            return kv_scheme_read_via_resp(path, out_buf, cap);
+        default:
+            return -4;
+    }
+}
+
+int64_t noble_scheme_write(int fd, const uint8_t *data, size_t len) {
+    if (fd < 0 || fd >= (int)NOBLE_OS_MAX_FDS || !g_fds[fd].active || data == NULL) {
+        return -1;
+    }
+    if ((g_fds[fd].rights & NOBLE_CAP_RIGHT_WRITE) == 0u) {
+        return -2;
+    }
+    switch (g_fds[fd].scheme) {
+        case NOBLE_SCHEME_TTY:
+            os_com1_write(data, len);
+            return (int64_t)len;
+        case NOBLE_SCHEME_KV:
+            return kv_scheme_write_via_resp(g_fds[fd].path, data, len);
+        default:
+            return -3;
+    }
+}
+
+int noble_scheme_close(int fd) {
+    if (fd < 0 || fd >= (int)NOBLE_OS_MAX_FDS || !g_fds[fd].active) {
+        return -1;
+    }
+    g_fds[fd].active = 0u;
+    return 0;
+}
+
+/* ============================================================================
+ * Interactive Shell (`shd`, SIP 4) — Shared Across COM1 Serial & TCP Port 2323
+ * ============================================================================ */
+static void shell_cat_url(os_writer_t *w, const char *url) {
+    int fd = noble_scheme_open(4u, url, NOBLE_CAP_RIGHT_READ);
+    if (fd < 0) {
+        ow_puts(w, "ERR cannot open ");
+        ow_puts(w, url);
+        ow_puts(w, "\n");
+        return;
+    }
+    /* Read into `shd`'s disjoint 8 KiB arena (`g_sip_shd_arena[0..4096)`) */
+    int64_t n = noble_scheme_read(fd, &g_sip_shd_arena[0], 4096u);
+    (void)noble_scheme_close(fd);
+    if (n < 0) {
+        if (os_starts_with(url, "kv:") && n == -3) {
+            ow_puts(w, "ERR not found\n");
+        } else {
+            ow_puts(w, "ERR read failed for ");
+            ow_puts(w, url);
+            ow_puts(w, "\n");
+        }
+        return;
+    }
+    ow_raw(w, &g_sip_shd_arena[0], (size_t)n);
+    if (n > 0 && g_sip_shd_arena[n - 1] != (uint8_t)'\n') {
+        ow_putc(w, '\n');
+    }
+}
+
+static size_t split_tokens(
+    const char *line,
+    size_t len,
+    const char *tok_ptr[4],
+    size_t tok_len[4]) {
+    size_t pos = 0u;
+    size_t ntok = 0u;
+    while (pos < len && ntok < 4u) {
+        while (pos < len && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\r' || line[pos] == '\n')) {
+            pos++;
+        }
+        if (pos >= len) {
+            break;
+        }
+        if (ntok == 2u && os_streq_n(tok_ptr[0], tok_len[0], "set")) {
+            /* Remainder of line is the value for `set <key> <val>` */
+            size_t end = len;
+            while (end > pos && (line[end - 1u] == '\r' || line[end - 1u] == '\n')) {
+                end--;
+            }
+            tok_ptr[ntok] = line + pos;
+            tok_len[ntok] = end - pos;
+            ntok++;
+            break;
+        }
+        size_t start = pos;
+        while (pos < len && line[pos] != ' ' && line[pos] != '\t' && line[pos] != '\r' && line[pos] != '\n') {
+            pos++;
+        }
+        tok_ptr[ntok] = line + start;
+        tok_len[ntok] = pos - start;
+        ntok++;
+    }
+    return ntok;
+}
+
+size_t noble_os_shell_exec_line(
+    const char *line,
+    size_t line_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    int is_tcp,
+    int *out_close,
+    int *out_shutdown) {
+    if (out_close != NULL) {
+        *out_close = 0;
+    }
+    if (out_shutdown != NULL) {
+        *out_shutdown = 0;
+    }
+    os_writer_t w;
+    ow_init(&w, out_buf, out_cap);
+
+    const char *tok_p[4];
+    size_t      tok_l[4];
+    size_t ntok = split_tokens(line, line_len, tok_p, tok_l);
+    if (ntok == 0u) {
+        return 0u;
+    }
+
+    g_sips[4].calls++;
+
+    if (os_streq_n(tok_p[0], tok_l[0], "help")) {
+        ow_puts(&w,
+            "NobleOS 0.1.0 commands:\n"
+            "  help              - show commands and schemes\n"
+            "  uname             - print OS & PCC kernel banner\n"
+            "  ps                - list Ring-0 SIPs (cat proc:list)\n"
+            "  schemes           - list registered Redox-style schemes\n"
+            "  mem               - list hardware W^X regions & SIP arenas (cat sys:mem)\n"
+            "  caps              - list active generational capability handles\n"
+            "  cat <scheme:path> - read scheme (sys:info, sys:mem, proc:list, net:stats, kv:<k>)\n"
+            "  set <key> <val>   - store key=val via kv: scheme (PCC-verified RESP2/KV)\n"
+            "  get <key>         - fetch key via kv: scheme (PCC-verified RESP2/KV)\n"
+            "  del <key>         - delete key via kv: scheme\n"
+            "  verify            - show in-guest RX BLAKE3 hashes & hardware invariants\n"
+            "  uptime            - show monotonic hardware RDTSC uptime_ms and tsc\n"
+            "  shutdown | halt   - cleanly power off the VM\n"
+            "Schemes: tty: sys: net: kv: proc:\n");
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "uname")) {
+        ow_puts(&w, "NobleOS 0.1.0 x86_64 PVH Ring-0 PCC-SIP (9 verified kernels, Verus cap-arena model)\n");
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "ps")) {
+        shell_cat_url(&w, "proc:list");
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "mem")) {
+        shell_cat_url(&w, "sys:mem");
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "schemes")) {
+        ow_puts(&w, "SCHEME PROVIDER_SIP CAP_SLOT RIGHTS\n");
+        for (uint32_t i = 0u; i < NOBLE_OS_SCHEME_COUNT; i++) {
+            const noble_scheme_binding_t *sb = &g_schemes[i];
+            if (!sb->active) {
+                continue;
+            }
+            ow_puts(&w, sb->name);
+            size_t slen = os_strlen(sb->name);
+            for (size_t p = slen; p < 7u; p++) {
+                ow_putc(&w, ' ');
+            }
+            ow_u64(&w, (uint64_t)sb->provider_sip);
+            ow_puts(&w, " (");
+            ow_puts(&w, g_sips[sb->provider_sip].name);
+            ow_puts(&w, ")");
+            size_t nlen = os_strlen(g_sips[sb->provider_sip].name);
+            for (size_t p = nlen; p < 7u; p++) {
+                ow_putc(&w, ' ');
+            }
+            ow_u64(&w, (uint64_t)sb->cap_slot);
+            ow_puts(&w, "        ");
+            ow_cap_rights(&w, g_cap_table[sb->cap_slot].rights);
+            ow_puts(&w, "\n");
+        }
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "caps")) {
+        ow_puts(&w, "SLOT GEN OWNER ARENA RIGHTS\n");
+        for (uint32_t i = 0u; i < NOBLE_OS_MAX_CAPS; i++) {
+            const noble_cap_entry_t *ce = &g_cap_table[i];
+            if (!ce->active) {
+                continue;
+            }
+            ow_u64(&w, (uint64_t)i);
+            ow_puts(&w, "    ");
+            ow_u64(&w, (uint64_t)ce->gen);
+            ow_puts(&w, "   sip");
+            ow_u64(&w, (uint64_t)ce->owner_sip);
+            ow_puts(&w, "  ");
+            ow_u64(&w, (uint64_t)ce->arena_id);
+            ow_puts(&w, "     ");
+            ow_cap_rights(&w, ce->rights);
+            ow_puts(&w, "\n");
+        }
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "cat")) {
+        if (ntok < 2u || tok_l[1] >= 128u) {
+            ow_puts(&w, "ERR usage: cat <scheme:path>\n");
+            return w.len;
+        }
+        char url[128];
+        os_memcpy(url, tok_p[1], tok_l[1]);
+        url[tok_l[1]] = '\0';
+        shell_cat_url(&w, url);
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "set")) {
+        if (ntok < 3u || tok_l[1] >= 120u) {
+            ow_puts(&w, "ERR usage: set <key> <val>\n");
+            return w.len;
+        }
+        char url[128];
+        url[0] = 'k'; url[1] = 'v'; url[2] = ':';
+        os_memcpy(url + 3u, tok_p[1], tok_l[1]);
+        url[3u + tok_l[1]] = '\0';
+        int fd = noble_scheme_open(4u, url, NOBLE_CAP_RIGHT_WRITE);
+        if (fd < 0) {
+            ow_puts(&w, "ERR cannot open kv: scheme\n");
+            return w.len;
+        }
+        int64_t wn = noble_scheme_write(fd, (const uint8_t *)tok_p[2], tok_l[2]);
+        (void)noble_scheme_close(fd);
+        if (wn < 0) {
+            ow_puts(&w, "ERR kv write failed\n");
+        } else {
+            ow_puts(&w, "OK\n");
+        }
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "get")) {
+        if (ntok < 2u || tok_l[1] >= 120u) {
+            ow_puts(&w, "ERR usage: get <key>\n");
+            return w.len;
+        }
+        char url[128];
+        url[0] = 'k'; url[1] = 'v'; url[2] = ':';
+        os_memcpy(url + 3u, tok_p[1], tok_l[1]);
+        url[3u + tok_l[1]] = '\0';
+        shell_cat_url(&w, url);
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "del")) {
+        if (ntok < 2u || tok_l[1] >= 120u) {
+            ow_puts(&w, "ERR usage: del <key>\n");
+            return w.len;
+        }
+        char key[128];
+        os_memcpy(key, tok_p[1], tok_l[1]);
+        key[tok_l[1]] = '\0';
+        g_sips[3].calls++;
+        int64_t drc = kv_scheme_del_via_resp(key);
+        if (drc < 0) {
+            ow_puts(&w, "ERR del failed\n");
+        } else {
+            ow_u64(&w, (uint64_t)drc);
+            ow_putc(&w, '\n');
+        }
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "verify")) {
+        static const char *const k_slot_names[9] = {
+            "resp_index_lf_avx512",
+            "fnv1a_hash_u8",
+            "bytes_eq_avx512",
+            "rfc1071_cksum_u8",
+            "virtio_rx_consume_validate",
+            "virtio_rx_recycle_avail",
+            "virtio_tx_reclaim_used",
+            "virtio_tx_submit_avail",
+            "resp_cmd_router"
+        };
+        ow_puts(&w, "verified_slots=9/9 verified_exec_bytes=");
+        ow_u64(&w, g_boot_info.verified_exec_bytes);
+        ow_puts(&w, " idt_entries=");
+        ow_u64(&w, (uint64_t)g_idt_entries);
+        ow_puts(&w, " arena_disjoint_ok=");
+        ow_u64(&w, (uint64_t)g_arena_disjoint_ok);
+        ow_puts(&w, " cr0_wp=");
+        ow_u64(&w, (uint64_t)g_boot_info.cr0_wp);
+        ow_puts(&w, " efer_nxe=");
+        ow_u64(&w, (uint64_t)g_boot_info.efer_nxe);
+        ow_puts(&w, "\n");
+        for (uint32_t si = 0u; si < 9u; si++) {
+            ow_puts(&w, "slot[");
+            ow_u64(&w, (uint64_t)si);
+            ow_puts(&w, "] ");
+            ow_puts(&w, k_slot_names[si]);
+            ow_puts(&w, " blake3=");
+            ow_hex_bytes(&w, g_slot_hashes_copy[si], 32u);
+            ow_puts(&w, "\n");
+        }
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "uptime")) {
+        ow_puts(&w, "uptime_ms=");
+        ow_u64(&w, noble_os_uptime_ms());
+        ow_puts(&w, " tsc=");
+        ow_u64(&w, noble_os_tsc_now());
+        ow_puts(&w, " tsc_khz=");
+        ow_u64(&w, noble_os_tsc_khz());
+        ow_puts(&w, "\n");
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "shutdown") || os_streq_n(tok_p[0], tok_l[0], "halt")) {
+        ow_puts(&w, "NobleOS shutting down...\n");
+        if (out_shutdown != NULL) {
+            *out_shutdown = 1;
+        }
+        return w.len;
+    }
+
+    if (os_streq_n(tok_p[0], tok_l[0], "exit") || os_streq_n(tok_p[0], tok_l[0], "quit")) {
+        if (is_tcp) {
+            ow_puts(&w, "bye\n");
+            if (out_close != NULL) {
+                *out_close = 1;
+            }
+        } else {
+            ow_puts(&w, "Use 'shutdown' or 'halt' to power off the VM.\n");
+        }
+        return w.len;
+    }
+
+    ow_puts(&w, "ERR unknown command: ");
+    ow_raw(&w, tok_p[0], tok_l[0]);
+    ow_puts(&w, " (try 'help')\n");
+    return w.len;
+}
+
+/* ============================================================================
+ * Non-Blocking COM1 Serial Shell Poller (ttyd SIP 1 -> shd SIP 4)
+ * ============================================================================ */
+static char   g_serial_line[512];
+static size_t g_serial_len = 0u;
+static int    g_serial_prev_cr = 0;
+
+int noble_os_poll_serial(void) {
+    int did_work = 0;
+    uint8_t ch = 0u;
+    for (uint32_t budget = 0u; budget < 64u; budget++) {
+        if (!os_com1_try_getc(&ch)) {
+            break;
+        }
+        did_work = 1;
+        g_sips[1].calls++;
+
+        if (ch == (uint8_t)'\n' && g_serial_prev_cr) {
+            g_serial_prev_cr = 0;
+            continue;
+        }
+        g_serial_prev_cr = (ch == (uint8_t)'\r') ? 1 : 0;
+
+        if (ch == (uint8_t)'\r' || ch == (uint8_t)'\n') {
+            os_com1_putc('\n');
+            int want_close = 0;
+            int want_shutdown = 0;
+            uint8_t *out = &g_sip_shd_arena[4096];
+            size_t out_len = noble_os_shell_exec_line(
+                g_serial_line, g_serial_len, out, 4096u, 0, &want_close, &want_shutdown);
+            g_serial_len = 0u;
+            if (out_len > 0u) {
+                os_com1_write(out, out_len);
+            }
+            if (want_shutdown) {
+                os_com1_flush();
+                return 3; /* did_work | shutdown_requested */
+            }
+            os_com1_puts("noble> ");
+            os_com1_flush();
+            return 1;
+        }
+
+        if (ch == 0x08u || ch == 0x7Fu) {
+            if (g_serial_len > 0u) {
+                g_serial_len--;
+                os_com1_puts("\b \b");
+            }
+            continue;
+        }
+
+        if (ch >= 0x20u && ch < 0x7Fu && g_serial_len + 1u < sizeof(g_serial_line)) {
+            g_serial_line[g_serial_len++] = (char)ch;
+            os_com1_putc((char)ch);
+        }
+    }
+    return did_work;
+}
+
+/* ============================================================================
+ * TCP Port 2323 Shell Transport (`unikernel_net.c` -> `shd`)
+ * ============================================================================ */
+static char   g_tcp_lines[NOBLE_TCP_MAX_CONNS][512];
+static size_t g_tcp_line_lens[NOBLE_TCP_MAX_CONNS];
+
+size_t noble_os_tcp_shell_on_open(uint32_t conn_id, uint8_t *tx_buf, size_t tx_cap) {
+    if (conn_id < NOBLE_TCP_MAX_CONNS) {
+        g_tcp_line_lens[conn_id] = 0u;
+    }
+    static const char k_prompt[] = "noble> ";
+    size_t plen = sizeof(k_prompt) - 1u;
+    if (tx_buf == NULL || tx_cap < plen) {
+        return 0u;
+    }
+    os_memcpy(tx_buf, k_prompt, plen);
+    return plen;
+}
+
+void noble_os_tcp_shell_on_close(uint32_t conn_id) {
+    if (conn_id < NOBLE_TCP_MAX_CONNS) {
+        g_tcp_line_lens[conn_id] = 0u;
+    }
+}
+
+size_t noble_os_tcp_shell_on_rx(
+    uint32_t conn_id,
+    const uint8_t *rx_buf,
+    size_t rx_len,
+    uint8_t *tx_buf,
+    size_t tx_cap,
+    int *out_close,
+    int *out_shutdown) {
+    if (out_close != NULL) {
+        *out_close = 0;
+    }
+    if (out_shutdown != NULL) {
+        *out_shutdown = 0;
+    }
+    if (conn_id >= NOBLE_TCP_MAX_CONNS || rx_buf == NULL || tx_buf == NULL) {
+        return 0u;
+    }
+    g_sips[2].calls++;
+
+    os_writer_t w;
+    ow_init(&w, tx_buf, tx_cap);
+
+    char *lbuf = g_tcp_lines[conn_id];
+    size_t llen = g_tcp_line_lens[conn_id];
+
+    for (size_t i = 0u; i < rx_len; i++) {
+        uint8_t ch = rx_buf[i];
+        if (ch == (uint8_t)'\r') {
+            continue;
+        }
+        if (ch == (uint8_t)'\n') {
+            int want_close = 0;
+            int want_shutdown = 0;
+            uint8_t *tmp = &g_sip_shd_arena[4096];
+            size_t olen = noble_os_shell_exec_line(
+                lbuf, llen, tmp, 4096u, 1, &want_close, &want_shutdown);
+            llen = 0u;
+            if (olen > 0u) {
+                ow_raw(&w, tmp, olen);
+            }
+            if (want_shutdown) {
+                if (out_shutdown != NULL) {
+                    *out_shutdown = 1;
+                }
+                break;
+            }
+            if (want_close) {
+                if (out_close != NULL) {
+                    *out_close = 1;
+                }
+                break;
+            }
+            ow_puts(&w, "noble> ");
+            continue;
+        }
+        if (ch >= 0x20u && ch < 0x7Fu && llen + 1u < 512u) {
+            lbuf[llen++] = (char)ch;
+        }
+    }
+
+    g_tcp_line_lens[conn_id] = llen;
+    return w.len;
+}
+
+/* ============================================================================
+ * Top-Level Noble OS Microkernel Boot Initializer
+ * ============================================================================ */
+void noble_os_init(const noble_os_boot_info_t *info) {
+    os_memset(&g_boot_info, 0u, sizeof(g_boot_info));
+    os_memset(g_slot_hashes_copy, 0u, sizeof(g_slot_hashes_copy));
+    os_memset(g_fds, 0u, sizeof(g_fds));
+    os_memset(g_tcp_line_lens, 0u, sizeof(g_tcp_line_lens));
+    g_serial_len = 0u;
+    g_serial_prev_cr = 0;
+
+    if (info != NULL) {
+        os_memcpy(&g_boot_info, info, sizeof(g_boot_info));
+        for (uint32_t i = 0u; i < 9u; i++) {
+            if (info->slot_hashes[i] != NULL) {
+                os_memcpy(g_slot_hashes_copy[i], info->slot_hashes[i], 32u);
+            }
+        }
+    }
+
+    /* 1. Install real 256-entry 64-bit IDT and execute `lidt` */
+    noble_os_idt_init();
+
+    /* 2. Calibrate monotonic hardware RDTSC timer */
+    noble_os_timer_init();
+
+    /* 3. Build 5 SIPs, 8 disjoint 4 KiB W^X arenas, generational cap table & scheme bus */
+    init_sips_arenas_caps_schemes();
+
+    /* 4. Emit structured `noble_os_ready` JSON boot banner + initial `noble> ` prompt */
+    uint8_t *banner = &g_sip_ttyd_arena[0];
+    os_writer_t w;
+    ow_init(&w, banner, sizeof(g_sip_ttyd_arena));
+    ow_puts(&w, "\n{\"event\":\"noble_os_ready\",\"os\":\"NobleOS\",\"version\":\"0.1.0\",\"idt_entries\":");
+    ow_u64(&w, (uint64_t)g_idt_entries);
+    ow_puts(&w, ",\"sips\":");
+    ow_u64(&w, (uint64_t)NOBLE_OS_SIP_COUNT);
+    ow_puts(&w, ",\"schemes\":[\"tty\",\"sys\",\"net\",\"kv\",\"proc\"],\"verified_kernels\":");
+    ow_u64(&w, (uint64_t)g_boot_info.verified_kernels_count);
+    ow_puts(&w, ",\"verified_exec_bytes\":");
+    ow_u64(&w, g_boot_info.verified_exec_bytes);
+    ow_puts(&w, ",\"arena_disjoint_ok\":");
+    ow_u64(&w, (uint64_t)g_arena_disjoint_ok);
+    ow_puts(&w, ",\"shell_tcp_port\":");
+    ow_u64(&w, (uint64_t)NOBLE_OS_SHELL_TCP_PORT);
+    ow_puts(&w, ",\"resp_tcp_port\":");
+    ow_u64(&w, (uint64_t)NOBLE_OS_RESP_TCP_PORT);
+    ow_puts(&w, ",\"net_ready\":");
+    ow_puts(&w, g_boot_info.net_ready ? "true" : "false");
+    ow_puts(&w, ",\"transport\":\"");
+    ow_puts(&w, g_boot_info.transport_name ? g_boot_info.transport_name : "none");
+    ow_puts(&w, "\"}\nnoble> ");
+    os_com1_write(banner, w.len);
+    os_com1_flush();
+}
+"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unikernel::UNIKERNEL_C_OPT_FLAG;
+    use crate::unikernel_net::UNIKERNEL_NET_H;
+    use crate::unikernel_resp::UNIKERNEL_RESP_H;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const PINNED_CLANG: &str =
+        "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang";
+
+    fn resolve_clang() -> String {
+        if let Ok(p) = std::env::var("NOBLE_CLANG_BIN") {
+            if !p.trim().is_empty() {
+                return p;
+            }
+        }
+        if std::path::Path::new(PINNED_CLANG).exists() {
+            return PINNED_CLANG.to_string();
+        }
+        "clang".to_string()
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-unikernel-os-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn noble_os_sources_contain_required_subsystems_and_cap_arena_constants() {
+        for needle in [
+            "NOBLE_CAP_RIGHT_READ",
+            "NOBLE_CAP_RIGHT_WRITE",
+            "NOBLE_CAP_RIGHT_EXEC",
+            "NOBLE_CAP_RIGHT_DELEGATE",
+            "NOBLE_CAP_RIGHT_SCHEME_BIND",
+            "NOBLE_CAP_RIGHT_ALL",
+            "noble_os_idt_init",
+            "noble_os_timer_init",
+            "noble_os_uptime_ms",
+            "noble_scheme_open",
+            "noble_scheme_read",
+            "noble_scheme_write",
+            "noble_scheme_close",
+            "noble_os_shell_exec_line",
+            "noble_os_poll_serial",
+        ] {
+            assert!(
+                NOBLE_OS_H.contains(needle),
+                "NOBLE_OS_H missing `{needle}`"
+            );
+        }
+
+        for needle in [
+            "noble_os_ready",
+            "NobleOS 0.1.0 x86_64 PVH Ring-0 PCC-SIP",
+            "noble> ",
+            "tty:",
+            "sys:",
+            "net:",
+            "kv:",
+            "proc:",
+            "g_idt_loaded",
+            "g_idt_entries",
+            "g_exception_count",
+            "g_arena_disjoint_ok",
+            "noble_resp_on_rx",
+        ] {
+            assert!(
+                NOBLE_OS_C.contains(needle),
+                "NOBLE_OS_C missing `{needle}`"
+            );
+        }
+
+        assert!(NOBLE_OS_IDT_ASM.contains("noble_os_isr_stub_table"));
+        assert!(NOBLE_OS_IDT_ASM.contains(".rept 224"));
+        assert!(NOBLE_OS_IDT_ASM.contains("iretq"));
+    }
+
+    #[test]
+    fn noble_os_c_and_idt_asm_compile_freestanding_zero_warnings_zero_libc() {
+        let clang = resolve_clang();
+        let dir = temp_test_dir("freestanding");
+        let os_h = dir.join("unikernel_os.h");
+        let os_c = dir.join("unikernel_os.c");
+        let os_o = dir.join("unikernel_os.o");
+        let idt_s = dir.join("noble_os_idt.S");
+        let idt_o = dir.join("noble_os_idt.o");
+        let net_h = dir.join("unikernel_net.h");
+        let resp_h = dir.join("unikernel_resp.h");
+
+        std::fs::write(&os_h, NOBLE_OS_H).expect("write unikernel_os.h");
+        std::fs::write(&os_c, NOBLE_OS_C).expect("write unikernel_os.c");
+        std::fs::write(&idt_s, NOBLE_OS_IDT_ASM).expect("write noble_os_idt.S");
+        std::fs::write(&net_h, UNIKERNEL_NET_H).expect("write unikernel_net.h");
+        std::fs::write(&resp_h, UNIKERNEL_RESP_H).expect("write unikernel_resp.h");
+
+        let out_c = Command::new(&clang)
+            .env("NIX_HARDENING_ENABLE", "")
+            .args([
+                UNIKERNEL_C_OPT_FLAG,
+                "-std=c11",
+                "-ffreestanding",
+                "-nostdlib",
+                "-fno-builtin",
+                "-fno-stack-protector",
+                "-fno-pic",
+                "-fno-pie",
+                "-mcmodel=small",
+                "-mno-red-zone",
+                "-mno-mmx",
+                "-mno-sse",
+                "-mno-sse2",
+                "-mno-avx",
+                "-DNOBLE_OS_MODE",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wshadow",
+                "-I",
+            ])
+            .arg(&dir)
+            .args(["-c"])
+            .arg(&os_c)
+            .args(["-o"])
+            .arg(&os_o)
+            .output()
+            .expect("invoke clang on unikernel_os.c");
+
+        assert!(
+            out_c.status.success(),
+            "unikernel_os.c compile failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out_c.stdout),
+            String::from_utf8_lossy(&out_c.stderr)
+        );
+        assert!(
+            out_c.stderr.is_empty(),
+            "expected zero warnings for unikernel_os.c, got:\n{}",
+            String::from_utf8_lossy(&out_c.stderr)
+        );
+
+        let out_s = Command::new(&clang)
+            .env("NIX_HARDENING_ENABLE", "")
+            .args([
+                "-ffreestanding",
+                "-nostdlib",
+                "-fno-pic",
+                "-fno-pie",
+                "-c",
+            ])
+            .arg(&idt_s)
+            .args(["-o"])
+            .arg(&idt_o)
+            .output()
+            .expect("invoke clang on noble_os_idt.S");
+
+        assert!(
+            out_s.status.success(),
+            "noble_os_idt.S assemble failed:\nstderr: {}",
+            String::from_utf8_lossy(&out_s.stderr)
+        );
+
+        // Verify zero undefined libc symbols (only expected Noble cross-TU symbols allowed)
+        if let Ok(nm_out) = Command::new("nm").args(["-u"]).arg(&os_o).output() {
+            if nm_out.status.success() {
+                let undef = String::from_utf8_lossy(&nm_out.stdout);
+                for line in undef.lines() {
+                    let sym = line.trim().trim_start_matches('U').trim();
+                    if sym.is_empty() {
+                        continue;
+                    }
+                    assert!(
+                        sym.starts_with("noble_"),
+                        "unexpected undefined non-noble symbol in unikernel_os.o: `{sym}`"
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

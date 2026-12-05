@@ -65,6 +65,10 @@ typedef struct {
     uint32_t snd_una;
     uint32_t rcv_nxt;
     uint32_t peer_win;
+#ifdef NOBLE_OS_MODE
+    uint16_t local_port;
+    uint16_t _pad_os;
+#endif
 } noble_tcp_conn_t;
 
 struct noble_net_state {
@@ -182,6 +186,26 @@ int noble_net_process_eth_frame(
     size_t frame_len,
     noble_emit_frame_fn emit_frame,
     void *emit_ctx);
+
+#ifdef NOBLE_OS_MODE
+typedef size_t (*noble_tcp_open_cb)(uint32_t conn_id, uint8_t *tx_buf, size_t tx_cap);
+typedef int (*noble_os_poll_cb)(void);
+
+void noble_net_register_shell_port(
+    uint16_t port,
+    noble_tcp_rx_cb on_rx,
+    noble_tcp_close_cb on_close,
+    noble_tcp_open_cb on_open);
+
+void noble_net_register_os_poll_cb(noble_os_poll_cb poll_cb);
+
+void noble_net_get_live_stats(
+    uint8_t out_mac[6],
+    uint64_t *rx_frames,
+    uint64_t *tx_frames,
+    uint64_t *tcp_rx_bytes,
+    uint64_t *tcp_tx_bytes);
+#endif
 
 #endif /* NOBLE_UNIKERNEL_NET_H */
 "#;
@@ -237,6 +261,10 @@ typedef struct {
     uint32_t snd_una;
     uint32_t rcv_nxt;
     uint32_t peer_win;
+#ifdef NOBLE_OS_MODE
+    uint16_t local_port;
+    uint16_t _pad_os;
+#endif
 } noble_tcp_conn_t;
 
 struct noble_net_state {
@@ -354,6 +382,26 @@ int noble_net_process_eth_frame(
     size_t frame_len,
     noble_emit_frame_fn emit_frame,
     void *emit_ctx);
+
+#ifdef NOBLE_OS_MODE
+typedef size_t (*noble_tcp_open_cb)(uint32_t conn_id, uint8_t *tx_buf, size_t tx_cap);
+typedef int (*noble_os_poll_cb)(void);
+
+void noble_net_register_shell_port(
+    uint16_t port,
+    noble_tcp_rx_cb on_rx,
+    noble_tcp_close_cb on_close,
+    noble_tcp_open_cb on_open);
+
+void noble_net_register_os_poll_cb(noble_os_poll_cb poll_cb);
+
+void noble_net_get_live_stats(
+    uint8_t out_mac[6],
+    uint64_t *rx_frames,
+    uint64_t *tx_frames,
+    uint64_t *tcp_rx_bytes,
+    uint64_t *tcp_tx_bytes);
+#endif
 
 #endif /* NOBLE_UNIKERNEL_NET_H */
 
@@ -521,6 +569,29 @@ static uint8_t g_eth_tx_frame[NOBLE_ETH_FRAME_MAX];
 static int g_rx_want_close = 0;
 static int g_rx_want_shutdown = 0;
 static noble_tcp_close_cb g_global_close_cb = NULL;
+#ifdef NOBLE_OS_MODE
+static uint16_t           g_shell_port        = 0u;
+static noble_tcp_rx_cb    g_shell_on_rx       = NULL;
+static noble_tcp_close_cb g_shell_on_close    = NULL;
+static noble_tcp_open_cb  g_shell_on_open     = NULL;
+static noble_os_poll_cb   g_os_poll_cb        = NULL;
+static uint16_t           g_active_local_port = 0u;
+
+void noble_net_register_shell_port(
+    uint16_t port,
+    noble_tcp_rx_cb on_rx,
+    noble_tcp_close_cb on_close,
+    noble_tcp_open_cb on_open) {
+    g_shell_port     = port;
+    g_shell_on_rx    = on_rx;
+    g_shell_on_close = on_close;
+    g_shell_on_open  = on_open;
+}
+
+void noble_net_register_os_poll_cb(noble_os_poll_cb poll_cb) {
+    g_os_poll_cb = poll_cb;
+}
+#endif
 
 /* =========================================================================
  * Protocol constants
@@ -590,10 +661,23 @@ static void tcp_close_slot(noble_net_state_t *st, uint32_t conn_id) {
         return;
     }
     uint8_t prev = st->conns[conn_id].state;
+#ifdef NOBLE_OS_MODE
+    uint16_t prev_lport = st->conns[conn_id].local_port;
+#endif
     noble_net_memset(&st->conns[conn_id], 0u, sizeof(st->conns[conn_id]));
     st->conns[conn_id].state = NOBLE_TCP_CLOSED;
-    if (prev != NOBLE_TCP_CLOSED && st->on_close != NULL) {
-        st->on_close(conn_id);
+    if (prev != NOBLE_TCP_CLOSED) {
+#ifdef NOBLE_OS_MODE
+        if (g_shell_port != 0u && prev_lport == g_shell_port) {
+            if (g_shell_on_close != NULL) {
+                g_shell_on_close(conn_id);
+            }
+            return;
+        }
+#endif
+        if (st->on_close != NULL) {
+            st->on_close(conn_id);
+        }
     }
 }
 
@@ -656,7 +740,11 @@ static void emit_tcp_segment(
 
     /* TCP header */
     uint8_t *tcp = ip + 20u;
+#ifdef NOBLE_OS_MODE
+    wr_be16(tcp + 0u, (g_active_local_port != 0u) ? g_active_local_port : st->cfg.listen_port);
+#else
     wr_be16(tcp + 0u, st->cfg.listen_port);
+#endif
     wr_be16(tcp + 2u, dst_port);
     wr_be32(tcp + 4u, seq);
     wr_be32(tcp + 8u, ack);
@@ -829,6 +917,9 @@ static int find_tcp_conn(const noble_net_state_t *st, const uint8_t peer_ip[4], 
     for (uint32_t i = 0u; i < NOBLE_TCP_MAX_CONNS; i++) {
         if (st->conns[i].state != NOBLE_TCP_CLOSED &&
             st->conns[i].peer_port == peer_port &&
+#ifdef NOBLE_OS_MODE
+            st->conns[i].local_port == g_active_local_port &&
+#endif
             noble_net_memcmp(st->conns[i].peer_ip, peer_ip, 4u) == 0) {
             return (int)i;
         }
@@ -837,6 +928,28 @@ static int find_tcp_conn(const noble_net_state_t *st, const uint8_t peer_ip[4], 
 }
 
 static int alloc_tcp_conn(noble_net_state_t *st) {
+#ifdef NOBLE_OS_MODE
+    uint32_t lo = 0u;
+    uint32_t hi = (g_shell_port != 0u) ? 6u : NOBLE_TCP_MAX_CONNS;
+    if (g_shell_port != 0u && g_active_local_port == g_shell_port) {
+        lo = 6u;
+        hi = NOBLE_TCP_MAX_CONNS;
+    }
+    for (uint32_t i = lo; i < hi; i++) {
+        if (st->conns[i].state == NOBLE_TCP_CLOSED) {
+            return (int)i;
+        }
+    }
+    for (uint32_t i = lo; i < hi; i++) {
+        if (st->conns[i].state == NOBLE_TCP_FIN_WAIT ||
+            st->conns[i].state == NOBLE_TCP_LAST_ACK ||
+            st->conns[i].state == NOBLE_TCP_SYN_RECV) {
+            tcp_close_slot(st, i);
+            return (int)i;
+        }
+    }
+    return -1;
+#else
     for (uint32_t i = 0u; i < NOBLE_TCP_MAX_CONNS; i++) {
         if (st->conns[i].state == NOBLE_TCP_CLOSED) {
             return (int)i;
@@ -852,6 +965,7 @@ static int alloc_tcp_conn(noble_net_state_t *st) {
         }
     }
     return -1;
+#endif
 }
 
 static int handle_tcp(
@@ -886,9 +1000,17 @@ static int handle_tcp(
     const uint8_t *payload = tcp + data_off;
     size_t payload_len = tcp_len - data_off;
 
+#ifdef NOBLE_OS_MODE
+    int is_shell = (g_shell_port != 0u && dst_port == g_shell_port);
+    if (dst_port != st->cfg.listen_port && !is_shell) {
+        return 0;
+    }
+    g_active_local_port = dst_port;
+#else
     if (dst_port != st->cfg.listen_port) {
         return 0;
     }
+#endif
 
     int slot = find_tcp_conn(st, src_ip, src_port);
 
@@ -935,6 +1057,9 @@ static int handle_tcp(
         noble_net_memcpy(c->peer_mac, src_mac, 6u);
         noble_net_memcpy(c->peer_ip, src_ip, 4u);
         c->peer_port = src_port;
+#ifdef NOBLE_OS_MODE
+        c->local_port = dst_port;
+#endif
         c->peer_mss = parse_tcp_mss_option(tcp, data_off);
         c->peer_win = peer_win;
 
@@ -981,6 +1106,20 @@ static int handle_tcp(
         if ((flags & TCP_FLAG_ACK) != 0u && ack == c->snd_nxt) {
             c->snd_una = ack;
             c->state = NOBLE_TCP_ESTABLISHED;
+#ifdef NOBLE_OS_MODE
+            if (is_shell && payload_len == 0u && g_shell_on_open != NULL) {
+                size_t open_len = g_shell_on_open(conn_id, g_tx_scratch, NOBLE_TX_SCRATCH_CAP);
+                if (open_len > 0u && open_len <= NOBLE_TCP_TX_MSS) {
+                    emit_tcp_segment(
+                        st, c->peer_mac, c->peer_ip, c->peer_port,
+                        c->snd_nxt, c->rcv_nxt,
+                        TCP_FLAG_PSH | TCP_FLAG_ACK, 65535u, 0,
+                        g_tx_scratch, open_len,
+                        emit_frame, emit_ctx);
+                    c->snd_nxt += (uint32_t)open_len;
+                }
+            }
+#endif
         } else {
             return 0;
         }
@@ -1060,6 +1199,22 @@ static int handle_tcp(
         g_rx_want_close = 0;
         g_rx_want_shutdown = 0;
         size_t tx_len = 0u;
+#ifdef NOBLE_OS_MODE
+        noble_tcp_rx_cb active_rx_cb = is_shell ? g_shell_on_rx : st->cfg.on_rx;
+        if (active_rx_cb != NULL) {
+            tx_len = active_rx_cb(
+                conn_id,
+                new_data,
+                new_len,
+                g_tx_scratch,
+                NOBLE_TX_SCRATCH_CAP,
+                &g_rx_want_close,
+                &g_rx_want_shutdown);
+            if (tx_len > NOBLE_TX_SCRATCH_CAP) {
+                tx_len = NOBLE_TX_SCRATCH_CAP;
+            }
+        }
+#else
         if (st->cfg.on_rx != NULL) {
             tx_len = st->cfg.on_rx(
                 conn_id,
@@ -1073,6 +1228,7 @@ static int handle_tcp(
                 tx_len = NOBLE_TX_SCRATCH_CAP;
             }
         }
+#endif
         int want_close = g_rx_want_close;
         int want_shutdown = g_rx_want_shutdown;
 
@@ -2433,6 +2589,31 @@ static void send_gratuitous_arp(noble_net_state_t *st) {
     emit_eth_wrapper(st, virtio_emit_frame_cb, NULL, f, ETH_HDR_LEN + ARP_PKT_LEN);
 }
 
+#ifdef NOBLE_OS_MODE
+void noble_net_get_live_stats(
+    uint8_t out_mac[6],
+    uint64_t *rx_frames,
+    uint64_t *tx_frames,
+    uint64_t *tcp_rx_bytes,
+    uint64_t *tcp_tx_bytes) {
+    if (out_mac != NULL && g_virtio.initialized) {
+        noble_net_memcpy(out_mac, g_virtio.mac, 6u);
+    }
+    if (rx_frames != NULL) {
+        *rx_frames = g_serve_state.rx_frames;
+    }
+    if (tx_frames != NULL) {
+        *tx_frames = g_serve_state.tx_frames;
+    }
+    if (tcp_rx_bytes != NULL) {
+        *tcp_rx_bytes = g_serve_state.tcp_rx_bytes;
+    }
+    if (tcp_tx_bytes != NULL) {
+        *tcp_tx_bytes = g_serve_state.tcp_tx_bytes;
+    }
+}
+#endif
+
 int noble_net_serve_loop(const noble_net_config_t *cfg) {
     if (cfg == NULL) {
         return -5;
@@ -2453,6 +2634,17 @@ int noble_net_serve_loop(const noble_net_config_t *cfg) {
         int did_work = poll_res & 1;
         int shutdown_req = (poll_res & 2) != 0;
         virtio_tx_reclaim();
+#ifdef NOBLE_OS_MODE
+        if (g_os_poll_cb != NULL) {
+            int os_rc = g_os_poll_cb();
+            if ((os_rc & 1) != 0) {
+                did_work = 1;
+            }
+            if ((os_rc & 2) != 0) {
+                shutdown_req = 1;
+            }
+        }
+#endif
 
         if (shutdown_req != 0) {
             /* Drain SHUTDOWN +OK and FIN|ACK frames and allow peer FIN/ACK to settle */

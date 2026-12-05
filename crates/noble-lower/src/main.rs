@@ -59,11 +59,12 @@ use noble_lower::store_world_emit::{
     store_world_text_hex_diagnostic, StoreWorldCalleeStore, StoreWorldProgramKind,
 };
 use noble_lower::unikernel::{
-    parse_ipv4_octets, run_build_unikernel, BuildUnikernelArgs, UnikernelDiagnosticMode,
-    UnikernelMode, DEFAULT_BYTES_EQ_FN, DEFAULT_CKSUM_FN, DEFAULT_CLANG_BIN, DEFAULT_FNV1A_FN,
-    DEFAULT_GATEWAY_IP, DEFAULT_GUEST_IP, DEFAULT_K1_FN, DEFAULT_K5_FN, DEFAULT_LLD_BIN,
-    DEFAULT_RESP_CMD_ROUTER_FN, DEFAULT_RESP_INDEX_FN, DEFAULT_VIRTIO_CONSUME_FN,
-    DEFAULT_VIRTIO_RECYCLE_FN, DEFAULT_VIRTIO_TX_RECLAIM_FN, DEFAULT_VIRTIO_TX_SUBMIT_FN,
+    parse_ipv4_octets, run_build_noble_os, run_build_unikernel, BuildNobleOsArgs,
+    BuildUnikernelArgs, NobleOsVmmTarget, UnikernelDiagnosticMode, UnikernelMode,
+    DEFAULT_BYTES_EQ_FN, DEFAULT_CKSUM_FN, DEFAULT_CLANG_BIN, DEFAULT_FNV1A_FN, DEFAULT_GATEWAY_IP,
+    DEFAULT_GUEST_IP, DEFAULT_K1_FN, DEFAULT_K5_FN, DEFAULT_LLD_BIN, DEFAULT_RESP_CMD_ROUTER_FN,
+    DEFAULT_RESP_INDEX_FN, DEFAULT_VIRTIO_CONSUME_FN, DEFAULT_VIRTIO_RECYCLE_FN,
+    DEFAULT_VIRTIO_TX_RECLAIM_FN, DEFAULT_VIRTIO_TX_SUBMIT_FN,
 };
 use noble_lower::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 use serde::Deserialize;
@@ -2228,6 +2229,145 @@ fn main() {
             lld_bin,
         };
         match run_build_unikernel(&uargs) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "built": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    }))
+                    .unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("build-noble-os") {
+        let rest = &args[2..];
+        let output_path = match cli_arg_val(rest, "--out").or_else(|| cli_arg_val(rest, "--output"))
+        {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","built":false,"error_code":"E_UNIKERNEL_USAGE","error":"build-noble-os requires --out <ELF> [--vmm cloud-hypervisor|qemu] [--ip <A.B.C.D>] [--gateway <A.B.C.D>] [--resp-cmd-router-pcc <PATH> | --resp-cmd-router-elf <PATH> | --cmd-router-elf <PATH>] [--diagnostic-mode <MODE>] [--clang <PATH>] [--lld <PATH>]"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let vmm = match cli_arg_val(rest, "--vmm") {
+            Some(raw) => match NobleOsVmmTarget::parse_cli(&raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => NobleOsVmmTarget::CloudHypervisor,
+        };
+        let guest_ip = match cli_arg_val(rest, "--ip").or_else(|| cli_arg_val(rest, "--guest-ip")) {
+            Some(raw) => match parse_ipv4_octets(&raw) {
+                Ok(ip) => Some(ip),
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => None,
+        };
+        let gateway_ip =
+            match cli_arg_val(rest, "--gateway").or_else(|| cli_arg_val(rest, "--gateway-ip")) {
+                Some(raw) => match parse_ipv4_octets(&raw) {
+                    Ok(ip) => Some(ip),
+                    Err(err) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
+                        );
+                        std::process::exit(2);
+                    }
+                },
+                None => None,
+            };
+        let diagnostic_mode = match cli_arg_val(rest, "--diagnostic-mode")
+            .or_else(|| cli_arg_val(rest, "--diagnostic"))
+        {
+            Some(raw) => match UnikernelDiagnosticMode::parse_cli(&raw) {
+                Ok(m) => m,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => UnikernelDiagnosticMode::Normal,
+        };
+        let opt_path = |flag: &str| {
+            cli_arg_val(rest, flag)
+                .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+                .map(PathBuf::from)
+        };
+        let opt_hex = |flag: &str| {
+            cli_arg_val(rest, flag).filter(|h| !h.trim().is_empty() && !h.starts_with("--"))
+        };
+        let resp_cmd_router_pcc_path = opt_path("--resp-cmd-router-pcc")
+            .or_else(|| opt_path("--resp-cmd-router-elf"))
+            .or_else(|| opt_path("--cmd-router-elf"));
+        let clang_bin = PathBuf::from(
+            cli_arg_val(rest, "--clang")
+                .or_else(|| std::env::var("NOBLE_CLANG_BIN").ok())
+                .unwrap_or_else(|| DEFAULT_CLANG_BIN.to_string()),
+        );
+        let lld_bin = PathBuf::from(
+            cli_arg_val(rest, "--lld")
+                .or_else(|| std::env::var("NOBLE_LLD_BIN").ok())
+                .unwrap_or_else(|| DEFAULT_LLD_BIN.to_string()),
+        );
+        let os_args = BuildNobleOsArgs {
+            output_path,
+            vmm,
+            guest_ip,
+            gateway_ip,
+            resp_index_pcc_path: opt_path("--resp-index-pcc"),
+            resp_index_expected_blake3: opt_hex("--resp-index-expected-blake3"),
+            fnv1a_pcc_path: opt_path("--fnv1a-pcc"),
+            fnv1a_expected_blake3: opt_hex("--fnv1a-expected-blake3"),
+            bytes_eq_pcc_path: opt_path("--bytes-eq-pcc"),
+            bytes_eq_expected_blake3: opt_hex("--bytes-eq-expected-blake3"),
+            cksum_pcc_path: opt_path("--cksum-pcc"),
+            cksum_expected_blake3: opt_hex("--cksum-expected-blake3"),
+            virtio_consume_pcc_path: opt_path("--virtio-consume-pcc"),
+            virtio_consume_expected_blake3: opt_hex("--virtio-consume-expected-blake3"),
+            virtio_recycle_pcc_path: opt_path("--virtio-recycle-pcc"),
+            virtio_recycle_expected_blake3: opt_hex("--virtio-recycle-expected-blake3"),
+            virtio_tx_reclaim_pcc_path: opt_path("--virtio-tx-reclaim-pcc"),
+            virtio_tx_reclaim_expected_blake3: opt_hex("--virtio-tx-reclaim-expected-blake3"),
+            virtio_tx_submit_pcc_path: opt_path("--virtio-tx-submit-pcc"),
+            virtio_tx_submit_expected_blake3: opt_hex("--virtio-tx-submit-expected-blake3"),
+            resp_cmd_router_pcc_path,
+            resp_cmd_router_expected_blake3: opt_hex("--resp-cmd-router-expected-blake3"),
+            diagnostic_mode,
+            clang_bin,
+            lld_bin,
+        };
+        match run_build_noble_os(&os_args) {
             Ok(receipt) => {
                 println!(
                     "{}",
