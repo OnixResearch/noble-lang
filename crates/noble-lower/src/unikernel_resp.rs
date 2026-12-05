@@ -101,7 +101,13 @@ void noble_resp_register_kv_kernels(
 /* Registers optional checksum call counter callback so INFO reports live cksum_calls. */
 void noble_resp_set_cksum_counter_fn(noble_u64_counter_fn fn);
 
-/* Sets the active count of verified hot-path kernels reported in INFO telemetry (4, 6 or 7). */
+/* Registers optional VirtIO TX call counter callbacks so INFO reports live
+ * noble_verified_tx_reclaim_calls & noble_verified_tx_submit_calls (9-kernel mode). */
+void noble_resp_set_tx_counter_fns(
+    noble_u64_counter_fn tx_reclaim_fn,
+    noble_u64_counter_fn tx_submit_fn);
+
+/* Sets the active count of verified hot-path kernels reported in INFO telemetry (4, 6, 7 or 9). */
 void noble_resp_set_verified_kernels_count(uint32_t count);
 
 /* Registers Noble's consumer-verified RESP2 command router (7-kernel mode) together with the
@@ -216,6 +222,10 @@ static noble_resp_index_fn      g_resp_index_fn;
 static noble_fnv1a_hash_fn      g_fnv1a_fn;
 static noble_bytes_eq_fn        g_bytes_eq_fn;
 static noble_u64_counter_fn     g_cksum_counter_fn;
+#ifdef NOBLE_VERIFIED_VIRTIO_TX
+static noble_u64_counter_fn     g_tx_reclaim_counter_fn;
+static noble_u64_counter_fn     g_tx_submit_counter_fn;
+#endif
 static noble_resp_cmd_router_fn g_cmd_router_fn;
 static uint64_t                 g_verified_rx_bytes;
 static uint32_t                 g_verified_kernels_count;
@@ -907,6 +917,11 @@ static size_t build_info_payload(uint8_t *out, size_t cap) {
             if (vcount >= 6u) {
                 (void)rw_write_cstr(&w, ",virtio_rx_consume_validate,virtio_rx_recycle_avail");
             }
+#ifdef NOBLE_VERIFIED_VIRTIO_TX
+            if (vcount >= 9u) {
+                (void)rw_write_cstr(&w, ",virtio_tx_reclaim_used,virtio_tx_submit_avail");
+            }
+#endif
             if (vcount >= 7u) {
                 (void)rw_write_cstr(&w, ",resp_cmd_router");
                 (void)rw_write_cstr(&w, "\r\nnoble_verified_kernels:");
@@ -917,6 +932,16 @@ static size_t build_info_payload(uint8_t *out, size_t cap) {
             (void)rw_write_cstr(&w, "\r\nnoble_verified_cmd_router_calls:");
             (void)rw_write_u64(&w, g_stats.verified_cmd_router_calls);
         }
+#ifdef NOBLE_VERIFIED_VIRTIO_TX
+        if (g_tx_reclaim_counter_fn != (noble_u64_counter_fn)0) {
+            (void)rw_write_cstr(&w, "\r\nnoble_verified_tx_reclaim_calls:");
+            (void)rw_write_u64(&w, g_tx_reclaim_counter_fn());
+        }
+        if (g_tx_submit_counter_fn != (noble_u64_counter_fn)0) {
+            (void)rw_write_cstr(&w, "\r\nnoble_verified_tx_submit_calls:");
+            (void)rw_write_u64(&w, g_tx_submit_counter_fn());
+        }
+#endif
         if (g_k1_fn != (noble_k1_scan_fn)0) {
             (void)rw_write_cstr(&w, "\r\nk1_calls:");
             (void)rw_write_u64(&w, g_stats.k1_calls);
@@ -1421,6 +1446,10 @@ void noble_resp_engine_init(
     g_fnv1a_fn = (noble_fnv1a_hash_fn)0;
     g_bytes_eq_fn = (noble_bytes_eq_fn)0;
     g_cksum_counter_fn = (noble_u64_counter_fn)0;
+#ifdef NOBLE_VERIFIED_VIRTIO_TX
+    g_tx_reclaim_counter_fn = (noble_u64_counter_fn)0;
+    g_tx_submit_counter_fn = (noble_u64_counter_fn)0;
+#endif
     g_cmd_router_fn = (noble_resp_cmd_router_fn)0;
     g_verified_rx_bytes = 0ULL;
     g_verified_kernels_count = 0u;
@@ -1437,6 +1466,18 @@ void noble_resp_register_kv_kernels(
 
 void noble_resp_set_cksum_counter_fn(noble_u64_counter_fn fn) {
     g_cksum_counter_fn = fn;
+}
+
+void noble_resp_set_tx_counter_fns(
+    noble_u64_counter_fn tx_reclaim_fn,
+    noble_u64_counter_fn tx_submit_fn) {
+#ifdef NOBLE_VERIFIED_VIRTIO_TX
+    g_tx_reclaim_counter_fn = tx_reclaim_fn;
+    g_tx_submit_counter_fn = tx_submit_fn;
+#else
+    (void)tx_reclaim_fn;
+    (void)tx_submit_fn;
+#endif
 }
 
 void noble_resp_set_verified_kernels_count(uint32_t count) {

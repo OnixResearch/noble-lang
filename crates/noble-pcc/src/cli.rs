@@ -645,7 +645,7 @@ pub fn parse_verify_leaf_pcc_args(rest: &[String]) -> Result<VerifyLeafPccArgs, 
     let leaf_raw = cli_arg_val_checked(rest, "--leaf")?.ok_or_else(|| {
         PccElfError::new(
             "E_USAGE",
-            "verify-leaf-pcc requires --leaf <resp_index_lf_avx512|fnv1a_hash_u8|bytes_eq_avx512|rfc1071_cksum_u8|virtio_rx_consume_validate|virtio_rx_recycle_avail> --elf <PATH> (--vaddr <HEX_OR_DEC> | --symbol <SYM>) [--out <RECEIPT.json>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]",
+            "verify-leaf-pcc requires --leaf <resp_index_lf_avx512|fnv1a_hash_u8|bytes_eq_avx512|rfc1071_cksum_u8|virtio_rx_consume_validate|virtio_rx_recycle_avail|virtio_tx_reclaim_used|virtio_tx_submit_avail> --elf <PATH> (--vaddr <HEX_OR_DEC> | --symbol <SYM>) [--out <RECEIPT.json>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]",
         )
     })?;
     let leaf = LeafKernel::parse_cli(&leaf_raw)?;

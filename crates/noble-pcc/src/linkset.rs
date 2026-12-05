@@ -2676,7 +2676,9 @@ fn leaf_proved_isa(leaf: LeafKernel) -> BTreeSet<String> {
         LeafKernel::Fnv1aHashU8
         | LeafKernel::Rfc1071CksumU8
         | LeafKernel::VirtioRxConsumeValidate
-        | LeafKernel::VirtioRxRecycleAvail => {}
+        | LeafKernel::VirtioRxRecycleAvail
+        | LeafKernel::VirtioTxReclaimUsed
+        | LeafKernel::VirtioTxSubmitAvail => {}
         LeafKernel::BytesEqAvx512 => {
             insert_builtin_callee_isa(&mut isa, BuiltinCalleeKind::BytesEqAvx512);
         }

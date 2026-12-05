@@ -134,6 +134,32 @@ uint64_t noble_net_get_virtio_recycle_calls(void);
 uint64_t noble_net_get_virtio_consume_rejects(void);
 uint64_t noble_net_get_virtio_recycle_rejects(void);
 
+/* Optional nanoda-verified Noble VirtIO 1.0 split-ring TX kernels (X86_64VirtioTxSem.lean):
+ *   1. virtio_tx_reclaim_used (96 B PIC, lfence acquire, zero double-fetch):
+ *      %rdi = used_ring (2052 B), %rsi = owner_table (256 B), %rdx = last_used_idx (8 B), %rcx = out_desc_id (8 B)
+ *      Returns: 0 = empty, 1 = reclaimed, -1 = id>=256, -2 = owner!=device
+ *   2. virtio_tx_submit_avail (84 B PIC, sfence release barrier):
+ *      %rdi = avail_ring (516 B), %rsi = owner_table (256 B), %rdx = shadow_avail_idx (8 B), %rcx = desc_id
+ *      Returns: 1 = submitted, -1 = id>=256, -2 = owner!=cpu
+ */
+typedef int64_t (*noble_virtio_tx_reclaim_fn)(
+    const volatile void *used_ring,
+    uint8_t *owner_table,
+    uint64_t *last_used_idx,
+    uint64_t *out_desc_id);
+typedef int64_t (*noble_virtio_tx_submit_fn)(
+    volatile void *avail_ring,
+    uint8_t *owner_table,
+    uint64_t *shadow_avail_idx,
+    int64_t desc_id);
+void noble_net_register_virtio_tx_kernels(
+    noble_virtio_tx_reclaim_fn reclaim_fn,
+    noble_virtio_tx_submit_fn submit_fn);
+uint64_t noble_net_get_virtio_tx_reclaim_calls(void);
+uint64_t noble_net_get_virtio_tx_submit_calls(void);
+uint64_t noble_net_get_virtio_tx_reclaim_rejects(void);
+uint64_t noble_net_get_virtio_tx_submit_rejects(void);
+
 /* Polls virtio-net RX/TX rings & runs Ethernet/ARP/IPv4/ICMP/TCP server until
  * `*out_shutdown` is requested (returns 0) or fatal error.
  */
@@ -279,6 +305,32 @@ uint64_t noble_net_get_virtio_consume_calls(void);
 uint64_t noble_net_get_virtio_recycle_calls(void);
 uint64_t noble_net_get_virtio_consume_rejects(void);
 uint64_t noble_net_get_virtio_recycle_rejects(void);
+
+/* Optional nanoda-verified Noble VirtIO 1.0 split-ring TX kernels (X86_64VirtioTxSem.lean):
+ *   1. virtio_tx_reclaim_used (96 B PIC, lfence acquire, zero double-fetch):
+ *      %rdi = used_ring (2052 B), %rsi = owner_table (256 B), %rdx = last_used_idx (8 B), %rcx = out_desc_id (8 B)
+ *      Returns: 0 = empty, 1 = reclaimed, -1 = id>=256, -2 = owner!=device
+ *   2. virtio_tx_submit_avail (84 B PIC, sfence release barrier):
+ *      %rdi = avail_ring (516 B), %rsi = owner_table (256 B), %rdx = shadow_avail_idx (8 B), %rcx = desc_id
+ *      Returns: 1 = submitted, -1 = id>=256, -2 = owner!=cpu
+ */
+typedef int64_t (*noble_virtio_tx_reclaim_fn)(
+    const volatile void *used_ring,
+    uint8_t *owner_table,
+    uint64_t *last_used_idx,
+    uint64_t *out_desc_id);
+typedef int64_t (*noble_virtio_tx_submit_fn)(
+    volatile void *avail_ring,
+    uint8_t *owner_table,
+    uint64_t *shadow_avail_idx,
+    int64_t desc_id);
+void noble_net_register_virtio_tx_kernels(
+    noble_virtio_tx_reclaim_fn reclaim_fn,
+    noble_virtio_tx_submit_fn submit_fn);
+uint64_t noble_net_get_virtio_tx_reclaim_calls(void);
+uint64_t noble_net_get_virtio_tx_submit_calls(void);
+uint64_t noble_net_get_virtio_tx_reclaim_rejects(void);
+uint64_t noble_net_get_virtio_tx_submit_rejects(void);
 
 /* Polls virtio-net RX/TX rings & runs Ethernet/ARP/IPv4/ICMP/TCP server until
  * `*out_shutdown` is requested (returns 0) or fatal error.
@@ -1354,6 +1406,19 @@ static uint8_t  g_rx_owner_table[256] __attribute__((aligned(64)));
 static uint64_t g_rx_consume_state[3] __attribute__((aligned(64)));
 static uint64_t g_rx_shadow_avail_idx __attribute__((aligned(64)));
 
+static noble_virtio_tx_reclaim_fn g_noble_virtio_tx_reclaim_fn = NULL;
+static noble_virtio_tx_submit_fn g_noble_virtio_tx_submit_fn = NULL;
+static uint64_t g_noble_virtio_tx_reclaim_calls = 0ULL;
+static uint64_t g_noble_virtio_tx_submit_calls = 0ULL;
+static uint64_t g_noble_virtio_tx_reclaim_rejects = 0ULL;
+static uint64_t g_noble_virtio_tx_submit_rejects = 0ULL;
+#ifdef NOBLE_VERIFIED_VIRTIO_TX
+static uint8_t  g_tx_owner_table[256] __attribute__((aligned(64)));
+static uint64_t g_tx_last_used_idx __attribute__((aligned(64)));
+static uint64_t g_tx_reclaimed_desc_id __attribute__((aligned(64)));
+static uint64_t g_tx_shadow_avail_idx __attribute__((aligned(64)));
+#endif
+
 void noble_net_register_virtio_rx_kernels(
     noble_virtio_rx_consume_fn consume_fn,
     noble_virtio_rx_recycle_fn recycle_fn) {
@@ -1379,6 +1444,33 @@ uint64_t noble_net_get_virtio_consume_rejects(void) {
 
 uint64_t noble_net_get_virtio_recycle_rejects(void) {
     return g_noble_virtio_recycle_rejects;
+}
+
+void noble_net_register_virtio_tx_kernels(
+    noble_virtio_tx_reclaim_fn reclaim_fn,
+    noble_virtio_tx_submit_fn submit_fn) {
+    g_noble_virtio_tx_reclaim_fn = reclaim_fn;
+    g_noble_virtio_tx_submit_fn = submit_fn;
+    g_noble_virtio_tx_reclaim_calls = 0ULL;
+    g_noble_virtio_tx_submit_calls = 0ULL;
+    g_noble_virtio_tx_reclaim_rejects = 0ULL;
+    g_noble_virtio_tx_submit_rejects = 0ULL;
+}
+
+uint64_t noble_net_get_virtio_tx_reclaim_calls(void) {
+    return g_noble_virtio_tx_reclaim_calls;
+}
+
+uint64_t noble_net_get_virtio_tx_submit_calls(void) {
+    return g_noble_virtio_tx_submit_calls;
+}
+
+uint64_t noble_net_get_virtio_tx_reclaim_rejects(void) {
+    return g_noble_virtio_tx_reclaim_rejects;
+}
+
+uint64_t noble_net_get_virtio_tx_submit_rejects(void) {
+    return g_noble_virtio_tx_submit_rejects;
 }
 
 void noble_net_register_mmio_map_cb(noble_mmio_map_fn map_fn) {
@@ -1685,6 +1777,14 @@ static void virtio_populate_rings(void) {
     for (uint16_t i = 0u; i < n_tx; i++) {
         g_virtio.tx_free[i] = (uint16_t)(n_tx - 1u - i);
     }
+#ifdef NOBLE_VERIFIED_VIRTIO_TX
+    for (uint16_t i = 0u; i < 256u; i++) {
+        g_tx_owner_table[i] = 0u; /* CPU-owned */
+    }
+    g_tx_last_used_idx = 0ULL;
+    g_tx_reclaimed_desc_id = 0ULL;
+    g_tx_shadow_avail_idx = 0ULL;
+#endif
 }
 
 static int virtio_init_modern(
@@ -2030,6 +2130,33 @@ int noble_virtio_net_init(uint8_t out_mac[6], noble_net_log_fn log_fn) {
     return 0;
 }
 
+#ifdef NOBLE_VERIFIED_VIRTIO_TX
+__attribute__((noinline))
+static void virtio_tx_reclaim(void) {
+    noble_vq_t *txq = &g_virtio.txq;
+    if (g_noble_virtio_tx_reclaim_fn != NULL && txq->qsz == 256u) {
+        for (;;) {
+            int64_t rc = g_noble_virtio_tx_reclaim_fn(
+                (const volatile void *)txq->used,
+                g_tx_owner_table,
+                &g_tx_last_used_idx,
+                &g_tx_reclaimed_desc_id);
+            g_noble_virtio_tx_reclaim_calls++;
+            if (rc == 0) {
+                break;
+            }
+            if (rc != 1) {
+                g_noble_virtio_tx_reclaim_rejects++;
+                break;
+            }
+            uint32_t id = (uint32_t)g_tx_reclaimed_desc_id;
+            if (id < txq->n_bufs && g_virtio.tx_free_cnt < NOBLE_TX_BUFS) {
+                g_virtio.tx_free[g_virtio.tx_free_cnt++] = (uint16_t)id;
+            }
+        }
+    }
+}
+#else
 static void virtio_tx_reclaim(void) {
     noble_vq_t *txq = &g_virtio.txq;
     uint16_t mask = (uint16_t)(txq->qsz - 1u);
@@ -2043,6 +2170,7 @@ static void virtio_tx_reclaim(void) {
         }
     }
 }
+#endif
 
 static void virtio_tx_drain_all(void) {
     for (uint32_t spins = 0u; spins < 2000000u; spins++) {
@@ -2076,17 +2204,36 @@ static void virtio_emit_frame_cb(void *ctx, const uint8_t *frame, size_t len) {
     noble_net_memcpy(buf + hdr_len, frame, len);
 
     noble_vq_t *txq = &g_virtio.txq;
-    uint16_t mask = (uint16_t)(txq->qsz - 1u);
     txq->desc[id].addr = (uint64_t)(uintptr_t)buf;
     txq->desc[id].len = (uint32_t)(hdr_len + len);
     txq->desc[id].flags = 0u;
     txq->desc[id].next = 0u;
 
+#ifdef NOBLE_VERIFIED_VIRTIO_TX
+    if (g_noble_virtio_tx_submit_fn == NULL || txq->qsz != 256u) {
+        g_virtio.tx_free[g_virtio.tx_free_cnt++] = id;
+        return;
+    }
+    int64_t src = g_noble_virtio_tx_submit_fn(
+        (volatile void *)txq->avail,
+        g_tx_owner_table,
+        &g_tx_shadow_avail_idx,
+        (int64_t)(uint64_t)id);
+    g_noble_virtio_tx_submit_calls++;
+    if (src != 1) {
+        g_noble_virtio_tx_submit_rejects++;
+        g_virtio.tx_free[g_virtio.tx_free_cnt++] = id;
+        return;
+    }
+    cpu_mb();
+#else
+    uint16_t mask = (uint16_t)(txq->qsz - 1u);
     uint16_t avail_slot = (uint16_t)(txq->avail->idx & mask);
     txq->avail->ring[avail_slot] = id;
     cpu_mb();
     txq->avail->idx++;
     cpu_mb();
+#endif
 
     virtio_notify_queue(1u, txq);
     /* Opportunistic immediate reclaim keeps TX latency & ring occupancy minimal */
