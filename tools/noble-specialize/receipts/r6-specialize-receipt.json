@@ -1,0 +1,225 @@
+{
+  "schema": "noble-r6-pcc-specialize-receipt/v1",
+  "status": "verified",
+  "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "zero_c11_zero_clang_zero_ncore": true,
+  "total_elapsed_ms": 1157225.85,
+  "stage1_specialized_v1": {
+    "policy_name": "edge-http-acl-v1",
+    "policy_blake3": "9925bc80747f4f16fe02564e3777ff85a9349d151fc12afc603ed68db163e015",
+    "nssa_blake3": "a3faddf667f7ca52342048a08706385ca3e650a2090f89a5fca24c3b8ede9454",
+    "partial_eval_metrics": {
+      "policy_name": "edge-http-acl-v1",
+      "policy_version": 1,
+      "rules_in": 8,
+      "loop_count": 0,
+      "table_mem_loads_eliminated": 48,
+      "wildcard_checks_eliminated": 5,
+      "immediate_comparisons_emitted": 19
+    },
+    "artifact": {
+      "fn_name": "spec_firewall_exec",
+      "ssa_blake3": "87ac03fdbf2751084cea4985cb818797b3691e2bf2f65dea0c27db5c01b07886",
+      "raw_linked_text_blake3": "b7366685902a22b82218339f5ba149b6cf580bd27c8061b6bcb2e15dfe428ed2",
+      "linked_text_len": 2830,
+      "fits_single_4kib_wx_page": true,
+      "stmt_count": 116,
+      "frame_bytes": 704,
+      "static_stack_bound_bytes": 712,
+      "compile_wall_ms": 1.968,
+      "pcc": {
+        "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+        "verified": true,
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "sorry_count": 0,
+        "entry_pre_nonvacuous_verified": true,
+        "inclusive_resource_verified": true,
+        "lean_ms": 6094,
+        "pcc_wall_ms": 565557.579,
+        "nanoda_passed": true,
+        "nanoda_stack_size_bytes": 8388608,
+        "nanoda_ms": 6248,
+        "nanoda_declarations_checked": 5350,
+        "leanchecker_paranoid_passed": true,
+        "leanchecker_paranoid_ms": 266070,
+        "base_cert_blake3": null,
+        "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+        "stmt_blake3": "9c819a9a2c34590c602292f49560cbb3f460ad35e1f1ce023505399064b8e39e"
+      },
+      "regalloc": {
+        "compile_wall_ms": 1.651,
+        "text_len_bytes": 913,
+        "text_blake3": "c1732bacbc084c0563fb820a148540316730ce3db2b1d230196e37cd4ef35a1a",
+        "fits_single_4kib_wx_page": true,
+        "size_reduction_vs_canonical_bytes": 1917
+      },
+      "tamper_control": {
+        "bit_flip_offset_in_text": 1415,
+        "exit_status": 1,
+        "verified": false,
+        "error_code": "E_PCC_SW_BYTES_MISMATCH",
+        "fail_closed": true,
+        "wall_ms": 6191.98
+      }
+    }
+  },
+  "stage2_generic_baseline": {
+    "nssa_blake3": "0596d2a2d4fa35c2a28951eb327d20cf1867733e10f3f14b563f429e6749a9a8",
+    "certified_base_cache": {
+      "cert_blake3": "48bbab17ae82da45354d93b594aacfc049e233590c3e59826661a3ea7e78b969",
+      "paranoid_verified": true,
+      "nanoda_8mb_verified": true,
+      "build_wall_ms": 556441.843
+    },
+    "artifact": {
+      "fn_name": "generic_firewall_exec",
+      "ssa_blake3": "a43365bc359e1392a160b28469aaff8775191a59ce38d34e5c04e2a43453c71c",
+      "raw_linked_text_blake3": "979fe304f857baad8604275e3eb5b394496eefc90f9677a919f347b6f1ff9746",
+      "linked_text_len": 2045,
+      "fits_single_4kib_wx_page": true,
+      "stmt_count": 79,
+      "frame_bytes": 544,
+      "static_stack_bound_bytes": 552,
+      "compile_wall_ms": 1.405,
+      "pcc": {
+        "trust_model": "lean4.35+nanoda-8MB+pinned-paranoid-base",
+        "verified": true,
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "sorry_count": 0,
+        "entry_pre_nonvacuous_verified": true,
+        "inclusive_resource_verified": true,
+        "lean_ms": 3657,
+        "pcc_wall_ms": 13052.177,
+        "nanoda_passed": true,
+        "nanoda_stack_size_bytes": 8388608,
+        "nanoda_ms": 5180,
+        "nanoda_declarations_checked": 5350,
+        "leanchecker_paranoid_passed": false,
+        "leanchecker_paranoid_ms": 0,
+        "base_cert_blake3": "48bbab17ae82da45354d93b594aacfc049e233590c3e59826661a3ea7e78b969",
+        "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+        "stmt_blake3": "6de4c2d0b011845d0e11ccf7cb60c3aa1ac048e22fad25d4b7a4d6ae66ba314c"
+      },
+      "regalloc": null,
+      "tamper_control": null
+    }
+  },
+  "stage3_differential_equivalence": {
+    "total_calls": 10000,
+    "hi_guard_calls": 5000,
+    "lo_guard_calls": 5000,
+    "mismatches": 0,
+    "sigsegv_count": 0,
+    "verdict_counts": {
+      "allow": 3229,
+      "drop": 5521,
+      "rate_limit": 1250
+    },
+    "kernels_compared": [
+      "spec_firewall_exec",
+      "spec_firewall_exec_regalloc",
+      "generic_firewall_exec",
+      "js_oracle"
+    ],
+    "elapsed_ms": 40.82
+  },
+  "stage4_zen5_speedup_benchmark": {
+    "iterations_per_kernel": 200000,
+    "generic_ns_per_pkt": 132.81,
+    "spec_canonical_ns_per_pkt": 101.77,
+    "spec_regalloc_ns_per_pkt": 92.05,
+    "spec_canonical_mpkts_per_sec": 9.83,
+    "spec_regalloc_mpkts_per_sec": 10.86,
+    "generic_mpkts_per_sec": 7.53,
+    "speedup_canonical_vs_generic": 1.31,
+    "speedup_regalloc_vs_generic": 1.44,
+    "checksum_bit_identical": true
+  },
+  "stage5_live_hotswap_v1_to_v2": {
+    "policy_v2_name": "edge-http-acl-v2-hotswap",
+    "policy_v2_blake3": "a597dc653f76cf70c806f11eacdafa0abc8322457acdebc368b081333b82df03",
+    "nssa_v2_blake3": "7c3cf6d2a7f57b085c2c716e8eeb6c66f1bb9a49f27a9eb400674b73a2664191",
+    "partial_eval_metrics": {
+      "policy_name": "edge-http-acl-v2-hotswap",
+      "policy_version": 2,
+      "rules_in": 8,
+      "loop_count": 0,
+      "table_mem_loads_eliminated": 48,
+      "wildcard_checks_eliminated": 4,
+      "immediate_comparisons_emitted": 20
+    },
+    "artifact_v2": {
+      "fn_name": "spec_firewall_exec",
+      "ssa_blake3": "8c97d2f96934700f69980b5226ff08e35b6256d3d70a5052edb1f9273963dccc",
+      "raw_linked_text_blake3": "83eb7ced881814bfceea1197959cda120cca0ddaa1607a72604841565f2bc2a2",
+      "linked_text_len": 2999,
+      "fits_single_4kib_wx_page": true,
+      "stmt_count": 123,
+      "frame_bytes": 752,
+      "static_stack_bound_bytes": 760,
+      "compile_wall_ms": 1.809,
+      "pcc": {
+        "trust_model": "lean4.35+nanoda-8MB+pinned-paranoid-base",
+        "verified": true,
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "sorry_count": 0,
+        "entry_pre_nonvacuous_verified": true,
+        "inclusive_resource_verified": true,
+        "lean_ms": 6156,
+        "pcc_wall_ms": 15850.404,
+        "nanoda_passed": true,
+        "nanoda_stack_size_bytes": 8388608,
+        "nanoda_ms": 5743,
+        "nanoda_declarations_checked": 5350,
+        "leanchecker_paranoid_passed": false,
+        "leanchecker_paranoid_ms": 0,
+        "base_cert_blake3": "48bbab17ae82da45354d93b594aacfc049e233590c3e59826661a3ea7e78b969",
+        "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+        "stmt_blake3": "1c43a2277a4b4caa9611370337515c40920871ce30b1d0622f11277722ca3d19"
+      },
+      "regalloc": {
+        "compile_wall_ms": 2.042,
+        "text_len_bytes": 977,
+        "text_blake3": "d558fe6501d91dfddea148f28783e3e9bde04732855f0813883d7e82c5f12a54",
+        "fits_single_4kib_wx_page": true,
+        "size_reduction_vs_canonical_bytes": 2022
+      },
+      "tamper_control": null
+    },
+    "atomic_wx_swap": {
+      "swap_count": 1,
+      "prev_code_len": 2830,
+      "new_code_len": 2999,
+      "swap_ms": 0.7624
+    },
+    "sentinel_verdicts_before_swap_v1": {
+      "ddos_203_0_113_42_https": 1,
+      "internal_http_alt_8080": -30,
+      "external_http_80": -42
+    },
+    "sentinel_verdicts_after_swap_v2": {
+      "ddos_203_0_113_42_https": -30,
+      "internal_http_alt_8080": 1,
+      "external_http_80": -30
+    },
+    "post_swap_prot_none_calls": 1000,
+    "post_swap_mismatches": 0,
+    "zero_restart": true
+  },
+  "hygiene": {
+    "leaked_proofs_oleans": 0,
+    "host_local_paths_in_receipt": 0
+  }
+}
