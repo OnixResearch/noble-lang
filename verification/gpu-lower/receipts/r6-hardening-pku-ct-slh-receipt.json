@@ -1,0 +1,212 @@
+{
+  "schema": "noble-r6-hardening-pku-ct-slh-receipt/v1",
+  "milestone": "R6-Track1-Hardening-PKU-CT-ROP-SLH",
+  "verified": true,
+  "properties_proved": {
+    "pku_wrpkru_domain_isolation": {
+      "theorems": [
+        "X86_64HardeningSem.pku_no_wrpkru_preserves_domain",
+        "X86_64HardeningSem.pku_rdpkru_preserves_domain",
+        "X86_64HardeningSem.pku_domain_isolation_no_cross_write"
+      ],
+      "negative_controls": [
+        "X86_64HardeningSem.neg_wrpkru_gadget_rejected"
+      ],
+      "positive_controls": [
+        "X86_64HardeningSem.pos_rdpkru_accepted"
+      ]
+    },
+    "constant_time_secret_taint": {
+      "theorems": [
+        "X86_64HardeningSem.ct_checker_zero_secret_leakage"
+      ],
+      "negative_controls": [
+        "X86_64HardeningSem.neg_secret_branch_rejected",
+        "X86_64HardeningSem.neg_secret_memaddr_rejected",
+        "X86_64HardeningSem.neg_secret_div_rejected"
+      ],
+      "positive_controls": [
+        "X86_64HardeningSem.pos_ct_cswap_accepted"
+      ]
+    },
+    "zero_gadget_rop_jop": {
+      "theorems": [
+        "X86_64HardeningSem.zero_indirect_gadgets_sound",
+        "X86_64HardeningSem.zero_indirect_gadgets_bytes_sound"
+      ],
+      "negative_controls": [
+        "X86_64HardeningSem.neg_jmp_reg_gadget_rejected",
+        "X86_64HardeningSem.neg_call_reg_gadget_rejected",
+        "X86_64HardeningSem.neg_syscall_gadget_rejected",
+        "X86_64HardeningSem.neg_int80_gadget_rejected"
+      ],
+      "positive_controls": [
+        "X86_64HardeningSem.pos_direct_only_accepted"
+      ]
+    },
+    "spectre_v1_slh_masking": {
+      "theorems": [
+        "X86_64HardeningSem.slh_pow2_mask_lt",
+        "X86_64HardeningSem.slh_cmov_clamp_lt",
+        "X86_64HardeningSem.applySlhMask_lt",
+        "X86_64HardeningSem.slh_masked_load_in_bounds"
+      ],
+      "negative_controls": [
+        "X86_64HardeningSem.neg_unmasked_spec_load_rejected",
+        "X86_64HardeningSem.neg_unmasked_spec_load_can_oob"
+      ],
+      "positive_controls": [
+        "X86_64HardeningSem.pos_slh_pow2_accepted",
+        "X86_64HardeningSem.pos_slh_cmov_accepted"
+      ]
+    }
+  },
+  "lean_verification": {
+    "verified": true,
+    "proof_relpath": "verification/gpu-lower/proofs/X86_64HardeningSem.lean",
+    "proof_sha256": "8f8b281d2f7e1ba6e0023ad64737ec1f1486778ca4051df98714b32a1df51ec6",
+    "line_count": 1340,
+    "exported_theorem_count": 25,
+    "exported_theorems": [
+      "X86_64HardeningSem.pku_no_wrpkru_preserves_domain",
+      "X86_64HardeningSem.pku_rdpkru_preserves_domain",
+      "X86_64HardeningSem.pku_domain_isolation_no_cross_write",
+      "X86_64HardeningSem.neg_wrpkru_gadget_rejected",
+      "X86_64HardeningSem.pos_rdpkru_accepted",
+      "X86_64HardeningSem.ct_checker_zero_secret_leakage",
+      "X86_64HardeningSem.pos_ct_cswap_accepted",
+      "X86_64HardeningSem.neg_secret_branch_rejected",
+      "X86_64HardeningSem.neg_secret_memaddr_rejected",
+      "X86_64HardeningSem.neg_secret_div_rejected",
+      "X86_64HardeningSem.zero_indirect_gadgets_sound",
+      "X86_64HardeningSem.zero_indirect_gadgets_bytes_sound",
+      "X86_64HardeningSem.neg_jmp_reg_gadget_rejected",
+      "X86_64HardeningSem.neg_call_reg_gadget_rejected",
+      "X86_64HardeningSem.neg_syscall_gadget_rejected",
+      "X86_64HardeningSem.neg_int80_gadget_rejected",
+      "X86_64HardeningSem.pos_direct_only_accepted",
+      "X86_64HardeningSem.slh_pow2_mask_lt",
+      "X86_64HardeningSem.slh_cmov_clamp_lt",
+      "X86_64HardeningSem.applySlhMask_lt",
+      "X86_64HardeningSem.slh_masked_load_in_bounds",
+      "X86_64HardeningSem.pos_slh_pow2_accepted",
+      "X86_64HardeningSem.pos_slh_cmov_accepted",
+      "X86_64HardeningSem.neg_unmasked_spec_load_rejected",
+      "X86_64HardeningSem.neg_unmasked_spec_load_can_oob"
+    ],
+    "sorry_count": 0,
+    "lean_warnings": 0,
+    "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "lean_compile_ms": 1536.194,
+    "leanexport_ms": 589.469,
+    "export_bytes": 10641425,
+    "export_lines": 205273,
+    "nanoda_8mb_passed": true,
+    "nanoda_8mb_ms": 323.843,
+    "nanoda_declarations_checked": 3172,
+    "leanchecker_paranoid_fresh_passed": true,
+    "leanchecker_paranoid_fresh_ms": 45735.143,
+    "total_lean_stage_ms": 48343.298
+  },
+  "production_os_kernel_scan": {
+    "verified": true,
+    "kernels_audited": 5,
+    "total_text_bytes": 18823,
+    "total_decoded_instructions": 2780,
+    "total_wrpkru_opcodes": 0,
+    "total_syscall_opcodes": 0,
+    "total_int_opcodes": 0,
+    "total_indirect_jmp_call_gadgets": 0,
+    "kernels": [
+      {
+        "kernel_relpath": "kernels/os/os_curve25519_id.nssa",
+        "fn_name": "os_curve25519_id_exec",
+        "ssa_blake3": "a34557ae85cf069d92e19da146701423e39f6305abdbdbf19f5759ac9ad536cc",
+        "linked_text_blake3": "d9e9dfd7a1d406aef73222e9bdaaf02d5b008c06703e1da394f3d45fd2c9d6f2",
+        "text_bytes": 4096,
+        "decoded_instructions": 610,
+        "raw_wrpkru_0f01ef_count": 0,
+        "raw_rdpkru_0f01ee_count": 0,
+        "raw_syscall_0f05_count": 0,
+        "decoded_wrpkru_count": 0,
+        "decoded_syscall_count": 0,
+        "decoded_int_count": 0,
+        "decoded_indirect_jmp_call_count": 0,
+        "compile_ms": 1.968,
+        "all_hardening_checks_passed": true
+      },
+      {
+        "kernel_relpath": "kernels/os/os_aead_chacha.nssa",
+        "fn_name": "os_aead_chacha_exec",
+        "ssa_blake3": "b2574118e25822f8ef021f3d83bde6ae80c1037a564b1fffaf4eff52ef6136d6",
+        "linked_text_blake3": "cd37dfbe044ef3212f6afcef62be6d9c8691081ed09d411f04afbe035adb8f47",
+        "text_bytes": 4027,
+        "decoded_instructions": 590,
+        "raw_wrpkru_0f01ef_count": 0,
+        "raw_rdpkru_0f01ee_count": 0,
+        "raw_syscall_0f05_count": 0,
+        "decoded_wrpkru_count": 0,
+        "decoded_syscall_count": 0,
+        "decoded_int_count": 0,
+        "decoded_indirect_jmp_call_count": 0,
+        "compile_ms": 1.599,
+        "all_hardening_checks_passed": true
+      },
+      {
+        "kernel_relpath": "kernels/os/os_blake3_auth.nssa",
+        "fn_name": "os_blake3_auth_exec",
+        "ssa_blake3": "9d56f4a44925eb4c48629760f34f073402fd363f08091db361fbd58ea61b8665",
+        "linked_text_blake3": "51c69b86e2624058ed995cf36ae9a9b8a4a8e381fef55a438a9b4191a3e568b0",
+        "text_bytes": 4060,
+        "decoded_instructions": 596,
+        "raw_wrpkru_0f01ef_count": 0,
+        "raw_rdpkru_0f01ee_count": 0,
+        "raw_syscall_0f05_count": 0,
+        "decoded_wrpkru_count": 0,
+        "decoded_syscall_count": 0,
+        "decoded_int_count": 0,
+        "decoded_indirect_jmp_call_count": 0,
+        "compile_ms": 1.64,
+        "all_hardening_checks_passed": true
+      },
+      {
+        "kernel_relpath": "kernels/os/os_cap_arena.nssa",
+        "fn_name": "os_cap_arena_exec",
+        "ssa_blake3": "056cf61cec5852e2796f523ec3e7994741e2410ff6a7a54545669b0330ed0ad7",
+        "linked_text_blake3": "738097221ada736ff52afb7e1623f9e93226b401a0c1938b402a0c14a7e8ca6c",
+        "text_bytes": 2727,
+        "decoded_instructions": 404,
+        "raw_wrpkru_0f01ef_count": 0,
+        "raw_rdpkru_0f01ee_count": 0,
+        "raw_syscall_0f05_count": 0,
+        "decoded_wrpkru_count": 0,
+        "decoded_syscall_count": 0,
+        "decoded_int_count": 0,
+        "decoded_indirect_jmp_call_count": 0,
+        "compile_ms": 1.801,
+        "all_hardening_checks_passed": true
+      },
+      {
+        "kernel_relpath": "kernels/os/os_kv_engine.nssa",
+        "fn_name": "os_kv_engine_exec",
+        "ssa_blake3": "f004195eebaae2685e5ab5d3b29a8ac9f0106c6a8017e88988fa5aed65ccd385",
+        "linked_text_blake3": "a5de26793a41ca231e388969704727929c4e13fa6b983e9f8738635f55381bb0",
+        "text_bytes": 3913,
+        "decoded_instructions": 580,
+        "raw_wrpkru_0f01ef_count": 0,
+        "raw_rdpkru_0f01ee_count": 0,
+        "raw_syscall_0f05_count": 0,
+        "decoded_wrpkru_count": 0,
+        "decoded_syscall_count": 0,
+        "decoded_int_count": 0,
+        "decoded_indirect_jmp_call_count": 0,
+        "compile_ms": 1.935,
+        "all_hardening_checks_passed": true
+      }
+    ]
+  }
+}
