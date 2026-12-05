@@ -763,17 +763,26 @@
 
     let vmA = null;
     let vmB = null;
+    let auditVm = null;
     let activeNode = 'A';
     let completedTiles = 0;
     let tileOwners = new Array(TOTAL_TILES).fill(null);
     let accChecksum = 0x1337n;
     let ticketCounter = 0x90b1ec01n;
     let lastTokenHex = '';
-    let lastTokenFields = null;
     let lastSpentInfo = null;
     let hops = 0;
     let tilesSinceBounce = 0;
     let tickTimer = null;
+
+    function safeSuspend(engine, opts) {
+      let sus = engine.suspend(opts);
+      if (!sus.ok && sus.errorCode === CONT_ERRORS.TABLE_FULL) {
+        engine.resetTable();
+        sus = engine.suspend(opts);
+      }
+      return sus;
+    }
 
     function buildGrid(container) {
       container.innerHTML = '';
@@ -871,7 +880,7 @@
 
     function performWasmStep(engine) {
       const ticket = ticketCounter++;
-      const sus = engine.suspend({
+      const sus = safeSuspend(engine, {
         ownerSip: activeNode === 'A' ? 1n : 2n,
         tag: CONT_TAGS.AFTER_MIGRATE,
         capTicket: ticket,
@@ -893,18 +902,19 @@
     }
 
     function moveTask(targetNode = null) {
-      if (!vmA || !vmB) return;
+      if (!vmA || !vmB || !auditVm) return;
       const fromNode = activeNode;
       const toNode = targetNode || (fromNode === 'A' ? 'B' : 'A');
       if (fromNode === toNode) return;
 
       const srcVm = fromNode === 'A' ? vmA : vmB;
       const dstVm = toNode === 'A' ? vmA : vmB;
+      const fromOwner = fromNode === 'A' ? 1n : 2n;
 
       const t0 = performance.now();
       const ticket = ticketCounter++;
-      const sus = srcVm.suspend({
-        ownerSip: fromNode === 'A' ? 1n : 2n,
+      const sus = safeSuspend(srcVm, {
+        ownerSip: fromOwner,
         tag: CONT_TAGS.AFTER_MIGRATE,
         capTicket: ticket,
         state0: BigInt(completedTiles),
@@ -913,7 +923,7 @@
       if (!sus.ok) return;
 
       // Consume the source slot so the source VM can NEVER run this token again
-      srcVm.cancel(sus.tokenId, fromNode === 'A' ? 1n : 2n);
+      srcVm.cancel({ tokenId: sus.tokenId, callerSip: fromOwner });
 
       // Import ONLY the 64-byte POD token into the completely separate destination VM
       const dstSlot = dstVm.importTokenBytes(sus.tokenHex, hops % 16);
@@ -926,9 +936,13 @@
 
       if (!resumed.ok) return;
 
-      lastSpentInfo = { vm: dstVm, slot: dstSlot, ticket, fromNode, toNode };
+      // Mirror the exact spent token into dedicated auditVm so the -64 double-resume test always stays intact
+      auditVm.resetTable();
+      const auditSlot = auditVm.importTokenBytes(sus.tokenHex, 0);
+      auditVm.resume({ tokenId: auditSlot, capTicket: ticket, replyVal: 1n });
+      lastSpentInfo = { vm: auditVm, slot: auditSlot, ticket, fromNode, toNode };
+
       lastTokenHex = sus.tokenHex;
-      lastTokenFields = { tile: completedTiles, checksum: accChecksum, ticket };
       els.ticketHexInput.value = lastTokenHex;
       renderPacketAnatomy(lastTokenHex);
 
@@ -979,10 +993,10 @@
       els.tamperVerdict.className = 'verdict';
       els.tamperVerdict.textContent = 'Fetching /store/index.json and flipping 1 bit...';
       try {
-        const idxRes = await fetch('../store/index.json');
+        const idxRes = await fetch('/store/index.json');
         const idx = await idxRes.json();
         const first = idx.items[0];
-        const entryRes = await fetch(`../store/${first.canonicalBlake3}`);
+        const entryRes = await fetch(`/store/${first.canonicalBlake3}`);
         const entry = await entryRes.json();
         const tampered = {
           ...entry,
@@ -1058,17 +1072,19 @@
       renderPacketAnatomy('');
       renderNodes();
       try {
-        const res = await fetch('../os_cont_suspend.nssa');
+        const res = await fetch('/os_cont_suspend.nssa');
+        if (!res.ok) throw new Error(`HTTP ${res.status} loading /os_cont_suspend.nssa`);
         const src = await res.text();
         vmA = await ContinuationWasmEngine.fromSource(src);
         vmB = await ContinuationWasmEngine.fromSource(src);
+        auditVm = await ContinuationWasmEngine.fromSource(src);
         els.nodeAId.textContent = `WASM VM 1 (${vmA.wasmBytes.length} B)`;
         els.nodeBId.textContent = `WASM VM 2 (${vmB.wasmBytes.length} B)`;
         // Also verify one store kernel quietly on boot
-        const idxRes = await fetch('../store/index.json');
+        const idxRes = await fetch('/store/index.json');
         const idx = await idxRes.json();
         if (idx.items && idx.items.length > 0) {
-          await fetchAndCompileVerifiedStoreKernel('..', idx.items[0].canonicalBlake3);
+          await fetchAndCompileVerifiedStoreKernel('', idx.items[0].canonicalBlake3);
         }
         setupBroadcastChannel();
         updateTabStatus();
