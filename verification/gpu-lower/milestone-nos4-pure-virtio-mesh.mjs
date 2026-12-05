@@ -43,7 +43,6 @@ function resolveBin(envVar, candidates) {
 
 const NOBLE_LOWER_BIN = resolveBin('NOBLE_LOWER_BIN', [
   process.env.CARGO_TARGET_DIR ? path.join(process.env.CARGO_TARGET_DIR, 'release', 'noble-lower') : null,
-  '/tmp/noble-target-nos4/release/noble-lower',
   path.join(REPO_ROOT, 'target', 'release', 'noble-lower'),
   path.join(os.homedir(), '.cargo-target', 'release', 'noble-lower'),
 ]);
