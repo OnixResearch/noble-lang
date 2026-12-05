@@ -1,0 +1,167 @@
+// Noble OS Mesh Capability Firewall & Rate-Limit Policy Service
+// Authored in high-level structured Noble Core (`.ncore`) — zero manual byte-offset math!
+//
+// Pipeline (Track 4 — T1_NATIVE_BYTES):
+//   os_cap_policy.ncore
+//     -> noble-core-storeworld.mjs  (deterministic StoreWorld .nssa)
+//     -> noble-lower compile-store-world  (pure x86-64 ELF64 .so, 0 Clang/LLVM)
+//     -> noble-pcc verify-store-world-pcc --independent-kernel
+//        (Lean 4.35 0 sorryAx + nanoda_bin 8 MiB stack + leanchecker-paranoid --fresh)
+
+const MAX_RULES = 16;
+const MAX_CAPS_MASK = 0x1F;
+const MAX_HOPS_CEIL = 8;
+const MAX_QUOTA = 0xFFFFFFFF;
+const POLICY_WIRE_TAG = 0x504F4C59; // ASCII "POLY" stored big-endian via @be
+
+const OP_ADD_RULE = 1;
+const OP_EVAL_REQUEST = 2;
+const OP_REVOKE_SCHEME = 3;
+
+enum PolicyAction {
+  ALLOW = 0,
+  DENY = -30,
+  RATE_LIMIT = -36,
+  BAD_RULE = -37,
+}
+
+// 32-byte packed rule entry (power-of-two stride = 32 B; exercises u64, u32, u16, u8)
+struct RuleEntry {
+  scheme_id: u64,
+  max_caps: u64,
+  quota_limit: u32,
+  used_count: u32,
+  max_hops: u16,
+  active: u8,
+  flags: u8,
+  rule_ver: u32,
+}
+
+// 544-byte packed policy table (32 B counters header + 16 * 32 B rule slots)
+struct PolicyTable {
+  rule_count: u64,
+  allow_total: u64,
+  deny_total: u64,
+  rate_limit_total: u64,
+  rules: [RuleEntry; 16],
+}
+
+// 64-byte packed request/response mailbox
+struct PolicyReq {
+  slot_idx: u64,
+  scheme_id: u64,
+  caps: u64,
+  hops: u64,
+  quota_limit: u64,
+  out_matched: u64,
+  out_rem: u64,
+  wire_tag_be: u32,
+  wire_flags_be: u16,
+  pad: u16,
+}
+
+@pre writable_const %table 1024
+@pre writable_const %io 64
+fn os_cap_policy_exec(buf %table: PolicyTable, buf %io: PolicyReq, %op: i64, %arg: i64) -> i64 {
+  let mut rc = PolicyAction::DENY;
+
+  if (%op == OP_ADD_RULE) {
+    let slot = %io.slot_idx;
+    let scheme = %io.scheme_id;
+    let max_caps = %io.caps;
+    let max_hops = %io.hops;
+    let quota = %io.quota_limit;
+
+    if (slot < MAX_RULES && max_caps <= MAX_CAPS_MASK && max_hops <= MAX_HOPS_CEIL && quota <= MAX_QUOTA) {
+      let was_active = %table.rules[slot].active;
+      let prev_ver = %table.rules[slot].rule_ver;
+      if (was_active == 0) {
+        %table.rule_count = %table.rule_count + 1;
+      }
+      %table.rules[slot].scheme_id = scheme;
+      %table.rules[slot].max_caps = max_caps;
+      %table.rules[slot].quota_limit = quota;
+      %table.rules[slot].used_count = 0;
+      %table.rules[slot].max_hops = max_hops;
+      %table.rules[slot].active = 1;
+      %table.rules[slot].flags = 1;
+      %table.rules[slot].rule_ver = prev_ver + 1;
+      rc = PolicyAction::ALLOW;
+    } else {
+      rc = PolicyAction::BAD_RULE;
+    }
+  } else if (%op == OP_EVAL_REQUEST) {
+    let req_scheme = %io.scheme_id;
+    let req_caps = %io.caps;
+    let req_hops = %io.hops;
+
+    let mut matched = 0;
+    let mut matched_slot = 0;
+    let mut rem_quota = 0;
+
+    for i in 0..MAX_RULES {
+      if (matched == 0) {
+        let r_active = %table.rules[i].active;
+        let r_scheme = %table.rules[i].scheme_id;
+        if (r_active == 1 && r_scheme == req_scheme) {
+          let r_caps = %table.rules[i].max_caps;
+          let r_hops = %table.rules[i].max_hops;
+          let r_quota = %table.rules[i].quota_limit;
+          let r_used = %table.rules[i].used_count;
+
+          let caps_ok = (req_caps & r_caps) == req_caps;
+          let hops_ok = req_hops <= r_hops;
+          matched = 1;
+          matched_slot = i;
+
+          if (caps_ok && hops_ok) {
+            if (r_used < r_quota) {
+              let next_used = r_used + 1;
+              %table.rules[i].used_count = next_used;
+              rem_quota = r_quota - next_used;
+              rc = PolicyAction::ALLOW;
+            } else {
+              rem_quota = 0;
+              rc = PolicyAction::RATE_LIMIT;
+            }
+          } else {
+            rc = PolicyAction::DENY;
+          }
+        }
+      }
+    }
+
+    if (rc == PolicyAction::ALLOW) {
+      %table.allow_total = %table.allow_total + 1;
+      %io.out_matched = matched_slot;
+      %io.out_rem = rem_quota;
+      @be %io.wire_tag_be = POLICY_WIRE_TAG;
+      @be %io.wire_flags_be = 1;
+    } else if (rc == PolicyAction::RATE_LIMIT) {
+      %table.rate_limit_total = %table.rate_limit_total + 1;
+      %io.out_matched = matched_slot;
+      %io.out_rem = 0;
+    } else {
+      %table.deny_total = %table.deny_total + 1;
+    }
+  } else if (%op == OP_REVOKE_SCHEME) {
+    let target_scheme = %io.scheme_id;
+    let mut revoked = 0;
+
+    for i in 0..MAX_RULES {
+      let r_active = %table.rules[i].active;
+      let r_scheme = %table.rules[i].scheme_id;
+      if (r_active == 1 && r_scheme == target_scheme) {
+        %table.rules[i].active = 0;
+        %table.rules[i].used_count = 0;
+        revoked = revoked + 1;
+        %table.rule_count = %table.rule_count - 1;
+      }
+    }
+
+    %io.out_matched = revoked;
+    rc = PolicyAction::ALLOW;
+  }
+
+  return rc;
+}
