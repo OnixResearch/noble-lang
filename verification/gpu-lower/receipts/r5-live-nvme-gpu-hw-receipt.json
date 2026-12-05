@@ -1,0 +1,140 @@
+{
+  "schema": "noble-r5-live-nvme-gpu-hw-receipt/v1",
+  "milestone": "R5-Track3-Live-NVMe-GPU-IRQ-ZeroC11-PureNobleOS",
+  "status": "passed",
+  "timestamp_utc": "2026-12-05T20:48:19.531Z",
+  "build": {
+    "c_lines": 0,
+    "clang_invocations": 0,
+    "lld_invocations": 0,
+    "trampoline_bytes": 3039,
+    "verified_noble_os_bytes": 52610,
+    "verified_code_pct": 94.539,
+    "verified_kernels_count": 11,
+    "elf_size_bytes": 90112,
+    "elf_blake3": "348cf5955a376d1326b2febdc4eb2b3b58973a79958811096dff91d94fcd1cf2",
+    "raw_linked_text_blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191",
+    "wx_enforced": true,
+    "zero_wx_segments": true,
+    "stack_guard_unmapped": true,
+    "boot_rx_self_verify_enabled": true,
+    "nvme_driver_enabled": true,
+    "gpu_framebuffer_enabled": true,
+    "timer_irq_preemption_enabled": true,
+    "idt_vectors": 48,
+    "callees": [
+      {
+        "name": "os_cap_arena",
+        "fn_name": "os_cap_arena_exec",
+        "byte_len": 2727,
+        "raw_text_blake3": "5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c"
+      },
+      {
+        "name": "os_shell_parse",
+        "fn_name": "os_shell_parse_exec",
+        "byte_len": 4069,
+        "raw_text_blake3": "77f19b87eab42b0ee9697f6160af1e13436c33d299fcd7b22c8bda7f97055de5"
+      },
+      {
+        "name": "os_linear_ring",
+        "fn_name": "os_linear_ring_exec",
+        "byte_len": 3116,
+        "raw_text_blake3": "1f1cbbe002bc65bcb0777b3b2245e992f82281db874a6e0e7f7fc5a6627ec471"
+      },
+      {
+        "name": "os_cafs_engine",
+        "fn_name": "os_cafs_engine_exec",
+        "byte_len": 4070,
+        "raw_text_blake3": "f4196242ed01760aec15d4f79abc5aedc93f273951cb891bca8eea401a0aa21f"
+      },
+      {
+        "name": "os_kv_engine",
+        "fn_name": "os_kv_engine_exec",
+        "byte_len": 3913,
+        "raw_text_blake3": "d788cb5c723288b0ad989bfffd1f060e991e0e3216773405681307c04088cfcb"
+      },
+      {
+        "name": "os_mesh_proto",
+        "fn_name": "os_mesh_proto_exec",
+        "byte_len": 3767,
+        "raw_text_blake3": "18e31aa9ada6c3a7d7645e0a1ac95712dd889f8a4d78f63fe903d4c92196960a"
+      },
+      {
+        "name": "os_sip_exec",
+        "fn_name": "os_sip_exec_step",
+        "byte_len": 4035,
+        "raw_text_blake3": "cbbaded6e14173e464dee722ef51838d808be644941b7a4d615952b0f879d928"
+      },
+      {
+        "name": "os_blake3_auth",
+        "fn_name": "os_blake3_auth_exec",
+        "byte_len": 4060,
+        "raw_text_blake3": "217e840ec04b6ab47ffb8df0fe87c5198f1dddca5115d8b160760fbc54ea07db"
+      },
+      {
+        "name": "os_nvme_queue",
+        "fn_name": "os_nvme_queue_exec",
+        "byte_len": 3288,
+        "raw_text_blake3": "62fe5c2eb55722a53200c71096ad19a3b8a222d5be3223b42d82e069ec8c7f34"
+      },
+      {
+        "name": "os_gpu_compositor",
+        "fn_name": "os_gpu_compositor_exec",
+        "byte_len": 4043,
+        "raw_text_blake3": "65a431c33add34d2c67dd910ed5e95f2a2ef33350bb48bc0858190fcf4ddffdb"
+      }
+    ]
+  },
+  "boot_rx_tamper_negative_control": {
+    "rejected_fail_closed": true,
+    "marker": "BOOT_RX_TAMPER",
+    "clean_exit_rc": 0
+  },
+  "test1_live_nvme_2boot_persistence": {
+    "passed": true,
+    "boot1_initial_empty": true,
+    "boot1_write_gen": 1,
+    "boot1_write_lba": 1,
+    "boot1_write_payload": 322371585,
+    "boot2_recovered_gen": 1,
+    "boot2_recovered_payload": 322371585,
+    "dma_ownership_guard_neg": {
+      "denied_fail_closed": true,
+      "rc": -99,
+      "submitted_before": 7,
+      "submitted_after": 7
+    }
+  },
+  "test2_live_midwrite_sigkill_recovery": {
+    "passed": true,
+    "committed_before_crash_gen": 2,
+    "torn_inflight_gen": 3,
+    "torn_inflight_lba": 1,
+    "crash_signal": "SIGKILL",
+    "boot3_recovered_gen": 2,
+    "boot3_recovered_payload": 322371586,
+    "boot3_valid_slots_after_crash": 1,
+    "boot3_post_recovery_commit_gen": 3,
+    "boot3_post_recovery_payload": 322371587
+  },
+  "test3_live_gpu_framebuffer_screendump": {
+    "passed": true,
+    "resolution": "640x480",
+    "bpp": 32,
+    "compositor_pixels_written": 382,
+    "compositor_surfaces": 4,
+    "ppm_total_pixels": 307200,
+    "ppm_exact_match_pixels": 307200,
+    "ppm_mismatched_pixels": 0,
+    "ppm_sha256": "b602caa17f6ae2b5289dfbbade9ed7f25250f12707fff26baa100db00b81c2c9"
+  },
+  "test4_live_hardware_timer_irq0": {
+    "passed": true,
+    "idt_vector": "0x20",
+    "pit_hz_approx": 100,
+    "ticks_sample_1": 5,
+    "ticks_sample_2": 30,
+    "ticks_sample_3": 55,
+    "strictly_monotonic": true
+  }
+}

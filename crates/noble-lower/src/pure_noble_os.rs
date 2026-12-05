@@ -44,6 +44,8 @@ const OS_SMP_SCHED_SSA: &str = include_str!("../../../kernels/os/os_smp_sched.ns
 const OS_AEAD_CHACHA_SSA: &str = include_str!("../../../kernels/os/os_aead_chacha.nssa");
 const OS_MERKLE_CAFS_SSA: &str = include_str!("../../../kernels/os/os_merkle_cafs.nssa");
 const OS_GOSSIP_PEER_SSA: &str = include_str!("../../../kernels/os/os_gossip_peer.nssa");
+const OS_NVME_QUEUE_SSA: &str = include_str!("../../../kernels/os/os_nvme_queue.nssa");
+const OS_GPU_COMPOSITOR_SSA: &str = include_str!("../../../kernels/os/os_gpu_compositor.nssa");
 
 /// Canonical deterministic StoreWorld `.nssa` compiled from
 /// `tools/noble-core/examples/os_cap_policy.ncore` via `tools/noble-core/noble-core-storeworld.mjs`
@@ -296,6 +298,25 @@ pub const EXPECTED_NOS10_VERIFIED_BYTES: usize = EXPECTED_NOS7_VERIFIED_BYTES
     + EXPECTED_OS_AEAD_CHACHA_LEN
     + EXPECTED_OS_MERKLE_CAFS_LEN
     + EXPECTED_OS_GOSSIP_PEER_LEN;
+
+/// Exact byte length and BLAKE3 digest of Lean-proved `os_nvme_queue_exec` (`R4 Track 2` / `R5-HW`).
+pub const EXPECTED_OS_NVME_QUEUE_LEN: usize = 3_288;
+pub const EXPECTED_OS_NVME_QUEUE_RAW_TEXT_BLAKE3: &str =
+    "62fe5c2eb55722a53200c71096ad19a3b8a222d5be3223b42d82e069ec8c7f34";
+
+/// Exact byte length and BLAKE3 digest of Lean-proved `os_gpu_compositor_exec` (`R4 Track 1` / `R5-HW`).
+pub const EXPECTED_OS_GPU_COMPOSITOR_LEN: usize = 4_043;
+pub const EXPECTED_OS_GPU_COMPOSITOR_RAW_TEXT_BLAKE3: &str =
+    "65a431c33add34d2c67dd910ed5e95f2a2ef33350bb48bc0858190fcf4ddffdb";
+
+/// Combined Lean-proved machine-code bytes in R5-HW (`41,219 + 4,060 + 3,288 + 4,043 = 52,610 B`, 11 kernels).
+pub const EXPECTED_R5_HW_VERIFIED_BYTES: usize = EXPECTED_PURE_OS_KERNEL_LEN
+    + EXPECTED_OS_BLAKE3_AUTH_LEN
+    + EXPECTED_OS_NVME_QUEUE_LEN
+    + EXPECTED_OS_GPU_COMPOSITOR_LEN;
+
+/// Number of 64-bit IDT vectors wired in R5-HW (`0..31` exceptions + `32` PIT IRQ0 + `33..47` PIC IRQs).
+pub const R5_IDT_VECTORS: usize = 48;
 
 /// Maximum permitted raw trampoline size in bytes (NOS-3).
 pub const MAX_TRAMPOLINE_BYTES: usize = 511;
@@ -749,6 +770,104 @@ const PTE_PS_2M: u64 = 1 << 7;
 const PTE_NX: u64 = 1 << 63;
 
 // ============================================================================
+// Round 5 Track 3 (`--r5-hw`) Fixed 4 KiB W^X Memory Map
+// (11 Lean-Proved Kernels = 52,610 B + PCIe NVMe + Bochs VGA LFB + PIT/PIC IRQ0)
+// ============================================================================
+
+/// R5-HW `PT_LOAD[0]` (`PF_R | PF_X`): 15 pages = 61,440 B (`0x0020_0000..0x0020_F000`).
+/// - Page 0 (`0x0020_0000`): Pure-Rust PVH + W^X + 48-vector IDT (IRQ0) + PCIe NVMe + Bochs VGA trampoline + XEN note at `+0x0F00`
+/// - Pages 1..12 (`0x0020_1000..0x0020_C000`): Lean-proved `os_pure_kernel_step` + 7 callees (`41,219 B`)
+/// - Page 12 (`0x0020_C000..0x0020_D000`): Lean-proved `os_blake3_auth_exec` (`4,060 B`)
+/// - Page 13 (`0x0020_D000..0x0020_E000`): Lean-proved `os_nvme_queue_exec` (`3,288 B`)
+/// - Page 14 (`0x0020_E000..0x0020_F000`): Lean-proved `os_gpu_compositor_exec` (`4,043 B`)
+pub const R5_RX_LOAD_PAGES: usize = 15;
+pub const R5_RX_LOAD_SIZE: usize = R5_RX_LOAD_PAGES * PAGE_SIZE; // 61,440 B
+pub const R5_BLAKE3_AUTH_VADDR: u64 = 0x0020_C000;
+pub const R5_BLAKE3_AUTH_OFFSET_IN_RX: usize = 12 * PAGE_SIZE;
+pub const R5_NVME_QUEUE_VADDR: u64 = 0x0020_D000;
+pub const R5_NVME_QUEUE_OFFSET_IN_RX: usize = 13 * PAGE_SIZE;
+pub const R5_GPU_COMPOSITOR_VADDR: u64 = 0x0020_E000;
+pub const R5_GPU_COMPOSITOR_OFFSET_IN_RX: usize = 14 * PAGE_SIZE;
+
+/// R5-HW `PT_LOAD[1]` (`PF_R | PF_W`, non-executable `NX`):
+/// `0x0020_F000..0x0023_5000` (38 pages = 155,648 B memsz; 6 file-backed pages = 24,576 B filesz).
+pub const R5_RW_LOAD_VADDR: u64 = 0x0020_F000;
+pub const R5_RW_LOAD_FILE_OFFSET: u64 = RX_LOAD_FILE_OFFSET + R5_RX_LOAD_SIZE as u64; // 0x0001_0000
+pub const R5_RW_LOAD_FILE_PAGES: usize = 6; // PML4, PDPT, PD, PT, GDT+IDT, Config
+pub const R5_RW_LOAD_FILESZ: usize = R5_RW_LOAD_FILE_PAGES * PAGE_SIZE; // 24,576 B
+pub const R5_RW_LOAD_MEM_PAGES: usize = 38; // pages 15..53
+pub const R5_RW_LOAD_MEMSZ: usize = R5_RW_LOAD_MEM_PAGES * PAGE_SIZE; // 155,648 B
+pub const R5_ELF_TOTAL_BYTES: usize =
+    RX_LOAD_FILE_OFFSET as usize + R5_RX_LOAD_SIZE + R5_RW_LOAD_FILESZ; // 90,112 B
+
+pub const R5_PML4_VADDR: u64 = 0x0020_F000;
+pub const R5_PDPT_VADDR: u64 = 0x0021_0000;
+pub const R5_PD_VADDR: u64 = 0x0021_1000;
+pub const R5_PT_VADDR: u64 = 0x0021_2000;
+pub const R5_GDT_VADDR: u64 = 0x0021_3000;
+pub const R5_GDTR_VADDR: u64 = 0x0021_3018;
+pub const R5_IDTR_VADDR: u64 = 0x0021_3028;
+pub const R5_IDT_VADDR: u64 = 0x0021_3100; // 48 * 16 B = 768 B (0x0021_3100..0x0021_3400)
+pub const R5_CONFIG_VADDR: u64 = 0x0021_4000;
+pub const R5_OS_WORLD_VADDR: u64 = 0x0021_5000; // 4 pages (16 KiB)
+pub const R5_IO_BUF_VADDR: u64 = 0x0021_9000; // 1 page
+pub const R5_AUTH_CTX_VADDR: u64 = 0x0021_A000; // 1 page
+pub const R5_AUTH_PKT_VADDR: u64 = 0x0021_B000; // 1 page
+pub const R5_STATE_VADDR: u64 = 0x0021_C000; // 1 page (rbp points here)
+pub const R5_NVME_STATE_VADDR: u64 = 0x0021_D000; // 1 page (os_nvme_queue_exec %nvme)
+pub const R5_NVME_IO_VADDR: u64 = 0x0021_E000; // 1 page (os_nvme_queue_exec %io)
+pub const R5_NVME_ASQ_VADDR: u64 = 0x0021_F000; // 1 page (NVMe Admin SQ)
+pub const R5_NVME_ACQ_VADDR: u64 = 0x0022_0000; // 1 page (NVMe Admin CQ)
+pub const R5_NVME_IOSQ_VADDR: u64 = 0x0022_1000; // 1 page (NVMe I/O SQ 1)
+pub const R5_NVME_IOCQ_VADDR: u64 = 0x0022_2000; // 1 page (NVMe I/O CQ 1)
+pub const R5_NVME_DMA_BUF0_VADDR: u64 = 0x0022_3000; // 1 page (DMA window start)
+pub const R5_NVME_DMA_BUF1_VADDR: u64 = 0x0022_4000; // 1 page
+pub const R5_DMA_WIN_START: u64 = R5_NVME_DMA_BUF0_VADDR;
+pub const R5_DMA_WIN_END: u64 = 0x0022_5000; // exclusive (2 pages = 8 KiB DMA window)
+pub const R5_GPU_DISP_VADDR: u64 = 0x0022_5000; // 1 page (os_gpu_compositor_exec %disp)
+pub const R5_GPU_IO_VADDR: u64 = 0x0022_6000; // 1 page (os_gpu_compositor_exec %io)
+pub const R5_MMIO_PT_POOL_VADDR: u64 = 0x0022_7000; // 9 pages (0x0022_7000..0x0023_0000)
+pub const R5_STACK_GUARD_VADDR: u64 = 0x0023_0000; // UNMAPPED P=0 guard page
+pub const R5_STACK_GUARD_PAGE_IDX: usize = 48;
+pub const R5_STACK_TOP_VADDR: u64 = 0x0023_5000; // 16 KiB Ring-0 stack
+
+// Offsets inside `R5_STATE_VADDR` (`rbp`-relative; 0x00 MUST match `ST_MMIO_PT_NEXT`!)
+const R5_ST_NVME_BAR0: i8 = 0x08;
+const R5_ST_NVME_DB_STRIDE: i8 = 0x10;
+const R5_ST_NVME_CUR_GEN: i8 = 0x18;
+const R5_ST_GPU_FB_BAR0: i8 = 0x20;
+const R5_ST_IRQ0_TICKS: i8 = 0x28;
+const R5_ST_NVME_READY: i8 = 0x30;
+const R5_ST_GPU_READY: i8 = 0x38;
+
+// Crash-safe A/B NVMe record constants
+const R5_NVME_REC_MAGIC: u64 = 0x4E4F_424C_4535_5235; // "NOBLE5R5"
+const R5_NVME_REC_SEAL: u64 = 0x5A5A_A5A5_1234_5678;
+const R5_NVME_PAYLOAD_BASE: u64 = 0x1337_0000;
+
+// Fixed offsets inside `R5_CONFIG_VADDR`
+const R5_CFG_BOOT_DIGEST_OFF: usize = 0x000; // 32 B
+const R5_CFG_MESH_KEY_OFF: usize = 0x020; // 32 B
+const R5_CFG_SURFACES_OFF: usize = 0x040; // 4 * 64 B = 256 B (0x040..0x140)
+const R5_CFG_STRINGS_OFF: usize = 0x160;
+
+const R5_HW_LAYOUT: HwLayout = HwLayout {
+    pml4: R5_PML4_VADDR,
+    io_buf: R5_IO_BUF_VADDR,
+    cafs: 0,
+    mmio_pt_pool: R5_MMIO_PT_POOL_VADDR,
+    blk_vq_state: 0,
+    blk_desc: 0,
+    blk_avail: 0,
+    blk_used: 0,
+    blk_bounce: 0,
+    net_rx_desc: 0,
+    net_rx_avail: 0,
+    net_rx_bufs: 0,
+    net_tx_desc: 0,
+};
+
+// ============================================================================
 // Public Arguments, Receipts & Error Types
 // ============================================================================
 
@@ -793,6 +912,12 @@ pub struct PureNobleOsBuildReceipt {
     pub noble_core_policy_enabled: bool,
     pub code_over_wire_wx_enabled: bool,
     pub smp_sched_enabled: bool,
+    #[serde(default)]
+    pub nvme_driver_enabled: bool,
+    #[serde(default)]
+    pub gpu_framebuffer_enabled: bool,
+    #[serde(default)]
+    pub timer_irq_preemption_enabled: bool,
     pub idt_vectors: usize,
     pub callees: Vec<PureNobleOsCalleeSummary>,
 }
@@ -811,6 +936,8 @@ pub struct CompiledPureNobleOsImage {
     pub aead_chacha_kernel_bytes: Option<Vec<u8>>,
     pub merkle_cafs_kernel_bytes: Option<Vec<u8>>,
     pub gossip_peer_kernel_bytes: Option<Vec<u8>>,
+    pub nvme_queue_kernel_bytes: Option<Vec<u8>>,
+    pub gpu_compositor_kernel_bytes: Option<Vec<u8>>,
     pub raw_linked_text_blake3: String,
     pub linked_text_blake3: String,
     pub elf_blake3: String,
@@ -821,6 +948,9 @@ pub struct CompiledPureNobleOsImage {
     pub noble_core_policy_enabled: bool,
     pub code_over_wire_wx_enabled: bool,
     pub smp_sched_enabled: bool,
+    pub nvme_driver_enabled: bool,
+    pub gpu_framebuffer_enabled: bool,
+    pub timer_irq_preemption_enabled: bool,
     pub idt_vectors: usize,
     pub callees: Vec<PureNobleOsCalleeSummary>,
 }
@@ -1177,6 +1307,54 @@ fn compile_nos10_extra_kernels() -> Result<Nos10ExtraKernels, CallError> {
         merkle_cafs_summary,
         gossip_peer,
         gossip_peer_summary,
+    })
+}
+
+/// Compiled R5-HW extra Lean-proved kernels (`os_blake3_auth_exec`, `os_nvme_queue_exec`, `os_gpu_compositor_exec`).
+struct R5HwExtraKernels {
+    blake3_auth: Vec<u8>,
+    blake3_auth_summary: PureNobleOsCalleeSummary,
+    nvme_queue: Vec<u8>,
+    nvme_queue_summary: PureNobleOsCalleeSummary,
+    gpu_compositor: Vec<u8>,
+    gpu_compositor_summary: PureNobleOsCalleeSummary,
+}
+
+/// Compile and fail-closed BLAKE3-check all 3 additional Lean-proved R5-HW Pure Noble SSA kernels
+/// (`4,060 + 3,288 + 4,043 = 11,391 B`, bringing total verified code to `52,610 B` across 11 kernels).
+fn compile_r5_hw_extra_kernels() -> Result<R5HwExtraKernels, CallError> {
+    let (blake3_auth, blake3_auth_summary) = compile_checked_extra_kernel(
+        "os_blake3_auth",
+        "os_blake3_auth_exec",
+        OS_BLAKE3_AUTH_SSA,
+        EXPECTED_OS_BLAKE3_AUTH_LEN,
+        EXPECTED_OS_BLAKE3_AUTH_RAW_TEXT_BLAKE3,
+        "E_PURE_OS_BLAKE3_AUTH",
+    )?;
+    let (nvme_queue, nvme_queue_summary) = compile_checked_extra_kernel(
+        "os_nvme_queue",
+        "os_nvme_queue_exec",
+        OS_NVME_QUEUE_SSA,
+        EXPECTED_OS_NVME_QUEUE_LEN,
+        EXPECTED_OS_NVME_QUEUE_RAW_TEXT_BLAKE3,
+        "E_PURE_OS_NVME_QUEUE",
+    )?;
+    let (gpu_compositor, gpu_compositor_summary) = compile_checked_extra_kernel(
+        "os_gpu_compositor",
+        "os_gpu_compositor_exec",
+        OS_GPU_COMPOSITOR_SSA,
+        EXPECTED_OS_GPU_COMPOSITOR_LEN,
+        EXPECTED_OS_GPU_COMPOSITOR_RAW_TEXT_BLAKE3,
+        "E_PURE_OS_GPU_COMPOSITOR",
+    )?;
+
+    Ok(R5HwExtraKernels {
+        blake3_auth,
+        blake3_auth_summary,
+        nvme_queue,
+        nvme_queue_summary,
+        gpu_compositor,
+        gpu_compositor_summary,
     })
 }
 
@@ -4728,6 +4906,1118 @@ fn assemble_nos10_trampoline(strs: &Nos10StrAddrs) -> Result<(Vec<u8>, usize), C
 }
 
 // ============================================================================
+// 2D. Round 5 Track 3 (`--r5-hw`) Hardware Bridge Trampoline
+// (In-Guest BLAKE3 Boot RX + Real PCIe NVMe + Bochs VGA LFB + PIT/PIC IRQ0)
+// ============================================================================
+
+struct R5HwStrAddrs {
+    boot_ok: u32,
+    boot_tamper: u32,
+    nvme_write_ok: u32,
+    nvme_read_ok: u32,
+    nvme_read_empty: u32,
+    nvme_err: u32,
+    nvme_partial_pfx: u32,
+    dma_neg_pfx: u32,
+    gpu_draw_ok: u32,
+    gpu_err: u32,
+    irq_stat_pfx: u32,
+    s_gen: u32,
+    s_payload: u32,
+    s_valid: u32,
+    s_after: u32,
+    s_surf: u32,
+    s_prompt: u32,
+    s_nl: u32,
+}
+
+fn build_r5_hw_config_page(
+    verified_kernel: &[u8],
+) -> Result<([u8; PAGE_SIZE], R5HwStrAddrs), CallError> {
+    if verified_kernel.len() < NOS7_BOOT_RX_HASH_LEN {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            "verified kernel shorter than 960 B boot RX hash window",
+        ));
+    }
+    let mut cfg = [0u8; PAGE_SIZE];
+
+    let boot_digest = compute_arx_capsule_digest(&verified_kernel[..NOS7_BOOT_RX_HASH_LEN]);
+    for (i, w) in boot_digest.iter().enumerate() {
+        write_u64_le(&mut cfg, R5_CFG_BOOT_DIGEST_OFF + i * 8, *w);
+    }
+    for (i, w) in NOS7_MESH_SHARED_KEY.iter().enumerate() {
+        write_u64_le(&mut cfg, R5_CFG_MESH_KEY_OFF + i * 8, *w);
+    }
+
+    // 4 verified RGBA32 surfaces for `os_gpu_compositor_exec` (each 8 u64s = 64 B):
+    // [id, owner_sip=1, x, y, w, h, rgba32 (0x00RRGGBB for Bochs VBE 32bpp), z_order]
+    let surfaces: [[u64; 8]; 4] = [
+        [0, 1, 0, 0, 16, 16, 0x0010_2030, 0], // Background: dark slate (R=0x10, G=0x20, B=0x30)
+        [1, 1, 1, 1, 6, 6, 0x00E0_4020, 1],   // Panel 1: red-orange (R=0xE0, G=0x40, B=0x20)
+        [2, 1, 8, 2, 7, 6, 0x0020_C060, 2],   // Panel 2: emerald (R=0x20, G=0xC0, B=0x60)
+        [3, 1, 2, 10, 12, 4, 0x0030_80F0, 3], // Bar 3: cobalt (R=0x30, G=0x80, B=0xF0)
+    ];
+    for (si, surf) in surfaces.iter().enumerate() {
+        let base = R5_CFG_SURFACES_OFF + si * 64;
+        for (wi, &val) in surf.iter().enumerate() {
+            write_u64_le(&mut cfg, base + wi * 8, val);
+        }
+    }
+
+    let mut cur = R5_CFG_STRINGS_OFF;
+    let mut put_str = |s: &[u8]| -> u32 {
+        let addr = (R5_CONFIG_VADDR + cur as u64) as u32;
+        cfg[cur..cur + s.len()].copy_from_slice(s);
+        cfg[cur + s.len()] = 0;
+        cur += s.len() + 1;
+        addr
+    };
+
+    let strs = R5HwStrAddrs {
+        boot_ok: put_str(b"BOOT_RX_OK\n"),
+        boot_tamper: put_str(b"BOOT_RX_TAMPER\n"),
+        nvme_write_ok: put_str(b"NVME_WRITE_OK lba="),
+        nvme_read_ok: put_str(b"NVME_READ_OK gen="),
+        nvme_read_empty: put_str(b"NVME_READ_EMPTY\nnoble> "),
+        nvme_err: put_str(b"NVME_ERR rc="),
+        nvme_partial_pfx: put_str(b"NVME_PARTIAL_INFLIGHT lba="),
+        dma_neg_pfx: put_str(b"DMA_NEG_OK rc=-99 sub_before="),
+        gpu_draw_ok: put_str(b"GPU_DRAW_OK res=640x480 pixels="),
+        gpu_err: put_str(b"GPU_ERR no_vga\nnoble> "),
+        irq_stat_pfx: put_str(b"IRQ0_TICKS="),
+        s_gen: put_str(b" gen="),
+        s_payload: put_str(b" payload="),
+        s_valid: put_str(b" valid_slots="),
+        s_after: put_str(b" sub_after="),
+        s_surf: put_str(b" surfaces=4\nnoble> "),
+        s_prompt: put_str(b"\nnoble> "),
+        s_nl: put_str(b"\n"),
+    };
+
+    Ok((cfg, strs))
+}
+
+/// Emit R5-HW IDT exception stubs (`0..31`) + hardware PIT IRQ0 handler (`vec 0x20`)
+/// + spurious PIC IRQ handler (`vec 0x21..0x2F`).
+fn emit_r5_irq_stubs(
+    a: &mut TrampolineAsm,
+    fn_com1_putc: usize,
+    fn_poweroff: usize,
+) -> Result<(usize, usize, usize), CallError> {
+    let idt_stubs_off = emit_nos4_idt_stubs(a, fn_com1_putc, fn_poweroff)?;
+
+    // Vector 0x20 (32): Hardware PIT IRQ0 handler — increments real 64-bit tick counter + EOI
+    let irq0_off = a.pos();
+    a.emit(&[0x50]); // push rax
+    a.emit(&[0x48, 0xff, 0x04, 0x25]); // inc qword ptr [R5_STATE_VADDR + R5_ST_IRQ0_TICKS]
+    a.emit_u32((R5_STATE_VADDR + R5_ST_IRQ0_TICKS as u64) as u32);
+    a.emit(&[0xb0, 0x20, 0xe6, 0x20]); // mov al, 0x20; out 0x20, al (Master PIC EOI)
+    a.emit(&[0x58, 0x48, 0xcf]); // pop rax; iretq
+
+    // Vectors 0x21..0x2F (33..47): Spurious / unmasked PIC IRQ handler
+    let irq_spurious_off = a.pos();
+    a.emit(&[0x50, 0xb0, 0x20, 0xe6, 0xa0, 0xe6, 0x20, 0x58, 0x48, 0xcf]);
+
+    Ok((idt_stubs_off, irq0_off, irq_spurious_off))
+}
+
+/// Emit 8259A PIC remap (`0x20`/`0x28`, unmask IRQ0 only) + 8254 PIT Channel 0 (~100 Hz).
+fn emit_r5_pit_pic_init(a: &mut TrampolineAsm) -> usize {
+    let fn_off = a.pos();
+    for (port, val) in [
+        (0x20u8, 0x11u8),
+        (0xa0, 0x11),
+        (0x21, 0x20),
+        (0xa1, 0x28),
+        (0x21, 0x04),
+        (0xa1, 0x02),
+        (0x21, 0x01),
+        (0xa1, 0x01),
+        (0x21, 0xfe), // unmask IRQ0 only
+        (0xa1, 0xff), // mask all slave IRQs
+        (0x43, 0x36), // PIT ch0 mode 3 lobyte/hibyte
+        (0x40, 0x9c), // divisor 11932 (~100 Hz) lo
+        (0x40, 0x2e), // divisor 11932 (~100 Hz) hi
+    ] {
+        a.emit(&[0xb0, val, 0xe6, port]);
+    }
+    a.emit(&[0xc3]);
+    fn_off
+}
+
+/// Emit R5-HW boot RX self-verification via Lean-proved `os_blake3_auth_exec(op=3)` over 960 B
+/// of `os_pure_kernel_step`. Fail-closed `BOOT_RX_TAMPER` poweroff on mismatch.
+fn emit_r5_boot_verify(
+    a: &mut TrampolineAsm,
+    fn_print_cstr: usize,
+    fn_poweroff: usize,
+    strs: &R5HwStrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53]); // push rbx (16-byte stack aligned)
+
+    // Copy 32 B mesh key -> R5_AUTH_CTX + 0x00
+    a.emit(&[0xbe]);
+    a.emit_u32((R5_CONFIG_VADDR + R5_CFG_MESH_KEY_OFF as u64) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_AUTH_CTX_VADDR as u32);
+    a.emit(&[0x6a, 4, 0x59, 0xf3, 0x48, 0xa5]);
+
+    // Copy 32 B expected boot RX digest -> R5_AUTH_CTX + 0x60
+    a.emit(&[0xbe]);
+    a.emit_u32((R5_CONFIG_VADDR + R5_CFG_BOOT_DIGEST_OFF as u64) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32((R5_AUTH_CTX_VADDR + 96) as u32);
+    a.emit(&[0x6a, 4, 0x59, 0xf3, 0x48, 0xa5]);
+
+    // Copy 960 B of `os_pure_kernel_step` -> R5_AUTH_PKT + 64
+    a.emit(&[0xbe]);
+    a.emit_u32(KERNEL_TEXT_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32((R5_AUTH_PKT_VADDR + 64) as u32);
+    a.emit(&[0x6a, (NOS7_BOOT_RX_HASH_LEN / 8) as u8, 0x59, 0xf3, 0x48, 0xa5]);
+
+    // Call Lean-proved `os_blake3_auth_exec(R5_AUTH_CTX, R5_AUTH_PKT, op=3, arg=960)`
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_AUTH_CTX_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(R5_AUTH_PKT_VADDR as u32);
+    a.emit(&[0x6a, 3, 0x5a, 0xb9]);
+    a.emit_u32(NOS7_BOOT_RX_HASH_LEN as u32);
+    a.emit_call_abs_vaddr(R5_BLAKE3_AUTH_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jz_ok = a.emit_jcc_rel8_placeholder(0x74);
+
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.boot_tamper);
+    a.emit_call_rel32_to(fn_print_cstr)?;
+    a.emit_jmp_rel32_to(fn_poweroff)?;
+
+    a.patch_rel8_here(jz_ok)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.boot_ok);
+    a.emit_call_rel32_to(fn_print_cstr)?;
+    a.emit(&[0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Emit PCI bus 0 scanner + real PCIe NVMe Controller (BAR0 MMIO, Admin + I/O Queue setup)
+/// and Bochs/QEMU standard VGA (`0x1234:0x1111`, BAR0 LFB mapping).
+///
+/// Requires `rbp = R5_STATE_VADDR`. Pushes `rbx, r12, r13` (16-byte stack aligned).
+fn emit_r5_pci_init_nvme_and_vga(
+    a: &mut TrampolineAsm,
+    fn_pci_read32: usize,
+    fn_pci_write32: usize,
+    fn_map_mmio: usize,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13
+
+    // Initialize MMIO page-table pool bump pointer
+    a.emit(&[0x48, 0xc7, 0x45, ST_MMIO_PT_NEXT as u8]);
+    a.emit_u32(R5_MMIO_PT_POOL_VADDR as u32);
+
+    // Scan PCI bus 0 slots 0..31 (`r12d = 0x8000_0000`, step `r12w += 0x0800`)
+    a.emit(&[0x41, 0xbc]);
+    a.emit_u32(0x8000_0000);
+    let dev_loop = a.pos();
+
+    a.emit(&[0xb0, 0x00]); // reg 0x00 (vendor/device)
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0x83, 0xf8, 0xff]); // cmp eax, -1
+    let je_next0 = a.emit_jcc_rel32_placeholder(0x84);
+
+    // Check Bochs/QEMU standard VGA: 0x1111_1234
+    a.emit(&[0x3d]);
+    a.emit_u32(0x1111_1234);
+    let jne_vga = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Enable PCI Memory Space (bit 1) on VGA
+    a.emit(&[0xb0, 0x04]);
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0x83, 0xc8, 0x02, 0x89, 0xc2, 0xb0, 0x04]); // or eax, 2; mov edx, eax; mov al, 4
+    a.emit_call_rel32_to(fn_pci_write32)?;
+
+    // Read VGA BAR0 (reg 0x10), mask low 4 bits, map 2 MiB UC RW+NX
+    a.emit(&[0xb0, 0x10]);
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0x83, 0xe0, 0xf0]); // and eax, ~0x0f (zero-extends to rax)
+    a.emit(&[0x48, 0x89, 0x45, R5_ST_GPU_FB_BAR0 as u8]);
+    a.emit(&[0x48, 0x89, 0xc7]); // mov rdi, rax
+    a.emit_call_rel32_to(fn_map_mmio)?;
+    a.emit(&[0x48, 0xc7, 0x45, R5_ST_GPU_READY as u8]);
+    a.emit_u32(1);
+    let jmp_after_vga = a.emit_jmp_rel32_placeholder();
+
+    // Check NVMe class code: reg 0x08 >> 8 == 0x010802 (Mass Storage / NVM / NVMe)
+    a.patch_call_rel32_here(jne_vga)?;
+    a.emit(&[0xb0, 0x08]);
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0xc1, 0xe8, 8, 0x3d]); // shr eax, 8; cmp eax, 0x010802
+    a.emit_u32(0x0001_0802);
+    let jne_nvme = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Enable PCI Memory Space + Bus Master (0x06) on NVMe
+    a.emit(&[0xb0, 0x04]);
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0x83, 0xc8, 0x06, 0x89, 0xc2, 0xb0, 0x04]);
+    a.emit_call_rel32_to(fn_pci_write32)?;
+
+    // Read 64-bit BAR0 (reg 0x10 + 0x14) into rbx
+    a.emit(&[0xb0, 0x10]);
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0x25]); // and eax, 0xffff_f000
+    a.emit_u32(0xffff_f000);
+    a.emit(&[0x48, 0x89, 0xc3]); // mov rbx, rax
+    a.emit(&[0xb0, 0x14]);
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0x48, 0xc1, 0xe0, 32, 0x48, 0x09, 0xc3]); // shl rax, 32; or rbx, rax
+    a.emit(&[0x48, 0x89, 0x5d, R5_ST_NVME_BAR0 as u8]);
+    a.emit(&[0x48, 0x89, 0xdf]); // mov rdi, rbx
+    a.emit_call_rel32_to(fn_map_mmio)?;
+
+    // Read CAP (+0x00), compute doorbell stride = 4 << ((CAP >> 32) & 0xF)
+    a.emit(&[0x48, 0x8b, 0x03, 0x48, 0xc1, 0xe8, 32, 0x83, 0xe0, 0x0f]);
+    a.emit(&[0x88, 0xc1, 0xb8]); // mov cl, al; mov eax, 4
+    a.emit_u32(4);
+    a.emit(&[0x48, 0xd3, 0xe0, 0x48, 0x89, 0x45, R5_ST_NVME_DB_STRIDE as u8]);
+
+    // Disable NVMe controller: CC (+0x14) = 0, wait CSTS (+0x1C).RDY == 0
+    a.emit(&[0xc7, 0x43, 0x14]);
+    a.emit_u32(0);
+    let wait_rdy0 = a.pos();
+    a.emit(&[0xf7, 0x43, 0x1c]);
+    a.emit_u32(1);
+    a.emit_jcc_rel8_to(0x75, wait_rdy0)?;
+
+    // Configure AQA (+0x24) = 0x000F_000F (16 entries), ASQ (+0x28), ACQ (+0x30)
+    a.emit(&[0xc7, 0x43, 0x24]);
+    a.emit_u32(0x000f_000f);
+    a.emit(&[0xb8]);
+    a.emit_u32(R5_NVME_ASQ_VADDR as u32);
+    a.emit(&[0x48, 0x89, 0x43, 0x28]);
+    a.emit(&[0xb8]);
+    a.emit_u32(R5_NVME_ACQ_VADDR as u32);
+    a.emit(&[0x48, 0x89, 0x43, 0x30]);
+
+    // Enable NVMe controller: CC (+0x14) = 0x0046_0001 (IOCQES=4, IOSQES=6, EN=1), wait CSTS.RDY == 1
+    a.emit(&[0xc7, 0x43, 0x14]);
+    a.emit_u32(0x0046_0001);
+    let wait_rdy1 = a.pos();
+    a.emit(&[0xf7, 0x43, 0x1c]);
+    a.emit_u32(1);
+    a.emit_jcc_rel8_to(0x74, wait_rdy1)?;
+
+    // Admin Cmd 1: Create I/O CQ (qid=1, qsize=15, PC=1, PRP1=R5_NVME_IOCQ_VADDR)
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_NVME_ASQ_VADDR as u32);
+    a.emit(&[0xc7, 0x07]); // [rdi+0] = (1<<16) | 0x05
+    a.emit_u32(0x0001_0005);
+    a.emit(&[0xb8]);
+    a.emit_u32(R5_NVME_IOCQ_VADDR as u32);
+    a.emit(&[0x48, 0x89, 0x47, 24]); // [rdi+24] = PRP1
+    a.emit(&[0xc7, 0x47, 40]); // [rdi+40] = (15<<16) | 1
+    a.emit_u32(0x000f_0001);
+    a.emit(&[0xc7, 0x47, 44]); // [rdi+44] = 1 (PC=1)
+    a.emit_u32(1);
+    // Ring Admin SQ0 tail DB = 1
+    a.emit(&[0xc7, 0x83]);
+    a.emit_u32(0x1000);
+    a.emit_u32(1);
+    // Poll Admin CQ0[0].status (+14) phase bit == 1
+    a.emit(&[0xbe]);
+    a.emit_u32((R5_NVME_ACQ_VADDR + 14) as u32);
+    let wait_acq0 = a.pos();
+    a.emit(&[0xf6, 0x06, 0x01]); // test byte ptr [rsi], 1
+    a.emit_jcc_rel8_to(0x74, wait_acq0)?;
+    // Ring Admin CQ0 head DB = 1
+    a.emit(&[0x48, 0x8b, 0x4d, R5_ST_NVME_DB_STRIDE as u8]);
+    a.emit(&[0xc7, 0x84, 0x0b]);
+    a.emit_u32(0x1000);
+    a.emit_u32(1);
+
+    // Admin Cmd 2: Create I/O SQ (qid=1, qsize=15, cqid=1, PC=1, PRP1=R5_NVME_IOSQ_VADDR)
+    a.emit(&[0xbf]);
+    a.emit_u32((R5_NVME_ASQ_VADDR + 64) as u32);
+    a.emit(&[0xc7, 0x07]); // [rdi+0] = (2<<16) | 0x01
+    a.emit_u32(0x0002_0001);
+    a.emit(&[0xb8]);
+    a.emit_u32(R5_NVME_IOSQ_VADDR as u32);
+    a.emit(&[0x48, 0x89, 0x47, 24]);
+    a.emit(&[0xc7, 0x47, 40]); // (15<<16) | 1
+    a.emit_u32(0x000f_0001);
+    a.emit(&[0xc7, 0x47, 44]); // (1<<16) | 1 (CQID=1, PC=1)
+    a.emit_u32(0x0001_0001);
+    // Ring Admin SQ0 tail DB = 2
+    a.emit(&[0xc7, 0x83]);
+    a.emit_u32(0x1000);
+    a.emit_u32(2);
+    // Poll Admin CQ0[1].status (+30) phase bit == 1
+    a.emit(&[0xbe]);
+    a.emit_u32((R5_NVME_ACQ_VADDR + 30) as u32);
+    let wait_acq1 = a.pos();
+    a.emit(&[0xf6, 0x06, 0x01]);
+    a.emit_jcc_rel8_to(0x74, wait_acq1)?;
+    // Ring Admin CQ0 head DB = 2
+    a.emit(&[0x48, 0x8b, 0x4d, R5_ST_NVME_DB_STRIDE as u8]);
+    a.emit(&[0xc7, 0x84, 0x0b]);
+    a.emit_u32(0x1000);
+    a.emit_u32(2);
+
+    // Initialize `os_nvme_queue_exec` state header: qsize=16, cq_phase=1, max_lba=2048
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_NVME_STATE_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x07]); // [rdi+0] = 16
+    a.emit_u32(16);
+    a.emit(&[0x48, 0xc7, 0x47, 24]); // [rdi+24] = 1 (initial CQ phase = 1)
+    a.emit_u32(1);
+    a.emit(&[0x48, 0xc7, 0x47, 32]); // [rdi+32] = 2048 (max_lba)
+    a.emit_u32(2048);
+
+    a.emit(&[0x48, 0xc7, 0x45, R5_ST_NVME_READY as u8]);
+    a.emit_u32(1);
+
+    a.patch_call_rel32_here(je_next0)?;
+    a.patch_call_rel32_here(jmp_after_vga)?;
+    a.patch_call_rel32_here(jne_nvme)?;
+    a.emit(&[0x66, 0x41, 0x81, 0xc4]); // add r12w, 0x0800
+    a.emit_u16(0x0800);
+    a.emit_jcc_rel32_to(0x85, dev_loop)?;
+
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]); // pop r13, r12, rbx; ret
+    Ok(fn_off)
+}
+
+/// Emit DMA-guarded NVMe I/O executor backed by Lean-proved `os_nvme_queue_exec`:
+/// `nvme_exec_io(rdi = opcode, rsi = slba, rdx = nlb, rcx = prp1_gpa) -> rax` (`0` = ok, `-99` = DMA OOB).
+/// Pushes `rbx, r12, r13` (16-byte stack aligned).
+fn emit_r5_nvme_exec_io(a: &mut TrampolineAsm) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13
+
+    // Check NVMe ready
+    a.emit(&[0x48, 0x83, 0x7d, R5_ST_NVME_READY as u8, 1]);
+    let je_ready = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x48, 0xc7, 0xc0]); // mov rax, -98
+    a.emit_i32(-98);
+    let jmp_done0 = a.emit_jmp_rel32_placeholder();
+    a.patch_rel8_here(je_ready)?;
+
+    // DMA Ownership Guard (fail-closed BEFORE calling `os_nvme_queue_exec` or ringing doorbell!):
+    // Requires: R5_DMA_WIN_START <= rcx < R5_DMA_WIN_END && (rcx & 0xFFF) == 0
+    a.emit(&[0x48, 0x81, 0xf9]); // cmp rcx, R5_DMA_WIN_START
+    a.emit_u32(R5_DMA_WIN_START as u32);
+    let jb_dma = a.emit_jcc_rel8_placeholder(0x72);
+    a.emit(&[0x48, 0x81, 0xf9]); // cmp rcx, R5_DMA_WIN_END
+    a.emit_u32(R5_DMA_WIN_END as u32);
+    let jae_dma = a.emit_jcc_rel8_placeholder(0x73);
+    a.emit(&[0x48, 0xf7, 0xc1]); // test rcx, 0xfff
+    a.emit_u32(0xfff);
+    let jz_dma_ok = a.emit_jcc_rel8_placeholder(0x74);
+
+    a.patch_rel8_here(jb_dma)?;
+    a.patch_rel8_here(jae_dma)?;
+    a.emit(&[0x48, 0xc7, 0xc0]); // mov rax, -99 (ERR_DMA_OOB)
+    a.emit_i32(-99);
+    let jmp_done1 = a.emit_jmp_rel32_placeholder();
+
+    a.patch_rel8_here(jz_dma_ok)?;
+
+    // Fill `R5_NVME_IO_VADDR` (r12 = R5_NVME_IO_VADDR)
+    a.emit(&[0x41, 0xbc]); // mov r12d, R5_NVME_IO_VADDR
+    a.emit_u32(R5_NVME_IO_VADDR as u32);
+    a.emit(&[0x49, 0x89, 0x3c, 0x24]); // [r12+0] = rdi (opcode)
+    a.emit(&[0x49, 0xc7, 0x44, 0x24, 8]); // [r12+8] = 1 (nsid)
+    a.emit_u32(1);
+    a.emit(&[0x49, 0x89, 0x74, 0x24, 16]); // [r12+16] = rsi (slba)
+    a.emit(&[0x49, 0x89, 0x54, 0x24, 24]); // [r12+24] = rdx (nlb)
+    a.emit(&[0x49, 0x89, 0x4c, 0x24, 32]); // [r12+32] = rcx (prp1_gpa)
+
+    // Save old sq_tail in r13
+    a.emit(&[0x4c, 0x8b, 0x2c, 0x25]); // mov r13, [R5_NVME_STATE_VADDR + 8]
+    a.emit_u32((R5_NVME_STATE_VADDR + 8) as u32);
+
+    // Call Lean-proved `os_nvme_queue_exec(R5_NVME_STATE, R5_NVME_IO, op=1 SUBMIT, arg=0)`
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_NVME_STATE_VADDR as u32);
+    a.emit(&[0x4c, 0x89, 0xe6]); // mov rsi, r12
+    a.emit(&[0x6a, 1, 0x5a, 0x31, 0xc9]); // rdx=1, rcx=0
+    a.emit_call_abs_vaddr(R5_NVME_QUEUE_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jnz_err = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Copy 64 B SQE from R5_NVME_STATE+64+(old_tail&15)*64 -> R5_NVME_IOSQ+(old_tail&15)*64
+    a.emit(&[0x41, 0x83, 0xe5, 15, 0x41, 0xc1, 0xe5, 6]); // and r13d, 15; shl r13d, 6
+    a.emit(&[0x49, 0x8d, 0xb5]); // lea rsi, [r13 + R5_NVME_STATE + 64]
+    a.emit_u32((R5_NVME_STATE_VADDR + 64) as u32);
+    a.emit(&[0x49, 0x8d, 0xbd]); // lea rdi, [r13 + R5_NVME_IOSQ]
+    a.emit_u32(R5_NVME_IOSQ_VADDR as u32);
+    a.emit(&[0x6a, 8, 0x59, 0xf3, 0x48, 0xa5]); // rep movsq (64 B)
+
+    // Ring I/O SQ1 tail doorbell: [bar0 + 0x1000 + 2*db_stride] = new_sq_tail ([r12+48])
+    a.emit(&[0x48, 0x8b, 0x5d, R5_ST_NVME_BAR0 as u8]);
+    a.emit(&[0x48, 0x8b, 0x4d, R5_ST_NVME_DB_STRIDE as u8]);
+    a.emit(&[0x48, 0xd1, 0xe1]); // shl rcx, 1
+    a.emit(&[0x41, 0x8b, 0x44, 0x24, 48]); // mov eax, [r12+48]
+    a.emit(&[0x89, 0x84, 0x0b]); // mov [rbx + rcx + 0x1000], eax
+    a.emit_u32(0x1000);
+
+    // Poll I/O CQ1 via Lean-proved `os_nvme_queue_exec(op=2 POLL)`
+    let poll_lp = a.pos();
+    a.emit(&[0x4c, 0x8b, 0x2c, 0x25]); // mov r13, [R5_NVME_STATE + 16] (cq_head)
+    a.emit_u32((R5_NVME_STATE_VADDR + 16) as u32);
+    a.emit(&[0x41, 0x83, 0xe5, 15, 0x41, 0xc1, 0xe5, 4]); // and r13d, 15; shl r13d, 4
+    a.emit(&[0x49, 0x8d, 0xb5]); // lea rsi, [r13 + R5_NVME_IOCQ]
+    a.emit_u32(R5_NVME_IOCQ_VADDR as u32);
+    a.emit(&[0x49, 0x8d, 0xbd]); // lea rdi, [r13 + R5_NVME_STATE + 1088]
+    a.emit_u32((R5_NVME_STATE_VADDR + 1088) as u32);
+    a.emit(&[0x48, 0xa5, 0x48, 0xa5]); // movsq; movsq (16 B CQE)
+
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_NVME_STATE_VADDR as u32);
+    a.emit(&[0x4c, 0x89, 0xe6]); // mov rsi, r12
+    a.emit(&[0x6a, 2, 0x5a, 0x31, 0xc9]); // rdx=2 (POLL), rcx=0
+    a.emit_call_abs_vaddr(R5_NVME_QUEUE_VADDR)?;
+    a.emit(&[0x48, 0x83, 0xf8, 1]); // cmp rax, 1 (NVME_NO_CQE)
+    let jne_cqe = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0xf3, 0x90]); // pause
+    a.emit_jmp_rel32_to(poll_lp)?;
+
+    a.patch_rel8_here(jne_cqe)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jnz_cqe_err = a.emit_jcc_rel8_placeholder(0x75);
+
+    // Ring I/O CQ1 head doorbell: [bar0 + 0x1000 + 3*db_stride] = new_cq_head ([r12+40])
+    a.emit(&[0x48, 0x8b, 0x5d, R5_ST_NVME_BAR0 as u8]);
+    a.emit(&[0x48, 0x8b, 0x4d, R5_ST_NVME_DB_STRIDE as u8]);
+    a.emit(&[0x48, 0x8d, 0x0c, 0x49]); // lea rcx, [rcx + rcx*2]
+    a.emit(&[0x41, 0x8b, 0x44, 0x24, 40]); // mov eax, [r12+40]
+    a.emit(&[0x89, 0x84, 0x0b]); // mov [rbx + rcx + 0x1000], eax
+    a.emit_u32(0x1000);
+    a.emit(&[0x31, 0xc0]); // xor eax, eax
+
+    a.patch_rel8_here(jnz_cqe_err)?;
+    a.patch_call_rel32_here(jnz_err)?;
+    a.patch_call_rel32_here(jmp_done0)?;
+    a.patch_call_rel32_here(jmp_done1)?;
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]); // pop r13, r12, rbx; ret
+    Ok(fn_off)
+}
+
+/// Emit A/B NVMe slot scanner: reads LBA 0 -> DMA_BUF0 and LBA 1 -> DMA_BUF1, validates magic + checksum,
+/// returns `rax = best_gen`, `rdx = best_payload`, `rcx = valid_slots_count`.
+/// Pushes `rbx, r12, r13, r14, r15` (5 regs -> 16-byte stack aligned).
+fn emit_r5_nvme_scan_ab(
+    a: &mut TrampolineAsm,
+    fn_nvme_exec_io: usize,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]); // push rbx, r12, r13, r14, r15
+
+    // Read LBA 0 -> DMA_BUF0
+    a.emit(&[0x6a, 2, 0x5f, 0x31, 0xf6, 0x6a, 1, 0x5a, 0xb9]); // rdi=2(READ), rsi=0, rdx=1, rcx=DMA_BUF0
+    a.emit_u32(R5_NVME_DMA_BUF0_VADDR as u32);
+    a.emit_call_rel32_to(fn_nvme_exec_io)?;
+
+    // Read LBA 1 -> DMA_BUF1
+    a.emit(&[0x6a, 2, 0x5f, 0x6a, 1, 0x5e, 0x6a, 1, 0x5a, 0xb9]); // rdi=2(READ), rsi=1, rdx=1, rcx=DMA_BUF1
+    a.emit_u32(R5_NVME_DMA_BUF1_VADDR as u32);
+    a.emit_call_rel32_to(fn_nvme_exec_io)?;
+
+    // Validate both slots: r12 = best_gen (0), r13 = best_payload (0), r14 = valid_slots (0)
+    a.emit(&[0x45, 0x31, 0xe4, 0x45, 0x31, 0xed, 0x45, 0x31, 0xf6]);
+    a.emit(&[0xbb]); // mov ebx, R5_NVME_DMA_BUF0_VADDR
+    a.emit_u32(R5_NVME_DMA_BUF0_VADDR as u32);
+    a.emit(&[0x41, 0xbf]); // mov r15d, 2 (loop 2 slots)
+    a.emit_u32(2);
+
+    let slot_lp = a.pos();
+    a.emit(&[0x48, 0x8b, 0x03]); // mov rax, [rbx+0] (magic)
+    a.emit(&[0x48, 0xba]); // mov rdx, R5_NVME_REC_MAGIC
+    a.emit_u64(R5_NVME_REC_MAGIC);
+    a.emit(&[0x48, 0x39, 0xd0]); // cmp rax, rdx
+    let jne_bad0 = a.emit_jcc_rel8_placeholder(0x75);
+
+    a.emit(&[0x48, 0x8b, 0x4b, 8]); // rcx = gen ([rbx+8])
+    a.emit(&[0x48, 0x8b, 0x73, 16]); // rsi = payload ([rbx+16])
+    a.emit(&[0x48, 0x31, 0xc8, 0x48, 0x31, 0xf0]); // rax = magic ^ gen ^ payload
+    a.emit(&[0x48, 0xba]); // mov rdx, R5_NVME_REC_SEAL
+    a.emit_u64(R5_NVME_REC_SEAL);
+    a.emit(&[0x48, 0x31, 0xd0]); // rax ^= SEAL
+    a.emit(&[0x48, 0x3b, 0x43, 24]); // cmp rax, [rbx+24] (checksum)
+    let jne_bad1 = a.emit_jcc_rel8_placeholder(0x75);
+
+    // Valid slot!
+    a.emit(&[0x49, 0xff, 0xc6]); // inc r14
+    a.emit(&[0x4c, 0x39, 0xe1]); // cmp rcx, r12 (gen > best_gen?)
+    let jbe_keep = a.emit_jcc_rel8_placeholder(0x76);
+    a.emit(&[0x49, 0x89, 0xcc, 0x49, 0x89, 0xf5]); // mov r12, rcx; mov r13, rsi
+
+    a.patch_rel8_here(jne_bad0)?;
+    a.patch_rel8_here(jne_bad1)?;
+    a.patch_rel8_here(jbe_keep)?;
+    a.emit(&[0x48, 0x81, 0xc3]); // add rbx, 4096 (next DMA_BUF)
+    a.emit_u32(PAGE_SIZE as u32);
+    a.emit(&[0x41, 0xff, 0xcf]); // dec r15d
+    a.emit_jcc_rel8_to(0x75, slot_lp)?;
+
+    a.emit(&[0x4c, 0x89, 0x65, R5_ST_NVME_CUR_GEN as u8]); // [rbp+CUR_GEN] = r12
+    a.emit(&[0x4c, 0x89, 0xe0, 0x4c, 0x89, 0xea, 0x4c, 0x89, 0xf1]); // rax=r12, rdx=r13, rcx=r14
+    a.emit(&[0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Emit `nvme_write`, `nvme_read`, `nvme_partial`, and `dma_neg` serial command handlers.
+/// Returns `(fn_nvme_write, fn_nvme_read, fn_nvme_partial, fn_dma_neg)`.
+fn emit_r5_nvme_commands(
+    a: &mut TrampolineAsm,
+    fn_nvme_exec_io: usize,
+    fn_nvme_scan_ab: usize,
+    fn_append_cstr: usize,
+    fn_append_u64_dec: usize,
+    fn_drain_tx: usize,
+    strs: &R5HwStrAddrs,
+) -> Result<(usize, usize, usize, usize), CallError> {
+    // 1. `nvme_write`
+    let fn_nvme_write = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13
+    a.emit_call_rel32_to(fn_nvme_scan_ab)?;
+    a.emit(&[0x48, 0xff, 0xc0, 0x49, 0x89, 0xc4]); // inc rax; mov r12, rax (next_gen)
+    a.emit(&[0x48, 0xbb]); // mov rbx, R5_NVME_PAYLOAD_BASE
+    a.emit_u64(R5_NVME_PAYLOAD_BASE);
+    a.emit(&[0x4c, 0x01, 0xe3]); // add rbx, r12 (payload = base + next_gen)
+    a.emit(&[0x4d, 0x89, 0xe5, 0x49, 0x83, 0xe5, 1]); // r13 = next_gen & 1 (lba slot)
+
+    // Populate DMA_BUF0 record
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_NVME_DMA_BUF0_VADDR as u32);
+    a.emit(&[0x48, 0xb8]);
+    a.emit_u64(R5_NVME_REC_MAGIC);
+    a.emit(&[0x48, 0x89, 0x07]); // [rdi+0] = magic
+    a.emit(&[0x4c, 0x89, 0x67, 8]); // [rdi+8] = next_gen
+    a.emit(&[0x48, 0x89, 0x5f, 16]); // [rdi+16] = payload
+    a.emit(&[0x4c, 0x31, 0xe0, 0x48, 0x31, 0xd8]); // rax = magic ^ next_gen ^ payload
+    a.emit(&[0x48, 0xba]);
+    a.emit_u64(R5_NVME_REC_SEAL);
+    a.emit(&[0x48, 0x31, 0xd0, 0x48, 0x89, 0x47, 24]); // [rdi+24] = checksum
+
+    // Execute NVMe WRITE(1, slba=r13, nlb=1, prp1=DMA_BUF0)
+    a.emit(&[0x6a, 1, 0x5f, 0x4c, 0x89, 0xee, 0x6a, 1, 0x5a, 0xb9]);
+    a.emit_u32(R5_NVME_DMA_BUF0_VADDR as u32);
+    a.emit_call_rel32_to(fn_nvme_exec_io)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jz_wr_ok = a.emit_jcc_rel8_placeholder(0x74);
+
+    // Error format: NVME_ERR rc=<neg>\nnoble>
+    a.emit(&[0x48, 0xf7, 0xd8, 0x49, 0x89, 0xc4]); // neg rax; r12 = abs(rc)
+    a.emit(&[0xbf]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.nvme_err);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe0]);
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    let jmp_wr_fin = a.emit_jmp_rel32_placeholder();
+
+    a.patch_rel8_here(jz_wr_ok)?;
+    a.emit(&[0x4c, 0x89, 0x65, R5_ST_NVME_CUR_GEN as u8]);
+    a.emit(&[0xbf]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.nvme_write_ok);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe8]); // lba
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_gen);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe0]); // gen
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_payload);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x48, 0x89, 0xd8]); // payload
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+
+    a.patch_call_rel32_here(jmp_wr_fin)?;
+    a.emit(&[0x48, 0x81, 0xef]); // sub rdi, R5_IO_BUF_VADDR + 8
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0x48, 0x89, 0x3c, 0x25]); // mov [R5_IO_BUF_VADDR], rdi
+    a.emit_u32(R5_IO_BUF_VADDR as u32);
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+
+    // 2. `nvme_read`
+    let fn_nvme_read = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13
+    a.emit_call_rel32_to(fn_nvme_scan_ab)?;
+    a.emit(&[0x49, 0x89, 0xc4, 0x48, 0x89, 0xd3, 0x49, 0x89, 0xcd]); // r12=gen, rbx=payload, r13=valid_slots
+    a.emit(&[0xbf]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0x4d, 0x85, 0xe4]); // test r12, r12
+    let jnz_has = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.nvme_read_empty);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    let jmp_rd_fin = a.emit_jmp_rel32_placeholder();
+
+    a.patch_rel8_here(jnz_has)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.nvme_read_ok);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe0]);
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_payload);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x48, 0x89, 0xd8]);
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_valid);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe8]);
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+
+    a.patch_call_rel32_here(jmp_rd_fin)?;
+    a.emit(&[0x48, 0x81, 0xef]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0x48, 0x89, 0x3c, 0x25]);
+    a.emit_u32(R5_IO_BUF_VADDR as u32);
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+
+    // 3. `nvme_partial` (torn mid-write into inactive slot, then stalls for SIGKILL crash test!)
+    let fn_nvme_partial = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13
+    a.emit_call_rel32_to(fn_nvme_scan_ab)?;
+    a.emit(&[0x48, 0xff, 0xc0, 0x49, 0x89, 0xc4]); // r12 = next_gen
+    a.emit(&[0x4d, 0x89, 0xe5, 0x49, 0x83, 0xe5, 1]); // r13 = next_gen & 1 (inactive slot)
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_NVME_DMA_BUF0_VADDR as u32);
+    a.emit(&[0x48, 0xb8]);
+    a.emit_u64(R5_NVME_REC_MAGIC);
+    a.emit(&[0x48, 0x89, 0x07]); // magic
+    a.emit(&[0x4c, 0x89, 0x67, 8]); // gen = next_gen
+    a.emit(&[0x48, 0xc7, 0x47, 16]); // payload = 0xBAD0_0000 (torn)
+    a.emit_u32(0x0bad_0000);
+    a.emit(&[0x48, 0xc7, 0x47, 24]); // checksum = 0x0BAD_C504 (corrupted uncommitted seal!)
+    a.emit_u32(0x0bad_c504);
+
+    a.emit(&[0x6a, 1, 0x5f, 0x4c, 0x89, 0xee, 0x6a, 1, 0x5a, 0xb9]);
+    a.emit_u32(R5_NVME_DMA_BUF0_VADDR as u32);
+    a.emit_call_rel32_to(fn_nvme_exec_io)?;
+
+    a.emit(&[0xbf]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.nvme_partial_pfx);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe8]);
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_gen);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe0]);
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_nl);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x48, 0x81, 0xef]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0x48, 0x89, 0x3c, 0x25]);
+    a.emit_u32(R5_IO_BUF_VADDR as u32);
+    a.emit_call_rel32_to(fn_drain_tx)?;
+    // Spin waiting for simulated power-loss SIGKILL
+    let stall_lp = a.pos();
+    a.emit(&[0xf3, 0x90]);
+    a.emit_jcc_rel8_to(0xeb, stall_lp)?;
+
+    // 4. `dma_neg` (negative control: attempt DMA into RX kernel 0x0020_1000 -> rejected -99, submitted unchanged)
+    let fn_dma_neg = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13
+    a.emit(&[0x4c, 0x8b, 0x24, 0x25]); // mov r12, [R5_NVME_STATE + 40] (submitted before)
+    a.emit_u32((R5_NVME_STATE_VADDR + 40) as u32);
+
+    a.emit(&[0x6a, 2, 0x5f, 0x31, 0xf6, 0x6a, 1, 0x5a, 0xb9]); // READ, slba=0, nlb=1, prp1=KERNEL_TEXT_VADDR!
+    a.emit_u32(KERNEL_TEXT_VADDR as u32);
+    a.emit_call_rel32_to(fn_nvme_exec_io)?;
+    a.emit(&[0x48, 0x89, 0xc3]); // rbx = rc (must be -99)
+    a.emit(&[0x4c, 0x8b, 0x2c, 0x25]); // mov r13, [R5_NVME_STATE + 40] (submitted after)
+    a.emit_u32((R5_NVME_STATE_VADDR + 40) as u32);
+
+    a.emit(&[0xbf]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0x48, 0x83, 0xfb, (-99i8) as u8]); // cmp rbx, -99
+    let je_neg_ok = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.nvme_err);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    let jmp_neg_fin = a.emit_jmp_rel32_placeholder();
+
+    a.patch_rel8_here(je_neg_ok)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.dma_neg_pfx);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe0]); // sub_before
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_after);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe8]); // sub_after
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+
+    a.patch_call_rel32_here(jmp_neg_fin)?;
+    a.emit(&[0x48, 0x81, 0xef]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0x48, 0x89, 0x3c, 0x25]);
+    a.emit_u32(R5_IO_BUF_VADDR as u32);
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+
+    Ok((fn_nvme_write, fn_nvme_read, fn_nvme_partial, fn_dma_neg))
+}
+
+/// Emit `gpu_draw` handler: configures Bochs VBE 640x480x32bpp LFB via `0x01CE`/`0x01CF`,
+/// invokes Lean-proved `os_gpu_compositor_exec` for 4 RGBA32 surfaces into the 16x16 staging tile,
+/// and blits upscaled 40x30 cells into the real BAR0 linear framebuffer.
+fn emit_r5_gpu_draw(
+    a: &mut TrampolineAsm,
+    fn_append_cstr: usize,
+    fn_append_u64_dec: usize,
+    strs: &R5HwStrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13
+
+    a.emit(&[0x48, 0x83, 0x7d, R5_ST_GPU_READY as u8, 1]);
+    let je_vga_ok = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0xbf]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.gpu_err);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    let jmp_gpu_fin = a.emit_jmp_rel32_placeholder();
+
+    a.patch_rel8_here(je_vga_ok)?;
+
+    // Configure Bochs VBE dispi registers (0x01CE index, 0x01CF data): 640x480x32bpp LFB
+    for (idx, val) in [
+        (4u16, 0x0000u16), // VBE_DISPI_INDEX_ENABLE = 0
+        (1, 640),          // XRES = 640
+        (2, 480),          // YRES = 480
+        (3, 32),           // BPP = 32
+        (4, 0x0041),       // ENABLE | LFB_ENABLED
+    ] {
+        a.emit_outw_imm(0x01ce, idx);
+        a.emit_outw_imm(0x01cf, val);
+    }
+
+    // Zero R5_GPU_DISP_VADDR (4096 B = 512 qwords)
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_GPU_DISP_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(512);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+
+    // Loop over 4 surfaces in R5_CONFIG_VADDR + R5_CFG_SURFACES_OFF
+    a.emit(&[0xbb]); // rbx = surfaces ptr
+    a.emit_u32((R5_CONFIG_VADDR + R5_CFG_SURFACES_OFF as u64) as u32);
+    a.emit(&[0x45, 0x31, 0xe4, 0x45, 0x31, 0xed]); // r12 = 0 (idx), r13 = 0 (total pixels)
+
+    let surf_lp = a.pos();
+    // Copy 8 qwords (64 B) from [rbx] -> R5_GPU_IO_VADDR
+    a.emit(&[0x48, 0x89, 0xde, 0xbf]);
+    a.emit_u32(R5_GPU_IO_VADDR as u32);
+    a.emit(&[0x6a, 8, 0x59, 0xf3, 0x48, 0xa5, 0x48, 0x89, 0xf3]); // rep movsq; rbx = rsi
+
+    // op=1: CREATE_SURFACE
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_GPU_DISP_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(R5_GPU_IO_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(R5_GPU_COMPOSITOR_VADDR)?;
+
+    // op=2: UPDATE_AND_COMPOSITE (io[0] = surface_id already set; io[8] = io[48] rgba_color; arg = owner_sip = 1)
+    a.emit(&[0xbe]);
+    a.emit_u32(R5_GPU_IO_VADDR as u32);
+    a.emit(&[0x48, 0x8b, 0x46, 48, 0x48, 0x89, 0x46, 8]); // mov rax, [rsi+48]; mov [rsi+8], rax
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_GPU_DISP_VADDR as u32);
+    a.emit(&[0x6a, 2, 0x5a, 0x6a, 1, 0x59]); // rdx=2, rcx=1
+    a.emit_call_abs_vaddr(R5_GPU_COMPOSITOR_VADDR)?;
+    a.emit(&[0x49, 0x01, 0xc5]); // add r13, rax (accumulate composited pixels)
+
+    a.emit(&[0x41, 0xff, 0xc4, 0x41, 0x83, 0xfc, 4]); // inc r12d; cmp r12d, 4
+    a.emit_jcc_rel8_to(0x72, surf_lp)?;
+
+    // Blit 16x16 verified staging tile (R5_GPU_DISP_VADDR + 1088) -> 640x480x32bpp LFB (40x30 upscale)
+    a.emit(&[0x48, 0x8b, 0x7d, R5_ST_GPU_FB_BAR0 as u8]); // rdi = fb_phys
+    a.emit(&[0x45, 0x31, 0xc0]); // r8d = 0 (ty = 0..16)
+    let ty_lp = a.pos();
+    a.emit(&[0x41, 0xb9]); // mov r9d, 30 (ry = 30..0)
+    a.emit_u32(30);
+    let ry_lp = a.pos();
+    a.emit(&[0x4c, 0x89, 0xc6, 0x48, 0xc1, 0xe6, 6, 0x48, 0x81, 0xc6]); // rsi = (r8 << 6) + DISP + 1088
+    a.emit_u32((R5_GPU_DISP_VADDR + 1088) as u32);
+    a.emit(&[0x41, 0xba]); // mov r10d, 16 (tx = 16..0)
+    a.emit_u32(16);
+    let tx_lp = a.pos();
+    a.emit(&[0xad, 0xb9]); // lodsd; mov ecx, 40
+    a.emit_u32(40);
+    a.emit(&[0xf3, 0xab, 0x41, 0xff, 0xca]); // rep stosd; dec r10d
+    a.emit_jcc_rel8_to(0x75, tx_lp)?;
+    a.emit(&[0x41, 0xff, 0xc9]); // dec r9d
+    a.emit_jcc_rel8_to(0x75, ry_lp)?;
+    a.emit(&[0x41, 0xff, 0xc0, 0x41, 0x83, 0xf8, 16]); // inc r8d; cmp r8d, 16
+    a.emit_jcc_rel8_to(0x72, ty_lp)?;
+
+    // Format GPU_DRAW_OK res=640x480 pixels=<r13> surfaces=4\nnoble>
+    a.emit(&[0xbf]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.gpu_draw_ok);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe8]);
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_surf);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+
+    a.patch_call_rel32_here(jmp_gpu_fin)?;
+    a.emit(&[0x48, 0x81, 0xef]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0x48, 0x89, 0x3c, 0x25]);
+    a.emit_u32(R5_IO_BUF_VADDR as u32);
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Emit `irq_stat` handler: formats `IRQ0_TICKS=<dec>\nnoble> ` into `R5_IO_BUF_VADDR`.
+fn emit_r5_irq_stat(
+    a: &mut TrampolineAsm,
+    fn_append_cstr: usize,
+    fn_append_u64_dec: usize,
+    strs: &R5HwStrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53]); // push rbx (16-byte stack aligned)
+    a.emit(&[0xbf]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.irq_stat_pfx);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x48, 0x8b, 0x45, R5_ST_IRQ0_TICKS as u8]);
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.s_prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x48, 0x81, 0xef]);
+    a.emit_u32((R5_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0x48, 0x89, 0x3c, 0x25]);
+    a.emit_u32(R5_IO_BUF_VADDR as u32);
+    a.emit(&[0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Assemble the complete Round 5 Track 3 (`--r5-hw`) pure-Rust x86-64 PVH trampoline.
+/// Returns `(trampoline_bytes, idt_stubs_off, irq0_off, irq_spurious_off)`.
+fn assemble_r5_hw_trampoline(
+    strs: &R5HwStrAddrs,
+) -> Result<(Vec<u8>, usize, usize, usize), CallError> {
+    let mut a = TrampolineAsm::with_capacity(3_000);
+
+    // 1. 32-bit Protected Mode PVH Entry (`_pvh_start` at 0x0020_0000)
+    a.emit(&[0xfa, 0xfc, 0x0f, 0x20, 0xe0, 0x83, 0xc8, 0x20, 0x0f, 0x22, 0xe0, 0xb8]);
+    a.emit_u32(R5_PML4_VADDR as u32);
+    a.emit(&[0x0f, 0x22, 0xd8, 0xb9]);
+    a.emit_u32(0xc000_0080);
+    a.emit(&[0x0f, 0x32, 0x0d]);
+    a.emit_u32(0x0000_0900);
+    a.emit(&[0x0f, 0x30, 0x0f, 0x20, 0xc0, 0x83, 0xe0, 0xfb, 0x0d]);
+    a.emit_u32(0x8001_0002);
+    a.emit(&[0x0f, 0x22, 0xc0, 0x0f, 0x01, 0x15]);
+    a.emit_u32(R5_GDTR_VADDR as u32);
+    let start64_vaddr = RX_LOAD_VADDR + (a.pos() as u64) + 7;
+    a.emit(&[0xea]);
+    a.emit_u32(start64_vaddr as u32);
+    a.emit_u16(0x0008);
+
+    // 2. 64-bit Long Mode Entry + IDT Load + BSS Zero (`0x0021_5000..0x0023_0000`) + COM1 Init
+    a.emit(&[0xbc]);
+    a.emit_u32(R5_STACK_TOP_VADDR as u32);
+    a.emit(&[0x6a, 0x10, 0x58, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0]);
+    a.emit(&[0xb8]);
+    a.emit_u32(R5_IDTR_VADDR as u32);
+    a.emit(&[0x0f, 0x01, 0x18, 0xbf]);
+    a.emit_u32(R5_OS_WORLD_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(((R5_STACK_GUARD_VADDR - R5_OS_WORLD_VADDR) / 8) as u32);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+
+    // Set `rbp = R5_STATE_VADDR` (preserved across all Lean-proved kernel calls!)
+    a.emit(&[0xbd]);
+    a.emit_u32(R5_STATE_VADDR as u32);
+
+    // COM1 init
+    a.emit(&[0x66, 0xba]);
+    a.emit_u16(0x03f9);
+    for (dl, val) in [(0xf9u8, 0x00u8), (0xfb, 0x03), (0xfa, 0xc7), (0xfc, 0x03)] {
+        a.emit(&[0xb2, dl, 0xb0, val, 0xee]);
+    }
+
+    let jmp_boot_main = a.emit_jmp_rel32_placeholder();
+
+    // 3. Hardware Bridge & R5-HW Subroutines
+    let fn_com1_putc = emit_nos4_com1_putc(&mut a)?;
+    let fn_drain_tx = emit_nos4_drain_tx(&mut a, fn_com1_putc, &R5_HW_LAYOUT)?;
+    let fn_poweroff = emit_nos4_poweroff(&mut a)?;
+    let (idt_stubs_off, irq0_off, irq_spurious_off) =
+        emit_r5_irq_stubs(&mut a, fn_com1_putc, fn_poweroff)?;
+    let fn_map_mmio = emit_nos4_map_mmio_2m(&mut a, &R5_HW_LAYOUT)?;
+    let (fn_pci_read32, fn_pci_write32) = emit_nos4_pci_helpers(&mut a)?;
+    let (fn_print_cstr, fn_append_cstr, fn_append_u64_dec, _) =
+        emit_nos7_str_helpers(&mut a, fn_com1_putc)?;
+    let fn_pit_pic_init = emit_r5_pit_pic_init(&mut a);
+    let fn_boot_verify = emit_r5_boot_verify(&mut a, fn_print_cstr, fn_poweroff, strs)?;
+    let fn_pci_init =
+        emit_r5_pci_init_nvme_and_vga(&mut a, fn_pci_read32, fn_pci_write32, fn_map_mmio)?;
+    let fn_nvme_exec_io = emit_r5_nvme_exec_io(&mut a)?;
+    let fn_nvme_scan_ab = emit_r5_nvme_scan_ab(&mut a, fn_nvme_exec_io)?;
+    let (fn_nvme_write, fn_nvme_read, fn_nvme_partial, fn_dma_neg) = emit_r5_nvme_commands(
+        &mut a,
+        fn_nvme_exec_io,
+        fn_nvme_scan_ab,
+        fn_append_cstr,
+        fn_append_u64_dec,
+        fn_drain_tx,
+        strs,
+    )?;
+    let fn_gpu_draw = emit_r5_gpu_draw(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
+    let fn_irq_stat = emit_r5_irq_stat(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
+
+    // 4. `_boot_main`: Boot RX Self-Hash -> PCI NVMe + VGA Init -> PIT/PIC IRQ0 Init -> `os_pure_kernel_step` BOOT_INIT
+    a.patch_call_rel32_here(jmp_boot_main)?;
+    a.emit_call_rel32_to(fn_boot_verify)?;
+    a.emit_call_rel32_to(fn_pci_init)?;
+    a.emit_call_rel32_to(fn_pit_pic_init)?;
+
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_OS_WORLD_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(R5_IO_BUF_VADDR as u32);
+    a.emit(&[0x31, 0xd2, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
+    a.emit_call_rel32_to(fn_drain_tx)?;
+
+    // 5. Main Interactive Ring-0 Serial Loop (with `sti` enabled during idle/polling for real IRQ0 ticks!)
+    let main_loop = a.pos();
+    a.emit(&[0x31, 0xdb]); // xor ebx, ebx
+    a.emit(&[0xbe]);
+    a.emit_u32(R5_IO_BUF_VADDR as u32);
+    a.emit(&[0xfb]); // sti — enable real hardware timer IRQ0 preemption during shell polling!
+
+    let rx_wait = a.pos();
+    a.emit(&[0x66, 0xba]);
+    a.emit_u16(0x03fd);
+    a.emit(&[0xec, 0xa8, 1]);
+    a.emit_jcc_rel8_to(0x74, rx_wait)?;
+    a.emit(&[0xb2, 0xf8, 0xec, 0x3c, 0x0d]);
+    a.emit_jcc_rel8_to(0x74, rx_wait)?;
+    a.emit(&[0x3c, 0x0a]);
+    let je_rx_done = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x80, 0xfb, 255]);
+    a.emit_jcc_rel8_to(0x73, rx_wait)?;
+    a.emit(&[0x88, 0x44, 0x1e, 8, 0xff, 0xc3]);
+    a.emit_jcc_rel8_to(0xeb, rx_wait)?;
+
+    a.patch_rel8_here(je_rx_done)?;
+    a.emit(&[0xfa]); // cli during command dispatch (re-enabled on next main_loop iteration)
+    a.emit(&[0x48, 0x89, 0x1e]); // [R5_IO_BUF_VADDR] = rx_len
+
+    // Helper closure to match exact command string at `[rsi+8..]` (len in ebx)
+    let mut emit_cmd_dispatch = |cmd: &[u8], target_fn: usize| -> Result<(), CallError> {
+        a.emit(&[0x83, 0xfb, cmd.len() as u8]);
+        let mut misses = vec![a.emit_jcc_rel8_placeholder(0x75)];
+        // Check first 4 bytes
+        let w0 = u32::from_le_bytes([cmd[0], cmd[1], cmd[2], cmd[3]]);
+        a.emit(&[0x81, 0x7e, 8]);
+        a.emit_u32(w0);
+        misses.push(a.emit_jcc_rel8_placeholder(0x75));
+        // Check remaining bytes (cmd.len() is 7..12)
+        if cmd.len() >= 8 {
+            let w1 = u32::from_le_bytes([cmd[4], cmd[5], cmd[6], cmd[7]]);
+            a.emit(&[0x81, 0x7e, 12]);
+            a.emit_u32(w1);
+            misses.push(a.emit_jcc_rel8_placeholder(0x75));
+            for (k, &b) in cmd[8..].iter().enumerate() {
+                a.emit(&[0x80, 0x7e, (16 + k) as u8, b]);
+                misses.push(a.emit_jcc_rel8_placeholder(0x75));
+            }
+        } else {
+            for (k, &b) in cmd[4..].iter().enumerate() {
+                a.emit(&[0x80, 0x7e, (12 + k) as u8, b]);
+                misses.push(a.emit_jcc_rel8_placeholder(0x75));
+            }
+        }
+        a.emit_call_rel32_to(target_fn)?;
+        a.emit_call_rel32_to(fn_drain_tx)?;
+        a.emit_jmp_rel32_to(main_loop)?;
+        for m in misses {
+            a.patch_rel8_here(m)?;
+        }
+        Ok(())
+    };
+
+    emit_cmd_dispatch(b"nvme_write", fn_nvme_write)?;
+    emit_cmd_dispatch(b"nvme_read", fn_nvme_read)?;
+    emit_cmd_dispatch(b"nvme_partial", fn_nvme_partial)?;
+    emit_cmd_dispatch(b"dma_neg", fn_dma_neg)?;
+    emit_cmd_dispatch(b"gpu_draw", fn_gpu_draw)?;
+    emit_cmd_dispatch(b"irq_stat", fn_irq_stat)?;
+
+    // Normal shell dispatch into Lean-proved `os_pure_kernel_step` (handles `help`, `set`, `get`, `shutdown`, etc.)
+    a.emit(&[0xbe]);
+    a.emit_u32(R5_IO_BUF_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(R5_OS_WORLD_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a, 0x89, 0xd9]);
+    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
+    a.emit(&[0x93]); // xchg eax, ebx
+    a.emit_call_rel32_to(fn_drain_tx)?;
+    a.emit(&[0x85, 0xdb]);
+    a.emit_jcc_rel32_to(0x84, main_loop)?;
+    a.emit_jmp_rel32_to(fn_poweroff)?;
+
+    if a.code.len() > MAX_NOS7_TRAMPOLINE_BYTES || a.code.len() > PVH_NOTE_OFFSET_IN_RX {
+        return Err(CallError::new(
+            "E_PURE_OS_TRAMPOLINE_TOO_LARGE",
+            format!(
+                "R5-HW trampoline size {} exceeds budget {}",
+                a.code.len(),
+                MAX_NOS7_TRAMPOLINE_BYTES
+            ),
+        ));
+    }
+
+    Ok((a.code, idt_stubs_off, irq0_off, irq_spurious_off))
+}
+
+// ============================================================================
 // 3. Static 4-Level 4 KiB W^X Page Tables + 64-bit GDT + PVH ELF64 Emission
 // ============================================================================
 
@@ -6474,6 +7764,320 @@ fn audit_nos10_pvh_elf(elf_bytes: &[u8], p: &Nos10ElfPayloads<'_>) -> Result<(),
 }
 
 // ============================================================================
+// 4D2. Round 5 Track 3 (`--r5-hw`) Static 4 KiB W^X Page Tables + PVH ELF64
+// ============================================================================
+
+struct R5HwElfPayloads<'a> {
+    trampoline: &'a [u8],
+    verified_kernel: &'a [u8],
+    blake3_auth_kernel: &'a [u8],
+    nvme_queue_kernel: &'a [u8],
+    gpu_compositor_kernel: &'a [u8],
+    cfg_page: &'a [u8; PAGE_SIZE],
+    idt_stubs_off: usize,
+    irq0_off: usize,
+    irq_spurious_off: usize,
+}
+
+fn r5_hw_idt_target(p: &R5HwElfPayloads<'_>, vec: usize) -> u64 {
+    let off = if vec < NOS4_IDT_VECTORS {
+        p.idt_stubs_off + nos4_idt_stub_delta(vec)
+    } else if vec == 0x20 {
+        p.irq0_off
+    } else {
+        p.irq_spurious_off
+    };
+    RX_LOAD_VADDR + off as u64
+}
+
+fn populate_r5_hw_static_wx_page_tables_gdt_idt_cfg(
+    rw_segment: &mut [u8],
+    p: &R5HwElfPayloads<'_>,
+) {
+    debug_assert_eq!(rw_segment.len(), R5_RW_LOAD_FILESZ);
+
+    // Page 0: PML4 -> PDPT
+    write_u64_le(rw_segment, 0, R5_PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE);
+    // Page 1: PDPT -> PD
+    write_u64_le(
+        rw_segment,
+        PAGE_SIZE,
+        R5_PD_VADDR | PTE_PRESENT | PTE_WRITABLE,
+    );
+    // Page 2: PD (0..2 MiB RW+NX 2 MiB; 2..4 MiB -> 4 KiB PT)
+    write_u64_le(
+        rw_segment,
+        2 * PAGE_SIZE,
+        PTE_PRESENT | PTE_WRITABLE | PTE_PS_2M | PTE_NX,
+    );
+    write_u64_le(
+        rw_segment,
+        2 * PAGE_SIZE + 8,
+        R5_PT_VADDR | PTE_PRESENT | PTE_WRITABLE,
+    );
+
+    // Page 3: 4 KiB PT for 0x0020_0000..0x0040_0000
+    let pt_off = 3 * PAGE_SIZE;
+    // Pages 0..15 (0x0020_0000..0x0020_F000): strict R+X (P=1, RW=0, NX=0)
+    for i in 0..R5_RX_LOAD_PAGES {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(rw_segment, pt_off + i * 8, paddr | PTE_PRESENT);
+    }
+    // Pages 15..48 (0x0020_F000..0x0023_0000): strict R+W+NX
+    for i in R5_RX_LOAD_PAGES..R5_STACK_GUARD_PAGE_IDX {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(
+            rw_segment,
+            pt_off + i * 8,
+            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+    }
+    // Page 48 (0x0023_0000): UNMAPPED P=0 hardware stack guard page
+    write_u64_le(rw_segment, pt_off + R5_STACK_GUARD_PAGE_IDX * 8, 0);
+
+    // Pages 49..53 (0x0023_1000..0x0023_5000): 16 KiB Ring-0 stack, strict R+W+NX
+    for i in (R5_STACK_GUARD_PAGE_IDX + 1)..(R5_RX_LOAD_PAGES + R5_RW_LOAD_MEM_PAGES) {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(
+            rw_segment,
+            pt_off + i * 8,
+            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+    }
+
+    // Page 4: 64-bit GDT + GDTR + IDTR + 48-entry 64-bit IDT (0..31 exceptions + 32 IRQ0 + 33..47 PIC)
+    let gdt_off = 4 * PAGE_SIZE;
+    write_u64_le(rw_segment, gdt_off, 0x0000_0000_0000_0000);
+    write_u64_le(rw_segment, gdt_off + 8, 0x00af_9a00_0000_ffff);
+    write_u64_le(rw_segment, gdt_off + 16, 0x00cf_9200_0000_ffff);
+    write_u16_le(rw_segment, gdt_off + 24, 23);
+    write_u64_le(rw_segment, gdt_off + 26, R5_GDT_VADDR);
+    write_u16_le(
+        rw_segment,
+        gdt_off + 0x28,
+        (R5_IDT_VECTORS * 16 - 1) as u16,
+    );
+    write_u64_le(rw_segment, gdt_off + 0x2a, R5_IDT_VADDR);
+
+    for vec in 0..R5_IDT_VECTORS {
+        let handler_vaddr = r5_hw_idt_target(p, vec);
+        let off = gdt_off + 0x100 + vec * 16;
+        write_u16_le(rw_segment, off, (handler_vaddr & 0xffff) as u16);
+        write_u16_le(rw_segment, off + 2, 0x0008);
+        rw_segment[off + 4] = 0x00;
+        rw_segment[off + 5] = 0x8e;
+        write_u16_le(rw_segment, off + 6, ((handler_vaddr >> 16) & 0xffff) as u16);
+        write_u32_le(rw_segment, off + 8, (handler_vaddr >> 32) as u32);
+        write_u32_le(rw_segment, off + 12, 0);
+    }
+
+    // Page 5: R5-HW static config page (RW+NX)
+    rw_segment[5 * PAGE_SIZE..6 * PAGE_SIZE].copy_from_slice(p.cfg_page);
+}
+
+fn emit_r5_hw_pvh_elf64(p: &R5HwElfPayloads<'_>) -> Result<Vec<u8>, CallError> {
+    if p.trampoline.len() > MAX_NOS7_TRAMPOLINE_BYTES || p.trampoline.len() > PVH_NOTE_OFFSET_IN_RX {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            format!(
+                "R5-HW trampoline size {} exceeds page-0 budget",
+                p.trampoline.len()
+            ),
+        ));
+    }
+    if KERNEL_TEXT_OFFSET_IN_RX + p.verified_kernel.len() > R5_BLAKE3_AUTH_OFFSET_IN_RX {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            "os_pure_kernel overflows into os_blake3_auth page",
+        ));
+    }
+    if p.blake3_auth_kernel.len() > PAGE_SIZE
+        || p.nvme_queue_kernel.len() > PAGE_SIZE
+        || p.gpu_compositor_kernel.len() > PAGE_SIZE
+    {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            "R5-HW extra Lean-proved kernel exceeds 4 KiB page slot",
+        ));
+    }
+
+    let mut elf = vec![0u8; R5_ELF_TOTAL_BYTES];
+
+    // ELF64 Header (64 B)
+    elf[0..4].copy_from_slice(&ELF_MAGIC);
+    elf[4] = ELFCLASS64;
+    elf[5] = ELFDATA2LSB;
+    elf[6] = EV_CURRENT;
+    write_u16_le(&mut elf, 16, ET_EXEC);
+    write_u16_le(&mut elf, 18, EM_X86_64);
+    write_u32_le(&mut elf, 20, 1);
+    write_u64_le(&mut elf, 24, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, 32, 64);
+    write_u64_le(&mut elf, 40, 0);
+    write_u32_le(&mut elf, 48, 0);
+    write_u16_le(&mut elf, 52, 64);
+    write_u16_le(&mut elf, 54, 56);
+    write_u16_le(&mut elf, 56, 3);
+
+    // PHDR 0: PT_LOAD (PF_R | PF_X) — trampoline + PVH note + 52,610 B Lean-proved kernels (11 kernels)
+    let ph0 = 64usize;
+    write_u32_le(&mut elf, ph0, PT_LOAD);
+    write_u32_le(&mut elf, ph0 + 4, PF_R | PF_X);
+    write_u64_le(&mut elf, ph0 + 8, RX_LOAD_FILE_OFFSET);
+    write_u64_le(&mut elf, ph0 + 16, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, ph0 + 24, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, ph0 + 32, R5_RX_LOAD_SIZE as u64);
+    write_u64_le(&mut elf, ph0 + 40, R5_RX_LOAD_SIZE as u64);
+    write_u64_le(&mut elf, ph0 + 48, PAGE_SIZE as u64);
+
+    // PHDR 1: PT_LOAD (PF_R | PF_W) — page tables + GDT/IDT + config + BSS + guard + stack
+    let ph1 = ph0 + 56;
+    write_u32_le(&mut elf, ph1, PT_LOAD);
+    write_u32_le(&mut elf, ph1 + 4, PF_R | PF_W);
+    write_u64_le(&mut elf, ph1 + 8, R5_RW_LOAD_FILE_OFFSET);
+    write_u64_le(&mut elf, ph1 + 16, R5_RW_LOAD_VADDR);
+    write_u64_le(&mut elf, ph1 + 24, R5_RW_LOAD_VADDR);
+    write_u64_le(&mut elf, ph1 + 32, R5_RW_LOAD_FILESZ as u64);
+    write_u64_le(&mut elf, ph1 + 40, R5_RW_LOAD_MEMSZ as u64);
+    write_u64_le(&mut elf, ph1 + 48, PAGE_SIZE as u64);
+
+    // PHDR 2: PT_NOTE (PF_R) — XEN_ELFNOTE_PHYS32_ENTRY
+    let ph2 = ph1 + 56;
+    write_u32_le(&mut elf, ph2, PT_NOTE);
+    write_u32_le(&mut elf, ph2 + 4, PF_R);
+    write_u64_le(&mut elf, ph2 + 8, PVH_NOTE_FILE_OFFSET);
+    write_u64_le(&mut elf, ph2 + 16, PVH_NOTE_VADDR);
+    write_u64_le(&mut elf, ph2 + 24, PVH_NOTE_VADDR);
+    write_u64_le(&mut elf, ph2 + 32, PVH_NOTE_SIZE as u64);
+    write_u64_le(&mut elf, ph2 + 40, PVH_NOTE_SIZE as u64);
+    write_u64_le(&mut elf, ph2 + 48, 4);
+
+    // PT_LOAD[0] RX payload: int3 trap sled, then trampoline + PVH note + 4 Lean-proved kernel slots
+    let rx_start = RX_LOAD_FILE_OFFSET as usize;
+    let rx_end = rx_start + R5_RX_LOAD_SIZE;
+    elf[rx_start..rx_end].fill(0xcc);
+    elf[rx_start..rx_start + p.trampoline.len()].copy_from_slice(p.trampoline);
+
+    let note_off = PVH_NOTE_FILE_OFFSET as usize;
+    write_u32_le(&mut elf, note_off, 4);
+    write_u32_le(&mut elf, note_off + 4, 4);
+    write_u32_le(&mut elf, note_off + 8, XEN_ELFNOTE_PHYS32_ENTRY);
+    elf[note_off + 12..note_off + 16].copy_from_slice(XEN_NOTE_OWNER);
+    write_u32_le(&mut elf, note_off + 16, RX_LOAD_VADDR as u32);
+
+    for (off_in_rx, bytes) in [
+        (KERNEL_TEXT_OFFSET_IN_RX, p.verified_kernel),
+        (R5_BLAKE3_AUTH_OFFSET_IN_RX, p.blake3_auth_kernel),
+        (R5_NVME_QUEUE_OFFSET_IN_RX, p.nvme_queue_kernel),
+        (R5_GPU_COMPOSITOR_OFFSET_IN_RX, p.gpu_compositor_kernel),
+    ] {
+        let dst = rx_start + off_in_rx;
+        elf[dst..dst + bytes.len()].copy_from_slice(bytes);
+    }
+
+    let rw_start = R5_RW_LOAD_FILE_OFFSET as usize;
+    let rw_end = rw_start + R5_RW_LOAD_FILESZ;
+    populate_r5_hw_static_wx_page_tables_gdt_idt_cfg(&mut elf[rw_start..rw_end], p);
+
+    Ok(elf)
+}
+
+/// Fail-closed post-emission loader-view, W^X, 4-slot (11-kernel) BLAKE3, and 48-vector 64-bit IDT self-audit for R5-HW.
+fn audit_r5_hw_pvh_elf(elf_bytes: &[u8], p: &R5HwElfPayloads<'_>) -> Result<(), CallError> {
+    if elf_bytes.len() != R5_ELF_TOTAL_BYTES {
+        return Err(CallError::new(
+            "E_PURE_OS_ELF_SIZE",
+            format!(
+                "R5-HW ELF size {} != expected {}",
+                elf_bytes.len(),
+                R5_ELF_TOTAL_BYTES
+            ),
+        ));
+    }
+    if elf_bytes[0..4] != ELF_MAGIC || elf_bytes[4] != ELFCLASS64 || elf_bytes[5] != ELFDATA2LSB {
+        return Err(CallError::new("E_PURE_OS_ELF_HEADER", "invalid ELF64 header"));
+    }
+
+    let phnum = read_u16_le(elf_bytes, 56)? as usize;
+    if phnum != 3 {
+        return Err(CallError::new(
+            "E_PURE_OS_ELF_PHNUM",
+            format!("expected 3 program headers, got {phnum}"),
+        ));
+    }
+    for i in 0..phnum {
+        let off = 64 + i * 56;
+        let p_type = read_u32_le(elf_bytes, off)?;
+        let p_flags = read_u32_le(elf_bytes, off + 4)?;
+        if p_type == PT_LOAD && (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+            return Err(CallError::new(
+                "E_PURE_OS_WX_VIOLATION",
+                format!("PT_LOAD[{i}] has W+X flags 0x{p_flags:x}"),
+            ));
+        }
+    }
+
+    // Verify all 4 Lean-proved kernel slots in PT_LOAD[0] by exact BLAKE3
+    let rx_start = RX_LOAD_FILE_OFFSET as usize;
+    for (label, off_in_rx, expected) in [
+        ("os_pure_kernel", KERNEL_TEXT_OFFSET_IN_RX, p.verified_kernel),
+        ("os_blake3_auth", R5_BLAKE3_AUTH_OFFSET_IN_RX, p.blake3_auth_kernel),
+        ("os_nvme_queue", R5_NVME_QUEUE_OFFSET_IN_RX, p.nvme_queue_kernel),
+        ("os_gpu_compositor", R5_GPU_COMPOSITOR_OFFSET_IN_RX, p.gpu_compositor_kernel),
+    ] {
+        let actual = &elf_bytes[rx_start + off_in_rx..rx_start + off_in_rx + expected.len()];
+        if blake3::hash(actual) != blake3::hash(expected) {
+            return Err(CallError::new(
+                "E_PURE_OS_PAYLOAD_MISMATCH",
+                format!("R5-HW PT_LOAD[0] {label} bytes failed BLAKE3 self-audit"),
+            ));
+        }
+    }
+
+    // Verify strict 4 KiB W^X page tables + P=0 stack guard page
+    let pt_off = R5_RW_LOAD_FILE_OFFSET as usize + 3 * PAGE_SIZE;
+    for i in 0..R5_RX_LOAD_PAGES {
+        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
+        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) != 0 || (pte & PTE_NX) != 0 {
+            return Err(CallError::new(
+                "E_PURE_OS_PT_WX",
+                format!("R5-HW RX page {i} PTE 0x{pte:016x} violates strict R+X"),
+            ));
+        }
+    }
+    let guard_pte = read_u64_le(elf_bytes, pt_off + R5_STACK_GUARD_PAGE_IDX * 8)?;
+    if guard_pte != 0 {
+        return Err(CallError::new(
+            "E_PURE_OS_GUARD_PAGE",
+            format!("R5-HW stack guard page PTE 0x{guard_pte:016x} must be 0"),
+        ));
+    }
+
+    // Verify all 48 64-bit IDT gates (0..31 exceptions + 32 PIT IRQ0 + 33..47 PIC)
+    let idt_base = R5_RW_LOAD_FILE_OFFSET as usize + 4 * PAGE_SIZE + 0x100;
+    for vec in 0..R5_IDT_VECTORS {
+        let off = idt_base + vec * 16;
+        let lo = u64::from(read_u16_le(elf_bytes, off)?);
+        let sel = read_u16_le(elf_bytes, off + 2)?;
+        let attr = elf_bytes[off + 5];
+        let mid = u64::from(read_u16_le(elf_bytes, off + 6)?);
+        let hi = u64::from(read_u32_le(elf_bytes, off + 8)?);
+        let target = lo | (mid << 16) | (hi << 32);
+        let expected_target = r5_hw_idt_target(p, vec);
+        if sel != 0x0008 || attr != 0x8e || target != expected_target {
+            return Err(CallError::new(
+                "E_PURE_OS_IDT_AUDIT",
+                format!(
+                    "R5-HW IDT vector {vec} invalid (sel=0x{sel:x}, attr=0x{attr:x}, target=0x{target:x})"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
 // 4E. Zero-C11 Bare-Metal UEFI PE32+ Emitter (`--uefi`)
 // ============================================================================
 
@@ -6887,6 +8491,8 @@ pub fn build_pure_noble_os_image() -> Result<CompiledPureNobleOsImage, CallError
         aead_chacha_kernel_bytes: None,
         merkle_cafs_kernel_bytes: None,
         gossip_peer_kernel_bytes: None,
+        nvme_queue_kernel_bytes: None,
+        gpu_compositor_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
         elf_blake3,
@@ -6897,6 +8503,9 @@ pub fn build_pure_noble_os_image() -> Result<CompiledPureNobleOsImage, CallError
         noble_core_policy_enabled: false,
         code_over_wire_wx_enabled: false,
         smp_sched_enabled: false,
+        nvme_driver_enabled: false,
+        gpu_framebuffer_enabled: false,
+        timer_irq_preemption_enabled: false,
         idt_vectors: 0,
         callees,
     })
@@ -6941,6 +8550,8 @@ pub fn build_pure_noble_os_virtio_image() -> Result<CompiledPureNobleOsImage, Ca
         aead_chacha_kernel_bytes: None,
         merkle_cafs_kernel_bytes: None,
         gossip_peer_kernel_bytes: None,
+        nvme_queue_kernel_bytes: None,
+        gpu_compositor_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
         elf_blake3,
@@ -6951,6 +8562,9 @@ pub fn build_pure_noble_os_virtio_image() -> Result<CompiledPureNobleOsImage, Ca
         noble_core_policy_enabled: false,
         code_over_wire_wx_enabled: false,
         smp_sched_enabled: false,
+        nvme_driver_enabled: false,
+        gpu_framebuffer_enabled: false,
+        timer_irq_preemption_enabled: false,
         idt_vectors: NOS4_IDT_VECTORS,
         callees,
     })
@@ -7001,6 +8615,8 @@ pub fn build_pure_noble_os_nos7_image() -> Result<CompiledPureNobleOsImage, Call
         aead_chacha_kernel_bytes: None,
         merkle_cafs_kernel_bytes: None,
         gossip_peer_kernel_bytes: None,
+        nvme_queue_kernel_bytes: None,
+        gpu_compositor_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
         elf_blake3,
@@ -7011,6 +8627,9 @@ pub fn build_pure_noble_os_nos7_image() -> Result<CompiledPureNobleOsImage, Call
         noble_core_policy_enabled: true,
         code_over_wire_wx_enabled: true,
         smp_sched_enabled: true,
+        nvme_driver_enabled: false,
+        gpu_framebuffer_enabled: false,
+        timer_irq_preemption_enabled: false,
         idt_vectors: NOS4_IDT_VECTORS,
         callees,
     })
@@ -7066,6 +8685,8 @@ pub fn build_pure_noble_os_nos10_image() -> Result<CompiledPureNobleOsImage, Cal
         aead_chacha_kernel_bytes: Some(nos10_extra.aead_chacha),
         merkle_cafs_kernel_bytes: Some(nos10_extra.merkle_cafs),
         gossip_peer_kernel_bytes: Some(nos10_extra.gossip_peer),
+        nvme_queue_kernel_bytes: None,
+        gpu_compositor_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
         elf_blake3,
@@ -7076,7 +8697,74 @@ pub fn build_pure_noble_os_nos10_image() -> Result<CompiledPureNobleOsImage, Cal
         noble_core_policy_enabled: true,
         code_over_wire_wx_enabled: false,
         smp_sched_enabled: true,
+        nvme_driver_enabled: false,
+        gpu_framebuffer_enabled: false,
+        timer_irq_preemption_enabled: false,
         idt_vectors: NOS4_IDT_VECTORS,
+        callees,
+    })
+}
+
+/// Compile all 11 verified Pure Noble OS kernels (`52,610 B` Lean-proved machine code) and assemble
+/// the Round 5 Track 3 (`--r5-hw`) zero-C11, zero-Clang, zero-`ld.lld` PVH ELF64 image with:
+/// - In-guest BLAKE3 RX self-check (`os_blake3_auth_exec`)
+/// - Real PCIe NVMe BAR0 MMIO driver + DMA ownership guard (`os_nvme_queue_exec`)
+/// - Real Bochs/QEMU VGA 640x480x32bpp LFB compositor (`os_gpu_compositor_exec`)
+/// - Real PIT/PIC hardware timer IRQ0 preemption (`IDT 0x20`, `IRQ0_TICKS`)
+pub fn build_pure_noble_os_r5_hw_image() -> Result<CompiledPureNobleOsImage, CallError> {
+    let (verified_kernel_bytes, raw_linked_text_blake3, linked_text_blake3, mut callees) =
+        compile_pure_os_kernel_bytes()?;
+    let r5_extra = compile_r5_hw_extra_kernels()?;
+    callees.push(r5_extra.blake3_auth_summary);
+    callees.push(r5_extra.nvme_queue_summary);
+    callees.push(r5_extra.gpu_compositor_summary);
+
+    let (cfg_page, strs) = build_r5_hw_config_page(&verified_kernel_bytes)?;
+    let (trampoline_bytes, idt_stubs_off, irq0_off, irq_spurious_off) =
+        assemble_r5_hw_trampoline(&strs)?;
+    let payloads = R5HwElfPayloads {
+        trampoline: &trampoline_bytes,
+        verified_kernel: &verified_kernel_bytes,
+        blake3_auth_kernel: &r5_extra.blake3_auth,
+        nvme_queue_kernel: &r5_extra.nvme_queue,
+        gpu_compositor_kernel: &r5_extra.gpu_compositor,
+        cfg_page: &cfg_page,
+        idt_stubs_off,
+        irq0_off,
+        irq_spurious_off,
+    };
+    let elf_bytes = emit_r5_hw_pvh_elf64(&payloads)?;
+    audit_r5_hw_pvh_elf(&elf_bytes, &payloads)?;
+    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
+
+    Ok(CompiledPureNobleOsImage {
+        elf_bytes,
+        trampoline_bytes,
+        verified_kernel_bytes,
+        net_frame_kernel_bytes: None,
+        blk_ring_kernel_bytes: None,
+        blake3_auth_kernel_bytes: Some(r5_extra.blake3_auth),
+        cap_policy_kernel_bytes: None,
+        smp_sched_kernel_bytes: None,
+        aead_chacha_kernel_bytes: None,
+        merkle_cafs_kernel_bytes: None,
+        gossip_peer_kernel_bytes: None,
+        nvme_queue_kernel_bytes: Some(r5_extra.nvme_queue),
+        gpu_compositor_kernel_bytes: Some(r5_extra.gpu_compositor),
+        raw_linked_text_blake3,
+        linked_text_blake3,
+        elf_blake3,
+        virtio_blk_driver_enabled: false,
+        virtio_net_mesh_enabled: false,
+        boot_rx_self_verify_enabled: true,
+        crypto_mesh_auth_enabled: false,
+        noble_core_policy_enabled: false,
+        code_over_wire_wx_enabled: false,
+        smp_sched_enabled: false,
+        nvme_driver_enabled: true,
+        gpu_framebuffer_enabled: true,
+        timer_irq_preemption_enabled: true,
+        idt_vectors: R5_IDT_VECTORS,
         callees,
     })
 }
@@ -7103,6 +8791,8 @@ pub fn build_pure_noble_os_uefi_image() -> Result<CompiledPureNobleOsImage, Call
         aead_chacha_kernel_bytes: None,
         merkle_cafs_kernel_bytes: None,
         gossip_peer_kernel_bytes: None,
+        nvme_queue_kernel_bytes: None,
+        gpu_compositor_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
         elf_blake3,
@@ -7113,6 +8803,9 @@ pub fn build_pure_noble_os_uefi_image() -> Result<CompiledPureNobleOsImage, Call
         noble_core_policy_enabled: false,
         code_over_wire_wx_enabled: false,
         smp_sched_enabled: false,
+        nvme_driver_enabled: false,
+        gpu_framebuffer_enabled: false,
+        timer_irq_preemption_enabled: false,
         idt_vectors: 0,
         callees,
     })
@@ -7150,7 +8843,9 @@ fn write_image_and_receipt(
         + img.smp_sched_kernel_bytes.as_ref().map_or(0, Vec::len)
         + img.aead_chacha_kernel_bytes.as_ref().map_or(0, Vec::len)
         + img.merkle_cafs_kernel_bytes.as_ref().map_or(0, Vec::len)
-        + img.gossip_peer_kernel_bytes.as_ref().map_or(0, Vec::len);
+        + img.gossip_peer_kernel_bytes.as_ref().map_or(0, Vec::len)
+        + img.nvme_queue_kernel_bytes.as_ref().map_or(0, Vec::len)
+        + img.gpu_compositor_kernel_bytes.as_ref().map_or(0, Vec::len);
     let verified_total_len = img.verified_kernel_bytes.len() + extra_len;
     let total_code = (tramp_len + verified_total_len) as f64;
     let verified_code_pct = (((verified_total_len as f64) / total_code) * 100_000.0).round() / 1000.0;
@@ -7182,6 +8877,9 @@ fn write_image_and_receipt(
         noble_core_policy_enabled: img.noble_core_policy_enabled,
         code_over_wire_wx_enabled: img.code_over_wire_wx_enabled,
         smp_sched_enabled: img.smp_sched_enabled,
+        nvme_driver_enabled: img.nvme_driver_enabled,
+        gpu_framebuffer_enabled: img.gpu_framebuffer_enabled,
+        timer_irq_preemption_enabled: img.timer_irq_preemption_enabled,
         idt_vectors: img.idt_vectors,
         callees: img.callees,
     })
@@ -7225,7 +8923,17 @@ pub fn run_build_pure_noble_os_uefi(
     write_image_and_receipt(args, img)
 }
 
+/// Build and write the standalone Round 5 Track 3 (`--r5-hw`) 11-kernel (`52,610 B`) Pure Noble OS
+/// PVH ELF64 image with real PCIe NVMe + Bochs VGA 640x480x32bpp LFB + PIT/PIC IRQ0 preemption.
+pub fn run_build_pure_noble_os_r5_hw(
+    args: &BuildPureNobleOsArgs,
+) -> Result<PureNobleOsBuildReceipt, CallError> {
+    let img = build_pure_noble_os_r5_hw_image()?;
+    write_image_and_receipt(args, img)
+}
+
 /// Build and write the standalone Pure Noble OS image to disk and return a structured receipt.
+/// - `--r5-hw`: 11-kernel (`52,610 B`) Round 5 Track 3 real PCIe NVMe + Bochs VGA LFB + PIT/PIC IRQ0 PVH image.
 /// - `--uefi`: Zero-C11 Bare-Metal x86-64 UEFI PE32+ (`*.efi`) image embedding `41,219 B` `os_pure_kernel_step`.
 /// - `--nos10`: 16-kernel (`75,205 B`) NOS-10 Boot RX + 4-Core SMP + Live AEAD + Merkle CoW + Gossip PVH image.
 /// - `--nos7`: 13-kernel (`62,988 B`) NOS-7 Boot RX Self-Hash + Crypto Mesh Auth + Noble Core Firewall
@@ -7235,6 +8943,9 @@ pub fn run_build_pure_noble_os_uefi(
 pub fn run_build_pure_noble_os(
     args: &BuildPureNobleOsArgs,
 ) -> Result<PureNobleOsBuildReceipt, CallError> {
+    if std::env::args().any(|a| a == "--r5-hw") {
+        return run_build_pure_noble_os_r5_hw(args);
+    }
     if std::env::args().any(|a| a == "--uefi") {
         return run_build_pure_noble_os_uefi(args);
     }
@@ -7605,5 +9316,74 @@ mod tests {
         let err = audit_uefi_pe32_plus(&tampered_kern, &img.verified_kernel_bytes)
             .expect_err("tampered UEFI kernel must fail BLAKE3 audit");
         assert_eq!(err.code, "E_PURE_OS_PAYLOAD_MISMATCH");
+    }
+
+    #[test]
+    fn builds_and_audits_r5_hw_live_nvme_gpu_irq_pvh_elf() {
+        let img =
+            build_pure_noble_os_r5_hw_image().expect("R5-HW Pure Noble OS build must succeed");
+        let auth = img.blake3_auth_kernel_bytes.as_ref().expect("os_blake3_auth");
+        let nvme = img.nvme_queue_kernel_bytes.as_ref().expect("os_nvme_queue");
+        let gpu = img
+            .gpu_compositor_kernel_bytes
+            .as_ref()
+            .expect("os_gpu_compositor");
+
+        let verified_total =
+            img.verified_kernel_bytes.len() + auth.len() + nvme.len() + gpu.len();
+        assert_eq!(verified_total, EXPECTED_R5_HW_VERIFIED_BYTES);
+        assert_eq!(verified_total, 52_610);
+        assert_eq!(img.callees.len() + 1, 11);
+        assert!(img.boot_rx_self_verify_enabled);
+        assert!(img.nvme_driver_enabled);
+        assert!(img.gpu_framebuffer_enabled);
+        assert!(img.timer_irq_preemption_enabled);
+        assert_eq!(img.idt_vectors, R5_IDT_VECTORS);
+        assert!(
+            img.trampoline_bytes.len() <= MAX_NOS7_TRAMPOLINE_BYTES,
+            "R5-HW trampoline {} B exceeds {} B budget",
+            img.trampoline_bytes.len(),
+            MAX_NOS7_TRAMPOLINE_BYTES
+        );
+
+        // Verify direct call sites to all 4 Lean-proved kernel entrypoints
+        assert!(count_call_targets(&img.trampoline_bytes, KERNEL_TEXT_VADDR) >= 2);
+        assert!(count_call_targets(&img.trampoline_bytes, R5_BLAKE3_AUTH_VADDR) >= 1);
+        assert!(count_call_targets(&img.trampoline_bytes, R5_NVME_QUEUE_VADDR) >= 2);
+        assert!(count_call_targets(&img.trampoline_bytes, R5_GPU_COMPOSITOR_VADDR) >= 2);
+
+        let (cfg_page, strs) =
+            build_r5_hw_config_page(&img.verified_kernel_bytes).expect("cfg page");
+        let (_, idt_stubs_off, irq0_off, irq_spurious_off) =
+            assemble_r5_hw_trampoline(&strs).expect("reassemble");
+        let payloads = R5HwElfPayloads {
+            trampoline: &img.trampoline_bytes,
+            verified_kernel: &img.verified_kernel_bytes,
+            blake3_auth_kernel: auth,
+            nvme_queue_kernel: nvme,
+            gpu_compositor_kernel: gpu,
+            cfg_page: &cfg_page,
+            idt_stubs_off,
+            irq0_off,
+            irq_spurious_off,
+        };
+
+        // Negative controls: tampering os_nvme_queue or os_gpu_compositor fails BLAKE3 audit
+        let rx_off = RX_LOAD_FILE_OFFSET as usize;
+        for off in [R5_NVME_QUEUE_OFFSET_IN_RX, R5_GPU_COMPOSITOR_OFFSET_IN_RX] {
+            let mut tampered = img.elf_bytes.clone();
+            tampered[rx_off + off] ^= 0x01;
+            let err = audit_r5_hw_pvh_elf(&tampered, &payloads)
+                .expect_err("tampered R5-HW kernel must fail audit");
+            assert_eq!(err.code, "E_PURE_OS_PAYLOAD_MISMATCH");
+        }
+
+        // Negative control: corrupting IRQ0 IDT vector 0x20 fails IDT audit
+        let mut bad_idt = img.elf_bytes.clone();
+        let irq0_gate_off = R5_RW_LOAD_FILE_OFFSET as usize + 4 * PAGE_SIZE + 0x100 + 0x20 * 16;
+        bad_idt[irq0_gate_off + 5] = 0x00;
+        let err = audit_r5_hw_pvh_elf(&bad_idt, &payloads)
+            .expect_err("corrupted IRQ0 IDT gate must fail audit");
+        assert_eq!(err.code, "E_PURE_OS_IDT_AUDIT");
     }
 }

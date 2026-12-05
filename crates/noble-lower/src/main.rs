@@ -51,7 +51,9 @@ use noble_lower::nssa_call_ir::{
 };
 use noble_lower::nssa_merkle::hash_nssa_source;
 use noble_lower::nssa_module::lower_nssa_module_to_llvm;
-use noble_lower::pure_noble_os::{run_build_pure_noble_os, BuildPureNobleOsArgs};
+use noble_lower::pure_noble_os::{
+    run_build_pure_noble_os, run_build_pure_noble_os_r5_hw, BuildPureNobleOsArgs,
+};
 use noble_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
@@ -2557,7 +2559,12 @@ fn main() {
             }
         };
         let pure_args = BuildPureNobleOsArgs { output_path };
-        match run_build_pure_noble_os(&pure_args) {
+        let res = if cli_has_flag(rest, "--r5-hw") {
+            run_build_pure_noble_os_r5_hw(&pure_args)
+        } else {
+            run_build_pure_noble_os(&pure_args)
+        };
+        match res {
             Ok(receipt) => {
                 println!(
                     "{}",
