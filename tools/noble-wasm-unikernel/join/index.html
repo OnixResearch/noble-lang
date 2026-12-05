@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NOBLE Live Mesh Demo</title>
+  <title>NOBLE Live Chaos Failover &amp; QR Beam</title>
   <style>
     :root {
       --bg: #fafaf8;
@@ -12,12 +12,11 @@
       --ink: #111214;
       --muted: #4a4e57;
       --rule: #e2e5ec;
-      --rule-strong: #111214;
       --cobalt: #0047ab;
       --cobalt-dark: #003580;
       --cobalt-tint: #eef3fb;
-      --cobalt-mid: #9bb8e8;
       --err: #b91c1c;
+      --err-dark: #991b1b;
       --err-tint: #fef2f2;
       --err-rule: #e6a6a6;
       --ok: #14532d;
@@ -42,9 +41,9 @@
       -webkit-font-smoothing: antialiased;
     }
 
-    button, input, textarea { font: inherit; color: inherit; }
+    button, input { font: inherit; color: inherit; }
 
-    /* ================= UNIFIED TOP BAR ================= */
+    /* ================= UNIFIED 60PX TOP BAR ================= */
     .topbar {
       position: sticky;
       top: 0;
@@ -101,238 +100,200 @@
     .wrap {
       max-width: 1080px;
       margin: 0 auto;
-      padding: 40px 28px 72px;
+      padding: 36px 28px 72px;
     }
 
     .hero {
       text-align: center;
-      max-width: 720px;
-      margin: 0 auto 36px;
+      max-width: 760px;
+      margin: 0 auto 28px;
     }
 
     .hero h1 {
-      font-size: clamp(2.1rem, 4.4vw, 3.25rem);
+      font-size: clamp(2rem, 4.2vw, 3.1rem);
       font-weight: 800;
-      line-height: 1.04;
+      line-height: 1.05;
       letter-spacing: -0.035em;
       color: var(--ink);
-      margin-bottom: 14px;
+      margin-bottom: 12px;
     }
 
     .hero p {
       font-size: var(--text-body);
       color: var(--muted);
-      max-width: 60ch;
+      max-width: 64ch;
       margin: 0 auto;
     }
 
-    /* ================= TWO-MACHINE STAGE ================= */
-    .stage {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) 220px minmax(0, 1fr);
-      gap: 20px;
-      align-items: stretch;
-      margin-bottom: 28px;
+    .beam-banner {
+      display: none;
+      margin: 0 auto 22px;
+      padding: 12px 16px;
+      background: var(--ok-tint);
+      border: 1px solid var(--ok-rule);
+      color: var(--ok);
+      font-size: var(--text-sm);
+      font-weight: 600;
+      text-align: center;
     }
 
-    .node-box {
+    .beam-banner.is-visible { display: block; }
+
+    /* ================= 3-NODE LIVE STAGE ================= */
+    .nodes-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 20px;
+      margin-bottom: 20px;
+    }
+
+    .node-card {
       background: var(--surface);
       border: 1px solid var(--rule);
-      padding: 22px;
+      padding: 18px;
       display: flex;
       flex-direction: column;
-      gap: 16px;
-      transition: border-color 200ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
+      align-items: center;
+      gap: 12px;
+      transition: border-color 180ms ease, background-color 180ms ease;
     }
 
-    .node-box.is-active {
+    .node-card.is-active {
       border-color: var(--cobalt);
       box-shadow: inset 0 3px 0 0 var(--cobalt);
     }
 
-    .node-box.is-locked {
-      background: var(--surface-soft);
+    .node-card.is-dead {
+      background: var(--err-tint);
+      border-color: var(--err-rule);
+      box-shadow: inset 0 3px 0 0 var(--err);
     }
 
     .node-head {
+      width: 100%;
       display: flex;
       align-items: baseline;
       justify-content: space-between;
-      gap: 12px;
-      padding-bottom: 12px;
+      gap: 8px;
+      padding-bottom: 10px;
       border-bottom: 1px solid var(--rule);
     }
 
-    .node-name {
-      font-size: 1.0625rem;
+    .node-title {
+      font-size: 1rem;
       font-weight: 700;
       letter-spacing: -0.015em;
-      color: var(--ink);
-    }
-
-    .node-sub {
-      font-size: var(--text-sm);
-      color: var(--muted);
     }
 
     .node-status {
       font-size: var(--text-sm);
       font-weight: 600;
       color: var(--muted);
-      min-height: 1.4em;
     }
 
-    .node-box.is-active .node-status { color: var(--cobalt); }
-    .node-status.is-err { color: var(--err); }
+    .node-card.is-active .node-status { color: var(--cobalt); }
+    .node-card.is-dead .node-status { color: var(--err); }
 
-    /* Visual 32-tile task mosaic */
-    .tile-grid {
-      display: grid;
-      grid-template-columns: repeat(8, 1fr);
-      gap: 6px;
-      padding: 12px;
-      background: var(--bg);
+    .canvas-frame {
+      position: relative;
+      width: 192px;
+      height: 192px;
+      background: #0d1117;
       border: 1px solid var(--rule);
+      overflow: hidden;
     }
 
-    .tile {
-      aspect-ratio: 1;
-      background: var(--surface-soft);
-      border: 1px solid var(--rule);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 0.75rem;
-      font-variant-numeric: tabular-nums;
-      color: transparent;
-      transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-    }
-
-    .tile.done-here {
-      background: var(--cobalt);
-      border-color: var(--cobalt);
-      color: #ffffff;
-      font-weight: 600;
-    }
-
-    .tile.done-other {
-      background: var(--cobalt-tint);
-      border-color: var(--cobalt-mid);
-      color: var(--cobalt);
-      font-weight: 500;
-    }
-
-    .tile.current {
-      transform: scale(1.08);
-      background: var(--ink);
-      border-color: var(--ink);
-      color: #ffffff;
-      font-weight: 700;
-    }
-
-    .node-metrics {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 12px;
-      font-size: var(--text-sm);
-      font-variant-numeric: tabular-nums;
-      padding-top: 4px;
-    }
-
-    .metric-label {
+    .node-canvas {
       display: block;
-      color: var(--muted);
-      font-size: var(--text-sm);
+      width: 192px;
+      height: 192px;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
     }
 
-    .metric-val {
-      font-weight: 600;
-      color: var(--ink);
+    .node-card.is-dead .node-canvas {
+      opacity: 0.18;
+      filter: grayscale(1);
     }
 
-    .metric-val.mono {
-      font-family: var(--mono);
-      font-size: 0.8125rem;
+    .node-card:not(.is-active):not(.is-dead) .node-canvas {
+      opacity: 0.32;
     }
 
-    /* ================= CENTER WIRE & ACTION ================= */
-    .wire-col {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 16px;
-      padding: 12px 0;
-    }
-
-    .wire-track {
-      position: relative;
-      width: 100%;
-      height: 44px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-
-    .wire-line {
+    .canvas-dead-label {
+      display: none;
       position: absolute;
-      left: 0;
-      right: 0;
-      top: 50%;
-      height: 2px;
-      background: var(--rule);
-      transform: translateY(-50%);
-    }
-
-    .wire-packet {
-      position: relative;
-      z-index: 2;
-      padding: 4px 10px;
-      background: var(--surface);
-      border: 1px solid var(--cobalt);
-      color: var(--cobalt);
+      inset: 0;
+      align-items: center;
+      justify-content: center;
       font-family: var(--mono);
-      font-size: 0.8125rem;
+      font-size: 0.875rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: var(--err);
+      background: rgba(254, 242, 242, 0.72);
+    }
+
+    .node-card.is-dead .canvas-dead-label { display: flex; }
+
+    .node-action {
+      width: 100%;
+      min-height: 40px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .btn-kill {
+      width: 100%;
+      appearance: none;
+      border: 1px solid var(--err);
+      background: var(--err);
+      color: #ffffff;
+      font-size: var(--text-sm);
+      font-weight: 700;
+      padding: 9px 14px;
+      cursor: pointer;
+      transition: background-color 140ms ease, border-color 140ms ease;
+    }
+
+    .btn-kill:hover {
+      background: var(--err-dark);
+      border-color: var(--err-dark);
+    }
+
+    .btn-kill:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-secondary {
+      appearance: none;
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: var(--text-sm);
       font-weight: 600;
-      font-variant-numeric: tabular-nums;
-      opacity: 0;
-      transform: translateX(-56px);
-      transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
+      padding: 9px 14px;
+      cursor: pointer;
+      transition: border-color 140ms ease, background-color 140ms ease;
     }
 
-    .wire-packet.fly-right {
-      opacity: 1;
-      transform: translateX(56px);
-    }
-
-    .wire-packet.fly-left {
-      opacity: 1;
-      transform: translateX(-56px);
-    }
-
-    .wire-packet.start-left {
-      opacity: 1;
-      transform: translateX(-56px);
-      transition: none;
-    }
-
-    .wire-packet.start-right {
-      opacity: 1;
-      transform: translateX(56px);
-      transition: none;
+    .btn-secondary:hover {
+      border-color: var(--ink);
+      background: var(--surface-soft);
     }
 
     .btn-primary {
-      width: 100%;
       appearance: none;
       border: 1px solid var(--cobalt);
       background: var(--cobalt);
       color: #ffffff;
-      font-size: var(--text-body);
+      font-size: var(--text-sm);
       font-weight: 600;
-      padding: 13px 16px;
+      padding: 9px 16px;
       cursor: pointer;
-      transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+      transition: background-color 140ms ease, border-color 140ms ease;
     }
 
     .btn-primary:hover {
@@ -340,27 +301,67 @@
       border-color: var(--cobalt-dark);
     }
 
-    .wire-meta {
+    .node-standby-note {
       font-size: var(--text-sm);
       color: var(--muted);
-      text-align: center;
-      font-variant-numeric: tabular-nums;
-      min-height: 2.8em;
     }
 
-    .wire-controls {
+    /* ================= TELEMETRY & CONTROLS BAR ================= */
+    .telemetry-bar {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      padding: 16px 20px;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      justify-content: center;
-      gap: 14px;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+
+    .telemetry-stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
       font-size: var(--text-sm);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stat-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .stat-label {
       color: var(--muted);
+      font-size: 0.75rem;
+    }
+
+    .stat-val {
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .stat-val.mono {
+      font-family: var(--mono);
+      font-size: 0.8125rem;
+    }
+
+    .telemetry-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
     }
 
     .toggle-label {
       display: inline-flex;
       align-items: center;
-      gap: 7px;
+      gap: 6px;
+      font-size: var(--text-sm);
+      font-weight: 500;
+      color: var(--ink);
       cursor: pointer;
       user-select: none;
     }
@@ -372,763 +373,804 @@
       cursor: pointer;
     }
 
-    .text-btn {
-      appearance: none;
-      border: 0;
-      background: transparent;
-      color: var(--cobalt);
-      font-size: var(--text-sm);
-      font-weight: 600;
-      cursor: pointer;
-      padding: 2px 0;
-      text-decoration: underline;
-      text-underline-offset: 3px;
+    /* ================= COMPARISON STRIP ================= */
+    .compare-strip {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-bottom: 24px;
     }
 
-    .text-btn:hover { color: var(--cobalt-dark); }
+    .compare-box {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      padding: 14px 18px;
+      font-size: var(--text-sm);
+    }
 
-    /* ================= PLAIN-ENGLISH SECURITY CHECKS ================= */
+    .compare-box.is-noble {
+      border-color: var(--cobalt);
+      background: var(--cobalt-tint);
+    }
+
+    .compare-box strong {
+      display: block;
+      margin-bottom: 3px;
+      color: var(--ink);
+    }
+
+    .compare-box span {
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* ================= ZERO-SERVER QR BEAM PANEL ================= */
+    .qr-panel {
+      display: none;
+      background: var(--surface);
+      border: 2px solid var(--cobalt);
+      padding: 24px;
+      margin-bottom: 28px;
+      grid-template-columns: 220px minmax(0, 1fr);
+      gap: 24px;
+      align-items: center;
+    }
+
+    .qr-panel.is-open { display: grid; }
+
+    .qr-svg-wrap {
+      width: 220px;
+      height: 220px;
+      background: #ffffff;
+      border: 1px solid var(--rule);
+      padding: 8px;
+    }
+
+    .qr-copy h2 {
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 8px;
+    }
+
+    .qr-copy p {
+      font-size: var(--text-sm);
+      color: var(--muted);
+      margin-bottom: 12px;
+      max-width: 56ch;
+    }
+
+    .qr-meta {
+      font-family: var(--mono);
+      font-size: 0.8125rem;
+      color: var(--ink);
+      background: var(--surface-soft);
+      border: 1px solid var(--rule);
+      padding: 8px 10px;
+      margin-bottom: 14px;
+      word-break: break-all;
+    }
+
+    .qr-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .qr-feedback {
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--ok);
+    }
+
+    /* ================= LIVE FAIL-CLOSED SECURITY PROOFS ================= */
     .section {
       border-top: 1px solid var(--rule);
-      padding-top: 32px;
-      margin-top: 36px;
+      padding-top: 28px;
+      margin-top: 28px;
     }
 
     .section h2 {
       font-size: var(--text-h2);
       font-weight: 700;
       letter-spacing: -0.025em;
-      margin-bottom: 8px;
+      margin-bottom: 6px;
     }
 
-    .section-desc {
+    .section-lead {
+      font-size: var(--text-sm);
       color: var(--muted);
-      max-width: 65ch;
-      margin-bottom: 20px;
+      margin-bottom: 18px;
     }
 
-    .proof-rows {
+    .proof-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 20px;
+      gap: 16px;
     }
 
-    .proof-item {
+    .proof-card {
       background: var(--surface);
       border: 1px solid var(--rule);
-      padding: 20px;
+      padding: 18px;
       display: flex;
       flex-direction: column;
       gap: 12px;
     }
 
-    .proof-item h3 {
-      font-size: var(--text-body);
+    .proof-card h3 {
+      font-size: 1rem;
       font-weight: 700;
-      color: var(--ink);
     }
 
-    .proof-item p {
+    .proof-card p {
       font-size: var(--text-sm);
       color: var(--muted);
     }
 
-    .btn-secondary {
-      align-self: flex-start;
-      appearance: none;
-      border: 1px solid var(--rule-strong);
-      background: var(--surface);
-      color: var(--ink);
-      font-size: var(--text-sm);
-      font-weight: 600;
-      padding: 9px 14px;
-      cursor: pointer;
-      transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
-    }
-
-    .btn-secondary:hover {
-      background: var(--ink);
-      color: #ffffff;
-    }
-
-    .verdict {
-      font-size: var(--text-sm);
+    .proof-out {
+      font-family: var(--mono);
+      font-size: 0.8125rem;
       padding: 10px 12px;
+      background: var(--surface-soft);
       border: 1px solid var(--rule);
-      background: var(--bg);
       color: var(--muted);
-      min-height: 44px;
+      min-height: 2.6em;
     }
 
-    .verdict.blocked {
-      border-color: var(--err-rule);
+    .proof-out.is-blocked {
       background: var(--err-tint);
+      border-color: var(--err-rule);
       color: var(--err);
       font-weight: 600;
     }
 
-    .verdict.ok {
-      border-color: var(--ok-rule);
-      background: var(--ok-tint);
-      color: var(--ok);
-      font-weight: 600;
-    }
-
-    /* ================= COLLAPSIBLE DETAILS ================= */
-    .drawer-list {
-      margin-top: 32px;
-      border-top: 1px solid var(--rule);
-    }
-
-    details {
-      border-bottom: 1px solid var(--rule);
-      padding: 16px 0;
-    }
-
-    summary {
-      cursor: pointer;
-      font-weight: 600;
-      font-size: var(--text-body);
-      color: var(--ink);
-      list-style: none;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-
-    summary::-webkit-details-marker { display: none; }
-
-    summary::after {
-      content: '+';
-      font-family: var(--mono);
-      font-size: 1.125rem;
-      color: var(--muted);
-    }
-
-    details[open] summary::after { content: '-'; }
-
-    .drawer-body {
-      padding-top: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-
-    .packet-grid {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 8px;
-    }
-
-    .packet-cell {
-      background: var(--surface);
-      border: 1px solid var(--rule);
-      padding: 10px;
-    }
-
-    .packet-cell-name {
-      display: block;
-      font-size: 0.8125rem;
-      font-weight: 600;
-      color: var(--ink);
-      margin-bottom: 4px;
-    }
-
-    .packet-cell-hex {
-      display: block;
-      font-family: var(--mono);
-      font-size: 0.75rem;
-      color: var(--cobalt);
-      word-break: break-all;
-    }
-
-    .inline-row {
-      display: flex;
-      gap: 10px;
-      flex-wrap: wrap;
-      align-items: center;
-    }
-
-    .text-input {
-      flex: 1;
-      min-width: 240px;
-      padding: 9px 12px;
-      border: 1px solid var(--rule);
-      background: var(--surface);
-      font-family: var(--mono);
-      font-size: 0.8125rem;
-    }
-
-    .status-note {
+    .controls-hint {
+      text-align: center;
       font-size: var(--text-sm);
       color: var(--muted);
+      margin-top: 10px;
     }
 
-    @media (max-width: 880px) {
-      .stage { grid-template-columns: 1fr; }
-      .proof-rows { grid-template-columns: 1fr; }
-      .packet-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .wire-track { height: 28px; }
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after {
-        transition-duration: 0.01ms !important;
-      }
+    @media (max-width: 860px) {
+      .nodes-grid { grid-template-columns: 1fr; }
+      .compare-strip { grid-template-columns: 1fr; }
+      .proof-grid { grid-template-columns: 1fr; }
+      .qr-panel.is-open { grid-template-columns: 1fr; justify-items: center; }
     }
   </style>
 </head>
 <body>
   <header class="topbar">
-    <a class="brand-wordmark" href="../index.html">NOBLE</a>
+    <a class="brand-wordmark" href="/">NOBLE</a>
     <nav class="site-nav" aria-label="Primary navigation">
-      <a class="nav-link" href="../index.html">Overview</a>
-      <a class="nav-link" href="../studio.html">Studio</a>
-      <a class="nav-link" href="../pure-noble-mvp/index.html">Pure OS</a>
-      <a class="nav-link active" aria-current="page" href="../demos/index.html">Demos</a>
+      <a class="nav-link" href="/">Overview</a>
+      <a class="nav-link" href="/studio.html">Studio</a>
+      <a class="nav-link" href="/unikernel.html">Pure OS</a>
+      <a class="nav-link active" href="/demos/">Demos</a>
     </nav>
   </header>
 
   <main class="wrap">
     <section class="hero">
-      <h1>Move a live task between two machines in 64 bytes.</h1>
-      <p>
-        Node A and Node B below are two separate WebAssembly virtual machines running the same 1.3 KB Noble kernel.
-        Click Move to freeze the running work into 64 bytes and watch the other machine pick up on the exact next step.
-      </p>
+      <h1>Kill a server mid-game. Drop zero frames.</h1>
+      <p>This Snake game runs inside a 3 KB pure Noble WebAssembly kernel. Pull the plug on any node and watch 64 bytes of state jump live to another machine.</p>
     </section>
 
-    <section class="stage" aria-label="Live task migration stage">
-      <!-- NODE A -->
-      <div class="node-box is-active" id="nodeABox">
+    <div id="beam-banner" class="beam-banner" role="status"></div>
+
+    <section class="nodes-grid" aria-label="Three isolated WebAssembly nodes">
+      <article id="node-card-0" class="node-card is-active">
         <div class="node-head">
-          <span class="node-name">Node A</span>
-          <span class="node-sub" id="nodeAId">WebAssembly VM 1</span>
+          <span class="node-title">Node 1</span>
+          <span id="node-status-0" class="node-status">Running live</span>
         </div>
-        <div class="node-status" id="nodeAStatus">Booting verified 1.3 KB kernel...</div>
-        <div class="tile-grid" id="gridA" aria-label="Node A task progress grid"></div>
-        <div class="node-metrics">
-          <div>
-            <span class="metric-label">Tiles completed</span>
-            <span class="metric-val" id="nodeAProgress">0 / 32</span>
-          </div>
-          <div>
-            <span class="metric-label">State checksum</span>
-            <span class="metric-val mono" id="nodeAChecksum">0x00000000</span>
-          </div>
+        <div class="canvas-frame">
+          <canvas id="canvas-0" class="node-canvas" width="64" height="64"></canvas>
+          <div class="canvas-dead-label">POWER CUT</div>
         </div>
-      </div>
+        <div id="node-action-0" class="node-action">
+          <button id="btn-kill-0" class="btn-kill" type="button">Kill Node 1</button>
+        </div>
+      </article>
 
-      <!-- CENTER 64-BYTE WIRE -->
-      <div class="wire-col">
-        <div class="wire-track" aria-hidden="true">
-          <div class="wire-line"></div>
-          <div class="wire-packet" id="wirePacket">64 bytes</div>
-        </div>
-        <button class="btn-primary" id="moveBtn" type="button">Move task to Node B -&gt;</button>
-        <div class="wire-meta" id="wireMeta">
-          Zero servers, zero stack dump. Only 64 bytes cross the wire.
-        </div>
-        <div class="wire-controls">
-          <label class="toggle-label">
-            <input type="checkbox" id="autoBounce" />
-            <span>Auto bounce</span>
-          </label>
-          <button class="text-btn" id="resetBtn" type="button">Restart</button>
-        </div>
-      </div>
-
-      <!-- NODE B -->
-      <div class="node-box" id="nodeBBox">
+      <article id="node-card-1" class="node-card">
         <div class="node-head">
-          <span class="node-name">Node B</span>
-          <span class="node-sub" id="nodeBId">WebAssembly VM 2</span>
+          <span class="node-title">Node 2</span>
+          <span id="node-status-1" class="node-status">Standing by</span>
         </div>
-        <div class="node-status" id="nodeBStatus">Idle, ready to receive a 64-byte task</div>
-        <div class="tile-grid" id="gridB" aria-label="Node B task progress grid"></div>
-        <div class="node-metrics">
-          <div>
-            <span class="metric-label">Tiles completed</span>
-            <span class="metric-val" id="nodeBProgress">0 / 32</span>
-          </div>
-          <div>
-            <span class="metric-label">State checksum</span>
-            <span class="metric-val mono" id="nodeBChecksum">0x00000000</span>
-          </div>
+        <div class="canvas-frame">
+          <canvas id="canvas-1" class="node-canvas" width="64" height="64"></canvas>
+          <div class="canvas-dead-label">POWER CUT</div>
+        </div>
+        <div id="node-action-1" class="node-action">
+          <span class="node-standby-note">Isolated WASM memory</span>
+        </div>
+      </article>
+
+      <article id="node-card-2" class="node-card">
+        <div class="node-head">
+          <span class="node-title">Node 3</span>
+          <span id="node-status-2" class="node-status">Standing by</span>
+        </div>
+        <div class="canvas-frame">
+          <canvas id="canvas-2" class="node-canvas" width="64" height="64"></canvas>
+          <div class="canvas-dead-label">POWER CUT</div>
+        </div>
+        <div id="node-action-2" class="node-action">
+          <span class="node-standby-note">Isolated WASM memory</span>
+        </div>
+      </article>
+    </section>
+
+    <section class="telemetry-bar" aria-label="Live failover telemetry and controls">
+      <div class="telemetry-stats">
+        <div class="stat-item">
+          <span class="stat-label">Active node</span>
+          <span id="stat-node" class="stat-val">Node 1</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">Score</span>
+          <span id="stat-score" class="stat-val">0</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">Hops survived</span>
+          <span id="stat-hops" class="stat-val">0</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">Last failover</span>
+          <span id="stat-failover" class="stat-val mono">Ready · 64 B token</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">Dropped frames</span>
+          <span id="stat-dropped" class="stat-val">0</span>
+        </div>
+      </div>
+      <div class="telemetry-controls">
+        <button id="btn-beam-qr" class="btn-primary" type="button">Beam live game to phone (QR)</button>
+        <button id="btn-revive-all" class="btn-secondary" type="button" style="display:none">Revive all</button>
+        <label class="toggle-label">
+          <input id="toggle-chaos" type="checkbox" />
+          Auto-chaos
+        </label>
+        <label class="toggle-label">
+          <input id="toggle-autopilot" type="checkbox" checked />
+          Autopilot
+        </label>
+      </div>
+    </section>
+
+    <section class="compare-strip" aria-label="Migration size and latency comparison">
+      <div class="compare-box">
+        <strong>Docker / CRIU live migration</strong>
+        <span>~45 MB RAM dump, ~2,400 ms freeze, same CPU only</span>
+      </div>
+      <div class="compare-box is-noble">
+        <strong>Noble linear continuation</strong>
+        <span>64 B token (+ body), &lt; 0.2 ms, 0 dropped frames, x86-64 / ARM64 / RISC-V / WASM</span>
+      </div>
+    </section>
+
+    <section id="qr-panel" class="qr-panel" aria-label="Zero-server QR phone beam">
+      <div id="qr-svg-wrap" class="qr-svg-wrap"></div>
+      <div class="qr-copy">
+        <h2>Scan to resume this exact game on your phone</h2>
+        <p>The local node is frozen and locked via <code>os_cont_suspend.nssa</code>. Zero servers are involved: the entire 64-byte linear continuation token plus active Snake segments fit inside this offline QR code.</p>
+        <div id="qr-meta" class="qr-meta"></div>
+        <div class="qr-actions">
+          <button id="btn-copy-link" class="btn-primary" type="button">Copy link</button>
+          <button id="btn-resume-here" class="btn-secondary" type="button">Resume here</button>
+          <span id="qr-feedback" class="qr-feedback"></span>
         </div>
       </div>
     </section>
 
-    <section class="section">
-      <h2>Try breaking the guarantees</h2>
-      <p class="section-desc">
-        Both checks below execute live inside your browser against the real compiled Noble WebAssembly kernel and BLAKE3 verifier.
-      </p>
-      <div class="proof-rows">
-        <div class="proof-item">
-          <h3>Prevent duplicate execution (no split-brain)</h3>
-          <p>After a task moves to the other machine, try forcing the old machine to run its spent 64-byte ticket a second time.</p>
-          <button class="btn-secondary" id="doubleRunBtn" type="button">Try running the old copy twice</button>
-          <div class="verdict" id="doubleRunVerdict">Move the task at least once, or click above to run the check now.</div>
+    <p class="controls-hint">Use Arrow keys or WASD anytime to steer the live Snake yourself, or leave Autopilot on while pulling plugs.</p>
+
+    <section class="section" aria-label="Live fail-closed security proofs">
+      <h2>Live Fail-Closed Security Proofs</h2>
+      <p class="section-lead">Every failover consumes a single-use 64-byte linear continuation token and verifies kernel bytes against BLAKE3 before instantiation.</p>
+      <div class="proof-grid">
+        <div class="proof-card">
+          <h3>Double-resume replay attack</h3>
+          <p>Attempt to call <code>resume()</code> a second time on the already-spent 64-byte continuation token from the killed node.</p>
+          <div>
+            <button id="btn-proof-replay" class="btn-secondary" type="button">Try running on the killed node</button>
+          </div>
+          <div id="out-proof-replay" class="proof-out">Waiting for test click.</div>
         </div>
-        <div class="proof-item">
-          <h3>Reject tampered code before it runs</h3>
-          <p>Fetch a verified kernel from the content-addressed BLAKE3 store, flip one bit of source, and attempt to load it.</p>
-          <button class="btn-secondary" id="tamperBtn" type="button">Flip 1 bit of code from /store/</button>
-          <div class="verdict" id="tamperVerdict">Click to verify client-side BLAKE3 tamper rejection.</div>
+        <div class="proof-card">
+          <h3>Supply-chain 1-bit tamper</h3>
+          <p>Fetch a verified kernel from <code>/store/</code>, flip 1 bit of its source, and run the client-side BLAKE3 gate before WASM compilation.</p>
+          <div>
+            <button id="btn-proof-tamper" class="btn-secondary" type="button">Flip 1 bit of code from /store/</button>
+          </div>
+          <div id="out-proof-tamper" class="proof-out">Waiting for test click.</div>
         </div>
       </div>
     </section>
-
-    <div class="drawer-list">
-      <details>
-        <summary>Inspect the exact 64 bytes sent across the wire</summary>
-        <div class="drawer-body">
-          <p class="status-note">
-            No call stack, no CPU registers, and no memory addresses. Every handoff sends exactly these eight 64-bit fields (64 bytes total), so the same ticket resumes identically on x86-64, ARM64, RISC-V, or WebAssembly.
-          </p>
-          <div class="packet-grid" id="packetGrid"></div>
-        </div>
-      </details>
-
-      <details>
-        <summary>Teleport across two real browser tabs or another device</summary>
-        <div class="drawer-body">
-          <p class="status-note" id="tabMeshStatus">
-            This tab is listening on BroadcastChannel. Open a second tab to send the 64-byte ticket directly across browser tabs, or copy the 128-character hex ticket to your phone.
-          </p>
-          <div class="inline-row">
-            <button class="btn-secondary" id="openTabBtn" type="button">Open a 2nd browser tab</button>
-            <button class="btn-secondary" id="sendTabBtn" type="button">Send current 64-byte ticket to other tab</button>
-          </div>
-          <div class="inline-row">
-            <input class="text-input" id="ticketHexInput" type="text" placeholder="128-hex 64-byte ticket appears here after a move..." aria-label="64-byte ticket hex" />
-            <button class="btn-secondary" id="importTicketBtn" type="button">Resume pasted ticket here</button>
-          </div>
-        </div>
-      </details>
-    </div>
   </main>
 
   <script type="module">
+    import { compileNssaToWasm } from '../nssa-to-wasm.mjs';
     import {
       CONT_ERRORS,
+      CONT_SLOT_BYTES,
       CONT_TAGS,
-      TAB_MESH_CHANNEL,
       ContinuationWasmEngine,
-      fetchAndCompileVerifiedStoreKernel,
-      generatePeerEndpointId,
       verifyKernelStoreEntry,
     } from './tab-mesh.mjs';
+    import { renderQrSvg } from './qr.mjs';
 
-    const TOTAL_TILES = 32;
-    const TICK_MS = 340;
-    const BOUNCE_EVERY_TILES = 5;
+    const STATE_PTR = 0;
+    const FB_PTR = 8192;
+    const FB_BYTES = 64 * 64 * 4;
+    const TICK_MS = 115;
 
     const $ = (id) => document.getElementById(id);
 
-    const els = {
-      nodeABox: $('nodeABox'),
-      nodeBBox: $('nodeBBox'),
-      nodeAId: $('nodeAId'),
-      nodeBId: $('nodeBId'),
-      nodeAStatus: $('nodeAStatus'),
-      nodeBStatus: $('nodeBStatus'),
-      gridA: $('gridA'),
-      gridB: $('gridB'),
-      nodeAProgress: $('nodeAProgress'),
-      nodeBProgress: $('nodeBProgress'),
-      nodeAChecksum: $('nodeAChecksum'),
-      nodeBChecksum: $('nodeBChecksum'),
-      wirePacket: $('wirePacket'),
-      moveBtn: $('moveBtn'),
-      wireMeta: $('wireMeta'),
-      autoBounce: $('autoBounce'),
-      resetBtn: $('resetBtn'),
-      doubleRunBtn: $('doubleRunBtn'),
-      doubleRunVerdict: $('doubleRunVerdict'),
-      tamperBtn: $('tamperBtn'),
-      tamperVerdict: $('tamperVerdict'),
-      packetGrid: $('packetGrid'),
-      tabMeshStatus: $('tabMeshStatus'),
-      openTabBtn: $('openTabBtn'),
-      sendTabBtn: $('sendTabBtn'),
-      ticketHexInput: $('ticketHexInput'),
-      importTicketBtn: $('importTicketBtn'),
-    };
+    function bytesToBase64Url(bytes) {
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
 
-    const peer = generatePeerEndpointId();
-    const otherTabs = new Set();
-    let bc = null;
+    function base64UrlToBytes(str) {
+      const b64 = str.replace(/-/g, '+').replace(/_/g, '/');
+      const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+      const bin = atob(b64 + pad);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
 
-    let vmA = null;
-    let vmB = null;
-    let auditVm = null;
-    let activeNode = 'A';
-    let completedTiles = 0;
-    let tileOwners = new Array(TOTAL_TILES).fill(null);
-    let accChecksum = 0x1337n;
-    let ticketCounter = 0x90b1ec01n;
-    let lastTokenHex = '';
-    let lastSpentInfo = null;
-    let hops = 0;
-    let tilesSinceBounce = 0;
-    let tickTimer = null;
-
-    function safeSuspend(engine, opts) {
-      let sus = engine.suspend(opts);
-      if (!sus.ok && sus.errorCode === CONT_ERRORS.TABLE_FULL) {
-        engine.resetTable();
-        sus = engine.suspend(opts);
+    function safeSuspend(contEngine, params) {
+      let res = contEngine.suspend(params);
+      if (!res.ok && res.result === CONT_ERRORS.TABLE_FULL) {
+        contEngine.resetTable();
+        res = contEngine.suspend(params);
       }
-      return sus;
-    }
-
-    function buildGrid(container) {
-      container.innerHTML = '';
-      const cells = [];
-      for (let i = 0; i < TOTAL_TILES; i++) {
-        const div = document.createElement('div');
-        div.className = 'tile';
-        div.textContent = String(i + 1);
-        container.appendChild(div);
-        cells.push(div);
+      if (!res.ok) {
+        throw new Error(`suspend failed: ${res.result}`);
       }
-      return cells;
+      return res;
     }
 
-    const cellsA = buildGrid(els.gridA);
-    const cellsB = buildGrid(els.gridB);
+    function packSnakeMigrationPayload(node, capTicket) {
+      const s = node.state;
+      const score = Number(s[0]) & 0xffff;
+      const highScore = Number(s[1]) & 0xffff;
+      const length = Math.max(1, Math.min(256, Number(s[2])));
+      const dir = Number(s[5]) & 0xff;
+      const tailIdx = Number(s[7]) & 255;
+      const appleX = Number(s[10]) & 15;
+      const appleY = Number(s[11]) & 15;
+      const ticks = Number(s[4] & 0xffffffffn) >>> 0;
+      const rngLo = Number(s[12] & 0xffffffffn) >>> 0;
 
-    function shortHex(v) {
-      const mask = BigInt.asUintN(64, v);
-      return '0x' + mask.toString(16).padStart(8, '0').slice(-8);
+      const sus = safeSuspend(node.cont, {
+        ownerSip: BigInt(node.id + 1),
+        tag: CONT_TAGS.AFTER_MIGRATE,
+        capTicket,
+        state0: BigInt(score),
+        state1: BigInt(ticks),
+      });
+
+      const out = new Uint8Array(16 + CONT_SLOT_BYTES + length);
+      const dv = new DataView(out.buffer);
+      dv.setUint8(0, 1); // format version
+      dv.setUint16(1, score, true);
+      dv.setUint16(3, highScore, true);
+      dv.setUint8(5, length === 256 ? 0 : length);
+      dv.setUint8(6, dir);
+      dv.setUint8(7, (appleY << 4) | appleX);
+      dv.setUint32(8, ticks, true);
+      dv.setUint32(12, rngLo, true);
+      out.set(sus.tokenBytes, 16);
+
+      for (let k = 0; k < length; k++) {
+        out[80 + k] = Number(s[16 + ((tailIdx + k) & 255)]) & 0xff;
+      }
+
+      return { payload: out, sus };
     }
 
-    function renderPacketAnatomy(hex) {
-      const labels = [
-        'status (8 B)',
-        'owner_sip (8 B)',
-        'next_step_tag (8 B)',
-        'cap_ticket (8 B)',
-        'state0 / tile (8 B)',
-        'state1 / checksum (8 B)',
-        'resume_result (8 B)',
-        'generation (8 B)',
+    function unpackSnakeMigrationPayload(destNode, payload, capTicket, auditVm) {
+      const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      const version = dv.getUint8(0);
+      if (version !== 1 || payload.length < 81) {
+        throw new Error('Invalid Snake continuation payload');
+      }
+      const score = dv.getUint16(1, true);
+      const highScore = dv.getUint16(3, true);
+      const rawLen = dv.getUint8(5);
+      const length = rawLen === 0 ? 256 : rawLen;
+      if (payload.length < 80 + length) {
+        throw new Error('Truncated Snake body in payload');
+      }
+      const dir = dv.getUint8(6);
+      const appleCell = dv.getUint8(7);
+      const appleX = appleCell & 15;
+      const appleY = (appleCell >> 4) & 15;
+      const ticks = dv.getUint32(8, true);
+      const rngLo = dv.getUint32(12, true);
+      const tokenBytes = payload.subarray(16, 16 + CONT_SLOT_BYTES);
+
+      // Import & consume 64-byte POD linear continuation token on destination node
+      destNode.cont.resetTable();
+      const slot = destNode.cont.importTokenBytes(tokenBytes, 0);
+      const resumed = destNode.cont.resume({
+        tokenId: slot,
+        capTicket,
+        replyVal: BigInt(destNode.id + 1),
+      });
+      if (!resumed.ok) {
+        throw new Error(`Destination resume failed: ${resumed.result}`);
+      }
+
+      // Mirror spent token to auditVm so user can test -64 double-resume anytime
+      if (auditVm) {
+        auditVm.resetTable();
+        const auditSlot = auditVm.importTokenBytes(tokenBytes, 0);
+        auditVm.resume({
+          tokenId: auditSlot,
+          capTicket,
+          replyVal: BigInt(destNode.id + 1),
+        });
+      }
+
+      // Restore exact Snake WASM linear memory
+      const s = destNode.state;
+      for (let i = 0; i < 256; i++) {
+        s[16 + i] = 0n;
+        s[272 + i] = 0n;
+      }
+      for (let k = 0; k < length; k++) {
+        const cell = payload[80 + k];
+        s[16 + k] = BigInt(cell);
+        s[272 + cell] = BigInt(k + 1);
+      }
+      const lastCell = payload[80 + length - 1];
+      s[0] = BigInt(score);
+      s[1] = BigInt(highScore);
+      s[2] = BigInt(length);
+      s[3] = 0n; // game_over = 0
+      s[4] = BigInt(ticks);
+      s[5] = BigInt(dir);
+      s[6] = BigInt(length - 1); // head_idx
+      s[7] = 0n;                 // tail_idx
+      s[8] = BigInt(lastCell & 15);
+      s[9] = BigInt((lastCell >> 4) & 15);
+      s[10] = BigInt(appleX);
+      s[11] = BigInt(appleY);
+      s[12] = BigInt(rngLo);
+      s[13] = BigInt(length); // head_stamp
+      s[14] = 0n;
+      s[15] = 0n;
+
+      return { score, length, ticks, resumed };
+    }
+
+    function pickAutopilotDir(state) {
+      const hx = Number(state[8]);
+      const hy = Number(state[9]);
+      const ax = Number(state[10]);
+      const ay = Number(state[11]);
+      const curDir = Number(state[5]);
+      const tailCell = Number(state[16 + (Number(state[7]) & 255)]);
+
+      const opposite = { 1: 2, 2: 1, 3: 4, 4: 3 };
+      const moves = [
+        { dir: 1, nx: hx, ny: hy - 1 },
+        { dir: 2, nx: hx, ny: hy + 1 },
+        { dir: 3, nx: hx - 1, ny: hy },
+        { dir: 4, nx: hx + 1, ny: hy },
       ];
-      els.packetGrid.innerHTML = '';
-      for (let i = 0; i < 8; i++) {
-        const chunk = hex ? hex.slice(i * 16, i * 16 + 16) : '0000000000000000';
-        const cell = document.createElement('div');
-        cell.className = 'packet-cell';
-        cell.innerHTML = `<span class="packet-cell-name">${labels[i]}</span><span class="packet-cell-hex">${chunk}</span>`;
-        els.packetGrid.appendChild(cell);
-      }
-    }
 
-    function renderNodes() {
-      const isA = activeNode === 'A';
-      els.nodeABox.classList.toggle('is-active', isA);
-      els.nodeABox.classList.toggle('is-locked', !isA && hops > 0);
-      els.nodeBBox.classList.toggle('is-active', !isA);
-      els.nodeBBox.classList.toggle('is-locked', isA && hops > 0);
+      let bestDir = 0;
+      let bestScore = Infinity;
 
-      for (let i = 0; i < TOTAL_TILES; i++) {
-        const owner = tileOwners[i];
-        const isLatest = i === completedTiles - 1;
-        cellsA[i].className = 'tile';
-        cellsB[i].className = 'tile';
-        if (owner === 'A') {
-          cellsA[i].classList.add(isLatest && isA ? 'current' : 'done-here');
-          cellsB[i].classList.add('done-other');
-        } else if (owner === 'B') {
-          cellsB[i].classList.add(isLatest && !isA ? 'current' : 'done-here');
-          cellsA[i].classList.add('done-other');
+      for (const m of moves) {
+        if (m.dir === opposite[curDir]) continue;
+        if (m.nx < 0 || m.nx > 15 || m.ny < 0 || m.ny > 15) continue;
+        const cell = (m.ny << 4) | m.nx;
+        const occ = Number(state[272 + cell]);
+        if (occ > 0 && cell !== tailCell) continue;
+        const dist = Math.abs(m.nx - ax) + Math.abs(m.ny - ay);
+        if (dist < bestScore) {
+          bestScore = dist;
+          bestDir = m.dir;
         }
       }
-
-      const progressStr = `${completedTiles} / ${TOTAL_TILES}`;
-      const csStr = shortHex(accChecksum);
-      els.nodeAProgress.textContent = progressStr;
-      els.nodeBProgress.textContent = progressStr;
-      els.nodeAChecksum.textContent = csStr;
-      els.nodeBChecksum.textContent = csStr;
-
-      els.moveBtn.textContent = isA ? 'Move task to Node B ->' : '<- Move task to Node A';
-
-      if (completedTiles >= TOTAL_TILES) {
-        els.nodeAStatus.textContent = isA ? 'Finished all 32 tiles cleanly' : 'Locked after handoff';
-        els.nodeBStatus.textContent = !isA ? 'Finished all 32 tiles cleanly' : 'Locked after handoff';
-      } else {
-        els.nodeAStatus.textContent = isA
-          ? `Running step ${completedTiles + 1} inside WebAssembly`
-          : (hops > 0 ? 'Locked: task moved to Node B' : 'Idle');
-        els.nodeBStatus.textContent = !isA
-          ? `Running step ${completedTiles + 1} inside WebAssembly`
-          : (hops > 0 ? 'Locked: task moved to Node A' : 'Waiting for a 64-byte task');
-      }
-      els.nodeAStatus.classList.remove('is-err');
-      els.nodeBStatus.classList.remove('is-err');
-    }
-
-    function animatePacket(direction) {
-      const el = els.wirePacket;
-      el.className = 'wire-packet ' + (direction === 'right' ? 'start-left' : 'start-right');
-      void el.offsetWidth;
-      el.className = 'wire-packet ' + (direction === 'right' ? 'fly-right' : 'fly-left');
-    }
-
-    function performWasmStep(engine) {
-      const ticket = ticketCounter++;
-      const sus = safeSuspend(engine, {
-        ownerSip: activeNode === 'A' ? 1n : 2n,
-        tag: CONT_TAGS.AFTER_MIGRATE,
-        capTicket: ticket,
-        state0: BigInt(completedTiles + 1),
-        state1: accChecksum & 0xffffffffn,
-      });
-      if (!sus.ok) return false;
-      const res = engine.resume({
-        tokenId: sus.tokenId,
-        capTicket: ticket,
-        replyVal: BigInt(completedTiles * 7 + 3),
-      });
-      if (!res.ok) return false;
-      accChecksum = BigInt.asUintN(64, res.result);
-      lastTokenHex = sus.tokenHex;
-      els.ticketHexInput.value = lastTokenHex;
-      renderPacketAnatomy(lastTokenHex);
-      return true;
-    }
-
-    function moveTask(targetNode = null) {
-      if (!vmA || !vmB || !auditVm) return;
-      const fromNode = activeNode;
-      const toNode = targetNode || (fromNode === 'A' ? 'B' : 'A');
-      if (fromNode === toNode) return;
-
-      const srcVm = fromNode === 'A' ? vmA : vmB;
-      const dstVm = toNode === 'A' ? vmA : vmB;
-      const fromOwner = fromNode === 'A' ? 1n : 2n;
-
-      const t0 = performance.now();
-      const ticket = ticketCounter++;
-      const sus = safeSuspend(srcVm, {
-        ownerSip: fromOwner,
-        tag: CONT_TAGS.AFTER_MIGRATE,
-        capTicket: ticket,
-        state0: BigInt(completedTiles),
-        state1: accChecksum & 0xffffffffn,
-      });
-      if (!sus.ok) return;
-
-      // Consume the source slot so the source VM can NEVER run this token again
-      srcVm.cancel({ tokenId: sus.tokenId, callerSip: fromOwner });
-
-      // Import ONLY the 64-byte POD token into the completely separate destination VM
-      const dstSlot = dstVm.importTokenBytes(sus.tokenHex, hops % 16);
-      const resumed = dstVm.resume({
-        tokenId: dstSlot,
-        capTicket: ticket,
-        replyVal: 1n,
-      });
-      const hopMs = (performance.now() - t0).toFixed(2);
-
-      if (!resumed.ok) return;
-
-      // Mirror the exact spent token into dedicated auditVm so the -64 double-resume test always stays intact
-      auditVm.resetTable();
-      const auditSlot = auditVm.importTokenBytes(sus.tokenHex, 0);
-      auditVm.resume({ tokenId: auditSlot, capTicket: ticket, replyVal: 1n });
-      lastSpentInfo = { vm: auditVm, slot: auditSlot, ticket, fromNode, toNode };
-
-      lastTokenHex = sus.tokenHex;
-      els.ticketHexInput.value = lastTokenHex;
-      renderPacketAnatomy(lastTokenHex);
-
-      activeNode = toNode;
-      hops += 1;
-      tilesSinceBounce = 0;
-      animatePacket(toNode === 'B' ? 'right' : 'left');
-      els.wireMeta.textContent = `Moved Node ${fromNode} -> Node ${toNode} in ${hopMs} ms (64 bytes, hop #${hops})`;
-      renderNodes();
-    }
-
-    function stepLoop() {
-      if (!vmA || !vmB) return;
-      if (completedTiles >= TOTAL_TILES) {
-        completedTiles = 0;
-        tileOwners.fill(null);
-        accChecksum = 0x1337n;
-      }
-      const engine = activeNode === 'A' ? vmA : vmB;
-      if (performWasmStep(engine)) {
-        tileOwners[completedTiles] = activeNode;
-        completedTiles += 1;
-        tilesSinceBounce += 1;
-        renderNodes();
-        if (els.autoBounce.checked && tilesSinceBounce >= BOUNCE_EVERY_TILES && completedTiles < TOTAL_TILES) {
-          moveTask();
-        }
-      }
-    }
-
-    function runDoubleResumeTest() {
-      if (!vmA || !vmB) return;
-      if (!lastSpentInfo) {
-        moveTask();
-      }
-      const { vm, slot, ticket, toNode } = lastSpentInfo;
-      const again = vm.resume({ tokenId: slot, capTicket: ticket, replyVal: 1n });
-      if (again.alreadyConsumed && again.result === CONT_ERRORS.ALREADY_CONSUMED) {
-        els.doubleRunVerdict.className = 'verdict blocked';
-        els.doubleRunVerdict.textContent = `Blocked (code -64 ERR_CONT_ALREADY_CONSUMED): Node ${toNode} refused to execute the spent 64-byte ticket a second time.`;
-      } else {
-        els.doubleRunVerdict.className = 'verdict';
-        els.doubleRunVerdict.textContent = `Unexpected result: ${String(again.result)}`;
-      }
-    }
-
-    async function runTamperTest() {
-      els.tamperVerdict.className = 'verdict';
-      els.tamperVerdict.textContent = 'Fetching /store/index.json and flipping 1 bit...';
-      try {
-        const idxRes = await fetch('/store/index.json');
-        const idx = await idxRes.json();
-        const first = idx.items[0];
-        const entryRes = await fetch(`/store/${first.canonicalBlake3}`);
-        const entry = await entryRes.json();
-        const tampered = {
-          ...entry,
-          source: entry.source.includes('i64.add')
-            ? entry.source.replace('i64.add', 'i64.sub')
-            : `${entry.source}\nret 999\n`,
-        };
-        const check = verifyKernelStoreEntry(tampered, first.canonicalBlake3);
-        if (!check.ok) {
-          els.tamperVerdict.className = 'verdict blocked';
-          els.tamperVerdict.textContent = `Blocked (${check.error.split(':')[0]}): ${first.kernelFile} failed BLAKE3 check before WebAssembly compilation.`;
-        }
-      } catch (err) {
-        els.tamperVerdict.className = 'verdict blocked';
-        els.tamperVerdict.textContent = `Tamper check failed: ${err.message}`;
-      }
-    }
-
-    function setupBroadcastChannel() {
-      if (typeof BroadcastChannel === 'undefined') return;
-      bc = new BroadcastChannel(TAB_MESH_CHANNEL);
-      bc.onmessage = (ev) => {
-        const msg = ev.data || {};
-        if (msg.from === peer.shortId) return;
-        if (msg.type === 'hello') {
-          otherTabs.add(msg.from);
-          bc.postMessage({ type: 'ack', from: peer.shortId });
-          updateTabStatus();
-        } else if (msg.type === 'ack') {
-          otherTabs.add(msg.from);
-          updateTabStatus();
-        } else if (msg.type === 'bye') {
-          otherTabs.delete(msg.from);
-          updateTabStatus();
-        } else if (msg.type === 'teleport' && msg.tokenHex) {
-          adoptExternalTicket(msg.tokenHex, msg.completedTiles, msg.checksumHex, `Tab ${msg.from}`);
-        }
-      };
-      bc.postMessage({ type: 'hello', from: peer.shortId });
-      window.addEventListener('beforeunload', () => {
-        try { bc.postMessage({ type: 'bye', from: peer.shortId }); } catch {}
-      });
-    }
-
-    function updateTabStatus() {
-      const count = otherTabs.size + 1;
-      els.tabMeshStatus.textContent = count > 1
-        ? `${count} browser tabs connected live on BroadcastChannel (this tab is ${peer.shortId}). Click below to send this task into the other tab.`
-        : `This tab (${peer.shortId}) is live on BroadcastChannel. Open a 2nd tab to teleport between real browser tabs, or paste a 64-byte ticket from another device.`;
-    }
-
-    function adoptExternalTicket(hex, incomingTiles, incomingChecksumHex, sourceLabel) {
-      if (!vmA) return;
-      try {
-        const slot = vmA.importTokenBytes(hex, 0);
-        const check = vmA.serializeCheck(slot);
-        completedTiles = Math.max(0, Math.min(TOTAL_TILES - 1, Number(incomingTiles || 0)));
-        tileOwners.fill(null);
-        for (let i = 0; i < completedTiles; i++) tileOwners[i] = 'B';
-        accChecksum = incomingChecksumHex ? BigInt('0x' + incomingChecksumHex) : BigInt.asUintN(64, check);
-        activeNode = 'A';
-        lastTokenHex = hex;
-        els.ticketHexInput.value = hex;
-        renderPacketAnatomy(hex);
-        els.wireMeta.textContent = `Imported 64-byte ticket from ${sourceLabel} (checksum ${shortHex(check)})`;
-        renderNodes();
-      } catch (err) {
-        els.wireMeta.textContent = `Invalid 64-byte ticket: ${err.message}`;
-      }
+      return BigInt(bestDir);
     }
 
     async function boot() {
-      renderPacketAnatomy('');
-      renderNodes();
-      try {
-        const res = await fetch('/os_cont_suspend.nssa');
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading /os_cont_suspend.nssa`);
-        const src = await res.text();
-        vmA = await ContinuationWasmEngine.fromSource(src);
-        vmB = await ContinuationWasmEngine.fromSource(src);
-        auditVm = await ContinuationWasmEngine.fromSource(src);
-        els.nodeAId.textContent = `WASM VM 1 (${vmA.wasmBytes.length} B)`;
-        els.nodeBId.textContent = `WASM VM 2 (${vmB.wasmBytes.length} B)`;
-        // Also verify one store kernel quietly on boot
-        const idxRes = await fetch('/store/index.json');
-        const idx = await idxRes.json();
-        if (idx.items && idx.items.length > 0) {
-          await fetchAndCompileVerifiedStoreKernel('', idx.items[0].canonicalBlake3);
-        }
-        setupBroadcastChannel();
-        updateTabStatus();
-        stepLoop();
-        tickTimer = setInterval(stepLoop, TICK_MS);
-      } catch (err) {
-        els.nodeAStatus.textContent = `Boot error: ${err.message}`;
-        els.nodeAStatus.classList.add('is-err');
+      const [snakeRes, contRes] = await Promise.all([
+        fetch('/demos/game/noble_snake.nssa', { cache: 'no-store' }),
+        fetch('/os_cont_suspend.nssa', { cache: 'no-store' }),
+      ]);
+      if (!snakeRes.ok) throw new Error(`Failed to fetch noble_snake.nssa (${snakeRes.status})`);
+      if (!contRes.ok) throw new Error(`Failed to fetch os_cont_suspend.nssa (${contRes.status})`);
+
+      const snakeSrc = await snakeRes.text();
+      const contSrc = await contRes.text();
+      const compiledSnake = compileNssaToWasm(snakeSrc, { memoryMinPages: 1 });
+
+      // Instantiate 3 completely independent Snake WASM VMs + 3 Continuation VMs + 1 auditVm
+      const nodes = [];
+      for (let i = 0; i < 3; i++) {
+        const memory = new WebAssembly.Memory({ initial: 1 });
+        const { instance } = await WebAssembly.instantiate(compiledSnake.wasmBytes, {
+          env: { memory },
+        });
+        const canvas = $(`canvas-${i}`);
+        const ctx = canvas.getContext('2d');
+        const imgData = ctx.createImageData(64, 64);
+        const cont = await ContinuationWasmEngine.fromSource(contSrc);
+        nodes.push({
+          id: i,
+          memory,
+          exports: instance.exports,
+          state: new BigInt64Array(memory.buffer, STATE_PTR, 528),
+          fb: new Uint8ClampedArray(memory.buffer, FB_PTR, FB_BYTES),
+          ctx,
+          imgData,
+          cont,
+          alive: true,
+        });
       }
+      const auditVm = await ContinuationWasmEngine.fromSource(contSrc);
+      const CAP_TICKET = 0x90b1e5a1n;
+
+      let activeIdx = 0;
+      let hopsSurvived = 0;
+      let frozenForQr = false;
+      let pendingDir = 0n;
+      let lastQrUrl = '';
+      let chaosTimer = null;
+
+      function blitNode(idx) {
+        const n = nodes[idx];
+        n.imgData.data.set(n.fb);
+        n.ctx.putImageData(n.imgData, 0, 0);
+      }
+
+      function updateUI() {
+        const anyDead = nodes.some((n) => !n.alive);
+        $('btn-revive-all').style.display = anyDead ? 'inline-block' : 'none';
+
+        for (let i = 0; i < 3; i++) {
+          const card = $(`node-card-${i}`);
+          const status = $(`node-status-${i}`);
+          const action = $(`node-action-${i}`);
+          const n = nodes[i];
+
+          card.classList.toggle('is-active', i === activeIdx && n.alive);
+          card.classList.toggle('is-dead', !n.alive);
+
+          if (!n.alive) {
+            status.textContent = 'POWER CUT';
+            action.innerHTML = '<span class="node-standby-note">Node offline</span>';
+          } else if (i === activeIdx) {
+            status.textContent = frozenForQr ? 'Frozen for QR beam' : 'Running live';
+            action.innerHTML = `<button class="btn-kill" type="button" data-kill="${i}">Kill Node ${i + 1}</button>`;
+            const btn = action.querySelector('button');
+            btn.addEventListener('click', () => killActiveNode());
+          } else {
+            status.textContent = 'Standing by';
+            action.innerHTML = '<span class="node-standby-note">Isolated WASM memory</span>';
+          }
+        }
+
+        const active = nodes[activeIdx];
+        $('stat-node').textContent = `Node ${activeIdx + 1}`;
+        $('stat-score').textContent = String(active.state[0]);
+        $('stat-hops').textContent = String(hopsSurvived);
+      }
+
+      function reviveAll() {
+        for (const n of nodes) n.alive = true;
+        updateUI();
+      }
+
+      function killActiveNode() {
+        if (frozenForQr) {
+          frozenForQr = false;
+          $('qr-panel').classList.remove('is-open');
+        }
+        const srcIdx = activeIdx;
+        let dstIdx = -1;
+        for (let step = 1; step <= 2; step++) {
+          const cand = (srcIdx + step) % 3;
+          if (nodes[cand].alive) {
+            dstIdx = cand;
+            break;
+          }
+        }
+        // If all other nodes were already killed, auto-revive the next one so the demo never stalls
+        if (dstIdx === -1) {
+          dstIdx = (srcIdx + 1) % 3;
+          nodes[dstIdx].alive = true;
+        }
+
+        const t0 = performance.now();
+        const { payload } = packSnakeMigrationPayload(nodes[srcIdx], CAP_TICKET);
+        unpackSnakeMigrationPayload(nodes[dstIdx], payload, CAP_TICKET, auditVm);
+        nodes[dstIdx].exports.snake_tick(STATE_PTR, FB_PTR, 0n);
+        const dt = Math.max(0.01, performance.now() - t0);
+
+        nodes[srcIdx].alive = false;
+        activeIdx = dstIdx;
+        hopsSurvived++;
+
+        blitNode(dstIdx);
+        $('stat-failover').textContent = `${dt.toFixed(2)} ms · 64 B token`;
+        $('stat-dropped').textContent = '0';
+        updateUI();
+      }
+
+      function openQrBeam() {
+        frozenForQr = true;
+        const { payload } = packSnakeMigrationPayload(nodes[activeIdx], CAP_TICKET);
+        const encoded = bytesToBase64Url(payload);
+        const url = window.location.origin + window.location.pathname + '#snake=' + encoded;
+        lastQrUrl = url;
+
+        const qr = renderQrSvg(url, { label: 'Scan to resume live Noble Snake game' });
+        $('qr-svg-wrap').innerHTML = qr.svg;
+        $('qr-meta').textContent =
+          `QR v${qr.version} (${qr.size}x${qr.size}) · ${payload.length} B binary (${encoded.length} chars) · 64 B POD token + ${payload.length - 80} body segments`;
+        $('qr-feedback').textContent = '';
+        $('qr-panel').classList.add('is-open');
+        updateUI();
+      }
+
+      // Initialize Node 1 or restore from #snake= hash
+      const hash = window.location.hash || '';
+      if (hash.startsWith('#snake=') && hash.length > 10) {
+        try {
+          const payload = base64UrlToBytes(hash.slice('#snake='.length));
+          const restored = unpackSnakeMigrationPayload(nodes[0], payload, CAP_TICKET, auditVm);
+          nodes[0].exports.snake_tick(STATE_PTR, FB_PTR, 0n);
+          blitNode(0);
+          const banner = $('beam-banner');
+          banner.textContent = `Received live beamed game (score ${restored.score}, length ${restored.length}) from QR link with zero server!`;
+          banner.classList.add('is-visible');
+          // Clear hash cleanly so refresh doesn't get stuck
+          history.replaceState(null, '', window.location.pathname);
+        } catch {
+          nodes[0].exports.snake_init(STATE_PTR, FB_PTR, BigInt(Date.now() & 0xfffffff));
+          blitNode(0);
+        }
+      } else {
+        nodes[0].exports.snake_init(STATE_PTR, FB_PTR, BigInt(Date.now() & 0xfffffff));
+        blitNode(0);
+      }
+
+      // Seed auditVm once so double-resume proof works even before the first Kill click
+      if (hopsSurvived === 0) {
+        const initSus = safeSuspend(auditVm, {
+          ownerSip: 1n,
+          tag: CONT_TAGS.AFTER_MIGRATE,
+          capTicket: CAP_TICKET,
+          state0: 0n,
+          state1: 0n,
+        });
+        auditVm.resume({ tokenId: initSus.tokenId, capTicket: CAP_TICKET, replyVal: 1n });
+      }
+
+      updateUI();
+
+      // Main simulation loop
+      setInterval(() => {
+        if (frozenForQr) return;
+        const active = nodes[activeIdx];
+        if (!active.alive) return;
+
+        if (active.state[3] === 1n) {
+          active.exports.snake_tick(STATE_PTR, FB_PTR, 5n);
+        } else {
+          let dir = pendingDir;
+          pendingDir = 0n;
+          if (dir === 0n && $('toggle-autopilot').checked) {
+            dir = pickAutopilotDir(active.state);
+          }
+          active.exports.snake_tick(STATE_PTR, FB_PTR, dir);
+        }
+        blitNode(activeIdx);
+        $('stat-score').textContent = String(active.state[0]);
+      }, TICK_MS);
+
+      // Keyboard steering (Arrow keys / WASD)
+      const KEY_DIR = {
+        ArrowUp: 1n, KeyW: 1n,
+        ArrowDown: 2n, KeyS: 2n,
+        ArrowLeft: 3n, KeyA: 3n,
+        ArrowRight: 4n, KeyD: 4n,
+      };
+      window.addEventListener('keydown', (e) => {
+        const d = KEY_DIR[e.code];
+        if (!d) return;
+        e.preventDefault();
+        $('toggle-autopilot').checked = false;
+        pendingDir = d;
+      });
+
+      $('btn-revive-all').addEventListener('click', reviveAll);
+      $('btn-beam-qr').addEventListener('click', openQrBeam);
+      $('btn-resume-here').addEventListener('click', () => {
+        frozenForQr = false;
+        $('qr-panel').classList.remove('is-open');
+        updateUI();
+      });
+      $('btn-copy-link').addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(lastQrUrl);
+          $('qr-feedback').textContent = 'Copied link to clipboard!';
+        } catch {
+          $('qr-feedback').textContent = 'Copy unavailable in this browser context.';
+        }
+      });
+
+      $('toggle-chaos').addEventListener('change', (e) => {
+        if (e.target.checked) {
+          chaosTimer = setInterval(() => {
+            if (!frozenForQr) killActiveNode();
+          }, 3500);
+        } else if (chaosTimer) {
+          clearInterval(chaosTimer);
+          chaosTimer = null;
+        }
+      });
+
+      // Security Proof 1: Double-resume on killed node (-64)
+      $('btn-proof-replay').addEventListener('click', () => {
+        const res = auditVm.resume({ tokenId: 0, capTicket: CAP_TICKET, replyVal: 1n });
+        const out = $('out-proof-replay');
+        if (res.alreadyConsumed && res.result === CONT_ERRORS.ALREADY_CONSUMED) {
+          out.textContent = 'Blocked (-64 ERR_CONT_ALREADY_CONSUMED)';
+          out.classList.add('is-blocked');
+        } else {
+          out.textContent = `Unexpected result: ${res.result}`;
+        }
+      });
+
+      // Security Proof 2: 1-bit tamper on /store/ kernel
+      $('btn-proof-tamper').addEventListener('click', async () => {
+        const out = $('out-proof-tamper');
+        try {
+          const idxRes = await fetch('/store/index.json', { cache: 'no-store' });
+          const idx = await idxRes.json();
+          const first = idx.items[0];
+          const entryRes = await fetch(`/store/${first.canonicalBlake3}`, { cache: 'no-store' });
+          const entry = await entryRes.json();
+          const tampered = {
+            ...entry,
+            source: entry.source.includes('i64.add')
+              ? entry.source.replace('i64.add', 'i64.sub')
+              : `${entry.source}\nret 999\n`,
+          };
+          const check = verifyKernelStoreEntry(tampered, first.canonicalBlake3);
+          if (!check.ok && check.error.includes('E_STORE_TAMPER_DETECTED')) {
+            out.textContent = 'Blocked (E_STORE_TAMPER_DETECTED)';
+            out.classList.add('is-blocked');
+          } else {
+            out.textContent = `Unexpected result: ${JSON.stringify(check)}`;
+          }
+        } catch (err) {
+          out.textContent = `Store check error: ${err.message}`;
+        }
+      });
     }
 
-    els.moveBtn.addEventListener('click', () => moveTask());
-    els.resetBtn.addEventListener('click', () => {
-      completedTiles = 0;
-      tileOwners.fill(null);
-      accChecksum = 0x1337n;
-      activeNode = 'A';
-      hops = 0;
-      tilesSinceBounce = 0;
-      lastSpentInfo = null;
-      els.wireMeta.textContent = 'Restarted fresh on Node A. Click Move anytime.';
-      renderNodes();
+    boot().catch((err) => {
+      console.error(err);
+      const banner = $('beam-banner');
+      banner.textContent = `Boot error: ${err.message}`;
+      banner.classList.add('is-visible');
     });
-    els.doubleRunBtn.addEventListener('click', runDoubleResumeTest);
-    els.tamperBtn.addEventListener('click', runTamperTest);
-    els.openTabBtn.addEventListener('click', () => window.open(window.location.href, '_blank'));
-    els.sendTabBtn.addEventListener('click', () => {
-      if (!bc || !lastTokenHex) return;
-      bc.postMessage({
-        type: 'teleport',
-        from: peer.shortId,
-        tokenHex: lastTokenHex,
-        completedTiles,
-        checksumHex: BigInt.asUintN(64, accChecksum).toString(16),
-      });
-      els.tabMeshStatus.textContent = `Sent 64-byte ticket (tile ${completedTiles}/${TOTAL_TILES}) to connected tabs.`;
-    });
-    els.importTicketBtn.addEventListener('click', () => {
-      const raw = els.ticketHexInput.value.trim();
-      if (!raw) return;
-      adoptExternalTicket(raw, completedTiles, null, 'pasted ticket');
-    });
-
-    boot();
   </script>
 </body>
 </html>

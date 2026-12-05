@@ -32,6 +32,7 @@ export const STUDIO_STATIC_FILES = [
   'noble-vm.mjs',
   'join/index.html',
   'join/tab-mesh.mjs',
+  'join/qr.mjs',
   'protocols/resp.mjs',
   'noble-http.wasm',
   'noble-resp.wasm',
