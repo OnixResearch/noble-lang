@@ -1,0 +1,175 @@
+{
+  "milestone": "GOAT-NOS10-UEFI",
+  "status": "PASS",
+  "zero_c11": true,
+  "c_lines": 0,
+  "clang_invocations": 0,
+  "lld_invocations": 0,
+  "nos10_build": {
+    "verified_kernels_count": 16,
+    "verified_noble_os_bytes": 75205,
+    "trampoline_bytes": 2253,
+    "verified_code_pct": 97.091,
+    "elf_size_bytes": 114688,
+    "elf_blake3": "cee55fbed24e195b930ce7e48afdc419fd024e8a1a8509b886ff10063a252277",
+    "raw_linked_text_blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191",
+    "wx_segments": 0,
+    "has_pvh_note": true,
+    "build_wall_ms": 12.293,
+    "callees": [
+      {
+        "name": "os_cap_arena",
+        "fn_name": "os_cap_arena_exec",
+        "byte_len": 2727,
+        "raw_text_blake3": "5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c"
+      },
+      {
+        "name": "os_shell_parse",
+        "fn_name": "os_shell_parse_exec",
+        "byte_len": 4069,
+        "raw_text_blake3": "77f19b87eab42b0ee9697f6160af1e13436c33d299fcd7b22c8bda7f97055de5"
+      },
+      {
+        "name": "os_linear_ring",
+        "fn_name": "os_linear_ring_exec",
+        "byte_len": 3116,
+        "raw_text_blake3": "1f1cbbe002bc65bcb0777b3b2245e992f82281db874a6e0e7f7fc5a6627ec471"
+      },
+      {
+        "name": "os_cafs_engine",
+        "fn_name": "os_cafs_engine_exec",
+        "byte_len": 4070,
+        "raw_text_blake3": "f4196242ed01760aec15d4f79abc5aedc93f273951cb891bca8eea401a0aa21f"
+      },
+      {
+        "name": "os_kv_engine",
+        "fn_name": "os_kv_engine_exec",
+        "byte_len": 3913,
+        "raw_text_blake3": "d788cb5c723288b0ad989bfffd1f060e991e0e3216773405681307c04088cfcb"
+      },
+      {
+        "name": "os_mesh_proto",
+        "fn_name": "os_mesh_proto_exec",
+        "byte_len": 3767,
+        "raw_text_blake3": "18e31aa9ada6c3a7d7645e0a1ac95712dd889f8a4d78f63fe903d4c92196960a"
+      },
+      {
+        "name": "os_sip_exec",
+        "fn_name": "os_sip_exec_step",
+        "byte_len": 4035,
+        "raw_text_blake3": "cbbaded6e14173e464dee722ef51838d808be644941b7a4d615952b0f879d928"
+      },
+      {
+        "name": "os_net_frame",
+        "fn_name": "os_net_frame_exec",
+        "byte_len": 3797,
+        "raw_text_blake3": "066bd3898b653fc3c6da1086edcbb1a3a898aafed90f7c8210b907ed9a74d92d"
+      },
+      {
+        "name": "os_virtio_blk_ring",
+        "fn_name": "os_virtio_blk_ring_exec",
+        "byte_len": 3428,
+        "raw_text_blake3": "bf77bebfa233c9f225bf4484e2d37614e70ba35e7df2763c845ec780c5f5e708"
+      },
+      {
+        "name": "os_blake3_auth",
+        "fn_name": "os_blake3_auth_exec",
+        "byte_len": 4060,
+        "raw_text_blake3": "217e840ec04b6ab47ffb8df0fe87c5198f1dddca5115d8b160760fbc54ea07db"
+      },
+      {
+        "name": "os_cap_policy",
+        "fn_name": "os_cap_policy_exec",
+        "byte_len": 3833,
+        "raw_text_blake3": "4952e332b5b37a3db14c688bf38bd963f8c016154d42140c7ed5eda0fe3fa7e4"
+      },
+      {
+        "name": "os_smp_sched",
+        "fn_name": "os_smp_sched_exec",
+        "byte_len": 6651,
+        "raw_text_blake3": "4598ee1d9ec1f72c631d10e49e89a2eba4662655b9ac95bd4bbac6eb6dfa0a4d"
+      },
+      {
+        "name": "os_aead_chacha",
+        "fn_name": "os_aead_chacha_exec",
+        "byte_len": 4027,
+        "raw_text_blake3": "47b1240e77365627ab37447d453a6f5b5d14408fed275c285742dd835b436e83"
+      },
+      {
+        "name": "os_merkle_cafs",
+        "fn_name": "os_merkle_cafs_exec",
+        "byte_len": 4094,
+        "raw_text_blake3": "4418eea842305fd14c8af5cb70e1a371ae57b83bb725d99ae5a34040bb727c54"
+      },
+      {
+        "name": "os_gossip_peer",
+        "fn_name": "os_gossip_peer_exec",
+        "byte_len": 4096,
+        "raw_text_blake3": "87ece83f291c6c7fae51c9694d3ab3f31cdc32fc75b0eec0166731ea569d5d62"
+      }
+    ]
+  },
+  "uefi_pe32_plus": {
+    "pe_size_bytes": 62976,
+    "dos_magic": "MZ",
+    "e_lfanew_hex": "0x80",
+    "pe_signature": "PE\\0\\0",
+    "coff_machine_hex": "0x8664",
+    "pe32_plus_magic_hex": "0x020b",
+    "subsystem_id": 10,
+    "subsystem_name": "EFI_APPLICATION",
+    "section_alignment": 4096,
+    "file_alignment": 512,
+    "entry_rva_hex": "0x1000",
+    "wx_sections": 0,
+    "sections": [
+      {
+        "name": ".text",
+        "virtual_size": 41475,
+        "virtual_address_hex": "0x1000",
+        "raw_size": 41984,
+        "raw_offset_hex": "0x200",
+        "characteristics_hex": "0x60000020",
+        "writable": false,
+        "executable": true
+      },
+      {
+        "name": ".data",
+        "virtual_size": 20480,
+        "virtual_address_hex": "0xc000",
+        "raw_size": 20480,
+        "raw_offset_hex": "0xa600",
+        "characteristics_hex": "0xc0000040",
+        "writable": true,
+        "executable": false
+      }
+    ],
+    "embedded_kernel_bytes": 41219,
+    "embedded_kernel_sha256": "2472273bf0e62da8aa0980ec1add436090fd9eb9c30a3154439b19f264d79aa8",
+    "embedded_kernel_blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191",
+    "efi_blake3": "77146bc83a4dc9df48b4f2a980056fb3ca9fb63356bfa094f71ea6f4218f48b9",
+    "efi_main_stub_bytes": 38,
+    "build_wall_ms": 8.557
+  },
+  "stage2_cloud_hypervisor": {
+    "vmm": "cloud-hypervisor-54.0",
+    "vcpus": 4,
+    "boot_ms": 19.212,
+    "boot_rx_ok": true,
+    "aead_output": "AEAD_OK enc=1 dec=1 tamper=-38 wiped=1 replay=-34",
+    "merkle_output": "MERKLE_OK clones=1 splits=1 proof=0 tamper=-45",
+    "gossip_output": "GOSSIP_OK peers=3 pick_rv64=303 pick_wasm=202",
+    "smp_output": "SMP_OK cores=4 preempts=8 msgs=2 mig=1 neg_run=-54 neg_cap=-30",
+    "shutdown_rc": 0
+  },
+  "stage3_qemu_kvm": {
+    "vmm": "qemu-11.1.2-kvm",
+    "vcpus": 4,
+    "boot_ms": 104.978,
+    "boot_rx_ok": true,
+    "aead_output": "AEAD_OK enc=1 dec=1 tamper=-38 wiped=1 replay=-34",
+    "merkle_output": "MERKLE_OK clones=1 splits=1 proof=0 tamper=-45",
+    "gossip_output": "GOSSIP_OK peers=3 pick_rv64=303 pick_wasm=202",
+    "shutdown_rc": 0
+  }
+}

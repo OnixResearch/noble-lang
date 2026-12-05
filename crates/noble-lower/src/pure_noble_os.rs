@@ -41,6 +41,9 @@ const OS_NET_FRAME_SSA: &str = include_str!("../../../kernels/os/os_net_frame.ns
 const OS_VIRTIO_BLK_RING_SSA: &str = include_str!("../../../kernels/os/os_virtio_blk_ring.nssa");
 const OS_BLAKE3_AUTH_SSA: &str = include_str!("../../../kernels/os/os_blake3_auth.nssa");
 const OS_SMP_SCHED_SSA: &str = include_str!("../../../kernels/os/os_smp_sched.nssa");
+const OS_AEAD_CHACHA_SSA: &str = include_str!("../../../kernels/os/os_aead_chacha.nssa");
+const OS_MERKLE_CAFS_SSA: &str = include_str!("../../../kernels/os/os_merkle_cafs.nssa");
+const OS_GOSSIP_PEER_SSA: &str = include_str!("../../../kernels/os/os_gossip_peer.nssa");
 
 /// Canonical deterministic StoreWorld `.nssa` compiled from
 /// `tools/noble-core/examples/os_cap_policy.ncore` via `tools/noble-core/noble-core-storeworld.mjs`
@@ -272,6 +275,27 @@ pub const EXPECTED_NOS7_VERIFIED_BYTES: usize = EXPECTED_NOS4_VERIFIED_BYTES
     + EXPECTED_OS_BLAKE3_AUTH_LEN
     + EXPECTED_OS_CAP_POLICY_LEN
     + EXPECTED_OS_SMP_SCHED_LEN;
+
+/// Exact byte length and BLAKE3 digest of Lean-proved `os_aead_chacha_exec` (`NOS-9` / `NOS-10`).
+pub const EXPECTED_OS_AEAD_CHACHA_LEN: usize = 4_027;
+pub const EXPECTED_OS_AEAD_CHACHA_RAW_TEXT_BLAKE3: &str =
+    "47b1240e77365627ab37447d453a6f5b5d14408fed275c285742dd835b436e83";
+
+/// Exact byte length and BLAKE3 digest of Lean-proved `os_merkle_cafs_exec` (`NOS-9` / `NOS-10`).
+pub const EXPECTED_OS_MERKLE_CAFS_LEN: usize = 4_094;
+pub const EXPECTED_OS_MERKLE_CAFS_RAW_TEXT_BLAKE3: &str =
+    "4418eea842305fd14c8af5cb70e1a371ae57b83bb725d99ae5a34040bb727c54";
+
+/// Exact byte length and BLAKE3 digest of Lean-proved `os_gossip_peer_exec` (`NOS-8` / `NOS-10`).
+pub const EXPECTED_OS_GOSSIP_PEER_LEN: usize = 4_096;
+pub const EXPECTED_OS_GOSSIP_PEER_RAW_TEXT_BLAKE3: &str =
+    "87ece83f291c6c7fae51c9694d3ab3f31cdc32fc75b0eec0166731ea569d5d62";
+
+/// Combined Lean-proved machine-code bytes in NOS-10 (`62,988 + 4,027 + 4,094 + 4,096 = 75,205 B`, 16 kernels).
+pub const EXPECTED_NOS10_VERIFIED_BYTES: usize = EXPECTED_NOS7_VERIFIED_BYTES
+    + EXPECTED_OS_AEAD_CHACHA_LEN
+    + EXPECTED_OS_MERKLE_CAFS_LEN
+    + EXPECTED_OS_GOSSIP_PEER_LEN;
 
 /// Maximum permitted raw trampoline size in bytes (NOS-3).
 pub const MAX_TRAMPOLINE_BYTES: usize = 511;
@@ -583,6 +607,120 @@ const NOS7_HW_LAYOUT: HwLayout = HwLayout {
     net_tx_desc: NOS7_NET_TX_DESC_VADDR,
 };
 
+// ============================================================================
+// NOS-10 Fixed 4 KiB Page-Aligned Hardware W^X Memory Map (16 Kernels = 75,205 B)
+// ============================================================================
+
+/// NOS-10 `PT_LOAD[0]` (`PF_R | PF_X`): 21 pages = 86,016 B (`0x0020_0000..0x0021_5000`).
+/// - Page 0 (`0x0020_0000`): Pure-Rust NOS-10 trampoline (`<= 3,840 B`) + XEN PVH note at `+0x0F00`
+/// - Pages 1..18 (`0x0020_1000..0x0021_2000`): All 13 NOS-7 Lean-proved kernels (`62,988 B`)
+/// - Page 18 (`0x0021_2000..0x0021_3000`): Lean-proved `os_aead_chacha_exec` (`4,027 B`)
+/// - Page 19 (`0x0021_3000..0x0021_4000`): Lean-proved `os_merkle_cafs_exec` (`4,094 B`)
+/// - Page 20 (`0x0021_4000..0x0021_5000`): Lean-proved `os_gossip_peer_exec` (`4,096 B`)
+pub const NOS10_RX_LOAD_PAGES: usize = 21;
+pub const NOS10_RX_LOAD_SIZE: usize = NOS10_RX_LOAD_PAGES * PAGE_SIZE; // 86,016 B
+pub const NOS10_AEAD_CHACHA_VADDR: u64 = 0x0021_2000;
+pub const NOS10_AEAD_CHACHA_OFFSET_IN_RX: usize = 18 * PAGE_SIZE;
+pub const NOS10_MERKLE_CAFS_VADDR: u64 = 0x0021_3000;
+pub const NOS10_MERKLE_CAFS_OFFSET_IN_RX: usize = 19 * PAGE_SIZE;
+pub const NOS10_GOSSIP_PEER_VADDR: u64 = 0x0021_4000;
+pub const NOS10_GOSSIP_PEER_OFFSET_IN_RX: usize = 20 * PAGE_SIZE;
+
+/// NOS-10 `PT_LOAD[1]` (`PF_R | PF_W`, strictly `NX`):
+/// `0x0021_5000..0x0022_A000` (21 pages = 86,016 B memsz; 6 file-backed pages = 24,576 B filesz).
+pub const NOS10_RW_LOAD_VADDR: u64 = 0x0021_5000;
+pub const NOS10_RW_LOAD_FILE_OFFSET: u64 = RX_LOAD_FILE_OFFSET + NOS10_RX_LOAD_SIZE as u64; // 0x0001_6000
+pub const NOS10_RW_LOAD_FILE_PAGES: usize = 6; // PML4, PDPT, PD, PT, GDT+IDT, NOS10_CONFIG
+pub const NOS10_RW_LOAD_FILESZ: usize = NOS10_RW_LOAD_FILE_PAGES * PAGE_SIZE; // 24,576 B
+pub const NOS10_RW_LOAD_MEM_PAGES: usize = 21; // pages 21..42 (0x0021_5000..0x0022_A000)
+pub const NOS10_RW_LOAD_MEMSZ: usize = NOS10_RW_LOAD_MEM_PAGES * PAGE_SIZE; // 86,016 B
+pub const NOS10_ELF_TOTAL_BYTES: usize =
+    RX_LOAD_FILE_OFFSET as usize + NOS10_RX_LOAD_SIZE + NOS10_RW_LOAD_FILESZ; // 114,688 B
+
+pub const NOS10_PML4_VADDR: u64 = 0x0021_5000;
+pub const NOS10_PDPT_VADDR: u64 = 0x0021_6000;
+pub const NOS10_PD_VADDR: u64 = 0x0021_7000;
+pub const NOS10_PT_VADDR: u64 = 0x0021_8000;
+pub const NOS10_GDT_VADDR: u64 = 0x0021_9000;
+pub const NOS10_GDTR_VADDR: u64 = 0x0021_9018;
+pub const NOS10_IDTR_VADDR: u64 = 0x0021_9028;
+pub const NOS10_IDT_VADDR: u64 = 0x0021_9100;
+pub const NOS10_CONFIG_VADDR: u64 = 0x0021_A000;
+
+// NOS-10 BSS zeroed at boot (0x0021_B000..0x0022_5000 = 10 pages = 40,960 B = 5,120 qwords)
+pub const NOS10_OS_WORLD_VADDR: u64 = 0x0021_B000; // 16 KiB (pages 27..30)
+pub const NOS10_IO_BUF_VADDR: u64 = 0x0021_F000; // 4 KiB COM1/kernel I/O mailbox (page 31)
+pub const NOS10_AUTH_CTX_VADDR: u64 = 0x0022_0000; // 2048 B `%ctx` for os_blake3_auth_exec
+pub const NOS10_AUTH_PKT_VADDR: u64 = 0x0022_0800; // 1024 B `%pkt` for os_blake3_auth_exec
+pub const NOS10_SMP_IO_VADDR: u64 = 0x0022_0C00; // 64 B `%io` for os_smp_sched_exec
+pub const NOS10_POLICY_IO_VADDR: u64 = 0x0022_0C40; // 64 B `%io` for os_cap_policy_exec
+pub const NOS10_MERKLE_IO_VADDR: u64 = 0x0022_0C80; // 64 B `%io` for os_merkle_cafs_exec
+pub const NOS10_GOSSIP_IO_VADDR: u64 = 0x0022_0CC0; // 64 B `%io` for os_gossip_peer_exec
+pub const NOS10_POLICY_TABLE_VADDR: u64 = 0x0022_1000; // 1024 B `%table` for os_cap_policy_exec
+pub const NOS10_GOSSIP_TBL_VADDR: u64 = 0x0022_1800; // 2048 B `%tbl` for os_gossip_peer_exec
+pub const NOS10_SMP_SCHED_STATE_VADDR: u64 = 0x0022_2000; // 4096 B `%sched` for os_smp_sched_exec
+pub const NOS10_AEAD_CTX_VADDR: u64 = 0x0022_3000; // 2048 B `%ctx` for os_aead_chacha_exec
+pub const NOS10_AEAD_PKT_VADDR: u64 = 0x0022_3800; // 1024 B `%pkt` for os_aead_chacha_exec
+pub const NOS10_AEAD_SAVED_CT_VADDR: u64 = 0x0022_3C00; // 128 B saved ciphertext copy for replay/decrypt
+pub const NOS10_MERKLE_FS_VADDR: u64 = 0x0022_4000; // 4096 B `%fs` for os_merkle_cafs_exec
+pub const NOS10_STACK_GUARD_PAGE_IDX: usize = 37; // 0x0022_5000 UNMAPPED P=0
+pub const NOS10_STACK_GUARD_VADDR: u64 = 0x0022_5000;
+pub const NOS10_STACK_TOP_VADDR: u64 = 0x0022_A000; // 16 KiB stack: 0x0022_6000..0x0022_A000
+
+const NOS10_CFG_GOSSIP_PEERS_OFF: usize = 0x350; // 3 * 48 B = 144 B (0x350..0x3E0)
+const NOS10_CFG_AEAD_PT_OFF: usize = 0x3E0; // 32 B plaintext (0x3E0..0x400)
+const NOS10_CFG_STRINGS_OFF: usize = 0x400; // NUL-terminated static strings
+
+const NOS10_HW_LAYOUT: HwLayout = HwLayout {
+    pml4: NOS10_PML4_VADDR,
+    io_buf: NOS10_IO_BUF_VADDR,
+    cafs: NOS10_OS_WORLD_VADDR + 0x1000,
+    mmio_pt_pool: 0,
+    blk_vq_state: 0,
+    blk_desc: 0,
+    blk_avail: 0,
+    blk_used: 0,
+    blk_bounce: 0,
+    net_rx_desc: 0,
+    net_rx_avail: 0,
+    net_rx_bufs: 0,
+    net_tx_desc: 0,
+};
+
+// ============================================================================
+// Bare-Metal UEFI PE32+ Constants (Zero C11, Zero Clang, Zero `lld-link`)
+// ============================================================================
+
+pub const UEFI_PE_DOS_MAGIC: u16 = 0x5A4D; // "MZ"
+pub const UEFI_PE_LFANEW: u32 = 0x0000_0080;
+pub const UEFI_PE_SIGNATURE: [u8; 4] = [b'P', b'E', 0, 0];
+pub const UEFI_COFF_MACHINE_AMD64: u16 = 0x8664;
+pub const UEFI_COFF_CHARACTERISTICS: u16 = 0x0022; // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+pub const UEFI_OPT_MAGIC_PE32_PLUS: u16 = 0x020B;
+pub const UEFI_SUBSYSTEM_EFI_APPLICATION: u16 = 10;
+pub const UEFI_SECTION_ALIGNMENT: u32 = 4096;
+pub const UEFI_FILE_ALIGNMENT: u32 = 512;
+pub const UEFI_IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
+pub const UEFI_SIZE_OF_HEADERS: u32 = 512;
+pub const UEFI_TEXT_RVA: u32 = 0x1000;
+pub const UEFI_KERNEL_OFFSET_IN_TEXT: usize = 0x100;
+pub const UEFI_KERNEL_RVA: u32 = UEFI_TEXT_RVA + UEFI_KERNEL_OFFSET_IN_TEXT as u32;
+pub const UEFI_TEXT_RAW_OFFSET: u32 = UEFI_SIZE_OF_HEADERS; // 0x200
+pub const UEFI_TEXT_VSIZE: u32 = (UEFI_KERNEL_OFFSET_IN_TEXT + EXPECTED_PURE_OS_KERNEL_LEN) as u32; // 41,475 B
+pub const UEFI_TEXT_RAW_SIZE: u32 = (UEFI_TEXT_VSIZE + (UEFI_FILE_ALIGNMENT - 1)) & !(UEFI_FILE_ALIGNMENT - 1); // 41,984 B (0xA400)
+pub const UEFI_DATA_RVA: u32 =
+    UEFI_TEXT_RVA + ((UEFI_TEXT_VSIZE + (UEFI_SECTION_ALIGNMENT - 1)) & !(UEFI_SECTION_ALIGNMENT - 1)); // 0xC000
+pub const UEFI_DATA_VSIZE: u32 = 16_384 + 4_096; // os_world (16 KiB) + io_buf (4 KiB) = 20,480 B
+pub const UEFI_DATA_RAW_SIZE: u32 = UEFI_DATA_VSIZE; // 20,480 B (multiple of 512)
+pub const UEFI_DATA_RAW_OFFSET: u32 = UEFI_TEXT_RAW_OFFSET + UEFI_TEXT_RAW_SIZE; // 0xA600
+pub const UEFI_SIZE_OF_IMAGE: u32 =
+    UEFI_DATA_RVA + ((UEFI_DATA_VSIZE + (UEFI_SECTION_ALIGNMENT - 1)) & !(UEFI_SECTION_ALIGNMENT - 1)); // 0x11000
+pub const UEFI_PE_TOTAL_BYTES: usize = (UEFI_DATA_RAW_OFFSET + UEFI_DATA_RAW_SIZE) as usize; // 62,976 B
+pub const UEFI_SCN_TEXT_CHARS: u32 = 0x6000_0020; // CODE | EXECUTE | READ (NO WRITE!)
+pub const UEFI_SCN_DATA_CHARS: u32 = 0xC000_0040; // INITIALIZED_DATA | READ | WRITE (NO EXECUTE!)
+pub const UEFI_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+pub const UEFI_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
 const NOS4_VIRTIO_QSZ: u16 = 16;
 const NOS4_MESH_UDP_PORT: u16 = 4242;
 const NOS4_CAFS_MAGIC: u64 = 0x5346_4143_4C42_4F4E; // "NOBLCAFS" LE
@@ -670,6 +808,9 @@ pub struct CompiledPureNobleOsImage {
     pub blake3_auth_kernel_bytes: Option<Vec<u8>>,
     pub cap_policy_kernel_bytes: Option<Vec<u8>>,
     pub smp_sched_kernel_bytes: Option<Vec<u8>>,
+    pub aead_chacha_kernel_bytes: Option<Vec<u8>>,
+    pub merkle_cafs_kernel_bytes: Option<Vec<u8>>,
+    pub gossip_peer_kernel_bytes: Option<Vec<u8>>,
     pub raw_linked_text_blake3: String,
     pub linked_text_blake3: String,
     pub elf_blake3: String,
@@ -988,6 +1129,54 @@ fn compile_nos7_extra_kernels() -> Result<Nos7ExtraKernels, CallError> {
         cap_policy_summary,
         smp_sched,
         smp_sched_summary,
+    })
+}
+
+/// Compiled NOS-10 extra Lean-proved kernels (`os_aead_chacha_exec`, `os_merkle_cafs_exec`, `os_gossip_peer_exec`).
+struct Nos10ExtraKernels {
+    aead_chacha: Vec<u8>,
+    aead_chacha_summary: PureNobleOsCalleeSummary,
+    merkle_cafs: Vec<u8>,
+    merkle_cafs_summary: PureNobleOsCalleeSummary,
+    gossip_peer: Vec<u8>,
+    gossip_peer_summary: PureNobleOsCalleeSummary,
+}
+
+/// Compile and fail-closed BLAKE3-check all 3 additional Lean-proved NOS-10 Pure Noble SSA kernels
+/// (`4,027 + 4,094 + 4,096 = 12,217 B`, bringing total verified code to `75,205 B` across 16 kernels).
+fn compile_nos10_extra_kernels() -> Result<Nos10ExtraKernels, CallError> {
+    let (aead_chacha, aead_chacha_summary) = compile_checked_extra_kernel(
+        "os_aead_chacha",
+        "os_aead_chacha_exec",
+        OS_AEAD_CHACHA_SSA,
+        EXPECTED_OS_AEAD_CHACHA_LEN,
+        EXPECTED_OS_AEAD_CHACHA_RAW_TEXT_BLAKE3,
+        "E_PURE_OS_AEAD_CHACHA",
+    )?;
+    let (merkle_cafs, merkle_cafs_summary) = compile_checked_extra_kernel(
+        "os_merkle_cafs",
+        "os_merkle_cafs_exec",
+        OS_MERKLE_CAFS_SSA,
+        EXPECTED_OS_MERKLE_CAFS_LEN,
+        EXPECTED_OS_MERKLE_CAFS_RAW_TEXT_BLAKE3,
+        "E_PURE_OS_MERKLE_CAFS",
+    )?;
+    let (gossip_peer, gossip_peer_summary) = compile_checked_extra_kernel(
+        "os_gossip_peer",
+        "os_gossip_peer_exec",
+        OS_GOSSIP_PEER_SSA,
+        EXPECTED_OS_GOSSIP_PEER_LEN,
+        EXPECTED_OS_GOSSIP_PEER_RAW_TEXT_BLAKE3,
+        "E_PURE_OS_GOSSIP_PEER",
+    )?;
+
+    Ok(Nos10ExtraKernels {
+        aead_chacha,
+        aead_chacha_summary,
+        merkle_cafs,
+        merkle_cafs_summary,
+        gossip_peer,
+        gossip_peer_summary,
     })
 }
 
@@ -3576,6 +3765,969 @@ fn assemble_nos7_trampoline(strs: &Nos7StrAddrs) -> Result<(Vec<u8>, usize), Cal
 }
 
 // ============================================================================
+// 2D. NOS-10 Pure-Rust Config Page & x86-64 Hardware Bridge
+//     (16 Lean-Proved Kernels = 75,205 B: Boot RX + SMP + Live AEAD + Merkle CoW + Gossip)
+// ============================================================================
+
+/// Exact virtual addresses of NUL-terminated static strings inside `NOS10_CONFIG_VADDR`.
+#[derive(Clone, Copy)]
+struct Nos10StrAddrs {
+    boot_ok: u32,
+    boot_tamper: u32,
+    smp_prefix: u32,
+    smp_preempts: u32,
+    smp_msgs: u32,
+    smp_mig: u32,
+    smp_neg: u32,
+    smp_err: u32,
+    aead_prefix: u32,
+    aead_dec: u32,
+    aead_tail: u32,
+    aead_err: u32,
+    merkle_prefix: u32,
+    merkle_splits: u32,
+    merkle_tail: u32,
+    merkle_err: u32,
+    gossip_prefix: u32,
+    gossip_rv64: u32,
+    gossip_wasm: u32,
+    gossip_err: u32,
+    prompt: u32,
+}
+
+/// Build the 4 KiB static `RW+NX` NOS-10 config page (`NOS10_CONFIG_VADDR`).
+fn build_nos10_config_page(
+    verified_kernel: &[u8],
+) -> Result<([u8; PAGE_SIZE], Nos10StrAddrs), CallError> {
+    if verified_kernel.len() < NOS7_BOOT_RX_HASH_LEN {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            "verified kernel shorter than 960 B boot RX hash slice",
+        ));
+    }
+    let mut page = [0u8; PAGE_SIZE];
+
+    // 1. Baked 256-bit expected ARX digest of `os_pure_kernel_step[0..960)` at +0x000
+    let boot_digest = compute_arx_capsule_digest(&verified_kernel[..NOS7_BOOT_RX_HASH_LEN]);
+    for (i, w) in boot_digest.iter().enumerate() {
+        write_u64_le(&mut page, NOS7_CFG_BOOT_DIGEST_OFF + i * 8, *w);
+    }
+
+    // 2. Shared 256-bit key at +0x020 (reused for Boot RX + AEAD)
+    for (i, w) in NOS7_MESH_SHARED_KEY.iter().enumerate() {
+        write_u64_le(&mut page, NOS7_CFG_MESH_KEY_OFF + i * 8, *w);
+    }
+
+    // 3. Default Noble Core `os_cap_policy_exec` rules (3 * 40 B = 120 B) at +0x090
+    let policy_rules: [[u64; 5]; 3] = [
+        [0, 1, 0x07, 4, 10],
+        [1, 2, 0x07, 4, 2],
+        [2, 8, 0x0f, 2, 4],
+    ];
+    for (r_idx, rule) in policy_rules.iter().enumerate() {
+        let base = NOS7_CFG_POLICY_RULES_OFF + r_idx * 40;
+        for (w_idx, w) in rule.iter().enumerate() {
+            write_u64_le(&mut page, base + w_idx * 8, *w);
+        }
+    }
+
+    // 4. Table-driven SMP verification script (8 * 72 B = 576 B) at +0x110
+    let smp_ops: [[u64; 9]; 8] = [
+        [0, 1, 0x42, 111, 222, 0x0f, 3, 0, (-30i64) as u64],
+        [0, 1, 0x10, 0xcafe, 0xbeef, 0x03, 3, 0, 0],
+        [2, 3, 0x20, 42, 99, 0x01, 3, 0, 0],
+        [0, 0, 0, 0, 0, 0, 4, 1, 0],
+        [0, 0, 0, 0, 0, 0, 4, 1, (-53i64) as u64],
+        [0, 0, 0, 0, 0, 0, 4, 3, 0],
+        [0, 3, 0, 0, 0, 0, 5, 0, (-54i64) as u64],
+        [4, 1, 0, 0, 0, 0, 5, 0, 0],
+    ];
+    for (idx, op) in smp_ops.iter().enumerate() {
+        let base = NOS7_CFG_SMP_OPS_OFF + idx * 72;
+        for (w_idx, w) in op.iter().enumerate() {
+            write_u64_le(&mut page, base + w_idx * 8, *w);
+        }
+    }
+
+    // 5. 3 heterogeneous gossip peers (3 * 48 B = 144 B) at +0x350:
+    //    [node_id, ipv4_be, udp_port, isa_kind (1=x86_64, 2=wasm32, 3=riscv64), cap_mask, free_sip_slots]
+    let gossip_peers: [[u64; 6]; 3] = [
+        [101, 0x0a00_0001, 4242, 1, 0x1f, 8],
+        [202, 0x0a00_0002, 4242, 2, 0x1f, 12],
+        [303, 0x0a00_0003, 4242, 3, 0x1f, 14],
+    ];
+    for (p_idx, peer) in gossip_peers.iter().enumerate() {
+        let base = NOS10_CFG_GOSSIP_PEERS_OFF + p_idx * 48;
+        for (w_idx, w) in peer.iter().enumerate() {
+            write_u64_le(&mut page, base + w_idx * 8, *w);
+        }
+    }
+
+    // 6. 32 B AEAD test plaintext at +0x3E0
+    let aead_pt: &[u8; 32] = b"NOBLE_AEAD_RING0_LIVE_PLAINTEXT!";
+    page[NOS10_CFG_AEAD_PT_OFF..NOS10_CFG_AEAD_PT_OFF + 32].copy_from_slice(aead_pt);
+
+    // 7. NUL-terminated static ASCII strings starting at +0x400
+    let mut cursor = NOS10_CFG_STRINGS_OFF;
+    let mut push_str = |s: &[u8]| -> Result<u32, CallError> {
+        let off = cursor;
+        let end = off + s.len() + 1;
+        if end > PAGE_SIZE {
+            return Err(CallError::new(
+                "E_PURE_OS_LAYOUT",
+                "NOS-10 config string table overflow",
+            ));
+        }
+        page[off..off + s.len()].copy_from_slice(s);
+        page[off + s.len()] = 0;
+        cursor = end;
+        Ok((NOS10_CONFIG_VADDR + off as u64) as u32)
+    };
+
+    let addrs = Nos10StrAddrs {
+        boot_ok: push_str(b"BOOT_RX_OK\n")?,
+        boot_tamper: push_str(b"BOOT_RX_TAMPER\n")?,
+        smp_prefix: push_str(b"SMP_OK cores=")?,
+        smp_preempts: push_str(b" preempts=")?,
+        smp_msgs: push_str(b" msgs=")?,
+        smp_mig: push_str(b" mig=")?,
+        smp_neg: push_str(b" neg_run=-54 neg_cap=-30")?,
+        smp_err: push_str(b"SMP_ERR")?,
+        aead_prefix: push_str(b"AEAD_OK enc=")?,
+        aead_dec: push_str(b" dec=")?,
+        aead_tail: push_str(b" tamper=-38 wiped=1 replay=-34")?,
+        aead_err: push_str(b"AEAD_ERR")?,
+        merkle_prefix: push_str(b"MERKLE_OK clones=")?,
+        merkle_splits: push_str(b" splits=")?,
+        merkle_tail: push_str(b" proof=0 tamper=-45")?,
+        merkle_err: push_str(b"MERKLE_ERR")?,
+        gossip_prefix: push_str(b"GOSSIP_OK peers=")?,
+        gossip_rv64: push_str(b" pick_rv64=")?,
+        gossip_wasm: push_str(b" pick_wasm=")?,
+        gossip_err: push_str(b"GOSSIP_ERR")?,
+        prompt: push_str(b"\nnoble> ")?,
+    };
+
+    Ok((page, addrs))
+}
+
+/// Emit NOS-10 boot RX self-verification (`os_blake3_auth_exec` `op=3`) + `os_cap_policy_exec` seeding.
+fn emit_nos10_boot_verify_and_policy_init(
+    a: &mut TrampolineAsm,
+    fn_print_cstr: usize,
+    fn_poweroff: usize,
+    strs: &Nos10StrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53]); // push rbx
+
+    // Copy 32 B mesh key -> NOS10_AUTH_CTX + 0x00
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS10_CONFIG_VADDR + NOS7_CFG_MESH_KEY_OFF as u64) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AUTH_CTX_VADDR as u32);
+    a.emit(&[0x6a, 4, 0x59, 0xf3, 0x48, 0xa5]);
+
+    // Copy 32 B expected boot RX digest -> NOS10_AUTH_CTX + 0x60
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS10_CONFIG_VADDR + NOS7_CFG_BOOT_DIGEST_OFF as u64) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_AUTH_CTX_VADDR + 96) as u32);
+    a.emit(&[0x6a, 4, 0x59, 0xf3, 0x48, 0xa5]);
+
+    // Copy 960 B of `os_pure_kernel_step` -> NOS10_AUTH_PKT + 64
+    a.emit(&[0xbe]);
+    a.emit_u32(KERNEL_TEXT_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_AUTH_PKT_VADDR + 64) as u32);
+    a.emit(&[0x6a, (NOS7_BOOT_RX_HASH_LEN / 8) as u8, 0x59, 0xf3, 0x48, 0xa5]);
+
+    // Call Lean-proved `os_blake3_auth_exec(AUTH_CTX, AUTH_PKT, op=3, arg=960)`
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AUTH_CTX_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_AUTH_PKT_VADDR as u32);
+    a.emit(&[0x6a, 3, 0x5a, 0xb9]);
+    a.emit_u32(NOS7_BOOT_RX_HASH_LEN as u32);
+    a.emit_call_abs_vaddr(NOS7_BLAKE3_AUTH_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jz_ok = a.emit_jcc_rel8_placeholder(0x74);
+
+    // Fail-closed tamper halt!
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.boot_tamper);
+    a.emit_call_rel32_to(fn_print_cstr)?;
+    a.emit_jmp_rel32_to(fn_poweroff)?;
+
+    // Print BOOT_RX_OK\n and seed 3 Noble Core `os_cap_policy_exec` rules
+    a.patch_rel8_here(jz_ok)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.boot_ok);
+    a.emit_call_rel32_to(fn_print_cstr)?;
+
+    a.emit(&[0xbb]);
+    a.emit_u32((NOS10_CONFIG_VADDR + NOS7_CFG_POLICY_RULES_OFF as u64) as u32);
+    let rule_lp = a.pos();
+    a.emit(&[0x48, 0x89, 0xde, 0xbf]);
+    a.emit_u32(NOS10_POLICY_IO_VADDR as u32);
+    a.emit(&[0x6a, 5, 0x59, 0xf3, 0x48, 0xa5, 0x48, 0x89, 0xf3]);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_POLICY_TABLE_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_POLICY_IO_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(NOS7_CAP_POLICY_VADDR)?;
+    a.emit(&[0x81, 0xfb]);
+    a.emit_u32((NOS10_CONFIG_VADDR + (NOS7_CFG_POLICY_RULES_OFF + 120) as u64) as u32);
+    a.emit_jcc_rel8_to(0x72, rule_lp)?;
+
+    a.emit(&[0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Emit NOS-10 `run_smp_command()` exercising Lean-proved `os_smp_sched_exec` across 4 cores.
+fn emit_nos10_run_smp_command(
+    a: &mut TrampolineAsm,
+    fn_append_cstr: usize,
+    fn_append_u64_dec: usize,
+    strs: &Nos10StrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13
+
+    // Zero 4096 B `NOS10_SMP_SCHED_STATE_VADDR` (512 qwords)
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(512);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+
+    // sched[0] = 4; core[0..4].current_actor_id = 0xFFFF
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x07]);
+    a.emit_u32(4);
+    a.emit(&[0x48, 0x83, 0xc7, 64, 0xb8]);
+    a.emit_u32(0xffff);
+    a.emit(&[0x6a, 4, 0x59]);
+    let init_c = a.pos();
+    a.emit(&[0x48, 0x89, 0x07, 0x48, 0x83, 0xc7, 64]);
+    a.emit_jcc_rel8_to(0xe2, init_c)?;
+
+    // Spawn 8 actors (`r12 = 0..8`) across cores `0..3`
+    a.emit(&[0x45, 0x31, 0xe4]);
+    let sp_lp = a.pos();
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_SMP_IO_VADDR as u32);
+    a.emit(&[
+        0x4c, 0x89, 0xe0, 0x48, 0xab,
+        0x83, 0xe0, 3, 0x48, 0xab,
+        0x31, 0xc0, 0xff, 0xc0, 0x48, 0xab,
+        0xff, 0xc0, 0x48, 0xab,
+        0xb0, 100, 0x48, 0xab,
+        0xb0, 7, 0x48, 0xab,
+    ]);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_SMP_IO_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jnz_err0 = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0x41, 0xff, 0xc4, 0x41, 0x83, 0xfc, 8]);
+    a.emit_jcc_rel8_to(0x72, sp_lp)?;
+
+    // Run 20 `APIC_TICK_PREEMPT` (`op=2`) ticks across cores 0..3
+    a.emit(&[0x45, 0x31, 0xe4]);
+    let tk_lp = a.pos();
+    a.emit(&[0x44, 0x89, 0xe1, 0x83, 0xe1, 3]);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_SMP_IO_VADDR as u32);
+    a.emit(&[0x6a, 2, 0x5a]);
+    a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jnz_err1 = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0x41, 0xff, 0xc4, 0x41, 0x83, 0xfc, 20]);
+    a.emit_jcc_rel8_to(0x72, tk_lp)?;
+
+    // Execute 8-entry table-driven SMP checks
+    a.emit(&[0xbb]);
+    a.emit_u32((NOS10_CONFIG_VADDR + NOS7_CFG_SMP_OPS_OFF as u64) as u32);
+    let op_lp = a.pos();
+    a.emit(&[0x48, 0x89, 0xde, 0xbf]);
+    a.emit_u32(NOS10_SMP_IO_VADDR as u32);
+    a.emit(&[0x6a, 6, 0x59, 0xf3, 0x48, 0xa5]);
+    a.emit(&[0x48, 0x8b, 0x16, 0x48, 0x8b, 0x4e, 8, 0x4c, 0x8b, 0x6e, 16]);
+    a.emit(&[0x48, 0x8d, 0x5e, 24]);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_SMP_IO_VADDR as u32);
+    a.emit_call_abs_vaddr(NOS7_SMP_SCHED_CODE_VADDR)?;
+    a.emit(&[0x4c, 0x39, 0xe8]);
+    let jne_err2 = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0x81, 0xfb]);
+    a.emit_u32((NOS10_CONFIG_VADDR + (NOS7_CFG_SMP_OPS_OFF + 8 * 72) as u64) as u32);
+    a.emit_jcc_rel8_to(0x72, op_lp)?;
+
+    // Format `SMP_OK cores=...`
+    a.emit(&[0xbb]);
+    a.emit_u32(NOS10_SMP_SCHED_STATE_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_IO_BUF_VADDR + 8) as u32);
+    for (str_vaddr, sched_off) in [
+        (strs.smp_prefix, 0u8),
+        (strs.smp_preempts, 16u8),
+        (strs.smp_msgs, 24u8),
+        (strs.smp_mig, 32u8),
+    ] {
+        a.emit(&[0xbe]);
+        a.emit_u32(str_vaddr);
+        a.emit_call_rel32_to(fn_append_cstr)?;
+        a.emit(&[0x48, 0x8b, 0x43, sched_off]);
+        a.emit_call_rel32_to(fn_append_u64_dec)?;
+    }
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.smp_neg);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    let jmp_prompt = a.emit_jcc_rel8_placeholder(0xeb);
+
+    for p in [jnz_err0, jnz_err1, jne_err2] {
+        a.patch_call_rel32_here(p)?;
+    }
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.smp_err);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+
+    a.patch_rel8_here(jmp_prompt)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_IO_BUF_VADDR as u32);
+    a.emit(&[0x48, 0x8d, 0x46, 8, 0x48, 0x29, 0xc7, 0x48, 0x89, 0x3e]);
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Emit NOS-10 `run_aead_command()` exercising Lean-proved `os_aead_chacha_exec`:
+/// 1. `AEAD_ENCRYPT` (op=1, 32 B plaintext) -> 0
+/// 2. 1-bit ciphertext tamper + `AEAD_DECRYPT` (op=2) -> -38 + verified 32 B zero-wiped buffer
+/// 3. Valid `AEAD_DECRYPT` (op=2) -> 0 + verified exact plaintext match
+/// 4. Replay `AEAD_DECRYPT` (op=2, same nonce_ctr=1) -> -34
+///
+/// Prints `AEAD_OK enc=1 dec=1 tamper=-38 wiped=1 replay=-34\nnoble> `.
+fn emit_nos10_run_aead_command(
+    a: &mut TrampolineAsm,
+    fn_append_cstr: usize,
+    fn_append_u64_dec: usize,
+    strs: &Nos10StrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13 (16B aligned)
+
+    // Zero contiguous AEAD_CTX (2048 B) + AEAD_PKT (1024 B) = 384 qwords
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AEAD_CTX_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(384);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+
+    // Copy 32 B key -> AEAD_CTX[0..32) and set 96-bit base nonce at [32..44)
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS10_CONFIG_VADDR + NOS7_CFG_MESH_KEY_OFF as u64) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AEAD_CTX_VADDR as u32);
+    a.emit(&[0x6a, 4, 0x59, 0xf3, 0x48, 0xa5]); // rdi now points to AEAD_CTX + 32
+    a.emit(&[0x48, 0xc7, 0x07]);
+    a.emit_u32(0x1122_3344);
+    a.emit(&[0xc7, 0x47, 8]);
+    a.emit_u32(0x5566_7788);
+
+    // Seed AAD words at pkt[8..24) and copy 32 B plaintext -> pkt[64..96)
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AEAD_PKT_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x47, 8]);
+    a.emit_u32(1);
+    a.emit(&[0x48, 0xc7, 0x47, 16]);
+    a.emit_u32(2);
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS10_CONFIG_VADDR + NOS10_CFG_AEAD_PT_OFF as u64) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_AEAD_PKT_VADDR + 64) as u32);
+    a.emit(&[0x6a, 4, 0x59, 0xf3, 0x48, 0xa5]);
+
+    // 1. AEAD_ENCRYPT (op=1, arg=32)
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AEAD_CTX_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_AEAD_PKT_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a, 0x6a, 32, 0x59]);
+    a.emit_call_abs_vaddr(NOS10_AEAD_CHACHA_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let err0 = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Save encrypted pkt[0..96) -> NOS10_AEAD_SAVED_CT_VADDR (12 qwords)
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_AEAD_PKT_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AEAD_SAVED_CT_VADDR as u32);
+    a.emit(&[0x6a, 12, 0x59, 0xf3, 0x48, 0xa5]);
+
+    // 2. Flip 1 bit in ciphertext pkt[64] -> AEAD_DECRYPT (op=2, arg=32) -> expect -38 + wiped=1
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_AEAD_PKT_VADDR as u32);
+    a.emit(&[0x80, 0x76, 64, 1]); // xor byte ptr [rsi + 64], 1
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AEAD_CTX_VADDR as u32);
+    a.emit(&[0x6a, 2, 0x5a, 0x6a, 32, 0x59]);
+    a.emit_call_abs_vaddr(NOS10_AEAD_CHACHA_VADDR)?;
+    a.emit(&[0x48, 0x83, 0xf8, (-38i8) as u8]);
+    let err1 = a.emit_jcc_rel32_placeholder(0x85);
+    // Verify pkt[64..96) is all zeros
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS10_AEAD_PKT_VADDR + 64) as u32);
+    a.emit(&[
+        0x48, 0x8b, 0x06, // mov rax, [rsi]
+        0x48, 0x0b, 0x46, 8, // or rax, [rsi+8]
+        0x48, 0x0b, 0x46, 16, // or rax, [rsi+16]
+        0x48, 0x0b, 0x46, 24, // or rax, [rsi+24]
+        0x48, 0x85, 0xc0, // test rax, rax
+    ]);
+    let err2 = a.emit_jcc_rel32_placeholder(0x85);
+
+    // 3. Restore saved ciphertext -> valid AEAD_DECRYPT (op=2, arg=32) -> expect 0 + exact plaintext
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_AEAD_SAVED_CT_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AEAD_PKT_VADDR as u32);
+    a.emit(&[0x6a, 12, 0x59, 0xf3, 0x48, 0xa5]);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AEAD_CTX_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_AEAD_PKT_VADDR as u32);
+    a.emit(&[0x6a, 2, 0x5a, 0x6a, 32, 0x59]);
+    a.emit_call_abs_vaddr(NOS10_AEAD_CHACHA_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let err3 = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0xbe]);
+    a.emit_u32((NOS10_CONFIG_VADDR + NOS10_CFG_AEAD_PT_OFF as u64) as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_AEAD_PKT_VADDR + 64) as u32);
+    a.emit(&[0x6a, 4, 0x59, 0xf3, 0x48, 0xa7]); // repe cmpsq
+    let err4 = a.emit_jcc_rel32_placeholder(0x85);
+
+    // 4. Restore saved ciphertext (same nonce_ctr=1) -> replay AEAD_DECRYPT -> expect -34
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_AEAD_SAVED_CT_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AEAD_PKT_VADDR as u32);
+    a.emit(&[0x6a, 12, 0x59, 0xf3, 0x48, 0xa5]);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_AEAD_CTX_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_AEAD_PKT_VADDR as u32);
+    a.emit(&[0x6a, 2, 0x5a, 0x6a, 32, 0x59]);
+    a.emit_call_abs_vaddr(NOS10_AEAD_CHACHA_VADDR)?;
+    a.emit(&[0x48, 0x83, 0xf8, (-34i8) as u8]);
+    let err5 = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Format `AEAD_OK enc=<ctx[64]> dec=<ctx[72]> tamper=-38 wiped=1 replay=-34\nnoble> `
+    a.emit(&[0xbb]);
+    a.emit_u32(NOS10_AEAD_CTX_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.aead_prefix);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x48, 0x8b, 0x43, 64]); // enc_count
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.aead_dec);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x48, 0x8b, 0x43, 72]); // dec_ok
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.aead_tail);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    let jmp_prompt = a.emit_jcc_rel8_placeholder(0xeb);
+
+    for p in [err0, err1, err2, err3, err4, err5] {
+        a.patch_call_rel32_here(p)?;
+    }
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.aead_err);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+
+    a.patch_rel8_here(jmp_prompt)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_IO_BUF_VADDR as u32);
+    a.emit(&[0x48, 0x8d, 0x46, 8, 0x48, 0x29, 0xc7, 0x48, 0x89, 0x3e]);
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Emit NOS-10 `run_merkle_command()` exercising Lean-proved `os_merkle_cafs_exec`:
+/// 1. Write leaf 0 (`op=1`) -> 0
+/// 2. O(1) CoW snapshot 0 (`op=2`) -> 0 (`clones=1`)
+/// 3. Overwrite leaf 0 (`op=1`) triggering CoW split -> 0 (`splits=1`)
+/// 4. Verify Merkle proof (`op=3`) -> 0
+/// 5. 1-bit tamper Merkle proof (`op=3`) -> -45
+///
+/// Prints `MERKLE_OK clones=1 splits=1 proof=0 tamper=-45\nnoble> `.
+fn emit_nos10_run_merkle_command(
+    a: &mut TrampolineAsm,
+    fn_append_cstr: usize,
+    fn_append_u64_dec: usize,
+    strs: &Nos10StrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13 (16B aligned)
+
+    // Zero 4096 B `NOS10_MERKLE_FS_VADDR` (512 qwords)
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_MERKLE_FS_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(512);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+
+    // Init header: total_frames=64, free_frames=64, all 8 leaf frame_ids=64 (unallocated)
+    a.emit(&[0xbb]);
+    a.emit_u32(NOS10_MERKLE_FS_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x03]);
+    a.emit_u32(64);
+    a.emit(&[0x48, 0xc7, 0x43, 8]);
+    a.emit_u32(64);
+    a.emit(&[0x48, 0x8d, 0xbb]); // lea rdi, [rbx + 576]
+    a.emit_u32(576);
+    a.emit(&[0x6a, 8, 0x59, 0x6a, 64, 0x58]); // ecx=8, rax=64
+    let lf_lp = a.pos();
+    a.emit(&[0x48, 0x89, 0x07, 0x48, 0x83, 0xc7, 16]);
+    a.emit_jcc_rel8_to(0xe2, lf_lp)?;
+
+    // Helper sequence: io[0]=0, io[8]=digest, call os_merkle_cafs_exec(fs, io, op, 0)
+    // 1. ALLOC_LEAF_WRITE (op=1, leaf=0, digest=0x11223344) -> 0
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_MERKLE_IO_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x06]);
+    a.emit_u32(0);
+    a.emit(&[0x48, 0xc7, 0x46, 8]);
+    a.emit_u32(0x1122_3344);
+    a.emit(&[0x48, 0x89, 0xdf, 0x6a, 1, 0x5a, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(NOS10_MERKLE_CAFS_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let err0 = a.emit_jcc_rel32_placeholder(0x85);
+
+    // 2. COW_SNAPSHOT (op=2, snap=0) -> 0
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_MERKLE_IO_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x06]);
+    a.emit_u32(0);
+    a.emit(&[0x48, 0x89, 0xdf, 0x6a, 2, 0x5a, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(NOS10_MERKLE_CAFS_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let err1 = a.emit_jcc_rel32_placeholder(0x85);
+
+    // 3. Overwrite leaf 0 (op=1, leaf=0, digest=0x55667788) triggering CoW split -> 0
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_MERKLE_IO_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x06]);
+    a.emit_u32(0);
+    a.emit(&[0x48, 0xc7, 0x46, 8]);
+    a.emit_u32(0x5566_7788);
+    a.emit(&[0x48, 0x89, 0xdf, 0x6a, 1, 0x5a, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(NOS10_MERKLE_CAFS_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let err2 = a.emit_jcc_rel32_placeholder(0x85);
+
+    // 4. VERIFY_MERKLE_PROOF (op=3, leaf=0, valid digest=0x55667788) -> 0
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_MERKLE_IO_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x06]);
+    a.emit_u32(0);
+    a.emit(&[0x48, 0xc7, 0x46, 8]);
+    a.emit_u32(0x5566_7788);
+    a.emit(&[0x48, 0x89, 0xdf, 0x6a, 3, 0x5a, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(NOS10_MERKLE_CAFS_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let err3 = a.emit_jcc_rel32_placeholder(0x85);
+
+    // 5. 1-bit tamper VERIFY_MERKLE_PROOF (op=3, leaf=0, tampered digest=0x55667789) -> -45
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_MERKLE_IO_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x06]);
+    a.emit_u32(0);
+    a.emit(&[0x48, 0xc7, 0x46, 8]);
+    a.emit_u32(0x5566_7789);
+    a.emit(&[0x48, 0x89, 0xdf, 0x6a, 3, 0x5a, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(NOS10_MERKLE_CAFS_VADDR)?;
+    a.emit(&[0x48, 0x83, 0xf8, (-45i8) as u8]);
+    let err4 = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Format `MERKLE_OK clones=<fs[32]> splits=<fs[40]> proof=0 tamper=-45\nnoble> `
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.merkle_prefix);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x48, 0x8b, 0x43, 32]); // total_cow_clones
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.merkle_splits);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x48, 0x8b, 0x43, 40]); // total_cow_splits
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.merkle_tail);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    let jmp_prompt = a.emit_jcc_rel8_placeholder(0xeb);
+
+    for p in [err0, err1, err2, err3, err4] {
+        a.patch_call_rel32_here(p)?;
+    }
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.merkle_err);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+
+    a.patch_rel8_here(jmp_prompt)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_IO_BUF_VADDR as u32);
+    a.emit(&[0x48, 0x8d, 0x46, 8, 0x48, 0x29, 0xc7, 0x48, 0x89, 0x3e]);
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Emit NOS-10 `run_gossip_command()` exercising Lean-proved `os_gossip_peer_exec`:
+/// 1. Register 3 heterogeneous peers (`x86_64`=101, `wasm32`=202, `riscv64`=303) via `UPSERT_HEARTBEAT` (op=1)
+/// 2. `PICK_MIGRATION_TARGET` (op=3) for `riscv64` -> `pick_rv64=303`
+/// 3. `PICK_MIGRATION_TARGET` (op=3) for `wasm32` -> `pick_wasm=202`
+/// 4. `EVICT_STALE` (op=2, ttl=10) -> 0 evicted, `peers=3`
+///
+/// Prints `GOSSIP_OK peers=3 pick_rv64=303 pick_wasm=202\nnoble> `.
+fn emit_nos10_run_gossip_command(
+    a: &mut TrampolineAsm,
+    fn_append_cstr: usize,
+    fn_append_u64_dec: usize,
+    strs: &Nos10StrAddrs,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54, 0x41, 0x55]); // push rbx, r12, r13 (16B aligned)
+
+    // Zero 2048 B `NOS10_GOSSIP_TBL_VADDR` (256 qwords)
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_GOSSIP_TBL_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(256);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+
+    // Init local_node_id=1, local_isa=1 (x86_64)
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_GOSSIP_TBL_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x07]);
+    a.emit_u32(1);
+    a.emit(&[0x48, 0xc7, 0x47, 8]);
+    a.emit_u32(1);
+
+    // 1. Register 3 peers from NOS10_CONFIG + NOS10_CFG_GOSSIP_PEERS_OFF (3 * 48 B)
+    a.emit(&[0xbb]);
+    a.emit_u32((NOS10_CONFIG_VADDR + NOS10_CFG_GOSSIP_PEERS_OFF as u64) as u32);
+    let peer_lp = a.pos();
+    a.emit(&[0x48, 0x89, 0xde, 0xbf]); // mov rsi, rbx; mov edi, GOSSIP_IO
+    a.emit_u32(NOS10_GOSSIP_IO_VADDR as u32);
+    a.emit(&[0x6a, 6, 0x59, 0xf3, 0x48, 0xa5, 0x48, 0x89, 0xf3]); // copy 6 qwords; rbx = next
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_GOSSIP_TBL_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_GOSSIP_IO_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a, 0x31, 0xc9]); // op=1 UPSERT_HEARTBEAT
+    a.emit_call_abs_vaddr(NOS10_GOSSIP_PEER_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let err0 = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0x81, 0xfb]);
+    a.emit_u32((NOS10_CONFIG_VADDR + (NOS10_CFG_GOSSIP_PEERS_OFF + 3 * 48) as u64) as u32);
+    a.emit_jcc_rel8_to(0x72, peer_lp)?;
+
+    // 2. PICK_MIGRATION_TARGET (op=3) for riscv64 (preferred_isa=3)
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_GOSSIP_IO_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x06]);
+    a.emit_u32(0x07); // required_caps = 0x07
+    a.emit(&[0x48, 0xc7, 0x46, 8]);
+    a.emit_u32(3); // preferred_isa = 3 (riscv64)
+    a.emit(&[0x48, 0xc7, 0x46, 16]);
+    a.emit_u32(1); // exclude_node_id = 1
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_GOSSIP_TBL_VADDR as u32);
+    a.emit(&[0x6a, 3, 0x5a, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(NOS10_GOSSIP_PEER_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let err1 = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_GOSSIP_IO_VADDR as u32);
+    a.emit(&[0x4c, 0x8b, 0x66, 32]); // mov r12, [rsi + 32] (pick_rv64)
+
+    // 3. PICK_MIGRATION_TARGET (op=3) for wasm32 (preferred_isa=2)
+    a.emit(&[0x48, 0xc7, 0x06]);
+    a.emit_u32(0x07);
+    a.emit(&[0x48, 0xc7, 0x46, 8]);
+    a.emit_u32(2); // preferred_isa = 2 (wasm32)
+    a.emit(&[0x48, 0xc7, 0x46, 16]);
+    a.emit_u32(1);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_GOSSIP_TBL_VADDR as u32);
+    a.emit(&[0x6a, 3, 0x5a, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(NOS10_GOSSIP_PEER_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let err2 = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_GOSSIP_IO_VADDR as u32);
+    a.emit(&[0x4c, 0x8b, 0x6e, 32]); // mov r13, [rsi + 32] (pick_wasm)
+
+    // 4. EVICT_STALE (op=2, ttl=10) -> expect 0 evicted
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_GOSSIP_TBL_VADDR as u32);
+    a.emit(&[0x6a, 2, 0x5a, 0x6a, 10, 0x59]);
+    a.emit_call_abs_vaddr(NOS10_GOSSIP_PEER_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let err3 = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Format `GOSSIP_OK peers=<tbl[24]> pick_rv64=<r12> pick_wasm=<r13>\nnoble> `
+    a.emit(&[0xbb]);
+    a.emit_u32(NOS10_GOSSIP_TBL_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.gossip_prefix);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x48, 0x8b, 0x43, 24]); // live_peers
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.gossip_rv64);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe0]); // mov rax, r12
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.gossip_wasm);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0x4c, 0x89, 0xe8]); // mov rax, r13
+    a.emit_call_rel32_to(fn_append_u64_dec)?;
+    let jmp_prompt = a.emit_jcc_rel8_placeholder(0xeb);
+
+    for p in [err0, err1, err2, err3] {
+        a.patch_call_rel32_here(p)?;
+    }
+    a.emit(&[0xbf]);
+    a.emit_u32((NOS10_IO_BUF_VADDR + 8) as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.gossip_err);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+
+    a.patch_rel8_here(jmp_prompt)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(strs.prompt);
+    a.emit_call_rel32_to(fn_append_cstr)?;
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_IO_BUF_VADDR as u32);
+    a.emit(&[0x48, 0x8d, 0x46, 8, 0x48, 0x29, 0xc7, 0x48, 0x89, 0x3e]);
+    a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+    Ok(fn_off)
+}
+
+/// Assemble the pure-Rust NOS-10 trampoline (`<= 3,840 B`, >96% verified code ratio over `75,205 B`).
+fn assemble_nos10_trampoline(strs: &Nos10StrAddrs) -> Result<(Vec<u8>, usize), CallError> {
+    let mut a = TrampolineAsm::with_capacity(3_000);
+
+    // 1. 32-bit Protected Mode PVH Entry (`_pvh_start` at 0x0020_0000)
+    a.emit(&[0xfa, 0xfc, 0x0f, 0x20, 0xe0, 0x83, 0xc8, 0x20, 0x0f, 0x22, 0xe0, 0xb8]);
+    a.emit_u32(NOS10_PML4_VADDR as u32);
+    a.emit(&[0x0f, 0x22, 0xd8, 0xb9]);
+    a.emit_u32(0xc000_0080);
+    a.emit(&[0x0f, 0x32, 0x0d]);
+    a.emit_u32(0x0000_0900);
+    a.emit(&[0x0f, 0x30, 0x0f, 0x20, 0xc0, 0x83, 0xe0, 0xfb, 0x0d]);
+    a.emit_u32(0x8001_0002);
+    a.emit(&[0x0f, 0x22, 0xc0, 0x0f, 0x01, 0x15]);
+    a.emit_u32(NOS10_GDTR_VADDR as u32);
+    let start64_vaddr = RX_LOAD_VADDR + (a.pos() as u64) + 7;
+    a.emit(&[0xea]);
+    a.emit_u32(start64_vaddr as u32);
+    a.emit_u16(0x0008);
+
+    // 2. 64-bit Long Mode Entry + IDT Load + BSS Zero (`0x0021_B000..0x0022_5000`) + COM1 Init
+    a.emit(&[0xbc]);
+    a.emit_u32(NOS10_STACK_TOP_VADDR as u32);
+    a.emit(&[0x6a, 0x10, 0x58, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0]);
+    a.emit(&[0xb8]);
+    a.emit_u32(NOS10_IDTR_VADDR as u32);
+    a.emit(&[0x0f, 0x01, 0x18, 0xbf]);
+    a.emit_u32(NOS10_OS_WORLD_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(((NOS10_STACK_GUARD_VADDR - NOS10_OS_WORLD_VADDR) / 8) as u32);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+
+    a.emit(&[0x66, 0xba]);
+    a.emit_u16(0x03f9);
+    for (dl, val) in [(0xf9u8, 0x00u8), (0xfb, 0x03), (0xfa, 0xc7), (0xfc, 0x03)] {
+        a.emit(&[0xb2, dl, 0xb0, val, 0xee]);
+    }
+
+    let jmp_boot_main = a.emit_jmp_rel32_placeholder();
+
+    // 3. Hardware Bridge & NOS-10 Subroutines
+    let fn_com1_putc = emit_nos4_com1_putc(&mut a)?;
+    let fn_drain_tx = emit_nos4_drain_tx(&mut a, fn_com1_putc, &NOS10_HW_LAYOUT)?;
+    let fn_poweroff = emit_nos4_poweroff(&mut a)?;
+    let idt_stubs_off = emit_nos4_idt_stubs(&mut a, fn_com1_putc, fn_poweroff)?;
+    let (fn_print_cstr, fn_append_cstr, fn_append_u64_dec, _) =
+        emit_nos7_str_helpers(&mut a, fn_com1_putc)?;
+    let fn_boot_verify =
+        emit_nos10_boot_verify_and_policy_init(&mut a, fn_print_cstr, fn_poweroff, strs)?;
+    let fn_run_smp =
+        emit_nos10_run_smp_command(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
+    let fn_run_aead =
+        emit_nos10_run_aead_command(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
+    let fn_run_merkle =
+        emit_nos10_run_merkle_command(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
+    let fn_run_gossip =
+        emit_nos10_run_gossip_command(&mut a, fn_append_cstr, fn_append_u64_dec, strs)?;
+
+    // 4. `_boot_main`: Boot RX Self-Hash -> Policy Init -> `os_pure_kernel_step` BOOT_INIT
+    a.patch_call_rel32_here(jmp_boot_main)?;
+    a.emit_call_rel32_to(fn_boot_verify)?;
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_OS_WORLD_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_IO_BUF_VADDR as u32);
+    a.emit(&[0x31, 0xd2, 0x31, 0xc9]);
+    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
+    a.emit_call_rel32_to(fn_drain_tx)?;
+
+    // 5. Main Interactive Ring-0 Serial Loop (`smp`, `aead`, `merkle`, `gossip`, + shell)
+    let main_loop = a.pos();
+    a.emit(&[0x31, 0xdb]);
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_IO_BUF_VADDR as u32);
+
+    let rx_wait = a.pos();
+    a.emit(&[0x66, 0xba]);
+    a.emit_u16(0x03fd);
+    a.emit(&[0xec, 0xa8, 1]);
+    a.emit_jcc_rel8_to(0x74, rx_wait)?;
+    a.emit(&[0xb2, 0xf8, 0xec, 0x3c, 0x0d]);
+    a.emit_jcc_rel8_to(0x74, rx_wait)?;
+    a.emit(&[0x3c, 0x0a]);
+    let je_rx_done = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x80, 0xfb, 255]);
+    a.emit_jcc_rel8_to(0x73, rx_wait)?;
+    a.emit(&[0x88, 0x44, 0x1e, 8, 0xff, 0xc3]);
+    a.emit_jcc_rel8_to(0xeb, rx_wait)?;
+
+    a.patch_rel8_here(je_rx_done)?;
+    a.emit(&[0x48, 0x89, 0x1e]); // [IO_BUF] = rx_len
+
+    // Command 1: `smp` (len=3, "sm" + 'p')
+    a.emit(&[0x83, 0xfb, 3]);
+    let jne_smp0 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x66, 0x81, 0x7e, 8]);
+    a.emit_u16(0x6d73); // "sm"
+    let jne_smp1 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x80, 0x7e, 10, b'p']);
+    let jne_smp2 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit_call_rel32_to(fn_run_smp)?;
+    a.emit_call_rel32_to(fn_drain_tx)?;
+    a.emit_jmp_rel32_to(main_loop)?;
+    for p in [jne_smp0, jne_smp1, jne_smp2] {
+        a.patch_rel8_here(p)?;
+    }
+
+    // Command 2: `aead` (len=4, "aead" = 0x6461_6561)
+    a.emit(&[0x83, 0xfb, 4]);
+    let jne_aead0 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x81, 0x7e, 8]);
+    a.emit_u32(0x6461_6561); // "aead"
+    let jne_aead1 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit_call_rel32_to(fn_run_aead)?;
+    a.emit_call_rel32_to(fn_drain_tx)?;
+    a.emit_jmp_rel32_to(main_loop)?;
+    for p in [jne_aead0, jne_aead1] {
+        a.patch_rel8_here(p)?;
+    }
+
+    // Command 3: `merkle` (len=6, "merk" = 0x6b72_656d + "le" = 0x656c)
+    a.emit(&[0x83, 0xfb, 6]);
+    let jne_mk0 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x81, 0x7e, 8]);
+    a.emit_u32(0x6b72_656d); // "merk"
+    let jne_mk1 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x66, 0x81, 0x7e, 12]);
+    a.emit_u16(0x656c); // "le"
+    let jne_mk2 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit_call_rel32_to(fn_run_merkle)?;
+    a.emit_call_rel32_to(fn_drain_tx)?;
+    a.emit_jmp_rel32_to(main_loop)?;
+    for p in [jne_mk0, jne_mk1, jne_mk2] {
+        a.patch_rel8_here(p)?;
+    }
+
+    // Command 4: `gossip` (len=6, "goss" = 0x7373_6f67 + "ip" = 0x7069)
+    a.emit(&[0x83, 0xfb, 6]);
+    let jne_gs0 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x81, 0x7e, 8]);
+    a.emit_u32(0x7373_6f67); // "goss"
+    let jne_gs1 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x66, 0x81, 0x7e, 12]);
+    a.emit_u16(0x7069); // "ip"
+    let jne_gs2 = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit_call_rel32_to(fn_run_gossip)?;
+    a.emit_call_rel32_to(fn_drain_tx)?;
+    a.emit_jmp_rel32_to(main_loop)?;
+    for p in [jne_gs0, jne_gs1, jne_gs2] {
+        a.patch_rel8_here(p)?;
+    }
+
+    // Normal shell dispatch into Lean-proved `os_pure_kernel_step`
+    a.emit(&[0xbe]);
+    a.emit_u32(NOS10_IO_BUF_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(NOS10_OS_WORLD_VADDR as u32);
+    a.emit(&[0x6a, 1, 0x5a, 0x89, 0xd9]);
+    a.emit_call_abs_vaddr(KERNEL_TEXT_VADDR)?;
+    a.emit(&[0x93]); // xchg eax, ebx
+    a.emit_call_rel32_to(fn_drain_tx)?;
+    a.emit(&[0x85, 0xdb]);
+    a.emit_jcc_rel32_to(0x84, main_loop)?;
+    a.emit_jmp_rel32_to(fn_poweroff)?;
+
+    if a.code.len() > MAX_NOS7_TRAMPOLINE_BYTES || a.code.len() > PVH_NOTE_OFFSET_IN_RX {
+        return Err(CallError::new(
+            "E_PURE_OS_TRAMPOLINE_TOO_LARGE",
+            format!(
+                "NOS-10 trampoline size {} exceeds budget {}",
+                a.code.len(),
+                MAX_NOS7_TRAMPOLINE_BYTES
+            ),
+        ));
+    }
+
+    Ok((a.code, idt_stubs_off))
+}
+
+// ============================================================================
 // 3. Static 4-Level 4 KiB W^X Page Tables + 64-bit GDT + PVH ELF64 Emission
 // ============================================================================
 
@@ -4865,6 +6017,729 @@ fn audit_nos7_pvh_elf(elf_bytes: &[u8], p: &Nos7ElfPayloads<'_>) -> Result<(), C
 }
 
 // ============================================================================
+// 4D. NOS-10 Static 4-Level W^X Page Tables + GDT + IDT + Config + PVH ELF64
+// ============================================================================
+
+fn populate_nos10_static_wx_page_tables_gdt_idt_cfg(
+    rw_segment: &mut [u8],
+    idt_stubs_off: usize,
+    cfg_page: &[u8; PAGE_SIZE],
+) {
+    debug_assert_eq!(rw_segment.len(), NOS10_RW_LOAD_FILESZ);
+
+    // Page 0 (0x0021_5000): PML4 -> PDPT at 0x0021_6000
+    write_u64_le(rw_segment, 0, NOS10_PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE);
+
+    // Page 1 (0x0021_6000): PDPT -> PD at 0x0021_7000
+    write_u64_le(
+        rw_segment,
+        PAGE_SIZE,
+        NOS10_PD_VADDR | PTE_PRESENT | PTE_WRITABLE,
+    );
+
+    // Page 2 (0x0021_7000): PD
+    write_u64_le(
+        rw_segment,
+        2 * PAGE_SIZE,
+        PTE_PRESENT | PTE_WRITABLE | PTE_PS_2M | PTE_NX,
+    );
+    write_u64_le(
+        rw_segment,
+        2 * PAGE_SIZE + 8,
+        NOS10_PT_VADDR | PTE_PRESENT | PTE_WRITABLE,
+    );
+
+    // Page 3 (0x0021_8000): 4 KiB PT for 0x0020_0000..0x0040_0000
+    let pt_off = 3 * PAGE_SIZE;
+    // Pages 0..21 (0x0020_0000..0x0021_5000): strict R+X (P=1, RW=0, NX=0)
+    for i in 0..NOS10_RX_LOAD_PAGES {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(rw_segment, pt_off + i * 8, paddr | PTE_PRESENT);
+    }
+    // Pages 21..37 (0x0021_5000..0x0022_5000): strict R+W+NX
+    for i in NOS10_RX_LOAD_PAGES..NOS10_STACK_GUARD_PAGE_IDX {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(
+            rw_segment,
+            pt_off + i * 8,
+            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+    }
+    // Page 37 (0x0022_5000): UNMAPPED P=0 hardware stack guard page
+    write_u64_le(rw_segment, pt_off + NOS10_STACK_GUARD_PAGE_IDX * 8, 0);
+
+    // Pages 38..42 (0x0022_6000..0x0022_A000): 16 KiB Ring-0 stack, strict R+W+NX
+    for i in (NOS10_STACK_GUARD_PAGE_IDX + 1)..(NOS10_RX_LOAD_PAGES + NOS10_RW_LOAD_MEM_PAGES) {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(
+            rw_segment,
+            pt_off + i * 8,
+            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+    }
+
+    // Page 4 (0x0021_9000): 64-bit GDT + GDTR + IDTR + 32-entry 64-bit IDT
+    let gdt_off = 4 * PAGE_SIZE;
+    write_u64_le(rw_segment, gdt_off, 0x0000_0000_0000_0000);
+    write_u64_le(rw_segment, gdt_off + 8, 0x00af_9a00_0000_ffff);
+    write_u64_le(rw_segment, gdt_off + 16, 0x00cf_9200_0000_ffff);
+    write_u16_le(rw_segment, gdt_off + 24, 23);
+    write_u64_le(rw_segment, gdt_off + 26, NOS10_GDT_VADDR);
+    write_u16_le(
+        rw_segment,
+        gdt_off + 0x28,
+        (NOS4_IDT_VECTORS * 16 - 1) as u16,
+    );
+    write_u64_le(rw_segment, gdt_off + 0x2a, NOS10_IDT_VADDR);
+
+    for vec in 0..NOS4_IDT_VECTORS {
+        let handler_vaddr = RX_LOAD_VADDR + (idt_stubs_off + nos4_idt_stub_delta(vec)) as u64;
+        let off = gdt_off + 0x100 + vec * 16;
+        write_u16_le(rw_segment, off, (handler_vaddr & 0xffff) as u16);
+        write_u16_le(rw_segment, off + 2, 0x0008);
+        rw_segment[off + 4] = 0x00;
+        rw_segment[off + 5] = 0x8e;
+        write_u16_le(rw_segment, off + 6, ((handler_vaddr >> 16) & 0xffff) as u16);
+        write_u32_le(rw_segment, off + 8, (handler_vaddr >> 32) as u32);
+        write_u32_le(rw_segment, off + 12, 0);
+    }
+
+    // Page 5 (0x0021_A000): NOS-10 static config data page (RW+NX)
+    rw_segment[5 * PAGE_SIZE..6 * PAGE_SIZE].copy_from_slice(cfg_page);
+}
+
+struct Nos10ElfPayloads<'a> {
+    trampoline: &'a [u8],
+    verified_kernel: &'a [u8],
+    net_frame_kernel: &'a [u8],
+    blk_ring_kernel: &'a [u8],
+    blake3_auth_kernel: &'a [u8],
+    cap_policy_kernel: &'a [u8],
+    smp_sched_kernel: &'a [u8],
+    aead_chacha_kernel: &'a [u8],
+    merkle_cafs_kernel: &'a [u8],
+    gossip_peer_kernel: &'a [u8],
+    cfg_page: &'a [u8; PAGE_SIZE],
+    idt_stubs_off: usize,
+}
+
+fn emit_nos10_pvh_elf64(p: &Nos10ElfPayloads<'_>) -> Result<Vec<u8>, CallError> {
+    if p.trampoline.len() > MAX_NOS7_TRAMPOLINE_BYTES || p.trampoline.len() > PVH_NOTE_OFFSET_IN_RX {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            format!(
+                "NOS-10 trampoline size {} exceeds page-0 budget",
+                p.trampoline.len()
+            ),
+        ));
+    }
+    if KERNEL_TEXT_OFFSET_IN_RX + p.verified_kernel.len() > NOS4_NET_FRAME_OFFSET_IN_RX {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            "os_pure_kernel overflows into os_net_frame page",
+        ));
+    }
+    if p.net_frame_kernel.len() > PAGE_SIZE
+        || p.blk_ring_kernel.len() > PAGE_SIZE
+        || p.blake3_auth_kernel.len() > PAGE_SIZE
+        || p.cap_policy_kernel.len() > PAGE_SIZE
+        || p.smp_sched_kernel.len() > 2 * PAGE_SIZE
+        || p.aead_chacha_kernel.len() > PAGE_SIZE
+        || p.merkle_cafs_kernel.len() > PAGE_SIZE
+        || p.gossip_peer_kernel.len() > PAGE_SIZE
+    {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            "NOS-10 extra Lean-proved kernel exceeds page slot",
+        ));
+    }
+
+    let mut elf = vec![0u8; NOS10_ELF_TOTAL_BYTES];
+
+    // ELF64 Header (64 B)
+    elf[0..4].copy_from_slice(&ELF_MAGIC);
+    elf[4] = ELFCLASS64;
+    elf[5] = ELFDATA2LSB;
+    elf[6] = EV_CURRENT;
+    write_u16_le(&mut elf, 16, ET_EXEC);
+    write_u16_le(&mut elf, 18, EM_X86_64);
+    write_u32_le(&mut elf, 20, 1);
+    write_u64_le(&mut elf, 24, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, 32, 64);
+    write_u64_le(&mut elf, 40, 0);
+    write_u32_le(&mut elf, 48, 0);
+    write_u16_le(&mut elf, 52, 64);
+    write_u16_le(&mut elf, 54, 56);
+    write_u16_le(&mut elf, 56, 3);
+    write_u16_le(&mut elf, 58, 0);
+    write_u16_le(&mut elf, 60, 0);
+    write_u16_le(&mut elf, 62, 0);
+
+    // PHDR 0: PT_LOAD (PF_R | PF_X) — trampoline + PVH note + 75,205 B Lean-proved kernels (16 kernels!)
+    let ph0 = 64usize;
+    write_u32_le(&mut elf, ph0, PT_LOAD);
+    write_u32_le(&mut elf, ph0 + 4, PF_R | PF_X);
+    write_u64_le(&mut elf, ph0 + 8, RX_LOAD_FILE_OFFSET);
+    write_u64_le(&mut elf, ph0 + 16, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, ph0 + 24, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, ph0 + 32, NOS10_RX_LOAD_SIZE as u64);
+    write_u64_le(&mut elf, ph0 + 40, NOS10_RX_LOAD_SIZE as u64);
+    write_u64_le(&mut elf, ph0 + 48, PAGE_SIZE as u64);
+
+    // PHDR 1: PT_LOAD (PF_R | PF_W) — page tables + GDT/IDT + config + BSS + guard + stack
+    let ph1 = ph0 + 56;
+    write_u32_le(&mut elf, ph1, PT_LOAD);
+    write_u32_le(&mut elf, ph1 + 4, PF_R | PF_W);
+    write_u64_le(&mut elf, ph1 + 8, NOS10_RW_LOAD_FILE_OFFSET);
+    write_u64_le(&mut elf, ph1 + 16, NOS10_RW_LOAD_VADDR);
+    write_u64_le(&mut elf, ph1 + 24, NOS10_RW_LOAD_VADDR);
+    write_u64_le(&mut elf, ph1 + 32, NOS10_RW_LOAD_FILESZ as u64);
+    write_u64_le(&mut elf, ph1 + 40, NOS10_RW_LOAD_MEMSZ as u64);
+    write_u64_le(&mut elf, ph1 + 48, PAGE_SIZE as u64);
+
+    // PHDR 2: PT_NOTE (PF_R) — XEN_ELFNOTE_PHYS32_ENTRY
+    let ph2 = ph1 + 56;
+    write_u32_le(&mut elf, ph2, PT_NOTE);
+    write_u32_le(&mut elf, ph2 + 4, PF_R);
+    write_u64_le(&mut elf, ph2 + 8, PVH_NOTE_FILE_OFFSET);
+    write_u64_le(&mut elf, ph2 + 16, PVH_NOTE_VADDR);
+    write_u64_le(&mut elf, ph2 + 24, PVH_NOTE_VADDR);
+    write_u64_le(&mut elf, ph2 + 32, PVH_NOTE_SIZE as u64);
+    write_u64_le(&mut elf, ph2 + 40, PVH_NOTE_SIZE as u64);
+    write_u64_le(&mut elf, ph2 + 48, 4);
+
+    // PT_LOAD[0] RX payload: int3 trap sled, then trampoline + PVH note + all 9 Lean-proved kernel slots
+    let rx_start = RX_LOAD_FILE_OFFSET as usize;
+    let rx_end = rx_start + NOS10_RX_LOAD_SIZE;
+    elf[rx_start..rx_end].fill(0xcc);
+    elf[rx_start..rx_start + p.trampoline.len()].copy_from_slice(p.trampoline);
+
+    let note_off = PVH_NOTE_FILE_OFFSET as usize;
+    write_u32_le(&mut elf, note_off, 4);
+    write_u32_le(&mut elf, note_off + 4, 4);
+    write_u32_le(&mut elf, note_off + 8, XEN_ELFNOTE_PHYS32_ENTRY);
+    elf[note_off + 12..note_off + 16].copy_from_slice(XEN_NOTE_OWNER);
+    write_u32_le(&mut elf, note_off + 16, RX_LOAD_VADDR as u32);
+
+    for (off_in_rx, bytes) in [
+        (KERNEL_TEXT_OFFSET_IN_RX, p.verified_kernel),
+        (NOS4_NET_FRAME_OFFSET_IN_RX, p.net_frame_kernel),
+        (NOS4_BLK_RING_OFFSET_IN_RX, p.blk_ring_kernel),
+        (NOS7_BLAKE3_AUTH_OFFSET_IN_RX, p.blake3_auth_kernel),
+        (NOS7_CAP_POLICY_OFFSET_IN_RX, p.cap_policy_kernel),
+        (NOS7_SMP_SCHED_CODE_OFFSET_IN_RX, p.smp_sched_kernel),
+        (NOS10_AEAD_CHACHA_OFFSET_IN_RX, p.aead_chacha_kernel),
+        (NOS10_MERKLE_CAFS_OFFSET_IN_RX, p.merkle_cafs_kernel),
+        (NOS10_GOSSIP_PEER_OFFSET_IN_RX, p.gossip_peer_kernel),
+    ] {
+        let dst = rx_start + off_in_rx;
+        elf[dst..dst + bytes.len()].copy_from_slice(bytes);
+    }
+
+    let rw_start = NOS10_RW_LOAD_FILE_OFFSET as usize;
+    let rw_end = rw_start + NOS10_RW_LOAD_FILESZ;
+    populate_nos10_static_wx_page_tables_gdt_idt_cfg(
+        &mut elf[rw_start..rw_end],
+        p.idt_stubs_off,
+        p.cfg_page,
+    );
+
+    Ok(elf)
+}
+
+/// Fail-closed post-emission loader-view, W^X, 9-slot (16-kernel) BLAKE3, and 64-bit IDT self-audit for NOS-10.
+fn audit_nos10_pvh_elf(elf_bytes: &[u8], p: &Nos10ElfPayloads<'_>) -> Result<(), CallError> {
+    if elf_bytes.len() < 64
+        || elf_bytes[0..4] != ELF_MAGIC
+        || elf_bytes[4] != ELFCLASS64
+        || elf_bytes[5] != ELFDATA2LSB
+        || elf_bytes[6] != EV_CURRENT
+        || read_u16_le(elf_bytes, 16)? != ET_EXEC
+        || read_u16_le(elf_bytes, 18)? != EM_X86_64
+        || read_u64_le(elf_bytes, 24)? != RX_LOAD_VADDR
+    {
+        return Err(CallError::new(
+            "E_PURE_OS_ELF_AUDIT",
+            "invalid NOS-10 ELF64 header",
+        ));
+    }
+
+    let phoff = read_u64_le(elf_bytes, 32)? as usize;
+    let phentsize = read_u16_le(elf_bytes, 54)? as usize;
+    let phnum = read_u16_le(elf_bytes, 56)? as usize;
+    if phentsize != 56 || phnum != 3 {
+        return Err(CallError::new(
+            "E_PURE_OS_ELF_AUDIT",
+            "unexpected NOS-10 program header count",
+        ));
+    }
+
+    let mut rx_file_off: Option<usize> = None;
+    let mut rw_file_off: Option<usize> = None;
+    let mut pvh_entry32: Option<u32> = None;
+
+    for idx in 0..phnum {
+        let base = phoff + idx * phentsize;
+        let p_type = read_u32_le(elf_bytes, base)?;
+        let p_flags = read_u32_le(elf_bytes, base + 4)?;
+        let p_offset = read_u64_le(elf_bytes, base + 8)?;
+        let p_vaddr = read_u64_le(elf_bytes, base + 16)?;
+        let p_paddr = read_u64_le(elf_bytes, base + 24)?;
+        let p_filesz = read_u64_le(elf_bytes, base + 32)?;
+        let p_memsz = read_u64_le(elf_bytes, base + 40)?;
+        let file_end = (p_offset as usize)
+            .checked_add(p_filesz as usize)
+            .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "segment range overflow"))?;
+        if file_end > elf_bytes.len() {
+            return Err(CallError::new(
+                "E_PURE_OS_ELF_AUDIT",
+                "NOS-10 segment exceeds ELF bounds",
+            ));
+        }
+
+        match p_type {
+            PT_LOAD => {
+                if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                    return Err(CallError::new(
+                        "E_PURE_OS_WX_VIOLATION",
+                        format!("NOS-10 PT_LOAD[{idx}] violates W^X"),
+                    ));
+                }
+                if p_vaddr != p_paddr || p_memsz < p_filesz {
+                    return Err(CallError::new(
+                        "E_PURE_OS_ELF_AUDIT",
+                        format!("NOS-10 PT_LOAD[{idx}] failed identity/size check"),
+                    ));
+                }
+                if (p_flags & PF_X) != 0 && p_vaddr == RX_LOAD_VADDR {
+                    rx_file_off = Some(p_offset as usize);
+                } else if (p_flags & PF_W) != 0 && p_vaddr == NOS10_PML4_VADDR {
+                    rw_file_off = Some(p_offset as usize);
+                }
+            }
+            PT_NOTE => {
+                let note = &elf_bytes[p_offset as usize..file_end];
+                if note.len() >= 20
+                    && read_u32_le(note, 0)? == 4
+                    && read_u32_le(note, 4)? == 4
+                    && read_u32_le(note, 8)? == XEN_ELFNOTE_PHYS32_ENTRY
+                    && &note[12..16] == XEN_NOTE_OWNER
+                {
+                    pvh_entry32 = Some(read_u32_le(note, 16)?);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if pvh_entry32 != Some(RX_LOAD_VADDR as u32) {
+        return Err(CallError::new(
+            "E_PURE_OS_MISSING_PVH_NOTE",
+            "missing or invalid NOS-10 XEN_ELFNOTE_PHYS32_ENTRY",
+        ));
+    }
+
+    let rx_off = rx_file_off
+        .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "missing NOS-10 RX segment"))?;
+    let rw_off = rw_file_off
+        .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "missing NOS-10 RW segment"))?;
+
+    // Verify all 9 Lean-proved kernel slots (16 kernels total = 75,205 B) & BLAKE3 digests inside PT_LOAD[0]
+    let checks: [(&str, usize, &[u8], &str); 9] = [
+        (
+            "os_pure_kernel",
+            KERNEL_TEXT_OFFSET_IN_RX,
+            p.verified_kernel,
+            EXPECTED_PURE_OS_RAW_LINKED_TEXT_BLAKE3,
+        ),
+        (
+            "os_net_frame",
+            NOS4_NET_FRAME_OFFSET_IN_RX,
+            p.net_frame_kernel,
+            EXPECTED_OS_NET_FRAME_RAW_TEXT_BLAKE3,
+        ),
+        (
+            "os_virtio_blk_ring",
+            NOS4_BLK_RING_OFFSET_IN_RX,
+            p.blk_ring_kernel,
+            EXPECTED_OS_VIRTIO_BLK_RING_RAW_TEXT_BLAKE3,
+        ),
+        (
+            "os_blake3_auth",
+            NOS7_BLAKE3_AUTH_OFFSET_IN_RX,
+            p.blake3_auth_kernel,
+            EXPECTED_OS_BLAKE3_AUTH_RAW_TEXT_BLAKE3,
+        ),
+        (
+            "os_cap_policy",
+            NOS7_CAP_POLICY_OFFSET_IN_RX,
+            p.cap_policy_kernel,
+            EXPECTED_OS_CAP_POLICY_RAW_TEXT_BLAKE3,
+        ),
+        (
+            "os_smp_sched",
+            NOS7_SMP_SCHED_CODE_OFFSET_IN_RX,
+            p.smp_sched_kernel,
+            EXPECTED_OS_SMP_SCHED_RAW_TEXT_BLAKE3,
+        ),
+        (
+            "os_aead_chacha",
+            NOS10_AEAD_CHACHA_OFFSET_IN_RX,
+            p.aead_chacha_kernel,
+            EXPECTED_OS_AEAD_CHACHA_RAW_TEXT_BLAKE3,
+        ),
+        (
+            "os_merkle_cafs",
+            NOS10_MERKLE_CAFS_OFFSET_IN_RX,
+            p.merkle_cafs_kernel,
+            EXPECTED_OS_MERKLE_CAFS_RAW_TEXT_BLAKE3,
+        ),
+        (
+            "os_gossip_peer",
+            NOS10_GOSSIP_PEER_OFFSET_IN_RX,
+            p.gossip_peer_kernel,
+            EXPECTED_OS_GOSSIP_PEER_RAW_TEXT_BLAKE3,
+        ),
+    ];
+    for (name, off_in_rx, expected, expected_b3) in checks {
+        let start = rx_off + off_in_rx;
+        let payload = &elf_bytes[start..start + expected.len()];
+        if payload != expected || blake3::hash(payload).to_hex().as_str() != expected_b3 {
+            return Err(CallError::new(
+                "E_PURE_OS_PAYLOAD_MISMATCH",
+                format!("NOS-10 {name} payload or BLAKE3 mismatch in PT_LOAD[0]"),
+            ));
+        }
+    }
+
+    // Verify static 4 KiB W^X PTEs + P=0 stack guard page
+    let pt_off = rw_off + 3 * PAGE_SIZE;
+    for i in 0..NOS10_RX_LOAD_PAGES {
+        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
+        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) != 0 || (pte & PTE_NX) != 0 {
+            return Err(CallError::new(
+                "E_PURE_OS_PAGETABLE_WX",
+                format!("NOS-10 RX page {i} PTE 0x{pte:016x} failed strict P=1,RW=0,NX=0"),
+            ));
+        }
+    }
+    for i in NOS10_RX_LOAD_PAGES..NOS10_STACK_GUARD_PAGE_IDX {
+        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
+        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) == 0 || (pte & PTE_NX) == 0 {
+            return Err(CallError::new(
+                "E_PURE_OS_PAGETABLE_WX",
+                format!("NOS-10 RW page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1"),
+            ));
+        }
+    }
+    let guard_pte = read_u64_le(elf_bytes, pt_off + NOS10_STACK_GUARD_PAGE_IDX * 8)?;
+    if (guard_pte & PTE_PRESENT) != 0 {
+        return Err(CallError::new(
+            "E_PURE_OS_GUARD_PAGE",
+            format!("NOS-10 stack guard page PTE 0x{guard_pte:016x} MUST be unmapped (P=0)"),
+        ));
+    }
+    for i in (NOS10_STACK_GUARD_PAGE_IDX + 1)..(NOS10_RX_LOAD_PAGES + NOS10_RW_LOAD_MEM_PAGES) {
+        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
+        if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) == 0 || (pte & PTE_NX) == 0 {
+            return Err(CallError::new(
+                "E_PURE_OS_PAGETABLE_WX",
+                format!("NOS-10 stack page {i} PTE 0x{pte:016x} failed strict P=1,RW=1,NX=1"),
+            ));
+        }
+    }
+
+    // Verify all 32 64-bit IDT gates
+    let idt_off = rw_off + 4 * PAGE_SIZE + 0x100;
+    for vec in 0..NOS4_IDT_VECTORS {
+        let gate = idt_off + vec * 16;
+        let lo = u64::from(read_u16_le(elf_bytes, gate)?);
+        let sel = read_u16_le(elf_bytes, gate + 2)?;
+        let attr = elf_bytes[gate + 5];
+        let mid = u64::from(read_u16_le(elf_bytes, gate + 6)?);
+        let hi = u64::from(read_u32_le(elf_bytes, gate + 8)?);
+        let target = lo | (mid << 16) | (hi << 32);
+        let expected_target = RX_LOAD_VADDR + (p.idt_stubs_off + nos4_idt_stub_delta(vec)) as u64;
+        if sel != 0x0008 || attr != 0x8e || target != expected_target {
+            return Err(CallError::new(
+                "E_PURE_OS_IDT_AUDIT",
+                format!(
+                    "NOS-10 IDT vector {vec} invalid (sel=0x{sel:x}, attr=0x{attr:x}, target=0x{target:x})"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// 4E. Zero-C11 Bare-Metal UEFI PE32+ Emitter (`--uefi`)
+// ============================================================================
+
+/// Assemble position-independent x86-64 UEFI `efi_main(rcx=ImageHandle, rdx=SystemTable) -> EFI_STATUS`
+/// (MS x64 ABI -> System V AMD64 ABI bridge) calling the embedded `41,219 B` Lean-proved
+/// `os_pure_kernel_step` at `.text + 0x100` (`RVA 0x1100`) with `.data` `os_world` + `io_buf`.
+pub fn assemble_uefi_efi_main() -> Result<Vec<u8>, CallError> {
+    let mut code = Vec::with_capacity(64);
+    // Prologue: save MS x64 callee-saved rdi, rsi + 32 B shadow space + 8 B alignment (total 56 B -> rsp 16B aligned)
+    // push rdi (57); push rsi (56); sub rsp, 40 (48 83 ec 28)
+    code.extend_from_slice(&[0x57, 0x56, 0x48, 0x83, 0xec, 0x28]);
+
+    // lea rdi, [rip + disp32] -> &os_world at UEFI_DATA_RVA
+    let next_rva_rdi = UEFI_TEXT_RVA + (code.len() as u32) + 7;
+    let disp_rdi = (UEFI_DATA_RVA as i64 - next_rva_rdi as i64) as i32;
+    code.extend_from_slice(&[0x48, 0x8d, 0x3d]);
+    code.extend_from_slice(&disp_rdi.to_le_bytes());
+
+    // lea rsi, [rip + disp32] -> &io_buf at UEFI_DATA_RVA + 16384
+    let next_rva_rsi = UEFI_TEXT_RVA + (code.len() as u32) + 7;
+    let disp_rsi = ((UEFI_DATA_RVA + 16_384) as i64 - next_rva_rsi as i64) as i32;
+    code.extend_from_slice(&[0x48, 0x8d, 0x35]);
+    code.extend_from_slice(&disp_rsi.to_le_bytes());
+
+    // xor edx, edx (op = 0 BOOT_INIT); xor ecx, ecx (arg = 0)
+    code.extend_from_slice(&[0x31, 0xd2, 0x31, 0xc9]);
+
+    // call rel32 -> UEFI_KERNEL_RVA (`os_pure_kernel_step`)
+    let next_rva_call = UEFI_TEXT_RVA + (code.len() as u32) + 5;
+    let rel_call = (UEFI_KERNEL_RVA as i64 - next_rva_call as i64) as i32;
+    code.push(0xe8);
+    code.extend_from_slice(&rel_call.to_le_bytes());
+
+    // xor eax, eax (EFI_SUCCESS = 0); add rsp, 40; pop rsi; pop rdi; ret
+    code.extend_from_slice(&[0x31, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0x5e, 0x5f, 0xc3]);
+
+    if code.len() > UEFI_KERNEL_OFFSET_IN_TEXT {
+        return Err(CallError::new(
+            "E_PURE_OS_UEFI_LAYOUT",
+            "UEFI efi_main exceeds 256 B stub slot",
+        ));
+    }
+    Ok(code)
+}
+
+/// Emit a spec-valid, strict W^X x86-64 UEFI PE32+ executable (`*.efi`) directly in pure Rust
+/// (**0 C11, 0 Clang, 0 `lld-link`**) embedding the `41,219 B` Lean-proved `os_pure_kernel_step`.
+pub fn emit_uefi_pe32_plus(efi_main: &[u8], verified_kernel: &[u8]) -> Result<Vec<u8>, CallError> {
+    if efi_main.len() > UEFI_KERNEL_OFFSET_IN_TEXT {
+        return Err(CallError::new(
+            "E_PURE_OS_UEFI_LAYOUT",
+            "efi_main exceeds 0x100 slot",
+        ));
+    }
+    if verified_kernel.len() != EXPECTED_PURE_OS_KERNEL_LEN {
+        return Err(CallError::new(
+            "E_PURE_OS_UEFI_LAYOUT",
+            format!(
+                "verified kernel len {} != expected {}",
+                verified_kernel.len(),
+                EXPECTED_PURE_OS_KERNEL_LEN
+            ),
+        ));
+    }
+
+    let mut pe = vec![0u8; UEFI_PE_TOTAL_BYTES];
+
+    // 1. DOS Header (0x00..0x40): "MZ" + e_lfanew = 0x80
+    write_u16_le(&mut pe, 0x00, UEFI_PE_DOS_MAGIC);
+    write_u32_le(&mut pe, 0x3c, UEFI_PE_LFANEW);
+
+    // 2. PE Signature (0x80..0x84): "PE\0\0"
+    let pe_off = UEFI_PE_LFANEW as usize;
+    pe[pe_off..pe_off + 4].copy_from_slice(&UEFI_PE_SIGNATURE);
+
+    // 3. COFF File Header (0x84..0x98, 20 B)
+    let coff = pe_off + 4;
+    write_u16_le(&mut pe, coff, UEFI_COFF_MACHINE_AMD64); // Machine = AMD64
+    write_u16_le(&mut pe, coff + 2, 2); // NumberOfSections = 2 (.text, .data)
+    write_u32_le(&mut pe, coff + 4, 0); // TimeDateStamp = 0 (deterministic)
+    write_u32_le(&mut pe, coff + 8, 0); // PointerToSymbolTable
+    write_u32_le(&mut pe, coff + 12, 0); // NumberOfSymbols
+    write_u16_le(&mut pe, coff + 16, 240); // SizeOfOptionalHeader = 240 (PE32+ + 16 data dirs)
+    write_u16_le(&mut pe, coff + 18, UEFI_COFF_CHARACTERISTICS);
+
+    // 4. Optional Header PE32+ (0x98..0x188, 240 B)
+    let opt = coff + 20;
+    write_u16_le(&mut pe, opt, UEFI_OPT_MAGIC_PE32_PLUS); // Magic = 0x020B
+    pe[opt + 2] = 1; // MajorLinkerVersion
+    pe[opt + 3] = 0; // MinorLinkerVersion
+    write_u32_le(&mut pe, opt + 4, UEFI_TEXT_RAW_SIZE); // SizeOfCode
+    write_u32_le(&mut pe, opt + 8, UEFI_DATA_RAW_SIZE); // SizeOfInitializedData
+    write_u32_le(&mut pe, opt + 12, 0); // SizeOfUninitializedData
+    write_u32_le(&mut pe, opt + 16, UEFI_TEXT_RVA); // AddressOfEntryPoint = 0x1000
+    write_u32_le(&mut pe, opt + 20, UEFI_TEXT_RVA); // BaseOfCode = 0x1000
+    write_u64_le(&mut pe, opt + 24, UEFI_IMAGE_BASE); // ImageBase
+    write_u32_le(&mut pe, opt + 32, UEFI_SECTION_ALIGNMENT); // SectionAlignment = 4096
+    write_u32_le(&mut pe, opt + 36, UEFI_FILE_ALIGNMENT); // FileAlignment = 512
+    write_u16_le(&mut pe, opt + 44, 1); // MajorImageVersion
+    write_u32_le(&mut pe, opt + 56, UEFI_SIZE_OF_IMAGE); // SizeOfImage
+    write_u32_le(&mut pe, opt + 60, UEFI_SIZE_OF_HEADERS); // SizeOfHeaders = 512
+    write_u32_le(&mut pe, opt + 64, 0); // CheckSum
+    write_u16_le(&mut pe, opt + 68, UEFI_SUBSYSTEM_EFI_APPLICATION); // Subsystem = 10 EFI_APPLICATION
+    write_u16_le(&mut pe, opt + 70, 0x0100); // DllCharacteristics = NX_COMPAT
+    write_u64_le(&mut pe, opt + 72, 0x10000); // SizeOfStackReserve
+    write_u64_le(&mut pe, opt + 80, 0x4000); // SizeOfStackCommit
+    write_u64_le(&mut pe, opt + 88, 0x10000); // SizeOfHeapReserve
+    write_u64_le(&mut pe, opt + 96, 0x1000); // SizeOfHeapCommit
+    write_u32_le(&mut pe, opt + 104, 0); // LoaderFlags
+    write_u32_le(&mut pe, opt + 108, 16); // NumberOfRvaAndSizes = 16
+
+    // 5. Section Headers (0x188..0x1D8, 2 * 40 B)
+    let sh0 = opt + 240;
+    pe[sh0..sh0 + 8].copy_from_slice(b".text\0\0\0");
+    write_u32_le(&mut pe, sh0 + 8, UEFI_TEXT_VSIZE);
+    write_u32_le(&mut pe, sh0 + 12, UEFI_TEXT_RVA);
+    write_u32_le(&mut pe, sh0 + 16, UEFI_TEXT_RAW_SIZE);
+    write_u32_le(&mut pe, sh0 + 20, UEFI_TEXT_RAW_OFFSET);
+    write_u32_le(&mut pe, sh0 + 36, UEFI_SCN_TEXT_CHARS); // CODE | EXECUTE | READ (NO WRITE!)
+
+    let sh1 = sh0 + 40;
+    pe[sh1..sh1 + 8].copy_from_slice(b".data\0\0\0");
+    write_u32_le(&mut pe, sh1 + 8, UEFI_DATA_VSIZE);
+    write_u32_le(&mut pe, sh1 + 12, UEFI_DATA_RVA);
+    write_u32_le(&mut pe, sh1 + 16, UEFI_DATA_RAW_SIZE);
+    write_u32_le(&mut pe, sh1 + 20, UEFI_DATA_RAW_OFFSET);
+    write_u32_le(&mut pe, sh1 + 36, UEFI_SCN_DATA_CHARS); // INITIALIZED_DATA | READ | WRITE (NO EXECUTE!)
+
+    // 6. `.text` raw section: int3 trap sled + efi_main at +0x000 + Lean-proved os_pure_kernel_step at +0x100
+    let text_start = UEFI_TEXT_RAW_OFFSET as usize;
+    let text_end = text_start + UEFI_TEXT_RAW_SIZE as usize;
+    pe[text_start..text_end].fill(0xcc);
+    pe[text_start..text_start + efi_main.len()].copy_from_slice(efi_main);
+    let kern_start = text_start + UEFI_KERNEL_OFFSET_IN_TEXT;
+    pe[kern_start..kern_start + verified_kernel.len()].copy_from_slice(verified_kernel);
+
+    // 7. `.data` raw section: zero-initialized os_world (16 KiB) + io_buf (4 KiB)
+    Ok(pe)
+}
+
+/// Fail-closed PE32+ header, strict W^X, and embedded Lean-proved kernel BLAKE3 self-audit for `--uefi`.
+pub fn audit_uefi_pe32_plus(pe: &[u8], expected_kernel: &[u8]) -> Result<(), CallError> {
+    if pe.len() < UEFI_SIZE_OF_HEADERS as usize {
+        return Err(CallError::new(
+            "E_PURE_OS_UEFI_AUDIT",
+            "UEFI PE32+ image truncated",
+        ));
+    }
+    if read_u16_le(pe, 0x00)? != UEFI_PE_DOS_MAGIC {
+        return Err(CallError::new(
+            "E_PURE_OS_UEFI_AUDIT",
+            "invalid DOS MZ magic",
+        ));
+    }
+    let lfanew = read_u32_le(pe, 0x3c)? as usize;
+    if lfanew != UEFI_PE_LFANEW as usize || pe[lfanew..lfanew + 4] != UEFI_PE_SIGNATURE {
+        return Err(CallError::new(
+            "E_PURE_OS_UEFI_AUDIT",
+            "invalid e_lfanew or PE signature",
+        ));
+    }
+
+    let coff = lfanew + 4;
+    let machine = read_u16_le(pe, coff)?;
+    let num_sections = read_u16_le(pe, coff + 2)? as usize;
+    let opt_size = read_u16_le(pe, coff + 16)? as usize;
+    let chars = read_u16_le(pe, coff + 18)?;
+    if machine != UEFI_COFF_MACHINE_AMD64
+        || num_sections != 2
+        || opt_size != 240
+        || chars != UEFI_COFF_CHARACTERISTICS
+    {
+        return Err(CallError::new(
+            "E_PURE_OS_UEFI_AUDIT",
+            "invalid COFF AMD64 header",
+        ));
+    }
+
+    let opt = coff + 20;
+    let magic = read_u16_le(pe, opt)?;
+    let entry_rva = read_u32_le(pe, opt + 16)?;
+    let sec_align = read_u32_le(pe, opt + 32)?;
+    let file_align = read_u32_le(pe, opt + 36)?;
+    let subsystem = read_u16_le(pe, opt + 68)?;
+    if magic != UEFI_OPT_MAGIC_PE32_PLUS
+        || entry_rva != UEFI_TEXT_RVA
+        || sec_align != UEFI_SECTION_ALIGNMENT
+        || file_align != UEFI_FILE_ALIGNMENT
+        || subsystem != UEFI_SUBSYSTEM_EFI_APPLICATION
+    {
+        return Err(CallError::new(
+            "E_PURE_OS_UEFI_AUDIT",
+            "invalid PE32+ Optional Header or non-EFI_APPLICATION subsystem",
+        ));
+    }
+
+    let mut text_raw_off: Option<usize> = None;
+    let mut saw_data = false;
+    for idx in 0..num_sections {
+        let sh = opt + opt_size + idx * 40;
+        let name = &pe[sh..sh + 8];
+        let raw_size = read_u32_le(pe, sh + 16)? as usize;
+        let raw_ptr = read_u32_le(pe, sh + 20)? as usize;
+        let scn_chars = read_u32_le(pe, sh + 36)?;
+
+        if raw_ptr
+            .checked_add(raw_size)
+            .is_none_or(|end| end > pe.len())
+        {
+            return Err(CallError::new(
+                "E_PURE_OS_UEFI_AUDIT",
+                "PE32+ section exceeds image bounds",
+            ));
+        }
+        // Strict W^X across every section!
+        if (scn_chars & (UEFI_SCN_MEM_WRITE | UEFI_SCN_MEM_EXECUTE))
+            == (UEFI_SCN_MEM_WRITE | UEFI_SCN_MEM_EXECUTE)
+        {
+            return Err(CallError::new(
+                "E_PURE_OS_UEFI_WX_VIOLATION",
+                format!("PE32+ section {idx} violates strict W^X"),
+            ));
+        }
+        if name == b".text\0\0\0" {
+            if scn_chars != UEFI_SCN_TEXT_CHARS {
+                return Err(CallError::new(
+                    "E_PURE_OS_UEFI_WX_VIOLATION",
+                    ".text section must be strictly CODE | EXECUTE | READ (no WRITE)",
+                ));
+            }
+            text_raw_off = Some(raw_ptr);
+        } else if name == b".data\0\0\0" {
+            if scn_chars != UEFI_SCN_DATA_CHARS {
+                return Err(CallError::new(
+                    "E_PURE_OS_UEFI_WX_VIOLATION",
+                    ".data section must be strictly INITIALIZED_DATA | READ | WRITE (no EXECUTE)",
+                ));
+            }
+            saw_data = true;
+        }
+    }
+
+    let text_off = text_raw_off
+        .ok_or_else(|| CallError::new("E_PURE_OS_UEFI_AUDIT", "missing .text section"))?;
+    if !saw_data {
+        return Err(CallError::new(
+            "E_PURE_OS_UEFI_AUDIT",
+            "missing .data section",
+        ));
+    }
+
+    let kern_start = text_off + UEFI_KERNEL_OFFSET_IN_TEXT;
+    let payload = &pe[kern_start..kern_start + expected_kernel.len()];
+    if payload != expected_kernel
+        || blake3::hash(payload).to_hex().as_str() != EXPECTED_PURE_OS_RAW_LINKED_TEXT_BLAKE3
+    {
+        return Err(CallError::new(
+            "E_PURE_OS_PAYLOAD_MISMATCH",
+            "UEFI PE32+ .text os_pure_kernel_step payload or BLAKE3 mismatch",
+        ));
+    }
+
+    Ok(())
+}
+
+// ============================================================================
 // 5. Public Entrypoints
 // ============================================================================
 
@@ -4887,6 +6762,9 @@ pub fn build_pure_noble_os_image() -> Result<CompiledPureNobleOsImage, CallError
         blake3_auth_kernel_bytes: None,
         cap_policy_kernel_bytes: None,
         smp_sched_kernel_bytes: None,
+        aead_chacha_kernel_bytes: None,
+        merkle_cafs_kernel_bytes: None,
+        gossip_peer_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
         elf_blake3,
@@ -4938,6 +6816,9 @@ pub fn build_pure_noble_os_virtio_image() -> Result<CompiledPureNobleOsImage, Ca
         blake3_auth_kernel_bytes: None,
         cap_policy_kernel_bytes: None,
         smp_sched_kernel_bytes: None,
+        aead_chacha_kernel_bytes: None,
+        merkle_cafs_kernel_bytes: None,
+        gossip_peer_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
         elf_blake3,
@@ -4995,6 +6876,9 @@ pub fn build_pure_noble_os_nos7_image() -> Result<CompiledPureNobleOsImage, Call
         blake3_auth_kernel_bytes: Some(nos7_extra.blake3_auth),
         cap_policy_kernel_bytes: Some(nos7_extra.cap_policy),
         smp_sched_kernel_bytes: Some(nos7_extra.smp_sched),
+        aead_chacha_kernel_bytes: None,
+        merkle_cafs_kernel_bytes: None,
+        gossip_peer_kernel_bytes: None,
         raw_linked_text_blake3,
         linked_text_blake3,
         elf_blake3,
@@ -5006,6 +6890,108 @@ pub fn build_pure_noble_os_nos7_image() -> Result<CompiledPureNobleOsImage, Call
         code_over_wire_wx_enabled: true,
         smp_sched_enabled: true,
         idt_vectors: NOS4_IDT_VECTORS,
+        callees,
+    })
+}
+
+/// Compile all 16 verified Pure Noble OS kernels (`75,205 B` Lean-proved machine code) and assemble
+/// the NOS-10 zero-C11, zero-Clang, zero-`ld.lld` PVH ELF64 image with Boot RX self-hash, 4-core SMP,
+/// live ChaCha20-AEAD (`aead`), live Merkle-Tree CoW CAFS (`merkle`), and live Multi-ISA Gossip (`gossip`).
+pub fn build_pure_noble_os_nos10_image() -> Result<CompiledPureNobleOsImage, CallError> {
+    let (verified_kernel_bytes, raw_linked_text_blake3, linked_text_blake3, mut callees) =
+        compile_pure_os_kernel_bytes()?;
+    let (net_frame_bytes, net_summary, blk_ring_bytes, blk_summary) = compile_nos4_extra_kernels()?;
+    let nos7_extra = compile_nos7_extra_kernels()?;
+    let nos10_extra = compile_nos10_extra_kernels()?;
+    callees.push(net_summary);
+    callees.push(blk_summary);
+    callees.push(nos7_extra.blake3_auth_summary);
+    callees.push(nos7_extra.cap_policy_summary);
+    callees.push(nos7_extra.smp_sched_summary);
+    callees.push(nos10_extra.aead_chacha_summary);
+    callees.push(nos10_extra.merkle_cafs_summary);
+    callees.push(nos10_extra.gossip_peer_summary);
+
+    let (cfg_page, strs) = build_nos10_config_page(&verified_kernel_bytes)?;
+    let (trampoline_bytes, idt_stubs_off) = assemble_nos10_trampoline(&strs)?;
+    let payloads = Nos10ElfPayloads {
+        trampoline: &trampoline_bytes,
+        verified_kernel: &verified_kernel_bytes,
+        net_frame_kernel: &net_frame_bytes,
+        blk_ring_kernel: &blk_ring_bytes,
+        blake3_auth_kernel: &nos7_extra.blake3_auth,
+        cap_policy_kernel: &nos7_extra.cap_policy,
+        smp_sched_kernel: &nos7_extra.smp_sched,
+        aead_chacha_kernel: &nos10_extra.aead_chacha,
+        merkle_cafs_kernel: &nos10_extra.merkle_cafs,
+        gossip_peer_kernel: &nos10_extra.gossip_peer,
+        cfg_page: &cfg_page,
+        idt_stubs_off,
+    };
+    let elf_bytes = emit_nos10_pvh_elf64(&payloads)?;
+    audit_nos10_pvh_elf(&elf_bytes, &payloads)?;
+    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
+
+    Ok(CompiledPureNobleOsImage {
+        elf_bytes,
+        trampoline_bytes,
+        verified_kernel_bytes,
+        net_frame_kernel_bytes: Some(net_frame_bytes),
+        blk_ring_kernel_bytes: Some(blk_ring_bytes),
+        blake3_auth_kernel_bytes: Some(nos7_extra.blake3_auth),
+        cap_policy_kernel_bytes: Some(nos7_extra.cap_policy),
+        smp_sched_kernel_bytes: Some(nos7_extra.smp_sched),
+        aead_chacha_kernel_bytes: Some(nos10_extra.aead_chacha),
+        merkle_cafs_kernel_bytes: Some(nos10_extra.merkle_cafs),
+        gossip_peer_kernel_bytes: Some(nos10_extra.gossip_peer),
+        raw_linked_text_blake3,
+        linked_text_blake3,
+        elf_blake3,
+        virtio_blk_driver_enabled: false,
+        virtio_net_mesh_enabled: false,
+        boot_rx_self_verify_enabled: true,
+        crypto_mesh_auth_enabled: true,
+        noble_core_policy_enabled: true,
+        code_over_wire_wx_enabled: false,
+        smp_sched_enabled: true,
+        idt_vectors: NOS4_IDT_VECTORS,
+        callees,
+    })
+}
+
+/// Compile the 8-kernel (`41,219 B`) Pure Noble OS kernel and emit a spec-valid, strict W^X
+/// x86-64 UEFI PE32+ executable (`*.efi`) directly in pure Rust (0 C11, 0 Clang, 0 `lld-link`).
+pub fn build_pure_noble_os_uefi_image() -> Result<CompiledPureNobleOsImage, CallError> {
+    let (verified_kernel_bytes, raw_linked_text_blake3, linked_text_blake3, callees) =
+        compile_pure_os_kernel_bytes()?;
+    let efi_main = assemble_uefi_efi_main()?;
+    let pe_bytes = emit_uefi_pe32_plus(&efi_main, &verified_kernel_bytes)?;
+    audit_uefi_pe32_plus(&pe_bytes, &verified_kernel_bytes)?;
+    let elf_blake3 = blake3::hash(&pe_bytes).to_hex().to_string();
+
+    Ok(CompiledPureNobleOsImage {
+        elf_bytes: pe_bytes,
+        trampoline_bytes: efi_main,
+        verified_kernel_bytes,
+        net_frame_kernel_bytes: None,
+        blk_ring_kernel_bytes: None,
+        blake3_auth_kernel_bytes: None,
+        cap_policy_kernel_bytes: None,
+        smp_sched_kernel_bytes: None,
+        aead_chacha_kernel_bytes: None,
+        merkle_cafs_kernel_bytes: None,
+        gossip_peer_kernel_bytes: None,
+        raw_linked_text_blake3,
+        linked_text_blake3,
+        elf_blake3,
+        virtio_blk_driver_enabled: false,
+        virtio_net_mesh_enabled: false,
+        boot_rx_self_verify_enabled: false,
+        crypto_mesh_auth_enabled: false,
+        noble_core_policy_enabled: false,
+        code_over_wire_wx_enabled: false,
+        smp_sched_enabled: false,
+        idt_vectors: 0,
         callees,
     })
 }
@@ -5028,7 +7014,7 @@ fn write_image_and_receipt(
         CallError::new(
             "E_PURE_OS_IO",
             format!(
-                "failed writing Pure Noble OS PVH ELF to {}: {e}",
+                "failed writing Pure Noble OS image to {}: {e}",
                 args.output_path.display()
             ),
         )
@@ -5039,7 +7025,10 @@ fn write_image_and_receipt(
         + img.blk_ring_kernel_bytes.as_ref().map_or(0, Vec::len)
         + img.blake3_auth_kernel_bytes.as_ref().map_or(0, Vec::len)
         + img.cap_policy_kernel_bytes.as_ref().map_or(0, Vec::len)
-        + img.smp_sched_kernel_bytes.as_ref().map_or(0, Vec::len);
+        + img.smp_sched_kernel_bytes.as_ref().map_or(0, Vec::len)
+        + img.aead_chacha_kernel_bytes.as_ref().map_or(0, Vec::len)
+        + img.merkle_cafs_kernel_bytes.as_ref().map_or(0, Vec::len)
+        + img.gossip_peer_kernel_bytes.as_ref().map_or(0, Vec::len);
     let verified_total_len = img.verified_kernel_bytes.len() + extra_len;
     let total_code = (tramp_len + verified_total_len) as f64;
     let verified_code_pct = (((verified_total_len as f64) / total_code) * 100_000.0).round() / 1000.0;
@@ -5098,7 +7087,25 @@ pub fn run_build_pure_noble_os_nos7(
     write_image_and_receipt(args, img)
 }
 
-/// Build and write the standalone Pure Noble OS PVH ELF64 binary to disk and return a structured receipt.
+/// Build and write the standalone NOS-10 16-kernel (`75,205 B`) Pure Noble OS PVH ELF64 binary to disk.
+pub fn run_build_pure_noble_os_nos10(
+    args: &BuildPureNobleOsArgs,
+) -> Result<PureNobleOsBuildReceipt, CallError> {
+    let img = build_pure_noble_os_nos10_image()?;
+    write_image_and_receipt(args, img)
+}
+
+/// Build and write the standalone zero-C11 Bare-Metal UEFI PE32+ (`*.efi`) image to disk.
+pub fn run_build_pure_noble_os_uefi(
+    args: &BuildPureNobleOsArgs,
+) -> Result<PureNobleOsBuildReceipt, CallError> {
+    let img = build_pure_noble_os_uefi_image()?;
+    write_image_and_receipt(args, img)
+}
+
+/// Build and write the standalone Pure Noble OS image to disk and return a structured receipt.
+/// - `--uefi`: Zero-C11 Bare-Metal x86-64 UEFI PE32+ (`*.efi`) image embedding `41,219 B` `os_pure_kernel_step`.
+/// - `--nos10`: 16-kernel (`75,205 B`) NOS-10 Boot RX + 4-Core SMP + Live AEAD + Merkle CoW + Gossip PVH image.
 /// - `--nos7`: 13-kernel (`62,988 B`) NOS-7 Boot RX Self-Hash + Crypto Mesh Auth + Noble Core Firewall
 ///   + Strict W^X Code-Over-Wire + 4-Core SMP PVH image.
 /// - `--virtio` / `--nos4`: 10-kernel (`48,444 B`) NOS-4 VirtIO-blk + VirtIO-net + IDT PVH image.
@@ -5106,6 +7113,12 @@ pub fn run_build_pure_noble_os_nos7(
 pub fn run_build_pure_noble_os(
     args: &BuildPureNobleOsArgs,
 ) -> Result<PureNobleOsBuildReceipt, CallError> {
+    if std::env::args().any(|a| a == "--uefi") {
+        return run_build_pure_noble_os_uefi(args);
+    }
+    if std::env::args().any(|a| a == "--nos10") {
+        return run_build_pure_noble_os_nos10(args);
+    }
     if std::env::args().any(|a| a == "--nos7") {
         return run_build_pure_noble_os_nos7(args);
     }
@@ -5344,5 +7357,131 @@ mod tests {
                 .expect_err("tampered NOS-7 kernel must fail audit");
             assert_eq!(err.code, "E_PURE_OS_PAYLOAD_MISMATCH");
         }
+    }
+
+    #[test]
+    fn builds_and_audits_nos10_16kernel_pure_noble_os_pvh_elf() {
+        let img =
+            build_pure_noble_os_nos10_image().expect("NOS-10 Pure Noble OS build must succeed");
+        let nf = img.net_frame_kernel_bytes.as_ref().expect("os_net_frame");
+        let br = img.blk_ring_kernel_bytes.as_ref().expect("os_virtio_blk_ring");
+        let auth = img.blake3_auth_kernel_bytes.as_ref().expect("os_blake3_auth");
+        let pol = img.cap_policy_kernel_bytes.as_ref().expect("os_cap_policy");
+        let smp = img.smp_sched_kernel_bytes.as_ref().expect("os_smp_sched");
+        let aead = img.aead_chacha_kernel_bytes.as_ref().expect("os_aead_chacha");
+        let merkle = img.merkle_cafs_kernel_bytes.as_ref().expect("os_merkle_cafs");
+        let gossip = img.gossip_peer_kernel_bytes.as_ref().expect("os_gossip_peer");
+
+        let verified_total = img.verified_kernel_bytes.len()
+            + nf.len()
+            + br.len()
+            + auth.len()
+            + pol.len()
+            + smp.len()
+            + aead.len()
+            + merkle.len()
+            + gossip.len();
+        assert_eq!(verified_total, EXPECTED_NOS10_VERIFIED_BYTES);
+        assert_eq!(verified_total, 75_205);
+        assert_eq!(img.callees.len() + 1, 16);
+        assert!(img.boot_rx_self_verify_enabled);
+        assert!(img.smp_sched_enabled);
+        assert!(
+            img.trampoline_bytes.len() <= MAX_NOS7_TRAMPOLINE_BYTES,
+            "NOS-10 trampoline {} B exceeds {} B budget",
+            img.trampoline_bytes.len(),
+            MAX_NOS7_TRAMPOLINE_BYTES
+        );
+        let verified_pct =
+            (verified_total as f64) / ((verified_total + img.trampoline_bytes.len()) as f64) * 100.0;
+        assert!(
+            verified_pct > 96.0,
+            "NOS-10 verified code ratio {verified_pct:.3}% must exceed 96%"
+        );
+
+        // Verify direct call sites to live Ring-0 kernels
+        assert!(count_call_targets(&img.trampoline_bytes, KERNEL_TEXT_VADDR) >= 2);
+        assert!(count_call_targets(&img.trampoline_bytes, NOS7_BLAKE3_AUTH_VADDR) >= 1);
+        assert!(count_call_targets(&img.trampoline_bytes, NOS7_CAP_POLICY_VADDR) >= 1);
+        assert!(count_call_targets(&img.trampoline_bytes, NOS7_SMP_SCHED_CODE_VADDR) >= 3);
+        assert!(count_call_targets(&img.trampoline_bytes, NOS10_AEAD_CHACHA_VADDR) >= 4);
+        assert!(count_call_targets(&img.trampoline_bytes, NOS10_MERKLE_CAFS_VADDR) >= 5);
+        assert!(count_call_targets(&img.trampoline_bytes, NOS10_GOSSIP_PEER_VADDR) >= 4);
+
+        // Negative controls: tampering any of the 3 new NOS-10 kernels fails audit
+        let rx_off = RX_LOAD_FILE_OFFSET as usize;
+        let (cfg_page, strs) =
+            build_nos10_config_page(&img.verified_kernel_bytes).expect("cfg page");
+        let (_, idt_stubs_off) = assemble_nos10_trampoline(&strs).expect("reassemble");
+        let payloads = Nos10ElfPayloads {
+            trampoline: &img.trampoline_bytes,
+            verified_kernel: &img.verified_kernel_bytes,
+            net_frame_kernel: nf,
+            blk_ring_kernel: br,
+            blake3_auth_kernel: auth,
+            cap_policy_kernel: pol,
+            smp_sched_kernel: smp,
+            aead_chacha_kernel: aead,
+            merkle_cafs_kernel: merkle,
+            gossip_peer_kernel: gossip,
+            cfg_page: &cfg_page,
+            idt_stubs_off,
+        };
+        for off in [
+            NOS10_AEAD_CHACHA_OFFSET_IN_RX,
+            NOS10_MERKLE_CAFS_OFFSET_IN_RX,
+            NOS10_GOSSIP_PEER_OFFSET_IN_RX,
+        ] {
+            let mut tampered = img.elf_bytes.clone();
+            tampered[rx_off + off] ^= 0x01;
+            let err = audit_nos10_pvh_elf(&tampered, &payloads)
+                .expect_err("tampered NOS-10 kernel must fail audit");
+            assert_eq!(err.code, "E_PURE_OS_PAYLOAD_MISMATCH");
+        }
+    }
+
+    #[test]
+    fn builds_and_audits_zero_c_uefi_pe32_plus_image() {
+        let img =
+            build_pure_noble_os_uefi_image().expect("UEFI PE32+ Pure Noble OS build must succeed");
+        let pe = &img.elf_bytes;
+        assert_eq!(pe.len(), UEFI_PE_TOTAL_BYTES);
+        assert_eq!(img.verified_kernel_bytes.len(), EXPECTED_PURE_OS_KERNEL_LEN);
+        assert_eq!(
+            img.raw_linked_text_blake3,
+            EXPECTED_PURE_OS_RAW_LINKED_TEXT_BLAKE3
+        );
+        assert_eq!(&pe[0..2], b"MZ");
+        assert_eq!(read_u32_le(pe, 0x3c).expect("lfanew"), UEFI_PE_LFANEW);
+        assert_eq!(&pe[0x80..0x84], b"PE\0\0");
+        assert_eq!(read_u16_le(pe, 0x84).expect("machine"), UEFI_COFF_MACHINE_AMD64);
+        assert_eq!(read_u16_le(pe, 0x98).expect("opt magic"), UEFI_OPT_MAGIC_PE32_PLUS);
+        assert_eq!(
+            read_u16_le(pe, 0x98 + 68).expect("subsystem"),
+            UEFI_SUBSYSTEM_EFI_APPLICATION
+        );
+
+        // Negative control 1: setting W+X on .text fails strict W^X audit
+        let mut wx_text = pe.clone();
+        let sh0_chars_off = 0x188 + 36;
+        write_u32_le(&mut wx_text, sh0_chars_off, UEFI_SCN_TEXT_CHARS | UEFI_SCN_MEM_WRITE);
+        let err = audit_uefi_pe32_plus(&wx_text, &img.verified_kernel_bytes)
+            .expect_err("W+X .text must fail UEFI audit");
+        assert_eq!(err.code, "E_PURE_OS_UEFI_WX_VIOLATION");
+
+        // Negative control 2: setting W+X on .data fails strict W^X audit
+        let mut wx_data = pe.clone();
+        let sh1_chars_off = 0x188 + 40 + 36;
+        write_u32_le(&mut wx_data, sh1_chars_off, UEFI_SCN_DATA_CHARS | UEFI_SCN_MEM_EXECUTE);
+        let err = audit_uefi_pe32_plus(&wx_data, &img.verified_kernel_bytes)
+            .expect_err("W+X .data must fail UEFI audit");
+        assert_eq!(err.code, "E_PURE_OS_UEFI_WX_VIOLATION");
+
+        // Negative control 3: tampering 1 bit in embedded Lean-proved kernel fails BLAKE3 audit
+        let mut tampered_kern = pe.clone();
+        tampered_kern[UEFI_TEXT_RAW_OFFSET as usize + UEFI_KERNEL_OFFSET_IN_TEXT] ^= 0x01;
+        let err = audit_uefi_pe32_plus(&tampered_kern, &img.verified_kernel_bytes)
+            .expect_err("tampered UEFI kernel must fail BLAKE3 audit");
+        assert_eq!(err.code, "E_PURE_OS_PAYLOAD_MISMATCH");
     }
 }
