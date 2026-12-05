@@ -1,0 +1,231 @@
+{
+  "schema": "noble-os-lean-ast-refinement-receipt/v1",
+  "milestone": "NOS-R2-TRACK-2-SPEC-TO-AST-TO-X86-BYTES",
+  "title": "Pure Noble OS Zero-Gap Spec-to-AST-to-Machine-Bytes Refinement Proofs (os_cap_arena ATTENUATE, os_sip_exec HOTSWAP+MIGRATE, os_mesh_proto DELEGATE_CAP)",
+  "timestamp_utc": "2026-12-05T13:29:02.046Z",
+  "host": "aspen3",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "status": "PASS",
+  "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid-fresh",
+  "proof_module": {
+    "path": "verification/gpu-lower/proofs/NobleOsAstRefinementSem.lean",
+    "sha256": "6193273f2d4711710195ebb38b8d32d900b51c80acf4dfc8b30aae29164046fe",
+    "line_count": 2274,
+    "imports": [
+      "X86_64StoreWorldSem",
+      "NobleOsInvariantsSem"
+    ],
+    "base_closure_modules": [
+      "NobleMemSem",
+      "X86_64MemSem",
+      "X86_64LoopInv",
+      "X86_64Avx2Sem",
+      "X86_64Fnv1aSem",
+      "X86_64MemEqSem",
+      "X86_64CksumSem",
+      "X86_64RespIndexSem",
+      "X86_64CallLinkSem",
+      "X86_64StoreWorldSem",
+      "NobleOsInvariantsSem"
+    ],
+    "exported_theorem_count": 19,
+    "theorem_groups": {
+      "cap_attenuate_ast_to_x86_bytes": [
+        "NobleOsAstRefinementSem.capAttenuateProg_validated",
+        "NobleOsAstRefinementSem.capAttenuateProg_safe",
+        "NobleOsAstRefinementSem.capAttenuateProg_static_stack_bound",
+        "NobleOsAstRefinementSem.capAttenuateProg_ast_exact",
+        "NobleOsAstRefinementSem.capAttenuateProg_ast_no_escalation",
+        "NobleOsAstRefinementSem.capAttenuate_x86_bytes_no_escalation"
+      ],
+      "sip_hotswap_migrate_ast_to_x86_bytes": [
+        "NobleOsAstRefinementSem.sipHotswapMigrateProg_validated",
+        "NobleOsAstRefinementSem.sipHotswapMigrateProg_safe",
+        "NobleOsAstRefinementSem.sipHotswapMigrateProg_static_stack_bound",
+        "NobleOsAstRefinementSem.sipHotswapMigrate_ast_no_escalation",
+        "NobleOsAstRefinementSem.sipHotswapMigrate_ast_no_split_brain",
+        "NobleOsAstRefinementSem.sipHotswapMigrate_ast_trace_no_split_brain",
+        "NobleOsAstRefinementSem.sipHotswapMigrate_x86_bytes_no_split_brain"
+      ],
+      "mesh_delegate_ast_to_x86_bytes": [
+        "NobleOsAstRefinementSem.meshDelegateProg_validated",
+        "NobleOsAstRefinementSem.meshDelegateProg_safe",
+        "NobleOsAstRefinementSem.meshDelegateProg_static_stack_bound",
+        "NobleOsAstRefinementSem.meshDelegateProg_refines_spec",
+        "NobleOsAstRefinementSem.meshDelegateProg_ast_attenuated_and_hop_bounded",
+        "NobleOsAstRefinementSem.meshDelegate_x86_bytes_attenuated_and_hop_bounded"
+      ]
+    }
+  },
+  "verified_store_world_kernels": {
+    "total_compiled_x86_64_bytes": 4358,
+    "kernels": {
+      "capAttenuateProg": {
+        "source_os_kernel": "kernels/os/os_cap_arena.nssa",
+        "operation": "ATTENUATE",
+        "num_slots": 37,
+        "frame_bytes": 304,
+        "static_stack_bound_bytes": 312,
+        "compiled_x86_64_bytes": 975,
+        "compiler": "noble-lower compile-store-world"
+      },
+      "sipHotswapMigrateProg": {
+        "source_os_kernel": "kernels/os/os_sip_exec.nssa",
+        "operation": "HOTSWAP + TRANSITION_MIGRATE",
+        "num_slots": 78,
+        "frame_bytes": 624,
+        "static_stack_bound_bytes": 632,
+        "compiled_x86_64_bytes": 2694,
+        "compiler": "noble-lower compile-store-world"
+      },
+      "meshDelegateProg": {
+        "source_os_kernel": "kernels/os/os_mesh_proto.nssa",
+        "operation": "DELEGATE_CAP",
+        "num_slots": 22,
+        "frame_bytes": 176,
+        "static_stack_bound_bytes": 184,
+        "compiled_x86_64_bytes": 689,
+        "compiler": "noble-lower compile-store-world"
+      }
+    }
+  },
+  "formal_verification": {
+    "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "toolchain_sha256": {
+      "lean": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+      "leanexport": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+      "nanoda_bin": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+      "leanchecker_paranoid": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+    },
+    "base_closure_reused_cache": true,
+    "base_closure_build_ms": 0,
+    "invariants_compile_ms": 2459.2,
+    "lean_compile_ms": 14955.2,
+    "lean_warnings": 0,
+    "sorry_count": 0,
+    "native_axioms": 0,
+    "permitted_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "observed_axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "theorem_axioms": {
+      "NobleOsAstRefinementSem.capAttenuateProg_validated": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.capAttenuateProg_safe": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.capAttenuateProg_static_stack_bound": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.capAttenuateProg_ast_exact": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.capAttenuateProg_ast_no_escalation": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.capAttenuate_x86_bytes_no_escalation": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.sipHotswapMigrateProg_validated": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.sipHotswapMigrateProg_safe": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.sipHotswapMigrateProg_static_stack_bound": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.sipHotswapMigrate_ast_no_escalation": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.sipHotswapMigrate_ast_no_split_brain": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.sipHotswapMigrate_ast_trace_no_split_brain": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.sipHotswapMigrate_x86_bytes_no_split_brain": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.meshDelegateProg_validated": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.meshDelegateProg_safe": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.meshDelegateProg_static_stack_bound": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.meshDelegateProg_refines_spec": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.meshDelegateProg_ast_attenuated_and_hop_bounded": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleOsAstRefinementSem.meshDelegate_x86_bytes_attenuated_and_hop_bounded": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    },
+    "leanexport": {
+      "status": "PASS",
+      "wall_ms": 2548.4,
+      "export_lines": 1241778,
+      "export_bytes": 63750741,
+      "export_sha256": "a649b570a8c4d8d77a647a04a22b03e69ab65e9e63a0ebd35868cdb8f6119e98",
+      "exported_roots": 19
+    },
+    "nanoda_bin": {
+      "status": "PASS",
+      "ulimit_s_kb": 8192,
+      "stack_size_bytes": 8388608,
+      "unpermitted_axiom_hard_error": true,
+      "declarations_checked": 5562,
+      "wall_ms": 5425.8,
+      "stdout": "Checked 5562 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "leanchecker_paranoid_fresh": {
+      "status": "PASS",
+      "wall_ms": 224170.8
+    },
+    "proofs_dir_olean_count": 0
+  }
+}
