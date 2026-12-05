@@ -1,0 +1,280 @@
+// Round 5B Track 2: Defunctionalized Linear Continuation Tokens (`os_cont_suspend_exec`).
+//
+// Zero-stack, POD-only OS suspension, single-use linear resumption, capability-ticket
+// enforcement, owner-checked cancellation, and portable cross-ISA (x86_64 <-> wasm32)
+// 64-byte continuation token serialization check.
+//
+// Compiled straight to x86-64 ELF64 (<= 4,096 B, single 4 KiB W^X RX page) by
+// `noble-lower compile-store-world` (0 C11, 0 Clang/LLVM, 0 .ncore) and proved down
+// to exact loader-view machine bytes by `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 0 sorryAx + nanoda_bin 8 MiB stack + leanchecker-paranoid --fresh).
+// Also compiled directly from this exact source to WebAssembly 1.0 (`wasm32`) for
+// bit-identical cross-ISA suspend -> resume!
+//
+// ABI (System V AMD64 / wasm32, StoreWorld 4-arg):
+//   rdi = %tbl : u8* (2048 B, writable)   rsi = %io : u8* (64 B, writable)
+//   rdx = %op  : i64                      rcx = %arg : i64 (reserved, ignored)
+//   rax = result : i64
+//
+// `%tbl` layout (all fields little-endian u64; 64 + 16 * 64 = 1088 B used of 2048 B):
+//   [0..8)    global_generation   monotonic counter incremented on each SUSPEND
+//   [8..16)   suspended_count     currently SUSPENDED token count
+//   [16..64)  reserved (0)
+//   slot i (0..16) at 64 + i * 64 (64-byte POD token, zero pointers, zero stack):
+//     +0   status          0 = FREE, 1 = SUSPENDED, 2 = CONSUMED
+//     +8   owner_sip       owning SIP identifier
+//     +16  next_step_tag   1 = AFTER_IPC, 2 = AFTER_NVME, 3 = AFTER_TIMER, 4 = AFTER_MIGRATE
+//     +24  cap_ticket      single-use capability ticket (wiped to 0 on RESUME or CANCEL)
+//     +32  state0          defunctionalized continuation state word 0
+//     +40  state1          defunctionalized continuation state word 1
+//     +48  resume_result   computed result stored on RESUME (0 while SUSPENDED)
+//     +56  generation      unique generation tag assigned on SUSPEND
+//
+// `%io` layout (little-endian u64[8]):
+//   [0] a0, [8] a1, [16] a2, [24] a3, [32] a4, [40] r0, [48] r1, [56] r2
+//
+// Operations (`%op`):
+//   1 OP_CONT_SUSPEND:
+//       a0 = owner_sip, a1 = next_step_tag (1..4), a2 = cap_ticket, a3 = state0, a4 = state1.
+//       Invalid next_step_tag returns -2 (ERR_INVALID_OP) with zero mutation.
+//       Full table (no FREE slot) returns -65 (ERR_CONT_TABLE_FULL) with zero mutation.
+//       Otherwise allocates lowest FREE slot `token_id`, sets status := SUSPENDED (1),
+//       writes r0 (%io[40]) = generation, and returns `token_id` (0..15).
+//   2 OP_CONT_RESUME:
+//       a0 = token_id (< 16), a1 = cap_ticket, a2 = reply_val.
+//       token_id >= 16 or FREE slot returns -2.
+//       status == CONSUMED (2) fails closed with -64 (ERR_CONT_ALREADY_CONSUMED).
+//       cap_ticket mismatch fails closed with -30 (ERR_CAP_DENIED) with zero mutation.
+//       Atomically transitions status := CONSUMED (2) and wipes cap_ticket := 0 BEFORE
+//       dispatching `next_step_tag`:
+//         1 AFTER_IPC:     (state0 + reply_val) ^ state1
+//         2 AFTER_NVME:    (state0 * 31 + state1) + reply_val
+//         3 AFTER_TIMER:   (state0 ^ (state1 << 3)) + reply_val
+//         4 AFTER_MIGRATE: ((state0 + state1) ^ (reply_val * 17)) + generation
+//       Writes slot.resume_result := res and returns `res`.
+//   3 OP_CONT_CANCEL:
+//       a0 = token_id (< 16), a1 = caller_sip.
+//       token_id >= 16 or FREE slot returns -2.
+//       status == CONSUMED (2) fails closed with -64 (ERR_CONT_ALREADY_CONSUMED).
+//       owner_sip != caller_sip fails closed with -30 (ERR_CAP_DENIED).
+//       Sets status := CONSUMED (2), wipes cap_ticket := 0, returns 0.
+//   4 OP_CONT_SERIALIZE_CHECK:
+//       a0 = token_id (< 16).
+//       token_id >= 16 or FREE slot or invalid tag returns -2.
+//       status == CONSUMED (2) returns -64.
+//       Computes portable 64-bit FNV-style POD checksum over all 8 u64 slot words
+//       (zero ISA addresses!) and returns checksum.
+//   other: returns -2 (ERR_INVALID_OP) with zero mutation.
+//
+// Error codes: -2 ERR_INVALID_OP, -30 ERR_CAP_DENIED, -64 ERR_CONT_ALREADY_CONSUMED,
+//              -65 ERR_CONT_TABLE_FULL.
+//
+// Memory safety: every slot byte offset is `(idx << 6) & 0x3C0` (<= 960), and per-word
+// checksum offset is `(s_off + (k << 3)) & 0x3F8` (<= 1016), so max access is
+// `64 + 1016 + 8 = 1088 <= 2048`.
+@pre writable_const 0 2048
+@pre writable_const 1 64
+fn os_cont_suspend_exec(buf.u8 %tbl, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c15 = const 15
+  %c16 = const 16
+  %c17 = const 17
+  %c24 = const 24
+  %c31 = const 31
+  %c32 = const 32
+  %c40 = const 40
+  %m_slot = const 0x3C0
+  %m_word = const 0x3F8
+  %fnv_prime = const 0x100000001b3
+  %e_cap = const -30
+  %e_consumed = const -64
+  %e_full = const -65
+
+  // Slot field base pointers (tbl + 64 + field offset).
+  %p_status = i64.add %tbl, 64
+  %p_owner = i64.add %tbl, 72
+  %p_tag = i64.add %tbl, 80
+  %p_ticket = i64.add %tbl, 88
+  %p_s0 = i64.add %tbl, 96
+  %p_s1 = i64.add %tbl, 104
+  %p_res = i64.add %tbl, 112
+  %p_gen = i64.add %tbl, 120
+
+  // Request words.
+  %a0 = buf.load.u64 %io, %c0
+  %a1 = buf.load.u64 %io, %c8
+  %a2 = buf.load.u64 %io, %c16
+  %a3 = buf.load.u64 %io, %c24
+  %a4 = buf.load.u64 %io, %c32
+
+  // Pre-decode slot indexed by a0 for RESUME / CANCEL / SERIALIZE_CHECK.
+  %id_ok = i64.ult %a0, %c16
+  %s_sh = i64.shl %a0, %c6
+  %s_off = i64.and %s_sh, %m_slot
+  %sl_status = buf.load.u64 %p_status, %s_off
+  %sl_owner = buf.load.u64 %p_owner, %s_off
+  %sl_tag = buf.load.u64 %p_tag, %s_off
+  %sl_ticket = buf.load.u64 %p_ticket, %s_off
+  %sl_s0 = buf.load.u64 %p_s0, %s_off
+  %sl_s1 = buf.load.u64 %p_s1, %s_off
+  %sl_gen = buf.load.u64 %p_gen, %s_off
+
+  %is_cons = i64.eq %sl_status, %c2
+  %is_susp = i64.eq %sl_status, %c1
+  %sl_tag_m1 = i64.sub %sl_tag, %c1
+  %sl_tag_ok = i64.ult %sl_tag_m1, %c4
+  %sl_ready = i64.and %is_susp, %sl_tag_ok
+
+  let mut %ret = -2
+
+  // OP_CONT_SUSPEND (1)
+  %is_suspend = i64.eq %op, %c1
+  if %is_suspend {
+    // Validate next_step_tag in 1..=4 via (a1 - 1) <_u 4.
+    %tag_m1 = i64.sub %a1, %c1
+    %tag_ok = i64.ult %tag_m1, %c4
+    if %tag_ok {
+      // Find lowest FREE slot (status == 0) by scanning high-to-low.
+      let mut %free_i = 16
+      for %i in 0..%c16 {
+        %j = i64.sub %c15, %i
+        %j_sh = i64.shl %j, %c6
+        %j_off = i64.and %j_sh, %m_slot
+        %j_st = buf.load.u64 %p_status, %j_off
+        if %j_st {
+        } else {
+          %free_i = copy %j
+        }
+      }
+      %has_free = i64.ult %free_i, %c16
+      if %has_free {
+        %f_sh = i64.shl %free_i, %c6
+        %f_off = i64.and %f_sh, %m_slot
+        %g0 = buf.load.u64 %tbl, %c0
+        %g1 = i64.add %g0, %c1
+        buf.store.u64 %tbl, %c0, %g1
+        %sc0 = buf.load.u64 %tbl, %c8
+        %sc1 = i64.add %sc0, %c1
+        buf.store.u64 %tbl, %c8, %sc1
+        buf.store.u64 %p_status, %f_off, %c1
+        buf.store.u64 %p_owner, %f_off, %a0
+        buf.store.u64 %p_tag, %f_off, %a1
+        buf.store.u64 %p_ticket, %f_off, %a2
+        buf.store.u64 %p_s0, %f_off, %a3
+        buf.store.u64 %p_s1, %f_off, %a4
+        buf.store.u64 %p_res, %f_off, %c0
+        buf.store.u64 %p_gen, %f_off, %g1
+        buf.store.u64 %io, %c40, %g1
+        %ret = copy %free_i
+      } else {
+        %ret = copy %e_full
+      }
+    }
+  }
+
+  // Slot operations: OP_CONT_RESUME (2), OP_CONT_CANCEL (3), OP_CONT_SERIALIZE_CHECK (4)
+  %op_m2 = i64.sub %op, %c2
+  %is_slot_op = i64.ult %op_m2, %c3
+  %slot_valid = i64.and %is_slot_op, %id_ok
+  if %slot_valid {
+    if %is_cons {
+      %ret = copy %e_consumed
+    } else {
+      // OP_CONT_RESUME (2)
+      %is_resume = i64.eq %op, %c2
+      if %is_resume {
+        if %sl_ready {
+          %tkt_ok = i64.eq %sl_ticket, %a1
+          if %tkt_ok {
+            // Linear single-use transition: mark CONSUMED and wipe cap_ticket BEFORE dispatch.
+            buf.store.u64 %p_status, %s_off, %c2
+            buf.store.u64 %p_ticket, %s_off, %c0
+            %rsc0 = buf.load.u64 %tbl, %c8
+            %rsc1 = i64.sub %rsc0, %c1
+            buf.store.u64 %tbl, %c8, %rsc1
+
+            // Defunctionalized continuation step dispatch by `next_step_tag` (1..4).
+            let mut %res_val = 0
+            %t1 = i64.eq %sl_tag, %c1
+            if %t1 {
+              %ipc_sum = i64.add %sl_s0, %a2
+              %ipc_res = i64.xor %ipc_sum, %sl_s1
+              %res_val = copy %ipc_res
+            } else {
+              %t2 = i64.eq %sl_tag, %c2
+              if %t2 {
+                %nv_mul = i64.mul %sl_s0, %c31
+                %nv_add = i64.add %nv_mul, %sl_s1
+                %nv_res = i64.add %nv_add, %a2
+                %res_val = copy %nv_res
+              } else {
+                %t3 = i64.eq %sl_tag, %c3
+                if %t3 {
+                  %tm_sh = i64.shl %sl_s1, %c3
+                  %tm_x = i64.xor %sl_s0, %tm_sh
+                  %tm_res = i64.add %tm_x, %a2
+                  %res_val = copy %tm_res
+                } else {
+                  %mg_sum = i64.add %sl_s0, %sl_s1
+                  %mg_rep = i64.mul %a2, %c17
+                  %mg_x = i64.xor %mg_sum, %mg_rep
+                  %mg_res = i64.add %mg_x, %sl_gen
+                  %res_val = copy %mg_res
+                }
+              }
+            }
+
+            buf.store.u64 %p_res, %s_off, %res_val
+            %ret = copy %res_val
+          } else {
+            %ret = copy %e_cap
+          }
+        }
+      }
+
+      // OP_CONT_CANCEL (3)
+      %is_cancel = i64.eq %op, %c3
+      if %is_cancel {
+        if %is_susp {
+          %own_ok = i64.eq %sl_owner, %a1
+          if %own_ok {
+            buf.store.u64 %p_status, %s_off, %c2
+            buf.store.u64 %p_ticket, %s_off, %c0
+            %csc0 = buf.load.u64 %tbl, %c8
+            %csc1 = i64.sub %csc0, %c1
+            buf.store.u64 %tbl, %c8, %csc1
+            %ret = copy %c0
+          } else {
+            %ret = copy %e_cap
+          }
+        }
+      }
+
+      // OP_CONT_SERIALIZE_CHECK (4)
+      %is_ser = i64.eq %op, %c4
+      if %is_ser {
+        if %sl_ready {
+          let mut %h = 0x517cc1b727220a95
+          for %k in 0..%c8 {
+            %k_sh = i64.shl %k, %c3
+            %w_raw = i64.add %s_off, %k_sh
+            %w_off = i64.and %w_raw, %m_word
+            %w_val = buf.load.u64 %p_status, %w_off
+            %h_mul = i64.mul %h, %fnv_prime
+            %h_nxt = i64.xor %h_mul, %w_val
+            %h = copy %h_nxt
+          }
+          %ret = copy %h
+        }
+      }
+    }
+  }
+
+  ret %ret
+}

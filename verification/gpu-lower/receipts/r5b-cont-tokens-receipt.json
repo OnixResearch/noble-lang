@@ -1,0 +1,119 @@
+{
+  "schema": "noble-r5b-cont-tokens-receipt/v1",
+  "milestone": "R5B-Track2-Defunctionalized-Linear-Continuation-Tokens",
+  "status": "passed",
+  "timestamp_utc": "2026-12-05T21:22:45.610Z",
+  "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "compiler_chain": "noble-lower compile-store-world + pure-os-wasm-peer.mjs (0 C11, 0 Clang/LLVM, 0 .ncore)",
+  "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+  "kernel": {
+    "source_relpath": "kernels/os/os_cont_suspend.nssa",
+    "fn_name": "os_cont_suspend_exec",
+    "ssa_blake3": "36cb99c08643f61ad5764e00bb0dd50a42165e9efb1521fa89fbf3a29ccda753",
+    "raw_linked_text_blake3": "24373cbf21e384e98e0ef4af1db1d0eac34c7bd8ab1334dfd3d808ff62322987",
+    "linked_text_blake3": "19f7f8341f48070d8fb5d8b4474e641f8541b31d911fdf11dee8f093e29f4fc2",
+    "linked_text_len_bytes": 4011,
+    "single_4kib_wx_page": true,
+    "stmt_count": 158,
+    "frame_bytes": 912,
+    "static_stack_bound_bytes": 920,
+    "compile_wall_ms": 2.456,
+    "wasm32_bytes": 1271,
+    "wasm32_valid": true,
+    "wasm32_blake3": "dea7107df7bf8eb694e2c9d77e5c2beed0385bbabad2b49a4c6f252a5fc7474d",
+    "wasm32_compile_ms": 5.453
+  },
+  "pcc_verification": {
+    "verified": true,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "sorry_count": 0,
+    "entry_pre_nonvacuous_verified": true,
+    "inclusive_resource_verified": true,
+    "lean_ms": 10673,
+    "nanoda_passed": true,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_ms": 8430,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 286140,
+    "pcc_wall_ms": 616454.136,
+    "tamper_negative_control": {
+      "bit_flip_offset_in_text": 2005,
+      "verified": false,
+      "error_code": "E_PCC_SW_BYTES_MISMATCH",
+      "wall_ms": 10511.222
+    }
+  },
+  "silicon_fuzz_prot_none": {
+    "total_calls": 5000,
+    "hi_guard_calls": 2516,
+    "lo_guard_calls": 2484,
+    "mismatches": 0,
+    "sigsegv_count": 0,
+    "suspend_ok": 1249,
+    "resume_ok": 405,
+    "cancel_ok": 155,
+    "serialize_check_ok": 117,
+    "double_resume_or_cancel_rejected_minus64": 512,
+    "forged_ticket_or_owner_rejected_minus30": 310,
+    "table_full_rejected_minus65": 271,
+    "invalid_tag_or_op_rejected_minus2": 1981,
+    "wall_ms": 22.905
+  },
+  "cross_isa_x86_to_wasm32": {
+    "zero_stack_pod_token_bytes": 64,
+    "all_4_step_tags_bit_identical": true,
+    "double_resume_fails_closed_minus64": true,
+    "cases": [
+      {
+        "step_tag": "AFTER_IPC",
+        "pod_token_bytes": 64,
+        "checksum_hex": "0x4fdd5a965a2f8732",
+        "checksum_bit_identical": true,
+        "wasm_forged_ticket_rc": -30,
+        "resume_result_hex": "0x444444448946def0",
+        "x86_wasm_bit_identical": true,
+        "wasm_second_resume_rc": -64,
+        "cap_ticket_wiped_zero": true
+      },
+      {
+        "step_tag": "AFTER_NVME",
+        "pod_token_bytes": 64,
+        "checksum_hex": "0x97e01fd4b50fc4ef",
+        "checksum_bit_identical": true,
+        "wasm_forged_ticket_rc": -30,
+        "resume_result_hex": "0x0000000000008c01",
+        "x86_wasm_bit_identical": true,
+        "wasm_second_resume_rc": -64,
+        "cap_ticket_wiped_zero": true
+      },
+      {
+        "step_tag": "AFTER_TIMER",
+        "pod_token_bytes": 64,
+        "checksum_hex": "0x3dfad67156655f80",
+        "checksum_bit_identical": true,
+        "wasm_forged_ticket_rc": -30,
+        "resume_result_hex": "0x0000123400015180",
+        "x86_wasm_bit_identical": true,
+        "wasm_second_resume_rc": -64,
+        "cap_ticket_wiped_zero": true
+      },
+      {
+        "step_tag": "AFTER_MIGRATE",
+        "pod_token_bytes": 64,
+        "checksum_hex": "0x2c415731638ceccf",
+        "checksum_bit_identical": true,
+        "wasm_forged_ticket_rc": -30,
+        "resume_result_hex": "0x89abcdf0123454ae",
+        "x86_wasm_bit_identical": true,
+        "wasm_second_resume_rc": -64,
+        "cap_ticket_wiped_zero": true
+      }
+    ],
+    "wall_ms": 1.383
+  },
+  "total_wall_ms": 627004.323
+}
