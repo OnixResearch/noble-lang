@@ -1,0 +1,200 @@
+{
+  "schema": "goat-noble-ship-receipt/v1",
+  "status": "passed",
+  "timestamp_utc": "2026-12-05T18:53:50.339Z",
+  "git_commit": "b3790ad1b887",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "core_file": "crates/noble-core/examples/sandbox_policy.ncore",
+  "fn_name": "sandbox_policy_exec",
+  "total_verification_wall_ms": 510372.668,
+  "pipeline_wall_ms": 16958.889,
+  "one_time_base_cache": {
+    "schema": "noble-sw-base-cert/v1",
+    "cert_blake3": "c07c9c5bac24462eaefbb39712e1adf46cf3bee34f61b7cae0c138b78722cbd6",
+    "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+    "paranoid_verified": true,
+    "nanoda_8mb_verified": true,
+    "nanoda_decl_count": 5448,
+    "paranoid_elapsed_ms": 247518,
+    "nanoda_elapsed_ms": 4347,
+    "total_certify_wall_ms": 493404.664
+  },
+  "identity": {
+    "spec_id": "8fbb6458be9a8524037542588bfebc0f8a3534a68f7ec05d399f1e666b849071",
+    "contract_id": "50bd9c3cae27f0b3a4c96d6f9b43a542aa8dbcd4869414ff5238e89a58e0ce45",
+    "abi_id": "68b715f13ae77cf9afc0d297b94ebf270597eacc9435bad61e3870bcc27bf0a9",
+    "impl_cert_payload_blake3": "a7333e6a9d3ce972c1b4f08c56a9bad088aaf143222f71a338acbeba52e0f543"
+  },
+  "stage1_spec_and_core": {
+    "core_blake3": "f1a6f82a15fd198a7b6061a061dd9a81eda615244908c37871893c12bf68115e",
+    "core_alpha_blake3": "6f1dca1476e81ef312e5887299e9a4b141ccfd8e54067786af02cdd7b6e12f6d",
+    "nssa_blake3": "0acbd31078f70469f5fde1b599730661a18fdf163e11e019b0b38de024084b90",
+    "ssa_canonical_blake3": "98db7e64aaacfd0a1ee32e81242529453000a99ba9062fb7257763cdc41c9cac",
+    "validated_by_noble_ssa": true,
+    "stmt_count": 150,
+    "static_stack_bound_bytes": 824,
+    "wall_ms": 8.502
+  },
+  "stage2_dual_target": {
+    "c_lines": 0,
+    "clang_invocations": 0,
+    "wasm_ld_invocations": 0,
+    "x86_64": {
+      "linked_text_len": 3943,
+      "raw_linked_text_blake3": "6ec23a79b14a43b201b78a23f714e4b5721fdedf323bc21f9fd0717a2ecf993c",
+      "compile_ms": 10.815
+    },
+    "wasm32": {
+      "byte_len": 1475,
+      "wasm_blake3": "d8c07ed7dec827efbff08bfe78a5d1f0778407ba4a5b2eab6af27b2c169e737d",
+      "webassembly_validate": true,
+      "exports": [
+        "memory",
+        "sandbox_policy_exec"
+      ],
+      "compile_ms": 5.904
+    },
+    "wall_ms": 22.477
+  },
+  "stage3_fast_pcc": {
+    "base_cache_reused": true,
+    "base_cert_blake3": "c07c9c5bac24462eaefbb39712e1adf46cf3bee34f61b7cae0c138b78722cbd6",
+    "base_cert_wall_ms": 0,
+    "base_paranoid_elapsed_ms": 247518,
+    "trust_model": "lean4.35+nanoda-8MB+pinned-paranoid-base",
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "sorry_count": 0,
+    "wall_ms": 16532.398,
+    "lean_ms": 6410,
+    "leanexport_ms": 2706,
+    "nanoda_ms": 5555,
+    "nanoda_decl_count": 5350,
+    "nanoda_stack_size_bytes": 8388608,
+    "stmt_blake3": "8b500a70aad42d15d28951bcea48370e293c028536cac37cd84eda25ed524eb2"
+  },
+  "stage4_ed25519_impl_cert": {
+    "signed_impl_cert": {
+      "schema": "noble-ship-signed-impl-cert/v1",
+      "signature_algorithm": "ed25519",
+      "payload": {
+        "schema": "noble-ship-impl-cert/v1",
+        "spec_id": "8fbb6458be9a8524037542588bfebc0f8a3534a68f7ec05d399f1e666b849071",
+        "contract_id": "50bd9c3cae27f0b3a4c96d6f9b43a542aa8dbcd4869414ff5238e89a58e0ce45",
+        "abi_id": "68b715f13ae77cf9afc0d297b94ebf270597eacc9435bad61e3870bcc27bf0a9",
+        "fn_name": "sandbox_policy_exec",
+        "x86_64_linked_text_blake3": "6ec23a79b14a43b201b78a23f714e4b5721fdedf323bc21f9fd0717a2ecf993c",
+        "x86_64_linked_text_len": 3943,
+        "wasm32_blake3": "d8c07ed7dec827efbff08bfe78a5d1f0778407ba4a5b2eab6af27b2c169e737d",
+        "wasm32_byte_len": 1475,
+        "base_cert_blake3": "c07c9c5bac24462eaefbb39712e1adf46cf3bee34f61b7cae0c138b78722cbd6",
+        "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+        "stmt_blake3": "8b500a70aad42d15d28951bcea48370e293c028536cac37cd84eda25ed524eb2",
+        "trust_model": "lean4.35+nanoda-8MB+pinned-paranoid-base",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "nanoda_decl_count": 5350,
+        "nanoda_stack_size_bytes": 8388608,
+        "verification_tier": "T1_NATIVE_BYTES+T2_PORTABLE_BYTECODE",
+        "residual_assumptions": [
+          "T1_NATIVE_BYTES (x86_64): Lean 4.35 kernel + nanoda_bin 8 MiB stack + pinned leanchecker-paranoid base + hardware CPU/MMU",
+          "T2_PORTABLE_BYTECODE (wasm32): host/browser WebAssembly JIT explicitly disclosed outside Lean TCB"
+        ]
+      },
+      "payload_blake3": "a7333e6a9d3ce972c1b4f08c56a9bad088aaf143222f71a338acbeba52e0f543",
+      "public_key_blake3": "720cef91b914c798a615b052b8a9baa07b334ee3e44477015e164214fdcec6e2",
+      "signature_hex": "7c8bcb1f159ce86aeb95a4948391c8d0de02b6a56a2374eaa06817c77173b70a71c2725a561d2bb55fb6d3901cb85f2bf54144be491cd32d0dd43f36885fdc00",
+      "signature_bytes": 64
+    },
+    "verify_ok": true,
+    "negative_controls": [
+      {
+        "name": "flip_1bit_ed25519_signature",
+        "expected_error_code": "E_SHIP_BAD_SIGNATURE",
+        "actual_error_code": "E_SHIP_BAD_SIGNATURE",
+        "rejected": true
+      },
+      {
+        "name": "flip_1bit_impl_cert_payload",
+        "expected_error_code": "E_SHIP_BAD_SIGNATURE",
+        "actual_error_code": "E_SHIP_BAD_SIGNATURE",
+        "rejected": true
+      },
+      {
+        "name": "wrong_ed25519_public_key",
+        "expected_error_code": "E_SHIP_BAD_SIGNATURE",
+        "actual_error_code": "E_SHIP_BAD_SIGNATURE",
+        "rejected": true
+      }
+    ],
+    "wall_ms": 1.475
+  },
+  "stage5_live_cluster_ship": {
+    "admission_ed25519_verified": true,
+    "wasm32_live_smoke": {
+      "instantiated": true,
+      "exported_fn": "sandbox_policy_exec",
+      "memory_bytes": 131072,
+      "checks_passed": 5,
+      "details": {
+        "spawn_slot": 0,
+        "spawn_epoch": 1,
+        "audit_magic_be_hex": "0x53424F58",
+        "check_allow_rem": 1,
+        "check_cap_deny_rc": -30,
+        "kill_next_epoch": 2,
+        "stale_epoch_deny_rc": -30
+      },
+      "elapsed_ms": 2.757
+    },
+    "cluster_target": "nos7-cluster",
+    "cluster_deploy": {
+      "ok": true,
+      "startup_ms": 315.235,
+      "auth_ping": "MESH_NET_RX op=0x91 AUTH_PONG",
+      "gossip_source": "kernels/os/os_gossip_peer.nssa",
+      "placement": {
+        "ok": true,
+        "rc": 0,
+        "nodeId": 2,
+        "ipv4Be": 170524674,
+        "ipv4": "10.42.0.2",
+        "isaKind": 1,
+        "isaName": "x86_64",
+        "freeSipSlots": 8,
+        "selected_node_name": "node-b",
+        "selected_vmm": "qemu-11.1.2-kvm",
+        "verification_tier": "T1_NATIVE_BYTES",
+        "gossip_epoch": 3
+      },
+      "execution": {
+        "dispatcher_node": "node-a",
+        "target_node": "node-b",
+        "deploy_output": "MESH_NET_RX op=0x88 DEPLOY_EXEC_OK val=55",
+        "tamper_negative_control": "MESH_NET_RX op=0x88 ERR_CAPSULE_TAMPER -35",
+        "wx_page_transition": "PT[62] RW+NX -> R+X (invlpg)",
+        "result_value": 55,
+        "ok": true
+      },
+      "deploy_elapsed_ms": 2.675,
+      "shutdown_exit_codes": {
+        "node-a": {
+          "exit_code": 0,
+          "shutdown_ms": 37.442
+        },
+        "node-b": {
+          "exit_code": 0,
+          "shutdown_ms": 30.658
+        }
+      }
+    },
+    "wall_ms": 392.734
+  },
+  "proofs_dir_olean_count": 0
+}
