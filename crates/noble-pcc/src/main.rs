@@ -32,7 +32,8 @@ fn print_usage() {
            verify-elf-pcc          Verify scalar ELF64 PCC certificate in Lean 4.35\n\
            verify-leaf-pcc         Verify one of the 6 HW-56 proved leaf kernels directly against a final ELF64 (--vaddr or --symbol) + nanoda_bin 8MB + leanchecker-paranoid\n\
            verify-linked-pcc       Verify compositional linked ELF64 binary (validateLinkedBinary + checkProgSafe + nanoda_bin 8MB + --target-profile)\n\
-           verify-store-world-pcc  Verify NSSA-2A StoreWorld linked ELF64 binary (validateStoreWorldLinked_sound + checkStoreWorldSafe_sound + nanoda_bin 8MB + leanchecker-paranoid)\n\
+           verify-store-world-pcc  Verify NSSA-2A StoreWorld linked ELF64 binary (validateStoreWorldLinked_sound + checkStoreWorldSafe_sound + nanoda_bin 8MB + leanchecker-paranoid / --certified-base-cache)\n\
+           certify-sw-base         Build & certify X86_64StoreWorldSem base .olean closure ONCE with leanchecker-paranoid --fresh + nanoda_bin 8MB into --cache-dir <DIR>\n\
            check-linkset           Verify locked linkset manifest C1–C4, C6–C7 + noble-linkset/v1 BLAKE3 integrity\n\
            admit-linkset           Verify locked linkset + C5 runtime policy admission (--policy <POLICY.json> [--receipt-bundle <BUNDLE.json>]... [--trusted-commitments <COMMITMENTS.json>] [--require-independent-kernel]) without mutating linkset_blake3\n\
            list-contracts          List canonical content-addressed abstract contracts (contract_blake3) & admitted implementations\n\
@@ -682,7 +683,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
                 "status": "error",
                 "verified": false,
                 "error_code": "E_USAGE",
-                "error": "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--vaddr <ADDR>] [--callee-store <DIR_OR_JSON>] [--expected-callee-store-blake3 <HEX>] [--require-pinned-store] [--allow-unpinned-callee-store] [--register-store <DIR_OR_JSON>] [--expected-dest-store-blake3 <HEX|absent>] [--write-builtin-manifest <PATH> --expected-builtin-sw-manifest-blake3 <HEX|absent>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
+                "error": "verify-store-world-pcc requires exactly one of --ssa <FILE.nssa> or --program <wire_echo_be|kv_wire_tx>, plus --elf <LINKED.so> --witness <WITNESS.json> [--elf-symbol <SYM>] [--vaddr <ADDR>] [--callee-store <DIR_OR_JSON>] [--expected-callee-store-blake3 <HEX>] [--require-pinned-store] [--allow-unpinned-callee-store] [--register-store <DIR_OR_JSON>] [--expected-dest-store-blake3 <HEX|absent>] [--write-builtin-manifest <PATH> --expected-builtin-sw-manifest-blake3 <HEX|absent>] [--proof-dir <DIR>] [--olean-dir <DIR> | --certified-base-cache <DIR>] [--independent-kernel] [--allow-unpinned-semantics]"
             })
         );
         std::process::exit(2);
@@ -774,6 +775,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         checked_arg("--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
     );
     let olean_dir = checked_arg("--olean-dir").map(PathBuf::from);
+    let certified_base_cache = checked_arg("--certified-base-cache").map(PathBuf::from);
     let callee_store = checked_arg("--callee-store").map(PathBuf::from);
     let expected_callee_store_blake3 = checked_arg("--expected-callee-store-blake3");
     let require_pinned_store = cli_has_flag(rest, "--require-pinned-store");
@@ -839,6 +841,7 @@ fn dispatch_verify_store_world_pcc(rest: &[String]) {
         proof_dir,
         lean_bin,
         olean_dir,
+        certified_base_cache,
         callee_store,
         expected_callee_store_blake3,
         require_pinned_store,

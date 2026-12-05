@@ -16,7 +16,10 @@ use crate::pcc_leaf::{
     validate_leaf_manifest_write_gate, LeafElfTarget, LeafKernel, VerifyLeafPccArgs,
     DEFAULT_LEAF_LEAN_TIMEOUT_MS,
 };
-use crate::pcc_store_world::validate_builtin_sw_manifest_write_gate;
+use crate::pcc_store_world::{
+    run_certify_sw_base, validate_builtin_sw_manifest_write_gate, CertifySwBaseArgs,
+    DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
+};
 use crate::pcc_mem::{
     parse_bounds_csv, run_prove_mem_btv, run_verify_mem_pcc, run_verify_nanoda_export, ProofMode,
     ProveMemBtvArgs, VerifyMemPccArgs, DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS, DEFAULT_MEM_FUEL,
@@ -297,6 +300,32 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         expected_scalar_manifest_blake3,
         leaf_manifest,
         expected_leaf_manifest_blake3,
+    })
+}
+
+/// Strictly parse `certify-sw-base` arguments (`--cache-dir <DIR>` required).
+pub fn parse_certify_sw_base_args(rest: &[String]) -> Result<CertifySwBaseArgs, PccElfError> {
+    let cache_dir = PathBuf::from(cli_arg_val_checked(rest, "--cache-dir")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "certify-sw-base requires --cache-dir <DIR> [--proof-dir <DIR>] [--lean-bin <PATH>] [--timeout-ms <MS>]",
+        )
+    })?);
+    let proof_dir = PathBuf::from(
+        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+    );
+    let lean_bin = PathBuf::from(
+        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+    );
+    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")?
+        .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
+    let trust = parse_lean_trust_options(rest)?;
+    Ok(CertifySwBaseArgs {
+        cache_dir,
+        proof_dir,
+        lean_bin,
+        timeout_ms,
+        trust,
     })
 }
 
@@ -1191,6 +1220,53 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             }
             true
         }
+        "certify-sw-base" => {
+            let cargs = match parse_certify_sw_base_args(rest) {
+                Ok(a) => a,
+                Err(err) => {
+                    let status = if err.code == "E_USAGE" {
+                        "error"
+                    } else {
+                        "rejected"
+                    };
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": status,
+                            "certified": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                        })
+                    );
+                    std::process::exit(2);
+                }
+            };
+            match run_certify_sw_base(&cargs) {
+                Ok(cert) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&cert).unwrap_or_default()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "rejected",
+                            "certified": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                            "lean_ms": err.lean_ms.unwrap_or(0),
+                            "axioms": err.axioms,
+                            "lean_output": err.lean_output,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
         "verify-leaf-pcc" => {
             let largs = match parse_verify_leaf_pcc_args(rest) {
                 Ok(a) => a,
@@ -1590,6 +1666,7 @@ mod tests {
                 exported_theorem_roots: Vec::new(),
             }),
             builtin_manifest_blake3: None,
+            base_cert_blake3: None,
         };
 
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -2550,5 +2627,40 @@ mod tests {
             .expect("valid verify-mem-pcc numeric flags must parse");
         assert_eq!(parsed_verify.max_unroll, Some(8));
         assert_eq!(parsed_verify.fuel, Some(5000));
+    }
+
+    #[test]
+    fn r3_certify_sw_base_cli_parses_and_fails_closed() {
+        let missing = parse_certify_sw_base_args(&to_args(&[]))
+            .expect_err("certify-sw-base without --cache-dir must fail closed");
+        assert_eq!(missing.code, "E_USAGE");
+
+        let dup = parse_certify_sw_base_args(&to_args(&[
+            "--cache-dir",
+            "/tmp/a",
+            "--cache-dir",
+            "/tmp/b",
+        ]))
+        .expect_err("duplicate --cache-dir must fail closed");
+        assert_eq!(dup.code, "E_USAGE");
+
+        let bad_timeout = parse_certify_sw_base_args(&to_args(&[
+            "--cache-dir",
+            "/tmp/a",
+            "--timeout-ms",
+            "nope",
+        ]))
+        .expect_err("non-numeric --timeout-ms must fail closed");
+        assert_eq!(bad_timeout.code, "E_USAGE");
+
+        let ok = parse_certify_sw_base_args(&to_args(&[
+            "--cache-dir",
+            "/tmp/sw-base-cache",
+            "--timeout-ms",
+            "450000",
+        ]))
+        .expect("valid certify-sw-base args must parse");
+        assert_eq!(ok.cache_dir, PathBuf::from("/tmp/sw-base-cache"));
+        assert_eq!(ok.timeout_ms, 450_000);
     }
 }

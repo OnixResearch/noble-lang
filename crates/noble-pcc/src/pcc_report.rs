@@ -8005,6 +8005,7 @@ mod tests {
                     },
                 ),
                 builtin_manifest_blake3: None,
+            base_cert_blake3: None,
             }
         };
 
@@ -8570,6 +8571,7 @@ mod tests {
                 },
             ),
             builtin_manifest_blake3: None,
+            base_cert_blake3: None,
         };
 
         // 1a. Synthetic 12-byte DynamicSymbol fixture:
@@ -8713,6 +8715,7 @@ mod tests {
                 },
             ),
             builtin_manifest_blake3: None,
+            base_cert_blake3: None,
         };
         let raw = serde_json::to_string(&receipt).unwrap();
 
@@ -11482,6 +11485,7 @@ mod tests {
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
             builtin_manifest_blake3: None,
+            base_cert_blake3: None,
         };
         let err_sw_empty_callees = extract_verified_record_from_receipt_json(
             &elf,
@@ -12604,6 +12608,7 @@ mod tests {
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
             builtin_manifest_blake3: None,
+            base_cert_blake3: None,
         };
         let (kv_sw_store_dir, pinned_kv_builtin) = pin_test_builtin_sw_manifest(
             "r26_p1_2_kv",
@@ -13254,6 +13259,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 authenticated_base_olean_pins: None,
                 independent_kernel_recheck: None,
                 builtin_manifest_blake3: None,
+            base_cert_blake3: None,
             }
         };
 
@@ -14090,6 +14096,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
             builtin_manifest_blake3: None,
+            base_cert_blake3: None,
         };
         let sw_empty_json = serde_json::to_string(&sw_receipt_empty).unwrap();
         let sw_err = build_coverage_report_with_policy(
@@ -14406,6 +14413,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                     },
                 ),
                 builtin_manifest_blake3: None,
+            base_cert_blake3: None,
             }
         };
 
@@ -15179,6 +15187,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 authenticated_base_olean_pins: None,
                 independent_kernel_recheck: None,
                 builtin_manifest_blake3: None,
+            base_cert_blake3: None,
             }
         };
 
@@ -15561,6 +15570,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
             builtin_manifest_blake3: None,
+            base_cert_blake3: None,
         };
 
         for (prog, fn_name, ssa_opt, stmt) in [
@@ -16884,6 +16894,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 }
             }),
             builtin_manifest_blake3: None,
+            base_cert_blake3: None,
         };
 
         let sw_b_x = serde_json::to_string(&mk_sw_builtin(Some(&export_x))).unwrap();

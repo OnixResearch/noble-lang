@@ -59,8 +59,9 @@ use crate::pcc_linked::VerifiedCallSiteInfo;
 use crate::pcc_elf::{
     apply_scrubbed_lean_env_with_paths, extract_elf_dynamic_symbol_text_loader_view_only,
     resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain,
-    resolve_private_olean_cache_root, LeanTrustOptions, MAX_PCC_LINKED_TEXT_BYTES,
-    PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256,
+    resolve_private_olean_cache_root, LeanTrustOptions, VerifiedIndependentKernelTools,
+    VerifiedLeanToolchain, MAX_PCC_LINKED_TEXT_BYTES, PINNED_LEAN_435_BINARY_SHA256,
+    PINNED_LIBLEANSHARED_435_SHA256,
 };
 use crate::pcc_leaf::{
     extract_static_pvh_vaddr_bytes, parse_expected_manifest_pin, ExpectedManifestPin,
@@ -99,6 +100,35 @@ pub const STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME: &str = "base-oleans-manifes
 /// Domain tag for authenticating `StoreWorldBaseOleansManifest`.
 pub const STORE_WORLD_BASE_OLEANS_MANIFEST_DOMAIN: &str =
     "noble-pcc-storeworld-base-oleans-manifest/v1";
+
+/// Schema tag for hash-pinned certified `X86_64StoreWorldSem` base caches (`certify-sw-base`).
+pub const SW_BASE_CERT_SCHEMA: &str = "noble-sw-base-cert/v1";
+
+/// Filename of the certified base cache certificate inside `--cache-dir` / `--certified-base-cache`.
+pub const SW_BASE_CERT_FILENAME: &str = "sw-base-cert.json";
+
+/// Subdirectory holding immutable certified `.olean` files inside `--cache-dir` / `--certified-base-cache`.
+pub const SW_BASE_CERT_OLEANS_SUBDIR: &str = "oleans";
+
+/// Domain tag for canonical BLAKE3 authentication of `StoreWorldBaseCert` (`cert_blake3`).
+pub const SW_BASE_CERT_DOMAIN: &str = "noble-sw-base-cert/v1";
+
+/// Honest `trust_model` label when verifying a kernel module with Lean 4.35 + `nanoda_bin` (8 MiB)
+/// atop an authenticated, hash-pinned `leanchecker-paranoid --fresh`-certified `X86_64StoreWorldSem`
+/// base closure (`--certified-base-cache`).
+pub const TRUST_MODEL_PINNED_PARANOID_BASE: &str = "lean4.35+nanoda-8MB+pinned-paranoid-base";
+
+/// Core `X86_64StoreWorldSem` theorem roots exported to `nanoda_bin` (strict 8 MiB stack) during
+/// one-time base closure certification (`certify-sw-base`).
+pub const SW_BASE_CERT_NANODA_ROOTS: &[&str] = &[
+    "X86_64StoreWorldSem.validateStoreWorldLinked_sound",
+    "X86_64StoreWorldSem.validateStoreWorldLinked_inclusive_sound",
+    "X86_64StoreWorldSem.checkSWEntryPreSat_sound_full",
+    "X86_64StoreWorldSem.checkStoreWorldSafe_sound",
+    "X86_64StoreWorldSem.checkStoreWorldSafeWithCallees_sound",
+    "X86_64StoreWorldSem.storeWorldToCalleeContract_frame_preserving",
+    "X86_64StoreWorldSem.store_world_to_callee_resource_sound",
+];
 
 /// Domain tag for full contract+impl+semantics `StoreWorld` Lean module identity (`NoblePccSW_<hex16>`).
 pub const PCC_SW_MODULE_ID_DOMAIN: &str = "noble-sw-module/v1";
@@ -1190,6 +1220,10 @@ pub struct VerifyStoreWorldPccArgs {
     pub proof_dir: PathBuf,
     pub lean_bin: PathBuf,
     pub olean_dir: Option<PathBuf>,
+    /// Optional hash-pinned, `leanchecker-paranoid --fresh` + `nanoda_bin` 8 MiB certified
+    /// `X86_64StoreWorldSem` base cache produced by `noble-pcc certify-sw-base --cache-dir <DIR>`.
+    /// Mutually exclusive with `olean_dir`. Never mutated by `verify-store-world-pcc`.
+    pub certified_base_cache: Option<PathBuf>,
     /// Optional certified `StoreWorld` callee store (`--callee-store <DIR_OR_JSON>`) for `call_sw`.
     pub callee_store: Option<PathBuf>,
     /// Optional external BLAKE3 pin of the admitted `--callee-store` index JSON
@@ -1496,6 +1530,11 @@ pub struct VerifyStoreWorldPccReceipt {
     /// (`R35 P1-1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin_manifest_blake3: Option<String>,
+    /// Exact canonical BLAKE3 digest (`cert_blake3`) of the authenticated `sw-base-cert.json`
+    /// when verified against a certified `X86_64StoreWorldSem` base cache (`--certified-base-cache`).
+    /// Always `None` on full-paranoid or uncached runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cert_blake3: Option<String>,
 }
 
 /// Metadata emitted when `verify-store-world-pcc --register-store` atomically publishes a
@@ -5227,6 +5266,49 @@ fn is_pinned_release_lean_trust(
     resolved_lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
 }
 
+/// Closed enum describing which independent-kernel check mode ran for `verify-store-world-pcc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreWorldIndependentKernelMode {
+    /// Lean 4.35 only (`--independent-kernel` omitted).
+    None,
+    /// Full independent replay (`leanexport` -> `nanoda_bin` 8 MiB + `leanchecker-paranoid --fresh`).
+    FullParanoid,
+    /// Incremental certified-base replay (`leanexport` -> `nanoda_bin` 8 MiB on new kernel atop
+    /// authenticated hash-pinned `leanchecker-paranoid --fresh`-certified `X86_64StoreWorldSem` base).
+    PinnedParanoidBase,
+}
+
+/// Compute honest `trust_model` label for `VerifyStoreWorldPccReceipt` for a closed
+/// `StoreWorldIndependentKernelMode`, enforcing strict pinned release Lean 4.35, pinned semantics,
+/// authenticated base `.olean`s, and pinned external `--callee-store` (if used).
+pub fn compute_store_world_trust_model_for_mode(
+    mode: StoreWorldIndependentKernelMode,
+    semantics_pinned: bool,
+    base_oleans_authenticated: bool,
+    callee_store_pinned: bool,
+    trust: &LeanTrustOptions,
+    lean_binary_sha256: &str,
+) -> String {
+    if !semantics_pinned
+        || !callee_store_pinned
+        || !base_oleans_authenticated
+        || trust.allow_unpinned_semantics
+        || !is_pinned_release_lean_trust(trust, lean_binary_sha256)
+    {
+        "unpinned-dev".to_string()
+    } else {
+        match mode {
+            StoreWorldIndependentKernelMode::FullParanoid => {
+                "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
+            }
+            StoreWorldIndependentKernelMode::PinnedParanoidBase => {
+                TRUST_MODEL_PINNED_PARANOID_BASE.to_string()
+            }
+            StoreWorldIndependentKernelMode::None => "lean4.35-only".to_string(),
+        }
+    }
+}
+
 /// Compute honest `trust_model` label for `VerifyStoreWorldPccReceipt`, incorporating BOTH
 /// external `--callee-store` pinning (R9 P0) AND base `.olean` cache authentication (R9 P1 #4).
 ///
@@ -5242,18 +5324,19 @@ pub fn compute_store_world_trust_model_with_pins(
     trust: &LeanTrustOptions,
     lean_binary_sha256: &str,
 ) -> String {
-    if !semantics_pinned
-        || !callee_store_pinned
-        || !base_oleans_authenticated
-        || trust.allow_unpinned_semantics
-        || !is_pinned_release_lean_trust(trust, lean_binary_sha256)
-    {
-        "unpinned-dev".to_string()
-    } else if independent_kernel {
-        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
+    let mode = if independent_kernel {
+        StoreWorldIndependentKernelMode::FullParanoid
     } else {
-        "lean4.35-only".to_string()
-    }
+        StoreWorldIndependentKernelMode::None
+    };
+    compute_store_world_trust_model_for_mode(
+        mode,
+        semantics_pinned,
+        base_oleans_authenticated,
+        callee_store_pinned,
+        trust,
+        lean_binary_sha256,
+    )
 }
 
 /// Mint release-consumable `authenticated_base_olean_pins` ONLY when ALL FOUR hold (R11 P1 #2 + R12 #1):
@@ -5930,18 +6013,495 @@ fn inspect_export_closure(
     Ok((format_version, exported_bytes, export_blake3, ordered))
 }
 
-/// Run BOTH:
-/// 1. `leanexport` -> `nanoda_bin` (strict 8 MB stack, `unpermitted_axiom_hard_error: true`), AND
-/// 2. `leanchecker-paranoid --fresh --verbose <mod_name>`.
-fn run_independent_dual_kernel_recheck(
-    lean_bin: &Path,
-    olean_paths: &[&Path],
-    mod_name: &str,
-    required_theorems: &[&str],
-    sandbox: &StoreWorldSandbox,
+// ============================================================================
+// Incremental Hash-Pinned Certified `X86_64StoreWorldSem` Base PCC Cache
+// (`certify-sw-base` + `verify-store-world-pcc --certified-base-cache <DIR>`)
+// ============================================================================
+
+/// Strictly parsed on-disk certificate (`<DIR>/sw-base-cert.json`) attesting that the complete
+/// 10-module `X86_64StoreWorldSem` `.olean` closure inside `<DIR>/oleans/` was freshly compiled
+/// from pinned sources and independently checked by BOTH `leanchecker-paranoid --fresh` AND
+/// `nanoda_bin` (strict 8 MiB stack, pure-kernel axioms ONLY).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreWorldBaseCert {
+    pub schema: String,
+    pub semantics_blake3: String,
+    pub olean_blake3: BTreeMap<String, String>,
+    pub lean_sha256: String,
+    pub libleanshared_sha256: String,
+    pub leanexport_sha256: String,
+    pub nanoda_sha256: String,
+    pub leanchecker_paranoid_sha256: String,
+    pub paranoid_verified: bool,
+    pub nanoda_8mb_verified: bool,
+    pub nanoda_stack_size_bytes: u64,
+    pub nanoda_decl_count: usize,
+    pub paranoid_elapsed_ms: u64,
+    pub nanoda_elapsed_ms: u64,
+    pub leanexport_elapsed_ms: u64,
+    pub export_blake3: String,
+    pub axioms: Vec<String>,
+    pub cert_blake3: String,
+}
+
+/// Compute canonical domain-separated BLAKE3 over EVERY field of `StoreWorldBaseCert`
+/// (excluding only `cert_blake3` itself; ZERO `..` struct wildcards!).
+pub fn compute_sw_base_cert_blake3(cert: &StoreWorldBaseCert) -> String {
+    let StoreWorldBaseCert {
+        schema,
+        semantics_blake3,
+        olean_blake3,
+        lean_sha256,
+        libleanshared_sha256,
+        leanexport_sha256,
+        nanoda_sha256,
+        leanchecker_paranoid_sha256,
+        paranoid_verified,
+        nanoda_8mb_verified,
+        nanoda_stack_size_bytes,
+        nanoda_decl_count,
+        paranoid_elapsed_ms,
+        nanoda_elapsed_ms,
+        leanexport_elapsed_ms,
+        export_blake3,
+        axioms,
+        cert_blake3: _self_digest,
+    } = cert;
+
+    let mut buf = Vec::new();
+    for field in [
+        schema.as_str(),
+        semantics_blake3.as_str(),
+        lean_sha256.as_str(),
+        libleanshared_sha256.as_str(),
+        leanexport_sha256.as_str(),
+        nanoda_sha256.as_str(),
+        leanchecker_paranoid_sha256.as_str(),
+        export_blake3.as_str(),
+    ] {
+        buf.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        buf.extend_from_slice(field.as_bytes());
+        buf.push(0);
+    }
+    buf.push(u8::from(*paranoid_verified));
+    buf.push(u8::from(*nanoda_8mb_verified));
+    buf.extend_from_slice(&nanoda_stack_size_bytes.to_le_bytes());
+    buf.extend_from_slice(&(*nanoda_decl_count as u64).to_le_bytes());
+    buf.extend_from_slice(&paranoid_elapsed_ms.to_le_bytes());
+    buf.extend_from_slice(&nanoda_elapsed_ms.to_le_bytes());
+    buf.extend_from_slice(&leanexport_elapsed_ms.to_le_bytes());
+    buf.extend_from_slice(&(olean_blake3.len() as u64).to_le_bytes());
+    for (mod_name, digest) in olean_blake3 {
+        buf.extend_from_slice(&(mod_name.len() as u64).to_le_bytes());
+        buf.extend_from_slice(mod_name.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&(digest.len() as u64).to_le_bytes());
+        buf.extend_from_slice(digest.as_bytes());
+        buf.push(0);
+    }
+    buf.extend_from_slice(&(axioms.len() as u64).to_le_bytes());
+    for ax in axioms {
+        buf.extend_from_slice(&(ax.len() as u64).to_le_bytes());
+        buf.extend_from_slice(ax.as_bytes());
+        buf.push(0);
+    }
+    blake3_domain(SW_BASE_CERT_DOMAIN, &buf)
+}
+
+/// Private-constructor authenticated in-memory `X86_64StoreWorldSem` base PCC cache.
+///
+/// Make Invalid States Unrepresentable (`AGENTS.md §3`): all fields are private so ONLY
+/// `authenticate_store_world_base_cache` can mint this handle after validating `sw-base-cert.json`,
+/// `cert_blake3`, `semantics_blake3`, all 5 pinned tool SHA-256 digests, `paranoid_verified`,
+/// `nanoda_8mb_verified` (strict 8 MiB stack), pure-kernel axioms, and loading EVERY `.olean`
+/// file into `VerifiedOleanBytes` once in memory (zero TOCTOU, never mutating `<DIR>/oleans/`).
+#[derive(Clone, Debug)]
+pub struct AuthenticatedStoreWorldBaseCache {
+    cert: StoreWorldBaseCert,
+    verified_oleans: BTreeMap<String, VerifiedOleanBytes>,
+}
+
+impl AuthenticatedStoreWorldBaseCache {
+    pub fn cert(&self) -> &StoreWorldBaseCert {
+        &self.cert
+    }
+
+    pub fn cert_blake3(&self) -> &str {
+        &self.cert.cert_blake3
+    }
+
+    pub fn verified_oleans(&self) -> &BTreeMap<String, VerifiedOleanBytes> {
+        &self.verified_oleans
+    }
+}
+
+/// CLI / library request for `noble-pcc certify-sw-base --cache-dir <DIR>`.
+#[derive(Clone, Debug)]
+pub struct CertifySwBaseArgs {
+    pub cache_dir: PathBuf,
+    pub proof_dir: PathBuf,
+    pub lean_bin: PathBuf,
+    pub timeout_ms: u64,
+    pub trust: LeanTrustOptions,
+}
+
+/// Parameters for `authenticate_store_world_base_cache`.
+pub struct AuthenticateBaseCacheParams<'a> {
+    pub cache_dir: &'a Path,
+    pub expected_semantics_blake3: &'a str,
+    pub toolchain: &'a VerifiedLeanToolchain,
+    pub ind_tools: &'a VerifiedIndependentKernelTools,
+    pub trust: &'a LeanTrustOptions,
+}
+
+fn validate_hex_64_for_base_cert(label: &str, value: &str) -> Result<(), PccElfError> {
+    Blake3Hex::parse(value).map(|_| ()).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_BASE_CACHE_TAMPERED",
+            format!("sw-base-cert.json field `{label}` is not a valid 64-hex lowercase digest"),
+        )
+    })
+}
+
+/// Strictly authenticate a certified `X86_64StoreWorldSem` base cache directory fail-closed:
+/// - `E_PCC_BASE_CACHE_MISSING`: cache dir, `sw-base-cert.json`, or `oleans/` dir missing
+/// - `E_PCC_BASE_CACHE_TAMPERED`: symlinked cert, invalid/duplicate JSON, unknown field, wrong
+///   schema, `cert_blake3` mismatch (ANY 1-bit tamper in `sw-base-cert.json`), missing paranoid or
+///   8 MiB `nanoda_bin` attestation, forbidden axiom, or incomplete module set
+/// - `E_PCC_BASE_CACHE_SEMANTICS_DRIFT`: `semantics_blake3` disagrees with live `.lean` closure
+/// - `E_PCC_BASE_CACHE_TOOL_DRIFT`: any binary SHA-256 (`lean`, `libleanshared.so`, `leanexport`,
+///   `nanoda_bin`, `leanchecker-paranoid`) disagrees with the verified live toolchain
+/// - `E_PCC_BASE_CACHE_OLEAN_MISMATCH`: any `.olean` missing, symlinked, or disagrees by even 1 bit
+pub fn authenticate_store_world_base_cache(
+    params: &AuthenticateBaseCacheParams<'_>,
+) -> Result<AuthenticatedStoreWorldBaseCache, PccElfError> {
+    let AuthenticateBaseCacheParams {
+        cache_dir,
+        expected_semantics_blake3,
+        toolchain,
+        ind_tools,
+        trust,
+    } = *params;
+
+    let cache_meta = fs::metadata(cache_dir).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_BASE_CACHE_MISSING",
+            format!(
+                "certified base cache directory `{}` does not exist",
+                cache_dir.display()
+            ),
+        )
+    })?;
+    if !cache_meta.is_dir() {
+        return Err(PccElfError::new(
+            "E_PCC_BASE_CACHE_MISSING",
+            format!(
+                "certified base cache path `{}` is not a directory",
+                cache_dir.display()
+            ),
+        ));
+    }
+    let canon_cache_dir = fs::canonicalize(cache_dir).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_BASE_CACHE_MISSING",
+            format!(
+                "failed canonicalizing certified base cache `{}`: {e}",
+                cache_dir.display()
+            ),
+        )
+    })?;
+
+    let cert_path = canon_cache_dir.join(SW_BASE_CERT_FILENAME);
+    let oleans_dir = canon_cache_dir.join(SW_BASE_CERT_OLEANS_SUBDIR);
+    let cert_meta = fs::symlink_metadata(&cert_path).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_BASE_CACHE_MISSING",
+            format!(
+                "certified base cache missing `{}`",
+                cert_path.display()
+            ),
+        )
+    })?;
+    if cert_meta.file_type().is_symlink() || !cert_meta.is_file() {
+        return Err(PccElfError::new(
+            "E_PCC_BASE_CACHE_TAMPERED",
+            format!(
+                "certified base cert `{}` must be a regular non-symlink file",
+                cert_path.display()
+            ),
+        ));
+    }
+    let oleans_meta = fs::symlink_metadata(&oleans_dir).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_BASE_CACHE_MISSING",
+            format!(
+                "certified base cache missing `{}` directory",
+                oleans_dir.display()
+            ),
+        )
+    })?;
+    if oleans_meta.file_type().is_symlink() || !oleans_meta.is_dir() {
+        return Err(PccElfError::new(
+            "E_PCC_BASE_CACHE_TAMPERED",
+            format!(
+                "certified base cache `{}` must be a real non-symlink directory",
+                oleans_dir.display()
+            ),
+        ));
+    }
+
+    let raw_cert = fs::read_to_string(&cert_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_BASE_CACHE_TAMPERED",
+            format!("failed reading `{}`: {e}", cert_path.display()),
+        )
+    })?;
+    let parsed_obj = parse_strict_json_object(&raw_cert).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_BASE_CACHE_TAMPERED",
+            format!("malformed or duplicate-key JSON in `{}`: {e}", cert_path.display()),
+        )
+    })?;
+    let cert: StoreWorldBaseCert = serde_json::from_value(parsed_obj).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_BASE_CACHE_TAMPERED",
+            format!("invalid StoreWorldBaseCert schema in `{}`: {e}", cert_path.display()),
+        )
+    })?;
+
+    // Destructure exhaustively (ZERO `..` wildcards!) before validating every field.
+    let StoreWorldBaseCert {
+        ref schema,
+        ref semantics_blake3,
+        ref olean_blake3,
+        ref lean_sha256,
+        ref libleanshared_sha256,
+        ref leanexport_sha256,
+        ref nanoda_sha256,
+        ref leanchecker_paranoid_sha256,
+        paranoid_verified,
+        nanoda_8mb_verified,
+        nanoda_stack_size_bytes,
+        nanoda_decl_count,
+        paranoid_elapsed_ms: _paranoid_ms,
+        nanoda_elapsed_ms: _nanoda_ms,
+        leanexport_elapsed_ms: _leanexport_ms,
+        ref export_blake3,
+        ref axioms,
+        ref cert_blake3,
+    } = cert;
+
+    if schema != SW_BASE_CERT_SCHEMA {
+        return Err(PccElfError::new(
+            "E_PCC_BASE_CACHE_TAMPERED",
+            format!(
+                "sw-base-cert.json schema `{schema}` disagrees with expected `{SW_BASE_CERT_SCHEMA}`"
+            ),
+        ));
+    }
+
+    // Check canonical `cert_blake3` FIRST so ANY 1-bit tamper in ANY field fails closed with
+    // `E_PCC_BASE_CACHE_TAMPERED` rather than being misclassified as drift.
+    let recomputed_cert_blake3 = compute_sw_base_cert_blake3(&cert);
+    if cert_blake3 != &recomputed_cert_blake3 {
+        return Err(PccElfError::new(
+            "E_PCC_BASE_CACHE_TAMPERED",
+            format!(
+                "sw-base-cert.json cert_blake3 ({cert_blake3}) disagrees with recomputed canonical digest ({recomputed_cert_blake3})"
+            ),
+        ));
+    }
+
+    for (label, digest) in [
+        ("semantics_blake3", semantics_blake3.as_str()),
+        ("lean_sha256", lean_sha256.as_str()),
+        ("libleanshared_sha256", libleanshared_sha256.as_str()),
+        ("leanexport_sha256", leanexport_sha256.as_str()),
+        ("nanoda_sha256", nanoda_sha256.as_str()),
+        ("leanchecker_paranoid_sha256", leanchecker_paranoid_sha256.as_str()),
+        ("export_blake3", export_blake3.as_str()),
+        ("cert_blake3", cert_blake3.as_str()),
+    ] {
+        validate_hex_64_for_base_cert(label, digest)?;
+    }
+
+    if !paranoid_verified
+        || !nanoda_8mb_verified
+        || nanoda_stack_size_bytes != STORE_WORLD_NANODA_STACK_BYTES
+        || nanoda_decl_count == 0
+    {
+        return Err(PccElfError::new(
+            "E_PCC_BASE_CACHE_TAMPERED",
+            format!(
+                "sw-base-cert.json lacks complete dual-kernel certification (paranoid_verified={paranoid_verified}, nanoda_8mb_verified={nanoda_8mb_verified}, stack={nanoda_stack_size_bytes}, decls={nanoda_decl_count})"
+            ),
+        ));
+    }
+    for ax in axioms {
+        if !is_pure_kernel_axiom(ax) {
+            return Err(PccElfError::new(
+                "E_PCC_BASE_CACHE_TAMPERED",
+                format!("sw-base-cert.json records forbidden axiom `{ax}`"),
+            ));
+        }
+    }
+    if olean_blake3.len() != STORE_WORLD_LEAN_MODULES.len() {
+        return Err(PccElfError::new(
+            "E_PCC_BASE_CACHE_TAMPERED",
+            format!(
+                "sw-base-cert.json olean_blake3 count ({}) disagrees with expected module closure ({})",
+                olean_blake3.len(),
+                STORE_WORLD_LEAN_MODULES.len()
+            ),
+        ));
+    }
+    for &mod_name in STORE_WORLD_LEAN_MODULES {
+        let Some(digest) = olean_blake3.get(mod_name) else {
+            return Err(PccElfError::new(
+                "E_PCC_BASE_CACHE_TAMPERED",
+                format!("sw-base-cert.json missing olean_blake3 entry for `{mod_name}`"),
+            ));
+        };
+        validate_hex_64_for_base_cert(mod_name, digest)?;
+    }
+
+    // Semantics closure drift check against live `.lean` source snapshot.
+    if semantics_blake3 != expected_semantics_blake3 {
+        return Err(PccElfError::new(
+            "E_PCC_BASE_CACHE_SEMANTICS_DRIFT",
+            format!(
+                "certified base cache semantics_blake3 ({semantics_blake3}) disagrees with current proof-dir closure ({expected_semantics_blake3}); re-run `noble-pcc certify-sw-base`"
+            ),
+        ));
+    }
+
+    // Toolchain binary SHA-256 drift check across ALL 5 pinned binaries.
+    for (tool_name, cert_hash, live_hash) in [
+        ("lean", lean_sha256.as_str(), toolchain.lean_binary_sha256.as_str()),
+        (
+            "libleanshared.so",
+            libleanshared_sha256.as_str(),
+            toolchain.libleanshared_sha256.as_str(),
+        ),
+        (
+            "leanexport",
+            leanexport_sha256.as_str(),
+            ind_tools.leanexport_sha256.as_str(),
+        ),
+        (
+            "nanoda_bin",
+            nanoda_sha256.as_str(),
+            ind_tools.nanoda_sha256.as_str(),
+        ),
+        (
+            "leanchecker-paranoid",
+            leanchecker_paranoid_sha256.as_str(),
+            ind_tools.leanchecker_paranoid_sha256.as_str(),
+        ),
+    ] {
+        if cert_hash != live_hash {
+            return Err(PccElfError::new(
+                "E_PCC_BASE_CACHE_TOOL_DRIFT",
+                format!(
+                    "certified base cache `{tool_name}` SHA-256 ({cert_hash}) disagrees with live verified binary ({live_hash}); re-run `noble-pcc certify-sw-base`"
+                ),
+            ));
+        }
+    }
+
+    // Read EVERY `.olean` once into memory, reject symlinks, verify exact BLAKE3 against
+    // `cert.olean_blake3` (AND any explicit `--expected-olean-blake3` CLI pins).
+    let mut verified_oleans: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
+    for &mod_name in STORE_WORLD_LEAN_MODULES {
+        let recorded_hash = olean_blake3.get(mod_name).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_BASE_CACHE_TAMPERED",
+                format!("sw-base-cert.json missing module `{mod_name}`"),
+            )
+        })?;
+        let olean_path = oleans_dir.join(format!("{mod_name}.olean"));
+        let meta = fs::symlink_metadata(&olean_path).map_err(|_| {
+            PccElfError::new(
+                "E_PCC_BASE_CACHE_OLEAN_MISMATCH",
+                format!(
+                    "certified base cache missing `{mod_name}.olean` at `{}`",
+                    olean_path.display()
+                ),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(PccElfError::new(
+                "E_PCC_BASE_CACHE_OLEAN_MISMATCH",
+                format!(
+                    "certified base cache `{}` must be a regular non-symlink file",
+                    olean_path.display()
+                ),
+            ));
+        }
+        let bytes = fs::read(&olean_path).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_BASE_CACHE_OLEAN_MISMATCH",
+                format!("failed reading `{}`: {e}", olean_path.display()),
+            )
+        })?;
+        let verified = VerifiedOleanBytes::from_authenticated_bytes(
+            bytes,
+            recorded_hash,
+            "E_PCC_BASE_CACHE_OLEAN_MISMATCH",
+            &format!("certified base cache `.olean` mismatch for `{mod_name}.olean`"),
+        )?;
+        check_store_world_pinned_olean_expectations(mod_name, verified.blake3(), trust)?;
+        verified_oleans.insert(mod_name.to_string(), verified);
+    }
+
+    Ok(AuthenticatedStoreWorldBaseCache {
+        cert,
+        verified_oleans,
+    })
+}
+
+/// Closed enum controlling whether `run_independent_dual_kernel_recheck` runs full
+/// `leanchecker-paranoid --fresh` OR relies on an already-authenticated, hash-pinned
+/// `AuthenticatedStoreWorldBaseCache`.
+enum ParanoidCheckMode<'a> {
+    FullFresh,
+    CertifiedBaseCache(&'a AuthenticatedStoreWorldBaseCache),
+}
+
+struct IndependentKernelRecheckParams<'a> {
+    lean_bin: &'a Path,
+    olean_paths: &'a [&'a Path],
+    mod_name: &'a str,
+    required_theorems: &'a [&'a str],
+    sandbox: &'a StoreWorldSandbox,
     timeout_ms: u64,
-    trust: &LeanTrustOptions,
+    trust: &'a LeanTrustOptions,
+    paranoid_mode: ParanoidCheckMode<'a>,
+}
+
+/// Run independent kernel replay:
+/// - Always runs:
+///   1. `leanexport` + `inspect_export_closure` (pure-kernel axioms ONLY, all roots present), AND
+///   2. `nanoda_bin` (strict 8 MiB stack, `unpermitted_axiom_hard_error: true`).
+/// - Under `ParanoidCheckMode::FullFresh`:
+///   3. ALSO runs `leanchecker-paranoid --fresh --verbose <mod_name>`.
+/// - Under `ParanoidCheckMode::CertifiedBaseCache`:
+///   Skips redundant `leanchecker-paranoid --fresh` on the already-certified base closure and
+///   honestly records `leanchecker_paranoid_passed: false`, `leanchecker_paranoid_ms: 0`.
+fn run_independent_dual_kernel_recheck(
+    params: &IndependentKernelRecheckParams<'_>,
 ) -> Result<StoreWorldIndependentKernelReport, PccElfError> {
+    let IndependentKernelRecheckParams {
+        lean_bin,
+        olean_paths,
+        mod_name,
+        required_theorems,
+        sandbox,
+        timeout_ms,
+        trust,
+        ref paranoid_mode,
+    } = *params;
     let ind_tools = resolve_and_verify_independent_kernel_tools(lean_bin, trust)?;
     let export_path = sandbox.root.join(format!("{mod_name}.export.ndjson"));
 
@@ -6034,48 +6594,65 @@ fn run_independent_dual_kernel_recheck(
         ));
     };
 
-    // Step 3: `leanchecker-paranoid --fresh --verbose <mod_name>`
-    let paranoid_timeout_ms = timeout_ms.max(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
-    let mut lc_cmd = Command::new(&ind_tools.leanchecker_paranoid_bin);
-    lc_cmd.args(["--fresh", "--verbose", mod_name]);
-    apply_scrubbed_lean_env_with_paths(
-        &mut lc_cmd,
-        lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        olean_paths,
-    );
-    let lc_out = run_cmd_timeout(lc_cmd, paranoid_timeout_ms, "leanchecker-paranoid --fresh")?;
-    if !lc_out.success || lc_out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!(
-                "leanchecker-paranoid --fresh rejected `{mod_name}` (exit {:?})",
-                lc_out.exit_code
-            ),
-        )
-        .with_lean_details(
-            lc_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", lc_out.stdout, lc_out.stderr)),
-        ));
-    }
-    if let Err(reason) =
-        validate_leanchecker_paranoid_output(mod_name, &lc_out.stdout, &lc_out.stderr)
-    {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!(
-                "leanchecker-paranoid --fresh sentinel/diagnostic check failed for `{mod_name}`: {reason}"
-            ),
-        )
-        .with_lean_details(
-            lc_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", lc_out.stdout, lc_out.stderr)),
-        ));
-    }
+    // Step 3: `leanchecker-paranoid --fresh --verbose <mod_name>` (only under FullFresh!)
+    let (leanchecker_paranoid_passed, leanchecker_paranoid_ms) = match paranoid_mode {
+        ParanoidCheckMode::FullFresh => {
+            let paranoid_timeout_ms =
+                timeout_ms.max(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
+            let mut lc_cmd = Command::new(&ind_tools.leanchecker_paranoid_bin);
+            lc_cmd.args(["--fresh", "--verbose", mod_name]);
+            apply_scrubbed_lean_env_with_paths(
+                &mut lc_cmd,
+                lean_bin,
+                &sandbox.cwd,
+                &sandbox.home,
+                &sandbox.tmp,
+                olean_paths,
+            );
+            let lc_out =
+                run_cmd_timeout(lc_cmd, paranoid_timeout_ms, "leanchecker-paranoid --fresh")?;
+            if !lc_out.success || lc_out.exit_code != Some(0) {
+                return Err(PccElfError::new(
+                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                    format!(
+                        "leanchecker-paranoid --fresh rejected `{mod_name}` (exit {:?})",
+                        lc_out.exit_code
+                    ),
+                )
+                .with_lean_details(
+                    lc_out.elapsed_ms,
+                    Vec::new(),
+                    Some(format!("{}\n{}", lc_out.stdout, lc_out.stderr)),
+                ));
+            }
+            if let Err(reason) =
+                validate_leanchecker_paranoid_output(mod_name, &lc_out.stdout, &lc_out.stderr)
+            {
+                return Err(PccElfError::new(
+                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                    format!(
+                        "leanchecker-paranoid --fresh sentinel/diagnostic check failed for `{mod_name}`: {reason}"
+                    ),
+                )
+                .with_lean_details(
+                    lc_out.elapsed_ms,
+                    Vec::new(),
+                    Some(format!("{}\n{}", lc_out.stdout, lc_out.stderr)),
+                ));
+            }
+            (true, lc_out.elapsed_ms)
+        }
+        ParanoidCheckMode::CertifiedBaseCache(auth_base) => {
+            // Double-check invariant on the authenticated handle (guaranteed true by constructor).
+            if !auth_base.cert().paranoid_verified || !auth_base.cert().nanoda_8mb_verified {
+                return Err(PccElfError::new(
+                    "E_PCC_BASE_CACHE_TAMPERED",
+                    "authenticated base cache missing paranoid/nanoda certification invariant",
+                ));
+            }
+            (false, 0)
+        }
+    };
 
     Ok(StoreWorldIndependentKernelReport {
         nanoda_passed: true,
@@ -6089,11 +6666,217 @@ fn run_independent_dual_kernel_recheck(
         axioms,
         leanexport_sha256: ind_tools.leanexport_sha256,
         nanoda_sha256: ind_tools.nanoda_sha256,
-        leanchecker_paranoid_passed: true,
-        leanchecker_paranoid_ms: lc_out.elapsed_ms,
+        leanchecker_paranoid_passed,
+        leanchecker_paranoid_ms,
         leanchecker_paranoid_sha256: ind_tools.leanchecker_paranoid_sha256,
         exported_theorem_roots: required_theorems.iter().map(|s| (*s).to_string()).collect(),
     })
+}
+
+/// Build the complete `X86_64StoreWorldSem` `.olean` closure freshly from a zero-TOCTOU in-memory
+/// source snapshot, certify it ONCE with BOTH `leanchecker-paranoid --fresh X86_64StoreWorldSem`
+/// AND `nanoda_bin` (strict 8 MiB stack, pure-kernel axioms ONLY), and atomically publish
+/// `<cache_dir>/oleans/*.olean` + `<cache_dir>/sw-base-cert.json`.
+///
+/// NEVER writes `.olean` files into `proof_dir`!
+pub fn run_certify_sw_base(args: &CertifySwBaseArgs) -> Result<StoreWorldBaseCert, PccElfError> {
+    let canonical_proof_dir = canonicalize_store_world_proof_dir(&args.proof_dir)?;
+    let (semantics_blake3, source_snapshot) =
+        read_and_hash_store_world_semantics_snapshot(&canonical_proof_dir)?;
+    let _semantics_pinned = verify_store_world_semantics_pin(&semantics_blake3, &args.trust)?;
+
+    let verified_toolchain = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
+    let ind_tools =
+        resolve_and_verify_independent_kernel_tools(&verified_toolchain.lean_bin, &args.trust)?;
+
+    let sandbox = StoreWorldSandbox::create("certify_sw_base")?;
+    materialize_readonly_store_world_source_snapshot(&source_snapshot, &sandbox.src_snapshot)?;
+
+    let mut olean_blake3: BTreeMap<String, String> = BTreeMap::new();
+    let mut verified_map: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
+    for &mod_name in STORE_WORLD_LEAN_MODULES {
+        let src_path = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
+        let build_stage_olean = sandbox.build_stage.join(format!("{mod_name}.olean"));
+        let private_tmp_olean = sandbox.build_stage.join(format!(
+            ".{mod_name}.olean.certify.{}.{}",
+            std::process::id(),
+            STORE_WORLD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut cmd = Command::new(&verified_toolchain.lean_bin);
+        cmd.arg("-R")
+            .arg(&sandbox.src_snapshot)
+            .arg("-o")
+            .arg(&private_tmp_olean)
+            .arg(&src_path);
+        apply_scrubbed_lean_env_with_paths(
+            &mut cmd,
+            &verified_toolchain.lean_bin,
+            &sandbox.cwd,
+            &sandbox.home,
+            &sandbox.tmp,
+            &[sandbox.build_stage.as_path()],
+        );
+        let out = run_cmd_timeout(
+            cmd,
+            STORE_WORLD_OLEAN_BUILD_TIMEOUT_MS,
+            &format!("lean -o {mod_name}.olean (certify-sw-base)"),
+        )?;
+        if !out.success || out.exit_code != Some(0) {
+            let _ = fs::remove_file(&private_tmp_olean);
+            return Err(PccElfError::new(
+                "E_PCC_PROOF_LIB_BUILD_FAILED",
+                format!(
+                    "certify-sw-base failed compiling `{mod_name}.lean` (exit {:?})",
+                    out.exit_code
+                ),
+            )
+            .with_lean_details(
+                out.elapsed_ms,
+                Vec::new(),
+                Some(format!("{}\n{}", out.stdout, out.stderr)),
+            ));
+        }
+        let verified = VerifiedOleanBytes::from_private_sandbox_build(&private_tmp_olean)?;
+        if let Err(err) =
+            check_store_world_pinned_olean_expectations(mod_name, verified.blake3(), &args.trust)
+        {
+            let _ = fs::remove_file(&private_tmp_olean);
+            return Err(err);
+        }
+        fs::rename(&private_tmp_olean, &build_stage_olean).map_err(|e| {
+            let _ = fs::remove_file(&private_tmp_olean);
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed staging certified dependency `{mod_name}.olean`: {e}"),
+            )
+        })?;
+        set_mode_checked(&build_stage_olean, 0o400)?;
+        olean_blake3.insert(mod_name.to_string(), verified.blake3().to_string());
+        verified_map.insert(mod_name.to_string(), verified);
+    }
+
+    stage_admitted_store_world_base_oleans_from_verified(&verified_map, &sandbox.staged_base)?;
+    let staged_paths = [sandbox.staged_base.as_path()];
+
+    // Run BOTH `leanexport` -> `nanoda_bin` (strict 8 MiB stack) AND
+    // `leanchecker-paranoid --fresh --verbose X86_64StoreWorldSem` ONCE!
+    let ind_report = run_independent_dual_kernel_recheck(&IndependentKernelRecheckParams {
+        lean_bin: &verified_toolchain.lean_bin,
+        olean_paths: &staged_paths,
+        mod_name: "X86_64StoreWorldSem",
+        required_theorems: SW_BASE_CERT_NANODA_ROOTS,
+        sandbox: &sandbox,
+        timeout_ms: args.timeout_ms,
+        trust: &args.trust,
+        paranoid_mode: ParanoidCheckMode::FullFresh,
+    })?;
+
+    // Publish `<cache_dir>/oleans/*.olean` and `<cache_dir>/sw-base-cert.json` atomically
+    // from private in-memory `VerifiedOleanBytes` ONLY AFTER dual-kernel certification succeeded!
+    fs::create_dir_all(&args.cache_dir).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!(
+                "failed creating certified base cache dir `{}`: {e}",
+                args.cache_dir.display()
+            ),
+        )
+    })?;
+    let canon_cache_dir = fs::canonicalize(&args.cache_dir).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!(
+                "failed canonicalizing certified base cache dir `{}`: {e}",
+                args.cache_dir.display()
+            ),
+        )
+    })?;
+    let oleans_dir = canon_cache_dir.join(SW_BASE_CERT_OLEANS_SUBDIR);
+    if let Ok(meta) = fs::symlink_metadata(&oleans_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(PccElfError::new(
+                "E_PCC_BASE_CACHE_TAMPERED",
+                format!(
+                    "refusing non-directory or symlink `{}` when publishing certified base cache",
+                    oleans_dir.display()
+                ),
+            ));
+        }
+    } else {
+        fs::create_dir_all(&oleans_dir).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!(
+                    "failed creating `{}`: {e}",
+                    oleans_dir.display()
+                ),
+            )
+        })?;
+    }
+
+    for &mod_name in STORE_WORLD_LEAN_MODULES {
+        let verified = verified_map.get(mod_name).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("internal error: missing verified `{mod_name}.olean`"),
+            )
+        })?;
+        let dst_path = oleans_dir.join(format!("{mod_name}.olean"));
+        let tmp_path = write_unique_exclusive_tmp(
+            &oleans_dir,
+            &format!("{mod_name}.olean"),
+            verified.as_bytes(),
+        )?;
+        fs::rename(&tmp_path, &dst_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed publishing certified `{mod_name}.olean`: {e}"),
+            )
+        })?;
+    }
+
+    let mut cert = StoreWorldBaseCert {
+        schema: SW_BASE_CERT_SCHEMA.to_string(),
+        semantics_blake3,
+        olean_blake3,
+        lean_sha256: verified_toolchain.lean_binary_sha256,
+        libleanshared_sha256: verified_toolchain.libleanshared_sha256,
+        leanexport_sha256: ind_tools.leanexport_sha256,
+        nanoda_sha256: ind_tools.nanoda_sha256,
+        leanchecker_paranoid_sha256: ind_tools.leanchecker_paranoid_sha256,
+        paranoid_verified: ind_report.leanchecker_paranoid_passed,
+        nanoda_8mb_verified: ind_report.nanoda_passed,
+        nanoda_stack_size_bytes: ind_report.nanoda_stack_size_bytes,
+        nanoda_decl_count: ind_report.nanoda_declarations_checked,
+        paranoid_elapsed_ms: ind_report.leanchecker_paranoid_ms,
+        nanoda_elapsed_ms: ind_report.nanoda_ms,
+        leanexport_elapsed_ms: ind_report.leanexport_ms,
+        export_blake3: ind_report.export_blake3,
+        axioms: ind_report.axioms,
+        cert_blake3: String::new(),
+    };
+    cert.cert_blake3 = compute_sw_base_cert_blake3(&cert);
+
+    let cert_json = serde_json::to_string_pretty(&cert).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed serializing sw-base-cert.json: {e}"),
+        )
+    })?;
+    let cert_payload = format!("{cert_json}\n");
+    let cert_path = canon_cache_dir.join(SW_BASE_CERT_FILENAME);
+    let tmp_cert =
+        write_unique_exclusive_tmp(&canon_cache_dir, SW_BASE_CERT_FILENAME, cert_payload.as_bytes())?;
+    fs::rename(&tmp_cert, &cert_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_cert);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed publishing `{}`: {e}", cert_path.display()),
+        )
+    })?;
+
+    Ok(cert)
 }
 
 /// Split combined Lean stdout/stderr into individual diagnostic blocks on `file:line:col: error:`
@@ -6247,6 +7030,18 @@ pub fn run_verify_store_world_pcc_with_registration(
         return Err(PccElfError::new(
             "E_PCC_BUILTIN_MANIFEST_REQUIRES_BUILTIN",
             "--write-builtin-manifest accepts ONLY built-in StoreWorld programs (`--program wire_echo_be|kv_wire_tx`); SSA programs use --register-store",
+        ));
+    }
+    if args.certified_base_cache.is_some() && args.olean_dir.is_some() {
+        return Err(PccElfError::new(
+            "E_USAGE",
+            "verify-store-world-pcc: --certified-base-cache and --olean-dir are mutually exclusive",
+        ));
+    }
+    if args.certified_base_cache.is_some() && args.register_store.is_some() {
+        return Err(PccElfError::new(
+            "E_PCC_REGISTER_REQUIRES_PINNED_TRUST",
+            "--register-store requires full leanchecker-paranoid --fresh verification and cannot be combined with --certified-base-cache",
         ));
     }
     let expected_dest_pin = validate_sw_register_store_gate(
@@ -6495,17 +7290,38 @@ pub fn run_verify_store_world_pcc_with_registration(
     let linked_image_bytes = &verified_slice.bytes[..];
 
     let verified_toolchain = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
+    let auth_base_cache: Option<AuthenticatedStoreWorldBaseCache> =
+        if let Some(ref cache_dir) = args.certified_base_cache {
+            let ind_tools = resolve_and_verify_independent_kernel_tools(
+                &verified_toolchain.lean_bin,
+                &args.trust,
+            )?;
+            Some(authenticate_store_world_base_cache(
+                &AuthenticateBaseCacheParams {
+                    cache_dir,
+                    expected_semantics_blake3: &semantics_blake3,
+                    toolchain: &verified_toolchain,
+                    ind_tools: &ind_tools,
+                    trust: &args.trust,
+                },
+            )?)
+        } else {
+            None
+        };
     let sandbox = StoreWorldSandbox::create(&sandbox_tag)?;
-    let (verified_base_oleans, base_oleans_authenticated) = ensure_store_world_oleans(
-        &source_snapshot,
-        &verified_toolchain.lean_bin,
-        &verified_toolchain.lean_binary_sha256,
-        &semantics_blake3,
-        args.olean_dir.as_deref(),
-        args.register_store.is_some(),
-        &sandbox,
-        &args.trust,
-    )?;
+    let (verified_base_oleans, base_oleans_authenticated) = match auth_base_cache.as_ref() {
+        Some(auth) => (auth.verified_oleans().clone(), true),
+        None => ensure_store_world_oleans(
+            &source_snapshot,
+            &verified_toolchain.lean_bin,
+            &verified_toolchain.lean_binary_sha256,
+            &semantics_blake3,
+            args.olean_dir.as_deref(),
+            args.register_store.is_some(),
+            &sandbox,
+            &args.trust,
+        )?,
+    };
     let base_olean_pins: BTreeMap<String, String> = verified_base_oleans
         .iter()
         .map(|(m, v)| (m.clone(), v.blake3().to_string()))
@@ -6615,21 +7431,35 @@ pub fn run_verify_store_world_pcc_with_registration(
         .collect();
 
     let independent_kernel_recheck = if args.independent_kernel {
+        let paranoid_mode = match auth_base_cache.as_ref() {
+            Some(auth) => ParanoidCheckMode::CertifiedBaseCache(auth),
+            None => ParanoidCheckMode::FullFresh,
+        };
         Some(run_independent_dual_kernel_recheck(
-            &verified_toolchain.lean_bin,
-            &olean_paths,
-            &mod_name,
-            &required_theorems,
-            &sandbox,
-            args.timeout_ms,
-            &args.trust,
+            &IndependentKernelRecheckParams {
+                lean_bin: &verified_toolchain.lean_bin,
+                olean_paths: &olean_paths,
+                mod_name: &mod_name,
+                required_theorems: &required_theorems,
+                sandbox: &sandbox,
+                timeout_ms: args.timeout_ms,
+                trust: &args.trust,
+                paranoid_mode,
+            },
         )?)
     } else {
         None
     };
 
-    let trust_model = compute_store_world_trust_model_with_pins(
-        independent_kernel_recheck.is_some(),
+    let ind_mode = if independent_kernel_recheck.is_none() {
+        StoreWorldIndependentKernelMode::None
+    } else if auth_base_cache.is_some() {
+        StoreWorldIndependentKernelMode::PinnedParanoidBase
+    } else {
+        StoreWorldIndependentKernelMode::FullParanoid
+    };
+    let trust_model = compute_store_world_trust_model_for_mode(
+        ind_mode,
         semantics_pinned,
         base_oleans_authenticated,
         callee_store_pinned,
@@ -6831,6 +7661,9 @@ pub fn run_verify_store_world_pcc_with_registration(
             authenticated_base_olean_pins,
             independent_kernel_recheck,
             builtin_manifest_blake3,
+            base_cert_blake3: auth_base_cache
+                .as_ref()
+                .map(|a| a.cert_blake3().to_string()),
         },
         registered_receipt,
     ))
@@ -8230,6 +9063,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
                 .join("../../verification/gpu-lower/proofs"),
             lean_bin: PathBuf::from(crate::pcc_elf::DEFAULT_LEAN_BIN),
             olean_dir: None,
+            certified_base_cache: None,
             callee_store: None,
             expected_callee_store_blake3: None,
             require_pinned_store: false,
@@ -9060,6 +9894,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 nanoda_sha256: crate::pcc_elf::PINNED_NANODA_435_SHA256.to_string(),
             }),
             builtin_manifest_blake3: None,
+            base_cert_blake3: None,
         };
         let receipt_json = serde_json::to_string(&receipt).unwrap();
         let report = crate::pcc_report::build_coverage_report_with_authority(
@@ -9386,6 +10221,7 @@ fn wire_echo_be(buf.u8 %a, %b: i64) -> i64 {
                 nanoda_sha256: crate::pcc_elf::PINNED_NANODA_435_SHA256.to_string(),
             }),
             builtin_manifest_blake3: None,
+            base_cert_blake3: None,
         };
         let receipt_json = serde_json::to_string(&receipt).unwrap();
         let report = crate::pcc_report::build_coverage_report_with_authority(
@@ -9539,6 +10375,7 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
                 .join("../../verification/gpu-lower/proofs"),
             lean_bin: PathBuf::from(crate::pcc_elf::DEFAULT_LEAN_BIN),
             olean_dir: None,
+            certified_base_cache: None,
             callee_store: None,
             expected_callee_store_blake3: None,
             require_pinned_store: false,
@@ -9731,6 +10568,7 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
                 proof_dir: tmp.clone(),
                 lean_bin: PathBuf::from(crate::pcc_elf::DEFAULT_LEAN_BIN),
                 olean_dir: None,
+                certified_base_cache: None,
                 callee_store,
                 expected_callee_store_blake3: None,
                 require_pinned_store: false,
@@ -9964,6 +10802,261 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
             reject_aliased_builtin_manifest_output_path(&sym_dir_slash.join("ok.json"), &distinct)
                 .expect("intermediate symlink to real directory with trailing `/` + file must pass");
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r3_certified_base_cache_roundtrip_and_fail_closed_tamper_controls() {
+        use crate::pcc_elf::{
+            PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
+            PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256,
+            PINNED_NANODA_435_SHA256,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "noble_sw_base_cert_test_{}_{}",
+            std::process::id(),
+            STORE_WORLD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let cache_dir = tmp.join("cache");
+        let oleans_dir = cache_dir.join(SW_BASE_CERT_OLEANS_SUBDIR);
+        fs::create_dir_all(&oleans_dir).unwrap();
+
+        let toolchain = VerifiedLeanToolchain {
+            lean_bin: PathBuf::from("/nix/store/fake/bin/lean"),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            libleanshared_path: None,
+            libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256.to_string(),
+            libinit_shared_path: None,
+            libinit_shared_sha256: "0".repeat(64),
+            nix_store_anchored: true,
+        };
+        let ind_tools = VerifiedIndependentKernelTools {
+            leanexport_bin: PathBuf::from("/nix/store/fake/bin/leanexport"),
+            leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+            nanoda_bin: PathBuf::from("/nix/store/fake/bin/nanoda_bin"),
+            nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+            leanchecker_paranoid_bin: PathBuf::from("/nix/store/fake/bin/leanchecker-paranoid"),
+            leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+        };
+        let trust = LeanTrustOptions::default();
+
+        // 0. Missing cache dir -> E_PCC_BASE_CACHE_MISSING
+        let missing_dir = tmp.join("does_not_exist");
+        let err_missing_dir = authenticate_store_world_base_cache(&AuthenticateBaseCacheParams {
+            cache_dir: &missing_dir,
+            expected_semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            toolchain: &toolchain,
+            ind_tools: &ind_tools,
+            trust: &trust,
+        })
+        .expect_err("nonexistent cache dir must fail closed");
+        assert_eq!(err_missing_dir.code, "E_PCC_BASE_CACHE_MISSING");
+
+        // Missing sw-base-cert.json -> E_PCC_BASE_CACHE_MISSING
+        let err_missing_cert = authenticate_store_world_base_cache(&AuthenticateBaseCacheParams {
+            cache_dir: &cache_dir,
+            expected_semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            toolchain: &toolchain,
+            ind_tools: &ind_tools,
+            trust: &trust,
+        })
+        .expect_err("missing sw-base-cert.json must fail closed");
+        assert_eq!(err_missing_cert.code, "E_PCC_BASE_CACHE_MISSING");
+
+        // Populate synthetic 10-module `.olean` closure + valid `sw-base-cert.json`.
+        let mut olean_blake3 = BTreeMap::new();
+        for &m in STORE_WORLD_LEAN_MODULES {
+            let payload = format!("OLEAN_BYTES::{m}::v1").into_bytes();
+            let digest = blake3::hash(&payload).to_hex().to_string();
+            fs::write(oleans_dir.join(format!("{m}.olean")), &payload).unwrap();
+            olean_blake3.insert(m.to_string(), digest);
+        }
+
+        let make_valid_cert = |sem: &str| -> StoreWorldBaseCert {
+            let mut c = StoreWorldBaseCert {
+                schema: SW_BASE_CERT_SCHEMA.to_string(),
+                semantics_blake3: sem.to_string(),
+                olean_blake3: olean_blake3.clone(),
+                lean_sha256: toolchain.lean_binary_sha256.clone(),
+                libleanshared_sha256: toolchain.libleanshared_sha256.clone(),
+                leanexport_sha256: ind_tools.leanexport_sha256.clone(),
+                nanoda_sha256: ind_tools.nanoda_sha256.clone(),
+                leanchecker_paranoid_sha256: ind_tools.leanchecker_paranoid_sha256.clone(),
+                paranoid_verified: true,
+                nanoda_8mb_verified: true,
+                nanoda_stack_size_bytes: STORE_WORLD_NANODA_STACK_BYTES,
+                nanoda_decl_count: 5123,
+                paranoid_elapsed_ms: 214_500,
+                nanoda_elapsed_ms: 4_300,
+                leanexport_elapsed_ms: 2_100,
+                export_blake3: blake3::hash(b"sw-base-export").to_hex().to_string(),
+                axioms: vec![
+                    "propext".to_string(),
+                    "Classical.choice".to_string(),
+                    "Quot.sound".to_string(),
+                ],
+                cert_blake3: String::new(),
+            };
+            c.cert_blake3 = compute_sw_base_cert_blake3(&c);
+            c
+        };
+
+        let cert_path = cache_dir.join(SW_BASE_CERT_FILENAME);
+        let valid_cert = make_valid_cert(PINNED_STORE_WORLD_SEMANTICS_BLAKE3);
+        let valid_json = serde_json::to_string_pretty(&valid_cert).unwrap();
+        fs::write(&cert_path, &valid_json).unwrap();
+
+        // 1. Valid round-trip succeeds and binds all 10 verified `.olean`s + `cert_blake3`.
+        let auth = authenticate_store_world_base_cache(&AuthenticateBaseCacheParams {
+            cache_dir: &cache_dir,
+            expected_semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            toolchain: &toolchain,
+            ind_tools: &ind_tools,
+            trust: &trust,
+        })
+        .expect("valid certified base cache must authenticate");
+        assert_eq!(auth.cert_blake3(), valid_cert.cert_blake3);
+        assert_eq!(auth.verified_oleans().len(), STORE_WORLD_LEAN_MODULES.len());
+        assert_eq!(
+            auth.verified_oleans()["X86_64StoreWorldSem"].blake3(),
+            valid_cert.olean_blake3["X86_64StoreWorldSem"]
+        );
+
+        // 2. 1-bit tamper in `sw-base-cert.json` -> E_PCC_BASE_CACHE_TAMPERED
+        let tampered_json = valid_json.replace("214500", "214501");
+        assert_ne!(tampered_json, valid_json);
+        fs::write(&cert_path, &tampered_json).unwrap();
+        let err_tamper = authenticate_store_world_base_cache(&AuthenticateBaseCacheParams {
+            cache_dir: &cache_dir,
+            expected_semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            toolchain: &toolchain,
+            ind_tools: &ind_tools,
+            trust: &trust,
+        })
+        .expect_err("1-bit tampered sw-base-cert.json must fail closed");
+        assert_eq!(err_tamper.code, "E_PCC_BASE_CACHE_TAMPERED");
+
+        // 2b. Re-signed cert with `paranoid_verified: false` or forbidden axiom -> E_PCC_BASE_CACHE_TAMPERED
+        let mut unverified_cert = make_valid_cert(PINNED_STORE_WORLD_SEMANTICS_BLAKE3);
+        unverified_cert.paranoid_verified = false;
+        unverified_cert.cert_blake3 = compute_sw_base_cert_blake3(&unverified_cert);
+        fs::write(&cert_path, serde_json::to_string_pretty(&unverified_cert).unwrap()).unwrap();
+        let err_unver = authenticate_store_world_base_cache(&AuthenticateBaseCacheParams {
+            cache_dir: &cache_dir,
+            expected_semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            toolchain: &toolchain,
+            ind_tools: &ind_tools,
+            trust: &trust,
+        })
+        .expect_err("paranoid_verified=false must fail closed");
+        assert_eq!(err_unver.code, "E_PCC_BASE_CACHE_TAMPERED");
+
+        let mut sorry_cert = make_valid_cert(PINNED_STORE_WORLD_SEMANTICS_BLAKE3);
+        sorry_cert.axioms.push("sorryAx".to_string());
+        sorry_cert.cert_blake3 = compute_sw_base_cert_blake3(&sorry_cert);
+        fs::write(&cert_path, serde_json::to_string_pretty(&sorry_cert).unwrap()).unwrap();
+        let err_sorry = authenticate_store_world_base_cache(&AuthenticateBaseCacheParams {
+            cache_dir: &cache_dir,
+            expected_semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            toolchain: &toolchain,
+            ind_tools: &ind_tools,
+            trust: &trust,
+        })
+        .expect_err("sorryAx in cert must fail closed");
+        assert_eq!(err_sorry.code, "E_PCC_BASE_CACHE_TAMPERED");
+
+        // Restore valid cert before testing drift & olean mismatch.
+        fs::write(&cert_path, &valid_json).unwrap();
+
+        // 3. Semantics drift -> E_PCC_BASE_CACHE_SEMANTICS_DRIFT
+        let drifted_sem = blake3::hash(b"drifted-semantics-v2").to_hex().to_string();
+        let err_sem = authenticate_store_world_base_cache(&AuthenticateBaseCacheParams {
+            cache_dir: &cache_dir,
+            expected_semantics_blake3: &drifted_sem,
+            toolchain: &toolchain,
+            ind_tools: &ind_tools,
+            trust: &trust,
+        })
+        .expect_err("drifted semantics_blake3 must fail closed");
+        assert_eq!(err_sem.code, "E_PCC_BASE_CACHE_SEMANTICS_DRIFT");
+
+        // 4. Tool binary drift (each of lean, nanoda, leanchecker-paranoid) -> E_PCC_BASE_CACHE_TOOL_DRIFT
+        let mut drifted_tc = toolchain.clone();
+        drifted_tc.lean_binary_sha256 = "f".repeat(64);
+        let err_tool_lean = authenticate_store_world_base_cache(&AuthenticateBaseCacheParams {
+            cache_dir: &cache_dir,
+            expected_semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            toolchain: &drifted_tc,
+            ind_tools: &ind_tools,
+            trust: &trust,
+        })
+        .expect_err("drifted lean sha256 must fail closed");
+        assert_eq!(err_tool_lean.code, "E_PCC_BASE_CACHE_TOOL_DRIFT");
+
+        let mut drifted_ind = ind_tools.clone();
+        drifted_ind.leanchecker_paranoid_sha256 = "e".repeat(64);
+        let err_tool_lc = authenticate_store_world_base_cache(&AuthenticateBaseCacheParams {
+            cache_dir: &cache_dir,
+            expected_semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            toolchain: &toolchain,
+            ind_tools: &drifted_ind,
+            trust: &trust,
+        })
+        .expect_err("drifted leanchecker-paranoid sha256 must fail closed");
+        assert_eq!(err_tool_lc.code, "E_PCC_BASE_CACHE_TOOL_DRIFT");
+
+        // 5. 1-bit flip in `X86_64StoreWorldSem.olean` -> E_PCC_BASE_CACHE_OLEAN_MISMATCH
+        let sw_olean_path = oleans_dir.join("X86_64StoreWorldSem.olean");
+        let mut sw_bytes = fs::read(&sw_olean_path).unwrap();
+        sw_bytes[0] ^= 0x01;
+        fs::write(&sw_olean_path, &sw_bytes).unwrap();
+        let err_olean = authenticate_store_world_base_cache(&AuthenticateBaseCacheParams {
+            cache_dir: &cache_dir,
+            expected_semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            toolchain: &toolchain,
+            ind_tools: &ind_tools,
+            trust: &trust,
+        })
+        .expect_err("1-bit flipped .olean must fail closed");
+        assert_eq!(err_olean.code, "E_PCC_BASE_CACHE_OLEAN_MISMATCH");
+
+        // 6. Honest trust_model labels across all 3 closed modes
+        assert_eq!(
+            compute_store_world_trust_model_for_mode(
+                StoreWorldIndependentKernelMode::PinnedParanoidBase,
+                true,
+                true,
+                true,
+                &trust,
+                PINNED_LEAN_435_BINARY_SHA256,
+            ),
+            TRUST_MODEL_PINNED_PARANOID_BASE
+        );
+        assert_eq!(
+            compute_store_world_trust_model_for_mode(
+                StoreWorldIndependentKernelMode::FullParanoid,
+                true,
+                true,
+                true,
+                &trust,
+                PINNED_LEAN_435_BINARY_SHA256,
+            ),
+            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+        );
+        assert_eq!(
+            compute_store_world_trust_model_for_mode(
+                StoreWorldIndependentKernelMode::PinnedParanoidBase,
+                false,
+                true,
+                true,
+                &trust,
+                PINNED_LEAN_435_BINARY_SHA256,
+            ),
+            "unpinned-dev"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

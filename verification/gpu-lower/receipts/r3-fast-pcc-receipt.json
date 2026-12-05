@@ -1,0 +1,164 @@
+{
+  "schema": "noble-r3-fast-pcc-receipt/v1",
+  "status": "passed",
+  "timestamp_utc": "2026-12-05T17:44:13.363Z",
+  "git_commit": "740a17ad4a7b",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "noble_pcc_sha256": "d93bb0e97610a58904ae41ea816279c6d870731316bfbce9eb659286c050d966",
+  "noble_lower_sha256": "6a4d05e96668b43b84f11c35dd037eab762bb9dcbab59408e3faa966f2572ff2",
+  "total_wall_ms": 555513.005,
+  "stage1_certify_sw_base": {
+    "schema": "noble-sw-base-cert/v1",
+    "semantics_blake3": "6bf536dd56ff56c9a0e8c8dd63f33063106134698b3fe54115968ecae5837729",
+    "cert_blake3": "67a1b5a497842be9a6d26b9999ba364564631e320e1afd5645d78930ddccd9af",
+    "module_count": 10,
+    "olean_blake3": {
+      "NobleMemSem": "6e09f9c8c39ad907f1a072eee527434177f49fbab8461c084321face56f000c7",
+      "X86_64Avx2Sem": "359faee2b8ca614a758c6b3897419995332117ec29c84de62ac52fe9cbff4f3c",
+      "X86_64CallLinkSem": "3bd6327a78c6839cb8dfcf3c4c88043978d7650d62102bfeeb8a664d2d2b28f8",
+      "X86_64CksumSem": "c887c993303a3cc0e5adbcefa4e2980bb1e72878b681d192a8c2170a8829d32b",
+      "X86_64Fnv1aSem": "2e8d68e5c3d8b653f9e4f96b24058d6a52f04c8d8e2c474df7b69cf2143edff3",
+      "X86_64LoopInv": "e8580551ac10ac83e604f8c26087b4f86e7bb7104e678839b60dd179e6a43aae",
+      "X86_64MemEqSem": "b04c30c47c950216e584c7363d42f2253642c749cdb04d2c51c4ca769462dfad",
+      "X86_64MemSem": "30c39bc8f432cd05fba5abeb2e398f8718f62453bf07bdfd662b1cf8f05a572e",
+      "X86_64RespIndexSem": "face9e08227e5b5cd615f559aefa01fdfed633cca4aeeda3849ab3bf8ef22b5d",
+      "X86_64StoreWorldSem": "871a97678ab5509b3e359220f935b02ec47fd63b9f8112d8c73bd5ba78623b6b"
+    },
+    "lean_sha256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+    "libleanshared_sha256": "efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4",
+    "leanexport_sha256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+    "nanoda_sha256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+    "leanchecker_paranoid_sha256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
+    "paranoid_verified": true,
+    "nanoda_8mb_verified": true,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_decl_count": 5448,
+    "paranoid_elapsed_ms": 245112,
+    "nanoda_elapsed_ms": 4336,
+    "leanexport_elapsed_ms": 2455,
+    "export_blake3": "dbb482cac63a8332c44124d7f4e7efcf4f9d538c2764a7158d43afd25fdd8aae",
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "total_certify_wall_ms": 493400.2
+  },
+  "stage2_incremental_kernel_verification": {
+    "trust_model": "lean4.35+nanoda-8MB+pinned-paranoid-base",
+    "cache_immutability_verified": true,
+    "max_per_kernel_gate_ms": 30000,
+    "avg_kernel_wall_ms": 18341.26,
+    "max_kernel_wall_ms": 19514.151,
+    "avg_estimated_full_paranoid_ms": 263453.26,
+    "avg_speedup_vs_full_paranoid_x": 14.36,
+    "reference_nos5_full_paranoid_ms": {
+      "leanchecker_paranoid_ms": 226364,
+      "cold_proof_wall_ms": 499184.993
+    },
+    "kernels": [
+      {
+        "kernel": "os_cap_arena",
+        "ssa_path": "kernels/os/os_cap_arena.nssa",
+        "fn_name": "os_cap_arena_exec",
+        "linked_text_len": 2727,
+        "ssa_blake3": "056cf61cec5852e2796f523ec3e7994741e2410ff6a7a54545669b0330ed0ad7",
+        "raw_linked_text_blake3": "5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c",
+        "stmt_blake3": "0fca0b24526ebda781750b7232d1d015da36076893c8f718d771cb096e813edb",
+        "trust_model": "lean4.35+nanoda-8MB+pinned-paranoid-base",
+        "base_cert_blake3": "67a1b5a497842be9a6d26b9999ba364564631e320e1afd5645d78930ddccd9af",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "wall_ms": 16448.928,
+        "lean_ms": 4985,
+        "leanexport_ms": 2995,
+        "nanoda_ms": 6452,
+        "nanoda_declarations_checked": 5350,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanchecker_paranoid_skipped_via_base_cert": true,
+        "estimated_full_paranoid_ms": 261560.928,
+        "speedup_vs_full_paranoid_x": 15.9
+      },
+      {
+        "kernel": "os_mesh_proto",
+        "ssa_path": "kernels/os/os_mesh_proto.nssa",
+        "fn_name": "os_mesh_proto_exec",
+        "linked_text_len": 3767,
+        "ssa_blake3": "f722349c59519563296d9f6efa98b06f00df8504211947b929958a89c359bd2c",
+        "raw_linked_text_blake3": "18e31aa9ada6c3a7d7645e0a1ac95712dd889f8a4d78f63fe903d4c92196960a",
+        "stmt_blake3": "8e99d6001041d3b2b5f5c6da3a760d7850a5a024a8f53a2524fa2ad6b3f88567",
+        "trust_model": "lean4.35+nanoda-8MB+pinned-paranoid-base",
+        "base_cert_blake3": "67a1b5a497842be9a6d26b9999ba364564631e320e1afd5645d78930ddccd9af",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "wall_ms": 19060.702,
+        "lean_ms": 8059,
+        "leanexport_ms": 2695,
+        "nanoda_ms": 6381,
+        "nanoda_declarations_checked": 5350,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanchecker_paranoid_skipped_via_base_cert": true,
+        "estimated_full_paranoid_ms": 264172.702,
+        "speedup_vs_full_paranoid_x": 13.86
+      },
+      {
+        "kernel": "os_blake3_auth",
+        "ssa_path": "kernels/os/os_blake3_auth.nssa",
+        "fn_name": "os_blake3_auth_exec",
+        "linked_text_len": 4060,
+        "ssa_blake3": "9d56f4a44925eb4c48629760f34f073402fd363f08091db361fbd58ea61b8665",
+        "raw_linked_text_blake3": "217e840ec04b6ab47ffb8df0fe87c5198f1dddca5115d8b160760fbc54ea07db",
+        "stmt_blake3": "a4a53b43a4571a4cf2f235a507895baed50633c2bd39558d387406529fb1a6e7",
+        "trust_model": "lean4.35+nanoda-8MB+pinned-paranoid-base",
+        "base_cert_blake3": "67a1b5a497842be9a6d26b9999ba364564631e320e1afd5645d78930ddccd9af",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "wall_ms": 19514.151,
+        "lean_ms": 8741,
+        "leanexport_ms": 2305,
+        "nanoda_ms": 6813,
+        "nanoda_declarations_checked": 5350,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanchecker_paranoid_skipped_via_base_cert": true,
+        "estimated_full_paranoid_ms": 264626.151,
+        "speedup_vs_full_paranoid_x": 13.56
+      }
+    ]
+  },
+  "stage3_negative_controls": {
+    "all_passed": true,
+    "controls": [
+      {
+        "name": "flip_1bit_x86_64_store_world_sem_olean",
+        "expected_error_code": "E_PCC_BASE_CACHE_OLEAN_MISMATCH",
+        "actual_error_code": "E_PCC_BASE_CACHE_OLEAN_MISMATCH",
+        "rejected": true,
+        "wall_ms": 899.081
+      },
+      {
+        "name": "flip_1bit_sw_base_cert_json",
+        "expected_error_code": "E_PCC_BASE_CACHE_TAMPERED",
+        "actual_error_code": "E_PCC_BASE_CACHE_TAMPERED",
+        "rejected": true,
+        "wall_ms": 760.2
+      },
+      {
+        "name": "flip_1bit_kernel_elf_text",
+        "expected_error_code": "E_PCC_SW_BYTES_MISMATCH",
+        "actual_error_code": "E_PCC_SW_BYTES_MISMATCH",
+        "rejected": true,
+        "wall_ms": 4640.483
+      }
+    ]
+  },
+  "proofs_dir_olean_count": 0
+}
