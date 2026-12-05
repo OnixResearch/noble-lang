@@ -306,14 +306,32 @@ impl NssaTy {
         match self {
             NssaTy::I64 => Ok("i64".into()),
             NssaTy::F64 => Ok("double".into()),
-            NssaTy::Struct(name) => Ok(format!("%struct.{name}")),
-            NssaTy::Enum(name) => Ok(format!("%enum.{name}")),
+            NssaTy::Struct(name) => {
+                if !is_valid_noble_type_name(name) {
+                    return Err(format!(
+                        "E_INVALID_TYPE_NAME: invalid struct name `{name}` (must match ^[A-Za-z_][A-Za-z0-9_]*$ and not be a reserved scalar type)"
+                    ));
+                }
+                Ok(format!("%struct.{name}"))
+            }
+            NssaTy::Enum(name) => {
+                if !is_valid_noble_type_name(name) {
+                    return Err(format!(
+                        "E_INVALID_TYPE_NAME: invalid enum name `{name}` (must match ^[A-Za-z_][A-Za-z0-9_]*$ and not be a reserved scalar type)"
+                    ));
+                }
+                Ok(format!("%enum.{name}"))
+            }
             other => Err(format!(
                 "E_TYPE_MISMATCH: type `{}` cannot be passed directly in LLVM ABI",
                 other.display_name()
             )),
         }
     }
+}
+
+fn is_valid_noble_type_name(name: &str) -> bool {
+    is_valid_noble_fn_ident(name) && name != "i64" && name != "f64"
 }
 
 #[derive(Clone, Debug)]
@@ -649,9 +667,9 @@ impl<'a> Parser<'a> {
         let kw = self.expect("struct")?;
         let name_tok = self.next_tok()?;
         let name = name_tok.text;
-        if name.starts_with('%') || name == "i64" || name == "f64" {
+        if !is_valid_noble_type_name(&name) {
             return Err(format!(
-                "E_PARSE_STRUCT (line {}): invalid struct name `{name}`",
+                "E_INVALID_TYPE_NAME (line {}): invalid struct name `{name}` (must match ^[A-Za-z_][A-Za-z0-9_]*$ and not be a reserved scalar type)",
                 name_tok.line
             ));
         }
@@ -666,6 +684,12 @@ impl<'a> Parser<'a> {
         let mut seen_fields = BTreeSet::new();
         while self.peek() != Some("}") {
             let fname_tok = self.next_tok()?;
+            if !is_valid_noble_fn_ident(&fname_tok.text) {
+                return Err(format!(
+                    "E_INVALID_TYPE_NAME (line {}): invalid field name `{}` in struct `{name}` (must match ^[A-Za-z_][A-Za-z0-9_]*$)",
+                    fname_tok.line, fname_tok.text
+                ));
+            }
             if !seen_fields.insert(fname_tok.text.clone()) {
                 return Err(format!(
                     "E_STRUCT_DUP_FIELD (line {}): duplicate field `{}` in struct `{name}`",
@@ -707,9 +731,9 @@ impl<'a> Parser<'a> {
         let kw = self.expect("enum")?;
         let name_tok = self.next_tok()?;
         let name = name_tok.text;
-        if name.starts_with('%') || name == "i64" || name == "f64" {
+        if !is_valid_noble_type_name(&name) {
             return Err(format!(
-                "E_PARSE_ENUM (line {}): invalid enum name `{name}`",
+                "E_INVALID_TYPE_NAME (line {}): invalid enum name `{name}` (must match ^[A-Za-z_][A-Za-z0-9_]*$ and not be a reserved scalar type)",
                 name_tok.line
             ));
         }
@@ -724,9 +748,9 @@ impl<'a> Parser<'a> {
         let mut seen_variants = BTreeSet::new();
         while self.peek() != Some("}") {
             let vtok = self.next_tok()?;
-            if vtok.text.starts_with('%') {
+            if !is_valid_noble_fn_ident(&vtok.text) {
                 return Err(format!(
-                    "E_PARSE_ENUM (line {}): invalid variant name `{}` in enum `{name}`",
+                    "E_INVALID_TYPE_NAME (line {}): invalid variant name `{}` in enum `{name}` (must match ^[A-Za-z_][A-Za-z0-9_]*$)",
                     vtok.line, vtok.text
                 ));
             }
@@ -4734,5 +4758,154 @@ fn entry(buf %words, buf.u8 %bytes, %hdr: PairI64, %fl: Flag, %k: i64) -> i64 {
                 }
             }
         }
+    }
+
+    #[test]
+    fn r47_p2_4_rejects_invalid_struct_and_enum_type_names() {
+        for (label, bad_src) in [
+            (
+                "struct embedded @",
+                "struct Bad@Name { x: i64 }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "enum embedded @",
+                "enum Bad@Enum { A }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "unique struct embedded @",
+                "unique struct Bad@Name { x: i64 }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "unique enum embedded @",
+                "unique enum Bad@Enum { A }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "quoted struct name",
+                r#"struct "QuotedName" { x: i64 }
+fn f(%x: i64) -> i64 { ret %x }"#,
+            ),
+            (
+                "quoted struct injection",
+                r#"struct "foo @bar(" { x: i64 }
+fn f(%x: i64) -> i64 { ret %x }"#,
+            ),
+            (
+                "quoted enum name",
+                r#"enum "QuotedEnum" { A }
+fn f(%x: i64) -> i64 { ret %x }"#,
+            ),
+            (
+                "struct hyphen",
+                "struct Bad-Name { x: i64 }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "enum hyphen",
+                "enum Bad-Enum { A }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "struct dot",
+                "struct Bad.Name { x: i64 }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "enum dot",
+                "enum Bad.Enum { A }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "struct leading percent",
+                "struct %Bad { x: i64 }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "enum leading percent",
+                "enum %Bad { A }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "struct leading at",
+                "struct @Bad { x: i64 }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "struct digit start",
+                "struct 1Bad { x: i64 }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "enum digit start",
+                "enum 2Bad { A }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "struct dollar punctuation",
+                "struct Bad$Name { x: i64 }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "struct reserved i64",
+                "struct i64 { x: i64 }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "enum reserved f64",
+                "enum f64 { A }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "struct invalid field name with @",
+                "struct GoodStruct { bad@field: i64 }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "struct quoted field name",
+                r#"struct GoodStruct { "bad": i64 }
+fn f(%x: i64) -> i64 { ret %x }"#,
+            ),
+            (
+                "enum invalid variant name with @",
+                "enum GoodEnum { Bad@Var }\nfn f(%x: i64) -> i64 { ret %x }",
+            ),
+            (
+                "enum quoted variant name",
+                r#"enum GoodEnum { "BadVar" }
+fn f(%x: i64) -> i64 { ret %x }"#,
+            ),
+        ] {
+            let parse_err = parse_nssa_module(bad_src).expect_err(&format!(
+                "{label} MUST fail closed in parse_nssa_module with E_INVALID_TYPE_NAME"
+            ));
+            assert!(
+                parse_err.contains("E_INVALID_TYPE_NAME"),
+                "expected E_INVALID_TYPE_NAME from parse_nssa_module for {label}, got: {parse_err}"
+            );
+
+            let lower_err = lower_nssa_module_to_llvm(bad_src, "f", "bad.nssa", ".", false)
+                .expect_err(&format!(
+                    "{label} MUST fail closed in lower_nssa_module_to_llvm with E_INVALID_TYPE_NAME"
+                ));
+            assert!(
+                lower_err.contains("E_INVALID_TYPE_NAME"),
+                "expected E_INVALID_TYPE_NAME from lower_nssa_module_to_llvm for {label}, got: {lower_err}"
+            );
+        }
+
+        let valid_src = r#"
+struct Point_2D { x_coord: i64, y_coord: i64 }
+enum OrderState { Pending, Filled(i64) }
+
+fn f(%p: Point_2D, %st: OrderState) -> i64 {
+  %x = struct.get %p, x_coord
+  %y = struct.get %p, y_coord
+  %sum = i64.add %x, %y
+  %delta = match %st {
+    OrderState::Pending => { yield 0 }
+    OrderState::Filled(%qty) => { yield %qty }
+  }
+  %out = i64.add %sum, %delta
+  ret %out
+}
+"#;
+        let art = lower_nssa_module_to_llvm(valid_src, "f", "valid_types.nssa", ".", false)
+            .expect("valid ASCII struct/enum identifiers must lower cleanly");
+        assert!(
+            art.llvm_x86_64_ir
+                .contains("%struct.Point_2D = type { i64, i64 }"),
+            "expected %struct.Point_2D declaration in IR"
+        );
+        assert!(
+            art.llvm_x86_64_ir
+                .contains("%enum.OrderState = type { i64, i64 }"),
+            "expected %enum.OrderState declaration in IR"
+        );
     }
 }
