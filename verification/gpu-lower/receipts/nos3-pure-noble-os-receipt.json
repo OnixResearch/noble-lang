@@ -1,0 +1,336 @@
+{
+  "schema": "noble-nos3-pure-noble-os-receipt/v1",
+  "milestone": "NOS-3-Part-B",
+  "status": "passed",
+  "wall_ms": 297.196,
+  "build": {
+    "c_lines": 0,
+    "clang_invocations": 0,
+    "lld_invocations": 0,
+    "trampoline_bytes": 367,
+    "verified_noble_os_bytes": 41219,
+    "verified_code_pct": 99.117,
+    "verified_kernels_count": 8,
+    "raw_linked_text_blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191",
+    "linked_text_blake3": "01ee69922fe2afda489a460fa5a60bc7e59d4cacdc161bf4ed33fa7dd38b87b6",
+    "elf_size_bytes": 73728,
+    "elf_blake3": "5e8274564ff80e7465405b14c43ba7d9c411814852883483eaa30707c3446380",
+    "pvh_phys32_entry_hex": "0x00200000",
+    "kernel_entry_vaddr_hex": "0x00201000",
+    "wx_enforced": true,
+    "zero_wx_segments": true,
+    "stack_guard_unmapped": true,
+    "callees": [
+      {
+        "name": "os_cap_arena",
+        "fn_name": "os_cap_arena_exec",
+        "byte_len": 2727,
+        "raw_text_blake3": "5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c"
+      },
+      {
+        "name": "os_shell_parse",
+        "fn_name": "os_shell_parse_exec",
+        "byte_len": 4069,
+        "raw_text_blake3": "77f19b87eab42b0ee9697f6160af1e13436c33d299fcd7b22c8bda7f97055de5"
+      },
+      {
+        "name": "os_linear_ring",
+        "fn_name": "os_linear_ring_exec",
+        "byte_len": 3116,
+        "raw_text_blake3": "1f1cbbe002bc65bcb0777b3b2245e992f82281db874a6e0e7f7fc5a6627ec471"
+      },
+      {
+        "name": "os_cafs_engine",
+        "fn_name": "os_cafs_engine_exec",
+        "byte_len": 4070,
+        "raw_text_blake3": "f4196242ed01760aec15d4f79abc5aedc93f273951cb891bca8eea401a0aa21f"
+      },
+      {
+        "name": "os_kv_engine",
+        "fn_name": "os_kv_engine_exec",
+        "byte_len": 3913,
+        "raw_text_blake3": "d788cb5c723288b0ad989bfffd1f060e991e0e3216773405681307c04088cfcb"
+      },
+      {
+        "name": "os_mesh_proto",
+        "fn_name": "os_mesh_proto_exec",
+        "byte_len": 3767,
+        "raw_text_blake3": "18e31aa9ada6c3a7d7645e0a1ac95712dd889f8a4d78f63fe903d4c92196960a"
+      },
+      {
+        "name": "os_sip_exec",
+        "fn_name": "os_sip_exec_step",
+        "byte_len": 4035,
+        "raw_text_blake3": "cbbaded6e14173e464dee722ef51838d808be644941b7a4d615952b0f879d928"
+      }
+    ],
+    "independent_elf_audit": {
+      "elf_size_bytes": 73728,
+      "pt_load_count": 2,
+      "wx_segments": 0,
+      "pvh_phys32_entry_hex": "0x00200000"
+    }
+  },
+  "live_cloud_hypervisor": {
+    "vmm": "cloud-hypervisor v54.0.0",
+    "boot_to_banner_ms": 19.513,
+    "boot_banner": "NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8",
+    "commands_passed": 24,
+    "commands_total": 24,
+    "shutdown_banner": "NOBLE_PURE_OS_SHUTDOWN",
+    "shutdown_exit_code": 0,
+    "command_transcript": [
+      {
+        "cmd": "help",
+        "output": "CMDS: help ps schemes mem ls cat write mkfs get set del spawn step hotswap mesh shutdown",
+        "passed": true
+      },
+      {
+        "cmd": "ps",
+        "output": "PS OK a=1 h=0 m=0 s=1 w=0",
+        "passed": true
+      },
+      {
+        "cmd": "schemes",
+        "output": "SCHEMES: tty: sys: net: kv: proc: blk: fs: exec: mesh:",
+        "passed": true
+      },
+      {
+        "cmd": "mem",
+        "output": "MEM: PURE_NOBLE_WX c_lines=0 clang=0 world=16384B",
+        "passed": true
+      },
+      {
+        "cmd": "mkfs",
+        "output": "MKFS_OK",
+        "passed": true
+      },
+      {
+        "cmd": "write hello",
+        "output": "WRITE_OK",
+        "passed": true
+      },
+      {
+        "cmd": "ls",
+        "output": "LS OK count=1",
+        "passed": true
+      },
+      {
+        "cmd": "cat fs:hello",
+        "output": "FS_OK",
+        "passed": true
+      },
+      {
+        "cmd": "cat sys:rings",
+        "output": "RINGS OK",
+        "passed": true
+      },
+      {
+        "cmd": "set k1 pure_noble",
+        "output": "KV_OK",
+        "passed": true
+      },
+      {
+        "cmd": "get k1",
+        "output": "KV_OK pure_noble",
+        "passed": true
+      },
+      {
+        "cmd": "cat kv:k1",
+        "output": "KV_OK pure_noble",
+        "passed": true
+      },
+      {
+        "cmd": "del k1",
+        "output": "KV_OK",
+        "passed": true
+      },
+      {
+        "cmd": "get k1",
+        "output": "KV_MISS",
+        "passed": true
+      },
+      {
+        "cmd": "spawn",
+        "output": "SPAWN_OK",
+        "passed": true
+      },
+      {
+        "cmd": "ps",
+        "output": "PS OK a=2 h=0 m=0 s=1 w=0",
+        "passed": true
+      },
+      {
+        "cmd": "step",
+        "output": "STEP_OK",
+        "passed": true
+      },
+      {
+        "cmd": "hotswap",
+        "output": "HOTSWAP_OK",
+        "passed": true
+      },
+      {
+        "cmd": "hotswap escalate",
+        "output": "ERR_HOTSWAP_ESCALATION",
+        "passed": true
+      },
+      {
+        "cmd": "mesh",
+        "output": "MESH_OK",
+        "passed": true
+      },
+      {
+        "cmd": "mesh deny",
+        "output": "ERR_CAP_DENIED",
+        "passed": true
+      },
+      {
+        "cmd": "mesh migrate",
+        "output": "MESH_OK",
+        "passed": true
+      },
+      {
+        "cmd": "step",
+        "output": "ERR_SIP_TRANSFERRED",
+        "passed": true
+      },
+      {
+        "cmd": "ps",
+        "output": "PS OK a=2 h=1 m=1 s=3 w=1",
+        "passed": true
+      }
+    ]
+  },
+  "live_qemu_kvm": {
+    "vmm": "QEMU emulator version 11.1.2",
+    "boot_to_banner_ms": 99.939,
+    "boot_banner": "NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8",
+    "commands_passed": 24,
+    "commands_total": 24,
+    "shutdown_banner": "NOBLE_PURE_OS_SHUTDOWN",
+    "shutdown_exit_code": 0,
+    "command_transcript": [
+      {
+        "cmd": "help",
+        "output": "CMDS: help ps schemes mem ls cat write mkfs get set del spawn step hotswap mesh shutdown",
+        "passed": true
+      },
+      {
+        "cmd": "ps",
+        "output": "PS OK a=1 h=0 m=0 s=1 w=0",
+        "passed": true
+      },
+      {
+        "cmd": "schemes",
+        "output": "SCHEMES: tty: sys: net: kv: proc: blk: fs: exec: mesh:",
+        "passed": true
+      },
+      {
+        "cmd": "mem",
+        "output": "MEM: PURE_NOBLE_WX c_lines=0 clang=0 world=16384B",
+        "passed": true
+      },
+      {
+        "cmd": "mkfs",
+        "output": "MKFS_OK",
+        "passed": true
+      },
+      {
+        "cmd": "write hello",
+        "output": "WRITE_OK",
+        "passed": true
+      },
+      {
+        "cmd": "ls",
+        "output": "LS OK count=1",
+        "passed": true
+      },
+      {
+        "cmd": "cat fs:hello",
+        "output": "FS_OK",
+        "passed": true
+      },
+      {
+        "cmd": "cat sys:rings",
+        "output": "RINGS OK",
+        "passed": true
+      },
+      {
+        "cmd": "set k1 pure_noble",
+        "output": "KV_OK",
+        "passed": true
+      },
+      {
+        "cmd": "get k1",
+        "output": "KV_OK pure_noble",
+        "passed": true
+      },
+      {
+        "cmd": "cat kv:k1",
+        "output": "KV_OK pure_noble",
+        "passed": true
+      },
+      {
+        "cmd": "del k1",
+        "output": "KV_OK",
+        "passed": true
+      },
+      {
+        "cmd": "get k1",
+        "output": "KV_MISS",
+        "passed": true
+      },
+      {
+        "cmd": "spawn",
+        "output": "SPAWN_OK",
+        "passed": true
+      },
+      {
+        "cmd": "ps",
+        "output": "PS OK a=2 h=0 m=0 s=1 w=0",
+        "passed": true
+      },
+      {
+        "cmd": "step",
+        "output": "STEP_OK",
+        "passed": true
+      },
+      {
+        "cmd": "hotswap",
+        "output": "HOTSWAP_OK",
+        "passed": true
+      },
+      {
+        "cmd": "hotswap escalate",
+        "output": "ERR_HOTSWAP_ESCALATION",
+        "passed": true
+      },
+      {
+        "cmd": "mesh",
+        "output": "MESH_OK",
+        "passed": true
+      },
+      {
+        "cmd": "mesh deny",
+        "output": "ERR_CAP_DENIED",
+        "passed": true
+      },
+      {
+        "cmd": "mesh migrate",
+        "output": "MESH_OK",
+        "passed": true
+      },
+      {
+        "cmd": "step",
+        "output": "ERR_SIP_TRANSFERRED",
+        "passed": true
+      },
+      {
+        "cmd": "ps",
+        "output": "PS OK a=2 h=1 m=1 s=3 w=1",
+        "passed": true
+      }
+    ]
+  }
+}

@@ -51,6 +51,7 @@ use noble_lower::nssa_call_ir::{
 };
 use noble_lower::nssa_merkle::hash_nssa_source;
 use noble_lower::nssa_module::lower_nssa_module_to_llvm;
+use noble_lower::pure_noble_os::{run_build_pure_noble_os, BuildPureNobleOsArgs};
 use noble_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
@@ -2368,6 +2369,43 @@ fn main() {
             lld_bin,
         };
         match run_build_noble_os(&os_args) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "built": false,
+                        "error_code": err.code,
+                        "error": err.message,
+                    }))
+                    .unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("build-pure-noble-os") {
+        let rest = &args[2..];
+        let output_path = match cli_arg_val(rest, "--out").or_else(|| cli_arg_val(rest, "--output"))
+        {
+            Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+            _ => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"error","built":false,"error_code":"E_PURE_OS_USAGE","error":"build-pure-noble-os requires --out <ELF>"})
+                );
+                std::process::exit(2);
+            }
+        };
+        let pure_args = BuildPureNobleOsArgs { output_path };
+        match run_build_pure_noble_os(&pure_args) {
             Ok(receipt) => {
                 println!(
                     "{}",
