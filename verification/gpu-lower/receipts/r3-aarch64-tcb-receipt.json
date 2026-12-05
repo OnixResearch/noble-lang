@@ -1,0 +1,462 @@
+{
+  "schema": "noble-r3-aarch64-regalloc-receipt/v1",
+  "milestone": "R3-TRACK-5-AARCH64-AND-REGALLOC",
+  "title": "Verified ARM64 (Aarch64PureSem.lean, 4th Formally Verified ISA) + Register-Allocating StoreWorld x86-64 Codegen Optimizer",
+  "timestamp_utc": "2026-12-05T17:56:08.340Z",
+  "host": "aspen3",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "status": "PASS",
+  "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid-fresh",
+  "stage1_aarch64_formal_verification": {
+    "proof_path": "verification/gpu-lower/proofs/Aarch64PureSem.lean",
+    "proof_sha256": "39388cd6720ee4741b38ad37d06373fd5acc6225ce1a583eec174a2cd2197562",
+    "line_count": 1850,
+    "isa": "aarch64",
+    "abi": "AAPCS64",
+    "verification_tier": "T1_NATIVE_BYTES",
+    "timing_grade_policy": "step_count_only_ooo",
+    "verified_arm64_kernels": [
+      {
+        "name": "a64_cap_attenuate",
+        "words": 3,
+        "bytes": 12,
+        "theorem": "Aarch64PureSem.a64_cap_attenuate_sound"
+      },
+      {
+        "name": "a64_mesh_delegate",
+        "words": 10,
+        "bytes": 40,
+        "theorem": "Aarch64PureSem.a64_mesh_delegate_sound"
+      },
+      {
+        "name": "a64_sip_subsumption",
+        "words": 11,
+        "bytes": 44,
+        "theorem": "Aarch64PureSem.a64_sip_subsumption_sound"
+      },
+      {
+        "name": "a64_slot_update_select",
+        "words": 10,
+        "bytes": 40,
+        "theorem": "Aarch64PureSem.a64_slot_update_select_sound"
+      }
+    ],
+    "exported_theorem_count": 13,
+    "exported_theorems": [
+      "Aarch64PureSem.readMem64Le_writeMem64Le_eq",
+      "Aarch64PureSem.writeMem64Le_outside",
+      "Aarch64PureSem.a64_cap_attenuate_sound",
+      "Aarch64PureSem.a64_mesh_delegate_sound",
+      "Aarch64PureSem.a64_sip_subsumption_sound",
+      "Aarch64PureSem.a64_slot_update_select_sound",
+      "Aarch64PureSem.a64_all_kernels_validate",
+      "Aarch64PureSem.a64_decoder_coverage_ok",
+      "Aarch64PureSem.a64_tampered_cap_opcode_rejected",
+      "Aarch64PureSem.a64_tampered_mesh_opcode_rejected",
+      "Aarch64PureSem.a64_tampered_sip_opcode_rejected",
+      "Aarch64PureSem.a64_callee_saved_clobber_rejected",
+      "Aarch64PureSem.a64_ooo_exact_wcet_rejected"
+    ],
+    "fail_closed_negative_controls": [
+      "Aarch64PureSem.a64_tampered_cap_opcode_rejected",
+      "Aarch64PureSem.a64_tampered_mesh_opcode_rejected",
+      "Aarch64PureSem.a64_tampered_sip_opcode_rejected",
+      "Aarch64PureSem.a64_callee_saved_clobber_rejected",
+      "Aarch64PureSem.a64_ooo_exact_wcet_rejected"
+    ],
+    "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "toolchain_sha256": {
+      "lean": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+      "leanexport": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+      "nanoda_bin": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+      "leanchecker_paranoid": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea"
+    },
+    "lean_compile_ms": 2537.5,
+    "lean_warnings": 0,
+    "sorry_count": 0,
+    "native_axioms": 0,
+    "permitted_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "observed_axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "theorem_axioms": {
+      "Aarch64PureSem.readMem64Le_writeMem64Le_eq": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.writeMem64Le_outside": [
+        "propext",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.a64_cap_attenuate_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.a64_mesh_delegate_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.a64_sip_subsumption_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.a64_slot_update_select_sound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.a64_all_kernels_validate": [
+        "propext",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.a64_decoder_coverage_ok": [
+        "propext",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.a64_tampered_cap_opcode_rejected": [
+        "propext",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.a64_tampered_mesh_opcode_rejected": [
+        "propext",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.a64_tampered_sip_opcode_rejected": [
+        "propext",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.a64_callee_saved_clobber_rejected": [
+        "propext",
+        "Quot.sound"
+      ],
+      "Aarch64PureSem.a64_ooo_exact_wcet_rejected": []
+    },
+    "leanexport": {
+      "status": "PASS",
+      "wall_ms": 652,
+      "export_lines": 226481,
+      "export_bytes": 11527111,
+      "export_sha256": "96ea615bee66205f227f0ac561cba7d98ba70e1ea53fb07e26fa6300e565c48a",
+      "exported_roots": 13
+    },
+    "nanoda_bin": {
+      "status": "PASS",
+      "ulimit_s_kb": 8192,
+      "stack_size_bytes": 8388608,
+      "unpermitted_axiom_hard_error": true,
+      "declarations_checked": 3137,
+      "wall_ms": 843
+    },
+    "leanchecker_paranoid_fresh": {
+      "status": "PASS",
+      "wall_ms": 44759.1
+    },
+    "proofs_dir_olean_count": 0
+  },
+  "stage2_store_world_regalloc_x86_64": {
+    "module_path": "crates/noble-lower/src/store_world_regalloc.rs",
+    "forbid_unsafe_code": true,
+    "allocatable_registers": [
+      "r8",
+      "r9",
+      "r10",
+      "r11",
+      "rbx",
+      "r12",
+      "r13",
+      "r14",
+      "r15"
+    ],
+    "optimizations": [
+      "top_level_constant_propagation",
+      "fused_cmp_jcc_branch_lowering",
+      "loop_aware_live_interval_register_coloring",
+      "color_reused_disp8_spill_frame",
+      "empty_branch_jmp_elision"
+    ],
+    "kernels_tested": 8,
+    "total_baseline_text_bytes": 29494,
+    "total_regalloc_text_bytes": 9834,
+    "aggregate_size_reduction_pct": 66.66,
+    "aggregate_compression_ratio": 2.999,
+    "total_zen5_parity_checks": 1569,
+    "total_zen5_parity_mismatches": 0,
+    "geomean_zen5_speedup_x": 2.17,
+    "kernels": [
+      {
+        "baseline_frame_bytes": 624,
+        "baseline_text_blake3": "738097221ada736ff52afb7e1623f9e93226b401a0c1938b402a0c14a7e8ca6c",
+        "baseline_text_bytes": 2727,
+        "compression_ratio": 3.274,
+        "const_folded_slots": 21,
+        "dead_slots": 1,
+        "fn_name": "os_cap_arena_exec",
+        "fused_cond_slots": 5,
+        "kernel": "os_cap_arena",
+        "num_slots": 78,
+        "reg_allocated_slots": 38,
+        "regalloc_frame_bytes": 112,
+        "regalloc_text_blake3": "07038f4ad084dbd3e38963b77afe17c5cfa97b2c4d09d132c63d2988145032e7",
+        "regalloc_text_bytes": 833,
+        "saved_callee_regs": [
+          "rbx",
+          "r12",
+          "r13",
+          "r14",
+          "r15"
+        ],
+        "size_reduction_pct": 69.45,
+        "spill_frame_slots": 13,
+        "spilled_slots": 13,
+        "ssa_blake3": "056cf61cec5852e2796f523ec3e7994741e2410ff6a7a54545669b0330ed0ad7",
+        "zen5_parity_checks": 241,
+        "zen5_parity_mismatches": 0,
+        "zen5_bench_iters": 500000,
+        "baseline_ns_per_call": 49.37,
+        "regalloc_ns_per_call": 19.2,
+        "zen5_speedup_x": 2.572
+      },
+      {
+        "baseline_frame_bytes": 672,
+        "baseline_text_blake3": "bfc0b239b97f9c668906862e694b41f7ef32b631efee55f122b4544bb961fd68",
+        "baseline_text_bytes": 3116,
+        "compression_ratio": 3.176,
+        "const_folded_slots": 23,
+        "dead_slots": 1,
+        "fn_name": "os_linear_ring_exec",
+        "fused_cond_slots": 5,
+        "kernel": "os_linear_ring",
+        "num_slots": 84,
+        "reg_allocated_slots": 24,
+        "regalloc_frame_bytes": 96,
+        "regalloc_text_blake3": "298b31fe8556ecf71e4c3bb14676c2ddfbd8a287844cce65bbfbb318dc72312c",
+        "regalloc_text_bytes": 981,
+        "saved_callee_regs": [
+          "rbx",
+          "r12",
+          "r13",
+          "r14",
+          "r15"
+        ],
+        "size_reduction_pct": 68.52,
+        "spill_frame_slots": 11,
+        "spilled_slots": 31,
+        "ssa_blake3": "d868989b90381c69b07fff82d0b4fa173b17a8c99dddacae47cc002c00a0e556",
+        "zen5_parity_checks": 201,
+        "zen5_parity_mismatches": 0,
+        "zen5_bench_iters": 2000000,
+        "baseline_ns_per_call": 9.79,
+        "regalloc_ns_per_call": 4.47,
+        "zen5_speedup_x": 2.189
+      },
+      {
+        "baseline_frame_bytes": 944,
+        "baseline_text_blake3": "c44de3f963c124abce230c04a60e42fea7eca87e153691976143dfaf3d8fd9bb",
+        "baseline_text_bytes": 4070,
+        "compression_ratio": 2.526,
+        "const_folded_slots": 26,
+        "dead_slots": 1,
+        "fn_name": "os_cafs_engine_exec",
+        "fused_cond_slots": 0,
+        "kernel": "os_cafs_engine",
+        "num_slots": 118,
+        "reg_allocated_slots": 49,
+        "regalloc_frame_bytes": 192,
+        "regalloc_text_blake3": "6cabcb7af5f8145899820e7865cd3bb2e7647e288be5f4597f53845c934a9334",
+        "regalloc_text_bytes": 1611,
+        "saved_callee_regs": [
+          "rbx",
+          "r12",
+          "r13",
+          "r14",
+          "r15"
+        ],
+        "size_reduction_pct": 60.42,
+        "spill_frame_slots": 23,
+        "spilled_slots": 42,
+        "ssa_blake3": "0ca4ca8e6521ea6519b844341acbff9d991d62fe7877082c682b05941b55b73e",
+        "zen5_parity_checks": 201,
+        "zen5_parity_mismatches": 0,
+        "zen5_bench_iters": 500000,
+        "baseline_ns_per_call": 61.65,
+        "regalloc_ns_per_call": 31.93,
+        "zen5_speedup_x": 1.931
+      },
+      {
+        "baseline_frame_bytes": 784,
+        "baseline_text_blake3": "6278e1ff96ad22b0d66c57d3a17de6539313e696890e44b5ea0b85954b8e8523",
+        "baseline_text_bytes": 4035,
+        "compression_ratio": 2.456,
+        "const_folded_slots": 21,
+        "dead_slots": 1,
+        "fn_name": "os_sip_exec_step",
+        "fused_cond_slots": 5,
+        "kernel": "os_sip_exec",
+        "num_slots": 98,
+        "reg_allocated_slots": 31,
+        "regalloc_frame_bytes": 256,
+        "regalloc_text_blake3": "64e87b462e96e18afdc6598999324923c2cd1af262c0e20362f174683afc155d",
+        "regalloc_text_bytes": 1643,
+        "saved_callee_regs": [
+          "rbx",
+          "r12",
+          "r13",
+          "r14",
+          "r15"
+        ],
+        "size_reduction_pct": 59.28,
+        "spill_frame_slots": 31,
+        "spilled_slots": 40,
+        "ssa_blake3": "cb0e2378e2db1a40f4d21d9d5c25c3add0c6a6ef42ee08706949b06478c1db5f",
+        "zen5_parity_checks": 168,
+        "zen5_parity_mismatches": 0,
+        "zen5_bench_iters": 2000000,
+        "baseline_ns_per_call": 15.5,
+        "regalloc_ns_per_call": 7.18,
+        "zen5_speedup_x": 2.16
+      },
+      {
+        "baseline_frame_bytes": 784,
+        "baseline_text_blake3": "02d6ff90e615b76a32900673e267d116edb0e0626731fbb1b0837f318cee5ded",
+        "baseline_text_bytes": 3767,
+        "compression_ratio": 3.075,
+        "const_folded_slots": 21,
+        "dead_slots": 0,
+        "fn_name": "os_mesh_proto_exec",
+        "fused_cond_slots": 8,
+        "kernel": "os_mesh_proto",
+        "num_slots": 98,
+        "reg_allocated_slots": 36,
+        "regalloc_frame_bytes": 96,
+        "regalloc_text_blake3": "d2d6daf2169967b79561444a4ab5281db6600b567fb053f403f24a994acdd7c8",
+        "regalloc_text_bytes": 1225,
+        "saved_callee_regs": [
+          "rbx",
+          "r12",
+          "r13",
+          "r14",
+          "r15"
+        ],
+        "size_reduction_pct": 67.48,
+        "spill_frame_slots": 11,
+        "spilled_slots": 33,
+        "ssa_blake3": "f722349c59519563296d9f6efa98b06f00df8504211947b929958a89c359bd2c",
+        "zen5_parity_checks": 221,
+        "zen5_parity_mismatches": 0,
+        "zen5_bench_iters": 2000000,
+        "baseline_ns_per_call": 15.15,
+        "regalloc_ns_per_call": 6.69,
+        "zen5_speedup_x": 2.265
+      },
+      {
+        "baseline_frame_bytes": 736,
+        "baseline_text_blake3": "bee11e7831b5593eb12df8aa482d07d4ed5895a4c604479767f1cd08ab6f44ca",
+        "baseline_text_bytes": 3797,
+        "compression_ratio": 3.357,
+        "const_folded_slots": 26,
+        "dead_slots": 0,
+        "fn_name": "os_net_frame_exec",
+        "fused_cond_slots": 11,
+        "kernel": "os_net_frame",
+        "num_slots": 92,
+        "reg_allocated_slots": 34,
+        "regalloc_frame_bytes": 80,
+        "regalloc_text_blake3": "883e70b925a60bbc4b7b0ba866d09bca53c0510a009846e071b268931750ddeb",
+        "regalloc_text_bytes": 1131,
+        "saved_callee_regs": [
+          "rbx",
+          "r12",
+          "r13",
+          "r14",
+          "r15"
+        ],
+        "size_reduction_pct": 70.21,
+        "spill_frame_slots": 9,
+        "spilled_slots": 21,
+        "ssa_blake3": "79ad560fb0464774f0e8320e85869932d1be8ae3e9a02cb65f423e6298d48591",
+        "zen5_parity_checks": 201,
+        "zen5_parity_mismatches": 0,
+        "zen5_bench_iters": 2000000,
+        "baseline_ns_per_call": 14.18,
+        "regalloc_ns_per_call": 5.49,
+        "zen5_speedup_x": 2.584
+      },
+      {
+        "baseline_frame_bytes": 832,
+        "baseline_text_blake3": "a5de26793a41ca231e388969704727929c4e13fa6b983e9f8738635f55381bb0",
+        "baseline_text_bytes": 3913,
+        "compression_ratio": 3.05,
+        "const_folded_slots": 25,
+        "dead_slots": 1,
+        "fn_name": "os_kv_engine_exec",
+        "fused_cond_slots": 9,
+        "kernel": "os_kv_engine",
+        "num_slots": 104,
+        "reg_allocated_slots": 39,
+        "regalloc_frame_bytes": 144,
+        "regalloc_text_blake3": "bc5cf01a147ebe1e3ce5bef84c453cc55cb5f3597b98a4e2c773284a1c5e5e4d",
+        "regalloc_text_bytes": 1283,
+        "saved_callee_regs": [
+          "rbx",
+          "r12",
+          "r13",
+          "r14",
+          "r15"
+        ],
+        "size_reduction_pct": 67.21,
+        "spill_frame_slots": 17,
+        "spilled_slots": 30,
+        "ssa_blake3": "f004195eebaae2685e5ab5d3b29a8ac9f0106c6a8017e88988fa5aed65ccd385",
+        "zen5_parity_checks": 161,
+        "zen5_parity_mismatches": 0,
+        "zen5_bench_iters": 500000,
+        "baseline_ns_per_call": 115.05,
+        "regalloc_ns_per_call": 56.42,
+        "zen5_speedup_x": 2.039
+      },
+      {
+        "baseline_frame_bytes": 752,
+        "baseline_text_blake3": "ea8f4d8a9fe95949f50e7f044b08339d6ffd8d49031b014ac77ce7f5e2161372",
+        "baseline_text_bytes": 4069,
+        "compression_ratio": 3.61,
+        "const_folded_slots": 9,
+        "dead_slots": 0,
+        "fn_name": "os_shell_parse_exec",
+        "fused_cond_slots": 32,
+        "kernel": "os_shell_parse",
+        "num_slots": 94,
+        "reg_allocated_slots": 46,
+        "regalloc_frame_bytes": 64,
+        "regalloc_text_blake3": "fd6a60341ed2fb84f73fb4c0ea5ad621e6cb69425f51156091e890734549fc51",
+        "regalloc_text_bytes": 1127,
+        "saved_callee_regs": [
+          "rbx",
+          "r12",
+          "r13",
+          "r14",
+          "r15"
+        ],
+        "size_reduction_pct": 72.3,
+        "spill_frame_slots": 7,
+        "spilled_slots": 7,
+        "ssa_blake3": "b75e9c809a1d117f9ea824ae5a29df65aa1dc2115944f42c223089aa2e6b72d0",
+        "zen5_parity_checks": 183,
+        "zen5_parity_mismatches": 0,
+        "zen5_bench_iters": 500000,
+        "baseline_ns_per_call": 93.3,
+        "regalloc_ns_per_call": 53.08,
+        "zen5_speedup_x": 1.758
+      }
+    ]
+  }
+}
