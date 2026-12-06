@@ -412,33 +412,52 @@ theorem nobleOsPageTable_valid :
 
 -- ----------------------------------------------------------------------------
 -- Theorem A.3: CR3 Domain Isolation & `LendMut` Exclusive Transfer
+-- (Mixed 4 KiB / 2 MiB Physical Byte-Range Disjointness)
 -- ----------------------------------------------------------------------------
 
-/-- Two physical frame predicates are disjoint iff no physical frame belongs to both. -/
-def DisjointFrameRanges (r1 r2 : UInt64 → Prop) : Prop :=
-  ∀ p : UInt64, r1 p → ¬ r2 p
+/-- Size in bytes of a hardware page-table leaf mapping (2 MiB huge page vs 4 KiB page). -/
+def pageSizeOf (res : WalkResult) : Nat :=
+  if res.isHuge2M then 2097152 else 4096
 
-/-- Every writable mapping under `cr3` targets a physical frame within `range`. -/
-def DomainWritableIn (mem : PageTableMem) (cr3 : UInt64) (range : UInt64 → Prop) : Prop :=
-  ∀ va res, walk4Level mem cr3 va = some res → res.effWrite = true → range res.physAddr
+/-- Half-open covered physical byte interval `[physAddr, physAddr + pageSize)` of a walk result. -/
+def coveredPhysRange (res : WalkResult) : Nat × Nat :=
+  (res.physAddr.toNat, res.physAddr.toNat + pageSizeOf res)
 
-/-- Two distinct SIP CR3 roots built with disjoint physical frame ranges share ZERO
-    writable physical frames. -/
+/-- Physical byte `p` is covered by the leaf mapping `res`. -/
+def inPhysRange (p : Nat) (res : WalkResult) : Prop :=
+  (coveredPhysRange res).1 ≤ p ∧ p < (coveredPhysRange res).2
+
+/-- Two half-open physical byte intervals `[a1, b1)` and `[a2, b2)` are disjoint. -/
+def rangesDisjoint (r1 r2 : Nat × Nat) : Prop :=
+  r1.2 ≤ r2.1 ∨ r2.2 ≤ r1.1
+
+/-- Two physical byte-set predicates are disjoint iff no physical byte belongs to both. -/
+def DisjointPhysByteSets (r1 r2 : Nat → Prop) : Prop :=
+  ∀ p : Nat, r1 p → ¬ r2 p
+
+/-- Every writable mapping under `cr3` (whether 4 KiB or 2 MiB) covers only physical bytes
+    within `range`. -/
+def DomainWritableBytesIn (mem : PageTableMem) (cr3 : UInt64) (range : Nat → Prop) : Prop :=
+  ∀ va res, walk4Level mem cr3 va = some res → res.effWrite = true →
+    ∀ p : Nat, inPhysRange p res → range p
+
+/-- Two distinct SIP CR3 roots built with disjoint physical byte sets share ZERO
+    writable physical bytes across both 4 KiB and 2 MiB mappings. -/
 theorem pt_cr3_domain_isolation
-    (mem : PageTableMem) (cr3_1 cr3_2 : UInt64) (r1 r2 : UInt64 → Prop)
-    (hBound1 : DomainWritableIn mem cr3_1 r1)
-    (hBound2 : DomainWritableIn mem cr3_2 r2)
-    (hDisj : DisjointFrameRanges r1 r2)
+    (mem : PageTableMem) (cr3_1 cr3_2 : UInt64) (r1 r2 : Nat → Prop)
+    (hBound1 : DomainWritableBytesIn mem cr3_1 r1)
+    (hBound2 : DomainWritableBytesIn mem cr3_2 r2)
+    (hDisj : DisjointPhysByteSets r1 r2)
     (va1 va2 : UInt64) (res1 res2 : WalkResult)
     (hWalk1 : walk4Level mem cr3_1 va1 = some res1)
     (hWalk2 : walk4Level mem cr3_2 va2 = some res2)
     (hW1 : res1.effWrite = true)
     (hW2 : res2.effWrite = true) :
-    res1.physAddr ≠ res2.physAddr := by
-  intro hEq
-  have hr1 : r1 res1.physAddr := hBound1 va1 res1 hWalk1 hW1
-  have hr2 : r2 res1.physAddr := hEq ▸ hBound2 va2 res2 hWalk2 hW2
-  exact hDisj res1.physAddr hr1 hr2
+    ∀ p : Nat, inPhysRange p res1 → inPhysRange p res2 → False := by
+  intro p hp1 hp2
+  have hr1 : r1 p := hBound1 va1 res1 hWalk1 hW1 p hp1
+  have hr2 : r2 p := hBound2 va2 res2 hWalk2 hW2 p hp2
+  exact hDisj p hr1 hr2
 
 /-- Exclusive `LendMut` capability transfer between two SIP CR3 domains:
     revokes the donor's mapping at `donorVa` (setting its leaf PTE to `0`) and grants
@@ -454,7 +473,7 @@ structure LendMutTransfer where
   deriving DecidableEq, Repr
 
 /-- Apply a `LendMut` capability transfer to page-table memory:
-    1. Revokes donor's leaf PTE (`mkGuardPte = 0`).
+    1. Revokes donor's leaf PTE (`mkGuardPte = 0`, `P=0`).
     2. Installs exclusive RW+NX leaf PTE (`mkRwNxPte framePhys`) in recipient's PT. -/
 def applyLendMut (mem : PageTableMem) (t : LendMutTransfer) : PageTableMem :=
   fun tableBase idx =>
@@ -465,35 +484,241 @@ def applyLendMut (mem : PageTableMem) (t : LendMutTransfer) : PageTableMem :=
     else
       mem tableBase idx
 
-/-- After a `LendMut` exclusive transfer (where the donor's unique mapping to `t.framePhys`
-    was at `t.donorVa` and is now revoked), the transferred frame is exclusively writable
-    by the recipient and zero frames are writable by both domains. -/
+private theorem applyLendMut_eq_of_ne (mem : PageTableMem) (t : LendMutTransfer)
+    (tb : UInt64) (idx : Nat)
+    (h1 : tb ≠ t.donorPtBase) (h2 : tb ≠ t.recipPtBase) :
+    applyLendMut mem t tb idx = mem tb idx := by
+  unfold applyLendMut
+  have hb1 : (tb == t.donorPtBase) = false := beq_false_of_ne h1
+  have hb2 : (tb == t.recipPtBase) = false := beq_false_of_ne h2
+  simp [hb1, hb2]
+
+private theorem ptePresent_mkGuardPte : ptePresent mkGuardPte = false := by decide
+
+private theorem pteFrameAddr_mkRwNxPte (paddr : UInt64)
+    (hAlign : paddr &&& PTE_ADDR_MASK = paddr) :
+    pteFrameAddr (mkRwNxPte paddr) = paddr := by
+  unfold pteFrameAddr mkRwNxPte
+  rw [uint64_and_or_distrib, uint64_and_assoc]
+  have hMask : PTE_ADDR_MASK &&& PTE_ADDR_MASK = PTE_ADDR_MASK := by decide
+  have hFlags : (PTE_PRESENT ||| PTE_WRITABLE ||| PTE_NX) &&& PTE_ADDR_MASK = 0 := by decide
+  rw [hMask, hFlags, hAlign]
+  apply UInt64.eq_of_toBitVec_eq
+  exact BitVec.or_zero
+
+/-- Structural well-formedness of a `LendMut` transfer's page-table hierarchy:
+    the two modified leaf PT bases are distinct from all upper-level tables (PML4/PDPT/PD)
+    and from the opposite domain's leaf PTs. -/
+def LendMutTablesDisjoint (mem : PageTableMem) (t : LendMutTransfer) : Prop :=
+  t.donorPtBase ≠ t.recipPtBase ∧
+  (∀ va : UInt64,
+    let e4 := mem t.donorCr3 (vaPml4Idx va)
+    let e3 := mem (pteFrameAddr e4) (vaPdptIdx va)
+    let e2 := mem (pteFrameAddr e3) (vaPdIdx va)
+    t.donorCr3 ≠ t.donorPtBase ∧ t.donorCr3 ≠ t.recipPtBase ∧
+    pteFrameAddr e4 ≠ t.donorPtBase ∧ pteFrameAddr e4 ≠ t.recipPtBase ∧
+    pteFrameAddr e3 ≠ t.donorPtBase ∧ pteFrameAddr e3 ≠ t.recipPtBase ∧
+    pteFrameAddr e2 ≠ t.recipPtBase) ∧
+  (∀ va : UInt64,
+    let e4 := mem t.recipCr3 (vaPml4Idx va)
+    let e3 := mem (pteFrameAddr e4) (vaPdptIdx va)
+    let e2 := mem (pteFrameAddr e3) (vaPdIdx va)
+    t.recipCr3 ≠ t.donorPtBase ∧ t.recipCr3 ≠ t.recipPtBase ∧
+    pteFrameAddr e4 ≠ t.donorPtBase ∧ pteFrameAddr e4 ≠ t.recipPtBase ∧
+    pteFrameAddr e3 ≠ t.donorPtBase ∧ pteFrameAddr e3 ≠ t.recipPtBase ∧
+    pteFrameAddr e2 ≠ t.donorPtBase)
+
+/-- Constructive donor revocation lemma: after `applyLendMut`, any successful walk in
+    `t.donorCr3` CANNOT have traversed the revoked slot `(t.donorPtBase, vaPtIdx t.donorVa)`
+    (because `applyLendMut` explicitly writes `mkGuardPte` with `P=0`), and therefore
+    agrees identically with the pre-state walk `walk4Level mem t.donorCr3 va`. -/
+private theorem walk4Level_applyLendMut_donor
+    (mem : PageTableMem) (t : LendMutTransfer)
+    (hTables : LendMutTablesDisjoint mem t)
+    (va : UInt64) (res : WalkResult)
+    (hWalk : walk4Level (applyLendMut mem t) t.donorCr3 va = some res) :
+    walk4Level mem t.donorCr3 va = some res ∧
+    ¬ (let e4 := mem t.donorCr3 (vaPml4Idx va)
+       let e3 := mem (pteFrameAddr e4) (vaPdptIdx va)
+       let e2 := mem (pteFrameAddr e3) (vaPdIdx va)
+       pteHuge2M e2 = false ∧ pteFrameAddr e2 = t.donorPtBase ∧ vaPtIdx va = vaPtIdx t.donorVa) := by
+  have hD := hTables.2.1 va
+  dsimp only at hD
+  obtain ⟨hCr3D, hCr3R, hE4D, hE4R, hE3D, hE3R, hE2R⟩ := hD
+  unfold walk4Level at hWalk ⊢
+  rw [applyLendMut_eq_of_ne mem t t.donorCr3 (vaPml4Idx va) hCr3D hCr3R] at hWalk
+  cases hP4 : ptePresent (mem t.donorCr3 (vaPml4Idx va)) <;> simp [hP4] at hWalk ⊢
+  rw [applyLendMut_eq_of_ne mem t _ (vaPdptIdx va) hE4D hE4R] at hWalk
+  cases hP3 : ptePresent (mem (pteFrameAddr (mem t.donorCr3 (vaPml4Idx va))) (vaPdptIdx va)) <;>
+    simp [hP3] at hWalk ⊢
+  rw [applyLendMut_eq_of_ne mem t _ (vaPdIdx va) hE3D hE3R] at hWalk
+  cases hP2 : ptePresent (mem (pteFrameAddr (mem (pteFrameAddr (mem t.donorCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)) <;>
+    simp [hP2] at hWalk ⊢
+  cases hHuge : pteHuge2M (mem (pteFrameAddr (mem (pteFrameAddr (mem t.donorCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va))
+  · simp [hHuge] at hWalk ⊢
+    by_cases hSlot :
+        pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.donorCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)) = t.donorPtBase ∧
+        vaPtIdx va = vaPtIdx t.donorVa
+    · obtain ⟨hBaseEq, hIdxEq⟩ := hSlot
+      have hSlotVal :
+          applyLendMut mem t
+            (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.donorCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)))
+            (vaPtIdx va) = mkGuardPte := by
+        unfold applyLendMut
+        simp [hBaseEq, hIdxEq]
+      rw [hSlotVal, ptePresent_mkGuardPte] at hWalk
+      simp at hWalk
+    · have hOther :
+          applyLendMut mem t
+            (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.donorCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)))
+            (vaPtIdx va) =
+          mem (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.donorCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)))
+            (vaPtIdx va) := by
+        unfold applyLendMut
+        have hNot1 :
+            (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.donorCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)) == t.donorPtBase &&
+              vaPtIdx va == vaPtIdx t.donorVa) = false := by
+          cases hB : (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.donorCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)) == t.donorPtBase)
+          · rfl
+          · cases hI : (vaPtIdx va == vaPtIdx t.donorVa)
+            · rfl
+            · exact absurd ⟨eq_of_beq hB, eq_of_beq hI⟩ hSlot
+        have hNot2 :
+            (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.donorCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)) == t.recipPtBase) = false :=
+          beq_false_of_ne hE2R
+        simp [hNot1, hNot2]
+      rw [hOther] at hWalk
+      exact ⟨hWalk, fun hB hI => hSlot ⟨hB, hI⟩⟩
+  · simp [hHuge] at hWalk ⊢
+    exact hWalk
+
+/-- Constructive recipient walk characterization: after `applyLendMut`, any successful walk
+    in `t.recipCr3` either hits the newly installed 4 KiB PTE `(t.recipPtBase, vaPtIdx t.recipVa)`
+    (covering `[t.framePhys, t.framePhys + 4096)`) or agrees with the pre-state walk. -/
+private theorem walk4Level_applyLendMut_recip
+    (mem : PageTableMem) (t : LendMutTransfer)
+    (hTables : LendMutTablesDisjoint mem t)
+    (hAlign : t.framePhys &&& PTE_ADDR_MASK = t.framePhys)
+    (va : UInt64) (res : WalkResult)
+    (hWalk : walk4Level (applyLendMut mem t) t.recipCr3 va = some res) :
+    walk4Level mem t.recipCr3 va = some res ∨
+    (res.physAddr = t.framePhys ∧ res.isHuge2M = false) := by
+  have hR := hTables.2.2 va
+  dsimp only at hR
+  obtain ⟨hCr3D, hCr3R, hE4D, hE4R, hE3D, hE3R, hE2D⟩ := hR
+  unfold walk4Level at hWalk ⊢
+  rw [applyLendMut_eq_of_ne mem t t.recipCr3 (vaPml4Idx va) hCr3D hCr3R] at hWalk
+  cases hP4 : ptePresent (mem t.recipCr3 (vaPml4Idx va)) <;> simp [hP4] at hWalk ⊢
+  rw [applyLendMut_eq_of_ne mem t _ (vaPdptIdx va) hE4D hE4R] at hWalk
+  cases hP3 : ptePresent (mem (pteFrameAddr (mem t.recipCr3 (vaPml4Idx va))) (vaPdptIdx va)) <;>
+    simp [hP3] at hWalk ⊢
+  rw [applyLendMut_eq_of_ne mem t _ (vaPdIdx va) hE3D hE3R] at hWalk
+  cases hP2 : ptePresent (mem (pteFrameAddr (mem (pteFrameAddr (mem t.recipCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)) <;>
+    simp [hP2] at hWalk ⊢
+  cases hHuge : pteHuge2M (mem (pteFrameAddr (mem (pteFrameAddr (mem t.recipCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va))
+  · simp [hHuge] at hWalk ⊢
+    by_cases hSlot :
+        pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.recipCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)) = t.recipPtBase ∧
+        vaPtIdx va = vaPtIdx t.recipVa
+    · obtain ⟨hBaseEq, hIdxEq⟩ := hSlot
+      have hSlotVal :
+          applyLendMut mem t
+            (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.recipCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)))
+            (vaPtIdx va) = mkRwNxPte t.framePhys := by
+        unfold applyLendMut
+        simp [hBaseEq, hIdxEq, hTables.1.symm]
+      rw [hSlotVal] at hWalk
+      cases hP1 : ptePresent (mkRwNxPte t.framePhys) <;> simp [hP1] at hWalk
+      subst hWalk
+      right
+      exact ⟨pteFrameAddr_mkRwNxPte t.framePhys hAlign, rfl⟩
+    · have hOther :
+          applyLendMut mem t
+            (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.recipCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)))
+            (vaPtIdx va) =
+          mem (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.recipCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)))
+            (vaPtIdx va) := by
+        unfold applyLendMut
+        have hNot1 :
+            (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.recipCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)) == t.donorPtBase) = false :=
+          beq_false_of_ne hE2D
+        have hNot2 :
+            (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.recipCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)) == t.recipPtBase &&
+              vaPtIdx va == vaPtIdx t.recipVa) = false := by
+          cases hB : (pteFrameAddr (mem (pteFrameAddr (mem (pteFrameAddr (mem t.recipCr3 (vaPml4Idx va))) (vaPdptIdx va))) (vaPdIdx va)) == t.recipPtBase)
+          · rfl
+          · cases hI : (vaPtIdx va == vaPtIdx t.recipVa)
+            · rfl
+            · exact absurd ⟨eq_of_beq hB, eq_of_beq hI⟩ hSlot
+        simp [hNot1, hNot2]
+      rw [hOther] at hWalk
+      exact Or.inl hWalk
+  · simp [hHuge] at hWalk ⊢
+    exact Or.inl hWalk
+
+/-- After applying `applyLendMut` (which explicitly clears `P=0` on the donor's leaf PTE and
+    installs a 4 KiB RW+NX PTE in the recipient), donor revocation is **derived constructively**
+    from pure pre-state invariants, and ZERO physical bytes are writable by both domains
+    across both 4 KiB and 2 MiB mappings. -/
 theorem pt_lendMut_preserves_isolation
-    (mem : PageTableMem) (t : LendMutTransfer) (r1 r2 : UInt64 → Prop)
-    (hDonorRevoked : ∀ va res,
-      walk4Level (applyLendMut mem t) t.donorCr3 va = some res →
-      res.effWrite = true → r1 res.physAddr ∧ res.physAddr ≠ t.framePhys)
-    (hRecipBounded : ∀ va res,
-      walk4Level (applyLendMut mem t) t.recipCr3 va = some res →
-      res.effWrite = true → r2 res.physAddr ∨ res.physAddr = t.framePhys)
-    (hDisj : DisjointFrameRanges r1 r2)
+    (mem : PageTableMem) (t : LendMutTransfer) (r1 r2 : Nat → Prop)
+    (hBound1 : DomainWritableBytesIn mem t.donorCr3 r1)
+    (hBound2 : DomainWritableBytesIn mem t.recipCr3 r2)
+    (hDisj : DisjointPhysByteSets r1 r2)
+    (hTables : LendMutTablesDisjoint mem t)
+    (hAlign : t.framePhys &&& PTE_ADDR_MASK = t.framePhys)
+    (hUniqueDonor : ∀ va res,
+      walk4Level mem t.donorCr3 va = some res →
+      res.effWrite = true →
+      (∃ p : Nat, inPhysRange p res ∧ t.framePhys.toNat ≤ p ∧ p < t.framePhys.toNat + 4096) →
+      let e4 := mem t.donorCr3 (vaPml4Idx va)
+      let e3 := mem (pteFrameAddr e4) (vaPdptIdx va)
+      let e2 := mem (pteFrameAddr e3) (vaPdIdx va)
+      pteHuge2M e2 = false ∧ pteFrameAddr e2 = t.donorPtBase ∧ vaPtIdx va = vaPtIdx t.donorVa)
     (va1 va2 : UInt64) (res1 res2 : WalkResult)
     (hWalk1 : walk4Level (applyLendMut mem t) t.donorCr3 va1 = some res1)
     (hWalk2 : walk4Level (applyLendMut mem t) t.recipCr3 va2 = some res2)
     (hW1 : res1.effWrite = true)
     (hW2 : res2.effWrite = true) :
-    res1.physAddr ≠ res2.physAddr := by
-  intro hEq
-  have ⟨hr1, hNeFrame⟩ := hDonorRevoked va1 res1 hWalk1 hW1
-  have hr2Or := hRecipBounded va2 res2 hWalk2 hW2
-  rw [← hEq] at hr2Or
-  cases hr2Or with
-  | inl hr2 => exact hDisj res1.physAddr hr1 hr2
-  | inr hIsFrame => exact hNeFrame hIsFrame
+    ∀ p : Nat, inPhysRange p res1 → inPhysRange p res2 → False := by
+  intro p hp1 hp2
+  obtain ⟨hPreWalk1, hNotRevoked⟩ := walk4Level_applyLendMut_donor mem t hTables va1 res1 hWalk1
+  have hr1 : r1 p := hBound1 va1 res1 hPreWalk1 hW1 p hp1
+  rcases walk4Level_applyLendMut_recip mem t hTables hAlign va2 res2 hWalk2 with hPreWalk2 | ⟨hPhysEq, hNotHuge⟩
+  · have hr2 : r2 p := hBound2 va2 res2 hPreWalk2 hW2 p hp2
+    exact hDisj p hr1 hr2
+  · unfold inPhysRange coveredPhysRange pageSizeOf at hp2
+    rw [hPhysEq, hNotHuge] at hp2
+    simp only [Bool.false_eq_true, ↓reduceIte] at hp2
+    exact hNotRevoked (hUniqueDonor va1 res1 hPreWalk1 hW1 ⟨p, hp1, hp2.1, hp2.2⟩)
 
 -- ----------------------------------------------------------------------------
 -- Theorem A.4: Fail-Closed Negative Controls
 -- ----------------------------------------------------------------------------
+
+/-- Fail-closed negative control (P1-7): a 4 KiB mapping at `0x0020_1000` inside a writable
+    2 MiB huge page at `0x0020_0000` has overlapping covered physical bytes, proving that
+    base-address inequality (`0x0020_0000 ≠ 0x0020_1000`) is insufficient and byte-range
+    disjointness catches mixed-size aliasing. -/
+theorem neg_mixed_4k_inside_2m_alias_detected :
+    let res2M : WalkResult := {
+      physAddr := 0x00200000
+      physByte := 0x00200000
+      effWrite := true
+      effUser  := false
+      effExec  := false
+      isHuge2M := true
+    }
+    let res4K : WalkResult := {
+      physAddr := 0x00201000
+      physByte := 0x00201000
+      effWrite := true
+      effUser  := false
+      effExec  := false
+      isHuge2M := false
+    }
+    ∃ p : Nat, inPhysRange p res2M ∧ inPhysRange p res4K := by
+  refine ⟨0x00201000, ?_, ?_⟩ <;> (unfold inPhysRange coveredPhysRange pageSizeOf; decide)
 
 /-- Tampered page-table memory: page 0 (`0x0020_0000`) has W+X (`P=1, RW=1, NX=0`). -/
 def badWxPageTableMem : PageTableMem := fun tableBase idx =>

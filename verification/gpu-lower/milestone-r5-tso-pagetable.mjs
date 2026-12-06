@@ -68,7 +68,7 @@ const RECEIPT_PATH = path.join(
 
 const ALLOWED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 
-// All 18 exported theorems of X86_64PageTableTsoSem.lean
+// All 19 exported theorems of X86_64PageTableTsoSem.lean
 const EXPORTED_THEOREMS = [
   'X86_64PageTableTsoSem.pt_strict_wx',
   'X86_64PageTableTsoSem.pt_guard_pages_unmapped',
@@ -80,6 +80,7 @@ const EXPORTED_THEOREMS = [
   'X86_64PageTableTsoSem.nobleOsPageTable_valid',
   'X86_64PageTableTsoSem.pt_cr3_domain_isolation',
   'X86_64PageTableTsoSem.pt_lendMut_preserves_isolation',
+  'X86_64PageTableTsoSem.neg_mixed_4k_inside_2m_alias_detected',
   'X86_64PageTableTsoSem.neg_wx_pte_rejected',
   'X86_64PageTableTsoSem.neg_mapped_guard_page_rejected',
   'X86_64PageTableTsoSem.spscTsoInv_init',
