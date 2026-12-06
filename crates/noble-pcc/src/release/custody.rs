@@ -94,6 +94,17 @@ pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC: &str =
     "6d23e023f6647e2cf82358396c5676efd87cea33de3c800c9f2824e8c30d28a6";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED: &str =
     "c1de95fc0ba2a6a56a2495b5b0f994691a051ecbf2bbaf7d5ac345cb58d91e87";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E: &str =
+    "121b1d3134fd5231fe24275484c97ecefedd4c1c1ec5a38c3c93ff43d3973076";
+
+/// Compiled-in exact per-file BLAKE3 pins for the Step 2 Lean semantics & E2E proof modules
+/// (checked in-memory BEFORE materializing `0o500`/`0o400` `src_snapshot/` — ZERO disk TOCTOU!).
+pub const PINNED_NOBLE_AUTHORITY_INTERFACE_SEM_LEAN_BLAKE3: &str =
+    "c204e45b380e706afaa45a7347975047463d9514fda477f87554a32945421409";
+pub const PINNED_NOBLE_REGALLOC_TRACE_SEM_LEAN_BLAKE3: &str =
+    "63b8a27f8aa6480d35d391df300cd28acfe0ec8a856c0d865ad462198857b66e";
+pub const PINNED_NOBLE_COMPOSED_NVME_AUTH_E2E_LEAN_BLAKE3: &str =
+    "0f939117d6e58dd561103afbc505513151b55eeff005d9f5cf2594b0a81619fd";
 
 const STORE_WORLD_CONNECTED_NVME_LEAN_MODULES: &[&str] = &[
     "NobleMemSem",
@@ -124,6 +135,24 @@ pub const REGALLOC_LINKED_LEAN_MODULES: &[&str] = &[
     "X86_64StoreWorldSem",
     "X86_64RegAllocSem",
     "X86_64RegAllocLinkedSem",
+];
+
+pub const COMPOSED_NVME_AUTH_E2E_LEAN_MODULES: &[&str] = &[
+    "NobleMemSem",
+    "X86_64MemSem",
+    "X86_64LoopInv",
+    "X86_64Avx2Sem",
+    "X86_64Fnv1aSem",
+    "X86_64MemEqSem",
+    "X86_64CksumSem",
+    "X86_64RespIndexSem",
+    "X86_64CallLinkSem",
+    "X86_64StoreWorldSem",
+    "X86_64RegAllocSem",
+    "X86_64RegAllocLinkedSem",
+    "NobleAuthorityInterfaceSem",
+    "NobleRegAllocTraceSem",
+    "NobleComposedNvmeAuthE2E",
 ];
 
 // ============================================================================
@@ -162,6 +191,12 @@ const PIN_OLEAN_X86_64_REGALLOC_SEM: &str =
     "21d1c916304c6b1cb7984615740bd04b1c4e5299ebf591cd53bd970d2f4da66b";
 const PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM: &str =
     "9b82e1bfe4c7eba65d4c497946109f87382d4632aa7176a4209dc60fbafa0841";
+const PIN_OLEAN_NOBLE_AUTHORITY_INTERFACE_SEM: &str =
+    "1c64f031621f1caf58b48ee0ec1e46a4efdca089a5b501f95159ffd1d1eb01d1";
+const PIN_OLEAN_NOBLE_REGALLOC_TRACE_SEM: &str =
+    "d6182defd3ad13122282a43cab68088041425ae19e0fb83193b86998707033ce";
+const PIN_OLEAN_NOBLE_COMPOSED_NVME_AUTH_E2E: &str =
+    "4f2c07a047315c3c75afb94c7bdd1e70249d588aebe1e232807b0433cbc43806";
 
 /// Structured fail-closed denial returned by the release custody, check, and receipt gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +237,7 @@ pub enum ApprovedSourceClosure {
     StoreWorldConnectedNvme,
     StoreWorldRegalloc,
     StoreWorldRegallocLinked,
+    ComposedNvmeAuthE2E,
 }
 
 impl ApprovedSourceClosure {
@@ -214,6 +250,7 @@ impl ApprovedSourceClosure {
             Self::StoreWorldConnectedNvme => STORE_WORLD_CONNECTED_NVME_LEAN_MODULES,
             Self::StoreWorldRegalloc => REGALLOC_LEAN_MODULES,
             Self::StoreWorldRegallocLinked => REGALLOC_LINKED_LEAN_MODULES,
+            Self::ComposedNvmeAuthE2E => COMPOSED_NVME_AUTH_E2E_LEAN_MODULES,
         }
     }
 
@@ -245,6 +282,7 @@ impl ApprovedSourceClosure {
             Self::StoreWorldRegallocLinked => {
                 PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED
             }
+            Self::ComposedNvmeAuthE2E => PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E,
         }
     }
 
@@ -259,6 +297,7 @@ impl ApprovedSourceClosure {
             }
             Self::StoreWorldRegalloc => PINNED_REGALLOC_SEMANTICS_BLAKE3,
             Self::StoreWorldRegallocLinked => PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3,
+            Self::ComposedNvmeAuthE2E => PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E,
         }
     }
 }
@@ -501,6 +540,38 @@ const RELEASE_BASE_PIN_STORE_WORLD_REGALLOC_LINKED: ReleaseBasePin = ReleaseBase
     ],
 };
 
+const RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_E2E: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::ComposedNvmeAuthE2E,
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
+        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
+        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
+        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
+        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
+        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
+        ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
+        ("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM),
+        ("X86_64RegAllocLinkedSem", PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM),
+        (
+            "NobleAuthorityInterfaceSem",
+            PIN_OLEAN_NOBLE_AUTHORITY_INTERFACE_SEM,
+        ),
+        ("NobleRegAllocTraceSem", PIN_OLEAN_NOBLE_REGALLOC_TRACE_SEM),
+        (
+            "NobleComposedNvmeAuthE2E",
+            PIN_OLEAN_NOBLE_COMPOSED_NVME_AUTH_E2E,
+        ),
+    ],
+};
+
 impl ReleaseBasePin {
     /// Return the compiled-in reviewed warm-cache `ReleaseBasePin` tuple for `closure`.
     pub const fn for_approved_closure(closure: ApprovedSourceClosure) -> Option<&'static Self> {
@@ -539,6 +610,9 @@ impl ReleaseBasePin {
             }
             ApprovedSourceClosure::StoreWorldRegallocLinked => {
                 Some(&RELEASE_BASE_PIN_STORE_WORLD_REGALLOC_LINKED)
+            }
+            ApprovedSourceClosure::ComposedNvmeAuthE2E => {
+                Some(&RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_E2E)
             }
         }
     }
@@ -1127,6 +1201,41 @@ impl SourceSnapshot {
                     "Lean semantics source closure BLAKE3 `{actual_hex}` disagrees with compiled-in approved pin `{expected_hex}`"
                 ),
             ));
+        }
+
+        // Explicit per-file in-memory digest verification for Step 2 Lean modules BEFORE
+        // materializing `0o500`/`0o400` `src_snapshot/` (zero disk TOCTOU).
+        if approved_closure == ApprovedSourceClosure::ComposedNvmeAuthE2E {
+            for (fname, expected_file_hex) in [
+                (
+                    "NobleAuthorityInterfaceSem.lean",
+                    PINNED_NOBLE_AUTHORITY_INTERFACE_SEM_LEAN_BLAKE3,
+                ),
+                (
+                    "NobleRegAllocTraceSem.lean",
+                    PINNED_NOBLE_REGALLOC_TRACE_SEM_LEAN_BLAKE3,
+                ),
+                (
+                    "NobleComposedNvmeAuthE2E.lean",
+                    PINNED_NOBLE_COMPOSED_NVME_AUTH_E2E_LEAN_BLAKE3,
+                ),
+            ] {
+                let Some((file_digest, _)) = file_digests.get(fname) else {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_SOURCE_MISSING",
+                        format!("missing required Step 2 Lean source `{fname}` in closure"),
+                    ));
+                };
+                let got_hex = blake3::Hash::from_bytes(*file_digest).to_hex().to_string();
+                if got_hex != expected_file_hex {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_UNAPPROVED_SOURCE_CLOSURE",
+                        format!(
+                            "Step 2 Lean module `{fname}` BLAKE3 `{got_hex}` disagrees with compiled-in pin `{expected_file_hex}`"
+                        ),
+                    ));
+                }
+            }
         }
 
         // Materialize ONLY AFTER the approved pin passes!

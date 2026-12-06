@@ -31,7 +31,10 @@ use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
     Blake3Hex, CalleeMemoryEffect, CalleeOrigin, IsaRequirement, ParsedScalarCallFn,
 };
-use noble_ssa::nssa_store_world_ir::{StoreWorldCalleeStore, StoreWorldSsaProgram};
+use noble_ssa::nssa_store_world_ir::{
+    StoreWorldCalleeStore, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
+    WritableTableExtent,
+};
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::pcc_elf::{LeanTrustOptions, PINNED_LEAN_435_BINARY_SHA256};
@@ -232,6 +235,14 @@ pub enum Subject {
         stmt_blake3: [u8; 32],
         callee_count: usize,
     },
+    ComposedNvmeAuthE2E {
+        fn_name: String,
+        ssa_blake3: [u8; 32],
+        elf_text_blake3: [u8; 32],
+        stmt_blake3: [u8; 32],
+        connected_theorem: String,
+        callee_count: usize,
+    },
     TransitionSpec {
         spec_name: String,
         spec_blake3: [u8; 32],
@@ -283,6 +294,14 @@ impl Subject {
                 stmt_blake3: _,
                 callee_count: _,
             } => "store_world_regalloc_linked",
+            Self::ComposedNvmeAuthE2E {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+                callee_count: _,
+            } => "composed_nvme_auth_e2e",
             Self::TransitionSpec {
                 spec_name: _,
                 spec_blake3: _,
@@ -334,6 +353,14 @@ impl Subject {
                 alloc_map_blake3: _,
                 elf_text_blake3,
                 stmt_blake3: _,
+                callee_count: _,
+            } => *elf_text_blake3,
+            Self::ComposedNvmeAuthE2E {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3,
+                stmt_blake3: _,
+                connected_theorem: _,
                 callee_count: _,
             } => *elf_text_blake3,
             Self::TransitionSpec {
@@ -439,6 +466,24 @@ impl Subject {
                 h.update(alloc_map_blake3);
                 h.update(elf_text_blake3);
                 h.update(stmt_blake3);
+                h.update(&(*callee_count as u64).to_le_bytes());
+            }
+            Self::ComposedNvmeAuthE2E {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3,
+                connected_theorem,
+                callee_count,
+            } => {
+                h.update(b"composed_nvme_auth_e2e\0");
+                h.update(fn_name.as_bytes());
+                h.update(&[0u8]);
+                h.update(ssa_blake3);
+                h.update(elf_text_blake3);
+                h.update(stmt_blake3);
+                h.update(connected_theorem.as_bytes());
+                h.update(&[0u8]);
                 h.update(&(*callee_count as u64).to_le_bytes());
             }
             Self::TransitionSpec {
@@ -555,6 +600,33 @@ pub const CONNECTED_NVME_E2E_ASSUMPTIONS: [&str; 3] = [
     "single-core-if=0",
     "nvme-controller-phase-compliance",
     "wx-4kib-pvh-loader",
+];
+
+/// Parameters for binding the Step 2 composed authorized NVMe root release obligation
+/// (`os_step_root_nvme_auth_v2.nssa` + extracted `13,891 B` linked root + all 4 extracted
+/// certified child byte slices + pinned `NobleComposedNvmeAuthE2E.lean`).
+pub(crate) struct ComposedNvmeAuthE2EObligationInput<'a> {
+    pub(crate) parsed: &'a StoreWorldSsaProgram,
+    pub(crate) fn_name: &'a str,
+    pub(crate) linked_root_bytes: &'a [u8],
+    pub(crate) child_bytes: [&'a [u8]; 4],
+    pub(crate) static_stack_bound_bytes: usize,
+    pub(crate) proof_dir: &'a Path,
+}
+
+/// Canonical connected compositional E2E theorem name checked by
+/// `BoundObligation::for_composed_nvme_auth_e2e`.
+pub const COMPOSED_NVME_AUTH_E2E_THEOREM: &str = "consumer_composed_nvme_auth_e2e_sound";
+
+/// Domain tag for canonical `stmt_blake3` of Step 2 composed authorized NVMe E2E obligations.
+const PCC_COMPOSED_NVME_AUTH_E2E_STMT_DOMAIN: &str = "noble-pcc-composed-nvme-auth-e2e-stmt/v1";
+
+/// Canonical disclosed residual assumptions for `ComposedNvmeAuthE2E` shipping PVH evidence.
+pub const COMPOSED_NVME_AUTH_E2E_ASSUMPTIONS: [&str; 4] = [
+    "single-core-if=0",
+    "nvme-controller-phase-compliance",
+    "wx-4kib-pvh-loader",
+    "audited-composed-nvme-hardware-bridge",
 ];
 
 impl<'a> BoundObligation<'a> {
@@ -1665,6 +1737,338 @@ impl<'a> BoundObligation<'a> {
             extra_staged_callees: Vec::new(),
             failure_family: LeanFailureFamily::StoreWorld,
             paranoid_min_timeout_ms: DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
+        })
+    }
+
+    /// Family 3D (`ComposedNvmeAuthE2E`): bind ONE consumer-parsed
+    /// `os_step_root_nvme_auth_v2.nssa` + extracted `13,891 B` linked root + ALL 4 extracted
+    /// child byte slices (`569 B`, `2,727 B`, `4,072 B`, `3,523 B`) + pinned
+    /// `NobleComposedNvmeAuthE2E.lean`, proving:
+    /// 1. All 7 exact `rfl` definitional equalities linking consumer-generated
+    ///    `consumerComposedProg`, `consumerComposedEntryPre`, `consumerComposedImageChunks`, and
+    ///    `consumerChildChunks_0..3` directly to `NobleComposedNvmeAuthE2E.*`,
+    /// 2. All 5 `ExpectedByteDefSpec`s checked byte-for-byte in `ExportDag` NDJSON, AND
+    /// 3. The full consumer-bound compositional theorem `consumer_composed_nvme_auth_e2e_sound`
+    ///    (`static_stack == 1112`, all-executions trace authorization + `ExecRALinked` lifting,
+    ///    unbooted/denied/authorized E2E branches) under Lean 4.35 + `ExportDag` + `nanoda_bin`
+    ///    8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`.
+    pub(crate) fn for_composed_nvme_auth_e2e(
+        input: ComposedNvmeAuthE2EObligationInput<'a>,
+    ) -> Result<Self, ReleaseDenial> {
+        let ComposedNvmeAuthE2EObligationInput {
+            parsed,
+            fn_name,
+            linked_root_bytes,
+            child_bytes,
+            static_stack_bound_bytes,
+            proof_dir,
+        } = input;
+
+        if fn_name != "os_step_root_nvme_auth_exec" {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_composed_nvme_auth_e2e only binds `os_step_root_nvme_auth_exec`, got `{fn_name}`"
+                ),
+            ));
+        }
+        if parsed.fn_name() != "os_step_root_nvme_auth_exec" {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_composed_nvme_auth_e2e parsed fn_name `{}` != `os_step_root_nvme_auth_exec`",
+                    parsed.fn_name()
+                ),
+            ));
+        }
+        if parsed.sw_imports().len() != 4 {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_composed_nvme_auth_e2e requires exactly 4 v2 sw_imports, got {}",
+                    parsed.sw_imports().len()
+                ),
+            ));
+        }
+        if static_stack_bound_bytes != 1112 {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_composed_nvme_auth_e2e requires static_stack_bound_bytes == 1112, got {static_stack_bound_bytes}"
+                ),
+            ));
+        }
+        if linked_root_bytes.is_empty() || child_bytes.iter().any(|b| b.is_empty()) {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                "for_composed_nvme_auth_e2e requires non-empty linked root and 4 child byte slices",
+            ));
+        }
+
+        let mut lean_source = String::with_capacity(linked_root_bytes.len() * 8 + 32_768);
+        lean_source.push_str(
+            "/- Consumer-owned hash-pinned Noble PCC verification module (`ComposedNvmeAuthE2E`). -/\n\
+             import NobleComposedNvmeAuthE2E\n\n\
+             open NobleMemSem (Mem MemRange inRange readU64)\n\
+             open X86_64MemSem (MemAbiInitState)\n\
+             open X86_64CallLinkSem (StackMemDisjoint)\n\
+             open X86_64StoreWorldSem (StoreWorldStmt StoreWorldProg StoreWorldEntryPre SWEntryPreSat)\n\
+             open X86_64RegAllocLinkedSem (RALinkedState RAHavoc RALinkedCallee ExecRALinked mkInitialRAState raStaticStackBound)\n\
+             open NobleAuthorityInterfaceSem (ProtectedEvent EventTraceAuthorized)\n\
+             open NobleRegAllocTraceSem (ExecRALinkedWithEvents)\n\
+             open NobleComposedNvmeAuthE2E\n\n\
+             set_option maxRecDepth 65536\n\
+             set_option maxHeartbeats 16000000\n\
+             set_option linter.unusedVariables false\n\n",
+        );
+
+        lean_source.push_str("def consumerComposedEntryPre : StoreWorldEntryPre where\n");
+        fmt_composed_sw_entry_pre_lean(parsed.entry_pre(), &mut lean_source)?;
+        lean_source.push('\n');
+
+        lean_source.push_str(&format!(
+            "def consumerComposedProg : StoreWorldProg where\n  numSlots := {}\n  frameBytes := {}\n  retSlot := {}\n  body :=\n    ",
+            parsed.num_slots(),
+            parsed.frame_bytes(),
+            parsed.ret_slot()
+        ));
+        fmt_composed_sw_stmt_lean(parsed.body(), &mut lean_source, 6);
+        lean_source.push_str("\n\n");
+
+        for (idx, bytes) in child_bytes.iter().enumerate() {
+            emit_balanced_byte_chunks_def(
+                &format!("consumerChildChunks_{idx}"),
+                bytes,
+                &mut lean_source,
+            );
+            lean_source.push('\n');
+        }
+        emit_balanced_byte_chunks_def(
+            "consumerComposedImageChunks",
+            linked_root_bytes,
+            &mut lean_source,
+        );
+        lean_source.push('\n');
+
+        lean_source.push_str(
+            "theorem consumer_composedProg_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.osStepRootNvmeAuthProg = consumerComposedProg := rfl\n\n\
+             theorem consumer_composedEntryPre_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.osStepRootNvmeAuthEntryPre = consumerComposedEntryPre := rfl\n\n\
+             theorem consumer_composedImageChunks_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.osStepRootNvmeAuthImageChunks = consumerComposedImageChunks := rfl\n\n\
+             theorem consumer_childChunks_0_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.childBytesChunks_0 = consumerChildChunks_0 := rfl\n\n\
+             theorem consumer_childChunks_1_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.childBytesChunks_1 = consumerChildChunks_1 := rfl\n\n\
+             theorem consumer_childChunks_2_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.childBytesChunks_2 = consumerChildChunks_2 := rfl\n\n\
+             theorem consumer_childChunks_3_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.childBytesChunks_3 = consumerChildChunks_3 := rfl\n\n\
+             theorem consumer_composed_nvme_auth_e2e_sound\n\
+             \x20\x20\x20\x20(c : ComposedChildren)\n\
+             \x20\x20\x20\x20(init : MemAbiInitState)\n\
+             \x20\x20\x20\x20(writable : List MemRange)\n\
+             \x20\x20\x20\x20(stackLimit : Nat)\n\
+             \x20\x20\x20\x20(stackMem0 : Mem)\n\
+             \x20\x20\x20\x20(havoc : RAHavoc)\n\
+             \x20\x20\x20\x20(hevent : init.rdx = 3#64)\n\
+             \x20\x20\x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
+             \x20\x20\x20\x20(hstack : 1112 ≤ stackLimit)\n\
+             \x20\x20\x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
+             \x20\x20\x20\x20(hpre : SWEntryPreSat consumerComposedEntryPre init writable)\n\
+             \x20\x20\x20\x20(harena : RootArenaDisjoint init.rdi init.rsi) :\n\
+             \x20\x20\x20\x20let cfg := nvmeAuthCfg c init.rdi\n\
+             \x20\x20\x20\x20let subOp := readU64 init.mem0 (init.rsi + 24#64)\n\
+             \x20\x20\x20\x20let opcode := readU64 init.mem0 (init.rsi + 32#64)\n\
+             \x20\x20\x20\x20let capGen := readU64 init.mem0 (init.rsi + 8#64)\n\
+             \x20\x20\x20\x20let reqR := requiredNvmeRight subOp opcode\n\
+             \x20\x20\x20\x20let checkOk := (c.capArena.specRet (init.rdi + 0#64) init.rsi 2#64 0#64 (memPreCheckEvent3 init.mem0 init.rsi) == 0#64)\n\
+             \x20\x20\x20\x20let policy := nvmeAuthPolicy init.rdi capGen reqR checkOk\n\
+             \x20\x20\x20\x20let s0 := mkInitialRAState init stackLimit stackMem0\n\
+             \x20\x20\x20\x20raStaticStackBound osStepRootNvmeAuthPlan consumerComposedProg ((composedCallees c).map RALinkedCallee.toLinkEntry) = 1112 ∧\n\
+             \x20\x20\x20\x20(∀ (steps : Nat) (machEvs : List ProtectedEvent) (st : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg consumerComposedImageChunks.flatten (composedCallees c)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps machEvs s0 st →\n\
+             \x20\x20\x20\x20\x20\x20EventTraceAuthorized policy machEvs ∧\n\
+             \x20\x20\x20\x20\x20\x20SinkPrecededByMatchingCheck machEvs) ∧\n\
+             \x20\x20\x20\x20(∀ (steps : Nat) (st : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20ExecRALinked consumerComposedImageChunks.flatten (composedCallees c)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps s0 st →\n\
+             \x20\x20\x20\x20\x20\x20∃ machEvs : List ProtectedEvent,\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg consumerComposedImageChunks.flatten (composedCallees c)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps machEvs s0 st ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20EventTraceAuthorized policy machEvs ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20SinkPrecededByMatchingCheck machEvs) ∧\n\
+             \x20\x20\x20\x20(readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) = 0#64 →\n\
+             \x20\x20\x20\x20\x20\x20∃ (steps : Nat) (post : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg consumerComposedImageChunks.flatten (composedCallees c)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps [] s0 post ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.callCount = 0 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.regs .rax = 0xffffffffffffffe2#64 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (nvmeStateRange init.rdi) → post.mem a = init.mem0 a)) ∧\n\
+             \x20\x20\x20\x20(readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) ≠ 0#64 →\n\
+             \x20\x20\x20\x20\x20\x20(subOp = 1#64 ∨ subOp = 2#64) →\n\
+             \x20\x20\x20\x20\x20\x20c.capArena.specRet (init.rdi + 0#64) init.rsi 2#64 0#64 (memPreCheckEvent3 init.mem0 init.rsi) ≠ 0#64 →\n\
+             \x20\x20\x20\x20\x20\x20∀ (steps : Nat) (machEvs : List ProtectedEvent) (st : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg consumerComposedImageChunks.flatten (composedCallees c)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps machEvs s0 st →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20machEvs.countP isNvmeSinkEvent = 0 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (nvmeStateRange init.rdi) → st.mem a = init.mem0 a)) ∧\n\
+             \x20\x20\x20\x20(readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) ≠ 0#64 →\n\
+             \x20\x20\x20\x20\x20\x20(subOp = 1#64 ∨ subOp = 2#64) →\n\
+             \x20\x20\x20\x20\x20\x20c.capArena.specRet (init.rdi + 0#64) init.rsi 2#64 0#64 (memPreCheckEvent3 init.mem0 init.rsi) = 0#64 →\n\
+             \x20\x20\x20\x20\x20\x20∃ (steps : Nat) (post : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg consumerComposedImageChunks.flatten (composedCallees c)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[.invokeAuthority capAuthId (mkNvmeAuthRequest init.rdi (readU64 init.mem0 (init.rsi + 0#64)) capGen reqR)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(some (mkNvmeAuthPermit init.rdi (readU64 init.mem0 (init.rsi + 0#64)) capGen reqR)),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20.commitProtectedSink nvmeSinkId (init.rdi + 8192#64)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(some (mkNvmeAuthPermit init.rdi (readU64 init.mem0 (init.rsi + 0#64)) capGen reqR))]\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20s0 post ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.callCount = 2 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.regs .rax = c.nvmeQueue.specRet (init.rdi + 8192#64) init.rsi subOp 0#64 (memPreCheckEvent3 init.mem0 init.rsi)) := by\n\
+             \x20\x20dsimp only\n\
+             \x20\x20rw [← consumer_composedEntryPre_eq] at hpre\n\
+             \x20\x20rw [← consumer_composedProg_eq, ← consumer_composedImageChunks_eq]\n\
+             \x20\x20have hall := osStepRootNvmeAuth_event3_all_execs_authorized c init writable stackLimit stackMem0 havoc hevent halign hstack hdisj hpre harena\n\
+             \x20\x20refine ⟨osStepRootNvmeAuth_static_stack c, hall.1, hall.2, ?_, ?_, ?_⟩\n\
+             \x20\x20· intro hunbooted\n\
+             \x20\x20\x20\x20exact (osStepRootNvmeAuth_event3_unbooted_e2e c init writable stackLimit stackMem0 havoc hevent hunbooted halign hstack hdisj hpre harena).1\n\
+             \x20\x20· intro hbooted hsubOp hdenied steps machEvs st hex\n\
+             \x20\x20\x20\x20have hd := (osStepRootNvmeAuth_event3_denied_e2e c init writable stackLimit stackMem0 havoc hevent hbooted hsubOp hdenied halign hstack hdisj hpre harena).2 steps machEvs st hex\n\
+             \x20\x20\x20\x20exact ⟨hd.2.1, hd.2.2.1⟩\n\
+             \x20\x20· intro hbooted hsubOp hallowed\n\
+             \x20\x20\x20\x20obtain ⟨steps, post, hex, hh, hcc, hrax, _, _⟩ :=\n\
+             \x20\x20\x20\x20\x20\x20(osStepRootNvmeAuth_event3_authorized_e2e c init writable stackLimit stackMem0 havoc hevent hbooted hsubOp hallowed halign hstack hdisj hpre harena).1\n\
+             \x20\x20\x20\x20exact ⟨steps, post, hex, hh, hcc, hrax⟩\n\n\
+             #print axioms consumer_composedProg_eq\n\
+             #print axioms consumer_composedEntryPre_eq\n\
+             #print axioms consumer_composedImageChunks_eq\n\
+             #print axioms consumer_childChunks_0_eq\n\
+             #print axioms consumer_childChunks_1_eq\n\
+             #print axioms consumer_childChunks_2_eq\n\
+             #print axioms consumer_childChunks_3_eq\n\
+             #print axioms consumer_composed_nvme_auth_e2e_sound\n",
+        );
+
+        let stmt_blake3_hex = blake3_domain(
+            PCC_COMPOSED_NVME_AUTH_E2E_STMT_DOMAIN,
+            lean_source.as_bytes(),
+        );
+        let ssa_b3 = decode_hex_32(parsed.ssa_blake3(), "ssa_blake3")?;
+        let elf_b3 = *blake3::hash(linked_root_bytes).as_bytes();
+        let stmt_b3 = decode_hex_32(&stmt_blake3_hex, "stmt_blake3")?;
+
+        let subject = Subject::ComposedNvmeAuthE2E {
+            fn_name: fn_name.to_string(),
+            ssa_blake3: ssa_b3,
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+            connected_theorem: COMPOSED_NVME_AUTH_E2E_THEOREM.to_string(),
+            callee_count: 4,
+        };
+
+        let expected_theorems = vec![
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_composedProg_eq".to_string(),
+                ty_head_const: "X86_64StoreWorldSem.StoreWorldProg".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.osStepRootNvmeAuthProg".to_string(),
+                rhs_const: "consumerComposedProg".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_composedEntryPre_eq".to_string(),
+                ty_head_const: "X86_64StoreWorldSem.StoreWorldEntryPre".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.osStepRootNvmeAuthEntryPre".to_string(),
+                rhs_const: "consumerComposedEntryPre".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_composedImageChunks_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.osStepRootNvmeAuthImageChunks".to_string(),
+                rhs_const: "consumerComposedImageChunks".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_childChunks_0_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.childBytesChunks_0".to_string(),
+                rhs_const: "consumerChildChunks_0".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_childChunks_1_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.childBytesChunks_1".to_string(),
+                rhs_const: "consumerChildChunks_1".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_childChunks_2_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.childBytesChunks_2".to_string(),
+                rhs_const: "consumerChildChunks_2".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_childChunks_3_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.childBytesChunks_3".to_string(),
+                rhs_const: "consumerChildChunks_3".to_string(),
+            },
+            build_composed_nvme_auth_e2e_theorem_spec(static_stack_bound_bytes as u64),
+        ];
+
+        let expected_byte_defs = vec![
+            ExpectedByteDefSpec {
+                def_name: "consumerComposedImageChunks".to_string(),
+                is_chunked_list: true,
+                expected_bytes: linked_root_bytes.to_vec(),
+            },
+            ExpectedByteDefSpec {
+                def_name: "consumerChildChunks_0".to_string(),
+                is_chunked_list: true,
+                expected_bytes: child_bytes[0].to_vec(),
+            },
+            ExpectedByteDefSpec {
+                def_name: "consumerChildChunks_1".to_string(),
+                is_chunked_list: true,
+                expected_bytes: child_bytes[1].to_vec(),
+            },
+            ExpectedByteDefSpec {
+                def_name: "consumerChildChunks_2".to_string(),
+                is_chunked_list: true,
+                expected_bytes: child_bytes[2].to_vec(),
+            },
+            ExpectedByteDefSpec {
+                def_name: "consumerChildChunks_3".to_string(),
+                is_chunked_list: true,
+                expected_bytes: child_bytes[3].to_vec(),
+            },
+        ];
+
+        let print_axioms_targets = vec![
+            "consumer_composedProg_eq".to_string(),
+            "consumer_composedEntryPre_eq".to_string(),
+            "consumer_composedImageChunks_eq".to_string(),
+            "consumer_childChunks_0_eq".to_string(),
+            "consumer_childChunks_1_eq".to_string(),
+            "consumer_childChunks_2_eq".to_string(),
+            "consumer_childChunks_3_eq".to_string(),
+            COMPOSED_NVME_AUTH_E2E_THEOREM.to_string(),
+        ];
+
+        Ok(Self {
+            approved_closure: ApprovedSourceClosure::ComposedNvmeAuthE2E,
+            proof_dir,
+            subject,
+            mod_name: "ComposedNvmeAuthE2EPccVerify".to_string(),
+            lean_source,
+            stmt_blake3: stmt_blake3_hex,
+            expected_theorems,
+            expected_byte_defs,
+            print_axioms_targets,
+            extra_staged_callees: Vec::new(),
+            failure_family: LeanFailureFamily::StoreWorldRegallocLinked,
+            paranoid_min_timeout_ms: DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
         })
     }
 
@@ -3401,6 +3805,408 @@ fn build_connected_nvme_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSp
     }
 }
 
+fn fmt_composed_sw_stmt_lean(stmt: &StoreWorldStmt, out: &mut String, indent: usize) {
+    match stmt {
+        StoreWorldStmt::Nop => out.push_str(".nop"),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            out.push_str(&format!(".setConst {dst} (0x{imm:016x}#64)"));
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            out.push_str(&format!(".copy {dst} {src}"));
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            out.push_str(&format!(".binOp {} {dst} {lhs} {rhs}", op.lean_ctor()));
+        }
+        StoreWorldStmt::Load {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push_str(&format!(
+                ".load {} {} {dst} {base} {idx}",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            ));
+        }
+        StoreWorldStmt::LoadBE {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push_str(&format!(
+                ".loadBE {} {} {dst} {base} {idx}",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            ));
+        }
+        StoreWorldStmt::Store {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push_str(&format!(
+                ".store {} {} {base} {idx} {val}",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            ));
+        }
+        StoreWorldStmt::StoreBE {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push_str(&format!(
+                ".storeBE {} {} {base} {idx} {val}",
+                rc.lean_ctor(),
+                width.lean_ctor()
+            ));
+        }
+        StoreWorldStmt::Call {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            out.push_str(&format!(".call {dst} {callee_idx} \"{callee_hash}\" ["));
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&a.to_string());
+            }
+            out.push(']');
+        }
+        StoreWorldStmt::CallSW {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            out.push_str(&format!(".callSW {dst} {callee_idx} \"{callee_hash}\" ["));
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&a.to_string());
+            }
+            out.push(']');
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let pad = " ".repeat(indent);
+            out.push_str(&format!(".ifNz {cond}\n{pad}("));
+            fmt_composed_sw_stmt_lean(then_body, out, indent + 2);
+            out.push_str(&format!(")\n{pad}("));
+            fmt_composed_sw_stmt_lean(else_body, out, indent + 2);
+            out.push(')');
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            let pad = " ".repeat(indent);
+            out.push_str(&format!(".forLoop {count_slot} {iter_slot}\n{pad}("));
+            fmt_composed_sw_stmt_lean(body, out, indent + 2);
+            out.push(')');
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            let pad = " ".repeat(indent);
+            out.push_str(".pair\n");
+            out.push_str(&format!("{pad}("));
+            fmt_composed_sw_stmt_lean(a, out, indent + 2);
+            out.push_str(&format!(")\n{pad}("));
+            fmt_composed_sw_stmt_lean(b, out, indent + 2);
+            out.push(')');
+        }
+    }
+}
+
+fn fmt_composed_sw_entry_pre_lean(
+    pre: &StoreWorldEntryPre,
+    out: &mut String,
+) -> Result<(), ReleaseDenial> {
+    let StoreWorldEntryPre {
+        readable_const,
+        writable_const,
+        readable_slices,
+        writable_tables,
+        arg_bounds,
+        has_world_token,
+    } = pre;
+    out.push_str("  readableConst := [");
+    for (i, &(a, n)) in readable_const.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("({a}, {n})"));
+    }
+    out.push_str("]\n  writableConst := [");
+    for (i, &(a, n)) in writable_const.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("({a}, {n})"));
+    }
+    out.push_str("]\n  readableSlices := [");
+    for (i, &(p, l, m)) in readable_slices.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("({p}, {l}, {m})"));
+    }
+    out.push_str("]\n  writableTables := [");
+    for (i, t) in writable_tables.iter().enumerate() {
+        let WritableTableExtent {
+            ptr_arg,
+            cap_arg,
+            elem_stride: _,
+            max_cap,
+        } = t;
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let shift = t
+            .stride_shift()
+            .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.message))?;
+        out.push_str(&format!(
+            "{{ baseArgIdx := {ptr_arg}, maskArgIdx := {cap_arg}, strideShift := {shift}, maxMask := {max_cap} }}"
+        ));
+    }
+    out.push_str("]\n  argBounds := [");
+    for (i, &(a, lo, hi)) in arg_bounds.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("({a}, {lo}, {hi})"));
+    }
+    out.push_str(&format!(
+        "]\n  hasWorldToken := {}\n",
+        if *has_world_token { "true" } else { "false" }
+    ));
+    Ok(())
+}
+
+fn fmt_balanced_part_names(names: &[String]) -> String {
+    if names.len() == 1 {
+        names[0].clone()
+    } else {
+        let mid = names.len() / 2;
+        format!(
+            "({} ++ {})",
+            fmt_balanced_part_names(&names[..mid]),
+            fmt_balanced_part_names(&names[mid..])
+        )
+    }
+}
+
+fn emit_chunk_list_literal(chunks: &[&[u8]], out: &mut String) {
+    out.push_str("[\n");
+    for (ci, chunk) in chunks.iter().enumerate() {
+        out.push_str("  [");
+        for (bi, &b) in chunk.iter().enumerate() {
+            if bi > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format!("0x{b:02x}"));
+        }
+        out.push(']');
+        if ci + 1 < chunks.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("]\n");
+}
+
+fn emit_balanced_byte_chunks_def(def_name: &str, bytes: &[u8], out: &mut String) {
+    const CHUNK_BYTES: usize = 32;
+    const PART_CHUNKS: usize = 48;
+    let chunks: Vec<&[u8]> = bytes.chunks(CHUNK_BYTES).collect();
+    if chunks.len() <= PART_CHUNKS {
+        out.push_str(&format!("def {def_name} : List (List UInt8) := "));
+        emit_chunk_list_literal(&chunks, out);
+        return;
+    }
+    let mut part_names = Vec::new();
+    for (pi, part) in chunks.chunks(PART_CHUNKS).enumerate() {
+        let pname = format!("{def_name}_p{pi}");
+        out.push_str(&format!("def {pname} : List (List UInt8) := "));
+        emit_chunk_list_literal(part, out);
+        out.push('\n');
+        part_names.push(pname);
+    }
+    out.push_str(&format!(
+        "def {def_name} : List (List UInt8) :=\n  {}\n",
+        fmt_balanced_part_names(&part_names)
+    ));
+}
+
+fn build_composed_nvme_auth_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSpec {
+    let leading_foralls = vec![
+        ExpectedBinderSpec::AppHead {
+            head_const: "NobleComposedNvmeAuthE2E.ComposedChildren".to_string(),
+            required_consts: vec!["NobleComposedNvmeAuthE2E.ComposedChildren".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64MemSem.MemAbiInitState".to_string(),
+            required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "List".to_string(),
+            required_consts: vec!["NobleMemSem.MemRange".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "Nat".to_string(),
+            required_consts: vec!["Nat".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "NobleMemSem.Mem".to_string(),
+            required_consts: vec!["NobleMemSem.Mem".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64RegAllocLinkedSem.RAHavoc".to_string(),
+            required_consts: vec!["X86_64RegAllocLinkedSem.RAHavoc".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec![
+                "Eq".to_string(),
+                "X86_64MemSem.MemAbiInitState.rdx".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string(), "HMod.hMod".to_string()],
+        },
+        ExpectedBinderSpec::NatLeLowerBound {
+            expected_lhs_nat: static_stack,
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
+            required_consts: vec!["X86_64CallLinkSem.StackMemDisjoint".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
+            required_consts: vec![
+                "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
+                "consumerComposedEntryPre".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "NobleComposedNvmeAuthE2E.RootArenaDisjoint".to_string(),
+            required_consts: vec!["NobleComposedNvmeAuthE2E.RootArenaDisjoint".to_string()],
+        },
+    ];
+
+    let expected_lets = vec![
+        ExpectedLetSpec::RequiredConsts(vec!["NobleComposedNvmeAuthE2E.nvmeAuthCfg".to_string()]),
+        ExpectedLetSpec::RequiredConsts(vec!["NobleMemSem.readU64".to_string()]),
+        ExpectedLetSpec::RequiredConsts(vec!["NobleMemSem.readU64".to_string()]),
+        ExpectedLetSpec::RequiredConsts(vec!["NobleMemSem.readU64".to_string()]),
+        ExpectedLetSpec::RequiredConsts(vec![
+            "NobleComposedNvmeAuthE2E.requiredNvmeRight".to_string(),
+        ]),
+        ExpectedLetSpec::RequiredConsts(vec![
+            "NobleComposedNvmeAuthE2E.ComposedChildSpec.specRet".to_string(),
+            "NobleComposedNvmeAuthE2E.memPreCheckEvent3".to_string(),
+        ]),
+        ExpectedLetSpec::RequiredConsts(vec![
+            "NobleComposedNvmeAuthE2E.nvmeAuthPolicy".to_string(),
+        ]),
+        ExpectedLetSpec::RequiredConsts(vec![
+            "X86_64RegAllocLinkedSem.mkInitialRAState".to_string(),
+        ]),
+    ];
+
+    let conjuncts = vec![
+        ExpectedConjunctSpec::EqOperands {
+            lhs: ExpectedExprSpec::App {
+                head_const: "X86_64RegAllocLinkedSem.raStaticStackBound".to_string(),
+                exact_arity: Some(3),
+                tail_args: Vec::new(),
+                required_consts: vec![
+                    "NobleComposedNvmeAuthE2E.osStepRootNvmeAuthPlan".to_string(),
+                    "consumerComposedProg".to_string(),
+                    "NobleComposedNvmeAuthE2E.composedCallees".to_string(),
+                ],
+            },
+            rhs: ExpectedExprSpec::NatLit(static_stack),
+        },
+        ExpectedConjunctSpec::Forall {
+            required_consts: vec![
+                "NobleRegAllocTraceSem.ExecRALinkedWithEvents".to_string(),
+                "consumerComposedImageChunks".to_string(),
+                "NobleAuthorityInterfaceSem.EventTraceAuthorized".to_string(),
+                "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck".to_string(),
+            ],
+        },
+        ExpectedConjunctSpec::Forall {
+            required_consts: vec![
+                "X86_64RegAllocLinkedSem.ExecRALinked".to_string(),
+                "NobleRegAllocTraceSem.ExecRALinkedWithEvents".to_string(),
+                "consumerComposedImageChunks".to_string(),
+                "NobleAuthorityInterfaceSem.EventTraceAuthorized".to_string(),
+                "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck".to_string(),
+            ],
+        },
+        ExpectedConjunctSpec::Forall {
+            required_consts: vec![
+                "NobleRegAllocTraceSem.ExecRALinkedWithEvents".to_string(),
+                "consumerComposedImageChunks".to_string(),
+                "NobleComposedNvmeAuthE2E.nvmeStateRange".to_string(),
+            ],
+        },
+        ExpectedConjunctSpec::Forall {
+            required_consts: vec![
+                "NobleRegAllocTraceSem.ExecRALinkedWithEvents".to_string(),
+                "consumerComposedImageChunks".to_string(),
+                "NobleComposedNvmeAuthE2E.isNvmeSinkEvent".to_string(),
+                "NobleComposedNvmeAuthE2E.nvmeStateRange".to_string(),
+            ],
+        },
+        ExpectedConjunctSpec::Forall {
+            required_consts: vec![
+                "NobleRegAllocTraceSem.ExecRALinkedWithEvents".to_string(),
+                "consumerComposedImageChunks".to_string(),
+                "NobleAuthorityInterfaceSem.ProtectedEvent.invokeAuthority".to_string(),
+                "NobleAuthorityInterfaceSem.ProtectedEvent.commitProtectedSink".to_string(),
+            ],
+        },
+    ];
+
+    ExpectedTheoremSpec::StructuredProp {
+        name: COMPOSED_NVME_AUTH_E2E_THEOREM.to_string(),
+        expected_leading_foralls: leading_foralls,
+        expected_lets,
+        expected_inner_foralls: 0,
+        expected_exists_count: 0,
+        expected_body_head: None,
+        expected_conjuncts: conjuncts,
+        required_consts_anywhere: vec![
+            "X86_64RegAllocLinkedSem.raStaticStackBound".to_string(),
+            "X86_64RegAllocLinkedSem.ExecRALinked".to_string(),
+            "NobleRegAllocTraceSem.ExecRALinkedWithEvents".to_string(),
+            "NobleAuthorityInterfaceSem.EventTraceAuthorized".to_string(),
+            "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck".to_string(),
+            "consumerComposedProg".to_string(),
+            "consumerComposedEntryPre".to_string(),
+            "consumerComposedImageChunks".to_string(),
+        ],
+    }
+}
+
 fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
     let thm = leaf.lean_theorem_ident().to_string();
     let bytes_ident = leaf.lean_bytes_ident().to_string();
@@ -3834,6 +4640,14 @@ impl ReleaseEvidence {
                 elf_text_blake3: _,
                 stmt_blake3: _,
                 connected_theorem,
+            }
+            | Subject::ComposedNvmeAuthE2E {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem,
+                callee_count: _,
             } => self
                 .verified_theorems
                 .iter()
@@ -3891,6 +4705,14 @@ impl ReleaseEvidence {
                 stmt_blake3: _,
                 connected_theorem: _,
             }
+            | Subject::ComposedNvmeAuthE2E {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+                callee_count: _,
+            }
             | Subject::StoreWorld {
                 fn_name: _,
                 ssa_blake3: _,
@@ -3942,6 +4764,14 @@ impl ReleaseEvidence {
                 elf_text_blake3: _,
                 stmt_blake3: _,
                 connected_theorem: _,
+            }
+            | Subject::ComposedNvmeAuthE2E {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+                callee_count: _,
             } => Some("x86_64-sysv-pvh"),
             Subject::StoreWorld {
                 fn_name: _,
@@ -3995,6 +4825,14 @@ impl ReleaseEvidence {
                 stmt_blake3: _,
                 connected_theorem: _,
             } => Some(&CONNECTED_NVME_E2E_ASSUMPTIONS),
+            Subject::ComposedNvmeAuthE2E {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+                callee_count: _,
+            } => Some(&COMPOSED_NVME_AUTH_E2E_ASSUMPTIONS),
             Subject::Leaf {
                 fn_name: _,
                 ssa_blake3: _,
@@ -4310,6 +5148,55 @@ impl ReleaseChecker {
             obs,
             compiled_module_olean,
         })
+    }
+
+    /// Certify a batch of [`BoundObligation`]s sequentially, cold-compiling a shared superset
+    /// [`ApprovedSourceClosure`] ONCE inside a private `0o700` [`CheckerSandbox`] when
+    /// `warm_cache_dir` is `None`.
+    ///
+    /// Every individual obligation STILL executes [`Self::certify`] through compiled-in
+    /// [`ReleaseBasePin`] byte-for-byte verification + full triple-kernel checking (`nanoda_bin`
+    /// 8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`). When
+    /// `warm_cache_dir` is `Some(_)`, each obligation delegates directly to `self.certify` so
+    /// partial or tampered external `--olean-dir` caches still fail closed.
+    pub(crate) fn certify_batch_sharing_cold_base(
+        &self,
+        superset_closure: ApprovedSourceClosure,
+        proof_dir: &Path,
+        obligations: Vec<BoundObligation<'_>>,
+    ) -> Result<Vec<ReleaseEvidence>, ReleaseDenial> {
+        if self.warm_cache_dir.is_some() || obligations.len() <= 1 {
+            let mut out = Vec::with_capacity(obligations.len());
+            for ob in obligations {
+                out.push(self.certify(ob)?);
+            }
+            return Ok(out);
+        }
+
+        let shared_sandbox = CheckerSandbox::create("batch_cold_base")?;
+        let source_snapshot = SourceSnapshot::materialize_approved_closure(
+            &shared_sandbox.src_snapshot,
+            superset_closure,
+            proof_dir,
+        )?;
+        let _shared_base = AdmittedBaseClosure::compile_from_snapshot(
+            &self.toolchain,
+            &source_snapshot,
+            &shared_sandbox.base_build_work,
+            &shared_sandbox.staged_base,
+            superset_closure.ordered_modules(),
+            self.timeout_ms.max(360_000),
+        )?;
+        let batch_checker = ReleaseChecker::new(
+            self.toolchain.clone(),
+            self.timeout_ms,
+            Some(shared_sandbox.staged_base.clone()),
+        );
+        let mut out = Vec::with_capacity(obligations.len());
+        for ob in obligations {
+            out.push(batch_checker.certify(ob)?);
+        }
+        Ok(out)
     }
 }
 

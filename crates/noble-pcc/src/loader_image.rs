@@ -20,8 +20,12 @@ use noble_pcc_core::interval_math::{
     HalfOpenInterval, compute_unverified_exec_bytes, merge_sorted_intervals_in_place,
     validate_canonical_intervals,
 };
-use noble_pcc_core::pvh_pt_audit::{R5BootFacts, audit_r5_boot_image};
+use noble_pcc_core::pvh_pt_audit::{
+    R5BootFacts, StaticPvhBootLayout, audit_r5_boot_image, audit_static_pvh_boot_image,
+};
 
+use crate::bridge_audit::{ComposedNvmeBridgeReceipt, RatchetVerdict};
+use crate::linkset::CertifiedRootGraph;
 use crate::release::check::{ReleaseEvidence, Subject, decode_hex_32};
 use crate::release::custody::RELEASE_TRUST_MODEL;
 use crate::release::receipt::ReleaseReceipt;
@@ -66,6 +70,7 @@ pub const E_PROFILE_BOOT_POLICY_MISMATCH: &str = "E_PROFILE_BOOT_POLICY_MISMATCH
 pub const E_PROFILE_EMPTY_SPEC: &str = "E_PROFILE_EMPTY_SPEC";
 pub const E_PROFILE_UNEXPECTED_ENTRY: &str = "E_PROFILE_UNEXPECTED_ENTRY";
 pub const E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED: &str = "E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED";
+pub const E_PROFILE_COMPOSED_WITNESS_MISMATCH: &str = "E_PROFILE_COMPOSED_WITNESS_MISMATCH";
 
 /// Explicit physical memory address in guest/loader physical address space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -703,6 +708,14 @@ impl ReplayedKernelClaim {
                 stmt_blake3: _,
                 connected_theorem: _,
             } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
+            Subject::ComposedNvmeAuthE2E {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3: _,
+                connected_theorem: _,
+                callee_count: _,
+            } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
             Subject::Leaf {
                 fn_name,
                 ssa_blake3: _,
@@ -1085,6 +1098,10 @@ pub struct AdmittedOsImage {
     admitted_rx_union_bytes: u64,
     unverified_rx_bytes: u64,
     max_unverified_rx_bytes: u64,
+    frozen_dossier_blake3: Option<[u8; 32]>,
+    certified_root_graph_blake3: Option<[u8; 32]>,
+    composed_bridge_receipt_blake3: Option<[u8; 32]>,
+    ratchet_verdict_blake3: Option<[u8; 32]>,
     admitted_image_digest: [u8; 32],
 }
 
@@ -1097,6 +1114,20 @@ pub struct StaticPvhProfileContract<'a> {
     pub expected_guard_vaddr: u64,
     pub max_unverified_rx_bytes: u64,
     pub required_entries: &'a [ProfileEntry],
+}
+
+/// Policy header passed to [`AdmittedOsImage::admit_composed_nvme_pvh`] binding all 5 Step 2
+/// witnesses on ONE immutable `LoaderImage<StaticPvh>` and generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposedNvmePvhContract<'a> {
+    pub profile_name: &'a str,
+    pub expected_boot_entry_vaddr: u64,
+    pub expected_pml4_vaddr: u64,
+    pub expected_guard_vaddr: u64,
+    pub expected_dossier_blake3: [u8; 32],
+    pub max_unverified_rx_bytes: u64,
+    pub root_entry: &'a ProfileEntry,
+    pub expected_child_count: usize,
 }
 
 impl AdmittedOsImage {
@@ -1375,8 +1406,378 @@ impl AdmittedOsImage {
             admitted_rx_union_bytes: coverage.admitted_rx_union_bytes,
             unverified_rx_bytes: coverage.unverified_rx_bytes,
             max_unverified_rx_bytes,
+            frozen_dossier_blake3: None,
+            certified_root_graph_blake3: None,
+            composed_bridge_receipt_blake3: None,
+            ratchet_verdict_blake3: None,
             admitted_image_digest,
         })
+    }
+
+    /// Assemble a sealed Step 2 [`AdmittedOsImage`] consuming ALL 5 independent sealed witnesses
+    /// on ONE immutable [`LoaderImage<StaticPvh>`] & generation:
+    /// 1. [`VerifiedR5BootAudit`] (`audit_static_pvh_boot_bound(&R5_COMPOSED_BOOT_LAYOUT)`),
+    /// 2. [`ComposedNvmeBridgeReceipt`] (`audit_composed_nvme_bridge`),
+    /// 3. [`CertifiedRootGraph`] (`validate_with_import_catalog`, permit-aware 5-node graph +
+    ///    exact non-padding body union),
+    /// 4. [`AdmittedEntry`] backed by live triple-kernel `ComposedNvmeAuthE2E` evidence,
+    /// 5. [`RatchetVerdict`] (`evaluate_composed_nvme_ratchets`: frozen ceiling + strict reduction
+    ///    below authenticated `58,007 B` `--r5-hw` predecessor baseline).
+    ///
+    /// Uses exhaustive field destructuring with ZERO `..` wildcards.
+    pub fn admit_composed_nvme_pvh(
+        image: &LoaderImage<StaticPvh>,
+        contract: &ComposedNvmePvhContract<'_>,
+        boot_audit: VerifiedR5BootAudit,
+        root_admitted: AdmittedEntry,
+        certified_graph: &CertifiedRootGraph,
+        bridge_receipt: &ComposedNvmeBridgeReceipt,
+        ratchet_verdict: &RatchetVerdict,
+    ) -> Result<Self, LoaderImageError> {
+        let ComposedNvmePvhContract {
+            profile_name,
+            expected_boot_entry_vaddr,
+            expected_pml4_vaddr,
+            expected_guard_vaddr,
+            expected_dossier_blake3,
+            max_unverified_rx_bytes,
+            root_entry,
+            expected_child_count,
+        } = *contract;
+
+        if profile_name.trim().is_empty() || expected_dossier_blake3 == [0u8; 32] {
+            return Err(LoaderImageError::new(
+                E_PROFILE_EMPTY_SPEC,
+                "composed release profile requires non-empty name and non-zero frozen dossier digest",
+            ));
+        }
+
+        // Witness 1: Verus static PVH boot/PT audit bound to this exact image & generation.
+        if boot_audit.image_blake3() != image.image_blake3()
+            || boot_audit.image_generation() != image.image_generation()
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_IMAGE_MISMATCH,
+                "VerifiedR5BootAudit does not belong to this LoaderImage instance/generation",
+            ));
+        }
+        let facts = boot_audit.facts();
+        if facts.boot_entry_vaddr != expected_boot_entry_vaddr
+            || u64::from(facts.xen_phys32_entry) != expected_boot_entry_vaddr
+            || facts.pml4_vaddr != expected_pml4_vaddr
+            || facts.guard_vaddr != expected_guard_vaddr
+            || !facts.initial_embedded_mappings_only
+        {
+            return Err(LoaderImageError::new(
+                E_PROFILE_BOOT_POLICY_MISMATCH,
+                format!(
+                    "composed PVH boot audit facts (entry=0x{:x}, xen=0x{:x}, pml4=0x{:x}, guard=0x{:x}, initial_only={}) disagree with profile contract (entry=0x{:x}, pml4=0x{:x}, guard=0x{:x})",
+                    facts.boot_entry_vaddr,
+                    facts.xen_phys32_entry,
+                    facts.pml4_vaddr,
+                    facts.guard_vaddr,
+                    facts.initial_embedded_mappings_only,
+                    expected_boot_entry_vaddr,
+                    expected_pml4_vaddr,
+                    expected_guard_vaddr,
+                ),
+            ));
+        }
+
+        // Witness 4: Root AdmittedEntry against ProfileEntry (exhaustive, ZERO `..` wildcards).
+        let ProfileEntry {
+            entry_symbol,
+            entry_vaddr,
+            expected_len,
+            expected_spec_id,
+            expected_contract_id,
+            expected_abi_id,
+            candidate_pin,
+            required_source_observation_model,
+            required_target_observation_model,
+            required_composition_theorem,
+            required_assumptions,
+            connected_proof_available,
+            missing_obligation_reason,
+        } = root_entry;
+
+        let (expected_canonical_ssa_blake3, expected_artifact_blake3) = match candidate_pin {
+            CandidatePinPolicy::PinnedCandidate {
+                expected_canonical_ssa_blake3,
+                expected_artifact_blake3,
+            } => (*expected_canonical_ssa_blake3, *expected_artifact_blake3),
+            CandidatePinPolicy::BehavioralContractOnly => {
+                return Err(LoaderImageError::new(
+                    E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                    format!(
+                        "profile `{profile_name}` cannot admit `{entry_symbol}`: CandidatePinPolicy::BehavioralContractOnly is unsupported"
+                    ),
+                ));
+            }
+        };
+        if !*connected_proof_available {
+            let detail = missing_obligation_reason
+                .as_deref()
+                .unwrap_or("connected composed E2E proof obligation is not discharged");
+            return Err(LoaderImageError::new(
+                E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+                format!("profile `{profile_name}` missing connected obligation: {detail}"),
+            ));
+        }
+
+        if root_admitted.image_blake3() != image.image_blake3()
+            || root_admitted.image_generation() != image.image_generation()
+            || root_admitted.rx_range().image_blake3() != image.image_blake3()
+            || root_admitted.rx_range().image_generation() != image.image_generation()
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_IMAGE_MISMATCH,
+                "root AdmittedEntry does not belong to this LoaderImage instance/generation",
+            ));
+        }
+        if root_admitted.entry_symbol() != entry_symbol.as_str()
+            || root_admitted.entry_vaddr() != *entry_vaddr
+            || root_admitted.proof_slot_vaddr() != Some(*entry_vaddr)
+            || root_admitted.rx_range().vaddr() != *entry_vaddr
+            || root_admitted.rx_range().len() != *expected_len
+            || root_admitted.spec_id() != *expected_spec_id
+            || root_admitted.contract_id() != *expected_contract_id
+            || root_admitted.abi_id() != *expected_abi_id
+            || root_admitted.canonical_ssa_blake3() != expected_canonical_ssa_blake3
+            || root_admitted.rx_range().range_blake3() != expected_artifact_blake3
+            || root_admitted.source_observation_model() != required_source_observation_model.as_str()
+            || root_admitted.target_observation_model() != required_target_observation_model.as_str()
+            || root_admitted.composition_theorem_name() != required_composition_theorem.as_str()
+            || root_admitted.assumptions() != required_assumptions.as_slice()
+        {
+            return Err(LoaderImageError::new(
+                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+                format!(
+                    "root AdmittedEntry `{}` disagrees with compiled profile contract `{profile_name}`",
+                    root_admitted.entry_symbol()
+                ),
+            ));
+        }
+
+        // Witness 3: Permit-aware CertifiedRootGraph bound to the SAME image & generation.
+        if certified_graph.image_blake3() != image.image_blake3()
+            || certified_graph.image_generation() != image.image_generation()
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_IMAGE_MISMATCH,
+                "CertifiedRootGraph does not belong to this LoaderImage instance/generation",
+            ));
+        }
+        if !certified_graph.admit_receipt().admitted
+            || certified_graph.root_entry_vaddr() != *entry_vaddr
+            || *certified_graph.root_linked_range() != *root_admitted.rx_range()
+            || certified_graph.nonroot_rx_ranges().len() != expected_child_count
+            || certified_graph.node_count() != expected_child_count.saturating_add(1)
+        {
+            return Err(LoaderImageError::new(
+                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+                format!(
+                    "CertifiedRootGraph (admitted={}, root_va=0x{:x}, children={}, nodes={}) disagrees with composed contract",
+                    certified_graph.admit_receipt().admitted,
+                    certified_graph.root_entry_vaddr(),
+                    certified_graph.nonroot_rx_ranges().len(),
+                    certified_graph.node_count(),
+                ),
+            ));
+        }
+
+        // Witness 2: Hardened composed NVMe bridge audit on the SAME ELF bytes.
+        if bridge_receipt.image_blake3() != image.image_blake3() {
+            return Err(LoaderImageError::new(
+                E_LOADER_IMAGE_MISMATCH,
+                "ComposedNvmeBridgeReceipt does not belong to this LoaderImage",
+            ));
+        }
+        if bridge_receipt.elf_e_entry() != expected_boot_entry_vaddr
+            || bridge_receipt.derived_cr3_pml4_vaddr() != expected_pml4_vaddr
+            || bridge_receipt.os_step_vaddr() != *entry_vaddr
+            || !bridge_receipt.boot_mmio_mapper_audited()
+            || !bridge_receipt.boot_region_unreachable_from_runtime()
+            || bridge_receipt.bridge_to_nonroot_subsystem_edges() != 0
+            || bridge_receipt.verified_submit_tx_count() != 1
+            || bridge_receipt.verified_poll_tx_count() != 1
+            || bridge_receipt.proven_body_bytes() != certified_graph.proven_body_union_bytes()
+        {
+            return Err(LoaderImageError::new(
+                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+                format!(
+                    "ComposedNvmeBridgeReceipt (e_entry=0x{:x}, cr3=0x{:x}, os_step=0x{:x}, nonroot_edges={}, submit_tx={}, poll_tx={}, proven_body={}) disagrees with composed contract/graph",
+                    bridge_receipt.elf_e_entry(),
+                    bridge_receipt.derived_cr3_pml4_vaddr(),
+                    bridge_receipt.os_step_vaddr(),
+                    bridge_receipt.bridge_to_nonroot_subsystem_edges(),
+                    bridge_receipt.verified_submit_tx_count(),
+                    bridge_receipt.verified_poll_tx_count(),
+                    bridge_receipt.proven_body_bytes(),
+                ),
+            ));
+        }
+
+        // Recompute non-padding RX coverage strictly from the certified non-padding body union
+        // (`caller_body ∪ 4 child bodies`, excluding inter-function `0xCC` padding!).
+        let coverage = image.compute_rx_coverage(certified_graph.proven_body_ranges())?;
+        if coverage.admitted_rx_union_bytes != certified_graph.proven_body_union_bytes()
+            || coverage.total_exec_rx_bytes != bridge_receipt.total_exec_mapped_bytes()
+            || coverage.unverified_rx_bytes != bridge_receipt.unverified_rx_bytes()
+        {
+            return Err(LoaderImageError::new(
+                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+                format!(
+                    "authoritative RX coverage (total={}, proven={}, unverified={}) disagrees with graph ({}) / bridge ({}, {})",
+                    coverage.total_exec_rx_bytes,
+                    coverage.admitted_rx_union_bytes,
+                    coverage.unverified_rx_bytes,
+                    certified_graph.proven_body_union_bytes(),
+                    bridge_receipt.total_exec_mapped_bytes(),
+                    bridge_receipt.unverified_rx_bytes(),
+                ),
+            ));
+        }
+        if coverage.unverified_rx_bytes > max_unverified_rx_bytes {
+            return Err(LoaderImageError::new(
+                E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED,
+                format!(
+                    "profile `{profile_name}` uncovered RX bytes ({}) exceed frozen ceiling ({max_unverified_rx_bytes})",
+                    coverage.unverified_rx_bytes,
+                ),
+            ));
+        }
+
+        // Witness 5: Dual-gate monotonic RX ratchet verdict bound to this image & bridge receipt.
+        if ratchet_verdict.profile_id() != profile_name
+            || ratchet_verdict.candidate_image_blake3() != image.image_blake3()
+            || ratchet_verdict.candidate_witness_blake3() != bridge_receipt.receipt_blake3()
+            || ratchet_verdict.bridge_to_nonroot_subsystem_edges() != 0
+            || ratchet_verdict.total_exec_mapped_bytes() != coverage.total_exec_rx_bytes
+            || ratchet_verdict.proven_body_bytes() != coverage.admitted_rx_union_bytes
+            || ratchet_verdict.unverified_rx_bytes() != coverage.unverified_rx_bytes
+            || ratchet_verdict.frozen_ceiling() > max_unverified_rx_bytes
+            || !ratchet_verdict.strict_reduction_satisfied()
+        {
+            return Err(LoaderImageError::new(
+                E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+                format!(
+                    "RatchetVerdict (profile=`{}`, unverified={}, ceiling={}, strict_reduction={}) disagrees with composed admission contract",
+                    ratchet_verdict.profile_id(),
+                    ratchet_verdict.unverified_rx_bytes(),
+                    ratchet_verdict.frozen_ceiling(),
+                    ratchet_verdict.strict_reduction_satisfied(),
+                ),
+            ));
+        }
+
+        let graph_blake3 = certified_graph.graph_blake3();
+        let bridge_blake3 = bridge_receipt.receipt_blake3();
+        let ratchet_blake3 = ratchet_verdict.verdict_blake3();
+
+        let mut h = blake3::Hasher::new();
+        h.update(ADMITTED_OS_IMAGE_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        h.update(b"composed-nvme-pvh/v1\0");
+        update_len_prefixed_str(&mut h, profile_name);
+        h.update(&image.image_blake3());
+        h.update(&image.image_generation().to_le_bytes());
+        h.update(&expected_dossier_blake3);
+        h.update(&facts.boot_entry_vaddr.to_le_bytes());
+        h.update(&facts.xen_phys32_entry.to_le_bytes());
+        h.update(&facts.pml4_vaddr.to_le_bytes());
+        h.update(&facts.guard_vaddr.to_le_bytes());
+        h.update(&graph_blake3);
+        h.update(&bridge_blake3);
+        h.update(&ratchet_blake3);
+        h.update(&coverage.total_exec_rx_bytes.to_le_bytes());
+        h.update(&coverage.admitted_rx_union_bytes.to_le_bytes());
+        h.update(&coverage.unverified_rx_bytes.to_le_bytes());
+        h.update(&max_unverified_rx_bytes.to_le_bytes());
+        {
+            let AdmittedEntry {
+                image_blake3,
+                image_generation,
+                rx_range,
+                entry_vaddr,
+                proof_slot_vaddr,
+                entry_symbol,
+                spec_id,
+                contract_id,
+                abi_id,
+                canonical_ssa_blake3,
+                impl_cert_blake3,
+                source_observation_model,
+                target_observation_model,
+                composition_theorem_name,
+                assumptions,
+                release_receipt_blake3,
+            } = &root_admitted;
+            h.update(image_blake3);
+            h.update(&image_generation.to_le_bytes());
+            h.update(&rx_range.vaddr().to_le_bytes());
+            h.update(&rx_range.file_offset().to_le_bytes());
+            h.update(&rx_range.len().to_le_bytes());
+            h.update(&rx_range.range_blake3());
+            h.update(&entry_vaddr.to_le_bytes());
+            match proof_slot_vaddr {
+                Some(va) => {
+                    h.update(&[1u8]);
+                    h.update(&va.to_le_bytes());
+                }
+                None => {
+                    h.update(&[0u8]);
+                }
+            }
+            update_len_prefixed_str(&mut h, entry_symbol);
+            h.update(spec_id);
+            h.update(contract_id);
+            h.update(abi_id);
+            h.update(canonical_ssa_blake3);
+            h.update(impl_cert_blake3);
+            update_len_prefixed_str(&mut h, source_observation_model);
+            update_len_prefixed_str(&mut h, target_observation_model);
+            update_len_prefixed_str(&mut h, composition_theorem_name);
+            h.update(&(assumptions.len() as u64).to_le_bytes());
+            for a in assumptions {
+                update_len_prefixed_str(&mut h, a);
+            }
+            h.update(release_receipt_blake3);
+        }
+        let admitted_image_digest = *h.finalize().as_bytes();
+
+        Ok(Self {
+            profile_name: profile_name.to_string(),
+            image_blake3: image.image_blake3(),
+            image_generation: image.image_generation(),
+            boot_audit,
+            admitted_entries: vec![root_admitted],
+            total_exec_rx_bytes: coverage.total_exec_rx_bytes,
+            admitted_rx_union_bytes: coverage.admitted_rx_union_bytes,
+            unverified_rx_bytes: coverage.unverified_rx_bytes,
+            max_unverified_rx_bytes,
+            frozen_dossier_blake3: Some(expected_dossier_blake3),
+            certified_root_graph_blake3: Some(graph_blake3),
+            composed_bridge_receipt_blake3: Some(bridge_blake3),
+            ratchet_verdict_blake3: Some(ratchet_blake3),
+            admitted_image_digest,
+        })
+    }
+
+    pub fn frozen_dossier_blake3(&self) -> Option<[u8; 32]> {
+        self.frozen_dossier_blake3
+    }
+
+    pub fn certified_root_graph_blake3(&self) -> Option<[u8; 32]> {
+        self.certified_root_graph_blake3
+    }
+
+    pub fn composed_bridge_receipt_blake3(&self) -> Option<[u8; 32]> {
+        self.composed_bridge_receipt_blake3
+    }
+
+    pub fn ratchet_verdict_blake3(&self) -> Option<[u8; 32]> {
+        self.ratchet_verdict_blake3
     }
 
     pub fn profile_name(&self) -> &str {
@@ -1532,6 +1933,35 @@ impl LoaderImage<StaticPvh> {
     /// immutable image's `(image_blake3, image_generation)` as a sealed [`VerifiedR5BootAudit`].
     pub fn audit_r5_boot_bound(&self) -> Result<VerifiedR5BootAudit, LoaderImageError> {
         let facts = self.audit_r5_boot()?;
+        Ok(VerifiedR5BootAudit {
+            image_blake3: self.image_blake3,
+            image_generation: self.image_generation,
+            facts,
+        })
+    }
+
+    /// Execute the Verus-verified parameterized static PVH ELF & 4-level initial embedded
+    /// page-table auditor (`audit_static_pvh_boot_image`) directly on this immutable ELF slice.
+    pub fn audit_static_pvh_boot(
+        &self,
+        layout: &StaticPvhBootLayout,
+    ) -> Result<R5BootFacts, LoaderImageError> {
+        audit_static_pvh_boot_image(&self.bytes, layout).map_err(|e| {
+            LoaderImageError::new(
+                E_LOADER_R5_BOOT_AUDIT,
+                format!("Verus static PVH boot image audit failed: {e:?}"),
+            )
+        })
+    }
+
+    /// Execute [`Self::audit_static_pvh_boot`] and bind the resulting [`R5BootFacts`] strictly to
+    /// this immutable image's `(image_blake3, image_generation)` as a sealed
+    /// [`VerifiedR5BootAudit`].
+    pub fn audit_static_pvh_boot_bound(
+        &self,
+        layout: &StaticPvhBootLayout,
+    ) -> Result<VerifiedR5BootAudit, LoaderImageError> {
+        let facts = self.audit_static_pvh_boot(layout)?;
         Ok(VerifiedR5BootAudit {
             image_blake3: self.image_blake3,
             image_generation: self.image_generation,

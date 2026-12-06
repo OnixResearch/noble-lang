@@ -1,0 +1,132 @@
+= Step 2 Composed Authorized NVMe Shipping PVH Admission Receipts (`r5-hw-composed-authorized-nvme`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, step2, composed-nvme, pcc, triple-kernel, release-profile, receipts, observed-run
+:updated: 2026-12-06
+
+== 1. Release Admission Summary & RX Reduction (`58,007 B -> 6,623 B`)
+
+Step 2 Wave 3 wires `ReleaseProfile::R5HwComposedAuthorizedNvme` (`r5-hw-composed-authorized-nvme`) into `noble-pcc verify-release-profile`, consuming **all 5 independent sealed witnesses**, an authenticated `58,007 B` `--r5-hw` predecessor baseline ratchet, and an independently frozen `8,192 B` absolute uncovered-RX ceiling on **one immutable `LoaderImage<StaticPvh>` byte slice and generation** (zero disk TOCTOU, zero synthetic receipts, zero `noble-lower` dependency inside `noble-pcc`).
+
+[cols="2,4", options="header"]
+|===
+| Field | Verified Value
+
+| Release Profile
+| `r5-hw-composed-authorized-nvme` (`ReleaseProfile::R5HwComposedAuthorizedNvme`)
+
+| Admission Status & Authority Mode
+| `admitted` (`passed=true`, `admitted=true`, `live_replayed=true`, `authority_mode=live-replayed-admitted-os-image`)
+
+| Admitted Shipping PVH ELF (`--r5-hw-composed`, `45,056 B`)
+| `image_blake3 = e57608ef93009ce262d46a4a8f647d0b01743b40a76172bd93f560a33ec65fb2` (`sha256 = 0d3f25758fd8be85b9a9fb57fa9772df058a547ff0f1606e7cdfe91f7bd3158f`)
+
+| Sealed `AdmittedOsImage` Digest
+| `5ece3df8e41897f0d53bd54b3762e42967b692adbba37ed37b142ec85d39d506`
+
+| Total Mapped Executable RX (`5 x 4 KiB` pages)
+| `20,480 B`
+
+| Exact Non-Padding Proven Body Union (`caller ∪ 4 children`)
+| `13,857 B` (`2,966 + 569 + 2,727 + 4,072 + 3,523`; strictly excludes `34 B` of verified inter-function `0xCC` padding)
+
+| Unverified Executable RX Bytes (`20,480 - 13,857`)
+| **`6,623 B`** (strictly `<= 8,192 B` independently frozen ceiling)
+
+| Authenticated `--r5-hw` Predecessor Baseline (`a8af80cd...`)
+| `58,007 B` unverified RX (`61,440 B` total RX - `3,433 B` proven `os_nvme_queue_exec`, `predecessor_baseline_blake3 = defd5cccf1b079d305039f6afbf843344024e95c188293b69376e53b132d03d3`)
+
+| Monotonic RX Reduction (`delta_vs_predecessor`)
+| **`-51,384 B`** (`-88.58%` absolute unverified RX reduction; `strict_reduction_satisfied = true`)
+
+| Bridge Direct Non-Root Subsystem Edges
+| `0` (`5` bridge-to-root edges strictly targeting `0x0020_1000`, `1` verified SUBMIT tx, `1` verified CQ1 POLL tx)
+|===
+
+== 2. Frozen Human-Approved 4-Layer Behavioral Identity (`tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json`)
+
+All 3 behavioral layers are independently derived in `crates/noble-pcc/src/pcc_report.rs::derive_r5_composed_auth_nvme_behavioral_identity()` and verified bit-for-bit against the committed frozen dossier (`bun tools/noble-spec-dossier/freeze-r5-composed-auth-nvme-dossier.mjs --check-only`: `2,516` dual-spec cases, `mutation_kill_rate = 1.0`):
+
+[cols="2,4", options="header"]
+|===
+| Layer | Canonical BLAKE3 Digest
+
+| Frozen Dossier (`dossier_blake3`)
+| `c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6`
+
+| Layer 1 `spec_id` (`noble-composed-auth-nvme-behavioral-sem/v1`)
+| `1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f`
+
+| Layer 2 `contract_id` (portable capabilities, zero SSA/target leakage)
+| `02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a`
+
+| Layer 3 `abi_id` (`x86_64-sysv-pvh`, `max_stack_bytes = 1,536 B`)
+| `ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99`
+
+| Layer 4 Candidate Root (`os_step_root_nvme_auth_exec`, `13,891 B` @ `0x0020_1000`)
+| `canonical_ssa_blake3 = e0ab4d7aeb64b231dc01293a01a84a4c7c7c2792ed0f4028a1173a1d8559351e`, `raw_linked_text_blake3 = 9b009dccdce94dd159413b9f3f9ee94bf67ae81e750ae7cc2349de9e38c887dd`, proved peak stack `1,112 B <= 1,536 B`
+|===
+
+== 3. All 5 Sealed Witnesses & Pinned Triple-Kernel Custody Digests
+
+Every shipping PVH admission executes and cross-checks all 5 private-constructor witnesses on one immutable `LoaderImage<StaticPvh>`:
+
+1. **Witness 1 — Verus Static PVH Boot & 4-Level Embedded Page-Table Audit (`audit_static_pvh_boot_image(&R5_COMPOSED_BOOT_LAYOUT)`):**
+   * `boot_entry_vaddr = xen_phys32_entry = 0x0020_0000`, `pml4_vaddr = 0x0020_5000`, `guard_vaddr = 0x0021_a000` (`P=0` unmapped), `pt_load_count = 2`, `table_pages_visited = 4`, `present_2m_leaves = 1`, `present_4k_leaves = 30`, `exec_leaf_count = 5`, `writable_leaf_count = 26`, `initial_embedded_mappings_only = true`.
+2. **Witness 2 — Hardened Composed NVMe Bridge Audit (`audit_composed_nvme_bridge`, zero caller hints for PM32/CR3/GDT/IDT):**
+   * `receipt_blake3 = 99ff8f84188504f765ee521a9c42b0b67564b2cfc26a4ceb1d865f5104a65f9e`
+   * `decoded_bridge_insns = 374` (`boot_insns = 79`, `runtime_insns = 171`, `idt_handler_insns = 34`, `verified_helper_count = 9`), `derived_mode64_entry_vaddr = 0x0020_003d`, `derived_idt_vector_count = 32`, `boot_mmio_mapper_audited = true`, `boot_region_unreachable_from_runtime = true`, `verified_submit_tx_count = 1`, `verified_poll_tx_count = 1`, `bridge_to_root_edges = 5`, `bridge_to_nonroot_subsystem_edges = 0`.
+3. **Witness 3 — Permit-Aware OS Roles & 5-Node `CertifiedRootGraph::validate_with_import_catalog`:**
+   * `graph_blake3 = 6b1449783cfc14819461fd2880da895b2e49b048045c89c88f0afd3f91ed6bf6`
+   * `linkset_blake3 = 5258ffd4bc8ef11c0fb0da4f18f49f4474e6020351082cc2aea183ac135e7fec`, `policy_blake3 = 175b442f2e7d9d2dff0b4eeec04a61255f0f4122b60a4de943d743cf3a9963a6`
+   * `node_count = 5`, `edge_count = 14`, `verified_three_way_sites = 14`, `required_services_verified = 4`, `proven_body_union_bytes = 13,857`, `root_padding_bytes = 34`, `root_peak_stack_bytes = 1,112`, `admitted = true`.
+4. **Witness 4 — Triple-Kernel Lean 4.35 Certification (`nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`) & v2 `ReleaseReceipt` Revalidation:**
+   * Approved source closure `ComposedNvmeAuthE2E` (`source_closure_blake3 = 121b1d3134fd5231fe24275484c97ecefedd4c1c1ec5a38c3c93ff43d3973076`, materialized strictly into in-memory `0o500`/`0o400` `src_snapshot/` — zero disk TOCTOU).
+   * Pinned Step 2 Lean source & deterministic `.olean` digests:
+     ** `NobleAuthorityInterfaceSem.lean` = `c204e45b380e706afaa45a7347975047463d9514fda477f87554a32945421409` (`.olean` = `1c64f031621f1caf58b48ee0ec1e46a4efdca089a5b501f95159ffd1d1eb01d1`)
+     ** `NobleRegAllocTraceSem.lean` = `63b8a27f8aa6480d35d391df300cd28acfe0ec8a856c0d865ad462198857b66e` (`.olean` = `d6182defd3ad13122282a43cab68088041425ae19e0fb83193b86998707033ce`)
+     ** `NobleComposedNvmeAuthE2E.lean` = `0f939117d6e58dd561103afbc505513151b55eeff005d9f5cf2594b0a81619fd` (`.olean` = `4f2c07a047315c3c75afb94c7bdd1e70249d588aebe1e232807b0433cbc43806`)
+   * Checked consumer root theorem `consumer_composed_nvme_auth_e2e_sound` + 7 exact `rfl` equalities + 5 `ExportDag` byte defs, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]` (`0 sorryAx`, `0` native axioms):
+     ** Root v2 `ReleaseReceipt` (`os_step_root_nvme_auth_exec`): `e83dfc56a942ef2bc446f5ab9df57e7900622e9681e59f49ec8eae7928bd7be6`
+     ** Child 0 (`os_nvme_boot_init_exec`, `0x0020_1ba0`, `569 B`, stack `136 B`, `SwImportId = b5dfa1b9...`): `965fa8ebfb8f54ac3d18a08368279bca4a8456b0f8317be7ac82be606682f254`
+     ** Child 1 (`os_cap_arena_exec`, `0x0020_1de0`, `2,727 B`, stack `632 B`, `SwImportId = 301aefa7...`): `3e114fcb4bf4062446ab1a9ab6bd2a73d8ea9b6ca1934a77d480f7521ee1a7d2`
+     ** Child 2 (`os_gpu_compositor_auth_exec`, `0x0020_2890`, `4,072 B`, stack `952 B`, `SwImportId = 33c4b15e...`): `d198048310f59ff90724b1006dacc546ecb2fd097f4294802cf97c531bccb796`
+     ** Child 3 (`os_nvme_queue_v2_exec`, `0x0020_3880`, `3,523 B`, stack `904 B`, `SwImportId = 3f367437...`): `c6a6d8572a9adf7d4ef56714dada70f011e5c464d55d7da0efea0f30a5d7fefa`
+5. **Witness 5 — Dual-Gate Monotonic RX Ratchet (`evaluate_composed_nvme_ratchets`):**
+   * `verdict_blake3 = 313a53a3d82d2763ea59961da254744e5ff4270443bda0939b6450f6e82fb539`
+   * Enforces BOTH `unverified_rx_bytes <= 8,192 B` (`E_RATCHET_CEILING_EXCEEDED`) AND strict reduction `< 58,007 B` (`E_RATCHET_UNVERIFIED_RX_REGRESSION` / `E_RATCHET_STRICT_REDUCTION_REQUIRED`).
+
+== 4. Decisive Negative Controls Verified on Real `--r5-hw-composed` ELF
+
+All required fail-closed negative controls are tested directly against the real `--r5-hw-composed` ELF through `run_verify_release_profile` (`pcc_report::tests::s2_composed_release_profile_static_and_decisive_negative_controls`):
+
+* `E_BRIDGE_UNAUTHORIZED_MMIO`: mutating the bridge SQ1 doorbell offset (`0x1000 -> 0x0014`, NVMe CC register) fails closed inside `audit_composed_nvme_bridge`.
+* `E_BRIDGE_SUBMIT_TX_VIOLATION`: patching the SUBMIT status guard `test rax, rax; jnz -> nop` fails closed inside `audit_composed_nvme_bridge`.
+* `E_BRIDGE_DIRECT_SUBSYSTEM_CALL`: retargeting a bridge `call os_step_vaddr` directly to non-root child `os_nvme_queue_v2_exec` (`0x0020_3880`) fails closed inside `audit_composed_nvme_bridge`.
+* `E_LOADER_RANGE_BLAKE3_MISMATCH`: flipping 1 bit inside the linked root `[0x0020_1000..+13,891)` fails closed on loader-view range verification.
+* `E_RATCHET_CEILING_EXCEEDED`: lowering the independently frozen absolute ceiling to `6,622 B` (`< 6,623 B`, separate from the `58,007 B` predecessor) fails closed in `evaluate_composed_nvme_ratchets`.
+* `E_RATCHET_UNVERIFIED_RX_REGRESSION` and `E_RATCHET_STRICT_REDUCTION_REQUIRED`: testing predecessor baselines `6,622 B` and `6,623 B` respectively fails closed with the exact distinct error code.
+* `E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED`: `CandidatePinPolicy::BehavioralContractOnly` remains unconditionally denied until Step 3 candidate-parametric obligations land.
+* **Component `.so` separation:** `Subject::StoreWorldRegallocLinked` (component `.so` evidence) remains denied by `ReplayedKernelClaim::from_release_evidence` (`E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE`) and cannot discharge shipping PVH release admission.
+
+== 5. Post-Admission Live QEMU KVM Acceptance (`evidence_class = "ObservedRun"`)
+
+Executed strictly **after** `noble-pcc verify-release-profile --profile r5-hw-composed-authorized-nvme --require-live-replay` admitted the exact shipping ELF (`image_blake3 = e57608ef93009ce262d46a4a8f647d0b01743b40a76172bd93f560a33ec65fb2`), using `scripts/test-r5-composed-nvme-kvm.sh`:
+
+* **Evidence Classification:** Strictly `"evidence_class": "ObservedRun"` (empirical hardware/VMM execution evidence — NEVER conflated with formal `ByteRefinement` or `ImageComposition` proof authority!).
+* **Result:** `9/9` checks PASS (`passed = true`, `qemu_exit_code = 0`).
+* **Guest Serial Output:** `["AUTH_NVME_WRITE_OK", "UNAUTH_NVME_DENIED"]` (zero `R5_COMPOSED_FAIL` markers).
+* **Backing NVMe LBA 0 Inspection:** Starts with `NOBLE_AUTH_NVME_LBA0_OK_V2`, remaining tail bytes zeroed, `0` bytes of post-revocation forbidden payload `NOBLE_REVOKED_FORBIDDEN_PAYLOAD`.
+* **Independent QEMU PCIe NVMe Trace:**
+  ** `qemu_trace_sq1_doorbell_count = 1` (`pci_nvme_mmio_doorbell_sq sqid 1 new_tail 1`) — confirming zero SQ1 doorbell write on the revoked post-revocation attempt!
+  ** `qemu_trace_cq1_doorbell_count = 1` (`pci_nvme_mmio_doorbell_cq cqid 1 new_head 1`).
+
+== 6. Honest Remaining Hardware & Scope Assumptions Ledger
+
+The following hardware/VMM assumptions and architectural boundaries remain outside the audited ELF bytes and Lean kernel TCB and are explicitly carried on every `ComposedNvmeBridgeReceipt` and `ReleaseProfileReport`:
+
+1. **`HW_PVH_LOADER_INTEGRITY` (`vmm_boot`):** PVH ELF64 loader (Cloud Hypervisor / QEMU KVM) maps every `PT_LOAD` verbatim at `p_paddr == p_vaddr` with zero unverified overlay and begins execution at `e_entry`.
+2. **`HW_X86_MMU_WX_ENFORCEMENT` (`cpu_mmu`):** x86-64 CPU/VMM faithfully enforces `CR0.PG|WP`, `EFER.LME|NXE`, 4 KiB W^X PTEs, unmapped `P=0` stack guard page (`0x0021_a000`), and 2 MiB RW+NX MMIO mappings. Verus `audit_static_pvh_boot_image` verifies the initial embedded page tables (`initial_embedded_mappings_only = true`); dynamic one-shot BAR0 MMIO mapping is audited by `audit_composed_nvme_bridge` (`boot_mmio_mapper_audited = true`, `boot_region_unreachable_from_runtime = true`).
+3. **`HW_SINGLE_CORE_IF0_POLL_MODE` (`concurrency`):** Single-core Ring-0 poll-mode execution with `IF=0` (`cli`) across bridge and `os_step` transactions; all 32 IDT exception vectors are audited as terminal halt loops.
+4. **`HW_NVME_PCI_DMA_BOUNDARY` (`device_dma`):** PCIe NVMe controller honors submitted IOSQ/IOCQ/PRP1 DMA descriptors and BAR0 MMIO doorbell semantics without rogue DMA outside approved DMA buffers (hardware IOMMU isolation remains future work).
+5. **Legacy `--r5-hw` `r5-hw-full` boundary preserved:** Legacy `ReleaseProfile::R5HwFull` continues to deny honestly with `E_PROFILE_MISSING_CONNECTED_OBLIGATION` until a connected `evalStoreWorldProg` proof for `os_gpu_compositor_exec` (`4,070 B`) is completed.

@@ -369,7 +369,7 @@ pub fn parse_verify_release_profile_args(
     let profile_raw = cli_arg_val_checked(rest, "--profile")?.ok_or_else(|| {
         PccElfError::new(
             "E_USAGE",
-            "verify-release-profile requires --profile <r5-hw-nvme-connected|r5-hw-full> --elf <PATH> [--require-live-replay] [--ssa <PATH>] [--proof-dir <DIR>] [--lean-bin <PATH>] [--olean-dir <DIR>] [--timeout-ms <MS>] [--generation <U64>]",
+            "verify-release-profile requires --profile <r5-hw-nvme-connected|r5-hw-full|r5-hw-composed-authorized-nvme> --elf <PATH> [--require-live-replay] [--ssa <PATH>] [--proof-dir <DIR>] [--lean-bin <PATH>] [--olean-dir <DIR>] [--timeout-ms <MS>] [--generation <U64>]",
         )
     })?;
     let profile = ReleaseProfile::parse_cli(&profile_raw)?;
@@ -2968,6 +2968,23 @@ mod tests {
         .expect("r5-hw-full profile must parse");
         assert_eq!(prof_full.profile, ReleaseProfile::R5HwFull);
         assert!(!prof_full.require_live_replay);
+
+        let prof_composed = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "r5-hw-composed-authorized-nvme",
+            "--elf",
+            "r5-hw-composed.elf",
+            "--require-live-replay",
+            "--generation",
+            "9",
+        ]))
+        .expect("r5-hw-composed-authorized-nvme profile must parse");
+        assert_eq!(
+            prof_composed.profile,
+            ReleaseProfile::R5HwComposedAuthorizedNvme
+        );
+        assert!(prof_composed.require_live_replay);
+        assert_eq!(prof_composed.generation, 9);
 
         let prof_bad = parse_verify_release_profile_args(&to_args(&[
             "--profile",

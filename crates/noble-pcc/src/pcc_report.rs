@@ -41,8 +41,12 @@ use noble_pcc_core::interval_math::{
     IntervalCoreError,
 };
 use noble_pcc_core::pvh_pt_audit::{
-    R5_BOOT_ENTRY, R5_GPU_LEN, R5_GPU_VADDR, R5_GUARD_VADDR, R5_NVME_LEN, R5_NVME_VADDR,
-    R5_PML4_VADDR, R5_RX_PAGE_COUNT,
+    R5_BOOT_ENTRY, R5_COMPOSED_BOOT_ENTRY, R5_COMPOSED_BOOT_LAYOUT, R5_COMPOSED_CAP_ARENA_LEN,
+    R5_COMPOSED_CAP_ARENA_VADDR, R5_COMPOSED_GPU_AUTH_LEN, R5_COMPOSED_GPU_AUTH_VADDR,
+    R5_COMPOSED_GUARD_VADDR, R5_COMPOSED_NVME_BOOT_INIT_LEN, R5_COMPOSED_NVME_BOOT_INIT_VADDR,
+    R5_COMPOSED_NVME_QUEUE_V2_LEN, R5_COMPOSED_NVME_QUEUE_V2_VADDR, R5_COMPOSED_PML4_VADDR,
+    R5_COMPOSED_ROOT_CALLER_LEN, R5_COMPOSED_ROOT_VADDR, R5_COMPOSED_RX_PAGE_COUNT, R5_GPU_LEN,
+    R5_GPU_VADDR, R5_GUARD_VADDR, R5_NVME_LEN, R5_NVME_VADDR, R5_PML4_VADDR, R5_RX_PAGE_COUNT,
 };
 use noble_ssa::identity::{
     compute_abi_id, compute_contract_id, compute_spec_id, AbiInput, ContractInput,
@@ -53,19 +57,39 @@ use noble_ssa::nssa_call_ir::{
     CalleeOrigin, CalleeRecord, CalleeRegistry, ContractRegistry, ResolvedCallee, StrictJsonError,
 };
 use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, StoreWorldCalleeOrigin, StoreWorldCalleeRecord, StoreWorldCalleeStore,
-    UnifiedStoreWorldCallee,
+    compute_portable_store_world_prog_blake3, parse_store_world_ssa,
+    parse_store_world_ssa_with_exact_imports, StoreWorldCalleeOrigin, StoreWorldCalleeRecord,
+    StoreWorldCalleeStore, StoreWorldSsaProgram, UnifiedStoreWorldCallee,
+};
+use noble_ssa::os_roles::{
+    check_os_node, ArenaSubregion, ArenaSubregionKind, CheckedNodeRoleKind, EventDispatchSpec,
+    ExactImportCatalog, MailboxWordInvariant, NodeRole, OwnedEffectSet, ParamContractKind,
+    ParamRole, PermitConsumptionSpec, PermitKind, PermitProductionSpec, ProfileNodeRule,
+    ProtectedRegionSpec, SuccessPredicate, SwImportId,
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes, PccElfError};
 
+use crate::bridge_audit::{
+    audit_composed_nvme_bridge, evaluate_composed_nvme_ratchets, ComposedNvmeBridgeReceipt,
+    ComposedNvmeBridgeSpec, PredecessorBaseline, RatchetPolicy, RatchetVerdict,
+    VaddrRange as BridgeVaddrRange,
+};
 use crate::claim_registry::{
     ClaimKind, ClaimKindCounts, ClaimProvenance, ClaimRecord, ClaimRegistry,
 };
+use crate::linkset::{
+    compute_linkset_blake3, derive_sysv_x86_64_clobbers, AdmitPolicy, CallSiteAssumption,
+    CertifiedRootGraph, InProcessVerifiedWitness, LinkEdge, LinkNode, LinksetManifest,
+    NodeReceiptAttestation, NodeReceiptBinding, OomSuccessRegion, ParsedCallSwSite,
+    RequiredServiceEdge, RootGraphNodeBinding, RootGraphReleasePolicy, TargetFabric, VerifyTier,
+    DEFAULT_RX_PAGE_SIZE, LINKSET_SCHEMA, PCC_CHECKER_ID_LEAN435_V1,
+};
 use crate::loader_image::{
-    AdmittedEntry, AdmittedOsImage, CandidatePinPolicy, ConnectedEvidenceIdentity, LoaderImage,
-    ProfileEntry, ReplayedKernelClaim, StaticPvh, StaticPvhProfileContract,
-    E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
-    E_PROFILE_MISSING_CONNECTED_OBLIGATION, E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED,
+    AdmittedEntry, AdmittedOsImage, CandidatePinPolicy, ComposedNvmePvhContract,
+    ConnectedEvidenceIdentity, LoaderImage, ProfileEntry, ReplayedKernelClaim, StaticPvh,
+    StaticPvhProfileContract, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
+    E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED, E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+    E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED,
 };
 
 use crate::pcc_elf::{
@@ -76,8 +100,9 @@ use crate::pcc_elf::{
     PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
 };
 use crate::release::check::{
-    decode_hex_32, BoundObligation, ReleaseChecker, StoreWorldConnectedNvmeObligationInput,
-    StoreWorldSsaObligationInput, Subject,
+    decode_hex_32, BoundObligation, ComposedNvmeAuthE2EObligationInput, ReleaseChecker,
+    StoreWorldConnectedNvmeObligationInput, StoreWorldSsaObligationInput, Subject,
+    COMPOSED_NVME_AUTH_E2E_ASSUMPTIONS, COMPOSED_NVME_AUTH_E2E_THEOREM,
 };
 use crate::release::custody::{
     ApprovedSourceClosure, CustodyMode, PinnedToolchain, LEGACY_DUAL_KERNEL_TRUST_MODEL,
@@ -113,9 +138,12 @@ use crate::pcc_store_world::{
     canonicalize_store_world_proof_dir, collect_verified_store_world_builtin_call_sites,
     collect_verified_store_world_ssa_call_sites, render_store_world_pcc_lean_module,
     validate_builtin_store_world_entry, CodeBodySubrange, StoreWorldExtractionMode,
-    StoreWorldProgram, VerifiedStoreWorldCalleeInfo, VerifyStoreWorldPccReceipt,
-    PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN,
+    StoreWorldIndependentKernelReport, StoreWorldProgram, VerifiedStoreWorldCalleeInfo,
+    VerifyStoreWorldPccReceipt, PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_STORE_WORLD_STMT_DOMAIN,
     PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+};
+use crate::pcc_store_world_regalloc::{
+    derive_sw_import_id_with_role_binding, SwImportRoleBinding, SwImportRolePolicy,
 };
 pub use crate::pcc_store_world::{
     PinnedBuiltinStoreWorldEntry, PinnedBuiltinStoreWorldManifestFile,
@@ -8137,6 +8165,185 @@ pub const R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES: u64 = R5_HW_TOTAL_RX_BYT
 pub const R5_HW_FULL_MAX_UNVERIFIED_RX_BYTES: u64 =
     R5_HW_TOTAL_RX_BYTES - R5_NVME_LEN - R5_GPU_LEN;
 
+// ============================================================================
+// Step 2 Wave 3 Composed Authorized NVMe Release Profile Constants
+// (`ReleaseProfile::R5HwComposedAuthorizedNvme` / `r5-hw-composed-authorized-nvme`)
+// ============================================================================
+
+/// Default SSA source path for the Step 2 composed root (`os_step_root_nvme_auth_exec`).
+pub const DEFAULT_R5_COMPOSED_ROOT_SSA_PATH: &str = "kernels/os/os_step_root_nvme_auth_v2.nssa";
+
+/// Independently frozen human-approved Step 2 Dual-Spec Dossier BLAKE3
+/// (`tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json`).
+pub const R5_COMPOSED_FROZEN_DOSSIER_BLAKE3: &str =
+    "c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6";
+
+/// Independently frozen Layer 1 behavioral `spec_id` (`noble-spec/v1`,
+/// `noble-composed-auth-nvme-behavioral-sem/v1`) for `os_step_root_nvme_auth_exec`.
+pub const R5_COMPOSED_FROZEN_SPEC_ID: &str =
+    "1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f";
+
+/// Independently frozen Layer 2 portable `contract_id` (`noble-contract/v1`) for
+/// `os_step_root_nvme_auth_exec`.
+pub const R5_COMPOSED_FROZEN_CONTRACT_ID: &str =
+    "02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a";
+
+/// Independently frozen Layer 3 target `abi_id` (`noble-abi/v1`, `max_stack_bytes = 1536`)
+/// for `os_step_root_nvme_auth_exec`.
+pub const R5_COMPOSED_FROZEN_ABI_ID: &str =
+    "ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99";
+
+/// Exact linked root byte length (`[0x0020_1000..+13,891)` including `34 B` of `0xCC` padding).
+pub const R5_COMPOSED_ROOT_LINKED_LEN: u64 = 13_891;
+
+/// Exact consumer-derived non-padding body union bytes (`2,966 + 569 + 2,727 + 4,072 + 3,523`).
+pub const R5_COMPOSED_PROVEN_BODY_UNION_BYTES: u64 = R5_COMPOSED_ROOT_CALLER_LEN
+    + R5_COMPOSED_NVME_BOOT_INIT_LEN
+    + R5_COMPOSED_CAP_ARENA_LEN
+    + R5_COMPOSED_GPU_AUTH_LEN
+    + R5_COMPOSED_NVME_QUEUE_V2_LEN;
+
+/// Exact verified inter-function `0xCC` alignment padding bytes inside `root_linked_range` (`34 B`).
+pub const R5_COMPOSED_ROOT_PADDING_BYTES: u64 =
+    R5_COMPOSED_ROOT_LINKED_LEN - R5_COMPOSED_PROVEN_BODY_UNION_BYTES;
+
+/// Exact total mapped executable RX bytes of `--r5-hw-composed` (`5 * 4096 = 20,480 B`).
+pub const R5_COMPOSED_TOTAL_RX_BYTES: u64 = R5_COMPOSED_RX_PAGE_COUNT * PAGE_SIZE;
+
+/// Exact measured uncovered RX bytes of `--r5-hw-composed` (`20,480 - 13,857 = 6,623 B`).
+pub const R5_COMPOSED_MEASURED_UNVERIFIED_RX_BYTES: u64 =
+    R5_COMPOSED_TOTAL_RX_BYTES - R5_COMPOSED_PROVEN_BODY_UNION_BYTES;
+
+/// Independently frozen absolute uncovered RX byte ceiling for
+/// `ReleaseProfile::R5HwComposedAuthorizedNvme` (`8,192 B`, strictly `< 58,007 B` predecessor
+/// and `>= 6,623 B` measured).
+pub const R5_HW_COMPOSED_MAX_UNVERIFIED_RX_BYTES: u64 = 8_192;
+
+/// Exact static stack bound (bytes) proved for `os_step_root_nvme_auth_exec` (`<= 1,536 B` ABI cap).
+pub const R5_COMPOSED_ROOT_STATIC_STACK_BOUND_BYTES: usize = 1_112;
+
+/// Exact caller frame bytes for `os_step_root_nvme_auth_exec` (`frame_bytes = 104`,
+/// `live_stack = 152`, `call_overhead = 8`, max child stack = `952` -> `1,112 B`).
+pub const R5_COMPOSED_ROOT_FRAME_BYTES: usize = 104;
+pub const R5_COMPOSED_ROOT_LIVE_STACK_BYTES: u64 = 152;
+pub const R5_COMPOSED_ROOT_ABI_MAX_STACK_BYTES: u64 = 1_536;
+
+/// Exact raw BLAKE3 digest of the `13,891 B` linked root `[0x0020_1000..+13,891)`.
+pub const R5_COMPOSED_ROOT_ARTIFACT_BLAKE3: &str =
+    "9b009dccdce94dd159413b9f3f9ee94bf67ae81e750ae7cc2349de9e38c887dd";
+
+/// Exact canonical `StoreWorldSsaProgram::ssa_blake3` of `kernels/os/os_step_root_nvme_auth_v2.nssa`.
+pub const R5_COMPOSED_ROOT_CANONICAL_SSA_BLAKE3: &str =
+    "e0ab4d7aeb64b231dc01293a01a84a4c7c7c2792ed0f4028a1173a1d8559351e";
+
+/// Exact Page 0 hardware bridge length and runtime loop entry VA for `--r5-hw-composed`.
+pub const R5_COMPOSED_BRIDGE_LEN: u64 = 1_417;
+pub const R5_COMPOSED_RUNTIME_LOOP_ENTRY_VADDR: u64 = 0x0020_00b1;
+
+/// Exact static PVH memory map constants for consumer-owned `ComposedNvmeBridgeSpec` (ZERO
+/// dependency on `noble-lower`).
+const R5_COMPOSED_PAGE_TABLES_LEN: u64 = 0x4000;
+const R5_COMPOSED_GDT_IDT_VADDR: u64 = 0x0020_9000;
+const R5_COMPOSED_GDT_IDT_LEN: u64 = 0x1000;
+const R5_COMPOSED_OS_WORLD_VADDR: u64 = 0x0020_a000;
+const R5_COMPOSED_IO_BUF_VADDR: u64 = 0x0020_e000;
+const R5_COMPOSED_IO_BUF_LEN: u64 = 0x1000;
+const R5_COMPOSED_BRIDGE_STATE_VADDR: u64 = 0x0020_f000;
+const R5_COMPOSED_BRIDGE_STATE_LEN: u64 = 0x1000;
+const R5_COMPOSED_NVME_IOSQ_VADDR: u64 = 0x0021_0000;
+const R5_COMPOSED_NVME_IOCQ_VADDR: u64 = 0x0021_1000;
+const R5_COMPOSED_NVME_ADMIN_QUEUES_VADDR: u64 = 0x0021_2000;
+const R5_COMPOSED_NVME_ADMIN_QUEUES_LEN: u64 = 0x2000;
+const R5_COMPOSED_DMA_BUF_VADDR: u64 = 0x0021_4000;
+const R5_COMPOSED_DMA_BUF_LEN: u64 = 0x2000;
+const R5_COMPOSED_MMIO_PT_POOL_VADDR: u64 = 0x0021_6000;
+const R5_COMPOSED_MMIO_PT_POOL_LEN: u64 = 0x4000;
+const R5_COMPOSED_STACK_VADDR: u64 = 0x0021_b000;
+const R5_COMPOSED_STACK_LEN: u64 = 0x4000;
+const R5_COMPOSED_STATE_OFF_NVME_BAR0: u64 = 0x08;
+const R5_COMPOSED_STATE_OFF_NVME_DB_STRIDE: u64 = 0x10;
+
+/// Exact compiled-in placement & digest pins for the 4 certified Step 2 child leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R5ComposedChildSpec {
+    pub callee_idx: usize,
+    pub impl_id: &'static str,
+    pub fn_name: &'static str,
+    pub ssa_filename: &'static str,
+    pub vaddr: u64,
+    pub offset_in_root: usize,
+    pub len: u64,
+    pub static_stack_bytes: usize,
+    pub raw_text_blake3: &'static str,
+    pub sw_import_id_hex: &'static str,
+    pub canonical_ssa_blake3: &'static str,
+}
+
+pub const R5_COMPOSED_CHILDREN: [R5ComposedChildSpec; 4] = [
+    R5ComposedChildSpec {
+        callee_idx: 0,
+        impl_id: "impl_nvme_boot_init",
+        fn_name: "os_nvme_boot_init_exec",
+        ssa_filename: "os_nvme_boot_init.nssa",
+        vaddr: R5_COMPOSED_NVME_BOOT_INIT_VADDR,
+        offset_in_root: 2_976,
+        len: R5_COMPOSED_NVME_BOOT_INIT_LEN,
+        static_stack_bytes: 136,
+        raw_text_blake3: "f0e58b3e5688fe1de6573fbf4222a96d429a7edb681194676c08bdda8f3cd572",
+        sw_import_id_hex: "b5dfa1b9aec3695efa2fe4786dca79f7faa5b693584b175351a27d6b51cd8b0c",
+        canonical_ssa_blake3: "c38f73dd8f598f2c0038cb7082b2c78b00fad2dfcda3d1f51e0610c009a810af",
+    },
+    R5ComposedChildSpec {
+        callee_idx: 1,
+        impl_id: "impl_cap_arena",
+        fn_name: "os_cap_arena_exec",
+        ssa_filename: "os_cap_arena.nssa",
+        vaddr: R5_COMPOSED_CAP_ARENA_VADDR,
+        offset_in_root: 3_552,
+        len: R5_COMPOSED_CAP_ARENA_LEN,
+        static_stack_bytes: 632,
+        raw_text_blake3: "5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c",
+        sw_import_id_hex: "301aefa79e6999db425878ded15d017d0e5e6e79db74700de4f49f848891334e",
+        canonical_ssa_blake3: "056cf61cec5852e2796f523ec3e7994741e2410ff6a7a54545669b0330ed0ad7",
+    },
+    R5ComposedChildSpec {
+        callee_idx: 2,
+        impl_id: "impl_gpu_compositor_auth",
+        fn_name: "os_gpu_compositor_auth_exec",
+        ssa_filename: "os_gpu_compositor_auth.nssa",
+        vaddr: R5_COMPOSED_GPU_AUTH_VADDR,
+        offset_in_root: 6_288,
+        len: R5_COMPOSED_GPU_AUTH_LEN,
+        static_stack_bytes: 952,
+        raw_text_blake3: "0831b5144b36eae8ee10bac57e1e9eba047f8f021ef5f6dc49d79e2b8ecd178b",
+        sw_import_id_hex: "33c4b15eb15968a6c4cafaa47241f4898e85c85564a5cbc451e6b60da0a6f7ce",
+        canonical_ssa_blake3: "00f6971f7a3b3c4087558a4eceda6f634b3f970f49b5c0d0f874ea3cda340791",
+    },
+    R5ComposedChildSpec {
+        callee_idx: 3,
+        impl_id: "impl_nvme_queue_v2",
+        fn_name: "os_nvme_queue_v2_exec",
+        ssa_filename: "os_nvme_queue_v2.nssa",
+        vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR,
+        offset_in_root: 10_368,
+        len: R5_COMPOSED_NVME_QUEUE_V2_LEN,
+        static_stack_bytes: 904,
+        raw_text_blake3: "5926483ae0bb027588ae80daafd28f728f7ff942577d7fd68441c0e20caad053",
+        sw_import_id_hex: "3f367437de8a26b389a69c5f8a210a9663f8140f876eb731b4cb451683016c87",
+        canonical_ssa_blake3: "ecaddc94e8dd7c755b5c2ecad5b1a890234c5a97c9d30f540f890aa7a924efa6",
+    },
+];
+
+/// Authenticated `--r5-hw` predecessor static PVH ELF64 BLAKE3 (`61,440 B` total RX, `3,433 B`
+/// proven `os_nvme_queue_exec`, `58,007 B` unverified RX).
+pub const R5_HW_PREDECESSOR_IMAGE_BLAKE3: &str =
+    "a8af80cd6bb824f78cf5fabb7c1c031972db068698029b6a7d5bf37880000243";
+
+/// Authenticated predecessor `PredecessorBaseline::baseline_blake3` over the `58,007 B` `--r5-hw`
+/// baseline for `"r5-hw-composed-authorized-nvme"`.
+pub const R5_HW_PREDECESSOR_BASELINE_BLAKE3: &str =
+    "defd5cccf1b079d305039f6afbf843344024e95c188293b69376e53b132d03d3";
+
 fn decode_const_hex_32(hex: &str) -> [u8; 32] {
     let bytes = hex_to_bytes(hex).expect("compiled-in 64-hex BLAKE3 digest must decode");
     bytes
@@ -8356,6 +8563,310 @@ pub fn derive_r5_gpu_pre_dossier_identity() -> DerivedBehavioralIdentity {
     )
 }
 
+fn derive_r5_composed_auth_nvme_behavioral_identity_with(
+    capabilities: Vec<String>,
+    target: &str,
+    max_stack_bytes: u64,
+) -> DerivedBehavioralIdentity {
+    // Layer 1: Pure behavioral spec AST matching `tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json`
+    // bit-for-bit (all 12 rows of the composed authorized NVMe decision table; ZERO candidate SSA
+    // hash, ZERO target/ABI/stack fields).
+    let pure_spec_ast = serde_json::json!({
+        "arithmetic_width_bits": 64,
+        "blk_scheme_id": 5,
+        "counter_difference_semantics": "unsigned_wrapping_u64_sub",
+        "cqe_status_width_bits": 16,
+        "decision_table": [
+            {
+                "bridge_pre_root_write_footprint": "none",
+                "cap_check_ok": false,
+                "case": "bad_event",
+                "device_notified": "none",
+                "guard": "event != 3 (outside nvme_event_3_dispatch_only scope)",
+                "queue_accepted": false,
+                "queue_child_invoked": false,
+                "rc": -2,
+                "root_nvme_write_footprint": "none",
+            },
+            {
+                "bridge_pre_root_write_footprint": "sub_op==2 ? poll_cqe_16b_slot(cq_head&15) : none",
+                "cap_check_ok": false,
+                "case": "unbooted",
+                "device_notified": "none",
+                "guard": "event == 3 && !booted",
+                "queue_accepted": false,
+                "queue_child_invoked": false,
+                "rc": -30,
+                "root_nvme_write_footprint": "none",
+            },
+            {
+                "bridge_pre_root_write_footprint": "none",
+                "cap_check_ok": false,
+                "case": "invalid_sub_op",
+                "device_notified": "none",
+                "guard": "event == 3 && booted && sub_op not in {1, 2}",
+                "queue_accepted": false,
+                "queue_child_invoked": false,
+                "rc": -2,
+                "root_nvme_write_footprint": "none",
+            },
+            {
+                "bridge_pre_root_write_footprint": "sub_op==2 ? poll_cqe_16b_slot(cq_head&15) : none",
+                "cap_check_ok": false,
+                "case": "stale_or_revoked_cap",
+                "device_notified": "none",
+                "guard": "!(cap_live && !cap_revoked && cap_slot_valid && req_epoch == cap_epoch && cap_scheme == 5)",
+                "queue_accepted": false,
+                "queue_child_invoked": false,
+                "rc": -30,
+                "root_nvme_write_footprint": "none",
+            },
+            {
+                "bridge_pre_root_write_footprint": "none",
+                "cap_check_ok": false,
+                "case": "submit_flush_requires_write",
+                "device_notified": "none",
+                "guard": "sub_op == 1 && opcode == 0 && (cap_rights & 2) != 2",
+                "queue_accepted": false,
+                "queue_child_invoked": false,
+                "rc": -30,
+                "root_nvme_write_footprint": "none",
+            },
+            {
+                "bridge_pre_root_write_footprint": "sub_op==2 ? poll_cqe_16b_slot(cq_head&15) : none",
+                "cap_check_ok": false,
+                "case": "insufficient_rights",
+                "device_notified": "none",
+                "guard": "(cap_rights & req_right) != req_right && !(sub_op == 1 && opcode == 0)",
+                "queue_accepted": false,
+                "queue_child_invoked": false,
+                "rc": -30,
+                "root_nvme_write_footprint": "none",
+            },
+            {
+                "bridge_pre_root_write_footprint": "none",
+                "cap_check_ok": true,
+                "case": "submit_bad_cmd",
+                "device_notified": "none",
+                "guard": "sub_op == 1 && cap_check_ok && !(opcode in {0,1,2} && nsid == 1 && prp1 % 4096 == 0 && 1 <= nlb <= 8 && slba <= max_lba && nlb <= max_lba - slba)",
+                "queue_accepted": false,
+                "queue_child_invoked": true,
+                "rc": -95,
+                "root_nvme_write_footprint": "none",
+            },
+            {
+                "bridge_pre_root_write_footprint": "none",
+                "cap_check_ok": true,
+                "case": "submit_full",
+                "device_notified": "none",
+                "guard": "sub_op == 1 && cap_check_ok && valid_cmd && u64_sub(submitted, completed) >= 16",
+                "queue_accepted": false,
+                "queue_child_invoked": true,
+                "rc": -97,
+                "root_nvme_write_footprint": "none",
+            },
+            {
+                "bridge_pre_root_write_footprint": "none",
+                "cap_check_ok": true,
+                "case": "submit_accept",
+                "device_notified": "sq1_tail_doorbell",
+                "guard": "sub_op == 1 && cap_check_ok && valid_cmd && u64_sub(submitted, completed) < 16",
+                "queue_accepted": true,
+                "queue_child_invoked": true,
+                "rc": 0,
+                "root_nvme_write_footprint": "sqe_64b_slot(sq_tail&15)_and_sq_header",
+            },
+            {
+                "bridge_pre_root_write_footprint": "poll_cqe_16b_slot(cq_head&15)",
+                "cap_check_ok": true,
+                "case": "poll_stale_cqe",
+                "device_notified": "none",
+                "guard": "sub_op == 2 && cap_check_ok && (cqe_status & 1) != cq_phase",
+                "queue_accepted": false,
+                "queue_child_invoked": true,
+                "rc": 1,
+                "root_nvme_write_footprint": "none",
+            },
+            {
+                "bridge_pre_root_write_footprint": "poll_cqe_16b_slot(cq_head&15)",
+                "cap_check_ok": true,
+                "case": "poll_error_cqe",
+                "device_notified": "cq1_head_doorbell",
+                "guard": "sub_op == 2 && cap_check_ok && (cqe_status & 1) == cq_phase && ((cqe_status >> 1) & 0x7fff) != 0",
+                "queue_accepted": true,
+                "queue_child_invoked": true,
+                "rc": -96,
+                "root_nvme_write_footprint": "cq_header_only",
+            },
+            {
+                "bridge_pre_root_write_footprint": "poll_cqe_16b_slot(cq_head&15)",
+                "cap_check_ok": true,
+                "case": "poll_ok_sf_zero",
+                "device_notified": "cq1_head_doorbell",
+                "guard": "sub_op == 2 && cap_check_ok && (cqe_status & 1) == cq_phase && ((cqe_status >> 1) & 0x7fff) == 0",
+                "queue_accepted": true,
+                "queue_child_invoked": true,
+                "rc": 0,
+                "root_nvme_write_footprint": "cq_header_only",
+            },
+        ],
+        "dispatch_scope": "nvme_event_3_dispatch_only",
+        "distinct_observations": [
+            "cap_check_ok",
+            "queue_child_invoked",
+            "queue_accepted",
+            "device_notified",
+            "bridge_pre_root_write_footprint",
+            "root_nvme_write_footprint",
+        ],
+        "frame_conditions": {
+            "denial_preserves_nvme_subarena_from_root_entry": true,
+            "poll_cqe_bridge_ingress_scoped_to_16b_slot_before_root_entry": true,
+            "poll_cqe_ingress_slot_formula": "nvme_state + 1088 + 16 * (cq_head & 15), len=16",
+            "unauthorized_path_forbids_sq1_and_cq1_doorbell": true,
+        },
+        "input_domain_invariants": {
+            "cq_phase_range": "0_or_1",
+            "cqe_status_type": "uint16_only_0_to_65535",
+            "opcode_type": "uint8_integer_only_0_to_255",
+            "sq_tail_and_cq_head_range": "0_to_15",
+        },
+        "nvme_event_id": 3,
+        "out_of_scope_events_note": "event=0 (boot) and event=1 (cap_arena mint/attenuate/revoke) are governed by their separate contracts; any non-3 event supplied to this NVMe dispatch contract resolves to bad_event (-2).",
+        "queue_depth_limit": 16,
+        "right_policy": {
+            "poll_sub_op_2": 1,
+            "submit_opcode_0_flush": 2,
+            "submit_opcode_1_write": 2,
+            "submit_opcode_2_read": 1,
+            "submit_other_opcode_default_right": 1,
+        },
+        "root_entry_symbol": "os_step_root_nvme_auth_exec",
+        "state_transitions": {
+            "all_other_outcomes": "state_unchanged_from_root_entry",
+            "poll_consumed": {
+                "completed_increment": 1,
+                "completed_next": "u64_add(completed, 1)",
+                "cq_head_increment": 1,
+                "cq_head_next": "(cq_head + 1) & 15",
+                "cq_phase_next": "cq_phase ^ (cq_head_next == 0 ? 1 : 0)",
+                "outcomes": ["poll_error_cqe", "poll_ok_sf_zero"],
+                "sq_tail_next": "sq_tail",
+                "submitted_next": "submitted",
+            },
+            "submit_accept": {
+                "completed_next": "completed",
+                "cq_head_next": "cq_head",
+                "cq_phase_next": "cq_phase",
+                "sq_tail_increment": 1,
+                "sq_tail_next": "(sq_tail + 1) & 15",
+                "sqe_cdw0": "(((submitted & 0xffff) << 16) | opcode) & 0xffffffff",
+                "sqe_cdw12": "nlb - 1",
+                "sqe_nsid": "nsid",
+                "sqe_prp1": "prp1",
+                "sqe_slba": "slba",
+                "sqe_slot": "sq_tail & 15",
+                "submitted_increment": 1,
+                "submitted_next": "u64_add(submitted, 1)",
+            },
+        },
+        "submit_cmd_constraints": {
+            "lba_bounds": "slba <= max_lba && nlb <= max_lba - slba",
+            "nlb_max": 8,
+            "nlb_min": 1,
+            "prp1_alignment_bytes": 4096,
+            "required_nsid": 1,
+            "valid_opcodes": [0, 1, 2],
+        },
+        "write_layout": {
+            "cqe_base_offset": 1088,
+            "cqe_len_bytes": 16,
+            "cqe_offset_formula": "1088 + 16 * (cq_head & 15), len=16",
+            "cqe_ring_slots": 16,
+            "cqe_stride_bytes": 16,
+            "sqe_base_offset": 64,
+            "sqe_len_bytes": 64,
+            "sqe_offset_formula": "64 + 64 * (sq_tail & 15), len=64",
+            "sqe_ring_slots": 16,
+            "sqe_stride_bytes": 64,
+        },
+    });
+    let spec_layer = compute_spec_id(&pure_spec_ast, "noble-composed-auth-nvme-behavioral-sem/v1")
+        .expect("compiled-in composed authorized NVMe behavioral spec must canonicalize");
+
+    // Layer 2: Portable behavioral contract (ZERO candidate SSA hash, ZERO target/stack leakage).
+    let contract_layer = compute_contract_id(&ContractInput {
+        spec_id: spec_layer.spec_id.clone(),
+        types: serde_json::json!({
+            "entry_symbol": "os_step_root_nvme_auth_exec",
+            "params": [
+                { "access": "writable_ram_partitioned", "index": 0, "kind": "buf.u8", "min_bytes": 16384, "name": "world" },
+                { "access": "writable_ram_mailbox", "index": 1, "kind": "buf.u8", "min_bytes": 128, "name": "io" },
+                { "index": 2, "kind": "i64", "name": "event" },
+                { "index": 3, "kind": "i64", "name": "arg" },
+            ],
+            "ret": "i64",
+        }),
+        ownership: serde_json::json!({
+            "disjoint_buffers": [["world", "io"]],
+            "frame_preserved_outside": ["world[0..16384)", "io[0..128)"],
+            "memory_effect": "ram_only_root_plus_checked_bridge_mmio_and_16b_poll_cqe_ingress",
+            "protected_subarenas": {
+                "cap_arena": { "base": "world", "len": 2048, "offset": 0, "owner": "os_cap_arena_exec" },
+                "gpu_disp": { "base": "world", "len": 4096, "offset": 4096, "owner": "os_gpu_compositor_auth_exec" },
+                "nvme_state": { "base": "world", "len": 4096, "offset": 8192, "owner": "os_nvme_queue_exec_and_boot_init" },
+            },
+        }),
+        capabilities,
+        sparse_grades: serde_json::json!({
+            "bridge_direct_subsystem_edges": "zero",
+            "direct_mmio_in_root": "forbidden",
+            "termination": "total_bounded_step",
+        }),
+        oom_success_region: serde_json::json!("no_dynamic_allocation"),
+    })
+    .expect("compiled-in composed authorized NVMe contract must canonicalize");
+
+    // Layer 3: Target ABI & stack ceiling bound strictly here (NOT in spec_id or contract_id).
+    let abi_layer = compute_abi_id(&AbiInput {
+        contract_id: contract_layer.contract_id.clone(),
+        target: target.to_string(),
+        calling_conv: "sysv_amd64_storeworld_4arg_composed_root".to_string(),
+        max_stack_bytes,
+        allowed_clobbers: vec![
+            "r10", "r11", "r8", "r9", "rax", "rcx", "rdi", "rdx", "rflags", "rsi",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+    })
+    .expect("compiled-in composed authorized NVMe target ABI must canonicalize");
+
+    DerivedBehavioralIdentity {
+        spec_id: decode_const_hex_32(&spec_layer.spec_id),
+        contract_id: decode_const_hex_32(&contract_layer.contract_id),
+        abi_id: decode_const_hex_32(&abi_layer.abi_id),
+        spec_canonical_json: spec_layer.canonical_json,
+        contract_canonical_json: contract_layer.canonical_json,
+        abi_canonical_json: abi_layer.canonical_json,
+    }
+}
+
+/// Derive the canonical 4-layer behavioral `(spec_id, contract_id, abi_id)` for
+/// `os_step_root_nvme_auth_exec` aligned bit-for-bit with the human-approved frozen dossier
+/// `tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json`.
+pub fn derive_r5_composed_auth_nvme_behavioral_identity() -> DerivedBehavioralIdentity {
+    derive_r5_composed_auth_nvme_behavioral_identity_with(
+        vec![
+            "os.cap_arena.check_op2_permit_producer".to_string(),
+            "os.nvme.boot_init.event0_only".to_string(),
+            "os.nvme.queue.permit_consumer_arg3".to_string(),
+        ],
+        "x86_64-sysv-pvh",
+        R5_COMPOSED_ROOT_ABI_MAX_STACK_BYTES,
+    )
+}
+
 /// Compiled-in product release profiles enforced by `noble-pcc verify-release-profile`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReleaseProfile {
@@ -8373,6 +8884,12 @@ pub enum ReleaseProfile {
     /// on the identical 3,433 NVMe bytes — MUST ALWAYS DENY with
     /// `E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE`!
     R5HwNvmeGenericBytesOnly,
+    /// Step 2 Wave 3 shipping composed authorized NVMe PVH profile (`--r5-hw-composed`):
+    /// binds ALL 5 independent witnesses (Verus static PVH boot/PT audit, hardened composed NVMe
+    /// bridge audit, permit-aware 5-node `CertifiedRootGraph` + `ExactImportCatalog`, triple-kernel
+    /// Lean 4.35 `NobleComposedNvmeAuthE2E` + 4 live children, and dual-gate monotonic RX ratchet
+    /// reducing `58,007 B -> 6,623 B <= 8,192 B`) on ONE immutable `LoaderImage<StaticPvh>`.
+    R5HwComposedAuthorizedNvme,
 }
 
 impl ReleaseProfile {
@@ -8381,10 +8898,11 @@ impl ReleaseProfile {
             "r5-hw-nvme-connected" => Ok(Self::R5HwNvmeConnected),
             "r5-hw-full" => Ok(Self::R5HwFull),
             "r5-hw-nvme-generic-bytes-only" => Ok(Self::R5HwNvmeGenericBytesOnly),
+            "r5-hw-composed-authorized-nvme" => Ok(Self::R5HwComposedAuthorizedNvme),
             other => Err(PccElfError::new(
                 "E_USAGE",
                 format!(
-                    "unsupported --profile `{other}` (expected `r5-hw-nvme-connected`, `r5-hw-full`, or `r5-hw-nvme-generic-bytes-only`)"
+                    "unsupported --profile `{other}` (expected `r5-hw-nvme-connected`, `r5-hw-full`, `r5-hw-nvme-generic-bytes-only`, or `r5-hw-composed-authorized-nvme`)"
                 ),
             )),
         }
@@ -8395,6 +8913,7 @@ impl ReleaseProfile {
             Self::R5HwNvmeConnected => "r5-hw-nvme-connected",
             Self::R5HwFull => "r5-hw-full",
             Self::R5HwNvmeGenericBytesOnly => "r5-hw-nvme-generic-bytes-only",
+            Self::R5HwComposedAuthorizedNvme => "r5-hw-composed-authorized-nvme",
         }
     }
 
@@ -8477,6 +8996,42 @@ impl ReleaseProfile {
                     entries: vec![nvme_entry, gpu_entry],
                 }
             }
+            Self::R5HwComposedAuthorizedNvme => {
+                let composed_id = derive_r5_composed_auth_nvme_behavioral_identity();
+                let root_entry = ProfileEntry {
+                    entry_symbol: "os_step_root_nvme_auth_exec".to_string(),
+                    entry_vaddr: R5_COMPOSED_ROOT_VADDR,
+                    expected_len: R5_COMPOSED_ROOT_LINKED_LEN,
+                    expected_spec_id: composed_id.spec_id,
+                    expected_contract_id: composed_id.contract_id,
+                    expected_abi_id: composed_id.abi_id,
+                    candidate_pin: CandidatePinPolicy::PinnedCandidate {
+                        expected_canonical_ssa_blake3: decode_const_hex_32(
+                            R5_COMPOSED_ROOT_CANONICAL_SSA_BLAKE3,
+                        ),
+                        expected_artifact_blake3: decode_const_hex_32(
+                            R5_COMPOSED_ROOT_ARTIFACT_BLAKE3,
+                        ),
+                    },
+                    required_source_observation_model: "noble-storeworld-ssa".to_string(),
+                    required_target_observation_model: "x86_64-sysv-pvh".to_string(),
+                    required_composition_theorem: COMPOSED_NVME_AUTH_E2E_THEOREM.to_string(),
+                    required_assumptions: COMPOSED_NVME_AUTH_E2E_ASSUMPTIONS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                    connected_proof_available: true,
+                    missing_obligation_reason: None,
+                };
+                CompiledReleaseProfile {
+                    profile: self,
+                    boot_entry_vaddr: R5_COMPOSED_BOOT_ENTRY,
+                    pml4_vaddr: R5_COMPOSED_PML4_VADDR,
+                    guard_vaddr: R5_COMPOSED_GUARD_VADDR,
+                    max_unverified_rx_bytes: R5_HW_COMPOSED_MAX_UNVERIFIED_RX_BYTES,
+                    entries: vec![root_entry],
+                }
+            }
         }
     }
 }
@@ -8542,6 +9097,90 @@ pub struct ReleaseProfileEntrySummary {
     pub release_receipt_blake3: Option<String>,
 }
 
+/// Summary of the permit-aware 5-node [`CertifiedRootGraph`] emitted inside
+/// [`ReleaseProfileReport`] for Step 2 composed release profiles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseProfileRootGraphSummary {
+    pub graph_blake3: String,
+    pub linkset_blake3: String,
+    pub policy_blake3: String,
+    pub root_impl_id: String,
+    pub root_entry_vaddr: u64,
+    pub node_count: usize,
+    pub edge_count: usize,
+    pub verified_three_way_sites: usize,
+    pub required_services_verified: usize,
+    pub proven_body_union_bytes: u64,
+    pub root_padding_bytes: u64,
+    pub root_peak_stack_bytes: u64,
+    pub admitted: bool,
+}
+
+/// Summary of the hardened composed NVMe hardware-bridge audit ([`ComposedNvmeBridgeReceipt`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseProfileComposedBridgeSummary {
+    pub receipt_blake3: String,
+    pub elf_e_entry: u64,
+    pub derived_mode64_entry_vaddr: u64,
+    pub derived_cr3_pml4_vaddr: u64,
+    pub derived_idt_vector_count: usize,
+    pub boot_mmio_mapper_audited: bool,
+    pub boot_region_unreachable_from_runtime: bool,
+    pub runtime_loop_entry_vaddr: u64,
+    pub os_step_vaddr: u64,
+    pub decoded_bridge_insns: usize,
+    pub boot_insns: usize,
+    pub runtime_insns: usize,
+    pub idt_handler_insns: usize,
+    pub verified_helper_count: usize,
+    pub verified_submit_tx_count: usize,
+    pub verified_poll_tx_count: usize,
+    pub bridge_to_root_edges: usize,
+    pub bridge_to_nonroot_subsystem_edges: usize,
+    pub total_exec_mapped_bytes: u64,
+    pub proven_body_bytes: u64,
+    pub unverified_rx_bytes: u64,
+}
+
+/// Summary of the dual-gate monotonic RX ratchet verdict ([`RatchetVerdict`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseProfileRatchetSummary {
+    pub verdict_blake3: String,
+    pub profile_id: String,
+    pub predecessor_baseline_blake3: String,
+    pub predecessor_image_blake3: String,
+    pub predecessor_unverified_rx_bytes: u64,
+    pub candidate_unverified_rx_bytes: u64,
+    pub frozen_ceiling: u64,
+    pub delta_vs_predecessor: i64,
+    pub strict_reduction_satisfied: bool,
+    pub bridge_to_nonroot_subsystem_edges: usize,
+}
+
+/// Per-child certified leaf summary emitted inside [`ReleaseProfileReport`] for composed profiles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseProfileChildEntrySummary {
+    pub impl_id: String,
+    pub fn_name: String,
+    pub sw_import_id: String,
+    pub entry_vaddr: u64,
+    pub offset_in_root: usize,
+    pub len: u64,
+    pub raw_text_blake3: String,
+    pub canonical_ssa_blake3: String,
+    pub static_stack_bound_bytes: usize,
+    pub live_replayed: bool,
+    pub release_receipt_blake3: Option<String>,
+}
+
+/// Explicitly disclosed hardware/VMM assumption entry carried from [`ComposedNvmeBridgeReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseProfileHardwareAssumption {
+    pub id: String,
+    pub category: String,
+    pub statement: String,
+}
+
 /// Canonical JSON report emitted by `noble-pcc verify-release-profile`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseProfileReport {
@@ -8561,6 +9200,18 @@ pub struct ReleaseProfileReport {
     pub unverified_rx_bytes: u64,
     pub max_unverified_rx_bytes: u64,
     pub entries: Vec<ReleaseProfileEntrySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dossier_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certified_root_graph: Option<ReleaseProfileRootGraphSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composed_bridge_audit: Option<ReleaseProfileComposedBridgeSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratchet_verdict: Option<ReleaseProfileRatchetSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_entries: Option<Vec<ReleaseProfileChildEntrySummary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_assumptions: Option<Vec<ReleaseProfileHardwareAssumption>>,
 }
 
 /// Execute `noble-pcc verify-release-profile`:
@@ -8585,6 +9236,10 @@ pub(crate) fn run_verify_release_profile_with_spec(
     args: &VerifyReleaseProfileArgs,
     spec: &CompiledReleaseProfile,
 ) -> Result<ReleaseProfileReport, PccElfError> {
+    if args.profile == ReleaseProfile::R5HwComposedAuthorizedNvme {
+        return run_verify_composed_nvme_profile_inner(args, spec, None);
+    }
+
     let VerifyReleaseProfileArgs {
         profile,
         elf_path,
@@ -8963,6 +9618,12 @@ pub(crate) fn run_verify_release_profile_with_spec(
             unverified_rx_bytes: admitted_os.unverified_rx_bytes(),
             max_unverified_rx_bytes: admitted_os.max_unverified_rx_bytes(),
             entries: entry_summaries,
+            dossier_blake3: None,
+            certified_root_graph: None,
+            composed_bridge_audit: None,
+            ratchet_verdict: None,
+            child_entries: None,
+            hardware_assumptions: None,
         });
     }
 
@@ -9041,6 +9702,1735 @@ pub(crate) fn run_verify_release_profile_with_spec(
         unverified_rx_bytes: coverage.unverified_rx_bytes,
         max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
         entries: entry_summaries,
+        dossier_blake3: None,
+        certified_root_graph: None,
+        composed_bridge_audit: None,
+        ratchet_verdict: None,
+        child_entries: None,
+        hardware_assumptions: None,
+    })
+}
+
+/// Authenticated `--r5-hw` (`58,007 B` unverified RX) predecessor baseline and ratchet policy
+/// for `ReleaseProfile::R5HwComposedAuthorizedNvme`.
+pub fn compiled_r5_hw_predecessor_baseline() -> PredecessorBaseline {
+    let profile_id = ReleaseProfile::R5HwComposedAuthorizedNvme
+        .as_str()
+        .to_string();
+    let predecessor_image_blake3 = decode_const_hex_32(R5_HW_PREDECESSOR_IMAGE_BLAKE3);
+    let witness_payload = format!(
+        "profile=r5-hw-nvme-connected|image={R5_HW_PREDECESSOR_IMAGE_BLAKE3}|nvme_artifact={R5_NVME_ARTIFACT_BLAKE3}|total_rx={R5_HW_TOTAL_RX_BYTES}|proven={R5_NVME_LEN}|unverified={R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES}"
+    );
+    let predecessor_witness_blake3 = decode_const_hex_32(&blake3_domain(
+        "noble-r5-hw-nvme-connected-predecessor-witness/v1",
+        witness_payload.as_bytes(),
+    ));
+    let baseline_blake3 = PredecessorBaseline::compute_digest(
+        &profile_id,
+        &predecessor_image_blake3,
+        &predecessor_witness_blake3,
+        R5_HW_TOTAL_RX_BYTES,
+        R5_NVME_LEN,
+        R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES,
+        0,
+    );
+    PredecessorBaseline {
+        profile_id,
+        predecessor_image_blake3,
+        predecessor_witness_blake3,
+        total_exec_mapped_bytes: R5_HW_TOTAL_RX_BYTES,
+        proven_body_bytes: R5_NVME_LEN,
+        unverified_rx_bytes: R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES,
+        bridge_to_nonroot_subsystem_edges: 0,
+        baseline_blake3,
+    }
+}
+
+struct ComposedRoleAndAstBundle {
+    catalog: ExactImportCatalog,
+    child_progs: Vec<StoreWorldSsaProgram>,
+    child_import_ids: Vec<SwImportId>,
+    root_prog: StoreWorldSsaProgram,
+    parsed_root_sites: Vec<ParsedCallSwSite>,
+}
+
+fn load_and_check_r5_composed_ssa_and_roles(
+    root_ssa_path: &Path,
+) -> Result<ComposedRoleAndAstBundle, PccElfError> {
+    let ssa_dir = root_ssa_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let builtins = CalleeRegistry::with_builtin_proved_kernels();
+    let empty_catalog = ExactImportCatalog::new();
+
+    let cap_spec = ProtectedRegionSpec {
+        region_id: "cap_arena".to_string(),
+        authority_id: "cap_arena_authority".to_string(),
+        byte_len: 2048,
+        writable: true,
+    };
+    let gpu_spec = ProtectedRegionSpec {
+        region_id: "gpu_disp".to_string(),
+        authority_id: "gpu_compositor_authority".to_string(),
+        byte_len: 4096,
+        writable: true,
+    };
+    let nvme_spec = ProtectedRegionSpec {
+        region_id: "nvme_state".to_string(),
+        authority_id: "nvme_queue_authority".to_string(),
+        byte_len: 4096,
+        writable: true,
+    };
+
+    let mut child_progs: Vec<StoreWorldSsaProgram> = Vec::with_capacity(4);
+    for child in &R5_COMPOSED_CHILDREN {
+        let child_path = ssa_dir.join(child.ssa_filename);
+        let child_src = fs::read_to_string(&child_path).map_err(|e| {
+            PccElfError::new(
+                "E_IO",
+                format!(
+                    "failed reading composed child SSA `{}`: {e}",
+                    child_path.display()
+                ),
+            )
+        })?;
+        let prog = parse_store_world_ssa(&child_src, &builtins).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_SW_PARSE",
+                format!(
+                    "failed parsing composed child SSA `{}`: {e}",
+                    child_path.display()
+                ),
+            )
+        })?;
+        if prog.fn_name() != child.fn_name {
+            return Err(PccElfError::new(
+                "E_PCC_SW_PARSE",
+                format!(
+                    "child SSA `{}` fn_name `{}` != expected `{}`",
+                    child_path.display(),
+                    prog.fn_name(),
+                    child.fn_name
+                ),
+            ));
+        }
+        if prog.ssa_blake3() != child.canonical_ssa_blake3 {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_HASH_MISMATCH",
+                format!(
+                    "child SSA `{}` canonical_ssa_blake3 `{}` disagrees with compiled profile `{}`",
+                    child_path.display(),
+                    prog.ssa_blake3(),
+                    child.canonical_ssa_blake3
+                ),
+            ));
+        }
+        child_progs.push(prog);
+    }
+
+    // Check ALL 4 child leaves against `os_roles::check_os_node` (`NodeRole::Primitive`).
+    let child_rules: [ProfileNodeRule; 4] = [
+        ProfileNodeRule {
+            node_name: "os_nvme_boot_init_exec".to_string(),
+            role: NodeRole::Primitive {
+                authority_id: "nvme_queue_authority".to_string(),
+                exclusive_state_region: nvme_spec.clone(),
+                allows_mmio_volatile: false,
+                allowed_imports: Vec::new(),
+                exported_permit_kind: None,
+            },
+            param_roles: vec![
+                ParamRole::ProtectedRegion(nvme_spec.clone()),
+                ParamRole::ScratchBuffer {
+                    len_bytes: 128,
+                    writable: true,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+            ],
+            allow_pure_builtins: false,
+        },
+        ProfileNodeRule {
+            node_name: "os_cap_arena_exec".to_string(),
+            role: NodeRole::Primitive {
+                authority_id: "cap_arena_authority".to_string(),
+                exclusive_state_region: cap_spec.clone(),
+                allows_mmio_volatile: false,
+                allowed_imports: Vec::new(),
+                exported_permit_kind: Some(PermitKind::CapabilityGrant),
+            },
+            param_roles: vec![
+                ParamRole::ProtectedRegion(cap_spec.clone()),
+                ParamRole::ScratchBuffer {
+                    len_bytes: 64,
+                    writable: true,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+            ],
+            allow_pure_builtins: false,
+        },
+        ProfileNodeRule {
+            node_name: "os_gpu_compositor_auth_exec".to_string(),
+            role: NodeRole::Primitive {
+                authority_id: "gpu_compositor_authority".to_string(),
+                exclusive_state_region: gpu_spec.clone(),
+                allows_mmio_volatile: false,
+                allowed_imports: Vec::new(),
+                exported_permit_kind: None,
+            },
+            param_roles: vec![
+                ParamRole::ProtectedRegion(gpu_spec.clone()),
+                ParamRole::ScratchBuffer {
+                    len_bytes: 64,
+                    writable: true,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+            ],
+            allow_pure_builtins: false,
+        },
+        ProfileNodeRule {
+            node_name: "os_nvme_queue_v2_exec".to_string(),
+            role: NodeRole::Primitive {
+                authority_id: "nvme_queue_authority".to_string(),
+                exclusive_state_region: nvme_spec.clone(),
+                allows_mmio_volatile: false,
+                allowed_imports: Vec::new(),
+                exported_permit_kind: None,
+            },
+            param_roles: vec![
+                ParamRole::ProtectedRegion(nvme_spec.clone()),
+                ParamRole::ScratchBuffer {
+                    len_bytes: 128,
+                    writable: true,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+            ],
+            allow_pure_builtins: false,
+        },
+    ];
+    for (idx, (prog, rule)) in child_progs.iter().zip(child_rules.iter()).enumerate() {
+        let checked = check_os_node(prog, rule, &empty_catalog).map_err(|e| {
+            PccElfError::new(
+                e.code(),
+                format!(
+                    "composed child[{}] `{}` failed os_roles::check_os_node: {}",
+                    idx,
+                    R5_COMPOSED_CHILDREN[idx].fn_name,
+                    e.message()
+                ),
+            )
+        })?;
+        if checked.role_kind() != CheckedNodeRoleKind::Primitive {
+            return Err(PccElfError::new(
+                "E_OS_INVALID_ROLE_RULE",
+                format!(
+                    "composed child `{}` checked role is not Primitive",
+                    R5_COMPOSED_CHILDREN[idx].fn_name
+                ),
+            ));
+        }
+    }
+
+    // Build strict permit-bearing `SwImportRolePolicy` and authenticated `ExactImportCatalog`.
+    let cap_binding = SwImportRoleBinding {
+        spec_id_override: None,
+        contract_name: Some("os.cap_arena.check_op2_permit_producer".to_string()),
+        param_kinds_override: Some(vec![
+            ParamContractKind::ProtectedRegion(cap_spec.clone()),
+            ParamContractKind::WritableBuffer { byte_len: 64 },
+            ParamContractKind::Scalar,
+            ParamContractKind::Scalar,
+        ]),
+        produces_permit: PermitProductionSpec::ReturnValue {
+            authority_id: "cap_arena_authority".to_string(),
+            permit_kind: PermitKind::CapabilityGrant,
+            success_pred: SuccessPredicate::ReturnEqZero,
+            required_op_const: Some((2, 2)),
+            required_mailbox_consts: vec![
+                MailboxWordInvariant::exact(1, 16, 5),
+                MailboxWordInvariant::in_range(1, 24, 1, 2),
+            ],
+            bound_request_arg_indices: vec![1],
+        },
+        consumes_permit: None,
+        owned_effects: OwnedEffectSet {
+            owned_regions: vec![cap_spec.clone()],
+            allows_mmio_volatile: false,
+            exported_permits: vec![PermitKind::CapabilityGrant],
+            consumed_permits: Vec::new(),
+            required_authorities: vec!["cap_arena_authority".to_string()],
+        },
+    };
+    let gpu_binding = SwImportRoleBinding {
+        spec_id_override: None,
+        contract_name: Some("os.gpu.compositor.auth".to_string()),
+        param_kinds_override: Some(vec![
+            ParamContractKind::ProtectedRegion(gpu_spec.clone()),
+            ParamContractKind::WritableBuffer { byte_len: 64 },
+            ParamContractKind::Scalar,
+            ParamContractKind::Scalar,
+        ]),
+        produces_permit: PermitProductionSpec::None,
+        consumes_permit: None,
+        owned_effects: OwnedEffectSet {
+            owned_regions: vec![gpu_spec.clone()],
+            allows_mmio_volatile: false,
+            exported_permits: Vec::new(),
+            consumed_permits: Vec::new(),
+            required_authorities: vec!["gpu_compositor_authority".to_string()],
+        },
+    };
+    let boot_init_binding = SwImportRoleBinding {
+        spec_id_override: None,
+        contract_name: Some("os.nvme.boot_init.event0_only".to_string()),
+        param_kinds_override: Some(vec![
+            ParamContractKind::ProtectedRegion(nvme_spec.clone()),
+            ParamContractKind::WritableBuffer { byte_len: 128 },
+            ParamContractKind::Scalar,
+            ParamContractKind::Scalar,
+        ]),
+        produces_permit: PermitProductionSpec::None,
+        consumes_permit: None,
+        owned_effects: OwnedEffectSet {
+            owned_regions: vec![nvme_spec.clone()],
+            allows_mmio_volatile: false,
+            exported_permits: Vec::new(),
+            consumed_permits: Vec::new(),
+            required_authorities: vec!["nvme_queue_authority".to_string()],
+        },
+    };
+
+    let mut role_policy = SwImportRolePolicy::strict();
+    let boot_import_id = role_policy
+        .bind_program(&child_progs[0], boot_init_binding)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    let cap_import_id = role_policy
+        .bind_program(&child_progs[1], cap_binding)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    let gpu_import_id = role_policy
+        .bind_program(&child_progs[2], gpu_binding)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    let nvme_v2_binding = SwImportRoleBinding {
+        spec_id_override: None,
+        contract_name: Some("os.nvme.queue.permit_consumer_arg3".to_string()),
+        param_kinds_override: Some(vec![
+            ParamContractKind::ProtectedRegion(nvme_spec.clone()),
+            ParamContractKind::WritableBuffer { byte_len: 128 },
+            ParamContractKind::Scalar,
+            ParamContractKind::AffinePermit {
+                kind: PermitKind::CapabilityGrant,
+            },
+        ]),
+        produces_permit: PermitProductionSpec::None,
+        consumes_permit: Some(PermitConsumptionSpec {
+            permit_arg_idx: 3,
+            required_kind: PermitKind::CapabilityGrant,
+            required_authority_id: "cap_arena_authority".to_string(),
+            required_authority_import_id: Some(cap_import_id),
+            bound_request_arg_indices: vec![1],
+        }),
+        owned_effects: OwnedEffectSet {
+            owned_regions: vec![nvme_spec.clone()],
+            allows_mmio_volatile: false,
+            exported_permits: Vec::new(),
+            consumed_permits: vec![PermitKind::CapabilityGrant],
+            required_authorities: vec!["cap_arena_authority".to_string()],
+        },
+    };
+    let nvme_v2_import_id = role_policy
+        .bind_program(&child_progs[3], nvme_v2_binding)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    let child_import_ids = vec![boot_import_id, cap_import_id, gpu_import_id, nvme_v2_import_id];
+    let mut catalog = ExactImportCatalog::new();
+    let mut import_to_impl_id: BTreeMap<SwImportId, String> = BTreeMap::new();
+    for idx in 0..4 {
+        let spec = &R5_COMPOSED_CHILDREN[idx];
+        let derived_id = child_import_ids[idx];
+        if derived_id.to_hex() != spec.sw_import_id_hex {
+            return Err(PccElfError::new(
+                "E_OS_INVALID_IMPORT_SELECTOR",
+                format!(
+                    "derived SwImportId `{}` for `{}` disagrees with compiled profile `{}`",
+                    derived_id.to_hex(),
+                    spec.fn_name,
+                    spec.sw_import_id_hex
+                ),
+            ));
+        }
+        let p_b3 = compute_portable_store_world_prog_blake3(&child_progs[idx])
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+        let binding = role_policy
+            .binding_for_portable_prog(&p_b3)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_OS_INVALID_ROLE_RULE",
+                    format!("missing SwImportRoleBinding for `{}`", spec.fn_name),
+                )
+            })?;
+        let (recheck_id, contract, effects) =
+            derive_sw_import_id_with_role_binding(&child_progs[idx], binding)?;
+        if recheck_id != derived_id {
+            return Err(PccElfError::new(
+                "E_OS_INVALID_IMPORT_SELECTOR",
+                format!("SwImportId re-derivation mismatch for `{}`", spec.fn_name),
+            ));
+        }
+        let reg_id = catalog
+            .register(spec.fn_name, &child_progs[idx], contract, effects)
+            .map_err(|e| PccElfError::new(e.code(), e.message().to_string()))?;
+        if reg_id != derived_id {
+            return Err(PccElfError::new(
+                "E_OS_INVALID_IMPORT_SELECTOR",
+                format!("ExactImportCatalog registration mismatch for `{}`", spec.fn_name),
+            ));
+        }
+        import_to_impl_id.insert(derived_id, spec.impl_id.to_string());
+    }
+
+    // Parse and permit-check the composed root `os_step_root_nvme_auth_v2.nssa`.
+    let root_src = fs::read_to_string(root_ssa_path).map_err(|e| {
+        PccElfError::new(
+            "E_IO",
+            format!(
+                "failed reading composed root SSA `{}`: {e}",
+                root_ssa_path.display()
+            ),
+        )
+    })?;
+    let root_prog = parse_store_world_ssa_with_exact_imports(&root_src, &builtins, &catalog)
+        .map_err(|e| {
+            PccElfError::new(
+                "E_PCC_SW_PARSE",
+                format!(
+                    "failed parsing composed root SSA `{}`: {e}",
+                    root_ssa_path.display()
+                ),
+            )
+        })?;
+    let root_rule = ProfileNodeRule {
+        node_name: "os_step_root_nvme_auth_exec".to_string(),
+        role: NodeRole::Root {
+            entry_event_dispatch: EventDispatchSpec {
+                event_arg_idx: 2,
+                required_event_ids: vec![0, 1, 2, 3],
+            },
+            allowed_imports: vec![
+                cap_import_id,
+                gpu_import_id,
+                boot_import_id,
+                nvme_v2_import_id,
+            ],
+            required_services: vec![
+                cap_import_id,
+                gpu_import_id,
+                boot_import_id,
+                nvme_v2_import_id,
+            ],
+        },
+        param_roles: vec![
+            ParamRole::WorldArena {
+                len_bytes: 16384,
+                subregions: vec![
+                    ArenaSubregion {
+                        start_offset: 0,
+                        len_bytes: 2048,
+                        kind: ArenaSubregionKind::Protected(cap_spec),
+                    },
+                    ArenaSubregion {
+                        start_offset: 2048,
+                        len_bytes: 2048,
+                        kind: ArenaSubregionKind::Scratch { writable: true },
+                    },
+                    ArenaSubregion {
+                        start_offset: 4096,
+                        len_bytes: 4096,
+                        kind: ArenaSubregionKind::Protected(gpu_spec),
+                    },
+                    ArenaSubregion {
+                        start_offset: 8192,
+                        len_bytes: 4096,
+                        kind: ArenaSubregionKind::Protected(nvme_spec),
+                    },
+                ],
+            },
+            ParamRole::ScratchBuffer {
+                len_bytes: 128,
+                writable: true,
+            },
+            ParamRole::Scalar {
+                min: 0,
+                max: u64::MAX,
+            },
+            ParamRole::Scalar {
+                min: 0,
+                max: u64::MAX,
+            },
+        ],
+        allow_pure_builtins: false,
+    };
+    let checked_root = check_os_node(&root_prog, &root_rule, &catalog).map_err(|e| {
+        PccElfError::new(
+            e.code(),
+            format!(
+                "composed root `{}` failed os_roles::check_os_node: {}",
+                root_prog.fn_name(),
+                e.message()
+            ),
+        )
+    })?;
+    if checked_root.role_kind() != CheckedNodeRoleKind::Root
+        || checked_root.consumed_permits().len() != 1
+        || checked_root.consumed_permits()[0].kind() != &PermitKind::CapabilityGrant
+    {
+        return Err(PccElfError::new(
+            "E_OS_MISSING_REQUIRED_SINK",
+            "composed root did not establish required Root role with 1 CapabilityGrant permit sink",
+        ));
+    }
+
+    let parsed_root_sites = ParsedCallSwSite::extract_from_store_world_ast_v2(
+        &root_prog,
+        &catalog,
+        &import_to_impl_id,
+        &BTreeMap::new(),
+    )
+    .map_err(|e| PccElfError::new(e.code, e.message))?;
+    if parsed_root_sites.len() != 14 {
+        return Err(PccElfError::new(
+            "E_GRAPH_THREE_WAY_SITE_MISMATCH",
+            format!(
+                "composed root expected exactly 14 v2 call_sw sites, got {}",
+                parsed_root_sites.len()
+            ),
+        ));
+    }
+
+    Ok(ComposedRoleAndAstBundle {
+        catalog,
+        child_progs,
+        child_import_ids,
+        root_prog,
+        parsed_root_sites,
+    })
+}
+
+fn build_consumer_composed_nvme_bridge_spec(
+    root_linked_vaddr: u64,
+    root_linked_len: u64,
+    root_caller_len: u64,
+    child_vaddr_lens: &[(u64, u64)],
+) -> ComposedNvmeBridgeSpec {
+    let admitted_nonroot_ranges: Vec<BridgeVaddrRange> = child_vaddr_lens
+        .iter()
+        .map(|&(va, len)| BridgeVaddrRange::new(va, len))
+        .collect();
+    let mut proven_body_ranges = Vec::with_capacity(1 + child_vaddr_lens.len());
+    proven_body_ranges.push(BridgeVaddrRange::new(root_linked_vaddr, root_caller_len));
+    for &(va, len) in child_vaddr_lens {
+        proven_body_ranges.push(BridgeVaddrRange::new(va, len));
+    }
+    ComposedNvmeBridgeSpec {
+        bridge_rx_range: BridgeVaddrRange::new(R5_COMPOSED_BOOT_ENTRY, R5_COMPOSED_BRIDGE_LEN),
+        os_step_vaddr: root_linked_vaddr,
+        root_rx_range: BridgeVaddrRange::new(root_linked_vaddr, root_linked_len),
+        admitted_nonroot_ranges,
+        proven_body_ranges,
+        allow_int3_trap_padding: true,
+        pml4_vaddr: R5_COMPOSED_PML4_VADDR,
+        page_tables_range: BridgeVaddrRange::new(
+            R5_COMPOSED_PML4_VADDR,
+            R5_COMPOSED_PAGE_TABLES_LEN,
+        ),
+        gdt_idt_range: BridgeVaddrRange::new(R5_COMPOSED_GDT_IDT_VADDR, R5_COMPOSED_GDT_IDT_LEN),
+        mmio_pt_pool_range: BridgeVaddrRange::new(
+            R5_COMPOSED_MMIO_PT_POOL_VADDR,
+            R5_COMPOSED_MMIO_PT_POOL_LEN,
+        ),
+        stack_guard_range: BridgeVaddrRange::new(R5_COMPOSED_GUARD_VADDR, PAGE_SIZE),
+        stack_range: BridgeVaddrRange::new(R5_COMPOSED_STACK_VADDR, R5_COMPOSED_STACK_LEN),
+        os_world_vaddr: R5_COMPOSED_OS_WORLD_VADDR,
+        io_buf_vaddr: R5_COMPOSED_IO_BUF_VADDR,
+        io_buf_len: R5_COMPOSED_IO_BUF_LEN,
+        bridge_state_range: BridgeVaddrRange::new(
+            R5_COMPOSED_BRIDGE_STATE_VADDR,
+            R5_COMPOSED_BRIDGE_STATE_LEN,
+        ),
+        runtime_dma_ranges: vec![BridgeVaddrRange::new(
+            R5_COMPOSED_DMA_BUF_VADDR,
+            R5_COMPOSED_DMA_BUF_LEN,
+        )],
+        nvme_iosq_vaddr: R5_COMPOSED_NVME_IOSQ_VADDR,
+        nvme_iocq_vaddr: R5_COMPOSED_NVME_IOCQ_VADDR,
+        nvme_admin_queues_range: BridgeVaddrRange::new(
+            R5_COMPOSED_NVME_ADMIN_QUEUES_VADDR,
+            R5_COMPOSED_NVME_ADMIN_QUEUES_LEN,
+        ),
+        runtime_loop_entry_vaddr: R5_COMPOSED_RUNTIME_LOOP_ENTRY_VADDR,
+        state_off_nvme_bar0: R5_COMPOSED_STATE_OFF_NVME_BAR0,
+        state_off_nvme_db_stride: R5_COMPOSED_STATE_OFF_NVME_DB_STRIDE,
+    }
+}
+
+fn summarize_composed_bridge(
+    receipt: &ComposedNvmeBridgeReceipt,
+) -> (
+    ReleaseProfileComposedBridgeSummary,
+    Vec<ReleaseProfileHardwareAssumption>,
+) {
+    let summary = ReleaseProfileComposedBridgeSummary {
+        receipt_blake3: bytes_to_hex(&receipt.receipt_blake3()),
+        elf_e_entry: receipt.elf_e_entry(),
+        derived_mode64_entry_vaddr: receipt.derived_mode64_entry_vaddr(),
+        derived_cr3_pml4_vaddr: receipt.derived_cr3_pml4_vaddr(),
+        derived_idt_vector_count: receipt.derived_idt_vector_count(),
+        boot_mmio_mapper_audited: receipt.boot_mmio_mapper_audited(),
+        boot_region_unreachable_from_runtime: receipt.boot_region_unreachable_from_runtime(),
+        runtime_loop_entry_vaddr: receipt.runtime_loop_entry_vaddr(),
+        os_step_vaddr: receipt.os_step_vaddr(),
+        decoded_bridge_insns: receipt.decoded_bridge_insns(),
+        boot_insns: receipt.boot_insns(),
+        runtime_insns: receipt.runtime_insns(),
+        idt_handler_insns: receipt.idt_handler_insns(),
+        verified_helper_count: receipt.verified_helper_count(),
+        verified_submit_tx_count: receipt.verified_submit_tx_count(),
+        verified_poll_tx_count: receipt.verified_poll_tx_count(),
+        bridge_to_root_edges: receipt.bridge_to_root_edges(),
+        bridge_to_nonroot_subsystem_edges: receipt.bridge_to_nonroot_subsystem_edges(),
+        total_exec_mapped_bytes: receipt.total_exec_mapped_bytes(),
+        proven_body_bytes: receipt.proven_body_bytes(),
+        unverified_rx_bytes: receipt.unverified_rx_bytes(),
+    };
+    let assumptions = receipt
+        .hardware_assumptions()
+        .iter()
+        .map(|a| ReleaseProfileHardwareAssumption {
+            id: a.id.clone(),
+            category: a.category.clone(),
+            statement: a.statement.clone(),
+        })
+        .collect();
+    (summary, assumptions)
+}
+
+fn summarize_ratchet_verdict(
+    verdict: &RatchetVerdict,
+    predecessor: &PredecessorBaseline,
+) -> ReleaseProfileRatchetSummary {
+    ReleaseProfileRatchetSummary {
+        verdict_blake3: bytes_to_hex(&verdict.verdict_blake3()),
+        profile_id: verdict.profile_id().to_string(),
+        predecessor_baseline_blake3: bytes_to_hex(&verdict.predecessor_baseline_blake3()),
+        predecessor_image_blake3: bytes_to_hex(&predecessor.predecessor_image_blake3),
+        predecessor_unverified_rx_bytes: verdict.predecessor_unverified_rx_bytes(),
+        candidate_unverified_rx_bytes: verdict.unverified_rx_bytes(),
+        frozen_ceiling: verdict.frozen_ceiling(),
+        delta_vs_predecessor: verdict.delta_vs_predecessor(),
+        strict_reduction_satisfied: verdict.strict_reduction_satisfied(),
+        bridge_to_nonroot_subsystem_edges: verdict.bridge_to_nonroot_subsystem_edges(),
+    }
+}
+
+fn summarize_certified_root_graph(graph: &CertifiedRootGraph) -> ReleaseProfileRootGraphSummary {
+    ReleaseProfileRootGraphSummary {
+        graph_blake3: bytes_to_hex(&graph.graph_blake3()),
+        linkset_blake3: graph.linkset_blake3().to_string(),
+        policy_blake3: graph.policy_blake3().to_string(),
+        root_impl_id: graph.root_impl_id().to_string(),
+        root_entry_vaddr: graph.root_entry_vaddr(),
+        node_count: graph.node_count(),
+        edge_count: graph.edge_count(),
+        verified_three_way_sites: graph.verified_three_way_sites(),
+        required_services_verified: graph.required_services_verified(),
+        proven_body_union_bytes: graph.proven_body_union_bytes(),
+        root_padding_bytes: graph.root_padding_bytes(),
+        root_peak_stack_bytes: graph.root_peak_stack_bytes(),
+        admitted: graph.admit_receipt().admitted,
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ComposedRatchetTestOverride {
+    pub(crate) predecessor: PredecessorBaseline,
+    pub(crate) policy: RatchetPolicy,
+}
+
+#[cfg(not(test))]
+struct ComposedRatchetTestOverride {
+    predecessor: PredecessorBaseline,
+    policy: RatchetPolicy,
+}
+
+#[cfg(test)]
+pub(crate) fn run_verify_composed_nvme_profile_with_ratchet_override(
+    args: &VerifyReleaseProfileArgs,
+    spec: &CompiledReleaseProfile,
+    override_ratchet: ComposedRatchetTestOverride,
+) -> Result<ReleaseProfileReport, PccElfError> {
+    run_verify_composed_nvme_profile_inner(args, spec, Some(override_ratchet))
+}
+
+/// Full Step 2 Wave 3 5-witness release-profile verifier for
+/// `ReleaseProfile::R5HwComposedAuthorizedNvme` (`"r5-hw-composed-authorized-nvme"`).
+///
+/// Consumes ALL 5 witnesses + authenticated `58,007 B` `--r5-hw` predecessor ratchet + frozen
+/// `8,192 B` absolute ceiling on ONE immutable `LoaderImage<StaticPvh>` & generation.
+fn run_verify_composed_nvme_profile_inner(
+    args: &VerifyReleaseProfileArgs,
+    spec: &CompiledReleaseProfile,
+    ratchet_override: Option<ComposedRatchetTestOverride>,
+) -> Result<ReleaseProfileReport, PccElfError> {
+    let VerifyReleaseProfileArgs {
+        profile,
+        elf_path,
+        require_live_replay,
+        ssa_path,
+        proof_dir,
+        lean_bin,
+        olean_dir,
+        timeout_ms,
+        generation,
+        trust,
+    } = args;
+
+    if spec.entries.len() != 1 {
+        return Err(PccElfError::new(
+            crate::loader_image::E_PROFILE_EMPTY_SPEC,
+            format!(
+                "profile `{}` requires exactly 1 root entry, got {}",
+                profile.as_str(),
+                spec.entries.len()
+            ),
+        ));
+    }
+
+    let root_entry = &spec.entries[0];
+    let ProfileEntry {
+        entry_symbol,
+        entry_vaddr,
+        expected_len,
+        expected_spec_id,
+        expected_contract_id,
+        expected_abi_id,
+        candidate_pin,
+        required_source_observation_model,
+        required_target_observation_model,
+        required_composition_theorem,
+        required_assumptions: _,
+        connected_proof_available,
+        missing_obligation_reason,
+    } = root_entry;
+
+    let (expected_root_ssa_blake3, expected_root_artifact_blake3) = match candidate_pin {
+        CandidatePinPolicy::PinnedCandidate {
+            expected_canonical_ssa_blake3,
+            expected_artifact_blake3,
+        } => (*expected_canonical_ssa_blake3, *expected_artifact_blake3),
+        CandidatePinPolicy::BehavioralContractOnly => {
+            return Err(PccElfError::new(
+                E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                format!(
+                    "profile `{}` entry `{entry_symbol}` uses unsupported CandidatePinPolicy::BehavioralContractOnly",
+                    profile.as_str()
+                ),
+            ));
+        }
+    };
+    if !*connected_proof_available {
+        let detail = missing_obligation_reason
+            .as_deref()
+            .unwrap_or("connected composed NVMe proof obligation is missing");
+        return Err(PccElfError::new(
+            E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+            format!("profile `{}` denied: {detail}", profile.as_str()),
+        ));
+    }
+
+    // Read ELF ONCE into ONE immutable LoaderImage<StaticPvh> (zero disk TOCTOU!).
+    let elf_bytes = fs::read(elf_path).map_err(|e| {
+        PccElfError::new(
+            "E_IO",
+            format!("failed reading ELF `{}`: {e}", elf_path.display()),
+        )
+    })?;
+    let img = LoaderImage::<StaticPvh>::from_bytes(elf_bytes, *generation)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    // Witness 1: Verus static PVH boot & initial embedded 4-level page-table audit.
+    let boot_audit = img
+        .audit_static_pvh_boot_bound(&R5_COMPOSED_BOOT_LAYOUT)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    let facts = boot_audit.facts();
+    if facts.boot_entry_vaddr != spec.boot_entry_vaddr
+        || u64::from(facts.xen_phys32_entry) != spec.boot_entry_vaddr
+        || facts.pml4_vaddr != spec.pml4_vaddr
+        || facts.guard_vaddr != spec.guard_vaddr
+        || !facts.initial_embedded_mappings_only
+    {
+        return Err(PccElfError::new(
+            crate::loader_image::E_PROFILE_BOOT_POLICY_MISMATCH,
+            format!(
+                "Verus static PVH boot facts disagree with compiled profile `{}`",
+                profile.as_str()
+            ),
+        ));
+    }
+
+    // Extract & verify exact placed ELF RX byte ranges (linked root + caller body + 4 children).
+    let root_linked_rx = img
+        .rx_range(*entry_vaddr, *expected_len)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    if root_linked_rx.range_blake3() != expected_root_artifact_blake3 {
+        return Err(PccElfError::new(
+            E_LOADER_RANGE_BLAKE3_MISMATCH,
+            format!(
+                "profile `{}` root `{entry_symbol}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile `{}`",
+                profile.as_str(),
+                root_linked_rx.vaddr(),
+                root_linked_rx.len(),
+                bytes_to_hex(&root_linked_rx.range_blake3()),
+                bytes_to_hex(&expected_root_artifact_blake3)
+            ),
+        ));
+    }
+    let root_caller_rx = img
+        .rx_range(*entry_vaddr, R5_COMPOSED_ROOT_CALLER_LEN)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    let mut child_rx_ranges = Vec::with_capacity(4);
+    let mut child_vaddr_lens = Vec::with_capacity(4);
+    for child in &R5_COMPOSED_CHILDREN {
+        let rx = img
+            .rx_range(child.vaddr, child.len)
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+        let expected_child_b3 = decode_const_hex_32(child.raw_text_blake3);
+        if rx.range_blake3() != expected_child_b3 {
+            return Err(PccElfError::new(
+                E_LOADER_RANGE_BLAKE3_MISMATCH,
+                format!(
+                    "profile `{}` child `{}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile `{}`",
+                    profile.as_str(),
+                    child.fn_name,
+                    rx.vaddr(),
+                    rx.len(),
+                    bytes_to_hex(&rx.range_blake3()),
+                    child.raw_text_blake3
+                ),
+            ));
+        }
+        child_vaddr_lens.push((child.vaddr, child.len));
+        child_rx_ranges.push(rx);
+    }
+
+    // Verify all inter-function padding inside `root_linked_rx` is strictly `0xCC` (`34 B`).
+    let linked_slice = img
+        .rx_slice(&root_linked_rx)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    let mut covered_in_root = vec![false; linked_slice.len()];
+    for b in &mut covered_in_root[..R5_COMPOSED_ROOT_CALLER_LEN as usize] {
+        *b = true;
+    }
+    for child in &R5_COMPOSED_CHILDREN {
+        let start = child.offset_in_root;
+        let end = start + child.len as usize;
+        for b in &mut covered_in_root[start..end] {
+            *b = true;
+        }
+    }
+    let mut pad_count = 0u64;
+    for (off, (&byte, &is_body)) in linked_slice.iter().zip(covered_in_root.iter()).enumerate() {
+        if !is_body {
+            if byte != 0xCC {
+                return Err(PccElfError::new(
+                    E_LOADER_RANGE_BLAKE3_MISMATCH,
+                    format!(
+                        "non-0xCC inter-function gap byte 0x{byte:02x} at root offset +{off}"
+                    ),
+                ));
+            }
+            pad_count += 1;
+        }
+    }
+    if pad_count != R5_COMPOSED_ROOT_PADDING_BYTES {
+        return Err(PccElfError::new(
+            E_LOADER_RANGE_BLAKE3_MISMATCH,
+            format!(
+                "root padding bytes ({pad_count}) disagrees with expected ({R5_COMPOSED_ROOT_PADDING_BYTES})"
+            ),
+        ));
+    }
+
+    // Compute exact non-padding RX coverage (`caller_body ∪ 4 child bodies`).
+    let mut non_padding_ranges = Vec::with_capacity(5);
+    non_padding_ranges.push(root_caller_rx);
+    non_padding_ranges.extend(child_rx_ranges.iter().copied());
+    let rx_coverage = img
+        .compute_rx_coverage(&non_padding_ranges)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    // Witness 2: Hardened composed NVMe hardware-bridge audit on the SAME immutable ELF slice.
+    let bridge_spec = build_consumer_composed_nvme_bridge_spec(
+        *entry_vaddr,
+        *expected_len,
+        R5_COMPOSED_ROOT_CALLER_LEN,
+        &child_vaddr_lens,
+    );
+    let bridge_receipt = audit_composed_nvme_bridge(img.bytes(), &bridge_spec)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    if bridge_receipt.image_blake3() != img.image_blake3()
+        || bridge_receipt.proven_body_bytes() != rx_coverage.admitted_rx_union_bytes
+        || bridge_receipt.total_exec_mapped_bytes() != rx_coverage.total_exec_rx_bytes
+        || bridge_receipt.unverified_rx_bytes() != rx_coverage.unverified_rx_bytes
+    {
+        return Err(PccElfError::new(
+            crate::loader_image::E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+            "ComposedNvmeBridgeReceipt accounting disagrees with LoaderImage non-padding RX coverage",
+        ));
+    }
+
+    // Witness 5: Dual-gate monotonic RX ratchet (independently frozen ceiling + authenticated
+    // `58,007 B` `--r5-hw` predecessor baseline with strict reduction).
+    let (predecessor, ratchet_policy) = match ratchet_override {
+        Some(ov) => (ov.predecessor, ov.policy),
+        None => {
+            let pred = compiled_r5_hw_predecessor_baseline();
+            let expected_pred_b3 = decode_const_hex_32(R5_HW_PREDECESSOR_BASELINE_BLAKE3);
+            if pred.baseline_blake3 != expected_pred_b3 {
+                return Err(PccElfError::new(
+                    crate::bridge_audit::E_RATCHET_UNAUTHENTICATED_PREDECESSOR,
+                    format!(
+                        "compiled predecessor baseline digest `{}` disagrees with pinned `{R5_HW_PREDECESSOR_BASELINE_BLAKE3}`",
+                        bytes_to_hex(&pred.baseline_blake3)
+                    ),
+                ));
+            }
+            let pol = RatchetPolicy {
+                profile_id: profile.as_str().to_string(),
+                frozen_ceiling: spec.max_unverified_rx_bytes,
+                require_strict_reduction: true,
+                expected_predecessor_baseline_blake3: expected_pred_b3,
+            };
+            (pred, pol)
+        }
+    };
+    let ratchet_verdict =
+        evaluate_composed_nvme_ratchets(&bridge_receipt, &predecessor, &ratchet_policy)
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    // Witness 3 (Permit-aware OS role check + `ExactImportCatalog` + 14-site v2 `call_sw` AST).
+    let root_ssa_file = ssa_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_R5_COMPOSED_ROOT_SSA_PATH));
+    let role_bundle = load_and_check_r5_composed_ssa_and_roles(&root_ssa_file)?;
+    let expected_root_ssa_hex = bytes_to_hex(&expected_root_ssa_blake3);
+    if role_bundle.root_prog.ssa_blake3() != expected_root_ssa_hex {
+        return Err(PccElfError::new(
+            "E_PCC_SSA_HASH_MISMATCH",
+            format!(
+                "composed root SSA `{}` canonical_ssa_blake3 `{}` disagrees with compiled profile `{expected_root_ssa_hex}`",
+                root_ssa_file.display(),
+                role_bundle.root_prog.ssa_blake3()
+            ),
+        ));
+    }
+
+    let boot_summary = ReleaseProfileBootAuditSummary {
+        boot_entry_vaddr: facts.boot_entry_vaddr,
+        xen_phys32_entry: facts.xen_phys32_entry,
+        pml4_vaddr: facts.pml4_vaddr,
+        guard_vaddr: facts.guard_vaddr,
+        pt_load_count: facts.pt_load_count,
+        table_pages_visited: facts.table_pages_visited,
+        present_2m_leaves: facts.present_2m_leaves,
+        present_4k_leaves: facts.present_4k_leaves,
+        exec_leaf_count: facts.exec_leaf_count,
+        writable_leaf_count: facts.writable_leaf_count,
+        initial_embedded_mappings_only: facts.initial_embedded_mappings_only,
+    };
+    let (bridge_summary, hw_assumptions) = summarize_composed_bridge(&bridge_receipt);
+    let ratchet_summary = summarize_ratchet_verdict(&ratchet_verdict, &predecessor);
+
+    if !*require_live_replay {
+        let child_summaries: Vec<ReleaseProfileChildEntrySummary> = (0..4)
+            .map(|idx| {
+                let c = &R5_COMPOSED_CHILDREN[idx];
+                ReleaseProfileChildEntrySummary {
+                    impl_id: c.impl_id.to_string(),
+                    fn_name: c.fn_name.to_string(),
+                    sw_import_id: role_bundle.child_import_ids[idx].to_hex(),
+                    entry_vaddr: child_rx_ranges[idx].vaddr(),
+                    offset_in_root: c.offset_in_root,
+                    len: child_rx_ranges[idx].len(),
+                    raw_text_blake3: bytes_to_hex(&child_rx_ranges[idx].range_blake3()),
+                    canonical_ssa_blake3: role_bundle.child_progs[idx].ssa_blake3().to_string(),
+                    static_stack_bound_bytes: c.static_stack_bytes,
+                    live_replayed: false,
+                    release_receipt_blake3: None,
+                }
+            })
+            .collect();
+        let entry_summary = ReleaseProfileEntrySummary {
+            entry_symbol: entry_symbol.clone(),
+            entry_vaddr: root_linked_rx.vaddr(),
+            file_offset: root_linked_rx.file_offset(),
+            len: root_linked_rx.len(),
+            range_blake3: bytes_to_hex(&root_linked_rx.range_blake3()),
+            spec_id: bytes_to_hex(expected_spec_id),
+            contract_id: bytes_to_hex(expected_contract_id),
+            abi_id: bytes_to_hex(expected_abi_id),
+            canonical_ssa_blake3: expected_root_ssa_hex,
+            source_observation_model: required_source_observation_model.clone(),
+            target_observation_model: required_target_observation_model.clone(),
+            composition_theorem: required_composition_theorem.clone(),
+            live_replayed: false,
+            release_receipt_blake3: None,
+        };
+        return Ok(ReleaseProfileReport {
+            schema: PCC_RELEASE_PROFILE_REPORT_SCHEMA.to_string(),
+            profile: profile.as_str().to_string(),
+            status: "verified_static_unreplayed".to_string(),
+            passed: true,
+            admitted: false,
+            live_replayed: false,
+            authority_mode: "static-profile-check-unreplayed".to_string(),
+            image_blake3: bytes_to_hex(&img.image_blake3()),
+            image_generation: img.image_generation(),
+            admitted_os_image_digest: None,
+            boot_audit: boot_summary,
+            total_exec_rx_bytes: rx_coverage.total_exec_rx_bytes,
+            covered_rx_bytes: rx_coverage.admitted_rx_union_bytes,
+            unverified_rx_bytes: rx_coverage.unverified_rx_bytes,
+            max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
+            entries: vec![entry_summary],
+            dossier_blake3: Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3.to_string()),
+            certified_root_graph: None,
+            composed_bridge_audit: Some(bridge_summary),
+            ratchet_verdict: Some(ratchet_summary),
+            child_entries: Some(child_summaries),
+            hardware_assumptions: Some(hw_assumptions),
+        });
+    }
+
+    // Witness 4: Live triple-kernel Lean 4.35 certification (`nanoda_bin` 8 MiB + `con-ron` +
+    // `leanchecker-paranoid --fresh`) for ALL 4 certified child leaves AND the composed root
+    // (`NobleComposedNvmeAuthE2E`), with fail-closed v2 `ReleaseReceipt` revalidation on ALL 5!
+    let verified_tc = resolve_and_verify_lean_toolchain(lean_bin, trust)?;
+    let pinned_tc = match PinnedToolchain::classify(&verified_tc.lean_bin, trust)? {
+        CustodyMode::PinnedRelease(tc) => tc,
+        CustodyMode::DevUnpinned {
+            reason,
+            lean_bin: _,
+            lean_binary_sha256: _,
+        } => {
+            return Err(PccElfError::new(
+                "E_RELEASE_UNPINNED_TOOLCHAIN",
+                format!(
+                    "--require-live-replay demands pinned Lean 4.35 triple-kernel custody: {reason}"
+                ),
+            ));
+        }
+    };
+    let canonical_proof_dir = canonicalize_store_world_proof_dir(proof_dir)?;
+    let checker = ReleaseChecker::new(pinned_tc, *timeout_ms, olean_dir.clone());
+
+    let child_slices: [&[u8]; 4] = [
+        img.rx_slice(&child_rx_ranges[0])
+            .map_err(|e| PccElfError::new(e.code, e.message))?,
+        img.rx_slice(&child_rx_ranges[1])
+            .map_err(|e| PccElfError::new(e.code, e.message))?,
+        img.rx_slice(&child_rx_ranges[2])
+            .map_err(|e| PccElfError::new(e.code, e.message))?,
+        img.rx_slice(&child_rx_ranges[3])
+            .map_err(|e| PccElfError::new(e.code, e.message))?,
+    ];
+    let empty_bindings = BTreeMap::new();
+    let mut obligations: Vec<BoundObligation<'_>> = Vec::with_capacity(5);
+    for idx in 0..4 {
+        let c = &R5_COMPOSED_CHILDREN[idx];
+        obligations.push(BoundObligation::for_store_world_ssa(
+            StoreWorldSsaObligationInput {
+                parsed: &role_bundle.child_progs[idx],
+                fn_name: c.fn_name,
+                caller_len: child_slices[idx].len(),
+                linked_image_bytes: child_slices[idx],
+                verified_callees: &[],
+                direct_sw_bindings: &empty_bindings,
+                sw_store: None,
+                admitted_sw_oleans: &[],
+                export_lifted: false,
+                static_stack_bound_bytes: c.static_stack_bytes,
+                proof_dir: &canonical_proof_dir,
+            },
+        )?);
+    }
+    obligations.push(BoundObligation::for_composed_nvme_auth_e2e(
+        ComposedNvmeAuthE2EObligationInput {
+            parsed: &role_bundle.root_prog,
+            fn_name: entry_symbol,
+            linked_root_bytes: linked_slice,
+            child_bytes: child_slices,
+            static_stack_bound_bytes: R5_COMPOSED_ROOT_STATIC_STACK_BOUND_BYTES,
+            proof_dir: &canonical_proof_dir,
+        },
+    )?);
+
+    let mut evidences = checker.certify_batch_sharing_cold_base(
+        ApprovedSourceClosure::ComposedNvmeAuthE2E,
+        &canonical_proof_dir,
+        obligations,
+    )?;
+    if evidences.len() != 5 {
+        return Err(PccElfError::new(
+            "E_RELEASE_GATE_FAILED",
+            format!(
+                "expected 5 certified evidences (4 children + composed root), got {}",
+                evidences.len()
+            ),
+        ));
+    }
+    let root_evidence = evidences.pop().ok_or_else(|| {
+        PccElfError::new("E_RELEASE_GATE_FAILED", "missing composed root evidence")
+    })?;
+    let child_evidences = evidences;
+
+    // Mint & independently revalidate v2 `ReleaseReceipt` for ALL 4 children + composed root.
+    let release_policy = ReleasePolicy::pinned_435();
+
+    let mut child_v2_receipts: Vec<ReleaseReceipt> = Vec::with_capacity(4);
+    for (idx, ev) in child_evidences.iter().enumerate() {
+        let v2_rec = ReleaseReceipt::from_evidence(ev);
+        let rec_json = serde_json::to_string(&v2_rec).map_err(|e| {
+            PccElfError::new(
+                "E_RELEASE_RECEIPT_INVALID",
+                format!("failed serializing child[{idx}] v2 ReleaseReceipt: {e}"),
+            )
+        })?;
+        let untrusted: UntrustedReceipt = serde_json::from_str(&rec_json).map_err(|e| {
+            PccElfError::new(
+                "E_RELEASE_RECEIPT_INVALID",
+                format!("failed parsing child[{idx}] v2 ReleaseReceipt: {e}"),
+            )
+        })?;
+        let reval =
+            untrusted.revalidate_against(&release_policy, *ev.artifact_blake3(), *ev.claim_id())?;
+        if reval.subject_kind() != ev.subject().kind_tag()
+            || reval.source_closure_blake3()
+                != ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3()
+        {
+            return Err(PccElfError::new(
+                "E_RELEASE_RECEIPT_INVALID",
+                format!("child[{idx}] v2 ReleaseReceipt subject/closure mismatch after revalidation"),
+            ));
+        }
+        child_v2_receipts.push(v2_rec);
+    }
+
+    let root_v2_receipt = ReleaseReceipt::from_evidence(&root_evidence);
+    {
+        let root_rec_json = serde_json::to_string(&root_v2_receipt).map_err(|e| {
+            PccElfError::new(
+                "E_RELEASE_RECEIPT_INVALID",
+                format!("failed serializing root v2 ReleaseReceipt: {e}"),
+            )
+        })?;
+        let untrusted_root: UntrustedReceipt =
+            serde_json::from_str(&root_rec_json).map_err(|e| {
+                PccElfError::new(
+                    "E_RELEASE_RECEIPT_INVALID",
+                    format!("failed parsing root v2 ReleaseReceipt: {e}"),
+                )
+            })?;
+        let reval_root = untrusted_root.revalidate_against(
+            &release_policy,
+            *root_evidence.artifact_blake3(),
+            *root_evidence.claim_id(),
+        )?;
+        if reval_root.subject_kind() != root_evidence.subject().kind_tag()
+            || reval_root.source_closure_blake3()
+                != ApprovedSourceClosure::ComposedNvmeAuthE2E.pinned_source_closure_blake3()
+        {
+            return Err(PccElfError::new(
+                "E_RELEASE_RECEIPT_INVALID",
+                "root v2 ReleaseReceipt subject/closure mismatch after revalidation",
+            ));
+        }
+    }
+
+    // Witness 3 (Full Live Graph): construct 5 live `NodeReceiptAttestation`s strictly from the
+    // live-certified `ReleaseEvidence`s and run `CertifiedRootGraph::validate_with_import_catalog`!
+    let img_blake3_hex = bytes_to_hex(&img.image_blake3());
+    let mut child_sw_receipts: Vec<VerifyStoreWorldPccReceipt> = Vec::with_capacity(4);
+    let mut child_attestations: Vec<NodeReceiptAttestation> = Vec::with_capacity(4);
+    let mut child_summaries: Vec<ReleaseProfileChildEntrySummary> = Vec::with_capacity(4);
+
+    for idx in 0..4 {
+        let c = &R5_COMPOSED_CHILDREN[idx];
+        let ev = &child_evidences[idx];
+        let v2_rec = &child_v2_receipts[idx];
+        let bytes = child_slices[idx];
+        let sw_rec = VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: RELEASE_TRUST_MODEL.to_string(),
+            program: format!("ssa:{}", c.fn_name),
+            fn_name: c.fn_name.to_string(),
+            ssa_blake3: Some(role_bundle.child_progs[idx].ssa_blake3().to_string()),
+            stmt_blake3: ev.stmt_blake3().to_string(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            elf_blake3: img_blake3_hex.clone(),
+            extraction_mode: Some(StoreWorldExtractionMode::StaticPvhVaddr),
+            caller_len: bytes.len(),
+            linked_text_len: bytes.len(),
+            frame_bytes: role_bundle.child_progs[idx].frame_bytes(),
+            static_stack_bound_bytes: c.static_stack_bytes,
+            linked_text_blake3: hash_pcc_text_bytes(bytes),
+            raw_linked_text_blake3: bytes_to_hex(&child_rx_ranges[idx].range_blake3()),
+            verified_linked_text_hex: bytes_to_hex(bytes),
+            vaddr_start: child_rx_ranges[idx].vaddr(),
+            vaddr_end: child_rx_ranges[idx].vaddr() + child_rx_ranges[idx].len(),
+            callees: Vec::new(),
+            call_sites: Vec::new(),
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: ev.lean_binary_sha256().to_string(),
+            lean_ms: ev.lean_ms(),
+            axioms: ev.axioms().to_vec(),
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: ev.base_olean_pins().clone(),
+            authenticated_base_olean_pins: Some(ev.base_olean_pins().clone()),
+            independent_kernel_recheck: Some(StoreWorldIndependentKernelReport {
+                nanoda_passed: true,
+                nanoda_ms: ev.nanoda_ms(),
+                nanoda_declarations_checked: ev.nanoda_declarations_checked(),
+                nanoda_stack_size_bytes: ev.nanoda_stack_size_bytes(),
+                leanexport_ms: ev.leanexport_ms(),
+                exported_bytes: ev.exported_bytes(),
+                export_blake3: ev.export_blake3_hex(),
+                export_format_version: ev.export_format_version().to_string(),
+                axioms: ev.axioms().to_vec(),
+                leanexport_sha256: ev.leanexport_sha256().to_string(),
+                nanoda_sha256: ev.nanoda_sha256().to_string(),
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: ev.leanchecker_paranoid_ms(),
+                leanchecker_paranoid_sha256: ev.leanchecker_paranoid_sha256().to_string(),
+                exported_theorem_roots: ev.verified_theorems().to_vec(),
+            }),
+            builtin_manifest_blake3: None,
+            base_cert_blake3: None,
+            release_receipt_blake3: Some(v2_rec.receipt_blake3().to_string()),
+            release_receipt: Some(v2_rec.clone()),
+        };
+        let witness = InProcessVerifiedWitness::from_store_world_receipt(&sw_rec)
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+        let derived = witness
+            .derive_node_identity(true)
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+        let binding = NodeReceiptBinding {
+            impl_id: c.impl_id.to_string(),
+            contract_id: derived.contract_id,
+            abi_id: derived.abi_id,
+            target_fabric: derived.target_fabric,
+            expected_artifact_blake3: sw_rec.raw_linked_text_blake3.clone(),
+            impl_cert_blake3: derived.impl_cert_blake3,
+            isa_required: derived.isa_required,
+            max_stack_bytes: c.static_stack_bytes as u64,
+            clobbers: derived.clobbers,
+            step_grade: None,
+        };
+        let att = NodeReceiptAttestation::from_in_process_verified(witness, &binding, true)
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+        child_summaries.push(ReleaseProfileChildEntrySummary {
+            impl_id: c.impl_id.to_string(),
+            fn_name: c.fn_name.to_string(),
+            sw_import_id: role_bundle.child_import_ids[idx].to_hex(),
+            entry_vaddr: child_rx_ranges[idx].vaddr(),
+            offset_in_root: c.offset_in_root,
+            len: child_rx_ranges[idx].len(),
+            raw_text_blake3: sw_rec.raw_linked_text_blake3.clone(),
+            canonical_ssa_blake3: role_bundle.child_progs[idx].ssa_blake3().to_string(),
+            static_stack_bound_bytes: c.static_stack_bytes,
+            live_replayed: true,
+            release_receipt_blake3: Some(v2_rec.receipt_blake3().to_string()),
+        });
+        child_sw_receipts.push(sw_rec);
+        child_attestations.push(att);
+    }
+
+    // Build root `VerifyStoreWorldPccReceipt` strictly from live `root_evidence` for `linkset.rs`
+    // three-way call-site & non-padding body-union certification.
+    let root_callees_info: Vec<VerifiedStoreWorldCalleeInfo> = (0..4)
+        .map(|idx| {
+            let c = &R5_COMPOSED_CHILDREN[idx];
+            let rec = &child_sw_receipts[idx];
+            VerifiedStoreWorldCalleeInfo {
+                callee_idx: idx,
+                name: c.fn_name.to_string(),
+                builtin_kind: None,
+                ssa_blake3: role_bundle.child_progs[idx].ssa_blake3().to_string(),
+                raw_text_blake3: rec.raw_linked_text_blake3.clone(),
+                text_blake3: rec.linked_text_blake3.clone(),
+                target_offset: c.offset_in_root,
+                byte_len: c.len as usize,
+                arity: 4,
+                static_stack_bytes: c.static_stack_bytes,
+                isa_required: Vec::new(),
+                body_subranges: vec![CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: c.len,
+                }],
+            }
+        })
+        .collect();
+
+    let mut impl_id_to_child_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, c) in R5_COMPOSED_CHILDREN.iter().enumerate() {
+        impl_id_to_child_idx.insert(c.impl_id, idx);
+    }
+    let mut root_call_sites_info: Vec<VerifiedCallSiteInfo> =
+        Vec::with_capacity(role_bundle.parsed_root_sites.len());
+    for site in &role_bundle.parsed_root_sites {
+        let &cidx = impl_id_to_child_idx
+            .get(site.callee_impl_id.as_str())
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_GRAPH_THREE_WAY_SITE_MISMATCH",
+                    format!(
+                        "unexpected parsed call_sw callee impl_id `{}` at site {}",
+                        site.callee_impl_id, site.site_id
+                    ),
+                )
+            })?;
+        let c = &R5_COMPOSED_CHILDREN[cidx];
+        root_call_sites_info.push(VerifiedCallSiteInfo {
+            site_id: format!("site_{}", site.site_id),
+            callee_index: cidx,
+            callee_fn: c.fn_name.to_string(),
+            callee_code_blake3: child_sw_receipts[cidx].raw_linked_text_blake3.clone(),
+            callee_ssa_blake3: role_bundle.child_progs[cidx].ssa_blake3().to_string(),
+            callee_contract_blake3: None,
+        });
+    }
+
+    let root_sw_rec = VerifyStoreWorldPccReceipt {
+        schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+        status: "verified".to_string(),
+        verified: true,
+        trust_model: LEGACY_DUAL_KERNEL_TRUST_MODEL.to_string(),
+        program: format!("ssa:{entry_symbol}"),
+        fn_name: entry_symbol.clone(),
+        ssa_blake3: Some(role_bundle.root_prog.ssa_blake3().to_string()),
+        stmt_blake3: root_evidence.stmt_blake3().to_string(),
+        semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+        elf_blake3: img_blake3_hex,
+        extraction_mode: Some(StoreWorldExtractionMode::StaticPvhVaddr),
+        caller_len: R5_COMPOSED_ROOT_CALLER_LEN as usize,
+        linked_text_len: linked_slice.len(),
+        frame_bytes: R5_COMPOSED_ROOT_FRAME_BYTES,
+        static_stack_bound_bytes: R5_COMPOSED_ROOT_STATIC_STACK_BOUND_BYTES,
+        linked_text_blake3: hash_pcc_text_bytes(linked_slice),
+        raw_linked_text_blake3: bytes_to_hex(&root_linked_rx.range_blake3()),
+        verified_linked_text_hex: bytes_to_hex(linked_slice),
+        vaddr_start: root_linked_rx.vaddr(),
+        vaddr_end: root_linked_rx.vaddr() + root_linked_rx.len(),
+        callees: root_callees_info,
+        call_sites: root_call_sites_info,
+        transitive_isa_required: Vec::new(),
+        lean_binary_sha256: root_evidence.lean_binary_sha256().to_string(),
+        lean_ms: root_evidence.lean_ms(),
+        axioms: root_evidence.axioms().to_vec(),
+        inclusive_resource_verified: true,
+        entry_pre_nonvacuous_verified: true,
+        base_olean_pins: root_evidence.base_olean_pins().clone(),
+        authenticated_base_olean_pins: Some(root_evidence.base_olean_pins().clone()),
+        independent_kernel_recheck: Some(StoreWorldIndependentKernelReport {
+            nanoda_passed: true,
+            nanoda_ms: root_evidence.nanoda_ms(),
+            nanoda_declarations_checked: root_evidence.nanoda_declarations_checked(),
+            nanoda_stack_size_bytes: root_evidence.nanoda_stack_size_bytes(),
+            leanexport_ms: root_evidence.leanexport_ms(),
+            exported_bytes: root_evidence.exported_bytes(),
+            export_blake3: root_evidence.export_blake3_hex(),
+            export_format_version: root_evidence.export_format_version().to_string(),
+            axioms: root_evidence.axioms().to_vec(),
+            leanexport_sha256: root_evidence.leanexport_sha256().to_string(),
+            nanoda_sha256: root_evidence.nanoda_sha256().to_string(),
+            leanchecker_paranoid_passed: true,
+            leanchecker_paranoid_ms: root_evidence.leanchecker_paranoid_ms(),
+            leanchecker_paranoid_sha256: root_evidence.leanchecker_paranoid_sha256().to_string(),
+            exported_theorem_roots: root_evidence.verified_theorems().to_vec(),
+        }),
+        builtin_manifest_blake3: None,
+        base_cert_blake3: None,
+        release_receipt_blake3: None,
+        release_receipt: None,
+    };
+
+    const ROOT_IMPL_ID: &str = "impl_os_step_root_nvme_auth";
+    let root_witness = InProcessVerifiedWitness::from_store_world_receipt(&root_sw_rec)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    let root_derived = root_witness
+        .derive_node_identity(true)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    let root_att = NodeReceiptAttestation::from_in_process_verified(
+        root_witness,
+        &NodeReceiptBinding {
+            impl_id: ROOT_IMPL_ID.to_string(),
+            contract_id: root_derived.contract_id,
+            abi_id: root_derived.abi_id,
+            target_fabric: root_derived.target_fabric,
+            expected_artifact_blake3: root_sw_rec.raw_linked_text_blake3.clone(),
+            impl_cert_blake3: root_derived.impl_cert_blake3,
+            isa_required: root_derived.isa_required,
+            max_stack_bytes: R5_COMPOSED_ROOT_STATIC_STACK_BOUND_BYTES as u64,
+            clobbers: root_derived.clobbers,
+            step_grade: None,
+        },
+        true,
+    )
+    .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    // Assemble sorted 5-node LinksetManifest:
+    //   0: impl_cap_arena (child 1)
+    //   1: impl_gpu_compositor_auth (child 2)
+    //   2: impl_nvme_boot_init (child 0)
+    //   3: impl_nvme_queue_v2 (child 3)
+    //   4: impl_os_step_root_nvme_auth (root)
+    let clobbers = derive_sysv_x86_64_clobbers(&BTreeSet::new());
+    let mk_leaf_node = |cidx: usize, arena_bytes: u64| LinkNode {
+        impl_id: R5_COMPOSED_CHILDREN[cidx].impl_id.to_string(),
+        spec_id: None,
+        contract_id: child_attestations[cidx].contract_id().to_string(),
+        abi_id: child_attestations[cidx].abi_id().to_string(),
+        artifact_blake3: Some(child_attestations[cidx].artifact_blake3().to_string()),
+        receipt_blake3: Some(child_attestations[cidx].receipt_blake3().to_string()),
+        target_fabric: TargetFabric::X86_64,
+        tier: VerifyTier::T1NativeBytes,
+        isa_required: Vec::new(),
+        checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+        max_stack_bytes: R5_COMPOSED_CHILDREN[cidx].static_stack_bytes as u64,
+        live_stack_bytes: R5_COMPOSED_CHILDREN[cidx].static_stack_bytes as u64,
+        clobbers: clobbers.clone(),
+        step_grade: None,
+        caps: Vec::new(),
+        oom_success_region: OomSuccessRegion::Scalar(0),
+        repr_id: None,
+        repr_descriptor: None,
+        rx_pages: Vec::new(),
+        rx_bytes: R5_COMPOSED_CHILDREN[cidx].len,
+        arena_bytes,
+        rank: 0,
+        callee_assumptions: Vec::new(),
+    };
+
+    let sorted_order: [(usize, u64); 4] = [
+        (1, 2048), // 0: impl_cap_arena
+        (2, 4096), // 1: impl_gpu_compositor_auth
+        (0, 4096), // 2: impl_nvme_boot_init
+        (3, 4096), // 3: impl_nvme_queue_v2
+    ];
+    let mut impl_to_node_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut nodes: Vec<LinkNode> = Vec::with_capacity(5);
+    let mut attestations: Vec<NodeReceiptAttestation> = Vec::with_capacity(5);
+    let mut bindings: Vec<RootGraphNodeBinding> = Vec::with_capacity(5);
+
+    for (node_idx, &(cidx, arena_bytes)) in sorted_order.iter().enumerate() {
+        let c = &R5_COMPOSED_CHILDREN[cidx];
+        impl_to_node_idx.insert(c.impl_id, node_idx);
+        nodes.push(mk_leaf_node(cidx, arena_bytes));
+        attestations.push(child_attestations[cidx].clone());
+        let sw_entry = role_bundle
+            .catalog
+            .resolve_exact(&role_bundle.child_import_ids[cidx])
+            .map_err(|e| PccElfError::new(e.code(), e.message().to_string()))?
+            .clone();
+        bindings.push(RootGraphNodeBinding {
+            impl_id: c.impl_id.to_string(),
+            sw_import_entry: Some(sw_entry),
+            rx_range: child_rx_ranges[cidx],
+            entry_vaddr: c.vaddr,
+            caller_code_len: None,
+            parsed_call_sw_sites: Vec::new(),
+        });
+    }
+
+    let mut root_assumptions: Vec<CallSiteAssumption> =
+        Vec::with_capacity(role_bundle.parsed_root_sites.len());
+    let mut edges: Vec<LinkEdge> = Vec::with_capacity(role_bundle.parsed_root_sites.len());
+    for site in &role_bundle.parsed_root_sites {
+        let &callee_node_idx = impl_to_node_idx
+            .get(site.callee_impl_id.as_str())
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_GRAPH_THREE_WAY_SITE_MISMATCH",
+                    format!("unknown callee impl_id `{}`", site.callee_impl_id),
+                )
+            })?;
+        let &cidx = impl_id_to_child_idx
+            .get(site.callee_impl_id.as_str())
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_GRAPH_THREE_WAY_SITE_MISMATCH",
+                    format!("unknown callee child idx `{}`", site.callee_impl_id),
+                )
+            })?;
+        root_assumptions.push(CallSiteAssumption {
+            site_id: site.site_id,
+            expected_contract_id: child_attestations[cidx].contract_id().to_string(),
+            expected_spec_id: None,
+            assumed_abi_id: None,
+            target_fabric: TargetFabric::X86_64,
+            max_stack_bytes: R5_COMPOSED_CHILDREN[cidx].static_stack_bytes as u64,
+            allowed_clobbers: clobbers.clone(),
+            step_grade: None,
+            caps: Vec::new(),
+            oom_success_region: OomSuccessRegion::Scalar(0),
+            expected_repr_id: None,
+            caller_live_stack: R5_COMPOSED_ROOT_LIVE_STACK_BYTES,
+            call_overhead: 8,
+        });
+        edges.push(LinkEdge {
+            caller_idx: 4,
+            site_id: site.site_id,
+            callee_idx: callee_node_idx,
+            state_token: None,
+            subsumption_blake3: None,
+        });
+    }
+
+    nodes.push(LinkNode {
+        impl_id: ROOT_IMPL_ID.to_string(),
+        spec_id: None,
+        contract_id: root_att.contract_id().to_string(),
+        abi_id: root_att.abi_id().to_string(),
+        artifact_blake3: Some(root_att.artifact_blake3().to_string()),
+        receipt_blake3: Some(root_att.receipt_blake3().to_string()),
+        target_fabric: TargetFabric::X86_64,
+        tier: VerifyTier::T1NativeBytes,
+        isa_required: Vec::new(),
+        checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+        max_stack_bytes: R5_COMPOSED_ROOT_STATIC_STACK_BOUND_BYTES as u64,
+        live_stack_bytes: R5_COMPOSED_ROOT_LIVE_STACK_BYTES,
+        clobbers,
+        step_grade: None,
+        caps: Vec::new(),
+        oom_success_region: OomSuccessRegion::Scalar(0),
+        repr_id: None,
+        repr_descriptor: None,
+        rx_pages: Vec::new(),
+        rx_bytes: R5_COMPOSED_ROOT_LINKED_LEN,
+        arena_bytes: 16384,
+        rank: 1,
+        callee_assumptions: root_assumptions,
+    });
+    attestations.push(root_att);
+    bindings.push(RootGraphNodeBinding {
+        impl_id: ROOT_IMPL_ID.to_string(),
+        sw_import_entry: None,
+        rx_range: root_linked_rx,
+        entry_vaddr: *entry_vaddr,
+        caller_code_len: Some(R5_COMPOSED_ROOT_CALLER_LEN),
+        parsed_call_sw_sites: role_bundle.parsed_root_sites.clone(),
+    });
+
+    let mut manifest = LinksetManifest {
+        schema: LINKSET_SCHEMA.to_string(),
+        root_idx: 4,
+        nodes,
+        edges,
+        rx_page_budget: 16,
+        rx_page_size: Some(DEFAULT_RX_PAGE_SIZE),
+        rx_byte_budget: Some(65_536),
+        heap_budget: 65_536,
+        max_instances: 16,
+        root_max_stack_bytes: Some(R5_COMPOSED_ROOT_ABI_MAX_STACK_BYTES),
+        state_token_aliases: Vec::new(),
+        linkset_blake3: None,
+    };
+    manifest.linkset_blake3 = Some(compute_linkset_blake3(&manifest));
+
+    // Find first site_id calling each of the 4 required services directly from parsed sites.
+    let find_site = |impl_id: &str| -> Result<u64, PccElfError> {
+        role_bundle
+            .parsed_root_sites
+            .iter()
+            .find(|s| s.callee_impl_id == impl_id)
+            .map(|s| s.site_id)
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE",
+                    format!("composed root has no parsed call_sw site calling `{impl_id}`"),
+                )
+            })
+    };
+    let graph_policy = RootGraphReleasePolicy {
+        declared_root_impl_ids: vec![ROOT_IMPL_ID.to_string()],
+        required_services: vec![
+            RequiredServiceEdge {
+                service_name: "nvme_boot_init".to_string(),
+                required_event_id: "EV_BOOT_INIT".to_string(),
+                root_event_site_id: find_site("impl_nvme_boot_init")?,
+                service_impl_id: "impl_nvme_boot_init".to_string(),
+                expected_contract_id: child_attestations[0].contract_id().to_string(),
+            },
+            RequiredServiceEdge {
+                service_name: "cap_arena".to_string(),
+                required_event_id: "EV_CAP_CHECK".to_string(),
+                root_event_site_id: find_site("impl_cap_arena")?,
+                service_impl_id: "impl_cap_arena".to_string(),
+                expected_contract_id: child_attestations[1].contract_id().to_string(),
+            },
+            RequiredServiceEdge {
+                service_name: "gpu_compositor_auth".to_string(),
+                required_event_id: "EV_GPU_OP".to_string(),
+                root_event_site_id: find_site("impl_gpu_compositor_auth")?,
+                service_impl_id: "impl_gpu_compositor_auth".to_string(),
+                expected_contract_id: child_attestations[2].contract_id().to_string(),
+            },
+            RequiredServiceEdge {
+                service_name: "nvme_queue_v2".to_string(),
+                required_event_id: "EV_NVME_OP".to_string(),
+                root_event_site_id: find_site("impl_nvme_queue_v2")?,
+                service_impl_id: "impl_nvme_queue_v2".to_string(),
+                expected_contract_id: child_attestations[3].contract_id().to_string(),
+            },
+        ],
+        admit_policy: AdmitPolicy {
+            allowed_tiers: vec![VerifyTier::T1NativeBytes],
+            banned_checkers: vec!["legacy-broken-checker-v0".to_string()],
+            revoked_impls: Vec::new(),
+            isa_profile: Vec::new(),
+        },
+        approved_subsumptions: BTreeMap::new(),
+        require_independent_kernel: true,
+    };
+
+    let certified_graph = CertifiedRootGraph::validate_with_import_catalog(
+        &img,
+        &manifest,
+        &graph_policy,
+        &attestations,
+        &bindings,
+        &role_bundle.catalog,
+    )
+    .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    // Construct sealed `ReplayedKernelClaim` + `AdmittedEntry` strictly from live `root_evidence`.
+    let replayed_claim = ReplayedKernelClaim::from_release_evidence(
+        &root_evidence,
+        ConnectedEvidenceIdentity {
+            entry_symbol: entry_symbol.clone(),
+            slot_vaddr: Some(*entry_vaddr),
+            spec_id: *expected_spec_id,
+            contract_id: *expected_contract_id,
+            abi_id: *expected_abi_id,
+            canonical_ssa_blake3: expected_root_ssa_blake3,
+            composition_theorem: required_composition_theorem.clone(),
+        },
+    )
+    .map_err(|e| PccElfError::new(e.code, e.message))?;
+    let root_admitted = img
+        .admit_entry(root_entry, &replayed_claim)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    // Final sealed 5-witness admission on ONE immutable `LoaderImage<StaticPvh>` & generation!
+    let admitted_os = AdmittedOsImage::admit_composed_nvme_pvh(
+        &img,
+        &ComposedNvmePvhContract {
+            profile_name: profile.as_str(),
+            expected_boot_entry_vaddr: spec.boot_entry_vaddr,
+            expected_pml4_vaddr: spec.pml4_vaddr,
+            expected_guard_vaddr: spec.guard_vaddr,
+            expected_dossier_blake3: decode_const_hex_32(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3),
+            max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
+            root_entry,
+            expected_child_count: 4,
+        },
+        boot_audit,
+        root_admitted,
+        &certified_graph,
+        &bridge_receipt,
+        &ratchet_verdict,
+    )
+    .map_err(|e| PccElfError::new(e.code, e.message))?;
+
+    let root_entry_summary = ReleaseProfileEntrySummary {
+        entry_symbol: admitted_os.admitted_entries()[0].entry_symbol().to_string(),
+        entry_vaddr: admitted_os.admitted_entries()[0].entry_vaddr(),
+        file_offset: admitted_os.admitted_entries()[0].rx_range().file_offset(),
+        len: admitted_os.admitted_entries()[0].rx_range().len(),
+        range_blake3: bytes_to_hex(&admitted_os.admitted_entries()[0].rx_range().range_blake3()),
+        spec_id: bytes_to_hex(&admitted_os.admitted_entries()[0].spec_id()),
+        contract_id: bytes_to_hex(&admitted_os.admitted_entries()[0].contract_id()),
+        abi_id: bytes_to_hex(&admitted_os.admitted_entries()[0].abi_id()),
+        canonical_ssa_blake3: bytes_to_hex(
+            &admitted_os.admitted_entries()[0].canonical_ssa_blake3(),
+        ),
+        source_observation_model: admitted_os.admitted_entries()[0]
+            .source_observation_model()
+            .to_string(),
+        target_observation_model: admitted_os.admitted_entries()[0]
+            .target_observation_model()
+            .to_string(),
+        composition_theorem: admitted_os.admitted_entries()[0]
+            .composition_theorem_name()
+            .to_string(),
+        live_replayed: true,
+        release_receipt_blake3: Some(root_v2_receipt.receipt_blake3().to_string()),
+    };
+
+    Ok(ReleaseProfileReport {
+        schema: PCC_RELEASE_PROFILE_REPORT_SCHEMA.to_string(),
+        profile: profile.as_str().to_string(),
+        status: "admitted".to_string(),
+        passed: true,
+        admitted: true,
+        live_replayed: true,
+        authority_mode: "live-replayed-admitted-os-image".to_string(),
+        image_blake3: bytes_to_hex(&admitted_os.image_blake3()),
+        image_generation: admitted_os.image_generation(),
+        admitted_os_image_digest: Some(bytes_to_hex(&admitted_os.admitted_image_digest())),
+        boot_audit: boot_summary,
+        total_exec_rx_bytes: admitted_os.total_exec_rx_bytes(),
+        covered_rx_bytes: admitted_os.admitted_rx_union_bytes(),
+        unverified_rx_bytes: admitted_os.unverified_rx_bytes(),
+        max_unverified_rx_bytes: admitted_os.max_unverified_rx_bytes(),
+        entries: vec![root_entry_summary],
+        dossier_blake3: Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3.to_string()),
+        certified_root_graph: Some(summarize_certified_root_graph(&certified_graph)),
+        composed_bridge_audit: Some(bridge_summary),
+        ratchet_verdict: Some(ratchet_summary),
+        child_entries: Some(child_summaries),
+        hardware_assumptions: Some(hw_assumptions),
     })
 }
 
@@ -22331,6 +24721,518 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             true,
         )
         .expect_err("stripping release_receipt from live v2 receipt MUST fail closed in linkset");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn s2_make_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-pcc-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    fn locate_or_build_untrusted_lower_bin_for_test() -> PathBuf {
+        static LOWER_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        LOWER_BIN
+            .get_or_init(|| {
+                if let Ok(explicit) = std::env::var("NOBLE_LOWER_BIN") {
+                    let p = PathBuf::from(explicit);
+                    if p.is_file() {
+                        return p;
+                    }
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(profile_dir) = exe.parent().and_then(Path::parent) {
+                        for cand in [
+                            profile_dir.join("noble-lower"),
+                            profile_dir
+                                .parent()
+                                .unwrap_or(profile_dir)
+                                .join("release")
+                                .join("noble-lower"),
+                        ] {
+                            if cand.is_file() {
+                                return cand;
+                            }
+                        }
+                    }
+                }
+                let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+                let separate_target = std::env::temp_dir().join(format!(
+                    "noble-pcc-s2-w3-test-lower-target-{}",
+                    std::process::id()
+                ));
+                let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+                let status = std::process::Command::new(&cargo_bin)
+                    .current_dir(&repo_root)
+                    .args([
+                        "build",
+                        "--locked",
+                        "--package",
+                        "noble-lower",
+                        "--bin",
+                        "noble-lower",
+                        "--target-dir",
+                    ])
+                    .arg(&separate_target)
+                    .status()
+                    .expect("spawn cargo build --bin noble-lower");
+                assert!(
+                    status.success(),
+                    "failed building untrusted noble-lower test fixture binary"
+                );
+                let built = separate_target.join("debug").join("noble-lower");
+                assert!(
+                    built.is_file(),
+                    "missing built noble-lower at {}",
+                    built.display()
+                );
+                built
+            })
+            .clone()
+    }
+
+    fn build_real_r5_hw_composed_elf_for_test(out_elf: &Path) {
+        let lower_bin = locate_or_build_untrusted_lower_bin_for_test();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = std::process::Command::new(&lower_bin)
+            .current_dir(&repo_root)
+            .args(["build-pure-noble-os", "--r5-hw-composed", "--out"])
+            .arg(out_elf)
+            .output()
+            .expect("spawn noble-lower build-pure-noble-os --r5-hw-composed");
+        assert!(
+            out.status.success(),
+            "noble-lower build-pure-noble-os --r5-hw-composed failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out_elf.is_file(),
+            "expected built --r5-hw-composed ELF at {}",
+            out_elf.display()
+        );
+    }
+
+    #[test]
+    fn s2_composed_four_layer_identity_matches_frozen_dossier_bit_for_bit() {
+        let id = derive_r5_composed_auth_nvme_behavioral_identity();
+        assert_eq!(bytes_to_hex(&id.spec_id), R5_COMPOSED_FROZEN_SPEC_ID);
+        assert_eq!(
+            bytes_to_hex(&id.contract_id),
+            R5_COMPOSED_FROZEN_CONTRACT_ID
+        );
+        assert_eq!(bytes_to_hex(&id.abi_id), R5_COMPOSED_FROZEN_ABI_ID);
+
+        // Compare canonical JSON strings directly against the committed frozen dossier file.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dossier_path =
+            repo_root.join("tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json");
+        let dossier_raw = fs::read_to_string(&dossier_path).expect("read frozen Step 2 dossier");
+        let dossier_val: serde_json::Value =
+            serde_json::from_str(&dossier_raw).expect("parse frozen Step 2 dossier JSON");
+        assert_eq!(
+            dossier_val["spec_canonical_json"].as_str(),
+            Some(id.spec_canonical_json.as_str())
+        );
+        assert_eq!(
+            dossier_val["contract_canonical_json"].as_str(),
+            Some(id.contract_canonical_json.as_str())
+        );
+        assert_eq!(
+            dossier_val["abi_canonical_json"].as_str(),
+            Some(id.abi_canonical_json.as_str())
+        );
+        assert_eq!(
+            dossier_val["dossier"]["dossier_blake3"].as_str(),
+            Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3)
+        );
+
+        // Zero candidate SSA hash and zero target/stack leakage in Layers 1-2.
+        assert!(!id
+            .spec_canonical_json
+            .contains(R5_COMPOSED_ROOT_CANONICAL_SSA_BLAKE3));
+        assert!(!id
+            .contract_canonical_json
+            .contains(R5_COMPOSED_ROOT_CANONICAL_SSA_BLAKE3));
+        assert!(!id.contract_canonical_json.contains("x86_64"));
+        assert!(!id.contract_canonical_json.contains("1536"));
+        assert!(id.abi_canonical_json.contains("\"max_stack_bytes\":1536"));
+
+        // Compiled profile spec uses strictly `CandidatePinPolicy::PinnedCandidate`.
+        let compiled = ReleaseProfile::R5HwComposedAuthorizedNvme.compiled_spec();
+        assert_eq!(compiled.entries.len(), 1);
+        assert_eq!(
+            bytes_to_hex(&compiled.entries[0].expected_spec_id),
+            R5_COMPOSED_FROZEN_SPEC_ID
+        );
+        assert_eq!(
+            bytes_to_hex(&compiled.entries[0].expected_contract_id),
+            R5_COMPOSED_FROZEN_CONTRACT_ID
+        );
+        assert_eq!(
+            bytes_to_hex(&compiled.entries[0].expected_abi_id),
+            R5_COMPOSED_FROZEN_ABI_ID
+        );
+        assert!(matches!(
+            compiled.entries[0].candidate_pin,
+            CandidatePinPolicy::PinnedCandidate {
+                expected_canonical_ssa_blake3: _,
+                expected_artifact_blake3: _,
+            }
+        ));
+    }
+
+    #[test]
+    fn s2_composed_release_profile_static_and_decisive_negative_controls() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = s2_make_temp_dir("s2-w3-composed-profile-neg");
+        let elf_path = tmp.join("r5-hw-composed.elf");
+        build_real_r5_hw_composed_elf_for_test(&elf_path);
+        let real_elf_bytes = fs::read(&elf_path).expect("read built --r5-hw-composed ELF");
+        let root_ssa = repo_root.join(DEFAULT_R5_COMPOSED_ROOT_SSA_PATH);
+        let proof_dir = repo_root.join("verification/gpu-lower/proofs");
+
+        let make_args = |path: PathBuf| VerifyReleaseProfileArgs {
+            profile: ReleaseProfile::R5HwComposedAuthorizedNvme,
+            elf_path: path,
+            require_live_replay: false,
+            ssa_path: Some(root_ssa.clone()),
+            proof_dir: proof_dir.clone(),
+            lean_bin: PathBuf::from(crate::pcc_elf::DEFAULT_LEAN_BIN),
+            olean_dir: None,
+            timeout_ms: 120_000,
+            generation: 1,
+            trust: LeanTrustOptions::default(),
+        };
+
+        // 1. POSITIVE (static mode): passes Verus static PVH boot/PT audit, hardened bridge audit,
+        //    5-node permit-aware OS role check, exact non-padding RX coverage (13,857 B / 6,623 B),
+        //    and dual-gate monotonic ratchet (`58,007 B -> 6,623 B <= 8,192 B`), honestly reporting
+        //    `admitted: false, live_replayed: false` until `--require-live-replay` runs!
+        let report = run_verify_release_profile(&make_args(elf_path.clone()))
+            .expect("real --r5-hw-composed ELF MUST pass static composed release profile check");
+        assert!(report.passed);
+        assert!(!report.admitted);
+        assert!(!report.live_replayed);
+        assert_eq!(report.authority_mode, "static-profile-check-unreplayed");
+        assert_eq!(report.total_exec_rx_bytes, 20_480);
+        assert_eq!(report.covered_rx_bytes, 13_857);
+        assert_eq!(report.unverified_rx_bytes, 6_623);
+        assert_eq!(
+            report.max_unverified_rx_bytes,
+            R5_HW_COMPOSED_MAX_UNVERIFIED_RX_BYTES
+        );
+        assert_eq!(
+            report.dossier_blake3.as_deref(),
+            Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3)
+        );
+        let bridge_sum = report
+            .composed_bridge_audit
+            .as_ref()
+            .expect("composed_bridge_audit present");
+        assert_eq!(bridge_sum.bridge_to_nonroot_subsystem_edges, 0);
+        assert_eq!(bridge_sum.verified_submit_tx_count, 1);
+        assert_eq!(bridge_sum.verified_poll_tx_count, 1);
+        let ratchet_sum = report
+            .ratchet_verdict
+            .as_ref()
+            .expect("ratchet_verdict present");
+        assert_eq!(ratchet_sum.predecessor_unverified_rx_bytes, 58_007);
+        assert_eq!(ratchet_sum.candidate_unverified_rx_bytes, 6_623);
+        assert_eq!(ratchet_sum.delta_vs_predecessor, -51_384);
+        assert!(ratchet_sum.strict_reduction_satisfied);
+
+        // Locate PT_LOAD[0] file offset (`p_vaddr = 0x0020_0000`) via LoaderImage<StaticPvh>.
+        let img = LoaderImage::<StaticPvh>::from_bytes(real_elf_bytes.clone(), 1).unwrap();
+        let bridge_rx = img
+            .rx_range(R5_COMPOSED_BOOT_ENTRY, R5_COMPOSED_BRIDGE_LEN)
+            .unwrap();
+        let bridge_foff = bridge_rx.file_offset() as usize;
+
+        // 2. NEGATIVE CONTROL A (`E_BRIDGE_UNAUTHORIZED_MMIO`):
+        //    Mutate SQ1 doorbell base offset `lea rdx, [rdx + 2*rcx + 0x1000]` -> `0x0014` (NVMe CC)!
+        {
+            let mut mutated = real_elf_bytes.clone();
+            let pattern: [u8; 8] = [0x48, 0x8d, 0x94, 0x4a, 0x00, 0x10, 0x00, 0x00];
+            let pos = mutated[bridge_foff..bridge_foff + R5_COMPOSED_BRIDGE_LEN as usize]
+                .windows(pattern.len())
+                .position(|w| w == pattern)
+                .expect("locate SQ1 doorbell lea instruction in bridge");
+            let imm_off = bridge_foff + pos + 4;
+            mutated[imm_off..imm_off + 4].copy_from_slice(&0x0014u32.to_le_bytes());
+            let bad_path = tmp.join("bad-unauth-mmio.elf");
+            fs::write(&bad_path, &mutated).unwrap();
+            let err = run_verify_release_profile(&make_args(bad_path))
+                .expect_err("unauthorized SQ1 doorbell MMIO offset MUST fail closed");
+            assert_eq!(
+                err.code,
+                crate::bridge_audit::E_BRIDGE_UNAUTHORIZED_MMIO,
+                "expected E_BRIDGE_UNAUTHORIZED_MMIO, got {err}"
+            );
+        }
+
+        // 3. NEGATIVE CONTROL B (`E_BRIDGE_SUBMIT_TX_VIOLATION`):
+        //    Patch SUBMIT status guard `test rax, rax; jne <skip>` (`48 85 c0 0f 85 ...`) -> `nop`s!
+        {
+            let mut mutated = real_elf_bytes.clone();
+            // Unique sequence inside SUBMIT helper: `call 0x201000; test rax, rax; jne` followed by `mov esi, 0x20e000; mov ebx, [rsi+0x70]`.
+            let submit_sig: [u8; 11] = [
+                0x48, 0x85, 0xc0, 0x0f, 0x85, 0xad, 0x00, 0x00, 0x00, 0xbe, 0x00,
+            ];
+            let pos = mutated[bridge_foff..bridge_foff + R5_COMPOSED_BRIDGE_LEN as usize]
+                .windows(submit_sig.len())
+                .position(|w| w == submit_sig)
+                .expect("locate SUBMIT test rax,rax; jne instruction in bridge");
+            let jnz_off = bridge_foff + pos + 3;
+            mutated[jnz_off..jnz_off + 6].fill(0x90);
+            let bad_path = tmp.join("bad-submit-jnz-nop.elf");
+            fs::write(&bad_path, &mutated).unwrap();
+            let err = run_verify_release_profile(&make_args(bad_path))
+                .expect_err("SUBMIT jnz->nop bypass MUST fail closed");
+            assert_eq!(
+                err.code,
+                crate::bridge_audit::E_BRIDGE_SUBMIT_TX_VIOLATION,
+                "expected E_BRIDGE_SUBMIT_TX_VIOLATION, got {err}"
+            );
+        }
+
+        // 4. NEGATIVE CONTROL C (`E_BRIDGE_DIRECT_SUBSYSTEM_CALL`):
+        //    Retarget a bridge `call 0x201000` directly to non-root child `os_nvme_queue_v2_exec`
+        //    (`0x0020_3880`)!
+        {
+            let mut mutated = real_elf_bytes.clone();
+            let runtime_len =
+                R5_COMPOSED_BOOT_ENTRY + R5_COMPOSED_BRIDGE_LEN - R5_COMPOSED_RUNTIME_LOOP_ENTRY_VADDR;
+            let runtime_rx = img
+                .rx_range(R5_COMPOSED_RUNTIME_LOOP_ENTRY_VADDR, runtime_len)
+                .unwrap();
+            let call_sites = crate::bridge_audit::decode_direct_call_rel32_sites(&img, &runtime_rx)
+                .expect("decode 64-bit runtime bridge call sites");
+            let root_call = call_sites
+                .iter()
+                .find(|s| s.target_vaddr == R5_COMPOSED_ROOT_VADDR)
+                .expect("find bridge call to os_step_vaddr");
+            let disp_foff = bridge_foff + (root_call.call_insn_vaddr - R5_COMPOSED_BOOT_ENTRY) as usize + 1;
+            let evil_disp = (R5_COMPOSED_NVME_QUEUE_V2_VADDR as i64 - root_call.next_vaddr as i64) as i32;
+            mutated[disp_foff..disp_foff + 4].copy_from_slice(&evil_disp.to_le_bytes());
+            let bad_path = tmp.join("bad-direct-subsystem-call.elf");
+            fs::write(&bad_path, &mutated).unwrap();
+            let err = run_verify_release_profile(&make_args(bad_path))
+                .expect_err("direct bridge->non-root subsystem call MUST fail closed");
+            assert_eq!(
+                err.code,
+                crate::bridge_audit::E_BRIDGE_DIRECT_SUBSYSTEM_CALL,
+                "expected E_BRIDGE_DIRECT_SUBSYSTEM_CALL, got {err}"
+            );
+        }
+
+        // 5. NEGATIVE CONTROL D (`E_LOADER_RANGE_BLAKE3_MISMATCH`):
+        //    Flip 1 bit inside the linked root ELF range `[0x0020_1000..+13891)`!
+        {
+            let mut mutated = real_elf_bytes.clone();
+            let root_rx = img
+                .rx_range(R5_COMPOSED_ROOT_VADDR, R5_COMPOSED_ROOT_LINKED_LEN)
+                .unwrap();
+            let flip_off = root_rx.file_offset() as usize + 17;
+            mutated[flip_off] ^= 0x01;
+            let bad_path = tmp.join("bad-root-1bit.elf");
+            fs::write(&bad_path, &mutated).unwrap();
+            let err = run_verify_release_profile(&make_args(bad_path))
+                .expect_err("1-bit tamper inside linked root MUST fail closed");
+            assert_eq!(
+                err.code, E_LOADER_RANGE_BLAKE3_MISMATCH,
+                "expected E_LOADER_RANGE_BLAKE3_MISMATCH, got {err}"
+            );
+        }
+
+        // 6. NEGATIVE CONTROL E (`E_RATCHET_CEILING_EXCEEDED`):
+        //    Frozen absolute ceiling `6,622 B` (< measured `6,623 B`), separate from predecessor `58,007 B`!
+        {
+            let pred = compiled_r5_hw_predecessor_baseline();
+            let pol = RatchetPolicy {
+                profile_id: ReleaseProfile::R5HwComposedAuthorizedNvme.as_str().to_string(),
+                frozen_ceiling: 6_622,
+                require_strict_reduction: true,
+                expected_predecessor_baseline_blake3: pred.baseline_blake3,
+            };
+            let spec = ReleaseProfile::R5HwComposedAuthorizedNvme.compiled_spec();
+            let err = run_verify_composed_nvme_profile_with_ratchet_override(
+                &make_args(elf_path.clone()),
+                &spec,
+                ComposedRatchetTestOverride {
+                    predecessor: pred,
+                    policy: pol,
+                },
+            )
+            .expect_err("frozen absolute ceiling breach MUST fail closed");
+            assert_eq!(
+                err.code,
+                crate::bridge_audit::E_RATCHET_CEILING_EXCEEDED,
+                "expected E_RATCHET_CEILING_EXCEEDED, got {err}"
+            );
+        }
+
+        // 7. NEGATIVE CONTROL F (`E_RATCHET_UNVERIFIED_RX_REGRESSION` AND `E_RATCHET_STRICT_REDUCTION_REQUIRED`):
+        //    Predecessor strictly lower (`6,622 B`) -> regression; predecessor equal (`6,623 B`) -> strict reduction required!
+        for (pred_unverified, expected_code) in [
+            (
+                6_622u64,
+                crate::bridge_audit::E_RATCHET_UNVERIFIED_RX_REGRESSION,
+            ),
+            (
+                6_623u64,
+                crate::bridge_audit::E_RATCHET_STRICT_REDUCTION_REQUIRED,
+            ),
+        ] {
+            let mut pred = compiled_r5_hw_predecessor_baseline();
+            pred.unverified_rx_bytes = pred_unverified;
+            pred.proven_body_bytes = pred.total_exec_mapped_bytes - pred_unverified;
+            pred.baseline_blake3 = PredecessorBaseline::compute_digest(
+                &pred.profile_id,
+                &pred.predecessor_image_blake3,
+                &pred.predecessor_witness_blake3,
+                pred.total_exec_mapped_bytes,
+                pred.proven_body_bytes,
+                pred.unverified_rx_bytes,
+                pred.bridge_to_nonroot_subsystem_edges,
+            );
+            let pol = RatchetPolicy {
+                profile_id: pred.profile_id.clone(),
+                frozen_ceiling: R5_HW_COMPOSED_MAX_UNVERIFIED_RX_BYTES,
+                require_strict_reduction: true,
+                expected_predecessor_baseline_blake3: pred.baseline_blake3,
+            };
+            let spec = ReleaseProfile::R5HwComposedAuthorizedNvme.compiled_spec();
+            let err = run_verify_composed_nvme_profile_with_ratchet_override(
+                &make_args(elf_path.clone()),
+                &spec,
+                ComposedRatchetTestOverride {
+                    predecessor: pred,
+                    policy: pol,
+                },
+            )
+            .expect_err("predecessor regression / non-strict-reduction MUST fail closed");
+            assert_eq!(err.code, expected_code, "expected {expected_code}, got {err}");
+        }
+
+        // 8. NEGATIVE CONTROL G (Component `.so` strict separation from shipping PVH):
+        //    Verify `ClaimRegistry` keeps `x86_64-sysv-component-so` disjoint from `x86_64-sysv-pvh`
+        //    and `CandidatePinPolicy::BehavioralContractOnly` fails closed!
+        {
+            let mut beh_spec = ReleaseProfile::R5HwComposedAuthorizedNvme.compiled_spec();
+            beh_spec.entries[0].candidate_pin = CandidatePinPolicy::BehavioralContractOnly;
+            let err_beh = run_verify_release_profile_with_spec(
+                &make_args(elf_path.clone()),
+                &beh_spec,
+            )
+            .expect_err("BehavioralContractOnly MUST fail closed on composed profile");
+            assert_eq!(err_beh.code, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
+    fn s2_live_r5_composed_authorized_nvme_triple_kernel_admission_and_revalidation() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = s2_make_temp_dir("s2-w3-live-composed-admission");
+        let elf_path = tmp.join("r5-hw-composed-live.elf");
+        build_real_r5_hw_composed_elf_for_test(&elf_path);
+
+        let olean_dir = std::env::var("NOBLE_S2_WARM_OLEAN_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+
+        let args = VerifyReleaseProfileArgs {
+            profile: ReleaseProfile::R5HwComposedAuthorizedNvme,
+            elf_path: elf_path.clone(),
+            require_live_replay: true,
+            ssa_path: Some(repo_root.join(DEFAULT_R5_COMPOSED_ROOT_SSA_PATH)),
+            proof_dir: repo_root.join("verification/gpu-lower/proofs"),
+            lean_bin: PathBuf::from(crate::pcc_elf::DEFAULT_LEAN_BIN),
+            olean_dir,
+            timeout_ms: 480_000,
+            generation: 42,
+            trust: LeanTrustOptions::default(),
+        };
+
+        let report = run_verify_release_profile(&args)
+            .expect("live triple-kernel Step 2 composed authorized NVMe release admission MUST succeed");
+
+        assert!(report.passed);
+        assert!(report.admitted);
+        assert!(report.live_replayed);
+        assert_eq!(report.status, "admitted");
+        assert_eq!(report.authority_mode, "live-replayed-admitted-os-image");
+        assert!(report.admitted_os_image_digest.is_some());
+        assert_eq!(report.total_exec_rx_bytes, 20_480);
+        assert_eq!(report.covered_rx_bytes, 13_857);
+        assert_eq!(report.unverified_rx_bytes, 6_623);
+        assert_eq!(
+            report.max_unverified_rx_bytes,
+            R5_HW_COMPOSED_MAX_UNVERIFIED_RX_BYTES
+        );
+        assert_eq!(
+            report.dossier_blake3.as_deref(),
+            Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3)
+        );
+        assert_eq!(report.entries.len(), 1);
+        assert!(report.entries[0].live_replayed);
+        assert!(report.entries[0].release_receipt_blake3.is_some());
+        assert_eq!(
+            report.entries[0].composition_theorem,
+            COMPOSED_NVME_AUTH_E2E_THEOREM
+        );
+
+        let graph = report
+            .certified_root_graph
+            .as_ref()
+            .expect("live report MUST carry certified_root_graph");
+        assert!(graph.admitted);
+        assert_eq!(graph.node_count, 5);
+        assert_eq!(graph.edge_count, 14);
+        assert_eq!(graph.verified_three_way_sites, 14);
+        assert_eq!(graph.required_services_verified, 4);
+        assert_eq!(graph.proven_body_union_bytes, 13_857);
+        assert_eq!(graph.root_padding_bytes, 34);
+        assert_eq!(graph.root_peak_stack_bytes, 1_112);
+
+        let bridge = report
+            .composed_bridge_audit
+            .as_ref()
+            .expect("live report MUST carry composed_bridge_audit");
+        assert_eq!(bridge.bridge_to_nonroot_subsystem_edges, 0);
+        assert_eq!(bridge.verified_submit_tx_count, 1);
+        assert_eq!(bridge.verified_poll_tx_count, 1);
+
+        let ratchet = report
+            .ratchet_verdict
+            .as_ref()
+            .expect("live report MUST carry ratchet_verdict");
+        assert_eq!(ratchet.predecessor_unverified_rx_bytes, 58_007);
+        assert_eq!(ratchet.candidate_unverified_rx_bytes, 6_623);
+        assert_eq!(ratchet.delta_vs_predecessor, -51_384);
+        assert!(ratchet.strict_reduction_satisfied);
+
+        let children = report
+            .child_entries
+            .as_ref()
+            .expect("live report MUST carry 4 live child entries");
+        assert_eq!(children.len(), 4);
+        for c in children {
+            assert!(c.live_replayed);
+            assert!(c.release_receipt_blake3.is_some());
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

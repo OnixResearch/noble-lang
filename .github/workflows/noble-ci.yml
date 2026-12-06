@@ -144,10 +144,11 @@ jobs:
       - name: Run Spec Dossier verification suite
         run: bun tools/noble-spec-dossier/verify-spec-dossier.mjs
 
-      - name: Enforce R5 NVMe Dual-Spec Dossier v1 & v2 freeze & 100% mutation kill-rate gates
+      - name: Enforce R5 NVMe & Step 2 Composed Auth NVMe Dual-Spec Dossier freeze & 100% mutation kill-rate gates
         run: |
           bun tools/noble-spec-dossier/freeze-r5-nvme-dossier.mjs --check-only
           bun tools/noble-spec-dossier/freeze-r5-nvme-dossier-v2.mjs --check-only
+          bun tools/noble-spec-dossier/freeze-r5-composed-auth-nvme-dossier.mjs --check-only
 
       - name: Run D2 Linkset Solver verification suite (live JS<->Rust noble-pcc interop)
         env:
@@ -274,7 +275,7 @@ jobs:
   connected-pcc-live-replay-gate:
     name: Mandatory Pinned Lean 4.35 + nanoda_bin + con-ron + leanchecker-paranoid Live PCC Gates
     runs-on: [self-hosted, linux, x64, nix]
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
@@ -286,14 +287,59 @@ jobs:
       - name: Build release noble-pcc and noble-lower binaries from exact commit
         run: cargo build --locked --release --bin noble-pcc --bin noble-lower
 
-      - name: Enforce R5 NVMe Dual-Spec Dossier v2 freeze & 100% mutation kill-rate gate
-        run: bun tools/noble-spec-dossier/freeze-r5-nvme-dossier-v2.mjs --check-only
+      - name: Enforce R5 NVMe v2 & Step 2 Composed Auth NVMe Dual-Spec Dossier freeze & 100% mutation kill-rate gates
+        run: |
+          bun tools/noble-spec-dossier/freeze-r5-nvme-dossier-v2.mjs --check-only
+          bun tools/noble-spec-dossier/freeze-r5-composed-auth-nvme-dossier.mjs --check-only
 
-      - name: Execute mandatory live triple-kernel connected NVMe admission + same-byte generic refusal
+      - name: Execute mandatory live triple-kernel connected NVMe + Step 2 composed admission + post-admission QEMU KVM ObservedRun (zero silent skip)
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
-        run: bun scripts/verify-release-claims.mjs --check-only --live-replay
+        run: |
+          set -euo pipefail
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          ADMITTED_ELF="$WORK_DIR/r5-hw-composed-admitted.elf"
+          ADMISSION_JSON="$WORK_DIR/r5-hw-composed-admission.json"
+          KVM_JSON="$WORK_DIR/r5-hw-composed-kvm-observed.json"
+          bun scripts/verify-release-claims.mjs \
+            --check-only \
+            --live-replay \
+            --out-admitted-composed-elf "$ADMITTED_ELF" \
+            --out-admitted-composed-json "$ADMISSION_JSON"
+          bun -e '
+            import assert from "node:assert/strict";
+            import fs from "node:fs";
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            assert.equal(r.passed, true);
+            assert.equal(r.admitted, true);
+            assert.equal(r.live_replayed, true);
+            assert.equal(r.unverified_rx_bytes, 6623);
+          ' "$ADMISSION_JSON"
+          bash scripts/test-r5-composed-nvme-kvm.sh --elf "$ADMITTED_ELF" --out-json "$KVM_JSON"
+          bun -e '
+            import assert from "node:assert/strict";
+            import crypto from "node:crypto";
+            import fs from "node:fs";
+            import { blake3Bytes, bytesToHex } from "./tools/noble-spec-dossier/blake3.mjs";
+            const adm = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const kvm = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+            const elfBytes = fs.readFileSync(process.argv[3]);
+            const expectedSha256 = crypto.createHash("sha256").update(elfBytes).digest("hex");
+            const expectedBlake3 = bytesToHex(blake3Bytes(new Uint8Array(elfBytes)));
+            assert.equal(kvm.passed, true);
+            assert.equal(kvm.evidence_class, "ObservedRun");
+            assert.equal(adm.image_blake3, expectedBlake3);
+            assert.equal(kvm.elf_sha256, expectedSha256);
+            if (kvm.elf_blake3 !== null) {
+              assert.equal(kvm.elf_blake3, adm.image_blake3);
+            }
+            assert.equal(kvm.qemu_exit_code, 0);
+            assert.equal(kvm.qemu_trace_sq1_doorbell_count, 1);
+            assert.equal(kvm.qemu_trace_cq1_doorbell_count, 1);
+            console.log("PASS: post-admission ObservedRun QEMU KVM verified on exact admitted ELF", adm.image_blake3);
+          ' "$ADMISSION_JSON" "$KVM_JSON" "$ADMITTED_ELF"
 
       - name: Execute EVERY mandatory pinned Nix Lean 4.35 triple-kernel ignored test by exact name (zero silent skips)
         env:
@@ -320,6 +366,7 @@ jobs:
           run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_os_step_root_composed_e2e_triple_kernel
           run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_sw_import_id_e2e_triple_kernel_and_cli_v2_revalidation
           run_exact_ignored pcc_report::tests::s1_live_producer_to_pcc_report_and_linkset_v2_leaf_roundtrip
+          run_exact_ignored pcc_report::tests::s2_live_r5_composed_authorized_nvme_triple_kernel_admission_and_revalidation
 
       - name: Execute mandatory 6,000-call PROT_NONE guarded silicon differential parity test on self-hosted silicon
         run: |

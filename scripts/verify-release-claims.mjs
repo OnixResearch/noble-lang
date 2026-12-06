@@ -49,18 +49,47 @@ const OLEAN_DIR =
   OLEAN_DIR_IDX >= 0 && OLEAN_DIR_IDX + 1 < process.argv.length
     ? process.argv[OLEAN_DIR_IDX + 1]
     : process.env.NOBLE_OLEAN_DIR || null;
+const OUT_ADMITTED_COMPOSED_ELF_IDX = process.argv.indexOf("--out-admitted-composed-elf");
+const OUT_ADMITTED_COMPOSED_ELF =
+  OUT_ADMITTED_COMPOSED_ELF_IDX >= 0 && OUT_ADMITTED_COMPOSED_ELF_IDX + 1 < process.argv.length
+    ? process.argv[OUT_ADMITTED_COMPOSED_ELF_IDX + 1]
+    : null;
+const OUT_ADMITTED_COMPOSED_JSON_IDX = process.argv.indexOf("--out-admitted-composed-json");
+const OUT_ADMITTED_COMPOSED_JSON =
+  OUT_ADMITTED_COMPOSED_JSON_IDX >= 0 && OUT_ADMITTED_COMPOSED_JSON_IDX + 1 < process.argv.length
+    ? process.argv[OUT_ADMITTED_COMPOSED_JSON_IDX + 1]
+    : null;
 const LEDGER_RELPATH = "docs/vault/06-generated-release-claim-ledger.adoc";
 const LEDGER_PATH = path.join(REPO_ROOT, LEDGER_RELPATH);
 const FROZEN_NVME_DOSSIER_RELPATH =
   "tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v2.json";
 const FROZEN_NVME_DOSSIER_SCRIPT_RELPATH =
   "tools/noble-spec-dossier/freeze-r5-nvme-dossier-v2.mjs";
+const FROZEN_COMPOSED_DOSSIER_RELPATH =
+  "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json";
+const FROZEN_COMPOSED_DOSSIER_SCRIPT_RELPATH =
+  "tools/noble-spec-dossier/freeze-r5-composed-auth-nvme-dossier.mjs";
 
 const FROZEN_NVME_IDENTITY = {
   dossierBlake3: "cbb80cca9347b220a33606cfdf9390f16c19405f34b5699667fc465fd5a2d1e8",
   specId: "c6ddf13168995553b55ae51849b2ed0fefacbdfde633349144968942e61e3d5d",
   contractId: "47fca442e661624dec3463cad5589734e4177e0ce73fccc0d32692d0b2361b01",
   abiId: "e9c879bbe3bf1d63deaa09833150caff745ad702b8083b63b2db3401d2106fae",
+};
+
+const FROZEN_COMPOSED_IDENTITY = {
+  dossierBlake3: "c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6",
+  specId: "1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f",
+  contractId: "02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a",
+  abiId: "ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99",
+  rootSymbol: "os_step_root_nvme_auth_exec",
+  rootVaddr: 0x00201000,
+  rootFileOffset: 8192,
+  rootLinkedLen: 13891,
+  rootProvenBodyUnion: 13857,
+  rootPaddingBytes: 34,
+  rootArtifactBlake3: "9b009dccdce94dd159413b9f3f9ee94bf67ae81e750ae7cc2349de9e38c887dd",
+  compositionTheorem: "consumer_composed_nvme_auth_e2e_sound",
 };
 
 const CLAIM_RECORD_DOMAIN = "noble-claim-record/v2";
@@ -446,8 +475,32 @@ function verifyBehavioralIdentityVectors(nxNvme, p2bGpu) {
   assert.ok(!gpuContract.canonical_json.includes("x86_64"));
   assert.ok(!gpuContract.canonical_json.includes("872"));
 
+  // 0C: Independently check frozen Step 2 Composed Authorized NVMe Dossier read-only via `--check-only`
+  const composedDossierCheckRes = runCmd(
+    process.execPath,
+    [path.join(REPO_ROOT, FROZEN_COMPOSED_DOSSIER_SCRIPT_RELPATH), "--check-only"],
+    { label: `bun ${FROZEN_COMPOSED_DOSSIER_SCRIPT_RELPATH} --check-only` }
+  );
+  const frozenComposedDossierCheck = JSON.parse(composedDossierCheckRes.stdout);
+  assert.equal(frozenComposedDossierCheck.status, "ok");
+  assert.equal(frozenComposedDossierCheck.mode, "check-only");
+  assert.equal(frozenComposedDossierCheck.dossier_blake3, FROZEN_COMPOSED_IDENTITY.dossierBlake3);
+  assert.equal(frozenComposedDossierCheck.spec_id, FROZEN_COMPOSED_IDENTITY.specId);
+  assert.equal(frozenComposedDossierCheck.contract_id, FROZEN_COMPOSED_IDENTITY.contractId);
+  assert.equal(frozenComposedDossierCheck.abi_id, FROZEN_COMPOSED_IDENTITY.abiId);
+  assert.equal(frozenComposedDossierCheck.mutation_kill_rate, 1);
+
+  const frozenComposedArtifact = readReceipt(FROZEN_COMPOSED_DOSSIER_RELPATH);
+  assert.equal(frozenComposedArtifact.schema, "noble-frozen-spec-dossier-artifact/v2");
+  assert.equal(frozenComposedArtifact.dossier.frozen, true);
+  assert.equal(
+    frozenComposedArtifact.dossier.dossier_blake3,
+    FROZEN_COMPOSED_IDENTITY.dossierBlake3
+  );
+
   return {
     frozenDossierCheck,
+    frozenComposedDossierCheck,
     nvmeSpecId: nvmeSpec.spec_id,
     nvmeContractId: nvmeContract.contract_id,
     nvmeAbiId: nvmeAbi.abi_id,
@@ -465,6 +518,7 @@ function main() {
   const p2bGpu = readReceipt("verification/gpu-lower/receipts/p2b-gpu-ipc-napi-specs-receipt.json");
   const {
     frozenDossierCheck,
+    frozenComposedDossierCheck,
     nvmeSpecId,
     nvmeContractId,
     nvmeAbiId,
@@ -736,6 +790,139 @@ function main() {
         admitted_os_image_digest: livePosReport.admitted_os_image_digest,
         release_receipt_blake3: livePosReport.entries[0].release_receipt_blake3,
         generic_identical_bytes_neg_control: "E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE",
+      };
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 1G: Step 2 Composed Authorized NVMe (`--r5-hw-composed` + `r5-hw-composed-authorized-nvme`)
+    // -------------------------------------------------------------------------
+    const composedElfPath = OUT_ADMITTED_COMPOSED_ELF
+      ? path.resolve(OUT_ADMITTED_COMPOSED_ELF)
+      : path.join(tmpDir, "pure-noble-os-r5-hw-composed.elf");
+    runCmd(nobleLowerBin, ["build-pure-noble-os", "--r5-hw-composed", "--out", composedElfPath], {
+      label: "noble-lower build-pure-noble-os --r5-hw-composed",
+    });
+
+    const composedStaticRes = runCmd(
+      noblePccBin,
+      [
+        "verify-release-profile",
+        "--profile",
+        "r5-hw-composed-authorized-nvme",
+        "--elf",
+        composedElfPath,
+      ],
+      { label: "noble-pcc verify-release-profile --profile r5-hw-composed-authorized-nvme (static)" }
+    );
+    const composedStaticReport = JSON.parse(composedStaticRes.stdout);
+    assert.equal(composedStaticReport.passed, true);
+    assert.equal(composedStaticReport.profile, "r5-hw-composed-authorized-nvme");
+    assert.equal(composedStaticReport.admitted, false);
+    assert.equal(composedStaticReport.live_replayed, false);
+    assert.equal(composedStaticReport.authority_mode, "static-profile-check-unreplayed");
+    assert.equal(composedStaticReport.dossier_blake3, FROZEN_COMPOSED_IDENTITY.dossierBlake3);
+    assert.equal(composedStaticReport.total_exec_rx_bytes, 20480);
+    assert.equal(composedStaticReport.covered_rx_bytes, FROZEN_COMPOSED_IDENTITY.rootProvenBodyUnion);
+    assert.equal(composedStaticReport.unverified_rx_bytes, 6623);
+    assert.equal(composedStaticReport.max_unverified_rx_bytes, 8192);
+    assert.equal(composedStaticReport.composed_bridge_audit.bridge_to_nonroot_subsystem_edges, 0);
+    assert.equal(composedStaticReport.composed_bridge_audit.verified_submit_tx_count, 1);
+    assert.equal(composedStaticReport.composed_bridge_audit.verified_poll_tx_count, 1);
+    assert.equal(composedStaticReport.ratchet_verdict.predecessor_unverified_rx_bytes, 58007);
+    assert.equal(composedStaticReport.ratchet_verdict.candidate_unverified_rx_bytes, 6623);
+    assert.equal(composedStaticReport.ratchet_verdict.delta_vs_predecessor, -51384);
+    assert.equal(composedStaticReport.ratchet_verdict.strict_reduction_satisfied, true);
+    assert.equal(composedStaticReport.entries.length, 1);
+    assert.equal(composedStaticReport.entries[0].entry_symbol, FROZEN_COMPOSED_IDENTITY.rootSymbol);
+    assert.equal(composedStaticReport.entries[0].range_blake3, FROZEN_COMPOSED_IDENTITY.rootArtifactBlake3);
+    assert.equal(composedStaticReport.entries[0].spec_id, FROZEN_COMPOSED_IDENTITY.specId);
+    assert.equal(composedStaticReport.entries[0].contract_id, FROZEN_COMPOSED_IDENTITY.contractId);
+    assert.equal(composedStaticReport.entries[0].abi_id, FROZEN_COMPOSED_IDENTITY.abiId);
+
+    // 1-bit tamper inside linked composed root `[0x0020_1000..+13891)` -> E_LOADER_RANGE_BLAKE3_MISMATCH
+    const composedTamperPath = path.join(tmpDir, "pure-noble-os-r5-hw-composed-tampered.elf");
+    const composedBytes = new Uint8Array(fs.readFileSync(composedElfPath));
+    composedBytes[FROZEN_COMPOSED_IDENTITY.rootFileOffset + 17] ^= 0x01;
+    fs.writeFileSync(composedTamperPath, composedBytes);
+    const composedTamperRes = runCmd(
+      noblePccBin,
+      [
+        "verify-release-profile",
+        "--profile",
+        "r5-hw-composed-authorized-nvme",
+        "--elf",
+        composedTamperPath,
+      ],
+      {
+        expectFailure: true,
+        label: "negative control: 1-bit tampered --r5-hw-composed root ELF",
+      }
+    );
+    assert.ok(
+      (composedTamperRes.stdout + composedTamperRes.stderr).includes(
+        "E_LOADER_RANGE_BLAKE3_MISMATCH"
+      ),
+      "1-bit tampered --r5-hw-composed root MUST fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH"
+    );
+
+    let composedLiveSummary = null;
+    if (LIVE_REPLAY) {
+      const oleanArgs = OLEAN_DIR ? ["--olean-dir", OLEAN_DIR] : [];
+      const composedLiveRes = runCmd(
+        noblePccBin,
+        [
+          "verify-release-profile",
+          "--profile",
+          "r5-hw-composed-authorized-nvme",
+          "--elf",
+          composedElfPath,
+          "--require-live-replay",
+          ...oleanArgs,
+        ],
+        {
+          label: "live replay positive control: verify-release-profile --profile r5-hw-composed-authorized-nvme --require-live-replay",
+        }
+      );
+      const composedLiveReport = JSON.parse(composedLiveRes.stdout);
+      assert.equal(composedLiveReport.passed, true);
+      assert.equal(composedLiveReport.admitted, true);
+      assert.equal(composedLiveReport.live_replayed, true);
+      assert.equal(composedLiveReport.authority_mode, "live-replayed-admitted-os-image");
+      assert.match(composedLiveReport.admitted_os_image_digest, /^[0-9a-f]{64}$/);
+      assert.equal(composedLiveReport.total_exec_rx_bytes, 20480);
+      assert.equal(composedLiveReport.covered_rx_bytes, FROZEN_COMPOSED_IDENTITY.rootProvenBodyUnion);
+      assert.equal(composedLiveReport.unverified_rx_bytes, 6623);
+      assert.equal(composedLiveReport.certified_root_graph.admitted, true);
+      assert.equal(composedLiveReport.certified_root_graph.node_count, 5);
+      assert.equal(composedLiveReport.certified_root_graph.edge_count, 14);
+      assert.equal(composedLiveReport.certified_root_graph.verified_three_way_sites, 14);
+      assert.equal(composedLiveReport.certified_root_graph.required_services_verified, 4);
+      assert.equal(
+        composedLiveReport.certified_root_graph.proven_body_union_bytes,
+        FROZEN_COMPOSED_IDENTITY.rootProvenBodyUnion
+      );
+      assert.equal(
+        composedLiveReport.certified_root_graph.root_padding_bytes,
+        FROZEN_COMPOSED_IDENTITY.rootPaddingBytes
+      );
+      assert.equal(composedLiveReport.child_entries.length, 4);
+      for (const child of composedLiveReport.child_entries) {
+        assert.equal(child.live_replayed, true);
+        assert.match(child.release_receipt_blake3, /^[0-9a-f]{64}$/);
+      }
+      if (OUT_ADMITTED_COMPOSED_JSON) {
+        fs.writeFileSync(
+          path.resolve(OUT_ADMITTED_COMPOSED_JSON),
+          JSON.stringify(composedLiveReport, null, 2) + "\n"
+        );
+      }
+      composedLiveSummary = {
+        admitted: composedLiveReport.admitted,
+        admitted_os_image_digest: composedLiveReport.admitted_os_image_digest,
+        root_release_receipt_blake3: composedLiveReport.entries[0].release_receipt_blake3,
+        certified_root_graph_blake3: composedLiveReport.certified_root_graph.graph_blake3,
+        composed_bridge_receipt_blake3: composedLiveReport.composed_bridge_audit.receipt_blake3,
+        ratchet_verdict_blake3: composedLiveReport.ratchet_verdict.verdict_blake3,
       };
     }
 
@@ -1139,6 +1326,24 @@ function main() {
             live_replay: liveReplaySummary,
           },
           stage1_pvh_entries_verified: 2,
+          stage1_composed_authorized_nvme: {
+            dossier_blake3: frozenComposedDossierCheck.dossier_blake3,
+            spec_id: FROZEN_COMPOSED_IDENTITY.specId,
+            contract_id: FROZEN_COMPOSED_IDENTITY.contractId,
+            abi_id: FROZEN_COMPOSED_IDENTITY.abiId,
+            dual_spec_cases: frozenComposedDossierCheck.dual_spec_cases,
+            mutation_kill_rate: frozenComposedDossierCheck.mutation_kill_rate,
+            image_blake3: composedStaticReport.image_blake3,
+            total_exec_rx_bytes: composedStaticReport.total_exec_rx_bytes,
+            covered_rx_bytes: composedStaticReport.covered_rx_bytes,
+            unverified_rx_bytes: composedStaticReport.unverified_rx_bytes,
+            max_unverified_rx_bytes: composedStaticReport.max_unverified_rx_bytes,
+            predecessor_unverified_rx_bytes:
+              composedStaticReport.ratchet_verdict.predecessor_unverified_rx_bytes,
+            delta_vs_predecessor: composedStaticReport.ratchet_verdict.delta_vs_predecessor,
+            tamper_neg_control: "E_LOADER_RANGE_BLAKE3_MISMATCH",
+            live_replay: composedLiveSummary,
+          },
           stage2_claim_counts: {
             provenance: bundleReport.provenance,
             total: bundleReport.total_records,

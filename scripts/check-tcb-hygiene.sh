@@ -62,7 +62,7 @@ import glob, re, sys
 hits = []
 witness_re = re.compile(
     r'#\[derive\(([^)]*Deserialize[^)]*)\)\]\s*(?:#\[[^\]]+\]\s*)*pub\s+(?:struct|enum)\s+'
-    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf|R5BootAudit)[A-Za-z0-9_]*|Release(?:Receipt|Evidence)|FormatValidatedUnreplayed|LoaderImage|RxRange|Admitted(?:Entry|DispatchEntry|OsImage)|ReplayedKernelClaim|BridgeAuditWitness|RatchetVerdict|CertifiedRootGraph|CheckedOsNode|SwImportId)'
+    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf|R5BootAudit)[A-Za-z0-9_]*|Release(?:Receipt|Evidence)|FormatValidatedUnreplayed|LoaderImage|RxRange|Admitted(?:Entry|DispatchEntry|OsImage)|ReplayedKernelClaim|BridgeAuditWitness|ComposedNvmeBridgeReceipt|RatchetVerdict|CertifiedRootGraph|CheckedOsNode|SwImportId)'
 )
 paths = sorted(glob.glob("crates/*/src/**/*.rs", recursive=True))
 if not paths:
@@ -126,6 +126,8 @@ required_files = [
     "verification/gpu-lower/proofs/NobleNvmeConnectedE2E.lean",
     "verification/gpu-lower/proofs/NobleAuthorityInterfaceSem.lean",
     "verification/gpu-lower/proofs/X86_64RegAllocLinkedSem.lean",
+    "verification/gpu-lower/proofs/NobleRegAllocTraceSem.lean",
+    "verification/gpu-lower/proofs/NobleComposedNvmeAuthE2E.lean",
 ]
 hits = []
 for lf in required_files:
