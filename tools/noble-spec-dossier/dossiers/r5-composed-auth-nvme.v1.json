@@ -1,0 +1,1431 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"pure_spec_ast\":{\"arithmetic_width_bits\":64,\"blk_scheme_id\":5,\"counter_difference_semantics\":\"unsigned_wrapping_u64_sub\",\"cqe_status_width_bits\":16,\"decision_table\":[{\"bridge_pre_root_write_footprint\":\"none\",\"cap_check_ok\":false,\"case\":\"bad_event\",\"device_notified\":\"none\",\"guard\":\"event != 3 (outside nvme_event_3_dispatch_only scope)\",\"queue_accepted\":false,\"queue_child_invoked\":false,\"rc\":-2,\"root_nvme_write_footprint\":\"none\"},{\"bridge_pre_root_write_footprint\":\"sub_op==2 ? poll_cqe_16b_slot(cq_head&15) : none\",\"cap_check_ok\":false,\"case\":\"unbooted\",\"device_notified\":\"none\",\"guard\":\"event == 3 && !booted\",\"queue_accepted\":false,\"queue_child_invoked\":false,\"rc\":-30,\"root_nvme_write_footprint\":\"none\"},{\"bridge_pre_root_write_footprint\":\"none\",\"cap_check_ok\":false,\"case\":\"invalid_sub_op\",\"device_notified\":\"none\",\"guard\":\"event == 3 && booted && sub_op not in {1, 2}\",\"queue_accepted\":false,\"queue_child_invoked\":false,\"rc\":-2,\"root_nvme_write_footprint\":\"none\"},{\"bridge_pre_root_write_footprint\":\"sub_op==2 ? poll_cqe_16b_slot(cq_head&15) : none\",\"cap_check_ok\":false,\"case\":\"stale_or_revoked_cap\",\"device_notified\":\"none\",\"guard\":\"!(cap_live && !cap_revoked && cap_slot_valid && req_epoch == cap_epoch && cap_scheme == 5)\",\"queue_accepted\":false,\"queue_child_invoked\":false,\"rc\":-30,\"root_nvme_write_footprint\":\"none\"},{\"bridge_pre_root_write_footprint\":\"none\",\"cap_check_ok\":false,\"case\":\"submit_flush_requires_write\",\"device_notified\":\"none\",\"guard\":\"sub_op == 1 && opcode == 0 && (cap_rights & 2) != 2\",\"queue_accepted\":false,\"queue_child_invoked\":false,\"rc\":-30,\"root_nvme_write_footprint\":\"none\"},{\"bridge_pre_root_write_footprint\":\"sub_op==2 ? poll_cqe_16b_slot(cq_head&15) : none\",\"cap_check_ok\":false,\"case\":\"insufficient_rights\",\"device_notified\":\"none\",\"guard\":\"(cap_rights & req_right) != req_right && !(sub_op == 1 && opcode == 0)\",\"queue_accepted\":false,\"queue_child_invoked\":false,\"rc\":-30,\"root_nvme_write_footprint\":\"none\"},{\"bridge_pre_root_write_footprint\":\"none\",\"cap_check_ok\":true,\"case\":\"submit_bad_cmd\",\"device_notified\":\"none\",\"guard\":\"sub_op == 1 && cap_check_ok && !(opcode in {0,1,2} && nsid == 1 && prp1 % 4096 == 0 && 1 <= nlb <= 8 && slba <= max_lba && nlb <= max_lba - slba)\",\"queue_accepted\":false,\"queue_child_invoked\":true,\"rc\":-95,\"root_nvme_write_footprint\":\"none\"},{\"bridge_pre_root_write_footprint\":\"none\",\"cap_check_ok\":true,\"case\":\"submit_full\",\"device_notified\":\"none\",\"guard\":\"sub_op == 1 && cap_check_ok && valid_cmd && u64_sub(submitted, completed) >= 16\",\"queue_accepted\":false,\"queue_child_invoked\":true,\"rc\":-97,\"root_nvme_write_footprint\":\"none\"},{\"bridge_pre_root_write_footprint\":\"none\",\"cap_check_ok\":true,\"case\":\"submit_accept\",\"device_notified\":\"sq1_tail_doorbell\",\"guard\":\"sub_op == 1 && cap_check_ok && valid_cmd && u64_sub(submitted, completed) < 16\",\"queue_accepted\":true,\"queue_child_invoked\":true,\"rc\":0,\"root_nvme_write_footprint\":\"sqe_64b_slot(sq_tail&15)_and_sq_header\"},{\"bridge_pre_root_write_footprint\":\"poll_cqe_16b_slot(cq_head&15)\",\"cap_check_ok\":true,\"case\":\"poll_stale_cqe\",\"device_notified\":\"none\",\"guard\":\"sub_op == 2 && cap_check_ok && (cqe_status & 1) != cq_phase\",\"queue_accepted\":false,\"queue_child_invoked\":true,\"rc\":1,\"root_nvme_write_footprint\":\"none\"},{\"bridge_pre_root_write_footprint\":\"poll_cqe_16b_slot(cq_head&15)\",\"cap_check_ok\":true,\"case\":\"poll_error_cqe\",\"device_notified\":\"cq1_head_doorbell\",\"guard\":\"sub_op == 2 && cap_check_ok && (cqe_status & 1) == cq_phase && ((cqe_status >> 1) & 0x7fff) != 0\",\"queue_accepted\":true,\"queue_child_invoked\":true,\"rc\":-96,\"root_nvme_write_footprint\":\"cq_header_only\"},{\"bridge_pre_root_write_footprint\":\"poll_cqe_16b_slot(cq_head&15)\",\"cap_check_ok\":true,\"case\":\"poll_ok_sf_zero\",\"device_notified\":\"cq1_head_doorbell\",\"guard\":\"sub_op == 2 && cap_check_ok && (cqe_status & 1) == cq_phase && ((cqe_status >> 1) & 0x7fff) == 0\",\"queue_accepted\":true,\"queue_child_invoked\":true,\"rc\":0,\"root_nvme_write_footprint\":\"cq_header_only\"}],\"dispatch_scope\":\"nvme_event_3_dispatch_only\",\"distinct_observations\":[\"cap_check_ok\",\"queue_child_invoked\",\"queue_accepted\",\"device_notified\",\"bridge_pre_root_write_footprint\",\"root_nvme_write_footprint\"],\"frame_conditions\":{\"denial_preserves_nvme_subarena_from_root_entry\":true,\"poll_cqe_bridge_ingress_scoped_to_16b_slot_before_root_entry\":true,\"poll_cqe_ingress_slot_formula\":\"nvme_state + 1088 + 16 * (cq_head & 15), len=16\",\"unauthorized_path_forbids_sq1_and_cq1_doorbell\":true},\"input_domain_invariants\":{\"cq_phase_range\":\"0_or_1\",\"cqe_status_type\":\"uint16_only_0_to_65535\",\"opcode_type\":\"uint8_integer_only_0_to_255\",\"sq_tail_and_cq_head_range\":\"0_to_15\"},\"nvme_event_id\":3,\"out_of_scope_events_note\":\"event=0 (boot) and event=1 (cap_arena mint/attenuate/revoke) are governed by their separate contracts; any non-3 event supplied to this NVMe dispatch contract resolves to bad_event (-2).\",\"queue_depth_limit\":16,\"right_policy\":{\"poll_sub_op_2\":1,\"submit_opcode_0_flush\":2,\"submit_opcode_1_write\":2,\"submit_opcode_2_read\":1,\"submit_other_opcode_default_right\":1},\"root_entry_symbol\":\"os_step_root_nvme_auth_exec\",\"state_transitions\":{\"all_other_outcomes\":\"state_unchanged_from_root_entry\",\"poll_consumed\":{\"completed_increment\":1,\"completed_next\":\"u64_add(completed, 1)\",\"cq_head_increment\":1,\"cq_head_next\":\"(cq_head + 1) & 15\",\"cq_phase_next\":\"cq_phase ^ (cq_head_next == 0 ? 1 : 0)\",\"outcomes\":[\"poll_error_cqe\",\"poll_ok_sf_zero\"],\"sq_tail_next\":\"sq_tail\",\"submitted_next\":\"submitted\"},\"submit_accept\":{\"completed_next\":\"completed\",\"cq_head_next\":\"cq_head\",\"cq_phase_next\":\"cq_phase\",\"sq_tail_increment\":1,\"sq_tail_next\":\"(sq_tail + 1) & 15\",\"sqe_cdw0\":\"(((submitted & 0xffff) << 16) | opcode) & 0xffffffff\",\"sqe_cdw12\":\"nlb - 1\",\"sqe_nsid\":\"nsid\",\"sqe_prp1\":\"prp1\",\"sqe_slba\":\"slba\",\"sqe_slot\":\"sq_tail & 15\",\"submitted_increment\":1,\"submitted_next\":\"u64_add(submitted, 1)\"}},\"submit_cmd_constraints\":{\"lba_bounds\":\"slba <= max_lba && nlb <= max_lba - slba\",\"nlb_max\":8,\"nlb_min\":1,\"prp1_alignment_bytes\":4096,\"required_nsid\":1,\"valid_opcodes\":[0,1,2]},\"write_layout\":{\"cqe_base_offset\":1088,\"cqe_len_bytes\":16,\"cqe_offset_formula\":\"1088 + 16 * (cq_head & 15), len=16\",\"cqe_ring_slots\":16,\"cqe_stride_bytes\":16,\"sqe_base_offset\":64,\"sqe_len_bytes\":64,\"sqe_offset_formula\":\"64 + 64 * (sq_tail & 15), len=64\",\"sqe_ring_slots\":16,\"sqe_stride_bytes\":64}},\"spec_sem_id\":\"noble-composed-auth-nvme-behavioral-sem/v1\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"os.cap_arena.check_op2_permit_producer\",\"os.nvme.boot_init.event0_only\",\"os.nvme.queue.permit_consumer_arg3\"],\"oom_success_region\":\"no_dynamic_allocation\",\"ownership\":{\"disjoint_buffers\":[[\"world\",\"io\"]],\"frame_preserved_outside\":[\"world[0..16384)\",\"io[0..128)\"],\"memory_effect\":\"ram_only_root_plus_checked_bridge_mmio_and_16b_poll_cqe_ingress\",\"protected_subarenas\":{\"cap_arena\":{\"base\":\"world\",\"len\":2048,\"offset\":0,\"owner\":\"os_cap_arena_exec\"},\"gpu_disp\":{\"base\":\"world\",\"len\":4096,\"offset\":4096,\"owner\":\"os_gpu_compositor_auth_exec\"},\"nvme_state\":{\"base\":\"world\",\"len\":4096,\"offset\":8192,\"owner\":\"os_nvme_queue_exec_and_boot_init\"}}},\"sparse_grades\":{\"bridge_direct_subsystem_edges\":\"zero\",\"direct_mmio_in_root\":\"forbidden\",\"termination\":\"total_bounded_step\"},\"spec_id\":\"1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f\",\"types\":{\"entry_symbol\":\"os_step_root_nvme_auth_exec\",\"params\":[{\"access\":\"writable_ram_partitioned\",\"index\":0,\"kind\":\"buf.u8\",\"min_bytes\":16384,\"name\":\"world\"},{\"access\":\"writable_ram_mailbox\",\"index\":1,\"kind\":\"buf.u8\",\"min_bytes\":128,\"name\":\"io\"},{\"index\":2,\"kind\":\"i64\",\"name\":\"event\"},{\"index\":3,\"kind\":\"i64\",\"name\":\"arg\"}],\"ret\":\"i64\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rflags\",\"rsi\"],\"calling_conv\":\"sysv_amd64_storeworld_4arg_composed_root\",\"contract_id\":\"02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a\",\"max_stack_bytes\":1536,\"target\":\"x86_64-sysv-pvh\"}",
+  "dossier": {
+    "assumption_ledger": [],
+    "capability_manifest": [
+      "os.cap_arena.check_op2_permit_producer",
+      "os.nvme.boot_init.event0_only",
+      "os.nvme.queue.permit_consumer_arg3"
+    ],
+    "decision_table": [
+      {
+        "bridge_pre_root_write_footprint": "none",
+        "cap_check_ok": false,
+        "case": "bad_event",
+        "device_notified": "none",
+        "guard": "event != 3 (outside nvme_event_3_dispatch_only scope)",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -2,
+        "root_nvme_write_footprint": "none"
+      },
+      {
+        "bridge_pre_root_write_footprint": "sub_op==2 ? poll_cqe_16b_slot(cq_head&15) : none",
+        "cap_check_ok": false,
+        "case": "unbooted",
+        "device_notified": "none",
+        "guard": "event == 3 && !booted",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -30,
+        "root_nvme_write_footprint": "none"
+      },
+      {
+        "bridge_pre_root_write_footprint": "none",
+        "cap_check_ok": false,
+        "case": "invalid_sub_op",
+        "device_notified": "none",
+        "guard": "event == 3 && booted && sub_op not in {1, 2}",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -2,
+        "root_nvme_write_footprint": "none"
+      },
+      {
+        "bridge_pre_root_write_footprint": "sub_op==2 ? poll_cqe_16b_slot(cq_head&15) : none",
+        "cap_check_ok": false,
+        "case": "stale_or_revoked_cap",
+        "device_notified": "none",
+        "guard": "!(cap_live && !cap_revoked && cap_slot_valid && req_epoch == cap_epoch && cap_scheme == 5)",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -30,
+        "root_nvme_write_footprint": "none"
+      },
+      {
+        "bridge_pre_root_write_footprint": "none",
+        "cap_check_ok": false,
+        "case": "submit_flush_requires_write",
+        "device_notified": "none",
+        "guard": "sub_op == 1 && opcode == 0 && (cap_rights & 2) != 2",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -30,
+        "root_nvme_write_footprint": "none"
+      },
+      {
+        "bridge_pre_root_write_footprint": "sub_op==2 ? poll_cqe_16b_slot(cq_head&15) : none",
+        "cap_check_ok": false,
+        "case": "insufficient_rights",
+        "device_notified": "none",
+        "guard": "(cap_rights & req_right) != req_right && !(sub_op == 1 && opcode == 0)",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -30,
+        "root_nvme_write_footprint": "none"
+      },
+      {
+        "bridge_pre_root_write_footprint": "none",
+        "cap_check_ok": true,
+        "case": "submit_bad_cmd",
+        "device_notified": "none",
+        "guard": "sub_op == 1 && cap_check_ok && !(opcode in {0,1,2} && nsid == 1 && prp1 % 4096 == 0 && 1 <= nlb <= 8 && slba <= max_lba && nlb <= max_lba - slba)",
+        "queue_accepted": false,
+        "queue_child_invoked": true,
+        "rc": -95,
+        "root_nvme_write_footprint": "none"
+      },
+      {
+        "bridge_pre_root_write_footprint": "none",
+        "cap_check_ok": true,
+        "case": "submit_full",
+        "device_notified": "none",
+        "guard": "sub_op == 1 && cap_check_ok && valid_cmd && u64_sub(submitted, completed) >= 16",
+        "queue_accepted": false,
+        "queue_child_invoked": true,
+        "rc": -97,
+        "root_nvme_write_footprint": "none"
+      },
+      {
+        "bridge_pre_root_write_footprint": "none",
+        "cap_check_ok": true,
+        "case": "submit_accept",
+        "device_notified": "sq1_tail_doorbell",
+        "guard": "sub_op == 1 && cap_check_ok && valid_cmd && u64_sub(submitted, completed) < 16",
+        "queue_accepted": true,
+        "queue_child_invoked": true,
+        "rc": 0,
+        "root_nvme_write_footprint": "sqe_64b_slot(sq_tail&15)_and_sq_header"
+      },
+      {
+        "bridge_pre_root_write_footprint": "poll_cqe_16b_slot(cq_head&15)",
+        "cap_check_ok": true,
+        "case": "poll_stale_cqe",
+        "device_notified": "none",
+        "guard": "sub_op == 2 && cap_check_ok && (cqe_status & 1) != cq_phase",
+        "queue_accepted": false,
+        "queue_child_invoked": true,
+        "rc": 1,
+        "root_nvme_write_footprint": "none"
+      },
+      {
+        "bridge_pre_root_write_footprint": "poll_cqe_16b_slot(cq_head&15)",
+        "cap_check_ok": true,
+        "case": "poll_error_cqe",
+        "device_notified": "cq1_head_doorbell",
+        "guard": "sub_op == 2 && cap_check_ok && (cqe_status & 1) == cq_phase && ((cqe_status >> 1) & 0x7fff) != 0",
+        "queue_accepted": true,
+        "queue_child_invoked": true,
+        "rc": -96,
+        "root_nvme_write_footprint": "cq_header_only"
+      },
+      {
+        "bridge_pre_root_write_footprint": "poll_cqe_16b_slot(cq_head&15)",
+        "cap_check_ok": true,
+        "case": "poll_ok_sf_zero",
+        "device_notified": "cq1_head_doorbell",
+        "guard": "sub_op == 2 && cap_check_ok && (cqe_status & 1) == cq_phase && ((cqe_status >> 1) & 0x7fff) == 0",
+        "queue_accepted": true,
+        "queue_child_invoked": true,
+        "rc": 0,
+        "root_nvme_write_footprint": "cq_header_only"
+      }
+    ],
+    "dual_spec_agreement": {
+      "agreed": true,
+      "agreement_blake3": "20e0c084e50e6c333def225a5dcc69599e52941481e3f97f9d3d6a7e6dd1f3e2",
+      "cases_checked": 2516,
+      "exhaustive_cases": 16,
+      "outcome_counts": {
+        "bad_event": 331,
+        "insufficient_rights": 324,
+        "invalid_sub_op": 375,
+        "poll_error_cqe": 59,
+        "poll_ok_sf_zero": 54,
+        "poll_stale_cqe": 96,
+        "stale_or_revoked_cap": 725,
+        "submit_accept": 128,
+        "submit_bad_cmd": 30,
+        "submit_flush_requires_write": 65,
+        "submit_full": 48,
+        "unbooted": 281
+      },
+      "random_cases": 2500
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99",
+          "calling_conv": "sysv_amd64_storeworld_4arg_composed_root",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 1536,
+          "target": "x86_64-sysv-pvh"
+        }
+      ],
+      "contract_id": "02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a",
+      "spec_id": "1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f",
+      "spec_sem_id": "noble-composed-auth-nvme-behavioral-sem/v1"
+    },
+    "mutation_kill_summary": {
+      "kill_rate": 1,
+      "killed_count": 12,
+      "results": [
+        {
+          "description": "Allows event=3 submission when booted==false",
+          "id": "M1_bypass_unbooted_check",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "unbooted",
+            "mutant_outcome": "submit_accept",
+            "test_name": "case_01_unbooted",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        },
+        {
+          "description": "Invokes NVMe queue and notifies SQ1 even when cap is revoked",
+          "id": "M2_ignore_revoked_cap_rings_sq1",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "stale_or_revoked_cap",
+            "mutant_outcome": "submit_accept",
+            "test_name": "case_04_revoked_cap",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        },
+        {
+          "description": "Treats opcode=0 (FLUSH) as READ-only instead of requiring WRITE right",
+          "id": "M3_allow_flush_with_read_only_cap",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "submit_flush_requires_write",
+            "mutant_outcome": "submit_accept",
+            "test_name": "case_06_flush_requires_write_denied_with_readonly_cap",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        },
+        {
+          "description": "Allows opcode=1 (WRITE) with READ-only cap",
+          "id": "M4_allow_write_with_read_only_cap",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "insufficient_rights",
+            "mutant_outcome": "submit_accept",
+            "test_name": "case_05_insufficient_rights_write_with_readonly_cap",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        },
+        {
+          "description": "Bridge ignores rc=-97 and still rings sq1_tail_doorbell",
+          "id": "M5_bridge_rings_sq1_on_full_queue_neg97",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "submit_full",
+            "mutant_outcome": "submit_full",
+            "test_name": "case_07c_submit_full_u64_wrap_5_minus_2pow64m11",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        },
+        {
+          "description": "Bridge treats event=4 (QUERY_STATUS) as SQ1 submission",
+          "id": "M6_bridge_rings_sq1_on_bad_event_4",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "bad_event",
+            "mutant_outcome": "bad_event",
+            "test_name": "case_02_bad_event",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        },
+        {
+          "description": "Uses signed subtraction instead of wrapping u64_sub(submitted, completed)",
+          "id": "M7_non_wrapping_u64_inflight_sub",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "submit_full",
+            "mutant_outcome": "submit_accept",
+            "test_name": "case_07c_submit_full_u64_wrap_5_minus_2pow64m11",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        },
+        {
+          "description": "Bridge rings cq1_head_doorbell on stale CQE (rc == 1)",
+          "id": "M8_ring_cq1_on_stale_cqe_rc_1",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "poll_stale_cqe",
+            "mutant_outcome": "poll_stale_cqe",
+            "test_name": "case_09_poll_stale_cqe_no_doorbell",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        },
+        {
+          "description": "Bridge forgets to ring cq1_head_doorbell on consumed error CQE (rc == -96)",
+          "id": "M9_skip_cq1_doorbell_on_error_cqe_neg96",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "poll_error_cqe",
+            "mutant_outcome": "poll_error_cqe",
+            "test_name": "case_10_poll_error_cqe_wrap_completed_u64_and_ring_cq1",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        },
+        {
+          "description": "Bridge forgets to ring cq1_head_doorbell on successful completion (rc == 0)",
+          "id": "M10_skip_cq1_doorbell_on_poll_ok_sf_zero",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "poll_ok_sf_zero",
+            "mutant_outcome": "poll_ok_sf_zero",
+            "test_name": "case_11_poll_ok_sf_zero_wrap_and_ring_cq1",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        },
+        {
+          "description": "Accepts unaligned PRP1 submit command instead of rejecting with submit_bad_cmd (-95)",
+          "id": "M11_accept_malformed_submit_unaligned_prp1",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "submit_bad_cmd",
+            "mutant_outcome": "submit_accept",
+            "test_name": "case_07a_submit_bad_cmd_unaligned_prp1",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        },
+        {
+          "description": "Unauthorized POLL mutates nvme_state header outside the permitted 16B pre-root CQE ingress slot",
+          "id": "M12_poll_denied_writes_outside_16b_cqe_slot",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "stale_or_revoked_cap",
+            "mutant_outcome": "stale_or_revoked_cap",
+            "test_name": "case_06b_poll_denied_preserves_nvme_state_from_root_entry",
+            "violated_clause": "exact_auth_nvme_and_write_footprint_equality"
+          }
+        }
+      ],
+      "total_mutants": 12
+    },
+    "oom_success_region": "no_dynamic_allocation",
+    "oracle_vectors": [
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": false,
+          "device_notified": "none",
+          "outcome": "unbooted",
+          "queue_accepted": false,
+          "queue_child_invoked": false,
+          "rc": -30,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": false,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 3,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "0",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 1,
+          "submitted": "0"
+        },
+        "name": "case_01_unbooted",
+        "vector_blake3": "6e7953888d0e40efa63e2cbffe9ccb64c13de915672ba3f6eed4a5887ca5452b"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": false,
+          "device_notified": "none",
+          "outcome": "bad_event",
+          "queue_accepted": false,
+          "queue_child_invoked": false,
+          "rc": -2,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 3,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "0",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 4,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 1,
+          "submitted": "0"
+        },
+        "name": "case_02_bad_event",
+        "vector_blake3": "cfa5d37999566186b8ba42adb96b1c07bd06c4203cd2d6c47b763c5a7b9b16d9"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": false,
+          "device_notified": "none",
+          "outcome": "invalid_sub_op",
+          "queue_accepted": false,
+          "queue_child_invoked": false,
+          "rc": -2,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 3,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "0",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 9,
+          "submitted": "0"
+        },
+        "name": "case_03_invalid_sub_op",
+        "vector_blake3": "edecf9634d2c670ec51e2effd4a3af7229b43149e4ce08012cc5f5742a757797"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": false,
+          "device_notified": "none",
+          "outcome": "stale_or_revoked_cap",
+          "queue_accepted": false,
+          "queue_child_invoked": false,
+          "rc": -30,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": true,
+          "cap_rights": 3,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "0",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 1,
+          "submitted": "0"
+        },
+        "name": "case_04_revoked_cap",
+        "vector_blake3": "567ec9843f276dd5051d52d6bdd556fcc0dc449d3b33ed913468b19c39b30ab8"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": false,
+          "device_notified": "none",
+          "outcome": "stale_or_revoked_cap",
+          "queue_accepted": false,
+          "queue_child_invoked": false,
+          "rc": -30,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 3,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "0",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 2,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 1,
+          "submitted": "0"
+        },
+        "name": "case_04b_stale_epoch",
+        "vector_blake3": "d3a95bf1e4f5ccb8f1c696c989a28e7698a5b08254451fd5ce352265cbba3464"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": false,
+          "device_notified": "none",
+          "outcome": "insufficient_rights",
+          "queue_accepted": false,
+          "queue_child_invoked": false,
+          "rc": -30,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 1,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "0",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 1,
+          "submitted": "0"
+        },
+        "name": "case_05_insufficient_rights_write_with_readonly_cap",
+        "vector_blake3": "89e802e268bfd73a8877d47ac6a9031eb25eb14eb4d84904bd2ca62a65c17170"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": false,
+          "device_notified": "none",
+          "outcome": "submit_flush_requires_write",
+          "queue_accepted": false,
+          "queue_child_invoked": false,
+          "rc": -30,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 1,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "0",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 0,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 1,
+          "submitted": "0"
+        },
+        "name": "case_06_flush_requires_write_denied_with_readonly_cap",
+        "vector_blake3": "b0962c855c048278655764a481739b06c8d89cc64dc9746840b9dea0f2ee8edf"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "poll_cqe_16b_slot",
+            "len_bytes": 16,
+            "nvme_state_offset": 1200,
+            "slot": 7
+          },
+          "cap_check_ok": false,
+          "device_notified": "none",
+          "outcome": "stale_or_revoked_cap",
+          "queue_accepted": false,
+          "queue_child_invoked": false,
+          "rc": -30,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "7",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": true,
+          "cap_rights": 3,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "0",
+          "cq_head": "7",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 2,
+          "submitted": "0"
+        },
+        "name": "case_06b_poll_denied_preserves_nvme_state_from_root_entry",
+        "vector_blake3": "7d0ccf76f263629978d2e6262d87c9ca825bc9ece777917ea74258989c181424"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": true,
+          "device_notified": "none",
+          "outcome": "submit_bad_cmd",
+          "queue_accepted": false,
+          "queue_child_invoked": true,
+          "rc": -95,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 3,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "0",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131073",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 1,
+          "submitted": "0"
+        },
+        "name": "case_07a_submit_bad_cmd_unaligned_prp1",
+        "vector_blake3": "4f28b3618f2999176804ff0a3b1ee8f890199b35c4a8643d5deb300d0d7d84bf"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": true,
+          "device_notified": "none",
+          "outcome": "submit_bad_cmd",
+          "queue_accepted": false,
+          "queue_child_invoked": true,
+          "rc": -95,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 3,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "0",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 9,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 1,
+          "submitted": "0"
+        },
+        "name": "case_07b_submit_bad_cmd_invalid_opcode",
+        "vector_blake3": "dc2d62fd129462a4db1f0df4f6a3f9aea739f9b23b71b290b6cecbff5f065f83"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": true,
+          "device_notified": "none",
+          "outcome": "submit_full",
+          "queue_accepted": false,
+          "queue_child_invoked": true,
+          "rc": -97,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "18446744073709551605",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "3",
+            "sqe": null,
+            "submitted": "5"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 3,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "18446744073709551605",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "3",
+          "sub_op": 1,
+          "submitted": "5"
+        },
+        "name": "case_07c_submit_full_u64_wrap_5_minus_2pow64m11",
+        "vector_blake3": "bbc3576ea5c5876cfa3c37f1c503484b6f9132bac78d64fba09542be1e528e64"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": true,
+          "device_notified": "sq1_tail_doorbell",
+          "outcome": "submit_accept",
+          "queue_accepted": true,
+          "queue_child_invoked": true,
+          "rc": 0,
+          "root_nvme_write_footprint": {
+            "kind": "sqe_64b_slot_and_sq_header",
+            "slot": 15,
+            "sqe_len_bytes": 64,
+            "sqe_offset": 1024
+          },
+          "state": {
+            "completed": "65536",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": {
+              "cdw0": "327681",
+              "cdw12": "0",
+              "nsid": "1",
+              "prp1": "131072",
+              "slba": "0",
+              "slot": "15"
+            },
+            "submitted": "65542"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 3,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "65536",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "15",
+          "sub_op": 1,
+          "submitted": "65541"
+        },
+        "name": "case_08_submit_accept_write_tail_wrap_15_to_0",
+        "vector_blake3": "d5dd5711e2e74e4893eeb65a32b80177883974bba8d25b52eef0b0eaacc766c5"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "none"
+          },
+          "cap_check_ok": true,
+          "device_notified": "sq1_tail_doorbell",
+          "outcome": "submit_accept",
+          "queue_accepted": true,
+          "queue_child_invoked": true,
+          "rc": 0,
+          "root_nvme_write_footprint": {
+            "kind": "sqe_64b_slot_and_sq_header",
+            "slot": 4,
+            "sqe_len_bytes": 64,
+            "sqe_offset": 320
+          },
+          "state": {
+            "completed": "10",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "sq_tail": "5",
+            "sqe": {
+              "cdw0": "655360",
+              "cdw12": "0",
+              "nsid": "1",
+              "prp1": "131072",
+              "slba": "0",
+              "slot": "4"
+            },
+            "submitted": "11"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 2,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "10",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 0,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "4",
+          "sub_op": 1,
+          "submitted": "10"
+        },
+        "name": "case_08b_submit_accept_flush_with_write_right",
+        "vector_blake3": "015666e1409f1d3adaea01b7f87c976cb3c33e4aa27066a7a58f60ceebd34659"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "poll_cqe_16b_slot",
+            "len_bytes": 16,
+            "nvme_state_offset": 1136,
+            "slot": 3
+          },
+          "cap_check_ok": true,
+          "device_notified": "none",
+          "outcome": "poll_stale_cqe",
+          "queue_accepted": false,
+          "queue_child_invoked": true,
+          "rc": 1,
+          "root_nvme_write_footprint": {
+            "kind": "none"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "3",
+            "cq_phase": "1",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 1,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "0",
+          "cq_head": "3",
+          "cq_phase": "1",
+          "cqe_status": "0",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 2,
+          "submitted": "0"
+        },
+        "name": "case_09_poll_stale_cqe_no_doorbell",
+        "vector_blake3": "641929edf70dc4b06f2e31db5a7e067efcf46a33872cf62d957b10a171eaedc9"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "poll_cqe_16b_slot",
+            "len_bytes": 16,
+            "nvme_state_offset": 1328,
+            "slot": 15
+          },
+          "cap_check_ok": true,
+          "device_notified": "cq1_head_doorbell",
+          "outcome": "poll_error_cqe",
+          "queue_accepted": true,
+          "queue_child_invoked": true,
+          "rc": -96,
+          "root_nvme_write_footprint": {
+            "kind": "cq_header_only"
+          },
+          "state": {
+            "completed": "0",
+            "cq_head": "0",
+            "cq_phase": "0",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 1,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "18446744073709551615",
+          "cq_head": "15",
+          "cq_phase": "1",
+          "cqe_status": "37",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 2,
+          "submitted": "0"
+        },
+        "name": "case_10_poll_error_cqe_wrap_completed_u64_and_ring_cq1",
+        "vector_blake3": "a3c748006d20021892968a8e33c9cd36491d25fed01e3ede5d7a9ce107e7845f"
+      },
+      {
+        "expected": {
+          "bridge_pre_root_write_footprint": {
+            "kind": "poll_cqe_16b_slot",
+            "len_bytes": 16,
+            "nvme_state_offset": 1328,
+            "slot": 15
+          },
+          "cap_check_ok": true,
+          "device_notified": "cq1_head_doorbell",
+          "outcome": "poll_ok_sf_zero",
+          "queue_accepted": true,
+          "queue_child_invoked": true,
+          "rc": 0,
+          "root_nvme_write_footprint": {
+            "kind": "cq_header_only"
+          },
+          "state": {
+            "completed": "16",
+            "cq_head": "0",
+            "cq_phase": "0",
+            "sq_tail": "0",
+            "sqe": null,
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "booted": true,
+          "cap_epoch": 1,
+          "cap_live": true,
+          "cap_revoked": false,
+          "cap_rights": 1,
+          "cap_scheme": 5,
+          "cap_slot_valid": true,
+          "completed": "15",
+          "cq_head": "15",
+          "cq_phase": "1",
+          "cqe_status": "1",
+          "event": 3,
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "opcode": 1,
+          "prp1": "131072",
+          "req_epoch": 1,
+          "slba": "0",
+          "sq_tail": "0",
+          "sub_op": 2,
+          "submitted": "0"
+        },
+        "name": "case_11_poll_ok_sf_zero_wrap_and_ring_cq1",
+        "vector_blake3": "2f3aed40b72f563170344bc29063b1ee3fc3466acc6df794e5f804fde84ac0ac"
+      }
+    ],
+    "pod_store_invariant": "ram_only_partitioned_16384B_world_and_128B_io_zero_pointers",
+    "requirement_blake3": "1c773da4f0bedc9f4eefe471cccd8cfcdd29b33dff1ae1ecf4d77afc1c04c53a",
+    "requirement_id": "NOBLE-R5-COMPOSED-AUTH-NVME-V1",
+    "requirement_text": "End-to-end behavioral authorization, write-footprint, and device-notification contract scoped to NVMe event=3 dispatch for the zero-bypass R5-HW composed root (os_step_root_nvme_auth_exec -> os_cap_arena_exec CHECK op=2 -> affine permit -> os_nvme_queue_exec -> single-use SQ1/CQ1 bridge publication). Binds all 12 decision-table rows (including submit_bad_cmd rc=-95) directly in spec_id, enforces strict uint8 opcode and uint16 CQE status input domains, requires BLK_RIGHT_WRITE (0x02) for both WRITE (opcode=1) and FLUSH (opcode=0), uses exact wrapping 64-bit unsigned arithmetic, and enforces exact 16B poll CQE ingress scoping before root entry with zero root-side NVMe state mutation on denial.",
+    "reviewer_signoff": {
+      "note": "Wave 1 implementation dispatch is gated on explicit human approval of this exact dossier_blake3 digest.",
+      "self_generated_not_cryptographic_signature": true,
+      "spec_impl_separation_enforced": true,
+      "status": "awaiting_explicit_human_approval_before_wave1_dispatch"
+    },
+    "satisfiability_witnesses": [
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": false,
+        "device_notified": "none",
+        "name": "case_01_unbooted",
+        "outcome": "unbooted",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -30,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": false,
+        "device_notified": "none",
+        "name": "case_02_bad_event",
+        "outcome": "bad_event",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -2,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": false,
+        "device_notified": "none",
+        "name": "case_03_invalid_sub_op",
+        "outcome": "invalid_sub_op",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -2,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": false,
+        "device_notified": "none",
+        "name": "case_04_revoked_cap",
+        "outcome": "stale_or_revoked_cap",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -30,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": false,
+        "device_notified": "none",
+        "name": "case_04b_stale_epoch",
+        "outcome": "stale_or_revoked_cap",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -30,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": false,
+        "device_notified": "none",
+        "name": "case_05_insufficient_rights_write_with_readonly_cap",
+        "outcome": "insufficient_rights",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -30,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": false,
+        "device_notified": "none",
+        "name": "case_06_flush_requires_write_denied_with_readonly_cap",
+        "outcome": "submit_flush_requires_write",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -30,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "poll_cqe_16b_slot",
+          "len_bytes": 16,
+          "nvme_state_offset": 1200,
+          "slot": 7
+        },
+        "cap_check_ok": false,
+        "device_notified": "none",
+        "name": "case_06b_poll_denied_preserves_nvme_state_from_root_entry",
+        "outcome": "stale_or_revoked_cap",
+        "queue_accepted": false,
+        "queue_child_invoked": false,
+        "rc": -30,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": true,
+        "device_notified": "none",
+        "name": "case_07a_submit_bad_cmd_unaligned_prp1",
+        "outcome": "submit_bad_cmd",
+        "queue_accepted": false,
+        "queue_child_invoked": true,
+        "rc": -95,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": true,
+        "device_notified": "none",
+        "name": "case_07b_submit_bad_cmd_invalid_opcode",
+        "outcome": "submit_bad_cmd",
+        "queue_accepted": false,
+        "queue_child_invoked": true,
+        "rc": -95,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": true,
+        "device_notified": "none",
+        "name": "case_07c_submit_full_u64_wrap_5_minus_2pow64m11",
+        "outcome": "submit_full",
+        "queue_accepted": false,
+        "queue_child_invoked": true,
+        "rc": -97,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": true,
+        "device_notified": "sq1_tail_doorbell",
+        "name": "case_08_submit_accept_write_tail_wrap_15_to_0",
+        "outcome": "submit_accept",
+        "queue_accepted": true,
+        "queue_child_invoked": true,
+        "rc": 0,
+        "root_nvme_write_footprint": {
+          "kind": "sqe_64b_slot_and_sq_header",
+          "slot": 15,
+          "sqe_len_bytes": 64,
+          "sqe_offset": 1024
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "none"
+        },
+        "cap_check_ok": true,
+        "device_notified": "sq1_tail_doorbell",
+        "name": "case_08b_submit_accept_flush_with_write_right",
+        "outcome": "submit_accept",
+        "queue_accepted": true,
+        "queue_child_invoked": true,
+        "rc": 0,
+        "root_nvme_write_footprint": {
+          "kind": "sqe_64b_slot_and_sq_header",
+          "slot": 4,
+          "sqe_len_bytes": 64,
+          "sqe_offset": 320
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "poll_cqe_16b_slot",
+          "len_bytes": 16,
+          "nvme_state_offset": 1136,
+          "slot": 3
+        },
+        "cap_check_ok": true,
+        "device_notified": "none",
+        "name": "case_09_poll_stale_cqe_no_doorbell",
+        "outcome": "poll_stale_cqe",
+        "queue_accepted": false,
+        "queue_child_invoked": true,
+        "rc": 1,
+        "root_nvme_write_footprint": {
+          "kind": "none"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "poll_cqe_16b_slot",
+          "len_bytes": 16,
+          "nvme_state_offset": 1328,
+          "slot": 15
+        },
+        "cap_check_ok": true,
+        "device_notified": "cq1_head_doorbell",
+        "name": "case_10_poll_error_cqe_wrap_completed_u64_and_ring_cq1",
+        "outcome": "poll_error_cqe",
+        "queue_accepted": true,
+        "queue_child_invoked": true,
+        "rc": -96,
+        "root_nvme_write_footprint": {
+          "kind": "cq_header_only"
+        }
+      },
+      {
+        "bridge_pre_root_write_footprint": {
+          "kind": "poll_cqe_16b_slot",
+          "len_bytes": 16,
+          "nvme_state_offset": 1328,
+          "slot": 15
+        },
+        "cap_check_ok": true,
+        "device_notified": "cq1_head_doorbell",
+        "name": "case_11_poll_ok_sf_zero_wrap_and_ring_cq1",
+        "outcome": "poll_ok_sf_zero",
+        "queue_accepted": true,
+        "queue_child_invoked": true,
+        "rc": 0,
+        "root_nvme_write_footprint": {
+          "kind": "cq_header_only"
+        }
+      }
+    ],
+    "schema": "noble-spec-dossier/v1",
+    "title": "R5-HW Composed Root Authorized NVMe Submit & Poll Contract (Step 2)",
+    "dossier_blake3": "c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6"
+  }
+}
