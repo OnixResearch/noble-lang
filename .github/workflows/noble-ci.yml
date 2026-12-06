@@ -70,8 +70,16 @@ jobs:
       - name: Build Rust workspace
         run: cargo build --locked --workspace
 
-      - name: Run Rust workspace test suite (including noble-pcc-core Verus-verified boot audit tests)
+      - name: Run Rust workspace test suite (including noble-pcc-core Verus-verified boot audit tests & guarded silicon parity)
         run: cargo test --locked --workspace
+
+      - name: Enforce repeatable 6,000-call PROT_NONE guarded silicon differential parity test (exact 1 passed; 0 ignored)
+        run: |
+          out="$(cargo test --locked -p noble-lower --lib -- --exact --nocapture store_world_regalloc::tests::regalloc_canonical_linked_guarded_silicon_differential_parity 2>&1 | tee /dev/stderr)"
+          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 1 passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: guarded silicon differential parity test did not execute with exact '1 passed; 0 failed; 0 ignored;'" >&2
+            exit 1
+          fi
 
       - name: Enforce clippy -D warnings across all workspace targets
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -136,8 +144,10 @@ jobs:
       - name: Run Spec Dossier verification suite
         run: bun tools/noble-spec-dossier/verify-spec-dossier.mjs
 
-      - name: Enforce R5 NVMe Dual-Spec Dossier freeze & 100% mutation kill-rate gate
-        run: bun tools/noble-spec-dossier/freeze-r5-nvme-dossier.mjs --check-only
+      - name: Enforce R5 NVMe Dual-Spec Dossier v1 & v2 freeze & 100% mutation kill-rate gates
+        run: |
+          bun tools/noble-spec-dossier/freeze-r5-nvme-dossier.mjs --check-only
+          bun tools/noble-spec-dossier/freeze-r5-nvme-dossier-v2.mjs --check-only
 
       - name: Run D2 Linkset Solver verification suite (live JS<->Rust noble-pcc interop)
         env:
@@ -264,7 +274,9 @@ jobs:
   connected-pcc-live-replay-gate:
     name: Mandatory Pinned Lean 4.35 + nanoda_bin + con-ron + leanchecker-paranoid Live PCC Gates
     runs-on: [self-hosted, linux, x64, nix]
-    timeout-minutes: 45
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - name: Check out source revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -274,16 +286,48 @@ jobs:
       - name: Build release noble-pcc and noble-lower binaries from exact commit
         run: cargo build --locked --release --bin noble-pcc --bin noble-lower
 
+      - name: Enforce R5 NVMe Dual-Spec Dossier v2 freeze & 100% mutation kill-rate gate
+        run: bun tools/noble-spec-dossier/freeze-r5-nvme-dossier-v2.mjs --check-only
+
       - name: Execute mandatory live triple-kernel connected NVMe admission + same-byte generic refusal
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: bun scripts/verify-release-claims.mjs --check-only --live-replay
 
-      - name: Execute mandatory triple-kernel verify-store-world-regalloc-pcc linked gate (wide-spill boundary + os_step_root_composed + 6 negative controls)
+      - name: Execute EVERY mandatory pinned Nix Lean 4.35 triple-kernel ignored test by exact name (zero silent skips)
         env:
+          NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
-        run: cargo test --locked -p noble-pcc pcc_store_world_regalloc -- --nocapture
+        run: |
+          set -euo pipefail
+          run_exact_ignored() {
+            local test_name="$1"
+            echo "=== [SELF-HOSTED NIX TRIPLE-KERNEL] $test_name ==="
+            local out
+            out="$(cargo test --locked --release -p noble-pcc --lib -- --ignored --exact --nocapture "$test_name" 2>&1 | tee /dev/stderr)"
+            if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 1 passed; 0 failed; 0 ignored;'; then
+              echo "ERROR: Expected exact 'test result: ok. 1 passed; 0 failed; 0 ignored;' for $test_name" >&2
+              exit 1
+            fi
+          }
+          run_exact_ignored release::check::tests::kill_a_valid_proof_of_wrong_theorem_denied_fail_closed
+          run_exact_ignored release::check::tests::kill_b_sealed_custody_rejects_tampered_source_tampered_cache_cli_override_and_dirty_stage
+          run_exact_ignored release::check::tests::kill_c_and_d_live_certify_nanoda_paranoid_denial_and_revalidation_distinction
+          run_exact_ignored release::check::tests::kill_e_bogus_eq_tautology_theorems_rejected_by_export_dag
+          run_exact_ignored release::check::tests::live_triple_kernel_certify_all_five_families
+          run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_wide_spill_boundary_e2e_triple_kernel_and_negative_controls
+          run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_os_step_root_composed_e2e_triple_kernel
+          run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_sw_import_id_e2e_triple_kernel_and_cli_v2_revalidation
+
+      - name: Execute mandatory 6,000-call PROT_NONE guarded silicon differential parity test on self-hosted silicon
+        run: |
+          set -euo pipefail
+          out="$(cargo test --locked -p noble-lower --lib -- --exact --nocapture store_world_regalloc::tests::regalloc_canonical_linked_guarded_silicon_differential_parity 2>&1 | tee /dev/stderr)"
+          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 1 passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: Expected exact 'test result: ok. 1 passed; 0 failed; 0 ignored;' for guarded silicon parity test" >&2
+            exit 1
+          fi
 
       - name: Enforce static TCB hygiene & zero-.olean gate after replay
         run: ./scripts/check-tcb-hygiene.sh

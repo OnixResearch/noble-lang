@@ -41,12 +41,19 @@ use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
-    parse_strict_json_object, Blake3Hex, BuiltinCalleeKind, CalleeRegistry, LoadWidth, ScalarBinOp,
+    parse_strict_json_object, Blake3Hex, BuiltinCalleeKind, CalleeRegistry, LoadWidth,
+    ResolvedCallee, ScalarBinOp,
 };
 use noble_ssa::nssa_store_world_ir::{
+    compute_portable_store_world_prog_blake3, parse_store_world_ssa_with_exact_imports,
     parse_store_world_ssa_with_sw_store, resolve_and_validate_builtin_callee, MemRegionClass,
-    StoreWidth, StoreWorldCalleeOrigin, StoreWorldCalleeRecord, StoreWorldCalleeStore,
-    StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt, UnifiedStoreWorldCallee,
+    ResolvedStoreWorldCallee, ResolvedSwImport, StoreWidth, StoreWorldCalleeOrigin,
+    StoreWorldCalleeRecord, StoreWorldCalleeStore, StoreWorldEntryPre, StoreWorldSsaProgram,
+    StoreWorldStmt, UnifiedStoreWorldCallee,
+};
+use noble_ssa::os_roles::{
+    ExactImportCatalog, OwnedEffectSet, ParamContractKind, PermitProductionSpec,
+    PortableSwContract, SwImportId,
 };
 use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccElfError};
 
@@ -310,8 +317,20 @@ pub struct RegallocIndependentKernelReport {
     pub leanchecker_paranoid_sha256: String,
 }
 
+/// Domain tag for deriving canonical portable `spec_id` from a certified `StoreWorldCalleeRecord`
+/// when resolving exact `SwImportId` (`noble-sw-import/v2`) imports against an authenticated store.
+pub const PCC_SW_STORE_PORTABLE_SPEC_DOMAIN: &str = "noble-sw-store-portable-spec/v1";
+
+/// Canonical contract name committed inside store-derived `SwImportId` (`noble-sw-import/v2`).
+pub const PCC_SW_STORE_CANONICAL_CONTRACT_NAME: &str =
+    "noble-sw-store-canonical-contract/v1";
+
 /// Verification receipt returned by `verify-store-world-regalloc-pcc`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Serialize` ONLY (NO `Deserialize`) because it carries a live `Option<ReleaseReceipt>` on
+/// triple-kernel release certification runs; JSON consumers MUST parse the `release_receipt` field
+/// as `UntrustedReceipt` and revalidate via `UntrustedReceipt::revalidate_against`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifyStoreWorldRegallocPccReceipt {
     pub schema: String,
     pub status: String,
@@ -344,6 +363,8 @@ pub struct VerifyStoreWorldRegallocPccReceipt {
     pub independent_kernel_recheck: Option<RegallocIndependentKernelReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_receipt_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_receipt: Option<ReleaseReceipt>,
 }
 
 // ============================================================================
@@ -489,6 +510,8 @@ pub(crate) enum VerifiedLinkedCalleeKind {
     },
     StackStoreWorld {
         binding: Box<AuthenticatedSwCalleeBinding>,
+        selector_kind: RegallocCalleeSelectorKindInput,
+        call_site_hash: String,
     },
 }
 
@@ -542,17 +565,46 @@ impl ValidatedLinkedRegallocPlan {
     }
 }
 
+/// Ordered element inside `raChildLinkedCallees_<tag>` audited structurally by `ExportDag`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RenderedTransitiveChildMeta {
+    StoreWorld {
+        lean_callee_fn: String,
+        target_offset: usize,
+    },
+    BuiltinFnv1a {
+        target_offset: usize,
+        raw_text_blake3: String,
+    },
+}
+
+/// Ordered element inside top-level `raCallees` audited structurally by `ExportDag`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RenderedDirectCalleeMeta {
+    StackStoreWorld {
+        lean_callee_fn: String,
+        target_offset: usize,
+        retag_hash: Option<String>,
+    },
+    BuiltinFnv1a {
+        target_offset: usize,
+        raw_text_blake3: String,
+    },
+}
+
 /// Metadata for one consumer-emitted child binding theorem (`sw_ra_callee_binding_<tag>`),
-/// used by `release/check.rs` to audit every binding conjunct & child byte-chunk definition in
-/// `ExportDag` without re-deriving tag structure.
+/// used by `release/check.rs` to audit every binding let-value, conjunct, and child byte-chunk
+/// definition in `ExportDag` without re-deriving tag structure.
 #[derive(Clone, Debug)]
 pub(crate) struct RenderedChildBindingMeta {
     pub(crate) tag: String,
     pub(crate) binding_theorem: String,
+    pub(crate) lean_callee_fn: String,
     pub(crate) target_offset: usize,
     pub(crate) raw_text_blake3: String,
     pub(crate) arity: usize,
     pub(crate) text_bytes: Vec<u8>,
+    pub(crate) transitive_children: Vec<RenderedTransitiveChildMeta>,
 }
 
 /// Complete consumer-rendered linked regalloc Lean 4.35 module + metadata for `ExportDag` audit.
@@ -562,6 +614,7 @@ pub(crate) struct RenderedRegallocLinkedModule {
     pub(crate) lean_source: String,
     pub(crate) stmt_blake3: String,
     pub(crate) child_bindings: Vec<RenderedChildBindingMeta>,
+    pub(crate) direct_callees: Vec<RenderedDirectCalleeMeta>,
     pub(crate) print_axioms_targets: Vec<String>,
 }
 
@@ -2128,6 +2181,213 @@ fn authenticate_sw_callee_and_transitive_oleans(
     Ok(canon_ids)
 }
 
+/// Deterministically derive the canonical single-domain `SwImportId` (`noble-sw-import/v2`),
+/// `PortableSwContract`, and `OwnedEffectSet` directly from a parsed `StoreWorldSsaProgram`.
+///
+/// The derived identity depends ONLY on portable program semantics + entry preconditions (ZERO
+/// target machine bytes, ZERO function/variable names), and is guaranteed distinct from legacy v1
+/// `raw_text_blake3`/`text_blake3`/`ssa_blake3` domains.
+pub fn derive_canonical_sw_import_id_for_program(
+    prog: &StoreWorldSsaProgram,
+) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet), PccElfError> {
+    let portable_prog_b3 = compute_portable_store_world_prog_blake3(prog).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+            format!("failed hashing portable StoreWorld program `{}`: {e}", prog.fn_name()),
+        )
+    })?;
+    let spec_hex = blake3_domain(PCC_SW_STORE_PORTABLE_SPEC_DOMAIN, &portable_prog_b3);
+    let spec_id = Blake3Hex::parse(&spec_hex).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+            format!("invalid derived portable spec_id: {e}"),
+        )
+    })?;
+
+    let entry_pre = prog.entry_pre();
+    let mut param_kinds = Vec::with_capacity(prog.arity());
+    for arg_idx in 0..prog.arity() {
+        let max_writable = entry_pre
+            .writable_const
+            .iter()
+            .filter_map(|&(a, n)| (a == arg_idx && n > 0 && n < (1u64 << 62)).then_some(n))
+            .max();
+        let max_readable = entry_pre
+            .readable_const
+            .iter()
+            .filter_map(|&(a, n)| (a == arg_idx && n > 0 && n < (1u64 << 62)).then_some(n))
+            .max();
+        if let Some(byte_len) = max_writable {
+            param_kinds.push(ParamContractKind::WritableBuffer { byte_len });
+        } else if let Some(byte_len) = max_readable {
+            param_kinds.push(ParamContractKind::ReadableBuffer { byte_len });
+        } else {
+            param_kinds.push(ParamContractKind::Scalar);
+        }
+    }
+
+    let contract = PortableSwContract {
+        spec_id,
+        contract_name: PCC_SW_STORE_CANONICAL_CONTRACT_NAME.to_string(),
+        arity: prog.arity(),
+        param_kinds,
+        entry_pre: entry_pre.clone(),
+        produces_permit: PermitProductionSpec::None,
+        consumes_permit: None,
+    };
+    let owned_effects = OwnedEffectSet::default();
+    let import_id = SwImportId::derive(prog, &contract, &owned_effects).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+            format!(
+                "failed deriving canonical SwImportId for `{}`: {e}",
+                prog.fn_name()
+            ),
+        )
+    })?;
+    Ok((import_id, contract, owned_effects))
+}
+
+/// Deterministically derive the canonical `SwImportId` for a certified `StoreWorldCalleeRecord`
+/// from its embedded authenticated `parsed_prog`.
+pub fn derive_canonical_sw_import_id_for_record(
+    rec: &StoreWorldCalleeRecord,
+) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet), PccElfError> {
+    match &rec.origin {
+        StoreWorldCalleeOrigin::CertifiedStoreWorld {
+            depth: _,
+            lean_module: _,
+            lean_callee_fn: _,
+            lean_contract_theorem: _,
+            lean_frame_theorem: _,
+            lean_resource_theorem: _,
+            olean_dir: _,
+            olean_blake3: _,
+            callee_target_offsets: _,
+            parsed_prog,
+        } => derive_canonical_sw_import_id_for_program(parsed_prog),
+        StoreWorldCalleeOrigin::Builtin { name } => Err(PccElfError::new(
+            "E_SW_STORE_BUILTIN_FORBIDDEN",
+            format!("cannot derive SwImportId for forbidden Builtin store record `{name}`"),
+        )),
+    }
+}
+
+struct DerivedStoreImportIndex<'a> {
+    catalog: ExactImportCatalog,
+    by_import_id: BTreeMap<String, Vec<&'a StoreWorldCalleeRecord>>,
+}
+
+fn build_derived_sw_import_index(
+    store: &StoreWorldCalleeStore,
+) -> Result<DerivedStoreImportIndex<'_>, PccElfError> {
+    let mut catalog = ExactImportCatalog::new();
+    let mut by_import_id: BTreeMap<String, Vec<&StoreWorldCalleeRecord>> = BTreeMap::new();
+    for rec in store.all() {
+        let parsed_prog = match &rec.origin {
+            StoreWorldCalleeOrigin::CertifiedStoreWorld {
+                depth: _,
+                lean_module: _,
+                lean_callee_fn: _,
+                lean_contract_theorem: _,
+                lean_frame_theorem: _,
+                lean_resource_theorem: _,
+                olean_dir: _,
+                olean_blake3: _,
+                callee_target_offsets: _,
+                parsed_prog,
+            } => parsed_prog,
+            StoreWorldCalleeOrigin::Builtin { name } => {
+                return Err(PccElfError::new(
+                    "E_SW_STORE_BUILTIN_FORBIDDEN",
+                    format!("forbidden Builtin record `{name}` in authenticated callee store"),
+                ));
+            }
+        };
+        let (import_id, contract, owned_effects) = derive_canonical_sw_import_id_for_record(rec)?;
+        let import_hex = import_id.to_hex();
+        if import_hex == rec.raw_text_blake3.as_str()
+            || import_hex == rec.text_blake3.as_str()
+            || import_hex == rec.ssa_blake3.as_str()
+        {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                format!(
+                    "derived SwImportId `{import_hex}` collided with legacy hash domain for `{}`",
+                    rec.canonical_name
+                ),
+            ));
+        }
+        let registered = catalog
+            .register(&rec.canonical_name, parsed_prog, contract, owned_effects)
+            .map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                    format!(
+                        "failed registering `{}` in derived ExactImportCatalog: {e}",
+                        rec.canonical_name
+                    ),
+                )
+            })?;
+        if registered != import_id {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                format!(
+                    "catalog registration SwImportId `{registered}` disagreed with derived `{import_id}`"
+                ),
+            ));
+        }
+        catalog.record_legacy_wrong_domain_hash(rec.raw_text_blake3.clone(), "raw_text_blake3");
+        catalog.record_legacy_wrong_domain_hash(rec.text_blake3.clone(), "text_blake3");
+        by_import_id.entry(import_hex).or_default().push(rec);
+    }
+    Ok(DerivedStoreImportIndex {
+        catalog,
+        by_import_id,
+    })
+}
+
+enum ExpectedLinkedCallee<'a> {
+    Builtin(&'a ResolvedCallee),
+    StoreWorldV1(&'a ResolvedStoreWorldCallee),
+    SwImportV2(&'a ResolvedSwImport),
+}
+
+impl<'a> ExpectedLinkedCallee<'a> {
+    fn callee_idx(&self) -> usize {
+        match self {
+            Self::Builtin(c) => c.callee_idx,
+            Self::StoreWorldV1(c) => c.callee_idx,
+            Self::SwImportV2(c) => c.callee_idx,
+        }
+    }
+}
+
+fn collect_expected_linked_callees<'a>(
+    prog: &'a StoreWorldSsaProgram,
+) -> Result<Vec<ExpectedLinkedCallee<'a>>, PccElfError> {
+    if !prog.sw_callees().is_empty() && !prog.sw_imports().is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+            "program cannot mix legacy v1 raw_text_blake3 sw_callees with v2 SwImportId sw_imports",
+        ));
+    }
+    let mut expected = Vec::with_capacity(
+        prog.callees().len() + prog.sw_callees().len() + prog.sw_imports().len(),
+    );
+    for c in prog.callees() {
+        expected.push(ExpectedLinkedCallee::Builtin(c));
+    }
+    for sw in prog.sw_callees() {
+        expected.push(ExpectedLinkedCallee::StoreWorldV1(sw));
+    }
+    for imp in prog.sw_imports() {
+        expected.push(ExpectedLinkedCallee::SwImportV2(imp));
+    }
+    expected.sort_by_key(ExpectedLinkedCallee::callee_idx);
+    Ok(expected)
+}
+
 /// Independently validate a linked regalloc allocation map (`noble-regalloc-linked-map/v1`),
 /// authenticate all direct & transitive callees from the single-read `CheckedCalleeStoreSnapshot`,
 /// and verify exact ELF64 `.text` layout (caller + padding + placed callees + ZERO trailing bytes).
@@ -2407,13 +2667,6 @@ pub(crate) fn validate_and_build_linked_regalloc_plan(
         ));
     }
 
-    if !prog.sw_imports().is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
-            "v2 portable SwImportId programs require explicit SwImportId binding and cannot be verified through raw_text_blake3 StoreWorldCalleeStore",
-        ));
-    }
-
     let caller_text_len =
         compute_ra_caller_len(prog, arg_count, &slot_locs, &saved_callee_regs, frame_bytes)?;
     if caller_text_len > elf_text_bytes.len() {
@@ -2426,25 +2679,38 @@ pub(crate) fn validate_and_build_linked_regalloc_plan(
         ));
     }
 
-    let unified = prog.unified_link_callees();
-    if callee_placements.len() != unified.len() {
+    let expected_callees = collect_expected_linked_callees(prog)?;
+    if callee_placements.len() != expected_callees.len() {
         return Err(PccElfError::new(
             "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
             format!(
                 "linked alloc-map callee_placements.len() ({}) disagrees with parsed `.nssa` callees ({})",
                 callee_placements.len(),
-                unified.len()
+                expected_callees.len()
             ),
         ));
     }
 
-    let mut verified_callees: Vec<VerifiedLinkedRegallocCallee> = Vec::with_capacity(unified.len());
+    let derived_sw_import_index = if !prog.sw_imports().is_empty() {
+        let snapshot = store_snapshot.ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_CALLEE_STORE_PIN_REQUIRED",
+                "v2 SwImportId callees require authenticated --callee-store",
+            )
+        })?;
+        Some(build_derived_sw_import_index(snapshot.store())?)
+    } else {
+        None
+    };
+
+    let mut verified_callees: Vec<VerifiedLinkedRegallocCallee> =
+        Vec::with_capacity(expected_callees.len());
     let mut seen_mods: BTreeSet<String> = BTreeSet::new();
     let mut admitted_sw_oleans: Vec<AdmittedStoreWorldCalleeOlean> = Vec::new();
     let mut prev_end = caller_text_len;
 
     for (idx, (expected_callee, placement)) in
-        unified.iter().zip(callee_placements.iter()).enumerate()
+        expected_callees.iter().zip(callee_placements.iter()).enumerate()
     {
         // Exhaustive destructuring: ZERO `..` wildcards!
         let RegallocLinkedCalleePlacementInput {
@@ -2468,39 +2734,35 @@ pub(crate) fn validate_and_build_linked_regalloc_plan(
                 ),
             ));
         }
-        if name != expected_callee.canonical_name() {
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
-                format!(
-                    "callee_placements[{idx}].name `{name}` disagrees with parsed `.nssa` callee `{}`",
-                    expected_callee.canonical_name()
-                ),
-            ));
-        }
-
-        // Strict typed selector domain enforcement: `SwImportId` and `RawTextBlake3` are NEVER interchangeable!
-        if selector_kind != RegallocCalleeSelectorKindInput::RawTextBlake3 {
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
-                format!(
-                    "callee_placements[{idx}] (`{name}`) has selector_kind `{selector_kind:?}`, but parsed `.nssa` binds by `raw_text_blake3`"
-                ),
-            ));
-        }
-        if callee_hash != expected_callee.raw_text_blake3()
-            || raw_text_blake3 != expected_callee.raw_text_blake3()
-        {
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
-                format!(
-                    "callee_placements[{idx}] (`{name}`) hash (`{callee_hash}` / `{raw_text_blake3}`) disagrees with parsed `.nssa` raw_text_blake3 `{}`",
-                    expected_callee.raw_text_blake3()
-                ),
-            ));
-        }
 
         let (rec_arity, rec_stack, rec_bytes, verified_kind) = match expected_callee {
-            UnifiedStoreWorldCallee::Builtin(c) => {
+            ExpectedLinkedCallee::Builtin(c) => {
+                if name != &c.canonical_name {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}].name `{name}` disagrees with parsed `.nssa` callee `{}`",
+                            c.canonical_name
+                        ),
+                    ));
+                }
+                if selector_kind != RegallocCalleeSelectorKindInput::RawTextBlake3 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) has selector_kind `{selector_kind:?}`, but builtin callee binds strictly by `raw_text_blake3`"
+                        ),
+                    ));
+                }
+                if callee_hash != &c.raw_text_blake3 || raw_text_blake3 != &c.raw_text_blake3 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) hash (`{callee_hash}` / `{raw_text_blake3}`) disagrees with parsed `.nssa` raw_text_blake3 `{}`",
+                            c.raw_text_blake3
+                        ),
+                    ));
+                }
                 if abi_kind != RegallocCalleeAbiKindInput::BuiltinLeaf {
                     return Err(PccElfError::new(
                         "E_PCC_REGALLOC_CALLEE_ABI_MISMATCH",
@@ -2541,7 +2803,36 @@ pub(crate) fn validate_and_build_linked_regalloc_plan(
                     },
                 )
             }
-            UnifiedStoreWorldCallee::StoreWorld(sw) => {
+            ExpectedLinkedCallee::StoreWorldV1(sw) => {
+                if name != &sw.canonical_name {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}].name `{name}` disagrees with parsed `.nssa` callee `{}`",
+                            sw.canonical_name
+                        ),
+                    ));
+                }
+                // Strict typed selector domain enforcement: `SwImportId` and `RawTextBlake3` are NEVER interchangeable!
+                if selector_kind != RegallocCalleeSelectorKindInput::RawTextBlake3 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) has selector_kind `{selector_kind:?}`, but parsed `.nssa` binds by `raw_text_blake3`"
+                        ),
+                    ));
+                }
+                if callee_hash != sw.raw_text_blake3.as_str()
+                    || raw_text_blake3 != sw.raw_text_blake3.as_str()
+                {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) hash (`{callee_hash}` / `{raw_text_blake3}`) disagrees with parsed `.nssa` raw_text_blake3 `{}`",
+                            sw.raw_text_blake3
+                        ),
+                    ));
+                }
                 if abi_kind != RegallocCalleeAbiKindInput::StackStoreWorld {
                     return Err(PccElfError::new(
                         "E_PCC_REGALLOC_CALLEE_ABI_MISMATCH",
@@ -2584,6 +2875,137 @@ pub(crate) fn validate_and_build_linked_regalloc_plan(
                             canon_ids,
                             record: rec.clone(),
                         }),
+                        selector_kind: RegallocCalleeSelectorKindInput::RawTextBlake3,
+                        call_site_hash: sw.raw_text_blake3.as_str().to_string(),
+                    },
+                )
+            }
+            ExpectedLinkedCallee::SwImportV2(imp) => {
+                // Strict typed selector domain enforcement: v2 `SwImportId` MUST NEVER accept `RawTextBlake3`!
+                if selector_kind != RegallocCalleeSelectorKindInput::SwImportId {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) has selector_kind `{selector_kind:?}`, but parsed `.nssa` binds strictly by `sw_import_id`"
+                        ),
+                    ));
+                }
+                if callee_hash != imp.import_id_hex.as_str() {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) callee_hash `{callee_hash}` disagrees with parsed `.nssa` SwImportId `{}`",
+                            imp.import_id_hex
+                        ),
+                    ));
+                }
+                if callee_hash == raw_text_blake3 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}] (`{name}`) conflates SwImportId `{callee_hash}` with raw_text_blake3"
+                        ),
+                    ));
+                }
+                if abi_kind != RegallocCalleeAbiKindInput::StackStoreWorld {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_ABI_MISMATCH",
+                        format!(
+                            "SwImportId callee `{name}` declared abi_kind `{abi_kind:?}`, but authenticated StoreWorldCalleeStore certifies `stack_store_world`"
+                        ),
+                    ));
+                }
+                let snapshot = store_snapshot.ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_CALLEE_STORE_PIN_REQUIRED",
+                        format!("SwImportId callee `{name}` requires authenticated --callee-store"),
+                    )
+                })?;
+                let import_index = derived_sw_import_index.as_ref().ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_CALLEE_STORE_PIN_REQUIRED",
+                        "missing derived SwImportId index for authenticated store",
+                    )
+                })?;
+                let candidates = import_index
+                    .by_import_id
+                    .get(imp.import_id_hex.as_str())
+                    .ok_or_else(|| {
+                        PccElfError::new(
+                            "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                            format!(
+                                "SwImportId `{}` (`{name}`) missing from authenticated --callee-store",
+                                imp.import_id_hex
+                            ),
+                        )
+                    })?;
+                let matched: Vec<&StoreWorldCalleeRecord> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|cand| cand.raw_text_blake3.as_str() == raw_text_blake3.as_str())
+                    .collect();
+                if matched.len() != 1 {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "SwImportId `{}` (`{name}`) expected unique authenticated record matching raw_text_blake3 `{raw_text_blake3}`, found {}",
+                            imp.import_id_hex,
+                            matched.len()
+                        ),
+                    ));
+                }
+                let rec = matched[0];
+                let (re_derived_id, _, _) = derive_canonical_sw_import_id_for_record(rec)?;
+                if re_derived_id.to_hex() != imp.import_id_hex.as_str() {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                        format!(
+                            "re-derived SwImportId `{re_derived_id}` for `{}` disagrees with `{}`",
+                            rec.canonical_name, imp.import_id_hex
+                        ),
+                    ));
+                }
+                if name != &rec.canonical_name {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "callee_placements[{idx}].name `{name}` disagrees with authenticated SwImportId record `{}`",
+                            rec.canonical_name
+                        ),
+                    ));
+                }
+                if rec.arity != imp.arity
+                    || rec.entry_pre != imp.entry_pre
+                    || rec.static_stack_bytes != imp.static_stack_bytes
+                    || rec.depth != imp.depth
+                {
+                    return Err(PccElfError::new(
+                        "E_PCC_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "authenticated SwImportId record `{}` contract/ABI disagrees with parsed ResolvedSwImport",
+                            rec.canonical_name
+                        ),
+                    ));
+                }
+                let canon_ids = authenticate_sw_callee_and_transitive_oleans(
+                    rec,
+                    snapshot.store(),
+                    sw_semantics_blake3,
+                    trust,
+                    &mut seen_mods,
+                    &mut admitted_sw_oleans,
+                )?;
+                (
+                    rec.arity,
+                    rec.static_stack_bytes,
+                    rec.text_bytes.clone(),
+                    VerifiedLinkedCalleeKind::StackStoreWorld {
+                        binding: Box::new(AuthenticatedSwCalleeBinding {
+                            canon_ids,
+                            record: rec.clone(),
+                        }),
+                        selector_kind: RegallocCalleeSelectorKindInput::SwImportId,
+                        call_site_hash: imp.import_id_hex.as_str().to_string(),
                     },
                 )
             }
@@ -3172,6 +3594,7 @@ fn emit_ra_sw_child_binding(
     ));
     let mut child_res_proofs: Vec<String> = Vec::with_capacity(unified.len());
     let mut child_loc_frame_proofs: Vec<String> = Vec::with_capacity(unified.len());
+    let mut transitive_children: Vec<RenderedTransitiveChildMeta> = Vec::with_capacity(unified.len());
     for (i, u) in unified.iter().enumerate() {
         let comma = if i + 1 < unified.len() { "," } else { "" };
         match u {
@@ -3184,6 +3607,10 @@ fn emit_ra_sw_child_binding(
                 child_loc_frame_proofs.push(format!(
                     "⟨raChild_local_{gc_tag} ymmInit zmmHiInit kInit, {frm_thm} {off} ymmInit zmmHiInit kInit⟩"
                 ));
+                transitive_children.push(RenderedTransitiveChildMeta::StoreWorld {
+                    lean_callee_fn: fn_ident.clone(),
+                    target_offset: *off,
+                });
             }
             UnifiedStoreWorldCallee::Builtin(b) => {
                 let off = offset_map.get(&b.callee_idx).copied().ok_or_else(|| {
@@ -3209,6 +3636,10 @@ fn emit_ra_sw_child_binding(
                         child_loc_frame_proofs.push(format!(
                             "⟨(builtinCallee_fnv1a_satisfies_interface {off} \"{raw_hex}\").2.2, fnv1a_frame_preserving \"{raw_hex}\"⟩"
                         ));
+                        transitive_children.push(RenderedTransitiveChildMeta::BuiltinFnv1a {
+                            target_offset: off,
+                            raw_text_blake3: raw_hex.as_str().to_string(),
+                        });
                     }
                     other => {
                         return Err(PccElfError::new(
@@ -3364,10 +3795,12 @@ fn emit_ra_sw_child_binding(
     child_bindings.push(RenderedChildBindingMeta {
         tag: tag.to_string(),
         binding_theorem: format!("{mod_name}.{binding_short}"),
+        lean_callee_fn: canon_ids.lean_callee_fn().to_string(),
         target_offset,
         raw_text_blake3: rec.raw_text_blake3.as_str().to_string(),
         arity: rec.arity,
         text_bytes: rec.text_bytes.clone(),
+        transitive_children,
     });
     Ok(())
 }
@@ -3403,10 +3836,19 @@ pub(crate) fn render_regalloc_linked_pcc_lean_module(
     let mut child_bindings_src = String::new();
     let mut child_bindings: Vec<RenderedChildBindingMeta> = Vec::new();
     let mut has_stack_sw_child = false;
+    let mut has_retagged_sw_child = false;
 
     for c in &plan.callees {
-        if let VerifiedLinkedCalleeKind::StackStoreWorld { ref binding } = c.kind {
+        if let VerifiedLinkedCalleeKind::StackStoreWorld {
+            ref binding,
+            selector_kind,
+            call_site_hash: _,
+        } = c.kind
+        {
             has_stack_sw_child = true;
+            if selector_kind == RegallocCalleeSelectorKindInput::SwImportId {
+                has_retagged_sw_child = true;
+            }
             let tag = c.callee_idx.to_string();
             emit_ra_sw_child_binding(
                 EmitRaSwChildBindingInput {
@@ -3446,6 +3888,15 @@ pub(crate) fn render_regalloc_linked_pcc_lean_module(
 
     if has_stack_sw_child {
         out.push_str(CONSUMER_RUN_SW_LINKED_DET_FUEL_DET_LEAN);
+    }
+    if has_retagged_sw_child {
+        out.push_str(
+            "def retagRACalleeHash (lc : RALinkedCallee) (newHash : String) : RALinkedCallee :=\n\
+             \x20\x20{ lc with contract := { lc.contract with fnHash := newHash } }\n\n\
+             private theorem retagRACalleeHash_interface (lc : RALinkedCallee) (newHash : String)\n\
+             \x20\x20\x20\x20(h : CalleeInterfaceHolds lc) :\n\
+             \x20\x20\x20\x20CalleeInterfaceHolds (retagRACalleeHash lc newHash) := h\n\n",
+        );
     }
     if !child_bindings_src.is_empty() {
         out.push_str(&child_bindings_src);
@@ -3506,22 +3957,49 @@ pub(crate) fn render_regalloc_linked_pcc_lean_module(
     let mut iface_proofs: Vec<String> = Vec::with_capacity(plan.callees.len());
     let mut pre_map_entries: Vec<(usize, String)> = Vec::new();
     let mut pre_sound_proofs: Vec<(usize, String)> = Vec::new();
+    let mut direct_callees: Vec<RenderedDirectCalleeMeta> = Vec::with_capacity(plan.callees.len());
     for (i, c) in plan.callees.iter().enumerate() {
         let comma = if i + 1 < plan.callees.len() { "," } else { "" };
         match &c.kind {
-            VerifiedLinkedCalleeKind::StackStoreWorld { binding } => {
+            VerifiedLinkedCalleeKind::StackStoreWorld {
+                binding,
+                selector_kind,
+                call_site_hash,
+            } => {
                 let swc_expr = format!(
                     "({} {} ymmInit zmmHiInit kInit)",
                     binding.canon_ids.lean_callee_fn(),
                     c.target_offset
                 );
-                out.push_str(&format!(
-                    "  RALinkedCallee.ofLinkedCallee {swc_expr}.linked{comma}\n"
-                ));
-                iface_proofs.push(format!(
-                    "raChild_satisfies_interface_{} ymmInit zmmHiInit kInit",
-                    c.callee_idx
-                ));
+                let base_ra_expr = format!("RALinkedCallee.ofLinkedCallee {swc_expr}.linked");
+                match selector_kind {
+                    RegallocCalleeSelectorKindInput::RawTextBlake3 => {
+                        out.push_str(&format!("  {base_ra_expr}{comma}\n"));
+                        iface_proofs.push(format!(
+                            "raChild_satisfies_interface_{} ymmInit zmmHiInit kInit",
+                            c.callee_idx
+                        ));
+                        direct_callees.push(RenderedDirectCalleeMeta::StackStoreWorld {
+                            lean_callee_fn: binding.canon_ids.lean_callee_fn().to_string(),
+                            target_offset: c.target_offset,
+                            retag_hash: None,
+                        });
+                    }
+                    RegallocCalleeSelectorKindInput::SwImportId => {
+                        out.push_str(&format!(
+                            "  retagRACalleeHash ({base_ra_expr}) \"{call_site_hash}\"{comma}\n"
+                        ));
+                        iface_proofs.push(format!(
+                            "retagRACalleeHash_interface ({base_ra_expr}) \"{call_site_hash}\" (raChild_satisfies_interface_{} ymmInit zmmHiInit kInit)",
+                            c.callee_idx
+                        ));
+                        direct_callees.push(RenderedDirectCalleeMeta::StackStoreWorld {
+                            lean_callee_fn: binding.canon_ids.lean_callee_fn().to_string(),
+                            target_offset: c.target_offset,
+                            retag_hash: Some(call_site_hash.clone()),
+                        });
+                    }
+                }
                 pre_map_entries.push((c.callee_idx, format!("raChildEntryPre_{}", c.callee_idx)));
                 pre_sound_proofs.push((c.callee_idx, format!("{swc_expr}.pre_sound")));
             }
@@ -3534,6 +4012,10 @@ pub(crate) fn render_regalloc_linked_pcc_lean_module(
                     "builtinCallee_fnv1a_satisfies_interface {} \"{raw_text_blake3}\"",
                     c.target_offset
                 ));
+                direct_callees.push(RenderedDirectCalleeMeta::BuiltinFnv1a {
+                    target_offset: c.target_offset,
+                    raw_text_blake3: raw_text_blake3.clone(),
+                });
             }
         }
     }
@@ -3742,6 +4224,7 @@ pub(crate) fn render_regalloc_linked_pcc_lean_module(
         lean_source: out,
         stmt_blake3,
         child_bindings,
+        direct_callees,
         print_axioms_targets,
     })
 }
@@ -4705,7 +5188,9 @@ pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
     )?;
     let callee_store_blake3 = store_snapshot.as_ref().map(|s| s.blake3().to_string());
 
-    // 3. Independently read & parse `.nssa` source using the authenticated store snapshot.
+    // 3. Independently read & parse `.nssa` source using the single-read authenticated store
+    //    snapshot (supporting both v1 `raw_text_blake3` and v2 exact `SwImportId` selectors, with
+    //    ZERO cross-domain fallback!).
     let ssa_src = fs::read_to_string(ssa_path).map_err(|e| {
         PccElfError::new(
             "E_PCC_SSA_IO",
@@ -4713,19 +5198,50 @@ pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
         )
     })?;
     let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let parsed = parse_store_world_ssa_with_sw_store(
+    let parsed = match parse_store_world_ssa_with_sw_store(
         &ssa_src,
         &reg,
         store_snapshot
             .as_ref()
             .map(CheckedCalleeStoreSnapshot::store),
-    )
-    .map_err(|e| {
-        PccElfError::new(
-            "E_PCC_SSA_PARSE",
-            format!("failed parsing `.nssa` `{}`: {e}", ssa_path.display()),
-        )
-    })?;
+    ) {
+        Ok(p) => p,
+        Err(v1_err) if v1_err.code == "E_SW_CALLEE_UNKNOWN_HASH" => {
+            if let Some(snap) = store_snapshot.as_ref() {
+                let derived_index = build_derived_sw_import_index(snap.store())?;
+                parse_store_world_ssa_with_exact_imports(&ssa_src, &reg, &derived_index.catalog)
+                    .map_err(|v2_err| {
+                        let code = if v2_err.code == "E_OS_INVALID_IMPORT_SELECTOR"
+                            && v2_err.message.contains("forbidden domain")
+                        {
+                            "E_PCC_REGALLOC_SELECTOR_MISMATCH"
+                        } else {
+                            "E_PCC_SSA_PARSE"
+                        };
+                        PccElfError::new(
+                            code,
+                            format!(
+                                "failed parsing `.nssa` `{}` (v1: {}; v2 SwImportId: {})",
+                                ssa_path.display(),
+                                v1_err,
+                                v2_err
+                            ),
+                        )
+                    })?
+            } else {
+                return Err(PccElfError::new(
+                    "E_PCC_SSA_PARSE",
+                    format!("failed parsing `.nssa` `{}`: {v1_err}", ssa_path.display()),
+                ));
+            }
+        }
+        Err(e) => {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                format!("failed parsing `.nssa` `{}`: {e}", ssa_path.display()),
+            ));
+        }
+    };
 
     // 4. Read `--alloc-map` JSON and extract loader-view ELF64 `.text` bytes.
     let alloc_map_raw = fs::read_to_string(alloc_map_path).map_err(|e| {
@@ -4815,8 +5331,8 @@ pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
                     compiled_pin.reject_conflicting_cli_pins(&trust.expected_olean_blake3)?;
                 }
 
-                // Defense-in-depth: release custody with StoreWorld callees MUST have a pinned store!
-                if !parsed.sw_callees().is_empty()
+                // Defense-in-depth: release custody with StoreWorld callees (v1 OR v2 SwImportId) MUST have a pinned store!
+                if (!parsed.sw_callees().is_empty() || !parsed.sw_imports().is_empty())
                     && !store_snapshot
                         .as_ref()
                         .is_some_and(CheckedCalleeStoreSnapshot::is_pinned)
@@ -4899,6 +5415,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
                     axioms: evidence.axioms().to_vec(),
                     independent_kernel_recheck: Some(ind_report),
                     release_receipt_blake3: Some(release_receipt.receipt_blake3().to_string()),
+                    release_receipt: Some(release_receipt.clone()),
                 };
                 return Ok((receipt, Some(release_receipt)));
             }
@@ -5108,6 +5625,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
                 axioms,
                 independent_kernel_recheck,
                 release_receipt_blake3: None,
+                release_receipt: None,
             },
             None,
         ));
@@ -5210,6 +5728,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
                 axioms: evidence.axioms().to_vec(),
                 independent_kernel_recheck: Some(ind_report),
                 release_receipt_blake3: Some(release_receipt.receipt_blake3().to_string()),
+                release_receipt: Some(release_receipt.clone()),
             };
             return Ok((receipt, Some(release_receipt)));
         }
@@ -5378,6 +5897,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
             axioms,
             independent_kernel_recheck,
             release_receipt_blake3: None,
+            release_receipt: None,
         },
         None,
     ))
@@ -6065,12 +6585,165 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
         assert_eq!(validated.subject_kind(), "store_world_regalloc_linked");
         assert_eq!(validated.trust_model(), RELEASE_TRUST_MODEL);
         assert_eq!(validated.receipt_blake3(), release_receipt.receipt_blake3());
+
+        // Also assert the outer `VerifyStoreWorldRegallocPccReceipt` carries and serializes the exact v2 `release_receipt`!
+        assert_eq!(
+            receipt.release_receipt.as_ref(),
+            Some(release_receipt),
+            "VerifyStoreWorldRegallocPccReceipt must expose live ReleaseReceipt on release certification"
+        );
+        let outer_json = serde_json::to_string_pretty(receipt).expect("serialize outer receipt");
+        let outer_val: serde_json::Value =
+            serde_json::from_str(&outer_json).expect("parse outer receipt JSON");
+        let embedded_untrusted: UntrustedReceipt = serde_json::from_value(
+            outer_val
+                .get("release_receipt")
+                .cloned()
+                .expect("serialized VerifyStoreWorldRegallocPccReceipt MUST include release_receipt"),
+        )
+        .expect("deserialize embedded release_receipt as UntrustedReceipt");
+        let embedded_validated = embedded_untrusted
+            .revalidate_against(&ReleasePolicy::pinned_435(), expected_artifact, expected_claim_id)
+            .expect("embedded serialized release_receipt MUST revalidate against ReleasePolicy::pinned_435()");
+        assert_eq!(
+            embedded_validated.receipt_blake3(),
+            release_receipt.receipt_blake3()
+        );
+    }
+
+    fn resolve_noble_pcc_bin_for_test() -> PathBuf {
+        use std::sync::OnceLock;
+
+        static PCC_BIN: OnceLock<PathBuf> = OnceLock::new();
+        PCC_BIN
+            .get_or_init(|| {
+                if let Ok(env_bin) = std::env::var("NOBLE_PCC_BIN") {
+                    let p = PathBuf::from(env_bin);
+                    if p.is_file() {
+                        return p;
+                    }
+                }
+                // Build into a separate temp target-dir so outer `cargo test` NEVER deadlocks on
+                // `target/.cargo-lock` AND always compiles the current workspace source!
+                let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+                let separate_target = std::env::temp_dir().join(format!(
+                    "noble-pcc-test-self-bin-target-{}",
+                    std::process::id()
+                ));
+                let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+                let status = Command::new(&cargo_bin)
+                    .current_dir(&repo_root)
+                    .args([
+                        "build",
+                        "--locked",
+                        "--package",
+                        "noble-pcc",
+                        "--bin",
+                        "noble-pcc",
+                        "--target-dir",
+                    ])
+                    .arg(&separate_target)
+                    .status()
+                    .expect("spawn cargo build --bin noble-pcc");
+                assert!(
+                    status.success(),
+                    "failed building noble-pcc CLI binary for serialized JSON revalidation test"
+                );
+                let built = separate_target.join("debug").join("noble-pcc");
+                assert!(built.is_file(), "missing built noble-pcc at {}", built.display());
+                built
+            })
+            .clone()
+    }
+
+    #[test]
+    fn regalloc_receipt_omits_release_receipt_when_none() {
+        let dev_receipt = VerifyStoreWorldRegallocPccReceipt {
+            schema: PCC_REGALLOC_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            verification_scope: REGALLOC_VERIFICATION_SCOPE_LINKED.to_string(),
+            trust_model: "lean4.35-only".to_string(),
+            fn_name: "demo".to_string(),
+            elf_symbol: "demo".to_string(),
+            ssa_blake3: "0".repeat(64),
+            alloc_map_blake3: "1".repeat(64),
+            caller_text_len: 16,
+            whole_linked_text_len: 16,
+            elf_text_len: 16,
+            elf_text_blake3: "2".repeat(64),
+            raw_text_blake3: "3".repeat(64),
+            stmt_blake3: "4".repeat(64),
+            semantics_blake3: "5".repeat(64),
+            lean_module: "NoblePccRegAllocLinked_0000000000000000".to_string(),
+            compact_num_slots: 4,
+            compact_ret_slot: 0,
+            frame_bytes: 0,
+            static_stack_bound_bytes: 8,
+            callee_count: 0,
+            callee_saved_pushed: Vec::new(),
+            callee_store_blake3: None,
+            lean_binary_sha256: "6".repeat(64),
+            lean_ms: 1,
+            axioms: Vec::new(),
+            independent_kernel_recheck: None,
+            release_receipt_blake3: None,
+            release_receipt: None,
+        };
+        let json = serde_json::to_string_pretty(&dev_receipt).expect("serialize dev receipt");
+        let val: serde_json::Value = serde_json::from_str(&json).expect("parse dev receipt JSON");
+        assert!(
+            val.get("release_receipt").is_none(),
+            "non-release VerifyStoreWorldRegallocPccReceipt MUST omit release_receipt"
+        );
+        assert!(val.get("release_receipt_blake3").is_none());
+    }
+
+    #[test]
+    fn regalloc_sw_import_id_derivation_is_deterministic_alpha_invariant_and_domain_separated() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src_a = include_str!("../../../kernels/nssa2/kv_slot_commit.nssa");
+        let src_b = src_a
+            .replace("fn kv_slot_commit", "fn kv_slot_commit_alpha_renamed")
+            .replace("%slot", "%buf_s")
+            .replace("%delta", "%inc_d");
+        let prog_a = parse_store_world_ssa(src_a, &reg).expect("parse a");
+        let prog_b = parse_store_world_ssa(&src_b, &reg).expect("parse b");
+
+        let (id_a, contract_a, effects_a) =
+            derive_canonical_sw_import_id_for_program(&prog_a).expect("derive a");
+        let (id_b, _, _) = derive_canonical_sw_import_id_for_program(&prog_b).expect("derive b");
+        assert_eq!(
+            id_a, id_b,
+            "canonical SwImportId MUST be alpha-invariant to function and variable renaming"
+        );
+        assert_ne!(
+            id_a.to_hex(),
+            prog_a.ssa_blake3(),
+            "SwImportId MUST be domain-separated from v1 ssa_blake3"
+        );
+
+        let mut catalog = ExactImportCatalog::new();
+        catalog
+            .register("kv_slot_commit", &prog_a, contract_a, effects_a)
+            .expect("register");
+        let fake_raw = Blake3Hex::parse(&"ab".repeat(32)).expect("hex");
+        catalog.record_legacy_wrong_domain_hash(fake_raw.clone(), "raw_text_blake3");
+        assert!(catalog.resolve_selector(&id_a.to_hex()).is_ok());
+        let err_wrong_domain = catalog
+            .resolve_selector(fake_raw.as_str())
+            .expect_err("raw_text_blake3 MUST be rejected in SwImportId domain");
+        assert!(
+            err_wrong_domain.to_string().contains("forbidden domain"),
+            "unexpected error: {err_wrong_domain}"
+        );
     }
 
     /// Positive E2E #1 (Wide-Frame Boundary Linked Caller: `frame_bytes >= 136`, executing BOTH
     /// `off = 128` (`0x80`) AND `off = 136` (`disp32`) store+reload across `call_sw`) PLUS ALL 6
     /// mandatory Fail-Closed Negative Controls!
     #[test]
+    #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
     fn regalloc_linked_wide_spill_boundary_e2e_triple_kernel_and_negative_controls() {
         use crate::pcc_elf::DEFAULT_LEAN_BIN;
 
@@ -6456,6 +7129,7 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
     /// compiled in `CanonicalLinkedPcc` mode via `noble-lower`, end-to-end through
     /// `noble-pcc verify-store-world-regalloc-pcc --independent-kernel` (triple-kernel verified)!
     #[test]
+    #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
     fn regalloc_linked_os_step_root_composed_e2e_triple_kernel() {
         use crate::pcc_elf::DEFAULT_LEAN_BIN;
 
@@ -6619,6 +7293,394 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
             ind.con_ron_declarations_checked.unwrap_or(0),
             ind.leanchecker_paranoid_passed,
             receipt.trust_model
+        );
+    }
+
+    /// Positive E2E #3 (Astra Blockers #2 + #5):
+    /// 1. End-to-end positive `SwImportId` (`call_sw @kv_slot_commit#<SwImportId>`) linked regalloc
+    ///    triple-kernel verification against an authenticated single-read `StoreWorldCalleeStore`!
+    /// 2. Spawns the ACTUAL `noble-pcc verify-store-world-regalloc-pcc --independent-kernel` CLI
+    ///    binary, parses its real serialized stdout JSON, extracts `release_receipt`, and passes it
+    ///    through `UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435(), ...)` (plus
+    ///    tampered-receipt and dev/non-release omission controls)!
+    /// 3. Reverse cross-domain swap negative controls (`SwImportId` caller with `RawTextBlake3`
+    ///    placement or raw hash in `callee_hash` -> `E_PCC_REGALLOC_SELECTOR_MISMATCH`; unpinned
+    ///    store in release mode -> `E_PCC_CALLEE_STORE_PIN_REQUIRED`)!
+    #[test]
+    #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
+    fn regalloc_linked_sw_import_id_e2e_triple_kernel_and_cli_v2_revalidation() {
+        use crate::pcc_elf::DEFAULT_LEAN_BIN;
+        use crate::release::check::{decode_hex_32, Subject};
+        use crate::release::custody::PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED;
+        use crate::release::receipt::{ReleasePolicy, UntrustedReceipt, RELEASE_RECEIPT_SCHEMA};
+        use noble_ssa::nssa_store_world_ir::SwLinkCalleeInput;
+
+        let base_olean_dir = shared_regalloc_linked_base_olean_dir();
+        let lower_bin = resolve_untrusted_noble_lower_bin_for_test();
+        let pcc_bin = resolve_noble_pcc_bin_for_test();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let proof_dir = repo_root.join("verification/gpu-lower/proofs");
+        let sandbox = RegallocSandbox::create().expect("sandbox");
+        let store_dir = sandbox.root.join("sw_import_store");
+
+        // 1. Certify & register `kv_slot_commit.nssa` into a `StoreWorldCalleeStore`.
+        let callee_ssa_path = repo_root.join("kernels/nssa2/kv_slot_commit.nssa");
+        let (callee_raw_hash, store_b3) = compile_and_certify_sw_child_into_store(
+            &lower_bin,
+            &callee_ssa_path,
+            &sandbox.root,
+            "kv_slot_commit",
+            &store_dir,
+            "absent",
+            &base_olean_dir,
+        );
+        let (store_index_path, _) = StoreWorldCalleeStore::resolve_store_paths(&store_dir);
+
+        // 2. Derive canonical `SwImportId` from the authenticated store record and project an
+        //    untrusted `SwLinkInputTable` entry keyed by exact `SwImportId` for `noble-lower`.
+        let loaded_store = StoreWorldCalleeStore::load_from_path(&store_index_path)
+            .expect("load certified store");
+        let callee_rec = loaded_store
+            .all()
+            .iter()
+            .find(|r| r.raw_text_blake3.as_str() == callee_raw_hash.as_str())
+            .expect("locate certified kv_slot_commit record");
+        let (sw_import_id, _, _) =
+            derive_canonical_sw_import_id_for_record(callee_rec).expect("derive SwImportId");
+        let sw_import_hex = sw_import_id.to_hex();
+        assert_ne!(
+            sw_import_hex, callee_raw_hash,
+            "SwImportId MUST be domain-separated from raw_text_blake3"
+        );
+
+        let link_in = SwLinkCalleeInput::from_certified_record(
+            callee_rec,
+            Some(sw_import_id.to_blake3_hex()),
+        )
+        .expect("project certified record to SwLinkCalleeInput");
+        let link_table_path = sandbox.root.join("sw_import_link_table.json");
+        fs::write(
+            &link_table_path,
+            serde_json::to_string_pretty(&serde_json::json!({ "callees": [link_in] }))
+                .expect("serialize link table"),
+        )
+        .expect("write link table");
+
+        // 3. Author a v2 `SwImportId` caller (`call_sw @kv_slot_commit#<SwImportId>`) and compile
+        //    it via untrusted `noble-lower compile-store-world-regalloc --canonical-linked-pcc`.
+        let caller_src = format!(
+            "@pre writable_const 0 64\n\
+             @pre readable_const 1 16\n\
+             fn sw_import_caller(buf.u8 %slot, buf.u8 %wire, %seed: i64, %flag: i64) -> i64 {{\n\
+               %c0 = const 0\n\
+               %c1 = const 1\n\
+               %c8 = const 8\n\
+               %val = buf.load_be.u64 %wire, %c0\n\
+               %delta = buf.load_be.u64 %wire, %c8\n\
+               %v0 = i64.xor %val, %seed\n\
+               %r1 = call_sw @kv_slot_commit#{sw_import_hex}(%slot, %c1, %v0, %delta)\n\
+               let mut %acc = copy %r1\n\
+               if %flag {{\n\
+                 %r2 = call_sw @kv_slot_commit#{sw_import_hex}(%slot, %c1, %r1, %delta)\n\
+                 %acc = i64.add %acc, %r2\n\
+               }}\n\
+               %out = i64.xor %acc, %seed\n\
+               ret %out\n\
+             }}\n"
+        );
+        let caller_ssa_path = sandbox.root.join("sw_import_caller.nssa");
+        let caller_elf_path = sandbox.root.join("sw_import_caller.so");
+        let caller_map_path = sandbox.root.join("sw_import_caller.map.json");
+        fs::write(&caller_ssa_path, &caller_src).expect("write v2 caller nssa");
+
+        let compile_out = Command::new(&lower_bin)
+            .args([
+                "compile-store-world-regalloc",
+                "--canonical-linked-pcc",
+                "--ssa",
+            ])
+            .arg(&caller_ssa_path)
+            .arg("--callee-link-table")
+            .arg(&link_table_path)
+            .arg("--out-elf")
+            .arg(&caller_elf_path)
+            .arg("--out-alloc-map")
+            .arg(&caller_map_path)
+            .output()
+            .expect("spawn noble-lower compile-store-world-regalloc for SwImportId caller");
+        assert!(
+            compile_out.status.success(),
+            "noble-lower SwImportId compile failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&compile_out.stdout),
+            String::from_utf8_lossy(&compile_out.stderr)
+        );
+
+        let raw_map_str = fs::read_to_string(&caller_map_path).expect("read map");
+        let parsed_map =
+            parse_regalloc_linked_alloc_map_data_only(&raw_map_str).expect("parse map");
+        assert_eq!(parsed_map.callee_placements.len(), 1);
+        assert_eq!(
+            parsed_map.callee_placements[0].selector_kind,
+            RegallocCalleeSelectorKindInput::SwImportId
+        );
+        assert_eq!(parsed_map.callee_placements[0].callee_hash, sw_import_hex);
+        assert_eq!(
+            parsed_map.callee_placements[0].raw_text_blake3,
+            callee_raw_hash
+        );
+
+        // 4. Invoke the ACTUAL `noble-pcc verify-store-world-regalloc-pcc --independent-kernel`
+        //    CLI binary and revalidate the ACTUAL serialized `release_receipt` JSON!
+        let cli_out = Command::new(&pcc_bin)
+            .arg("verify-store-world-regalloc-pcc")
+            .arg("--ssa")
+            .arg(&caller_ssa_path)
+            .arg("--elf")
+            .arg(&caller_elf_path)
+            .arg("--alloc-map")
+            .arg(&caller_map_path)
+            .arg("--callee-store")
+            .arg(&store_index_path)
+            .arg("--expected-callee-store-blake3")
+            .arg(&store_b3)
+            .arg("--require-pinned-store")
+            .arg("--proof-dir")
+            .arg(&proof_dir)
+            .arg("--lean-bin")
+            .arg(DEFAULT_LEAN_BIN)
+            .arg("--olean-dir")
+            .arg(&base_olean_dir)
+            .arg("--independent-kernel")
+            .arg("--timeout-ms")
+            .arg("300000")
+            .output()
+            .expect("spawn noble-pcc verify-store-world-regalloc-pcc CLI");
+        let cli_stdout = String::from_utf8_lossy(&cli_out.stdout);
+        let cli_stderr = String::from_utf8_lossy(&cli_out.stderr);
+        assert!(
+            cli_out.status.success(),
+            "noble-pcc CLI SwImportId triple-kernel verify failed (exit {:?}):\nstdout:\n{cli_stdout}\nstderr:\n{cli_stderr}",
+            cli_out.status.code()
+        );
+
+        let cli_json: serde_json::Value = serde_json::from_str(&cli_stdout)
+            .expect("parse actual CLI JSON stdout of verify-store-world-regalloc-pcc");
+        assert_eq!(cli_json["verified"], serde_json::json!(true));
+        assert_eq!(cli_json["status"], serde_json::json!("verified"));
+        assert_eq!(
+            cli_json["verification_scope"],
+            serde_json::json!(REGALLOC_VERIFICATION_SCOPE_LINKED)
+        );
+        assert_eq!(
+            cli_json["trust_model"],
+            serde_json::json!(RELEASE_TRUST_MODEL)
+        );
+        assert_eq!(cli_json["callee_count"], serde_json::json!(1));
+
+        let rel_val = cli_json
+            .get("release_receipt")
+            .cloned()
+            .expect("CLI JSON on triple-kernel release run MUST expose `release_receipt`");
+        assert_eq!(rel_val["schema"], serde_json::json!(RELEASE_RECEIPT_SCHEMA));
+        assert_eq!(
+            rel_val["receipt_blake3"],
+            cli_json["release_receipt_blake3"]
+        );
+
+        let elf_bytes = fs::read(&caller_elf_path).expect("read elf");
+        let extracted = extract_elf_dynamic_symbol_text_loader_view_only(
+            &elf_bytes,
+            "sw_import_caller",
+            MAX_PCC_LINKED_TEXT_BYTES,
+        )
+        .expect("extract elf text");
+        let expected_artifact = *blake3::hash(&extracted.bytes).as_bytes();
+        let ssa_b3 = cli_json["ssa_blake3"].as_str().expect("ssa_blake3");
+        let alloc_b3 = cli_json["alloc_map_blake3"]
+            .as_str()
+            .expect("alloc_map_blake3");
+        let stmt_b3 = cli_json["stmt_blake3"].as_str().expect("stmt_blake3");
+        let subject = Subject::StoreWorldRegallocLinked {
+            fn_name: "sw_import_caller".to_string(),
+            ssa_blake3: decode_hex_32(ssa_b3, "ssa_blake3").expect("ssa hex"),
+            alloc_map_blake3: decode_hex_32(alloc_b3, "alloc_map_blake3").expect("alloc hex"),
+            elf_text_blake3: expected_artifact,
+            stmt_blake3: decode_hex_32(stmt_b3, "stmt_blake3").expect("stmt hex"),
+            callee_count: 1,
+        };
+        let closure_b3 = decode_hex_32(
+            PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED,
+            "source_closure",
+        )
+        .expect("closure hex");
+        let expected_claim_id = subject.claim_id(&closure_b3);
+
+        let untrusted_v2: UntrustedReceipt = serde_json::from_value(rel_val.clone())
+            .expect("deserialize actual CLI release_receipt as UntrustedReceipt");
+        let revalidated = untrusted_v2
+            .revalidate_against(&ReleasePolicy::pinned_435(), expected_artifact, expected_claim_id)
+            .expect("ACTUAL serialized CLI release_receipt MUST pass UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435(), ...)");
+        assert_eq!(revalidated.subject_kind(), "store_world_regalloc_linked");
+        assert_eq!(revalidated.trust_model(), RELEASE_TRUST_MODEL);
+        assert!(!revalidated.is_live_replayed());
+
+        // Tampered serialized CLI v2 receipt MUST fail closed!
+        let mut tampered_rel = rel_val;
+        tampered_rel["con_ron_declarations_checked"] = serde_json::json!(0usize);
+        let tampered_untrusted: UntrustedReceipt =
+            serde_json::from_value(tampered_rel).expect("parse tampered");
+        assert_eq!(
+            tampered_untrusted
+                .revalidate_against(&ReleasePolicy::pinned_435(), expected_artifact, expected_claim_id)
+                .expect_err("tampered CLI v2 release_receipt MUST fail closed")
+                .code,
+            "E_RELEASE_RECEIPT_CON_RON_DECLS"
+        );
+
+        // 5. Non-release CLI run (without `--independent-kernel`, explicit base `.olean` BLAKE3 pins) MUST OMIT `release_receipt`!
+        let olean_pins_csv = REGALLOC_LINKED_LEAN_MODULES
+            .iter()
+            .map(|m| {
+                let bytes = fs::read(base_olean_dir.join(format!("{m}.olean")))
+                    .expect("read cached linked base olean");
+                format!("{m}={}", blake3::hash(&bytes).to_hex())
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let dev_out = Command::new(&pcc_bin)
+            .arg("verify-store-world-regalloc-pcc")
+            .arg("--ssa")
+            .arg(&caller_ssa_path)
+            .arg("--elf")
+            .arg(&caller_elf_path)
+            .arg("--alloc-map")
+            .arg(&caller_map_path)
+            .arg("--callee-store")
+            .arg(&store_index_path)
+            .arg("--expected-callee-store-blake3")
+            .arg(&store_b3)
+            .arg("--proof-dir")
+            .arg(&proof_dir)
+            .arg("--lean-bin")
+            .arg(DEFAULT_LEAN_BIN)
+            .arg("--olean-dir")
+            .arg(&base_olean_dir)
+            .arg("--expected-olean-blake3")
+            .arg(&olean_pins_csv)
+            .arg("--timeout-ms")
+            .arg("300000")
+            .output()
+            .expect("spawn non-release noble-pcc CLI");
+        assert!(
+            dev_out.status.success(),
+            "non-release CLI verify failed: {}",
+            String::from_utf8_lossy(&dev_out.stdout)
+        );
+        let dev_json: serde_json::Value =
+            serde_json::from_slice(&dev_out.stdout).expect("parse non-release CLI JSON");
+        assert!(
+            dev_json.get("release_receipt").is_none(),
+            "non-release CLI JSON MUST omit release_receipt"
+        );
+        assert_ne!(
+            dev_json["trust_model"].as_str(),
+            Some(RELEASE_TRUST_MODEL)
+        );
+
+        // 6. Reverse Cross-Domain Swap Negative Controls on the `SwImportId` caller!
+        // (a) Swap `selector_kind` from `SwImportId` -> `RawTextBlake3` -> `E_PCC_REGALLOC_SELECTOR_MISMATCH`.
+        {
+            let mut swapped_map = parsed_map.clone();
+            swapped_map.callee_placements[0].selector_kind =
+                RegallocCalleeSelectorKindInput::RawTextBlake3;
+            let neg_map = sandbox.root.join("neg_sw_import_to_raw_kind.map.json");
+            fs::write(
+                &neg_map,
+                serde_json::to_string_pretty(&swapped_map).expect("ser"),
+            )
+            .expect("write");
+            let err = run_verify_store_world_regalloc_pcc_with_release_receipt(
+                &VerifyStoreWorldRegallocPccArgs {
+                    ssa_path: caller_ssa_path.clone(),
+                    elf_path: caller_elf_path.clone(),
+                    alloc_map_path: neg_map,
+                    out_lean: None,
+                    elf_symbol: None,
+                    callee_store: Some(store_index_path.clone()),
+                    expected_callee_store_blake3: Some(store_b3.clone()),
+                    require_pinned_store: true,
+                    proof_dir: proof_dir.clone(),
+                    lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+                    olean_dir: Some(base_olean_dir.clone()),
+                    independent_kernel: true,
+                    timeout_ms: 300_000,
+                    trust: LeanTrustOptions::default(),
+                },
+            )
+            .expect_err("SwImportId caller with RawTextBlake3 selector_kind MUST fail closed");
+            assert_eq!(err.code, "E_PCC_REGALLOC_SELECTOR_MISMATCH", "err={err}");
+        }
+
+        // (b) Put `raw_text_blake3` into `callee_hash` while keeping `SwImportId` -> `E_PCC_REGALLOC_SELECTOR_MISMATCH`.
+        {
+            let mut swapped_hash = parsed_map.clone();
+            swapped_hash.callee_placements[0].callee_hash = callee_raw_hash.clone();
+            let neg_map = sandbox.root.join("neg_sw_import_raw_hash.map.json");
+            fs::write(
+                &neg_map,
+                serde_json::to_string_pretty(&swapped_hash).expect("ser"),
+            )
+            .expect("write");
+            let err = run_verify_store_world_regalloc_pcc_with_release_receipt(
+                &VerifyStoreWorldRegallocPccArgs {
+                    ssa_path: caller_ssa_path.clone(),
+                    elf_path: caller_elf_path.clone(),
+                    alloc_map_path: neg_map,
+                    out_lean: None,
+                    elf_symbol: None,
+                    callee_store: Some(store_index_path.clone()),
+                    expected_callee_store_blake3: Some(store_b3.clone()),
+                    require_pinned_store: true,
+                    proof_dir: proof_dir.clone(),
+                    lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+                    olean_dir: Some(base_olean_dir.clone()),
+                    independent_kernel: true,
+                    timeout_ms: 300_000,
+                    trust: LeanTrustOptions::default(),
+                },
+            )
+            .expect_err("SwImportId placement carrying raw_text_blake3 MUST fail closed");
+            assert_eq!(err.code, "E_PCC_REGALLOC_SELECTOR_MISMATCH", "err={err}");
+        }
+
+        // (c) Omitting store pin in release mode on `SwImportId` caller -> `E_PCC_CALLEE_STORE_PIN_REQUIRED`.
+        {
+            let err = run_verify_store_world_regalloc_pcc_with_release_receipt(
+                &VerifyStoreWorldRegallocPccArgs {
+                    ssa_path: caller_ssa_path,
+                    elf_path: caller_elf_path,
+                    alloc_map_path: caller_map_path,
+                    out_lean: None,
+                    elf_symbol: None,
+                    callee_store: Some(store_index_path),
+                    expected_callee_store_blake3: None,
+                    require_pinned_store: false,
+                    proof_dir,
+                    lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
+                    olean_dir: Some(base_olean_dir),
+                    independent_kernel: true,
+                    timeout_ms: 300_000,
+                    trust: LeanTrustOptions::default(),
+                },
+            )
+            .expect_err("unpinned store in release mode for SwImportId caller MUST fail closed");
+            assert_eq!(err.code, "E_PCC_CALLEE_STORE_PIN_REQUIRED", "err={err}");
+        }
+
+        eprintln!(
+            "[E2E-3 SW-IMPORT-ID + CLI-V2-RECEIPT] sw_import_id={sw_import_hex} \
+             cli_v2_receipt_blake3={} revalidated=PASS reverse_swap_negatives=3/3",
+            revalidated.receipt_blake3()
         );
     }
 }

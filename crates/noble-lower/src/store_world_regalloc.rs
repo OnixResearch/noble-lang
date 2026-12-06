@@ -8049,4 +8049,593 @@ fn bad_volatile(buf.u8 %mmio) -> i64 {
                 .expect("write os_root_link_table.json");
         }
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn regalloc_canonical_linked_guarded_silicon_differential_parity() {
+        use crate::store_world_emit::compile_store_world_ssa_with_link_inputs;
+        use noble_ssa::nssa_store_world_ir::{CodeBodySubrange, UntrustedSwLinkSpec};
+        use std::process::Command;
+
+        // 1. Compile BOTH `wide_spill_boundary_caller` (off=128 disp8 + off=136 disp32 across
+        //    `call_sw @kv_slot_commit`) AND `os_step_root_composed` (3 certified OS callees) in
+        //    both `CanonicalLinkedPcc` AND baseline stack-slot modes.
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+        // Fixture A: `wide_spill_boundary_caller`
+        let slot_commit_src = include_str!("../../../kernels/nssa2/kv_slot_commit.nssa");
+        let slot_commit_parsed =
+            parse_store_world_ssa(slot_commit_src, &reg).expect("parse kv_slot_commit");
+        let slot_commit_stack =
+            compile_store_world_ssa_to_linked_elf(slot_commit_src, None).expect("compile callee");
+        let mut ws_table = SwLinkInputTable::new();
+        let ws_callee_hash = slot_commit_stack.raw_linked_text_blake3.clone();
+        ws_table
+            .register(
+                SwLinkCalleeInput::from_untrusted_compiled(UntrustedSwLinkSpec {
+                    parsed_prog: &slot_commit_parsed,
+                    text_bytes: slot_commit_stack.linked_text_bytes.clone(),
+                    body_subranges: vec![CodeBodySubrange {
+                        start_offset: 0,
+                        end_offset: slot_commit_stack.linked_text_len as u64,
+                    }],
+                    callee_target_offsets: Vec::new(),
+                    import_id_hex: None,
+                })
+                .expect("build kv_slot_commit link input"),
+            )
+            .expect("register kv_slot_commit");
+
+        let mut ws_src = String::from(
+            "@pre writable_const 0 64\n\
+             @pre readable_const 1 256\n\
+             fn wide_spill_boundary_caller(buf.u8 %slot, buf.u8 %wire, %seed: i64, %flag: i64) -> i64 {\n\
+               %c1 = const 1\n",
+        );
+        for i in 0..22usize {
+            let off = i * 8;
+            ws_src.push_str(&format!("  %o{i} = const {off}\n"));
+            ws_src.push_str(&format!("  %w{i} = buf.load.u64 %wire, %o{i}\n"));
+            ws_src.push_str(&format!("  %v{i} = i64.xor %w{i}, %seed\n"));
+        }
+        ws_src.push_str(&format!(
+            "  %rc = call_sw @kv_slot_commit#{ws_callee_hash}(%slot, %c1, %v0, %v1)\n"
+        ));
+        ws_src.push_str("  let mut %acc = copy %rc\n");
+        ws_src.push_str("  if %flag {\n");
+        ws_src.push_str("    %acc = i64.add %acc, %seed\n");
+        ws_src.push_str("  }\n");
+        for i in 0..22usize {
+            let op = if i % 2 == 0 { "add" } else { "xor" };
+            ws_src.push_str(&format!("  %acc = i64.{op} %acc, %v{i}\n"));
+        }
+        ws_src.push_str("  %c0 = const 0\n");
+        ws_src.push_str("  buf.store.u64 %slot, %c0, %acc\n");
+        ws_src.push_str("  ret %acc\n}\n");
+
+        let ws_canon = compile_store_world_regalloc_ssa_with_link_table(
+            &ws_src,
+            None,
+            &ws_table,
+            RegallocCalleeAbiKind::StackStoreWorld,
+            RegallocEmitMode::CanonicalLinkedPcc,
+        )
+        .expect("compile wide_spill_boundary_caller canonical");
+        let ws_base = compile_store_world_ssa_with_link_inputs(&ws_src, None, &ws_table)
+            .expect("compile wide_spill_boundary_caller baseline");
+        assert!(ws_canon.wide_spills_triggered && ws_canon.max_spill_off >= 136);
+
+        // Fixture B: `os_step_root_composed`
+        let child_sources: &[(&str, &str)] = &[
+            (
+                "os_cap_arena",
+                include_str!("../../../kernels/os/os_cap_arena.nssa"),
+            ),
+            (
+                "os_gpu_compositor_auth",
+                include_str!("../../../kernels/os/os_gpu_compositor_auth.nssa"),
+            ),
+            (
+                "os_nvme_queue",
+                include_str!("../../../kernels/os/os_nvme_queue.nssa"),
+            ),
+        ];
+        let mut os_table = SwLinkInputTable::new();
+        for &(_label, src) in child_sources {
+            let parsed = parse_store_world_ssa(src, &reg).expect("parse OS child");
+            let art = compile_store_world_ssa_to_linked_elf(src, None).expect("compile OS child");
+            os_table
+                .register(
+                    SwLinkCalleeInput::from_untrusted_compiled(UntrustedSwLinkSpec {
+                        parsed_prog: &parsed,
+                        text_bytes: art.linked_text_bytes,
+                        body_subranges: vec![CodeBodySubrange {
+                            start_offset: 0,
+                            end_offset: art.linked_text_len as u64,
+                        }],
+                        callee_target_offsets: Vec::new(),
+                        import_id_hex: None,
+                    })
+                    .expect("build OS child link input"),
+                )
+                .expect("register OS child");
+        }
+        let root_src = include_str!("../../../kernels/os/os_step_root_composed.nssa");
+        let os_canon = compile_store_world_regalloc_ssa_with_link_table(
+            root_src,
+            None,
+            &os_table,
+            RegallocCalleeAbiKind::StackStoreWorld,
+            RegallocEmitMode::CanonicalLinkedPcc,
+        )
+        .expect("compile os_step_root_composed canonical");
+        let os_base = compile_store_world_ssa_with_link_inputs(root_src, None, &os_table)
+            .expect("compile os_step_root_composed baseline");
+
+        // 2. Materialize binaries + standalone C11 / x86-64 asm guarded silicon harness into a
+        //    private temp directory (preserving `#![forbid(unsafe_code)]` in Rust!).
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-regalloc-guarded-silicon-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir guarded silicon temp dir");
+
+        let ws_canon_bin = tmp_dir.join("wide_spill_canonical.bin");
+        let ws_base_bin = tmp_dir.join("wide_spill_baseline.bin");
+        let os_canon_bin = tmp_dir.join("os_root_canonical.bin");
+        let os_base_bin = tmp_dir.join("os_root_baseline.bin");
+        std::fs::write(&ws_canon_bin, &ws_canon.linked_text_bytes).expect("write ws_canon");
+        std::fs::write(&ws_base_bin, &ws_base.linked_text_bytes).expect("write ws_base");
+        std::fs::write(&os_canon_bin, &os_canon.linked_text_bytes).expect("write os_canon");
+        std::fs::write(&os_base_bin, &os_base.linked_text_bytes).expect("write os_base");
+
+        let tramp_s = tmp_dir.join("trampoline.S");
+        let harness_c = tmp_dir.join("harness.c");
+        let harness_bin = tmp_dir.join("guarded_silicon_harness");
+
+        // System V AMD64 trampoline:
+        //   uint64_t call_abi_checked(void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *clobber_mask);
+        // - Enforces 16-byte pre-call RSP alignment (callee enters with RSP % 16 == 8)
+        // - Poisons 4096 B of stack below RSP with 0xA5A5A5A5DEADBEEF before every call
+        // - Loads known sentinels into rbx, rbp, r12, r13, r14, r15 and verifies exact preservation
+        //   plus exact RSP restoration on return!
+        let tramp_src = r#"
+.text
+.globl call_abi_checked
+.type call_abi_checked, @function
+call_abi_checked:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $24, %rsp
+    movq %rdi, 0(%rsp)
+    movq %rsp, 8(%rsp)
+    movq %r9, 16(%rsp)
+
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    movq %r8,  %rcx
+
+    movabsq $0xA5A5A5A5DEADBEEF, %rax
+    leaq -4096(%rsp), %r11
+    movq $512, %rbx
+.Lpoison_loop:
+    movq %rax, (%r11)
+    addq $8, %r11
+    decq %rbx
+    jnz .Lpoison_loop
+
+    movabsq $0x1111222233334444, %rbx
+    movabsq $0x2222333344445555, %rbp
+    movabsq $0x3333444455556666, %r12
+    movabsq $0x4444555566667777, %r13
+    movabsq $0x5555666677778888, %r14
+    movabsq $0x6666777788889999, %r15
+
+    movq 0(%rsp), %r10
+    call *%r10
+
+    xorq %rcx, %rcx
+    movabsq $0x1111222233334444, %rdx
+    cmpq %rdx, %rbx
+    je .Lok_rbx
+    orq $1, %rcx
+.Lok_rbx:
+    movabsq $0x2222333344445555, %rdx
+    cmpq %rdx, %rbp
+    je .Lok_rbp
+    orq $2, %rcx
+.Lok_rbp:
+    movabsq $0x3333444455556666, %rdx
+    cmpq %rdx, %r12
+    je .Lok_r12
+    orq $4, %rcx
+.Lok_r12:
+    movabsq $0x4444555566667777, %rdx
+    cmpq %rdx, %r13
+    je .Lok_r13
+    orq $8, %rcx
+.Lok_r13:
+    movabsq $0x5555666677778888, %rdx
+    cmpq %rdx, %r14
+    je .Lok_r14
+    orq $16, %rcx
+.Lok_r14:
+    movabsq $0x6666777788889999, %rdx
+    cmpq %rdx, %r15
+    je .Lok_r15
+    orq $32, %rcx
+.Lok_r15:
+    cmpq 8(%rsp), %rsp
+    je .Lok_rsp
+    orq $64, %rcx
+.Lok_rsp:
+    movq 16(%rsp), %r9
+    movq %rcx, (%r9)
+
+    addq $24, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
+.size call_abi_checked, .-call_abi_checked
+.section .note.GNU-stack,"",@progbits
+"#;
+
+        let harness_src = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+extern uint64_t call_abi_checked(
+    void *fn,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t *clobber_mask
+);
+
+typedef struct {
+    uint8_t *base;
+    uint8_t *data;
+    size_t data_size;
+    size_t total_size;
+} GuardedMem;
+
+static GuardedMem alloc_guarded_rw(size_t data_pages_bytes) {
+    const size_t page = 4096;
+    size_t total = page + data_pages_bytes + page;
+    void *raw = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        perror("mmap guarded rw");
+        exit(2);
+    }
+    uint8_t *b = (uint8_t *)raw;
+    if (mprotect(b, page, PROT_NONE) != 0) {
+        perror("mprotect lo");
+        exit(2);
+    }
+    if (mprotect(b + page + data_pages_bytes, page, PROT_NONE) != 0) {
+        perror("mprotect hi");
+        exit(2);
+    }
+    GuardedMem g;
+    g.base = b;
+    g.data = b + page;
+    g.data_size = data_pages_bytes;
+    g.total_size = total;
+    return g;
+}
+
+static GuardedMem load_guarded_rx(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        perror(path);
+        exit(2);
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        perror("fseek");
+        exit(2);
+    }
+    long sz = ftell(f);
+    if (sz <= 0) {
+        fprintf(stderr, "empty binary: %s\n", path);
+        exit(2);
+    }
+    rewind(f);
+    size_t n = (size_t)sz;
+    size_t data_pages = ((n + 4095) / 4096) * 4096;
+    GuardedMem g = alloc_guarded_rw(data_pages);
+    memset(g.data, 0xCC, data_pages);
+    if (fread(g.data, 1, n, f) != n) {
+        perror("fread");
+        exit(2);
+    }
+    fclose(f);
+    if (mprotect(g.data, data_pages, PROT_READ | PROT_EXEC) != 0) {
+        perror("mprotect RX");
+        exit(2);
+    }
+    return g;
+}
+
+static uint64_t xorshift64(uint64_t *st) {
+    uint64_t x = *st;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *st = x;
+    return x;
+}
+
+static void fill_prng(uint8_t *dst, size_t n, uint64_t *st) {
+    for (size_t i = 0; i < n; i += 8) {
+        uint64_t v = xorshift64(st);
+        size_t rem = n - i;
+        memcpy(dst + i, &v, rem < 8 ? rem : 8);
+    }
+}
+
+static void write_u64_le(uint8_t *buf, size_t off, uint64_t v) {
+    memcpy(buf + off, &v, 8);
+}
+
+static uint64_t read_u64_le(const uint8_t *buf, size_t off) {
+    uint64_t v = 0;
+    memcpy(&v, buf + off, 8);
+    return v;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 5) {
+        fprintf(stderr, "usage: %s <ws_canon> <ws_base> <os_canon> <os_base>\n", argv[0]);
+        return 2;
+    }
+
+    GuardedMem ws_canon_rx = load_guarded_rx(argv[1]);
+    GuardedMem ws_base_rx  = load_guarded_rx(argv[2]);
+    GuardedMem os_canon_rx = load_guarded_rx(argv[3]);
+    GuardedMem os_base_rx  = load_guarded_rx(argv[4]);
+
+    /* Suite 1: 3,000 live PROT_NONE guarded calls on `wide_spill_boundary_caller`
+     * (alternating lo-guard and hi-guard flush for BOTH 64 B slot and 256 B wire). */
+    GuardedMem slot_c_mem = alloc_guarded_rw(4096);
+    GuardedMem slot_b_mem = alloc_guarded_rw(4096);
+    GuardedMem wire_c_mem = alloc_guarded_rw(4096);
+    GuardedMem wire_b_mem = alloc_guarded_rw(4096);
+
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    uint64_t mismatches = 0;
+    uint64_t clobbers = 0;
+    const uint64_t WS_CALLS = 3000;
+
+    for (uint64_t i = 0; i < WS_CALLS; i++) {
+        uint8_t *slot_c = (i & 1) ? (slot_c_mem.data + 4096 - 64)  : slot_c_mem.data;
+        uint8_t *slot_b = (i & 1) ? (slot_b_mem.data + 4096 - 64)  : slot_b_mem.data;
+        uint8_t *wire_c = (i & 1) ? (wire_c_mem.data + 4096 - 256) : wire_c_mem.data;
+        uint8_t *wire_b = (i & 1) ? (wire_b_mem.data + 4096 - 256) : wire_b_mem.data;
+
+        uint8_t init_slot[64];
+        uint8_t init_wire[256];
+        fill_prng(init_slot, sizeof(init_slot), &rng);
+        fill_prng(init_wire, sizeof(init_wire), &rng);
+        memcpy(slot_c, init_slot, 64);
+        memcpy(slot_b, init_slot, 64);
+        memcpy(wire_c, init_wire, 256);
+        memcpy(wire_b, init_wire, 256);
+
+        uint64_t seed = xorshift64(&rng);
+        uint64_t flag = (i % 3 == 0) ? 0ULL : ((i % 3 == 1) ? 1ULL : (xorshift64(&rng) | 1ULL));
+
+        uint64_t clob_c = 0, clob_b = 0;
+        uint64_t rc = call_abi_checked(
+            ws_canon_rx.data, (uint64_t)(uintptr_t)slot_c, (uint64_t)(uintptr_t)wire_c, seed, flag, &clob_c
+        );
+        uint64_t rb = call_abi_checked(
+            ws_base_rx.data,  (uint64_t)(uintptr_t)slot_b, (uint64_t)(uintptr_t)wire_b, seed, flag, &clob_b
+        );
+        if (clob_c != 0 || clob_b != 0) {
+            fprintf(stderr, "wide_spill call %llu clobber canon=0x%llx base=0x%llx\n",
+                    (unsigned long long)i, (unsigned long long)clob_c, (unsigned long long)clob_b);
+            clobbers++;
+        }
+        if (rc != rb || memcmp(slot_c, slot_b, 64) != 0) {
+            fprintf(stderr, "wide_spill call %llu mismatch rc=0x%llx rb=0x%llx\n",
+                    (unsigned long long)i, (unsigned long long)rc, (unsigned long long)rb);
+            mismatches++;
+        }
+    }
+
+    /* Suite 2: 3,000 live PROT_NONE guarded calls on `os_step_root_composed`
+     * (16,384 B world flush against BOTH lo and hi PROT_NONE simultaneously;
+     *  128 B io mailbox alternating lo-guard and hi-guard PROT_NONE flush). */
+    GuardedMem world_c_mem = alloc_guarded_rw(16384);
+    GuardedMem world_b_mem = alloc_guarded_rw(16384);
+    GuardedMem io_c_mem    = alloc_guarded_rw(4096);
+    GuardedMem io_b_mem    = alloc_guarded_rw(4096);
+
+    const uint64_t OS_EPOCHS = 300;
+    const uint64_t EVENTS_PER_EPOCH = 10;
+    uint64_t os_calls = 0;
+
+    for (uint64_t ep = 0; ep < OS_EPOCHS; ep++) {
+        memset(world_c_mem.data, 0, 16384);
+        memset(world_b_mem.data, 0, 16384);
+
+        for (uint64_t step = 0; step < EVENTS_PER_EPOCH; step++) {
+            uint64_t hi = (os_calls & 1);
+            uint8_t *io_c = hi ? (io_c_mem.data + 4096 - 128) : io_c_mem.data;
+            uint8_t *io_b = hi ? (io_b_mem.data + 4096 - 128) : io_b_mem.data;
+            memset(io_c, 0, 128);
+            memset(io_b, 0, 128);
+
+            uint64_t ev = 0;
+            uint64_t arg = 0;
+            uint64_t gpu_slot  = read_u64_le(world_c_mem.data, 2240 + 40);
+            uint64_t gpu_epoch = read_u64_le(world_c_mem.data, 2240 + 48);
+            uint64_t nvme_slot = read_u64_le(world_c_mem.data, 2240 + 56);
+
+            if (step == 0) {
+                /* BOOT_INIT */
+                ev = 0;
+                arg = 1024 + (ep & 0x3FF);
+            } else if (step == 1) {
+                /* QUERY_STATUS */
+                ev = 4;
+                arg = 0;
+            } else if (step == 2) {
+                /* Valid GPU_AUTH_DRAW (sub_op=1 FILL) */
+                ev = 2;
+                write_u64_le(io_c, 0, gpu_slot);
+                write_u64_le(io_c, 8, gpu_epoch);
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, (xorshift64(&rng) & 7));
+                write_u64_le(io_c, 40, (xorshift64(&rng) & 7));
+                write_u64_le(io_c, 48, 2);
+                write_u64_le(io_c, 56, 2);
+                write_u64_le(io_c, 64, 0x00AABBCCULL ^ ep);
+            } else if (step == 3) {
+                /* Unauthorized GPU_AUTH_DRAW (stale epoch) */
+                ev = 2;
+                write_u64_le(io_c, 0, gpu_slot);
+                write_u64_le(io_c, 8, gpu_epoch + 99);
+                write_u64_le(io_c, 24, 1);
+            } else if (step == 4 || step == 5) {
+                /* NVME_QUEUE_OP (sub_op=1 submit / sub_op=2 complete) */
+                ev = 3;
+                uint64_t nvme_epoch = gpu_epoch;
+                write_u64_le(io_c, 0, nvme_slot);
+                write_u64_le(io_c, 8, nvme_epoch);
+                write_u64_le(io_c, 24, (step == 4) ? 1 : 2);
+                write_u64_le(io_c, 32, ep & 63);
+                write_u64_le(io_c, 40, 1);
+                write_u64_le(io_c, 48, (step == 4) ? 1 : 0);
+            } else if (step == 6) {
+                /* CAP_OP (sub_op=1 MINT) */
+                ev = 1;
+                arg = (ep & 3) + 1;
+                write_u64_le(io_c, 16, 0x1F);
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 1);
+            } else if (step == 7) {
+                /* CAP_OP (sub_op=4 REVOKE gpu_slot) */
+                ev = 1;
+                write_u64_le(io_c, 0, gpu_slot);
+                write_u64_le(io_c, 8, gpu_epoch);
+                write_u64_le(io_c, 24, 4);
+            } else if (step == 8) {
+                /* Post-revoke GPU_AUTH_DRAW (MUST deny identically!) */
+                ev = 2;
+                write_u64_le(io_c, 0, gpu_slot);
+                write_u64_le(io_c, 8, gpu_epoch);
+                write_u64_le(io_c, 24, 1);
+            } else {
+                /* Invalid event code */
+                ev = 99;
+                arg = xorshift64(&rng);
+            }
+            memcpy(io_b, io_c, 128);
+
+            uint64_t clob_c = 0, clob_b = 0;
+            uint64_t rc = call_abi_checked(
+                os_canon_rx.data, (uint64_t)(uintptr_t)world_c_mem.data, (uint64_t)(uintptr_t)io_c, ev, arg, &clob_c
+            );
+            uint64_t rb = call_abi_checked(
+                os_base_rx.data,  (uint64_t)(uintptr_t)world_b_mem.data, (uint64_t)(uintptr_t)io_b, ev, arg, &clob_b
+            );
+            os_calls++;
+            if (clob_c != 0 || clob_b != 0) {
+                fprintf(stderr, "os_root call %llu clobber canon=0x%llx base=0x%llx\n",
+                        (unsigned long long)os_calls, (unsigned long long)clob_c, (unsigned long long)clob_b);
+                clobbers++;
+            }
+            if (rc != rb
+                || memcmp(world_c_mem.data, world_b_mem.data, 16384) != 0
+                || memcmp(io_c, io_b, 128) != 0) {
+                fprintf(stderr, "os_root ep=%llu step=%llu mismatch rc=0x%llx rb=0x%llx\n",
+                        (unsigned long long)ep, (unsigned long long)step,
+                        (unsigned long long)rc, (unsigned long long)rb);
+                mismatches++;
+            }
+        }
+    }
+
+    printf("GUARDED_SILICON_PARITY_PASS wide_spill_calls=%llu os_root_calls=%llu total_calls=%llu mismatches=%llu clobbers=%llu\n",
+           (unsigned long long)WS_CALLS,
+           (unsigned long long)os_calls,
+           (unsigned long long)(WS_CALLS + os_calls),
+           (unsigned long long)mismatches,
+           (unsigned long long)clobbers);
+    return (mismatches == 0 && clobbers == 0) ? 0 : 1;
+}
+"#;
+
+        std::fs::write(&tramp_s, tramp_src).expect("write trampoline.S");
+        std::fs::write(&harness_c, harness_src).expect("write harness.c");
+
+        let cc = std::env::var("CC")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let nix_clang =
+                    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+                if std::path::Path::new(nix_clang).is_file() {
+                    Some(nix_clang.to_string())
+                } else {
+                    Some("cc".to_string())
+                }
+            })
+            .expect("resolve host C compiler");
+
+        let compile = Command::new(&cc)
+            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg(&harness_c)
+            .arg(&tramp_s)
+            .arg("-o")
+            .arg(&harness_bin)
+            .output()
+            .expect("compile guarded silicon differential parity harness");
+        assert!(
+            compile.status.success(),
+            "failed compiling guarded silicon harness with `{cc}`:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let run = Command::new(&harness_bin)
+            .arg(&ws_canon_bin)
+            .arg(&ws_base_bin)
+            .arg(&os_canon_bin)
+            .arg(&os_base_bin)
+            .output()
+            .expect("execute guarded silicon differential parity harness");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert!(
+            run.status.success(),
+            "guarded silicon parity harness failed (exit {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            run.status.code()
+        );
+        assert!(
+            stdout.contains(
+                "GUARDED_SILICON_PARITY_PASS wide_spill_calls=3000 os_root_calls=3000 total_calls=6000 mismatches=0 clobbers=0"
+            ),
+            "unexpected guarded silicon output:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        eprintln!("[GUARDED-SILICON] {}", stdout.trim());
+    }
 }
