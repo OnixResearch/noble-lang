@@ -59,11 +59,14 @@ use noble_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
 use noble_lower::store_world_emit::{
     compile_store_world_program, compile_store_world_ssa_to_linked_elf,
-    compile_store_world_ssa_with_sw_store, store_world_text_hex_diagnostic,
-    StoreWorldCalleeStore, StoreWorldProgramKind,
+    compile_store_world_ssa_with_link_inputs, compile_store_world_ssa_with_sw_store,
+    store_world_text_hex_diagnostic, StoreWorldCalleeStore, StoreWorldProgramKind,
 };
 use noble_lower::store_world_regalloc::{
-    build_regalloc_cli_output, compile_store_world_ssa_regalloc, RegallocCliOutputs,
+    build_regalloc_cli_output, build_regalloc_linked_cli_output, compile_store_world_ssa_regalloc,
+    compile_store_world_regalloc_ssa_with_link_table, compile_store_world_regalloc_ssa_with_store,
+    load_sw_link_input_table_from_path, RegallocCalleeAbiKind, RegallocCliOutputs,
+    RegallocEmitMode,
 };
 use noble_lower::unikernel::{
     parse_ipv4_octets, run_build_noble_os, run_build_unikernel, BuildNobleOsArgs,
@@ -595,11 +598,29 @@ fn main() {
                 serde_json::json!({
                     "status": "error",
                     "code": "E_USAGE",
-                    "error": "compile-store-world-regalloc requires --ssa <FILE.nssa> [--out-elf <OUT.so>] [--out-bin <RAW.bin>] [--out-alloc-map <MAP.json>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
+                    "error": "compile-store-world-regalloc requires --ssa <FILE.nssa> [--canonical-linked-pcc] [--callee-link-table <TABLE.json>] [--callee-store <STORE.json>] [--out-elf <OUT.so>] [--out-bin <RAW.bin>] [--out-alloc-map <MAP.json>] [--out-json <RECEIPT.json>] [--fn-name <SYM>]"
                 })
             );
             std::process::exit(2);
         };
+        let canonical_linked_pcc = rest.iter().any(|a| a == "--canonical-linked-pcc");
+        let callee_link_table_path = cli_arg_val(rest, "--callee-link-table")
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+            .map(PathBuf::from);
+        let callee_store_path = cli_arg_val(rest, "--callee-store")
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+            .map(PathBuf::from);
+        if callee_link_table_path.is_some() && callee_store_path.is_some() {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "code": "E_USAGE",
+                    "error": "compile-store-world-regalloc accepts at most one of --callee-link-table or --callee-store"
+                })
+            );
+            std::process::exit(2);
+        }
         let out_elf = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
         let out_bin = cli_arg_val(rest, "--out-bin").map(PathBuf::from);
         let out_alloc_map = cli_arg_val(rest, "--out-alloc-map").map(PathBuf::from);
@@ -620,6 +641,238 @@ fn main() {
                 std::process::exit(1);
             }
         };
+
+        if canonical_linked_pcc || callee_link_table_path.is_some() || callee_store_path.is_some() {
+            let emit_mode = if canonical_linked_pcc {
+                RegallocEmitMode::CanonicalLinkedPcc
+            } else {
+                RegallocEmitMode::OptimizedLeaf
+            };
+            let (artifact, baseline_caller_len, baseline_linked_text_len, baseline_frame_bytes) =
+                if let Some(ref table_path) = callee_link_table_path {
+                    let link_table = match load_sw_link_input_table_from_path(table_path) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            println!(
+                                "{}",
+                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    let art = match compile_store_world_regalloc_ssa_with_link_table(
+                        &ssa_src,
+                        fn_name_override.as_deref(),
+                        &link_table,
+                        RegallocCalleeAbiKind::StackStoreWorld,
+                        emit_mode,
+                    ) {
+                        Ok(a) => a,
+                        Err(err) => {
+                            println!(
+                                "{}",
+                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    let baseline = match compile_store_world_ssa_with_link_inputs(
+                        &ssa_src,
+                        fn_name_override.as_deref(),
+                        &link_table,
+                    ) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            println!(
+                                "{}",
+                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    (
+                        art,
+                        baseline.caller_len,
+                        baseline.linked_text_len,
+                        baseline.frame_bytes,
+                    )
+                } else if let Some(ref store_path) = callee_store_path {
+                    let sw_store = match StoreWorldCalleeStore::load_from_path(store_path) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            println!(
+                                "{}",
+                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    let art = match compile_store_world_regalloc_ssa_with_store(
+                        &ssa_src,
+                        fn_name_override.as_deref(),
+                        Some(&sw_store),
+                        emit_mode,
+                    ) {
+                        Ok(a) => a,
+                        Err(err) => {
+                            println!(
+                                "{}",
+                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    let baseline = match compile_store_world_ssa_with_sw_store(
+                        &ssa_src,
+                        fn_name_override.as_deref(),
+                        Some(&sw_store),
+                    ) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            println!(
+                                "{}",
+                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    (
+                        art,
+                        baseline.caller_len,
+                        baseline.linked_text_len,
+                        baseline.frame_bytes,
+                    )
+                } else {
+                    let art = match compile_store_world_regalloc_ssa_with_store(
+                        &ssa_src,
+                        fn_name_override.as_deref(),
+                        None,
+                        emit_mode,
+                    ) {
+                        Ok(a) => a,
+                        Err(err) => {
+                            println!(
+                                "{}",
+                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    let baseline = match compile_store_world_ssa_to_linked_elf(
+                        &ssa_src,
+                        fn_name_override.as_deref(),
+                    ) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            println!(
+                                "{}",
+                                serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    (
+                        art,
+                        baseline.caller_len,
+                        baseline.linked_text_len,
+                        baseline.frame_bytes,
+                    )
+                };
+
+            if let Some(ref p) = out_elf {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                if let Err(e) = std::fs::write(p, &artifact.elf_bytes) {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error",
+                            "code": "E_REGALLOC_IO",
+                            "error": format!("failed writing {}: {e}", p.display())
+                        })
+                    );
+                    std::process::exit(1);
+                }
+            }
+            if let Some(ref p) = out_bin {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                if let Err(e) = std::fs::write(p, &artifact.linked_text_bytes) {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error",
+                            "code": "E_REGALLOC_IO",
+                            "error": format!("failed writing {}: {e}", p.display())
+                        })
+                    );
+                    std::process::exit(1);
+                }
+            }
+            if let Some(ref p) = out_alloc_map {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let map_json = if let Some(ref linked_map) = artifact.linked_alloc_map {
+                    serde_json::to_string_pretty(linked_map).unwrap_or_default()
+                } else {
+                    serde_json::to_string_pretty(&artifact.alloc_map).unwrap_or_default()
+                };
+                if let Err(e) = std::fs::write(p, &map_json) {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error",
+                            "code": "E_REGALLOC_IO",
+                            "error": format!("failed writing {}: {e}", p.display())
+                        })
+                    );
+                    std::process::exit(1);
+                }
+            }
+
+            let cli_out = build_regalloc_linked_cli_output(
+                &artifact,
+                baseline_caller_len,
+                baseline_linked_text_len,
+                baseline_frame_bytes,
+                RegallocCliOutputs {
+                    elf_path: out_elf.as_ref().map(|p| p.display().to_string()),
+                    bin_path: out_bin.as_ref().map(|p| p.display().to_string()),
+                    alloc_map_path: out_alloc_map.as_ref().map(|p| p.display().to_string()),
+                },
+            );
+            let out_str = serde_json::to_string_pretty(&cli_out).unwrap_or_default();
+            if let Some(ref p) = out_json {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                if let Err(e) = std::fs::write(p, &out_str) {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error",
+                            "code": "E_REGALLOC_IO",
+                            "error": format!("failed writing {}: {e}", p.display())
+                        })
+                    );
+                    std::process::exit(1);
+                }
+            }
+            println!("{out_str}");
+            return;
+        }
+
         let artifact = match compile_store_world_ssa_regalloc(&ssa_src, fn_name_override.as_deref())
         {
             Ok(a) => a,
