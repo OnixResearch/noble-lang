@@ -1,0 +1,47 @@
+{
+  "milestone": "ASTRA62-AUDIT3-NVME-SSA-COMPOSE",
+  "status": "passed",
+  "ssa_source": "kernels/os/os_nvme_queue.nssa",
+  "fn_name": "os_nvme_queue_exec",
+  "ssa_blake3": "2d959111ddee38ad8775ae533dc5d61a453de1d99e3e48aa1310df1704667698",
+  "raw_linked_text_blake3": "b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c",
+  "linked_text_bytes": 3433,
+  "num_slots": 106,
+  "frame_bytes": 848,
+  "stmt_count": 135,
+  "stage1_lean_refinement_proof": {
+    "module": "verification/gpu-lower/proofs/NobleNvmeSsaRefinement.lean",
+    "exported_theorems": [
+      "NobleNvmeSsaRefinement.os_nvme_ssa_submit_full_rejects_exact",
+      "NobleNvmeSsaRefinement.os_nvme_ssa_poll_error_cqe_advances_exact",
+      "NobleNvmeSsaRefinement.os_nvme_ssa_poll_stale_phase_noop_exact",
+      "NobleNvmeSsaRefinement.os_nvme_ssa_composed_with_x86_refinement"
+    ],
+    "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+    "axioms": [],
+    "zero_sorry": true,
+    "lean_ms": 15411,
+    "nanoda_passed": true,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_ms": 5547,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 283164
+  },
+  "stage2_ast_to_bytes_bridge": {
+    "theorem": "validateStoreWorldLinked osNvmeQueueProg [] realNvmeChunks realNvmeChunks = true",
+    "proved_by_rfl": true,
+    "check_ms": 2234
+  },
+  "stage3_pvh_elf_and_r4_crosslink": {
+    "pvh_vaddr": "0x0020d000",
+    "pvh_len": 3433,
+    "pvh_verified_blake3": "b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c",
+    "r4_receipt_path": "verification/gpu-lower/receipts/r4-uefi-nvme-receipt.json",
+    "r4_independent_kernel_verified": true
+  },
+  "residual_tcb_boundary": {
+    "mmio_wrapper_trampoline_outside_evalStoreWorld": true,
+    "note": "Proves exact evalStoreWorldProg refinement of os_nvme_queue.nssa composed with X86_64StoreWorldSem.validateStoreWorldLinked_sound down to the exact 3,433-byte PVH-ELF RX image at 0x0020d000; the bare-metal PCIe/MMIO doorbell write trampoline in pure_noble_os.rs remains outside evalStoreWorldProg."
+  },
+  "wall_ms": 309270
+}
