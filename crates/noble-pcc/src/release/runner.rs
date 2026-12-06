@@ -96,6 +96,36 @@ pub(super) enum ExpectedBinderSpec {
     NatLeLowerBound { expected_lhs_nat: u64 },
 }
 
+/// Structural expression matcher for verifying exact Lean `type` operands inside `ExportDag`
+/// (e.g., BOTH LHS and RHS of `Eq _ lhs rhs`, preventing tautologies such as `post.rax = post.rax`
+/// or `init.rbx0 = init.rbx0` from passing an `Eq`-head-only check).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ExpectedExprSpec {
+    /// Exact constant (no arguments), e.g. `Bool.true` or `swChildEntryPre_0`.
+    Const(String),
+    /// Exact De Bruijn variable `BVar(idx)` (distinguishes `post` vs `init` vs `spec` vs `addr`).
+    BVar(u64),
+    /// Exact `Nat` literal decoded via `decode_nat_val`.
+    NatLit(u64),
+    /// Any concrete `Nat` literal decodable via `decode_nat_val` (rejects variables/tautologies).
+    AnyNatLit,
+    /// Exact `BitVec` literal (`BitVec.ofNat width val` or `OfNat.ofNat (BitVec width) val _`).
+    BitVecLit { width: u64, val: u64 },
+    /// Application whose head constant equals `head_const`, verifying optional exact arity,
+    /// exact trailing arguments (`tail_args`), and optional required constants anywhere inside.
+    App {
+        head_const: String,
+        exact_arity: Option<usize>,
+        tail_args: Vec<ExpectedExprSpec>,
+        required_consts: Vec<String>,
+    },
+    /// Application whose head is `BVar(fn_bvar)` (e.g. `initRegs r`), verifying exact args.
+    BVarApp {
+        fn_bvar: u64,
+        args: Vec<ExpectedExprSpec>,
+    },
+}
+
 /// Expected shape of one conjunct in a right-nested `And` conjunction chain inside a theorem body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ExpectedConjunctSpec {
@@ -105,8 +135,25 @@ pub(super) enum ExpectedConjunctSpec {
         head_const: String,
         required_consts: Vec<String>,
     },
-    /// Conjunct is `LE.le Nat _ _ <expected_rhs_nat>`, binding an exact `Nat` upper bound.
+    /// Exact `Eq _ lhs rhs` conjunct verifying BOTH `lhs` AND `rhs` operands structurally.
+    /// Rejects tautologies (`post.rax = post.rax`, `init.rbx0 = init.rbx0`, swapped operands,
+    /// wrong projections, wrong De Bruijn variables) with `E_RELEASE_THEOREM_TYPE_MISMATCH`.
+    EqOperands {
+        lhs: ExpectedExprSpec,
+        rhs: ExpectedExprSpec,
+    },
+    /// `∀ ...` (exact `binder_count` foralls) whose body is `Eq _ lhs rhs`, checking required
+    /// constants AND BOTH `lhs` AND `rhs` operands structurally.
+    ForallEqOperands {
+        binder_count: usize,
+        required_consts: Vec<String>,
+        lhs: ExpectedExprSpec,
+        rhs: ExpectedExprSpec,
+    },
+    /// Conjunct is `LE.le Nat _ lhs <expected_rhs_nat>`, binding an exact `Nat` upper bound
+    /// and optionally verifying `lhs` (e.g., `post.maxStackUsed`) structurally.
     NatLeUpperBound {
+        expected_lhs: Option<ExpectedExprSpec>,
         expected_rhs_nat: u64,
         required_consts: Vec<String>,
     },
@@ -128,6 +175,14 @@ pub(super) enum ExpectedTheoremSpec {
     /// Exact `Eq (List UInt8) <lhs_const> <rhs_const>` with `levelParams == []`.
     ExactListUInt8Eq {
         name: String,
+        lhs_const: String,
+        rhs_const: String,
+    },
+    /// Exact monomorphic `Eq (<ty_head_const> ...) <lhs_const> <rhs_const>` with `levelParams == []`
+    /// (e.g. `NobleNvmeConnectedE2E.osNvmeQueueSwProg = swParsedProg`).
+    ExactConstEq {
+        name: String,
+        ty_head_const: String,
         lhs_const: String,
         rhs_const: String,
     },
@@ -168,10 +223,37 @@ pub(super) enum ExpectedTheoremSpec {
 impl ExpectedTheoremSpec {
     pub(super) fn name(&self) -> &str {
         match self {
-            Self::ExactListUInt8Eq { name, .. }
-            | Self::ExactBoolAppEqTrue { name, .. }
-            | Self::ExactConstApp { name, .. }
-            | Self::StructuredProp { name, .. } => name.as_str(),
+            Self::ExactListUInt8Eq {
+                name,
+                lhs_const: _,
+                rhs_const: _,
+            }
+            | Self::ExactConstEq {
+                name,
+                ty_head_const: _,
+                lhs_const: _,
+                rhs_const: _,
+            }
+            | Self::ExactBoolAppEqTrue {
+                name,
+                validator_const: _,
+                arg_consts: _,
+            }
+            | Self::ExactConstApp {
+                name,
+                head_const: _,
+                arg_consts: _,
+            }
+            | Self::StructuredProp {
+                name,
+                expected_leading_foralls: _,
+                expected_let_consts: _,
+                expected_inner_foralls: _,
+                expected_exists_count: _,
+                expected_body_head: _,
+                expected_conjuncts: _,
+                required_consts_anywhere: _,
+            } => name.as_str(),
         }
     }
 }
@@ -570,6 +652,7 @@ enum ExportExpr {
     },
     Proj {
         type_name: u64,
+        idx: u64,
         struct_id: u64,
     },
     NatVal(String),
@@ -897,6 +980,7 @@ impl ExportDag {
                 }
                 Some(ExportExpr::Proj {
                     type_name,
+                    idx: _,
                     struct_id,
                 }) => {
                     if let Some(nm) = self.names.get(type_name) {
@@ -1138,6 +1222,43 @@ impl ExportDag {
                 {
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
+                        format!(
+                            "theorem `{name}` expected `{lhs_const} = {rhs_const}`, got `{:?} = {:?}`",
+                            self.const_name(args[1]),
+                            self.const_name(args[2])
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            ExpectedTheoremSpec::ExactConstEq {
+                name,
+                ty_head_const,
+                lhs_const,
+                rhs_const,
+            } => {
+                let (head, args) = self.unfold_app(thm.type_expr);
+                if self.const_name(head) != Some("Eq") || args.len() != 3 {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!("theorem `{name}` type is not an `Eq` equality"),
+                    ));
+                }
+                let (ty_head, _ty_args) = self.unfold_app(args[0]);
+                if self.const_name(ty_head) != Some(ty_head_const.as_str()) {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{name}` equality type head `{:?}` disagrees with expected `{ty_head_const}`",
+                            self.const_name(ty_head)
+                        ),
+                    ));
+                }
+                if self.const_name(args[1]) != Some(lhs_const.as_str())
+                    || self.const_name(args[2]) != Some(rhs_const.as_str())
+                {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
                         format!(
                             "theorem `{name}` expected `{lhs_const} = {rhs_const}`, got `{:?} = {:?}`",
                             self.const_name(args[1]),
@@ -1442,6 +1563,237 @@ impl ExportDag {
         }
     }
 
+    fn decode_bitvec_lit(&self, id: u64) -> Option<(u64, u64)> {
+        let (head, args) = self.unfold_app(id);
+        match self.const_name(head) {
+            Some("BitVec.ofNat") if args.len() == 2 => {
+                Some((self.decode_nat_val(args[0])?, self.decode_nat_val(args[1])?))
+            }
+            Some("OfNat.ofNat") if args.len() == 3 => {
+                let (ty_head, ty_args) = self.unfold_app(args[0]);
+                if self.const_name(ty_head) == Some("BitVec") && ty_args.len() == 1 {
+                    Some((
+                        self.decode_nat_val(ty_args[0])?,
+                        self.decode_nat_val(args[1])?,
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn describe_expr_brief(&self, id: u64) -> String {
+        let stripped = self.strip_mdata(id);
+        match self.exprs.get(&stripped) {
+            Some(ExportExpr::BVar(b)) => format!("BVar({b})"),
+            Some(ExportExpr::Sort) => "Sort".to_string(),
+            Some(ExportExpr::Const { name }) => format!(
+                "Const({})",
+                self.names.get(name).map(String::as_str).unwrap_or("?")
+            ),
+            Some(ExportExpr::App { .. }) => {
+                let (head, args) = self.unfold_app(stripped);
+                let h = match self.exprs.get(&head) {
+                    Some(ExportExpr::Const { name }) => {
+                        self.names.get(name).map(String::as_str).unwrap_or("?").to_string()
+                    }
+                    Some(ExportExpr::BVar(b)) => format!("BVar({b})"),
+                    _ => "<expr>".to_string(),
+                };
+                format!("App({h}, arity={})", args.len())
+            }
+            Some(ExportExpr::Lam { .. }) => "Lam(...)".to_string(),
+            Some(ExportExpr::ForallE { .. }) => "ForallE(...)".to_string(),
+            Some(ExportExpr::LetE { .. }) => "LetE(...)".to_string(),
+            Some(ExportExpr::Proj {
+                type_name,
+                idx,
+                struct_id: _,
+            }) => format!(
+                "Proj({}#{idx})",
+                self.names.get(type_name).map(String::as_str).unwrap_or("?")
+            ),
+            Some(ExportExpr::NatVal(s)) => format!("NatVal({s})"),
+            Some(ExportExpr::StrVal) => "StrVal".to_string(),
+            Some(ExportExpr::MData { .. }) => "MData".to_string(),
+            Some(ExportExpr::Other) | None => "<other>".to_string(),
+        }
+    }
+
+    fn verify_expr_spec(
+        &self,
+        thm_name: &str,
+        context: &str,
+        expr_id: u64,
+        spec: &ExpectedExprSpec,
+    ) -> Result<(), ReleaseDenial> {
+        let id = self.strip_mdata(expr_id);
+        match spec {
+            ExpectedExprSpec::Const(expected) => {
+                if self.const_name(id) != Some(expected.as_str()) {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: expected Const(`{expected}`), got `{}`",
+                            self.describe_expr_brief(id)
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            ExpectedExprSpec::BVar(expected_idx) => match self.exprs.get(&id) {
+                Some(ExportExpr::BVar(actual)) if *actual == *expected_idx => Ok(()),
+                _ => Err(ReleaseDenial::new(
+                    "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                    format!(
+                        "theorem `{thm_name}` {context}: expected BVar({expected_idx}), got `{}`",
+                        self.describe_expr_brief(id)
+                    ),
+                )),
+            },
+            ExpectedExprSpec::NatLit(expected_nat) => {
+                let actual = self.decode_nat_val(id);
+                if actual != Some(*expected_nat) {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: expected Nat literal `{expected_nat}`, got `{actual:?}` (`{}`)",
+                            self.describe_expr_brief(id)
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            ExpectedExprSpec::AnyNatLit => {
+                if self.decode_nat_val(id).is_none() {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: expected concrete Nat literal, got `{}`",
+                            self.describe_expr_brief(id)
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            ExpectedExprSpec::BitVecLit { width, val } => {
+                let actual = self.decode_bitvec_lit(id);
+                if actual != Some((*width, *val)) {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: expected BitVec literal `{val}#{width}`, got `{actual:?}` (`{}`)",
+                            self.describe_expr_brief(id)
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            ExpectedExprSpec::App {
+                head_const,
+                exact_arity,
+                tail_args,
+                required_consts,
+            } => {
+                let (head, args) = self.unfold_app(id);
+                if self.const_name(head) != Some(head_const.as_str()) {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: expected App head `{head_const}`, got `{}`",
+                            self.describe_expr_brief(id)
+                        ),
+                    ));
+                }
+                if let Some(exp_arity) = exact_arity {
+                    if args.len() != *exp_arity {
+                        return Err(ReleaseDenial::new(
+                            "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                            format!(
+                                "theorem `{thm_name}` {context}: App `{head_const}` arity {} disagrees with expected {exp_arity}",
+                                args.len()
+                            ),
+                        ));
+                    }
+                }
+                if args.len() < tail_args.len() {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: App `{head_const}` has {} args, fewer than {} required tail args",
+                            args.len(),
+                            tail_args.len()
+                        ),
+                    ));
+                }
+                let start = args.len() - tail_args.len();
+                for (offset, (actual_arg, exp_arg)) in
+                    args[start..].iter().zip(tail_args.iter()).enumerate()
+                {
+                    self.verify_expr_spec(
+                        thm_name,
+                        &format!("{context}.{head_const}.arg[{}]", start + offset),
+                        *actual_arg,
+                        exp_arg,
+                    )?;
+                }
+                if !required_consts.is_empty() {
+                    let found = self.collect_consts(id);
+                    for req in required_consts {
+                        if !found.contains(req) {
+                            return Err(ReleaseDenial::new(
+                                "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                                format!(
+                                    "theorem `{thm_name}` {context}: operand omits required constant `{req}`"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ExpectedExprSpec::BVarApp {
+                fn_bvar,
+                args: exp_args,
+            } => {
+                let (head, actual_args) = self.unfold_app(id);
+                let head_stripped = self.strip_mdata(head);
+                if !matches!(self.exprs.get(&head_stripped), Some(ExportExpr::BVar(b)) if *b == *fn_bvar)
+                {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: expected BVar({fn_bvar}) application head, got `{}`",
+                            self.describe_expr_brief(id)
+                        ),
+                    ));
+                }
+                if actual_args.len() != exp_args.len() {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: BVar({fn_bvar}) application arity {} disagrees with expected {}",
+                            actual_args.len(),
+                            exp_args.len()
+                        ),
+                    ));
+                }
+                for (i, (actual_arg, exp_arg)) in actual_args.iter().zip(exp_args.iter()).enumerate()
+                {
+                    self.verify_expr_spec(
+                        thm_name,
+                        &format!("{context}.bvar({fn_bvar}).arg[{i}]"),
+                        *actual_arg,
+                        exp_arg,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn verify_conjunct(
         &self,
         thm_name: &str,
@@ -1478,7 +1830,74 @@ impl ExportDag {
                 }
                 Ok(())
             }
+            ExpectedConjunctSpec::EqOperands { lhs, rhs } => {
+                let (head, args) = self.unfold_app(conj_id);
+                if self.const_name(head) != Some("Eq") || args.len() != 3 {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` conjunct {idx} expected `Eq _ lhs rhs`, got `{}`",
+                            self.describe_expr_brief(conj_id)
+                        ),
+                    ));
+                }
+                self.verify_expr_spec(thm_name, &format!("conjunct {idx} Eq LHS"), args[1], lhs)?;
+                self.verify_expr_spec(thm_name, &format!("conjunct {idx} Eq RHS"), args[2], rhs)?;
+                Ok(())
+            }
+            ExpectedConjunctSpec::ForallEqOperands {
+                binder_count,
+                required_consts,
+                lhs,
+                rhs,
+            } => {
+                let (binders, body) = self.peel_foralls(conj_id);
+                if binders.len() != *binder_count {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` conjunct {idx} expected {binder_count} forall binder(s), got {}",
+                            binders.len()
+                        ),
+                    ));
+                }
+                let found = self.collect_consts(conj_id);
+                for req in required_consts {
+                    if !found.contains(req) {
+                        return Err(ReleaseDenial::new(
+                            "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                            format!(
+                                "theorem `{thm_name}` conjunct {idx} omits required constant `{req}`"
+                            ),
+                        ));
+                    }
+                }
+                let (head, args) = self.unfold_app(body);
+                if self.const_name(head) != Some("Eq") || args.len() != 3 {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` conjunct {idx} forall body expected `Eq _ lhs rhs`, got `{}`",
+                            self.describe_expr_brief(body)
+                        ),
+                    ));
+                }
+                self.verify_expr_spec(
+                    thm_name,
+                    &format!("conjunct {idx} forall Eq LHS"),
+                    args[1],
+                    lhs,
+                )?;
+                self.verify_expr_spec(
+                    thm_name,
+                    &format!("conjunct {idx} forall Eq RHS"),
+                    args[2],
+                    rhs,
+                )?;
+                Ok(())
+            }
             ExpectedConjunctSpec::NatLeUpperBound {
+                expected_lhs,
                 expected_rhs_nat,
                 required_consts,
             } => {
@@ -1491,6 +1910,14 @@ impl ExportDag {
                         "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
                         format!("theorem `{thm_name}` conjunct {idx} is not a `Nat` `≤` upper bound"),
                     ));
+                }
+                if let Some(lhs_spec) = expected_lhs {
+                    self.verify_expr_spec(
+                        thm_name,
+                        &format!("conjunct {idx} NatLe LHS"),
+                        args[2],
+                        lhs_spec,
+                    )?;
                 }
                 let actual_rhs = self.decode_nat_val(args[3]);
                 if actual_rhs != Some(*expected_rhs_nat) {
@@ -1684,12 +2111,14 @@ fn parse_export_expr(item: &serde_json::Value) -> ExportExpr {
         }
     }
     if let Some(pr) = item.get("proj") {
-        if let (Some(type_name), Some(struct_id)) = (
+        if let (Some(type_name), Some(idx), Some(struct_id)) = (
             pr.get("typeName").and_then(|v| v.as_u64()),
+            pr.get("idx").and_then(|v| v.as_u64()),
             pr.get("struct").and_then(|v| v.as_u64()),
         ) {
             return ExportExpr::Proj {
                 type_name,
+                idx,
                 struct_id,
             };
         }

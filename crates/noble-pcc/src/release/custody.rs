@@ -77,8 +77,24 @@ pub const PINNED_RELEASE_SOURCE_CLOSURE_LINKED: &str =
     "ca7039a85cf7f39fb21a068f5ea770951e7c0d06c8413bbe35d2392969e81f67";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD: &str =
     "efc9ceedce67710cdfdcb63b5b63cf3a0a503802595e159e016341905218d617";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME: &str =
+    "83e63ab1308d262925a2bd735b968b8f9aef73f20c105e728df71b4862f07887";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC: &str =
     "6d23e023f6647e2cf82358396c5676efd87cea33de3c800c9f2824e8c30d28a6";
+
+const STORE_WORLD_CONNECTED_NVME_LEAN_MODULES: &[&str] = &[
+    "NobleMemSem",
+    "X86_64MemSem",
+    "X86_64LoopInv",
+    "X86_64Avx2Sem",
+    "X86_64Fnv1aSem",
+    "X86_64MemEqSem",
+    "X86_64CksumSem",
+    "X86_64RespIndexSem",
+    "X86_64CallLinkSem",
+    "X86_64StoreWorldSem",
+    "NobleNvmeConnectedE2E",
+];
 
 const REGALLOC_LEAN_MODULES: &[&str] = &["X86_64RegAllocSem"];
 
@@ -112,6 +128,8 @@ const PIN_OLEAN_X86_64_CONTRACT_SWAP_SEM: &str =
     "44c164b87a32df24b1510509dbc07c81faa32d660fd770c151af452121749c10";
 const PIN_OLEAN_X86_64_STORE_WORLD_SEM: &str =
     "871a97678ab5509b3e359220f935b02ec47fd63b9f8112d8c73bd5ba78623b6b";
+const PIN_OLEAN_NOBLE_NVME_CONNECTED_E2E: &str =
+    "2bb40ba875f1ac5bae2143252fbf19fbfe926716b88096220470867ddae94a7e";
 const PIN_OLEAN_X86_64_REGALLOC_SEM: &str =
     "21d1c916304c6b1cb7984615740bd04b1c4e5299ebf591cd53bd970d2f4da66b";
 
@@ -151,6 +169,7 @@ pub enum ApprovedSourceClosure {
     Leaf(LeafKernel),
     Linked,
     StoreWorld,
+    StoreWorldConnectedNvme,
     StoreWorldRegalloc,
 }
 
@@ -161,6 +180,7 @@ impl ApprovedSourceClosure {
             Self::Leaf(leaf) => leaf.closure_modules(),
             Self::Linked => CALL_LINK_LEAN_MODULES,
             Self::StoreWorld => STORE_WORLD_LEAN_MODULES,
+            Self::StoreWorldConnectedNvme => STORE_WORLD_CONNECTED_NVME_LEAN_MODULES,
             Self::StoreWorldRegalloc => REGALLOC_LEAN_MODULES,
         }
     }
@@ -186,6 +206,9 @@ impl ApprovedSourceClosure {
             }
             Self::Linked => PINNED_RELEASE_SOURCE_CLOSURE_LINKED,
             Self::StoreWorld => PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD,
+            Self::StoreWorldConnectedNvme => {
+                PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME
+            }
             Self::StoreWorldRegalloc => PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC,
         }
     }
@@ -196,6 +219,9 @@ impl ApprovedSourceClosure {
             Self::Leaf(leaf) => leaf.pinned_semantics_blake3(),
             Self::Linked => PINNED_CALL_LINK_SEMANTICS_BLAKE3,
             Self::StoreWorld => PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            Self::StoreWorldConnectedNvme => {
+                PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME
+            }
             Self::StoreWorldRegalloc => PINNED_REGALLOC_SEMANTICS_BLAKE3,
         }
     }
@@ -384,6 +410,28 @@ const RELEASE_BASE_PIN_STORE_WORLD: ReleaseBasePin = ReleaseBasePin {
     ],
 };
 
+const RELEASE_BASE_PIN_STORE_WORLD_CONNECTED_NVME: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::StoreWorldConnectedNvme,
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
+        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
+        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
+        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
+        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
+        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
+        ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
+        ("NobleNvmeConnectedE2E", PIN_OLEAN_NOBLE_NVME_CONNECTED_E2E),
+    ],
+};
+
 const RELEASE_BASE_PIN_STORE_WORLD_REGALLOC: ReleaseBasePin = ReleaseBasePin {
     closure: ApprovedSourceClosure::StoreWorldRegalloc,
     source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC,
@@ -424,6 +472,9 @@ impl ReleaseBasePin {
             }
             ApprovedSourceClosure::Linked => Some(&RELEASE_BASE_PIN_LINKED),
             ApprovedSourceClosure::StoreWorld => Some(&RELEASE_BASE_PIN_STORE_WORLD),
+            ApprovedSourceClosure::StoreWorldConnectedNvme => {
+                Some(&RELEASE_BASE_PIN_STORE_WORLD_CONNECTED_NVME)
+            }
             ApprovedSourceClosure::StoreWorldRegalloc => {
                 Some(&RELEASE_BASE_PIN_STORE_WORLD_REGALLOC)
             }

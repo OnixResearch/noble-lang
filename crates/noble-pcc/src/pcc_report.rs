@@ -59,9 +59,10 @@ use crate::claim_registry::{
     ClaimKind, ClaimKindCounts, ClaimProvenance, ClaimRecord, ClaimRegistry,
 };
 use crate::loader_image::{
-    AdmittedEntry, AdmittedOsImage, LoaderImage, ProfileEntry, ReplayedClaimBinding,
+    AdmittedEntry, AdmittedOsImage, ConnectedEvidenceIdentity, LoaderImage, ProfileEntry,
     ReplayedKernelClaim, StaticPvh, StaticPvhProfileContract,
-    E_PROFILE_MISSING_CONNECTED_OBLIGATION, E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED,
+    E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE, E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+    E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED,
 };
 
 use crate::pcc_elf::{
@@ -71,7 +72,10 @@ use crate::pcc_elf::{
     PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
     PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
 };
-use crate::release::check::{BoundObligation, ReleaseChecker, StoreWorldSsaObligationInput};
+use crate::release::check::{
+    BoundObligation, ReleaseChecker, StoreWorldConnectedNvmeObligationInput,
+    StoreWorldSsaObligationInput,
+};
 use crate::release::custody::{CustodyMode, PinnedToolchain};
 use crate::release::receipt::ReleaseReceipt;
 use crate::pcc_leaf::{
@@ -7775,11 +7779,18 @@ fn domain_blake3_32(domain: &str, payload: &str) -> [u8; 32] {
 pub enum ReleaseProfile {
     /// Connected NVMe R5-HW static PVH profile: Verus boot & page-table audit + connected
     /// `os_nvme_queue_exec` (`0x0020_d000`, `3,433 B`) + frozen `58,007 B` uncovered RX ceiling.
+    /// Live admission replays `BoundObligation::for_store_world_connected_nvme` checking
+    /// `consumer_sw_pcc_sound_connected_e2e`.
     R5HwNvmeConnected,
     /// Full R5-HW static PVH profile: requires BOTH connected NVMe AND connected GPU
     /// (`os_gpu_compositor_exec`, `0x0020_e000`, `4,070 B`) — honestly denies with
     /// `E_PROFILE_MISSING_CONNECTED_OBLIGATION` until GPU also has a connected proof!
     R5HwFull,
+    /// Discriminating fail-closed negative-control profile: pairs the exact `R5HwNvmeConnected`
+    /// requirement with ONLY generic `StoreWorld` byte-refinement evidence (`for_store_world_ssa`)
+    /// on the identical 3,433 NVMe bytes — MUST ALWAYS DENY with
+    /// `E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE`!
+    R5HwNvmeGenericBytesOnly,
 }
 
 impl ReleaseProfile {
@@ -7787,10 +7798,11 @@ impl ReleaseProfile {
         match raw.trim() {
             "r5-hw-nvme-connected" => Ok(Self::R5HwNvmeConnected),
             "r5-hw-full" => Ok(Self::R5HwFull),
+            "r5-hw-nvme-generic-bytes-only" => Ok(Self::R5HwNvmeGenericBytesOnly),
             other => Err(PccElfError::new(
                 "E_USAGE",
                 format!(
-                    "unsupported --profile `{other}` (expected `r5-hw-nvme-connected` or `r5-hw-full`)"
+                    "unsupported --profile `{other}` (expected `r5-hw-nvme-connected`, `r5-hw-full`, or `r5-hw-nvme-generic-bytes-only`)"
                 ),
             )),
         }
@@ -7800,6 +7812,7 @@ impl ReleaseProfile {
         match self {
             Self::R5HwNvmeConnected => "r5-hw-nvme-connected",
             Self::R5HwFull => "r5-hw-full",
+            Self::R5HwNvmeGenericBytesOnly => "r5-hw-nvme-generic-bytes-only",
         }
     }
 
@@ -7844,7 +7857,7 @@ impl ReleaseProfile {
         };
 
         match self {
-            Self::R5HwNvmeConnected => CompiledReleaseProfile {
+            Self::R5HwNvmeConnected | Self::R5HwNvmeGenericBytesOnly => CompiledReleaseProfile {
                 profile: self,
                 boot_entry_vaddr: R5_BOOT_ENTRY,
                 pml4_vaddr: R5_PML4_VADDR,
@@ -8194,35 +8207,62 @@ pub(crate) fn run_verify_release_profile_with_spec(
                 .rx_slice(rx)
                 .map_err(|e| PccElfError::new(e.code, e.message))?;
             let empty_bindings = BTreeMap::new();
-            let obligation =
-                BoundObligation::for_store_world_ssa(StoreWorldSsaObligationInput {
-                    parsed: &parsed,
-                    fn_name: &entry.entry_symbol,
-                    caller_len: slice.len(),
-                    linked_image_bytes: slice,
-                    verified_callees: &[],
-                    direct_sw_bindings: &empty_bindings,
-                    sw_store: None,
-                    admitted_sw_oleans: &[],
-                    export_lifted: false,
-                    static_stack_bound_bytes: R5_NVME_STATIC_STACK_BOUND_BYTES,
-                    proof_dir: &canonical_proof_dir,
-                })?;
+            let obligation = match (*profile, entry.entry_symbol.as_str()) {
+                (ReleaseProfile::R5HwNvmeConnected, "os_nvme_queue_exec") => {
+                    BoundObligation::for_store_world_connected_nvme(
+                        StoreWorldConnectedNvmeObligationInput {
+                            parsed: &parsed,
+                            fn_name: &entry.entry_symbol,
+                            extracted_bytes: slice,
+                            static_stack_bound_bytes: R5_NVME_STATIC_STACK_BOUND_BYTES,
+                            proof_dir: &canonical_proof_dir,
+                        },
+                    )?
+                }
+                (ReleaseProfile::R5HwNvmeGenericBytesOnly, "os_nvme_queue_exec") => {
+                    BoundObligation::for_store_world_ssa(StoreWorldSsaObligationInput {
+                        parsed: &parsed,
+                        fn_name: &entry.entry_symbol,
+                        caller_len: slice.len(),
+                        linked_image_bytes: slice,
+                        verified_callees: &[],
+                        direct_sw_bindings: &empty_bindings,
+                        sw_store: None,
+                        admitted_sw_oleans: &[],
+                        export_lifted: false,
+                        static_stack_bound_bytes: R5_NVME_STATIC_STACK_BOUND_BYTES,
+                        proof_dir: &canonical_proof_dir,
+                    })?
+                }
+                _ => {
+                    return Err(PccElfError::new(
+                        E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+                        format!(
+                            "no connected release obligation binder for profile `{}` entry `{}`",
+                            profile.as_str(),
+                            entry.entry_symbol
+                        ),
+                    ));
+                }
+            };
             let evidence = checker.certify(obligation)?;
             let receipt = ReleaseReceipt::from_evidence(&evidence);
+            // Sealed authority gate (Astra Audit #4 Blocker #1):
+            // `ReplayedKernelClaim::from_release_evidence` verifies `composition_theorem` is
+            // ACTUALLY proved in `evidence.verified_theorem_names()` (failing closed with
+            // `E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE` on generic byte-refinement evidence!)
+            // and derives theorem identity, artifact digest, observation models, and assumptions
+            // STRICTLY from checked `evidence` — NEVER from caller/profile metadata!
             let replayed_claim = ReplayedKernelClaim::from_release_evidence(
                 &evidence,
-                ReplayedClaimBinding {
+                ConnectedEvidenceIdentity {
                     entry_symbol: entry.entry_symbol.clone(),
                     slot_vaddr: Some(entry.entry_vaddr),
                     spec_id: entry.expected_spec_id,
                     contract_id: entry.expected_contract_id,
                     abi_id: entry.expected_abi_id,
                     canonical_ssa_blake3: entry.expected_canonical_ssa_blake3,
-                    source_observation_model: entry.required_source_observation_model.clone(),
-                    target_observation_model: entry.required_target_observation_model.clone(),
-                    composition_theorem_name: entry.required_composition_theorem.clone(),
-                    assumptions: entry.required_assumptions.clone(),
+                    composition_theorem: entry.required_composition_theorem.clone(),
                 },
             )
             .map_err(|e| PccElfError::new(e.code, e.message))?;
@@ -8281,6 +8321,13 @@ pub(crate) fn run_verify_release_profile_with_spec(
             max_unverified_rx_bytes: admitted_os.max_unverified_rx_bytes(),
             entries: entry_summaries,
         });
+    }
+
+    if *profile == ReleaseProfile::R5HwNvmeGenericBytesOnly {
+        return Err(PccElfError::new(
+            E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
+            "profile `r5-hw-nvme-generic-bytes-only` binds only generic StoreWorld byte-refinement (`sw_store_world_pcc_sound`), which does NOT prove required connected theorem `consumer_sw_pcc_sound_connected_e2e` for `os_nvme_queue_exec`",
+        ));
     }
 
     let entry_summaries: Vec<ReleaseProfileEntrySummary> = spec
@@ -20433,7 +20480,7 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         );
 
         // 4. Excess uncovered RX bytes (ceiling tightened by 1 byte) MUST deny!
-        let mut tight_spec = fixture_spec;
+        let mut tight_spec = fixture_spec.clone();
         tight_spec.max_unverified_rx_bytes -= 1;
         let err_ceil = run_verify_release_profile_with_spec(
             &make_args(ReleaseProfile::R5HwNvmeConnected),
@@ -20441,6 +20488,15 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         )
         .expect_err("excess uncovered RX bytes MUST fail closed");
         assert_eq!(err_ceil.code, E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED);
+
+        // 5. Discriminating negative control on the EXACT SAME ELF & IDENTICAL 3,433 bytes:
+        //    `R5HwNvmeGenericBytesOnly` MUST fail closed with `E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE`!
+        let err_generic = run_verify_release_profile_with_spec(
+            &make_args(ReleaseProfile::R5HwNvmeGenericBytesOnly),
+            &fixture_spec,
+        )
+        .expect_err("generic byte-refinement-only profile MUST fail closed on identical bytes");
+        assert_eq!(err_generic.code, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE);
 
         let _ = fs::remove_dir_all(&dir);
     }

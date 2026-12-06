@@ -62,8 +62,8 @@ use super::custody::{
 };
 use super::runner::{
     run_private_dual_kernel_check, DualKernelObservation, ExpectedBinderSpec,
-    ExpectedByteDefSpec, ExpectedConjunctSpec, ExpectedTheoremSpec, LeanFailureFamily,
-    ReleaseRunRequest,
+    ExpectedByteDefSpec, ExpectedConjunctSpec, ExpectedExprSpec, ExpectedTheoremSpec,
+    LeanFailureFamily, ReleaseRunRequest,
 };
 
 static CHECKER_SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -209,6 +209,13 @@ pub enum Subject {
         elf_text_blake3: [u8; 32],
         stmt_blake3: [u8; 32],
     },
+    StoreWorldConnectedNvme {
+        fn_name: String,
+        ssa_blake3: [u8; 32],
+        elf_text_blake3: [u8; 32],
+        stmt_blake3: [u8; 32],
+        connected_theorem: String,
+    },
     StoreWorldRegalloc {
         fn_name: String,
         ssa_blake3: [u8; 32],
@@ -244,6 +251,13 @@ impl Subject {
                 ssa_blake3: _,
                 elf_text_blake3: _,
                 stmt_blake3: _,
+            } => "store_world",
+            Self::StoreWorldConnectedNvme {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
             } => "store_world",
             Self::StoreWorldRegalloc {
                 fn_name: _,
@@ -282,6 +296,13 @@ impl Subject {
                 ssa_blake3: _,
                 elf_text_blake3,
                 stmt_blake3: _,
+            } => *elf_text_blake3,
+            Self::StoreWorldConnectedNvme {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3,
+                stmt_blake3: _,
+                connected_theorem: _,
             } => *elf_text_blake3,
             Self::StoreWorldRegalloc {
                 fn_name: _,
@@ -346,6 +367,22 @@ impl Subject {
                 h.update(ssa_blake3);
                 h.update(elf_text_blake3);
                 h.update(stmt_blake3);
+            }
+            Self::StoreWorldConnectedNvme {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3,
+                connected_theorem,
+            } => {
+                h.update(b"store_world_connected_nvme\0");
+                h.update(fn_name.as_bytes());
+                h.update(&[0u8]);
+                h.update(ssa_blake3);
+                h.update(elf_text_blake3);
+                h.update(stmt_blake3);
+                h.update(connected_theorem.as_bytes());
+                h.update(&[0u8]);
             }
             Self::StoreWorldRegalloc {
                 fn_name,
@@ -443,6 +480,30 @@ pub(crate) struct StoreWorldSsaObligationInput<'a> {
     pub(crate) static_stack_bound_bytes: usize,
     pub(crate) proof_dir: &'a Path,
 }
+
+/// Parameters for binding a connected end-to-end NVMe `StoreWorld` release obligation
+/// (`os_nvme_queue.nssa` + extracted `0x0020d000` bytes + pinned `NobleNvmeConnectedE2E.lean`
+/// bridge theorem `consumer_sw_pcc_sound_connected_e2e`).
+pub(crate) struct StoreWorldConnectedNvmeObligationInput<'a> {
+    pub(crate) parsed: &'a StoreWorldSsaProgram,
+    pub(crate) fn_name: &'a str,
+    pub(crate) extracted_bytes: &'a [u8],
+    pub(crate) static_stack_bound_bytes: usize,
+    pub(crate) proof_dir: &'a Path,
+}
+
+/// Canonical connected E2E theorem name checked by `BoundObligation::for_store_world_connected_nvme`.
+pub const CONNECTED_NVME_E2E_THEOREM: &str = "consumer_sw_pcc_sound_connected_e2e";
+
+/// Domain tag for canonical `stmt_blake3` of connected NVMe obligations.
+const PCC_CONNECTED_NVME_STMT_DOMAIN: &str = "noble-pcc-connected-nvme-stmt/v1";
+
+/// Canonical disclosed residual assumptions for `StoreWorldConnectedNvme` evidence.
+pub const CONNECTED_NVME_E2E_ASSUMPTIONS: [&str; 3] = [
+    "single-core-if=0",
+    "nvme-controller-phase-compliance",
+    "wx-4kib-pvh-loader",
+];
 
 impl<'a> BoundObligation<'a> {
     /// Family 1 (`Leaf`): bind a proved standalone PIC leaf kernel + extracted ELF bytes.
@@ -1091,6 +1152,16 @@ impl<'a> BoundObligation<'a> {
                     ],
                 }
             } else {
+                let tag = bthm.rsplit_once("sw_callee_binding_").map(|(_, t)| t).unwrap_or("0");
+                let child_entry_pre = format!("{ns_prefix}swChildEntryPre_{tag}");
+                let child_chunks = format!("{ns_prefix}swChildBytesChunks_{tag}");
+                let child_prog = format!("{ns_prefix}swChildProg_{tag}");
+                let swc_linked = ExpectedExprSpec::App {
+                    head_const: "X86_64StoreWorldSem.StoreWorldCallee.linked".to_string(),
+                    exact_arity: Some(1),
+                    tail_args: vec![ExpectedExprSpec::BVar(3)],
+                    required_consts: Vec::new(),
+                };
                 ExpectedTheoremSpec::StructuredProp {
                     name: bthm.clone(),
                     expected_leading_foralls: vec![
@@ -1123,39 +1194,100 @@ impl<'a> BoundObligation<'a> {
                     expected_exists_count: 0,
                     expected_body_head: None,
                     expected_conjuncts: vec![
-                        ExpectedConjunctSpec::AppHead {
-                            head_const: "Eq".to_string(),
-                            required_consts: vec!["Eq".to_string()],
-                        },
-                        ExpectedConjunctSpec::AppHead {
-                            head_const: "Eq".to_string(),
-                            required_consts: vec!["Eq".to_string()],
-                        },
-                        ExpectedConjunctSpec::AppHead {
-                            head_const: "Eq".to_string(),
-                            required_consts: vec!["Eq".to_string()],
-                        },
-                        ExpectedConjunctSpec::AppHead {
-                            head_const: "Eq".to_string(),
-                            required_consts: vec![
-                                "Eq".to_string(),
-                                "X86_64StoreWorldSem.storeWorldToCalleeContract".to_string(),
-                            ],
-                        },
-                        ExpectedConjunctSpec::AppHead {
-                            head_const: "Eq".to_string(),
-                            required_consts: vec![
-                                "Eq".to_string(),
-                                "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn".to_string(),
-                            ],
-                        },
-                        ExpectedConjunctSpec::AppHead {
-                            head_const: "Eq".to_string(),
-                            required_consts: vec![
-                                "Eq".to_string(),
-                                "X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn"
+                        // swc.swEntryPre = swChildEntryPre_{tag}
+                        ExpectedConjunctSpec::EqOperands {
+                            lhs: ExpectedExprSpec::App {
+                                head_const: "X86_64StoreWorldSem.StoreWorldCallee.swEntryPre"
                                     .to_string(),
-                            ],
+                                exact_arity: Some(1),
+                                tail_args: vec![ExpectedExprSpec::BVar(3)],
+                                required_consts: Vec::new(),
+                            },
+                            rhs: ExpectedExprSpec::Const(child_entry_pre.clone()),
+                        },
+                        // swc.linked.targetOff = <target_offset : Nat>
+                        ExpectedConjunctSpec::EqOperands {
+                            lhs: ExpectedExprSpec::App {
+                                head_const: "X86_64CallLinkSem.LinkedCallee.targetOff".to_string(),
+                                exact_arity: Some(1),
+                                tail_args: vec![swc_linked.clone()],
+                                required_consts: Vec::new(),
+                            },
+                            rhs: ExpectedExprSpec::AnyNatLit,
+                        },
+                        // swc.linked.calleeBytes = swChildBytesChunks_{tag}.flatten
+                        ExpectedConjunctSpec::EqOperands {
+                            lhs: ExpectedExprSpec::App {
+                                head_const: "X86_64CallLinkSem.LinkedCallee.calleeBytes"
+                                    .to_string(),
+                                exact_arity: Some(1),
+                                tail_args: vec![swc_linked.clone()],
+                                required_consts: Vec::new(),
+                            },
+                            rhs: ExpectedExprSpec::App {
+                                head_const: "List.flatten".to_string(),
+                                exact_arity: Some(2),
+                                tail_args: vec![ExpectedExprSpec::Const(child_chunks)],
+                                required_consts: Vec::new(),
+                            },
+                        },
+                        // swc.linked.contract = storeWorldToCalleeContract ...
+                        ExpectedConjunctSpec::EqOperands {
+                            lhs: ExpectedExprSpec::App {
+                                head_const: "X86_64CallLinkSem.LinkedCallee.contract".to_string(),
+                                exact_arity: Some(1),
+                                tail_args: vec![swc_linked.clone()],
+                                required_consts: Vec::new(),
+                            },
+                            rhs: ExpectedExprSpec::App {
+                                head_const: "X86_64StoreWorldSem.storeWorldToCalleeContract"
+                                    .to_string(),
+                                exact_arity: None,
+                                tail_args: Vec::new(),
+                                required_consts: vec![
+                                    "X86_64StoreWorldSem.storeWorldToCalleeContract".to_string(),
+                                    child_prog,
+                                    child_entry_pre,
+                                ],
+                            },
+                        },
+                        // swc.linked.execFn = execSWLinkedCalleeInclusiveFn childCallees _ childStackLim
+                        ExpectedConjunctSpec::EqOperands {
+                            lhs: ExpectedExprSpec::App {
+                                head_const: "X86_64CallLinkSem.LinkedCallee.execFn".to_string(),
+                                exact_arity: Some(1),
+                                tail_args: vec![swc_linked.clone()],
+                                required_consts: Vec::new(),
+                            },
+                            rhs: ExpectedExprSpec::App {
+                                head_const: "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn"
+                                    .to_string(),
+                                exact_arity: Some(3),
+                                tail_args: vec![ExpectedExprSpec::BVar(0)],
+                                required_consts: vec![
+                                    "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn".to_string(),
+                                ],
+                            },
+                        },
+                        // swc.linked.peakStackFn = peakStackSWLinkedCalleeInclusiveFn childCallees _ childStackLim
+                        ExpectedConjunctSpec::EqOperands {
+                            lhs: ExpectedExprSpec::App {
+                                head_const: "X86_64CallLinkSem.LinkedCallee.peakStackFn"
+                                    .to_string(),
+                                exact_arity: Some(1),
+                                tail_args: vec![swc_linked],
+                                required_consts: Vec::new(),
+                            },
+                            rhs: ExpectedExprSpec::App {
+                                head_const: "X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn"
+                                    .to_string(),
+                                exact_arity: Some(3),
+                                tail_args: vec![ExpectedExprSpec::BVar(0)],
+                                required_consts: vec![
+                                    "X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn"
+                                        .to_string(),
+                                ],
+                            },
                         },
                     ],
                     required_consts_anywhere: vec![
@@ -1196,6 +1328,268 @@ impl<'a> BoundObligation<'a> {
             expected_byte_defs,
             print_axioms_targets,
             extra_staged_callees,
+            failure_family: LeanFailureFamily::StoreWorld,
+            paranoid_min_timeout_ms: DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
+        })
+    }
+
+    /// Family 3C (`StoreWorldConnectedNvme`): bind ONE consumer-parsed `os_nvme_queue.nssa` +
+    /// extracted `0x0020d000` (`3,433 B`) bytes + pinned `NobleNvmeConnectedE2E.lean` bridge
+    /// proving BOTH:
+    /// 1. Consumer byte refinement (`sw_store_world_pcc_sound`, `sw_inclusive_resource_sound`,
+    ///    `sw_entry_pre_nonvacuous`),
+    /// 2. Exact `rfl` definitional equalities linking consumer-generated `swParsedProg`,
+    ///    `swParsedEntryPre`, `swLinkedImageChunks`, `swCallerChunks` to
+    ///    `NobleNvmeConnectedE2E.{osNvmeQueueSwProg,osNvmeQueueEntryPre,osNvmeQueueChunks}`, AND
+    /// 3. The full connected end-to-end theorem `consumer_sw_pcc_sound_connected_e2e` checked
+    ///    through Lean 4.35 + `ExportDag` NDJSON + `nanoda_bin` 8 MiB + `leanchecker-paranoid --fresh`.
+    pub(crate) fn for_store_world_connected_nvme(
+        input: StoreWorldConnectedNvmeObligationInput<'a>,
+    ) -> Result<Self, ReleaseDenial> {
+        let StoreWorldConnectedNvmeObligationInput {
+            parsed,
+            fn_name,
+            extracted_bytes,
+            static_stack_bound_bytes,
+            proof_dir,
+        } = input;
+
+        if fn_name != "os_nvme_queue_exec" {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_store_world_connected_nvme only binds `os_nvme_queue_exec`, got `{fn_name}`"
+                ),
+            ));
+        }
+        if !parsed.callees().is_empty() {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_store_world_connected_nvme requires leaf os_nvme_queue.nssa (0 callees), got {}",
+                    parsed.callees().len()
+                ),
+            ));
+        }
+        if static_stack_bound_bytes != 856 {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_store_world_connected_nvme requires static_stack_bound_bytes == 856, got {static_stack_bound_bytes}"
+                ),
+            ));
+        }
+
+        let empty_bindings = BTreeMap::new();
+        let (base_lean_source, _base_stmt_hex, binding_theorems) =
+            render_store_world_ssa_pcc_lean_and_canonical_stmt(
+                parsed,
+                extracted_bytes,
+                extracted_bytes,
+                &[],
+                &empty_bindings,
+                None,
+                None,
+            )
+            .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.to_string()))?;
+        if !binding_theorems.is_empty() {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                "for_store_world_connected_nvme encountered unexpected callee binding theorems",
+            ));
+        }
+
+        const IMPORT_ANCHOR: &str = "import X86_64StoreWorldSem\n";
+        if !base_lean_source.contains(IMPORT_ANCHOR) {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                "base StoreWorld Lean module missing `import X86_64StoreWorldSem` anchor",
+            ));
+        }
+        let mut lean_source = base_lean_source.replacen(
+            IMPORT_ANCHOR,
+            "import X86_64StoreWorldSem\nimport NobleNvmeConnectedE2E\n",
+            1,
+        );
+        lean_source.push_str(
+            "\ntheorem consumer_swParsedProg_eq :\n\
+             \x20\x20\x20\x20NobleNvmeConnectedE2E.osNvmeQueueSwProg = swParsedProg := rfl\n\n\
+             theorem consumer_swParsedEntryPre_eq :\n\
+             \x20\x20\x20\x20NobleNvmeConnectedE2E.osNvmeQueueEntryPre = swParsedEntryPre := rfl\n\n\
+             theorem consumer_swLinkedImageChunks_eq :\n\
+             \x20\x20\x20\x20NobleNvmeConnectedE2E.osNvmeQueueChunks = swLinkedImageChunks := rfl\n\n\
+             theorem consumer_swCallerChunks_eq :\n\
+             \x20\x20\x20\x20NobleNvmeConnectedE2E.osNvmeQueueChunks = swCallerChunks := rfl\n\n\
+             theorem consumer_sw_pcc_sound_connected_e2e\n\
+             \x20\x20\x20\x20(ymmInit : X86_64Avx2Sem.YmmReg → X86_64Avx2Sem.Ymm)\n\
+             \x20\x20\x20\x20(zmmHiInit : X86_64Avx2Sem.YmmReg → BitVec 256)\n\
+             \x20\x20\x20\x20(kInit : X86_64Avx2Sem.KReg → BitVec 64)\n\
+             \x20\x20\x20\x20(c : NobleNvmeConnectedE2E.NvmeFrozenCase)\n\
+             \x20\x20\x20\x20(init : MemAbiInitState)\n\
+             \x20\x20\x20\x20(writable : List MemRange)\n\
+             \x20\x20\x20\x20(stackLimit : Nat)\n\
+             \x20\x20\x20\x20(stackMem0 : Mem)\n\
+             \x20\x20\x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
+             \x20\x20\x20\x20(hstack : 856 ≤ stackLimit)\n\
+             \x20\x20\x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
+             \x20\x20\x20\x20(hpre : SWEntryPreSat swParsedEntryPre init writable)\n\
+             \x20\x20\x20\x20(hcase : NobleNvmeConnectedE2E.NvmeCasePrecond c init) :\n\
+             \x20\x20\x20\x20∀ (havoc : Nat → CallerSavedHavoc),\n\
+             \x20\x20\x20\x20\x20\x20∃ (steps : Nat) (post : CallLinkState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecStoreWorldLinked swLinkedImageChunks.flatten\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(swLinkedCallees ymmInit zmmHiInit kInit) havoc steps\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(initCallLinkState init writable stackLimit stackMem0) post ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20steps ≤ swStepBound swParsedProg\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(List.map LinkedCallee.toLinkEntry (swLinkedCallees ymmInit zmmHiInit kInit)) init ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.rax = NobleNvmeConnectedE2E.nvmeExpectedRax c ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ addr : BitVec 64, post.mem addr = NobleNvmeConnectedE2E.nvmeExpectedMem c init.mem0 init.rdi init.rsi addr) ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20memFramePreserved init.mem0 post.mem writable ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.maxStackUsed ≤ 856 := by\n\
+             \x20\x20intro havoc\n\
+             \x20\x20have hbyte := sw_store_world_pcc_sound\n\
+             \x20\x20\x20\x20ymmInit zmmHiInit kInit init writable stackLimit stackMem0 halign hstack hdisj hpre havoc\n\
+             \x20\x20rcases hbyte with ⟨steps, post, hexec, hsteps, hhalt, hrax, hmemPt, hframe,\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hstk⟩\n\
+             \x20\x20rcases hcase with ⟨hlayout, hq, hbranch⟩\n\
+             \x20\x20have hspec :\n\
+             \x20\x20\x20\x20\x20\x20evalStoreWorldProg swParsedProg\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(List.map LinkedCallee.toLinkEntry (swLinkedCallees ymmInit zmmHiInit kInit))\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20init.rdi init.rsi init.rdx init.rcx init.mem0 =\n\
+             \x20\x20\x20\x20\x20\x20(NobleNvmeConnectedE2E.nvmeExpectedRax c, NobleNvmeConnectedE2E.nvmeExpectedMem c init.mem0 init.rdi init.rsi) := by\n\
+             \x20\x20\x20\x20change evalStoreWorldProg NobleNvmeConnectedE2E.osNvmeQueueSwProg []\n\
+             \x20\x20\x20\x20\x20\x20init.rdi init.rsi init.rdx init.rcx init.mem0 = _\n\
+             \x20\x20\x20\x20cases c with\n\
+             \x20\x20\x20\x20| submitFull =>\n\
+             \x20\x20\x20\x20\x20\x20rcases hbranch with ⟨hop, hv, hf⟩\n\
+             \x20\x20\x20\x20\x20\x20rw [hop]\n\
+             \x20\x20\x20\x20\x20\x20exact NobleNvmeConnectedE2E.nvme_submit_full_exact init.rdi init.rsi init.rcx init.mem0 hlayout hq hv hf\n\
+             \x20\x20\x20\x20| submitAccept =>\n\
+             \x20\x20\x20\x20\x20\x20rcases hbranch with ⟨hop, hv, hnf⟩\n\
+             \x20\x20\x20\x20\x20\x20rw [hop]\n\
+             \x20\x20\x20\x20\x20\x20exact NobleNvmeConnectedE2E.nvme_submit_accept_exact init.rdi init.rsi init.rcx init.mem0 hlayout hq hv hnf\n\
+             \x20\x20\x20\x20| pollErrorCqe =>\n\
+             \x20\x20\x20\x20\x20\x20rcases hbranch with ⟨hop, hph, herr⟩\n\
+             \x20\x20\x20\x20\x20\x20rw [hop]\n\
+             \x20\x20\x20\x20\x20\x20exact NobleNvmeConnectedE2E.nvme_poll_error_cqe_exact init.rdi init.rsi init.rcx init.mem0 hlayout hq hph herr\n\
+             \x20\x20\x20\x20| pollStaleCqe =>\n\
+             \x20\x20\x20\x20\x20\x20rcases hbranch with ⟨hop, hstale⟩\n\
+             \x20\x20\x20\x20\x20\x20rw [hop]\n\
+             \x20\x20\x20\x20\x20\x20exact NobleNvmeConnectedE2E.nvme_poll_stale_cqe_exact init.rdi init.rsi init.rcx init.mem0 hlayout hq hstale\n\
+             \x20\x20exact ⟨steps, post, hexec, hsteps, hhalt, by rw [hrax, hspec], fun a => by rw [hmemPt a, hspec],\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20hframe, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hstk⟩\n\n\
+             #print axioms consumer_swParsedProg_eq\n\
+             #print axioms consumer_swParsedEntryPre_eq\n\
+             #print axioms consumer_swLinkedImageChunks_eq\n\
+             #print axioms consumer_swCallerChunks_eq\n\
+             #print axioms consumer_sw_pcc_sound_connected_e2e\n",
+        );
+
+        let stmt_blake3_hex = blake3_domain(PCC_CONNECTED_NVME_STMT_DOMAIN, lean_source.as_bytes());
+        let ssa_b3 = decode_hex_32(parsed.ssa_blake3(), "ssa_blake3")?;
+        let elf_b3 = *blake3::hash(extracted_bytes).as_bytes();
+        let stmt_b3 = decode_hex_32(&stmt_blake3_hex, "stmt_blake3")?;
+
+        let subject = Subject::StoreWorldConnectedNvme {
+            fn_name: fn_name.to_string(),
+            ssa_blake3: ssa_b3,
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+            connected_theorem: CONNECTED_NVME_E2E_THEOREM.to_string(),
+        };
+
+        let stack_u64 = static_stack_bound_bytes as u64;
+        let expected_theorems = vec![
+            build_store_world_sound_theorem_spec(
+                "sw_store_world_pcc_sound",
+                stack_u64,
+                "swParsedProg",
+                "swParsedEntryPre",
+                "swLinkedImageChunks",
+                "swLinkedCallees",
+                false,
+            ),
+            build_store_world_sound_theorem_spec(
+                "sw_inclusive_resource_sound",
+                stack_u64,
+                "swParsedProg",
+                "swParsedEntryPre",
+                "swLinkedImageChunks",
+                "swLinkedCallees",
+                true,
+            ),
+            build_nonvacuous_theorem_spec(
+                "sw_entry_pre_nonvacuous",
+                stack_u64,
+                "X86_64StoreWorldSem.SWEntryPreSat",
+                "swParsedEntryPre",
+            ),
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_swParsedProg_eq".to_string(),
+                ty_head_const: "X86_64StoreWorldSem.StoreWorldProg".to_string(),
+                lhs_const: "NobleNvmeConnectedE2E.osNvmeQueueSwProg".to_string(),
+                rhs_const: "swParsedProg".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_swParsedEntryPre_eq".to_string(),
+                ty_head_const: "X86_64StoreWorldSem.StoreWorldEntryPre".to_string(),
+                lhs_const: "NobleNvmeConnectedE2E.osNvmeQueueEntryPre".to_string(),
+                rhs_const: "swParsedEntryPre".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_swLinkedImageChunks_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleNvmeConnectedE2E.osNvmeQueueChunks".to_string(),
+                rhs_const: "swLinkedImageChunks".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_swCallerChunks_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleNvmeConnectedE2E.osNvmeQueueChunks".to_string(),
+                rhs_const: "swCallerChunks".to_string(),
+            },
+            build_connected_nvme_e2e_theorem_spec(stack_u64),
+        ];
+
+        let expected_byte_defs = vec![
+            ExpectedByteDefSpec {
+                def_name: "swLinkedImageChunks".to_string(),
+                is_chunked_list: true,
+                expected_bytes: extracted_bytes.to_vec(),
+            },
+            ExpectedByteDefSpec {
+                def_name: "swCallerChunks".to_string(),
+                is_chunked_list: true,
+                expected_bytes: extracted_bytes.to_vec(),
+            },
+        ];
+
+        let print_axioms_targets = vec![
+            "sw_store_world_pcc_sound".to_string(),
+            "sw_inclusive_resource_sound".to_string(),
+            "sw_entry_pre_nonvacuous".to_string(),
+            "consumer_swParsedProg_eq".to_string(),
+            "consumer_swParsedEntryPre_eq".to_string(),
+            "consumer_swLinkedImageChunks_eq".to_string(),
+            "consumer_swCallerChunks_eq".to_string(),
+            CONNECTED_NVME_E2E_THEOREM.to_string(),
+        ];
+
+        Ok(Self {
+            approved_closure: ApprovedSourceClosure::StoreWorldConnectedNvme,
+            proof_dir,
+            subject,
+            mod_name: "StoreWorldConnectedNvmePccVerify".to_string(),
+            lean_source,
+            stmt_blake3: stmt_blake3_hex,
+            expected_theorems,
+            expected_byte_defs,
+            print_axioms_targets,
+            extra_staged_callees: Vec::new(),
             failure_family: LeanFailureFamily::StoreWorld,
             paranoid_min_timeout_ms: DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
         })
@@ -1307,26 +1701,81 @@ impl<'a> BoundObligation<'a> {
                 expected_exists_count: 2,
                 expected_body_head: None,
                 expected_conjuncts: vec![
-                    ExpectedConjunctSpec::AppHead {
-                        head_const: "Eq".to_string(),
-                        required_consts: vec![
-                            "X86_64RegAllocSem.execX86".to_string(),
-                            "X86_64RegAllocSem.initMachineState".to_string(),
-                            bytes_const.clone(),
-                        ],
+                    // execX86 regallocElfBytes fuel (initMachineState initRegs initFlags a0 a1 a2 a3 mem0) = some stFinal
+                    ExpectedConjunctSpec::EqOperands {
+                        lhs: ExpectedExprSpec::App {
+                            head_const: "X86_64RegAllocSem.execX86".to_string(),
+                            exact_arity: Some(3),
+                            tail_args: vec![
+                                ExpectedExprSpec::Const(bytes_const.clone()),
+                                ExpectedExprSpec::BVar(1),
+                                ExpectedExprSpec::App {
+                                    head_const: "X86_64RegAllocSem.initMachineState".to_string(),
+                                    exact_arity: Some(7),
+                                    tail_args: vec![
+                                        ExpectedExprSpec::BVar(9),
+                                        ExpectedExprSpec::BVar(8),
+                                        ExpectedExprSpec::BVar(7),
+                                        ExpectedExprSpec::BVar(6),
+                                        ExpectedExprSpec::BVar(5),
+                                        ExpectedExprSpec::BVar(4),
+                                        ExpectedExprSpec::BVar(3),
+                                    ],
+                                    required_consts: Vec::new(),
+                                },
+                            ],
+                            required_consts: Vec::new(),
+                        },
+                        rhs: ExpectedExprSpec::App {
+                            head_const: "Option.some".to_string(),
+                            exact_arity: Some(2),
+                            tail_args: vec![ExpectedExprSpec::BVar(0)],
+                            required_consts: Vec::new(),
+                        },
                     },
-                    ExpectedConjunctSpec::AppHead {
-                        head_const: "Eq".to_string(),
-                        required_consts: vec!["Bool.true".to_string()],
+                    // stFinal.halted = true
+                    ExpectedConjunctSpec::EqOperands {
+                        lhs: ExpectedExprSpec::App {
+                            head_const: "X86_64RegAllocSem.RegAllocState.halted".to_string(),
+                            exact_arity: Some(1),
+                            tail_args: vec![ExpectedExprSpec::BVar(0)],
+                            required_consts: Vec::new(),
+                        },
+                        rhs: ExpectedExprSpec::Const("Bool.true".to_string()),
                     },
-                    ExpectedConjunctSpec::AppHead {
-                        head_const: "Eq".to_string(),
-                        required_consts: vec![
-                            "X86_64RegAllocSem.evalRegAllocSource".to_string(),
-                            prog_const.clone(),
-                        ],
+                    // stFinal.regs .rax = (evalRegAllocSource regallocProg a0 a1 a2 a3 mem0).1
+                    ExpectedConjunctSpec::EqOperands {
+                        lhs: ExpectedExprSpec::App {
+                            head_const: "X86_64RegAllocSem.RegAllocState.regs".to_string(),
+                            exact_arity: Some(2),
+                            tail_args: vec![
+                                ExpectedExprSpec::BVar(0),
+                                ExpectedExprSpec::Const("X86_64RegAllocSem.Gpr.rax".to_string()),
+                            ],
+                            required_consts: Vec::new(),
+                        },
+                        rhs: ExpectedExprSpec::App {
+                            head_const: "Prod.fst".to_string(),
+                            exact_arity: Some(3),
+                            tail_args: vec![ExpectedExprSpec::App {
+                                head_const: "X86_64RegAllocSem.evalRegAllocSource".to_string(),
+                                exact_arity: Some(6),
+                                tail_args: vec![
+                                    ExpectedExprSpec::Const(prog_const.clone()),
+                                    ExpectedExprSpec::BVar(7),
+                                    ExpectedExprSpec::BVar(6),
+                                    ExpectedExprSpec::BVar(5),
+                                    ExpectedExprSpec::BVar(4),
+                                    ExpectedExprSpec::BVar(3),
+                                ],
+                                required_consts: Vec::new(),
+                            }],
+                            required_consts: Vec::new(),
+                        },
                     },
-                    ExpectedConjunctSpec::Forall {
+                    // ∀ a, ¬ inStackFrame ... → stFinal.mem a = (evalRegAllocSource ...).2 a
+                    ExpectedConjunctSpec::ForallEqOperands {
+                        binder_count: 2,
                         required_consts: vec![
                             "X86_64RegAllocSem.inStackFrame".to_string(),
                             "X86_64RegAllocSem.planTotalStack".to_string(),
@@ -1334,9 +1783,48 @@ impl<'a> BoundObligation<'a> {
                             plan_const.clone(),
                             prog_const.clone(),
                         ],
+                        lhs: ExpectedExprSpec::App {
+                            head_const: "X86_64RegAllocSem.RegAllocState.mem".to_string(),
+                            exact_arity: Some(2),
+                            tail_args: vec![ExpectedExprSpec::BVar(2), ExpectedExprSpec::BVar(1)],
+                            required_consts: Vec::new(),
+                        },
+                        rhs: ExpectedExprSpec::App {
+                            head_const: "Prod.snd".to_string(),
+                            exact_arity: Some(4),
+                            tail_args: vec![
+                                ExpectedExprSpec::App {
+                                    head_const: "X86_64RegAllocSem.evalRegAllocSource".to_string(),
+                                    exact_arity: Some(6),
+                                    tail_args: vec![
+                                        ExpectedExprSpec::Const(prog_const.clone()),
+                                        ExpectedExprSpec::BVar(9),
+                                        ExpectedExprSpec::BVar(8),
+                                        ExpectedExprSpec::BVar(7),
+                                        ExpectedExprSpec::BVar(6),
+                                        ExpectedExprSpec::BVar(5),
+                                    ],
+                                    required_consts: Vec::new(),
+                                },
+                                ExpectedExprSpec::BVar(1),
+                            ],
+                            required_consts: Vec::new(),
+                        },
                     },
-                    ExpectedConjunctSpec::Forall {
+                    // ∀ r, r.isSysVPreserved = true → stFinal.regs r = initRegs r
+                    ExpectedConjunctSpec::ForallEqOperands {
+                        binder_count: 2,
                         required_consts: vec!["X86_64RegAllocSem.Gpr.isSysVPreserved".to_string()],
+                        lhs: ExpectedExprSpec::App {
+                            head_const: "X86_64RegAllocSem.RegAllocState.regs".to_string(),
+                            exact_arity: Some(2),
+                            tail_args: vec![ExpectedExprSpec::BVar(2), ExpectedExprSpec::BVar(1)],
+                            required_consts: Vec::new(),
+                        },
+                        rhs: ExpectedExprSpec::BVarApp {
+                            fn_bvar: 11,
+                            args: vec![ExpectedExprSpec::BVar(1)],
+                        },
                     },
                 ],
                 required_consts_anywhere: vec![
@@ -1479,9 +1967,28 @@ fn build_nonvacuous_theorem_spec(
         expected_exists_count: 2,
         expected_body_head: None,
         expected_conjuncts: vec![
-            ExpectedConjunctSpec::AppHead {
-                head_const: "Eq".to_string(),
-                required_consts: vec!["Eq".to_string(), "HMod.hMod".to_string()],
+            // init.rsp0.toNat % 16 = 8
+            ExpectedConjunctSpec::EqOperands {
+                lhs: ExpectedExprSpec::App {
+                    head_const: "HMod.hMod".to_string(),
+                    exact_arity: Some(6),
+                    tail_args: vec![
+                        ExpectedExprSpec::App {
+                            head_const: "BitVec.toNat".to_string(),
+                            exact_arity: Some(2),
+                            tail_args: vec![ExpectedExprSpec::App {
+                                head_const: "X86_64MemSem.MemAbiInitState.rsp0".to_string(),
+                                exact_arity: Some(1),
+                                tail_args: vec![ExpectedExprSpec::BVar(1)],
+                                required_consts: Vec::new(),
+                            }],
+                            required_consts: Vec::new(),
+                        },
+                        ExpectedExprSpec::NatLit(16),
+                    ],
+                    required_consts: Vec::new(),
+                },
+                rhs: ExpectedExprSpec::NatLit(8),
             },
             ExpectedConjunctSpec::AppWithNatArg {
                 head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
@@ -1546,7 +2053,7 @@ fn build_linked_sound_theorem_spec(
             ],
         });
     }
-    conjuncts.extend(common_post_state_conjuncts(static_stack));
+    conjuncts.extend(common_post_state_conjuncts(static_stack, inclusive));
 
     ExpectedTheoremSpec::StructuredProp {
         name: name.to_string(),
@@ -1620,7 +2127,7 @@ fn build_store_world_sound_theorem_spec(
             ],
         });
     }
-    conjuncts.extend(common_post_state_conjuncts(static_stack));
+    conjuncts.extend(common_post_state_conjuncts(static_stack, inclusive));
 
     ExpectedTheoremSpec::StructuredProp {
         name: name.to_string(),
@@ -1653,66 +2160,324 @@ fn build_store_world_sound_theorem_spec(
     }
 }
 
-fn common_post_state_conjuncts(static_stack: u64) -> Vec<ExpectedConjunctSpec> {
+fn post_field(field: &str, post_bvar: u64) -> ExpectedExprSpec {
+    ExpectedExprSpec::App {
+        head_const: format!("X86_64CallLinkSem.CallLinkState.{field}"),
+        exact_arity: Some(1),
+        tail_args: vec![ExpectedExprSpec::BVar(post_bvar)],
+        required_consts: Vec::new(),
+    }
+}
+
+fn init_field(field: &str, init_bvar: u64) -> ExpectedExprSpec {
+    ExpectedExprSpec::App {
+        head_const: format!("X86_64MemSem.MemAbiInitState.{field}"),
+        exact_arity: Some(1),
+        tail_args: vec![ExpectedExprSpec::BVar(init_bvar)],
+        required_consts: Vec::new(),
+    }
+}
+
+fn abi_preserved_and_stack_conjuncts(
+    static_stack: u64,
+    post_bvar: u64,
+    init_bvar: u64,
+) -> Vec<ExpectedConjunctSpec> {
     vec![
-        // post.halted = true
-        ExpectedConjunctSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Bool.true".to_string()],
-        },
-        // post.rax = spec.1
-        ExpectedConjunctSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string()],
-        },
-        // ∀ addr : BitVec 64, post.mem addr = spec.2 addr
-        ExpectedConjunctSpec::Forall {
-            required_consts: vec!["BitVec".to_string(), "Eq".to_string()],
-        },
         // memFramePreserved init.mem0 post.mem writable
         ExpectedConjunctSpec::AppHead {
             head_const: "NobleMemSem.memFramePreserved".to_string(),
-            required_consts: vec!["NobleMemSem.memFramePreserved".to_string()],
+            required_consts: vec![
+                "NobleMemSem.memFramePreserved".to_string(),
+                "X86_64MemSem.MemAbiInitState.mem0".to_string(),
+                "X86_64CallLinkSem.CallLinkState.mem".to_string(),
+            ],
         },
-        // rbx, rbp, r12, r13, r14, r15, rsp, retPc
-        ExpectedConjunctSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string()],
+        // post.rbx = init.rbx0
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("rbx", post_bvar),
+            rhs: init_field("rbx0", init_bvar),
         },
-        ExpectedConjunctSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string()],
+        // post.rbp = init.rbp0
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("rbp", post_bvar),
+            rhs: init_field("rbp0", init_bvar),
         },
-        ExpectedConjunctSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string()],
+        // post.r12 = init.r12_0
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("r12", post_bvar),
+            rhs: init_field("r12_0", init_bvar),
         },
-        ExpectedConjunctSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string()],
+        // post.r13 = init.r13_0
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("r13", post_bvar),
+            rhs: init_field("r13_0", init_bvar),
         },
-        ExpectedConjunctSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string()],
+        // post.r14 = init.r14_0
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("r14", post_bvar),
+            rhs: init_field("r14_0", init_bvar),
         },
-        ExpectedConjunctSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string()],
+        // post.r15 = init.r15_0
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("r15", post_bvar),
+            rhs: init_field("r15_0", init_bvar),
         },
-        ExpectedConjunctSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string()],
+        // post.rsp = init.rsp0 + 8#64
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("rsp", post_bvar),
+            rhs: ExpectedExprSpec::App {
+                head_const: "HAdd.hAdd".to_string(),
+                exact_arity: Some(6),
+                tail_args: vec![
+                    init_field("rsp0", init_bvar),
+                    ExpectedExprSpec::BitVecLit { width: 64, val: 8 },
+                ],
+                required_consts: Vec::new(),
+            },
         },
-        ExpectedConjunctSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string()],
+        // post.retPc = init.retAddr
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("retPc", post_bvar),
+            rhs: init_field("retAddr", init_bvar),
         },
         // post.maxStackUsed ≤ static_stack
         ExpectedConjunctSpec::NatLeUpperBound {
+            expected_lhs: Some(post_field("maxStackUsed", post_bvar)),
             expected_rhs_nat: static_stack,
             required_consts: vec!["LE.le".to_string()],
         },
     ]
+}
+
+fn common_post_state_conjuncts(static_stack: u64, inclusive: bool) -> Vec<ExpectedConjunctSpec> {
+    // Binder layout (from outermost to innermost):
+    // 11 leading foralls (`init` at pos 3), 2 lets (`spec` at pos 12), 1 inner forall (`havoc`),
+    // 2 exists (`steps`, `post`) when `!inclusive` or 3 exists (`steps`, `totalSteps`, `post`)
+    // when `inclusive`:
+    //   !inclusive: post = BVar(0), spec = BVar(3), init = BVar(12)
+    //    inclusive: post = BVar(0), spec = BVar(4), init = BVar(13)
+    let post_bvar = 0u64;
+    let spec_bvar = if inclusive { 4u64 } else { 3u64 };
+    let init_bvar = if inclusive { 13u64 } else { 12u64 };
+
+    let mut conjuncts = vec![
+        // post.halted = true
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("halted", post_bvar),
+            rhs: ExpectedExprSpec::Const("Bool.true".to_string()),
+        },
+        // post.rax = spec.1
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("rax", post_bvar),
+            rhs: ExpectedExprSpec::App {
+                head_const: "Prod.fst".to_string(),
+                exact_arity: Some(3),
+                tail_args: vec![ExpectedExprSpec::BVar(spec_bvar)],
+                required_consts: Vec::new(),
+            },
+        },
+        // ∀ addr : BitVec 64, post.mem addr = spec.2 addr
+        ExpectedConjunctSpec::ForallEqOperands {
+            binder_count: 1,
+            required_consts: vec!["BitVec".to_string(), "Eq".to_string()],
+            lhs: ExpectedExprSpec::App {
+                head_const: "X86_64CallLinkSem.CallLinkState.mem".to_string(),
+                exact_arity: Some(2),
+                tail_args: vec![
+                    ExpectedExprSpec::BVar(post_bvar + 1),
+                    ExpectedExprSpec::BVar(0),
+                ],
+                required_consts: Vec::new(),
+            },
+            rhs: ExpectedExprSpec::App {
+                head_const: "Prod.snd".to_string(),
+                exact_arity: Some(4),
+                tail_args: vec![
+                    ExpectedExprSpec::BVar(spec_bvar + 1),
+                    ExpectedExprSpec::BVar(0),
+                ],
+                required_consts: Vec::new(),
+            },
+        },
+    ];
+    conjuncts.extend(abi_preserved_and_stack_conjuncts(
+        static_stack,
+        post_bvar,
+        init_bvar,
+    ));
+    conjuncts
+}
+
+fn build_connected_nvme_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSpec {
+    // Leading foralls (14 binders, since there are 0 `let` binders before `havoc`):
+    // 0:ymmInit, 1:zmmHiInit, 2:kInit, 3:c (NvmeFrozenCase), 4:init, 5:writable, 6:stackLimit,
+    // 7:stackMem0, 8:halign, 9:hstack, 10:hdisj, 11:hpre, 12:hcase (NvmeCasePrecond c init),
+    // 13:havoc (Nat → CallerSavedHavoc).
+    // 0 lets, 0 inner foralls, 2 exists (14:steps, 15:post).
+    // Inside conjunction body: post = BVar(0), init = BVar(11), c = BVar(12).
+    // Inside `∀ addr : BitVec 64`: addr = BVar(0), post = BVar(1), init = BVar(12), c = BVar(13).
+    let post_bvar = 0u64;
+    let init_bvar = 11u64;
+    let case_bvar = 12u64;
+
+    let leading_foralls = vec![
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec![
+                "X86_64Avx2Sem.YmmReg".to_string(),
+                "X86_64Avx2Sem.Ymm".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec![
+                "X86_64Avx2Sem.YmmReg".to_string(),
+                "BitVec".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec![
+                "X86_64Avx2Sem.KReg".to_string(),
+                "BitVec".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "NobleNvmeConnectedE2E.NvmeFrozenCase".to_string(),
+            required_consts: vec!["NobleNvmeConnectedE2E.NvmeFrozenCase".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64MemSem.MemAbiInitState".to_string(),
+            required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "List".to_string(),
+            required_consts: vec!["NobleMemSem.MemRange".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "Nat".to_string(),
+            required_consts: vec!["Nat".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "NobleMemSem.Mem".to_string(),
+            required_consts: vec!["NobleMemSem.Mem".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string(), "HMod.hMod".to_string()],
+        },
+        ExpectedBinderSpec::NatLeLowerBound {
+            expected_lhs_nat: static_stack,
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
+            required_consts: vec!["X86_64CallLinkSem.StackMemDisjoint".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
+            required_consts: vec![
+                "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
+                "swParsedEntryPre".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "NobleNvmeConnectedE2E.NvmeCasePrecond".to_string(),
+            required_consts: vec!["NobleNvmeConnectedE2E.NvmeCasePrecond".to_string()],
+        },
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec![
+                "Nat".to_string(),
+                "X86_64CallLinkSem.CallerSavedHavoc".to_string(),
+            ],
+        },
+    ];
+
+    let mut conjuncts = vec![
+        ExpectedConjunctSpec::AppHead {
+            head_const: "X86_64StoreWorldSem.ExecStoreWorldLinked".to_string(),
+            required_consts: vec![
+                "X86_64StoreWorldSem.ExecStoreWorldLinked".to_string(),
+                "swLinkedImageChunks".to_string(),
+                "swLinkedCallees".to_string(),
+                "X86_64CallLinkSem.initCallLinkState".to_string(),
+            ],
+        },
+        ExpectedConjunctSpec::AppHead {
+            head_const: "LE.le".to_string(),
+            required_consts: vec![
+                "X86_64StoreWorldSem.swStepBound".to_string(),
+                "swParsedProg".to_string(),
+            ],
+        },
+        // post.halted = true
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("halted", post_bvar),
+            rhs: ExpectedExprSpec::Const("Bool.true".to_string()),
+        },
+        // post.rax = NobleNvmeConnectedE2E.nvmeExpectedRax c
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("rax", post_bvar),
+            rhs: ExpectedExprSpec::App {
+                head_const: "NobleNvmeConnectedE2E.nvmeExpectedRax".to_string(),
+                exact_arity: Some(1),
+                tail_args: vec![ExpectedExprSpec::BVar(case_bvar)],
+                required_consts: Vec::new(),
+            },
+        },
+        // ∀ addr : BitVec 64, post.mem addr = NobleNvmeConnectedE2E.nvmeExpectedMem c init.mem0 init.rdi init.rsi addr
+        ExpectedConjunctSpec::ForallEqOperands {
+            binder_count: 1,
+            required_consts: vec![
+                "BitVec".to_string(),
+                "Eq".to_string(),
+                "NobleNvmeConnectedE2E.nvmeExpectedMem".to_string(),
+            ],
+            lhs: ExpectedExprSpec::App {
+                head_const: "X86_64CallLinkSem.CallLinkState.mem".to_string(),
+                exact_arity: Some(2),
+                tail_args: vec![
+                    ExpectedExprSpec::BVar(post_bvar + 1),
+                    ExpectedExprSpec::BVar(0),
+                ],
+                required_consts: Vec::new(),
+            },
+            rhs: ExpectedExprSpec::App {
+                head_const: "NobleNvmeConnectedE2E.nvmeExpectedMem".to_string(),
+                exact_arity: Some(5),
+                tail_args: vec![
+                    ExpectedExprSpec::BVar(case_bvar + 1),
+                    init_field("mem0", init_bvar + 1),
+                    init_field("rdi", init_bvar + 1),
+                    init_field("rsi", init_bvar + 1),
+                    ExpectedExprSpec::BVar(0),
+                ],
+                required_consts: Vec::new(),
+            },
+        },
+    ];
+    conjuncts.extend(abi_preserved_and_stack_conjuncts(
+        static_stack,
+        post_bvar,
+        init_bvar,
+    ));
+
+    ExpectedTheoremSpec::StructuredProp {
+        name: CONNECTED_NVME_E2E_THEOREM.to_string(),
+        expected_leading_foralls: leading_foralls,
+        expected_let_consts: Vec::new(),
+        expected_inner_foralls: 0,
+        expected_exists_count: 2,
+        expected_body_head: None,
+        expected_conjuncts: conjuncts,
+        required_consts_anywhere: vec![
+            "X86_64StoreWorldSem.ExecStoreWorldLinked".to_string(),
+            "NobleNvmeConnectedE2E.NvmeFrozenCase".to_string(),
+            "NobleNvmeConnectedE2E.NvmeCasePrecond".to_string(),
+            "NobleNvmeConnectedE2E.nvmeExpectedRax".to_string(),
+            "NobleNvmeConnectedE2E.nvmeExpectedMem".to_string(),
+            "NobleMemSem.memFramePreserved".to_string(),
+            "swParsedProg".to_string(),
+            "swLinkedImageChunks".to_string(),
+        ],
+    }
 }
 
 fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
@@ -2105,6 +2870,246 @@ impl ReleaseEvidence {
 
     pub fn verified_theorems(&self) -> &[String] {
         &self.verified_theorems
+    }
+
+    /// Exact list of theorem declaration names checked in `ExportDag` + `nanoda_bin` +
+    /// `leanchecker-paranoid --fresh`.
+    pub fn verified_theorem_names(&self) -> &[String] {
+        &self.verified_theorems
+    }
+
+    /// Return the checked connected source-to-bytes composition theorem name ONLY when this
+    /// `ReleaseEvidence` certified a connected E2E obligation AND that exact theorem name is
+    /// present in `verified_theorem_names()`.
+    ///
+    /// Generic byte-refinement subjects (`Leaf`, `Linked`, `StoreWorld`, `StoreWorldRegalloc`)
+    /// ALWAYS return `None` — preventing generic byte-refinement evidence from minting connected
+    /// release authority.
+    pub fn connected_composition_theorem(&self) -> Option<&str> {
+        match &self.subject {
+            Subject::StoreWorldConnectedNvme {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem,
+            } => self
+                .verified_theorems
+                .iter()
+                .find(|t| t.as_str() == connected_theorem.as_str())
+                .map(String::as_str),
+            Subject::Leaf {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::Linked {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
+            }
+            | Subject::StoreWorld {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::StoreWorldRegalloc {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::TransitionSpec {
+                spec_name: _,
+                spec_blake3: _,
+                stmt_blake3: _,
+            } => None,
+        }
+    }
+
+    /// Evidence-derived source observation model (NEVER copied from caller profile requirements).
+    pub const fn source_observation_model(&self) -> Option<&'static str> {
+        match &self.subject {
+            Subject::StoreWorldConnectedNvme {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+            }
+            | Subject::StoreWorld {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::StoreWorldRegalloc {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            } => Some("noble-storeworld-ssa"),
+            Subject::Leaf {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::Linked {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
+            } => Some("noble-scalar-ssa"),
+            Subject::TransitionSpec {
+                spec_name: _,
+                spec_blake3: _,
+                stmt_blake3: _,
+            } => None,
+        }
+    }
+
+    /// Evidence-derived target observation model (NEVER copied from caller profile requirements).
+    pub const fn target_observation_model(&self) -> Option<&'static str> {
+        match &self.subject {
+            Subject::StoreWorldConnectedNvme {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+            } => Some("x86_64-sysv-pvh"),
+            Subject::StoreWorld {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::StoreWorldRegalloc {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::Leaf {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::Linked {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
+            } => Some("x86_64-sysv-abi"),
+            Subject::TransitionSpec {
+                spec_name: _,
+                spec_blake3: _,
+                stmt_blake3: _,
+            } => None,
+        }
+    }
+
+    /// Evidence-derived disclosed residual assumptions for connected E2E obligations.
+    pub const fn derived_assumptions(&self) -> Option<&'static [&'static str]> {
+        match &self.subject {
+            Subject::StoreWorldConnectedNvme {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+            } => Some(&CONNECTED_NVME_E2E_ASSUMPTIONS),
+            Subject::Leaf {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::Linked {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
+            }
+            | Subject::StoreWorld {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::StoreWorldRegalloc {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::TransitionSpec {
+                spec_name: _,
+                spec_blake3: _,
+                stmt_blake3: _,
+            } => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_unit_test_with_subject(
+        subject: Subject,
+        verified_theorems: Vec<String>,
+    ) -> Self {
+        let tc = PinnedToolchain::pinned_for_test();
+        let artifact_blake3 = subject.artifact_blake3();
+        let source_closure_blake3 = [0x5Au8; 32];
+        let claim_id = subject.claim_id(&source_closure_blake3);
+        let dummy_olean = vec![0u8; 16];
+        let dummy_olean_b3 = blake3::hash(&dummy_olean).to_hex().to_string();
+        Self {
+            subject,
+            artifact_blake3,
+            claim_id,
+            source_closure_blake3,
+            base_closure_blake3: [0x6Bu8; 32],
+            semantics_blake3: "aa".repeat(32),
+            stmt_blake3: "bb".repeat(32),
+            lean_module: "UnitTestReleaseModule".to_string(),
+            lean_binary_sha256: tc.lean_binary_sha256().to_string(),
+            libleanshared_sha256: tc.libleanshared_sha256().to_string(),
+            leanexport_sha256: tc.leanexport_sha256().to_string(),
+            nanoda_sha256: tc.nanoda_sha256().to_string(),
+            nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+            nanoda_declarations_checked: 42,
+            leanchecker_paranoid_sha256: tc.leanchecker_paranoid_sha256().to_string(),
+            export_blake3: [0x7Cu8; 32],
+            export_format_version: "3.1.0".to_string(),
+            exported_bytes: 1024,
+            lean_ms: 10,
+            leanexport_ms: 5,
+            nanoda_ms: 5,
+            leanchecker_paranoid_ms: 5,
+            axioms: vec!["propext".to_string()],
+            verified_theorems,
+            base_olean_pins: BTreeMap::new(),
+            compiled_module_olean: VerifiedOleanBytes::from_authenticated_bytes(
+                dummy_olean,
+                &dummy_olean_b3,
+                "E_TEST_OLEAN",
+                "unit test olean",
+            )
+            .expect("authenticated dummy olean"),
+            trust_model: RELEASE_TRUST_MODEL,
+        }
     }
 
     pub fn base_olean_pins(&self) -> &BTreeMap<String, String> {
@@ -3448,6 +4453,341 @@ theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
             .certify(ob_tampered_cache)
             .expect_err("1-bit tampered warm cache .olean MUST fail closed");
         assert_eq!(err_tampered_cache.code, "E_RELEASE_BASE_TAMPERED");
+
+        cleanup_dir(&root);
+    }
+
+    /// Kill Criterion (e) — Astra Audit #4 Blocker #2:
+    /// Valid, sorry-free Lean theorems containing bogus `Eq` tautologies (`post.rax = post.rax`,
+    /// `init.rbx0 = init.rbx0`, `post.rbx = post.rbx`, `∀ addr, post.mem addr = post.mem addr`,
+    /// `post.rsp = init.rsp0 + 16#64`, or `0 ≤ 856`) ALL have `Eq` / `LE.le` heads and valid
+    /// proofs, yet MUST be REJECTED fail-closed by `ExportDag` (`E_RELEASE_THEOREM_TYPE_MISMATCH`)
+    /// under the exact production `common_post_state_conjuncts` spec!
+    #[test]
+    fn kill_e_bogus_eq_tautology_theorems_rejected_by_export_dag() {
+        let tc = PinnedToolchain::pinned_for_test();
+        let root = make_test_tmp("kill_e_eq_taut");
+
+        let lean_src = r#"
+namespace NobleMemSem
+abbrev Mem := BitVec 64 → UInt8
+abbrev MemRange := BitVec 64 × BitVec 64
+def memFramePreserved (_m0 _m1 : Mem) (_w : List MemRange) : Prop := True
+end NobleMemSem
+
+namespace X86_64Avx2Sem
+inductive YmmReg where | y0
+abbrev Ymm := BitVec 256
+inductive KReg where | k0
+end X86_64Avx2Sem
+
+namespace X86_64MemSem
+structure MemAbiInitState where
+  rdi : BitVec 64
+  rsi : BitVec 64
+  rdx : BitVec 64
+  rcx : BitVec 64
+  rax0 : BitVec 64
+  rbx0 : BitVec 64
+  rbp0 : BitVec 64
+  r12_0 : BitVec 64
+  r13_0 : BitVec 64
+  r14_0 : BitVec 64
+  r15_0 : BitVec 64
+  rsp0 : BitVec 64
+  retAddr : BitVec 64
+  mem0 : NobleMemSem.Mem
+  readable : List NobleMemSem.MemRange
+end X86_64MemSem
+
+namespace X86_64CallLinkSem
+structure CallLinkState where
+  rax : BitVec 64
+  rbx : BitVec 64
+  rbp : BitVec 64
+  r12 : BitVec 64
+  r13 : BitVec 64
+  r14 : BitVec 64
+  r15 : BitVec 64
+  rsp : BitVec 64
+  retPc : BitVec 64
+  mem : NobleMemSem.Mem
+  halted : Bool
+  maxStackUsed : Nat
+def StackMemDisjoint (_rsp : BitVec 64) (_lim : Nat) (_r _w : List NobleMemSem.MemRange) : Prop := True
+def CallerSavedHavoc := Nat
+end X86_64CallLinkSem
+
+open NobleMemSem X86_64Avx2Sem X86_64MemSem X86_64CallLinkSem
+
+def mockPre (_init : MemAbiInitState) (_w : List MemRange) : Prop := True
+def mkPost (init : MemAbiInitState) (spec : BitVec 64 × Mem) (rspOff : BitVec 64) : CallLinkState :=
+  { rax := spec.1, rbx := init.rbx0, rbp := init.rbp0,
+    r12 := init.r12_0, r13 := init.r13_0, r14 := init.r14_0, r15 := init.r15_0,
+    rsp := init.rsp0 + rspOff, retPc := init.retAddr, mem := spec.2,
+    halted := true, maxStackUsed := 856 }
+
+-- Positive control: exact genuine post-state conjuncts matching `common_post_state_conjuncts(856, false)`
+theorem genuine_post_state
+    (_ymmInit : YmmReg → Ymm) (_zmmHiInit : YmmReg → BitVec 256) (_kInit : KReg → BitVec 64)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (_stackMem0 : Mem)
+    (_halign : init.rsp0.toNat % 16 = 8) (_hstack : 856 ≤ stackLimit)
+    (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (_hpre : mockPre init writable) :
+    let _linkTable : Nat := 0
+    let spec : BitVec 64 × Mem := (init.rax0, init.mem0)
+    ∀ (_havoc : Nat → CallerSavedHavoc),
+      ∃ (_steps : Nat) (post : CallLinkState),
+        post.halted = true ∧
+        post.rax = spec.1 ∧
+        (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+        memFramePreserved init.mem0 post.mem writable ∧
+        post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+        post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+        post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+        post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+        post.maxStackUsed ≤ 856 := by
+  intro _linkTable spec _havoc
+  exact ⟨0, mkPost init spec 8#64, rfl, rfl, fun _ => rfl, trivial,
+         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl 856⟩
+
+-- Bogus #1: `post.rax = post.rax` tautology!
+theorem bogus_rax_tautology
+    (_ymmInit : YmmReg → Ymm) (_zmmHiInit : YmmReg → BitVec 256) (_kInit : KReg → BitVec 64)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (_stackMem0 : Mem)
+    (_halign : init.rsp0.toNat % 16 = 8) (_hstack : 856 ≤ stackLimit)
+    (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (_hpre : mockPre init writable) :
+    let _linkTable : Nat := 0
+    let spec : BitVec 64 × Mem := (init.rax0, init.mem0)
+    ∀ (_havoc : Nat → CallerSavedHavoc),
+      ∃ (_steps : Nat) (post : CallLinkState),
+        post.halted = true ∧
+        post.rax = post.rax ∧
+        (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+        memFramePreserved init.mem0 post.mem writable ∧
+        post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+        post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+        post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+        post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+        post.maxStackUsed ≤ 856 := by
+  intro _linkTable spec _havoc
+  exact ⟨0, mkPost init spec 8#64, rfl, rfl, fun _ => rfl, trivial,
+         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl 856⟩
+
+-- Bogus #2: `init.rbx0 = init.rbx0` tautology!
+theorem bogus_rbx_init_tautology
+    (_ymmInit : YmmReg → Ymm) (_zmmHiInit : YmmReg → BitVec 256) (_kInit : KReg → BitVec 64)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (_stackMem0 : Mem)
+    (_halign : init.rsp0.toNat % 16 = 8) (_hstack : 856 ≤ stackLimit)
+    (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (_hpre : mockPre init writable) :
+    let _linkTable : Nat := 0
+    let spec : BitVec 64 × Mem := (init.rax0, init.mem0)
+    ∀ (_havoc : Nat → CallerSavedHavoc),
+      ∃ (_steps : Nat) (post : CallLinkState),
+        post.halted = true ∧
+        post.rax = spec.1 ∧
+        (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+        memFramePreserved init.mem0 post.mem writable ∧
+        init.rbx0 = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+        post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+        post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+        post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+        post.maxStackUsed ≤ 856 := by
+  intro _linkTable spec _havoc
+  exact ⟨0, mkPost init spec 8#64, rfl, rfl, fun _ => rfl, trivial,
+         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl 856⟩
+
+-- Bogus #3: `post.rbx = post.rbx` tautology!
+theorem bogus_rbx_post_tautology
+    (_ymmInit : YmmReg → Ymm) (_zmmHiInit : YmmReg → BitVec 256) (_kInit : KReg → BitVec 64)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (_stackMem0 : Mem)
+    (_halign : init.rsp0.toNat % 16 = 8) (_hstack : 856 ≤ stackLimit)
+    (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (_hpre : mockPre init writable) :
+    let _linkTable : Nat := 0
+    let spec : BitVec 64 × Mem := (init.rax0, init.mem0)
+    ∀ (_havoc : Nat → CallerSavedHavoc),
+      ∃ (_steps : Nat) (post : CallLinkState),
+        post.halted = true ∧
+        post.rax = spec.1 ∧
+        (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+        memFramePreserved init.mem0 post.mem writable ∧
+        post.rbx = post.rbx ∧ post.rbp = init.rbp0 ∧
+        post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+        post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+        post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+        post.maxStackUsed ≤ 856 := by
+  intro _linkTable spec _havoc
+  exact ⟨0, mkPost init spec 8#64, rfl, rfl, fun _ => rfl, trivial,
+         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl 856⟩
+
+-- Bogus #4: `∀ addr, post.mem addr = post.mem addr` tautology!
+theorem bogus_mem_tautology
+    (_ymmInit : YmmReg → Ymm) (_zmmHiInit : YmmReg → BitVec 256) (_kInit : KReg → BitVec 64)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (_stackMem0 : Mem)
+    (_halign : init.rsp0.toNat % 16 = 8) (_hstack : 856 ≤ stackLimit)
+    (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (_hpre : mockPre init writable) :
+    let _linkTable : Nat := 0
+    let spec : BitVec 64 × Mem := (init.rax0, init.mem0)
+    ∀ (_havoc : Nat → CallerSavedHavoc),
+      ∃ (_steps : Nat) (post : CallLinkState),
+        post.halted = true ∧
+        post.rax = spec.1 ∧
+        (∀ addr : BitVec 64, post.mem addr = post.mem addr) ∧
+        memFramePreserved init.mem0 post.mem writable ∧
+        post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+        post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+        post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+        post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+        post.maxStackUsed ≤ 856 := by
+  intro _linkTable spec _havoc
+  exact ⟨0, mkPost init spec 8#64, rfl, rfl, fun _ => rfl, trivial,
+         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl 856⟩
+
+-- Bogus #5: `post.rsp = init.rsp0 + 16#64` (wrong ABI return stack offset!)
+theorem bogus_rsp_wrong_offset
+    (_ymmInit : YmmReg → Ymm) (_zmmHiInit : YmmReg → BitVec 256) (_kInit : KReg → BitVec 64)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (_stackMem0 : Mem)
+    (_halign : init.rsp0.toNat % 16 = 8) (_hstack : 856 ≤ stackLimit)
+    (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (_hpre : mockPre init writable) :
+    let _linkTable : Nat := 0
+    let spec : BitVec 64 × Mem := (init.rax0, init.mem0)
+    ∀ (_havoc : Nat → CallerSavedHavoc),
+      ∃ (_steps : Nat) (post : CallLinkState),
+        post.halted = true ∧
+        post.rax = spec.1 ∧
+        (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+        memFramePreserved init.mem0 post.mem writable ∧
+        post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+        post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+        post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+        post.rsp = init.rsp0 + 16#64 ∧ post.retPc = init.retAddr ∧
+        post.maxStackUsed ≤ 856 := by
+  intro _linkTable spec _havoc
+  exact ⟨0, mkPost init spec 16#64, rfl, rfl, fun _ => rfl, trivial,
+         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl 856⟩
+
+-- Bogus #6: `0 ≤ 856` instead of `post.maxStackUsed ≤ 856`!
+theorem bogus_stack_lhs_zero
+    (_ymmInit : YmmReg → Ymm) (_zmmHiInit : YmmReg → BitVec 256) (_kInit : KReg → BitVec 64)
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (_stackMem0 : Mem)
+    (_halign : init.rsp0.toNat % 16 = 8) (_hstack : 856 ≤ stackLimit)
+    (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (_hpre : mockPre init writable) :
+    let _linkTable : Nat := 0
+    let spec : BitVec 64 × Mem := (init.rax0, init.mem0)
+    ∀ (_havoc : Nat → CallerSavedHavoc),
+      ∃ (_steps : Nat) (post : CallLinkState),
+        post.halted = true ∧
+        post.rax = spec.1 ∧
+        (∀ addr : BitVec 64, post.mem addr = spec.2 addr) ∧
+        memFramePreserved init.mem0 post.mem writable ∧
+        post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+        post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+        post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+        post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+        0 ≤ 856 := by
+  intro _linkTable spec _havoc
+  exact ⟨0, mkPost init spec 8#64, rfl, rfl, fun _ => rfl, trivial,
+         rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.zero_le 856⟩
+"#;
+
+        let ndjson = compile_and_export_standalone_lean(
+            &tc,
+            &root.join("taut"),
+            "KillEEqTautology",
+            lean_src,
+            &[
+                "genuine_post_state",
+                "bogus_rax_tautology",
+                "bogus_rbx_init_tautology",
+                "bogus_rbx_post_tautology",
+                "bogus_mem_tautology",
+                "bogus_rsp_wrong_offset",
+                "bogus_stack_lhs_zero",
+            ],
+        );
+
+        let make_spec = |thm_name: &str| ExpectedTheoremSpec::StructuredProp {
+            name: thm_name.to_string(),
+            expected_leading_foralls: vec![
+                ExpectedBinderSpec::Arrow {
+                    required_consts: vec![],
+                },
+                ExpectedBinderSpec::Arrow {
+                    required_consts: vec![],
+                },
+                ExpectedBinderSpec::Arrow {
+                    required_consts: vec![],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "X86_64MemSem.MemAbiInitState".to_string(),
+                    required_consts: vec![],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "List".to_string(),
+                    required_consts: vec![],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Nat".to_string(),
+                    required_consts: vec![],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "NobleMemSem.Mem".to_string(),
+                    required_consts: vec![],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Eq".to_string(),
+                    required_consts: vec![],
+                },
+                ExpectedBinderSpec::NatLeLowerBound {
+                    expected_lhs_nat: 856,
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
+                    required_consts: vec![],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "mockPre".to_string(),
+                    required_consts: vec![],
+                },
+            ],
+            expected_let_consts: vec![vec![], vec![]],
+            expected_inner_foralls: 1,
+            expected_exists_count: 2,
+            expected_body_head: None,
+            expected_conjuncts: common_post_state_conjuncts(856, false),
+            required_consts_anywhere: vec![],
+        };
+
+        // Positive control MUST pass under exact `common_post_state_conjuncts`!
+        let ok = inspect_and_verify_export_ndjson(&ndjson, &[make_spec("genuine_post_state")], &[])
+            .expect("genuine post-state theorem MUST pass exact Eq operand audit");
+        assert_eq!(ok.verified_theorems, vec!["genuine_post_state".to_string()]);
+
+        // EVERY bogus tautology / wrong-operand theorem MUST be rejected with E_RELEASE_THEOREM_TYPE_MISMATCH!
+        for bogus in [
+            "bogus_rax_tautology",
+            "bogus_rbx_init_tautology",
+            "bogus_rbx_post_tautology",
+            "bogus_mem_tautology",
+            "bogus_rsp_wrong_offset",
+            "bogus_stack_lhs_zero",
+        ] {
+            let err = inspect_and_verify_export_ndjson(&ndjson, &[make_spec(bogus)], &[])
+                .expect_err(&format!(
+                    "bogus theorem `{bogus}` MUST be rejected fail-closed by ExportDag"
+                ));
+            assert_eq!(
+                err.code, "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                "expected E_RELEASE_THEOREM_TYPE_MISMATCH for `{bogus}`, got {}: {}",
+                err.code, err.message
+            );
+        }
 
         cleanup_dir(&root);
     }

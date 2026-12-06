@@ -54,6 +54,7 @@ pub const E_LOADER_RANGE_BLAKE3_MISMATCH: &str = "E_LOADER_RANGE_BLAKE3_MISMATCH
 pub const E_LOADER_CLAIM_POLICY_MISMATCH: &str = "E_LOADER_CLAIM_POLICY_MISMATCH";
 pub const E_LOADER_OBSERVATION_MODEL_MISMATCH: &str = "E_LOADER_OBSERVATION_MODEL_MISMATCH";
 pub const E_LOADER_COMPOSITION_THEOREM_MISMATCH: &str = "E_LOADER_COMPOSITION_THEOREM_MISMATCH";
+pub const E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE: &str = "E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE";
 pub const E_LOADER_ASSUMPTION_MISMATCH: &str = "E_LOADER_ASSUMPTION_MISMATCH";
 pub const E_LOADER_SLOT_VADDR_MISMATCH: &str = "E_LOADER_SLOT_VADDR_MISMATCH";
 pub const E_LOADER_INVALID_REPLAYED_CLAIM: &str = "E_LOADER_INVALID_REPLAYED_CLAIM";
@@ -243,8 +244,8 @@ pub struct ProfileEntry {
     pub missing_obligation_reason: Option<String>,
 }
 
-/// Crate-internal metadata paired with live `ReleaseEvidence` / `ReleaseReceipt` when
-/// constructing a sealed [`ReplayedKernelClaim`].
+/// Test-only binding fixture used strictly by `#[cfg(test)] ReplayedKernelClaim::for_unit_test`.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReplayedClaimBinding {
     pub(crate) entry_symbol: String,
@@ -257,6 +258,21 @@ pub(crate) struct ReplayedClaimBinding {
     pub(crate) target_observation_model: String,
     pub(crate) composition_theorem_name: String,
     pub(crate) assumptions: Vec<String>,
+}
+
+/// Minimal caller identity binding for [`ReplayedKernelClaim::from_release_evidence`]:
+/// intentionally omits `source_observation_model`, `target_observation_model`, and `assumptions`
+/// so callers CANNOT pass profile-copied observation models or assumptions — all of them are
+/// derived strictly from checked [`ReleaseEvidence`]!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectedEvidenceIdentity {
+    pub(crate) entry_symbol: String,
+    pub(crate) slot_vaddr: Option<u64>,
+    pub(crate) spec_id: [u8; 32],
+    pub(crate) contract_id: [u8; 32],
+    pub(crate) abi_id: [u8; 32],
+    pub(crate) canonical_ssa_blake3: [u8; 32],
+    pub(crate) composition_theorem: String,
 }
 
 /// Sealed checker-replayed kernel claim binding a live [`ReleaseEvidence`] (or live
@@ -290,6 +306,7 @@ fn update_len_prefixed_str(hasher: &mut blake3::Hasher, s: &str) {
     hasher.update(s.as_bytes());
 }
 
+#[cfg(test)]
 fn validate_replayed_binding(binding: &ReplayedClaimBinding) -> Result<(), LoaderImageError> {
     let ReplayedClaimBinding {
         entry_symbol,
@@ -331,14 +348,57 @@ fn validate_replayed_binding(binding: &ReplayedClaimBinding) -> Result<(), Loade
     Ok(())
 }
 
+fn validate_connected_identity(
+    identity: &ConnectedEvidenceIdentity,
+) -> Result<(), LoaderImageError> {
+    let ConnectedEvidenceIdentity {
+        entry_symbol,
+        slot_vaddr: _,
+        spec_id: _,
+        contract_id: _,
+        abi_id: _,
+        canonical_ssa_blake3,
+        composition_theorem,
+    } = identity;
+
+    if entry_symbol.trim().is_empty() {
+        return Err(LoaderImageError::new(
+            E_LOADER_INVALID_REPLAYED_CLAIM,
+            "ReplayedKernelClaim entry_symbol must be non-empty",
+        ));
+    }
+    if *canonical_ssa_blake3 == [0u8; 32] {
+        return Err(LoaderImageError::new(
+            E_LOADER_INVALID_REPLAYED_CLAIM,
+            "ReplayedKernelClaim canonical_ssa_blake3 must be non-zero",
+        ));
+    }
+    if composition_theorem.trim().is_empty() {
+        return Err(LoaderImageError::new(
+            E_LOADER_INVALID_REPLAYED_CLAIM,
+            "ReplayedKernelClaim composition_theorem must be non-empty",
+        ));
+    }
+    Ok(())
+}
+
 impl ReplayedKernelClaim {
-    /// Construct a sealed [`ReplayedKernelClaim`] directly from live, checker-issued
-    /// [`ReleaseEvidence`] minted by `ReleaseChecker::certify`.
+    /// Construct a sealed [`ReplayedKernelClaim`] strictly from live, checker-issued connected
+    /// [`ReleaseEvidence`] WITHOUT accepting observation models or assumptions from the caller.
+    ///
+    /// Fail-closed authority invariants (Astra Audit #4 Push-Blocker #1):
+    /// 1. `binding.composition_theorem` MUST actually appear in `evidence.verified_theorem_names()`
+    ///    AND match `evidence.connected_composition_theorem()` — generic byte-refinement evidence
+    ///    (`Subject::StoreWorld`, `Leaf`, `Linked`, `StoreWorldRegalloc`) is ALWAYS DENIED with
+    ///    [`E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE`].
+    /// 2. `composition_theorem_name`, `artifact_blake3`, `canonical_ssa_blake3`, `entry_symbol`,
+    ///    `source_observation_model`, `target_observation_model`, and `assumptions` are ALL derived
+    ///    STRICTLY from the checked `ReleaseEvidence` (NEVER copied from profile requirements).
     pub(crate) fn from_release_evidence(
         evidence: &ReleaseEvidence,
-        binding: ReplayedClaimBinding,
+        binding: ConnectedEvidenceIdentity,
     ) -> Result<Self, LoaderImageError> {
-        validate_replayed_binding(&binding)?;
+        validate_connected_identity(&binding)?;
         if evidence.trust_model() != RELEASE_TRUST_MODEL {
             return Err(LoaderImageError::new(
                 E_LOADER_INVALID_REPLAYED_CLAIM,
@@ -348,40 +408,91 @@ impl ReplayedKernelClaim {
                 ),
             ));
         }
-        if evidence.verified_theorems().is_empty() {
+        if evidence.verified_theorem_names().is_empty() {
             return Err(LoaderImageError::new(
-                E_LOADER_INVALID_REPLAYED_CLAIM,
+                E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
                 "ReleaseEvidence contains zero verified theorems",
             ));
         }
 
+        // Fail closed unless `binding.composition_theorem` was ACTUALLY checked in `evidence`!
+        let proved_in_list = evidence
+            .verified_theorem_names()
+            .iter()
+            .any(|thm| thm.as_str() == binding.composition_theorem.as_str());
+        if !proved_in_list {
+            return Err(LoaderImageError::new(
+                E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
+                format!(
+                    "composition_theorem `{}` is NOT proved in ReleaseEvidence.verified_theorem_names() ({:?})",
+                    binding.composition_theorem,
+                    evidence.verified_theorem_names()
+                ),
+            ));
+        }
+
+        // Fail closed unless `evidence` itself certified a connected E2E obligation matching the
+        // proved composition theorem (blocks generic byte-refinement evidence even for identical bytes!).
+        let Some(ev_connected_theorem) = evidence.connected_composition_theorem() else {
+            return Err(LoaderImageError::new(
+                E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
+                format!(
+                    "ReleaseEvidence subject `{}` has no connected composition theorem (generic byte-refinement evidence cannot mint connected authority)",
+                    evidence.subject().kind_tag()
+                ),
+            ));
+        };
+        if ev_connected_theorem != binding.composition_theorem.as_str() {
+            return Err(LoaderImageError::new(
+                E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
+                format!(
+                    "ReleaseEvidence connected composition theorem `{ev_connected_theorem}` disagrees with requested `{}`",
+                    binding.composition_theorem
+                ),
+            ));
+        }
+
         let (subject_fn, subject_ssa, subject_elf) = match evidence.subject() {
+            Subject::StoreWorldConnectedNvme {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3: _,
+                connected_theorem: _,
+            } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
             Subject::Leaf {
                 fn_name,
-                ssa_blake3,
-                elf_text_blake3,
+                ssa_blake3: _,
+                elf_text_blake3: _,
                 stmt_blake3: _,
-            } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
-            Subject::Linked {
+            }
+            | Subject::Linked {
                 fn_name,
-                ssa_blake3,
-                elf_text_blake3,
+                ssa_blake3: _,
+                elf_text_blake3: _,
                 stmt_blake3: _,
                 callee_count: _,
-            } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
-            Subject::StoreWorld {
+            }
+            | Subject::StoreWorld {
                 fn_name,
-                ssa_blake3,
-                elf_text_blake3,
+                ssa_blake3: _,
+                elf_text_blake3: _,
                 stmt_blake3: _,
-            } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
-            Subject::StoreWorldRegalloc {
+            }
+            | Subject::StoreWorldRegalloc {
                 fn_name,
-                ssa_blake3,
+                ssa_blake3: _,
                 alloc_map_blake3: _,
-                elf_text_blake3,
+                elf_text_blake3: _,
                 stmt_blake3: _,
-            } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
+            } => {
+                return Err(LoaderImageError::new(
+                    E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
+                    format!(
+                        "generic byte-refinement evidence for `{fn_name}` cannot mint a connected ReplayedKernelClaim"
+                    ),
+                ));
+            }
             Subject::TransitionSpec {
                 spec_name,
                 spec_blake3: _,
@@ -396,6 +507,17 @@ impl ReplayedKernelClaim {
             }
         };
 
+        let (Some(ev_src_obs), Some(ev_tgt_obs), Some(ev_assumptions)) = (
+            evidence.source_observation_model(),
+            evidence.target_observation_model(),
+            evidence.derived_assumptions(),
+        ) else {
+            return Err(LoaderImageError::new(
+                E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
+                "ReleaseEvidence does not establish connected source/target observation models and assumptions",
+            ));
+        };
+
         if binding.entry_symbol != subject_fn {
             return Err(LoaderImageError::new(
                 E_LOADER_ENTRY_SYMBOL_MISMATCH,
@@ -405,7 +527,7 @@ impl ReplayedKernelClaim {
                 ),
             ));
         }
-        if subject_ssa != [0u8; 32] && binding.canonical_ssa_blake3 != subject_ssa {
+        if subject_ssa == [0u8; 32] || binding.canonical_ssa_blake3 != subject_ssa {
             return Err(LoaderImageError::new(
                 E_LOADER_CLAIM_POLICY_MISMATCH,
                 "binding canonical_ssa_blake3 disagrees with ReleaseEvidence subject ssa_blake3",
@@ -422,31 +544,30 @@ impl ReplayedKernelClaim {
         let release_receipt_blake3 = decode_hex_32(receipt.receipt_blake3(), "receipt_blake3")
             .map_err(|e| LoaderImageError::new(E_LOADER_INVALID_REPLAYED_CLAIM, e.message))?;
 
-        let ReplayedClaimBinding {
-            entry_symbol,
+        let ConnectedEvidenceIdentity {
+            entry_symbol: _,
             slot_vaddr,
             spec_id,
             contract_id,
             abi_id,
-            canonical_ssa_blake3,
-            source_observation_model,
-            target_observation_model,
-            composition_theorem_name,
-            assumptions,
+            canonical_ssa_blake3: _,
+            composition_theorem: _,
         } = binding;
 
+        // Derive entry_symbol, canonical_ssa_blake3, artifact_blake3, observation models,
+        // composition_theorem_name, and assumptions STRICTLY from checked ReleaseEvidence!
         Ok(Self {
-            entry_symbol,
+            entry_symbol: subject_fn.to_string(),
             slot_vaddr,
             spec_id,
             contract_id,
             abi_id,
-            canonical_ssa_blake3,
+            canonical_ssa_blake3: subject_ssa,
             artifact_blake3: *evidence.artifact_blake3(),
-            source_observation_model,
-            target_observation_model,
-            composition_theorem_name,
-            assumptions,
+            source_observation_model: ev_src_obs.to_string(),
+            target_observation_model: ev_tgt_obs.to_string(),
+            composition_theorem_name: ev_connected_theorem.to_string(),
+            assumptions: ev_assumptions.iter().map(|s| (*s).to_string()).collect(),
             release_claim_id: *evidence.claim_id(),
             release_receipt_blake3,
         })
@@ -2156,5 +2277,129 @@ mod tests {
         let dyn_img = LoaderImage::<DynamicCarrier>::from_bytes(elf, 1)
             .expect("DynamicCarrier must accept ET_DYN");
         assert!(dyn_img.rx_range(0x10_0000, 0x40).is_ok());
+    }
+
+    /// Astra Audit #4 Push-Blocker #1 & #2 Discriminating Negative Control:
+    /// On the EXACT SAME R5-HW PVH ELF and IDENTICAL 3,433-byte NVMe slot (`0x0020d000`):
+    /// - Supplying generic `Subject::StoreWorld` byte-refinement evidence for those identical
+    ///   3,433 bytes is DENIED fail-closed by `ReplayedKernelClaim::from_release_evidence` with
+    ///   `E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE` (both when requesting the connected theorem AND
+    ///   even when requesting `"sw_store_world_pcc_sound"`!).
+    /// - Supplying `Subject::StoreWorldConnectedNvme` evidence WITHOUT `"consumer_sw_pcc_sound_connected_e2e"`
+    ///   in `verified_theorem_names()` is ALSO DENIED with `E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE`.
+    /// - ONLY `Subject::StoreWorldConnectedNvme` evidence that ACTUALLY proved
+    ///   `"consumer_sw_pcc_sound_connected_e2e"` mints `ReplayedKernelClaim` (deriving theorem,
+    ///   artifact, observation models, and assumptions strictly from evidence) and admits the slot!
+    #[test]
+    fn kill_generic_store_world_evidence_denied_on_identical_nvme_bytes() {
+        use crate::release::check::{CONNECTED_NVME_E2E_ASSUMPTIONS, CONNECTED_NVME_E2E_THEOREM};
+
+        let nvme_code = vec![0x90u8; R5_NVME_LEN as usize];
+        let gpu_code = vec![0xC3u8; R5_GPU_LEN as usize];
+        let elf = build_valid_r5_pvh_fixture(&nvme_code, &gpu_code);
+        let nvme_b3 = *blake3::hash(&nvme_code).as_bytes();
+        let img = LoaderImage::<StaticPvh>::from_bytes(elf, 1).expect("valid StaticPvh");
+
+        let mut req = make_nvme_requirement(nvme_b3);
+        req.required_assumptions = CONNECTED_NVME_E2E_ASSUMPTIONS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        let mk_binding = |thm: &str| ConnectedEvidenceIdentity {
+            entry_symbol: req.entry_symbol.clone(),
+            slot_vaddr: Some(R5_NVME_VADDR),
+            spec_id: req.expected_spec_id,
+            contract_id: req.expected_contract_id,
+            abi_id: req.expected_abi_id,
+            canonical_ssa_blake3: req.expected_canonical_ssa_blake3,
+            composition_theorem: thm.to_string(),
+        };
+
+        // 1. Generic `Subject::StoreWorld` evidence for the IDENTICAL 3,433 bytes:
+        let generic_evidence = ReleaseEvidence::for_unit_test_with_subject(
+            Subject::StoreWorld {
+                fn_name: req.entry_symbol.clone(),
+                ssa_blake3: req.expected_canonical_ssa_blake3,
+                elf_text_blake3: nvme_b3,
+                stmt_blake3: [0x99; 32],
+            },
+            vec![
+                "sw_store_world_pcc_sound".to_string(),
+                "sw_inclusive_resource_sound".to_string(),
+                "sw_entry_pre_nonvacuous".to_string(),
+            ],
+        );
+
+        // 1A: Requesting connected theorem against generic evidence -> DENIED!
+        let err_generic_conn = ReplayedKernelClaim::from_release_evidence(
+            &generic_evidence,
+            mk_binding(CONNECTED_NVME_E2E_THEOREM),
+        )
+        .expect_err("generic StoreWorld evidence MUST NOT mint connected claim");
+        assert_eq!(err_generic_conn.code, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE);
+
+        // 1B: Even requesting `"sw_store_world_pcc_sound"` against generic evidence -> DENIED!
+        let err_generic_self = ReplayedKernelClaim::from_release_evidence(
+            &generic_evidence,
+            mk_binding("sw_store_world_pcc_sound"),
+        )
+        .expect_err("generic byte-refinement theorem MUST NOT mint connected ReplayedKernelClaim");
+        assert_eq!(err_generic_self.code, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE);
+
+        // 2. Connected subject whose `verified_theorem_names()` OMITS the connected theorem -> DENIED!
+        let incomplete_connected_evidence = ReleaseEvidence::for_unit_test_with_subject(
+            Subject::StoreWorldConnectedNvme {
+                fn_name: req.entry_symbol.clone(),
+                ssa_blake3: req.expected_canonical_ssa_blake3,
+                elf_text_blake3: nvme_b3,
+                stmt_blake3: [0x99; 32],
+                connected_theorem: CONNECTED_NVME_E2E_THEOREM.to_string(),
+            },
+            vec!["sw_store_world_pcc_sound".to_string()],
+        );
+        let err_incomplete = ReplayedKernelClaim::from_release_evidence(
+            &incomplete_connected_evidence,
+            mk_binding(CONNECTED_NVME_E2E_THEOREM),
+        )
+        .expect_err("evidence omitting connected theorem from verified_theorem_names MUST fail");
+        assert_eq!(err_incomplete.code, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE);
+
+        // 3. Genuine connected `Subject::StoreWorldConnectedNvme` evidence containing
+        //    `consumer_sw_pcc_sound_connected_e2e` -> SUCCEEDS and admits on the EXACT SAME ELF!
+        let connected_evidence = ReleaseEvidence::for_unit_test_with_subject(
+            Subject::StoreWorldConnectedNvme {
+                fn_name: req.entry_symbol.clone(),
+                ssa_blake3: req.expected_canonical_ssa_blake3,
+                elf_text_blake3: nvme_b3,
+                stmt_blake3: [0xAA; 32],
+                connected_theorem: CONNECTED_NVME_E2E_THEOREM.to_string(),
+            },
+            vec![
+                "sw_store_world_pcc_sound".to_string(),
+                "sw_inclusive_resource_sound".to_string(),
+                "sw_entry_pre_nonvacuous".to_string(),
+                "consumer_swParsedProg_eq".to_string(),
+                "consumer_swParsedEntryPre_eq".to_string(),
+                "consumer_swLinkedImageChunks_eq".to_string(),
+                "consumer_swCallerChunks_eq".to_string(),
+                CONNECTED_NVME_E2E_THEOREM.to_string(),
+            ],
+        );
+        let claim = ReplayedKernelClaim::from_release_evidence(
+            &connected_evidence,
+            mk_binding(CONNECTED_NVME_E2E_THEOREM),
+        )
+        .expect("genuine connected evidence MUST mint ReplayedKernelClaim");
+        assert_eq!(claim.composition_theorem_name(), CONNECTED_NVME_E2E_THEOREM);
+        assert_eq!(claim.source_observation_model(), "noble-storeworld-ssa");
+        assert_eq!(claim.target_observation_model(), "x86_64-sysv-pvh");
+        assert_eq!(claim.artifact_blake3(), nvme_b3);
+
+        let admitted = img
+            .admit_entry(&req, &claim)
+            .expect("genuine connected ReplayedKernelClaim MUST admit the NVMe slot");
+        assert_eq!(admitted.composition_theorem_name(), CONNECTED_NVME_E2E_THEOREM);
+        assert_eq!(admitted.rx_range().range_blake3(), nvme_b3);
     }
 }

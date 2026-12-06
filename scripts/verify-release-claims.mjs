@@ -37,6 +37,12 @@ import { blake3Bytes, blake3Domain, bytesToHex } from "../tools/noble-spec-dossi
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const CHECK_ONLY = process.argv.includes("--check-only");
+const LIVE_REPLAY = process.argv.includes("--live-replay");
+const OLEAN_DIR_IDX = process.argv.indexOf("--olean-dir");
+const OLEAN_DIR =
+  OLEAN_DIR_IDX >= 0 && OLEAN_DIR_IDX + 1 < process.argv.length
+    ? process.argv[OLEAN_DIR_IDX + 1]
+    : process.env.NOBLE_OLEAN_DIR || null;
 const LEDGER_RELPATH = "docs/vault/06-generated-release-claim-ledger.adoc";
 const LEDGER_PATH = path.join(REPO_ROOT, LEDGER_RELPATH);
 
@@ -454,6 +460,97 @@ function main() {
       "1-bit tampered PVH ELF must fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH"
     );
 
+    // Stage 1E Discriminating Negative Control (Astra Audit #4 Push-Blocker #2):
+    // On the EXACT SAME final R5-HW ELF and IDENTICAL 3,433 NVMe bytes (0x0020d000),
+    // supplying generic StoreWorld byte-refinement-only (`r5-hw-nvme-generic-bytes-only`)
+    // MUST be DENIED fail-closed with `E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE`!
+    const genericNegRes = runCmd(
+      noblePccBin,
+      [
+        "verify-release-profile",
+        "--profile",
+        "r5-hw-nvme-generic-bytes-only",
+        "--elf",
+        pvhElfPath,
+      ],
+      {
+        expectFailure: true,
+        label: "discriminating negative control: generic byte-refinement-only on identical R5-HW ELF",
+      }
+    );
+    assert.ok(
+      (genericNegRes.stdout + genericNegRes.stderr).includes(
+        "E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE"
+      ),
+      "generic StoreWorld byte-refinement-only on identical 3,433 NVMe bytes MUST fail closed with E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE"
+    );
+
+    // Stage 1F Optional Live Dual-Kernel Replay Gate (`--live-replay [--olean-dir <DIR>]`):
+    // Replays BOTH connected admission AND discriminating generic-bytes denial live through
+    // Lean 4.35 + ExportDag + nanoda_bin (8 MiB) + leanchecker-paranoid --fresh on the EXACT SAME ELF!
+    let liveReplaySummary = null;
+    if (LIVE_REPLAY) {
+      const oleanArgs = OLEAN_DIR ? ["--olean-dir", OLEAN_DIR] : [];
+      const livePosRes = runCmd(
+        noblePccBin,
+        [
+          "verify-release-profile",
+          "--profile",
+          "r5-hw-nvme-connected",
+          "--elf",
+          pvhElfPath,
+          "--require-live-replay",
+          ...oleanArgs,
+        ],
+        { label: "live replay positive control: verify-release-profile --profile r5-hw-nvme-connected --require-live-replay" }
+      );
+      const livePosReport = JSON.parse(livePosRes.stdout);
+      assert.equal(livePosReport.passed, true);
+      assert.equal(livePosReport.live_replayed, true);
+      assert.equal(livePosReport.admitted, true);
+      assert.equal(livePosReport.authority_mode, "live-replayed-admitted-os-image");
+      assert.match(livePosReport.admitted_os_image_digest, /^[0-9a-f]{64}$/);
+      assert.equal(livePosReport.entries.length, 1);
+      assert.equal(livePosReport.entries[0].entry_symbol, NVME_ENTRY.symbol);
+      assert.equal(livePosReport.entries[0].range_blake3, NVME_ENTRY.expectedBlake3);
+      assert.equal(livePosReport.entries[0].composition_theorem, NVME_ENTRY.compositionTheorem);
+      assert.equal(livePosReport.entries[0].source_observation_model, "noble-storeworld-ssa");
+      assert.equal(livePosReport.entries[0].target_observation_model, "x86_64-sysv-pvh");
+      assert.equal(livePosReport.entries[0].live_replayed, true);
+      assert.match(livePosReport.entries[0].release_receipt_blake3, /^[0-9a-f]{64}$/);
+
+      const liveGenericNegRes = runCmd(
+        noblePccBin,
+        [
+          "verify-release-profile",
+          "--profile",
+          "r5-hw-nvme-generic-bytes-only",
+          "--elf",
+          pvhElfPath,
+          "--require-live-replay",
+          ...oleanArgs,
+        ],
+        {
+          expectFailure: true,
+          label: "live replay discriminating negative control: generic StoreWorld evidence on identical 3,433 NVMe bytes",
+        }
+      );
+      assert.ok(
+        (liveGenericNegRes.stdout + liveGenericNegRes.stderr).includes(
+          "E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE"
+        ),
+        "live generic StoreWorld byte-refinement evidence on identical 3,433 NVMe bytes MUST fail closed with E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE"
+      );
+
+      liveReplaySummary = {
+        connected_positive_admitted: livePosReport.admitted,
+        connected_composition_theorem: livePosReport.entries[0].composition_theorem,
+        admitted_os_image_digest: livePosReport.admitted_os_image_digest,
+        release_receipt_blake3: livePosReport.entries[0].release_receipt_blake3,
+        generic_identical_bytes_neg_control: "E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE",
+      };
+    }
+
     // -------------------------------------------------------------------------
     // Stage 2: Live Closed `ClaimRegistry` Gate via Real `noble-pcc` Binary
     // -------------------------------------------------------------------------
@@ -804,6 +901,50 @@ function main() {
       "ObservedRun-only registry must fail closed with E_CLAIM_MISSING_BYTE_REFINEMENT"
     );
 
+    // Stage 2 Fail-Closed Negative Control C (Discriminating NVMe Identical-Bytes Check):
+    // On the EXACT SAME 3,433 NVMe bytes (`nvmeReport.range_blake3`), replacing NVMe's connected
+    // `composition_theorem` with `null` (generic byte refinement only) MUST fail closed!
+    const nvmeGenericByteRef = makeRecord({
+      kind: "ByteRefinement",
+      proposition: `Generic StoreWorld byte refinement only for ${NVME_ENTRY.symbol} (missing connected composition theorem)`,
+      artifact_blake3: nvmeReport.range_blake3,
+      entry_symbol: NVME_ENTRY.symbol,
+      spec_id: nvmeSpecId,
+      contract_id: nvmeContractId,
+      abi_id: nvmeAbiId,
+      canonical_ssa_blake3: nxNvme.canonical_ssa_blake3,
+      observation_model: "x86_64-sysv-pvh",
+      composition_theorem: null,
+      assumptions: nvmeAssumptions,
+      checker_closure: leanDualClosure,
+      dependencies: [nvmeSourceProp.claim_id],
+    });
+    const nvmeGenericRegPath = path.join(tmpDir, "nvme-generic-only-registry.json");
+    fs.writeFileSync(
+      nvmeGenericRegPath,
+      JSON.stringify({ records: [nvmeSourceProp, nvmeGenericByteRef] }, null, 2) + "\n"
+    );
+    const nvmeGenericNegRes = runCmd(
+      noblePccBin,
+      [
+        "check-claim-registry",
+        "--registry",
+        nvmeGenericRegPath,
+        "--require-kernel",
+        nvmeQuery,
+      ],
+      {
+        expectFailure: true,
+        label: "negative control: generic NVMe ByteRefinement missing composition_theorem on identical 3,433 bytes",
+      }
+    );
+    assert.ok(
+      (nvmeGenericNegRes.stdout + nvmeGenericNegRes.stderr).includes(
+        "E_CLAIM_MISSING_COMPOSITION_THEOREM"
+      ),
+      "Generic NVMe ByteRefinement without composition_theorem on identical 3,433 bytes MUST fail closed with E_CLAIM_MISSING_COMPOSITION_THEOREM"
+    );
+
     console.log(
       JSON.stringify(
         {
@@ -821,6 +962,8 @@ function main() {
             max_unverified_rx_bytes: profileReport.max_unverified_rx_bytes,
             r5_hw_full_neg_control: "E_PROFILE_MISSING_CONNECTED_OBLIGATION",
             tamper_neg_control: "E_LOADER_RANGE_BLAKE3_MISMATCH",
+            generic_identical_bytes_neg_control: "E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE",
+            live_replay: liveReplaySummary,
           },
           stage1_pvh_entries_verified: 2,
           stage2_claim_counts: {
@@ -834,6 +977,7 @@ function main() {
             joined_kernels: bundleReport.joined_kernels.length,
           },
           stage2_gpu_missing_theorem_neg_control: "E_CLAIM_MISSING_COMPOSITION_THEOREM",
+          stage2_nvme_generic_identical_bytes_neg_control: "E_CLAIM_MISSING_COMPOSITION_THEOREM",
           stage2_observed_only_neg_control: "E_CLAIM_MISSING_BYTE_REFINEMENT",
         },
         null,

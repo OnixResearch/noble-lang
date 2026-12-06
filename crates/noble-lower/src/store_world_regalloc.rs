@@ -3659,11 +3659,7 @@ fn all_ops_test(buf.u8 %in_b, buf.u8 %out_b, %x: i64, %y: i64) -> i64 {
             entry_pre: parsed.entry_pre().clone(),
             independent_kernel_verified: false,
             trust_model: "untrusted-test-link-fixture".to_string(),
-            export_blake3: Some(
-                blake3::hash(format!("test-sw-export:{}", parsed.fn_name()).as_bytes())
-                    .to_hex()
-                    .to_string(),
-            ),
+            export_blake3: None,
             semantics_closure_blake3: "aa".repeat(32),
             dependency_sw_hashes: deps,
         }
