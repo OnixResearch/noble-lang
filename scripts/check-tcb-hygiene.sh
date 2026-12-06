@@ -110,8 +110,6 @@ required_files = [
     "verification/gpu-lower/proofs/X86_64PageTableTsoSem.lean",
     "verification/gpu-lower/proofs/X86_64HardeningSem.lean",
     "verification/gpu-lower/proofs/FpgaRtlPipelineSem.lean",
-]
-optional_new_files = [
     "verification/gpu-lower/proofs/NobleNvmeTransitionSpec.lean",
 ]
 hits = []
@@ -124,13 +122,6 @@ for lf in required_files:
     cleaned = re.sub(r'--[^\n]*', '', cleaned)
     for m in re.finditer(r'\b(sorry|admit|native_decide|bv_decide)\b', cleaned):
         hits.append(f"{lf}: forbidden token `{m.group(1)}`")
-for lf in optional_new_files:
-    if os.path.exists(lf):
-        src = open(lf, encoding="utf-8").read()
-        cleaned = re.sub(r'/-.*?-/', '', src, flags=re.S)
-        cleaned = re.sub(r'--[^\n]*', '', cleaned)
-        for m in re.finditer(r'\b(sorry|admit|native_decide|bv_decide)\b', cleaned):
-            hits.append(f"{lf}: forbidden token `{m.group(1)}`")
 for h in hits:
     print(h)
 sys.exit(1 if hits else 0)
