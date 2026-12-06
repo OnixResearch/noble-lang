@@ -15,15 +15,25 @@
 
 use std::path::{Path, PathBuf};
 
-use noble_ssa::nssa_call_ir::{CallError, CalleeRegistry};
+use noble_pcc::pcc_store_world_regalloc::{
+    derive_sw_import_id_with_role_binding, SwImportRoleBinding, SwImportRolePolicy,
+};
+use noble_ssa::nssa_call_ir::{Blake3Hex, CallError, CalleeRegistry};
 use noble_ssa::nssa_store_world_ir::{
     parse_store_world_ssa, CodeBodySubrange, SwLinkCalleeInput, SwLinkInputTable,
     UntrustedSwLinkSpec,
+};
+use noble_ssa::os_roles::{
+    MailboxWordInvariant, OwnedEffectSet, ParamContractKind, PermitConsumptionSpec, PermitKind,
+    PermitProductionSpec, ProtectedRegionSpec, SuccessPredicate, SwImportId,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::store_world_emit::{
     compile_store_world_ssa_to_linked_elf, compile_store_world_ssa_with_link_inputs,
+};
+use crate::store_world_regalloc::{
+    compile_store_world_regalloc_ssa_with_link_table, RegallocCalleeAbiKind, RegallocEmitMode,
 };
 
 // ============================================================================
@@ -51,6 +61,12 @@ const OS_GPU_COMPOSITOR_AUTH_SSA: &str =
     include_str!("../../../kernels/os/os_gpu_compositor_auth.nssa");
 const OS_STEP_ROOT_COMPOSED_SSA: &str =
     include_str!("../../../kernels/os/os_step_root_composed.nssa");
+const OS_NVME_BOOT_INIT_SSA: &str =
+    include_str!("../../../kernels/os/os_nvme_boot_init.nssa");
+const OS_NVME_QUEUE_V2_SSA: &str =
+    include_str!("../../../kernels/os/os_nvme_queue_v2.nssa");
+const OS_STEP_ROOT_NVME_AUTH_V2_SSA: &str =
+    include_str!("../../../kernels/os/os_step_root_nvme_auth_v2.nssa");
 
 /// Canonical deterministic StoreWorld `.nssa` compiled from
 /// `tools/noble-core/examples/os_cap_policy.ncore` via `tools/noble-core/noble-core-storeworld.mjs`
@@ -1493,10 +1509,10 @@ impl TrampolineAsm {
         self.pos() - 4
     }
 
-    /// Patch a previously emitted `rel32` placeholder (`call`/`jmp`/`jcc`) to target the current position.
-    fn patch_call_rel32_here(&mut self, disp_idx: usize) -> Result<(), CallError> {
+    /// Patch a previously emitted `rel32` placeholder (`call`/`jmp`/`jcc`) to target `target_off`.
+    fn patch_call_rel32_to(&mut self, disp_idx: usize, target_off: usize) -> Result<(), CallError> {
         let next_ip = disp_idx + 4;
-        let delta = (self.pos() as isize) - (next_ip as isize);
+        let delta = (target_off as isize) - (next_ip as isize);
         let rel = i32::try_from(delta).map_err(|_| {
             CallError::new(
                 "E_PURE_OS_ASM_RANGE",
@@ -1505,6 +1521,12 @@ impl TrampolineAsm {
         })?;
         self.code[disp_idx..disp_idx + 4].copy_from_slice(&rel.to_le_bytes());
         Ok(())
+    }
+
+    /// Patch a previously emitted `rel32` placeholder (`call`/`jmp`/`jcc`) to target the current position.
+    fn patch_call_rel32_here(&mut self, disp_idx: usize) -> Result<(), CallError> {
+        let here = self.pos();
+        self.patch_call_rel32_to(disp_idx, here)
     }
 }
 
@@ -9718,6 +9740,1280 @@ pub fn build_pure_noble_os_composed_root_image() -> Result<CompiledComposedRootO
 }
 
 // ============================================================================
+// 5. Step 2 Wave 2: Zero-Bypass Shipping PVH OS (`--r5-hw-composed`)
+//    (`os_step_root_nvme_auth_exec` -> `os_cap_arena_exec` +
+//     `os_gpu_compositor_auth_exec` + `os_nvme_boot_init_exec` +
+//     `os_nvme_queue_v2_exec`)
+// ============================================================================
+
+/// Consumer-owned protected region specs + derived v2 `SwImportId`s for the 4 certified
+/// Step 2 Wave 2 child leaves of `os_step_root_nvme_auth_exec`.
+#[derive(Clone, Debug)]
+pub struct R5ComposedRolePolicyBundle {
+    pub cap_spec: ProtectedRegionSpec,
+    pub gpu_spec: ProtectedRegionSpec,
+    pub nvme_spec: ProtectedRegionSpec,
+    pub cap_import_id: SwImportId,
+    pub gpu_import_id: SwImportId,
+    pub nvme_boot_init_import_id: SwImportId,
+    pub nvme_queue_v2_import_id: SwImportId,
+    pub role_policy: SwImportRolePolicy,
+}
+
+/// Build the strict consumer-owned [`SwImportRolePolicy`] and derive all 4 canonical v2
+/// `SwImportId`s for the Step 2 Wave 2 shipping composed root (`os_step_root_nvme_auth_v2.nssa`).
+pub fn build_r5_composed_role_policy_bundle() -> Result<R5ComposedRolePolicyBundle, CallError> {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let cap_prog = parse_store_world_ssa(OS_CAP_ARENA_SSA, &reg)?;
+    let gpu_prog = parse_store_world_ssa(OS_GPU_COMPOSITOR_AUTH_SSA, &reg)?;
+    let boot_init_prog = parse_store_world_ssa(OS_NVME_BOOT_INIT_SSA, &reg)?;
+    let nvme_v2_prog = parse_store_world_ssa(OS_NVME_QUEUE_V2_SSA, &reg)?;
+
+    let cap_spec = ProtectedRegionSpec {
+        region_id: "cap_arena".to_string(),
+        authority_id: "cap_arena_authority".to_string(),
+        byte_len: 2048,
+        writable: true,
+    };
+    let gpu_spec = ProtectedRegionSpec {
+        region_id: "gpu_disp".to_string(),
+        authority_id: "gpu_compositor_authority".to_string(),
+        byte_len: 4096,
+        writable: true,
+    };
+    let nvme_spec = ProtectedRegionSpec {
+        region_id: "nvme_state".to_string(),
+        authority_id: "nvme_queue_authority".to_string(),
+        byte_len: 4096,
+        writable: true,
+    };
+
+    let cap_binding = SwImportRoleBinding {
+        spec_id_override: None,
+        contract_name: Some("os.cap_arena.check_op2_permit_producer".to_string()),
+        param_kinds_override: Some(vec![
+            ParamContractKind::ProtectedRegion(cap_spec.clone()),
+            ParamContractKind::WritableBuffer { byte_len: 64 },
+            ParamContractKind::Scalar,
+            ParamContractKind::Scalar,
+        ]),
+        produces_permit: PermitProductionSpec::ReturnValue {
+            authority_id: "cap_arena_authority".to_string(),
+            permit_kind: PermitKind::CapabilityGrant,
+            success_pred: SuccessPredicate::ReturnEqZero,
+            required_op_const: Some((2, 2)),
+            required_mailbox_consts: vec![
+                MailboxWordInvariant::exact(1, 16, 5),
+                MailboxWordInvariant::in_range(1, 24, 1, 2),
+            ],
+            bound_request_arg_indices: vec![1],
+        },
+        consumes_permit: None,
+        owned_effects: OwnedEffectSet {
+            owned_regions: vec![cap_spec.clone()],
+            allows_mmio_volatile: false,
+            exported_permits: vec![PermitKind::CapabilityGrant],
+            consumed_permits: Vec::new(),
+            required_authorities: vec!["cap_arena_authority".to_string()],
+        },
+    };
+
+    let gpu_binding = SwImportRoleBinding {
+        spec_id_override: None,
+        contract_name: Some("os.gpu.compositor.auth".to_string()),
+        param_kinds_override: Some(vec![
+            ParamContractKind::ProtectedRegion(gpu_spec.clone()),
+            ParamContractKind::WritableBuffer { byte_len: 64 },
+            ParamContractKind::Scalar,
+            ParamContractKind::Scalar,
+        ]),
+        produces_permit: PermitProductionSpec::None,
+        consumes_permit: None,
+        owned_effects: OwnedEffectSet {
+            owned_regions: vec![gpu_spec.clone()],
+            allows_mmio_volatile: false,
+            exported_permits: Vec::new(),
+            consumed_permits: Vec::new(),
+            required_authorities: vec!["gpu_compositor_authority".to_string()],
+        },
+    };
+
+    let boot_init_binding = SwImportRoleBinding {
+        spec_id_override: None,
+        contract_name: Some("os.nvme.boot_init.event0_only".to_string()),
+        param_kinds_override: Some(vec![
+            ParamContractKind::ProtectedRegion(nvme_spec.clone()),
+            ParamContractKind::WritableBuffer { byte_len: 128 },
+            ParamContractKind::Scalar,
+            ParamContractKind::Scalar,
+        ]),
+        produces_permit: PermitProductionSpec::None,
+        consumes_permit: None,
+        owned_effects: OwnedEffectSet {
+            owned_regions: vec![nvme_spec.clone()],
+            allows_mmio_volatile: false,
+            exported_permits: Vec::new(),
+            consumed_permits: Vec::new(),
+            required_authorities: vec!["nvme_queue_authority".to_string()],
+        },
+    };
+
+    let mut role_policy = SwImportRolePolicy::strict();
+    let cap_import_id = role_policy
+        .bind_program(&cap_prog, cap_binding.clone())
+        .map_err(|e| CallError::new("E_PURE_OS_ROLE_POLICY", e.to_string()))?;
+    let (cap_check_id, _, _) = derive_sw_import_id_with_role_binding(&cap_prog, &cap_binding)
+        .map_err(|e| CallError::new("E_PURE_OS_ROLE_POLICY", e.to_string()))?;
+    if cap_import_id != cap_check_id {
+        return Err(CallError::new(
+            "E_PURE_OS_ROLE_POLICY",
+            "derived cap_arena SwImportId mismatch",
+        ));
+    }
+
+    let gpu_import_id = role_policy
+        .bind_program(&gpu_prog, gpu_binding)
+        .map_err(|e| CallError::new("E_PURE_OS_ROLE_POLICY", e.to_string()))?;
+    let nvme_boot_init_import_id = role_policy
+        .bind_program(&boot_init_prog, boot_init_binding)
+        .map_err(|e| CallError::new("E_PURE_OS_ROLE_POLICY", e.to_string()))?;
+
+    let nvme_v2_binding = SwImportRoleBinding {
+        spec_id_override: None,
+        contract_name: Some("os.nvme.queue.permit_consumer_arg3".to_string()),
+        param_kinds_override: Some(vec![
+            ParamContractKind::ProtectedRegion(nvme_spec.clone()),
+            ParamContractKind::WritableBuffer { byte_len: 128 },
+            ParamContractKind::Scalar,
+            ParamContractKind::AffinePermit {
+                kind: PermitKind::CapabilityGrant,
+            },
+        ]),
+        produces_permit: PermitProductionSpec::None,
+        consumes_permit: Some(PermitConsumptionSpec {
+            permit_arg_idx: 3,
+            required_kind: PermitKind::CapabilityGrant,
+            required_authority_id: "cap_arena_authority".to_string(),
+            required_authority_import_id: Some(cap_import_id),
+            bound_request_arg_indices: vec![1],
+        }),
+        owned_effects: OwnedEffectSet {
+            owned_regions: vec![nvme_spec.clone()],
+            allows_mmio_volatile: false,
+            exported_permits: Vec::new(),
+            consumed_permits: vec![PermitKind::CapabilityGrant],
+            required_authorities: vec!["cap_arena_authority".to_string()],
+        },
+    };
+    let nvme_queue_v2_import_id = role_policy
+        .bind_program(&nvme_v2_prog, nvme_v2_binding)
+        .map_err(|e| CallError::new("E_PURE_OS_ROLE_POLICY", e.to_string()))?;
+
+    Ok(R5ComposedRolePolicyBundle {
+        cap_spec,
+        gpu_spec,
+        nvme_spec,
+        cap_import_id,
+        gpu_import_id,
+        nvme_boot_init_import_id,
+        nvme_queue_v2_import_id,
+        role_policy,
+    })
+}
+
+/// Compiled `CanonicalLinkedPcc` linked image for `os_step_root_nvme_auth_v2.nssa` + all 4
+/// separately compiled certified children (`os_cap_arena_exec`, `os_gpu_compositor_auth_exec`,
+/// `os_nvme_boot_init_exec`, `os_nvme_queue_v2_exec`).
+#[derive(Clone, Debug)]
+pub struct CompiledR5ComposedRootKernel {
+    pub linked_text_bytes: Vec<u8>,
+    pub caller_len: usize,
+    pub frame_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub raw_linked_text_blake3: String,
+    pub linked_text_blake3: String,
+    pub callees: Vec<ComposedRootCalleePlacement>,
+    pub role_bundle: R5ComposedRolePolicyBundle,
+}
+
+/// Compile the 4 Step 2 Wave 2 certified child leaves and link `os_step_root_nvme_auth_v2.nssa`
+/// strictly in `RegallocEmitMode::CanonicalLinkedPcc` via consumer-owned v2 `SwImportId`s.
+pub fn compile_r5_composed_root_kernel(
+    os_step_vaddr: u64,
+) -> Result<CompiledR5ComposedRootKernel, CallError> {
+    let role_bundle = build_r5_composed_role_policy_bundle()?;
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let mut link_table = SwLinkInputTable::new();
+    let mut label_by_fn: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+
+    let children: [(&str, &str, SwImportId); 4] = [
+        ("os_cap_arena", OS_CAP_ARENA_SSA, role_bundle.cap_import_id),
+        (
+            "os_gpu_compositor_auth",
+            OS_GPU_COMPOSITOR_AUTH_SSA,
+            role_bundle.gpu_import_id,
+        ),
+        (
+            "os_nvme_boot_init",
+            OS_NVME_BOOT_INIT_SSA,
+            role_bundle.nvme_boot_init_import_id,
+        ),
+        (
+            "os_nvme_queue_v2",
+            OS_NVME_QUEUE_V2_SSA,
+            role_bundle.nvme_queue_v2_import_id,
+        ),
+    ];
+
+    for (module_label, src, import_id) in children {
+        let parsed = parse_store_world_ssa(src, &reg)?;
+        let art = compile_store_world_ssa_to_linked_elf(src, None)?;
+        let import_b3 = Blake3Hex::parse(&import_id.to_hex())
+            .map_err(|e| CallError::new("E_PURE_OS_ROLE_POLICY", e.to_string()))?;
+        let link_in = SwLinkCalleeInput::from_untrusted_compiled(UntrustedSwLinkSpec {
+            parsed_prog: &parsed,
+            text_bytes: art.linked_text_bytes,
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: art.linked_text_len as u64,
+            }],
+            callee_target_offsets: Vec::new(),
+            import_id_hex: Some(import_b3),
+        })?;
+        label_by_fn.insert(parsed.fn_name().to_string(), module_label.to_string());
+        link_table.register(link_in)?;
+    }
+
+    let canonical = compile_store_world_regalloc_ssa_with_link_table(
+        OS_STEP_ROOT_NVME_AUTH_V2_SSA,
+        None,
+        &link_table,
+        RegallocCalleeAbiKind::StackStoreWorld,
+        RegallocEmitMode::CanonicalLinkedPcc,
+    )?;
+
+    if canonical.callees.len() != 4 {
+        return Err(CallError::new(
+            "E_PURE_OS_R5_COMPOSED_CALLEES",
+            format!(
+                "expected 4 linked callees in os_step_root_nvme_auth_exec, got {}",
+                canonical.callees.len()
+            ),
+        ));
+    }
+
+    let mut callees = Vec::with_capacity(canonical.callees.len());
+    for cw in &canonical.callees {
+        let label = label_by_fn
+            .get(&cw.name)
+            .cloned()
+            .unwrap_or_else(|| cw.name.clone());
+        callees.push(ComposedRootCalleePlacement {
+            name: label,
+            fn_name: cw.name.clone(),
+            vaddr: os_step_vaddr + cw.target_offset as u64,
+            target_offset_in_linked: cw.target_offset,
+            byte_len: cw.byte_len,
+            raw_text_blake3: cw.raw_text_blake3.clone(),
+        });
+    }
+
+    Ok(CompiledR5ComposedRootKernel {
+        linked_text_bytes: canonical.linked_text_bytes,
+        caller_len: canonical.caller_len,
+        frame_bytes: canonical.frame_bytes,
+        static_stack_bound_bytes: canonical.static_stack_bound_bytes,
+        raw_linked_text_blake3: canonical.raw_linked_text_blake3,
+        linked_text_blake3: canonical.linked_text_blake3,
+        callees,
+        role_bundle,
+    })
+}
+
+// ----------------------------------------------------------------------------
+// Fixed 4 KiB W^X Memory Map for `--r5-hw-composed` (Mirrored in Verus
+// `crates/noble-pcc-core/src/pvh_pt_audit.rs::R5_COMPOSED_BOOT_LAYOUT`)
+// ----------------------------------------------------------------------------
+
+pub const R5C_RX_LOAD_PAGES: usize = 5; // Page 0 bridge + Pages 1..5 linked root (13,891 B)
+pub const R5C_RX_LOAD_SIZE: usize = R5C_RX_LOAD_PAGES * PAGE_SIZE; // 20,480 B (0x5000)
+pub const R5C_OS_STEP_VADDR: u64 = RX_LOAD_VADDR + PAGE_SIZE as u64; // 0x0020_1000
+pub const R5C_RW_LOAD_VADDR: u64 = RX_LOAD_VADDR + R5C_RX_LOAD_SIZE as u64; // 0x0020_5000
+pub const R5C_RW_LOAD_FILE_OFFSET: u64 = RX_LOAD_FILE_OFFSET + R5C_RX_LOAD_SIZE as u64; // 0x6000
+pub const R5C_RW_LOAD_FILE_PAGES: usize = 5; // PML4, PDPT, PD, PT, GDT+IDT+strings
+pub const R5C_RW_LOAD_FILESZ: usize = R5C_RW_LOAD_FILE_PAGES * PAGE_SIZE; // 0x5000
+pub const R5C_RW_LOAD_MEM_PAGES: usize = 26; // Pages 5..31
+pub const R5C_RW_LOAD_MEMSZ: usize = R5C_RW_LOAD_MEM_PAGES * PAGE_SIZE; // 0x1A000
+pub const R5C_ELF_TOTAL_BYTES: usize =
+    RX_LOAD_FILE_OFFSET as usize + R5C_RX_LOAD_SIZE + R5C_RW_LOAD_FILESZ; // 0xB000
+
+pub const R5C_PML4_VADDR: u64 = R5C_RW_LOAD_VADDR; // 0x0020_5000
+pub const R5C_PDPT_VADDR: u64 = R5C_RW_LOAD_VADDR + PAGE_SIZE as u64; // 0x0020_6000
+pub const R5C_PD_VADDR: u64 = R5C_RW_LOAD_VADDR + (2 * PAGE_SIZE) as u64; // 0x0020_7000
+pub const R5C_PT_VADDR: u64 = R5C_RW_LOAD_VADDR + (3 * PAGE_SIZE) as u64; // 0x0020_8000
+pub const R5C_GDT_IDT_VADDR: u64 = R5C_RW_LOAD_VADDR + (4 * PAGE_SIZE) as u64; // 0x0020_9000
+pub const R5C_GDTR_VADDR: u64 = R5C_GDT_IDT_VADDR + 0x18; // 0x0020_9018
+pub const R5C_IDTR_VADDR: u64 = R5C_GDT_IDT_VADDR + 0x28; // 0x0020_9028
+pub const R5C_IDT_VADDR: u64 = R5C_GDT_IDT_VADDR + 0x100; // 0x0020_9100
+pub const R5C_STR_PAYLOAD_A_VADDR: u64 = R5C_GDT_IDT_VADDR + 0x400; // 0x0020_9400
+pub const R5C_STR_PAYLOAD_B_VADDR: u64 = R5C_GDT_IDT_VADDR + 0x440; // 0x0020_9440
+pub const R5C_STR_AUTH_OK_VADDR: u64 = R5C_GDT_IDT_VADDR + 0x480; // 0x0020_9480
+pub const R5C_STR_DENIED_VADDR: u64 = R5C_GDT_IDT_VADDR + 0x4c0; // 0x0020_94C0
+pub const R5C_STR_FAIL_VADDR: u64 = R5C_GDT_IDT_VADDR + 0x500; // 0x0020_9500
+
+pub const R5C_OS_WORLD_VADDR: u64 = R5C_RW_LOAD_VADDR + (5 * PAGE_SIZE) as u64; // 0x0020_A000 (4p)
+pub const R5C_IO_BUF_VADDR: u64 = R5C_RW_LOAD_VADDR + (9 * PAGE_SIZE) as u64; // 0x0020_E000 (1p)
+pub const R5C_BRIDGE_STATE_VADDR: u64 = R5C_RW_LOAD_VADDR + (10 * PAGE_SIZE) as u64; // 0x0020_F000 (1p)
+pub const R5C_NVME_IOSQ_VADDR: u64 = R5C_RW_LOAD_VADDR + (11 * PAGE_SIZE) as u64; // 0x0021_0000 (1p)
+pub const R5C_NVME_IOCQ_VADDR: u64 = R5C_RW_LOAD_VADDR + (12 * PAGE_SIZE) as u64; // 0x0021_1000 (1p)
+pub const R5C_NVME_ASQ_VADDR: u64 = R5C_RW_LOAD_VADDR + (13 * PAGE_SIZE) as u64; // 0x0021_2000 (1p)
+pub const R5C_NVME_ACQ_VADDR: u64 = R5C_RW_LOAD_VADDR + (14 * PAGE_SIZE) as u64; // 0x0021_3000 (1p)
+pub const R5C_DMA_BUF0_VADDR: u64 = R5C_RW_LOAD_VADDR + (15 * PAGE_SIZE) as u64; // 0x0021_4000 (2p)
+pub const R5C_MMIO_PT_POOL_VADDR: u64 = R5C_RW_LOAD_VADDR + (17 * PAGE_SIZE) as u64; // 0x0021_6000 (4p)
+pub const R5C_MMIO_PT_POOL_END: u64 = R5C_RW_LOAD_VADDR + (21 * PAGE_SIZE) as u64; // 0x0021_A000
+pub const R5C_STACK_GUARD_PAGE_IDX: usize = R5C_RX_LOAD_PAGES + 21; // Page 26 (0x0021_A000)
+pub const R5C_STACK_GUARD_VADDR: u64 = R5C_RW_LOAD_VADDR + (21 * PAGE_SIZE) as u64; // 0x0021_A000 (P=0)
+pub const R5C_STACK_VADDR: u64 = R5C_RW_LOAD_VADDR + (22 * PAGE_SIZE) as u64; // 0x0021_B000 (4p)
+pub const R5C_STACK_TOP_VADDR: u64 = R5C_RW_LOAD_VADDR + (26 * PAGE_SIZE) as u64; // 0x0021_F000
+
+const R5C_ST_MMIO_PT_NEXT: i8 = 0x00;
+const R5C_ST_NVME_BAR0: i8 = 0x08;
+const R5C_ST_NVME_DB_STRIDE: i8 = 0x10;
+const R5C_ST_SAVED_CAP_SLOT: i8 = 0x18;
+const R5C_ST_SAVED_CAP_EPOCH: i8 = 0x20;
+
+/// Distinctive authorized LBA 0 payload (written via `event=3, sub_op=1` before cap revocation).
+pub const R5C_PAYLOAD_A_BYTES: &[u8] = b"NOBLE_AUTH_NVME_LBA0_OK_V2";
+/// Distinctive forbidden payload (attempted via `event=3, sub_op=1` AFTER cap revocation; MUST NOT hit LBA 0!).
+pub const R5C_PAYLOAD_B_BYTES: &[u8] = b"NOBLE_REVOKED_FORBIDDEN_PAYLOAD";
+
+/// Complete in-memory compiled Step 2 Wave 2 `--r5-hw-composed` shipping PVH ELF64 image.
+#[derive(Clone, Debug)]
+pub struct CompiledR5ComposedOsImage {
+    pub elf_bytes: Vec<u8>,
+    pub bridge_bytes: Vec<u8>,
+    pub pm32_boot_len: usize,
+    pub runtime_loop_entry_vaddr: u64,
+    pub os_step_vaddr: u64,
+    pub linked_kernel_bytes: Vec<u8>,
+    pub caller_len: usize,
+    pub frame_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub total_exec_rx_bytes: u64,
+    pub proven_body_union_bytes: u64,
+    pub padding_bytes: u64,
+    pub unverified_rx_bytes: u64,
+    pub raw_linked_text_blake3: String,
+    pub linked_text_blake3: String,
+    pub elf_blake3: String,
+    pub callees: Vec<ComposedRootCalleePlacement>,
+}
+
+impl CompiledR5ComposedOsImage {
+    /// Construct the exact [`noble_pcc::bridge_audit::ComposedNvmeBridgeSpec`] for this image
+    /// so `noble_pcc::bridge_audit::audit_composed_nvme_bridge` audits every instruction and layout invariant.
+    pub fn bridge_audit_spec(&self) -> noble_pcc::bridge_audit::ComposedNvmeBridgeSpec {
+        use noble_pcc::bridge_audit::{ComposedNvmeBridgeSpec, VaddrRange};
+
+        let mut admitted_nonroot_ranges = Vec::with_capacity(self.callees.len());
+        let mut proven_body_ranges = Vec::with_capacity(1 + self.callees.len());
+        proven_body_ranges.push(VaddrRange::new(self.os_step_vaddr, self.caller_len as u64));
+        for c in &self.callees {
+            let r = VaddrRange::new(c.vaddr, c.byte_len as u64);
+            admitted_nonroot_ranges.push(r);
+            proven_body_ranges.push(r);
+        }
+
+        ComposedNvmeBridgeSpec {
+            bridge_rx_range: VaddrRange::new(RX_LOAD_VADDR, self.bridge_bytes.len() as u64),
+            os_step_vaddr: self.os_step_vaddr,
+            root_rx_range: VaddrRange::new(
+                self.os_step_vaddr,
+                self.linked_kernel_bytes.len() as u64,
+            ),
+            admitted_nonroot_ranges,
+            proven_body_ranges,
+            allow_int3_trap_padding: true,
+            pml4_vaddr: R5C_PML4_VADDR,
+            page_tables_range: VaddrRange::new(R5C_PML4_VADDR, (4 * PAGE_SIZE) as u64),
+            gdt_idt_range: VaddrRange::new(R5C_GDT_IDT_VADDR, PAGE_SIZE as u64),
+            mmio_pt_pool_range: VaddrRange::new(R5C_MMIO_PT_POOL_VADDR, (4 * PAGE_SIZE) as u64),
+            stack_guard_range: VaddrRange::new(R5C_STACK_GUARD_VADDR, PAGE_SIZE as u64),
+            stack_range: VaddrRange::new(R5C_STACK_VADDR, (4 * PAGE_SIZE) as u64),
+            os_world_vaddr: R5C_OS_WORLD_VADDR,
+            io_buf_vaddr: R5C_IO_BUF_VADDR,
+            io_buf_len: PAGE_SIZE as u64,
+            bridge_state_range: VaddrRange::new(R5C_BRIDGE_STATE_VADDR, PAGE_SIZE as u64),
+            runtime_dma_ranges: vec![VaddrRange::new(R5C_DMA_BUF0_VADDR, (2 * PAGE_SIZE) as u64)],
+            nvme_iosq_vaddr: R5C_NVME_IOSQ_VADDR,
+            nvme_iocq_vaddr: R5C_NVME_IOCQ_VADDR,
+            nvme_admin_queues_range: VaddrRange::new(R5C_NVME_ASQ_VADDR, (2 * PAGE_SIZE) as u64),
+            runtime_loop_entry_vaddr: self.runtime_loop_entry_vaddr,
+            state_off_nvme_bar0: R5C_ST_NVME_BAR0 as u64,
+            state_off_nvme_db_stride: R5C_ST_NVME_DB_STRIDE as u64,
+        }
+    }
+}
+
+/// JSON build receipt emitted by `noble-lower build-pure-noble-os --r5-hw-composed --out <ELF>`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct R5ComposedOsBuildReceipt {
+    pub schema: String,
+    pub status: String,
+    pub built: bool,
+    pub output_path: String,
+    pub elf_bytes: usize,
+    pub elf_blake3: String,
+    pub bridge_bytes: usize,
+    pub pm32_boot_len: usize,
+    pub runtime_loop_entry_vaddr_hex: String,
+    pub os_step_vaddr_hex: String,
+    pub pml4_vaddr_hex: String,
+    pub stack_guard_vaddr_hex: String,
+    pub stack_top_vaddr_hex: String,
+    pub caller_len: usize,
+    pub linked_kernel_len: usize,
+    pub frame_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub total_exec_rx_bytes: u64,
+    pub proven_body_union_bytes: u64,
+    pub padding_bytes: u64,
+    pub unverified_rx_bytes: u64,
+    pub raw_linked_text_blake3: String,
+    pub linked_text_blake3: String,
+    pub wx_enforced: bool,
+    pub zero_wx_segments: bool,
+    pub stack_guard_unmapped: bool,
+    pub callees: Vec<ComposedRootCalleePlacement>,
+}
+
+/// Emit compact `print_cstr(rsi = null_terminated_cstr)` calling `fn_com1_putc`.
+fn emit_r5c_print_cstr(a: &mut TrampolineAsm, fn_com1_putc: usize) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    let lp = a.pos();
+    a.emit(&[0xac, 0x84, 0xc0]); // lodsb; test al, al
+    let jz_done = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit_call_rel32_to(fn_com1_putc)?;
+    a.emit_jcc_rel8_to(0xeb, lp)?;
+    a.patch_rel8_here(jz_done)?;
+    a.emit(&[0xc3]); // ret
+    Ok(fn_off)
+}
+
+/// Emit boot-only one-shot 2 MiB RW+NX MMIO mapper (`fn_map_mmio_2m(rdi = bar0_pa)`) with
+/// explicit `pool_end` bounds check, `PS_2M`, `bts rax, 63` (`PTE_NX`), and safe CR3 reload.
+fn emit_r5c_map_mmio_2m(a: &mut TrampolineAsm) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x48, 0x89, 0xf8, 0x48, 0x25]); // mov rax, rdi; and rax, ~0x1fffff
+    a.emit_u32(0xffe0_0000);
+    a.emit(&[0x41, 0xb8]); // mov r8d, R5C_PML4_VADDR
+    a.emit_u32(R5C_PML4_VADDR as u32);
+    a.emit(&[0x41, 0xb1, 39]); // mov r9b, 39
+
+    let lvl_loop = a.pos();
+    a.emit(&[0x48, 0x89, 0xc2, 0x44, 0x88, 0xc9, 0x48, 0xd3, 0xea, 0x81, 0xe2]);
+    a.emit_u32(0x1ff);
+    a.emit(&[0x41, 0x80, 0xf9, 21]);
+    let je_pde = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x49, 0x8b, 0x0c, 0xd0, 0xf6, 0xc1, 1]);
+    let jnz_pres = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x48, 0x8b, 0x4d, R5C_ST_MMIO_PT_NEXT as u8]); // mov rcx, [rbp + 0]
+    a.emit(&[0x48, 0x81, 0xf9]); // cmp rcx, R5C_MMIO_PT_POOL_END (explicit pool-end check!)
+    a.emit_u32(R5C_MMIO_PT_POOL_END as u32);
+    let jae_oom = a.emit_jcc_rel8_placeholder(0x73);
+    a.emit(&[0x81, 0x45, R5C_ST_MMIO_PT_NEXT as u8]); // add dword ptr [rbp + 0], 0x1000
+    a.emit_u32(0x1000);
+    a.emit(&[0x48, 0x83, 0xc9, 3, 0x49, 0x89, 0x0c, 0xd0]); // or rcx, 3; mov [r8+rdx*8], rcx
+    a.patch_rel8_here(jnz_pres)?;
+    a.emit(&[0x66, 0x81, 0xe1, 0x00, 0xf0, 0x49, 0x89, 0xc8, 0x41, 0x80, 0xe9, 9]);
+    a.emit_jcc_rel8_to(0xeb, lvl_loop)?;
+
+    a.patch_rel8_here(je_pde)?;
+    a.emit(&[0x0c, (PTE_PRESENT | PTE_WRITABLE | PTE_PWT_PCD | PTE_PS_2M) as u8]); // or al, 0x9b
+    a.emit(&[0x48, 0x0f, 0xba, 0xe8, 63]); // bts rax, 63 (PTE_NX!)
+    a.emit(&[0x49, 0x89, 0x04, 0xd0]); // mov [r8 + rdx*8], rax
+    a.emit(&[0x0f, 0x20, 0xd8, 0x0f, 0x22, 0xd8, 0xc3]); // mov rax, cr3; mov cr3, rax; ret
+
+    a.patch_rel8_here(jae_oom)?;
+    let local_hlt = a.pos();
+    a.emit(&[0xfa, 0xf4]); // cli; hlt
+    a.emit_jcc_rel8_to(0xeb, local_hlt)?;
+    Ok(fn_off)
+}
+
+/// Emit boot-only PCI bus 0 NVMe scanner (`fn_pci_find_nvme() -> rax = 64-bit BAR0`).
+/// Saves BAR0 in `[rbp + R5C_ST_NVME_BAR0]`. Pushes `rbx, r12` (stack-balanced).
+fn emit_r5c_pci_find_nvme(
+    a: &mut TrampolineAsm,
+    fn_pci_read32: usize,
+    fn_pci_write32: usize,
+) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53, 0x41, 0x54]); // push rbx; push r12
+    a.emit(&[0x31, 0xdb]); // xor ebx, ebx
+    a.emit(&[0x41, 0xbc]); // mov r12d, 0x8000_0000
+    a.emit_u32(0x8000_0000);
+
+    let dev_loop = a.pos();
+    a.emit(&[0xb0, 0x00]);
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0x83, 0xf8, 0xff]); // cmp eax, -1
+    let je_next = a.emit_jcc_rel32_placeholder(0x84);
+
+    a.emit(&[0xb0, 0x08]);
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0xc1, 0xe8, 8, 0x3d]); // shr eax, 8; cmp eax, 0x010802 (NVMe)
+    a.emit_u32(0x0001_0802);
+    let jne_next = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Enable PCI Memory Space + Bus Master (0x06)
+    a.emit(&[0xb0, 0x04]);
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0x83, 0xc8, 0x06, 0x89, 0xc2, 0xb0, 0x04]);
+    a.emit_call_rel32_to(fn_pci_write32)?;
+
+    // Read 64-bit BAR0 (reg 0x10 + 0x14)
+    a.emit(&[0xb0, 0x10]);
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0x25]); // and eax, 0xffff_f000
+    a.emit_u32(0xffff_f000);
+    a.emit(&[0x48, 0x89, 0xc3]); // mov rbx, rax
+    a.emit(&[0xb0, 0x14]);
+    a.emit_call_rel32_to(fn_pci_read32)?;
+    a.emit(&[0x48, 0xc1, 0xe0, 32, 0x48, 0x09, 0xc3]); // shl rax, 32; or rbx, rax
+    a.emit(&[0x48, 0x89, 0x5d, R5C_ST_NVME_BAR0 as u8]); // mov [rbp + 0x08], rbx
+    let jmp_done = a.emit_jmp_rel32_placeholder();
+
+    a.patch_call_rel32_here(je_next)?;
+    a.patch_call_rel32_here(jne_next)?;
+    a.emit(&[0x66, 0x41, 0x81, 0xc4]); // add r12w, 0x0800
+    a.emit_u16(0x0800);
+    a.emit_jcc_rel32_to(0x85, dev_loop)?;
+
+    a.patch_call_rel32_here(jmp_done)?;
+    a.emit(&[0x48, 0x89, 0xd8, 0x41, 0x5c, 0x5b, 0xc3]); // mov rax, rbx; pop r12; pop rbx; ret
+    Ok(fn_off)
+}
+
+/// Emit boot-only NVMe 1.4 Admin SQ0/CQ0 initialization creating I/O CQ1 + I/O SQ1.
+/// Performs ZERO writes to `os_world` (delegated strictly to `os_nvme_boot_init_exec` via `event=0`).
+fn emit_r5c_nvme_admin_init(a: &mut TrampolineAsm) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53]); // push rbx
+    a.emit(&[0x48, 0x8b, 0x5d, R5C_ST_NVME_BAR0 as u8]); // mov rbx, [rbp + 0x08]
+
+    // Read CAP (+0x00), compute doorbell stride = 4 << ((CAP >> 32) & 0xF)
+    a.emit(&[0x48, 0x8b, 0x03, 0x48, 0xc1, 0xe8, 32, 0x83, 0xe0, 0x0f]);
+    a.emit(&[0x88, 0xc1, 0xb8]);
+    a.emit_u32(4);
+    a.emit(&[0x48, 0xd3, 0xe0, 0x48, 0x89, 0x45, R5C_ST_NVME_DB_STRIDE as u8]);
+
+    // Disable NVMe controller: CC (+0x14) = 0, wait CSTS (+0x1C).RDY == 0
+    a.emit(&[0xc7, 0x43, 0x14]);
+    a.emit_u32(0);
+    let wait_rdy0 = a.pos();
+    a.emit(&[0xf7, 0x43, 0x1c]);
+    a.emit_u32(1);
+    a.emit_jcc_rel8_to(0x75, wait_rdy0)?;
+
+    // Configure AQA (+0x24) = 0x000F_000F (16 entries), ASQ (+0x28), ACQ (+0x30)
+    a.emit(&[0xc7, 0x43, 0x24]);
+    a.emit_u32(0x000f_000f);
+    a.emit(&[0xb8]);
+    a.emit_u32(R5C_NVME_ASQ_VADDR as u32);
+    a.emit(&[0x48, 0x89, 0x43, 0x28]);
+    a.emit(&[0xb8]);
+    a.emit_u32(R5C_NVME_ACQ_VADDR as u32);
+    a.emit(&[0x48, 0x89, 0x43, 0x30]);
+
+    // Enable NVMe controller: CC (+0x14) = 0x0046_0001 (IOCQES=4, IOSQES=6, EN=1), wait CSTS.RDY == 1
+    a.emit(&[0xc7, 0x43, 0x14]);
+    a.emit_u32(0x0046_0001);
+    let wait_rdy1 = a.pos();
+    a.emit(&[0xf7, 0x43, 0x1c]);
+    a.emit_u32(1);
+    a.emit_jcc_rel8_to(0x74, wait_rdy1)?;
+
+    // Admin Cmd 1: Create I/O CQ (qid=1, qsize=15, PC=1, PRP1=R5C_NVME_IOCQ_VADDR)
+    a.emit(&[0xbf]);
+    a.emit_u32(R5C_NVME_ASQ_VADDR as u32);
+    a.emit(&[0xc7, 0x07]);
+    a.emit_u32(0x0001_0005);
+    a.emit(&[0xb8]);
+    a.emit_u32(R5C_NVME_IOCQ_VADDR as u32);
+    a.emit(&[0x48, 0x89, 0x47, 24]);
+    a.emit(&[0xc7, 0x47, 40]);
+    a.emit_u32(0x000f_0001);
+    a.emit(&[0xc7, 0x47, 44]);
+    a.emit_u32(1);
+    a.emit(&[0xc7, 0x83]); // SQ0 tail DB = 1
+    a.emit_u32(0x1000);
+    a.emit_u32(1);
+    a.emit(&[0xbe]);
+    a.emit_u32((R5C_NVME_ACQ_VADDR + 14) as u32);
+    let wait_acq0 = a.pos();
+    a.emit(&[0xf6, 0x06, 0x01]);
+    a.emit_jcc_rel8_to(0x74, wait_acq0)?;
+    a.emit(&[0x48, 0x8b, 0x4d, R5C_ST_NVME_DB_STRIDE as u8]);
+    a.emit(&[0xc7, 0x84, 0x0b]); // CQ0 head DB = 1
+    a.emit_u32(0x1000);
+    a.emit_u32(1);
+
+    // Admin Cmd 2: Create I/O SQ (qid=1, qsize=15, cqid=1, PC=1, PRP1=R5C_NVME_IOSQ_VADDR)
+    a.emit(&[0xbf]);
+    a.emit_u32((R5C_NVME_ASQ_VADDR + 64) as u32);
+    a.emit(&[0xc7, 0x07]);
+    a.emit_u32(0x0002_0001);
+    a.emit(&[0xb8]);
+    a.emit_u32(R5C_NVME_IOSQ_VADDR as u32);
+    a.emit(&[0x48, 0x89, 0x47, 24]);
+    a.emit(&[0xc7, 0x47, 40]);
+    a.emit_u32(0x000f_0001);
+    a.emit(&[0xc7, 0x47, 44]);
+    a.emit_u32(0x0001_0001);
+    a.emit(&[0xc7, 0x83]); // SQ0 tail DB = 2
+    a.emit_u32(0x1000);
+    a.emit_u32(2);
+    a.emit(&[0xbe]);
+    a.emit_u32((R5C_NVME_ACQ_VADDR + 30) as u32);
+    let wait_acq1 = a.pos();
+    a.emit(&[0xf6, 0x06, 0x01]);
+    a.emit_jcc_rel8_to(0x74, wait_acq1)?;
+    a.emit(&[0x48, 0x8b, 0x4d, R5C_ST_NVME_DB_STRIDE as u8]);
+    a.emit(&[0xc7, 0x84, 0x0b]); // CQ0 head DB = 2
+    a.emit_u32(0x1000);
+    a.emit_u32(2);
+
+    a.emit(&[0x5b, 0xc3]); // pop rbx; ret
+    Ok(fn_off)
+}
+
+/// Emit frozen runtime NVMe SUBMIT + CQ1 POLL helper (`fn_nvme_exec_io() -> rax`).
+///
+/// Assumes caller has populated `io_buf[0]=slot, [8]=epoch, [32..72)=(opcode,nsid,slba,nlb,prp1)`.
+/// Satisfies every check of `noble_pcc::bridge_audit::audit_composed_nvme_bridge`:
+/// - Calls ONLY `R5C_OS_STEP_VADDR` (`os_step_root_nvme_auth_exec`) with exact `rdi=os_world, rsi=io_buf`.
+/// - 64-bit `test rax, rax; jnz` skips SQE copy, SQ1 doorbell, and POLL on any non-zero SUBMIT rc.
+/// - Strictly on `rax == 0`: loads `[io_buf + 112]` (`new_tail`), copies exact 64B SQE via `rep movsq`,
+///   rings SQ1 doorbell ONCE.
+/// - POLL copies exact 16B CQE ingress (`movsq; movsq`), calls `os_step(event=3, sub_op=2)`, and rings
+///   CQ1 doorbell strictly on `rax == 0 || rax == -96` (loops on `1`, exits without doorbell on `-30`).
+fn emit_r5c_nvme_exec_io(a: &mut TrampolineAsm) -> Result<usize, CallError> {
+    let fn_off = a.pos();
+    a.emit(&[0x53]); // push rbx (aligns rsp to 0 mod 16 before `call os_step`!)
+
+    // --- SUBMIT TX ---
+    a.emit(&[0xbf]); // mov edi, R5C_OS_WORLD_VADDR
+    a.emit_u32(R5C_OS_WORLD_VADDR as u32);
+    a.emit(&[0xbe]); // mov esi, R5C_IO_BUF_VADDR
+    a.emit_u32(R5C_IO_BUF_VADDR as u32);
+    a.emit(&[0xba, 3, 0, 0, 0]); // mov edx, 3 (EVENT_NVME)
+    a.emit(&[0x31, 0xc9]); // xor ecx, ecx
+    a.emit(&[0x48, 0xc7, 0x46, 24, 1, 0, 0, 0]); // mov qword ptr [rsi + 24], 1 (SUBMIT)
+    a.emit_call_abs_vaddr(R5C_OS_STEP_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]); // 64-bit test rax, rax
+    let jnz_done = a.emit_jcc_rel32_placeholder(0x85); // skip SQE copy, SQ1 DB, and POLL on != 0!
+
+    // Strictly on rax == 0:
+    a.emit(&[0xbe]); // mov esi, R5C_IO_BUF_VADDR
+    a.emit_u32(R5C_IO_BUF_VADDR as u32);
+    a.emit(&[0x8b, 0x5e, 112]); // mov ebx, [rsi + 112] (new_tail)
+    a.emit(&[0x89, 0xd8, 0x83, 0xe8, 1, 0x83, 0xe0, 15, 0xc1, 0xe0, 6]); // ((ebx-1)&15)<<6
+    a.emit(&[0x48, 0x8d, 0xb0]); // lea rsi, [rax + os_world + 8192 + 64]
+    a.emit_u32((R5C_OS_WORLD_VADDR + 8192 + 64) as u32);
+    a.emit(&[0x48, 0x8d, 0xb8]); // lea rdi, [rax + nvme_iosq]
+    a.emit_u32(R5C_NVME_IOSQ_VADDR as u32);
+    a.emit(&[0xb9, 8, 0, 0, 0, 0xf3, 0x48, 0xa5]); // mov ecx, 8; rep movsq (exact 64B SQE!)
+    a.emit(&[0x48, 0x8b, 0x55, R5C_ST_NVME_BAR0 as u8]); // mov rdx, [rbp + 0x08]
+    a.emit(&[0x48, 0x8b, 0x4d, R5C_ST_NVME_DB_STRIDE as u8]); // mov rcx, [rbp + 0x10]
+    a.emit(&[0x48, 0x8d, 0x94, 0x4a]); // lea rdx, [rdx + rcx*2 + 0x1000]
+    a.emit_u32(0x1000);
+    a.emit(&[0x89, 0x1a]); // mov dword ptr [rdx], ebx (SINGLE SQ1 tail doorbell!)
+
+    // --- CQ1 POLL & ACK TX ---
+    let poll_loop = a.pos();
+    a.emit(&[0xb8]); // mov eax, R5C_OS_WORLD_VADDR
+    a.emit_u32(R5C_OS_WORLD_VADDR as u32);
+    a.emit(&[0x8b, 0x80]); // mov eax, [rax + 8192 + 16] (cq_head)
+    a.emit_u32(8192 + 16);
+    a.emit(&[0x83, 0xe0, 15, 0xc1, 0xe0, 4]); // (cq_head & 15) << 4
+    a.emit(&[0x48, 0x8d, 0xb0]); // lea rsi, [rax + nvme_iocq]
+    a.emit_u32(R5C_NVME_IOCQ_VADDR as u32);
+    a.emit(&[0x48, 0x8d, 0xb8]); // lea rdi, [rax + os_world + 8192 + 1088]
+    a.emit_u32((R5C_OS_WORLD_VADDR + 8192 + 1088) as u32);
+    a.emit(&[0x48, 0xa5, 0x48, 0xa5]); // movsq; movsq (exact 16B CQE ingress copy!)
+
+    a.emit(&[0xbf]); // mov edi, R5C_OS_WORLD_VADDR
+    a.emit_u32(R5C_OS_WORLD_VADDR as u32);
+    a.emit(&[0xbe]); // mov esi, R5C_IO_BUF_VADDR
+    a.emit_u32(R5C_IO_BUF_VADDR as u32);
+    a.emit(&[0xba, 3, 0, 0, 0]); // mov edx, 3 (EVENT_NVME)
+    a.emit(&[0x31, 0xc9]); // xor ecx, ecx
+    a.emit(&[0x48, 0xc7, 0x46, 24, 2, 0, 0, 0]); // mov qword ptr [rsi + 24], 2 (POLL)
+    a.emit_call_abs_vaddr(R5C_OS_STEP_VADDR)?;
+
+    // Ring CQ1 doorbell STRICTLY on rax == 0 || rax == -96 (NEVER 1 or -30)!
+    a.emit(&[0x48, 0x85, 0xc0]); // test rax, rax
+    let jz_ack = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x48, 0x83, 0xf8, (-96i8) as u8]); // cmp rax, -96
+    let je_ack_neg96 = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x48, 0x83, 0xf8, 1]); // cmp rax, 1 (stale CQE -> spin)
+    a.emit_jcc_rel8_to(0x74, poll_loop)?;
+    let jmp_poll_done = a.emit_jcc_rel8_placeholder(0xeb);
+
+    a.patch_rel8_here(jz_ack)?;
+    a.patch_rel8_here(je_ack_neg96)?;
+    a.emit(&[0xbe]); // mov esi, R5C_IO_BUF_VADDR
+    a.emit_u32(R5C_IO_BUF_VADDR as u32);
+    a.emit(&[0x8b, 0x5e, 104]); // mov ebx, [rsi + 104] (new_cq_head; preserves rax!)
+    a.emit(&[0x48, 0x8b, 0x55, R5C_ST_NVME_BAR0 as u8]);
+    a.emit(&[0x48, 0x8b, 0x4d, R5C_ST_NVME_DB_STRIDE as u8]);
+    a.emit(&[0x48, 0x8d, 0x0c, 0x49]); // lea rcx, [rcx + rcx*2] (3 * db_stride)
+    a.emit(&[0x48, 0x8d, 0x94, 0x0a]); // lea rdx, [rdx + rcx + 0x1000]
+    a.emit_u32(0x1000);
+    a.emit(&[0x89, 0x1a]); // mov dword ptr [rdx], ebx (SINGLE CQ1 head doorbell!)
+
+    a.patch_call_rel32_here(jnz_done)?;
+    a.patch_rel8_here(jmp_poll_done)?;
+    a.emit(&[0x5b, 0xc3]); // pop rbx; ret
+    Ok(fn_off)
+}
+
+/// Assemble the complete Step 2 Wave 2 (`--r5-hw-composed`) zero-bypass PVH bridge.
+/// Returns `(bridge_bytes, pm32_boot_len, runtime_loop_entry_vaddr, idt_stubs_off)`.
+fn assemble_r5_composed_pvh_bridge() -> Result<(Vec<u8>, usize, u64, usize), CallError> {
+    let mut a = TrampolineAsm::with_capacity(2_048);
+
+    // 1. PM32 Boot Prefix (`0x0020_0000..mode64_entry`)
+    a.emit(&[0xfa, 0xfc, 0x0f, 0x20, 0xe0, 0x83, 0xc8, 0x20, 0x0f, 0x22, 0xe0, 0xb8]);
+    a.emit_u32(R5C_PML4_VADDR as u32);
+    a.emit(&[0x0f, 0x22, 0xd8, 0xb9]);
+    a.emit_u32(0xc000_0080);
+    a.emit(&[0x0f, 0x32, 0x0d]);
+    a.emit_u32(0x0000_0900); // EFER.LME | EFER.NXE
+    a.emit(&[0x0f, 0x30, 0x0f, 0x20, 0xc0, 0x83, 0xe0, 0xfb, 0x0d]);
+    a.emit_u32(0x8001_0002); // CR0.PG | CR0.WP | CR0.MP
+    a.emit(&[0x0f, 0x22, 0xc0, 0x0f, 0x01, 0x15]);
+    a.emit_u32(R5C_GDTR_VADDR as u32);
+    let start64_vaddr = RX_LOAD_VADDR + (a.pos() as u64) + 7;
+    a.emit(&[0xea]);
+    a.emit_u32(start64_vaddr as u32);
+    a.emit_u16(0x0008);
+    let pm32_boot_len = a.pos();
+
+    // 2. Mode64 Boot Prologue (stack, segs, IDT, zero BSS below guard, rbp=bridge_state, MMIO cursor, COM1)
+    a.emit(&[0xbc]); // mov esp, R5C_STACK_TOP_VADDR
+    a.emit_u32(R5C_STACK_TOP_VADDR as u32);
+    a.emit(&[0x6a, 0x10, 0x58, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0]);
+    a.emit(&[0xb8]); // mov eax, R5C_IDTR_VADDR
+    a.emit_u32(R5C_IDTR_VADDR as u32);
+    a.emit(&[0x0f, 0x01, 0x18]); // lidt [rax]
+
+    // Zero BSS strictly below unmapped stack guard (`0x0020_A000..0x0021_A000` = 16 pages = 8,192 qwords)
+    a.emit(&[0xbf]);
+    a.emit_u32(R5C_OS_WORLD_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(((R5C_STACK_GUARD_VADDR - R5C_OS_WORLD_VADDR) / 8) as u32);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+
+    // Pin `rbp = R5C_BRIDGE_STATE_VADDR` (preserved across every certified call!)
+    a.emit(&[0xbd]);
+    a.emit_u32(R5C_BRIDGE_STATE_VADDR as u32);
+    // Init MMIO PT pool bump cursor at `[rbp + 0]`
+    a.emit(&[0x48, 0xc7, 0x45, R5C_ST_MMIO_PT_NEXT as u8]);
+    a.emit_u32(R5C_MMIO_PT_POOL_VADDR as u32);
+
+    // COM1 init (115200 8N1 polling)
+    a.emit(&[0x66, 0xba]);
+    a.emit_u16(0x03f9);
+    for (dl, val) in [
+        (0xf9u8, 0x00u8),
+        (0xfb, 0x80),
+        (0xf8, 0x01),
+        (0xf9, 0x00),
+        (0xfb, 0x03),
+        (0xfa, 0xc7),
+        (0xfc, 0x03),
+    ] {
+        a.emit(&[0xb2, dl, 0xb0, val, 0xee]);
+    }
+
+    // Boot-only PCIe NVMe discovery -> direct top-level boot call to `fn_map_mmio_2m` -> Admin SQ0/CQ0 init
+    let boot_call_find_nvme = a.emit_call_rel32_placeholder();
+    a.emit(&[0x48, 0x85, 0xc0]); // test rax, rax
+    let boot_jz_no_nvme = a.emit_jcc_rel32_placeholder(0x84);
+    a.emit(&[0x48, 0x89, 0xc7]); // mov rdi, rax
+    let boot_call_map_mmio = a.emit_call_rel32_placeholder();
+    let boot_call_admin_init = a.emit_call_rel32_placeholder();
+
+    // 3. Runtime Loop Entry (strict one-way boundary; boot helpers above are UNREACHABLE below!)
+    let runtime_loop_entry_vaddr = RX_LOAD_VADDR + a.pos() as u64;
+
+    // Step 3.1: Boot Init (`event = 0, arg = 2048`) via `os_step_root_nvme_auth_exec`
+    a.emit(&[0xbf]);
+    a.emit_u32(R5C_OS_WORLD_VADDR as u32);
+    a.emit(&[0xbe]);
+    a.emit_u32(R5C_IO_BUF_VADDR as u32);
+    a.emit(&[0x31, 0xd2]); // edx = 0 (BOOT_INIT)
+    a.emit(&[0xb9]); // ecx = 2048 (max_lba)
+    a.emit_u32(2048);
+    a.emit_call_abs_vaddr(R5C_OS_STEP_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jnz_fail_boot = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Step 3.2: Mint BLK RW Capability (`event = 1, sub_op = 1, scheme = 5, rights = 3`)
+    a.emit(&[0xbe]);
+    a.emit_u32(R5C_IO_BUF_VADDR as u32);
+    a.emit(&[0x48, 0xc7, 0x46, 24, 1, 0, 0, 0]); // io[24] = 1 (MINT)
+    a.emit(&[0x48, 0xc7, 0x46, 32, 5, 0, 0, 0]); // io[32] = 5 (BLK)
+    a.emit(&[0x48, 0xc7, 0x46, 40, 3, 0, 0, 0]); // io[40] = 3 (READ|WRITE)
+    a.emit(&[0xbf]);
+    a.emit_u32(R5C_OS_WORLD_VADDR as u32);
+    a.emit(&[0xba, 1, 0, 0, 0]); // edx = 1 (CAP_OP)
+    a.emit(&[0x31, 0xc9]); // ecx = 0
+    a.emit_call_abs_vaddr(R5C_OS_STEP_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jnz_fail_mint = a.emit_jcc_rel32_placeholder(0x85);
+    // Save minted (slot, epoch) into bridge_state[+0x18, +0x20]
+    a.emit(&[0xbe]);
+    a.emit_u32(R5C_IO_BUF_VADDR as u32);
+    a.emit(&[0x48, 0x8b, 0x46, 96]); // rax = io[96] (slot)
+    a.emit(&[0x48, 0x89, 0x45, R5C_ST_SAVED_CAP_SLOT as u8]);
+    a.emit(&[0x48, 0x8b, 0x46, 104]); // rax = io[104] (epoch)
+    a.emit(&[0x48, 0x89, 0x45, R5C_ST_SAVED_CAP_EPOCH as u8]);
+
+    // Step 3.3: Authorized WRITE of Payload A to LBA 0 via frozen `fn_nvme_exec_io`
+    a.emit(&[0xbf]); // zero 512 B DMA buf0 (64 qwords)
+    a.emit_u32(R5C_DMA_BUF0_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(64);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+    a.emit(&[0xbe]); // copy 64 B Payload A into DMA buf0
+    a.emit_u32(R5C_STR_PAYLOAD_A_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(R5C_DMA_BUF0_VADDR as u32);
+    a.emit(&[0xb9, 8, 0, 0, 0, 0xf3, 0x48, 0xa5]);
+    // Populate io_buf for SUBMIT WRITE LBA 0
+    a.emit(&[0xbe]);
+    a.emit_u32(R5C_IO_BUF_VADDR as u32);
+    a.emit(&[0x48, 0x8b, 0x45, R5C_ST_SAVED_CAP_SLOT as u8, 0x48, 0x89, 0x06]); // io[0] = slot
+    a.emit(&[0x48, 0x8b, 0x45, R5C_ST_SAVED_CAP_EPOCH as u8, 0x48, 0x89, 0x46, 8]); // io[8] = epoch
+    a.emit(&[0x48, 0xc7, 0x46, 32, 1, 0, 0, 0]); // io[32] = 1 (WRITE)
+    a.emit(&[0x48, 0xc7, 0x46, 40, 1, 0, 0, 0]); // io[40] = 1 (nsid)
+    a.emit(&[0x48, 0xc7, 0x46, 48, 0, 0, 0, 0]); // io[48] = 0 (slba=0)
+    a.emit(&[0x48, 0xc7, 0x46, 56, 1, 0, 0, 0]); // io[56] = 1 (nlb=1)
+    a.emit(&[0x48, 0xc7, 0x46, 64]); // io[64] = prp1
+    a.emit_u32(R5C_DMA_BUF0_VADDR as u32);
+    let rt_call_nvme_a = a.emit_call_rel32_placeholder();
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jnz_fail_write_a = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0xbe]);
+    a.emit_u32(R5C_STR_AUTH_OK_VADDR as u32);
+    let rt_call_print_ok = a.emit_call_rel32_placeholder();
+
+    // Step 3.4: Actual Capability Revocation (`event = 1, sub_op = 4` REVOKE)
+    a.emit(&[0xbe]);
+    a.emit_u32(R5C_IO_BUF_VADDR as u32);
+    a.emit(&[0x48, 0x8b, 0x45, R5C_ST_SAVED_CAP_SLOT as u8, 0x48, 0x89, 0x06]); // io[0] = slot
+    a.emit(&[0x48, 0x8b, 0x45, R5C_ST_SAVED_CAP_EPOCH as u8, 0x48, 0x89, 0x46, 8]); // io[8] = epoch
+    a.emit(&[0x48, 0xc7, 0x46, 24, 4, 0, 0, 0]); // io[24] = 4 (REVOKE)
+    a.emit(&[0xbf]);
+    a.emit_u32(R5C_OS_WORLD_VADDR as u32);
+    a.emit(&[0xba, 1, 0, 0, 0]); // edx = 1 (CAP_OP)
+    a.emit(&[0x31, 0xc9]); // ecx = 0
+    a.emit_call_abs_vaddr(R5C_OS_STEP_VADDR)?;
+    a.emit(&[0x48, 0x85, 0xc0]);
+    let jnz_fail_revoke = a.emit_jcc_rel32_placeholder(0x85);
+
+    // Step 3.5: Attempted WRITE of different Payload B to LBA 0 using revoked cap -> MUST return -30!
+    a.emit(&[0xbf]); // zero 512 B DMA buf0
+    a.emit_u32(R5C_DMA_BUF0_VADDR as u32);
+    a.emit(&[0xb9]);
+    a.emit_u32(64);
+    a.emit(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
+    a.emit(&[0xbe]); // copy 64 B Payload B into DMA buf0
+    a.emit_u32(R5C_STR_PAYLOAD_B_VADDR as u32);
+    a.emit(&[0xbf]);
+    a.emit_u32(R5C_DMA_BUF0_VADDR as u32);
+    a.emit(&[0xb9, 8, 0, 0, 0, 0xf3, 0x48, 0xa5]);
+    a.emit(&[0xbe]);
+    a.emit_u32(R5C_IO_BUF_VADDR as u32);
+    a.emit(&[0x48, 0x8b, 0x45, R5C_ST_SAVED_CAP_SLOT as u8, 0x48, 0x89, 0x06]);
+    a.emit(&[0x48, 0x8b, 0x45, R5C_ST_SAVED_CAP_EPOCH as u8, 0x48, 0x89, 0x46, 8]);
+    a.emit(&[0x48, 0xc7, 0x46, 32, 1, 0, 0, 0]); // WRITE
+    a.emit(&[0x48, 0xc7, 0x46, 40, 1, 0, 0, 0]); // nsid=1
+    a.emit(&[0x48, 0xc7, 0x46, 48, 0, 0, 0, 0]); // slba=0
+    a.emit(&[0x48, 0xc7, 0x46, 56, 1, 0, 0, 0]); // nlb=1
+    a.emit(&[0x48, 0xc7, 0x46, 64]);
+    a.emit_u32(R5C_DMA_BUF0_VADDR as u32);
+    let rt_call_nvme_b = a.emit_call_rel32_placeholder();
+    a.emit(&[0x48, 0x83, 0xf8, (-30i8) as u8]); // cmp rax, -30
+    let jne_fail_denied = a.emit_jcc_rel32_placeholder(0x85);
+    a.emit(&[0xbe]);
+    a.emit_u32(R5C_STR_DENIED_VADDR as u32);
+    let rt_call_print_denied = a.emit_call_rel32_placeholder();
+    let rt_jmp_poweroff_ok = a.emit_jmp_rel32_placeholder();
+
+    // Runtime failure path: print marker and power off cleanly
+    let rt_fail_label = a.pos();
+    a.emit(&[0xbe]);
+    a.emit_u32(R5C_STR_FAIL_VADDR as u32);
+    let rt_call_print_fail = a.emit_call_rel32_placeholder();
+    let rt_jmp_poweroff_fail = a.emit_jmp_rel32_placeholder();
+
+    // 4. Helpers (placed cleanly after runtime terminal poweroff jumps!)
+    let fn_com1_putc = emit_nos4_com1_putc(&mut a)?;
+    let fn_print_cstr = emit_r5c_print_cstr(&mut a, fn_com1_putc)?;
+    let fn_poweroff = emit_nos4_poweroff(&mut a)?;
+    let idt_stubs_off = emit_nos4_idt_stubs(&mut a, fn_com1_putc, fn_poweroff)?;
+    let (fn_pci_read32, fn_pci_write32) = emit_nos4_pci_helpers(&mut a)?;
+    let fn_pci_find_nvme = emit_r5c_pci_find_nvme(&mut a, fn_pci_read32, fn_pci_write32)?;
+    let fn_map_mmio = emit_r5c_map_mmio_2m(&mut a)?;
+    let fn_nvme_admin_init = emit_r5c_nvme_admin_init(&mut a)?;
+    let fn_nvme_exec_io = emit_r5c_nvme_exec_io(&mut a)?;
+
+    // Patch forward jumps & calls
+    a.patch_call_rel32_to(boot_call_find_nvme, fn_pci_find_nvme)?;
+    a.patch_call_rel32_to(boot_jz_no_nvme, fn_poweroff)?;
+    a.patch_call_rel32_to(boot_call_map_mmio, fn_map_mmio)?;
+    a.patch_call_rel32_to(boot_call_admin_init, fn_nvme_admin_init)?;
+
+    a.patch_call_rel32_to(jnz_fail_boot, rt_fail_label)?;
+    a.patch_call_rel32_to(jnz_fail_mint, rt_fail_label)?;
+    a.patch_call_rel32_to(rt_call_nvme_a, fn_nvme_exec_io)?;
+    a.patch_call_rel32_to(jnz_fail_write_a, rt_fail_label)?;
+    a.patch_call_rel32_to(rt_call_print_ok, fn_print_cstr)?;
+    a.patch_call_rel32_to(jnz_fail_revoke, rt_fail_label)?;
+    a.patch_call_rel32_to(rt_call_nvme_b, fn_nvme_exec_io)?;
+    a.patch_call_rel32_to(jne_fail_denied, rt_fail_label)?;
+    a.patch_call_rel32_to(rt_call_print_denied, fn_print_cstr)?;
+    a.patch_call_rel32_to(rt_jmp_poweroff_ok, fn_poweroff)?;
+    a.patch_call_rel32_to(rt_call_print_fail, fn_print_cstr)?;
+    a.patch_call_rel32_to(rt_jmp_poweroff_fail, fn_poweroff)?;
+
+    // Hard overlap refusal before Page 0 PVH note at 0x0020_0F00 (3,840 B)!
+    if a.code.len() > PVH_NOTE_OFFSET_IN_RX {
+        return Err(CallError::new(
+            "E_PURE_OS_TRAMPOLINE_TOO_LARGE",
+            format!(
+                "r5-hw-composed bridge size {} exceeds Page 0 PVH note offset {}",
+                a.code.len(),
+                PVH_NOTE_OFFSET_IN_RX
+            ),
+        ));
+    }
+
+    Ok((a.code, pm32_boot_len, runtime_loop_entry_vaddr, idt_stubs_off))
+}
+
+fn populate_r5_composed_wx_page_tables_gdt_idt(rw_segment: &mut [u8], idt_stubs_off: usize) {
+    debug_assert_eq!(rw_segment.len(), R5C_RW_LOAD_FILESZ);
+
+    // Page 0: PML4 -> PDPT
+    write_u64_le(rw_segment, 0, R5C_PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE);
+    // Page 1: PDPT -> PD
+    write_u64_le(
+        rw_segment,
+        PAGE_SIZE,
+        R5C_PD_VADDR | PTE_PRESENT | PTE_WRITABLE,
+    );
+    // Page 2: PD (0..2 MiB RW+NX 2 MiB; 2..4 MiB -> 4 KiB PT)
+    write_u64_le(
+        rw_segment,
+        2 * PAGE_SIZE,
+        PTE_PRESENT | PTE_WRITABLE | PTE_PS_2M | PTE_NX,
+    );
+    write_u64_le(
+        rw_segment,
+        2 * PAGE_SIZE + 8,
+        R5C_PT_VADDR | PTE_PRESENT | PTE_WRITABLE,
+    );
+
+    // Page 3: 4 KiB PT for 0x0020_0000..0x0040_0000
+    let pt_off = 3 * PAGE_SIZE;
+    // Pages 0..5: strict hardware R+X (P=1, RW=0, NX=0)
+    for i in 0..R5C_RX_LOAD_PAGES {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(rw_segment, pt_off + i * 8, paddr | PTE_PRESENT);
+    }
+    // Pages 5..26: strict hardware R+W+NX (P=1, RW=1, NX=1)
+    for i in R5C_RX_LOAD_PAGES..R5C_STACK_GUARD_PAGE_IDX {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(
+            rw_segment,
+            pt_off + i * 8,
+            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+    }
+    // Page 26 (0x0021_A000): UNMAPPED P=0 hardware stack guard page
+    write_u64_le(rw_segment, pt_off + R5C_STACK_GUARD_PAGE_IDX * 8, 0);
+    // Pages 27..31 (0x0021_B000..0x0021_F000): 16 KiB Ring-0 stack, strict R+W+NX
+    for i in (R5C_STACK_GUARD_PAGE_IDX + 1)..(R5C_RX_LOAD_PAGES + R5C_RW_LOAD_MEM_PAGES) {
+        let paddr = RX_LOAD_VADDR + (i * PAGE_SIZE) as u64;
+        write_u64_le(
+            rw_segment,
+            pt_off + i * 8,
+            paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+    }
+
+    // Page 4: GDT + GDTR + IDTR + 32-vector 64-bit IDT + read-only strings & payloads
+    let gdt_off = 4 * PAGE_SIZE;
+    write_u64_le(rw_segment, gdt_off, 0x0000_0000_0000_0000);
+    write_u64_le(rw_segment, gdt_off + 8, 0x00af_9a00_0000_ffff);
+    write_u64_le(rw_segment, gdt_off + 16, 0x00cf_9200_0000_ffff);
+    write_u16_le(rw_segment, gdt_off + 24, 23);
+    write_u64_le(rw_segment, gdt_off + 26, R5C_GDT_IDT_VADDR);
+    write_u16_le(
+        rw_segment,
+        gdt_off + 0x28,
+        (NOS4_IDT_VECTORS * 16 - 1) as u16,
+    );
+    write_u64_le(rw_segment, gdt_off + 0x2a, R5C_IDT_VADDR);
+
+    for vec in 0..NOS4_IDT_VECTORS {
+        let handler_vaddr = RX_LOAD_VADDR + (idt_stubs_off + nos4_idt_stub_delta(vec)) as u64;
+        let off = gdt_off + 0x100 + vec * 16;
+        write_u16_le(rw_segment, off, (handler_vaddr & 0xffff) as u16);
+        write_u16_le(rw_segment, off + 2, 0x0008);
+        rw_segment[off + 4] = 0x00;
+        rw_segment[off + 5] = 0x8e;
+        write_u16_le(rw_segment, off + 6, ((handler_vaddr >> 16) & 0xffff) as u16);
+        write_u32_le(rw_segment, off + 8, (handler_vaddr >> 32) as u32);
+        write_u32_le(rw_segment, off + 12, 0);
+    }
+
+    // Read-only static strings & payloads at +0x400..+0x540
+    rw_segment[gdt_off + 0x400..gdt_off + 0x400 + R5C_PAYLOAD_A_BYTES.len()]
+        .copy_from_slice(R5C_PAYLOAD_A_BYTES);
+    rw_segment[gdt_off + 0x440..gdt_off + 0x440 + R5C_PAYLOAD_B_BYTES.len()]
+        .copy_from_slice(R5C_PAYLOAD_B_BYTES);
+    let s_ok = b"AUTH_NVME_WRITE_OK\n\0";
+    rw_segment[gdt_off + 0x480..gdt_off + 0x480 + s_ok.len()].copy_from_slice(s_ok);
+    let s_denied = b"UNAUTH_NVME_DENIED\n\0";
+    rw_segment[gdt_off + 0x4c0..gdt_off + 0x4c0 + s_denied.len()].copy_from_slice(s_denied);
+    let s_fail = b"R5_COMPOSED_FAIL\n\0";
+    rw_segment[gdt_off + 0x500..gdt_off + 0x500 + s_fail.len()].copy_from_slice(s_fail);
+}
+
+fn emit_r5_composed_pvh_elf64(
+    bridge: &[u8],
+    linked_kernel: &[u8],
+    idt_stubs_off: usize,
+) -> Result<Vec<u8>, CallError> {
+    if bridge.len() > PVH_NOTE_OFFSET_IN_RX {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            "r5-hw-composed bridge overlaps PVH note at 0x0020_0F00",
+        ));
+    }
+    if KERNEL_TEXT_OFFSET_IN_RX + linked_kernel.len() > R5C_RX_LOAD_SIZE {
+        return Err(CallError::new(
+            "E_PURE_OS_LAYOUT",
+            format!(
+                "r5-hw-composed linked kernel ({} B) overflows PT_LOAD[0] ({} B)",
+                linked_kernel.len(),
+                R5C_RX_LOAD_SIZE - KERNEL_TEXT_OFFSET_IN_RX
+            ),
+        ));
+    }
+
+    let mut elf = vec![0u8; R5C_ELF_TOTAL_BYTES];
+
+    // ELF64 Header (64 B)
+    elf[0..4].copy_from_slice(&ELF_MAGIC);
+    elf[4] = ELFCLASS64;
+    elf[5] = ELFDATA2LSB;
+    elf[6] = EV_CURRENT;
+    write_u16_le(&mut elf, 16, ET_EXEC);
+    write_u16_le(&mut elf, 18, EM_X86_64);
+    write_u32_le(&mut elf, 20, 1);
+    write_u64_le(&mut elf, 24, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, 32, 64);
+    write_u64_le(&mut elf, 40, 0);
+    write_u32_le(&mut elf, 48, 0);
+    write_u16_le(&mut elf, 52, 64);
+    write_u16_le(&mut elf, 54, 56);
+    write_u16_le(&mut elf, 56, 3);
+
+    // PHDR 0: PT_LOAD (PF_R | PF_X)
+    let ph0 = 64usize;
+    write_u32_le(&mut elf, ph0, PT_LOAD);
+    write_u32_le(&mut elf, ph0 + 4, PF_R | PF_X);
+    write_u64_le(&mut elf, ph0 + 8, RX_LOAD_FILE_OFFSET);
+    write_u64_le(&mut elf, ph0 + 16, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, ph0 + 24, RX_LOAD_VADDR);
+    write_u64_le(&mut elf, ph0 + 32, R5C_RX_LOAD_SIZE as u64);
+    write_u64_le(&mut elf, ph0 + 40, R5C_RX_LOAD_SIZE as u64);
+    write_u64_le(&mut elf, ph0 + 48, PAGE_SIZE as u64);
+
+    // PHDR 1: PT_LOAD (PF_R | PF_W)
+    let ph1 = ph0 + 56;
+    write_u32_le(&mut elf, ph1, PT_LOAD);
+    write_u32_le(&mut elf, ph1 + 4, PF_R | PF_W);
+    write_u64_le(&mut elf, ph1 + 8, R5C_RW_LOAD_FILE_OFFSET);
+    write_u64_le(&mut elf, ph1 + 16, R5C_RW_LOAD_VADDR);
+    write_u64_le(&mut elf, ph1 + 24, R5C_RW_LOAD_VADDR);
+    write_u64_le(&mut elf, ph1 + 32, R5C_RW_LOAD_FILESZ as u64);
+    write_u64_le(&mut elf, ph1 + 40, R5C_RW_LOAD_MEMSZ as u64);
+    write_u64_le(&mut elf, ph1 + 48, PAGE_SIZE as u64);
+
+    // PHDR 2: PT_NOTE (PF_R) — XEN_ELFNOTE_PHYS32_ENTRY
+    let ph2 = ph1 + 56;
+    write_u32_le(&mut elf, ph2, PT_NOTE);
+    write_u32_le(&mut elf, ph2 + 4, PF_R);
+    write_u64_le(&mut elf, ph2 + 8, PVH_NOTE_FILE_OFFSET);
+    write_u64_le(&mut elf, ph2 + 16, PVH_NOTE_VADDR);
+    write_u64_le(&mut elf, ph2 + 24, PVH_NOTE_VADDR);
+    write_u64_le(&mut elf, ph2 + 32, PVH_NOTE_SIZE as u64);
+    write_u64_le(&mut elf, ph2 + 40, PVH_NOTE_SIZE as u64);
+    write_u64_le(&mut elf, ph2 + 48, 4);
+
+    // PT_LOAD[0] RX payload: 0xCC trap sled + bridge + PVH note + linked CanonicalLinkedPcc root
+    let rx_start = RX_LOAD_FILE_OFFSET as usize;
+    let rx_end = rx_start + R5C_RX_LOAD_SIZE;
+    elf[rx_start..rx_end].fill(0xcc);
+    elf[rx_start..rx_start + bridge.len()].copy_from_slice(bridge);
+
+    let note_off = PVH_NOTE_FILE_OFFSET as usize;
+    write_u32_le(&mut elf, note_off, 4);
+    write_u32_le(&mut elf, note_off + 4, 4);
+    write_u32_le(&mut elf, note_off + 8, XEN_ELFNOTE_PHYS32_ENTRY);
+    elf[note_off + 12..note_off + 16].copy_from_slice(XEN_NOTE_OWNER);
+    write_u32_le(&mut elf, note_off + 16, RX_LOAD_VADDR as u32);
+
+    let kern_off = rx_start + KERNEL_TEXT_OFFSET_IN_RX;
+    elf[kern_off..kern_off + linked_kernel.len()].copy_from_slice(linked_kernel);
+
+    // PT_LOAD[1] RW payload: static 4-level W^X page tables + GDT + 32-vector IDT + RO strings
+    let rw_start = R5C_RW_LOAD_FILE_OFFSET as usize;
+    let rw_end = rw_start + R5C_RW_LOAD_FILESZ;
+    populate_r5_composed_wx_page_tables_gdt_idt(&mut elf[rw_start..rw_end], idt_stubs_off);
+
+    Ok(elf)
+}
+
+/// Build the complete Step 2 Wave 2 `--r5-hw-composed` zero-bypass PVH ELF64 shipping candidate,
+/// verifying it against `noble_pcc::bridge_audit::audit_composed_nvme_bridge`.
+pub fn build_pure_noble_os_r5_composed_image() -> Result<CompiledR5ComposedOsImage, CallError> {
+    let compiled = compile_r5_composed_root_kernel(R5C_OS_STEP_VADDR)?;
+    let (bridge_bytes, pm32_boot_len, runtime_loop_entry_vaddr, idt_stubs_off) =
+        assemble_r5_composed_pvh_bridge()?;
+    let elf_bytes =
+        emit_r5_composed_pvh_elf64(&bridge_bytes, &compiled.linked_text_bytes, idt_stubs_off)?;
+
+    let total_exec_rx_bytes = R5C_RX_LOAD_SIZE as u64;
+    let proven_body_union_bytes: u64 = (compiled.caller_len as u64)
+        + compiled.callees.iter().map(|c| c.byte_len as u64).sum::<u64>();
+    let padding_bytes = total_exec_rx_bytes
+        .saturating_sub(bridge_bytes.len() as u64)
+        .saturating_sub(proven_body_union_bytes);
+    let unverified_rx_bytes = total_exec_rx_bytes.saturating_sub(proven_body_union_bytes);
+    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
+
+    let img = CompiledR5ComposedOsImage {
+        elf_bytes,
+        bridge_bytes,
+        pm32_boot_len,
+        runtime_loop_entry_vaddr,
+        os_step_vaddr: R5C_OS_STEP_VADDR,
+        linked_kernel_bytes: compiled.linked_text_bytes,
+        caller_len: compiled.caller_len,
+        frame_bytes: compiled.frame_bytes,
+        static_stack_bound_bytes: compiled.static_stack_bound_bytes,
+        total_exec_rx_bytes,
+        proven_body_union_bytes,
+        padding_bytes,
+        unverified_rx_bytes,
+        raw_linked_text_blake3: compiled.raw_linked_text_blake3,
+        linked_text_blake3: compiled.linked_text_blake3,
+        elf_blake3,
+        callees: compiled.callees,
+    };
+
+    // Fail-closed strict bridge audit (`noble_pcc::bridge_audit::audit_composed_nvme_bridge`)!
+    let spec = img.bridge_audit_spec();
+    let audit = noble_pcc::bridge_audit::audit_composed_nvme_bridge(&img.elf_bytes, &spec)
+        .map_err(|e| CallError::new("E_PURE_OS_R5_COMPOSED_BRIDGE_AUDIT", e.to_string()))?;
+    if audit.bridge_to_nonroot_subsystem_edges() != 0 {
+        return Err(CallError::new(
+            "E_PURE_OS_R5_COMPOSED_BYPASS",
+            "bridge contains direct call to non-root subsystem",
+        ));
+    }
+    if audit.unverified_rx_bytes() != img.unverified_rx_bytes {
+        return Err(CallError::new(
+            "E_PURE_OS_R5_COMPOSED_RX_MISMATCH",
+            format!(
+                "measured unverified_rx_bytes ({}) != bridge_audit ({})",
+                img.unverified_rx_bytes,
+                audit.unverified_rx_bytes()
+            ),
+        ));
+    }
+
+    Ok(img)
+}
+
+/// Build and write the standalone Step 2 Wave 2 (`--r5-hw-composed`) zero-bypass PVH ELF64 image
+/// to disk and return its structured build receipt.
+pub fn run_build_pure_noble_os_r5_composed(
+    args: &BuildPureNobleOsArgs,
+) -> Result<R5ComposedOsBuildReceipt, CallError> {
+    let img = build_pure_noble_os_r5_composed_image()?;
+    if let Some(parent) = args.output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                CallError::new(
+                    "E_PURE_OS_IO",
+                    format!("failed creating output dir `{}`: {e}", parent.display()),
+                )
+            })?;
+        }
+    }
+    std::fs::write(&args.output_path, &img.elf_bytes).map_err(|e| {
+        CallError::new(
+            "E_PURE_OS_IO",
+            format!(
+                "failed writing r5-hw-composed PVH ELF `{}`: {e}",
+                args.output_path.display()
+            ),
+        )
+    })?;
+
+    Ok(R5ComposedOsBuildReceipt {
+        schema: "noble-pure-os-r5-composed-build/v1".to_string(),
+        status: "ok".to_string(),
+        built: true,
+        output_path: args.output_path.display().to_string(),
+        elf_bytes: img.elf_bytes.len(),
+        elf_blake3: img.elf_blake3,
+        bridge_bytes: img.bridge_bytes.len(),
+        pm32_boot_len: img.pm32_boot_len,
+        runtime_loop_entry_vaddr_hex: format!("0x{:08x}", img.runtime_loop_entry_vaddr),
+        os_step_vaddr_hex: format!("0x{:08x}", img.os_step_vaddr),
+        pml4_vaddr_hex: format!("0x{R5C_PML4_VADDR:08x}"),
+        stack_guard_vaddr_hex: format!("0x{R5C_STACK_GUARD_VADDR:08x}"),
+        stack_top_vaddr_hex: format!("0x{R5C_STACK_TOP_VADDR:08x}"),
+        caller_len: img.caller_len,
+        linked_kernel_len: img.linked_kernel_bytes.len(),
+        frame_bytes: img.frame_bytes,
+        static_stack_bound_bytes: img.static_stack_bound_bytes,
+        total_exec_rx_bytes: img.total_exec_rx_bytes,
+        proven_body_union_bytes: img.proven_body_union_bytes,
+        padding_bytes: img.padding_bytes,
+        unverified_rx_bytes: img.unverified_rx_bytes,
+        raw_linked_text_blake3: img.raw_linked_text_blake3,
+        linked_text_blake3: img.linked_text_blake3,
+        wx_enforced: true,
+        zero_wx_segments: true,
+        stack_guard_unmapped: true,
+        callees: img.callees,
+    })
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -10574,6 +11870,514 @@ mod tests {
                 !code_only.contains(forbidden),
                 "TCB VIOLATION: untrusted pure_noble_os.rs must NEVER contain `{forbidden}`!"
             );
+        }
+    }
+
+    #[test]
+    fn r5_composed_leaves_pass_os_roles_and_derive_v2_sw_import_ids() {
+        use noble_ssa::os_roles::{
+            check_os_node, CheckedNodeRoleKind, ExactImportCatalog, NodeRole, ParamRole,
+            ProfileNodeRule,
+        };
+
+        let bundle =
+            build_r5_composed_role_policy_bundle().expect("derive r5 composed role policy bundle");
+        println!("CAP_IMPORT_ID={}", bundle.cap_import_id.to_hex());
+        println!("GPU_IMPORT_ID={}", bundle.gpu_import_id.to_hex());
+        println!(
+            "NVME_BOOT_INIT_IMPORT_ID={}",
+            bundle.nvme_boot_init_import_id.to_hex()
+        );
+        println!(
+            "NVME_QUEUE_V2_IMPORT_ID={}",
+            bundle.nvme_queue_v2_import_id.to_hex()
+        );
+
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let empty_catalog = ExactImportCatalog::new();
+
+        // Check `os_nvme_boot_init.nssa` as Primitive owning `nvme_state`.
+        let boot_init_prog =
+            parse_store_world_ssa(OS_NVME_BOOT_INIT_SSA, &reg).expect("parse os_nvme_boot_init");
+        let boot_init_rule = ProfileNodeRule {
+            node_name: "os_nvme_boot_init_exec".to_string(),
+            role: NodeRole::Primitive {
+                authority_id: "nvme_queue_authority".to_string(),
+                exclusive_state_region: bundle.nvme_spec.clone(),
+                allows_mmio_volatile: false,
+                allowed_imports: Vec::new(),
+                exported_permit_kind: None,
+            },
+            param_roles: vec![
+                ParamRole::ProtectedRegion(bundle.nvme_spec.clone()),
+                ParamRole::ScratchBuffer {
+                    len_bytes: 128,
+                    writable: true,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+            ],
+            allow_pure_builtins: false,
+        };
+        let checked_bi = check_os_node(&boot_init_prog, &boot_init_rule, &empty_catalog)
+            .expect("os_nvme_boot_init MUST pass os_roles::check_os_node");
+        assert_eq!(checked_bi.role_kind(), CheckedNodeRoleKind::Primitive);
+
+        // Check `os_nvme_queue_v2.nssa` as Primitive owning `nvme_state`.
+        let nvme_v2_prog =
+            parse_store_world_ssa(OS_NVME_QUEUE_V2_SSA, &reg).expect("parse os_nvme_queue_v2");
+        let nvme_v2_rule = ProfileNodeRule {
+            node_name: "os_nvme_queue_v2_exec".to_string(),
+            role: NodeRole::Primitive {
+                authority_id: "nvme_queue_authority".to_string(),
+                exclusive_state_region: bundle.nvme_spec.clone(),
+                allows_mmio_volatile: false,
+                allowed_imports: Vec::new(),
+                exported_permit_kind: None,
+            },
+            param_roles: vec![
+                ParamRole::ProtectedRegion(bundle.nvme_spec.clone()),
+                ParamRole::ScratchBuffer {
+                    len_bytes: 128,
+                    writable: true,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+            ],
+            allow_pure_builtins: false,
+        };
+        let checked_nvme = check_os_node(&nvme_v2_prog, &nvme_v2_rule, &empty_catalog)
+            .expect("os_nvme_queue_v2 MUST pass os_roles::check_os_node");
+        assert_eq!(checked_nvme.role_kind(), CheckedNodeRoleKind::Primitive);
+
+        // Compile `os_step_root_nvme_auth_v2.nssa` in `CanonicalLinkedPcc` with all 4 v2 `SwImportId`s!
+        let compiled = compile_r5_composed_root_kernel(KERNEL_TEXT_VADDR)
+            .expect("compile os_step_root_nvme_auth_v2 in CanonicalLinkedPcc");
+        println!(
+            "COMPOSED_ROOT: caller_len={} linked_len={} frame_bytes={} static_stack_bound={}",
+            compiled.caller_len,
+            compiled.linked_text_bytes.len(),
+            compiled.frame_bytes,
+            compiled.static_stack_bound_bytes
+        );
+        for c in &compiled.callees {
+            println!(
+                "  CALLEE: {} ({}) off={} len={} vaddr=0x{:x}",
+                c.name, c.fn_name, c.target_offset_in_linked, c.byte_len, c.vaddr
+            );
+        }
+        assert_eq!(compiled.callees.len(), 4);
+
+        // Verify `os_step_root_nvme_auth_v2.nssa` against `os_roles::check_os_node` via
+        // `ExactImportCatalog` derived strictly from `SwImportRolePolicy`!
+        use noble_ssa::nssa_store_world_ir::parse_store_world_ssa_with_exact_imports;
+        use noble_ssa::os_roles::{
+            ArenaSubregion, ArenaSubregionKind, EventDispatchSpec, E_OS_FORGED_PERMIT,
+            E_OS_PERMIT_REQUEST_MISMATCH,
+        };
+        let cap_prog = parse_store_world_ssa(OS_CAP_ARENA_SSA, &reg).expect("parse cap");
+        let gpu_prog = parse_store_world_ssa(OS_GPU_COMPOSITOR_AUTH_SSA, &reg).expect("parse gpu");
+        let mut catalog = ExactImportCatalog::new();
+        for (prog, label) in [
+            (&cap_prog, "os_cap_arena_exec"),
+            (&gpu_prog, "os_gpu_compositor_auth_exec"),
+            (&boot_init_prog, "os_nvme_boot_init_exec"),
+            (&nvme_v2_prog, "os_nvme_queue_v2_exec"),
+        ] {
+            let p_b3 = noble_ssa::nssa_store_world_ir::compute_portable_store_world_prog_blake3(
+                prog,
+            )
+            .expect("portable hash");
+            let binding = bundle
+                .role_policy
+                .binding_for_portable_prog(&p_b3)
+                .expect("policy must contain child");
+            let (_id, contract, effects) =
+                derive_sw_import_id_with_role_binding(prog, binding).expect("derive id");
+            catalog
+                .register(label, prog, contract, effects)
+                .expect("register into ExactImportCatalog");
+        }
+
+        let root_rule = ProfileNodeRule {
+            node_name: "os_step_root_nvme_auth_exec".to_string(),
+            role: NodeRole::Root {
+                entry_event_dispatch: EventDispatchSpec {
+                    event_arg_idx: 2,
+                    required_event_ids: vec![0, 1, 2, 3],
+                },
+                allowed_imports: vec![
+                    bundle.cap_import_id,
+                    bundle.gpu_import_id,
+                    bundle.nvme_boot_init_import_id,
+                    bundle.nvme_queue_v2_import_id,
+                ],
+                required_services: vec![
+                    bundle.cap_import_id,
+                    bundle.gpu_import_id,
+                    bundle.nvme_boot_init_import_id,
+                    bundle.nvme_queue_v2_import_id,
+                ],
+            },
+            param_roles: vec![
+                ParamRole::WorldArena {
+                    len_bytes: 16384,
+                    subregions: vec![
+                        ArenaSubregion {
+                            start_offset: 0,
+                            len_bytes: 2048,
+                            kind: ArenaSubregionKind::Protected(bundle.cap_spec.clone()),
+                        },
+                        ArenaSubregion {
+                            start_offset: 2048,
+                            len_bytes: 2048,
+                            kind: ArenaSubregionKind::Scratch { writable: true },
+                        },
+                        ArenaSubregion {
+                            start_offset: 4096,
+                            len_bytes: 4096,
+                            kind: ArenaSubregionKind::Protected(bundle.gpu_spec.clone()),
+                        },
+                        ArenaSubregion {
+                            start_offset: 8192,
+                            len_bytes: 4096,
+                            kind: ArenaSubregionKind::Protected(bundle.nvme_spec.clone()),
+                        },
+                    ],
+                },
+                ParamRole::ScratchBuffer {
+                    len_bytes: 128,
+                    writable: true,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+            ],
+            allow_pure_builtins: false,
+        };
+
+        let root_prog = parse_store_world_ssa_with_exact_imports(
+            OS_STEP_ROOT_NVME_AUTH_V2_SSA,
+            &reg,
+            &catalog,
+        )
+        .expect("parse os_step_root_nvme_auth_v2 with exact imports");
+        let checked_root = check_os_node(&root_prog, &root_rule, &catalog)
+            .expect("os_step_root_nvme_auth_v2 MUST pass os_roles::check_os_node");
+        assert_eq!(checked_root.role_kind(), CheckedNodeRoleKind::Root);
+        assert_eq!(checked_root.consumed_permits().len(), 1);
+
+        // Negative control 1: forging permit via MINT (op=1) instead of CHECK (op=2) MUST fail closed!
+        let bad_mint_src = OS_STEP_ROOT_NVME_AUTH_V2_SSA.replace(
+            &format!(
+                "%n_auth_rc = call_sw @os_cap_arena_exec#{}(%p_cap, %io, %c2, %c0)",
+                bundle.cap_import_id.to_hex()
+            ),
+            &format!(
+                "%n_auth_rc = call_sw @os_cap_arena_exec#{}(%p_cap, %io, %c1, %c0)",
+                bundle.cap_import_id.to_hex()
+            ),
+        );
+        let bad_mint_prog =
+            parse_store_world_ssa_with_exact_imports(&bad_mint_src, &reg, &catalog)
+                .expect("parse bad mint");
+        let err_mint = check_os_node(&bad_mint_prog, &root_rule, &catalog)
+            .expect_err("forged MINT permit MUST be rejected");
+        assert_eq!(err_mint.code(), E_OS_FORGED_PERMIT);
+
+        // Negative control 2: TOCTOU mutation of %io between CHECK and sink MUST fail closed!
+        let bad_toctou_src = OS_STEP_ROOT_NVME_AUTH_V2_SSA.replace(
+            &format!(
+                "%nvme_rc = call_sw @os_nvme_queue_v2_exec#{}(%p_nvme, %io, %req_sub_op, %n_auth_rc)",
+                bundle.nvme_queue_v2_import_id.to_hex()
+            ),
+            &format!(
+                "buf.store.u64 %io, %c32, %c1\n                %nvme_rc = call_sw @os_nvme_queue_v2_exec#{}(%p_nvme, %io, %req_sub_op, %n_auth_rc)",
+                bundle.nvme_queue_v2_import_id.to_hex()
+            ),
+        );
+        let bad_toctou_prog =
+            parse_store_world_ssa_with_exact_imports(&bad_toctou_src, &reg, &catalog)
+                .expect("parse bad toctou");
+        let err_toctou = check_os_node(&bad_toctou_prog, &root_rule, &catalog)
+            .expect_err("TOCTOU write to %io between CHECK and NVMe sink MUST be rejected");
+        assert_eq!(err_toctou.code(), E_OS_PERMIT_REQUEST_MISMATCH);
+    }
+
+    #[test]
+    fn builds_and_audits_r5_hw_composed_pvh_elf() {
+        let img = build_pure_noble_os_r5_composed_image()
+            .expect("--r5-hw-composed PVH ELF MUST build and pass audit_composed_nvme_bridge");
+        let spec = img.bridge_audit_spec();
+        let audit = noble_pcc::bridge_audit::audit_composed_nvme_bridge(&img.elf_bytes, &spec)
+            .expect("audit_composed_nvme_bridge MUST succeed");
+        println!(
+            "R5_COMPOSED_ELF: elf_bytes={} bridge_bytes={} pm32_boot_len={} rt_entry=0x{:x} total_rx={} proven_body={} padding={} unverified_rx={} submit_tx={} poll_tx={} nonroot_edges={}",
+            img.elf_bytes.len(),
+            img.bridge_bytes.len(),
+            img.pm32_boot_len,
+            img.runtime_loop_entry_vaddr,
+            img.total_exec_rx_bytes,
+            img.proven_body_union_bytes,
+            img.padding_bytes,
+            img.unverified_rx_bytes,
+            audit.verified_submit_tx_count(),
+            audit.verified_poll_tx_count(),
+            audit.bridge_to_nonroot_subsystem_edges(),
+        );
+        assert!(img.bridge_bytes.len() <= PVH_NOTE_OFFSET_IN_RX);
+        assert_eq!(audit.bridge_to_nonroot_subsystem_edges(), 0);
+        assert!(audit.boot_mmio_mapper_audited());
+        assert!(audit.boot_region_unreachable_from_runtime());
+        assert_eq!(audit.verified_submit_tx_count(), 1);
+        assert_eq!(audit.verified_poll_tx_count(), 1);
+        assert_eq!(audit.proven_body_bytes(), img.proven_body_union_bytes);
+        assert_eq!(audit.unverified_rx_bytes(), img.unverified_rx_bytes);
+        assert!(
+            img.unverified_rx_bytes < 58_007,
+            "unverified_rx_bytes ({}) MUST be strictly < 58,007 B predecessor ceiling!",
+            img.unverified_rx_bytes
+        );
+    }
+
+    #[test]
+    fn r5_composed_root_matches_all_16_frozen_dossier_oracle_vectors() {
+        use std::collections::BTreeMap;
+        use crate::store_world_emit::eval_store_world_ssa_with_link_inputs;
+
+        let dossier_json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json"
+        ))
+        .expect("parse frozen r5-composed-auth-nvme dossier");
+        let vectors = dossier_json["dossier"]["oracle_vectors"]
+            .as_array()
+            .expect("oracle_vectors array");
+        assert_eq!(vectors.len(), 16);
+
+        let bundle = build_r5_composed_role_policy_bundle().expect("role policy bundle");
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let mut link_table = SwLinkInputTable::new();
+        let mut child_asts: BTreeMap<String, noble_ssa::nssa_store_world_ir::StoreWorldSsaProgram> =
+            BTreeMap::new();
+
+        for (src, import_id) in [
+            (OS_CAP_ARENA_SSA, bundle.cap_import_id),
+            (OS_GPU_COMPOSITOR_AUTH_SSA, bundle.gpu_import_id),
+            (OS_NVME_BOOT_INIT_SSA, bundle.nvme_boot_init_import_id),
+            (OS_NVME_QUEUE_V2_SSA, bundle.nvme_queue_v2_import_id),
+        ] {
+            let parsed = parse_store_world_ssa(src, &reg).expect("parse child");
+            let art = compile_store_world_ssa_to_linked_elf(src, None).expect("compile child");
+            let import_b3 = Blake3Hex::parse(&import_id.to_hex()).expect("hex");
+            let link_in = SwLinkCalleeInput::from_untrusted_compiled(UntrustedSwLinkSpec {
+                parsed_prog: &parsed,
+                text_bytes: art.linked_text_bytes,
+                body_subranges: vec![CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: art.linked_text_len as u64,
+                }],
+                callee_target_offsets: Vec::new(),
+                import_id_hex: Some(import_b3),
+            })
+            .expect("link_in");
+            child_asts.insert(art.raw_linked_text_blake3.clone(), parsed.clone());
+            child_asts.insert(import_id.to_hex(), parsed);
+            link_table.register(link_in).expect("register child");
+        }
+
+        let write_u64_mem = |mem: &mut BTreeMap<u64, u8>, addr: u64, val: u64| {
+            for (i, b) in val.to_le_bytes().into_iter().enumerate() {
+                mem.insert(addr + i as u64, b);
+            }
+        };
+        let write_u16_mem = |mem: &mut BTreeMap<u64, u8>, addr: u64, val: u16| {
+            for (i, b) in val.to_le_bytes().into_iter().enumerate() {
+                mem.insert(addr + i as u64, b);
+            }
+        };
+        let read_u64_mem = |mem: &BTreeMap<u64, u8>, addr: u64| -> u64 {
+            let mut buf = [0u8; 8];
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = mem.get(&(addr + i as u64)).copied().unwrap_or(0);
+            }
+            u64::from_le_bytes(buf)
+        };
+        let read_u32_mem = |mem: &BTreeMap<u64, u8>, addr: u64| -> u32 {
+            let mut buf = [0u8; 4];
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = mem.get(&(addr + i as u64)).copied().unwrap_or(0);
+            }
+            u32::from_le_bytes(buf)
+        };
+        let snap = |mem: &BTreeMap<u64, u8>, base: u64, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| mem.get(&(base + i as u64)).copied().unwrap_or(0))
+                .collect()
+        };
+
+        let world_base: u64 = 0x10_0000;
+        let io_base: u64 = 0x20_0000;
+        let nvme_base: u64 = world_base + 8192;
+        let meta_base: u64 = world_base + 2240;
+
+        for vec_obj in vectors {
+            let name = vec_obj["name"].as_str().expect("name");
+            let inp = &vec_obj["input"];
+            let exp = &vec_obj["expected"];
+
+            let mut mem: BTreeMap<u64, u8> = BTreeMap::new();
+            let booted = inp["booted"].as_bool().unwrap();
+            let event = inp["event"].as_u64().unwrap();
+            let sub_op = inp["sub_op"].as_u64().unwrap();
+            let cap_live = inp["cap_live"].as_bool().unwrap();
+            let cap_revoked = inp["cap_revoked"].as_bool().unwrap();
+            let cap_slot_valid = inp["cap_slot_valid"].as_bool().unwrap();
+            let cap_epoch = inp["cap_epoch"].as_u64().unwrap();
+            let req_epoch = inp["req_epoch"].as_u64().unwrap();
+            let cap_scheme = inp["cap_scheme"].as_u64().unwrap();
+            let cap_rights = inp["cap_rights"].as_u64().unwrap();
+            let opcode = inp["opcode"].as_u64().unwrap();
+            let nsid: u64 = inp["nsid"].as_str().unwrap().parse().unwrap();
+            let slba: u64 = inp["slba"].as_str().unwrap().parse().unwrap();
+            let nlb: u64 = inp["nlb"].as_str().unwrap().parse().unwrap();
+            let prp1: u64 = inp["prp1"].as_str().unwrap().parse().unwrap();
+            let max_lba: u64 = inp["max_lba"].as_str().unwrap().parse().unwrap();
+            let sq_tail: u64 = inp["sq_tail"].as_str().unwrap().parse().unwrap();
+            let cq_head: u64 = inp["cq_head"].as_str().unwrap().parse().unwrap();
+            let cq_phase: u64 = inp["cq_phase"].as_str().unwrap().parse().unwrap();
+            let submitted: u64 = inp["submitted"].as_str().unwrap().parse().unwrap();
+            let completed: u64 = inp["completed"].as_str().unwrap().parse().unwrap();
+            let cqe_status: u16 = inp["cqe_status"].as_str().unwrap().parse().unwrap();
+
+            // Set booted flag in root_meta[0]
+            write_u64_mem(&mut mem, meta_base, u64::from(booted));
+
+            // Populate cap_arena slot 0 at world + 64
+            let slot_idx: u64 = if cap_slot_valid { 0 } else { 99 };
+            if cap_slot_valid {
+                let in_use = u64::from(cap_live && !cap_revoked);
+                write_u64_mem(&mut mem, world_base + 64, in_use);
+                write_u64_mem(&mut mem, world_base + 72, cap_scheme);
+                write_u64_mem(&mut mem, world_base + 80, cap_rights);
+                write_u64_mem(&mut mem, world_base + 88, cap_epoch);
+            }
+
+            // Populate nvme_state header at world + 8192
+            write_u64_mem(&mut mem, nvme_base, 16); // qsize
+            write_u64_mem(&mut mem, nvme_base + 8, sq_tail);
+            write_u64_mem(&mut mem, nvme_base + 16, cq_head);
+            write_u64_mem(&mut mem, nvme_base + 24, cq_phase);
+            write_u64_mem(&mut mem, nvme_base + 32, max_lba);
+            write_u64_mem(&mut mem, nvme_base + 40, submitted);
+            write_u64_mem(&mut mem, nvme_base + 48, completed);
+            // Pre-root 16B CQE ingress slot at 1088 + 16*(cq_head & 15)
+            let cqe_off = 1088 + 16 * (cq_head & 15);
+            write_u16_mem(&mut mem, nvme_base + cqe_off + 14, cqe_status);
+
+            let nvme_before = snap(&mem, nvme_base, 1344);
+
+            // Populate unified 128B io mailbox
+            write_u64_mem(&mut mem, io_base, slot_idx);
+            write_u64_mem(&mut mem, io_base + 8, req_epoch);
+            write_u64_mem(&mut mem, io_base + 24, sub_op);
+            write_u64_mem(&mut mem, io_base + 32, opcode);
+            write_u64_mem(&mut mem, io_base + 40, nsid);
+            write_u64_mem(&mut mem, io_base + 48, slba);
+            write_u64_mem(&mut mem, io_base + 56, nlb);
+            write_u64_mem(&mut mem, io_base + 64, prp1);
+
+            let rc = eval_store_world_ssa_with_link_inputs(
+                OS_STEP_ROOT_NVME_AUTH_V2_SSA,
+                [world_base, io_base, event, 0],
+                &mut mem,
+                &link_table,
+                &child_asts,
+            )
+            .unwrap_or_else(|e| panic!("eval failed on vector `{name}`: {e}"));
+
+            let exp_rc = exp["rc"].as_i64().unwrap();
+            assert_eq!(rc as i64, exp_rc, "vector `{name}` rc mismatch");
+
+            let exp_st = &exp["state"];
+            assert_eq!(
+                read_u64_mem(&mem, nvme_base + 8),
+                exp_st["sq_tail"].as_str().unwrap().parse::<u64>().unwrap(),
+                "vector `{name}` sq_tail mismatch"
+            );
+            assert_eq!(
+                read_u64_mem(&mem, nvme_base + 16),
+                exp_st["cq_head"].as_str().unwrap().parse::<u64>().unwrap(),
+                "vector `{name}` cq_head mismatch"
+            );
+            assert_eq!(
+                read_u64_mem(&mem, nvme_base + 24),
+                exp_st["cq_phase"].as_str().unwrap().parse::<u64>().unwrap(),
+                "vector `{name}` cq_phase mismatch"
+            );
+            assert_eq!(
+                read_u64_mem(&mem, nvme_base + 40),
+                exp_st["submitted"].as_str().unwrap().parse::<u64>().unwrap(),
+                "vector `{name}` submitted mismatch"
+            );
+            assert_eq!(
+                read_u64_mem(&mem, nvme_base + 48),
+                exp_st["completed"].as_str().unwrap().parse::<u64>().unwrap(),
+                "vector `{name}` completed mismatch"
+            );
+
+            if exp["root_nvme_write_footprint"]["kind"].as_str().unwrap() == "none" {
+                assert_eq!(
+                    snap(&mem, nvme_base, 1344),
+                    nvme_before,
+                    "vector `{name}` MUST preserve nvme_state identically from root entry!"
+                );
+            }
+            if let Some(sqe) = exp_st["sqe"].as_object() {
+                let slot: u64 = sqe["slot"].as_str().unwrap().parse().unwrap();
+                let sqe_addr = nvme_base + 64 + 64 * slot;
+                assert_eq!(
+                    u64::from(read_u32_mem(&mem, sqe_addr)),
+                    sqe["cdw0"].as_str().unwrap().parse::<u64>().unwrap(),
+                    "vector `{name}` sqe.cdw0 mismatch"
+                );
+                assert_eq!(
+                    u64::from(read_u32_mem(&mem, sqe_addr + 4)),
+                    sqe["nsid"].as_str().unwrap().parse::<u64>().unwrap(),
+                    "vector `{name}` sqe.nsid mismatch"
+                );
+                assert_eq!(
+                    read_u64_mem(&mem, sqe_addr + 24),
+                    sqe["prp1"].as_str().unwrap().parse::<u64>().unwrap(),
+                    "vector `{name}` sqe.prp1 mismatch"
+                );
+                assert_eq!(
+                    read_u64_mem(&mem, sqe_addr + 40),
+                    sqe["slba"].as_str().unwrap().parse::<u64>().unwrap(),
+                    "vector `{name}` sqe.slba mismatch"
+                );
+                assert_eq!(
+                    u64::from(read_u32_mem(&mem, sqe_addr + 48)),
+                    sqe["cdw12"].as_str().unwrap().parse::<u64>().unwrap(),
+                    "vector `{name}` sqe.cdw12 mismatch"
+                );
+            }
         }
     }
 }

@@ -52,7 +52,8 @@ use noble_lower::nssa_call_ir::{
 use noble_lower::nssa_merkle::hash_nssa_source;
 use noble_lower::nssa_module::lower_nssa_module_to_llvm;
 use noble_lower::pure_noble_os::{
-    run_build_pure_noble_os, run_build_pure_noble_os_r5_hw, BuildPureNobleOsArgs,
+    run_build_pure_noble_os, run_build_pure_noble_os_r5_composed, run_build_pure_noble_os_r5_hw,
+    BuildPureNobleOsArgs,
 };
 use noble_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
 use noble_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
@@ -2812,6 +2813,30 @@ fn main() {
             }
         };
         let pure_args = BuildPureNobleOsArgs { output_path };
+        if cli_has_flag(rest, "--r5-hw-composed") {
+            match run_build_pure_noble_os_r5_composed(&pure_args) {
+                Ok(receipt) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "rejected",
+                            "built": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         let res = if cli_has_flag(rest, "--r5-hw") {
             run_build_pure_noble_os_r5_hw(&pure_args)
         } else {

@@ -1,0 +1,62 @@
+// Step 2 Wave 2: One-Shot NVMe Protected Sub-Arena Boot Initializer (`os_nvme_boot_init_exec`).
+//
+// Owns the one-shot `event == 0` initialization of protected NVMe sub-arena `world[8192..12288)`
+// so the composed root (`os_step_root_nvme_auth_exec`) performs ZERO direct writes to
+// `[8192..12288)` (passing strict `os_roles::check_os_node` protected-region isolation).
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (zero Clang/LLVM)
+// and independently verified down to exact loader-view bytes by `noble-pcc verify-store-world-pcc`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %nvme    : u8* (4096 B, writable — protected `nvme_state` sub-arena)
+//   rsi = %io      : u8* ( 128 B, writable — shared mailbox, untouched)
+//   rdx = %qsize   : i64 (queue depth; 0 defaults to 16)
+//   rcx = %max_lba : i64 (namespace LBA capacity; 0 defaults to 2048)
+//   rax = result   : i64 (0 = OK)
+//
+// Initializes the 64-byte NVMe state header at `%nvme[0..64)`:
+//   [ 0.. 8) qsize     = eff_qsize (16)
+//   [ 8..16) sq_tail   = 0
+//   [16..24) cq_head   = 0
+//   [24..32) cq_phase  = 1
+//   [32..40) max_lba   = eff_max_lba (2048 or %max_lba)
+//   [40..48) submitted = 0
+//   [48..56) completed = 0
+//   [56..64) reserved  = 0
+@pre writable_const 0 4096
+@pre writable_const 1 128
+fn os_nvme_boot_init_exec(buf.u8 %nvme, buf.u8 %io, %qsize: i64, %max_lba: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c2048 = const 2048
+
+  let mut %eff_qsize = copy %c16
+  if %qsize {
+    %eff_qsize = copy %qsize
+  } else {
+  }
+
+  let mut %eff_max_lba = copy %c2048
+  if %max_lba {
+    %eff_max_lba = copy %max_lba
+  } else {
+  }
+
+  buf.store.u64 %nvme, %c0, %eff_qsize
+  buf.store.u64 %nvme, %c8, %c0
+  buf.store.u64 %nvme, %c16, %c0
+  buf.store.u64 %nvme, %c24, %c1
+  buf.store.u64 %nvme, %c32, %eff_max_lba
+  buf.store.u64 %nvme, %c40, %c0
+  buf.store.u64 %nvme, %c48, %c0
+  buf.store.u64 %nvme, %c56, %c0
+
+  ret %c0
+}

@@ -182,8 +182,8 @@ if [[ "${ERROR_COUNT}" != "0" ]]; then
     exit 1
 fi
 
-if [[ "${VERIFIED_COUNT}" -lt 369 ]]; then
-    echo "ERROR: Verus verified ${VERIFIED_COUNT} items (expected >= 369)" >&2
+if [[ "${VERIFIED_COUNT}" -lt 370 ]]; then
+    echo "ERROR: Verus verified ${VERIFIED_COUNT} items (expected >= 370)" >&2
     exit 1
 fi
 
@@ -246,6 +246,7 @@ REQUIRED_FUNCS=(
     "lib::pvh_pt_audit::lemma_exec_byte_in_exec_pages"
     "lib::pvh_pt_audit::lemma_valid_layout_exec_pages_disjoint_from_guard"
     "lib::pvh_pt_audit::lemma_r5_boot_layout_valid"
+    "lib::pvh_pt_audit::lemma_r5_composed_boot_layout_valid"
     "lib::pvh_pt_audit::lemma_r5_boot_layout_equiv_r5_exec"
 )
 

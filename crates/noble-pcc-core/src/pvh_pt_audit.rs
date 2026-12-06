@@ -82,6 +82,66 @@ pub const R5_GPU_VADDR: u64 = 0x0020_e000;
 pub const R5_GPU_LEN: u64 = 4_070;
 
 // ============================================================================
+// Step 2 Wave 2 `--r5-hw-composed` Boot Profile Constants (Exact Measured Map)
+// ============================================================================
+
+/// Fixed `--r5-hw-composed` 32-bit/64-bit PVH physical & virtual boot entry (`RX_LOAD_VADDR`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_BOOT_ENTRY: u64 = 0x0020_0000;
+
+/// Fixed `--r5-hw-composed` root PML4 physical & virtual address (`R5C_PML4_VADDR`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_PML4_VADDR: u64 = 0x0020_5000;
+
+/// Fixed `--r5-hw-composed` unmapped hardware stack guard page (`R5C_STACK_GUARD_VADDR`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_GUARD_VADDR: u64 = 0x0021_a000;
+
+/// Fixed `--r5-hw-composed` `PT_LOAD[0]` RX page count (`0x0020_0000..0x0020_5000`, 5 × 4 KiB).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_RX_PAGE_COUNT: u64 = 5;
+
+/// Fixed `--r5-hw-composed` `os_step_root_nvme_auth_exec` caller VA (`R5C_OS_STEP_VADDR`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_ROOT_VADDR: u64 = 0x0020_1000;
+
+/// Fixed `--r5-hw-composed` `os_step_root_nvme_auth_exec` caller body length (`CanonicalLinkedPcc`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_ROOT_CALLER_LEN: u64 = 2_966;
+
+/// Fixed `--r5-hw-composed` `os_nvme_boot_init_exec` VA inside linked root.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_NVME_BOOT_INIT_VADDR: u64 = 0x0020_1ba0;
+
+/// Fixed `--r5-hw-composed` `os_nvme_boot_init_exec` exact byte length.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_NVME_BOOT_INIT_LEN: u64 = 569;
+
+/// Fixed `--r5-hw-composed` `os_cap_arena_exec` VA inside linked root.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_CAP_ARENA_VADDR: u64 = 0x0020_1de0;
+
+/// Fixed `--r5-hw-composed` `os_cap_arena_exec` exact byte length.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_CAP_ARENA_LEN: u64 = 2_727;
+
+/// Fixed `--r5-hw-composed` `os_gpu_compositor_auth_exec` VA inside linked root.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_GPU_AUTH_VADDR: u64 = 0x0020_2890;
+
+/// Fixed `--r5-hw-composed` `os_gpu_compositor_auth_exec` exact byte length.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_GPU_AUTH_LEN: u64 = 4_072;
+
+/// Fixed `--r5-hw-composed` `os_nvme_queue_v2_exec` VA inside linked root.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_NVME_QUEUE_V2_VADDR: u64 = 0x0020_3880;
+
+/// Fixed `--r5-hw-composed` `os_nvme_queue_v2_exec` exact byte length.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_NVME_QUEUE_V2_LEN: u64 = 3_523;
+
+// ============================================================================
 // ELF64 & Xen PVH Note Constants
 // ============================================================================
 
@@ -226,6 +286,45 @@ pub const R5_BOOT_LAYOUT: StaticPvhBootLayout = StaticPvhBootLayout {
             end_vaddr: R5_GPU_VADDR + R5_GPU_LEN,
         },
         EMPTY_EXEC_INTERVAL,
+        EMPTY_EXEC_INTERVAL,
+        EMPTY_EXEC_INTERVAL,
+    ],
+};
+
+/// Compiled-in [`StaticPvhBootLayout`] pinning the exact measured Step 2 Wave 2
+/// `--r5-hw-composed` shipping PVH boot image (Page 0 hardware bridge + all 5 exact
+/// non-padding certified bodies inside the `CanonicalLinkedPcc` root).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_COMPOSED_BOOT_LAYOUT: StaticPvhBootLayout = StaticPvhBootLayout {
+    entry_vaddr: R5_COMPOSED_BOOT_ENTRY,
+    pml4_vaddr: R5_COMPOSED_PML4_VADDR,
+    guard_vaddr: R5_COMPOSED_GUARD_VADDR,
+    active_exec_count: 6,
+    exec_intervals: [
+        ExecInterval {
+            start_vaddr: R5_COMPOSED_BOOT_ENTRY,
+            end_vaddr: R5_COMPOSED_BOOT_ENTRY + PAGE_SIZE,
+        },
+        ExecInterval {
+            start_vaddr: R5_COMPOSED_ROOT_VADDR,
+            end_vaddr: R5_COMPOSED_ROOT_VADDR + R5_COMPOSED_ROOT_CALLER_LEN,
+        },
+        ExecInterval {
+            start_vaddr: R5_COMPOSED_NVME_BOOT_INIT_VADDR,
+            end_vaddr: R5_COMPOSED_NVME_BOOT_INIT_VADDR + R5_COMPOSED_NVME_BOOT_INIT_LEN,
+        },
+        ExecInterval {
+            start_vaddr: R5_COMPOSED_CAP_ARENA_VADDR,
+            end_vaddr: R5_COMPOSED_CAP_ARENA_VADDR + R5_COMPOSED_CAP_ARENA_LEN,
+        },
+        ExecInterval {
+            start_vaddr: R5_COMPOSED_GPU_AUTH_VADDR,
+            end_vaddr: R5_COMPOSED_GPU_AUTH_VADDR + R5_COMPOSED_GPU_AUTH_LEN,
+        },
+        ExecInterval {
+            start_vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR,
+            end_vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR + R5_COMPOSED_NVME_QUEUE_V2_LEN,
+        },
         EMPTY_EXEC_INTERVAL,
         EMPTY_EXEC_INTERVAL,
     ],
@@ -1485,6 +1584,48 @@ pub proof fn lemma_r5_boot_layout_valid()
         end_vaddr: (R5_GPU_VADDR + R5_GPU_LEN) as u64,
     });
     assert(spec_va_in_exec_interval(R5_BOOT_LAYOUT.exec_intervals@[0], R5_BOOT_LAYOUT.entry_vaddr));
+}
+
+/// Proves that the compiled-in [`R5_COMPOSED_BOOT_LAYOUT`] constant satisfies
+/// [`spec_valid_static_pvh_boot_layout`].
+pub proof fn lemma_r5_composed_boot_layout_valid()
+    ensures
+        spec_valid_static_pvh_boot_layout(R5_COMPOSED_BOOT_LAYOUT),
+{
+    lemma_low_ram_page_aligned_canonical(R5_COMPOSED_PML4_VADDR);
+    lemma_low_ram_page_aligned_canonical(R5_COMPOSED_GUARD_VADDR);
+    assert(R5_COMPOSED_BOOT_LAYOUT.active_exec_count == 6);
+    assert(R5_COMPOSED_BOOT_LAYOUT.pml4_vaddr == R5_COMPOSED_PML4_VADDR);
+    assert(R5_COMPOSED_BOOT_LAYOUT.guard_vaddr == R5_COMPOSED_GUARD_VADDR);
+    assert(R5_COMPOSED_BOOT_LAYOUT.entry_vaddr == R5_COMPOSED_BOOT_ENTRY);
+    assert(R5_COMPOSED_BOOT_LAYOUT.exec_intervals@[0] == ExecInterval {
+        start_vaddr: R5_COMPOSED_BOOT_ENTRY,
+        end_vaddr: (R5_COMPOSED_BOOT_ENTRY + PAGE_SIZE) as u64,
+    });
+    assert(R5_COMPOSED_BOOT_LAYOUT.exec_intervals@[1] == ExecInterval {
+        start_vaddr: R5_COMPOSED_ROOT_VADDR,
+        end_vaddr: (R5_COMPOSED_ROOT_VADDR + R5_COMPOSED_ROOT_CALLER_LEN) as u64,
+    });
+    assert(R5_COMPOSED_BOOT_LAYOUT.exec_intervals@[2] == ExecInterval {
+        start_vaddr: R5_COMPOSED_NVME_BOOT_INIT_VADDR,
+        end_vaddr: (R5_COMPOSED_NVME_BOOT_INIT_VADDR + R5_COMPOSED_NVME_BOOT_INIT_LEN) as u64,
+    });
+    assert(R5_COMPOSED_BOOT_LAYOUT.exec_intervals@[3] == ExecInterval {
+        start_vaddr: R5_COMPOSED_CAP_ARENA_VADDR,
+        end_vaddr: (R5_COMPOSED_CAP_ARENA_VADDR + R5_COMPOSED_CAP_ARENA_LEN) as u64,
+    });
+    assert(R5_COMPOSED_BOOT_LAYOUT.exec_intervals@[4] == ExecInterval {
+        start_vaddr: R5_COMPOSED_GPU_AUTH_VADDR,
+        end_vaddr: (R5_COMPOSED_GPU_AUTH_VADDR + R5_COMPOSED_GPU_AUTH_LEN) as u64,
+    });
+    assert(R5_COMPOSED_BOOT_LAYOUT.exec_intervals@[5] == ExecInterval {
+        start_vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR,
+        end_vaddr: (R5_COMPOSED_NVME_QUEUE_V2_VADDR + R5_COMPOSED_NVME_QUEUE_V2_LEN) as u64,
+    });
+    assert(spec_va_in_exec_interval(
+        R5_COMPOSED_BOOT_LAYOUT.exec_intervals@[0],
+        R5_COMPOSED_BOOT_LAYOUT.entry_vaddr,
+    ));
 }
 
 /// Proves exact byte-for-byte equivalence between [`R5_BOOT_LAYOUT`]'s active
@@ -5204,5 +5345,168 @@ mod tests {
             ],
         };
         assert!(is_valid_static_pvh_boot_layout(&max_ram_layout));
+    }
+
+    #[test]
+    fn r5_composed_boot_layout_is_valid_and_audits_exact_pvh_elf() {
+        assert!(is_valid_static_pvh_boot_layout(&R5_COMPOSED_BOOT_LAYOUT));
+
+        // Build an exact R5_COMPOSED_BOOT_LAYOUT PVH ELF64 fixture and verify
+        // `audit_static_pvh_boot_image(&elf, &R5_COMPOSED_BOOT_LAYOUT)` succeeds and
+        // fails closed when the stack guard page is mapped or an RX page becomes writable.
+        let rx_pages: usize = R5_COMPOSED_RX_PAGE_COUNT as usize; // 5
+        let rx_size: usize = rx_pages * (PAGE_SIZE as usize); // 0x5000
+        let rw_filesz: usize = 5 * (PAGE_SIZE as usize); // 0x5000
+        let rw_memsz: usize = 26 * (PAGE_SIZE as usize); // 0x1A000
+        let rx_file_off: usize = PAGE_SIZE as usize; // 0x1000
+        let rw_file_off: usize = rx_file_off + rx_size; // 0x6000
+        let rw_vaddr: u64 = R5_COMPOSED_PML4_VADDR; // 0x0020_5000
+        let note_file_off: usize = rx_file_off + 0x0f00;
+        let note_vaddr: u64 = R5_COMPOSED_BOOT_ENTRY + 0x0f00;
+
+        let mut elf = vec![0u8; rw_file_off + rw_filesz];
+        elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&R5_COMPOSED_BOOT_ENTRY.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+
+        // PHDR 0: RX PT_LOAD
+        let ph0 = 64usize;
+        elf[ph0..ph0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        elf[ph0 + 4..ph0 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+        elf[ph0 + 8..ph0 + 16].copy_from_slice(&(rx_file_off as u64).to_le_bytes());
+        elf[ph0 + 16..ph0 + 24].copy_from_slice(&R5_COMPOSED_BOOT_ENTRY.to_le_bytes());
+        elf[ph0 + 24..ph0 + 32].copy_from_slice(&R5_COMPOSED_BOOT_ENTRY.to_le_bytes());
+        elf[ph0 + 32..ph0 + 40].copy_from_slice(&(rx_size as u64).to_le_bytes());
+        elf[ph0 + 40..ph0 + 48].copy_from_slice(&(rx_size as u64).to_le_bytes());
+        elf[ph0 + 48..ph0 + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+
+        // PHDR 1: RW PT_LOAD
+        let ph1 = ph0 + 56;
+        elf[ph1..ph1 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        elf[ph1 + 4..ph1 + 8].copy_from_slice(&(PF_R | PF_W).to_le_bytes());
+        elf[ph1 + 8..ph1 + 16].copy_from_slice(&(rw_file_off as u64).to_le_bytes());
+        elf[ph1 + 16..ph1 + 24].copy_from_slice(&rw_vaddr.to_le_bytes());
+        elf[ph1 + 24..ph1 + 32].copy_from_slice(&rw_vaddr.to_le_bytes());
+        elf[ph1 + 32..ph1 + 40].copy_from_slice(&(rw_filesz as u64).to_le_bytes());
+        elf[ph1 + 40..ph1 + 48].copy_from_slice(&(rw_memsz as u64).to_le_bytes());
+        elf[ph1 + 48..ph1 + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+
+        // PHDR 2: PT_NOTE XEN_ELFNOTE_PHYS32_ENTRY
+        let ph2 = ph1 + 56;
+        elf[ph2..ph2 + 4].copy_from_slice(&PT_NOTE.to_le_bytes());
+        elf[ph2 + 4..ph2 + 8].copy_from_slice(&PF_R.to_le_bytes());
+        elf[ph2 + 8..ph2 + 16].copy_from_slice(&(note_file_off as u64).to_le_bytes());
+        elf[ph2 + 16..ph2 + 24].copy_from_slice(&note_vaddr.to_le_bytes());
+        elf[ph2 + 24..ph2 + 32].copy_from_slice(&note_vaddr.to_le_bytes());
+        elf[ph2 + 32..ph2 + 40].copy_from_slice(&20u64.to_le_bytes());
+        elf[ph2 + 40..ph2 + 48].copy_from_slice(&20u64.to_le_bytes());
+        elf[ph2 + 48..ph2 + 56].copy_from_slice(&4u64.to_le_bytes());
+
+        elf[note_file_off..note_file_off + 4].copy_from_slice(&4u32.to_le_bytes());
+        elf[note_file_off + 4..note_file_off + 8].copy_from_slice(&4u32.to_le_bytes());
+        elf[note_file_off + 8..note_file_off + 12]
+            .copy_from_slice(&XEN_ELFNOTE_PHYS32_ENTRY.to_le_bytes());
+        elf[note_file_off + 12..note_file_off + 16].copy_from_slice(b"Xen\0");
+        elf[note_file_off + 16..note_file_off + 20]
+            .copy_from_slice(&(R5_COMPOSED_BOOT_ENTRY as u32).to_le_bytes());
+
+        // 4-level W^X page tables at rw_file_off
+        let pml4_off = rw_file_off;
+        let pdpt_off = rw_file_off + PAGE_SIZE as usize;
+        let pd_off = rw_file_off + 2 * (PAGE_SIZE as usize);
+        let pt_off = rw_file_off + 3 * (PAGE_SIZE as usize);
+        let pdpt_va = R5_COMPOSED_PML4_VADDR + PAGE_SIZE;
+        let pd_va = R5_COMPOSED_PML4_VADDR + 2 * PAGE_SIZE;
+        let pt_va = R5_COMPOSED_PML4_VADDR + 3 * PAGE_SIZE;
+
+        elf[pml4_off..pml4_off + 8]
+            .copy_from_slice(&(pdpt_va | PTE_PRESENT | PTE_WRITABLE).to_le_bytes());
+        elf[pdpt_off..pdpt_off + 8]
+            .copy_from_slice(&(pd_va | PTE_PRESENT | PTE_WRITABLE).to_le_bytes());
+        elf[pd_off..pd_off + 8]
+            .copy_from_slice(&(PTE_PRESENT | PTE_WRITABLE | PTE_PS | PTE_NX).to_le_bytes());
+        elf[pd_off + 8..pd_off + 16]
+            .copy_from_slice(&(pt_va | PTE_PRESENT | PTE_WRITABLE).to_le_bytes());
+
+        let guard_idx: usize = ((R5_COMPOSED_GUARD_VADDR - R5_COMPOSED_BOOT_ENTRY) / PAGE_SIZE) as usize;
+        let total_pages: usize = rx_pages + 26;
+        for i in 0..total_pages {
+            let paddr = R5_COMPOSED_BOOT_ENTRY + (i as u64) * PAGE_SIZE;
+            let pte = if i == guard_idx {
+                0u64
+            } else if i < rx_pages {
+                paddr | PTE_PRESENT
+            } else {
+                paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX
+            };
+            elf[pt_off + i * 8..pt_off + i * 8 + 8].copy_from_slice(&pte.to_le_bytes());
+        }
+
+        let facts = audit_static_pvh_boot_image(&elf, &R5_COMPOSED_BOOT_LAYOUT)
+            .expect("R5_COMPOSED_BOOT_LAYOUT PVH ELF must pass Verus-verified static PT audit");
+        assert_eq!(facts.boot_entry_vaddr, R5_COMPOSED_BOOT_ENTRY);
+        assert_eq!(facts.pml4_vaddr, R5_COMPOSED_PML4_VADDR);
+        assert_eq!(facts.guard_vaddr, R5_COMPOSED_GUARD_VADDR);
+        assert!(facts.initial_embedded_mappings_only);
+
+        // Negative control 1: mapping the stack guard page MUST fail closed!
+        let mut bad_guard = elf.clone();
+        bad_guard[pt_off + guard_idx * 8..pt_off + guard_idx * 8 + 8]
+            .copy_from_slice(&(R5_COMPOSED_GUARD_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_NX).to_le_bytes());
+        assert_eq!(
+            audit_static_pvh_boot_image(&bad_guard, &R5_COMPOSED_BOOT_LAYOUT),
+            Err(BootError::GuardPageMapped)
+        );
+
+        // Negative control 2: making an RX page writable MUST fail closed!
+        let mut bad_wx = elf;
+        bad_wx[pt_off + 8..pt_off + 16]
+            .copy_from_slice(&(R5_COMPOSED_ROOT_VADDR | PTE_PRESENT | PTE_WRITABLE).to_le_bytes());
+        assert_eq!(
+            audit_static_pvh_boot_image(&bad_wx, &R5_COMPOSED_BOOT_LAYOUT),
+            Err(BootError::DirectWxViolation)
+        );
+
+        // If `noble-lower` binary is built alongside this test runner (always true in
+        // `cargo test --workspace`), build the REAL `--r5-hw-composed` ELF and verify it directly!
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(target_profile_dir) = exe.parent().and_then(std::path::Path::parent) {
+                let lower_bin = target_profile_dir.join("noble-lower");
+                if lower_bin.is_file() {
+                    let tmp_elf = std::env::temp_dir().join(std::format!(
+                        "noble-pcc-core-r5-composed-audit-{}.elf",
+                        std::process::id()
+                    ));
+                    let out = std::process::Command::new(&lower_bin)
+                        .args(["build-pure-noble-os", "--r5-hw-composed", "--out"])
+                        .arg(&tmp_elf)
+                        .output()
+                        .expect("invoke noble-lower build-pure-noble-os --r5-hw-composed");
+                    assert!(
+                        out.status.success(),
+                        "noble-lower build-pure-noble-os --r5-hw-composed failed: {}",
+                        std::string::String::from_utf8_lossy(&out.stderr)
+                    );
+                    let real_elf = std::fs::read(&tmp_elf).expect("read real --r5-hw-composed ELF");
+                    let _ = std::fs::remove_file(&tmp_elf);
+                    let real_facts =
+                        audit_static_pvh_boot_image(&real_elf, &R5_COMPOSED_BOOT_LAYOUT)
+                            .expect("REAL --r5-hw-composed ELF MUST pass Verus audit_static_pvh_boot_image");
+                    assert_eq!(real_facts.boot_entry_vaddr, R5_COMPOSED_BOOT_ENTRY);
+                    assert_eq!(real_facts.pml4_vaddr, R5_COMPOSED_PML4_VADDR);
+                    assert_eq!(real_facts.guard_vaddr, R5_COMPOSED_GUARD_VADDR);
+                    assert!(real_facts.initial_embedded_mappings_only);
+                }
+            }
+        }
     }
 }
