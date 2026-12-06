@@ -1,0 +1,258 @@
+// Phase 3B Track 1: Crash-Safe AEAD + Durable Nonce-Reservation PDDB Kernel (`os_pddb_aead_exec`).
+//
+// Implements the crash-safe durable nonce-reservation & AEAD seal/open state machine proved in
+// `verification/gpu-lower/proofs/NoblePddbAeadSpec.lean` in 100% pure Noble SSA (0 C, 0 Clang,
+// <= 4,096 B `.text` — single 4 KiB W^X RX page), verified down to exact loader-view x86-64 bytes
+// by `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid --fresh`).
+//
+// Cryptographic primitive (honest disclosure):
+//   Compact 64-bit-word 8-round ChaCha-style ARX keystream + domain-separated 64-bit keyed ARX MAC
+//   sized to fit a single 4 KiB W^X RX page (NOT RFC 8439 128-bit Poly1305).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn os_pddb_aead_exec(buf.u8 %st, buf.u8 %io, %op: i64, %arg: i64) -> i64
+//
+// `%st` layout (1024 B, all words u64 LE):
+//   Header [0..64):
+//     [0..8)    key_epoch
+//     [8..16)   reserved_ceiling
+//     [16..24)  next_nonce
+//     [24..32)  max_nonces_per_key
+//     [32..40)  master_key_lo
+//     [40..48)  master_key_hi
+//     [48..56)  seal_count
+//     [56..64)  tamper_count
+//   Sealed record bank slots [64..576) — 8 slots (`bank_id & 7`), stride 64 B:
+//     +0   rec.key_epoch
+//     +8   rec.nonce
+//     +16  rec.ct_word0
+//     +24  rec.ct_word1
+//     +32  rec.tag_word
+//
+// `%io` layout (64 B, all words u64 LE):
+//   OP_INIT (0), OP_ROTATE_KEY (5):
+//     in:  [0..8) master_key_lo, [8..16) master_key_hi
+//   OP_RESERVE_BATCH (1):
+//     arg: delta (returns new reserved_ceiling)
+//   OP_SEAL (2):
+//     arg: bank_id
+//     in:  [0..8) pt0, [8..16) pt1, [16..24) aad
+//     out: [0..8) used_nonce, [8..16) ct0, [16..24) ct1, [24..32) tag
+//   OP_OPEN (3):
+//     arg: bank_id
+//     in:  [16..24) aad
+//     out: [0..8) pt0, [8..16) pt1 (zeroed on auth failure)
+//   OP_CRASH_REBOOT (4):
+//     sets next_nonce := reserved_ceiling, returns new next_nonce
+//
+// Return codes:
+//     >= 0  OK / new reserved_ceiling / new next_nonce / new key_epoch
+//     -44   ERR_BAD_OP
+//     -81   ERR_PDDB_NONCE_NOT_RESERVED (0 state mutation)
+//     -82   ERR_PDDB_NONCE_EXHAUSTED    (0 state mutation)
+//     -83   ERR_PDDB_AEAD_AUTH_FAILED   (tamper_count += 1, %io[0..16) zeroed)
+@pre writable_const 0 1024
+@pre writable_const 1 64
+fn os_pddb_aead_exec(buf.u8 %st, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+
+  %sig0 = const 0x617078653320646E
+  %sig1 = const 0x79622D326B206574
+  %mac_iv0 = const 0x4D41433170646462
+
+  %p_b_ep = i64.add %st, 64
+  %p_b_nn = i64.add %st, 72
+  %p_b_c0 = i64.add %st, 80
+  %p_b_c1 = i64.add %st, 88
+  %p_b_tg = i64.add %st, 96
+
+  %bank = i64.and %arg, 7
+  %soff_raw = i64.shl %bank, 6
+  %soff = i64.and %soff_raw, 448
+
+  %ep_cur = buf.load.u64 %st, %c0
+  %res_cur = buf.load.u64 %st, %c8
+  %nn_cur = buf.load.u64 %st, %c16
+  %max_cur = buf.load.u64 %st, %c24
+
+  let mut %rc = -44
+  let mut %do_crypto = 0
+  let mut %is_seal = 0
+  let mut %c_epoch = copy %ep_cur
+  let mut %c_nonce = copy %nn_cur
+  let mut %ct0 = 0
+  let mut %ct1 = 0
+
+  %is_init = i64.eq %op, %c0
+  %is_rot = i64.eq %op, 5
+  %is_key_op = i64.or %is_init, %is_rot
+  if %is_key_op {
+    %ik0 = buf.load.u64 %io, %c0
+    %ik1 = buf.load.u64 %io, %c8
+    buf.store.u64 %st, %c8, %c0
+    buf.store.u64 %st, %c16, %c0
+    buf.store.u64 %st, %c32, %ik0
+    buf.store.u64 %st, %c40, %ik1
+    if %is_init {
+      %arg_zero = i64.eq %arg, %c0
+      %max_n = i64.add %arg, %arg_zero
+      buf.store.u64 %st, %c0, %c1
+      buf.store.u64 %st, %c24, %max_n
+      buf.store.u64 %st, %c48, %c0
+      buf.store.u64 %st, %c56, %c0
+      %rc = copy %c0
+    } else {
+      %ep1 = i64.add %ep_cur, %c1
+      buf.store.u64 %st, %c0, %ep1
+      %rc = copy %ep1
+    }
+  } else {
+    %is_res = i64.eq %op, %c1
+    if %is_res {
+      %rem = i64.sub %max_cur, %res_cur
+      %clamp = i64.ule %rem, %arg
+      let mut %new_res = copy %max_cur
+      if %clamp {
+      } else {
+        %new_res = i64.add %res_cur, %arg
+      }
+      buf.store.u64 %st, %c8, %new_res
+      %rc = copy %new_res
+    } else {
+      %is_op_seal = i64.eq %op, 2
+      if %is_op_seal {
+        %not_exh = i64.ult %nn_cur, %max_cur
+        if %not_exh {
+          %is_rsv = i64.ult %nn_cur, %res_cur
+          if %is_rsv {
+            %is_seal = copy %c1
+            %do_crypto = copy %c1
+          } else {
+            %rc = const -81
+          }
+        } else {
+          %rc = const -82
+        }
+      } else {
+        %is_open = i64.eq %op, 3
+        if %is_open {
+          %c_epoch = buf.load.u64 %p_b_ep, %soff
+          %c_nonce = buf.load.u64 %p_b_nn, %soff
+          %ct0 = buf.load.u64 %p_b_c0, %soff
+          %ct1 = buf.load.u64 %p_b_c1, %soff
+          %do_crypto = copy %c1
+        } else {
+          %is_crash = i64.eq %op, 4
+          if %is_crash {
+            buf.store.u64 %st, %c16, %res_cur
+            %rc = copy %res_cur
+          } else {
+          }
+        }
+      }
+    }
+  }
+
+  if %do_crypto {
+    %rc = copy %c0
+    %k0 = buf.load.u64 %st, %c32
+    %k1 = buf.load.u64 %st, %c40
+    %aad = buf.load.u64 %io, %c16
+
+    // Unified 2-pass 8-round 64-bit ChaCha-style ARX permutation:
+    //   pass 0: derive 128-bit keystream (ks0, ks1) and encrypt if is_seal
+    //   pass 1: compute domain-separated 64-bit keyed ARX MAC over (key_epoch, nonce, bank_id, aad, ct0, ct1)
+    let mut %ks0 = 0
+    let mut %ks1 = 0
+    let mut %tag = 0
+    for %pass in 0..2 {
+      let mut %a = i64.xor %k0, %sig0
+      let mut %b = i64.xor %k1, %sig1
+      let mut %c = i64.xor %c_epoch, %bank
+      let mut %d = copy %c_nonce
+      if %pass {
+        %a = i64.xor %a, %mac_iv0
+        %b = i64.xor %b, %aad
+        %c = i64.xor %c, %ct0
+        %d = i64.xor %d, %ct1
+      } else {
+      }
+      for %r in 0..%c8 {
+        %d = i64.xor %d, %r
+        %a = i64.add %a, %b
+        %d = i64.xor %d, %a
+        %qa0 = i64.shr %d, %c32
+        %qa1 = i64.shl %d, %c32
+        %d = i64.or %qa0, %qa1
+        %c = i64.add %c, %d
+        %b = i64.xor %b, %c
+        %qb = i64.shr %b, %c16
+        %b = i64.xor %b, %qb
+      }
+      %v0 = i64.xor %a, %c
+      %v1 = i64.xor %b, %d
+      if %pass {
+        %tag = i64.xor %v0, %v1
+      } else {
+        %ks0 = i64.add %v0, %k0
+        %ks1 = i64.add %v1, %k1
+        if %is_seal {
+          %pt0 = buf.load.u64 %io, %c0
+          %pt1 = buf.load.u64 %io, %c8
+          %ct0 = i64.xor %pt0, %ks0
+          %ct1 = i64.xor %pt1, %ks1
+        } else {
+        }
+      }
+    }
+
+    let mut %out0 = 0
+    let mut %out1 = 0
+    let mut %tel = 0
+    if %is_seal {
+      buf.store.u64 %p_b_ep, %soff, %c_epoch
+      buf.store.u64 %p_b_nn, %soff, %c_nonce
+      buf.store.u64 %p_b_c0, %soff, %ct0
+      buf.store.u64 %p_b_c1, %soff, %ct1
+      buf.store.u64 %p_b_tg, %soff, %tag
+      %nn1 = i64.add %c_nonce, %c1
+      buf.store.u64 %st, %c16, %nn1
+      %tel = copy %c48
+      %out0 = copy %c_nonce
+      %out1 = copy %ct0
+      buf.store.u64 %io, %c16, %ct1
+      buf.store.u64 %io, %c24, %tag
+    } else {
+      %stored_tag = buf.load.u64 %p_b_tg, %soff
+      %diff = i64.xor %tag, %stored_tag
+      if %diff {
+        %tel = copy %c56
+        %rc = const -83
+      } else {
+        %out0 = i64.xor %ct0, %ks0
+        %out1 = i64.xor %ct1, %ks1
+      }
+    }
+    if %tel {
+      %tm = i64.and %tel, 56
+      %tc = buf.load.u64 %st, %tm
+      %tc1 = i64.add %tc, %c1
+      buf.store.u64 %st, %tm, %tc1
+    } else {
+    }
+    buf.store.u64 %io, %c0, %out0
+    buf.store.u64 %io, %c8, %out1
+  } else {
+  }
+
+  ret %rc
+}

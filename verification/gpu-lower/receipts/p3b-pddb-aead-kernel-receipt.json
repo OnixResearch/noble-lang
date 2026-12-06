@@ -1,0 +1,67 @@
+{
+  "milestone": "Phase 3B Track 1 — Crash-Safe AEAD + Durable Nonce-Reservation PDDB Kernel",
+  "status": "VERIFIED",
+  "timestamp_utc": "2026-12-06T03:10:36.869Z",
+  "spec_module": "verification/gpu-lower/proofs/NoblePddbAeadSpec.lean",
+  "kernel": {
+    "source": "kernels/os/os_pddb_aead.nssa",
+    "fn_name": "os_pddb_aead_exec",
+    "compiler": "noble-lower compile-store-world (0 C, 0 Clang/LLVM)",
+    "ssa_blake3": "83c5a0f992f56777488b50ebe0b399548c8f4e89da084088c6879f4ac75dab9e",
+    "raw_linked_text_blake3": "081a566a40e6d0eaedebd80acdf7b5a64dd31cd1a726b586be66a8e457b72b8a",
+    "linked_text_blake3": "c1f46d68b9ca1805390cf77fbede20b710e4f9ba102313a0eab99b67431fce45",
+    "linked_text_len_bytes": 4096,
+    "fits_single_4kib_wx_page": true,
+    "stmt_count": 166,
+    "frame_bytes": 752,
+    "static_stack_bound_bytes": 760,
+    "compile_ms": 2.156
+  },
+  "pcc_verification": {
+    "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "zero_sorry": true,
+    "entry_pre_nonvacuous_verified": true,
+    "inclusive_resource_verified": true,
+    "lean_ms": 11238,
+    "nanoda_passed": true,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_ms": 9628,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 316285,
+    "tamper_negative_control": {
+      "bit_flip_offset_in_text": 2048,
+      "error_code": "E_PCC_SW_BYTES_MISMATCH",
+      "verified": false
+    }
+  },
+  "live_zen5_prot_none_fuzzing": {
+    "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "total_calls": 5000,
+    "hi_guard_calls": 2516,
+    "lo_guard_calls": 2484,
+    "mismatches": 0,
+    "sigsegv_count": 0,
+    "simulated_crashes": 500,
+    "nonce_collisions": 0,
+    "crash_seals_verified": 1056,
+    "unreserved_rejects_minus81": 865,
+    "exhaustion_rejects_minus82": 40,
+    "tamper_rejects_minus83": 532,
+    "wall_ms": 31.989
+  },
+  "cryptographic_disclosure": {
+    "primitive": "Compact 64-bit-word 8-round ChaCha-style ARX keystream + domain-separated 64-bit keyed ARX MAC",
+    "not_rfc8439_poly1305": true,
+    "rationale": "Sized to fit a single 4 KiB W^X RX page (<= 4,096 B) under StoreWorld reflective PCC; not full 128-bit RFC 8439 Poly1305.",
+    "residual_assumptions": [
+      "Host/storage layer must durably flush reserved_ceiling before sealing and restore durable state on reboot.",
+      "64-bit keyed ARX MAC provides 64-bit tag collision resistance rather than 128-bit Poly1305 security."
+    ]
+  },
+  "total_wall_ms": 654107.943
+}
