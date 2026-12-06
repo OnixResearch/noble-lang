@@ -1,0 +1,488 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"pure_spec_ast\":{\"arithmetic_width_bits\":64,\"cases\":{\"poll_error_cqe\":{\"completed_update\":\"u64_add(completed, 1)\",\"cq_head_update\":\"(cq_head + 1) & 15\",\"cq_phase_update\":\"cq_phase ^ (((cq_head + 1) & 15) == 0 ? 1 : 0)\",\"io_outputs\":{\"cid_off\":32,\"new_head_off\":40,\"new_phase_off\":48},\"precond\":\"Qsize16 && op == 2 && (cqe_status & 1) == cq_phase && (cqe_status & 0xFFFE) != 0\",\"return_i64\":-96},\"poll_stale_cqe\":{\"memory_effect\":\"unchanged\",\"precond\":\"Qsize16 && op == 2 && (cqe_status & 1) != cq_phase\",\"return_i64\":1},\"submit_accept\":{\"cid_rule\":\"submitted & 0xFFFF\",\"io_outputs\":{\"cid_off\":40,\"new_tail_off\":48},\"precond\":\"Qsize16 && op == 1 && ValidSubmit && u64_sub(submitted, completed) < 16\",\"return_i64\":0,\"sq_slot\":\"sq_tail & 15\",\"sq_tail_update\":\"(sq_tail + 1) & 15\",\"submitted_update\":\"u64_add(submitted, 1)\"},\"submit_full\":{\"memory_effect\":\"unchanged\",\"precond\":\"Qsize16 && op == 1 && ValidSubmit && u64_sub(submitted, completed) >= 16\",\"return_i64\":-97}},\"counter_difference_semantics\":\"unsigned_wrapping_u64_sub\",\"cq_entry_bytes\":16,\"entry_symbol\":\"os_nvme_queue_exec\",\"out_of_scope_unproved_cases\":[\"bad_qsize\",\"bad_cmd\",\"bad_op\",\"poll_ok_sf_zero\"],\"proved_cases\":[\"submit_full\",\"submit_accept\",\"poll_error_cqe\",\"poll_stale_cqe\"],\"queue_size\":16,\"sq_entry_bytes\":64},\"spec_sem_id\":\"noble-nvme-queue-behavioral-sem/v2\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"nvme.queue.io_mailbox\",\"nvme.queue.ram_state\"],\"oom_success_region\":\"no_dynamic_allocation\",\"ownership\":{\"disjoint_buffers\":[[\"nvme\",\"io\"]],\"frame_preserved_outside\":[\"nvme[0..4096)\",\"io[0..64)\"],\"memory_effect\":\"ram_only\"},\"sparse_grades\":{\"mmio_direct\":\"forbidden\",\"termination\":\"total_bounded_step\"},\"spec_id\":\"c6ddf13168995553b55ae51849b2ed0fefacbdfde633349144968942e61e3d5d\",\"types\":{\"entry_symbol\":\"os_nvme_queue_exec\",\"params\":[{\"access\":\"writable_ram\",\"index\":0,\"kind\":\"buf.u8\",\"min_bytes\":4096,\"name\":\"nvme\"},{\"access\":\"writable_ram\",\"index\":1,\"kind\":\"buf.u8\",\"min_bytes\":64,\"name\":\"io\"},{\"index\":2,\"kind\":\"i64\",\"name\":\"op\"},{\"index\":3,\"kind\":\"i64\",\"name\":\"arg\"}],\"ret\":\"i64\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rflags\",\"rsi\"],\"calling_conv\":\"sysv_amd64_storeworld_4arg\",\"contract_id\":\"47fca442e661624dec3463cad5589734e4177e0ce73fccc0d32692d0b2361b01\",\"max_stack_bytes\":856,\"target\":\"x86_64-sysv-pvh\"}",
+  "dossier": {
+    "assumption_ledger": [],
+    "capability_manifest": [
+      "nvme.queue.io_mailbox",
+      "nvme.queue.ram_state"
+    ],
+    "decision_table": [
+      {
+        "case": "submit_full (Qsize16 && op=1 && ValidSubmit && u64_sub(sub,cmp) >= 16)",
+        "mutation": "none",
+        "rc": -97
+      },
+      {
+        "case": "submit_accept (Qsize16 && op=1 && ValidSubmit && u64_sub(sub,cmp) < 16)",
+        "mutation": "64B SQE + sq_tail=(tail+1)&15 + u64_add(submitted,1) + io[40,48]",
+        "rc": 0
+      },
+      {
+        "case": "poll_error_cqe (Qsize16 && op=2 && phase_match && SF != 0)",
+        "mutation": "cq_head=(head+1)&15 + phase^wrap + u64_add(completed,1) + io[32,40,48]",
+        "rc": -96
+      },
+      {
+        "case": "poll_stale_cqe (Qsize16 && op=2 && !phase_match)",
+        "mutation": "none",
+        "rc": 1
+      }
+    ],
+    "dual_spec_agreement": {
+      "agreed": true,
+      "agreement_blake3": "e64c155d1643e321e9d9c39c77f56ee3025c627bc17662b8016e882debd657ea",
+      "cases_checked": 2007,
+      "exhaustive_cases": 7,
+      "outcome_counts": {
+        "poll_error_cqe": 485,
+        "poll_stale_cqe": 495,
+        "submit_accept": 669,
+        "submit_full": 358
+      },
+      "random_cases": 2000
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "e9c879bbe3bf1d63deaa09833150caff745ad702b8083b63b2db3401d2106fae",
+          "calling_conv": "sysv_amd64_storeworld_4arg",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 856,
+          "target": "x86_64-sysv-pvh"
+        }
+      ],
+      "contract_id": "47fca442e661624dec3463cad5589734e4177e0ce73fccc0d32692d0b2361b01",
+      "spec_id": "c6ddf13168995553b55ae51849b2ed0fefacbdfde633349144968942e61e3d5d",
+      "spec_sem_id": "noble-nvme-queue-behavioral-sem/v2"
+    },
+    "mutation_kill_summary": {
+      "kill_rate": 1,
+      "killed_count": 8,
+      "results": [
+        {
+          "description": "Uses ordinary signed subtraction instead of wrapping u64 subtraction (the exact v1 bug caught on submitted=5, completed=2^64-11!)",
+          "id": "M1_non_wrapping_sub_v1_bug",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "submit_full",
+            "mutant_outcome": "submit_accept",
+            "test_name": "lean_witness_1_submit_full_u64_wrap_5_minus_2pow64m11",
+            "violated_clause": "exact_4case_wrapping_u64_transition_equality"
+          }
+        },
+        {
+          "description": "Allows wrapping inflight == 16 to accept instead of returning -97",
+          "id": "M2_off_by_one_inflight_le_16",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "submit_full",
+            "mutant_outcome": "submit_accept",
+            "test_name": "lean_witness_1_submit_full_u64_wrap_5_minus_2pow64m11",
+            "violated_clause": "exact_4case_wrapping_u64_transition_equality"
+          }
+        },
+        {
+          "description": "Increments sq_tail without mod-16 wraparound on submit_accept",
+          "id": "M3_no_sq_tail_wrap",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "submit_accept",
+            "mutant_outcome": "submit_accept",
+            "test_name": "lean_witness_2_submit_accept_tail_15_to_0_cid_mask",
+            "violated_clause": "exact_4case_wrapping_u64_transition_equality"
+          }
+        },
+        {
+          "description": "Fails to mask cid = submitted & 0xFFFF",
+          "id": "M4_no_cid_16bit_mask",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "submit_accept",
+            "mutant_outcome": "submit_accept",
+            "test_name": "lean_witness_2_submit_accept_tail_15_to_0_cid_mask",
+            "violated_clause": "exact_4case_wrapping_u64_transition_equality"
+          }
+        },
+        {
+          "description": "Forgets to toggle cq_phase when cq_head wraps from 15 to 0",
+          "id": "M5_no_cq_phase_flip_on_wrap",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "poll_error_cqe",
+            "mutant_outcome": "poll_error_cqe",
+            "test_name": "lean_witness_3_poll_error_cqe_wrap_15_to_0_phase_1_to_0",
+            "violated_clause": "exact_4case_wrapping_u64_transition_equality"
+          }
+        },
+        {
+          "description": "Returns -96 on error CQE without advancing completed counter mod 2^64",
+          "id": "M6_skip_completed_inc_on_error_cqe",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "poll_error_cqe",
+            "mutant_outcome": "poll_error_cqe",
+            "test_name": "lean_witness_3_poll_error_cqe_wrap_15_to_0_phase_1_to_0",
+            "violated_clause": "exact_4case_wrapping_u64_transition_equality"
+          }
+        },
+        {
+          "description": "Increments submitted even when returning -97 on full queue",
+          "id": "M7_mutate_on_full_submit",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "submit_full",
+            "mutant_outcome": "submit_full",
+            "test_name": "lean_witness_1_submit_full_u64_wrap_5_minus_2pow64m11",
+            "violated_clause": "exact_4case_wrapping_u64_transition_equality"
+          }
+        },
+        {
+          "description": "Advances cq_head on stale CQE instead of preserving state",
+          "id": "M8_mutate_on_stale_cqe",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "poll_stale_cqe",
+            "mutant_outcome": "poll_stale_cqe",
+            "test_name": "lean_witness_4_poll_stale_cqe_phase_mismatch",
+            "violated_clause": "exact_4case_wrapping_u64_transition_equality"
+          }
+        }
+      ],
+      "total_mutants": 8
+    },
+    "oom_success_region": "no_dynamic_allocation",
+    "oracle_vectors": [
+      {
+        "expected": {
+          "outcome": "submit_full",
+          "rc": -97,
+          "state": {
+            "completed": "18446744073709551605",
+            "cq_head": "3",
+            "cq_phase": "1",
+            "out_io": {},
+            "sq_tail": "3",
+            "sqe": null,
+            "submitted": "5"
+          }
+        },
+        "input": {
+          "completed": "18446744073709551605",
+          "cq_head": "3",
+          "cq_phase": "1",
+          "cqe_cid": "0",
+          "cqe_status": "1",
+          "max_lba": "2048",
+          "nlb": "2",
+          "nsid": "1",
+          "op": 1,
+          "opcode": "1",
+          "prp1": "131072",
+          "qsize": "16",
+          "slba": "10",
+          "sq_tail": "3",
+          "submitted": "5"
+        },
+        "name": "lean_witness_1_submit_full_u64_wrap_5_minus_2pow64m11",
+        "vector_blake3": "c0eb209ec7a8bc016767f965478f42673478cc892211877ec1e07e715102789b"
+      },
+      {
+        "expected": {
+          "outcome": "submit_accept",
+          "rc": 0,
+          "state": {
+            "completed": "65536",
+            "cq_head": "1",
+            "cq_phase": "1",
+            "out_io": {
+              "cid": "5",
+              "new_sq_tail": "0"
+            },
+            "sq_tail": "0",
+            "sqe": {
+              "cdw0": "327682",
+              "cdw12": "7",
+              "nsid": "1",
+              "prp1": "262144",
+              "slba": "2040",
+              "slot": "15"
+            },
+            "submitted": "65542"
+          }
+        },
+        "input": {
+          "completed": "65536",
+          "cq_head": "1",
+          "cq_phase": "1",
+          "cqe_cid": "0",
+          "cqe_status": "1",
+          "max_lba": "2048",
+          "nlb": "8",
+          "nsid": "1",
+          "op": 1,
+          "opcode": "2",
+          "prp1": "262144",
+          "qsize": "16",
+          "slba": "2040",
+          "sq_tail": "15",
+          "submitted": "65541"
+        },
+        "name": "lean_witness_2_submit_accept_tail_15_to_0_cid_mask",
+        "vector_blake3": "aa8ddeed02fe7e6a8316464e7fef7444e816143cced7e89da2c73ee570b34b20"
+      },
+      {
+        "expected": {
+          "outcome": "submit_accept",
+          "rc": 0,
+          "state": {
+            "completed": "18446744073709551600",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "out_io": {
+              "cid": "65535",
+              "new_sq_tail": "0"
+            },
+            "sq_tail": "0",
+            "sqe": {
+              "cdw0": "4294901761",
+              "cdw12": "0",
+              "nsid": "1",
+              "prp1": "65536",
+              "slba": "0",
+              "slot": "15"
+            },
+            "submitted": "0"
+          }
+        },
+        "input": {
+          "completed": "18446744073709551600",
+          "cq_head": "0",
+          "cq_phase": "1",
+          "cqe_cid": "0",
+          "cqe_status": "1",
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "op": 1,
+          "opcode": "1",
+          "prp1": "65536",
+          "qsize": "16",
+          "slba": "0",
+          "sq_tail": "15",
+          "submitted": "18446744073709551615"
+        },
+        "name": "submit_accept_u64_counter_wrap_to_zero",
+        "vector_blake3": "c0688c441cfd14eb6f59c9966a9d61d59babb0d0b8c458dc878d50f9bdfc5d7a"
+      },
+      {
+        "expected": {
+          "outcome": "submit_accept",
+          "rc": 0,
+          "state": {
+            "completed": "18446744073709551605",
+            "cq_head": "8",
+            "cq_phase": "1",
+            "out_io": {
+              "cid": "4",
+              "new_sq_tail": "8"
+            },
+            "sq_tail": "8",
+            "sqe": {
+              "cdw0": "262144",
+              "cdw12": "3",
+              "nsid": "1",
+              "prp1": "65536",
+              "slba": "100",
+              "slot": "7"
+            },
+            "submitted": "5"
+          }
+        },
+        "input": {
+          "completed": "18446744073709551605",
+          "cq_head": "8",
+          "cq_phase": "1",
+          "cqe_cid": "0",
+          "cqe_status": "1",
+          "max_lba": "2048",
+          "nlb": "4",
+          "nsid": "1",
+          "op": 1,
+          "opcode": "0",
+          "prp1": "65536",
+          "qsize": "16",
+          "slba": "100",
+          "sq_tail": "7",
+          "submitted": "4"
+        },
+        "name": "submit_accept_u64_wrap_diff_15",
+        "vector_blake3": "587ecd3b6f9bb217a3b1edababe36fb0431d726e2ee79773b617d0269109c467"
+      },
+      {
+        "expected": {
+          "outcome": "poll_error_cqe",
+          "rc": -96,
+          "state": {
+            "completed": "32",
+            "cq_head": "0",
+            "cq_phase": "0",
+            "out_io": {
+              "cid": "31",
+              "new_cq_head": "0",
+              "new_cq_phase": "0"
+            },
+            "sq_tail": "3",
+            "sqe": null,
+            "submitted": "35"
+          }
+        },
+        "input": {
+          "completed": "31",
+          "cq_head": "15",
+          "cq_phase": "1",
+          "cqe_cid": "31",
+          "cqe_status": "37",
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "op": 2,
+          "opcode": "0",
+          "prp1": "131072",
+          "qsize": "16",
+          "slba": "0",
+          "sq_tail": "3",
+          "submitted": "35"
+        },
+        "name": "lean_witness_3_poll_error_cqe_wrap_15_to_0_phase_1_to_0",
+        "vector_blake3": "87327f925e286be7958ef863abb9311e5c08ffbad04e947a4b898aa170f6554d"
+      },
+      {
+        "expected": {
+          "outcome": "poll_error_cqe",
+          "rc": -96,
+          "state": {
+            "completed": "0",
+            "cq_head": "0",
+            "cq_phase": "1",
+            "out_io": {
+              "cid": "65535",
+              "new_cq_head": "0",
+              "new_cq_phase": "1"
+            },
+            "sq_tail": "2",
+            "sqe": null,
+            "submitted": "5"
+          }
+        },
+        "input": {
+          "completed": "18446744073709551615",
+          "cq_head": "15",
+          "cq_phase": "0",
+          "cqe_cid": "65535",
+          "cqe_status": "36",
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "op": 2,
+          "opcode": "0",
+          "prp1": "131072",
+          "qsize": "16",
+          "slba": "0",
+          "sq_tail": "2",
+          "submitted": "5"
+        },
+        "name": "poll_error_cqe_completed_u64_wrap_phase_0_to_1",
+        "vector_blake3": "c7b4c1649b6299c7ddf07254dcc9f415ca0588b55ceb5f13aa4b29de039374f2"
+      },
+      {
+        "expected": {
+          "outcome": "poll_stale_cqe",
+          "rc": 1,
+          "state": {
+            "completed": "3",
+            "cq_head": "3",
+            "cq_phase": "1",
+            "out_io": {},
+            "sq_tail": "4",
+            "sqe": null,
+            "submitted": "4"
+          }
+        },
+        "input": {
+          "completed": "3",
+          "cq_head": "3",
+          "cq_phase": "1",
+          "cqe_cid": "3",
+          "cqe_status": "0",
+          "max_lba": "2048",
+          "nlb": "1",
+          "nsid": "1",
+          "op": 2,
+          "opcode": "0",
+          "prp1": "131072",
+          "qsize": "16",
+          "slba": "0",
+          "sq_tail": "4",
+          "submitted": "4"
+        },
+        "name": "lean_witness_4_poll_stale_cqe_phase_mismatch",
+        "vector_blake3": "65e2ef5e78609a68c55de2fbbff87390a8eb9581a832e7647ebc2e67f5fa39d2"
+      }
+    ],
+    "pod_store_invariant": "ram_only_fixed_4096B_nvme_and_64B_io_zero_pointers",
+    "requirement_blake3": "3f1553492fbcb574fdf4dc3b8c2a4fc771f83614fe762a46afa297037bae5f0f",
+    "requirement_id": "NOBLE-R5-NVME-QUEUE-BEHAVIORAL-V2",
+    "requirement_text": "Exact 64-bit unsigned wrapping behavioral specification matching the 4 proved NvmeFrozenCase theorems of NobleNvmeConnectedE2E (submit_full -> -97 zero mutation on u64_sub(submitted, completed) >= 16; submit_accept -> 0 exact 64B SQE + tail wrap + submitted+1 mod 2^64; poll_error_cqe -> -96 head wrap + phase flip + completed+1 mod 2^64; poll_stale_cqe -> 1 zero mutation). Out-of-scope cases (bad_qsize, bad_cmd, bad_op, poll_ok_sf_zero) are explicitly excluded. Target-, ISA-, and candidate-SSA-agnostic at Layers 1-2; x86_64-sysv-pvh stack ceiling <= 856 B bound strictly at Layer 3.",
+    "reviewer_signoff": {
+      "note": "Generated & checked independently prior to consumer implementation; v1 retained untouched as historical record; does not claim an external cryptographic signature.",
+      "self_generated_not_cryptographic_signature": true,
+      "spec_impl_separation_enforced": true,
+      "status": "front_gate_checked_pending_external_cryptographic_signature",
+      "supersedes": "tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v1.json"
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "lean_witness_1_submit_full_u64_wrap_5_minus_2pow64m11",
+        "outcome": "submit_full",
+        "rc": -97
+      },
+      {
+        "name": "lean_witness_2_submit_accept_tail_15_to_0_cid_mask",
+        "outcome": "submit_accept",
+        "rc": 0
+      },
+      {
+        "name": "submit_accept_u64_counter_wrap_to_zero",
+        "outcome": "submit_accept",
+        "rc": 0
+      },
+      {
+        "name": "submit_accept_u64_wrap_diff_15",
+        "outcome": "submit_accept",
+        "rc": 0
+      },
+      {
+        "name": "lean_witness_3_poll_error_cqe_wrap_15_to_0_phase_1_to_0",
+        "outcome": "poll_error_cqe",
+        "rc": -96
+      },
+      {
+        "name": "poll_error_cqe_completed_u64_wrap_phase_0_to_1",
+        "outcome": "poll_error_cqe",
+        "rc": -96
+      },
+      {
+        "name": "lean_witness_4_poll_stale_cqe_phase_mismatch",
+        "outcome": "poll_stale_cqe",
+        "rc": 1
+      }
+    ],
+    "schema": "noble-spec-dossier/v1",
+    "title": "R5-HW NVMe 1.4 Queue 4-Case Wrapping Behavioral Contract v2 (os_nvme_queue_exec)",
+    "dossier_blake3": "cbb80cca9347b220a33606cfdf9390f16c19405f34b5699667fc465fd5a2d1e8"
+  }
+}
