@@ -1,0 +1,87 @@
+{
+  "schema": "noble-p2c-specializer-rel-proof-receipt/v1",
+  "status": "verified",
+  "total_elapsed_ms": 47449.55,
+  "stage1_lean_relational_proof": {
+    "verified": true,
+    "proof_relpath": "verification/gpu-lower/proofs/NobleSpecializerRelSem.lean",
+    "proof_sha256": "f1a57811f95b64a6d07fd5666e48d679551e49e827aace2d67e247f28d9be931",
+    "line_count": 368,
+    "exported_theorem_count": 6,
+    "exported_theorems": [
+      "NobleSpecializerRelSem.policy_v1_satisfies_guard",
+      "NobleSpecializerRelSem.policy_v2_satisfies_guard",
+      "NobleSpecializerRelSem.specializer_relational_equiv",
+      "NobleSpecializerRelSem.specializer_preserves_drop_invariants",
+      "NobleSpecializerRelSem.policy_hotswap_v1_to_v2_sound",
+      "NobleSpecializerRelSem.neg_unguarded_policy_diverges"
+    ],
+    "theorem_axioms": {
+      "NobleSpecializerRelSem.policy_v1_satisfies_guard": [
+        "propext"
+      ],
+      "NobleSpecializerRelSem.policy_v2_satisfies_guard": [
+        "propext"
+      ],
+      "NobleSpecializerRelSem.specializer_relational_equiv": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleSpecializerRelSem.specializer_preserves_drop_invariants": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleSpecializerRelSem.policy_hotswap_v1_to_v2_sound": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleSpecializerRelSem.neg_unguarded_policy_diverges": [
+        "propext"
+      ]
+    },
+    "observed_axioms": [
+      "Quot.sound",
+      "propext"
+    ],
+    "sorry_count": 0,
+    "lean_warnings": 0,
+    "lean_compile_ms": 418.276,
+    "nanoda_8mb_passed": true,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_declarations_checked": 633,
+    "nanoda_ms": 35.554,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 46506.778
+  },
+  "stage2_policy_and_receipt_binding": {
+    "specialize_mjs_relpath": "tools/noble-specialize/specialize.mjs",
+    "specialize_mjs_sha256": "a89bb7e4799ac3652c11e26236e69560e43d3bdbdac0ea2d449b88642ba87492",
+    "r6_receipt_relpath": "tools/noble-specialize/receipts/r6-specialize-receipt.json",
+    "r6_receipt_sha256": "f9403cecf024c4a1a5056e21e849d02866a5555e6c81c6fb41747e2e02bc5176",
+    "policy_v1": {
+      "name": "edge-http-acl-v1",
+      "version": 1,
+      "rule_count": 8,
+      "max_rules_bound": 8,
+      "satisfies_specialization_guard": true,
+      "policy_blake3": "9925bc80747f4f16fe02564e3777ff85a9349d151fc12afc603ed68db163e015"
+    },
+    "policy_v2": {
+      "name": "edge-http-acl-v2-hotswap",
+      "version": 2,
+      "rule_count": 8,
+      "max_rules_bound": 8,
+      "satisfies_specialization_guard": true,
+      "policy_blake3": "a597dc653f76cf70c806f11eacdafa0abc8322457acdebc368b081333b82df03"
+    }
+  },
+  "residual_boundary": {
+    "covered_by_relational_ssa_proof": "Universal equivalence of specialized loop-free constant-folded decision-tree evaluation (`evalSpecializedFirewall (specializePolicy policy) pkt`) against generic table-driven rule evaluation (`evalGenericFirewall policy pkt`) for all packets and all policies satisfying `SpecializationGuard`, drop-invariant preservation, atomic v1->v2 hot-swap soundness, and fail-closed divergence counterexample when `SpecializationGuard` is violated.",
+    "covered_separately_by_per_artifact_pcc": "Per-artifact x86-64 machine-code byte refinement of `spec_firewall_exec` and `generic_firewall_exec` against their respective `.nssa` StoreWorld IRs (independently verified by `noble-pcc verify-store-world-pcc --independent-kernel` in `tools/noble-specialize/receipts/r6-specialize-receipt.json`).",
+    "not_yet_mechanized": "Direct AST-level extraction proof from the JavaScript partial-evaluator emitter (`tools/noble-specialize/specialize.mjs`) into `NobleSpecializerRelSem.specializePolicy` remains a trusted correspondence audited by Stage 2 hash binding."
+  },
+  "hygiene": {
+    "leaked_proofs_oleans": 0,
+    "host_local_paths_in_receipt": 0
+  }
+}
