@@ -16,11 +16,13 @@ use noble_pcc_core::elf64_loader::{
     validate_pvh_physical_placement,
 };
 
+const ELF_ET_EXEC: u16 = 2;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
 
 pub const E_LOADER_ELF_HEADER: &str = "E_LOADER_ELF_HEADER";
+pub const E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC: &str = "E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC";
 pub const E_LOADER_PHDR_PARSE: &str = "E_LOADER_PHDR_PARSE";
 pub const E_LOADER_PT_LOAD_GEOMETRY: &str = "E_LOADER_PT_LOAD_GEOMETRY";
 pub const E_LOADER_PVH_PHYSICAL_PLACEMENT: &str = "E_LOADER_PVH_PHYSICAL_PLACEMENT";
@@ -167,6 +169,16 @@ fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, L
             format!("invalid ELF64 header: {e:?}"),
         )
     })?;
+
+    if forbid_dynamic && hdr.e_type != ELF_ET_EXEC {
+        return Err(LoaderImageError::new(
+            E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC,
+            format!(
+                "StaticPvh image requires e_type=ET_EXEC (2), got e_type={}",
+                hdr.e_type
+            ),
+        ));
+    }
 
     let mut pt_loads = Vec::new();
     for i in 0..usize::from(hdr.e_phnum) {
@@ -651,5 +663,28 @@ mod tests {
         );
         let err = LoaderImage::<StaticPvh>::from_bytes(elf, 1).unwrap_err();
         assert_eq!(err.code, E_LOADER_PVH_PHYSICAL_PLACEMENT);
+    }
+
+    #[test]
+    fn static_pvh_rejects_et_dyn_while_dynamic_carrier_accepts() {
+        let elf = build_test_elf(
+            ET_DYN,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_flags: PF_R | PF_X,
+                p_offset: 0x1000,
+                p_vaddr: 0x10_0000,
+                p_paddr: 0x10_0000,
+                p_filesz: 0x40,
+                p_memsz: 0x40,
+            }],
+            0x2000,
+        );
+        let err = LoaderImage::<StaticPvh>::from_bytes(elf.clone(), 1).unwrap_err();
+        assert_eq!(err.code, E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC);
+
+        let dyn_img = LoaderImage::<DynamicCarrier>::from_bytes(elf, 1)
+            .expect("DynamicCarrier must accept ET_DYN");
+        assert!(dyn_img.rx_range(0x10_0000, 0x40).is_ok());
     }
 }

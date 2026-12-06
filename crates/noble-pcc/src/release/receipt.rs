@@ -127,16 +127,12 @@ pub struct ReleaseReceipt {
 
 impl ReleaseReceipt {
     /// Mint a `ReleaseReceipt` SOLELY from verified `ReleaseEvidence`.
-    pub fn from_evidence(
-        evidence: &ReleaseEvidence,
-        artifact_blake3: [u8; 32],
-        claim_id: [u8; 32],
-    ) -> Self {
+    pub fn from_evidence(evidence: &ReleaseEvidence) -> Self {
         let schema = RELEASE_RECEIPT_SCHEMA.to_string();
         let subject_kind = evidence.subject().kind_tag().to_string();
         let trust_model = evidence.trust_model().to_string();
-        let artifact_hex = hex32(&artifact_blake3);
-        let claim_hex = hex32(&claim_id);
+        let artifact_hex = hex32(evidence.artifact_blake3());
+        let claim_hex = hex32(evidence.claim_id());
         let source_closure_hex = hex32(evidence.source_closure_blake3());
         let base_closure_hex = hex32(evidence.base_closure_blake3());
         let export_hex = hex32(evidence.export_blake3());
@@ -531,12 +527,14 @@ mod tests {
         .expect("stage compiled base");
         let tc = PinnedToolchain::pinned_for_test();
         let subj = sample_subject();
-        let claim_id = subj.claim_id(snap.source_closure_blake3());
+        let expected_claim_id = subj.claim_id(snap.source_closure_blake3());
         let evidence = evaluate_release_gate(&tc, &snap, &base, subj, &sample_obs())
             .expect("release gate succeeds");
 
-        let receipt = ReleaseReceipt::from_evidence(&evidence, [0x33; 32], claim_id);
+        let receipt = ReleaseReceipt::from_evidence(&evidence);
         assert_eq!(receipt.trust_model(), RELEASE_TRUST_MODEL);
+        assert_eq!(receipt.artifact_blake3(), super::hex32(&[0x33; 32]));
+        assert_eq!(receipt.claim_id(), super::hex32(&expected_claim_id));
 
         let json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
         let parsed: UntrustedReceipt =
@@ -601,6 +599,16 @@ mod tests {
         let err = PinnedToolchain::verify(fake_lean, &custom_lean_sha)
             .expect_err("custom expected_lean_sha256 override must be rejected");
         assert_eq!(err.code, "E_RELEASE_UNPINNED_TOOLCHAIN");
+        assert!(
+            !crate::release::check::is_release_pinned_trust(
+                true,
+                true,
+                true,
+                &custom_lean_sha,
+                PINNED_LEAN_435_BINARY_SHA256,
+            ),
+            "is_release_pinned_trust must also reject explicit expected_lean_sha256 override even when equal to default"
+        );
 
         let custom_lib_sha = LeanTrustOptions {
             expected_libleanshared_sha256: Some("0".repeat(64)),
@@ -696,6 +704,63 @@ mod tests {
         )
         .expect_err("tampered cached .olean must fail closed");
         assert_eq!(err.code, "E_RELEASE_BASE_TAMPERED");
+
+        cleanup_ro_dir(&root);
+    }
+
+    #[test]
+    fn prepopulated_staging_dir_rejected_fail_closed() {
+        let root = fresh_temp_dir("nonempty_staging");
+        let sem_bytes = b"-- X86_64RegAllocSem v1";
+        let olean_bytes = b"COMPILED_OLEAN_PAYLOAD_V1";
+        let olean_pin = blake3::hash(olean_bytes).to_hex().to_string();
+
+        // 1. Pre-populated SourceSnapshot dir must fail closed with E_RELEASE_STAGING_NOT_EMPTY
+        let dirty_src = root.join("dirty_src");
+        fs::create_dir_all(&dirty_src).expect("mkdir dirty_src");
+        fs::write(dirty_src.join("stray.lean"), b"-- stray").expect("write stray");
+        let err = SourceSnapshot::materialize_from_bytes(
+            &dirty_src,
+            &[("X86_64RegAllocSem.lean", sem_bytes)],
+        )
+        .expect_err("pre-populated snapshot dir must fail closed");
+        assert_eq!(err.code, "E_RELEASE_STAGING_NOT_EMPTY");
+
+        // Fresh snapshot succeeds
+        let snap = SourceSnapshot::materialize_from_bytes(
+            &root.join("clean_src"),
+            &[("X86_64RegAllocSem.lean", sem_bytes)],
+        )
+        .expect("fresh snapshot succeeds");
+
+        // 2. Pre-populated stage_compiled_modules dir must fail closed
+        let dirty_base = root.join("dirty_base");
+        fs::create_dir_all(&dirty_base).expect("mkdir dirty_base");
+        fs::write(dirty_base.join("stray.olean"), b"STRAY").expect("write stray olean");
+        let err = AdmittedBaseClosure::stage_compiled_modules(
+            &dirty_base,
+            &snap,
+            &[("X86_64RegAllocSem", olean_bytes)],
+        )
+        .expect_err("pre-populated base dir must fail closed");
+        assert_eq!(err.code, "E_RELEASE_STAGING_NOT_EMPTY");
+
+        // 3. Pre-populated stage_authenticated_cache dir must fail closed
+        let raw_cache = root.join("raw_cache");
+        fs::create_dir_all(&raw_cache).expect("mkdir raw_cache");
+        fs::write(raw_cache.join("X86_64RegAllocSem.olean"), olean_bytes)
+            .expect("write cached olean");
+        let mut pins = BTreeMap::new();
+        pins.insert("X86_64RegAllocSem".to_string(), olean_pin);
+        let err = AdmittedBaseClosure::stage_authenticated_cache(
+            &dirty_base,
+            &snap,
+            &raw_cache,
+            &pins,
+            &["X86_64RegAllocSem"],
+        )
+        .expect_err("pre-populated authenticated cache staging dir must fail closed");
+        assert_eq!(err.code, "E_RELEASE_STAGING_NOT_EMPTY");
 
         cleanup_ro_dir(&root);
     }

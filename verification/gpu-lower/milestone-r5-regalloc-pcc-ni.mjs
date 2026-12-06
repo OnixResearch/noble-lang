@@ -475,7 +475,7 @@ function main() {
     assert.notEqual(neg5Res.status, 0, 'unauthenticated .olean cache MUST fail closed');
     const neg5Json = parseJsonStrict(neg5Res.stdout, 'neg5 (unauthenticated olean cache)');
     assert.equal(neg5Json.verified, false);
-    assert.equal(neg5Json.error_code, 'E_PCC_REGALLOC_UNAUTHENTICATED_CACHE');
+    assert.equal(neg5Json.error_code, 'E_RELEASE_BASE_UNAUTHENTICATED');
 
     const negativeControls = [
       {

@@ -23,6 +23,7 @@ pub const E_CLAIM_MISSING_DEPENDENCY: &str = "E_CLAIM_MISSING_DEPENDENCY";
 pub const E_CLAIM_CYCLE_DETECTED: &str = "E_CLAIM_CYCLE_DETECTED";
 pub const E_CLAIM_MISSING_BYTE_REFINEMENT: &str = "E_CLAIM_MISSING_BYTE_REFINEMENT";
 pub const E_CLAIM_MISSING_SOURCE_PROPERTY: &str = "E_CLAIM_MISSING_SOURCE_PROPERTY";
+pub const E_CLAIM_METADATA_MISMATCH: &str = "E_CLAIM_METADATA_MISMATCH";
 pub const E_CLAIM_ASSUMPTION_MISMATCH: &str = "E_CLAIM_ASSUMPTION_MISMATCH";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,19 +281,33 @@ impl ClaimRegistry {
             ));
         }
 
+        let mut metadata_matched = false;
         for br in &byte_refs {
             for sp in &source_props {
-                if br.assumptions == sp.assumptions {
-                    return Ok(JoinedKernelClaim {
-                        source_property_claim_id: sp.claim_id,
-                        byte_refinement_claim_id: br.claim_id,
-                        spec_id,
-                        contract_id,
-                        canonical_ssa_blake3,
-                        artifact_blake3,
-                    });
+                if br.entry_symbol == sp.entry_symbol
+                    && br.abi_id == sp.abi_id
+                    && br.observation_model == sp.observation_model
+                {
+                    metadata_matched = true;
+                    if br.assumptions == sp.assumptions {
+                        return Ok(JoinedKernelClaim {
+                            source_property_claim_id: sp.claim_id,
+                            byte_refinement_claim_id: br.claim_id,
+                            spec_id,
+                            contract_id,
+                            canonical_ssa_blake3,
+                            artifact_blake3,
+                        });
+                    }
                 }
             }
+        }
+
+        if !metadata_matched {
+            return Err(ClaimRegistryError::new(
+                E_CLAIM_METADATA_MISMATCH,
+                "SourceProperty and ByteRefinement entry_symbol, abi_id, or observation_model do not match",
+            ));
         }
 
         Err(ClaimRegistryError::new(

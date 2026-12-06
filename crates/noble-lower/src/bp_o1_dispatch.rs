@@ -1409,8 +1409,9 @@ impl ContractSlotTable {
         })
     }
 
-    /// Verify that `slot_index`'s emitted `0xE8 rel32` stub resolves to `range.offset()` inside
-    /// `image` and that `image` matches this table's bound image instance.
+    /// Verify that `slot_index`'s ACTUAL mapped 8-byte stub in `image` at `stub_offset` matches
+    /// `entry.stub_bytes`, decodes as a direct `0xE8 rel32; ret` instruction, and resolves to
+    /// `range.offset()` inside `image`.
     pub fn verify_stub_resolution(
         &self,
         slot_index: u16,
@@ -1423,23 +1424,44 @@ impl ContractSlotTable {
             ));
         }
         let entry = self.dispatch_slot(slot_index)?;
-        if entry.stub_bytes[0] != 0xE8 || entry.stub_bytes[5] != 0xC3 {
-            return Err(BpDispatchError::new(
-                E_SLOT_INDIRECT_GADGET_DETECTED,
-                format!("slot {slot_index} stub is not a direct call rel32 + ret"),
-            ));
-        }
         let stub_offset = self
             .stub_base_offset
             .checked_add(u32::from(slot_index) * (SLOT_STUB_SIZE as u32))
             .ok_or_else(|| {
                 BpDispatchError::new(E_SLOT_REL32_OVERFLOW, "stub_base_offset overflow")
             })?;
+        let stub_start = stub_offset as usize;
+        let stub_end = stub_start.checked_add(SLOT_STUB_SIZE).ok_or_else(|| {
+            BpDispatchError::new(E_SLOT_IMAGE_RANGE_OOB, "stub byte range overflow")
+        })?;
+        let actual_stub = image.bytes().get(stub_start..stub_end).ok_or_else(|| {
+            BpDispatchError::new(
+                E_SLOT_IMAGE_RANGE_OOB,
+                format!(
+                    "stub range [0x{stub_start:x}..0x{stub_end:x}) out of bounds for image len {}",
+                    image.len()
+                ),
+            )
+        })?;
+        if actual_stub != entry.stub_bytes {
+            return Err(BpDispatchError::new(
+                E_SLOT_HASH_MISMATCH,
+                format!(
+                    "mapped image stub bytes at 0x{stub_offset:x} disagree with slot {slot_index} stub_bytes"
+                ),
+            ));
+        }
+        if actual_stub[0] != 0xE8 || actual_stub[5] != 0xC3 {
+            return Err(BpDispatchError::new(
+                E_SLOT_INDIRECT_GADGET_DETECTED,
+                format!("slot {slot_index} mapped stub is not a direct call rel32 + ret"),
+            ));
+        }
         let rel32 = i32::from_le_bytes([
-            entry.stub_bytes[1],
-            entry.stub_bytes[2],
-            entry.stub_bytes[3],
-            entry.stub_bytes[4],
+            actual_stub[1],
+            actual_stub[2],
+            actual_stub[3],
+            actual_stub[4],
         ]);
         let resolved_target = i64::from(stub_offset) + 5 + i64::from(rel32);
         let resolved_u32 = u32::try_from(resolved_target).map_err(|_| {
@@ -2047,8 +2069,9 @@ mod tests {
         let c = make_contract("fn/bound/v1", "spec/bound", 64, 500, CAP_PURE, 0x01);
         let code_a = vec![0x48, 0x31, 0xC0, 0xC3];
         let code_b = vec![0x48, 0x89, 0xF8, 0xC3];
-        let img_a = make_image_with_slices(&[(0x3000, &code_a)]);
-        let img_b = make_image_with_slices(&[(0x3000, &code_b)]);
+        let expected_stub = encode_direct_call_stub(0x1000, 0x3000).expect("encode stub");
+        let img_a = make_image_with_slices(&[(0x1000, &expected_stub), (0x3000, &code_a)]);
+        let img_b = make_image_with_slices(&[(0x1000, &expected_stub), (0x3000, &code_b)]);
 
         let mut table = ContractSlotTable::for_image(&img_a, 42, 0x1000).unwrap();
         let r_a = img_a.range(0x3000, code_a.len() as u32).unwrap();
@@ -2060,7 +2083,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(cross_err.code, E_SLOT_IMAGE_MISMATCH);
 
-        // Registering from img_a succeeds and verify_stub_resolution returns AdmittedDispatchEntry.
+        // Registering from img_a succeeds and verify_stub_resolution reads & checks actual mapped stub bytes.
         let slot = table
             .register_slot(ImplCert::from_verified_range(c.clone(), &r_a), &r_a)
             .expect("register from bound image");
@@ -2075,5 +2098,19 @@ mod tests {
         // verify_stub_resolution against img_b fails closed with E_SLOT_IMAGE_MISMATCH.
         let wrong_img_err = table.verify_stub_resolution(slot, &img_b).unwrap_err();
         assert_eq!(wrong_img_err.code, E_SLOT_IMAGE_MISMATCH);
+
+        // Negative control: image with tampered stub byte at 0x1000 MUST fail closed with E_SLOT_HASH_MISMATCH.
+        let mut tampered_stub = expected_stub;
+        tampered_stub[1] ^= 0x01;
+        let img_tampered = make_image_with_slices(&[(0x1000, &tampered_stub), (0x3000, &code_a)]);
+        let mut tampered_table = ContractSlotTable::for_image(&img_tampered, 42, 0x1000).unwrap();
+        let r_t = img_tampered.range(0x3000, code_a.len() as u32).unwrap();
+        let slot_t = tampered_table
+            .register_slot(ImplCert::from_verified_range(c, &r_t), &r_t)
+            .expect("register slot in tampered image");
+        let stub_err = tampered_table
+            .verify_stub_resolution(slot_t, &img_tampered)
+            .unwrap_err();
+        assert_eq!(stub_err.code, E_SLOT_HASH_MISMATCH);
     }
 }

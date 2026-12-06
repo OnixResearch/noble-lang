@@ -4,14 +4,44 @@
 
 use std::collections::BTreeSet;
 
-use crate::pcc_elf::{
-    LeanTrustOptions, PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256,
-};
+use crate::pcc_elf::{LeanTrustOptions, PINNED_LEAN_435_BINARY_SHA256};
 
 use super::custody::{
     AdmittedBaseClosure, PinnedToolchain, ReleaseDenial, SourceSnapshot, RELEASE_NANODA_STACK_BYTES,
     RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
 };
+
+/// Decode a canonical 64-character lowercase/uppercase hexadecimal BLAKE3 digest into raw 32 bytes.
+pub fn decode_hex_32(hex: &str, field: &str) -> Result<[u8; 32], ReleaseDenial> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return Err(ReleaseDenial::new(
+            "E_RELEASE_INVALID_HEX_DIGEST",
+            format!(
+                "field `{field}` must be a 64-char hex digest, got {} bytes",
+                trimmed.len()
+            ),
+        ));
+    }
+    let mut out = [0u8; 32];
+    let bytes = trimmed.as_bytes();
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char).to_digit(16).ok_or_else(|| {
+            ReleaseDenial::new(
+                "E_RELEASE_INVALID_HEX_DIGEST",
+                format!("field `{field}` contains non-hex character"),
+            )
+        })?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16).ok_or_else(|| {
+            ReleaseDenial::new(
+                "E_RELEASE_INVALID_HEX_DIGEST",
+                format!("field `{field}` contains non-hex character"),
+            )
+        })?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
 
 /// Single release-authority predicate checking whether `trust` + `lean_binary_sha256` +
 /// semantics/base/callee-store pins satisfy pinned release custody.
@@ -41,24 +71,10 @@ pub fn is_release_pinned_trust(
         || allow_unpinned_lean
         || allow_unpinned_semantics
         || allow_unpinned_base_cache
+        || expected_lean_sha256.is_some()
+        || expected_libleanshared_sha256.is_some()
     {
         return false;
-    }
-    if let Some(ref explicit) = expected_lean_sha256 {
-        if !explicit
-            .trim()
-            .eq_ignore_ascii_case(PINNED_LEAN_435_BINARY_SHA256)
-        {
-            return false;
-        }
-    }
-    if let Some(ref explicit_lib) = expected_libleanshared_sha256 {
-        if !explicit_lib
-            .trim()
-            .eq_ignore_ascii_case(PINNED_LIBLEANSHARED_435_SHA256)
-        {
-            return false;
-        }
     }
     lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
 }
@@ -158,6 +174,44 @@ impl Subject {
             Self::StoreWorld { .. } => "store_world",
             Self::StoreWorldRegalloc { .. } => "store_world_regalloc",
             Self::TransitionSpec { .. } => "transition_spec",
+        }
+    }
+
+    /// Derive the canonical 32-byte artifact BLAKE3 digest directly from `Subject`
+    /// with exhaustive field matching (ZERO `..` struct wildcards).
+    pub fn artifact_blake3(&self) -> [u8; 32] {
+        match self {
+            Self::Leaf {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3,
+                stmt_blake3: _,
+            } => *elf_text_blake3,
+            Self::Linked {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3,
+                stmt_blake3: _,
+                callee_count: _,
+            } => *elf_text_blake3,
+            Self::StoreWorld {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3,
+                stmt_blake3: _,
+            } => *elf_text_blake3,
+            Self::StoreWorldRegalloc {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3,
+                stmt_blake3: _,
+            } => *elf_text_blake3,
+            Self::TransitionSpec {
+                spec_name: _,
+                spec_blake3,
+                stmt_blake3: _,
+            } => *spec_blake3,
         }
     }
 
@@ -261,6 +315,8 @@ pub struct DualKernelObservation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseEvidence {
     subject: Subject,
+    artifact_blake3: [u8; 32],
+    claim_id: [u8; 32],
     source_closure_blake3: [u8; 32],
     base_closure_blake3: [u8; 32],
     lean_binary_sha256: String,
@@ -277,6 +333,14 @@ pub struct ReleaseEvidence {
 impl ReleaseEvidence {
     pub fn subject(&self) -> &Subject {
         &self.subject
+    }
+
+    pub fn artifact_blake3(&self) -> &[u8; 32] {
+        &self.artifact_blake3
+    }
+
+    pub fn claim_id(&self) -> &[u8; 32] {
+        &self.claim_id
     }
 
     pub fn source_closure_blake3(&self) -> &[u8; 32] {
@@ -421,8 +485,13 @@ pub fn evaluate_release_gate(
         .map(|a| (*a).to_string())
         .collect();
 
+    let artifact_blake3 = subject.artifact_blake3();
+    let claim_id = subject.claim_id(source_snapshot.source_closure_blake3());
+
     Ok(ReleaseEvidence {
         subject,
+        artifact_blake3,
+        claim_id,
         source_closure_blake3: *source_snapshot.source_closure_blake3(),
         base_closure_blake3: *base_closure.base_closure_blake3(),
         lean_binary_sha256: toolchain.lean_binary_sha256().to_string(),

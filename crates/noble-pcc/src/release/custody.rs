@@ -333,6 +333,12 @@ fn blake3_domain_bytes(domain: &str, payload: &[u8]) -> [u8; 32] {
 
 fn ensure_private_dir_writable(dir: &Path) -> Result<(), ReleaseDenial> {
     if dir.exists() {
+        if !dir.is_dir() {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_STAGING_NOT_EMPTY",
+                format!("staging target `{}` exists and is not a directory", dir.display()),
+            ));
+        }
         #[cfg(unix)]
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
             ReleaseDenial::new(
@@ -340,6 +346,21 @@ fn ensure_private_dir_writable(dir: &Path) -> Result<(), ReleaseDenial> {
                 format!("failed setting 0o700 on `{}`: {e}", dir.display()),
             )
         })?;
+        let mut entries = fs::read_dir(dir).map_err(|e| {
+            ReleaseDenial::new(
+                "E_RELEASE_SNAPSHOT_IO",
+                format!("failed reading staging dir `{}`: {e}", dir.display()),
+            )
+        })?;
+        if entries.next().is_some() {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_STAGING_NOT_EMPTY",
+                format!(
+                    "refusing non-empty staging directory `{}`: release custody requires a fresh empty directory",
+                    dir.display()
+                ),
+            ));
+        }
         return Ok(());
     }
     let mut b = fs::DirBuilder::new();

@@ -3939,7 +3939,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         None
     };
 
-    let release_receipt_blake3 = match (
+    let (trust_model, release_receipt_blake3) = match (
         trust_model == RELEASE_TRUST_MODEL,
         independent_kernel_recheck.as_ref(),
         PinnedToolchain::verify(&verified_tc.lean_bin, &args.trust),
@@ -3966,17 +3966,17 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
                 &release_snap,
                 &olean_entries,
             )?;
-            let ssa_b3 = *blake3::hash(ssa_blake3.as_bytes()).as_bytes();
+            let ssa_b3 = crate::release::check::decode_hex_32(&ssa_blake3, "ssa_blake3")?;
             let elf_b3 = *blake3::hash(&extracted_bytes).as_bytes();
-            let stmt_b3 = *blake3::hash(stmt_blake3.as_bytes()).as_bytes();
-            let export_b3 = *blake3::hash(ind.export_blake3.as_bytes()).as_bytes();
+            let stmt_b3 = crate::release::check::decode_hex_32(&stmt_blake3, "stmt_blake3")?;
+            let export_b3 =
+                crate::release::check::decode_hex_32(&ind.export_blake3, "export_blake3")?;
             let subject = Subject::Leaf {
                 fn_name: fn_name.clone(),
                 ssa_blake3: ssa_b3,
                 elf_text_blake3: elf_b3,
                 stmt_blake3: stmt_b3,
             };
-            let claim_id = subject.claim_id(release_snap.source_closure_blake3());
             let obs = DualKernelObservation {
                 lean_exit_ok: true,
                 nanoda_passed: ind.nanoda_passed,
@@ -3993,17 +3993,25 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
                 subject,
                 &obs,
             )?;
-            let release_receipt = ReleaseReceipt::from_evidence(&evidence, elf_b3, claim_id);
-            Some(release_receipt.receipt_blake3().to_string())
+            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
+            (
+                release_receipt.trust_model().to_string(),
+                Some(release_receipt.receipt_blake3().to_string()),
+            )
         }
         _ => {
-            let _diag = DevDiagnostic::new(
-                trust_model.clone(),
+            let honest_trust = if trust_model == RELEASE_TRUST_MODEL {
+                "unpinned-dev".to_string()
+            } else {
+                trust_model
+            };
+            let diag = DevDiagnostic::new(
+                honest_trust,
                 "non-release custody or single-kernel run",
                 "leaf",
                 verified_tc.lean_binary_sha256.clone(),
             );
-            None
+            (diag.trust_model, None)
         }
     };
 
@@ -5887,7 +5895,7 @@ mod tests {
             elf_text_blake3: [0x22; 32],
             stmt_blake3: [0x33; 32],
         };
-        let claim_id = subj.claim_id(snap.source_closure_blake3());
+        let _expected_claim_id = subj.claim_id(snap.source_closure_blake3());
         let obs = DualKernelObservation {
             lean_exit_ok: true,
             nanoda_passed: true,
@@ -5899,7 +5907,7 @@ mod tests {
         };
         let evidence = evaluate_release_gate(&tc, &snap, &base, subj, &obs)
             .expect("pinned dual-kernel leaf evidence must succeed");
-        let receipt = ReleaseReceipt::from_evidence(&evidence, [0x22; 32], claim_id);
+        let receipt = ReleaseReceipt::from_evidence(&evidence);
         let json = serde_json::to_string(&receipt).expect("serialize leaf release receipt");
         let parsed: UntrustedReceipt =
             serde_json::from_str(&json).expect("decode untrusted leaf receipt");

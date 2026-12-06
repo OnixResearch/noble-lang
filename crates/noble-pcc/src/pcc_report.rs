@@ -7476,6 +7476,12 @@ pub fn evaluate_release_claim_bundle(
     registry: &ClaimRegistry,
     required_kernels: &[ReleaseKernelQuery],
 ) -> Result<ReleaseClaimBundleReport, PccElfError> {
+    if required_kernels.is_empty() {
+        return Err(PccElfError::new(
+            "E_CLAIM_NO_REQUIRED_KERNELS",
+            "evaluate_release_claim_bundle requires at least one required kernel (0 joins cannot pass)",
+        ));
+    }
     let mut joined_kernels = Vec::with_capacity(required_kernels.len());
     for query in required_kernels {
         let ReleaseKernelQuery {

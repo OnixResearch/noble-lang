@@ -2134,11 +2134,12 @@ pub fn run_verify_store_world_regalloc_pcc(
     // 9. Route trust_model & release receipt minting through the single release authority.
     let (trust_model, release_receipt_blake3) = match (&custody_mode, &independent_kernel_recheck) {
         (CustodyMode::PinnedRelease(pinned_tc), Some(ind)) if semantics_pinned => {
-            let ssa_b3 = *blake3::hash(parsed.ssa_blake3().as_bytes()).as_bytes();
+            let ssa_b3 = crate::release::check::decode_hex_32(parsed.ssa_blake3(), "ssa_blake3")?;
             let alloc_b3 = *blake3::hash(alloc_map_raw.as_bytes()).as_bytes();
             let elf_b3 = *blake3::hash(&elf_text_bytes).as_bytes();
-            let stmt_b3 = *blake3::hash(stmt_blake3.as_bytes()).as_bytes();
-            let export_b3 = *blake3::hash(ind.export_blake3.as_bytes()).as_bytes();
+            let stmt_b3 = crate::release::check::decode_hex_32(&stmt_blake3, "stmt_blake3")?;
+            let export_b3 =
+                crate::release::check::decode_hex_32(&ind.export_blake3, "export_blake3")?;
             let subject = Subject::StoreWorldRegalloc {
                 fn_name: parsed.fn_name().to_string(),
                 ssa_blake3: ssa_b3,
@@ -2146,7 +2147,6 @@ pub fn run_verify_store_world_regalloc_pcc(
                 elf_text_blake3: elf_b3,
                 stmt_blake3: stmt_b3,
             };
-            let claim_id = subject.claim_id(source_snapshot.source_closure_blake3());
             let obs = DualKernelObservation {
                 lean_exit_ok: true,
                 nanoda_passed: ind.nanoda_passed,
@@ -2158,19 +2158,24 @@ pub fn run_verify_store_world_regalloc_pcc(
             };
             let evidence =
                 evaluate_release_gate(pinned_tc, &source_snapshot, &base_closure, subject, &obs)?;
-            let release_receipt = ReleaseReceipt::from_evidence(&evidence, elf_b3, claim_id);
+            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
             (
                 release_receipt.trust_model().to_string(),
                 Some(release_receipt.receipt_blake3().to_string()),
             )
         }
         _ => {
-            let diag_trust = compute_regalloc_trust_model(
+            let raw_diag_trust = compute_regalloc_trust_model(
                 independent_kernel_recheck.is_some(),
                 semantics_pinned,
                 trust,
                 &lean_binary_sha256,
             );
+            let diag_trust = if raw_diag_trust == crate::release::custody::RELEASE_TRUST_MODEL {
+                "unpinned-dev".to_string()
+            } else {
+                raw_diag_trust
+            };
             let diag = DevDiagnostic::new(
                 diag_trust,
                 "non-release custody or single-kernel run",
@@ -2378,7 +2383,8 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
         .expect_err("unauthenticated X86_64RegAllocSem.olean must fail closed");
         assert_eq!(err_unpinned.code, "E_RELEASE_BASE_UNAUTHENTICATED");
 
-        // (b) Wrong pin MUST fail closed!
+        // (b) Wrong pin MUST fail closed (using a fresh sandbox so staging dir is empty)!
+        let sandbox_b = RegallocSandbox::create().expect("sandbox_b");
         let mut wrong_pin_trust = LeanTrustOptions::default();
         wrong_pin_trust
             .expected_olean_blake3
@@ -2387,7 +2393,7 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
             b"-- sem",
             Path::new("/nonexistent/lean"),
             Some(&caller_olean_dir),
-            &sandbox,
+            &sandbox_b,
             10_000,
             &wrong_pin_trust,
         )

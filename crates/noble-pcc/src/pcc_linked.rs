@@ -5384,7 +5384,7 @@ pub fn run_verify_linked_pcc_with_profile(
     let verified_call_sites =
         collect_verified_linked_call_sites(&parsed.prog.body, &verified_callees)?;
 
-    let release_receipt_blake3 = match (
+    let (trust_model, release_receipt_blake3) = match (
         trust_model == RELEASE_TRUST_MODEL,
         independent_kernel_recheck.as_ref(),
         PinnedToolchain::verify(&verified_tc.lean_bin, &args.trust),
@@ -5411,10 +5411,12 @@ pub fn run_verify_linked_pcc_with_profile(
                 &release_snap,
                 &olean_entries,
             )?;
-            let ssa_b3 = *blake3::hash(parsed.canonical_ssa_blake3.as_bytes()).as_bytes();
+            let ssa_b3 =
+                crate::release::check::decode_hex_32(&parsed.canonical_ssa_blake3, "ssa_blake3")?;
             let elf_b3 = *blake3::hash(linked_image_bytes).as_bytes();
-            let stmt_b3 = *blake3::hash(stmt_blake3.as_bytes()).as_bytes();
-            let export_b3 = *blake3::hash(ind.export_blake3.as_bytes()).as_bytes();
+            let stmt_b3 = crate::release::check::decode_hex_32(&stmt_blake3, "stmt_blake3")?;
+            let export_b3 =
+                crate::release::check::decode_hex_32(&ind.export_blake3, "export_blake3")?;
             let subject = Subject::Linked {
                 fn_name: parsed.fn_name.clone(),
                 ssa_blake3: ssa_b3,
@@ -5422,7 +5424,6 @@ pub fn run_verify_linked_pcc_with_profile(
                 stmt_blake3: stmt_b3,
                 callee_count: verified_callees.len(),
             };
-            let claim_id = subject.claim_id(release_snap.source_closure_blake3());
             let obs = DualKernelObservation {
                 lean_exit_ok: true,
                 nanoda_passed: ind.nanoda_passed,
@@ -5439,17 +5440,25 @@ pub fn run_verify_linked_pcc_with_profile(
                 subject,
                 &obs,
             )?;
-            let release_receipt = ReleaseReceipt::from_evidence(&evidence, elf_b3, claim_id);
-            Some(release_receipt.receipt_blake3().to_string())
+            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
+            (
+                release_receipt.trust_model().to_string(),
+                Some(release_receipt.receipt_blake3().to_string()),
+            )
         }
         _ => {
-            let _diag = DevDiagnostic::new(
-                trust_model.clone(),
+            let honest_trust = if trust_model == RELEASE_TRUST_MODEL {
+                "unpinned-dev".to_string()
+            } else {
+                trust_model
+            };
+            let diag = DevDiagnostic::new(
+                honest_trust,
                 "non-release custody or single-kernel run",
                 "linked",
                 verified_tc.lean_binary_sha256.clone(),
             );
-            None
+            (diag.trust_model, None)
         }
     };
 
@@ -6357,7 +6366,8 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
             .expect_err("custom --expected-lean-sha256 MUST fail --register-store");
         assert_eq!(err.code, "E_PCC_REGISTER_REQUIRES_PINNED_TRUST");
 
-        // 3. Explicit `--expected-lean-sha256` matching the compiled-in release pin still passes!
+        // 3. Explicit `--expected-lean-sha256` override (even equal to default) is disqualified from
+        //    pinned release trust to stay unified with `PinnedToolchain::verify`!
         let release_explicit = LeanTrustOptions {
             expected_lean_sha256: Some(PINNED_LEAN_435_BINARY_SHA256.to_string()),
             ..LeanTrustOptions::default()
@@ -6369,10 +6379,19 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
                 &release_explicit,
                 PINNED_LEAN_435_BINARY_SHA256
             ),
+            "unpinned-dev"
+        );
+        assert_eq!(
+            compute_linked_trust_model(
+                true,
+                true,
+                &LeanTrustOptions::default(),
+                PINNED_LEAN_435_BINARY_SHA256
+            ),
             "lean4.35+nanoda-8MB+leanchecker-paranoid"
         );
-        validate_register_store_gate(Some(store), true, false, None, &release_explicit)
-            .expect("exact release PINNED_LEAN_435_BINARY_SHA256 passes register gate");
+        validate_register_store_gate(Some(store), true, false, None, &LeanTrustOptions::default())
+            .expect("default pinned trust passes register gate");
     }
 
     #[test]
@@ -8402,7 +8421,7 @@ fn r34_p2_5_caller(buf.u8 %buf, %n: i64) -> i64 {{
             stmt_blake3: [0x34; 32],
             callee_count: 2,
         };
-        let claim_id = subj.claim_id(snap.source_closure_blake3());
+        let _expected_claim_id = subj.claim_id(snap.source_closure_blake3());
         let obs = DualKernelObservation {
             lean_exit_ok: true,
             nanoda_passed: true,
@@ -8414,7 +8433,7 @@ fn r34_p2_5_caller(buf.u8 %buf, %n: i64) -> i64 {{
         };
         let evidence = evaluate_release_gate(&tc, &snap, &base, subj, &obs)
             .expect("pinned dual-kernel linked evidence must succeed");
-        let receipt = ReleaseReceipt::from_evidence(&evidence, [0x23; 32], claim_id);
+        let receipt = ReleaseReceipt::from_evidence(&evidence);
         let json = serde_json::to_string(&receipt).expect("serialize linked release receipt");
         let parsed: UntrustedReceipt =
             serde_json::from_str(&json).expect("decode untrusted linked receipt");

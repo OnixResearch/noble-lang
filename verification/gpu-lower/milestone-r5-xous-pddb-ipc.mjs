@@ -779,17 +779,24 @@ async function main() {
     // Put secrets into both hidden bases (note slot = key & 7, choose distinct low 3 bits)
     setPddbIo(ioPHi, secretKeys[0], secretVals[0]);
     assert.equal(runPddb(diskHi, ioPHi, 4n, 1n, 'put_b1_k0'), 0n);
-    // P1-9 regression: rewriting the same bank with the same plaintext MUST produce different ciphertext!
+    const genAfterFirstWrite = readU64LE(diskHi.u8, 48);
+    // P1-9 regression: rewriting the same bank with the same plaintext MUST advance monotonic generation AND produce different ciphertext!
     const bank1BeforeRewrite = new Uint8Array(diskHi.u8.subarray(512 + 512 + 256, 512 + 512 + 512));
     setPddbIo(ioPHi, secretKeys[0], secretVals[0]);
     assert.equal(runPddb(diskHi, ioPHi, 4n, 1n, 'put_b1_k0_gen3'), 0n);
+    const genAfterSecondWrite = readU64LE(diskHi.u8, 48);
     setPddbIo(ioPHi, secretKeys[0], secretVals[0]);
     assert.equal(runPddb(diskHi, ioPHi, 4n, 1n, 'put_b1_k0_gen4_same_bank'), 0n);
+    const genAfterThirdWrite = readU64LE(diskHi.u8, 48);
     const bank1AfterRewrite = new Uint8Array(diskHi.u8.subarray(512 + 512 + 256, 512 + 512 + 512));
-    const perWriteMonotonicNonceVerified = Buffer.compare(bank1BeforeRewrite, bank1AfterRewrite) !== 0;
+    const perWriteMonotonicNonceVerified =
+      genAfterFirstWrite >= 1n &&
+      genAfterSecondWrite === genAfterFirstWrite + 1n &&
+      genAfterThirdWrite === genAfterSecondWrite + 1n &&
+      Buffer.compare(bank1BeforeRewrite, bank1AfterRewrite) !== 0;
     assert.ok(
       perWriteMonotonicNonceVerified,
-      'P1-9: consecutive writes of identical plaintext to the same bank MUST NOT reuse keystream!',
+      `P1-9: consecutive writes MUST advance monotonic generation (${genAfterFirstWrite} -> ${genAfterSecondWrite} -> ${genAfterThirdWrite}) and MUST NOT reuse keystream!`,
     );
     setPddbIo(ioPHi, secretKeys[1], secretVals[1]);
     assert.equal(runPddb(diskHi, ioPHi, 4n, 1n, 'put_b1_k1'), 0n);

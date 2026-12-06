@@ -7652,7 +7652,7 @@ pub fn run_verify_store_world_pcc_with_registration(
         }
     };
 
-    let release_receipt_blake3 = match (
+    let (trust_model, release_receipt_blake3) = match (
         trust_model == RELEASE_TRUST_MODEL,
         independent_kernel_recheck.as_ref(),
         PinnedToolchain::verify(&verified_toolchain.lean_bin, &args.trust),
@@ -7679,17 +7679,20 @@ pub fn run_verify_store_world_pcc_with_registration(
                 &release_snap,
                 &olean_entries,
             )?;
-            let ssa_b3 = *blake3::hash(ssa_blake3.as_deref().unwrap_or("").as_bytes()).as_bytes();
+            let ssa_b3 = match ssa_blake3.as_deref() {
+                Some(hex) => crate::release::check::decode_hex_32(hex, "ssa_blake3")?,
+                None => [0u8; 32],
+            };
             let elf_b3 = *blake3::hash(linked_image_bytes).as_bytes();
-            let stmt_b3 = *blake3::hash(stmt_blake3.as_bytes()).as_bytes();
-            let export_b3 = *blake3::hash(ind.export_blake3.as_bytes()).as_bytes();
+            let stmt_b3 = crate::release::check::decode_hex_32(&stmt_blake3, "stmt_blake3")?;
+            let export_b3 =
+                crate::release::check::decode_hex_32(&ind.export_blake3, "export_blake3")?;
             let subject = Subject::StoreWorld {
                 fn_name: default_symbol.clone(),
                 ssa_blake3: ssa_b3,
                 elf_text_blake3: elf_b3,
                 stmt_blake3: stmt_b3,
             };
-            let claim_id = subject.claim_id(release_snap.source_closure_blake3());
             let obs = DualKernelObservation {
                 lean_exit_ok: true,
                 nanoda_passed: ind.nanoda_passed,
@@ -7706,17 +7709,25 @@ pub fn run_verify_store_world_pcc_with_registration(
                 subject,
                 &obs,
             )?;
-            let release_receipt = ReleaseReceipt::from_evidence(&evidence, elf_b3, claim_id);
-            Some(release_receipt.receipt_blake3().to_string())
+            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
+            (
+                release_receipt.trust_model().to_string(),
+                Some(release_receipt.receipt_blake3().to_string()),
+            )
         }
         _ => {
-            let _diag = DevDiagnostic::new(
-                trust_model.clone(),
+            let honest_trust = if trust_model == RELEASE_TRUST_MODEL {
+                "unpinned-dev".to_string()
+            } else {
+                trust_model
+            };
+            let diag = DevDiagnostic::new(
+                honest_trust,
                 "non-release custody or single-kernel run",
                 "store_world",
                 verified_toolchain.lean_binary_sha256.clone(),
             );
-            None
+            (diag.trust_model, None)
         }
     };
 
@@ -7976,6 +7987,15 @@ mod tests {
                 true,
                 true,
                 &explicit_release,
+                PINNED_LEAN_435_BINARY_SHA256
+            ),
+            "unpinned-dev"
+        );
+        assert_eq!(
+            compute_store_world_trust_model(
+                true,
+                true,
+                &LeanTrustOptions::default(),
                 PINNED_LEAN_435_BINARY_SHA256
             ),
             "lean4.35+nanoda-8MB+leanchecker-paranoid"
@@ -11198,7 +11218,7 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
             elf_text_blake3: [0x24; 32],
             stmt_blake3: [0x35; 32],
         };
-        let claim_id = subj.claim_id(snap.source_closure_blake3());
+        let _expected_claim_id = subj.claim_id(snap.source_closure_blake3());
         let obs = DualKernelObservation {
             lean_exit_ok: true,
             nanoda_passed: true,
@@ -11210,7 +11230,7 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
         };
         let evidence = evaluate_release_gate(&tc, &snap, &base, subj, &obs)
             .expect("pinned dual-kernel store_world evidence must succeed");
-        let receipt = ReleaseReceipt::from_evidence(&evidence, [0x24; 32], claim_id);
+        let receipt = ReleaseReceipt::from_evidence(&evidence);
         let json = serde_json::to_string(&receipt).expect("serialize store_world release receipt");
         let parsed: UntrustedReceipt =
             serde_json::from_str(&json).expect("decode untrusted store_world receipt");
