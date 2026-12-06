@@ -1,0 +1,364 @@
+{
+  "schema": "noble-p3b-regalloc-os-suite-receipt/v1",
+  "status": "passed",
+  "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+  "summary": {
+    "pcc_certified_kernel_count": 6,
+    "nonzero_spill_frame_certified_count": 1,
+    "pcc_certified_canonical_bytes_total": 1593,
+    "pcc_certified_regalloc_bytes_total": 396,
+    "pcc_certified_compression_ratio": 4.023,
+    "production_os_kernel_count": 5,
+    "production_os_canonical_bytes_total": 18512,
+    "production_os_regalloc_bytes_total": 5346,
+    "production_os_compression_ratio": 3.463,
+    "total_zen5_prot_none_parity_calls": 13200,
+    "total_zen5_mismatches": 0,
+    "total_zen5_callee_saved_clobbers": 0,
+    "cold_vs_warm_identical": true,
+    "cold_pin_mismatch_fail_closed": true,
+    "proofs_dir_olean_count": 0,
+    "total_wall_ms": 431273.196
+  },
+  "pcc_certified_kernels": [
+    {
+      "name": "os_nvme_sq_doorbell",
+      "domain": "nvme_queue",
+      "description": "NVMe 1.4 SQ tail doorbell ring-wrap & descriptor counter update",
+      "custody_mode": "cold_build_seed",
+      "canonical_bytes": 212,
+      "regalloc_bytes": 36,
+      "bytes_saved": 176,
+      "compression_ratio": 5.889,
+      "frame_bytes": 0,
+      "static_stack_bound_bytes": 8,
+      "callee_saved_pushed": [
+        "rbx"
+      ],
+      "ssa_blake3": "0b102ab9d81d45f0b2d660d7ea62f5c2e405b0b976ff8c0b78e8b64aca3e2031",
+      "elf_text_blake3": "a45a73117588e397852f7b104634355304bc1bc25a535781a58b6a263752ad1e",
+      "raw_text_blake3": "f24c8464536ac532582540b858cc1157e689f551ea000382f82c883d8de4cbc1",
+      "stmt_blake3": "69920eebf53ffdc8b8fe3bcb1c4b3f5bc7dbe8142f488464c936540e9c80b5ad",
+      "semantics_blake3": "50e00d5978c9dcb1f43b568d1b9ecb51e7ba4b577eab14aeccdb3d457f2b1712",
+      "release_receipt_blake3": "9b94a843d53052076417623c2030919b1362dd376346e0ae289e4f2bcd121f11",
+      "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "lean_ms": 220,
+      "nanoda_ms": 2247,
+      "nanoda_declarations_checked": 3987,
+      "nanoda_stack_size_bytes": 8388608,
+      "leanchecker_paranoid_ms": 47002,
+      "zen5_prot_none_parity": {
+        "calls": 1200,
+        "mismatches": 0,
+        "callee_saved_clobbers": 0
+      },
+      "canon_fn_name": "os_nvme_sq_doorbell"
+    },
+    {
+      "name": "os_wasi_rights_attenuate",
+      "domain": "wasi_cap_bridge",
+      "description": "WASI Preview-1 capability rights attenuation with immediate bitmask folding",
+      "custody_mode": "authenticated_warm_cache",
+      "canonical_bytes": 237,
+      "regalloc_bytes": 40,
+      "bytes_saved": 197,
+      "compression_ratio": 5.925,
+      "frame_bytes": 0,
+      "static_stack_bound_bytes": 8,
+      "callee_saved_pushed": [
+        "rbx"
+      ],
+      "ssa_blake3": "f9de6b4fd725947d3c8afcc53505aba7b2aac700c0b248825b8c62e9a118dc84",
+      "elf_text_blake3": "641afedb5baad1e72909cad6ae05f30acf0d95fcaaefc74530fad7a0ac720788",
+      "raw_text_blake3": "adfb074ef11195f6ca33fc8143753b76bb0aef7e05536464f9ada6aa94decc5d",
+      "stmt_blake3": "18506d832352be583760c0e7456d957737aa13387743120db160fb6815ba6c4e",
+      "semantics_blake3": "50e00d5978c9dcb1f43b568d1b9ecb51e7ba4b577eab14aeccdb3d457f2b1712",
+      "release_receipt_blake3": "c51ad6485616bfe6b6d4248da71b35f053019cb99388f73d2651fb8a41e181e1",
+      "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "lean_ms": 221,
+      "nanoda_ms": 2127,
+      "nanoda_declarations_checked": 3987,
+      "nanoda_stack_size_bytes": 8388608,
+      "leanchecker_paranoid_ms": 49349,
+      "zen5_prot_none_parity": {
+        "calls": 1200,
+        "mismatches": 0,
+        "callee_saved_clobbers": 0
+      },
+      "canon_fn_name": "os_wasi_rights_attenuate"
+    },
+    {
+      "name": "os_napi_budget_step",
+      "domain": "napi_dma_ring",
+      "description": "NAPI DMA ring bounded poll-budget credit accumulator with load64/store64",
+      "custody_mode": "authenticated_warm_cache",
+      "canonical_bytes": 199,
+      "regalloc_bytes": 53,
+      "bytes_saved": 146,
+      "compression_ratio": 3.755,
+      "frame_bytes": 0,
+      "static_stack_bound_bytes": 16,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12"
+      ],
+      "ssa_blake3": "a5ae22297172e57e4cf27947fc05bccb56324273140669556dae2fb35359fea1",
+      "elf_text_blake3": "926373bc9ed9adf93300f643e07ba7294a095758cb23b2609f282a859fdadc60",
+      "raw_text_blake3": "90925e24c36b6a56121efc763d870149e3674822007eee24cb54913611f7b1a8",
+      "stmt_blake3": "fc87c47b129feec04f62443f8b3e0a70ae2c394d5b6b42c90b9fb94a7b7ccf2a",
+      "semantics_blake3": "50e00d5978c9dcb1f43b568d1b9ecb51e7ba4b577eab14aeccdb3d457f2b1712",
+      "release_receipt_blake3": "49e697473fca3848486a0060ed7025d4fd9b4ea709981bf54bf57ae4f073953b",
+      "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "lean_ms": 220,
+      "nanoda_ms": 2206,
+      "nanoda_declarations_checked": 3987,
+      "nanoda_stack_size_bytes": 8388608,
+      "leanchecker_paranoid_ms": 49433,
+      "zen5_prot_none_parity": {
+        "calls": 1200,
+        "mismatches": 0,
+        "callee_saved_clobbers": 0
+      },
+      "canon_fn_name": "os_napi_budget_step"
+    },
+    {
+      "name": "os_xous_ipc_subsumption",
+      "domain": "xous_ipc",
+      "description": "Xous IPC / SIP directional subsumption check with branch & callee-saved regs",
+      "custody_mode": "authenticated_warm_cache",
+      "canonical_bytes": 253,
+      "regalloc_bytes": 75,
+      "bytes_saved": 178,
+      "compression_ratio": 3.373,
+      "frame_bytes": 0,
+      "static_stack_bound_bytes": 16,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12"
+      ],
+      "ssa_blake3": "a8a953426122156d2fb677fa32ffb41ec05155a9072fc3cb40799a31bd0e9227",
+      "elf_text_blake3": "4aa8cf80842f0f5db0020e71bd60efcf26b7874d04879a55ad006e1793892ade",
+      "raw_text_blake3": "54f3123a9d625b4a3ed6ad69143dba32d893e0febc58a8f2d2fb6e0fd5ff2b78",
+      "stmt_blake3": "87513cd394e0347c9714b733df4cef46cd792af321c00203ddff29e5239a0823",
+      "semantics_blake3": "50e00d5978c9dcb1f43b568d1b9ecb51e7ba4b577eab14aeccdb3d457f2b1712",
+      "release_receipt_blake3": "7a8339977d10e3092f9372bab1ed78770cc5717ca3e64ea8651febccfb691c16",
+      "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "lean_ms": 281,
+      "nanoda_ms": 2347,
+      "nanoda_declarations_checked": 3987,
+      "nanoda_stack_size_bytes": 8388608,
+      "leanchecker_paranoid_ms": 49574,
+      "zen5_prot_none_parity": {
+        "calls": 1200,
+        "mismatches": 0,
+        "callee_saved_clobbers": 0
+      },
+      "canon_fn_name": "os_xous_ipc_subsumption"
+    },
+    {
+      "name": "os_quic_pn_window",
+      "domain": "quic_tls13",
+      "description": "QUIC v1 1-RTT packet-number anti-replay window check & state update",
+      "custody_mode": "authenticated_warm_cache",
+      "canonical_bytes": 230,
+      "regalloc_bytes": 63,
+      "bytes_saved": 167,
+      "compression_ratio": 3.651,
+      "frame_bytes": 0,
+      "static_stack_bound_bytes": 8,
+      "callee_saved_pushed": [
+        "rbx"
+      ],
+      "ssa_blake3": "8d66c1154dde2c1befb37e2125596b99c63bea3151eb9ffd18805fe7d227c3c9",
+      "elf_text_blake3": "0705916deda1790f16c63d42140216a480e40d5b5c19ae8b185334dbccd704ef",
+      "raw_text_blake3": "ca50e93c72e0e4092507b8847f519c88f331a33952d754a5988aaf9760062f5a",
+      "stmt_blake3": "d73d6ee6a160e524832f483a3002ed74695827a56cabc3e3ce50a62d8f8eb556",
+      "semantics_blake3": "50e00d5978c9dcb1f43b568d1b9ecb51e7ba4b577eab14aeccdb3d457f2b1712",
+      "release_receipt_blake3": "51d010b573f5806d7b6c1339bac25d9c22a6ef39c36c7f1fabe2264ff4bfe4ae",
+      "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "lean_ms": 301,
+      "nanoda_ms": 2327,
+      "nanoda_declarations_checked": 3987,
+      "nanoda_stack_size_bytes": 8388608,
+      "leanchecker_paranoid_ms": 50919,
+      "zen5_prot_none_parity": {
+        "calls": 1200,
+        "mismatches": 0,
+        "callee_saved_clobbers": 0
+      },
+      "canon_fn_name": "os_quic_pn_window"
+    },
+    {
+      "name": "os_regalloc_spill_frame",
+      "domain": "spill_frame_stress",
+      "description": "Nonzero spill-frame (frame_bytes > 0) 10-live-slot mixer exercising rbp + [rbp - disp8]",
+      "custody_mode": "authenticated_warm_cache",
+      "canonical_bytes": 462,
+      "regalloc_bytes": 129,
+      "bytes_saved": 333,
+      "compression_ratio": 3.581,
+      "frame_bytes": 16,
+      "static_stack_bound_bytes": 64,
+      "callee_saved_pushed": [
+        "rbx",
+        "r12",
+        "r13",
+        "r14",
+        "r15"
+      ],
+      "ssa_blake3": "755cf72513669d67325f2771d5276da9db57fbec15414589ebe98d2d5ff5050c",
+      "elf_text_blake3": "aea8645efbb710a6737797be0fd03c672ef93c1ab731ffc972523460676d8b6c",
+      "raw_text_blake3": "dc488519c5b45785e1e1ca19f60e682c9a0c72f553265ae6307c4e050a573d28",
+      "stmt_blake3": "29e552ad3f0dafcc7611175e96f384a8e5dfa9872292401eb675a4fd50804e23",
+      "semantics_blake3": "50e00d5978c9dcb1f43b568d1b9ecb51e7ba4b577eab14aeccdb3d457f2b1712",
+      "release_receipt_blake3": "1bf081566ff55115ae0bee9aa18b6117221edbd42d8e7d12a7d1d3e63cf5d282",
+      "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "lean_ms": 461,
+      "nanoda_ms": 2508,
+      "nanoda_declarations_checked": 3987,
+      "nanoda_stack_size_bytes": 8388608,
+      "leanchecker_paranoid_ms": 51052,
+      "zen5_prot_none_parity": {
+        "calls": 1200,
+        "mismatches": 0,
+        "callee_saved_clobbers": 0
+      },
+      "canon_fn_name": "os_regalloc_spill_frame"
+    }
+  ],
+  "cold_vs_authenticated_warm_determinism": {
+    "kernel": "os_wasi_rights_attenuate",
+    "cold_release_receipt_blake3": "c51ad6485616bfe6b6d4248da71b35f053019cb99388f73d2651fb8a41e181e1",
+    "warm_release_receipt_blake3": "c51ad6485616bfe6b6d4248da71b35f053019cb99388f73d2651fb8a41e181e1",
+    "release_receipt_identical": true,
+    "elf_text_blake3_identical": true,
+    "ssa_blake3_identical": true,
+    "pinned_base_olean_blake3": "21d1c916304c6b1cb7984615740bd04b1c4e5299ebf591cd53bd970d2f4da66b",
+    "cold_lean_ms": 240,
+    "warm_lean_ms": 221
+  },
+  "cold_build_pin_mismatch_control": {
+    "kernel": "os_wasi_rights_attenuate",
+    "expected_error_code": "E_RELEASE_BASE_TAMPERED",
+    "observed_error_code": "E_RELEASE_BASE_TAMPERED",
+    "verified": false,
+    "passed": true
+  },
+  "production_os_kernels_regalloc_parity": [
+    {
+      "name": "os_nvme_queue",
+      "source_rel_path": "kernels/os/os_nvme_queue.nssa",
+      "canonical_bytes": 3433,
+      "regalloc_bytes": 984,
+      "bytes_saved": 2449,
+      "compression_ratio": 3.489,
+      "frame_bytes": 160,
+      "static_stack_bound_bytes": 208,
+      "spilled_slots": 30,
+      "raw_text_blake3": "d34c77eec5dcaea98e1c312c1e03b72023fe0a86594b6bb283e4247a53f22bf8",
+      "zen5_prot_none_parity": {
+        "calls": 1200,
+        "mismatches": 0,
+        "callee_saved_clobbers": 0
+      }
+    },
+    {
+      "name": "os_wasi_cap_bridge",
+      "source_rel_path": "kernels/os/os_wasi_cap_bridge.nssa",
+      "canonical_bytes": 3980,
+      "regalloc_bytes": 1156,
+      "bytes_saved": 2824,
+      "compression_ratio": 3.443,
+      "frame_bytes": 96,
+      "static_stack_bound_bytes": 144,
+      "spilled_slots": 17,
+      "raw_text_blake3": "3ef1512bef0161796076c1856afee69565f540c3da2a37e55222192a273cd3c3",
+      "zen5_prot_none_parity": {
+        "calls": 1200,
+        "mismatches": 0,
+        "callee_saved_clobbers": 0
+      }
+    },
+    {
+      "name": "os_napi_dma_ring",
+      "source_rel_path": "kernels/os/os_napi_dma_ring.nssa",
+      "canonical_bytes": 4078,
+      "regalloc_bytes": 1200,
+      "bytes_saved": 2878,
+      "compression_ratio": 3.398,
+      "frame_bytes": 112,
+      "static_stack_bound_bytes": 160,
+      "spilled_slots": 19,
+      "raw_text_blake3": "20768ecf760bc6528054dc7e783fa08d7b5504f34a8eaa7ce4bbb4f7ef51cbaa",
+      "zen5_prot_none_parity": {
+        "calls": 1200,
+        "mismatches": 0,
+        "callee_saved_clobbers": 0
+      }
+    },
+    {
+      "name": "os_virtio_blk_ring",
+      "source_rel_path": "kernels/os/os_virtio_blk_ring.nssa",
+      "canonical_bytes": 3428,
+      "regalloc_bytes": 952,
+      "bytes_saved": 2476,
+      "compression_ratio": 3.601,
+      "frame_bytes": 128,
+      "static_stack_bound_bytes": 176,
+      "spilled_slots": 18,
+      "raw_text_blake3": "828fb72899314af21062bffb1677a5e4471c6d7f5720e5a08dcf36a4514c3d27",
+      "zen5_prot_none_parity": {
+        "calls": 1200,
+        "mismatches": 0,
+        "callee_saved_clobbers": 0
+      }
+    },
+    {
+      "name": "os_quic_tls13",
+      "source_rel_path": "kernels/os/os_quic_tls13.nssa",
+      "canonical_bytes": 3593,
+      "regalloc_bytes": 1054,
+      "bytes_saved": 2539,
+      "compression_ratio": 3.409,
+      "frame_bytes": 80,
+      "static_stack_bound_bytes": 128,
+      "spilled_slots": 34,
+      "raw_text_blake3": "7105c2cd2e7b43224eb3580e0eada2b4ef5caa43da14217cd852bb22b9067fd1",
+      "zen5_prot_none_parity": {
+        "calls": 1200,
+        "mismatches": 0,
+        "callee_saved_clobbers": 0
+      }
+    }
+  ]
+}
