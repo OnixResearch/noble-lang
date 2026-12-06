@@ -1,0 +1,30 @@
+{
+  "schema": "noble-spec-dossier-erratum/v1",
+  "target_dossier_path": "tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v2.json",
+  "target_dossier_blake3": "cbb80cca9347b220a33606cfdf9390f16c19405f34b5699667fc465fd5a2d1e8",
+  "target_spec_id": "c6ddf13168995553b55ae51849b2ed0fefacbdfde633349144968942e61e3d5d",
+  "target_contract_id": "47fca442e661624dec3463cad5589734e4177e0ce73fccc0d32692d0b2361b01",
+  "target_abi_id": "e9c879bbe3bf1d63deaa09833150caff745ad702b8083b63b2db3401d2106fae",
+  "target_artifacts_untouched": [
+    "tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v1.json",
+    "tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v2.json"
+  ],
+  "witness_attribution_clarification": {
+    "status": "behavioral_projections_not_field_identical_inputs",
+    "notes": [
+      {
+        "vector": "lean_witness_1_submit_full_u64_wrap_5_minus_2pow64m11",
+        "clarification": "Reproduces the same wrapping counter pair (submitted=5, completed=2^64-11, u64_sub=16 -> -97) as NobleNvmeConnectedE2E.nvme_witness_full_submit, but uses projection payload (opcode=1, slba=10, nlb=2, prp1=131072) rather than Lean's (opcode=2, slba=100, nlb=4, prp1=0x400000)."
+      },
+      {
+        "vector": "lean_witness_3_poll_error_cqe_wrap_15_to_0_phase_1_to_0",
+        "clarification": "Exercises cq_head 15->0 and phase 1->0 with completed=31; the counter wrap completed=2^64-1->0 from NobleNvmeConnectedE2E.nvme_witness_error_cqe_wraparound is separately exercised by vector poll_error_cqe_completed_u64_wrap_phase_0_to_1."
+      }
+    ]
+  },
+  "approval_status": {
+    "external_human_cryptographic_signature": "pending_user_signoff_at_push_review",
+    "front_gate_verified_dual_spec_cases": 2007,
+    "front_gate_verified_mutation_kill_rate": 1.0
+  }
+}
