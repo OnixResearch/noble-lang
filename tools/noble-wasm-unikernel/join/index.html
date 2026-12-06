@@ -916,29 +916,40 @@ fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 {
     const customInput = document.getElementById('customNssaInput');
     const customHashBadge = document.getElementById('customHashBadge');
 
-    let activeUiGrantId = null;
+    let activeUiGrantIds = [];
 
     function syncLocalJobGrant() {
-      if (activeUiGrantId) {
-        peer.revokeLocalJobGrant(activeUiGrantId);
-        activeUiGrantId = null;
+      for (const gid of activeUiGrantIds) {
+        peer.revokeLocalJobGrant(gid);
       }
+      activeUiGrantIds = [];
       if (!allowRemoteCustomToggle.checked) return;
       try {
         const codeBlake3 = computeAlphaNormalizedBlake3(customInput.value).canonicalBlake3;
-        const grant = peer.issueLocalJobGrant({
-          peerId: '*',
-          codeBlake3,
-          maxSourceBytes: 16384,
-          maxInputBytes: 4096,
-          maxOutputBytes: 4096,
-          deadlineMs: 250,
-          maxConcurrentPerPeer: 2,
-          maxUses: 64,
-        });
-        activeUiGrantId = grant.grantId;
+        const remotePeers = peer
+          .getRoster()
+          .filter((entry) => entry && !entry.isSelf && typeof entry.endpointId === 'string' && entry.endpointId.length > 0);
+        const grantedShortIds = [];
+        for (const remotePeer of remotePeers) {
+          const grant = peer.issueLocalJobGrant({
+            peerId: remotePeer.endpointId,
+            codeBlake3,
+            maxSourceBytes: 16384,
+            maxInputBytes: 4096,
+            maxOutputBytes: 4096,
+            deadlineMs: 250,
+            maxConcurrentPerPeer: 2,
+            maxUses: 64,
+          });
+          activeUiGrantIds.push(grant.grantId);
+          grantedShortIds.push(remotePeer.shortId || remotePeer.endpointId.slice(0, 12));
+        }
+        customHashBadge.textContent =
+          grantedShortIds.length > 0
+            ? `BLAKE3: ${codeBlake3.slice(0, 16)}... | Grants: ${grantedShortIds.join(', ')}`
+            : `BLAKE3: ${codeBlake3.slice(0, 16)}... | Grants: (no remote peers)`;
       } catch {
-        activeUiGrantId = null;
+        activeUiGrantIds = [];
       }
     }
 

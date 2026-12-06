@@ -471,7 +471,7 @@ function lowerFnv1aStreamingRtl(fn, nssaSource) {
 // Source Function   : ${fn.name}
 // Verification Tier : T1_RTL_HARDWARE
 // Pipeline Schedule : LATENCY_CYCLES = 1, II = 1 (1 byte/cycle, zero microcode)
-// Lean Semantics    : FpgaRtlPipelineSem.lean (rtl_fnv1a_hash_ii1)
+// Lean Semantics    : FpgaRtlPipelineSem.lean (rtl_fnv1a_hash_ii1) & NobleRtlRecurrenceEquivSem.lean (stepFnv1aRtl)
 // ssa_blake3        : ${ssaBlake3}
 // spec_id           : ${specId}
 // rtl_blake3        : ${rtlDigestHex}
@@ -483,6 +483,7 @@ module ${moduleName} (
     input  wire        in_valid,
     input  wire [7:0]  in_byte,
     input  wire        in_last,
+    input  wire        in_stall,
     output reg         out_valid,
     output reg  [63:0] out_val,
     output reg         out_last,
@@ -526,8 +527,8 @@ module ${moduleName} (
             out_valid <= 1'b0;
             out_val   <= 64'd0;
             out_last  <= 1'b0;
-        end else begin
-            // Stage 1 capture (II = 1, 1 byte/cycle)
+        end else if (!in_stall) begin
+            // Stage 1 capture (II = 1, 1 byte/cycle; frozen when in_stall = 1)
             s1_valid <= in_valid;
             s1_byte  <= in_valid ? in_byte : 8'd0;
             s1_last  <= in_valid ? in_last : 1'b0;

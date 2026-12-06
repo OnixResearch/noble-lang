@@ -21,7 +21,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
 import { blake3Hex } from '../noble-spec-dossier/dossier.mjs';
-import { lowerNssaToVerilog } from './nssa-to-verilog.mjs';
+import { lowerNssaToVerilog, VerilogRtlSimulator } from './nssa-to-verilog.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -253,6 +253,61 @@ function main() {
     7,
     'Expected exactly 7 shift-add terms for FNV-1a prime 0x00000100000001b3',
   );
+  assert.ok(
+    loweredFnv1a.verilog.includes('input  wire        in_stall,'),
+    'Emitted Verilog for fnv1a_hash_u8 must expose explicit input wire in_stall',
+  );
+  assert.ok(
+    loweredFnv1a.verilog.includes('else if (!in_stall) begin'),
+    'Emitted Verilog for fnv1a_hash_u8 must guard sequential state with else if (!in_stall)',
+  );
+
+  // Cycle-accurate stall-freeze simulation: assert in_stall=1 for 3 cycles mid-stream
+  // with adversarial inputs and verify all 7 registers freeze identically to
+  // NobleRtlRecurrenceEquivSem.stepFnv1aRtl, then resume to produce exact FNV-1a hash.
+  const stallPayload = Buffer.from('noble-stall-test', 'utf8');
+  const U64_MASK = (1n << 64n) - 1n;
+  let expectedStallHash = 0xcbf29ce484222325n;
+  for (const b of stallPayload) {
+    expectedStallHash = ((expectedStallHash ^ BigInt(b)) * 0x00000100000001b3n) & U64_MASK;
+  }
+
+  const sim = new VerilogRtlSimulator(loweredFnv1a.verilog);
+  sim.reset();
+  const splitIdx = Math.floor(stallPayload.length / 2);
+  for (let i = 0; i < splitIdx; i++) {
+    sim.stepCycle({ in_valid: 1n, in_byte: BigInt(stallPayload[i]), in_last: 0n, in_stall: 0n });
+  }
+  const snapRegs = () => ({
+    s1_valid: sim.regs.get('s1_valid'),
+    s1_byte: sim.regs.get('s1_byte'),
+    s1_last: sim.regs.get('s1_last'),
+    hash_acc: sim.regs.get('hash_acc'),
+    out_valid: sim.regs.get('out_valid'),
+    out_val: sim.regs.get('out_val'),
+    out_last: sim.regs.get('out_last'),
+  });
+  const preStallSnap = snapRegs();
+  for (let c = 0; c < 3; c++) {
+    sim.stepCycle({ in_valid: 1n, in_byte: 0xffn, in_last: 1n, in_stall: 1n });
+    assert.deepEqual(
+      snapRegs(),
+      preStallSnap,
+      `Stall cycle ${c + 1}/3 mutated pipeline registers despite in_stall=1`,
+    );
+  }
+  for (let i = splitIdx; i < stallPayload.length; i++) {
+    const isLast = i === stallPayload.length - 1 ? 1n : 0n;
+    sim.stepCycle({ in_valid: 1n, in_byte: BigInt(stallPayload[i]), in_last: isLast, in_stall: 0n });
+  }
+  const finalOut = sim.stepCycle({ in_valid: 0n, in_byte: 0n, in_last: 0n, in_stall: 0n });
+  assert.equal(finalOut.out_valid, 1n, 'Expected out_valid=1 after un-stalled stream completion');
+  assert.equal(finalOut.out_last, 1n, 'Expected out_last=1 after un-stalled stream completion');
+  assert.equal(
+    finalOut.out_val,
+    expectedStallHash,
+    `Stall-resumed FNV-1a hash mismatch: got 0x${finalOut.out_val.toString(16)}, expected 0x${expectedStallHash.toString(16)}`,
+  );
 
   const stage2 = {
     zero_prime_fail_closed: {
@@ -266,13 +321,17 @@ function main() {
       prime: loweredFnv1a.constants.prime,
       shift_add_terms: loweredFnv1a.constants.shift_add_terms,
       shift_add_expr_matched: true,
+      stall_port_present: true,
+      stall_freeze_sim_verified: true,
+      stall_cycles_tested: 3,
+      stall_output_hash_hex: `0x${finalOut.out_val.toString(16).padStart(16, '0')}`,
       rtl_blake3: loweredFnv1a.identity.artifact_blake3,
       spec_id: loweredFnv1a.identity.spec_id,
     },
   };
 
   console.log(
-    `[PASS] Stage 2: zero-prime rejected (E_RTL_UNSUPPORTED_RECURRENCE) + fnv1a_hash_u8 Verilog shift-add decomposition matched`,
+    `[PASS] Stage 2: zero-prime rejected (E_RTL_UNSUPPORTED_RECURRENCE) + fnv1a_hash_u8 Verilog shift-add & 3-cycle in_stall freeze verified (0x${finalOut.out_val.toString(16).padStart(16, '0')})`,
   );
 
   /* -------------------------------------------------------------------------

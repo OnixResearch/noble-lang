@@ -816,12 +816,20 @@ export async function executeVerifiedCustomNssa({
     };
   }
 
-  const canUseBrowserWorker =
-    useWorker &&
-    typeof globalThis.window !== 'undefined' &&
-    typeof globalThis.Worker === 'function';
+  if (useWorker && typeof globalThis.Worker !== 'function') {
+    return {
+      ok: false,
+      verified: true,
+      error:
+        'E_REMOTE_JOB_WORKER_REQUIRED: terminable Web Worker capability is unavailable; refusing unbounded direct execution',
+      result: null,
+      elapsedNs: 0,
+      wasmBytes: 0,
+      canonicalBlake3: check.canonicalBlake3,
+    };
+  }
 
-  const runOut = canUseBrowserWorker
+  const runOut = useWorker
     ? await runInTerminableWorker({
         source,
         inputText,
@@ -995,6 +1003,21 @@ export class RoomClusterPeer {
         ok: false,
         verified: false,
         error: 'E_REMOTE_CODE_NOT_OPTED_IN: remote custom .nssa execution is disabled on this peer',
+        result: null,
+        elapsedNs: 0,
+        wasmBytes: 0,
+        canonicalBlake3: null,
+      };
+    }
+
+    // Enforce hard pre-hash source-size cap BEFORE canonicalization or BLAKE3 hashing
+    // so oversized remote payloads cannot burn CPU prior to grant/size rejection.
+    const preHashSrcBytes = new TextEncoder().encode(String(source ?? '')).byteLength;
+    if (preHashSrcBytes > DEFAULT_JOB_GRANT_LIMITS.maxSourceBytes) {
+      return {
+        ok: false,
+        verified: false,
+        error: `E_REMOTE_JOB_SOURCE_TOO_LARGE: source ${preHashSrcBytes} B exceeds hard pre-hash limit ${DEFAULT_JOB_GRANT_LIMITS.maxSourceBytes} B`,
         result: null,
         elapsedNs: 0,
         wasmBytes: 0,

@@ -25,6 +25,7 @@ import {
   MandelbrotWasmWorker,
   RoomClusterPeer,
   computeAlphaNormalizedBlake3,
+  executeVerifiedCustomNssa,
   fetchAndCompileVerifiedStoreKernel,
   generatePeerEndpointId,
   sanitizeDeviceLabel,
@@ -592,6 +593,49 @@ async function main() {
         assert.equal(r.wasmBytes, 0);
         assert.ok(String(r.error).includes('E_STORE_TAMPER_DETECTED'));
       }
+
+      // 6c-2. Pre-hash source-size cap & worker-required fail-closed negative controls
+      const oversizedSource = customSrc + '\n// ' + 'A'.repeat(20000);
+      const oversizedRes = await peerB.executeGrantedCustomJob({
+        fromPeerId: peerA.identity.endpointId,
+        source: oversizedSource,
+        expectedBlake3: '0'.repeat(64),
+        inputText: '12',
+      });
+      assert.equal(oversizedRes.ok, false, 'Oversized source must fail closed');
+      assert.equal(oversizedRes.canonicalBlake3, null, 'Oversized source must be rejected BEFORE canonicalization/hashing');
+      assert.ok(
+        String(oversizedRes.error).includes('E_REMOTE_JOB_SOURCE_TOO_LARGE'),
+        `Expected E_REMOTE_JOB_SOURCE_TOO_LARGE, got: ${oversizedRes.error}`,
+      );
+
+      const savedWorker = globalThis.Worker;
+      try {
+        globalThis.Worker = undefined;
+        const noWorkerRes = await executeVerifiedCustomNssa({
+          source: customSrc,
+          expectedBlake3: customHash,
+          inputText: '12',
+          useWorker: true,
+        });
+        assert.equal(noWorkerRes.ok, false, 'Missing Worker capability must fail closed');
+        assert.ok(
+          String(noWorkerRes.error).includes('E_REMOTE_JOB_WORKER_REQUIRED'),
+          `Expected E_REMOTE_JOB_WORKER_REQUIRED, got: ${noWorkerRes.error}`,
+        );
+      } finally {
+        globalThis.Worker = savedWorker;
+      }
+
+      const joinHtmlText = fs.readFileSync(path.join(__dirname, 'join', 'index.html'), 'utf8');
+      assert.ok(
+        !joinHtmlText.includes("peerId: '*'"),
+        'join/index.html must never issue wildcard peerId: "*" grants',
+      );
+      assert.ok(
+        !/\.\s*(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(joinHtmlText),
+        'join/index.html must contain zero .innerHTML/.outerHTML/.insertAdjacentHTML calls',
+      );
 
       // 6d. Mid-render disconnect failover: Peer B disconnects right as render begins -> 40/40 tiles, 0 blank
       const failoverSeen = new Set();
