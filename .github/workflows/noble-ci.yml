@@ -319,6 +319,7 @@ jobs:
           run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_wide_spill_boundary_e2e_triple_kernel_and_negative_controls
           run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_os_step_root_composed_e2e_triple_kernel
           run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_sw_import_id_e2e_triple_kernel_and_cli_v2_revalidation
+          run_exact_ignored pcc_report::tests::s1_live_producer_to_pcc_report_and_linkset_v2_leaf_roundtrip
 
       - name: Execute mandatory 6,000-call PROT_NONE guarded silicon differential parity test on self-hosted silicon
         run: |
