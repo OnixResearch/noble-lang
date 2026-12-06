@@ -5,25 +5,34 @@
  *
  * Verifies:
  *   1. Operational Protected-Event Semantics + Erasure Lemma (`evalWithEvents_erases_to_evalStoreWorldProg`)
- *      and transient unauthorized read/write detection (`neg_transient_unauthorized_write_detected`,
- *      `neg_transient_unauthorized_read_detected`), plus instruction-derived machine event logging
- *      (`execStoreWorldLinked_to_logged`, `execStoreWorldLinkedLogged_erases_to_linked`,
- *      `execStoreWorldLinkedLogged_composite_no_direct_protected_access`).
+ *      and transient unauthorized read/write detection — BOTH source-level
+ *      (`neg_transient_unauthorized_write_detected`, `neg_transient_unauthorized_read_detected`)
+ *      AND concrete x86_64 machine-level (`neg_machine_transient_unauthorized_write_detected`),
+ *      plus general instruction-derived machine-trace refinement
+ *      (`validateStoreWorldLinked_inclusive_events_sound`) proving `machEvs = rEv.2.2`,
+ *      and universal machine-trace determinism & prefix authorization
+ *      (`stepStoreWorldLinkedWithEvents_det`, `execStoreWorldLinkedWithEvents_halted_det`,
+ *      `execStoreWorldLinkedWithEvents_prefix_of_halting`,
+ *      `execStoreWorldLinkedWithEvents_all_traces_authorized`).
  *   2. Three-Fact Reusable Child Interface (`ChildSourceFact` + `ChildByteFact` + `ChildContractBinding`
  *      -> `ChildInterface` via constructive `derive_child_interface`, ZERO axioms!) and
  *      Parametric Caller Composition (`parametric_caller_composition`, `parametric_caller_composition_single`)
- *      WITHOUT unfolding child instructions.
+ *      WITHOUT unfolding child instructions, proving `machEvs = rEv.2.2` and
+ *      `EventTraceAuthorized ... machEvs` directly on the instruction-derived machine trace.
  *   3. Astra's First Acceptance Test End-to-End (`os_step` -> `@cap_authority` -> `DrawPermit` ->
- *      GPU Framebuffer Commit), including ALL 5 acceptance-test theorems + constructive non-vacuity
- *      witnesses (`gpu_draw_approved_path_succeeds`, `gpu_draw_missing_permit_rejected`,
- *      `gpu_draw_stale_generation_permit_rejected`, `gpu_draw_wrong_surface_permit_rejected`,
- *      `gpu_draw_dummy_call_ignored_denial_rejected`, `gpu_draw_acceptance_nonvacuous_witnesses`).
+ *      GPU Framebuffer Commit), including `osStepGpuDraw_certified` (direct machine-trace
+ *      authorization + universal prefix/halting determinism) and ALL 5 acceptance-test theorems
+ *      upgraded with direct concrete x86_64 machine-trace authorization / rogue-machine rejection
+ *      + constructive non-vacuity witnesses (`gpu_draw_approved_path_succeeds`,
+ *      `gpu_draw_missing_permit_rejected`, `gpu_draw_stale_generation_permit_rejected`,
+ *      `gpu_draw_wrong_surface_permit_rejected`, `gpu_draw_dummy_call_ignored_denial_rejected`,
+ *      `gpu_draw_acceptance_nonvacuous_witnesses`).
  *
  * Independent Kernel Gates:
  *   - Pure Lean 4.35 compile of the full `X86_64StoreWorldSem` closure + `NobleAuthorityInterfaceSem.lean`
  *     in a private temporary directory (unconditionally deleted on exit; 0 `.olean` files in `proofs/`).
  *   - 0 Lean warnings, 0 forbidden tokens (`sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `sorryAx`).
- *   - `#print axioms` audit on ALL 32 exported declarations (`subset of ["Classical.choice","Quot.sound","propext"]`).
+ *   - `#print axioms` audit on ALL 44 exported declarations (`subset of ["Classical.choice","Quot.sound","propext"]`).
  *   - `leanexport` -> `nanoda_bin` under strict `ulimit -s 8192` (`stack_size_bytes: 8388608`,
  *     `unpermitted_axiom_hard_error: true`, `unsafe_permit_all_axioms: false`).
  *   - `leanchecker-paranoid --fresh NobleAuthorityInterfaceSem`.
@@ -78,11 +87,23 @@ const BASE_MODULE_LAYERS = [
 const EXPORTED_THEOREMS = [
   'NobleAuthorityInterfaceSem.evalWithEvents_erases_to_evalStoreWorldProg',
   'NobleAuthorityInterfaceSem.checkEventTraceAuthFrom_append',
+  'NobleAuthorityInterfaceSem.eventTraceAuthorized_prefix',
   'NobleAuthorityInterfaceSem.execStoreWorldLinked_to_logged',
   'NobleAuthorityInterfaceSem.execStoreWorldLinkedLogged_erases_to_linked',
+  'NobleAuthorityInterfaceSem.execStoreWorldLinkedWithEvents_trans',
+  'NobleAuthorityInterfaceSem.execStoreWorldLinkedWithEvents_single',
+  'NobleAuthorityInterfaceSem.runSWLinkedConcreteDetInclusiveState_fuel_det',
+  'NobleAuthorityInterfaceSem.execSWLinkedCalleeInclusiveFn_fuel_det',
+  'NobleAuthorityInterfaceSem.stepStoreWorldNonCall_det',
+  'NobleAuthorityInterfaceSem.stepStoreWorldLinkedWithEvents_det',
+  'NobleAuthorityInterfaceSem.execStoreWorldLinkedWithEvents_halted_det',
+  'NobleAuthorityInterfaceSem.execStoreWorldLinkedWithEvents_prefix_of_halting',
+  'NobleAuthorityInterfaceSem.execStoreWorldLinkedWithEvents_all_traces_authorized',
+  'NobleAuthorityInterfaceSem.validateStoreWorldLinked_inclusive_events_sound',
   'NobleAuthorityInterfaceSem.execStoreWorldLinkedLogged_composite_no_direct_protected_access',
   'NobleAuthorityInterfaceSem.neg_transient_unauthorized_write_detected',
   'NobleAuthorityInterfaceSem.neg_transient_unauthorized_read_detected',
+  'NobleAuthorityInterfaceSem.neg_machine_transient_unauthorized_write_detected',
   'NobleAuthorityInterfaceSem.childByteFact_of_validateStoreWorldLinked',
   'NobleAuthorityInterfaceSem.derive_child_interface',
   'NobleAuthorityInterfaceSem.parametric_caller_composition',
@@ -422,13 +443,25 @@ async function main() {
       },
       architectural_guarantees: {
         operational_event_erasure: 'NobleAuthorityInterfaceSem.evalWithEvents_erases_to_evalStoreWorldProg',
+        event_trace_prefix_closed: 'NobleAuthorityInterfaceSem.eventTraceAuthorized_prefix',
         machine_logged_event_erasure: 'NobleAuthorityInterfaceSem.execStoreWorldLinkedLogged_erases_to_linked',
+        machine_trace_step_determinism: 'NobleAuthorityInterfaceSem.stepStoreWorldLinkedWithEvents_det',
+        machine_trace_halting_determinism:
+          'NobleAuthorityInterfaceSem.execStoreWorldLinkedWithEvents_halted_det',
+        machine_trace_prefix_determinism:
+          'NobleAuthorityInterfaceSem.execStoreWorldLinkedWithEvents_prefix_of_halting',
+        machine_trace_universal_prefix_and_halting_authorization:
+          'NobleAuthorityInterfaceSem.execStoreWorldLinkedWithEvents_all_traces_authorized',
+        machine_trace_general_refinement:
+          'NobleAuthorityInterfaceSem.validateStoreWorldLinked_inclusive_events_sound',
         composite_no_direct_protected_access:
           'NobleAuthorityInterfaceSem.execStoreWorldLinkedLogged_composite_no_direct_protected_access',
         transient_unauthorized_write_detected:
           'NobleAuthorityInterfaceSem.neg_transient_unauthorized_write_detected',
         transient_unauthorized_read_detected:
           'NobleAuthorityInterfaceSem.neg_transient_unauthorized_read_detected',
+        machine_transient_unauthorized_write_detected:
+          'NobleAuthorityInterfaceSem.neg_machine_transient_unauthorized_write_detected',
         three_fact_interface_derivation: 'NobleAuthorityInterfaceSem.derive_child_interface',
         child_byte_fact_from_validator: 'NobleAuthorityInterfaceSem.childByteFact_of_validateStoreWorldLinked',
         parametric_caller_composition: 'NobleAuthorityInterfaceSem.parametric_caller_composition',

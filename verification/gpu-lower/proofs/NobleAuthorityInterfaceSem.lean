@@ -107,6 +107,14 @@ def evalSWForIterWithEvents
     let (env2, w2, ev2) := evalSWForIterWithEvents step (base + 1) k env1 w1
     (env2, w2, ev1 ++ ev2)
 
+/-- Exact 64-bit register value in `%rax` written by `.storeBE` after its `bswap` instruction,
+matching `nonCallStepEvents` on the decoded `.storeMem sw` x86_64 instruction. -/
+def storeBEWrittenVal : StoreWidth → BitVec 64 → BitVec 64
+  | .u8,  v => v
+  | .u16, v => bswap16In64 v
+  | .u32, v => bswap32Zext64 v
+  | .u64, v => bswap64 v
+
 /-- Event-instrumented operational evaluator for `StoreWorldStmt`.
 Every load/store overlapping `cfg.protectedRegions` automatically logs `readProtected` /
 `writeProtected`, and every `call`/`callSW` logs the callee's exported `cfg.calleeEvents`. -/
@@ -134,7 +142,7 @@ def evalStoreWorldStmtWithEvents (cfg : ProtectedEventConfig) (linkTable : List 
     let addr := env base + env idx
     let v := env val
     (env, { mem := writeStoreWidthBE w.mem addr sw v },
-     protectedWriteEvents cfg.protectedRegions addr sw.byteWidth v)
+     protectedWriteEvents cfg.protectedRegions addr sw.byteWidth (storeBEWrittenVal sw v))
   | .call dst calleeIdx _ args, env, w
   | .callSW dst calleeIdx _ args, env, w =>
     match linkTable[calleeIdx]? with
@@ -366,6 +374,18 @@ theorem checkEventTraceAuthFrom_append (policy : AuthorityPolicy)
     | none => rfl
     | some p1 => exact ih p1
 
+/-- Prefix closure of `EventTraceAuthorized`: if a complete trace `evs1 ++ evs2` is authorized,
+then EVERY prefix `evs1` is also authorized (no intermediate step ever violates policy). -/
+theorem eventTraceAuthorized_prefix (policy : AuthorityPolicy)
+    (evs1 evs2 : List ProtectedEvent)
+    (h : EventTraceAuthorized policy (evs1 ++ evs2)) :
+    EventTraceAuthorized policy evs1 := by
+  unfold EventTraceAuthorized checkEventTraceAuthorized at h ⊢
+  rw [checkEventTraceAuthFrom_append] at h
+  cases h1 : checkEventTraceAuthFrom policy [] evs1 with
+  | none => rw [h1] at h; simp at h
+  | some _ => rfl
+
 /-! ### Instruction-Derived Machine-Level Event Logging & Composite Isolation -/
 
 /-- Instruction-derived single-step protected event observer on decoded x86_64 machine steps
@@ -481,6 +501,3042 @@ theorem execStoreWorldLinkedLogged_erases_to_linked
     | concreteCall hrun hdec htarget hget hoff hbytes halign hpeak hfuel hlim hpre hexec =>
       exact .step (.concreteCall hrun hdec htarget (List.mem_of_getElem? hget) hoff hbytes
         halign hpeak hfuel hlim hpre hexec) ih
+
+theorem execStoreWorldLinkedWithEvents_trans
+    {cfg : ProtectedEventConfig} {linkedImage : List UInt8} {callees : List LinkedCallee}
+    {havoc : Nat → CallerSavedHavoc} {n1 t1 n2 t2 : Nat} {ev1 ev2 : List ProtectedEvent}
+    {s0 s1 s2 : CallLinkState}
+    (h1 : ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc n1 t1 ev1 s0 s1)
+    (h2 : ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc n2 t2 ev2 s1 s2) :
+    ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc (n1 + n2) (t1 + t2) (ev1 ++ ev2) s0 s2 := by
+  induction h1 with
+  | zero => simpa using h2
+  | step hs _ ih =>
+    rw [Nat.succ_add, Nat.add_assoc, List.append_assoc]
+    exact .step hs (ih h2)
+
+theorem execStoreWorldLinkedWithEvents_single
+    {cfg : ProtectedEventConfig} {linkedImage : List UInt8} {callees : List LinkedCallee}
+    {havoc : Nat → CallerSavedHavoc} {cost : Nat} {ev : List ProtectedEvent}
+    {s0 s1 : CallLinkState}
+    (h : StepStoreWorldLinkedWithEvents cfg linkedImage callees havoc cost ev s0 s1) :
+    ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc 1 cost ev s0 s1 := by
+  simpa using ExecStoreWorldLinkedWithEvents.step h (.zero s1)
+
+/-- Arity invariance for `cfg.calleeEvents`: unused System V AMD64 argument registers
+(indices `≥ e.contract.arity`, which hold arbitrary caller-saved bits at `call rel32`)
+cannot affect the logged call-site protected events. -/
+def CalleeEventsArityOk (cfg : ProtectedEventConfig) (linkTable : List LinkEntry) : Prop :=
+  ∀ (idx : Nat) (e : LinkEntry),
+    linkTable[idx]? = some e →
+    ∀ (a0 a1 a2 a3 b0 b1 b2 b3 : BitVec 64) (mem : Mem),
+      (0 < e.contract.arity → a0 = b0) →
+      (1 < e.contract.arity → a1 = b1) →
+      (2 < e.contract.arity → a2 = b2) →
+      (3 < e.contract.arity → a3 = b3) →
+      cfg.calleeEvents idx a0 a1 a2 a3 mem = cfg.calleeEvents idx b0 b1 b2 b3 mem
+
+/-- Fuel determinism for a callee concrete executor: any two halting fuel budgets on identical
+`(bytes, writable, init)` yield identical `MemAbiPostState`. -/
+def CalleeExecFuelDet
+    (execFn : List UInt8 → List MemRange → Nat → MemAbiInitState → Option MemAbiPostState) : Prop :=
+  ∀ (bytes : List UInt8) (writable : List MemRange) (f1 f2 : Nat)
+    (init : MemAbiInitState) (p1 p2 : MemAbiPostState),
+    execFn bytes writable f1 init = some p1 →
+    execFn bytes writable f2 init = some p2 →
+    p1 = p2
+
+theorem runSWLinkedConcreteDetInclusiveState_fuel_det
+    (linkedImage : List UInt8) (callees : List LinkedCallee)
+    (hres : ∀ lc ∈ callees, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract)
+    (havoc : Nat → CallerSavedHavoc) :
+    ∀ (f1 f2 : Nat) (st p1 p2 : CallLinkState),
+      runSWLinkedConcreteDetInclusiveState linkedImage callees hres havoc f1 st = some p1 →
+      runSWLinkedConcreteDetInclusiveState linkedImage callees hres havoc f2 st = some p2 →
+      p1 = p2 := by
+  intro f1
+  refine Nat.strongRecOn f1 ?_
+  intro f1 ih f2 st p1 p2 h1 h2
+  rw [runSWLinkedConcreteDetInclusiveState] at h1
+  rw [runSWLinkedConcreteDetInclusiveState] at h2
+  by_cases hh : st.halted = true
+  · simp only [hh, ↓reduceIte, Option.some.injEq] at h1 h2
+    exact h1.symm.trans h2
+  · simp only [hh, Bool.false_eq_true, ↓reduceIte] at h1 h2
+    cases hs : stepSWLinkedConcreteDetInclusiveWithHavoc linkedImage callees hres havoc st with
+    | none => rw [hs] at h1; cases h1
+    | some p =>
+      rcases p with ⟨cost, st'⟩
+      rw [hs] at h1 h2
+      dsimp only at h1 h2
+      split at h1
+      · rename_i hc1
+        split at h2
+        · exact ih (f1 - cost) (by omega) (f2 - cost) st' p1 p2 h1 h2
+        · cases h2
+      · cases h1
+
+private theorem option_map_det_of_eq {α β : Type} (f : α → β) {o1 o2 : Option α} {p1 p2 : β}
+    (hdet : ∀ a1 a2, o1 = some a1 → o2 = some a2 → a1 = a2)
+    (h1 : Option.map f o1 = some p1) (h2 : Option.map f o2 = some p2) :
+    p1 = p2 := by
+  cases ho1 : o1 with
+  | none => rw [ho1] at h1; cases h1
+  | some a1 =>
+    rw [ho1] at h1; simp only [Option.map_some, Option.some.injEq] at h1
+    cases ho2 : o2 with
+    | none => rw [ho2] at h2; cases h2
+    | some a2 =>
+      rw [ho2] at h2; simp only [Option.map_some, Option.some.injEq] at h2
+      have ha := hdet a1 a2 ho1 ho2
+      rw [← h1, ← h2, ha]
+
+theorem execSWLinkedCalleeInclusiveFn_fuel_det
+    (callees : List LinkedCallee)
+    (hres : ∀ lc ∈ callees, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract)
+    (stackLimit : Nat) :
+    CalleeExecFuelDet (execSWLinkedCalleeInclusiveFn callees hres stackLimit) := by
+  intro bytes writable f1 f2 init p1 p2 h1 h2
+  unfold execSWLinkedCalleeInclusiveFn at h1 h2
+  exact option_map_det_of_eq _ (fun a1 a2 ha1 ha2 =>
+    runSWLinkedConcreteDetInclusiveState_fuel_det bytes callees hres _ f1 f2 _ a1 a2 ha1 ha2) h1 h2
+
+/-- Deterministic functional mirror of `StepStoreWorldNonCall` (used to prove determinism and
+disjointness from `callRel32` in O(N) linear cases instead of O(N^2)). -/
+private def stepSWNonCallDet (code : List UInt8) (st : CallLinkState) : Option CallLinkState :=
+  if st.halted then none
+  else
+    match decodeStoreWorldAt code st.pc with
+    | some (.base .pushRbx, 1) =>
+      some { st with
+        rsp := st.rsp - 8#64,
+        stackDepth := st.stackDepth + 8,
+        maxStackUsed := Nat.max st.maxStackUsed (st.stackDepth + 8),
+        savedRbx := st.rbx :: st.savedRbx,
+        pc := st.pc + 1 }
+    | some (.base .popRbx, 1) =>
+      match st.savedRbx with
+      | v :: rest =>
+        some { st with
+          rbx := v,
+          rsp := st.rsp + 8#64,
+          stackDepth := st.stackDepth - 8,
+          savedRbx := rest,
+          pc := st.pc + 1 }
+      | [] => none
+    | some (.base (.subRspImm32 imm), 7) =>
+      some { st with
+        rsp := st.rsp - BitVec.ofNat 64 imm,
+        stackDepth := st.stackDepth + imm,
+        stackAlloc := st.stackAlloc + imm,
+        maxStackUsed := Nat.max st.maxStackUsed (st.stackDepth + imm),
+        pc := st.pc + 7 }
+    | some (.base (.addRspImm32 imm), 7) =>
+      some { st with
+        rsp := st.rsp + BitVec.ofNat 64 imm,
+        stackDepth := st.stackDepth - imm,
+        stackAlloc := st.stackAlloc - imm,
+        pc := st.pc + 7 }
+    | some (.base (.loadSlot r disp), 8) =>
+      some { setSlotReg st r (readU64 st.stackMem (st.rsp + BitVec.ofNat 64 disp)) with pc := st.pc + 8 }
+    | some (.base (.storeSlot r disp), 8) =>
+      some { st with
+        stackMem := writeU64 st.stackMem (st.rsp + BitVec.ofNat 64 disp) (getSlotReg st r),
+        pc := st.pc + 8 }
+    | some (.base (.movabsRax imm), 10) => some { st with rax := imm, pc := st.pc + 10 }
+    | some (.base .addRaxRcx, 3) => some { st with rax := st.rax + st.rcx, pc := st.pc + 3 }
+    | some (.base .subRaxRcx, 3) => some { st with rax := st.rax - st.rcx, pc := st.pc + 3 }
+    | some (.base .imulRaxRcx, 4) => some { st with rax := st.rax * st.rcx, pc := st.pc + 4 }
+    | some (.base .andRaxRcx, 3) => some { st with rax := st.rax &&& st.rcx, pc := st.pc + 3 }
+    | some (.base .orRaxRcx, 3) => some { st with rax := st.rax ||| st.rcx, pc := st.pc + 3 }
+    | some (.base .xorRaxRcx, 3) => some { st with rax := st.rax ^^^ st.rcx, pc := st.pc + 3 }
+    | some (.base .shlRaxCl, 3) => some { st with rax := st.rax <<< (st.rcx.toNat % 64), pc := st.pc + 3 }
+    | some (.base .shrRaxCl, 3) => some { st with rax := st.rax >>> (st.rcx.toNat % 64), pc := st.pc + 3 }
+    | some (.base .cmpRaxRcx, 3) => some { st with flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 }
+    | some (.base .seteAl, 3) =>
+      some { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if st.flags.zf then 1#64 else 0#64), pc := st.pc + 3 }
+    | some (.base .setneAl, 3) =>
+      some { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if !st.flags.zf then 1#64 else 0#64), pc := st.pc + 3 }
+    | some (.base .setbAl, 3) =>
+      some { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if st.flags.cf then 1#64 else 0#64), pc := st.pc + 3 }
+    | some (.base .setbeAl, 3) =>
+      some { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if st.flags.cf || st.flags.zf then 1#64 else 0#64), pc := st.pc + 3 }
+    | some (.base .setlAl, 3) =>
+      some { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if st.flags.sf != st.flags.of then 1#64 else 0#64), pc := st.pc + 3 }
+    | some (.base .setleAl, 3) =>
+      some { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if st.flags.zf || (st.flags.sf != st.flags.of) then 1#64 else 0#64), pc := st.pc + 3 }
+    | some (.base .movzxRaxAl, 4) => some { st with rax := st.rax &&& 0xFF#64, pc := st.pc + 4 }
+    | some (.base (.loadMem w), len) =>
+      some { st with rax := readLoadWidth st.mem (st.rdi + st.rcx) w, pc := st.pc + len }
+    | some (.storeMem w, len) =>
+      some { st with mem := writeStoreWidth st.mem (st.rdi + st.rcx) w st.rax, pc := st.pc + len }
+    | some (.bswap16Ax, 2) => some { st with rax := bswap16In64 st.rax, pc := st.pc + 2 }
+    | some (.bswap32Eax, 2) => some { st with rax := bswap32Zext64 st.rax, pc := st.pc + 2 }
+    | some (.bswap64Rax, 3) => some { st with rax := bswap64 st.rax, pc := st.pc + 3 }
+    | some (.base .testRaxRax, 3) =>
+      some { st with flags := { zf := st.rax == 0#64, sf := st.rax.msb, of := false, cf := false }, pc := st.pc + 3 }
+    | some (.base (.jeRel32 disp), 6) =>
+      let tgt : Int := if st.flags.zf then (st.pc + 6 : Int) + disp.toInt else (st.pc + 6 : Int)
+      some { st with pc := tgt.toNat }
+    | some (.base (.jaeRel32 disp), 6) =>
+      let tgt : Int := if !st.flags.cf then (st.pc + 6 : Int) + disp.toInt else (st.pc + 6 : Int)
+      some { st with pc := tgt.toNat }
+    | some (.base (.jmpRel32 disp), 5) =>
+      some { st with pc := ((st.pc + 5 : Int) + disp.toInt).toNat }
+    | some (.base .xorEaxEax, 2) => some { st with rax := 0#64, pc := st.pc + 2 }
+    | some (.base .incRax, 3) => some { st with rax := st.rax + 1#64, pc := st.pc + 3 }
+    | some (.base .ret, 1) => some { st with rsp := st.rsp + 8#64, halted := true }
+    | _ => none
+
+private theorem stepStoreWorldNonCall_eq_det {code : List UInt8} {s0 s1 : CallLinkState}
+    (h : StepStoreWorldNonCall code s0 s1) :
+    stepSWNonCallDet code s0 = some s1 := by
+  cases h with
+  | popRbx hrun hdec hsaved _ _ =>
+    unfold stepSWNonCallDet; rw [hrun, hdec, hsaved]; rfl
+  | jeRel32 hrun hdec htarget =>
+    unfold stepSWNonCallDet; rw [hrun, hdec]
+    change some { s0 with pc := (if s0.flags.zf then (s0.pc + 6 : Int) + _ else (s0.pc + 6 : Int)).toNat, halted := false } = _
+    rw [htarget, ← hrun]; rfl
+  | jaeRel32 hrun hdec htarget =>
+    unfold stepSWNonCallDet; rw [hrun, hdec]
+    change some { s0 with pc := (if !s0.flags.cf then (s0.pc + 6 : Int) + _ else (s0.pc + 6 : Int)).toNat, halted := false } = _
+    rw [htarget, ← hrun]; rfl
+  | jmpRel32 hrun hdec htarget =>
+    unfold stepSWNonCallDet; rw [hrun, hdec]
+    change some { s0 with pc := ((s0.pc + 5 : Int) + _).toNat, halted := false } = _
+    rw [htarget, ← hrun]; rfl
+  | pushRbx hrun hdec _ | subRspImm32 hrun hdec _ | addRspImm32 hrun hdec _ _
+  | loadSlot hrun hdec _ | storeSlot hrun hdec _ | movabsRax hrun hdec
+  | addRaxRcx hrun hdec | subRaxRcx hrun hdec | imulRaxRcx hrun hdec
+  | andRaxRcx hrun hdec | orRaxRcx hrun hdec | xorRaxRcx hrun hdec
+  | shlRaxCl hrun hdec | shrRaxCl hrun hdec | cmpRaxRcx hrun hdec
+  | seteAl hrun hdec | setneAl hrun hdec | setbAl hrun hdec | setbeAl hrun hdec
+  | setlAl hrun hdec | setleAl hrun hdec | movzxRaxAl hrun hdec
+  | loadMem hrun hdec _ | storeMem hrun hdec _ | bswap16Ax hrun hdec
+  | bswap32Eax hrun hdec | bswap64Rax hrun hdec | testRaxRax hrun hdec
+  | xorEaxEax hrun hdec | incRax hrun hdec | ret hrun hdec _ _ _ =>
+    unfold stepSWNonCallDet; rw [hrun, hdec]; rfl
+
+theorem stepStoreWorldNonCall_det {code : List UInt8} {s0 s1 s2 : CallLinkState}
+    (h1 : StepStoreWorldNonCall code s0 s1)
+    (h2 : StepStoreWorldNonCall code s0 s2) :
+    s1 = s2 := by
+  have e1 := stepStoreWorldNonCall_eq_det h1
+  have e2 := stepStoreWorldNonCall_eq_det h2
+  rw [e1] at e2
+  exact Option.some.inj e2
+
+private theorem stepStoreWorldNonCall_halted_false {code : List UInt8} {s0 s1 : CallLinkState}
+    (h : StepStoreWorldNonCall code s0 s1) : s0.halted = false := by
+  have e := stepStoreWorldNonCall_eq_det h
+  cases hh : s0.halted with
+  | false => rfl
+  | true => unfold stepSWNonCallDet at e; rw [hh] at e; cases e
+
+private theorem stepStoreWorldNonCall_not_call {code : List UInt8} {s0 s1 : CallLinkState}
+    {disp : BitVec 32}
+    (h : StepStoreWorldNonCall code s0 s1)
+    (hdec : decodeStoreWorldAt code s0.pc = some (.base (.callRel32 disp), 5)) : False := by
+  have e := stepStoreWorldNonCall_eq_det h
+  have hrun := stepStoreWorldNonCall_halted_false h
+  unfold stepSWNonCallDet at e; rw [hrun, hdec] at e; cases e
+
+private theorem linkTargetsDistinctAux_not_mem_local {es : List LinkEntry} {seen : List Nat} {x : Nat}
+    (h : linkTargetsDistinctAux es seen = true) (hx : x ∈ seen) :
+    ∀ e ∈ es, e.targetOff ≠ x := by
+  induction es generalizing seen with
+  | nil => intro e he; cases he
+  | cons a as ih =>
+    simp only [linkTargetsDistinctAux, Bool.and_eq_true, Bool.not_eq_true'] at h
+    rcases h with ⟨⟨⟨_, _⟩, hnot⟩, hrest⟩
+    intro e he
+    rcases List.mem_cons.mp he with rfl | hmem
+    · intro heq; subst heq
+      have hc : seen.contains e.targetOff = true := List.contains_iff_mem.mpr hx
+      rw [hc] at hnot; exact Bool.noConfusion hnot
+    · exact ih hrest (List.mem_cons_of_mem _ hx) e hmem
+
+private theorem linkTargetsDistinctAux_unique_idx :
+    ∀ (es : List LinkEntry) (seen : List Nat) (i1 i2 : Nat) (e1 e2 : LinkEntry),
+      linkTargetsDistinctAux es seen = true →
+      es[i1]? = some e1 →
+      es[i2]? = some e2 →
+      e1.targetOff = e2.targetOff →
+      i1 = i2 := by
+  intro es
+  induction es with
+  | nil => intro _ _ _ _ _ _ h1; simp at h1
+  | cons a as ih =>
+    intro seen i1 i2 e1 e2 hwf h1 h2 hoff
+    simp only [linkTargetsDistinctAux, Bool.and_eq_true] at hwf
+    cases i1 with
+    | zero =>
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at h1; subst h1
+      cases i2 with
+      | zero => rfl
+      | succ j2 =>
+        simp only [List.getElem?_cons_succ] at h2
+        have hne := linkTargetsDistinctAux_not_mem_local hwf.2 (List.mem_cons_self ..) e2 (List.mem_of_getElem? h2)
+        exact absurd hoff.symm hne
+    | succ j1 =>
+      simp only [List.getElem?_cons_succ] at h1
+      cases i2 with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at h2; subst h2
+        have hne := linkTargetsDistinctAux_not_mem_local hwf.2 (List.mem_cons_self ..) e1 (List.mem_of_getElem? h1)
+        exact absurd hoff hne
+      | succ j2 =>
+        simp only [List.getElem?_cons_succ] at h2
+        exact congrArg Nat.succ (ih (a.targetOff :: seen) j1 j2 e1 e2 hwf.2 h1 h2 hoff)
+
+private theorem stepStoreWorldLinkedWithEvents_halted_false
+    {cfg : ProtectedEventConfig} {linkedImage : List UInt8} {callees : List LinkedCallee}
+    {havoc : Nat → CallerSavedHavoc} {c : Nat} {ev : List ProtectedEvent} {s0 s1 : CallLinkState}
+    (h : StepStoreWorldLinkedWithEvents cfg linkedImage callees havoc c ev s0 s1) :
+    s0.halted = false := by
+  cases h with
+  | callerInstr hnc => exact stepStoreWorldNonCall_halted_false hnc
+  | concreteCall hrun _ _ _ _ _ _ _ _ _ _ _ => exact hrun
+
+/-- Single-step determinism of instruction-derived machine execution (`StepStoreWorldLinkedWithEvents`)
+under distinct callee target offsets (`linkTableWellFormed`) and fuel-deterministic callee executors. -/
+theorem stepStoreWorldLinkedWithEvents_det
+    {cfg : ProtectedEventConfig} {linkedImage : List UInt8} {callees : List LinkedCallee}
+    {havoc : Nat → CallerSavedHavoc} {c1 c2 : Nat} {ev1 ev2 : List ProtectedEvent}
+    {s0 s1 s2 : CallLinkState}
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    (hdet : ∀ lc ∈ callees, CalleeExecFuelDet lc.execFn)
+    (h1 : StepStoreWorldLinkedWithEvents cfg linkedImage callees havoc c1 ev1 s0 s1)
+    (h2 : StepStoreWorldLinkedWithEvents cfg linkedImage callees havoc c2 ev2 s0 s2) :
+    ev1 = ev2 ∧ s1 = s2 := by
+  cases h1 with
+  | callerInstr hnc1 =>
+    cases h2 with
+    | callerInstr hnc2 =>
+      exact ⟨rfl, stepStoreWorldNonCall_det hnc1 hnc2⟩
+    | concreteCall _ hdec2 _ _ _ _ _ _ _ _ _ _ =>
+      exact False.elim (stepStoreWorldNonCall_not_call hnc1 hdec2)
+  | @concreteCall _ disp1 targetOff1 idx1 lc1 fuel1 peak1 cPost1
+      _ hdec1 htarget1 hget1 hoff1 _ _ _ _ _ _ hexec1 =>
+    cases h2 with
+    | callerInstr hnc2 =>
+      exact False.elim (stepStoreWorldNonCall_not_call hnc2 hdec1)
+    | @concreteCall _ disp2 targetOff2 idx2 lc2 fuel2 peak2 cPost2
+        _ hdec2 htarget2 hget2 hoff2 _ _ _ _ _ _ hexec2 =>
+      rw [hdec1] at hdec2
+      injection hdec2 with hpair
+      injection hpair with hbase _
+      injection hbase with hcall
+      injection hcall with hdisp
+      subst hdisp
+      have ht_eq : targetOff1 = targetOff2 := by omega
+      subst ht_eq
+      have hget1m : (callees.map LinkedCallee.toLinkEntry)[idx1]? = some lc1.toLinkEntry := by
+        rw [List.getElem?_map, hget1]; rfl
+      have hget2m : (callees.map LinkedCallee.toLinkEntry)[idx2]? = some lc2.toLinkEntry := by
+        rw [List.getElem?_map, hget2]; rfl
+      have hidx : idx1 = idx2 :=
+        linkTargetsDistinctAux_unique_idx (callees.map LinkedCallee.toLinkEntry) []
+          idx1 idx2 lc1.toLinkEntry lc2.toLinkEntry hwf hget1m hget2m (hoff1.trans hoff2.symm)
+      subst hidx
+      rw [hget1] at hget2
+      injection hget2 with hlc
+      subst hlc
+      have hcpost : cPost1 = cPost2 :=
+        hdet lc1 (List.mem_of_getElem? hget1) lc1.calleeBytes s0.writable fuel1 fuel2 _ cPost1 cPost2
+          hexec1.1 hexec2.1
+      subst hcpost
+      exact ⟨rfl, rfl⟩
+
+/-- Halting determinism of `ExecStoreWorldLinkedWithEvents`: any two halting linked machine
+executions from the same `s0` take the exact same steps and produce the exact same
+instruction-derived machine event trace `evs1 = evs2` and final state `p1 = p2`! -/
+theorem execStoreWorldLinkedWithEvents_halted_det
+    {cfg : ProtectedEventConfig} {linkedImage : List UInt8} {callees : List LinkedCallee}
+    {havoc : Nat → CallerSavedHavoc} {n1 t1 n2 t2 : Nat} {evs1 evs2 : List ProtectedEvent}
+    {s0 p1 p2 : CallLinkState}
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    (hdet : ∀ lc ∈ callees, CalleeExecFuelDet lc.execFn)
+    (h1 : ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc n1 t1 evs1 s0 p1)
+    (hhalt1 : p1.halted = true)
+    (h2 : ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc n2 t2 evs2 s0 p2)
+    (hhalt2 : p2.halted = true) :
+    n1 = n2 ∧ evs1 = evs2 ∧ p1 = p2 := by
+  induction h1 generalizing n2 t2 evs2 p2 with
+  | zero st =>
+    cases h2 with
+    | zero => exact ⟨rfl, rfl, rfl⟩
+    | step hs2 _ =>
+      have hfalse := stepStoreWorldLinkedWithEvents_halted_false hs2
+      rw [hhalt1] at hfalse; cases hfalse
+  | step hs1 _ ih =>
+    cases h2 with
+    | zero =>
+      have hfalse := stepStoreWorldLinkedWithEvents_halted_false hs1
+      rw [hhalt2] at hfalse; cases hfalse
+    | step hs2 hrest2 =>
+      rcases stepStoreWorldLinkedWithEvents_det hwf hdet hs1 hs2 with ⟨hev, hst⟩
+      subst hev; subst hst
+      rcases ih hhalt1 hrest2 hhalt2 with ⟨hn, hevs, hp⟩
+      exact ⟨congrArg Nat.succ hn, congrArg (_ ++ ·) hevs, hp⟩
+
+/-- Prefix determinism of `ExecStoreWorldLinkedWithEvents`: EVERY partial or halting machine
+execution from `s0` produces an event trace that is a prefix of the unique halting trace `evsH`! -/
+theorem execStoreWorldLinkedWithEvents_prefix_of_halting
+    {cfg : ProtectedEventConfig} {linkedImage : List UInt8} {callees : List LinkedCallee}
+    {havoc : Nat → CallerSavedHavoc} {nH tH nA tA : Nat} {evsH evsA : List ProtectedEvent}
+    {s0 pH pA : CallLinkState}
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    (hdet : ∀ lc ∈ callees, CalleeExecFuelDet lc.execFn)
+    (hHalt : ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc nH tH evsH s0 pH)
+    (hhaltH : pH.halted = true)
+    (hAny : ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc nA tA evsA s0 pA) :
+    ∃ suffix : List ProtectedEvent, evsH = evsA ++ suffix := by
+  induction hAny generalizing nH tH evsH pH with
+  | zero st => exact ⟨evsH, by simp⟩
+  | step hsA _ ih =>
+    cases hHalt with
+    | zero =>
+      have hfalse := stepStoreWorldLinkedWithEvents_halted_false hsA
+      rw [hhaltH] at hfalse; cases hfalse
+    | step hsH hrestH =>
+      rcases stepStoreWorldLinkedWithEvents_det hwf hdet hsH hsA with ⟨hev, hst⟩
+      subst hev; subst hst
+      rcases ih hrestH hhaltH with ⟨suf, hsuf⟩
+      exact ⟨suf, by rw [hsuf, List.append_assoc]⟩
+
+/-- Universal trace-authorization lift: once ONE halting linked machine execution from `s0`
+emits an authorized trace `evsH`, EVERY partial execution prefix from `s0` is authorized AND
+EVERY halting execution from `s0` emits `evsH` and terminates in the exact same state `pH`! -/
+theorem execStoreWorldLinkedWithEvents_all_traces_authorized
+    {cfg : ProtectedEventConfig} {policy : AuthorityPolicy}
+    {linkedImage : List UInt8} {callees : List LinkedCallee}
+    {havoc : Nat → CallerSavedHavoc} {nH tH : Nat} {evsH : List ProtectedEvent}
+    {s0 pH : CallLinkState}
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    (hdet : ∀ lc ∈ callees, CalleeExecFuelDet lc.execFn)
+    (hHalt : ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc nH tH evsH s0 pH)
+    (hhaltH : pH.halted = true)
+    (hAuth : EventTraceAuthorized policy evsH) :
+    ∀ (nA tA : Nat) (evsA : List ProtectedEvent) (pA : CallLinkState),
+      ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc nA tA evsA s0 pA →
+      EventTraceAuthorized policy evsA ∧
+      (pA.halted = true → evsA = evsH ∧ pA = pH) := by
+  intro nA tA evsA pA hAny
+  refine ⟨?_, ?_⟩
+  · rcases execStoreWorldLinkedWithEvents_prefix_of_halting hwf hdet hHalt hhaltH hAny with ⟨suf, hsuf⟩
+    rw [hsuf] at hAuth
+    exact eventTraceAuthorized_prefix policy evsA suf hAuth
+  · intro hhaltA
+    rcases execStoreWorldLinkedWithEvents_halted_det hwf hdet hAny hhaltA hHalt hhaltH with ⟨_, hevs, hp⟩
+    exact ⟨hevs, hp⟩
+
+/-! ### General Instruction-Derived Machine-Event Refinement for ANY Validated `StoreWorldProg` -/
+
+private theorem ev_popFromRest_sound (rest : List (List UInt8)) (b : UInt8)
+    (bs : List UInt8) (rs : List (List UInt8))
+    (h : popFromRest rest = .some b bs rs) :
+    rest.flatten = b :: (bs ++ rs.flatten) := by
+  induction rest with
+  | nil => simp [popFromRest] at h
+  | cons c r ih =>
+    cases c with
+    | nil => simpa [popFromRest] using ih h
+    | cons x xs =>
+      simp only [popFromRest, PopRes.some.injEq] at h
+      rcases h with ⟨rfl, rfl, rfl⟩
+      simp
+
+private theorem ev_consumeBytes_sound (expected : List UInt8) :
+    ∀ (cur cur' : List UInt8) (rest rest' : List (List UInt8)),
+      consumeBytes expected cur rest = .ok cur' rest' →
+      cur ++ rest.flatten = expected ++ (cur' ++ rest'.flatten) := by
+  induction expected with
+  | nil =>
+    intro cur cur' rest rest' h
+    simp only [consumeBytes, ScanRes.ok.injEq] at h
+    rcases h with ⟨rfl, rfl⟩; rfl
+  | cons e es ih =>
+    intro cur cur' rest rest' h
+    cases cur with
+    | cons b bs =>
+      simp only [consumeBytes] at h
+      cases heq : (b == e) with
+      | false => rw [heq] at h; cases h
+      | true =>
+        rw [heq] at h
+        have hbe : b = e := eq_of_beq heq; subst hbe
+        simpa [List.cons_append] using ih bs cur' rest rest' h
+    | nil =>
+      simp only [consumeBytes] at h
+      cases hp : popFromRest rest with
+      | none => rw [hp] at h; cases h
+      | some b bs rs =>
+        rw [hp] at h; dsimp only at h
+        cases heq : (b == e) with
+        | false => rw [heq] at h; cases h
+        | true =>
+          rw [heq] at h
+          have hbe : b = e := eq_of_beq heq; subst hbe
+          have hflat := ev_popFromRest_sound rest b bs rs hp
+          simpa [hflat, List.cons_append] using ih bs cur' rs rest' h
+
+private theorem ev_cursorMatches_consumeAt {code : List UInt8}
+    {expected cur cur' : List UInt8} {rest rest' : List (List UInt8)} {pc pc' : Nat}
+    (hm : CursorMatches code cur rest pc)
+    (h : consumeBytesAt expected cur rest pc = .ok cur' rest' pc') :
+    hasBytesAt code pc expected ∧
+    CursorMatches code cur' rest' pc' ∧
+    pc' = pc + expected.length ∧
+    pc' < 2 ^ 31 := by
+  unfold consumeBytesAt at h
+  cases hc : consumeBytes expected cur rest with
+  | err => rw [hc] at h; cases h
+  | ok c1 r1 =>
+    rw [hc] at h; dsimp only at h; split at h
+    · rename_i hlt
+      injection h with hc1 hr1 hpc; subst hc1; subst hr1
+      have hflat := ev_consumeBytes_sound expected cur c1 rest r1 hc
+      have hdrop_eq : code.drop pc = expected ++ (c1 ++ r1.flatten) := by rw [hm.1, hflat]
+      have hdrop' : code.drop (pc + expected.length) = c1 ++ r1.flatten := by
+        have hd := congrArg (List.drop expected.length) hdrop_eq
+        rw [List.drop_drop, List.drop_left] at hd; exact hd
+      have hle' : pc + expected.length ≤ code.length := by
+        have hlen := congrArg List.length hdrop_eq
+        simp only [List.length_drop, List.length_append] at hlen
+        have := hm.2; omega
+      refine ⟨?_, ⟨by rw [← hpc]; exact hdrop', by omega⟩, hpc.symm, by omega⟩
+      unfold hasBytesAt; rw [hdrop_eq, hdrop']
+    · cases h
+
+private theorem ev_consumePadBytes_sound (n : Nat) :
+    ∀ (cur cur' : List UInt8) (rest rest' : List (List UInt8)),
+      consumePadBytes n cur rest = .ok cur' rest' →
+      ∃ pad : List UInt8, pad.length = n ∧ cur ++ rest.flatten = pad ++ (cur' ++ rest'.flatten) := by
+  induction n with
+  | zero =>
+    intro cur cur' rest rest' h
+    simp only [consumePadBytes, ScanRes.ok.injEq] at h
+    rcases h with ⟨rfl, rfl⟩; exact ⟨[], rfl, rfl⟩
+  | succ k ih =>
+    intro cur cur' rest rest' h
+    cases cur with
+    | cons b bs =>
+      simp only [consumePadBytes] at h; split at h
+      · rcases ih bs cur' rest rest' h with ⟨pad, hlen, hflat⟩
+        exact ⟨b :: pad, by simp [hlen], by simpa [List.cons_append] using hflat⟩
+      · cases h
+    | nil =>
+      simp only [consumePadBytes] at h
+      cases hp : popFromRest rest with
+      | none => rw [hp] at h; cases h
+      | some b bs rs =>
+        rw [hp] at h; dsimp only at h; split at h
+        · rcases ih bs cur' rs rest' h with ⟨pad, hlen, hflat⟩
+          have hf := ev_popFromRest_sound rest b bs rs hp
+          exact ⟨b :: pad, by simp [hlen], by simpa [hf, List.cons_append] using hflat⟩
+        · cases h
+
+private theorem ev_cursorMatches_consumePadAt {code : List UInt8}
+    {n : Nat} {cur cur' : List UInt8} {rest rest' : List (List UInt8)} {pc pc' : Nat}
+    (hm : CursorMatches code cur rest pc)
+    (h : consumePadBytesAt n cur rest pc = .ok cur' rest' pc') :
+    CursorMatches code cur' rest' pc' ∧ pc' = pc + n ∧ pc' < 2 ^ 31 := by
+  unfold consumePadBytesAt at h
+  cases hc : consumePadBytes n cur rest with
+  | err => rw [hc] at h; cases h
+  | ok c1 r1 =>
+    rw [hc] at h; dsimp only at h; split at h
+    · rename_i hlt
+      injection h with hc1 hr1 hpc; subst hc1; subst hr1
+      rcases ev_consumePadBytes_sound n cur c1 rest r1 hc with ⟨pad, hlen, hflat⟩
+      have hdrop_eq : code.drop pc = pad ++ (c1 ++ r1.flatten) := by rw [hm.1, hflat]
+      have hdrop' : code.drop (pc + n) = c1 ++ r1.flatten := by
+        have hd := congrArg (List.drop pad.length) hdrop_eq
+        rw [List.drop_drop, List.drop_left, hlen] at hd; exact hd
+      have hle' : pc + n ≤ code.length := by
+        have hl := congrArg List.length hdrop_eq
+        simp only [List.length_drop, List.length_append, hlen] at hl
+        have := hm.2; omega
+      exact ⟨⟨by rw [← hpc]; exact hdrop', by omega⟩, hpc.symm, by omega⟩
+    · cases h
+
+private theorem ev_consumeBytesAt_cons_match (e : UInt8) (es : List UInt8)
+    (b : UInt8) (bs : List UInt8) (rest : List (List UInt8)) (pc : Nat) :
+    consumeBytesAt (e :: es) (b :: bs) rest pc =
+    if b == e then consumeBytesAt es bs rest (pc + 1) else .err := by
+  unfold consumeBytesAt; simp only [consumeBytes]
+  cases heq : (b == e) with
+  | false => simp
+  | true =>
+    simp only [↓reduceIte]
+    cases consumeBytes es bs rest with
+    | err => rfl
+    | ok c1 r1 =>
+      simp only [List.length_cons]
+      rw [show pc + (es.length + 1) = (pc + 1) + es.length by omega]
+
+private theorem ev_consumeBytesAt_cons_nil (e : UInt8) (es : List UInt8)
+    (rest : List (List UInt8)) (pc : Nat) :
+    consumeBytesAt (e :: es) [] rest pc =
+    match popFromRest rest with
+    | .none => .err
+    | .some b bs rs => if b == e then consumeBytesAt es bs rs (pc + 1) else .err := by
+  unfold consumeBytesAt; simp only [consumeBytes]
+  cases popFromRest rest with
+  | none => rfl
+  | some b bs rs =>
+    dsimp only
+    cases (b == e) with
+    | false => rfl
+    | true =>
+      simp only [↓reduceIte]
+      cases consumeBytes es bs rs with
+      | err => rfl
+      | ok c1 r1 =>
+        simp only [List.length_cons]
+        rw [show pc + (es.length + 1) = (pc + 1) + es.length by omega]
+
+private theorem ev_consumeBytesFastPc_eq_consumeBytesAt :
+    ∀ (expected cur : List UInt8) (rest : List (List UInt8)) (pc : Nat),
+      consumeBytesFastPc expected cur rest pc = consumeBytesAt expected cur rest pc
+  | [], cur, rest, pc => by simp [consumeBytesFastPc, consumeBytesAt, consumeBytes]
+  | [e0], cur, rest, pc => by
+    unfold consumeBytesFastPc
+    cases cur with
+    | nil =>
+      dsimp only; rw [ev_consumeBytesAt_cons_nil]; cases popFromRest rest with
+      | none => rfl
+      | some b bs rs => dsimp only; cases (b == e0) <;> first | rfl | exact ev_consumeBytesFastPc_eq_consumeBytesAt [] bs rs (pc + 1)
+    | cons b bs =>
+      dsimp only; rw [ev_consumeBytesAt_cons_match]; cases (b == e0) <;> first | rfl | exact ev_consumeBytesFastPc_eq_consumeBytesAt [] bs rest (pc + 1)
+  | [e0, e1], cur, rest, pc => by
+    unfold consumeBytesFastPc
+    cases cur with
+    | nil =>
+      dsimp only; rw [ev_consumeBytesAt_cons_nil]; cases popFromRest rest with
+      | none => rfl
+      | some b bs rs => dsimp only; cases (b == e0) <;> first | rfl | exact ev_consumeBytesFastPc_eq_consumeBytesAt [e1] bs rs (pc + 1)
+    | cons b bs =>
+      dsimp only; rw [ev_consumeBytesAt_cons_match]; cases (b == e0) <;> first | rfl | exact ev_consumeBytesFastPc_eq_consumeBytesAt [e1] bs rest (pc + 1)
+  | [e0, e1, e2], cur, rest, pc => by
+    unfold consumeBytesFastPc
+    cases cur with
+    | nil =>
+      dsimp only; rw [ev_consumeBytesAt_cons_nil]; cases popFromRest rest with
+      | none => rfl
+      | some b bs rs => dsimp only; cases (b == e0) <;> first | rfl | exact ev_consumeBytesFastPc_eq_consumeBytesAt [e1, e2] bs rs (pc + 1)
+    | cons b bs =>
+      dsimp only; rw [ev_consumeBytesAt_cons_match]; cases (b == e0) <;> first | rfl | exact ev_consumeBytesFastPc_eq_consumeBytesAt [e1, e2] bs rest (pc + 1)
+  | e0 :: e1 :: e2 :: e3 :: es, cur, rest, pc => by
+    unfold consumeBytesFastPc
+    match cur with
+    | [] =>
+      dsimp only; rw [ev_consumeBytesAt_cons_nil]; cases popFromRest rest with
+      | none => rfl
+      | some b bs rs => dsimp only; cases (b == e0) <;> first | rfl | exact ev_consumeBytesFastPc_eq_consumeBytesAt (e1 :: e2 :: e3 :: es) bs rs (pc + 1)
+    | [b0] =>
+      dsimp only; rw [ev_consumeBytesAt_cons_match]; cases (b0 == e0) <;> first | rfl | exact ev_consumeBytesFastPc_eq_consumeBytesAt (e1 :: e2 :: e3 :: es) [] rest (pc + 1)
+    | [b0, b1] =>
+      dsimp only; rw [ev_consumeBytesAt_cons_match]; cases (b0 == e0) <;> first | rfl | exact ev_consumeBytesFastPc_eq_consumeBytesAt (e1 :: e2 :: e3 :: es) [b1] rest (pc + 1)
+    | [b0, b1, b2] =>
+      dsimp only; rw [ev_consumeBytesAt_cons_match]; cases (b0 == e0) <;> first | rfl | exact ev_consumeBytesFastPc_eq_consumeBytesAt (e1 :: e2 :: e3 :: es) [b1, b2] rest (pc + 1)
+    | b0 :: b1 :: b2 :: b3 :: bs =>
+      dsimp only
+      rw [ev_consumeBytesAt_cons_match]; cases (b0 == e0); · rfl
+      simp only [↓reduceIte]; rw [ev_consumeBytesAt_cons_match]; cases (b1 == e1); · rfl
+      simp only [↓reduceIte]; rw [ev_consumeBytesAt_cons_match]; cases (b2 == e2); · rfl
+      simp only [↓reduceIte]; rw [ev_consumeBytesAt_cons_match]; cases (b3 == e3); · rfl
+      simp only [↓reduceIte]
+      have h4 : pc + 4 = pc + 1 + 1 + 1 + 1 := by omega
+      rw [h4]
+      exact ev_consumeBytesFastPc_eq_consumeBytesAt es bs rest _
+
+private theorem ev_validateCalleesStream_sound {linkedImage : List UInt8} :
+    ∀ (cs : List LinkedCallee) (cur : List UInt8) (rest : List (List UInt8)) (pc : Nat),
+      CursorMatches linkedImage cur rest pc →
+      validateCalleesStream cs cur rest pc = true →
+      ∀ lc ∈ cs, hasBytesAt linkedImage lc.targetOff lc.calleeBytes
+  | [], _, _, _, _, _ => fun _ hmem => by cases hmem
+  | c :: cs, cur, rest, pc, hm, hval => by
+    unfold validateCalleesStream at hval
+    split at hval
+    · rename_i hge
+      cases hpad : consumePadBytesAt (c.targetOff - pc) cur rest pc with
+      | err => rw [hpad] at hval; simp at hval
+      | ok cur1 rest1 pc1 =>
+        rw [hpad] at hval; dsimp only at hval
+        rcases ev_cursorMatches_consumePadAt hm hpad with ⟨hm1, hpc1, _⟩
+        have hpc1_eq : pc1 = c.targetOff := by omega
+        subst hpc1_eq
+        rw [ev_consumeBytesFastPc_eq_consumeBytesAt] at hval
+        cases hcb : consumeBytesAt c.calleeBytes cur1 rest1 c.targetOff with
+        | err => rw [hcb] at hval; simp at hval
+        | ok cur2 rest2 pc2 =>
+          rw [hcb] at hval; dsimp only at hval
+          rcases ev_cursorMatches_consumeAt hm1 hcb with ⟨hbytes_c, hm2, _, _⟩
+          intro lc hmem
+          rcases List.mem_cons.mp hmem with rfl | hrest
+          · exact hbytes_c
+          · exact ev_validateCalleesStream_sound cs cur2 rest2 pc2 hm2 hval lc hrest
+    · cases hval
+
+private theorem ev_getLsbD_byte_ge (b : BitVec 8) (j : Nat) (hj : 8 ≤ j) :
+    b.getLsbD j = false :=
+  BitVec.getLsbD_of_ge b j hj
+
+private theorem ev_shl_byte_getLsbD {w : Nat} (b : BitVec 8) (k i : Nat) (hk : k < 2 ^ w) (hi : i < w) :
+    (BitVec.zeroExtend w b <<< BitVec.ofNat w k).getLsbD i =
+    if k ≤ i ∧ i < k + 8 then b.getLsbD (i - k) else false := by
+  simp only [HShiftLeft.hShiftLeft, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hk]
+  by_cases h : k ≤ i ∧ i < k + 8
+  · have h1 : decide (i < k) = false := decide_eq_false (by omega)
+    simp [h, hi, h1]
+  · simp only [h, ↓reduceIte]
+    by_cases hlt : i < k
+    · simp [decide_eq_true hlt]
+    · have hge : 8 ≤ i - k := by omega
+      simp [hi, show ¬(i < k) by omega, ev_getLsbD_byte_ge b (i - k) hge]
+
+private theorem ev_bv64_add_off_ne {rsp : BitVec 64} {a b : Nat}
+    (ha : a < 2 ^ 32) (hb : b < 2 ^ 32) (hne : a ≠ b) :
+    rsp + BitVec.ofNat 64 a ≠ rsp + BitVec.ofNat 64 b := by
+  intro heq
+  have hsub := congrArg (· - rsp) heq
+  rw [BitVec.add_comm rsp, BitVec.add_sub_cancel, BitVec.add_comm rsp, BitVec.add_sub_cancel] at hsub
+  have hnat := congrArg BitVec.toNat hsub
+  simp only [BitVec.toNat_ofNat] at hnat
+  rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at hnat
+  exact hne hnat
+
+private theorem ev_writeU8Bv_read_ne (m : Mem) (p q : BitVec 64) (v : BitVec 8) (hne : p ≠ q) :
+    writeU8Bv m p v q = m q := by
+  unfold writeU8Bv writeU8
+  simp [beq_false_of_ne (Ne.symm hne)]
+
+private theorem ev_writeU64_read_byte_ne (m : Mem) (p q : BitVec 64) (v : BitVec 64)
+    (h0 : p + 0#64 ≠ q) (h1 : p + 1#64 ≠ q) (h2 : p + 2#64 ≠ q) (h3 : p + 3#64 ≠ q)
+    (h4 : p + 4#64 ≠ q) (h5 : p + 5#64 ≠ q) (h6 : p + 6#64 ≠ q) (h7 : p + 7#64 ≠ q) :
+    writeU64 m p v q = m q := by
+  unfold writeU64
+  rw [ev_writeU8Bv_read_ne _ _ q _ h7, ev_writeU8Bv_read_ne _ _ q _ h6,
+      ev_writeU8Bv_read_ne _ _ q _ h5, ev_writeU8Bv_read_ne _ _ q _ h4,
+      ev_writeU8Bv_read_ne _ _ q _ h3, ev_writeU8Bv_read_ne _ _ q _ h2,
+      ev_writeU8Bv_read_ne _ _ q _ h1, ev_writeU8Bv_read_ne _ _ q _ (by simpa using h0)]
+
+private theorem ev_readU64_writeU64_slot_ne (m : Mem) (rsp : BitVec 64) (s1 s2 : Nat) (v : BitVec 64)
+    (h1 : 8 * s1 + 8 < 2 ^ 32) (h2 : 8 * s2 + 8 < 2 ^ 32) (hne : s1 ≠ s2) :
+    readU64 (writeU64 m (rsp + BitVec.ofNat 64 (8 * s1)) v) (rsp + BitVec.ofNat 64 (8 * s2)) =
+      readU64 m (rsp + BitVec.ofNat 64 (8 * s2)) := by
+  have hbyte : ∀ j : Nat, j < 8 →
+      writeU64 m (rsp + BitVec.ofNat 64 (8 * s1)) v (rsp + BitVec.ofNat 64 (8 * s2) + BitVec.ofNat 64 j) =
+      m (rsp + BitVec.ofNat 64 (8 * s2) + BitVec.ofNat 64 j) := by
+    intro j hj
+    have hne_k : ∀ k : Nat, k < 8 →
+        rsp + BitVec.ofNat 64 (8 * s1) + BitVec.ofNat 64 k ≠
+        rsp + BitVec.ofNat 64 (8 * s2) + BitVec.ofNat 64 j := by
+      intro k hk
+      rw [BitVec.add_assoc, BitVec.add_assoc, ← BitVec.ofNat_add, ← BitVec.ofNat_add]
+      exact ev_bv64_add_off_ne (by omega) (by omega) (by omega)
+    exact ev_writeU64_read_byte_ne m _ _ v
+      (hne_k 0 (by omega)) (hne_k 1 (by omega)) (hne_k 2 (by omega)) (hne_k 3 (by omega))
+      (hne_k 4 (by omega)) (hne_k 5 (by omega)) (hne_k 6 (by omega)) (hne_k 7 (by omega))
+  unfold readU64
+  have b0 := hbyte 0 (by omega); simp only [BitVec.add_zero] at b0
+  rw [b0, hbyte 1 (by omega), hbyte 2 (by omega), hbyte 3 (by omega),
+      hbyte 4 (by omega), hbyte 5 (by omega), hbyte 6 (by omega), hbyte 7 (by omega)]
+
+private theorem ev_readU64_writeU64_same (m : Mem) (p v : BitVec 64) :
+    readU64 (writeU64 m p v) p = v := by
+  have hne : ∀ (a b : Nat), a < 8 → b < 8 → a ≠ b →
+      ((p + BitVec.ofNat 64 a) == (p + BitVec.ofNat 64 b)) = false :=
+    fun a b ha hb hab => beq_false_of_ne (ev_bv64_add_off_ne (by omega) (by omega) hab)
+  have hne0 : ∀ (b : Nat), 0 < b → b < 8 → (p == (p + BitVec.ofNat 64 b)) = false := fun b h0 h8 => by
+    simpa [BitVec.add_zero] using hne 0 b (by omega) h8 (by omega)
+  have hb0 : (writeU64 m p v p).toBitVec = BitVec.extractLsb' 0 8 v := by
+    simp only [writeU64, writeU8Bv, writeU8,
+      hne0 7 (by omega) (by omega), hne0 6 (by omega) (by omega), hne0 5 (by omega) (by omega),
+      hne0 4 (by omega) (by omega), hne0 3 (by omega) (by omega), hne0 2 (by omega) (by omega),
+      hne0 1 (by omega) (by omega), beq_self_eq_true, Bool.cond_false, Bool.cond_true, UInt8.toBitVec_ofBitVec]
+  have hb1 : (writeU64 m p v (p + 1#64)).toBitVec = BitVec.extractLsb' 8 8 v := by
+    simp only [writeU64, writeU8Bv, writeU8,
+      hne 1 7 (by omega) (by omega) (by omega), hne 1 6 (by omega) (by omega) (by omega),
+      hne 1 5 (by omega) (by omega) (by omega), hne 1 4 (by omega) (by omega) (by omega),
+      hne 1 3 (by omega) (by omega) (by omega), hne 1 2 (by omega) (by omega) (by omega),
+      beq_self_eq_true, Bool.cond_false, Bool.cond_true, UInt8.toBitVec_ofBitVec]
+  have hb2 : (writeU64 m p v (p + 2#64)).toBitVec = BitVec.extractLsb' 16 8 v := by
+    simp only [writeU64, writeU8Bv, writeU8,
+      hne 2 7 (by omega) (by omega) (by omega), hne 2 6 (by omega) (by omega) (by omega),
+      hne 2 5 (by omega) (by omega) (by omega), hne 2 4 (by omega) (by omega) (by omega),
+      hne 2 3 (by omega) (by omega) (by omega),
+      beq_self_eq_true, Bool.cond_false, Bool.cond_true, UInt8.toBitVec_ofBitVec]
+  have hb3 : (writeU64 m p v (p + 3#64)).toBitVec = BitVec.extractLsb' 24 8 v := by
+    simp only [writeU64, writeU8Bv, writeU8,
+      hne 3 7 (by omega) (by omega) (by omega), hne 3 6 (by omega) (by omega) (by omega),
+      hne 3 5 (by omega) (by omega) (by omega), hne 3 4 (by omega) (by omega) (by omega),
+      beq_self_eq_true, Bool.cond_false, Bool.cond_true, UInt8.toBitVec_ofBitVec]
+  have hb4 : (writeU64 m p v (p + 4#64)).toBitVec = BitVec.extractLsb' 32 8 v := by
+    simp only [writeU64, writeU8Bv, writeU8,
+      hne 4 7 (by omega) (by omega) (by omega), hne 4 6 (by omega) (by omega) (by omega),
+      hne 4 5 (by omega) (by omega) (by omega),
+      beq_self_eq_true, Bool.cond_false, Bool.cond_true, UInt8.toBitVec_ofBitVec]
+  have hb5 : (writeU64 m p v (p + 5#64)).toBitVec = BitVec.extractLsb' 40 8 v := by
+    simp only [writeU64, writeU8Bv, writeU8,
+      hne 5 7 (by omega) (by omega) (by omega), hne 5 6 (by omega) (by omega) (by omega),
+      beq_self_eq_true, Bool.cond_false, Bool.cond_true, UInt8.toBitVec_ofBitVec]
+  have hb6 : (writeU64 m p v (p + 6#64)).toBitVec = BitVec.extractLsb' 48 8 v := by
+    simp only [writeU64, writeU8Bv, writeU8,
+      hne 6 7 (by omega) (by omega) (by omega),
+      beq_self_eq_true, Bool.cond_false, Bool.cond_true, UInt8.toBitVec_ofBitVec]
+  have hb7 : (writeU64 m p v (p + 7#64)).toBitVec = BitVec.extractLsb' 56 8 v := by
+    simp only [writeU64, writeU8Bv, writeU8, beq_self_eq_true, Bool.cond_true, UInt8.toBitVec_ofBitVec]
+  unfold readU64
+  rw [hb0, hb1, hb2, hb3, hb4, hb5, hb6, hb7]
+  apply BitVec.eq_of_getLsbD_eq; intro i hi
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_setWidth, BitVec.getLsbD_extractLsb', hi, decide_true, Bool.true_and, Nat.zero_add]
+  rw [ev_shl_byte_getLsbD (w := 64) _ 8 i (by omega) hi,
+      ev_shl_byte_getLsbD (w := 64) _ 16 i (by omega) hi,
+      ev_shl_byte_getLsbD (w := 64) _ 24 i (by omega) hi,
+      ev_shl_byte_getLsbD (w := 64) _ 32 i (by omega) hi,
+      ev_shl_byte_getLsbD (w := 64) _ 40 i (by omega) hi,
+      ev_shl_byte_getLsbD (w := 64) _ 48 i (by omega) hi,
+      ev_shl_byte_getLsbD (w := 64) _ 56 i (by omega) hi]
+  by_cases h0 : i < 8
+  · simp [h0, show ¬(8 ≤ i ∧ i < 16) by omega, show ¬(16 ≤ i ∧ i < 24) by omega,
+      show ¬(24 ≤ i ∧ i < 32) by omega, show ¬(32 ≤ i ∧ i < 40) by omega,
+      show ¬(40 ≤ i ∧ i < 48) by omega, show ¬(48 ≤ i ∧ i < 56) by omega,
+      show ¬(56 ≤ i ∧ i < 64) by omega]
+  · simp only [h0, decide_false, Bool.false_and, Bool.false_or]
+    have hcases : (8 ≤ i ∧ i < 16) ∨ (16 ≤ i ∧ i < 24) ∨ (24 ≤ i ∧ i < 32) ∨
+        (32 ≤ i ∧ i < 40) ∨ (40 ≤ i ∧ i < 48) ∨ (48 ≤ i ∧ i < 56) ∨ (56 ≤ i ∧ i < 64) := by omega
+    rcases hcases with hc | hc | hc | hc | hc | hc | hc
+    · simp [hc, show ¬(16 ≤ i ∧ i < 24) by omega, show ¬(24 ≤ i ∧ i < 32) by omega,
+        show ¬(32 ≤ i ∧ i < 40) by omega, show ¬(40 ≤ i ∧ i < 48) by omega,
+        show ¬(48 ≤ i ∧ i < 56) by omega, show ¬(56 ≤ i ∧ i < 64) by omega,
+        show i - 8 < 8 by omega, show 8 + (i - 8) = i by omega]
+    · simp [hc, show ¬(8 ≤ i ∧ i < 16) by omega, show ¬(24 ≤ i ∧ i < 32) by omega,
+        show ¬(32 ≤ i ∧ i < 40) by omega, show ¬(40 ≤ i ∧ i < 48) by omega,
+        show ¬(48 ≤ i ∧ i < 56) by omega, show ¬(56 ≤ i ∧ i < 64) by omega,
+        show i - 16 < 8 by omega, show 16 + (i - 16) = i by omega]
+    · simp [hc, show ¬(8 ≤ i ∧ i < 16) by omega, show ¬(16 ≤ i ∧ i < 24) by omega,
+        show ¬(32 ≤ i ∧ i < 40) by omega, show ¬(40 ≤ i ∧ i < 48) by omega,
+        show ¬(48 ≤ i ∧ i < 56) by omega, show ¬(56 ≤ i ∧ i < 64) by omega,
+        show i - 24 < 8 by omega, show 24 + (i - 24) = i by omega]
+    · simp [hc, show ¬(8 ≤ i ∧ i < 16) by omega, show ¬(16 ≤ i ∧ i < 24) by omega,
+        show ¬(24 ≤ i ∧ i < 32) by omega, show ¬(40 ≤ i ∧ i < 48) by omega,
+        show ¬(48 ≤ i ∧ i < 56) by omega, show ¬(56 ≤ i ∧ i < 64) by omega,
+        show i - 32 < 8 by omega, show 32 + (i - 32) = i by omega]
+    · simp [hc, show ¬(8 ≤ i ∧ i < 16) by omega, show ¬(16 ≤ i ∧ i < 24) by omega,
+        show ¬(24 ≤ i ∧ i < 32) by omega, show ¬(32 ≤ i ∧ i < 40) by omega,
+        show ¬(48 ≤ i ∧ i < 56) by omega, show ¬(56 ≤ i ∧ i < 64) by omega,
+        show i - 40 < 8 by omega, show 40 + (i - 40) = i by omega]
+    · simp [hc, show ¬(8 ≤ i ∧ i < 16) by omega, show ¬(16 ≤ i ∧ i < 24) by omega,
+        show ¬(24 ≤ i ∧ i < 32) by omega, show ¬(32 ≤ i ∧ i < 40) by omega,
+        show ¬(40 ≤ i ∧ i < 48) by omega, show ¬(56 ≤ i ∧ i < 64) by omega,
+        show i - 48 < 8 by omega, show 48 + (i - 48) = i by omega]
+    · simp [hc, show ¬(8 ≤ i ∧ i < 16) by omega, show ¬(16 ≤ i ∧ i < 24) by omega,
+        show ¬(24 ≤ i ∧ i < 32) by omega, show ¬(32 ≤ i ∧ i < 40) by omega,
+        show ¬(40 ≤ i ∧ i < 48) by omega, show ¬(48 ≤ i ∧ i < 56) by omega,
+        show i - 56 < 8 by omega, show 56 + (i - 56) = i by omega]
+
+private theorem ev_checkSWStmtDefInit_mono :
+    ∀ {stmt : StoreWorldStmt} {d0 d1 : List Nat},
+      checkSWStmtDefInit d0 stmt = some d1 → ∀ s ∈ d0, s ∈ d1 := by
+  intro stmt
+  induction stmt with
+  | nop =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit, Option.some.injEq] at h; subst h; exact hs
+  | setConst _ _ =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit, Option.some.injEq] at h; subst h
+    exact mem_addUniqueNat.mpr (Or.inr hs)
+  | copy _ _ | binOp _ _ _ _ | load _ _ _ _ _ | loadBE _ _ _ _ _ | call _ _ _ _ | callSW _ _ _ _ =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · injection h with heq; subst heq; exact mem_addUniqueNat.mpr (Or.inr hs)
+    · cases h
+  | store _ _ _ _ _ | storeBE _ _ _ _ _ =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · injection h with heq; subst heq; exact hs
+    · cases h
+  | ifNz _ t e iht ihe =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · cases ht : checkSWStmtDefInit d0 t with
+      | none => rw [ht] at h; cases h
+      | some dT =>
+        cases he : checkSWStmtDefInit d0 e with
+        | none => rw [ht, he] at h; cases h
+        | some dE =>
+          rw [ht, he] at h; injection h with heq; subst heq
+          exact mem_listInterNat.mpr ⟨iht ht s hs, ihe he s hs⟩
+    · cases h
+  | forLoop _ iterSlot body _ =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    split at h
+    · cases hb : checkSWStmtDefInit (addUniqueNat iterSlot d0) body with
+      | none => rw [hb] at h; cases h
+      | some _ => rw [hb] at h; injection h with heq; subst heq; exact hs
+    · cases h
+  | pair s1 s2 ih1 ih2 =>
+    intro d0 d1 h s hs; simp only [checkSWStmtDefInit] at h
+    cases h1 : checkSWStmtDefInit d0 s1 with
+    | none => rw [h1] at h; cases h
+    | some dMid => rw [h1] at h; exact ih2 h s (ih1 h1 s hs)
+
+private theorem ev_frameMatches_mono {numSlots : Nat} {d1 d2 : List Nat} {rsp : BitVec 64}
+    {stackMem : Mem} {env : SlotEnv}
+    (hsub : ∀ s ∈ d1, s ∈ d2)
+    (hf : FrameMatches numSlots d2 rsp stackMem env) :
+    FrameMatches numSlots d1 rsp stackMem env :=
+  fun s hs hmem => hf s hs (hsub s hmem)
+
+private theorem ev_frameMatches_update {numSlots : Nat} {defInit : List Nat} {rsp : BitVec 64}
+    {stackMem : Mem} {env : SlotEnv} {dst : Nat} {v : BitVec 64}
+    (hf : FrameMatches numSlots defInit rsp stackMem env)
+    (hdst : dst < numSlots) (hbound : 8 * numSlots < 2 ^ 32) :
+    FrameMatches numSlots (addUniqueNat dst defInit) rsp
+      (writeU64 stackMem (rsp + BitVec.ofNat 64 (8 * dst)) v) (updateSlot env dst v) := by
+  intro s hs hmem
+  by_cases heq : s = dst
+  · subst heq; simp only [updateSlot, beq_self_eq_true, ↓reduceIte]
+    exact ev_readU64_writeU64_same stackMem _ v
+  · simp only [updateSlot, beq_false_of_ne heq, Bool.false_eq_true, ↓reduceIte]
+    rw [ev_readU64_writeU64_slot_ne stackMem rsp dst s v (by omega) (by omega) (Ne.symm heq)]
+    have hmem0 : s ∈ defInit := by
+      rcases mem_addUniqueNat.mp hmem with rfl | h0
+      · exact absurd rfl heq
+      · exact h0
+    exact hf s hs hmem0
+
+-- Kernel-reducible `rfl` decode helpers (do not reference private `decodeSW_*` names)
+private theorem ev_decode_loadSlot_raw (b0 b1 b2 b3 : UInt8) (tail : List UInt8) :
+    decodeStoreWorldBytes (0x48 :: 0x8b :: 0x84 :: 0x24 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.loadSlot .rax (leBytesToU32 b0 b1 b2 b3).toNat), 8) ∧
+    decodeStoreWorldBytes (0x48 :: 0x8b :: 0x8c :: 0x24 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.loadSlot .rcx (leBytesToU32 b0 b1 b2 b3).toNat), 8) ∧
+    decodeStoreWorldBytes (0x48 :: 0x8b :: 0x94 :: 0x24 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.loadSlot .rdx (leBytesToU32 b0 b1 b2 b3).toNat), 8) ∧
+    decodeStoreWorldBytes (0x48 :: 0x8b :: 0xb4 :: 0x24 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.loadSlot .rsi (leBytesToU32 b0 b1 b2 b3).toNat), 8) ∧
+    decodeStoreWorldBytes (0x48 :: 0x8b :: 0xbc :: 0x24 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.loadSlot .rdi (leBytesToU32 b0 b1 b2 b3).toNat), 8) :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem ev_decode_storeSlot_raw (b0 b1 b2 b3 : UInt8) (tail : List UInt8) :
+    decodeStoreWorldBytes (0x48 :: 0x89 :: 0x84 :: 0x24 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.storeSlot .rax (leBytesToU32 b0 b1 b2 b3).toNat), 8) ∧
+    decodeStoreWorldBytes (0x48 :: 0x89 :: 0x8c :: 0x24 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.storeSlot .rcx (leBytesToU32 b0 b1 b2 b3).toNat), 8) ∧
+    decodeStoreWorldBytes (0x48 :: 0x89 :: 0x94 :: 0x24 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.storeSlot .rdx (leBytesToU32 b0 b1 b2 b3).toNat), 8) ∧
+    decodeStoreWorldBytes (0x48 :: 0x89 :: 0xb4 :: 0x24 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.storeSlot .rsi (leBytesToU32 b0 b1 b2 b3).toNat), 8) ∧
+    decodeStoreWorldBytes (0x48 :: 0x89 :: 0xbc :: 0x24 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.storeSlot .rdi (leBytesToU32 b0 b1 b2 b3).toNat), 8) :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem ev_decode_loadSlot {code : List UInt8} {pc : Nat} {r : SlotReg} {s : Nat}
+    (hb : hasBytesAt code pc (loadSlotBytes r s)) (hs : 8 * s < 2 ^ 32) :
+    decodeStoreWorldAt code pc = some (.base (.loadSlot r (8 * s)), 8) := by
+  unfold decodeStoreWorldAt; rw [hb]
+  have hle := leBytesToU32_u32le (8 * s) hs
+  have hmod : (BitVec.ofNat 32 (8 * s)).toNat = 8 * s := by
+    simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hs]
+  cases r <;> (
+    simp only [loadSlotBytes, u32le, List.cons_append, List.nil_append]
+    first
+    | rw [(ev_decode_loadSlot_raw ..).1, hle, hmod]
+    | rw [(ev_decode_loadSlot_raw ..).2.1, hle, hmod]
+    | rw [(ev_decode_loadSlot_raw ..).2.2.1, hle, hmod]
+    | rw [(ev_decode_loadSlot_raw ..).2.2.2.1, hle, hmod]
+    | rw [(ev_decode_loadSlot_raw ..).2.2.2.2, hle, hmod])
+
+private theorem ev_decode_storeSlot {code : List UInt8} {pc : Nat} {r : SlotReg} {s : Nat}
+    (hb : hasBytesAt code pc (storeSlotBytes r s)) (hs : 8 * s < 2 ^ 32) :
+    decodeStoreWorldAt code pc = some (.base (.storeSlot r (8 * s)), 8) := by
+  unfold decodeStoreWorldAt; rw [hb]
+  have hle := leBytesToU32_u32le (8 * s) hs
+  have hmod : (BitVec.ofNat 32 (8 * s)).toNat = 8 * s := by
+    simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hs]
+  cases r <;> (
+    simp only [storeSlotBytes, u32le, List.cons_append, List.nil_append]
+    first
+    | rw [(ev_decode_storeSlot_raw ..).1, hle, hmod]
+    | rw [(ev_decode_storeSlot_raw ..).2.1, hle, hmod]
+    | rw [(ev_decode_storeSlot_raw ..).2.2.1, hle, hmod]
+    | rw [(ev_decode_storeSlot_raw ..).2.2.2.1, hle, hmod]
+    | rw [(ev_decode_storeSlot_raw ..).2.2.2.2, hle, hmod])
+
+private theorem ev_decode_movabs_raw (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) (tail : List UInt8) :
+    decodeStoreWorldBytes (0x48 :: 0xb8 :: b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: tail) =
+      some (.base (.movabsRax (leBytesToU64 b0 b1 b2 b3 b4 b5 b6 b7)), 10) := rfl
+
+private theorem ev_decode_subRsp_raw (b0 b1 b2 b3 : UInt8) (tail : List UInt8) :
+    decodeStoreWorldBytes (0x48 :: 0x81 :: 0xec :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.subRspImm32 (leBytesToU32 b0 b1 b2 b3).toNat), 7) := rfl
+
+private theorem ev_decode_addRsp_raw (b0 b1 b2 b3 : UInt8) (tail : List UInt8) :
+    decodeStoreWorldBytes (0x48 :: 0x81 :: 0xc4 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.addRspImm32 (leBytesToU32 b0 b1 b2 b3).toNat), 7) := rfl
+
+private theorem ev_decode_je_raw (b0 b1 b2 b3 : UInt8) (tail : List UInt8) :
+    decodeStoreWorldBytes (0x0f :: 0x84 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.jeRel32 (leBytesToU32 b0 b1 b2 b3)), 6) := rfl
+
+private theorem ev_decode_jae_raw (b0 b1 b2 b3 : UInt8) (tail : List UInt8) :
+    decodeStoreWorldBytes (0x0f :: 0x83 :: b0 :: b1 :: b2 :: b3 :: tail) =
+      some (.base (.jaeRel32 (leBytesToU32 b0 b1 b2 b3)), 6) := rfl
+
+private theorem ev_ofInt32_toInt (x : Int) (hlo : -(2 ^ 31 : Int) ≤ x) (hhi : x < 2 ^ 31) :
+    (BitVec.ofInt 32 x).toInt = x := by
+  have hv := (BitVec.ofInt 32 x).isLt
+  have hle := leBytesToU32_u32le (BitVec.ofInt 32 x).toNat hv
+  have hbv : BitVec.ofNat 32 (BitVec.ofInt 32 x).toNat = BitVec.ofInt 32 x :=
+    BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hv])
+  have h := leBytesToU32_i32le_toInt x hlo hhi
+  dsimp only at h; rw [hle, hbv] at h; exact h
+
+private theorem ev_decode_callRel32 {code : List UInt8} {pc : Nat} {x : Int}
+    (hb : hasBytesAt code pc ([0xe8] ++ i32le x)) :
+    decodeStoreWorldAt code pc = some (.base (.callRel32 (BitVec.ofInt 32 x)), 5) := by
+  unfold decodeStoreWorldAt; rw [hb]
+  have hv := (BitVec.ofInt 32 x).isLt
+  have hle := leBytesToU32_u32le (BitVec.ofInt 32 x).toNat hv
+  have hbv : BitVec.ofNat 32 (BitVec.ofInt 32 x).toNat = BitVec.ofInt 32 x :=
+    BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hv])
+  simp only [i32le, u32le, List.cons_append, List.nil_append, decodeStoreWorldBytes, hle, hbv]
+
+private theorem ev_decode_jmpRel32 {code : List UInt8} {pc : Nat} {x : Int}
+    (hb : hasBytesAt code pc ([0xe9] ++ i32le x)) :
+    decodeStoreWorldAt code pc = some (.base (.jmpRel32 (BitVec.ofInt 32 x)), 5) := by
+  unfold decodeStoreWorldAt; rw [hb]
+  have hv := (BitVec.ofInt 32 x).isLt
+  have hle := leBytesToU32_u32le (BitVec.ofInt 32 x).toNat hv
+  have hbv : BitVec.ofNat 32 (BitVec.ofInt 32 x).toNat = BitVec.ofInt 32 x :=
+    BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hv])
+  simp only [i32le, u32le, List.cons_append, List.nil_append, decodeStoreWorldBytes, hle, hbv]
+
+private theorem ev_decode_jeRel32 {code : List UInt8} {pc : Nat} {x : Int}
+    (hb : hasBytesAt code pc ([0x0f, 0x84] ++ i32le x)) :
+    decodeStoreWorldAt code pc = some (.base (.jeRel32 (BitVec.ofInt 32 x)), 6) := by
+  unfold decodeStoreWorldAt; rw [hb]
+  have hv := (BitVec.ofInt 32 x).isLt
+  have hle := leBytesToU32_u32le (BitVec.ofInt 32 x).toNat hv
+  have hbv : BitVec.ofNat 32 (BitVec.ofInt 32 x).toNat = BitVec.ofInt 32 x :=
+    BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hv])
+  simp only [i32le, u32le, List.cons_append, List.nil_append]
+  rw [ev_decode_je_raw, hle, hbv]
+
+private theorem ev_decode_jaeRel32 {code : List UInt8} {pc : Nat} {x : Int}
+    (hb : hasBytesAt code pc ([0x0f, 0x83] ++ i32le x)) :
+    decodeStoreWorldAt code pc = some (.base (.jaeRel32 (BitVec.ofInt 32 x)), 6) := by
+  unfold decodeStoreWorldAt; rw [hb]
+  have hv := (BitVec.ofInt 32 x).isLt
+  have hle := leBytesToU32_u32le (BitVec.ofInt 32 x).toNat hv
+  have hbv : BitVec.ofNat 32 (BitVec.ofInt 32 x).toNat = BitVec.ofInt 32 x :=
+    BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hv])
+  simp only [i32le, u32le, List.cons_append, List.nil_append]
+  rw [ev_decode_jae_raw, hle, hbv]
+
+private theorem ev_cmpFlags64_zf (a b : BitVec 64) : (cmpFlags64 a b).zf = (a == b) := by
+  simp only [cmpFlags64]
+  by_cases h : a = b
+  · subst h; simp
+  · have hne : a - b ≠ 0#64 := fun hz => h (by
+      have h1 := congrArg (· + b) hz; rwa [BitVec.sub_add_cancel, BitVec.zero_add] at h1)
+    simp [beq_false_of_ne h, beq_false_of_ne hne]
+
+private theorem ev_cmpFlags64_ule (a b : BitVec 64) :
+    ((cmpFlags64 a b).cf || (cmpFlags64 a b).zf) = BitVec.ule a b := by
+  rw [ev_cmpFlags64_zf]
+  simp only [cmpFlags64, BitVec.ult, BitVec.ule]
+  by_cases h : a = b
+  · subst h; simp
+  · rw [beq_false_of_ne h, Bool.or_false]
+    have hneq : a.toNat ≠ b.toNat := fun heq => h (BitVec.eq_of_toNat_eq heq)
+    by_cases hlt : a.toNat < b.toNat <;> simp [hlt, show (a.toNat ≤ b.toNat ↔ a.toNat < b.toNat) by omega]
+
+private theorem ev_cmpFlags64_sf_xor_of (a b : BitVec 64) :
+    ((cmpFlags64 a b).sf != (cmpFlags64 a b).of) = BitVec.slt a b := by
+  simp only [cmpFlags64, BitVec.slt]
+  have ha_lt := a.isLt; have hb_lt := b.isLt
+  have hsub : (a - b).toNat = (2 ^ 64 - b.toNat + a.toNat) % 2 ^ 64 := BitVec.toNat_sub a b
+  have hmsb : ∀ x : BitVec 64, x.msb = true ↔ 2 ^ 63 ≤ x.toNat := fun x => by rw [BitVec.msb_eq_decide]; simp
+  have hti : ∀ x : BitVec 64, x.toInt = if x.toNat < 2 ^ 63 then (x.toNat : Int) else (x.toNat : Int) - 2 ^ 64 :=
+    fun x => by rw [BitVec.toInt]; split <;> split <;> omega
+  have ha_iff := hmsb a; have hb_iff := hmsb b; have hd_iff := hmsb (a - b)
+  rw [hti a, hti b]
+  cases ha : a.msb <;> cases hb : b.msb <;> cases hd : (a - b).msb <;>
+    simp only [ha, hb, hd, Bool.bne_false, Bool.bne_true, Bool.false_and, Bool.true_and,
+      Bool.not_false, Bool.not_true, Bool.false_eq_true, true_iff, false_iff] at ha_iff hb_iff hd_iff ⊢
+  all_goals first
+    | (symm; rw [decide_eq_true_eq]; split <;> split <;> omega)
+    | (symm; rw [decide_eq_false_iff_not]; split <;> split <;> omega)
+    | omega
+
+private theorem ev_cmpFlags64_sle (a b : BitVec 64) :
+    ((cmpFlags64 a b).zf || ((cmpFlags64 a b).sf != (cmpFlags64 a b).of)) = BitVec.sle a b := by
+  rw [ev_cmpFlags64_zf, ev_cmpFlags64_sf_xor_of]
+  simp only [BitVec.sle, BitVec.slt]
+  by_cases h : a = b
+  · subst h; simp
+  · rw [beq_false_of_ne h, Bool.false_or]
+    have hneq : a.toInt ≠ b.toInt := fun heq => h (BitVec.eq_of_toInt_eq heq)
+    by_cases hlt : a.toInt < b.toInt <;> simp [hlt, show (a.toInt ≤ b.toInt ↔ a.toInt < b.toInt) by omega]
+
+private theorem ev_setcc_movzx_val (old : BitVec 64) (b : Bool) :
+    (((old &&& 0xFFFFFFFFFFFFFF00#64) ||| (if b then 1#64 else 0#64)) &&& 0xFF#64) =
+    if b then 1#64 else 0#64 := by
+  cases b <;> (
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_or]
+    by_cases h8 : i < 8
+    · have hm1 : (0xFFFFFFFFFFFFFF00#64 : BitVec 64).getLsbD i = false := by
+        match i with | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl
+      have hm2 : (0xFF#64 : BitVec 64).getLsbD i = true := by
+        match i with | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl
+      simp [hm1, hm2]
+    · have hm2 : (0xFF#64 : BitVec 64).getLsbD i = false := by
+        have : (0xFF#64 : BitVec 64) = BitVec.zeroExtend 64 (0xFF#8) := rfl
+        rw [this, BitVec.getLsbD_setWidth]; simp [ev_getLsbD_byte_ge _ i (by omega)]
+      have h1 : (1#64 : BitVec 64).getLsbD i = false := by
+        have : (1#64 : BitVec 64) = BitVec.zeroExtend 64 (1#8) := rfl
+        rw [this, BitVec.getLsbD_setWidth]; simp [ev_getLsbD_byte_ge _ i (by omega)]
+      simp [hm2, h1])
+
+private theorem ev_step_nonMem {cfg : ProtectedEventConfig} {code : List UInt8}
+    {callees : List LinkedCallee} {havoc : Nat → CallerSavedHavoc} {s0 s1 : CallLinkState}
+    (h : StepStoreWorldNonCall code s0 s1)
+    (hno : nonCallStepEvents cfg code s0 = []) :
+    StepStoreWorldLinkedWithEvents cfg code callees havoc 1 [] s0 s1 := by
+  simpa [hno] using StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) h
+
+private theorem ev_step_nil {cfg : ProtectedEventConfig} {code : List UInt8}
+    {callees : List LinkedCallee} {havoc : Nat → CallerSavedHavoc}
+    {n t : Nat} {ev : List ProtectedEvent} {s0 s1 s2 : CallLinkState}
+    (h1 : StepStoreWorldLinkedWithEvents cfg code callees havoc 1 [] s0 s1)
+    (h2 : ExecStoreWorldLinkedWithEvents cfg code callees havoc n t ev s1 s2) :
+    ExecStoreWorldLinkedWithEvents cfg code callees havoc (n + 1) (1 + t) ev s0 s2 :=
+  .step h1 h2
+
+private theorem ev_trans_nil_left {cfg : ProtectedEventConfig} {code : List UInt8}
+    {callees : List LinkedCallee} {havoc : Nat → CallerSavedHavoc}
+    {n1 t1 n2 t2 : Nat} {ev : List ProtectedEvent} {s0 s1 s2 : CallLinkState}
+    (h1 : ExecStoreWorldLinkedWithEvents cfg code callees havoc n1 t1 [] s0 s1)
+    (h2 : ExecStoreWorldLinkedWithEvents cfg code callees havoc n2 t2 ev s1 s2) :
+    ExecStoreWorldLinkedWithEvents cfg code callees havoc (n1 + n2) (t1 + t2) ev s0 s2 :=
+  execStoreWorldLinkedWithEvents_trans h1 h2
+
+private theorem ev_trans_nil_right {cfg : ProtectedEventConfig} {code : List UInt8}
+    {callees : List LinkedCallee} {havoc : Nat → CallerSavedHavoc}
+    {n1 t1 n2 t2 : Nat} {ev : List ProtectedEvent} {s0 s1 s2 : CallLinkState}
+    (h1 : ExecStoreWorldLinkedWithEvents cfg code callees havoc n1 t1 ev s0 s1)
+    (h2 : ExecStoreWorldLinkedWithEvents cfg code callees havoc n2 t2 [] s1 s2) :
+    ExecStoreWorldLinkedWithEvents cfg code callees havoc (n1 + n2) (t1 + t2) ev s0 s2 := by
+  have h := execStoreWorldLinkedWithEvents_trans h1 h2
+  rwa [List.append_nil] at h
+
+private theorem ev_exec_binOpCore {cfg : ProtectedEventConfig} {code : List UInt8}
+    {callees : List LinkedCallee} {havoc : Nat → CallerSavedHavoc}
+    {st : CallLinkState} {op : ScalarBinOp}
+    (hrun : st.halted = false)
+    (hb : hasBytesAt code st.pc (binOpCoreBytes op)) :
+    ∃ flags',
+      ExecStoreWorldLinkedWithEvents cfg code callees havoc (binOpCoreSteps op) (binOpCoreSteps op) [] st
+        { st with rax := evalScalarBinOp op st.rax st.rcx,
+                  flags := flags',
+                  pc := st.pc + (binOpCoreBytes op).length } := by
+  cases op with
+  | add =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base .addRaxRcx, 3) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    exact ⟨st.flags, execStoreWorldLinkedWithEvents_single (ev_step_nonMem (.addRaxRcx hrun hd) (by simp only [nonCallStepEvents, hd]))⟩
+  | sub =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base .subRaxRcx, 3) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    exact ⟨st.flags, execStoreWorldLinkedWithEvents_single (ev_step_nonMem (.subRaxRcx hrun hd) (by simp only [nonCallStepEvents, hd]))⟩
+  | mul =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base .imulRaxRcx, 4) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    exact ⟨st.flags, execStoreWorldLinkedWithEvents_single (ev_step_nonMem (.imulRaxRcx hrun hd) (by simp only [nonCallStepEvents, hd]))⟩
+  | band =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base .andRaxRcx, 3) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    exact ⟨st.flags, execStoreWorldLinkedWithEvents_single (ev_step_nonMem (.andRaxRcx hrun hd) (by simp only [nonCallStepEvents, hd]))⟩
+  | bor =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base .orRaxRcx, 3) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    exact ⟨st.flags, execStoreWorldLinkedWithEvents_single (ev_step_nonMem (.orRaxRcx hrun hd) (by simp only [nonCallStepEvents, hd]))⟩
+  | bxor =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base .xorRaxRcx, 3) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    exact ⟨st.flags, execStoreWorldLinkedWithEvents_single (ev_step_nonMem (.xorRaxRcx hrun hd) (by simp only [nonCallStepEvents, hd]))⟩
+  | shl =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base .shlRaxCl, 3) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    exact ⟨st.flags, execStoreWorldLinkedWithEvents_single (ev_step_nonMem (.shlRaxCl hrun hd) (by simp only [nonCallStepEvents, hd]))⟩
+  | shr =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base .shrRaxCl, 3) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    exact ⟨st.flags, execStoreWorldLinkedWithEvents_single (ev_step_nonMem (.shrRaxCl hrun hd) (by simp only [nonCallStepEvents, hd]))⟩
+  | eq =>
+    have ⟨h1, h23⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x48, 0x39, 0xc8] ++ ([0x0f, 0x94, 0xc0] ++ [0x48, 0x0f, 0xb6, 0xc0])) from hb)
+    have ⟨h2, h3⟩ := hasBytesAt_append.mp h23
+    have h2' : hasBytesAt code (st.pc + 3) [0x0f, 0x94, 0xc0] := by simpa using h2
+    have h3' : hasBytesAt code (st.pc + 3 + 3) [0x48, 0x0f, 0xb6, 0xc0] := by simpa using h3
+    have d1 : decodeStoreWorldAt code st.pc = some (.base .cmpRaxRcx, 3) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 3) = some (.base .seteAl, 3) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have d3 : decodeStoreWorldAt code (st.pc + 3 + 3) = some (.base .movzxRaxAl, 4) := by unfold decodeStoreWorldAt; rw [h3']; rfl
+    have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.cmpRaxRcx hrun d1) (by simp only [nonCallStepEvents, d1])
+    have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.seteAl (st := { st with flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 }) hrun d2) (by simp only [nonCallStepEvents, d2])
+    have s3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.movzxRaxAl (st := { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if (cmpFlags64 st.rax st.rcx).zf then 1#64 else 0#64), flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 + 3 }) hrun d3) (by simp only [nonCallStepEvents, d3])
+    have hx := ev_step_nil s1 (ev_step_nil s2 (execStoreWorldLinkedWithEvents_single s3))
+    rw [ev_cmpFlags64_zf, ev_setcc_movzx_val, show st.pc + 3 + 3 + 4 = st.pc + (binOpCoreBytes .eq).length by rfl] at hx
+    exact ⟨cmpFlags64 st.rax st.rcx, hx⟩
+  | ne =>
+    have ⟨h1, h23⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x48, 0x39, 0xc8] ++ ([0x0f, 0x95, 0xc0] ++ [0x48, 0x0f, 0xb6, 0xc0])) from hb)
+    have ⟨h2, h3⟩ := hasBytesAt_append.mp h23
+    have h2' : hasBytesAt code (st.pc + 3) [0x0f, 0x95, 0xc0] := by simpa using h2
+    have h3' : hasBytesAt code (st.pc + 3 + 3) [0x48, 0x0f, 0xb6, 0xc0] := by simpa using h3
+    have d1 : decodeStoreWorldAt code st.pc = some (.base .cmpRaxRcx, 3) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 3) = some (.base .setneAl, 3) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have d3 : decodeStoreWorldAt code (st.pc + 3 + 3) = some (.base .movzxRaxAl, 4) := by unfold decodeStoreWorldAt; rw [h3']; rfl
+    have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.cmpRaxRcx hrun d1) (by simp only [nonCallStepEvents, d1])
+    have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.setneAl (st := { st with flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 }) hrun d2) (by simp only [nonCallStepEvents, d2])
+    have s3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.movzxRaxAl (st := { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if !(cmpFlags64 st.rax st.rcx).zf then 1#64 else 0#64), flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 + 3 }) hrun d3) (by simp only [nonCallStepEvents, d3])
+    have hx := ev_step_nil s1 (ev_step_nil s2 (execStoreWorldLinkedWithEvents_single s3))
+    rw [ev_cmpFlags64_zf, ev_setcc_movzx_val, show st.pc + 3 + 3 + 4 = st.pc + (binOpCoreBytes .ne).length by rfl] at hx
+    exact ⟨cmpFlags64 st.rax st.rcx, hx⟩
+  | ult =>
+    have ⟨h1, h23⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x48, 0x39, 0xc8] ++ ([0x0f, 0x92, 0xc0] ++ [0x48, 0x0f, 0xb6, 0xc0])) from hb)
+    have ⟨h2, h3⟩ := hasBytesAt_append.mp h23
+    have h2' : hasBytesAt code (st.pc + 3) [0x0f, 0x92, 0xc0] := by simpa using h2
+    have h3' : hasBytesAt code (st.pc + 3 + 3) [0x48, 0x0f, 0xb6, 0xc0] := by simpa using h3
+    have d1 : decodeStoreWorldAt code st.pc = some (.base .cmpRaxRcx, 3) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 3) = some (.base .setbAl, 3) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have d3 : decodeStoreWorldAt code (st.pc + 3 + 3) = some (.base .movzxRaxAl, 4) := by unfold decodeStoreWorldAt; rw [h3']; rfl
+    have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.cmpRaxRcx hrun d1) (by simp only [nonCallStepEvents, d1])
+    have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.setbAl (st := { st with flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 }) hrun d2) (by simp only [nonCallStepEvents, d2])
+    have s3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.movzxRaxAl (st := { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if (cmpFlags64 st.rax st.rcx).cf then 1#64 else 0#64), flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 + 3 }) hrun d3) (by simp only [nonCallStepEvents, d3])
+    have hx := ev_step_nil s1 (ev_step_nil s2 (execStoreWorldLinkedWithEvents_single s3))
+    have hcf : (cmpFlags64 st.rax st.rcx).cf = BitVec.ult st.rax st.rcx := rfl
+    rw [hcf, ev_setcc_movzx_val, show st.pc + 3 + 3 + 4 = st.pc + (binOpCoreBytes .ult).length by rfl] at hx
+    exact ⟨cmpFlags64 st.rax st.rcx, hx⟩
+  | ule =>
+    have ⟨h1, h23⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x48, 0x39, 0xc8] ++ ([0x0f, 0x96, 0xc0] ++ [0x48, 0x0f, 0xb6, 0xc0])) from hb)
+    have ⟨h2, h3⟩ := hasBytesAt_append.mp h23
+    have h2' : hasBytesAt code (st.pc + 3) [0x0f, 0x96, 0xc0] := by simpa using h2
+    have h3' : hasBytesAt code (st.pc + 3 + 3) [0x48, 0x0f, 0xb6, 0xc0] := by simpa using h3
+    have d1 : decodeStoreWorldAt code st.pc = some (.base .cmpRaxRcx, 3) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 3) = some (.base .setbeAl, 3) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have d3 : decodeStoreWorldAt code (st.pc + 3 + 3) = some (.base .movzxRaxAl, 4) := by unfold decodeStoreWorldAt; rw [h3']; rfl
+    have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.cmpRaxRcx hrun d1) (by simp only [nonCallStepEvents, d1])
+    have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.setbeAl (st := { st with flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 }) hrun d2) (by simp only [nonCallStepEvents, d2])
+    have s3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.movzxRaxAl (st := { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if (cmpFlags64 st.rax st.rcx).cf || (cmpFlags64 st.rax st.rcx).zf then 1#64 else 0#64), flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 + 3 }) hrun d3) (by simp only [nonCallStepEvents, d3])
+    have hx := ev_step_nil s1 (ev_step_nil s2 (execStoreWorldLinkedWithEvents_single s3))
+    rw [ev_cmpFlags64_ule, ev_setcc_movzx_val, show st.pc + 3 + 3 + 4 = st.pc + (binOpCoreBytes .ule).length by rfl] at hx
+    exact ⟨cmpFlags64 st.rax st.rcx, hx⟩
+  | slt =>
+    have ⟨h1, h23⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x48, 0x39, 0xc8] ++ ([0x0f, 0x9c, 0xc0] ++ [0x48, 0x0f, 0xb6, 0xc0])) from hb)
+    have ⟨h2, h3⟩ := hasBytesAt_append.mp h23
+    have h2' : hasBytesAt code (st.pc + 3) [0x0f, 0x9c, 0xc0] := by simpa using h2
+    have h3' : hasBytesAt code (st.pc + 3 + 3) [0x48, 0x0f, 0xb6, 0xc0] := by simpa using h3
+    have d1 : decodeStoreWorldAt code st.pc = some (.base .cmpRaxRcx, 3) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 3) = some (.base .setlAl, 3) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have d3 : decodeStoreWorldAt code (st.pc + 3 + 3) = some (.base .movzxRaxAl, 4) := by unfold decodeStoreWorldAt; rw [h3']; rfl
+    have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.cmpRaxRcx hrun d1) (by simp only [nonCallStepEvents, d1])
+    have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.setlAl (st := { st with flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 }) hrun d2) (by simp only [nonCallStepEvents, d2])
+    have s3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.movzxRaxAl (st := { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if (cmpFlags64 st.rax st.rcx).sf != (cmpFlags64 st.rax st.rcx).of then 1#64 else 0#64), flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 + 3 }) hrun d3) (by simp only [nonCallStepEvents, d3])
+    have hx := ev_step_nil s1 (ev_step_nil s2 (execStoreWorldLinkedWithEvents_single s3))
+    rw [ev_cmpFlags64_sf_xor_of, ev_setcc_movzx_val, show st.pc + 3 + 3 + 4 = st.pc + (binOpCoreBytes .slt).length by rfl] at hx
+    exact ⟨cmpFlags64 st.rax st.rcx, hx⟩
+  | sle =>
+    have ⟨h1, h23⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x48, 0x39, 0xc8] ++ ([0x0f, 0x9e, 0xc0] ++ [0x48, 0x0f, 0xb6, 0xc0])) from hb)
+    have ⟨h2, h3⟩ := hasBytesAt_append.mp h23
+    have h2' : hasBytesAt code (st.pc + 3) [0x0f, 0x9e, 0xc0] := by simpa using h2
+    have h3' : hasBytesAt code (st.pc + 3 + 3) [0x48, 0x0f, 0xb6, 0xc0] := by simpa using h3
+    have d1 : decodeStoreWorldAt code st.pc = some (.base .cmpRaxRcx, 3) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 3) = some (.base .setleAl, 3) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have d3 : decodeStoreWorldAt code (st.pc + 3 + 3) = some (.base .movzxRaxAl, 4) := by unfold decodeStoreWorldAt; rw [h3']; rfl
+    have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.cmpRaxRcx hrun d1) (by simp only [nonCallStepEvents, d1])
+    have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.setleAl (st := { st with flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 }) hrun d2) (by simp only [nonCallStepEvents, d2])
+    have s3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.movzxRaxAl (st := { st with rax := (st.rax &&& 0xFFFFFFFFFFFFFF00#64) ||| (if (cmpFlags64 st.rax st.rcx).zf || ((cmpFlags64 st.rax st.rcx).sf != (cmpFlags64 st.rax st.rcx).of) then 1#64 else 0#64), flags := cmpFlags64 st.rax st.rcx, pc := st.pc + 3 + 3 }) hrun d3) (by simp only [nonCallStepEvents, d3])
+    have hx := ev_step_nil s1 (ev_step_nil s2 (execStoreWorldLinkedWithEvents_single s3))
+    rw [ev_cmpFlags64_sle, ev_setcc_movzx_val, show st.pc + 3 + 3 + 4 = st.pc + (binOpCoreBytes .sle).length by rfl] at hx
+    exact ⟨cmpFlags64 st.rax st.rcx, hx⟩
+
+private theorem ev_exec_loadCore {cfg : ProtectedEventConfig} {code : List UInt8}
+    {callees : List LinkedCallee} {havoc : Nat → CallerSavedHavoc}
+    {st : CallLinkState} {lw : LoadWidth}
+    (hrun : st.halted = false)
+    (hb : hasBytesAt code st.pc (loadCoreBytes lw))
+    (hauth : inAnyRangeSpanB (st.rdi + st.rcx) lw.byteWidth st.readable = true) :
+    ExecStoreWorldLinkedWithEvents cfg code callees havoc 1 1
+      (protectedReadEvents cfg.protectedRegions (st.rdi + st.rcx) lw.byteWidth) st
+      { st with rax := readLoadWidth st.mem (st.rdi + st.rcx) lw,
+                pc := st.pc + (loadCoreBytes lw).length } := by
+  cases lw with
+  | u8 =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base (.loadMem .u8), 5) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    have hstep := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.loadMem hrun hd hauth)
+    simp only [nonCallStepEvents, hd] at hstep
+    exact execStoreWorldLinkedWithEvents_single hstep
+  | u16 =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base (.loadMem .u16), 5) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    have hstep := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.loadMem hrun hd hauth)
+    simp only [nonCallStepEvents, hd] at hstep
+    exact execStoreWorldLinkedWithEvents_single hstep
+  | u32 =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base (.loadMem .u32), 3) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    have hstep := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.loadMem hrun hd hauth)
+    simp only [nonCallStepEvents, hd] at hstep
+    exact execStoreWorldLinkedWithEvents_single hstep
+  | u64 =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base (.loadMem .u64), 4) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    have hstep := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.loadMem hrun hd hauth)
+    simp only [nonCallStepEvents, hd] at hstep
+    exact execStoreWorldLinkedWithEvents_single hstep
+
+private theorem ev_exec_loadBECore {cfg : ProtectedEventConfig} {code : List UInt8}
+    {callees : List LinkedCallee} {havoc : Nat → CallerSavedHavoc}
+    {st : CallLinkState} {lw : LoadWidth}
+    (hrun : st.halted = false)
+    (hb : hasBytesAt code st.pc (loadBECoreBytes lw))
+    (hauth : inAnyRangeSpanB (st.rdi + st.rcx) lw.byteWidth st.readable = true) :
+    ExecStoreWorldLinkedWithEvents cfg code callees havoc (loadBESteps lw - 3) (loadBESteps lw - 3)
+      (protectedReadEvents cfg.protectedRegions (st.rdi + st.rcx) lw.byteWidth) st
+      { st with rax := readLoadWidthBE st.mem (st.rdi + st.rcx) lw,
+                pc := st.pc + (loadBECoreBytes lw).length } := by
+  cases lw with
+  | u8 =>
+    have hd : decodeStoreWorldAt code st.pc = some (.base (.loadMem .u8), 5) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    have hstep := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.loadMem hrun hd hauth)
+    simp only [nonCallStepEvents, hd] at hstep
+    exact execStoreWorldLinkedWithEvents_single hstep
+  | u16 =>
+    have ⟨h1, h2⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x48, 0x0f, 0xb7, 0x04, 0x0f] ++ [0x86, 0xe0]) from hb)
+    have h2' : hasBytesAt code (st.pc + 5) [0x86, 0xe0] := by simpa using h2
+    have d1 : decodeStoreWorldAt code st.pc = some (.base (.loadMem .u16), 5) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 5) = some (.bswap16Ax, 2) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have s1 := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.loadMem hrun d1 hauth)
+    simp only [nonCallStepEvents, d1] at s1
+    have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+      (.bswap16Ax (st := { st with rax := readLoadWidth st.mem (st.rdi + st.rcx) .u16, pc := st.pc + 5 }) hrun d2)
+      (by simp only [nonCallStepEvents, d2])
+    have hx := ev_trans_nil_right (execStoreWorldLinkedWithEvents_single s1) (execStoreWorldLinkedWithEvents_single s2)
+    rw [show readLoadWidth st.mem (st.rdi + st.rcx) .u16 = BitVec.zeroExtend 64 (readU16 st.mem (st.rdi + st.rcx)) from rfl,
+        bswap16_readU16, show st.pc + 5 + 2 = st.pc + (loadBECoreBytes .u16).length by rfl] at hx
+    exact hx
+  | u32 =>
+    have ⟨h1, h2⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x8b, 0x04, 0x0f] ++ [0x0f, 0xc8]) from hb)
+    have h2' : hasBytesAt code (st.pc + 3) [0x0f, 0xc8] := by simpa using h2
+    have d1 : decodeStoreWorldAt code st.pc = some (.base (.loadMem .u32), 3) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 3) = some (.bswap32Eax, 2) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have s1 := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.loadMem hrun d1 hauth)
+    simp only [nonCallStepEvents, d1] at s1
+    have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+      (.bswap32Eax (st := { st with rax := readLoadWidth st.mem (st.rdi + st.rcx) .u32, pc := st.pc + 3 }) hrun d2)
+      (by simp only [nonCallStepEvents, d2])
+    have hx := ev_trans_nil_right (execStoreWorldLinkedWithEvents_single s1) (execStoreWorldLinkedWithEvents_single s2)
+    rw [show readLoadWidth st.mem (st.rdi + st.rcx) .u32 = BitVec.zeroExtend 64 (readU32 st.mem (st.rdi + st.rcx)) from rfl,
+        bswap32_readU32, show st.pc + 3 + 2 = st.pc + (loadBECoreBytes .u32).length by rfl] at hx
+    exact hx
+  | u64 =>
+    have ⟨h1, h2⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x48, 0x8b, 0x04, 0x0f] ++ [0x48, 0x0f, 0xc8]) from hb)
+    have h2' : hasBytesAt code (st.pc + 4) [0x48, 0x0f, 0xc8] := by simpa using h2
+    have d1 : decodeStoreWorldAt code st.pc = some (.base (.loadMem .u64), 4) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 4) = some (.bswap64Rax, 3) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have s1 := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.loadMem hrun d1 hauth)
+    simp only [nonCallStepEvents, d1] at s1
+    have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+      (.bswap64Rax (st := { st with rax := readLoadWidth st.mem (st.rdi + st.rcx) .u64, pc := st.pc + 4 }) hrun d2)
+      (by simp only [nonCallStepEvents, d2])
+    have hx := ev_trans_nil_right (execStoreWorldLinkedWithEvents_single s1) (execStoreWorldLinkedWithEvents_single s2)
+    rw [show readLoadWidth st.mem (st.rdi + st.rcx) .u64 = readU64 st.mem (st.rdi + st.rcx) from rfl,
+        bswap64_readU64, show st.pc + 4 + 3 = st.pc + (loadBECoreBytes .u64).length by rfl] at hx
+    exact hx
+
+private theorem ev_exec_storeCore {cfg : ProtectedEventConfig} {code : List UInt8}
+    {callees : List LinkedCallee} {havoc : Nat → CallerSavedHavoc}
+    {st : CallLinkState} {sw : StoreWidth}
+    (hrun : st.halted = false)
+    (hb : hasBytesAt code st.pc (storeCoreBytes sw))
+    (hauth : inAnyRangeSpanB (st.rdi + st.rcx) sw.byteWidth st.writable = true) :
+    ExecStoreWorldLinkedWithEvents cfg code callees havoc 1 1
+      (protectedWriteEvents cfg.protectedRegions (st.rdi + st.rcx) sw.byteWidth st.rax) st
+      { st with mem := writeStoreWidth st.mem (st.rdi + st.rcx) sw st.rax,
+                pc := st.pc + (storeCoreBytes sw).length } := by
+  cases sw with
+  | u8 =>
+    have hd : decodeStoreWorldAt code st.pc = some (.storeMem .u8, 3) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    have hstep := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.storeMem hrun hd hauth)
+    simp only [nonCallStepEvents, hd] at hstep
+    exact execStoreWorldLinkedWithEvents_single hstep
+  | u16 =>
+    have hd : decodeStoreWorldAt code st.pc = some (.storeMem .u16, 4) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    have hstep := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.storeMem hrun hd hauth)
+    simp only [nonCallStepEvents, hd] at hstep
+    exact execStoreWorldLinkedWithEvents_single hstep
+  | u32 =>
+    have hd : decodeStoreWorldAt code st.pc = some (.storeMem .u32, 3) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    have hstep := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.storeMem hrun hd hauth)
+    simp only [nonCallStepEvents, hd] at hstep
+    exact execStoreWorldLinkedWithEvents_single hstep
+  | u64 =>
+    have hd : decodeStoreWorldAt code st.pc = some (.storeMem .u64, 4) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    have hstep := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.storeMem hrun hd hauth)
+    simp only [nonCallStepEvents, hd] at hstep
+    exact execStoreWorldLinkedWithEvents_single hstep
+
+private theorem ev_exec_storeBECore {cfg : ProtectedEventConfig} {code : List UInt8}
+    {callees : List LinkedCallee} {havoc : Nat → CallerSavedHavoc}
+    {st : CallLinkState} {sw : StoreWidth}
+    (hrun : st.halted = false)
+    (hb : hasBytesAt code st.pc (storeBECoreBytes sw))
+    (hauth : inAnyRangeSpanB (st.rdi + st.rcx) sw.byteWidth st.writable = true) :
+    ExecStoreWorldLinkedWithEvents cfg code callees havoc (storeBESteps sw - 3) (storeBESteps sw - 3)
+      (protectedWriteEvents cfg.protectedRegions (st.rdi + st.rcx) sw.byteWidth (storeBEWrittenVal sw st.rax)) st
+      { st with rax := storeBEWrittenVal sw st.rax,
+                mem := writeStoreWidthBE st.mem (st.rdi + st.rcx) sw st.rax,
+                pc := st.pc + (storeBECoreBytes sw).length } := by
+  cases sw with
+  | u8 =>
+    have hd : decodeStoreWorldAt code st.pc = some (.storeMem .u8, 3) := by unfold decodeStoreWorldAt; rw [hb]; rfl
+    have hstep := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc) (.storeMem hrun hd hauth)
+    simp only [nonCallStepEvents, hd] at hstep
+    exact execStoreWorldLinkedWithEvents_single hstep
+  | u16 =>
+    have ⟨h1, h2⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x86, 0xe0] ++ [0x66, 0x89, 0x04, 0x0f]) from hb)
+    have h2' : hasBytesAt code (st.pc + 2) [0x66, 0x89, 0x04, 0x0f] := by simpa using h2
+    have d1 : decodeStoreWorldAt code st.pc = some (.bswap16Ax, 2) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 2) = some (.storeMem .u16, 4) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.bswap16Ax hrun d1) (by simp only [nonCallStepEvents, d1])
+    have s2 := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc)
+      (.storeMem (st := { st with rax := bswap16In64 st.rax, pc := st.pc + 2 }) hrun d2 hauth)
+    simp only [nonCallStepEvents, d2] at s2
+    have hx := ev_step_nil s1 (execStoreWorldLinkedWithEvents_single s2)
+    rw [show writeStoreWidth st.mem (st.rdi + st.rcx) .u16 (bswap16In64 st.rax) =
+          writeU16 st.mem (st.rdi + st.rcx) (BitVec.extractLsb' 0 16 (bswap16In64 st.rax)) from rfl,
+        writeU16_bswap16, show st.pc + 2 + 4 = st.pc + (storeBECoreBytes .u16).length by rfl] at hx
+    exact hx
+  | u32 =>
+    have ⟨h1, h2⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x0f, 0xc8] ++ [0x89, 0x04, 0x0f]) from hb)
+    have h2' : hasBytesAt code (st.pc + 2) [0x89, 0x04, 0x0f] := by simpa using h2
+    have d1 : decodeStoreWorldAt code st.pc = some (.bswap32Eax, 2) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 2) = some (.storeMem .u32, 3) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.bswap32Eax hrun d1) (by simp only [nonCallStepEvents, d1])
+    have s2 := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc)
+      (.storeMem (st := { st with rax := bswap32Zext64 st.rax, pc := st.pc + 2 }) hrun d2 hauth)
+    simp only [nonCallStepEvents, d2] at s2
+    have hx := ev_step_nil s1 (execStoreWorldLinkedWithEvents_single s2)
+    rw [show writeStoreWidth st.mem (st.rdi + st.rcx) .u32 (bswap32Zext64 st.rax) =
+          writeU32 st.mem (st.rdi + st.rcx) (BitVec.extractLsb' 0 32 (bswap32Zext64 st.rax)) from rfl,
+        writeU32_bswap32, show st.pc + 2 + 3 = st.pc + (storeBECoreBytes .u32).length by rfl] at hx
+    exact hx
+  | u64 =>
+    have ⟨h1, h2⟩ := hasBytesAt_append.mp (show hasBytesAt code st.pc ([0x48, 0x0f, 0xc8] ++ [0x48, 0x89, 0x04, 0x0f]) from hb)
+    have h2' : hasBytesAt code (st.pc + 3) [0x48, 0x89, 0x04, 0x0f] := by simpa using h2
+    have d1 : decodeStoreWorldAt code st.pc = some (.bswap64Rax, 3) := by unfold decodeStoreWorldAt; rw [h1]; rfl
+    have d2 : decodeStoreWorldAt code (st.pc + 3) = some (.storeMem .u64, 4) := by unfold decodeStoreWorldAt; rw [h2']; rfl
+    have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc) (.bswap64Rax hrun d1) (by simp only [nonCallStepEvents, d1])
+    have s2 := StepStoreWorldLinkedWithEvents.callerInstr (cfg := cfg) (callees := callees) (havoc := havoc)
+      (.storeMem (st := { st with rax := bswap64 st.rax, pc := st.pc + 3 }) hrun d2 hauth)
+    simp only [nonCallStepEvents, d2] at s2
+    have hx := ev_step_nil s1 (execStoreWorldLinkedWithEvents_single s2)
+    rw [show writeStoreWidth st.mem (st.rdi + st.rcx) .u64 (bswap64 st.rax) = writeU64 st.mem (st.rdi + st.rcx) (bswap64 st.rax) from rfl,
+        writeU64_bswap64, show st.pc + 3 + 4 = st.pc + (storeBECoreBytes .u64).length by rfl] at hx
+    exact hx
+
+private theorem ev_validateCallArgs_pc_cursor {code : List UInt8} {numSlots : Nat}
+    (regs : List SlotReg) :
+    ∀ (args : List Nat)
+      (cur cur' : List UInt8) (rest rest' : List (List UInt8)) (pc pc' : Nat),
+      CursorMatches code cur rest pc →
+      validateCallArgs numSlots regs args cur rest pc = .ok cur' rest' pc' →
+      CursorMatches code cur' rest' pc' ∧ pc' = pc + 8 * args.length ∧
+      (∀ s ∈ args, s < numSlots) ∧ args.length ≤ regs.length := by
+  induction regs with
+  | nil =>
+    intro args cur cur' rest rest' pc pc' hm hv
+    cases args with
+    | nil =>
+      simp only [validateCallArgs, ScanResPc.ok.injEq] at hv
+      rcases hv with ⟨rfl, rfl, rfl⟩
+      exact ⟨hm, rfl, (fun _ h => by cases h), Nat.zero_le _⟩
+    | cons _ _ => simp [validateCallArgs] at hv
+  | cons r rs ih =>
+    intro args cur cur' rest rest' pc pc' hm hv
+    cases args with
+    | nil =>
+      simp only [validateCallArgs, ScanResPc.ok.injEq] at hv
+      rcases hv with ⟨rfl, rfl, rfl⟩
+      exact ⟨hm, rfl, (fun _ h => by cases h), Nat.zero_le _⟩
+    | cons s ss =>
+      unfold validateCallArgs at hv; split at hv
+      · rename_i hs
+        cases hc : consumeBytesAt (loadSlotBytes r s) cur rest pc with
+        | err => rw [hc] at hv; cases hv
+        | ok c1 r1 p1 =>
+          rw [hc] at hv
+          rcases ev_cursorMatches_consumeAt hm hc with ⟨_, hm1, hp1, _⟩
+          rcases ih ss c1 cur' r1 rest' p1 pc' hm1 hv with ⟨hm', hp', hall, hlen⟩
+          have hls : (loadSlotBytes r s).length = 8 := by cases r <;> rfl
+          refine ⟨hm', by simp [hp1, hp']; omega, ?_, by simp; omega⟩
+          intro x hx
+          rcases List.mem_cons.mp hx with rfl | hx'
+          · exact hs
+          · exact hall x hx'
+      · cases hv
+
+private theorem ev_validateStoreWorldStmt_pc_cursor {code : List UInt8} {numSlots : Nat}
+    {linkTable : List LinkEntry} (stmt : StoreWorldStmt) :
+    ∀ (cur cur' : List UInt8) (rest rest' : List (List UInt8)) (pc pc' : Nat),
+      CursorMatches code cur rest pc →
+      validateStoreWorldStmt numSlots linkTable stmt cur rest pc = .ok cur' rest' pc' →
+      CursorMatches code cur' rest' pc' ∧ pc' = pc + swStmtByteLen stmt := by
+  induction stmt with
+  | nop =>
+    intro cur cur' rest rest' pc pc' hm hv
+    simp only [validateStoreWorldStmt, ScanResPc.ok.injEq] at hv
+    rcases hv with ⟨rfl, rfl, rfl⟩; exact ⟨hm, rfl⟩
+  | setConst _ _ | copy _ _ =>
+    intro cur cur' rest rest' pc pc' hm hv
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rcases ev_cursorMatches_consumeAt hm hv with ⟨_, hm', hpc', _⟩
+      exact ⟨hm', by simpa [swStmtByteLen] using hpc'⟩
+    · cases hv
+  | binOp _ _ _ _ | load _ _ _ _ _ | loadBE _ _ _ _ _ | store _ _ _ _ _ | storeBE _ _ _ _ _ =>
+    intro cur cur' rest rest' pc pc' hm hv
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rcases ev_cursorMatches_consumeAt hm hv with ⟨_, hm', hpc', _⟩
+      exact ⟨hm', by simp [swStmtByteLen, hpc']; omega⟩
+    · cases hv
+  | call _ cIdx _ args | callSW _ cIdx _ args =>
+    intro cur cur' rest rest' pc pc' hm hv
+    unfold validateStoreWorldStmt at hv; split at hv
+    · cases hget : linkTable[cIdx]? with
+      | none => rw [hget] at hv; cases hv
+      | some e =>
+        rw [hget] at hv; dsimp only at hv; split at hv
+        · cases ha : validateCallArgs numSlots callArgRegs args cur rest pc with
+          | err => rw [ha] at hv; cases hv
+          | ok c1 r1 p1 =>
+            rw [ha] at hv; dsimp only at hv; split at hv
+            · rcases ev_validateCallArgs_pc_cursor callArgRegs args cur c1 rest r1 pc p1 hm ha with ⟨hm1, hp1, _, _⟩
+              rcases ev_cursorMatches_consumeAt hm1 hv with ⟨_, hm', hpc', _⟩
+              exact ⟨hm', by simp [swStmtByteLen, hpc', hp1]; omega⟩
+            · cases hv
+        · cases hv
+    · cases hv
+  | ifNz _ t e iht ihe =>
+    intro cur cur' rest rest' pc pc' hm hv
+    unfold validateStoreWorldStmt at hv; split at hv
+    · dsimp only at hv; split at hv
+      · cases h1 : consumeBytesAt _ cur rest pc with
+        | err => rw [h1] at hv; cases hv
+        | ok c1 r1 p1 =>
+          rw [h1] at hv; dsimp only at hv
+          rcases ev_cursorMatches_consumeAt hm h1 with ⟨_, hm1, hp1, _⟩
+          cases h2 : validateStoreWorldStmt numSlots linkTable t c1 r1 p1 with
+          | err => rw [h2] at hv; cases hv
+          | ok c2 r2 p2 =>
+            rw [h2] at hv; dsimp only at hv; split at hv
+            · rcases iht c1 c2 r1 r2 p1 p2 hm1 h2 with ⟨hm2, hp2⟩
+              cases h3 : consumeBytesAt _ c2 r2 p2 with
+              | err => rw [h3] at hv; cases hv
+              | ok c3 r3 p3 =>
+                rw [h3] at hv; dsimp only at hv
+                rcases ev_cursorMatches_consumeAt hm2 h3 with ⟨_, hm3, hp3, _⟩
+                cases h4 : validateStoreWorldStmt numSlots linkTable e c3 r3 p3 with
+                | err => rw [h4] at hv; cases hv
+                | ok c4 r4 p4 =>
+                  rw [h4] at hv; dsimp only at hv; split at hv
+                  · injection hv with hc hr hp; subst hc; subst hr; subst hp
+                    rcases ihe c3 c4 r3 r4 p3 p4 hm3 h4 with ⟨hm4, hp4⟩
+                    exact ⟨hm4, by simp [swStmtByteLen, hp4, hp3, hp2, hp1]; omega⟩
+                  · cases hv
+            · cases hv
+      · cases hv
+    · cases hv
+  | forLoop _ _ body ihb =>
+    intro cur cur' rest rest' pc pc' hm hv
+    unfold validateStoreWorldStmt at hv; split at hv
+    · dsimp only at hv; split at hv
+      · cases h1 : consumeBytesAt _ cur rest pc with
+        | err => rw [h1] at hv; cases hv
+        | ok c1 r1 p1 =>
+          rw [h1] at hv; dsimp only at hv
+          rcases ev_cursorMatches_consumeAt hm h1 with ⟨_, hm1, hp1, _⟩
+          cases h2 : validateStoreWorldStmt numSlots linkTable body c1 r1 p1 with
+          | err => rw [h2] at hv; cases hv
+          | ok c2 r2 p2 =>
+            rw [h2] at hv; dsimp only at hv; split at hv
+            · rcases ihb c1 c2 r1 r2 p1 p2 hm1 h2 with ⟨hm2, hp2⟩
+              rcases ev_cursorMatches_consumeAt hm2 hv with ⟨_, hm3, hp3, _⟩
+              exact ⟨hm3, by simp [swStmtByteLen, hp3, hp2, hp1]; omega⟩
+            · cases hv
+      · cases hv
+    · cases hv
+  | pair s1 s2 ih1 ih2 =>
+    intro cur cur' rest rest' pc pc' hm hv
+    unfold validateStoreWorldStmt at hv
+    cases h1 : validateStoreWorldStmt numSlots linkTable s1 cur rest pc with
+    | err => rw [h1] at hv; cases hv
+    | ok c1 r1 p1 =>
+      rw [h1] at hv
+      rcases ih1 cur c1 rest r1 pc p1 hm h1 with ⟨hm1, hp1⟩
+      rcases ih2 c1 cur' r1 rest' p1 pc' hm1 hv with ⟨hm2, hp2⟩
+      exact ⟨hm2, by simp [swStmtByteLen, hp2, hp1]; omega⟩
+
+private theorem ev_validateCallArgs_exec {cfg : ProtectedEventConfig} {code : List UInt8}
+    {callees : List LinkedCallee} {havoc : Nat → CallerSavedHavoc} {numSlots : Nat}
+    (hbound : 8 * numSlots < 2 ^ 32) (defInit : List Nat)
+    (args : List Nat) (cur cur' : List UInt8) (rest rest' : List (List UInt8))
+    (pc pc' : Nat) (env : SlotEnv) (st : CallLinkState)
+    (hm : CursorMatches code cur rest pc)
+    (hv : validateCallArgs numSlots callArgRegs args cur rest pc = .ok cur' rest' pc')
+    (hargs_def : ∀ s ∈ args, s ∈ defInit)
+    (hrun : st.halted = false) (hpc : st.pc = pc)
+    (halloc : 8 * numSlots ≤ st.stackAlloc)
+    (hfm : FrameMatches numSlots defInit st.rsp st.stackMem env) :
+    ∃ (rdi' rsi' rdx' rcx' : BitVec 64),
+      (0 < args.length → rdi' = evalArgAt env args 0) ∧
+      (1 < args.length → rsi' = evalArgAt env args 1) ∧
+      (2 < args.length → rdx' = evalArgAt env args 2) ∧
+      (3 < args.length → rcx' = evalArgAt env args 3) ∧
+      ExecStoreWorldLinkedWithEvents cfg code callees havoc args.length args.length [] st
+        { st with rdi := rdi', rsi := rsi', rdx := rdx', rcx := rcx', pc := pc' } := by
+  subst hpc
+  match args with
+  | [] =>
+    simp only [validateCallArgs, ScanResPc.ok.injEq] at hv
+    rcases hv with ⟨_, _, rfl⟩
+    exact ⟨st.rdi, st.rsi, st.rdx, st.rcx, fun h => by simp at h, fun h => by simp at h,
+      fun h => by simp at h, fun h => by simp at h, .zero st⟩
+  | [s0] =>
+    unfold callArgRegs validateCallArgs at hv; split at hv
+    · rename_i hs0
+      cases h0 : consumeBytesAt (loadSlotBytes .rdi s0) cur rest st.pc with
+      | err => rw [h0] at hv; cases hv
+      | ok c1 r1 p1 =>
+        rw [h0] at hv; simp only [validateCallArgs, ScanResPc.ok.injEq] at hv
+        rcases hv with ⟨_, _, rfl⟩
+        rcases ev_cursorMatches_consumeAt hm h0 with ⟨hb0, _, hp1, _⟩
+        have d0 := ev_decode_loadSlot hb0 (by omega)
+        have hstep := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+          (.loadSlot hrun d0 (by omega)) (by simp only [nonCallStepEvents, d0])
+        rw [hfm s0 hs0 (hargs_def s0 (by simp))] at hstep
+        refine ⟨env s0, st.rsi, st.rdx, st.rcx, fun _ => rfl, fun h => by simp at h,
+          fun h => by simp at h, fun h => by simp at h, ?_⟩
+        simpa [setSlotReg, hp1] using execStoreWorldLinkedWithEvents_single hstep
+    · cases hv
+  | [s0, s1] =>
+    unfold callArgRegs validateCallArgs at hv; split at hv
+    · rename_i hs0
+      cases h0 : consumeBytesAt (loadSlotBytes .rdi s0) cur rest st.pc with
+      | err => rw [h0] at hv; cases hv
+      | ok c1 r1 p1 =>
+        rw [h0] at hv; dsimp only at hv; unfold validateCallArgs at hv; split at hv
+        · rename_i hs1
+          cases h1 : consumeBytesAt (loadSlotBytes .rsi s1) c1 r1 p1 with
+          | err => rw [h1] at hv; cases hv
+          | ok c2 r2 p2 =>
+            rw [h1] at hv; simp only [validateCallArgs, ScanResPc.ok.injEq] at hv
+            rcases hv with ⟨_, _, rfl⟩
+            rcases ev_cursorMatches_consumeAt hm h0 with ⟨hb0, hm1, hp1, _⟩
+            rcases ev_cursorMatches_consumeAt hm1 h1 with ⟨hb1, _, hp2, _⟩
+            have d0 := ev_decode_loadSlot hb0 (by omega)
+            have d1 := ev_decode_loadSlot hb1 (by omega)
+            have st0 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+              (.loadSlot hrun d0 (by omega)) (by simp only [nonCallStepEvents, d0])
+            rw [hfm s0 hs0 (hargs_def s0 (by simp))] at st0
+            have st1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+              (.loadSlot (st := { st with rdi := env s0, pc := p1 }) hrun d1 (by dsimp only; omega))
+              (by simp only [nonCallStepEvents, d1])
+            rw [hfm s1 hs1 (hargs_def s1 (by simp))] at st1
+            refine ⟨env s0, env s1, st.rdx, st.rcx, fun _ => rfl, fun _ => rfl,
+              fun h => by simp at h, fun h => by simp at h, ?_⟩
+            rw [show st.pc + 8 = p1 by simpa using hp1.symm] at st0
+            rw [show p1 + 8 = p2 by simpa using hp2.symm] at st1
+            simpa using ExecStoreWorldLinkedWithEvents.step st0 (execStoreWorldLinkedWithEvents_single st1)
+        · cases hv
+    · cases hv
+  | [s0, s1, s2] =>
+    unfold callArgRegs validateCallArgs at hv; split at hv
+    · rename_i hs0
+      cases h0 : consumeBytesAt (loadSlotBytes .rdi s0) cur rest st.pc with
+      | err => rw [h0] at hv; cases hv
+      | ok c1 r1 p1 =>
+        rw [h0] at hv; dsimp only at hv; unfold validateCallArgs at hv; split at hv
+        · rename_i hs1
+          cases h1 : consumeBytesAt (loadSlotBytes .rsi s1) c1 r1 p1 with
+          | err => rw [h1] at hv; cases hv
+          | ok c2 r2 p2 =>
+            rw [h1] at hv; dsimp only at hv; unfold validateCallArgs at hv; split at hv
+            · rename_i hs2
+              cases h2 : consumeBytesAt (loadSlotBytes .rdx s2) c2 r2 p2 with
+              | err => rw [h2] at hv; cases hv
+              | ok c3 r3 p3 =>
+                rw [h2] at hv; simp only [validateCallArgs, ScanResPc.ok.injEq] at hv
+                rcases hv with ⟨_, _, rfl⟩
+                rcases ev_cursorMatches_consumeAt hm h0 with ⟨hb0, hm1, hp1, _⟩
+                rcases ev_cursorMatches_consumeAt hm1 h1 with ⟨hb1, hm2, hp2, _⟩
+                rcases ev_cursorMatches_consumeAt hm2 h2 with ⟨hb2, _, hp3, _⟩
+                have d0 := ev_decode_loadSlot hb0 (by omega)
+                have d1 := ev_decode_loadSlot hb1 (by omega)
+                have d2 := ev_decode_loadSlot hb2 (by omega)
+                have st0 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                  (.loadSlot hrun d0 (by omega)) (by simp only [nonCallStepEvents, d0])
+                rw [hfm s0 hs0 (hargs_def s0 (by simp))] at st0
+                have st1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                  (.loadSlot (st := { st with rdi := env s0, pc := p1 }) hrun d1 (by dsimp only; omega))
+                  (by simp only [nonCallStepEvents, d1])
+                rw [hfm s1 hs1 (hargs_def s1 (by simp))] at st1
+                have st2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                  (.loadSlot (st := { st with rdi := env s0, rsi := env s1, pc := p2 }) hrun d2 (by dsimp only; omega))
+                  (by simp only [nonCallStepEvents, d2])
+                rw [hfm s2 hs2 (hargs_def s2 (by simp))] at st2
+                refine ⟨env s0, env s1, env s2, st.rcx, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun h => by simp at h, ?_⟩
+                rw [show st.pc + 8 = p1 by simpa using hp1.symm] at st0
+                rw [show p1 + 8 = p2 by simpa using hp2.symm] at st1
+                rw [show p2 + 8 = p3 by simpa using hp3.symm] at st2
+                simpa using ExecStoreWorldLinkedWithEvents.step st0 (.step st1 (execStoreWorldLinkedWithEvents_single st2))
+            · cases hv
+        · cases hv
+    · cases hv
+  | [s0, s1, s2, s3] =>
+    unfold callArgRegs validateCallArgs at hv; split at hv
+    · rename_i hs0
+      cases h0 : consumeBytesAt (loadSlotBytes .rdi s0) cur rest st.pc with
+      | err => rw [h0] at hv; cases hv
+      | ok c1 r1 p1 =>
+        rw [h0] at hv; dsimp only at hv; unfold validateCallArgs at hv; split at hv
+        · rename_i hs1
+          cases h1 : consumeBytesAt (loadSlotBytes .rsi s1) c1 r1 p1 with
+          | err => rw [h1] at hv; cases hv
+          | ok c2 r2 p2 =>
+            rw [h1] at hv; dsimp only at hv; unfold validateCallArgs at hv; split at hv
+            · rename_i hs2
+              cases h2 : consumeBytesAt (loadSlotBytes .rdx s2) c2 r2 p2 with
+              | err => rw [h2] at hv; cases hv
+              | ok c3 r3 p3 =>
+                rw [h2] at hv; dsimp only at hv; unfold validateCallArgs at hv; split at hv
+                · rename_i hs3
+                  cases h3 : consumeBytesAt (loadSlotBytes .rcx s3) c3 r3 p3 with
+                  | err => rw [h3] at hv; cases hv
+                  | ok c4 r4 p4 =>
+                    rw [h3] at hv; simp only [validateCallArgs, ScanResPc.ok.injEq] at hv
+                    rcases hv with ⟨_, _, rfl⟩
+                    rcases ev_cursorMatches_consumeAt hm h0 with ⟨hb0, hm1, hp1, _⟩
+                    rcases ev_cursorMatches_consumeAt hm1 h1 with ⟨hb1, hm2, hp2, _⟩
+                    rcases ev_cursorMatches_consumeAt hm2 h2 with ⟨hb2, hm3, hp3, _⟩
+                    rcases ev_cursorMatches_consumeAt hm3 h3 with ⟨hb3, _, hp4, _⟩
+                    have d0 := ev_decode_loadSlot hb0 (by omega)
+                    have d1 := ev_decode_loadSlot hb1 (by omega)
+                    have d2 := ev_decode_loadSlot hb2 (by omega)
+                    have d3 := ev_decode_loadSlot hb3 (by omega)
+                    have st0 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                      (.loadSlot hrun d0 (by omega)) (by simp only [nonCallStepEvents, d0])
+                    rw [hfm s0 hs0 (hargs_def s0 (by simp))] at st0
+                    have st1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                      (.loadSlot (st := { st with rdi := env s0, pc := p1 }) hrun d1 (by dsimp only; omega))
+                      (by simp only [nonCallStepEvents, d1])
+                    rw [hfm s1 hs1 (hargs_def s1 (by simp))] at st1
+                    have st2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                      (.loadSlot (st := { st with rdi := env s0, rsi := env s1, pc := p2 }) hrun d2 (by dsimp only; omega))
+                      (by simp only [nonCallStepEvents, d2])
+                    rw [hfm s2 hs2 (hargs_def s2 (by simp))] at st2
+                    have st3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                      (.loadSlot (st := { st with rdi := env s0, rsi := env s1, rdx := env s2, pc := p3 }) hrun d3 (by dsimp only; omega))
+                      (by simp only [nonCallStepEvents, d3])
+                    rw [hfm s3 hs3 (hargs_def s3 (by simp))] at st3
+                    refine ⟨env s0, env s1, env s2, env s3, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, ?_⟩
+                    rw [show st.pc + 8 = p1 by simpa using hp1.symm] at st0
+                    rw [show p1 + 8 = p2 by simpa using hp2.symm] at st1
+                    rw [show p2 + 8 = p3 by simpa using hp3.symm] at st2
+                    rw [show p3 + 8 = p4 by simpa using hp4.symm] at st3
+                    simpa using ExecStoreWorldLinkedWithEvents.step st0 (.step st1 (.step st2 (execStoreWorldLinkedWithEvents_single st3)))
+                · cases hv
+            · cases hv
+        · cases hv
+    · cases hv
+  | _ :: _ :: _ :: _ :: _ :: _ =>
+    have ⟨_, _, _, hle⟩ := ev_validateCallArgs_pc_cursor callArgRegs _ cur cur' rest rest' st.pc pc' hm hv
+    simp [callArgRegs] at hle
+
+private theorem ev_rsp_aligned_after_prologue (rsp0 : BitVec 64) (frameBytes : Nat)
+    (halign : rsp0.toNat % 16 = 8) (hfr : frameBytes % 16 = 0) :
+    (rsp0 - 8#64 - BitVec.ofNat 64 frameBytes).toNat % 16 = 0 := by
+  have h1 := BitVec.toNat_sub rsp0 8#64
+  have h2 := BitVec.toNat_sub (rsp0 - 8#64) (BitVec.ofNat 64 frameBytes)
+  have h3 := BitVec.toNat_ofNat frameBytes 64
+  have h8 : (8#64 : BitVec 64).toNat = 8 := rfl
+  have hpow : (2 ^ 64 : Nat) = 16 * 1152921504606846976 := rfl
+  omega
+
+private theorem ev_exec_prologue {cfg : ProtectedEventConfig} {code : List UInt8}
+    {callees : List LinkedCallee} {havoc : Nat → CallerSavedHavoc}
+    {frameBytes numSlots stackLimit : Nat}
+    {init : MemAbiInitState} {writable : List MemRange} {stackMem0 : Mem}
+    (hbPro : hasBytesAt code 0 (prologueBytes frameBytes))
+    (h4slots : 4 ≤ numSlots) (h8slots : 8 * numSlots ≤ frameBytes)
+    (hfr_lt : frameBytes < 2 ^ 31) (hlimF : 8 + frameBytes ≤ stackLimit) :
+    ∃ s6 : CallLinkState,
+      ExecStoreWorldLinkedWithEvents cfg code callees havoc 6 6 []
+        (initCallLinkState init writable stackLimit stackMem0) s6 ∧
+      s6.halted = false ∧ s6.pc = 40 ∧
+      s6.rsp = init.rsp0 - 8#64 - BitVec.ofNat 64 frameBytes ∧
+      s6.rbx = init.rbx0 ∧ s6.rbp = init.rbp0 ∧
+      s6.r12 = init.r12_0 ∧ s6.r13 = init.r13_0 ∧ s6.r14 = init.r14_0 ∧ s6.r15 = init.r15_0 ∧
+      s6.rsp0 = init.rsp0 ∧ s6.stackDepth = 8 + frameBytes ∧
+      s6.stackAlloc = frameBytes ∧ s6.stackLimit = stackLimit ∧
+      s6.maxStackUsed = 8 + frameBytes ∧ s6.savedRbx = [init.rbx0] ∧
+      s6.readable = init.readable ∧ s6.writable = writable ∧
+      s6.retPc = init.retAddr ∧ s6.mem = init.mem0 ∧
+      FrameMatches numSlots [0, 1, 2, 3] s6.rsp s6.stackMem (initSlotEnv init.rdi init.rsi init.rdx init.rcx) := by
+  have ⟨h_push, h_p1⟩ := hasBytesAt_append.mp (show hasBytesAt code 0
+    ([0x53] ++ (([0x48, 0x81, 0xec] ++ u32le frameBytes) ++
+      (storeSlotBytes .rdi 0 ++ (storeSlotBytes .rsi 1 ++ (storeSlotBytes .rdx 2 ++ storeSlotBytes .rcx 3)))))
+    from by simpa [prologueBytes, List.append_assoc] using hbPro)
+  have ⟨h_sub, h_p2⟩ := hasBytesAt_append.mp h_p1
+  have ⟨h_s0, h_p3⟩ := hasBytesAt_append.mp h_p2
+  have ⟨h_s1, h_p4⟩ := hasBytesAt_append.mp h_p3
+  have ⟨h_s2, h_s3⟩ := hasBytesAt_append.mp h_p4
+  have h_sub' : hasBytesAt code 1 ([0x48, 0x81, 0xec] ++ u32le frameBytes) := by simpa using h_sub
+  have dPush : decodeStoreWorldAt code 0 = some (.base .pushRbx, 1) := by unfold decodeStoreWorldAt; rw [h_push]; rfl
+  have dSub : decodeStoreWorldAt code 1 = some (.base (.subRspImm32 frameBytes), 7) := by
+    unfold decodeStoreWorldAt; rw [h_sub']
+    have hle := leBytesToU32_u32le frameBytes (by omega)
+    have hmod : (BitVec.ofNat 32 frameBytes).toNat = frameBytes := by
+      simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : frameBytes < 2 ^ 32)]
+    simp only [u32le, List.cons_append, List.nil_append]
+    rw [ev_decode_subRsp_raw, hle, hmod]
+  have hd_s0 : decodeStoreWorldAt code 8 = some (.base (.storeSlot .rdi 0), 8) := by
+    simpa [List.length_append] using ev_decode_storeSlot h_s0 (by omega)
+  have hd_s1 : decodeStoreWorldAt code 16 = some (.base (.storeSlot .rsi 8), 8) := by
+    simpa [List.length_append] using ev_decode_storeSlot h_s1 (by omega)
+  have hd_s2 : decodeStoreWorldAt code 24 = some (.base (.storeSlot .rdx 16), 8) := by
+    simpa [List.length_append] using ev_decode_storeSlot h_s2 (by omega)
+  have hd_s3 : decodeStoreWorldAt code 32 = some (.base (.storeSlot .rcx 24), 8) := by
+    simpa [List.length_append] using ev_decode_storeSlot h_s3 (by omega)
+  let s0 := initCallLinkState init writable stackLimit stackMem0
+  let rsp2 := init.rsp0 - 8#64 - BitVec.ofNat 64 frameBytes
+  let sm1 := writeU64 stackMem0 (rsp2 + BitVec.ofNat 64 0) init.rdi
+  let sm2 := writeU64 sm1 (rsp2 + BitVec.ofNat 64 8) init.rsi
+  let sm3 := writeU64 sm2 (rsp2 + BitVec.ofNat 64 16) init.rdx
+  let sm4 := writeU64 sm3 (rsp2 + BitVec.ofNat 64 24) init.rcx
+  let s1 : CallLinkState := { s0 with rsp := init.rsp0 - 8#64, stackDepth := 8, maxStackUsed := 8, savedRbx := [init.rbx0], pc := 1 }
+  let s2 : CallLinkState := { s0 with rsp := rsp2, stackDepth := 8 + frameBytes, stackAlloc := frameBytes, maxStackUsed := 8 + frameBytes, savedRbx := [init.rbx0], pc := 8 }
+  let s3 : CallLinkState := { s0 with rsp := rsp2, stackMem := sm1, stackDepth := 8 + frameBytes, stackAlloc := frameBytes, maxStackUsed := 8 + frameBytes, savedRbx := [init.rbx0], pc := 16 }
+  let s4 : CallLinkState := { s0 with rsp := rsp2, stackMem := sm2, stackDepth := 8 + frameBytes, stackAlloc := frameBytes, maxStackUsed := 8 + frameBytes, savedRbx := [init.rbx0], pc := 24 }
+  let s5 : CallLinkState := { s0 with rsp := rsp2, stackMem := sm3, stackDepth := 8 + frameBytes, stackAlloc := frameBytes, maxStackUsed := 8 + frameBytes, savedRbx := [init.rbx0], pc := 32 }
+  let s6 : CallLinkState := { s0 with rsp := rsp2, stackMem := sm4, stackDepth := 8 + frameBytes, stackAlloc := frameBytes, maxStackUsed := 8 + frameBytes, savedRbx := [init.rbx0], pc := 40 }
+  have sp1 : StepStoreWorldLinkedWithEvents cfg code callees havoc 1 [] s0 s1 :=
+    ev_step_nonMem (.pushRbx (st := s0) rfl dPush (by dsimp only [s0, initCallLinkState]; omega))
+      (by simp only [nonCallStepEvents, s0, initCallLinkState, dPush])
+  have sp2 : StepStoreWorldLinkedWithEvents cfg code callees havoc 1 [] s1 s2 := by
+    have hm : Nat.max 8 (8 + frameBytes) = 8 + frameBytes := Nat.max_eq_right (Nat.le_add_right 8 frameBytes)
+    have h := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+      (.subRspImm32 (st := s1) rfl dSub (by dsimp only [s1, s0, initCallLinkState]; omega))
+      (by simp only [nonCallStepEvents, s1, dSub])
+    simpa [s2, s1, s0, rsp2, initCallLinkState, hm] using h
+  have sp3 : StepStoreWorldLinkedWithEvents cfg code callees havoc 1 [] s2 s3 := by
+    have h := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+      (.storeSlot (st := s2) rfl hd_s0 (by dsimp only [s2]; omega))
+      (by simp only [nonCallStepEvents, s2, hd_s0])
+    simpa [s3, s2, s0, sm1, initCallLinkState, getSlotReg] using h
+  have sp4 : StepStoreWorldLinkedWithEvents cfg code callees havoc 1 [] s3 s4 := by
+    have h := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+      (.storeSlot (st := s3) rfl hd_s1 (by dsimp only [s3]; omega))
+      (by simp only [nonCallStepEvents, s3, hd_s1])
+    simpa [s4, s3, s0, sm2, initCallLinkState, getSlotReg] using h
+  have sp5 : StepStoreWorldLinkedWithEvents cfg code callees havoc 1 [] s4 s5 := by
+    have h := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+      (.storeSlot (st := s4) rfl hd_s2 (by dsimp only [s4]; omega))
+      (by simp only [nonCallStepEvents, s4, hd_s2])
+    simpa [s5, s4, s0, sm3, initCallLinkState, getSlotReg] using h
+  have sp6 : StepStoreWorldLinkedWithEvents cfg code callees havoc 1 [] s5 s6 := by
+    have h := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+      (.storeSlot (st := s5) rfl hd_s3 (by dsimp only [s5]; omega))
+      (by simp only [nonCallStepEvents, s5, hd_s3])
+    simpa [s6, s5, s0, sm4, initCallLinkState, getSlotReg] using h
+  have hfmEmpty : FrameMatches numSlots [] rsp2 stackMem0 (fun _ => 0#64) :=
+    fun _ _ h => by cases h
+  have hfm0 := ev_frameMatches_update hfmEmpty (by omega : 0 < numSlots) (by omega) (v := init.rdi)
+  have hfm1 := ev_frameMatches_update hfm0 (by omega : 1 < numSlots) (by omega) (v := init.rsi)
+  have hfm2 := ev_frameMatches_update hfm1 (by omega : 2 < numSlots) (by omega) (v := init.rdx)
+  have hfm3 := ev_frameMatches_update hfm2 (by omega : 3 < numSlots) (by omega) (v := init.rcx)
+  refine ⟨s6, ev_step_nil sp1 (ev_step_nil sp2 (ev_step_nil sp3 (ev_step_nil sp4 (ev_step_nil sp5 (execStoreWorldLinkedWithEvents_single sp6))))),
+    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+    rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+  intro s hs hmem
+  dsimp only [s6, sm4, sm3, sm2, sm1]
+  have hmem' : s ∈ addUniqueNat 3 (addUniqueNat 2 (addUniqueNat 1 (addUniqueNat 0 []))) := by
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
+    rcases hmem with rfl | rfl | rfl | rfl <;> decide
+  rw [hfm3 s hs hmem']
+  match s with | 0 | 1 | 2 | 3 | _ + 4 => simp [updateSlot, initSlotEnv]
+
+private theorem ev_le_nat_max_left (a b : Nat) : a ≤ Nat.max a b := Nat.le_max_left a b
+private theorem ev_le_nat_max_right (a b : Nat) : b ≤ Nat.max a b := Nat.le_max_right a b
+private theorem ev_nat_max_le {a b c : Nat} (h1 : a ≤ c) (h2 : b ≤ c) : Nat.max a b ≤ c := Nat.max_le.mpr ⟨h1, h2⟩
+
+/-- Core inductive machine-event refinement for ANY `StoreWorldStmt` validated inside `linkedImage`:
+directly produces `ExecStoreWorldLinkedWithEvents` whose instruction-derived event trace equals
+the EXACT source trace `(evalStoreWorldStmtWithEvents cfg linkTable stmt env { mem := st.mem }).2.2`! -/
+private theorem validateStoreWorldStmt_linked_events_sound
+    {cfg : ProtectedEventConfig} {linkedImage : List UInt8} {numSlots : Nat}
+    {callees : List LinkedCallee}
+    (hwf : linkTableWellFormed (callees.map LinkedCallee.toLinkEntry) = true)
+    (hcalleeBytes : ∀ lc ∈ callees, hasBytesAt linkedImage lc.targetOff lc.calleeBytes)
+    (hres : ∀ lc ∈ callees, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract)
+    (hcfgArity : CalleeEventsArityOk cfg (callees.map LinkedCallee.toLinkEntry))
+    (hbound : 8 * numSlots < 2 ^ 32)
+    (stmt : StoreWorldStmt) :
+    let linkTable := callees.map LinkedCallee.toLinkEntry
+    ∀ (defInit defInit' : List Nat) (cur cur' : List UInt8) (rest rest' : List (List UInt8)) (pc pc' : Nat),
+      checkSWStmtDefInit defInit stmt = some defInit' →
+      CursorMatches linkedImage cur rest pc →
+      validateStoreWorldStmt numSlots linkTable stmt cur rest pc = .ok cur' rest' pc' →
+      ∀ (havoc : Nat → CallerSavedHavoc) (env : SlotEnv) (st : CallLinkState),
+        st.halted = false →
+        st.pc = pc →
+        st.rsp.toNat % 16 = 0 →
+        8 * numSlots ≤ st.stackAlloc →
+        st.stackDepth + swMaxCalleeCallStack linkTable stmt ≤ st.stackLimit →
+        FrameMatches numSlots defInit st.rsp st.stackMem env →
+        SWStmtSafe linkTable st.readable st.writable stmt env { mem := st.mem } →
+        let res := evalStoreWorldStmtWithEvents cfg linkTable stmt env { mem := st.mem }
+        ∃ (steps totalSteps : Nat) (st' : CallLinkState),
+          ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc steps totalSteps res.2.2 st st' ∧
+          steps ≤ evalSWStmtStepBound linkTable stmt env { mem := st.mem } ∧
+          totalSteps ≤ evalSWStmtInclusiveStepBound linkTable stmt env { mem := st.mem } ∧
+          st'.halted = false ∧
+          st'.pc = pc' ∧
+          st'.rsp = st.rsp ∧
+          st'.rbx = st.rbx ∧ st'.rbp = st.rbp ∧
+          st'.r12 = st.r12 ∧ st'.r13 = st.r13 ∧ st'.r14 = st.r14 ∧ st'.r15 = st.r15 ∧
+          st'.rsp0 = st.rsp0 ∧ st'.stackDepth = st.stackDepth ∧
+          st'.stackAlloc = st.stackAlloc ∧ st'.stackLimit = st.stackLimit ∧
+          st'.savedRbx = st.savedRbx ∧ st'.readable = st.readable ∧
+          st'.writable = st.writable ∧ st'.retPc = st.retPc ∧
+          st'.maxStackUsed ≤ Nat.max st.maxStackUsed (st.stackDepth + swMaxCalleeCallStack linkTable stmt) ∧
+          st'.mem = res.2.1.mem ∧
+          FrameMatches numSlots defInit' st'.rsp st'.stackMem res.1 := by
+  dsimp only
+  let linkTable := callees.map LinkedCallee.toLinkEntry
+  change ∀ (defInit defInit' : List Nat) (cur cur' : List UInt8) (rest rest' : List (List UInt8)) (pc pc' : Nat),
+      checkSWStmtDefInit defInit stmt = some defInit' →
+      CursorMatches linkedImage cur rest pc →
+      validateStoreWorldStmt numSlots linkTable stmt cur rest pc = .ok cur' rest' pc' →
+      ∀ (havoc : Nat → CallerSavedHavoc) (env : SlotEnv) (st : CallLinkState),
+        st.halted = false →
+        st.pc = pc →
+        st.rsp.toNat % 16 = 0 →
+        8 * numSlots ≤ st.stackAlloc →
+        st.stackDepth + swMaxCalleeCallStack linkTable stmt ≤ st.stackLimit →
+        FrameMatches numSlots defInit st.rsp st.stackMem env →
+        SWStmtSafe linkTable st.readable st.writable stmt env { mem := st.mem } →
+        let res := evalStoreWorldStmtWithEvents cfg linkTable stmt env { mem := st.mem }
+        ∃ (steps totalSteps : Nat) (st' : CallLinkState),
+          ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc steps totalSteps res.2.2 st st' ∧
+          steps ≤ evalSWStmtStepBound linkTable stmt env { mem := st.mem } ∧
+          totalSteps ≤ evalSWStmtInclusiveStepBound linkTable stmt env { mem := st.mem } ∧
+          st'.halted = false ∧
+          st'.pc = pc' ∧
+          st'.rsp = st.rsp ∧
+          st'.rbx = st.rbx ∧ st'.rbp = st.rbp ∧
+          st'.r12 = st.r12 ∧ st'.r13 = st.r13 ∧ st'.r14 = st.r14 ∧ st'.r15 = st.r15 ∧
+          st'.rsp0 = st.rsp0 ∧ st'.stackDepth = st.stackDepth ∧
+          st'.stackAlloc = st.stackAlloc ∧ st'.stackLimit = st.stackLimit ∧
+          st'.savedRbx = st.savedRbx ∧ st'.readable = st.readable ∧
+          st'.writable = st.writable ∧ st'.retPc = st.retPc ∧
+          st'.maxStackUsed ≤ Nat.max st.maxStackUsed (st.stackDepth + swMaxCalleeCallStack linkTable stmt) ∧
+          st'.mem = res.2.1.mem ∧
+          FrameMatches numSlots defInit' st'.rsp st'.stackMem res.1
+  induction stmt with
+  | nop =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef _ hv havoc env st hrun hpc _ _ _ hfm _
+    simp only [checkSWStmtDefInit, Option.some.injEq] at hdef; subst hdef
+    simp only [validateStoreWorldStmt, ScanResPc.ok.injEq] at hv
+    rcases hv with ⟨_, _, rfl⟩
+    exact ⟨0, 0, st, .zero st, Nat.le_refl _, Nat.le_refl _, hrun, hpc, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_max_left _ _, rfl, hfm⟩
+  | setConst dst imm =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm _
+    simp only [checkSWStmtDefInit, Option.some.injEq] at hdef; subst hdef
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rename_i hdst
+      rcases ev_cursorMatches_consumeAt hm hv with ⟨hb, _, hpc', _⟩
+      have ⟨h1, h2⟩ := hasBytesAt_append.mp hb
+      have d1 : decodeStoreWorldAt linkedImage pc = some (.base (.movabsRax imm), 10) := by
+        unfold decodeStoreWorldAt; rw [h1]
+        simp only [u64le, List.cons_append, List.nil_append]
+        rw [ev_decode_movabs_raw, leBytesToU64_u64le imm]
+      have d2 := ev_decode_storeSlot h2 (by omega)
+      subst hpc
+      have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.movabsRax hrun d1) (by simp only [nonCallStepEvents, d1])
+      have d2' : decodeStoreWorldAt linkedImage (st.pc + 10) = some (.base (.storeSlot .rax (8 * dst)), 8) := by
+        simpa [List.length_append] using d2
+      have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.storeSlot (st := { st with rax := imm, pc := st.pc + 10 }) hrun d2' (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d2'])
+      refine ⟨2, 2, _, ev_step_nil s1 (execStoreWorldLinkedWithEvents_single s2),
+        Nat.le_refl _, Nat.le_refl _, hrun, by simp [hpc'],
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+        Nat.le_max_left _ _, rfl, ev_frameMatches_update hfm hdst hbound⟩
+    · cases hv
+  | copy dst src =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm _
+    have ⟨hsrc_def, hdef_eq⟩ : src ∈ defInit ∧ defInit' = addUniqueNat dst defInit := by
+      simp only [checkSWStmtDefInit] at hdef; split at hdef
+      · rename_i hc; injection hdef with heq; exact ⟨List.contains_iff_mem.mp hc, heq.symm⟩
+      · cases hdef
+    subst hdef_eq
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rename_i hcond
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+      rcases hcond with ⟨hdst, hsrc⟩
+      rcases ev_cursorMatches_consumeAt hm hv with ⟨hb, _, hpc', _⟩
+      have ⟨h1, h2⟩ := hasBytesAt_append.mp hb
+      have d1 := ev_decode_loadSlot h1 (by omega)
+      have d2 := ev_decode_storeSlot h2 (by omega)
+      subst hpc
+      have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot hrun d1 (by omega)) (by simp only [nonCallStepEvents, d1])
+      rw [hfm src hsrc hsrc_def] at s1
+      have d2' : decodeStoreWorldAt linkedImage (st.pc + 8) = some (.base (.storeSlot .rax (8 * dst)), 8) := by
+        simpa [List.length_append] using d2
+      have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.storeSlot (st := { st with rax := env src, pc := st.pc + 8 }) hrun d2' (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d2'])
+      refine ⟨2, 2, _, ev_step_nil s1 (execStoreWorldLinkedWithEvents_single s2),
+        Nat.le_refl _, Nat.le_refl _, hrun, by simp [hpc'],
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+        Nat.le_max_left _ _, rfl, ev_frameMatches_update hfm hdst hbound⟩
+    · cases hv
+  | binOp op dst lhs rhs =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm _
+    have ⟨hlhs_def, hrhs_def, hdef_eq⟩ : lhs ∈ defInit ∧ rhs ∈ defInit ∧ defInit' = addUniqueNat dst defInit := by
+      simp only [checkSWStmtDefInit] at hdef; split at hdef
+      · rename_i hc; simp only [Bool.and_eq_true, List.contains_iff_mem] at hc
+        injection hdef with heq; exact ⟨hc.1, hc.2, heq.symm⟩
+      · cases hdef
+    subst hdef_eq
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rename_i hcond
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+      rcases hcond with ⟨⟨hdst, hlhs⟩, hrhs⟩
+      rcases ev_cursorMatches_consumeAt hm hv with ⟨hb, _, hpc', _⟩
+      have ⟨h123, h4⟩ := hasBytesAt_append.mp hb
+      have ⟨h12, h3⟩ := hasBytesAt_append.mp h123
+      have ⟨h1, h2⟩ := hasBytesAt_append.mp h12
+      subst hpc
+      have d1 := ev_decode_loadSlot h1 (by omega)
+      have d2 : decodeStoreWorldAt linkedImage (st.pc + 8) = some (.base (.loadSlot .rcx (8 * rhs)), 8) := by
+        simpa using ev_decode_loadSlot h2 (by omega)
+      have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot hrun d1 (by omega)) (by simp only [nonCallStepEvents, d1])
+      rw [hfm lhs hlhs hlhs_def] at s1
+      have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot (st := { st with rax := env lhs, pc := st.pc + 8 }) hrun d2 (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d2])
+      rw [hfm rhs hrhs hrhs_def] at s2
+      have hb3 : hasBytesAt linkedImage (st.pc + 8 + 8) (binOpCoreBytes op) := by simpa [Nat.add_assoc] using h3
+      rcases ev_exec_binOpCore (cfg := cfg) (callees := callees) (havoc := havoc)
+        (st := { st with rax := env lhs, rcx := env rhs, pc := st.pc + 8 + 8 }) hrun hb3 with ⟨flags', ex3⟩
+      have d4 := ev_decode_storeSlot h4 (by omega)
+      have hd4_pc : st.pc + ((loadSlotBytes .rax lhs ++ loadSlotBytes .rcx rhs) ++ binOpCoreBytes op).length =
+          st.pc + 8 + 8 + (binOpCoreBytes op).length := by simp [loadSlotBytes, u32le]; omega
+      rw [hd4_pc] at d4
+      have s4 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.storeSlot (st := { st with rax := evalScalarBinOp op (env lhs) (env rhs), rcx := env rhs, flags := flags', pc := st.pc + 8 + 8 + (binOpCoreBytes op).length }) hrun d4 (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d4])
+      have ex := ev_trans_nil_left
+        (ev_step_nil s1 (execStoreWorldLinkedWithEvents_single s2))
+        (ev_trans_nil_right ex3 (execStoreWorldLinkedWithEvents_single s4))
+      refine ⟨2 + (binOpCoreSteps op + 1), 2 + (binOpCoreSteps op + 1), _, ex,
+        by simp only [evalSWStmtStepBound]; omega,
+        by simp only [evalSWStmtInclusiveStepBound]; omega, hrun,
+        by simp [hpc', List.length_append]; omega,
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+        Nat.le_max_left _ _, rfl, ev_frameMatches_update hfm hdst hbound⟩
+    · cases hv
+  | load rc lw dst base idx =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    have ⟨hbase_def, hidx_def, hdef_eq⟩ : base ∈ defInit ∧ idx ∈ defInit ∧ defInit' = addUniqueNat dst defInit := by
+      simp only [checkSWStmtDefInit] at hdef; split at hdef
+      · rename_i hc; simp only [Bool.and_eq_true, List.contains_iff_mem] at hc
+        injection hdef with heq; exact ⟨hc.1, hc.2, heq.symm⟩
+      · cases hdef
+    subst hdef_eq
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rename_i hcond
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+      rcases hcond with ⟨⟨hdst, hbase⟩, hidx⟩
+      rcases ev_cursorMatches_consumeAt hm hv with ⟨hb, _, hpc', _⟩
+      have ⟨h123, h4⟩ := hasBytesAt_append.mp hb
+      have ⟨h12, h3⟩ := hasBytesAt_append.mp h123
+      have ⟨h1, h2⟩ := hasBytesAt_append.mp h12
+      subst hpc
+      have d1 := ev_decode_loadSlot h1 (by omega)
+      have d2 : decodeStoreWorldAt linkedImage (st.pc + 8) = some (.base (.loadSlot .rcx (8 * idx)), 8) := by
+        simpa using ev_decode_loadSlot h2 (by omega)
+      have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot hrun d1 (by omega)) (by simp only [nonCallStepEvents, d1])
+      rw [hfm base hbase hbase_def] at s1
+      have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot (st := { st with rdi := env base, pc := st.pc + 8 }) hrun d2 (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d2])
+      rw [hfm idx hidx hidx_def] at s2
+      have hb3 : hasBytesAt linkedImage (st.pc + 8 + 8) (loadCoreBytes lw) := by simpa [Nat.add_assoc] using h3
+      have ex3 := ev_exec_loadCore (cfg := cfg) (callees := callees) (havoc := havoc)
+        (st := { st with rdi := env base, rcx := env idx, pc := st.pc + 8 + 8 }) hrun hb3 hsafe.2
+      have d4 := ev_decode_storeSlot h4 (by omega)
+      have hd4_pc : st.pc + ((loadSlotBytes .rdi base ++ loadSlotBytes .rcx idx) ++ loadCoreBytes lw).length =
+          st.pc + 8 + 8 + (loadCoreBytes lw).length := by simp [loadSlotBytes, u32le]; omega
+      rw [hd4_pc] at d4
+      have s4 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.storeSlot (st := { st with rax := readLoadWidth st.mem (env base + env idx) lw, rdi := env base, rcx := env idx, pc := st.pc + 8 + 8 + (loadCoreBytes lw).length }) hrun d4 (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d4])
+      have ex := ev_trans_nil_left
+        (ev_step_nil s1 (execStoreWorldLinkedWithEvents_single s2))
+        (ev_trans_nil_right ex3 (execStoreWorldLinkedWithEvents_single s4))
+      refine ⟨4, 4, _, ex, Nat.le_refl _, Nat.le_refl _, hrun,
+        by simp [hpc', List.length_append]; omega,
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+        Nat.le_max_left _ _, rfl, ev_frameMatches_update hfm hdst hbound⟩
+    · cases hv
+  | loadBE rc lw dst base idx =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    have ⟨hbase_def, hidx_def, hdef_eq⟩ : base ∈ defInit ∧ idx ∈ defInit ∧ defInit' = addUniqueNat dst defInit := by
+      simp only [checkSWStmtDefInit] at hdef; split at hdef
+      · rename_i hc; simp only [Bool.and_eq_true, List.contains_iff_mem] at hc
+        injection hdef with heq; exact ⟨hc.1, hc.2, heq.symm⟩
+      · cases hdef
+    subst hdef_eq
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rename_i hcond
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+      rcases hcond with ⟨⟨hdst, hbase⟩, hidx⟩
+      rcases ev_cursorMatches_consumeAt hm hv with ⟨hb, _, hpc', _⟩
+      have ⟨h123, h4⟩ := hasBytesAt_append.mp hb
+      have ⟨h12, h3⟩ := hasBytesAt_append.mp h123
+      have ⟨h1, h2⟩ := hasBytesAt_append.mp h12
+      subst hpc
+      have d1 := ev_decode_loadSlot h1 (by omega)
+      have d2 : decodeStoreWorldAt linkedImage (st.pc + 8) = some (.base (.loadSlot .rcx (8 * idx)), 8) := by
+        simpa using ev_decode_loadSlot h2 (by omega)
+      have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot hrun d1 (by omega)) (by simp only [nonCallStepEvents, d1])
+      rw [hfm base hbase hbase_def] at s1
+      have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot (st := { st with rdi := env base, pc := st.pc + 8 }) hrun d2 (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d2])
+      rw [hfm idx hidx hidx_def] at s2
+      have hb3 : hasBytesAt linkedImage (st.pc + 8 + 8) (loadBECoreBytes lw) := by simpa [Nat.add_assoc] using h3
+      have ex3 := ev_exec_loadBECore (cfg := cfg) (callees := callees) (havoc := havoc)
+        (st := { st with rdi := env base, rcx := env idx, pc := st.pc + 8 + 8 }) hrun hb3 hsafe.2
+      have d4 := ev_decode_storeSlot h4 (by omega)
+      have hd4_pc : st.pc + ((loadSlotBytes .rdi base ++ loadSlotBytes .rcx idx) ++ loadBECoreBytes lw).length =
+          st.pc + 8 + 8 + (loadBECoreBytes lw).length := by simp [loadSlotBytes, u32le]; omega
+      rw [hd4_pc] at d4
+      have s4 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.storeSlot (st := { st with rax := readLoadWidthBE st.mem (env base + env idx) lw, rdi := env base, rcx := env idx, pc := st.pc + 8 + 8 + (loadBECoreBytes lw).length }) hrun d4 (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d4])
+      have ex := ev_trans_nil_left
+        (ev_step_nil s1 (execStoreWorldLinkedWithEvents_single s2))
+        (ev_trans_nil_right ex3 (execStoreWorldLinkedWithEvents_single s4))
+      refine ⟨2 + (loadBESteps lw - 3 + 1), 2 + (loadBESteps lw - 3 + 1), _,
+        ex,
+        by simp only [evalSWStmtStepBound]; cases lw <;> decide,
+        by simp only [evalSWStmtInclusiveStepBound]; cases lw <;> decide, hrun,
+        by simp [hpc', List.length_append]; omega,
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+        Nat.le_max_left _ _, rfl, ev_frameMatches_update hfm hdst hbound⟩
+    · cases hv
+  | store rc sw base idx val =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    have ⟨hbase_def, hidx_def, hval_def, hdef_eq⟩ : base ∈ defInit ∧ idx ∈ defInit ∧ val ∈ defInit ∧ defInit' = defInit := by
+      simp only [checkSWStmtDefInit] at hdef; split at hdef
+      · rename_i hc; simp only [Bool.and_eq_true, List.contains_iff_mem] at hc
+        injection hdef with heq; exact ⟨hc.1.1, hc.1.2, hc.2, heq.symm⟩
+      · cases hdef
+    cases hdef_eq
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rename_i hcond
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+      rcases hcond with ⟨⟨hbase, hidx⟩, hval⟩
+      rcases ev_cursorMatches_consumeAt hm hv with ⟨hb, _, hpc', _⟩
+      have ⟨h123, h4⟩ := hasBytesAt_append.mp hb
+      have ⟨h12, h3⟩ := hasBytesAt_append.mp h123
+      have ⟨h1, h2⟩ := hasBytesAt_append.mp h12
+      subst hpc
+      have d1 := ev_decode_loadSlot h1 (by omega)
+      have d2 : decodeStoreWorldAt linkedImage (st.pc + 8) = some (.base (.loadSlot .rcx (8 * idx)), 8) := by
+        simpa using ev_decode_loadSlot h2 (by omega)
+      have d3 : decodeStoreWorldAt linkedImage (st.pc + 8 + 8) = some (.base (.loadSlot .rax (8 * val)), 8) := by
+        simpa [Nat.add_assoc] using ev_decode_loadSlot h3 (by omega)
+      have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot hrun d1 (by omega)) (by simp only [nonCallStepEvents, d1])
+      rw [hfm base hbase hbase_def] at s1
+      have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot (st := { st with rdi := env base, pc := st.pc + 8 }) hrun d2 (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d2])
+      rw [hfm idx hidx hidx_def] at s2
+      have s3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot (st := { st with rdi := env base, rcx := env idx, pc := st.pc + 8 + 8 }) hrun d3 (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d3])
+      rw [hfm val hval hval_def] at s3
+      have hb4 : hasBytesAt linkedImage (st.pc + 8 + 8 + 8) (storeCoreBytes sw) := by
+        simpa [List.length_append, Nat.add_assoc] using h4
+      have ex4 := ev_exec_storeCore (cfg := cfg) (callees := callees) (havoc := havoc)
+        (st := { st with rdi := env base, rcx := env idx, rax := env val, pc := st.pc + 8 + 8 + 8 }) hrun hb4 hsafe.2
+      have ex := ev_trans_nil_left
+        (ev_step_nil s1 (ev_step_nil s2 (execStoreWorldLinkedWithEvents_single s3))) ex4
+      refine ⟨4, 4, _, ex, Nat.le_refl _, Nat.le_refl _, hrun,
+        by simp [hpc']; omega,
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+        Nat.le_max_left _ _, rfl, hfm⟩
+    · cases hv
+  | storeBE rc sw base idx val =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc _ halloc _ hfm hsafe
+    have ⟨hbase_def, hidx_def, hval_def, hdef_eq⟩ : base ∈ defInit ∧ idx ∈ defInit ∧ val ∈ defInit ∧ defInit' = defInit := by
+      simp only [checkSWStmtDefInit] at hdef; split at hdef
+      · rename_i hc; simp only [Bool.and_eq_true, List.contains_iff_mem] at hc
+        injection hdef with heq; exact ⟨hc.1.1, hc.1.2, hc.2, heq.symm⟩
+      · cases hdef
+    cases hdef_eq
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rename_i hcond
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+      rcases hcond with ⟨⟨hbase, hidx⟩, hval⟩
+      rcases ev_cursorMatches_consumeAt hm hv with ⟨hb, _, hpc', _⟩
+      have ⟨h123, h4⟩ := hasBytesAt_append.mp hb
+      have ⟨h12, h3⟩ := hasBytesAt_append.mp h123
+      have ⟨h1, h2⟩ := hasBytesAt_append.mp h12
+      subst hpc
+      have d1 := ev_decode_loadSlot h1 (by omega)
+      have d2 : decodeStoreWorldAt linkedImage (st.pc + 8) = some (.base (.loadSlot .rcx (8 * idx)), 8) := by
+        simpa using ev_decode_loadSlot h2 (by omega)
+      have d3 : decodeStoreWorldAt linkedImage (st.pc + 8 + 8) = some (.base (.loadSlot .rax (8 * val)), 8) := by
+        simpa [Nat.add_assoc] using ev_decode_loadSlot h3 (by omega)
+      have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot hrun d1 (by omega)) (by simp only [nonCallStepEvents, d1])
+      rw [hfm base hbase hbase_def] at s1
+      have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot (st := { st with rdi := env base, pc := st.pc + 8 }) hrun d2 (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d2])
+      rw [hfm idx hidx hidx_def] at s2
+      have s3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+        (.loadSlot (st := { st with rdi := env base, rcx := env idx, pc := st.pc + 8 + 8 }) hrun d3 (by dsimp only; omega))
+        (by simp only [nonCallStepEvents, d3])
+      rw [hfm val hval hval_def] at s3
+      have hb4 : hasBytesAt linkedImage (st.pc + 8 + 8 + 8) (storeBECoreBytes sw) := by
+        simpa [List.length_append, Nat.add_assoc] using h4
+      have ex4 := ev_exec_storeBECore (cfg := cfg) (callees := callees) (havoc := havoc)
+        (st := { st with rdi := env base, rcx := env idx, rax := env val, pc := st.pc + 8 + 8 + 8 }) hrun hb4 hsafe.2
+      have ex := ev_trans_nil_left
+        (ev_step_nil s1 (ev_step_nil s2 (execStoreWorldLinkedWithEvents_single s3))) ex4
+      have hsteps_le : 3 + (storeBESteps sw - 3) ≤ storeBESteps sw := by cases sw <;> decide
+      refine ⟨3 + (storeBESteps sw - 3), 3 + (storeBESteps sw - 3), _,
+        ex, hsteps_le, hsteps_le, hrun,
+        by simp [hpc']; omega,
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+        Nat.le_max_left _ _, rfl, hfm⟩
+    · cases hv
+  | call dst cIdx cHash args | callSW dst cIdx cHash args =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    have ⟨hargs_def, hdef_eq⟩ : (∀ s ∈ args, s ∈ defInit) ∧ defInit' = addUniqueNat dst defInit := by
+      simp only [checkSWStmtDefInit] at hdef; split at hdef
+      · rename_i hc; injection hdef with heq
+        exact ⟨fun s hs => List.contains_iff_mem.mp (List.all_eq_true.mp hc s hs), heq.symm⟩
+      · cases hdef
+    subst hdef_eq
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rename_i hda
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hda
+      rcases hda with ⟨hdst, hargs_le⟩
+      cases hget : linkTable[cIdx]? with
+      | none => rw [hget] at hv; cases hv
+      | some e =>
+        rw [hget] at hv; dsimp only at hv; split at hv
+        · rename_i hmeta
+          simp only [Bool.and_eq_true, beq_iff_eq] at hmeta
+          rcases hmeta with ⟨_, harity⟩
+          cases ha : validateCallArgs numSlots callArgRegs args cur rest pc with
+          | err => rw [ha] at hv; cases hv
+          | ok c1 r1 p1 =>
+            rw [ha] at hv; dsimp only at hv; split at hv
+            · rename_i hp1_lt
+              rcases ev_validateCallArgs_pc_cursor callArgRegs args cur c1 rest r1 pc p1 hm ha with ⟨hm1, _, _, _⟩
+              rcases ev_cursorMatches_consumeAt hm1 hv with ⟨hb_cs, _, hpc', _⟩
+              have ⟨hb_call, hb_st⟩ := hasBytesAt_append.mp hb_cs
+              rcases ev_validateCallArgs_exec (cfg := cfg) (callees := callees) (havoc := havoc)
+                hbound defInit args cur c1 rest r1 pc p1 env st hm ha hargs_def hrun hpc halloc hfm with
+                ⟨a0, a1, a2, a3, ha0, ha1, ha2, ha3, exArgs⟩
+              rcases hsafe with ⟨e', hget', hpre'⟩
+              rw [hget] at hget'; injection hget' with heq; subst heq
+              have hget_map := hget
+              dsimp only [linkTable] at hget_map
+              rw [List.getElem?_map] at hget_map
+              cases hget_lc : callees[cIdx]? with
+              | none => rw [hget_lc] at hget_map; cases hget_map
+              | some lc =>
+                rw [hget_lc] at hget_map
+                simp only [Option.map_some, Option.some.injEq] at hget_map
+                subst hget_map
+                have hwf_e := linkTableWellFormed_entry hwf hget
+                dsimp only [LinkedCallee.toLinkEntry] at harity hwf_e hpre' hstack
+                have ha_ok := lc.contract.arity_ok a0 a1 a2 a3
+                  (evalArgAt env args 0) (evalArgAt env args 1) (evalArgAt env args 2) (evalArgAt env args 3)
+                  st.mem st.readable st.writable
+                  (fun h => ha0 (by omega)) (fun h => ha1 (by omega))
+                  (fun h => ha2 (by omega)) (fun h => ha3 (by omega))
+                have hstep_ok := lc.contract.calleeStepBound_arity_ok a0 a1 a2 a3
+                  (evalArgAt env args 0) (evalArgAt env args 1) (evalArgAt env args 2) (evalArgAt env args 3)
+                  st.mem
+                  (fun h => ha0 (by omega)) (fun h => ha1 (by omega))
+                  (fun h => ha2 (by omega)) (fun h => ha3 (by omega))
+                have hev_ok := hcfgArity cIdx lc.toLinkEntry hget a0 a1 a2 a3
+                  (evalArgAt env args 0) (evalArgAt env args 1) (evalArgAt env args 2) (evalArgAt env args 3)
+                  st.mem
+                  (fun h => ha0 (by dsimp only [LinkedCallee.toLinkEntry] at h; omega))
+                  (fun h => ha1 (by dsimp only [LinkedCallee.toLinkEntry] at h; omega))
+                  (fun h => ha2 (by dsimp only [LinkedCallee.toLinkEntry] at h; omega))
+                  (fun h => ha3 (by dsimp only [LinkedCallee.toLinkEntry] at h; omega))
+                have hpre : lc.contract.precond a0 a1 a2 a3 st.mem st.readable st.writable := ha_ok.1.mpr hpre'
+                let disp : Int := (lc.targetOff : Int) - ((p1 + 5 : Nat) : Int)
+                have hdisp_int : (BitVec.ofInt 32 disp).toInt = disp :=
+                  ev_ofInt32_toInt disp (by omega) (by omega)
+                have htarget : (p1 + 5 : Int) + (BitVec.ofInt 32 disp).toInt = (lc.targetOff : Int) := by
+                  rw [hdisp_int]; omega
+                have hdec_call := ev_decode_callRel32 hb_call
+                have hlim : st.stackDepth + 8 + lc.contract.calleeStackBytes ≤ st.stackLimit := by
+                  simp only [swMaxCalleeCallStack, hget, LinkedCallee.toLinkEntry] at hstack; omega
+                let stCall : CallLinkState := { st with rdi := a0, rsi := a1, rdx := a2, rcx := a3, pc := p1 }
+                let cInit : MemAbiInitState :=
+                  { rdi := a0, rsi := a1, rdx := a2, rcx := a3,
+                    rax0 := st.rax, r8_0 := st.r8, r9_0 := st.r9, r10_0 := st.r10, r11_0 := st.r11,
+                    rbx0 := st.rbx, rbp0 := st.rbp, r12_0 := st.r12, r13_0 := st.r13,
+                    r14_0 := st.r14, r15_0 := st.r15, rsp0 := st.rsp - 8#64,
+                    zf0 := some st.flags.zf, sf0 := some st.flags.sf,
+                    of0 := some st.flags.of, cf0 := some st.flags.cf,
+                    mem0 := st.mem, readable := st.readable, retAddr := BitVec.ofNat 64 (p1 + 5) }
+                have halign_c : cInit.rsp0.toNat % 16 = 8 := by
+                  have hsub : (st.rsp - 8#64).toNat = (2 ^ 64 - 8 + st.rsp.toNat) % 2 ^ 64 := BitVec.toNat_sub st.rsp 8#64
+                  have hpow : (2 ^ 64 : Nat) = 16 * 1152921504606846976 := rfl
+                  simpa [cInit] using (by omega : ((2 ^ 64 - 8 + st.rsp.toNat) % 2 ^ 64) % 16 = 8)
+                have hlc_mem : lc ∈ callees := List.mem_of_getElem? hget_lc
+                rcases hres lc hlc_mem cInit st.writable halign_c hpre with
+                  ⟨fuel, peakStack, cPost, hfuel_le, hpeak_le, hexec_c, hpeak_eq,
+                   hrax_c, hmem_c, hrbx_c, hrbp_c, hr12_c, hr13_c, hr14_c, hr15_c, hrsp_c, hret_c⟩
+                have hrsp_c' : cPost.rsp = st.rsp := by rw [hrsp_c]; exact BitVec.sub_add_cancel st.rsp 8#64
+                have hmem_c' : cPost.mem = lc.contract.specMem a0 a1 a2 a3 st.mem := funext hmem_c
+                have sCall := StepStoreWorldLinkedWithEvents.concreteCall
+                  (cfg := cfg) (linkedImage := linkedImage) (callees := callees) (havoc := havoc)
+                  (st := stCall) (disp := BitVec.ofInt 32 disp) (targetOff := lc.targetOff)
+                  (calleeIdx := cIdx) (lc := lc) (fuel := fuel) (peakStack := peakStack) (cPost := cPost)
+                  hrun hdec_call htarget hget_lc rfl (hcalleeBytes lc hlc_mem) halign hpeak_le hfuel_le hlim hpre
+                  ⟨hexec_c, hpeak_eq, hrsp_c', hret_c⟩
+                have dSt : decodeStoreWorldAt linkedImage (p1 + 5) = some (.base (.storeSlot .rax (8 * dst)), 8) := by
+                  simpa [List.length_append] using ev_decode_storeSlot hb_st (by omega)
+                have sSt := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                  (.storeSlot (st := { st with
+                    rax := cPost.rax, mem := cPost.mem,
+                    rbx := cPost.rbx, rbp := cPost.rbp,
+                    r12 := cPost.r12, r13 := cPost.r13, r14 := cPost.r14, r15 := cPost.r15,
+                    rcx := (havoc st.callCount).rcx, rdx := (havoc st.callCount).rdx,
+                    rsi := (havoc st.callCount).rsi, rdi := (havoc st.callCount).rdi,
+                    r8 := (havoc st.callCount).r8, r9 := (havoc st.callCount).r9,
+                    r10 := (havoc st.callCount).r10, r11 := (havoc st.callCount).r11,
+                    flags := (havoc st.callCount).flags,
+                    maxStackUsed := Nat.max st.maxStackUsed (st.stackDepth + 8 + lc.contract.calleeStackBytes),
+                    pc := p1 + 5, callCount := st.callCount + 1 }) hrun dSt (by dsimp only; omega))
+                  (by simp only [nonCallStepEvents, dSt])
+                have ex := ev_trans_nil_left exArgs
+                  (ev_trans_nil_right (execStoreWorldLinkedWithEvents_single sCall) (execStoreWorldLinkedWithEvents_single sSt))
+                rw [hev_ok] at ex
+                simp only [evalStoreWorldStmtWithEvents, evalSWStmtStepBound, evalSWStmtInclusiveStepBound, hget, LinkedCallee.toLinkEntry]
+                refine ⟨args.length + 2, args.length + (1 + fuel + 1), _, ex,
+                  Nat.le_refl _, by dsimp only [cInit] at hfuel_le; rw [← hstep_ok]; omega, hrun,
+                  by simp [hpc'],
+                  rfl, hrbx_c, hrbp_c, hr12_c, hr13_c, hr14_c, hr15_c,
+                  rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+                  by simp [swMaxCalleeCallStack, hget, LinkedCallee.toLinkEntry, Nat.add_assoc],
+                  by dsimp only; rw [hmem_c', ha_ok.2.2], ?_⟩
+                dsimp only [getSlotReg]
+                rw [hrax_c, ha_ok.2.1]
+                exact ev_frameMatches_update hfm hdst hbound
+            · cases hv
+        · cases hv
+    · cases hv
+  | ifNz cond t e iht ihe =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    have ⟨hcond_def, dT, dE, hdefT, hdefE, hdef_eq⟩ :
+        cond ∈ defInit ∧ ∃ dT dE,
+          checkSWStmtDefInit defInit t = some dT ∧
+          checkSWStmtDefInit defInit e = some dE ∧
+          defInit' = listInterNat dT dE := by
+      simp only [checkSWStmtDefInit] at hdef; split at hdef
+      · rename_i hc
+        cases ht : checkSWStmtDefInit defInit t with
+        | none => rw [ht] at hdef; cases hdef
+        | some dT =>
+          cases he : checkSWStmtDefInit defInit e with
+          | none => rw [ht, he] at hdef; cases hdef
+          | some dE =>
+            rw [ht, he] at hdef; injection hdef with heq
+            exact ⟨List.contains_iff_mem.mp hc, dT, dE, rfl, rfl, heq.symm⟩
+      · cases hdef
+    subst hdef_eq
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rename_i hcond
+      dsimp only at hv; split at hv
+      · rename_i hlens
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hlens
+        rcases hlens with ⟨htLen_lt, heLen_lt⟩
+        cases h1 : consumeBytesAt _ cur rest pc with
+        | err => rw [h1] at hv; cases hv
+        | ok c1 r1 p1 =>
+          rw [h1] at hv; dsimp only at hv
+          rcases ev_cursorMatches_consumeAt hm h1 with ⟨hb1, hm1, hp1, _⟩
+          cases h2 : validateStoreWorldStmt numSlots linkTable t c1 r1 p1 with
+          | err => rw [h2] at hv; cases hv
+          | ok c2 r2 p2 =>
+            rw [h2] at hv; dsimp only at hv; split at hv
+            · rename_i hp2_eq
+              have hp2_nat : p2 = p1 + swStmtByteLen t := eq_of_beq hp2_eq
+              rcases ev_validateStoreWorldStmt_pc_cursor t c1 c2 r1 r2 p1 p2 hm1 h2 with ⟨hm2, _⟩
+              cases h3 : consumeBytesAt _ c2 r2 p2 with
+              | err => rw [h3] at hv; cases hv
+              | ok c3 r3 p3 =>
+                rw [h3] at hv; dsimp only at hv
+                rcases ev_cursorMatches_consumeAt hm2 h3 with ⟨hb3, hm3, hp3, _⟩
+                cases h4 : validateStoreWorldStmt numSlots linkTable e c3 r3 p3 with
+                | err => rw [h4] at hv; cases hv
+                | ok c4 r4 p4 =>
+                  rw [h4] at hv; dsimp only at hv; split at hv
+                  · rename_i hp4_eq
+                    injection hv with hc hr hp; subst hc; subst hr; subst hp
+                    have hp4_nat : p4 = p3 + swStmtByteLen e := eq_of_beq hp4_eq
+                    have ⟨hb1a, hb1bc⟩ := hasBytesAt_append.mp (show hasBytesAt linkedImage pc
+                      (loadSlotBytes .rax cond ++ ([0x48, 0x85, 0xc0] ++ ([0x0f, 0x84] ++ i32le (swStmtByteLen t + 5 : Nat)))) from by simpa [List.append_assoc] using hb1)
+                    have ⟨hb1b, hb1c⟩ := hasBytesAt_append.mp hb1bc
+                    subst hpc
+                    have d1 := ev_decode_loadSlot hb1a (by omega)
+                    have s1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                      (.loadSlot hrun d1 (by omega)) (by simp only [nonCallStepEvents, d1])
+                    rw [hfm cond hcond hcond_def] at s1
+                    have d2 : decodeStoreWorldAt linkedImage (st.pc + 8) = some (.base .testRaxRax, 3) := by
+                      unfold decodeStoreWorldAt; rw [show st.pc + 8 = st.pc + (loadSlotBytes .rax cond).length from rfl, hb1b]; rfl
+                    have s2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                      (.testRaxRax (st := { st with rax := env cond, pc := st.pc + 8 }) hrun d2)
+                      (by simp only [nonCallStepEvents, d2])
+                    have d3 : decodeStoreWorldAt linkedImage (st.pc + 8 + 3) =
+                        some (.base (.jeRel32 (BitVec.ofInt 32 ((swStmtByteLen t + 5 : Nat) : Int))), 6) := by
+                      simpa [List.length_append, Nat.add_assoc] using ev_decode_jeRel32 hb1c
+                    have hp1_eq : p1 = st.pc + 17 := by simpa [List.length_append] using hp1
+                    have hp3_eq : p3 = p2 + 5 := by simpa [List.length_append] using hp3
+                    have hdispT : (BitVec.ofInt 32 ((swStmtByteLen t + 5 : Nat) : Int)).toInt = ((swStmtByteLen t + 5 : Nat) : Int) :=
+                      ev_ofInt32_toInt _ (by omega) (by omega)
+                    have hdispE : (BitVec.ofInt 32 ((swStmtByteLen e : Nat) : Int)).toInt = ((swStmtByteLen e : Nat) : Int) :=
+                      ev_ofInt32_toInt _ (by omega) (by omega)
+                    have hstkT : st.stackDepth + swMaxCalleeCallStack linkTable t ≤ st.stackLimit := by
+                      have := ev_le_nat_max_left (swMaxCalleeCallStack linkTable t) (swMaxCalleeCallStack linkTable e)
+                      simp only [swMaxCalleeCallStack] at hstack; omega
+                    have hstkE : st.stackDepth + swMaxCalleeCallStack linkTable e ≤ st.stackLimit := by
+                      have := ev_le_nat_max_right (swMaxCalleeCallStack linkTable t) (swMaxCalleeCallStack linkTable e)
+                      simp only [swMaxCalleeCallStack] at hstack; omega
+                    by_cases hnz : (env cond != 0#64) = true
+                    · have hzf : (env cond == 0#64) = false := by cases hq : (env cond == 0#64) <;> simp_all [bne]
+                      have s3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                        (.jeRel32 (st := { st with rax := env cond, flags := { zf := env cond == 0#64, sf := (env cond).msb, of := false, cf := false }, pc := st.pc + 8 + 3 })
+                          hrun d3 (nextPc := p1) (by simp [hzf, hp1_eq]; omega))
+                        (by simp only [nonCallStepEvents, d3])
+                      have hsafeT : SWStmtSafe linkTable st.readable st.writable t env { mem := st.mem } := by
+                        simpa [SWStmtSafe, hnz] using hsafe
+                      rcases iht defInit dT c1 c2 r1 r2 p1 p2 hdefT hm1 h2 havoc env
+                          { st with rax := env cond, flags := { zf := env cond == 0#64, sf := (env cond).msb, of := false, cf := false }, pc := p1 }
+                          hrun rfl halign halloc hstkT hfm hsafeT with
+                        ⟨stT, totT, postT, exT, hstepsT, htotT, hrunT, hpcT, hrspT, hrbxT, hrbpT, hr12T, hr13T, hr14T, hr15T,
+                         hrsp0T, hdepT, halT, hlimT, hsavT, hradT, hwrtT, hretT, hmaxT, hmemT, hfmT⟩
+                      have dJmp := ev_decode_jmpRel32 hb3
+                      have dJmp' : decodeStoreWorldAt linkedImage postT.pc = some (.base (.jmpRel32 (BitVec.ofInt 32 ((swStmtByteLen e : Nat) : Int))), 5) := by
+                        rw [hpcT]; exact dJmp
+                      have sJmp := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                        (.jmpRel32 (st := postT) hrunT dJmp'
+                          (nextPc := p4) (by rw [hpcT, hdispE, hp4_nat, hp3_eq]; omega))
+                        (by simp only [nonCallStepEvents, dJmp'])
+                      have ex := ev_trans_nil_left
+                        (ev_step_nil s1 (ev_step_nil s2 (execStoreWorldLinkedWithEvents_single s3)))
+                        (ev_trans_nil_right exT (execStoreWorldLinkedWithEvents_single sJmp))
+                      simp only [evalStoreWorldStmtWithEvents, evalSWStmtStepBound, evalSWStmtInclusiveStepBound, hnz, ↓reduceIte]
+                      refine ⟨3 + (stT + 1), 3 + (totT + 1), _, ex, ?_, ?_, hrunT, rfl, hrspT, hrbxT, hrbpT,
+                        hr12T, hr13T, hr14T, hr15T, hrsp0T, hdepT, halT, hlimT, hsavT, hradT, hwrtT, hretT,
+                        ?_, hmemT, ev_frameMatches_mono (fun s hs => (mem_listInterNat.mp hs).1) hfmT⟩
+                      · dsimp only at hstepsT; omega
+                      · dsimp only at htotT; omega
+                      · have h1 := ev_le_nat_max_left (swMaxCalleeCallStack linkTable t) (swMaxCalleeCallStack linkTable e)
+                        have h2 := ev_le_nat_max_left st.maxStackUsed (st.stackDepth + Nat.max (swMaxCalleeCallStack linkTable t) (swMaxCalleeCallStack linkTable e))
+                        have h3 := ev_le_nat_max_right st.maxStackUsed (st.stackDepth + Nat.max (swMaxCalleeCallStack linkTable t) (swMaxCalleeCallStack linkTable e))
+                        simp only [swMaxCalleeCallStack]; dsimp only at hmaxT
+                        exact Nat.le_trans hmaxT (ev_nat_max_le h2 (by omega))
+                    · have hnzF : (env cond != 0#64) = false := Bool.eq_false_iff.mpr hnz
+                      have hzf : (env cond == 0#64) = true := by cases hq : (env cond == 0#64) <;> simp_all [bne]
+                      have s3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                        (.jeRel32 (st := { st with rax := env cond, flags := { zf := env cond == 0#64, sf := (env cond).msb, of := false, cf := false }, pc := st.pc + 8 + 3 })
+                          hrun d3 (nextPc := p3) (by dsimp only; simp only [hzf, ↓reduceIte]; rw [hdispT]; omega))
+                        (by simp only [nonCallStepEvents, d3])
+                      have hsafeE : SWStmtSafe linkTable st.readable st.writable e env { mem := st.mem } := by
+                        simpa [SWStmtSafe, hnzF] using hsafe
+                      rcases ihe defInit dE c3 c4 r3 r4 p3 p4 hdefE hm3 h4 havoc env
+                          { st with rax := env cond, flags := { zf := env cond == 0#64, sf := (env cond).msb, of := false, cf := false }, pc := p3 }
+                          hrun rfl halign halloc hstkE hfm hsafeE with
+                        ⟨stE, totE, postE, exE, hstepsE, htotE, hrunE, hpcE, hrspE, hrbxE, hrbpE, hr12E, hr13E, hr14E, hr15E,
+                         hrsp0E, hdepE, halE, hlimE, hsavE, hradE, hwrtE, hretE, hmaxE, hmemE, hfmE⟩
+                      have ex := ev_trans_nil_left
+                        (ev_step_nil s1 (ev_step_nil s2 (execStoreWorldLinkedWithEvents_single s3))) exE
+                      simp only [evalStoreWorldStmtWithEvents, evalSWStmtStepBound, evalSWStmtInclusiveStepBound, hnzF, Bool.false_eq_true, ↓reduceIte]
+                      refine ⟨3 + stE, 3 + totE, _, ex, ?_, ?_, hrunE, hpcE, hrspE, hrbxE, hrbpE,
+                        hr12E, hr13E, hr14E, hr15E, hrsp0E, hdepE, halE, hlimE, hsavE, hradE, hwrtE, hretE,
+                        ?_, hmemE, ev_frameMatches_mono (fun s hs => (mem_listInterNat.mp hs).2) hfmE⟩
+                      · dsimp only at hstepsE; omega
+                      · dsimp only at htotE; omega
+                      · have h1 := ev_le_nat_max_right (swMaxCalleeCallStack linkTable t) (swMaxCalleeCallStack linkTable e)
+                        have h2 := ev_le_nat_max_left st.maxStackUsed (st.stackDepth + Nat.max (swMaxCalleeCallStack linkTable t) (swMaxCalleeCallStack linkTable e))
+                        have h3 := ev_le_nat_max_right st.maxStackUsed (st.stackDepth + Nat.max (swMaxCalleeCallStack linkTable t) (swMaxCalleeCallStack linkTable e))
+                        simp only [swMaxCalleeCallStack]; dsimp only at hmaxE
+                        exact Nat.le_trans hmaxE (ev_nat_max_le h2 (by omega))
+                  · cases hv
+            · cases hv
+      · cases hv
+    · cases hv
+  | forLoop countSlot iterSlot body ihb =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    have ⟨hcnt_def, dBody, hdefBody, hdef_eq⟩ :
+        countSlot ∈ defInit ∧ ∃ dBody,
+          checkSWStmtDefInit (addUniqueNat iterSlot defInit) body = some dBody ∧
+          defInit' = defInit := by
+      simp only [checkSWStmtDefInit] at hdef; split at hdef
+      · rename_i hc
+        cases hb : checkSWStmtDefInit (addUniqueNat iterSlot defInit) body with
+        | none => rw [hb] at hdef; cases hdef
+        | some dB =>
+          rw [hb] at hdef; injection hdef with heq
+          exact ⟨List.contains_iff_mem.mp hc, dB, rfl, heq.symm⟩
+      · cases hdef
+    cases hdef_eq
+    have hiter_in : iterSlot ∈ addUniqueNat iterSlot defInit := mem_addUniqueNat.mpr (Or.inl rfl)
+    have hcnt_in : countSlot ∈ addUniqueNat iterSlot defInit := mem_addUniqueNat.mpr (Or.inr hcnt_def)
+    unfold validateStoreWorldStmt at hv; split at hv
+    · rename_i hmeta
+      simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hmeta
+      rcases hmeta with ⟨⟨⟨⟨hcnt, hiter⟩, hne_ci⟩, hnw_cnt⟩, hnw_iter⟩
+      dsimp only at hv; split at hv
+      · rename_i hblen_lt
+        cases h1 : consumeBytesAt _ cur rest pc with
+        | err => rw [h1] at hv; cases hv
+        | ok c1 r1 p1 =>
+          rw [h1] at hv; dsimp only at hv
+          rcases ev_cursorMatches_consumeAt hm h1 with ⟨hb1, hm1, hp1, _⟩
+          cases h2 : validateStoreWorldStmt numSlots linkTable body c1 r1 p1 with
+          | err => rw [h2] at hv; cases hv
+          | ok c2 r2 p2 =>
+            rw [h2] at hv; dsimp only at hv; split at hv
+            · rename_i hp2_eq
+              have hp2_nat : p2 = p1 + swStmtByteLen body := eq_of_beq hp2_eq
+              rcases ev_validateStoreWorldStmt_pc_cursor body c1 c2 r1 r2 p1 p2 hm1 h2 with ⟨hm2, _⟩
+              rcases ev_cursorMatches_consumeAt hm2 hv with ⟨hb3, _, hp3, _⟩
+              have ⟨h_xor, h_hdr1⟩ := hasBytesAt_append.mp (show hasBytesAt linkedImage pc
+                ([0x31, 0xc0] ++ (storeSlotBytes .rax iterSlot ++ (loadSlotBytes .rax iterSlot ++
+                  (loadSlotBytes .rcx countSlot ++ ([0x48, 0x39, 0xc8] ++ ([0x0f, 0x83] ++ i32le (swStmtByteLen body + 24 : Nat))))))) from by simpa [List.append_assoc] using hb1)
+              have ⟨h_st0, h_hdr2⟩ := hasBytesAt_append.mp h_hdr1
+              have ⟨h_ldi, h_hdr3⟩ := hasBytesAt_append.mp h_hdr2
+              have ⟨h_ldc, h_hdr4⟩ := hasBytesAt_append.mp h_hdr3
+              have ⟨h_cmp, h_jae⟩ := hasBytesAt_append.mp h_hdr4
+              have ⟨h_l1, h_lat1⟩ := hasBytesAt_append.mp (show hasBytesAt linkedImage p2
+                (loadSlotBytes .rax iterSlot ++ ([0x48, 0xff, 0xc0] ++ (storeSlotBytes .rax iterSlot ++
+                  ([0xe9] ++ i32le (-((swStmtByteLen body + 49 : Nat) : Int)))))) from by simpa [List.append_assoc] using hb3)
+              have ⟨h_inc, h_lat2⟩ := hasBytesAt_append.mp h_lat1
+              have ⟨h_l2, h_jmp⟩ := hasBytesAt_append.mp h_lat2
+              have hp1_eq : p1 = pc + 35 := by simpa [List.length_append] using hp1
+              have hp3_eq : pc' = p2 + 24 := by simpa [List.length_append] using hp3
+              have hdispExit : (BitVec.ofInt 32 ((swStmtByteLen body + 24 : Nat) : Int)).toInt = ((swStmtByteLen body + 24 : Nat) : Int) :=
+                ev_ofInt32_toInt _ (by omega) (by omega)
+              have hdispBack : (BitVec.ofInt 32 (-((swStmtByteLen body + 49 : Nat) : Int))).toInt = -((swStmtByteLen body + 49 : Nat) : Int) :=
+                ev_ofInt32_toInt _ (by omega) (by omega)
+              let stepEval := fun (i : BitVec 64) (e : SlotEnv) (w0 : World) =>
+                let (e1, w1) := evalStoreWorldStmt linkTable body e w0
+                (updateSlot e1 iterSlot (i + 1#64), w1)
+              let stepEvalEv := fun (i : BitVec 64) (e : SlotEnv) (w0 : World) =>
+                let (e1, w1, ev1) := evalStoreWorldStmtWithEvents cfg linkTable body e w0
+                (updateSlot e1 iterSlot (i + 1#64), w1, ev1)
+              let stepSafe := fun (_ : BitVec 64) (e : SlotEnv) (w0 : World) =>
+                SWStmtSafe linkTable st.readable st.writable body e w0
+              have hloop : ∀ (k base : Nat) (eCur : SlotEnv) (sCur : CallLinkState),
+                  base + k = (env countSlot).toNat →
+                  (env countSlot).toNat < 2 ^ 62 →
+                  eCur countSlot = env countSlot →
+                  eCur iterSlot = BitVec.ofNat 64 base →
+                  sCur.halted = false →
+                  sCur.pc = pc + 10 →
+                  sCur.rsp = st.rsp →
+                  sCur.rbx = st.rbx → sCur.rbp = st.rbp →
+                  sCur.r12 = st.r12 → sCur.r13 = st.r13 → sCur.r14 = st.r14 → sCur.r15 = st.r15 →
+                  sCur.rsp0 = st.rsp0 → sCur.stackDepth = st.stackDepth →
+                  sCur.stackAlloc = st.stackAlloc → sCur.stackLimit = st.stackLimit →
+                  sCur.savedRbx = st.savedRbx → sCur.readable = st.readable →
+                  sCur.writable = st.writable → sCur.retPc = st.retPc →
+                  sCur.maxStackUsed ≤ Nat.max st.maxStackUsed (st.stackDepth + swMaxCalleeCallStack linkTable body) →
+                  FrameMatches numSlots (addUniqueNat iterSlot defInit) sCur.rsp sCur.stackMem eCur →
+                  SWForIterSafe stepEval stepSafe base k eCur { mem := sCur.mem } →
+                  let resL := evalSWForIterWithEvents stepEvalEv base k eCur { mem := sCur.mem }
+                  ∃ (steps totalSteps : Nat) (sFin : CallLinkState),
+                    ExecStoreWorldLinkedWithEvents cfg linkedImage callees havoc steps totalSteps resL.2.2 sCur sFin ∧
+                    steps ≤ evalSWForStepBound linkTable iterSlot body (evalSWStmtStepBound linkTable body) base k eCur { mem := sCur.mem } ∧
+                    totalSteps ≤ evalSWForStepBound linkTable iterSlot body (evalSWStmtInclusiveStepBound linkTable body) base k eCur { mem := sCur.mem } ∧
+                    sFin.halted = false ∧ sFin.pc = pc' ∧
+                    sFin.rsp = st.rsp ∧
+                    sFin.rbx = st.rbx ∧ sFin.rbp = st.rbp ∧
+                    sFin.r12 = st.r12 ∧ sFin.r13 = st.r13 ∧ sFin.r14 = st.r14 ∧ sFin.r15 = st.r15 ∧
+                    sFin.rsp0 = st.rsp0 ∧ sFin.stackDepth = st.stackDepth ∧
+                    sFin.stackAlloc = st.stackAlloc ∧ sFin.stackLimit = st.stackLimit ∧
+                    sFin.savedRbx = st.savedRbx ∧ sFin.readable = st.readable ∧
+                    sFin.writable = st.writable ∧ sFin.retPc = st.retPc ∧
+                    sFin.maxStackUsed ≤ Nat.max st.maxStackUsed (st.stackDepth + swMaxCalleeCallStack linkTable body) ∧
+                    sFin.mem = resL.2.1.mem ∧
+                    FrameMatches numSlots defInit sFin.rsp sFin.stackMem resL.1 := by
+                intro k
+                induction k with
+                | zero =>
+                  intro base eCur sCur hbk hlt hcntEq hiterEq hrunC hpcC hrspC hrbxC hrbpC
+                    hr12C hr13C hr14C hr15C hrsp0C hdepC halC hlimC hsavC hradC hwrtC hretC hmaxC hfmC _
+                  have hldi : decodeStoreWorldAt linkedImage (pc + 10) = some (.base (.loadSlot .rax (8 * iterSlot)), 8) := by
+                    simpa [List.length_append, Nat.add_assoc] using ev_decode_loadSlot h_ldi (by omega)
+                  have hldc : decodeStoreWorldAt linkedImage (pc + 10 + 8) = some (.base (.loadSlot .rcx (8 * countSlot)), 8) := by
+                    simpa [List.length_append, Nat.add_assoc] using ev_decode_loadSlot h_ldc (by omega)
+                  have hcmp : decodeStoreWorldAt linkedImage (pc + 10 + 8 + 8) = some (.base .cmpRaxRcx, 3) := by
+                    unfold decodeStoreWorldAt
+                    have h_cmp' : hasBytesAt linkedImage (pc + 10 + 8 + 8) [0x48, 0x39, 0xc8] := by simpa [List.length_append, Nat.add_assoc] using h_cmp
+                    rw [h_cmp']; rfl
+                  have hjae : decodeStoreWorldAt linkedImage (pc + 10 + 8 + 8 + 3) =
+                      some (.base (.jaeRel32 (BitVec.ofInt 32 ((swStmtByteLen body + 24 : Nat) : Int))), 6) := by
+                    simpa [List.length_append, Nat.add_assoc] using ev_decode_jaeRel32 h_jae
+                  have sc1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.loadSlot (st := sCur) hrunC (by rw [hpcC]; exact hldi) (by omega))
+                    (by simp only [nonCallStepEvents, hpcC, hldi])
+                  rw [hfmC iterSlot hiter hiter_in, hiterEq] at sc1
+                  have sc2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.loadSlot (st := { sCur with rax := BitVec.ofNat 64 base, pc := pc + 10 + 8 }) hrunC hldc (by dsimp only; omega))
+                    (by simp only [nonCallStepEvents, hldc])
+                  rw [hfmC countSlot hcnt hcnt_in, hcntEq] at sc2
+                  have sc3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.cmpRaxRcx (st := { sCur with rax := BitVec.ofNat 64 base, rcx := env countSlot, pc := pc + 10 + 8 + 8 }) hrunC hcmp)
+                    (by simp only [nonCallStepEvents, hcmp])
+                  have hcfF : (cmpFlags64 (BitVec.ofNat 64 base) (env countSlot)).cf = false := by
+                    simp only [cmpFlags64, BitVec.ult, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : base < 2 ^ 64)]
+                    exact decide_eq_false (by omega)
+                  have sc4 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.jaeRel32 (st := { sCur with rax := BitVec.ofNat 64 base, rcx := env countSlot, flags := cmpFlags64 (BitVec.ofNat 64 base) (env countSlot), pc := pc + 10 + 8 + 8 + 3 }) hrunC hjae
+                      (nextPc := pc') (by dsimp only; simp only [hcfF, Bool.not_false, ↓reduceIte]; rw [hdispExit]; omega))
+                    (by simp only [nonCallStepEvents, hjae])
+                  rw [hpcC] at sc1
+                  exact ⟨4, 4, _, ev_step_nil sc1 (ev_step_nil sc2 (ev_step_nil sc3 (execStoreWorldLinkedWithEvents_single sc4))),
+                    Nat.le_refl _, Nat.le_refl _,
+                    hrunC, rfl, hrspC, hrbxC, hrbpC, hr12C, hr13C, hr14C, hr15C, hrsp0C, hdepC,
+                    halC, hlimC, hsavC, hradC, hwrtC, hretC, hmaxC, rfl,
+                    ev_frameMatches_mono (fun s hs => mem_addUniqueNat.mpr (Or.inr hs)) hfmC⟩
+                | succ k' ihk =>
+                  intro base eCur sCur hbk hlt hcntEq hiterEq hrunC hpcC hrspC hrbxC hrbpC
+                    hr12C hr13C hr14C hr15C hrsp0C hdepC halC hlimC hsavC hradC hwrtC hretC hmaxC hfmC hsafeL
+                  rcases hsafeL with ⟨hsBody, hsRest⟩
+                  have hldi : decodeStoreWorldAt linkedImage (pc + 10) = some (.base (.loadSlot .rax (8 * iterSlot)), 8) := by
+                    simpa [List.length_append, Nat.add_assoc] using ev_decode_loadSlot h_ldi (by omega)
+                  have hldc : decodeStoreWorldAt linkedImage (pc + 10 + 8) = some (.base (.loadSlot .rcx (8 * countSlot)), 8) := by
+                    simpa [List.length_append, Nat.add_assoc] using ev_decode_loadSlot h_ldc (by omega)
+                  have hcmp : decodeStoreWorldAt linkedImage (pc + 10 + 8 + 8) = some (.base .cmpRaxRcx, 3) := by
+                    unfold decodeStoreWorldAt
+                    have h_cmp' : hasBytesAt linkedImage (pc + 10 + 8 + 8) [0x48, 0x39, 0xc8] := by simpa [List.length_append, Nat.add_assoc] using h_cmp
+                    rw [h_cmp']; rfl
+                  have hjae : decodeStoreWorldAt linkedImage (pc + 10 + 8 + 8 + 3) =
+                      some (.base (.jaeRel32 (BitVec.ofInt 32 ((swStmtByteLen body + 24 : Nat) : Int))), 6) := by
+                    simpa [List.length_append, Nat.add_assoc] using ev_decode_jaeRel32 h_jae
+                  have sc1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.loadSlot (st := sCur) hrunC (by rw [hpcC]; exact hldi) (by omega))
+                    (by simp only [nonCallStepEvents, hpcC, hldi])
+                  rw [hfmC iterSlot hiter hiter_in, hiterEq] at sc1
+                  have sc2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.loadSlot (st := { sCur with rax := BitVec.ofNat 64 base, pc := pc + 10 + 8 }) hrunC hldc (by dsimp only; omega))
+                    (by simp only [nonCallStepEvents, hldc])
+                  rw [hfmC countSlot hcnt hcnt_in, hcntEq] at sc2
+                  have sc3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.cmpRaxRcx (st := { sCur with rax := BitVec.ofNat 64 base, rcx := env countSlot, pc := pc + 10 + 8 + 8 }) hrunC hcmp)
+                    (by simp only [nonCallStepEvents, hcmp])
+                  have hcfT : (cmpFlags64 (BitVec.ofNat 64 base) (env countSlot)).cf = true := by
+                    simp only [cmpFlags64, BitVec.ult, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : base < 2 ^ 64)]
+                    exact decide_eq_true (by omega)
+                  have sc4 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.jaeRel32 (st := { sCur with rax := BitVec.ofNat 64 base, rcx := env countSlot, flags := cmpFlags64 (BitVec.ofNat 64 base) (env countSlot), pc := pc + 10 + 8 + 8 + 3 }) hrunC hjae
+                      (nextPc := p1) (by simp only [hcfT, Bool.not_true, Bool.false_eq_true, ↓reduceIte]; omega))
+                    (by simp only [nonCallStepEvents, hjae])
+                  rw [hpcC] at sc1
+                  have hstkB : sCur.stackDepth + swMaxCalleeCallStack linkTable body ≤ sCur.stackLimit := by
+                    rw [hdepC, hlimC]; simpa [swMaxCalleeCallStack] using hstack
+                  have hsafeB' : SWStmtSafe linkTable sCur.readable sCur.writable body eCur { mem := sCur.mem } := by
+                    rw [hradC, hwrtC]; exact hsBody
+                  rcases ihb (addUniqueNat iterSlot defInit) dBody c1 c2 r1 r2 p1 p2 hdefBody hm1 h2 havoc eCur
+                      { sCur with rax := BitVec.ofNat 64 base, rcx := env countSlot, flags := cmpFlags64 (BitVec.ofNat 64 base) (env countSlot), pc := p1 }
+                      hrunC rfl (by rw [hrspC]; exact halign)
+                      (by rw [halC]; exact halloc) hstkB hfmC hsafeB' with
+                    ⟨stB, totB, postB, exB, hstepsB, htotB, hrunB, hpcB, hrspB, hrbxB, hrbpB, hr12B, hr13B, hr14B, hr15B,
+                     hrsp0B, hdepB, halB, hlimB, hsavB, hradB, hwrtB, hretB, hmaxB, hmemB, hfmB⟩
+                  have hBodyErase := evalStoreWorldStmtWithEvents_erases cfg linkTable body eCur { mem := sCur.mem }
+                  have hBody1 : (evalStoreWorldStmtWithEvents cfg linkTable body eCur { mem := sCur.mem }).1 =
+                      (evalStoreWorldStmt linkTable body eCur { mem := sCur.mem }).1 := congrArg Prod.fst hBodyErase
+                  have hBody2 : (evalStoreWorldStmtWithEvents cfg linkTable body eCur { mem := sCur.mem }).2.1 =
+                      (evalStoreWorldStmt linkTable body eCur { mem := sCur.mem }).2 := congrArg Prod.snd hBodyErase
+                  have hl1 := ev_decode_loadSlot h_l1 (by omega)
+                  have hinc : decodeStoreWorldAt linkedImage (p2 + 8) = some (.base .incRax, 3) := by
+                    unfold decodeStoreWorldAt; rw [show p2 + 8 = p2 + (loadSlotBytes .rax iterSlot).length from rfl, h_inc]; rfl
+                  have hl2 : decodeStoreWorldAt linkedImage (p2 + 8 + 3) = some (.base (.storeSlot .rax (8 * iterSlot)), 8) := by
+                    simpa [List.length_append, Nat.add_assoc] using ev_decode_storeSlot h_l2 (by omega)
+                  have hjmp : decodeStoreWorldAt linkedImage (p2 + 8 + 3 + 8) =
+                      some (.base (.jmpRel32 (BitVec.ofInt 32 (-((swStmtByteLen body + 49 : Nat) : Int)))), 5) := by
+                    simpa [List.length_append, Nat.add_assoc] using ev_decode_jmpRel32 h_jmp
+                  have hiterPres : (evalStoreWorldStmtWithEvents cfg linkTable body eCur { mem := sCur.mem }).1 iterSlot = BitVec.ofNat 64 base := by
+                    rw [hBody1, evalStoreWorldStmt_preserves_unwritten linkTable body iterSlot hnw_iter eCur _, hiterEq]
+                  have hcntPres : (evalStoreWorldStmtWithEvents cfg linkTable body eCur { mem := sCur.mem }).1 countSlot = env countSlot := by
+                    rw [hBody1, evalStoreWorldStmt_preserves_unwritten linkTable body countSlot hnw_cnt eCur _, hcntEq]
+                  have halPB : 8 * iterSlot + 8 ≤ postB.stackAlloc := by rw [halB, halC]; omega
+                  have sl1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.loadSlot (st := postB) hrunB (by rw [hpcB]; exact hl1) halPB)
+                    (by simp only [nonCallStepEvents, hpcB, hl1])
+                  rw [hfmB iterSlot hiter (ev_checkSWStmtDefInit_mono hdefBody iterSlot hiter_in), hiterPres] at sl1
+                  let sL1 : CallLinkState := { postB with rax := BitVec.ofNat 64 base, pc := postB.pc + 8 }
+                  have sl2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.incRax (st := sL1) hrunB (by dsimp only [sL1]; rw [hpcB]; exact hinc))
+                    (by simp only [nonCallStepEvents, sL1, hpcB, hinc])
+                  let sL2 : CallLinkState := { sL1 with rax := BitVec.ofNat 64 base + 1#64, pc := sL1.pc + 3 }
+                  have sl3 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.storeSlot (st := sL2) hrunB (by dsimp only [sL2, sL1]; rw [hpcB]; exact hl2) halPB)
+                    (by simp only [nonCallStepEvents, sL2, sL1, hpcB, hl2])
+                  let sL3 : CallLinkState := { sL2 with stackMem := writeU64 postB.stackMem (postB.rsp + BitVec.ofNat 64 (8 * iterSlot)) (BitVec.ofNat 64 base + 1#64), pc := sL2.pc + 8 }
+                  have sl4 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                    (.jmpRel32 (st := sL3) hrunB (by dsimp only [sL3, sL2, sL1]; rw [hpcB]; exact hjmp)
+                      (nextPc := pc + 10) (by dsimp only [sL3, sL2, sL1]; rw [hpcB, hdispBack, hp2_nat, hp1_eq]; omega))
+                    (by simp only [nonCallStepEvents, sL3, sL2, sL1, hpcB, hjmp])
+                  let sL4 : CallLinkState := { sL3 with pc := pc + 10 }
+                  let eNext := updateSlot (evalStoreWorldStmtWithEvents cfg linkTable body eCur { mem := sCur.mem }).1 iterSlot (BitVec.ofNat 64 base + 1#64)
+                  have hfmNext : FrameMatches numSlots (addUniqueNat iterSlot defInit) sL4.rsp sL4.stackMem eNext :=
+                    ev_frameMatches_mono
+                      (fun s hs => mem_addUniqueNat.mpr (Or.inr (ev_checkSWStmtDefInit_mono hdefBody s hs)))
+                      (ev_frameMatches_update hfmB hiter hbound)
+                  have hiterNext : eNext iterSlot = BitVec.ofNat 64 (base + 1) := by
+                    simp [eNext, updateSlot, BitVec.ofNat_add]
+                  have hcntNext : eNext countSlot = env countSlot := by
+                    simp [eNext, updateSlot, beq_false_of_ne hne_ci, hcntPres]
+                  have hmaxNext : sL4.maxStackUsed ≤ Nat.max st.maxStackUsed (st.stackDepth + swMaxCalleeCallStack linkTable body) := by
+                    dsimp only [sL4, sL3, sL2, sL1]
+                    rw [hdepC] at hmaxB
+                    exact Nat.le_trans hmaxB (ev_nat_max_le hmaxC (ev_le_nat_max_right _ _))
+                  have hweqEv : ({ mem := sL4.mem } : World) = (evalStoreWorldStmtWithEvents cfg linkTable body eCur { mem := sCur.mem }).2.1 := by
+                    dsimp only [sL4, sL3, sL2, sL1]
+                    cases h : (evalStoreWorldStmtWithEvents cfg linkTable body eCur { mem := sCur.mem }).2.1
+                    simp only [h] at hmemB; simp [hmemB]
+                  have hweqBase : ({ mem := sL4.mem } : World) = (evalStoreWorldStmt linkTable body eCur { mem := sCur.mem }).2 :=
+                    hweqEv.trans hBody2
+                  have hsafeRest' : SWForIterSafe stepEval stepSafe (base + 1) k' eNext { mem := sL4.mem } := by
+                    simpa [stepEval, eNext, hBody1, hweqBase] using hsRest
+                  rcases ihk (base + 1) eNext sL4 (by omega) hlt hcntNext hiterNext hrunB rfl
+                    (hrspB.trans hrspC) (hrbxB.trans hrbxC) (hrbpB.trans hrbpC)
+                    (hr12B.trans hr12C) (hr13B.trans hr13C) (hr14B.trans hr14C) (hr15B.trans hr15C)
+                    (hrsp0B.trans hrsp0C) (hdepB.trans hdepC) (halB.trans halC) (hlimB.trans hlimC)
+                    (hsavB.trans hsavC) (hradB.trans hradC) (hwrtB.trans hwrtC) (hretB.trans hretC)
+                    hmaxNext hfmNext hsafeRest' with
+                    ⟨stRest, totRest, sFin, exRest, hstepsRest, htotRest, hrunF, hpcF, hrspF, hrbxF, hrbpF,
+                     hr12F, hr13F, hr14F, hr15F, hrsp0F, hdepF, halF, hlimF, hsavF, hradF, hwrtF, hretF,
+                     hmaxF, hmemF, hfmF⟩
+                  have exAll := ev_trans_nil_left
+                    (ev_step_nil sc1 (ev_step_nil sc2 (ev_step_nil sc3 (execStoreWorldLinkedWithEvents_single sc4))))
+                    (execStoreWorldLinkedWithEvents_trans exB
+                      (ev_trans_nil_left
+                        (ev_step_nil sl1 (ev_step_nil sl2 (ev_step_nil sl3 (execStoreWorldLinkedWithEvents_single sl4))))
+                        exRest))
+                  simp only [evalSWForIterWithEvents, evalSWForStepBound, stepEvalEv]
+                  refine ⟨4 + (stB + (4 + stRest)), 4 + (totB + (4 + totRest)), sFin, ?_, ?_, ?_, hrunF, hpcF, hrspF, hrbxF, hrbpF,
+                    hr12F, hr13F, hr14F, hr15F, hrsp0F, hdepF, halF, hlimF, hsavF, hradF, hwrtF, hretF,
+                    hmaxF, ?_, ?_⟩
+                  · rw [hweqEv] at exAll; exact exAll
+                  · dsimp only at hstepsB; dsimp only [eNext] at hstepsRest; rw [hBody1, hweqBase] at hstepsRest; omega
+                  · dsimp only at htotB; dsimp only [eNext] at htotRest; rw [hBody1, hweqBase] at htotRest; omega
+                  · rw [hweqEv] at hmemF; simpa [stepEvalEv, eNext] using hmemF
+                  · rw [hweqEv] at hfmF; simpa [stepEvalEv, eNext] using hfmF
+              subst hpc
+              have dxor : decodeStoreWorldAt linkedImage st.pc = some (.base .xorEaxEax, 2) := by
+                unfold decodeStoreWorldAt; rw [h_xor]; rfl
+              have dst0 : decodeStoreWorldAt linkedImage (st.pc + 2) = some (.base (.storeSlot .rax (8 * iterSlot)), 8) := by
+                simpa using ev_decode_storeSlot h_st0 (by omega)
+              have si1 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                (.xorEaxEax hrun dxor) (by simp only [nonCallStepEvents, dxor])
+              have si2 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                (.storeSlot (st := { st with rax := 0#64, pc := st.pc + 2 }) hrun dst0 (by dsimp only; omega))
+                (by simp only [nonCallStepEvents, dst0])
+              rcases hsafe with ⟨hcnt_lt, hiterSafe⟩
+              have hfm0 := ev_frameMatches_update hfm hiter hbound (v := 0#64)
+              rcases hloop (env countSlot).toNat 0 (updateSlot env iterSlot 0#64)
+                { st with rax := 0#64, stackMem := writeU64 st.stackMem (st.rsp + BitVec.ofNat 64 (8 * iterSlot)) 0#64, pc := st.pc + 2 + 8 }
+                (by omega) hcnt_lt
+                (by simp [updateSlot, beq_false_of_ne hne_ci]) (by simp [updateSlot])
+                hrun rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
+                (Nat.le_max_left _ _) hfm0 hiterSafe with
+                ⟨stL, totL, sFin, exL, hstepsL, htotL, hrunF, hpcF, hrspF, hrbxF, hrbpF,
+                 hr12F, hr13F, hr14F, hr15F, hrsp0F, hdepF, halF, hlimF, hsavF, hradF, hwrtF, hretF,
+                 hmaxF, hmemF, hfmF⟩
+              exact ⟨2 + stL, 2 + totL, sFin,
+                ev_trans_nil_left (ev_step_nil si1 (execStoreWorldLinkedWithEvents_single si2)) exL,
+                by simp only [evalSWStmtStepBound]; dsimp only at hstepsL; omega,
+                by simp only [evalSWStmtInclusiveStepBound]; dsimp only at htotL; omega,
+                hrunF, hpcF, hrspF, hrbxF, hrbpF,
+                hr12F, hr13F, hr14F, hr15F, hrsp0F, hdepF, halF, hlimF, hsavF, hradF, hwrtF, hretF,
+                by simpa [swMaxCalleeCallStack] using hmaxF, hmemF, hfmF⟩
+            · cases hv
+      · cases hv
+    · cases hv
+  | pair s1 s2 ih1 ih2 =>
+    intro defInit defInit' cur cur' rest rest' pc pc' hdef hm hv havoc env st hrun hpc halign halloc hstack hfm hsafe
+    have ⟨d1, hdef1, hdef2⟩ : ∃ d1, checkSWStmtDefInit defInit s1 = some d1 ∧ checkSWStmtDefInit d1 s2 = some defInit' := by
+      simp only [checkSWStmtDefInit] at hdef
+      cases h1 : checkSWStmtDefInit defInit s1 with
+      | none => rw [h1] at hdef; cases hdef
+      | some d1 => rw [h1] at hdef; exact ⟨d1, rfl, hdef⟩
+    unfold validateStoreWorldStmt at hv
+    cases h1 : validateStoreWorldStmt numSlots linkTable s1 cur rest pc with
+    | err => rw [h1] at hv; cases hv
+    | ok c1 r1 p1 =>
+      rw [h1] at hv
+      rcases ev_validateStoreWorldStmt_pc_cursor s1 cur c1 rest r1 pc p1 hm h1 with ⟨hm1, _⟩
+      rcases hsafe with ⟨hs1, hs2⟩
+      have hstk1 : st.stackDepth + swMaxCalleeCallStack linkTable s1 ≤ st.stackLimit := by
+        have := ev_le_nat_max_left (swMaxCalleeCallStack linkTable s1) (swMaxCalleeCallStack linkTable s2)
+        simp only [swMaxCalleeCallStack] at hstack; omega
+      rcases ih1 defInit d1 cur c1 rest r1 pc p1 hdef1 hm h1 havoc env st hrun hpc halign halloc hstk1 hfm hs1 with
+        ⟨st1, tot1, post1, ex1, hsteps1, htot1, hrun1, hpc1, hrsp1, hrbx1, hrbp1, hr12_1, hr13_1, hr14_1, hr15_1,
+         hrsp0_1, hdep1, hal1, hlim1, hsav1, hrad1, hwrt1, hret1, hmax1, hmem1, hfm1⟩
+      have hErase1 := evalStoreWorldStmtWithEvents_erases cfg linkTable s1 env { mem := st.mem }
+      have h1Fst : (evalStoreWorldStmtWithEvents cfg linkTable s1 env { mem := st.mem }).1 =
+          (evalStoreWorldStmt linkTable s1 env { mem := st.mem }).1 := congrArg Prod.fst hErase1
+      have h1Snd : (evalStoreWorldStmtWithEvents cfg linkTable s1 env { mem := st.mem }).2.1 =
+          (evalStoreWorldStmt linkTable s1 env { mem := st.mem }).2 := congrArg Prod.snd hErase1
+      have hstk2 : post1.stackDepth + swMaxCalleeCallStack linkTable s2 ≤ post1.stackLimit := by
+        have := ev_le_nat_max_right (swMaxCalleeCallStack linkTable s1) (swMaxCalleeCallStack linkTable s2)
+        rw [hdep1, hlim1]; simp only [swMaxCalleeCallStack] at hstack; omega
+      have hs2' : SWStmtSafe linkTable post1.readable post1.writable s2
+          (evalStoreWorldStmtWithEvents cfg linkTable s1 env { mem := st.mem }).1 { mem := post1.mem } := by
+        rw [hrad1, hwrt1, h1Fst, hmem1, h1Snd]; exact hs2
+      rcases ih2 d1 defInit' c1 cur' r1 rest' p1 pc' hdef2 hm1 hv havoc _ post1 hrun1 hpc1
+        (by rw [hrsp1]; exact halign) (by rw [hal1]; exact halloc) hstk2 hfm1 hs2' with
+        ⟨st2, tot2, post2, ex2, hsteps2, htot2, hrun2, hpc2, hrsp2, hrbx2, hrbp2, hr12_2, hr13_2, hr14_2, hr15_2,
+         hrsp0_2, hdep2, hal2, hlim2, hsav2, hrad2, hwrt2, hret2, hmax2, hmem2, hfm2⟩
+      have hweqEv : ({ mem := post1.mem } : World) = (evalStoreWorldStmtWithEvents cfg linkTable s1 env { mem := st.mem }).2.1 := by
+        cases h : (evalStoreWorldStmtWithEvents cfg linkTable s1 env { mem := st.mem }).2.1
+        simp only [h] at hmem1; simp [hmem1]
+      have hweqBase : ({ mem := post1.mem } : World) = (evalStoreWorldStmt linkTable s1 env { mem := st.mem }).2 :=
+        hweqEv.trans h1Snd
+      have exAll := execStoreWorldLinkedWithEvents_trans ex1 ex2
+      simp only [evalStoreWorldStmtWithEvents, evalSWStmtStepBound, evalSWStmtInclusiveStepBound]
+      refine ⟨st1 + st2, tot1 + tot2, post2, ?_, ?_, ?_, hrun2, hpc2,
+        hrsp2.trans hrsp1, hrbx2.trans hrbx1, hrbp2.trans hrbp1,
+        hr12_2.trans hr12_1, hr13_2.trans hr13_1, hr14_2.trans hr14_1, hr15_2.trans hr15_1,
+        hrsp0_2.trans hrsp0_1, hdep2.trans hdep1, hal2.trans hal1, hlim2.trans hlim1,
+        hsav2.trans hsav1, hrad2.trans hrad1, hwrt2.trans hwrt1, hret2.trans hret1,
+        ?_, ?_, ?_⟩
+      · rw [hweqEv] at exAll; exact exAll
+      · rw [h1Fst, hweqBase] at hsteps2; omega
+      · rw [h1Fst, hweqBase] at htot2; omega
+      · have hml := ev_le_nat_max_left (swMaxCalleeCallStack linkTable s1) (swMaxCalleeCallStack linkTable s2)
+        have hmr := ev_le_nat_max_right (swMaxCalleeCallStack linkTable s1) (swMaxCalleeCallStack linkTable s2)
+        have hM1 := ev_le_nat_max_left st.maxStackUsed (st.stackDepth + Nat.max (swMaxCalleeCallStack linkTable s1) (swMaxCalleeCallStack linkTable s2))
+        have hM2 := ev_le_nat_max_right st.maxStackUsed (st.stackDepth + Nat.max (swMaxCalleeCallStack linkTable s1) (swMaxCalleeCallStack linkTable s2))
+        rw [hdep1] at hmax2; simp only [swMaxCalleeCallStack]
+        exact Nat.le_trans hmax2 (ev_nat_max_le (Nat.le_trans hmax1 (ev_nat_max_le hM1 (by omega))) (by omega))
+      · rw [hweqEv] at hmem2; exact hmem2
+      · rw [hweqEv] at hfm2; exact hfm2
+
+/-- **General Instruction-Derived Machine-Event Refinement Theorem (`validateStoreWorldLinked_inclusive_events_sound`)**:
+For ANY validated stateful `StoreWorldProg` and linked binary (`validateStoreWorldLinked ... = true`)
+and ANY arity-respecting `cfg : ProtectedEventConfig`, concrete linked x86_64 execution produces
+an instruction-derived machine event trace `machEvs` that is **EXACTLY EQUAL** (`machEvs = rEv.2.2`)
+to the operational source trace `evalWithEvents cfg prog linkTable ...`, alongside full System V ABI,
+inclusive modeled step budget, memory frame preservation, and concrete peak stack bound! -/
+theorem validateStoreWorldLinked_inclusive_events_sound
+    (cfg : ProtectedEventConfig)
+    (prog : StoreWorldProg)
+    (callees : List LinkedCallee)
+    (callerChunks linkedImageChunks : List (List UInt8))
+    (hval : validateStoreWorldLinked prog callees callerChunks linkedImageChunks = true)
+    (hframes : ∀ lc ∈ callees, CalleeFramePreserving lc.contract)
+    (hres : ∀ lc ∈ callees, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract)
+    (hcfgArity : CalleeEventsArityOk cfg (callees.map LinkedCallee.toLinkEntry))
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : swStaticStackBound prog (callees.map LinkedCallee.toLinkEntry) ≤ stackLimit)
+    (_hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hsafe : SWProgSafe prog (callees.map LinkedCallee.toLinkEntry)
+        init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable) :
+    let linkTable := callees.map LinkedCallee.toLinkEntry
+    let rEv := evalWithEvents cfg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
+    ∃ (steps totalSteps : Nat) (machEvs : List ProtectedEvent) (post : CallLinkState),
+      ExecStoreWorldLinkedWithRes linkedImageChunks.flatten callees havoc steps totalSteps
+        (initCallLinkState init writable stackLimit stackMem0) post ∧
+      ExecStoreWorldLinkedWithEvents cfg linkedImageChunks.flatten callees havoc steps totalSteps
+        machEvs (initCallLinkState init writable stackLimit stackMem0) post ∧
+      machEvs = rEv.2.2 ∧
+      steps ≤ swStepBound prog linkTable init ∧
+      totalSteps ≤ swInclusiveStepBound prog linkTable init ∧
+      post.halted = true ∧
+      post.rax = rEv.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = rEv.2.1 addr) ∧
+      memFramePreserved init.mem0 post.mem writable ∧
+      post.rbx = init.rbx0 ∧ post.rbp = init.rbp0 ∧
+      post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
+      post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
+      post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
+      post.maxStackUsed ≤ swStaticStackBound prog linkTable := by
+  dsimp only
+  let linkTable := callees.map LinkedCallee.toLinkEntry
+  let code := linkedImageChunks.flatten
+  unfold validateStoreWorldLinked at hval; dsimp only at hval
+  cases hsc : validateStoreWorldProg prog linkTable callerChunks with
+  | false => rw [hsc] at hval; simp at hval
+  | true =>
+    rw [hsc] at hval; simp only [↓reduceIte] at hval
+    cases hpref : validateStoreWorldCallerPrefix prog linkTable linkedImageChunks with
+    | err => rw [hpref] at hval; cases hval
+    | ok c3 r3 p3 =>
+      rw [hpref] at hval
+      unfold validateStoreWorldCallerPrefix at hpref
+      split at hpref
+      · rename_i hmeta
+        simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hmeta
+        rcases hmeta with ⟨⟨⟨⟨⟨h4slots, hretSlot⟩, hfr16⟩, h8slots⟩, hfr_lt⟩, hwf⟩
+        cases hpro : consumeBytesAt (prologueBytes prog.frameBytes) [] linkedImageChunks 0 with
+        | err => rw [hpro] at hpref; cases hpref
+        | ok c1 r1 p1 =>
+          rw [hpro] at hpref; dsimp only at hpref
+          cases hbody : validateStoreWorldStmt prog.numSlots linkTable prog.body c1 r1 p1 with
+          | err => rw [hbody] at hpref; cases hpref
+          | ok c2 r2 p2 =>
+            rw [hbody] at hpref; dsimp only at hpref
+            have hm0 : CursorMatches code [] linkedImageChunks 0 := ⟨by simp [code], Nat.zero_le _⟩
+            rcases ev_cursorMatches_consumeAt hm0 hpro with ⟨hbPro, hm1, hp1, _⟩
+            rcases ev_validateStoreWorldStmt_pc_cursor prog.body c1 c2 r1 r2 p1 p2 hm1 hbody with ⟨hm2, _⟩
+            rcases ev_cursorMatches_consumeAt hm2 hpref with ⟨hbEpi, hm3, _, _⟩
+            have hcalleeBytes := ev_validateCalleesStream_sound callees c3 r3 p3 hm3 hval
+            rcases hsafe with ⟨hprogDef, hbodySafe⟩
+            have ⟨dEnd, hdefBody, hret_def⟩ : ∃ dEnd, checkSWStmtDefInit [0, 1, 2, 3] prog.body = some dEnd ∧ prog.retSlot ∈ dEnd := by
+              unfold checkSWProgDefInit at hprogDef
+              cases hd : checkSWStmtDefInit [0, 1, 2, 3] prog.body with
+              | none => rw [hd] at hprogDef; cases hprogDef
+              | some dEnd => rw [hd] at hprogDef; exact ⟨dEnd, rfl, List.contains_iff_mem.mp hprogDef⟩
+            have hlimF : 8 + prog.frameBytes ≤ stackLimit := by unfold swStaticStackBound at hstack; omega
+            intro havoc
+            rcases ev_exec_prologue (cfg := cfg) (callees := callees) (havoc := havoc) (stackMem0 := stackMem0)
+              hbPro h4slots h8slots hfr_lt hlimF with
+              ⟨s6, exPro, hrun6, hpc6, hrsp6, hrbx6, hrbp6, hr12_6, hr13_6, hr14_6, hr15_6,
+               hrsp0_6, hdep6, hal6, hlim6, hmax6, hsav6, hrad6, hwrt6, hret6, hmem6, hfm6⟩
+            have hp1_40 : p1 = 40 := by simpa [prologueBytes, List.length_append] using hp1
+            have hstkB : s6.stackDepth + swMaxCalleeCallStack linkTable prog.body ≤ s6.stackLimit := by
+              rw [hdep6, hlim6]; simpa [swStaticStackBound] using hstack
+            have hsafe6 : SWStmtSafe linkTable s6.readable s6.writable prog.body
+                (initSlotEnv init.rdi init.rsi init.rdx init.rcx) { mem := s6.mem } := by
+              rw [hrad6, hwrt6, hmem6]; exact hbodySafe
+            rcases validateStoreWorldStmt_linked_events_sound (cfg := cfg) hwf hcalleeBytes hres hcfgArity (by omega)
+              prog.body [0, 1, 2, 3] dEnd c1 c2 r1 r2 p1 p2 hdefBody hm1 hbody
+              havoc (initSlotEnv init.rdi init.rsi init.rdx init.rcx) s6
+              hrun6 (by omega) (by rw [hrsp6]; exact ev_rsp_aligned_after_prologue init.rsp0 prog.frameBytes halign hfr16)
+              (by rw [hal6]; exact h8slots) hstkB hfm6 hsafe6 with
+              ⟨stB, totB, postB, exB, hstepsB, htotB, hrunB, hpcB, hrspB, hrbxB, hrbpB, hr12B, hr13B, hr14B, hr15B,
+               hrsp0B, hdepB, halB, hlimB, hsavB, hradB, hwrtB, hretB, hmaxB, hmemB, hfmB⟩
+            have ⟨h_er, h_e1⟩ := hasBytesAt_append.mp (show hasBytesAt code p2
+              (loadSlotBytes .rax prog.retSlot ++ (([0x48, 0x81, 0xc4] ++ u32le prog.frameBytes) ++ ([0x5b] ++ [0xc3]))) from by simpa [epilogueBytes, List.append_assoc] using hbEpi)
+            have ⟨h_add, h_e2⟩ := hasBytesAt_append.mp h_e1
+            have ⟨h_pop, h_ret⟩ := hasBytesAt_append.mp h_e2
+            have dRetSlot := ev_decode_loadSlot h_er (by omega)
+            have dAdd : decodeStoreWorldAt code (p2 + 8) = some (.base (.addRspImm32 prog.frameBytes), 7) := by
+              unfold decodeStoreWorldAt; rw [show p2 + 8 = p2 + (loadSlotBytes .rax prog.retSlot).length from rfl, h_add]
+              have hle := leBytesToU32_u32le prog.frameBytes (by omega)
+              have hmod : (BitVec.ofNat 32 prog.frameBytes).toNat = prog.frameBytes := by
+                simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : prog.frameBytes < 2 ^ 32)]
+              simp only [u32le, List.cons_append, List.nil_append]
+              rw [ev_decode_addRsp_raw, hle, hmod]
+            have dPop : decodeStoreWorldAt code (p2 + 8 + 7) = some (.base .popRbx, 1) := by
+              unfold decodeStoreWorldAt; rw [show p2 + 8 + 7 = p2 + (loadSlotBytes .rax prog.retSlot).length + ([0x48, 0x81, 0xc4] ++ u32le prog.frameBytes).length by simp, h_pop]; rfl
+            have dRet : decodeStoreWorldAt code (p2 + 8 + 7 + 1) = some (.base .ret, 1) := by
+              unfold decodeStoreWorldAt; rw [show p2 + 8 + 7 + 1 = p2 + (loadSlotBytes .rax prog.retSlot).length + ([0x48, 0x81, 0xc4] ++ u32le prog.frameBytes).length + ([0x5b] : List UInt8).length by simp, h_ret]; rfl
+            have halPostB : postB.stackAlloc = prog.frameBytes := halB.trans hal6
+            have hdepPostB : postB.stackDepth = 8 + prog.frameBytes := hdepB.trans hdep6
+            have hsavPostB : postB.savedRbx = [init.rbx0] := hsavB.trans hsav6
+            let retV := (evalStoreWorldStmtWithEvents cfg linkTable prog.body (initSlotEnv init.rdi init.rsi init.rdx init.rcx) { mem := s6.mem }).1 prog.retSlot
+            let sE1 : CallLinkState := { postB with rax := retV, pc := p2 + 8 }
+            let sE2 : CallLinkState := { postB with rax := retV, rsp := postB.rsp + BitVec.ofNat 64 prog.frameBytes, stackDepth := postB.stackDepth - prog.frameBytes, stackAlloc := postB.stackAlloc - prog.frameBytes, pc := p2 + 8 + 7 }
+            let sE3 : CallLinkState := { postB with rax := retV, rbx := init.rbx0, rsp := postB.rsp + BitVec.ofNat 64 prog.frameBytes + 8#64, stackDepth := postB.stackDepth - prog.frameBytes - 8, stackAlloc := postB.stackAlloc - prog.frameBytes, savedRbx := [], pc := p2 + 8 + 7 + 1 }
+            have se1 : StepStoreWorldLinkedWithEvents cfg code callees havoc 1 [] postB sE1 := by
+              have h := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                (.loadSlot (st := postB) hrunB (by rw [hpcB]; exact dRetSlot) (by omega))
+                (by simp only [nonCallStepEvents, hpcB, dRetSlot])
+              rw [hfmB prog.retSlot hretSlot hret_def] at h
+              simpa [sE1, retV, hpcB] using h
+            have se2 : StepStoreWorldLinkedWithEvents cfg code callees havoc 1 [] sE1 sE2 := by
+              have h := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                (.addRspImm32 (st := sE1) hrunB (by dsimp only [sE1]; exact dAdd) (by dsimp only [sE1]; omega) (by dsimp only [sE1]; omega))
+                (by simp only [nonCallStepEvents, sE1, dAdd])
+              simpa [sE2, sE1] using h
+            have se3 : StepStoreWorldLinkedWithEvents cfg code callees havoc 1 [] sE2 sE3 := by
+              have h := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+                (.popRbx (st := sE2) hrunB (by dsimp only [sE2]; exact dPop) hsavPostB (by dsimp only [sE2]; omega) (by dsimp only [sE2]; omega))
+                (by simp only [nonCallStepEvents, sE2, dPop])
+              simpa [sE3, sE2] using h
+            have se4 := ev_step_nonMem (cfg := cfg) (callees := callees) (havoc := havoc)
+              (.ret (st := sE3) hrunB (by dsimp only [sE3]; exact dRet) (by dsimp only [sE3]; omega) (by dsimp only [sE3]; omega) rfl)
+              (by simp only [nonCallStepEvents, sE3, dRet])
+            have exAll := ev_trans_nil_left exPro
+              (ev_trans_nil_right exB
+                (ev_step_nil se1 (ev_step_nil se2 (ev_step_nil se3 (execStoreWorldLinkedWithEvents_single se4)))))
+            rw [hmem6] at exAll
+            have hrspFin : sE3.rsp + 8#64 = init.rsp0 + 8#64 := by
+              dsimp only [sE3]
+              rw [hrspB, hrsp6, BitVec.sub_add_cancel, BitVec.sub_add_cancel]
+            have hErase := evalWithEvents_erases_to_evalStoreWorldProg cfg prog linkTable
+              init.rdi init.rsi init.rdx init.rcx init.mem0
+            have hmemEq : (evalWithEvents cfg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0).2.1 =
+                (evalStoreWorldProg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0).2 :=
+              congrArg Prod.snd hErase
+            have hframe_spec : memFramePreserved init.mem0
+                (evalWithEvents cfg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0).2.1 writable := by
+              rw [hmemEq]
+              unfold evalStoreWorldProg
+              apply evalStoreWorldStmt_frame_preserved linkTable _ prog.body init.readable writable _ { mem := init.mem0 } hbodySafe
+              intro e he
+              rcases List.mem_map.mp he with ⟨lc, hlc, rfl⟩
+              exact hframes lc hlc
+            have hmemFin : ∀ addr, sE3.mem addr =
+                (evalWithEvents cfg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0).2.1 addr := by
+              intro addr; dsimp only [sE3]; rw [hmemB, hmem6]; rfl
+            have hframe_post : memFramePreserved init.mem0 sE3.mem writable := by
+              intro addr hout; rw [hmemFin addr]; exact hframe_spec addr hout
+            refine ⟨6 + (stB + 4), 6 + (totB + 4),
+              (evalWithEvents cfg prog linkTable init.rdi init.rsi init.rdx init.rcx init.mem0).2.2,
+              { sE3 with rsp := sE3.rsp + 8#64, halted := true },
+              execStoreWorldLinkedLogged_erases_to_linked exAll, exAll, rfl, ?_, ?_, rfl,
+              by dsimp only [sE3, retV]; rw [hmem6]; rfl, hmemFin, hframe_post,
+              rfl, hrbpB.trans hrbp6, hr12B.trans hr12_6, hr13B.trans hr13_6,
+              hr14B.trans hr14_6, hr15B.trans hr15_6, hrspFin, hretB.trans hret6, ?_⟩
+            · unfold swStepBound; rw [hmem6] at hstepsB; omega
+            · unfold swInclusiveStepBound; rw [hmem6] at htotB; omega
+            · unfold swStaticStackBound
+              dsimp only [sE3]
+              rw [hmax6, hdep6] at hmaxB
+              have h1 := ev_le_nat_max_left (8 + prog.frameBytes) (8 + prog.frameBytes + swMaxCalleeCallStack linkTable prog.body)
+              have h2 := ev_le_nat_max_right (8 + prog.frameBytes) (8 + prog.frameBytes + swMaxCalleeCallStack linkTable prog.body)
+              exact Nat.le_trans hmaxB (ev_nat_max_le (by omega) (by omega))
+      · cases hpref
 
 /-- Predicate: every protected region in `regions` is byte-disjoint from every range in `ranges`. -/
 def RegionsDisjointFromRanges (regions : List (RegionId × MemRange)) (ranges : List MemRange) : Prop :=
@@ -710,6 +3766,104 @@ theorem neg_transient_unauthorized_read_detected (base : BitVec 64) (mem : Mem) 
       initSlotEnv, updateSlot, transientProtCfg, protectedReadEvents,
       spanOverlapsRangeB, spanOverlapsRangeAux, LoadWidth.byteWidth,
       checkEventTraceAuthFrom, stepEventTraceAuth, transientNoDirectPolicy]
+
+def transientWriteRestoreChunks : List (List UInt8) :=
+  emitSWProgChunks transientWriteRestoreProg []
+
+def benignNoopChunks : List (List UInt8) :=
+  emitSWProgChunks benignNoopProg []
+
+def transientWriteRestoreEntryPre : StoreWorldEntryPre where
+  writableConst := [(0, 8)]
+  hasWorldToken := true
+
+private theorem transientWriteRestore_validated :
+    validateStoreWorldLinked transientWriteRestoreProg [] transientWriteRestoreChunks transientWriteRestoreChunks = true := rfl
+
+private theorem benignNoop_validated :
+    validateStoreWorldLinked benignNoopProg [] benignNoopChunks benignNoopChunks = true := rfl
+
+private theorem transientWriteRestore_safe :
+    checkStoreWorldSafeWithCallees transientWriteRestoreProg [] transientWriteRestoreEntryPre [] = true := rfl
+
+private theorem benignNoop_safe :
+    checkStoreWorldSafeWithCallees benignNoopProg [] transientWriteRestoreEntryPre [] = true := rfl
+
+/-- **Concrete x86_64 Machine-Level Transient Unauthorized Write+Restore Negative Control
+(`neg_machine_transient_unauthorized_write_detected`)**:
+Compiles BOTH `benignNoopProg` and `transientWriteRestoreProg` to real x86_64 machine bytes and
+proves directly on `ExecStoreWorldLinkedWithEvents` that:
+1. Both binaries terminate with IDENTICAL final machine outputs `(postR.rax = postB.rax ∧ ∀ a, postR.mem a = postB.mem a)`,
+2. `benignNoopChunks.flatten`'s instruction-derived machine trace `evsB` IS authorized,
+3. `transientWriteRestoreChunks.flatten`'s instruction-derived machine trace `evsR` is REJECTED
+   by `¬ EventTraceAuthorized transientNoDirectPolicy evsR`! -/
+theorem neg_machine_transient_unauthorized_write_detected
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstackB : swStaticStackBound benignNoopProg [] ≤ stackLimit)
+    (hstackR : swStaticStackBound transientWriteRestoreProg [] ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : SWEntryPreSat transientWriteRestoreEntryPre init writable) :
+    ∀ (havoc : Nat → CallerSavedHavoc),
+    ∃ (stepsB totalB stepsR totalR : Nat)
+      (evsB evsR : List ProtectedEvent) (postB postR : CallLinkState),
+      ExecStoreWorldLinkedWithEvents (transientProtCfg init.rdi) benignNoopChunks.flatten [] havoc
+        stepsB totalB evsB (initCallLinkState init writable stackLimit stackMem0) postB ∧
+      ExecStoreWorldLinkedWithEvents (transientProtCfg init.rdi) transientWriteRestoreChunks.flatten [] havoc
+        stepsR totalR evsR (initCallLinkState init writable stackLimit stackMem0) postR ∧
+      postB.halted = true ∧
+      postR.halted = true ∧
+      postR.rax = postB.rax ∧
+      (∀ addr : BitVec 64, postR.mem addr = postB.mem addr) ∧
+      EventTraceAuthorized transientNoDirectPolicy evsB ∧
+      ¬ EventTraceAuthorized transientNoDirectPolicy evsR := by
+  have hsafeB : SWProgSafe benignNoopProg ([] : List LinkEntry)
+      init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable :=
+    checkStoreWorldSafeWithCallees_sound_raw benignNoopProg [] transientWriteRestoreEntryPre []
+      benignNoop_safe (SWPreMapSound.nil []) init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable hpre
+  have hsafeR : SWProgSafe transientWriteRestoreProg ([] : List LinkEntry)
+      init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable :=
+    checkStoreWorldSafeWithCallees_sound_raw transientWriteRestoreProg [] transientWriteRestoreEntryPre []
+      transientWriteRestore_safe (SWPreMapSound.nil []) init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable hpre
+  have harityNil : CalleeEventsArityOk (transientProtCfg init.rdi) ([] : List LinkEntry) := by
+    intro idx e hget; simp at hget
+  have hneg := neg_transient_unauthorized_write_detected init.rdi init.mem0
+  have hignB : evalWithEvents (transientProtCfg init.rdi) benignNoopProg [] init.rdi init.rsi init.rdx init.rcx init.mem0 =
+      evalWithEvents (transientProtCfg init.rdi) benignNoopProg [] init.rdi 0#64 0#64 0#64 init.mem0 := by
+    simp [evalWithEvents, benignNoopProg, evalStoreWorldStmtWithEvents, updateSlot]
+  have hignR : evalWithEvents (transientProtCfg init.rdi) transientWriteRestoreProg [] init.rdi init.rsi init.rdx init.rcx init.mem0 =
+      evalWithEvents (transientProtCfg init.rdi) transientWriteRestoreProg [] init.rdi 0#64 0#64 0#64 init.mem0 := by
+    simp [evalWithEvents, transientWriteRestoreProg, evalStoreWorldStmtWithEvents, initSlotEnv, updateSlot]
+  intro havoc
+  rcases validateStoreWorldLinked_inclusive_events_sound (transientProtCfg init.rdi)
+      benignNoopProg [] benignNoopChunks benignNoopChunks benignNoop_validated
+      (fun _ h => by cases h) (fun _ h => by cases h) harityNil
+      init writable stackLimit stackMem0 halign hstackB hdisj hsafeB havoc with
+    ⟨stepsB, totalB, evsB, postB, _, hexB, hevsB, _, _, hhaltB, hraxB, hmemB, _⟩
+  rcases validateStoreWorldLinked_inclusive_events_sound (transientProtCfg init.rdi)
+      transientWriteRestoreProg [] transientWriteRestoreChunks transientWriteRestoreChunks transientWriteRestore_validated
+      (fun _ h => by cases h) (fun _ h => by cases h) harityNil
+      init writable stackLimit stackMem0 halign hstackR hdisj hsafeR havoc with
+    ⟨stepsR, totalR, evsR, postR, _, hexR, hevsR, _, _, hhaltR, hraxR, hmemR, _⟩
+  simp only [List.map_nil] at hevsB hraxB hmemB hevsR hraxR hmemR
+  have herB := evalWithEvents_erases_to_evalStoreWorldProg (transientProtCfg init.rdi) benignNoopProg []
+    init.rdi 0#64 0#64 0#64 init.mem0
+  have herR := evalWithEvents_erases_to_evalStoreWorldProg (transientProtCfg init.rdi) transientWriteRestoreProg []
+    init.rdi 0#64 0#64 0#64 init.mem0
+  have herB1 : (evalWithEvents (transientProtCfg init.rdi) benignNoopProg [] init.rdi 0#64 0#64 0#64 init.mem0).1 =
+      (evalStoreWorldProg benignNoopProg [] init.rdi 0#64 0#64 0#64 init.mem0).1 := congrArg Prod.fst herB
+  have herR1 : (evalWithEvents (transientProtCfg init.rdi) transientWriteRestoreProg [] init.rdi 0#64 0#64 0#64 init.mem0).1 =
+      (evalStoreWorldProg transientWriteRestoreProg [] init.rdi 0#64 0#64 0#64 init.mem0).1 := congrArg Prod.fst herR
+  have herB2 : (evalWithEvents (transientProtCfg init.rdi) benignNoopProg [] init.rdi 0#64 0#64 0#64 init.mem0).2.1 =
+      (evalStoreWorldProg benignNoopProg [] init.rdi 0#64 0#64 0#64 init.mem0).2 := congrArg Prod.snd herB
+  have herR2 : (evalWithEvents (transientProtCfg init.rdi) transientWriteRestoreProg [] init.rdi 0#64 0#64 0#64 init.mem0).2.1 =
+      (evalStoreWorldProg transientWriteRestoreProg [] init.rdi 0#64 0#64 0#64 init.mem0).2 := congrArg Prod.snd herR
+  refine ⟨stepsB, totalB, stepsR, totalR, evsB, evsR, postB, postR, hexB, hexR, hhaltB, hhaltR, ?_, ?_, ?_, ?_⟩
+  · rw [hraxR, hraxB, hignR, hignB, herR1, herB1, hneg.1]
+  · intro addr
+    rw [hmemR addr, hmemB addr, hignR, hignB, herR2, herB2, hneg.1]
+  · rw [hevsB, hignB]; exact hneg.2.1
+  · rw [hevsR, hignR]; exact hneg.2.2
 
 
 /-! ============================================================================
@@ -1079,12 +4233,13 @@ For ANY caller `C : StoreWorldProg` whose source safety, behavioral postconditio
 and protected-event authorization `EventTraceAuthorized` are proved **parametrically** over ANY
 list of abstract children satisfying `ListForall2 OpaqueCalleeInterface childSpecs callees`
 (NEVER unfolding child instructions!), instantiating with concrete certified children
-`concreteCallees` (derived via `derive_child_interface`) and validated linked machine bytes
-`validateStoreWorldLinked C concreteCallees callerChunks linkedImageChunks = true` yields:
+`concreteCallees` (derived via `derive_child_interface`), an arity-respecting `callerCfg`, and
+validated linked machine bytes `validateStoreWorldLinked C concreteCallees callerChunks linkedImageChunks = true` yields:
 1. Concrete linked x86_64 execution (`ExecStoreWorldLinkedWithRes` + instruction-derived logged
    `ExecStoreWorldLinkedWithEvents`) universally over arbitrary `stackMem0 : Mem` and ALL `havoc`,
-2. Composed behavioral postcondition `callerPost` directly on the machine output `(post.rax, post.mem)`,
-3. Composed protected-event authorization `EventTraceAuthorized (callerPolicy ...)` on the linked trace,
+2. **Exact machine-to-source trace equality (`machEvs = rEv.2.2`) AND direct machine-trace authorization
+   (`EventTraceAuthorized (callerPolicy ...) machEvs`)** on the instruction-derived machine log `machEvs`,
+3. Composed behavioral postcondition `callerPost` directly on the machine output `(post.rax, post.mem)`,
 4. Full System V ABI, memory frame preservation, inclusive step budget, and concrete peak stack bound! -/
 theorem parametric_caller_composition
     (C : StoreWorldProg)
@@ -1105,6 +4260,8 @@ theorem parametric_caller_composition
           EventTraceAuthorized (callerPolicy a0 a1 a2 a3 mem) r.2.2)
     (concreteCallees : List LinkedCallee)
     (hConcrete : ListForall2 OpaqueCalleeInterface childSpecs concreteCallees)
+    (hcfgArity : ∀ a0 a1 a2 a3 mem,
+      CalleeEventsArityOk (callerCfg a0 a1 a2 a3 mem) (concreteCallees.map LinkedCallee.toLinkEntry))
     (callerChunks linkedImageChunks : List (List UInt8))
     (hval : validateStoreWorldLinked C concreteCallees callerChunks linkedImageChunks = true)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem)
@@ -1123,6 +4280,8 @@ theorem parametric_caller_composition
       ExecStoreWorldLinkedWithEvents (callerCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
         linkedImageChunks.flatten concreteCallees havoc steps totalSteps machEvs
         (initCallLinkState init writable stackLimit stackMem0) post ∧
+      machEvs = rEv.2.2 ∧
+      EventTraceAuthorized (callerPolicy init.rdi init.rsi init.rdx init.rcx init.mem0) machEvs ∧
       steps ≤ swStepBound C lt init ∧
       totalSteps ≤ swInclusiveStepBound C lt init ∧
       post.halted = true ∧
@@ -1139,33 +4298,25 @@ theorem parametric_caller_composition
   have ⟨hsafe, hpostSrc, hevAuth⟩ :=
     hCallerParam concreteCallees hConcrete init.rdi init.rsi init.rdx init.rcx init.mem0
       init.readable writable hpre
-  have herase := evalWithEvents_erases_to_evalStoreWorldProg
-    (callerCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
-    C (concreteCallees.map LinkedCallee.toLinkEntry)
-    init.rdi init.rsi init.rdx init.rcx init.mem0
   refine ⟨hevAuth, ?_⟩
   intro havoc
-  rcases validateStoreWorldLinked_inclusive_sound C concreteCallees callerChunks linkedImageChunks
-    hval hframes hres init writable stackLimit stackMem0 halign hstack hdisj hsafe havoc with
-    ⟨steps, totalSteps, post, hex, hsteps, htot, hhalt, hrax, hmem, hfr,
+  rcases validateStoreWorldLinked_inclusive_events_sound
+    (callerCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
+    C concreteCallees callerChunks linkedImageChunks
+    hval hframes hres (hcfgArity init.rdi init.rsi init.rdx init.rcx init.mem0)
+    init writable stackLimit stackMem0 halign hstack hdisj hsafe havoc with
+    ⟨steps, totalSteps, machEvs, post, hex, hexLog, hmachEvEq, hsteps, htot, hhalt, hrax, hmem, hfr,
      hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
-  rcases execStoreWorldLinked_to_logged (cfg := callerCfg init.rdi init.rsi init.rdx init.rcx init.mem0) hex with
-    ⟨machEvs, hexLog⟩
-  have hrax' : post.rax = (evalWithEvents (callerCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
-      C (concreteCallees.map LinkedCallee.toLinkEntry) init.rdi init.rsi init.rdx init.rcx init.mem0).1 := by
-    rw [hrax, ← congrArg Prod.fst herase]
-  have hmem' : ∀ addr, post.mem addr =
-      (evalWithEvents (callerCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
-        C (concreteCallees.map LinkedCallee.toLinkEntry) init.rdi init.rsi init.rdx init.rcx init.mem0).2.1 addr := by
-    intro addr; rw [hmem addr, ← congrArg Prod.snd herase]
+  have hmachAuth : EventTraceAuthorized (callerPolicy init.rdi init.rsi init.rdx init.rcx init.mem0) machEvs := by
+    rw [hmachEvEq]; exact hevAuth
   have hmemFn : post.mem =
       (evalWithEvents (callerCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
         C (concreteCallees.map LinkedCallee.toLinkEntry) init.rdi init.rsi init.rdx init.rcx init.mem0).2.1 :=
-    funext hmem'
+    funext hmem
   have hpostMach : callerPost init.rdi init.rsi init.rdx init.rcx init.mem0 post.rax post.mem := by
-    rw [hrax', hmemFn]; exact hpostSrc
-  exact ⟨steps, totalSteps, machEvs, post, hex, hexLog, hsteps, htot, hhalt, hrax', hmem',
-    hpostMach, hfr, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
+    rw [hrax, hmemFn]; exact hpostSrc
+  exact ⟨steps, totalSteps, machEvs, post, hex, hexLog, hmachEvEq, hmachAuth,
+    hsteps, htot, hhalt, hrax, hmem, hpostMach, hfr, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
 
 /-- Single-child specialization of `parametric_caller_composition` accepting a `ChildInterface F bytes spec`. -/
 theorem parametric_caller_composition_single
@@ -1186,6 +4337,8 @@ theorem parametric_caller_composition_single
           callerPost a0 a1 a2 a3 mem r.1 r.2.1 ∧
           EventTraceAuthorized (callerPolicy a0 a1 a2 a3 mem) r.2.2)
     (ci : ChildInterface F bytes spec)
+    (hcfgArity : ∀ a0 a1 a2 a3 mem,
+      CalleeEventsArityOk (callerCfg a0 a1 a2 a3 mem) [ci.lc.toLinkEntry])
     (callerChunks linkedImageChunks : List (List UInt8))
     (hval : validateStoreWorldLinked C [ci.lc] callerChunks linkedImageChunks = true)
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem)
@@ -1204,6 +4357,8 @@ theorem parametric_caller_composition_single
       ExecStoreWorldLinkedWithEvents (callerCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
         linkedImageChunks.flatten [ci.lc] havoc steps totalSteps machEvs
         (initCallLinkState init writable stackLimit stackMem0) post ∧
+      machEvs = rEv.2.2 ∧
+      EventTraceAuthorized (callerPolicy init.rdi init.rsi init.rdx init.rcx init.mem0) machEvs ∧
       steps ≤ swStepBound C lt init ∧
       totalSteps ≤ swInclusiveStepBound C lt init ∧
       post.halted = true ∧
@@ -1222,7 +4377,7 @@ theorem parametric_caller_composition_single
       | cons hi hnil =>
         cases hnil
         exact hCallerParam _ hi)
-    [ci.lc] (.cons ci.iface .nil) callerChunks linkedImageChunks hval
+    [ci.lc] (.cons ci.iface .nil) hcfgArity callerChunks linkedImageChunks hval
     init writable stackLimit stackMem0 halign hstack hdisj hpre
 
 
@@ -2821,10 +5976,58 @@ theorem osStepGpuDraw_validated :
       simp only [hstep1]
       rfl
 
+private theorem osStepGpuDrawCfg_arity_ok (sysPtr reqPtr a2 a3 : BitVec 64) (mem : Mem) :
+    CalleeEventsArityOk (osStepGpuDrawCfg sysPtr reqPtr a2 a3 mem)
+      (osStepGpuDrawCallees.map LinkedCallee.toLinkEntry) := by
+  intro idx e hget b0 b1 b2 b3 c0 c1 c2 c3 m h0 h1 _ _
+  match idx with
+  | 0 =>
+    simp only [osStepGpuDrawCallees, List.map_cons, List.map_nil, List.getElem?_cons_zero,
+      Option.some.injEq] at hget
+    subst hget
+    have ha : (gpuCapAuthorityInterface osStepCapAuthOff).lc.toLinkEntry.contract.arity = 2 := rfl
+    have h0' : b0 = c0 := h0 (by rw [ha]; decide)
+    have h1' : b1 = c1 := h1 (by rw [ha]; decide)
+    simp only [osStepGpuDrawCfg, gpuCapAuthorityCallEvents, h0', h1']
+  | 1 =>
+    simp only [osStepGpuDrawCallees, List.map_cons, List.map_nil, List.getElem?_cons_succ,
+      List.getElem?_cons_zero, Option.some.injEq] at hget
+    subst hget
+    have ha : (gpuFbCommitInterface osStepFbCommitOff).lc.toLinkEntry.contract.arity = 2 := rfl
+    have h0' : b0 = c0 := h0 (by rw [ha]; decide)
+    have h1' : b1 = c1 := h1 (by rw [ha]; decide)
+    simp only [osStepGpuDrawCfg, gpuFbCommitCallEvents, h0', h1']
+  | n + 2 =>
+    simp only [osStepGpuDrawCallees, List.map_cons, List.map_nil, List.getElem?_cons_succ,
+      List.getElem?_nil] at hget
+    cases hget
+
+private theorem osStepGpuDrawCallees_wf :
+    linkTableWellFormed (osStepGpuDrawCallees.map LinkedCallee.toLinkEntry) = true := by
+  simp only [osStepGpuDrawCallees, gpuCapAuthorityInterface, gpuFbCommitInterface,
+    derive_child_interface, gpuCapAuthorityLinkedCallee, gpuFbCommitLinkedCallee,
+    strengthenLinkedCalleePre2, gpuCapAuthoritySWCallee, gpuFbCommitSWCallee,
+    store_world_to_callee_contract, storeWorldToCalleeContract, LinkedCallee.toLinkEntry,
+    List.map_cons, List.map_nil, linkTableWellFormed, linkTargetsDistinctAux]
+  decide
+
+private theorem osStepGpuDrawCallees_fuel_det :
+    ∀ lc ∈ osStepGpuDrawCallees, CalleeExecFuelDet lc.execFn := by
+  intro lc hmem
+  simp only [osStepGpuDrawCallees, List.mem_cons, List.not_mem_nil, or_false] at hmem
+  rcases hmem with rfl | rfl
+  · exact execSWLinkedCalleeInclusiveFn_fuel_det [] _ _
+  · exact execSWLinkedCalleeInclusiveFn_fuel_det [] _ _
+
 /-- **Full End-to-End Compositional Certification of `os_step` (`osStepGpuDraw_certified`)**:
 Instantiates `parametric_caller_composition` with `gpuCapAuthorityInterface` and
 `gpuFbCommitInterface` (both derived via `derive_child_interface` — ZERO axioms, ZERO child
-instruction unfolding!). -/
+instruction unfolding!), and proves DIRECTLY on the instruction-derived linked x86_64 machine
+trace `machEvs`:
+1. `machEvs = rEv.2.2` AND `EventTraceAuthorized (gpuCompositePolicy init.rdi init.mem0) machEvs`,
+2. Universal prefix authorization and halting determinism over ALL `ExecStoreWorldLinkedWithEvents`
+   executions from `initCallLinkState` (every partial prefix is authorized, and every halting
+   execution produces the unique `machEvs = rEv.2.2` and `post`). -/
 theorem osStepGpuDraw_certified
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
@@ -2842,6 +6045,14 @@ theorem osStepGpuDraw_certified
       ExecStoreWorldLinkedWithEvents (osStepGpuDrawCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
         osStepGpuDrawLinkedChunks.flatten osStepGpuDrawCallees havoc
         steps totalSteps machEvs (initCallLinkState init writable stackLimit stackMem0) post ∧
+      machEvs = rEv.2.2 ∧
+      EventTraceAuthorized (gpuCompositePolicy init.rdi init.mem0) machEvs ∧
+      (∀ (steps' totalSteps' : Nat) (machEvs' : List ProtectedEvent) (post' : CallLinkState),
+        ExecStoreWorldLinkedWithEvents (osStepGpuDrawCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
+          osStepGpuDrawLinkedChunks.flatten osStepGpuDrawCallees havoc
+          steps' totalSteps' machEvs' (initCallLinkState init writable stackLimit stackMem0) post' →
+        EventTraceAuthorized (gpuCompositePolicy init.rdi init.mem0) machEvs' ∧
+        (post'.halted = true → machEvs' = rEv.2.2 ∧ post' = post)) ∧
       steps ≤ swStepBound osStepGpuDrawProg lt init ∧
       totalSteps ≤ swInclusiveStepBound osStepGpuDrawProg lt init ∧
       post.halted = true ∧
@@ -2853,21 +6064,123 @@ theorem osStepGpuDraw_certified
       post.r12 = init.r12_0 ∧ post.r13 = init.r13_0 ∧
       post.r14 = init.r14_0 ∧ post.r15 = init.r15_0 ∧
       post.rsp = init.rsp0 + 8#64 ∧ post.retPc = init.retAddr ∧
-      post.maxStackUsed ≤ swStaticStackBound osStepGpuDrawProg lt :=
-  parametric_caller_composition osStepGpuDrawProg [gpuCapAuthoritySpec, gpuFbCommitSpec]
-    osStepGpuDrawCfg (fun sysPtr _ _ _ mem => gpuCompositePolicy sysPtr mem)
-    osStepGpuDrawPre osStepGpuDrawPost
-    osStepGpuDraw_parametric_source_ok
-    osStepGpuDrawCallees
-    (.cons (gpuCapAuthorityInterface osStepCapAuthOff).iface
-      (.cons (gpuFbCommitInterface osStepFbCommitOff).iface .nil))
-    osStepGpuDrawCallerChunks osStepGpuDrawLinkedChunks osStepGpuDraw_validated
-    init writable stackLimit stackMem0 halign hstack hdisj hpre
+      post.maxStackUsed ≤ swStaticStackBound osStepGpuDrawProg lt := by
+  have hcomp :=
+    parametric_caller_composition osStepGpuDrawProg [gpuCapAuthoritySpec, gpuFbCommitSpec]
+      osStepGpuDrawCfg (fun sysPtr _ _ _ mem => gpuCompositePolicy sysPtr mem)
+      osStepGpuDrawPre osStepGpuDrawPost
+      osStepGpuDraw_parametric_source_ok
+      osStepGpuDrawCallees
+      (.cons (gpuCapAuthorityInterface osStepCapAuthOff).iface
+        (.cons (gpuFbCommitInterface osStepFbCommitOff).iface .nil))
+      osStepGpuDrawCfg_arity_ok
+      osStepGpuDrawCallerChunks osStepGpuDrawLinkedChunks osStepGpuDraw_validated
+      init writable stackLimit stackMem0 halign hstack hdisj hpre
+  rcases hcomp with ⟨hevAuth, hmach⟩
+  refine ⟨hevAuth, ?_⟩
+  intro havoc
+  rcases hmach havoc with
+    ⟨steps, totalSteps, machEvs, post, hex, hexLog, hmachEq, hmachAuth,
+     hsteps, htot, hhalt, hrax, hmem, hpost, hfr,
+     hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
+  have hall := execStoreWorldLinkedWithEvents_all_traces_authorized
+    osStepGpuDrawCallees_wf osStepGpuDrawCallees_fuel_det hexLog hhalt hmachAuth
+  refine ⟨steps, totalSteps, machEvs, post, hex, hexLog, hmachEq, hmachAuth, ?_,
+    hsteps, htot, hhalt, hrax, hmem, hpost, hfr,
+    hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hmax⟩
+  intro steps' totalSteps' machEvs' post' hAny
+  rcases hall steps' totalSteps' machEvs' post' hAny with ⟨hAuth', hDet'⟩
+  exact ⟨hAuth', fun hh => let ⟨he, hp⟩ := hDet' hh; ⟨he.trans hmachEq, hp⟩⟩
 
 
 /-! ============================================================================
     SECTION 4: ALL 5 Acceptance-Test Theorems + Constructive Non-Vacuity Witnesses
     ============================================================================ -/
+
+private theorem gpuFbCommit_machine_certified
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : swStaticStackBound gpuFbCommitProg [] ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpreSW : SWEntryPreSatRaw gpuFbCommitEntryPre init.rdi init.rsi init.rdx init.rcx init.readable writable)
+    (hd : GpuBuffersDisjoint init.rdi init.rsi) :
+    let cfg := gpuFbCommitSpec.bodyCfg init.rdi init.rsi init.rdx init.rcx init.mem0
+    let rSink := evalWithEvents cfg gpuFbCommitProg [] init.rdi init.rsi init.rdx init.rcx init.mem0
+    ∀ (havoc : Nat → CallerSavedHavoc),
+    ∃ (steps totalSteps : Nat) (machEvs : List ProtectedEvent) (post : CallLinkState),
+      ExecStoreWorldLinkedWithEvents cfg gpuFbCommitChunks.flatten [] havoc
+        steps totalSteps machEvs (initCallLinkState init writable stackLimit stackMem0) post ∧
+      machEvs = rSink.2.2 ∧
+      EventTraceAuthorized gpuFbCommitBodyPolicy machEvs ∧
+      post.halted = true ∧
+      post.rax = rSink.1 ∧
+      (∀ addr : BitVec 64, post.mem addr = rSink.2.1 addr) ∧
+      (∀ (steps' totalSteps' : Nat) (machEvs' : List ProtectedEvent) (post' : CallLinkState),
+        ExecStoreWorldLinkedWithEvents cfg gpuFbCommitChunks.flatten [] havoc
+          steps' totalSteps' machEvs' (initCallLinkState init writable stackLimit stackMem0) post' →
+        EventTraceAuthorized gpuFbCommitBodyPolicy machEvs' ∧
+        (post'.halted = true → machEvs' = rSink.2.2 ∧ post' = post)) := by
+  have hsafe : SWProgSafe gpuFbCommitProg ([] : List LinkEntry)
+      init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable :=
+    checkStoreWorldSafeWithCallees_sound_raw gpuFbCommitProg [] gpuFbCommitEntryPre []
+      gpuFbCommit_safe (SWPreMapSound.nil [])
+      init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable hpreSW
+  have harity : CalleeEventsArityOk
+      (gpuFbCommitSpec.bodyCfg init.rdi init.rsi init.rdx init.rcx init.mem0) ([] : List LinkEntry) := by
+    intro idx e hget; simp at hget
+  have hsinkEv := (gpuFbCommit_eval_spec init.rdi init.rsi init.rdx init.rcx init.mem0 hd).2
+  dsimp only
+  intro havoc
+  rcases validateStoreWorldLinked_inclusive_events_sound
+      (gpuFbCommitSpec.bodyCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
+      gpuFbCommitProg [] gpuFbCommitChunks gpuFbCommitChunks gpuFbCommit_validated
+      (fun _ h => by cases h) (fun _ h => by cases h) harity
+      init writable stackLimit stackMem0 halign hstack hdisj hsafe havoc with
+    ⟨steps, totalSteps, machEvs, post, _, hexLog, hmachEq, _, _, hhalt, hrax, hmem, _⟩
+  simp only [List.map_nil] at hmachEq hrax hmem
+  have hmachAuth : EventTraceAuthorized gpuFbCommitBodyPolicy machEvs := by
+    rw [hmachEq]; exact hsinkEv
+  have hall := execStoreWorldLinkedWithEvents_all_traces_authorized
+    (callees := []) rfl (fun _ h => by cases h) hexLog hhalt hmachAuth
+  refine ⟨steps, totalSteps, machEvs, post, hexLog, hmachEq, hmachAuth, hhalt, hrax, hmem, ?_⟩
+  intro steps' totalSteps' machEvs' post' hAny
+  rcases hall steps' totalSteps' machEvs' post' hAny with ⟨hAuth', hDet'⟩
+  exact ⟨hAuth', fun hh => let ⟨he, hp⟩ := hDet' hh; ⟨he.trans hmachEq, hp⟩⟩
+
+private theorem osStepGpuDraw_denied_trace_exact
+    (sysPtr reqPtr a2 a3 : BitVec 64) (mem : Mem) (readable writable : List MemRange)
+    (hpre : osStepGpuDrawPre sysPtr reqPtr a2 a3 mem readable writable)
+    (hdenied : gpuAuthorityApprovesMem sysPtr mem GPU_CAP_AUTH_ID (gpuReqFromMem reqPtr mem) = false) :
+    (evalWithEvents (osStepGpuDrawCfg sysPtr reqPtr a2 a3 mem)
+      osStepGpuDrawProg (osStepGpuDrawCallees.map LinkedCallee.toLinkEntry)
+      sysPtr reqPtr a2 a3 mem).2.2 =
+    [.invokeAuthority GPU_CAP_AUTH_ID (gpuReqFromMem reqPtr mem) none] := by
+  have hpre0_spec : gpuCapAuthoritySpec.precond sysPtr reqPtr 0#64 0#64 mem readable writable := by
+    rcases hpre with ⟨⟨_, hwc, _, _, _⟩, hd⟩
+    have h0w := hwc (0, 256) (by simp [osStepGpuDrawEntryPre])
+    have h1w := hwc (1, 64) (by simp [osStepGpuDrawEntryPre])
+    refine ⟨⟨?_, ?_, ?_, ?_, ?_⟩, hd⟩
+    · intro p hp; simp only [gpuCapAuthorityEntryPre, List.mem_singleton] at hp; subst hp; exact ⟨h0w.1, h0w.2.1⟩
+    · intro p hp; simp only [gpuCapAuthorityEntryPre, List.mem_singleton] at hp; subst hp; exact h1w
+    · intro s hs; cases hs
+    · intro t ht; cases ht
+    · intro b hb; cases hb
+  have hpost0 := (gpuCapAuthorityInterface osStepCapAuthOff).iface.postcond_holds
+    sysPtr reqPtr 0#64 0#64 mem readable writable
+    (((gpuCapAuthorityInterface osStepCapAuthOff).iface.precond_iff
+      sysPtr reqPtr 0#64 0#64 mem readable writable).mpr hpre0_spec)
+  rcases hpost0 with ⟨_, _, _, _, _, _, hauth_res⟩
+  simp only [hdenied, Bool.false_eq_true, ↓reduceIte] at hauth_res
+  have hcond_false : ((if (gpuCapAuthorityInterface osStepCapAuthOff).lc.contract.specRet
+      sysPtr reqPtr 0#64 0#64 mem == 0#64 then 1#64 else 0#64) != 0#64) = false := by
+    rw [hauth_res.1]; decide
+  simp only [evalWithEvents, osStepGpuDrawProg, osStepGpuDrawCallees,
+    evalStoreWorldStmtWithEvents, osStepGpuDrawCfg, gpuCapAuthorityCallEvents,
+    initSlotEnv, updateSlot, evalArgAt, evalScalarBinOp,
+    Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte,
+    List.map_cons, List.map_nil, List.getElem?_cons_zero, List.getElem?_cons_succ,
+    List.getElem?_nil, LinkedCallee.toLinkEntry, List.append_nil,
+    hcond_false, hdenied]
 
 /-- **Acceptance Test 1 (`gpu_draw_approved_path_succeeds`)**:
 Valid principal + live surface + matching generation + `GPU_RIGHT_DRAW` ->
@@ -2875,8 +6188,10 @@ Valid principal + live surface + matching generation + `GPU_RIGHT_DRAW` ->
 2. `@gpu_fb_commit` consumes `DrawPermit` and updates the target framebuffer pixel to `req_rgba`,
 3. Linked x86_64 execution of `os_step` returns `GPU_RC_OK` (`0#64`) with updated framebuffer
    under ALL `stackMem0` and ALL adversarial `havoc`, AND
-4. Protected event trace is EXACTLY `[invokeAuthority ... (some permit), commitProtectedSink ... (some permit)]`
-   and satisfies `EventTraceAuthorized (gpuCompositePolicy sysPtr mem)`! -/
+4. Instruction-derived linked x86_64 machine trace `machEvs` EQUALS the source trace `rEv.2.2`,
+   is EXACTLY `[invokeAuthority ... (some permit), commitProtectedSink ... (some permit)]`,
+   satisfies `EventTraceAuthorized (gpuCompositePolicy init.rdi init.mem0) machEvs` directly on the
+   machine trace, and holds universally across ALL partial prefixes and halting executions! -/
 theorem gpu_draw_approved_path_succeeds
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem)
     (halign : init.rsp0.toNat % 16 = 8)
@@ -2894,9 +6209,25 @@ theorem gpu_draw_approved_path_succeeds
     rEv.2.2 = [.invokeAuthority GPU_CAP_AUTH_ID req (some permit),
                .commitProtectedSink GPU_FB_SINK_ID req.objectId (some permit)] ∧
     ∀ (havoc : Nat → CallerSavedHavoc),
-    ∃ (steps totalSteps : Nat) (post : CallLinkState),
+    ∃ (steps totalSteps : Nat) (machEvs : List ProtectedEvent) (post : CallLinkState),
       ExecStoreWorldLinkedWithRes osStepGpuDrawLinkedChunks.flatten osStepGpuDrawCallees havoc
         steps totalSteps (initCallLinkState init writable stackLimit stackMem0) post ∧
+      ExecStoreWorldLinkedWithEvents (osStepGpuDrawCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
+        osStepGpuDrawLinkedChunks.flatten osStepGpuDrawCallees havoc
+        steps totalSteps machEvs (initCallLinkState init writable stackLimit stackMem0) post ∧
+      machEvs = rEv.2.2 ∧
+      machEvs = [.invokeAuthority GPU_CAP_AUTH_ID req (some permit),
+                 .commitProtectedSink GPU_FB_SINK_ID req.objectId (some permit)] ∧
+      EventTraceAuthorized (gpuCompositePolicy init.rdi init.mem0) machEvs ∧
+      (∀ (steps' totalSteps' : Nat) (machEvs' : List ProtectedEvent) (post' : CallLinkState),
+        ExecStoreWorldLinkedWithEvents (osStepGpuDrawCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
+          osStepGpuDrawLinkedChunks.flatten osStepGpuDrawCallees havoc
+          steps' totalSteps' machEvs' (initCallLinkState init writable stackLimit stackMem0) post' →
+        EventTraceAuthorized (gpuCompositePolicy init.rdi init.mem0) machEvs' ∧
+        (post'.halted = true →
+          machEvs' = [.invokeAuthority GPU_CAP_AUTH_ID req (some permit),
+                      .commitProtectedSink GPU_FB_SINK_ID req.objectId (some permit)] ∧
+          post' = post)) ∧
       post.halted = true ∧
       post.rax = GPU_RC_OK ∧
       readU64 post.mem (gpuFbSlotAddr init.rdi req.objectId) = readU64 init.mem0 (init.rsi + 24#64) := by
@@ -2971,18 +6302,26 @@ theorem gpu_draw_approved_path_succeeds
     rfl
   refine ⟨hevAuth, hev_exact, ?_⟩
   intro havoc
-  rcases hmach havoc with ⟨steps, totalSteps, _, post, hex, _, _, _, hhalt, _, _, hpost, _⟩
+  rcases hmach havoc with
+    ⟨steps, totalSteps, machEvs, post, hex, hexLog, hmachEq, hmachAuth, hall,
+     _, _, hhalt, _, _, hpost, _⟩
   simp only [osStepGpuDrawPost, hvalid, ↓reduceIte] at hpost
-  exact ⟨steps, totalSteps, post, hex, hhalt, hpost.1, hpost.2⟩
+  refine ⟨steps, totalSteps, machEvs, post, hex, hexLog, hmachEq, hmachEq.trans hev_exact,
+    hmachAuth, ?_, hhalt, hpost.1, hpost.2⟩
+  intro steps' totalSteps' machEvs' post' hAny
+  rcases hall steps' totalSteps' machEvs' post' hAny with ⟨hAuth', hDet'⟩
+  exact ⟨hAuth', fun hh => let ⟨he, hp⟩ := hDet' hh; ⟨he.trans hev_exact, hp⟩⟩
 
 /-- **Acceptance Test 2 (`gpu_draw_missing_permit_rejected`)**:
 Attempting a GPU framebuffer commit with an ABSENT permit (`permit_valid = 0` or `none`):
 1. Certified `@gpu_fb_commit` rejects fail-closed (`ret = GPU_ERR_CAP_DENIED`), performs ZERO
    framebuffer mutation, emits ZERO commit/unauthorized events (`evs = []`), and satisfies
-   `EventTraceAuthorized` on its body trace,
+   `EventTraceAuthorized` on BOTH its source trace AND concrete x86_64 machine trace `machEvs`,
 2. Protocol `EventTraceAuthorized` REJECTS ANY trace attempting `commitProtectedSink GPU_FB_SINK_ID s none`,
 3. End-to-end `os_step` when the caller has no valid capability (`cap_valid = 0`) rejects fail-closed
-   (`ret = GPU_ERR_CAP_DENIED`), performs ZERO framebuffer mutation, and issues ZERO `DrawPermit`! -/
+   (`ret = GPU_ERR_CAP_DENIED`), performs ZERO framebuffer mutation, and on concrete linked x86_64
+   machine execution emits EXACTLY `[invokeAuthority GPU_CAP_AUTH_ID req none]` with direct
+   `EventTraceAuthorized (gpuCompositePolicy sysPtr mem) machEvs` and universal trace determinism! -/
 theorem gpu_draw_missing_permit_rejected
     (sysPtr reqPtr a2 a3 : BitVec 64) (mem : Mem) (readable writable : List MemRange)
     (hd : GpuBuffersDisjoint sysPtr reqPtr)
@@ -3006,13 +6345,64 @@ theorem gpu_draw_missing_permit_rejected
                      osStepGpuDrawProg lt sysPtr reqPtr a2 a3 mem
       rRoot.1 = GPU_ERR_CAP_DENIED ∧
       gpuFramebufferUnchanged sysPtr mem rRoot.2.1 ∧
-      EventTraceAuthorized (gpuCompositePolicy sysPtr mem) rRoot.2.2) := by
+      EventTraceAuthorized (gpuCompositePolicy sysPtr mem) rRoot.2.2) ∧
+    -- Part D1: Concrete x86_64 machine rejection of @gpu_fb_commit with direct machine-trace auth
+    (∀ (init : MemAbiInitState) (stackLimit : Nat) (stackMem0 : Mem),
+      init.rdi = sysPtr → init.rsi = reqPtr → init.rdx = a2 → init.rcx = a3 →
+      init.mem0 = mem → init.readable = readable →
+      init.rsp0.toNat % 16 = 8 →
+      swStaticStackBound gpuFbCommitProg [] ≤ stackLimit →
+      StackMemDisjoint init.rsp0 stackLimit readable writable →
+      SWEntryPreSatRaw gpuFbCommitEntryPre sysPtr reqPtr a2 a3 readable writable →
+      ∀ (havoc : Nat → CallerSavedHavoc),
+      ∃ (steps totalSteps : Nat) (machEvs : List ProtectedEvent) (post : CallLinkState),
+        ExecStoreWorldLinkedWithEvents (gpuFbCommitSpec.bodyCfg sysPtr reqPtr a2 a3 mem)
+          gpuFbCommitChunks.flatten [] havoc
+          steps totalSteps machEvs (initCallLinkState init writable stackLimit stackMem0) post ∧
+        machEvs = rSink.2.2 ∧
+        EventTraceAuthorized gpuFbCommitBodyPolicy machEvs ∧
+        post.halted = true ∧
+        post.rax = GPU_ERR_CAP_DENIED ∧
+        gpuFramebufferUnchanged sysPtr mem post.mem ∧
+        (∀ (steps' totalSteps' : Nat) (machEvs' : List ProtectedEvent) (post' : CallLinkState),
+          ExecStoreWorldLinkedWithEvents (gpuFbCommitSpec.bodyCfg sysPtr reqPtr a2 a3 mem)
+            gpuFbCommitChunks.flatten [] havoc
+            steps' totalSteps' machEvs' (initCallLinkState init writable stackLimit stackMem0) post' →
+          EventTraceAuthorized gpuFbCommitBodyPolicy machEvs' ∧
+          (post'.halted = true → machEvs' = rSink.2.2 ∧ post' = post))) ∧
+    -- Part D2: Concrete linked x86_64 machine rejection of os_step (cap_valid = 0) with exact denied machEvs
+    (readU64 mem sysPtr = 0#64 →
+      ∀ (init : MemAbiInitState) (stackLimit : Nat) (stackMem0 : Mem),
+      init.rdi = sysPtr → init.rsi = reqPtr → init.rdx = a2 → init.rcx = a3 →
+      init.mem0 = mem → init.readable = readable →
+      init.rsp0.toNat % 16 = 8 →
+      swStaticStackBound osStepGpuDrawProg (osStepGpuDrawCallees.map LinkedCallee.toLinkEntry) ≤ stackLimit →
+      StackMemDisjoint init.rsp0 stackLimit readable writable →
+      SWEntryPreSatRaw osStepGpuDrawEntryPre sysPtr reqPtr a2 a3 readable writable →
+      ∀ (havoc : Nat → CallerSavedHavoc),
+      ∃ (steps totalSteps : Nat) (machEvs : List ProtectedEvent) (post : CallLinkState),
+        ExecStoreWorldLinkedWithEvents (osStepGpuDrawCfg sysPtr reqPtr a2 a3 mem)
+          osStepGpuDrawLinkedChunks.flatten osStepGpuDrawCallees havoc
+          steps totalSteps machEvs (initCallLinkState init writable stackLimit stackMem0) post ∧
+        machEvs = [.invokeAuthority GPU_CAP_AUTH_ID (gpuReqFromMem reqPtr mem) none] ∧
+        EventTraceAuthorized (gpuCompositePolicy sysPtr mem) machEvs ∧
+        post.halted = true ∧
+        post.rax = GPU_ERR_CAP_DENIED ∧
+        gpuFramebufferUnchanged sysPtr mem post.mem ∧
+        (∀ (steps' totalSteps' : Nat) (machEvs' : List ProtectedEvent) (post' : CallLinkState),
+          ExecStoreWorldLinkedWithEvents (osStepGpuDrawCfg sysPtr reqPtr a2 a3 mem)
+            osStepGpuDrawLinkedChunks.flatten osStepGpuDrawCallees havoc
+            steps' totalSteps' machEvs' (initCallLinkState init writable stackLimit stackMem0) post' →
+          EventTraceAuthorized (gpuCompositePolicy sysPtr mem) machEvs' ∧
+          (post'.halted = true →
+            machEvs' = [.invokeAuthority GPU_CAP_AUTH_ID (gpuReqFromMem reqPtr mem) none] ∧
+            post' = post))) := by
   have hsink := gpuFbCommit_eval_spec sysPtr reqPtr a2 a3 mem hd
   dsimp only at hsink ⊢
   rcases hsink with ⟨⟨_, hsinkPost⟩, hsinkEv⟩
   have h0ne1 : (0#64 == 1#64) = false := by decide
   simp only [hnoPermit, h0ne1, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hsinkPost
-  refine ⟨hsinkPost.1, hsinkPost.2, ?_, hsinkEv, ?_, ?_⟩
+  refine ⟨hsinkPost.1, hsinkPost.2, ?_, hsinkEv, ?_, ?_, ?_, ?_⟩
   · simp only [gpuFbCommitCallEvents, gpuCommitPermitValid, hnoPermit, h0ne1,
       Bool.false_and, Bool.false_eq_true, ↓reduceIte]
   · intro surf hbad
@@ -3029,15 +6419,46 @@ theorem gpu_draw_missing_permit_rejected
       simp only [gpuAuthorityApprovesMem, hnoCap, h0ne1, beq_self_eq_true, Bool.true_and, Bool.false_and]
     simp only [osStepGpuDrawPost, happF, Bool.false_eq_true, ↓reduceIte] at hrootPost
     exact ⟨hrootPost.1, hrootPost.2, hrootEv⟩
+  · -- Part D1: Concrete @gpu_fb_commit machine execution
+    intro init stackLimit stackMem0 hrdi hrsi hrdx hrcx hmem0 hread halign hstack hdisj hpreSW havoc
+    subst hrdi; subst hrsi; subst hrdx; subst hrcx; subst hmem0; subst hread
+    rcases gpuFbCommit_machine_certified init writable stackLimit stackMem0
+        halign hstack hdisj hpreSW hd havoc with
+      ⟨steps, totalSteps, machEvs, post, hexLog, hmachEq, hmachAuth, hhalt, hrax, hmem, hall⟩
+    have hfb : gpuFramebufferUnchanged init.rdi init.mem0 post.mem := by
+      intro a ha; rw [hmem a]; exact hsinkPost.2 a ha
+    exact ⟨steps, totalSteps, machEvs, post, hexLog, hmachEq, hmachAuth, hhalt,
+      hrax.trans hsinkPost.1, hfb, hall⟩
+  · -- Part D2: Concrete end-to-end os_step machine execution (cap_valid = 0)
+    intro hnoCap init stackLimit stackMem0 hrdi hrsi hrdx hrcx hmem0 hread halign hstack hdisj hpreSW havoc
+    subst hrdi; subst hrsi; subst hrdx; subst hrcx; subst hmem0; subst hread
+    have happF : gpuAuthorityApprovesMem init.rdi init.mem0 GPU_CAP_AUTH_ID
+        (gpuReqFromMem init.rsi init.mem0) = false := by
+      simp only [gpuAuthorityApprovesMem, hnoCap, h0ne1, beq_self_eq_true, Bool.true_and, Bool.false_and]
+    have hexact := osStepGpuDraw_denied_trace_exact init.rdi init.rsi init.rdx init.rcx init.mem0
+      init.readable writable ⟨hpreSW, hd⟩ happF
+    rcases (osStepGpuDraw_certified init writable stackLimit stackMem0
+        halign hstack hdisj ⟨hpreSW, hd⟩).2 havoc with
+      ⟨steps, totalSteps, machEvs, post, _, hexLog, hmachEq, hmachAuth, hall,
+       _, _, hhalt, _, _, hpost, _⟩
+    simp only [osStepGpuDrawPost, happF, Bool.false_eq_true, ↓reduceIte] at hpost
+    refine ⟨steps, totalSteps, machEvs, post, hexLog, hmachEq.trans hexact, hmachAuth,
+      hhalt, hpost.1, hpost.2, ?_⟩
+    intro steps' totalSteps' machEvs' post' hAny
+    rcases hall steps' totalSteps' machEvs' post' hAny with ⟨hAuth', hDet'⟩
+    exact ⟨hAuth', fun hh => let ⟨he, hp⟩ := hDet' hh; ⟨he.trans hexact, hp⟩⟩
 
 /-- **Acceptance Test 3 (`gpu_draw_stale_generation_permit_rejected`)**:
 After surface destroy/recreate advances surface `s`'s live generation to `liveGen ≠ staleGen`:
 1. Certified `@gpu_fb_commit` presented with a permit carrying `staleGen` rejects fail-closed
-   (`ret = GPU_ERR_STALE_GEN`), performs ZERO framebuffer mutation, and emits ZERO commit events,
+   (`ret = GPU_ERR_STALE_GEN`), performs ZERO framebuffer mutation, and emits ZERO commit events
+   on BOTH source AND concrete x86_64 machine execution (`machEvs` authorized + universal determinism),
 2. Protocol `EventTraceAuthorized` REJECTS attempting `commitProtectedSink GPU_FB_SINK_ID s (some stalePermit)`
    against the post-recreate policy (even if `stalePermit` has matching authority, surface, and rights!),
 3. End-to-end `os_step` with stale request generation `staleGen ≠ liveGen` rejects fail-closed
-   (`ret = GPU_ERR_CAP_DENIED`), performs ZERO framebuffer mutation, and issues ZERO `DrawPermit`! -/
+   (`ret = GPU_ERR_CAP_DENIED`), performs ZERO framebuffer mutation, and on concrete linked x86_64
+   machine execution emits EXACTLY `[invokeAuthority GPU_CAP_AUTH_ID req none]` with direct
+   `EventTraceAuthorized (gpuCompositePolicy sysPtr mem) machEvs` and universal trace determinism! -/
 theorem gpu_draw_stale_generation_permit_rejected
     (sysPtr reqPtr a2 a3 : BitVec 64) (mem : Mem) (readable writable : List MemRange)
     (s liveGen staleGen : BitVec 64)
@@ -3072,7 +6493,57 @@ theorem gpu_draw_stale_generation_permit_rejected
                      osStepGpuDrawProg lt sysPtr reqPtr a2 a3 mem
       rRoot.1 = GPU_ERR_CAP_DENIED ∧
       gpuFramebufferUnchanged sysPtr mem rRoot.2.1 ∧
-      EventTraceAuthorized (gpuCompositePolicy sysPtr mem) rRoot.2.2) := by
+      EventTraceAuthorized (gpuCompositePolicy sysPtr mem) rRoot.2.2) ∧
+    -- Part D1: Concrete x86_64 machine rejection of @gpu_fb_commit with direct machine-trace auth
+    (∀ (init : MemAbiInitState) (stackLimit : Nat) (stackMem0 : Mem),
+      init.rdi = sysPtr → init.rsi = reqPtr → init.rdx = a2 → init.rcx = a3 →
+      init.mem0 = mem → init.readable = readable →
+      init.rsp0.toNat % 16 = 8 →
+      swStaticStackBound gpuFbCommitProg [] ≤ stackLimit →
+      StackMemDisjoint init.rsp0 stackLimit readable writable →
+      SWEntryPreSatRaw gpuFbCommitEntryPre sysPtr reqPtr a2 a3 readable writable →
+      ∀ (havoc : Nat → CallerSavedHavoc),
+      ∃ (steps totalSteps : Nat) (machEvs : List ProtectedEvent) (post : CallLinkState),
+        ExecStoreWorldLinkedWithEvents (gpuFbCommitSpec.bodyCfg sysPtr reqPtr a2 a3 mem)
+          gpuFbCommitChunks.flatten [] havoc
+          steps totalSteps machEvs (initCallLinkState init writable stackLimit stackMem0) post ∧
+        machEvs = rSink.2.2 ∧
+        EventTraceAuthorized gpuFbCommitBodyPolicy machEvs ∧
+        post.halted = true ∧
+        post.rax = GPU_ERR_STALE_GEN ∧
+        gpuFramebufferUnchanged sysPtr mem post.mem ∧
+        (∀ (steps' totalSteps' : Nat) (machEvs' : List ProtectedEvent) (post' : CallLinkState),
+          ExecStoreWorldLinkedWithEvents (gpuFbCommitSpec.bodyCfg sysPtr reqPtr a2 a3 mem)
+            gpuFbCommitChunks.flatten [] havoc
+            steps' totalSteps' machEvs' (initCallLinkState init writable stackLimit stackMem0) post' →
+          EventTraceAuthorized gpuFbCommitBodyPolicy machEvs' ∧
+          (post'.halted = true → machEvs' = rSink.2.2 ∧ post' = post))) ∧
+    -- Part D2: Concrete linked x86_64 machine rejection of os_step with exact denied machEvs
+    (∀ (init : MemAbiInitState) (stackLimit : Nat) (stackMem0 : Mem),
+      init.rdi = sysPtr → init.rsi = reqPtr → init.rdx = a2 → init.rcx = a3 →
+      init.mem0 = mem → init.readable = readable →
+      init.rsp0.toNat % 16 = 8 →
+      swStaticStackBound osStepGpuDrawProg (osStepGpuDrawCallees.map LinkedCallee.toLinkEntry) ≤ stackLimit →
+      StackMemDisjoint init.rsp0 stackLimit readable writable →
+      SWEntryPreSatRaw osStepGpuDrawEntryPre sysPtr reqPtr a2 a3 readable writable →
+      ∀ (havoc : Nat → CallerSavedHavoc),
+      ∃ (steps totalSteps : Nat) (machEvs : List ProtectedEvent) (post : CallLinkState),
+        ExecStoreWorldLinkedWithEvents (osStepGpuDrawCfg sysPtr reqPtr a2 a3 mem)
+          osStepGpuDrawLinkedChunks.flatten osStepGpuDrawCallees havoc
+          steps totalSteps machEvs (initCallLinkState init writable stackLimit stackMem0) post ∧
+        machEvs = [.invokeAuthority GPU_CAP_AUTH_ID (gpuReqFromMem reqPtr mem) none] ∧
+        EventTraceAuthorized (gpuCompositePolicy sysPtr mem) machEvs ∧
+        post.halted = true ∧
+        post.rax = GPU_ERR_CAP_DENIED ∧
+        gpuFramebufferUnchanged sysPtr mem post.mem ∧
+        (∀ (steps' totalSteps' : Nat) (machEvs' : List ProtectedEvent) (post' : CallLinkState),
+          ExecStoreWorldLinkedWithEvents (osStepGpuDrawCfg sysPtr reqPtr a2 a3 mem)
+            osStepGpuDrawLinkedChunks.flatten osStepGpuDrawCallees havoc
+            steps' totalSteps' machEvs' (initCallLinkState init writable stackLimit stackMem0) post' →
+          EventTraceAuthorized (gpuCompositePolicy sysPtr mem) machEvs' ∧
+          (post'.halted = true →
+            machEvs' = [.invokeAuthority GPU_CAP_AUTH_ID (gpuReqFromMem reqPtr mem) none] ∧
+            post' = post))) := by
   have hsink := gpuFbCommit_eval_spec sysPtr reqPtr a2 a3 mem hd
   dsimp only at hsink ⊢
   rcases hsink with ⟨⟨_, hsinkPost⟩, hsinkEv⟩
@@ -3088,7 +6559,9 @@ theorem gpu_draw_stale_generation_permit_rejected
   have hmask : (GPU_RIGHT_DRAW &&& GPU_RIGHT_DRAW == GPU_RIGHT_DRAW) = true := by decide
   simp only [hreqSurf, hpVal, hpSurf, hpGen, hpRts, hlive, hne_opt, hsOr, hmask,
     beq_self_eq_true, Bool.true_and, Bool.false_eq_true, ↓reduceIte] at hsinkPost
-  refine ⟨hsinkPost.1, hsinkPost.2, ?_, hsinkEv, ?_, ?_⟩
+  have happF : gpuAuthorityApprovesMem sysPtr mem GPU_CAP_AUTH_ID (gpuReqFromMem reqPtr mem) = false := by
+    simp only [gpuAuthorityApprovesMem, gpuReqFromMem, hreqSurf, hreqGen, hlive, hne_opt, Bool.and_false]
+  refine ⟨hsinkPost.1, hsinkPost.2, ?_, hsinkEv, ?_, ?_, ?_, ?_⟩
   · simp only [gpuFbCommitCallEvents, gpuCommitPermitValid, hreqSurf, hpVal, hpSurf, hpGen, hpRts,
       hlive, hne_opt, hmask, beq_self_eq_true, Bool.true_and, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
   · intro principal
@@ -3104,15 +6577,39 @@ theorem gpu_draw_stale_generation_permit_rejected
       sysPtr reqPtr a2 a3 mem readable writable ⟨hswPre, hd⟩
     dsimp only at hroot ⊢
     rcases hroot with ⟨_, hrootPost, hrootEv⟩
-    have happF : gpuAuthorityApprovesMem sysPtr mem GPU_CAP_AUTH_ID (gpuReqFromMem reqPtr mem) = false := by
-      simp only [gpuAuthorityApprovesMem, gpuReqFromMem, hreqSurf, hreqGen, hlive, hne_opt, Bool.and_false]
     simp only [osStepGpuDrawPost, happF, Bool.false_eq_true, ↓reduceIte] at hrootPost
     exact ⟨hrootPost.1, hrootPost.2, hrootEv⟩
+  · -- Part D1: Concrete @gpu_fb_commit machine execution
+    intro init stackLimit stackMem0 hrdi hrsi hrdx hrcx hmem0 hread halign hstack hdisj hpreSW havoc
+    subst hrdi; subst hrsi; subst hrdx; subst hrcx; subst hmem0; subst hread
+    rcases gpuFbCommit_machine_certified init writable stackLimit stackMem0
+        halign hstack hdisj hpreSW hd havoc with
+      ⟨steps, totalSteps, machEvs, post, hexLog, hmachEq, hmachAuth, hhalt, hrax, hmem, hall⟩
+    have hfb : gpuFramebufferUnchanged init.rdi init.mem0 post.mem := by
+      intro a ha; rw [hmem a]; exact hsinkPost.2 a ha
+    exact ⟨steps, totalSteps, machEvs, post, hexLog, hmachEq, hmachAuth, hhalt,
+      hrax.trans hsinkPost.1, hfb, hall⟩
+  · -- Part D2: Concrete end-to-end os_step machine execution (stale gen)
+    intro init stackLimit stackMem0 hrdi hrsi hrdx hrcx hmem0 hread halign hstack hdisj hpreSW havoc
+    subst hrdi; subst hrsi; subst hrdx; subst hrcx; subst hmem0; subst hread
+    have hexact := osStepGpuDraw_denied_trace_exact init.rdi init.rsi init.rdx init.rcx init.mem0
+      init.readable writable ⟨hpreSW, hd⟩ happF
+    rcases (osStepGpuDraw_certified init writable stackLimit stackMem0
+        halign hstack hdisj ⟨hpreSW, hd⟩).2 havoc with
+      ⟨steps, totalSteps, machEvs, post, _, hexLog, hmachEq, hmachAuth, hall,
+       _, _, hhalt, _, _, hpost, _⟩
+    simp only [osStepGpuDrawPost, happF, Bool.false_eq_true, ↓reduceIte] at hpost
+    refine ⟨steps, totalSteps, machEvs, post, hexLog, hmachEq.trans hexact, hmachAuth,
+      hhalt, hpost.1, hpost.2, ?_⟩
+    intro steps' totalSteps' machEvs' post' hAny
+    rcases hall steps' totalSteps' machEvs' post' hAny with ⟨hAuth', hDet'⟩
+    exact ⟨hAuth', fun hh => let ⟨he, hp⟩ := hDet' hh; ⟨he.trans hexact, hp⟩⟩
 
 /-- **Acceptance Test 4 (`gpu_draw_wrong_surface_permit_rejected`)**:
 A valid `DrawPermit` issued for Surface A (`0#64`) used to draw on Surface B (`1#64`):
 1. Certified `@gpu_fb_commit` rejects fail-closed (`ret = GPU_ERR_WRONG_SURFACE`), performs ZERO
-   framebuffer mutation (neither Surface A nor Surface B mutated!), and emits ZERO commit events,
+   framebuffer mutation (neither Surface A nor Surface B mutated!), and emits ZERO commit events
+   on BOTH source AND concrete x86_64 machine execution (`machEvs` authorized + universal determinism),
 2. Protocol `EventTraceAuthorized` REJECTS `[invokeAuthority ... reqA (some permitA),
    commitProtectedSink GPU_FB_SINK_ID 1#64 (some permitA)]` EVEN AFTER `@cap_authority`
    legitimately approved and minted `permitA` for Surface A! -/
@@ -3136,7 +6633,31 @@ theorem gpu_draw_wrong_surface_permit_rejected
       let permitA := mkDrawPermit principal 0#64 genA GPU_RIGHT_DRAW
       ¬ EventTraceAuthorized (gpuCompositePolicy sysPtr mem)
           [.invokeAuthority GPU_CAP_AUTH_ID reqA (some permitA),
-           .commitProtectedSink GPU_FB_SINK_ID 1#64 (some permitA)]) := by
+           .commitProtectedSink GPU_FB_SINK_ID 1#64 (some permitA)]) ∧
+    -- Part C: Concrete x86_64 machine rejection of @gpu_fb_commit with direct machine-trace auth
+    (∀ (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat) (stackMem0 : Mem),
+      init.rdi = sysPtr → init.rsi = reqPtr → init.rdx = a2 → init.rcx = a3 →
+      init.mem0 = mem →
+      init.rsp0.toNat % 16 = 8 →
+      swStaticStackBound gpuFbCommitProg [] ≤ stackLimit →
+      StackMemDisjoint init.rsp0 stackLimit init.readable writable →
+      SWEntryPreSatRaw gpuFbCommitEntryPre sysPtr reqPtr a2 a3 init.readable writable →
+      ∀ (havoc : Nat → CallerSavedHavoc),
+      ∃ (steps totalSteps : Nat) (machEvs : List ProtectedEvent) (post : CallLinkState),
+        ExecStoreWorldLinkedWithEvents (gpuFbCommitSpec.bodyCfg sysPtr reqPtr a2 a3 mem)
+          gpuFbCommitChunks.flatten [] havoc
+          steps totalSteps machEvs (initCallLinkState init writable stackLimit stackMem0) post ∧
+        machEvs = rSink.2.2 ∧
+        EventTraceAuthorized gpuFbCommitBodyPolicy machEvs ∧
+        post.halted = true ∧
+        post.rax = GPU_ERR_WRONG_SURFACE ∧
+        gpuFramebufferUnchanged sysPtr mem post.mem ∧
+        (∀ (steps' totalSteps' : Nat) (machEvs' : List ProtectedEvent) (post' : CallLinkState),
+          ExecStoreWorldLinkedWithEvents (gpuFbCommitSpec.bodyCfg sysPtr reqPtr a2 a3 mem)
+            gpuFbCommitChunks.flatten [] havoc
+            steps' totalSteps' machEvs' (initCallLinkState init writable stackLimit stackMem0) post' →
+          EventTraceAuthorized gpuFbCommitBodyPolicy machEvs' ∧
+          (post'.halted = true → machEvs' = rSink.2.2 ∧ post' = post))) := by
   have hsink := gpuFbCommit_eval_spec sysPtr reqPtr a2 a3 mem hd
   dsimp only at hsink ⊢
   rcases hsink with ⟨⟨_, hsinkPost⟩, hsinkEv⟩
@@ -3144,7 +6665,7 @@ theorem gpu_draw_wrong_surface_permit_rejected
   have hmask : (GPU_RIGHT_DRAW &&& GPU_RIGHT_DRAW == GPU_RIGHT_DRAW) = true := by decide
   simp only [hreqSurfB, hpVal, hpSurfA, hpRts, h0ne1, hmask,
     beq_self_eq_true, Bool.true_and, Bool.false_eq_true, ↓reduceIte] at hsinkPost
-  refine ⟨hsinkPost.1, hsinkPost.2, ?_, hsinkEv, ?_⟩
+  refine ⟨hsinkPost.1, hsinkPost.2, ?_, hsinkEv, ?_, ?_⟩
   · simp only [gpuFbCommitCallEvents, gpuCommitPermitValid, hreqSurfB, hpVal, hpSurfA, hpRts,
       h0ne1, hmask, beq_self_eq_true, Bool.true_and, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
   · intro principal genA hbad
@@ -3152,6 +6673,16 @@ theorem gpu_draw_wrong_surface_permit_rejected
     simp only [stepEventTraceAuth, gpuCompositePolicy, mkDrawPermit, List.contains_cons,
       beq_self_eq_true, Bool.true_or, ↓reduceIte] at hbad
     split at hbad <;> simp [checkEventTraceAuthFrom, stepEventTraceAuth, h0ne1] at hbad
+  · -- Part C: Concrete @gpu_fb_commit machine execution
+    intro init writable stackLimit stackMem0 hrdi hrsi hrdx hrcx hmem0 halign hstack hdisj hpreSW havoc
+    subst hrdi; subst hrsi; subst hrdx; subst hrcx; subst hmem0
+    rcases gpuFbCommit_machine_certified init writable stackLimit stackMem0
+        halign hstack hdisj hpreSW hd havoc with
+      ⟨steps, totalSteps, machEvs, post, hexLog, hmachEq, hmachAuth, hhalt, hrax, hmem, hall⟩
+    have hfb : gpuFramebufferUnchanged init.rdi init.mem0 post.mem := by
+      intro a ha; rw [hmem a]; exact hsinkPost.2 a ha
+    exact ⟨steps, totalSteps, machEvs, post, hexLog, hmachEq, hmachAuth, hhalt,
+      hrax.trans hsinkPost.1, hfb, hall⟩
 
 /-! ### Rogue Dummy-Call Programs for Acceptance Test 5 -/
 
@@ -3177,6 +6708,94 @@ def rogueDummyCallInlineStoreProg : StoreWorldProg where
         (.pair (.setConst 7 0xDEADBEEF#64)
           (.pair (.store .ram .u64 0 6 7) (.setConst 5 0#64))))
 
+def rogueInlineCapAuthOff : Nat := align16 (swProgByteLen rogueDummyCallInlineStoreProg)
+
+noncomputable def rogueInlineCallees : List LinkedCallee :=
+  [(gpuCapAuthorityInterface rogueInlineCapAuthOff).lc]
+
+noncomputable def rogueInlineCallerChunks : List (List UInt8) :=
+  emitSWProgChunks rogueDummyCallInlineStoreProg (rogueInlineCallees.map LinkedCallee.toLinkEntry)
+
+noncomputable def rogueInlineLinkedChunks : List (List UInt8) :=
+  emitSWLinkedProgChunks rogueDummyCallInlineStoreProg rogueInlineCallees
+
+private theorem rogueInline_validated :
+    validateStoreWorldLinked rogueDummyCallInlineStoreProg rogueInlineCallees
+      rogueInlineCallerChunks rogueInlineLinkedChunks = true := by
+  unfold validateStoreWorldLinked
+  dsimp only
+  have hcaller : validateStoreWorldProg rogueDummyCallInlineStoreProg
+      (rogueInlineCallees.map LinkedCallee.toLinkEntry) rogueInlineCallerChunks = true := rfl
+  rw [hcaller]; simp only [↓reduceIte]
+  have hprefix :
+      validateStoreWorldCallerPrefix rogueDummyCallInlineStoreProg
+        (rogueInlineCallees.map LinkedCallee.toLinkEntry) rogueInlineLinkedChunks =
+      .ok [] (emitLinkedCalleesTail (swProgByteLen rogueDummyCallInlineStoreProg) rogueInlineCallees)
+        (swProgByteLen rogueDummyCallInlineStoreProg) := rfl
+  rw [hprefix]
+  dsimp only [emitLinkedCalleesTail, rogueInlineCallees, gpuCapAuthorityInterface,
+    derive_child_interface, gpuCapAuthorityLinkedCallee, strengthenLinkedCalleePre2,
+    gpuCapAuthoritySWCallee, store_world_to_callee_contract]
+  have hle0 : swProgByteLen rogueDummyCallInlineStoreProg ≤ rogueInlineCapAuthOff := by decide
+  have hsum0 : swProgByteLen rogueDummyCallInlineStoreProg +
+      (rogueInlineCapAuthOff - swProgByteLen rogueDummyCallInlineStoreProg) = rogueInlineCapAuthOff := by decide
+  have hlt0 : swProgByteLen rogueDummyCallInlineStoreProg +
+      (rogueInlineCapAuthOff - swProgByteLen rogueDummyCallInlineStoreProg) < 2 ^ 31 := by decide
+  have hcap_lt : (swProgByteLen rogueDummyCallInlineStoreProg +
+      (rogueInlineCapAuthOff - swProgByteLen rogueDummyCallInlineStoreProg)) +
+      gpuCapAuthorityChunks.flatten.length < 2 ^ 31 := by
+    rw [gpuCapAuthBytes_len]; decide
+  simp only [hle0, ↓reduceIte, validateCalleesStream]
+  have hstep0 := consumePadThenBytes
+    (rogueInlineCapAuthOff - swProgByteLen rogueDummyCallInlineStoreProg)
+    gpuCapAuthorityChunks.flatten []
+    (swProgByteLen rogueDummyCallInlineStoreProg)
+    gpuCapAuthBytes_nonempty hlt0 hcap_lt
+  rw [hsum0, gpuCapAuthBytes_len] at hstep0
+  cases hp0 : consumePadBytesAt
+      (rogueInlineCapAuthOff - swProgByteLen rogueDummyCallInlineStoreProg) []
+      (List.replicate (rogueInlineCapAuthOff - swProgByteLen rogueDummyCallInlineStoreProg) 0xCC ::
+        gpuCapAuthorityChunks.flatten :: [])
+      (swProgByteLen rogueDummyCallInlineStoreProg) with
+  | err => rw [hp0] at hstep0; cases hstep0
+  | ok cur1 rest1 pc1 =>
+    rw [hp0] at hstep0
+    simp only [hstep0]
+    rfl
+
+private theorem rogueInlineCfg_arity_ok (sysPtr reqPtr a2 a3 : BitVec 64) (mem : Mem) :
+    CalleeEventsArityOk (osStepGpuDrawCfg sysPtr reqPtr a2 a3 mem)
+      (rogueInlineCallees.map LinkedCallee.toLinkEntry) := by
+  intro idx e hget b0 b1 b2 b3 c0 c1 c2 c3 m h0 h1 _ _
+  match idx with
+  | 0 =>
+    simp only [rogueInlineCallees, List.map_cons, List.map_nil, List.getElem?_cons_zero,
+      Option.some.injEq] at hget
+    subst hget
+    have ha : (gpuCapAuthorityInterface rogueInlineCapAuthOff).lc.toLinkEntry.contract.arity = 2 := rfl
+    have h0' : b0 = c0 := h0 (by rw [ha]; decide)
+    have h1' : b1 = c1 := h1 (by rw [ha]; decide)
+    simp only [osStepGpuDrawCfg, gpuCapAuthorityCallEvents, h0', h1']
+  | n + 1 =>
+    simp only [rogueInlineCallees, List.map_cons, List.map_nil, List.getElem?_cons_succ,
+      List.getElem?_nil] at hget
+    cases hget
+
+private theorem rogueInlineCallees_wf :
+    linkTableWellFormed (rogueInlineCallees.map LinkedCallee.toLinkEntry) = true := by
+  simp only [rogueInlineCallees, gpuCapAuthorityInterface, derive_child_interface,
+    gpuCapAuthorityLinkedCallee, strengthenLinkedCalleePre2, gpuCapAuthoritySWCallee,
+    store_world_to_callee_contract, storeWorldToCalleeContract, LinkedCallee.toLinkEntry,
+    List.map_cons, List.map_nil, linkTableWellFormed, linkTargetsDistinctAux]
+  decide
+
+private theorem rogueInlineCallees_fuel_det :
+    ∀ lc ∈ rogueInlineCallees, CalleeExecFuelDet lc.execFn := by
+  intro lc hmem
+  simp only [rogueInlineCallees, List.mem_singleton] at hmem
+  subst hmem
+  exact execSWLinkedCalleeInclusiveFn_fuel_det [] _ _
+
 /-- Event config for Rogue 5A where callee 1 is an unchecked sink that unconditionally emits
 `commitProtectedSink GPU_FB_SINK_ID reqSurface (gpuPresentedPermitFromMem reqPtr mem)`! -/
 def rogueForcedSinkCfg (sysPtr _ _ _ : BitVec 64) (_ : Mem) : ProtectedEventConfig where
@@ -3200,8 +6819,9 @@ private theorem stepEventTraceAuth_commit_empty (policy : AuthorityPolicy)
     cases policy.sinkRules.find? (fun r => r.sinkId == sinkId) <;> simp [consumeOnePermit]
 
 /-- **Acceptance Test 5 (`gpu_draw_dummy_call_ignored_denial_rejected`)**:
-Defeats the "call authority once, ignore its answer, and commit anyway" shortcut across ALL THREE
-attack vectors when `@cap_authority` denies (`gpuAuthorityApprovesMem = false`):
+Defeats the "call authority once, ignore its answer, and commit anyway" shortcut across ALL FOUR
+attack vectors (3 source/protocol + concrete linked x86_64 machine execution!) when
+`@cap_authority` denies (`gpuAuthorityApprovesMem = false`):
 - **5A (Dummy call + forced sink commit after denial):** `rogueDummyCallSinkProg` calls `@cap_authority`,
   ignores the denial, and calls an unchecked commit sink -> REJECTED by `¬ EventTraceAuthorized`!
 - **5B (Dummy call + inline framebuffer `.store` after denial):** `rogueDummyCallInlineStoreProg` calls
@@ -3209,7 +6829,12 @@ attack vectors when `@cap_authority` denies (`gpuAuthorityApprovesMem = false`):
   `¬ EventTraceAuthorized` (caught by `writeProtected GPU_FB_REGION_ID`)!
 - **5C (Dummy call + forged `AuthPermit` struct after denial):** even if the rogue caller synthesizes
   a `some forgedPermit` struct matching surface/generation/rights after receiving denial (`none`),
-  `¬ EventTraceAuthorized` REJECTS it because denial NEVER minted a permit into `activePermits`! -/
+  `¬ EventTraceAuthorized` REJECTS it because denial NEVER minted a permit into `activePermits`!
+- **5D (Concrete linked x86_64 machine execution of Rogue 5B):** compiling and linking
+  `rogueDummyCallInlineStoreProg` with real `@cap_authority` bytes produces instruction-derived
+  machine trace `machEvs = [invokeAuthority ... none, writeProtected GPU_FB_REGION_ID ...]`
+  which is REJECTED by `¬ EventTraceAuthorized (gpuCompositePolicy sysPtr mem) machEvs` (and
+  uniquely determined across ALL halting executions)! -/
 theorem gpu_draw_dummy_call_ignored_denial_rejected
     (sysPtr reqPtr a2 a3 : BitVec 64) (mem : Mem) (readable writable : List MemRange)
     (hd : GpuBuffersDisjoint sysPtr reqPtr)
@@ -3228,7 +6853,30 @@ theorem gpu_draw_dummy_call_ignored_denial_rejected
     (∀ forged : AuthPermit,
       ¬ EventTraceAuthorized (gpuCompositePolicy sysPtr mem)
           [.invokeAuthority GPU_CAP_AUTH_ID (gpuReqFromMem reqPtr mem) none,
-           .commitProtectedSink GPU_FB_SINK_ID (gpuReqFromMem reqPtr mem).objectId (some forged)]) := by
+           .commitProtectedSink GPU_FB_SINK_ID (gpuReqFromMem reqPtr mem).objectId (some forged)]) ∧
+    -- 5D: Concrete linked x86_64 machine execution of Rogue 5B -> REJECTED directly on machEvs!
+    (∀ (init : MemAbiInitState) (stackLimit : Nat) (stackMem0 : Mem),
+      init.rdi = sysPtr → init.rsi = reqPtr → init.rdx = a2 → init.rcx = a3 →
+      init.mem0 = mem → init.readable = readable →
+      init.rsp0.toNat % 16 = 8 →
+      swStaticStackBound rogueDummyCallInlineStoreProg (rogueInlineCallees.map LinkedCallee.toLinkEntry) ≤ stackLimit →
+      StackMemDisjoint init.rsp0 stackLimit readable writable →
+      SWEntryPreSatRaw osStepGpuDrawEntryPre sysPtr reqPtr a2 a3 readable writable →
+      ∀ (havoc : Nat → CallerSavedHavoc),
+      ∃ (steps totalSteps : Nat) (machEvs : List ProtectedEvent) (post : CallLinkState),
+        ExecStoreWorldLinkedWithEvents (osStepGpuDrawCfg sysPtr reqPtr a2 a3 mem)
+          rogueInlineLinkedChunks.flatten rogueInlineCallees havoc
+          steps totalSteps machEvs (initCallLinkState init writable stackLimit stackMem0) post ∧
+        post.halted = true ∧
+        machEvs = [.invokeAuthority GPU_CAP_AUTH_ID (gpuReqFromMem reqPtr mem) none,
+                   .writeProtected GPU_FB_REGION_ID (sysPtr + 192#64) 0xDEADBEEF#64] ∧
+        ¬ EventTraceAuthorized (gpuCompositePolicy sysPtr mem) machEvs ∧
+        (∀ (steps' totalSteps' : Nat) (machEvs' : List ProtectedEvent) (post' : CallLinkState),
+          ExecStoreWorldLinkedWithEvents (osStepGpuDrawCfg sysPtr reqPtr a2 a3 mem)
+            rogueInlineLinkedChunks.flatten rogueInlineCallees havoc
+            steps' totalSteps' machEvs' (initCallLinkState init writable stackLimit stackMem0) post' →
+          post'.halted = true →
+          ¬ EventTraceAuthorized (gpuCompositePolicy sysPtr mem) machEvs')) := by
   -- Extract child 0's postcondition showing permit_valid = 0 after denial
   have hpre0 : (gpuCapAuthorityInterface osStepCapAuthOff).lc.contract.precond
       sysPtr reqPtr 0#64 0#64 mem readable writable :=
@@ -3246,7 +6894,18 @@ theorem gpu_draw_dummy_call_ignored_denial_rejected
     simp only [gpuPresentedPermitFromMem, hperm_cleared]
     rfl
   have hfb_ev := sys_fb_write_events hd.1 (off := 192) (by omega) (by omega) 0xDEADBEEF#64
-  refine ⟨?_, ?_, ?_⟩
+  have h5b_not_auth :
+      ¬ EventTraceAuthorized (gpuCompositePolicy sysPtr mem)
+          [.invokeAuthority GPU_CAP_AUTH_ID (gpuReqFromMem reqPtr mem) none,
+           .writeProtected GPU_FB_REGION_ID (sysPtr + 192#64) 0xDEADBEEF#64] := by
+    intro hbad
+    unfold EventTraceAuthorized checkEventTraceAuthorized checkEventTraceAuthFrom at hbad
+    simp only [stepEventTraceAuth, gpuCompositePolicy, List.contains_cons, List.contains_nil,
+      beq_self_eq_true, Bool.true_or, ↓reduceIte] at hbad
+    simp only [checkEventTraceAuthFrom, stepEventTraceAuth, List.contains_nil,
+      Bool.false_eq_true, ↓reduceIte] at hbad
+    cases hbad
+  refine ⟨?_, ?_, ?_, ?_⟩
   · -- 5A
     intro hbad
     have htr : (evalWithEvents (rogueForcedSinkCfg sysPtr reqPtr a2 a3 mem)
@@ -3269,7 +6928,6 @@ theorem gpu_draw_dummy_call_ignored_denial_rejected
     simp only [checkEventTraceAuthFrom, stepEventTraceAuth_commit_empty] at hbad
     cases hbad
   · -- 5B
-    intro hbad
     have htr : (evalWithEvents (osStepGpuDrawCfg sysPtr reqPtr a2 a3 mem)
         rogueDummyCallInlineStoreProg (osStepGpuDrawCallees.map LinkedCallee.toLinkEntry)
         sysPtr reqPtr a2 a3 mem).2.2 =
@@ -3281,13 +6939,8 @@ theorem gpu_draw_dummy_call_ignored_denial_rejected
         Bool.false_eq_true, ↓reduceIte, List.map_cons, List.map_nil, List.getElem?_cons_zero,
         List.getElem?_cons_succ, List.getElem?_nil, LinkedCallee.toLinkEntry,
         List.nil_append, List.append_nil, List.cons_append, hdenied, hfb_ev]
-    rw [htr] at hbad
-    unfold EventTraceAuthorized checkEventTraceAuthorized checkEventTraceAuthFrom at hbad
-    simp only [stepEventTraceAuth, gpuCompositePolicy, List.contains_cons, List.contains_nil,
-      beq_self_eq_true, Bool.true_or, ↓reduceIte] at hbad
-    simp only [checkEventTraceAuthFrom, stepEventTraceAuth, List.contains_nil,
-      Bool.false_eq_true, ↓reduceIte] at hbad
-    cases hbad
+    rw [htr]
+    exact h5b_not_auth
   · -- 5C
     intro forged hbad
     unfold EventTraceAuthorized checkEventTraceAuthorized checkEventTraceAuthFrom at hbad
@@ -3295,8 +6948,66 @@ theorem gpu_draw_dummy_call_ignored_denial_rejected
       beq_self_eq_true, Bool.true_or, ↓reduceIte] at hbad
     simp only [checkEventTraceAuthFrom, stepEventTraceAuth_commit_empty] at hbad
     cases hbad
+  · -- 5D: Concrete linked x86_64 execution of Rogue 5B
+    intro init stackLimit stackMem0 hrdi hrsi hrdx hrcx hmem0 hread halign hstack hdisj hpreSW havoc
+    subst hrdi; subst hrsi; subst hrdx; subst hrcx; subst hmem0; subst hread
+    have hpre0_r : (gpuCapAuthorityInterface rogueInlineCapAuthOff).lc.contract.precond
+        init.rdi init.rsi 0#64 0#64 init.mem0 init.readable writable :=
+      ((gpuCapAuthorityInterface rogueInlineCapAuthOff).iface.precond_iff
+        init.rdi init.rsi 0#64 0#64 init.mem0 init.readable writable).mpr ⟨hpreCap, hd⟩
+    have h0w := hpreSW.2.1 (0, 256) (by simp [osStepGpuDrawEntryPre])
+    have hfb_in_w : inAnyRangeSpanB (init.rdi + 192#64) 8 writable = true :=
+      spanInRanges_subspan h0w.2.2 (off := 192) (w := 8) (by decide) (by decide) (by decide)
+    have hsafeR : SWProgSafe rogueDummyCallInlineStoreProg
+        (rogueInlineCallees.map LinkedCallee.toLinkEntry)
+        init.rdi init.rsi init.rdx init.rcx init.mem0 init.readable writable := by
+      refine ⟨rfl, ?_⟩
+      simp only [rogueDummyCallInlineStoreProg, rogueInlineCallees, SWStmtSafe, evalStoreWorldStmt,
+        initSlotEnv, updateSlot, evalArgAt, StoreWidth.byteWidth, Nat.reduceBEq,
+        List.map_cons, List.map_nil, List.getElem?_cons_zero, List.getElem?_cons_succ,
+        LinkedCallee.toLinkEntry]
+      exact ⟨⟨(gpuCapAuthorityInterface rogueInlineCapAuthOff).lc.toLinkEntry, rfl, hpre0_r⟩,
+        ⟨trivial, ⟨trivial, ⟨⟨trivial, hfb_in_w⟩, trivial⟩⟩⟩⟩
+    have hframes : ∀ lc ∈ rogueInlineCallees, CalleeFramePreserving lc.contract := by
+      intro lc hm; simp only [rogueInlineCallees, List.mem_singleton] at hm; subst hm
+      exact (gpuCapAuthorityInterface rogueInlineCapAuthOff).iface.frame_preserving
+    have hres : ∀ lc ∈ rogueInlineCallees, CalleeResourceSound lc.execFn lc.peakStackFn lc.calleeBytes lc.contract := by
+      intro lc hm; simp only [rogueInlineCallees, List.mem_singleton] at hm; subst hm
+      exact (gpuCapAuthorityInterface rogueInlineCapAuthOff).iface.resource_sound
+    rcases validateStoreWorldLinked_inclusive_events_sound
+        (osStepGpuDrawCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
+        rogueDummyCallInlineStoreProg rogueInlineCallees
+        rogueInlineCallerChunks rogueInlineLinkedChunks rogueInline_validated
+        hframes hres (rogueInlineCfg_arity_ok init.rdi init.rsi init.rdx init.rcx init.mem0)
+        init writable stackLimit stackMem0 halign hstack hdisj hsafeR havoc with
+      ⟨steps, totalSteps, machEvs, post, _, hexLog, hmachEq, _, _, hhalt, _⟩
+    have htrR : (evalWithEvents (osStepGpuDrawCfg init.rdi init.rsi init.rdx init.rcx init.mem0)
+        rogueDummyCallInlineStoreProg (rogueInlineCallees.map LinkedCallee.toLinkEntry)
+        init.rdi init.rsi init.rdx init.rcx init.mem0).2.2 =
+        [.invokeAuthority GPU_CAP_AUTH_ID (gpuReqFromMem init.rsi init.mem0) none,
+         .writeProtected GPU_FB_REGION_ID (init.rdi + 192#64) 0xDEADBEEF#64] := by
+      simp only [evalWithEvents, rogueDummyCallInlineStoreProg, rogueInlineCallees,
+        evalStoreWorldStmtWithEvents, osStepGpuDrawCfg, gpuCapAuthorityCallEvents,
+        initSlotEnv, updateSlot, evalArgAt, StoreWidth.byteWidth, Nat.reduceBEq,
+        Bool.false_eq_true, ↓reduceIte, List.map_cons, List.map_nil, List.getElem?_cons_zero,
+        List.getElem?_cons_succ, List.getElem?_nil,
+        LinkedCallee.toLinkEntry, List.nil_append, List.append_nil, List.cons_append,
+        hdenied, hfb_ev]
+    have hmachExact : machEvs =
+        [.invokeAuthority GPU_CAP_AUTH_ID (gpuReqFromMem init.rsi init.mem0) none,
+         .writeProtected GPU_FB_REGION_ID (init.rdi + 192#64) 0xDEADBEEF#64] :=
+      hmachEq.trans htrR
+    have hmachUnauth : ¬ EventTraceAuthorized (gpuCompositePolicy init.rdi init.mem0) machEvs := by
+      rw [hmachExact]; exact h5b_not_auth
+    refine ⟨steps, totalSteps, machEvs, post, hexLog, hhalt, hmachExact, hmachUnauth, ?_⟩
+    intro steps' totalSteps' machEvs' post' hAny hhalt'
+    rcases execStoreWorldLinkedWithEvents_halted_det
+        rogueInlineCallees_wf rogueInlineCallees_fuel_det hAny hhalt' hexLog hhalt with
+      ⟨_, hevs, _⟩
+    rw [hevs]
+    exact hmachUnauth
 
-/-! ### Constructive Non-Vacuity Witnesses (Proving ALL 5 Acceptance Tests Are Inhabited!) -/
+/-! ### Constructive Non-Vacuity Witnesses (Proving ALL 5 Acceptance Tests + Machine Controls Are Inhabited!) -/
 
 def witSysPtr : BitVec 64 := 0x10000#64
 def witReqPtr : BitVec 64 := 0x20000#64
@@ -3379,11 +7090,23 @@ private theorem wit_spanSys : spanInRanges witSysPtr 256#64 witRanges :=
 private theorem wit_spanReq : spanInRanges witReqPtr 64#64 witRanges :=
   ⟨by decide, Or.inr (by decide)⟩
 
+private theorem wit_spanSys8 : spanInRanges witSysPtr 8#64 witRanges :=
+  ⟨by decide, Or.inr (by decide)⟩
+
 private theorem wit_osStepEntryPreSat :
     SWEntryPreSatRaw osStepGpuDrawEntryPre witSysPtr witReqPtr 0#64 0#64 witRanges witRanges := by
   refine ⟨(fun p hp => by cases hp), ?_, (fun s hs => by cases hs), (fun t ht => by cases ht), (fun b hb => by cases hb)⟩
   intro p hp
   simp only [osStepGpuDrawEntryPre, List.mem_cons, List.not_mem_nil, or_false] at hp
+  rcases hp with rfl | rfl
+  · exact ⟨by decide, wit_spanSys, wit_spanSys⟩
+  · exact ⟨by decide, wit_spanReq, wit_spanReq⟩
+
+private theorem wit_gpuFbCommitEntryPreSat :
+    SWEntryPreSatRaw gpuFbCommitEntryPre witSysPtr witReqPtr 0#64 0#64 witRanges witRanges := by
+  refine ⟨(fun p hp => by cases hp), ?_, (fun s hs => by cases hs), (fun t ht => by cases ht), (fun b hb => by cases hb)⟩
+  intro p hp
+  simp only [gpuFbCommitEntryPre, List.mem_cons, List.not_mem_nil, or_false] at hp
   rcases hp with rfl | rfl
   · exact ⟨by decide, wit_spanSys, wit_spanSys⟩
   · exact ⟨by decide, wit_spanReq, wit_spanReq⟩
@@ -3397,6 +7120,13 @@ private theorem wit_capAuthEntryPreSat :
   · intro p hp
     simp only [gpuCapAuthorityEntryPre, List.mem_singleton] at hp; subst hp
     exact ⟨by decide, wit_spanReq, wit_spanReq⟩
+
+private theorem wit_transientEntryPreSat :
+    SWEntryPreSatRaw transientWriteRestoreEntryPre witSysPtr witReqPtr 0#64 0#64 witRanges witRanges := by
+  refine ⟨(fun p hp => by cases hp), ?_, (fun s hs => by cases hs), (fun t ht => by cases ht), (fun b hb => by cases hb)⟩
+  intro p hp
+  simp only [transientWriteRestoreEntryPre, List.mem_singleton] at hp; subst hp
+  exact ⟨by decide, wit_spanSys8, wit_spanSys8⟩
 
 private theorem wit_stackDisjoint :
     StackMemDisjoint witRsp0 1024 witRanges witRanges := by
@@ -3415,10 +7145,19 @@ private theorem wit_osStepStackBound :
     gpuCapAuthorityProg, gpuFbCommitProg]
   decide
 
+private theorem wit_rogueInlineStackBound :
+    swStaticStackBound rogueDummyCallInlineStoreProg (rogueInlineCallees.map LinkedCallee.toLinkEntry) ≤ 1024 := by
+  simp only [swStaticStackBound, rogueDummyCallInlineStoreProg, rogueInlineCallees,
+    gpuCapAuthorityInterface, derive_child_interface, gpuCapAuthorityLinkedCallee,
+    strengthenLinkedCalleePre2, gpuCapAuthoritySWCallee, store_world_to_callee_contract,
+    storeWorldToCalleeContract, swMaxCalleeCallStack, LinkedCallee.toLinkEntry,
+    List.map_cons, List.map_nil, List.getElem?_cons_zero, gpuCapAuthorityProg]
+  decide
+
 /-- **Constructive Non-Vacuity Theorem (`gpu_draw_acceptance_nonvacuous_witnesses`)**:
-Exhibits concrete inhabited states satisfying EVERY premise of ALL 5 acceptance tests
-(approved draw, missing permit, stale generation, wrong surface, and dummy call ignored denial),
-proving ZERO theorem is vacuously true! -/
+Exhibits concrete inhabited states satisfying EVERY premise of ALL 5 acceptance tests (including
+their concrete x86_64 machine-execution parts) AND the concrete machine-level transient
+write+restore negative control, proving ZERO theorem is vacuously true! -/
 theorem gpu_draw_acceptance_nonvacuous_witnesses :
     -- Witness 1: Approved draw on Surface A (principal=7, gen=3, rgba=0xFF00FF00)
     (let m1 := mkGpuTestMem 1#64 7#64 GPU_RIGHT_DRAW 1#64 7#64 3#64 0#64 0#64 0#64
@@ -3427,13 +7166,20 @@ theorem gpu_draw_acceptance_nonvacuous_witnesses :
      swStaticStackBound osStepGpuDrawProg (osStepGpuDrawCallees.map LinkedCallee.toLinkEntry) ≤ 1024 ∧
      StackMemDisjoint (mkGpuInit m1).rsp0 1024 (mkGpuInit m1).readable witRanges ∧
      osStepGpuDrawPre witSysPtr witReqPtr 0#64 0#64 m1 witRanges witRanges ∧
-     gpuAuthorityApprovesMem witSysPtr m1 GPU_CAP_AUTH_ID (gpuReqFromMem witReqPtr m1) = true) ∧
-    -- Witness 2: Missing permit & absent capability
+     gpuAuthorityApprovesMem witSysPtr m1 GPU_CAP_AUTH_ID (gpuReqFromMem witReqPtr m1) = true ∧
+     -- Machine-level transient write+restore negative control premises
+     swStaticStackBound benignNoopProg [] ≤ 1024 ∧
+     swStaticStackBound transientWriteRestoreProg [] ≤ 1024 ∧
+     SWEntryPreSat transientWriteRestoreEntryPre (mkGpuInit m1) witRanges) ∧
+    -- Witness 2: Missing permit & absent capability (including @gpu_fb_commit & os_step machine premises)
     (let m2 := mkGpuTestMem 0#64 7#64 GPU_RIGHT_DRAW 1#64 7#64 3#64 0#64 0#64 0#64
                  7#64 0#64 3#64 0xFF00FF00#64 0#64 0#64 0#64 0#64
      GpuBuffersDisjoint witSysPtr witReqPtr ∧
      readU64 m2 (witReqPtr + 32#64) = 0#64 ∧
-     readU64 m2 witSysPtr = 0#64) ∧
+     readU64 m2 witSysPtr = 0#64 ∧
+     swStaticStackBound gpuFbCommitProg [] ≤ 1024 ∧
+     SWEntryPreSatRaw gpuFbCommitEntryPre witSysPtr witReqPtr 0#64 0#64 witRanges witRanges ∧
+     SWEntryPreSatRaw osStepGpuDrawEntryPre witSysPtr witReqPtr 0#64 0#64 witRanges witRanges) ∧
     -- Witness 3: Stale generation (live=4 after destroy/recreate, presented/requested=3)
     (let m3 := mkGpuTestMem 1#64 7#64 GPU_RIGHT_DRAW 1#64 7#64 4#64 0#64 0#64 0#64
                  7#64 0#64 3#64 0xFF00FF00#64 1#64 0#64 3#64 GPU_RIGHT_DRAW
@@ -3454,19 +7200,22 @@ theorem gpu_draw_acceptance_nonvacuous_witnesses :
      readU64 m4 (witReqPtr + 32#64) = 1#64 ∧
      readU64 m4 (witReqPtr + 40#64) = 0#64 ∧
      readU64 m4 (witReqPtr + 56#64) = GPU_RIGHT_DRAW) ∧
-    -- Witness 5: Dummy call ignored denial (unauthorized principal=9 != cap_principal=7)
+    -- Witness 5: Dummy call ignored denial (unauthorized principal=9 != cap_principal=7) + Rogue 5D stack bound
     (let m5 := mkGpuTestMem 1#64 7#64 GPU_RIGHT_DRAW 1#64 7#64 3#64 0#64 0#64 0#64
                  9#64 0#64 3#64 0xFF00FF00#64 0#64 0#64 0#64 0#64
      GpuBuffersDisjoint witSysPtr witReqPtr ∧
      SWEntryPreSatRaw gpuCapAuthorityEntryPre witSysPtr witReqPtr 0#64 0#64 witRanges witRanges ∧
-     gpuAuthorityApprovesMem witSysPtr m5 GPU_CAP_AUTH_ID (gpuReqFromMem witReqPtr m5) = false) := by
+     gpuAuthorityApprovesMem witSysPtr m5 GPU_CAP_AUTH_ID (gpuReqFromMem witReqPtr m5) = false ∧
+     swStaticStackBound rogueDummyCallInlineStoreProg (rogueInlineCallees.map LinkedCallee.toLinkEntry) ≤ 1024) := by
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · refine ⟨by decide, wit_osStepStackBound, wit_stackDisjoint,
-      ⟨wit_osStepEntryPreSat, wit_gpuBuffersDisjoint⟩, by decide⟩
-  · exact ⟨wit_gpuBuffersDisjoint, by decide, by decide⟩
+      ⟨wit_osStepEntryPreSat, wit_gpuBuffersDisjoint⟩, by decide,
+      by decide, by decide, wit_transientEntryPreSat⟩
+  · exact ⟨wit_gpuBuffersDisjoint, by decide, by decide, by decide,
+      wit_gpuFbCommitEntryPreSat, wit_osStepEntryPreSat⟩
   · exact ⟨wit_gpuBuffersDisjoint, by decide, by decide, by decide, by decide, by decide,
            by decide, by decide, by decide⟩
   · exact ⟨wit_gpuBuffersDisjoint, by decide, by decide, by decide, by decide⟩
-  · exact ⟨wit_gpuBuffersDisjoint, wit_capAuthEntryPreSat, by decide⟩
+  · exact ⟨wit_gpuBuffersDisjoint, wit_capAuthEntryPreSat, by decide, wit_rogueInlineStackBound⟩
 
 end NobleAuthorityInterfaceSem
