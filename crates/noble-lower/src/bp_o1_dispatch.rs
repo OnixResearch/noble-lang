@@ -64,6 +64,7 @@ pub const E_SLOT_NOT_FOUND: &str = "E_SLOT_NOT_FOUND";
 pub const E_SLOT_OUT_OF_BOUNDS: &str = "E_SLOT_OUT_OF_BOUNDS";
 pub const E_SLOT_HASH_MISMATCH: &str = "E_SLOT_HASH_MISMATCH";
 pub const E_SLOT_OFFSET_MISMATCH: &str = "E_SLOT_OFFSET_MISMATCH";
+pub const E_SLOT_IMAGE_MISMATCH: &str = "E_SLOT_IMAGE_MISMATCH";
 pub const E_SLOT_IMAGE_RANGE_OOB: &str = "E_SLOT_IMAGE_RANGE_OOB";
 pub const E_SLOT_SUBSUMPTION_VIOLATION: &str = "E_SLOT_SUBSUMPTION_VIOLATION";
 pub const E_SLOT_REL32_OVERFLOW: &str = "E_SLOT_REL32_OVERFLOW";
@@ -1195,22 +1196,78 @@ fn encode_direct_call_stub(
     Ok([0xE8, disp[0], disp[1], disp[2], disp[3], 0xC3, 0xCC, 0xCC])
 }
 
-/// Deterministic, read-only W^X, zero-symbol $O(1)$ BLAKE3 Contract-Slot Dispatch Table.
+/// Private-constructor handle proving that a dispatch slot's emitted `0xE8 rel32` stub
+/// resolves to a verified [`VerifiedImageRange`] inside a specific [`VerifiedExecutableImage`]
+/// instance and generation. Intentionally does NOT derive `Deserialize`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedDispatchEntry {
+    image_blake3: [u8; 32],
+    image_generation: u64,
+    range: VerifiedImageRange,
+    cert: ImplCert,
+}
+
+impl AdmittedDispatchEntry {
+    pub fn image_blake3(&self) -> [u8; 32] {
+        self.image_blake3
+    }
+
+    pub fn image_generation(&self) -> u64 {
+        self.image_generation
+    }
+
+    pub fn range(&self) -> &VerifiedImageRange {
+        &self.range
+    }
+
+    pub fn cert(&self) -> &ImplCert {
+        &self.cert
+    }
+}
+
+/// Deterministic, read-only W^X, zero-symbol $O(1)$ BLAKE3 Contract-Slot Dispatch Table
+/// bound to a specific [`VerifiedExecutableImage`] instance and generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractSlotTable {
+    bound_image_blake3: [u8; 32],
+    image_generation: u64,
     stub_base_offset: u32,
     slots: Vec<SlotEntry>,
     contract_to_slot: BTreeMap<[u8; 32], u16>,
 }
 
 impl ContractSlotTable {
-    /// Create a new empty dispatch table rooted at `stub_base_offset` in the RX image.
-    pub fn new(stub_base_offset: u32) -> Self {
-        Self {
+    /// Create a new empty dispatch table bound to `image` and `image_generation`, rooted at
+    /// `stub_base_offset` inside that image. Fails closed if `stub_base_offset` is out of bounds.
+    pub fn for_image(
+        image: &VerifiedExecutableImage,
+        image_generation: u64,
+        stub_base_offset: u32,
+    ) -> Result<Self, BpDispatchError> {
+        if (stub_base_offset as usize) >= image.len() {
+            return Err(BpDispatchError::new(
+                E_SLOT_IMAGE_RANGE_OOB,
+                format!(
+                    "stub_base_offset 0x{stub_base_offset:x} out of bounds for image len 0x{:x}",
+                    image.len()
+                ),
+            ));
+        }
+        Ok(Self {
+            bound_image_blake3: image.image_blake3(),
+            image_generation,
             stub_base_offset,
             slots: Vec::new(),
             contract_to_slot: BTreeMap::new(),
-        }
+        })
+    }
+
+    pub fn bound_image_blake3(&self) -> [u8; 32] {
+        self.bound_image_blake3
+    }
+
+    pub fn image_generation(&self) -> u64 {
+        self.image_generation
     }
 
     pub fn len(&self) -> usize {
@@ -1222,12 +1279,19 @@ impl ContractSlotTable {
     }
 
     /// Register a verified `ImplCert` + bound [`VerifiedImageRange`] at load time, returning its
-    /// fixed `u16` slot.
+    /// fixed `u16` slot. Fails closed with `E_SLOT_IMAGE_MISMATCH` if `range` comes from a
+    /// different image than the one this table is bound to.
     pub fn register_slot(
         &mut self,
         cert: ImplCert,
         range: &VerifiedImageRange,
     ) -> Result<u16, BpDispatchError> {
+        if range.image_blake3() != self.bound_image_blake3 {
+            return Err(BpDispatchError::new(
+                E_SLOT_IMAGE_MISMATCH,
+                "VerifiedImageRange does not belong to this ContractSlotTable's bound image",
+            ));
+        }
         if self.slots.len() >= MAX_SLOTS {
             return Err(BpDispatchError::new(
                 E_SLOT_TABLE_FULL,
@@ -1280,15 +1344,22 @@ impl ContractSlotTable {
     }
 
     /// Atomically hot-swap `slot` with `new_cert` + bound `new_range` after verifying:
-    /// 1. Exact `code_offset`, `code_len`, `code_blake3`, and canonical `impl_cert_blake3`
+    /// 1. `new_range.image_blake3() == self.bound_image_blake3` (`E_SLOT_IMAGE_MISMATCH`),
+    /// 2. Exact `code_offset`, `code_len`, `code_blake3`, and canonical `impl_cert_blake3`
     ///    against the immutable `VerifiedImageRange` (`E_SLOT_OFFSET_MISMATCH` / `E_SLOT_HASH_MISMATCH`), and
-    /// 2. Directional contract subsumption `c_new ⊑ c_old` (`E_SLOT_SUBSUMPTION_VIOLATION`).
+    /// 3. Directional contract subsumption `c_new ⊑ c_old` (`E_SLOT_SUBSUMPTION_VIOLATION`).
     pub fn hot_swap_slot(
         &mut self,
         slot: u16,
         new_cert: ImplCert,
         new_range: &VerifiedImageRange,
     ) -> Result<HotSwapReceipt, BpDispatchError> {
+        if new_range.image_blake3() != self.bound_image_blake3 {
+            return Err(BpDispatchError::new(
+                E_SLOT_IMAGE_MISMATCH,
+                "hot-swap VerifiedImageRange does not belong to this ContractSlotTable's bound image",
+            ));
+        }
         let idx = slot as usize;
         if idx >= self.slots.len() {
             return Err(BpDispatchError::new(
@@ -1338,9 +1409,69 @@ impl ContractSlotTable {
         })
     }
 
+    /// Verify that `slot_index`'s emitted `0xE8 rel32` stub resolves to `range.offset()` inside
+    /// `image` and that `image` matches this table's bound image instance.
+    pub fn verify_stub_resolution(
+        &self,
+        slot_index: u16,
+        image: &VerifiedExecutableImage,
+    ) -> Result<AdmittedDispatchEntry, BpDispatchError> {
+        if image.image_blake3() != self.bound_image_blake3 {
+            return Err(BpDispatchError::new(
+                E_SLOT_IMAGE_MISMATCH,
+                "verify_stub_resolution image does not match ContractSlotTable bound image",
+            ));
+        }
+        let entry = self.dispatch_slot(slot_index)?;
+        if entry.stub_bytes[0] != 0xE8 || entry.stub_bytes[5] != 0xC3 {
+            return Err(BpDispatchError::new(
+                E_SLOT_INDIRECT_GADGET_DETECTED,
+                format!("slot {slot_index} stub is not a direct call rel32 + ret"),
+            ));
+        }
+        let stub_offset = self
+            .stub_base_offset
+            .checked_add(u32::from(slot_index) * (SLOT_STUB_SIZE as u32))
+            .ok_or_else(|| {
+                BpDispatchError::new(E_SLOT_REL32_OVERFLOW, "stub_base_offset overflow")
+            })?;
+        let rel32 = i32::from_le_bytes([
+            entry.stub_bytes[1],
+            entry.stub_bytes[2],
+            entry.stub_bytes[3],
+            entry.stub_bytes[4],
+        ]);
+        let resolved_target = i64::from(stub_offset) + 5 + i64::from(rel32);
+        let resolved_u32 = u32::try_from(resolved_target).map_err(|_| {
+            BpDispatchError::new(
+                E_SLOT_OFFSET_MISMATCH,
+                format!("stub resolved target {resolved_target} out of u32 range"),
+            )
+        })?;
+        let range = image.range(entry.cert.code_offset, entry.cert.code_len)?;
+        entry.cert.verify_range(&range)?;
+        if resolved_u32 != range.offset() {
+            return Err(BpDispatchError::new(
+                E_SLOT_OFFSET_MISMATCH,
+                format!(
+                    "stub at 0x{stub_offset:x} resolves to 0x{resolved_u32:x}, expected 0x{:x}",
+                    range.offset()
+                ),
+            ));
+        }
+        Ok(AdmittedDispatchEntry {
+            image_blake3: self.bound_image_blake3,
+            image_generation: self.image_generation,
+            range,
+            cert: entry.cert.clone(),
+        })
+    }
+
     /// Deterministic BLAKE3 digest over the entire dispatch table for single-pass boot verification.
     pub fn table_blake3(&self) -> [u8; 32] {
         let Self {
+            bound_image_blake3,
+            image_generation,
             stub_base_offset,
             slots,
             contract_to_slot: _,
@@ -1349,6 +1480,8 @@ impl ContractSlotTable {
         let mut hasher = blake3::Hasher::new();
         hasher.update(SLOT_TABLE_DOMAIN.as_bytes());
         hasher.update(&[0u8]);
+        hasher.update(bound_image_blake3);
+        hasher.update(&image_generation.to_le_bytes());
         hasher.update(&stub_base_offset.to_le_bytes());
         hasher.update(&(slots.len() as u32).to_le_bytes());
         for entry in slots {
@@ -1581,12 +1714,12 @@ mod tests {
 
     #[test]
     fn test_06_o1_slot_registration_and_resolution() {
-        let mut table = ContractSlotTable::new(0x1000);
         let c0 = make_contract("fn/hash/v1", "spec/hash", 64, 500, CAP_PURE, 0x01);
         let c1 = make_contract("fn/cksum/v1", "spec/cksum", 128, 1000, CAP_MEM_READ, 0x01);
         let code0 = vec![0x48, 0x31, 0xC0, 0xC3];
         let code1 = vec![0x48, 0x89, 0xF8, 0xC3];
         let img = make_image_with_slices(&[(0x4000, &code0), (0x4100, &code1)]);
+        let mut table = ContractSlotTable::for_image(&img, 1, 0x1000).unwrap();
         let r0 = img.range(0x4000, code0.len() as u32).unwrap();
         let r1 = img.range(0x4100, code1.len() as u32).unwrap();
 
@@ -1607,10 +1740,10 @@ mod tests {
 
     #[test]
     fn test_07_direct_call_rel32_stub_zero_indirect_gadgets() {
-        let mut table = ContractSlotTable::new(0x2000);
         let c = make_contract("fn/direct/v1", "spec/direct", 64, 200, CAP_PURE, 0x01);
         let code = vec![0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
         let img = make_image_with_slices(&[(0x5000, &code)]);
+        let mut table = ContractSlotTable::for_image(&img, 1, 0x2000).unwrap();
         let r = img.range(0x5000, code.len() as u32).unwrap();
         let slot = table
             .register_slot(ImplCert::from_verified_range(c, &r), &r)
@@ -1632,7 +1765,6 @@ mod tests {
 
     #[test]
     fn test_08_live_hot_swap_with_directional_subsumption() {
-        let mut table = ContractSlotTable::new(0x1000);
         let c_old = make_contract(
             "fn/kv/v1",
             "spec/kv",
@@ -1644,6 +1776,7 @@ mod tests {
         let code_old = vec![0x90, 0xC3];
         let code_new = vec![0x48, 0x31, 0xC0, 0xC3];
         let img = make_image_with_slices(&[(0x3000, &code_old), (0x3800, &code_new)]);
+        let mut table = ContractSlotTable::for_image(&img, 1, 0x1000).unwrap();
         let r_old = img.range(0x3000, code_old.len() as u32).unwrap();
         let r_new = img.range(0x3800, code_new.len() as u32).unwrap();
 
@@ -1671,11 +1804,11 @@ mod tests {
 
     #[test]
     fn test_09_hot_swap_rejects_capability_escalation() {
-        let mut table = ContractSlotTable::new(0x1000);
         let c_old = make_contract("fn/pure/v1", "spec/pure", 64, 500, CAP_PURE, 0x01);
         let code_old = vec![0xC3];
         let code_new = vec![0x90, 0xC3];
         let img = make_image_with_slices(&[(0x3000, &code_old), (0x3100, &code_new)]);
+        let mut table = ContractSlotTable::for_image(&img, 1, 0x1000).unwrap();
         let r_old = img.range(0x3000, code_old.len() as u32).unwrap();
         let r_new = img.range(0x3100, code_new.len() as u32).unwrap();
 
@@ -1697,7 +1830,6 @@ mod tests {
 
     #[test]
     fn test_10_hot_swap_rejects_stack_and_spec_violation() {
-        let mut table = ContractSlotTable::new(0x1000);
         let c_old = make_contract("fn/a/v1", "spec/a", 128, 1000, CAP_MEM_READ, 0x01);
         let code_old = vec![0xC3];
         let img = make_image_with_slices(&[
@@ -1705,6 +1837,7 @@ mod tests {
             (0x3100, &code_old),
             (0x3200, &code_old),
         ]);
+        let mut table = ContractSlotTable::for_image(&img, 1, 0x1000).unwrap();
         let r_old = img.range(0x3000, code_old.len() as u32).unwrap();
         let r1 = img.range(0x3100, code_old.len() as u32).unwrap();
         let r2 = img.range(0x3200, code_old.len() as u32).unwrap();
@@ -1738,14 +1871,14 @@ mod tests {
 
     #[test]
     fn test_11_tampered_code_or_cert_rejected_fail_closed() {
-        let mut table = ContractSlotTable::new(0x1000);
         let c = make_contract("fn/t/v1", "spec/t", 64, 500, CAP_PURE, 0x01);
         let code = vec![0x48, 0x31, 0xC0, 0xC3];
         let img = make_image_with_slices(&[(0x3000, &code)]);
+        let mut table = ContractSlotTable::for_image(&img, 1, 0x1000).unwrap();
         let range = img.range(0x3000, code.len() as u32).unwrap();
         let cert = ImplCert::from_verified_range(c, &range);
 
-        // 1-bit tamper in immutable image bytes at the same offset.
+        // 1-bit tamper in immutable image bytes at the same offset -> cross-image rejected.
         let mut tampered_code = code.clone();
         tampered_code[0] ^= 0x01;
         let tampered_img = make_image_with_slices(&[(0x3000, &tampered_code)]);
@@ -1753,7 +1886,7 @@ mod tests {
         let err = table
             .register_slot(cert.clone(), &tampered_range)
             .unwrap_err();
-        assert_eq!(err.code, E_SLOT_HASH_MISMATCH);
+        assert_eq!(err.code, E_SLOT_IMAGE_MISMATCH);
 
         // 1-bit tamper in cert digest.
         let mut tampered_cert = cert;
@@ -1765,12 +1898,12 @@ mod tests {
     #[test]
     fn test_12_deterministic_table_blake3_boot_digest() {
         let build = || {
-            let mut t = ContractSlotTable::new(0x1000);
             let c0 = make_contract("fn/0", "spec/0", 64, 100, CAP_PURE, 0x01);
             let c1 = make_contract("fn/1", "spec/1", 64, 200, CAP_MEM_READ, 0x01);
             let code0 = vec![0xC3];
             let code1 = vec![0x90, 0xC3];
             let img = make_image_with_slices(&[(0x4000, &code0), (0x4100, &code1)]);
+            let mut t = ContractSlotTable::for_image(&img, 1, 0x1000).unwrap();
             let r0 = img.range(0x4000, code0.len() as u32).unwrap();
             let r1 = img.range(0x4100, code1.len() as u32).unwrap();
             t.register_slot(ImplCert::from_verified_range(c0, &r0), &r0)
@@ -1818,10 +1951,10 @@ mod tests {
             );
         }
 
-        let mut table = ContractSlotTable::new(0x1000);
         let desc1 = make_contract("fn/double/v1", "spec/double", 64, 100, CAP_PURE, 0x01);
         let desc2 = make_contract("fn/double/v2", "spec/double", 64, 80, CAP_PURE, 0x01);
         let img = make_image_with_slices(&[(0x4000, &c1.code), (0x4200, &c2.code)]);
+        let mut table = ContractSlotTable::for_image(&img, 1, 0x1000).unwrap();
         let r1 = img.range(0x4000, c1.code.len() as u32).unwrap();
         let r2 = img.range(0x4200, c2.code.len() as u32).unwrap();
 
@@ -1891,11 +2024,11 @@ mod tests {
 
     #[test]
     fn test_15_verified_image_range_offset_mismatch_and_oob_fail_closed() {
-        let mut table = ContractSlotTable::new(0x1000);
         let c = make_contract("fn/off/v1", "spec/off", 64, 500, CAP_PURE, 0x01);
         let code = vec![0x48, 0x31, 0xC0, 0xC3];
         // Identical bytes placed at two different offsets inside the immutable image.
         let img = make_image_with_slices(&[(0x3000, &code), (0x3400, &code)]);
+        let mut table = ContractSlotTable::for_image(&img, 1, 0x1000).unwrap();
         let r_3000 = img.range(0x3000, code.len() as u32).unwrap();
         let r_3400 = img.range(0x3400, code.len() as u32).unwrap();
 
@@ -1907,5 +2040,40 @@ mod tests {
         // Out-of-bounds image range fails closed.
         let oob_err = img.range(img.len() as u32, 4).unwrap_err();
         assert_eq!(oob_err.code, E_SLOT_IMAGE_RANGE_OOB);
+    }
+
+    #[test]
+    fn test_16_cross_image_range_rejected_and_stub_resolution_verified() {
+        let c = make_contract("fn/bound/v1", "spec/bound", 64, 500, CAP_PURE, 0x01);
+        let code_a = vec![0x48, 0x31, 0xC0, 0xC3];
+        let code_b = vec![0x48, 0x89, 0xF8, 0xC3];
+        let img_a = make_image_with_slices(&[(0x3000, &code_a)]);
+        let img_b = make_image_with_slices(&[(0x3000, &code_b)]);
+
+        let mut table = ContractSlotTable::for_image(&img_a, 42, 0x1000).unwrap();
+        let r_a = img_a.range(0x3000, code_a.len() as u32).unwrap();
+        let r_b = img_b.range(0x3000, code_b.len() as u32).unwrap();
+
+        // Registering a range from img_b into a table bound to img_a MUST fail closed.
+        let cross_err = table
+            .register_slot(ImplCert::from_verified_range(c.clone(), &r_b), &r_b)
+            .unwrap_err();
+        assert_eq!(cross_err.code, E_SLOT_IMAGE_MISMATCH);
+
+        // Registering from img_a succeeds and verify_stub_resolution returns AdmittedDispatchEntry.
+        let slot = table
+            .register_slot(ImplCert::from_verified_range(c.clone(), &r_a), &r_a)
+            .expect("register from bound image");
+        let admitted = table
+            .verify_stub_resolution(slot, &img_a)
+            .expect("stub resolves inside bound image");
+        assert_eq!(admitted.image_blake3(), img_a.image_blake3());
+        assert_eq!(admitted.image_generation(), 42);
+        assert_eq!(admitted.range().offset(), 0x3000);
+        assert_eq!(admitted.cert().contract.contract_id, c.contract_id);
+
+        // verify_stub_resolution against img_b fails closed with E_SLOT_IMAGE_MISMATCH.
+        let wrong_img_err = table.verify_stub_resolution(slot, &img_b).unwrap_err();
+        assert_eq!(wrong_img_err.code, E_SLOT_IMAGE_MISMATCH);
     }
 }

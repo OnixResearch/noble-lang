@@ -12,9 +12,11 @@
 //!   runner (`nanoda_bin` + `leanchecker-paranoid --fresh`) (`pcc_mem`, `certify`, `equiv`)
 
 pub mod certify;
+pub mod claim_registry;
 pub mod cli;
 pub mod equiv;
 pub mod linkset;
+pub mod loader_image;
 pub mod pcc_elf;
 pub mod pcc_leaf;
 pub mod pcc_linked;
