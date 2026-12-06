@@ -41,6 +41,7 @@
  *     [96..]   AEAD ciphertext (`pt_len` bytes)
  */
 
+import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -299,6 +300,9 @@ export class WanMeshNode {
     this.runtime = runtime;
     this.nodeId = Number(opts.nodeId ?? 1);
     this.host = opts.host ?? '127.0.0.1';
+    if (this.host !== '127.0.0.1') {
+      throw new Error(`E_WAN_LOOPBACK_ONLY: WAN mesh test fixture only allows loopback bind 127.0.0.1 (got ${this.host})`);
+    }
     this.requestedPort = opts.port ?? 0; // 0 = ephemeral OS port, or 4242
     this.capMask = Number(opts.capMask ?? 0x1f);
     this.isaKind = Number(opts.isaKind ?? 1); // 1 = x86_64
@@ -411,6 +415,10 @@ export class WanMeshNode {
         dcid,
         scid,
         derivedKey: null,
+        ephemeralKeyPair: null,
+        role: null, // 'initiator' | 'responder'
+        txKeyMaterial: null,
+        rxKeyMaterial: null,
         handshakeResolvers: [],
       };
       this.peers.set(peerNodeId, sess);
@@ -422,6 +430,9 @@ export class WanMeshNode {
   }
 
   async start() {
+    if (this.host !== '127.0.0.1') {
+      throw new Error(`E_WAN_LOOPBACK_ONLY: WAN mesh test fixture only allows loopback bind 127.0.0.1 (got ${this.host})`);
+    }
     this.socket = dgram.createSocket('udp4');
     this.socket.on('message', (msg, rinfo) => {
       this._onUdpMessage(msg, rinfo);
@@ -547,18 +558,53 @@ export class WanMeshNode {
     return kTx;
   }
 
-  _installSymmetricAeadKeys(sess, kA, kB) {
-    // Combine both sides' Noise IK derived keys symmetrically via XOR -> identical 256-bit ChaCha20 session key!
-    const sym = [0, 1, 2, 3].map((i) => (kA[i] ^ kB[i]) & U64_MASK);
-    const bn0 = sess.dcid;
-    const bn1 = Number(sess.dcid & 0xffffffffn);
-    for (const ctx of [sess.aeadTxCtx, sess.aeadRxCtx]) {
-      ctx.u8.fill(0);
-      for (let i = 0; i < 4; i++) writeU64LE(ctx.u8, i * 8, sym[i]);
-      writeU64LE(ctx.u8, 32, bn0);
-      writeU32LE(ctx.u8, 40, bn1);
-    }
-    sess.derivedKey = sym;
+  _writeAeadKeyAndBaseNonce(ctx, material44, resetState = false) {
+    if (resetState) ctx.u8.fill(0);
+    // material44: [0..32) 256-bit ChaCha20 key, [32..44) 96-bit base nonce (bn0 u64 + bn1 u32)
+    ctx.u8.set(material44.subarray(0, 44), 0);
+  }
+
+  _installDirectionalAeadKeys(sess, sharedSecret, role, saltBuf) {
+    // Derive independent 44-byte directional key+nonce material (32 B key + 12 B base nonce)
+    // via HKDF-SHA256 so TX and RX NEVER share keys or base nonces.
+    const i2r = new Uint8Array(
+      crypto.hkdfSync('sha256', sharedSecret, saltBuf, Buffer.from('noble-wan-v1/i2r', 'utf8'), 44),
+    );
+    const r2i = new Uint8Array(
+      crypto.hkdfSync('sha256', sharedSecret, saltBuf, Buffer.from('noble-wan-v1/r2i', 'utf8'), 44),
+    );
+    const txMat = role === 'initiator' ? i2r : r2i;
+    const rxMat = role === 'initiator' ? r2i : i2r;
+    this._writeAeadKeyAndBaseNonce(sess.aeadTxCtx, txMat, true);
+    this._writeAeadKeyAndBaseNonce(sess.aeadRxCtx, rxMat, true);
+    sess.role = role;
+    sess.txKeyMaterial = txMat;
+    sess.rxKeyMaterial = rxMat;
+    sess.derivedKey = {
+      tx: [0, 1, 2, 3].map((i) => readU64LE(txMat, i * 8)),
+      rx: [0, 1, 2, 3].map((i) => readU64LE(rxMat, i * 8)),
+    };
+  }
+
+  _ratchetDirectionalAeadKeys(sess) {
+    if (!sess.txKeyMaterial || !sess.rxKeyMaterial) return;
+    const salt = Buffer.alloc(8);
+    writeU64LE(salt, 0, sess.dcid);
+    const nextTx = new Uint8Array(
+      crypto.hkdfSync('sha256', sess.txKeyMaterial, salt, Buffer.from('noble-wan-v1/key-update', 'utf8'), 44),
+    );
+    const nextRx = new Uint8Array(
+      crypto.hkdfSync('sha256', sess.rxKeyMaterial, salt, Buffer.from('noble-wan-v1/key-update', 'utf8'), 44),
+    );
+    // Update key + base nonce in place without resetting monotonic AEAD nonce_ctr / replay window
+    this._writeAeadKeyAndBaseNonce(sess.aeadTxCtx, nextTx, false);
+    this._writeAeadKeyAndBaseNonce(sess.aeadRxCtx, nextRx, false);
+    sess.txKeyMaterial = nextTx;
+    sess.rxKeyMaterial = nextRx;
+    sess.derivedKey = {
+      tx: [0, 1, 2, 3].map((i) => readU64LE(nextTx, i * 8)),
+      rx: [0, 1, 2, 3].map((i) => readU64LE(nextRx, i * 8)),
+    };
   }
 
   _makeLocalCert() {
@@ -609,8 +655,10 @@ export class WanMeshNode {
     });
 
     const localCert = this._makeLocalCert();
-    const kInit = this._verifyPeerCertAndDeriveKey(localCert);
-    sess.initiatorKey = kInit;
+    // Generate fresh ephemeral X25519 keypair; only the public key is transmitted on the wire.
+    const eph = crypto.generateKeyPairSync('x25519');
+    sess.ephemeralKeyPair = eph;
+    const ephemeralPubDerB64 = eph.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
 
     const body = Buffer.from(
       JSON.stringify({
@@ -618,7 +666,7 @@ export class WanMeshNode {
         port: this.port,
         capMask: this.capMask,
         cert: localCert,
-        initiatorDerivedKey: kInit.map((w) => w.toString()),
+        ephemeralPubDerB64,
       }),
       'utf8',
     );
@@ -697,6 +745,8 @@ export class WanMeshNode {
     this.stats.keyRotations++;
     const notice = Buffer.from(JSON.stringify({ keyPhase, keyRotations }), 'utf8');
     await this.sendEncrypted1Rtt(peerNodeId, APP_KIND.KEY_UPDATE, notice, 0n);
+    // Ratchet directional AEAD TX/RX keys after transmitting the encrypted KEY_UPDATE notice
+    this._ratchetDirectionalAeadKeys(sess);
     return { keyPhase, keyRotations };
   }
 
@@ -811,10 +861,22 @@ export class WanMeshNode {
     if (kind === WIRE_KIND.HANDSHAKE_INIT) {
       const info = JSON.parse(msg.subarray(8).toString('utf8'));
       const sess = this._ensurePeerSession(srcNodeId, rinfo.address, info.port || rinfo.port);
-      const kResp = this._verifyPeerCertAndDeriveKey(info.cert);
-      const kInit = info.initiatorDerivedKey.map((w) => BigInt(w));
+      // Verify initiator's signed `impl_cert` via compiled `os_curve25519_id_exec(VERIFY_PK_IMPL_CERT)`
+      this._verifyPeerCertAndDeriveKey(info.cert);
+      if (typeof info.ephemeralPubDerB64 !== 'string' || !info.ephemeralPubDerB64) return;
+      const peerPubKey = crypto.createPublicKey({
+        key: Buffer.from(info.ephemeralPubDerB64, 'base64'),
+        format: 'der',
+        type: 'spki',
+      });
+      const eph = crypto.generateKeyPairSync('x25519');
+      sess.ephemeralKeyPair = eph;
+      const ephemeralPubDerB64 = eph.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+      const sharedSecret = crypto.diffieHellman({ privateKey: eph.privateKey, publicKey: peerPubKey });
+      const saltBuf = Buffer.alloc(8);
+      writeU64LE(saltBuf, 0, sess.dcid);
       const localCert = this._makeLocalCert();
-      this._installSymmetricAeadKeys(sess, kInit, kResp);
+      this._installDirectionalAeadKeys(sess, sharedSecret, 'responder', saltBuf);
 
       // Responder transitions INIT (0) -> HANDSHAKE (1) -> ESTABLISHED (2) inside `os_quic_tls13_exec`
       const st = Number(readU64LE(sess.quicConn.u8, 0));
@@ -830,7 +892,7 @@ export class WanMeshNode {
           port: this.port,
           capMask: this.capMask,
           cert: localCert,
-          responderDerivedKey: kResp.map((w) => w.toString()),
+          ephemeralPubDerB64,
         }),
         'utf8',
       );
@@ -849,8 +911,19 @@ export class WanMeshNode {
       const sess = this._ensurePeerSession(srcNodeId, rinfo.address, info.port || rinfo.port);
       // Verify responder's signed `impl_cert` via compiled `os_curve25519_id_exec(VERIFY_PK_IMPL_CERT)`
       this._verifyPeerCertAndDeriveKey(info.cert);
-      const kResp = info.responderDerivedKey.map((w) => BigInt(w));
-      this._installSymmetricAeadKeys(sess, sess.initiatorKey, kResp);
+      if (!sess.ephemeralKeyPair || typeof info.ephemeralPubDerB64 !== 'string' || !info.ephemeralPubDerB64) return;
+      const peerPubKey = crypto.createPublicKey({
+        key: Buffer.from(info.ephemeralPubDerB64, 'base64'),
+        format: 'der',
+        type: 'spki',
+      });
+      const sharedSecret = crypto.diffieHellman({
+        privateKey: sess.ephemeralKeyPair.privateKey,
+        publicKey: peerPubKey,
+      });
+      const saltBuf = Buffer.alloc(8);
+      writeU64LE(saltBuf, 0, sess.dcid);
+      this._installDirectionalAeadKeys(sess, sharedSecret, 'initiator', saltBuf);
 
       // Initiator transitions HANDSHAKE (1) -> ESTABLISHED (2) inside `os_quic_tls13_exec`
       if (Number(readU64LE(sess.quicConn.u8, 0)) === 1) {
@@ -938,9 +1011,10 @@ export class WanMeshNode {
       const plaintext = Buffer.from(sess.aeadPkt.u8.subarray(64, 64 + ptLen));
 
       if (appKind === APP_KIND.KEY_UPDATE) {
-        // Peer rotated key phase -> rotate our local QUIC key phase to match
+        // Peer rotated key phase -> rotate our local QUIC key phase and ratchet directional AEAD keys
         sess.quicIo.u8.fill(0);
         this.runtime.kernels.quic.fn(sess.quicConn.ptr, sess.quicIo.ptr, QUIC_OP.KEY_UPDATE, 0n);
+        this._ratchetDirectionalAeadKeys(sess);
         this.stats.keyRotations++;
         return;
       }
@@ -1075,7 +1149,7 @@ if (import.meta.main) {
   } else {
     const nodeIdIdx = args.indexOf('--node-id');
     const nodeId = nodeIdIdx >= 0 ? Number(args[nodeIdIdx + 1]) : 1;
-    const node = new WanMeshNode(rt, { nodeId, host: '0.0.0.0', port });
+    const node = new WanMeshNode(rt, { nodeId, host: '127.0.0.1', port });
     node.pinTrustedPeer(nodeId, node.localPk, 1n, 0x1f);
     const addr = await node.start();
     console.log(`[wan-mesh-daemon] node=${addr.nodeId} listening on udp://${addr.host}:${addr.port}`);

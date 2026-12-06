@@ -26,6 +26,7 @@ import {
   RoomClusterPeer,
   fetchAndCompileVerifiedStoreKernel,
   generatePeerEndpointId,
+  sanitizeDeviceLabel,
   verifyKernelStoreEntry,
 } from './join/tab-mesh.mjs';
 import { encodeQrMatrix, renderQrSvg } from './join/qr.mjs';
@@ -61,7 +62,15 @@ async function main() {
     'join/index.html must include unified 4-link top bar');
   assert.ok(demosHtml.includes('../join/index.html'), 'demos/index.html must link to ../join/index.html');
   assert.ok(demosHtml.includes('Join browser mesh'), 'demos/index.html must include Join browser mesh action');
-  console.log('[PASS] 1/5 Offline zero-CDN, zero em-dash, and unified top bar hygiene');
+  // P1-1 DOM XSS regression: zero innerHTML assignments anywhere in join/index.html
+  assert.ok(!/\.innerHTML\s*=/.test(joinHtml), 'join/index.html must NOT use innerHTML');
+  assert.ok(joinHtml.includes('id="allowRemoteCustomToggle"'), 'join/index.html must include remote custom .nssa opt-in toggle');
+  assert.ok(!/id="allowRemoteCustomToggle"[^>]*checked/.test(joinHtml), 'allowRemoteCustomToggle must be unchecked by default');
+  // Sanitize peer label regression: keep XSS payload literal, strip control chars, bound <= 48 chars
+  const xssLabel = sanitizeDeviceLabel('<img src=x onerror=alert(1)>\x00\x07');
+  assert.equal(xssLabel, '<img src=x onerror=alert(1)>');
+  assert.ok(sanitizeDeviceLabel('A'.repeat(100)).length <= 48, 'Device label must be bounded to <= 48 chars');
+  console.log('[PASS] 1/5 Offline zero-CDN, zero em-dash, DOM XSS hygiene, and unified top bar');
 
   // 2. Peer EndpointId generation
   const peerA = generatePeerEndpointId(new Uint8Array([1, 2, 3, 4]));
@@ -476,14 +485,27 @@ async function main() {
       assert.equal(frameRes.localTiles, 20, 'Peer A must render 20 tiles locally');
       assert.equal(frameRes.remoteTiles, 20, 'Peer B must render 20 tiles remotely over WebSocket');
 
-      // 6b. Execute user-edited arbitrary .nssa across both peers with BLAKE3 verification
+      // 6b. Non-opted-in remote custom .nssa MUST be rejected with E_REMOTE_CODE_NOT_OPTED_IN by default
       const customSrc = `fn custom_poly(%x: i64) -> i64 {\n  %a = i64.mul %x, %x\n  %b = i64.add %a, 17\n  ret %b\n}\n`;
+      const execDenied = await peerA.runCustomNssaAcrossCluster({
+        source: customSrc,
+        inputText: '12',
+        tamper: false,
+      });
+      assert.equal(execDenied.results.length, 2, 'Both Peer A (local) and Peer B (denied) must respond');
+      const remoteDenied = execDenied.results.find((r) => r.endpointId === peerB.identity.endpointId);
+      assert.ok(remoteDenied, 'Peer B response must be present');
+      assert.equal(remoteDenied.ok, false, 'Non-opted-in remote peer must reject custom .nssa');
+      assert.ok(String(remoteDenied.error).includes('E_REMOTE_CODE_NOT_OPTED_IN'), 'Must fail with E_REMOTE_CODE_NOT_OPTED_IN');
+
+      // Opt-in Peer B and execute user-edited arbitrary .nssa across both peers with BLAKE3 verification
+      peerB.setAllowRemoteCustomCode(true);
       const execOk = await peerA.runCustomNssaAcrossCluster({
         source: customSrc,
         inputText: '12',
         tamper: false,
       });
-      assert.equal(execOk.results.length, 2, 'Both Peer A and Peer B must execute custom .nssa');
+      assert.equal(execOk.results.length, 2, 'Both Peer A and Peer B must execute custom .nssa after opt-in');
       for (const r of execOk.results) {
         assert.equal(r.ok, true);
         assert.equal(r.verified, true);

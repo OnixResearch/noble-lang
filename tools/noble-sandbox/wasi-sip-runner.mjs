@@ -211,6 +211,7 @@ export class WasiNobleHost {
     this.bridge = bridge;
     this.virtualFiles = new Map(Object.entries(virtualFiles));
     this.fdPaths = new Map();
+    this.fdOffsets = new Map();
     this.nextFd = 4;
     this.stdoutChunks = [];
     this.trace = [];
@@ -313,15 +314,18 @@ export class WasiNobleHost {
           const srcBuf = relPath && this.virtualFiles.has(relPath)
             ? Buffer.from(this.virtualFiles.get(relPath), 'utf8')
             : Buffer.alloc(0);
+          let cursor = this.fdOffsets.get(fd) ?? 0;
           let copied = 0;
           for (const s of slices) {
-            const avail = Math.max(0, srcBuf.length - copied);
+            const avail = Math.max(0, srcBuf.length - cursor);
             const n = Math.min(s.len, avail);
             if (n > 0) {
-              memU8.set(srcBuf.subarray(copied, copied + n), s.ptr);
+              memU8.set(srcBuf.subarray(cursor, cursor + n), s.ptr);
+              cursor += n;
               copied += n;
             }
           }
+          this.fdOffsets.set(fd, cursor);
           memDv.setUint32(nreadPtr, copied, true);
           this.trace.push({ syscall: 'fd_read', fd, bytes: copied, errno: 0, allowed: true });
           return WASI_ERRNO.ESUCCESS;
@@ -372,6 +376,7 @@ export class WasiNobleHost {
 
           this.nextFd++;
           this.fdPaths.set(candFd, pathStr);
+          this.fdOffsets.set(candFd, 0);
           memDv.setUint32(openedFdPtr, candFd, true);
           this.trace.push({
             syscall: 'path_open',

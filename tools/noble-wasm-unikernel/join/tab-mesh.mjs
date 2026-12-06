@@ -524,6 +524,17 @@ export const NODE_PALETTE = Object.freeze([
   { index: 3, label: 'Node 4', color: '#6d28d9', tint: '#f5f3ff' },
 ]);
 
+export const MAX_DEVICE_LABEL_LEN = 48;
+export const MAX_CUSTOM_NSSA_BYTES = 16384;
+
+export function sanitizeDeviceLabel(raw, fallback = 'Remote Device') {
+  const cleaned = String(raw ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, MAX_DEVICE_LABEL_LEN);
+  return cleaned || fallback;
+}
+
 export function detectPlatformLabel() {
   if (typeof navigator === 'undefined' || !navigator.userAgent) {
     return typeof Bun !== 'undefined' ? 'Bun Runtime' : 'Node Runtime';
@@ -657,6 +668,18 @@ export class MandelbrotWasmWorker {
  * and executing on this device's CPU. Fails closed on any 1-bit tamper.
  */
 export async function executeVerifiedCustomNssa({ source, expectedBlake3, inputText = 'noble-mesh' }) {
+  const srcBytes = new TextEncoder().encode(String(source ?? '')).byteLength;
+  if (srcBytes > MAX_CUSTOM_NSSA_BYTES) {
+    return {
+      ok: false,
+      verified: false,
+      error: `E_REMOTE_CODE_TOO_LARGE: source ${srcBytes} B exceeds ${MAX_CUSTOM_NSSA_BYTES} B limit`,
+      result: null,
+      elapsedNs: 0,
+      wasmBytes: 0,
+      canonicalBlake3: null,
+    };
+  }
   const check = verifyKernelStoreEntry({ source }, expectedBlake3);
   if (!check.ok) {
     return {
@@ -751,12 +774,14 @@ export class RoomClusterPeer {
     mandelbrotSource = null,
     mandelbrotBlake3 = null,
     platform = detectPlatformLabel(),
+    allowRemoteCustomCode = false,
     onEvent = null,
     useBroadcastChannel = true,
   }) {
     this.roomId = roomId;
     this.wsUrl = wsUrl;
-    this.platform = platform;
+    this.platform = sanitizeDeviceLabel(platform, 'Local Device');
+    this.allowRemoteCustomCode = Boolean(allowRemoteCustomCode);
     this.onEvent = typeof onEvent === 'function' ? onEvent : () => {};
     this.useBroadcastChannel = useBroadcastChannel;
     this.identity = generatePeerEndpointId();
@@ -931,12 +956,16 @@ export class RoomClusterPeer {
     if (changed) this._emitRoster();
   }
 
+  setAllowRemoteCustomCode(enabled) {
+    this.allowRemoteCustomCode = Boolean(enabled);
+  }
+
   _upsertPeer(msg, transport) {
     if (!msg.from || msg.from === this.identity.endpointId) return null;
     const existing = this.peers.get(msg.from);
     if (existing) {
       existing.lastSeen = Date.now();
-      if (msg.platform) existing.platform = msg.platform;
+      if (msg.platform) existing.platform = sanitizeDeviceLabel(msg.platform, existing.platform);
       if (typeof msg.mpixels === 'number' && msg.mpixels > 0) existing.mpixels = msg.mpixels;
       if (transport === 'ws' || existing.transport !== 'ws') existing.transport = transport;
       return existing;
@@ -947,7 +976,7 @@ export class RoomClusterPeer {
       endpointId: msg.from,
       shortId: msg.shortId || String(msg.from).slice(0, 12),
       isSelf: false,
-      platform: msg.platform || 'Remote Device',
+      platform: sanitizeDeviceLabel(msg.platform, 'Remote Device'),
       transport,
       rttMs: null,
       mpixels: typeof msg.mpixels === 'number' ? msg.mpixels : 0,
@@ -1056,11 +1085,24 @@ export class RoomClusterPeer {
         });
       }
     } else if (msg.type === 'EXEC_NSSA_REQ') {
-      const execRes = await executeVerifiedCustomNssa({
-        source: msg.source,
-        expectedBlake3: msg.expectedBlake3,
-        inputText: msg.inputText,
-      });
+      let execRes;
+      if (!this.allowRemoteCustomCode) {
+        execRes = {
+          ok: false,
+          verified: false,
+          error: 'E_REMOTE_CODE_NOT_OPTED_IN: remote custom .nssa execution is disabled on this peer',
+          result: null,
+          elapsedNs: 0,
+          wasmBytes: 0,
+          canonicalBlake3: null,
+        };
+      } else {
+        execRes = await executeVerifiedCustomNssa({
+          source: msg.source,
+          expectedBlake3: msg.expectedBlake3,
+          inputText: msg.inputText,
+        });
+      }
       this._sendAll({
         type: 'EXEC_NSSA_RES',
         to: msg.from,
@@ -1075,7 +1117,7 @@ export class RoomClusterPeer {
         collector.onResponse({
           endpointId: msg.from,
           shortId: msg.shortId || String(msg.from).slice(0, 12),
-          platform: msg.platform || (peer ? peer.platform : 'Remote Device'),
+          platform: sanitizeDeviceLabel(msg.platform || (peer ? peer.platform : ''), 'Remote Device'),
           palette: peer ? peer.palette : NODE_PALETTE[1],
           ok: Boolean(msg.ok),
           verified: Boolean(msg.verified),

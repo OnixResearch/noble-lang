@@ -636,6 +636,10 @@ fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 {
       <div class="input-row">
         <input id="customArgInput" class="text-input" type="text" value="noble-wasm-cluster" aria-label="Kernel input string" />
         <label class="checkbox-row">
+          <input id="allowRemoteCustomToggle" type="checkbox" />
+          <span>Allow remote custom .nssa</span>
+        </label>
+        <label class="checkbox-row">
           <input id="tamperToggle" type="checkbox" />
           <span>Simulate 1-bit wire tamper</span>
         </label>
@@ -692,9 +696,10 @@ fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 {
     const joinUrl = `${location.origin}${location.pathname}?room=${roomId}`;
     document.getElementById('roomIdLabel').textContent = roomId;
 
-    // 2. Render offline SVG QR code
+    // 2. Render offline SVG QR code without innerHTML
     const qr = renderQrSvg(joinUrl);
-    document.getElementById('qrBox').innerHTML = qr.svg;
+    const qrSvgDoc = new DOMParser().parseFromString(qr.svg, 'image/svg+xml');
+    document.getElementById('qrBox').replaceChildren(document.importNode(qrSvgDoc.documentElement, true));
 
     document.getElementById('copyLinkBtn').addEventListener('click', async () => {
       try {
@@ -750,21 +755,45 @@ fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 {
     function renderRoster(roster) {
       document.getElementById('deviceCount').textContent = String(roster.length);
       const tbody = document.getElementById('rosterBody');
-      tbody.innerHTML = roster
-        .map((n) => {
-          const rttLabel = n.isSelf ? 'local' : (n.rttMs === null ? '...' : `${n.rttMs} ms`);
-          const speedLabel = n.mpixels > 0 ? `${n.mpixels.toFixed(1)} Mp/s` : '--';
-          const tag = n.isSelf ? `${n.palette.label} (This device)` : n.palette.label;
-          return `<tr>
-            <td><span class="node-tag"><span class="node-swatch" style="background:${n.palette.color}"></span>${tag}</span></td>
-            <td>${n.platform}</td>
-            <td class="mono">${n.shortId}</td>
-            <td class="mono">${rttLabel}</td>
-            <td class="mono">${speedLabel}</td>
-            <td class="mono">${n.tilesExecuted}</td>
-          </tr>`;
-        })
-        .join('');
+      const rows = roster.map((n) => {
+        const rttLabel = n.isSelf ? 'local' : (n.rttMs === null ? '...' : `${n.rttMs} ms`);
+        const speedLabel = n.mpixels > 0 ? `${n.mpixels.toFixed(1)} Mp/s` : '--';
+        const tag = n.isSelf ? `${n.palette.label} (This device)` : n.palette.label;
+
+        const tr = document.createElement('tr');
+
+        const tdNode = document.createElement('td');
+        const nodeTag = document.createElement('span');
+        nodeTag.className = 'node-tag';
+        const swatch = document.createElement('span');
+        swatch.className = 'node-swatch';
+        swatch.style.background = n.palette.color;
+        nodeTag.append(swatch, document.createTextNode(tag));
+        tdNode.appendChild(nodeTag);
+
+        const tdPlatform = document.createElement('td');
+        tdPlatform.textContent = String(n.platform ?? '');
+
+        const tdId = document.createElement('td');
+        tdId.className = 'mono';
+        tdId.textContent = String(n.shortId ?? '');
+
+        const tdRtt = document.createElement('td');
+        tdRtt.className = 'mono';
+        tdRtt.textContent = rttLabel;
+
+        const tdSpeed = document.createElement('td');
+        tdSpeed.className = 'mono';
+        tdSpeed.textContent = speedLabel;
+
+        const tdTiles = document.createElement('td');
+        tdTiles.className = 'mono';
+        tdTiles.textContent = String(n.tilesExecuted ?? 0);
+
+        tr.append(tdNode, tdPlatform, tdId, tdRtt, tdSpeed, tdTiles);
+        return tr;
+      });
+      tbody.replaceChildren(...rows);
     }
 
     // 5. Mandelbrot Canvas Rendering
@@ -899,30 +928,66 @@ fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 {
     customInput.addEventListener('input', updateCustomHash);
     updateCustomHash();
 
+    const allowRemoteCustomToggle = document.getElementById('allowRemoteCustomToggle');
+    allowRemoteCustomToggle.addEventListener('change', () => {
+      peer.setAllowRemoteCustomCode(allowRemoteCustomToggle.checked);
+    });
+
     document.getElementById('runCustomBtn').addEventListener('click', async () => {
       const source = customInput.value;
       const inputText = document.getElementById('customArgInput').value;
       const tamper = document.getElementById('tamperToggle').checked;
       const tbody = document.getElementById('customResultsBody');
-      tbody.innerHTML = '<tr><td colspan="5" class="muted">Dispatching to all connected devices...</td></tr>';
+      const waitTr = document.createElement('tr');
+      const waitTd = document.createElement('td');
+      waitTd.colSpan = 5;
+      waitTd.className = 'muted';
+      waitTd.textContent = 'Dispatching to all connected devices...';
+      waitTr.appendChild(waitTd);
+      tbody.replaceChildren(waitTr);
 
       const out = await peer.runCustomNssaAcrossCluster({ source, inputText, tamper });
-      tbody.innerHTML = out.results
-        .map((r) => {
-          const badge = r.ok && r.verified
-            ? '<span class="badge-ok">BLAKE3 Verified</span>'
-            : `<span class="badge-err">${r.error ? r.error.split(':')[0] : 'REJECTED'}</span>`;
-          const resCell = r.ok ? `<span class="mono">${r.result}</span>` : `<span class="mono muted">${r.error}</span>`;
-          const timeCell = r.ok ? `${(r.elapsedNs / 1000).toFixed(1)} us` : '--';
-          return `<tr>
-            <td><span class="node-tag"><span class="node-swatch" style="background:${r.palette.color}"></span>${r.platform}</span></td>
-            <td>${badge}</td>
-            <td>${resCell}</td>
-            <td class="mono">${r.wasmBytes} B</td>
-            <td class="mono">${timeCell}</td>
-          </tr>`;
-        })
-        .join('');
+      const rows = out.results.map((r) => {
+        const tr = document.createElement('tr');
+
+        const tdDev = document.createElement('td');
+        const nodeTag = document.createElement('span');
+        nodeTag.className = 'node-tag';
+        const swatch = document.createElement('span');
+        swatch.className = 'node-swatch';
+        swatch.style.background = r.palette.color;
+        nodeTag.append(swatch, document.createTextNode(String(r.platform ?? '')));
+        tdDev.appendChild(nodeTag);
+
+        const tdBadge = document.createElement('td');
+        const badge = document.createElement('span');
+        if (r.ok && r.verified) {
+          badge.className = 'badge-ok';
+          badge.textContent = 'BLAKE3 Verified';
+        } else {
+          badge.className = 'badge-err';
+          badge.textContent = r.error ? String(r.error).split(':')[0] : 'REJECTED';
+        }
+        tdBadge.appendChild(badge);
+
+        const tdRes = document.createElement('td');
+        const resSpan = document.createElement('span');
+        resSpan.className = r.ok ? 'mono' : 'mono muted';
+        resSpan.textContent = r.ok ? String(r.result ?? '') : String(r.error ?? '');
+        tdRes.appendChild(resSpan);
+
+        const tdWasm = document.createElement('td');
+        tdWasm.className = 'mono';
+        tdWasm.textContent = `${Number(r.wasmBytes ?? 0)} B`;
+
+        const tdTime = document.createElement('td');
+        tdTime.className = 'mono';
+        tdTime.textContent = r.ok ? `${(Number(r.elapsedNs ?? 0) / 1000).toFixed(1)} us` : '--';
+
+        tr.append(tdDev, tdBadge, tdRes, tdWasm, tdTime);
+        return tr;
+      });
+      tbody.replaceChildren(...rows);
     });
 
     // Initial render

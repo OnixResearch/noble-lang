@@ -7,18 +7,26 @@
  * in the same room.
  */
 
-const MAX_MESSAGE_BYTES = 262144; // 256 KiB cap per frame
+const MAX_MESSAGE_BYTES = 65536; // 64 KiB UTF-8 wire-byte cap per frame
+const MAX_ROOM_SOCKETS = 16;
+const RATE_LIMIT_WINDOW_MS = 1000;
+const RATE_LIMIT_MAX_MSGS = 60;
 const ROOM_ID_RE = /^[a-zA-Z0-9_-]{2,32}$/;
+const UTF8_ENCODER = new TextEncoder();
 
 export class MeshRoom {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
+    this._rateWindows = new WeakMap();
   }
 
   async fetch(request) {
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return new Response('Expected WebSocket upgrade', { status: 426 });
+    }
+    if (this.ctx.getWebSockets().length >= MAX_ROOM_SOCKETS) {
+      return new Response('Room capacity exceeded', { status: 429 });
     }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -26,9 +34,37 @@ export class MeshRoom {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  _allowRate(ws) {
+    const now = Date.now();
+    let timestamps = this._rateWindows.get(ws);
+    if (!timestamps) {
+      timestamps = [];
+      this._rateWindows.set(ws, timestamps);
+    }
+    const cutoff = now - RATE_LIMIT_WINDOW_MS;
+    while (timestamps.length > 0 && timestamps[0] <= cutoff) {
+      timestamps.shift();
+    }
+    if (timestamps.length >= RATE_LIMIT_MAX_MSGS) {
+      return false;
+    }
+    timestamps.push(now);
+    return true;
+  }
+
   webSocketMessage(ws, message) {
-    const raw = typeof message === 'string' ? message : new TextDecoder().decode(message);
-    if (raw.length > MAX_MESSAGE_BYTES) return;
+    if (!this._allowRate(ws)) return;
+    let raw;
+    let wireBytes;
+    if (typeof message === 'string') {
+      raw = message;
+      wireBytes = UTF8_ENCODER.encode(raw).byteLength;
+    } else {
+      wireBytes = message?.byteLength ?? 0;
+      if (wireBytes > MAX_MESSAGE_BYTES) return;
+      raw = new TextDecoder().decode(message);
+    }
+    if (wireBytes > MAX_MESSAGE_BYTES) return;
     for (const peer of this.ctx.getWebSockets()) {
       if (peer === ws) continue;
       try {
