@@ -1672,6 +1672,22 @@ fn prepare_staged_regalloc_base_olean(
             format!("failed reading freshly built X86_64RegAllocSem.olean: {e}"),
         )
     })?;
+    if let Some(expected_hex) = trust
+        .expected_olean_blake3
+        .get("X86_64RegAllocSem")
+        .or_else(|| trust.expected_olean_blake3.get("X86_64RegAllocSem.olean"))
+    {
+        let actual_hex = blake3::hash(&built_bytes).to_hex().to_string();
+        if !actual_hex.eq_ignore_ascii_case(expected_hex.trim()) {
+            return Err(PccElfError::new(
+                "E_RELEASE_BASE_TAMPERED",
+                format!(
+                    "cold-compiled X86_64RegAllocSem.olean BLAKE3 ({actual_hex}) disagrees with explicit pin ({})",
+                    expected_hex.trim()
+                ),
+            ));
+        }
+    }
     if let Some(dir) = olean_dir {
         fs::create_dir_all(dir).map_err(|e| {
             PccElfError::new(
