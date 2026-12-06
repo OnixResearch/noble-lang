@@ -44,6 +44,8 @@ fn print_usage() {
            list-contracts          List canonical content-addressed abstract contracts (contract_blake3) & admitted implementations\n\
            coverage-report         Emit canonical loader-view ELF64 PF_X coverage report from verified PCC receipts\n\
            check-coverage-gate     Fail-closed CI monotonicity gate on absolute unverified_text_bytes\n\
+           verify-static-pvh-entry Verify a strictly file-backed, W^X-compliant StaticPvh ELF64 RX range via LoaderImage<StaticPvh>\n\
+           check-claim-registry    Evaluate closed ClaimRegistry release-kernel gates & emit deterministic AsciiDoc vault claim table\n\
            prove-elf-btv           Prove & embed scalar ELF64 BTV note\n\
            verify-mem-pcc          Verify memory/loop/SIMD ELF64 PCC certificate (+ nanoda_bin / leanchecker-paranoid)\n\
            prove-mem-btv           Prove & embed memory/loop/SIMD ELF64 BTV note\n\

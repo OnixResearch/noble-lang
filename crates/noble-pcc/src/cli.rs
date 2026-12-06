@@ -26,8 +26,9 @@ use crate::pcc_mem::{
     DEFAULT_MEM_LEAN_TIMEOUT_MS, DEFAULT_MEM_UNROLL,
 };
 use crate::pcc_report::{
-    run_check_coverage_gate_with_options, run_coverage_report, CoverageGateOptions,
-    CoverageReportArgs, StoreWorldCoveragePolicy,
+    parse_require_kernel_spec, run_check_claim_registry, run_check_coverage_gate_with_options,
+    run_coverage_report, run_verify_static_pvh_entry, CheckClaimRegistryArgs, CoverageGateOptions,
+    CoverageReportArgs, StoreWorldCoveragePolicy, VerifyStaticPvhEntryArgs,
 };
 use crate::refinement_store::{
     parse_u64_dec_or_hex, resolve_and_check_call, run_register_refinement_with_options,
@@ -300,6 +301,63 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         expected_scalar_manifest_blake3,
         leaf_manifest,
         expected_leaf_manifest_blake3,
+    })
+}
+
+/// Strictly parse `noble-pcc verify-static-pvh-entry` CLI flags.
+pub fn parse_verify_static_pvh_entry_args(
+    rest: &[String],
+) -> Result<VerifyStaticPvhEntryArgs, PccElfError> {
+    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "verify-static-pvh-entry requires --elf <PATH> --vaddr <HEX_OR_DEC> --len <U64> [--expected-blake3 <64-HEX>] [--generation <U64>]",
+        )
+    })?);
+    let vaddr_raw = cli_arg_val_checked(rest, "--vaddr")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "verify-static-pvh-entry requires --vaddr <HEX_OR_DEC>",
+        )
+    })?;
+    let vaddr = parse_vaddr_dec_or_hex(&vaddr_raw)?;
+    let len_raw = cli_arg_val_checked(rest, "--len")?.ok_or_else(|| {
+        PccElfError::new("E_USAGE", "verify-static-pvh-entry requires --len <U64>")
+    })?;
+    let len = parse_u64_dec_or_hex(&len_raw, "--len")
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    let expected_blake3 = cli_arg_val_checked(rest, "--expected-blake3")?;
+    let generation = parse_opt_u64_checked(rest, "--generation")?.unwrap_or(0);
+    Ok(VerifyStaticPvhEntryArgs {
+        elf_path,
+        vaddr,
+        len,
+        expected_blake3,
+        generation,
+    })
+}
+
+/// Strictly parse `noble-pcc check-claim-registry` CLI flags.
+pub fn parse_check_claim_registry_args(
+    rest: &[String],
+) -> Result<CheckClaimRegistryArgs, PccElfError> {
+    let registry_path = PathBuf::from(cli_arg_val_checked(rest, "--registry")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "check-claim-registry requires --registry <JSON_PATH> [--require-kernel <spec_id:contract_id:ssa_b3:artifact_b3>]... [--out-adoc <PATH>]",
+        )
+    })?);
+    let raw_kernels = cli_arg_vals(rest, "--require-kernel")
+        .map_err(|msg| PccElfError::new("E_USAGE", msg))?;
+    let mut required_kernels = Vec::with_capacity(raw_kernels.len());
+    for raw in &raw_kernels {
+        required_kernels.push(parse_require_kernel_spec(raw)?);
+    }
+    let out_adoc_path = cli_arg_val_checked(rest, "--out-adoc")?.map(PathBuf::from);
+    Ok(CheckClaimRegistryArgs {
+        registry_path,
+        required_kernels,
+        out_adoc_path,
     })
 }
 
@@ -1493,6 +1551,84 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             }
             true
         }
+        "verify-static-pvh-entry" => {
+            let vargs = match parse_verify_static_pvh_entry_args(rest) {
+                Ok(a) => a,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error",
+                            "verified": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                        })
+                    );
+                    std::process::exit(2);
+                }
+            };
+            match run_verify_static_pvh_entry(&vargs) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "rejected",
+                            "verified": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
+        "check-claim-registry" => {
+            let cargs = match parse_check_claim_registry_args(rest) {
+                Ok(a) => a,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error",
+                            "passed": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                        })
+                    );
+                    std::process::exit(2);
+                }
+            };
+            match run_check_claim_registry(&cargs) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "rejected",
+                            "passed": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -2663,5 +2799,64 @@ mod tests {
         .expect("valid certify-sw-base args must parse");
         assert_eq!(ok.cache_dir, PathBuf::from("/tmp/sw-base-cache"));
         assert_eq!(ok.timeout_ms, 450_000);
+    }
+
+    #[test]
+    fn p3_verify_static_pvh_entry_and_check_claim_registry_cli_parsers() {
+        let parsed = parse_verify_static_pvh_entry_args(&to_args(&[
+            "--elf",
+            "unikernel.elf",
+            "--vaddr",
+            "0x100000",
+            "--len",
+            "64",
+            "--generation",
+            "3",
+        ]))
+        .expect("valid verify-static-pvh-entry args");
+        assert_eq!(parsed.elf_path, PathBuf::from("unikernel.elf"));
+        assert_eq!(parsed.vaddr, 0x10_0000);
+        assert_eq!(parsed.len, 64);
+        assert_eq!(parsed.generation, 3);
+        assert_eq!(parsed.expected_blake3, None);
+
+        let missing_len = parse_verify_static_pvh_entry_args(&to_args(&[
+            "--elf",
+            "unikernel.elf",
+            "--vaddr",
+            "0x100000",
+        ]))
+        .expect_err("missing --len must fail closed");
+        assert_eq!(missing_len.code, "E_USAGE");
+
+        let spec = format!(
+            "{}:{}:{}:{}",
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32),
+            "44".repeat(32)
+        );
+        let parsed_reg = parse_check_claim_registry_args(&to_args(&[
+            "--registry",
+            "claims.json",
+            "--require-kernel",
+            &spec,
+            "--out-adoc",
+            "vault.adoc",
+        ]))
+        .expect("valid check-claim-registry args");
+        assert_eq!(parsed_reg.registry_path, PathBuf::from("claims.json"));
+        assert_eq!(parsed_reg.required_kernels.len(), 1);
+        assert_eq!(parsed_reg.required_kernels[0].spec_id, [0x11u8; 32]);
+        assert_eq!(parsed_reg.out_adoc_path, Some(PathBuf::from("vault.adoc")));
+
+        let bad_kernel = parse_check_claim_registry_args(&to_args(&[
+            "--registry",
+            "claims.json",
+            "--require-kernel",
+            "not-4-parts",
+        ]))
+        .expect_err("malformed --require-kernel must fail closed");
+        assert_eq!(bad_kernel.code, "E_USAGE");
     }
 }
