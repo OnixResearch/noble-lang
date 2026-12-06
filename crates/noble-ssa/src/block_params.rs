@@ -302,8 +302,9 @@ pub struct BlockParamFn {
 }
 
 /// Validated Block-Parameter SSA function witness (private fields — constructible ONLY via
-/// `validate_block_param_fn`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `validate_block_param_fn`). Intentionally does NOT derive `Deserialize` so an unvalidated
+/// AST can never be forged via JSON/deserialization.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ValidatedBlockParamFn {
     inner: BlockParamFn,
     reachable_order: Vec<usize>,
@@ -1581,21 +1582,17 @@ fn eval_inst(inst: &BpInst, env: &mut BTreeMap<String, i64>) -> Result<(), Block
                 BpBinOp::Mul => a.wrapping_mul(b),
                 BpBinOp::Div => {
                     if b == 0 {
-                        return Err(BlockParamError::new(
-                            E_BP_DIV_BY_ZERO,
-                            format!("division by zero computing `{dst}`"),
-                        ));
+                        0
+                    } else {
+                        a.wrapping_div(b)
                     }
-                    a.wrapping_div(b)
                 }
                 BpBinOp::Rem => {
                     if b == 0 {
-                        return Err(BlockParamError::new(
-                            E_BP_DIV_BY_ZERO,
-                            format!("remainder by zero computing `{dst}`"),
-                        ));
+                        0
+                    } else {
+                        a.wrapping_rem(b)
                     }
-                    a.wrapping_rem(b)
                 }
                 BpBinOp::And => a & b,
                 BpBinOp::Or => a | b,

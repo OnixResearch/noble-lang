@@ -15,7 +15,7 @@
     "command": "cargo test --locked -p noble-ssa block_params",
     "exit_code": 0,
     "passed_count": 14,
-    "wall_ms": 28.32,
+    "wall_ms": 24.984,
     "tests": [
       "block_params::tests::test_01_parse_validate_and_eval_fib_loop",
       "block_params::tests::test_02_cyclic_swap_no_lost_copy_in_lowering",
@@ -37,7 +37,7 @@
     "command": "cargo clippy --locked --workspace --all-targets -- -D warnings",
     "exit_code": 0,
     "warnings": 0,
-    "wall_ms": 73.38
+    "wall_ms": 18295.637
   },
   "verified_properties": {
     "zero_phi_nodes_enforced": true,
@@ -92,5 +92,5 @@
       "E_BP_UNREACHABLE_BLOCK"
     ]
   },
-  "total_wall_ms": 103.06
+  "total_wall_ms": 18322.205
 }

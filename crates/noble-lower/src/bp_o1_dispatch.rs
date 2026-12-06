@@ -63,6 +63,8 @@ pub const E_SLOT_DUPLICATE_CONTRACT: &str = "E_SLOT_DUPLICATE_CONTRACT";
 pub const E_SLOT_NOT_FOUND: &str = "E_SLOT_NOT_FOUND";
 pub const E_SLOT_OUT_OF_BOUNDS: &str = "E_SLOT_OUT_OF_BOUNDS";
 pub const E_SLOT_HASH_MISMATCH: &str = "E_SLOT_HASH_MISMATCH";
+pub const E_SLOT_OFFSET_MISMATCH: &str = "E_SLOT_OFFSET_MISMATCH";
+pub const E_SLOT_IMAGE_RANGE_OOB: &str = "E_SLOT_IMAGE_RANGE_OOB";
 pub const E_SLOT_SUBSUMPTION_VIOLATION: &str = "E_SLOT_SUBSUMPTION_VIOLATION";
 pub const E_SLOT_REL32_OVERFLOW: &str = "E_SLOT_REL32_OVERFLOW";
 pub const E_SLOT_INDIRECT_GADGET_DETECTED: &str = "E_SLOT_INDIRECT_GADGET_DETECTED";
@@ -249,6 +251,70 @@ impl X86Emitter {
         // movzx rax, al
         self.emit_bytes(&[0x48, 0x0F, 0xB6, 0xC0]);
     }
+
+    /// Emit total, `#DE`-free signed 64-bit `Div` or `Rem` (`rax = dividend`, `rcx = divisor`):
+    /// - `rcx == 0` -> `rax = 0`
+    /// - `rax == i64::MIN && rcx == -1` -> `rax = i64::MIN` (`Div`) or `0` (`Rem`)
+    /// - otherwise -> `cqo; idiv rcx` (and `mov rax, rdx` for `Rem`).
+    fn emit_div_or_rem(&mut self, is_rem: bool) {
+        let patch_rel32 = |code: &mut [u8], disp_off: usize, target: usize| {
+            let next_ip = disp_off + 4;
+            let rel = (target as isize - next_ip as isize) as i32;
+            code[disp_off..disp_off + 4].copy_from_slice(&rel.to_le_bytes());
+        };
+
+        // Guard 1: test rcx, rcx; je div_zero
+        self.emit_bytes(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+        self.emit_bytes(&[0x0F, 0x84]); // je rel32
+        let je_zero_disp = self.code.len();
+        self.emit_i32(0);
+
+        // Guard 2: if rcx == -1 && rax == i64::MIN, avoid x86-64 idiv #DE trap.
+        self.emit_mov_imm64(2, -1); // movabs rdx, -1
+        self.emit_bytes(&[0x48, 0x39, 0xD1]); // cmp rcx, rdx
+        self.emit_bytes(&[0x0F, 0x85]); // jne do_idiv
+        let jne_not_neg1_disp = self.code.len();
+        self.emit_i32(0);
+
+        self.emit_mov_imm64(2, i64::MIN); // movabs rdx, i64::MIN
+        self.emit_bytes(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+        self.emit_bytes(&[0x0F, 0x85]); // jne do_idiv
+        let jne_not_min_disp = self.code.len();
+        self.emit_i32(0);
+
+        // Overflow path: rax == i64::MIN && rcx == -1
+        if is_rem {
+            self.emit_mov_imm64(0, 0); // Rem -> 0
+        }
+        // For Div, rax is already i64::MIN.
+        self.emit_u8(0xE9); // jmp done
+        let jmp_overflow_done_disp = self.code.len();
+        self.emit_i32(0);
+
+        // div_zero:
+        let div_zero_target = self.code.len();
+        self.emit_mov_imm64(0, 0); // movabs rax, 0
+        self.emit_u8(0xE9); // jmp done
+        let jmp_zero_done_disp = self.code.len();
+        self.emit_i32(0);
+
+        // do_idiv:
+        let do_idiv_target = self.code.len();
+        self.emit_bytes(&[0x48, 0x99]); // cqo
+        self.emit_bytes(&[0x48, 0xF7, 0xF9]); // idiv rcx
+        if is_rem {
+            self.emit_bytes(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+        }
+
+        // done:
+        let done_target = self.code.len();
+
+        patch_rel32(&mut self.code, je_zero_disp, div_zero_target);
+        patch_rel32(&mut self.code, jne_not_neg1_disp, do_idiv_target);
+        patch_rel32(&mut self.code, jne_not_min_disp, do_idiv_target);
+        patch_rel32(&mut self.code, jmp_overflow_done_disp, done_target);
+        patch_rel32(&mut self.code, jmp_zero_done_disp, done_target);
+    }
 }
 
 /// Assign deterministic `[rbp - 8*(idx+1)]` stack slots to every variable in a `FlatLoweredFn`.
@@ -350,20 +416,13 @@ pub fn lower_flat_fn_to_x86_64(flat: &FlatLoweredFn) -> Result<CompiledBpX86Fn, 
                         BpBinOp::Add => em.emit_bytes(&[0x48, 0x01, 0xC8]), // add rax, rcx
                         BpBinOp::Sub => em.emit_bytes(&[0x48, 0x29, 0xC8]), // sub rax, rcx
                         BpBinOp::Mul => em.emit_bytes(&[0x48, 0x0F, 0xAF, 0xC1]), // imul rax, rcx
-                        BpBinOp::Div => {
-                            em.emit_bytes(&[0x48, 0x99]); // cqo
-                            em.emit_bytes(&[0x48, 0xF7, 0xF9]); // idiv rcx
-                        }
-                        BpBinOp::Rem => {
-                            em.emit_bytes(&[0x48, 0x99]); // cqo
-                            em.emit_bytes(&[0x48, 0xF7, 0xF9]); // idiv rcx
-                            em.emit_bytes(&[0x48, 0x89, 0xD0]); // mov rax, rdx
-                        }
+                        BpBinOp::Div => em.emit_div_or_rem(false),
+                        BpBinOp::Rem => em.emit_div_or_rem(true),
                         BpBinOp::And => em.emit_bytes(&[0x48, 0x21, 0xC8]), // and rax, rcx
                         BpBinOp::Or => em.emit_bytes(&[0x48, 0x09, 0xC8]),  // or rax, rcx
                         BpBinOp::Xor => em.emit_bytes(&[0x48, 0x31, 0xC8]), // xor rax, rcx
                         BpBinOp::Shl => em.emit_bytes(&[0x48, 0xD3, 0xE0]), // shl rax, cl
-                        BpBinOp::Shr => em.emit_bytes(&[0x48, 0xD3, 0xF8]), // sar rax, cl
+                        BpBinOp::Shr => em.emit_bytes(&[0x48, 0xD3, 0xE8]), // shr rax, cl (logical)
                         BpBinOp::Eq => em.emit_cmp_setcc(0x94),             // sete
                         BpBinOp::Ne => em.emit_cmp_setcc(0x95),             // setne
                         BpBinOp::Lt => em.emit_cmp_setcc(0x9C),             // setl
@@ -543,20 +602,21 @@ pub fn execute_x86_64_bp_code(
                     BpDispatchError::new(E_BP_EXEC_OOB_IP, format!("negative jmp target {next}"))
                 })?;
             }
-            // 0x0F two-byte opcodes: jne rel32, setcc al
+            // 0x0F two-byte opcodes: je rel32, jne rel32, setcc al
             0x0F => {
                 let b1 = *code.get(ip + 1).ok_or_else(|| {
                     BpDispatchError::new(E_BP_EXEC_OOB_IP, "truncated 0x0F opcode")
                 })?;
                 match b1 {
-                    0x85 => {
+                    0x84 | 0x85 => {
                         let rel = read_i32(code, ip + 2)?;
-                        if !zf {
+                        let taken = if b1 == 0x84 { zf } else { !zf };
+                        if taken {
                             let next = (ip + 6) as isize + (rel as isize);
                             ip = usize::try_from(next).map_err(|_| {
                                 BpDispatchError::new(
                                     E_BP_EXEC_OOB_IP,
-                                    format!("negative jne target {next}"),
+                                    format!("negative jcc target {next}"),
                                 )
                             })?;
                         } else {
@@ -690,17 +750,43 @@ pub fn execute_x86_64_bp_code(
                         regs[0] ^= regs[1];
                         ip += 3;
                     }
-                    // cmp rax, rcx
+                    // cmp r/m64, r64 (0xC8: rax,rcx; 0xD0: rax,rdx; 0xD1: rcx,rdx)
                     0x39 => {
-                        let (diff, overflow) = regs[0].overflowing_sub(regs[1]);
+                        let modrm = *code.get(ip + 2).ok_or_else(|| {
+                            BpDispatchError::new(E_BP_EXEC_OOB_IP, "truncated cmp")
+                        })?;
+                        let (lhs, rhs) = match modrm {
+                            0xC8 => (regs[0], regs[1]),
+                            0xD0 => (regs[0], regs[2]),
+                            0xD1 => (regs[1], regs[2]),
+                            _ => {
+                                return Err(BpDispatchError::new(
+                                    E_BP_EXEC_INVALID_OPCODE,
+                                    format!("unsupported 0x39 modrm 0x{modrm:02x} at ip={ip}"),
+                                ));
+                            }
+                        };
+                        let (diff, overflow) = lhs.overflowing_sub(rhs);
                         zf = diff == 0;
                         sf = diff < 0;
                         of = overflow;
                         ip += 3;
                     }
-                    // test rax, rax
+                    // test r/m64, r64 (0xC0: rax,rax; 0xC9: rcx,rcx)
                     0x85 => {
-                        let res = regs[0];
+                        let modrm = *code.get(ip + 2).ok_or_else(|| {
+                            BpDispatchError::new(E_BP_EXEC_OOB_IP, "truncated test")
+                        })?;
+                        let res = match modrm {
+                            0xC0 => regs[0],
+                            0xC9 => regs[1],
+                            _ => {
+                                return Err(BpDispatchError::new(
+                                    E_BP_EXEC_INVALID_OPCODE,
+                                    format!("unsupported 0x85 modrm 0x{modrm:02x} at ip={ip}"),
+                                ));
+                            }
+                        };
                         zf = res == 0;
                         sf = res < 0;
                         of = false;
@@ -711,21 +797,21 @@ pub fn execute_x86_64_bp_code(
                         regs[2] = if regs[0] < 0 { -1 } else { 0 };
                         ip += 2;
                     }
-                    // idiv rcx
+                    // idiv rcx (faithful x86-64 #DE trap on divisor==0 or i64::MIN / -1)
                     0xF7 => {
                         let divisor = regs[1];
-                        if divisor == 0 {
+                        let dividend = regs[0];
+                        if divisor == 0 || (dividend == i64::MIN && divisor == -1) {
                             return Err(BpDispatchError::new(
                                 E_BP_EXEC_DIV_BY_ZERO,
-                                "x86-64 idiv by zero",
+                                "x86-64 idiv #DE trap (div by zero or i64::MIN / -1)",
                             ));
                         }
-                        let dividend = regs[0];
                         regs[0] = dividend.wrapping_div(divisor);
                         regs[2] = dividend.wrapping_rem(divisor);
                         ip += 3;
                     }
-                    // shl rax, cl (0xE0) / sar rax, cl (0xF8)
+                    // shl rax, cl (0xE0) / shr rax, cl (0xE8, logical) / sar rax, cl (0xF8, arithmetic)
                     0xD3 => {
                         let modrm = *code.get(ip + 2).ok_or_else(|| {
                             BpDispatchError::new(E_BP_EXEC_OOB_IP, "truncated shift")
@@ -733,6 +819,7 @@ pub fn execute_x86_64_bp_code(
                         let shift = (regs[1] as u32) & 63;
                         match modrm {
                             0xE0 => regs[0] = regs[0].wrapping_shl(shift),
+                            0xE8 => regs[0] = ((regs[0] as u64).wrapping_shr(shift)) as i64,
                             0xF8 => regs[0] = regs[0].wrapping_shr(shift),
                             _ => {
                                 return Err(BpDispatchError::new(
@@ -863,7 +950,110 @@ impl ContractDescriptor {
     }
 }
 
-/// Verified implementation certificate binding a `ContractDescriptor` to exact RX machine bytes.
+/// Immutable executable RX image owning the exact machine-code bytes.
+///
+/// Hands out private-constructor [`VerifiedImageRange`] handles whose `(offset, len, blake3)`
+/// triple is derived strictly from the exact same immutable byte slice inside this image,
+/// making detached `(cert, code_slice, code_offset)` tuples a compile-time impossibility.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedExecutableImage {
+    bytes: Vec<u8>,
+    image_blake3: [u8; 32],
+}
+
+impl VerifiedExecutableImage {
+    /// Construct an immutable executable image and compute its whole-image BLAKE3 digest.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        let image_blake3 = *blake3::hash(&bytes).as_bytes();
+        Self {
+            bytes,
+            image_blake3,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub fn image_blake3(&self) -> [u8; 32] {
+        self.image_blake3
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Derive a bound [`VerifiedImageRange`] handle from `[offset .. offset + len]` of this
+    /// immutable image. Fails closed with `E_SLOT_IMAGE_RANGE_OOB` if out of bounds.
+    pub fn range(&self, offset: u32, len: u32) -> Result<VerifiedImageRange, BpDispatchError> {
+        let start = offset as usize;
+        let end = start.checked_add(len as usize).ok_or_else(|| {
+            BpDispatchError::new(
+                E_SLOT_IMAGE_RANGE_OOB,
+                format!("image range overflow: offset={offset}, len={len}"),
+            )
+        })?;
+        let slice = self.bytes.get(start..end).ok_or_else(|| {
+            BpDispatchError::new(
+                E_SLOT_IMAGE_RANGE_OOB,
+                format!(
+                    "image range [{}..{}) out of bounds for image len {}",
+                    start,
+                    end,
+                    self.bytes.len()
+                ),
+            )
+        })?;
+        let blake3 = *blake3::hash(slice).as_bytes();
+        Ok(VerifiedImageRange {
+            image_blake3: self.image_blake3,
+            offset,
+            len,
+            blake3,
+        })
+    }
+}
+
+/// Private-constructor handle binding an exact `(offset, len, blake3)` range inside an immutable
+/// [`VerifiedExecutableImage`]. Intentionally does NOT derive `Deserialize` so callers cannot
+/// forge a detached `(offset, blake3)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedImageRange {
+    image_blake3: [u8; 32],
+    offset: u32,
+    len: u32,
+    blake3: [u8; 32],
+}
+
+impl VerifiedImageRange {
+    pub fn image_blake3(&self) -> [u8; 32] {
+        self.image_blake3
+    }
+
+    pub fn offset(&self) -> u32 {
+        self.offset
+    }
+
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn blake3(&self) -> [u8; 32] {
+        self.blake3
+    }
+}
+
+/// Verified implementation certificate carrying an externally certified proof digest
+/// (`impl_cert_blake3`) that binds a `ContractDescriptor` to an exact RX machine-code
+/// range `(code_offset, code_len, code_blake3)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplCert {
     pub contract: ContractDescriptor,
@@ -905,10 +1095,11 @@ impl ImplCert {
         *hasher.finalize().as_bytes()
     }
 
-    /// Construct a certified `ImplCert` from a `ContractDescriptor`, target offset, and machine bytes.
-    pub fn new(contract: ContractDescriptor, code_offset: u32, code: &[u8]) -> Self {
-        let code_blake3 = *blake3::hash(code).as_bytes();
-        let code_len = code.len() as u32;
+    /// Construct an `ImplCert` bound to a [`VerifiedImageRange`] from an immutable RX image.
+    pub fn from_verified_range(contract: ContractDescriptor, range: &VerifiedImageRange) -> Self {
+        let code_blake3 = range.blake3();
+        let code_offset = range.offset();
+        let code_len = range.len();
         let impl_cert_blake3 =
             Self::compute_digest(&contract, &code_blake3, code_offset, code_len);
         Self {
@@ -920,8 +1111,9 @@ impl ImplCert {
         }
     }
 
-    /// Fail-closed verification of both machine-code BLAKE3 and canonical `impl_cert_blake3`.
-    pub fn verify(&self, actual_code: &[u8]) -> Result<(), BpDispatchError> {
+    /// Fail-closed verification of offset, length, machine-code BLAKE3, and canonical
+    /// `impl_cert_blake3` against a bound [`VerifiedImageRange`].
+    pub fn verify_range(&self, range: &VerifiedImageRange) -> Result<(), BpDispatchError> {
         let Self {
             contract,
             code_blake3,
@@ -930,17 +1122,26 @@ impl ImplCert {
             impl_cert_blake3,
         } = self;
 
-        if actual_code.len() != *code_len as usize {
+        if *code_offset != range.offset() {
             return Err(BpDispatchError::new(
-                E_SLOT_HASH_MISMATCH,
+                E_SLOT_OFFSET_MISMATCH,
                 format!(
-                    "code length mismatch: cert expects {code_len}, actual {}",
-                    actual_code.len()
+                    "code offset mismatch: cert expects 0x{:x}, verified image range is at 0x{:x}",
+                    code_offset,
+                    range.offset()
                 ),
             ));
         }
-        let actual_code_hash = *blake3::hash(actual_code).as_bytes();
-        if actual_code_hash != *code_blake3 {
+        if *code_len != range.len() {
+            return Err(BpDispatchError::new(
+                E_SLOT_HASH_MISMATCH,
+                format!(
+                    "code length mismatch: cert expects {code_len}, verified image range len is {}",
+                    range.len()
+                ),
+            ));
+        }
+        if *code_blake3 != range.blake3() {
             return Err(BpDispatchError::new(
                 E_SLOT_HASH_MISMATCH,
                 "machine code BLAKE3 mismatch against ImplCert",
@@ -1020,15 +1221,20 @@ impl ContractSlotTable {
         self.slots.is_empty()
     }
 
-    /// Register a verified `ImplCert` + machine bytes at load time, returning its fixed `u16` slot.
-    pub fn register_slot(&mut self, cert: ImplCert, code: &[u8]) -> Result<u16, BpDispatchError> {
+    /// Register a verified `ImplCert` + bound [`VerifiedImageRange`] at load time, returning its
+    /// fixed `u16` slot.
+    pub fn register_slot(
+        &mut self,
+        cert: ImplCert,
+        range: &VerifiedImageRange,
+    ) -> Result<u16, BpDispatchError> {
         if self.slots.len() >= MAX_SLOTS {
             return Err(BpDispatchError::new(
                 E_SLOT_TABLE_FULL,
                 format!("dispatch table reached MAX_SLOTS ({MAX_SLOTS})"),
             ));
         }
-        cert.verify(code)?;
+        cert.verify_range(range)?;
         if self.contract_to_slot.contains_key(&cert.contract.contract_id) {
             return Err(BpDispatchError::new(
                 E_SLOT_DUPLICATE_CONTRACT,
@@ -1043,7 +1249,7 @@ impl ContractSlotTable {
             .ok_or_else(|| {
                 BpDispatchError::new(E_SLOT_REL32_OVERFLOW, "stub_base_offset overflow")
             })?;
-        let stub_bytes = encode_direct_call_stub(stub_offset, cert.code_offset)?;
+        let stub_bytes = encode_direct_call_stub(stub_offset, range.offset())?;
 
         let contract_id = cert.contract.contract_id;
         self.slots.push(SlotEntry {
@@ -1073,14 +1279,15 @@ impl ContractSlotTable {
         })
     }
 
-    /// Atomically hot-swap `slot` with `new_cert` + `new_code` after verifying:
-    /// 1. Exact `impl_cert` & machine-code BLAKE3 digest (`E_SLOT_HASH_MISMATCH`), and
+    /// Atomically hot-swap `slot` with `new_cert` + bound `new_range` after verifying:
+    /// 1. Exact `code_offset`, `code_len`, `code_blake3`, and canonical `impl_cert_blake3`
+    ///    against the immutable `VerifiedImageRange` (`E_SLOT_OFFSET_MISMATCH` / `E_SLOT_HASH_MISMATCH`), and
     /// 2. Directional contract subsumption `c_new ⊑ c_old` (`E_SLOT_SUBSUMPTION_VIOLATION`).
     pub fn hot_swap_slot(
         &mut self,
         slot: u16,
         new_cert: ImplCert,
-        new_code: &[u8],
+        new_range: &VerifiedImageRange,
     ) -> Result<HotSwapReceipt, BpDispatchError> {
         let idx = slot as usize;
         if idx >= self.slots.len() {
@@ -1090,8 +1297,8 @@ impl ContractSlotTable {
             ));
         }
 
-        // Fail-closed: verify digest and directional subsumption BEFORE mutating anything.
-        new_cert.verify(new_code)?;
+        // Fail-closed: verify offset/digest and directional subsumption BEFORE mutating anything.
+        new_cert.verify_range(new_range)?;
         new_cert.contract.subsumes(&self.slots[idx].cert.contract)?;
 
         let stub_offset = self
@@ -1100,7 +1307,7 @@ impl ContractSlotTable {
             .ok_or_else(|| {
                 BpDispatchError::new(E_SLOT_REL32_OVERFLOW, "stub_base_offset overflow")
             })?;
-        let new_stub_bytes = encode_direct_call_stub(stub_offset, new_cert.code_offset)?;
+        let new_stub_bytes = encode_direct_call_stub(stub_offset, new_range.offset())?;
         let old_table_blake3 = self.table_blake3();
 
         let old_contract_id = self.slots[idx].cert.contract.contract_id;
@@ -1358,6 +1565,20 @@ mod tests {
         }
     }
 
+    fn make_image_with_slices(slices: &[(u32, &[u8])]) -> VerifiedExecutableImage {
+        let max_end = slices
+            .iter()
+            .map(|(off, code)| (*off as usize) + code.len())
+            .max()
+            .unwrap_or(0);
+        let mut buf = vec![0xCCu8; max_end.max(0x6000)];
+        for (off, code) in slices {
+            let start = *off as usize;
+            buf[start..start + code.len()].copy_from_slice(code);
+        }
+        VerifiedExecutableImage::new(buf)
+    }
+
     #[test]
     fn test_06_o1_slot_registration_and_resolution() {
         let mut table = ContractSlotTable::new(0x1000);
@@ -1365,12 +1586,15 @@ mod tests {
         let c1 = make_contract("fn/cksum/v1", "spec/cksum", 128, 1000, CAP_MEM_READ, 0x01);
         let code0 = vec![0x48, 0x31, 0xC0, 0xC3];
         let code1 = vec![0x48, 0x89, 0xF8, 0xC3];
+        let img = make_image_with_slices(&[(0x4000, &code0), (0x4100, &code1)]);
+        let r0 = img.range(0x4000, code0.len() as u32).unwrap();
+        let r1 = img.range(0x4100, code1.len() as u32).unwrap();
 
         let s0 = table
-            .register_slot(ImplCert::new(c0.clone(), 0x4000, &code0), &code0)
+            .register_slot(ImplCert::from_verified_range(c0.clone(), &r0), &r0)
             .expect("reg s0");
         let s1 = table
-            .register_slot(ImplCert::new(c1.clone(), 0x4100, &code1), &code1)
+            .register_slot(ImplCert::from_verified_range(c1.clone(), &r1), &r1)
             .expect("reg s1");
 
         assert_eq!(s0, 0);
@@ -1386,8 +1610,10 @@ mod tests {
         let mut table = ContractSlotTable::new(0x2000);
         let c = make_contract("fn/direct/v1", "spec/direct", 64, 200, CAP_PURE, 0x01);
         let code = vec![0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+        let img = make_image_with_slices(&[(0x5000, &code)]);
+        let r = img.range(0x5000, code.len() as u32).unwrap();
         let slot = table
-            .register_slot(ImplCert::new(c, 0x5000, &code), &code)
+            .register_slot(ImplCert::from_verified_range(c, &r), &r)
             .expect("reg");
 
         let entry = table.dispatch_slot(slot).unwrap();
@@ -1416,15 +1642,23 @@ mod tests {
             0x03,
         );
         let code_old = vec![0x90, 0xC3];
+        let code_new = vec![0x48, 0x31, 0xC0, 0xC3];
+        let img = make_image_with_slices(&[(0x3000, &code_old), (0x3800, &code_new)]);
+        let r_old = img.range(0x3000, code_old.len() as u32).unwrap();
+        let r_new = img.range(0x3800, code_new.len() as u32).unwrap();
+
         let slot = table
-            .register_slot(ImplCert::new(c_old, 0x3000, &code_old), &code_old)
+            .register_slot(ImplCert::from_verified_range(c_old, &r_old), &r_old)
             .expect("reg old");
 
         // Stronger new contract: smaller stack, smaller step budget, fewer caps, fewer ISA bits.
         let c_new = make_contract("fn/kv/v2", "spec/kv", 128, 1500, CAP_MEM_READ, 0x01);
-        let code_new = vec![0x48, 0x31, 0xC0, 0xC3];
         let receipt = table
-            .hot_swap_slot(slot, ImplCert::new(c_new.clone(), 0x3800, &code_new), &code_new)
+            .hot_swap_slot(
+                slot,
+                ImplCert::from_verified_range(c_new.clone(), &r_new),
+                &r_new,
+            )
             .expect("hot swap");
 
         assert_eq!(receipt.slot_index, slot);
@@ -1440,14 +1674,22 @@ mod tests {
         let mut table = ContractSlotTable::new(0x1000);
         let c_old = make_contract("fn/pure/v1", "spec/pure", 64, 500, CAP_PURE, 0x01);
         let code_old = vec![0xC3];
+        let code_new = vec![0x90, 0xC3];
+        let img = make_image_with_slices(&[(0x3000, &code_old), (0x3100, &code_new)]);
+        let r_old = img.range(0x3000, code_old.len() as u32).unwrap();
+        let r_new = img.range(0x3100, code_new.len() as u32).unwrap();
+
         let slot = table
-            .register_slot(ImplCert::new(c_old, 0x3000, &code_old), &code_old)
+            .register_slot(ImplCert::from_verified_range(c_old, &r_old), &r_old)
             .expect("reg");
 
         let c_escalated = make_contract("fn/pure/v2", "spec/pure", 64, 500, CAP_DMA, 0x01);
-        let code_new = vec![0x90, 0xC3];
         let err = table
-            .hot_swap_slot(slot, ImplCert::new(c_escalated, 0x3100, &code_new), &code_new)
+            .hot_swap_slot(
+                slot,
+                ImplCert::from_verified_range(c_escalated, &r_new),
+                &r_new,
+            )
             .unwrap_err();
         assert_eq!(err.code, E_SLOT_SUBSUMPTION_VIOLATION);
         assert_eq!(table.dispatch_slot(slot).unwrap().generation, 1);
@@ -1458,21 +1700,38 @@ mod tests {
         let mut table = ContractSlotTable::new(0x1000);
         let c_old = make_contract("fn/a/v1", "spec/a", 128, 1000, CAP_MEM_READ, 0x01);
         let code_old = vec![0xC3];
+        let img = make_image_with_slices(&[
+            (0x3000, &code_old),
+            (0x3100, &code_old),
+            (0x3200, &code_old),
+        ]);
+        let r_old = img.range(0x3000, code_old.len() as u32).unwrap();
+        let r1 = img.range(0x3100, code_old.len() as u32).unwrap();
+        let r2 = img.range(0x3200, code_old.len() as u32).unwrap();
+
         let slot = table
-            .register_slot(ImplCert::new(c_old, 0x3000, &code_old), &code_old)
+            .register_slot(ImplCert::from_verified_range(c_old, &r_old), &r_old)
             .expect("reg");
 
         // Stack growth rejected.
         let c_big_stack = make_contract("fn/a/v2", "spec/a", 256, 1000, CAP_MEM_READ, 0x01);
         let err1 = table
-            .hot_swap_slot(slot, ImplCert::new(c_big_stack, 0x3100, &code_old), &code_old)
+            .hot_swap_slot(
+                slot,
+                ImplCert::from_verified_range(c_big_stack, &r1),
+                &r1,
+            )
             .unwrap_err();
         assert_eq!(err1.code, E_SLOT_SUBSUMPTION_VIOLATION);
 
         // Spec mismatch rejected.
         let c_other_spec = make_contract("fn/a/v3", "spec/other", 64, 500, CAP_PURE, 0x01);
         let err2 = table
-            .hot_swap_slot(slot, ImplCert::new(c_other_spec, 0x3200, &code_old), &code_old)
+            .hot_swap_slot(
+                slot,
+                ImplCert::from_verified_range(c_other_spec, &r2),
+                &r2,
+            )
             .unwrap_err();
         assert_eq!(err2.code, E_SLOT_SUBSUMPTION_VIOLATION);
     }
@@ -1482,18 +1741,24 @@ mod tests {
         let mut table = ContractSlotTable::new(0x1000);
         let c = make_contract("fn/t/v1", "spec/t", 64, 500, CAP_PURE, 0x01);
         let code = vec![0x48, 0x31, 0xC0, 0xC3];
-        let cert = ImplCert::new(c, 0x3000, &code);
+        let img = make_image_with_slices(&[(0x3000, &code)]);
+        let range = img.range(0x3000, code.len() as u32).unwrap();
+        let cert = ImplCert::from_verified_range(c, &range);
 
-        // 1-bit tamper in machine code bytes.
+        // 1-bit tamper in immutable image bytes at the same offset.
         let mut tampered_code = code.clone();
         tampered_code[0] ^= 0x01;
-        let err = table.register_slot(cert.clone(), &tampered_code).unwrap_err();
+        let tampered_img = make_image_with_slices(&[(0x3000, &tampered_code)]);
+        let tampered_range = tampered_img.range(0x3000, tampered_code.len() as u32).unwrap();
+        let err = table
+            .register_slot(cert.clone(), &tampered_range)
+            .unwrap_err();
         assert_eq!(err.code, E_SLOT_HASH_MISMATCH);
 
         // 1-bit tamper in cert digest.
         let mut tampered_cert = cert;
         tampered_cert.impl_cert_blake3[0] ^= 0x80;
-        let err2 = table.register_slot(tampered_cert, &code).unwrap_err();
+        let err2 = table.register_slot(tampered_cert, &range).unwrap_err();
         assert_eq!(err2.code, E_SLOT_HASH_MISMATCH);
     }
 
@@ -1505,9 +1770,12 @@ mod tests {
             let c1 = make_contract("fn/1", "spec/1", 64, 200, CAP_MEM_READ, 0x01);
             let code0 = vec![0xC3];
             let code1 = vec![0x90, 0xC3];
-            t.register_slot(ImplCert::new(c0, 0x4000, &code0), &code0)
+            let img = make_image_with_slices(&[(0x4000, &code0), (0x4100, &code1)]);
+            let r0 = img.range(0x4000, code0.len() as u32).unwrap();
+            let r1 = img.range(0x4100, code1.len() as u32).unwrap();
+            t.register_slot(ImplCert::from_verified_range(c0, &r0), &r0)
                 .unwrap();
-            t.register_slot(ImplCert::new(c1, 0x4100, &code1), &code1)
+            t.register_slot(ImplCert::from_verified_range(c1, &r1), &r1)
                 .unwrap();
             t
         };
@@ -1553,14 +1821,91 @@ mod tests {
         let mut table = ContractSlotTable::new(0x1000);
         let desc1 = make_contract("fn/double/v1", "spec/double", 64, 100, CAP_PURE, 0x01);
         let desc2 = make_contract("fn/double/v2", "spec/double", 64, 80, CAP_PURE, 0x01);
+        let img = make_image_with_slices(&[(0x4000, &c1.code), (0x4200, &c2.code)]);
+        let r1 = img.range(0x4000, c1.code.len() as u32).unwrap();
+        let r2 = img.range(0x4200, c2.code.len() as u32).unwrap();
 
         let slot = table
-            .register_slot(ImplCert::new(desc1, 0x4000, &c1.code), &c1.code)
+            .register_slot(ImplCert::from_verified_range(desc1, &r1), &r1)
             .expect("register v1");
         let receipt = table
-            .hot_swap_slot(slot, ImplCert::new(desc2, 0x4200, &c2.code), &c2.code)
+            .hot_swap_slot(slot, ImplCert::from_verified_range(desc2, &r2), &r2)
             .expect("hot-swap v2");
         assert_eq!(receipt.new_generation, 2);
         assert_eq!(table.audit_zero_indirect_gadgets().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_14_arith_boundary_parity_shr_div_rem_no_trap() {
+        // Logical right shift (`shr`): -2 >> 1 == i64::MAX, i64::MIN >> 63 == 1
+        let shr_src = r#"
+            fn do_shr(%a: i64, %b: i64) -> i64 {
+            entry:
+                %r = shr %a, %b
+                ret %r
+            }
+        "#;
+        let (shr_val, shr_x86) = compile_src(shr_src);
+        for (a, b, expected) in [(-2i64, 1i64, i64::MAX), (i64::MIN, 63, 1)] {
+            let ref_res =
+                eval_block_param_fn(shr_val.func(), &[a, b], DEFAULT_EVAL_STEP_BUDGET).unwrap();
+            let x86_res = execute_x86_64_bp_code(&shr_x86, &[a, b], 10_000).unwrap();
+            assert_eq!(ref_res.return_value, expected);
+            assert_eq!(x86_res.return_value, expected);
+        }
+
+        // Total signed Div: i64::MIN / -1 == i64::MIN, 42 / 0 == 0 (zero #DE trap)
+        let div_src = r#"
+            fn do_div(%a: i64, %b: i64) -> i64 {
+            entry:
+                %r = div %a, %b
+                ret %r
+            }
+        "#;
+        let (div_val, div_x86) = compile_src(div_src);
+        for (a, b, expected) in [(i64::MIN, -1i64, i64::MIN), (42, 0, 0), (-42, 7, -6)] {
+            let ref_res =
+                eval_block_param_fn(div_val.func(), &[a, b], DEFAULT_EVAL_STEP_BUDGET).unwrap();
+            let x86_res = execute_x86_64_bp_code(&div_x86, &[a, b], 10_000).unwrap();
+            assert_eq!(ref_res.return_value, expected);
+            assert_eq!(x86_res.return_value, expected);
+        }
+
+        // Total signed Rem: i64::MIN % -1 == 0, 42 % 0 == 0 (zero #DE trap)
+        let rem_src = r#"
+            fn do_rem(%a: i64, %b: i64) -> i64 {
+            entry:
+                %r = rem %a, %b
+                ret %r
+            }
+        "#;
+        let (rem_val, rem_x86) = compile_src(rem_src);
+        for (a, b, expected) in [(i64::MIN, -1i64, 0i64), (42, 0, 0), (-43, 7, -1)] {
+            let ref_res =
+                eval_block_param_fn(rem_val.func(), &[a, b], DEFAULT_EVAL_STEP_BUDGET).unwrap();
+            let x86_res = execute_x86_64_bp_code(&rem_x86, &[a, b], 10_000).unwrap();
+            assert_eq!(ref_res.return_value, expected);
+            assert_eq!(x86_res.return_value, expected);
+        }
+    }
+
+    #[test]
+    fn test_15_verified_image_range_offset_mismatch_and_oob_fail_closed() {
+        let mut table = ContractSlotTable::new(0x1000);
+        let c = make_contract("fn/off/v1", "spec/off", 64, 500, CAP_PURE, 0x01);
+        let code = vec![0x48, 0x31, 0xC0, 0xC3];
+        // Identical bytes placed at two different offsets inside the immutable image.
+        let img = make_image_with_slices(&[(0x3000, &code), (0x3400, &code)]);
+        let r_3000 = img.range(0x3000, code.len() as u32).unwrap();
+        let r_3400 = img.range(0x3400, code.len() as u32).unwrap();
+
+        // Cert bound to 0x3000 must fail closed when presented with range at 0x3400.
+        let cert_3000 = ImplCert::from_verified_range(c, &r_3000);
+        let err = table.register_slot(cert_3000, &r_3400).unwrap_err();
+        assert_eq!(err.code, E_SLOT_OFFSET_MISMATCH);
+
+        // Out-of-bounds image range fails closed.
+        let oob_err = img.range(img.len() as u32, 4).unwrap_err();
+        assert_eq!(oob_err.code, E_SLOT_IMAGE_RANGE_OOB);
     }
 }

@@ -3,22 +3,22 @@
   "title": "Block-Parameter SSA x86-64 Lowering + Zero-Symbol O(1) BLAKE3 Contract-Slot Dispatch Table",
   "status": "PASS",
   "module_relpath": "crates/noble-lower/src/bp_o1_dispatch.rs",
-  "module_sha256": "cafc9e94698c7cf9cdabcc50b7a99df29f36502d12b0a66e636ad0517989d1c5",
+  "module_sha256": "88dfe4aed9feaeeb06ac0ba66bfa93fa1282da4e8efe9c8b77ce7cd1af698fc1",
   "forbid_unsafe_code": true,
   "allow_attributes_count": 0,
   "cargo_test": {
     "command": "cargo test --locked -p noble-lower bp_o1_dispatch",
     "exit_status": 0,
-    "passed": 13,
+    "passed": 15,
     "failed": 0,
     "ignored": 0,
-    "wall_ms": 7841.697
+    "wall_ms": 66.377
   },
   "cargo_clippy": {
     "command": "cargo clippy --locked --workspace --all-targets -- -D warnings",
     "exit_status": 0,
     "warnings": 0,
-    "wall_ms": 6212.93
+    "wall_ms": 66.646
   },
   "invariants": {
     "block_param_x86_parity_verified": true,
@@ -29,5 +29,5 @@
     "fail_closed_tamper_and_escalation_rejected": true,
     "deterministic_table_blake3_verified": true
   },
-  "total_wall_ms": 14056.035
+  "total_wall_ms": 134.101
 }
