@@ -1,0 +1,89 @@
+{
+  "schema": "noble-p3-pt-boot-bridge-receipt/v1",
+  "milestone": "Phase-3-Track-F",
+  "status": "passed",
+  "wall_ms": 42029.023,
+  "lean_verification": {
+    "verified": true,
+    "proof_relpath": "verification/gpu-lower/proofs/NoblePtBootInitBridge.lean",
+    "proof_sha256": "a23f218c2e60d228f5abc8ab65f3f5d7739604bd54a339144fecf8bc090d81bb",
+    "line_count": 1418,
+    "exported_theorem_count": 5,
+    "exported_theorems": [
+      "NoblePtBootInitBridge.boot_pvh_init_establishes_wx_and_guard",
+      "NoblePtBootInitBridge.boot_init_discharges_lendMut_premises",
+      "NoblePtBootInitBridge.lendMut_with_invlpg_preserves_isolation",
+      "NoblePtBootInitBridge.irq_entry_preserves_pt_and_guard",
+      "NoblePtBootInitBridge.neg_missing_invlpg_stale_tlb_aliases"
+    ],
+    "sorry_count": 0,
+    "lean_warnings": 0,
+    "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "lean_compile_ms": 766.774,
+    "axiom_audit_ms": 137.342,
+    "leanexport_ms": 579.59,
+    "export_lines": 198357,
+    "export_bytes": 10044737,
+    "nanoda_passed": true,
+    "nanoda_ms": 246.712,
+    "nanoda_declarations_checked": 2664,
+    "nanoda_stack_size_bytes": 8388608,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 40267.671,
+    "wall_ms": 42017.147
+  },
+  "live_r5_hw_pvh_alignment": {
+    "c_lines": 0,
+    "clang_invocations": 0,
+    "lld_invocations": 0,
+    "verified_noble_os_bytes": 52782,
+    "elf_blake3": "a8af80cd6bb824f78cf5fabb7c1c031972db068698029b6a7d5bf37880000243",
+    "wx_enforced": true,
+    "zero_wx_segments": true,
+    "stack_guard_unmapped": true,
+    "independent_binary_audit": {
+      "elf_size_bytes": 90112,
+      "pt_load_segments": [
+        {
+          "index": 0,
+          "vaddr_hex": "0x200000",
+          "paddr_hex": "0x200000",
+          "filesz": 61440,
+          "memsz": 61440,
+          "perms": "R-X"
+        },
+        {
+          "index": 1,
+          "vaddr_hex": "0x20f000",
+          "paddr_hex": "0x20f000",
+          "filesz": 24576,
+          "memsz": 155648,
+          "perms": "RW-"
+        }
+      ],
+      "wx_pt_load_segments": 0,
+      "lean_layout_match": "r5HwBootLayout",
+      "pml4_vaddr_hex": "0x20f000",
+      "pdpt_vaddr_hex": "0x210000",
+      "pd_vaddr_hex": "0x211000",
+      "pt_vaddr_hex": "0x212000",
+      "pd0_2m_huge_rw_nx": true,
+      "pt_rx_leaf_pages": 15,
+      "pt_rw_nx_leaf_pages": 37,
+      "pt_unmapped_leaf_pages": 460,
+      "pt_wx_leaf_violations": 0,
+      "stack_guard_vaddr_hex": "0x230000",
+      "stack_guard_pt_index": 48,
+      "stack_guard_unmapped": true
+    }
+  },
+  "residual_tcb_boundary": {
+    "hardware_cpu_mmu_and_tlb_semantics": "Assumes x86-64 CPU hardware MMU/TLB honors CR0.WP=1, EFER.NXE=1, P=0 #PF, and invlpg/CR3 flush semantics.",
+    "vmm_pvh_loader": "Assumes Cloud Hypervisor / QEMU KVM PVH loader loads PT_LOAD segments at declared identity physical addresses before jumping to entry.",
+    "single_core_if0_during_pt_mutation": "Assumes atomic single-core IF=0 or IPI TLB shootdown before resuming recipient domain after applyLendMut."
+  }
+}
