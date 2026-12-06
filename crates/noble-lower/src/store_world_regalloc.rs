@@ -42,6 +42,7 @@ enum Gpr {
     Rdx = 2,
     Rbx = 3,
     Rsp = 4,
+    Rbp = 5,
     Rsi = 6,
     Rdi = 7,
     R8 = 8,
@@ -81,6 +82,7 @@ impl Gpr {
             Self::Rdx => "rdx",
             Self::Rbx => "rbx",
             Self::Rsp => "rsp",
+            Self::Rbp => "rbp",
             Self::Rsi => "rsi",
             Self::Rdi => "rdi",
             Self::R8 => "r8",
@@ -702,7 +704,7 @@ fn plan_allocation(prog: &StoreWorldSsaProgram) -> Result<AllocationPlan, CallEr
                     spill_intervals.len() - 1
                 }
             };
-            let off_usize = sp_idx.checked_mul(8).ok_or_else(|| {
+            let off_usize = (sp_idx + 1).checked_mul(8).ok_or_else(|| {
                 CallError::new("E_REGALLOC_FRAME_OVERFLOW", "spill stack offset overflow")
             })?;
             let off = u32::try_from(off_usize).map_err(|_| {
@@ -879,37 +881,39 @@ fn emit_mem_modrm_sib_disp(
     }
 }
 
-/// `mov dst, [rsp + off]` using compact `[rsp]` / `[rsp + disp8]` / `[rsp + disp32]`.
+/// `mov dst, [rbp - disp8]` (or `[rbp - disp32]` when `disp > 127`), matching `X86_64RegAllocSem.loadSpill`.
 fn emit_load_stack(out: &mut Vec<u8>, dst: Gpr, off: u32) -> Result<(), CallError> {
-    let disp = i32::try_from(off).map_err(|_| {
-        CallError::new("E_REGALLOC_FRAME_OVERFLOW", "stack offset exceeds i32")
-    })?;
+    if off == 0 {
+        return Err(CallError::new(
+            "E_REGALLOC_FRAME_OVERFLOW",
+            "spill offset must be >= 8",
+        ));
+    }
+    let disp = i32::try_from(off)
+        .ok()
+        .and_then(i32::checked_neg)
+        .ok_or_else(|| CallError::new("E_REGALLOC_FRAME_OVERFLOW", "stack offset exceeds i32"))?;
     emit_rex(out, true, dst.is_ext(), false, false, false);
     out.push(0x8b);
-    emit_mem_modrm_sib_disp(out, dst.low3(), Gpr::Rsp, None, disp);
+    emit_mem_modrm_sib_disp(out, dst.low3(), Gpr::Rbp, None, disp);
     Ok(())
 }
 
-/// `mov [rsp + off], src` using compact `[rsp]` / `[rsp + disp8]` / `[rsp + disp32]`.
+/// `mov [rbp - disp8], src` (or `[rbp - disp32]` when `disp > 127`), matching `X86_64RegAllocSem.storeSpill`.
 fn emit_store_stack(out: &mut Vec<u8>, off: u32, src: Gpr) -> Result<(), CallError> {
-    let disp = i32::try_from(off).map_err(|_| {
-        CallError::new("E_REGALLOC_FRAME_OVERFLOW", "stack offset exceeds i32")
-    })?;
+    if off == 0 {
+        return Err(CallError::new(
+            "E_REGALLOC_FRAME_OVERFLOW",
+            "spill offset must be >= 8",
+        ));
+    }
+    let disp = i32::try_from(off)
+        .ok()
+        .and_then(i32::checked_neg)
+        .ok_or_else(|| CallError::new("E_REGALLOC_FRAME_OVERFLOW", "stack offset exceeds i32"))?;
     emit_rex(out, true, src.is_ext(), false, false, false);
     out.push(0x89);
-    emit_mem_modrm_sib_disp(out, src.low3(), Gpr::Rsp, None, disp);
-    Ok(())
-}
-
-/// `mov qword ptr [rsp + off], imm32_sext` (direct stack immediate store).
-fn emit_store_stack_imm32(out: &mut Vec<u8>, off: u32, imm: i32) -> Result<(), CallError> {
-    let disp = i32::try_from(off).map_err(|_| {
-        CallError::new("E_REGALLOC_FRAME_OVERFLOW", "stack offset exceeds i32")
-    })?;
-    emit_rex(out, true, false, false, false, false);
-    out.push(0xc7);
-    emit_mem_modrm_sib_disp(out, 0, Gpr::Rsp, None, disp);
-    out.extend_from_slice(&imm.to_le_bytes());
+    emit_mem_modrm_sib_disp(out, src.low3(), Gpr::Rbp, None, disp);
     Ok(())
 }
 
@@ -978,17 +982,6 @@ fn emit_inc_r(out: &mut Vec<u8>, reg: Gpr) {
     emit_rex(out, true, false, false, reg.is_ext(), false);
     out.push(0xff);
     out.push(0xc0 | reg.low3());
-}
-
-/// `inc qword ptr [rsp + off]`.
-fn emit_inc_stack(out: &mut Vec<u8>, off: u32) -> Result<(), CallError> {
-    let disp = i32::try_from(off).map_err(|_| {
-        CallError::new("E_REGALLOC_FRAME_OVERFLOW", "stack offset exceeds i32")
-    })?;
-    emit_rex(out, true, false, false, false, false);
-    out.push(0xff);
-    emit_mem_modrm_sib_disp(out, 0, Gpr::Rsp, None, disp);
-    Ok(())
 }
 
 /// `cmp qword ptr [rsp + off], imm32_sext` (`imm8` compact form when in `i8`).
@@ -1546,12 +1539,8 @@ impl<'a> RegallocEmitter<'a> {
                     Ok(())
                 }
                 SlotLoc::Stack(off) => {
-                    if let Some(simm32) = fits_i32(*imm) {
-                        emit_store_stack_imm32(&mut self.out, off, simm32)
-                    } else {
-                        emit_mov_imm(&mut self.out, Gpr::Rax, *imm);
-                        emit_store_stack(&mut self.out, off, Gpr::Rax)
-                    }
+                    emit_mov_imm(&mut self.out, Gpr::Rax, *imm);
+                    emit_store_stack(&mut self.out, off, Gpr::Rax)
                 }
             },
 
@@ -1564,9 +1553,6 @@ impl<'a> RegallocEmitter<'a> {
                     SlotLoc::Reg(dr) => self.load_slot_into(*src, dr),
                     SlotLoc::Stack(off) => match self.loc(*src)? {
                         SlotLoc::Reg(sr) => emit_store_stack(&mut self.out, off, sr),
-                        SlotLoc::Const(c) if fits_i32(c).is_some() => {
-                            emit_store_stack_imm32(&mut self.out, off, fits_i32(c).unwrap_or(0))
-                        }
                         _ => {
                             self.load_slot_into(*src, Gpr::Rax)?;
                             emit_store_stack(&mut self.out, off, Gpr::Rax)
@@ -1667,7 +1653,10 @@ impl<'a> RegallocEmitter<'a> {
                 }
                 match self.loc(*cond)? {
                     SlotLoc::Reg(cr) => emit_test_rr(&mut self.out, cr),
-                    SlotLoc::Stack(off) => emit_cmp_stack_imm(&mut self.out, off, 0)?,
+                    SlotLoc::Stack(off) => {
+                        emit_load_stack(&mut self.out, Gpr::Rax, off)?;
+                        emit_test_rr(&mut self.out, Gpr::Rax);
+                    }
                     SlotLoc::Const(_) | SlotLoc::Dead | SlotLoc::FusedCond => unreachable!(),
                 }
                 // `je` (0x84) when zero (false), `jne` (0x85) when nonzero (true).
@@ -1689,7 +1678,10 @@ impl<'a> RegallocEmitter<'a> {
                 let iter_loc = self.loc(*iter_slot)?;
                 match iter_loc {
                     SlotLoc::Reg(ir) => emit_mov_imm(&mut self.out, ir, 0),
-                    SlotLoc::Stack(off) => emit_store_stack_imm32(&mut self.out, off, 0)?,
+                    SlotLoc::Stack(off) => {
+                        emit_mov_imm(&mut self.out, Gpr::Rax, 0);
+                        emit_store_stack(&mut self.out, off, Gpr::Rax)?;
+                    }
                     SlotLoc::Const(_) | SlotLoc::Dead | SlotLoc::FusedCond => {
                         return Err(CallError::new(
                             "E_REGALLOC_INVALID_ITER",
@@ -1709,7 +1701,11 @@ impl<'a> RegallocEmitter<'a> {
 
                 match iter_loc {
                     SlotLoc::Reg(ir) => emit_inc_r(&mut self.out, ir),
-                    SlotLoc::Stack(off) => emit_inc_stack(&mut self.out, off)?,
+                    SlotLoc::Stack(off) => {
+                        emit_load_stack(&mut self.out, Gpr::Rax, off)?;
+                        emit_inc_r(&mut self.out, Gpr::Rax);
+                        emit_store_stack(&mut self.out, off, Gpr::Rax)?;
+                    }
                     SlotLoc::Const(_) | SlotLoc::Dead | SlotLoc::FusedCond => unreachable!(),
                 }
 
@@ -1748,11 +1744,16 @@ pub fn compile_store_world_regalloc(
     let plan = plan_allocation(prog)?;
     let mut emitter = RegallocEmitter::new(&plan.slot_locs);
 
-    // System V AMD64 Prologue: save ONLY callee-saved registers that were allocated.
+    // System V AMD64 Prologue: save ONLY callee-saved registers that were allocated,
+    // plus `rbp` frame pointer when `frame_bytes > 0` (matches `X86_64RegAllocSem.validatePrologue`).
     for &reg in &plan.saved_callee_regs {
         emit_push(&mut emitter.out, reg);
     }
-    emit_sub_rsp(&mut emitter.out, plan.frame_bytes)?;
+    if plan.frame_bytes > 0 {
+        emit_push(&mut emitter.out, Gpr::Rbp);
+        emit_mov_rr(&mut emitter.out, Gpr::Rbp, Gpr::Rsp);
+        emit_sub_rsp(&mut emitter.out, plan.frame_bytes)?;
+    }
 
     // Move live entry arguments `rdi, rsi, rdx, rcx` into their allocated slots.
     for (slot_idx, &arg_reg) in ARG_REGS.iter().enumerate() {
@@ -1766,9 +1767,13 @@ pub fn compile_store_world_regalloc(
     // Body.
     emitter.emit_stmt(prog.body())?;
 
-    // Epilogue: materialize return value into `rax`, release frame, restore callee-saved regs, `ret`.
+    // Epilogue: materialize return value into `rax`, release frame, restore callee-saved regs, `ret`
+    // (matches `X86_64RegAllocSem.validateEpilogue`).
     emitter.load_slot_into(prog.ret_slot(), Gpr::Rax)?;
-    emit_add_rsp(&mut emitter.out, plan.frame_bytes)?;
+    if plan.frame_bytes > 0 {
+        emit_add_rsp(&mut emitter.out, plan.frame_bytes)?;
+        emit_pop(&mut emitter.out, Gpr::Rbp);
+    }
     for &reg in plan.saved_callee_regs.iter().rev() {
         emit_pop(&mut emitter.out, reg);
     }
@@ -1779,11 +1784,16 @@ pub fn compile_store_world_regalloc(
     let text_blake3 = hash_pcc_text_bytes(&text_bytes);
     let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
     let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
+    let frame_stack_bytes = if plan.frame_bytes > 0 {
+        plan.frame_bytes.saturating_add(8)
+    } else {
+        0
+    };
     let static_stack_bound_bytes = plan
         .saved_callee_regs
         .len()
         .saturating_mul(8)
-        .saturating_add(plan.frame_bytes);
+        .saturating_add(frame_stack_bytes);
     let saved_callee_regs: Vec<String> = plan
         .saved_callee_regs
         .iter()

@@ -83,6 +83,12 @@ pub const DEFAULT_REGALLOC_LEAN_TIMEOUT_MS: u64 = 180_000;
 /// Minimum timeout (ms) for independent dual-kernel replay (`leanchecker-paranoid --fresh`).
 pub const DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS: u64 = 300_000;
 
+/// Maximum buffered stdout/stderr bytes per diagnostic subprocess in `run_cmd_timeout` (16 MiB).
+pub const MAX_REGALLOC_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum buffered stdout bytes for `leanexport` NDJSON proof closure (256 MiB).
+pub const MAX_REGALLOC_LEANEXPORT_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
+
 /// Exact 9-register allocatable pool in `X86_64RegAllocSem.lean`.
 const ALLOCATABLE_REG_NAMES: &[&str] = &[
     "r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14", "r15",
@@ -638,11 +644,35 @@ fn lower_stmt_for_validator(
                 val: val_idx,
             })
         }
-        StoreWorldStmt::LoadBE { .. } | StoreWorldStmt::StoreBE { .. } => Err(PccElfError::new(
+        StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        } => Err(PccElfError::new(
             "E_PCC_REGALLOC_UNSUPPORTED_OP",
             "X86_64RegAllocSem does not yet model big-endian byte-swapped loads/stores",
         )),
-        StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => Err(PccElfError::new(
+        StoreWorldStmt::Call {
+            callee_idx: _,
+            callee_hash: _,
+            dst: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            callee_idx: _,
+            callee_hash: _,
+            dst: _,
+            args: _,
+        } => Err(PccElfError::new(
             "E_PCC_REGALLOC_NON_LEAF",
             "verify-store-world-regalloc-pcc supports leaf StoreWorld programs only",
         )),
@@ -801,10 +831,15 @@ fn validate_and_build_consumer_plan_and_prog(
         saved_callee_regs.push(gpr);
     }
 
+    let frame_stack_bytes = if frame_bytes > 0 {
+        frame_bytes.saturating_add(8)
+    } else {
+        0
+    };
     let expected_stack_bound = callee_saved_pushed
         .len()
         .saturating_mul(8)
-        .saturating_add(frame_bytes);
+        .saturating_add(frame_stack_bytes);
     if static_stack_bound_bytes != expected_stack_bound {
         return Err(PccElfError::new(
             "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
@@ -1134,6 +1169,7 @@ def regallocProg : RegAllocProg :=
 {body_str}
     retSlot := {ret_slot} }}
 
+set_option maxRecDepth 4096 in
 theorem regalloc_elf_validates :
     validateRegAllocProg regallocPlan regallocProg regallocElfBytes = true := rfl
 
@@ -1196,7 +1232,9 @@ struct RegallocSandbox {
     cwd: PathBuf,
     home: PathBuf,
     tmp: PathBuf,
-    oleans: PathBuf,
+    src_snapshot: PathBuf,
+    staged_base: PathBuf,
+    out_olean: PathBuf,
 }
 
 impl RegallocSandbox {
@@ -1213,8 +1251,18 @@ impl RegallocSandbox {
         let cwd = root.join("cwd");
         let home = root.join("home");
         let tmp = root.join("tmp");
-        let oleans = root.join("oleans");
-        for dir in [&root, &cwd, &home, &tmp, &oleans] {
+        let src_snapshot = root.join("src_snapshot");
+        let staged_base = root.join("staged_base");
+        let out_olean = root.join("out_olean");
+        for dir in [
+            &root,
+            &cwd,
+            &home,
+            &tmp,
+            &src_snapshot,
+            &staged_base,
+            &out_olean,
+        ] {
             let mut b = fs::DirBuilder::new();
             b.recursive(true);
             #[cfg(unix)]
@@ -1231,15 +1279,38 @@ impl RegallocSandbox {
             cwd,
             home,
             tmp,
-            oleans,
+            src_snapshot,
+            staged_base,
+            out_olean,
         })
     }
 }
 
 impl Drop for RegallocSandbox {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.src_snapshot, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&self.staged_base, fs::Permissions::from_mode(0o700));
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// Strictly order `LEAN_PATH = [out_olean, staged_base]`. Raw `--olean-dir` NEVER enters `LEAN_PATH`.
+pub fn build_regalloc_lean_paths<'a>(out_olean: &'a Path, staged_base: &'a Path) -> [&'a Path; 2] {
+    [out_olean, staged_base]
+}
+
+fn read_bounded_stream<R: std::io::Read>(reader: R, limit: usize) -> (String, bool) {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((limit as u64).saturating_add(1));
+    let _ = limited.read_to_end(&mut buf);
+    let truncated = buf.len() > limit;
+    if truncated {
+        buf.truncate(limit);
+    }
+    (String::from_utf8_lossy(&buf).into_owned(), truncated)
 }
 
 struct CmdRunOutput {
@@ -1251,9 +1322,18 @@ struct CmdRunOutput {
 }
 
 fn run_cmd_timeout(
+    cmd: Command,
+    timeout_ms: u64,
+    label: &str,
+) -> Result<CmdRunOutput, PccElfError> {
+    run_cmd_timeout_capped(cmd, timeout_ms, label, MAX_REGALLOC_SUBPROCESS_OUTPUT_BYTES)
+}
+
+fn run_cmd_timeout_capped(
     mut cmd: Command,
     timeout_ms: u64,
     label: &str,
+    max_output_bytes: usize,
 ) -> Result<CmdRunOutput, PccElfError> {
     let t0 = Instant::now();
     cmd.stdin(Stdio::null())
@@ -1265,21 +1345,17 @@ fn run_cmd_timeout(
             format!("failed spawning {label}: {e}"),
         )
     })?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let stdout_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
+        stdout_pipe
+            .map(|p| read_bounded_stream(p, max_output_bytes))
+            .unwrap_or_else(|| (String::new(), false))
     });
     let stderr_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
+        stderr_pipe
+            .map(|p| read_bounded_stream(p, MAX_REGALLOC_SUBPROCESS_OUTPUT_BYTES))
+            .unwrap_or_else(|| (String::new(), false))
     });
 
     let deadline = Duration::from_millis(timeout_ms);
@@ -1301,6 +1377,9 @@ fn run_cmd_timeout(
             }
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
                 return Err(PccElfError::new(
                     "E_PCC_SUBPROCESS_WAIT",
                     format!("failed waiting on {label}: {e}"),
@@ -1308,8 +1387,16 @@ fn run_cmd_timeout(
             }
         }
     };
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let (stdout, stdout_trunc) = stdout_thread.join().unwrap_or_else(|_| (String::new(), false));
+    let (stderr, stderr_trunc) = stderr_thread.join().unwrap_or_else(|_| (String::new(), false));
+    if stdout_trunc || stderr_trunc {
+        return Err(PccElfError::new(
+            "E_PCC_SUBPROCESS_OUTPUT_OVERFLOW",
+            format!(
+                "{label} exceeded {MAX_REGALLOC_SUBPROCESS_OUTPUT_BYTES}-byte output cap"
+            ),
+        ));
+    }
     Ok(CmdRunOutput {
         success: status.success(),
         exit_code: status.code(),
@@ -1504,43 +1591,135 @@ fn inspect_regalloc_export_closure(
     Ok((format_version, exported_bytes, export_blake3, ordered))
 }
 
-fn ensure_regalloc_base_olean(
-    sem_bytes: &[u8],
-    lean_bin: &Path,
-    olean_out_dir: &Path,
-    sandbox: &RegallocSandbox,
-    timeout_ms: u64,
+fn stage_regalloc_base_olean_bytes(
+    olean_bytes: &[u8],
+    staged_base_dir: &Path,
 ) -> Result<PathBuf, PccElfError> {
-    let target_olean = olean_out_dir.join("X86_64RegAllocSem.olean");
-    if target_olean.is_file() {
-        return Ok(target_olean);
-    }
-    fs::create_dir_all(olean_out_dir).map_err(|e| {
+    #[cfg(unix)]
+    let _ = fs::set_permissions(staged_base_dir, fs::Permissions::from_mode(0o700));
+    let staged_path = staged_base_dir.join("X86_64RegAllocSem.olean");
+    fs::write(&staged_path, olean_bytes).map_err(|e| {
         PccElfError::new(
             "E_PCC_TEMP_IO",
-            format!("failed creating olean dir `{}`: {e}", olean_out_dir.display()),
-        )
-    })?;
-    let src_copy = sandbox.cwd.join("X86_64RegAllocSem.lean");
-    fs::write(&src_copy, sem_bytes).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed staging X86_64RegAllocSem.lean: {e}"),
+            format!("failed staging X86_64RegAllocSem.olean: {e}"),
         )
     })?;
     #[cfg(unix)]
-    let _ = fs::set_permissions(&src_copy, fs::Permissions::from_mode(0o400));
+    {
+        fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o400)).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed locking staged X86_64RegAllocSem.olean 0o400: {e}"),
+            )
+        })?;
+        fs::set_permissions(staged_base_dir, fs::Permissions::from_mode(0o500)).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed locking staged_base 0o500: {e}"),
+            )
+        })?;
+    }
+    Ok(staged_path)
+}
+
+/// Prepare `X86_64RegAllocSem.olean` strictly inside private `0o500` `sandbox.staged_base/`.
+///
+/// - **NEVER** reuses an unauthenticated `.olean` on file-existence alone: if `olean_dir`
+///   contains `X86_64RegAllocSem.olean`, it MUST match an explicit
+///   `trust.expected_olean_blake3["X86_64RegAllocSem"]` pin (read once into memory, verified,
+///   then staged into `sandbox.staged_base/`), otherwise fails closed with
+///   `E_PCC_REGALLOC_UNAUTHENTICATED_CACHE`.
+/// - **NEVER** puts caller-supplied raw `olean_dir` on `LEAN_PATH` during either cold
+///   compilation or replay.
+/// - Cold compilation materializes the verified in-memory `sem_bytes` into a private `0o500`
+///   `sandbox.src_snapshot/` (`0o400` file) and compiles with an empty `LEAN_PATH`.
+fn prepare_staged_regalloc_base_olean(
+    sem_bytes: &[u8],
+    lean_bin: &Path,
+    olean_dir: Option<&Path>,
+    sandbox: &RegallocSandbox,
+    timeout_ms: u64,
+    trust: &LeanTrustOptions,
+) -> Result<PathBuf, PccElfError> {
+    if let Some(dir) = olean_dir {
+        let candidate = dir.join("X86_64RegAllocSem.olean");
+        if candidate.exists() {
+            let expected_pin = trust
+                .expected_olean_blake3
+                .get("X86_64RegAllocSem")
+                .ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_REGALLOC_UNAUTHENTICATED_CACHE",
+                        format!(
+                            "refusing unauthenticated cached `{}` without an explicit --expected-olean-blake3 X86_64RegAllocSem=<64-hex> pin",
+                            candidate.display()
+                        ),
+                    )
+                })?;
+            let cached_bytes = fs::read(&candidate).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REGALLOC_UNAUTHENTICATED_CACHE",
+                    format!("failed reading cached `{}`: {e}", candidate.display()),
+                )
+            })?;
+            let actual_b3 = blake3::hash(&cached_bytes).to_hex().to_string();
+            if !actual_b3.eq_ignore_ascii_case(expected_pin.trim()) {
+                return Err(PccElfError::new(
+                    "E_PCC_REGALLOC_UNAUTHENTICATED_CACHE",
+                    format!(
+                        "cached `{}` BLAKE3 `{actual_b3}` disagrees with expected pin `{}`",
+                        candidate.display(),
+                        expected_pin.trim()
+                    ),
+                ));
+            }
+            return stage_regalloc_base_olean_bytes(&cached_bytes, &sandbox.staged_base);
+        }
+    }
+
+    // Cold build from verified in-memory `sem_bytes` materialized into private `0o500` `src_snapshot/`.
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&sandbox.src_snapshot, fs::Permissions::from_mode(0o700));
+    let src_copy = sandbox.src_snapshot.join("X86_64RegAllocSem.lean");
+    fs::write(&src_copy, sem_bytes).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed staging X86_64RegAllocSem.lean in src_snapshot: {e}"),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&src_copy, fs::Permissions::from_mode(0o400)).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed locking src_snapshot/X86_64RegAllocSem.lean 0o400: {e}"),
+            )
+        })?;
+        fs::set_permissions(&sandbox.src_snapshot, fs::Permissions::from_mode(0o500)).map_err(
+            |e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed locking src_snapshot 0o500: {e}"),
+                )
+            },
+        )?;
+    }
 
     let tmp_olean = sandbox.root.join("X86_64RegAllocSem.olean.tmp");
     let mut cmd = Command::new(lean_bin);
-    cmd.arg("-o").arg(&tmp_olean).arg(&src_copy);
+    cmd.arg("-R")
+        .arg(&sandbox.src_snapshot)
+        .arg("-o")
+        .arg(&tmp_olean)
+        .arg(&src_copy);
+    // Strict isolation: EMPTY `LEAN_PATH` during cold base compilation (never raw `--olean-dir`!).
     apply_scrubbed_lean_env_with_paths(
         &mut cmd,
         lean_bin,
         &sandbox.cwd,
         &sandbox.home,
         &sandbox.tmp,
-        &[olean_out_dir],
+        &[],
     );
     let out = run_cmd_timeout(cmd, timeout_ms.max(180_000), "lean (X86_64RegAllocSem)")?;
     if !out.success || out.exit_code != Some(0) {
@@ -1557,16 +1736,22 @@ fn ensure_regalloc_base_olean(
             Some(format!("{}\n{}", out.stdout, out.stderr)),
         ));
     }
-    fs::copy(&tmp_olean, &target_olean).map_err(|e| {
+    let built_bytes = fs::read(&tmp_olean).map_err(|e| {
         PccElfError::new(
             "E_PCC_TEMP_IO",
-            format!(
-                "failed persisting `{}`: {e}",
-                target_olean.display()
-            ),
+            format!("failed reading freshly built X86_64RegAllocSem.olean: {e}"),
         )
     })?;
-    Ok(target_olean)
+    if let Some(dir) = olean_dir {
+        fs::create_dir_all(dir).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed creating olean dir `{}`: {e}", dir.display()),
+            )
+        })?;
+        let _ = fs::write(dir.join("X86_64RegAllocSem.olean"), &built_bytes);
+    }
+    stage_regalloc_base_olean_bytes(&built_bytes, &sandbox.staged_base)
 }
 
 fn run_regalloc_independent_kernel(
@@ -1595,7 +1780,12 @@ fn run_regalloc_independent_kernel(
         &sandbox.tmp,
         olean_paths,
     );
-    let exp_out = run_cmd_timeout(exp_cmd, timeout_ms, "leanexport")?;
+    let exp_out = run_cmd_timeout_capped(
+        exp_cmd,
+        timeout_ms,
+        "leanexport",
+        MAX_REGALLOC_LEANEXPORT_OUTPUT_BYTES,
+    )?;
     if !exp_out.success || exp_out.exit_code != Some(0) {
         return Err(PccElfError::new(
             "E_PCC_INDEPENDENT_KERNEL_FAILED",
@@ -1728,6 +1918,42 @@ fn run_regalloc_independent_kernel(
     })
 }
 
+/// Compute honest `trust_model` label: ANY explicit tool/shared-library hash override or
+/// unpinned opt-in downgrades to `"unpinned-dev"`.
+pub fn compute_regalloc_trust_model(
+    independent_kernel: bool,
+    semantics_pinned: bool,
+    trust: &LeanTrustOptions,
+    lean_binary_sha256: &str,
+) -> String {
+    // Exhaustive destructuring of `LeanTrustOptions`: ZERO `..` wildcards!
+    let LeanTrustOptions {
+        ref expected_lean_sha256,
+        ref expected_libleanshared_sha256,
+        allow_unpinned_lean,
+        allow_unpinned_semantics,
+        expected_source_closure: _,
+        expected_olean_blake3: _,
+        require_pinned_oleans: _,
+        allow_unpinned_base_cache,
+    } = *trust;
+
+    let is_pinned_release = !allow_unpinned_lean
+        && !allow_unpinned_semantics
+        && !allow_unpinned_base_cache
+        && expected_lean_sha256.is_none()
+        && expected_libleanshared_sha256.is_none()
+        && semantics_pinned
+        && lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256;
+    if !is_pinned_release {
+        "unpinned-dev".to_string()
+    } else if independent_kernel {
+        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
+    } else {
+        "lean4.35-only".to_string()
+    }
+}
+
 /// Public entry point for `noble-pcc verify-store-world-regalloc-pcc`.
 pub fn run_verify_store_world_regalloc_pcc(
     args: &VerifyStoreWorldRegallocPccArgs,
@@ -1856,23 +2082,21 @@ pub fn run_verify_store_world_regalloc_pcc(
         })?;
     }
 
-    // 6. Compile `X86_64RegAllocSem.olean` (strictly in sandbox/olean_dir, NEVER in proof_dir!)
+    // 6. Prepare `X86_64RegAllocSem.olean` strictly inside private `0o500` `sandbox.staged_base/`
+    //    (NEVER putting raw `--olean-dir` on `LEAN_PATH` and NEVER reusing unauthenticated `.olean`s!)
     //    and verify the consumer-owned proof module in Lean 4.35.
     let sandbox = RegallocSandbox::create()?;
-    let base_olean_dir = match olean_dir {
-        Some(dir) => dir.clone(),
-        None => sandbox.oleans.clone(),
-    };
-    let _base_olean = ensure_regalloc_base_olean(
+    let _staged_base_olean = prepare_staged_regalloc_base_olean(
         &sem_bytes,
         &toolchain.lean_bin,
-        &base_olean_dir,
+        olean_dir.as_deref(),
         &sandbox,
         timeout_ms,
+        trust,
     )?;
 
     let mod_lean_path = sandbox.cwd.join(format!("{mod_name}.lean"));
-    let mod_olean_path = sandbox.oleans.join(format!("{mod_name}.olean"));
+    let mod_olean_path = sandbox.out_olean.join(format!("{mod_name}.olean"));
     fs::write(&mod_lean_path, lean_src.as_bytes()).map_err(|e| {
         PccElfError::new(
             "E_PCC_TEMP_IO",
@@ -1880,11 +2104,8 @@ pub fn run_verify_store_world_regalloc_pcc(
         )
     })?;
 
-    let olean_paths: Vec<&Path> = if base_olean_dir == sandbox.oleans {
-        vec![sandbox.oleans.as_path()]
-    } else {
-        vec![sandbox.oleans.as_path(), base_olean_dir.as_path()]
-    };
+    // Strict `LEAN_PATH = [fresh_out_dir, staged_base]`: raw `--olean-dir` NEVER enters `LEAN_PATH`.
+    let olean_paths = build_regalloc_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
 
     let mut lean_cmd = Command::new(&toolchain.lean_bin);
     lean_cmd.arg("-o").arg(&mod_olean_path).arg(&mod_lean_path);
@@ -1948,17 +2169,12 @@ pub fn run_verify_store_world_regalloc_pcc(
         None
     };
 
-    let is_pinned_release = !trust.allow_unpinned_lean
-        && !trust.allow_unpinned_semantics
-        && semantics_pinned
-        && toolchain.lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256;
-    let trust_model = if !is_pinned_release {
-        "unpinned-dev".to_string()
-    } else if independent_kernel_recheck.is_some() {
-        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
-    } else {
-        "lean4.35-only".to_string()
-    };
+    let trust_model = compute_regalloc_trust_model(
+        independent_kernel_recheck.is_some(),
+        semantics_pinned,
+        trust,
+        &toolchain.lean_binary_sha256,
+    );
 
     Ok(VerifyStoreWorldRegallocPccReceipt {
         schema: PCC_REGALLOC_RECEIPT_SCHEMA.to_string(),
@@ -2126,5 +2342,83 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
         let err_col = validate_and_build_consumer_plan_and_prog(&parsed, &collided)
             .expect_err("register-color collision must fail closed");
         assert_eq!(err_col.code, "E_PCC_REGALLOC_ALLOC_MAP_INVALID");
+    }
+
+    #[test]
+    fn regalloc_rogue_olean_in_olean_dir_fails_closed_and_never_enters_lean_path() {
+        let sandbox = RegallocSandbox::create().expect("create sandbox");
+        let caller_olean_dir = sandbox.root.join("caller_untrusted_oleans");
+        fs::create_dir_all(&caller_olean_dir).expect("mkdir caller_olean_dir");
+        fs::write(
+            caller_olean_dir.join("X86_64RegAllocSem.olean"),
+            b"ROGUE_STALE_OLEAN_PAYLOAD",
+        )
+        .expect("write rogue olean");
+        fs::write(
+            caller_olean_dir.join("RogueShadow.olean"),
+            b"ROGUE_SHADOW_PAYLOAD",
+        )
+        .expect("write rogue shadow");
+
+        // (a) Unauthenticated cached `.olean` without pin MUST fail closed!
+        let err_unpinned = prepare_staged_regalloc_base_olean(
+            b"-- sem",
+            Path::new("/nonexistent/lean"),
+            Some(&caller_olean_dir),
+            &sandbox,
+            10_000,
+            &LeanTrustOptions::default(),
+        )
+        .expect_err("unauthenticated X86_64RegAllocSem.olean must fail closed");
+        assert_eq!(err_unpinned.code, "E_PCC_REGALLOC_UNAUTHENTICATED_CACHE");
+
+        // (b) Wrong pin MUST fail closed!
+        let mut wrong_pin_trust = LeanTrustOptions::default();
+        wrong_pin_trust
+            .expected_olean_blake3
+            .insert("X86_64RegAllocSem".to_string(), "0".repeat(64));
+        let err_wrong_pin = prepare_staged_regalloc_base_olean(
+            b"-- sem",
+            Path::new("/nonexistent/lean"),
+            Some(&caller_olean_dir),
+            &sandbox,
+            10_000,
+            &wrong_pin_trust,
+        )
+        .expect_err("mismatched X86_64RegAllocSem.olean pin must fail closed");
+        assert_eq!(err_wrong_pin.code, "E_PCC_REGALLOC_UNAUTHENTICATED_CACHE");
+
+        // (c) `LEAN_PATH` strictly contains `[out_olean, staged_base]` and NEVER raw `caller_olean_dir`.
+        let paths = build_regalloc_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
+        assert_eq!(paths[0], sandbox.out_olean.as_path());
+        assert_eq!(paths[1], sandbox.staged_base.as_path());
+        assert_ne!(paths[0], caller_olean_dir.as_path());
+        assert_ne!(paths[1], caller_olean_dir.as_path());
+        assert!(!sandbox.staged_base.join("RogueShadow.olean").exists());
+    }
+
+    #[test]
+    fn regalloc_trust_model_downgrades_on_any_override_or_unpinned_flag() {
+        let pinned_sha = PINNED_LEAN_435_BINARY_SHA256;
+        assert_eq!(
+            compute_regalloc_trust_model(true, true, &LeanTrustOptions::default(), pinned_sha),
+            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+        );
+        let with_lean_override = LeanTrustOptions {
+            expected_lean_sha256: Some(pinned_sha.to_string()),
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            compute_regalloc_trust_model(true, true, &with_lean_override, pinned_sha),
+            "unpinned-dev"
+        );
+        let with_lib_override = LeanTrustOptions {
+            expected_libleanshared_sha256: Some("0".repeat(64)),
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            compute_regalloc_trust_model(true, true, &with_lib_override, pinned_sha),
+            "unpinned-dev"
+        );
     }
 }

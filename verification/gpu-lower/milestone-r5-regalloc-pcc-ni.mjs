@@ -116,6 +116,30 @@ fn regalloc_mem_loop_acc(buf.u8 %base, %idx: i64, %count: i64, %step: i64) -> i6
 }
 `,
   },
+  {
+    name: 'regalloc_spill_frame_mix',
+    description: 'Nonzero spill-frame (frame_bytes > 0) 10-live-slot mixer exercising rbp frame + [rbp - disp8] spills',
+    expectSpillFrame: true,
+    ssa: `fn regalloc_spill_frame_mix(%a0: i64, %a1: i64, %a2: i64, %a3: i64) -> i64 {
+  %v0 = i64.add %a0, %a1
+  %v1 = i64.xor %a1, %a2
+  %v2 = i64.add %a2, %a3
+  %v3 = i64.xor %a3, %a0
+  %v4 = i64.add %v0, %v1
+  %v5 = i64.xor %v2, %v3
+  let mut %acc = i64.add %a0, %a1
+  %acc = i64.add %acc, %a2
+  %acc = i64.add %acc, %a3
+  %acc = i64.add %acc, %v0
+  %acc = i64.add %acc, %v1
+  %acc = i64.add %acc, %v2
+  %acc = i64.add %acc, %v3
+  %acc = i64.add %acc, %v4
+  %acc = i64.add %acc, %v5
+  ret %acc
+}
+`,
+  },
 ];
 
 function resolveBin(name) {
@@ -253,8 +277,6 @@ function main() {
         PROOFS_DIR,
         '--lean-bin',
         LEAN_BIN,
-        '--olean-dir',
-        sharedOleanDir,
         '--independent-kernel',
       ]);
       assert.equal(
@@ -270,6 +292,14 @@ function main() {
       assert.equal(pccJson.fn_name, k.name);
       assert.equal(pccJson.elf_text_len, lowerJson.regalloc_text_len);
       assert.equal(pccJson.raw_text_blake3, lowerJson.raw_text_blake3);
+      if (k.expectSpillFrame) {
+        assert.ok(pccJson.frame_bytes > 0, `${k.name} must have nonzero spill frame_bytes > 0`);
+        assert.equal(
+          pccJson.static_stack_bound_bytes,
+          pccJson.callee_saved_pushed.length * 8 + 8 + pccJson.frame_bytes,
+          `${k.name} static_stack_bound_bytes must include saved rbp (+8) + frame_bytes`,
+        );
+      }
       assert.ok(fs.existsSync(outLeanPath), `missing --out-lean file for ${k.name}`);
       for (const ax of pccJson.axioms) {
         assert.ok(PERMITTED_AXIOMS.has(ax), `forbidden axiom ${ax} in ${k.name}`);
@@ -339,8 +369,6 @@ function main() {
       PROOFS_DIR,
       '--lean-bin',
       LEAN_BIN,
-      '--olean-dir',
-      sharedOleanDir,
     ]);
     assert.notEqual(neg1Res.status, 0, '1-bit ELF .text tamper MUST fail closed');
     const neg1Json = parseJsonStrict(neg1Res.stdout, 'neg1 (1-bit ELF tamper)');
@@ -421,13 +449,33 @@ function main() {
       PROOFS_DIR,
       '--lean-bin',
       LEAN_BIN,
-      '--olean-dir',
-      sharedOleanDir,
     ]);
     assert.notEqual(neg4Res.status, 0, 'smuggled tactic field MUST fail closed');
     const neg4Json = parseJsonStrict(neg4Res.stdout, 'neg4 (smuggled tactic)');
     assert.equal(neg4Json.verified, false);
     assert.equal(neg4Json.error_code, 'E_PCC_REGALLOC_ALLOC_MAP_INVALID');
+
+    // Neg 5: Rogue/stale unauthenticated X86_64RegAllocSem.olean in --olean-dir
+    fs.writeFileSync(path.join(sharedOleanDir, 'X86_64RegAllocSem.olean'), 'ROGUE_OLEAN');
+    const neg5Res = runCmd(noblePccBin, [
+      'verify-store-world-regalloc-pcc',
+      '--ssa',
+      firstKernelFiles.ssaPath,
+      '--elf',
+      firstKernelFiles.elfPath,
+      '--alloc-map',
+      firstKernelFiles.allocMapPath,
+      '--proof-dir',
+      PROOFS_DIR,
+      '--lean-bin',
+      LEAN_BIN,
+      '--olean-dir',
+      sharedOleanDir,
+    ]);
+    assert.notEqual(neg5Res.status, 0, 'unauthenticated .olean cache MUST fail closed');
+    const neg5Json = parseJsonStrict(neg5Res.stdout, 'neg5 (unauthenticated olean cache)');
+    assert.equal(neg5Json.verified, false);
+    assert.equal(neg5Json.error_code, 'E_PCC_REGALLOC_UNAUTHENTICATED_CACHE');
 
     const negativeControls = [
       {
@@ -449,6 +497,11 @@ function main() {
         control: 'alloc_map_smuggled_tactic_field',
         rejected: true,
         error_code: neg4Json.error_code,
+      },
+      {
+        control: 'unauthenticated_olean_cache',
+        rejected: true,
+        error_code: neg5Json.error_code,
       },
     ];
 

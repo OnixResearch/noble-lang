@@ -2,10 +2,10 @@
   "schema": "noble-r5-regalloc-pcc-ni-receipt/v1",
   "status": "verified",
   "milestone": "Round 5 Track 1: Production Regalloc PCC + seL4-Grade Whole-OS Non-Interference",
-  "total_wall_ms": 194811.27,
+  "total_wall_ms": 427319.495,
   "production_regalloc_pcc": {
     "subcommand": "noble-pcc verify-store-world-regalloc-pcc --independent-kernel",
-    "kernels_certified": 3,
+    "kernels_certified": 4,
     "kernels": [
       {
         "name": "regalloc_cap_attenuate",
@@ -20,7 +20,7 @@
         ],
         "ssa_blake3": "f9de6b4fd725947d3c8afcc53505aba7b2aac700c0b248825b8c62e9a118dc84",
         "raw_text_blake3": "adfb074ef11195f6ca33fc8143753b76bb0aef7e05536464f9ada6aa94decc5d",
-        "stmt_blake3": "9166d1361e6f9051535fda73aa57bc59b1018f20c6b4726cefcf4471c8a73974",
+        "stmt_blake3": "39235a227c3624db24a5c4081999885b9e8503fb47c35a772b16b7fba0c32a5c",
         "semantics_blake3": "50e00d5978c9dcb1f43b568d1b9ecb51e7ba4b577eab14aeccdb3d457f2b1712",
         "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
         "axioms": [
@@ -33,7 +33,7 @@
         "nanoda_declarations_checked": 3987,
         "nanoda_stack_size_bytes": 8388608,
         "leanchecker_paranoid_passed": true,
-        "leanchecker_paranoid_ms": 42354
+        "leanchecker_paranoid_ms": 43719
       },
       {
         "name": "regalloc_sip_subsumption",
@@ -49,7 +49,7 @@
         ],
         "ssa_blake3": "a8a953426122156d2fb677fa32ffb41ec05155a9072fc3cb40799a31bd0e9227",
         "raw_text_blake3": "54f3123a9d625b4a3ed6ad69143dba32d893e0febc58a8f2d2fb6e0fd5ff2b78",
-        "stmt_blake3": "ad587f00e9f2f6df541bf988d0a605f938beac2f0a99c849f873b68e4d93ec3d",
+        "stmt_blake3": "594685e077de193881e672ead608541ac2d8e23eb3a4c466833d5103af34d9da",
         "semantics_blake3": "50e00d5978c9dcb1f43b568d1b9ecb51e7ba4b577eab14aeccdb3d457f2b1712",
         "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
         "axioms": [
@@ -57,12 +57,12 @@
           "Classical.choice",
           "Quot.sound"
         ],
-        "lean_ms": 241,
-        "nanoda_ms": 2332,
+        "lean_ms": 261,
+        "nanoda_ms": 2167,
         "nanoda_declarations_checked": 3987,
         "nanoda_stack_size_bytes": 8388608,
         "leanchecker_paranoid_passed": true,
-        "leanchecker_paranoid_ms": 43102
+        "leanchecker_paranoid_ms": 47300
       },
       {
         "name": "regalloc_mem_loop_acc",
@@ -78,7 +78,7 @@
         ],
         "ssa_blake3": "a5ae22297172e57e4cf27947fc05bccb56324273140669556dae2fb35359fea1",
         "raw_text_blake3": "90925e24c36b6a56121efc763d870149e3674822007eee24cb54913611f7b1a8",
-        "stmt_blake3": "bea93ed363cd38483d195081c5b88454293bcc97d41874cad95aa13c4325c932",
+        "stmt_blake3": "42fe1b0efe724ab42a18f4c728ab64a7b045746b4e3ba8d497d45ff6f5193b55",
         "semantics_blake3": "50e00d5978c9dcb1f43b568d1b9ecb51e7ba4b577eab14aeccdb3d457f2b1712",
         "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
         "axioms": [
@@ -86,12 +86,44 @@
           "Classical.choice",
           "Quot.sound"
         ],
-        "lean_ms": 220,
-        "nanoda_ms": 1906,
+        "lean_ms": 241,
+        "nanoda_ms": 2167,
         "nanoda_declarations_checked": 3987,
         "nanoda_stack_size_bytes": 8388608,
         "leanchecker_paranoid_passed": true,
-        "leanchecker_paranoid_ms": 41915
+        "leanchecker_paranoid_ms": 53498
+      },
+      {
+        "name": "regalloc_spill_frame_mix",
+        "description": "Nonzero spill-frame (frame_bytes > 0) 10-live-slot mixer exercising rbp frame + [rbp - disp8] spills",
+        "regalloc_text_bytes": 129,
+        "baseline_text_bytes": 462,
+        "size_reduction_pct": 72.08,
+        "frame_bytes": 16,
+        "static_stack_bound_bytes": 64,
+        "callee_saved_pushed": [
+          "rbx",
+          "r12",
+          "r13",
+          "r14",
+          "r15"
+        ],
+        "ssa_blake3": "755cf72513669d67325f2771d5276da9db57fbec15414589ebe98d2d5ff5050c",
+        "raw_text_blake3": "dc488519c5b45785e1e1ca19f60e682c9a0c72f553265ae6307c4e050a573d28",
+        "stmt_blake3": "af1e41ec47c5ca7bfe3923b3f62e34db29f3fe942bd6a1c2827e29f775188b5c",
+        "semantics_blake3": "50e00d5978c9dcb1f43b568d1b9ecb51e7ba4b577eab14aeccdb3d457f2b1712",
+        "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "lean_ms": 522,
+        "nanoda_ms": 2809,
+        "nanoda_declarations_checked": 3987,
+        "nanoda_stack_size_bytes": 8388608,
+        "leanchecker_paranoid_passed": true,
+        "leanchecker_paranoid_ms": 69902
       }
     ],
     "fail_closed_negative_controls": [
@@ -114,6 +146,11 @@
         "control": "alloc_map_smuggled_tactic_field",
         "rejected": true,
         "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+      },
+      {
+        "control": "unauthenticated_olean_cache",
+        "rejected": true,
+        "error_code": "E_PCC_REGALLOC_UNAUTHENTICATED_CACHE"
       }
     ]
   },
@@ -138,13 +175,13 @@
       "Quot.sound"
     ],
     "sorry_count": 0,
-    "lean_435_ms": 612.118,
+    "lean_435_ms": 1023.225,
     "nanoda_8mb_passed": true,
     "nanoda_8mb_stack_bytes": 8388608,
     "nanoda_8mb_declarations_checked": 1294,
-    "nanoda_8mb_ms": 111.112,
+    "nanoda_8mb_ms": 150.894,
     "leanchecker_paranoid_fresh_passed": true,
-    "leanchecker_paranoid_fresh_ms": 38101.388
+    "leanchecker_paranoid_fresh_ms": 56906.325
   },
   "hygiene": {
     "proof_dir_stray_oleans": 0,
