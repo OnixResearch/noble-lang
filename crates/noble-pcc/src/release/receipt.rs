@@ -28,11 +28,12 @@ pub const RELEASE_RECEIPT_SCHEMA: &str = "noble-pcc-release-receipt/v2";
 /// Domain tag for canonical v2 `receipt_blake3` computation over EVERY field.
 pub const RELEASE_RECEIPT_DIGEST_DOMAIN: &str = "noble-pcc-release-receipt-digest/v2";
 
-const VALID_SUBJECT_KINDS: [&str; 5] = [
+const VALID_SUBJECT_KINDS: [&str; 6] = [
     "leaf",
     "linked",
     "store_world",
     "store_world_regalloc",
+    "store_world_regalloc_linked",
     "transition_spec",
 ];
 

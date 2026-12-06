@@ -136,6 +136,9 @@ jobs:
       - name: Run Spec Dossier verification suite
         run: bun tools/noble-spec-dossier/verify-spec-dossier.mjs
 
+      - name: Enforce R5 NVMe Dual-Spec Dossier freeze & 100% mutation kill-rate gate
+        run: bun tools/noble-spec-dossier/freeze-r5-nvme-dossier.mjs --check-only
+
       - name: Run D2 Linkset Solver verification suite (live JS<->Rust noble-pcc interop)
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
@@ -259,7 +262,7 @@ jobs:
         run: ./scripts/check-tcb-hygiene.sh
 
   connected-pcc-live-replay-gate:
-    name: Mandatory Pinned Lean 4.35 + nanoda_bin + leanchecker-paranoid Connected NVMe Live Replay Gate
+    name: Mandatory Pinned Lean 4.35 + nanoda_bin + con-ron + leanchecker-paranoid Live PCC Gates
     runs-on: [self-hosted, linux, x64, nix]
     timeout-minutes: 45
     steps:
@@ -271,11 +274,16 @@ jobs:
       - name: Build release noble-pcc and noble-lower binaries from exact commit
         run: cargo build --locked --release --bin noble-pcc --bin noble-lower
 
-      - name: Execute mandatory live dual-kernel connected NVMe admission + same-byte generic refusal
+      - name: Execute mandatory live triple-kernel connected NVMe admission + same-byte generic refusal
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: bun scripts/verify-release-claims.mjs --check-only --live-replay
+
+      - name: Execute mandatory triple-kernel verify-store-world-regalloc-pcc linked gate (wide-spill boundary + os_step_root_composed + 6 negative controls)
+        env:
+          NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
+        run: cargo test --locked -p noble-pcc pcc_store_world_regalloc -- --nocapture
 
       - name: Enforce static TCB hygiene & zero-.olean gate after replay
         run: ./scripts/check-tcb-hygiene.sh

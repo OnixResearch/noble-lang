@@ -85,6 +85,7 @@ pub(super) enum LeanFailureFamily {
     Linked,
     StoreWorld,
     StoreWorldRegalloc,
+    StoreWorldRegallocLinked,
 }
 
 /// Expected shape of a leading `forallE` binder type in an exported Lean theorem.
@@ -100,6 +101,8 @@ pub(super) enum ExpectedBinderSpec {
     },
     /// Binder type is `LE.le Nat _ <expected_lhs_nat> _`, binding an exact `Nat` lower bound.
     NatLeLowerBound { expected_lhs_nat: u64 },
+    /// Binder type matches an exact structural `ExpectedExprSpec` (auditing every applied operand).
+    ExactExpr(ExpectedExprSpec),
 }
 
 /// Structural expression matcher for verifying exact Lean `type` operands inside `ExportDag`
@@ -115,8 +118,13 @@ pub(super) enum ExpectedExprSpec {
     NatLit(u64),
     /// Any concrete `Nat` literal decodable via `decode_nat_val` (rejects variables/tautologies).
     AnyNatLit,
+    /// Exact `String` literal decoded from `ExportExpr::StrVal`.
+    StrLit(String),
     /// Exact `BitVec` literal (`BitVec.ofNat width val` or `OfNat.ofNat (BitVec width) val _`).
     BitVecLit { width: u64, val: u64 },
+    /// Proof-irrelevant `Prop` witness or typeclass-instance argument placeholder (used strictly
+    /// for non-semantic slots such as `instLENat` or `harity : swArityOkB ... = true`).
+    ProofOrInstanceWildcard,
     /// Application whose head constant equals `head_const`, verifying optional exact arity,
     /// exact trailing arguments (`tail_args`), and optional required constants anywhere inside.
     App {
@@ -141,6 +149,8 @@ pub(super) enum ExpectedConjunctSpec {
         head_const: String,
         required_consts: Vec<String>,
     },
+    /// Conjunct matches an exact structural `ExpectedExprSpec` (auditing every applied operand).
+    ExactExpr(ExpectedExprSpec),
     /// Exact `Eq _ lhs rhs` conjunct verifying BOTH `lhs` AND `rhs` operands structurally.
     /// Rejects tautologies (`post.rax = post.rax`, `init.rbx0 = init.rbx0`, swapped operands,
     /// wrong projections, wrong De Bruijn variables) with `E_RELEASE_THEOREM_TYPE_MISMATCH`.
@@ -192,6 +202,14 @@ pub(super) enum ExpectedTheoremSpec {
         lhs_const: String,
         rhs_const: String,
     },
+    /// Exact monomorphic `Eq (<ty_head_const> ...) <lhs> <rhs>` auditing arbitrary structured
+    /// expression operands via `verify_expr_spec` with `levelParams == []`.
+    ExactEqExpr {
+        name: String,
+        ty_head_const: String,
+        lhs: ExpectedExprSpec,
+        rhs: ExpectedExprSpec,
+    },
     /// Exact `Eq Bool (<validator_const> <arg_consts...>) Bool.true` with `levelParams == []`.
     ExactBoolAppEqTrue {
         name: String,
@@ -239,6 +257,12 @@ impl ExpectedTheoremSpec {
                 ty_head_const: _,
                 lhs_const: _,
                 rhs_const: _,
+            }
+            | Self::ExactEqExpr {
+                name,
+                ty_head_const: _,
+                lhs: _,
+                rhs: _,
             }
             | Self::ExactBoolAppEqTrue {
                 name,
@@ -662,7 +686,7 @@ enum ExportExpr {
         struct_id: u64,
     },
     NatVal(String),
-    StrVal,
+    StrVal(String),
     MData {
         expr: u64,
     },
@@ -1000,7 +1024,7 @@ impl ExportDag {
                 Some(ExportExpr::BVar(_))
                 | Some(ExportExpr::Sort)
                 | Some(ExportExpr::NatVal(_))
-                | Some(ExportExpr::StrVal)
+                | Some(ExportExpr::StrVal(_))
                 | Some(ExportExpr::Other)
                 | None => {}
             }
@@ -1272,6 +1296,33 @@ impl ExportDag {
                         ),
                     ));
                 }
+                Ok(())
+            }
+            ExpectedTheoremSpec::ExactEqExpr {
+                name,
+                ty_head_const,
+                lhs,
+                rhs,
+            } => {
+                let (head, args) = self.unfold_app(thm.type_expr);
+                if self.const_name(head) != Some("Eq") || args.len() != 3 {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!("theorem `{name}` type is not an `Eq` equality"),
+                    ));
+                }
+                let (ty_head, _ty_args) = self.unfold_app(args[0]);
+                if self.const_name(ty_head) != Some(ty_head_const.as_str()) {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{name}` equality type head `{:?}` disagrees with expected `{ty_head_const}`",
+                            self.const_name(ty_head)
+                        ),
+                    ));
+                }
+                self.verify_expr_spec(name, "ExactEqExpr LHS", args[1], lhs)?;
+                self.verify_expr_spec(name, "ExactEqExpr RHS", args[2], rhs)?;
                 Ok(())
             }
             ExpectedTheoremSpec::ExactBoolAppEqTrue {
@@ -1566,6 +1617,9 @@ impl ExportDag {
                 }
                 Ok(())
             }
+            ExpectedBinderSpec::ExactExpr(expr_spec) => {
+                self.verify_expr_spec(thm_name, &format!("binder {idx}"), ty_id, expr_spec)
+            }
         }
     }
 
@@ -1622,7 +1676,7 @@ impl ExportDag {
                 self.names.get(type_name).map(String::as_str).unwrap_or("?")
             ),
             Some(ExportExpr::NatVal(s)) => format!("NatVal({s})"),
-            Some(ExportExpr::StrVal) => "StrVal".to_string(),
+            Some(ExportExpr::StrVal(s)) => format!("StrVal({s:?})"),
             Some(ExportExpr::MData { .. }) => "MData".to_string(),
             Some(ExportExpr::Other) | None => "<other>".to_string(),
         }
@@ -1684,6 +1738,17 @@ impl ExportDag {
                 }
                 Ok(())
             }
+            ExpectedExprSpec::StrLit(expected_str) => match self.exprs.get(&id) {
+                Some(ExportExpr::StrVal(actual)) if actual == expected_str => Ok(()),
+                _ => Err(ReleaseDenial::new(
+                    "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                    format!(
+                        "theorem `{thm_name}` {context}: expected StrVal({expected_str:?}), got `{}`",
+                        self.describe_expr_brief(id)
+                    ),
+                )),
+            },
+            ExpectedExprSpec::ProofOrInstanceWildcard => Ok(()),
             ExpectedExprSpec::BitVecLit { width, val } => {
                 let actual = self.decode_bitvec_lit(id);
                 if actual != Some((*width, *val)) {
@@ -1835,6 +1900,9 @@ impl ExportDag {
                     }
                 }
                 Ok(())
+            }
+            ExpectedConjunctSpec::ExactExpr(expr_spec) => {
+                self.verify_expr_spec(thm_name, &format!("conjunct {idx}"), conj_id, expr_spec)
             }
             ExpectedConjunctSpec::EqOperands { lhs, rhs } => {
                 let (head, args) = self.unfold_app(conj_id);
@@ -2132,8 +2200,8 @@ fn parse_export_expr(item: &serde_json::Value) -> ExportExpr {
     if let Some(s) = item.get("natVal").and_then(|v| v.as_str()) {
         return ExportExpr::NatVal(s.to_string());
     }
-    if item.get("strVal").is_some() {
-        return ExportExpr::StrVal;
+    if let Some(s) = item.get("strVal").and_then(|v| v.as_str()) {
+        return ExportExpr::StrVal(s.to_string());
     }
     if let Some(md) = item.get("mdata") {
         if let Some(expr) = md.get("expr").and_then(|v| v.as_u64()) {
@@ -2213,14 +2281,36 @@ pub(super) fn parse_and_audit_print_axioms(
     let mut found = false;
     let mut axioms = BTreeSet::new();
 
-    for line in stdout.lines() {
-        let trimmed = line.trim();
+    let lines: Vec<&str> = stdout.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
         if trimmed == header_none {
             found = true;
+            i += 1;
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix(&header_deps) {
-            let Some(inside) = rest.strip_suffix(']') else {
+            let mut combined = rest.to_string();
+            while !combined.trim_end().ends_with(']') {
+                i += 1;
+                if i >= lines.len() {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_AXIOM_AUDIT_FAILED",
+                        format!("malformed #print axioms line for `{target_theorem}`: `{trimmed}`"),
+                    ));
+                }
+                let next_trimmed = lines[i].trim();
+                if next_trimmed.is_empty() || next_trimmed.starts_with('\'') {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_AXIOM_AUDIT_FAILED",
+                        format!("malformed #print axioms line for `{target_theorem}`: `{trimmed}`"),
+                    ));
+                }
+                combined.push(' ');
+                combined.push_str(next_trimmed);
+            }
+            let Some(inside) = combined.trim_end().strip_suffix(']') else {
                 return Err(ReleaseDenial::new(
                     "E_RELEASE_AXIOM_AUDIT_FAILED",
                     format!("malformed #print axioms line for `{target_theorem}`: `{trimmed}`"),
@@ -2241,6 +2331,7 @@ pub(super) fn parse_and_audit_print_axioms(
                 axioms.insert(ax.to_string());
             }
         }
+        i += 1;
     }
 
     if !found {
@@ -2449,6 +2540,22 @@ fn classify_lean_compile_failure(
         }
         LeanFailureFamily::StoreWorldRegalloc => {
             if combined.contains("regalloc_elf_validates")
+                || combined.contains("Type mismatch")
+                || combined.contains("is definitionally equal to")
+            {
+                "E_PCC_REGALLOC_BYTES_MISMATCH"
+            } else {
+                "E_PCC_REGALLOC_LEAN_FAILED"
+            }
+        }
+        LeanFailureFamily::StoreWorldRegallocLinked => {
+            if combined.contains("checkStoreWorldSafe")
+                && !combined.contains("validateRALinked")
+                && !combined.contains("ra_linked_validates")
+            {
+                "E_PCC_STORE_WORLD_SAFETY_FAILED"
+            } else if combined.contains("ra_linked_validates")
+                || combined.contains("validateRALinked")
                 || combined.contains("Type mismatch")
                 || combined.contains("is definitionally equal to")
             {

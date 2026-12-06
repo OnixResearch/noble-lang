@@ -736,6 +736,21 @@ impl ReplayedKernelClaim {
                     ),
                 ));
             }
+            Subject::StoreWorldRegallocLinked {
+                fn_name,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
+            } => {
+                return Err(LoaderImageError::new(
+                    E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
+                    format!(
+                        "component `.so` regalloc-linked evidence for `{fn_name}` is non-shipping-PVH and cannot mint a connected shipping PVH ReplayedKernelClaim"
+                    ),
+                ));
+            }
             Subject::TransitionSpec {
                 spec_name,
                 spec_blake3: _,
@@ -2730,6 +2745,25 @@ mod tests {
         )
         .expect_err("generic byte-refinement theorem MUST NOT mint connected ReplayedKernelClaim");
         assert_eq!(err_generic_self.code, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE);
+
+        // 1C: Component `.so` `Subject::StoreWorldRegallocLinked` evidence -> DENIED as non-shipping-PVH!
+        let regalloc_linked_evidence = ReleaseEvidence::for_unit_test_with_subject(
+            Subject::StoreWorldRegallocLinked {
+                fn_name: req.entry_symbol.clone(),
+                ssa_blake3: req_ssa,
+                alloc_map_blake3: [0x77; 32],
+                elf_text_blake3: nvme_b3,
+                stmt_blake3: [0x88; 32],
+                callee_count: 1,
+            },
+            vec!["NoblePccRegAllocLinked_test.consumer_ra_linked_pcc_sound".to_string()],
+        );
+        let err_ra_linked = ReplayedKernelClaim::from_release_evidence(
+            &regalloc_linked_evidence,
+            mk_binding(CONNECTED_NVME_E2E_THEOREM),
+        )
+        .expect_err("component .so StoreWorldRegallocLinked evidence MUST NOT mint shipping PVH claim");
+        assert_eq!(err_ra_linked.code, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE);
 
         // 2. Connected subject whose `verified_theorem_names()` OMITS the connected theorem -> DENIED!
         let incomplete_connected_evidence = ReleaseEvidence::for_unit_test_with_subject(

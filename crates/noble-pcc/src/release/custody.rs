@@ -36,7 +36,9 @@ use crate::pcc_elf::{
 use crate::pcc_leaf::LeafKernel;
 use crate::pcc_linked::{CALL_LINK_LEAN_MODULES, PINNED_CALL_LINK_SEMANTICS_BLAKE3};
 use crate::pcc_store_world::{PINNED_STORE_WORLD_SEMANTICS_BLAKE3, STORE_WORLD_LEAN_MODULES};
-use crate::pcc_store_world_regalloc::PINNED_REGALLOC_SEMANTICS_BLAKE3;
+use crate::pcc_store_world_regalloc::{
+    PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3, PINNED_REGALLOC_SEMANTICS_BLAKE3,
+};
 
 use super::runner::compile_ordered_base_modules;
 
@@ -90,6 +92,8 @@ pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME: &str =
     "83e63ab1308d262925a2bd735b968b8f9aef73f20c105e728df71b4862f07887";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC: &str =
     "6d23e023f6647e2cf82358396c5676efd87cea33de3c800c9f2824e8c30d28a6";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED: &str =
+    "c1de95fc0ba2a6a56a2495b5b0f994691a051ecbf2bbaf7d5ac345cb58d91e87";
 
 const STORE_WORLD_CONNECTED_NVME_LEAN_MODULES: &[&str] = &[
     "NobleMemSem",
@@ -106,6 +110,21 @@ const STORE_WORLD_CONNECTED_NVME_LEAN_MODULES: &[&str] = &[
 ];
 
 const REGALLOC_LEAN_MODULES: &[&str] = &["X86_64RegAllocSem"];
+
+pub const REGALLOC_LINKED_LEAN_MODULES: &[&str] = &[
+    "NobleMemSem",
+    "X86_64MemSem",
+    "X86_64LoopInv",
+    "X86_64Avx2Sem",
+    "X86_64Fnv1aSem",
+    "X86_64MemEqSem",
+    "X86_64CksumSem",
+    "X86_64RespIndexSem",
+    "X86_64CallLinkSem",
+    "X86_64StoreWorldSem",
+    "X86_64RegAllocSem",
+    "X86_64RegAllocLinkedSem",
+];
 
 // ============================================================================
 // Compiled-In Independently Cold-Built `.olean` BLAKE3 Digests (Lean 4.35.0)
@@ -141,6 +160,8 @@ const PIN_OLEAN_NOBLE_NVME_CONNECTED_E2E: &str =
     "2bb40ba875f1ac5bae2143252fbf19fbfe926716b88096220470867ddae94a7e";
 const PIN_OLEAN_X86_64_REGALLOC_SEM: &str =
     "21d1c916304c6b1cb7984615740bd04b1c4e5299ebf591cd53bd970d2f4da66b";
+const PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM: &str =
+    "9b82e1bfe4c7eba65d4c497946109f87382d4632aa7176a4209dc60fbafa0841";
 
 /// Structured fail-closed denial returned by the release custody, check, and receipt gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +201,7 @@ pub enum ApprovedSourceClosure {
     StoreWorld,
     StoreWorldConnectedNvme,
     StoreWorldRegalloc,
+    StoreWorldRegallocLinked,
 }
 
 impl ApprovedSourceClosure {
@@ -191,6 +213,7 @@ impl ApprovedSourceClosure {
             Self::StoreWorld => STORE_WORLD_LEAN_MODULES,
             Self::StoreWorldConnectedNvme => STORE_WORLD_CONNECTED_NVME_LEAN_MODULES,
             Self::StoreWorldRegalloc => REGALLOC_LEAN_MODULES,
+            Self::StoreWorldRegallocLinked => REGALLOC_LINKED_LEAN_MODULES,
         }
     }
 
@@ -219,6 +242,9 @@ impl ApprovedSourceClosure {
                 PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME
             }
             Self::StoreWorldRegalloc => PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC,
+            Self::StoreWorldRegallocLinked => {
+                PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED
+            }
         }
     }
 
@@ -232,6 +258,7 @@ impl ApprovedSourceClosure {
                 PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME
             }
             Self::StoreWorldRegalloc => PINNED_REGALLOC_SEMANTICS_BLAKE3,
+            Self::StoreWorldRegallocLinked => PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3,
         }
     }
 }
@@ -451,6 +478,29 @@ const RELEASE_BASE_PIN_STORE_WORLD_REGALLOC: ReleaseBasePin = ReleaseBasePin {
     module_olean_blake3s: &[("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM)],
 };
 
+const RELEASE_BASE_PIN_STORE_WORLD_REGALLOC_LINKED: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::StoreWorldRegallocLinked,
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
+        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
+        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
+        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
+        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
+        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
+        ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
+        ("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM),
+        ("X86_64RegAllocLinkedSem", PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM),
+    ],
+};
+
 impl ReleaseBasePin {
     /// Return the compiled-in reviewed warm-cache `ReleaseBasePin` tuple for `closure`.
     pub const fn for_approved_closure(closure: ApprovedSourceClosure) -> Option<&'static Self> {
@@ -486,6 +536,9 @@ impl ReleaseBasePin {
             }
             ApprovedSourceClosure::StoreWorldRegalloc => {
                 Some(&RELEASE_BASE_PIN_STORE_WORLD_REGALLOC)
+            }
+            ApprovedSourceClosure::StoreWorldRegallocLinked => {
+                Some(&RELEASE_BASE_PIN_STORE_WORLD_REGALLOC_LINKED)
             }
         }
     }

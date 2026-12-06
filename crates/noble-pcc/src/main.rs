@@ -37,7 +37,7 @@ fn print_usage() {
            verify-leaf-pcc         Verify one of the 6 HW-56 proved leaf kernels directly against a final ELF64 (--vaddr or --symbol) + nanoda_bin 8MB + leanchecker-paranoid\n\
            verify-linked-pcc       Verify compositional linked ELF64 binary (validateLinkedBinary + checkProgSafe + nanoda_bin 8MB + --target-profile)\n\
            verify-store-world-pcc  Verify NSSA-2A StoreWorld linked ELF64 binary (validateStoreWorldLinked_sound + checkStoreWorldSafe_sound + nanoda_bin 8MB + leanchecker-paranoid / --certified-base-cache)\n\
-           verify-store-world-regalloc-pcc Verify register-allocated leaf StoreWorld ELF64 binary (X86_64RegAllocSem.validateRegAllocProg_sound + nanoda_bin 8MB + leanchecker-paranoid)\n\
+           verify-store-world-regalloc-pcc Verify register-allocated leaf or linked StoreWorld ELF64 binary (X86_64RegAllocSem / X86_64RegAllocLinkedSem + nanoda_bin 8MB + con-ron + leanchecker-paranoid)\n\
            certify-sw-base         Build & certify X86_64StoreWorldSem base .olean closure ONCE with leanchecker-paranoid --fresh + nanoda_bin 8MB into --cache-dir <DIR>\n\
            check-linkset           Verify locked linkset manifest C1–C4, C6–C7 + noble-linkset/v1 BLAKE3 integrity\n\
            admit-linkset           Verify locked linkset + C5 runtime policy admission (--policy <POLICY.json> [--receipt-bundle <BUNDLE.json>]... [--trusted-commitments <COMMITMENTS.json>] [--require-independent-kernel]) without mutating linkset_blake3\n\
@@ -939,7 +939,7 @@ fn dispatch_verify_store_world_regalloc_pcc(rest: &[String]) {
                     "status": "error",
                     "verified": false,
                     "error_code": "E_USAGE",
-                    "error": "verify-store-world-regalloc-pcc requires --ssa <FILE.nssa> --elf <FILE.elf> --alloc-map <FILE.json> [--out-lean <FILE>] [--elf-symbol <SYM>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]"
+                    "error": "verify-store-world-regalloc-pcc requires --ssa <FILE.nssa> --elf <FILE.elf> --alloc-map <FILE.json> [--out-lean <FILE>] [--elf-symbol <SYM>] [--callee-store <FILE.json>] [--expected-callee-store-blake3 <HEX>] [--require-pinned-store] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]"
                 })
             );
             std::process::exit(2);
@@ -989,6 +989,9 @@ fn dispatch_verify_store_world_regalloc_pcc(rest: &[String]) {
     };
     let out_lean = checked_arg("--out-lean").map(PathBuf::from);
     let elf_symbol = checked_arg("--elf-symbol");
+    let callee_store = checked_arg("--callee-store").map(PathBuf::from);
+    let expected_callee_store_blake3 = checked_arg("--expected-callee-store-blake3");
+    let require_pinned_store = cli_has_flag(rest, "--require-pinned-store");
     let proof_dir = PathBuf::from(
         checked_arg("--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
     );
@@ -1036,6 +1039,9 @@ fn dispatch_verify_store_world_regalloc_pcc(rest: &[String]) {
         alloc_map_path,
         out_lean,
         elf_symbol,
+        callee_store,
+        expected_callee_store_blake3,
+        require_pinned_store,
         proof_dir,
         lean_bin,
         olean_dir,

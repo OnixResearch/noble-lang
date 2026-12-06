@@ -51,9 +51,9 @@ use crate::pcc_store_world::{
     PCC_STORE_WORLD_STMT_DOMAIN,
 };
 use crate::pcc_store_world_regalloc::{
-    render_regalloc_pcc_lean_module, validate_and_build_consumer_plan_and_prog,
-    RegallocAllocMapInput, DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
-    PCC_REGALLOC_STMT_DOMAIN,
+    render_regalloc_linked_pcc_lean_module, render_regalloc_pcc_lean_module,
+    validate_and_build_consumer_plan_and_prog, RegallocAllocMapInput, ValidatedLinkedRegallocPlan,
+    DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS, PCC_REGALLOC_STMT_DOMAIN,
 };
 
 use super::custody::{
@@ -223,6 +223,14 @@ pub enum Subject {
         elf_text_blake3: [u8; 32],
         stmt_blake3: [u8; 32],
     },
+    StoreWorldRegallocLinked {
+        fn_name: String,
+        ssa_blake3: [u8; 32],
+        alloc_map_blake3: [u8; 32],
+        elf_text_blake3: [u8; 32],
+        stmt_blake3: [u8; 32],
+        callee_count: usize,
+    },
     TransitionSpec {
         spec_name: String,
         spec_blake3: [u8; 32],
@@ -266,6 +274,14 @@ impl Subject {
                 elf_text_blake3: _,
                 stmt_blake3: _,
             } => "store_world_regalloc",
+            Self::StoreWorldRegallocLinked {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
+            } => "store_world_regalloc_linked",
             Self::TransitionSpec {
                 spec_name: _,
                 spec_blake3: _,
@@ -310,6 +326,14 @@ impl Subject {
                 alloc_map_blake3: _,
                 elf_text_blake3,
                 stmt_blake3: _,
+            } => *elf_text_blake3,
+            Self::StoreWorldRegallocLinked {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3,
+                stmt_blake3: _,
+                callee_count: _,
             } => *elf_text_blake3,
             Self::TransitionSpec {
                 spec_name: _,
@@ -399,6 +423,23 @@ impl Subject {
                 h.update(elf_text_blake3);
                 h.update(stmt_blake3);
             }
+            Self::StoreWorldRegallocLinked {
+                fn_name,
+                ssa_blake3,
+                alloc_map_blake3,
+                elf_text_blake3,
+                stmt_blake3,
+                callee_count,
+            } => {
+                h.update(b"store_world_regalloc_linked\0");
+                h.update(fn_name.as_bytes());
+                h.update(&[0u8]);
+                h.update(ssa_blake3);
+                h.update(alloc_map_blake3);
+                h.update(elf_text_blake3);
+                h.update(stmt_blake3);
+                h.update(&(*callee_count as u64).to_le_bytes());
+            }
             Self::TransitionSpec {
                 spec_name,
                 spec_blake3,
@@ -438,6 +479,16 @@ pub struct BoundObligation<'a> {
     extra_staged_callees: Vec<(String, Vec<u8>)>,
     failure_family: LeanFailureFamily,
     paranoid_min_timeout_ms: u64,
+}
+
+/// Parameters for binding a `StoreWorldRegallocLinked` release obligation.
+pub(crate) struct StoreWorldRegallocLinkedObligationInput<'a> {
+    pub(crate) parsed: &'a StoreWorldSsaProgram,
+    pub(crate) validated_plan: &'a ValidatedLinkedRegallocPlan,
+    pub(crate) alloc_map_raw: &'a [u8],
+    pub(crate) elf_text_bytes: &'a [u8],
+    pub(crate) sw_store: Option<&'a StoreWorldCalleeStore>,
+    pub(crate) proof_dir: &'a Path,
 }
 
 /// Parameters for binding a `Linked` scalar-call release obligation.
@@ -1859,6 +1910,644 @@ impl<'a> BoundObligation<'a> {
         })
     }
 
+    /// Family 4B (`StoreWorldRegallocLinked`): bind ONE consumer-parsed linked
+    /// `StoreWorldSsaProgram` + validated `ValidatedLinkedRegallocPlan` + extracted loader-view
+    /// ELF64 `.text` bytes + authenticated transitive child `.olean`s!
+    pub(crate) fn for_store_world_regalloc_linked(
+        input: StoreWorldRegallocLinkedObligationInput<'a>,
+    ) -> Result<Self, ReleaseDenial> {
+        let StoreWorldRegallocLinkedObligationInput {
+            parsed,
+            validated_plan,
+            alloc_map_raw,
+            elf_text_bytes,
+            sw_store,
+            proof_dir,
+        } = input;
+
+        let alloc_map_b3 = *blake3::hash(alloc_map_raw).as_bytes();
+        let alloc_map_hex = blake3::Hash::from_bytes(alloc_map_b3).to_hex().to_string();
+        let elf_b3 = *blake3::hash(elf_text_bytes).as_bytes();
+
+        let rendered = render_regalloc_linked_pcc_lean_module(
+            parsed,
+            validated_plan,
+            &alloc_map_hex,
+            elf_text_bytes,
+            sw_store,
+        )
+        .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.to_string()))?;
+
+        let ssa_b3 = decode_hex_32(parsed.ssa_blake3(), "ssa_blake3")?;
+        let stmt_b3 = decode_hex_32(&rendered.stmt_blake3, "stmt_blake3")?;
+        let callee_count = validated_plan.callees().len();
+
+        let subject = Subject::StoreWorldRegallocLinked {
+            fn_name: parsed.fn_name().to_string(),
+            ssa_blake3: ssa_b3,
+            alloc_map_blake3: alloc_map_b3,
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+            callee_count,
+        };
+
+        let mod_name = rendered.mod_name.clone();
+        let prog_const = format!("{mod_name}.raProg");
+        let entry_pre_const = format!("{mod_name}.raEntryPre");
+        let plan_const = format!("{mod_name}.raPlan");
+        let image_chunks_const = format!("{mod_name}.raImageChunks");
+        let callees_const = format!("{mod_name}.raCallees");
+        let callees_closed_const = format!("{mod_name}.raCalleesClosed");
+        let sw_pre_map_const = format!("{mod_name}.raSWPreMap");
+        let static_stack_u64 = validated_plan.static_stack_bound_bytes() as u64;
+
+        let vec_three_binders = || -> Vec<ExpectedBinderSpec> {
+            vec![
+                ExpectedBinderSpec::Arrow {
+                    required_consts: vec![
+                        "X86_64Avx2Sem.YmmReg".to_string(),
+                        "X86_64Avx2Sem.Ymm".to_string(),
+                    ],
+                },
+                ExpectedBinderSpec::Arrow {
+                    required_consts: vec![
+                        "X86_64Avx2Sem.YmmReg".to_string(),
+                        "BitVec".to_string(),
+                    ],
+                },
+                ExpectedBinderSpec::Arrow {
+                    required_consts: vec![
+                        "X86_64Avx2Sem.KReg".to_string(),
+                        "BitVec".to_string(),
+                    ],
+                },
+            ]
+        };
+
+        let ra_link_table_closed = ExpectedExprSpec::App {
+            head_const: "List.map".to_string(),
+            exact_arity: Some(4),
+            tail_args: vec![
+                ExpectedExprSpec::Const("X86_64RegAllocLinkedSem.RALinkedCallee.toLinkEntry".to_string()),
+                ExpectedExprSpec::Const(callees_closed_const.clone()),
+            ],
+            required_consts: Vec::new(),
+        };
+
+        let mut expected_theorems: Vec<ExpectedTheoremSpec> = Vec::new();
+        let mut expected_byte_defs: Vec<ExpectedByteDefSpec> = vec![ExpectedByteDefSpec {
+            def_name: image_chunks_const.clone(),
+            is_chunked_list: true,
+            expected_bytes: elf_text_bytes.to_vec(),
+        }];
+
+        // 1. Audit EVERY direct + transitive child binding theorem (`sw_ra_callee_binding_<tag>`)
+        //    AND every child byte chunk list (`raChildBytesChunks_<tag>`) in `ExportDag`!
+        for cb in &rendered.child_bindings {
+            let child_entry_pre = format!("{mod_name}.raChildEntryPre_{}", cb.tag);
+            let child_chunks = format!("{mod_name}.raChildBytesChunks_{}", cb.tag);
+            let child_prog = format!("{mod_name}.raChildProg_{}", cb.tag);
+            let swc_linked = ExpectedExprSpec::App {
+                head_const: "X86_64StoreWorldSem.StoreWorldCallee.linked".to_string(),
+                exact_arity: Some(1),
+                tail_args: vec![ExpectedExprSpec::BVar(3)],
+                required_consts: Vec::new(),
+            };
+            expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
+                name: cb.binding_theorem.clone(),
+                expected_leading_foralls: vec_three_binders(),
+                expected_let_consts: vec![
+                    vec![],
+                    vec![],
+                    vec!["X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string()],
+                    vec!["X86_64StoreWorldSem.swStaticStackBound".to_string()],
+                ],
+                expected_inner_foralls: 0,
+                expected_exists_count: 0,
+                expected_body_head: None,
+                expected_conjuncts: vec![
+                    // swc.swEntryPre = raChildEntryPre_<tag>
+                    ExpectedConjunctSpec::EqOperands {
+                        lhs: ExpectedExprSpec::App {
+                            head_const: "X86_64StoreWorldSem.StoreWorldCallee.swEntryPre"
+                                .to_string(),
+                            exact_arity: Some(1),
+                            tail_args: vec![ExpectedExprSpec::BVar(3)],
+                            required_consts: Vec::new(),
+                        },
+                        rhs: ExpectedExprSpec::Const(child_entry_pre.clone()),
+                    },
+                    // swc.linked.targetOff = <exact target_offset>
+                    ExpectedConjunctSpec::EqOperands {
+                        lhs: ExpectedExprSpec::App {
+                            head_const: "X86_64CallLinkSem.LinkedCallee.targetOff".to_string(),
+                            exact_arity: Some(1),
+                            tail_args: vec![swc_linked.clone()],
+                            required_consts: Vec::new(),
+                        },
+                        rhs: ExpectedExprSpec::NatLit(cb.target_offset as u64),
+                    },
+                    // swc.linked.calleeBytes = raChildBytesChunks_<tag>.flatten
+                    ExpectedConjunctSpec::EqOperands {
+                        lhs: ExpectedExprSpec::App {
+                            head_const: "X86_64CallLinkSem.LinkedCallee.calleeBytes".to_string(),
+                            exact_arity: Some(1),
+                            tail_args: vec![swc_linked.clone()],
+                            required_consts: Vec::new(),
+                        },
+                        rhs: ExpectedExprSpec::App {
+                            head_const: "List.flatten".to_string(),
+                            exact_arity: Some(2),
+                            tail_args: vec![ExpectedExprSpec::Const(child_chunks.clone())],
+                            required_consts: Vec::new(),
+                        },
+                    },
+                    // swc.linked.contract = storeWorldToCalleeContract "<raw>" <arity> prog childLinkTable pre _
+                    ExpectedConjunctSpec::EqOperands {
+                        lhs: ExpectedExprSpec::App {
+                            head_const: "X86_64CallLinkSem.LinkedCallee.contract".to_string(),
+                            exact_arity: Some(1),
+                            tail_args: vec![swc_linked.clone()],
+                            required_consts: Vec::new(),
+                        },
+                        rhs: ExpectedExprSpec::App {
+                            head_const: "X86_64StoreWorldSem.storeWorldToCalleeContract"
+                                .to_string(),
+                            exact_arity: Some(6),
+                            tail_args: vec![
+                                ExpectedExprSpec::StrLit(cb.raw_text_blake3.clone()),
+                                ExpectedExprSpec::NatLit(cb.arity as u64),
+                                ExpectedExprSpec::Const(child_prog.clone()),
+                                ExpectedExprSpec::BVar(1),
+                                ExpectedExprSpec::Const(child_entry_pre.clone()),
+                                ExpectedExprSpec::ProofOrInstanceWildcard,
+                            ],
+                            required_consts: Vec::new(),
+                        },
+                    },
+                    // swc.linked.execFn = execSWLinkedCalleeInclusiveFn childCallees _ childStackLim
+                    ExpectedConjunctSpec::EqOperands {
+                        lhs: ExpectedExprSpec::App {
+                            head_const: "X86_64CallLinkSem.LinkedCallee.execFn".to_string(),
+                            exact_arity: Some(1),
+                            tail_args: vec![swc_linked.clone()],
+                            required_consts: Vec::new(),
+                        },
+                        rhs: ExpectedExprSpec::App {
+                            head_const: "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn"
+                                .to_string(),
+                            exact_arity: Some(3),
+                            tail_args: vec![
+                                ExpectedExprSpec::BVar(2),
+                                ExpectedExprSpec::ProofOrInstanceWildcard,
+                                ExpectedExprSpec::BVar(0),
+                            ],
+                            required_consts: Vec::new(),
+                        },
+                    },
+                    // swc.linked.peakStackFn = peakStackSWLinkedCalleeInclusiveFn childCallees _ childStackLim
+                    ExpectedConjunctSpec::EqOperands {
+                        lhs: ExpectedExprSpec::App {
+                            head_const: "X86_64CallLinkSem.LinkedCallee.peakStackFn".to_string(),
+                            exact_arity: Some(1),
+                            tail_args: vec![swc_linked],
+                            required_consts: Vec::new(),
+                        },
+                        rhs: ExpectedExprSpec::App {
+                            head_const: "X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn"
+                                .to_string(),
+                            exact_arity: Some(3),
+                            tail_args: vec![
+                                ExpectedExprSpec::BVar(2),
+                                ExpectedExprSpec::ProofOrInstanceWildcard,
+                                ExpectedExprSpec::BVar(0),
+                            ],
+                            required_consts: Vec::new(),
+                        },
+                    },
+                ],
+                required_consts_anywhere: vec![
+                    "X86_64StoreWorldSem.storeWorldToCalleeContract".to_string(),
+                    "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn".to_string(),
+                    "X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn".to_string(),
+                    child_prog,
+                    child_entry_pre,
+                ],
+            });
+            expected_byte_defs.push(ExpectedByteDefSpec {
+                def_name: child_chunks,
+                is_chunked_list: true,
+                expected_bytes: cb.text_bytes.clone(),
+            });
+        }
+
+        // 2. `ra_linked_validates_closed`: exact `validateRALinked raProg raPlan raCalleesClosed raImageChunks = true`
+        expected_theorems.push(ExpectedTheoremSpec::ExactBoolAppEqTrue {
+            name: format!("{mod_name}.ra_linked_validates_closed"),
+            validator_const: "X86_64RegAllocLinkedSem.validateRALinked".to_string(),
+            arg_consts: vec![
+                prog_const.clone(),
+                plan_const.clone(),
+                callees_closed_const.clone(),
+                image_chunks_const.clone(),
+            ],
+        });
+
+        // 3. `ra_check_safe_closed`: exact `checkStoreWorldSafeWithCallees ... = true`
+        expected_theorems.push(ExpectedTheoremSpec::ExactEqExpr {
+            name: format!("{mod_name}.ra_check_safe_closed"),
+            ty_head_const: "Bool".to_string(),
+            lhs: ExpectedExprSpec::App {
+                head_const: "X86_64StoreWorldSem.checkStoreWorldSafeWithCallees".to_string(),
+                exact_arity: Some(4),
+                tail_args: vec![
+                    ExpectedExprSpec::Const(prog_const.clone()),
+                    ra_link_table_closed.clone(),
+                    ExpectedExprSpec::Const(entry_pre_const.clone()),
+                    ExpectedExprSpec::Const(sw_pre_map_const.clone()),
+                ],
+                required_consts: Vec::new(),
+            },
+            rhs: ExpectedExprSpec::Const("Bool.true".to_string()),
+        });
+
+        // 4. `ra_static_stack_bound_closed`: exact `raStaticStackBound raPlan raProg ... = <static_stack>`
+        expected_theorems.push(ExpectedTheoremSpec::ExactEqExpr {
+            name: format!("{mod_name}.ra_static_stack_bound_closed"),
+            ty_head_const: "Nat".to_string(),
+            lhs: ExpectedExprSpec::App {
+                head_const: "X86_64RegAllocLinkedSem.raStaticStackBound".to_string(),
+                exact_arity: Some(3),
+                tail_args: vec![
+                    ExpectedExprSpec::Const(plan_const.clone()),
+                    ExpectedExprSpec::Const(prog_const.clone()),
+                    ra_link_table_closed,
+                ],
+                required_consts: Vec::new(),
+            },
+            rhs: ExpectedExprSpec::NatLit(static_stack_u64),
+        });
+
+        // 5. `ra_sw_pre_map_sound`: exact `SWPreMapSound ((raCallees ...).map toLinkEntry) raSWPreMap`
+        expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
+            name: format!("{mod_name}.ra_sw_pre_map_sound"),
+            expected_leading_foralls: vec_three_binders(),
+            expected_let_consts: Vec::new(),
+            expected_inner_foralls: 0,
+            expected_exists_count: 0,
+            expected_body_head: Some("X86_64StoreWorldSem.SWPreMapSound".to_string()),
+            expected_conjuncts: vec![ExpectedConjunctSpec::ExactExpr(ExpectedExprSpec::App {
+                head_const: "X86_64StoreWorldSem.SWPreMapSound".to_string(),
+                exact_arity: Some(2),
+                tail_args: vec![
+                    ExpectedExprSpec::App {
+                        head_const: "List.map".to_string(),
+                        exact_arity: Some(4),
+                        tail_args: vec![
+                            ExpectedExprSpec::Const(
+                                "X86_64RegAllocLinkedSem.RALinkedCallee.toLinkEntry".to_string(),
+                            ),
+                            ExpectedExprSpec::App {
+                                head_const: callees_const.clone(),
+                                exact_arity: Some(3),
+                                tail_args: vec![
+                                    ExpectedExprSpec::BVar(2),
+                                    ExpectedExprSpec::BVar(1),
+                                    ExpectedExprSpec::BVar(0),
+                                ],
+                                required_consts: Vec::new(),
+                            },
+                        ],
+                        required_consts: Vec::new(),
+                    },
+                    ExpectedExprSpec::Const(sw_pre_map_const.clone()),
+                ],
+                required_consts: Vec::new(),
+            })],
+            required_consts_anywhere: vec![
+                "X86_64StoreWorldSem.SWPreMapSound".to_string(),
+                callees_const.clone(),
+                sw_pre_map_const,
+            ],
+        });
+
+        // 6. `ra_callees_interface_holds`: exact `∀ lc ∈ raCallees ..., CalleeInterfaceHolds lc`
+        let mut iface_binders = vec_three_binders();
+        iface_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::Const(
+            "X86_64RegAllocLinkedSem.RALinkedCallee".to_string(),
+        )));
+        iface_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::App {
+            head_const: "Membership.mem".to_string(),
+            exact_arity: Some(5),
+            tail_args: vec![
+                ExpectedExprSpec::App {
+                    head_const: callees_const.clone(),
+                    exact_arity: Some(3),
+                    tail_args: vec![
+                        ExpectedExprSpec::BVar(3),
+                        ExpectedExprSpec::BVar(2),
+                        ExpectedExprSpec::BVar(1),
+                    ],
+                    required_consts: Vec::new(),
+                },
+                ExpectedExprSpec::BVar(0),
+            ],
+            required_consts: Vec::new(),
+        }));
+        expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
+            name: format!("{mod_name}.ra_callees_interface_holds"),
+            expected_leading_foralls: iface_binders,
+            expected_let_consts: Vec::new(),
+            expected_inner_foralls: 0,
+            expected_exists_count: 0,
+            expected_body_head: Some("X86_64RegAllocLinkedSem.CalleeInterfaceHolds".to_string()),
+            expected_conjuncts: vec![ExpectedConjunctSpec::ExactExpr(ExpectedExprSpec::App {
+                head_const: "X86_64RegAllocLinkedSem.CalleeInterfaceHolds".to_string(),
+                exact_arity: Some(1),
+                tail_args: vec![ExpectedExprSpec::BVar(1)],
+                required_consts: Vec::new(),
+            })],
+            required_consts_anywhere: vec![
+                "X86_64RegAllocLinkedSem.CalleeInterfaceHolds".to_string(),
+                callees_const.clone(),
+            ],
+        });
+
+        // 7. `ra_entry_pre_nonvacuous`: constructive non-vacuity witness on `raEntryPre` & `static_stack`
+        expected_theorems.push(build_nonvacuous_theorem_spec(
+            &format!("{mod_name}.ra_entry_pre_nonvacuous"),
+            static_stack_u64,
+            "X86_64StoreWorldSem.SWEntryPreSat",
+            &entry_pre_const,
+        ));
+
+        // 8. `consumer_ra_linked_pcc_sound`: full operand-by-operand `ExportDag` audit of all
+        //    12 leading binders (including explicit `SWEntryPreSat raEntryPre` AND
+        //    `raStaticStackBound raPlan raProg ... ≤ stackLimit` per Astra Amendment #3!) +
+        //    all 3 existential conjuncts (`ExecRALinked`, `steps ≤ raCallerStepBound`, `LinkedPost`)!
+        let mut sound_binders = vec_three_binders();
+        // 3: init : MemAbiInitState
+        sound_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::Const(
+            "X86_64MemSem.MemAbiInitState".to_string(),
+        )));
+        // 4: writable : List MemRange
+        sound_binders.push(ExpectedBinderSpec::AppHead {
+            head_const: "List".to_string(),
+            required_consts: vec!["NobleMemSem.MemRange".to_string()],
+        });
+        // 5: stackLimit : Nat
+        sound_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::Const(
+            "Nat".to_string(),
+        )));
+        // 6: stackMem0 : Mem
+        sound_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::Const(
+            "NobleMemSem.Mem".to_string(),
+        )));
+        // 7: havoc : RAHavoc
+        sound_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::Const(
+            "X86_64RegAllocLinkedSem.RAHavoc".to_string(),
+        )));
+        // 8: halign : init.rsp0.toNat % 16 = 8  (init = BVar(4))
+        sound_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::App {
+            head_const: "Eq".to_string(),
+            exact_arity: Some(3),
+            tail_args: vec![
+                ExpectedExprSpec::Const("Nat".to_string()),
+                ExpectedExprSpec::App {
+                    head_const: "HMod.hMod".to_string(),
+                    exact_arity: Some(6),
+                    tail_args: vec![
+                        ExpectedExprSpec::App {
+                            head_const: "BitVec.toNat".to_string(),
+                            exact_arity: Some(2),
+                            tail_args: vec![
+                                ExpectedExprSpec::NatLit(64),
+                                init_field("rsp0", 4),
+                            ],
+                            required_consts: Vec::new(),
+                        },
+                        ExpectedExprSpec::NatLit(16),
+                    ],
+                    required_consts: Vec::new(),
+                },
+                ExpectedExprSpec::NatLit(8),
+            ],
+            required_consts: Vec::new(),
+        }));
+        // 9: hstack : raStaticStackBound raPlan raProg ((raCallees ymmInit zmmHiInit kInit).map toLinkEntry) ≤ stackLimit
+        //    (stackLimit = BVar(3), kInit = BVar(6), zmmHiInit = BVar(7), ymmInit = BVar(8))
+        sound_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::App {
+            head_const: "LE.le".to_string(),
+            exact_arity: Some(4),
+            tail_args: vec![
+                ExpectedExprSpec::Const("Nat".to_string()),
+                ExpectedExprSpec::ProofOrInstanceWildcard,
+                ExpectedExprSpec::App {
+                    head_const: "X86_64RegAllocLinkedSem.raStaticStackBound".to_string(),
+                    exact_arity: Some(3),
+                    tail_args: vec![
+                        ExpectedExprSpec::Const(plan_const.clone()),
+                        ExpectedExprSpec::Const(prog_const.clone()),
+                        ExpectedExprSpec::App {
+                            head_const: "List.map".to_string(),
+                            exact_arity: Some(4),
+                            tail_args: vec![
+                                ExpectedExprSpec::Const(
+                                    "X86_64RegAllocLinkedSem.RALinkedCallee.toLinkEntry"
+                                        .to_string(),
+                                ),
+                                ExpectedExprSpec::App {
+                                    head_const: callees_const.clone(),
+                                    exact_arity: Some(3),
+                                    tail_args: vec![
+                                        ExpectedExprSpec::BVar(8),
+                                        ExpectedExprSpec::BVar(7),
+                                        ExpectedExprSpec::BVar(6),
+                                    ],
+                                    required_consts: Vec::new(),
+                                },
+                            ],
+                            required_consts: Vec::new(),
+                        },
+                    ],
+                    required_consts: Vec::new(),
+                },
+                ExpectedExprSpec::BVar(3),
+            ],
+            required_consts: Vec::new(),
+        }));
+        // 10: hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable
+        //     (stackLimit = BVar(4), writable = BVar(5), init = BVar(6))
+        sound_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::App {
+            head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
+            exact_arity: Some(4),
+            tail_args: vec![
+                init_field("rsp0", 6),
+                ExpectedExprSpec::BVar(4),
+                init_field("readable", 6),
+                ExpectedExprSpec::BVar(5),
+            ],
+            required_consts: Vec::new(),
+        }));
+        // 11: hpre : SWEntryPreSat raEntryPre init writable
+        //     (writable = BVar(6), init = BVar(7))
+        sound_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::App {
+            head_const: "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
+            exact_arity: Some(3),
+            tail_args: vec![
+                ExpectedExprSpec::Const(entry_pre_const.clone()),
+                ExpectedExprSpec::BVar(7),
+                ExpectedExprSpec::BVar(6),
+            ],
+            required_consts: Vec::new(),
+        }));
+
+        // Inside 2-exists body (`steps = BVar(1)`, `post = BVar(0)`):
+        // havoc = 6, stackMem0 = 7, stackLimit = 8, writable = 9, init = 10, kInit = 11, zmmHiInit = 12, ymmInit = 13.
+        let callees_body_app = ExpectedExprSpec::App {
+            head_const: callees_const.clone(),
+            exact_arity: Some(3),
+            tail_args: vec![
+                ExpectedExprSpec::BVar(13),
+                ExpectedExprSpec::BVar(12),
+                ExpectedExprSpec::BVar(11),
+            ],
+            required_consts: Vec::new(),
+        };
+        let link_table_body_app = ExpectedExprSpec::App {
+            head_const: "List.map".to_string(),
+            exact_arity: Some(4),
+            tail_args: vec![
+                ExpectedExprSpec::Const(
+                    "X86_64RegAllocLinkedSem.RALinkedCallee.toLinkEntry".to_string(),
+                ),
+                callees_body_app.clone(),
+            ],
+            required_consts: Vec::new(),
+        };
+        let sound_conjuncts = vec![
+            // 1. ExecRALinked raImageChunks.flatten (raCallees ...) init.readable writable havoc steps (mkInitialRAState init stackLimit stackMem0) post
+            ExpectedConjunctSpec::ExactExpr(ExpectedExprSpec::App {
+                head_const: "X86_64RegAllocLinkedSem.ExecRALinked".to_string(),
+                exact_arity: Some(8),
+                tail_args: vec![
+                    ExpectedExprSpec::App {
+                        head_const: "List.flatten".to_string(),
+                        exact_arity: Some(2),
+                        tail_args: vec![ExpectedExprSpec::Const(image_chunks_const.clone())],
+                        required_consts: Vec::new(),
+                    },
+                    callees_body_app.clone(),
+                    init_field("readable", 10),
+                    ExpectedExprSpec::BVar(9),
+                    ExpectedExprSpec::BVar(6),
+                    ExpectedExprSpec::BVar(1),
+                    ExpectedExprSpec::App {
+                        head_const: "X86_64RegAllocLinkedSem.mkInitialRAState".to_string(),
+                        exact_arity: Some(3),
+                        tail_args: vec![
+                            ExpectedExprSpec::BVar(10),
+                            ExpectedExprSpec::BVar(8),
+                            ExpectedExprSpec::BVar(7),
+                        ],
+                        required_consts: Vec::new(),
+                    },
+                    ExpectedExprSpec::BVar(0),
+                ],
+                required_consts: Vec::new(),
+            }),
+            // 2. steps ≤ raCallerStepBound raProg raPlan linkTable init.rdi init.rsi init.rdx init.rcx init.mem0
+            ExpectedConjunctSpec::ExactExpr(ExpectedExprSpec::App {
+                head_const: "LE.le".to_string(),
+                exact_arity: Some(4),
+                tail_args: vec![
+                    ExpectedExprSpec::Const("Nat".to_string()),
+                    ExpectedExprSpec::ProofOrInstanceWildcard,
+                    ExpectedExprSpec::BVar(1),
+                    ExpectedExprSpec::App {
+                        head_const: "X86_64RegAllocLinkedSem.raCallerStepBound".to_string(),
+                        exact_arity: Some(8),
+                        tail_args: vec![
+                            ExpectedExprSpec::Const(prog_const.clone()),
+                            ExpectedExprSpec::Const(plan_const.clone()),
+                            link_table_body_app,
+                            init_field("rdi", 10),
+                            init_field("rsi", 10),
+                            init_field("rdx", 10),
+                            init_field("rcx", 10),
+                            init_field("mem0", 10),
+                        ],
+                        required_consts: Vec::new(),
+                    },
+                ],
+                required_consts: Vec::new(),
+            }),
+            // 3. LinkedPost raProg raPlan (raCallees ...) init writable stackLimit post
+            ExpectedConjunctSpec::ExactExpr(ExpectedExprSpec::App {
+                head_const: "X86_64RegAllocLinkedSem.LinkedPost".to_string(),
+                exact_arity: Some(7),
+                tail_args: vec![
+                    ExpectedExprSpec::Const(prog_const.clone()),
+                    ExpectedExprSpec::Const(plan_const.clone()),
+                    callees_body_app,
+                    ExpectedExprSpec::BVar(10),
+                    ExpectedExprSpec::BVar(9),
+                    ExpectedExprSpec::BVar(8),
+                    ExpectedExprSpec::BVar(0),
+                ],
+                required_consts: Vec::new(),
+            }),
+        ];
+
+        expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
+            name: format!("{mod_name}.consumer_ra_linked_pcc_sound"),
+            expected_leading_foralls: sound_binders,
+            expected_let_consts: Vec::new(),
+            expected_inner_foralls: 0,
+            expected_exists_count: 2,
+            expected_body_head: None,
+            expected_conjuncts: sound_conjuncts,
+            required_consts_anywhere: vec![
+                "X86_64RegAllocLinkedSem.ExecRALinked".to_string(),
+                "X86_64RegAllocLinkedSem.raCallerStepBound".to_string(),
+                "X86_64RegAllocLinkedSem.LinkedPost".to_string(),
+                "X86_64RegAllocLinkedSem.raStaticStackBound".to_string(),
+                "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
+                prog_const,
+                plan_const,
+                entry_pre_const,
+                image_chunks_const,
+                callees_const,
+            ],
+        });
+
+        let extra_staged_callees: Vec<(String, Vec<u8>)> = validated_plan
+            .admitted_sw_oleans()
+            .iter()
+            .map(|c| {
+                (
+                    c.canon_ids().lean_module().to_string(),
+                    c.olean().as_bytes().to_vec(),
+                )
+            })
+            .collect();
+
+        Ok(Self {
+            approved_closure: ApprovedSourceClosure::StoreWorldRegallocLinked,
+            proof_dir,
+            subject,
+            mod_name,
+            lean_source: rendered.lean_source,
+            stmt_blake3: rendered.stmt_blake3,
+            expected_theorems,
+            expected_byte_defs,
+            print_axioms_targets: rendered.print_axioms_targets,
+            extra_staged_callees,
+            failure_family: LeanFailureFamily::StoreWorldRegallocLinked,
+            paranoid_min_timeout_ms: DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
+        })
+    }
+
     pub fn subject(&self) -> &Subject {
         &self.subject
     }
@@ -2944,6 +3633,14 @@ impl ReleaseEvidence {
                 elf_text_blake3: _,
                 stmt_blake3: _,
             }
+            | Subject::StoreWorldRegallocLinked {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
+            }
             | Subject::TransitionSpec {
                 spec_name: _,
                 spec_blake3: _,
@@ -2974,6 +3671,14 @@ impl ReleaseEvidence {
                 alloc_map_blake3: _,
                 elf_text_blake3: _,
                 stmt_blake3: _,
+            }
+            | Subject::StoreWorldRegallocLinked {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
             } => Some("noble-storeworld-ssa"),
             Subject::Leaf {
                 fn_name: _,
@@ -3018,6 +3723,14 @@ impl ReleaseEvidence {
                 alloc_map_blake3: _,
                 elf_text_blake3: _,
                 stmt_blake3: _,
+            }
+            | Subject::StoreWorldRegallocLinked {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
             }
             | Subject::Leaf {
                 fn_name: _,
@@ -3075,6 +3788,14 @@ impl ReleaseEvidence {
                 alloc_map_blake3: _,
                 elf_text_blake3: _,
                 stmt_blake3: _,
+            }
+            | Subject::StoreWorldRegallocLinked {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
             }
             | Subject::TransitionSpec {
                 spec_name: _,
