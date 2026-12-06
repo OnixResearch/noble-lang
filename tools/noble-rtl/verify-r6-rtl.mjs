@@ -612,6 +612,45 @@ async function main() {
       });
     }
 
+    // NC-4 (P1-6): Mutate `i64.xor` -> `i64.add` inside `fnv1a_hash_u8` -> MUST fail-closed with E_RTL_UNSUPPORTED_RECURRENCE
+    {
+      const mutatedFnv1a = fnv1aSrc.replace('i64.xor %acc, %b', 'i64.add %acc, %b');
+      assert.notEqual(mutatedFnv1a, fnv1aSrc, 'NC-4 mutation did not modify fnv1a_hash_u8');
+      assert.throws(
+        () => lowerNssaToVerilog(mutatedFnv1a),
+        /E_RTL_UNSUPPORTED_RECURRENCE/,
+        'NC-4 mutated fnv1a_hash_u8 recurrence must be rejected with E_RTL_UNSUPPORTED_RECURRENCE',
+      );
+      negativeControls.push({
+        name: 'reject_mutated_fnv1a_xor_to_add_recurrence',
+        caught: true,
+        error_code: 'E_RTL_UNSUPPORTED_RECURRENCE',
+      });
+    }
+
+    // NC-5 (P1-6): Mutate shift/add inside `rfc1071_cksum_u8` -> MUST fail-closed with E_RTL_UNSUPPORTED_RECURRENCE
+    {
+      const mutatedRfcShift = rfc1071Src.replace('i64.shl %b, 8', 'i64.shl %b, 7');
+      assert.notEqual(mutatedRfcShift, rfc1071Src, 'NC-5a mutation did not modify rfc1071_cksum_u8 shift');
+      assert.throws(
+        () => lowerNssaToVerilog(mutatedRfcShift),
+        /E_RTL_UNSUPPORTED_RECURRENCE/,
+        'NC-5a mutated rfc1071_cksum_u8 shift must be rejected with E_RTL_UNSUPPORTED_RECURRENCE',
+      );
+      const mutatedRfcAdd = rfc1071Src.replace('i64.add %acc, %contrib', 'i64.xor %acc, %contrib');
+      assert.notEqual(mutatedRfcAdd, rfc1071Src, 'NC-5b mutation did not modify rfc1071_cksum_u8 add');
+      assert.throws(
+        () => lowerNssaToVerilog(mutatedRfcAdd),
+        /E_RTL_UNSUPPORTED_RECURRENCE/,
+        'NC-5b mutated rfc1071_cksum_u8 add must be rejected with E_RTL_UNSUPPORTED_RECURRENCE',
+      );
+      negativeControls.push({
+        name: 'reject_mutated_rfc1071_shift_and_add_recurrence',
+        caught: true,
+        error_code: 'E_RTL_UNSUPPORTED_RECURRENCE',
+      });
+    }
+
     /* ---------------------------------------------------------------------
      * 6. Lean 4.35 (`0 sorryAx`) + `nanoda_bin` (8 MiB stack) + `leanchecker-paranoid --fresh`
      *    on `verification/gpu-lower/proofs/FpgaRtlPipelineSem.lean`

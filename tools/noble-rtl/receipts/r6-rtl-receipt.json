@@ -17,8 +17,8 @@
     "mismatches_rtl_vs_x86_64": 0,
     "mismatches_rtl_vs_wasm32": 0,
     "all_pipelines_ii_eq_1": true,
-    "negative_controls_caught": "3/3",
-    "elapsed_ms": 54555.91
+    "negative_controls_caught": "5/5",
+    "elapsed_ms": 45110.54
   },
   "pipelines": [
     {
@@ -219,6 +219,16 @@
       "name": "reject_non_synthesizable_delay_initial",
       "caught": true,
       "errors_count": 3
+    },
+    {
+      "name": "reject_mutated_fnv1a_xor_to_add_recurrence",
+      "caught": true,
+      "error_code": "E_RTL_UNSUPPORTED_RECURRENCE"
+    },
+    {
+      "name": "reject_mutated_rfc1071_shift_and_add_recurrence",
+      "caught": true,
+      "error_code": "E_RTL_UNSUPPORTED_RECURRENCE"
     }
   ],
   "lean_verification": {
@@ -262,13 +272,13 @@
         "Quot.sound"
       ]
     },
-    "lean_compile_ms": 957.11,
-    "leanexport_ms": 745.23,
+    "lean_compile_ms": 969.35,
+    "leanexport_ms": 594.18,
     "export_blake3": "141694e176c24e3575548c1247ee7841ecec6abb964aee66f8fda958bf52a9ae",
     "nanoda_bin_8mb_passed": true,
     "nanoda_declarations_checked": 2608,
-    "nanoda_ms": 386.21,
+    "nanoda_ms": 297.85,
     "leanchecker_paranoid_fresh_passed": true,
-    "leanchecker_paranoid_ms": 51932.5
+    "leanchecker_paranoid_ms": 42734.85
   }
 }

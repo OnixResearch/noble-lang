@@ -188,7 +188,9 @@ fn build_wx_elf64(
 // Target 1: RISC-V 64 (`RV64IM`) Direct Assembler & StoreWorld `.nssa` Emitter
 // ============================================================================
 
-#[allow(dead_code)]
+const SNAP_AUTH_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const SNAP_AUTH_FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
 mod rv {
     pub const ZERO: u32 = 0;
     pub const RA: u32 = 1;
@@ -651,11 +653,11 @@ fn rv_emit_sw_stmt(
             rv_store_slot(asm, *dst, rv::T0);
         }
         StoreWorldStmt::Load {
+            rc: _,
             width,
             dst,
             base,
             idx,
-            ..
         } => {
             rv_load_slot(asm, *base, rv::T1);
             rv_load_slot(asm, *idx, rv::T2);
@@ -669,11 +671,11 @@ fn rv_emit_sw_stmt(
             rv_store_slot(asm, *dst, rv::T0);
         }
         StoreWorldStmt::Store {
+            rc: _,
             width,
             base,
             idx,
             val,
-            ..
         } => {
             rv_load_slot(asm, *base, rv::T1);
             rv_load_slot(asm, *idx, rv::T2);
@@ -964,8 +966,24 @@ fn build_riscv64_os_elf(kernels: &CanonicalKernels) -> Result<(Vec<u8>, Vec<u8>)
     asm.label("cmd_sip_export");
     asm.li_rodata(rv::A0, ro_sip_export_pfx);
     asm.call("uart_puts");
-    // Dump 80 bytes of slot 0 (`sip_table[64..144)`) as 160 lowercase hex chars
+    // Compute 64-bit FNV-1a integrity authentication tag over all 80 bytes of slot 0 (`sip_table[64..144)`)
     asm.addi(rv::S5, rv::S1, 64);
+    asm.li(rv::T0, SNAP_AUTH_FNV_OFFSET);
+    asm.li(rv::T1, SNAP_AUTH_FNV_PRIME);
+    asm.addi(rv::T2, rv::ZERO, 0);
+    asm.addi(rv::T3, rv::ZERO, 80);
+    asm.label("rv_exp_tag_loop");
+    asm.bgeu(rv::T2, rv::T3, "rv_exp_tag_done");
+    asm.add(rv::T4, rv::S5, rv::T2);
+    asm.lbu(rv::T5, rv::T4, 0);
+    asm.xor(rv::T0, rv::T0, rv::T5);
+    asm.mul(rv::T0, rv::T0, rv::T1);
+    asm.addi(rv::T2, rv::T2, 1);
+    asm.j("rv_exp_tag_loop");
+    asm.label("rv_exp_tag_done");
+    asm.li(rv::T4, RV64_RW_BASE + RW_OFF_TMP_SNAP);
+    asm.sd(rv::T0, rv::T4, 0);
+    // Dump 80 bytes of slot 0 (`sip_table[64..144)`) + 8-byte LE auth tag = 88 bytes (176 lowercase hex chars)
     asm.addi(rv::S6, rv::ZERO, 0);
     asm.addi(rv::S7, rv::ZERO, 80);
     asm.label("rv_exp_loop");
@@ -976,6 +994,17 @@ fn build_riscv64_os_elf(kernels: &CanonicalKernels) -> Result<(Vec<u8>, Vec<u8>)
     asm.addi(rv::S6, rv::S6, 1);
     asm.j("rv_exp_loop");
     asm.label("rv_exp_done");
+    asm.li(rv::S5, RV64_RW_BASE + RW_OFF_TMP_SNAP);
+    asm.addi(rv::S6, rv::ZERO, 0);
+    asm.addi(rv::S7, rv::ZERO, 8);
+    asm.label("rv_exp_tag_out");
+    asm.bgeu(rv::S6, rv::S7, "rv_exp_tag_out_done");
+    asm.add(rv::T0, rv::S5, rv::S6);
+    asm.lbu(rv::A0, rv::T0, 0);
+    asm.call("uart_put_hex8");
+    asm.addi(rv::S6, rv::S6, 1);
+    asm.j("rv_exp_tag_out");
+    asm.label("rv_exp_tag_out_done");
     asm.li_rodata(rv::A0, ro_nl);
     asm.call("uart_puts");
     // Linear migration: transition local slot 0 RUNNING -> FROZEN -> TRANSFERRED (zero split-brain)
@@ -997,15 +1026,31 @@ fn build_riscv64_os_elf(kernels: &CanonicalKernels) -> Result<(Vec<u8>, Vec<u8>)
     asm.call("os_sip_exec_step");
     asm.j("shell_loop");
 
-    // ---- cmd_sip_import <160-hex> ----
+    // ---- cmd_sip_import <176-hex> (80-byte snapshot + 8-byte FNV-1a integrity tag) ----
     asm.label("cmd_sip_import");
     asm.addi(rv::A0, rv::S4, 11); // skip "sip_import "
     asm.li(rv::A1, RV64_RW_BASE + RW_OFF_TMP_SNAP);
-    asm.addi(rv::A2, rv::ZERO, 80);
+    asm.addi(rv::A2, rv::ZERO, 88);
     asm.call("parse_hex_bytes");
     asm.beq(rv::A0, rv::ZERO, "rv_imp_err");
-    // Verify embedded code_hash_lo/hi match canonical os_sip_exec.nssa
+    // Verify 64-bit FNV-1a integrity authentication tag over all 80 snapshot bytes
     asm.li(rv::S5, RV64_RW_BASE + RW_OFF_TMP_SNAP);
+    asm.li(rv::T0, SNAP_AUTH_FNV_OFFSET);
+    asm.li(rv::T1, SNAP_AUTH_FNV_PRIME);
+    asm.addi(rv::T2, rv::ZERO, 0);
+    asm.addi(rv::T3, rv::ZERO, 80);
+    asm.label("rv_imp_tag_loop");
+    asm.bgeu(rv::T2, rv::T3, "rv_imp_tag_done");
+    asm.add(rv::T4, rv::S5, rv::T2);
+    asm.lbu(rv::T5, rv::T4, 0);
+    asm.xor(rv::T0, rv::T0, rv::T5);
+    asm.mul(rv::T0, rv::T0, rv::T1);
+    asm.addi(rv::T2, rv::T2, 1);
+    asm.j("rv_imp_tag_loop");
+    asm.label("rv_imp_tag_done");
+    asm.ld(rv::T1, rv::S5, 80);
+    asm.bne(rv::T0, rv::T1, "rv_imp_err");
+    // Verify embedded code_hash_lo/hi match canonical os_sip_exec.nssa
     asm.ld(rv::T0, rv::S5, 0); // in_use == 1
     asm.addi(rv::T1, rv::ZERO, 1);
     asm.bne(rv::T0, rv::T1, "rv_imp_err");
@@ -1462,7 +1507,6 @@ fn build_riscv64_os_elf(kernels: &CanonicalKernels) -> Result<(Vec<u8>, Vec<u8>)
 // Target 2: AArch64 (`ARMv8-A`) Direct Assembler & StoreWorld `.nssa` Emitter
 // ============================================================================
 
-#[allow(dead_code)]
 mod a64 {
     pub const X0: u32 = 0;
     pub const X1: u32 = 1;
@@ -1484,8 +1528,6 @@ mod a64 {
     pub const X23: u32 = 23;
     pub const X24: u32 = 24;
     pub const X25: u32 = 25;
-    pub const X29: u32 = 29;
-    pub const X30: u32 = 30;
     pub const SP: u32 = 31;
     pub const XZR: u32 = 31;
 
@@ -1847,11 +1889,11 @@ fn a64_emit_sw_stmt(
             asm.str(a64::X9, a64::SP, (*dst * 8) as u32);
         }
         StoreWorldStmt::Load {
+            rc: _,
             width,
             dst,
             base,
             idx,
-            ..
         } => {
             asm.ldr(a64::X10, a64::SP, (*base * 8) as u32);
             asm.ldr(a64::X11, a64::SP, (*idx * 8) as u32);
@@ -1865,11 +1907,11 @@ fn a64_emit_sw_stmt(
             asm.str(a64::X9, a64::SP, (*dst * 8) as u32);
         }
         StoreWorldStmt::Store {
+            rc: _,
             width,
             base,
             idx,
             val,
-            ..
         } => {
             asm.ldr(a64::X10, a64::SP, (*base * 8) as u32);
             asm.ldr(a64::X11, a64::SP, (*idx * 8) as u32);
@@ -2158,7 +2200,25 @@ fn build_aarch64_os_elf(kernels: &CanonicalKernels) -> Result<(Vec<u8>, Vec<u8>)
     asm.label("cmd_sip_export");
     asm.mov_rodata(a64::X0, ro_sip_export_pfx);
     asm.bl("uart_puts");
+    // Compute 64-bit FNV-1a integrity authentication tag over all 80 bytes of slot 0 (`sip_table[64..144)`)
     asm.add_imm(a64::X23, a64::X19, 64);
+    asm.mov_imm(a64::X9, SNAP_AUTH_FNV_OFFSET);
+    asm.mov_imm(a64::X10, SNAP_AUTH_FNV_PRIME);
+    asm.movz(a64::X11, 0, 0);
+    asm.movz(a64::X12, 80, 0);
+    asm.label("a64_exp_tag_loop");
+    asm.cmp(a64::X11, a64::X12);
+    asm.bcond(a64::COND_HS, "a64_exp_tag_done");
+    asm.add(a64::X13, a64::X23, a64::X11);
+    asm.ldrb(a64::X14, a64::X13, 0);
+    asm.eor(a64::X9, a64::X9, a64::X14);
+    asm.mul(a64::X9, a64::X9, a64::X10);
+    asm.add_imm(a64::X11, a64::X11, 1);
+    asm.b("a64_exp_tag_loop");
+    asm.label("a64_exp_tag_done");
+    asm.mov_imm(a64::X13, A64_RW_BASE + RW_OFF_TMP_SNAP);
+    asm.str(a64::X9, a64::X13, 0);
+    // Dump 80 bytes + 8-byte LE auth tag = 88 bytes (176 lowercase hex chars)
     asm.movz(a64::X24, 0, 0);
     asm.movz(a64::X25, 80, 0);
     asm.label("a64_exp_loop");
@@ -2170,6 +2230,18 @@ fn build_aarch64_os_elf(kernels: &CanonicalKernels) -> Result<(Vec<u8>, Vec<u8>)
     asm.add_imm(a64::X24, a64::X24, 1);
     asm.b("a64_exp_loop");
     asm.label("a64_exp_done");
+    asm.mov_imm(a64::X23, A64_RW_BASE + RW_OFF_TMP_SNAP);
+    asm.movz(a64::X24, 0, 0);
+    asm.movz(a64::X25, 8, 0);
+    asm.label("a64_exp_tag_out");
+    asm.cmp(a64::X24, a64::X25);
+    asm.bcond(a64::COND_HS, "a64_exp_tag_out_done");
+    asm.add(a64::X9, a64::X23, a64::X24);
+    asm.ldrb(a64::X0, a64::X9, 0);
+    asm.bl("uart_put_hex8");
+    asm.add_imm(a64::X24, a64::X24, 1);
+    asm.b("a64_exp_tag_out");
+    asm.label("a64_exp_tag_out_done");
     asm.mov_rodata(a64::X0, ro_nl);
     asm.bl("uart_puts");
     // Transition RUNNING -> FROZEN -> TRANSFERRED
@@ -2191,14 +2263,32 @@ fn build_aarch64_os_elf(kernels: &CanonicalKernels) -> Result<(Vec<u8>, Vec<u8>)
     asm.bl("os_sip_exec_step");
     asm.b("shell_loop");
 
-    // ---- cmd_sip_import <160-hex> ----
+    // ---- cmd_sip_import <176-hex> (80-byte snapshot + 8-byte FNV-1a integrity tag) ----
     asm.label("cmd_sip_import");
     asm.add_imm(a64::X0, a64::X22, 11);
     asm.mov_imm(a64::X1, A64_RW_BASE + RW_OFF_TMP_SNAP);
-    asm.movz(a64::X2, 80, 0);
+    asm.movz(a64::X2, 88, 0);
     asm.bl("parse_hex_bytes");
     asm.cbz(a64::X0, "a64_imp_err");
+    // Verify 64-bit FNV-1a integrity authentication tag over all 80 snapshot bytes
     asm.mov_imm(a64::X23, A64_RW_BASE + RW_OFF_TMP_SNAP);
+    asm.mov_imm(a64::X9, SNAP_AUTH_FNV_OFFSET);
+    asm.mov_imm(a64::X10, SNAP_AUTH_FNV_PRIME);
+    asm.movz(a64::X11, 0, 0);
+    asm.movz(a64::X12, 80, 0);
+    asm.label("a64_imp_tag_loop");
+    asm.cmp(a64::X11, a64::X12);
+    asm.bcond(a64::COND_HS, "a64_imp_tag_done");
+    asm.add(a64::X13, a64::X23, a64::X11);
+    asm.ldrb(a64::X14, a64::X13, 0);
+    asm.eor(a64::X9, a64::X9, a64::X14);
+    asm.mul(a64::X9, a64::X9, a64::X10);
+    asm.add_imm(a64::X11, a64::X11, 1);
+    asm.b("a64_imp_tag_loop");
+    asm.label("a64_imp_tag_done");
+    asm.ldr(a64::X10, a64::X23, 80);
+    asm.cmp(a64::X9, a64::X10);
+    asm.bcond(a64::COND_NE, "a64_imp_err");
     asm.ldr(a64::X9, a64::X23, 0);
     asm.cmp_imm(a64::X9, 1);
     asm.bcond(a64::COND_NE, "a64_imp_err");

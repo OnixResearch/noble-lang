@@ -5306,7 +5306,11 @@ fn emit_r5_nvme_exec_io(a: &mut TrampolineAsm) -> Result<usize, CallError> {
     a.patch_rel8_here(je_ready)?;
 
     // DMA Ownership Guard (fail-closed BEFORE calling `os_nvme_queue_exec` or ringing doorbell!):
-    // Requires: R5_DMA_WIN_START <= rcx < R5_DMA_WIN_END && (rcx & 0xFFF) == 0
+    // Requires:
+    //   - R5_DMA_WIN_START <= prp1_gpa (rcx) < R5_DMA_WIN_END
+    //   - (prp1_gpa & 0xFFF) == 0 (4 KiB page aligned)
+    //   - 1 <= nlb (rdx) <= 16 (at most 16 * 512 B = 8 KiB DMA window, preventing shift overflow)
+    //   - prp1_gpa + nlb * 512 <= R5_DMA_WIN_END (strict NVMe 512 B sector extent check)
     a.emit(&[0x48, 0x81, 0xf9]); // cmp rcx, R5_DMA_WIN_START
     a.emit_u32(R5_DMA_WIN_START as u32);
     let jb_dma = a.emit_jcc_rel8_placeholder(0x72);
@@ -5315,15 +5319,28 @@ fn emit_r5_nvme_exec_io(a: &mut TrampolineAsm) -> Result<usize, CallError> {
     let jae_dma = a.emit_jcc_rel8_placeholder(0x73);
     a.emit(&[0x48, 0xf7, 0xc1]); // test rcx, 0xfff
     a.emit_u32(0xfff);
-    let jz_dma_ok = a.emit_jcc_rel8_placeholder(0x74);
+    let jnz_dma_align = a.emit_jcc_rel8_placeholder(0x75);
+    a.emit(&[0x48, 0x85, 0xd2]); // test rdx, rdx
+    let jz_nlb_zero = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x48, 0x83, 0xfa, 16]); // cmp rdx, 16
+    let ja_nlb_max = a.emit_jcc_rel8_placeholder(0x77);
+    a.emit(&[0x48, 0x89, 0xd0]); // mov rax, rdx
+    a.emit(&[0x48, 0xc1, 0xe0, 9]); // shl rax, 9 (nlb * 512 B NVMe sector size)
+    a.emit(&[0x48, 0x01, 0xc8]); // add rax, rcx (prp1_gpa + nlb * 512)
+    a.emit(&[0x48, 0x3d]); // cmp rax, R5_DMA_WIN_END
+    a.emit_u32(R5_DMA_WIN_END as u32);
+    let jbe_dma_ok = a.emit_jcc_rel8_placeholder(0x76);
 
     a.patch_rel8_here(jb_dma)?;
     a.patch_rel8_here(jae_dma)?;
+    a.patch_rel8_here(jnz_dma_align)?;
+    a.patch_rel8_here(jz_nlb_zero)?;
+    a.patch_rel8_here(ja_nlb_max)?;
     a.emit(&[0x48, 0xc7, 0xc0]); // mov rax, -99 (ERR_DMA_OOB)
     a.emit_i32(-99);
     let jmp_done1 = a.emit_jmp_rel32_placeholder();
 
-    a.patch_rel8_here(jz_dma_ok)?;
+    a.patch_rel8_here(jbe_dma_ok)?;
 
     // Fill `R5_NVME_IO_VADDR` (r12 = R5_NVME_IO_VADDR)
     a.emit(&[0x41, 0xbc]); // mov r12d, R5_NVME_IO_VADDR
@@ -5364,7 +5381,10 @@ fn emit_r5_nvme_exec_io(a: &mut TrampolineAsm) -> Result<usize, CallError> {
     a.emit(&[0x89, 0x84, 0x0b]); // mov [rbx + rcx + 0x1000], eax
     a.emit_u32(0x1000);
 
-    // Poll I/O CQ1 via Lean-proved `os_nvme_queue_exec(op=2 POLL)`
+    // Poll I/O CQ1 via Lean-proved `os_nvme_queue_exec(op=2 POLL)` with bounded deadline
+    // (10_000_000 iterations; returns -100 ERR_NVME_TIMEOUT instead of spinning infinitely).
+    a.emit(&[0xbb]); // mov ebx, 10_000_000
+    a.emit_u32(10_000_000);
     let poll_lp = a.pos();
     a.emit(&[0x4c, 0x8b, 0x2c, 0x25]); // mov r13, [R5_NVME_STATE + 16] (cq_head)
     a.emit_u32((R5_NVME_STATE_VADDR + 16) as u32);
@@ -5383,7 +5403,14 @@ fn emit_r5_nvme_exec_io(a: &mut TrampolineAsm) -> Result<usize, CallError> {
     a.emit(&[0x48, 0x83, 0xf8, 1]); // cmp rax, 1 (NVME_NO_CQE)
     let jne_cqe = a.emit_jcc_rel8_placeholder(0x75);
     a.emit(&[0xf3, 0x90]); // pause
+    a.emit(&[0xff, 0xcb]); // dec ebx
+    let jz_timeout = a.emit_jcc_rel8_placeholder(0x74);
     a.emit_jmp_rel32_to(poll_lp)?;
+
+    a.patch_rel8_here(jz_timeout)?;
+    a.emit(&[0x48, 0xc7, 0xc0]); // mov rax, -100 (ERR_NVME_TIMEOUT)
+    a.emit_i32(-100);
+    let jmp_timeout_done = a.emit_jmp_rel32_placeholder();
 
     a.patch_rel8_here(jne_cqe)?;
     a.emit(&[0x48, 0x85, 0xc0]);
@@ -5402,6 +5429,7 @@ fn emit_r5_nvme_exec_io(a: &mut TrampolineAsm) -> Result<usize, CallError> {
     a.patch_call_rel32_here(jnz_err)?;
     a.patch_call_rel32_here(jmp_done0)?;
     a.patch_call_rel32_here(jmp_done1)?;
+    a.patch_call_rel32_here(jmp_timeout_done)?;
     a.emit(&[0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]); // pop r13, r12, rbx; ret
     Ok(fn_off)
 }
@@ -7984,6 +8012,9 @@ fn emit_r5_hw_pvh_elf64(p: &R5HwElfPayloads<'_>) -> Result<Vec<u8>, CallError> {
 
 /// Fail-closed post-emission loader-view, W^X, 4-slot (11-kernel) BLAKE3, and 48-vector 64-bit IDT self-audit for R5-HW.
 fn audit_r5_hw_pvh_elf(elf_bytes: &[u8], p: &R5HwElfPayloads<'_>) -> Result<(), CallError> {
+    const PT_DYNAMIC: u32 = 2;
+    const PT_INTERP: u32 = 3;
+
     if elf_bytes.len() != R5_ELF_TOTAL_BYTES {
         return Err(CallError::new(
             "E_PURE_OS_ELF_SIZE",
@@ -7994,50 +8025,149 @@ fn audit_r5_hw_pvh_elf(elf_bytes: &[u8], p: &R5HwElfPayloads<'_>) -> Result<(), 
             ),
         ));
     }
-    if elf_bytes[0..4] != ELF_MAGIC || elf_bytes[4] != ELFCLASS64 || elf_bytes[5] != ELFDATA2LSB {
+    if elf_bytes[0..4] != ELF_MAGIC
+        || elf_bytes[4] != ELFCLASS64
+        || elf_bytes[5] != ELFDATA2LSB
+        || elf_bytes[6] != EV_CURRENT
+    {
         return Err(CallError::new("E_PURE_OS_ELF_HEADER", "invalid ELF64 header"));
     }
-
-    let phnum = read_u16_le(elf_bytes, 56)? as usize;
-    if phnum != 3 {
+    if read_u16_le(elf_bytes, 16)? != ET_EXEC || read_u16_le(elf_bytes, 18)? != EM_X86_64 {
         return Err(CallError::new(
-            "E_PURE_OS_ELF_PHNUM",
-            format!("expected 3 program headers, got {phnum}"),
+            "E_PURE_OS_ELF_HEADER",
+            "R5-HW ELF must be static ET_EXEC + EM_X86_64",
         ));
     }
+    if read_u64_le(elf_bytes, 24)? != RX_LOAD_VADDR {
+        return Err(CallError::new(
+            "E_PURE_OS_ELF_HEADER",
+            "R5-HW ELF unexpected e_entry (expected RX_LOAD_VADDR)",
+        ));
+    }
+
+    let phoff = read_u64_le(elf_bytes, 32)? as usize;
+    let phentsize = read_u16_le(elf_bytes, 54)? as usize;
+    let phnum = read_u16_le(elf_bytes, 56)? as usize;
+    if phentsize != 56 || phnum != 3 {
+        return Err(CallError::new(
+            "E_PURE_OS_ELF_PHNUM",
+            format!("expected 3 program headers of 56 B, got {phnum} x {phentsize} B"),
+        ));
+    }
+
+    let mut phys_load_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut exec_load_segs: Vec<(u64, u64, usize)> = Vec::new();
+    let mut rw_load_segs: Vec<(u64, u64, usize)> = Vec::new();
+
     for i in 0..phnum {
-        let off = 64 + i * 56;
+        let off = phoff
+            .checked_add(i * phentsize)
+            .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "phdr offset overflow"))?;
         let p_type = read_u32_le(elf_bytes, off)?;
         let p_flags = read_u32_le(elf_bytes, off + 4)?;
-        if p_type == PT_LOAD && (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+        let p_offset = read_u64_le(elf_bytes, off + 8)?;
+        let p_vaddr = read_u64_le(elf_bytes, off + 16)?;
+        let p_paddr = read_u64_le(elf_bytes, off + 24)?;
+        let p_filesz = read_u64_le(elf_bytes, off + 32)?;
+        let p_memsz = read_u64_le(elf_bytes, off + 40)?;
+        let p_align = read_u64_le(elf_bytes, off + 48)?;
+
+        if p_type == PT_DYNAMIC || p_type == PT_INTERP {
             return Err(CallError::new(
-                "E_PURE_OS_WX_VIOLATION",
-                format!("PT_LOAD[{i}] has W+X flags 0x{p_flags:x}"),
+                "E_PURE_OS_DYNAMIC_FORBIDDEN",
+                format!("R5-HW static PVH ELF forbids PT_DYNAMIC/PT_INTERP (p_type={p_type})"),
             ));
+        }
+
+        let file_end = (p_offset as usize)
+            .checked_add(p_filesz as usize)
+            .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "segment file range overflow"))?;
+        if file_end > elf_bytes.len() {
+            return Err(CallError::new(
+                "E_PURE_OS_ELF_AUDIT",
+                format!("segment {i} exceeds ELF file bounds"),
+            ));
+        }
+
+        if p_type == PT_LOAD {
+            if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                return Err(CallError::new(
+                    "E_PURE_OS_WX_VIOLATION",
+                    format!("PT_LOAD[{i}] has W+X flags 0x{p_flags:x}"),
+                ));
+            }
+            if p_paddr != p_vaddr
+                || !p_vaddr.is_multiple_of(PAGE_SIZE as u64)
+                || !p_offset.is_multiple_of(PAGE_SIZE as u64)
+                || p_align != PAGE_SIZE as u64
+                || p_memsz < p_filesz
+            {
+                return Err(CallError::new(
+                    "E_PURE_OS_ELF_AUDIT",
+                    format!("PT_LOAD[{i}] failed identity p_paddr==p_vaddr / alignment / size check"),
+                ));
+            }
+            let p_end = p_paddr
+                .checked_add(p_memsz)
+                .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "p_paddr + p_memsz overflow"))?;
+            for &(prev_lo, prev_hi) in &phys_load_ranges {
+                if p_paddr < prev_hi && prev_lo < p_end {
+                    return Err(CallError::new(
+                        "E_PURE_OS_ELF_AUDIT",
+                        format!("PT_LOAD[{i}] physical range overlaps previous PT_LOAD"),
+                    ));
+                }
+            }
+            phys_load_ranges.push((p_paddr, p_end));
+
+            let v_file_end = p_vaddr
+                .checked_add(p_filesz)
+                .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", "p_vaddr + p_filesz overflow"))?;
+            if (p_flags & PF_X) != 0 {
+                exec_load_segs.push((p_vaddr, v_file_end, p_offset as usize));
+            } else if (p_flags & PF_W) != 0 {
+                rw_load_segs.push((p_vaddr, v_file_end, p_offset as usize));
+            }
         }
     }
 
-    // Verify all 4 Lean-proved kernel slots in PT_LOAD[0] by exact BLAKE3
-    let rx_start = RX_LOAD_FILE_OFFSET as usize;
-    for (label, off_in_rx, expected) in [
-        ("os_pure_kernel", KERNEL_TEXT_OFFSET_IN_RX, p.verified_kernel),
-        ("os_blake3_auth", R5_BLAKE3_AUTH_OFFSET_IN_RX, p.blake3_auth_kernel),
-        ("os_nvme_queue", R5_NVME_QUEUE_OFFSET_IN_RX, p.nvme_queue_kernel),
-        ("os_gpu_compositor", R5_GPU_COMPOSITOR_OFFSET_IN_RX, p.gpu_compositor_kernel),
+    // Resolve each kernel slot strictly through the validated executable PT_LOAD table (never hardcoded file offsets)
+    let resolve_vaddr_slice = |segs: &[(u64, u64, usize)], vaddr: u64, len: usize, label: &str| -> Result<&[u8], CallError> {
+        let end_vaddr = vaddr
+            .checked_add(len as u64)
+            .ok_or_else(|| CallError::new("E_PURE_OS_ELF_AUDIT", format!("{label} vaddr overflow")))?;
+        let &(seg_lo, _seg_hi, seg_file_off) = segs
+            .iter()
+            .find(|&&(lo, hi, _)| vaddr >= lo && end_vaddr <= hi)
+            .ok_or_else(|| {
+                CallError::new(
+                    "E_PURE_OS_ELF_AUDIT",
+                    format!("R5-HW validated PT_LOAD table missing {label} at 0x{vaddr:08x}"),
+                )
+            })?;
+        let file_off = seg_file_off + (vaddr - seg_lo) as usize;
+        Ok(&elf_bytes[file_off..file_off + len])
+    };
+
+    for (label, vaddr, expected) in [
+        ("os_pure_kernel", KERNEL_TEXT_VADDR, p.verified_kernel),
+        ("os_blake3_auth", R5_BLAKE3_AUTH_VADDR, p.blake3_auth_kernel),
+        ("os_nvme_queue", R5_NVME_QUEUE_VADDR, p.nvme_queue_kernel),
+        ("os_gpu_compositor", R5_GPU_COMPOSITOR_VADDR, p.gpu_compositor_kernel),
     ] {
-        let actual = &elf_bytes[rx_start + off_in_rx..rx_start + off_in_rx + expected.len()];
+        let actual = resolve_vaddr_slice(&exec_load_segs, vaddr, expected.len(), label)?;
         if blake3::hash(actual) != blake3::hash(expected) {
             return Err(CallError::new(
                 "E_PURE_OS_PAYLOAD_MISMATCH",
-                format!("R5-HW PT_LOAD[0] {label} bytes failed BLAKE3 self-audit"),
+                format!("R5-HW loader-view {label} at 0x{vaddr:08x} failed BLAKE3 self-audit"),
             ));
         }
     }
 
-    // Verify strict 4 KiB W^X page tables + P=0 stack guard page
-    let pt_off = R5_RW_LOAD_FILE_OFFSET as usize + 3 * PAGE_SIZE;
+    // Verify strict 4 KiB W^X page tables + P=0 stack guard page via validated RW PT_LOAD
+    let pt_bytes = resolve_vaddr_slice(&rw_load_segs, R5_PT_VADDR, PAGE_SIZE, "R5_PT")?;
     for i in 0..R5_RX_LOAD_PAGES {
-        let pte = read_u64_le(elf_bytes, pt_off + i * 8)?;
+        let pte = read_u64_le(pt_bytes, i * 8)?;
         if (pte & PTE_PRESENT) == 0 || (pte & PTE_WRITABLE) != 0 || (pte & PTE_NX) != 0 {
             return Err(CallError::new(
                 "E_PURE_OS_PT_WX",
@@ -8045,7 +8175,7 @@ fn audit_r5_hw_pvh_elf(elf_bytes: &[u8], p: &R5HwElfPayloads<'_>) -> Result<(), 
             ));
         }
     }
-    let guard_pte = read_u64_le(elf_bytes, pt_off + R5_STACK_GUARD_PAGE_IDX * 8)?;
+    let guard_pte = read_u64_le(pt_bytes, R5_STACK_GUARD_PAGE_IDX * 8)?;
     if guard_pte != 0 {
         return Err(CallError::new(
             "E_PURE_OS_GUARD_PAGE",
@@ -8053,15 +8183,15 @@ fn audit_r5_hw_pvh_elf(elf_bytes: &[u8], p: &R5HwElfPayloads<'_>) -> Result<(), 
         ));
     }
 
-    // Verify all 48 64-bit IDT gates (0..31 exceptions + 32 PIT IRQ0 + 33..47 PIC)
-    let idt_base = R5_RW_LOAD_FILE_OFFSET as usize + 4 * PAGE_SIZE + 0x100;
+    // Verify all 48 64-bit IDT gates (0..31 exceptions + 32 PIT IRQ0 + 33..47 PIC) via validated RW PT_LOAD
+    let idt_bytes = resolve_vaddr_slice(&rw_load_segs, R5_IDT_VADDR, R5_IDT_VECTORS * 16, "R5_IDT")?;
     for vec in 0..R5_IDT_VECTORS {
-        let off = idt_base + vec * 16;
-        let lo = u64::from(read_u16_le(elf_bytes, off)?);
-        let sel = read_u16_le(elf_bytes, off + 2)?;
-        let attr = elf_bytes[off + 5];
-        let mid = u64::from(read_u16_le(elf_bytes, off + 6)?);
-        let hi = u64::from(read_u32_le(elf_bytes, off + 8)?);
+        let off = vec * 16;
+        let lo = u64::from(read_u16_le(idt_bytes, off)?);
+        let sel = read_u16_le(idt_bytes, off + 2)?;
+        let attr = idt_bytes[off + 5];
+        let mid = u64::from(read_u16_le(idt_bytes, off + 6)?);
+        let hi = u64::from(read_u32_le(idt_bytes, off + 8)?);
         let target = lo | (mid << 16) | (hi << 32);
         let expected_target = r5_hw_idt_target(p, vec);
         if sel != 0x0008 || attr != 0x8e || target != expected_target {

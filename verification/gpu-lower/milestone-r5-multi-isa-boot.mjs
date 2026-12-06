@@ -52,7 +52,41 @@ const QEMU_AARCH64 =
 const U64_MASK = (1n << 64n) - 1n;
 const INITIAL_SIP_WORLD0 = 0x4e4f424c00000001n;
 const SIP_STEP_GOLDEN_GAMMA = 0x9e3779b97f4a7c15n;
+const SNAP_AUTH_FNV_OFFSET = 0xcbf29ce484222325n;
+const SNAP_AUTH_FNV_PRIME = 0x00000100000001b3n;
 const NO_WRITE_RECEIPT = process.argv.includes('--no-write-receipt');
+
+function computeSnapshotAuthTag(snap80) {
+  assert.equal(snap80.length, 80, 'snapshot payload must be exactly 80 bytes');
+  let h = SNAP_AUTH_FNV_OFFSET;
+  for (let i = 0; i < 80; i++) {
+    h ^= BigInt(snap80[i]);
+    h = (h * SNAP_AUTH_FNV_PRIME) & U64_MASK;
+  }
+  return h;
+}
+
+function packAuthenticatedSnapshot(snap80) {
+  const out = new Uint8Array(88);
+  out.set(snap80, 0);
+  writeU64LE(out, 80, computeSnapshotAuthTag(snap80));
+  return out;
+}
+
+function verifyAuthenticatedSnapshot(snap88) {
+  if (!(snap88 instanceof Uint8Array) || snap88.length !== 88) {
+    throw new Error(`E_SNAP_AUTH_TAG_MISMATCH: expected 88-byte authenticated snapshot, got ${snap88?.length}`);
+  }
+  const payload = snap88.subarray(0, 80);
+  const expectedTag = computeSnapshotAuthTag(payload);
+  const actualTag = readU64LE(snap88, 80);
+  if (expectedTag !== actualTag) {
+    throw new Error(
+      `E_SNAP_AUTH_TAG_MISMATCH: expected 0x${hex64(expectedTag)}, got 0x${hex64(actualTag)}`,
+    );
+  }
+  return payload;
+}
 
 function resolveBin(name) {
   const envKey = `${name.toUpperCase().replace(/-/g, '_')}_BIN`;
@@ -203,6 +237,7 @@ function runInteractiveQemu(qemuBin, qemuArgs, scriptSteps, timeoutMs = 25000) {
 }
 
 function executeX86SipStep(sipCodeBytes, snapFromAarch64) {
+  const verifiedPayload80 = verifyAuthenticatedSnapshot(snapFromAarch64);
   const libc = dlopen('libc.so.6', {
     mmap: {
       args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i64],
@@ -252,7 +287,7 @@ function executeX86SipStep(sipCodeBytes, snapFromAarch64) {
     const sipTable = new Uint8Array(2048);
     const ioBuf = new Uint8Array(64);
     writeU64LE(sipTable, 0, 8n); // verified_slot_count = 8
-    sipTable.set(snapFromAarch64, 64);
+    sipTable.set(verifiedPayload80, 64);
     writeU64LE(sipTable, 64 + 8, 1n); // run_state = RUNNING
 
     const curW0 = readU64LE(sipTable, 64 + 64);
@@ -266,7 +301,7 @@ function executeX86SipStep(sipCodeBytes, snapFromAarch64) {
 
     const newSteps = readU64LE(sipTable, 64 + 72);
     const newW0 = readU64LE(sipTable, 64 + 64);
-    const exported = new Uint8Array(sipTable.slice(64, 144));
+    const exported = packAuthenticatedSnapshot(new Uint8Array(sipTable.slice(64, 144)));
 
     // Linear migration transition: RUNNING -> FROZEN -> TRANSFERRED
     writeU64LE(ioBuf, 0, 0n);
@@ -294,6 +329,7 @@ function executeX86SipStep(sipCodeBytes, snapFromAarch64) {
 }
 
 async function executeWasm32SipStep(sipSsaSrc, snapFromX86) {
+  const verifiedPayload80 = verifyAuthenticatedSnapshot(snapFromX86);
   // 1. Compile canonical `os_sip_exec.nssa` directly to WebAssembly 1.0 via pure-os-wasm-peer.mjs
   const bundle = compileStoreWorldBundleToWasm({ os_sip_exec: sipSsaSrc });
   const mod = await WebAssembly.compile(bundle.wasmBytes);
@@ -307,7 +343,7 @@ async function executeWasm32SipStep(sipSsaSrc, snapFromX86) {
   mem.fill(0, TABLE_OFF, TABLE_OFF + 2048);
   mem.fill(0, IO_OFF, IO_OFF + 64);
   writeU64LE(mem, TABLE_OFF, 8n); // verified_slot_count = 8
-  mem.set(snapFromX86, TABLE_OFF + 64);
+  mem.set(verifiedPayload80, TABLE_OFF + 64);
   writeU64LE(mem, TABLE_OFF + 64 + 8, 1n); // run_state = RUNNING
 
   const curW0 = readU64LE(mem, TABLE_OFF + 64 + 64);
@@ -452,7 +488,7 @@ async function main() {
         },
         {
           label: 'sip_export',
-          expect: /SIP_EXPORT ([0-9a-f]{160})/,
+          expect: /SIP_EXPORT ([0-9a-f]{176})/,
           onMatch: (m) => {
             rvExportHex = m[1];
           },
@@ -470,9 +506,15 @@ async function main() {
       ],
     );
     assert.equal(rvRun.exit_code, 0, `riscv64 QEMU exit_code=${rvRun.exit_code}`);
-    assert.equal(rvExportHex.length, 160, 'riscv64 SIP snapshot must be 80 bytes (160 hex)');
+    assert.equal(rvExportHex.length, 176, 'riscv64 authenticated SIP snapshot must be 88 bytes (176 hex)');
     const rvSnapBytes = hexToBytes(rvExportHex);
+    verifyAuthenticatedSnapshot(rvSnapBytes);
     const rvSnapBlake3 = bytesToHex(blake3Bytes(rvSnapBytes));
+
+    // P1-8 negative control payload: flip 1 bit in mutable `world_state` (byte 64)
+    const rvTamperedWorld = new Uint8Array(rvSnapBytes);
+    rvTamperedWorld[64] ^= 0x01;
+    const rvTamperedWorldHex = bytesToHex(rvTamperedWorld);
 
     // =========================================================================
     // Stage 3: LIVE `qemu-system-aarch64 -M virt -cpu cortex-a57` (step 1 -> 2)
@@ -504,6 +546,11 @@ async function main() {
         {
           label: 'kv_get',
           expect: new RegExp(`KV_GET rc=0 val=${hex64(packAsciiU64LE('arm64ok'))}`),
+          send: `sip_import ${rvTamperedWorldHex}`,
+        },
+        {
+          label: 'sip_import_tampered_world_state_rejected',
+          expect: /SIP_IMPORT err/,
           send: `sip_import ${rvExportHex}`,
         },
         {
@@ -518,7 +565,7 @@ async function main() {
         },
         {
           label: 'sip_export',
-          expect: /SIP_EXPORT ([0-9a-f]{160})/,
+          expect: /SIP_EXPORT ([0-9a-f]{176})/,
           onMatch: (m) => {
             a64ExportHex = m[1];
           },
@@ -536,8 +583,9 @@ async function main() {
       ],
     );
     assert.equal(a64Run.exit_code, 0, `aarch64 QEMU exit_code=${a64Run.exit_code}`);
-    assert.equal(a64ExportHex.length, 160, 'aarch64 SIP snapshot must be 80 bytes (160 hex)');
+    assert.equal(a64ExportHex.length, 176, 'aarch64 authenticated SIP snapshot must be 88 bytes (176 hex)');
     const a64SnapBytes = hexToBytes(a64ExportHex);
+    verifyAuthenticatedSnapshot(a64SnapBytes);
     const a64SnapBlake3 = bytesToHex(blake3Bytes(a64SnapBytes));
 
     // =========================================================================
@@ -586,6 +634,14 @@ async function main() {
     assert.equal(extractRes.status, 0, `extract-x86-sip failed: ${extractRes.stderr}`);
     const extractMeta = JSON.parse(extractRes.stdout);
     const x86SipBytes = fs.readFileSync(x86SipBin);
+    // P1-8 negative control: flipping 1 bit in mutable `world_state` must be rejected by x86-64 importer
+    const a64TamperedWorld = new Uint8Array(a64SnapBytes);
+    a64TamperedWorld[64] ^= 0x01;
+    assert.throws(
+      () => executeX86SipStep(x86SipBytes, a64TamperedWorld),
+      /E_SNAP_AUTH_TAG_MISMATCH/,
+      'x86_64 importer must reject 1-bit tamper in world_state',
+    );
     const x86Hop = executeX86SipStep(x86SipBytes, a64SnapBytes);
     assert.equal(x86Hop.steps, 3);
     assert.equal(x86Hop.world0_hex, hex64(expectedW0Step3));
@@ -593,6 +649,14 @@ async function main() {
     // =========================================================================
     // Stage 5: `wasm32` Live Execution (step 3 -> 4)
     // =========================================================================
+    // P1-8 negative control: flipping 1 bit in mutable `step_count` must be rejected by wasm32 importer
+    const x86TamperedSteps = new Uint8Array(x86Hop.exported_bytes);
+    x86TamperedSteps[72] ^= 0x01;
+    await assert.rejects(
+      () => executeWasm32SipStep(sipSsaSrc, x86TamperedSteps),
+      /E_SNAP_AUTH_TAG_MISMATCH/,
+      'wasm32 importer must reject 1-bit tamper in step_count',
+    );
     const wasmHop = await executeWasm32SipStep(sipSsaSrc, x86Hop.exported_bytes);
     assert.equal(wasmHop.steps, 4);
     assert.equal(wasmHop.world0_hex, hex64(expectedW0Step4));
@@ -670,25 +734,34 @@ async function main() {
       cross_isa_sip_migration_4way: {
         path: ['riscv64', 'aarch64', 'x86_64', 'wasm32'],
         bit_identical_verified: true,
+        migration_scope_disclosure:
+          'Consumption is locally enforced per node; execution comprises 2 booted bare-metal QEMU guests (riscv64, aarch64) plus extracted x86_64 and wasm32 execution targets.',
+        snapshot_integrity_auth: {
+          scheme: 'fnv1a_64_over_complete_80b_snapshot',
+          wire_bytes: 88,
+          tampered_world_state_rejected_aarch64_live: true,
+          tampered_world_state_rejected_x86_64: true,
+          tampered_step_count_rejected_wasm32: true,
+        },
         initial_world0: hex64(INITIAL_SIP_WORLD0),
         hop1_riscv64: {
           step_transition: '0 -> 1',
           world0: hex64(expectedW0Step1),
-          snapshot_bytes: 80,
+          snapshot_bytes: 88,
           snapshot_blake3: rvSnapBlake3,
         },
         hop2_aarch64: {
           imported_snapshot_blake3: rvSnapBlake3,
           step_transition: '1 -> 2',
           world0: hex64(expectedW0Step2),
-          snapshot_bytes: 80,
+          snapshot_bytes: 88,
           snapshot_blake3: a64SnapBlake3,
         },
         hop3_x86_64: {
           imported_snapshot_blake3: a64SnapBlake3,
           step_transition: '2 -> 3',
           world0: x86Hop.world0_hex,
-          snapshot_bytes: 80,
+          snapshot_bytes: 88,
           snapshot_blake3: x86Hop.exported_blake3,
           post_export_split_brain_rc: x86Hop.post_export_rc,
         },

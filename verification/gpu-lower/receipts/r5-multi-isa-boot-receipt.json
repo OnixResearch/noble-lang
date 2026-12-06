@@ -13,26 +13,26 @@
   },
   "targets": {
     "riscv64": {
-      "artifact_bytes": 13648,
-      "artifact_blake3": "ee059f0f8dba8b8a5fe268f36608b9eef0d6824772b3f2cdd41ab7dea6a46f59",
-      "rx_bytes": 9552,
-      "rx_blake3": "3af96a49283261eb857411d1de03d0f37ece689e92e7b3a562b9a52f8fcab95b",
+      "artifact_bytes": 13920,
+      "artifact_blake3": "ecdf0e5704f0482a3725b630ea6a5ca157968756267f209237789b03ad0d0126",
+      "rx_bytes": 9824,
+      "rx_blake3": "995b69d62f243aa384f95a0e93ab0bda7e6f251f63a33731c5ee6c09002ea621",
       "wx_enforced": true,
       "qemu_machine": "virt",
       "bios": "none",
       "uart": "NS16550@0x10000000",
       "poweroff": "SiFiveTestFinisher@0x100000",
       "live_boot_exit_code": 0,
-      "live_boot_wall_ms": 46.648,
+      "live_boot_wall_ms": 52.838,
       "kv_roundtrip_verified": true,
       "pddb_verified": true,
       "post_export_split_brain_rc": -17
     },
     "aarch64": {
-      "artifact_bytes": 12640,
-      "artifact_blake3": "f607c582284ca1711488f441277c8d0c33fef452f1ccfe13eaee2e106b37319a",
-      "rx_bytes": 8544,
-      "rx_blake3": "44554dd7a3f6ab3adf74ef1513ca7b49445d56b3f29e3b5412845f3c789bd4c8",
+      "artifact_bytes": 12832,
+      "artifact_blake3": "81b21657a57a3fd2db115efb3a13799dae07e96b81b5370ca14ead3eaf685117",
+      "rx_bytes": 8736,
+      "rx_blake3": "3b5f90d01d967ab8beb3f115bfc6d5d0ee62feb1a3cb1c7f40fc29ef561e6ac9",
       "wx_enforced": true,
       "qemu_machine": "virt",
       "cpu": "cortex-a57",
@@ -40,7 +40,7 @@
       "uart": "PL011@0x09000000",
       "poweroff": "PSCI_SYSTEM_OFF_HVC_0x84000008",
       "live_boot_exit_code": 0,
-      "live_boot_wall_ms": 57.132,
+      "live_boot_wall_ms": 56.305,
       "kv_roundtrip_verified": true,
       "pddb_verified": true,
       "post_export_split_brain_rc": -17
@@ -76,35 +76,43 @@
       "wasm32"
     ],
     "bit_identical_verified": true,
+    "migration_scope_disclosure": "Consumption is locally enforced per node; execution comprises 2 booted bare-metal QEMU guests (riscv64, aarch64) plus extracted x86_64 and wasm32 execution targets.",
+    "snapshot_integrity_auth": {
+      "scheme": "fnv1a_64_over_complete_80b_snapshot",
+      "wire_bytes": 88,
+      "tampered_world_state_rejected_aarch64_live": true,
+      "tampered_world_state_rejected_x86_64": true,
+      "tampered_step_count_rejected_wasm32": true
+    },
     "initial_world0": "4e4f424c00000001",
     "hop1_riscv64": {
       "step_transition": "0 -> 1",
       "world0": "ec86bc057f4a7c17",
-      "snapshot_bytes": 80,
-      "snapshot_blake3": "8d17a57929e9cdae9af9af48d0f7c4edbc1e232c555ca6c64d1e70159f9d906c"
+      "snapshot_bytes": 88,
+      "snapshot_blake3": "fded331ecf86556417e6c20560fec60cc2d4e3e07ca250bf8971bae5591b5f6b"
     },
     "hop2_aarch64": {
-      "imported_snapshot_blake3": "8d17a57929e9cdae9af9af48d0f7c4edbc1e232c555ca6c64d1e70159f9d906c",
+      "imported_snapshot_blake3": "fded331ecf86556417e6c20560fec60cc2d4e3e07ca250bf8971bae5591b5f6b",
       "step_transition": "1 -> 2",
       "world0": "8abe35befe94f82e",
-      "snapshot_bytes": 80,
-      "snapshot_blake3": "affa37b8726be142fa5f29d07a2f6eebb81b2fa0377720ed6deaafcc11a526ba"
+      "snapshot_bytes": 88,
+      "snapshot_blake3": "0f5f3e8498c4289fa0b54879e1c8d28df13dafb89a4d9b66955b794cb6b34726"
     },
     "hop3_x86_64": {
-      "imported_snapshot_blake3": "affa37b8726be142fa5f29d07a2f6eebb81b2fa0377720ed6deaafcc11a526ba",
+      "imported_snapshot_blake3": "0f5f3e8498c4289fa0b54879e1c8d28df13dafb89a4d9b66955b794cb6b34726",
       "step_transition": "2 -> 3",
       "world0": "28f5af787ddf7440",
-      "snapshot_bytes": 80,
-      "snapshot_blake3": "8a014c5a2ccbe4b2776a5a2460e4fba35675642d630faab4fef774c7c2551267",
+      "snapshot_bytes": 88,
+      "snapshot_blake3": "b1f35b2382dfbf7bddb589c0e7b4bd0e85b9ceedff64e6d6e99b4b26c2cf11cb",
       "post_export_split_brain_rc": -17
     },
     "hop4_wasm32": {
-      "imported_snapshot_blake3": "8a014c5a2ccbe4b2776a5a2460e4fba35675642d630faab4fef774c7c2551267",
+      "imported_snapshot_blake3": "b1f35b2382dfbf7bddb589c0e7b4bd0e85b9ceedff64e6d6e99b4b26c2cf11cb",
       "step_transition": "3 -> 4",
       "world0": "c72d2931fd29f051",
       "snapshot_bytes": 80,
       "snapshot_blake3": "162405d93fa3339975ebc3e6f17f6d728731568a28d3c0863cde8b36d751372e"
     }
   },
-  "total_wall_ms": 128.567
+  "total_wall_ms": 134.138
 }

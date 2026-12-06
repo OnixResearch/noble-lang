@@ -220,28 +220,230 @@ function computeRtlIdentity(fnName, nssaSource, verilogText, grade, targetMeta) 
  * 2. `.nssa` AST Classifiers & Direct Verilog RTL Lowering
  * ========================================================================= */
 
+function isVarRef(op, expectedId) {
+  return Boolean(op && op.kind === 'var' && op.id === expectedId);
+}
+
+function isImmRef(op, expectedVal) {
+  return Boolean(op && op.kind === 'imm' && BigInt.asUintN(64, op.val) === expectedVal);
+}
+
+function failUnsupportedRecurrence(reason) {
+  throw new Error(`E_RTL_UNSUPPORTED_RECURRENCE: ${reason}`);
+}
+
+/**
+ * Strict fail-closed AST validator for the canonical 1-byte/cycle FNV-1a streaming recurrence.
+ * Rejects ANY mutated opcode, operand order, data dependency, or extra statement.
+ */
+function validateFnv1aRecurrence(fn) {
+  if (
+    fn.params.length !== 2 ||
+    fn.params[0].kind !== 'buf.u8' ||
+    fn.params[1].kind !== 'i64'
+  ) {
+    failUnsupportedRecurrence('fnv1a_hash_u8 requires exact signature (buf.u8, i64) -> i64');
+  }
+  if (fn.stmts.length !== 1 || fn.stmts[0].kind !== 'forLoop') {
+    failUnsupportedRecurrence('fnv1a_hash_u8 must consist solely of a single iterate loop');
+  }
+  const loop = fn.stmts[0];
+  if (
+    !isVarRef(loop.bound, fn.params[1].id) ||
+    loop.accInits.length !== 1 ||
+    loop.accYields.length !== 1 ||
+    loop.finalDsts.length !== 1
+  ) {
+    failUnsupportedRecurrence('fnv1a_hash_u8 loop header/accumulator shape mismatch');
+  }
+  const accId = loop.accInits[0].id;
+  const initOp = loop.accInits[0].init;
+  if (!initOp || initOp.kind !== 'imm') {
+    failUnsupportedRecurrence('fnv1a_hash_u8 requires immediate offset basis');
+  }
+  if (loop.body.length !== 3) {
+    failUnsupportedRecurrence(`fnv1a_hash_u8 loop body must have exactly 3 statements, got ${loop.body.length}`);
+  }
+  const [sLoad, sXor, sMul] = loop.body;
+  if (
+    sLoad.kind !== 'bufLoadU8' ||
+    !isVarRef(sLoad.base, fn.params[0].id) ||
+    !isVarRef(sLoad.idx, loop.iterVar)
+  ) {
+    failUnsupportedRecurrence('fnv1a_hash_u8 stmt[0] must be buf.load.u8 %input, %i');
+  }
+  if (
+    sXor.kind !== 'bin' ||
+    sXor.op !== 'i64.xor' ||
+    !isVarRef(sXor.lhs, accId) ||
+    !isVarRef(sXor.rhs, sLoad.dst)
+  ) {
+    failUnsupportedRecurrence('fnv1a_hash_u8 stmt[1] must be i64.xor %acc, %b');
+  }
+  if (
+    sMul.kind !== 'bin' ||
+    sMul.op !== 'i64.mul' ||
+    !isVarRef(sMul.lhs, sXor.dst) ||
+    !sMul.rhs ||
+    sMul.rhs.kind !== 'imm'
+  ) {
+    failUnsupportedRecurrence('fnv1a_hash_u8 stmt[2] must be i64.mul %x, <imm_prime>');
+  }
+  if (!isVarRef(loop.accYields[0], sMul.dst)) {
+    failUnsupportedRecurrence('fnv1a_hash_u8 loop must yield the i64.mul result');
+  }
+  if (!isVarRef(fn.ret, loop.finalDsts[0])) {
+    failUnsupportedRecurrence('fnv1a_hash_u8 must return the iterate loop result');
+  }
+  return {
+    offsetBasis: BigInt.asUintN(64, initOp.val),
+    prime: BigInt.asUintN(64, sMul.rhs.val),
+  };
+}
+
+/**
+ * Strict fail-closed AST validator for the canonical 2-byte/cycle RFC 1071 streaming recurrence.
+ * Rejects ANY mutated shift/add/parity/fold opcode, operand order, data dependency, or extra statement.
+ */
+function validateRfc1071Recurrence(fn) {
+  if (
+    fn.params.length !== 3 ||
+    fn.params[0].kind !== 'buf.u8' ||
+    fn.params[1].kind !== 'i64' ||
+    fn.params[2].kind !== 'i64'
+  ) {
+    failUnsupportedRecurrence('rfc1071_cksum_u8 requires exact signature (buf.u8, i64, i64) -> i64');
+  }
+  if (fn.stmts.length !== 12 || fn.stmts[0].kind !== 'forLoop') {
+    failUnsupportedRecurrence(
+      `rfc1071_cksum_u8 must have 1 iterate loop + 11 carry-fold epilogue ops, got ${fn.stmts.length} stmts`,
+    );
+  }
+  const loop = fn.stmts[0];
+  if (
+    !isVarRef(loop.bound, fn.params[1].id) ||
+    loop.accInits.length !== 1 ||
+    !isVarRef(loop.accInits[0].init, fn.params[2].id) ||
+    loop.accYields.length !== 1 ||
+    loop.finalDsts.length !== 1
+  ) {
+    failUnsupportedRecurrence('rfc1071_cksum_u8 loop header/accumulator shape mismatch');
+  }
+  const accId = loop.accInits[0].id;
+  if (loop.body.length !== 4) {
+    failUnsupportedRecurrence(`rfc1071_cksum_u8 loop body must have exactly 4 statements, got ${loop.body.length}`);
+  }
+  const [sLoad, sOdd, sIte, sAdd] = loop.body;
+  if (
+    sLoad.kind !== 'bufLoadU8' ||
+    !isVarRef(sLoad.base, fn.params[0].id) ||
+    !isVarRef(sLoad.idx, loop.iterVar)
+  ) {
+    failUnsupportedRecurrence('rfc1071_cksum_u8 stmt[0] must be buf.load.u8 %data, %i');
+  }
+  if (
+    sOdd.kind !== 'bin' ||
+    sOdd.op !== 'i64.and' ||
+    !isVarRef(sOdd.lhs, loop.iterVar) ||
+    !isImmRef(sOdd.rhs, 1n)
+  ) {
+    failUnsupportedRecurrence('rfc1071_cksum_u8 stmt[1] must be i64.and %i, 1');
+  }
+  if (
+    sIte.kind !== 'ite' ||
+    !isVarRef(sIte.cond, sOdd.dst) ||
+    sIte.thenStmts.length !== 0 ||
+    !isVarRef(sIte.thenYield, sLoad.dst) ||
+    sIte.elseStmts.length !== 1
+  ) {
+    failUnsupportedRecurrence('rfc1071_cksum_u8 stmt[2] must be exact even/odd parity if-then-else');
+  }
+  const sShl = sIte.elseStmts[0];
+  if (
+    sShl.kind !== 'bin' ||
+    sShl.op !== 'i64.shl' ||
+    !isVarRef(sShl.lhs, sLoad.dst) ||
+    !isImmRef(sShl.rhs, 8n) ||
+    !isVarRef(sIte.elseYield, sShl.dst)
+  ) {
+    failUnsupportedRecurrence('rfc1071_cksum_u8 else branch must be exact i64.shl %b, 8');
+  }
+  if (
+    sAdd.kind !== 'bin' ||
+    sAdd.op !== 'i64.add' ||
+    !isVarRef(sAdd.lhs, accId) ||
+    !isVarRef(sAdd.rhs, sIte.dst)
+  ) {
+    failUnsupportedRecurrence('rfc1071_cksum_u8 stmt[3] must be i64.add %acc, %contrib');
+  }
+  if (!isVarRef(loop.accYields[0], sAdd.dst)) {
+    failUnsupportedRecurrence('rfc1071_cksum_u8 loop must yield the i64.add result');
+  }
+
+  // Validate exact 3-step carry-fold epilogue + 16-bit invert/mask
+  let curId = loop.finalDsts[0];
+  for (let step = 0; step < 3; step++) {
+    const baseIdx = 1 + step * 3;
+    const sLo = fn.stmts[baseIdx];
+    const sHi = fn.stmts[baseIdx + 1];
+    const sSum = fn.stmts[baseIdx + 2];
+    if (
+      sLo.kind !== 'bin' ||
+      sLo.op !== 'i64.and' ||
+      !isVarRef(sLo.lhs, curId) ||
+      !isImmRef(sLo.rhs, 0xffffn)
+    ) {
+      failUnsupportedRecurrence(`rfc1071_cksum_u8 epilogue fold step ${step + 1} lo mask mismatch`);
+    }
+    if (
+      sHi.kind !== 'bin' ||
+      sHi.op !== 'i64.shr' ||
+      !isVarRef(sHi.lhs, curId) ||
+      !isImmRef(sHi.rhs, 16n)
+    ) {
+      failUnsupportedRecurrence(`rfc1071_cksum_u8 epilogue fold step ${step + 1} hi shift mismatch`);
+    }
+    if (
+      sSum.kind !== 'bin' ||
+      sSum.op !== 'i64.add' ||
+      !isVarRef(sSum.lhs, sLo.dst) ||
+      !isVarRef(sSum.rhs, sHi.dst)
+    ) {
+      failUnsupportedRecurrence(`rfc1071_cksum_u8 epilogue fold step ${step + 1} add mismatch`);
+    }
+    curId = sSum.dst;
+  }
+  const sInv = fn.stmts[10];
+  const sRes = fn.stmts[11];
+  if (
+    sInv.kind !== 'bin' ||
+    sInv.op !== 'i64.xor' ||
+    !isVarRef(sInv.lhs, curId) ||
+    !isImmRef(sInv.rhs, 0xffffn)
+  ) {
+    failUnsupportedRecurrence('rfc1071_cksum_u8 epilogue invert must be i64.xor %s3, 0xffff');
+  }
+  if (
+    sRes.kind !== 'bin' ||
+    sRes.op !== 'i64.and' ||
+    !isVarRef(sRes.lhs, sInv.dst) ||
+    !isImmRef(sRes.rhs, 0xffffn)
+  ) {
+    failUnsupportedRecurrence('rfc1071_cksum_u8 epilogue mask must be i64.and %inv, 0xffff');
+  }
+  if (!isVarRef(fn.ret, sRes.dst)) {
+    failUnsupportedRecurrence('rfc1071_cksum_u8 must return the final masked checksum');
+  }
+  return { foldMask: 0xffffn };
+}
+
 function findSingleLoop(fn) {
   const loops = fn.stmts.filter((s) => s.kind === 'forLoop');
   return loops.length === 1 ? loops[0] : null;
 }
 
 function lowerFnv1aStreamingRtl(fn, nssaSource) {
-  const loop = findSingleLoop(fn);
-  if (!loop || loop.accInits.length !== 1) {
-    throw new Error('E_RTL_LOWER: fnv1a_hash_u8 requires single-accumulator iterate loop');
-  }
-  const initOp = loop.accInits[0].init;
-  if (initOp.kind !== 'imm') {
-    throw new Error('E_RTL_LOWER: fnv1a_hash_u8 requires immediate offset basis');
-  }
-  const offsetBasis = BigInt.asUintN(64, initOp.val);
-
-  // Extract prime constant directly from the i64.mul statement in the parsed .nssa loop body
-  const mulStmt = loop.body.find((s) => s.kind === 'bin' && s.op === 'i64.mul');
-  if (!mulStmt || mulStmt.rhs.kind !== 'imm') {
-    throw new Error('E_RTL_LOWER: fnv1a_hash_u8 missing i64.mul by prime immediate');
-  }
-  const prime = BigInt.asUintN(64, mulStmt.rhs.val);
+  const { offsetBasis, prime } = validateFnv1aRecurrence(fn);
 
   // Decompose prime into shift-add terms for zero-DSP FPGA synthesis
   const shiftTerms = [];
@@ -380,21 +582,13 @@ endmodule
 }
 
 function lowerRfc1071StreamingRtl(fn, nssaSource) {
-  const loop = findSingleLoop(fn);
-  if (!loop || loop.accInits.length !== 1) {
-    throw new Error('E_RTL_LOWER: rfc1071_cksum_u8 requires single-accumulator iterate loop');
-  }
+  const { foldMask } = validateRfc1071Recurrence(fn);
   const moduleName = `noble_${fn.name}`;
   const ssaBlake3 = blake3Hex(nssaSource);
   const specId = computeSpecId({
     pure_spec_ast: { fn_name: fn.name, ssa_blake3: ssaBlake3, semantics: 'rfc1071_cksum_be16_stream' },
     spec_sem_id: 'noble-spec-sem/v1',
   }).spec_id;
-
-  // Extract post-loop carry-fold mask & invert constants directly from parsed .nssa epilogue
-  const epilogueOps = fn.stmts.filter((s) => s.kind === 'bin');
-  const xorStmt = epilogueOps.find((s) => s.op === 'i64.xor' && s.rhs.kind === 'imm');
-  const foldMask = xorStmt ? BigInt.asUintN(64, xorStmt.rhs.val) : 0xffffn;
 
   const emitBody = (rtlDigestHex) => `// ============================================================================
 // Noble Direct .nssa -> Synthesizable Verilog RTL (IEEE 1364-2005)
