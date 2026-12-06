@@ -50,6 +50,12 @@ fn os_wasi_cap_bridge_exec(buf.u8 %tbl, buf.u8 %io, %op: i64, %arg: i64) -> i64 
   %p_rights = i64.add %tbl, 80
   %p_off = i64.add %tbl, 88
   %p_path = i64.add %io, %c64
+  %p_ctr = i64.add %tbl, %c32
+
+  %fd0 = buf.load.u64 %io, %c0
+  %fd0_ok = i64.ult %fd0, %c16
+  %sh0 = i64.shl %fd0, %c5
+  %slot0 = i64.and %sh0, %c480
 
   let mut %ret_err = const 28
 
@@ -60,19 +66,15 @@ fn os_wasi_cap_bridge_exec(buf.u8 %tbl, buf.u8 %io, %op: i64, %arg: i64) -> i64 
     %is_op1 = i64.eq %op, %c1
     if %is_op1 {
       // OP 1: WASI_OPEN_FD — io[0]=fd (0..15), io[8]=scheme_id, io[16]=rights (<= 7)
-      %fd = buf.load.u64 %io, %c0
       %scheme = buf.load.u64 %io, %c8
       %rights = buf.load.u64 %io, %c16
-      %fd_ok = i64.ult %fd, %c16
       %rt_ok = i64.ule %rights, %c7
-      %ok1 = i64.and %fd_ok, %rt_ok
+      %ok1 = i64.and %fd0_ok, %rt_ok
       if %ok1 {
-        %sh1 = i64.shl %fd, %c5
-        %slot1 = i64.and %sh1, %c480
-        buf.store.u64 %p_open, %slot1, %c1
-        buf.store.u64 %p_scheme, %slot1, %scheme
-        buf.store.u64 %p_rights, %slot1, %rights
-        buf.store.u64 %p_off, %slot1, %c0
+        buf.store.u64 %p_open, %slot0, %c1
+        buf.store.u64 %p_scheme, %slot0, %scheme
+        buf.store.u64 %p_rights, %slot0, %rights
+        buf.store.u64 %p_off, %slot0, %c0
         %ret_err = copy %c0
       } else {
       }
@@ -88,15 +90,11 @@ fn os_wasi_cap_bridge_exec(buf.u8 %tbl, buf.u8 %io, %op: i64, %arg: i64) -> i64 
         %basic_ok = i64.and %arg_ok, %len_ok
         if %basic_ok {
           %ret_err = copy %c8
-          %fd2 = buf.load.u64 %io, %c0
-          %fd2_ok = i64.ult %fd2, %c16
-          if %fd2_ok {
-            %sh2 = i64.shl %fd2, %c5
-            %slot2 = i64.and %sh2, %c480
-            %f_open = buf.load.u64 %p_open, %slot2
+          if %fd0_ok {
+            %f_open = buf.load.u64 %p_open, %slot0
             %is_open = i64.eq %f_open, %c1
             if %is_open {
-              %f_rights = buf.load.u64 %p_rights, %slot2
+              %f_rights = buf.load.u64 %p_rights, %slot0
               %has_rt = i64.and %f_rights, %arg
               if %has_rt {
                 %ret_err = copy %c2
@@ -105,15 +103,29 @@ fn os_wasi_cap_bridge_exec(buf.u8 %tbl, buf.u8 %io, %op: i64, %arg: i64) -> i64 
                 %used_le = i64.ule %used, %quota
                 if %used_le {
                   %rem = i64.sub %quota, %used
-                  %fits = i64.ule %req_b, %rem
+                  let mut %commit_b = copy %req_b
+                  %has_cap = buf.load.u64 %io, %c24
+                  %do_clamp = i64.and %is_rd, %has_cap
+                  %avail_b = buf.load.u64 %io, %c16
+                  %avail_lt = i64.ult %avail_b, %req_b
+                  %take_avail = i64.and %do_clamp, %avail_lt
+                  if %take_avail {
+                    %commit_b = copy %avail_b
+                  } else {
+                  }
+                  %fits = i64.ule %commit_b, %rem
                   if %fits {
-                    %new_used = i64.add %used, %req_b
+                    %new_used = i64.add %used, %commit_b
                     buf.store.u64 %tbl, %c24, %new_used
-                    %cur_off = buf.load.u64 %p_off, %slot2
-                    %new_off = i64.add %cur_off, %req_b
-                    buf.store.u64 %p_off, %slot2, %new_off
-                    %f_scheme = buf.load.u64 %p_scheme, %slot2
+                    %cur_off = buf.load.u64 %p_off, %slot0
+                    %new_off = i64.add %cur_off, %commit_b
+                    buf.store.u64 %p_off, %slot0, %new_off
+                    %f_scheme = buf.load.u64 %p_scheme, %slot0
                     buf.store.u64 %io, %c32, %f_scheme
+                    if %do_clamp {
+                      buf.store.u64 %io, %c40, %commit_b
+                    } else {
+                    }
                     %ret_err = copy %c0
                   } else {
                   }
@@ -132,7 +144,6 @@ fn os_wasi_cap_bridge_exec(buf.u8 %tbl, buf.u8 %io, %op: i64, %arg: i64) -> i64 
         %is_op3 = i64.eq %op, 3
         if %is_op3 {
           // OP 3: WASI_PATH_OPEN — io[0]=dir_fd, io[8]=req_rights (<=7), io[16]=path_len (1..=64), io[24]=new_fd
-          %dir_fd = buf.load.u64 %io, %c0
           %req_rt = buf.load.u64 %io, %c8
           %plen = buf.load.u64 %io, %c16
           %new_fd = buf.load.u64 %io, %c24
@@ -146,47 +157,30 @@ fn os_wasi_cap_bridge_exec(buf.u8 %tbl, buf.u8 %io, %op: i64, %arg: i64) -> i64 
           if %pl_hi {
             if %p_ok {
               %ret_err = copy %c8
-              %dfd_ok = i64.ult %dir_fd, %c16
-              if %dfd_ok {
-                %sh3 = i64.shl %dir_fd, %c5
-                %slot3 = i64.and %sh3, %c480
-                %d_open = buf.load.u64 %p_open, %slot3
+              if %fd0_ok {
+                %d_open = buf.load.u64 %p_open, %slot0
                 %d_is_open = i64.eq %d_open, %c1
                 if %d_is_open {
-                  %d_scheme = buf.load.u64 %p_scheme, %slot3
+                  %d_scheme = buf.load.u64 %p_scheme, %slot0
                   %is_fs = i64.eq %d_scheme, %c6
-                  %d_rights = buf.load.u64 %p_rights, %slot3
+                  %d_rights = buf.load.u64 %p_rights, %slot0
                   %sub_rt = i64.and %req_rt, %d_rights
                   %mono_ok = i64.eq %sub_rt, %req_rt
                   %cap_ok = i64.and %is_fs, %mono_ok
                   if %cap_ok {
                     // Scan ALL path_len bytes in io[64..64+path_len):
                     // Reject leading '/' (0x2F), ANY '..' (0x2E, 0x2E), or NUL (0x00)
-                    let mut %bad = copy %c0
-                    let mut %prev_dot = copy %c0
                     %b0 = buf.load.u8 %p_path, %c0
-                    %is_slash0 = i64.eq %b0, 47
-                    if %is_slash0 {
-                      %bad = copy %c1
-                    } else {
-                    }
+                    let mut %bad = i64.eq %b0, 47
+                    let mut %prev_dot = copy %c0
                     for %i in 0..%plen {
                       %ch = buf.load.u8 %p_path, %i
                       %is_nul = i64.eq %ch, %c0
-                      if %is_nul {
-                        %bad = copy %c1
-                      } else {
-                      }
+                      %bad = i64.or %bad, %is_nul
                       %is_dot = i64.eq %ch, 46
-                      if %is_dot {
-                        if %prev_dot {
-                          %bad = copy %c1
-                        } else {
-                        }
-                        %prev_dot = copy %c1
-                      } else {
-                        %prev_dot = copy %c0
-                      }
+                      %dd = i64.and %is_dot, %prev_dot
+                      %bad = i64.or %bad, %dd
+                      %prev_dot = copy %is_dot
                     }
                     if %bad {
                       %tb0 = buf.load.u64 %tbl, %c48
@@ -228,14 +222,11 @@ fn os_wasi_cap_bridge_exec(buf.u8 %tbl, buf.u8 %io, %op: i64, %arg: i64) -> i64 
     }
   }
 
-  if %ret_err {
-    %dn = buf.load.u64 %tbl, %c40
-    %dn_n = i64.add %dn, %c1
-    buf.store.u64 %tbl, %c40, %dn_n
-  } else {
-    %al = buf.load.u64 %tbl, %c32
-    %al_n = i64.add %al, %c1
-    buf.store.u64 %tbl, %c32, %al_n
-  }
+  %is_err = i64.ne %ret_err, %c0
+  %co_s = i64.shl %is_err, 3
+  %co = i64.and %co_s, %c8
+  %cv = buf.load.u64 %p_ctr, %co
+  %cv = i64.add %cv, %c1
+  buf.store.u64 %p_ctr, %co, %cv
   ret %ret_err
 }

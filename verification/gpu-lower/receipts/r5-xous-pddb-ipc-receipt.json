@@ -2,22 +2,22 @@
   "schema": "noble-r5-xous-pddb-ipc-receipt/v1",
   "milestone": "R5-Track2-Surpass-Xous-PDDB-IPC",
   "status": "passed",
-  "timestamp_utc": "2026-12-05T21:44:03.571Z",
+  "timestamp_utc": "2026-12-06T01:26:53.342Z",
   "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
   "compiler_chain": "noble-lower compile-store-world (0 Clang/LLVM, 0 .ncore, 0 C11)",
   "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
   "kernels": {
     "os_pddb_basis_exec": {
       "source_relpath": "kernels/os/os_pddb_basis.nssa",
-      "ssa_blake3": "da2873692cd0eba2e2b50cd63a8325eeac2996bbe4226cc975630354d9e37520",
-      "raw_linked_text_blake3": "2a7532878762e392ce76152b3e7c3c9ae04ccd46505ed8f5ca9f0307034fb910",
-      "linked_text_blake3": "a179d198ef4227cb971f4cce6b30619b82408472d18bccace7aa4fdc8b1c308e",
-      "linked_text_len_bytes": 4091,
+      "ssa_blake3": "384e835d07242a945cbc868f18cac1b019922a32a297f813405e9331efd5fea2",
+      "raw_linked_text_blake3": "8acd66309071949f612f6521cf40164a361eab77613e65ede379df1107dacaae",
+      "linked_text_blake3": "b65a902f96777b2df49a63fa200932e15203e4e7d509f800d15dcefc4346443f",
+      "linked_text_len_bytes": 4088,
       "single_4kib_wx_page": true,
-      "stmt_count": 162,
+      "stmt_count": 164,
       "frame_bytes": 688,
       "static_stack_bound_bytes": 696,
-      "compile_wall_ms": 2.687,
+      "compile_wall_ms": 2.61,
       "pcc_verification": {
         "verified": true,
         "axioms": [
@@ -27,32 +27,32 @@
         ],
         "entry_pre_nonvacuous_verified": true,
         "inclusive_resource_verified": true,
-        "lean_ms": 9233,
+        "lean_ms": 10487,
         "nanoda_passed": true,
         "nanoda_stack_size_bytes": 8388608,
-        "nanoda_ms": 7281,
+        "nanoda_ms": 7956,
         "leanchecker_paranoid_passed": true,
-        "leanchecker_paranoid_ms": 268659,
-        "pcc_wall_ms": 578354.952,
+        "leanchecker_paranoid_ms": 257890,
+        "pcc_wall_ms": 589006.245,
         "tamper_negative_control": {
-          "bit_flip_offset_in_text": 2045,
+          "bit_flip_offset_in_text": 2044,
           "verified": false,
           "error_code": "E_PCC_SW_BYTES_MISMATCH",
-          "wall_ms": 9522.556
+          "wall_ms": 9654.746
         }
       }
     },
     "os_xous_ipc_exec": {
       "source_relpath": "kernels/os/os_xous_ipc.nssa",
-      "ssa_blake3": "ddb7e00a3f0d16739d89c6a3cde815ce33b5fe947b31eb99f8a33bb9b527fc80",
-      "raw_linked_text_blake3": "0489e1d158aad6a3ad22526c1f3113048dd21d0ecf93a173b391e67037b65cf0",
-      "linked_text_blake3": "18de89dfc6a0ab87c738455fd3ca790c3e0a172812cb1cc2cb7493032e3fa690",
-      "linked_text_len_bytes": 4008,
+      "ssa_blake3": "cccfccee43520f035747f8552c8ffb7afc512019008e1316906b343f93e7a59b",
+      "raw_linked_text_blake3": "88752d72425ad9c169542cc2edcf18597385bacf04aa77825e97d0c7732bd1d2",
+      "linked_text_blake3": "e11e8fb310ff1e4b627ca7edce2a8a17254b1b26fdbd54449a3c03ff82241e06",
+      "linked_text_len_bytes": 4084,
       "single_4kib_wx_page": true,
-      "stmt_count": 156,
-      "frame_bytes": 816,
-      "static_stack_bound_bytes": 824,
-      "compile_wall_ms": 1.885,
+      "stmt_count": 162,
+      "frame_bytes": 768,
+      "static_stack_bound_bytes": 776,
+      "compile_wall_ms": 2.001,
       "pcc_verification": {
         "verified": true,
         "axioms": [
@@ -62,18 +62,18 @@
         ],
         "entry_pre_nonvacuous_verified": true,
         "inclusive_resource_verified": true,
-        "lean_ms": 10372,
+        "lean_ms": 8581,
         "nanoda_passed": true,
         "nanoda_stack_size_bytes": 8388608,
-        "nanoda_ms": 8279,
+        "nanoda_ms": 6799,
         "leanchecker_paranoid_passed": true,
-        "leanchecker_paranoid_ms": 276596,
-        "pcc_wall_ms": 299365.398,
+        "leanchecker_paranoid_ms": 249851,
+        "pcc_wall_ms": 269561.541,
         "tamper_negative_control": {
-          "bit_flip_offset_in_text": 2004,
+          "bit_flip_offset_in_text": 2042,
           "verified": false,
           "error_code": "E_PCC_SW_BYTES_MISMATCH",
-          "wall_ms": 10922.228
+          "wall_ms": 8390.066
         }
       }
     }
@@ -81,21 +81,23 @@
   "plausible_deniability_audit": {
     "disk_region_bytes": 2048,
     "zero_hidden_bases": {
-      "chi2_uniform_df255": 282.5,
-      "shannon_entropy_bits_per_byte": 7.8984
+      "chi2_uniform_df255": 567.5,
+      "shannon_entropy_bits_per_byte": 7.8589
     },
     "two_locked_hidden_bases": {
-      "chi2_uniform_df255": 281.5,
-      "shannon_entropy_bits_per_byte": 7.8968
+      "chi2_uniform_df255": 579.75,
+      "shannon_entropy_bits_per_byte": 7.8659
     },
     "two_sample_indistinguishability": {
-      "chi2": 127.484,
+      "chi2": 117.763,
       "df": 255
     },
     "plaintext_key_val_leakage_hits": 0,
-    "panic_lock_wipe_pre_nonzero_bytes": 70,
+    "panic_lock_wipe_pre_nonzero_bytes": 69,
     "panic_lock_wipe_post_residual_bytes": 0,
-    "overlay_priority_resolution_verified": true
+    "overlay_priority_resolution_verified": true,
+    "per_write_monotonic_nonce_verified": true,
+    "cryptographic_status": "experimental prototype construction (ARX-sponge with per-write monotonic bank_nonce; not a standardized AEAD such as AES-GCM or ChaCha20-Poly1305)"
   },
   "power_loss_crash_fuzz": {
     "iterations": 1000,
@@ -109,25 +111,25 @@
     "sigsegv_count": 0,
     "os_pddb_basis_exec": {
       "calls": 5000,
-      "hi_guard_calls": 4633,
-      "lo_guard_calls": 367,
-      "wall_ms": 109.27
+      "hi_guard_calls": 4634,
+      "lo_guard_calls": 366,
+      "wall_ms": 94.756
     },
     "os_xous_ipc_exec": {
       "calls": 5000,
-      "hi_guard_calls": 2511,
-      "lo_guard_calls": 2489,
-      "scalar_delivered": 12,
-      "move_transfers": 3,
-      "lend_transfers": 3,
-      "lend_mut_transfers": 8,
-      "return_restores": 2,
-      "use_after_move_denied_minus61": 29,
-      "lend_readonly_denied_minus62": 13,
-      "lend_in_flight_suspended_minus63": 47,
-      "cap_denied_minus30": 3436,
-      "wall_ms": 19.294
+      "hi_guard_calls": 2519,
+      "lo_guard_calls": 2481,
+      "scalar_delivered": 154,
+      "move_transfers": 13,
+      "lend_transfers": 17,
+      "lend_mut_transfers": 14,
+      "return_restores": 7,
+      "use_after_move_denied_minus61": 57,
+      "lend_readonly_denied_minus62": 67,
+      "lend_in_flight_suspended_minus63": 77,
+      "cap_denied_minus30": 3151,
+      "wall_ms": 15.712
     }
   },
-  "total_wall_ms": 898302.626
+  "total_wall_ms": 876733.303
 }

@@ -47,19 +47,16 @@ fn os_xous_ipc_exec(buf.u8 %ipc, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
   %c3 = const 3
   %c4 = const 4
   %c5 = const 5
-  %c7 = const 7
   %c8 = const 8
   %c16 = const 16
-  %c768 = const 768
-  %c776 = const 776
-  %m224 = const 224
   %m480 = const 480
 
-  // Conn slots at [0..512) (%ipc IS %c_tok!), servers at [512..768), pages at [1024..2048).
+  // Conn slots at [0..512) (%ipc IS %c_tok!), servers at [512..768), meta at [768..784), pages at [1024..2048).
   %c_cli = i64.add %ipc, %c8
   %c_srv = i64.add %ipc, %c16
   %s_pid = i64.add %ipc, 512
   %s_sid = i64.add %ipc, 520
+  %p_meta = i64.add %ipc, 768
   %p_st = i64.add %ipc, 1024
   %p_own = i64.add %ipc, 1032
   %p_bor = i64.add %ipc, 1040
@@ -106,40 +103,51 @@ fn os_xous_ipc_exec(buf.u8 %ipc, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
     %rc = const -30
     %is_12 = i64.ult %op_m1, %c2
     if %is_12 {
-      %nz0 = i64.ne %a0, %c0
-      %nz1 = i64.ne %a1, %c0
-      %nz = i64.and %nz0, %nz1
-      if %nz {
-        %s_idx = i64.and %a1, %c7
-        %so_s = i64.shl %s_idx, %c5
-        %so = i64.and %so_s, %m224
-        %sp = buf.load.u64 %s_pid, %so
-        %is_op1 = i64.eq %op, %c1
-        if %is_op1 {
-          if %sp {
-            %rc = const -1
+      if %a0 {
+        if %a1 {
+          %s_idx = i64.and %a1, 7
+          %so_s = i64.shl %s_idx, %c5
+          %so = i64.and %so_s, 224
+          %sp = buf.load.u64 %s_pid, %so
+          %is_op1 = i64.eq %op, %c1
+          if %is_op1 {
+            if %sp {
+              %rc = const -1
+            } else {
+              buf.store.u64 %s_pid, %so, %a0
+              buf.store.u64 %s_sid, %so, %a1
+              buf.store.u64 %io, %c16, %s_idx
+              %rc = copy %c0
+            }
           } else {
-            buf.store.u64 %s_pid, %so, %a0
-            buf.store.u64 %s_sid, %so, %a1
-            buf.store.u64 %io, %c16, %s_idx
-            %rc = copy %c0
+            %ss = buf.load.u64 %s_sid, %so
+            %ss_eq = i64.eq %ss, %a1
+            if %ss_eq {
+              %nt0 = buf.load.u64 %p_meta, %c0
+              %nt0 = i64.add %nt0, %c1
+              %rc = const -66
+              for %k in 0..16 {
+                %cand_id = i64.add %nt0, %k
+                %cand_s = i64.shl %cand_id, %c5
+                %cand_off = i64.and %cand_s, %m480
+                %cand_tok = buf.load.u64 %ipc, %cand_off
+                if %cand_tok {
+                } else {
+                  if %rc {
+                    buf.store.u64 %p_meta, %c0, %cand_id
+                    buf.store.u64 %ipc, %cand_off, %cand_id
+                    buf.store.u64 %c_cli, %cand_off, %a0
+                    buf.store.u64 %c_srv, %cand_off, %sp
+                    buf.store.u64 %io, %c16, %cand_id
+                    %rc = copy %c0
+                  } else {
+                  }
+                }
+              }
+            } else {
+            }
           }
         } else {
-          %ss = buf.load.u64 %s_sid, %so
-          %ss_eq = i64.eq %ss, %a1
-          if %ss_eq {
-            %nt = buf.load.u64 %ipc, %c768
-            %nt = i64.add %nt, %c1
-            buf.store.u64 %ipc, %c768, %nt
-            %co_s = i64.shl %nt, %c5
-            %co = i64.and %co_s, %m480
-            buf.store.u64 %ipc, %co, %nt
-            buf.store.u64 %c_cli, %co, %a0
-            buf.store.u64 %c_srv, %co, %sp
-            buf.store.u64 %io, %c16, %nt
-            %rc = copy %c0
-          } else {
-          }
         }
       } else {
       }
@@ -147,76 +155,89 @@ fn os_xous_ipc_exec(buf.u8 %ipc, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
       %is_op3 = i64.eq %op, %c3
       if %is_op3 {
         if %cli_ok {
-          %sq = buf.load.u64 %ipc, %c776
+          %sq = buf.load.u64 %p_meta, %c8
           %sq = i64.add %sq, %c1
-          buf.store.u64 %ipc, %c776, %sq
+          buf.store.u64 %p_meta, %c8, %sq
           buf.store.u64 %io, %c16, %sq
           %rc = copy %c0
         } else {
         }
       } else {
-        %op456 = i64.sub %op, %c4
-        %is_456 = i64.ult %op456, %c3
+        %is_456 = i64.ult %op, 7
         if %is_456 {
-          %ok456 = i64.and %cli_ok, %p_in
-          if %ok456 {
-            if %own_rw {
-              %nst = i64.sub %op, %c2
-              buf.store.u64 %p_st, %poff, %nst
-              buf.store.u64 %p_cid, %poff, %a1
-              %is_mv = i64.eq %op, %c4
-              if %is_mv {
-                buf.store.u64 %p_own, %poff, %srv_pid
-                buf.store.u64 %p_bor, %poff, %a0
+          if %cli_ok {
+            if %p_in {
+              if %own_rw {
+                %nst = i64.sub %op, %c2
+                buf.store.u64 %p_st, %poff, %nst
+                buf.store.u64 %p_cid, %poff, %a1
+                %is_mv = i64.eq %op, %c4
+                if %is_mv {
+                  buf.store.u64 %p_own, %poff, %srv_pid
+                  buf.store.u64 %p_bor, %poff, %a0
+                } else {
+                  buf.store.u64 %p_bor, %poff, %srv_pid
+                }
+                %rc = copy %c0
               } else {
-                buf.store.u64 %p_bor, %poff, %srv_pid
+                %chk_err = copy %c1
               }
-              %rc = copy %c0
             } else {
-              %chk_err = copy %c1
             }
           } else {
           }
         } else {
-          %is_op7 = i64.eq %op, %c7
+          %is_op7 = i64.eq %op, 7
           if %is_op7 {
-            %cid_eq = i64.eq %cid, %a1
-            %is_lnt = i64.ult %c2, %st
-            %ok7 = i64.and %conn_ok, %p_in
-            %ok7 = i64.and %ok7, %is_b
-            %ok7 = i64.and %ok7, %cid_eq
-            %ok7 = i64.and %ok7, %is_lnt
-            if %ok7 {
-              buf.store.u64 %p_st, %poff, %c1
-              buf.store.u64 %p_bor, %poff, %c0
-              %rc = copy %c0
+            if %conn_ok {
+              if %p_in {
+                if %is_b {
+                  %cid_eq = i64.eq %cid, %a1
+                  %is_lnt = i64.ult %c2, %st
+                  if %cid_eq {
+                    if %is_lnt {
+                      buf.store.u64 %p_st, %poff, %c1
+                      buf.store.u64 %p_bor, %poff, %c0
+                      %rc = copy %c0
+                    } else {
+                    }
+                  } else {
+                  }
+                } else {
+                }
+              } else {
+              }
             } else {
             }
           } else {
             // Op 8: IPC_PAGE_ACCESS (a1: 0=read, 1=write)
             if %p_in {
-              %rw1 = i64.and %is_st4, %is_b
-              %rw_ok = i64.or %own_rw, %rw1
-              %is_st3 = i64.eq %st, %c3
-              %ob = i64.or %is_o, %is_b
-              %in3 = i64.and %is_st3, %ob
-              %is_rd = i64.eq %a1, %c0
-              %ro_ok = i64.and %in3, %is_rd
-              %can_acc = i64.or %rw_ok, %ro_ok
-              if %can_acc {
+              let mut %do_acc = i64.and %is_st4, %is_b
+              %do_acc = i64.or %own_rw, %do_acc
+              if %do_acc {
                 if %a1 {
                   buf.store.u64 %p_dat, %poff, %a2
                 } else {
                 }
+              } else {
+                %is_st3 = i64.eq %st, %c3
+                %ob = i64.or %is_o, %is_b
+                %in3 = i64.and %is_st3, %ob
+                if %in3 {
+                  if %a1 {
+                    %rc = const -62
+                  } else {
+                    %do_acc = copy %c1
+                  }
+                } else {
+                  %chk_err = copy %c1
+                }
+              }
+              if %do_acc {
                 %dv = buf.load.u64 %p_dat, %poff
                 buf.store.u64 %io, %c16, %dv
                 %rc = copy %c0
               } else {
-                if %in3 {
-                  %rc = const -62
-                } else {
-                  %chk_err = copy %c1
-                }
               }
             } else {
             }
@@ -229,13 +250,17 @@ fn os_xous_ipc_exec(buf.u8 %ipc, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
 
   if %chk_err {
     %is_st2 = i64.eq %st, %c2
-    %uam = i64.and %is_st2, %is_b
-    if %uam {
-      %rc = const -61
+    if %is_st2 {
+      if %is_b {
+        %rc = const -61
+      } else {
+      }
     } else {
-      %inf = i64.and %is_st4, %is_o
-      if %inf {
-        %rc = const -63
+      if %is_st4 {
+        if %is_o {
+          %rc = const -63
+        } else {
+        }
       } else {
       }
     }

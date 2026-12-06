@@ -223,11 +223,14 @@ function refPddbBasisExec(disk, io, op, arg) {
     }
 
     if (run) {
-      const base = (((spB << 1n) | curBk) << 8n) & U64_MASK;
+      const base = (((spB << 1n) | curBk) << 8n) & 1792n;
+      if (!isEnc) {
+        spGen = readU64LE(disk, 752 + Number(base));
+      }
       let s0 = (spK ^ base) & U64_MASK;
-      let s1 = (spK ^ SIP0) & U64_MASK;
+      let s1 = (spK ^ spGen) & U64_MASK;
 
-      for (let w = 0n; w < 31n; w++) {
+      for (let w = 0n; w < 30n; w++) {
         s0 = ((s0 + s1) * SIP0) & U64_MASK;
         s1 = (s1 ^ (s0 >> 16n)) & U64_MASK;
         s0 = (s0 ^ w) & U64_MASK;
@@ -235,9 +238,11 @@ function refPddbBasisExec(disk, io, op, arg) {
         const wom = Number((w << 3n) & 248n);
         const dam = Number((base + BigInt(wom)) & 2040n);
         if (isEnc) {
-          let pt = isC && w === 16n ? 1n : 0n;
-          if (isPut) pt = readU64LE(disk, 256 + wom);
-          const ct = (pt ^ s0) & U64_MASK;
+          let ct = s0;
+          if (isPut) {
+            const pt = readU64LE(disk, 256 + wom);
+            ct = (pt ^ s0) & U64_MASK;
+          }
           writeU64LE(disk, 512 + dam, ct);
           s1 = (s1 ^ ct) & U64_MASK;
         } else {
@@ -249,27 +254,25 @@ function refPddbBasisExec(disk, io, op, arg) {
       }
 
       const mac = (s0 ^ s1) & U64_MASK;
-      const mam = Number((base + 248n) & 2040n);
 
       if (isEnc) {
-        writeU64LE(disk, 512 + mam, mac);
+        writeU64LE(disk, 752 + Number(base), spGen);
+        writeU64LE(disk, 760 + Number(base), mac);
         if (isPut) {
           writeU64LE(disk, 16 + boff, spGen);
           writeU64LE(io, 16, spGen);
         }
       } else {
-        const stMac = readU64LE(disk, 512 + mam);
+        const stMac = readU64LE(disk, 760 + Number(base));
         if (mac === stMac) {
           if (isU) {
-            const dg = readU64LE(disk, 256 + 128);
-            if (bestGen < dg) bestGen = dg;
+            if (bestGen < spGen) bestGen = spGen;
           } else {
             const eom = Number((a0 << 4n) & 112n);
             if (isPut) {
               writeU64LE(disk, 256 + eom, a0);
               writeU64LE(disk, 264 + eom, a1);
               spGen = (spGen + 1n) & U64_MASK;
-              writeU64LE(disk, 256 + 128, spGen);
               rc = 0n;
             } else {
               const ek = readU64LE(disk, 256 + eom);
@@ -354,14 +357,21 @@ function refXousIpcExec(ipc, io, op, arg) {
         } else {
           const ss = readU64LE(ipc, 520 + so);
           if (ss === a1) {
-            const nt = (readU64LE(ipc, 768) + 1n) & U64_MASK;
-            writeU64LE(ipc, 768, nt);
-            const co = Number((nt << 5n) & 480n);
-            writeU64LE(ipc, co, nt);
-            writeU64LE(ipc, 8 + co, a0);
-            writeU64LE(ipc, 16 + co, sp);
-            writeU64LE(io, 16, nt);
-            rc = 0n;
+            const nt0 = (readU64LE(ipc, 768) + 1n) & U64_MASK;
+            rc = -66n;
+            for (let k = 0n; k < 16n; k++) {
+              const candId = (nt0 + k) & U64_MASK;
+              const candOff = Number((candId << 5n) & 480n);
+              const candTok = readU64LE(ipc, candOff);
+              if (candTok === 0n && rc !== 0n) {
+                writeU64LE(ipc, 768, candId);
+                writeU64LE(ipc, candOff, candId);
+                writeU64LE(ipc, 8 + candOff, a0);
+                writeU64LE(ipc, 16 + candOff, sp);
+                writeU64LE(io, 16, candId);
+                rc = 0n;
+              }
+            }
           }
         }
       }
@@ -769,6 +779,18 @@ async function main() {
     // Put secrets into both hidden bases (note slot = key & 7, choose distinct low 3 bits)
     setPddbIo(ioPHi, secretKeys[0], secretVals[0]);
     assert.equal(runPddb(diskHi, ioPHi, 4n, 1n, 'put_b1_k0'), 0n);
+    // P1-9 regression: rewriting the same bank with the same plaintext MUST produce different ciphertext!
+    const bank1BeforeRewrite = new Uint8Array(diskHi.u8.subarray(512 + 512 + 256, 512 + 512 + 512));
+    setPddbIo(ioPHi, secretKeys[0], secretVals[0]);
+    assert.equal(runPddb(diskHi, ioPHi, 4n, 1n, 'put_b1_k0_gen3'), 0n);
+    setPddbIo(ioPHi, secretKeys[0], secretVals[0]);
+    assert.equal(runPddb(diskHi, ioPHi, 4n, 1n, 'put_b1_k0_gen4_same_bank'), 0n);
+    const bank1AfterRewrite = new Uint8Array(diskHi.u8.subarray(512 + 512 + 256, 512 + 512 + 512));
+    assert.notEqual(
+      Buffer.compare(bank1BeforeRewrite, bank1AfterRewrite),
+      0,
+      'P1-9: consecutive writes of identical plaintext to the same bank MUST NOT reuse keystream!',
+    );
     setPddbIo(ioPHi, secretKeys[1], secretVals[1]);
     assert.equal(runPddb(diskHi, ioPHi, 4n, 1n, 'put_b1_k1'), 0n);
     setPddbIo(ioPHi, secretKeys[2], secretVals[2]);
@@ -1144,6 +1166,33 @@ async function main() {
     assert.equal(runIpc(ipcHi, ioIHi, 8n, 2n, 'ipc_post_return_sender_read_ok'), 0n);
     assert.equal(readU64LE(ioIHi.u8, 16), 0x77778888n);
 
+    // P1-10 regression: connection-table saturation MUST fail closed (-66 ERR_CONN_TABLE_FULL)
+    // and NEVER overwrite an active connection mod 16 or strand an in-flight LendMut loan!
+    {
+      const savedIpc = new Uint8Array(ipcHi.u8);
+      // Start an in-flight LendMut on page 2 over connId (slot 1)
+      setIpcIo(ioIHi, CLI_PID, connId);
+      assert.equal(runIpc(ipcHi, ioIHi, 6n, 2n, 'ipc_churn_lend_mut_p2'), 0n);
+      // Fill the remaining 14 connection slots (connId + otherConnId already occupy 2 of 16)
+      for (let c = 0; c < 14; c++) {
+        setIpcIo(ioIHi, OTHER_PID, SID);
+        assert.equal(runIpc(ipcHi, ioIHi, 2n, 0n, `ipc_churn_fill_${c}`), 0n);
+      }
+      // 17th active connection MUST fail closed with -66 (ERR_CONN_TABLE_FULL)
+      setIpcIo(ioIHi, OTHER_PID, SID);
+      assert.equal(
+        runIpc(ipcHi, ioIHi, 2n, 0n, 'ipc_churn_table_full_denied'),
+        -66n,
+        '17th connection MUST fail closed with -66 (ERR_CONN_TABLE_FULL) without overwriting active slot!',
+      );
+      // Original connId MUST still be intact and able to cleanly return page 2!
+      setIpcIo(ioIHi, SRV_PID, connId);
+      assert.equal(runIpc(ipcHi, ioIHi, 7n, 2n, 'ipc_churn_return_lend_mut_p2'), 0n);
+      // Restore pre-churn state for fuzzing
+      ipcHi.u8.set(savedIpc);
+      refIpc.set(savedIpc);
+    }
+
     // --- 3B.2: Randomized Stateful Fuzzing across hi & lo PROT_NONE up to 5,000 calls ---
     const ipcRng = new SplitMix64(0x20261205_584f5553n);
     for (let p = 3; p < 16; p++) {
@@ -1321,6 +1370,9 @@ async function main() {
         panic_lock_wipe_pre_nonzero_bytes: preWipeNonZero,
         panic_lock_wipe_post_residual_bytes: postWipeNonZero,
         overlay_priority_resolution_verified: true,
+        per_write_monotonic_nonce_verified: true,
+        cryptographic_status:
+          'experimental prototype construction (ARX-sponge with per-write monotonic bank_nonce; not a standardized AEAD such as AES-GCM or ChaCha20-Poly1305)',
       },
       power_loss_crash_fuzz: {
         iterations: CRASH_ITERS,

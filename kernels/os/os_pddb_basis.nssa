@@ -50,7 +50,6 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
   %c16 = const 16
   %c128 = const 128
   %m96 = const 96
-  %m248 = const 248
   %m2040 = const 2040
   %sip0 = const 0x736F6D6570736575
 
@@ -59,11 +58,12 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
   %p_scr = i64.add %disk, 256
   %p_sv = i64.add %disk, 264
   %p_sto = i64.add %disk, 512
+  %p_nonce = i64.add %disk, 752
+  %p_mac = i64.add %disk, 760
 
   %a0 = buf.load.u64 %io, %c0
   %a1 = buf.load.u64 %io, %c8
 
-  %is_fmt = i64.eq %op, %c1
   %is_c = i64.eq %op, %c2
   %is_u = i64.eq %op, %c3
   %is_put = i64.eq %op, %c4
@@ -88,7 +88,7 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
     }
     %rc = copy %c0
     %sp_b = copy %c0
-    if %is_fmt {
+    if %op {
       %n_passes = copy %c8
     } else {
     }
@@ -97,8 +97,7 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
       %n_passes = copy %c4
       %rc = const -4
     } else {
-      %op234 = i64.sub %op, %c2
-      %is_234 = i64.ult %op234, %c3
+      %is_234 = i64.ult %op, %c5
       if %is_234 {
         %rc = const -90
         if %b_ok {
@@ -132,7 +131,7 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
   for %p in 0..%n_passes {
     let mut %run = copy %c1
     %put_p1 = i64.and %is_put, %p
-    %is_enc = i64.or %put_p1, %is_fmt
+    %is_enc = i64.or %put_p1, %do_wipe
     %is_enc = i64.or %is_enc, %is_c
     let mut %cur_bk = copy %p
     let mut %cur_prio = copy %c0
@@ -163,11 +162,19 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
       %base = i64.shl %sp_b, %c1
       %base = i64.or %base, %cur_bk
       %base = i64.shl %base, %c8
+      %base = i64.and %base, 1792
+
+      // Word 30 (offset 240) holds monotonic per-write bank_nonce (= sp_gen on CREATE/PUT)
+      // mixed into sponge state so rewriting the same bank never reuses keystream.
+      if %is_enc {
+      } else {
+        %sp_gen = buf.load.u64 %p_nonce, %base
+      }
 
       let mut %s0 = i64.xor %sp_k, %base
-      let mut %s1 = i64.xor %sp_k, %sip0
+      let mut %s1 = i64.xor %sp_k, %sp_gen
 
-      for %w in 0..31 {
+      for %w in 0..30 {
         %s0 = i64.add %s0, %s1
         %s0 = i64.mul %s0, %sip0
         %ra = i64.shr %s0, %c16
@@ -175,17 +182,16 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
         %s0 = i64.xor %s0, %w
 
         %wo_s = i64.shl %w, %c3
-        %wom = i64.and %wo_s, %m248
+        %wom = i64.and %wo_s, 248
         %da_s = i64.add %base, %wom
         %dam = i64.and %da_s, %m2040
         if %is_enc {
-          let mut %pt = i64.eq %w, %c16
-          %pt = i64.and %pt, %is_c
+          let mut %ct = copy %s0
           if %is_put {
             %pt = buf.load.u64 %p_scr, %wom
+            %ct = i64.xor %pt, %s0
           } else {
           }
-          %ct = i64.xor %pt, %s0
           buf.store.u64 %p_sto, %dam, %ct
           %s1 = i64.xor %s1, %ct
         } else {
@@ -197,25 +203,23 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
       }
 
       %mac = i64.xor %s0, %s1
-      %ma_s = i64.add %base, %m248
-      %mam = i64.and %ma_s, %m2040
 
       if %is_enc {
-        buf.store.u64 %p_sto, %mam, %mac
+        buf.store.u64 %p_nonce, %base, %sp_gen
+        buf.store.u64 %p_mac, %base, %mac
         if %is_put {
           buf.store.u64 %p_gen, %boff, %sp_gen
           buf.store.u64 %io, %c16, %sp_gen
         } else {
         }
       } else {
-        %st_mac = buf.load.u64 %p_sto, %mam
+        %st_mac = buf.load.u64 %p_mac, %base
         %mac_eq = i64.eq %mac, %st_mac
         if %mac_eq {
           if %is_u {
-            %dg = buf.load.u64 %p_scr, %c128
-            %gbet = i64.ult %best_gen, %dg
+            %gbet = i64.ult %best_gen, %sp_gen
             if %gbet {
-              %best_gen = copy %dg
+              %best_gen = copy %sp_gen
             } else {
             }
           } else {
@@ -225,7 +229,6 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
               buf.store.u64 %p_scr, %eom, %a0
               buf.store.u64 %p_sv, %eom, %a1
               %sp_gen = i64.add %sp_gen, %c1
-              buf.store.u64 %p_scr, %c128, %sp_gen
               %rc = copy %c0
             } else {
               %ek = buf.load.u64 %p_scr, %eom

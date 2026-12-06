@@ -83,13 +83,8 @@ fn os_napi_dma_ring_exec(buf.u8 %ring, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
   %c72 = const 72
   %c80 = const 80
   %c88 = const 88
-  %c4096 = const 4096
   %m_desc = const 0x1E0
-  %e_inv_op = const -2
-  %e_dbl_sub = const -71
-  %e_spur_cpl = const -72
-  %e_dev_own = const -73
-  %e_oob = const -95
+  %e_corrupt = const -74
 
   // Descriptor table section base pointers [128..640) (16 * 32 B).
   %p_own = i64.add %ring, 128
@@ -109,7 +104,7 @@ fn os_napi_dma_ring_exec(buf.u8 %ring, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
   %rsize = buf.load.u64 %ring, %c0
   %r_ok = i64.eq %rsize, %c16
 
-  let mut %rc = copy %e_oob
+  let mut %rc = const -95
 
   if %r_ok {
     // ---------------- op 1: OP_SUBMIT_DMA ----------------
@@ -119,7 +114,7 @@ fn os_napi_dma_ring_exec(buf.u8 %ring, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
         %dma_base = buf.load.u64 %ring, %c80
         %dma_size = buf.load.u64 %ring, %c88
         %lm1 = i64.sub %a2, %c1
-        %l_ok = i64.ult %lm1, %c4096
+        %l_ok = i64.ult %lm1, 4096
         %addr_ge = i64.ule %dma_base, %a1
         %rel = i64.sub %a1, %dma_base
         %rel_le = i64.ule %rel, %dma_size
@@ -130,33 +125,36 @@ fn os_napi_dma_ring_exec(buf.u8 %ring, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
         %win_ok = i64.and %b1, %fit
 
         if %win_ok {
-          %is_free = i64.eq %cur_own, %c0
-          if %is_free {
-            buf.store.u64 %p_own, %d_off, %c1
-            buf.store.u64 %p_addr, %d_off, %a1
-            buf.store.u64 %p_slen, %d_off, %a2
-            buf.store.u64 %p_rlen, %d_off, %c0
-
-            %fc0 = buf.load.u64 %ring, %c8
-            %fc1 = i64.sub %fc0, %c1
-            buf.store.u64 %ring, %c8, %fc1
-            %ic0 = buf.load.u64 %ring, %c16
-            %ic1 = i64.add %ic0, %c1
-            buf.store.u64 %ring, %c16, %ic1
-
-            // Adaptive burst check: batch_hint (%arg) >= poll_threshold or inflight >= poll_threshold
-            %pth = buf.load.u64 %ring, %c56
-            %b_ge = i64.ule %pth, %arg
-            %i_ge = i64.ule %pth, %ic1
-            %burst = i64.or %b_ge, %i_ge
-            if %burst {
-              buf.store.u64 %ring, %c32, %c1
-              buf.store.u64 %ring, %c40, %c1
-              buf.store.u64 %ring, %c48, %c0
-            }
-            %rc = copy %c0
+          if %cur_own {
+            %rc = const -71
           } else {
-            %rc = copy %e_dbl_sub
+            %fc0 = buf.load.u64 %ring, %c8
+            if %fc0 {
+              buf.store.u64 %p_own, %d_off, %c1
+              buf.store.u64 %p_addr, %d_off, %a1
+              buf.store.u64 %p_slen, %d_off, %a2
+              buf.store.u64 %p_rlen, %d_off, %c0
+
+              %fc1 = i64.sub %fc0, %c1
+              buf.store.u64 %ring, %c8, %fc1
+              %ic0 = buf.load.u64 %ring, %c16
+              %ic1 = i64.add %ic0, %c1
+              buf.store.u64 %ring, %c16, %ic1
+
+              // Adaptive burst check: batch_hint (%arg) >= poll_threshold or inflight >= poll_threshold
+              %pth = buf.load.u64 %ring, %c56
+              %b_ge = i64.ule %pth, %arg
+              %i_ge = i64.ule %pth, %ic1
+              %burst = i64.or %b_ge, %i_ge
+              if %burst {
+                buf.store.u64 %ring, %c32, %c1
+                buf.store.u64 %ring, %c40, %c1
+                buf.store.u64 %ring, %c48, %c0
+              }
+              %rc = copy %c0
+            } else {
+              %rc = copy %e_corrupt
+            }
           }
         } else {
         }
@@ -172,20 +170,24 @@ fn os_napi_dma_ring_exec(buf.u8 %ring, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
             %slen = buf.load.u64 %p_slen, %d_off
             %rx_ok = i64.ule %a1, %slen
             if %rx_ok {
-              buf.store.u64 %p_own, %d_off, %c2
-              buf.store.u64 %p_rlen, %d_off, %a1
-
               %ic20 = buf.load.u64 %ring, %c16
-              %ic21 = i64.sub %ic20, %c1
-              buf.store.u64 %ring, %c16, %ic21
-              %cc0 = buf.load.u64 %ring, %c24
-              %cc1 = i64.add %cc0, %c1
-              buf.store.u64 %ring, %c24, %cc1
-              %rc = copy %c0
+              if %ic20 {
+                buf.store.u64 %p_own, %d_off, %c2
+                buf.store.u64 %p_rlen, %d_off, %a1
+
+                %ic21 = i64.sub %ic20, %c1
+                buf.store.u64 %ring, %c16, %ic21
+                %cc0 = buf.load.u64 %ring, %c24
+                %cc1 = i64.add %cc0, %c1
+                buf.store.u64 %ring, %c24, %cc1
+                %rc = copy %c0
+              } else {
+                %rc = copy %e_corrupt
+              }
             } else {
             }
           } else {
-            %rc = copy %e_spur_cpl
+            %rc = const -72
           }
         } else {
         }
@@ -193,7 +195,9 @@ fn os_napi_dma_ring_exec(buf.u8 %ring, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
         // ---------------- op 3: OP_NAPI_POLL ----------------
         %is_op3 = i64.eq %op, %c3
         if %is_op3 {
+          %cc30 = buf.load.u64 %ring, %c24
           let mut %drained = copy %c0
+          let mut %corrupt = copy %c0
           for %j in 0..%c16 {
             %jsh = i64.shl %j, %c5
             %joff = i64.and %jsh, %m_desc
@@ -202,41 +206,49 @@ fn os_napi_dma_ring_exec(buf.u8 %ring, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
             %j_bud = i64.ult %drained, %arg
             %j_take = i64.and %j_cpl, %j_bud
             if %j_take {
-              buf.store.u64 %p_own, %joff, %c0
-              %drained = i64.add %drained, %c1
-            }
-          }
-
-          %cc30 = buf.load.u64 %ring, %c24
-          %cc31 = i64.sub %cc30, %drained
-          buf.store.u64 %ring, %c24, %cc31
-          %fc30 = buf.load.u64 %ring, %c8
-          %fc31 = i64.add %fc30, %drained
-          buf.store.u64 %ring, %c8, %fc31
-
-          // Adaptive ZERO_IRQ_POLL -> IRQ_ARMED re-arm check
-          %m3 = buf.load.u64 %ring, %c32
-          %in_poll = i64.eq %m3, %c1
-          if %in_poll {
-            %ith = buf.load.u64 %ring, %c64
-            %is_idle = i64.ult %drained, %ith
-            if %is_idle {
-              %ip0 = buf.load.u64 %ring, %c48
-              %ip1 = i64.add %ip0, %c1
-              %krearm = buf.load.u64 %ring, %c72
-              %do_rearm = i64.ule %krearm, %ip1
-              if %do_rearm {
-                buf.store.u64 %ring, %c32, %c0
-                buf.store.u64 %ring, %c40, %c0
-                buf.store.u64 %ring, %c48, %c0
+              %cc_has = i64.ult %drained, %cc30
+              if %cc_has {
+                buf.store.u64 %p_own, %joff, %c0
+                %drained = i64.add %drained, %c1
               } else {
-                buf.store.u64 %ring, %c48, %ip1
+                %corrupt = copy %c1
               }
-            } else {
-              buf.store.u64 %ring, %c48, %c0
             }
           }
-          %rc = copy %drained
+
+          if %corrupt {
+            %rc = copy %e_corrupt
+          } else {
+            %cc31 = i64.sub %cc30, %drained
+            buf.store.u64 %ring, %c24, %cc31
+            %fc30 = buf.load.u64 %ring, %c8
+            %fc31 = i64.add %fc30, %drained
+            buf.store.u64 %ring, %c8, %fc31
+
+            // Adaptive ZERO_IRQ_POLL -> IRQ_ARMED re-arm check
+            %m3 = buf.load.u64 %ring, %c32
+            %in_poll = i64.eq %m3, %c1
+            if %in_poll {
+              %ith = buf.load.u64 %ring, %c64
+              %is_idle = i64.ult %drained, %ith
+              if %is_idle {
+                %ip0 = buf.load.u64 %ring, %c48
+                %ip1 = i64.add %ip0, %c1
+                %krearm = buf.load.u64 %ring, %c72
+                %do_rearm = i64.ule %krearm, %ip1
+                if %do_rearm {
+                  buf.store.u64 %ring, %c32, %c0
+                  buf.store.u64 %ring, %c40, %c0
+                  buf.store.u64 %ring, %c48, %c0
+                } else {
+                  buf.store.u64 %ring, %c48, %ip1
+                }
+              } else {
+                buf.store.u64 %ring, %c48, %c0
+              }
+            }
+            %rc = copy %drained
+          }
         } else {
           // ---------------- op 4: OP_IRQ_NOTIFY ----------------
           %is_op4 = i64.eq %op, %c4
@@ -252,7 +264,7 @@ fn os_napi_dma_ring_exec(buf.u8 %ring, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
               if %id_ok {
                 %dev_owns = i64.eq %cur_own, %c1
                 if %dev_owns {
-                  %rc = copy %e_dev_own
+                  %rc = const -73
                 } else {
                   %pa5 = buf.load.u64 %p_addr, %d_off
                   %rl5 = buf.load.u64 %p_rlen, %d_off
@@ -263,7 +275,7 @@ fn os_napi_dma_ring_exec(buf.u8 %ring, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
               } else {
               }
             } else {
-              %rc = copy %e_inv_op
+              %rc = const -2
             }
           }
         }

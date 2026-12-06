@@ -56,9 +56,6 @@ fn os_gpu_compositor_exec(buf.u8 %disp, buf.u8 %io, %op: i64, %arg: i64) -> i64 
   %c0 = const 0
   %c1 = const 1
   %c2 = const 2
-  %c3 = const 3
-  %c4 = const 4
-  %c6 = const 6
   %c8 = const 8
   %c16 = const 16
   %c24 = const 24
@@ -66,8 +63,6 @@ fn os_gpu_compositor_exec(buf.u8 %disp, buf.u8 %io, %op: i64, %arg: i64) -> i64 
   %c40 = const 40
   %c48 = const 48
   %c56 = const 56
-  %c4096 = const 4096
-  %c100000 = const 100000
   %m_slot = const 0x1C0
   %m_fb = const 0x3FC
   %m_u32 = const 0xFFFFFFFF
@@ -91,7 +86,7 @@ fn os_gpu_compositor_exec(buf.u8 %disp, buf.u8 %io, %op: i64, %arg: i64) -> i64 
 
   // Common slot index & masked field byte offsets (shared by surfaces and GPU jobs).
   %id_ok = i64.ult %a0, %c8
-  %id_sh = i64.shl %a0, %c6
+  %id_sh = i64.shl %a0, 6
   %o0 = i64.and %id_sh, %m_slot
   %o1 = i64.add %o0, %c8
   %o2 = i64.add %o0, %c16
@@ -111,6 +106,7 @@ fn os_gpu_compositor_exec(buf.u8 %disp, buf.u8 %io, %op: i64, %arg: i64) -> i64 
   %sh = buf.load.u8 %p_surf, %o5
   %s_live = i64.eq %s_act, %c1
   %s_valid = i64.and %id_ok, %s_live
+  %same_own = i64.eq %s_own, %a1
 
   let mut %ret = -2
 
@@ -132,24 +128,27 @@ fn os_gpu_compositor_exec(buf.u8 %disp, buf.u8 %io, %op: i64, %arg: i64) -> i64 
     %ok1 = i64.and %id_ok, %rect_ok
 
     if %ok1 {
-      buf.store.u64 %disp, %c0, %c16
-      buf.store.u64 %disp, %c8, %c16
       %was_free = i64.eq %s_act, %c0
-      if %was_free {
+      %can_create = i64.or %was_free, %same_own
+      if %can_create {
+        buf.store.u64 %disp, %c0, %c16
+        buf.store.u64 %disp, %c8, %c16
         %sc0 = buf.load.u64 %disp, %c16
-        %sc1 = i64.add %sc0, %c1
+        %sc1 = i64.add %sc0, %was_free
         buf.store.u64 %disp, %c16, %sc1
+        %rgba32 = i64.and %a6, %m_u32
+        buf.store.u64 %p_surf, %o0, %c1
+        buf.store.u64 %p_surf, %o1, %a1
+        buf.store.u64 %p_surf, %o2, %a2
+        buf.store.u64 %p_surf, %o3, %a3
+        buf.store.u64 %p_surf, %o4, %a4
+        buf.store.u64 %p_surf, %o5, %a5
+        buf.store.u64 %p_surf, %o6, %rgba32
+        buf.store.u64 %p_surf, %o7, %a7
+        %ret = copy %c0
+      } else {
+        %ret = copy %e_denied
       }
-      %rgba32 = i64.and %a6, %m_u32
-      buf.store.u64 %p_surf, %o0, %c1
-      buf.store.u64 %p_surf, %o1, %a1
-      buf.store.u64 %p_surf, %o2, %a2
-      buf.store.u64 %p_surf, %o3, %a3
-      buf.store.u64 %p_surf, %o4, %a4
-      buf.store.u64 %p_surf, %o5, %a5
-      buf.store.u64 %p_surf, %o6, %rgba32
-      buf.store.u64 %p_surf, %o7, %a7
-      %ret = copy %c0
     } else {
       %ret = copy %e_oob
     }
@@ -169,7 +168,7 @@ fn os_gpu_compositor_exec(buf.u8 %disp, buf.u8 %io, %op: i64, %arg: i64) -> i64 
 
         for %r in 0..%sh {
           %row = i64.add %sy, %r
-          %row_base = i64.shl %row, %c4
+          %row_base = i64.shl %row, 4
           for %c in 0..%sw {
             %col = i64.add %sx, %c
             %pix_idx = i64.add %row_base, %col
@@ -184,15 +183,14 @@ fn os_gpu_compositor_exec(buf.u8 %disp, buf.u8 %io, %op: i64, %arg: i64) -> i64 
       }
     } else {
       // op 3: SUBMIT_GPU_JOB
-      %is_op3 = i64.eq %op, %c3
+      %is_op3 = i64.eq %op, 3
       if %is_op3 {
         %has_exec = i64.and %a2, %c8
-        %exec_ok = i64.eq %has_exec, %c8
-        if %exec_ok {
+        if %has_exec {
           %el_m1 = i64.sub %a4, %c1
-          %el_ok = i64.ult %el_m1, %c4096
+          %el_ok = i64.ult %el_m1, 4096
           %bd_m1 = i64.sub %a6, %c1
-          %bd_ok = i64.ult %bd_m1, %c100000
+          %bd_ok = i64.ult %bd_m1, 100000
           %j0 = i64.and %id_ok, %el_ok
           %j_ok = i64.and %j0, %bd_ok
           if %j_ok {
@@ -222,10 +220,9 @@ fn os_gpu_compositor_exec(buf.u8 %disp, buf.u8 %io, %op: i64, %arg: i64) -> i64 
         }
       } else {
         // op 4: MIGRATE_SURFACE_SNAPSHOT
-        %is_op4 = i64.eq %op, %c4
+        %is_op4 = i64.eq %op, 4
         if %is_op4 {
-          %mo_ok = i64.eq %s_own, %a1
-          %m_ok = i64.and %s_valid, %mo_ok
+          %m_ok = i64.and %s_valid, %same_own
           if %m_ok {
             %mcol = buf.load.u64 %p_surf, %o6
             %mz = buf.load.u64 %p_surf, %o7

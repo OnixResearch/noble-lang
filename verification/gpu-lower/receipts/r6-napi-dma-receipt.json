@@ -2,22 +2,22 @@
   "schema": "noble-r6-napi-dma-receipt/v1",
   "milestone": "R6-Track3-Adaptive-Zero-IRQ-NAPI-DMA-Conservation",
   "status": "passed",
-  "timestamp_utc": "2026-12-05T21:16:12.293Z",
+  "timestamp_utc": "2026-12-06T01:33:34.072Z",
   "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
   "compiler_chain": "noble-lower compile-store-world (0 Clang/LLVM, 0 .ncore, 0 C11)",
-  "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+  "trust_model": "lean4.35+nanoda-8MB+pinned-paranoid-base",
   "kernel": {
     "source_relpath": "kernels/os/os_napi_dma_ring.nssa",
     "fn_name": "os_napi_dma_ring_exec",
-    "ssa_blake3": "97ce7fd169883b6d12675167c1045b75d5aef5524a7f74a199d22d44bc5a52dc",
-    "raw_linked_text_blake3": "e86861f7233120d1db3520395224f38c575031c714598d258af00e8529ec9f1d",
-    "linked_text_blake3": "cbfc81d33861fbc7b98ce098f1322139965af6fbe2cf7932fd6890b1a117c823",
-    "linked_text_len_bytes": 3954,
+    "ssa_blake3": "685c36575646a6cb6548e4547825b21cc6cc534edbf3bb5ca645cd7f366a711a",
+    "raw_linked_text_blake3": "219d7adb80628e4a6df94f1c5f78e2c28a18f6cf0431a83691d380ebea5b8d94",
+    "linked_text_blake3": "d6f0b8caf92d5a88d3b6e845c8cbb7e543ee142b094d6d5c95da63f3e06bc16d",
+    "linked_text_len_bytes": 4060,
     "single_4kib_wx_page": true,
-    "stmt_count": 153,
-    "frame_bytes": 816,
-    "static_stack_bound_bytes": 824,
-    "compile_wall_ms": 2.437
+    "stmt_count": 158,
+    "frame_bytes": 800,
+    "static_stack_bound_bytes": 808,
+    "compile_wall_ms": 2.163
   },
   "pcc_verification": {
     "verified": true,
@@ -28,18 +28,18 @@
     ],
     "entry_pre_nonvacuous_verified": true,
     "inclusive_resource_verified": true,
-    "lean_ms": 7490,
+    "lean_ms": 6176,
     "nanoda_passed": true,
     "nanoda_stack_size_bytes": 8388608,
-    "nanoda_ms": 7134,
-    "leanchecker_paranoid_passed": true,
-    "leanchecker_paranoid_ms": 288253,
-    "pcc_wall_ms": 609621.079,
+    "nanoda_ms": 5431,
+    "leanchecker_paranoid_passed": false,
+    "leanchecker_paranoid_ms": 0,
+    "pcc_wall_ms": 15421.853,
     "tamper_negative_control": {
-      "bit_flip_offset_in_text": 1977,
+      "bit_flip_offset_in_text": 2030,
       "verified": false,
       "error_code": "E_PCC_SW_BYTES_MISMATCH",
-      "wall_ms": 8166.812
+      "wall_ms": 264723.693
     }
   },
   "silicon_fuzz_prot_none": {
@@ -63,7 +63,7 @@
     "device_owned_read_rejected_minus73": 215,
     "dma_oob_rejected_minus95": 555,
     "invalid_op_rejected_minus2": 255,
-    "wall_ms": 48.426
+    "wall_ms": 33.268
   },
-  "total_wall_ms": 617842.079
+  "total_wall_ms": 280184.468
 }

@@ -15,7 +15,7 @@
     "embedded_kernel_sha256": "2472273bf0e62da8aa0980ec1add436090fd9eb9c30a3154439b19f264d79aa8",
     "pe_sha256": "8240259a24b37d60a8638c3a1e8d6e3f685d8803131583841edd9ed56cc2b441",
     "firmware": "EDK2/OVMF x86_64 (QEMU 11.1.2 KVM)",
-    "uefi_boot_ms": 923.293,
+    "uefi_boot_ms": 789.977,
     "boot_banner": "NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8",
     "interactive_commands": {
       "help_ok": true,
@@ -31,12 +31,12 @@
   "stage2_nvme_queue_pcc": {
     "ssa_source": "kernels/os/os_nvme_queue.nssa",
     "fn_name": "os_nvme_queue_exec",
-    "text_bytes": 3288,
+    "text_bytes": 3433,
     "fits_single_4k_wx_page": true,
-    "stmt_count": 129,
-    "static_stack_bound_bytes": 824,
-    "ssa_blake3": "960ada6e796e327e24c7f0a4e2e3cc60b5fb77d9ddfbdd932d1d9bcd582a9db7",
-    "raw_linked_text_blake3": "62fe5c2eb55722a53200c71096ad19a3b8a222d5be3223b42d82e069ec8c7f34",
+    "stmt_count": 135,
+    "static_stack_bound_bytes": 856,
+    "ssa_blake3": "2d959111ddee38ad8775ae533dc5d61a453de1d99e3e48aa1310df1704667698",
+    "raw_linked_text_blake3": "b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c",
     "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
     "axioms": [
       "propext",
@@ -44,31 +44,31 @@
       "Quot.sound"
     ],
     "zero_sorry": true,
-    "lean_ms": 5442,
+    "lean_ms": 6700,
     "nanoda_passed": true,
     "nanoda_stack_size_bytes": 8388608,
-    "nanoda_ms": 5897,
+    "nanoda_ms": 7183,
     "leanchecker_paranoid_passed": true,
-    "leanchecker_paranoid_ms": 279127,
-    "pcc_wall_ms": 608998.267,
+    "leanchecker_paranoid_ms": 294200,
+    "pcc_wall_ms": 669465.394,
     "tamper_negative_control": {
-      "bit_flip_offset_in_text": 1644,
+      "bit_flip_offset_in_text": 1716,
       "rejected": true,
       "error_code": "E_PCC_SW_BYTES_MISMATCH"
     }
   },
   "stage3_zen5_prot_none_fuzz": {
     "calls": 5000,
-    "wall_ms": 28.099,
+    "wall_ms": 21.622,
     "mismatches": 0,
     "sigsegv": 0,
-    "submit_ok": 1930,
-    "submit_prp_unaligned_neg95": 500,
-    "submit_lba_overflow_neg95": 119,
-    "submit_other_bad_neg95": 363,
-    "poll_ok": 1011,
-    "poll_phase_wraps": 63,
-    "poll_no_cqe_1": 531,
-    "poll_io_error_neg96": 546
+    "submit_ok": 96,
+    "submit_prp_unaligned_neg95": 490,
+    "submit_lba_overflow_neg95": 117,
+    "submit_other_bad_neg95": 359,
+    "poll_ok": 1012,
+    "poll_phase_wraps": 66,
+    "poll_no_cqe_1": 524,
+    "poll_io_error_neg96": 539
   }
 }

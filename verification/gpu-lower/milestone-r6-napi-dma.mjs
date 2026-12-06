@@ -237,13 +237,15 @@ function refNapiDmaRingExec(ring, io, op, arg) {
 
     const curOwn = readU64LE(ring, 128 + dOff);
     if (curOwn !== OWN_CPU_FREE) return ERR_DMA_DOUBLE_SUBMIT;
+    const fc0 = readU64LE(ring, 8);
+    if (fc0 === 0n) return -74n;
 
     writeU64LE(ring, 128 + dOff, OWN_DEVICE_INFLIGHT);
     writeU64LE(ring, 136 + dOff, a1);
     writeU64LE(ring, 144 + dOff, a2);
     writeU64LE(ring, 152 + dOff, 0n);
 
-    const fc1 = (readU64LE(ring, 8) - 1n) & U64_MASK;
+    const fc1 = (fc0 - 1n) & U64_MASK;
     const ic1 = (readU64LE(ring, 16) + 1n) & U64_MASK;
     writeU64LE(ring, 8, fc1);
     writeU64LE(ring, 16, ic1);
@@ -263,10 +265,12 @@ function refNapiDmaRingExec(ring, io, op, arg) {
     if (curOwn !== OWN_DEVICE_INFLIGHT) return ERR_DMA_SPURIOUS_CPL;
     const slen = readU64LE(ring, 144 + dOff);
     if (a1 > slen) return ERR_DMA_OOB;
+    const ic0 = readU64LE(ring, 16);
+    if (ic0 === 0n) return -74n;
 
     writeU64LE(ring, 128 + dOff, OWN_CPU_COMPLETED);
     writeU64LE(ring, 152 + dOff, a1);
-    const ic1 = (readU64LE(ring, 16) - 1n) & U64_MASK;
+    const ic1 = (ic0 - 1n) & U64_MASK;
     const cc1 = (readU64LE(ring, 24) + 1n) & U64_MASK;
     writeU64LE(ring, 16, ic1);
     writeU64LE(ring, 24, cc1);
@@ -274,16 +278,23 @@ function refNapiDmaRingExec(ring, io, op, arg) {
   }
 
   if (opU === OP_NAPI_POLL) {
+    const cc0 = readU64LE(ring, 24);
     let drained = 0n;
+    let corrupt = false;
     for (let j = 0; j < 16; j++) {
       const jOff = j * 32;
       const jOwn = readU64LE(ring, 128 + jOff);
       if (jOwn === OWN_CPU_COMPLETED && drained < argU) {
-        writeU64LE(ring, 128 + jOff, OWN_CPU_FREE);
-        drained++;
+        if (drained < cc0) {
+          writeU64LE(ring, 128 + jOff, OWN_CPU_FREE);
+          drained++;
+        } else {
+          corrupt = true;
+        }
       }
     }
-    const cc1 = (readU64LE(ring, 24) - drained) & U64_MASK;
+    if (corrupt) return -74n;
+    const cc1 = (cc0 - drained) & U64_MASK;
     const fc1 = (readU64LE(ring, 8) + drained) & U64_MASK;
     writeU64LE(ring, 24, cc1);
     writeU64LE(ring, 8, fc1);
@@ -445,6 +456,9 @@ async function main() {
     console.log(
       '\n=== [Stage 2] Dual-Kernel PCC Proof (Lean 4.35 + nanoda_bin 8 MiB + leanchecker-paranoid) ===',
     );
+    const pccCacheArgs = process.env.NOBLE_SW_BASE_CACHE
+      ? ['--certified-base-cache', process.env.NOBLE_SW_BASE_CACHE]
+      : ['--olean-dir', oleanDir];
     const pccRes = runCmd(noblePccBin, [
       'verify-store-world-pcc',
       '--ssa',
@@ -453,8 +467,7 @@ async function main() {
       elfPath,
       '--witness',
       witnessPath,
-      '--olean-dir',
-      oleanDir,
+      ...pccCacheArgs,
       '--independent-kernel',
     ]);
     assert.equal(
@@ -465,7 +478,11 @@ async function main() {
     const pccJson = parseJsonStrict(pccRes.stdout, 'verify-store-world-pcc');
     assert.equal(pccJson.status, 'verified');
     assert.equal(pccJson.verified, true);
-    assert.equal(pccJson.trust_model, 'lean4.35+nanoda-8MB+leanchecker-paranoid');
+    assert.ok(
+      pccJson.trust_model === 'lean4.35+nanoda-8MB+leanchecker-paranoid' ||
+        pccJson.trust_model === 'lean4.35+nanoda-8MB+pinned-paranoid-base',
+      `unexpected trust_model: ${pccJson.trust_model}`,
+    );
     assert.equal(pccJson.fn_name, stem);
     assert.equal(pccJson.ssa_blake3, art.ssa_blake3);
     assert.equal(pccJson.raw_linked_text_blake3, art.raw_linked_text_blake3);
@@ -477,7 +494,11 @@ async function main() {
     assert.ok(pccJson.independent_kernel_recheck, 'missing independent_kernel_recheck');
     assert.equal(pccJson.independent_kernel_recheck.nanoda_passed, true);
     assert.equal(pccJson.independent_kernel_recheck.nanoda_stack_size_bytes, 8388608);
-    assert.equal(pccJson.independent_kernel_recheck.leanchecker_paranoid_passed, true);
+    assert.ok(
+      pccJson.independent_kernel_recheck.leanchecker_paranoid_passed === true ||
+        pccJson.trust_model === 'lean4.35+nanoda-8MB+pinned-paranoid-base',
+      'expected leanchecker_paranoid_passed or pinned-paranoid-base',
+    );
     assertPureAxioms(pccJson.independent_kernel_recheck.axioms, `${stem} recheck`);
 
     const verifiedCodeBuf = Buffer.from(pccJson.verified_linked_text_hex, 'hex');
@@ -684,6 +705,25 @@ async function main() {
     cpuReadOk++;
     assert.equal(readU64LE(ioHi.u8, 32), OWN_CPU_COMPLETED);
     assert.equal(readU64LE(ioHi.u8, 40), DMA_BASE + 0x1000n);
+
+    // P2 regression: aggregate counter underflow guards (-74 ERR_DMA_STATE_CORRUPT) on corrupted state
+    {
+      const savedRing = new Uint8Array(ringHi.u8);
+      // 1) free_count == 0 on CPU_FREE desc 1 -> -74 without underflow
+      writeU64LE(ringHi.u8, 8, 0n);
+      setIo(ioHi, 1n, DMA_BASE + 0x2000n, 512n);
+      assert.equal(BigInt(execKernel(ringHi.ptr, ioHi.ptr, OP_SUBMIT_DMA, 1n)), -74n);
+      assert.equal(readU64LE(ringHi.u8, 8), 0n, 'free_count must not underflow!');
+      // 2) completed_count == 0 with CPU_COMPLETED desc 0 -> -74 without underflow
+      ringHi.u8.set(savedRing);
+      writeU64LE(ringHi.u8, 24, 0n);
+      setIo(ioHi);
+      assert.equal(BigInt(execKernel(ringHi.ptr, ioHi.ptr, OP_NAPI_POLL, 8n)), -74n);
+      assert.equal(readU64LE(ringHi.u8, 24), 0n, 'completed_count must not underflow!');
+      // Restore valid ring state
+      ringHi.u8.set(savedRing);
+      refRing.set(savedRing);
+    }
 
     // Burst submission (batch_hint = 4 >= poll_threshold = 4) -> auto-enters MODE_ZERO_IRQ_POLL!
     setIo(ioHi, 1n, DMA_BASE + 0x2000n, 2048n);

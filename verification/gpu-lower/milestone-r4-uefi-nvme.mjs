@@ -401,10 +401,14 @@ function refNvmeQueueExec(nvme, io, opBig) {
       return -95n;
     }
 
+    const sub0 = readU64LE(nvme, 40);
+    const cmp0 = readU64LE(nvme, 48);
+    const inflight = (sub0 - cmp0) & U64_MASK;
+    if (inflight >= 16n) return -97n;
+
     const sqTail = readU64LE(nvme, 8);
     const slot = Number(sqTail & 15n);
     const sqOff = 64 + slot * 64;
-    const sub0 = readU64LE(nvme, 40);
     const cid = sub0 & 0xffffn;
     const cdw0 = Number(((cid << 16n) | opcode) & 0xffffffffn);
     const cdw12 = Number((nlb - 1n) & 0xffffffffn);
@@ -438,9 +442,6 @@ function refNvmeQueueExec(nvme, io, opBig) {
     const phaseBit = cStat & 1n;
     if (phaseBit !== cqPhase) return 1n;
 
-    const statusField = cStat >> 1n;
-    if (statusField !== 0n) return -96n;
-
     const newHead = (cqHead + 1n) & 15n;
     const newPhase = newHead === 0n ? cqPhase ^ 1n : cqPhase;
     writeU64LE(nvme, 16, newHead);
@@ -449,6 +450,9 @@ function refNvmeQueueExec(nvme, io, opBig) {
     writeU64LE(io, 32, cCid);
     writeU64LE(io, 40, newHead);
     writeU64LE(io, 48, newPhase);
+
+    const statusField = cStat >> 1n;
+    if (statusField !== 0n) return -96n;
     return 0n;
   }
 
@@ -759,7 +763,7 @@ async function main() {
           `NVMe mismatch at call #${stats.total_calls}: op=${opBig} gotRc=${gotRc} expRc=${expRc}`,
         );
       }
-      if (expRc < 0n || expRc === 1n) {
+      if (expRc === -95n || expRc === -97n || expRc === 1n) {
         assert.equal(Buffer.compare(gNvme.u8, snapNvme), 0, 'rejected call must not mutate %nvme');
         assert.equal(Buffer.compare(gIo.u8, snapIo), 0, 'rejected call must not mutate %io');
       }
@@ -819,19 +823,67 @@ async function main() {
       assert.equal(runOneCall(2n), 1n);
       stats.poll_no_cqe_1++;
 
-      // Device posts IO error (status_field != 0, matching phase) -> must return -96 with 0 mutation
+      // P1-11: Device posts IO error (status_field != 0, matching phase) -> MUST return -96 AND advance cq_head + completed!
+      const cmpBeforeErr = readU64LE(refNvme, 48);
       writeU16LE(refNvme, cqeOff + 14, ((0x04 << 1) | phaseBefore) & 0xffff);
       assert.equal(runOneCall(2n), -96n);
+      assert.equal(Number(readU64LE(refNvme, 16)), (headBefore + 1) & 15, 'failed CQE MUST advance cq_head!');
+      assert.equal(readU64LE(refNvme, 48), cmpBeforeErr + 1n, 'failed CQE MUST increment completed (decrement inflight)!');
       stats.poll_io_error_neg96++;
-
-      // Device posts valid CQE (status_field == 0, matching phase) -> must return 0 & wrap phase on head==0
-      writeU16LE(refNvme, cqeOff + 14, phaseBefore & 1);
-      assert.equal(runOneCall(2n), 0n);
-      stats.poll_ok++;
       if (readU64LE(refNvme, 16) === 0n) {
         assert.equal(Number(readU64LE(refNvme, 24)), phaseBefore ^ 1);
         stats.poll_phase_wraps++;
       }
+
+      // Submit a second command and post valid CQE (status_field == 0, matching phase) -> must return 0 & wrap phase on head==0
+      refIo.fill(0);
+      writeU64LE(refIo, 0, BigInt(k % 3));
+      writeU64LE(refIo, 8, 1n);
+      writeU64LE(refIo, 16, BigInt(k * 8));
+      writeU64LE(refIo, 24, BigInt((k % 8) + 1));
+      writeU64LE(refIo, 32, BigInt((0x200 + k) * 4096));
+      assert.equal(runOneCall(1n), 0n);
+      stats.submit_ok++;
+      const cid2 = Number(readU64LE(refIo, 40));
+      const head2 = Number(readU64LE(refNvme, 16));
+      const phase2 = Number(readU64LE(refNvme, 24));
+      const cqeOff2 = 1088 + head2 * 16;
+      writeU16LE(refNvme, cqeOff2 + 12, cid2);
+      writeU16LE(refNvme, cqeOff2 + 14, phase2 & 1);
+      assert.equal(runOneCall(2n), 0n);
+      stats.poll_ok++;
+      if (readU64LE(refNvme, 16) === 0n) {
+        assert.equal(Number(readU64LE(refNvme, 24)), phase2 ^ 1);
+        stats.poll_phase_wraps++;
+      }
+    }
+
+    // P1-11 regression: SQ queue-full admission (16 inflight -> 17th submit MUST fail closed -97 with 0 mutation!)
+    for (let f = 0; f < 16; f++) {
+      refIo.fill(0);
+      writeU64LE(refIo, 0, 2n);
+      writeU64LE(refIo, 8, 1n);
+      writeU64LE(refIo, 16, BigInt(f));
+      writeU64LE(refIo, 24, 1n);
+      writeU64LE(refIo, 32, BigInt((0x300 + f) * 4096));
+      assert.equal(runOneCall(1n), 0n);
+      stats.submit_ok++;
+    }
+    refIo.fill(0);
+    writeU64LE(refIo, 0, 2n);
+    writeU64LE(refIo, 8, 1n);
+    writeU64LE(refIo, 16, 16n);
+    writeU64LE(refIo, 24, 1n);
+    writeU64LE(refIo, 32, 0x400000n);
+    assert.equal(runOneCall(1n), -97n, '17th inflight submit MUST fail closed with -97 (ERR_NVME_SQ_FULL)!');
+    // Drain all 16 inflight entries cleanly
+    for (let f = 0; f < 16; f++) {
+      const hd = Number(readU64LE(refNvme, 16));
+      const ph = Number(readU64LE(refNvme, 24));
+      writeU16LE(refNvme, 1088 + hd * 16 + 12, f);
+      writeU16LE(refNvme, 1088 + hd * 16 + 14, ph & 1);
+      assert.equal(runOneCall(2n), 0n);
+      stats.poll_ok++;
     }
 
     // 4. Randomized fuzzing up to 5,000 total calls
@@ -849,8 +901,9 @@ async function main() {
         writeU64LE(refIo, 16, slba);
         writeU64LE(refIo, 24, nlb);
         writeU64LE(refIo, 32, prp1);
-        assert.equal(runOneCall(1n), 0n);
-        stats.submit_ok++;
+        const subRc = runOneCall(1n);
+        assert.ok(subRc === 0n || subRc === -97n, `unexpected submit rc=${subRc}`);
+        if (subRc === 0n) stats.submit_ok++;
       } else if (mode === 4) {
         // Bad PRP alignment
         writeU64LE(refIo, 0, BigInt(rng.nextInt(3)));

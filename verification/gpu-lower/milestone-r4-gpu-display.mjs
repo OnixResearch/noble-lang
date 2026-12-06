@@ -182,9 +182,12 @@ function refGpuCompositorExec(disp, io, op, arg) {
       y + h <= 16n;
     if (!valid) return -90n;
 
+    const prevAct = readU64LE(disp, surfBase + 0);
+    const prevOwn = readU64LE(disp, surfBase + 8);
+    if (prevAct !== 0n && prevOwn !== a1) return -30n;
+
     writeU64LE(disp, 0, 16n);
     writeU64LE(disp, 8, 16n);
-    const prevAct = readU64LE(disp, surfBase + 0);
     if (prevAct === 0n) {
       writeU64LE(disp, 16, (readU64LE(disp, 16) + 1n) & U64_MASK);
     }
@@ -565,6 +568,12 @@ async function main() {
     // Create 3 isolated SIP surfaces: SIP 101 (surf 0), SIP 202 (surf 1), SIP 303 (surf 7 edge)
     setIo(ioHi, 0n, 101n, 2n, 3n, 4n, 5n, 0x11223344n, 10n);
     assert.equal(runChecked(dispHi, ioHi, 1n, 0n, 'create_s0'), 0n);
+    // P1-10 regression: cross-SIP CREATE_SURFACE on live surface 0 MUST fail closed (-30, 0 mutation)
+    const snapBeforeHijack = new Uint8Array(dispHi.u8);
+    setIo(ioHi, 0n, 202n, 0n, 0n, 8n, 8n, 0xdeadbeefn, 99n);
+    assert.equal(runChecked(dispHi, ioHi, 1n, 0n, 'create_s0_cross_sip_hijack_denied'), -30n);
+    assert.equal(Buffer.compare(dispHi.u8, snapBeforeHijack), 0, 'cross-SIP CREATE_SURFACE mutated %disp!');
+    crossSipRejected++;
     setIo(ioHi, 1n, 202n, 10n, 10n, 6n, 6n, 0x55667788n, 20n);
     assert.equal(runChecked(dispHi, ioHi, 1n, 0n, 'create_s1'), 0n);
     setIo(ioHi, 7n, 303n, 0n, 0n, 16n, 1n, 0xaabbccddn, 30n);

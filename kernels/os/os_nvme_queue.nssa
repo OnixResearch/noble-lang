@@ -69,6 +69,7 @@ fn os_nvme_queue_exec(buf.u8 %nvme, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
   %m_cq = const 0xF0
   %e_bad_cmd = const -95
   %e_io_status = const -96
+  %e_sq_full = const -97
 
   // Section base pointers for SQE fields (64..1088) and CQE fields (1088..1344).
   %p_sq_cdw0 = i64.add %nvme, 64
@@ -118,38 +119,45 @@ fn os_nvme_queue_exec(buf.u8 %nvme, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
       %v_ok = i64.and %v4, %lba_ok
 
       if %v_ok {
-        %sq_tail = buf.load.u64 %nvme, %c8
-        %slot = i64.and %sq_tail, %c15
-        %sq_sh = i64.shl %slot, %c6
-        %sq_off = i64.and %sq_sh, %m_sq
-
         %sub0 = buf.load.u64 %nvme, %c40
-        %cid = i64.and %sub0, %m_cid
-        %cid_hi = i64.shl %cid, %c16
-        %cdw0 = i64.or %cid_hi, %opcode
-        %cdw12 = i64.sub %nlb, %c1
+        %cmp_s = buf.load.u64 %nvme, %c48
+        %inflight = i64.sub %sub0, %cmp_s
+        %has_space = i64.ult %inflight, %c16
+        if %has_space {
+          %sq_tail = buf.load.u64 %nvme, %c8
+          %slot = i64.and %sq_tail, %c15
+          %sq_sh = i64.shl %slot, %c6
+          %sq_off = i64.and %sq_sh, %m_sq
 
-        // Write exact 64-byte NVMe 1.4 Submission Queue Entry.
-        buf.store.u32 %p_sq_cdw0, %sq_off, %cdw0
-        buf.store.u32 %p_sq_nsid, %sq_off, %nsid
-        buf.store.u64 %p_sq_res0, %sq_off, %c0
-        buf.store.u64 %p_sq_mptr, %sq_off, %c0
-        buf.store.u64 %p_sq_prp1, %sq_off, %prp1
-        buf.store.u64 %p_sq_prp2, %sq_off, %c0
-        buf.store.u64 %p_sq_slba, %sq_off, %slba
-        buf.store.u32 %p_sq_cdw12, %sq_off, %cdw12
-        buf.store.u32 %p_sq_cdw13, %sq_off, %c0
-        buf.store.u64 %p_sq_cdw14, %sq_off, %c0
+          %cid = i64.and %sub0, %m_cid
+          %cid_hi = i64.shl %cid, %c16
+          %cdw0 = i64.or %cid_hi, %opcode
+          %cdw12 = i64.sub %nlb, %c1
 
-        %tail_inc = i64.add %sq_tail, %c1
-        %new_tail = i64.and %tail_inc, %c15
-        buf.store.u64 %nvme, %c8, %new_tail
-        %sub1 = i64.add %sub0, %c1
-        buf.store.u64 %nvme, %c40, %sub1
+          // Write exact 64-byte NVMe 1.4 Submission Queue Entry.
+          buf.store.u32 %p_sq_cdw0, %sq_off, %cdw0
+          buf.store.u32 %p_sq_nsid, %sq_off, %nsid
+          buf.store.u64 %p_sq_res0, %sq_off, %c0
+          buf.store.u64 %p_sq_mptr, %sq_off, %c0
+          buf.store.u64 %p_sq_prp1, %sq_off, %prp1
+          buf.store.u64 %p_sq_prp2, %sq_off, %c0
+          buf.store.u64 %p_sq_slba, %sq_off, %slba
+          buf.store.u32 %p_sq_cdw12, %sq_off, %cdw12
+          buf.store.u32 %p_sq_cdw13, %sq_off, %c0
+          buf.store.u64 %p_sq_cdw14, %sq_off, %c0
 
-        buf.store.u64 %io, %c40, %cid
-        buf.store.u64 %io, %c48, %new_tail
-        %rc = copy %c0
+          %tail_inc = i64.add %sq_tail, %c1
+          %new_tail = i64.and %tail_inc, %c15
+          buf.store.u64 %nvme, %c8, %new_tail
+          %sub1 = i64.add %sub0, %c1
+          buf.store.u64 %nvme, %c40, %sub1
+
+          buf.store.u64 %io, %c40, %cid
+          buf.store.u64 %io, %c48, %new_tail
+          %rc = copy %c0
+        } else {
+          %rc = copy %e_sq_full
+        }
       } else {
         %rc = copy %e_bad_cmd
       }
@@ -169,23 +177,24 @@ fn os_nvme_queue_exec(buf.u8 %nvme, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
         %phase_ok = i64.eq %phase_bit, %cq_phase
 
         if %phase_ok {
+          %head_inc = i64.add %cq_head, %c1
+          %new_head = i64.and %head_inc, %c15
+          %wrapped = i64.eq %new_head, %c0
+          %new_phase = i64.xor %cq_phase, %wrapped
+
+          buf.store.u64 %nvme, %c16, %new_head
+          buf.store.u64 %nvme, %c24, %new_phase
+          %cmp0 = buf.load.u64 %nvme, %c48
+          %cmp1 = i64.add %cmp0, %c1
+          buf.store.u64 %nvme, %c48, %cmp1
+
+          buf.store.u64 %io, %c32, %c_cid
+          buf.store.u64 %io, %c40, %new_head
+          buf.store.u64 %io, %c48, %new_phase
+
           %sf = i64.and %c_stat, %m_sf
           %sf_ok = i64.eq %sf, %c0
           if %sf_ok {
-            %head_inc = i64.add %cq_head, %c1
-            %new_head = i64.and %head_inc, %c15
-            %wrapped = i64.eq %new_head, %c0
-            %new_phase = i64.xor %cq_phase, %wrapped
-
-            buf.store.u64 %nvme, %c16, %new_head
-            buf.store.u64 %nvme, %c24, %new_phase
-            %cmp0 = buf.load.u64 %nvme, %c48
-            %cmp1 = i64.add %cmp0, %c1
-            buf.store.u64 %nvme, %c48, %cmp1
-
-            buf.store.u64 %io, %c32, %c_cid
-            buf.store.u64 %io, %c40, %new_head
-            buf.store.u64 %io, %c48, %new_phase
             %rc = copy %c0
           } else {
             %rc = copy %e_io_status
