@@ -138,6 +138,25 @@ pub(super) enum ExpectedExprSpec {
         fn_bvar: u64,
         args: Vec<ExpectedExprSpec>,
     },
+    /// Application `def_name args...` whose monomorphic `def` in `ExportDag` is ALSO verified
+    /// to peel `expected_lams` leading lambdas to `expected_body` (e.g., auditing the exact
+    /// ordered `List.cons`/`List.nil` body of `raChildLinkedCallees_<tag>` and `raCallees`).
+    DefApp {
+        def_name: String,
+        args: Vec<ExpectedExprSpec>,
+        expected_lams: usize,
+        expected_body: Box<ExpectedExprSpec>,
+    },
+}
+
+/// Expected shape of a `letE` value expression inside `ExpectedTheoremSpec::StructuredProp`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ExpectedLetSpec {
+    /// Constant-occurrence check (verifies all listed constants occur in the `letE` value).
+    RequiredConsts(Vec<String>),
+    /// Exact structural AST match on the `letE` value expression (`verify_expr_spec`),
+    /// failing closed with `E_RELEASE_THEOREM_SIGNATURE_MISMATCH` on any mismatch.
+    ExactExpr(ExpectedExprSpec),
 }
 
 /// Expected shape of one conjunct in a right-nested `And` conjunction chain inside a theorem body.
@@ -226,7 +245,7 @@ pub(super) enum ExpectedTheoremSpec {
     /// Structured theorem proposition checked directly against the exported `thm.type`:
     /// - `levelParams == []`
     /// - exact leading `forallE` binder sequence (`expected_leading_foralls`)
-    /// - exact `letE` count & required constants in each `letE` value (`expected_let_consts`)
+    /// - exact `letE` count & exact expression or required-const match on each `letE` value (`expected_lets`)
     /// - exact inner `forallE` count (`expected_inner_foralls`)
     /// - exact `Exists` nesting count (`expected_exists_count`)
     /// - exact `And` conjunct chain (`expected_conjuncts`; if empty, body head must match
@@ -235,7 +254,7 @@ pub(super) enum ExpectedTheoremSpec {
     StructuredProp {
         name: String,
         expected_leading_foralls: Vec<ExpectedBinderSpec>,
-        expected_let_consts: Vec<Vec<String>>,
+        expected_lets: Vec<ExpectedLetSpec>,
         expected_inner_foralls: usize,
         expected_exists_count: usize,
         expected_body_head: Option<String>,
@@ -277,7 +296,7 @@ impl ExpectedTheoremSpec {
             | Self::StructuredProp {
                 name,
                 expected_leading_foralls: _,
-                expected_let_consts: _,
+                expected_lets: _,
                 expected_inner_foralls: _,
                 expected_exists_count: _,
                 expected_body_head: _,
@@ -942,6 +961,21 @@ impl ExportDag {
         (vals, id)
     }
 
+    fn peel_lams(&self, mut id: u64) -> (usize, u64) {
+        let mut count = 0usize;
+        for _ in 0..MAX_EXPORT_EXPR_DEPTH {
+            id = self.strip_mdata(id);
+            match self.exprs.get(&id) {
+                Some(ExportExpr::Lam { body }) => {
+                    count += 1;
+                    id = *body;
+                }
+                _ => break,
+            }
+        }
+        (count, id)
+    }
+
     fn peel_exists(&self, mut id: u64) -> (usize, u64) {
         let mut count = 0usize;
         for _ in 0..MAX_EXPORT_EXPR_DEPTH {
@@ -1032,6 +1066,44 @@ impl ExportDag {
         out
     }
 
+    fn is_uint8_type(&self, id: u64) -> bool {
+        self.const_name(id) == Some("UInt8")
+    }
+
+    fn is_list_of_uint8_type(&self, id: u64) -> bool {
+        let (head, args) = self.unfold_app(id);
+        self.const_name(head) == Some("List") && args.len() == 1 && self.is_uint8_type(args[0])
+    }
+
+    fn is_expected_byte_elem_type(&self, id: u64, chunked: bool) -> bool {
+        if chunked {
+            self.is_list_of_uint8_type(id)
+        } else {
+            self.is_uint8_type(id)
+        }
+    }
+
+    fn is_expected_byte_list_type(&self, id: u64, chunked: bool) -> bool {
+        let (head, args) = self.unfold_app(id);
+        self.const_name(head) == Some("List")
+            && args.len() == 1
+            && self.is_expected_byte_elem_type(args[0], chunked)
+    }
+
+    fn is_canonical_byte_list_happend_inst(&self, id: u64, chunked: bool) -> bool {
+        let (inst_head, inst_args) = self.unfold_app(id);
+        if self.const_name(inst_head) != Some("instHAppendOfAppend") || inst_args.len() != 2 {
+            return false;
+        }
+        if !self.is_expected_byte_list_type(inst_args[0], chunked) {
+            return false;
+        }
+        let (app_head, app_args) = self.unfold_app(inst_args[1]);
+        self.const_name(app_head) == Some("List.instAppend")
+            && app_args.len() == 1
+            && self.is_expected_byte_elem_type(app_args[0], chunked)
+    }
+
     fn decode_nat_val(&self, id: u64) -> Option<u64> {
         let id = self.strip_mdata(id);
         match self.exprs.get(&id)? {
@@ -1043,11 +1115,25 @@ impl ExportDag {
                     None
                 }
             }
-            ExportExpr::App { .. } => {
+            ExportExpr::App {
+                fn_id: _,
+                arg_id: _,
+            } => {
                 let (head, args) = self.unfold_app(id);
                 match self.const_name(head) {
-                    Some("OfNat.ofNat") if args.len() == 3 && self.const_name(args[0]) == Some("Nat") => {
-                        self.decode_nat_val(args[1])
+                    Some("OfNat.ofNat")
+                        if args.len() == 3 && self.const_name(args[0]) == Some("Nat") =>
+                    {
+                        let val = self.decode_nat_val(args[1])?;
+                        let (inst_head, inst_args) = self.unfold_app(args[2]);
+                        if self.const_name(inst_head) == Some("instOfNatNat")
+                            && inst_args.len() == 1
+                            && self.decode_nat_val(inst_args[0]) == Some(val)
+                        {
+                            Some(val)
+                        } else {
+                            None
+                        }
                     }
                     Some("Nat.succ") if args.len() == 1 => {
                         self.decode_nat_val(args[0])?.checked_add(1)
@@ -1089,7 +1175,16 @@ impl ExportDag {
                 if args.len() == 3 && self.const_name(args[0]) == Some("UInt8") =>
             {
                 let v = self.decode_nat_val(args[1])?;
-                u8::try_from(v).ok()
+                let byte = u8::try_from(v).ok()?;
+                let (inst_head, inst_args) = self.unfold_app(args[2]);
+                if self.const_name(inst_head) == Some("UInt8.instOfNat")
+                    && inst_args.len() == 1
+                    && self.decode_nat_val(inst_args[0]) == Some(v)
+                {
+                    Some(byte)
+                } else {
+                    None
+                }
             }
             Some("UInt8.ofNat") if args.len() == 1 => {
                 let v = self.decode_nat_val(args[0])?;
@@ -1100,8 +1195,9 @@ impl ExportDag {
     }
 
     /// Iteratively decode a `List UInt8` or `List (List UInt8)` expression (supporting `List.nil`,
-    /// `List.cons`, `List.flatten`, `HAppend.hAppend`, `List.append`, Lean 4.35 `letE`+`BVar`
-    /// balanced list-literal sharing trees, and monomorphic `def` aliases) into raw bytes.
+    /// `List.cons`, `List.flatten`, canonical `HAppend.hAppend`, `List.append`, Lean 4.35
+    /// `letE`+`BVar` balanced list-literal sharing trees, and monomorphic `def` aliases) into raw
+    /// bytes, verifying canonical Lean 4.35 list/typeclass instances fail-closed.
     fn decode_bytes_expr(&self, root: u64, is_chunked_list: bool) -> Result<Vec<u8>, ReleaseDenial> {
         let nil_env = Rc::new(ByteEvalEnv::Nil);
         // Explicit stack of `(expr_id, expect_chunked, lexical_env)` processed left-to-right.
@@ -1145,8 +1241,11 @@ impl ExportDag {
 
             let (head, args) = self.unfold_app(stripped);
             match self.const_name(head) {
-                Some("List.nil") if args.len() == 1 => {}
-                Some("List.cons") if args.len() == 3 => {
+                Some("List.nil")
+                    if args.len() == 1 && self.is_expected_byte_elem_type(args[0], chunked) => {}
+                Some("List.cons")
+                    if args.len() == 3 && self.is_expected_byte_elem_type(args[0], chunked) =>
+                {
                     if chunked {
                         // Tail first so head chunk is popped and decoded first!
                         stack.push((args[2], true, Rc::clone(&env)));
@@ -1155,7 +1254,7 @@ impl ExportDag {
                         let byte = self.decode_uint8_val_in_env(args[1], &env).ok_or_else(|| {
                             ReleaseDenial::new(
                                 "E_RELEASE_EXPORT_BYTES_MISMATCH",
-                                "exported byte-list contains non-literal UInt8 element",
+                                "exported byte-list contains non-literal or non-canonical UInt8 element",
                             )
                         })?;
                         if out.len() >= MAX_DECODED_EXPORT_BYTES {
@@ -1168,15 +1267,25 @@ impl ExportDag {
                         stack.push((args[2], false, env));
                     }
                 }
-                Some("List.flatten") if !chunked && args.len() == 2 => {
+                Some("List.flatten")
+                    if !chunked && args.len() == 2 && self.is_uint8_type(args[0]) =>
+                {
                     stack.push((args[1], true, env));
                 }
-                Some("HAppend.hAppend") if args.len() == 6 => {
+                Some("HAppend.hAppend")
+                    if args.len() == 6
+                        && self.is_expected_byte_list_type(args[0], chunked)
+                        && self.is_expected_byte_list_type(args[1], chunked)
+                        && self.is_expected_byte_list_type(args[2], chunked)
+                        && self.is_canonical_byte_list_happend_inst(args[3], chunked) =>
+                {
                     // Push RHS then LHS so LHS is decoded first!
                     stack.push((args[5], chunked, Rc::clone(&env)));
                     stack.push((args[4], chunked, env));
                 }
-                Some("List.append") if args.len() == 3 => {
+                Some("List.append")
+                    if args.len() == 3 && self.is_expected_byte_elem_type(args[0], chunked) =>
+                {
                     stack.push((args[2], chunked, Rc::clone(&env)));
                     stack.push((args[1], chunked, env));
                 }
@@ -1198,7 +1307,7 @@ impl ExportDag {
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_EXPORT_BYTES_MISMATCH",
                         format!(
-                            "unexpected expression head `{}` while decoding exported byte-list",
+                            "unexpected expression head or non-canonical typeclass instance `{}` while decoding exported byte-list",
                             other.unwrap_or("<non-const>")
                         ),
                     ));
@@ -1411,7 +1520,7 @@ impl ExportDag {
             ExpectedTheoremSpec::StructuredProp {
                 name,
                 expected_leading_foralls,
-                expected_let_consts,
+                expected_lets,
                 expected_inner_foralls,
                 expected_exists_count,
                 expected_body_head,
@@ -1438,30 +1547,46 @@ impl ExportDag {
                 }
 
                 let (let_vals, after_lets) = self.peel_lets(after_foralls);
-                if let_vals.len() != expected_let_consts.len() {
+                if let_vals.len() != expected_lets.len() {
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
                         format!(
                             "theorem `{name}` has {} let-bindings, expected {}",
                             let_vals.len(),
-                            expected_let_consts.len()
+                            expected_lets.len()
                         ),
                     ));
                 }
-                for (idx, (actual_val, req_consts)) in let_vals
-                    .iter()
-                    .zip(expected_let_consts.iter())
-                    .enumerate()
+                for (idx, (actual_val, let_spec)) in
+                    let_vals.iter().zip(expected_lets.iter()).enumerate()
                 {
-                    let found = self.collect_consts(*actual_val);
-                    for req in req_consts {
-                        if !found.contains(req) {
-                            return Err(ReleaseDenial::new(
-                                "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
-                                format!(
-                                    "theorem `{name}` let-binding {idx} omits required constant `{req}`"
-                                ),
-                            ));
+                    match let_spec {
+                        ExpectedLetSpec::RequiredConsts(req_consts) => {
+                            let found = self.collect_consts(*actual_val);
+                            for req in req_consts {
+                                if !found.contains(req) {
+                                    return Err(ReleaseDenial::new(
+                                        "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
+                                        format!(
+                                            "theorem `{name}` let-binding {idx} omits required constant `{req}`"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        ExpectedLetSpec::ExactExpr(expr_spec) => {
+                            self.verify_expr_spec(
+                                name,
+                                &format!("let-binding {idx}"),
+                                *actual_val,
+                                expr_spec,
+                            )
+                            .map_err(|denial| {
+                                ReleaseDenial::new(
+                                    "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
+                                    denial.message,
+                                )
+                            })?;
                         }
                     }
                 }
@@ -1549,7 +1674,10 @@ impl ExportDag {
         let ty_id = self.strip_mdata(actual_ty);
         match spec {
             ExpectedBinderSpec::Arrow { required_consts } => {
-                if !matches!(self.exprs.get(&ty_id), Some(ExportExpr::ForallE { .. })) {
+                if !matches!(
+                    self.exprs.get(&ty_id),
+                    Some(ExportExpr::ForallE { ty: _, body: _ })
+                ) {
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
                         format!("theorem `{thm_name}` binder {idx} is not a function arrow"),
@@ -1632,10 +1760,18 @@ impl ExportDag {
             Some("OfNat.ofNat") if args.len() == 3 => {
                 let (ty_head, ty_args) = self.unfold_app(args[0]);
                 if self.const_name(ty_head) == Some("BitVec") && ty_args.len() == 1 {
-                    Some((
-                        self.decode_nat_val(ty_args[0])?,
-                        self.decode_nat_val(args[1])?,
-                    ))
+                    let width = self.decode_nat_val(ty_args[0])?;
+                    let val = self.decode_nat_val(args[1])?;
+                    let (inst_head, inst_args) = self.unfold_app(args[2]);
+                    if self.const_name(inst_head) == Some("BitVec.instOfNat")
+                        && inst_args.len() == 2
+                        && self.decode_nat_val(inst_args[0]) == Some(width)
+                        && self.decode_nat_val(inst_args[1]) == Some(val)
+                    {
+                        Some((width, val))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -1653,7 +1789,10 @@ impl ExportDag {
                 "Const({})",
                 self.names.get(name).map(String::as_str).unwrap_or("?")
             ),
-            Some(ExportExpr::App { .. }) => {
+            Some(ExportExpr::App {
+                fn_id: _,
+                arg_id: _,
+            }) => {
                 let (head, args) = self.unfold_app(stripped);
                 let h = match self.exprs.get(&head) {
                     Some(ExportExpr::Const { name }) => {
@@ -1664,9 +1803,9 @@ impl ExportDag {
                 };
                 format!("App({h}, arity={})", args.len())
             }
-            Some(ExportExpr::Lam { .. }) => "Lam(...)".to_string(),
-            Some(ExportExpr::ForallE { .. }) => "ForallE(...)".to_string(),
-            Some(ExportExpr::LetE { .. }) => "LetE(...)".to_string(),
+            Some(ExportExpr::Lam { body: _ }) => "Lam(...)".to_string(),
+            Some(ExportExpr::ForallE { ty: _, body: _ }) => "ForallE(...)".to_string(),
+            Some(ExportExpr::LetE { val: _, body: _ }) => "LetE(...)".to_string(),
             Some(ExportExpr::Proj {
                 type_name,
                 idx,
@@ -1677,7 +1816,7 @@ impl ExportDag {
             ),
             Some(ExportExpr::NatVal(s)) => format!("NatVal({s})"),
             Some(ExportExpr::StrVal(s)) => format!("StrVal({s:?})"),
-            Some(ExportExpr::MData { .. }) => "MData".to_string(),
+            Some(ExportExpr::MData { expr: _ }) => "MData".to_string(),
             Some(ExportExpr::Other) | None => "<other>".to_string(),
         }
     }
@@ -1861,6 +2000,73 @@ impl ExportDag {
                     )?;
                 }
                 Ok(())
+            }
+            ExpectedExprSpec::DefApp {
+                def_name,
+                args: exp_args,
+                expected_lams,
+                expected_body,
+            } => {
+                let (head, actual_args) = self.unfold_app(id);
+                if self.const_name(head) != Some(def_name.as_str()) {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: expected DefApp head `{def_name}`, got `{}`",
+                            self.describe_expr_brief(id)
+                        ),
+                    ));
+                }
+                if actual_args.len() != exp_args.len() {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: DefApp `{def_name}` arity {} disagrees with expected {}",
+                            actual_args.len(),
+                            exp_args.len()
+                        ),
+                    ));
+                }
+                for (i, (actual_arg, exp_arg)) in actual_args.iter().zip(exp_args.iter()).enumerate()
+                {
+                    self.verify_expr_spec(
+                        thm_name,
+                        &format!("{context}.{def_name}.arg[{i}]"),
+                        *actual_arg,
+                        exp_arg,
+                    )?;
+                }
+                let def = self.defs.get(def_name).ok_or_else(|| {
+                    ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: leanexport NDJSON omits referenced def `{def_name}`"
+                        ),
+                    )
+                })?;
+                if !def.level_params_empty {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: referenced def `{def_name}` has non-empty universe levelParams"
+                        ),
+                    ));
+                }
+                let (actual_lams, body_id) = self.peel_lams(def.value_expr);
+                if actual_lams != *expected_lams {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: referenced def `{def_name}` has {actual_lams} leading lambdas, expected {expected_lams}"
+                        ),
+                    ));
+                }
+                self.verify_expr_spec(
+                    thm_name,
+                    &format!("{context}.def({def_name}).body"),
+                    body_id,
+                    expected_body,
+                )
             }
         }
     }
@@ -2054,7 +2260,10 @@ impl ExportDag {
                 Ok(())
             }
             ExpectedConjunctSpec::Forall { required_consts } => {
-                if !matches!(self.exprs.get(&conj_id), Some(ExportExpr::ForallE { .. })) {
+                if !matches!(
+                    self.exprs.get(&conj_id),
+                    Some(ExportExpr::ForallE { ty: _, body: _ })
+                ) {
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
                         format!("theorem `{thm_name}` conjunct {idx} is not a `forall` proposition"),
@@ -2367,7 +2576,7 @@ fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
 /// Strict single-line verdict parser for `con-ron --verified --jobs=1`.
 ///
 /// Requires:
-/// - Empty `stderr` (rejects ANY diagnostic output fail-closed)
+/// - Byte-empty `stderr` (`stderr.is_empty()` — rejects ANY byte, including whitespace-only stderr, fail-closed!)
 /// - Exact single `stdout` line matching `con-ron: accepted <N> declarations (--verified)`
 ///   where `<N>` is a strict positive ASCII decimal integer (`N > 0`, no leading zeros or signs)
 /// - Rejects `0`, rejects `(--trusted)`, rejects duplicate verdict lines, rejects extra/malformed
@@ -2376,12 +2585,12 @@ pub(super) fn parse_con_ron_verified_count(
     stdout: &str,
     stderr: &str,
 ) -> Result<usize, ReleaseDenial> {
-    if !stderr.trim().is_empty() {
+    if !stderr.is_empty() {
         return Err(ReleaseDenial::new(
             "E_RELEASE_CON_RON_FAILED",
             format!(
-                "con-ron --verified emitted unexpected stderr diagnostics: {}",
-                stderr.trim()
+                "con-ron --verified emitted non-empty stderr bytes: {:?}",
+                stderr
             ),
         ));
     }
@@ -2907,4 +3116,709 @@ pub(super) fn run_private_dual_kernel_check(
     };
 
     Ok((obs, compiled_olean))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pure-Rust builder for synthetic `leanexport` NDJSON DAGs (zero Nix toolchain required).
+    struct TestExportBuilder {
+        lines: Vec<String>,
+        name_ids: BTreeMap<String, u64>,
+        next_name: u64,
+        next_expr: u64,
+    }
+
+    impl TestExportBuilder {
+        fn new() -> Self {
+            Self {
+                lines: vec![
+                    serde_json::json!({"meta":{"format":{"version":"3.1.0"}}}).to_string(),
+                ],
+                name_ids: BTreeMap::new(),
+                next_name: 1,
+                next_expr: 1,
+            }
+        }
+
+        fn name(&mut self, full: &str) -> u64 {
+            if let Some(&id) = self.name_ids.get(full) {
+                return id;
+            }
+            let mut pre = 0u64;
+            let mut acc = String::new();
+            for part in full.split('.') {
+                if !acc.is_empty() {
+                    acc.push('.');
+                }
+                acc.push_str(part);
+                if let Some(&id) = self.name_ids.get(&acc) {
+                    pre = id;
+                } else {
+                    let id = self.next_name;
+                    self.next_name += 1;
+                    self.lines.push(
+                        serde_json::json!({"in": id, "str": {"pre": pre, "str": part}})
+                            .to_string(),
+                    );
+                    self.name_ids.insert(acc.clone(), id);
+                    pre = id;
+                }
+            }
+            pre
+        }
+
+        fn push_expr(&mut self, val: serde_json::Value) -> u64 {
+            let id = self.next_expr;
+            self.next_expr += 1;
+            let mut obj = val.as_object().expect("expr json object").clone();
+            obj.insert("ie".to_string(), serde_json::json!(id));
+            self.lines.push(serde_json::Value::Object(obj).to_string());
+            id
+        }
+
+        fn c(&mut self, nm: &str) -> u64 {
+            let nid = self.name(nm);
+            self.push_expr(serde_json::json!({"const": {"name": nid, "us": []}}))
+        }
+
+        fn bvar(&mut self, idx: u64) -> u64 {
+            self.push_expr(serde_json::json!({"bvar": idx}))
+        }
+
+        fn nat_raw(&mut self, n: u64) -> u64 {
+            self.push_expr(serde_json::json!({"natVal": n.to_string()}))
+        }
+
+        fn app(&mut self, f: u64, a: u64) -> u64 {
+            self.push_expr(serde_json::json!({"app": {"fn": f, "arg": a}}))
+        }
+
+        fn apps(&mut self, head: u64, args: &[u64]) -> u64 {
+            let mut cur = head;
+            for &a in args {
+                cur = self.app(cur, a);
+            }
+            cur
+        }
+
+        fn forall_e(&mut self, ty: u64, body: u64) -> u64 {
+            self.push_expr(serde_json::json!({"forallE": {"type": ty, "body": body}}))
+        }
+
+        fn lam(&mut self, body: u64) -> u64 {
+            self.push_expr(serde_json::json!({"lam": {"body": body}}))
+        }
+
+        fn let_e(&mut self, val: u64, body: u64) -> u64 {
+            self.push_expr(serde_json::json!({"letE": {"value": val, "body": body}}))
+        }
+
+        fn nat_of_nat(&mut self, n: u64, inst_const: &str, inst_arg: u64) -> u64 {
+            let h = self.c("OfNat.ofNat");
+            let nat_ty = self.c("Nat");
+            let lit = self.nat_raw(n);
+            let ih = self.c(inst_const);
+            let ia = self.nat_raw(inst_arg);
+            let inst = self.app(ih, ia);
+            self.apps(h, &[nat_ty, lit, inst])
+        }
+
+        fn nat_canonical(&mut self, n: u64) -> u64 {
+            self.nat_of_nat(n, "instOfNatNat", n)
+        }
+
+        fn uint8_of_nat(&mut self, b: u64, inst_const: &str, inst_arg: u64) -> u64 {
+            let h = self.c("OfNat.ofNat");
+            let u8_ty = self.c("UInt8");
+            let lit = self.nat_raw(b);
+            let ih = self.c(inst_const);
+            let ia = self.nat_raw(inst_arg);
+            let inst = self.app(ih, ia);
+            self.apps(h, &[u8_ty, lit, inst])
+        }
+
+        fn uint8_canonical(&mut self, b: u8) -> u64 {
+            self.uint8_of_nat(u64::from(b), "UInt8.instOfNat", u64::from(b))
+        }
+
+        fn list_ty(&mut self, elem_ty: u64) -> u64 {
+            let l = self.c("List");
+            self.app(l, elem_ty)
+        }
+
+        fn list_nil(&mut self, elem_ty: u64) -> u64 {
+            let nil = self.c("List.nil");
+            self.app(nil, elem_ty)
+        }
+
+        fn list_cons(&mut self, elem_ty: u64, head: u64, tail: u64) -> u64 {
+            let cons = self.c("List.cons");
+            self.apps(cons, &[elem_ty, head, tail])
+        }
+
+        fn byte_list_canonical(&mut self, bytes: &[u8]) -> u64 {
+            let u8_ty = self.c("UInt8");
+            let mut cur = self.list_nil(u8_ty);
+            for &b in bytes.iter().rev() {
+                let bv = self.uint8_canonical(b);
+                cur = self.list_cons(u8_ty, bv, cur);
+            }
+            cur
+        }
+
+        fn def_decl(&mut self, name: &str, value_expr: u64) {
+            let nid = self.name(name);
+            self.lines.push(
+                serde_json::json!({"def": {"name": nid, "levelParams": [], "value": value_expr}})
+                    .to_string(),
+            );
+        }
+
+        fn thm_decl(&mut self, name: &str, type_expr: u64) {
+            let nid = self.name(name);
+            self.lines.push(
+                serde_json::json!({"thm": {"name": nid, "levelParams": [], "type": type_expr}})
+                    .to_string(),
+            );
+        }
+
+        fn finish(&self) -> Vec<u8> {
+            format!("{}\n", self.lines.join("\n")).into_bytes()
+        }
+    }
+
+    #[test]
+    fn con_ron_rejects_whitespace_only_stderr_fail_closed() {
+        let valid_stdout = "con-ron: accepted 17 declarations (--verified)\n";
+        assert_eq!(
+            parse_con_ron_verified_count(valid_stdout, "").expect("byte-empty stderr must pass"),
+            17
+        );
+        for ws_stderr in [" ", "\n", " \n", "\t", "\r\n", "   \t\n"] {
+            let err = parse_con_ron_verified_count(valid_stdout, ws_stderr)
+                .expect_err("whitespace-only stderr MUST be rejected fail-closed");
+            assert_eq!(
+                err.code, "E_RELEASE_CON_RON_FAILED",
+                "stderr={ws_stderr:?} returned unexpected code {}",
+                err.code
+            );
+        }
+    }
+
+    #[test]
+    fn export_dag_let_binding_exact_expr_rejects_mutated_child_swapped_child_and_wrong_stack_bound()
+    {
+        let build_case = |child_fn_name: &str,
+                          child_off: u64,
+                          swap_child_list: bool,
+                          drop_child: bool,
+                          mapper_name: &str,
+                          stack_fn_name: &str,
+                          stack_prog_name: &str|
+         -> Vec<u8> {
+            let mut b = TestExportBuilder::new();
+            let linked_callee_ty = b.c("X86_64CallLinkSem.LinkedCallee");
+            let link_entry_ty = b.c("X86_64CallLinkSem.LinkEntry");
+
+            // Build `Mod.raChildLinkedCallees_0` as 3 leading lambdas over an ordered `List.cons`/`List.nil` list!
+            let gc_a_fn = b.c("ModA.swCallee");
+            let gc_a_off = b.nat_canonical(160);
+            let bv2 = b.bvar(2);
+            let bv1 = b.bvar(1);
+            let bv0 = b.bvar(0);
+            let gc_a_call = b.apps(gc_a_fn, &[gc_a_off, bv2, bv1, bv0]);
+            let linked_proj = b.c("X86_64StoreWorldSem.StoreWorldCallee.linked");
+            let elem_a = b.app(linked_proj, gc_a_call);
+
+            let gc_b_fn = b.c("ModB.swCallee");
+            let gc_b_off = b.nat_canonical(240);
+            let gc_b_call = b.apps(gc_b_fn, &[gc_b_off, bv2, bv1, bv0]);
+            let elem_b = b.app(linked_proj, gc_b_call);
+
+            let nil = b.list_nil(linked_callee_ty);
+            let list_body = if drop_child {
+                b.list_cons(linked_callee_ty, elem_a, nil)
+            } else if swap_child_list {
+                let tail = b.list_cons(linked_callee_ty, elem_a, nil);
+                b.list_cons(linked_callee_ty, elem_b, tail)
+            } else {
+                let tail = b.list_cons(linked_callee_ty, elem_b, nil);
+                b.list_cons(linked_callee_ty, elem_a, tail)
+            };
+            let l1 = b.lam(list_body);
+            let l2 = b.lam(l1);
+            let l3 = b.lam(l2);
+            b.def_decl("Mod.raChildLinkedCallees_0", l3);
+
+            // 4 let-bindings inside `Mod.sw_ra_callee_binding_0`:
+            // Let 0: swc := <child_fn_name> <child_off> BVar(2) BVar(1) BVar(0)
+            let cf = b.c(child_fn_name);
+            let co = b.nat_canonical(child_off);
+            let let0 = b.apps(cf, &[co, bv2, bv1, bv0]);
+
+            // Let 1: childCallees := Mod.raChildLinkedCallees_0 BVar(3) BVar(2) BVar(1)
+            let bv3 = b.bvar(3);
+            let cl_def = b.c("Mod.raChildLinkedCallees_0");
+            let let1 = b.apps(cl_def, &[bv3, bv2, bv1]);
+
+            // Let 2: childLinkTable := List.map LinkedCallee LinkEntry <mapper_name> BVar(0)
+            let map_c = b.c("List.map");
+            let mapper_c = b.c(mapper_name);
+            let let2 = b.apps(map_c, &[linked_callee_ty, link_entry_ty, mapper_c, bv0]);
+
+            // Let 3: childStackLim := <stack_fn_name> <stack_prog_name> BVar(0)
+            let stack_fn_c = b.c(stack_fn_name);
+            let stack_prog_c = b.c(stack_prog_name);
+            let let3 = b.apps(stack_fn_c, &[stack_prog_c, bv0]);
+
+            // Trivial Eq body referencing True (we are testing the 4 let-bindings directly)
+            let true_c = b.c("True");
+            let e3 = b.let_e(let3, true_c);
+            let e2 = b.let_e(let2, e3);
+            let e1 = b.let_e(let1, e2);
+            let e0 = b.let_e(let0, e1);
+
+            // 3 leading arrow binders: ymmInit, zmmHiInit, kInit
+            let ymm_reg = b.c("X86_64Avx2Sem.YmmReg");
+            let ymm = b.c("X86_64Avx2Sem.Ymm");
+            let k_reg = b.c("X86_64Avx2Sem.KReg");
+            let bv_c = b.c("BitVec");
+            let n256 = b.nat_canonical(256);
+            let n64 = b.nat_canonical(64);
+            let bv256 = b.app(bv_c, n256);
+            let bv64 = b.app(bv_c, n64);
+            let arr0 = b.forall_e(ymm_reg, ymm);
+            let arr1 = b.forall_e(ymm_reg, bv256);
+            let arr2 = b.forall_e(k_reg, bv64);
+
+            let f2 = b.forall_e(arr2, e0);
+            let f1 = b.forall_e(arr1, f2);
+            let f0 = b.forall_e(arr0, f1);
+            b.thm_decl("Mod.sw_ra_callee_binding_0", f0);
+            b.finish()
+        };
+
+        let elem_spec = |fn_name: &str, off: u64| ExpectedExprSpec::App {
+            head_const: "X86_64StoreWorldSem.StoreWorldCallee.linked".to_string(),
+            exact_arity: Some(1),
+            tail_args: vec![ExpectedExprSpec::App {
+                head_const: fn_name.to_string(),
+                exact_arity: Some(4),
+                tail_args: vec![
+                    ExpectedExprSpec::NatLit(off),
+                    ExpectedExprSpec::BVar(2),
+                    ExpectedExprSpec::BVar(1),
+                    ExpectedExprSpec::BVar(0),
+                ],
+                required_consts: Vec::new(),
+            }],
+            required_consts: Vec::new(),
+        };
+        let expected_list = ExpectedExprSpec::App {
+            head_const: "List.cons".to_string(),
+            exact_arity: Some(3),
+            tail_args: vec![
+                ExpectedExprSpec::Const("X86_64CallLinkSem.LinkedCallee".to_string()),
+                elem_spec("ModA.swCallee", 160),
+                ExpectedExprSpec::App {
+                    head_const: "List.cons".to_string(),
+                    exact_arity: Some(3),
+                    tail_args: vec![
+                        ExpectedExprSpec::Const("X86_64CallLinkSem.LinkedCallee".to_string()),
+                        elem_spec("ModB.swCallee", 240),
+                        ExpectedExprSpec::App {
+                            head_const: "List.nil".to_string(),
+                            exact_arity: Some(1),
+                            tail_args: vec![ExpectedExprSpec::Const(
+                                "X86_64CallLinkSem.LinkedCallee".to_string(),
+                            )],
+                            required_consts: Vec::new(),
+                        },
+                    ],
+                    required_consts: Vec::new(),
+                },
+            ],
+            required_consts: Vec::new(),
+        };
+
+        let spec = ExpectedTheoremSpec::StructuredProp {
+            name: "Mod.sw_ra_callee_binding_0".to_string(),
+            expected_leading_foralls: vec![
+                ExpectedBinderSpec::Arrow {
+                    required_consts: vec![
+                        "X86_64Avx2Sem.YmmReg".to_string(),
+                        "X86_64Avx2Sem.Ymm".to_string(),
+                    ],
+                },
+                ExpectedBinderSpec::Arrow {
+                    required_consts: vec![
+                        "X86_64Avx2Sem.YmmReg".to_string(),
+                        "BitVec".to_string(),
+                    ],
+                },
+                ExpectedBinderSpec::Arrow {
+                    required_consts: vec![
+                        "X86_64Avx2Sem.KReg".to_string(),
+                        "BitVec".to_string(),
+                    ],
+                },
+            ],
+            expected_lets: vec![
+                ExpectedLetSpec::ExactExpr(ExpectedExprSpec::App {
+                    head_const: "ChildMod.swCallee".to_string(),
+                    exact_arity: Some(4),
+                    tail_args: vec![
+                        ExpectedExprSpec::NatLit(96),
+                        ExpectedExprSpec::BVar(2),
+                        ExpectedExprSpec::BVar(1),
+                        ExpectedExprSpec::BVar(0),
+                    ],
+                    required_consts: Vec::new(),
+                }),
+                ExpectedLetSpec::ExactExpr(ExpectedExprSpec::DefApp {
+                    def_name: "Mod.raChildLinkedCallees_0".to_string(),
+                    args: vec![
+                        ExpectedExprSpec::BVar(3),
+                        ExpectedExprSpec::BVar(2),
+                        ExpectedExprSpec::BVar(1),
+                    ],
+                    expected_lams: 3,
+                    expected_body: Box::new(expected_list),
+                }),
+                ExpectedLetSpec::ExactExpr(ExpectedExprSpec::App {
+                    head_const: "List.map".to_string(),
+                    exact_arity: Some(4),
+                    tail_args: vec![
+                        ExpectedExprSpec::Const("X86_64CallLinkSem.LinkedCallee".to_string()),
+                        ExpectedExprSpec::Const("X86_64CallLinkSem.LinkEntry".to_string()),
+                        ExpectedExprSpec::Const(
+                            "X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string(),
+                        ),
+                        ExpectedExprSpec::BVar(0),
+                    ],
+                    required_consts: Vec::new(),
+                }),
+                ExpectedLetSpec::ExactExpr(ExpectedExprSpec::App {
+                    head_const: "X86_64StoreWorldSem.swStaticStackBound".to_string(),
+                    exact_arity: Some(2),
+                    tail_args: vec![
+                        ExpectedExprSpec::Const("Mod.raChildProg_0".to_string()),
+                        ExpectedExprSpec::BVar(0),
+                    ],
+                    required_consts: Vec::new(),
+                }),
+            ],
+            expected_inner_foralls: 0,
+            expected_exists_count: 0,
+            expected_body_head: Some("True".to_string()),
+            expected_conjuncts: Vec::new(),
+            required_consts_anywhere: Vec::new(),
+        };
+
+        // Positive control MUST PASS!
+        let good = build_case(
+            "ChildMod.swCallee",
+            96,
+            false,
+            false,
+            "X86_64CallLinkSem.LinkedCallee.toLinkEntry",
+            "X86_64StoreWorldSem.swStaticStackBound",
+            "Mod.raChildProg_0",
+        );
+        inspect_and_verify_export_ndjson(&good, std::slice::from_ref(&spec), &[])
+            .expect("exact 4-let positive control must pass");
+
+        // Negative controls: EVERY mutation inside any of the 4 letE bindings MUST fail with E_RELEASE_THEOREM_SIGNATURE_MISMATCH!
+        let bad_cases = [
+            (
+                "swapped child constructor in let 0",
+                build_case(
+                    "EvilMod.swCallee",
+                    96,
+                    false,
+                    false,
+                    "X86_64CallLinkSem.LinkedCallee.toLinkEntry",
+                    "X86_64StoreWorldSem.swStaticStackBound",
+                    "Mod.raChildProg_0",
+                ),
+            ),
+            (
+                "wrong target offset in let 0",
+                build_case(
+                    "ChildMod.swCallee",
+                    128,
+                    false,
+                    false,
+                    "X86_64CallLinkSem.LinkedCallee.toLinkEntry",
+                    "X86_64StoreWorldSem.swStaticStackBound",
+                    "Mod.raChildProg_0",
+                ),
+            ),
+            (
+                "swapped child order in let 1 DefApp List.cons",
+                build_case(
+                    "ChildMod.swCallee",
+                    96,
+                    true,
+                    false,
+                    "X86_64CallLinkSem.LinkedCallee.toLinkEntry",
+                    "X86_64StoreWorldSem.swStaticStackBound",
+                    "Mod.raChildProg_0",
+                ),
+            ),
+            (
+                "dropped child in let 1 DefApp List.cons",
+                build_case(
+                    "ChildMod.swCallee",
+                    96,
+                    false,
+                    true,
+                    "X86_64CallLinkSem.LinkedCallee.toLinkEntry",
+                    "X86_64StoreWorldSem.swStaticStackBound",
+                    "Mod.raChildProg_0",
+                ),
+            ),
+            (
+                "wrong mapper fn in let 2",
+                build_case(
+                    "ChildMod.swCallee",
+                    96,
+                    false,
+                    false,
+                    "Evil.toLinkEntry",
+                    "X86_64StoreWorldSem.swStaticStackBound",
+                    "Mod.raChildProg_0",
+                ),
+            ),
+            (
+                "wrong stack bound fn in let 3",
+                build_case(
+                    "ChildMod.swCallee",
+                    96,
+                    false,
+                    false,
+                    "X86_64CallLinkSem.LinkedCallee.toLinkEntry",
+                    "Evil.fakeStackBound",
+                    "Mod.raChildProg_0",
+                ),
+            ),
+            (
+                "wrong child prog in let 3",
+                build_case(
+                    "ChildMod.swCallee",
+                    96,
+                    false,
+                    false,
+                    "X86_64CallLinkSem.LinkedCallee.toLinkEntry",
+                    "X86_64StoreWorldSem.swStaticStackBound",
+                    "Mod.raChildProg_1",
+                ),
+            ),
+        ];
+
+        for (label, bytes) in bad_cases {
+            let err = inspect_and_verify_export_ndjson(&bytes, std::slice::from_ref(&spec), &[])
+                .expect_err(&format!("case `{label}` MUST fail closed"));
+            assert_eq!(
+                err.code, "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
+                "case `{label}` returned unexpected code {}: {}",
+                err.code, err.message
+            );
+        }
+    }
+
+    #[test]
+    fn export_dag_rejects_forged_ofnat_and_happend_typeclass_instances() {
+        // 1. Canonical `OfNat.ofNat` (Nat, UInt8, BitVec) + canonical `HAppend.hAppend` positive control!
+        {
+            let mut b = TestExportBuilder::new();
+            let lhs = b.byte_list_canonical(&[0x48, 0x89]);
+            let rhs = b.byte_list_canonical(&[0xc3]);
+            let u8_ty = b.c("UInt8");
+            let list_u8 = b.list_ty(u8_ty);
+            let list_inst_c = b.c("List.instAppend");
+            let list_inst = b.app(list_inst_c, u8_ty);
+            let happ_inst_c = b.c("instHAppendOfAppend");
+            let happ_inst = b.apps(happ_inst_c, &[list_u8, list_inst]);
+            let happ_c = b.c("HAppend.hAppend");
+            let joined = b.apps(happ_c, &[list_u8, list_u8, list_u8, happ_inst, lhs, rhs]);
+            b.def_decl("Mod.goodBytes", joined);
+
+            // Theorem with canonical Nat & BitVec OfNat literals
+            let eq = b.c("Eq");
+            let nat_ty = b.c("Nat");
+            let n42 = b.nat_canonical(42);
+            let bv_c = b.c("BitVec");
+            let w64 = b.nat_canonical(64);
+            let bv64_ty = b.app(bv_c, w64);
+            let bv_inst_c = b.c("BitVec.instOfNat");
+            let w64_i = b.nat_canonical(64);
+            let v7_i = b.nat_raw(7);
+            let bv_inst = b.apps(bv_inst_c, &[w64_i, v7_i]);
+            let of_nat_c = b.c("OfNat.ofNat");
+            let v7 = b.nat_raw(7);
+            let bv7 = b.apps(of_nat_c, &[bv64_ty, v7, bv_inst]);
+            let thm_nat = b.apps(eq, &[nat_ty, n42, n42]);
+            let thm_bv = b.apps(eq, &[bv64_ty, bv7, bv7]);
+            b.thm_decl("Mod.goodNat", thm_nat);
+            b.thm_decl("Mod.goodBv", thm_bv);
+
+            let ndjson = b.finish();
+            inspect_and_verify_export_ndjson(
+                &ndjson,
+                &[
+                    ExpectedTheoremSpec::ExactEqExpr {
+                        name: "Mod.goodNat".to_string(),
+                        ty_head_const: "Nat".to_string(),
+                        lhs: ExpectedExprSpec::NatLit(42),
+                        rhs: ExpectedExprSpec::NatLit(42),
+                    },
+                    ExpectedTheoremSpec::ExactEqExpr {
+                        name: "Mod.goodBv".to_string(),
+                        ty_head_const: "BitVec".to_string(),
+                        lhs: ExpectedExprSpec::BitVecLit { width: 64, val: 7 },
+                        rhs: ExpectedExprSpec::BitVecLit { width: 64, val: 7 },
+                    },
+                ],
+                &[ExpectedByteDefSpec {
+                    def_name: "Mod.goodBytes".to_string(),
+                    is_chunked_list: false,
+                    expected_bytes: vec![0x48, 0x89, 0xc3],
+                }],
+            )
+            .expect("canonical OfNat and HAppend instances must pass");
+        }
+
+        // 2. Forged `OfNat.ofNat Nat` instance (`Evil.instOfNatNat` or mismatched value arg)!
+        for (label, inst_const, inst_arg) in [
+            ("forged Nat OfNat instance", "Evil.instOfNatNat", 42),
+            ("mismatched instOfNatNat arg", "instOfNatNat", 0),
+        ] {
+            let mut b = TestExportBuilder::new();
+            let eq = b.c("Eq");
+            let nat_ty = b.c("Nat");
+            let forged_n = b.nat_of_nat(42, inst_const, inst_arg);
+            let good_n = b.nat_canonical(42);
+            let thm_ty = b.apps(eq, &[nat_ty, forged_n, good_n]);
+            b.thm_decl("Mod.badNat", thm_ty);
+            let err = inspect_and_verify_export_ndjson(
+                &b.finish(),
+                &[ExpectedTheoremSpec::ExactEqExpr {
+                    name: "Mod.badNat".to_string(),
+                    ty_head_const: "Nat".to_string(),
+                    lhs: ExpectedExprSpec::NatLit(42),
+                    rhs: ExpectedExprSpec::NatLit(42),
+                }],
+                &[],
+            )
+            .expect_err(&format!("case `{label}` MUST fail closed"));
+            assert_eq!(err.code, "E_RELEASE_THEOREM_TYPE_MISMATCH");
+        }
+
+        // 3. Forged `OfNat.ofNat UInt8` instance (`Evil.instOfNatUInt8` or mismatched value arg)!
+        for (label, inst_const, inst_arg) in [
+            ("forged UInt8 OfNat instance", "Evil.instOfNatUInt8", 0x90),
+            ("mismatched UInt8.instOfNat arg", "UInt8.instOfNat", 0x00),
+        ] {
+            let mut b = TestExportBuilder::new();
+            let u8_ty = b.c("UInt8");
+            let nil = b.list_nil(u8_ty);
+            let forged_byte = b.uint8_of_nat(0x90, inst_const, inst_arg);
+            let list = b.list_cons(u8_ty, forged_byte, nil);
+            b.def_decl("Mod.badBytes", list);
+            let true_c = b.c("True");
+            b.thm_decl("Mod.okThm", true_c);
+            let err = inspect_and_verify_export_ndjson(
+                &b.finish(),
+                &[ExpectedTheoremSpec::ExactConstApp {
+                    name: "Mod.okThm".to_string(),
+                    head_const: "True".to_string(),
+                    arg_consts: Vec::new(),
+                }],
+                &[ExpectedByteDefSpec {
+                    def_name: "Mod.badBytes".to_string(),
+                    is_chunked_list: false,
+                    expected_bytes: vec![0x90],
+                }],
+            )
+            .expect_err(&format!("case `{label}` MUST fail closed"));
+            assert_eq!(err.code, "E_RELEASE_EXPORT_BYTES_MISMATCH");
+        }
+
+        // 4. Forged `OfNat.ofNat (BitVec 64)` instance!
+        {
+            let mut b = TestExportBuilder::new();
+            let eq = b.c("Eq");
+            let bv_c = b.c("BitVec");
+            let w64 = b.nat_canonical(64);
+            let bv64_ty = b.app(bv_c, w64);
+            let evil_inst_c = b.c("Evil.instOfNatBitVec");
+            let w64_i = b.nat_canonical(64);
+            let v7_i = b.nat_raw(7);
+            let evil_inst = b.apps(evil_inst_c, &[w64_i, v7_i]);
+            let of_nat_c = b.c("OfNat.ofNat");
+            let v7 = b.nat_raw(7);
+            let forged_bv = b.apps(of_nat_c, &[bv64_ty, v7, evil_inst]);
+            let thm_ty = b.apps(eq, &[bv64_ty, forged_bv, forged_bv]);
+            b.thm_decl("Mod.badBv", thm_ty);
+            let err = inspect_and_verify_export_ndjson(
+                &b.finish(),
+                &[ExpectedTheoremSpec::ExactEqExpr {
+                    name: "Mod.badBv".to_string(),
+                    ty_head_const: "BitVec".to_string(),
+                    lhs: ExpectedExprSpec::BitVecLit { width: 64, val: 7 },
+                    rhs: ExpectedExprSpec::BitVecLit { width: 64, val: 7 },
+                }],
+                &[],
+            )
+            .expect_err("forged BitVec OfNat instance MUST fail closed");
+            assert_eq!(err.code, "E_RELEASE_THEOREM_TYPE_MISMATCH");
+        }
+
+        // 5. Forged `HAppend.hAppend` outer or inner `Append` typeclass instance!
+        for (label, outer_inst, inner_inst) in [
+            (
+                "forged outer HAppend instance",
+                "Evil.instHAppend",
+                "List.instAppend",
+            ),
+            (
+                "forged inner List.instAppend instance",
+                "instHAppendOfAppend",
+                "Evil.instAppend",
+            ),
+        ] {
+            let mut b = TestExportBuilder::new();
+            let lhs = b.byte_list_canonical(&[0x48, 0x89]);
+            let rhs = b.byte_list_canonical(&[0xc3]);
+            let u8_ty = b.c("UInt8");
+            let list_u8 = b.list_ty(u8_ty);
+            let inner_c = b.c(inner_inst);
+            let inner = b.app(inner_c, u8_ty);
+            let outer_c = b.c(outer_inst);
+            let outer = b.apps(outer_c, &[list_u8, inner]);
+            let happ_c = b.c("HAppend.hAppend");
+            let forged_append = b.apps(happ_c, &[list_u8, list_u8, list_u8, outer, lhs, rhs]);
+            b.def_decl("Mod.badAppend", forged_append);
+            let true_c = b.c("True");
+            b.thm_decl("Mod.okThm", true_c);
+            let err = inspect_and_verify_export_ndjson(
+                &b.finish(),
+                &[ExpectedTheoremSpec::ExactConstApp {
+                    name: "Mod.okThm".to_string(),
+                    head_const: "True".to_string(),
+                    arg_consts: Vec::new(),
+                }],
+                &[ExpectedByteDefSpec {
+                    def_name: "Mod.badAppend".to_string(),
+                    is_chunked_list: false,
+                    expected_bytes: vec![0x48, 0x89, 0xc3],
+                }],
+            )
+            .expect_err(&format!("case `{label}` MUST fail closed"));
+            assert_eq!(err.code, "E_RELEASE_EXPORT_BYTES_MISMATCH");
+        }
+    }
 }

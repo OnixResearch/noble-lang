@@ -1050,12 +1050,21 @@ fn dispatch_verify_store_world_regalloc_pcc(rest: &[String]) {
         trust,
     };
     match run_verify_store_world_regalloc_pcc(&rargs) {
-        Ok(receipt) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&receipt).unwrap_or_default()
-            );
-        }
+        Ok(receipt) => match serde_json::to_string_pretty(&receipt) {
+            Ok(json) => println!("{json}"),
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "verified": false,
+                        "error_code": "E_SERIALIZE",
+                        "error": format!("failed serializing verify-store-world-regalloc-pcc receipt: {err}")
+                    })
+                );
+                std::process::exit(1);
+            }
+        },
         Err(err) => {
             println!(
                 "{}",

@@ -52,7 +52,8 @@ use crate::pcc_store_world::{
 };
 use crate::pcc_store_world_regalloc::{
     render_regalloc_linked_pcc_lean_module, render_regalloc_pcc_lean_module,
-    validate_and_build_consumer_plan_and_prog, RegallocAllocMapInput, ValidatedLinkedRegallocPlan,
+    validate_and_build_consumer_plan_and_prog, RegallocAllocMapInput, RenderedDirectCalleeMeta,
+    RenderedTransitiveChildMeta, ValidatedLinkedRegallocPlan,
     DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS, PCC_REGALLOC_STMT_DOMAIN,
 };
 
@@ -62,8 +63,8 @@ use super::custody::{
 };
 use super::runner::{
     run_private_dual_kernel_check, DualKernelObservation, ExpectedBinderSpec,
-    ExpectedByteDefSpec, ExpectedConjunctSpec, ExpectedExprSpec, ExpectedTheoremSpec,
-    LeanFailureFamily, ReleaseRunRequest,
+    ExpectedByteDefSpec, ExpectedConjunctSpec, ExpectedExprSpec, ExpectedLetSpec,
+    ExpectedTheoremSpec, LeanFailureFamily, ReleaseRunRequest,
 };
 
 static CHECKER_SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -773,7 +774,7 @@ impl<'a> BoundObligation<'a> {
                         ],
                     },
                 ],
-                expected_let_consts: Vec::new(),
+                expected_lets: Vec::new(),
                 expected_inner_foralls: 0,
                 expected_exists_count: 0,
                 expected_body_head: Some("X86_64CallLinkSem.CalleeFramePreserving".to_string()),
@@ -811,7 +812,7 @@ impl<'a> BoundObligation<'a> {
                         ],
                     },
                 ],
-                expected_let_consts: Vec::new(),
+                expected_lets: Vec::new(),
                 expected_inner_foralls: 0,
                 expected_exists_count: 0,
                 expected_body_head: Some("X86_64CallLinkSem.CalleeResourceSound".to_string()),
@@ -831,11 +832,18 @@ impl<'a> BoundObligation<'a> {
             expected_bytes: linked_image_bytes.to_vec(),
         }];
 
-        let parsed_imports_self = parsed.callees.iter().any(|c| {
-            matches!(
-                &c.origin,
-                CalleeOrigin::CertifiedCaller { lean_module, .. } if lean_module == &mod_name
-            )
+        let parsed_imports_self = parsed.callees.iter().any(|c| match &c.origin {
+            CalleeOrigin::CertifiedCaller {
+                depth: _,
+                lean_module,
+                lean_linked_callee_fn: _,
+                lean_frame_theorem: _,
+                lean_resource_theorem: _,
+                olean_dir: _,
+                olean_blake3: _,
+                parsed_fn: _,
+            } => lean_module == &mod_name,
+            CalleeOrigin::Builtin { kind: _ } => false,
         });
         let extra_staged_callees: Vec<(String, Vec<u8>)> = admitted_callees
             .iter()
@@ -1092,7 +1100,7 @@ impl<'a> BoundObligation<'a> {
             expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
                 name: frame_thm.clone(),
                 expected_leading_foralls: sw_lifted_four_binders(),
-                expected_let_consts: Vec::new(),
+                expected_lets: Vec::new(),
                 expected_inner_foralls: 0,
                 expected_exists_count: 0,
                 expected_body_head: Some("X86_64CallLinkSem.CalleeFramePreserving".to_string()),
@@ -1105,7 +1113,7 @@ impl<'a> BoundObligation<'a> {
             expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
                 name: res_thm.clone(),
                 expected_leading_foralls: sw_lifted_four_binders(),
-                expected_let_consts: Vec::new(),
+                expected_lets: Vec::new(),
                 expected_inner_foralls: 0,
                 expected_exists_count: 0,
                 expected_body_head: Some("X86_64CallLinkSem.CalleeResourceSound".to_string()),
@@ -1118,7 +1126,7 @@ impl<'a> BoundObligation<'a> {
             expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
                 name: contract_thm.clone(),
                 expected_leading_foralls: sw_lifted_four_binders(),
-                expected_let_consts: vec![vec![fn_ident]],
+                expected_lets: vec![ExpectedLetSpec::RequiredConsts(vec![fn_ident])],
                 expected_inner_foralls: 0,
                 expected_exists_count: 0,
                 expected_body_head: None,
@@ -1171,13 +1179,23 @@ impl<'a> BoundObligation<'a> {
                             ],
                         },
                     ],
-                    expected_let_consts: vec![
-                        vec![],
-                        vec!["X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string()],
-                        vec!["X86_64StoreWorldSem.storeWorldToCalleeContract".to_string()],
-                        vec!["X86_64StoreWorldSem.swStaticStackBound".to_string()],
-                        vec!["X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn".to_string()],
-                        vec!["X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn".to_string()],
+                    expected_lets: vec![
+                        ExpectedLetSpec::RequiredConsts(vec![]),
+                        ExpectedLetSpec::RequiredConsts(vec![
+                            "X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string(),
+                        ]),
+                        ExpectedLetSpec::RequiredConsts(vec![
+                            "X86_64StoreWorldSem.storeWorldToCalleeContract".to_string(),
+                        ]),
+                        ExpectedLetSpec::RequiredConsts(vec![
+                            "X86_64StoreWorldSem.swStaticStackBound".to_string(),
+                        ]),
+                        ExpectedLetSpec::RequiredConsts(vec![
+                            "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn".to_string(),
+                        ]),
+                        ExpectedLetSpec::RequiredConsts(vec![
+                            "X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn".to_string(),
+                        ]),
                     ],
                     expected_inner_foralls: 0,
                     expected_exists_count: 0,
@@ -1235,11 +1253,15 @@ impl<'a> BoundObligation<'a> {
                             ],
                         },
                     ],
-                    expected_let_consts: vec![
-                        vec![],
-                        vec![],
-                        vec!["X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string()],
-                        vec!["X86_64StoreWorldSem.swStaticStackBound".to_string()],
+                    expected_lets: vec![
+                        ExpectedLetSpec::RequiredConsts(vec![]),
+                        ExpectedLetSpec::RequiredConsts(vec![]),
+                        ExpectedLetSpec::RequiredConsts(vec![
+                            "X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string(),
+                        ]),
+                        ExpectedLetSpec::RequiredConsts(vec![
+                            "X86_64StoreWorldSem.swStaticStackBound".to_string(),
+                        ]),
                     ],
                     expected_inner_foralls: 0,
                     expected_exists_count: 0,
@@ -1747,7 +1769,7 @@ impl<'a> BoundObligation<'a> {
                         ],
                     },
                 ],
-                expected_let_consts: Vec::new(),
+                expected_lets: Vec::new(),
                 expected_inner_foralls: 0,
                 expected_exists_count: 2,
                 expected_body_head: None,
@@ -2001,12 +2023,175 @@ impl<'a> BoundObligation<'a> {
             expected_bytes: elf_text_bytes.to_vec(),
         }];
 
+        let build_expected_child_linked_callees_list =
+            |children: &[RenderedTransitiveChildMeta]| -> ExpectedExprSpec {
+                let mut cur = ExpectedExprSpec::App {
+                    head_const: "List.nil".to_string(),
+                    exact_arity: Some(1),
+                    tail_args: vec![ExpectedExprSpec::Const(
+                        "X86_64CallLinkSem.LinkedCallee".to_string(),
+                    )],
+                    required_consts: Vec::new(),
+                };
+                for child in children.iter().rev() {
+                    let elem = match child {
+                        RenderedTransitiveChildMeta::StoreWorld {
+                            lean_callee_fn,
+                            target_offset,
+                        } => ExpectedExprSpec::App {
+                            head_const: "X86_64StoreWorldSem.StoreWorldCallee.linked".to_string(),
+                            exact_arity: Some(1),
+                            tail_args: vec![ExpectedExprSpec::App {
+                                head_const: lean_callee_fn.clone(),
+                                exact_arity: Some(4),
+                                tail_args: vec![
+                                    ExpectedExprSpec::NatLit(*target_offset as u64),
+                                    ExpectedExprSpec::BVar(2),
+                                    ExpectedExprSpec::BVar(1),
+                                    ExpectedExprSpec::BVar(0),
+                                ],
+                                required_consts: Vec::new(),
+                            }],
+                            required_consts: Vec::new(),
+                        },
+                        RenderedTransitiveChildMeta::BuiltinFnv1a {
+                            target_offset,
+                            raw_text_blake3,
+                        } => ExpectedExprSpec::App {
+                            head_const: "X86_64CallLinkSem.LinkedCallee.mk".to_string(),
+                            exact_arity: Some(6),
+                            tail_args: vec![
+                                ExpectedExprSpec::NatLit(*target_offset as u64),
+                                ExpectedExprSpec::App {
+                                    head_const: "X86_64CallLinkSem.fnv1aHashU8Contract".to_string(),
+                                    exact_arity: Some(1),
+                                    tail_args: vec![ExpectedExprSpec::StrLit(
+                                        raw_text_blake3.clone(),
+                                    )],
+                                    required_consts: Vec::new(),
+                                },
+                                ExpectedExprSpec::Const(
+                                    "X86_64Fnv1aSem.fnv1aHashU8Bytes".to_string(),
+                                ),
+                                ExpectedExprSpec::Const(
+                                    "X86_64CallLinkSem.execFnv1aCallee".to_string(),
+                                ),
+                                ExpectedExprSpec::Const(
+                                    "X86_64CallLinkSem.execFnv1aPeakStack".to_string(),
+                                ),
+                                ExpectedExprSpec::App {
+                                    head_const: "X86_64CallLinkSem.fnv1a_hash_u8_callee_sound"
+                                        .to_string(),
+                                    exact_arity: Some(1),
+                                    tail_args: vec![ExpectedExprSpec::StrLit(
+                                        raw_text_blake3.clone(),
+                                    )],
+                                    required_consts: Vec::new(),
+                                },
+                            ],
+                            required_consts: Vec::new(),
+                        },
+                    };
+                    cur = ExpectedExprSpec::App {
+                        head_const: "List.cons".to_string(),
+                        exact_arity: Some(3),
+                        tail_args: vec![
+                            ExpectedExprSpec::Const("X86_64CallLinkSem.LinkedCallee".to_string()),
+                            elem,
+                            cur,
+                        ],
+                        required_consts: Vec::new(),
+                    };
+                }
+                cur
+            };
+
+        let expected_ra_callees_list = {
+            let mut cur = ExpectedExprSpec::App {
+                head_const: "List.nil".to_string(),
+                exact_arity: Some(1),
+                tail_args: vec![ExpectedExprSpec::Const(
+                    "X86_64RegAllocLinkedSem.RALinkedCallee".to_string(),
+                )],
+                required_consts: Vec::new(),
+            };
+            for dc in rendered.direct_callees.iter().rev() {
+                let elem = match dc {
+                    RenderedDirectCalleeMeta::StackStoreWorld {
+                        lean_callee_fn,
+                        target_offset,
+                        retag_hash,
+                    } => {
+                        let base_expr = ExpectedExprSpec::App {
+                            head_const: "X86_64RegAllocLinkedSem.RALinkedCallee.ofLinkedCallee"
+                                .to_string(),
+                            exact_arity: Some(1),
+                            tail_args: vec![ExpectedExprSpec::App {
+                                head_const: "X86_64StoreWorldSem.StoreWorldCallee.linked"
+                                    .to_string(),
+                                exact_arity: Some(1),
+                                tail_args: vec![ExpectedExprSpec::App {
+                                    head_const: lean_callee_fn.clone(),
+                                    exact_arity: Some(4),
+                                    tail_args: vec![
+                                        ExpectedExprSpec::NatLit(*target_offset as u64),
+                                        ExpectedExprSpec::BVar(2),
+                                        ExpectedExprSpec::BVar(1),
+                                        ExpectedExprSpec::BVar(0),
+                                    ],
+                                    required_consts: Vec::new(),
+                                }],
+                                required_consts: Vec::new(),
+                            }],
+                            required_consts: Vec::new(),
+                        };
+                        match retag_hash {
+                            None => base_expr,
+                            Some(h) => ExpectedExprSpec::App {
+                                head_const: format!("{mod_name}.retagRACalleeHash"),
+                                exact_arity: Some(2),
+                                tail_args: vec![base_expr, ExpectedExprSpec::StrLit(h.clone())],
+                                required_consts: Vec::new(),
+                            },
+                        }
+                    }
+                    RenderedDirectCalleeMeta::BuiltinFnv1a {
+                        target_offset,
+                        raw_text_blake3,
+                    } => ExpectedExprSpec::App {
+                        head_const: "X86_64RegAllocLinkedSem.fnv1aRACallee".to_string(),
+                        exact_arity: Some(2),
+                        tail_args: vec![
+                            ExpectedExprSpec::NatLit(*target_offset as u64),
+                            ExpectedExprSpec::StrLit(raw_text_blake3.clone()),
+                        ],
+                        required_consts: Vec::new(),
+                    },
+                };
+                cur = ExpectedExprSpec::App {
+                    head_const: "List.cons".to_string(),
+                    exact_arity: Some(3),
+                    tail_args: vec![
+                        ExpectedExprSpec::Const(
+                            "X86_64RegAllocLinkedSem.RALinkedCallee".to_string(),
+                        ),
+                        elem,
+                        cur,
+                    ],
+                    required_consts: Vec::new(),
+                };
+            }
+            cur
+        };
+
         // 1. Audit EVERY direct + transitive child binding theorem (`sw_ra_callee_binding_<tag>`)
-        //    AND every child byte chunk list (`raChildBytesChunks_<tag>`) in `ExportDag`!
+        //    including EXACT AST verification of ALL 4 `letE` bindings AND every child byte chunk
+        //    list (`raChildBytesChunks_<tag>`) in `ExportDag`!
         for cb in &rendered.child_bindings {
             let child_entry_pre = format!("{mod_name}.raChildEntryPre_{}", cb.tag);
             let child_chunks = format!("{mod_name}.raChildBytesChunks_{}", cb.tag);
             let child_prog = format!("{mod_name}.raChildProg_{}", cb.tag);
+            let child_callees_def = format!("{mod_name}.raChildLinkedCallees_{}", cb.tag);
             let swc_linked = ExpectedExprSpec::App {
                 head_const: "X86_64StoreWorldSem.StoreWorldCallee.linked".to_string(),
                 exact_arity: Some(1),
@@ -2016,11 +2201,57 @@ impl<'a> BoundObligation<'a> {
             expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
                 name: cb.binding_theorem.clone(),
                 expected_leading_foralls: vec_three_binders(),
-                expected_let_consts: vec![
-                    vec![],
-                    vec![],
-                    vec!["X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string()],
-                    vec!["X86_64StoreWorldSem.swStaticStackBound".to_string()],
+                expected_lets: vec![
+                    // Let 0: `let swc := <lean_callee_fn> <target_offset> ymmInit zmmHiInit kInit`
+                    ExpectedLetSpec::ExactExpr(ExpectedExprSpec::App {
+                        head_const: cb.lean_callee_fn.clone(),
+                        exact_arity: Some(4),
+                        tail_args: vec![
+                            ExpectedExprSpec::NatLit(cb.target_offset as u64),
+                            ExpectedExprSpec::BVar(2),
+                            ExpectedExprSpec::BVar(1),
+                            ExpectedExprSpec::BVar(0),
+                        ],
+                        required_consts: Vec::new(),
+                    }),
+                    // Let 1: `let childCallees := raChildLinkedCallees_<tag> ymmInit zmmHiInit kInit`
+                    // (auditing BOTH the application AND the exact ordered `List.cons`/`List.nil` def body!)
+                    ExpectedLetSpec::ExactExpr(ExpectedExprSpec::DefApp {
+                        def_name: child_callees_def,
+                        args: vec![
+                            ExpectedExprSpec::BVar(3),
+                            ExpectedExprSpec::BVar(2),
+                            ExpectedExprSpec::BVar(1),
+                        ],
+                        expected_lams: 3,
+                        expected_body: Box::new(build_expected_child_linked_callees_list(
+                            &cb.transitive_children,
+                        )),
+                    }),
+                    // Let 2: `let childLinkTable := childCallees.map LinkedCallee.toLinkEntry`
+                    ExpectedLetSpec::ExactExpr(ExpectedExprSpec::App {
+                        head_const: "List.map".to_string(),
+                        exact_arity: Some(4),
+                        tail_args: vec![
+                            ExpectedExprSpec::Const("X86_64CallLinkSem.LinkedCallee".to_string()),
+                            ExpectedExprSpec::Const("X86_64CallLinkSem.LinkEntry".to_string()),
+                            ExpectedExprSpec::Const(
+                                "X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string(),
+                            ),
+                            ExpectedExprSpec::BVar(0),
+                        ],
+                        required_consts: Vec::new(),
+                    }),
+                    // Let 3: `let childStackLim := swStaticStackBound raChildProg_<tag> childLinkTable`
+                    ExpectedLetSpec::ExactExpr(ExpectedExprSpec::App {
+                        head_const: "X86_64StoreWorldSem.swStaticStackBound".to_string(),
+                        exact_arity: Some(2),
+                        tail_args: vec![
+                            ExpectedExprSpec::Const(child_prog.clone()),
+                            ExpectedExprSpec::BVar(0),
+                        ],
+                        required_consts: Vec::new(),
+                    }),
                 ],
                 expected_inner_foralls: 0,
                 expected_exists_count: 0,
@@ -2189,10 +2420,11 @@ impl<'a> BoundObligation<'a> {
         });
 
         // 5. `ra_sw_pre_map_sound`: exact `SWPreMapSound ((raCallees ...).map toLinkEntry) raSWPreMap`
+        //    AND exact ordered `List.cons`/`List.nil` body audit of `raCallees` via `DefApp`!
         expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
             name: format!("{mod_name}.ra_sw_pre_map_sound"),
             expected_leading_foralls: vec_three_binders(),
-            expected_let_consts: Vec::new(),
+            expected_lets: Vec::new(),
             expected_inner_foralls: 0,
             expected_exists_count: 0,
             expected_body_head: Some("X86_64StoreWorldSem.SWPreMapSound".to_string()),
@@ -2207,15 +2439,15 @@ impl<'a> BoundObligation<'a> {
                             ExpectedExprSpec::Const(
                                 "X86_64RegAllocLinkedSem.RALinkedCallee.toLinkEntry".to_string(),
                             ),
-                            ExpectedExprSpec::App {
-                                head_const: callees_const.clone(),
-                                exact_arity: Some(3),
-                                tail_args: vec![
+                            ExpectedExprSpec::DefApp {
+                                def_name: callees_const.clone(),
+                                args: vec![
                                     ExpectedExprSpec::BVar(2),
                                     ExpectedExprSpec::BVar(1),
                                     ExpectedExprSpec::BVar(0),
                                 ],
-                                required_consts: Vec::new(),
+                                expected_lams: 3,
+                                expected_body: Box::new(expected_ra_callees_list),
                             },
                         ],
                         required_consts: Vec::new(),
@@ -2257,7 +2489,7 @@ impl<'a> BoundObligation<'a> {
         expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
             name: format!("{mod_name}.ra_callees_interface_holds"),
             expected_leading_foralls: iface_binders,
-            expected_let_consts: Vec::new(),
+            expected_lets: Vec::new(),
             expected_inner_foralls: 0,
             expected_exists_count: 0,
             expected_body_head: Some("X86_64RegAllocLinkedSem.CalleeInterfaceHolds".to_string()),
@@ -2502,7 +2734,7 @@ impl<'a> BoundObligation<'a> {
         expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
             name: format!("{mod_name}.consumer_ra_linked_pcc_sound"),
             expected_leading_foralls: sound_binders,
-            expected_let_consts: Vec::new(),
+            expected_lets: Vec::new(),
             expected_inner_foralls: 0,
             expected_exists_count: 2,
             expected_body_head: None,
@@ -2651,7 +2883,7 @@ fn build_nonvacuous_theorem_spec(
     ExpectedTheoremSpec::StructuredProp {
         name: name.to_string(),
         expected_leading_foralls: Vec::new(),
-        expected_let_consts: Vec::new(),
+        expected_lets: Vec::new(),
         expected_inner_foralls: 0,
         expected_exists_count: 2,
         expected_body_head: None,
@@ -2751,15 +2983,15 @@ fn build_linked_sound_theorem_spec(
             "X86_64CallLinkSem.EntryPreSat",
             entry_pre_const,
         ),
-        expected_let_consts: vec![
-            vec![
+        expected_lets: vec![
+            ExpectedLetSpec::RequiredConsts(vec![
                 callees_const.to_string(),
                 "X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string(),
-            ],
-            vec![
+            ]),
+            ExpectedLetSpec::RequiredConsts(vec![
                 "X86_64CallLinkSem.evalScalarCallProg".to_string(),
                 prog_const.to_string(),
-            ],
+            ]),
         ],
         expected_inner_foralls: 1,
         expected_exists_count: if inclusive { 3 } else { 2 },
@@ -2825,15 +3057,15 @@ fn build_store_world_sound_theorem_spec(
             "X86_64StoreWorldSem.SWEntryPreSat",
             entry_pre_const,
         ),
-        expected_let_consts: vec![
-            vec![
+        expected_lets: vec![
+            ExpectedLetSpec::RequiredConsts(vec![
                 callees_const.to_string(),
                 "X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string(),
-            ],
-            vec![
+            ]),
+            ExpectedLetSpec::RequiredConsts(vec![
                 "X86_64StoreWorldSem.evalStoreWorldProg".to_string(),
                 prog_const.to_string(),
-            ],
+            ]),
         ],
         expected_inner_foralls: 1,
         expected_exists_count: if inclusive { 3 } else { 2 },
@@ -3151,7 +3383,7 @@ fn build_connected_nvme_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSp
     ExpectedTheoremSpec::StructuredProp {
         name: CONNECTED_NVME_E2E_THEOREM.to_string(),
         expected_leading_foralls: leading_foralls,
-        expected_let_consts: Vec::new(),
+        expected_lets: Vec::new(),
         expected_inner_foralls: 0,
         expected_exists_count: 2,
         expected_body_head: None,
@@ -3208,7 +3440,7 @@ fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
                     required_consts: vec!["X86_64RespIndexSem.respIndexPrecond".to_string()],
                 },
             ],
-            expected_let_consts: Vec::new(),
+            expected_lets: Vec::new(),
             expected_inner_foralls: 0,
             expected_exists_count: 1,
             expected_body_head: None,
@@ -3291,7 +3523,7 @@ fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
                     required_consts: vec!["Membership.mem".to_string()],
                 },
             ],
-            expected_let_consts: Vec::new(),
+            expected_lets: Vec::new(),
             expected_inner_foralls: 0,
             expected_exists_count: 1,
             expected_body_head: None,
@@ -3322,7 +3554,7 @@ fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
                     required_consts: vec!["X86_64CksumSem.rfc1071Precond".to_string()],
                 },
             ],
-            expected_let_consts: Vec::new(),
+            expected_lets: Vec::new(),
             expected_inner_foralls: 0,
             expected_exists_count: 1,
             expected_body_head: None,
@@ -3337,7 +3569,7 @@ fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
         LeafKernel::VirtioRxConsumeValidate => ExpectedTheoremSpec::StructuredProp {
             name: thm,
             expected_leading_foralls: virtio_four_binders("X86_64VirtioDmaSem.virtioConsumePrecond"),
-            expected_let_consts: vec![vec![]; 13],
+            expected_lets: vec![ExpectedLetSpec::RequiredConsts(vec![]); 13],
             expected_inner_foralls: 0,
             expected_exists_count: 1,
             expected_body_head: None,
@@ -3353,7 +3585,7 @@ fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
         LeafKernel::VirtioRxRecycleAvail => ExpectedTheoremSpec::StructuredProp {
             name: thm,
             expected_leading_foralls: virtio_four_binders("X86_64VirtioDmaSem.virtioRecyclePrecond"),
-            expected_let_consts: vec![vec![]; 11],
+            expected_lets: vec![ExpectedLetSpec::RequiredConsts(vec![]); 11],
             expected_inner_foralls: 0,
             expected_exists_count: 1,
             expected_body_head: None,
@@ -3369,7 +3601,7 @@ fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
             expected_leading_foralls: virtio_four_binders(
                 "X86_64VirtioTxSem.virtioTxReclaimPrecond",
             ),
-            expected_let_consts: vec![vec![]; 11],
+            expected_lets: vec![ExpectedLetSpec::RequiredConsts(vec![]); 11],
             expected_inner_foralls: 0,
             expected_exists_count: 1,
             expected_body_head: None,
@@ -3387,7 +3619,7 @@ fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
             expected_leading_foralls: virtio_four_binders(
                 "X86_64VirtioTxSem.virtioTxSubmitPrecond",
             ),
-            expected_let_consts: vec![vec![]; 11],
+            expected_lets: vec![ExpectedLetSpec::RequiredConsts(vec![]); 11],
             expected_inner_foralls: 0,
             expected_exists_count: 1,
             expected_body_head: None,
@@ -4405,6 +4637,7 @@ mod tests {
     /// (same name, valid proof term, passes Lean & nanoda_bin!) MUST be denied fail-closed by the
     /// NDJSON theorem-type and byte-definition verifier!
     #[test]
+    #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
     fn kill_a_valid_proof_of_wrong_theorem_denied_fail_closed() {
         let tc = PinnedToolchain::pinned_for_test();
         let root = make_test_tmp("kill_a");
@@ -4563,7 +4796,7 @@ theorem uses_evil_axiom : evilCustomAxiom := by exact Classical.choice (by
                         expected_lhs_nat: 104,
                     },
                 ],
-                expected_let_consts: vec![vec![]],
+                expected_lets: vec![ExpectedLetSpec::RequiredConsts(vec![])],
                 expected_inner_foralls: 0,
                 expected_exists_count: 1,
                 expected_body_head: None,
@@ -4634,7 +4867,7 @@ theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
                             expected_lhs_nat: 104,
                         },
                     ],
-                    expected_let_consts: vec![vec![]],
+                    expected_lets: vec![ExpectedLetSpec::RequiredConsts(vec![])],
                     expected_inner_foralls: 0,
                     expected_exists_count: 1,
                     expected_body_head: None,
@@ -4681,6 +4914,7 @@ theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
     /// unpinned toolchain flags, and bounded subprocess output truncation/timeout MUST ALL deny
     /// fail-closed!
     #[test]
+    #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
     fn kill_b_sealed_custody_rejects_tampered_source_tampered_cache_cli_override_and_dirty_stage() {
         let root = make_test_tmp("kill_b");
         let proof_dir = repo_proof_dir();
@@ -4954,6 +5188,7 @@ theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
     /// - Proves `nanoda_bin` failure (`E_RELEASE_NANODA_FAILED`) and `leanchecker-paranoid` failure
     ///   (`E_RELEASE_PARANOID_FAILED`) deny evidence and leave ZERO published manifest/receipt on disk!
     #[test]
+    #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
     fn kill_c_and_d_live_certify_nanoda_paranoid_denial_and_revalidation_distinction() {
         let root = make_test_tmp("kill_cd_live");
         let proof_dir = repo_proof_dir();
@@ -5261,6 +5496,7 @@ theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
     /// proofs, yet MUST be REJECTED fail-closed by `ExportDag` (`E_RELEASE_THEOREM_TYPE_MISMATCH`)
     /// under the exact production `common_post_state_conjuncts` spec!
     #[test]
+    #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
     fn kill_e_bogus_eq_tautology_theorems_rejected_by_export_dag() {
         let tc = PinnedToolchain::pinned_for_test();
         let root = make_test_tmp("kill_e_eq_taut");
@@ -5553,7 +5789,10 @@ theorem bogus_stack_lhs_zero
                     required_consts: vec![],
                 },
             ],
-            expected_let_consts: vec![vec![], vec![]],
+            expected_lets: vec![
+                ExpectedLetSpec::RequiredConsts(vec![]),
+                ExpectedLetSpec::RequiredConsts(vec![]),
+            ],
             expected_inner_foralls: 1,
             expected_exists_count: 2,
             expected_body_head: None,
@@ -5643,6 +5882,11 @@ theorem bogus_stack_lhs_zero
                 "non-empty stderr diagnostic",
                 "con-ron: accepted 42 declarations (--verified)\n",
                 "con-ron: warning\n",
+            ),
+            (
+                "whitespace-only stderr rejected fail-closed",
+                "con-ron: accepted 42 declarations (--verified)\n",
+                " \n",
             ),
             ("empty stdout", "", ""),
             ("malformed line", "accepted 42 declarations (--verified)\n", ""),
@@ -5898,6 +6142,7 @@ theorem bogus_stack_lhs_zero
     /// `nanoda_declarations_checked > 0`, `trust_model == RELEASE_TRUST_MODEL`,
     /// `schema == RELEASE_RECEIPT_SCHEMA`, and successful v2 `UntrustedReceipt::revalidate_against`.
     #[test]
+    #[ignore = "requires pinned Nix Lean 4.35 triple-kernel toolchain (run explicitly in self-hosted CI)"]
     fn live_triple_kernel_certify_all_five_families() {
         use noble_ssa::nssa_call_ir::{parse_nssa_call_fn, CalleeRegistry};
         use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
