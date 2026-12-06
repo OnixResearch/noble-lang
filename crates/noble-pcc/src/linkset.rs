@@ -32,8 +32,13 @@ use noble_ssa::nssa_call_ir::{
     hex_to_bytes, BuiltinCalleeKind, CalleeRegistry, ContractRegistry, IsaRequirement,
     TargetIsaProfile,
 };
-use noble_ssa::nssa_store_world_ir::{validate_code_body_subranges, CodeBodySubrange};
+use noble_ssa::nssa_store_world_ir::{
+    validate_code_body_subranges, CodeBodySubrange, StoreWorldSsaProgram, StoreWorldStmt,
+};
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
+
+use crate::bridge_audit::decode_direct_call_rel32_sites;
+use crate::loader_image::{LoaderImage, RxRange, StaticPvh};
 
 use crate::pcc_elf::{
     PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
@@ -147,6 +152,17 @@ pub const E_LINKSET_SURPLUS_ATTESTATION: &str = "E_LINKSET_SURPLUS_ATTESTATION";
 pub const E_LINKSET_INVALID_EMBEDDED_GEOMETRY: &str = "E_LINKSET_INVALID_EMBEDDED_GEOMETRY";
 pub const E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH: &str = "E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH";
 pub const E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES: &str = "E_LINKSET_OVERLAPPING_EMBEDDED_CALLEES";
+
+// CertifiedRootGraph Release-Graph Invariant Error Codes
+pub const E_GRAPH_MISSING_OR_MULTIPLE_ROOTS: &str = "E_GRAPH_MISSING_OR_MULTIPLE_ROOTS";
+pub const E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE: &str = "E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE";
+pub const E_GRAPH_DISCONNECTED_NODE: &str = "E_GRAPH_DISCONNECTED_NODE";
+pub const E_GRAPH_CYCLE_DETECTED: &str = "E_GRAPH_CYCLE_DETECTED";
+pub const E_GRAPH_THREE_WAY_SITE_MISMATCH: &str = "E_GRAPH_THREE_WAY_SITE_MISMATCH";
+pub const E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED: &str =
+    "E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED";
+pub const E_GRAPH_POLICY_INVALID: &str = "E_GRAPH_POLICY_INVALID";
+pub const E_GRAPH_IMAGE_BINDING_MISMATCH: &str = "E_GRAPH_IMAGE_BINDING_MISMATCH";
 
 /// Canonical sorted System V AMD64 caller-saved GPR clobber set for verified pure-scalar `x86_64` code.
 pub const SYSV_X86_64_CALLER_SAVED_CLOBBERS: &[&str] = &[
@@ -1851,10 +1867,41 @@ impl TokenUnionFind {
 // `check_locked`: Rules C1–C4, C6–C7 + Structural Hash Integrity
 // ---------------------------------------------------------------------------
 
+fn edge_contract_matches_or_subsumed(
+    edge: &LinkEdge,
+    callee_contract_id: &str,
+    assumed_contract_id: &str,
+    approved_subsumptions: Option<&BTreeMap<String, (String, String)>>,
+) -> bool {
+    if assumed_contract_id.trim().is_empty() {
+        return false;
+    }
+    if callee_contract_id == assumed_contract_id {
+        return true;
+    }
+    if let (Some(map), Some(sub_digest)) = (
+        approved_subsumptions,
+        edge.subsumption_blake3.as_deref(),
+    ) {
+        if let Some((certified_callee, certified_assumed)) = map.get(sub_digest) {
+            return certified_callee == callee_contract_id
+                && certified_assumed == assumed_contract_id;
+        }
+    }
+    false
+}
+
 /// Independently verifies a locked `LinksetManifest` against rules C1–C4, C6–C7 and
 /// structural BLAKE3 hash integrity — strictly WITHOUT consulting any runtime policy or
 /// revocation list.
 pub fn check_locked(manifest: &LinksetManifest) -> Result<LockedCheckReceipt, LinksetError> {
+    check_locked_inner(manifest, None)
+}
+
+fn check_locked_inner(
+    manifest: &LinksetManifest,
+    approved_subsumptions: Option<&BTreeMap<String, (String, String)>>,
+) -> Result<LockedCheckReceipt, LinksetError> {
     // 0. Schema & hash integrity
     if manifest.schema != LINKSET_SCHEMA {
         return Err(LinksetError::new(
@@ -2103,9 +2150,12 @@ pub fn check_locked(manifest: &LinksetManifest) -> Result<LockedCheckReceipt, Li
                     ),
                 ));
             }
-        } else if assumed.expected_contract_id.trim().is_empty()
-            || callee.contract_id != assumed.expected_contract_id
-        {
+        } else if !edge_contract_matches_or_subsumed(
+            edge,
+            &callee.contract_id,
+            &assumed.expected_contract_id,
+            approved_subsumptions,
+        ) {
             return Err(LinksetError::new(
                 E_LINKSET_CONTRACT_MISMATCH,
                 format!(
@@ -4876,7 +4926,16 @@ fn check_locked_with_verified_cores(
     cores: &[&VerifiedReceiptCore],
     require_independent_kernel: bool,
 ) -> Result<LockedCheckReceipt, LinksetError> {
-    let mut locked = check_locked(manifest)?;
+    check_locked_with_verified_cores_inner(manifest, cores, require_independent_kernel, None)
+}
+
+fn check_locked_with_verified_cores_inner(
+    manifest: &LinksetManifest,
+    cores: &[&VerifiedReceiptCore],
+    require_independent_kernel: bool,
+    approved_subsumptions: Option<&BTreeMap<String, (String, String)>>,
+) -> Result<LockedCheckReceipt, LinksetError> {
+    let mut locked = check_locked_inner(manifest, approved_subsumptions)?;
     let rx_page_size = manifest.rx_page_size.unwrap_or(DEFAULT_RX_PAGE_SIZE);
     let manifest_impl_ids: BTreeSet<&str> =
         manifest.nodes.iter().map(|n| n.impl_id.as_str()).collect();
@@ -5289,11 +5348,16 @@ fn check_locked_with_verified_cores(
             .expect("callee receipt presence checked above");
 
         // R20 P0 #1: ALWAYS enforce non-empty `expected_contract_id` matching BOTH the manifest
-        // callee AND the attested receipt's verified `contract_id` — NEVER bypassed by an
-        // unauthenticated manifest `expected_spec_id`!
-        if assumed.expected_contract_id.trim().is_empty()
-            || callee.contract_id != assumed.expected_contract_id
-            || callee_rec.contract_id != assumed.expected_contract_id
+        // callee AND the attested receipt's verified `contract_id` (or an independently approved
+        // directional subsumption certificate when validating `CertifiedRootGraph`) — NEVER
+        // bypassed by an unauthenticated manifest `expected_spec_id`!
+        if callee.contract_id != callee_rec.contract_id
+            || !edge_contract_matches_or_subsumed(
+                edge,
+                &callee_rec.contract_id,
+                &assumed.expected_contract_id,
+                approved_subsumptions,
+            )
         {
             return Err(LinksetError::new(
                 E_LINKSET_EDGE_CONTRACT_UNATTESTED,
@@ -5707,9 +5771,26 @@ pub fn authorize_now_with_receipts(
     receipts: &[NodeReceiptAttestation],
     require_independent_kernel: bool,
 ) -> Result<AdmitReceipt, LinksetError> {
-    let locked = check_locked_with_receipts(manifest, receipts, require_independent_kernel)?;
-    check_policy_nodes(manifest, policy)?;
+    authorize_now_with_receipts_inner(manifest, policy, receipts, require_independent_kernel, None)
+}
+
+fn authorize_now_with_receipts_inner(
+    manifest: &LinksetManifest,
+    policy: &AdmitPolicy,
+    receipts: &[NodeReceiptAttestation],
+    require_independent_kernel: bool,
+    approved_subsumptions: Option<&BTreeMap<String, (String, String)>>,
+) -> Result<AdmitReceipt, LinksetError> {
     let cores: Vec<&VerifiedReceiptCore> = receipts.iter().map(|r| &r.core).collect();
+    let mut locked = check_locked_with_verified_cores_inner(
+        manifest,
+        &cores,
+        require_independent_kernel,
+        approved_subsumptions,
+    )?;
+    locked.receipt_backed_nodes = manifest.nodes.len();
+    locked.offline_consistent_nodes = 0;
+    check_policy_nodes(manifest, policy)?;
     check_policy_verified_cores(&cores, policy)?;
     let policy_blake3 = compute_policy_blake3(policy);
 
@@ -5752,6 +5833,1020 @@ pub fn admit_linkset_with_receipts(
     require_independent_kernel: bool,
 ) -> Result<AdmitReceipt, LinksetError> {
     authorize_now_with_receipts(manifest, policy, receipts, require_independent_kernel)
+}
+
+// ---------------------------------------------------------------------------
+// `CertifiedRootGraph`: Release-Graph Invariants & Three-Way Site Bijection
+// ---------------------------------------------------------------------------
+
+const CERTIFIED_ROOT_GRAPH_DOMAIN: &str = "noble-pcc-certified-root-graph/v1";
+
+/// Required service obligation pinned by the release policy: `service_impl_id` MUST be reachable
+/// from the single root specifically through the root's event-dispatch edge `root_event_site_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequiredServiceEdge {
+    pub service_name: String,
+    pub required_event_id: String,
+    pub root_event_site_id: u64,
+    pub service_impl_id: String,
+    pub expected_contract_id: String,
+}
+
+/// Independently frozen release policy for validating a [`CertifiedRootGraph`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootGraphReleasePolicy {
+    /// Declared root `impl_id`s; MUST contain EXACTLY ONE root matching `manifest.root_idx`.
+    pub declared_root_impl_ids: Vec<String>,
+    /// Required services that MUST each be reachable from the root through their declared
+    /// `root_event_site_id`.
+    pub required_services: Vec<RequiredServiceEdge>,
+    /// Live runtime C5 admission policy (allowed tiers, banned checkers, revocations, ISA profile).
+    pub admit_policy: AdmitPolicy,
+    /// Independently verified directional subsumption proofs:
+    /// `subsumption_blake3 -> (callee_contract_id, assumed_contract_id)` for `c_new ⊑ c_old`.
+    pub approved_subsumptions: BTreeMap<String, (String, String)>,
+    /// Whether live receipts MUST carry independent dual-kernel recheck (`nanoda_bin` 8 MiB + paranoid).
+    pub require_independent_kernel: bool,
+}
+
+/// One parsed `call_sw` / `call` site extracted from a node's StoreWorld AST in exact source order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedCallSwSite {
+    pub site_id: u64,
+    pub callee_impl_id: String,
+    pub expected_callee_artifact_blake3: String,
+}
+
+impl ParsedCallSwSite {
+    /// Extract all `CallSW` / `Call` sites directly from a parsed [`StoreWorldSsaProgram`] in
+    /// exact left-to-right emission order, resolving `callee_impl_id` from `callee_name_to_impl_id`.
+    pub fn extract_from_store_world_ast(
+        prog: &StoreWorldSsaProgram,
+        callee_name_to_impl_id: &BTreeMap<String, String>,
+    ) -> Result<Vec<Self>, LinksetError> {
+        let mut out = Vec::new();
+        let mut next_site_id = 0u64;
+        walk_sw_stmt_call_sites(
+            prog.body(),
+            prog,
+            callee_name_to_impl_id,
+            &mut next_site_id,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+}
+
+fn walk_sw_stmt_call_sites(
+    stmt: &StoreWorldStmt,
+    prog: &StoreWorldSsaProgram,
+    callee_name_to_impl_id: &BTreeMap<String, String>,
+    next_site_id: &mut u64,
+    out: &mut Vec<ParsedCallSwSite>,
+) -> Result<(), LinksetError> {
+    match stmt {
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { dst: _, imm: _ }
+        | StoreWorldStmt::Copy { dst: _, src: _ }
+        | StoreWorldStmt::BinOp {
+            op: _,
+            dst: _,
+            lhs: _,
+            rhs: _,
+        }
+        | StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        } => Ok(()),
+        StoreWorldStmt::Call {
+            dst: _,
+            callee_idx,
+            callee_hash,
+            args: _,
+        } => {
+            let entry = prog.callees().get(*callee_idx).ok_or_else(|| {
+                LinksetError::new(
+                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                    format!(
+                        "StoreWorld AST Call references out-of-range callee_idx {callee_idx}"
+                    ),
+                )
+            })?;
+            let impl_id = callee_name_to_impl_id
+                .get(&entry.canonical_name)
+                .cloned()
+                .unwrap_or_else(|| entry.canonical_name.clone());
+            let site_id = *next_site_id;
+            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
+                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
+            })?;
+            out.push(ParsedCallSwSite {
+                site_id,
+                callee_impl_id: impl_id,
+                expected_callee_artifact_blake3: callee_hash.as_str().to_string(),
+            });
+            Ok(())
+        }
+        StoreWorldStmt::CallSW {
+            dst: _,
+            callee_idx,
+            callee_hash,
+            args: _,
+        } => {
+            let entry = prog.sw_callees().get(*callee_idx).ok_or_else(|| {
+                LinksetError::new(
+                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                    format!(
+                        "StoreWorld AST CallSW references out-of-range callee_idx {callee_idx}"
+                    ),
+                )
+            })?;
+            let impl_id = callee_name_to_impl_id
+                .get(&entry.canonical_name)
+                .cloned()
+                .unwrap_or_else(|| entry.canonical_name.clone());
+            let site_id = *next_site_id;
+            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
+                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
+            })?;
+            out.push(ParsedCallSwSite {
+                site_id,
+                callee_impl_id: impl_id,
+                expected_callee_artifact_blake3: callee_hash.as_str().to_string(),
+            });
+            Ok(())
+        }
+        StoreWorldStmt::IfNz {
+            cond: _,
+            then_body,
+            else_body,
+        } => {
+            walk_sw_stmt_call_sites(then_body, prog, callee_name_to_impl_id, next_site_id, out)?;
+            walk_sw_stmt_call_sites(else_body, prog, callee_name_to_impl_id, next_site_id, out)
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot: _,
+            iter_slot: _,
+            body,
+        } => walk_sw_stmt_call_sites(body, prog, callee_name_to_impl_id, next_site_id, out),
+        StoreWorldStmt::Pair(a, b) => {
+            walk_sw_stmt_call_sites(a, prog, callee_name_to_impl_id, next_site_id, out)?;
+            walk_sw_stmt_call_sites(b, prog, callee_name_to_impl_id, next_site_id, out)
+        }
+    }
+}
+
+/// LoaderImage placement + parsed `call_sw` call sites for one node in a `LinksetManifest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootGraphNodeBinding {
+    pub impl_id: String,
+    /// Verified executable range bound strictly to the `&LoaderImage<StaticPvh>` being certified.
+    pub rx_range: RxRange,
+    /// Exact entry virtual address of this node (MUST equal `rx_range.vaddr()`).
+    pub entry_vaddr: u64,
+    /// For contiguous composite nodes whose `rx_range` embeds child blobs after the caller prefix,
+    /// specifies the exact caller-only prefix length `[entry_vaddr, entry_vaddr + caller_code_len)`
+    /// decoded for outgoing `call rel32` sites. `None` decodes the entire `rx_range`.
+    pub caller_code_len: Option<u64>,
+    /// Parsed `call_sw` sites of this node in exact `site_id` / emission order.
+    pub parsed_call_sw_sites: Vec<ParsedCallSwSite>,
+}
+
+/// Private-constructor release witness certifying an entire connected OS root graph against
+/// an immutable `&LoaderImage<StaticPvh>`, live [`NodeReceiptAttestation`]s, and
+/// [`RootGraphReleasePolicy`].
+///
+/// - ALL fields are private.
+/// - Intentionally does NOT implement `Deserialize` or `Default`.
+/// - Minted ONLY by [`CertifiedRootGraph::validate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertifiedRootGraph {
+    image_blake3: [u8; 32],
+    image_generation: u64,
+    linkset_blake3: String,
+    policy_blake3: String,
+    root_idx: usize,
+    root_impl_id: String,
+    root_entry_vaddr: u64,
+    root_rx_range: RxRange,
+    nonroot_rx_ranges: Vec<RxRange>,
+    node_count: usize,
+    edge_count: usize,
+    verified_three_way_sites: usize,
+    required_services_verified: usize,
+    root_peak_stack_bytes: u64,
+    distinct_rx_pages: u64,
+    total_rx_bytes: u64,
+    total_arena_bytes: u64,
+    admit_receipt: AdmitReceipt,
+    graph_blake3: [u8; 32],
+    _sealed: (),
+}
+
+impl CertifiedRootGraph {
+    pub fn image_blake3(&self) -> [u8; 32] {
+        self.image_blake3
+    }
+
+    pub fn image_generation(&self) -> u64 {
+        self.image_generation
+    }
+
+    pub fn linkset_blake3(&self) -> &str {
+        &self.linkset_blake3
+    }
+
+    pub fn policy_blake3(&self) -> &str {
+        &self.policy_blake3
+    }
+
+    pub fn root_idx(&self) -> usize {
+        self.root_idx
+    }
+
+    pub fn root_impl_id(&self) -> &str {
+        &self.root_impl_id
+    }
+
+    pub fn root_entry_vaddr(&self) -> u64 {
+        self.root_entry_vaddr
+    }
+
+    pub fn root_rx_range(&self) -> &RxRange {
+        &self.root_rx_range
+    }
+
+    pub fn nonroot_rx_ranges(&self) -> &[RxRange] {
+        &self.nonroot_rx_ranges
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.node_count
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.edge_count
+    }
+
+    pub fn verified_three_way_sites(&self) -> usize {
+        self.verified_three_way_sites
+    }
+
+    pub fn required_services_verified(&self) -> usize {
+        self.required_services_verified
+    }
+
+    pub fn root_peak_stack_bytes(&self) -> u64 {
+        self.root_peak_stack_bytes
+    }
+
+    pub fn distinct_rx_pages(&self) -> u64 {
+        self.distinct_rx_pages
+    }
+
+    pub fn total_rx_bytes(&self) -> u64 {
+        self.total_rx_bytes
+    }
+
+    pub fn total_arena_bytes(&self) -> u64 {
+        self.total_arena_bytes
+    }
+
+    pub fn admit_receipt(&self) -> &AdmitReceipt {
+        &self.admit_receipt
+    }
+
+    pub fn graph_blake3(&self) -> [u8; 32] {
+        self.graph_blake3
+    }
+
+    /// Validate all release-graph invariants on `manifest` against immutable `image`, live
+    /// `receipts`, per-node image/AST `node_bindings`, and frozen `policy`:
+    ///
+    /// 1. Exactly ONE required root (`E_GRAPH_MISSING_OR_MULTIPLE_ROOTS`),
+    /// 2. Zero cycles (both explicit DFS and strict rank decrease, `E_GRAPH_CYCLE_DETECTED`),
+    /// 3. Every required service reachable from the root specifically through its required event
+    ///    edge (`E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE`),
+    /// 4. Zero disconnected/orphan nodes (`E_GRAPH_DISCONNECTED_NODE`),
+    /// 5. Exact three-way correspondence between parsed `call_sw` sites, decoded ELF `call rel32`
+    ///    sites, and locked linkset edges (`E_GRAPH_THREE_WAY_SITE_MISMATCH`),
+    /// 6. Directional subsumption (`c_new ⊑ c_old`) + revocation checks on every child edge, plus
+    ///    full live receipt-backed `authorize_now_with_receipts` admission (`C1`–`C7` + `C5` +
+    ///    rank/site/state-token/resource bounds + bidirectional depgraph closure).
+    pub fn validate(
+        image: &LoaderImage<StaticPvh>,
+        manifest: &LinksetManifest,
+        policy: &RootGraphReleasePolicy,
+        receipts: &[NodeReceiptAttestation],
+        node_bindings: &[RootGraphNodeBinding],
+    ) -> Result<Self, LinksetError> {
+        // Exhaustive destructuring of RootGraphReleasePolicy (ZERO `..` wildcards!).
+        let RootGraphReleasePolicy {
+            ref declared_root_impl_ids,
+            ref required_services,
+            ref admit_policy,
+            ref approved_subsumptions,
+            require_independent_kernel,
+        } = *policy;
+
+        // 1. Exactly ONE required root (`E_GRAPH_MISSING_OR_MULTIPLE_ROOTS`).
+        if declared_root_impl_ids.len() != 1 {
+            return Err(LinksetError::new(
+                E_GRAPH_MISSING_OR_MULTIPLE_ROOTS,
+                format!(
+                    "release policy must declare exactly 1 root, got {}",
+                    declared_root_impl_ids.len()
+                ),
+            ));
+        }
+        let expected_root_id = declared_root_impl_ids[0].trim();
+        if expected_root_id.is_empty() {
+            return Err(LinksetError::new(
+                E_GRAPH_MISSING_OR_MULTIPLE_ROOTS,
+                "declared root impl_id must be non-empty",
+            ));
+        }
+        if manifest.nodes.is_empty() || manifest.root_idx >= manifest.nodes.len() {
+            return Err(LinksetError::new(
+                E_GRAPH_MISSING_OR_MULTIPLE_ROOTS,
+                format!(
+                    "manifest root_idx {} invalid for {} node(s)",
+                    manifest.root_idx,
+                    manifest.nodes.len()
+                ),
+            ));
+        }
+        let matching_roots = manifest
+            .nodes
+            .iter()
+            .filter(|n| n.impl_id == expected_root_id)
+            .count();
+        if matching_roots != 1 || manifest.nodes[manifest.root_idx].impl_id != expected_root_id {
+            return Err(LinksetError::new(
+                E_GRAPH_MISSING_OR_MULTIPLE_ROOTS,
+                format!(
+                    "manifest must contain exactly one root `{expected_root_id}` at root_idx {} (found {matching_roots}, root_idx holds `{}`)",
+                    manifest.root_idx, manifest.nodes[manifest.root_idx].impl_id
+                ),
+            ));
+        }
+
+        // Build adjacency list & validate edge index bounds.
+        let n = manifest.nodes.len();
+        let mut adj: Vec<Vec<(u64, usize)>> = vec![Vec::new(); n];
+        let mut idx_by_impl: BTreeMap<&str, usize> = BTreeMap::new();
+        for (i, node) in manifest.nodes.iter().enumerate() {
+            if idx_by_impl.insert(node.impl_id.as_str(), i).is_some() {
+                return Err(LinksetError::new(
+                    E_LINKSET_UNSORTED_NODES,
+                    format!("duplicate node impl_id `{}` in manifest", node.impl_id),
+                ));
+            }
+        }
+        for edge in &manifest.edges {
+            if edge.caller_idx >= n || edge.callee_idx >= n {
+                return Err(LinksetError::new(
+                    E_LINKSET_DANGLING_EDGE,
+                    format!(
+                        "edge ({}, site={}) -> {} out of range for {n} nodes",
+                        edge.caller_idx, edge.site_id, edge.callee_idx
+                    ),
+                ));
+            }
+            adj[edge.caller_idx].push((edge.site_id, edge.callee_idx));
+        }
+
+        // 2. Zero cycles: explicit 3-color DFS across ALL nodes + strict rank decrease (`E_GRAPH_CYCLE_DETECTED`).
+        let mut color = vec![0u8; n]; // 0 = white, 1 = gray, 2 = black
+        for start in 0..n {
+            if color[start] == 0 {
+                detect_cycle_dfs(start, &adj, &mut color, manifest)?;
+            }
+        }
+        for edge in &manifest.edges {
+            let caller = &manifest.nodes[edge.caller_idx];
+            let callee = &manifest.nodes[edge.callee_idx];
+            if callee.rank >= caller.rank {
+                return Err(LinksetError::new(
+                    E_GRAPH_CYCLE_DETECTED,
+                    format!(
+                        "strict rank ordering violated on edge `{}` (rank {}) -> `{}` (rank {})",
+                        caller.impl_id, caller.rank, callee.impl_id, callee.rank
+                    ),
+                ));
+            }
+        }
+
+        // 3. Every required service MUST exist AND be reachable from the single root specifically
+        //    through its declared `root_event_site_id` (`E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE`).
+        let mut required_service_indices: BTreeSet<usize> = BTreeSet::new();
+        for req in required_services {
+            let RequiredServiceEdge {
+                ref service_name,
+                ref required_event_id,
+                root_event_site_id,
+                ref service_impl_id,
+                ref expected_contract_id,
+            } = *req;
+            if service_name.trim().is_empty()
+                || required_event_id.trim().is_empty()
+                || service_impl_id.trim().is_empty()
+                || expected_contract_id.trim().is_empty()
+            {
+                return Err(LinksetError::new(
+                    E_GRAPH_POLICY_INVALID,
+                    "RequiredServiceEdge fields must all be non-empty",
+                ));
+            }
+            let Some(&svc_idx) = idx_by_impl.get(service_impl_id.as_str()) else {
+                return Err(LinksetError::new(
+                    E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE,
+                    format!(
+                        "required service `{service_name}` (`{service_impl_id}`) for event `{required_event_id}` is missing from linkset"
+                    ),
+                ));
+            };
+            required_service_indices.insert(svc_idx);
+
+            let svc_node = &manifest.nodes[svc_idx];
+            if svc_node.contract_id != *expected_contract_id {
+                let mut found_valid_sub = false;
+                let mut found_revoked_sub = false;
+                for (sub_h, (c_new, c_old)) in approved_subsumptions {
+                    if c_new == &svc_node.contract_id && c_old == expected_contract_id {
+                        if is_revoked_identifier(&admit_policy.revoked_impls, sub_h, true) {
+                            found_revoked_sub = true;
+                        } else {
+                            found_valid_sub = true;
+                        }
+                    }
+                }
+                if !found_valid_sub {
+                    if found_revoked_sub {
+                        return Err(LinksetError::new(
+                            E_LINKSET_REVOKED_CERT,
+                            format!(
+                                "required service `{service_name}` (`{service_impl_id}`) directional subsumption proof is revoked by policy"
+                            ),
+                        ));
+                    }
+                    return Err(LinksetError::new(
+                        E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED,
+                        format!(
+                            "required service `{service_name}` (`{service_impl_id}`) contract `{}` does not match or refine policy expected_contract_id `{expected_contract_id}`",
+                            svc_node.contract_id
+                        ),
+                    ));
+                }
+            }
+
+            // Locate the root's exact outgoing event edge `root_event_site_id`.
+            let Some(&(_, first_hop)) = adj[manifest.root_idx]
+                .iter()
+                .find(|&&(sid, _)| sid == root_event_site_id)
+            else {
+                return Err(LinksetError::new(
+                    E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE,
+                    format!(
+                        "required service `{service_name}` (`{service_impl_id}`) has no root event edge at site_id {root_event_site_id} for event `{required_event_id}`"
+                    ),
+                ));
+            };
+
+            // BFS from `first_hop` to prove `svc_idx` is reachable specifically via `root_event_site_id`.
+            let mut seen_from_event = vec![false; n];
+            let mut q = VecDeque::new();
+            seen_from_event[first_hop] = true;
+            q.push_back(first_hop);
+            while let Some(u) = q.pop_front() {
+                if u == svc_idx {
+                    break;
+                }
+                for &(_, v) in &adj[u] {
+                    if !seen_from_event[v] {
+                        seen_from_event[v] = true;
+                        q.push_back(v);
+                    }
+                }
+            }
+            if !seen_from_event[svc_idx] {
+                return Err(LinksetError::new(
+                    E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE,
+                    format!(
+                        "required service `{service_name}` (`{service_impl_id}`) is dormant/unreachable through root event `{required_event_id}` (site_id {root_event_site_id})"
+                    ),
+                ));
+            }
+        }
+
+        // 4. Zero disconnected / orphan nodes (`E_GRAPH_DISCONNECTED_NODE`).
+        let mut reachable = vec![false; n];
+        let mut q = VecDeque::new();
+        reachable[manifest.root_idx] = true;
+        q.push_back(manifest.root_idx);
+        while let Some(u) = q.pop_front() {
+            for &(_, v) in &adj[u] {
+                if !reachable[v] {
+                    reachable[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        for (i, &is_reached) in reachable.iter().enumerate() {
+            if !is_reached {
+                let node_id = &manifest.nodes[i].impl_id;
+                if required_service_indices.contains(&i) {
+                    return Err(LinksetError::new(
+                        E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE,
+                        format!("required service node `{node_id}` is unreachable from root"),
+                    ));
+                }
+                return Err(LinksetError::new(
+                    E_GRAPH_DISCONNECTED_NODE,
+                    format!(
+                        "orphan/disconnected node[{i}] (`{node_id}`) is unreachable from root `{expected_root_id}`"
+                    ),
+                ));
+            }
+        }
+
+        // 5. Bind EVERY manifest node 1-to-1 to a verified RxRange inside this exact LoaderImage
+        //    (zero detached bytes!) and verify EXACT three-way correspondence between:
+        //    (a) parsed `call_sw` sites, (b) decoded ELF `call rel32` sites, (c) locked linkset edges!
+        if node_bindings.len() != n {
+            return Err(LinksetError::new(
+                E_GRAPH_IMAGE_BINDING_MISMATCH,
+                format!(
+                    "expected {} node bindings matching manifest.nodes, got {}",
+                    n,
+                    node_bindings.len()
+                ),
+            ));
+        }
+        let mut binding_by_impl: BTreeMap<&str, &RootGraphNodeBinding> = BTreeMap::new();
+        for b in node_bindings {
+            let RootGraphNodeBinding {
+                ref impl_id,
+                rx_range,
+                entry_vaddr,
+                caller_code_len,
+                parsed_call_sw_sites: _,
+            } = *b;
+            if !idx_by_impl.contains_key(impl_id.as_str()) {
+                return Err(LinksetError::new(
+                    E_GRAPH_IMAGE_BINDING_MISMATCH,
+                    format!("node binding supplied for unknown impl_id `{impl_id}`"),
+                ));
+            }
+            if binding_by_impl.insert(impl_id.as_str(), b).is_some() {
+                return Err(LinksetError::new(
+                    E_GRAPH_IMAGE_BINDING_MISMATCH,
+                    format!("duplicate node binding for `{impl_id}`"),
+                ));
+            }
+            if rx_range.image_blake3() != image.image_blake3()
+                || rx_range.image_generation() != image.image_generation()
+            {
+                return Err(LinksetError::new(
+                    E_GRAPH_IMAGE_BINDING_MISMATCH,
+                    format!(
+                        "node `{impl_id}` RxRange is detached from the supplied LoaderImage<StaticPvh>"
+                    ),
+                ));
+            }
+            if entry_vaddr != rx_range.vaddr() {
+                return Err(LinksetError::new(
+                    E_GRAPH_IMAGE_BINDING_MISMATCH,
+                    format!(
+                        "node `{impl_id}` entry_vaddr 0x{entry_vaddr:x} != rx_range.vaddr 0x{:x}",
+                        rx_range.vaddr()
+                    ),
+                ));
+            }
+            if let Some(clen) = caller_code_len {
+                if clen == 0 || clen > rx_range.len() {
+                    return Err(LinksetError::new(
+                        E_GRAPH_IMAGE_BINDING_MISMATCH,
+                        format!(
+                            "node `{impl_id}` caller_code_len {clen} invalid for rx_range len {}",
+                            rx_range.len()
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Enforce pairwise disjoint own code ranges & unique entry_vaddr across ALL distinct nodes
+        // so two services can NEVER alias the same executable function body!
+        let mut own_code_ranges: Vec<(&str, RxRange)> = Vec::with_capacity(n);
+        for node in &manifest.nodes {
+            let binding = binding_by_impl[node.impl_id.as_str()];
+            let own_rx = match binding.caller_code_len {
+                Some(clen) => image.rx_range(binding.rx_range.vaddr(), clen).map_err(|e| {
+                    LinksetError::new(
+                        E_GRAPH_IMAGE_BINDING_MISMATCH,
+                        format!(
+                            "node `{}` caller prefix invalid in LoaderImage: {e}",
+                            node.impl_id
+                        ),
+                    )
+                })?,
+                None => binding.rx_range,
+            };
+            for &(prev_id, prev_rx) in &own_code_ranges {
+                noble_pcc_core::interval_math::ensure_ranges_disjoint(
+                    prev_rx.vaddr(),
+                    prev_rx.len(),
+                    own_rx.vaddr(),
+                    own_rx.len(),
+                )
+                .map_err(|e| {
+                    LinksetError::new(
+                        E_GRAPH_IMAGE_BINDING_MISMATCH,
+                        format!(
+                            "node `{}` own executable range [0x{:x}..+0x{:x}) overlaps node `{prev_id}` [0x{:x}..+0x{:x}): {e:?}",
+                            node.impl_id,
+                            own_rx.vaddr(),
+                            own_rx.len(),
+                            prev_rx.vaddr(),
+                            prev_rx.len()
+                        ),
+                    )
+                })?;
+            }
+            own_code_ranges.push((node.impl_id.as_str(), own_rx));
+        }
+
+        // Group locked edges per caller sorted strictly by `site_id`.
+        let mut locked_edges_by_caller: Vec<Vec<&LinkEdge>> = vec![Vec::new(); n];
+        for edge in &manifest.edges {
+            locked_edges_by_caller[edge.caller_idx].push(edge);
+        }
+        for edges in &mut locked_edges_by_caller {
+            edges.sort_by_key(|e| e.site_id);
+        }
+
+        let mut verified_three_way_sites = 0usize;
+        for (u_idx, node) in manifest.nodes.iter().enumerate() {
+            let binding = binding_by_impl.get(node.impl_id.as_str()).ok_or_else(|| {
+                LinksetError::new(
+                    E_GRAPH_IMAGE_BINDING_MISMATCH,
+                    format!("missing node binding for `{}`", node.impl_id),
+                )
+            })?;
+            let scan_rx = match binding.caller_code_len {
+                Some(clen) => image.rx_range(binding.rx_range.vaddr(), clen).map_err(|e| {
+                    LinksetError::new(
+                        E_GRAPH_IMAGE_BINDING_MISMATCH,
+                        format!("node `{}` caller prefix invalid in LoaderImage: {e}", node.impl_id),
+                    )
+                })?,
+                None => binding.rx_range,
+            };
+
+            let decoded_elf_calls = decode_direct_call_rel32_sites(image, &scan_rx).map_err(|e| {
+                LinksetError::new(
+                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                    format!(
+                        "failed decoding x86-64 direct call rel32 sites for node `{}`: {e}",
+                        node.impl_id
+                    ),
+                )
+            })?;
+
+            let parsed_sites = &binding.parsed_call_sw_sites;
+            for w in parsed_sites.windows(2) {
+                if w[0].site_id >= w[1].site_id {
+                    return Err(LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!(
+                            "node `{}` parsed_call_sw_sites not strictly sorted by site_id",
+                            node.impl_id
+                        ),
+                    ));
+                }
+            }
+
+            let locked_edges = &locked_edges_by_caller[u_idx];
+            if parsed_sites.len() != decoded_elf_calls.len()
+                || decoded_elf_calls.len() != locked_edges.len()
+            {
+                return Err(LinksetError::new(
+                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                    format!(
+                        "node `{}` three-way site count mismatch: parsed_call_sw={}, decoded_elf_call_rel32={}, locked_edges={}",
+                        node.impl_id,
+                        parsed_sites.len(),
+                        decoded_elf_calls.len(),
+                        locked_edges.len()
+                    ),
+                ));
+            }
+
+            for k in 0..locked_edges.len() {
+                let ParsedCallSwSite {
+                    site_id: parsed_site_id,
+                    callee_impl_id: ref parsed_callee_impl_id,
+                    expected_callee_artifact_blake3: ref parsed_callee_art,
+                } = parsed_sites[k];
+                let elf_call = decoded_elf_calls[k];
+                let edge = locked_edges[k];
+                let callee_node = &manifest.nodes[edge.callee_idx];
+                let callee_binding =
+                    binding_by_impl
+                        .get(callee_node.impl_id.as_str())
+                        .ok_or_else(|| {
+                            LinksetError::new(
+                                E_GRAPH_IMAGE_BINDING_MISMATCH,
+                                format!("missing callee binding for `{}`", callee_node.impl_id),
+                            )
+                        })?;
+                let callee_elf_hex = blake3::Hash::from_bytes(callee_binding.rx_range.range_blake3())
+                    .to_hex()
+                    .to_string();
+
+                if parsed_site_id != edge.site_id {
+                    return Err(LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!(
+                            "node `{}` site[{k}] parsed site_id={parsed_site_id} != locked edge site_id={}",
+                            node.impl_id, edge.site_id
+                        ),
+                    ));
+                }
+                if parsed_callee_impl_id != &callee_node.impl_id {
+                    return Err(LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!(
+                            "node `{}` site {} parsed callee `{parsed_callee_impl_id}` != locked edge callee `{}`",
+                            node.impl_id, edge.site_id, callee_node.impl_id
+                        ),
+                    ));
+                }
+                if parsed_callee_art != &callee_elf_hex {
+                    return Err(LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!(
+                            "node `{}` site {} parsed callee artifact `{parsed_callee_art}` != ELF callee RxRange BLAKE3 `{callee_elf_hex}`",
+                            node.impl_id, edge.site_id
+                        ),
+                    ));
+                }
+                if elf_call.target_vaddr != callee_binding.entry_vaddr {
+                    return Err(LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!(
+                            "node `{}` site {} decoded ELF `call rel32` at 0x{:x} targets 0x{:x}, != locked edge callee `{}` entry_vaddr 0x{:x}",
+                            node.impl_id,
+                            edge.site_id,
+                            elf_call.call_insn_vaddr,
+                            elf_call.target_vaddr,
+                            callee_node.impl_id,
+                            callee_binding.entry_vaddr
+                        ),
+                    ));
+                }
+                verified_three_way_sites += 1;
+            }
+        }
+
+        // 6. Directional subsumption & revocation check on EVERY child edge BEFORE full receipt admission.
+        for edge in &manifest.edges {
+            let LinkEdge {
+                caller_idx,
+                site_id,
+                callee_idx,
+                state_token: _,
+                ref subsumption_blake3,
+            } = *edge;
+            let caller = &manifest.nodes[caller_idx];
+            let callee = &manifest.nodes[callee_idx];
+            let assumed = caller
+                .callee_assumptions
+                .iter()
+                .find(|s| s.site_id == site_id)
+                .ok_or_else(|| {
+                    LinksetError::new(
+                        E_LINKSET_DANGLING_EDGE,
+                        format!(
+                            "edge `{}`[site {site_id}] has no matching CallSiteAssumption",
+                            caller.impl_id
+                        ),
+                    )
+                })?;
+
+            if let Some(sub_hash) = subsumption_blake3 {
+                if !is_valid_non_placeholder_hex64(sub_hash) {
+                    return Err(LinksetError::new(
+                        E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED,
+                        format!(
+                            "edge `{}`[site {site_id}] carries invalid/placeholder subsumption_blake3 `{sub_hash}`",
+                            caller.impl_id
+                        ),
+                    ));
+                }
+                if is_revoked_identifier(&admit_policy.revoked_impls, sub_hash, true) {
+                    return Err(LinksetError::new(
+                        E_LINKSET_REVOKED_CERT,
+                        format!(
+                            "edge `{}`[site {site_id}] subsumption proof `{sub_hash}` is revoked by policy",
+                            caller.impl_id
+                        ),
+                    ));
+                }
+                let Some((cert_callee_c, cert_assumed_c)) = approved_subsumptions.get(sub_hash)
+                else {
+                    return Err(LinksetError::new(
+                        E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED,
+                        format!(
+                            "edge `{}`[site {site_id}] subsumption proof `{sub_hash}` is not in approved_subsumptions",
+                            caller.impl_id
+                        ),
+                    ));
+                };
+                if cert_callee_c != &callee.contract_id
+                    || cert_assumed_c != &assumed.expected_contract_id
+                {
+                    return Err(LinksetError::new(
+                        E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED,
+                        format!(
+                            "edge `{}`[site {site_id}] subsumption proof `{sub_hash}` certifies (`{cert_callee_c}` <= `{cert_assumed_c}`), != (`{}` <= `{}`)",
+                            caller.impl_id, callee.contract_id, assumed.expected_contract_id
+                        ),
+                    ));
+                }
+            } else if callee.contract_id != assumed.expected_contract_id {
+                return Err(LinksetError::new(
+                    E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED,
+                    format!(
+                        "edge `{}`[site {site_id}] -> `{}` contract `{}` != expected `{}` without an approved directional subsumption proof",
+                        caller.impl_id,
+                        callee.impl_id,
+                        callee.contract_id,
+                        assumed.expected_contract_id
+                    ),
+                ));
+            }
+        }
+
+        // 7. Full live receipt-backed linkset admission (C1–C7, C5 revocations/tiers/ISA,
+        //    state-token coherence, stack/RX/arena budgets, bidirectional depgraph closure).
+        let admit_receipt = authorize_now_with_receipts_inner(
+            manifest,
+            admit_policy,
+            receipts,
+            require_independent_kernel,
+            Some(approved_subsumptions),
+        )?;
+
+        // 8. Cryptographically bind every live NodeReceiptAttestation's code_blake3 to the exact
+        //    LoaderImage RxRange bytes!
+        let rec_by_impl: BTreeMap<&str, &NodeReceiptAttestation> = receipts
+            .iter()
+            .map(|r| (r.impl_id(), r))
+            .collect();
+        for node in &manifest.nodes {
+            let binding = binding_by_impl[node.impl_id.as_str()];
+            let att = rec_by_impl.get(node.impl_id.as_str()).ok_or_else(|| {
+                LinksetError::new(
+                    E_LINKSET_MISSING_RECEIPT,
+                    format!("missing live attestation for `{}`", node.impl_id),
+                )
+            })?;
+            let elf_hex = blake3::Hash::from_bytes(binding.rx_range.range_blake3())
+                .to_hex()
+                .to_string();
+            if att.code_blake3() != elf_hex {
+                return Err(LinksetError::new(
+                    E_GRAPH_IMAGE_BINDING_MISMATCH,
+                    format!(
+                        "node `{}` LoaderImage RxRange BLAKE3 `{elf_hex}` disagrees with live attested receipt code_blake3 `{}`",
+                        node.impl_id,
+                        att.code_blake3()
+                    ),
+                ));
+            }
+        }
+
+        let root_binding = binding_by_impl[expected_root_id];
+        let root_rx_range = root_binding.rx_range;
+        let root_entry_vaddr = root_binding.entry_vaddr;
+        let mut nonroot_rx_ranges: Vec<RxRange> = Vec::with_capacity(n.saturating_sub(1));
+        for (i, &(_, own_rx)) in own_code_ranges.iter().enumerate() {
+            if i != manifest.root_idx {
+                nonroot_rx_ranges.push(own_rx);
+            }
+        }
+        nonroot_rx_ranges.sort_by_key(|r| (r.vaddr(), r.len()));
+
+        let image_blake3 = image.image_blake3();
+        let image_generation = image.image_generation();
+        let root_impl_id = expected_root_id.to_string();
+        let linkset_blake3 = admit_receipt.linkset_blake3.clone();
+        let policy_blake3 = admit_receipt.policy_blake3.clone();
+        let root_peak_stack_bytes = admit_receipt.locked.root_peak_stack_bytes;
+        let distinct_rx_pages = admit_receipt.locked.distinct_rx_pages;
+        let total_rx_bytes = admit_receipt.locked.total_rx_bytes;
+        let total_arena_bytes = admit_receipt.locked.total_arena_bytes;
+        let edge_count = manifest.edges.len();
+        let required_services_verified = required_services.len();
+
+        let mut gh = blake3::Hasher::new();
+        gh.update(CERTIFIED_ROOT_GRAPH_DOMAIN.as_bytes());
+        gh.update(&[0u8]);
+        gh.update(&image_blake3);
+        gh.update(&image_generation.to_le_bytes());
+        gh.update(linkset_blake3.as_bytes());
+        gh.update(&[0u8]);
+        gh.update(policy_blake3.as_bytes());
+        gh.update(&[0u8]);
+        gh.update(&(manifest.root_idx as u64).to_le_bytes());
+        gh.update(root_impl_id.as_bytes());
+        gh.update(&[0u8]);
+        gh.update(&root_entry_vaddr.to_le_bytes());
+        gh.update(&root_rx_range.range_blake3());
+        gh.update(&(nonroot_rx_ranges.len() as u64).to_le_bytes());
+        for nr in &nonroot_rx_ranges {
+            gh.update(&nr.vaddr().to_le_bytes());
+            gh.update(&nr.len().to_le_bytes());
+            gh.update(&nr.range_blake3());
+        }
+        gh.update(&(verified_three_way_sites as u64).to_le_bytes());
+        gh.update(&(required_services_verified as u64).to_le_bytes());
+        let graph_blake3 = *gh.finalize().as_bytes();
+
+        Ok(Self {
+            image_blake3,
+            image_generation,
+            linkset_blake3,
+            policy_blake3,
+            root_idx: manifest.root_idx,
+            root_impl_id,
+            root_entry_vaddr,
+            root_rx_range,
+            nonroot_rx_ranges,
+            node_count: n,
+            edge_count,
+            verified_three_way_sites,
+            required_services_verified,
+            root_peak_stack_bytes,
+            distinct_rx_pages,
+            total_rx_bytes,
+            total_arena_bytes,
+            admit_receipt,
+            graph_blake3,
+            _sealed: (),
+        })
+    }
+}
+
+fn detect_cycle_dfs(
+    u: usize,
+    adj: &[Vec<(u64, usize)>],
+    color: &mut [u8],
+    manifest: &LinksetManifest,
+) -> Result<(), LinksetError> {
+    color[u] = 1;
+    for &(site_id, v) in &adj[u] {
+        if color[v] == 1 {
+            return Err(LinksetError::new(
+                E_GRAPH_CYCLE_DETECTED,
+                format!(
+                    "cycle detected on edge `{}`[site {site_id}] -> `{}`",
+                    manifest.nodes[u].impl_id, manifest.nodes[v].impl_id
+                ),
+            ));
+        }
+        if color[v] == 0 {
+            detect_cycle_dfs(v, adj, color, manifest)?;
+        }
+    }
+    color[u] = 2;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -12950,5 +14045,815 @@ mod tests {
                 "StoreWorld {label}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // CertifiedRootGraph Release-Graph Invariant & Kill-Criteria Tests
+    // -----------------------------------------------------------------------
+
+    fn build_graph_test_pvh_elf(rx_code_at_0: &[u8], rx_code_at_1000: &[u8], gen: u64) -> LoaderImage<StaticPvh> {
+        use noble_pcc_core::elf64_loader::{
+            ELF_MAGIC, ELF64_EHDR_SIZE, ELF64_PHENTSIZE, ELFCLASS64, ELFDATA2LSB, EM_X86_64,
+            ET_EXEC, EV_CURRENT, PAGE_SIZE, PF_R, PF_W, PF_X,
+        };
+        const PT_LOAD: u32 = 1;
+        const BASE_VADDR: u64 = 0x0020_0000;
+        let rx_pages = 3u64;
+        let rx_size = rx_pages * PAGE_SIZE;
+        let rx_file_off = PAGE_SIZE;
+        let rw_file_off = rx_file_off + rx_size;
+        let rw_vaddr = BASE_VADDR + (rx_pages + 1) * PAGE_SIZE;
+        let mut elf = vec![0u8; (rw_file_off + PAGE_SIZE) as usize];
+
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELFCLASS64;
+        elf[5] = ELFDATA2LSB;
+        elf[6] = EV_CURRENT;
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        elf[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
+        elf[24..32].copy_from_slice(&BASE_VADDR.to_le_bytes());
+        elf[32..40].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes());
+        elf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+        elf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+        let ph0 = ELF64_EHDR_SIZE;
+        elf[ph0..ph0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        elf[ph0 + 4..ph0 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+        elf[ph0 + 8..ph0 + 16].copy_from_slice(&rx_file_off.to_le_bytes());
+        elf[ph0 + 16..ph0 + 24].copy_from_slice(&BASE_VADDR.to_le_bytes());
+        elf[ph0 + 24..ph0 + 32].copy_from_slice(&BASE_VADDR.to_le_bytes());
+        elf[ph0 + 32..ph0 + 40].copy_from_slice(&rx_size.to_le_bytes());
+        elf[ph0 + 40..ph0 + 48].copy_from_slice(&rx_size.to_le_bytes());
+        elf[ph0 + 48..ph0 + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+
+        let ph1 = ph0 + usize::from(ELF64_PHENTSIZE);
+        elf[ph1..ph1 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        elf[ph1 + 4..ph1 + 8].copy_from_slice(&(PF_R | PF_W).to_le_bytes());
+        elf[ph1 + 8..ph1 + 16].copy_from_slice(&rw_file_off.to_le_bytes());
+        elf[ph1 + 16..ph1 + 24].copy_from_slice(&rw_vaddr.to_le_bytes());
+        elf[ph1 + 24..ph1 + 32].copy_from_slice(&rw_vaddr.to_le_bytes());
+        elf[ph1 + 32..ph1 + 40].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+        elf[ph1 + 40..ph1 + 48].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+        elf[ph1 + 48..ph1 + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+
+        let rx_start = rx_file_off as usize;
+        elf[rx_start..rx_start + rx_size as usize].fill(0xCC);
+        elf[rx_start..rx_start + rx_code_at_0.len()].copy_from_slice(rx_code_at_0);
+        let root_off = rx_start + PAGE_SIZE as usize;
+        elf[root_off..root_off + rx_code_at_1000.len()].copy_from_slice(rx_code_at_1000);
+
+        LoaderImage::<StaticPvh>::from_bytes(elf, gen).expect("valid test StaticPvh")
+    }
+
+    fn emit_test_call_rel32(out: &mut Vec<u8>, insn_vaddr: u64, target_vaddr: u64) {
+        let rel = (target_vaddr as i64) - ((insn_vaddr + 5) as i64);
+        let disp = i32::try_from(rel).expect("call rel32 fits i32");
+        out.push(0xE8);
+        out.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    struct ThreeNodeRootGraphFixture {
+        image: LoaderImage<StaticPvh>,
+        manifest: LinksetManifest,
+        policy: RootGraphReleasePolicy,
+        receipts: Vec<NodeReceiptAttestation>,
+        bindings: Vec<RootGraphNodeBinding>,
+        bridge_len: u64,
+        cap_contract_id: String,
+        gpu_contract_id: String,
+        cap_vaddr: u64,
+        gpu_vaddr: u64,
+    }
+
+    fn build_three_node_root_graph_fixture(
+        tamper_elf_site1_target_to_cap: bool,
+        gpu_override_assumed_contract: Option<&str>,
+        gpu_edge_subsumption: Option<&str>,
+    ) -> ThreeNodeRootGraphFixture {
+        const BASE_VADDR: u64 = 0x0020_0000;
+        const ROOT_VADDR: u64 = 0x0020_1000;
+
+        let cap_bytes: Vec<u8> = vec![0x48, 0x31, 0xC0, 0xC3]; // xor rax, rax; ret (4 B)
+        let gpu_bytes: Vec<u8> = vec![0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]; // mov eax, 1; ret (6 B)
+
+        // Root caller prefix: `call cap` (5 B) + `call gpu` (5 B) + `ret` (1 B) = 11 B
+        let caller_len = 11usize;
+        let cap_off = caller_len;
+        let gpu_off = cap_off + cap_bytes.len();
+        let cap_vaddr = ROOT_VADDR + cap_off as u64;
+        let gpu_vaddr = ROOT_VADDR + gpu_off as u64;
+
+        let mut linked_root = Vec::new();
+        emit_test_call_rel32(&mut linked_root, ROOT_VADDR, cap_vaddr);
+        let site1_target = if tamper_elf_site1_target_to_cap {
+            cap_vaddr
+        } else {
+            gpu_vaddr
+        };
+        emit_test_call_rel32(&mut linked_root, ROOT_VADDR + 5, site1_target);
+        linked_root.push(0xC3);
+        assert_eq!(linked_root.len(), caller_len);
+        linked_root.extend_from_slice(&cap_bytes);
+        linked_root.extend_from_slice(&gpu_bytes);
+
+        let mut bridge = Vec::new();
+        bridge.push(0xFA); // cli
+        emit_test_call_rel32(&mut bridge, BASE_VADDR + 1, ROOT_VADDR);
+        bridge.push(0xF4); // hlt
+        let bridge_len = bridge.len() as u64;
+
+        let image = build_graph_test_pvh_elf(&bridge, &linked_root, 1);
+
+        let mk_sw_receipt = |fn_name: &str,
+                             ssa_seed: &[u8],
+                             code: &[u8],
+                             c_len: usize,
+                             vaddr_start: u64,
+                             stack_bound: u64,
+                             callees: Vec<crate::pcc_store_world::VerifiedStoreWorldCalleeInfo>,
+                             call_sites: Vec<VerifiedCallSiteInfo>| {
+            VerifyStoreWorldPccReceipt {
+                schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+                status: "verified".to_string(),
+                verified: true,
+                trust_model: PCC_TRUST_MODEL_DUAL_KERNEL.to_string(),
+                program: format!("ssa:{fn_name}"),
+                fn_name: fn_name.to_string(),
+                ssa_blake3: Some(blake3_domain("noble-graph-test-ssa/v1", ssa_seed)),
+                stmt_blake3: blake3_domain("noble-graph-test-stmt/v1", ssa_seed),
+                semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+                elf_blake3: blake3::Hash::from_bytes(image.image_blake3()).to_hex().to_string(),
+                extraction_mode: Some(
+                    crate::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
+                ),
+                caller_len: c_len,
+                linked_text_len: code.len(),
+                frame_bytes: stack_bound.saturating_sub(8) as usize,
+                static_stack_bound_bytes: stack_bound as usize,
+                linked_text_blake3: hash_pcc_text_bytes(code),
+                raw_linked_text_blake3: blake3::hash(code).to_hex().to_string(),
+                verified_linked_text_hex: noble_ssa::pcc_ssa::bytes_to_hex(code),
+                vaddr_start,
+                vaddr_end: vaddr_start + code.len() as u64,
+                callees,
+                call_sites,
+                transitive_isa_required: vec![],
+                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                lean_ms: 12,
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                inclusive_resource_verified: true,
+                entry_pre_nonvacuous_verified: true,
+                base_olean_pins: BTreeMap::new(),
+                authenticated_base_olean_pins: None,
+                independent_kernel_recheck: Some(
+                    crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                        nanoda_passed: true,
+                        nanoda_ms: 8,
+                        nanoda_declarations_checked: 64,
+                        nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                        leanexport_ms: 4,
+                        exported_bytes: 2048,
+                        export_blake3: blake3_domain("noble-graph-test-exp/v1", ssa_seed),
+                        export_format_version: "3.1.2".to_string(),
+                        axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                        leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                        nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                        leanchecker_paranoid_passed: true,
+                        leanchecker_paranoid_ms: 16,
+                        leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
+                            .to_string(),
+                        exported_theorem_roots: vec![],
+                    },
+                ),
+                builtin_manifest_blake3: None,
+                base_cert_blake3: None,
+                release_receipt_blake3: None,
+            }
+        };
+
+        let cap_rec = mk_sw_receipt(
+            "os_cap_authority",
+            b"os_cap_authority",
+            &cap_bytes,
+            cap_bytes.len(),
+            cap_vaddr,
+            32,
+            vec![],
+            vec![],
+        );
+        let gpu_rec = mk_sw_receipt(
+            "os_gpu_compositor",
+            b"os_gpu_compositor",
+            &gpu_bytes,
+            gpu_bytes.len(),
+            gpu_vaddr,
+            40,
+            vec![],
+            vec![],
+        );
+        let root_rec = mk_sw_receipt(
+            "os_step",
+            b"os_step",
+            &linked_root,
+            caller_len,
+            ROOT_VADDR,
+            128,
+            vec![
+                crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                    callee_idx: 0,
+                    name: "os_cap_authority".to_string(),
+                    builtin_kind: None,
+                    ssa_blake3: cap_rec.ssa_blake3.clone().unwrap(),
+                    raw_text_blake3: cap_rec.raw_linked_text_blake3.clone(),
+                    text_blake3: cap_rec.linked_text_blake3.clone(),
+                    target_offset: cap_off,
+                    byte_len: cap_bytes.len(),
+                    arity: 2,
+                    static_stack_bytes: 32,
+                    isa_required: vec![],
+                    body_subranges: vec![CodeBodySubrange {
+                        start_offset: 0,
+                        end_offset: cap_bytes.len() as u64,
+                    }],
+                },
+                crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                    callee_idx: 1,
+                    name: "os_gpu_compositor".to_string(),
+                    builtin_kind: None,
+                    ssa_blake3: gpu_rec.ssa_blake3.clone().unwrap(),
+                    raw_text_blake3: gpu_rec.raw_linked_text_blake3.clone(),
+                    text_blake3: gpu_rec.linked_text_blake3.clone(),
+                    target_offset: gpu_off,
+                    byte_len: gpu_bytes.len(),
+                    arity: 2,
+                    static_stack_bytes: 40,
+                    isa_required: vec![],
+                    body_subranges: vec![CodeBodySubrange {
+                        start_offset: 0,
+                        end_offset: gpu_bytes.len() as u64,
+                    }],
+                },
+            ],
+            vec![
+                VerifiedCallSiteInfo {
+                    site_id: "site_0".to_string(),
+                    callee_index: 0,
+                    callee_fn: "os_cap_authority".to_string(),
+                    callee_code_blake3: cap_rec.raw_linked_text_blake3.clone(),
+                    callee_ssa_blake3: cap_rec.ssa_blake3.clone().unwrap(),
+                    callee_contract_blake3: None,
+                },
+                VerifiedCallSiteInfo {
+                    site_id: "site_1".to_string(),
+                    callee_index: 1,
+                    callee_fn: "os_gpu_compositor".to_string(),
+                    callee_code_blake3: gpu_rec.raw_linked_text_blake3.clone(),
+                    callee_ssa_blake3: gpu_rec.ssa_blake3.clone().unwrap(),
+                    callee_contract_blake3: None,
+                },
+            ],
+        );
+
+        let attest = |impl_id: &str, rec: &VerifyStoreWorldPccReceipt| -> NodeReceiptAttestation {
+            let witness =
+                InProcessVerifiedWitness::from_store_world_receipt(rec).expect("sw witness");
+            let derived = witness.derive_node_identity(true).expect("derive identity");
+            let binding = NodeReceiptBinding {
+                impl_id: impl_id.to_string(),
+                contract_id: derived.contract_id,
+                abi_id: derived.abi_id,
+                target_fabric: derived.target_fabric,
+                expected_artifact_blake3: rec.raw_linked_text_blake3.clone(),
+                impl_cert_blake3: derived.impl_cert_blake3,
+                isa_required: derived.isa_required,
+                max_stack_bytes: rec.static_stack_bound_bytes as u64,
+                clobbers: derived.clobbers,
+                step_grade: None,
+            };
+            NodeReceiptAttestation::from_in_process_verified(witness, &binding, true)
+                .expect("in-process attestation")
+        };
+
+        let cap_att = attest("impl_cap_authority", &cap_rec);
+        let gpu_att = attest("impl_gpu_compositor", &gpu_rec);
+        let root_att = attest("impl_os_step", &root_rec);
+
+        let clobbers = derive_sysv_x86_64_clobbers(&BTreeSet::new());
+        let assumed_gpu_contract = gpu_override_assumed_contract
+            .unwrap_or(gpu_att.contract_id())
+            .to_string();
+
+        // Strictly sorted by impl_id:
+        //   0: impl_cap_authority
+        //   1: impl_gpu_compositor
+        //   2: impl_os_step (root)
+        let cap_node = LinkNode {
+            impl_id: "impl_cap_authority".to_string(),
+            spec_id: None,
+            contract_id: cap_att.contract_id().to_string(),
+            abi_id: cap_att.abi_id().to_string(),
+            artifact_blake3: Some(cap_att.artifact_blake3().to_string()),
+            receipt_blake3: Some(cap_att.receipt_blake3().to_string()),
+            target_fabric: TargetFabric::X86_64,
+            tier: VerifyTier::T1NativeBytes,
+            isa_required: vec![],
+            checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+            max_stack_bytes: 32,
+            live_stack_bytes: 32,
+            clobbers: clobbers.clone(),
+            step_grade: None,
+            caps: vec!["cap_table".to_string()],
+            oom_success_region: OomSuccessRegion::Scalar(0),
+            repr_id: None,
+            repr_descriptor: None,
+            rx_pages: vec![],
+            rx_bytes: cap_bytes.len() as u64,
+            arena_bytes: 4096,
+            rank: 0,
+            callee_assumptions: vec![],
+        };
+        let gpu_node = LinkNode {
+            impl_id: "impl_gpu_compositor".to_string(),
+            spec_id: None,
+            contract_id: gpu_att.contract_id().to_string(),
+            abi_id: gpu_att.abi_id().to_string(),
+            artifact_blake3: Some(gpu_att.artifact_blake3().to_string()),
+            receipt_blake3: Some(gpu_att.receipt_blake3().to_string()),
+            target_fabric: TargetFabric::X86_64,
+            tier: VerifyTier::T1NativeBytes,
+            isa_required: vec![],
+            checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+            max_stack_bytes: 40,
+            live_stack_bytes: 40,
+            clobbers: clobbers.clone(),
+            step_grade: None,
+            caps: vec!["gpu_fb".to_string()],
+            oom_success_region: OomSuccessRegion::Scalar(0),
+            repr_id: None,
+            repr_descriptor: None,
+            rx_pages: vec![],
+            rx_bytes: gpu_bytes.len() as u64,
+            arena_bytes: 4096,
+            rank: 0,
+            callee_assumptions: vec![],
+        };
+        let root_node = LinkNode {
+            impl_id: "impl_os_step".to_string(),
+            spec_id: None,
+            contract_id: root_att.contract_id().to_string(),
+            abi_id: root_att.abi_id().to_string(),
+            artifact_blake3: Some(root_att.artifact_blake3().to_string()),
+            receipt_blake3: Some(root_att.receipt_blake3().to_string()),
+            target_fabric: TargetFabric::X86_64,
+            tier: VerifyTier::T1NativeBytes,
+            isa_required: vec![],
+            checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+            max_stack_bytes: 128,
+            live_stack_bytes: 32,
+            clobbers: clobbers.clone(),
+            step_grade: None,
+            caps: vec!["cap_table".to_string(), "gpu_fb".to_string()],
+            oom_success_region: OomSuccessRegion::Scalar(0),
+            repr_id: None,
+            repr_descriptor: None,
+            rx_pages: vec![],
+            rx_bytes: linked_root.len() as u64,
+            arena_bytes: 4096,
+            rank: 1,
+            callee_assumptions: vec![
+                CallSiteAssumption {
+                    site_id: 0,
+                    expected_contract_id: cap_att.contract_id().to_string(),
+                    expected_spec_id: None,
+                    assumed_abi_id: None,
+                    target_fabric: TargetFabric::X86_64,
+                    max_stack_bytes: 32,
+                    allowed_clobbers: clobbers.clone(),
+                    step_grade: None,
+                    caps: vec!["cap_table".to_string()],
+                    oom_success_region: OomSuccessRegion::Scalar(0),
+                    expected_repr_id: None,
+                    caller_live_stack: 32,
+                    call_overhead: 8,
+                },
+                CallSiteAssumption {
+                    site_id: 1,
+                    expected_contract_id: assumed_gpu_contract.clone(),
+                    expected_spec_id: None,
+                    assumed_abi_id: None,
+                    target_fabric: TargetFabric::X86_64,
+                    max_stack_bytes: 40,
+                    allowed_clobbers: clobbers,
+                    step_grade: None,
+                    caps: vec!["gpu_fb".to_string()],
+                    oom_success_region: OomSuccessRegion::Scalar(0),
+                    expected_repr_id: None,
+                    caller_live_stack: 32,
+                    call_overhead: 8,
+                },
+            ],
+        };
+
+        let mut manifest = LinksetManifest {
+            schema: LINKSET_SCHEMA.to_string(),
+            root_idx: 2,
+            nodes: vec![cap_node, gpu_node, root_node],
+            edges: vec![
+                LinkEdge {
+                    caller_idx: 2,
+                    site_id: 0,
+                    callee_idx: 0,
+                    state_token: None,
+                    subsumption_blake3: None,
+                },
+                LinkEdge {
+                    caller_idx: 2,
+                    site_id: 1,
+                    callee_idx: 1,
+                    state_token: None,
+                    subsumption_blake3: gpu_edge_subsumption.map(|s| s.to_string()),
+                },
+            ],
+            rx_page_budget: 16,
+            rx_page_size: Some(DEFAULT_RX_PAGE_SIZE),
+            rx_byte_budget: Some(65_536),
+            heap_budget: 65_536,
+            max_instances: 16,
+            root_max_stack_bytes: Some(256),
+            state_token_aliases: vec![],
+            linkset_blake3: None,
+        };
+        manifest.linkset_blake3 = Some(compute_linkset_blake3(&manifest));
+
+        let cap_rx = image
+            .rx_range(cap_vaddr, cap_bytes.len() as u64)
+            .expect("cap rx");
+        let gpu_rx = image
+            .rx_range(gpu_vaddr, gpu_bytes.len() as u64)
+            .expect("gpu rx");
+        let root_rx = image
+            .rx_range(ROOT_VADDR, linked_root.len() as u64)
+            .expect("root rx");
+
+        let bindings = vec![
+            RootGraphNodeBinding {
+                impl_id: "impl_cap_authority".to_string(),
+                rx_range: cap_rx,
+                entry_vaddr: cap_vaddr,
+                caller_code_len: None,
+                parsed_call_sw_sites: vec![],
+            },
+            RootGraphNodeBinding {
+                impl_id: "impl_gpu_compositor".to_string(),
+                rx_range: gpu_rx,
+                entry_vaddr: gpu_vaddr,
+                caller_code_len: None,
+                parsed_call_sw_sites: vec![],
+            },
+            RootGraphNodeBinding {
+                impl_id: "impl_os_step".to_string(),
+                rx_range: root_rx,
+                entry_vaddr: ROOT_VADDR,
+                caller_code_len: Some(caller_len as u64),
+                parsed_call_sw_sites: vec![
+                    ParsedCallSwSite {
+                        site_id: 0,
+                        callee_impl_id: "impl_cap_authority".to_string(),
+                        expected_callee_artifact_blake3: cap_att.artifact_blake3().to_string(),
+                    },
+                    ParsedCallSwSite {
+                        site_id: 1,
+                        callee_impl_id: "impl_gpu_compositor".to_string(),
+                        expected_callee_artifact_blake3: gpu_att.artifact_blake3().to_string(),
+                    },
+                ],
+            },
+        ];
+
+        let mut approved_subsumptions = BTreeMap::new();
+        if let Some(sub_h) = gpu_edge_subsumption {
+            approved_subsumptions.insert(
+                sub_h.to_string(),
+                (gpu_att.contract_id().to_string(), assumed_gpu_contract.clone()),
+            );
+        }
+
+        let policy = RootGraphReleasePolicy {
+            declared_root_impl_ids: vec!["impl_os_step".to_string()],
+            required_services: vec![
+                RequiredServiceEdge {
+                    service_name: "cap_authority".to_string(),
+                    required_event_id: "EV_CAP_CHECK".to_string(),
+                    root_event_site_id: 0,
+                    service_impl_id: "impl_cap_authority".to_string(),
+                    expected_contract_id: cap_att.contract_id().to_string(),
+                },
+                RequiredServiceEdge {
+                    service_name: "gpu_compositor".to_string(),
+                    required_event_id: "EV_GPU_DRAW".to_string(),
+                    root_event_site_id: 1,
+                    service_impl_id: "impl_gpu_compositor".to_string(),
+                    expected_contract_id: assumed_gpu_contract,
+                },
+            ],
+            admit_policy: AdmitPolicy {
+                allowed_tiers: vec![VerifyTier::T1NativeBytes],
+                banned_checkers: vec!["legacy-broken-checker-v0".to_string()],
+                revoked_impls: vec![],
+                isa_profile: vec![],
+            },
+            approved_subsumptions,
+            require_independent_kernel: true,
+        };
+
+        let cap_contract_id = cap_att.contract_id().to_string();
+        let gpu_contract_id = gpu_att.contract_id().to_string();
+
+        ThreeNodeRootGraphFixture {
+            image,
+            manifest,
+            policy,
+            receipts: vec![cap_att, gpu_att, root_att],
+            bindings,
+            bridge_len,
+            cap_contract_id,
+            gpu_contract_id,
+            cap_vaddr,
+            gpu_vaddr,
+        }
+    }
+
+    #[test]
+    fn positive_certified_root_graph_3node_and_bridge_integration_passes() {
+        let fx = build_three_node_root_graph_fixture(false, None, None);
+        let graph = CertifiedRootGraph::validate(
+            &fx.image,
+            &fx.manifest,
+            &fx.policy,
+            &fx.receipts,
+            &fx.bindings,
+        )
+        .expect("connected 3-node root graph must pass");
+
+        assert_eq!(graph.node_count(), 3);
+        assert_eq!(graph.edge_count(), 2);
+        assert_eq!(graph.verified_three_way_sites(), 2);
+        assert_eq!(graph.required_services_verified(), 2);
+        assert_eq!(graph.root_impl_id(), "impl_os_step");
+        assert_eq!(graph.root_entry_vaddr(), 0x0020_1000);
+        assert!(graph.admit_receipt().admitted);
+
+        // End-to-end integration with final-ELF hardware bridge auditor:
+        let entry = crate::bridge_audit::BridgeEntrySpec {
+            pvh_boot_entry_vaddr: 0x0020_0000,
+            pm32_boot_range: None,
+            idt_entry_vaddrs: vec![],
+            bridge_rx_range: crate::bridge_audit::VaddrRange::new(0x0020_0000, fx.bridge_len),
+            allow_int3_trap_padding: true,
+        };
+        let witness =
+            crate::bridge_audit::audit_bridge_against_certified_graph(&fx.image, &graph, &entry)
+                .expect("bridge audit against CertifiedRootGraph must pass");
+        assert_eq!(witness.bridge_to_nonroot_subsystem_edges(), 0);
+        assert_eq!(witness.bridge_to_root_edges(), 1);
+        // Union of embedded child ranges inside root_rx_range is NOT double-counted!
+        assert_eq!(witness.proven_body_bytes(), graph.root_rx_range().len());
+        assert_eq!(
+            witness.unverified_rx_bytes(),
+            3 * 4096 - graph.root_rx_range().len()
+        );
+    }
+
+    /// Mandatory Kill Test #4:
+    /// Dormant/uncalled service node sitting in linkset -> FAILS CLOSED with
+    /// `E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE`!
+    #[test]
+    fn kill4_dormant_uncalled_service_node_fails_closed() {
+        let mut fx = build_three_node_root_graph_fixture(false, None, None);
+
+        // Remove the outgoing edge from root to `impl_gpu_compositor` so `impl_gpu_compositor`
+        // sits dormant/uncalled inside `manifest.nodes`!
+        fx.manifest.edges.retain(|e| e.site_id != 1);
+        fx.manifest.nodes[2]
+            .callee_assumptions
+            .retain(|s| s.site_id != 1);
+        fx.manifest.linkset_blake3 = Some(compute_linkset_blake3(&fx.manifest));
+
+        let err = CertifiedRootGraph::validate(
+            &fx.image,
+            &fx.manifest,
+            &fx.policy,
+            &fx.receipts,
+            &fx.bindings,
+        )
+        .expect_err("dormant/uncalled service node must fail closed");
+        assert_eq!(err.code, E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE);
+
+        // Also test wrong event edge: root calls gpu on site 1, but policy requires EV_GPU_DRAW
+        // to be dispatched through site 0 (which actually reaches cap_authority, NOT gpu)!
+        let mut fx2 = build_three_node_root_graph_fixture(false, None, None);
+        fx2.policy.required_services[1].root_event_site_id = 0;
+        let err_wrong_event = CertifiedRootGraph::validate(
+            &fx2.image,
+            &fx2.manifest,
+            &fx2.policy,
+            &fx2.receipts,
+            &fx2.bindings,
+        )
+        .expect_err("service unreachable through its required event edge must fail closed");
+        assert_eq!(err_wrong_event.code, E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE);
+    }
+
+    /// Mandatory Kill Test #5:
+    /// Three-way site mismatch (decoded ELF `call rel32` target != locked linkset edge) ->
+    /// FAILS CLOSED with `E_GRAPH_THREE_WAY_SITE_MISMATCH`!
+    #[test]
+    fn kill5_three_way_site_mismatch_decoded_elf_vs_locked_edge_fails_closed() {
+        // ELF site 1 emits `call rel32` to `cap_vaddr` instead of `gpu_vaddr`, while locked
+        // linkset edge site 1 declares callee `impl_gpu_compositor` at `gpu_vaddr`!
+        let fx = build_three_node_root_graph_fixture(true, None, None);
+        assert_ne!(fx.cap_vaddr, fx.gpu_vaddr);
+
+        let err = CertifiedRootGraph::validate(
+            &fx.image,
+            &fx.manifest,
+            &fx.policy,
+            &fx.receipts,
+            &fx.bindings,
+        )
+        .expect_err("decoded ELF call target != locked linkset edge must fail closed");
+        assert_eq!(err.code, E_GRAPH_THREE_WAY_SITE_MISMATCH);
+
+        // Also test parsed `call_sw` site callee disagreeing with locked edge!
+        let mut fx_parsed = build_three_node_root_graph_fixture(false, None, None);
+        fx_parsed.bindings[2].parsed_call_sw_sites[1].callee_impl_id =
+            "impl_cap_authority".to_string();
+        let err_parsed = CertifiedRootGraph::validate(
+            &fx_parsed.image,
+            &fx_parsed.manifest,
+            &fx_parsed.policy,
+            &fx_parsed.receipts,
+            &fx_parsed.bindings,
+        )
+        .expect_err("parsed call_sw mismatch must fail closed");
+        assert_eq!(err_parsed.code, E_GRAPH_THREE_WAY_SITE_MISMATCH);
+    }
+
+    #[test]
+    fn certified_root_graph_roots_orphans_cycles_subsumption_revocation_and_detached_rx() {
+        // 1. Missing root & multiple roots -> E_GRAPH_MISSING_OR_MULTIPLE_ROOTS
+        let mut fx_roots = build_three_node_root_graph_fixture(false, None, None);
+        fx_roots.policy.declared_root_impl_ids = vec![];
+        let err_zero = CertifiedRootGraph::validate(
+            &fx_roots.image,
+            &fx_roots.manifest,
+            &fx_roots.policy,
+            &fx_roots.receipts,
+            &fx_roots.bindings,
+        )
+        .expect_err("zero declared roots must fail closed");
+        assert_eq!(err_zero.code, E_GRAPH_MISSING_OR_MULTIPLE_ROOTS);
+
+        fx_roots.policy.declared_root_impl_ids = vec![
+            "impl_os_step".to_string(),
+            "impl_gpu_compositor".to_string(),
+        ];
+        let err_multi = CertifiedRootGraph::validate(
+            &fx_roots.image,
+            &fx_roots.manifest,
+            &fx_roots.policy,
+            &fx_roots.receipts,
+            &fx_roots.bindings,
+        )
+        .expect_err("multiple declared roots must fail closed");
+        assert_eq!(err_multi.code, E_GRAPH_MISSING_OR_MULTIPLE_ROOTS);
+
+        // 2. Disconnected orphan node -> E_GRAPH_DISCONNECTED_NODE
+        let mut fx_orphan = build_three_node_root_graph_fixture(false, None, None);
+        let mut orphan_node = fx_orphan.manifest.nodes[0].clone();
+        orphan_node.impl_id = "impl_zz_orphan".to_string();
+        fx_orphan.manifest.nodes.push(orphan_node);
+        fx_orphan.manifest.linkset_blake3 = Some(compute_linkset_blake3(&fx_orphan.manifest));
+        let err_orphan = CertifiedRootGraph::validate(
+            &fx_orphan.image,
+            &fx_orphan.manifest,
+            &fx_orphan.policy,
+            &fx_orphan.receipts,
+            &fx_orphan.bindings,
+        )
+        .expect_err("disconnected orphan node must fail closed");
+        assert_eq!(err_orphan.code, E_GRAPH_DISCONNECTED_NODE);
+
+        // 3. Cycle -> E_GRAPH_CYCLE_DETECTED
+        let mut fx_cycle = build_three_node_root_graph_fixture(false, None, None);
+        fx_cycle.manifest.edges.push(LinkEdge {
+            caller_idx: 0,
+            site_id: 0,
+            callee_idx: 2, // back-edge to root!
+            state_token: None,
+            subsumption_blake3: None,
+        });
+        let err_cycle = CertifiedRootGraph::validate(
+            &fx_cycle.image,
+            &fx_cycle.manifest,
+            &fx_cycle.policy,
+            &fx_cycle.receipts,
+            &fx_cycle.bindings,
+        )
+        .expect_err("cycle in graph must fail closed");
+        assert_eq!(err_cycle.code, E_GRAPH_CYCLE_DETECTED);
+
+        // 4. Approved directional subsumption (c_new <= c_old) passes, unapproved fails closed,
+        //    and revoked subsumption or revoked child fails closed with E_LINKSET_REVOKED_CERT!
+        let older_gpu_contract = blake3_domain("noble-graph-test-old-contract/v1", b"gpu_v0");
+        let sub_proof = blake3_domain("noble-graph-test-subsumption/v1", b"gpu_v1_refines_v0");
+        let fx_sub = build_three_node_root_graph_fixture(
+            false,
+            Some(&older_gpu_contract),
+            Some(&sub_proof),
+        );
+        assert_ne!(fx_sub.gpu_contract_id, older_gpu_contract);
+        assert_ne!(fx_sub.cap_contract_id, older_gpu_contract);
+        CertifiedRootGraph::validate(
+            &fx_sub.image,
+            &fx_sub.manifest,
+            &fx_sub.policy,
+            &fx_sub.receipts,
+            &fx_sub.bindings,
+        )
+        .expect("approved directional subsumption must pass");
+
+        let mut fx_unapproved = build_three_node_root_graph_fixture(
+            false,
+            Some(&older_gpu_contract),
+            Some(&sub_proof),
+        );
+        fx_unapproved.policy.approved_subsumptions.clear();
+        let err_unapproved = CertifiedRootGraph::validate(
+            &fx_unapproved.image,
+            &fx_unapproved.manifest,
+            &fx_unapproved.policy,
+            &fx_unapproved.receipts,
+            &fx_unapproved.bindings,
+        )
+        .expect_err("unapproved directional subsumption must fail closed");
+        assert_eq!(
+            err_unapproved.code,
+            E_GRAPH_SUBSUMPTION_OR_REVOCATION_FAILED
+        );
+
+        let mut fx_revoked_sub = build_three_node_root_graph_fixture(
+            false,
+            Some(&older_gpu_contract),
+            Some(&sub_proof),
+        );
+        fx_revoked_sub
+            .policy
+            .admit_policy
+            .revoked_impls
+            .push(sub_proof.clone());
+        let err_rev_sub = CertifiedRootGraph::validate(
+            &fx_revoked_sub.image,
+            &fx_revoked_sub.manifest,
+            &fx_revoked_sub.policy,
+            &fx_revoked_sub.receipts,
+            &fx_revoked_sub.bindings,
+        )
+        .expect_err("revoked subsumption proof must fail closed");
+        assert_eq!(err_rev_sub.code, E_LINKSET_REVOKED_CERT);
+
+        let mut fx_revoked_child = build_three_node_root_graph_fixture(false, None, None);
+        fx_revoked_child
+            .policy
+            .admit_policy
+            .revoked_impls
+            .push("impl_gpu_compositor".to_string());
+        let err_rev_child = CertifiedRootGraph::validate(
+            &fx_revoked_child.image,
+            &fx_revoked_child.manifest,
+            &fx_revoked_child.policy,
+            &fx_revoked_child.receipts,
+            &fx_revoked_child.bindings,
+        )
+        .expect_err("revoked child service must fail closed");
+        assert_eq!(err_rev_child.code, E_LINKSET_REVOKED_CERT);
+
+        // 5. Detached RxRange from another LoaderImage -> E_GRAPH_IMAGE_BINDING_MISMATCH
+        let mut fx_det = build_three_node_root_graph_fixture(false, None, None);
+        let other_img = build_graph_test_pvh_elf(&[0xFA, 0xF4], &[0x48, 0x31, 0xC0, 0xC3], 99);
+        let detached_rx = other_img.rx_range(0x0020_1000, 4).expect("other rx");
+        fx_det.bindings[0].rx_range = detached_rx;
+        fx_det.bindings[0].entry_vaddr = detached_rx.vaddr();
+        let err_det = CertifiedRootGraph::validate(
+            &fx_det.image,
+            &fx_det.manifest,
+            &fx_det.policy,
+            &fx_det.receipts,
+            &fx_det.bindings,
+        )
+        .expect_err("detached RxRange from another LoaderImage must fail closed");
+        assert_eq!(err_det.code, E_GRAPH_IMAGE_BINDING_MISMATCH);
     }
 }

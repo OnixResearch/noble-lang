@@ -11,6 +11,7 @@
 //! - Consumer-owned hash-pinned Lean 4.35 theorem binder and independent kernel re-check
 //!   runner (`nanoda_bin` + `leanchecker-paranoid --fresh`) (`pcc_mem`, `certify`, `equiv`)
 
+pub mod bridge_audit;
 pub mod certify;
 pub mod claim_registry;
 pub mod cli;
