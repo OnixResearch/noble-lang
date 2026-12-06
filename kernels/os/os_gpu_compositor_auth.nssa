@@ -1,0 +1,269 @@
+// Phase 3B Track 3: Capability-Authenticated GPU Compositor Kernel
+// (`os_gpu_compositor_auth_exec`, closing Astra P1-10 Caller-Identity Impersonation).
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (0 Clang/LLVM,
+// <= 4,096 B `.text` — single 4 KiB W^X RX page) and independently proven down to exact
+// loader-view machine bytes by `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` strict 8 MiB stack + `leanchecker-paranoid --fresh`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %disp          : u8* (4096 B, writable)
+//   rsi = %io            : u8* (64 B, writable)
+//   rdx = %op            : i64
+//   rcx = %caller_cap_id : i64 (unforgeable capability handle in 0..15, or KERNEL_AUTH_TOKEN for op=0)
+//   rax = result         : i64 (>= 0 on success; negative error code on failure)
+//
+// `%disp` memory layout (4096 B total, little-endian):
+//   Capability Authority Table c (0..15) at 64 + c*32 [64..576):
+//     +0   valid (0=free/revoked, 1=active)
+//     +8   sip_owner_id (authenticated SIP owner ID — NEVER taken from %io!)
+//     +16  rights_mask (0x01=CREATE, 0x02=RECONFIG, 0x04=DRAW, 0x08=DESTROY, 0x10=COMPOSITE)
+//     +24  generation (monotonic)
+//   Surface Table s (0..7) at 576 + s*64 [576..1088):
+//     +0   live (0=free, 1=live)
+//     +8   owner (authenticated SIP owner ID bound from cap_table)
+//     +16  generation (monotonic generational handle)
+//     +24  x (0..15)
+//     +32  y (0..15)
+//     +40  w (1..16)
+//     +48  h (1..16)
+//     +56  rgba_color (u32 zero-extended in u64)
+//   Framebuffer tile [1088..2112):
+//     16x16 RGBA32 linear tile = 1024 B, pixel (col, row) at 1088 + (row*16 + col)*4.
+//
+// Operations:
+//   0: OP_KERNEL_GRANT_CAP (requires %caller_cap_id == 0x4B45524E)
+//        %io: [0]=cap_id, [1]=valid(0|1), [2]=sip_owner_id, [3]=rights_mask -> returns 0
+//   1: OP_CREATE_SURFACE (requires RIGHT_CREATE=0x01, FREE slot only)
+//        %io: [0]=surf_id, [1]=ignored, [2]=x, [3]=y, [4]=w, [5]=h, [6]=rgba -> returns new_gen
+//   2: OP_RECONFIG_SURFACE (requires RIGHT_RECONFIG=0x02, live+gen+auth_owner)
+//        %io: [0]=surf_id, [1]=expected_gen, [2]=x, [3]=y, [4]=w, [5]=h, [6]=rgba -> returns 0
+//   3: OP_DRAW_RECT (requires RIGHT_DRAW=0x04, live+gen+auth_owner)
+//        %io: [0]=surf_id, [1]=expected_gen, [2]=rgba -> returns 0
+//   4: OP_DESTROY_SURFACE (requires RIGHT_DESTROY=0x08, live+gen+auth_owner)
+//        %io: [0]=surf_id, [1]=expected_gen -> returns 0
+//   5: OP_COMPOSITE (requires RIGHT_COMPOSITE=0x10, live+gen+auth_owner)
+//        %io: [0]=surf_id, [1]=expected_gen -> returns pixels_written
+//
+// Error codes:
+//   -2   ERR_INVALID_OP
+//   -30  ERR_CAP_DENIED        (invalid/revoked/OOB cap, missing right, or cross-SIP impersonation)
+//   -31  ERR_SURFACE_SLOT_LIVE (OP_CREATE_SURFACE on a live slot, even same owner)
+//   -32  ERR_STALE_GENERATION  (surface not live or generation mismatch)
+//   -90  ERR_FB_OOB            (slot/cap ID or rectangle bounds out of range)
+@pre writable_const 0 4096
+@pre writable_const 1 64
+fn os_gpu_compositor_auth_exec(buf.u8 %disp, buf.u8 %io, %op: i64, %caller_cap_id: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %m_cap = const 0x1E0
+  %m_surf = const 0x1C0
+  %m_fb = const 0x3FC
+  %m_u32 = const 0xFFFFFFFF
+  %kern_tok = const 0x4B45524E
+  %e_denied = const -30
+  %e_live = const -31
+  %e_stale = const -32
+  %e_oob = const -90
+
+  // Base pointers: cap_table [64..576), surfaces [576..1088), framebuffer [1088..2112).
+  %p_cap = i64.add %disp, 64
+  %p_surf = i64.add %disp, 576
+  %p_fb = i64.add %disp, 1088
+
+  // Load request words from %io.
+  %a0 = buf.load.u64 %io, %c0
+  %a1 = buf.load.u64 %io, %c8
+  %a2 = buf.load.u64 %io, %c16
+  %a3 = buf.load.u64 %io, %c24
+  %a4 = buf.load.u64 %io, %c32
+  %a5 = buf.load.u64 %io, %c40
+  %a6 = buf.load.u64 %io, %c48
+
+  let mut %ret = -2
+  let mut %write_rect = 0
+
+  if %op {
+    // User ops 1..5: authenticate capability handle & right bit first.
+    %op_m1 = i64.sub %op, %c1
+    %op_ok = i64.ult %op_m1, %c5
+    if %op_ok {
+      %cid_ok = i64.ult %caller_cap_id, %c16
+      %cid_sh = i64.shl %caller_cap_id, %c5
+      %co0 = i64.and %cid_sh, %m_cap
+      %co1 = i64.add %co0, %c8
+      %co2 = i64.add %co0, %c16
+      %cap_val = buf.load.u64 %p_cap, %co0
+      %auth_own = buf.load.u64 %p_cap, %co1
+      %cap_rts = buf.load.u64 %p_cap, %co2
+      %cap_is1 = i64.eq %cap_val, %c1
+      %cap_ok = i64.and %cid_ok, %cap_is1
+      %cap_mask = i64.sub %c0, %cap_ok
+      %req_bit = i64.shl %c1, %op_m1
+      %rt_hit = i64.and %cap_rts, %req_bit
+      %auth_ok = i64.and %rt_hit, %cap_mask
+
+      if %auth_ok {
+        %sid_ok = i64.ult %a0, %c8
+        if %sid_ok {
+          %sid_sh = i64.shl %a0, 6
+          %s0 = i64.and %sid_sh, %m_surf
+          %s1 = i64.add %s0, %c8
+          %s2 = i64.add %s0, %c16
+          %s3 = i64.add %s0, %c24
+          %s4 = i64.add %s0, %c32
+          %s5 = i64.add %s0, %c40
+          %s6 = i64.add %s0, %c48
+          %s7 = i64.add %s0, %c56
+          %s_live = buf.load.u64 %p_surf, %s0
+          %s_own = buf.load.u64 %p_surf, %s1
+          %s_gen = buf.load.u64 %p_surf, %s2
+
+          // Precompute rectangle bounds check (used by op 1 CREATE and op 2 RECONFIG).
+          %wm1 = i64.sub %a4, %c1
+          %hm1 = i64.sub %a5, %c1
+          %xend = i64.add %a2, %wm1
+          %yend = i64.add %a3, %hm1
+          %u0 = i64.or %a2, %a3
+          %u1 = i64.or %u0, %wm1
+          %u2 = i64.or %u1, %hm1
+          %u3 = i64.or %u2, %xend
+          %u4 = i64.or %u3, %yend
+          %rect_ok = i64.ult %u4, %c16
+
+          if %op_m1 {
+            // ops 2..5: require live == 1, generation == expected_gen, owner == auth_own.
+            %is_live = i64.eq %s_live, %c1
+            %gen_eq = i64.eq %s_gen, %a1
+            %live_gen = i64.and %is_live, %gen_eq
+            if %live_gen {
+              %own_eq = i64.eq %s_own, %auth_own
+              if %own_eq {
+                // op 2: OP_RECONFIG_SURFACE
+                %is_op2 = i64.eq %op, %c2
+                if %is_op2 {
+                  if %rect_ok {
+                    %write_rect = copy %c1
+                    %ret = copy %c0
+                  } else {
+                    %ret = copy %e_oob
+                  }
+                } else {
+                  // op 3: OP_DRAW_RECT
+                  %is_op3 = i64.eq %op, 3
+                  if %is_op3 {
+                    %rgba3 = i64.and %a2, %m_u32
+                    buf.store.u64 %p_surf, %s7, %rgba3
+                    %ret = copy %c0
+                  } else {
+                    // op 4: OP_DESTROY_SURFACE
+                    %is_op4 = i64.eq %op, %c4
+                    if %is_op4 {
+                      buf.store.u64 %p_surf, %s0, %c0
+                      %ret = copy %c0
+                    } else {
+                      // op 5: OP_COMPOSITE
+                      %sx = buf.load.u64 %p_surf, %s3
+                      %sy = buf.load.u64 %p_surf, %s4
+                      %sw = buf.load.u8 %p_surf, %s5
+                      %sh = buf.load.u8 %p_surf, %s6
+                      %scol = buf.load.u64 %p_surf, %s7
+
+                      for %r in 0..%sh {
+                        %row = i64.add %sy, %r
+                        %row_base = i64.shl %row, %c4
+                        for %c in 0..%sw {
+                          %col = i64.add %sx, %c
+                          %pix_idx = i64.add %row_base, %col
+                          %pix_sh = i64.shl %pix_idx, %c2
+                          %pix_off = i64.and %pix_sh, %m_fb
+                          buf.store.u32 %p_fb, %pix_off, %scol
+                        }
+                      }
+                      %ret = i64.mul %sw, %sh
+                    }
+                  }
+                }
+              } else {
+                %ret = copy %e_denied
+              }
+            } else {
+              %ret = copy %e_stale
+            }
+          } else {
+            // op 1: OP_CREATE_SURFACE (FREE slot only, owner bound from cap_table!)
+            if %rect_ok {
+              if %s_live {
+                %ret = copy %e_live
+              } else {
+                %ngen = i64.add %s_gen, %c1
+                buf.store.u64 %p_surf, %s0, %c1
+                buf.store.u64 %p_surf, %s1, %auth_own
+                buf.store.u64 %p_surf, %s2, %ngen
+                %write_rect = copy %c1
+                %ret = copy %ngen
+              }
+            } else {
+              %ret = copy %e_oob
+            }
+          }
+
+          if %write_rect {
+            %rgba_w = i64.and %a6, %m_u32
+            buf.store.u64 %p_surf, %s3, %a2
+            buf.store.u64 %p_surf, %s4, %a3
+            buf.store.u64 %p_surf, %s5, %a4
+            buf.store.u64 %p_surf, %s6, %a5
+            buf.store.u64 %p_surf, %s7, %rgba_w
+          } else {
+            %noop_wr = copy %c0
+          }
+        } else {
+          %ret = copy %e_oob
+        }
+      } else {
+        %ret = copy %e_denied
+      }
+    } else {
+      %noop_op = copy %c0
+    }
+  } else {
+    // op 0: OP_KERNEL_GRANT_CAP
+    %is_kern = i64.eq %caller_cap_id, %kern_tok
+    if %is_kern {
+      %tc_ok = i64.ult %a0, %c16
+      %val_ok = i64.ult %a1, %c2
+      %g_ok = i64.and %tc_ok, %val_ok
+      if %g_ok {
+        %tc_sh = i64.shl %a0, %c5
+        %to0 = i64.and %tc_sh, %m_cap
+        %to1 = i64.add %to0, %c8
+        %to2 = i64.add %to0, %c16
+        %to3 = i64.add %to0, %c24
+        %prev_g = buf.load.u64 %p_cap, %to3
+        %new_g = i64.add %prev_g, %c1
+        buf.store.u64 %p_cap, %to0, %a1
+        buf.store.u64 %p_cap, %to1, %a2
+        buf.store.u64 %p_cap, %to2, %a3
+        buf.store.u64 %p_cap, %to3, %new_g
+        %ret = copy %c0
+      } else {
+        %ret = copy %e_oob
+      }
+    } else {
+      %ret = copy %e_denied
+    }
+  }
+
+  ret %ret
+}

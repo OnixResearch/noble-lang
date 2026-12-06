@@ -1,0 +1,59 @@
+{
+  "schema": "noble-p3b-gpu-auth-cap-receipt/v1",
+  "milestone": "P3B-Track3-GPU-Auth-Cap-Kernel",
+  "closes_finding": "Astra-P1-10-Caller-Identity-Impersonation",
+  "status": "passed",
+  "timestamp_utc": "2026-12-06T03:12:01.398Z",
+  "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "compiler_chain": "noble-lower compile-store-world (0 Clang/LLVM, 0 .ncore, 0 C11)",
+  "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+  "kernel": {
+    "source_relpath": "kernels/os/os_gpu_compositor_auth.nssa",
+    "fn_name": "os_gpu_compositor_auth_exec",
+    "ssa_blake3": "00f6971f7a3b3c4087558a4eceda6f634b3f970f49b5c0d0f874ea3cda340791",
+    "raw_linked_text_blake3": "0831b5144b36eae8ee10bac57e1e9eba047f8f021ef5f6dc49d79e2b8ecd178b",
+    "linked_text_blake3": "1b339bfd4e51ee7874d73964ec941d0c7c7edd98d4bdec346ea0a7a44881ded9",
+    "linked_text_len_bytes": 4072,
+    "single_4kib_wx_page": true,
+    "stmt_count": 161,
+    "frame_bytes": 944,
+    "static_stack_bound_bytes": 952,
+    "compile_wall_ms": 3.859
+  },
+  "pcc_verification": {
+    "verified": true,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "entry_pre_nonvacuous_verified": true,
+    "inclusive_resource_verified": true,
+    "lean_ms": 11803,
+    "nanoda_passed": true,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_ms": 10072,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 309238,
+    "tamper_negative_control": {
+      "passed": true,
+      "error_code": "E_PCC_SW_BYTES_MISMATCH",
+      "bit_flip_offset_in_text": 2036
+    }
+  },
+  "live_zen5_prot_none_fuzz": {
+    "total_calls": 5000,
+    "hi_guard_calls": 2512,
+    "lo_guard_calls": 2488,
+    "mismatches": 0,
+    "sigsegv_count": 0,
+    "composite_calls": 16,
+    "total_pixels_written": 348,
+    "cap_denied_count": 3895,
+    "live_slot_denied_count": 142,
+    "stale_gen_denied_count": 225,
+    "oob_denied_count": 151,
+    "wall_ms": 23.687
+  },
+  "total_wall_ms": 664571.469
+}
