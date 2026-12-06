@@ -6235,6 +6235,7 @@ mod tests {
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         }
     }
 
@@ -6521,6 +6522,7 @@ mod tests {
                 nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
             }),
             leaf_manifest_blake3: None,
+            release_receipt_blake3: None,
         }
     }
 
@@ -7018,6 +7020,7 @@ mod tests {
                 nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
             }),
             leaf_manifest_blake3: None,
+            release_receipt_blake3: None,
         };
         let fake_json = serde_json::to_string(&fake_receipt).expect("serialize fake leaf receipt");
         let binding = NodeReceiptBinding {
@@ -7243,6 +7246,7 @@ mod tests {
             ),
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
         };
         let sw_json = serde_json::to_string(&sw_receipt).expect("serialize sw receipt");
         let mut sw_binding = NodeReceiptBinding {
@@ -8583,6 +8587,7 @@ mod tests {
             ),
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
         };
         let sw_val = serde_json::to_value(&sw_receipt).expect("sw value");
 
@@ -10752,6 +10757,7 @@ mod tests {
                     ),
                     builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
                 }
             };
 
@@ -11992,6 +11998,7 @@ mod tests {
             ),
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
         };
 
         // 1. `ssa:` program with `ssa_blake3: None` MUST fail closed with `E_LINKSET_MISSING_SSA_BLAKE3`.
@@ -12257,6 +12264,7 @@ mod tests {
                 registered_in_store: false,
                 registered_lean_module: None,
                 store_index_blake3: None,
+                release_receipt_blake3: None,
             }
         };
 
@@ -12422,6 +12430,7 @@ mod tests {
                 ),
                 builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
             }
         };
 
@@ -12532,6 +12541,7 @@ mod tests {
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
 
         let mk_sw = |subranges: Vec<CodeBodySubrange>| VerifyStoreWorldPccReceipt {
@@ -12606,6 +12616,7 @@ mod tests {
             ),
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
         };
 
         let valid_sub = vec![
@@ -12806,6 +12817,7 @@ mod tests {
                 registered_in_store: false,
                 registered_lean_module: None,
                 store_index_blake3: None,
+                release_receipt_blake3: None,
             }
         };
 
@@ -12893,6 +12905,7 @@ mod tests {
                 ),
                 builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
             }
         };
 

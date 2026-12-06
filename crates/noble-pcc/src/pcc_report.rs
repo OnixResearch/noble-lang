@@ -7673,6 +7673,7 @@ mod tests {
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
         let receipt_json = serde_json::to_string(&receipt).expect("serialize receipt");
         let rec = extract_verified_record_from_receipt_json_with_authority(
@@ -7769,6 +7770,7 @@ mod tests {
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
 
         // 1. Authentic receipt carrying compiled-in tool & semantics pins passes strict mode & sets provenance_verified=true!
@@ -8006,6 +8008,7 @@ mod tests {
                 ),
                 builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
             }
         };
 
@@ -8572,6 +8575,7 @@ mod tests {
             ),
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
         };
 
         // 1a. Synthetic 12-byte DynamicSymbol fixture:
@@ -8716,6 +8720,7 @@ mod tests {
             ),
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
         };
         let raw = serde_json::to_string(&receipt).unwrap();
 
@@ -9160,6 +9165,7 @@ mod tests {
                     nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
                 }),
                 leaf_manifest_blake3: None,
+                release_receipt_blake3: None,
             }
         };
 
@@ -9998,6 +10004,7 @@ mod tests {
                     nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
                 }),
                 leaf_manifest_blake3: None,
+                release_receipt_blake3: None,
             };
             let forged_json = serde_json::to_string(&forged_receipt).unwrap();
 
@@ -10695,6 +10702,7 @@ mod tests {
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
 
         // 1. Linked caller with non-empty callees: MUST NOT emit unconditional `step_bound`;
@@ -10922,6 +10930,7 @@ mod tests {
                 nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
             }),
             leaf_manifest_blake3: None,
+            release_receipt_blake3: None,
         };
 
         // (a) Valid static PVH ET_EXEC ELF with `p_paddr == p_vaddr` PASSES; mutating `p_paddr != p_vaddr`
@@ -11213,6 +11222,7 @@ mod tests {
                 nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
             }),
             leaf_manifest_blake3: None,
+            release_receipt_blake3: None,
         };
         let err = extract_verified_record_from_receipt_json_with_options(
             &elf,
@@ -11338,6 +11348,7 @@ mod tests {
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
 
         // 1. Contradictory `callees: []` with non-empty `call_sites` MUST fail closed!
@@ -11486,6 +11497,7 @@ mod tests {
             independent_kernel_recheck: None,
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
         };
         let err_sw_empty_callees = extract_verified_record_from_receipt_json(
             &elf,
@@ -11693,6 +11705,7 @@ mod tests {
                 registered_in_store: false,
                 registered_lean_module: None,
                 store_index_blake3: None,
+                release_receipt_blake3: None,
             }
         };
 
@@ -12085,6 +12098,7 @@ mod tests {
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
         let linked_json = serde_json::to_string(&linked_receipt).unwrap();
 
@@ -12324,6 +12338,7 @@ mod tests {
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
         let linked_json = serde_json::to_string(&linked_receipt).unwrap();
 
@@ -12609,6 +12624,7 @@ mod tests {
             independent_kernel_recheck: None,
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
         };
         let (kv_sw_store_dir, pinned_kv_builtin) = pin_test_builtin_sw_manifest(
             "r26_p1_2_kv",
@@ -12873,6 +12889,7 @@ mod tests {
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
         let linked_json = serde_json::to_string(&linked_receipt).unwrap();
         let err_unpinned_outer = build_coverage_report_with_policy(
@@ -13260,6 +13277,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 independent_kernel_recheck: None,
                 builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
             }
         };
 
@@ -13596,6 +13614,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
             leaf_manifest_blake3: None,
+            release_receipt_blake3: None,
         };
         let leaf_rec = extract_verified_record_from_receipt_json(
             &leaf_elf,
@@ -13673,6 +13692,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
         let err_ingest = extract_verified_record_from_receipt_json(
             truncated_elf,
@@ -13898,6 +13918,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
 
         let receipt_json = serde_json::to_string(&receipt).unwrap();
@@ -14097,6 +14118,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             independent_kernel_recheck: None,
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
         };
         let sw_empty_json = serde_json::to_string(&sw_receipt_empty).unwrap();
         let sw_err = build_coverage_report_with_policy(
@@ -14201,6 +14223,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
         let sc_empty_json = serde_json::to_string(&sc_receipt_empty).unwrap();
         let sc_err = build_coverage_report_with_policy(
@@ -14414,6 +14437,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 ),
                 builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
             }
         };
 
@@ -14613,6 +14637,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
 
         let ok_leaf = extract_verified_record_from_receipt_json_with_authority(
@@ -15188,6 +15213,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 independent_kernel_recheck: None,
                 builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
             }
         };
 
@@ -15510,6 +15536,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
         build_coverage_report_with_authority(
             &elf,
@@ -15571,6 +15598,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             independent_kernel_recheck: None,
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
         };
 
         for (prog, fn_name, ssa_opt, stmt) in [
@@ -15958,6 +15986,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
         extract_verified_record_from_receipt_json_with_authority(
             &elf,
@@ -16738,6 +16767,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
 
         let sc_x_json = serde_json::to_string(&mk_linked(Some(&export_x))).unwrap();
@@ -16895,6 +16925,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             }),
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
+            release_receipt_blake3: None,
         };
 
         let sw_b_x = serde_json::to_string(&mk_sw_builtin(Some(&export_x))).unwrap();
@@ -17072,6 +17103,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
             leaf_manifest_blake3: None,
+            release_receipt_blake3: None,
         };
 
         // 1. Positive control: canonical name + pinned semantics passes non-strict static PVH!
@@ -17213,6 +17245,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
                 nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
             }),
             leaf_manifest_blake3: None,
+            release_receipt_blake3: None,
         };
 
         let mk_linked_builtin_receipt = |exp: Option<&str>| VerifyLinkedPccReceipt {
@@ -17269,6 +17302,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
 
         let (dir_pin, man_pin) = pin_test_leaf_manifest(

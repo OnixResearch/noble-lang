@@ -4,10 +4,110 @@
 
 use std::collections::BTreeSet;
 
+use crate::pcc_elf::{
+    LeanTrustOptions, PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256,
+};
+
 use super::custody::{
     AdmittedBaseClosure, PinnedToolchain, ReleaseDenial, SourceSnapshot, RELEASE_NANODA_STACK_BYTES,
     RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
 };
+
+/// Single release-authority predicate checking whether `trust` + `lean_binary_sha256` +
+/// semantics/base/callee-store pins satisfy pinned release custody.
+///
+/// Exhaustively destructures `LeanTrustOptions` with ZERO `..` wildcards.
+pub fn is_release_pinned_trust(
+    semantics_pinned: bool,
+    base_oleans_authenticated: bool,
+    callee_store_pinned: bool,
+    trust: &LeanTrustOptions,
+    lean_binary_sha256: &str,
+) -> bool {
+    let LeanTrustOptions {
+        ref expected_lean_sha256,
+        ref expected_libleanshared_sha256,
+        allow_unpinned_lean,
+        allow_unpinned_semantics,
+        expected_source_closure: _,
+        expected_olean_blake3: _,
+        require_pinned_oleans: _,
+        allow_unpinned_base_cache,
+    } = *trust;
+
+    if !semantics_pinned
+        || !base_oleans_authenticated
+        || !callee_store_pinned
+        || allow_unpinned_lean
+        || allow_unpinned_semantics
+        || allow_unpinned_base_cache
+    {
+        return false;
+    }
+    if let Some(ref explicit) = expected_lean_sha256 {
+        if !explicit
+            .trim()
+            .eq_ignore_ascii_case(PINNED_LEAN_435_BINARY_SHA256)
+        {
+            return false;
+        }
+    }
+    if let Some(ref explicit_lib) = expected_libleanshared_sha256 {
+        if !explicit_lib
+            .trim()
+            .eq_ignore_ascii_case(PINNED_LIBLEANSHARED_435_SHA256)
+        {
+            return false;
+        }
+    }
+    lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
+}
+
+/// Single release-authority `trust_model` classifier with a caller-selected pinned mode label.
+pub fn classify_trust_model_with_label(
+    pinned_mode_label: &str,
+    semantics_pinned: bool,
+    base_oleans_authenticated: bool,
+    callee_store_pinned: bool,
+    trust: &LeanTrustOptions,
+    lean_binary_sha256: &str,
+) -> String {
+    if !is_release_pinned_trust(
+        semantics_pinned,
+        base_oleans_authenticated,
+        callee_store_pinned,
+        trust,
+        lean_binary_sha256,
+    ) {
+        "unpinned-dev".to_string()
+    } else {
+        pinned_mode_label.to_string()
+    }
+}
+
+/// Single release-authority `trust_model` classifier shared by all PCC verifiers.
+pub fn classify_trust_model(
+    independent_kernel: bool,
+    semantics_pinned: bool,
+    base_oleans_authenticated: bool,
+    callee_store_pinned: bool,
+    trust: &LeanTrustOptions,
+    lean_binary_sha256: &str,
+) -> String {
+    let label = if independent_kernel {
+        RELEASE_TRUST_MODEL
+    } else {
+        "lean4.35-only"
+    };
+    classify_trust_model_with_label(
+        label,
+        semantics_pinned,
+        base_oleans_authenticated,
+        callee_store_pinned,
+        trust,
+        lean_binary_sha256,
+    )
+}
 
 /// Domain tag for canonical `Subject::claim_id`.
 pub const RELEASE_CLAIM_ID_DOMAIN: &str = "noble-pcc-release-claim-id/v1";

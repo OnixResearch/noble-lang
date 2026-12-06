@@ -43,6 +43,15 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+
+use crate::release::check::{
+    classify_trust_model, evaluate_release_gate, is_release_pinned_trust, DevDiagnostic,
+    DualKernelObservation, Subject,
+};
+use crate::release::custody::{
+    AdmittedBaseClosure, PinnedToolchain, SourceSnapshot, RELEASE_TRUST_MODEL,
+};
+use crate::release::receipt::ReleaseReceipt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -64,7 +73,6 @@ use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 use crate::pcc_elf::{
     apply_scrubbed_lean_env_with_paths, emit_lean_byte_list,
     extract_elf_symbol_text_with_max_bytes, resolve_and_verify_independent_kernel_tools,
-    PINNED_LIBLEANSHARED_435_SHA256,
     resolve_and_verify_lean_toolchain, resolve_private_olean_cache_root, LeanTrustOptions,
     MAX_PCC_TEXT_BYTES, PINNED_LEAN_435_BINARY_SHA256,
 };
@@ -1600,6 +1608,10 @@ pub struct VerifyLeafPccReceipt {
     /// `--write-leaf-manifest` + `--expected-leaf-manifest-blake3` was supplied (`R35 P1-2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_manifest_blake3: Option<String>,
+    /// Canonical `ReleaseReceipt::receipt_blake3()` minted ONLY when `evaluate_release_gate`
+    /// succeeds under pinned dual-kernel release custody (`None` on dev/unpinned/single-kernel runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_receipt_blake3: Option<String>,
 }
 
 // ============================================================================
@@ -2206,34 +2218,8 @@ pub fn verify_leaf_semantics_pin(
     Ok(matches_pin)
 }
 
-fn is_pinned_release_leaf_lean_trust(
-    trust: &LeanTrustOptions,
-    lean_binary_sha256: &str,
-) -> bool {
-    if trust.allow_unpinned_lean {
-        return false;
-    }
-    if let Some(ref explicit) = trust.expected_lean_sha256 {
-        if !explicit
-            .trim()
-            .eq_ignore_ascii_case(PINNED_LEAN_435_BINARY_SHA256)
-        {
-            return false;
-        }
-    }
-    if let Some(ref explicit_lib) = trust.expected_libleanshared_sha256 {
-        if !explicit_lib
-            .trim()
-            .eq_ignore_ascii_case(PINNED_LIBLEANSHARED_435_SHA256)
-        {
-            return false;
-        }
-    }
-    lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
-}
-
 /// Compute honest `trust_model` label unified with `pcc_linked.rs` and `pcc_store_world.rs`,
-/// incorporating base `.olean` cache authentication (R11 P1 #3).
+/// routed through the single release authority `crate::release::check::classify_trust_model`.
 pub fn compute_leaf_trust_model_with_pins(
     independent_kernel: bool,
     semantics_pinned: bool,
@@ -2241,17 +2227,14 @@ pub fn compute_leaf_trust_model_with_pins(
     trust: &LeanTrustOptions,
     lean_binary_sha256: &str,
 ) -> String {
-    if !semantics_pinned
-        || !base_oleans_authenticated
-        || trust.allow_unpinned_semantics
-        || !is_pinned_release_leaf_lean_trust(trust, lean_binary_sha256)
-    {
-        "unpinned-dev".to_string()
-    } else if independent_kernel {
-        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
-    } else {
-        "lean4.35-only".to_string()
-    }
+    classify_trust_model(
+        independent_kernel,
+        semantics_pinned,
+        base_oleans_authenticated,
+        true,
+        trust,
+        lean_binary_sha256,
+    )
 }
 
 /// Compute honest `trust_model` label unified with `pcc_linked.rs` and `pcc_store_world.rs`.
@@ -2287,11 +2270,13 @@ pub fn compute_leaf_authenticated_base_olean_pins(
     trust: &LeanTrustOptions,
     lean_binary_sha256: &str,
 ) -> Option<BTreeMap<String, String>> {
-    if base_oleans_authenticated
-        && semantics_pinned
-        && !trust.allow_unpinned_semantics
-        && is_pinned_release_leaf_lean_trust(trust, lean_binary_sha256)
-    {
+    if is_release_pinned_trust(
+        semantics_pinned,
+        base_oleans_authenticated,
+        true,
+        trust,
+        lean_binary_sha256,
+    ) {
         Some(base_olean_pins.clone())
     } else {
         None
@@ -3250,14 +3235,19 @@ fn ensure_leaf_closure_oleans(
             ));
         }
         let verified = VerifiedOleanBytes::from_private_sandbox_build(&private_tmp_olean)?;
-        if let Some(expected_hash) = trust.expected_olean_blake3.get(mod_name) {
-            if verified.blake3() != expected_hash {
+        if let Some(expected_hash) = trust
+            .expected_olean_blake3
+            .get(mod_name)
+            .or_else(|| trust.expected_olean_blake3.get(&format!("{mod_name}.olean")))
+        {
+            if !verified.blake3().eq_ignore_ascii_case(expected_hash.trim()) {
                 let _ = fs::remove_file(&private_tmp_olean);
                 return Err(PccElfError::new(
-                    "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+                    "E_RELEASE_BASE_TAMPERED",
                     format!(
-                        "cold-built module `{mod_name}.olean` BLAKE3 ({}) disagrees with pinned expected BLAKE3 ({expected_hash})",
-                        verified.blake3()
+                        "cold-built module `{mod_name}.olean` BLAKE3 ({}) disagrees with pinned expected BLAKE3 ({})",
+                        verified.blake3(),
+                        expected_hash.trim()
                     ),
                 ));
             }
@@ -3949,6 +3939,74 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         None
     };
 
+    let release_receipt_blake3 = match (
+        trust_model == RELEASE_TRUST_MODEL,
+        independent_kernel_recheck.as_ref(),
+        PinnedToolchain::verify(&verified_tc.lean_bin, &args.trust),
+    ) {
+        (true, Some(ind), Ok(pinned_tc)) => {
+            let src_entries_owned: Vec<(String, &[u8])> = closure_sources
+                .iter()
+                .map(|(m, bytes)| (format!("{m}.lean"), bytes.as_slice()))
+                .collect();
+            let src_entries: Vec<(&str, &[u8])> = src_entries_owned
+                .iter()
+                .map(|(n, b)| (n.as_str(), *b))
+                .collect();
+            let release_snap = SourceSnapshot::materialize_from_bytes(
+                &sandbox.root.join("release_src_snap"),
+                &src_entries,
+            )?;
+            let olean_entries: Vec<(&str, &[u8])> = verified_base_oleans
+                .iter()
+                .map(|(m, v)| (m.as_str(), v.as_bytes()))
+                .collect();
+            let release_base = AdmittedBaseClosure::stage_compiled_modules(
+                &sandbox.root.join("release_staged_base"),
+                &release_snap,
+                &olean_entries,
+            )?;
+            let ssa_b3 = *blake3::hash(ssa_blake3.as_bytes()).as_bytes();
+            let elf_b3 = *blake3::hash(&extracted_bytes).as_bytes();
+            let stmt_b3 = *blake3::hash(stmt_blake3.as_bytes()).as_bytes();
+            let export_b3 = *blake3::hash(ind.export_blake3.as_bytes()).as_bytes();
+            let subject = Subject::Leaf {
+                fn_name: fn_name.clone(),
+                ssa_blake3: ssa_b3,
+                elf_text_blake3: elf_b3,
+                stmt_blake3: stmt_b3,
+            };
+            let claim_id = subject.claim_id(release_snap.source_closure_blake3());
+            let obs = DualKernelObservation {
+                lean_exit_ok: true,
+                nanoda_passed: ind.nanoda_passed,
+                nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                export_blake3: export_b3,
+                axioms: axioms.clone(),
+            };
+            let evidence = evaluate_release_gate(
+                &pinned_tc,
+                &release_snap,
+                &release_base,
+                subject,
+                &obs,
+            )?;
+            let release_receipt = ReleaseReceipt::from_evidence(&evidence, elf_b3, claim_id);
+            Some(release_receipt.receipt_blake3().to_string())
+        }
+        _ => {
+            let _diag = DevDiagnostic::new(
+                trust_model.clone(),
+                "non-release custody or single-kernel run",
+                "leaf",
+                verified_tc.lean_binary_sha256.clone(),
+            );
+            None
+        }
+    };
+
     let receipt = VerifyLeafPccReceipt {
         schema: PCC_LEAF_RECEIPT_SCHEMA.to_string(),
         status: "verified".to_string(),
@@ -3975,6 +4033,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         authenticated_base_olean_pins,
         independent_kernel_recheck,
         leaf_manifest_blake3,
+        release_receipt_blake3,
     };
 
     if let Some(ref out_path) = args.out_path {
@@ -5663,6 +5722,7 @@ mod tests {
             authenticated_base_olean_pins: None,
             independent_kernel_recheck: None,
             leaf_manifest_blake3: None,
+            release_receipt_blake3: None,
         };
 
         // 1. Atomic temp+fsync+rename replaces destination directory entry WITHOUT modifying a
@@ -5768,6 +5828,92 @@ mod tests {
             assert_eq!(err_link.code, "E_PCC_MANIFEST_PATH_UNRESOLVABLE");
         }
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn leaf_release_authority_cutover_downgrades_unpinned_and_mints_revalidatable_receipt() {
+        use crate::release::custody::RELEASE_NANODA_STACK_BYTES;
+        use crate::release::receipt::{ReleasePolicy, UntrustedReceipt};
+
+        let custom_sha = "f".repeat(64);
+        let dev_trust = LeanTrustOptions {
+            allow_unpinned_lean: true,
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            compute_leaf_trust_model_with_pins(
+                true,
+                true,
+                true,
+                &dev_trust,
+                PINNED_LEAN_435_BINARY_SHA256
+            ),
+            "unpinned-dev"
+        );
+        let custom_lib = LeanTrustOptions {
+            expected_libleanshared_sha256: Some(custom_sha.clone()),
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            compute_leaf_trust_model_with_pins(
+                true,
+                true,
+                true,
+                &custom_lib,
+                PINNED_LEAN_435_BINARY_SHA256
+            ),
+            "unpinned-dev"
+        );
+        assert!(PinnedToolchain::verify(Path::new("/nonexistent/lean"), &dev_trust).is_err());
+
+        let sandbox = LeafSandbox::create("release_cutover").expect("sandbox");
+        let tmp = sandbox.root.clone();
+        let snap = SourceSnapshot::materialize_from_bytes(
+            &tmp.join("src_snap"),
+            &[("X86_64Fnv1aSem.lean", b"-- fnv1a leaf sem")],
+        )
+        .expect("leaf source snapshot");
+        let base = AdmittedBaseClosure::stage_compiled_modules(
+            &tmp.join("staged_base"),
+            &snap,
+            &[("X86_64Fnv1aSem", b"LEAF_OLEAN_BYTES")],
+        )
+        .expect("leaf base closure");
+        let tc = PinnedToolchain::pinned_for_test();
+        let subj = Subject::Leaf {
+            fn_name: "fnv1a_hash_u8".to_string(),
+            ssa_blake3: [0x11; 32],
+            elf_text_blake3: [0x22; 32],
+            stmt_blake3: [0x33; 32],
+        };
+        let claim_id = subj.claim_id(snap.source_closure_blake3());
+        let obs = DualKernelObservation {
+            lean_exit_ok: true,
+            nanoda_passed: true,
+            nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+            nanoda_declarations_checked: 128,
+            leanchecker_paranoid_passed: true,
+            export_blake3: [0x44; 32],
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+        };
+        let evidence = evaluate_release_gate(&tc, &snap, &base, subj, &obs)
+            .expect("pinned dual-kernel leaf evidence must succeed");
+        let receipt = ReleaseReceipt::from_evidence(&evidence, [0x22; 32], claim_id);
+        let json = serde_json::to_string(&receipt).expect("serialize leaf release receipt");
+        let parsed: UntrustedReceipt =
+            serde_json::from_str(&json).expect("decode untrusted leaf receipt");
+        let reval = parsed
+            .revalidate(&ReleasePolicy::pinned_435())
+            .expect("leaf release receipt must revalidate");
+        assert_eq!(reval.receipt_blake3(), receipt.receipt_blake3());
+        assert_eq!(reval.subject_kind(), "leaf");
+
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(tmp.join("src_snap"), fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(tmp.join("staged_base"), fs::Permissions::from_mode(0o700));
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

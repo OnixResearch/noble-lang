@@ -63,6 +63,14 @@ use crate::pcc_store_world::{
     parse_expected_dest_store_pin, publish_immutable_no_replace, validate_callee_store_pin,
     write_unique_exclusive_tmp, ExpectedDestStorePin,
 };
+use crate::release::check::{
+    classify_trust_model, evaluate_release_gate, is_release_pinned_trust, DevDiagnostic,
+    DualKernelObservation, Subject,
+};
+use crate::release::custody::{
+    AdmittedBaseClosure, PinnedToolchain, SourceSnapshot, RELEASE_TRUST_MODEL,
+};
+use crate::release::receipt::ReleaseReceipt;
 
 /// Schema tag for `verify-linked-pcc` verification receipts.
 pub const PCC_LINKED_RECEIPT_SCHEMA: &str = "noble-pcc-linked-verify/v1";
@@ -522,6 +530,10 @@ pub struct VerifyLinkedPccReceipt {
     /// Canonical BLAKE3 digest of the persisted store index JSON after `--register-store` commit (R12 P1 #1/#3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_index_blake3: Option<String>,
+    /// Canonical `ReleaseReceipt::receipt_blake3()` minted ONLY when `evaluate_release_gate`
+    /// succeeds under pinned dual-kernel release custody (`None` on dev/unpinned/single-kernel runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_receipt_blake3: Option<String>,
 }
 
 // ============================================================================
@@ -3937,18 +3949,14 @@ pub fn compute_linked_trust_model_with_pins(
     trust: &LeanTrustOptions,
     lean_binary_sha256: &str,
 ) -> String {
-    if !semantics_pinned
-        || !base_oleans_authenticated
-        || !callee_store_pinned
-        || trust.allow_unpinned_semantics
-        || !is_pinned_release_lean_trust(trust, Some(lean_binary_sha256))
-    {
-        "unpinned-dev".to_string()
-    } else if independent_kernel {
-        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
-    } else {
-        "lean4.35-only".to_string()
-    }
+    classify_trust_model(
+        independent_kernel,
+        semantics_pinned,
+        base_oleans_authenticated,
+        callee_store_pinned,
+        trust,
+        lean_binary_sha256,
+    )
 }
 
 pub fn compute_linked_trust_model(
@@ -3975,12 +3983,13 @@ pub fn compute_linked_authenticated_base_olean_pins(
     trust: &LeanTrustOptions,
     lean_binary_sha256: &str,
 ) -> Option<BTreeMap<String, String>> {
-    if base_oleans_authenticated
-        && semantics_pinned
-        && callee_store_pinned
-        && !trust.allow_unpinned_semantics
-        && is_pinned_release_lean_trust(trust, Some(lean_binary_sha256))
-    {
+    if is_release_pinned_trust(
+        semantics_pinned,
+        base_oleans_authenticated,
+        callee_store_pinned,
+        trust,
+        lean_binary_sha256,
+    ) {
         Some(base_olean_pins.clone())
     } else {
         None
@@ -4413,6 +4422,23 @@ fn ensure_call_link_oleans(
             ));
         }
         let verified = VerifiedOleanBytes::from_private_sandbox_build(&private_tmp_olean)?;
+        if let Some(expected_hash) = trust
+            .expected_olean_blake3
+            .get(mod_name)
+            .or_else(|| trust.expected_olean_blake3.get(&format!("{mod_name}.olean")))
+        {
+            if !verified.blake3().eq_ignore_ascii_case(expected_hash.trim()) {
+                let _ = fs::remove_file(&private_tmp_olean);
+                return Err(PccElfError::new(
+                    "E_RELEASE_BASE_TAMPERED",
+                    format!(
+                        "cold-built module `{mod_name}.olean` BLAKE3 ({}) disagrees with pinned expected BLAKE3 ({})",
+                        verified.blake3(),
+                        expected_hash.trim()
+                    ),
+                ));
+            }
+        }
         if let Err(err) = check_pinned_olean_expectations(mod_name, verified.blake3(), trust) {
             let _ = fs::remove_file(&private_tmp_olean);
             return Err(err);
@@ -5358,6 +5384,75 @@ pub fn run_verify_linked_pcc_with_profile(
     let verified_call_sites =
         collect_verified_linked_call_sites(&parsed.prog.body, &verified_callees)?;
 
+    let release_receipt_blake3 = match (
+        trust_model == RELEASE_TRUST_MODEL,
+        independent_kernel_recheck.as_ref(),
+        PinnedToolchain::verify(&verified_tc.lean_bin, &args.trust),
+    ) {
+        (true, Some(ind), Ok(pinned_tc)) => {
+            let src_entries_owned: Vec<(String, &[u8])> = source_snapshot
+                .iter()
+                .map(|(m, bytes)| (format!("{m}.lean"), bytes.as_slice()))
+                .collect();
+            let src_entries: Vec<(&str, &[u8])> = src_entries_owned
+                .iter()
+                .map(|(n, b)| (n.as_str(), *b))
+                .collect();
+            let release_snap = SourceSnapshot::materialize_from_bytes(
+                &sandbox.root.join("release_src_snap"),
+                &src_entries,
+            )?;
+            let olean_entries: Vec<(&str, &[u8])> = verified_base_oleans
+                .iter()
+                .map(|(m, v)| (m.as_str(), v.as_bytes()))
+                .collect();
+            let release_base = AdmittedBaseClosure::stage_compiled_modules(
+                &sandbox.root.join("release_staged_base"),
+                &release_snap,
+                &olean_entries,
+            )?;
+            let ssa_b3 = *blake3::hash(parsed.canonical_ssa_blake3.as_bytes()).as_bytes();
+            let elf_b3 = *blake3::hash(linked_image_bytes).as_bytes();
+            let stmt_b3 = *blake3::hash(stmt_blake3.as_bytes()).as_bytes();
+            let export_b3 = *blake3::hash(ind.export_blake3.as_bytes()).as_bytes();
+            let subject = Subject::Linked {
+                fn_name: parsed.fn_name.clone(),
+                ssa_blake3: ssa_b3,
+                elf_text_blake3: elf_b3,
+                stmt_blake3: stmt_b3,
+                callee_count: verified_callees.len(),
+            };
+            let claim_id = subject.claim_id(release_snap.source_closure_blake3());
+            let obs = DualKernelObservation {
+                lean_exit_ok: true,
+                nanoda_passed: ind.nanoda_passed,
+                nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                export_blake3: export_b3,
+                axioms: axioms.clone(),
+            };
+            let evidence = evaluate_release_gate(
+                &pinned_tc,
+                &release_snap,
+                &release_base,
+                subject,
+                &obs,
+            )?;
+            let release_receipt = ReleaseReceipt::from_evidence(&evidence, elf_b3, claim_id);
+            Some(release_receipt.receipt_blake3().to_string())
+        }
+        _ => {
+            let _diag = DevDiagnostic::new(
+                trust_model.clone(),
+                "non-release custody or single-kernel run",
+                "linked",
+                verified_tc.lean_binary_sha256.clone(),
+            );
+            None
+        }
+    };
+
     Ok(VerifyLinkedPccReceipt {
         schema: PCC_LINKED_RECEIPT_SCHEMA.to_string(),
         status: "verified".to_string(),
@@ -5392,6 +5487,7 @@ pub fn run_verify_linked_pcc_with_profile(
         registered_in_store,
         registered_lean_module,
         store_index_blake3,
+        release_receipt_blake3,
     })
 }
 
@@ -8262,5 +8358,70 @@ fn r34_p2_5_caller(buf.u8 %buf, %n: i64) -> i64 {{
             d_x, d_y,
             "compute_callee_contract_digest MUST cryptographically bind export_blake3"
         );
+    }
+
+    #[test]
+    fn linked_release_authority_cutover_downgrades_unpinned_and_mints_revalidatable_receipt() {
+        use crate::release::custody::RELEASE_NANODA_STACK_BYTES;
+        use crate::release::receipt::{ReleasePolicy, UntrustedReceipt};
+
+        let custom_lib = LeanTrustOptions {
+            expected_libleanshared_sha256: Some("e".repeat(64)),
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            compute_linked_trust_model_with_pins(
+                true,
+                true,
+                true,
+                true,
+                &custom_lib,
+                PINNED_LEAN_435_BINARY_SHA256
+            ),
+            "unpinned-dev"
+        );
+        assert!(PinnedToolchain::verify(Path::new("/nonexistent/lean"), &custom_lib).is_err());
+
+        let sandbox = LinkedSandbox::create("release_cutover").expect("sandbox");
+        let snap = SourceSnapshot::materialize_from_bytes(
+            &sandbox.root.join("release_src_snap"),
+            &[("X86_64CallLinkSem.lean", b"-- call link sem")],
+        )
+        .expect("linked source snapshot");
+        let base = AdmittedBaseClosure::stage_compiled_modules(
+            &sandbox.root.join("release_staged_base"),
+            &snap,
+            &[("X86_64CallLinkSem", b"LINKED_OLEAN_BYTES")],
+        )
+        .expect("linked base closure");
+        let tc = PinnedToolchain::pinned_for_test();
+        let subj = Subject::Linked {
+            fn_name: "kv_lookup".to_string(),
+            ssa_blake3: [0x12; 32],
+            elf_text_blake3: [0x23; 32],
+            stmt_blake3: [0x34; 32],
+            callee_count: 2,
+        };
+        let claim_id = subj.claim_id(snap.source_closure_blake3());
+        let obs = DualKernelObservation {
+            lean_exit_ok: true,
+            nanoda_passed: true,
+            nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+            nanoda_declarations_checked: 256,
+            leanchecker_paranoid_passed: true,
+            export_blake3: [0x45; 32],
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+        };
+        let evidence = evaluate_release_gate(&tc, &snap, &base, subj, &obs)
+            .expect("pinned dual-kernel linked evidence must succeed");
+        let receipt = ReleaseReceipt::from_evidence(&evidence, [0x23; 32], claim_id);
+        let json = serde_json::to_string(&receipt).expect("serialize linked release receipt");
+        let parsed: UntrustedReceipt =
+            serde_json::from_str(&json).expect("decode untrusted linked receipt");
+        let reval = parsed
+            .revalidate(&ReleasePolicy::pinned_435())
+            .expect("linked release receipt must revalidate");
+        assert_eq!(reval.receipt_blake3(), receipt.receipt_blake3());
+        assert_eq!(reval.subject_kind(), "linked");
     }
 }

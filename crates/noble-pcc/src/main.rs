@@ -1325,6 +1325,7 @@ mod tests {
             registered_in_store: false,
             registered_lean_module: None,
             store_index_blake3: None,
+            release_receipt_blake3: None,
         };
         let pcc_receipt = serde_json::to_value(&receipt).expect("serialize receipt");
         let receipt_blake3 = compute_pcc_receipt_blake3(&pcc_receipt).expect("receipt hash");
