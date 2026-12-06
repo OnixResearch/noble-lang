@@ -182,8 +182,8 @@ if [[ "${ERROR_COUNT}" != "0" ]]; then
     exit 1
 fi
 
-if [[ "${VERIFIED_COUNT}" -lt 347 ]]; then
-    echo "ERROR: Verus verified ${VERIFIED_COUNT} items (expected >= 347)" >&2
+if [[ "${VERIFIED_COUNT}" -lt 369 ]]; then
+    echo "ERROR: Verus verified ${VERIFIED_COUNT} items (expected >= 369)" >&2
     exit 1
 fi
 
@@ -236,6 +236,17 @@ REQUIRED_FUNCS=(
     "lib::pvh_pt_audit::lemma_elf_static_pvh_loads_from_bound"
     "lib::pvh_pt_audit::lemma_unique_pt_load_file_backing_rec"
     "lib::pvh_pt_audit::lemma_global_wx_and_zero_writable_alias"
+    "lib::pvh_pt_audit::is_valid_static_pvh_boot_layout"
+    "lib::pvh_pt_audit::check_layout_exec_file_backing"
+    "lib::pvh_pt_audit::check_interval_exec_translations"
+    "lib::pvh_pt_audit::check_layout_exec_translations"
+    "lib::pvh_pt_audit::audit_static_pvh_embedded_page_tables"
+    "lib::pvh_pt_audit::audit_static_pvh_boot_image"
+    "lib::pvh_pt_audit::lemma_low_ram_page_aligned_canonical"
+    "lib::pvh_pt_audit::lemma_exec_byte_in_exec_pages"
+    "lib::pvh_pt_audit::lemma_valid_layout_exec_pages_disjoint_from_guard"
+    "lib::pvh_pt_audit::lemma_r5_boot_layout_valid"
+    "lib::pvh_pt_audit::lemma_r5_boot_layout_equiv_r5_exec"
 )
 
 for fn_name in "${REQUIRED_FUNCS[@]}"; do

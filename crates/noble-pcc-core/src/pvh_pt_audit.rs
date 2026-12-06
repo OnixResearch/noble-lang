@@ -1,5 +1,7 @@
-//! Verus-verified `#![no_std]` fixed-profile R5-HW PVH ELF64 & 4-level x86-64
-//! embedded page-table auditor (`nx-verus-core-pt`).
+//! Verus-verified `#![no_std]` static PVH ELF64 & 4-level x86-64 embedded
+//! page-table auditor (`nx-verus-core-pt`), supporting both the fixed-profile
+//! R5-HW entry point ([`audit_r5_boot_image`]) and parameterized boot layouts
+//! ([`StaticPvhBootLayout`] + [`audit_static_pvh_boot_image`]).
 //!
 //! Single-source design: every executable function has exactly one body,
 //! annotated with `#[cfg_attr(verus_keep_ghost, verus_spec(...))]` so the
@@ -7,10 +9,10 @@
 //! `rustc` with zero duplication, zero heap allocation, zero `unsafe`,
 //! zero proof bypasses, and zero lint suppressions.
 //!
-//! Honest scope: [`audit_r5_boot_image`] proves properties strictly over the
-//! **initial embedded page tables** in the static PVH ELF image (from fixed
-//! root `R5_PML4_VADDR = 0x0020_f000`), not dynamic post-boot MMIO mappings
-//! or later CR3/PTE mutations.
+//! Honest scope: [`audit_r5_boot_image`] and [`audit_static_pvh_boot_image`]
+//! prove properties strictly over the **initial embedded page tables** in the
+//! static PVH ELF image (from `R5_PML4_VADDR` or `layout.pml4_vaddr`), not
+//! dynamic post-boot MMIO mappings or later CR3/PTE mutations.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -148,11 +150,93 @@ pub const MAX_TABLE_PAGES: u16 = 16;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_LEAVES: usize = 512;
 
+/// Fixed capacity of active executable intervals in [`StaticPvhBootLayout`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_STATIC_PVH_EXEC_INTERVALS: usize = 8;
+/// Exclusive upper bound on low 32-bit identity-mapped PVH guest RAM (`4 GiB`).
+///
+/// Every address `< STATIC_PVH_LOW_RAM_LIMIT` is canonical low-half x86-64
+/// (`(va >> 47) == 0`) and fits losslessly in Xen PVH's 32-bit `PHYS32_ENTRY`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const STATIC_PVH_LOW_RAM_LIMIT: u64 = 0x1_0000_0000;
+
+// ============================================================================
+// Parameterized Static PVH Boot Layout Descriptor (`#![no_std]`, POD-Only)
+// ============================================================================
+
+/// Half-open virtual/physical executable byte interval `[start_vaddr, end_vaddr)`
+/// required to be file-backed `PF_R | PF_X` (`!PF_W`) and identity-mapped R+X.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecInterval {
+    pub start_vaddr: u64,
+    pub end_vaddr: u64,
+}
+
+/// Empty placeholder interval for inactive tail slots in
+/// [`StaticPvhBootLayout::exec_intervals`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const EMPTY_EXEC_INTERVAL: ExecInterval = ExecInterval {
+    start_vaddr: 0,
+    end_vaddr: 0,
+};
+
+/// Fixed-capacity static PVH boot layout descriptor audited by
+/// [`audit_static_pvh_boot_image`].
+///
+/// Only `exec_intervals[0..active_exec_count]` are active; descriptors must
+/// satisfy [`is_valid_static_pvh_boot_layout`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticPvhBootLayout {
+    pub entry_vaddr: u64,
+    pub pml4_vaddr: u64,
+    pub guard_vaddr: u64,
+    pub active_exec_count: usize,
+    pub exec_intervals: [ExecInterval; MAX_STATIC_PVH_EXEC_INTERVALS],
+}
+
+/// Compiled-in [`StaticPvhBootLayout`] matching the legacy R5-HW boot profile
+/// audited by [`audit_r5_boot_image`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const R5_BOOT_LAYOUT: StaticPvhBootLayout = StaticPvhBootLayout {
+    entry_vaddr: R5_BOOT_ENTRY,
+    pml4_vaddr: R5_PML4_VADDR,
+    guard_vaddr: R5_GUARD_VADDR,
+    active_exec_count: 5,
+    exec_intervals: [
+        ExecInterval {
+            start_vaddr: R5_BOOT_ENTRY,
+            end_vaddr: R5_BOOT_ENTRY + PAGE_SIZE,
+        },
+        ExecInterval {
+            start_vaddr: R5_PURE_KERNEL_VADDR,
+            end_vaddr: R5_PURE_KERNEL_VADDR + R5_PURE_KERNEL_LEN,
+        },
+        ExecInterval {
+            start_vaddr: R5_BLAKE3_AUTH_VADDR,
+            end_vaddr: R5_BLAKE3_AUTH_VADDR + R5_BLAKE3_AUTH_LEN,
+        },
+        ExecInterval {
+            start_vaddr: R5_NVME_VADDR,
+            end_vaddr: R5_NVME_VADDR + R5_NVME_LEN,
+        },
+        ExecInterval {
+            start_vaddr: R5_GPU_VADDR,
+            end_vaddr: R5_GPU_VADDR + R5_GPU_LEN,
+        },
+        EMPTY_EXEC_INTERVAL,
+        EMPTY_EXEC_INTERVAL,
+        EMPTY_EXEC_INTERVAL,
+    ],
+};
+
 // ============================================================================
 // Public Sealed Output & Error Types
 // ============================================================================
 
-/// Sealed proof-witness summary returned exclusively by [`audit_r5_boot_image`].
+/// Sealed proof-witness summary returned exclusively by [`audit_r5_boot_image`]
+/// and [`audit_static_pvh_boot_image`].
 ///
 /// `#[non_exhaustive]` prevents external crates from fabricating an
 /// `R5BootFacts` literal without passing the verified ELF & page-table audit.
@@ -175,7 +259,8 @@ pub struct R5BootFacts {
     pub initial_embedded_mappings_only: bool,
 }
 
-/// Fail-closed error variants returned by [`audit_r5_boot_image`].
+/// Fail-closed error variants returned by [`audit_r5_boot_image`] and
+/// [`audit_static_pvh_boot_image`].
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootError {
@@ -201,6 +286,7 @@ pub enum BootError {
     WritableAliasOfExecutablePage,
     GuardPageMapped,
     RequiredExecMappingInvalid,
+    InvalidBootLayout,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -792,6 +878,103 @@ pub open spec fn spec_is_r5_required_exec_va(va: u64) -> bool {
         || (R5_GPU_VADDR <= va && va < R5_GPU_VADDR + R5_GPU_LEN)
 }
 
+// --- Parameterized `StaticPvhBootLayout` Formal Specifications ---
+
+/// True iff `vaddr` is a canonical, non-null, 4 KiB-aligned page address whose
+/// full 4 KiB page `[vaddr, vaddr + 4096)` lies within low identity-mapped RAM
+/// `[PAGE_SIZE, STATIC_PVH_LOW_RAM_LIMIT)`.
+pub open spec fn spec_is_valid_low_ram_page(vaddr: u64) -> bool {
+    spec_is_canonical_vaddr(vaddr)
+        && (vaddr & 0xfffu64) == 0u64
+        && (vaddr as int) % (PAGE_SIZE as int) == 0
+        && PAGE_SIZE <= vaddr
+        && (vaddr as int) + (PAGE_SIZE as int) <= STATIC_PVH_LOW_RAM_LIMIT as int
+}
+
+/// True iff byte virtual address `va` lies inside half-open executable interval `iv`.
+pub open spec fn spec_va_in_exec_interval(iv: ExecInterval, va: u64) -> bool {
+    iv.start_vaddr <= va && va < iv.end_vaddr
+}
+
+/// True iff byte virtual address `va` lies inside at least one active executable
+/// interval of `layout`.
+pub open spec fn spec_va_in_layout_exec(layout: StaticPvhBootLayout, va: u64) -> bool {
+    exists|i: int|
+        0 <= i < layout.active_exec_count
+            && #[trigger] spec_va_in_exec_interval(layout.exec_intervals@[i], va)
+}
+
+/// True iff byte virtual address `va` lies within the 4 KiB page span covering `iv`.
+pub open spec fn spec_va_in_exec_interval_pages(iv: ExecInterval, va: u64) -> bool {
+    spec_page_start(iv.start_vaddr as int) <= va as int
+        && (va as int)
+            < spec_page_end(
+                iv.start_vaddr as int,
+                (iv.end_vaddr as int) - (iv.start_vaddr as int),
+            )
+}
+
+/// True iff byte virtual address `va` lies within the 4 KiB page span covering
+/// at least one active executable interval of `layout`.
+pub open spec fn spec_va_in_layout_exec_pages(layout: StaticPvhBootLayout, va: u64) -> bool {
+    exists|i: int|
+        0 <= i < layout.active_exec_count
+            && #[trigger] spec_va_in_exec_interval_pages(layout.exec_intervals@[i], va)
+}
+
+/// True iff half-open interval `iv` is strictly disjoint from the 4 KiB page
+/// `[page_vaddr, page_vaddr + 4096)`.
+pub open spec fn spec_interval_disjoint_from_page(iv: ExecInterval, page_vaddr: u64) -> bool {
+    (iv.end_vaddr as int) <= (page_vaddr as int)
+        || (page_vaddr as int) + (PAGE_SIZE as int) <= (iv.start_vaddr as int)
+}
+
+/// Complete formal validity predicate for a [`StaticPvhBootLayout`] descriptor:
+/// 1. `1 <= active_exec_count <= MAX_STATIC_PVH_EXEC_INTERVALS` (8),
+/// 2. `pml4_vaddr` and `guard_vaddr` are distinct canonical non-null 4 KiB-aligned
+///    pages within `[PAGE_SIZE, STATIC_PVH_LOW_RAM_LIMIT)`,
+/// 3. Every active interval is non-empty, non-wrapping within
+///    `[PAGE_SIZE, STATIC_PVH_LOW_RAM_LIMIT]`, strictly ordered and pairwise
+///    disjoint, and strictly disjoint from `[guard_vaddr, guard_vaddr + 4096)`,
+/// 4. `entry_vaddr` lies inside one of the active executable intervals.
+pub open spec fn spec_valid_static_pvh_boot_layout(layout: StaticPvhBootLayout) -> bool {
+    1 <= layout.active_exec_count
+        && layout.active_exec_count <= MAX_STATIC_PVH_EXEC_INTERVALS
+        && spec_is_valid_low_ram_page(layout.pml4_vaddr)
+        && spec_is_valid_low_ram_page(layout.guard_vaddr)
+        && layout.pml4_vaddr != layout.guard_vaddr
+        && (forall|i: int|
+            0 <= i < layout.active_exec_count ==> {
+                let iv = #[trigger] layout.exec_intervals@[i];
+                PAGE_SIZE <= iv.start_vaddr
+                    && iv.start_vaddr < iv.end_vaddr
+                    && iv.end_vaddr <= STATIC_PVH_LOW_RAM_LIMIT
+                    && spec_interval_disjoint_from_page(iv, layout.guard_vaddr)
+            })
+        && (forall|a: int, b: int|
+            0 <= a < b < layout.active_exec_count ==>
+                (#[trigger] layout.exec_intervals@[a]).end_vaddr
+                    <= (#[trigger] layout.exec_intervals@[b]).start_vaddr)
+        && spec_va_in_layout_exec(layout, layout.entry_vaddr)
+}
+
+/// True iff every active executable interval of `layout` is wholly backed by a
+/// file-backed `PF_R | PF_X` (`!PF_W`), `p_paddr == p_vaddr` `PT_LOAD` in `elf`.
+pub open spec fn spec_layout_exec_file_backed_rx(
+    elf: Seq<u8>,
+    layout: StaticPvhBootLayout,
+) -> bool {
+    forall|i: int|
+        0 <= i < layout.active_exec_count ==> {
+            let iv = #[trigger] layout.exec_intervals@[i];
+            spec_elf_file_backed_rx_range(
+                elf,
+                iv.start_vaddr as int,
+                (iv.end_vaddr as int) - (iv.start_vaddr as int),
+            )
+        }
+}
+
 spec fn spec_leaf_valid(leaf: PhysLeaf) -> bool {
     (leaf.size == PAGE_SIZE || leaf.size == PAGE_SIZE_2M)
         && (leaf.pa_base as int) + (leaf.size as int) <= u64::MAX as int
@@ -1188,6 +1371,162 @@ proof fn lemma_global_wx_and_zero_writable_alias(
             _ => {},
         }
     };
+}
+
+/// Bitvector lemma: any 4 KiB-aligned address strictly below
+/// `STATIC_PVH_LOW_RAM_LIMIT` (`4 GiB`) is canonical low-half x86-64, has
+/// `(vaddr & 0xfff) == 0`, and its full 4 KiB page stays within `4 GiB`.
+pub proof fn lemma_low_ram_page_aligned_canonical(vaddr: u64)
+    requires
+        (vaddr as int) % (PAGE_SIZE as int) == 0,
+        vaddr < STATIC_PVH_LOW_RAM_LIMIT,
+    ensures
+        spec_is_canonical_vaddr(vaddr),
+        (vaddr & 0xfffu64) == 0u64,
+        (vaddr as int) + (PAGE_SIZE as int) <= STATIC_PVH_LOW_RAM_LIMIT as int,
+{
+    assert(
+        (vaddr < 0x1_0000_0000u64 && (vaddr % 4096u64) == 0u64)
+            ==> ((vaddr >> 47u64) == 0u64
+                && (vaddr & 0xfffu64) == 0u64
+                && vaddr <= 0xffff_f000u64)
+    ) by (bit_vector);
+}
+
+/// Lifting lemma: every byte inside an active executable interval of a valid
+/// [`StaticPvhBootLayout`] lies inside the 4 KiB page span covering that interval.
+pub proof fn lemma_exec_byte_in_exec_pages(layout: StaticPvhBootLayout, va: u64)
+    requires
+        spec_valid_static_pvh_boot_layout(layout),
+        spec_va_in_layout_exec(layout, va),
+    ensures
+        spec_va_in_layout_exec_pages(layout, va),
+{
+    let i = choose|i: int|
+        0 <= i < layout.active_exec_count
+            && #[trigger] spec_va_in_exec_interval(layout.exec_intervals@[i], va);
+    let iv = layout.exec_intervals@[i];
+    assert(iv.start_vaddr <= va && va < iv.end_vaddr);
+    assert(spec_page_start(iv.start_vaddr as int) <= iv.start_vaddr as int);
+    assert((va as int) <= (iv.end_vaddr as int) - 1);
+    assert(
+        ((iv.end_vaddr as int) - 1)
+            < spec_page_end(iv.start_vaddr as int, (iv.end_vaddr as int) - (iv.start_vaddr as int))
+    );
+    assert(spec_va_in_exec_interval_pages(layout.exec_intervals@[i], va));
+}
+
+/// Proves that in any valid [`StaticPvhBootLayout`], every 4 KiB page covering
+/// any active executable interval is strictly disjoint from the 4 KiB guard page
+/// `[layout.guard_vaddr, layout.guard_vaddr + 4096)`.
+pub proof fn lemma_valid_layout_exec_pages_disjoint_from_guard(
+    layout: StaticPvhBootLayout,
+    va: u64,
+)
+    requires
+        spec_valid_static_pvh_boot_layout(layout),
+        spec_va_in_layout_exec_pages(layout, va),
+    ensures
+        !(layout.guard_vaddr <= va
+            && (va as int) < (layout.guard_vaddr as int) + (PAGE_SIZE as int)),
+{
+    let i = choose|i: int|
+        0 <= i < layout.active_exec_count
+            && #[trigger] spec_va_in_exec_interval_pages(layout.exec_intervals@[i], va);
+    let iv = layout.exec_intervals@[i];
+    assert(spec_is_valid_low_ram_page(layout.guard_vaddr));
+    assert(spec_interval_disjoint_from_page(iv, layout.guard_vaddr));
+    let g = layout.guard_vaddr as int;
+    assert(g % 4096 == 0);
+    if (iv.end_vaddr as int) <= g {
+        assert((iv.end_vaddr as int) - 1 < g);
+        assert((((iv.end_vaddr as int) - 1) / 4096) + 1 <= g / 4096);
+        assert(
+            spec_page_end(iv.start_vaddr as int, (iv.end_vaddr as int) - (iv.start_vaddr as int))
+                <= g
+        );
+    } else {
+        assert(g + 4096 <= iv.start_vaddr as int);
+        assert((g + 4096) % 4096 == 0);
+        assert(g + 4096 <= spec_page_start(iv.start_vaddr as int));
+    }
+}
+
+/// Proves that the compiled-in [`R5_BOOT_LAYOUT`] constant satisfies
+/// [`spec_valid_static_pvh_boot_layout`].
+pub proof fn lemma_r5_boot_layout_valid()
+    ensures
+        spec_valid_static_pvh_boot_layout(R5_BOOT_LAYOUT),
+{
+    lemma_low_ram_page_aligned_canonical(R5_PML4_VADDR);
+    lemma_low_ram_page_aligned_canonical(R5_GUARD_VADDR);
+    assert(R5_BOOT_LAYOUT.active_exec_count == 5);
+    assert(R5_BOOT_LAYOUT.pml4_vaddr == R5_PML4_VADDR);
+    assert(R5_BOOT_LAYOUT.guard_vaddr == R5_GUARD_VADDR);
+    assert(R5_BOOT_LAYOUT.entry_vaddr == R5_BOOT_ENTRY);
+    assert(R5_BOOT_LAYOUT.exec_intervals@[0] == ExecInterval {
+        start_vaddr: R5_BOOT_ENTRY,
+        end_vaddr: (R5_BOOT_ENTRY + PAGE_SIZE) as u64,
+    });
+    assert(R5_BOOT_LAYOUT.exec_intervals@[1] == ExecInterval {
+        start_vaddr: R5_PURE_KERNEL_VADDR,
+        end_vaddr: (R5_PURE_KERNEL_VADDR + R5_PURE_KERNEL_LEN) as u64,
+    });
+    assert(R5_BOOT_LAYOUT.exec_intervals@[2] == ExecInterval {
+        start_vaddr: R5_BLAKE3_AUTH_VADDR,
+        end_vaddr: (R5_BLAKE3_AUTH_VADDR + R5_BLAKE3_AUTH_LEN) as u64,
+    });
+    assert(R5_BOOT_LAYOUT.exec_intervals@[3] == ExecInterval {
+        start_vaddr: R5_NVME_VADDR,
+        end_vaddr: (R5_NVME_VADDR + R5_NVME_LEN) as u64,
+    });
+    assert(R5_BOOT_LAYOUT.exec_intervals@[4] == ExecInterval {
+        start_vaddr: R5_GPU_VADDR,
+        end_vaddr: (R5_GPU_VADDR + R5_GPU_LEN) as u64,
+    });
+    assert(spec_va_in_exec_interval(R5_BOOT_LAYOUT.exec_intervals@[0], R5_BOOT_LAYOUT.entry_vaddr));
+}
+
+/// Proves exact byte-for-byte equivalence between [`R5_BOOT_LAYOUT`]'s active
+/// executable intervals and the legacy [`spec_is_r5_required_exec_va`] predicate.
+pub proof fn lemma_r5_boot_layout_equiv_r5_exec(va: u64)
+    ensures
+        spec_va_in_layout_exec(R5_BOOT_LAYOUT, va) <==> spec_is_r5_required_exec_va(va),
+{
+    assert(R5_BOOT_LAYOUT.active_exec_count == 5);
+    assert(R5_BOOT_LAYOUT.exec_intervals@[0] == ExecInterval {
+        start_vaddr: R5_BOOT_ENTRY,
+        end_vaddr: (R5_BOOT_ENTRY + PAGE_SIZE) as u64,
+    });
+    assert(R5_BOOT_LAYOUT.exec_intervals@[1] == ExecInterval {
+        start_vaddr: R5_PURE_KERNEL_VADDR,
+        end_vaddr: (R5_PURE_KERNEL_VADDR + R5_PURE_KERNEL_LEN) as u64,
+    });
+    assert(R5_BOOT_LAYOUT.exec_intervals@[2] == ExecInterval {
+        start_vaddr: R5_BLAKE3_AUTH_VADDR,
+        end_vaddr: (R5_BLAKE3_AUTH_VADDR + R5_BLAKE3_AUTH_LEN) as u64,
+    });
+    assert(R5_BOOT_LAYOUT.exec_intervals@[3] == ExecInterval {
+        start_vaddr: R5_NVME_VADDR,
+        end_vaddr: (R5_NVME_VADDR + R5_NVME_LEN) as u64,
+    });
+    assert(R5_BOOT_LAYOUT.exec_intervals@[4] == ExecInterval {
+        start_vaddr: R5_GPU_VADDR,
+        end_vaddr: (R5_GPU_VADDR + R5_GPU_LEN) as u64,
+    });
+    if spec_is_r5_required_exec_va(va) {
+        if R5_BOOT_ENTRY <= va && va < R5_BOOT_ENTRY + PAGE_SIZE {
+            assert(spec_va_in_exec_interval(R5_BOOT_LAYOUT.exec_intervals@[0], va));
+        } else if R5_PURE_KERNEL_VADDR <= va && va < R5_PURE_KERNEL_VADDR + R5_PURE_KERNEL_LEN {
+            assert(spec_va_in_exec_interval(R5_BOOT_LAYOUT.exec_intervals@[1], va));
+        } else if R5_BLAKE3_AUTH_VADDR <= va && va < R5_BLAKE3_AUTH_VADDR + R5_BLAKE3_AUTH_LEN {
+            assert(spec_va_in_exec_interval(R5_BOOT_LAYOUT.exec_intervals@[2], va));
+        } else if R5_NVME_VADDR <= va && va < R5_NVME_VADDR + R5_NVME_LEN {
+            assert(spec_va_in_exec_interval(R5_BOOT_LAYOUT.exec_intervals@[3], va));
+        } else {
+            assert(spec_va_in_exec_interval(R5_BOOT_LAYOUT.exec_intervals@[4], va));
+        }
+    }
 }
 
 } // verus!
@@ -3230,6 +3569,631 @@ pub fn audit_r5_boot_image(elf: &[u8]) -> Result<R5BootFacts, BootError> {
 }
 
 // ============================================================================
+// Parameterized Static PVH Boot Layout Validator & Generalized Auditor
+// ============================================================================
+
+/// Validates a fixed-capacity [`StaticPvhBootLayout`] descriptor, returning
+/// `true` iff it satisfies [`spec_valid_static_pvh_boot_layout`]:
+/// - `1 <= active_exec_count <= 8`,
+/// - `pml4_vaddr` and `guard_vaddr` are distinct canonical non-null 4 KiB-aligned
+///   pages within `[PAGE_SIZE, STATIC_PVH_LOW_RAM_LIMIT)`,
+/// - Every active interval is non-empty, non-wrapping within
+///   `[PAGE_SIZE, STATIC_PVH_LOW_RAM_LIMIT]`, strictly ordered and pairwise
+///   disjoint, and strictly disjoint from `[guard_vaddr, guard_vaddr + 4096)`,
+/// - `entry_vaddr` lies inside one of the active executable intervals.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res <==> spec_valid_static_pvh_boot_layout(*layout),
+))]
+pub fn is_valid_static_pvh_boot_layout(layout: &StaticPvhBootLayout) -> bool {
+    if layout.active_exec_count == 0 || layout.active_exec_count > MAX_STATIC_PVH_EXEC_INTERVALS {
+        return false;
+    }
+
+    let pml4_rem = layout.pml4_vaddr % PAGE_SIZE;
+    if layout.pml4_vaddr < PAGE_SIZE
+        || pml4_rem != 0
+        || layout.pml4_vaddr > STATIC_PVH_LOW_RAM_LIMIT - PAGE_SIZE
+    {
+        return false;
+    }
+
+    let guard_rem = layout.guard_vaddr % PAGE_SIZE;
+    if layout.guard_vaddr < PAGE_SIZE
+        || guard_rem != 0
+        || layout.guard_vaddr > STATIC_PVH_LOW_RAM_LIMIT - PAGE_SIZE
+    {
+        return false;
+    }
+
+    if layout.pml4_vaddr == layout.guard_vaddr {
+        return false;
+    }
+
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_low_ram_page_aligned_canonical(layout.pml4_vaddr);
+        lemma_low_ram_page_aligned_canonical(layout.guard_vaddr);
+    }
+
+    let guard_end = layout.guard_vaddr + PAGE_SIZE;
+    let count = layout.active_exec_count;
+    let mut entry_covered = false;
+    let mut i: usize = 0;
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            1 <= count <= MAX_STATIC_PVH_EXEC_INTERVALS,
+            count == layout.active_exec_count,
+            spec_is_valid_low_ram_page(layout.pml4_vaddr),
+            spec_is_valid_low_ram_page(layout.guard_vaddr),
+            layout.pml4_vaddr != layout.guard_vaddr,
+            guard_end as int == (layout.guard_vaddr as int) + (PAGE_SIZE as int),
+            0 <= i <= count,
+            forall|k: int|
+                0 <= k < i ==> {
+                    let iv = #[trigger] layout.exec_intervals@[k];
+                    PAGE_SIZE <= iv.start_vaddr
+                        && iv.start_vaddr < iv.end_vaddr
+                        && iv.end_vaddr <= STATIC_PVH_LOW_RAM_LIMIT
+                        && spec_interval_disjoint_from_page(iv, layout.guard_vaddr)
+                },
+            forall|a: int, b: int|
+                0 <= a < b < i ==>
+                    (#[trigger] layout.exec_intervals@[a]).end_vaddr
+                        <= (#[trigger] layout.exec_intervals@[b]).start_vaddr,
+            entry_covered <==> (exists|k: int|
+                0 <= k < i
+                    && #[trigger] spec_va_in_exec_interval(layout.exec_intervals@[k], layout.entry_vaddr)),
+        decreases count - i,
+    ))]
+    while i < count {
+        let iv = layout.exec_intervals[i];
+        if iv.start_vaddr < PAGE_SIZE
+            || iv.start_vaddr >= iv.end_vaddr
+            || iv.end_vaddr > STATIC_PVH_LOW_RAM_LIMIT
+        {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if spec_valid_static_pvh_boot_layout(*layout) {
+                    let iv_spec = layout.exec_intervals@[i as int];
+                    assert(PAGE_SIZE <= iv_spec.start_vaddr
+                        && iv_spec.start_vaddr < iv_spec.end_vaddr
+                        && iv_spec.end_vaddr <= STATIC_PVH_LOW_RAM_LIMIT);
+                }
+            }
+            return false;
+        }
+        if !(iv.end_vaddr <= layout.guard_vaddr || guard_end <= iv.start_vaddr) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if spec_valid_static_pvh_boot_layout(*layout) {
+                    let iv_spec = layout.exec_intervals@[i as int];
+                    assert(spec_interval_disjoint_from_page(iv_spec, layout.guard_vaddr));
+                }
+            }
+            return false;
+        }
+        if i > 0 {
+            let prev = layout.exec_intervals[i - 1];
+            if prev.end_vaddr > iv.start_vaddr {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    if spec_valid_static_pvh_boot_layout(*layout) {
+                        assert(layout.exec_intervals@[(i - 1) as int].end_vaddr
+                            <= layout.exec_intervals@[i as int].start_vaddr);
+                    }
+                }
+                return false;
+            }
+        }
+        if iv.start_vaddr <= layout.entry_vaddr && layout.entry_vaddr < iv.end_vaddr {
+            entry_covered = true;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(spec_va_in_exec_interval(layout.exec_intervals@[i as int], layout.entry_vaddr));
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|a: int, b: int|
+                0 <= a < b < (i + 1) as int
+            implies (#[trigger] layout.exec_intervals@[a]).end_vaddr
+                <= (#[trigger] layout.exec_intervals@[b]).start_vaddr by {
+                if b == i as int {
+                    if a == (i - 1) as int {
+                        assert(layout.exec_intervals@[(i - 1) as int].end_vaddr
+                            <= layout.exec_intervals@[i as int].start_vaddr);
+                    } else {
+                        assert(0 <= a < (i - 1) as int);
+                        assert(layout.exec_intervals@[a].end_vaddr
+                            <= layout.exec_intervals@[(i - 1) as int].start_vaddr);
+                        let mid = layout.exec_intervals@[(i - 1) as int];
+                        assert(mid.start_vaddr < mid.end_vaddr);
+                    }
+                }
+            };
+        }
+        i += 1;
+    }
+
+    entry_covered
+}
+
+/// Checks that every active executable interval in `layout` is wholly file-backed
+/// in a `PF_R | PF_X` (`!PF_W`), `p_paddr == p_vaddr` `PT_LOAD` segment of `elf`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        spec_pt_loads_bind_elf(elf@, pt_loads@),
+        spec_valid_static_pvh_boot_layout(*layout),
+    ensures
+        res.is_ok() ==> spec_layout_exec_file_backed_rx(elf@, *layout),
+))]
+fn check_layout_exec_file_backing(
+    elf: &[u8],
+    pt_loads: &[PtLoadEntry],
+    layout: &StaticPvhBootLayout,
+) -> Result<(), BootError> {
+    let count = layout.active_exec_count;
+    let mut i: usize = 0;
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            spec_pt_loads_bind_elf(elf@, pt_loads@),
+            spec_valid_static_pvh_boot_layout(*layout),
+            count == layout.active_exec_count,
+            0 <= i <= count,
+            forall|k: int|
+                0 <= k < i ==> {
+                    let iv = #[trigger] layout.exec_intervals@[k];
+                    spec_elf_file_backed_rx_range(
+                        elf@,
+                        iv.start_vaddr as int,
+                        (iv.end_vaddr as int) - (iv.start_vaddr as int),
+                    )
+                },
+        decreases count - i,
+    ))]
+    while i < count {
+        let iv = layout.exec_intervals[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let iv_spec = layout.exec_intervals@[i as int];
+            assert(iv_spec.start_vaddr < iv_spec.end_vaddr);
+        }
+        let len = iv.end_vaddr - iv.start_vaddr;
+        require_file_backed_rx_range(elf, pt_loads, iv.start_vaddr, len)?;
+        i += 1;
+    }
+
+    Ok(())
+}
+
+/// Audits every 4 KiB page covering half-open interval `iv` for identity physical
+/// translation (`paddr == va`) and strict effective `R+X` (`!eff_rw && !eff_nx`).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        spec_pt_loads_bind_elf(elf@, pt_loads@),
+        PAGE_SIZE <= iv.start_vaddr,
+        iv.start_vaddr < iv.end_vaddr,
+        iv.end_vaddr <= STATIC_PVH_LOW_RAM_LIMIT,
+    ensures
+        res.is_ok() ==> (
+            forall|va: u64|
+                spec_va_in_exec_interval_pages(iv, va) ==>
+                    match #[trigger] spec_x86_64_walk_va(elf@, root_paddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) =>
+                            tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                        _ => false,
+                    }
+        ),
+))]
+fn check_interval_exec_translations(
+    elf: &[u8],
+    pt_loads: &[PtLoadEntry],
+    root_paddr: u64,
+    iv: ExecInterval,
+) -> Result<(), BootError> {
+    let first_page: u64 = (iv.start_vaddr / PAGE_SIZE) * PAGE_SIZE;
+    let last_byte: u64 = iv.end_vaddr - 1;
+    let last_page: u64 = (last_byte / PAGE_SIZE) * PAGE_SIZE;
+    let page_count: u64 = ((last_page - first_page) / PAGE_SIZE) + 1;
+
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(first_page as int == spec_page_start(iv.start_vaddr as int));
+        assert((last_page as int) + (PAGE_SIZE as int)
+            == spec_page_end(iv.start_vaddr as int, (iv.end_vaddr as int) - (iv.start_vaddr as int)));
+        assert((first_page as int) % (PAGE_SIZE as int) == 0);
+        assert((last_page as int) % (PAGE_SIZE as int) == 0);
+        assert((first_page as int) + (page_count as int) * (PAGE_SIZE as int)
+            == (last_page as int) + (PAGE_SIZE as int));
+        assert((last_page as int) + (PAGE_SIZE as int) <= STATIC_PVH_LOW_RAM_LIMIT as int);
+    }
+
+    let mut page_idx: u64 = 0;
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            spec_pt_loads_bind_elf(elf@, pt_loads@),
+            first_page as int == spec_page_start(iv.start_vaddr as int),
+            (last_page as int) + (PAGE_SIZE as int)
+                == spec_page_end(iv.start_vaddr as int, (iv.end_vaddr as int) - (iv.start_vaddr as int)),
+            (first_page as int) % (PAGE_SIZE as int) == 0,
+            (first_page as int) + (page_count as int) * (PAGE_SIZE as int)
+                == (last_page as int) + (PAGE_SIZE as int),
+            (last_page as int) + (PAGE_SIZE as int) <= STATIC_PVH_LOW_RAM_LIMIT as int,
+            0 <= page_idx <= page_count,
+            forall|va: u64|
+                first_page <= va
+                    && (va as int) < (first_page as int) + (page_idx as int) * (PAGE_SIZE as int) ==>
+                    match #[trigger] spec_x86_64_walk_va(elf@, root_paddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) =>
+                            tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                        _ => false,
+                    },
+        decreases page_count - page_idx,
+    ))]
+    while page_idx < page_count {
+        let page_va = first_page + page_idx * PAGE_SIZE;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert((page_va as int) % (PAGE_SIZE as int) == 0);
+            assert(page_va < STATIC_PVH_LOW_RAM_LIMIT);
+            lemma_low_ram_page_aligned_canonical(page_va);
+        }
+        let walk = translate_4k_page(elf, pt_loads, root_paddr, page_va)?;
+        match walk {
+            SinglePageWalk::Mapped {
+                pa_base,
+                eff_rw,
+                eff_nx,
+                is_2m: _,
+            } => {
+                if pa_base != page_va || eff_rw || eff_nx {
+                    return Err(BootError::RequiredExecMappingInvalid);
+                }
+            }
+            SinglePageWalk::Unmapped => {
+                return Err(BootError::RequiredExecMappingInvalid);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|va: u64|
+                first_page <= va
+                    && (va as int) < (first_page as int) + ((page_idx + 1) as int) * (PAGE_SIZE as int)
+            implies match #[trigger] spec_x86_64_walk_va(elf@, root_paddr as int, va) {
+                SpecWalkOutcome::Mapped(tr) =>
+                    tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                _ => false,
+            } by {
+                if va >= page_va {
+                    assert(page_va <= va && (va as int) < (page_va as int) + (PAGE_SIZE as int));
+                }
+            };
+        }
+        page_idx += 1;
+    }
+
+    Ok(())
+}
+
+/// Audits every 4 KiB page covering every active executable interval in `layout`,
+/// and lifts per-page identity R+X guarantees to every byte in every active interval.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        spec_pt_loads_bind_elf(elf@, pt_loads@),
+        spec_valid_static_pvh_boot_layout(*layout),
+    ensures
+        res.is_ok() ==> (
+            (forall|va: u64|
+                spec_va_in_layout_exec_pages(*layout, va) ==>
+                    match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) =>
+                            tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                        _ => false,
+                    })
+            && (forall|va: u64|
+                spec_va_in_layout_exec(*layout, va) ==>
+                    match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) =>
+                            tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                        _ => false,
+                    })
+        ),
+))]
+fn check_layout_exec_translations(
+    elf: &[u8],
+    pt_loads: &[PtLoadEntry],
+    layout: &StaticPvhBootLayout,
+) -> Result<(), BootError> {
+    let count = layout.active_exec_count;
+    let mut i: usize = 0;
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            spec_pt_loads_bind_elf(elf@, pt_loads@),
+            spec_valid_static_pvh_boot_layout(*layout),
+            count == layout.active_exec_count,
+            0 <= i <= count,
+            forall|k: int, va: u64|
+                0 <= k < i
+                    && #[trigger] spec_va_in_exec_interval_pages(layout.exec_intervals@[k], va) ==>
+                    match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) =>
+                            tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                        _ => false,
+                    },
+        decreases count - i,
+    ))]
+    while i < count {
+        let iv = layout.exec_intervals[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let iv_spec = layout.exec_intervals@[i as int];
+            assert(PAGE_SIZE <= iv_spec.start_vaddr
+                && iv_spec.start_vaddr < iv_spec.end_vaddr
+                && iv_spec.end_vaddr <= STATIC_PVH_LOW_RAM_LIMIT);
+        }
+        check_interval_exec_translations(elf, pt_loads, layout.pml4_vaddr, iv)?;
+        i += 1;
+    }
+
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|va: u64|
+            spec_va_in_layout_exec_pages(*layout, va)
+        implies match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+            SpecWalkOutcome::Mapped(tr) =>
+                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+            _ => false,
+        } by {
+            let k = choose|k: int|
+                0 <= k < layout.active_exec_count
+                    && #[trigger] spec_va_in_exec_interval_pages(layout.exec_intervals@[k], va);
+            assert(spec_va_in_exec_interval_pages(layout.exec_intervals@[k], va));
+        };
+
+        assert forall|va: u64|
+            spec_va_in_layout_exec(*layout, va)
+        implies match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+            SpecWalkOutcome::Mapped(tr) =>
+                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+            _ => false,
+        } by {
+            lemma_exec_byte_in_exec_pages(*layout, va);
+            assert(spec_va_in_layout_exec_pages(*layout, va));
+        };
+    }
+
+    Ok(())
+}
+
+/// Audits the complete initial embedded 4-level page-table hierarchy from
+/// `layout.pml4_vaddr`, proving zero faults, unmapped `layout.guard_vaddr`,
+/// identity effective R+X on every covering 4 KiB page and every byte in every
+/// active executable interval of `layout`, direct W^X, and global zero writable
+/// aliasing of executable physical memory.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        spec_pt_loads_bind_elf(elf@, pt_loads@),
+        spec_valid_static_pvh_boot_layout(*layout),
+    ensures
+        match res {
+            Ok(counters) =>
+                counters.table_pages_visited >= 1u16
+                && (forall|va: u64|
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va)
+                        != SpecWalkOutcome::Fault)
+                && (forall|va: u64|
+                    layout.guard_vaddr <= va
+                        && (va as int) < (layout.guard_vaddr as int) + (PAGE_SIZE as int) ==>
+                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va)
+                            == SpecWalkOutcome::Unmapped)
+                && (forall|va: u64|
+                    spec_va_in_layout_exec_pages(*layout, va) ==>
+                        match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                            SpecWalkOutcome::Mapped(tr) =>
+                                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                            _ => false,
+                        })
+                && (forall|va: u64|
+                    spec_va_in_layout_exec(*layout, va) ==>
+                        match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                            SpecWalkOutcome::Mapped(tr) =>
+                                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                            _ => false,
+                        })
+                && (forall|va: u64|
+                    match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx),
+                        _ => true,
+                    })
+                && (forall|va_exec: u64, va_write: u64|
+                    match (
+                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_exec),
+                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_write),
+                    ) {
+                        (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) =>
+                            (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr,
+                        _ => true,
+                    }),
+            Err(_) => true,
+        },
+))]
+fn audit_static_pvh_embedded_page_tables(
+    elf: &[u8],
+    pt_loads: &[PtLoadEntry],
+    layout: &StaticPvhBootLayout,
+) -> Result<WalkCounters, BootError> {
+    let empty_leaf = PhysLeaf {
+        pa_base: 0,
+        size: PAGE_SIZE,
+        eff_rw: false,
+        eff_nx: true,
+    };
+    let mut leaves_buf: [PhysLeaf; MAX_LEAVES] = [empty_leaf; MAX_LEAVES];
+    let counters = walk_pml4_root(elf, pt_loads, layout.pml4_vaddr, &mut leaves_buf)?;
+
+    check_no_writable_exec_aliases(&leaves_buf, counters.leaf_count)?;
+
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_global_wx_and_zero_writable_alias(
+            elf@,
+            layout.pml4_vaddr as int,
+            leaves_buf@,
+            counters.leaf_count as int,
+        );
+    }
+
+    let guard_walk = translate_4k_page(elf, pt_loads, layout.pml4_vaddr, layout.guard_vaddr)?;
+    match guard_walk {
+        SinglePageWalk::Unmapped => {}
+        SinglePageWalk::Mapped {
+            pa_base: _,
+            eff_rw: _,
+            eff_nx: _,
+            is_2m: _,
+        } => return Err(BootError::GuardPageMapped),
+    }
+
+    check_layout_exec_translations(elf, pt_loads, layout)?;
+
+    Ok(counters)
+}
+
+/// Audits a complete static bare-metal PVH ELF64 image against a caller-supplied
+/// fixed-capacity [`StaticPvhBootLayout`] descriptor, failing closed on any
+/// invalid descriptor, malformed ELF/note, non-file-backed exec interval,
+/// mapped guard page, non-identity/non-RX exec page, or writable exec alias.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(facts) =>
+                spec_valid_static_pvh_boot_layout(*layout)
+                && spec_elf64_static_pvh_valid(elf@)
+                && spec_unique_xen_phys32_entry(elf@, layout.entry_vaddr as u32)
+                && spec_e_entry(elf@) == layout.entry_vaddr as int
+                && spec_layout_exec_file_backed_rx(elf@, *layout)
+                && (forall|va: u64|
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va)
+                        != SpecWalkOutcome::Fault)
+                && (forall|va: u64|
+                    layout.guard_vaddr <= va
+                        && (va as int) < (layout.guard_vaddr as int) + (PAGE_SIZE as int) ==>
+                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va)
+                            == SpecWalkOutcome::Unmapped)
+                && (forall|va: u64|
+                    spec_va_in_layout_exec_pages(*layout, va) ==>
+                        match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                            SpecWalkOutcome::Mapped(tr) =>
+                                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                            _ => false,
+                        })
+                && (forall|va: u64|
+                    spec_va_in_layout_exec(*layout, va) ==>
+                        match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                            SpecWalkOutcome::Mapped(tr) =>
+                                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                            _ => false,
+                        })
+                && (forall|va: u64|
+                    match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx),
+                        _ => true,
+                    })
+                && (forall|va_exec: u64, va_write: u64|
+                    match (
+                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_exec),
+                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_write),
+                    ) {
+                        (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) =>
+                            (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr,
+                        _ => true,
+                    })
+                && facts.boot_entry_vaddr == layout.entry_vaddr
+                && facts.xen_phys32_entry == layout.entry_vaddr as u32
+                && (facts.xen_phys32_entry as u64) == layout.entry_vaddr
+                && facts.pml4_vaddr == layout.pml4_vaddr
+                && facts.guard_vaddr == layout.guard_vaddr
+                && facts.table_pages_visited >= 1u16
+                && facts.initial_embedded_mappings_only,
+            Err(_) => true,
+        },
+))]
+pub fn audit_static_pvh_boot_image(
+    elf: &[u8],
+    layout: &StaticPvhBootLayout,
+) -> Result<R5BootFacts, BootError> {
+    // 0. Validate boot layout descriptor fail-closed before touching ELF bytes.
+    if !is_valid_static_pvh_boot_layout(layout) {
+        return Err(BootError::InvalidBootLayout);
+    }
+
+    // 1. Parse and validate ELF64 header (`ET_EXEC` required for static PVH).
+    let hdr = match parse_elf64_header(elf) {
+        Ok(h) => h,
+        Err(e) => return Err(BootError::ElfHeaderInvalid(e)),
+    };
+    if hdr.e_type != ET_EXEC {
+        return Err(BootError::NotStaticExecutable);
+    }
+
+    // 2. Validate section headers (zero dynamic/relocation sections if present).
+    check_static_sections(elf, &hdr)?;
+
+    // 3-4. Collect all `PT_LOAD` PHDRs, forbid `PT_DYNAMIC`/`PT_INTERP`, and validate geometry + PVH placement.
+    let empty_seg = PtLoadEntry {
+        p_flags: 0,
+        p_offset: 0,
+        p_vaddr: 0,
+        p_paddr: 0,
+        p_filesz: 0,
+        p_memsz: 0,
+    };
+    let mut pt_loads_buf: [PtLoadEntry; MAX_PT_LOADS] = [empty_seg; MAX_PT_LOADS];
+    let pt_load_count = collect_and_validate_pt_loads(elf, &hdr, &mut pt_loads_buf)?;
+    let (pt_loads, _) = pt_loads_buf.split_at(pt_load_count);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(pt_loads@ =~= pt_loads_buf@.subrange(0, pt_load_count as int));
+    }
+
+    // 5. Require exactly one Xen `XEN_ELFNOTE_PHYS32_ENTRY` note agreeing with `e_entry` and `layout.entry_vaddr`.
+    let xen_phys32_entry = find_unique_xen_phys32_note(elf, &hdr)?;
+    if (xen_phys32_entry as u64) != hdr.e_entry {
+        return Err(BootError::BootEntryNoteMismatch);
+    }
+    if hdr.e_entry != layout.entry_vaddr {
+        return Err(BootError::UnexpectedBootEntry);
+    }
+
+    // 6. Verify every active executable interval is wholly file-backed in `PF_R | PF_X` (`!PF_W`) `PT_LOAD`.
+    check_layout_exec_file_backing(elf, pt_loads, layout)?;
+
+    // 7-10. Walk initial embedded 4-level page tables from `layout.pml4_vaddr`,
+    //       prove global zero-alias W^X, unmapped `layout.guard_vaddr`, and
+    //       identity R+X on every covered 4 KiB page and active exec byte.
+    let counters = audit_static_pvh_embedded_page_tables(elf, pt_loads, layout)?;
+
+    Ok(R5BootFacts {
+        boot_entry_vaddr: layout.entry_vaddr,
+        xen_phys32_entry,
+        pml4_vaddr: layout.pml4_vaddr,
+        guard_vaddr: layout.guard_vaddr,
+        pt_load_count: pt_load_count as u16,
+        table_pages_visited: counters.table_pages_visited,
+        present_2m_leaves: counters.present_2m_leaves,
+        present_4k_leaves: counters.present_4k_leaves,
+        exec_leaf_count: counters.exec_leaf_count,
+        writable_leaf_count: counters.writable_leaf_count,
+        initial_embedded_mappings_only: true,
+    })
+}
+
+// ============================================================================
 // Comprehensive Positive & Negative Unit Tests (Compiled Under `cargo test`)
 // ============================================================================
 
@@ -3779,5 +4743,466 @@ mod tests {
             audit_r5_boot_image(&rela_elf),
             Err(BootError::ForbiddenSectionHeader)
         );
+    }
+
+    #[test]
+    fn positive_static_pvh_r5_boot_layout_matches_legacy_audit() {
+        assert!(is_valid_static_pvh_boot_layout(&R5_BOOT_LAYOUT));
+        let elf = build_valid_r5_fixture();
+        let legacy_facts = audit_r5_boot_image(&elf).expect("legacy R5 audit must pass");
+        let param_facts = audit_static_pvh_boot_image(&elf, &R5_BOOT_LAYOUT)
+            .expect("parameterized audit with R5_BOOT_LAYOUT must pass");
+        assert_eq!(param_facts, legacy_facts);
+    }
+
+    #[test]
+    fn positive_static_pvh_shifted_composed_layout_with_8_intervals_and_tamper_controls() {
+        // Simulate a shifted composed PVH layout (19 RX pages, shifted PML4 & guard,
+        // non-page-aligned boot entry, and all 8 active exec intervals).
+        const BASE_VA: u64 = 0x0020_0000;
+        const RX_PAGES: usize = 19;
+        const RX_BYTES: usize = RX_PAGES * (PAGE_SIZE as usize);
+        const ENTRY_VA: u64 = BASE_VA + 0x40;
+        const COMP_PML4_VA: u64 = BASE_VA + (RX_BYTES as u64); // 0x0021_3000
+        const COMP_PDPT_VA: u64 = COMP_PML4_VA + PAGE_SIZE; // 0x0021_4000
+        const COMP_PD_VA: u64 = COMP_PML4_VA + 2 * PAGE_SIZE; // 0x0021_5000
+        const COMP_PT_VA: u64 = COMP_PML4_VA + 3 * PAGE_SIZE; // 0x0021_6000
+        const GUARD_IDX: usize = 52;
+        const COMP_GUARD_VA: u64 = BASE_VA + (GUARD_IDX as u64) * PAGE_SIZE; // 0x0023_4000
+        const TOTAL_PT_PAGES: usize = 57;
+        const COMP_RW_FILE_OFF: usize = RX_FILE_OFF + RX_BYTES;
+        const COMP_RW_FILESZ: usize = 4 * (PAGE_SIZE as usize);
+        const COMP_RW_MEMSZ: usize = (TOTAL_PT_PAGES - RX_PAGES) * (PAGE_SIZE as usize);
+        const COMP_TOTAL_SIZE: usize = COMP_RW_FILE_OFF + COMP_RW_FILESZ;
+
+        let layout = StaticPvhBootLayout {
+            entry_vaddr: ENTRY_VA,
+            pml4_vaddr: COMP_PML4_VA,
+            guard_vaddr: COMP_GUARD_VA,
+            active_exec_count: MAX_STATIC_PVH_EXEC_INTERVALS,
+            exec_intervals: [
+                ExecInterval {
+                    start_vaddr: BASE_VA,
+                    end_vaddr: BASE_VA + PAGE_SIZE,
+                },
+                ExecInterval {
+                    start_vaddr: BASE_VA + PAGE_SIZE,
+                    end_vaddr: BASE_VA + 11 * PAGE_SIZE + 512,
+                },
+                ExecInterval {
+                    start_vaddr: BASE_VA + 12 * PAGE_SIZE,
+                    end_vaddr: BASE_VA + 12 * PAGE_SIZE + 3800,
+                },
+                ExecInterval {
+                    start_vaddr: BASE_VA + 13 * PAGE_SIZE,
+                    end_vaddr: BASE_VA + 13 * PAGE_SIZE + 3400,
+                },
+                ExecInterval {
+                    start_vaddr: BASE_VA + 14 * PAGE_SIZE,
+                    end_vaddr: BASE_VA + 14 * PAGE_SIZE + 4000,
+                },
+                ExecInterval {
+                    start_vaddr: BASE_VA + 15 * PAGE_SIZE,
+                    end_vaddr: BASE_VA + 16 * PAGE_SIZE + 123,
+                },
+                ExecInterval {
+                    start_vaddr: BASE_VA + 17 * PAGE_SIZE + 16,
+                    end_vaddr: BASE_VA + 17 * PAGE_SIZE + 2048,
+                },
+                ExecInterval {
+                    start_vaddr: BASE_VA + 18 * PAGE_SIZE,
+                    end_vaddr: BASE_VA + 18 * PAGE_SIZE + 3072,
+                },
+            ],
+        };
+        assert!(is_valid_static_pvh_boot_layout(&layout));
+
+        let build_composed = || -> Vec<u8> {
+            let mut elf = vec![0u8; COMP_TOTAL_SIZE];
+            elf[0..4].copy_from_slice(&ELF_MAGIC);
+            elf[4] = ELFCLASS64;
+            elf[5] = ELFDATA2LSB;
+            elf[6] = EV_CURRENT;
+            w16(&mut elf, 16, ET_EXEC);
+            w16(&mut elf, 18, EM_X86_64);
+            w32(&mut elf, 20, EV_CURRENT as u32);
+            w64(&mut elf, 24, ENTRY_VA);
+            w64(&mut elf, 32, 64);
+            w64(&mut elf, 40, 0);
+            w16(&mut elf, 52, ELF64_EHDR_SIZE as u16);
+            w16(&mut elf, 54, ELF64_PHENTSIZE);
+            w16(&mut elf, 56, 3);
+
+            // PHDR[0]: PT_LOAD RX (19 pages)
+            let ph0 = 64usize;
+            w32(&mut elf, ph0, PT_LOAD);
+            w32(&mut elf, ph0 + 4, PF_R | PF_X);
+            w64(&mut elf, ph0 + 8, RX_FILE_OFF as u64);
+            w64(&mut elf, ph0 + 16, BASE_VA);
+            w64(&mut elf, ph0 + 24, BASE_VA);
+            w64(&mut elf, ph0 + 32, RX_BYTES as u64);
+            w64(&mut elf, ph0 + 40, RX_BYTES as u64);
+            w64(&mut elf, ph0 + 48, PAGE_SIZE);
+
+            // PHDR[1]: PT_LOAD RW (page tables + data + guard + stack)
+            let ph1 = ph0 + 56;
+            w32(&mut elf, ph1, PT_LOAD);
+            w32(&mut elf, ph1 + 4, PF_R | PF_W);
+            w64(&mut elf, ph1 + 8, COMP_RW_FILE_OFF as u64);
+            w64(&mut elf, ph1 + 16, COMP_PML4_VA);
+            w64(&mut elf, ph1 + 24, COMP_PML4_VA);
+            w64(&mut elf, ph1 + 32, COMP_RW_FILESZ as u64);
+            w64(&mut elf, ph1 + 40, COMP_RW_MEMSZ as u64);
+            w64(&mut elf, ph1 + 48, PAGE_SIZE);
+
+            // PHDR[2]: PT_NOTE (Xen PHYS32_ENTRY = ENTRY_VA)
+            let ph2 = ph1 + 56;
+            w32(&mut elf, ph2, PT_NOTE);
+            w32(&mut elf, ph2 + 4, PF_R);
+            w64(&mut elf, ph2 + 8, NOTE_FILE_OFF as u64);
+            w64(&mut elf, ph2 + 16, NOTE_VADDR);
+            w64(&mut elf, ph2 + 24, NOTE_VADDR);
+            w64(&mut elf, ph2 + 32, 20);
+            w64(&mut elf, ph2 + 40, 20);
+            w64(&mut elf, ph2 + 48, 4);
+
+            w32(&mut elf, NOTE_FILE_OFF, 4);
+            w32(&mut elf, NOTE_FILE_OFF + 4, 4);
+            w32(&mut elf, NOTE_FILE_OFF + 8, XEN_ELFNOTE_PHYS32_ENTRY);
+            elf[NOTE_FILE_OFF + 12..NOTE_FILE_OFF + 16].copy_from_slice(b"Xen\0");
+            w32(&mut elf, NOTE_FILE_OFF + 16, ENTRY_VA as u32);
+
+            // PML4 -> PDPT -> PD -> PT
+            w64(&mut elf, COMP_RW_FILE_OFF, COMP_PDPT_VA | PTE_PRESENT | PTE_WRITABLE);
+            w64(
+                &mut elf,
+                COMP_RW_FILE_OFF + (PAGE_SIZE as usize),
+                COMP_PD_VA | PTE_PRESENT | PTE_WRITABLE,
+            );
+            let pd_foff = COMP_RW_FILE_OFF + 2 * (PAGE_SIZE as usize);
+            w64(&mut elf, pd_foff, PTE_PRESENT | PTE_WRITABLE | PTE_PS | PTE_NX);
+            w64(&mut elf, pd_foff + 8, COMP_PT_VA | PTE_PRESENT | PTE_WRITABLE);
+
+            let pt_foff = COMP_RW_FILE_OFF + 3 * (PAGE_SIZE as usize);
+            for i in 0..RX_PAGES {
+                let paddr = BASE_VA + (i as u64) * PAGE_SIZE;
+                w64(&mut elf, pt_foff + i * 8, paddr | PTE_PRESENT);
+            }
+            for i in RX_PAGES..TOTAL_PT_PAGES {
+                if i == GUARD_IDX {
+                    w64(&mut elf, pt_foff + i * 8, 0);
+                } else {
+                    let paddr = BASE_VA + (i as u64) * PAGE_SIZE;
+                    w64(
+                        &mut elf,
+                        pt_foff + i * 8,
+                        paddr | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+                    );
+                }
+            }
+            elf
+        };
+
+        let elf = build_composed();
+        let facts = audit_static_pvh_boot_image(&elf, &layout)
+            .expect("valid shifted 8-interval composed layout must pass");
+        assert_eq!(facts.boot_entry_vaddr, ENTRY_VA);
+        assert_eq!(facts.xen_phys32_entry, ENTRY_VA as u32);
+        assert_eq!(facts.pml4_vaddr, COMP_PML4_VA);
+        assert_eq!(facts.guard_vaddr, COMP_GUARD_VA);
+        assert_eq!(facts.pt_load_count, 2);
+        assert_eq!(facts.table_pages_visited, 4);
+        assert_eq!(facts.present_2m_leaves, 1);
+        assert_eq!(facts.present_4k_leaves, (TOTAL_PT_PAGES - 1) as u16);
+        assert_eq!(facts.exec_leaf_count, RX_PAGES as u16);
+        assert!(facts.initial_embedded_mappings_only);
+
+        let pt_foff = COMP_RW_FILE_OFF + 3 * (PAGE_SIZE as usize);
+
+        // Tamper 1: map shifted guard page -> GuardPageMapped
+        let mut mapped_guard = build_composed();
+        w64(
+            &mut mapped_guard,
+            pt_foff + GUARD_IDX * 8,
+            COMP_GUARD_VA | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+        assert_eq!(
+            audit_static_pvh_boot_image(&mapped_guard, &layout),
+            Err(BootError::GuardPageMapped)
+        );
+
+        // Tamper 2: unmap 8th exec interval page (PT[18]) -> RequiredExecMappingInvalid
+        let mut unmapped_exec = build_composed();
+        w64(&mut unmapped_exec, pt_foff + 18 * 8, 0);
+        assert_eq!(
+            audit_static_pvh_boot_image(&unmapped_exec, &layout),
+            Err(BootError::RequiredExecMappingInvalid)
+        );
+
+        // Tamper 3: non-identity mapping on 8th exec interval page -> RequiredExecMappingInvalid
+        let mut non_ident = build_composed();
+        w64(
+            &mut non_ident,
+            pt_foff + 18 * 8,
+            (BASE_VA + 0x5_0000) | PTE_PRESENT,
+        );
+        assert_eq!(
+            audit_static_pvh_boot_image(&non_ident, &layout),
+            Err(BootError::RequiredExecMappingInvalid)
+        );
+
+        // Tamper 4: writable alias of 8th exec interval page -> WritableAliasOfExecutablePage
+        let mut alias_8th = build_composed();
+        w64(
+            &mut alias_8th,
+            pt_foff + 120 * 8,
+            (BASE_VA + 18 * PAGE_SIZE) | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+        assert_eq!(
+            audit_static_pvh_boot_image(&alias_8th, &layout),
+            Err(BootError::WritableAliasOfExecutablePage)
+        );
+
+        // Tamper 5: truncate PT_LOAD[0] filesz below 8th interval -> RequiredExecNotFileBackedRx
+        let mut trunc_rx = build_composed();
+        w64(&mut trunc_rx, 64 + 32, (18 * PAGE_SIZE) + 1024);
+        assert_eq!(
+            audit_static_pvh_boot_image(&trunc_rx, &layout),
+            Err(BootError::RequiredExecNotFileBackedRx)
+        );
+
+        // Tamper 6: layout expects different entry_vaddr -> UnexpectedBootEntry
+        let mut wrong_entry_layout = layout;
+        wrong_entry_layout.entry_vaddr = BASE_VA;
+        assert!(is_valid_static_pvh_boot_layout(&wrong_entry_layout));
+        assert_eq!(
+            audit_static_pvh_boot_image(&elf, &wrong_entry_layout),
+            Err(BootError::UnexpectedBootEntry)
+        );
+    }
+
+    #[test]
+    fn negative_static_pvh_boot_layout_descriptors_rejected() {
+        let elf = build_valid_r5_fixture();
+
+        let assert_invalid = |bad: StaticPvhBootLayout| {
+            assert!(!is_valid_static_pvh_boot_layout(&bad));
+            assert_eq!(
+                audit_static_pvh_boot_image(&elf, &bad),
+                Err(BootError::InvalidBootLayout)
+            );
+        };
+
+        // 1. active_exec_count == 0 and > 8
+        let mut zero_count = R5_BOOT_LAYOUT;
+        zero_count.active_exec_count = 0;
+        assert_invalid(zero_count);
+
+        let mut over_count = R5_BOOT_LAYOUT;
+        over_count.active_exec_count = MAX_STATIC_PVH_EXEC_INTERVALS + 1;
+        assert_invalid(over_count);
+
+        let mut max_count = R5_BOOT_LAYOUT;
+        max_count.active_exec_count = usize::MAX;
+        assert_invalid(max_count);
+
+        // 2. Unaligned, null, or out-of-bounds pml4_vaddr
+        let mut unaligned_pml4_1 = R5_BOOT_LAYOUT;
+        unaligned_pml4_1.pml4_vaddr = R5_PML4_VADDR + 1;
+        assert_invalid(unaligned_pml4_1);
+
+        let mut unaligned_pml4_half = R5_BOOT_LAYOUT;
+        unaligned_pml4_half.pml4_vaddr = R5_PML4_VADDR + 0x800;
+        assert_invalid(unaligned_pml4_half);
+
+        let mut null_pml4 = R5_BOOT_LAYOUT;
+        null_pml4.pml4_vaddr = 0;
+        assert_invalid(null_pml4);
+
+        let mut oob_pml4 = R5_BOOT_LAYOUT;
+        oob_pml4.pml4_vaddr = STATIC_PVH_LOW_RAM_LIMIT;
+        assert_invalid(oob_pml4);
+
+        let mut non_canon_pml4 = R5_BOOT_LAYOUT;
+        non_canon_pml4.pml4_vaddr = 0x0001_0000_0000_0000;
+        assert_invalid(non_canon_pml4);
+
+        // 3. Unaligned, null, out-of-bounds, or pml4-colliding guard_vaddr
+        let mut unaligned_guard_1 = R5_BOOT_LAYOUT;
+        unaligned_guard_1.guard_vaddr = R5_GUARD_VADDR + 1;
+        assert_invalid(unaligned_guard_1);
+
+        let mut unaligned_guard_end = R5_BOOT_LAYOUT;
+        unaligned_guard_end.guard_vaddr = R5_GUARD_VADDR + 0xfff;
+        assert_invalid(unaligned_guard_end);
+
+        let mut null_guard = R5_BOOT_LAYOUT;
+        null_guard.guard_vaddr = 0;
+        assert_invalid(null_guard);
+
+        let mut oob_guard = R5_BOOT_LAYOUT;
+        oob_guard.guard_vaddr = STATIC_PVH_LOW_RAM_LIMIT;
+        assert_invalid(oob_guard);
+
+        let mut same_pml4_guard = R5_BOOT_LAYOUT;
+        same_pml4_guard.guard_vaddr = same_pml4_guard.pml4_vaddr;
+        assert_invalid(same_pml4_guard);
+
+        // 4. Empty, inverted, wrapping, null-page, above-RAM, unsorted, and overlapping intervals
+        let mut empty_iv = R5_BOOT_LAYOUT;
+        empty_iv.exec_intervals[1] = ExecInterval {
+            start_vaddr: R5_PURE_KERNEL_VADDR,
+            end_vaddr: R5_PURE_KERNEL_VADDR,
+        };
+        assert_invalid(empty_iv);
+
+        let mut inverted_iv = R5_BOOT_LAYOUT;
+        inverted_iv.exec_intervals[1] = ExecInterval {
+            start_vaddr: R5_PURE_KERNEL_VADDR + 0x1000,
+            end_vaddr: R5_PURE_KERNEL_VADDR,
+        };
+        assert_invalid(inverted_iv);
+
+        let mut wrapping_iv = R5_BOOT_LAYOUT;
+        wrapping_iv.exec_intervals[4] = ExecInterval {
+            start_vaddr: u64::MAX - 16,
+            end_vaddr: 16,
+        };
+        assert_invalid(wrapping_iv);
+
+        let mut above_ram_iv = R5_BOOT_LAYOUT;
+        above_ram_iv.exec_intervals[4] = ExecInterval {
+            start_vaddr: STATIC_PVH_LOW_RAM_LIMIT - PAGE_SIZE,
+            end_vaddr: STATIC_PVH_LOW_RAM_LIMIT + PAGE_SIZE,
+        };
+        assert_invalid(above_ram_iv);
+
+        let mut near_u64_max_iv = R5_BOOT_LAYOUT;
+        near_u64_max_iv.exec_intervals[4] = ExecInterval {
+            start_vaddr: u64::MAX - PAGE_SIZE,
+            end_vaddr: u64::MAX,
+        };
+        assert_invalid(near_u64_max_iv);
+
+        let mut null_page_iv = R5_BOOT_LAYOUT;
+        null_page_iv.active_exec_count = 1;
+        null_page_iv.entry_vaddr = 0x100;
+        null_page_iv.exec_intervals[0] = ExecInterval {
+            start_vaddr: 0,
+            end_vaddr: PAGE_SIZE,
+        };
+        assert_invalid(null_page_iv);
+
+        let mut unsorted_iv = R5_BOOT_LAYOUT;
+        unsorted_iv.exec_intervals.swap(2, 3);
+        assert_invalid(unsorted_iv);
+
+        let mut overlapping_iv = R5_BOOT_LAYOUT;
+        overlapping_iv.exec_intervals[1] = ExecInterval {
+            start_vaddr: R5_BOOT_ENTRY + PAGE_SIZE - 1,
+            end_vaddr: R5_PURE_KERNEL_VADDR + R5_PURE_KERNEL_LEN,
+        };
+        assert_invalid(overlapping_iv);
+
+        // 5. Uncovered entry_vaddr (before intervals, at exclusive end, in gap, in inactive tail)
+        let mut entry_before = R5_BOOT_LAYOUT;
+        entry_before.entry_vaddr = R5_BOOT_ENTRY - 1;
+        assert_invalid(entry_before);
+
+        let mut entry_at_end = R5_BOOT_LAYOUT;
+        entry_at_end.entry_vaddr = R5_PURE_KERNEL_VADDR + R5_PURE_KERNEL_LEN;
+        assert_invalid(entry_at_end);
+
+        let mut entry_in_gap = R5_BOOT_LAYOUT;
+        entry_in_gap.entry_vaddr = R5_BLAKE3_AUTH_VADDR - 1;
+        assert_invalid(entry_in_gap);
+
+        let mut entry_in_inactive_tail = R5_BOOT_LAYOUT;
+        entry_in_inactive_tail.active_exec_count = 1;
+        entry_in_inactive_tail.entry_vaddr = R5_PURE_KERNEL_VADDR;
+        assert_invalid(entry_in_inactive_tail);
+
+        // 6. Active interval overlapping the 4 KiB guard page [guard_vaddr, guard_vaddr + 4096)
+        let mut guard_exact = R5_BOOT_LAYOUT;
+        guard_exact.active_exec_count = 6;
+        guard_exact.exec_intervals[5] = ExecInterval {
+            start_vaddr: R5_GUARD_VADDR,
+            end_vaddr: R5_GUARD_VADDR + PAGE_SIZE,
+        };
+        assert_invalid(guard_exact);
+
+        let mut guard_low_edge = R5_BOOT_LAYOUT;
+        guard_low_edge.active_exec_count = 6;
+        guard_low_edge.exec_intervals[5] = ExecInterval {
+            start_vaddr: R5_GUARD_VADDR - 0x100,
+            end_vaddr: R5_GUARD_VADDR + 1,
+        };
+        assert_invalid(guard_low_edge);
+
+        let mut guard_high_edge = R5_BOOT_LAYOUT;
+        guard_high_edge.active_exec_count = 6;
+        guard_high_edge.exec_intervals[5] = ExecInterval {
+            start_vaddr: R5_GUARD_VADDR + PAGE_SIZE - 1,
+            end_vaddr: R5_GUARD_VADDR + 2 * PAGE_SIZE,
+        };
+        assert_invalid(guard_high_edge);
+
+        let mut guard_contained = R5_BOOT_LAYOUT;
+        guard_contained.active_exec_count = 6;
+        guard_contained.exec_intervals[5] = ExecInterval {
+            start_vaddr: R5_GUARD_VADDR - PAGE_SIZE,
+            end_vaddr: R5_GUARD_VADDR + 2 * PAGE_SIZE,
+        };
+        assert_invalid(guard_contained);
+
+        let mut guard_inside = R5_BOOT_LAYOUT;
+        guard_inside.active_exec_count = 6;
+        guard_inside.exec_intervals[5] = ExecInterval {
+            start_vaddr: R5_GUARD_VADDR + 0x100,
+            end_vaddr: R5_GUARD_VADDR + 0x200,
+        };
+        assert_invalid(guard_inside);
+
+        // 7. Boundary-adjacent descriptors (disjoint from guard page) MUST be valid
+        let mut adj_before_guard = R5_BOOT_LAYOUT;
+        adj_before_guard.active_exec_count = 6;
+        adj_before_guard.exec_intervals[5] = ExecInterval {
+            start_vaddr: R5_GUARD_VADDR - PAGE_SIZE,
+            end_vaddr: R5_GUARD_VADDR,
+        };
+        assert!(is_valid_static_pvh_boot_layout(&adj_before_guard));
+
+        let mut adj_after_guard = R5_BOOT_LAYOUT;
+        adj_after_guard.active_exec_count = 6;
+        adj_after_guard.exec_intervals[5] = ExecInterval {
+            start_vaddr: R5_GUARD_VADDR + PAGE_SIZE,
+            end_vaddr: R5_GUARD_VADDR + 2 * PAGE_SIZE,
+        };
+        assert!(is_valid_static_pvh_boot_layout(&adj_after_guard));
+
+        let mut single_active = R5_BOOT_LAYOUT;
+        single_active.active_exec_count = 1;
+        assert!(is_valid_static_pvh_boot_layout(&single_active));
+
+        let max_ram_layout = StaticPvhBootLayout {
+            entry_vaddr: STATIC_PVH_LOW_RAM_LIMIT - PAGE_SIZE,
+            pml4_vaddr: STATIC_PVH_LOW_RAM_LIMIT - 3 * PAGE_SIZE,
+            guard_vaddr: STATIC_PVH_LOW_RAM_LIMIT - 2 * PAGE_SIZE,
+            active_exec_count: 1,
+            exec_intervals: [
+                ExecInterval {
+                    start_vaddr: STATIC_PVH_LOW_RAM_LIMIT - PAGE_SIZE,
+                    end_vaddr: STATIC_PVH_LOW_RAM_LIMIT,
+                },
+                EMPTY_EXEC_INTERVAL,
+                EMPTY_EXEC_INTERVAL,
+                EMPTY_EXEC_INTERVAL,
+                EMPTY_EXEC_INTERVAL,
+                EMPTY_EXEC_INTERVAL,
+                EMPTY_EXEC_INTERVAL,
+                EMPTY_EXEC_INTERVAL,
+            ],
+        };
+        assert!(is_valid_static_pvh_boot_layout(&max_ram_layout));
     }
 }
