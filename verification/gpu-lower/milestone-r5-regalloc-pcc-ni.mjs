@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Round 5 Track 1: Production Regalloc PCC (`noble-pcc verify-store-world-regalloc-pcc`)
- * + seL4-Grade Whole-OS Information-Flow Non-Interference (`NobleOsNonInterferenceSem.lean`).
+ * + Abstract Capability-Graph Projection Non-Interference (`NobleOsNonInterferenceSem.lean`).
  *
  * Stages:
  *   1. Compile 3 real Pure Noble OS leaf `.nssa` kernels with
@@ -612,7 +612,8 @@ function main() {
     const receipt = {
       schema: 'noble-r5-regalloc-pcc-ni-receipt/v1',
       status: 'verified',
-      milestone: 'Round 5 Track 1: Production Regalloc PCC + seL4-Grade Whole-OS Non-Interference',
+      milestone:
+        'Round 5 Track 1: Production Regalloc PCC + Abstract Capability-Graph Projection Non-Interference',
       total_wall_ms: Number((performance.now() - tStart).toFixed(3)),
       production_regalloc_pcc: {
         subcommand: 'noble-pcc verify-store-world-regalloc-pcc --independent-kernel',
@@ -622,6 +623,8 @@ function main() {
       },
       os_noninterference_proof: {
         module: 'NobleOsNonInterferenceSem',
+        scope_boundary:
+          'NobleOsNonInterferenceSem proves non-interference over abstract capability-graph projections (SIP domains, IPC moves/lends, locked PDDB basis projections), not whole-OS DMA, MMIO, or hardware microarchitectural isolation.',
         source_path: 'verification/gpu-lower/proofs/NobleOsNonInterferenceSem.lean',
         source_sha256: sha256File(NI_PROOF_PATH),
         theorems_verified: NI_THEOREMS,

@@ -15,10 +15,10 @@
 //!      `NOBLE_OREBOOT_PAYLOAD` header, strict W^X segment table, zero UEFI dependency, and
 //!      BLAKE3 RX + header self-digests containing exact `store_world_emit` x86-64 machine bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use noble_lower::store_world_emit::compile_store_world_ssa_to_linked_elf;
@@ -27,7 +27,7 @@ use noble_ssa::nssa_store_world_ir::{
     parse_store_world_ssa, StoreWidth, StoreWorldSsaProgram, StoreWorldStmt,
 };
 use noble_ssa::pcc_ssa::bytes_to_hex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const OS_SIP_EXEC_SSA: &str = include_str!("../../../../kernels/os/os_sip_exec.nssa");
 const OS_KV_ENGINE_SSA: &str = include_str!("../../../../kernels/os/os_kv_engine.nssa");
@@ -733,10 +733,32 @@ fn rv_emit_sw_stmt(
             rv_emit_sw_stmt(asm, prefix, a, lbl_counter)?;
             rv_emit_sw_stmt(asm, prefix, b, lbl_counter)?;
         }
-        StoreWorldStmt::LoadBE { .. }
-        | StoreWorldStmt::StoreBE { .. }
-        | StoreWorldStmt::Call { .. }
-        | StoreWorldStmt::CallSW { .. } => {
+        StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::Call {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        } => {
             return Err("rv64 emitter: unsupported LoadBE/StoreBE/Call in leaf kernel".to_string());
         }
     }
@@ -1969,10 +1991,32 @@ fn a64_emit_sw_stmt(
             a64_emit_sw_stmt(asm, prefix, a, lbl_counter)?;
             a64_emit_sw_stmt(asm, prefix, b, lbl_counter)?;
         }
-        StoreWorldStmt::LoadBE { .. }
-        | StoreWorldStmt::StoreBE { .. }
-        | StoreWorldStmt::Call { .. }
-        | StoreWorldStmt::CallSW { .. } => {
+        StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::Call {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        } => {
             return Err("aarch64 emitter: unsupported LoadBE/StoreBE/Call in leaf kernel".to_string());
         }
     }
@@ -2981,6 +3025,328 @@ fn verify_oreboot_payload(img: &[u8]) -> Result<OrebootVerifyReport, String> {
 }
 
 // ============================================================================
+// P1-8: Authenticated Keyed BLAKE3-MAC Migration Envelope & Single-Use Ledger
+// ============================================================================
+
+const MIGRATION_AUTH_DOMAIN: &str = "noble-sip-migration-auth/v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IsaTarget {
+    Riscv64,
+    Aarch64,
+    X86_64,
+    Wasm32,
+}
+
+impl IsaTarget {
+    fn tag_u8(self) -> u8 {
+        match self {
+            Self::Riscv64 => 1,
+            Self::Aarch64 => 2,
+            Self::X86_64 => 3,
+            Self::Wasm32 => 4,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Riscv64 => "riscv64",
+            Self::Aarch64 => "aarch64",
+            Self::X86_64 => "x86_64",
+            Self::Wasm32 => "wasm32",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "riscv64" => Ok(Self::Riscv64),
+            "aarch64" => Ok(Self::Aarch64),
+            "x86_64" => Ok(Self::X86_64),
+            "wasm32" => Ok(Self::Wasm32),
+            other => Err(format!("E_MIGRATION_UNKNOWN_ISA: `{other}`")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthenticatedMigrationEnvelope {
+    domain: String,
+    transfer_id: u64,
+    epoch: u64,
+    src_isa: IsaTarget,
+    dst_isa: IsaTarget,
+    code_abi_blake3: [u8; 32],
+    guest_snapshot_88: [u8; 88],
+    mac_blake3: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuthenticatedMigrationEnvelopeJson {
+    domain: String,
+    transfer_id: u64,
+    epoch: u64,
+    src_isa: IsaTarget,
+    dst_isa: IsaTarget,
+    code_abi_blake3: String,
+    guest_snapshot_88_hex: String,
+    mac_blake3: String,
+}
+
+fn decode_hex_fixed<const N: usize>(hex: &str, label: &str) -> Result<[u8; N], String> {
+    let clean = hex.trim();
+    if clean.len() != N * 2 {
+        return Err(format!(
+            "E_MIGRATION_HEX_LEN: {label} expected {} hex chars, got {}",
+            N * 2,
+            clean.len()
+        ));
+    }
+    let mut out = [0u8; N];
+    let bytes = clean.as_bytes();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = (bytes[i * 2] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("E_MIGRATION_HEX_CHAR: invalid hex in {label}"))?;
+        let lo = (bytes[i * 2 + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("E_MIGRATION_HEX_CHAR: invalid hex in {label}"))?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+impl AuthenticatedMigrationEnvelope {
+    fn compute_mac(&self, session_key_32: &[u8; 32]) -> [u8; 32] {
+        let Self {
+            domain,
+            transfer_id,
+            epoch,
+            src_isa,
+            dst_isa,
+            code_abi_blake3,
+            guest_snapshot_88,
+            mac_blake3: _,
+        } = self;
+        let mut msg = Vec::with_capacity(domain.len() + 4 + 8 + 8 + 1 + 1 + 32 + 88);
+        msg.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+        msg.extend_from_slice(domain.as_bytes());
+        msg.extend_from_slice(&transfer_id.to_le_bytes());
+        msg.extend_from_slice(&epoch.to_le_bytes());
+        msg.push(src_isa.tag_u8());
+        msg.push(dst_isa.tag_u8());
+        msg.extend_from_slice(code_abi_blake3);
+        msg.extend_from_slice(guest_snapshot_88);
+        *blake3::keyed_hash(session_key_32, &msg).as_bytes()
+    }
+
+    fn seal(
+        transfer_id: u64,
+        epoch: u64,
+        src_isa: IsaTarget,
+        dst_isa: IsaTarget,
+        code_abi_blake3: [u8; 32],
+        guest_snapshot_88: [u8; 88],
+        session_key_32: &[u8; 32],
+    ) -> Self {
+        let mut env = Self {
+            domain: MIGRATION_AUTH_DOMAIN.to_string(),
+            transfer_id,
+            epoch,
+            src_isa,
+            dst_isa,
+            code_abi_blake3,
+            guest_snapshot_88,
+            mac_blake3: [0u8; 32],
+        };
+        env.mac_blake3 = env.compute_mac(session_key_32);
+        env
+    }
+
+    fn verify_mac(&self, session_key_32: &[u8; 32]) -> Result<(), String> {
+        if self.domain != MIGRATION_AUTH_DOMAIN {
+            return Err("E_MIGRATION_AUTH_MAC_MISMATCH: invalid domain separator".to_string());
+        }
+        let expected_mac = self.compute_mac(session_key_32);
+        if !ct_eq_32(&expected_mac, &self.mac_blake3) {
+            return Err("E_MIGRATION_AUTH_MAC_MISMATCH: keyed BLAKE3-MAC check failed".to_string());
+        }
+        Ok(())
+    }
+
+    fn to_json(&self) -> AuthenticatedMigrationEnvelopeJson {
+        let Self {
+            domain,
+            transfer_id,
+            epoch,
+            src_isa,
+            dst_isa,
+            code_abi_blake3,
+            guest_snapshot_88,
+            mac_blake3,
+        } = self;
+        AuthenticatedMigrationEnvelopeJson {
+            domain: domain.clone(),
+            transfer_id: *transfer_id,
+            epoch: *epoch,
+            src_isa: *src_isa,
+            dst_isa: *dst_isa,
+            code_abi_blake3: bytes_to_hex(code_abi_blake3),
+            guest_snapshot_88_hex: bytes_to_hex(guest_snapshot_88),
+            mac_blake3: bytes_to_hex(mac_blake3),
+        }
+    }
+
+    fn from_json(j: AuthenticatedMigrationEnvelopeJson) -> Result<Self, String> {
+        let AuthenticatedMigrationEnvelopeJson {
+            domain,
+            transfer_id,
+            epoch,
+            src_isa,
+            dst_isa,
+            code_abi_blake3,
+            guest_snapshot_88_hex,
+            mac_blake3,
+        } = j;
+        Ok(Self {
+            domain,
+            transfer_id,
+            epoch,
+            src_isa,
+            dst_isa,
+            code_abi_blake3: decode_hex_fixed::<32>(&code_abi_blake3, "code_abi_blake3")?,
+            guest_snapshot_88: decode_hex_fixed::<88>(
+                &guest_snapshot_88_hex,
+                "guest_snapshot_88_hex",
+            )?,
+            mac_blake3: decode_hex_fixed::<32>(&mac_blake3, "mac_blake3")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TransferLedgerState {
+    domain: String,
+    max_epoch: u64,
+    consumed_transfer_ids: BTreeSet<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct TransferLedger {
+    state: TransferLedgerState,
+    backing_path: Option<PathBuf>,
+}
+
+impl TransferLedger {
+    #[cfg(test)]
+    fn in_memory() -> Self {
+        Self {
+            state: TransferLedgerState {
+                domain: MIGRATION_AUTH_DOMAIN.to_string(),
+                max_epoch: 0,
+                consumed_transfer_ids: BTreeSet::new(),
+            },
+            backing_path: None,
+        }
+    }
+
+    fn open(path: &Path) -> Result<Self, String> {
+        if path.exists() {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| format!("E_MIGRATION_LEDGER_IO: read failed: {e}"))?;
+            let state: TransferLedgerState = serde_json::from_str(&raw)
+                .map_err(|e| format!("E_MIGRATION_LEDGER_CORRUPT: parse failed: {e}"))?;
+            if state.domain != MIGRATION_AUTH_DOMAIN {
+                return Err("E_MIGRATION_LEDGER_CORRUPT: domain mismatch".to_string());
+            }
+            Ok(Self {
+                state,
+                backing_path: Some(path.to_path_buf()),
+            })
+        } else {
+            Ok(Self {
+                state: TransferLedgerState {
+                    domain: MIGRATION_AUTH_DOMAIN.to_string(),
+                    max_epoch: 0,
+                    consumed_transfer_ids: BTreeSet::new(),
+                },
+                backing_path: Some(path.to_path_buf()),
+            })
+        }
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        if let Some(ref path) = self.backing_path {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("E_MIGRATION_LEDGER_IO: mkdir failed: {e}"))?;
+                }
+            }
+            let encoded = serde_json::to_string_pretty(&self.state)
+                .map_err(|e| format!("E_MIGRATION_LEDGER_IO: serialize failed: {e}"))?;
+            fs::write(path, encoded)
+                .map_err(|e| format!("E_MIGRATION_LEDGER_IO: write failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn admit_transfer(
+        &mut self,
+        envelope: &AuthenticatedMigrationEnvelope,
+        expected_dst_isa: IsaTarget,
+        expected_code_abi_blake3: &[u8; 32],
+        session_key_32: &[u8; 32],
+    ) -> Result<[u8; 88], String> {
+        // 1. Keyed BLAKE3-MAC verification over every field
+        envelope.verify_mac(session_key_32)?;
+
+        // 2. Destination ISA binding
+        if envelope.dst_isa != expected_dst_isa {
+            return Err(format!(
+                "E_MIGRATION_DST_ISA_MISMATCH: expected {}, got {}",
+                expected_dst_isa.as_str(),
+                envelope.dst_isa.as_str()
+            ));
+        }
+
+        // 3. Code/ABI BLAKE3 binding
+        if !ct_eq_32(&envelope.code_abi_blake3, expected_code_abi_blake3) {
+            return Err("E_MIGRATION_ABI_MISMATCH: code_abi_blake3 mismatch".to_string());
+        }
+
+        // 4. Single-use transfer_id + non-regressing epoch replay fence
+        if self.state.consumed_transfer_ids.contains(&envelope.transfer_id) {
+            return Err(format!(
+                "E_MIGRATION_REPLAY_FORBIDDEN: transfer_id {} already consumed",
+                envelope.transfer_id
+            ));
+        }
+        if envelope.epoch < self.state.max_epoch {
+            return Err(format!(
+                "E_MIGRATION_REPLAY_FORBIDDEN: epoch {} < ledger max_epoch {}",
+                envelope.epoch, self.state.max_epoch
+            ));
+        }
+
+        // 5. Record & durably persist BEFORE admitting execution
+        self.state.consumed_transfer_ids.insert(envelope.transfer_id);
+        self.state.max_epoch = envelope.epoch;
+        self.persist()?;
+
+        Ok(envelope.guest_snapshot_88)
+    }
+}
+
+// ============================================================================
 // CLI Entrypoint
 // ============================================================================
 
@@ -3080,8 +3446,86 @@ fn run_cli() -> Result<(), String> {
             );
             Ok(())
         }
+        "seal-migration" => {
+            let transfer_id: u64 = parse_arg(&args[2..], "--transfer-id")?
+                .parse()
+                .map_err(|e| format!("invalid --transfer-id: {e}"))?;
+            let epoch: u64 = parse_arg(&args[2..], "--epoch")?
+                .parse()
+                .map_err(|e| format!("invalid --epoch: {e}"))?;
+            let src_isa = IsaTarget::parse(&parse_arg(&args[2..], "--src-isa")?)?;
+            let dst_isa = IsaTarget::parse(&parse_arg(&args[2..], "--dst-isa")?)?;
+            let code_abi_blake3 =
+                decode_hex_fixed::<32>(&parse_arg(&args[2..], "--code-abi")?, "code_abi")?;
+            let guest_snapshot_88 =
+                decode_hex_fixed::<88>(&parse_arg(&args[2..], "--snapshot-hex")?, "snapshot_hex")?;
+            let session_key_32 =
+                decode_hex_fixed::<32>(&parse_arg(&args[2..], "--key-hex")?, "key_hex")?;
+            let out_path = PathBuf::from(parse_arg(&args[2..], "--out")?);
+
+            let env = AuthenticatedMigrationEnvelope::seal(
+                transfer_id,
+                epoch,
+                src_isa,
+                dst_isa,
+                code_abi_blake3,
+                guest_snapshot_88,
+                &session_key_32,
+            );
+            let env_json = env.to_json();
+            let serialized =
+                serde_json::to_string_pretty(&env_json).map_err(|e| e.to_string())?;
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("create output dir failed: {e}"))?;
+                }
+            }
+            fs::write(&out_path, &serialized).map_err(|e| format!("write envelope failed: {e}"))?;
+            println!("{serialized}");
+            Ok(())
+        }
+        "admit-migration" => {
+            let ledger_path = PathBuf::from(parse_arg(&args[2..], "--ledger")?);
+            let env_path = PathBuf::from(parse_arg(&args[2..], "--envelope")?);
+            let expected_dst_isa =
+                IsaTarget::parse(&parse_arg(&args[2..], "--expected-dst-isa")?)?;
+            let expected_code_abi = decode_hex_fixed::<32>(
+                &parse_arg(&args[2..], "--expected-code-abi")?,
+                "expected_code_abi",
+            )?;
+            let session_key_32 =
+                decode_hex_fixed::<32>(&parse_arg(&args[2..], "--key-hex")?, "key_hex")?;
+
+            let raw_env = fs::read_to_string(&env_path)
+                .map_err(|e| format!("read envelope failed: {e}"))?;
+            let parsed_json: AuthenticatedMigrationEnvelopeJson = serde_json::from_str(&raw_env)
+                .map_err(|e| format!("parse envelope failed: {e}"))?;
+            let env = AuthenticatedMigrationEnvelope::from_json(parsed_json)?;
+            let mut ledger = TransferLedger::open(&ledger_path)?;
+            let admitted_snap = ledger.admit_transfer(
+                &env,
+                expected_dst_isa,
+                &expected_code_abi,
+                &session_key_32,
+            )?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "admitted": true,
+                    "domain": env.domain,
+                    "transfer_id": env.transfer_id,
+                    "epoch": env.epoch,
+                    "src_isa": env.src_isa.as_str(),
+                    "dst_isa": env.dst_isa.as_str(),
+                    "guest_snapshot_88_hex": bytes_to_hex(&admitted_snap),
+                    "consumed_count": ledger.state.consumed_transfer_ids.len(),
+                })
+            );
+            Ok(())
+        }
         _ => Err(
-            "usage: noble-multi-isa <build --target riscv64|aarch64|oreboot-x86_64 --out PATH | verify-oreboot --image PATH | extract-x86-sip --image PATH --out PATH>"
+            "usage: noble-multi-isa <build --target riscv64|aarch64|oreboot-x86_64 --out PATH | verify-oreboot --image PATH | extract-x86-sip --image PATH --out PATH | seal-migration ... | admit-migration ...>"
                 .to_string(),
         ),
     }
@@ -3131,5 +3575,106 @@ mod tests {
         tampered_hdr[40] ^= 0x01;
         let err = verify_oreboot_payload(&tampered_hdr).expect_err("tampered hdr must fail");
         assert!(err.contains("E_OREBOOT_HEADER_TAMPER"));
+    }
+
+    #[test]
+    fn authenticated_migration_envelope_and_single_use_ledger_invariants() {
+        let key = *blake3::hash(b"noble-test-migration-session-key-v1").as_bytes();
+        let wrong_key = *blake3::hash(b"noble-wrong-migration-session-key-v1").as_bytes();
+        let code_abi = *blake3::hash(b"noble-os-sip-exec-nssa-v1").as_bytes();
+        let wrong_abi = *blake3::hash(b"noble-other-kernel-abi-v1").as_bytes();
+        let mut snap = [0u8; 88];
+        for (i, b) in snap.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+        }
+
+        let env = AuthenticatedMigrationEnvelope::seal(
+            1,
+            10,
+            IsaTarget::Riscv64,
+            IsaTarget::Aarch64,
+            code_abi,
+            snap,
+            &key,
+        );
+
+        let mut ledger = TransferLedger::in_memory();
+
+        // 1. Wrong key fails closed
+        let err = ledger
+            .admit_transfer(&env, IsaTarget::Aarch64, &code_abi, &wrong_key)
+            .expect_err("wrong key must fail");
+        assert!(err.contains("E_MIGRATION_AUTH_MAC_MISMATCH"));
+
+        // 2. 1-bit tamper in payload fails closed
+        let mut bad_payload = env.clone();
+        bad_payload.guest_snapshot_88[42] ^= 0x01;
+        let err = ledger
+            .admit_transfer(&bad_payload, IsaTarget::Aarch64, &code_abi, &key)
+            .expect_err("tampered payload must fail");
+        assert!(err.contains("E_MIGRATION_AUTH_MAC_MISMATCH"));
+
+        // 3. 1-bit tamper in epoch fails closed
+        let mut bad_epoch = env.clone();
+        bad_epoch.epoch ^= 1;
+        let err = ledger
+            .admit_transfer(&bad_epoch, IsaTarget::Aarch64, &code_abi, &key)
+            .expect_err("tampered epoch must fail");
+        assert!(err.contains("E_MIGRATION_AUTH_MAC_MISMATCH"));
+
+        // 4. 1-bit tamper in dst_isa fails closed
+        let mut bad_dst = env.clone();
+        bad_dst.dst_isa = IsaTarget::X86_64;
+        let err = ledger
+            .admit_transfer(&bad_dst, IsaTarget::X86_64, &code_abi, &key)
+            .expect_err("tampered dst_isa must fail");
+        assert!(err.contains("E_MIGRATION_AUTH_MAC_MISMATCH"));
+
+        // 5. 1-bit tamper in transfer_id fails closed
+        let mut bad_tid = env.clone();
+        bad_tid.transfer_id ^= 1;
+        let err = ledger
+            .admit_transfer(&bad_tid, IsaTarget::Aarch64, &code_abi, &key)
+            .expect_err("tampered transfer_id must fail");
+        assert!(err.contains("E_MIGRATION_AUTH_MAC_MISMATCH"));
+
+        // 6. Wrong destination ISA (valid MAC, wrong receiver) fails closed
+        let err = ledger
+            .admit_transfer(&env, IsaTarget::Wasm32, &code_abi, &key)
+            .expect_err("wrong dst ISA must fail");
+        assert!(err.contains("E_MIGRATION_DST_ISA_MISMATCH"));
+
+        // 7. Wrong code ABI hash (valid MAC, wrong receiver ABI) fails closed
+        let err = ledger
+            .admit_transfer(&env, IsaTarget::Aarch64, &wrong_abi, &key)
+            .expect_err("wrong code ABI must fail");
+        assert!(err.contains("E_MIGRATION_ABI_MISMATCH"));
+
+        // 8. Valid transfer succeeds and returns exact 88-byte snapshot
+        let admitted = ledger
+            .admit_transfer(&env, IsaTarget::Aarch64, &code_abi, &key)
+            .expect("valid authenticated transfer must succeed");
+        assert_eq!(admitted, snap);
+
+        // 9. Duplicate / replayed transfer_id fails closed
+        let err = ledger
+            .admit_transfer(&env, IsaTarget::Aarch64, &code_abi, &key)
+            .expect_err("replayed transfer_id must fail");
+        assert!(err.contains("E_MIGRATION_REPLAY_FORBIDDEN"));
+
+        // 10. Regressing epoch with fresh transfer_id fails closed
+        let regressed = AuthenticatedMigrationEnvelope::seal(
+            2,
+            9,
+            IsaTarget::Aarch64,
+            IsaTarget::X86_64,
+            code_abi,
+            snap,
+            &key,
+        );
+        let err = ledger
+            .admit_transfer(&regressed, IsaTarget::X86_64, &code_abi, &key)
+            .expect_err("regressing epoch must fail");
+        assert!(err.contains("E_MIGRATION_REPLAY_FORBIDDEN"));
     }
 }

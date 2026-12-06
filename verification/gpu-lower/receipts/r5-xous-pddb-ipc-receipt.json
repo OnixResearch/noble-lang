@@ -2,7 +2,7 @@
   "schema": "noble-r5-xous-pddb-ipc-receipt/v1",
   "milestone": "R5-Track2-Surpass-Xous-PDDB-IPC",
   "status": "passed",
-  "timestamp_utc": "2026-12-06T01:26:53.342Z",
+  "timestamp_utc": "2026-12-06T02:17:05.687Z",
   "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
   "compiler_chain": "noble-lower compile-store-world (0 Clang/LLVM, 0 .ncore, 0 C11)",
   "trust_model": "lean4.35+nanoda-8MB+leanchecker-paranoid",
@@ -17,7 +17,7 @@
       "stmt_count": 164,
       "frame_bytes": 688,
       "static_stack_bound_bytes": 696,
-      "compile_wall_ms": 2.61,
+      "compile_wall_ms": 2.628,
       "pcc_verification": {
         "verified": true,
         "axioms": [
@@ -27,18 +27,18 @@
         ],
         "entry_pre_nonvacuous_verified": true,
         "inclusive_resource_verified": true,
-        "lean_ms": 10487,
+        "lean_ms": 9534,
         "nanoda_passed": true,
         "nanoda_stack_size_bytes": 8388608,
-        "nanoda_ms": 7956,
+        "nanoda_ms": 8174,
         "leanchecker_paranoid_passed": true,
-        "leanchecker_paranoid_ms": 257890,
-        "pcc_wall_ms": 589006.245,
+        "leanchecker_paranoid_ms": 262158,
+        "pcc_wall_ms": 570449.594,
         "tamper_negative_control": {
           "bit_flip_offset_in_text": 2044,
           "verified": false,
           "error_code": "E_PCC_SW_BYTES_MISMATCH",
-          "wall_ms": 9654.746
+          "wall_ms": 9036.477
         }
       }
     },
@@ -52,7 +52,7 @@
       "stmt_count": 162,
       "frame_bytes": 768,
       "static_stack_bound_bytes": 776,
-      "compile_wall_ms": 2.001,
+      "compile_wall_ms": 1.708,
       "pcc_verification": {
         "verified": true,
         "axioms": [
@@ -62,18 +62,18 @@
         ],
         "entry_pre_nonvacuous_verified": true,
         "inclusive_resource_verified": true,
-        "lean_ms": 8581,
+        "lean_ms": 7955,
         "nanoda_passed": true,
         "nanoda_stack_size_bytes": 8388608,
-        "nanoda_ms": 6799,
+        "nanoda_ms": 6225,
         "leanchecker_paranoid_passed": true,
-        "leanchecker_paranoid_ms": 249851,
-        "pcc_wall_ms": 269561.541,
+        "leanchecker_paranoid_ms": 257732,
+        "pcc_wall_ms": 275590.391,
         "tamper_negative_control": {
           "bit_flip_offset_in_text": 2042,
           "verified": false,
           "error_code": "E_PCC_SW_BYTES_MISMATCH",
-          "wall_ms": 8390.066
+          "wall_ms": 8762.972
         }
       }
     }
@@ -97,6 +97,10 @@
     "panic_lock_wipe_post_residual_bytes": 0,
     "overlay_priority_resolution_verified": true,
     "per_write_monotonic_nonce_verified": true,
+    "cipher_status": "experimental_local_fixture_not_crash_safe_aead",
+    "plausible_deniability_claimed": false,
+    "clear_generation_offset_disclosed": true,
+    "rollback_safe_nonce_reservation_required_for_production": true,
     "cryptographic_status": "experimental prototype construction (ARX-sponge with per-write monotonic bank_nonce; not a standardized AEAD such as AES-GCM or ChaCha20-Poly1305)"
   },
   "power_loss_crash_fuzz": {
@@ -113,7 +117,7 @@
       "calls": 5000,
       "hi_guard_calls": 4634,
       "lo_guard_calls": 366,
-      "wall_ms": 94.756
+      "wall_ms": 93.469
     },
     "os_xous_ipc_exec": {
       "calls": 5000,
@@ -128,8 +132,8 @@
       "lend_readonly_denied_minus62": 67,
       "lend_in_flight_suspended_minus63": 77,
       "cap_denied_minus30": 3151,
-      "wall_ms": 15.712
+      "wall_ms": 17.899
     }
   },
-  "total_wall_ms": 876733.303
+  "total_wall_ms": 863959.404
 }

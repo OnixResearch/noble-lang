@@ -661,6 +661,205 @@ async function main() {
     assert.equal(wasmHop.steps, 4);
     assert.equal(wasmHop.world0_hex, hex64(expectedW0Step4));
 
+    // =========================================================================
+    // Stage 6: Authenticated Keyed BLAKE3-MAC Migration Envelope & Single-Use Ledger (P1-8)
+    // =========================================================================
+    const ledgerPath = path.join(workDir, 'transfer-ledger.json');
+    const sessionKeyHex = bytesToHex(
+      blake3Bytes(new TextEncoder().encode('noble-r5-multi-isa-session-key/v1')),
+    );
+    const wrongKeyHex = bytesToHex(
+      blake3Bytes(new TextEncoder().encode('noble-r5-multi-isa-wrong-key/v1')),
+    );
+
+    const hopsToAuthenticate = [
+      {
+        transferId: 1,
+        epoch: 1,
+        srcIsa: 'riscv64',
+        dstIsa: 'aarch64',
+        snapHex: bytesToHex(rvSnapBytes),
+      },
+      {
+        transferId: 2,
+        epoch: 2,
+        srcIsa: 'aarch64',
+        dstIsa: 'x86_64',
+        snapHex: bytesToHex(a64SnapBytes),
+      },
+      {
+        transferId: 3,
+        epoch: 3,
+        srcIsa: 'x86_64',
+        dstIsa: 'wasm32',
+        snapHex: bytesToHex(x86Hop.exported_bytes),
+      },
+    ];
+
+    const admittedHops = [];
+    let firstEnvPath = null;
+    for (const hop of hopsToAuthenticate) {
+      const envPath = path.join(workDir, `env-hop-${hop.transferId}.json`);
+      if (!firstEnvPath) firstEnvPath = envPath;
+      const sealRes = runCmd(multiIsaBin, [
+        'seal-migration',
+        '--transfer-id',
+        String(hop.transferId),
+        '--epoch',
+        String(hop.epoch),
+        '--src-isa',
+        hop.srcIsa,
+        '--dst-isa',
+        hop.dstIsa,
+        '--code-abi',
+        expectedSipBlake3,
+        '--snapshot-hex',
+        hop.snapHex,
+        '--key-hex',
+        sessionKeyHex,
+        '--out',
+        envPath,
+      ]);
+      assert.equal(sealRes.status, 0, `seal-migration hop ${hop.transferId} failed: ${sealRes.stderr}`);
+
+      const admitRes = runCmd(multiIsaBin, [
+        'admit-migration',
+        '--ledger',
+        ledgerPath,
+        '--envelope',
+        envPath,
+        '--expected-dst-isa',
+        hop.dstIsa,
+        '--expected-code-abi',
+        expectedSipBlake3,
+        '--key-hex',
+        sessionKeyHex,
+      ]);
+      assert.equal(
+        admitRes.status,
+        0,
+        `admit-migration hop ${hop.transferId} failed: ${admitRes.stderr}`,
+      );
+      const admitJson = JSON.parse(admitRes.stdout);
+      assert.equal(admitJson.admitted, true);
+      assert.equal(admitJson.guest_snapshot_88_hex, hop.snapHex);
+      admittedHops.push({
+        transfer_id: hop.transferId,
+        epoch: hop.epoch,
+        src_isa: hop.srcIsa,
+        dst_isa: hop.dstIsa,
+        admitted: true,
+      });
+    }
+
+    // Negative control 1: Replay of already-consumed transfer_id=1 must fail closed
+    const replayRes = runCmd(multiIsaBin, [
+      'admit-migration',
+      '--ledger',
+      ledgerPath,
+      '--envelope',
+      firstEnvPath,
+      '--expected-dst-isa',
+      'aarch64',
+      '--expected-code-abi',
+      expectedSipBlake3,
+      '--key-hex',
+      sessionKeyHex,
+    ]);
+    assert.notEqual(replayRes.status, 0, 'replayed transfer_id must fail closed');
+    assert.ok(
+      replayRes.stderr.includes('E_MIGRATION_REPLAY_FORBIDDEN'),
+      `expected E_MIGRATION_REPLAY_FORBIDDEN, got: ${replayRes.stderr}`,
+    );
+
+    // Negative control 2: 1-bit tamper in sealed envelope payload must fail closed
+    const tamperedEnvPath = path.join(workDir, 'env-tampered.json');
+    const freshEnvPath = path.join(workDir, 'env-fresh-neg.json');
+    const freshSeal = runCmd(multiIsaBin, [
+      'seal-migration',
+      '--transfer-id',
+      '99',
+      '--epoch',
+      '99',
+      '--src-isa',
+      'x86_64',
+      '--dst-isa',
+      'wasm32',
+      '--code-abi',
+      expectedSipBlake3,
+      '--snapshot-hex',
+      bytesToHex(x86Hop.exported_bytes),
+      '--key-hex',
+      sessionKeyHex,
+      '--out',
+      freshEnvPath,
+    ]);
+    assert.equal(freshSeal.status, 0, `fresh seal failed: ${freshSeal.stderr}`);
+    const tamperedEnvObj = JSON.parse(fs.readFileSync(freshEnvPath, 'utf8'));
+    const origByte = parseInt(tamperedEnvObj.guest_snapshot_88_hex.slice(0, 2), 16);
+    tamperedEnvObj.guest_snapshot_88_hex =
+      (origByte ^ 0x01).toString(16).padStart(2, '0') +
+      tamperedEnvObj.guest_snapshot_88_hex.slice(2);
+    fs.writeFileSync(tamperedEnvPath, JSON.stringify(tamperedEnvObj, null, 2));
+    const tamperEnvRes = runCmd(multiIsaBin, [
+      'admit-migration',
+      '--ledger',
+      ledgerPath,
+      '--envelope',
+      tamperedEnvPath,
+      '--expected-dst-isa',
+      'wasm32',
+      '--expected-code-abi',
+      expectedSipBlake3,
+      '--key-hex',
+      sessionKeyHex,
+    ]);
+    assert.notEqual(tamperEnvRes.status, 0, 'tampered envelope must fail closed');
+    assert.ok(
+      tamperEnvRes.stderr.includes('E_MIGRATION_AUTH_MAC_MISMATCH'),
+      `expected E_MIGRATION_AUTH_MAC_MISMATCH, got: ${tamperEnvRes.stderr}`,
+    );
+
+    // Negative control 3: Wrong session key must fail closed
+    const wrongKeyRes = runCmd(multiIsaBin, [
+      'admit-migration',
+      '--ledger',
+      ledgerPath,
+      '--envelope',
+      freshEnvPath,
+      '--expected-dst-isa',
+      'wasm32',
+      '--expected-code-abi',
+      expectedSipBlake3,
+      '--key-hex',
+      wrongKeyHex,
+    ]);
+    assert.notEqual(wrongKeyRes.status, 0, 'wrong key must fail closed');
+    assert.ok(
+      wrongKeyRes.stderr.includes('E_MIGRATION_AUTH_MAC_MISMATCH'),
+      `expected E_MIGRATION_AUTH_MAC_MISMATCH, got: ${wrongKeyRes.stderr}`,
+    );
+
+    // Negative control 4: Wrong destination ISA must fail closed
+    const wrongDstRes = runCmd(multiIsaBin, [
+      'admit-migration',
+      '--ledger',
+      ledgerPath,
+      '--envelope',
+      freshEnvPath,
+      '--expected-dst-isa',
+      'riscv64',
+      '--expected-code-abi',
+      expectedSipBlake3,
+      '--key-hex',
+      sessionKeyHex,
+    ]);
+    assert.notEqual(wrongDstRes.status, 0, 'wrong dst ISA must fail closed');
+    assert.ok(
+      wrongDstRes.stderr.includes('E_MIGRATION_DST_ISA_MISMATCH'),
+      `expected E_MIGRATION_DST_ISA_MISMATCH, got: ${wrongDstRes.stderr}`,
+    );
+
     const receipt = {
       milestone: 'R5-MULTI-ISA-LIVE-BOOT',
       status: 'PASS',
@@ -734,8 +933,21 @@ async function main() {
       cross_isa_sip_migration_4way: {
         path: ['riscv64', 'aarch64', 'x86_64', 'wasm32'],
         bit_identical_verified: true,
+        transfer_authority_mode: 'authenticated_single_owner_transfer_with_ledger',
+        guest_wire_snapshot_mode: 'unkeyed_guest_wire_copy_restore',
         migration_scope_disclosure:
-          'Consumption is locally enforced per node; execution comprises 2 booted bare-metal QEMU guests (riscv64, aarch64) plus extracted x86_64 and wasm32 execution targets.',
+          'Authenticated cross-target transport uses keyed BLAKE3-MAC envelopes + a durable monotonic single-use TransferLedger (`authenticated_single_owner_transfer_with_ledger`); raw 88-byte bare-metal guest wire snapshots without the ledger are `unkeyed_guest_wire_copy_restore` only. Execution comprises 2 booted bare-metal QEMU guests (riscv64, aarch64) plus extracted x86_64 and wasm32 execution targets.',
+        authenticated_migration_ledger: {
+          domain: 'noble-sip-migration-auth/v1',
+          mac_algorithm: 'blake3_keyed_hash_256',
+          hops_admitted: admittedHops,
+          negative_controls: {
+            replay_blocked: 'E_MIGRATION_REPLAY_FORBIDDEN',
+            payload_tamper_rejected: 'E_MIGRATION_AUTH_MAC_MISMATCH',
+            wrong_key_rejected: 'E_MIGRATION_AUTH_MAC_MISMATCH',
+            wrong_dst_isa_rejected: 'E_MIGRATION_DST_ISA_MISMATCH',
+          },
+        },
         snapshot_integrity_auth: {
           scheme: 'fnv1a_64_over_complete_80b_snapshot',
           wire_bytes: 88,

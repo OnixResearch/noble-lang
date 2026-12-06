@@ -786,9 +786,9 @@ async function main() {
     setPddbIo(ioPHi, secretKeys[0], secretVals[0]);
     assert.equal(runPddb(diskHi, ioPHi, 4n, 1n, 'put_b1_k0_gen4_same_bank'), 0n);
     const bank1AfterRewrite = new Uint8Array(diskHi.u8.subarray(512 + 512 + 256, 512 + 512 + 512));
-    assert.notEqual(
-      Buffer.compare(bank1BeforeRewrite, bank1AfterRewrite),
-      0,
+    const perWriteMonotonicNonceVerified = Buffer.compare(bank1BeforeRewrite, bank1AfterRewrite) !== 0;
+    assert.ok(
+      perWriteMonotonicNonceVerified,
       'P1-9: consecutive writes of identical plaintext to the same bank MUST NOT reuse keystream!',
     );
     setPddbIo(ioPHi, secretKeys[1], secretVals[1]);
@@ -1370,7 +1370,11 @@ async function main() {
         panic_lock_wipe_pre_nonzero_bytes: preWipeNonZero,
         panic_lock_wipe_post_residual_bytes: postWipeNonZero,
         overlay_priority_resolution_verified: true,
-        per_write_monotonic_nonce_verified: true,
+        per_write_monotonic_nonce_verified: perWriteMonotonicNonceVerified,
+        cipher_status: 'experimental_local_fixture_not_crash_safe_aead',
+        plausible_deniability_claimed: false,
+        clear_generation_offset_disclosed: true,
+        rollback_safe_nonce_reservation_required_for_production: true,
         cryptographic_status:
           'experimental prototype construction (ARX-sponge with per-write monotonic bank_nonce; not a standardized AEAD such as AES-GCM or ChaCha20-Poly1305)',
       },
