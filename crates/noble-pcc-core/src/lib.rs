@@ -9,6 +9,7 @@ pub mod extent_math;
 pub mod interval_math;
 pub mod linear_ring;
 pub mod mesh_proto;
+pub mod pvh_pt_audit;
 pub mod sip_loader;
 
 #[cfg(all(test, not(verus_keep_ghost)))]
