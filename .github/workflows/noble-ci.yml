@@ -1,19 +1,23 @@
-# Noble CI Workflow (Standard ubuntu-24.04 Runners)
+# Noble CI Workflow (Rust Workspace, Release Profile Gate, Bun Verification & Mandatory Pinned Verus Proof Gate)
 #
-# Runs Rust workspace build/test/clippy, TCB boundary enforcement, release `noble-pcc`
-# artifact handoff, ALL fast Bun verification suites (including live JS<->Rust `noble-pcc`
-# interop in `tools/noble-linkset/verify-linkset-solve.mjs`), focused external-review JS
-# regression guards (`noble-core` ULEB128 overflow + `noble-json` AST mutation fail-closed),
-# and zero-`.olean` hygiene checks.
-#
-# Note on Nix/Lean/KVM proof-replay jobs:
-# Full Lean 4.35.0 + `nanoda_bin` (8 MB stack) + `leanchecker-paranoid --fresh` + live
-# Cloud Hypervisor/QEMU KVM PVH unikernel replay (`milestone-56`, `milestone-nssa2-*`, etc.)
-# requires the pinned Nix Lean 4.35.0 toolchain (~2 GB closure) and `/dev/kvm`, so it is
-# executed on dedicated self-hosted Nix/KVM runners rather than standard GitHub ubuntu-24.04
-# PR runners.
+# Jobs:
+#   1. `rust-workspace` (ubuntu-24.04):
+#      Builds & tests the entire locked Cargo workspace (`--locked`), enforces `clippy -D warnings`,
+#      enforces `noble-pcc` zero-dependency on `noble-lower`, builds release `noble-pcc` &
+#      `noble-lower`, and runs `bun scripts/verify-release-claims.mjs --check-only` (live
+#      `verify-release-profile --profile r5-hw-nvme-connected`, `r5-hw-full` DENY, 1-bit tamper
+#      DENY, and closed `ClaimRegistry` verification).
+#   2. `bun-and-hygiene` (ubuntu-24.04):
+#      Runs all fast Bun verification suites (Spec Dossier, D2 Linkset live JS<->Rust interop,
+#      Pure-Noble Browser WASM MVP, Dashboard, ULEB128/JSON AST regressions, Mneme vault hygiene,
+#      static TCB hygiene, zero `.olean` check, and Verus custody-script static audit). Never
+#      masks missing Verus with a silent `SKIP`.
+#   3. `verus-pinned-proof-gate` (self-hosted Nix proof runner):
+#      Mandatory fail-closed Verus verification job executing `./scripts/verify-verus.sh` over
+#      the pinned immutable `/nix/store/` Verus + Rust 1.95.0 closure with ZERO `SKIP` fallback
+#      and ZERO `--allow-unpinned-verus` override.
 
-name: Noble CI (Rust Workspace, Clippy, Bun Verification & Hygiene)
+name: Noble CI (Rust Workspace, Release Profile, Bun Verification & Verus Gate)
 
 on:
   pull_request:
@@ -29,7 +33,7 @@ concurrency:
 
 jobs:
   rust-workspace:
-    name: Rust workspace build, tests, clippy, TCB boundary & release noble-pcc
+    name: Rust workspace build, tests, clippy, TCB boundary & release-profile gate
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -46,6 +50,11 @@ jobs:
           cargo --version
           cargo clippy --version
 
+      - name: Set up pinned Bun 1.3.10 for required release-profile gate
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.10
+
       - name: Cache Cargo registry & build artifacts
         uses: actions/cache@v4
         with:
@@ -59,25 +68,31 @@ jobs:
             ${{ runner.os }}-noble-cargo-
 
       - name: Build Rust workspace
-        run: cargo build --workspace
+        run: cargo build --locked --workspace
 
-      - name: Run Rust workspace test suite
-        run: cargo test --workspace
+      - name: Run Rust workspace test suite (including noble-pcc-core Verus-verified boot audit tests)
+        run: cargo test --locked --workspace
 
       - name: Enforce clippy -D warnings across all workspace targets
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Enforce trusted noble-pcc zero dependency on untrusted noble-lower
         run: |
-          cargo test -p noble-pcc -- --nocapture noble_pcc_has_zero_dependency_on_noble_lower
-          if cargo tree -p noble-pcc | grep -q 'noble-lower'; then
+          cargo test --locked -p noble-pcc -- --nocapture noble_pcc_has_zero_dependency_on_noble_lower
+          if cargo tree --locked -p noble-pcc | grep -q 'noble-lower'; then
             echo "ERROR: TCB violation — noble-pcc depends on untrusted noble-lower!"
             exit 1
           fi
           echo "PASS: noble-pcc has zero dependency on noble-lower"
 
-      - name: Build release noble-pcc and noble-lower binaries for downstream Bun interop & release-claim gates
-        run: cargo build --release -p noble-pcc -p noble-lower
+      - name: Build release noble-pcc and noble-lower binaries for release-profile & downstream gates
+        run: cargo build --locked --release -p noble-pcc -p noble-lower
+
+      - name: Run required End-to-End Release Profile & Claim Registry Gate (verify-release-profile + check-claim-registry)
+        env:
+          NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
+          NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
+        run: bun scripts/verify-release-claims.mjs --check-only
 
       - name: Upload release noble-pcc and noble-lower binary artifacts
         uses: actions/upload-artifact@v4
@@ -90,7 +105,7 @@ jobs:
           retention-days: 1
 
   bun-and-hygiene:
-    name: Bun verification suites, JS regressions & zero-.olean hygiene
+    name: Bun verification suites, JS regressions & static TCB hygiene
     needs: rust-workspace
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -191,7 +206,7 @@ jobs:
             console.log("PASS: noble-json strict AST mutation (`if len == 0` -> `if len == 1`) rejected fail-closed with E_JSON_UNSUPPORTED_SOURCE_MUTATION");
           '
 
-      - name: Run End-to-End Release Claim Packager gate (verify-static-pvh-entry + check-claim-registry)
+      - name: Verify downloaded artifacts pass End-to-End Release Profile & Claim Registry Gate
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
@@ -200,13 +215,13 @@ jobs:
       - name: Enforce Mneme vault hygiene gate
         run: ./scripts/sync-mneme-vault.sh --check-hygiene-only
 
-      - name: Run Verus proof gate (when Verus toolchain is present)
+      - name: Enforce Verus pinned-closure gate contract (fail-closed static custody check; full replay enforced by verus-pinned-proof-gate job)
         run: |
-          if [ -x ./scripts/verify-verus.sh ] && command -v verus >/dev/null 2>&1; then
-            ./scripts/verify-verus.sh
-          else
-            echo "SKIP: Verus toolchain not installed on standard ubuntu-24.04 runner (enforced on self-hosted Nix proof runners)"
-          fi
+          test -x ./scripts/verify-verus.sh
+          grep -q 'PINNED_CLOSURE_SHA256' ./scripts/verify-verus.sh
+          grep -q 'E_VERUS_UNPINNED_OVERRIDE_FORBIDDEN' ./scripts/verify-verus.sh
+          grep -q 'lib::pvh_pt_audit::audit_r5_boot_image' ./scripts/verify-verus.sh
+          echo "PASS: Verus custody script pins closure digests, forbids release overrides, and requires audit_r5_boot_image (live Verus execution enforced fail-closed by verus-pinned-proof-gate)"
 
       - name: Enforce static TCB hygiene & anti-regression gate
         run: ./scripts/check-tcb-hygiene.sh
@@ -226,3 +241,19 @@ jobs:
             exit 1
           fi
           echo "PASS: 0 stray .olean files in repository"
+
+  verus-pinned-proof-gate:
+    name: Mandatory Pinned Verus Proof Gate (noble-pcc-core + audit_r5_boot_image)
+    runs-on: [self-hosted, linux, x64, nix]
+    timeout-minutes: 20
+    steps:
+      - name: Check out source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Execute mandatory fail-closed pinned Verus proof closure (ZERO SKIP, ZERO override)
+        run: ./scripts/verify-verus.sh
+
+      - name: Enforce static TCB hygiene & zero-.olean gate
+        run: ./scripts/check-tcb-hygiene.sh

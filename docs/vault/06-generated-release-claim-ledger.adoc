@@ -3,11 +3,22 @@
 :toc: macro
 
 NOTE: This ledger is generated deterministically by `scripts/verify-release-claims.mjs`
-via the compiled `noble-lower` and `noble-pcc` binaries (`verify-static-pvh-entry` and
-`check-claim-registry`). Do not edit by hand; regenerate with `bun scripts/verify-release-claims.mjs`
-and verify in CI with `bun scripts/verify-release-claims.mjs --check-only`.
+via the compiled `noble-lower` and `noble-pcc` binaries (`verify-release-profile`,
+`verify-static-pvh-entry`, and `check-claim-registry`). JSON-loaded `ClaimRegistry`
+entries are strictly `declarative-display-only` and NEVER mint `ReplayedKernelClaim`
+or `AdmittedOsImage`. Do not edit by hand; regenerate with
+`bun scripts/verify-release-claims.mjs` and verify in CI with
+`bun scripts/verify-release-claims.mjs --check-only`.
 
-== Stage 1: Static PVH-ELF Entry Admission (`noble-pcc verify-static-pvh-entry`)
+== Stage 1: Compiled-In Release Profile & Verus Boot Audit (`noble-pcc verify-release-profile`)
+
+|===
+| Profile | Status | Authority Mode | Boot Entry / PML4 / Guard | Exec RX / Covered / Uncovered (Ceiling)
+| `r5-hw-nvme-connected` | `verified_static_unreplayed` (`live_replayed=false`, `admitted=false`) | `static-profile-check-unreplayed` | `0x200000` / `0x20f000` / `0x230000` (`initial_embedded_mappings_only=true`) | 61440 B / 3433 B / 58007 B (<= 58007 B)
+| `r5-hw-full` | `rejected` (`E_PROFILE_MISSING_CONNECTED_OBLIGATION`) | fail-closed | requires connected `os_gpu_compositor_exec` (4070 B) proof | denied honestly until GPU connected proof lands
+|===
+
+=== Static PVH-ELF Entry Verification (`noble-pcc verify-static-pvh-entry`)
 
 |===
 | Entry Symbol | Virtual Address | Length (B) | File Offset | Range BLAKE3 | Loader Image BLAKE3 | W^X & File-Backed
@@ -18,14 +29,15 @@ and verify in CI with `bun scripts/verify-release-claims.mjs --check-only`.
 == Stage 2: Closed ClaimRegistry Summary (`noble-pcc check-claim-registry`)
 
 |===
-| Metric | Count
+| Metric | Value
+| Registry Provenance | `declarative-display-only`
 | Total Accepted Claims | 10
 | `ModelTheorem` | 3
 | `SourceProperty` | 2
 | `ByteRefinement` | 2
 | `ImageComposition` | 1
 | `ObservedRun` | 2
-| Joined Release Kernels (`SourceProperty` + `ByteRefinement`) | 2
+| Connected Joined Kernels | 1 (`os_nvme_queue_exec`: `noble-storeworld-ssa` -> `x86_64-sysv-pvh` via `consumer_sw_pcc_sound_connected_e2e`)
 |===
 
 == Authoritative Claim Tables (Emitted by `noble-pcc check-claim-registry --out-adoc`)
@@ -33,39 +45,39 @@ and verify in CI with `bun scripts/verify-release-claims.mjs --check-only`.
 === ModelTheorem
 
 |===
-| Claim ID | Entry Symbol | Proposition | Checker Closure | Assumptions
-| `4285f830d8e31e1c` | `NoblePddbAeadSpec` | NoblePddbAeadSpec (9 theorems: crash-safe AEAD + durable nonce reservation model; fixture-only SSA) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | durable-nvme-reservation-journal-required-for-prod
-| `95b50f61cc2d9112` | `NoblePtBootInitBridge` | NoblePtBootInitBridge (5 theorems: PVH W^X + guard page + lendMut/invlpg + IRQ preservation) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | x86_64-mmu-cr0-wp-nxe; pvh-identity-pt-load; single-core-if=0
-| `c4fe8c54fbe2facc` | `NobleBlockParamBvSem` | NobleBlockParamBvSem (9 theorems: total 64-bit sdiv/srem/shr BV semantics + decoded x86-64 opcode validator) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | x86_64-isa-idiv-shr-semantics
+| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+| `032dce37a4df231d` | `NoblePddbAeadSpec` | `abstract-crash-recovery-model` | `none` | `declarative-display-only` | NoblePddbAeadSpec (9 theorems: crash-safe AEAD + durable nonce reservation model; fixture-only SSA) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | durable-nvme-reservation-journal-required-for-prod
+| `0695e07d335ec4d8` | `NoblePtBootInitBridge` | `x86_64-mmu-tlb-model` | `none` | `declarative-display-only` | NoblePtBootInitBridge (5 theorems: PVH W^X + guard page + lendMut/invlpg + IRQ preservation) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | x86_64-mmu-cr0-wp-nxe; pvh-identity-pt-load; single-core-if=0
+| `9d530d02de3a223f` | `NobleBlockParamBvSem` | `x86_64-bv64-decoded-opcodes` | `none` | `declarative-display-only` | NobleBlockParamBvSem (9 theorems: total 64-bit sdiv/srem/shr BV semantics + decoded x86-64 opcode validator) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | x86_64-isa-idiv-shr-semantics
 |===
 
 === SourceProperty
 
 |===
-| Claim ID | Entry Symbol | Proposition | Checker Closure | Assumptions
-| `4a33dd2a581a7ce6` | `os_gpu_compositor_exec` | NobleGpuIpcNapiSpec (12 theorems: GPU surface isolation, authenticated caller authority, trace invariant) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; ring0-authenticated-caller-cap; wx-4kib-pvh-loader
-| `8928c54a5862c225` | `os_nvme_queue_exec` | NobleNvmeTransitionSpec (12 theorems: NVMe 1.4 SQ/CQ safety, phase wraparound, StoreWorld bridge) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; nvme-controller-phase-compliance; wx-4kib-pvh-loader
+| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+| `21d42e6edd35ff52` | `os_gpu_compositor_exec` | `noble-storeworld-ssa` | `none` | `declarative-display-only` | NobleGpuIpcNapiSpec (12 theorems: GPU surface isolation model; connected evalStoreWorldProg proof pending) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; ring0-authenticated-caller-cap; wx-4kib-pvh-loader
+| `8914d06b6fc0a0bb` | `os_nvme_queue_exec` | `noble-storeworld-ssa` | `none` | `declarative-display-only` | NobleNvmeConnectedE2E (18 theorems: exact evalStoreWorldProg submit-full/accept/error-cqe/stale-cqe + 4 constructive witnesses) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; nvme-controller-phase-compliance; wx-4kib-pvh-loader
 |===
 
 === ByteRefinement
 
 |===
-| Claim ID | Entry Symbol | Proposition | Checker Closure | Assumptions
-| `13753dd31b05906c` | `os_nvme_queue_exec` | x86-64 PVH RX bytes (3433 B @ 0x0020d000, stack<=856 B) refine canonical os_nvme_queue_exec SSA | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; nvme-controller-phase-compliance; wx-4kib-pvh-loader
-| `ffb2c95478735aa6` | `os_gpu_compositor_exec` | x86-64 PVH RX bytes (4070 B @ 0x0020e000) refine canonical os_gpu_compositor_exec SSA | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; ring0-authenticated-caller-cap; wx-4kib-pvh-loader
+| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+| `b693a9b026518e50` | `os_gpu_compositor_exec` | `x86_64-sysv-pvh` | `none` | `declarative-display-only` | x86-64 PVH RX bytes (4070 B @ 0x0020e000) refine os_gpu_compositor_exec SSA (connected evalStoreWorldProg composition theorem pending) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; ring0-authenticated-caller-cap; wx-4kib-pvh-loader
+| `ee216d120e615980` | `os_nvme_queue_exec` | `x86_64-sysv-pvh` | `consumer_sw_pcc_sound_connected_e2e` | `declarative-display-only` | x86-64 PVH RX bytes (3433 B @ 0x0020d000, stack<=856 B) composed via rfl consumer bridge with os_nvme_queue_exec | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; nvme-controller-phase-compliance; wx-4kib-pvh-loader
 |===
 
 === ImageComposition
 
 |===
-| Claim ID | Entry Symbol | Proposition | Checker Closure | Assumptions
-| `16b55fdb23ed5481` | `r5_hw_pure_noble_os_pvh_elf` | R5-HW Pure-Noble PVH ELF (90112 B, 0 C lines, W^X enforced, file-backed RX entries verified at 0x0020d000 & 0x0020e000) | `noble-pcc:verify-static-pvh-entry+LoaderImage<StaticPvh>` | pvh-loader-honors-pt-load; wx-4kib-pvh-loader
+| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+| `8cf1a4b65f71ef2f` | `r5_hw_pure_noble_os_pvh_elf` | `elf64-loader-view-static-pvh` | `noble_pcc_core::pvh_pt_audit::audit_r5_boot_image` | `declarative-display-only` | R5-HW Pure-Noble PVH ELF (90112 B, 0 C lines, Verus audit_r5_boot_image PASS, uncovered RX 58007 B <= 58007 B) | `noble-pcc:verify-release-profile+Verus-audit_r5_boot_image+LoaderImage<StaticPvh>` | pvh-loader-honors-pt-load; wx-4kib-pvh-loader; initial-embedded-mappings-only
 |===
 
 === ObservedRun
 
 |===
-| Claim ID | Entry Symbol | Proposition | Checker Closure | Assumptions
-| `3d38e50364290708` | `r5_hw_pure_noble_os_pvh_elf` | Live QEMU/KVM R5-HW run: 2-boot NVMe persistence, SIGKILL torn-write recovery, 307200/307200 GPU pixels, PIT IRQ0 monotonic | `observed-run:r5-live-nvme-gpu-hw-receipt` | empirical-kvm-run-not-a-proof
-| `912ed9f4040a28cd` | `os_nvme_queue_exec` | Live Zen 5 silicon run: full_sq_rc=-97, stale_phase_rc=1, error_cqe_rc=-96 (drained=16) | `observed-run:p2-nvme-e2e-spec-receipt` | empirical-hardware-run-not-a-proof
+| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+| `040ea8f3e6072743` | `r5_hw_pure_noble_os_pvh_elf` | `live-qemu-kvm-observed` | `none` | `declarative-display-only` | Live QEMU/KVM R5-HW run: 2-boot NVMe persistence, SIGKILL torn-write recovery, 307200/307200 GPU pixels, PIT IRQ0 monotonic | `observed-run:r5-live-nvme-gpu-hw-receipt` | empirical-kvm-run-not-a-proof
+| `4558aa7c002e9dba` | `os_nvme_queue_exec` | `live-zen5-silicon-observed` | `none` | `declarative-display-only` | Live Zen 5 silicon run: full_sq_rc=-97, stale_phase_rc=1, error_cqe_rc=-96 (drained=16) | `observed-run:p2-nvme-e2e-spec-receipt` | empirical-hardware-run-not-a-proof
 |===

@@ -24,17 +24,21 @@ pass() {
   echo "[TCB-HYGIENE PASS] $1"
 }
 
-# 1. Zero #[allow(...)] in all hardened R4-R6D Rust modules
-if grep -rn '#\[allow(' \
+# 1. Zero #[allow(...)] in all hardened R4-R6D & Wave 1-2 TCB Rust modules
+if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/src/pcc_store_world_regalloc.rs \
+  crates/noble-pcc/src/loader_image.rs \
+  crates/noble-pcc/src/claim_registry.rs \
+  crates/noble-pcc/src/bridge_audit.rs \
+  crates/noble-pcc/src/release/ \
   crates/noble-ssa/src/block_params.rs \
   crates/noble-lower/src/bp_o1_dispatch.rs \
   crates/noble-lower/src/store_world_regalloc.rs \
   crates/noble-lower/src/bin/noble-multi-isa.rs \
   2>/dev/null; then
-  fail "Found forbidden #[allow(...)] attribute in hardened R4-R6D Rust modules"
+  fail "Found forbidden #[allow(...)] attribute in hardened TCB/compiler Rust modules"
 else
-  pass "1/7 Zero #[allow(...)] attributes in hardened R4-R6D Rust modules"
+  pass "1/7 Zero #[allow(...)] attributes in hardened TCB/compiler Rust modules"
 fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
@@ -58,7 +62,7 @@ import glob, re, sys
 hits = []
 witness_re = re.compile(
     r'#\[derive\(([^)]*Deserialize[^)]*)\)\]\s*(?:#\[[^\]]+\]\s*)*pub\s+(?:struct|enum)\s+'
-    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf)[A-Za-z0-9_]*|Release(?:Receipt|Evidence)|LoaderImage|RxRange|Admitted(?:Entry|DispatchEntry))'
+    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf|R5BootAudit)[A-Za-z0-9_]*|Release(?:Receipt|Evidence)|FormatValidatedUnreplayed|LoaderImage|RxRange|Admitted(?:Entry|DispatchEntry|OsImage)|ReplayedKernelClaim|BridgeAuditWitness|RatchetVerdict|CertifiedRootGraph|CheckedOsNode|SwImportId)'
 )
 paths = sorted(glob.glob("crates/*/src/**/*.rs", recursive=True))
 if not paths:
@@ -117,6 +121,10 @@ required_files = [
     "verification/gpu-lower/proofs/NobleRtlRecurrenceEquivSem.lean",
     "verification/gpu-lower/proofs/NoblePddbAeadSpec.lean",
     "verification/gpu-lower/proofs/NoblePtBootInitBridge.lean",
+    "verification/gpu-lower/proofs/NobleBaoStreamSpec.lean",
+    "verification/gpu-lower/proofs/NobleNvmeSsaRefinement.lean",
+    "verification/gpu-lower/proofs/NobleNvmeConnectedE2E.lean",
+    "verification/gpu-lower/proofs/NobleAuthorityInterfaceSem.lean",
 ]
 hits = []
 for lf in required_files:

@@ -27,8 +27,9 @@ use crate::pcc_mem::{
 };
 use crate::pcc_report::{
     parse_require_kernel_spec, run_check_claim_registry, run_check_coverage_gate_with_options,
-    run_coverage_report, run_verify_static_pvh_entry, CheckClaimRegistryArgs, CoverageGateOptions,
-    CoverageReportArgs, StoreWorldCoveragePolicy, VerifyStaticPvhEntryArgs,
+    run_coverage_report, run_verify_release_profile, run_verify_static_pvh_entry,
+    CheckClaimRegistryArgs, CoverageGateOptions, CoverageReportArgs, ReleaseProfile,
+    StoreWorldCoveragePolicy, VerifyReleaseProfileArgs, VerifyStaticPvhEntryArgs,
 };
 use crate::refinement_store::{
     parse_u64_dec_or_hex, resolve_and_check_call, run_register_refinement_with_options,
@@ -358,6 +359,47 @@ pub fn parse_check_claim_registry_args(
         registry_path,
         required_kernels,
         out_adoc_path,
+    })
+}
+
+/// Strictly parse `noble-pcc verify-release-profile` CLI flags.
+pub fn parse_verify_release_profile_args(
+    rest: &[String],
+) -> Result<VerifyReleaseProfileArgs, PccElfError> {
+    let profile_raw = cli_arg_val_checked(rest, "--profile")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "verify-release-profile requires --profile <r5-hw-nvme-connected|r5-hw-full> --elf <PATH> [--require-live-replay] [--ssa <PATH>] [--proof-dir <DIR>] [--lean-bin <PATH>] [--olean-dir <DIR>] [--timeout-ms <MS>] [--generation <U64>]",
+        )
+    })?;
+    let profile = ReleaseProfile::parse_cli(&profile_raw)?;
+    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
+        PccElfError::new("E_USAGE", "verify-release-profile requires --elf <PATH>")
+    })?);
+    let require_live_replay = cli_has_flag(rest, "--require-live-replay");
+    let ssa_path = cli_arg_val_checked(rest, "--ssa")?.map(PathBuf::from);
+    let proof_dir = PathBuf::from(
+        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+    );
+    let lean_bin = PathBuf::from(
+        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+    );
+    let olean_dir = cli_arg_val_checked(rest, "--olean-dir")?.map(PathBuf::from);
+    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")?
+        .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
+    let generation = parse_opt_u64_checked(rest, "--generation")?.unwrap_or(0);
+    let trust = parse_lean_trust_options(rest)?;
+    Ok(VerifyReleaseProfileArgs {
+        profile,
+        elf_path,
+        require_live_replay,
+        ssa_path,
+        proof_dir,
+        lean_bin,
+        olean_dir,
+        timeout_ms,
+        generation,
+        trust,
     })
 }
 
@@ -1629,6 +1671,48 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             }
             true
         }
+        "verify-release-profile" => {
+            let pargs = match parse_verify_release_profile_args(rest) {
+                Ok(a) => a,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error",
+                            "passed": false,
+                            "admitted": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                        })
+                    );
+                    std::process::exit(2);
+                }
+            };
+            match run_verify_release_profile(&pargs) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "rejected",
+                            "passed": false,
+                            "admitted": false,
+                            "profile": pargs.profile.as_str(),
+                            "error_code": err.code,
+                            "error": err.message,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -2858,5 +2942,46 @@ mod tests {
         ]))
         .expect_err("malformed --require-kernel must fail closed");
         assert_eq!(bad_kernel.code, "E_USAGE");
+
+        let prof_ok = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "r5-hw-nvme-connected",
+            "--elf",
+            "r5-hw.elf",
+            "--require-live-replay",
+            "--generation",
+            "5",
+        ]))
+        .expect("valid verify-release-profile args");
+        assert_eq!(prof_ok.profile, ReleaseProfile::R5HwNvmeConnected);
+        assert_eq!(prof_ok.elf_path, PathBuf::from("r5-hw.elf"));
+        assert!(prof_ok.require_live_replay);
+        assert_eq!(prof_ok.generation, 5);
+
+        let prof_full = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "r5-hw-full",
+            "--elf",
+            "r5-hw.elf",
+        ]))
+        .expect("r5-hw-full profile must parse");
+        assert_eq!(prof_full.profile, ReleaseProfile::R5HwFull);
+        assert!(!prof_full.require_live_replay);
+
+        let prof_bad = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "unknown-profile",
+            "--elf",
+            "r5-hw.elf",
+        ]))
+        .expect_err("unknown profile must fail closed");
+        assert_eq!(prof_bad.code, "E_USAGE");
+
+        let prof_no_elf = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "r5-hw-nvme-connected",
+        ]))
+        .expect_err("missing --elf must fail closed");
+        assert_eq!(prof_no_elf.code, "E_USAGE");
     }
 }

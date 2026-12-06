@@ -1,19 +1,27 @@
 #!/usr/bin/env bun
 /**
- * Phase 3B Track 2: Real End-to-End Release Claim Packager & CI Gate
- * (`scripts/verify-release-claims.mjs`)
+ * Connected Verification & Release Profile Gate (`scripts/verify-release-claims.mjs`)
  *
  * Exercises the actual compiled `noble-lower` and `noble-pcc` binaries end-to-end:
  *   Stage 1: Builds the real R5-HW PVH ELF via `noble-lower build-pure-noble-os --r5-hw`
- *            and runs `noble-pcc verify-static-pvh-entry` on both `os_nvme_queue_exec`
- *            (`0x0020d000`, 3433 B) and `os_gpu_compositor_exec` (`0x0020e000`, 4070 B),
- *            plus a fail-closed 1-bit tamper negative control at `0x0020d000` (offset 57344).
+ *            and runs:
+ *            - `noble-pcc verify-release-profile --profile r5-hw-nvme-connected` (positive control:
+ *              Verus `audit_r5_boot_image` + exact 0x0020d000 / 3,433 B + frozen 58,007 B ceiling),
+ *            - `noble-pcc verify-release-profile --profile r5-hw-full` (honest fail-closed DENY:
+ *              `E_PROFILE_MISSING_CONNECTED_OBLIGATION` naming missing GPU connected proof),
+ *            - 1-bit tampered ELF at 0x0020d000 (offset 57344) DENY via BOTH
+ *              `verify-release-profile` and `verify-static-pvh-entry` (`E_LOADER_RANGE_BLAKE3_MISMATCH`),
+ *            - `noble-pcc verify-static-pvh-entry` on both `os_nvme_queue_exec` (`0x0020d000`, 3433 B)
+ *              and `os_gpu_compositor_exec` (`0x0020e000`, 4070 B).
  *   Stage 2: Reads committed receipts, builds a canonical closed `ClaimRegistry` JSON
  *            strictly separating `ModelTheorem`, `SourceProperty`, `ByteRefinement`,
- *            `ImageComposition`, and `ObservedRun`, invokes `noble-pcc check-claim-registry`
- *            requiring joined `(SourceProperty + ByteRefinement)` for both release kernels,
- *            emits/verifies `docs/vault/06-generated-release-claim-ledger.adoc`, and runs a
- *            fail-closed `ObservedRun`-only negative control.
+ *            `ImageComposition`, and `ObservedRun` with properly separated
+ *            `source_observation_model` (`noble-storeworld-ssa`) and
+ *            `target_observation_model` (`x86_64-sysv-pvh`) linked by explicit
+ *            `composition_theorem`, invokes `noble-pcc check-claim-registry` (tagged
+ *            `declarative-display-only`), emits/verifies
+ *            `docs/vault/06-generated-release-claim-ledger.adoc`, and runs fail-closed
+ *            negative controls for missing `composition_theorem` (GPU) and `ObservedRun`-only.
  *
  * Usage:
  *   bun scripts/verify-release-claims.mjs              # Verify + write ledger
@@ -32,7 +40,7 @@ const CHECK_ONLY = process.argv.includes("--check-only");
 const LEDGER_RELPATH = "docs/vault/06-generated-release-claim-ledger.adoc";
 const LEDGER_PATH = path.join(REPO_ROOT, LEDGER_RELPATH);
 
-const CLAIM_RECORD_DOMAIN = "noble-claim-record/v1";
+const CLAIM_RECORD_DOMAIN = "noble-claim-record/v2";
 const TEXT_ENCODER = new TextEncoder();
 
 const NVME_ENTRY = {
@@ -41,6 +49,7 @@ const NVME_ENTRY = {
   len: 3433,
   expectedOffset: 57344,
   expectedBlake3: "b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c",
+  compositionTheorem: "consumer_sw_pcc_sound_connected_e2e",
 };
 
 const GPU_ENTRY = {
@@ -172,6 +181,12 @@ function computeClaimId(rec) {
   chunks.push(hexToBytes(rec.abi_id));
   chunks.push(hexToBytes(rec.canonical_ssa_blake3));
   pushLenPrefixedStr(chunks, rec.observation_model);
+  if (rec.composition_theorem !== null && rec.composition_theorem !== undefined) {
+    chunks.push(new Uint8Array([1]));
+    pushLenPrefixedStr(chunks, rec.composition_theorem);
+  } else {
+    chunks.push(new Uint8Array([0]));
+  }
   chunks.push(u64LeBytes(rec.assumptions.length));
   for (const a of rec.assumptions) {
     pushLenPrefixedStr(chunks, a);
@@ -196,6 +211,7 @@ function makeRecord(fields) {
     abi_id: fields.abi_id,
     canonical_ssa_blake3: fields.canonical_ssa_blake3,
     observation_model: fields.observation_model,
+    composition_theorem: fields.composition_theorem ?? null,
     assumptions: fields.assumptions,
     checker_closure: fields.checker_closure,
     dependencies: fields.dependencies ?? [],
@@ -213,18 +229,30 @@ function readReceipt(relpath) {
   return JSON.parse(fs.readFileSync(fullPath, "utf8"));
 }
 
-function renderLedgerAdoc({ nvmeReport, gpuReport, bundleReport, tableAdoc }) {
+function renderLedgerAdoc({ profileReport, nvmeReport, gpuReport, bundleReport, tableAdoc }) {
+  const nvmeJoin = bundleReport.joined_kernels[0];
   return [
     "= Generated Release Claim Ledger (Machine-Checked by noble-pcc)",
     ":scope: noble",
     ":toc: macro",
     "",
     "NOTE: This ledger is generated deterministically by `scripts/verify-release-claims.mjs`",
-    "via the compiled `noble-lower` and `noble-pcc` binaries (`verify-static-pvh-entry` and",
-    "`check-claim-registry`). Do not edit by hand; regenerate with `bun scripts/verify-release-claims.mjs`",
-    "and verify in CI with `bun scripts/verify-release-claims.mjs --check-only`.",
+    "via the compiled `noble-lower` and `noble-pcc` binaries (`verify-release-profile`,",
+    "`verify-static-pvh-entry`, and `check-claim-registry`). JSON-loaded `ClaimRegistry`",
+    "entries are strictly `declarative-display-only` and NEVER mint `ReplayedKernelClaim`",
+    "or `AdmittedOsImage`. Do not edit by hand; regenerate with",
+    "`bun scripts/verify-release-claims.mjs` and verify in CI with",
+    "`bun scripts/verify-release-claims.mjs --check-only`.",
     "",
-    "== Stage 1: Static PVH-ELF Entry Admission (`noble-pcc verify-static-pvh-entry`)",
+    "== Stage 1: Compiled-In Release Profile & Verus Boot Audit (`noble-pcc verify-release-profile`)",
+    "",
+    "|===",
+    "| Profile | Status | Authority Mode | Boot Entry / PML4 / Guard | Exec RX / Covered / Uncovered (Ceiling)",
+    `| \`${profileReport.profile}\` | \`${profileReport.status}\` (\`live_replayed=${profileReport.live_replayed}\`, \`admitted=${profileReport.admitted}\`) | \`${profileReport.authority_mode}\` | \`0x${profileReport.boot_audit.boot_entry_vaddr.toString(16)}\` / \`0x${profileReport.boot_audit.pml4_vaddr.toString(16)}\` / \`0x${profileReport.boot_audit.guard_vaddr.toString(16)}\` (\`initial_embedded_mappings_only=${profileReport.boot_audit.initial_embedded_mappings_only}\`) | ${profileReport.total_exec_rx_bytes} B / ${profileReport.covered_rx_bytes} B / ${profileReport.unverified_rx_bytes} B (<= ${profileReport.max_unverified_rx_bytes} B)`,
+    "| `r5-hw-full` | `rejected` (`E_PROFILE_MISSING_CONNECTED_OBLIGATION`) | fail-closed | requires connected `os_gpu_compositor_exec` (4070 B) proof | denied honestly until GPU connected proof lands",
+    "|===",
+    "",
+    "=== Static PVH-ELF Entry Verification (`noble-pcc verify-static-pvh-entry`)",
     "",
     "|===",
     "| Entry Symbol | Virtual Address | Length (B) | File Offset | Range BLAKE3 | Loader Image BLAKE3 | W^X & File-Backed",
@@ -235,14 +263,15 @@ function renderLedgerAdoc({ nvmeReport, gpuReport, bundleReport, tableAdoc }) {
     "== Stage 2: Closed ClaimRegistry Summary (`noble-pcc check-claim-registry`)",
     "",
     "|===",
-    "| Metric | Count",
+    "| Metric | Value",
+    `| Registry Provenance | \`${bundleReport.provenance}\``,
     `| Total Accepted Claims | ${bundleReport.total_records}`,
     `| \`ModelTheorem\` | ${bundleReport.model_theorem_count}`,
     `| \`SourceProperty\` | ${bundleReport.source_property_count}`,
     `| \`ByteRefinement\` | ${bundleReport.byte_refinement_count}`,
     `| \`ImageComposition\` | ${bundleReport.image_composition_count}`,
     `| \`ObservedRun\` | ${bundleReport.observed_run_count}`,
-    `| Joined Release Kernels (\`SourceProperty\` + \`ByteRefinement\`) | ${bundleReport.joined_kernels.length}`,
+    `| Connected Joined Kernels | ${bundleReport.joined_kernels.length} (\`${nvmeJoin.entry_symbol}\`: \`${nvmeJoin.source_observation_model}\` -> \`${nvmeJoin.target_observation_model}\` via \`${nvmeJoin.composition_theorem}\`)`,
     "|===",
     "",
     "== Authoritative Claim Tables (Emitted by `noble-pcc check-claim-registry --out-adoc`)",
@@ -259,13 +288,73 @@ function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "noble-release-claims-"));
   try {
     // -------------------------------------------------------------------------
-    // Stage 1: Live PVH-ELF Entry Admission via Real `noble-pcc` Binary
+    // Stage 1: Real R5-HW PVH ELF Build + `verify-release-profile` + `verify-static-pvh-entry`
     // -------------------------------------------------------------------------
     const pvhElfPath = path.join(tmpDir, "pure-noble-os-r5-hw.elf");
     runCmd(nobleLowerBin, ["build-pure-noble-os", "--r5-hw", "--out", pvhElfPath], {
       label: "noble-lower build-pure-noble-os --r5-hw",
     });
 
+    // Stage 1A Positive Control: `verify-release-profile --profile r5-hw-nvme-connected`
+    const profileRes = runCmd(
+      noblePccBin,
+      [
+        "verify-release-profile",
+        "--profile",
+        "r5-hw-nvme-connected",
+        "--elf",
+        pvhElfPath,
+      ],
+      { label: "noble-pcc verify-release-profile --profile r5-hw-nvme-connected" }
+    );
+    const profileReport = JSON.parse(profileRes.stdout);
+    assert.equal(profileReport.passed, true);
+    assert.equal(profileReport.profile, "r5-hw-nvme-connected");
+    assert.equal(profileReport.live_replayed, false);
+    assert.equal(profileReport.admitted, false);
+    assert.equal(profileReport.authority_mode, "static-profile-check-unreplayed");
+    assert.equal(profileReport.boot_audit.boot_entry_vaddr, 0x00200000);
+    assert.equal(profileReport.boot_audit.xen_phys32_entry, 0x00200000);
+    assert.equal(profileReport.boot_audit.pml4_vaddr, 0x0020f000);
+    assert.equal(profileReport.boot_audit.guard_vaddr, 0x00230000);
+    assert.equal(profileReport.boot_audit.initial_embedded_mappings_only, true);
+    assert.equal(profileReport.total_exec_rx_bytes, 61440);
+    assert.equal(profileReport.covered_rx_bytes, NVME_ENTRY.len);
+    assert.equal(profileReport.unverified_rx_bytes, 61440 - NVME_ENTRY.len);
+    assert.equal(profileReport.max_unverified_rx_bytes, 61440 - NVME_ENTRY.len);
+    assert.equal(profileReport.entries.length, 1);
+    assert.equal(profileReport.entries[0].entry_symbol, NVME_ENTRY.symbol);
+    assert.equal(profileReport.entries[0].range_blake3, NVME_ENTRY.expectedBlake3);
+    assert.equal(profileReport.entries[0].source_observation_model, "noble-storeworld-ssa");
+    assert.equal(profileReport.entries[0].target_observation_model, "x86_64-sysv-pvh");
+    assert.equal(profileReport.entries[0].composition_theorem, NVME_ENTRY.compositionTheorem);
+
+    // Stage 1B Negative Control: `verify-release-profile --profile r5-hw-full` MUST deny honestly
+    const fullNegRes = runCmd(
+      noblePccBin,
+      [
+        "verify-release-profile",
+        "--profile",
+        "r5-hw-full",
+        "--elf",
+        pvhElfPath,
+      ],
+      {
+        expectFailure: true,
+        label: "negative control: verify-release-profile --profile r5-hw-full",
+      }
+    );
+    const fullNegCombined = fullNegRes.stdout + fullNegRes.stderr;
+    assert.ok(
+      fullNegCombined.includes("E_PROFILE_MISSING_CONNECTED_OBLIGATION"),
+      "r5-hw-full MUST fail closed with E_PROFILE_MISSING_CONNECTED_OBLIGATION"
+    );
+    assert.ok(
+      fullNegCombined.includes("os_gpu_compositor_exec"),
+      "r5-hw-full denial MUST name missing os_gpu_compositor_exec obligation"
+    );
+
+    // Stage 1C: `verify-static-pvh-entry` on NVMe + GPU slots
     const nvmeRes = runCmd(
       noblePccBin,
       [
@@ -287,6 +376,7 @@ function main() {
     assert.equal(nvmeReport.wx_enforced, true);
     assert.equal(nvmeReport.file_offset, NVME_ENTRY.expectedOffset);
     assert.equal(nvmeReport.range_blake3, NVME_ENTRY.expectedBlake3);
+    assert.equal(nvmeReport.image_blake3, profileReport.image_blake3);
 
     const gpuRes = runCmd(
       noblePccBin,
@@ -314,11 +404,32 @@ function main() {
       "Both PVH entries must bind to the exact same loader image_blake3"
     );
 
-    // Stage 1 Fail-Closed Negative Control: flip 1 bit at 0x0020d000 (offset 57344)
+    // Stage 1D Fail-Closed Negative Control: flip 1 bit at 0x0020d000 (offset 57344)
     const tamperedElfPath = path.join(tmpDir, "pure-noble-os-r5-hw-tampered.elf");
     const elfBytes = new Uint8Array(fs.readFileSync(pvhElfPath));
     elfBytes[NVME_ENTRY.expectedOffset] ^= 0x01;
     fs.writeFileSync(tamperedElfPath, elfBytes);
+
+    const profileTamperRes = runCmd(
+      noblePccBin,
+      [
+        "verify-release-profile",
+        "--profile",
+        "r5-hw-nvme-connected",
+        "--elf",
+        tamperedElfPath,
+      ],
+      {
+        expectFailure: true,
+        label: "negative control: 1-bit tampered PVH ELF via verify-release-profile",
+      }
+    );
+    assert.ok(
+      (profileTamperRes.stdout + profileTamperRes.stderr).includes(
+        "E_LOADER_RANGE_BLAKE3_MISMATCH"
+      ),
+      "1-bit tampered PVH ELF must fail closed via verify-release-profile with E_LOADER_RANGE_BLAKE3_MISMATCH"
+    );
 
     const tamperRes = runCmd(
       noblePccBin,
@@ -346,6 +457,7 @@ function main() {
     // -------------------------------------------------------------------------
     // Stage 2: Live Closed `ClaimRegistry` Gate via Real `noble-pcc` Binary
     // -------------------------------------------------------------------------
+    const nxNvme = readReceipt("verification/gpu-lower/receipts/nx-nvme-connected-e2e-receipt.json");
     const p2Nvme = readReceipt("verification/gpu-lower/receipts/p2-nvme-e2e-spec-receipt.json");
     const p2bGpu = readReceipt("verification/gpu-lower/receipts/p2b-gpu-ipc-napi-specs-receipt.json");
     const p3Pt = readReceipt("verification/gpu-lower/receipts/p3-pt-boot-bridge-receipt.json");
@@ -356,13 +468,19 @@ function main() {
     const zero32 = "0".repeat(64);
     const leanDualClosure = "lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh";
 
-    // Canonical content-addressed identities for the two joined release kernels
-    const nvmeSpecId = domainHex("noble-spec/v1", `NobleNvmeTransitionSpec:${p2Nvme.spec_sha256}`);
+    // Canonical content-addressed identities matching `ReleaseProfile::R5HwNvmeConnected`
+    const nvmeSpecId = domainHex(
+      "noble-spec/v1",
+      `NobleNvmeConnectedE2E:${nxNvme.stage3_connected_e2e_proof.proof_sha256}`
+    );
     const nvmeContractId = domainHex(
       "noble-contract/v1",
-      `os_nvme_queue_exec:${nvmeSpecId}:${p2Nvme.canonical_ssa_blake3}`
+      `os_nvme_queue_exec:${nvmeSpecId}:${nxNvme.canonical_ssa_blake3}`
     );
-    const nvmeAbiId = domainHex("noble-abi/v1", `x86_64-sysv-pvh:${nvmeContractId}:stack<=856`);
+    const nvmeAbiId = domainHex(
+      "noble-abi/v1",
+      `x86_64-sysv-pvh:${nvmeContractId}:stack<=${nxNvme.static_stack_bound_bytes}`
+    );
     const nvmeAssumptions = [
       "single-core-if=0",
       "nvme-controller-phase-compliance",
@@ -395,6 +513,7 @@ function main() {
       abi_id: domainHex("noble-abi/v1", "x86_64-pvh-pt-model"),
       canonical_ssa_blake3: zero32,
       observation_model: "x86_64-mmu-tlb-model",
+      composition_theorem: null,
       assumptions: ["x86_64-mmu-cr0-wp-nxe", "pvh-identity-pt-load", "single-core-if=0"],
       checker_closure: leanDualClosure,
       dependencies: [],
@@ -410,6 +529,7 @@ function main() {
       abi_id: domainHex("noble-abi/v1", "x86_64-bv64-opcode-model"),
       canonical_ssa_blake3: zero32,
       observation_model: "x86_64-bv64-decoded-opcodes",
+      composition_theorem: null,
       assumptions: ["x86_64-isa-idiv-shr-semantics"],
       checker_closure: leanDualClosure,
       dependencies: [],
@@ -425,22 +545,24 @@ function main() {
       abi_id: domainHex("noble-abi/v1", "abstract-aead-journal-model"),
       canonical_ssa_blake3: zero32,
       observation_model: "abstract-crash-recovery-model",
+      composition_theorem: null,
       assumptions: ["durable-nvme-reservation-journal-required-for-prod"],
       checker_closure: leanDualClosure,
       dependencies: [],
     });
 
-    // 2. SourceProperty records (bound to canonical_ssa_blake3)
+    // 2. SourceProperty records (strictly in `noble-storeworld-ssa` observation model)
     const nvmeSourceProp = makeRecord({
       kind: "SourceProperty",
-      proposition: `NobleNvmeTransitionSpec (${p2Nvme.stage1_independent_spec.exported_theorem_count} theorems: NVMe 1.4 SQ/CQ safety, phase wraparound, StoreWorld bridge)`,
+      proposition: `NobleNvmeConnectedE2E (${nxNvme.stage3_connected_e2e_proof.exported_theorem_count} theorems: exact evalStoreWorldProg submit-full/accept/error-cqe/stale-cqe + 4 constructive witnesses)`,
       artifact_blake3: zero32,
       entry_symbol: NVME_ENTRY.symbol,
       spec_id: nvmeSpecId,
       contract_id: nvmeContractId,
       abi_id: nvmeAbiId,
-      canonical_ssa_blake3: p2Nvme.canonical_ssa_blake3,
+      canonical_ssa_blake3: nxNvme.canonical_ssa_blake3,
       observation_model: "noble-storeworld-ssa",
+      composition_theorem: null,
       assumptions: nvmeAssumptions,
       checker_closure: leanDualClosure,
       dependencies: [],
@@ -448,7 +570,7 @@ function main() {
 
     const gpuSourceProp = makeRecord({
       kind: "SourceProperty",
-      proposition: `NobleGpuIpcNapiSpec (${p2bGpu.independent_spec_proof.exported_theorem_count} theorems: GPU surface isolation, authenticated caller authority, trace invariant)`,
+      proposition: `NobleGpuIpcNapiSpec (${p2bGpu.independent_spec_proof.exported_theorem_count} theorems: GPU surface isolation model; connected evalStoreWorldProg proof pending)`,
       artifact_blake3: zero32,
       entry_symbol: GPU_ENTRY.symbol,
       spec_id: gpuSpecId,
@@ -456,22 +578,25 @@ function main() {
       abi_id: gpuAbiId,
       canonical_ssa_blake3: p2bGpu.pvh_elf_gpu_compositor_join.ssa_blake3,
       observation_model: "noble-storeworld-ssa",
+      composition_theorem: null,
       assumptions: gpuAssumptions,
       checker_closure: leanDualClosure,
       dependencies: [],
     });
 
-    // 3. ByteRefinement records (joined with SourceProperty over identical spec/contract/ssa/assumptions)
+    // 3. ByteRefinement records (strictly in `x86_64-sysv-pvh` observation model; NVMe carries
+    //    explicit connected `composition_theorem`, GPU honestly sets `composition_theorem: null`)
     const nvmeByteRef = makeRecord({
       kind: "ByteRefinement",
-      proposition: `x86-64 PVH RX bytes (${NVME_ENTRY.len} B @ ${NVME_ENTRY.vaddr}, stack<=${p2Nvme.stage2_byte_refinement.static_stack_bound_bytes} B) refine canonical os_nvme_queue_exec SSA`,
+      proposition: `x86-64 PVH RX bytes (${NVME_ENTRY.len} B @ ${NVME_ENTRY.vaddr}, stack<=${nxNvme.static_stack_bound_bytes} B) composed via rfl consumer bridge with os_nvme_queue_exec`,
       artifact_blake3: nvmeReport.range_blake3,
       entry_symbol: NVME_ENTRY.symbol,
       spec_id: nvmeSpecId,
       contract_id: nvmeContractId,
       abi_id: nvmeAbiId,
-      canonical_ssa_blake3: p2Nvme.canonical_ssa_blake3,
+      canonical_ssa_blake3: nxNvme.canonical_ssa_blake3,
       observation_model: "x86_64-sysv-pvh",
+      composition_theorem: NVME_ENTRY.compositionTheorem,
       assumptions: nvmeAssumptions,
       checker_closure: leanDualClosure,
       dependencies: [nvmeSourceProp.claim_id],
@@ -479,7 +604,7 @@ function main() {
 
     const gpuByteRef = makeRecord({
       kind: "ByteRefinement",
-      proposition: `x86-64 PVH RX bytes (${GPU_ENTRY.len} B @ ${GPU_ENTRY.vaddr}) refine canonical os_gpu_compositor_exec SSA`,
+      proposition: `x86-64 PVH RX bytes (${GPU_ENTRY.len} B @ ${GPU_ENTRY.vaddr}) refine os_gpu_compositor_exec SSA (connected evalStoreWorldProg composition theorem pending)`,
       artifact_blake3: gpuReport.range_blake3,
       entry_symbol: GPU_ENTRY.symbol,
       spec_id: gpuSpecId,
@@ -487,15 +612,16 @@ function main() {
       abi_id: gpuAbiId,
       canonical_ssa_blake3: p2bGpu.pvh_elf_gpu_compositor_join.ssa_blake3,
       observation_model: "x86_64-sysv-pvh",
+      composition_theorem: null,
       assumptions: gpuAssumptions,
       checker_closure: leanDualClosure,
       dependencies: [gpuSourceProp.claim_id],
     });
 
-    // 4. ImageComposition record (binds live verified PVH ELF loader view)
+    // 4. ImageComposition record (binds live verified PVH ELF loader view + Verus boot audit)
     const pvhImageComp = makeRecord({
       kind: "ImageComposition",
-      proposition: `R5-HW Pure-Noble PVH ELF (${r5Live.build.elf_size_bytes} B, 0 C lines, W^X enforced, file-backed RX entries verified at 0x0020d000 & 0x0020e000)`,
+      proposition: `R5-HW Pure-Noble PVH ELF (${r5Live.build.elf_size_bytes} B, 0 C lines, Verus audit_r5_boot_image PASS, uncovered RX ${profileReport.unverified_rx_bytes} B <= ${profileReport.max_unverified_rx_bytes} B)`,
       artifact_blake3: nvmeReport.image_blake3,
       entry_symbol: "r5_hw_pure_noble_os_pvh_elf",
       spec_id: domainHex("noble-spec/v1", "r5_hw_pure_noble_os_pvh_elf:image-composition"),
@@ -503,8 +629,9 @@ function main() {
       abi_id: domainHex("noble-abi/v1", "x86_64-pvh-elf64-static"),
       canonical_ssa_blake3: zero32,
       observation_model: "elf64-loader-view-static-pvh",
-      assumptions: ["pvh-loader-honors-pt-load", "wx-4kib-pvh-loader"],
-      checker_closure: "noble-pcc:verify-static-pvh-entry+LoaderImage<StaticPvh>",
+      composition_theorem: "noble_pcc_core::pvh_pt_audit::audit_r5_boot_image",
+      assumptions: ["pvh-loader-honors-pt-load", "wx-4kib-pvh-loader", "initial-embedded-mappings-only"],
+      checker_closure: "noble-pcc:verify-release-profile+Verus-audit_r5_boot_image+LoaderImage<StaticPvh>",
       dependencies: [ptBootModel.claim_id, nvmeByteRef.claim_id, gpuByteRef.claim_id],
     });
 
@@ -517,8 +644,9 @@ function main() {
       spec_id: nvmeSpecId,
       contract_id: nvmeContractId,
       abi_id: nvmeAbiId,
-      canonical_ssa_blake3: p2Nvme.canonical_ssa_blake3,
+      canonical_ssa_blake3: nxNvme.canonical_ssa_blake3,
       observation_model: "live-zen5-silicon-observed",
+      composition_theorem: null,
       assumptions: ["empirical-hardware-run-not-a-proof"],
       checker_closure: "observed-run:p2-nvme-e2e-spec-receipt",
       dependencies: [],
@@ -534,6 +662,7 @@ function main() {
       abi_id: domainHex("noble-abi/v1", "x86_64-pvh-kvm"),
       canonical_ssa_blake3: zero32,
       observation_model: "live-qemu-kvm-observed",
+      composition_theorem: null,
       assumptions: ["empirical-kvm-run-not-a-proof"],
       checker_closure: "observed-run:r5-live-nvme-gpu-hw-receipt",
       dependencies: [],
@@ -556,7 +685,7 @@ function main() {
     const outAdocPath = path.join(tmpDir, "claim-table.adoc");
     fs.writeFileSync(registryPath, JSON.stringify({ records: allRecords }, null, 2) + "\n");
 
-    const nvmeQuery = `${nvmeSpecId}:${nvmeContractId}:${p2Nvme.canonical_ssa_blake3}:${nvmeReport.range_blake3}`;
+    const nvmeQuery = `${nvmeSpecId}:${nvmeContractId}:${nxNvme.canonical_ssa_blake3}:${nvmeReport.range_blake3}`;
     const gpuQuery = `${gpuSpecId}:${gpuContractId}:${p2bGpu.pvh_elf_gpu_compositor_join.ssa_blake3}:${gpuReport.range_blake3}`;
 
     const regRes = runCmd(
@@ -567,25 +696,61 @@ function main() {
         registryPath,
         "--require-kernel",
         nvmeQuery,
-        "--require-kernel",
-        gpuQuery,
         "--out-adoc",
         outAdocPath,
       ],
-      { label: "noble-pcc check-claim-registry (full release bundle)" }
+      { label: "noble-pcc check-claim-registry (connected NVMe bundle)" }
     );
     const bundleReport = JSON.parse(regRes.stdout);
     assert.equal(bundleReport.passed, true);
+    assert.equal(bundleReport.provenance, "declarative-display-only");
     assert.equal(bundleReport.total_records, allRecords.length);
     assert.equal(bundleReport.model_theorem_count, 3);
     assert.equal(bundleReport.source_property_count, 2);
     assert.equal(bundleReport.byte_refinement_count, 2);
     assert.equal(bundleReport.image_composition_count, 1);
     assert.equal(bundleReport.observed_run_count, 2);
-    assert.equal(bundleReport.joined_kernels.length, 2);
+    assert.equal(bundleReport.joined_kernels.length, 1);
+    assert.equal(bundleReport.joined_kernels[0].entry_symbol, NVME_ENTRY.symbol);
+    assert.equal(
+      bundleReport.joined_kernels[0].source_observation_model,
+      "noble-storeworld-ssa"
+    );
+    assert.equal(
+      bundleReport.joined_kernels[0].target_observation_model,
+      "x86_64-sysv-pvh"
+    );
+    assert.equal(
+      bundleReport.joined_kernels[0].composition_theorem,
+      NVME_ENTRY.compositionTheorem
+    );
+    assert.equal(bundleReport.joined_kernels[0].provenance, "declarative-display-only");
+
+    // Stage 2 Fail-Closed Negative Control A: GPU lacks composition_theorem -> MUST fail closed
+    const gpuMissingThmRes = runCmd(
+      noblePccBin,
+      [
+        "check-claim-registry",
+        "--registry",
+        registryPath,
+        "--require-kernel",
+        gpuQuery,
+      ],
+      {
+        expectFailure: true,
+        label: "negative control: GPU ByteRefinement missing composition_theorem",
+      }
+    );
+    assert.ok(
+      (gpuMissingThmRes.stdout + gpuMissingThmRes.stderr).includes(
+        "E_CLAIM_MISSING_COMPOSITION_THEOREM"
+      ),
+      "GPU ByteRefinement without composition_theorem must fail closed with E_CLAIM_MISSING_COMPOSITION_THEOREM"
+    );
 
     const tableAdoc = fs.readFileSync(outAdocPath, "utf8");
     const renderedLedger = renderLedgerAdoc({
+      profileReport,
       nvmeReport,
       gpuReport,
       bundleReport,
@@ -614,7 +779,7 @@ function main() {
       fs.writeFileSync(LEDGER_PATH, renderedLedger);
     }
 
-    // Stage 2 Fail-Closed Negative Control: ObservedRun-only registry must be rejected
+    // Stage 2 Fail-Closed Negative Control B: ObservedRun-only registry must be rejected
     const obsOnlyPath = path.join(tmpDir, "observed-only-registry.json");
     fs.writeFileSync(
       obsOnlyPath,
@@ -645,10 +810,21 @@ function main() {
           status: "passed",
           mode: CHECK_ONLY ? "check-only" : "generate",
           ledger: LEDGER_RELPATH,
-          pvh_image_blake3: nvmeReport.image_blake3,
+          pvh_image_blake3: profileReport.image_blake3,
+          stage1_release_profile: {
+            positive_profile: profileReport.profile,
+            positive_status: profileReport.status,
+            boot_entry_vaddr: `0x${profileReport.boot_audit.boot_entry_vaddr.toString(16)}`,
+            pml4_vaddr: `0x${profileReport.boot_audit.pml4_vaddr.toString(16)}`,
+            guard_vaddr: `0x${profileReport.boot_audit.guard_vaddr.toString(16)}`,
+            unverified_rx_bytes: profileReport.unverified_rx_bytes,
+            max_unverified_rx_bytes: profileReport.max_unverified_rx_bytes,
+            r5_hw_full_neg_control: "E_PROFILE_MISSING_CONNECTED_OBLIGATION",
+            tamper_neg_control: "E_LOADER_RANGE_BLAKE3_MISMATCH",
+          },
           stage1_pvh_entries_verified: 2,
-          stage1_tamper_neg_control: "E_LOADER_RANGE_BLAKE3_MISMATCH",
           stage2_claim_counts: {
+            provenance: bundleReport.provenance,
             total: bundleReport.total_records,
             ModelTheorem: bundleReport.model_theorem_count,
             SourceProperty: bundleReport.source_property_count,
@@ -657,6 +833,7 @@ function main() {
             ObservedRun: bundleReport.observed_run_count,
             joined_kernels: bundleReport.joined_kernels.length,
           },
+          stage2_gpu_missing_theorem_neg_control: "E_CLAIM_MISSING_COMPOSITION_THEOREM",
           stage2_observed_only_neg_control: "E_CLAIM_MISSING_BYTE_REFINEMENT",
         },
         null,

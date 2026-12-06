@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 //! One Executable-Image Authority: `LoaderImage<StaticPvh | DynamicCarrier>`,
-//! `RxRange`, and `AdmittedEntry`.
+//! `RxRange`, `VerifiedR5BootAudit`, `ReplayedKernelClaim`, `AdmittedEntry`, and `AdmittedOsImage`.
 //!
-//! All executable byte ranges and admitted entrypoints are derived strictly from an
-//! immutable, Verus-validated `LoaderImage` instance. Neither `LoaderImage`, `RxRange`,
-//! nor `AdmittedEntry` implements `Deserialize`, making forged or detached image ranges
-//! a compile-time impossibility.
+//! All executable byte ranges, R5 boot page-table audits, and admitted entrypoints are derived
+//! strictly from an immutable, Verus-validated `LoaderImage` instance. None of `LoaderImage`,
+//! `RxRange`, `VerifiedR5BootAudit`, `ReplayedKernelClaim`, `AdmittedEntry`, or `AdmittedOsImage`
+//! implements `Deserialize` or `Default`, making forged, detached, or receipt-only image
+//! admissions a compile-time impossibility.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -15,11 +16,23 @@ use noble_pcc_core::elf64_loader::{
     parse_elf64_header, read_u32_le, read_u64_le, validate_pt_load_geometry,
     validate_pvh_physical_placement,
 };
+use noble_pcc_core::interval_math::{
+    HalfOpenInterval, compute_unverified_exec_bytes, merge_sorted_intervals_in_place,
+    validate_canonical_intervals,
+};
+use noble_pcc_core::pvh_pt_audit::{R5BootFacts, audit_r5_boot_image};
+
+use crate::release::check::{ReleaseEvidence, Subject, decode_hex_32};
+use crate::release::custody::RELEASE_TRUST_MODEL;
+use crate::release::receipt::ReleaseReceipt;
 
 const ELF_ET_EXEC: u16 = 2;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+
+const REPLAYED_CLAIM_CERT_DOMAIN: &str = "noble-replayed-kernel-claim/v1";
+const ADMITTED_OS_IMAGE_DOMAIN: &str = "noble-admitted-os-image/v1";
 
 pub const E_LOADER_ELF_HEADER: &str = "E_LOADER_ELF_HEADER";
 pub const E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC: &str = "E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC";
@@ -34,6 +47,39 @@ pub const E_LOADER_RANGE_FLAGS_MISMATCH: &str = "E_LOADER_RANGE_FLAGS_MISMATCH";
 pub const E_LOADER_NON_FILE_BACKED_RX: &str = "E_LOADER_NON_FILE_BACKED_RX";
 pub const E_LOADER_IMAGE_MISMATCH: &str = "E_LOADER_IMAGE_MISMATCH";
 pub const E_LOADER_ENTRY_OUT_OF_RANGE: &str = "E_LOADER_ENTRY_OUT_OF_RANGE";
+pub const E_LOADER_R5_BOOT_AUDIT: &str = "E_LOADER_R5_BOOT_AUDIT";
+pub const E_LOADER_ENTRY_SYMBOL_MISMATCH: &str = "E_LOADER_ENTRY_SYMBOL_MISMATCH";
+pub const E_LOADER_PROOF_ARTIFACT_MISMATCH: &str = "E_LOADER_PROOF_ARTIFACT_MISMATCH";
+pub const E_LOADER_RANGE_BLAKE3_MISMATCH: &str = "E_LOADER_RANGE_BLAKE3_MISMATCH";
+pub const E_LOADER_CLAIM_POLICY_MISMATCH: &str = "E_LOADER_CLAIM_POLICY_MISMATCH";
+pub const E_LOADER_OBSERVATION_MODEL_MISMATCH: &str = "E_LOADER_OBSERVATION_MODEL_MISMATCH";
+pub const E_LOADER_COMPOSITION_THEOREM_MISMATCH: &str = "E_LOADER_COMPOSITION_THEOREM_MISMATCH";
+pub const E_LOADER_ASSUMPTION_MISMATCH: &str = "E_LOADER_ASSUMPTION_MISMATCH";
+pub const E_LOADER_SLOT_VADDR_MISMATCH: &str = "E_LOADER_SLOT_VADDR_MISMATCH";
+pub const E_LOADER_INVALID_REPLAYED_CLAIM: &str = "E_LOADER_INVALID_REPLAYED_CLAIM";
+pub const E_LOADER_REL32_OUT_OF_RANGE: &str = "E_LOADER_REL32_OUT_OF_RANGE";
+pub const E_PROFILE_MISSING_CONNECTED_OBLIGATION: &str = "E_PROFILE_MISSING_CONNECTED_OBLIGATION";
+pub const E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED: &str =
+    "E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED";
+pub const E_PROFILE_BOOT_POLICY_MISMATCH: &str = "E_PROFILE_BOOT_POLICY_MISMATCH";
+pub const E_PROFILE_EMPTY_SPEC: &str = "E_PROFILE_EMPTY_SPEC";
+pub const E_PROFILE_UNEXPECTED_ENTRY: &str = "E_PROFILE_UNEXPECTED_ENTRY";
+
+/// Explicit physical memory address in guest/loader physical address space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PhysAddr(pub u64);
+
+/// Explicit virtual memory address in instruction/loader virtual address space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VirtAddr(pub u64);
+
+/// Explicit byte offset relative to a loaded image or segment base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ImageOffset(pub u64);
+
+/// Explicit byte offset inside the immutable ELF file byte slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileOffset(pub u64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoaderImageError {
@@ -68,7 +114,7 @@ pub struct DynamicCarrier;
 
 /// Immutable, Verus-validated executable ELF64 image parameterized by loader mode.
 ///
-/// Intentionally does NOT implement `Deserialize`.
+/// Intentionally does NOT implement `Deserialize` or `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoaderImage<Mode> {
     bytes: Vec<u8>,
@@ -81,7 +127,7 @@ pub struct LoaderImage<Mode> {
 /// Private-constructor handle binding a verified, file-backed, W^X-compliant RX byte
 /// range to a specific immutable [`LoaderImage`] instance and generation.
 ///
-/// Intentionally does NOT implement `Deserialize`.
+/// Intentionally does NOT implement `Deserialize` or `Default`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RxRange {
     image_blake3: [u8; 32],
@@ -105,8 +151,16 @@ impl RxRange {
         self.vaddr
     }
 
+    pub fn virt_addr(&self) -> VirtAddr {
+        VirtAddr(self.vaddr)
+    }
+
     pub fn file_offset(&self) -> u64 {
         self.file_offset
+    }
+
+    pub fn file_off(&self) -> FileOffset {
+        FileOffset(self.file_offset)
     }
 
     pub fn len(&self) -> u64 {
@@ -122,27 +176,325 @@ impl RxRange {
     }
 }
 
-/// Private-constructor admitted entrypoint binding a verified [`RxRange`] to its
-/// 4-layer content-addressed identity (`spec_id`, `contract_id`, `abi_id`, `impl_cert_blake3`).
+/// Sealed proof-witness binding a Verus-verified [`R5BootFacts`] result strictly to one
+/// immutable [`LoaderImage<StaticPvh>`] instance and generation.
 ///
-/// Intentionally does NOT implement `Deserialize`.
+/// Intentionally has strictly PRIVATE fields and does NOT implement `Deserialize` or `Default`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AdmittedEntry {
-    rx_range: RxRange,
-    entry_vaddr: u64,
+pub struct VerifiedR5BootAudit {
+    image_blake3: [u8; 32],
+    image_generation: u64,
+    facts: R5BootFacts,
+}
+
+impl VerifiedR5BootAudit {
+    pub fn image_blake3(&self) -> [u8; 32] {
+        self.image_blake3
+    }
+
+    pub fn image_generation(&self) -> u64 {
+        self.image_generation
+    }
+
+    pub fn facts(&self) -> R5BootFacts {
+        self.facts
+    }
+
+    pub fn boot_entry_vaddr(&self) -> VirtAddr {
+        VirtAddr(self.facts.boot_entry_vaddr)
+    }
+
+    pub fn boot_entry_paddr(&self) -> PhysAddr {
+        PhysAddr(u64::from(self.facts.xen_phys32_entry))
+    }
+
+    pub fn pml4_vaddr(&self) -> VirtAddr {
+        VirtAddr(self.facts.pml4_vaddr)
+    }
+
+    pub fn guard_vaddr(&self) -> VirtAddr {
+        VirtAddr(self.facts.guard_vaddr)
+    }
+
+    pub fn initial_embedded_mappings_only(&self) -> bool {
+        self.facts.initial_embedded_mappings_only
+    }
+}
+
+/// Policy-selected required kernel slot inside a compiled-in release profile.
+///
+/// Exhaustively matched with ZERO `..` wildcards in `LoaderImage::<StaticPvh>::admit_entry`
+/// and `AdmittedOsImage::admit_static_pvh`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileEntry {
+    pub entry_symbol: String,
+    pub entry_vaddr: u64,
+    pub expected_len: u64,
+    pub expected_spec_id: [u8; 32],
+    pub expected_contract_id: [u8; 32],
+    pub expected_abi_id: [u8; 32],
+    pub expected_canonical_ssa_blake3: [u8; 32],
+    pub expected_artifact_blake3: Option<[u8; 32]>,
+    pub required_source_observation_model: String,
+    pub required_target_observation_model: String,
+    pub required_composition_theorem: String,
+    pub required_assumptions: Vec<String>,
+    pub connected_proof_available: bool,
+    pub missing_obligation_reason: Option<String>,
+}
+
+/// Crate-internal metadata paired with live `ReleaseEvidence` / `ReleaseReceipt` when
+/// constructing a sealed [`ReplayedKernelClaim`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReplayedClaimBinding {
+    pub(crate) entry_symbol: String,
+    pub(crate) slot_vaddr: Option<u64>,
+    pub(crate) spec_id: [u8; 32],
+    pub(crate) contract_id: [u8; 32],
+    pub(crate) abi_id: [u8; 32],
+    pub(crate) canonical_ssa_blake3: [u8; 32],
+    pub(crate) source_observation_model: String,
+    pub(crate) target_observation_model: String,
+    pub(crate) composition_theorem_name: String,
+    pub(crate) assumptions: Vec<String>,
+}
+
+/// Sealed checker-replayed kernel claim binding a live [`ReleaseEvidence`] (or live
+/// [`ReleaseReceipt`] minted strictly from `ReleaseEvidence`) to a concrete connected
+/// 4-layer identity and checked composition theorem.
+///
+/// - Strictly PRIVATE fields
+/// - NO `Deserialize`, NO `Default`
+/// - Constructible ONLY inside `noble-pcc` from live checker evidence (`ReleaseEvidence` /
+///   `ReleaseReceipt`). Offline/declarative JSON (`UntrustedReceipt`, `FormatValidatedUnreplayed`,
+///   `ClaimRecord`) CANNOT construct a `ReplayedKernelClaim` at compile time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayedKernelClaim {
+    entry_symbol: String,
+    slot_vaddr: Option<u64>,
     spec_id: [u8; 32],
     contract_id: [u8; 32],
     abi_id: [u8; 32],
-    impl_cert_blake3: [u8; 32],
+    canonical_ssa_blake3: [u8; 32],
+    artifact_blake3: [u8; 32],
+    source_observation_model: String,
+    target_observation_model: String,
+    composition_theorem_name: String,
+    assumptions: Vec<String>,
+    release_claim_id: [u8; 32],
+    release_receipt_blake3: [u8; 32],
 }
 
-impl AdmittedEntry {
-    pub fn rx_range(&self) -> &RxRange {
-        &self.rx_range
+fn update_len_prefixed_str(hasher: &mut blake3::Hasher, s: &str) {
+    hasher.update(&(s.len() as u64).to_le_bytes());
+    hasher.update(s.as_bytes());
+}
+
+fn validate_replayed_binding(binding: &ReplayedClaimBinding) -> Result<(), LoaderImageError> {
+    let ReplayedClaimBinding {
+        entry_symbol,
+        slot_vaddr: _,
+        spec_id: _,
+        contract_id: _,
+        abi_id: _,
+        canonical_ssa_blake3,
+        source_observation_model,
+        target_observation_model,
+        composition_theorem_name,
+        assumptions: _,
+    } = binding;
+
+    if entry_symbol.trim().is_empty() {
+        return Err(LoaderImageError::new(
+            E_LOADER_INVALID_REPLAYED_CLAIM,
+            "ReplayedKernelClaim entry_symbol must be non-empty",
+        ));
+    }
+    if *canonical_ssa_blake3 == [0u8; 32] {
+        return Err(LoaderImageError::new(
+            E_LOADER_INVALID_REPLAYED_CLAIM,
+            "ReplayedKernelClaim canonical_ssa_blake3 must be non-zero",
+        ));
+    }
+    if source_observation_model.trim().is_empty() || target_observation_model.trim().is_empty() {
+        return Err(LoaderImageError::new(
+            E_LOADER_INVALID_REPLAYED_CLAIM,
+            "ReplayedKernelClaim source/target observation models must be non-empty",
+        ));
+    }
+    if composition_theorem_name.trim().is_empty() {
+        return Err(LoaderImageError::new(
+            E_LOADER_INVALID_REPLAYED_CLAIM,
+            "ReplayedKernelClaim composition_theorem_name must be non-empty",
+        ));
+    }
+    Ok(())
+}
+
+impl ReplayedKernelClaim {
+    /// Construct a sealed [`ReplayedKernelClaim`] directly from live, checker-issued
+    /// [`ReleaseEvidence`] minted by `ReleaseChecker::certify`.
+    pub(crate) fn from_release_evidence(
+        evidence: &ReleaseEvidence,
+        binding: ReplayedClaimBinding,
+    ) -> Result<Self, LoaderImageError> {
+        validate_replayed_binding(&binding)?;
+        if evidence.trust_model() != RELEASE_TRUST_MODEL {
+            return Err(LoaderImageError::new(
+                E_LOADER_INVALID_REPLAYED_CLAIM,
+                format!(
+                    "ReleaseEvidence trust_model `{}` disagrees with required `{RELEASE_TRUST_MODEL}`",
+                    evidence.trust_model()
+                ),
+            ));
+        }
+        if evidence.verified_theorems().is_empty() {
+            return Err(LoaderImageError::new(
+                E_LOADER_INVALID_REPLAYED_CLAIM,
+                "ReleaseEvidence contains zero verified theorems",
+            ));
+        }
+
+        let (subject_fn, subject_ssa, subject_elf) = match evidence.subject() {
+            Subject::Leaf {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3: _,
+            } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
+            Subject::Linked {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3: _,
+                callee_count: _,
+            } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
+            Subject::StoreWorld {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3: _,
+            } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
+            Subject::StoreWorldRegalloc {
+                fn_name,
+                ssa_blake3,
+                alloc_map_blake3: _,
+                elf_text_blake3,
+                stmt_blake3: _,
+            } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
+            Subject::TransitionSpec {
+                spec_name,
+                spec_blake3: _,
+                stmt_blake3: _,
+            } => {
+                return Err(LoaderImageError::new(
+                    E_LOADER_INVALID_REPLAYED_CLAIM,
+                    format!(
+                        "TransitionSpec `{spec_name}` alone cannot mint an artifact-bound ReplayedKernelClaim"
+                    ),
+                ));
+            }
+        };
+
+        if binding.entry_symbol != subject_fn {
+            return Err(LoaderImageError::new(
+                E_LOADER_ENTRY_SYMBOL_MISMATCH,
+                format!(
+                    "binding entry_symbol `{}` disagrees with ReleaseEvidence subject `{subject_fn}`",
+                    binding.entry_symbol
+                ),
+            ));
+        }
+        if subject_ssa != [0u8; 32] && binding.canonical_ssa_blake3 != subject_ssa {
+            return Err(LoaderImageError::new(
+                E_LOADER_CLAIM_POLICY_MISMATCH,
+                "binding canonical_ssa_blake3 disagrees with ReleaseEvidence subject ssa_blake3",
+            ));
+        }
+        if *evidence.artifact_blake3() != subject_elf {
+            return Err(LoaderImageError::new(
+                E_LOADER_PROOF_ARTIFACT_MISMATCH,
+                "ReleaseEvidence artifact_blake3 disagrees with subject elf_text_blake3",
+            ));
+        }
+
+        let receipt = ReleaseReceipt::from_evidence(evidence);
+        let release_receipt_blake3 = decode_hex_32(receipt.receipt_blake3(), "receipt_blake3")
+            .map_err(|e| LoaderImageError::new(E_LOADER_INVALID_REPLAYED_CLAIM, e.message))?;
+
+        let ReplayedClaimBinding {
+            entry_symbol,
+            slot_vaddr,
+            spec_id,
+            contract_id,
+            abi_id,
+            canonical_ssa_blake3,
+            source_observation_model,
+            target_observation_model,
+            composition_theorem_name,
+            assumptions,
+        } = binding;
+
+        Ok(Self {
+            entry_symbol,
+            slot_vaddr,
+            spec_id,
+            contract_id,
+            abi_id,
+            canonical_ssa_blake3,
+            artifact_blake3: *evidence.artifact_blake3(),
+            source_observation_model,
+            target_observation_model,
+            composition_theorem_name,
+            assumptions,
+            release_claim_id: *evidence.claim_id(),
+            release_receipt_blake3,
+        })
     }
 
-    pub fn entry_vaddr(&self) -> u64 {
-        self.entry_vaddr
+    #[cfg(test)]
+    pub(crate) fn for_unit_test(
+        artifact_blake3: [u8; 32],
+        release_claim_id: [u8; 32],
+        release_receipt_blake3: [u8; 32],
+        binding: ReplayedClaimBinding,
+    ) -> Result<Self, LoaderImageError> {
+        validate_replayed_binding(&binding)?;
+        let ReplayedClaimBinding {
+            entry_symbol,
+            slot_vaddr,
+            spec_id,
+            contract_id,
+            abi_id,
+            canonical_ssa_blake3,
+            source_observation_model,
+            target_observation_model,
+            composition_theorem_name,
+            assumptions,
+        } = binding;
+        Ok(Self {
+            entry_symbol,
+            slot_vaddr,
+            spec_id,
+            contract_id,
+            abi_id,
+            canonical_ssa_blake3,
+            artifact_blake3,
+            source_observation_model,
+            target_observation_model,
+            composition_theorem_name,
+            assumptions,
+            release_claim_id,
+            release_receipt_blake3,
+        })
+    }
+
+    pub fn entry_symbol(&self) -> &str {
+        &self.entry_symbol
+    }
+
+    pub fn slot_vaddr(&self) -> Option<u64> {
+        self.slot_vaddr
     }
 
     pub fn spec_id(&self) -> [u8; 32] {
@@ -157,8 +509,480 @@ impl AdmittedEntry {
         self.abi_id
     }
 
+    pub fn canonical_ssa_blake3(&self) -> [u8; 32] {
+        self.canonical_ssa_blake3
+    }
+
+    pub fn artifact_blake3(&self) -> [u8; 32] {
+        self.artifact_blake3
+    }
+
+    pub fn source_observation_model(&self) -> &str {
+        &self.source_observation_model
+    }
+
+    pub fn target_observation_model(&self) -> &str {
+        &self.target_observation_model
+    }
+
+    pub fn composition_theorem_name(&self) -> &str {
+        &self.composition_theorem_name
+    }
+
+    pub fn assumptions(&self) -> &[String] {
+        &self.assumptions
+    }
+
+    pub fn release_claim_id(&self) -> [u8; 32] {
+        self.release_claim_id
+    }
+
+    pub fn release_receipt_blake3(&self) -> [u8; 32] {
+        self.release_receipt_blake3
+    }
+
+    /// Deterministically hash EVERY field of [`ReplayedKernelClaim`] with ZERO `..` wildcards.
+    pub fn impl_cert_blake3(&self) -> [u8; 32] {
+        let Self {
+            entry_symbol,
+            slot_vaddr,
+            spec_id,
+            contract_id,
+            abi_id,
+            canonical_ssa_blake3,
+            artifact_blake3,
+            source_observation_model,
+            target_observation_model,
+            composition_theorem_name,
+            assumptions,
+            release_claim_id,
+            release_receipt_blake3,
+        } = self;
+
+        let mut h = blake3::Hasher::new();
+        h.update(REPLAYED_CLAIM_CERT_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        update_len_prefixed_str(&mut h, entry_symbol);
+        match slot_vaddr {
+            Some(v) => {
+                h.update(&[1u8]);
+                h.update(&v.to_le_bytes());
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        h.update(spec_id);
+        h.update(contract_id);
+        h.update(abi_id);
+        h.update(canonical_ssa_blake3);
+        h.update(artifact_blake3);
+        update_len_prefixed_str(&mut h, source_observation_model);
+        update_len_prefixed_str(&mut h, target_observation_model);
+        update_len_prefixed_str(&mut h, composition_theorem_name);
+        h.update(&(assumptions.len() as u64).to_le_bytes());
+        for a in assumptions {
+            update_len_prefixed_str(&mut h, a);
+        }
+        h.update(release_claim_id);
+        h.update(release_receipt_blake3);
+        *h.finalize().as_bytes()
+    }
+}
+
+/// Private-constructor admitted entrypoint binding a policy-derived [`RxRange`] and live
+/// [`ReplayedKernelClaim`] strictly to `(image_blake3, image_generation)`.
+///
+/// Intentionally has strictly PRIVATE fields and does NOT implement `Deserialize` or `Default`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedEntry {
+    image_blake3: [u8; 32],
+    image_generation: u64,
+    rx_range: RxRange,
+    entry_vaddr: u64,
+    entry_symbol: String,
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    canonical_ssa_blake3: [u8; 32],
+    impl_cert_blake3: [u8; 32],
+    source_observation_model: String,
+    target_observation_model: String,
+    composition_theorem_name: String,
+    assumptions: Vec<String>,
+    release_receipt_blake3: [u8; 32],
+}
+
+impl AdmittedEntry {
+    pub fn image_blake3(&self) -> [u8; 32] {
+        self.image_blake3
+    }
+
+    pub fn image_generation(&self) -> u64 {
+        self.image_generation
+    }
+
+    pub fn rx_range(&self) -> &RxRange {
+        &self.rx_range
+    }
+
+    pub fn entry_vaddr(&self) -> u64 {
+        self.entry_vaddr
+    }
+
+    pub fn entry_symbol(&self) -> &str {
+        &self.entry_symbol
+    }
+
+    pub fn spec_id(&self) -> [u8; 32] {
+        self.spec_id
+    }
+
+    pub fn contract_id(&self) -> [u8; 32] {
+        self.contract_id
+    }
+
+    pub fn abi_id(&self) -> [u8; 32] {
+        self.abi_id
+    }
+
+    pub fn canonical_ssa_blake3(&self) -> [u8; 32] {
+        self.canonical_ssa_blake3
+    }
+
     pub fn impl_cert_blake3(&self) -> [u8; 32] {
         self.impl_cert_blake3
+    }
+
+    pub fn source_observation_model(&self) -> &str {
+        &self.source_observation_model
+    }
+
+    pub fn target_observation_model(&self) -> &str {
+        &self.target_observation_model
+    }
+
+    pub fn composition_theorem_name(&self) -> &str {
+        &self.composition_theorem_name
+    }
+
+    pub fn assumptions(&self) -> &[String] {
+        &self.assumptions
+    }
+
+    pub fn release_receipt_blake3(&self) -> [u8; 32] {
+        self.release_receipt_blake3
+    }
+}
+
+/// Exact loader-view RX byte coverage computed via Verus-verified `interval_math`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RxCoverageSummary {
+    pub total_exec_rx_bytes: u64,
+    pub admitted_rx_union_bytes: u64,
+    pub unverified_rx_bytes: u64,
+    pub merged_interval_count: usize,
+}
+
+/// Sealed release-admitted static PVH OS image combining:
+/// 1. A Verus-verified [`VerifiedR5BootAudit`] bound to this exact image & generation,
+/// 2. Live checker-replayed [`AdmittedEntry`]s discharging EVERY required [`ProfileEntry`],
+/// 3. Exact loader-view uncovered RX byte accounting `<= max_unverified_rx_bytes`.
+///
+/// Strictly PRIVATE fields; NO `Deserialize`, NO `Default`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedOsImage {
+    profile_name: String,
+    image_blake3: [u8; 32],
+    image_generation: u64,
+    boot_audit: VerifiedR5BootAudit,
+    admitted_entries: Vec<AdmittedEntry>,
+    total_exec_rx_bytes: u64,
+    admitted_rx_union_bytes: u64,
+    unverified_rx_bytes: u64,
+    max_unverified_rx_bytes: u64,
+    admitted_image_digest: [u8; 32],
+}
+
+/// Policy header passed to [`AdmittedOsImage::admit_static_pvh`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticPvhProfileContract<'a> {
+    pub profile_name: &'a str,
+    pub expected_boot_entry_vaddr: u64,
+    pub expected_pml4_vaddr: u64,
+    pub expected_guard_vaddr: u64,
+    pub max_unverified_rx_bytes: u64,
+    pub required_entries: &'a [ProfileEntry],
+}
+
+impl AdmittedOsImage {
+    /// Assemble a sealed [`AdmittedOsImage`] strictly from a validated [`LoaderImage<StaticPvh>`],
+    /// a matching [`VerifiedR5BootAudit`], and live [`AdmittedEntry`]s covering EVERY required
+    /// entry of `contract` with uncovered RX bytes within `contract.max_unverified_rx_bytes`.
+    pub fn admit_static_pvh(
+        image: &LoaderImage<StaticPvh>,
+        contract: &StaticPvhProfileContract<'_>,
+        boot_audit: VerifiedR5BootAudit,
+        admitted_entries: Vec<AdmittedEntry>,
+    ) -> Result<Self, LoaderImageError> {
+        let StaticPvhProfileContract {
+            profile_name,
+            expected_boot_entry_vaddr,
+            expected_pml4_vaddr,
+            expected_guard_vaddr,
+            max_unverified_rx_bytes,
+            required_entries,
+        } = *contract;
+
+        if profile_name.trim().is_empty() || required_entries.is_empty() {
+            return Err(LoaderImageError::new(
+                E_PROFILE_EMPTY_SPEC,
+                "release profile must specify a non-empty name and at least one required entry",
+            ));
+        }
+        if boot_audit.image_blake3() != image.image_blake3()
+            || boot_audit.image_generation() != image.image_generation()
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_IMAGE_MISMATCH,
+                "VerifiedR5BootAudit does not belong to this LoaderImage instance/generation",
+            ));
+        }
+
+        let facts = boot_audit.facts();
+        if facts.boot_entry_vaddr != expected_boot_entry_vaddr
+            || u64::from(facts.xen_phys32_entry) != expected_boot_entry_vaddr
+            || facts.pml4_vaddr != expected_pml4_vaddr
+            || facts.guard_vaddr != expected_guard_vaddr
+            || !facts.initial_embedded_mappings_only
+        {
+            return Err(LoaderImageError::new(
+                E_PROFILE_BOOT_POLICY_MISMATCH,
+                format!(
+                    "R5 boot audit facts (entry=0x{:x}, xen=0x{:x}, pml4=0x{:x}, guard=0x{:x}, initial_only={}) disagree with profile contract (entry=0x{:x}, pml4=0x{:x}, guard=0x{:x})",
+                    facts.boot_entry_vaddr,
+                    facts.xen_phys32_entry,
+                    facts.pml4_vaddr,
+                    facts.guard_vaddr,
+                    facts.initial_embedded_mappings_only,
+                    expected_boot_entry_vaddr,
+                    expected_pml4_vaddr,
+                    expected_guard_vaddr,
+                ),
+            ));
+        }
+
+        for entry in &admitted_entries {
+            if entry.image_blake3() != image.image_blake3()
+                || entry.image_generation() != image.image_generation()
+                || entry.rx_range().image_blake3() != image.image_blake3()
+                || entry.rx_range().image_generation() != image.image_generation()
+            {
+                return Err(LoaderImageError::new(
+                    E_LOADER_IMAGE_MISMATCH,
+                    format!(
+                        "AdmittedEntry `{}` does not belong to this LoaderImage instance/generation",
+                        entry.entry_symbol()
+                    ),
+                ));
+            }
+        }
+
+        let mut matched_indices = vec![false; admitted_entries.len()];
+        let mut ranges = Vec::with_capacity(required_entries.len());
+
+        for req in required_entries {
+            let ProfileEntry {
+                entry_symbol,
+                entry_vaddr,
+                expected_len,
+                expected_spec_id,
+                expected_contract_id,
+                expected_abi_id,
+                expected_canonical_ssa_blake3,
+                expected_artifact_blake3,
+                required_source_observation_model,
+                required_target_observation_model,
+                required_composition_theorem,
+                required_assumptions,
+                connected_proof_available,
+                missing_obligation_reason,
+            } = req;
+
+            if !*connected_proof_available {
+                let detail = missing_obligation_reason.as_deref().unwrap_or(
+                    "connected source-to-bytes proof obligation is not yet discharged",
+                );
+                return Err(LoaderImageError::new(
+                    E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+                    format!(
+                        "profile `{profile_name}` missing connected obligation for `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B): {detail}"
+                    ),
+                ));
+            }
+
+            let found_idx = admitted_entries.iter().enumerate().position(|(idx, adm)| {
+                !matched_indices[idx]
+                    && adm.entry_symbol() == entry_symbol.as_str()
+                    && adm.entry_vaddr() == *entry_vaddr
+                    && adm.rx_range().vaddr() == *entry_vaddr
+                    && adm.rx_range().len() == *expected_len
+                    && adm.spec_id() == *expected_spec_id
+                    && adm.contract_id() == *expected_contract_id
+                    && adm.abi_id() == *expected_abi_id
+                    && adm.canonical_ssa_blake3() == *expected_canonical_ssa_blake3
+                    && expected_artifact_blake3
+                        .map(|exp| adm.rx_range().range_blake3() == exp)
+                        .unwrap_or(true)
+                    && adm.source_observation_model() == required_source_observation_model.as_str()
+                    && adm.target_observation_model() == required_target_observation_model.as_str()
+                    && adm.composition_theorem_name() == required_composition_theorem.as_str()
+                    && adm.assumptions() == required_assumptions.as_slice()
+            });
+
+            let Some(idx) = found_idx else {
+                return Err(LoaderImageError::new(
+                    E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+                    format!(
+                        "profile `{profile_name}` missing admitted connected entry for `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B)"
+                    ),
+                ));
+            };
+            matched_indices[idx] = true;
+            ranges.push(*admitted_entries[idx].rx_range());
+        }
+
+        if matched_indices.iter().any(|matched| !matched) {
+            return Err(LoaderImageError::new(
+                E_PROFILE_UNEXPECTED_ENTRY,
+                format!(
+                    "profile `{profile_name}` received unexpected extra AdmittedEntry not declared in policy"
+                ),
+            ));
+        }
+
+        let coverage = image.compute_rx_coverage(&ranges)?;
+        if coverage.unverified_rx_bytes > max_unverified_rx_bytes {
+            return Err(LoaderImageError::new(
+                E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED,
+                format!(
+                    "profile `{profile_name}` uncovered RX bytes ({}) exceed frozen ceiling ({max_unverified_rx_bytes}); total_exec_rx_bytes={}, admitted_rx_union_bytes={}",
+                    coverage.unverified_rx_bytes,
+                    coverage.total_exec_rx_bytes,
+                    coverage.admitted_rx_union_bytes
+                ),
+            ));
+        }
+
+        let mut h = blake3::Hasher::new();
+        h.update(ADMITTED_OS_IMAGE_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        update_len_prefixed_str(&mut h, profile_name);
+        h.update(&image.image_blake3());
+        h.update(&image.image_generation().to_le_bytes());
+        h.update(&facts.boot_entry_vaddr.to_le_bytes());
+        h.update(&facts.xen_phys32_entry.to_le_bytes());
+        h.update(&facts.pml4_vaddr.to_le_bytes());
+        h.update(&facts.guard_vaddr.to_le_bytes());
+        h.update(&coverage.total_exec_rx_bytes.to_le_bytes());
+        h.update(&coverage.admitted_rx_union_bytes.to_le_bytes());
+        h.update(&coverage.unverified_rx_bytes.to_le_bytes());
+        h.update(&max_unverified_rx_bytes.to_le_bytes());
+        h.update(&(admitted_entries.len() as u64).to_le_bytes());
+        for entry in &admitted_entries {
+            let AdmittedEntry {
+                image_blake3,
+                image_generation,
+                rx_range,
+                entry_vaddr,
+                entry_symbol,
+                spec_id,
+                contract_id,
+                abi_id,
+                canonical_ssa_blake3,
+                impl_cert_blake3,
+                source_observation_model,
+                target_observation_model,
+                composition_theorem_name,
+                assumptions,
+                release_receipt_blake3,
+            } = entry;
+            h.update(image_blake3);
+            h.update(&image_generation.to_le_bytes());
+            h.update(&rx_range.vaddr().to_le_bytes());
+            h.update(&rx_range.file_offset().to_le_bytes());
+            h.update(&rx_range.len().to_le_bytes());
+            h.update(&rx_range.range_blake3());
+            h.update(&entry_vaddr.to_le_bytes());
+            update_len_prefixed_str(&mut h, entry_symbol);
+            h.update(spec_id);
+            h.update(contract_id);
+            h.update(abi_id);
+            h.update(canonical_ssa_blake3);
+            h.update(impl_cert_blake3);
+            update_len_prefixed_str(&mut h, source_observation_model);
+            update_len_prefixed_str(&mut h, target_observation_model);
+            update_len_prefixed_str(&mut h, composition_theorem_name);
+            h.update(&(assumptions.len() as u64).to_le_bytes());
+            for a in assumptions {
+                update_len_prefixed_str(&mut h, a);
+            }
+            h.update(release_receipt_blake3);
+        }
+        let admitted_image_digest = *h.finalize().as_bytes();
+
+        Ok(Self {
+            profile_name: profile_name.to_string(),
+            image_blake3: image.image_blake3(),
+            image_generation: image.image_generation(),
+            boot_audit,
+            admitted_entries,
+            total_exec_rx_bytes: coverage.total_exec_rx_bytes,
+            admitted_rx_union_bytes: coverage.admitted_rx_union_bytes,
+            unverified_rx_bytes: coverage.unverified_rx_bytes,
+            max_unverified_rx_bytes,
+            admitted_image_digest,
+        })
+    }
+
+    pub fn profile_name(&self) -> &str {
+        &self.profile_name
+    }
+
+    pub fn image_blake3(&self) -> [u8; 32] {
+        self.image_blake3
+    }
+
+    pub fn image_generation(&self) -> u64 {
+        self.image_generation
+    }
+
+    pub fn boot_audit(&self) -> &VerifiedR5BootAudit {
+        &self.boot_audit
+    }
+
+    pub fn admitted_entries(&self) -> &[AdmittedEntry] {
+        &self.admitted_entries
+    }
+
+    pub fn total_exec_rx_bytes(&self) -> u64 {
+        self.total_exec_rx_bytes
+    }
+
+    pub fn admitted_rx_union_bytes(&self) -> u64 {
+        self.admitted_rx_union_bytes
+    }
+
+    pub fn unverified_rx_bytes(&self) -> u64 {
+        self.unverified_rx_bytes
+    }
+
+    pub fn max_unverified_rx_bytes(&self) -> u64 {
+        self.max_unverified_rx_bytes
+    }
+
+    pub fn admitted_image_digest(&self) -> [u8; 32] {
+        self.admitted_image_digest
     }
 }
 
@@ -258,6 +1082,287 @@ impl LoaderImage<StaticPvh> {
             _mode: PhantomData,
         })
     }
+
+    /// Execute the Verus-verified fixed-profile R5 PVH ELF & 4-level initial embedded
+    /// page-table auditor directly on this exact immutable ELF byte slice.
+    pub fn audit_r5_boot(&self) -> Result<R5BootFacts, LoaderImageError> {
+        audit_r5_boot_image(&self.bytes).map_err(|e| {
+            LoaderImageError::new(
+                E_LOADER_R5_BOOT_AUDIT,
+                format!("Verus R5 boot image audit failed: {e:?}"),
+            )
+        })
+    }
+
+    /// Execute [`Self::audit_r5_boot`] and bind the resulting [`R5BootFacts`] strictly to this
+    /// immutable image's `(image_blake3, image_generation)` as a sealed [`VerifiedR5BootAudit`].
+    pub fn audit_r5_boot_bound(&self) -> Result<VerifiedR5BootAudit, LoaderImageError> {
+        let facts = self.audit_r5_boot()?;
+        Ok(VerifiedR5BootAudit {
+            image_blake3: self.image_blake3,
+            image_generation: self.image_generation,
+            facts,
+        })
+    }
+
+    /// Resolve a `rel32` call/branch target strictly in instruction virtual-address space and
+    /// translate it to a file offset through this exact immutable `LoaderImage<StaticPvh>`.
+    pub fn resolve_rel32_call_target(
+        &self,
+        next_instr_vaddr: VirtAddr,
+        rel32: i32,
+    ) -> Result<(VirtAddr, FileOffset), LoaderImageError> {
+        let target_u64 = next_instr_vaddr
+            .0
+            .checked_add_signed(i64::from(rel32))
+            .ok_or_else(|| {
+                LoaderImageError::new(
+                    E_LOADER_REL32_OUT_OF_RANGE,
+                    format!(
+                        "rel32 target overflow from next_instr_vaddr=0x{:x} rel32={rel32}",
+                        next_instr_vaddr.0
+                    ),
+                )
+            })?;
+        let target_rx = self.rx_range(target_u64, 1)?;
+        Ok((target_rx.virt_addr(), target_rx.file_off()))
+    }
+
+    /// Compute the exact loader-view executable RX byte count and deduplicated set union of
+    /// file-backed [`RxRange`]s belonging to this exact image and generation using Verus-verified
+    /// `noble_pcc_core::interval_math`.
+    pub fn compute_rx_coverage(
+        &self,
+        ranges: &[RxRange],
+    ) -> Result<RxCoverageSummary, LoaderImageError> {
+        let mut total_exec_rx_bytes = 0u64;
+        for seg in &self.pt_loads {
+            if (seg.p_flags & PF_X) != 0 {
+                // Count full mapped executable span (`p_memsz >= p_filesz`) so any non-file-backed
+                // executable BSS slack can never hide as "covered".
+                total_exec_rx_bytes = total_exec_rx_bytes
+                    .checked_add(seg.p_memsz)
+                    .ok_or_else(|| {
+                        LoaderImageError::new(
+                            E_LOADER_PT_LOAD_GEOMETRY,
+                            "total executable RX byte count overflowed u64",
+                        )
+                    })?;
+            }
+        }
+
+        let mut intervals = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if range.image_blake3() != self.image_blake3
+                || range.image_generation() != self.image_generation
+            {
+                return Err(LoaderImageError::new(
+                    E_LOADER_IMAGE_MISMATCH,
+                    "RxRange does not belong to this LoaderImage instance/generation",
+                ));
+            }
+            let end = range.vaddr().checked_add(range.len()).ok_or_else(|| {
+                LoaderImageError::new(
+                    E_LOADER_ENTRY_OUT_OF_RANGE,
+                    "RxRange vaddr + len overflowed u64",
+                )
+            })?;
+            intervals.push(HalfOpenInterval {
+                lo: range.vaddr(),
+                hi: end,
+            });
+        }
+
+        intervals.sort_by_key(|iv| (iv.lo, iv.hi));
+        let merged_len = merge_sorted_intervals_in_place(&mut intervals).map_err(|e| {
+            LoaderImageError::new(
+                E_LOADER_ENTRY_OUT_OF_RANGE,
+                format!("interval union failed: {e:?}"),
+            )
+        })?;
+        intervals.truncate(merged_len);
+        let admitted_rx_union_bytes = validate_canonical_intervals(&intervals).map_err(|e| {
+            LoaderImageError::new(
+                E_LOADER_ENTRY_OUT_OF_RANGE,
+                format!("canonical interval validation failed: {e:?}"),
+            )
+        })?;
+        let unverified_rx_bytes =
+            compute_unverified_exec_bytes(total_exec_rx_bytes, admitted_rx_union_bytes).map_err(
+                |e| {
+                    LoaderImageError::new(
+                        E_LOADER_ENTRY_OUT_OF_RANGE,
+                        format!("unverified RX byte accounting failed: {e:?}"),
+                    )
+                },
+            )?;
+
+        Ok(RxCoverageSummary {
+            total_exec_rx_bytes,
+            admitted_rx_union_bytes,
+            unverified_rx_bytes,
+            merged_interval_count: intervals.len(),
+        })
+    }
+
+    /// Policy-bound admission of one executable kernel slot:
+    /// - Derives the [`RxRange`] strictly from `requirement.(entry_vaddr, expected_len)` (NEVER
+    ///   from a caller-chosen range),
+    /// - Verifies exact `entry_vaddr`, `len`, `range_blake3 == proof.artifact_blake3()`,
+    ///   optional `expected_artifact_blake3`, `entry_symbol == requirement.entry_symbol`,
+    ///   `spec_id`, `contract_id`, `abi_id`, `canonical_ssa_blake3`, separated source/target
+    ///   observation models, non-empty checked composition theorem, and assumptions,
+    /// - Binds the returned [`AdmittedEntry`] to `(self.image_blake3, self.image_generation)`.
+    pub fn admit_entry(
+        &self,
+        requirement: &ProfileEntry,
+        proof: &ReplayedKernelClaim,
+    ) -> Result<AdmittedEntry, LoaderImageError> {
+        let ProfileEntry {
+            entry_symbol,
+            entry_vaddr,
+            expected_len,
+            expected_spec_id,
+            expected_contract_id,
+            expected_abi_id,
+            expected_canonical_ssa_blake3,
+            expected_artifact_blake3,
+            required_source_observation_model,
+            required_target_observation_model,
+            required_composition_theorem,
+            required_assumptions,
+            connected_proof_available,
+            missing_obligation_reason,
+        } = requirement;
+
+        if !*connected_proof_available {
+            let detail = missing_obligation_reason
+                .as_deref()
+                .unwrap_or("connected source-to-bytes proof obligation is not yet discharged");
+            return Err(LoaderImageError::new(
+                E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+                format!(
+                    "cannot admit `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B): {detail}"
+                ),
+            ));
+        }
+
+        // Derive the file-backed W^X RX range strictly from compiled policy (NEVER caller input).
+        let rx_range = self.rx_range(*entry_vaddr, *expected_len)?;
+        if rx_range.vaddr() != *entry_vaddr || rx_range.len() != *expected_len {
+            return Err(LoaderImageError::new(
+                E_LOADER_ENTRY_OUT_OF_RANGE,
+                "derived RxRange geometry disagrees with ProfileEntry",
+            ));
+        }
+
+        if let Some(expected_art) = expected_artifact_blake3 {
+            if rx_range.range_blake3() != *expected_art {
+                return Err(LoaderImageError::new(
+                    E_LOADER_RANGE_BLAKE3_MISMATCH,
+                    format!(
+                        "slot `{entry_symbol}` [0x{entry_vaddr:x}..+0x{expected_len:x}) range BLAKE3 disagrees with profile expected_artifact_blake3"
+                    ),
+                ));
+            }
+        }
+
+        if proof.entry_symbol() != entry_symbol.as_str() {
+            return Err(LoaderImageError::new(
+                E_LOADER_ENTRY_SYMBOL_MISMATCH,
+                format!(
+                    "proof entry_symbol `{}` disagrees with required `{entry_symbol}`",
+                    proof.entry_symbol()
+                ),
+            ));
+        }
+
+        if let Some(proof_slot_va) = proof.slot_vaddr() {
+            if proof_slot_va != *entry_vaddr {
+                return Err(LoaderImageError::new(
+                    E_LOADER_SLOT_VADDR_MISMATCH,
+                    format!(
+                        "proof bound to slot 0x{proof_slot_va:x} cannot discharge required slot 0x{entry_vaddr:x} (`{entry_symbol}`)"
+                    ),
+                ));
+            }
+        }
+
+        if rx_range.range_blake3() != proof.artifact_blake3() {
+            return Err(LoaderImageError::new(
+                E_LOADER_PROOF_ARTIFACT_MISMATCH,
+                format!(
+                    "slot `{entry_symbol}` [0x{entry_vaddr:x}..+0x{expected_len:x}) range BLAKE3 disagrees with ReplayedKernelClaim artifact_blake3"
+                ),
+            ));
+        }
+
+        if proof.spec_id() != *expected_spec_id
+            || proof.contract_id() != *expected_contract_id
+            || proof.abi_id() != *expected_abi_id
+            || proof.canonical_ssa_blake3() != *expected_canonical_ssa_blake3
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_CLAIM_POLICY_MISMATCH,
+                format!(
+                    "ReplayedKernelClaim (spec_id/contract_id/abi_id/canonical_ssa_blake3) disagrees with ProfileEntry `{entry_symbol}`"
+                ),
+            ));
+        }
+
+        if proof.source_observation_model() != required_source_observation_model.as_str()
+            || proof.target_observation_model() != required_target_observation_model.as_str()
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_OBSERVATION_MODEL_MISMATCH,
+                format!(
+                    "ReplayedKernelClaim observation models (`{}` -> `{}`) disagree with required (`{required_source_observation_model}` -> `{required_target_observation_model}`)",
+                    proof.source_observation_model(),
+                    proof.target_observation_model()
+                ),
+            ));
+        }
+
+        if proof.composition_theorem_name().trim().is_empty()
+            || required_composition_theorem.trim().is_empty()
+            || proof.composition_theorem_name() != required_composition_theorem.as_str()
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_COMPOSITION_THEOREM_MISMATCH,
+                format!(
+                    "ReplayedKernelClaim composition_theorem `{}` disagrees with required `{required_composition_theorem}`",
+                    proof.composition_theorem_name()
+                ),
+            ));
+        }
+
+        if proof.assumptions() != required_assumptions.as_slice() {
+            return Err(LoaderImageError::new(
+                E_LOADER_ASSUMPTION_MISMATCH,
+                format!(
+                    "ReplayedKernelClaim assumptions disagree with ProfileEntry `{entry_symbol}`"
+                ),
+            ));
+        }
+
+        Ok(AdmittedEntry {
+            image_blake3: self.image_blake3,
+            image_generation: self.image_generation,
+            rx_range,
+            entry_vaddr: *entry_vaddr,
+            entry_symbol: entry_symbol.clone(),
+            spec_id: proof.spec_id(),
+            contract_id: proof.contract_id(),
+            abi_id: proof.abi_id(),
+            canonical_ssa_blake3: proof.canonical_ssa_blake3(),
+            impl_cert_blake3: proof.impl_cert_blake3(),
+            source_observation_model: proof.source_observation_model().to_string(),
+            target_observation_model: proof.target_observation_model().to_string(),
+            composition_theorem_name: proof.composition_theorem_name().to_string(),
+            assumptions: proof.assumptions().to_vec(),
+            release_receipt_blake3: proof.release_receipt_blake3(),
+        })
+    }
 }
 
 impl LoaderImage<DynamicCarrier> {
@@ -293,6 +1398,43 @@ impl<Mode> LoaderImage<Mode> {
 
     pub fn pt_loads(&self) -> &[PtLoadEntry] {
         &self.pt_loads
+    }
+
+    /// Borrow the exact immutable file slice backing an [`RxRange`] from this image/generation.
+    ///
+    /// Breaks the extraction-vs-admission circularity: extraction requires only a validated
+    /// `LoaderImage`, NOT an `AdmittedEntry`; replay runs over this extracted slice; admission
+    /// consumes replay.
+    pub fn rx_slice(&self, range: &RxRange) -> Result<&[u8], LoaderImageError> {
+        if range.image_blake3() != self.image_blake3
+            || range.image_generation() != self.image_generation
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_IMAGE_MISMATCH,
+                "RxRange does not belong to this LoaderImage instance/generation",
+            ));
+        }
+        let start = usize::try_from(range.file_offset()).map_err(|_| {
+            LoaderImageError::new(
+                E_LOADER_NON_FILE_BACKED_RX,
+                "RxRange file_offset exceeds usize",
+            )
+        })?;
+        let len_usize = usize::try_from(range.len()).map_err(|_| {
+            LoaderImageError::new(E_LOADER_NON_FILE_BACKED_RX, "RxRange len exceeds usize")
+        })?;
+        let end = start.checked_add(len_usize).ok_or_else(|| {
+            LoaderImageError::new(
+                E_LOADER_NON_FILE_BACKED_RX,
+                "RxRange file slice end overflowed usize",
+            )
+        })?;
+        self.bytes.get(start..end).ok_or_else(|| {
+            LoaderImageError::new(
+                E_LOADER_NON_FILE_BACKED_RX,
+                "RxRange file slice out of bounds for LoaderImage",
+            )
+        })
     }
 
     /// Resolve a non-empty, file-backed, W^X-compliant (`PF_R | PF_X`, `!PF_W`) byte range
@@ -376,58 +1518,19 @@ impl<Mode> LoaderImage<Mode> {
             range_blake3,
         })
     }
-
-    /// Admit an executable entrypoint bound to a verified [`RxRange`] from this exact image.
-    pub fn admit_entry(
-        &self,
-        rx_range: RxRange,
-        entry_vaddr: u64,
-        spec_id: [u8; 32],
-        contract_id: [u8; 32],
-        abi_id: [u8; 32],
-        impl_cert_blake3: [u8; 32],
-    ) -> Result<AdmittedEntry, LoaderImageError> {
-        if rx_range.image_blake3() != self.image_blake3
-            || rx_range.image_generation() != self.image_generation
-        {
-            return Err(LoaderImageError::new(
-                E_LOADER_IMAGE_MISMATCH,
-                "RxRange does not belong to this LoaderImage instance/generation",
-            ));
-        }
-
-        let range_end = rx_range.vaddr().checked_add(rx_range.len()).ok_or_else(|| {
-            LoaderImageError::new(
-                E_LOADER_ENTRY_OUT_OF_RANGE,
-                "RxRange vaddr + len overflowed u64",
-            )
-        })?;
-        if entry_vaddr < rx_range.vaddr() || entry_vaddr >= range_end {
-            return Err(LoaderImageError::new(
-                E_LOADER_ENTRY_OUT_OF_RANGE,
-                format!(
-                    "entry_vaddr 0x{entry_vaddr:x} lies outside RxRange [0x{:x}..0x{range_end:x})",
-                    rx_range.vaddr()
-                ),
-            ));
-        }
-
-        Ok(AdmittedEntry {
-            rx_range,
-            entry_vaddr,
-            spec_id,
-            contract_id,
-            abi_id,
-            impl_cert_blake3,
-        })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use noble_pcc_core::elf64_loader::{
-        ELF_MAGIC, ELF64_EHDR_SIZE, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_DYN, ET_EXEC, EV_CURRENT,
+        ELF64_EHDR_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_DYN, ET_EXEC,
+        EV_CURRENT, PAGE_SIZE,
+    };
+    use noble_pcc_core::pvh_pt_audit::{
+        PTE_NX, PTE_PRESENT, PTE_PS, PTE_WRITABLE, PT_NOTE, R5_BOOT_ENTRY, R5_GPU_LEN,
+        R5_GPU_VADDR, R5_GUARD_VADDR, R5_NVME_LEN, R5_NVME_VADDR, R5_PML4_VADDR, R5_RX_PAGE_COUNT,
+        XEN_ELFNOTE_PHYS32_ENTRY,
     };
 
     struct TestPhdr {
@@ -469,48 +1572,446 @@ mod tests {
         buf
     }
 
-    #[test]
-    fn valid_static_pvh_and_admit_entry() {
-        let mut elf = build_test_elf(
-            ET_EXEC,
-            &[
-                TestPhdr {
-                    p_type: PT_LOAD,
-                    p_flags: PF_R | PF_X,
-                    p_offset: 0x1000,
-                    p_vaddr: 0x10_0000,
-                    p_paddr: 0x10_0000,
-                    p_filesz: 0x100,
-                    p_memsz: 0x100,
-                },
-                TestPhdr {
-                    p_type: PT_LOAD,
-                    p_flags: PF_R | PF_W,
-                    p_offset: 0x2000,
-                    p_vaddr: 0x10_2000,
-                    p_paddr: 0x10_2000,
-                    p_filesz: 0x40,
-                    p_memsz: 0x200,
-                },
+    fn build_valid_r5_pvh_fixture(nvme_code: &[u8], gpu_code: &[u8]) -> Vec<u8> {
+        let rx_file_off = 0x1000usize;
+        let rx_size = (R5_RX_PAGE_COUNT as usize) * (PAGE_SIZE as usize);
+        let rw_vaddr = R5_PML4_VADDR;
+        let rw_file_off = rx_file_off + rx_size;
+        let rw_filesz = 6 * (PAGE_SIZE as usize);
+        let rw_memsz = 38 * (PAGE_SIZE as usize);
+        let total_len = rw_file_off + rw_filesz;
+        let note_off_in_rx = 0x0f00usize;
+        let note_file_off = rx_file_off + note_off_in_rx;
+        let note_vaddr = R5_BOOT_ENTRY + note_off_in_rx as u64;
+        let pdpt_vaddr = 0x0021_0000u64;
+        let pd_vaddr = 0x0021_1000u64;
+        let pt_vaddr = 0x0021_2000u64;
+
+        let mut elf = vec![0u8; total_len];
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELFCLASS64;
+        elf[5] = ELFDATA2LSB;
+        elf[6] = EV_CURRENT;
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        elf[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
+        elf[24..32].copy_from_slice(&R5_BOOT_ENTRY.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+        elf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+
+        // PHDR[0]: RX PT_LOAD
+        let ph0 = 64usize;
+        elf[ph0..ph0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        elf[ph0 + 4..ph0 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+        elf[ph0 + 8..ph0 + 16].copy_from_slice(&(rx_file_off as u64).to_le_bytes());
+        elf[ph0 + 16..ph0 + 24].copy_from_slice(&R5_BOOT_ENTRY.to_le_bytes());
+        elf[ph0 + 24..ph0 + 32].copy_from_slice(&R5_BOOT_ENTRY.to_le_bytes());
+        elf[ph0 + 32..ph0 + 40].copy_from_slice(&(rx_size as u64).to_le_bytes());
+        elf[ph0 + 40..ph0 + 48].copy_from_slice(&(rx_size as u64).to_le_bytes());
+        elf[ph0 + 48..ph0 + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+
+        // PHDR[1]: RW PT_LOAD
+        let ph1 = ph0 + 56;
+        elf[ph1..ph1 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        elf[ph1 + 4..ph1 + 8].copy_from_slice(&(PF_R | PF_W).to_le_bytes());
+        elf[ph1 + 8..ph1 + 16].copy_from_slice(&(rw_file_off as u64).to_le_bytes());
+        elf[ph1 + 16..ph1 + 24].copy_from_slice(&rw_vaddr.to_le_bytes());
+        elf[ph1 + 24..ph1 + 32].copy_from_slice(&rw_vaddr.to_le_bytes());
+        elf[ph1 + 32..ph1 + 40].copy_from_slice(&(rw_filesz as u64).to_le_bytes());
+        elf[ph1 + 40..ph1 + 48].copy_from_slice(&(rw_memsz as u64).to_le_bytes());
+        elf[ph1 + 48..ph1 + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+
+        // PHDR[2]: PT_NOTE (Xen PHYS32_ENTRY)
+        let ph2 = ph1 + 56;
+        elf[ph2..ph2 + 4].copy_from_slice(&PT_NOTE.to_le_bytes());
+        elf[ph2 + 4..ph2 + 8].copy_from_slice(&PF_R.to_le_bytes());
+        elf[ph2 + 8..ph2 + 16].copy_from_slice(&(note_file_off as u64).to_le_bytes());
+        elf[ph2 + 16..ph2 + 24].copy_from_slice(&note_vaddr.to_le_bytes());
+        elf[ph2 + 24..ph2 + 32].copy_from_slice(&note_vaddr.to_le_bytes());
+        elf[ph2 + 32..ph2 + 40].copy_from_slice(&20u64.to_le_bytes());
+        elf[ph2 + 40..ph2 + 48].copy_from_slice(&20u64.to_le_bytes());
+        elf[ph2 + 48..ph2 + 56].copy_from_slice(&4u64.to_le_bytes());
+
+        // Xen note payload
+        elf[note_file_off..note_file_off + 4].copy_from_slice(&4u32.to_le_bytes());
+        elf[note_file_off + 4..note_file_off + 8].copy_from_slice(&4u32.to_le_bytes());
+        elf[note_file_off + 8..note_file_off + 12]
+            .copy_from_slice(&XEN_ELFNOTE_PHYS32_ENTRY.to_le_bytes());
+        elf[note_file_off + 12..note_file_off + 16].copy_from_slice(b"Xen\0");
+        elf[note_file_off + 16..note_file_off + 20]
+            .copy_from_slice(&(R5_BOOT_ENTRY as u32).to_le_bytes());
+
+        // Place NVMe & GPU code payloads
+        let nvme_foff = rx_file_off + (R5_NVME_VADDR - R5_BOOT_ENTRY) as usize;
+        elf[nvme_foff..nvme_foff + nvme_code.len()].copy_from_slice(nvme_code);
+        let gpu_foff = rx_file_off + (R5_GPU_VADDR - R5_BOOT_ENTRY) as usize;
+        elf[gpu_foff..gpu_foff + gpu_code.len()].copy_from_slice(gpu_code);
+
+        // 4-level page tables
+        elf[rw_file_off..rw_file_off + 8]
+            .copy_from_slice(&(pdpt_vaddr | PTE_PRESENT | PTE_WRITABLE).to_le_bytes());
+        let pdpt_foff = rw_file_off + PAGE_SIZE as usize;
+        elf[pdpt_foff..pdpt_foff + 8]
+            .copy_from_slice(&(pd_vaddr | PTE_PRESENT | PTE_WRITABLE).to_le_bytes());
+        let pd_foff = rw_file_off + 2 * PAGE_SIZE as usize;
+        elf[pd_foff..pd_foff + 8]
+            .copy_from_slice(&(PTE_PRESENT | PTE_WRITABLE | PTE_PS | PTE_NX).to_le_bytes());
+        elf[pd_foff + 8..pd_foff + 16]
+            .copy_from_slice(&(pt_vaddr | PTE_PRESENT | PTE_WRITABLE).to_le_bytes());
+        let pt_foff = rw_file_off + 3 * PAGE_SIZE as usize;
+        for i in 0..15usize {
+            let pa = R5_BOOT_ENTRY + (i as u64) * PAGE_SIZE;
+            elf[pt_foff + i * 8..pt_foff + i * 8 + 8]
+                .copy_from_slice(&(pa | PTE_PRESENT).to_le_bytes());
+        }
+        for i in 15..48usize {
+            let pa = R5_BOOT_ENTRY + (i as u64) * PAGE_SIZE;
+            elf[pt_foff + i * 8..pt_foff + i * 8 + 8]
+                .copy_from_slice(&(pa | PTE_PRESENT | PTE_WRITABLE | PTE_NX).to_le_bytes());
+        }
+        // PT[48] = 0 (unmapped guard page 0x0023_0000)
+        for i in 49..53usize {
+            let pa = R5_BOOT_ENTRY + (i as u64) * PAGE_SIZE;
+            elf[pt_foff + i * 8..pt_foff + i * 8 + 8]
+                .copy_from_slice(&(pa | PTE_PRESENT | PTE_WRITABLE | PTE_NX).to_le_bytes());
+        }
+        elf
+    }
+
+    fn make_nvme_requirement(artifact_b3: [u8; 32]) -> ProfileEntry {
+        ProfileEntry {
+            entry_symbol: "os_nvme_queue_exec".to_string(),
+            entry_vaddr: R5_NVME_VADDR,
+            expected_len: R5_NVME_LEN,
+            expected_spec_id: [0x11; 32],
+            expected_contract_id: [0x22; 32],
+            expected_abi_id: [0x33; 32],
+            expected_canonical_ssa_blake3: [0x44; 32],
+            expected_artifact_blake3: Some(artifact_b3),
+            required_source_observation_model: "noble-storeworld-ssa".to_string(),
+            required_target_observation_model: "x86_64-sysv-pvh".to_string(),
+            required_composition_theorem: "consumer_sw_pcc_sound_connected_e2e".to_string(),
+            required_assumptions: vec![
+                "single-core-if=0".to_string(),
+                "wx-4kib-pvh-loader".to_string(),
             ],
-            0x3000,
-        );
-        elf[0x1000..0x1004].copy_from_slice(&[0x48, 0x31, 0xC0, 0xC3]);
+            connected_proof_available: true,
+            missing_obligation_reason: None,
+        }
+    }
+
+    fn make_test_replayed_claim(
+        req: &ProfileEntry,
+        artifact_b3: [u8; 32],
+        slot_vaddr: Option<u64>,
+    ) -> ReplayedKernelClaim {
+        ReplayedKernelClaim::for_unit_test(
+            artifact_b3,
+            [0x77; 32],
+            [0x88; 32],
+            ReplayedClaimBinding {
+                entry_symbol: req.entry_symbol.clone(),
+                slot_vaddr,
+                spec_id: req.expected_spec_id,
+                contract_id: req.expected_contract_id,
+                abi_id: req.expected_abi_id,
+                canonical_ssa_blake3: req.expected_canonical_ssa_blake3,
+                source_observation_model: req.required_source_observation_model.clone(),
+                target_observation_model: req.required_target_observation_model.clone(),
+                composition_theorem_name: req.required_composition_theorem.clone(),
+                assumptions: req.required_assumptions.clone(),
+            },
+        )
+        .expect("valid test replayed claim")
+    }
+
+    #[test]
+    fn valid_r5_static_pvh_boot_audit_admit_entry_and_admitted_os_image() {
+        let nvme_code = vec![0x90u8; R5_NVME_LEN as usize];
+        let gpu_code = vec![0xC3u8; R5_GPU_LEN as usize];
+        let elf = build_valid_r5_pvh_fixture(&nvme_code, &gpu_code);
+        let nvme_b3 = *blake3::hash(&nvme_code).as_bytes();
 
         let img = LoaderImage::<StaticPvh>::from_bytes(elf, 1).expect("valid StaticPvh");
-        let rx = img.rx_range(0x10_0000, 4).expect("valid RX range");
-        assert_eq!(rx.file_offset(), 0x1000);
-        assert_eq!(rx.len(), 4);
-        assert_eq!(
-            rx.range_blake3(),
-            *blake3::hash(&[0x48, 0x31, 0xC0, 0xC3]).as_bytes()
-        );
+        let facts = img.audit_r5_boot().expect("Verus R5 boot audit must pass");
+        assert_eq!(facts.boot_entry_vaddr, R5_BOOT_ENTRY);
+        assert_eq!(facts.pml4_vaddr, R5_PML4_VADDR);
+        assert_eq!(facts.guard_vaddr, R5_GUARD_VADDR);
+        assert!(facts.initial_embedded_mappings_only);
 
-        let entry = img
-            .admit_entry(rx, 0x10_0000, [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32])
-            .expect("admit entry");
-        assert_eq!(entry.entry_vaddr(), 0x10_0000);
-        assert_eq!(entry.rx_range().range_blake3(), rx.range_blake3());
+        let boot_audit = img
+            .audit_r5_boot_bound()
+            .expect("bound Verus R5 boot audit");
+        let req = make_nvme_requirement(nvme_b3);
+        let proof = make_test_replayed_claim(&req, nvme_b3, Some(R5_NVME_VADDR));
+        let admitted = img
+            .admit_entry(&req, &proof)
+            .expect("policy-bound admit_entry must pass");
+        assert_eq!(admitted.entry_vaddr(), R5_NVME_VADDR);
+        assert_eq!(admitted.image_blake3(), img.image_blake3());
+        assert_eq!(admitted.image_generation(), 1);
+        assert_eq!(admitted.rx_range().range_blake3(), nvme_b3);
+
+        let total_rx = R5_RX_PAGE_COUNT * PAGE_SIZE;
+        let expected_uncovered = total_rx - R5_NVME_LEN;
+        let os_img = AdmittedOsImage::admit_static_pvh(
+            &img,
+            &StaticPvhProfileContract {
+                profile_name: "r5-hw-nvme-connected",
+                expected_boot_entry_vaddr: R5_BOOT_ENTRY,
+                expected_pml4_vaddr: R5_PML4_VADDR,
+                expected_guard_vaddr: R5_GUARD_VADDR,
+                max_unverified_rx_bytes: expected_uncovered,
+                required_entries: std::slice::from_ref(&req),
+            },
+            boot_audit,
+            vec![admitted],
+        )
+        .expect("AdmittedOsImage must pass at exact ceiling");
+        assert_eq!(os_img.total_exec_rx_bytes(), total_rx);
+        assert_eq!(os_img.admitted_rx_union_bytes(), R5_NVME_LEN);
+        assert_eq!(os_img.unverified_rx_bytes(), expected_uncovered);
+
+        // rel32 call target resolution in VA space -> exact file offset through same LoaderImage
+        let (target_va, target_foff) = img
+            .resolve_rel32_call_target(VirtAddr(R5_BOOT_ENTRY + 0x100), 0x0000_cf00)
+            .expect("rel32 targeting NVMe entry must resolve");
+        assert_eq!(target_va, VirtAddr(R5_NVME_VADDR));
+        assert_eq!(target_foff, FileOffset(0x1000 + (R5_NVME_VADDR - R5_BOOT_ENTRY)));
+    }
+
+    #[test]
+    fn kill_wrong_symbol_at_identical_bytes_denied() {
+        let nvme_code = vec![0x90u8; R5_NVME_LEN as usize];
+        let gpu_code = vec![0xC3u8; R5_GPU_LEN as usize];
+        let elf = build_valid_r5_pvh_fixture(&nvme_code, &gpu_code);
+        let nvme_b3 = *blake3::hash(&nvme_code).as_bytes();
+        let img = LoaderImage::<StaticPvh>::from_bytes(elf, 1).unwrap();
+
+        let req = make_nvme_requirement(nvme_b3);
+        let mut wrong_sym_req = req.clone();
+        wrong_sym_req.entry_symbol = "os_evil_impostor_exec".to_string();
+        let proof_wrong_sym = make_test_replayed_claim(&wrong_sym_req, nvme_b3, Some(R5_NVME_VADDR));
+
+        let err = img
+            .admit_entry(&req, &proof_wrong_sym)
+            .expect_err("wrong symbol at identical bytes MUST fail closed");
+        assert_eq!(err.code, E_LOADER_ENTRY_SYMBOL_MISMATCH);
+    }
+
+    #[test]
+    fn kill_right_proof_for_wrong_slot_denied() {
+        // Case A: distinct bytes in GPU slot -> NVMe proof cannot admit GPU slot.
+        let nvme_code = vec![0x90u8; R5_NVME_LEN as usize];
+        let gpu_code = vec![0xC3u8; R5_GPU_LEN as usize];
+        let elf = build_valid_r5_pvh_fixture(&nvme_code, &gpu_code);
+        let nvme_b3 = *blake3::hash(&nvme_code).as_bytes();
+        let img = LoaderImage::<StaticPvh>::from_bytes(elf, 1).unwrap();
+
+        let mut gpu_slot_req = make_nvme_requirement(nvme_b3);
+        gpu_slot_req.entry_vaddr = R5_GPU_VADDR;
+        gpu_slot_req.expected_artifact_blake3 = None;
+        let nvme_proof = make_test_replayed_claim(&make_nvme_requirement(nvme_b3), nvme_b3, None);
+
+        let err_bytes = img
+            .admit_entry(&gpu_slot_req, &nvme_proof)
+            .expect_err("right proof for wrong slot (different bytes) MUST fail closed");
+        assert_eq!(err_bytes.code, E_LOADER_PROOF_ARTIFACT_MISMATCH);
+
+        // Case B: even if BOTH slots contain identical bytes, a proof bound to slot 0x0020d000
+        // MUST be denied when applied to slot 0x0020e000!
+        let identical = vec![0x90u8; R5_GPU_LEN as usize];
+        let elf_dup = build_valid_r5_pvh_fixture(&identical[..R5_NVME_LEN as usize], &identical);
+        let dup_b3 = *blake3::hash(&identical[..R5_NVME_LEN as usize]).as_bytes();
+        let img_dup = LoaderImage::<StaticPvh>::from_bytes(elf_dup, 1).unwrap();
+
+        let slot_bound_proof =
+            make_test_replayed_claim(&make_nvme_requirement(dup_b3), dup_b3, Some(R5_NVME_VADDR));
+        let err_slot = img_dup
+            .admit_entry(&gpu_slot_req, &slot_bound_proof)
+            .expect_err("slot-bound proof for another slot MUST fail closed even on identical bytes");
+        assert_eq!(err_slot.code, E_LOADER_SLOT_VADDR_MISMATCH);
+    }
+
+    #[test]
+    fn kill_wrong_image_or_generation_denied() {
+        let nvme_code = vec![0x90u8; R5_NVME_LEN as usize];
+        let gpu_code = vec![0xC3u8; R5_GPU_LEN as usize];
+        let elf = build_valid_r5_pvh_fixture(&nvme_code, &gpu_code);
+        let nvme_b3 = *blake3::hash(&nvme_code).as_bytes();
+
+        let img_gen1 = LoaderImage::<StaticPvh>::from_bytes(elf.clone(), 1).unwrap();
+        let img_gen2 = LoaderImage::<StaticPvh>::from_bytes(elf, 2).unwrap();
+
+        let boot_gen1 = img_gen1.audit_r5_boot_bound().unwrap();
+        let boot_gen2 = img_gen2.audit_r5_boot_bound().unwrap();
+        let req = make_nvme_requirement(nvme_b3);
+        let proof = make_test_replayed_claim(&req, nvme_b3, Some(R5_NVME_VADDR));
+        let entry_gen1 = img_gen1.admit_entry(&req, &proof).unwrap();
+        let entry_gen2 = img_gen2.admit_entry(&req, &proof).unwrap();
+
+        let contract = StaticPvhProfileContract {
+            profile_name: "r5-hw-nvme-connected",
+            expected_boot_entry_vaddr: R5_BOOT_ENTRY,
+            expected_pml4_vaddr: R5_PML4_VADDR,
+            expected_guard_vaddr: R5_GUARD_VADDR,
+            max_unverified_rx_bytes: R5_RX_PAGE_COUNT * PAGE_SIZE - R5_NVME_LEN,
+            required_entries: std::slice::from_ref(&req),
+        };
+
+        // Cross-generation boot_audit -> E_LOADER_IMAGE_MISMATCH
+        let err_boot = AdmittedOsImage::admit_static_pvh(&img_gen2, &contract, boot_gen1, vec![entry_gen2])
+            .expect_err("wrong generation boot audit MUST fail closed");
+        assert_eq!(err_boot.code, E_LOADER_IMAGE_MISMATCH);
+
+        // Cross-generation AdmittedEntry -> E_LOADER_IMAGE_MISMATCH
+        let err_entry = AdmittedOsImage::admit_static_pvh(&img_gen2, &contract, boot_gen2, vec![entry_gen1])
+            .expect_err("wrong generation AdmittedEntry MUST fail closed");
+        assert_eq!(err_entry.code, E_LOADER_IMAGE_MISMATCH);
+
+        // Distinct image bytes at SAME generation -> E_LOADER_IMAGE_MISMATCH
+        let mut alt_nvme = nvme_code;
+        alt_nvme[0] ^= 0xFF;
+        let alt_elf = build_valid_r5_pvh_fixture(&alt_nvme, &gpu_code);
+        let alt_img = LoaderImage::<StaticPvh>::from_bytes(alt_elf, 1).unwrap();
+        let alt_boot = alt_img.audit_r5_boot_bound().unwrap();
+        let err_cross_img =
+            AdmittedOsImage::admit_static_pvh(&alt_img, &contract, alt_boot, vec![img_gen1.admit_entry(&req, &proof).unwrap()])
+                .expect_err("AdmittedEntry from distinct image bytes MUST fail closed");
+        assert_eq!(err_cross_img.code, E_LOADER_IMAGE_MISMATCH);
+    }
+
+    #[test]
+    fn kill_declarative_and_receipt_only_cannot_construct_replayed_claim() {
+        // 1. Empty composition theorem, empty observation model, or zero SSA hash MUST fail closed.
+        let base_req = make_nvme_requirement([0x55; 32]);
+        let bad_empty_thm = ReplayedKernelClaim::for_unit_test(
+            [0x55; 32],
+            [0x77; 32],
+            [0x88; 32],
+            ReplayedClaimBinding {
+                entry_symbol: base_req.entry_symbol.clone(),
+                slot_vaddr: Some(R5_NVME_VADDR),
+                spec_id: base_req.expected_spec_id,
+                contract_id: base_req.expected_contract_id,
+                abi_id: base_req.expected_abi_id,
+                canonical_ssa_blake3: base_req.expected_canonical_ssa_blake3,
+                source_observation_model: "noble-storeworld-ssa".to_string(),
+                target_observation_model: "x86_64-sysv-pvh".to_string(),
+                composition_theorem_name: "   ".to_string(),
+                assumptions: base_req.required_assumptions.clone(),
+            },
+        )
+        .expect_err("empty composition_theorem_name MUST fail closed");
+        assert_eq!(bad_empty_thm.code, E_LOADER_INVALID_REPLAYED_CLAIM);
+
+        let bad_zero_ssa = ReplayedKernelClaim::for_unit_test(
+            [0x55; 32],
+            [0x77; 32],
+            [0x88; 32],
+            ReplayedClaimBinding {
+                entry_symbol: base_req.entry_symbol.clone(),
+                slot_vaddr: Some(R5_NVME_VADDR),
+                spec_id: base_req.expected_spec_id,
+                contract_id: base_req.expected_contract_id,
+                abi_id: base_req.expected_abi_id,
+                canonical_ssa_blake3: [0u8; 32],
+                source_observation_model: "noble-storeworld-ssa".to_string(),
+                target_observation_model: "x86_64-sysv-pvh".to_string(),
+                composition_theorem_name: "consumer_sw_pcc_sound_connected_e2e".to_string(),
+                assumptions: base_req.required_assumptions.clone(),
+            },
+        )
+        .expect_err("zero canonical_ssa_blake3 MUST fail closed");
+        assert_eq!(bad_zero_ssa.code, E_LOADER_INVALID_REPLAYED_CLAIM);
+
+        // 2. Verify none of the sealed TCB types derive serde::Deserialize in source.
+        let src = include_str!("loader_image.rs");
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("#[derive(") {
+                assert!(
+                    !trimmed.contains("Deserialize"),
+                    "loader_image.rs MUST NEVER derive Deserialize on sealed TCB types: {trimmed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kill_excess_uncovered_rx_bytes_and_missing_required_kernel_denied() {
+        let nvme_code = vec![0x90u8; R5_NVME_LEN as usize];
+        let gpu_code = vec![0xC3u8; R5_GPU_LEN as usize];
+        let elf = build_valid_r5_pvh_fixture(&nvme_code, &gpu_code);
+        let nvme_b3 = *blake3::hash(&nvme_code).as_bytes();
+        let img = LoaderImage::<StaticPvh>::from_bytes(elf, 1).unwrap();
+        let boot_audit = img.audit_r5_boot_bound().unwrap();
+        let req = make_nvme_requirement(nvme_b3);
+        let proof = make_test_replayed_claim(&req, nvme_b3, Some(R5_NVME_VADDR));
+        let admitted = img.admit_entry(&req, &proof).unwrap();
+
+        // Ceiling tightened by 1 byte -> E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED
+        let too_tight = R5_RX_PAGE_COUNT * PAGE_SIZE - R5_NVME_LEN - 1;
+        let err_ceil = AdmittedOsImage::admit_static_pvh(
+            &img,
+            &StaticPvhProfileContract {
+                profile_name: "r5-hw-nvme-connected",
+                expected_boot_entry_vaddr: R5_BOOT_ENTRY,
+                expected_pml4_vaddr: R5_PML4_VADDR,
+                expected_guard_vaddr: R5_GUARD_VADDR,
+                max_unverified_rx_bytes: too_tight,
+                required_entries: std::slice::from_ref(&req),
+            },
+            boot_audit,
+            vec![admitted.clone()],
+        )
+        .expect_err("excess uncovered RX bytes MUST fail closed");
+        assert_eq!(err_ceil.code, E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED);
+
+        // Missing required kernel -> E_PROFILE_MISSING_CONNECTED_OBLIGATION
+        let mut gpu_req = req.clone();
+        gpu_req.entry_symbol = "os_gpu_compositor_exec".to_string();
+        gpu_req.entry_vaddr = R5_GPU_VADDR;
+        gpu_req.expected_len = R5_GPU_LEN;
+        gpu_req.connected_proof_available = false;
+        gpu_req.missing_obligation_reason = Some("missing GPU connected proof".to_string());
+        let both = [req, gpu_req];
+        let err_missing = AdmittedOsImage::admit_static_pvh(
+            &img,
+            &StaticPvhProfileContract {
+                profile_name: "r5-hw-full",
+                expected_boot_entry_vaddr: R5_BOOT_ENTRY,
+                expected_pml4_vaddr: R5_PML4_VADDR,
+                expected_guard_vaddr: R5_GUARD_VADDR,
+                max_unverified_rx_bytes: R5_RX_PAGE_COUNT * PAGE_SIZE,
+                required_entries: &both,
+            },
+            boot_audit,
+            vec![admitted],
+        )
+        .expect_err("missing required GPU connected obligation MUST fail closed");
+        assert_eq!(err_missing.code, E_PROFILE_MISSING_CONNECTED_OBLIGATION);
+    }
+
+    #[test]
+    fn kill_tampered_r5_guard_page_rejected_by_verus_boot_audit() {
+        let nvme_code = vec![0x90u8; R5_NVME_LEN as usize];
+        let gpu_code = vec![0xC3u8; R5_GPU_LEN as usize];
+        let mut elf = build_valid_r5_pvh_fixture(&nvme_code, &gpu_code);
+        // Map guard page PT[48] -> Verus audit_r5_boot_image MUST reject!
+        let rw_file_off = 0x1000 + (R5_RX_PAGE_COUNT as usize) * (PAGE_SIZE as usize);
+        let pt_foff = rw_file_off + 3 * (PAGE_SIZE as usize);
+        let guard_pte = R5_GUARD_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_NX;
+        elf[pt_foff + 48 * 8..pt_foff + 48 * 8 + 8].copy_from_slice(&guard_pte.to_le_bytes());
+
+        let img = LoaderImage::<StaticPvh>::from_bytes(elf, 1).unwrap();
+        let err = img
+            .audit_r5_boot()
+            .expect_err("mapped guard page MUST fail Verus boot audit");
+        assert_eq!(err.code, E_LOADER_R5_BOOT_AUDIT);
+        assert!(err.message.contains("GuardPageMapped"));
     }
 
     #[test]
@@ -610,40 +2111,9 @@ mod tests {
             0x2000,
         );
         let img = LoaderImage::<StaticPvh>::from_bytes(elf, 1).expect("valid image");
-        // Strictly within p_filesz succeeds.
         assert!(img.rx_range(0x10_0000, 0x40).is_ok());
-        // Extending 1 byte into zero-filled p_memsz beyond p_filesz MUST fail closed.
         let err = img.rx_range(0x10_0000, 0x41).unwrap_err();
         assert_eq!(err.code, E_LOADER_NON_FILE_BACKED_RX);
-    }
-
-    #[test]
-    fn cross_image_rx_range_rejected_when_admitting_entry() {
-        let mut elf_a = build_test_elf(
-            ET_EXEC,
-            &[TestPhdr {
-                p_type: PT_LOAD,
-                p_flags: PF_R | PF_X,
-                p_offset: 0x1000,
-                p_vaddr: 0x10_0000,
-                p_paddr: 0x10_0000,
-                p_filesz: 0x40,
-                p_memsz: 0x40,
-            }],
-            0x2000,
-        );
-        let mut elf_b = elf_a.clone();
-        elf_a[0x1000] = 0xC3;
-        elf_b[0x1000] = 0x90;
-
-        let img_a = LoaderImage::<StaticPvh>::from_bytes(elf_a, 1).unwrap();
-        let img_b = LoaderImage::<StaticPvh>::from_bytes(elf_b, 1).unwrap();
-        let rx_a = img_a.rx_range(0x10_0000, 4).unwrap();
-
-        let err = img_b
-            .admit_entry(rx_a, 0x10_0000, [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32])
-            .unwrap_err();
-        assert_eq!(err.code, E_LOADER_IMAGE_MISMATCH);
     }
 
     #[test]
