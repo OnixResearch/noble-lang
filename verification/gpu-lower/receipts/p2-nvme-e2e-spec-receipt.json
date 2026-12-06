@@ -1,0 +1,87 @@
+{
+  "milestone": "P2-NVME-E2E-SPEC",
+  "title": "Frozen Independent NVMe 1.4 Transition Spec Joined With Final PVH-ELF Loaded os_nvme_queue_exec Byte Refinement",
+  "status": "verified",
+  "dual_kernel_spec_verified": true,
+  "dual_kernel_byte_refinement_verified": true,
+  "final_elf_loader_view_joined": true,
+  "spec_relpath": "verification/gpu-lower/proofs/NobleNvmeTransitionSpec.lean",
+  "spec_sha256": "b99a217ac06d328c72f83aeb2f11aeab46c49e5dfabdbbffb1593c3bb10992cc",
+  "ssa_relpath": "kernels/os/os_nvme_queue.nssa",
+  "canonical_ssa_blake3": "2d959111ddee38ad8775ae533dc5d61a453de1d99e3e48aa1310df1704667698",
+  "certified_code_blake3": "b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c",
+  "certified_code_sha256": "db69bbb222b97d4d044ea98bfc01fc68e24cc2f5daff561d006167051cbd217e",
+  "final_pvh_elf_size_bytes": 90112,
+  "final_pvh_elf_sha256": "47ae408cb2573d7e0802433e658c4d676032441278cf1c3e99d880e56b2e83b6",
+  "final_pvh_elf_blake3": "a8af80cd6bb824f78cf5fabb7c1c031972db068698029b6a7d5bf37880000243",
+  "loaded_rx_vaddr": "0x0020d000",
+  "loaded_rx_len": 3433,
+  "loaded_rx_pt_load_index": 0,
+  "loaded_rx_zero_wx_segments": true,
+  "stage1_independent_spec": {
+    "verified": true,
+    "spec_relpath": "verification/gpu-lower/proofs/NobleNvmeTransitionSpec.lean",
+    "spec_sha256": "b99a217ac06d328c72f83aeb2f11aeab46c49e5dfabdbbffb1593c3bb10992cc",
+    "line_count": 440,
+    "exported_theorem_count": 12,
+    "exported_theorems": [
+      "NobleNvmeTransitionSpec.nvme_init_satisfies_inv",
+      "NobleNvmeTransitionSpec.nvme_step_preserves_inv",
+      "NobleNvmeTransitionSpec.nvme_trace_preserves_inv",
+      "NobleNvmeTransitionSpec.nvme_submit_full_rejects_no_overwrite",
+      "NobleNvmeTransitionSpec.nvme_submit_invalid_rejects_no_overwrite",
+      "NobleNvmeTransitionSpec.nvme_poll_error_cqe_advances_and_never_strands",
+      "NobleNvmeTransitionSpec.nvme_poll_stale_phase_noop",
+      "NobleNvmeTransitionSpec.nvme_wraparound_flips_phase_exact",
+      "NobleNvmeTransitionSpec.nvme_word_codec_roundtrip",
+      "NobleNvmeTransitionSpec.nvme_storeworld_bridge_full_reject",
+      "NobleNvmeTransitionSpec.nvme_storeworld_bridge_error_poll",
+      "NobleNvmeTransitionSpec.nvme_storeworld_bridge_stale_poll"
+    ],
+    "sorry_count": 0,
+    "lean_warnings": 0,
+    "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "lean_compile_ms": 422.147,
+    "nanoda_passed": true,
+    "nanoda_ms": 131.81,
+    "nanoda_declarations_checked": 1650,
+    "nanoda_stack_size_bytes": 8388608,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 39773.305,
+    "wall_ms": 40903.373
+  },
+  "stage2_byte_refinement": {
+    "linked_text_len": 3433,
+    "static_stack_bound_bytes": 856,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "lean_ms": 6206,
+    "nanoda_ms": 6389,
+    "leanchecker_paranoid_ms": 248198
+  },
+  "stage4_neg_control_and_live_zen5": {
+    "tamper_negative_control_error_code": "E_NVME_E2E_ELF_BYTE_MISMATCH",
+    "live_zen5_cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "full_sq_reject_rc": -97,
+    "full_sq_zero_mutation": true,
+    "stale_phase_rc": 1,
+    "stale_phase_zero_mutation": true,
+    "error_cqe_rc": -96,
+    "error_cqe_drained_count": 16,
+    "error_cqe_phase_wraparounds": 1
+  },
+  "residual_assumptions": [
+    "NVMe controller compliance: device only posts phase-matching CQEs for previously submitted commands and does not corrupt host-owned header or SQE memory.",
+    "No liveness claim: specification proves safety (no full-queue overwrite, no stranded error CQE, exact phase wraparound, invariant preservation) rather than eventual device completion.",
+    "Single-core poll-mode execution (IF=0): os_nvme_queue_exec runs atomically with respect to host callers on %nvme and %io.",
+    "Hardware/VMM trust: x86-64 CPU execution semantics, PVH ELF64 loader, and W^X page-table enforcement."
+  ],
+  "total_wall_ms": 586283.219
+}
