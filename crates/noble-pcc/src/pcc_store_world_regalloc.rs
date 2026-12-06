@@ -51,12 +51,12 @@ use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccElfError};
 use crate::pcc_elf::{
     apply_scrubbed_lean_env_with_paths, extract_elf_dynamic_symbol_text_loader_view_only,
     resolve_and_verify_independent_kernel_tools, LeanTrustOptions, MAX_PCC_LINKED_TEXT_BYTES,
-    PINNED_LEAN_435_BINARY_SHA256,
 };
 use crate::pcc_linked::validate_leanchecker_paranoid_output;
-use crate::release::check::{BoundObligation, DevDiagnostic, ReleaseChecker};
+use crate::release::check::{classify_trust_model, BoundObligation, DevDiagnostic, ReleaseChecker};
 use crate::release::custody::{
     ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin,
+    LEGACY_DUAL_KERNEL_TRUST_MODEL, RELEASE_TRUST_MODEL,
 };
 use crate::release::receipt::ReleaseReceipt;
 
@@ -1917,39 +1917,22 @@ fn run_regalloc_independent_kernel(
 }
 
 /// Compute honest `trust_model` label: ANY explicit tool/shared-library hash override or
-/// unpinned opt-in downgrades to `"unpinned-dev"`.
+/// unpinned opt-in downgrades to `"unpinned-dev"`. Routed through the single release authority
+/// `crate::release::check::classify_trust_model`.
 pub fn compute_regalloc_trust_model(
     independent_kernel: bool,
     semantics_pinned: bool,
     trust: &LeanTrustOptions,
     lean_binary_sha256: &str,
 ) -> String {
-    // Exhaustive destructuring of `LeanTrustOptions`: ZERO `..` wildcards!
-    let LeanTrustOptions {
-        ref expected_lean_sha256,
-        ref expected_libleanshared_sha256,
-        allow_unpinned_lean,
-        allow_unpinned_semantics,
-        expected_source_closure: _,
-        expected_olean_blake3: _,
-        require_pinned_oleans: _,
-        allow_unpinned_base_cache,
-    } = *trust;
-
-    let is_pinned_release = !allow_unpinned_lean
-        && !allow_unpinned_semantics
-        && !allow_unpinned_base_cache
-        && expected_lean_sha256.is_none()
-        && expected_libleanshared_sha256.is_none()
-        && semantics_pinned
-        && lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256;
-    if !is_pinned_release {
-        "unpinned-dev".to_string()
-    } else if independent_kernel {
-        "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string()
-    } else {
-        "lean4.35-only".to_string()
-    }
+    classify_trust_model(
+        independent_kernel,
+        semantics_pinned,
+        true,
+        true,
+        trust,
+        lean_binary_sha256,
+    )
 }
 
 /// Public entry point for `noble-pcc verify-store-world-regalloc-pcc`.
@@ -2272,7 +2255,9 @@ pub fn run_verify_store_world_regalloc_pcc(
         trust,
         &lean_binary_sha256,
     );
-    let diag_trust = if raw_diag_trust == crate::release::custody::RELEASE_TRUST_MODEL {
+    let diag_trust = if raw_diag_trust == RELEASE_TRUST_MODEL
+        || raw_diag_trust == LEGACY_DUAL_KERNEL_TRUST_MODEL
+    {
         "unpinned-dev".to_string()
     } else {
         raw_diag_trust
@@ -2317,6 +2302,7 @@ pub fn run_verify_store_world_regalloc_pcc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pcc_elf::PINNED_LEAN_435_BINARY_SHA256;
 
     #[test]
     fn regalloc_semantics_blake3_matches_compiled_pin() {
@@ -2514,7 +2500,7 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
         let pinned_sha = PINNED_LEAN_435_BINARY_SHA256;
         assert_eq!(
             compute_regalloc_trust_model(true, true, &LeanTrustOptions::default(), pinned_sha),
-            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+            RELEASE_TRUST_MODEL
         );
         let with_lean_override = LeanTrustOptions {
             expected_lean_sha256: Some(pinned_sha.to_string()),

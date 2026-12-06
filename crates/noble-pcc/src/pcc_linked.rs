@@ -68,7 +68,8 @@ use crate::release::check::{
     LinkedObligationInput, ReleaseChecker,
 };
 use crate::release::custody::{
-    ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin, RELEASE_TRUST_MODEL,
+    ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin,
+    LEGACY_DUAL_KERNEL_TRUST_MODEL, RELEASE_TRUST_MODEL,
 };
 use crate::release::receipt::ReleaseReceipt;
 
@@ -1639,12 +1640,13 @@ pub fn verify_and_read_certified_callee_olean_binding_with_trust(
         ));
     }
     if !(trust.allow_unpinned_semantics || trust.allow_unpinned_lean)
-        && rec.trust_model != "lean4.35+nanoda-8MB+leanchecker-paranoid"
+        && rec.trust_model != RELEASE_TRUST_MODEL
+        && rec.trust_model != LEGACY_DUAL_KERNEL_TRUST_MODEL
     {
         return Err(PccElfError::new(
             "E_PCC_UNPINNED_CALLEE_STORE_ENTRY",
             format!(
-                "certified callee `{}` has non-pinned trust_model `{}` (strict mode requires `lean4.35+nanoda-8MB+leanchecker-paranoid`; pass --allow-unpinned-semantics/--allow-unpinned-lean only for unpinned-dev runs)",
+                "certified callee `{}` has non-pinned trust_model `{}` (strict mode requires `{RELEASE_TRUST_MODEL}` or historical `{LEGACY_DUAL_KERNEL_TRUST_MODEL}`; pass --allow-unpinned-semantics/--allow-unpinned-lean only for unpinned-dev runs)",
                 rec.canonical_name, rec.trust_model
             ),
         ));
@@ -6537,7 +6539,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
         );
         assert_eq!(
             compute_linked_trust_model(true, true, &strict, PINNED_LEAN_435_BINARY_SHA256),
-            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+            RELEASE_TRUST_MODEL
         );
         assert_eq!(
             compute_linked_trust_model(true, false, &dev_sem, PINNED_LEAN_435_BINARY_SHA256),
@@ -6607,7 +6609,7 @@ fn mid_demo(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
                 &LeanTrustOptions::default(),
                 PINNED_LEAN_435_BINARY_SHA256
             ),
-            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+            RELEASE_TRUST_MODEL
         );
         validate_register_store_gate(Some(store), true, false, None, &LeanTrustOptions::default())
             .expect("default pinned trust passes register gate");
@@ -7317,7 +7319,31 @@ fn mid_p11(buf.u8 %buf, %n: i64) -> i64 {
             parsed.depth, binding.binding_blake3
         );
         verify_certified_callee_olean_binding(&rec, &semantics_blake3)
-            .expect("canonical record passes");
+            .expect("historical dual-kernel record passes preserving dual label");
+        assert_eq!(rec.trust_model, LEGACY_DUAL_KERNEL_TRUST_MODEL);
+
+        // Newly registered triple-kernel (`RELEASE_TRUST_MODEL`) record also passes strict loader!
+        let triple_dir = sandbox.cwd.join("triple_rec");
+        fs::create_dir_all(&triple_dir).expect("mkdir triple_rec");
+        fs::write(triple_dir.join(format!("{mod_name}.olean")), olean_bytes)
+            .expect("write triple olean");
+        let mut triple_rec = rec.clone();
+        triple_rec.trust_model = RELEASE_TRUST_MODEL.to_string();
+        if let CalleeOrigin::CertifiedCaller {
+            ref mut olean_dir, ..
+        } = triple_rec.origin
+        {
+            *olean_dir = Some(triple_dir.display().to_string());
+        }
+        let triple_binding =
+            write_callee_olean_binding(&triple_dir, &triple_rec, &olean_hash, &semantics_blake3)
+                .expect("write triple binding");
+        triple_rec.precond_summary = format!(
+            "EntryExtentPre(depth={};binding={})",
+            parsed.depth, triple_binding.binding_blake3
+        );
+        verify_certified_callee_olean_binding(&triple_rec, &semantics_blake3)
+            .expect("triple-kernel RELEASE_TRUST_MODEL record passes strict loader");
 
         // 1. Mutating `lean_resource_theorem` changes contract digest AND rejects fail-closed!
         let mut bad_res = rec.clone();

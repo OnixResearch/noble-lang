@@ -73,7 +73,8 @@ use crate::release::check::{
     ReleaseChecker, StoreWorldBuiltinObligationInput, StoreWorldSsaObligationInput,
 };
 use crate::release::custody::{
-    ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin, RELEASE_TRUST_MODEL,
+    ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin,
+    LEGACY_DUAL_KERNEL_TRUST_MODEL, RELEASE_TRUST_MODEL,
 };
 use crate::release::receipt::ReleaseReceipt;
 
@@ -2189,12 +2190,13 @@ pub fn verify_and_read_sw_callee_olean_binding_with_trust(
         ));
     }
     if !(trust.allow_unpinned_semantics || trust.allow_unpinned_lean)
-        && rec.trust_model != "lean4.35+nanoda-8MB+leanchecker-paranoid"
+        && rec.trust_model != RELEASE_TRUST_MODEL
+        && rec.trust_model != LEGACY_DUAL_KERNEL_TRUST_MODEL
     {
         return Err(PccElfError::new(
             "E_PCC_UNPINNED_CALLEE_STORE_ENTRY",
             format!(
-                "StoreWorld callee `{}` has non-pinned trust_model `{}` (strict mode requires `lean4.35+nanoda-8MB+leanchecker-paranoid`)",
+                "StoreWorld callee `{}` has non-pinned trust_model `{}` (strict mode requires `{RELEASE_TRUST_MODEL}` or historical `{LEGACY_DUAL_KERNEL_TRUST_MODEL}`)",
                 rec.canonical_name, rec.trust_model
             ),
         ));
@@ -8264,7 +8266,7 @@ mod tests {
         );
         assert_eq!(
             compute_store_world_trust_model(true, true, &strict, PINNED_LEAN_435_BINARY_SHA256),
-            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+            RELEASE_TRUST_MODEL
         );
         assert_eq!(
             compute_store_world_trust_model(true, false, &dev_sem, PINNED_LEAN_435_BINARY_SHA256),
@@ -8322,7 +8324,7 @@ mod tests {
                 &LeanTrustOptions::default(),
                 PINNED_LEAN_435_BINARY_SHA256
             ),
-            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+            RELEASE_TRUST_MODEL
         );
     }
 
@@ -9157,13 +9159,39 @@ fn bump_a_alpha_renamed(buf.u8 %st, %d: i64) -> i64 {
             .expect_err("tampered .olean MUST reject");
         assert_eq!(err_tamper.code, "E_PCC_SW_OLEAN_HASH_MISMATCH");
 
-        // 5. Unpinned trust_model in record -> E_PCC_UNPINNED_CALLEE_STORE_ENTRY
+        // 5. Unpinned trust_model in record -> E_PCC_UNPINNED_CALLEE_STORE_ENTRY;
+        //    historical dual-kernel (`LEGACY_DUAL_KERNEL_TRUST_MODEL`) and newly registered
+        //    triple-kernel (`RELEASE_TRUST_MODEL`) records both pass strict loader preserving labels!
+        assert_eq!(rec_b.trust_model, LEGACY_DUAL_KERNEL_TRUST_MODEL);
         let mut unpinned_rec = rec_b.clone();
         unpinned_rec.trust_model = "unpinned-dev".to_string();
         let err_unpinned =
             verify_and_read_sw_callee_olean_binding_with_trust(&unpinned_rec, sem_b3, &strict)
                 .expect_err("unpinned-dev store entry MUST reject in strict mode");
         assert_eq!(err_unpinned.code, "E_PCC_UNPINNED_CALLEE_STORE_ENTRY");
+
+        let triple_reg_dir = sandbox.cwd.join("sw_store_triple");
+        let triple_prior_pin = StoreWorldPriorPin::Absent;
+        let (rec_triple, _cd_triple, _sb3_triple) =
+            publish_store_world_record(PublishStoreWorldRecordParams {
+                register_store_path: &triple_reg_dir,
+                program: &format!("ssa:{}", prog_b.fn_name()),
+                canon_ids: &ids_b,
+                verified_olean: &vo_b,
+                parsed: &prog_b,
+                linked_image_bytes: &shared_bytes,
+                callee_target_offsets: Vec::new(),
+                body_subranges: shared_subranges.clone(),
+                stmt_blake3: &stmt_b_b3,
+                semantics_blake3: sem_b3,
+                trust_model: RELEASE_TRUST_MODEL,
+                export_blake3: "b4e1d3f5a7c90213b4e1d3f5a7c90213b4e1d3f5a7c90213b4e1d3f5a7c90213",
+                prior_pin: &triple_prior_pin,
+            })
+            .expect("publish triple-kernel StoreWorld record");
+        assert_eq!(rec_triple.trust_model, RELEASE_TRUST_MODEL);
+        verify_and_read_sw_callee_olean_binding_with_trust(&rec_triple, sem_b3, &strict)
+            .expect("triple-kernel RELEASE_TRUST_MODEL StoreWorld record must pass strict loader");
 
         // 6. Rendered Lean for 2-layer caller + `--register-store` binds all lifted theorems!
         let outer_src = format!(
@@ -9468,7 +9496,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
                 &strict,
                 PINNED_LEAN_435_BINARY_SHA256
             ),
-            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+            RELEASE_TRUST_MODEL
         );
     }
 
@@ -11253,9 +11281,9 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
     #[test]
     fn r3_certified_base_cache_roundtrip_and_fail_closed_tamper_controls() {
         use crate::pcc_elf::{
-            PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
-            PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256,
-            PINNED_NANODA_435_SHA256,
+            PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_SHA256,
+            PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256,
+            PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256,
         };
 
         let tmp = std::env::temp_dir().join(format!(
@@ -11282,6 +11310,8 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
             leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
             nanoda_bin: PathBuf::from("/nix/store/fake/bin/nanoda_bin"),
             nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+            con_ron_bin: PathBuf::from("/nix/store/fake/bin/con-ron"),
+            con_ron_sha256: PINNED_CON_RON_435_SHA256.to_string(),
             leanchecker_paranoid_bin: PathBuf::from("/nix/store/fake/bin/leanchecker-paranoid"),
             leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
         };
@@ -11488,7 +11518,7 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
                 &trust,
                 PINNED_LEAN_435_BINARY_SHA256,
             ),
-            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+            RELEASE_TRUST_MODEL
         );
         assert_eq!(
             compute_store_world_trust_model_for_mode(
