@@ -5413,9 +5413,16 @@ fn emit_r5_nvme_exec_io(a: &mut TrampolineAsm) -> Result<usize, CallError> {
     let jmp_timeout_done = a.emit_jmp_rel32_placeholder();
 
     a.patch_rel8_here(jne_cqe)?;
-    a.emit(&[0x48, 0x85, 0xc0]);
-    let jnz_cqe_err = a.emit_jcc_rel8_placeholder(0x75);
+    // Preserve kernel return code in r13. Both 0 (OK) and -96 (ERR_NVME_IO_ERROR)
+    // consumed a phase-valid CQE and wrote new_cq_head to [r12+40], so the controller
+    // CQ1 head doorbell MUST be rung in both cases to keep software/device CQ heads synced.
+    a.emit(&[0x49, 0x89, 0xc5]); // mov r13, rax
+    a.emit(&[0x48, 0x85, 0xc0]); // test rax, rax
+    let jz_ring_cq = a.emit_jcc_rel8_placeholder(0x74);
+    a.emit(&[0x48, 0x83, 0xf8, 0xa0]); // cmp rax, -96 (ERR_NVME_IO_ERROR)
+    let jne_cqe_err = a.emit_jcc_rel8_placeholder(0x75);
 
+    a.patch_rel8_here(jz_ring_cq)?;
     // Ring I/O CQ1 head doorbell: [bar0 + 0x1000 + 3*db_stride] = new_cq_head ([r12+40])
     a.emit(&[0x48, 0x8b, 0x5d, R5_ST_NVME_BAR0 as u8]);
     a.emit(&[0x48, 0x8b, 0x4d, R5_ST_NVME_DB_STRIDE as u8]);
@@ -5423,9 +5430,9 @@ fn emit_r5_nvme_exec_io(a: &mut TrampolineAsm) -> Result<usize, CallError> {
     a.emit(&[0x41, 0x8b, 0x44, 0x24, 40]); // mov eax, [r12+40]
     a.emit(&[0x89, 0x84, 0x0b]); // mov [rbx + rcx + 0x1000], eax
     a.emit_u32(0x1000);
-    a.emit(&[0x31, 0xc0]); // xor eax, eax
+    a.emit(&[0x4c, 0x89, 0xe8]); // mov rax, r13 (preserve 0 or -96)
 
-    a.patch_rel8_here(jnz_cqe_err)?;
+    a.patch_rel8_here(jne_cqe_err)?;
     a.patch_call_rel32_here(jnz_err)?;
     a.patch_call_rel32_here(jmp_done0)?;
     a.patch_call_rel32_here(jmp_done1)?;

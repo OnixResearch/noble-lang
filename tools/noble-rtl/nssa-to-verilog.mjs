@@ -295,9 +295,13 @@ function validateFnv1aRecurrence(fn) {
   if (!isVarRef(fn.ret, loop.finalDsts[0])) {
     failUnsupportedRecurrence('fnv1a_hash_u8 must return the iterate loop result');
   }
+  const prime = BigInt.asUintN(64, sMul.rhs.val);
+  if (prime === 0n) {
+    failUnsupportedRecurrence('fnv1a_hash_u8 requires non-zero multiplier prime (got 0)');
+  }
   return {
     offsetBasis: BigInt.asUintN(64, initOp.val),
-    prime: BigInt.asUintN(64, sMul.rhs.val),
+    prime,
   };
 }
 

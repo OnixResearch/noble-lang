@@ -51,15 +51,20 @@ else
   pass "2/7 All workspace crate roots enforce #![forbid(unsafe_code)]"
 fi
 
-# 3. Zero Deserialize on in-memory proof witness types
+# 3. Zero Deserialize on in-memory proof witness types (fail-closed: scanner errors fail check)
+DESER_EXIT=0
 DESER_HITS=$(python3 - <<'PY'
 import glob, re, sys
 hits = []
 witness_re = re.compile(
     r'#\[derive\(([^)]*Deserialize[^)]*)\)\]\s*(?:#\[[^\]]+\]\s*)*pub\s+(?:struct|enum)\s+'
-    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf)[A-Za-z0-9_]*)'
+    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf)[A-Za-z0-9_]*|Release(?:Receipt|Evidence)|LoaderImage|RxRange|Admitted(?:Entry|DispatchEntry))'
 )
-for path in sorted(glob.glob("crates/*/src/**/*.rs", recursive=True)):
+paths = sorted(glob.glob("crates/*/src/**/*.rs", recursive=True))
+if not paths:
+    sys.stderr.write("ERROR: no Rust source files matched under crates/*/src/\n")
+    sys.exit(2)
+for path in paths:
     src = open(path, encoding="utf-8").read()
     for m in witness_re.finditer(src):
         hits.append(f"{path}: {m.group(2)} derives Deserialize")
@@ -67,10 +72,10 @@ for h in hits:
     print(h)
 sys.exit(1 if hits else 0)
 PY
-) || true
-if [ -n "$DESER_HITS" ]; then
-  echo "$DESER_HITS" >&2
-  fail "Proof-witness type must NOT derive Deserialize"
+) || DESER_EXIT=$?
+if [ "$DESER_EXIT" -ne 0 ]; then
+  [ -n "$DESER_HITS" ] && echo "$DESER_HITS" >&2
+  fail "Proof-witness Deserialize scan failed (exit=$DESER_EXIT)"
 else
   pass "3/7 Zero Deserialize derives on proof-witness types"
 fi
@@ -92,34 +97,48 @@ else
   pass "5/7 Loopback-only WAN guard active & 0 .olean files in proofs/"
 fi
 
-# 6. Zero non-comment sorry / admit / native_decide / bv_decide in canonical Lean proofs
+# 6. Zero non-comment sorry / admit / native_decide / bv_decide in canonical Lean proofs (fail-closed)
+LEAN_EXIT=0
 LEAN_HITS=$(python3 - <<'PY'
 import os, re, sys
-files = [
+required_files = [
+    "verification/gpu-lower/proofs/X86_64CallLinkSem.lean",
+    "verification/gpu-lower/proofs/X86_64ContractSwapSem.lean",
     "verification/gpu-lower/proofs/X86_64StoreWorldSem.lean",
     "verification/gpu-lower/proofs/X86_64RegAllocSem.lean",
     "verification/gpu-lower/proofs/NobleOsNonInterferenceSem.lean",
     "verification/gpu-lower/proofs/X86_64PageTableTsoSem.lean",
     "verification/gpu-lower/proofs/X86_64HardeningSem.lean",
+    "verification/gpu-lower/proofs/FpgaRtlPipelineSem.lean",
+]
+optional_new_files = [
+    "verification/gpu-lower/proofs/NobleNvmeTransitionSpec.lean",
 ]
 hits = []
-for lf in files:
+for lf in required_files:
     if not os.path.exists(lf):
+        hits.append(f"MISSING required canonical Lean module: {lf}")
         continue
     src = open(lf, encoding="utf-8").read()
-    # Strip /- ... -/ block comments and -- line comments
     cleaned = re.sub(r'/-.*?-/', '', src, flags=re.S)
     cleaned = re.sub(r'--[^\n]*', '', cleaned)
     for m in re.finditer(r'\b(sorry|admit|native_decide|bv_decide)\b', cleaned):
         hits.append(f"{lf}: forbidden token `{m.group(1)}`")
+for lf in optional_new_files:
+    if os.path.exists(lf):
+        src = open(lf, encoding="utf-8").read()
+        cleaned = re.sub(r'/-.*?-/', '', src, flags=re.S)
+        cleaned = re.sub(r'--[^\n]*', '', cleaned)
+        for m in re.finditer(r'\b(sorry|admit|native_decide|bv_decide)\b', cleaned):
+            hits.append(f"{lf}: forbidden token `{m.group(1)}`")
 for h in hits:
     print(h)
 sys.exit(1 if hits else 0)
 PY
-) || true
-if [ -n "$LEAN_HITS" ]; then
-  echo "$LEAN_HITS" >&2
-  fail "Forbidden sorry/admit/native_decide/bv_decide in canonical Lean proofs"
+) || LEAN_EXIT=$?
+if [ "$LEAN_EXIT" -ne 0 ]; then
+  [ -n "$LEAN_HITS" ] && echo "$LEAN_HITS" >&2
+  fail "Canonical Lean sorry/admit/native_decide/bv_decide scan failed (exit=$LEAN_EXIT)"
 else
   pass "6/7 Zero non-comment sorry/admit/native_decide/bv_decide in canonical Lean proofs"
 fi

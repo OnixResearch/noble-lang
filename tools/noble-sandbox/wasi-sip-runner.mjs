@@ -299,9 +299,18 @@ export class WasiNobleHost {
             slices.push({ ptr, len });
           }
 
+          const relPath = this.fdPaths.get(fd);
+          const srcBuf = relPath && this.virtualFiles.has(relPath)
+            ? Buffer.from(this.virtualFiles.get(relPath), 'utf8')
+            : Buffer.alloc(0);
+          let cursor = this.fdOffsets.get(fd) ?? 0;
+          const availBefore = Math.max(0, srcBuf.length - cursor);
+
           this.bridge.ioU8.fill(0);
           this.bridge.ioDv.setBigUint64(0, BigInt(fd >>> 0), true);
           this.bridge.ioDv.setBigUint64(8, BigInt(totalReq), true);
+          this.bridge.ioDv.setBigUint64(16, BigInt(availBefore), true); // avail_bytes clamp
+          this.bridge.ioDv.setBigUint64(24, 1n, true);                  // has_avail_cap = 1
           const errno = this.bridge.exec(WASI_OP.FD_RW, BigInt(NOBLE_RIGHT.READ));
 
           if (errno !== WASI_ERRNO.ESUCCESS) {
@@ -310,11 +319,6 @@ export class WasiNobleHost {
             return errno;
           }
 
-          const relPath = this.fdPaths.get(fd);
-          const srcBuf = relPath && this.virtualFiles.has(relPath)
-            ? Buffer.from(this.virtualFiles.get(relPath), 'utf8')
-            : Buffer.alloc(0);
-          let cursor = this.fdOffsets.get(fd) ?? 0;
           let copied = 0;
           for (const s of slices) {
             const avail = Math.max(0, srcBuf.length - cursor);
