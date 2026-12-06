@@ -23,6 +23,7 @@ import {
   compileStoreWorldBundleToWasm,
 } from '../pure-os-wasm-peer.mjs';
 import { computeAlphaNormalizedBlake3 } from '../studio.mjs';
+import { runSandboxedWasmJob } from './wasm-job-worker.mjs';
 
 export { blake3Bytes, blake3Hex, bytesToHex, computeAlphaNormalizedBlake3 };
 
@@ -663,17 +664,138 @@ export class MandelbrotWasmWorker {
   }
 }
 
+export const DEFAULT_JOB_GRANT_LIMITS = Object.freeze({
+  maxSourceBytes: 16384,
+  maxInputBytes: 4096,
+  maxOutputBytes: 4096,
+  deadlineMs: 250,
+  maxConcurrentPerPeer: 2,
+  maxUses: 64,
+  ttlMs: 300000,
+});
+
+/**
+ * Executes a verified custom `.nssa` job inside a dedicated, externally
+ * terminable ES module Web Worker (`./wasm-job-worker.mjs`) guarded by a hard
+ * `worker.terminate()` deadline timer.
+ */
+export function runInTerminableWorker({
+  source,
+  inputText = 'noble-mesh',
+  maxInputBytes = DEFAULT_JOB_GRANT_LIMITS.maxInputBytes,
+  maxOutputBytes = DEFAULT_JOB_GRANT_LIMITS.maxOutputBytes,
+  deadlineMs = DEFAULT_JOB_GRANT_LIMITS.deadlineMs,
+}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let worker;
+    try {
+      worker = new globalThis.Worker(new URL('./wasm-job-worker.mjs', import.meta.url), {
+        type: 'module',
+      });
+    } catch (err) {
+      resolve({
+        ok: false,
+        error: `E_REMOTE_JOB_WORKER_INIT_FAILED: ${String(err?.message || err)}`,
+        fnName: null,
+        result: null,
+        wasmBytes: 0,
+        elapsedMs: 0,
+        elapsedNs: 0,
+      });
+      return;
+    }
+
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        worker.terminate();
+      } catch {
+        /* ignore */
+      }
+      resolve(payload);
+    };
+
+    const timer = setTimeout(() => {
+      finish({
+        ok: false,
+        error: `E_REMOTE_JOB_DEADLINE_EXCEEDED: worker terminated after ${deadlineMs} ms`,
+        fnName: null,
+        result: null,
+        wasmBytes: 0,
+        elapsedMs: deadlineMs,
+        elapsedNs: Math.max(1, Math.round(deadlineMs * 1e6)),
+      });
+    }, Math.max(1, Number(deadlineMs) || DEFAULT_JOB_GRANT_LIMITS.deadlineMs));
+
+    worker.onmessage = (ev) => {
+      finish(ev?.data || {
+        ok: false,
+        error: 'E_REMOTE_JOB_EMPTY_RESPONSE: worker returned empty payload',
+        fnName: null,
+        result: null,
+        wasmBytes: 0,
+        elapsedMs: 0,
+        elapsedNs: 0,
+      });
+    };
+
+    worker.onerror = (err) => {
+      finish({
+        ok: false,
+        error: `E_REMOTE_JOB_WORKER_ERROR: ${String(err?.message || err)}`,
+        fnName: null,
+        result: null,
+        wasmBytes: 0,
+        elapsedMs: 0,
+        elapsedNs: 0,
+      });
+    };
+
+    worker.postMessage({
+      source,
+      inputText,
+      maxInputBytes,
+      maxOutputBytes,
+    });
+  });
+}
+
 /**
  * Verifies canonical BLAKE3 of arbitrary `.nssa` source BEFORE compiling to `wasm32`
- * and executing on this device's CPU. Fails closed on any 1-bit tamper.
+ * and executing in a bounded zero-import sandbox (terminable Web Worker in browsers).
+ * Fails closed on any 1-bit tamper or source/input/output bound violation.
  */
-export async function executeVerifiedCustomNssa({ source, expectedBlake3, inputText = 'noble-mesh' }) {
+export async function executeVerifiedCustomNssa({
+  source,
+  expectedBlake3,
+  inputText = 'noble-mesh',
+  maxSourceBytes = MAX_CUSTOM_NSSA_BYTES,
+  maxInputBytes = DEFAULT_JOB_GRANT_LIMITS.maxInputBytes,
+  maxOutputBytes = DEFAULT_JOB_GRANT_LIMITS.maxOutputBytes,
+  deadlineMs = DEFAULT_JOB_GRANT_LIMITS.deadlineMs,
+  useWorker = true,
+}) {
   const srcBytes = new TextEncoder().encode(String(source ?? '')).byteLength;
-  if (srcBytes > MAX_CUSTOM_NSSA_BYTES) {
+  if (srcBytes > maxSourceBytes) {
     return {
       ok: false,
       verified: false,
-      error: `E_REMOTE_CODE_TOO_LARGE: source ${srcBytes} B exceeds ${MAX_CUSTOM_NSSA_BYTES} B limit`,
+      error: `E_REMOTE_JOB_SOURCE_TOO_LARGE: source ${srcBytes} B exceeds ${maxSourceBytes} B limit`,
+      result: null,
+      elapsedNs: 0,
+      wasmBytes: 0,
+      canonicalBlake3: null,
+    };
+  }
+  const encodedInput = new TextEncoder().encode(String(inputText ?? ''));
+  if (encodedInput.byteLength > maxInputBytes) {
+    return {
+      ok: false,
+      verified: false,
+      error: `E_REMOTE_JOB_INPUT_TOO_LARGE: input ${encodedInput.byteLength} B exceeds ${maxInputBytes} B limit`,
       result: null,
       elapsedNs: 0,
       wasmBytes: 0,
@@ -689,77 +811,51 @@ export async function executeVerifiedCustomNssa({ source, expectedBlake3, inputT
       result: null,
       elapsedNs: 0,
       wasmBytes: 0,
-      canonicalBlake3: check.computed || null,
+      canonicalBlake3: check.canonicalBlake3 || check.computed || null,
     };
   }
-  try {
-    const compiled = compileNssaToWasm(source);
-    if (!WebAssembly.validate(compiled.wasmBytes)) {
-      return {
-        ok: false,
-        verified: false,
-        error: 'E_WASM_VALIDATE_FAILED: compiled module failed WebAssembly.validate',
-        result: null,
-        elapsedNs: 0,
-        wasmBytes: compiled.wasmBytes.length,
-        canonicalBlake3: check.canonicalBlake3,
-      };
-    }
-    const memory = new WebAssembly.Memory({ initial: 1 });
-    const { instance } = await WebAssembly.instantiate(compiled.wasmBytes, {
-      env: { memory },
-    });
-    const fnName =
-      (compiled.fnName && typeof instance.exports[compiled.fnName] === 'function' ? compiled.fnName : null) ||
-      Object.keys(instance.exports).find((k) => typeof instance.exports[k] === 'function');
-    const fn = fnName ? instance.exports[fnName] : null;
-    if (typeof fn !== 'function') {
-      throw new Error('No exported function found in compiled wasm32 module');
-    }
-    const encoded = new TextEncoder().encode(String(inputText ?? ''));
-    const memView = new Uint8Array(memory.buffer);
-    memView.set(encoded.subarray(0, 4096), 0);
 
-    const t0 = performance.now();
-    let res;
-    if (fn.length === 2) {
-      // e.g. fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64
-      const firstIsBuf = /\(\s*buf(?:\.u8)?\s+/.test(source);
-      if (firstIsBuf) {
-        res = fn(0, BigInt(encoded.length));
-      } else {
-        const parsed = BigInt(parseInt(String(inputText), 10) || encoded.length);
-        res = fn(parsed, BigInt(encoded.length));
-      }
-    } else if (fn.length === 1) {
-      const parsed = /^-?\d+$/.test(String(inputText).trim())
-        ? BigInt(String(inputText).trim())
-        : BigInt(encoded.length);
-      res = fn(parsed);
-    } else {
-      res = fn();
-    }
-    const elapsedNs = Math.max(1, Math.round((performance.now() - t0) * 1e6));
-    return {
-      ok: true,
-      verified: true,
-      fnName,
-      result: String(res),
-      elapsedNs,
-      wasmBytes: compiled.wasmBytes.length,
-      canonicalBlake3: check.canonicalBlake3,
-    };
-  } catch (err) {
+  const canUseBrowserWorker =
+    useWorker &&
+    typeof globalThis.window !== 'undefined' &&
+    typeof globalThis.Worker === 'function';
+
+  const runOut = canUseBrowserWorker
+    ? await runInTerminableWorker({
+        source,
+        inputText,
+        maxInputBytes,
+        maxOutputBytes,
+        deadlineMs,
+      })
+    : await runSandboxedWasmJob({
+        source,
+        inputText,
+        maxInputBytes,
+        maxOutputBytes,
+      });
+
+  if (!runOut.ok) {
     return {
       ok: false,
       verified: true,
-      error: String(err?.message || err),
+      error: runOut.error || 'E_REMOTE_JOB_EXEC_FAILED',
       result: null,
-      elapsedNs: 0,
-      wasmBytes: 0,
+      elapsedNs: Number(runOut.elapsedNs || 0),
+      wasmBytes: Number(runOut.wasmBytes || 0),
       canonicalBlake3: check.canonicalBlake3,
     };
   }
+
+  return {
+    ok: true,
+    verified: true,
+    fnName: runOut.fnName,
+    result: runOut.result,
+    elapsedNs: Number(runOut.elapsedNs || 1),
+    wasmBytes: Number(runOut.wasmBytes || 0),
+    canonicalBlake3: check.canonicalBlake3,
+  };
 }
 
 /**
@@ -800,6 +896,199 @@ export class RoomClusterPeer {
     this._pendingTiles = new Map();
     this._pendingExecs = new Map();
     this._jobSeq = 0;
+    this._localJobGrants = new Map();
+    this._grantSeq = 0;
+    this._activeRemoteJobs = new Map();
+  }
+
+  /**
+   * Issues a locally owned, bounded JobGrant authorizing a specific remote peer
+   * (or explicit wildcard '*' for UI room toggle) to execute ONE exact canonical
+   * BLAKE3 `.nssa` program within strict source/input/output/deadline/concurrency
+   * and remaining-use budgets. A peer-supplied BLAKE3 hash establishes identity,
+   * NEVER authority.
+   */
+  issueLocalJobGrant({
+    peerId = null,
+    codeBlake3,
+    maxSourceBytes = DEFAULT_JOB_GRANT_LIMITS.maxSourceBytes,
+    maxInputBytes = DEFAULT_JOB_GRANT_LIMITS.maxInputBytes,
+    maxOutputBytes = DEFAULT_JOB_GRANT_LIMITS.maxOutputBytes,
+    deadlineMs = DEFAULT_JOB_GRANT_LIMITS.deadlineMs,
+    maxConcurrentPerPeer = DEFAULT_JOB_GRANT_LIMITS.maxConcurrentPerPeer,
+    maxUses = DEFAULT_JOB_GRANT_LIMITS.maxUses,
+    ttlMs = DEFAULT_JOB_GRANT_LIMITS.ttlMs,
+  }) {
+    const cleanHash = String(codeBlake3 || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanHash)) {
+      throw new Error('E_INVALID_JOB_GRANT: codeBlake3 must be a 64-hex BLAKE3 digest');
+    }
+    const grantId = `grant-${++this._grantSeq}-${Date.now()}`;
+    const grant = {
+      grantId,
+      peerId: peerId ? String(peerId) : null,
+      codeBlake3: cleanHash,
+      maxSourceBytes: Math.max(1, Number(maxSourceBytes) || DEFAULT_JOB_GRANT_LIMITS.maxSourceBytes),
+      maxInputBytes: Math.min(65536, Math.max(1, Number(maxInputBytes) || DEFAULT_JOB_GRANT_LIMITS.maxInputBytes)),
+      maxOutputBytes: Math.max(1, Number(maxOutputBytes) || DEFAULT_JOB_GRANT_LIMITS.maxOutputBytes),
+      deadlineMs: Math.max(1, Number(deadlineMs) || DEFAULT_JOB_GRANT_LIMITS.deadlineMs),
+      maxConcurrentPerPeer: Math.max(1, Number(maxConcurrentPerPeer) || DEFAULT_JOB_GRANT_LIMITS.maxConcurrentPerPeer),
+      maxUses: Math.max(1, Number(maxUses) || DEFAULT_JOB_GRANT_LIMITS.maxUses),
+      remainingUses: Math.max(1, Number(maxUses) || DEFAULT_JOB_GRANT_LIMITS.maxUses),
+      issuedAt: Date.now(),
+      expiresAt: Date.now() + Math.max(1, Number(ttlMs) || DEFAULT_JOB_GRANT_LIMITS.ttlMs),
+      revoked: false,
+    };
+    this._localJobGrants.set(grantId, grant);
+    return grant;
+  }
+
+  revokeLocalJobGrant(grantId) {
+    const grant = this._localJobGrants.get(grantId);
+    if (!grant) return false;
+    grant.revoked = true;
+    this._localJobGrants.delete(grantId);
+    return true;
+  }
+
+  listLocalJobGrants() {
+    const now = Date.now();
+    const out = [];
+    for (const grant of this._localJobGrants.values()) {
+      if (!grant.revoked && grant.remainingUses > 0 && now <= grant.expiresAt) {
+        out.push({ ...grant });
+      }
+    }
+    return out;
+  }
+
+  _findMatchingLocalJobGrant(fromPeerId, computedBlake3) {
+    const now = Date.now();
+    for (const grant of this._localJobGrants.values()) {
+      if (grant.revoked || grant.remainingUses <= 0 || now > grant.expiresAt) {
+        continue;
+      }
+      if (grant.codeBlake3 !== computedBlake3) {
+        continue;
+      }
+      if (grant.peerId !== null && grant.peerId !== '*' && grant.peerId !== fromPeerId) {
+        continue;
+      }
+      return grant;
+    }
+    return null;
+  }
+
+  /**
+   * Executes a remote custom `.nssa` job strictly under local opt-in + locally
+   * issued JobGrant + source/input/output/concurrency bounds.
+   */
+  async executeGrantedCustomJob({
+    fromPeerId,
+    source,
+    expectedBlake3,
+    inputText = 'noble-mesh',
+  }) {
+    if (!this.allowRemoteCustomCode) {
+      return {
+        ok: false,
+        verified: false,
+        error: 'E_REMOTE_CODE_NOT_OPTED_IN: remote custom .nssa execution is disabled on this peer',
+        result: null,
+        elapsedNs: 0,
+        wasmBytes: 0,
+        canonicalBlake3: null,
+      };
+    }
+
+    // Recompute canonical BLAKE3 locally BEFORE checking grants or compiling.
+    const check = verifyKernelStoreEntry({ source }, expectedBlake3);
+    if (!check.ok) {
+      return {
+        ok: false,
+        verified: false,
+        error: check.error,
+        result: null,
+        elapsedNs: 0,
+        wasmBytes: 0,
+        canonicalBlake3: check.canonicalBlake3 || check.computed || null,
+      };
+    }
+
+    const computedBlake3 = check.canonicalBlake3;
+    const grant = this._findMatchingLocalJobGrant(fromPeerId, computedBlake3);
+    if (!grant) {
+      return {
+        ok: false,
+        verified: false,
+        error: `E_REMOTE_JOB_NO_GRANT: no active local JobGrant for peer ${String(fromPeerId || '').slice(0, 12)} and code ${computedBlake3.slice(0, 16)}`,
+        result: null,
+        elapsedNs: 0,
+        wasmBytes: 0,
+        canonicalBlake3: computedBlake3,
+      };
+    }
+
+    const srcBytes = new TextEncoder().encode(String(source ?? '')).byteLength;
+    if (srcBytes > grant.maxSourceBytes) {
+      return {
+        ok: false,
+        verified: false,
+        error: `E_REMOTE_JOB_SOURCE_TOO_LARGE: source ${srcBytes} B exceeds grant limit ${grant.maxSourceBytes} B`,
+        result: null,
+        elapsedNs: 0,
+        wasmBytes: 0,
+        canonicalBlake3: computedBlake3,
+      };
+    }
+
+    const encodedInput = new TextEncoder().encode(String(inputText ?? ''));
+    if (encodedInput.byteLength > grant.maxInputBytes) {
+      return {
+        ok: false,
+        verified: false,
+        error: `E_REMOTE_JOB_INPUT_TOO_LARGE: input ${encodedInput.byteLength} B exceeds grant limit ${grant.maxInputBytes} B`,
+        result: null,
+        elapsedNs: 0,
+        wasmBytes: 0,
+        canonicalBlake3: computedBlake3,
+      };
+    }
+
+    const peerKey = String(fromPeerId || 'unknown');
+    const active = this._activeRemoteJobs.get(peerKey) || 0;
+    if (active >= grant.maxConcurrentPerPeer) {
+      return {
+        ok: false,
+        verified: false,
+        error: `E_REMOTE_JOB_CONCURRENCY_LIMIT: peer ${peerKey.slice(0, 12)} has ${active} active jobs (limit ${grant.maxConcurrentPerPeer})`,
+        result: null,
+        elapsedNs: 0,
+        wasmBytes: 0,
+        canonicalBlake3: computedBlake3,
+      };
+    }
+
+    grant.remainingUses -= 1;
+    this._activeRemoteJobs.set(peerKey, active + 1);
+    try {
+      return await executeVerifiedCustomNssa({
+        source,
+        expectedBlake3: computedBlake3,
+        inputText,
+        maxSourceBytes: grant.maxSourceBytes,
+        maxInputBytes: grant.maxInputBytes,
+        maxOutputBytes: grant.maxOutputBytes,
+        deadlineMs: grant.deadlineMs,
+      });
+    } finally {
+      const cur = this._activeRemoteJobs.get(peerKey) || 1;
+      if (cur <= 1) {
+        this._activeRemoteJobs.delete(peerKey);
+      } else {
+        this._activeRemoteJobs.set(peerKey, cur - 1);
+      }
+    }
   }
 
   async initLocalMandelbrot(source = this.mandelbrotSource, expectedBlake3 = this.mandelbrotBlake3) {
@@ -1085,24 +1374,12 @@ export class RoomClusterPeer {
         });
       }
     } else if (msg.type === 'EXEC_NSSA_REQ') {
-      let execRes;
-      if (!this.allowRemoteCustomCode) {
-        execRes = {
-          ok: false,
-          verified: false,
-          error: 'E_REMOTE_CODE_NOT_OPTED_IN: remote custom .nssa execution is disabled on this peer',
-          result: null,
-          elapsedNs: 0,
-          wasmBytes: 0,
-          canonicalBlake3: null,
-        };
-      } else {
-        execRes = await executeVerifiedCustomNssa({
-          source: msg.source,
-          expectedBlake3: msg.expectedBlake3,
-          inputText: msg.inputText,
-        });
-      }
+      const execRes = await this.executeGrantedCustomJob({
+        fromPeerId: msg.from,
+        source: msg.source,
+        expectedBlake3: msg.expectedBlake3,
+        inputText: msg.inputText,
+      });
       this._sendAll({
         type: 'EXEC_NSSA_RES',
         to: msg.from,

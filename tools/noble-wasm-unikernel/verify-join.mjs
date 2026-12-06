@@ -24,6 +24,7 @@ import {
   ContinuationWasmEngine,
   MandelbrotWasmWorker,
   RoomClusterPeer,
+  computeAlphaNormalizedBlake3,
   fetchAndCompileVerifiedStoreKernel,
   generatePeerEndpointId,
   sanitizeDeviceLabel,
@@ -44,17 +45,21 @@ async function main() {
   // 1. Offline, zero-CDN, zero em-dash, and nav hygiene
   const joinHtml = fs.readFileSync(path.join(__dirname, 'join', 'index.html'), 'utf8');
   const joinMjs = fs.readFileSync(path.join(__dirname, 'join', 'tab-mesh.mjs'), 'utf8');
+  const workerMjs = fs.readFileSync(path.join(__dirname, 'join', 'wasm-job-worker.mjs'), 'utf8');
   const qrMjs = fs.readFileSync(path.join(__dirname, 'join', 'qr.mjs'), 'utf8');
   const demosHtml = fs.readFileSync(path.join(__dirname, 'demos', 'index.html'), 'utf8');
 
   assert.ok(!/https?:\/\//i.test(joinHtml), 'join/index.html must contain ZERO external http:// or https:// URLs');
   assert.ok(!/https?:\/\//i.test(joinMjs), 'join/tab-mesh.mjs must contain ZERO external http:// or https:// URLs');
+  assert.ok(!/https?:\/\//i.test(workerMjs), 'join/wasm-job-worker.mjs must contain ZERO external http:// or https:// URLs');
   assert.ok(!/https?:\/\//i.test(qrMjs), 'join/qr.mjs must contain ZERO external http:// or https:// URLs');
   assert.ok(!joinHtml.includes('\u2014'), 'join/index.html must contain ZERO em-dashes');
   assert.ok(!joinMjs.includes('\u2014'), 'join/tab-mesh.mjs must contain ZERO em-dashes');
+  assert.ok(!workerMjs.includes('\u2014'), 'join/wasm-job-worker.mjs must contain ZERO em-dashes');
   assert.ok(!qrMjs.includes('\u2014'), 'join/qr.mjs must contain ZERO em-dashes');
   assert.ok(!/\.ncore|Noble Core/i.test(joinHtml), 'join/index.html must NOT mention retired .ncore or Noble Core');
   assert.ok(!/\.ncore|Noble Core/i.test(joinMjs), 'join/tab-mesh.mjs must NOT mention retired .ncore or Noble Core');
+  assert.ok(!/\.ncore|Noble Core/i.test(workerMjs), 'join/wasm-job-worker.mjs must NOT mention retired .ncore or Noble Core');
   assert.ok(!/\.ncore|Noble Core/i.test(qrMjs), 'join/qr.mjs must NOT mention retired .ncore or Noble Core');
   assert.ok(joinHtml.includes('./tab-mesh.mjs'), 'join/index.html must import ./tab-mesh.mjs');
   assert.ok(joinHtml.includes('./qr.mjs'), 'join/index.html must import ./qr.mjs');
@@ -487,6 +492,7 @@ async function main() {
 
       // 6b. Non-opted-in remote custom .nssa MUST be rejected with E_REMOTE_CODE_NOT_OPTED_IN by default
       const customSrc = `fn custom_poly(%x: i64) -> i64 {\n  %a = i64.mul %x, %x\n  %b = i64.add %a, 17\n  ret %b\n}\n`;
+      const customHash = computeAlphaNormalizedBlake3(customSrc).canonicalBlake3;
       const execDenied = await peerA.runCustomNssaAcrossCluster({
         source: customSrc,
         inputText: '12',
@@ -498,14 +504,75 @@ async function main() {
       assert.equal(remoteDenied.ok, false, 'Non-opted-in remote peer must reject custom .nssa');
       assert.ok(String(remoteDenied.error).includes('E_REMOTE_CODE_NOT_OPTED_IN'), 'Must fail with E_REMOTE_CODE_NOT_OPTED_IN');
 
-      // Opt-in Peer B and execute user-edited arbitrary .nssa across both peers with BLAKE3 verification
+      // Opt-in Peer B WITHOUT a local JobGrant MUST fail closed with E_REMOTE_JOB_NO_GRANT
       peerB.setAllowRemoteCustomCode(true);
+      const execNoGrant = await peerA.runCustomNssaAcrossCluster({
+        source: customSrc,
+        inputText: '12',
+        tamper: false,
+      });
+      const remoteNoGrant = execNoGrant.results.find((r) => r.endpointId === peerB.identity.endpointId);
+      assert.ok(remoteNoGrant, 'Peer B no-grant response must be present');
+      assert.equal(remoteNoGrant.ok, false, 'Opted-in peer without local JobGrant must reject');
+      assert.ok(String(remoteNoGrant.error).includes('E_REMOTE_JOB_NO_GRANT'), 'Must fail with E_REMOTE_JOB_NO_GRANT');
+
+      // Mismatched codeBlake3 grant MUST fail closed with E_REMOTE_JOB_NO_GRANT
+      const wrongGrant = peerB.issueLocalJobGrant({
+        peerId: peerA.identity.endpointId,
+        codeBlake3: '0'.repeat(64),
+      });
+      const execWrongHash = await peerA.runCustomNssaAcrossCluster({
+        source: customSrc,
+        inputText: '12',
+        tamper: false,
+      });
+      const remoteWrongHash = execWrongHash.results.find((r) => r.endpointId === peerB.identity.endpointId);
+      assert.equal(remoteWrongHash.ok, false, 'Mismatched codeBlake3 grant must reject');
+      assert.ok(String(remoteWrongHash.error).includes('E_REMOTE_JOB_NO_GRANT'), 'Mismatched grant must fail with E_REMOTE_JOB_NO_GRANT');
+      peerB.revokeLocalJobGrant(wrongGrant.grantId);
+
+      // Issue valid locally bounded JobGrant on Peer B for Peer A + exact customHash
+      const validGrant = peerB.issueLocalJobGrant({
+        peerId: peerA.identity.endpointId,
+        codeBlake3: customHash,
+        maxSourceBytes: 16384,
+        maxInputBytes: 4096,
+        maxOutputBytes: 4096,
+        deadlineMs: 250,
+        maxConcurrentPerPeer: 2,
+        maxUses: 64,
+      });
+      assert.ok(validGrant.grantId.startsWith('grant-'));
+
+      // > 4,096 B input payload MUST fail closed with E_REMOTE_JOB_INPUT_TOO_LARGE (no copy/length mismatch)
+      const oversizeRes = await peerB.executeGrantedCustomJob({
+        fromPeerId: peerA.identity.endpointId,
+        source: customSrc,
+        expectedBlake3: customHash,
+        inputText: 'A'.repeat(4097),
+      });
+      assert.equal(oversizeRes.ok, false, 'Oversized input (>4096 B) must fail closed');
+      assert.ok(String(oversizeRes.error).includes('E_REMOTE_JOB_INPUT_TOO_LARGE'), 'Must fail with E_REMOTE_JOB_INPUT_TOO_LARGE');
+
+      // Per-peer concurrency limit MUST fail closed with E_REMOTE_JOB_CONCURRENCY_LIMIT
+      peerB._activeRemoteJobs.set(peerA.identity.endpointId, validGrant.maxConcurrentPerPeer);
+      const concRes = await peerB.executeGrantedCustomJob({
+        fromPeerId: peerA.identity.endpointId,
+        source: customSrc,
+        expectedBlake3: customHash,
+        inputText: '12',
+      });
+      peerB._activeRemoteJobs.delete(peerA.identity.endpointId);
+      assert.equal(concRes.ok, false, 'Exceeding per-peer concurrency limit must fail closed');
+      assert.ok(String(concRes.error).includes('E_REMOTE_JOB_CONCURRENCY_LIMIT'), 'Must fail with E_REMOTE_JOB_CONCURRENCY_LIMIT');
+
+      // Valid locally granted custom job succeeds and returns exact verified result (161)
       const execOk = await peerA.runCustomNssaAcrossCluster({
         source: customSrc,
         inputText: '12',
         tamper: false,
       });
-      assert.equal(execOk.results.length, 2, 'Both Peer A and Peer B must execute custom .nssa after opt-in');
+      assert.equal(execOk.results.length, 2, 'Both Peer A and Peer B must execute custom .nssa with valid local JobGrant');
       for (const r of execOk.results) {
         assert.equal(r.ok, true);
         assert.equal(r.verified, true);

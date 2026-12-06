@@ -916,6 +916,32 @@ fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 {
     const customInput = document.getElementById('customNssaInput');
     const customHashBadge = document.getElementById('customHashBadge');
 
+    let activeUiGrantId = null;
+
+    function syncLocalJobGrant() {
+      if (activeUiGrantId) {
+        peer.revokeLocalJobGrant(activeUiGrantId);
+        activeUiGrantId = null;
+      }
+      if (!allowRemoteCustomToggle.checked) return;
+      try {
+        const codeBlake3 = computeAlphaNormalizedBlake3(customInput.value).canonicalBlake3;
+        const grant = peer.issueLocalJobGrant({
+          peerId: '*',
+          codeBlake3,
+          maxSourceBytes: 16384,
+          maxInputBytes: 4096,
+          maxOutputBytes: 4096,
+          deadlineMs: 250,
+          maxConcurrentPerPeer: 2,
+          maxUses: 64,
+        });
+        activeUiGrantId = grant.grantId;
+      } catch {
+        activeUiGrantId = null;
+      }
+    }
+
     function updateCustomHash() {
       try {
         const h = computeAlphaNormalizedBlake3(customInput.value).canonicalBlake3;
@@ -923,15 +949,17 @@ fn fnv1a_hash_u8(buf.u8 %input, %n: i64) -> i64 {
       } catch {
         customHashBadge.textContent = 'BLAKE3: (invalid syntax)';
       }
+      syncLocalJobGrant();
     }
-
-    customInput.addEventListener('input', updateCustomHash);
-    updateCustomHash();
 
     const allowRemoteCustomToggle = document.getElementById('allowRemoteCustomToggle');
     allowRemoteCustomToggle.addEventListener('change', () => {
       peer.setAllowRemoteCustomCode(allowRemoteCustomToggle.checked);
+      syncLocalJobGrant();
     });
+
+    customInput.addEventListener('input', updateCustomHash);
+    updateCustomHash();
 
     document.getElementById('runCustomBtn').addEventListener('click', async () => {
       const source = customInput.value;
