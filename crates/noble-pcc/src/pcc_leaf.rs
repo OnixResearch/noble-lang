@@ -45,11 +45,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use crate::release::check::{
-    classify_trust_model, evaluate_release_gate, is_release_pinned_trust, DevDiagnostic,
-    DualKernelObservation, Subject,
+    classify_trust_model, is_release_pinned_trust, BoundObligation, DevDiagnostic, ReleaseChecker,
 };
 use crate::release::custody::{
-    AdmittedBaseClosure, PinnedToolchain, SourceSnapshot, RELEASE_TRUST_MODEL,
+    ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin, RELEASE_TRUST_MODEL,
 };
 use crate::release::receipt::ReleaseReceipt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -74,7 +73,7 @@ use crate::pcc_elf::{
     apply_scrubbed_lean_env_with_paths, emit_lean_byte_list,
     extract_elf_symbol_text_with_max_bytes, resolve_and_verify_independent_kernel_tools,
     resolve_and_verify_lean_toolchain, resolve_private_olean_cache_root, LeanTrustOptions,
-    MAX_PCC_TEXT_BYTES, PINNED_LEAN_435_BINARY_SHA256,
+    MAX_PCC_TEXT_BYTES,
 };
 use crate::pcc_linked::VerifiedOleanBytes;
 use crate::pcc_report::{parse_elf64_loader_view, ExecSegmentRange};
@@ -2970,18 +2969,32 @@ fn write_leaf_oleans_manifest_atomic(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ensure_leaf_closure_oleans(
-    canon_proof_dir: &Path,
-    closure_sources: &BTreeMap<String, Vec<u8>>,
-    semantics_blake3: &str,
+struct EnsureLeafOleansParams<'a> {
+    canon_proof_dir: &'a Path,
+    closure_sources: &'a BTreeMap<String, Vec<u8>>,
+    semantics_blake3: &'a str,
     leaf: LeafKernel,
-    lean_bin: &Path,
-    lean_binary_sha256: &str,
-    explicit_olean_dir: Option<&Path>,
-    sandbox: &LeafSandbox,
-    trust: &LeanTrustOptions,
+    lean_bin: &'a Path,
+    lean_binary_sha256: &'a str,
+    explicit_olean_dir: Option<&'a Path>,
+    sandbox: &'a LeafSandbox,
+    trust: &'a LeanTrustOptions,
+}
+
+fn ensure_leaf_closure_oleans(
+    params: EnsureLeafOleansParams<'_>,
 ) -> Result<(BTreeMap<String, VerifiedOleanBytes>, bool), PccElfError> {
+    let EnsureLeafOleansParams {
+        canon_proof_dir,
+        closure_sources,
+        semantics_blake3,
+        leaf,
+        lean_bin,
+        lean_binary_sha256,
+        explicit_olean_dir,
+        sandbox,
+        trust,
+    } = params;
     let olean_dir = match explicit_olean_dir {
         Some(p) => {
             fs::create_dir_all(p).map_err(|e| {
@@ -3756,140 +3769,368 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
     let semantics_pinned = verify_leaf_semantics_pin(args.leaf, &semantics_blake3, &args.trust)?;
     let ssa_blake3 = compute_leaf_ssa_blake3(args.leaf, &semantics_blake3);
 
-    // 3. Ensure shared manifested `.olean` cache for the leaf's topological closure using strictly
-    //    the in-memory `closure_sources` (cold compilation writes `0o400`/`0o500` `src_snapshot/`),
-    //    then copy ONLY the explicitly admitted base modules (`leaf.closure_modules()`) into a
-    //    private read-only (`0o500`) staging directory so raw `--olean-dir` NEVER enters `LEAN_PATH`.
-    let sandbox = LeafSandbox::create(args.leaf.canonical_name())?;
-    let (verified_base_oleans, base_oleans_authenticated) = ensure_leaf_closure_oleans(
-        &canonical_proof_dir,
-        &closure_sources,
-        &semantics_blake3,
-        args.leaf,
-        &verified_tc.lean_bin,
-        &verified_tc.lean_binary_sha256,
-        args.olean_dir.as_deref(),
-        &sandbox,
-        &args.trust,
-    )?;
-    let base_olean_pins: BTreeMap<String, String> = verified_base_oleans
-        .iter()
-        .map(|(m, v)| (m.clone(), v.blake3().to_string()))
-        .collect();
-    let authenticated_base_olean_pins = compute_leaf_authenticated_base_olean_pins(
-        &base_olean_pins,
-        base_oleans_authenticated,
-        semantics_pinned,
-        &args.trust,
-        &verified_tc.lean_binary_sha256,
-    );
-    let trust_model = compute_leaf_trust_model_with_pins(
-        args.independent_kernel,
-        semantics_pinned,
-        base_oleans_authenticated,
-        &args.trust,
-        &verified_tc.lean_binary_sha256,
-    );
-    stage_admitted_leaf_base_oleans_from_verified(
-        args.leaf,
-        &verified_base_oleans,
-        &sandbox.staged_base,
-    )?;
-
-    // 4. Generate 100% consumer-owned Lean verification module & compile with pinned Lean 4.35.
-    let lean_source = render_leaf_verification_lean(args.leaf, &extracted_bytes);
-    let stmt_blake3 = compute_leaf_stmt_blake3(&lean_source);
-    let mod_name = format!("NoblePccLeaf_{}", args.leaf.canonical_name());
-    let lean_file = sandbox.src.join(format!("{mod_name}.lean"));
-    let mod_olean = sandbox.out_olean.join(format!("{mod_name}.olean"));
-    fs::write(&lean_file, &lean_source).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed writing consumer leaf Lean module: {e}"),
-        )
-    })?;
-    set_mode_checked(&lean_file, 0o400)?;
-
-    // Freshly compiled consumer module dir (`sandbox.out_olean`) MUST precede `sandbox.staged_base`
-    // in `LEAN_PATH`, and raw `base_olean_dir` MUST NEVER appear on `LEAN_PATH`.
-    let olean_paths = build_leaf_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
-    let mut lean_cmd = Command::new(&verified_tc.lean_bin);
-    lean_cmd
-        .arg("-R")
-        .arg(&sandbox.src)
-        .arg("-o")
-        .arg(&mod_olean)
-        .arg(&lean_file);
-    apply_scrubbed_lean_env_with_paths(
-        &mut lean_cmd,
-        &verified_tc.lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        &olean_paths,
-    );
-    let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean (verify-leaf-pcc)")?;
-    set_mode_checked(&lean_file, 0o600)?;
-    if !lean_out.success || lean_out.exit_code != Some(0) {
-        let err_code = classify_leaf_lean_failure(&lean_out.stdout, &lean_out.stderr);
-        let msg = if err_code == "E_PCC_LEAF_BYTES_MISMATCH" {
-            format!(
-                "pinned Lean 4.35 rejected leaf `{}` byte equality check (exit {:?})",
-                args.leaf.canonical_name(),
-                lean_out.exit_code
-            )
-        } else {
-            format!(
-                "pinned Lean 4.35 failed checking leaf `{}` verification module (exit {:?})",
-                args.leaf.canonical_name(),
-                lean_out.exit_code
-            )
-        };
-        return Err(PccElfError::new(err_code, msg).with_lean_details(
-            lean_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", lean_out.stdout, lean_out.stderr)),
-        ));
-    }
-
-    // 5. Dynamically parse `#print axioms` on BOTH the leaf theorem AND `emittedBytes_eq_proved`.
-    let thm_axioms =
-        parse_and_validate_pure_kernel_axioms(&lean_out.stdout, args.leaf.lean_theorem_ident())?;
-    let eq_axioms =
-        parse_and_validate_pure_kernel_axioms(&lean_out.stdout, "emittedBytes_eq_proved")?;
-    let mut axiom_set: BTreeSet<String> = BTreeSet::new();
-    for a in thm_axioms.into_iter().chain(eq_axioms) {
-        axiom_set.insert(a);
-    }
-    let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
-        .iter()
-        .filter(|a| axiom_set.contains(**a))
-        .map(|a| (*a).to_string())
-        .collect();
-
-    // 6. Optional independent dual-kernel replay (`leanexport` -> strict 8 MiB `nanoda_bin`
-    //    AND `leanchecker-paranoid --fresh`) on BOTH roots!
-    let independent_kernel_recheck = if args.independent_kernel {
-        let ind_timeout = args.timeout_ms.max(DEFAULT_LEAF_INDEPENDENT_KERNEL_TIMEOUT_MS);
-        let required_roots = [args.leaf.lean_theorem_ident(), "emittedBytes_eq_proved"];
-        Some(run_leaf_independent_dual_kernel_recheck(
-            &verified_tc.lean_bin,
-            &olean_paths,
-            &mod_name,
-            &required_roots,
-            &sandbox,
-            ind_timeout,
-            &args.trust,
-        )?)
-    } else {
-        None
-    };
-
     let extraction_mode = Some(match &args.target {
         LeafElfTarget::Vaddr(_) => LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR.to_string(),
         LeafElfTarget::Symbol(_) => LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL.to_string(),
     });
 
+    // 3. Execute verification FIRST (ZERO manifest/receipt side effects until AFTER verification succeeds!).
+    //    Release-eligible runs execute exclusively through `ReleaseChecker::certify(BoundObligation::for_leaf(...))`.
+    let (
+        trust_model,
+        stmt_blake3,
+        lean_ms,
+        axioms,
+        base_olean_pins,
+        authenticated_base_olean_pins,
+        independent_kernel_recheck,
+        release_receipt_blake3,
+        release_certified,
+    ) = if args.independent_kernel && semantics_pinned {
+        if let CustodyMode::PinnedRelease(pinned_tc) =
+            PinnedToolchain::classify(&verified_tc.lean_bin, &args.trust)?
+        {
+            // CLI `--expected-olean-blake3` can NEVER override compiled-in `ReleaseBasePin`.
+            if !args.trust.expected_olean_blake3.is_empty() {
+                let compiled_pin =
+                    ReleaseBasePin::for_approved_closure(ApprovedSourceClosure::Leaf(args.leaf))
+                        .ok_or_else(|| {
+                            PccElfError::new(
+                                "E_RELEASE_BASE_UNAUTHENTICATED",
+                                "missing compiled-in ReleaseBasePin for leaf closure",
+                            )
+                        })?;
+                compiled_pin.reject_conflicting_cli_pins(&args.trust.expected_olean_blake3)?;
+            }
+
+            let obligation = BoundObligation::for_leaf(
+                args.leaf,
+                &fn_name,
+                &extracted_bytes,
+                &canonical_proof_dir,
+            )?;
+            let checker =
+                ReleaseChecker::new(pinned_tc, args.timeout_ms, args.olean_dir.clone());
+            let evidence = checker.certify(obligation)?;
+            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
+
+            let pins = evidence.base_olean_pins().clone();
+            let ind_report = LeafIndependentKernelReport {
+                nanoda_passed: true,
+                nanoda_ms: evidence.nanoda_ms(),
+                nanoda_declarations_checked: evidence.nanoda_declarations_checked(),
+                nanoda_stack_size_bytes: evidence.nanoda_stack_size_bytes(),
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: evidence.leanchecker_paranoid_ms(),
+                leanchecker_paranoid_sha256: evidence.leanchecker_paranoid_sha256().to_string(),
+                leanexport_ms: evidence.leanexport_ms(),
+                exported_bytes: evidence.exported_bytes(),
+                export_blake3: evidence.export_blake3_hex(),
+                export_format_version: evidence.export_format_version().to_string(),
+                axioms: evidence.axioms().to_vec(),
+                leanexport_sha256: evidence.leanexport_sha256().to_string(),
+                nanoda_sha256: evidence.nanoda_sha256().to_string(),
+            };
+            (
+                release_receipt.trust_model().to_string(),
+                evidence.stmt_blake3().to_string(),
+                evidence.lean_ms(),
+                evidence.axioms().to_vec(),
+                pins.clone(),
+                Some(pins),
+                Some(ind_report),
+                Some(release_receipt.receipt_blake3().to_string()),
+                true,
+            )
+        } else {
+            // Non-release custody (dev / unpinned flags) -> DevDiagnostic ONLY!
+            let sandbox = LeafSandbox::create(args.leaf.canonical_name())?;
+            let (verified_base_oleans, base_oleans_authenticated) =
+                ensure_leaf_closure_oleans(EnsureLeafOleansParams {
+                    canon_proof_dir: &canonical_proof_dir,
+                    closure_sources: &closure_sources,
+                    semantics_blake3: &semantics_blake3,
+                    leaf: args.leaf,
+                    lean_bin: &verified_tc.lean_bin,
+                    lean_binary_sha256: &verified_tc.lean_binary_sha256,
+                    explicit_olean_dir: args.olean_dir.as_deref(),
+                    sandbox: &sandbox,
+                    trust: &args.trust,
+                })?;
+            let base_olean_pins: BTreeMap<String, String> = verified_base_oleans
+                .iter()
+                .map(|(m, v)| (m.clone(), v.blake3().to_string()))
+                .collect();
+            let authenticated_base_olean_pins = compute_leaf_authenticated_base_olean_pins(
+                &base_olean_pins,
+                base_oleans_authenticated,
+                semantics_pinned,
+                &args.trust,
+                &verified_tc.lean_binary_sha256,
+            );
+            stage_admitted_leaf_base_oleans_from_verified(
+                args.leaf,
+                &verified_base_oleans,
+                &sandbox.staged_base,
+            )?;
+
+            let lean_source = render_leaf_verification_lean(args.leaf, &extracted_bytes);
+            let stmt_blake3 = compute_leaf_stmt_blake3(&lean_source);
+            let mod_name = format!("NoblePccLeaf_{}", args.leaf.canonical_name());
+            let lean_file = sandbox.src.join(format!("{mod_name}.lean"));
+            let mod_olean = sandbox.out_olean.join(format!("{mod_name}.olean"));
+            fs::write(&lean_file, &lean_source).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed writing consumer leaf Lean module: {e}"),
+                )
+            })?;
+            set_mode_checked(&lean_file, 0o400)?;
+
+            let olean_paths = build_leaf_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
+            let mut lean_cmd = Command::new(&verified_tc.lean_bin);
+            lean_cmd
+                .arg("-R")
+                .arg(&sandbox.src)
+                .arg("-o")
+                .arg(&mod_olean)
+                .arg(&lean_file);
+            apply_scrubbed_lean_env_with_paths(
+                &mut lean_cmd,
+                &verified_tc.lean_bin,
+                &sandbox.cwd,
+                &sandbox.home,
+                &sandbox.tmp,
+                &olean_paths,
+            );
+            let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean (verify-leaf-pcc)")?;
+            set_mode_checked(&lean_file, 0o600)?;
+            if !lean_out.success || lean_out.exit_code != Some(0) {
+                let err_code = classify_leaf_lean_failure(&lean_out.stdout, &lean_out.stderr);
+                let msg = if err_code == "E_PCC_LEAF_BYTES_MISMATCH" {
+                    format!(
+                        "pinned Lean 4.35 rejected leaf `{}` byte equality check (exit {:?})",
+                        args.leaf.canonical_name(),
+                        lean_out.exit_code
+                    )
+                } else {
+                    format!(
+                        "pinned Lean 4.35 failed checking leaf `{}` verification module (exit {:?})",
+                        args.leaf.canonical_name(),
+                        lean_out.exit_code
+                    )
+                };
+                return Err(PccElfError::new(err_code, msg).with_lean_details(
+                    lean_out.elapsed_ms,
+                    Vec::new(),
+                    Some(format!("{}\n{}", lean_out.stdout, lean_out.stderr)),
+                ));
+            }
+            let thm_axioms = parse_and_validate_pure_kernel_axioms(
+                &lean_out.stdout,
+                args.leaf.lean_theorem_ident(),
+            )?;
+            let eq_axioms =
+                parse_and_validate_pure_kernel_axioms(&lean_out.stdout, "emittedBytes_eq_proved")?;
+            let mut axiom_set: BTreeSet<String> = BTreeSet::new();
+            for a in thm_axioms.into_iter().chain(eq_axioms) {
+                axiom_set.insert(a);
+            }
+            let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
+                .iter()
+                .filter(|a| axiom_set.contains(**a))
+                .map(|a| (*a).to_string())
+                .collect();
+            let ind_timeout = args.timeout_ms.max(DEFAULT_LEAF_INDEPENDENT_KERNEL_TIMEOUT_MS);
+            let required_roots = [args.leaf.lean_theorem_ident(), "emittedBytes_eq_proved"];
+            let ind_report = run_leaf_independent_dual_kernel_recheck(
+                &verified_tc.lean_bin,
+                &olean_paths,
+                &mod_name,
+                &required_roots,
+                &sandbox,
+                ind_timeout,
+                &args.trust,
+            )?;
+            let raw_trust = compute_leaf_trust_model_with_pins(
+                true,
+                semantics_pinned,
+                base_oleans_authenticated,
+                &args.trust,
+                &verified_tc.lean_binary_sha256,
+            );
+            let honest_trust = if raw_trust == RELEASE_TRUST_MODEL {
+                "unpinned-dev".to_string()
+            } else {
+                raw_trust
+            };
+            let diag = DevDiagnostic::new(
+                honest_trust,
+                "non-release custody run",
+                "leaf",
+                verified_tc.lean_binary_sha256.clone(),
+            );
+            (
+                diag.trust_model,
+                stmt_blake3,
+                lean_out.elapsed_ms,
+                axioms,
+                base_olean_pins,
+                authenticated_base_olean_pins,
+                Some(ind_report),
+                None,
+                false,
+            )
+        }
+    } else {
+        // Non-release diagnostic path (`!args.independent_kernel` or `!semantics_pinned`):
+        let sandbox = LeafSandbox::create(args.leaf.canonical_name())?;
+        let (verified_base_oleans, base_oleans_authenticated) =
+            ensure_leaf_closure_oleans(EnsureLeafOleansParams {
+                canon_proof_dir: &canonical_proof_dir,
+                closure_sources: &closure_sources,
+                semantics_blake3: &semantics_blake3,
+                leaf: args.leaf,
+                lean_bin: &verified_tc.lean_bin,
+                lean_binary_sha256: &verified_tc.lean_binary_sha256,
+                explicit_olean_dir: args.olean_dir.as_deref(),
+                sandbox: &sandbox,
+                trust: &args.trust,
+            })?;
+        let base_olean_pins: BTreeMap<String, String> = verified_base_oleans
+            .iter()
+            .map(|(m, v)| (m.clone(), v.blake3().to_string()))
+            .collect();
+        let authenticated_base_olean_pins = compute_leaf_authenticated_base_olean_pins(
+            &base_olean_pins,
+            base_oleans_authenticated,
+            semantics_pinned,
+            &args.trust,
+            &verified_tc.lean_binary_sha256,
+        );
+        stage_admitted_leaf_base_oleans_from_verified(
+            args.leaf,
+            &verified_base_oleans,
+            &sandbox.staged_base,
+        )?;
+
+        let lean_source = render_leaf_verification_lean(args.leaf, &extracted_bytes);
+        let stmt_blake3 = compute_leaf_stmt_blake3(&lean_source);
+        let mod_name = format!("NoblePccLeaf_{}", args.leaf.canonical_name());
+        let lean_file = sandbox.src.join(format!("{mod_name}.lean"));
+        let mod_olean = sandbox.out_olean.join(format!("{mod_name}.olean"));
+        fs::write(&lean_file, &lean_source).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed writing consumer leaf Lean module: {e}"),
+            )
+        })?;
+        set_mode_checked(&lean_file, 0o400)?;
+
+        let olean_paths = build_leaf_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
+        let mut lean_cmd = Command::new(&verified_tc.lean_bin);
+        lean_cmd
+            .arg("-R")
+            .arg(&sandbox.src)
+            .arg("-o")
+            .arg(&mod_olean)
+            .arg(&lean_file);
+        apply_scrubbed_lean_env_with_paths(
+            &mut lean_cmd,
+            &verified_tc.lean_bin,
+            &sandbox.cwd,
+            &sandbox.home,
+            &sandbox.tmp,
+            &olean_paths,
+        );
+        let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean (verify-leaf-pcc)")?;
+        set_mode_checked(&lean_file, 0o600)?;
+        if !lean_out.success || lean_out.exit_code != Some(0) {
+            let err_code = classify_leaf_lean_failure(&lean_out.stdout, &lean_out.stderr);
+            let msg = if err_code == "E_PCC_LEAF_BYTES_MISMATCH" {
+                format!(
+                    "pinned Lean 4.35 rejected leaf `{}` byte equality check (exit {:?})",
+                    args.leaf.canonical_name(),
+                    lean_out.exit_code
+                )
+            } else {
+                format!(
+                    "pinned Lean 4.35 failed checking leaf `{}` verification module (exit {:?})",
+                    args.leaf.canonical_name(),
+                    lean_out.exit_code
+                )
+            };
+            return Err(PccElfError::new(err_code, msg).with_lean_details(
+                lean_out.elapsed_ms,
+                Vec::new(),
+                Some(format!("{}\n{}", lean_out.stdout, lean_out.stderr)),
+            ));
+        }
+
+        let thm_axioms = parse_and_validate_pure_kernel_axioms(
+            &lean_out.stdout,
+            args.leaf.lean_theorem_ident(),
+        )?;
+        let eq_axioms =
+            parse_and_validate_pure_kernel_axioms(&lean_out.stdout, "emittedBytes_eq_proved")?;
+        let mut axiom_set: BTreeSet<String> = BTreeSet::new();
+        for a in thm_axioms.into_iter().chain(eq_axioms) {
+            axiom_set.insert(a);
+        }
+        let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
+            .iter()
+            .filter(|a| axiom_set.contains(**a))
+            .map(|a| (*a).to_string())
+            .collect();
+
+        let independent_kernel_recheck = if args.independent_kernel {
+            let ind_timeout = args.timeout_ms.max(DEFAULT_LEAF_INDEPENDENT_KERNEL_TIMEOUT_MS);
+            let required_roots = [args.leaf.lean_theorem_ident(), "emittedBytes_eq_proved"];
+            Some(run_leaf_independent_dual_kernel_recheck(
+                &verified_tc.lean_bin,
+                &olean_paths,
+                &mod_name,
+                &required_roots,
+                &sandbox,
+                ind_timeout,
+                &args.trust,
+            )?)
+        } else {
+            None
+        };
+        let raw_trust = compute_leaf_trust_model_with_pins(
+            args.independent_kernel,
+            semantics_pinned,
+            base_oleans_authenticated,
+            &args.trust,
+            &verified_tc.lean_binary_sha256,
+        );
+        let honest_trust = if raw_trust == RELEASE_TRUST_MODEL {
+            "unpinned-dev".to_string()
+        } else {
+            raw_trust
+        };
+        let diag = DevDiagnostic::new(
+            honest_trust,
+            "non-release custody or single-kernel run",
+            "leaf",
+            verified_tc.lean_binary_sha256.clone(),
+        );
+        (
+            diag.trust_model,
+            stmt_blake3,
+            lean_out.elapsed_ms,
+            axioms,
+            base_olean_pins,
+            authenticated_base_olean_pins,
+            independent_kernel_recheck,
+            None,
+            false,
+        )
+    };
+
+    // 4. Side-effect publication (`--write-leaf-manifest` and `--out`) happens STRICTLY AFTER
+    //    `ReleaseChecker::certify` (or diagnostic check) has succeeded!
     let mut committed_manifest_path: Option<ResolvedOutputPath> = None;
     let mut verified_out_path: Option<ResolvedOutputPath> = None;
     let leaf_manifest_blake3 = if let (Some(ref manifest_path), Some(ref expected_pin)) =
@@ -3907,14 +4148,9 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         } else {
             resolve_output_path_strict(manifest_path)?
         };
-        let strict_ind_ok = independent_kernel_recheck.as_ref().is_some_and(|ind| {
-            ind.nanoda_passed
-                && ind.leanchecker_paranoid_passed
-                && ind.nanoda_stack_size_bytes == LEAF_NANODA_STRICT_STACK_BYTES
-                && trust_model == "lean4.35+nanoda-8MB+leanchecker-paranoid"
-                && verified_tc.lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
-                && semantics_blake3 == args.leaf.pinned_semantics_blake3()
-        });
+        let strict_ind_ok = release_certified
+            && release_receipt_blake3.is_some()
+            && trust_model == RELEASE_TRUST_MODEL;
         let export_blake3 = if strict_ind_ok {
             independent_kernel_recheck
                 .as_ref()
@@ -3939,82 +4175,6 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         None
     };
 
-    let (trust_model, release_receipt_blake3) = match (
-        trust_model == RELEASE_TRUST_MODEL,
-        independent_kernel_recheck.as_ref(),
-        PinnedToolchain::verify(&verified_tc.lean_bin, &args.trust),
-    ) {
-        (true, Some(ind), Ok(pinned_tc)) => {
-            let src_entries_owned: Vec<(String, &[u8])> = closure_sources
-                .iter()
-                .map(|(m, bytes)| (format!("{m}.lean"), bytes.as_slice()))
-                .collect();
-            let src_entries: Vec<(&str, &[u8])> = src_entries_owned
-                .iter()
-                .map(|(n, b)| (n.as_str(), *b))
-                .collect();
-            let release_snap = SourceSnapshot::materialize_from_bytes(
-                &sandbox.root.join("release_src_snap"),
-                &src_entries,
-            )?;
-            let olean_entries: Vec<(&str, &[u8])> = verified_base_oleans
-                .iter()
-                .map(|(m, v)| (m.as_str(), v.as_bytes()))
-                .collect();
-            let release_base = AdmittedBaseClosure::stage_compiled_modules(
-                &sandbox.root.join("release_staged_base"),
-                &release_snap,
-                &olean_entries,
-            )?;
-            let ssa_b3 = crate::release::check::decode_hex_32(&ssa_blake3, "ssa_blake3")?;
-            let elf_b3 = *blake3::hash(&extracted_bytes).as_bytes();
-            let stmt_b3 = crate::release::check::decode_hex_32(&stmt_blake3, "stmt_blake3")?;
-            let export_b3 =
-                crate::release::check::decode_hex_32(&ind.export_blake3, "export_blake3")?;
-            let subject = Subject::Leaf {
-                fn_name: fn_name.clone(),
-                ssa_blake3: ssa_b3,
-                elf_text_blake3: elf_b3,
-                stmt_blake3: stmt_b3,
-            };
-            let obs = DualKernelObservation {
-                lean_exit_ok: true,
-                nanoda_passed: ind.nanoda_passed,
-                nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                export_blake3: export_b3,
-                axioms: axioms.clone(),
-            };
-            let evidence = evaluate_release_gate(
-                &pinned_tc,
-                &release_snap,
-                &release_base,
-                subject,
-                &obs,
-            )?;
-            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
-            (
-                release_receipt.trust_model().to_string(),
-                Some(release_receipt.receipt_blake3().to_string()),
-            )
-        }
-        _ => {
-            let honest_trust = if trust_model == RELEASE_TRUST_MODEL {
-                "unpinned-dev".to_string()
-            } else {
-                trust_model
-            };
-            let diag = DevDiagnostic::new(
-                honest_trust,
-                "non-release custody or single-kernel run",
-                "leaf",
-                verified_tc.lean_binary_sha256.clone(),
-            );
-            (diag.trust_model, None)
-        }
-    };
-
     let receipt = VerifyLeafPccReceipt {
         schema: PCC_LEAF_RECEIPT_SCHEMA.to_string(),
         status: "verified".to_string(),
@@ -4034,7 +4194,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         stmt_blake3,
         semantics_blake3,
         lean_binary_sha256: verified_tc.lean_binary_sha256,
-        lean_ms: lean_out.elapsed_ms,
+        lean_ms,
         axioms,
         static_stack_bound_bytes: args.leaf.static_stack_bound_bytes(),
         base_olean_pins,
@@ -4068,6 +4228,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pcc_elf::PINNED_LEAN_435_BINARY_SHA256;
 
     fn build_minimal_exec_elf(vaddr: u64, payload: &[u8], flags: u32) -> Vec<u8> {
         let phoff = 64u64;
@@ -4436,17 +4597,17 @@ mod tests {
         let sandbox = LeafSandbox::create("r11_leaf_base_cache").unwrap();
 
         // Restore valid X86_64Fnv1aSem.olean first (we'll test tamper after)
-        let err_unpinned = ensure_leaf_closure_oleans(
-            &proof_dir,
-            &closure_sources,
-            &sem_b3,
+        let err_unpinned = ensure_leaf_closure_oleans(EnsureLeafOleansParams {
+            canon_proof_dir: &proof_dir,
+            closure_sources: &closure_sources,
+            semantics_blake3: &sem_b3,
             leaf,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            Some(&olean_dir),
-            &sandbox,
-            &LeanTrustOptions::default(),
-        )
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            explicit_olean_dir: Some(&olean_dir),
+            sandbox: &sandbox,
+            trust: &LeanTrustOptions::default(),
+        })
         .expect_err("unpinned warm --olean-dir MUST fail closed pre-elaboration by default");
         assert_eq!(err_unpinned.code, "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN");
 
@@ -4454,17 +4615,17 @@ mod tests {
             allow_unpinned_base_cache: true,
             ..LeanTrustOptions::default()
         };
-        let (_hit_map, hit_auth) = ensure_leaf_closure_oleans(
-            &proof_dir,
-            &closure_sources,
-            &sem_b3,
+        let (_hit_map, hit_auth) = ensure_leaf_closure_oleans(EnsureLeafOleansParams {
+            canon_proof_dir: &proof_dir,
+            closure_sources: &closure_sources,
+            semantics_blake3: &sem_b3,
             leaf,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            Some(&olean_dir),
-            &sandbox,
-            &diag_trust,
-        )
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            explicit_olean_dir: Some(&olean_dir),
+            sandbox: &sandbox,
+            trust: &diag_trust,
+        })
         .expect("warm manifested cache hits under --allow-unpinned-base-cache");
         assert!(
             !hit_auth,
@@ -4498,17 +4659,17 @@ mod tests {
             ..LeanTrustOptions::default()
         };
         let sandbox_pinned = LeafSandbox::create("r11_leaf_base_cache_pinned").unwrap();
-        let (_pinned_map, pinned_auth) = ensure_leaf_closure_oleans(
-            &proof_dir,
-            &closure_sources,
-            &sem_b3,
+        let (_pinned_map, pinned_auth) = ensure_leaf_closure_oleans(EnsureLeafOleansParams {
+            canon_proof_dir: &proof_dir,
+            closure_sources: &closure_sources,
+            semantics_blake3: &sem_b3,
             leaf,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            Some(&olean_dir),
-            &sandbox_pinned,
-            &pinned_trust,
-        )
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            explicit_olean_dir: Some(&olean_dir),
+            sandbox: &sandbox_pinned,
+            trust: &pinned_trust,
+        })
         .expect("externally pinned warm leaf cache passes");
         assert!(pinned_auth);
         assert!(
@@ -5840,9 +6001,8 @@ mod tests {
     }
 
     #[test]
-    fn leaf_release_authority_cutover_downgrades_unpinned_and_mints_revalidatable_receipt() {
-        use crate::release::custody::RELEASE_NANODA_STACK_BYTES;
-        use crate::release::receipt::{ReleasePolicy, UntrustedReceipt};
+    fn leaf_release_authority_cutover_downgrades_unpinned_and_binds_approved_closure() {
+        use crate::release::custody::SourceSnapshot;
 
         let custom_sha = "f".repeat(64);
         let dev_trust = LeanTrustOptions {
@@ -5860,7 +6020,7 @@ mod tests {
             "unpinned-dev"
         );
         let custom_lib = LeanTrustOptions {
-            expected_libleanshared_sha256: Some(custom_sha.clone()),
+            expected_libleanshared_sha256: Some(custom_sha),
             ..LeanTrustOptions::default()
         };
         assert_eq!(
@@ -5875,53 +6035,45 @@ mod tests {
         );
         assert!(PinnedToolchain::verify(Path::new("/nonexistent/lean"), &dev_trust).is_err());
 
+        // Single-input `BoundObligation::for_leaf` derives subject + Lean module together and
+        // `SourceSnapshot::materialize_approved_closure` pins the real Lean proof closure.
+        let proof_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/gpu-lower/proofs");
+        let canonical_fnv1a_bytes = hex_to_bytes(FNV1A_TEXT_HEX).expect("valid fnv1a hex");
+        let obligation = BoundObligation::for_leaf(
+            LeafKernel::Fnv1aHashU8,
+            "fnv1a_hash_u8",
+            &canonical_fnv1a_bytes,
+            &proof_dir,
+        )
+        .expect("BoundObligation::for_leaf must bind canonical fnv1a_hash_u8");
+        assert_eq!(obligation.subject().kind_tag(), "leaf");
+        assert_eq!(
+            obligation.subject().artifact_blake3(),
+            *blake3::hash(&canonical_fnv1a_bytes).as_bytes()
+        );
+
         let sandbox = LeafSandbox::create("release_cutover").expect("sandbox");
-        let tmp = sandbox.root.clone();
-        let snap = SourceSnapshot::materialize_from_bytes(
-            &tmp.join("src_snap"),
-            &[("X86_64Fnv1aSem.lean", b"-- fnv1a leaf sem")],
+        let snap = SourceSnapshot::materialize_approved_closure(
+            &sandbox.root.join("approved_snap"),
+            ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),
+            &proof_dir,
         )
-        .expect("leaf source snapshot");
-        let base = AdmittedBaseClosure::stage_compiled_modules(
-            &tmp.join("staged_base"),
-            &snap,
-            &[("X86_64Fnv1aSem", b"LEAF_OLEAN_BYTES")],
-        )
-        .expect("leaf base closure");
-        let tc = PinnedToolchain::pinned_for_test();
-        let subj = Subject::Leaf {
-            fn_name: "fnv1a_hash_u8".to_string(),
-            ssa_blake3: [0x11; 32],
-            elf_text_blake3: [0x22; 32],
-            stmt_blake3: [0x33; 32],
-        };
-        let _expected_claim_id = subj.claim_id(snap.source_closure_blake3());
-        let obs = DualKernelObservation {
-            lean_exit_ok: true,
-            nanoda_passed: true,
-            nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
-            nanoda_declarations_checked: 128,
-            leanchecker_paranoid_passed: true,
-            export_blake3: [0x44; 32],
-            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
-        };
-        let evidence = evaluate_release_gate(&tc, &snap, &base, subj, &obs)
-            .expect("pinned dual-kernel leaf evidence must succeed");
-        let receipt = ReleaseReceipt::from_evidence(&evidence);
-        let json = serde_json::to_string(&receipt).expect("serialize leaf release receipt");
-        let parsed: UntrustedReceipt =
-            serde_json::from_str(&json).expect("decode untrusted leaf receipt");
-        let reval = parsed
-            .revalidate(&ReleasePolicy::pinned_435())
-            .expect("leaf release receipt must revalidate");
-        assert_eq!(reval.receipt_blake3(), receipt.receipt_blake3());
-        assert_eq!(reval.subject_kind(), "leaf");
+        .expect("real proof_dir must satisfy compiled-in Leaf Fnv1aHashU8 source closure pin");
+        assert_eq!(
+            snap.source_closure_blake3_hex(),
+            ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8).pinned_source_closure_blake3()
+        );
+        assert!(ReleaseBasePin::for_approved_closure(ApprovedSourceClosure::Leaf(
+            LeafKernel::Fnv1aHashU8
+        ))
+        .is_some());
 
         #[cfg(unix)]
         {
-            let _ = fs::set_permissions(tmp.join("src_snap"), fs::Permissions::from_mode(0o700));
-            let _ = fs::set_permissions(tmp.join("staged_base"), fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(
+                sandbox.root.join("approved_snap"),
+                fs::Permissions::from_mode(0o700),
+            );
         }
-        let _ = fs::remove_dir_all(&tmp);
     }
 }

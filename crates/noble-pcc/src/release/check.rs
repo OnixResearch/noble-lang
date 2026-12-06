@@ -1,15 +1,72 @@
 #![forbid(unsafe_code)]
-//! Release Verification Gate: closed `Subject`, private-constructor `ReleaseEvidence`,
-//! unconvertible `DevDiagnostic`, and `evaluate_release_gate`.
+//! Single-Input PCC Release Verification Authority (`crates/noble-pcc/src/release/check.rs`).
+//!
+//! Structural Anti-Regression Invariants (Astra 6.2 Plan Audit §1):
+//! - ONE single-input release authority:
+//!   `ReleaseChecker::certify(&self, input: BoundObligation<'_>) -> Result<ReleaseEvidence, ReleaseDenial>`
+//! - NO detached `(&Subject, &Module)` pairing! `BoundObligation<'_>` has strictly PRIVATE fields
+//!   and family-specific `pub(crate)` constructors (`for_leaf`, `for_linked`,
+//!   `for_store_world_builtin`, `for_store_world_ssa`, `for_store_world_regalloc`) that take ONE
+//!   consumer-parsed program + extracted artifact bytes + resolved callees or allocation map and
+//!   internally derive:
+//!   1. the exact consumer-owned Lean module source,
+//!   2. the exact expected exported Lean theorem declarations AND Lean proposition type ASTs
+//!      (checked directly inside the `leanexport` NDJSON consumed by `nanoda_bin`),
+//!   3. the exact exported artifact byte-list definitions checked byte-for-byte in `leanexport`,
+//!   4. the exact `Subject` identity (`artifact_blake3`, `claim_id`, `canonical_ssa_blake3`).
+//! - FORBIDDEN: NO constructor taking raw Lean text, caller-authored statement digest, caller
+//!   success flags (`lean_exit_ok: true`), or an independently rendered module!
+//! - `DualKernelObservation` is strictly private inside `release::runner`; `evaluate_release_gate`
+//!   is strictly private inside `release::check`.
+//! - NONE of `BoundObligation`, `ReleaseEvidence`, `ReleaseChecker` derive `Deserialize` or `Default`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use noble_ssa::ir::blake3_domain;
+use noble_ssa::nssa_call_ir::{
+    Blake3Hex, CalleeMemoryEffect, CalleeOrigin, IsaRequirement, ParsedScalarCallFn,
+};
+use noble_ssa::nssa_store_world_ir::{StoreWorldCalleeStore, StoreWorldSsaProgram};
+use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::pcc_elf::{LeanTrustOptions, PINNED_LEAN_435_BINARY_SHA256};
+use crate::pcc_leaf::{
+    compute_leaf_ssa_blake3, compute_leaf_stmt_blake3, render_leaf_verification_lean, LeafKernel,
+};
+use crate::pcc_linked::{
+    all_callees_support_inclusive_resource_sound, compute_linked_module_name,
+    render_linked_pcc_lean_and_canonical_stmt, AdmittedCalleeOlean, CanonicalCalleeIdentifiers,
+    VerifiedOleanBytes,
+};
+use crate::pcc_store_world::{
+    compute_store_world_contract_core_digest, render_store_world_pcc_lean_module,
+    render_store_world_ssa_pcc_lean_and_canonical_stmt, AdmittedStoreWorldCalleeOlean,
+    AuthenticatedSwCalleeBinding, CanonicalStoreWorldCalleeIds, StoreWorldProgram,
+    VerifiedStoreWorldCalleeInfo, DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
+    PCC_STORE_WORLD_STMT_DOMAIN,
+};
+use crate::pcc_store_world_regalloc::{
+    render_regalloc_pcc_lean_module, validate_and_build_consumer_plan_and_prog,
+    RegallocAllocMapInput, DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
+    PCC_REGALLOC_STMT_DOMAIN,
+};
 
 use super::custody::{
-    AdmittedBaseClosure, PinnedToolchain, ReleaseDenial, SourceSnapshot, RELEASE_NANODA_STACK_BYTES,
-    RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
+    AdmittedBaseClosure, ApprovedSourceClosure, PinnedToolchain, ReleaseBasePin, ReleaseDenial,
+    SourceSnapshot, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
 };
+use super::runner::{
+    run_private_dual_kernel_check, DualKernelObservation, ExpectedBinderSpec,
+    ExpectedByteDefSpec, ExpectedConjunctSpec, ExpectedTheoremSpec, LeanFailureFamily,
+    ReleaseRunRequest,
+};
+
+static CHECKER_SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Decode a canonical 64-character lowercase/uppercase hexadecimal BLAKE3 digest into raw 32 bytes.
 pub fn decode_hex_32(hex: &str, field: &str) -> Result<[u8; 32], ReleaseDenial> {
@@ -169,11 +226,37 @@ pub enum Subject {
 impl Subject {
     pub const fn kind_tag(&self) -> &'static str {
         match self {
-            Self::Leaf { .. } => "leaf",
-            Self::Linked { .. } => "linked",
-            Self::StoreWorld { .. } => "store_world",
-            Self::StoreWorldRegalloc { .. } => "store_world_regalloc",
-            Self::TransitionSpec { .. } => "transition_spec",
+            Self::Leaf {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            } => "leaf",
+            Self::Linked {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
+            } => "linked",
+            Self::StoreWorld {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            } => "store_world",
+            Self::StoreWorldRegalloc {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            } => "store_world_regalloc",
+            Self::TransitionSpec {
+                spec_name: _,
+                spec_blake3: _,
+                stmt_blake3: _,
+            } => "transition_spec",
         }
     }
 
@@ -295,23 +378,1601 @@ impl Subject {
     }
 }
 
-/// Raw dual-kernel check observations evaluated by `evaluate_release_gate`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DualKernelObservation {
-    pub lean_exit_ok: bool,
-    pub nanoda_passed: bool,
-    pub nanoda_stack_size_bytes: u64,
-    pub nanoda_declarations_checked: usize,
-    pub leanchecker_paranoid_passed: bool,
-    pub export_blake3: [u8; 32],
-    pub axioms: Vec<String>,
+/// Single bound verification obligation accepted by `ReleaseChecker::certify`.
+///
+/// - Strictly PRIVATE fields
+/// - NO `Deserialize`, NO `Default`
+/// - Constructed ONLY by family-specific `pub(crate)` binders inside `release/check.rs` from ONE
+///   consumer-parsed program + extracted artifact bytes + resolved callees / alloc map!
+/// - Internally derives the Lean module, expected theorem type signatures, expected byte-list
+///   definitions, and `Subject` identity together so caller-detached subject/module pairing is
+///   impossible at compile time!
+#[derive(Debug)]
+pub struct BoundObligation<'a> {
+    approved_closure: ApprovedSourceClosure,
+    proof_dir: &'a Path,
+    subject: Subject,
+    mod_name: String,
+    lean_source: String,
+    stmt_blake3: String,
+    expected_theorems: Vec<ExpectedTheoremSpec>,
+    expected_byte_defs: Vec<ExpectedByteDefSpec>,
+    print_axioms_targets: Vec<String>,
+    extra_staged_callees: Vec<(String, Vec<u8>)>,
+    failure_family: LeanFailureFamily,
+    paranoid_min_timeout_ms: u64,
 }
 
-/// Private-constructor proof witness that ALL release custody & dual-kernel gates passed.
+/// Parameters for binding a `Linked` scalar-call release obligation.
+pub(crate) struct LinkedObligationInput<'a> {
+    pub(crate) parsed: &'a ParsedScalarCallFn,
+    pub(crate) resolved_offsets: &'a [usize],
+    pub(crate) caller_len: usize,
+    pub(crate) linked_image_bytes: &'a [u8],
+    pub(crate) verified_callees_count: usize,
+    pub(crate) caller_memory_effect: CalleeMemoryEffect,
+    pub(crate) caller_isa_required: IsaRequirement,
+    pub(crate) expected_static_stack_bytes: usize,
+    pub(crate) export_lifted: bool,
+    pub(crate) admitted_callees: &'a [AdmittedCalleeOlean],
+    pub(crate) proof_dir: &'a Path,
+}
+
+/// Parameters for binding a `StoreWorld` built-in release obligation.
+pub(crate) struct StoreWorldBuiltinObligationInput<'a> {
+    pub(crate) program: StoreWorldProgram,
+    pub(crate) fn_name: &'a str,
+    pub(crate) caller_len: usize,
+    pub(crate) linked_image_bytes: &'a [u8],
+    pub(crate) verified_callees: &'a [VerifiedStoreWorldCalleeInfo],
+    pub(crate) static_stack_bound_bytes: usize,
+    pub(crate) proof_dir: &'a Path,
+}
+
+/// Parameters for binding a `StoreWorld` SSA release obligation.
+pub(crate) struct StoreWorldSsaObligationInput<'a> {
+    pub(crate) parsed: &'a StoreWorldSsaProgram,
+    pub(crate) fn_name: &'a str,
+    pub(crate) caller_len: usize,
+    pub(crate) linked_image_bytes: &'a [u8],
+    pub(crate) verified_callees: &'a [VerifiedStoreWorldCalleeInfo],
+    pub(crate) direct_sw_bindings: &'a BTreeMap<usize, AuthenticatedSwCalleeBinding>,
+    pub(crate) sw_store: Option<&'a StoreWorldCalleeStore>,
+    pub(crate) admitted_sw_oleans: &'a [AdmittedStoreWorldCalleeOlean],
+    pub(crate) export_lifted: bool,
+    pub(crate) static_stack_bound_bytes: usize,
+    pub(crate) proof_dir: &'a Path,
+}
+
+impl<'a> BoundObligation<'a> {
+    /// Family 1 (`Leaf`): bind a proved standalone PIC leaf kernel + extracted ELF bytes.
+    pub(crate) fn for_leaf(
+        leaf: LeafKernel,
+        fn_name: &'a str,
+        extracted_bytes: &'a [u8],
+        proof_dir: &'a Path,
+    ) -> Result<Self, ReleaseDenial> {
+        if extracted_bytes.len() != leaf.expected_len() {
+            return Err(ReleaseDenial::new(
+                "E_PCC_LEAF_BYTES_MISMATCH",
+                format!(
+                    "leaf `{}` extracted {} bytes, expected canonical length {}",
+                    leaf.canonical_name(),
+                    extracted_bytes.len(),
+                    leaf.expected_len()
+                ),
+            ));
+        }
+
+        let approved_closure = ApprovedSourceClosure::Leaf(leaf);
+        let pinned_sem = approved_closure.pinned_family_semantics_blake3();
+        let lean_source = render_leaf_verification_lean(leaf, extracted_bytes);
+        let stmt_blake3_hex = compute_leaf_stmt_blake3(&lean_source);
+        let ssa_blake3_hex = compute_leaf_ssa_blake3(leaf, pinned_sem);
+        let mod_name = format!("NoblePccLeaf_{}", leaf.canonical_name());
+        let emitted_def_name = format!("emittedBytes_{}", leaf.canonical_name());
+
+        let ssa_b3 = decode_hex_32(&ssa_blake3_hex, "ssa_blake3")?;
+        let elf_b3 = *blake3::hash(extracted_bytes).as_bytes();
+        let stmt_b3 = decode_hex_32(&stmt_blake3_hex, "stmt_blake3")?;
+
+        let subject = Subject::Leaf {
+            fn_name: fn_name.to_string(),
+            ssa_blake3: ssa_b3,
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+        };
+
+        let expected_theorems = vec![
+            build_leaf_soundness_theorem_spec(leaf),
+            ExpectedTheoremSpec::ExactListUInt8Eq {
+                name: "emittedBytes_eq_proved".to_string(),
+                lhs_const: emitted_def_name.clone(),
+                rhs_const: leaf.lean_bytes_ident().to_string(),
+            },
+        ];
+        let expected_byte_defs = vec![ExpectedByteDefSpec {
+            def_name: emitted_def_name,
+            is_chunked_list: false,
+            expected_bytes: extracted_bytes.to_vec(),
+        }];
+        let print_axioms_targets = vec![
+            leaf.lean_theorem_ident().to_string(),
+            "emittedBytes_eq_proved".to_string(),
+        ];
+
+        Ok(Self {
+            approved_closure,
+            proof_dir,
+            subject,
+            mod_name,
+            lean_source,
+            stmt_blake3: stmt_blake3_hex,
+            expected_theorems,
+            expected_byte_defs,
+            print_axioms_targets,
+            extra_staged_callees: Vec::new(),
+            failure_family: LeanFailureFamily::Leaf,
+            paranoid_min_timeout_ms: 180_000,
+        })
+    }
+
+    /// Family 2 (`Linked`): bind ONE consumer-parsed `ParsedScalarCallFn` + extracted linked ELF
+    /// image bytes + resolved callee offsets/oleans.
+    pub(crate) fn for_linked(input: LinkedObligationInput<'a>) -> Result<Self, ReleaseDenial> {
+        let LinkedObligationInput {
+            parsed,
+            resolved_offsets,
+            caller_len,
+            linked_image_bytes,
+            verified_callees_count,
+            caller_memory_effect,
+            caller_isa_required,
+            expected_static_stack_bytes,
+            export_lifted,
+            admitted_callees,
+            proof_dir,
+        } = input;
+
+        if caller_len > linked_image_bytes.len() {
+            return Err(ReleaseDenial::new(
+                "E_PCC_LINKED_VERIFICATION_FAILED",
+                format!(
+                    "caller_len ({caller_len}) exceeds linked_image_bytes length ({})",
+                    linked_image_bytes.len()
+                ),
+            ));
+        }
+        let caller_bytes = &linked_image_bytes[..caller_len];
+        let approved_closure = ApprovedSourceClosure::Linked;
+        let pinned_sem = approved_closure.pinned_family_semantics_blake3();
+        let raw_linked_blake3 = blake3::hash(linked_image_bytes).to_hex().to_string();
+        let linked_text_blake3 = hash_pcc_text_bytes(linked_image_bytes);
+
+        let mod_name = compute_linked_module_name(
+            parsed,
+            parsed.params.len(),
+            expected_static_stack_bytes,
+            caller_memory_effect,
+            caller_isa_required,
+            &linked_text_blake3,
+            pinned_sem,
+        )
+        .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.to_string()))?;
+
+        let (lean_source, stmt_blake3_hex, static_stack_bound_bytes) =
+            render_linked_pcc_lean_and_canonical_stmt(
+                &mod_name,
+                parsed,
+                resolved_offsets,
+                caller_bytes,
+                linked_image_bytes,
+                &raw_linked_blake3,
+                export_lifted,
+            )
+            .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.to_string()))?;
+
+        if static_stack_bound_bytes != expected_static_stack_bytes {
+            return Err(ReleaseDenial::new(
+                "E_PCC_LINKED_STACK_BOUND_MISMATCH",
+                format!(
+                    "rendered static stack bound ({static_stack_bound_bytes} B) disagrees with expected ({expected_static_stack_bytes} B)"
+                ),
+            ));
+        }
+
+        let ssa_b3 = decode_hex_32(&parsed.canonical_ssa_blake3, "ssa_blake3")?;
+        let elf_b3 = *blake3::hash(linked_image_bytes).as_bytes();
+        let stmt_b3 = decode_hex_32(&stmt_blake3_hex, "stmt_blake3")?;
+        let subject = Subject::Linked {
+            fn_name: parsed.fn_name.clone(),
+            ssa_blake3: ssa_b3,
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+            callee_count: verified_callees_count,
+        };
+
+        let stack_u64 = static_stack_bound_bytes as u64;
+        let prog_const = format!("{mod_name}Prog");
+        let entry_pre_const = format!("{mod_name}EntryPre");
+        let chunks_const = format!("{mod_name}LinkedImageChunks");
+        let callees_const = format!("{mod_name}LinkedCallees");
+
+        let theorem_name = format!("{mod_name}_linked_binary_sound");
+        let nonvac_name = format!("{mod_name}_entry_pre_nonvacuous");
+
+        let mut expected_theorems = vec![
+            build_linked_sound_theorem_spec(
+                &theorem_name,
+                stack_u64,
+                &prog_const,
+                &entry_pre_const,
+                &chunks_const,
+                &callees_const,
+                false,
+            ),
+            build_nonvacuous_theorem_spec(
+                &nonvac_name,
+                stack_u64,
+                "X86_64CallLinkSem.EntryPreSat",
+                &entry_pre_const,
+            ),
+        ];
+        let mut print_axioms_targets = vec![theorem_name, nonvac_name];
+
+        if all_callees_support_inclusive_resource_sound(parsed) {
+            let inc_name = format!("{mod_name}_inclusive_resource_sound");
+            expected_theorems.push(build_linked_sound_theorem_spec(
+                &inc_name,
+                stack_u64,
+                &prog_const,
+                &entry_pre_const,
+                &chunks_const,
+                &callees_const,
+                true,
+            ));
+            print_axioms_targets.push(inc_name);
+        }
+
+        if export_lifted {
+            let canon = CanonicalCalleeIdentifiers::from_validated_module(&mod_name)
+                .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.to_string()))?;
+            let frame_thm = canon.lean_frame_theorem().to_string();
+            let res_thm = canon.lean_resource_theorem().to_string();
+            expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
+                name: frame_thm.clone(),
+                expected_leading_foralls: vec![
+                    ExpectedBinderSpec::Arrow {
+                        required_consts: vec![
+                            "X86_64Avx2Sem.YmmReg".to_string(),
+                            "X86_64Avx2Sem.Ymm".to_string(),
+                        ],
+                    },
+                    ExpectedBinderSpec::Arrow {
+                        required_consts: vec![
+                            "X86_64Avx2Sem.YmmReg".to_string(),
+                            "BitVec".to_string(),
+                        ],
+                    },
+                    ExpectedBinderSpec::Arrow {
+                        required_consts: vec![
+                            "X86_64Avx2Sem.KReg".to_string(),
+                            "BitVec".to_string(),
+                        ],
+                    },
+                ],
+                expected_let_consts: Vec::new(),
+                expected_inner_foralls: 0,
+                expected_exists_count: 0,
+                expected_body_head: Some("X86_64CallLinkSem.CalleeFramePreserving".to_string()),
+                expected_conjuncts: Vec::new(),
+                required_consts_anywhere: vec![
+                    "X86_64CallLinkSem.CalleeFramePreserving".to_string(),
+                    "X86_64CallLinkSem.callerToCalleeContract".to_string(),
+                    prog_const.clone(),
+                    entry_pre_const.clone(),
+                ],
+            });
+            expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
+                name: res_thm.clone(),
+                expected_leading_foralls: vec![
+                    ExpectedBinderSpec::AppHead {
+                        head_const: "Nat".to_string(),
+                        required_consts: vec!["Nat".to_string()],
+                    },
+                    ExpectedBinderSpec::Arrow {
+                        required_consts: vec![
+                            "X86_64Avx2Sem.YmmReg".to_string(),
+                            "X86_64Avx2Sem.Ymm".to_string(),
+                        ],
+                    },
+                    ExpectedBinderSpec::Arrow {
+                        required_consts: vec![
+                            "X86_64Avx2Sem.YmmReg".to_string(),
+                            "BitVec".to_string(),
+                        ],
+                    },
+                    ExpectedBinderSpec::Arrow {
+                        required_consts: vec![
+                            "X86_64Avx2Sem.KReg".to_string(),
+                            "BitVec".to_string(),
+                        ],
+                    },
+                ],
+                expected_let_consts: Vec::new(),
+                expected_inner_foralls: 0,
+                expected_exists_count: 0,
+                expected_body_head: Some("X86_64CallLinkSem.CalleeResourceSound".to_string()),
+                expected_conjuncts: Vec::new(),
+                required_consts_anywhere: vec![
+                    "X86_64CallLinkSem.CalleeResourceSound".to_string(),
+                    format!("{mod_name}_as_linked_callee"),
+                ],
+            });
+            print_axioms_targets.push(frame_thm);
+            print_axioms_targets.push(res_thm);
+        }
+
+        let expected_byte_defs = vec![ExpectedByteDefSpec {
+            def_name: chunks_const,
+            is_chunked_list: true,
+            expected_bytes: linked_image_bytes.to_vec(),
+        }];
+
+        let parsed_imports_self = parsed.callees.iter().any(|c| {
+            matches!(
+                &c.origin,
+                CalleeOrigin::CertifiedCaller { lean_module, .. } if lean_module == &mod_name
+            )
+        });
+        let extra_staged_callees: Vec<(String, Vec<u8>)> = admitted_callees
+            .iter()
+            .filter(|c| parsed_imports_self || c.lean_module != mod_name)
+            .map(|c| (c.lean_module.clone(), c.olean_bytes().to_vec()))
+            .collect();
+
+        Ok(Self {
+            approved_closure,
+            proof_dir,
+            subject,
+            mod_name,
+            lean_source,
+            stmt_blake3: stmt_blake3_hex,
+            expected_theorems,
+            expected_byte_defs,
+            print_axioms_targets,
+            extra_staged_callees,
+            failure_family: LeanFailureFamily::Linked,
+            paranoid_min_timeout_ms: 300_000,
+        })
+    }
+
+    /// Family 3A (`StoreWorld` built-in): bind a canonical `StoreWorldProgram` + extracted ELF bytes.
+    pub(crate) fn for_store_world_builtin(
+        input: StoreWorldBuiltinObligationInput<'a>,
+    ) -> Result<Self, ReleaseDenial> {
+        let StoreWorldBuiltinObligationInput {
+            program,
+            fn_name,
+            caller_len,
+            linked_image_bytes,
+            verified_callees,
+            static_stack_bound_bytes,
+            proof_dir,
+        } = input;
+
+        if caller_len > linked_image_bytes.len() {
+            return Err(ReleaseDenial::new(
+                "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                format!(
+                    "caller_len ({caller_len}) exceeds linked_image_bytes length ({})",
+                    linked_image_bytes.len()
+                ),
+            ));
+        }
+        let caller_bytes = &linked_image_bytes[..caller_len];
+        let lean_source = render_store_world_pcc_lean_module(
+            program,
+            caller_bytes,
+            linked_image_bytes,
+            verified_callees,
+        )
+        .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.to_string()))?;
+        let stmt_blake3_hex = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, lean_source.as_bytes());
+        let elf_b3 = *blake3::hash(linked_image_bytes).as_bytes();
+        let stmt_b3 = decode_hex_32(&stmt_blake3_hex, "stmt_blake3")?;
+
+        let subject = Subject::StoreWorld {
+            fn_name: fn_name.to_string(),
+            ssa_blake3: [0u8; 32],
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+        };
+
+        let prog_const = format!("X86_64StoreWorldSem.{}", program.lean_prog_ident());
+        let entry_pre_const = format!("X86_64StoreWorldSem.{}", program.lean_entry_pre_ident());
+        let stack_u64 = static_stack_bound_bytes as u64;
+
+        let expected_theorems = vec![
+            build_store_world_sound_theorem_spec(
+                "sw_store_world_pcc_sound",
+                stack_u64,
+                &prog_const,
+                &entry_pre_const,
+                "swLinkedImageChunks",
+                "swLinkedCallees",
+                false,
+            ),
+            build_store_world_sound_theorem_spec(
+                "sw_inclusive_resource_sound",
+                stack_u64,
+                &prog_const,
+                &entry_pre_const,
+                "swLinkedImageChunks",
+                "swLinkedCallees",
+                true,
+            ),
+            build_nonvacuous_theorem_spec(
+                "sw_entry_pre_nonvacuous",
+                stack_u64,
+                "X86_64StoreWorldSem.SWEntryPreSat",
+                &entry_pre_const,
+            ),
+        ];
+        let expected_byte_defs = vec![ExpectedByteDefSpec {
+            def_name: "swLinkedImageChunks".to_string(),
+            is_chunked_list: true,
+            expected_bytes: linked_image_bytes.to_vec(),
+        }];
+        let print_axioms_targets = vec![
+            "sw_store_world_pcc_sound".to_string(),
+            "sw_inclusive_resource_sound".to_string(),
+            "sw_entry_pre_nonvacuous".to_string(),
+        ];
+
+        Ok(Self {
+            approved_closure: ApprovedSourceClosure::StoreWorld,
+            proof_dir,
+            subject,
+            mod_name: "StoreWorldPccVerify".to_string(),
+            lean_source,
+            stmt_blake3: stmt_blake3_hex,
+            expected_theorems,
+            expected_byte_defs,
+            print_axioms_targets,
+            extra_staged_callees: Vec::new(),
+            failure_family: LeanFailureFamily::StoreWorld,
+            paranoid_min_timeout_ms: DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
+        })
+    }
+
+    /// Family 3B (`StoreWorld` SSA): bind ONE consumer-parsed `StoreWorldSsaProgram` + extracted
+    /// ELF bytes + authenticated transitive callees.
+    pub(crate) fn for_store_world_ssa(
+        input: StoreWorldSsaObligationInput<'a>,
+    ) -> Result<Self, ReleaseDenial> {
+        let StoreWorldSsaObligationInput {
+            parsed,
+            fn_name,
+            caller_len,
+            linked_image_bytes,
+            verified_callees,
+            direct_sw_bindings,
+            sw_store,
+            admitted_sw_oleans,
+            export_lifted,
+            static_stack_bound_bytes,
+            proof_dir,
+        } = input;
+
+        if caller_len > linked_image_bytes.len() {
+            return Err(ReleaseDenial::new(
+                "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                format!(
+                    "caller_len ({caller_len}) exceeds linked_image_bytes length ({})",
+                    linked_image_bytes.len()
+                ),
+            ));
+        }
+        let approved_closure = ApprovedSourceClosure::StoreWorld;
+        let pinned_sem = approved_closure.pinned_family_semantics_blake3();
+        let raw_linked_hash = blake3::hash(linked_image_bytes).to_hex().to_string();
+        let raw_linked_hash_hex = Blake3Hex::parse(&raw_linked_hash)
+            .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.to_string()))?;
+        let linked_text_b3 = hash_pcc_text_bytes(linked_image_bytes);
+
+        let register_canon_ids = if export_lifted {
+            let core_digest = compute_store_world_contract_core_digest(
+                parsed,
+                &raw_linked_hash,
+                &linked_text_b3,
+            );
+            Some(
+                CanonicalStoreWorldCalleeIds::from_identity_hashes(
+                    &core_digest,
+                    &linked_text_b3,
+                    pinned_sem,
+                )
+                .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        let caller_bytes = &linked_image_bytes[..caller_len];
+        let (lean_source, stmt_blake3_hex, binding_theorems) =
+            render_store_world_ssa_pcc_lean_and_canonical_stmt(
+                parsed,
+                caller_bytes,
+                linked_image_bytes,
+                verified_callees,
+                direct_sw_bindings,
+                sw_store,
+                register_canon_ids
+                    .as_ref()
+                    .map(|ids| (ids, &raw_linked_hash_hex)),
+            )
+            .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.to_string()))?;
+
+        let ssa_b3 = decode_hex_32(parsed.ssa_blake3(), "ssa_blake3")?;
+        let elf_b3 = *blake3::hash(linked_image_bytes).as_bytes();
+        let stmt_b3 = decode_hex_32(&stmt_blake3_hex, "stmt_blake3")?;
+
+        let subject = Subject::StoreWorld {
+            fn_name: fn_name.to_string(),
+            ssa_blake3: ssa_b3,
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+        };
+
+        let mod_name = register_canon_ids
+            .as_ref()
+            .map(|ids| ids.lean_module().to_string())
+            .unwrap_or_else(|| "StoreWorldPccVerify".to_string());
+        let ns_prefix = register_canon_ids
+            .as_ref()
+            .map(|ids| format!("{}.", ids.lean_module()))
+            .unwrap_or_default();
+
+        let prog_const = format!("{ns_prefix}swParsedProg");
+        let entry_pre_const = format!("{ns_prefix}swParsedEntryPre");
+        let chunks_const = format!("{ns_prefix}swLinkedImageChunks");
+        let callees_const = format!("{ns_prefix}swLinkedCallees");
+        let stack_u64 = static_stack_bound_bytes as u64;
+
+        let sound_thm = format!("{ns_prefix}sw_store_world_pcc_sound");
+        let inc_thm = format!("{ns_prefix}sw_inclusive_resource_sound");
+        let nonvac_thm = format!("{ns_prefix}sw_entry_pre_nonvacuous");
+
+        let mut expected_theorems = vec![
+            build_store_world_sound_theorem_spec(
+                &sound_thm,
+                stack_u64,
+                &prog_const,
+                &entry_pre_const,
+                &chunks_const,
+                &callees_const,
+                false,
+            ),
+            build_store_world_sound_theorem_spec(
+                &inc_thm,
+                stack_u64,
+                &prog_const,
+                &entry_pre_const,
+                &chunks_const,
+                &callees_const,
+                true,
+            ),
+            build_nonvacuous_theorem_spec(
+                &nonvac_thm,
+                stack_u64,
+                "X86_64StoreWorldSem.SWEntryPreSat",
+                &entry_pre_const,
+            ),
+        ];
+        let mut print_axioms_targets = vec![sound_thm, inc_thm, nonvac_thm];
+
+        if let Some(ref canon_ids) = register_canon_ids {
+            let fn_ident = canon_ids.lean_callee_fn().to_string();
+            let frame_thm = canon_ids.lean_frame_theorem().to_string();
+            let res_thm = canon_ids.lean_resource_theorem().to_string();
+            let contract_thm = canon_ids.lean_contract_theorem().to_string();
+            expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
+                name: frame_thm.clone(),
+                expected_leading_foralls: sw_lifted_four_binders(),
+                expected_let_consts: Vec::new(),
+                expected_inner_foralls: 0,
+                expected_exists_count: 0,
+                expected_body_head: Some("X86_64CallLinkSem.CalleeFramePreserving".to_string()),
+                expected_conjuncts: Vec::new(),
+                required_consts_anywhere: vec![
+                    "X86_64CallLinkSem.CalleeFramePreserving".to_string(),
+                    fn_ident.clone(),
+                ],
+            });
+            expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
+                name: res_thm.clone(),
+                expected_leading_foralls: sw_lifted_four_binders(),
+                expected_let_consts: Vec::new(),
+                expected_inner_foralls: 0,
+                expected_exists_count: 0,
+                expected_body_head: Some("X86_64CallLinkSem.CalleeResourceSound".to_string()),
+                expected_conjuncts: Vec::new(),
+                required_consts_anywhere: vec![
+                    "X86_64CallLinkSem.CalleeResourceSound".to_string(),
+                    fn_ident.clone(),
+                ],
+            });
+            expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
+                name: contract_thm.clone(),
+                expected_leading_foralls: sw_lifted_four_binders(),
+                expected_let_consts: vec![vec![fn_ident]],
+                expected_inner_foralls: 0,
+                expected_exists_count: 0,
+                expected_body_head: None,
+                expected_conjuncts: vec![
+                    ExpectedConjunctSpec::AppHead {
+                        head_const: "X86_64CallLinkSem.CalleeResourceSound".to_string(),
+                        required_consts: vec!["X86_64CallLinkSem.CalleeResourceSound".to_string()],
+                    },
+                    ExpectedConjunctSpec::Forall {
+                        required_consts: vec![
+                            "X86_64StoreWorldSem.ExecStoreWorldLinkedWithRes".to_string(),
+                            "X86_64StoreWorldSem.swStepBound".to_string(),
+                            "NobleMemSem.memFramePreserved".to_string(),
+                            prog_const.clone(),
+                        ],
+                    },
+                ],
+                required_consts_anywhere: vec![
+                    "X86_64CallLinkSem.CalleeResourceSound".to_string(),
+                    "X86_64StoreWorldSem.ExecStoreWorldLinkedWithRes".to_string(),
+                ],
+            });
+            print_axioms_targets.push(frame_thm);
+            print_axioms_targets.push(res_thm);
+            print_axioms_targets.push(contract_thm);
+        }
+
+        for bthm in binding_theorems {
+            let is_universal_res = bthm.contains("sw_callee_universal_res_");
+            let spec = if is_universal_res {
+                ExpectedTheoremSpec::StructuredProp {
+                    name: bthm.clone(),
+                    expected_leading_foralls: vec![
+                        ExpectedBinderSpec::Arrow {
+                            required_consts: vec![
+                                "X86_64Avx2Sem.YmmReg".to_string(),
+                                "X86_64Avx2Sem.Ymm".to_string(),
+                            ],
+                        },
+                        ExpectedBinderSpec::Arrow {
+                            required_consts: vec![
+                                "X86_64Avx2Sem.YmmReg".to_string(),
+                                "BitVec".to_string(),
+                            ],
+                        },
+                        ExpectedBinderSpec::Arrow {
+                            required_consts: vec![
+                                "X86_64Avx2Sem.KReg".to_string(),
+                                "BitVec".to_string(),
+                            ],
+                        },
+                    ],
+                    expected_let_consts: vec![
+                        vec![],
+                        vec!["X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string()],
+                        vec!["X86_64StoreWorldSem.storeWorldToCalleeContract".to_string()],
+                        vec!["X86_64StoreWorldSem.swStaticStackBound".to_string()],
+                        vec!["X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn".to_string()],
+                        vec!["X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn".to_string()],
+                    ],
+                    expected_inner_foralls: 0,
+                    expected_exists_count: 0,
+                    expected_body_head: None,
+                    expected_conjuncts: vec![
+                        ExpectedConjunctSpec::AppHead {
+                            head_const: "X86_64CallLinkSem.CalleeResourceSound".to_string(),
+                            required_consts: vec![
+                                "X86_64CallLinkSem.CalleeResourceSound".to_string(),
+                            ],
+                        },
+                        ExpectedConjunctSpec::Forall {
+                            required_consts: vec![
+                                "X86_64StoreWorldSem.ExecStoreWorldLinkedWithRes".to_string(),
+                                "X86_64StoreWorldSem.swStepBound".to_string(),
+                                "NobleMemSem.memFramePreserved".to_string(),
+                            ],
+                        },
+                    ],
+                    required_consts_anywhere: vec![
+                        "X86_64CallLinkSem.CalleeResourceSound".to_string(),
+                        "X86_64StoreWorldSem.ExecStoreWorldLinkedWithRes".to_string(),
+                    ],
+                }
+            } else {
+                ExpectedTheoremSpec::StructuredProp {
+                    name: bthm.clone(),
+                    expected_leading_foralls: vec![
+                        ExpectedBinderSpec::Arrow {
+                            required_consts: vec![
+                                "X86_64Avx2Sem.YmmReg".to_string(),
+                                "X86_64Avx2Sem.Ymm".to_string(),
+                            ],
+                        },
+                        ExpectedBinderSpec::Arrow {
+                            required_consts: vec![
+                                "X86_64Avx2Sem.YmmReg".to_string(),
+                                "BitVec".to_string(),
+                            ],
+                        },
+                        ExpectedBinderSpec::Arrow {
+                            required_consts: vec![
+                                "X86_64Avx2Sem.KReg".to_string(),
+                                "BitVec".to_string(),
+                            ],
+                        },
+                    ],
+                    expected_let_consts: vec![
+                        vec![],
+                        vec![],
+                        vec!["X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string()],
+                        vec!["X86_64StoreWorldSem.swStaticStackBound".to_string()],
+                    ],
+                    expected_inner_foralls: 0,
+                    expected_exists_count: 0,
+                    expected_body_head: None,
+                    expected_conjuncts: vec![
+                        ExpectedConjunctSpec::AppHead {
+                            head_const: "Eq".to_string(),
+                            required_consts: vec!["Eq".to_string()],
+                        },
+                        ExpectedConjunctSpec::AppHead {
+                            head_const: "Eq".to_string(),
+                            required_consts: vec!["Eq".to_string()],
+                        },
+                        ExpectedConjunctSpec::AppHead {
+                            head_const: "Eq".to_string(),
+                            required_consts: vec!["Eq".to_string()],
+                        },
+                        ExpectedConjunctSpec::AppHead {
+                            head_const: "Eq".to_string(),
+                            required_consts: vec![
+                                "Eq".to_string(),
+                                "X86_64StoreWorldSem.storeWorldToCalleeContract".to_string(),
+                            ],
+                        },
+                        ExpectedConjunctSpec::AppHead {
+                            head_const: "Eq".to_string(),
+                            required_consts: vec![
+                                "Eq".to_string(),
+                                "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn".to_string(),
+                            ],
+                        },
+                        ExpectedConjunctSpec::AppHead {
+                            head_const: "Eq".to_string(),
+                            required_consts: vec![
+                                "Eq".to_string(),
+                                "X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn"
+                                    .to_string(),
+                            ],
+                        },
+                    ],
+                    required_consts_anywhere: vec![
+                        "X86_64StoreWorldSem.storeWorldToCalleeContract".to_string(),
+                        "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn".to_string(),
+                        "X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn".to_string(),
+                    ],
+                }
+            };
+            expected_theorems.push(spec);
+            print_axioms_targets.push(bthm);
+        }
+
+        let expected_byte_defs = vec![ExpectedByteDefSpec {
+            def_name: chunks_const,
+            is_chunked_list: true,
+            expected_bytes: linked_image_bytes.to_vec(),
+        }];
+
+        let extra_staged_callees: Vec<(String, Vec<u8>)> = admitted_sw_oleans
+            .iter()
+            .map(|c| {
+                (
+                    c.canon_ids().lean_module().to_string(),
+                    c.olean().as_bytes().to_vec(),
+                )
+            })
+            .collect();
+
+        Ok(Self {
+            approved_closure,
+            proof_dir,
+            subject,
+            mod_name,
+            lean_source,
+            stmt_blake3: stmt_blake3_hex,
+            expected_theorems,
+            expected_byte_defs,
+            print_axioms_targets,
+            extra_staged_callees,
+            failure_family: LeanFailureFamily::StoreWorld,
+            paranoid_min_timeout_ms: DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
+        })
+    }
+
+    /// Family 4 (`StoreWorldRegalloc`): bind ONE consumer-parsed leaf `StoreWorldSsaProgram` +
+    /// validated `RegallocAllocMapInput` + extracted ELF `.text` bytes.
+    pub(crate) fn for_store_world_regalloc(
+        parsed: &'a StoreWorldSsaProgram,
+        alloc_map: &'a RegallocAllocMapInput,
+        alloc_map_raw: &'a [u8],
+        elf_text_bytes: &'a [u8],
+        proof_dir: &'a Path,
+    ) -> Result<Self, ReleaseDenial> {
+        let (plan, prog) = validate_and_build_consumer_plan_and_prog(parsed, alloc_map)
+            .map_err(|e| ReleaseDenial::new("E_PCC_REGALLOC_ALLOC_MAP_INVALID", e.to_string()))?;
+
+        let alloc_map_b3 = *blake3::hash(alloc_map_raw).as_bytes();
+        let alloc_map_hex = blake3::Hash::from_bytes(alloc_map_b3).to_hex().to_string();
+        let elf_b3 = *blake3::hash(elf_text_bytes).as_bytes();
+        let raw_text_hex = blake3::Hash::from_bytes(elf_b3).to_hex().to_string();
+
+        let mod_id_hash = blake3_domain(
+            "noble-pcc-regalloc-mod/v1",
+            format!(
+                "{}:{}:{}:{}",
+                parsed.fn_name(),
+                parsed.ssa_blake3(),
+                raw_text_hex,
+                alloc_map_hex
+            )
+            .as_bytes(),
+        );
+        let mod_name = format!("NoblePccRegAlloc_{}", &mod_id_hash[..16]);
+        let lean_source = render_regalloc_pcc_lean_module(
+            &mod_name,
+            parsed.fn_name(),
+            &plan,
+            &prog,
+            elf_text_bytes,
+        );
+        let stmt_blake3_hex = blake3_domain(PCC_REGALLOC_STMT_DOMAIN, lean_source.as_bytes());
+        let ssa_b3 = decode_hex_32(parsed.ssa_blake3(), "ssa_blake3")?;
+        let stmt_b3 = decode_hex_32(&stmt_blake3_hex, "stmt_blake3")?;
+
+        let subject = Subject::StoreWorldRegalloc {
+            fn_name: parsed.fn_name().to_string(),
+            ssa_blake3: ssa_b3,
+            alloc_map_blake3: alloc_map_b3,
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+        };
+
+        let plan_const = format!("{mod_name}.regallocPlan");
+        let prog_const = format!("{mod_name}.regallocProg");
+        let bytes_const = format!("{mod_name}.regallocElfBytes");
+        let thm_val = format!("{mod_name}.regalloc_elf_validates");
+        let thm_snd = format!("{mod_name}.regalloc_elf_sound");
+
+        let expected_theorems = vec![
+            ExpectedTheoremSpec::ExactBoolAppEqTrue {
+                name: thm_val.clone(),
+                validator_const: "X86_64RegAllocSem.validateRegAllocProg".to_string(),
+                arg_consts: vec![plan_const.clone(), prog_const.clone(), bytes_const.clone()],
+            },
+            ExpectedTheoremSpec::StructuredProp {
+                name: thm_snd.clone(),
+                expected_leading_foralls: vec![
+                    ExpectedBinderSpec::AppHead {
+                        head_const: "X86_64RegAllocSem.RegFile".to_string(),
+                        required_consts: vec!["X86_64RegAllocSem.RegFile".to_string()],
+                    },
+                    ExpectedBinderSpec::AppHead {
+                        head_const: "X86_64RegAllocSem.X86Flags".to_string(),
+                        required_consts: vec!["X86_64RegAllocSem.X86Flags".to_string()],
+                    },
+                    ExpectedBinderSpec::AppHead {
+                        head_const: "BitVec".to_string(),
+                        required_consts: vec!["BitVec".to_string()],
+                    },
+                    ExpectedBinderSpec::AppHead {
+                        head_const: "BitVec".to_string(),
+                        required_consts: vec!["BitVec".to_string()],
+                    },
+                    ExpectedBinderSpec::AppHead {
+                        head_const: "BitVec".to_string(),
+                        required_consts: vec!["BitVec".to_string()],
+                    },
+                    ExpectedBinderSpec::AppHead {
+                        head_const: "BitVec".to_string(),
+                        required_consts: vec!["BitVec".to_string()],
+                    },
+                    ExpectedBinderSpec::AppHead {
+                        head_const: "X86_64RegAllocSem.Mem".to_string(),
+                        required_consts: vec!["X86_64RegAllocSem.Mem".to_string()],
+                    },
+                    ExpectedBinderSpec::AppHead {
+                        head_const: "X86_64RegAllocSem.stmtHeapDisjoint".to_string(),
+                        required_consts: vec![
+                            "X86_64RegAllocSem.stmtHeapDisjoint".to_string(),
+                            "X86_64RegAllocSem.planTotalStack".to_string(),
+                            plan_const.clone(),
+                            prog_const.clone(),
+                        ],
+                    },
+                ],
+                expected_let_consts: Vec::new(),
+                expected_inner_foralls: 0,
+                expected_exists_count: 2,
+                expected_body_head: None,
+                expected_conjuncts: vec![
+                    ExpectedConjunctSpec::AppHead {
+                        head_const: "Eq".to_string(),
+                        required_consts: vec![
+                            "X86_64RegAllocSem.execX86".to_string(),
+                            "X86_64RegAllocSem.initMachineState".to_string(),
+                            bytes_const.clone(),
+                        ],
+                    },
+                    ExpectedConjunctSpec::AppHead {
+                        head_const: "Eq".to_string(),
+                        required_consts: vec!["Bool.true".to_string()],
+                    },
+                    ExpectedConjunctSpec::AppHead {
+                        head_const: "Eq".to_string(),
+                        required_consts: vec![
+                            "X86_64RegAllocSem.evalRegAllocSource".to_string(),
+                            prog_const.clone(),
+                        ],
+                    },
+                    ExpectedConjunctSpec::Forall {
+                        required_consts: vec![
+                            "X86_64RegAllocSem.inStackFrame".to_string(),
+                            "X86_64RegAllocSem.planTotalStack".to_string(),
+                            "X86_64RegAllocSem.evalRegAllocSource".to_string(),
+                            plan_const.clone(),
+                            prog_const.clone(),
+                        ],
+                    },
+                    ExpectedConjunctSpec::Forall {
+                        required_consts: vec!["X86_64RegAllocSem.Gpr.isSysVPreserved".to_string()],
+                    },
+                ],
+                required_consts_anywhere: vec![
+                    "X86_64RegAllocSem.execX86".to_string(),
+                    "X86_64RegAllocSem.evalRegAllocSource".to_string(),
+                    bytes_const.clone(),
+                    plan_const,
+                    prog_const,
+                ],
+            },
+        ];
+        let expected_byte_defs = vec![ExpectedByteDefSpec {
+            def_name: bytes_const,
+            is_chunked_list: false,
+            expected_bytes: elf_text_bytes.to_vec(),
+        }];
+        let print_axioms_targets = vec![thm_val, thm_snd];
+
+        Ok(Self {
+            approved_closure: ApprovedSourceClosure::StoreWorldRegalloc,
+            proof_dir,
+            subject,
+            mod_name,
+            lean_source,
+            stmt_blake3: stmt_blake3_hex,
+            expected_theorems,
+            expected_byte_defs,
+            print_axioms_targets,
+            extra_staged_callees: Vec::new(),
+            failure_family: LeanFailureFamily::StoreWorldRegalloc,
+            paranoid_min_timeout_ms: DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
+        })
+    }
+
+    pub fn subject(&self) -> &Subject {
+        &self.subject
+    }
+
+    pub(crate) fn lean_source(&self) -> &str {
+        &self.lean_source
+    }
+}
+
+fn sw_lifted_four_binders() -> Vec<ExpectedBinderSpec> {
+    vec![
+        ExpectedBinderSpec::AppHead {
+            head_const: "Nat".to_string(),
+            required_consts: vec!["Nat".to_string()],
+        },
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec![
+                "X86_64Avx2Sem.YmmReg".to_string(),
+                "X86_64Avx2Sem.Ymm".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec![
+                "X86_64Avx2Sem.YmmReg".to_string(),
+                "BitVec".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec![
+                "X86_64Avx2Sem.KReg".to_string(),
+                "BitVec".to_string(),
+            ],
+        },
+    ]
+}
+
+fn common_call_link_leading_binders(
+    static_stack: u64,
+    pre_const: &str,
+    entry_pre_const: &str,
+) -> Vec<ExpectedBinderSpec> {
+    vec![
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec![
+                "X86_64Avx2Sem.YmmReg".to_string(),
+                "X86_64Avx2Sem.Ymm".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec![
+                "X86_64Avx2Sem.YmmReg".to_string(),
+                "BitVec".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec![
+                "X86_64Avx2Sem.KReg".to_string(),
+                "BitVec".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64MemSem.MemAbiInitState".to_string(),
+            required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "List".to_string(),
+            required_consts: vec!["NobleMemSem.MemRange".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "Nat".to_string(),
+            required_consts: vec!["Nat".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "NobleMemSem.Mem".to_string(),
+            required_consts: vec!["NobleMemSem.Mem".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string(), "HMod.hMod".to_string()],
+        },
+        ExpectedBinderSpec::NatLeLowerBound {
+            expected_lhs_nat: static_stack,
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
+            required_consts: vec!["X86_64CallLinkSem.StackMemDisjoint".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: pre_const.to_string(),
+            required_consts: vec![pre_const.to_string(), entry_pre_const.to_string()],
+        },
+    ]
+}
+
+fn build_nonvacuous_theorem_spec(
+    name: &str,
+    static_stack: u64,
+    pre_const: &str,
+    entry_pre_const: &str,
+) -> ExpectedTheoremSpec {
+    ExpectedTheoremSpec::StructuredProp {
+        name: name.to_string(),
+        expected_leading_foralls: Vec::new(),
+        expected_let_consts: Vec::new(),
+        expected_inner_foralls: 0,
+        expected_exists_count: 2,
+        expected_body_head: None,
+        expected_conjuncts: vec![
+            ExpectedConjunctSpec::AppHead {
+                head_const: "Eq".to_string(),
+                required_consts: vec!["Eq".to_string(), "HMod.hMod".to_string()],
+            },
+            ExpectedConjunctSpec::AppWithNatArg {
+                head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
+                nat_arg_index: 1,
+                expected_nat: static_stack,
+                required_consts: vec!["X86_64CallLinkSem.StackMemDisjoint".to_string()],
+            },
+            ExpectedConjunctSpec::AppHead {
+                head_const: pre_const.to_string(),
+                required_consts: vec![pre_const.to_string(), entry_pre_const.to_string()],
+            },
+        ],
+        required_consts_anywhere: vec![
+            "X86_64CallLinkSem.StackMemDisjoint".to_string(),
+            pre_const.to_string(),
+            entry_pre_const.to_string(),
+        ],
+    }
+}
+
+fn build_linked_sound_theorem_spec(
+    name: &str,
+    static_stack: u64,
+    prog_const: &str,
+    entry_pre_const: &str,
+    chunks_const: &str,
+    callees_const: &str,
+    inclusive: bool,
+) -> ExpectedTheoremSpec {
+    let exec_head = if inclusive {
+        "X86_64CallLinkSem.ExecLinkedBinaryResource"
+    } else {
+        "X86_64CallLinkSem.ExecLinkedBinary"
+    };
+    let step_const = if inclusive {
+        "X86_64CallLinkSem.callerStepBound"
+    } else {
+        "X86_64CallLinkSem.stepBound"
+    };
+    let mut conjuncts = vec![
+        ExpectedConjunctSpec::AppHead {
+            head_const: exec_head.to_string(),
+            required_consts: vec![
+                exec_head.to_string(),
+                chunks_const.to_string(),
+                callees_const.to_string(),
+                "X86_64CallLinkSem.initCallLinkState".to_string(),
+            ],
+        },
+        ExpectedConjunctSpec::AppHead {
+            head_const: "LE.le".to_string(),
+            required_consts: vec![step_const.to_string(), prog_const.to_string()],
+        },
+    ];
+    if inclusive {
+        conjuncts.push(ExpectedConjunctSpec::AppHead {
+            head_const: "LE.le".to_string(),
+            required_consts: vec![
+                "X86_64CallLinkSem.inclusiveStepBound".to_string(),
+                prog_const.to_string(),
+                callees_const.to_string(),
+            ],
+        });
+    }
+    conjuncts.extend(common_post_state_conjuncts(static_stack));
+
+    ExpectedTheoremSpec::StructuredProp {
+        name: name.to_string(),
+        expected_leading_foralls: common_call_link_leading_binders(
+            static_stack,
+            "X86_64CallLinkSem.EntryPreSat",
+            entry_pre_const,
+        ),
+        expected_let_consts: vec![
+            vec![
+                callees_const.to_string(),
+                "X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string(),
+            ],
+            vec![
+                "X86_64CallLinkSem.evalScalarCallProg".to_string(),
+                prog_const.to_string(),
+            ],
+        ],
+        expected_inner_foralls: 1,
+        expected_exists_count: if inclusive { 3 } else { 2 },
+        expected_body_head: None,
+        expected_conjuncts: conjuncts,
+        required_consts_anywhere: vec![
+            exec_head.to_string(),
+            "X86_64CallLinkSem.evalScalarCallProg".to_string(),
+            "NobleMemSem.memFramePreserved".to_string(),
+            prog_const.to_string(),
+            chunks_const.to_string(),
+        ],
+    }
+}
+
+fn build_store_world_sound_theorem_spec(
+    name: &str,
+    static_stack: u64,
+    prog_const: &str,
+    entry_pre_const: &str,
+    chunks_const: &str,
+    callees_const: &str,
+    inclusive: bool,
+) -> ExpectedTheoremSpec {
+    let exec_head = if inclusive {
+        "X86_64StoreWorldSem.ExecStoreWorldLinkedWithRes"
+    } else {
+        "X86_64StoreWorldSem.ExecStoreWorldLinked"
+    };
+    let mut conjuncts = vec![
+        ExpectedConjunctSpec::AppHead {
+            head_const: exec_head.to_string(),
+            required_consts: vec![
+                exec_head.to_string(),
+                chunks_const.to_string(),
+                callees_const.to_string(),
+                "X86_64CallLinkSem.initCallLinkState".to_string(),
+            ],
+        },
+        ExpectedConjunctSpec::AppHead {
+            head_const: "LE.le".to_string(),
+            required_consts: vec![
+                "X86_64StoreWorldSem.swStepBound".to_string(),
+                prog_const.to_string(),
+            ],
+        },
+    ];
+    if inclusive {
+        conjuncts.push(ExpectedConjunctSpec::AppHead {
+            head_const: "LE.le".to_string(),
+            required_consts: vec![
+                "X86_64StoreWorldSem.swInclusiveStepBound".to_string(),
+                prog_const.to_string(),
+            ],
+        });
+    }
+    conjuncts.extend(common_post_state_conjuncts(static_stack));
+
+    ExpectedTheoremSpec::StructuredProp {
+        name: name.to_string(),
+        expected_leading_foralls: common_call_link_leading_binders(
+            static_stack,
+            "X86_64StoreWorldSem.SWEntryPreSat",
+            entry_pre_const,
+        ),
+        expected_let_consts: vec![
+            vec![
+                callees_const.to_string(),
+                "X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string(),
+            ],
+            vec![
+                "X86_64StoreWorldSem.evalStoreWorldProg".to_string(),
+                prog_const.to_string(),
+            ],
+        ],
+        expected_inner_foralls: 1,
+        expected_exists_count: if inclusive { 3 } else { 2 },
+        expected_body_head: None,
+        expected_conjuncts: conjuncts,
+        required_consts_anywhere: vec![
+            exec_head.to_string(),
+            "X86_64StoreWorldSem.evalStoreWorldProg".to_string(),
+            "NobleMemSem.memFramePreserved".to_string(),
+            prog_const.to_string(),
+            chunks_const.to_string(),
+        ],
+    }
+}
+
+fn common_post_state_conjuncts(static_stack: u64) -> Vec<ExpectedConjunctSpec> {
+    vec![
+        // post.halted = true
+        ExpectedConjunctSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Bool.true".to_string()],
+        },
+        // post.rax = spec.1
+        ExpectedConjunctSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string()],
+        },
+        // ∀ addr : BitVec 64, post.mem addr = spec.2 addr
+        ExpectedConjunctSpec::Forall {
+            required_consts: vec!["BitVec".to_string(), "Eq".to_string()],
+        },
+        // memFramePreserved init.mem0 post.mem writable
+        ExpectedConjunctSpec::AppHead {
+            head_const: "NobleMemSem.memFramePreserved".to_string(),
+            required_consts: vec!["NobleMemSem.memFramePreserved".to_string()],
+        },
+        // rbx, rbp, r12, r13, r14, r15, rsp, retPc
+        ExpectedConjunctSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string()],
+        },
+        ExpectedConjunctSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string()],
+        },
+        ExpectedConjunctSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string()],
+        },
+        ExpectedConjunctSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string()],
+        },
+        ExpectedConjunctSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string()],
+        },
+        ExpectedConjunctSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string()],
+        },
+        ExpectedConjunctSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string()],
+        },
+        ExpectedConjunctSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string()],
+        },
+        // post.maxStackUsed ≤ static_stack
+        ExpectedConjunctSpec::NatLeUpperBound {
+            expected_rhs_nat: static_stack,
+            required_consts: vec!["LE.le".to_string()],
+        },
+    ]
+}
+
+fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
+    let thm = leaf.lean_theorem_ident().to_string();
+    let bytes_ident = leaf.lean_bytes_ident().to_string();
+    match leaf {
+        LeafKernel::Fnv1aHashU8 => ExpectedTheoremSpec::ExactConstApp {
+            name: thm,
+            head_const: "X86_64Fnv1aSem.memAbiRefinesFnv1a".to_string(),
+            arg_consts: vec![
+                bytes_ident,
+                "X86_64Fnv1aSem.fnv1aNobleProg".to_string(),
+                "X86_64Fnv1aSem.fnv1aLinearFuel".to_string(),
+            ],
+        },
+        LeafKernel::RespIndexLfAvx512 => ExpectedTheoremSpec::StructuredProp {
+            name: thm,
+            expected_leading_foralls: vec![
+                ExpectedBinderSpec::AppHead {
+                    head_const: "X86_64MemSem.MemAbiInitState".to_string(),
+                    required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
+                },
+                ExpectedBinderSpec::Arrow {
+                    required_consts: vec!["X86_64Avx2Sem.YmmReg".to_string()],
+                },
+                ExpectedBinderSpec::Arrow {
+                    required_consts: vec!["X86_64Avx2Sem.KReg".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "BitVec".to_string(),
+                    required_consts: vec!["BitVec".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "BitVec".to_string(),
+                    required_consts: vec!["BitVec".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "X86_64RespIndexSem.respIndexPrecond".to_string(),
+                    required_consts: vec!["X86_64RespIndexSem.respIndexPrecond".to_string()],
+                },
+            ],
+            expected_let_consts: Vec::new(),
+            expected_inner_foralls: 0,
+            expected_exists_count: 1,
+            expected_body_head: None,
+            expected_conjuncts: Vec::new(),
+            required_consts_anywhere: vec![
+                bytes_ident,
+                "X86_64RespIndexSem.execRespIndexAbi".to_string(),
+                "X86_64RespIndexSem.specIndexByte".to_string(),
+            ],
+        },
+        LeafKernel::BytesEqAvx512 => ExpectedTheoremSpec::StructuredProp {
+            name: thm,
+            expected_leading_foralls: vec![
+                ExpectedBinderSpec::AppHead {
+                    head_const: "NobleMemSem.MemProgram".to_string(),
+                    required_consts: vec!["NobleMemSem.MemProgram".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Eq".to_string(),
+                    required_consts: vec!["X86_64MemEqSem.extractBytesEqProg".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "BitVec".to_string(),
+                    required_consts: vec!["BitVec".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "BitVec".to_string(),
+                    required_consts: vec!["BitVec".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Nat".to_string(),
+                    required_consts: vec!["Nat".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "LT.lt".to_string(),
+                    required_consts: vec!["LT.lt".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "List".to_string(),
+                    required_consts: vec!["NobleMemSem.MemRange".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Nat".to_string(),
+                    required_consts: vec!["Nat".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "LE.le".to_string(),
+                    required_consts: vec!["X86_64MemEqSem.bytesEqLinearFuel".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "X86_64Avx2Sem.Avx2AbiInitState".to_string(),
+                    required_consts: vec!["X86_64Avx2Sem.Avx2AbiInitState".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Eq".to_string(),
+                    required_consts: vec!["Eq".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Eq".to_string(),
+                    required_consts: vec!["Eq".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Eq".to_string(),
+                    required_consts: vec!["Eq".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Eq".to_string(),
+                    required_consts: vec!["NobleMemSem.noWrapB".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Eq".to_string(),
+                    required_consts: vec!["NobleMemSem.noWrapB".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Membership.mem".to_string(),
+                    required_consts: vec!["Membership.mem".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "Membership.mem".to_string(),
+                    required_consts: vec!["Membership.mem".to_string()],
+                },
+            ],
+            expected_let_consts: Vec::new(),
+            expected_inner_foralls: 0,
+            expected_exists_count: 1,
+            expected_body_head: None,
+            expected_conjuncts: Vec::new(),
+            required_consts_anywhere: vec![
+                bytes_ident,
+                "X86_64MemEqSem.execMemEqAbi".to_string(),
+                "X86_64MemEqSem.specBytesEq".to_string(),
+            ],
+        },
+        LeafKernel::Rfc1071CksumU8 => ExpectedTheoremSpec::StructuredProp {
+            name: thm,
+            expected_leading_foralls: vec![
+                ExpectedBinderSpec::AppHead {
+                    head_const: "X86_64MemSem.MemAbiInitState".to_string(),
+                    required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "BitVec".to_string(),
+                    required_consts: vec!["BitVec".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "BitVec".to_string(),
+                    required_consts: vec!["BitVec".to_string()],
+                },
+                ExpectedBinderSpec::AppHead {
+                    head_const: "X86_64CksumSem.rfc1071Precond".to_string(),
+                    required_consts: vec!["X86_64CksumSem.rfc1071Precond".to_string()],
+                },
+            ],
+            expected_let_consts: Vec::new(),
+            expected_inner_foralls: 0,
+            expected_exists_count: 1,
+            expected_body_head: None,
+            expected_conjuncts: Vec::new(),
+            required_consts_anywhere: vec![
+                bytes_ident,
+                "X86_64CksumSem.execCksumAbi".to_string(),
+                "X86_64CksumSem.rfc1071NobleProg".to_string(),
+                "NobleMemSem.memFramePreserved".to_string(),
+            ],
+        },
+        LeafKernel::VirtioRxConsumeValidate => ExpectedTheoremSpec::StructuredProp {
+            name: thm,
+            expected_leading_foralls: virtio_four_binders("X86_64VirtioDmaSem.virtioConsumePrecond"),
+            expected_let_consts: vec![vec![]; 13],
+            expected_inner_foralls: 0,
+            expected_exists_count: 1,
+            expected_body_head: None,
+            expected_conjuncts: Vec::new(),
+            required_consts_anywhere: vec![
+                bytes_ident,
+                "X86_64VirtioDmaSem.execVirtioDmaAbi".to_string(),
+                "X86_64VirtioDmaSem.zeroDoubleFetch".to_string(),
+                "X86_64VirtioDmaSem.dmaAcquireOrdered".to_string(),
+                "NobleMemSem.memFramePreserved".to_string(),
+            ],
+        },
+        LeafKernel::VirtioRxRecycleAvail => ExpectedTheoremSpec::StructuredProp {
+            name: thm,
+            expected_leading_foralls: virtio_four_binders("X86_64VirtioDmaSem.virtioRecyclePrecond"),
+            expected_let_consts: vec![vec![]; 11],
+            expected_inner_foralls: 0,
+            expected_exists_count: 1,
+            expected_body_head: None,
+            expected_conjuncts: Vec::new(),
+            required_consts_anywhere: vec![
+                bytes_ident,
+                "X86_64VirtioDmaSem.execVirtioDmaAbi".to_string(),
+                "NobleMemSem.memFramePreserved".to_string(),
+            ],
+        },
+        LeafKernel::VirtioTxReclaimUsed => ExpectedTheoremSpec::StructuredProp {
+            name: thm,
+            expected_leading_foralls: virtio_four_binders(
+                "X86_64VirtioTxSem.virtioTxReclaimPrecond",
+            ),
+            expected_let_consts: vec![vec![]; 11],
+            expected_inner_foralls: 0,
+            expected_exists_count: 1,
+            expected_body_head: None,
+            expected_conjuncts: Vec::new(),
+            required_consts_anywhere: vec![
+                bytes_ident,
+                "X86_64VirtioDmaSem.execVirtioDmaAbi".to_string(),
+                "X86_64VirtioDmaSem.zeroDoubleFetch".to_string(),
+                "X86_64VirtioDmaSem.dmaAcquireOrdered".to_string(),
+                "NobleMemSem.memFramePreserved".to_string(),
+            ],
+        },
+        LeafKernel::VirtioTxSubmitAvail => ExpectedTheoremSpec::StructuredProp {
+            name: thm,
+            expected_leading_foralls: virtio_four_binders(
+                "X86_64VirtioTxSem.virtioTxSubmitPrecond",
+            ),
+            expected_let_consts: vec![vec![]; 11],
+            expected_inner_foralls: 0,
+            expected_exists_count: 1,
+            expected_body_head: None,
+            expected_conjuncts: Vec::new(),
+            required_consts_anywhere: vec![
+                bytes_ident,
+                "X86_64VirtioDmaSem.execVirtioDmaAbi".to_string(),
+                "NobleMemSem.memFramePreserved".to_string(),
+            ],
+        },
+    }
+}
+
+fn virtio_four_binders(precond_const: &str) -> Vec<ExpectedBinderSpec> {
+    vec![
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64MemSem.MemAbiInitState".to_string(),
+            required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
+        },
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec!["Nat".to_string(), "BitVec".to_string(), "UInt8".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64VirtioDmaSem.SingleCorePollModeHyp".to_string(),
+            required_consts: vec!["X86_64VirtioDmaSem.SingleCorePollModeHyp".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: precond_const.to_string(),
+            required_consts: vec![precond_const.to_string()],
+        },
+    ]
+}
+
+/// Private-constructor proof witness that ALL release custody + dual-kernel + theorem-signature
+/// + pure-axiom gates passed inside `ReleaseChecker::certify`.
 ///
 /// - NO `Deserialize`
 /// - NO `Default`
-/// - NO public constructor (minted ONLY by `evaluate_release_gate`)
+/// - NO public constructor (minted SOLELY by `ReleaseChecker::certify`)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseEvidence {
     subject: Subject,
@@ -319,14 +1980,27 @@ pub struct ReleaseEvidence {
     claim_id: [u8; 32],
     source_closure_blake3: [u8; 32],
     base_closure_blake3: [u8; 32],
+    semantics_blake3: String,
+    stmt_blake3: String,
+    lean_module: String,
     lean_binary_sha256: String,
     libleanshared_sha256: String,
     leanexport_sha256: String,
     nanoda_sha256: String,
     nanoda_stack_size_bytes: u64,
+    nanoda_declarations_checked: usize,
     leanchecker_paranoid_sha256: String,
     export_blake3: [u8; 32],
+    export_format_version: String,
+    exported_bytes: usize,
+    lean_ms: u64,
+    leanexport_ms: u64,
+    nanoda_ms: u64,
+    leanchecker_paranoid_ms: u64,
     axioms: Vec<String>,
+    verified_theorems: Vec<String>,
+    base_olean_pins: BTreeMap<String, String>,
+    compiled_module_olean: VerifiedOleanBytes,
     trust_model: &'static str,
 }
 
@@ -351,6 +2025,18 @@ impl ReleaseEvidence {
         &self.base_closure_blake3
     }
 
+    pub fn semantics_blake3(&self) -> &str {
+        &self.semantics_blake3
+    }
+
+    pub fn stmt_blake3(&self) -> &str {
+        &self.stmt_blake3
+    }
+
+    pub fn lean_module(&self) -> &str {
+        &self.lean_module
+    }
+
     pub fn lean_binary_sha256(&self) -> &str {
         &self.lean_binary_sha256
     }
@@ -371,6 +2057,10 @@ impl ReleaseEvidence {
         self.nanoda_stack_size_bytes
     }
 
+    pub fn nanoda_declarations_checked(&self) -> usize {
+        self.nanoda_declarations_checked
+    }
+
     pub fn leanchecker_paranoid_sha256(&self) -> &str {
         &self.leanchecker_paranoid_sha256
     }
@@ -379,8 +2069,50 @@ impl ReleaseEvidence {
         &self.export_blake3
     }
 
+    pub fn export_blake3_hex(&self) -> String {
+        blake3::Hash::from_bytes(self.export_blake3)
+            .to_hex()
+            .to_string()
+    }
+
+    pub fn export_format_version(&self) -> &str {
+        &self.export_format_version
+    }
+
+    pub fn exported_bytes(&self) -> usize {
+        self.exported_bytes
+    }
+
+    pub fn lean_ms(&self) -> u64 {
+        self.lean_ms
+    }
+
+    pub fn leanexport_ms(&self) -> u64 {
+        self.leanexport_ms
+    }
+
+    pub fn nanoda_ms(&self) -> u64 {
+        self.nanoda_ms
+    }
+
+    pub fn leanchecker_paranoid_ms(&self) -> u64 {
+        self.leanchecker_paranoid_ms
+    }
+
     pub fn axioms(&self) -> &[String] {
         &self.axioms
+    }
+
+    pub fn verified_theorems(&self) -> &[String] {
+        &self.verified_theorems
+    }
+
+    pub fn base_olean_pins(&self) -> &BTreeMap<String, String> {
+        &self.base_olean_pins
+    }
+
+    pub fn compiled_module_olean(&self) -> &VerifiedOleanBytes {
+        &self.compiled_module_olean
     }
 
     pub const fn trust_model(&self) -> &'static str {
@@ -415,24 +2147,230 @@ impl DevDiagnostic {
     }
 }
 
-/// Evaluate ALL release custody + dual-kernel + pure-axiom gates with exhaustive field matching
-/// (ZERO `..` wildcards). This is the ONLY constructor of `ReleaseEvidence`.
-pub fn evaluate_release_gate(
-    toolchain: &PinnedToolchain,
-    source_snapshot: &SourceSnapshot,
-    base_closure: &AdmittedBaseClosure,
+/// Ephemeral private sandbox owned exclusively by `ReleaseChecker::certify`.
+struct CheckerSandbox {
+    root: PathBuf,
+    src_snapshot: PathBuf,
+    base_build_work: PathBuf,
+    staged_base: PathBuf,
+    runner_work: PathBuf,
+}
+
+impl CheckerSandbox {
+    fn create(tag: &str) -> Result<Self, ReleaseDenial> {
+        let pid = std::process::id();
+        let seq = CHECKER_SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("noble_pcc_release_checker_{tag}_{pid}_{seq}"));
+        let mut b = fs::DirBuilder::new();
+        b.recursive(false);
+        #[cfg(unix)]
+        b.mode(0o700);
+        b.create(&root).map_err(|e| {
+            ReleaseDenial::new(
+                "E_RELEASE_SNAPSHOT_IO",
+                format!("failed creating checker sandbox `{}`: {e}", root.display()),
+            )
+        })?;
+        Ok(Self {
+            src_snapshot: root.join("src_snapshot"),
+            base_build_work: root.join("base_build"),
+            staged_base: root.join("staged_base"),
+            runner_work: root.join("runner"),
+            root,
+        })
+    }
+}
+
+fn restore_writable_recursive(dir: &Path) {
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    restore_writable_recursive(&p);
+                } else {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+impl Drop for CheckerSandbox {
+    fn drop(&mut self) {
+        restore_writable_recursive(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Single release-verification authority (`ReleaseChecker`).
+///
+/// Holds a cryptographically pinned `PinnedToolchain` and certifies a single `BoundObligation<'_>`
+/// privately end-to-end with ZERO detached subject/module pairing and ZERO external side effects.
+#[derive(Clone, Debug)]
+pub struct ReleaseChecker {
+    toolchain: PinnedToolchain,
+    timeout_ms: u64,
+    warm_cache_dir: Option<PathBuf>,
+}
+
+impl ReleaseChecker {
+    pub fn new(
+        toolchain: PinnedToolchain,
+        timeout_ms: u64,
+        warm_cache_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            toolchain,
+            timeout_ms,
+            warm_cache_dir,
+        }
+    }
+
+    /// Single-input release certification authority.
+    ///
+    /// Executes sealed custody -> private Lean 4.35 -> `#print axioms` -> `leanexport` ->
+    /// theorem-type & artifact-bytes AST verification -> `nanoda_bin` (8 MiB) ->
+    /// `leanchecker-paranoid --fresh` -> `ReleaseEvidence`.
+    pub(crate) fn certify(
+        &self,
+        input: BoundObligation<'_>,
+    ) -> Result<ReleaseEvidence, ReleaseDenial> {
+        let BoundObligation {
+            approved_closure,
+            proof_dir,
+            subject,
+            mod_name,
+            lean_source,
+            stmt_blake3,
+            expected_theorems,
+            expected_byte_defs,
+            print_axioms_targets,
+            extra_staged_callees,
+            failure_family,
+            paranoid_min_timeout_ms,
+        } = input;
+
+        let sandbox = CheckerSandbox::create(subject.kind_tag())?;
+
+        // 1. Materialize approved Lean semantics source closure (pinned by compiled-in BLAKE3!).
+        let source_snapshot = SourceSnapshot::materialize_approved_closure(
+            &sandbox.src_snapshot,
+            approved_closure,
+            proof_dir,
+        )?;
+
+        // 2. Obtain `AdmittedBaseClosure`: warm cache ONLY via compiled-in `ReleaseBasePin`,
+        //    otherwise private cold compilation from `source_snapshot`.
+        let ordered_modules = approved_closure.ordered_modules();
+        let base_closure = match self.warm_cache_dir.as_deref() {
+            Some(cache_dir)
+                if ordered_modules.iter().any(|m| {
+                    fs::symlink_metadata(cache_dir.join(format!("{m}.olean"))).is_ok()
+                }) =>
+            {
+                let pin = ReleaseBasePin::for_approved_closure(approved_closure).ok_or_else(
+                    || {
+                        ReleaseDenial::new(
+                            "E_RELEASE_BASE_UNAUTHENTICATED",
+                            "no compiled-in ReleaseBasePin available for warm cache admission",
+                        )
+                    },
+                )?;
+                AdmittedBaseClosure::stage_from_release_pin(
+                    &self.toolchain,
+                    &source_snapshot,
+                    &sandbox.staged_base,
+                    cache_dir,
+                    pin,
+                )?
+            }
+            _ => AdmittedBaseClosure::compile_from_snapshot(
+                &self.toolchain,
+                &source_snapshot,
+                &sandbox.base_build_work,
+                &sandbox.staged_base,
+                ordered_modules,
+                self.timeout_ms.max(360_000),
+            )?,
+        };
+
+        // 3. Execute private dual-kernel runner (`lean` -> `#print axioms` -> `leanexport` ->
+        //    theorem-type & artifact-bytes AST verification -> `nanoda_bin` 8 MiB ->
+        //    `leanchecker-paranoid --fresh`).
+        let (obs, compiled_module_olean) = run_private_dual_kernel_check(ReleaseRunRequest {
+            toolchain: &self.toolchain,
+            base_closure: &base_closure,
+            work_root: &sandbox.runner_work,
+            mod_name: &mod_name,
+            lean_source: &lean_source,
+            extra_staged_callees: &extra_staged_callees,
+            expected_theorems: &expected_theorems,
+            expected_byte_defs: &expected_byte_defs,
+            print_axioms_targets: &print_axioms_targets,
+            failure_family,
+            timeout_ms: self.timeout_ms,
+            paranoid_min_timeout_ms,
+        })?;
+
+        // 4. Evaluate private release gate and mint `ReleaseEvidence`.
+        mint_release_evidence(MintEvidenceInput {
+            toolchain: &self.toolchain,
+            source_snapshot: &source_snapshot,
+            base_closure: &base_closure,
+            subject,
+            lean_module: mod_name,
+            stmt_blake3,
+            obs,
+            compiled_module_olean,
+        })
+    }
+}
+
+struct MintEvidenceInput<'a> {
+    toolchain: &'a PinnedToolchain,
+    source_snapshot: &'a SourceSnapshot,
+    base_closure: &'a AdmittedBaseClosure,
     subject: Subject,
-    obs: &DualKernelObservation,
-) -> Result<ReleaseEvidence, ReleaseDenial> {
+    lean_module: String,
+    stmt_blake3: String,
+    obs: DualKernelObservation,
+    compiled_module_olean: VerifiedOleanBytes,
+}
+
+/// Strictly private release evidence minter. Exhaustively checks EVERY field of
+/// `DualKernelObservation` with ZERO `..` wildcards.
+fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence, ReleaseDenial> {
+    let MintEvidenceInput {
+        toolchain,
+        source_snapshot,
+        base_closure,
+        subject,
+        lean_module,
+        stmt_blake3,
+        obs,
+        compiled_module_olean,
+    } = input;
     let DualKernelObservation {
         lean_exit_ok,
+        lean_ms,
         nanoda_passed,
+        nanoda_ms,
         nanoda_stack_size_bytes,
         nanoda_declarations_checked,
         leanchecker_paranoid_passed,
+        leanchecker_paranoid_ms,
+        leanexport_ms,
+        exported_bytes,
+        export_format_version,
         export_blake3,
-        ref axioms,
-    } = *obs;
+        axioms,
+        verified_theorems,
+    } = obs;
 
     if source_snapshot.source_closure_blake3() != base_closure.source_closure_blake3() {
         return Err(ReleaseDenial::new(
@@ -468,9 +2406,15 @@ pub fn evaluate_release_gate(
             "independent leanchecker-paranoid --fresh check did not pass",
         ));
     }
+    if verified_theorems.is_empty() {
+        return Err(ReleaseDenial::new(
+            "E_RELEASE_THEOREM_MISSING",
+            "dual-kernel observation recorded zero verified target theorems",
+        ));
+    }
 
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for ax in axioms {
+    for ax in &axioms {
         if !RELEASE_PERMITTED_AXIOMS.contains(&ax.as_str()) {
             return Err(ReleaseDenial::new(
                 "E_RELEASE_FORBIDDEN_AXIOM",
@@ -494,14 +2438,1017 @@ pub fn evaluate_release_gate(
         claim_id,
         source_closure_blake3: *source_snapshot.source_closure_blake3(),
         base_closure_blake3: *base_closure.base_closure_blake3(),
+        semantics_blake3: source_snapshot
+            .approved_closure()
+            .pinned_family_semantics_blake3()
+            .to_string(),
+        stmt_blake3,
+        lean_module,
         lean_binary_sha256: toolchain.lean_binary_sha256().to_string(),
         libleanshared_sha256: toolchain.libleanshared_sha256().to_string(),
         leanexport_sha256: toolchain.leanexport_sha256().to_string(),
         nanoda_sha256: toolchain.nanoda_sha256().to_string(),
         nanoda_stack_size_bytes,
+        nanoda_declarations_checked,
         leanchecker_paranoid_sha256: toolchain.leanchecker_paranoid_sha256().to_string(),
         export_blake3,
+        export_format_version,
+        exported_bytes,
+        lean_ms,
+        leanexport_ms,
+        nanoda_ms,
+        leanchecker_paranoid_ms,
         axioms: canonical_axioms,
+        verified_theorems,
+        base_olean_pins: base_closure.module_digests_hex(),
+        compiled_module_olean,
         trust_model: RELEASE_TRUST_MODEL,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    use noble_ssa::nssa_call_ir::{hex_to_bytes, FNV1A_TEXT_HEX};
+
+    use crate::pcc_elf::{apply_scrubbed_lean_env_with_paths, LeanTrustOptions};
+    use crate::pcc_leaf::{run_verify_leaf_pcc, LeafElfTarget, LeafKernel, VerifyLeafPccArgs};
+    use crate::pcc_store_world::{
+        run_verify_store_world_pcc, StoreWorldProgram, StoreWorldVerifySpec, StoreWorldWitness,
+        VerifyStoreWorldPccArgs, STORE_WORLD_WITNESS_SCHEMA,
+    };
+    use crate::release::custody::{
+        AdmittedBaseClosure, ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin,
+        SourceSnapshot,
+    };
+    use crate::release::receipt::{
+        FormatValidatedUnreplayed, ReleasePolicy, ReleaseReceipt, UntrustedReceipt,
+    };
+    use crate::release::runner::{
+        inspect_and_verify_export_ndjson, run_pinned_cmd_bounded, ExpectedBinderSpec,
+        ExpectedByteDefSpec, ExpectedConjunctSpec, ExpectedTheoremSpec,
+    };
+
+    fn repo_proof_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/gpu-lower/proofs")
+    }
+
+    fn make_test_tmp(tag: &str) -> PathBuf {
+        let seq = CHECKER_SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "noble_release_test_{tag}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test tmp");
+        dir
+    }
+
+    fn cleanup_dir(dir: &Path) {
+        #[cfg(unix)]
+        {
+            fn make_writable(p: &Path) {
+                if let Ok(md) = fs::symlink_metadata(p) {
+                    if md.file_type().is_symlink() {
+                        return;
+                    }
+                    if md.is_dir() {
+                        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+                        if let Ok(rd) = fs::read_dir(p) {
+                            for e in rd.flatten() {
+                                make_writable(&e.path());
+                            }
+                        }
+                    } else {
+                        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+            make_writable(dir);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Compile a tiny standalone Lean 4.35 module and export its exact `leanexport` NDJSON bytes.
+    fn compile_and_export_standalone_lean(
+        tc: &PinnedToolchain,
+        work_dir: &Path,
+        mod_name: &str,
+        lean_src: &str,
+        targets: &[&str],
+    ) -> Vec<u8> {
+        let src_dir = work_dir.join("src");
+        let out_dir = work_dir.join("out");
+        let cwd_dir = work_dir.join("cwd");
+        let home_dir = work_dir.join("home");
+        let tmp_dir = work_dir.join("tmp");
+        for d in [&src_dir, &out_dir, &cwd_dir, &home_dir, &tmp_dir] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        let lean_file = src_dir.join(format!("{mod_name}.lean"));
+        let olean_file = out_dir.join(format!("{mod_name}.olean"));
+        fs::write(&lean_file, lean_src).expect("write lean");
+
+        let mut lean_cmd = Command::new(tc.lean_bin());
+        lean_cmd
+            .arg("-R")
+            .arg(&src_dir)
+            .arg("-o")
+            .arg(&olean_file)
+            .arg(&lean_file);
+        let empty_paths: [&Path; 0] = [];
+        apply_scrubbed_lean_env_with_paths(
+            &mut lean_cmd,
+            tc.lean_bin(),
+            &cwd_dir,
+            &home_dir,
+            &tmp_dir,
+            &empty_paths,
+        );
+        let lean_out = run_pinned_cmd_bounded(lean_cmd, 60_000, "test lean", 1 << 20, 1 << 20)
+            .expect("lean invocation");
+        assert!(
+            lean_out.success,
+            "standalone lean failed: {}",
+            lean_out.stderr
+        );
+
+        let mut exp_cmd = Command::new(tc.leanexport_bin());
+        exp_cmd.arg(mod_name).arg("--");
+        for t in targets {
+            exp_cmd.arg(t);
+        }
+        let paths = [out_dir.as_path()];
+        apply_scrubbed_lean_env_with_paths(
+            &mut exp_cmd,
+            tc.lean_bin(),
+            &cwd_dir,
+            &home_dir,
+            &tmp_dir,
+            &paths,
+        );
+        let exp_out = run_pinned_cmd_bounded(
+            exp_cmd,
+            60_000,
+            "test leanexport",
+            32 * 1024 * 1024,
+            1 << 20,
+        )
+        .expect("leanexport invocation");
+        assert!(
+            exp_out.success,
+            "standalone leanexport failed: {}",
+            exp_out.stderr
+        );
+        exp_out.stdout.into_bytes()
+    }
+
+    fn build_minimal_exec_elf(vaddr: u64, payload: &[u8]) -> Vec<u8> {
+        let phoff = 64u64;
+        let phentsize = 56u16;
+        let phnum = 1u16;
+        let payload_off = 0x1000usize;
+        let mut buf = vec![0u8; payload_off + payload.len()];
+        buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&vaddr.to_le_bytes());
+        buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
+        buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+        let p = phoff as usize;
+        buf[p..p + 4].copy_from_slice(&1u32.to_le_bytes());
+        buf[p + 4..p + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        buf[p + 8..p + 16].copy_from_slice(&(payload_off as u64).to_le_bytes());
+        buf[p + 16..p + 24].copy_from_slice(&vaddr.to_le_bytes());
+        buf[p + 24..p + 32].copy_from_slice(&vaddr.to_le_bytes());
+        buf[p + 32..p + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf[p + 40..p + 48].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[payload_off..payload_off + payload.len()].copy_from_slice(payload);
+        buf
+    }
+
+    /// Kill Criterion (a): A completely valid, sorry-free Lean proof of the WRONG theorem/statement
+    /// (same name, valid proof term, passes Lean & nanoda_bin!) MUST be denied fail-closed by the
+    /// NDJSON theorem-type and byte-definition verifier!
+    #[test]
+    fn kill_a_valid_proof_of_wrong_theorem_denied_fail_closed() {
+        let tc = PinnedToolchain::pinned_for_test();
+        let root = make_test_tmp("kill_a");
+
+        // 1. Valid proof of `True` and self-equality tautology under the expected theorem names,
+        //    plus a fake validator, a weaker stack bound, a tampered byte list, and an evil axiom.
+        let wrong_lean = r#"
+def emittedBytes : List UInt8 := [0x01, 0x02, 0x03]
+def emittedBytes_fnv1a_hash_u8 : List UInt8 := [0x01, 0x02, 0x03]
+def emittedChunks : List (List UInt8) := [[0x01, 0x02], [0x03]]
+def emittedJoined : List UInt8 := ([0x01, 0x02] : List UInt8) ++ [0x03]
+
+-- (a1) Valid proof of `True` masquerading as `emittedBytes_eq_proved`!
+theorem emittedBytes_eq_true : True := trivial
+
+-- (a2) Valid proof of self-equality tautology `emittedBytes = emittedBytes`!
+theorem emittedBytes_eq_tautology : emittedBytes = emittedBytes := rfl
+
+-- (a3) Valid proof of exact `emittedBytes = emittedBytes_fnv1a_hash_u8` (positive control)!
+theorem emittedBytes_eq_proved : emittedBytes = emittedBytes_fnv1a_hash_u8 := rfl
+
+-- (a4) Fake validator vs real expected validator
+def FakeVal (_a : Nat) (_b : Nat) : Bool := true
+def RealVal (_a : Nat) (_b : Nat) : Bool := true
+def argA : Nat := 1
+def argB : Nat := 2
+theorem wrong_validator_thm : FakeVal argA argB = true := rfl
+theorem right_validator_thm : RealVal argA argB = true := rfl
+
+-- (a5) StructuredProp with weaker stack bound (`1024 <= limit` vs expected `104 <= limit`)
+theorem weak_stack_thm :
+    ∀ (limit : Nat) (_h : 1024 ≤ limit),
+      let x := 1
+      ∃ (y : Nat), y = x ∧ 1024 ≤ limit := by
+  intro limit h
+  exact ⟨1, rfl, h⟩
+
+theorem exact_stack_thm :
+    ∀ (limit : Nat) (_h : 104 ≤ limit),
+      let x := 1
+      ∃ (y : Nat), y = x ∧ 104 ≤ limit := by
+  intro limit h
+  exact ⟨1, rfl, h⟩
+
+-- (a6) Unauthorized custom axiom
+axiom evilCustomAxiom : Prop
+theorem uses_evil_axiom : evilCustomAxiom := by exact Classical.choice (by
+  have : evilCustomAxiom := by exact sorry
+  exact ⟨this⟩)
+"#;
+        // Compile the clean module (a1..a5) first, then the axiom module (a6) separately so
+        // `leanexport` of the clean module doesn't pull `evilCustomAxiom`.
+        let clean_src = wrong_lean
+            .split("-- (a6)")
+            .next()
+            .expect("split clean src");
+        let clean_ndjson = compile_and_export_standalone_lean(
+            &tc,
+            &root.join("clean"),
+            "KillAClean",
+            clean_src,
+            &[
+                "emittedBytes",
+                "emittedChunks",
+                "emittedJoined",
+                "emittedBytes_eq_true",
+                "emittedBytes_eq_tautology",
+                "emittedBytes_eq_proved",
+                "wrong_validator_thm",
+                "right_validator_thm",
+                "weak_stack_thm",
+                "exact_stack_thm",
+            ],
+        );
+
+        // (a1) Valid proof of `True` denied fail-closed!
+        let err_true = inspect_and_verify_export_ndjson(
+            &clean_ndjson,
+            &[ExpectedTheoremSpec::ExactListUInt8Eq {
+                name: "emittedBytes_eq_true".to_string(),
+                lhs_const: "emittedBytes".to_string(),
+                rhs_const: "emittedBytes_fnv1a_hash_u8".to_string(),
+            }],
+            &[],
+        )
+        .expect_err("valid proof of True MUST be denied fail-closed");
+        assert_eq!(err_true.code, "E_RELEASE_THEOREM_SIGNATURE_MISMATCH");
+
+        // (a2) Valid proof of `emittedBytes = emittedBytes` tautology denied fail-closed!
+        let err_taut = inspect_and_verify_export_ndjson(
+            &clean_ndjson,
+            &[ExpectedTheoremSpec::ExactListUInt8Eq {
+                name: "emittedBytes_eq_tautology".to_string(),
+                lhs_const: "emittedBytes".to_string(),
+                rhs_const: "emittedBytes_fnv1a_hash_u8".to_string(),
+            }],
+            &[],
+        )
+        .expect_err("self-equality tautology MUST be denied fail-closed");
+        assert_eq!(err_taut.code, "E_RELEASE_THEOREM_SIGNATURE_MISMATCH");
+
+        // (a3) Fake validator constant denied fail-closed!
+        let err_val = inspect_and_verify_export_ndjson(
+            &clean_ndjson,
+            &[ExpectedTheoremSpec::ExactBoolAppEqTrue {
+                name: "wrong_validator_thm".to_string(),
+                validator_const: "RealVal".to_string(),
+                arg_consts: vec!["argA".to_string(), "argB".to_string()],
+            }],
+            &[],
+        )
+        .expect_err("wrong validator constant MUST be denied fail-closed");
+        assert_eq!(err_val.code, "E_RELEASE_THEOREM_SIGNATURE_MISMATCH");
+
+        // (a4) Wrong argument constant in ExactBoolAppEqTrue denied fail-closed!
+        let err_arg = inspect_and_verify_export_ndjson(
+            &clean_ndjson,
+            &[ExpectedTheoremSpec::ExactBoolAppEqTrue {
+                name: "right_validator_thm".to_string(),
+                validator_const: "RealVal".to_string(),
+                arg_consts: vec!["argA".to_string(), "argA".to_string()],
+            }],
+            &[],
+        )
+        .expect_err("swapped argument constant MUST be denied fail-closed");
+        assert_eq!(err_arg.code, "E_RELEASE_THEOREM_SIGNATURE_MISMATCH");
+
+        // (a5) Tampered artifact bytes in `emittedBytes` def denied fail-closed!
+        let err_bytes = inspect_and_verify_export_ndjson(
+            &clean_ndjson,
+            &[ExpectedTheoremSpec::ExactListUInt8Eq {
+                name: "emittedBytes_eq_proved".to_string(),
+                lhs_const: "emittedBytes".to_string(),
+                rhs_const: "emittedBytes_fnv1a_hash_u8".to_string(),
+            }],
+            &[ExpectedByteDefSpec {
+                def_name: "emittedBytes".to_string(),
+                is_chunked_list: false,
+                expected_bytes: vec![0x01, 0x02, 0xFF],
+            }],
+        )
+        .expect_err("tampered exported artifact bytes MUST be denied fail-closed");
+        assert_eq!(err_bytes.code, "E_RELEASE_EXPORT_BYTES_MISMATCH");
+
+        // (a6) Weaker `static_stack` Nat bound (`1024` vs `104`) denied fail-closed!
+        let err_stack = inspect_and_verify_export_ndjson(
+            &clean_ndjson,
+            &[ExpectedTheoremSpec::StructuredProp {
+                name: "weak_stack_thm".to_string(),
+                expected_leading_foralls: vec![
+                    ExpectedBinderSpec::AppHead {
+                        head_const: "Nat".to_string(),
+                        required_consts: vec![],
+                    },
+                    ExpectedBinderSpec::NatLeLowerBound {
+                        expected_lhs_nat: 104,
+                    },
+                ],
+                expected_let_consts: vec![vec![]],
+                expected_inner_foralls: 0,
+                expected_exists_count: 1,
+                expected_body_head: None,
+                expected_conjuncts: vec![
+                    ExpectedConjunctSpec::AppHead {
+                        head_const: "Eq".to_string(),
+                        required_consts: vec![],
+                    },
+                    ExpectedConjunctSpec::AppHead {
+                        head_const: "LE.le".to_string(),
+                        required_consts: vec![],
+                    },
+                ],
+                required_consts_anywhere: vec![],
+            }],
+            &[],
+        )
+        .expect_err("wrong stack bound literal MUST be denied fail-closed");
+        assert_eq!(err_stack.code, "E_RELEASE_THEOREM_SIGNATURE_MISMATCH");
+
+        // (a7) Unauthorized custom axiom denied fail-closed!
+        let evil_src_valid = r#"
+axiom evilCustomAxiom : Prop -> Prop
+axiom evilWitness : evilCustomAxiom True
+theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
+"#;
+        let evil_ndjson = compile_and_export_standalone_lean(
+            &tc,
+            &root.join("evil"),
+            "KillAEvil",
+            evil_src_valid,
+            &["uses_evil_axiom"],
+        );
+        let err_ax = inspect_and_verify_export_ndjson(
+            &evil_ndjson,
+            &[ExpectedTheoremSpec::ExactConstApp {
+                name: "uses_evil_axiom".to_string(),
+                head_const: "evilCustomAxiom".to_string(),
+                arg_consts: vec!["True".to_string()],
+            }],
+            &[],
+        )
+        .expect_err("unauthorized custom axiom MUST be denied fail-closed");
+        assert_eq!(err_ax.code, "E_RELEASE_FORBIDDEN_AXIOM");
+
+        // (a8) Positive control: exact matching theorems + flat, chunked, and `++`-joined byte defs!
+        let summary = inspect_and_verify_export_ndjson(
+            &clean_ndjson,
+            &[
+                ExpectedTheoremSpec::ExactListUInt8Eq {
+                    name: "emittedBytes_eq_proved".to_string(),
+                    lhs_const: "emittedBytes".to_string(),
+                    rhs_const: "emittedBytes_fnv1a_hash_u8".to_string(),
+                },
+                ExpectedTheoremSpec::ExactBoolAppEqTrue {
+                    name: "right_validator_thm".to_string(),
+                    validator_const: "RealVal".to_string(),
+                    arg_consts: vec!["argA".to_string(), "argB".to_string()],
+                },
+                ExpectedTheoremSpec::StructuredProp {
+                    name: "exact_stack_thm".to_string(),
+                    expected_leading_foralls: vec![
+                        ExpectedBinderSpec::AppHead {
+                            head_const: "Nat".to_string(),
+                            required_consts: vec![],
+                        },
+                        ExpectedBinderSpec::NatLeLowerBound {
+                            expected_lhs_nat: 104,
+                        },
+                    ],
+                    expected_let_consts: vec![vec![]],
+                    expected_inner_foralls: 0,
+                    expected_exists_count: 1,
+                    expected_body_head: None,
+                    expected_conjuncts: vec![
+                        ExpectedConjunctSpec::AppHead {
+                            head_const: "Eq".to_string(),
+                            required_consts: vec![],
+                        },
+                        ExpectedConjunctSpec::AppHead {
+                            head_const: "LE.le".to_string(),
+                            required_consts: vec![],
+                        },
+                    ],
+                    required_consts_anywhere: vec![],
+                },
+            ],
+            &[
+                ExpectedByteDefSpec {
+                    def_name: "emittedBytes".to_string(),
+                    is_chunked_list: false,
+                    expected_bytes: vec![0x01, 0x02, 0x03],
+                },
+                ExpectedByteDefSpec {
+                    def_name: "emittedChunks".to_string(),
+                    is_chunked_list: true,
+                    expected_bytes: vec![0x01, 0x02, 0x03],
+                },
+                ExpectedByteDefSpec {
+                    def_name: "emittedJoined".to_string(),
+                    is_chunked_list: false,
+                    expected_bytes: vec![0x01, 0x02, 0x03],
+                },
+            ],
+        )
+        .expect("exact matching theorems and byte defs must pass");
+        assert_eq!(summary.verified_theorems.len(), 3);
+        assert!(summary.axioms.is_empty());
+
+        cleanup_dir(&root);
+    }
+
+    /// Kill Criterion (b): Wrong source closure, symlinked source, tampered cache `.olean`,
+    /// symlinked cache `.olean`, dirty staging dir, CLI `--expected-olean-blake3` override,
+    /// unpinned toolchain flags, and bounded subprocess output truncation/timeout MUST ALL deny
+    /// fail-closed!
+    #[test]
+    fn kill_b_sealed_custody_rejects_tampered_source_tampered_cache_cli_override_and_dirty_stage() {
+        let root = make_test_tmp("kill_b");
+        let proof_dir = repo_proof_dir();
+        let tc = PinnedToolchain::pinned_for_test();
+
+        // 1. Copy real `Leaf(Fnv1aHashU8)` proof sources and mutate 1 byte -> denied!
+        let bad_proof_dir = root.join("bad_proofs");
+        fs::create_dir_all(&bad_proof_dir).expect("mkdir bad_proofs");
+        for m in ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8).ordered_modules() {
+            let src = fs::read(proof_dir.join(format!("{m}.lean"))).expect("read proof");
+            fs::write(bad_proof_dir.join(format!("{m}.lean")), src).expect("copy proof");
+        }
+        let mut mutated = fs::read(bad_proof_dir.join("X86_64Fnv1aSem.lean")).expect("read");
+        mutated.extend_from_slice(b"\n-- tampered\n");
+        fs::write(bad_proof_dir.join("X86_64Fnv1aSem.lean"), mutated).expect("write tampered");
+
+        let err_src = SourceSnapshot::materialize_approved_closure(
+            &root.join("snap_bad"),
+            ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),
+            &bad_proof_dir,
+        )
+        .expect_err("tampered Lean semantics closure MUST fail closed");
+        assert_eq!(err_src.code, "E_RELEASE_UNAPPROVED_SOURCE_CLOSURE");
+
+        // 2. Real approved closure succeeds and matches compiled-in pin!
+        let good_snap = SourceSnapshot::materialize_approved_closure(
+            &root.join("snap_good"),
+            ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),
+            &proof_dir,
+        )
+        .expect("real proof_dir must materialize approved Leaf(Fnv1aHashU8) closure");
+
+        // 3. Symlinked `.lean` inside proof dir -> denied fail-closed!
+        #[cfg(unix)]
+        {
+            let sym_proof_dir = root.join("sym_proofs");
+            fs::create_dir_all(&sym_proof_dir).expect("mkdir sym_proofs");
+            for m in ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8).ordered_modules() {
+                std::os::unix::fs::symlink(
+                    proof_dir.join(format!("{m}.lean")),
+                    sym_proof_dir.join(format!("{m}.lean")),
+                )
+                .expect("symlink");
+            }
+            let err_sym = SourceSnapshot::materialize_approved_closure(
+                &root.join("snap_sym"),
+                ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),
+                &sym_proof_dir,
+            )
+            .expect_err("symlinked source file MUST fail closed");
+            assert_eq!(err_sym.code, "E_RELEASE_SYMLINK_FORBIDDEN");
+        }
+
+        // 4. Tampered `.olean` in warm cache dir -> `stage_from_release_pin` denies fail-closed!
+        let bad_cache = root.join("bad_cache");
+        fs::create_dir_all(&bad_cache).expect("mkdir bad_cache");
+        let pin = ReleaseBasePin::for_approved_closure(ApprovedSourceClosure::Leaf(
+            LeafKernel::Fnv1aHashU8,
+        ))
+        .expect("compiled-in ReleaseBasePin");
+        for (m, _) in pin.module_olean_blake3s() {
+            fs::write(bad_cache.join(format!("{m}.olean")), b"TAMPERED_OLEAN_BYTES")
+                .expect("write tampered olean");
+        }
+        let err_cache = AdmittedBaseClosure::stage_from_release_pin(
+            &tc,
+            &good_snap,
+            &root.join("stage_tampered"),
+            &bad_cache,
+            pin,
+        )
+        .expect_err("tampered warm-cache .olean MUST fail closed");
+        assert_eq!(err_cache.code, "E_RELEASE_BASE_TAMPERED");
+
+        // 5. Non-empty staging dir -> denied fail-closed with `E_RELEASE_STAGING_NOT_EMPTY`!
+        let dirty_stage = root.join("dirty_stage");
+        fs::create_dir_all(&dirty_stage).expect("mkdir dirty_stage");
+        fs::write(dirty_stage.join("rogue.olean"), b"ROGUE").expect("write rogue");
+        let err_dirty = AdmittedBaseClosure::stage_from_release_pin(
+            &tc,
+            &good_snap,
+            &dirty_stage,
+            &bad_cache,
+            pin,
+        )
+        .expect_err("pre-populated staging dir MUST fail closed");
+        assert_eq!(err_dirty.code, "E_RELEASE_STAGING_NOT_EMPTY");
+
+        // 6. CLI `--expected-olean-blake3` override (wrong hash OR unapproved module) denied!
+        let mut bad_cli_hash = BTreeMap::new();
+        bad_cli_hash.insert("X86_64Fnv1aSem".to_string(), "0".repeat(64));
+        assert_eq!(
+            pin.reject_conflicting_cli_pins(&bad_cli_hash)
+                .expect_err("conflicting CLI hash must fail closed")
+                .code,
+            "E_RELEASE_BASE_TAMPERED"
+        );
+        let mut unknown_cli_mod = BTreeMap::new();
+        unknown_cli_mod.insert("RogueModule".to_string(), "a".repeat(64));
+        assert_eq!(
+            pin.reject_conflicting_cli_pins(&unknown_cli_mod)
+                .expect_err("unknown CLI module must fail closed")
+                .code,
+            "E_RELEASE_BASE_TAMPERED"
+        );
+
+        // 7. Unpinned toolchain options cannot mint `PinnedToolchain`!
+        let unpinned_cases = [
+            LeanTrustOptions {
+                allow_unpinned_lean: true,
+                ..LeanTrustOptions::default()
+            },
+            LeanTrustOptions {
+                allow_unpinned_semantics: true,
+                ..LeanTrustOptions::default()
+            },
+            LeanTrustOptions {
+                allow_unpinned_base_cache: true,
+                ..LeanTrustOptions::default()
+            },
+            LeanTrustOptions {
+                expected_lean_sha256: Some(PINNED_LEAN_435_BINARY_SHA256.to_string()),
+                ..LeanTrustOptions::default()
+            },
+            LeanTrustOptions {
+                expected_libleanshared_sha256: Some(
+                    crate::pcc_elf::PINNED_LIBLEANSHARED_435_SHA256.to_string(),
+                ),
+                ..LeanTrustOptions::default()
+            },
+        ];
+        for trust in &unpinned_cases {
+            let err_tc = PinnedToolchain::verify(tc.lean_bin(), trust)
+                .expect_err("unpinned/override trust options MUST fail closed");
+            assert_eq!(err_tc.code, "E_RELEASE_UNPINNED_TOOLCHAIN");
+        }
+        assert!(matches!(
+            PinnedToolchain::classify(tc.lean_bin(), &unpinned_cases[0]).expect("classify"),
+            CustodyMode::DevUnpinned { .. }
+        ));
+        // Wrong libleanshared SHA override fails closed even under `classify`!
+        let wrong_lib_trust = LeanTrustOptions {
+            expected_libleanshared_sha256: Some("0".repeat(64)),
+            ..LeanTrustOptions::default()
+        };
+        assert_eq!(
+            PinnedToolchain::classify(tc.lean_bin(), &wrong_lib_trust)
+                .expect_err("wrong libleanshared SHA must fail closed")
+                .code,
+            "E_RELEASE_TOOLCHAIN_VERIFY_FAILED"
+        );
+
+        // 8. Bounded subprocess capture fails closed on truncation and timeout!
+        let mut trunc_cmd = Command::new("/bin/sh");
+        trunc_cmd.args(["-c", "head -c 4096 /dev/zero"]);
+        let err_trunc = run_pinned_cmd_bounded(trunc_cmd, 5_000, "trunc_test", 128, 128)
+            .expect_err("output exceeding cap MUST fail closed");
+        assert_eq!(err_trunc.code, "E_RELEASE_SUBPROCESS_OUTPUT_TRUNCATED");
+
+        let mut timeout_cmd = Command::new("/bin/sh");
+        timeout_cmd.args(["-c", "sleep 2"]);
+        let err_timeout = run_pinned_cmd_bounded(timeout_cmd, 50, "timeout_test", 1024, 1024)
+            .expect_err("timed-out subprocess MUST fail closed");
+        assert_eq!(err_timeout.code, "E_RELEASE_SUBPROCESS_TIMEOUT");
+
+        // 9. End-to-end verifier failure leaves ZERO published manifest/receipt on disk
+        //    (covering BOTH `pcc_leaf --write-leaf-manifest/--out` AND `pcc_store_world
+        //    --write-builtin-manifest`, Astra catch on `pcc_store_world.rs:7596-7632`!)
+        let fnv1a_bytes = hex_to_bytes(FNV1A_TEXT_HEX).expect("fnv1a bytes");
+        let leaf_elf = root.join("fnv1a.elf");
+        fs::write(&leaf_elf, build_minimal_exec_elf(0x0020_0000, &fnv1a_bytes))
+            .expect("write leaf elf");
+        let leaf_manifest_out = root.join("leaf-manifest.json");
+        let leaf_receipt_out = root.join("leaf-receipt.json");
+        let err_leaf_run = run_verify_leaf_pcc(&VerifyLeafPccArgs {
+            leaf: LeafKernel::Fnv1aHashU8,
+            elf_path: leaf_elf,
+            target: LeafElfTarget::Vaddr(0x0020_0000),
+            proof_dir: proof_dir.clone(),
+            lean_bin: tc.lean_bin().to_path_buf(),
+            olean_dir: Some(bad_cache.clone()),
+            out_path: Some(leaf_receipt_out.clone()),
+            timeout_ms: 60_000,
+            independent_kernel: true,
+            trust: LeanTrustOptions::default(),
+            write_leaf_manifest: Some(leaf_manifest_out.clone()),
+            expected_leaf_manifest_blake3: Some("absent".to_string()),
+        })
+        .expect_err("tampered warm cache MUST deny verify-leaf-pcc");
+        assert_eq!(err_leaf_run.code, "E_RELEASE_BASE_TAMPERED");
+        assert!(
+            !leaf_manifest_out.exists(),
+            "failed verify-leaf-pcc MUST leave zero leaf manifest on disk"
+        );
+        assert!(
+            !leaf_receipt_out.exists(),
+            "failed verify-leaf-pcc MUST leave zero receipt file on disk"
+        );
+
+        // StoreWorld built-in manifest (`pcc_store_world.rs` Astra catch!):
+        let sw_bad_cache = root.join("sw_bad_cache");
+        fs::create_dir_all(&sw_bad_cache).expect("mkdir sw_bad_cache");
+        for m in ApprovedSourceClosure::StoreWorld.ordered_modules() {
+            fs::write(sw_bad_cache.join(format!("{m}.olean")), b"TAMPERED_SW_OLEAN")
+                .expect("write tampered sw olean");
+        }
+        let sw_bytes = vec![0x90u8; 32];
+        let sw_elf = root.join("sw.elf");
+        fs::write(&sw_elf, build_minimal_exec_elf(0x0020_0000, &sw_bytes)).expect("write sw elf");
+        let sw_witness_path = root.join("sw.witness.json");
+        let sw_witness = StoreWorldWitness {
+            schema: STORE_WORLD_WITNESS_SCHEMA.to_string(),
+            program: "wire_echo_be".to_string(),
+            fn_name: "wire_echo_be".to_string(),
+            caller_len: sw_bytes.len(),
+            linked_text_len: sw_bytes.len(),
+            frame_bytes: StoreWorldProgram::WireEchoBe.expected_frame_bytes(),
+            static_stack_bound_bytes: StoreWorldProgram::WireEchoBe
+                .expected_static_stack_bound_bytes(),
+            callees: vec![],
+            ssa_blake3: None,
+        };
+        fs::write(
+            &sw_witness_path,
+            serde_json::to_vec(&sw_witness).expect("ser sw witness"),
+        )
+        .expect("write sw witness");
+        let sw_manifest_out = root.join("sw-builtin-manifest.json");
+        let err_sw_run = run_verify_store_world_pcc(&VerifyStoreWorldPccArgs {
+            spec: StoreWorldVerifySpec::Builtin(StoreWorldProgram::WireEchoBe),
+            elf_path: sw_elf,
+            witness_path: sw_witness_path,
+            elf_symbol: None,
+            vaddr: Some(0x0020_0000),
+            proof_dir: proof_dir.clone(),
+            lean_bin: tc.lean_bin().to_path_buf(),
+            olean_dir: Some(sw_bad_cache),
+            certified_base_cache: None,
+            callee_store: None,
+            expected_callee_store_blake3: None,
+            require_pinned_store: false,
+            allow_unpinned_callee_store: false,
+            register_store: None,
+            expected_dest_store_blake3: None,
+            write_builtin_manifest: Some(sw_manifest_out.clone()),
+            expected_builtin_sw_manifest_blake3: Some("absent".to_string()),
+            timeout_ms: 60_000,
+            independent_kernel: true,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("tampered StoreWorld warm cache MUST deny verify-store-world-pcc");
+        assert_eq!(err_sw_run.code, "E_RELEASE_BASE_TAMPERED");
+        assert!(
+            !sw_manifest_out.exists(),
+            "failed verify-store-world-pcc MUST leave zero built-in manifest on disk"
+        );
+
+        cleanup_dir(&root);
+    }
+
+    /// Kill Criteria (c) + (d) + Live End-to-End `ReleaseChecker::certify`:
+    /// - Cold-builds `Leaf(Fnv1aHashU8)` via `AdmittedBaseClosure::compile_from_snapshot` into a
+    ///   private warm cache dir,
+    /// - Runs REAL end-to-end `ReleaseChecker::certify` (Lean 4.35 -> `#print axioms` ->
+    ///   `leanexport` -> NDJSON theorem-type & byte-def audit -> `nanoda_bin` 8 MiB ->
+    ///   `leanchecker-paranoid --fresh`) matching compiled-in `ReleaseBasePin`,
+    /// - Verifies `ReleaseReceipt::from_evidence` -> JSON -> `UntrustedReceipt::revalidate_against`
+    ///   produces `FormatValidatedUnreplayed` (`is_live_replayed() == false`) and fails closed on
+    ///   wrong artifact, wrong claim, tampered digest, downgraded trust, non-8MiB stack, forbidden
+    ///   axiom, and wrong toolchain pin,
+    /// - Proves `nanoda_bin` failure (`E_RELEASE_NANODA_FAILED`) and `leanchecker-paranoid` failure
+    ///   (`E_RELEASE_PARANOID_FAILED`) deny evidence and leave ZERO published manifest/receipt on disk!
+    #[test]
+    fn kill_c_and_d_live_certify_nanoda_paranoid_denial_and_revalidation_distinction() {
+        let root = make_test_tmp("kill_cd_live");
+        let proof_dir = repo_proof_dir();
+        let tc = PinnedToolchain::verify(
+            PinnedToolchain::pinned_for_test().lean_bin(),
+            &LeanTrustOptions::default(),
+        )
+        .expect("pinned Lean 4.35.0 toolchain must verify on host");
+
+        // 1. Cold-compile `Leaf(Fnv1aHashU8)` once into a private warm cache directory and verify
+        //    every cold-built `.olean` matches the compiled-in `ReleaseBasePin`!
+        let snap = SourceSnapshot::materialize_approved_closure(
+            &root.join("cold_snap"),
+            ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),
+            &proof_dir,
+        )
+        .expect("materialize approved closure");
+        let cold_base = AdmittedBaseClosure::compile_from_snapshot(
+            &tc,
+            &snap,
+            &root.join("cold_work"),
+            &root.join("cold_staged"),
+            ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8).ordered_modules(),
+            300_000,
+        )
+        .expect("cold compile Leaf(Fnv1aHashU8) closure");
+
+        let warm_cache = root.join("warm_cache");
+        fs::create_dir_all(&warm_cache).expect("mkdir warm_cache");
+        for m in ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8).ordered_modules() {
+            fs::copy(
+                cold_base.staged_base_dir().join(format!("{m}.olean")),
+                warm_cache.join(format!("{m}.olean")),
+            )
+            .expect("populate warm cache");
+        }
+
+        let fnv1a_bytes = hex_to_bytes(FNV1A_TEXT_HEX).expect("fnv1a bytes");
+
+        // 2. LIVE full `ReleaseChecker::certify` PASS via warm cache (`ReleaseBasePin`)!
+        let obligation = BoundObligation::for_leaf(
+            LeafKernel::Fnv1aHashU8,
+            "fnv1a_hash_u8",
+            &fnv1a_bytes,
+            &proof_dir,
+        )
+        .expect("bind leaf obligation");
+        let checker = ReleaseChecker::new(tc.clone(), 300_000, Some(warm_cache.clone()));
+        let evidence = checker
+            .certify(obligation)
+            .expect("live ReleaseChecker::certify on canonical fnv1a_hash_u8 MUST pass");
+        assert_eq!(evidence.trust_model(), RELEASE_TRUST_MODEL);
+        assert_eq!(evidence.nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
+        assert!(evidence.nanoda_declarations_checked() > 0);
+        assert_eq!(
+            evidence.verified_theorems(),
+            &[
+                "X86_64Fnv1aSem.fnv1a_hash_u8_unbounded_refines".to_string(),
+                "emittedBytes_eq_proved".to_string(),
+            ]
+        );
+
+        // 3. Kill Criterion (d): `ReleaseReceipt` -> JSON -> `UntrustedReceipt::revalidate_against`
+        //    yields `FormatValidatedUnreplayed` (`is_live_replayed() == false`), distinct from
+        //    `ReleaseEvidence` and `ReleaseReceipt`!
+        let receipt = ReleaseReceipt::from_evidence(&evidence);
+        let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
+        let untrusted: UntrustedReceipt =
+            serde_json::from_str(&receipt_json).expect("parse UntrustedReceipt");
+        let policy = ReleasePolicy::pinned_435();
+
+        let reval: FormatValidatedUnreplayed = untrusted
+            .revalidate_against(&policy, *evidence.artifact_blake3(), *evidence.claim_id())
+            .expect("genuine ReleaseReceipt must format-revalidate");
+        assert!(!reval.is_live_replayed());
+        assert_eq!(reval.artifact_blake3(), evidence.artifact_blake3());
+        assert_eq!(reval.claim_id(), evidence.claim_id());
+        assert_eq!(reval.receipt_blake3(), receipt.receipt_blake3());
+
+        // Negative controls on `revalidate_against`:
+        let wrong_art = [0xAAu8; 32];
+        assert_eq!(
+            untrusted
+                .revalidate_against(&policy, wrong_art, *evidence.claim_id())
+                .expect_err("wrong expected_artifact_blake3 must fail")
+                .code,
+            "E_RELEASE_RECEIPT_ARTIFACT_MISMATCH"
+        );
+        let wrong_claim = [0xBBu8; 32];
+        assert_eq!(
+            untrusted
+                .revalidate_against(&policy, *evidence.artifact_blake3(), wrong_claim)
+                .expect_err("wrong expected_claim_id must fail")
+                .code,
+            "E_RELEASE_RECEIPT_CLAIM_MISMATCH"
+        );
+
+        // Tampered digest:
+        let mut tampered_digest_val: serde_json::Value =
+            serde_json::from_str(&receipt_json).expect("val");
+        tampered_digest_val["receipt_blake3"] = serde_json::Value::String("0".repeat(64));
+        let tampered_digest: UntrustedReceipt =
+            serde_json::from_value(tampered_digest_val).expect("parse");
+        assert_eq!(
+            tampered_digest
+                .revalidate_against(&policy, *evidence.artifact_blake3(), *evidence.claim_id())
+                .expect_err("tampered receipt digest must fail")
+                .code,
+            "E_RELEASE_RECEIPT_TAMPERED"
+        );
+
+        // Downgraded trust_model:
+        let mut bad_trust_val: serde_json::Value =
+            serde_json::from_str(&receipt_json).expect("val");
+        bad_trust_val["trust_model"] = serde_json::Value::String("unpinned-dev".to_string());
+        let bad_trust: UntrustedReceipt = serde_json::from_value(bad_trust_val).expect("parse");
+        assert_eq!(
+            bad_trust
+                .revalidate_against(&policy, *evidence.artifact_blake3(), *evidence.claim_id())
+                .expect_err("downgraded trust_model must fail")
+                .code,
+            "E_RELEASE_RECEIPT_TRUST_MODEL"
+        );
+
+        // Non-8MiB nanoda stack:
+        let mut bad_stack_val: serde_json::Value =
+            serde_json::from_str(&receipt_json).expect("val");
+        bad_stack_val["nanoda_stack_size_bytes"] = serde_json::json!(16 * 1024 * 1024u64);
+        let bad_stack: UntrustedReceipt = serde_json::from_value(bad_stack_val).expect("parse");
+        assert_eq!(
+            bad_stack
+                .revalidate_against(&policy, *evidence.artifact_blake3(), *evidence.claim_id())
+                .expect_err("non-8MiB stack must fail")
+                .code,
+            "E_RELEASE_RECEIPT_STACK_LIMIT"
+        );
+
+        // Forbidden axiom:
+        let mut bad_ax_val: serde_json::Value = serde_json::from_str(&receipt_json).expect("val");
+        bad_ax_val["axioms"] = serde_json::json!(["sorryAx"]);
+        let bad_ax: UntrustedReceipt = serde_json::from_value(bad_ax_val).expect("parse");
+        assert_eq!(
+            bad_ax
+                .revalidate_against(&policy, *evidence.artifact_blake3(), *evidence.claim_id())
+                .expect_err("forbidden axiom must fail")
+                .code,
+            "E_RELEASE_RECEIPT_FORBIDDEN_AXIOM"
+        );
+
+        // Wrong toolchain SHA:
+        let mut bad_tc_val: serde_json::Value = serde_json::from_str(&receipt_json).expect("val");
+        bad_tc_val["lean_binary_sha256"] = serde_json::Value::String("f".repeat(64));
+        let bad_tc: UntrustedReceipt = serde_json::from_value(bad_tc_val).expect("parse");
+        assert_eq!(
+            bad_tc
+                .revalidate_against(&policy, *evidence.artifact_blake3(), *evidence.claim_id())
+                .expect_err("wrong toolchain SHA must fail")
+                .code,
+            "E_RELEASE_RECEIPT_TOOLCHAIN_PIN"
+        );
+
+        // 4. Kill Criterion (c): Failure of `nanoda_bin` denies certification & leaves ZERO files!
+        let fail_script = root.join("fail_tool.sh");
+        fs::write(&fail_script, "#!/bin/sh\nexit 1\n").expect("write fail script");
+        #[cfg(unix)]
+        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let manifest_after_nanoda_fail = root.join("manifest_after_nanoda_fail.json");
+        let tc_bad_nanoda = tc
+            .clone()
+            .with_test_tool_overrides(Some(fail_script.clone()), None);
+        let checker_bad_nanoda =
+            ReleaseChecker::new(tc_bad_nanoda, 120_000, Some(warm_cache.clone()));
+        let ob_nanoda = BoundObligation::for_leaf(
+            LeafKernel::Fnv1aHashU8,
+            "fnv1a_hash_u8",
+            &fnv1a_bytes,
+            &proof_dir,
+        )
+        .expect("bind");
+        let err_nanoda = checker_bad_nanoda
+            .certify(ob_nanoda)
+            .expect_err("failing nanoda_bin MUST deny ReleaseEvidence");
+        assert_eq!(err_nanoda.code, "E_RELEASE_NANODA_FAILED");
+        assert!(!manifest_after_nanoda_fail.exists());
+
+        // 5. Kill Criterion (c): Failure of `leanchecker-paranoid` denies certification & leaves ZERO files!
+        let manifest_after_paranoid_fail = root.join("manifest_after_paranoid_fail.json");
+        let tc_bad_paranoid = tc
+            .clone()
+            .with_test_tool_overrides(None, Some(fail_script.clone()));
+        let checker_bad_paranoid =
+            ReleaseChecker::new(tc_bad_paranoid, 120_000, Some(warm_cache.clone()));
+        let ob_paranoid = BoundObligation::for_leaf(
+            LeafKernel::Fnv1aHashU8,
+            "fnv1a_hash_u8",
+            &fnv1a_bytes,
+            &proof_dir,
+        )
+        .expect("bind");
+        let err_paranoid = checker_bad_paranoid
+            .certify(ob_paranoid)
+            .expect_err("failing leanchecker-paranoid MUST deny ReleaseEvidence");
+        assert_eq!(err_paranoid.code, "E_RELEASE_PARANOID_FAILED");
+        assert!(!manifest_after_paranoid_fail.exists());
+
+        // 5b. End-to-end `run_verify_leaf_pcc` with a 1-bit tampered ELF byte fails Lean inside
+        //     `ReleaseChecker::certify` and leaves ZERO published leaf manifest or receipt on disk!
+        let mut tampered_fnv1a = fnv1a_bytes.clone();
+        tampered_fnv1a[0] ^= 0x01;
+        let bad_elf = root.join("fnv1a_tampered.elf");
+        fs::write(&bad_elf, build_minimal_exec_elf(0x0020_0000, &tampered_fnv1a))
+            .expect("write tampered elf");
+        let manifest_after_lean_fail = root.join("manifest_after_lean_fail.json");
+        let receipt_after_lean_fail = root.join("receipt_after_lean_fail.json");
+        let err_tampered_elf = run_verify_leaf_pcc(&VerifyLeafPccArgs {
+            leaf: LeafKernel::Fnv1aHashU8,
+            elf_path: bad_elf,
+            target: LeafElfTarget::Vaddr(0x0020_0000),
+            proof_dir: proof_dir.clone(),
+            lean_bin: tc.lean_bin().to_path_buf(),
+            olean_dir: Some(warm_cache.clone()),
+            out_path: Some(receipt_after_lean_fail.clone()),
+            write_leaf_manifest: Some(manifest_after_lean_fail.clone()),
+            expected_leaf_manifest_blake3: Some("absent".to_string()),
+            independent_kernel: true,
+            timeout_ms: 120_000,
+            trust: LeanTrustOptions::default(),
+        })
+        .expect_err("1-bit tampered ELF MUST fail inside ReleaseChecker::certify");
+        assert_eq!(err_tampered_elf.code, "E_PCC_LEAF_BYTES_MISMATCH");
+        assert!(
+            !manifest_after_lean_fail.exists(),
+            "failed leaf certification MUST leave zero leaf manifest on disk"
+        );
+        assert!(
+            !receipt_after_lean_fail.exists(),
+            "failed leaf certification MUST leave zero receipt on disk"
+        );
+
+        // 6. Live tampered warm cache `.olean` denied fail-closed inside `ReleaseChecker::certify`!
+        let warm_fnv1a = warm_cache.join("X86_64Fnv1aSem.olean");
+        let mut olean_bytes = fs::read(&warm_fnv1a).expect("read warm olean");
+        olean_bytes[0] ^= 0xFF;
+        #[cfg(unix)]
+        fs::set_permissions(&warm_fnv1a, fs::Permissions::from_mode(0o600)).expect("chmod");
+        fs::write(&warm_fnv1a, olean_bytes).expect("write tampered warm olean");
+        let ob_tampered_cache = BoundObligation::for_leaf(
+            LeafKernel::Fnv1aHashU8,
+            "fnv1a_hash_u8",
+            &fnv1a_bytes,
+            &proof_dir,
+        )
+        .expect("bind");
+        let err_tampered_cache = checker
+            .certify(ob_tampered_cache)
+            .expect_err("1-bit tampered warm cache .olean MUST fail closed");
+        assert_eq!(err_tampered_cache.code, "E_RELEASE_BASE_TAMPERED");
+
+        cleanup_dir(&root);
+    }
 }

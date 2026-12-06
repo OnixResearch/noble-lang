@@ -69,11 +69,11 @@ use crate::pcc_leaf::{
 };
 use crate::pcc_linked::{validate_leanchecker_paranoid_output, VerifiedOleanBytes};
 use crate::release::check::{
-    classify_trust_model_with_label, evaluate_release_gate, is_release_pinned_trust, DevDiagnostic,
-    DualKernelObservation, Subject,
+    classify_trust_model_with_label, is_release_pinned_trust, BoundObligation, DevDiagnostic,
+    ReleaseChecker, StoreWorldBuiltinObligationInput, StoreWorldSsaObligationInput,
 };
 use crate::release::custody::{
-    AdmittedBaseClosure, PinnedToolchain, SourceSnapshot, RELEASE_TRUST_MODEL,
+    ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin, RELEASE_TRUST_MODEL,
 };
 use crate::release::receipt::ReleaseReceipt;
 
@@ -1619,20 +1619,35 @@ impl CanonicalStoreWorldCalleeIds {
             lean_module,
         })
     }
+}
 
+pub struct DeriveValidateSwCalleeIdsInput<'a> {
+    pub contract_core_digest: &'a str,
+    pub linked_text_blake3: &'a str,
+    pub semantics_blake3: &'a str,
+    pub record_module: &'a str,
+    pub record_callee_fn: &'a str,
+    pub record_contract_theorem: &'a str,
+    pub record_frame_theorem: &'a str,
+    pub record_resource_theorem: &'a str,
+}
+
+impl CanonicalStoreWorldCalleeIds {
     /// Derive canonical identifiers from the cryptographic identity triple and fail-closed with
     /// `E_PCC_SW_CALLEE_BINDING_MISMATCH` if ANY persisted record field deviates.
-    #[allow(clippy::too_many_arguments)]
     pub fn derive_and_validate(
-        contract_core_digest: &str,
-        linked_text_blake3: &str,
-        semantics_blake3: &str,
-        record_module: &str,
-        record_callee_fn: &str,
-        record_contract_theorem: &str,
-        record_frame_theorem: &str,
-        record_resource_theorem: &str,
+        input: DeriveValidateSwCalleeIdsInput<'_>,
     ) -> Result<Self, PccElfError> {
+        let DeriveValidateSwCalleeIdsInput {
+            contract_core_digest,
+            linked_text_blake3,
+            semantics_blake3,
+            record_module,
+            record_callee_fn,
+            record_contract_theorem,
+            record_frame_theorem,
+            record_resource_theorem,
+        } = input;
         let canon = Self::from_identity_hashes(
             contract_core_digest,
             linked_text_blake3,
@@ -1938,18 +1953,30 @@ pub fn compute_store_world_callee_contract_digest(
     Ok(blake3_domain(PCC_SW_CONTRACT_DIGEST_DOMAIN, &buf))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn compute_sw_olean_binding_blake3(
-    olean_blake3: &str,
-    ssa_blake3: &str,
-    text_blake3: &str,
-    raw_text_blake3: &str,
-    contract_digest: &str,
-    semantics_closure_blake3: &str,
-    lean_module: &str,
-    independent_kernel_verified: bool,
-    trust_model: &str,
-) -> String {
+pub struct SwOleanBindingDigestInput<'a> {
+    pub olean_blake3: &'a str,
+    pub ssa_blake3: &'a str,
+    pub text_blake3: &'a str,
+    pub raw_text_blake3: &'a str,
+    pub contract_digest: &'a str,
+    pub semantics_closure_blake3: &'a str,
+    pub lean_module: &'a str,
+    pub independent_kernel_verified: bool,
+    pub trust_model: &'a str,
+}
+
+pub fn compute_sw_olean_binding_blake3(input: SwOleanBindingDigestInput<'_>) -> String {
+    let SwOleanBindingDigestInput {
+        olean_blake3,
+        ssa_blake3,
+        text_blake3,
+        raw_text_blake3,
+        contract_digest,
+        semantics_closure_blake3,
+        lean_module,
+        independent_kernel_verified,
+        trust_model,
+    } = input;
     let ind_flag = if independent_kernel_verified { "1" } else { "0" };
     let mut buf = Vec::with_capacity(512);
     for part in [
@@ -2188,14 +2215,16 @@ pub fn verify_and_read_sw_callee_olean_binding_with_trust(
         rec.text_blake3.as_str(),
     );
     let canon_ids = CanonicalStoreWorldCalleeIds::derive_and_validate(
-        &core_digest,
-        rec.text_blake3.as_str(),
-        expected_semantics_blake3,
-        lean_module,
-        lean_callee_fn,
-        lean_contract_theorem,
-        lean_frame_theorem,
-        lean_resource_theorem,
+        DeriveValidateSwCalleeIdsInput {
+            contract_core_digest: &core_digest,
+            linked_text_blake3: rec.text_blake3.as_str(),
+            semantics_blake3: expected_semantics_blake3,
+            record_module: lean_module,
+            record_callee_fn: lean_callee_fn,
+            record_contract_theorem: lean_contract_theorem,
+            record_frame_theorem: lean_frame_theorem,
+            record_resource_theorem: lean_resource_theorem,
+        },
     )?;
 
     let (Some(dir), Some(expected_olean_hash)) = (olean_dir.as_deref(), olean_blake3.as_deref())
@@ -2278,17 +2307,17 @@ pub fn verify_and_read_sw_callee_olean_binding_with_trust(
     })?;
 
     let expected_contract_digest = compute_store_world_callee_contract_digest(rec)?;
-    let expected_binding_b3 = compute_sw_olean_binding_blake3(
-        verified_olean.blake3(),
-        rec.ssa_blake3.as_str(),
-        rec.text_blake3.as_str(),
-        rec.raw_text_blake3.as_str(),
-        &expected_contract_digest,
-        expected_semantics_blake3,
-        canon_ids.lean_module(),
-        rec.independent_kernel_verified,
-        &rec.trust_model,
-    );
+    let expected_binding_b3 = compute_sw_olean_binding_blake3(SwOleanBindingDigestInput {
+        olean_blake3: verified_olean.blake3(),
+        ssa_blake3: rec.ssa_blake3.as_str(),
+        text_blake3: rec.text_blake3.as_str(),
+        raw_text_blake3: rec.raw_text_blake3.as_str(),
+        contract_digest: &expected_contract_digest,
+        semantics_closure_blake3: expected_semantics_blake3,
+        lean_module: canon_ids.lean_module(),
+        independent_kernel_verified: rec.independent_kernel_verified,
+        trust_model: &rec.trust_model,
+    });
     if binding.schema != SW_OLEAN_BINDING_SCHEMA
         || binding.lean_module != canon_ids.lean_module()
         || binding.olean_blake3 != verified_olean.blake3()
@@ -2817,17 +2846,17 @@ pub(crate) fn publish_store_world_record(
         .map_err(|e| PccElfError::new("E_PCC_SW_CALLEE_BINDING_MISMATCH", e.message))?;
 
     let contract_digest = compute_store_world_callee_contract_digest(&rec)?;
-    let binding_blake3 = compute_sw_olean_binding_blake3(
-        verified_olean.blake3(),
-        rec.ssa_blake3.as_str(),
-        rec.text_blake3.as_str(),
-        rec.raw_text_blake3.as_str(),
-        &contract_digest,
-        semantics_blake3,
-        canon_ids.lean_module(),
-        true,
+    let binding_blake3 = compute_sw_olean_binding_blake3(SwOleanBindingDigestInput {
+        olean_blake3: verified_olean.blake3(),
+        ssa_blake3: rec.ssa_blake3.as_str(),
+        text_blake3: rec.text_blake3.as_str(),
+        raw_text_blake3: rec.raw_text_blake3.as_str(),
+        contract_digest: &contract_digest,
+        semantics_closure_blake3: semantics_blake3,
+        lean_module: canon_ids.lean_module(),
+        independent_kernel_verified: true,
         trust_model,
-    );
+    });
     let binding = StoreWorldOleanBinding {
         schema: SW_OLEAN_BINDING_SCHEMA.to_string(),
         lean_module: canon_ids.lean_module().to_string(),
@@ -3912,17 +3941,27 @@ fn fmt_lean_sw_entry_pre(pre: &StoreWorldEntryPre, out: &mut String) -> Result<(
 /// was constructed via `store_world_to_callee_contract` on the consumer's independently parsed
 /// `StoreWorldProg`, `StoreWorldEntryPre`, extracted `calleeBytes`, `targetOff`, and honest
 /// `execSWLinkedCalleeInclusiveFn` / `peakStackSWLinkedCalleeInclusiveFn` executors (R8 P0).
-#[allow(clippy::too_many_arguments)]
-fn emit_consumer_owned_sw_callee_binding(
-    tag: &str,
+struct EmitSwCalleeBindingInput<'a> {
+    tag: &'a str,
     target_offset: usize,
-    canon_ids: &CanonicalStoreWorldCalleeIds,
-    rec: &StoreWorldCalleeRecord,
-    sw_store: Option<&StoreWorldCalleeStore>,
+    canon_ids: &'a CanonicalStoreWorldCalleeIds,
+    rec: &'a StoreWorldCalleeRecord,
+    sw_store: Option<&'a StoreWorldCalleeStore>,
+}
+
+fn emit_consumer_owned_sw_callee_binding(
+    input: EmitSwCalleeBindingInput<'_>,
     out: &mut String,
     imported_sw_mods: &mut BTreeSet<String>,
     binding_theorems: &mut Vec<String>,
 ) -> Result<(), PccElfError> {
+    let EmitSwCalleeBindingInput {
+        tag,
+        target_offset,
+        canon_ids,
+        rec,
+        sw_store,
+    } = input;
     let StoreWorldCalleeOrigin::CertifiedStoreWorld {
         callee_target_offsets,
         parsed_prog,
@@ -3995,23 +4034,27 @@ fn emit_consumer_owned_sw_callee_binding(
                 gc_rec.text_blake3.as_str(),
             );
             let gc_ids = CanonicalStoreWorldCalleeIds::derive_and_validate(
-                &gc_core,
-                gc_rec.text_blake3.as_str(),
-                &gc_rec.semantics_closure_blake3,
-                lean_module,
-                lean_callee_fn,
-                lean_contract_theorem,
-                lean_frame_theorem,
-                lean_resource_theorem,
+                DeriveValidateSwCalleeIdsInput {
+                    contract_core_digest: &gc_core,
+                    linked_text_blake3: gc_rec.text_blake3.as_str(),
+                    semantics_blake3: &gc_rec.semantics_closure_blake3,
+                    record_module: lean_module,
+                    record_callee_fn: lean_callee_fn,
+                    record_contract_theorem: lean_contract_theorem,
+                    record_frame_theorem: lean_frame_theorem,
+                    record_resource_theorem: lean_resource_theorem,
+                },
             )?;
             imported_sw_mods.insert(gc_ids.lean_module().to_string());
             let gc_tag = format!("{tag}_{}", gc.callee_idx);
             emit_consumer_owned_sw_callee_binding(
-                &gc_tag,
-                gc_target_off,
-                &gc_ids,
-                gc_rec,
-                sw_store,
+                EmitSwCalleeBindingInput {
+                    tag: &gc_tag,
+                    target_offset: gc_target_off,
+                    canon_ids: &gc_ids,
+                    rec: gc_rec,
+                    sw_store,
+                },
                 out,
                 imported_sw_mods,
                 binding_theorems,
@@ -4219,19 +4262,34 @@ fn emit_consumer_owned_sw_callee_binding(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_store_world_pcc_lean_module_inner(
-    parsed_defs: Option<&StoreWorldSsaProgram>,
-    prog_ident: &str,
-    entry_pre_ident: &str,
+struct RenderStoreWorldLeanInnerParams<'a> {
+    parsed_defs: Option<&'a StoreWorldSsaProgram>,
+    prog_ident: &'a str,
+    entry_pre_ident: &'a str,
     static_stack: usize,
-    caller_bytes: &[u8],
-    linked_image_bytes: &[u8],
-    callees: &[VerifiedStoreWorldCalleeInfo],
-    sw_callee_bindings: &BTreeMap<usize, AuthenticatedSwCalleeBinding>,
-    sw_store: Option<&StoreWorldCalleeStore>,
-    export_lifted: Option<(&CanonicalStoreWorldCalleeIds, &Blake3Hex, usize)>,
+    caller_bytes: &'a [u8],
+    linked_image_bytes: &'a [u8],
+    callees: &'a [VerifiedStoreWorldCalleeInfo],
+    sw_callee_bindings: &'a BTreeMap<usize, AuthenticatedSwCalleeBinding>,
+    sw_store: Option<&'a StoreWorldCalleeStore>,
+    export_lifted: Option<(&'a CanonicalStoreWorldCalleeIds, &'a Blake3Hex, usize)>,
+}
+
+fn render_store_world_pcc_lean_module_inner(
+    params: RenderStoreWorldLeanInnerParams<'_>,
 ) -> Result<(String, Vec<String>), PccElfError> {
+    let RenderStoreWorldLeanInnerParams {
+        parsed_defs,
+        prog_ident,
+        entry_pre_ident,
+        static_stack,
+        caller_bytes,
+        linked_image_bytes,
+        callees,
+        sw_callee_bindings,
+        sw_store,
+        export_lifted,
+    } = params;
     let mut imported_sw_mods: BTreeSet<String> = BTreeSet::new();
     for b in sw_callee_bindings.values() {
         imported_sw_mods.insert(b.canon_ids.lean_module().to_string());
@@ -4243,12 +4301,15 @@ fn render_store_world_pcc_lean_module_inner(
     let mut binding_theorems: Vec<String> = Vec::new();
     for (idx, c) in callees.iter().enumerate() {
         if let Some(binding) = sw_callee_bindings.get(&idx) {
+            let tag = idx.to_string();
             emit_consumer_owned_sw_callee_binding(
-                &idx.to_string(),
-                c.target_offset,
-                &binding.canon_ids,
-                &binding.record,
-                sw_store,
+                EmitSwCalleeBindingInput {
+                    tag: &tag,
+                    target_offset: c.target_offset,
+                    canon_ids: &binding.canon_ids,
+                    rec: &binding.record,
+                    sw_store,
+                },
                 &mut child_bindings_src,
                 &mut imported_sw_mods,
                 &mut binding_theorems,
@@ -4798,18 +4859,19 @@ pub fn render_store_world_pcc_lean_module(
     linked_image_bytes: &[u8],
     callees: &[VerifiedStoreWorldCalleeInfo],
 ) -> Result<String, PccElfError> {
-    render_store_world_pcc_lean_module_inner(
-        None,
-        program.lean_prog_ident(),
-        program.lean_entry_pre_ident(),
-        program.expected_static_stack_bound_bytes(),
+    let empty_bindings = BTreeMap::new();
+    render_store_world_pcc_lean_module_inner(RenderStoreWorldLeanInnerParams {
+        parsed_defs: None,
+        prog_ident: program.lean_prog_ident(),
+        entry_pre_ident: program.lean_entry_pre_ident(),
+        static_stack: program.expected_static_stack_bound_bytes(),
         caller_bytes,
         linked_image_bytes,
         callees,
-        &BTreeMap::new(),
-        None,
-        None,
-    )
+        sw_callee_bindings: &empty_bindings,
+        sw_store: None,
+        export_lifted: None,
+    })
     .map(|(src, _)| src)
 }
 
@@ -4827,18 +4889,18 @@ pub fn render_store_world_ssa_pcc_lean_module_with_callees(
     export_lifted: Option<(&CanonicalStoreWorldCalleeIds, &Blake3Hex)>,
 ) -> Result<(String, Vec<String>), PccElfError> {
     let lifted_arg = export_lifted.map(|(ids, raw_h)| (ids, raw_h, parsed.arity()));
-    render_store_world_pcc_lean_module_inner(
-        Some(parsed),
-        "swParsedProg",
-        "swParsedEntryPre",
-        parsed.static_stack_bound_bytes(),
+    render_store_world_pcc_lean_module_inner(RenderStoreWorldLeanInnerParams {
+        parsed_defs: Some(parsed),
+        prog_ident: "swParsedProg",
+        entry_pre_ident: "swParsedEntryPre",
+        static_stack: parsed.static_stack_bound_bytes(),
         caller_bytes,
         linked_image_bytes,
         callees,
         sw_callee_bindings,
         sw_store,
-        lifted_arg,
-    )
+        export_lifted: lifted_arg,
+    })
 }
 
 /// Render the consumer-owned Lean verification module for an `ssa:*` `StoreWorld` program AND
@@ -5598,17 +5660,30 @@ pub fn stage_admitted_store_world_base_oleans(
     stage_admitted_store_world_base_oleans_from_verified(&verified_base, staged_base_dir)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ensure_store_world_oleans(
-    source_snapshot: &BTreeMap<String, Vec<u8>>,
-    lean_bin: &Path,
-    lean_binary_sha256: &str,
-    semantics_blake3: &str,
-    explicit_olean_dir: Option<&Path>,
+struct EnsureStoreWorldOleansParams<'a> {
+    source_snapshot: &'a BTreeMap<String, Vec<u8>>,
+    lean_bin: &'a Path,
+    lean_binary_sha256: &'a str,
+    semantics_blake3: &'a str,
+    explicit_olean_dir: Option<&'a Path>,
     is_registering: bool,
-    sandbox: &StoreWorldSandbox,
-    trust: &LeanTrustOptions,
+    sandbox: &'a StoreWorldSandbox,
+    trust: &'a LeanTrustOptions,
+}
+
+fn ensure_store_world_oleans(
+    params: EnsureStoreWorldOleansParams<'_>,
 ) -> Result<(BTreeMap<String, VerifiedOleanBytes>, bool), PccElfError> {
+    let EnsureStoreWorldOleansParams {
+        source_snapshot,
+        lean_bin,
+        lean_binary_sha256,
+        semantics_blake3,
+        explicit_olean_dir,
+        is_registering,
+        sandbox,
+        trust,
+    } = params;
     let olean_dir = match explicit_olean_dir {
         Some(p) => {
             fs::create_dir_all(p).map_err(|e| {
@@ -7184,11 +7259,10 @@ pub fn run_verify_store_world_pcc_with_registration(
         verified_slice,
         verified_callees,
         parsed_opt,
+        direct_sw_bindings,
         admitted_sw_oleans,
         register_canon_ids,
-        lean_src,
-        stmt_blake3,
-        binding_theorems,
+        builtin_program_opt,
     ) = match &args.spec {
         StoreWorldVerifySpec::Builtin(program) => {
             let symbol = args
@@ -7198,16 +7272,6 @@ pub fn run_verify_store_world_pcc_with_registration(
             let slice = extract_store_world_bytes(symbol)?;
             let verified_callees =
                 validate_store_world_witness(*program, &witness, slice.bytes.len())?;
-            let caller_bytes = &slice.bytes[..witness.caller_len];
-            let linked_image_bytes = &slice.bytes[..];
-            let canonical_lean_src = render_store_world_pcc_lean_module(
-                *program,
-                caller_bytes,
-                linked_image_bytes,
-                &verified_callees,
-            )?;
-            let canonical_stmt_blake3 =
-                blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, canonical_lean_src.as_bytes());
             (
                 program.canonical_name().to_string(),
                 symbol.to_string(),
@@ -7216,11 +7280,10 @@ pub fn run_verify_store_world_pcc_with_registration(
                 slice,
                 verified_callees,
                 None,
+                BTreeMap::new(),
                 Vec::new(),
                 None,
-                canonical_lean_src,
-                canonical_stmt_blake3,
-                Vec::new(),
+                Some(*program),
             )
         }
         StoreWorldVerifySpec::SsaFile(ssa_path) => {
@@ -7252,8 +7315,6 @@ pub fn run_verify_store_world_pcc_with_registration(
                 &args.trust,
             )?;
             let raw_linked_hash = blake3::hash(&slice.bytes).to_hex().to_string();
-            let raw_linked_hash_hex = Blake3Hex::parse(&raw_linked_hash)
-                .map_err(|e| PccElfError::new(e.code, e.message))?;
             let linked_text_b3 = hash_pcc_text_bytes(&slice.bytes);
             let register_canon_ids = if args.register_store.is_some() {
                 let core_digest = compute_store_world_contract_core_digest(
@@ -7269,20 +7330,6 @@ pub fn run_verify_store_world_pcc_with_registration(
             } else {
                 None
             };
-            let caller_bytes = &slice.bytes[..witness.caller_len];
-            let linked_image_bytes = &slice.bytes[..];
-            let (lean_src, ssa_stmt_blake3, binding_theorems) =
-                render_store_world_ssa_pcc_lean_and_canonical_stmt(
-                    &parsed,
-                    caller_bytes,
-                    linked_image_bytes,
-                    &verified_callees,
-                    &direct_sw_bindings,
-                    sw_store.as_ref(),
-                    register_canon_ids
-                        .as_ref()
-                        .map(|ids| (ids, &raw_linked_hash_hex)),
-                )?;
             let tag: String = parsed
                 .fn_name()
                 .chars()
@@ -7303,206 +7350,578 @@ pub fn run_verify_store_world_pcc_with_registration(
                 slice,
                 verified_callees,
                 Some(parsed),
+                direct_sw_bindings,
                 admitted_sw_oleans,
                 register_canon_ids,
-                lean_src,
-                ssa_stmt_blake3,
-                binding_theorems,
+                None,
             )
         }
     };
     let vaddr_start = verified_slice.vaddr_start;
     let linked_image_bytes = &verified_slice.bytes[..];
-
     let verified_toolchain = resolve_and_verify_lean_toolchain(&args.lean_bin, &args.trust)?;
-    let auth_base_cache: Option<AuthenticatedStoreWorldBaseCache> =
-        if let Some(ref cache_dir) = args.certified_base_cache {
-            let ind_tools = resolve_and_verify_independent_kernel_tools(
-                &verified_toolchain.lean_bin,
-                &args.trust,
-            )?;
-            Some(authenticate_store_world_base_cache(
-                &AuthenticateBaseCacheParams {
-                    cache_dir,
-                    expected_semantics_blake3: &semantics_blake3,
-                    toolchain: &verified_toolchain,
-                    ind_tools: &ind_tools,
+
+    // Execute verification FIRST (ZERO `--register-store` or `--write-builtin-manifest` side
+    // effects until AFTER `ReleaseChecker::certify` succeeds!).
+    let (
+        trust_model,
+        stmt_blake3,
+        lean_ms,
+        axioms,
+        base_olean_pins,
+        authenticated_base_olean_pins,
+        independent_kernel_recheck,
+        base_cert_blake3,
+        release_receipt_blake3,
+        compiled_release_olean,
+        release_certified,
+    ) = if args.independent_kernel
+        && semantics_pinned
+        && callee_store_pinned
+        && args.certified_base_cache.is_none()
+    {
+        if let CustodyMode::PinnedRelease(pinned_tc) =
+            PinnedToolchain::classify(&verified_toolchain.lean_bin, &args.trust)?
+        {
+            if !args.trust.expected_olean_blake3.is_empty() {
+                let compiled_pin =
+                    ReleaseBasePin::for_approved_closure(ApprovedSourceClosure::StoreWorld)
+                        .ok_or_else(|| {
+                            PccElfError::new(
+                                "E_RELEASE_BASE_UNAUTHENTICATED",
+                                "missing compiled-in ReleaseBasePin for StoreWorld closure",
+                            )
+                        })?;
+                compiled_pin.reject_conflicting_cli_pins(&args.trust.expected_olean_blake3)?;
+            }
+
+            let obligation = match (builtin_program_opt, parsed_opt.as_ref()) {
+                (Some(program), None) => {
+                    BoundObligation::for_store_world_builtin(StoreWorldBuiltinObligationInput {
+                        program,
+                        fn_name: &default_symbol,
+                        caller_len: witness.caller_len,
+                        linked_image_bytes,
+                        verified_callees: &verified_callees,
+                        static_stack_bound_bytes: witness.static_stack_bound_bytes,
+                        proof_dir: &canonical_proof_dir,
+                    })?
+                }
+                (None, Some(parsed)) => {
+                    BoundObligation::for_store_world_ssa(StoreWorldSsaObligationInput {
+                        parsed,
+                        fn_name: &default_symbol,
+                        caller_len: witness.caller_len,
+                        linked_image_bytes,
+                        verified_callees: &verified_callees,
+                        direct_sw_bindings: &direct_sw_bindings,
+                        sw_store: sw_store.as_ref(),
+                        admitted_sw_oleans: &admitted_sw_oleans,
+                        export_lifted: args.register_store.is_some(),
+                        static_stack_bound_bytes: witness.static_stack_bound_bytes,
+                        proof_dir: &canonical_proof_dir,
+                    })?
+                }
+                _ => {
+                    return Err(PccElfError::new(
+                        "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                        "inconsistent StoreWorldVerifySpec state",
+                    ));
+                }
+            };
+
+            let checker =
+                ReleaseChecker::new(pinned_tc, args.timeout_ms, args.olean_dir.clone());
+            let evidence = checker.certify(obligation)?;
+            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
+
+            let pins = evidence.base_olean_pins().clone();
+            let ind_report = StoreWorldIndependentKernelReport {
+                nanoda_passed: true,
+                nanoda_ms: evidence.nanoda_ms(),
+                nanoda_declarations_checked: evidence.nanoda_declarations_checked(),
+                nanoda_stack_size_bytes: evidence.nanoda_stack_size_bytes(),
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: evidence.leanchecker_paranoid_ms(),
+                leanchecker_paranoid_sha256: evidence.leanchecker_paranoid_sha256().to_string(),
+                leanexport_ms: evidence.leanexport_ms(),
+                exported_bytes: evidence.exported_bytes(),
+                export_blake3: evidence.export_blake3_hex(),
+                export_format_version: evidence.export_format_version().to_string(),
+                axioms: evidence.axioms().to_vec(),
+                leanexport_sha256: evidence.leanexport_sha256().to_string(),
+                nanoda_sha256: evidence.nanoda_sha256().to_string(),
+                exported_theorem_roots: evidence.verified_theorems().to_vec(),
+            };
+            let compiled_olean = evidence.compiled_module_olean().clone();
+            (
+                release_receipt.trust_model().to_string(),
+                evidence.stmt_blake3().to_string(),
+                evidence.lean_ms(),
+                evidence.axioms().to_vec(),
+                pins.clone(),
+                Some(pins),
+                Some(ind_report),
+                None,
+                Some(release_receipt.receipt_blake3().to_string()),
+                Some(compiled_olean),
+                true,
+            )
+        } else {
+            // Non-release custody (dev / unpinned flags) -> DevDiagnostic ONLY!
+            let (lean_src, stmt_blake3, binding_theorems) =
+                match (builtin_program_opt, parsed_opt.as_ref()) {
+                    (Some(program), None) => {
+                        let caller_bytes = &linked_image_bytes[..witness.caller_len];
+                        let src = render_store_world_pcc_lean_module(
+                            program,
+                            caller_bytes,
+                            linked_image_bytes,
+                            &verified_callees,
+                        )?;
+                        let sb3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, src.as_bytes());
+                        (src, sb3, Vec::new())
+                    }
+                    (None, Some(parsed)) => {
+                        let raw_linked_hash =
+                            blake3::hash(linked_image_bytes).to_hex().to_string();
+                        let raw_linked_hash_hex = Blake3Hex::parse(&raw_linked_hash)
+                            .map_err(|e| PccElfError::new(e.code, e.message))?;
+                        let caller_bytes = &linked_image_bytes[..witness.caller_len];
+                        render_store_world_ssa_pcc_lean_and_canonical_stmt(
+                            parsed,
+                            caller_bytes,
+                            linked_image_bytes,
+                            &verified_callees,
+                            &direct_sw_bindings,
+                            sw_store.as_ref(),
+                            register_canon_ids
+                                .as_ref()
+                                .map(|ids| (ids, &raw_linked_hash_hex)),
+                        )?
+                    }
+                    _ => {
+                        return Err(PccElfError::new(
+                            "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                            "inconsistent StoreWorldVerifySpec state",
+                        ));
+                    }
+                };
+            let sandbox = StoreWorldSandbox::create(&sandbox_tag)?;
+            let (verified_base_oleans, base_oleans_authenticated) =
+                ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+                    source_snapshot: &source_snapshot,
+                    lean_bin: &verified_toolchain.lean_bin,
+                    lean_binary_sha256: &verified_toolchain.lean_binary_sha256,
+                    semantics_blake3: &semantics_blake3,
+                    explicit_olean_dir: args.olean_dir.as_deref(),
+                    is_registering: args.register_store.is_some(),
+                    sandbox: &sandbox,
                     trust: &args.trust,
+                })?;
+            let base_olean_pins: BTreeMap<String, String> = verified_base_oleans
+                .iter()
+                .map(|(m, v)| (m.clone(), v.blake3().to_string()))
+                .collect();
+            let authenticated_base_olean_pins = compute_authenticated_base_olean_pins(
+                &base_olean_pins,
+                base_oleans_authenticated,
+                semantics_pinned,
+                callee_store_pinned,
+                &args.trust,
+                &verified_toolchain.lean_binary_sha256,
+            );
+            stage_admitted_store_world_base_oleans_from_verified(
+                &verified_base_oleans,
+                &sandbox.staged_base,
+            )?;
+            stage_admitted_sw_callee_oleans(&admitted_sw_oleans, &sandbox.staged_callees)?;
+
+            let mod_name: String = register_canon_ids
+                .as_ref()
+                .map(|ids| ids.lean_module().to_string())
+                .unwrap_or_else(|| "StoreWorldPccVerify".to_string());
+            let lean_path = sandbox.src.join(format!("{mod_name}.lean"));
+            let mod_olean_path = sandbox.out_olean.join(format!("{mod_name}.olean"));
+            fs::write(&lean_path, &lean_src).map_err(|e| {
+                PccElfError::new("E_PCC_TEMP_IO", format!("failed writing {mod_name}.lean: {e}"))
+            })?;
+            set_mode_checked(&lean_path, 0o400)?;
+
+            let olean_paths = build_store_world_lean_paths(
+                &sandbox.out_olean,
+                &sandbox.staged_base,
+                &sandbox.staged_callees,
+            );
+            let mut lean_cmd = Command::new(&verified_toolchain.lean_bin);
+            lean_cmd
+                .arg("-R")
+                .arg(&sandbox.src)
+                .arg("-o")
+                .arg(&mod_olean_path)
+                .arg(&lean_path);
+            apply_scrubbed_lean_env_with_paths(
+                &mut lean_cmd,
+                &verified_toolchain.lean_bin,
+                &sandbox.cwd,
+                &sandbox.home,
+                &sandbox.tmp,
+                &olean_paths,
+            );
+            let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean StoreWorldPccVerify")?;
+            set_mode_checked(&lean_path, 0o600)?;
+
+            let combined = if lean_out.stderr.is_empty() {
+                lean_out.stdout.clone()
+            } else if lean_out.stdout.is_empty() {
+                lean_out.stderr.clone()
+            } else {
+                format!("{}\n{}", lean_out.stdout, lean_out.stderr)
+            };
+            if !lean_out.success || lean_out.exit_code != Some(0) {
+                let err_code = classify_store_world_lean_failure(&combined);
+                return Err(PccElfError::new(
+                    err_code,
+                    format!(
+                        "Lean 4.35 rejected consumer-owned StoreWorld proof for `{program_label}` (exit {:?})",
+                        lean_out.exit_code
+                    ),
+                )
+                .with_lean_details(lean_out.elapsed_ms, Vec::new(), Some(combined)));
+            }
+
+            let mut required_theorems_owned: Vec<String> =
+                if let Some(ref canon_ids) = register_canon_ids {
+                    let ns = canon_ids.lean_module();
+                    vec![
+                        format!("{ns}.sw_store_world_pcc_sound"),
+                        format!("{ns}.sw_inclusive_resource_sound"),
+                        format!("{ns}.sw_entry_pre_nonvacuous"),
+                        canon_ids.lean_frame_theorem().to_string(),
+                        canon_ids.lean_resource_theorem().to_string(),
+                        canon_ids.lean_contract_theorem().to_string(),
+                    ]
+                } else {
+                    vec![
+                        "sw_store_world_pcc_sound".to_string(),
+                        "sw_inclusive_resource_sound".to_string(),
+                        "sw_entry_pre_nonvacuous".to_string(),
+                    ]
+                };
+            required_theorems_owned.extend(binding_theorems);
+            let required_theorems: Vec<&str> =
+                required_theorems_owned.iter().map(String::as_str).collect();
+
+            let mut axiom_set: BTreeSet<String> = BTreeSet::new();
+            for thm in &required_theorems {
+                for ax in parse_and_validate_pure_kernel_axioms(&lean_out.stdout, thm)? {
+                    axiom_set.insert(ax);
+                }
+            }
+            let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
+                .iter()
+                .filter(|a| axiom_set.contains(**a))
+                .map(|a| (*a).to_string())
+                .collect();
+
+            let ind_report =
+                run_independent_dual_kernel_recheck(&IndependentKernelRecheckParams {
+                    lean_bin: &verified_toolchain.lean_bin,
+                    olean_paths: &olean_paths,
+                    mod_name: &mod_name,
+                    required_theorems: &required_theorems,
+                    sandbox: &sandbox,
+                    timeout_ms: args.timeout_ms,
+                    trust: &args.trust,
+                    paranoid_mode: ParanoidCheckMode::FullFresh,
+                })?;
+            let raw_trust = compute_store_world_trust_model_for_mode(
+                StoreWorldIndependentKernelMode::FullParanoid,
+                semantics_pinned,
+                base_oleans_authenticated,
+                callee_store_pinned,
+                &args.trust,
+                &verified_toolchain.lean_binary_sha256,
+            );
+            let honest_trust = if raw_trust == RELEASE_TRUST_MODEL {
+                "unpinned-dev".to_string()
+            } else {
+                raw_trust
+            };
+            let diag = DevDiagnostic::new(
+                honest_trust,
+                "non-release custody run",
+                "store_world",
+                verified_toolchain.lean_binary_sha256.clone(),
+            );
+            (
+                diag.trust_model,
+                stmt_blake3,
+                lean_out.elapsed_ms,
+                axioms,
+                base_olean_pins,
+                authenticated_base_olean_pins,
+                Some(ind_report),
+                None,
+                None,
+                None,
+                false,
+            )
+        }
+    } else {
+        // Non-release diagnostic / single-kernel / `--certified-base-cache` path:
+        let (lean_src, stmt_blake3, binding_theorems) =
+            match (builtin_program_opt, parsed_opt.as_ref()) {
+                (Some(program), None) => {
+                    let caller_bytes = &linked_image_bytes[..witness.caller_len];
+                    let src = render_store_world_pcc_lean_module(
+                        program,
+                        caller_bytes,
+                        linked_image_bytes,
+                        &verified_callees,
+                    )?;
+                    let sb3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, src.as_bytes());
+                    (src, sb3, Vec::new())
+                }
+                (None, Some(parsed)) => {
+                    let raw_linked_hash = blake3::hash(linked_image_bytes).to_hex().to_string();
+                    let raw_linked_hash_hex = Blake3Hex::parse(&raw_linked_hash)
+                        .map_err(|e| PccElfError::new(e.code, e.message))?;
+                    let caller_bytes = &linked_image_bytes[..witness.caller_len];
+                    render_store_world_ssa_pcc_lean_and_canonical_stmt(
+                        parsed,
+                        caller_bytes,
+                        linked_image_bytes,
+                        &verified_callees,
+                        &direct_sw_bindings,
+                        sw_store.as_ref(),
+                        register_canon_ids
+                            .as_ref()
+                            .map(|ids| (ids, &raw_linked_hash_hex)),
+                    )?
+                }
+                _ => {
+                    return Err(PccElfError::new(
+                        "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                        "inconsistent StoreWorldVerifySpec state",
+                    ));
+                }
+            };
+
+        let auth_base_cache: Option<AuthenticatedStoreWorldBaseCache> =
+            if let Some(ref cache_dir) = args.certified_base_cache {
+                let ind_tools = resolve_and_verify_independent_kernel_tools(
+                    &verified_toolchain.lean_bin,
+                    &args.trust,
+                )?;
+                Some(authenticate_store_world_base_cache(
+                    &AuthenticateBaseCacheParams {
+                        cache_dir,
+                        expected_semantics_blake3: &semantics_blake3,
+                        toolchain: &verified_toolchain,
+                        ind_tools: &ind_tools,
+                        trust: &args.trust,
+                    },
+                )?)
+            } else {
+                None
+            };
+        let sandbox = StoreWorldSandbox::create(&sandbox_tag)?;
+        let (verified_base_oleans, base_oleans_authenticated) = match auth_base_cache.as_ref() {
+            Some(auth) => (auth.verified_oleans().clone(), true),
+            None => ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+                source_snapshot: &source_snapshot,
+                lean_bin: &verified_toolchain.lean_bin,
+                lean_binary_sha256: &verified_toolchain.lean_binary_sha256,
+                semantics_blake3: &semantics_blake3,
+                explicit_olean_dir: args.olean_dir.as_deref(),
+                is_registering: args.register_store.is_some(),
+                sandbox: &sandbox,
+                trust: &args.trust,
+            })?,
+        };
+        let base_olean_pins: BTreeMap<String, String> = verified_base_oleans
+            .iter()
+            .map(|(m, v)| (m.clone(), v.blake3().to_string()))
+            .collect();
+        let authenticated_base_olean_pins = compute_authenticated_base_olean_pins(
+            &base_olean_pins,
+            base_oleans_authenticated,
+            semantics_pinned,
+            callee_store_pinned,
+            &args.trust,
+            &verified_toolchain.lean_binary_sha256,
+        );
+        stage_admitted_store_world_base_oleans_from_verified(
+            &verified_base_oleans,
+            &sandbox.staged_base,
+        )?;
+        stage_admitted_sw_callee_oleans(&admitted_sw_oleans, &sandbox.staged_callees)?;
+
+        let mod_name: String = register_canon_ids
+            .as_ref()
+            .map(|ids| ids.lean_module().to_string())
+            .unwrap_or_else(|| "StoreWorldPccVerify".to_string());
+        let lean_path = sandbox.src.join(format!("{mod_name}.lean"));
+        let mod_olean_path = sandbox.out_olean.join(format!("{mod_name}.olean"));
+        fs::write(&lean_path, &lean_src).map_err(|e| {
+            PccElfError::new("E_PCC_TEMP_IO", format!("failed writing {mod_name}.lean: {e}"))
+        })?;
+        set_mode_checked(&lean_path, 0o400)?;
+
+        let olean_paths = build_store_world_lean_paths(
+            &sandbox.out_olean,
+            &sandbox.staged_base,
+            &sandbox.staged_callees,
+        );
+        let mut lean_cmd = Command::new(&verified_toolchain.lean_bin);
+        lean_cmd
+            .arg("-R")
+            .arg(&sandbox.src)
+            .arg("-o")
+            .arg(&mod_olean_path)
+            .arg(&lean_path);
+        apply_scrubbed_lean_env_with_paths(
+            &mut lean_cmd,
+            &verified_toolchain.lean_bin,
+            &sandbox.cwd,
+            &sandbox.home,
+            &sandbox.tmp,
+            &olean_paths,
+        );
+        let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean StoreWorldPccVerify")?;
+        set_mode_checked(&lean_path, 0o600)?;
+
+        let combined = if lean_out.stderr.is_empty() {
+            lean_out.stdout.clone()
+        } else if lean_out.stdout.is_empty() {
+            lean_out.stderr.clone()
+        } else {
+            format!("{}\n{}", lean_out.stdout, lean_out.stderr)
+        };
+        if !lean_out.success || lean_out.exit_code != Some(0) {
+            let err_code = classify_store_world_lean_failure(&combined);
+            return Err(PccElfError::new(
+                err_code,
+                format!(
+                    "Lean 4.35 rejected consumer-owned StoreWorld proof for `{program_label}` (exit {:?})",
+                    lean_out.exit_code
+                ),
+            )
+            .with_lean_details(lean_out.elapsed_ms, Vec::new(), Some(combined)));
+        }
+
+        let mut required_theorems_owned: Vec<String> =
+            if let Some(ref canon_ids) = register_canon_ids {
+                let ns = canon_ids.lean_module();
+                vec![
+                    format!("{ns}.sw_store_world_pcc_sound"),
+                    format!("{ns}.sw_inclusive_resource_sound"),
+                    format!("{ns}.sw_entry_pre_nonvacuous"),
+                    canon_ids.lean_frame_theorem().to_string(),
+                    canon_ids.lean_resource_theorem().to_string(),
+                    canon_ids.lean_contract_theorem().to_string(),
+                ]
+            } else {
+                vec![
+                    "sw_store_world_pcc_sound".to_string(),
+                    "sw_inclusive_resource_sound".to_string(),
+                    "sw_entry_pre_nonvacuous".to_string(),
+                ]
+            };
+        required_theorems_owned.extend(binding_theorems);
+        let required_theorems: Vec<&str> =
+            required_theorems_owned.iter().map(String::as_str).collect();
+
+        let mut axiom_set: BTreeSet<String> = BTreeSet::new();
+        for thm in &required_theorems {
+            for ax in parse_and_validate_pure_kernel_axioms(&lean_out.stdout, thm)? {
+                axiom_set.insert(ax);
+            }
+        }
+        let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
+            .iter()
+            .filter(|a| axiom_set.contains(**a))
+            .map(|a| (*a).to_string())
+            .collect();
+
+        let independent_kernel_recheck = if args.independent_kernel {
+            let paranoid_mode = match auth_base_cache.as_ref() {
+                Some(auth) => ParanoidCheckMode::CertifiedBaseCache(auth),
+                None => ParanoidCheckMode::FullFresh,
+            };
+            Some(run_independent_dual_kernel_recheck(
+                &IndependentKernelRecheckParams {
+                    lean_bin: &verified_toolchain.lean_bin,
+                    olean_paths: &olean_paths,
+                    mod_name: &mod_name,
+                    required_theorems: &required_theorems,
+                    sandbox: &sandbox,
+                    timeout_ms: args.timeout_ms,
+                    trust: &args.trust,
+                    paranoid_mode,
                 },
             )?)
         } else {
             None
         };
-    let sandbox = StoreWorldSandbox::create(&sandbox_tag)?;
-    let (verified_base_oleans, base_oleans_authenticated) = match auth_base_cache.as_ref() {
-        Some(auth) => (auth.verified_oleans().clone(), true),
-        None => ensure_store_world_oleans(
-            &source_snapshot,
-            &verified_toolchain.lean_bin,
-            &verified_toolchain.lean_binary_sha256,
-            &semantics_blake3,
-            args.olean_dir.as_deref(),
-            args.register_store.is_some(),
-            &sandbox,
-            &args.trust,
-        )?,
-    };
-    let base_olean_pins: BTreeMap<String, String> = verified_base_oleans
-        .iter()
-        .map(|(m, v)| (m.clone(), v.blake3().to_string()))
-        .collect();
-    let authenticated_base_olean_pins = compute_authenticated_base_olean_pins(
-        &base_olean_pins,
-        base_oleans_authenticated,
-        semantics_pinned,
-        callee_store_pinned,
-        &args.trust,
-        &verified_toolchain.lean_binary_sha256,
-    );
-    stage_admitted_store_world_base_oleans_from_verified(
-        &verified_base_oleans,
-        &sandbox.staged_base,
-    )?;
-    stage_admitted_sw_callee_oleans(&admitted_sw_oleans, &sandbox.staged_callees)?;
-
-    let mod_name: String = register_canon_ids
-        .as_ref()
-        .map(|ids| ids.lean_module().to_string())
-        .unwrap_or_else(|| "StoreWorldPccVerify".to_string());
-    let lean_path = sandbox.src.join(format!("{mod_name}.lean"));
-    let mod_olean_path = sandbox.out_olean.join(format!("{mod_name}.olean"));
-    fs::write(&lean_path, &lean_src).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed writing {mod_name}.lean: {e}"),
-        )
-    })?;
-    set_mode_checked(&lean_path, 0o400)?;
-
-    // Strict staged `LEAN_PATH` order: `[out_olean, staged_base, staged_callees]`.
-    // Raw `--olean-dir` and raw `--callee-store` dirs NEVER appear on `LEAN_PATH`.
-    let olean_paths = build_store_world_lean_paths(
-        &sandbox.out_olean,
-        &sandbox.staged_base,
-        &sandbox.staged_callees,
-    );
-    let mut lean_cmd = Command::new(&verified_toolchain.lean_bin);
-    lean_cmd
-        .arg("-R")
-        .arg(&sandbox.src)
-        .arg("-o")
-        .arg(&mod_olean_path)
-        .arg(&lean_path);
-    apply_scrubbed_lean_env_with_paths(
-        &mut lean_cmd,
-        &verified_toolchain.lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        &olean_paths,
-    );
-    let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean StoreWorldPccVerify")?;
-    set_mode_checked(&lean_path, 0o600)?;
-
-    let combined = if lean_out.stderr.is_empty() {
-        lean_out.stdout.clone()
-    } else if lean_out.stdout.is_empty() {
-        lean_out.stderr.clone()
-    } else {
-        format!("{}\n{}", lean_out.stdout, lean_out.stderr)
-    };
-    if !lean_out.success || lean_out.exit_code != Some(0) {
-        let err_code = classify_store_world_lean_failure(&combined);
-        return Err(PccElfError::new(
-            err_code,
-            format!(
-                "Lean 4.35 rejected consumer-owned StoreWorld proof for `{program_label}` (exit {:?})",
-                lean_out.exit_code
-            ),
-        )
-        .with_lean_details(lean_out.elapsed_ms, Vec::new(), Some(combined)));
-    }
-
-    let mut required_theorems_owned: Vec<String> = if let Some(ref canon_ids) = register_canon_ids {
-        let ns = canon_ids.lean_module();
-        vec![
-            format!("{ns}.sw_store_world_pcc_sound"),
-            format!("{ns}.sw_inclusive_resource_sound"),
-            format!("{ns}.sw_entry_pre_nonvacuous"),
-            canon_ids.lean_frame_theorem().to_string(),
-            canon_ids.lean_resource_theorem().to_string(),
-            canon_ids.lean_contract_theorem().to_string(),
-        ]
-    } else {
-        vec![
-            "sw_store_world_pcc_sound".to_string(),
-            "sw_inclusive_resource_sound".to_string(),
-            "sw_entry_pre_nonvacuous".to_string(),
-        ]
-    };
-    required_theorems_owned.extend(binding_theorems);
-    let required_theorems: Vec<&str> = required_theorems_owned.iter().map(String::as_str).collect();
-
-    let mut axiom_set: BTreeSet<String> = BTreeSet::new();
-    for thm in &required_theorems {
-        for ax in parse_and_validate_pure_kernel_axioms(&lean_out.stdout, thm)? {
-            axiom_set.insert(ax);
-        }
-    }
-    let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
-        .iter()
-        .filter(|a| axiom_set.contains(**a))
-        .map(|a| (*a).to_string())
-        .collect();
-
-    let independent_kernel_recheck = if args.independent_kernel {
-        let paranoid_mode = match auth_base_cache.as_ref() {
-            Some(auth) => ParanoidCheckMode::CertifiedBaseCache(auth),
-            None => ParanoidCheckMode::FullFresh,
+        let ind_mode = if independent_kernel_recheck.is_none() {
+            StoreWorldIndependentKernelMode::None
+        } else if auth_base_cache.is_some() {
+            StoreWorldIndependentKernelMode::PinnedParanoidBase
+        } else {
+            StoreWorldIndependentKernelMode::FullParanoid
         };
-        Some(run_independent_dual_kernel_recheck(
-            &IndependentKernelRecheckParams {
-                lean_bin: &verified_toolchain.lean_bin,
-                olean_paths: &olean_paths,
-                mod_name: &mod_name,
-                required_theorems: &required_theorems,
-                sandbox: &sandbox,
-                timeout_ms: args.timeout_ms,
-                trust: &args.trust,
-                paranoid_mode,
-            },
-        )?)
-    } else {
-        None
+        let raw_trust = compute_store_world_trust_model_for_mode(
+            ind_mode,
+            semantics_pinned,
+            base_oleans_authenticated,
+            callee_store_pinned,
+            &args.trust,
+            &verified_toolchain.lean_binary_sha256,
+        );
+        let honest_trust = if raw_trust == RELEASE_TRUST_MODEL {
+            "unpinned-dev".to_string()
+        } else {
+            raw_trust
+        };
+        let diag = DevDiagnostic::new(
+            honest_trust,
+            "non-release custody, single-kernel, or certified-base-cache run",
+            "store_world",
+            verified_toolchain.lean_binary_sha256.clone(),
+        );
+        let base_cert_b3 = auth_base_cache
+            .as_ref()
+            .map(|a| a.cert_blake3().to_string());
+        (
+            diag.trust_model,
+            stmt_blake3,
+            lean_out.elapsed_ms,
+            axioms,
+            base_olean_pins,
+            authenticated_base_olean_pins,
+            independent_kernel_recheck,
+            base_cert_b3,
+            None,
+            None,
+            false,
+        )
     };
 
-    let ind_mode = if independent_kernel_recheck.is_none() {
-        StoreWorldIndependentKernelMode::None
-    } else if auth_base_cache.is_some() {
-        StoreWorldIndependentKernelMode::PinnedParanoidBase
-    } else {
-        StoreWorldIndependentKernelMode::FullParanoid
-    };
-    let trust_model = compute_store_world_trust_model_for_mode(
-        ind_mode,
-        semantics_pinned,
-        base_oleans_authenticated,
-        callee_store_pinned,
-        &args.trust,
-        &verified_toolchain.lean_binary_sha256,
-    );
-
-    // Post-verification strict admission re-check + atomic `--register-store` publication
-    // hashing private `sandbox.out_olean` via `VerifiedOleanBytes` BEFORE atomic publish!
+    // ALL release-eligible disk publications (`--register-store` AND `--write-builtin-manifest`)
+    // execute STRICTLY AFTER `ReleaseChecker::certify` has succeeded and minted `ReleaseEvidence`!
     let registered_receipt = if let Some(ref reg_store_path) = args.register_store {
-        if trust_model != "lean4.35+nanoda-8MB+leanchecker-paranoid"
+        if !release_certified
+            || release_receipt_blake3.is_none()
+            || trust_model != RELEASE_TRUST_MODEL
             || verified_toolchain.lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256
             || semantics_blake3 != PINNED_STORE_WORLD_SEMANTICS_BLAKE3
         {
             return Err(PccElfError::new(
                 "E_PCC_REGISTER_REQUIRES_PINNED_TRUST",
                 format!(
-                    "--register-store requires strict pinned dual-kernel trust (got trust_model=`{trust_model}`)"
+                    "--register-store requires live ReleaseChecker::certify evidence (got trust_model=`{trust_model}`)"
                 ),
             ));
         }
@@ -7512,15 +7931,12 @@ pub fn run_verify_store_world_pcc_with_registration(
                 "--register-store requires independent dual-kernel recheck report",
             ));
         };
-        if ind.nanoda_stack_size_bytes != STORE_WORLD_NANODA_STACK_BYTES
-            || !ind.nanoda_passed
-            || !ind.leanchecker_paranoid_passed
-        {
-            return Err(PccElfError::new(
-                "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL",
-                "--register-store requires nanoda_bin 8 MiB + leanchecker-paranoid --fresh pass",
-            ));
-        }
+        let verified_olean = compiled_release_olean.ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_REGISTER_REQUIRES_PINNED_TRUST",
+                "--register-store requires compiled VerifiedOleanBytes minted by ReleaseChecker::certify",
+            )
+        })?;
         let canon_ids = register_canon_ids.as_ref().ok_or_else(|| {
             PccElfError::new(
                 "E_PCC_SW_CALLEE_BINDING_MISMATCH",
@@ -7533,8 +7949,6 @@ pub fn run_verify_store_world_pcc_with_registration(
                 "missing parsed StoreWorldSsaProgram for --register-store",
             )
         })?;
-        // Hash private `sandbox.out_olean/<mod>.olean` BEFORE atomic publish (ZERO destination re-read!)
-        let verified_olean = VerifiedOleanBytes::from_private_sandbox_build(&mod_olean_path)?;
         let olean_b3 = verified_olean.blake3().to_string();
         let callee_target_offsets: Vec<(usize, usize)> = verified_callees
             .iter()
@@ -7551,10 +7965,6 @@ pub fn run_verify_store_world_pcc_with_registration(
                 "missing preflight StoreWorldPriorPin for --register-store",
             )
         })?;
-        // R35 P2-3: `export_blake3` pins the exact lifted `--register-store` `leanexport` digest;
-        // strict coverage reports therefore require the matching registration receipt's
-        // `export_blake3` (ordinary unlifted verification proofs intentionally produce a distinct
-        // export digest).
         let (rec, contract_digest, store_index_blake3) =
             publish_store_world_record(PublishStoreWorldRecordParams {
                 register_store_path: reg_store_path,
@@ -7596,14 +8006,9 @@ pub fn run_verify_store_world_pcc_with_registration(
             linked_image_bytes.len(),
             &verified_callees,
         )?;
-        let strict_ind_ok = independent_kernel_recheck.as_ref().is_some_and(|ind| {
-            ind.nanoda_passed
-                && ind.leanchecker_paranoid_passed
-                && ind.nanoda_stack_size_bytes == STORE_WORLD_NANODA_STACK_BYTES
-                && trust_model == "lean4.35+nanoda-8MB+leanchecker-paranoid"
-                && verified_toolchain.lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
-                && semantics_blake3 == PINNED_STORE_WORLD_SEMANTICS_BLAKE3
-        });
+        let strict_ind_ok = release_certified
+            && release_receipt_blake3.is_some()
+            && trust_model == RELEASE_TRUST_MODEL;
         let export_blake3 = if strict_ind_ok {
             independent_kernel_recheck
                 .as_ref()
@@ -7652,85 +8057,6 @@ pub fn run_verify_store_world_pcc_with_registration(
         }
     };
 
-    let (trust_model, release_receipt_blake3) = match (
-        trust_model == RELEASE_TRUST_MODEL,
-        independent_kernel_recheck.as_ref(),
-        PinnedToolchain::verify(&verified_toolchain.lean_bin, &args.trust),
-    ) {
-        (true, Some(ind), Ok(pinned_tc)) => {
-            let src_entries_owned: Vec<(String, &[u8])> = source_snapshot
-                .iter()
-                .map(|(m, bytes)| (format!("{m}.lean"), bytes.as_slice()))
-                .collect();
-            let src_entries: Vec<(&str, &[u8])> = src_entries_owned
-                .iter()
-                .map(|(n, b)| (n.as_str(), *b))
-                .collect();
-            let release_snap = SourceSnapshot::materialize_from_bytes(
-                &sandbox.root.join("release_src_snap"),
-                &src_entries,
-            )?;
-            let olean_entries: Vec<(&str, &[u8])> = verified_base_oleans
-                .iter()
-                .map(|(m, v)| (m.as_str(), v.as_bytes()))
-                .collect();
-            let release_base = AdmittedBaseClosure::stage_compiled_modules(
-                &sandbox.root.join("release_staged_base"),
-                &release_snap,
-                &olean_entries,
-            )?;
-            let ssa_b3 = match ssa_blake3.as_deref() {
-                Some(hex) => crate::release::check::decode_hex_32(hex, "ssa_blake3")?,
-                None => [0u8; 32],
-            };
-            let elf_b3 = *blake3::hash(linked_image_bytes).as_bytes();
-            let stmt_b3 = crate::release::check::decode_hex_32(&stmt_blake3, "stmt_blake3")?;
-            let export_b3 =
-                crate::release::check::decode_hex_32(&ind.export_blake3, "export_blake3")?;
-            let subject = Subject::StoreWorld {
-                fn_name: default_symbol.clone(),
-                ssa_blake3: ssa_b3,
-                elf_text_blake3: elf_b3,
-                stmt_blake3: stmt_b3,
-            };
-            let obs = DualKernelObservation {
-                lean_exit_ok: true,
-                nanoda_passed: ind.nanoda_passed,
-                nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                export_blake3: export_b3,
-                axioms: axioms.clone(),
-            };
-            let evidence = evaluate_release_gate(
-                &pinned_tc,
-                &release_snap,
-                &release_base,
-                subject,
-                &obs,
-            )?;
-            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
-            (
-                release_receipt.trust_model().to_string(),
-                Some(release_receipt.receipt_blake3().to_string()),
-            )
-        }
-        _ => {
-            let honest_trust = if trust_model == RELEASE_TRUST_MODEL {
-                "unpinned-dev".to_string()
-            } else {
-                trust_model
-            };
-            let diag = DevDiagnostic::new(
-                honest_trust,
-                "non-release custody or single-kernel run",
-                "store_world",
-                verified_toolchain.lean_binary_sha256.clone(),
-            );
-            (diag.trust_model, None)
-        }
-    };
-
     Ok((
         VerifyStoreWorldPccReceipt {
             schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
@@ -7757,7 +8083,7 @@ pub fn run_verify_store_world_pcc_with_registration(
             call_sites: verified_call_sites,
             transitive_isa_required,
             lean_binary_sha256: verified_toolchain.lean_binary_sha256,
-            lean_ms: lean_out.elapsed_ms,
+            lean_ms,
             axioms,
             inclusive_resource_verified: true,
             entry_pre_nonvacuous_verified: true,
@@ -7765,9 +8091,7 @@ pub fn run_verify_store_world_pcc_with_registration(
             authenticated_base_olean_pins,
             independent_kernel_recheck,
             builtin_manifest_blake3,
-            base_cert_blake3: auth_base_cache
-                .as_ref()
-                .map(|a| a.cert_blake3().to_string()),
+            base_cert_blake3,
             release_receipt_blake3,
         },
         registered_receipt,
@@ -8027,30 +8351,30 @@ mod tests {
         // 1a. Warm unpinned `--olean-dir` rejected PRE-ELABORATION by default (R11 P1 #3)!
         fs::write(olean_dir.join("NobleMemSem.olean"), b"BARE_FORGED_OLEAN")
             .expect("write bare olean");
-        let err_unpinned_default = ensure_store_world_oleans(
-            &snap_v1,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            &sem_v1,
-            Some(&olean_dir),
-            false,
-            &sandbox,
-            &LeanTrustOptions::default(),
-        )
+        let err_unpinned_default = ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+            source_snapshot: &snap_v1,
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            semantics_blake3: &sem_v1,
+            explicit_olean_dir: Some(&olean_dir),
+            is_registering: false,
+            sandbox: &sandbox,
+            trust: &LeanTrustOptions::default(),
+        })
         .expect_err("must reject unpinned warm --olean-dir pre-elaboration by default");
         assert_eq!(err_unpinned_default.code, "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN");
 
         // 1b. Bare `.olean` without `base-oleans-manifest.json` under diagnostic opt-in -> E_PCC_OLEAN_CACHE_TAMPERED!
-        let err_bare = ensure_store_world_oleans(
-            &snap_v1,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            &sem_v1,
-            Some(&olean_dir),
-            false,
-            &sandbox,
-            &diag_warm_trust,
-        )
+        let err_bare = ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+            source_snapshot: &snap_v1,
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            semantics_blake3: &sem_v1,
+            explicit_olean_dir: Some(&olean_dir),
+            is_registering: false,
+            sandbox: &sandbox,
+            trust: &diag_warm_trust,
+        })
         .expect_err("must reject bare unmanifested .olean");
         assert_eq!(err_bare.code, "E_PCC_OLEAN_CACHE_TAMPERED");
 
@@ -8082,29 +8406,29 @@ mod tests {
         )
         .expect("write manifest");
 
-        let err_warm_strict = ensure_store_world_oleans(
-            &snap_v1,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            &sem_v1,
-            Some(&olean_dir),
-            false,
-            &sandbox,
-            &LeanTrustOptions::default(),
-        )
+        let err_warm_strict = ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+            source_snapshot: &snap_v1,
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            semantics_blake3: &sem_v1,
+            explicit_olean_dir: Some(&olean_dir),
+            is_registering: false,
+            sandbox: &sandbox,
+            trust: &LeanTrustOptions::default(),
+        })
         .expect_err("unpinned warm --olean-dir MUST fail closed pre-elaboration without --allow-unpinned-base-cache");
         assert_eq!(err_warm_strict.code, "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN");
 
-        let (hit_oleans, hit_authenticated) = ensure_store_world_oleans(
-            &snap_v1,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            &sem_v1,
-            Some(&olean_dir),
-            false,
-            &sandbox,
-            &diag_warm_trust,
-        )
+        let (hit_oleans, hit_authenticated) = ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+            source_snapshot: &snap_v1,
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            semantics_blake3: &sem_v1,
+            explicit_olean_dir: Some(&olean_dir),
+            is_registering: false,
+            sandbox: &sandbox,
+            trust: &diag_warm_trust,
+        })
         .expect("authentic manifested olean cache hits under --allow-unpinned-base-cache");
         assert!(
             !hit_authenticated,
@@ -8128,33 +8452,34 @@ mod tests {
         let (sem_v2, snap_v2) =
             read_and_hash_store_world_semantics_snapshot(&proof_dir).expect("sem v2");
         assert_ne!(sem_v1, sem_v2);
-        let err_stale = ensure_store_world_oleans(
-            &snap_v2,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            &sem_v2,
-            Some(&olean_dir),
-            false,
-            &sandbox,
-            &diag_warm_trust,
-        )
+        let err_stale = ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+            source_snapshot: &snap_v2,
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            semantics_blake3: &sem_v2,
+            explicit_olean_dir: Some(&olean_dir),
+            is_registering: false,
+            sandbox: &sandbox,
+            trust: &diag_warm_trust,
+        })
         .expect_err("must reject stale warm --olean-dir after .lean source mutation");
         assert_eq!(err_stale.code, "E_PCC_OLEAN_CACHE_TAMPERED");
 
         // 4. Enforce `require_pinned_oleans` and `expected_olean_blake3` fail-closed!
-        let err_unauth = ensure_store_world_oleans(
-            &snap_v1,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            &sem_v1,
-            Some(&olean_dir),
-            false,
-            &sandbox,
-            &LeanTrustOptions {
-                require_pinned_oleans: true,
-                ..LeanTrustOptions::default()
-            },
-        )
+        let req_pins_trust = LeanTrustOptions {
+            require_pinned_oleans: true,
+            ..LeanTrustOptions::default()
+        };
+        let err_unauth = ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+            source_snapshot: &snap_v1,
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            semantics_blake3: &sem_v1,
+            explicit_olean_dir: Some(&olean_dir),
+            is_registering: false,
+            sandbox: &sandbox,
+            trust: &req_pins_trust,
+        })
         .expect_err("require_pinned_oleans without table must reject");
         assert_eq!(err_unauth.code, "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED");
 
@@ -8163,37 +8488,39 @@ mod tests {
             "X86_64StoreWorldSem".to_string(),
             blake3::hash(b"wrong-sw-pin").to_hex().to_string(),
         );
-        let err_pin_mismatch = ensure_store_world_oleans(
-            &snap_v1,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            &sem_v1,
-            Some(&olean_dir),
-            false,
-            &sandbox,
-            &LeanTrustOptions {
-                expected_olean_blake3: wrong_pins,
-                require_pinned_oleans: true,
-                ..LeanTrustOptions::default()
-            },
-        )
+        let wrong_pins_trust = LeanTrustOptions {
+            expected_olean_blake3: wrong_pins,
+            require_pinned_oleans: true,
+            ..LeanTrustOptions::default()
+        };
+        let err_pin_mismatch = ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+            source_snapshot: &snap_v1,
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            semantics_blake3: &sem_v1,
+            explicit_olean_dir: Some(&olean_dir),
+            is_registering: false,
+            sandbox: &sandbox,
+            trust: &wrong_pins_trust,
+        })
         .expect_err("mismatched expected_olean_blake3 must reject");
         assert_eq!(err_pin_mismatch.code, "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED");
 
-        let (_pinned_hit, pinned_auth) = ensure_store_world_oleans(
-            &snap_v1,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            &sem_v1,
-            Some(&olean_dir),
-            false,
-            &sandbox,
-            &LeanTrustOptions {
-                expected_olean_blake3: modules,
-                require_pinned_oleans: true,
-                ..LeanTrustOptions::default()
-            },
-        )
+        let exact_pins_trust = LeanTrustOptions {
+            expected_olean_blake3: modules,
+            require_pinned_oleans: true,
+            ..LeanTrustOptions::default()
+        };
+        let (_pinned_hit, pinned_auth) = ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+            source_snapshot: &snap_v1,
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            semantics_blake3: &sem_v1,
+            explicit_olean_dir: Some(&olean_dir),
+            is_registering: false,
+            sandbox: &sandbox,
+            trust: &exact_pins_trust,
+        })
         .expect("exact pinned oleans pass");
         assert!(pinned_auth, "externally pinned warm cache MUST report base_oleans_authenticated=true");
 
@@ -8205,16 +8532,16 @@ mod tests {
             fs::copy(&sw_olean, &alt_file).expect("copy alt");
             fs::remove_file(&sw_olean).expect("rm orig");
             std::os::unix::fs::symlink(&alt_file, &sw_olean).expect("symlink");
-            let err_sym = ensure_store_world_oleans(
-                &snap_v1,
-                Path::new("/nonexistent/lean"),
-                &lean_sha,
-                &sem_v1,
-                Some(&olean_dir),
-                false,
-                &sandbox,
-                &diag_warm_trust,
-            )
+            let err_sym = ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+                source_snapshot: &snap_v1,
+                lean_bin: Path::new("/nonexistent/lean"),
+                lean_binary_sha256: &lean_sha,
+                semantics_blake3: &sem_v1,
+                explicit_olean_dir: Some(&olean_dir),
+                is_registering: false,
+                sandbox: &sandbox,
+                trust: &diag_warm_trust,
+            })
             .expect_err("symlinked olean must reject");
             assert_eq!(err_sym.code, "E_PCC_OLEAN_CACHE_TAMPERED");
             fs::remove_file(&sw_olean).expect("rm symlink");
@@ -8227,16 +8554,16 @@ mod tests {
             b"TAMPERED_SW_OLEAN_BYTES",
         )
         .expect("tamper olean");
-        let err_tamper = ensure_store_world_oleans(
-            &snap_v1,
-            Path::new("/nonexistent/lean"),
-            &lean_sha,
-            &sem_v1,
-            Some(&olean_dir),
-            false,
-            &sandbox,
-            &diag_warm_trust,
-        )
+        let err_tamper = ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+            source_snapshot: &snap_v1,
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: &lean_sha,
+            semantics_blake3: &sem_v1,
+            explicit_olean_dir: Some(&olean_dir),
+            is_registering: false,
+            sandbox: &sandbox,
+            trust: &diag_warm_trust,
+        })
         .expect_err("must reject tampered olean bytes");
         assert_eq!(err_tamper.code, "E_PCC_OLEAN_CACHE_TAMPERED");
     }
@@ -8795,16 +9122,17 @@ fn bump_a_alpha_renamed(buf.u8 %st, %d: i64) -> i64 {
         let warm_dir = sandbox.cwd.join("warm_unpinned_oleans");
         fs::create_dir_all(&warm_dir).unwrap();
         fs::write(warm_dir.join("NobleMemSem.olean"), b"WARM").unwrap();
-        let err_warm = ensure_store_world_oleans(
-            &BTreeMap::new(),
-            Path::new("/nonexistent/lean"),
-            PINNED_LEAN_435_BINARY_SHA256,
-            sem_b3,
-            Some(&warm_dir),
-            true,
-            &sandbox,
-            &strict,
-        )
+        let empty_snap = BTreeMap::new();
+        let err_warm = ensure_store_world_oleans(EnsureStoreWorldOleansParams {
+            source_snapshot: &empty_snap,
+            lean_bin: Path::new("/nonexistent/lean"),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+            semantics_blake3: sem_b3,
+            explicit_olean_dir: Some(&warm_dir),
+            is_registering: true,
+            sandbox: &sandbox,
+            trust: &strict,
+        })
         .expect_err("warm unpinned --olean-dir on --register-store MUST reject");
         assert_eq!(err_warm.code, "E_PCC_REGISTER_UNPINNED_BASE_CACHE");
 
@@ -11178,9 +11506,8 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
     }
 
     #[test]
-    fn store_world_release_authority_cutover_downgrades_unpinned_and_mints_revalidatable_receipt() {
-        use crate::release::custody::RELEASE_NANODA_STACK_BYTES;
-        use crate::release::receipt::{ReleasePolicy, UntrustedReceipt};
+    fn store_world_release_authority_cutover_downgrades_unpinned_and_binds_approved_closure() {
+        use crate::release::custody::SourceSnapshot;
 
         let custom_lib = LeanTrustOptions {
             expected_libleanshared_sha256: Some("d".repeat(64)),
@@ -11199,45 +11526,31 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
         );
         assert!(PinnedToolchain::verify(Path::new("/nonexistent/lean"), &custom_lib).is_err());
 
+        let proof_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/gpu-lower/proofs");
         let sandbox = StoreWorldSandbox::create("release_cutover").expect("sandbox");
-        let snap = SourceSnapshot::materialize_from_bytes(
-            &sandbox.root.join("release_src_snap"),
-            &[("X86_64StoreWorldSem.lean", b"-- store world sem")],
+        let snap = SourceSnapshot::materialize_approved_closure(
+            &sandbox.root.join("approved_sw_snap"),
+            ApprovedSourceClosure::StoreWorld,
+            &proof_dir,
         )
-        .expect("store world source snapshot");
-        let base = AdmittedBaseClosure::stage_compiled_modules(
-            &sandbox.root.join("release_staged_base"),
-            &snap,
-            &[("X86_64StoreWorldSem", b"SW_OLEAN_BYTES")],
-        )
-        .expect("store world base closure");
-        let tc = PinnedToolchain::pinned_for_test();
-        let subj = Subject::StoreWorld {
-            fn_name: "kv_put_get".to_string(),
-            ssa_blake3: [0x13; 32],
-            elf_text_blake3: [0x24; 32],
-            stmt_blake3: [0x35; 32],
-        };
-        let _expected_claim_id = subj.claim_id(snap.source_closure_blake3());
-        let obs = DualKernelObservation {
-            lean_exit_ok: true,
-            nanoda_passed: true,
-            nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
-            nanoda_declarations_checked: 512,
-            leanchecker_paranoid_passed: true,
-            export_blake3: [0x46; 32],
-            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
-        };
-        let evidence = evaluate_release_gate(&tc, &snap, &base, subj, &obs)
-            .expect("pinned dual-kernel store_world evidence must succeed");
-        let receipt = ReleaseReceipt::from_evidence(&evidence);
-        let json = serde_json::to_string(&receipt).expect("serialize store_world release receipt");
-        let parsed: UntrustedReceipt =
-            serde_json::from_str(&json).expect("decode untrusted store_world receipt");
-        let reval = parsed
-            .revalidate(&ReleasePolicy::pinned_435())
-            .expect("store_world release receipt must revalidate");
-        assert_eq!(reval.receipt_blake3(), receipt.receipt_blake3());
-        assert_eq!(reval.subject_kind(), "store_world");
+        .expect("real proof_dir must satisfy compiled-in StoreWorld 10-module source closure pin");
+        assert_eq!(
+            snap.source_closure_blake3_hex(),
+            ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3()
+        );
+        let pin = ReleaseBasePin::for_approved_closure(ApprovedSourceClosure::StoreWorld)
+            .expect("compiled-in StoreWorld ReleaseBasePin must exist");
+        assert_eq!(
+            pin.module_olean_blake3s().len(),
+            STORE_WORLD_LEAN_MODULES.len()
+        );
+
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(
+                sandbox.root.join("approved_sw_snap"),
+                fs::Permissions::from_mode(0o700),
+            );
+        }
     }
 }

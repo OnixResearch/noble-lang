@@ -54,10 +54,10 @@ use crate::pcc_elf::{
     PINNED_LEAN_435_BINARY_SHA256,
 };
 use crate::pcc_linked::validate_leanchecker_paranoid_output;
-use crate::release::check::{
-    evaluate_release_gate, DevDiagnostic, DualKernelObservation, Subject,
+use crate::release::check::{BoundObligation, DevDiagnostic, ReleaseChecker};
+use crate::release::custody::{
+    ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin,
 };
-use crate::release::custody::{AdmittedBaseClosure, CustodyMode, PinnedToolchain, SourceSnapshot};
 use crate::release::receipt::ReleaseReceipt;
 
 /// Receipt schema tag for `verify-store-world-regalloc-pcc`.
@@ -273,7 +273,7 @@ enum LeanSlotLoc {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ConsumerRegAllocPlan {
+pub(crate) struct ConsumerRegAllocPlan {
     slot_locs: Vec<LeanSlotLoc>,
     saved_callee_regs: Vec<LeanGpr>,
     frame_bytes: usize,
@@ -294,7 +294,7 @@ enum LeanRegAllocStmt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ConsumerRegAllocProg {
+pub(crate) struct ConsumerRegAllocProg {
     num_slots: usize,
     body: LeanRegAllocStmt,
     ret_slot: usize,
@@ -719,7 +719,7 @@ fn lower_stmt_for_validator(
     }
 }
 
-fn validate_and_build_consumer_plan_and_prog(
+pub(crate) fn validate_and_build_consumer_plan_and_prog(
     prog: &StoreWorldSsaProgram,
     alloc_map: &RegallocAllocMapInput,
 ) -> Result<(ConsumerRegAllocPlan, ConsumerRegAllocProg), PccElfError> {
@@ -1126,7 +1126,7 @@ fn render_lean_chunked_bytes(bytes: &[u8]) -> String {
     format!("List.flatten [\n{}\n  ]", lines.join(",\n"))
 }
 
-fn render_regalloc_pcc_lean_module(
+pub(crate) fn render_regalloc_pcc_lean_module(
     mod_name: &str,
     fn_name: &str,
     plan: &ConsumerRegAllocPlan,
@@ -1598,15 +1598,16 @@ fn inspect_regalloc_export_closure(
     Ok((format_version, exported_bytes, export_blake3, ordered))
 }
 
-/// Prepare `X86_64RegAllocSem.olean` strictly inside private `0o500` `sandbox.staged_base/`
-/// via the unified release custody authority (`SourceSnapshot` + `AdmittedBaseClosure`).
+/// Diagnostic-only staging helper for non-release/single-kernel regalloc runs.
 ///
-/// - **NEVER** reuses an unauthenticated `.olean` on file-existence alone: if `olean_dir`
-///   contains `X86_64RegAllocSem.olean`, `AdmittedBaseClosure::stage_authenticated_cache`
-///   enforces an explicit BLAKE3 pin and fails closed with `E_RELEASE_BASE_UNAUTHENTICATED`
-///   or `E_RELEASE_BASE_TAMPERED`.
-/// - **NEVER** puts caller-supplied raw `olean_dir` on `LEAN_PATH` during either cold
-///   compilation or replay.
+/// Release-eligible runs NEVER call this function — they execute exclusively through
+/// `ReleaseChecker::certify(BoundObligation::for_store_world_regalloc(...))` with compiled-in
+/// `ApprovedSourceClosure` and `ReleaseBasePin` / `AdmittedBaseClosure::compile_from_snapshot`.
+///
+/// Even on diagnostic runs, this helper:
+/// - **NEVER** reuses an unauthenticated `.olean` on file-existence alone (`E_RELEASE_BASE_UNAUTHENTICATED`
+///   / `E_RELEASE_BASE_TAMPERED`),
+/// - **NEVER** puts caller-supplied raw `olean_dir` on `LEAN_PATH`.
 fn prepare_staged_regalloc_base_olean(
     sem_bytes: &[u8],
     lean_bin: &Path,
@@ -1614,31 +1615,91 @@ fn prepare_staged_regalloc_base_olean(
     sandbox: &RegallocSandbox,
     timeout_ms: u64,
     trust: &LeanTrustOptions,
-) -> Result<(SourceSnapshot, AdmittedBaseClosure), PccElfError> {
-    let source_snapshot = SourceSnapshot::materialize_from_bytes(
-        &sandbox.src_snapshot,
-        &[("X86_64RegAllocSem.lean", sem_bytes)],
-    )?;
+) -> Result<(), PccElfError> {
+    let src_copy = sandbox.src_snapshot.join("X86_64RegAllocSem.lean");
+    fs::write(&src_copy, sem_bytes).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed writing X86_64RegAllocSem.lean snapshot: {e}"),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&src_copy, fs::Permissions::from_mode(0o400)).map_err(|e| {
+            PccElfError::new("E_PCC_TEMP_IO", format!("failed locking src snapshot file: {e}"))
+        })?;
+        fs::set_permissions(&sandbox.src_snapshot, fs::Permissions::from_mode(0o500)).map_err(
+            |e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed locking src snapshot dir: {e}"),
+                )
+            },
+        )?;
+    }
+
+    let stage_bytes = |bytes: &[u8]| -> Result<(), PccElfError> {
+        let staged_dst = sandbox.staged_base.join("X86_64RegAllocSem.olean");
+        fs::write(&staged_dst, bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed staging X86_64RegAllocSem.olean: {e}"),
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&staged_dst, fs::Permissions::from_mode(0o400)).map_err(|e| {
+                PccElfError::new("E_PCC_TEMP_IO", format!("failed locking staged olean: {e}"))
+            })?;
+            fs::set_permissions(&sandbox.staged_base, fs::Permissions::from_mode(0o500)).map_err(
+                |e| {
+                    PccElfError::new(
+                        "E_PCC_TEMP_IO",
+                        format!("failed locking staged_base dir: {e}"),
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    };
 
     if let Some(dir) = olean_dir {
         let candidate = dir.join("X86_64RegAllocSem.olean");
         if candidate.exists() {
-            let base_closure = AdmittedBaseClosure::stage_authenticated_cache(
-                &sandbox.staged_base,
-                &source_snapshot,
-                dir,
-                &trust.expected_olean_blake3,
-                &["X86_64RegAllocSem"],
-            )?;
-            return Ok((source_snapshot, base_closure));
+            let expected_pin = trust
+                .expected_olean_blake3
+                .get("X86_64RegAllocSem")
+                .or_else(|| trust.expected_olean_blake3.get("X86_64RegAllocSem.olean"))
+                .ok_or_else(|| {
+                    PccElfError::new(
+                        "E_RELEASE_BASE_UNAUTHENTICATED",
+                        "refusing unauthenticated cached `X86_64RegAllocSem.olean` without an explicit BLAKE3 pin",
+                    )
+                })?;
+            let cached_bytes = fs::read(&candidate).map_err(|e| {
+                PccElfError::new(
+                    "E_RELEASE_BASE_UNAUTHENTICATED",
+                    format!("failed reading cached `{}`: {e}", candidate.display()),
+                )
+            })?;
+            let actual_hex = blake3::hash(&cached_bytes).to_hex().to_string();
+            if !actual_hex.eq_ignore_ascii_case(expected_pin.trim()) {
+                return Err(PccElfError::new(
+                    "E_RELEASE_BASE_TAMPERED",
+                    format!(
+                        "cached `X86_64RegAllocSem.olean` BLAKE3 `{actual_hex}` disagrees with expected pin `{}`",
+                        expected_pin.trim()
+                    ),
+                ));
+            }
+            return stage_bytes(&cached_bytes);
         }
     }
 
-    let src_copy = source_snapshot.snapshot_dir().join("X86_64RegAllocSem.lean");
     let tmp_olean = sandbox.root.join("X86_64RegAllocSem.olean.tmp");
     let mut cmd = Command::new(lean_bin);
     cmd.arg("-R")
-        .arg(source_snapshot.snapshot_dir())
+        .arg(&sandbox.src_snapshot)
         .arg("-o")
         .arg(&tmp_olean)
         .arg(&src_copy);
@@ -1688,21 +1749,7 @@ fn prepare_staged_regalloc_base_olean(
             ));
         }
     }
-    if let Some(dir) = olean_dir {
-        fs::create_dir_all(dir).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed creating olean dir `{}`: {e}", dir.display()),
-            )
-        })?;
-        let _ = fs::write(dir.join("X86_64RegAllocSem.olean"), &built_bytes);
-    }
-    let base_closure = AdmittedBaseClosure::stage_compiled_modules(
-        &sandbox.staged_base,
-        &source_snapshot,
-        &[("X86_64RegAllocSem", &built_bytes)],
-    )?;
-    Ok((source_snapshot, base_closure))
+    stage_bytes(&built_bytes)
 }
 
 fn run_regalloc_independent_kernel(
@@ -1984,8 +2031,15 @@ pub fn run_verify_store_world_regalloc_pcc(
     let elf_text_blake3 = hash_pcc_text_bytes(&elf_text_bytes);
     let raw_text_blake3 = blake3::hash(&elf_text_bytes).to_hex().to_string();
 
-    // 4. Verify `X86_64RegAllocSem.lean` semantics pin & classify toolchain via release custody.
-    let (semantics_blake3, sem_bytes) = read_and_hash_regalloc_semantics(proof_dir)?;
+    // 4. Canonicalize `proof_dir` BEFORE entering any sandbox, verify `X86_64RegAllocSem.lean`
+    //    semantics pin, and classify toolchain via release custody.
+    let canonical_proof_dir = fs::canonicalize(proof_dir).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_PROOF_LIB_MISSING",
+            format!("failed canonicalizing proof_dir `{}`: {e}", proof_dir.display()),
+        )
+    })?;
+    let (semantics_blake3, sem_bytes) = read_and_hash_regalloc_semantics(&canonical_proof_dir)?;
     let semantics_pinned = semantics_blake3 == PINNED_REGALLOC_SEMANTICS_BLAKE3;
     if !semantics_pinned && !trust.allow_unpinned_semantics {
         return Err(PccElfError::new(
@@ -1996,6 +2050,114 @@ pub fn run_verify_store_world_regalloc_pcc(
         ));
     }
     let custody_mode = PinnedToolchain::classify(lean_bin, trust)?;
+
+    // Helper: write optional `--out-lean` ONLY AFTER verification succeeds (zero failed-check artifacts!).
+    let write_out_lean_if_requested = |lean_text: &str| -> Result<(), PccElfError> {
+        if let Some(out_path) = out_lean {
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|e| {
+                    PccElfError::new(
+                        "E_PCC_TEMP_IO",
+                        format!(
+                            "failed creating parent dir for `--out-lean` `{}`: {e}",
+                            out_path.display()
+                        ),
+                    )
+                })?;
+            }
+            fs::write(out_path, lean_text.as_bytes()).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed writing `--out-lean` `{}`: {e}", out_path.display()),
+                )
+            })?;
+        }
+        Ok(())
+    };
+
+    // 5A. RELEASE-ELIGIBLE PATH: single-input `ReleaseChecker::certify(BoundObligation)`!
+    //     Warm cache admission uses ONLY compiled-in `ReleaseBasePin` (NEVER caller CLI pins!).
+    if let CustodyMode::PinnedRelease(pinned_tc) = &custody_mode {
+        if independent_kernel && semantics_pinned {
+            // If caller also passed CLI `--expected-olean-blake3`, reject any pin that disagrees
+            // with or extends beyond the compiled-in `ReleaseBasePin`.
+            if !trust.expected_olean_blake3.is_empty() {
+                let compiled_pin = ReleaseBasePin::for_approved_closure(
+                    ApprovedSourceClosure::StoreWorldRegalloc,
+                )
+                .ok_or_else(|| {
+                    PccElfError::new(
+                        "E_RELEASE_BASE_UNAUTHENTICATED",
+                        "missing compiled-in ReleaseBasePin for StoreWorldRegalloc",
+                    )
+                })?;
+                compiled_pin.reject_conflicting_cli_pins(&trust.expected_olean_blake3)?;
+            }
+
+            let obligation = BoundObligation::for_store_world_regalloc(
+                &parsed,
+                &alloc_map,
+                alloc_map_raw.as_bytes(),
+                &elf_text_bytes,
+                &canonical_proof_dir,
+            )?;
+            let rendered_lean = obligation.lean_source().to_string();
+            let checker =
+                ReleaseChecker::new(pinned_tc.clone(), timeout_ms, olean_dir.clone());
+            let evidence = checker.certify(obligation)?;
+            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
+
+            // Side effect (`--out-lean`) happens STRICTLY AFTER `ReleaseChecker::certify` succeeds!
+            write_out_lean_if_requested(&rendered_lean)?;
+
+            let ind_report = RegallocIndependentKernelReport {
+                nanoda_passed: true,
+                nanoda_ms: evidence.nanoda_ms(),
+                nanoda_declarations_checked: evidence.nanoda_declarations_checked(),
+                nanoda_stack_size_bytes: evidence.nanoda_stack_size_bytes(),
+                leanexport_ms: evidence.leanexport_ms(),
+                exported_bytes: evidence.exported_bytes(),
+                export_blake3: evidence.export_blake3_hex(),
+                export_format_version: evidence.export_format_version().to_string(),
+                axioms: evidence.axioms().to_vec(),
+                leanexport_sha256: evidence.leanexport_sha256().to_string(),
+                nanoda_sha256: evidence.nanoda_sha256().to_string(),
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: evidence.leanchecker_paranoid_ms(),
+                leanchecker_paranoid_sha256: evidence.leanchecker_paranoid_sha256().to_string(),
+            };
+
+            return Ok(VerifyStoreWorldRegallocPccReceipt {
+                schema: PCC_REGALLOC_RECEIPT_SCHEMA.to_string(),
+                status: "verified".to_string(),
+                verified: true,
+                trust_model: release_receipt.trust_model().to_string(),
+                fn_name: parsed.fn_name().to_string(),
+                elf_symbol: sym_name,
+                ssa_blake3: parsed.ssa_blake3().to_string(),
+                alloc_map_blake3,
+                elf_text_len: elf_text_bytes.len(),
+                elf_text_blake3,
+                raw_text_blake3,
+                stmt_blake3: evidence.stmt_blake3().to_string(),
+                semantics_blake3,
+                lean_module: evidence.lean_module().to_string(),
+                compact_num_slots: prog.num_slots,
+                compact_ret_slot: prog.ret_slot,
+                frame_bytes: plan.frame_bytes,
+                static_stack_bound_bytes: alloc_map.static_stack_bound_bytes,
+                callee_saved_pushed: alloc_map.callee_saved_pushed,
+                lean_binary_sha256: evidence.lean_binary_sha256().to_string(),
+                lean_ms: evidence.lean_ms(),
+                axioms: evidence.axioms().to_vec(),
+                independent_kernel_recheck: Some(ind_report),
+                release_receipt_blake3: Some(release_receipt.receipt_blake3().to_string()),
+            });
+        }
+    }
+
+    // 5B. NON-RELEASE / DIAGNOSTIC PATH (`lean4.35-only` or `unpinned-dev`):
+    //     Produces `DevDiagnostic` ONLY — NEVER `ReleaseEvidence` or `RELEASE_TRUST_MODEL`.
     let (resolved_lean_bin, lean_binary_sha256) = match &custody_mode {
         CustodyMode::PinnedRelease(tc) => (
             tc.lean_bin().to_path_buf(),
@@ -2008,7 +2170,6 @@ pub fn run_verify_store_world_regalloc_pcc(
         } => (dev_bin.clone(), dev_sha.clone()),
     };
 
-    // 5. Render consumer-owned Lean 4.35 proof module binding exact ELF `.text` bytes.
     let mod_id_hash = blake3_domain(
         "noble-pcc-regalloc-mod/v1",
         format!(
@@ -2024,30 +2185,9 @@ pub fn run_verify_store_world_regalloc_pcc(
     let lean_src =
         render_regalloc_pcc_lean_module(&mod_name, parsed.fn_name(), &plan, &prog, &elf_text_bytes);
     let stmt_blake3 = blake3_domain(PCC_REGALLOC_STMT_DOMAIN, lean_src.as_bytes());
-    if let Some(out_path) = out_lean {
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!(
-                        "failed creating parent dir for `--out-lean` `{}`: {e}",
-                        out_path.display()
-                    ),
-                )
-            })?;
-        }
-        fs::write(out_path, lean_src.as_bytes()).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed writing `--out-lean` `{}`: {e}", out_path.display()),
-            )
-        })?;
-    }
 
-    // 6. Prepare `X86_64RegAllocSem.olean` strictly inside private `0o500` `sandbox.staged_base/`
-    //    via `SourceSnapshot` + `AdmittedBaseClosure` (NEVER putting raw `--olean-dir` on `LEAN_PATH`!).
     let sandbox = RegallocSandbox::create()?;
-    let (source_snapshot, base_closure) = prepare_staged_regalloc_base_olean(
+    prepare_staged_regalloc_base_olean(
         &sem_bytes,
         &resolved_lean_bin,
         olean_dir.as_deref(),
@@ -2065,10 +2205,7 @@ pub fn run_verify_store_world_regalloc_pcc(
         )
     })?;
 
-    // Strict `LEAN_PATH = [fresh_out_dir, staged_base]`: raw `--olean-dir` NEVER enters `LEAN_PATH`.
-    let olean_path_bufs = base_closure.lean_path_entries(&sandbox.out_olean);
-    let olean_paths: Vec<&Path> = olean_path_bufs.iter().map(PathBuf::as_path).collect();
-
+    let olean_paths = build_regalloc_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
     let mut lean_cmd = Command::new(&resolved_lean_bin);
     lean_cmd.arg("-o").arg(&mod_olean_path).arg(&mod_lean_path);
     apply_scrubbed_lean_env_with_paths(
@@ -2101,7 +2238,6 @@ pub fn run_verify_store_world_regalloc_pcc(
         .with_lean_details(lean_out.elapsed_ms, Vec::new(), Some(combined)));
     }
 
-    // 7. Strict pure-kernel axiom audit on BOTH exported theorems.
     let thm_val = format!("{mod_name}.regalloc_elf_validates");
     let thm_snd = format!("{mod_name}.regalloc_elf_sound");
     let ax_val = parse_and_audit_theorem_axioms(&lean_out.stdout, &thm_val)?;
@@ -2116,7 +2252,6 @@ pub fn run_verify_store_world_regalloc_pcc(
         .map(|a| (*a).to_string())
         .collect();
 
-    // 8. Optional `--independent-kernel`: `leanexport` + `nanoda_bin` (8 MiB) + `leanchecker-paranoid --fresh`.
     let independent_kernel_recheck = if independent_kernel {
         Some(run_regalloc_independent_kernel(
             &resolved_lean_bin,
@@ -2131,66 +2266,31 @@ pub fn run_verify_store_world_regalloc_pcc(
         None
     };
 
-    // 9. Route trust_model & release receipt minting through the single release authority.
-    let (trust_model, release_receipt_blake3) = match (&custody_mode, &independent_kernel_recheck) {
-        (CustodyMode::PinnedRelease(pinned_tc), Some(ind)) if semantics_pinned => {
-            let ssa_b3 = crate::release::check::decode_hex_32(parsed.ssa_blake3(), "ssa_blake3")?;
-            let alloc_b3 = *blake3::hash(alloc_map_raw.as_bytes()).as_bytes();
-            let elf_b3 = *blake3::hash(&elf_text_bytes).as_bytes();
-            let stmt_b3 = crate::release::check::decode_hex_32(&stmt_blake3, "stmt_blake3")?;
-            let export_b3 =
-                crate::release::check::decode_hex_32(&ind.export_blake3, "export_blake3")?;
-            let subject = Subject::StoreWorldRegalloc {
-                fn_name: parsed.fn_name().to_string(),
-                ssa_blake3: ssa_b3,
-                alloc_map_blake3: alloc_b3,
-                elf_text_blake3: elf_b3,
-                stmt_blake3: stmt_b3,
-            };
-            let obs = DualKernelObservation {
-                lean_exit_ok: true,
-                nanoda_passed: ind.nanoda_passed,
-                nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                export_blake3: export_b3,
-                axioms: ind.axioms.clone(),
-            };
-            let evidence =
-                evaluate_release_gate(pinned_tc, &source_snapshot, &base_closure, subject, &obs)?;
-            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
-            (
-                release_receipt.trust_model().to_string(),
-                Some(release_receipt.receipt_blake3().to_string()),
-            )
-        }
-        _ => {
-            let raw_diag_trust = compute_regalloc_trust_model(
-                independent_kernel_recheck.is_some(),
-                semantics_pinned,
-                trust,
-                &lean_binary_sha256,
-            );
-            let diag_trust = if raw_diag_trust == crate::release::custody::RELEASE_TRUST_MODEL {
-                "unpinned-dev".to_string()
-            } else {
-                raw_diag_trust
-            };
-            let diag = DevDiagnostic::new(
-                diag_trust,
-                "non-release custody or single-kernel run",
-                "store_world_regalloc",
-                lean_binary_sha256.clone(),
-            );
-            (diag.trust_model, None)
-        }
+    let raw_diag_trust = compute_regalloc_trust_model(
+        independent_kernel_recheck.is_some(),
+        semantics_pinned,
+        trust,
+        &lean_binary_sha256,
+    );
+    let diag_trust = if raw_diag_trust == crate::release::custody::RELEASE_TRUST_MODEL {
+        "unpinned-dev".to_string()
+    } else {
+        raw_diag_trust
     };
+    let diag = DevDiagnostic::new(
+        diag_trust,
+        "non-release custody or single-kernel run",
+        "store_world_regalloc",
+        lean_binary_sha256.clone(),
+    );
+
+    write_out_lean_if_requested(&lean_src)?;
 
     Ok(VerifyStoreWorldRegallocPccReceipt {
         schema: PCC_REGALLOC_RECEIPT_SCHEMA.to_string(),
         status: "verified".to_string(),
         verified: true,
-        trust_model,
+        trust_model: diag.trust_model,
         fn_name: parsed.fn_name().to_string(),
         elf_symbol: sym_name,
         ssa_blake3: parsed.ssa_blake3().to_string(),
@@ -2210,7 +2310,7 @@ pub fn run_verify_store_world_regalloc_pcc(
         lean_ms: lean_out.elapsed_ms,
         axioms,
         independent_kernel_recheck,
-        release_receipt_blake3,
+        release_receipt_blake3: None,
     })
 }
 

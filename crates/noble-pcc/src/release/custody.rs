@@ -1,8 +1,21 @@
 #![forbid(unsafe_code)]
-//! Release Custody: `PinnedToolchain`, `SourceSnapshot`, and `AdmittedBaseClosure`.
+//! Release Custody: `PinnedToolchain`, `ApprovedSourceClosure`, `SourceSnapshot`,
+//! `ReleaseBasePin`, and `AdmittedBaseClosure`.
 //!
-//! All release custody types keep their fields private and enforce fail-closed
-//! construction with ZERO `..` struct wildcards and ZERO `#[allow(...)]` attributes.
+//! All release custody types keep their fields private, NEVER derive `Deserialize` or `Default`,
+//! and enforce fail-closed construction with ZERO `..` struct wildcards and ZERO `#[allow(...)]`
+//! attributes:
+//! - `SourceSnapshot::materialize_approved_closure` pins the Lean semantics source closure against
+//!   compiled-in approved BLAKE3 hashes (`E_RELEASE_UNAPPROVED_SOURCE_CLOSURE`), reading each file
+//!   ONCE into memory and materializing `0o400` files inside a fresh empty `0o500` directory.
+//! - `AdmittedBaseClosure` has ZERO public constructors accepting raw caller bytes or caller CLI
+//!   `--expected-olean-blake3` pins. Release base closures are obtained EXCLUSIVELY via:
+//!   1. `AdmittedBaseClosure::compile_from_snapshot` (private cold compilation of ordered modules
+//!      inside a checker-owned fresh writable build directory with pinned sysroot and zero ambient
+//!      search paths, sealed into a fresh empty `0o500`/`0o400` `staged_base/`), OR
+//!   2. `AdmittedBaseClosure::stage_from_release_pin` (warm cache admission strictly matching a
+//!      compiled-in `ReleaseBasePin` tuple binding source closure, toolchain SHA-256s, build
+//!      configuration, and ordered module `.olean` BLAKE3 digests).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,6 +32,12 @@ use crate::pcc_elf::{
     PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBINIT_SHARED_435_SHA256,
     PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256,
 };
+use crate::pcc_leaf::LeafKernel;
+use crate::pcc_linked::{CALL_LINK_LEAN_MODULES, PINNED_CALL_LINK_SEMANTICS_BLAKE3};
+use crate::pcc_store_world::{PINNED_STORE_WORLD_SEMANTICS_BLAKE3, STORE_WORLD_LEAN_MODULES};
+use crate::pcc_store_world_regalloc::PINNED_REGALLOC_SEMANTICS_BLAKE3;
+
+use super::runner::compile_ordered_base_modules;
 
 /// Canonical trust-model label emitted ONLY by `ReleaseReceipt::from_evidence`.
 pub const RELEASE_TRUST_MODEL: &str = "lean4.35+nanoda-8MB+leanchecker-paranoid";
@@ -34,6 +53,67 @@ pub const SOURCE_CLOSURE_DOMAIN: &str = "noble-pcc-release-source-closure/v1";
 
 /// Domain separation tag for canonical `AdmittedBaseClosure::base_closure_blake3`.
 pub const BASE_CLOSURE_DOMAIN: &str = "noble-pcc-release-base-closure/v1";
+
+/// Canonical build-configuration tag bound into every compiled-in `ReleaseBasePin`.
+pub const RELEASE_BASE_BUILD_CONFIG_TAG: &str = "lean4.35.0-scrubbed-env-R-src-snapshot-v1";
+
+// ============================================================================
+// Compiled-In Approved Lean Semantics Source Closures (`SOURCE_CLOSURE_DOMAIN`)
+// ============================================================================
+
+pub const PINNED_RELEASE_SOURCE_CLOSURE_LEAF_RESP_INDEX_LF_AVX512: &str =
+    "070bfbccdfaf694e397bcf0ab6c385abea4f59c72c30bdef3dde8cc3a034446e";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_LEAF_FNV1A_HASH_U8: &str =
+    "e12bc2f6b8d5cae3646d0ff53cb93262132b1dd2abf81b0b8216ce8ef46d561c";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_LEAF_BYTES_EQ_AVX512: &str =
+    "448f0d3cc9b049cd00592120f67af7954a1180c2e6741356df48a9ddc77c5e10";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_LEAF_RFC1071_CKSUM_U8: &str =
+    "c3fc9c9432c53b5f3a43402865ebf2962fbed5b45c53a8324f3efb877c4bdf1b";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_RX: &str =
+    "ee57669cfb68e45ed36c3632ad1ec6634fba64f636eb816fafcbef0b5b89ad95";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_TX: &str =
+    "c1de0797be23d902559f699e54019ecd23cad754565d93769427623001e7518a";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_LINKED: &str =
+    "ca7039a85cf7f39fb21a068f5ea770951e7c0d06c8413bbe35d2392969e81f67";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD: &str =
+    "efc9ceedce67710cdfdcb63b5b63cf3a0a503802595e159e016341905218d617";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC: &str =
+    "6d23e023f6647e2cf82358396c5676efd87cea33de3c800c9f2824e8c30d28a6";
+
+const REGALLOC_LEAN_MODULES: &[&str] = &["X86_64RegAllocSem"];
+
+// ============================================================================
+// Compiled-In Independently Cold-Built `.olean` BLAKE3 Digests (Lean 4.35.0)
+// ============================================================================
+
+const PIN_OLEAN_NOBLE_MEM_SEM: &str =
+    "6e09f9c8c39ad907f1a072eee527434177f49fbab8461c084321face56f000c7";
+const PIN_OLEAN_X86_64_MEM_SEM: &str =
+    "30c39bc8f432cd05fba5abeb2e398f8718f62453bf07bdfd662b1cf8f05a572e";
+const PIN_OLEAN_X86_64_LOOP_INV: &str =
+    "e8580551ac10ac83e604f8c26087b4f86e7bb7104e678839b60dd179e6a43aae";
+const PIN_OLEAN_X86_64_AVX2_SEM: &str =
+    "359faee2b8ca614a758c6b3897419995332117ec29c84de62ac52fe9cbff4f3c";
+const PIN_OLEAN_X86_64_FNV1A_SEM: &str =
+    "2e8d68e5c3d8b653f9e4f96b24058d6a52f04c8d8e2c474df7b69cf2143edff3";
+const PIN_OLEAN_X86_64_MEM_EQ_SEM: &str =
+    "b04c30c47c950216e584c7363d42f2253642c749cdb04d2c51c4ca769462dfad";
+const PIN_OLEAN_X86_64_CKSUM_SEM: &str =
+    "c887c993303a3cc0e5adbcefa4e2980bb1e72878b681d192a8c2170a8829d32b";
+const PIN_OLEAN_X86_64_RESP_INDEX_SEM: &str =
+    "face9e08227e5b5cd615f559aefa01fdfed633cca4aeeda3849ab3bf8ef22b5d";
+const PIN_OLEAN_X86_64_VIRTIO_DMA_SEM: &str =
+    "d23628abeba493550af0282ef7a86f78c8a4052891ba822432b7729701607aae";
+const PIN_OLEAN_X86_64_VIRTIO_TX_SEM: &str =
+    "deed1c6adcb0f6cff816e0e2e9c896f82e87eb04bb94182763deb7243114a655";
+const PIN_OLEAN_X86_64_CALL_LINK_SEM: &str =
+    "3bd6327a78c6839cb8dfcf3c4c88043978d7650d62102bfeeb8a664d2d2b28f8";
+const PIN_OLEAN_X86_64_CONTRACT_SWAP_SEM: &str =
+    "44c164b87a32df24b1510509dbc07c81faa32d660fd770c151af452121749c10";
+const PIN_OLEAN_X86_64_STORE_WORLD_SEM: &str =
+    "871a97678ab5509b3e359220f935b02ec47fd63b9f8112d8c73bd5ba78623b6b";
+const PIN_OLEAN_X86_64_REGALLOC_SEM: &str =
+    "21d1c916304c6b1cb7984615740bd04b1c4e5299ebf591cd53bd970d2f4da66b";
 
 /// Structured fail-closed denial returned by the release custody, check, and receipt gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,9 +145,359 @@ impl From<ReleaseDenial> for PccElfError {
     }
 }
 
-/// Classification of a toolchain invocation: ONLY `PinnedRelease(PinnedToolchain)` can enter
-/// `release::check::evaluate_release_gate`. Any `--allow-unpinned-*` flag or custom SHA override
-/// produces `DevUnpinned`, NEVER `PinnedToolchain`.
+/// Closed enum of approved Lean semantics source closures permitted for release custody.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovedSourceClosure {
+    Leaf(LeafKernel),
+    Linked,
+    StoreWorld,
+    StoreWorldRegalloc,
+}
+
+impl ApprovedSourceClosure {
+    /// Exact ordered module roster (topological import order) for this approved closure.
+    pub const fn ordered_modules(self) -> &'static [&'static str] {
+        match self {
+            Self::Leaf(leaf) => leaf.closure_modules(),
+            Self::Linked => CALL_LINK_LEAN_MODULES,
+            Self::StoreWorld => STORE_WORLD_LEAN_MODULES,
+            Self::StoreWorldRegalloc => REGALLOC_LEAN_MODULES,
+        }
+    }
+
+    /// Compiled-in approved `SourceSnapshot::source_closure_blake3` hex digest.
+    pub const fn pinned_source_closure_blake3(self) -> &'static str {
+        match self {
+            Self::Leaf(LeafKernel::RespIndexLfAvx512) => {
+                PINNED_RELEASE_SOURCE_CLOSURE_LEAF_RESP_INDEX_LF_AVX512
+            }
+            Self::Leaf(LeafKernel::Fnv1aHashU8) => PINNED_RELEASE_SOURCE_CLOSURE_LEAF_FNV1A_HASH_U8,
+            Self::Leaf(LeafKernel::BytesEqAvx512) => {
+                PINNED_RELEASE_SOURCE_CLOSURE_LEAF_BYTES_EQ_AVX512
+            }
+            Self::Leaf(LeafKernel::Rfc1071CksumU8) => {
+                PINNED_RELEASE_SOURCE_CLOSURE_LEAF_RFC1071_CKSUM_U8
+            }
+            Self::Leaf(LeafKernel::VirtioRxConsumeValidate | LeafKernel::VirtioRxRecycleAvail) => {
+                PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_RX
+            }
+            Self::Leaf(LeafKernel::VirtioTxReclaimUsed | LeafKernel::VirtioTxSubmitAvail) => {
+                PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_TX
+            }
+            Self::Linked => PINNED_RELEASE_SOURCE_CLOSURE_LINKED,
+            Self::StoreWorld => PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD,
+            Self::StoreWorldRegalloc => PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC,
+        }
+    }
+
+    /// Family-specific legacy semantics closure BLAKE3 pin (retained in family receipts).
+    pub const fn pinned_family_semantics_blake3(self) -> &'static str {
+        match self {
+            Self::Leaf(leaf) => leaf.pinned_semantics_blake3(),
+            Self::Linked => PINNED_CALL_LINK_SEMANTICS_BLAKE3,
+            Self::StoreWorld => PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+            Self::StoreWorldRegalloc => PINNED_REGALLOC_SEMANTICS_BLAKE3,
+        }
+    }
+}
+
+/// Reviewed, compiled-in warm-cache release pin binding `(source_closure_blake3, toolchain_sha256,
+/// libleanshared_sha256, libinit_shared_sha256, build_config_tag, ordered_module_olean_blake3s)`
+/// as ONE immutable tuple.
+///
+/// - Private fields, NO `Deserialize`, NO `Default`
+/// - ZERO constructors accepting caller strings or CLI `--expected-olean-blake3` flags!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseBasePin {
+    closure: ApprovedSourceClosure,
+    source_closure_blake3: &'static str,
+    lean_binary_sha256: &'static str,
+    libleanshared_sha256: &'static str,
+    libinit_shared_sha256: &'static str,
+    build_config_tag: &'static str,
+    module_olean_blake3s: &'static [(&'static str, &'static str)],
+}
+
+const RELEASE_BASE_PIN_LEAF_RESP_INDEX: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::Leaf(LeafKernel::RespIndexLfAvx512),
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_RESP_INDEX_LF_AVX512,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
+        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
+    ],
+};
+
+const RELEASE_BASE_PIN_LEAF_FNV1A: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_FNV1A_HASH_U8,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
+    ],
+};
+
+const RELEASE_BASE_PIN_LEAF_BYTES_EQ: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::Leaf(LeafKernel::BytesEqAvx512),
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_BYTES_EQ_AVX512,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
+        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
+    ],
+};
+
+const RELEASE_BASE_PIN_LEAF_CKSUM: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::Leaf(LeafKernel::Rfc1071CksumU8),
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_RFC1071_CKSUM_U8,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
+    ],
+};
+
+const RELEASE_BASE_PIN_LEAF_VIRTIO_RX_CONSUME: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::Leaf(LeafKernel::VirtioRxConsumeValidate),
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_RX,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64VirtioDmaSem", PIN_OLEAN_X86_64_VIRTIO_DMA_SEM),
+    ],
+};
+
+const RELEASE_BASE_PIN_LEAF_VIRTIO_RX_RECYCLE: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::Leaf(LeafKernel::VirtioRxRecycleAvail),
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_RX,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64VirtioDmaSem", PIN_OLEAN_X86_64_VIRTIO_DMA_SEM),
+    ],
+};
+
+const RELEASE_BASE_PIN_LEAF_VIRTIO_TX_RECLAIM: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::Leaf(LeafKernel::VirtioTxReclaimUsed),
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_TX,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64VirtioDmaSem", PIN_OLEAN_X86_64_VIRTIO_DMA_SEM),
+        ("X86_64VirtioTxSem", PIN_OLEAN_X86_64_VIRTIO_TX_SEM),
+    ],
+};
+
+const RELEASE_BASE_PIN_LEAF_VIRTIO_TX_SUBMIT: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::Leaf(LeafKernel::VirtioTxSubmitAvail),
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_TX,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64VirtioDmaSem", PIN_OLEAN_X86_64_VIRTIO_DMA_SEM),
+        ("X86_64VirtioTxSem", PIN_OLEAN_X86_64_VIRTIO_TX_SEM),
+    ],
+};
+
+const RELEASE_BASE_PIN_LINKED: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::Linked,
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_LINKED,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
+        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
+        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
+        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
+        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
+        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
+        ("X86_64ContractSwapSem", PIN_OLEAN_X86_64_CONTRACT_SWAP_SEM),
+    ],
+};
+
+const RELEASE_BASE_PIN_STORE_WORLD: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::StoreWorld,
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
+        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
+        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
+        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
+        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
+        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
+        ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
+    ],
+};
+
+const RELEASE_BASE_PIN_STORE_WORLD_REGALLOC: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::StoreWorldRegalloc,
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM)],
+};
+
+impl ReleaseBasePin {
+    /// Return the compiled-in reviewed warm-cache `ReleaseBasePin` tuple for `closure`.
+    pub const fn for_approved_closure(closure: ApprovedSourceClosure) -> Option<&'static Self> {
+        match closure {
+            ApprovedSourceClosure::Leaf(LeafKernel::RespIndexLfAvx512) => {
+                Some(&RELEASE_BASE_PIN_LEAF_RESP_INDEX)
+            }
+            ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8) => {
+                Some(&RELEASE_BASE_PIN_LEAF_FNV1A)
+            }
+            ApprovedSourceClosure::Leaf(LeafKernel::BytesEqAvx512) => {
+                Some(&RELEASE_BASE_PIN_LEAF_BYTES_EQ)
+            }
+            ApprovedSourceClosure::Leaf(LeafKernel::Rfc1071CksumU8) => {
+                Some(&RELEASE_BASE_PIN_LEAF_CKSUM)
+            }
+            ApprovedSourceClosure::Leaf(LeafKernel::VirtioRxConsumeValidate) => {
+                Some(&RELEASE_BASE_PIN_LEAF_VIRTIO_RX_CONSUME)
+            }
+            ApprovedSourceClosure::Leaf(LeafKernel::VirtioRxRecycleAvail) => {
+                Some(&RELEASE_BASE_PIN_LEAF_VIRTIO_RX_RECYCLE)
+            }
+            ApprovedSourceClosure::Leaf(LeafKernel::VirtioTxReclaimUsed) => {
+                Some(&RELEASE_BASE_PIN_LEAF_VIRTIO_TX_RECLAIM)
+            }
+            ApprovedSourceClosure::Leaf(LeafKernel::VirtioTxSubmitAvail) => {
+                Some(&RELEASE_BASE_PIN_LEAF_VIRTIO_TX_SUBMIT)
+            }
+            ApprovedSourceClosure::Linked => Some(&RELEASE_BASE_PIN_LINKED),
+            ApprovedSourceClosure::StoreWorld => Some(&RELEASE_BASE_PIN_STORE_WORLD),
+            ApprovedSourceClosure::StoreWorldRegalloc => {
+                Some(&RELEASE_BASE_PIN_STORE_WORLD_REGALLOC)
+            }
+        }
+    }
+
+    pub const fn closure(&self) -> ApprovedSourceClosure {
+        self.closure
+    }
+
+    pub const fn source_closure_blake3(&self) -> &'static str {
+        self.source_closure_blake3
+    }
+
+    pub const fn lean_binary_sha256(&self) -> &'static str {
+        self.lean_binary_sha256
+    }
+
+    pub const fn libleanshared_sha256(&self) -> &'static str {
+        self.libleanshared_sha256
+    }
+
+    pub const fn libinit_shared_sha256(&self) -> &'static str {
+        self.libinit_shared_sha256
+    }
+
+    pub const fn build_config_tag(&self) -> &'static str {
+        self.build_config_tag
+    }
+
+    pub const fn module_olean_blake3s(&self) -> &'static [(&'static str, &'static str)] {
+        self.module_olean_blake3s
+    }
+
+    /// Reject any caller-supplied CLI `--expected-olean-blake3` override that disagrees with or
+    /// introduces modules outside this compiled-in `ReleaseBasePin`.
+    ///
+    /// CLI flags can NEVER substitute for or override the compiled-in `ReleaseBasePin`.
+    pub fn reject_conflicting_cli_pins(
+        &self,
+        cli_pins: &BTreeMap<String, String>,
+    ) -> Result<(), ReleaseDenial> {
+        if cli_pins.is_empty() {
+            return Ok(());
+        }
+        let compiled_map: BTreeMap<&str, &str> =
+            self.module_olean_blake3s.iter().copied().collect();
+        for (raw_mod, cli_hex) in cli_pins {
+            let key = raw_mod.strip_suffix(".olean").unwrap_or(raw_mod.as_str());
+            let Some(expected_hex) = compiled_map.get(key) else {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_BASE_TAMPERED",
+                    format!(
+                        "CLI --expected-olean-blake3 names unapproved module `{key}` outside compiled-in ReleaseBasePin"
+                    ),
+                ));
+            };
+            if !cli_hex.trim().eq_ignore_ascii_case(expected_hex) {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_BASE_TAMPERED",
+                    format!(
+                        "CLI --expected-olean-blake3 for `{key}` (`{}`) disagrees with compiled-in ReleaseBasePin (`{expected_hex}`)",
+                        cli_hex.trim()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Classification of a toolchain invocation: ONLY `PinnedRelease(PinnedToolchain)` can instantiate
+/// `ReleaseChecker`. Any `--allow-unpinned-*` flag or custom SHA override produces `DevUnpinned`,
+/// NEVER `PinnedToolchain`.
 #[derive(Clone, Debug)]
 pub enum CustodyMode {
     PinnedRelease(PinnedToolchain),
@@ -78,10 +508,10 @@ pub enum CustodyMode {
     },
 }
 
-/// Cryptographically pinned Lean 4.35 + `libleanshared` + `leanexport` + `nanoda_bin` (8 MiB) +
-/// `leanchecker-paranoid --fresh` release toolchain.
+/// Cryptographically pinned Lean 4.35 + `libleanshared` + `libInit_shared` + `leanexport` +
+/// `nanoda_bin` (8 MiB) + `leanchecker-paranoid --fresh` release toolchain.
 ///
-/// Private fields prevent forging a release toolchain without passing `PinnedToolchain::verify`.
+/// Private fields, NO `Deserialize`, NO `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedToolchain {
     lean_bin: PathBuf,
@@ -123,7 +553,10 @@ impl PinnedToolchain {
             return Some("--allow-unpinned-base-cache is forbidden for release custody".to_string());
         }
         if expected_lean_sha256.is_some() {
-            return Some("custom --expected-lean-sha256 override is forbidden for release custody".to_string());
+            return Some(
+                "custom --expected-lean-sha256 override is forbidden for release custody"
+                    .to_string(),
+            );
         }
         if expected_libleanshared_sha256.is_some() {
             return Some(
@@ -263,6 +696,21 @@ impl PinnedToolchain {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_tool_overrides(
+        mut self,
+        nanoda_bin: Option<PathBuf>,
+        leanchecker_paranoid_bin: Option<PathBuf>,
+    ) -> Self {
+        if let Some(p) = nanoda_bin {
+            self.nanoda_bin = p;
+        }
+        if let Some(p) = leanchecker_paranoid_bin {
+            self.leanchecker_paranoid_bin = p;
+        }
+        self
+    }
+
     pub fn lean_bin(&self) -> &Path {
         &self.lean_bin
     }
@@ -336,7 +784,10 @@ fn ensure_private_dir_writable(dir: &Path) -> Result<(), ReleaseDenial> {
         if !dir.is_dir() {
             return Err(ReleaseDenial::new(
                 "E_RELEASE_STAGING_NOT_EMPTY",
-                format!("staging target `{}` exists and is not a directory", dir.display()),
+                format!(
+                    "staging target `{}` exists and is not a directory",
+                    dir.display()
+                ),
             ));
         }
         #[cfg(unix)]
@@ -409,45 +860,94 @@ fn write_readonly_file(path: &Path, bytes: &[u8]) -> Result<(), ReleaseDenial> {
     Ok(())
 }
 
-/// Immutable, TOCTOU-free snapshot of transitive Lean source files materialized into a private
-/// `0o500` directory with `0o400` files, bound by canonical `source_closure_blake3`.
+fn read_regular_file_no_symlink(
+    path: &Path,
+    missing_code: &'static str,
+    symlink_code: &'static str,
+) -> Result<Vec<u8>, ReleaseDenial> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        ReleaseDenial::new(
+            missing_code,
+            format!("failed stat `{}`: {e}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ReleaseDenial::new(
+            symlink_code,
+            format!(
+                "refusing non-regular or symlink file `{}` under release custody",
+                path.display()
+            ),
+        ));
+    }
+    fs::read(path).map_err(|e| {
+        ReleaseDenial::new(
+            missing_code,
+            format!("failed reading `{}`: {e}", path.display()),
+        )
+    })
+}
+
+/// Immutable, TOCTOU-free, compiled-in-pin-verified snapshot of an approved Lean semantics source
+/// closure materialized into a fresh empty private `0o500` directory with `0o400` files.
+///
+/// Private fields, NO `Deserialize`, NO `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceSnapshot {
+    approved_closure: ApprovedSourceClosure,
     snapshot_dir: PathBuf,
     file_digests: BTreeMap<String, ([u8; 32], usize)>,
     source_closure_blake3: [u8; 32],
 }
 
 impl SourceSnapshot {
-    /// Materialize in-memory `(filename, bytes)` entries into a private `0o500` directory with
-    /// `0o400` files and compute canonical `source_closure_blake3`.
-    pub fn materialize_from_bytes(
+    /// Read ONLY the approved closure's `.lean` modules ONCE from `source_dir` into memory,
+    /// verify the computed `source_closure_blake3` strictly matches the compiled-in approved pin
+    /// (`E_RELEASE_UNAPPROVED_SOURCE_CLOSURE`), and materialize those exact bytes into a fresh
+    /// empty `0o500` `snapshot_dir` (`0o400` files).
+    pub fn materialize_approved_closure(
         snapshot_dir: &Path,
-        files: &[(&str, &[u8])],
+        approved_closure: ApprovedSourceClosure,
+        source_dir: &Path,
     ) -> Result<Self, ReleaseDenial> {
-        if files.is_empty() {
+        let canonical_src = fs::canonicalize(source_dir).map_err(|e| {
+            ReleaseDenial::new(
+                "E_RELEASE_SOURCE_MISSING",
+                format!(
+                    "failed canonicalizing proof source dir `{}`: {e}",
+                    source_dir.display()
+                ),
+            )
+        })?;
+        let modules = approved_closure.ordered_modules();
+        if modules.is_empty() {
             return Err(ReleaseDenial::new(
                 "E_RELEASE_EMPTY_SOURCE_SNAPSHOT",
-                "SourceSnapshot requires at least one Lean source file",
+                "approved source closure contains zero Lean modules",
             ));
         }
-        ensure_private_dir_writable(snapshot_dir)?;
 
+        let mut owned: Vec<(String, Vec<u8>)> = Vec::with_capacity(modules.len());
         let mut file_digests: BTreeMap<String, ([u8; 32], usize)> = BTreeMap::new();
-        for &(name, bytes) in files {
-            validate_safe_filename(name)?;
-            if file_digests.contains_key(name) {
+        for &mod_name in modules {
+            validate_safe_filename(mod_name)?;
+            let fname = format!("{mod_name}.lean");
+            if file_digests.contains_key(&fname) {
                 return Err(ReleaseDenial::new(
                     "E_RELEASE_DUPLICATE_SOURCE_FILE",
-                    format!("duplicate file `{name}` in SourceSnapshot"),
+                    format!("duplicate module `{fname}` in approved closure"),
                 ));
             }
-            let digest = *blake3::hash(bytes).as_bytes();
-            let dst = snapshot_dir.join(name);
-            write_readonly_file(&dst, bytes)?;
-            file_digests.insert(name.to_string(), (digest, bytes.len()));
+            let src_path = canonical_src.join(&fname);
+            let bytes = read_regular_file_no_symlink(
+                &src_path,
+                "E_RELEASE_SOURCE_MISSING",
+                "E_RELEASE_SYMLINK_FORBIDDEN",
+            )?;
+            let digest = *blake3::hash(&bytes).as_bytes();
+            file_digests.insert(fname.clone(), (digest, bytes.len()));
+            owned.push((fname, bytes));
         }
-        lock_private_dir_ro(snapshot_dir)?;
 
         let mut closure_buf = Vec::new();
         for (name, (digest, len)) in &file_digests {
@@ -457,38 +957,37 @@ impl SourceSnapshot {
             closure_buf.extend_from_slice(digest);
         }
         let source_closure_blake3 = blake3_domain_bytes(SOURCE_CLOSURE_DOMAIN, &closure_buf);
+        let actual_hex = blake3::Hash::from_bytes(source_closure_blake3)
+            .to_hex()
+            .to_string();
+        let expected_hex = approved_closure.pinned_source_closure_blake3();
+        if actual_hex != expected_hex {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_UNAPPROVED_SOURCE_CLOSURE",
+                format!(
+                    "Lean semantics source closure BLAKE3 `{actual_hex}` disagrees with compiled-in approved pin `{expected_hex}`"
+                ),
+            ));
+        }
+
+        // Materialize ONLY AFTER the approved pin passes!
+        ensure_private_dir_writable(snapshot_dir)?;
+        for (fname, bytes) in &owned {
+            let dst = snapshot_dir.join(fname);
+            write_readonly_file(&dst, bytes)?;
+        }
+        lock_private_dir_ro(snapshot_dir)?;
 
         Ok(Self {
+            approved_closure,
             snapshot_dir: snapshot_dir.to_path_buf(),
             file_digests,
             source_closure_blake3,
         })
     }
 
-    /// Read each relative file in `rel_files` ONCE from `source_dir` into memory, hash it, and
-    /// materialize into private `0o500` `snapshot_dir` (`0o400` files).
-    pub fn from_disk_files(
-        snapshot_dir: &Path,
-        source_dir: &Path,
-        rel_files: &[&str],
-    ) -> Result<Self, ReleaseDenial> {
-        let mut owned: Vec<(String, Vec<u8>)> = Vec::with_capacity(rel_files.len());
-        for &name in rel_files {
-            validate_safe_filename(name)?;
-            let src_path = source_dir.join(name);
-            let bytes = fs::read(&src_path).map_err(|e| {
-                ReleaseDenial::new(
-                    "E_RELEASE_SOURCE_MISSING",
-                    format!("failed reading Lean source `{}`: {e}", src_path.display()),
-                )
-            })?;
-            owned.push((name.to_string(), bytes));
-        }
-        let borrowed: Vec<(&str, &[u8])> = owned
-            .iter()
-            .map(|(n, b)| (n.as_str(), b.as_slice()))
-            .collect();
-        Self::materialize_from_bytes(snapshot_dir, &borrowed)
+    pub const fn approved_closure(&self) -> ApprovedSourceClosure {
+        self.approved_closure
     }
 
     pub fn snapshot_dir(&self) -> &Path {
@@ -510,10 +1009,12 @@ impl SourceSnapshot {
     }
 }
 
-/// Private `0o500` `staged_base/` directory containing ONLY privately compiled or
-/// pin-authenticated `.olean` modules (`0o400` files).
+/// Private `0o500` `staged_base/` directory containing ONLY privately cold-compiled or
+/// compiled-in-`ReleaseBasePin`-authenticated `.olean` modules (`0o400` files).
 ///
-/// Raw caller cache directories NEVER enter `LEAN_PATH`.
+/// - Private fields, NO `Deserialize`, NO `Default`
+/// - ZERO public constructors taking raw caller bytes or caller CLI `--expected-olean-blake3`!
+/// - Raw caller cache directories NEVER enter `LEAN_PATH`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedBaseClosure {
     staged_base_dir: PathBuf,
@@ -537,14 +1038,14 @@ impl AdmittedBaseClosure {
         blake3_domain_bytes(BASE_CLOSURE_DOMAIN, &buf)
     }
 
-    /// Stage privately compiled `(module_name, olean_bytes)` entries into private `0o500`
-    /// `staged_base_dir` (`0o400` files).
-    pub fn stage_compiled_modules(
+    /// Strictly private helper that seals verified/privately-compiled `(module_name, olean_bytes)`
+    /// into a fresh empty `0o500` `staged_base_dir` (`0o400` files).
+    fn seal_private_modules(
         staged_base_dir: &Path,
         source_snapshot: &SourceSnapshot,
-        compiled_modules: &[(&str, &[u8])],
+        modules: &[(String, Vec<u8>)],
     ) -> Result<Self, ReleaseDenial> {
-        if compiled_modules.is_empty() {
+        if modules.is_empty() {
             return Err(ReleaseDenial::new(
                 "E_RELEASE_EMPTY_BASE_CLOSURE",
                 "AdmittedBaseClosure requires at least one compiled .olean module",
@@ -553,7 +1054,7 @@ impl AdmittedBaseClosure {
         ensure_private_dir_writable(staged_base_dir)?;
 
         let mut module_digests: BTreeMap<String, [u8; 32]> = BTreeMap::new();
-        for &(module_name, bytes) in compiled_modules {
+        for (module_name, bytes) in modules {
             validate_safe_filename(module_name)?;
             if module_digests.contains_key(module_name) {
                 return Err(ReleaseDenial::new(
@@ -564,7 +1065,7 @@ impl AdmittedBaseClosure {
             let digest = *blake3::hash(bytes).as_bytes();
             let dst = staged_base_dir.join(format!("{module_name}.olean"));
             write_readonly_file(&dst, bytes)?;
-            module_digests.insert(module_name.to_string(), digest);
+            module_digests.insert(module_name.clone(), digest);
         }
         lock_private_dir_ro(staged_base_dir)?;
 
@@ -580,68 +1081,157 @@ impl AdmittedBaseClosure {
         })
     }
 
-    /// Read required `.olean` modules from `cache_dir`, verify EVERY module against an explicit
-    /// 64-hex BLAKE3 pin in `expected_pins` (failing closed with `E_RELEASE_BASE_UNAUTHENTICATED`
-    /// if unpinned or `E_RELEASE_BASE_TAMPERED` on any byte mismatch), and stage ONLY the verified
-    /// bytes into private `0o500` `staged_base_dir` (`0o400` files).
-    ///
-    /// `cache_dir` is NEVER stored in `AdmittedBaseClosure` and NEVER enters `LEAN_PATH`.
-    pub fn stage_authenticated_cache(
+    /// Cold-compile `ordered_modules` from an approved `SourceSnapshot` inside a checker-owned
+    /// fresh empty writable build directory under `work_root` using `toolchain` (pinned sysroot,
+    /// scrubbed env, zero ambient search paths), then seal ONLY the privately compiled outputs
+    /// into a fresh empty `0o500` `staged_base_dir` (`0o400` files).
+    pub fn compile_from_snapshot(
+        toolchain: &PinnedToolchain,
+        snapshot: &SourceSnapshot,
+        work_root: &Path,
         staged_base_dir: &Path,
-        source_snapshot: &SourceSnapshot,
-        cache_dir: &Path,
-        expected_pins: &BTreeMap<String, String>,
-        required_modules: &[&str],
+        ordered_modules: &[&str],
+        timeout_ms: u64,
     ) -> Result<Self, ReleaseDenial> {
-        if required_modules.is_empty() {
+        if ordered_modules != snapshot.approved_closure().ordered_modules() {
             return Err(ReleaseDenial::new(
-                "E_RELEASE_EMPTY_BASE_CLOSURE",
-                "AdmittedBaseClosure requires at least one required module",
+                "E_RELEASE_BASE_ROSTER_MISMATCH",
+                "ordered_modules disagrees with approved SourceSnapshot module roster/order",
+            ));
+        }
+        let compiled = compile_ordered_base_modules(
+            toolchain,
+            snapshot,
+            work_root,
+            ordered_modules,
+            timeout_ms,
+        )?;
+        Self::seal_private_modules(staged_base_dir, snapshot, &compiled)
+    }
+
+    /// Admit a warm `.olean` cache directory ONLY against a compiled-in reviewed `ReleaseBasePin`
+    /// tuple binding `(source_closure_blake3, lean_binary_sha256, libleanshared_sha256,
+    /// libinit_shared_sha256, build_config_tag, ordered_module_olean_blake3s)`.
+    ///
+    /// NEVER accepts a caller-supplied CLI `--expected-olean-blake3`. `cache_dir` is NEVER stored
+    /// in `AdmittedBaseClosure` and NEVER enters `LEAN_PATH`.
+    pub fn stage_from_release_pin(
+        toolchain: &PinnedToolchain,
+        snapshot: &SourceSnapshot,
+        staged_base_dir: &Path,
+        cache_dir: &Path,
+        pin: &ReleaseBasePin,
+    ) -> Result<Self, ReleaseDenial> {
+        // Exhaustive destructuring of `ReleaseBasePin` — ZERO `..` wildcards!
+        let ReleaseBasePin {
+            closure,
+            source_closure_blake3,
+            lean_binary_sha256,
+            libleanshared_sha256,
+            libinit_shared_sha256,
+            build_config_tag,
+            module_olean_blake3s,
+        } = *pin;
+
+        if closure != snapshot.approved_closure()
+            || source_closure_blake3 != snapshot.source_closure_blake3_hex()
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BASE_PIN_MISMATCH",
+                "ReleaseBasePin source closure disagrees with approved SourceSnapshot",
+            ));
+        }
+        if lean_binary_sha256 != toolchain.lean_binary_sha256()
+            || libleanshared_sha256 != toolchain.libleanshared_sha256()
+            || libinit_shared_sha256 != toolchain.libinit_shared_sha256()
+            || build_config_tag != RELEASE_BASE_BUILD_CONFIG_TAG
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BASE_PIN_MISMATCH",
+                "ReleaseBasePin toolchain/build tuple disagrees with PinnedToolchain",
             ));
         }
 
-        let mut verified_owned: Vec<(String, Vec<u8>)> = Vec::with_capacity(required_modules.len());
-        for &module_name in required_modules {
-            validate_safe_filename(module_name)?;
-            let expected_pin = expected_pins.get(module_name).ok_or_else(|| {
-                ReleaseDenial::new(
-                    "E_RELEASE_BASE_UNAUTHENTICATED",
+        let expected_roster = snapshot.approved_closure().ordered_modules();
+        if module_olean_blake3s.len() != expected_roster.len()
+            || module_olean_blake3s
+                .iter()
+                .zip(expected_roster.iter())
+                .any(|((m, _), exp)| m != exp)
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BASE_ROSTER_MISMATCH",
+                "ReleaseBasePin module roster disagrees with approved SourceSnapshot order",
+            ));
+        }
+
+        // Fail closed immediately if the staging dir already contains pre-existing files or is a symlink!
+        if let Ok(meta) = fs::symlink_metadata(staged_base_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_STAGING_NOT_DIR",
                     format!(
-                        "refusing unauthenticated cached `{module_name}.olean` without an explicit BLAKE3 pin"
+                        "staged base path `{}` exists as non-directory or symlink",
+                        staged_base_dir.display()
                     ),
-                )
-            })?;
+                ));
+            }
+            if let Ok(mut rd) = fs::read_dir(staged_base_dir) {
+                if rd.next().is_some() {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_STAGING_NOT_EMPTY",
+                        format!(
+                            "staged base dir `{}` is not empty; refusing pre-populated staging directory",
+                            staged_base_dir.display()
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let mut verified_owned: Vec<(String, Vec<u8>)> =
+            Vec::with_capacity(module_olean_blake3s.len());
+        for &(module_name, expected_blake3) in module_olean_blake3s {
+            validate_safe_filename(module_name)?;
             let candidate = cache_dir.join(format!("{module_name}.olean"));
-            let cached_bytes = fs::read(&candidate).map_err(|e| {
-                ReleaseDenial::new(
-                    "E_RELEASE_BASE_UNAUTHENTICATED",
-                    format!("failed reading cached `{}`: {e}", candidate.display()),
-                )
-            })?;
+            let cached_bytes = read_regular_file_no_symlink(
+                &candidate,
+                "E_RELEASE_BASE_UNAUTHENTICATED",
+                "E_RELEASE_SYMLINK_FORBIDDEN",
+            )?;
             let actual_hex = blake3::hash(&cached_bytes).to_hex().to_string();
-            if !actual_hex.eq_ignore_ascii_case(expected_pin.trim()) {
+            if actual_hex != expected_blake3 {
                 return Err(ReleaseDenial::new(
                     "E_RELEASE_BASE_TAMPERED",
                     format!(
-                        "cached `{module_name}.olean` BLAKE3 `{actual_hex}` disagrees with expected pin `{}`",
-                        expected_pin.trim()
+                        "cached `{module_name}.olean` BLAKE3 `{actual_hex}` disagrees with compiled-in ReleaseBasePin `{expected_blake3}`"
                     ),
                 ));
             }
             verified_owned.push((module_name.to_string(), cached_bytes));
         }
 
-        let borrowed: Vec<(&str, &[u8])> = verified_owned
-            .iter()
-            .map(|(n, b)| (n.as_str(), b.as_slice()))
-            .collect();
-        Self::stage_compiled_modules(staged_base_dir, source_snapshot, &borrowed)
+        Self::seal_private_modules(staged_base_dir, snapshot, &verified_owned)
     }
 
     /// Strict `LEAN_PATH` entries: returns ONLY `[fresh_out_dir, staged_base]`.
     /// Raw cache directories NEVER enter `LEAN_PATH`.
     pub fn lean_path_entries(&self, fresh_out_dir: &Path) -> Vec<PathBuf> {
         vec![fresh_out_dir.to_path_buf(), self.staged_base_dir.clone()]
+    }
+
+    /// Strict `LEAN_PATH` entries with authenticated certified callees: returns ONLY
+    /// `[fresh_out_dir, staged_base, staged_callees]`.
+    pub fn lean_path_entries_with_callees(
+        &self,
+        fresh_out_dir: &Path,
+        staged_callees_dir: &Path,
+    ) -> Vec<PathBuf> {
+        vec![
+            fresh_out_dir.to_path_buf(),
+            self.staged_base_dir.clone(),
+            staged_callees_dir.to_path_buf(),
+        ]
     }
 
     pub fn staged_base_dir(&self) -> &Path {
@@ -658,5 +1248,12 @@ impl AdmittedBaseClosure {
 
     pub fn module_digests(&self) -> &BTreeMap<String, [u8; 32]> {
         &self.module_digests
+    }
+
+    pub fn module_digests_hex(&self) -> BTreeMap<String, String> {
+        self.module_digests
+            .iter()
+            .map(|(m, b)| (m.clone(), blake3::Hash::from_bytes(*b).to_hex().to_string()))
+            .collect()
     }
 }
