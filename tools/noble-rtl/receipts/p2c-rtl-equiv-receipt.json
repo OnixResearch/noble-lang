@@ -1,0 +1,82 @@
+{
+  "schema": "noble-p2c-rtl-recurrence-equiv-receipt/v1",
+  "phase": "P2C_TRACK_C",
+  "verification_tier": "T1_RTL_HARDWARE",
+  "status": "PASS",
+  "total_elapsed_ms": 41345.59,
+  "stage1_lean_dual_kernel": {
+    "lean_module": "NobleRtlRecurrenceEquivSem",
+    "lean_source_path": "verification/gpu-lower/proofs/NobleRtlRecurrenceEquivSem.lean",
+    "lean_source_blake3": "4ac887d73e0272e80b675dc97c875e9e288307427e6f78b9d9788d15f88cb53d",
+    "compile_ms": 406.91,
+    "audited_theorem_count": 9,
+    "axioms_by_theorem": {
+      "NobleRtlRecurrenceEquivSem.fnv1a_shift_add_eq_mul_u64": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleRtlRecurrenceEquivSem.fnv1aShiftAddBv_eq_mul": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleRtlRecurrenceEquivSem.rtl_reset_restores_fnv1a_init": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleRtlRecurrenceEquivSem.rtl_reset_restores_rfc1071_init": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleRtlRecurrenceEquivSem.rtl_stall_freezes_fnv1a_state": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleRtlRecurrenceEquivSem.fnv1a_rtl_trace_refines_recurrence_with_bubbles_and_stalls": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleRtlRecurrenceEquivSem.rfc1071_rtl_trace_refines_recurrence_with_bubbles": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleRtlRecurrenceEquivSem.neg_zero_prime_collapses_hash": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleRtlRecurrenceEquivSem.p2c_rtl_recurrence_equiv_master_certificate": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    "permitted_axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "zero_sorry_ax": true,
+    "zero_native_axioms": true,
+    "leanexport_bytes": 5881422,
+    "leanexport_blake3": "237dc3021f1bd9a5d615d2957c911d6d71f7e01593162e64466eeddfc121ebb9",
+    "nanoda_8mb_passed": true,
+    "nanoda_stack_bytes": 8388608,
+    "nanoda_declarations_checked": 1970,
+    "nanoda_ms": 168.23,
+    "leanchecker_paranoid_fresh_passed": true,
+    "leanchecker_paranoid_ms": 40076.56
+  },
+  "stage2_nssa_to_verilog_checks": {
+    "zero_prime_fail_closed": {
+      "rejected": true,
+      "error_code": "E_RTL_UNSUPPORTED_RECURRENCE",
+      "error_message": "E_RTL_UNSUPPORTED_RECURRENCE: fnv1a_hash_u8 requires non-zero multiplier prime (got 0)"
+    },
+    "fnv1a_emitted_verilog_check": {
+      "source_path": "tools/noble-wasm-unikernel/kernels/fnv1a_hash_u8.nssa",
+      "module_name": "noble_fnv1a_hash_u8",
+      "prime": "0x00000100000001B3",
+      "shift_add_terms": 7,
+      "shift_add_expr_matched": true,
+      "spec_id": "df6ee32afec6c96a4cc5c8499600930e40bdf66dcb30026c33b04fc54622dfb6"
+    }
+  }
+}
