@@ -19,13 +19,22 @@
 //!   verifies it via SHA-256-pinned Lean 4.35 + `nanoda_bin` (strict 8 MB stack) +
 //!   `leanchecker-paranoid --fresh`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
-use noble_ssa::nssa_call_ir::{Blake3Hex, CallError, CalleeRegistry, LoadWidth, ScalarBinOp};
+use noble_ssa::ir::blake3_domain;
+use noble_ssa::nssa_call_ir::{
+    Blake3Hex, CallError, CalleeOrigin, CalleeRegistry, LoadWidth, ResolvedCallee, ScalarBinOp,
+};
 pub use noble_ssa::nssa_store_world_ir::{
     parse_store_world_ssa, parse_store_world_ssa_with_sw_store, seq_sw_stmts, MemRegionClass,
-    StoreWidth, StoreWorldCalleeStore, StoreWorldSsaProgram, StoreWorldStmt,
-    UnifiedStoreWorldCallee,
+    StoreWidth, StoreWorldCalleeStore, StoreWorldSsaProgram, StoreWorldStmt, SwLinkCalleeInput,
+    SwLinkInputTable, UnifiedStoreWorldCallee, UntrustedSwLinkSpec,
+};
+use noble_ssa::nssa_store_world_ir::{
+    StoreWorldEntryPre, WritableTableExtent, MAX_STORE_WORLD_SSA_BYTES, MAX_SW_NESTING_DEPTH,
+    MAX_SW_SLOTS, STORE_WORLD_SSA_DOMAIN,
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
 
@@ -272,6 +281,7 @@ pub fn sw_stmt_encoded_len(stmt: &StoreWorldStmt) -> usize {
 fn emit_sw_stmt(
     stmt: &StoreWorldStmt,
     callees: &[StoreWorldCalleeWitness],
+    expected_call_hashes: &[String],
     out: &mut Vec<u8>,
     call_sites: &mut Vec<CallSitePatch>,
 ) -> Result<(), CallError> {
@@ -359,12 +369,15 @@ fn emit_sw_stmt(
                     format!("callee index {callee_idx} missing from StoreWorld link table"),
                 )
             })?;
-            if entry.raw_text_blake3 != callee_hash.as_str() {
+            let expected_hash = expected_call_hashes
+                .get(*callee_idx)
+                .map(String::as_str)
+                .unwrap_or(entry.raw_text_blake3.as_str());
+            if expected_hash != callee_hash.as_str() {
                 return Err(CallError::new(
                     "E_STORE_WORLD_CALLEE_HASH_MISMATCH",
                     format!(
-                        "call site hash `{callee_hash}` != link entry raw BLAKE3 `{}`",
-                        entry.raw_text_blake3
+                        "call site hash `{callee_hash}` != link entry expected hash `{expected_hash}`"
                     ),
                 ));
             }
@@ -424,10 +437,10 @@ fn emit_sw_stmt(
             emit_load_slot(out, MODRM_RAX, *cond)?;
             out.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x84]);
             out.extend_from_slice(&je_disp.to_le_bytes());
-            emit_sw_stmt(then_body, callees, out, call_sites)?;
+            emit_sw_stmt(then_body, callees, expected_call_hashes, out, call_sites)?;
             out.push(0xe9);
             out.extend_from_slice(&jmp_disp.to_le_bytes());
-            emit_sw_stmt(else_body, callees, out, call_sites)?;
+            emit_sw_stmt(else_body, callees, expected_call_hashes, out, call_sites)?;
         }
         StoreWorldStmt::ForLoop {
             count_slot,
@@ -453,7 +466,7 @@ fn emit_sw_stmt(
             emit_load_slot(out, MODRM_RCX, *count_slot)?;
             out.extend_from_slice(&[0x48, 0x39, 0xc8, 0x0f, 0x83]); // cmp rax, rcx; jae
             out.extend_from_slice(&exit_disp.to_le_bytes());
-            emit_sw_stmt(body, callees, out, call_sites)?;
+            emit_sw_stmt(body, callees, expected_call_hashes, out, call_sites)?;
             emit_load_slot(out, MODRM_RAX, *iter_slot)?;
             out.extend_from_slice(&[0x48, 0xff, 0xc0]); // inc rax
             emit_store_slot(out, MODRM_RAX, *iter_slot)?;
@@ -461,8 +474,8 @@ fn emit_sw_stmt(
             out.extend_from_slice(&back_disp.to_le_bytes());
         }
         StoreWorldStmt::Pair(a, b) => {
-            emit_sw_stmt(a, callees, out, call_sites)?;
-            emit_sw_stmt(b, callees, out, call_sites)?;
+            emit_sw_stmt(a, callees, expected_call_hashes, out, call_sites)?;
+            emit_sw_stmt(b, callees, expected_call_hashes, out, call_sites)?;
         }
     }
     debug_assert_eq!(out.len() - start_len, sw_stmt_encoded_len(stmt));
@@ -1276,9 +1289,1712 @@ pub fn compile_store_world_program(
     compile_and_link_store_world(&prog, &reg)
 }
 
+// ============================================================================
+// Untrusted Link-Input `.nssa` Parser & Linker (ZERO Proof-Record Authority!)
+// ============================================================================
+
+struct LinkResolvedSwEntry<'a> {
+    callee_idx: usize,
+    is_v2_import: bool,
+    expected_call_hash: Blake3Hex,
+    input: &'a SwLinkCalleeInput,
+}
+
+struct ParsedLinkProgram<'a> {
+    fn_name: String,
+    arity: usize,
+    num_slots: usize,
+    frame_bytes: usize,
+    ret_slot: usize,
+    body: StoreWorldStmt,
+    entry_pre: StoreWorldEntryPre,
+    builtin_callees: Vec<ResolvedCallee>,
+    sw_link_entries: Vec<LinkResolvedSwEntry<'a>>,
+    ssa_blake3: String,
+}
+
+fn push_checked_u32_emit(val: usize, label: &str, out: &mut Vec<u8>) -> Result<(), CallError> {
+    let narrow = u32::try_from(val).map_err(|_| {
+        CallError::new(
+            "E_SW_PARSE",
+            format!("StoreWorld canonical encoding {label}={val} exceeds u32::MAX"),
+        )
+    })?;
+    out.extend_from_slice(&narrow.to_le_bytes());
+    Ok(())
+}
+
+fn encode_sw_stmt_for_hash(stmt: &StoreWorldStmt, out: &mut Vec<u8>) -> Result<(), CallError> {
+    match stmt {
+        StoreWorldStmt::Nop => out.push(0),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            out.push(1);
+            push_checked_u32_emit(*dst, "dst", out)?;
+            out.extend_from_slice(&imm.to_le_bytes());
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            out.push(2);
+            push_checked_u32_emit(*dst, "dst", out)?;
+            push_checked_u32_emit(*src, "src", out)?;
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            out.push(3);
+            out.push(op.canonical_tag());
+            push_checked_u32_emit(*dst, "dst", out)?;
+            push_checked_u32_emit(*lhs, "lhs", out)?;
+            push_checked_u32_emit(*rhs, "rhs", out)?;
+        }
+        StoreWorldStmt::Load {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push(4);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32_emit(*dst, "dst", out)?;
+            push_checked_u32_emit(*base, "base", out)?;
+            push_checked_u32_emit(*idx, "idx", out)?;
+        }
+        StoreWorldStmt::LoadBE {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push(5);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32_emit(*dst, "dst", out)?;
+            push_checked_u32_emit(*base, "base", out)?;
+            push_checked_u32_emit(*idx, "idx", out)?;
+        }
+        StoreWorldStmt::Store {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push(6);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32_emit(*base, "base", out)?;
+            push_checked_u32_emit(*idx, "idx", out)?;
+            push_checked_u32_emit(*val, "val", out)?;
+        }
+        StoreWorldStmt::StoreBE {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push(7);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32_emit(*base, "base", out)?;
+            push_checked_u32_emit(*idx, "idx", out)?;
+            push_checked_u32_emit(*val, "val", out)?;
+        }
+        StoreWorldStmt::Call {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            out.push(8);
+            push_checked_u32_emit(*dst, "dst", out)?;
+            push_checked_u32_emit(*callee_idx, "callee_idx", out)?;
+            out.extend_from_slice(callee_hash.as_bytes());
+            out.push(0);
+            push_checked_u32_emit(args.len(), "args.len", out)?;
+            for &a in args {
+                push_checked_u32_emit(a, "arg", out)?;
+            }
+        }
+        StoreWorldStmt::CallSW {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            out.push(12);
+            push_checked_u32_emit(*dst, "dst", out)?;
+            push_checked_u32_emit(*callee_idx, "callee_idx", out)?;
+            out.extend_from_slice(callee_hash.as_bytes());
+            out.push(0);
+            push_checked_u32_emit(args.len(), "args.len", out)?;
+            for &a in args {
+                push_checked_u32_emit(a, "arg", out)?;
+            }
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            out.push(9);
+            push_checked_u32_emit(*cond, "cond", out)?;
+            encode_sw_stmt_for_hash(then_body, out)?;
+            encode_sw_stmt_for_hash(else_body, out)?;
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            out.push(10);
+            push_checked_u32_emit(*count_slot, "count_slot", out)?;
+            push_checked_u32_emit(*iter_slot, "iter_slot", out)?;
+            encode_sw_stmt_for_hash(body, out)?;
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            out.push(11);
+            encode_sw_stmt_for_hash(a, out)?;
+            encode_sw_stmt_for_hash(b, out)?;
+        }
+    }
+    Ok(())
+}
+
+struct LinkHashInput<'a> {
+    arity: usize,
+    num_slots: usize,
+    frame_bytes: usize,
+    ret_slot: usize,
+    body: &'a StoreWorldStmt,
+    entry_pre: &'a StoreWorldEntryPre,
+    builtin_callees: &'a [ResolvedCallee],
+    sw_link_entries: &'a [LinkResolvedSwEntry<'a>],
+}
+
+fn compute_link_input_ssa_blake3(input: &LinkHashInput<'_>) -> Result<String, CallError> {
+    let LinkHashInput {
+        arity,
+        num_slots,
+        frame_bytes,
+        ret_slot,
+        body,
+        entry_pre,
+        builtin_callees,
+        sw_link_entries,
+    } = input;
+    let StoreWorldEntryPre {
+        readable_const,
+        writable_const,
+        readable_slices,
+        writable_tables,
+        arg_bounds,
+        has_world_token,
+    } = entry_pre;
+    let mut buf = Vec::with_capacity(512);
+    push_checked_u32_emit(*arity, "arity", &mut buf)?;
+    push_checked_u32_emit(*num_slots, "num_slots", &mut buf)?;
+    push_checked_u32_emit(*frame_bytes, "frame_bytes", &mut buf)?;
+    push_checked_u32_emit(*ret_slot, "ret_slot", &mut buf)?;
+
+    buf.push(u8::from(*has_world_token));
+    push_checked_u32_emit(readable_const.len(), "readable_const.len", &mut buf)?;
+    for &(a, n) in readable_const {
+        push_checked_u32_emit(a, "readable_const.arg", &mut buf)?;
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    push_checked_u32_emit(writable_const.len(), "writable_const.len", &mut buf)?;
+    for &(a, n) in writable_const {
+        push_checked_u32_emit(a, "writable_const.arg", &mut buf)?;
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    push_checked_u32_emit(readable_slices.len(), "readable_slices.len", &mut buf)?;
+    for &(p, l, m) in readable_slices {
+        push_checked_u32_emit(p, "readable_slices.ptr", &mut buf)?;
+        push_checked_u32_emit(l, "readable_slices.len_arg", &mut buf)?;
+        buf.extend_from_slice(&m.to_le_bytes());
+    }
+    push_checked_u32_emit(writable_tables.len(), "writable_tables.len", &mut buf)?;
+    for t in writable_tables {
+        let WritableTableExtent {
+            ptr_arg,
+            cap_arg,
+            elem_stride,
+            max_cap,
+        } = t;
+        push_checked_u32_emit(*ptr_arg, "writable_tables.ptr_arg", &mut buf)?;
+        push_checked_u32_emit(*cap_arg, "writable_tables.cap_arg", &mut buf)?;
+        buf.extend_from_slice(&elem_stride.to_le_bytes());
+        buf.extend_from_slice(&max_cap.to_le_bytes());
+    }
+    push_checked_u32_emit(arg_bounds.len(), "arg_bounds.len", &mut buf)?;
+    for &(a, lo, hi) in arg_bounds {
+        push_checked_u32_emit(a, "arg_bounds.arg", &mut buf)?;
+        buf.extend_from_slice(&lo.to_le_bytes());
+        buf.extend_from_slice(&hi.to_le_bytes());
+    }
+
+    push_checked_u32_emit(builtin_callees.len(), "callees.len", &mut buf)?;
+    for c in *builtin_callees {
+        let builtin_kind_tag = match c.origin {
+            CalleeOrigin::Builtin { kind } => kind.canonical_tag(),
+            _ => {
+                return Err(CallError::new(
+                    "E_SW_BUILTIN_METADATA_MISMATCH",
+                    format!(
+                        "non-builtin callee `{}` in StoreWorld callees list",
+                        c.canonical_name
+                    ),
+                ));
+            }
+        };
+        buf.push(builtin_kind_tag);
+        buf.extend_from_slice(c.ssa_blake3.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(c.raw_text_blake3.as_bytes());
+        buf.push(0);
+    }
+
+    let v1_entries: Vec<&LinkResolvedSwEntry<'_>> = sw_link_entries
+        .iter()
+        .filter(|e| !e.is_v2_import)
+        .collect();
+    if !v1_entries.is_empty() {
+        buf.push(0xFE);
+        push_checked_u32_emit(v1_entries.len(), "sw_callees.len", &mut buf)?;
+        for e in v1_entries {
+            push_checked_u32_emit(e.callee_idx, "sw_callees.callee_idx", &mut buf)?;
+            buf.extend_from_slice(e.input.ssa_blake3.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(e.input.raw_text_blake3.as_bytes());
+            buf.push(0);
+        }
+    }
+
+    let v2_entries: Vec<&LinkResolvedSwEntry<'_>> = sw_link_entries
+        .iter()
+        .filter(|e| e.is_v2_import)
+        .collect();
+    if !v2_entries.is_empty() {
+        buf.push(0xFD);
+        push_checked_u32_emit(v2_entries.len(), "sw_imports.len", &mut buf)?;
+        for e in v2_entries {
+            push_checked_u32_emit(e.callee_idx, "sw_imports.callee_idx", &mut buf)?;
+            push_checked_u32_emit(e.input.arity, "sw_imports.arity", &mut buf)?;
+            buf.extend_from_slice(e.expected_call_hash.as_bytes());
+            buf.push(0);
+        }
+    }
+
+    encode_sw_stmt_for_hash(body, &mut buf)?;
+    Ok(blake3_domain(STORE_WORLD_SSA_DOMAIN, &buf))
+}
+
+fn strip_sw_comment(line: &str) -> &str {
+    match line.find("//") {
+        Some(idx) => &line[..idx],
+        None => line,
+    }
+}
+
+fn validate_sw_ident(name: &str, line_no: usize) -> Result<String, CallError> {
+    let trimmed = name.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!("line {line_no}: empty function identifier"),
+        ));
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!("line {line_no}: invalid function identifier `{trimmed}`"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_sw_var(name: &str, line_no: usize) -> Result<String, CallError> {
+    let trimmed = name.trim();
+    let Some(rest) = trimmed.strip_prefix('%') else {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!("line {line_no}: expected SSA variable starting with `%`, got `{trimmed}`"),
+        ));
+    };
+    if rest.is_empty()
+        || !rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!("line {line_no}: invalid SSA variable name `{trimmed}`"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_sw_u64_imm(tok: &str, line_no: usize) -> Result<u64, CallError> {
+    let s = tok.trim().replace('_', "");
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|e| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid hex immediate `{tok}`: {e}"),
+            )
+        })
+    } else if let Some(neg) = s.strip_prefix('-') {
+        let mag = neg.parse::<u64>().map_err(|e| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid negative immediate `{tok}`: {e}"),
+            )
+        })?;
+        Ok(0u64.wrapping_sub(mag))
+    } else {
+        s.parse::<u64>().map_err(|e| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid integer immediate `{tok}`: {e}"),
+            )
+        })
+    }
+}
+
+struct LinkInputSwParser<'a> {
+    lines: Vec<(usize, String)>,
+    pos: usize,
+    registry: &'a CalleeRegistry,
+    link_table: &'a SwLinkInputTable,
+    entry_pre: StoreWorldEntryPre,
+    slots: BTreeMap<String, usize>,
+    defined: BTreeSet<String>,
+    nesting_depth: usize,
+    next_slot: usize,
+    builtin_callees: Vec<ResolvedCallee>,
+    sw_link_entries: Vec<LinkResolvedSwEntry<'a>>,
+    builtin_by_hash: BTreeMap<String, usize>,
+    sw_v1_by_key: BTreeMap<(String, String), usize>,
+    sw_v2_by_import: BTreeMap<String, usize>,
+}
+
+impl<'a> LinkInputSwParser<'a> {
+    fn new(src: &str, registry: &'a CalleeRegistry, link_table: &'a SwLinkInputTable) -> Self {
+        let mut lines = Vec::new();
+        for (idx, raw) in src.lines().enumerate() {
+            let clean = strip_sw_comment(raw).trim();
+            if !clean.is_empty() {
+                lines.push((idx + 1, clean.to_string()));
+            }
+        }
+        Self {
+            lines,
+            pos: 0,
+            registry,
+            link_table,
+            entry_pre: StoreWorldEntryPre::default(),
+            slots: BTreeMap::new(),
+            defined: BTreeSet::new(),
+            nesting_depth: 0,
+            next_slot: 4,
+            builtin_callees: Vec::new(),
+            sw_link_entries: Vec::new(),
+            builtin_by_hash: BTreeMap::new(),
+            sw_v1_by_key: BTreeMap::new(),
+            sw_v2_by_import: BTreeMap::new(),
+        }
+    }
+
+    fn next_unified_callee_idx(&self) -> usize {
+        self.builtin_callees.len() + self.sw_link_entries.len()
+    }
+
+    fn alloc_temp_slot(&mut self) -> usize {
+        let s = self.next_slot;
+        self.next_slot += 1;
+        s
+    }
+
+    fn define_var(&mut self, name: &str, line_no: usize) -> Result<usize, CallError> {
+        let key = validate_sw_var(name, line_no)?;
+        let slot = if let Some(&s) = self.slots.get(&key) {
+            s
+        } else {
+            let s = self.next_slot;
+            self.next_slot += 1;
+            self.slots.insert(key.clone(), s);
+            s
+        };
+        self.defined.insert(key);
+        Ok(slot)
+    }
+
+    fn lookup_var(&self, name: &str, line_no: usize) -> Result<usize, CallError> {
+        let key = validate_sw_var(name, line_no)?;
+        if !self.defined.contains(&key) {
+            return Err(CallError::new(
+                "E_SW_UNINIT_VAR",
+                format!("line {line_no}: read of unassigned SSA variable `{name}`"),
+            ));
+        }
+        self.slots.get(&key).copied().ok_or_else(|| {
+            CallError::new(
+                "E_SW_UNINIT_VAR",
+                format!("line {line_no}: undefined SSA variable `{name}`"),
+            )
+        })
+    }
+
+    fn resolve_operand(
+        &mut self,
+        tok: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<usize, CallError> {
+        let t = tok.trim();
+        if t.starts_with('%') {
+            self.lookup_var(t, line_no)
+        } else {
+            let imm = parse_sw_u64_imm(t, line_no)?;
+            let tmp = self.alloc_temp_slot();
+            stmts.push(StoreWorldStmt::SetConst { dst: tmp, imm });
+            Ok(tmp)
+        }
+    }
+
+    fn resolve_builtin_callee(
+        &mut self,
+        hash_selector: &str,
+        arity: usize,
+    ) -> Result<(usize, Blake3Hex), CallError> {
+        let rec = self.registry.resolve_by_hash(hash_selector, arity)?;
+        let raw_hex = Blake3Hex::parse(&rec.raw_text_blake3)?;
+        if let Some(&idx) = self.builtin_by_hash.get(&rec.raw_text_blake3) {
+            return Ok((idx, raw_hex));
+        }
+        let idx = self.next_unified_callee_idx();
+        self.builtin_callees.push(ResolvedCallee {
+            callee_idx: idx,
+            origin: rec.origin.clone(),
+            depth: rec.depth,
+            canonical_name: rec.canonical_name.clone(),
+            ssa_blake3: rec.ssa_blake3.clone(),
+            raw_text_blake3: rec.raw_text_blake3.clone(),
+            text_blake3: rec.text_blake3.clone(),
+            lean_contract_ident: rec.lean_contract_ident.clone(),
+            arity: rec.arity,
+            static_stack_bytes: rec.static_stack_bytes,
+            text_bytes: rec.text_bytes.clone(),
+            body_subranges: rec.body_subranges.clone(),
+            contract_blake3: None,
+            contract_max_stack_bytes: None,
+            isa_required: rec.isa_required,
+        });
+        self.builtin_by_hash
+            .insert(rec.raw_text_blake3.clone(), idx);
+        Ok((idx, raw_hex))
+    }
+
+    fn resolve_sw_link_callee(
+        &mut self,
+        hash_selector: &str,
+        arity: usize,
+        line_no: usize,
+    ) -> Result<(usize, Blake3Hex), CallError> {
+        let exact = Blake3Hex::parse(hash_selector).map_err(|_| {
+            CallError::new(
+                "E_OS_INVALID_IMPORT_SELECTOR",
+                format!(
+                    "line {line_no}: `call_sw` selector `{hash_selector}` rejected (exact 64-char lowercase hex required; prefixes forbidden)"
+                ),
+            )
+        })?;
+        let (inp, is_v2_import, call_hash) =
+            if self.link_table.find_by_import_id(exact.as_str()).is_some() {
+                let inp = self
+                    .link_table
+                    .resolve_exact_import_id(exact.as_str(), arity)?;
+                (inp, true, exact)
+            } else {
+                let inp = self
+                    .link_table
+                    .resolve_exact_raw_hash(exact.as_str(), arity)?;
+                (inp, false, inp.raw_text_blake3.clone())
+            };
+
+        let callee_writes = !inp.entry_pre.writable_const.is_empty()
+            || !inp.entry_pre.writable_tables.is_empty();
+        if callee_writes {
+            let caller_has_writable = !self.entry_pre.writable_const.is_empty()
+                || !self.entry_pre.writable_tables.is_empty();
+            if !self.entry_pre.has_world_token || !caller_has_writable {
+                return Err(CallError::new(
+                    "E_SW_WRITABLE_EXTENT_ESCAPE",
+                    format!(
+                        "line {line_no}: `call_sw` to mutating link input `{}` requires caller world token and writable extent/table",
+                        inp.canonical_name
+                    ),
+                ));
+            }
+        }
+
+        if is_v2_import {
+            if let Some(&idx) = self.sw_v2_by_import.get(call_hash.as_str()) {
+                return Ok((idx, call_hash));
+            }
+            let idx = self.next_unified_callee_idx();
+            self.sw_v2_by_import
+                .insert(call_hash.as_str().to_string(), idx);
+            self.sw_link_entries.push(LinkResolvedSwEntry {
+                callee_idx: idx,
+                is_v2_import: true,
+                expected_call_hash: call_hash.clone(),
+                input: inp,
+            });
+            Ok((idx, call_hash))
+        } else {
+            let key = (
+                inp.ssa_blake3.as_str().to_string(),
+                inp.raw_text_blake3.as_str().to_string(),
+            );
+            if let Some(&idx) = self.sw_v1_by_key.get(&key) {
+                return Ok((idx, call_hash));
+            }
+            let idx = self.next_unified_callee_idx();
+            self.sw_v1_by_key.insert(key, idx);
+            self.sw_link_entries.push(LinkResolvedSwEntry {
+                callee_idx: idx,
+                is_v2_import: false,
+                expected_call_hash: call_hash.clone(),
+                input: inp,
+            });
+            Ok((idx, call_hash))
+        }
+    }
+
+    fn parse_pre_directive(
+        entry_pre: &mut StoreWorldEntryPre,
+        rest: &str,
+        line_no: usize,
+    ) -> Result<(), CallError> {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let Some(&kind) = tokens.first() else {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: empty `@pre` directive"),
+            ));
+        };
+        let parse_arg_idx = |tok: &str| -> Result<usize, CallError> {
+            let v = parse_sw_u64_imm(tok, line_no)? as usize;
+            if v >= 4 {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: @pre arg index {v} out of range (0..4)"),
+                ));
+            }
+            Ok(v)
+        };
+        match kind {
+            "readable_const" => {
+                if tokens.len() != 3 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: expected `@pre readable_const <arg_idx> <bytes>`"),
+                    ));
+                }
+                let a = parse_arg_idx(tokens[1])?;
+                let n = parse_sw_u64_imm(tokens[2], line_no)?;
+                if n >= (1u64 << 62) {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: readable_const size {n} must be < 2^62"),
+                    ));
+                }
+                entry_pre.readable_const.push((a, n));
+            }
+            "writable_const" => {
+                if tokens.len() != 3 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: expected `@pre writable_const <arg_idx> <bytes>`"),
+                    ));
+                }
+                let a = parse_arg_idx(tokens[1])?;
+                let n = parse_sw_u64_imm(tokens[2], line_no)?;
+                if n >= (1u64 << 62) {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: writable_const size {n} must be < 2^62"),
+                    ));
+                }
+                entry_pre.writable_const.push((a, n));
+            }
+            "readable_slice" => {
+                if tokens.len() != 4 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!(
+                            "line {line_no}: expected `@pre readable_slice <ptr_arg> <len_arg> <max_len>`"
+                        ),
+                    ));
+                }
+                let p = parse_arg_idx(tokens[1])?;
+                let l = parse_arg_idx(tokens[2])?;
+                let m = parse_sw_u64_imm(tokens[3], line_no)?;
+                if m >= (1u64 << 62) {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: readable_slice max_len {m} must be < 2^62"),
+                    ));
+                }
+                entry_pre.readable_slices.push((p, l, m));
+            }
+            "writable_table" => {
+                if tokens.len() != 5 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!(
+                            "line {line_no}: expected `@pre writable_table <ptr_arg> <cap_arg> <stride> <max_cap>`"
+                        ),
+                    ));
+                }
+                let ptr_arg = parse_arg_idx(tokens[1])?;
+                let cap_arg = parse_arg_idx(tokens[2])?;
+                let elem_stride = parse_sw_u64_imm(tokens[3], line_no)?;
+                let max_cap = parse_sw_u64_imm(tokens[4], line_no)?;
+                let ext = WritableTableExtent {
+                    ptr_arg,
+                    cap_arg,
+                    elem_stride,
+                    max_cap,
+                };
+                let _ = ext.stride_shift()?;
+                entry_pre.writable_tables.push(ext);
+            }
+            "arg_bounds" | "arg_bound" => {
+                if tokens.len() != 4 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: expected `@pre arg_bounds <arg_idx> <lo> <hi>`"),
+                    ));
+                }
+                let a = parse_arg_idx(tokens[1])?;
+                let lo = parse_sw_u64_imm(tokens[2], line_no)?;
+                let hi = parse_sw_u64_imm(tokens[3], line_no)?;
+                if lo > hi {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: arg_bounds lo ({lo}) > hi ({hi})"),
+                    ));
+                }
+                entry_pre.arg_bounds.push((a, lo, hi));
+            }
+            "has_world_token" => {
+                if tokens.len() != 2 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: expected `@pre has_world_token <true|false>`"),
+                    ));
+                }
+                entry_pre.has_world_token = match tokens[1] {
+                    "true" => true,
+                    "false" => false,
+                    other => {
+                        return Err(CallError::new(
+                            "E_SW_PARSE",
+                            format!("line {line_no}: expected true|false, got `{other}`"),
+                        ));
+                    }
+                };
+            }
+            other => {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: unsupported `@pre` directive `{other}`"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_program(mut self) -> Result<ParsedLinkProgram<'a>, CallError> {
+        let mut entry_pre = StoreWorldEntryPre::default();
+        while let Some((line_no, line)) = self.lines.get(self.pos).cloned() {
+            if let Some(rest) = line.strip_prefix("@pre ") {
+                Self::parse_pre_directive(&mut entry_pre, rest.trim(), line_no)?;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.entry_pre = entry_pre.clone();
+
+        let (line_no, header) = self
+            .lines
+            .get(self.pos)
+            .cloned()
+            .ok_or_else(|| CallError::new("E_SW_PARSE", "empty StoreWorld .nssa source"))?;
+        self.pos += 1;
+
+        let rest = header.strip_prefix("fn ").ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `fn <name>(...) -> i64 {{`"),
+            )
+        })?;
+        let open_paren = rest.find('(').ok_or_else(|| {
+            CallError::new("E_SW_PARSE", format!("line {line_no}: missing `(` in fn header"))
+        })?;
+        let close_paren = rest.find(')').ok_or_else(|| {
+            CallError::new("E_SW_PARSE", format!("line {line_no}: missing `)` in fn header"))
+        })?;
+        if close_paren < open_paren {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: malformed parameter list in fn header"),
+            ));
+        }
+        let fn_name = validate_sw_ident(&rest[..open_paren], line_no)?;
+        let after_paren = rest[close_paren + 1..].trim();
+        let ret_part = after_paren.strip_suffix('{').ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: function header must end with `{{`"),
+            )
+        })?;
+        let ret_ty = ret_part
+            .trim()
+            .strip_prefix("->")
+            .map(str::trim)
+            .ok_or_else(|| {
+                CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: function header must specify `-> i64 {{`"),
+                )
+            })?;
+        if ret_ty != "i64" {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: StoreWorld functions must return `i64`, got `{ret_ty}`"),
+            ));
+        }
+
+        let params_str = rest[open_paren + 1..close_paren].trim();
+        if params_str.is_empty() {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: function must declare 1..4 parameters"),
+            ));
+        }
+        let mut arity = 0usize;
+        for (slot_idx, raw_param) in params_str.split(',').enumerate() {
+            if slot_idx >= 4 {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: System V ABI supports at most 4 parameters"),
+                ));
+            }
+            arity = slot_idx + 1;
+            let p = raw_param.trim();
+            let name = if let Some(v) = p.strip_prefix("buf.u8 ") {
+                v.trim()
+            } else if let Some(v) = p.strip_prefix("buf ") {
+                v.trim()
+            } else if let Some((v, ty)) = p.split_once(':') {
+                let ty = ty.trim();
+                if ty != "i64" {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: unsupported parameter type `{ty}`"),
+                    ));
+                }
+                v.trim()
+            } else {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: invalid parameter syntax `{p}`"),
+                ));
+            };
+            let vname = validate_sw_var(name, line_no)?;
+            if self.slots.insert(vname.clone(), slot_idx).is_some() {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: duplicate parameter `{vname}`"),
+                ));
+            }
+            self.defined.insert(vname);
+        }
+
+        let (stmts, ret_opt) = self.parse_block(true)?;
+        if let Some((trail_line, trailing)) = self.lines.get(self.pos) {
+            return Err(CallError::new(
+                "E_SW_TRAILING_SOURCE",
+                format!(
+                    "line {trail_line}: unexpected trailing source after top-level `}}`: `{trailing}`"
+                ),
+            ));
+        }
+        let ret_slot = ret_opt.ok_or_else(|| {
+            CallError::new("E_SW_PARSE", "function body missing terminal `ret <operand>`")
+        })?;
+
+        let num_slots = self.next_slot.max(4);
+        if num_slots > MAX_SW_SLOTS {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("function uses {num_slots} slots (exceeds cap {MAX_SW_SLOTS})"),
+            ));
+        }
+        let frame_bytes = num_slots
+            .checked_mul(8)
+            .map(|b| b.div_ceil(16) * 16)
+            .ok_or_else(|| CallError::new("E_SW_PARSE", "frame_bytes overflow"))?;
+        let body = seq_sw_stmts(stmts);
+        let ssa_blake3 = compute_link_input_ssa_blake3(&LinkHashInput {
+            arity,
+            num_slots,
+            frame_bytes,
+            ret_slot,
+            body: &body,
+            entry_pre: &entry_pre,
+            builtin_callees: &self.builtin_callees,
+            sw_link_entries: &self.sw_link_entries,
+        })?;
+
+        Ok(ParsedLinkProgram {
+            fn_name,
+            arity,
+            num_slots,
+            frame_bytes,
+            ret_slot,
+            body,
+            entry_pre,
+            builtin_callees: self.builtin_callees,
+            sw_link_entries: self.sw_link_entries,
+            ssa_blake3,
+        })
+    }
+
+    fn parse_block(
+        &mut self,
+        is_top_level: bool,
+    ) -> Result<(Vec<StoreWorldStmt>, Option<usize>), CallError> {
+        let mut stmts = Vec::new();
+        let mut ret_slot: Option<usize> = None;
+
+        while self.pos < self.lines.len() {
+            let (line_no, line) = self.lines[self.pos].clone();
+            self.pos += 1;
+
+            if line == "}" {
+                return Ok((stmts, ret_slot));
+            }
+            if line.starts_with("} else") {
+                if is_top_level {
+                    return Err(CallError::new(
+                        "E_SW_TRAILING_SOURCE",
+                        format!(
+                            "line {line_no}: unexpected trailing source after top-level `}}`: `{line}`"
+                        ),
+                    ));
+                }
+                self.pos -= 1;
+                return Ok((stmts, ret_slot));
+            }
+            if line.starts_with('}') {
+                if is_top_level {
+                    return Err(CallError::new(
+                        "E_SW_TRAILING_SOURCE",
+                        format!(
+                            "line {line_no}: unexpected trailing source after top-level `}}`: `{line}`"
+                        ),
+                    ));
+                }
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: unexpected tokens after `}}`: `{line}`"),
+                ));
+            }
+
+            if is_top_level && ret_slot.is_some() {
+                return Err(CallError::new(
+                    "E_SW_UNREACHABLE_AFTER_RET",
+                    format!(
+                        "line {line_no}: statement `{line}` after terminal `ret` is unreachable"
+                    ),
+                ));
+            }
+
+            if let Some(arg) = line.strip_prefix("ret ") {
+                if !is_top_level {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: `ret` is only permitted at function top level"),
+                    ));
+                }
+                let s = self.resolve_operand(arg, line_no, &mut stmts)?;
+                ret_slot = Some(s);
+                continue;
+            }
+            if line == "ret" {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: `ret` requires a return operand"),
+                ));
+            }
+
+            if let Some(rest) = line.strip_prefix("if ") {
+                let stmt = self.parse_if_stmt(rest, line_no, &mut stmts)?;
+                stmts.push(stmt);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("for ") {
+                let stmt = self.parse_for_stmt(rest, line_no, &mut stmts)?;
+                stmts.push(stmt);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("buf.store_be.") {
+                self.parse_buf_store(true, rest, line_no, &mut stmts)?;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("buf.store.") {
+                self.parse_buf_store(false, rest, line_no, &mut stmts)?;
+                continue;
+            }
+
+            let assign_line = line
+                .strip_prefix("let mut ")
+                .or_else(|| line.strip_prefix("set "))
+                .unwrap_or(&line);
+            if let Some((lhs_raw, rhs_raw)) = assign_line.split_once('=') {
+                self.parse_assignment(lhs_raw.trim(), rhs_raw.trim(), line_no, &mut stmts)?;
+                continue;
+            }
+
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: unrecognized statement `{line}`"),
+            ));
+        }
+
+        Err(CallError::new("E_SW_PARSE", "unexpected EOF before closing `}`"))
+    }
+
+    fn parse_assignment(
+        &mut self,
+        lhs: &str,
+        rhs: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<(), CallError> {
+        if let Some(rest) = rhs.strip_prefix("call_sw ") {
+            let stmt = self.parse_call_sw_rhs(lhs, rest.trim(), line_no, stmts)?;
+            stmts.push(stmt);
+            return Ok(());
+        }
+        if let Some(rest) = rhs.strip_prefix("call ") {
+            let stmt = self.parse_call_rhs(lhs, rest.trim(), line_no, stmts)?;
+            stmts.push(stmt);
+            return Ok(());
+        }
+        if let Some(rest) = rhs.strip_prefix("buf.load_be.") {
+            return self.parse_buf_load(true, lhs, rest, line_no, stmts);
+        }
+        if let Some(rest) = rhs.strip_prefix("buf.load.") {
+            return self.parse_buf_load(false, lhs, rest, line_no, stmts);
+        }
+        if let Some(rest) = rhs.strip_prefix("i64.") {
+            return self.parse_i64_binop(lhs, rest, line_no, stmts);
+        }
+        if let Some(imm_str) = rhs.strip_prefix("const ") {
+            let imm = parse_sw_u64_imm(imm_str.trim(), line_no)?;
+            let dst = self.define_var(lhs, line_no)?;
+            stmts.push(StoreWorldStmt::SetConst { dst, imm });
+            return Ok(());
+        }
+        if let Some(src_str) = rhs.strip_prefix("copy ") {
+            let src = self.lookup_var(src_str.trim(), line_no)?;
+            let dst = self.define_var(lhs, line_no)?;
+            stmts.push(StoreWorldStmt::Copy { dst, src });
+            return Ok(());
+        }
+        if rhs.starts_with('%') {
+            let src = self.lookup_var(rhs, line_no)?;
+            let dst = self.define_var(lhs, line_no)?;
+            stmts.push(StoreWorldStmt::Copy { dst, src });
+            return Ok(());
+        }
+        let imm = parse_sw_u64_imm(rhs, line_no)?;
+        let dst = self.define_var(lhs, line_no)?;
+        stmts.push(StoreWorldStmt::SetConst { dst, imm });
+        Ok(())
+    }
+
+    fn parse_call_rhs(
+        &mut self,
+        lhs: &str,
+        call_expr: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<StoreWorldStmt, CallError> {
+        let open = call_expr.find('(').ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `(` in call `{call_expr}`"),
+            )
+        })?;
+        let close = call_expr.rfind(')').ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `)` in call `{call_expr}`"),
+            )
+        })?;
+        if close < open || !call_expr[close + 1..].trim().is_empty() {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: malformed call expression `{call_expr}`"),
+            ));
+        }
+        let target = call_expr[..open].trim();
+        let (_, hash_selector) = target.split_once('#').ok_or_else(|| {
+            CallError::new(
+                "E_CALL_UNKNOWN_HASH",
+                format!(
+                    "line {line_no}: call target `{target}` missing mandatory `#<blake3>` hash binding"
+                ),
+            )
+        })?;
+        let args_str = call_expr[open + 1..close].trim();
+        let mut arg_slots = Vec::new();
+        if !args_str.is_empty() {
+            for raw_arg in args_str.split(',') {
+                arg_slots.push(self.resolve_operand(raw_arg.trim(), line_no, stmts)?);
+            }
+        }
+        if arg_slots.len() > 4 {
+            return Err(CallError::new(
+                "E_CALL_ARITY_MISMATCH",
+                format!(
+                    "line {line_no}: call passes {} args (System V ABI max is 4)",
+                    arg_slots.len()
+                ),
+            ));
+        }
+        let (callee_idx, callee_hash) =
+            self.resolve_builtin_callee(hash_selector.trim(), arg_slots.len())?;
+        let dst = self.define_var(lhs, line_no)?;
+        Ok(StoreWorldStmt::Call {
+            dst,
+            callee_idx,
+            callee_hash,
+            args: arg_slots,
+        })
+    }
+
+    fn parse_call_sw_rhs(
+        &mut self,
+        lhs: &str,
+        call_expr: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<StoreWorldStmt, CallError> {
+        let open = call_expr.find('(').ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `(` in call_sw `{call_expr}`"),
+            )
+        })?;
+        let close = call_expr.rfind(')').ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `)` in call_sw `{call_expr}`"),
+            )
+        })?;
+        if close < open || !call_expr[close + 1..].trim().is_empty() {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: malformed call_sw expression `{call_expr}`"),
+            ));
+        }
+        let target = call_expr[..open].trim();
+        let (_, hash_selector) = target.split_once('#').ok_or_else(|| {
+            CallError::new(
+                "E_OS_INVALID_IMPORT_SELECTOR",
+                format!(
+                    "line {line_no}: call_sw target `{target}` missing mandatory `#<blake3>` hash binding"
+                ),
+            )
+        })?;
+        let args_str = call_expr[open + 1..close].trim();
+        let mut arg_slots = Vec::new();
+        if !args_str.is_empty() {
+            for raw_arg in args_str.split(',') {
+                arg_slots.push(self.resolve_operand(raw_arg.trim(), line_no, stmts)?);
+            }
+        }
+        if arg_slots.is_empty() || arg_slots.len() > 4 {
+            return Err(CallError::new(
+                "E_SW_CALLEE_ARITY_MISMATCH",
+                format!(
+                    "line {line_no}: call_sw passes {} args (System V ABI requires 1..=4)",
+                    arg_slots.len()
+                ),
+            ));
+        }
+        let (callee_idx, callee_hash) =
+            self.resolve_sw_link_callee(hash_selector.trim(), arg_slots.len(), line_no)?;
+        let dst = self.define_var(lhs, line_no)?;
+        Ok(StoreWorldStmt::CallSW {
+            dst,
+            callee_idx,
+            callee_hash,
+            args: arg_slots,
+        })
+    }
+
+    fn parse_buf_load(
+        &mut self,
+        is_be: bool,
+        lhs: &str,
+        rest: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<(), CallError> {
+        let (rc, rest) = if let Some(after_vol) = rest.strip_prefix("volatile.") {
+            (MemRegionClass::MmioVolatile, after_vol)
+        } else {
+            (MemRegionClass::Ram, rest)
+        };
+        let (width_tok, ops) = rest.split_once(char::is_whitespace).ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid load syntax `{rest}`"),
+            )
+        })?;
+        let width = match width_tok.trim() {
+            "u8" => LoadWidth::U8,
+            "u16" => LoadWidth::U16,
+            "u32" => LoadWidth::U32,
+            "u64" => LoadWidth::U64,
+            other => {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: unsupported load width `{other}`"),
+                ));
+            }
+        };
+        let parts: Vec<&str> = ops.split(',').collect();
+        if parts.len() != 2 {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: buf.load expects `<base>, <idx>`"),
+            ));
+        }
+        let base = self.resolve_operand(parts[0], line_no, stmts)?;
+        let idx = self.resolve_operand(parts[1], line_no, stmts)?;
+        let dst = self.define_var(lhs, line_no)?;
+        if is_be {
+            stmts.push(StoreWorldStmt::LoadBE {
+                rc,
+                width,
+                dst,
+                base,
+                idx,
+            });
+        } else {
+            stmts.push(StoreWorldStmt::Load {
+                rc,
+                width,
+                dst,
+                base,
+                idx,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_buf_store(
+        &mut self,
+        is_be: bool,
+        rest: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<(), CallError> {
+        let (rc, rest) = if let Some(after_vol) = rest.strip_prefix("volatile.") {
+            (MemRegionClass::MmioVolatile, after_vol)
+        } else {
+            (MemRegionClass::Ram, rest)
+        };
+        let (width_tok, ops) = rest.split_once(char::is_whitespace).ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid store syntax `{rest}`"),
+            )
+        })?;
+        let width = match width_tok.trim() {
+            "u8" => StoreWidth::U8,
+            "u16" => StoreWidth::U16,
+            "u32" => StoreWidth::U32,
+            "u64" => StoreWidth::U64,
+            other => {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: unsupported store width `{other}`"),
+                ));
+            }
+        };
+        let parts: Vec<&str> = ops.split(',').collect();
+        if parts.len() != 3 {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: buf.store expects `<base>, <idx>, <val>`"),
+            ));
+        }
+        let base = self.resolve_operand(parts[0], line_no, stmts)?;
+        let idx = self.resolve_operand(parts[1], line_no, stmts)?;
+        let val = self.resolve_operand(parts[2], line_no, stmts)?;
+        if is_be {
+            stmts.push(StoreWorldStmt::StoreBE {
+                rc,
+                width,
+                base,
+                idx,
+                val,
+            });
+        } else {
+            stmts.push(StoreWorldStmt::Store {
+                rc,
+                width,
+                base,
+                idx,
+                val,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_i64_binop(
+        &mut self,
+        lhs_var: &str,
+        rest: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<(), CallError> {
+        let (op_name, ops) = rest.split_once(char::is_whitespace).ok_or_else(|| {
+            CallError::new("E_SW_PARSE", format!("line {line_no}: invalid `i64.{rest}`"))
+        })?;
+        let parts: Vec<&str> = ops.split(',').collect();
+        if parts.len() != 2 {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: `i64.{op_name}` expects two comma-separated operands"),
+            ));
+        }
+        let lhs = self.resolve_operand(parts[0], line_no, stmts)?;
+        let rhs = self.resolve_operand(parts[1], line_no, stmts)?;
+        let (op, a, b) = match op_name.trim() {
+            "add" => (ScalarBinOp::Add, lhs, rhs),
+            "sub" => (ScalarBinOp::Sub, lhs, rhs),
+            "mul" => (ScalarBinOp::Mul, lhs, rhs),
+            "and" => (ScalarBinOp::Band, lhs, rhs),
+            "or" => (ScalarBinOp::Bor, lhs, rhs),
+            "xor" => (ScalarBinOp::Bxor, lhs, rhs),
+            "shl" => (ScalarBinOp::Shl, lhs, rhs),
+            "shr" => (ScalarBinOp::Shr, lhs, rhs),
+            "eq" => (ScalarBinOp::Eq, lhs, rhs),
+            "ne" => (ScalarBinOp::Ne, lhs, rhs),
+            "ult" => (ScalarBinOp::Ult, lhs, rhs),
+            "ule" => (ScalarBinOp::Ule, lhs, rhs),
+            "ugt" => (ScalarBinOp::Ult, rhs, lhs),
+            "uge" => (ScalarBinOp::Ule, rhs, lhs),
+            "lt" | "slt" => (ScalarBinOp::Slt, lhs, rhs),
+            "le" | "sle" => (ScalarBinOp::Sle, lhs, rhs),
+            "gt" | "sgt" => (ScalarBinOp::Slt, rhs, lhs),
+            "ge" | "sge" => (ScalarBinOp::Sle, rhs, lhs),
+            other => {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: unsupported binary op `i64.{other}`"),
+                ));
+            }
+        };
+        let dst = self.define_var(lhs_var, line_no)?;
+        stmts.push(StoreWorldStmt::BinOp {
+            op,
+            dst,
+            lhs: a,
+            rhs: b,
+        });
+        Ok(())
+    }
+
+    fn parse_if_stmt(
+        &mut self,
+        rest: &str,
+        line_no: usize,
+        outer_stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<StoreWorldStmt, CallError> {
+        if self.nesting_depth >= MAX_SW_NESTING_DEPTH {
+            return Err(CallError::new(
+                "E_SW_NESTING_TOO_DEEP",
+                format!(
+                    "line {line_no}: control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}"
+                ),
+            ));
+        }
+        let cond_str = rest
+            .strip_suffix('{')
+            .ok_or_else(|| {
+                CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: `if` header must end with `{{`"),
+                )
+            })?
+            .trim();
+        let cond = self.resolve_operand(cond_str, line_no, outer_stmts)?;
+        let pre_defined = self.defined.clone();
+        self.nesting_depth += 1;
+        let (then_stmts, _) = match self.parse_block(false) {
+            Ok(v) => v,
+            Err(e) => {
+                self.nesting_depth -= 1;
+                return Err(e);
+            }
+        };
+        let then_defined = self.defined.clone();
+        let else_body = if let Some((_, next_line)) = self.lines.get(self.pos) {
+            if next_line == "} else {" {
+                self.pos += 1;
+                self.defined = pre_defined.clone();
+                let (else_stmts, _) = match self.parse_block(false) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.nesting_depth -= 1;
+                        return Err(e);
+                    }
+                };
+                let else_defined = self.defined.clone();
+                self.defined = then_defined
+                    .intersection(&else_defined)
+                    .cloned()
+                    .collect();
+                seq_sw_stmts(else_stmts)
+            } else {
+                self.defined = pre_defined;
+                StoreWorldStmt::Nop
+            }
+        } else {
+            self.defined = pre_defined;
+            StoreWorldStmt::Nop
+        };
+        self.nesting_depth -= 1;
+        Ok(StoreWorldStmt::IfNz {
+            cond,
+            then_body: Box::new(seq_sw_stmts(then_stmts)),
+            else_body: Box::new(else_body),
+        })
+    }
+
+    fn parse_for_stmt(
+        &mut self,
+        rest: &str,
+        line_no: usize,
+        outer_stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<StoreWorldStmt, CallError> {
+        if self.nesting_depth >= MAX_SW_NESTING_DEPTH {
+            return Err(CallError::new(
+                "E_SW_NESTING_TOO_DEEP",
+                format!(
+                    "line {line_no}: control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}"
+                ),
+            ));
+        }
+        let header = rest
+            .strip_suffix('{')
+            .ok_or_else(|| {
+                CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: `for` header must end with `{{`"),
+                )
+            })?
+            .trim();
+        let (iter_raw, range_raw) = header.split_once(" in ").ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `for %i in 0..<count> {{`"),
+            )
+        })?;
+        let count_tok = range_raw.trim().strip_prefix("0..").ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: `for` range must start with `0..`, got `{range_raw}`"),
+            )
+        })?;
+        let count_slot = self.resolve_operand(count_tok.trim(), line_no, outer_stmts)?;
+        let pre_defined = self.defined.clone();
+        let iter_slot = self.define_var(iter_raw.trim(), line_no)?;
+        if iter_slot == count_slot {
+            self.defined = pre_defined;
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: `for` iterator slot must differ from count slot"),
+            ));
+        }
+        self.nesting_depth += 1;
+        let body_res = self.parse_block(false);
+        self.nesting_depth -= 1;
+        let (body_stmts, _) = body_res?;
+        self.defined = pre_defined;
+        Ok(StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body: Box::new(seq_sw_stmts(body_stmts)),
+        })
+    }
+}
+
 /// Compile and link ANY valid consumer-authored `StoreWorld` `.nssa` program (including `call_sw`
-/// invocations of certified mutable `StoreWorld` callees from `sw_store`) into a standalone
-/// `-nostdlib` PIC ELF64 `.so` + strictly data-only `StoreWorldWitness` (zero Lean emission!).
+/// invocations resolved strictly via untrusted [`SwLinkInputTable`] — ZERO proof digests, ZERO
+/// `StoreWorldCalleeRecord` construction, ZERO `independent_kernel_verified` flags!).
+pub fn compile_store_world_ssa_with_link_inputs(
+    ssa_src: &str,
+    fn_name_override: Option<&str>,
+    link_table: &SwLinkInputTable,
+) -> Result<StoreWorldCompiledOutput, CallError> {
+    if ssa_src.len() > MAX_STORE_WORLD_SSA_BYTES {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!(
+                "StoreWorld .nssa source size {} exceeds limit {}",
+                ssa_src.len(),
+                MAX_STORE_WORLD_SSA_BYTES
+            ),
+        ));
+    }
+    link_table.verify_recursive_dependencies()?;
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let parsed = LinkInputSwParser::new(ssa_src, &reg, link_table).parse_program()?;
+    let fn_name = match fn_name_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.to_string(),
+        None => parsed.fn_name.clone(),
+    };
+
+    let total_callees = parsed.builtin_callees.len() + parsed.sw_link_entries.len();
+    enum OrderedLinkCallee<'a> {
+        Builtin(&'a ResolvedCallee),
+        Sw(&'a LinkResolvedSwEntry<'a>),
+    }
+    let mut ordered: Vec<(usize, OrderedLinkCallee<'_>)> = Vec::with_capacity(total_callees);
+    for c in &parsed.builtin_callees {
+        ordered.push((c.callee_idx, OrderedLinkCallee::Builtin(c)));
+    }
+    for e in &parsed.sw_link_entries {
+        ordered.push((e.callee_idx, OrderedLinkCallee::Sw(e)));
+    }
+    ordered.sort_by_key(|&(idx, _)| idx);
+
+    let caller_len = PROLOGUE_LEN + sw_stmt_encoded_len(&parsed.body) + EPILOGUE_LEN;
+    let mut cursor = align_up_16(caller_len);
+    let mut witness_callees = Vec::with_capacity(total_callees);
+    let mut expected_call_hashes = Vec::with_capacity(total_callees);
+    let mut callee_text_blobs = Vec::with_capacity(total_callees);
+
+    for (idx, (entry_idx, entry)) in ordered.into_iter().enumerate() {
+        if entry_idx != idx {
+            return Err(CallError::new(
+                "E_STORE_WORLD_EMIT",
+                format!("non-contiguous unified callee index {entry_idx} (expected {idx})"),
+            ));
+        }
+        match entry {
+            OrderedLinkCallee::Builtin(c) => {
+                let rec = reg.find_by_name(&c.canonical_name).ok_or_else(|| {
+                    CallError::new(
+                        "E_STORE_WORLD_UNKNOWN_CALLEE",
+                        format!("builtin callee `{}` not found in registry", c.canonical_name),
+                    )
+                })?;
+                CalleeRegistry::verify_record_integrity(rec)?;
+                witness_callees.push(StoreWorldCalleeWitness {
+                    callee_idx: idx,
+                    name: rec.canonical_name.clone(),
+                    ssa_blake3: rec.ssa_blake3.clone(),
+                    raw_text_blake3: rec.raw_text_blake3.clone(),
+                    text_blake3: rec.text_blake3.clone(),
+                    target_offset: cursor,
+                    byte_len: rec.text_bytes.len(),
+                    arity: rec.arity,
+                    static_stack_bytes: rec.static_stack_bytes,
+                });
+                expected_call_hashes.push(rec.raw_text_blake3.clone());
+                callee_text_blobs.push(rec.text_bytes.clone());
+                cursor = align_up_16(cursor + rec.text_bytes.len());
+            }
+            OrderedLinkCallee::Sw(sw) => {
+                sw.input.verify_link_integrity()?;
+                witness_callees.push(StoreWorldCalleeWitness {
+                    callee_idx: idx,
+                    name: sw.input.canonical_name.clone(),
+                    ssa_blake3: sw.input.ssa_blake3.as_str().to_string(),
+                    raw_text_blake3: sw.input.raw_text_blake3.as_str().to_string(),
+                    text_blake3: sw.input.text_blake3.as_str().to_string(),
+                    target_offset: cursor,
+                    byte_len: sw.input.text_bytes.len(),
+                    arity: sw.input.arity,
+                    static_stack_bytes: sw.input.static_stack_bytes,
+                });
+                expected_call_hashes.push(sw.expected_call_hash.as_str().to_string());
+                callee_text_blobs.push(sw.input.text_bytes.clone());
+                cursor = align_up_16(cursor + sw.input.text_bytes.len());
+            }
+        }
+    }
+
+    let _ = parsed.entry_pre;
+    let _ = parsed.arity;
+    emit_linked_store_world_artifact(EmitLinkedStoreWorldInput {
+        program: &format!("ssa:{}", parsed.fn_name),
+        fn_name: &fn_name,
+        ssa_blake3: Some(parsed.ssa_blake3),
+        num_slots: parsed.num_slots,
+        frame_bytes: parsed.frame_bytes,
+        ret_slot: parsed.ret_slot,
+        body: &parsed.body,
+        caller_len,
+        cursor,
+        witness_callees,
+        expected_call_hashes,
+        callee_text_blobs,
+    })
+}
+
+/// Compile and link an already-parsed [`StoreWorldSsaProgram`] (including v2 `ExactImportCatalog`
+/// `sw_imports` or legacy v1 `sw_callees`) strictly via untrusted [`SwLinkInputTable`].
+pub fn compile_parsed_store_world_with_link_inputs(
+    parsed: &StoreWorldSsaProgram,
+    fn_name_override: Option<&str>,
+    link_table: &SwLinkInputTable,
+) -> Result<StoreWorldCompiledOutput, CallError> {
+    link_table.verify_recursive_dependencies()?;
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let fn_name = match fn_name_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.to_string(),
+        None => parsed.fn_name().to_string(),
+    };
+    let resolved_sw = link_table.resolve_for_program(parsed)?;
+    let use_v2_imports = !parsed.sw_imports().is_empty();
+
+    enum OrderedParsedCallee<'a> {
+        Builtin(&'a ResolvedCallee),
+        Sw(&'a SwLinkCalleeInput, String),
+    }
+
+    let mut ordered: Vec<(usize, OrderedParsedCallee<'_>)> =
+        Vec::with_capacity(parsed.callees().len() + resolved_sw.len());
+    for c in parsed.callees() {
+        ordered.push((c.callee_idx, OrderedParsedCallee::Builtin(c)));
+    }
+    for (idx, inp) in resolved_sw {
+        let expected_hash = if use_v2_imports {
+            let imp = parsed
+                .sw_imports()
+                .iter()
+                .find(|i| i.callee_idx == idx)
+                .ok_or_else(|| {
+                    CallError::new(
+                        "E_STORE_WORLD_UNKNOWN_CALLEE",
+                        format!("missing sw_import metadata for callee_idx {idx}"),
+                    )
+                })?;
+            imp.import_id_hex.as_str().to_string()
+        } else {
+            inp.raw_text_blake3.as_str().to_string()
+        };
+        ordered.push((idx, OrderedParsedCallee::Sw(inp, expected_hash)));
+    }
+    ordered.sort_by_key(|&(idx, _)| idx);
+
+    let caller_len = PROLOGUE_LEN + sw_stmt_encoded_len(parsed.body()) + EPILOGUE_LEN;
+    let mut cursor = align_up_16(caller_len);
+    let mut witness_callees = Vec::with_capacity(ordered.len());
+    let mut expected_call_hashes = Vec::with_capacity(ordered.len());
+    let mut callee_text_blobs = Vec::with_capacity(ordered.len());
+
+    for (idx, (entry_idx, entry)) in ordered.into_iter().enumerate() {
+        if entry_idx != idx {
+            return Err(CallError::new(
+                "E_STORE_WORLD_EMIT",
+                format!("non-contiguous unified callee index {entry_idx} (expected {idx})"),
+            ));
+        }
+        match entry {
+            OrderedParsedCallee::Builtin(c) => {
+                let rec = reg.find_by_name(&c.canonical_name).ok_or_else(|| {
+                    CallError::new(
+                        "E_STORE_WORLD_UNKNOWN_CALLEE",
+                        format!("builtin callee `{}` not found in registry", c.canonical_name),
+                    )
+                })?;
+                CalleeRegistry::verify_record_integrity(rec)?;
+                witness_callees.push(StoreWorldCalleeWitness {
+                    callee_idx: idx,
+                    name: rec.canonical_name.clone(),
+                    ssa_blake3: rec.ssa_blake3.clone(),
+                    raw_text_blake3: rec.raw_text_blake3.clone(),
+                    text_blake3: rec.text_blake3.clone(),
+                    target_offset: cursor,
+                    byte_len: rec.text_bytes.len(),
+                    arity: rec.arity,
+                    static_stack_bytes: rec.static_stack_bytes,
+                });
+                expected_call_hashes.push(rec.raw_text_blake3.clone());
+                callee_text_blobs.push(rec.text_bytes.clone());
+                cursor = align_up_16(cursor + rec.text_bytes.len());
+            }
+            OrderedParsedCallee::Sw(inp, expected_hash) => {
+                inp.verify_link_integrity()?;
+                witness_callees.push(StoreWorldCalleeWitness {
+                    callee_idx: idx,
+                    name: inp.canonical_name.clone(),
+                    ssa_blake3: inp.ssa_blake3.as_str().to_string(),
+                    raw_text_blake3: inp.raw_text_blake3.as_str().to_string(),
+                    text_blake3: inp.text_blake3.as_str().to_string(),
+                    target_offset: cursor,
+                    byte_len: inp.text_bytes.len(),
+                    arity: inp.arity,
+                    static_stack_bytes: inp.static_stack_bytes,
+                });
+                expected_call_hashes.push(expected_hash);
+                callee_text_blobs.push(inp.text_bytes.clone());
+                cursor = align_up_16(cursor + inp.text_bytes.len());
+            }
+        }
+    }
+
+    emit_linked_store_world_artifact(EmitLinkedStoreWorldInput {
+        program: &format!("ssa:{}", parsed.fn_name()),
+        fn_name: &fn_name,
+        ssa_blake3: Some(parsed.ssa_blake3().to_string()),
+        num_slots: parsed.num_slots(),
+        frame_bytes: parsed.frame_bytes(),
+        ret_slot: parsed.ret_slot(),
+        body: parsed.body(),
+        caller_len,
+        cursor,
+        witness_callees,
+        expected_call_hashes,
+        callee_text_blobs,
+    })
+}
+
+/// Compile and link ANY valid consumer-authored `StoreWorld` `.nssa` program (including legacy
+/// `call_sw` invocations projected one-way from a [`StoreWorldCalleeStore`] into untrusted
+/// [`SwLinkInputTable`] link material) into a standalone `-nostdlib` PIC ELF64 `.so` + strictly
+/// data-only `StoreWorldWitness` (zero Lean emission!).
 pub fn compile_store_world_ssa_with_sw_store(
     ssa_src: &str,
     fn_name_override: Option<&str>,
@@ -1286,11 +3002,11 @@ pub fn compile_store_world_ssa_with_sw_store(
 ) -> Result<StoreWorldCompiledOutput, CallError> {
     let reg = CalleeRegistry::with_builtin_proved_kernels();
     let parsed: StoreWorldSsaProgram = parse_store_world_ssa_with_sw_store(ssa_src, &reg, sw_store)?;
-    let fn_name = match fn_name_override.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(custom) => custom.to_string(),
-        None => parsed.fn_name().to_string(),
+    let link_table = match sw_store {
+        Some(store) => SwLinkInputTable::from_certified_store(store)?,
+        None => SwLinkInputTable::new(),
     };
-    compile_and_link_parsed_store_world(&parsed, &fn_name, &reg, sw_store)
+    compile_parsed_store_world_with_link_inputs(&parsed, fn_name_override, &link_table)
 }
 
 /// Compile and link ANY valid consumer-authored `StoreWorld` `.nssa` program into a standalone
@@ -1299,7 +3015,8 @@ pub fn compile_store_world_ssa_to_linked_elf(
     ssa_src: &str,
     fn_name_override: Option<&str>,
 ) -> Result<StoreWorldCompiledOutput, CallError> {
-    compile_store_world_ssa_with_sw_store(ssa_src, fn_name_override, None)
+    let empty = SwLinkInputTable::new();
+    compile_store_world_ssa_with_link_inputs(ssa_src, fn_name_override, &empty)
 }
 
 fn sw_max_callee_call_stack_witness(
@@ -1333,105 +3050,6 @@ fn sw_max_callee_call_stack_witness(
     }
 }
 
-fn compile_and_link_parsed_store_world(
-    parsed: &StoreWorldSsaProgram,
-    fn_name: &str,
-    reg: &CalleeRegistry,
-    sw_store: Option<&StoreWorldCalleeStore>,
-) -> Result<CompiledStoreWorldArtifact, CallError> {
-    let unified = parsed.unified_link_callees();
-    let caller_len = PROLOGUE_LEN + sw_stmt_encoded_len(parsed.body()) + EPILOGUE_LEN;
-    let mut cursor = align_up_16(caller_len);
-    let mut witness_callees = Vec::with_capacity(unified.len());
-    let mut callee_text_blobs = Vec::with_capacity(unified.len());
-
-    for (idx, entry) in unified.iter().enumerate() {
-        if entry.callee_idx() != idx {
-            return Err(CallError::new(
-                "E_STORE_WORLD_EMIT",
-                format!(
-                    "non-contiguous unified callee index {} (expected {idx})",
-                    entry.callee_idx()
-                ),
-            ));
-        }
-        match entry {
-            UnifiedStoreWorldCallee::Builtin(c) => {
-                let rec = reg.find_by_name(&c.canonical_name).ok_or_else(|| {
-                    CallError::new(
-                        "E_STORE_WORLD_UNKNOWN_CALLEE",
-                        format!("builtin callee `{}` not found in registry", c.canonical_name),
-                    )
-                })?;
-                CalleeRegistry::verify_record_integrity(rec)?;
-                witness_callees.push(StoreWorldCalleeWitness {
-                    callee_idx: idx,
-                    name: rec.canonical_name.clone(),
-                    ssa_blake3: rec.ssa_blake3.clone(),
-                    raw_text_blake3: rec.raw_text_blake3.clone(),
-                    text_blake3: rec.text_blake3.clone(),
-                    target_offset: cursor,
-                    byte_len: rec.text_bytes.len(),
-                    arity: rec.arity,
-                    static_stack_bytes: rec.static_stack_bytes,
-                });
-                callee_text_blobs.push(rec.text_bytes.clone());
-                cursor = align_up_16(cursor + rec.text_bytes.len());
-            }
-            UnifiedStoreWorldCallee::StoreWorld(sw) => {
-                let store = sw_store.ok_or_else(|| {
-                    CallError::new(
-                        "E_STORE_WORLD_UNKNOWN_CALLEE",
-                        format!(
-                            "StoreWorld callee `{}` requires --callee-store",
-                            sw.canonical_name
-                        ),
-                    )
-                })?;
-                let rec = store
-                    .find_by_ssa_and_raw_hash(sw.ssa_blake3.as_str(), sw.raw_text_blake3.as_str())
-                    .ok_or_else(|| {
-                        CallError::new(
-                            "E_STORE_WORLD_UNKNOWN_CALLEE",
-                            format!(
-                                "StoreWorld callee `{}` (ssa={}, raw={}) missing from callee store",
-                                sw.canonical_name, sw.ssa_blake3, sw.raw_text_blake3
-                            ),
-                        )
-                    })?;
-                StoreWorldCalleeStore::verify_record_integrity(rec)?;
-                witness_callees.push(StoreWorldCalleeWitness {
-                    callee_idx: idx,
-                    name: rec.canonical_name.clone(),
-                    ssa_blake3: rec.ssa_blake3.as_str().to_string(),
-                    raw_text_blake3: rec.raw_text_blake3.as_str().to_string(),
-                    text_blake3: rec.text_blake3.as_str().to_string(),
-                    target_offset: cursor,
-                    byte_len: rec.text_bytes.len(),
-                    arity: rec.arity,
-                    static_stack_bytes: rec.static_stack_bytes,
-                });
-                callee_text_blobs.push(rec.text_bytes.clone());
-                cursor = align_up_16(cursor + rec.text_bytes.len());
-            }
-        }
-    }
-
-    emit_linked_store_world_artifact(
-        &format!("ssa:{}", parsed.fn_name()),
-        fn_name,
-        Some(parsed.ssa_blake3().to_string()),
-        parsed.num_slots(),
-        parsed.frame_bytes(),
-        parsed.ret_slot(),
-        parsed.body(),
-        caller_len,
-        cursor,
-        witness_callees,
-        callee_text_blobs,
-    )
-}
-
 /// Generic untrusted `StoreWorld` x86_64 PIC compiler + `call rel32` linker + ELF64 packager.
 pub fn compile_and_link_store_world(
     prog: &StoreWorldProg,
@@ -1441,6 +3059,7 @@ pub fn compile_and_link_store_world(
     let caller_len = PROLOGUE_LEN + sw_stmt_encoded_len(&prog.body) + EPILOGUE_LEN;
     let mut cursor = align_up_16(caller_len);
     let mut witness_callees = Vec::with_capacity(prog.callee_names.len());
+    let mut expected_call_hashes = Vec::with_capacity(prog.callee_names.len());
     let mut callee_text_blobs = Vec::with_capacity(prog.callee_names.len());
 
     for (idx, cname) in prog.callee_names.iter().enumerate() {
@@ -1462,39 +3081,59 @@ pub fn compile_and_link_store_world(
             arity: rec.arity,
             static_stack_bytes: rec.static_stack_bytes,
         });
+        expected_call_hashes.push(rec.raw_text_blake3.clone());
         callee_text_blobs.push(rec.text_bytes.clone());
         cursor = align_up_16(cursor + rec.text_bytes.len());
     }
 
-    emit_linked_store_world_artifact(
-        &prog.program,
-        &prog.fn_name,
-        prog.ssa_blake3.clone(),
-        prog.num_slots,
-        prog.frame_bytes,
-        prog.ret_slot,
-        &prog.body,
+    emit_linked_store_world_artifact(EmitLinkedStoreWorldInput {
+        program: &prog.program,
+        fn_name: &prog.fn_name,
+        ssa_blake3: prog.ssa_blake3.clone(),
+        num_slots: prog.num_slots,
+        frame_bytes: prog.frame_bytes,
+        ret_slot: prog.ret_slot,
+        body: &prog.body,
         caller_len,
         cursor,
         witness_callees,
+        expected_call_hashes,
         callee_text_blobs,
-    )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_linked_store_world_artifact(
-    program: &str,
-    fn_name: &str,
+struct EmitLinkedStoreWorldInput<'a> {
+    program: &'a str,
+    fn_name: &'a str,
     ssa_blake3: Option<String>,
     num_slots: usize,
     frame_bytes: usize,
     ret_slot: usize,
-    body: &StoreWorldStmt,
+    body: &'a StoreWorldStmt,
     caller_len: usize,
     cursor: usize,
     witness_callees: Vec<StoreWorldCalleeWitness>,
+    expected_call_hashes: Vec<String>,
     callee_text_blobs: Vec<Vec<u8>>,
+}
+
+fn emit_linked_store_world_artifact(
+    input: EmitLinkedStoreWorldInput<'_>,
 ) -> Result<CompiledStoreWorldArtifact, CallError> {
+    let EmitLinkedStoreWorldInput {
+        program,
+        fn_name,
+        ssa_blake3,
+        num_slots,
+        frame_bytes,
+        ret_slot,
+        body,
+        caller_len,
+        cursor,
+        witness_callees,
+        expected_call_hashes,
+        callee_text_blobs,
+    } = input;
     if num_slots < 4 {
         return Err(CallError::new(
             "E_STORE_WORLD_EMIT",
@@ -1531,7 +3170,13 @@ fn emit_linked_store_world_artifact(
     debug_assert_eq!(caller_bytes.len(), PROLOGUE_LEN);
 
     let mut call_sites = Vec::new();
-    emit_sw_stmt(body, &witness_callees, &mut caller_bytes, &mut call_sites)?;
+    emit_sw_stmt(
+        body,
+        &witness_callees,
+        &expected_call_hashes,
+        &mut caller_bytes,
+        &mut call_sites,
+    )?;
 
     emit_load_slot(&mut caller_bytes, MODRM_RAX, ret_slot)?;
     caller_bytes.extend_from_slice(&[0x48, 0x81, 0xc4]); // add rsp, frame_bytes
@@ -1605,6 +3250,197 @@ pub fn store_world_text_hex_diagnostic(art: &CompiledStoreWorldArtifact) -> Stri
 }
 
 #[cfg(test)]
+pub(crate) fn eval_store_world_ssa_with_link_inputs(
+    ssa_src: &str,
+    args: [u64; 4],
+    mem: &mut BTreeMap<u64, u8>,
+    link_table: &SwLinkInputTable,
+    child_asts: &BTreeMap<String, StoreWorldSsaProgram>,
+) -> Result<u64, CallError> {
+    use noble_ssa::nssa_store_world_ir::eval_store_world_ssa;
+
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let parsed = LinkInputSwParser::new(ssa_src, &reg, link_table).parse_program()?;
+
+    let mut sw_hash_by_idx: BTreeMap<usize, String> = BTreeMap::new();
+    for e in &parsed.sw_link_entries {
+        sw_hash_by_idx.insert(e.callee_idx, e.input.raw_text_blake3.as_str().to_string());
+    }
+
+    fn read_mem_le(mem: &BTreeMap<u64, u8>, addr: u64, n: usize) -> u64 {
+        let mut out = 0u64;
+        for i in 0..n {
+            let b = mem.get(&addr.wrapping_add(i as u64)).copied().unwrap_or(0);
+            out |= u64::from(b) << (8 * i);
+        }
+        out
+    }
+
+    fn read_mem_be(mem: &BTreeMap<u64, u8>, addr: u64, n: usize) -> u64 {
+        let mut out = 0u64;
+        for i in 0..n {
+            let b = mem.get(&addr.wrapping_add(i as u64)).copied().unwrap_or(0);
+            out = (out << 8) | u64::from(b);
+        }
+        out
+    }
+
+    fn write_mem_le(mem: &mut BTreeMap<u64, u8>, addr: u64, n: usize, val: u64) {
+        for i in 0..n {
+            mem.insert(addr.wrapping_add(i as u64), ((val >> (8 * i)) & 0xff) as u8);
+        }
+    }
+
+    fn write_mem_be(mem: &mut BTreeMap<u64, u8>, addr: u64, n: usize, val: u64) {
+        for i in 0..n {
+            let shift = 8 * (n - 1 - i);
+            mem.insert(addr.wrapping_add(i as u64), ((val >> shift) & 0xff) as u8);
+        }
+    }
+
+    fn load_width_bytes(w: LoadWidth) -> usize {
+        match w {
+            LoadWidth::U8 => 1,
+            LoadWidth::U16 => 2,
+            LoadWidth::U32 => 4,
+            LoadWidth::U64 => 8,
+        }
+    }
+
+    fn store_width_bytes(w: StoreWidth) -> usize {
+        match w {
+            StoreWidth::U8 => 1,
+            StoreWidth::U16 => 2,
+            StoreWidth::U32 => 4,
+            StoreWidth::U64 => 8,
+        }
+    }
+
+    fn eval_stmt(
+        stmt: &StoreWorldStmt,
+        slots: &mut [u64],
+        mem: &mut BTreeMap<u64, u8>,
+        sw_hash_by_idx: &BTreeMap<usize, String>,
+        child_asts: &BTreeMap<String, StoreWorldSsaProgram>,
+    ) -> Result<(), CallError> {
+        match stmt {
+            StoreWorldStmt::Nop => Ok(()),
+            StoreWorldStmt::SetConst { dst, imm } => {
+                slots[*dst] = *imm;
+                Ok(())
+            }
+            StoreWorldStmt::Copy { dst, src } => {
+                slots[*dst] = slots[*src];
+                Ok(())
+            }
+            StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+                slots[*dst] = op.eval(slots[*lhs], slots[*rhs]);
+                Ok(())
+            }
+            StoreWorldStmt::Load {
+                rc: _,
+                width,
+                dst,
+                base,
+                idx,
+            } => {
+                let addr = slots[*base].wrapping_add(slots[*idx]);
+                slots[*dst] = read_mem_le(mem, addr, load_width_bytes(*width));
+                Ok(())
+            }
+            StoreWorldStmt::LoadBE {
+                rc: _,
+                width,
+                dst,
+                base,
+                idx,
+            } => {
+                let addr = slots[*base].wrapping_add(slots[*idx]);
+                slots[*dst] = read_mem_be(mem, addr, load_width_bytes(*width));
+                Ok(())
+            }
+            StoreWorldStmt::Store {
+                rc: _,
+                width,
+                base,
+                idx,
+                val,
+            } => {
+                let addr = slots[*base].wrapping_add(slots[*idx]);
+                write_mem_le(mem, addr, store_width_bytes(*width), slots[*val]);
+                Ok(())
+            }
+            StoreWorldStmt::StoreBE {
+                rc: _,
+                width,
+                base,
+                idx,
+                val,
+            } => {
+                let addr = slots[*base].wrapping_add(slots[*idx]);
+                write_mem_be(mem, addr, store_width_bytes(*width), slots[*val]);
+                Ok(())
+            }
+            StoreWorldStmt::Call { callee_idx, .. } => Err(CallError::new(
+                "E_SW_EVAL",
+                format!("builtin call callee_idx {callee_idx} not supported in link-input test eval"),
+            )),
+            StoreWorldStmt::CallSW {
+                dst,
+                callee_idx,
+                callee_hash: _,
+                args,
+            } => {
+                let raw_b3 = sw_hash_by_idx.get(callee_idx).ok_or_else(|| {
+                    CallError::new("E_SW_EVAL", format!("missing sw callee_idx {callee_idx}"))
+                })?;
+                let child = child_asts.get(raw_b3).ok_or_else(|| {
+                    CallError::new("E_SW_EVAL", format!("missing child AST for hash {raw_b3}"))
+                })?;
+                let mut cargs = [0u64; 4];
+                for (i, slot_idx) in args.iter().enumerate().take(4) {
+                    cargs[i] = slots[*slot_idx];
+                }
+                slots[*dst] = eval_store_world_ssa(child, cargs, mem)?;
+                Ok(())
+            }
+            StoreWorldStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                if slots[*cond] != 0 {
+                    eval_stmt(then_body, slots, mem, sw_hash_by_idx, child_asts)
+                } else {
+                    eval_stmt(else_body, slots, mem, sw_hash_by_idx, child_asts)
+                }
+            }
+            StoreWorldStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                body,
+            } => {
+                let limit = slots[*count_slot];
+                for i in 0..limit {
+                    slots[*iter_slot] = i;
+                    eval_stmt(body, slots, mem, sw_hash_by_idx, child_asts)?;
+                }
+                Ok(())
+            }
+            StoreWorldStmt::Pair(a, b) => {
+                eval_stmt(a, slots, mem, sw_hash_by_idx, child_asts)?;
+                eval_stmt(b, slots, mem, sw_hash_by_idx, child_asts)
+            }
+        }
+    }
+
+    let mut slots = vec![0u64; parsed.num_slots];
+    slots[0..4].copy_from_slice(&args);
+    eval_stmt(&parsed.body, &mut slots, mem, &sw_hash_by_idx, child_asts)?;
+    Ok(slots[parsed.ret_slot])
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1619,6 +3455,8 @@ mod tests {
             "#print axioms",
             "theorem ",
             "lean_proof_tactic",
+            "independent_kernel_verified",
+            "StoreWorldCalleeRecord",
         ] {
             // Strip doc comments (`//!` and `///`) when checking emission code so TCB comments
             // explaining what is forbidden do not self-trigger while code literals are caught.
@@ -1819,11 +3657,7 @@ mod tests {
 
     #[test]
     fn compile_and_link_two_layer_call_sw_chain_with_rel32_and_loader_view_elf() {
-        use noble_ssa::nssa_store_world_ir::{
-            eval_store_world_ssa_with_store, parse_store_world_ssa_with_sw_store, CodeBodySubrange,
-            StoreWorldCalleeOrigin, StoreWorldCalleeRecord, StoreWorldCalleeStore,
-        };
-        use std::collections::BTreeMap;
+        use noble_ssa::nssa_store_world_ir::{CodeBodySubrange, SwLinkCalleeInput};
 
         let reg = CalleeRegistry::with_builtin_proved_kernels();
         let inner_src = include_str!("../../../kernels/nssa2/kv_slot_commit.nssa");
@@ -1831,58 +3665,22 @@ mod tests {
             .expect("compile Layer-1 kv_slot_commit.nssa");
         let inner_parsed = parse_store_world_ssa(inner_src, &reg).expect("parse kv_slot_commit");
 
-        let mod_name = format!("NoblePccSW_{}", &inner_art.raw_linked_text_blake3[..16]);
-        let inner_rec = StoreWorldCalleeRecord {
-            origin: StoreWorldCalleeOrigin::CertifiedStoreWorld {
-                depth: inner_parsed.depth(),
-                lean_module: mod_name.clone(),
-                lean_callee_fn: format!("{mod_name}_as_sw_callee"),
-                lean_contract_theorem: format!("{mod_name}_lifted_contract"),
-                lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
-                lean_resource_theorem: format!("{mod_name}_lifted_resource_sound"),
-                olean_dir: None,
-                olean_blake3: None,
-                callee_target_offsets: Vec::new(),
-                parsed_prog: Box::new(inner_parsed.clone()),
-            },
-            program: format!("ssa:{}", inner_parsed.fn_name()),
-            canonical_name: inner_parsed.fn_name().to_string(),
-            depth: inner_parsed.depth(),
-            arity: inner_parsed.arity(),
-            frame_bytes: inner_parsed.frame_bytes(),
-            static_stack_bytes: inner_parsed.static_stack_bound_bytes(),
-            isa_required: inner_parsed.derived_isa_required(),
-            ssa_blake3: Blake3Hex::parse(inner_parsed.ssa_blake3()).expect("valid ssa"),
-            stmt_blake3: blake3::hash(
-                format!(
-                    "test-sw-emit-stmt:{}:{}",
-                    inner_parsed.ssa_blake3(),
-                    inner_art.raw_linked_text_blake3
-                )
-                .as_bytes(),
-            )
-            .to_hex()
-            .to_string(),
-            raw_text_blake3: Blake3Hex::parse(&inner_art.raw_linked_text_blake3)
-                .expect("valid raw"),
-            text_blake3: Blake3Hex::parse(&inner_art.linked_text_blake3).expect("valid text"),
+        let link_in = SwLinkCalleeInput::from_untrusted_compiled(UntrustedSwLinkSpec {
+            parsed_prog: &inner_parsed,
             text_bytes: inner_art.linked_text_bytes.clone(),
-            text_hex: bytes_to_hex(&inner_art.linked_text_bytes),
             body_subranges: vec![CodeBodySubrange {
                 start_offset: 0,
                 end_offset: inner_art.linked_text_bytes.len() as u64,
             }],
-            entry_pre: inner_parsed.entry_pre().clone(),
-            independent_kernel_verified: true,
-            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
-            export_blake3: Some(blake3::hash(b"test-sw-emit-export").to_hex().to_string()),
-            semantics_closure_blake3: "aa".repeat(32),
-            dependency_sw_hashes: Vec::new(),
-        };
-        let mut sw_store = StoreWorldCalleeStore::new();
-        sw_store
-            .register_record(inner_rec)
-            .expect("register Layer-1 kv_slot_commit");
+            callee_target_offsets: Vec::new(),
+            import_id_hex: None,
+        })
+        .expect("build untrusted SwLinkCalleeInput without proof records");
+
+        let mut link_table = SwLinkInputTable::new();
+        link_table
+            .register(link_in)
+            .expect("register Layer-1 kv_slot_commit in SwLinkInputTable");
 
         let outer_src = format!(
             r#"
@@ -1902,8 +3700,8 @@ fn kv_batch_apply(buf.u8 %slot, buf.u8 %wire) -> i64 {{
             inner_art.raw_linked_text_blake3, inner_art.raw_linked_text_blake3
         );
 
-        let outer_art = compile_store_world_ssa_with_sw_store(&outer_src, None, Some(&sw_store))
-            .expect("compile Layer-2 kv_batch_apply");
+        let outer_art = compile_store_world_ssa_with_link_inputs(&outer_src, None, &link_table)
+            .expect("compile Layer-2 kv_batch_apply via untrusted SwLinkInputTable");
         assert_eq!(outer_art.witness.callees.len(), 1);
         assert_eq!(outer_art.witness.callees[0].name, "kv_slot_commit");
         assert_eq!(
@@ -1916,6 +3714,16 @@ fn kv_batch_apply(buf.u8 %slot, buf.u8 %wire) -> i64 {{
             8 + outer_art.frame_bytes + 8 + inner_art.static_stack_bound_bytes
         );
 
+        // Verify both call sites patch exact rel32 displacements to callee target_offset
+        let target_off = outer_art.witness.callees[0].target_offset;
+        assert_eq!(outer_art.call_sites.len(), 2);
+        for site in &outer_art.call_sites {
+            assert_eq!(site.target_offset, target_off);
+            let expected_disp = (target_off as i64) - (site.call_site_pc as i64 + 5);
+            assert_eq!(i64::from(site.disp32), expected_disp);
+            assert_eq!(outer_art.linked_text_bytes[site.call_site_pc], 0xe8);
+        }
+
         let extracted = noble_pcc::pcc_elf::extract_elf_symbol_text_with_max_bytes(
             &outer_art.elf_bytes,
             "kv_batch_apply",
@@ -1924,26 +3732,119 @@ fn kv_batch_apply(buf.u8 %slot, buf.u8 %wire) -> i64 {{
         .expect("extract Layer-2 ELF");
         assert_eq!(extracted.bytes, outer_art.linked_text_bytes);
 
-        // Evaluate 2-layer chain via reference interpreter
-        let outer_parsed =
-            parse_store_world_ssa_with_sw_store(&outer_src, &reg, Some(&sw_store))
-                .expect("parse outer");
-        let mut mem = BTreeMap::new();
-        let slot_addr = 0x10000u64;
-        let wire_addr = 0x20000u64;
-        for (i, &b) in 100u64.to_be_bytes().iter().enumerate() {
-            mem.insert(wire_addr + i as u64, b);
-        }
-        for (i, &b) in 15u64.to_be_bytes().iter().enumerate() {
-            mem.insert(wire_addr + 8 + i as u64, b);
-        }
-        let res = eval_store_world_ssa_with_store(
-            &outer_parsed,
-            [slot_addr, wire_addr, 0, 0],
-            &mut mem,
-            Some(&sw_store),
-        )
-        .expect("eval 2-layer chain");
-        assert_eq!(res, 130); // (100 + 15) + 15
+        // Negative control 1: short 8-hex prefix selector MUST fail closed
+        let prefix_src = format!(
+            r#"
+@pre writable_const 0 64
+@pre readable_const 1 16
+fn kv_batch_prefix(buf.u8 %slot, buf.u8 %wire) -> i64 {{
+  %c0 = const 0
+  %c1 = const 1
+  %val = buf.load_be.u64 %wire, %c0
+  %v1 = call_sw @kv_slot_commit#{}(%slot, %c1, %val, %c1)
+  ret %v1
+}}
+"#,
+            &inner_art.raw_linked_text_blake3[..8]
+        );
+        let err_pfx = compile_store_world_ssa_with_link_inputs(&prefix_src, None, &link_table)
+            .expect_err("8-hex prefix selector must be rejected");
+        assert_eq!(err_pfx.code, "E_OS_INVALID_IMPORT_SELECTOR");
+
+        // Negative control 2: empty link table MUST reject unresolved callee
+        let empty_table = SwLinkInputTable::new();
+        let err_missing = compile_store_world_ssa_with_link_inputs(&outer_src, None, &empty_table)
+            .expect_err("missing callee must fail closed");
+        assert_eq!(err_missing.code, "E_SW_LINK_MISSING_DEPENDENCY");
+    }
+
+    #[test]
+    fn compile_v2_exact_import_id_with_link_inputs_matches_parsed_and_source_paths() {
+        use noble_ssa::nssa_store_world_ir::{
+            parse_store_world_ssa_with_exact_imports, CodeBodySubrange, SwLinkCalleeInput,
+        };
+        use noble_ssa::os_roles::{
+            ExactImportCatalog, OwnedEffectSet, ParamContractKind, PermitProductionSpec,
+            PortableSwContract,
+        };
+
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let inner_src = include_str!("../../../kernels/nssa2/kv_slot_commit.nssa");
+        let inner_art = compile_store_world_ssa_to_linked_elf(inner_src, None)
+            .expect("compile kv_slot_commit");
+        let inner_parsed = parse_store_world_ssa(inner_src, &reg).expect("parse kv_slot_commit");
+
+        let spec_id = Blake3Hex::parse(&blake3::hash(b"test-kv-slot-commit-spec/v2").to_hex())
+            .expect("valid spec_id");
+        let contract = PortableSwContract {
+            spec_id,
+            contract_name: "kv_slot_commit".to_string(),
+            arity: 4,
+            param_kinds: vec![
+                ParamContractKind::WritableBuffer { byte_len: 64 },
+                ParamContractKind::Scalar,
+                ParamContractKind::Scalar,
+                ParamContractKind::Scalar,
+            ],
+            entry_pre: inner_parsed.entry_pre().clone(),
+            produces_permit: PermitProductionSpec::None,
+            consumes_permit: None,
+        };
+        let mut catalog = ExactImportCatalog::new();
+        let import_id = catalog
+            .register(
+                "kv_slot_commit",
+                &inner_parsed,
+                contract,
+                OwnedEffectSet::default(),
+            )
+            .expect("register v2 SwImportId");
+
+        let link_in = SwLinkCalleeInput::from_untrusted_compiled(UntrustedSwLinkSpec {
+            parsed_prog: &inner_parsed,
+            text_bytes: inner_art.linked_text_bytes.clone(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: inner_art.linked_text_bytes.len() as u64,
+            }],
+            callee_target_offsets: Vec::new(),
+            import_id_hex: Some(import_id.to_blake3_hex()),
+        })
+        .expect("untrusted v2 SwLinkCalleeInput");
+        let mut link_table = SwLinkInputTable::new();
+        link_table.register(link_in).expect("register v2 link input");
+
+        let v2_outer_src = format!(
+            r#"
+@pre writable_const 0 64
+@pre readable_const 1 16
+fn kv_batch_v2(buf.u8 %slot, buf.u8 %wire) -> i64 {{
+  %c0 = const 0
+  %c1 = const 1
+  %c8 = const 8
+  %val = buf.load_be.u64 %wire, %c0
+  %delta = buf.load_be.u64 %wire, %c8
+  %v1 = call_sw @kv_slot_commit#{import_id}(%slot, %c1, %val, %delta)
+  ret %v1
+}}
+"#
+        );
+
+        let parsed_v2 = parse_store_world_ssa_with_exact_imports(&v2_outer_src, &reg, &catalog)
+            .expect("parse v2 with ExactImportCatalog");
+        let art_from_parsed =
+            compile_parsed_store_world_with_link_inputs(&parsed_v2, None, &link_table)
+                .expect("compile parsed v2 with SwLinkInputTable");
+        let art_from_src =
+            compile_store_world_ssa_with_link_inputs(&v2_outer_src, None, &link_table)
+                .expect("compile source v2 with SwLinkInputTable");
+
+        assert_eq!(art_from_parsed.linked_text_bytes, art_from_src.linked_text_bytes);
+        assert_eq!(art_from_parsed.ssa_blake3, art_from_src.ssa_blake3);
+        assert_eq!(art_from_parsed.witness.callees.len(), 1);
+        assert_eq!(
+            art_from_parsed.witness.callees[0].raw_text_blake3,
+            inner_art.raw_linked_text_blake3
+        );
     }
 }

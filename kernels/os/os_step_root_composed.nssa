@@ -1,0 +1,375 @@
+// Wave 2 Track 2C: Pure Composed OS Root Dispatch Kernel (`os_step_root_exec`).
+//
+// Single certified application entry point for the Zero-Bypass PVH OS target
+// (`build_pure_noble_os_composed_root_image`): every control-flow exit from the hardware
+// bridge targets ONLY `os_step_root_exec` (`bridge_to_nonroot_subsystem_edges == 0`).
+//
+// Composes three separately verified Pure Noble OS StoreWorld engines via `call_sw`
+// linked strictly through untrusted `SwLinkInputTable` inputs (zero synthetic proof records):
+//   1. `os_cap_arena_exec`           (#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c)
+//   2. `os_gpu_compositor_auth_exec` (#0831b5144b36eae8ee10bac57e1e9eba047f8f021ef5f6dc49d79e2b8ecd178b)
+//   3. `os_nvme_queue_exec`          (#b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c)
+//
+// Security Composition Invariants (Astra 6.2 Section 4 & First Acceptance Test):
+// - Every protected GPU draw (`%event == 2`) invokes `os_cap_arena_exec` (`op=2 CHECK`) FIRST
+//   for scheme=1 (GPU/SYS) and exact required right bit `1 << (sub_op - 1)`, and invokes
+//   `os_gpu_compositor_auth_exec` ONLY on the strictly dominating `%auth_rc == 0` branch
+//   passing the authenticated `%req_slot` (NEVER `op=0`, NEVER an unchecked caller ID).
+// - Every protected NVMe queue op (`%event == 3`) invokes `os_cap_arena_exec` (`op=2 CHECK`)
+//   FIRST for scheme=5 (BLK) and required READ/WRITE right, and invokes `os_nvme_queue_exec`
+//   ONLY on the strictly dominating `%auth_rc == 0` branch.
+// - Revoking a capability via `%event == 1` (`sub_op == 4`) synchronously revokes both the
+//   generational slot in `os_cap_arena_exec` and the mirrored GPU compositor cap slot.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %world : u8* (16,384 B disjoint sub-arenas, writable)
+//   rsi = %io    : u8* (   128 B request/response mailbox, writable)
+//   rdx = %event : i64 (0=BOOT_INIT, 1=CAP_OP, 2=GPU_AUTH_DRAW, 3=NVME_QUEUE_OP, 4=QUERY_STATUS)
+//   rcx = %arg   : i64 (optional event parameter: max_lba for event 0, sip_owner for event 1 MINT)
+//   rax = status : i64 (>= 0 success, negative error code on denial/invalid op)
+//
+// `%world` disjoint sub-arena map (16,384 B):
+//   [    0.. 2048)  cap_arena   (2,048 B -> `os_cap_arena_exec`)
+//   [ 2048.. 2112)  cap_io      (   64 B -> `os_cap_arena_exec` mailbox)
+//   [ 2112.. 2176)  gpu_io      (   64 B -> `os_gpu_compositor_auth_exec` mailbox)
+//   [ 2176.. 2240)  nvme_io     (   64 B -> `os_nvme_queue_exec` mailbox)
+//   [ 2240.. 2304)  root_meta   (+0 booted, +8 events, +16 last_auth_rc, +24 last_gpu_pixels,
+//                                +32 last_nvme_rc, +40 gpu_slot, +48 gpu_epoch, +56 nvme_slot)
+//   [ 4096.. 8192)  gpu_disp    (4,096 B -> `os_gpu_compositor_auth_exec`)
+//   [ 8192..12288)  nvme_state  (4,096 B -> `os_nvme_queue_exec`)
+//   [12288..16384)  reserved    (4,096 B)
+//
+// `%io` mailbox layout (128 B = u64[16], little-endian):
+//   [  0] req_cap_slot    [  8] req_cap_epoch   [ 16] req_cap_rights  [ 24] req_sub_op
+//   [ 32] req_w0          [ 40] req_w1          [ 48] req_w2          [ 56] req_w3
+//   [ 64] req_w4          [ 72] req_w5          [ 80] req_w6          [ 88] reserved
+//   [ 96] resp_w0         [104] resp_w1         [112] resp_w2         [120] resp_status
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn os_step_root_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c31 = const 31
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c96 = const 96
+  %c104 = const 104
+  %c112 = const 112
+  %c120 = const 120
+  %c2048 = const 2048
+  %kern_tok = const 0x4B45524E
+  %e_inv = const -2
+  %e_denied = const -30
+
+  // Disjoint sub-arena base pointers (`.ptrPlusConst` from `%world`).
+  %p_cap_io = i64.add %world, 2048
+  %p_gpu_io = i64.add %world, 2112
+  %p_nvme_io = i64.add %world, 2176
+  %p_meta = i64.add %world, 2240
+  %p_gpu = i64.add %world, 4096
+  %p_nvme = i64.add %world, 8192
+
+  // Snapshot request words from `%io`.
+  %req_slot = buf.load.u64 %io, %c0
+  %req_epoch = buf.load.u64 %io, %c8
+  %req_rights = buf.load.u64 %io, %c16
+  %req_sub_op = buf.load.u64 %io, %c24
+  %req_w0 = buf.load.u64 %io, %c32
+  %req_w1 = buf.load.u64 %io, %c40
+  %req_w2 = buf.load.u64 %io, %c48
+  %req_w3 = buf.load.u64 %io, %c56
+  %req_w4 = buf.load.u64 %io, %c64
+  %req_w5 = buf.load.u64 %io, %c72
+  %req_w6 = buf.load.u64 %io, %c80
+
+  %booted = buf.load.u64 %p_meta, %c0
+  %ev_cnt = buf.load.u64 %p_meta, %c8
+
+  let mut %ret = copy %e_inv
+
+  // ==================== %event == 0: EVENT_BOOT_INIT ====================
+  %is_ev0 = i64.eq %event, %c0
+  if %is_ev0 {
+    %not_booted = i64.eq %booted, %c0
+    if %not_booted {
+      // Establish initial NVMe queue header (qsize=16, cq_phase=1, max_lba).
+      let mut %max_lba = copy %c2048
+      if %arg {
+        %max_lba = copy %arg
+      } else {
+      }
+      buf.store.u64 %p_nvme, %c0, %c16
+      buf.store.u64 %p_nvme, %c24, %c1
+      buf.store.u64 %p_nvme, %c32, %max_lba
+
+      // 1. Mint boot GPU capability via `os_cap_arena_exec` (op=1 MINT, scheme=1, rights=0x1F).
+      buf.store.u64 %p_cap_io, %c0, %c1
+      buf.store.u64 %p_cap_io, %c8, %c31
+      %cap_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c1, %c0)
+      %gpu_mint_ok = i64.eq %cap_rc, %c0
+      if %gpu_mint_ok {
+        %g_slot = buf.load.u64 %p_cap_io, %c32
+        %g_epoch = buf.load.u64 %p_cap_io, %c40
+        buf.store.u64 %p_meta, %c40, %g_slot
+        buf.store.u64 %p_meta, %c48, %g_epoch
+        buf.store.u64 %io, %c96, %g_slot
+        buf.store.u64 %io, %c104, %g_epoch
+
+        // Bind mirrored GPU compositor capability slot strictly on MINT success.
+        buf.store.u64 %p_gpu_io, %c0, %g_slot
+        buf.store.u64 %p_gpu_io, %c8, %c1
+        buf.store.u64 %p_gpu_io, %c16, %c1
+        buf.store.u64 %p_gpu_io, %c24, %c31
+        %g_grant_rc = call_sw @os_gpu_compositor_auth_exec#0831b5144b36eae8ee10bac57e1e9eba047f8f021ef5f6dc49d79e2b8ecd178b(%p_gpu, %p_gpu_io, %c0, %kern_tok)
+        %g_grant_ok = i64.eq %g_grant_rc, %c0
+        if %g_grant_ok {
+          // 2. Mint boot NVMe capability via `os_cap_arena_exec` (op=1 MINT, scheme=5 BLK, rights=3 R|W).
+          buf.store.u64 %p_cap_io, %c0, %c5
+          buf.store.u64 %p_cap_io, %c8, %c3
+          %n_mint_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c1, %c0)
+          %n_mint_ok = i64.eq %n_mint_rc, %c0
+          if %n_mint_ok {
+            %n_slot = buf.load.u64 %p_cap_io, %c32
+            %n_epoch = buf.load.u64 %p_cap_io, %c40
+            buf.store.u64 %p_meta, %c56, %n_slot
+            %n_slot_hi = i64.shl %n_slot, %c32
+            %n_packed = i64.or %n_slot_hi, %n_epoch
+            buf.store.u64 %io, %c112, %n_packed
+            buf.store.u64 %p_meta, %c0, %c1
+            %ret = copy %c0
+          } else {
+            %ret = copy %n_mint_rc
+          }
+        } else {
+          %ret = copy %g_grant_rc
+        }
+      } else {
+        %ret = copy %cap_rc
+      }
+    } else {
+      %ret = copy %e_denied
+    }
+  } else {
+    // ==================== %event == 1: EVENT_CAP_OP ====================
+    %is_ev1 = i64.eq %event, %c1
+    if %is_ev1 {
+      if %booted {
+        %is_mint = i64.eq %req_sub_op, %c1
+        if %is_mint {
+          buf.store.u64 %p_cap_io, %c0, %req_w0
+          buf.store.u64 %p_cap_io, %c8, %req_w1
+          %m_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c1, %c0)
+          %m_ok = i64.eq %m_rc, %c0
+          if %m_ok {
+            %m_slot = buf.load.u64 %p_cap_io, %c32
+            %m_epoch = buf.load.u64 %p_cap_io, %c40
+            buf.store.u64 %io, %c96, %m_slot
+            buf.store.u64 %io, %c104, %m_epoch
+            %is_gpu_sch = i64.eq %req_w0, %c1
+            %slot_lt16 = i64.ult %m_slot, %c16
+            %bind_gpu = i64.and %is_gpu_sch, %slot_lt16
+            if %bind_gpu {
+              let mut %sip_owner = copy %c1
+              if %arg {
+                %sip_owner = copy %arg
+              } else {
+              }
+              buf.store.u64 %p_gpu_io, %c0, %m_slot
+              buf.store.u64 %p_gpu_io, %c8, %c1
+              buf.store.u64 %p_gpu_io, %c16, %sip_owner
+              buf.store.u64 %p_gpu_io, %c24, %req_w1
+              %bg_rc = call_sw @os_gpu_compositor_auth_exec#0831b5144b36eae8ee10bac57e1e9eba047f8f021ef5f6dc49d79e2b8ecd178b(%p_gpu, %p_gpu_io, %c0, %kern_tok)
+              %ret = copy %bg_rc
+            } else {
+              %ret = copy %c0
+            }
+          } else {
+            %ret = copy %m_rc
+          }
+        } else {
+          %is_chk = i64.eq %req_sub_op, %c2
+          if %is_chk {
+            buf.store.u64 %p_cap_io, %c0, %req_slot
+            buf.store.u64 %p_cap_io, %c8, %req_epoch
+            buf.store.u64 %p_cap_io, %c16, %req_w0
+            buf.store.u64 %p_cap_io, %c24, %req_w1
+            %ck_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c2, %c0)
+            %ret = copy %ck_rc
+          } else {
+            %is_att = i64.eq %req_sub_op, %c3
+            if %is_att {
+              buf.store.u64 %p_cap_io, %c0, %req_slot
+              buf.store.u64 %p_cap_io, %c8, %req_epoch
+              buf.store.u64 %p_cap_io, %c16, %req_rights
+              %at_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c3, %c0)
+              %at_ok = i64.eq %at_rc, %c0
+              if %at_ok {
+                %new_rts = buf.load.u64 %p_cap_io, %c32
+                buf.store.u64 %io, %c96, %new_rts
+              } else {
+              }
+              %ret = copy %at_rc
+            } else {
+              %is_rev = i64.eq %req_sub_op, %c4
+              if %is_rev {
+                buf.store.u64 %p_cap_io, %c0, %req_slot
+                buf.store.u64 %p_cap_io, %c8, %req_epoch
+                %rv_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c4, %c0)
+                %rv_ok = i64.eq %rv_rc, %c0
+                %rv_lt16 = i64.ult %req_slot, %c16
+                %rv_sync = i64.and %rv_ok, %rv_lt16
+                if %rv_sync {
+                  // Synchronously revoke mirrored GPU compositor cap slot.
+                  buf.store.u64 %p_gpu_io, %c0, %req_slot
+                  buf.store.u64 %p_gpu_io, %c8, %c0
+                  buf.store.u64 %p_gpu_io, %c16, %c0
+                  buf.store.u64 %p_gpu_io, %c24, %c0
+                  %rvg_rc = call_sw @os_gpu_compositor_auth_exec#0831b5144b36eae8ee10bac57e1e9eba047f8f021ef5f6dc49d79e2b8ecd178b(%p_gpu, %p_gpu_io, %c0, %kern_tok)
+                  %ret = copy %rvg_rc
+                } else {
+                  %ret = copy %rv_rc
+                }
+              } else {
+                %ret = copy %e_inv
+              }
+            }
+          }
+        }
+      } else {
+        %ret = copy %e_denied
+      }
+    } else {
+      // ==================== %event == 2: EVENT_GPU_AUTH_DRAW ====================
+      %is_ev2 = i64.eq %event, %c2
+      if %is_ev2 {
+        if %booted {
+          // Only user GPU ops 1..5 are allowed here (op=0 OP_KERNEL_GRANT_CAP is strictly unreachable!).
+          %gop_m1 = i64.sub %req_sub_op, %c1
+          %gop_ok = i64.ult %gop_m1, %c5
+          if %gop_ok {
+            %gpu_req_right = i64.shl %c1, %gop_m1
+            // Mandatory authority check via `os_cap_arena_exec` (op=2 CHECK, scheme=1 GPU/SYS).
+            buf.store.u64 %p_cap_io, %c0, %req_slot
+            buf.store.u64 %p_cap_io, %c8, %req_epoch
+            buf.store.u64 %p_cap_io, %c16, %c1
+            buf.store.u64 %p_cap_io, %c24, %gpu_req_right
+            %g_auth_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c2, %c0)
+            buf.store.u64 %p_meta, %c16, %g_auth_rc
+            buf.store.u64 %io, %c112, %g_auth_rc
+            %g_auth_ok = i64.eq %g_auth_rc, %c0
+
+            // Protected GPU draw executes STRICTLY on the dominating authority-success branch!
+            if %g_auth_ok {
+              buf.store.u64 %p_gpu_io, %c0, %req_w0
+              buf.store.u64 %p_gpu_io, %c8, %req_w1
+              buf.store.u64 %p_gpu_io, %c16, %req_w2
+              buf.store.u64 %p_gpu_io, %c24, %req_w3
+              buf.store.u64 %p_gpu_io, %c32, %req_w4
+              buf.store.u64 %p_gpu_io, %c40, %req_w5
+              buf.store.u64 %p_gpu_io, %c48, %req_w6
+              %gpu_rc = call_sw @os_gpu_compositor_auth_exec#0831b5144b36eae8ee10bac57e1e9eba047f8f021ef5f6dc49d79e2b8ecd178b(%p_gpu, %p_gpu_io, %req_sub_op, %req_slot)
+              buf.store.u64 %io, %c96, %gpu_rc
+              %is_comp = i64.eq %req_sub_op, %c5
+              %gpu_nonneg = i64.sge %gpu_rc, %c0
+              %save_pix = i64.and %is_comp, %gpu_nonneg
+              if %save_pix {
+                buf.store.u64 %p_meta, %c24, %gpu_rc
+              } else {
+              }
+              %ret = copy %gpu_rc
+            } else {
+              %ret = copy %g_auth_rc
+            }
+          } else {
+            %ret = copy %e_inv
+          }
+        } else {
+          %ret = copy %e_denied
+        }
+      } else {
+        // ==================== %event == 3: EVENT_NVME_QUEUE_OP ====================
+        %is_ev3 = i64.eq %event, %c3
+        if %is_ev3 {
+          if %booted {
+            %nop_is1 = i64.eq %req_sub_op, %c1
+            %nop_is2 = i64.eq %req_sub_op, %c2
+            %nop_ok = i64.or %nop_is1, %nop_is2
+            if %nop_ok {
+              // WRITE command (sub_op=1, opcode=1) requires WRITE right (0x02); READ/POLL require READ (0x01).
+              let mut %nvme_req_right = copy %c1
+              %is_wr_cmd = i64.eq %req_w0, %c1
+              %need_wr = i64.and %nop_is1, %is_wr_cmd
+              if %need_wr {
+                %nvme_req_right = copy %c2
+              } else {
+              }
+
+              // Mandatory authority check via `os_cap_arena_exec` (op=2 CHECK, scheme=5 BLK).
+              buf.store.u64 %p_cap_io, %c0, %req_slot
+              buf.store.u64 %p_cap_io, %c8, %req_epoch
+              buf.store.u64 %p_cap_io, %c16, %c5
+              buf.store.u64 %p_cap_io, %c24, %nvme_req_right
+              %n_auth_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c2, %c0)
+              buf.store.u64 %p_meta, %c16, %n_auth_rc
+              %n_auth_ok = i64.eq %n_auth_rc, %c0
+
+              // Protected NVMe submit/poll executes STRICTLY on the dominating authority-success branch!
+              if %n_auth_ok {
+                buf.store.u64 %p_nvme_io, %c0, %req_w0
+                buf.store.u64 %p_nvme_io, %c8, %req_w1
+                buf.store.u64 %p_nvme_io, %c16, %req_w2
+                buf.store.u64 %p_nvme_io, %c24, %req_w3
+                buf.store.u64 %p_nvme_io, %c32, %req_w4
+                %nvme_rc = call_sw @os_nvme_queue_exec#b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c(%p_nvme, %p_nvme_io, %req_sub_op, %c0)
+                %n_out0 = buf.load.u64 %p_nvme_io, %c32
+                %n_out1 = buf.load.u64 %p_nvme_io, %c40
+                %n_out2 = buf.load.u64 %p_nvme_io, %c48
+                buf.store.u64 %io, %c96, %n_out0
+                buf.store.u64 %io, %c104, %n_out1
+                buf.store.u64 %io, %c112, %n_out2
+                buf.store.u64 %p_meta, %c32, %nvme_rc
+                %ret = copy %nvme_rc
+              } else {
+                buf.store.u64 %io, %c112, %n_auth_rc
+                %ret = copy %n_auth_rc
+              }
+            } else {
+              %ret = copy %e_inv
+            }
+          } else {
+            %ret = copy %e_denied
+          }
+        } else {
+          // ==================== %event == 4: EVENT_QUERY_STATUS ====================
+          %is_ev4 = i64.eq %event, %c4
+          if %is_ev4 {
+            %last_pix = buf.load.u64 %p_meta, %c24
+            buf.store.u64 %io, %c96, %booted
+            buf.store.u64 %io, %c104, %ev_cnt
+            buf.store.u64 %io, %c112, %last_pix
+            %ret = copy %c0
+          } else {
+            %ret = copy %e_inv
+          }
+        }
+      }
+    }
+  }
+
+  %ev_next = i64.add %ev_cnt, %c1
+  buf.store.u64 %p_meta, %c8, %ev_next
+  buf.store.u64 %io, %c120, %ret
+  ret %ret
+}
