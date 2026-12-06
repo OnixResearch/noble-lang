@@ -599,21 +599,29 @@ def SubWidth.toStoreWidth : SubWidth → StoreWidth
 - `.base inst`: all 27 instructions from `X86_64RegAllocSem.X86Inst`
 - `.callRel32 rel32`: direct near call `0xE8 <i32le>`
 - `.loadMemSub` / `.storeMemSub`: indexed sub-64-bit loads/stores (`u8`, `u16`, `u32`)
-- `.bswap16Reg` / `.bswap32Reg` / `.bswap64Reg`: hardware big-endian swaps (`rol r16, 8`, `bswap r32/r64`). -/
+- `.bswap16Reg` / `.bswap32Reg` / `.bswap64Reg`: hardware big-endian swaps (`rol r16, 8`, `bswap r32/r64`)
+- `.loadSpillNeg128` / `.storeSpillNeg128`: 4-byte `[rbp - 128]` (`ModRM mod=01, rm=5, disp8=0x80`)
+- `.loadSpill32` / `.storeSpill32`: 7-byte `[rbp - disp32]` (`ModRM mod=10, rm=5`, `136 ≤ disp32 ≤ 32768`, 8-byte aligned). -/
 inductive LinkedX86Inst where
-  | base        (inst : X86Inst)
-  | callRel32   (rel32 : BitVec 32)
-  | loadMemSub  (w : SubWidth) (dst base idx : Gpr)
-  | storeMemSub (w : SubWidth) (base idx src : Gpr)
-  | bswap16Reg  (r : Gpr)
-  | bswap32Reg  (r : Gpr)
-  | bswap64Reg  (r : Gpr)
+  | base             (inst : X86Inst)
+  | callRel32        (rel32 : BitVec 32)
+  | loadMemSub       (w : SubWidth) (dst base idx : Gpr)
+  | storeMemSub      (w : SubWidth) (base idx src : Gpr)
+  | bswap16Reg       (r : Gpr)
+  | bswap32Reg       (r : Gpr)
+  | bswap64Reg       (r : Gpr)
+  | loadSpillNeg128  (dst : Gpr)
+  | storeSpillNeg128 (src : Gpr)
+  | loadSpill32      (dst : Gpr) (disp32 : Nat)
+  | storeSpill32     (disp32 : Nat) (src : Gpr)
   deriving DecidableEq, Repr
 
 def wfLinkedInst : LinkedX86Inst → Prop
   | .base inst => wfInst inst
   | .loadMemSub _ _ _ idx => idx ≠ .rsp
   | .storeMemSub _ _ idx _ => idx ≠ .rsp
+  | .loadSpill32 _ disp32 => 136 ≤ disp32 ∧ disp32 ≤ 32768 ∧ disp32 % 8 = 0
+  | .storeSpill32 disp32 _ => 136 ≤ disp32 ∧ disp32 ≤ 32768 ∧ disp32 % 8 = 0
   | _ => True
 
 /-- Helper encoding ModRM + SIB (+ optional `disp8=0` when `base.low3 == 5`) for `[base + idx]`. -/
@@ -648,6 +656,16 @@ def encodeLinkedInst : LinkedX86Inst → List UInt8
     else [0x0f, (0xc8 : UInt8) ||| r.low3]
   | .bswap64Reg r =>
     [rexByte true false false r.isExt, 0x0f, (0xc8 : UInt8) ||| r.low3]
+  | .loadSpillNeg128 dst =>
+    [rexByte true dst.isExt false false, 0x8b, (0x45 : UInt8) ||| (dst.low3 <<< 3), 0x80]
+  | .storeSpillNeg128 src =>
+    [rexByte true src.isExt false false, 0x89, (0x45 : UInt8) ||| (src.low3 <<< 3), 0x80]
+  | .loadSpill32 dst disp32 =>
+    [rexByte true dst.isExt false false, 0x8b, (0x85 : UInt8) ||| (dst.low3 <<< 3)] ++
+      u32ToLeBytes (0#32 - BitVec.ofNat 32 disp32)
+  | .storeSpill32 disp32 src =>
+    [rexByte true src.isExt false false, 0x89, (0x85 : UInt8) ||| (src.low3 <<< 3)] ++
+      u32ToLeBytes (0#32 - BitVec.ofNat 32 disp32)
 
 /-- Decode ModRM + SIB (+ disp8=0 if base=5) for indexed memory ops, returning `(reg, base, idx, extraLen)`. -/
 def decodeSibIdx (rBit xBit bBit : Bool) (bs : List UInt8) : Option (Gpr × Gpr × Gpr × Nat) :=
@@ -733,8 +751,55 @@ def decode66 (tail : List UInt8) : Option (LinkedX86Inst × Nat) :=
     else none
   | _ => none
 
+/-- Non-overlapping decoder for extended REX.W (`0x48` / `0x4c`) `[rbp - 128]` (`disp8 = 0x80`)
+and `[rbp - disp32]` (`136 ≤ off ≤ 32768`, 8-byte aligned) spill loads (`0x8b`) and stores (`0x89`).
+Strictly disjoint from `X86_64RegAllocSem.decodeRexW`, which only accepts `mod=1, rm=5, disp8 ≥ 129`. -/
+def decodeRexWSpill (rBit : Bool) (tail : List UInt8) : Option (LinkedX86Inst × Nat) :=
+  match tail with
+  | 0x8b :: modrm :: b0 :: rest =>
+    let mod_ := modrm >>> 6
+    let regF := (modrm >>> 3) &&& 7
+    let rmF  := modrm &&& 7
+    if mod_ == 1 && rmF == 5 && b0 == 0x80 then
+      match Gpr.ofExtLow3 rBit regF with
+      | some dst => some (.loadSpillNeg128 dst, 4)
+      | none => none
+    else if mod_ == 2 && rmF == 5 then
+      match rest with
+      | b1 :: b2 :: b3 :: _ =>
+        let raw := leBytesToU32 b0 b1 b2 b3
+        let mag := (0#32 - raw).toNat
+        if 136 ≤ mag && mag ≤ 32768 && mag % 8 == 0 then
+          match Gpr.ofExtLow3 rBit regF with
+          | some dst => some (.loadSpill32 dst mag, 7)
+          | none => none
+        else none
+      | _ => none
+    else none
+  | 0x89 :: modrm :: b0 :: rest =>
+    let mod_ := modrm >>> 6
+    let regF := (modrm >>> 3) &&& 7
+    let rmF  := modrm &&& 7
+    if mod_ == 1 && rmF == 5 && b0 == 0x80 then
+      match Gpr.ofExtLow3 rBit regF with
+      | some src => some (.storeSpillNeg128 src, 4)
+      | none => none
+    else if mod_ == 2 && rmF == 5 then
+      match rest with
+      | b1 :: b2 :: b3 :: _ =>
+        let raw := leBytesToU32 b0 b1 b2 b3
+        let mag := (0#32 - raw).toNat
+        if 136 ≤ mag && mag ≤ 32768 && mag % 8 == 0 then
+          match Gpr.ofExtLow3 rBit regF with
+          | some src => some (.storeSpill32 mag src, 7)
+          | none => none
+        else none
+      | _ => none
+    else none
+  | _ => none
+
 /-- Independent raw-byte decoder for the extended `LinkedX86Inst` instructions (strictly disjoint
-from `X86_64RegAllocSem.decodePrefix`!). -/
+from `X86_64RegAllocSem.decodePrefix` on all `wfInst` base instructions!). -/
 def decodeExtPrefix (bs : List UInt8) : Option (LinkedX86Inst × Nat) :=
   match bs with
   | 0xe8 :: b0 :: b1 :: b2 :: b3 :: _ =>
@@ -758,6 +823,8 @@ def decodeExtPrefix (bs : List UInt8) : Option (LinkedX86Inst × Nat) :=
       | some r => some (.bswap64Reg r, 3)
       | none => none
     else none
+  | 0x48 :: tail => decodeRexWSpill false tail
+  | 0x4c :: tail => decodeRexWSpill true tail
   | 0x40 :: tail => decodeRexLow 0x40 tail
   | 0x41 :: tail => decodeRexLow 0x41 tail
   | 0x42 :: tail => decodeRexLow 0x42 tail
@@ -839,7 +906,96 @@ private theorem decodeSibIdx_encodeSibTail (r b i : Gpr) (hi : i ≠ .rsp) (rest
         Gpr.ofExtLow3_eq, bne_iff_ne, ne_eq, hi, not_false_eq_true]
   exact h1 r b i hi
 
-private theorem decodeExtPrefix_base_none (inst : X86Inst) (rest : List UInt8) :
+private theorem neg_u8_ne_x80 (d : UInt8) (h1 : 1 ≤ d.toNat) (h2 : d.toNat ≤ 127) :
+    (((0 : UInt8) - d) == (0x80 : UInt8)) = false := by
+  apply beq_false_of_ne
+  intro heq
+  have hnat := congrArg UInt8.toNat heq
+  have hsub : ((0 : UInt8) - d).toNat = (256 - d.toNat) % 256 := by
+    change (0#8 - d.toBitVec).toNat = _
+    rw [BitVec.toNat_sub]
+    have h0 : (0#8 : BitVec 8).toNat = 0 := rfl
+    have hd : d.toBitVec.toNat = d.toNat := rfl
+    rw [h0, hd]; omega
+  rw [hsub] at hnat
+  have h80 : (0x80 : UInt8).toNat = 128 := rfl
+  rw [h80] at hnat
+  omega
+
+private theorem decodeRexWSpill_89_none_of_mod3 (rBit : Bool) (modrm : UInt8) (tail : List UInt8)
+    (hmod : modrm >>> 6 = 3) :
+    decodeRexWSpill rBit (0x89 :: modrm :: tail) = none := by
+  have h1 : ((modrm >>> 6) == 1) = false := by rw [hmod]; rfl
+  have h2 : ((modrm >>> 6) == 2) = false := by rw [hmod]; rfl
+  cases tail with
+  | nil => rfl
+  | cons b0 rest => simp only [decodeRexWSpill, h1, h2, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+
+private theorem decodeRexWSpill_8b_none_of_rm_ne5 (rBit : Bool) (modrm : UInt8) (tail : List UInt8)
+    (hrm : ((modrm &&& 7) == 5) = false) :
+    decodeRexWSpill rBit (0x8b :: modrm :: tail) = none := by
+  cases tail with
+  | nil => rfl
+  | cons b0 rest => simp only [decodeRexWSpill, hrm, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+
+private theorem decodeRexWSpill_89_none_of_rm_ne5 (rBit : Bool) (modrm : UInt8) (tail : List UInt8)
+    (hrm : ((modrm &&& 7) == 5) = false) :
+    decodeRexWSpill rBit (0x89 :: modrm :: tail) = none := by
+  cases tail with
+  | nil => rfl
+  | cons b0 rest => simp only [decodeRexWSpill, hrm, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+
+private theorem decodeRexWSpill_8b_mod1_ne_x80 (rBit : Bool) (modrm b0 : UInt8) (rest : List UInt8)
+    (hmod1 : modrm >>> 6 = 1) (hb0 : (b0 == 0x80) = false) :
+    decodeRexWSpill rBit (0x8b :: modrm :: b0 :: rest) = none := by
+  have h2 : ((modrm >>> 6) == 2) = false := by rw [hmod1]; rfl
+  simp only [decodeRexWSpill, hb0, h2, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+
+private theorem decodeRexWSpill_89_mod1_ne_x80 (rBit : Bool) (modrm b0 : UInt8) (rest : List UInt8)
+    (hmod1 : modrm >>> 6 = 1) (hb0 : (b0 == 0x80) = false) :
+    decodeRexWSpill rBit (0x89 :: modrm :: b0 :: rest) = none := by
+  have h2 : ((modrm >>> 6) == 2) = false := by rw [hmod1]; rfl
+  simp only [decodeRexWSpill, hb0, h2, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+
+private theorem decodeExtPrefix_rexW_movRR_none (dst src : Gpr) (rest : List UInt8) :
+    decodeExtPrefix (encodeInst (.movRR dst src) ++ rest) = none := by
+  have hmod : (((0xc0 : UInt8) ||| (src.low3 <<< 3) ||| dst.low3) >>> 6) = 3 := by
+    cases dst <;> cases src <;> decide
+  have hrex : ∀ (s d : Bool) (modrm : UInt8), modrm >>> 6 = 3 →
+      decodeExtPrefix (rexByte true s false d :: 0x89 :: modrm :: rest) = none := by
+    intro s d modrm hm
+    cases s <;> cases d
+    · exact decodeRexWSpill_89_none_of_mod3 false modrm rest hm
+    · rfl
+    · exact decodeRexWSpill_89_none_of_mod3 true modrm rest hm
+    · rfl
+  exact hrex src.isExt dst.isExt ((0xc0 : UInt8) ||| (src.low3 <<< 3) ||| dst.low3) hmod
+
+private theorem decodeExtPrefix_rexW_memIdx_none (rBit xBit bBit : Bool) (op modrm : UInt8)
+    (tail : List UInt8) (hop : op = 0x8b ∨ op = 0x89)
+    (hrm : ((modrm &&& 7) == 5) = false) :
+    decodeExtPrefix (rexByte true rBit xBit bBit :: op :: modrm :: tail) = none := by
+  rcases hop with rfl | rfl
+  · cases rBit <;> cases xBit <;> cases bBit
+    · exact decodeRexWSpill_8b_none_of_rm_ne5 false modrm tail hrm
+    · rfl
+    · rfl
+    · rfl
+    · exact decodeRexWSpill_8b_none_of_rm_ne5 true modrm tail hrm
+    · rfl
+    · rfl
+    · rfl
+  · cases rBit <;> cases xBit <;> cases bBit
+    · exact decodeRexWSpill_89_none_of_rm_ne5 false modrm tail hrm
+    · rfl
+    · rfl
+    · rfl
+    · exact decodeRexWSpill_89_none_of_rm_ne5 true modrm tail hrm
+    · rfl
+    · rfl
+    · rfl
+
+private theorem decodeExtPrefix_base_none (inst : X86Inst) (hwf : wfInst inst) (rest : List UInt8) :
     decodeExtPrefix (encodeInst inst ++ rest) = none := by
   cases inst with
   | pushReg r | popReg r | xorSelf32 r | testSelf r | incReg r =>
@@ -847,7 +1003,7 @@ private theorem decodeExtPrefix_base_none (inst : X86Inst) (rest : List UInt8) :
   | movzxAl r =>
     cases r <;> cases rest <;> rfl
   | movRR dst src =>
-    cases dst <;> cases src <;> rfl
+    exact decodeExtPrefix_rexW_movRR_none dst src rest
   | movImm64 dst imm | movImm32Z dst imm | movImm32S dst imm =>
     cases dst <;> rfl
   | aluRR op dst src =>
@@ -866,12 +1022,46 @@ private theorem decodeExtPrefix_base_none (inst : X86Inst) (rest : List UInt8) :
     cases lhs <;> rfl
   | setccAl cc =>
     cases cc <;> rfl
-  | loadSpill dst _ | storeSpill _ dst =>
-    cases dst <;> rfl
+  | loadSpill dst d =>
+    rcases hwf with ⟨h1, h2⟩
+    have hne := neg_u8_ne_x80 d h1 h2
+    have hmod1 : (((0x45 : UInt8) ||| (dst.low3 <<< 3)) >>> 6) = 1 := by cases dst <;> decide
+    have hrex : ∀ (ext : Bool) (modrm : UInt8), modrm >>> 6 = 1 →
+        decodeExtPrefix (rexByte true ext false false :: 0x8b :: modrm :: ((0 : UInt8) - d) :: rest) = none := by
+      intro ext modrm hm
+      cases ext
+      · exact decodeRexWSpill_8b_mod1_ne_x80 false modrm ((0 : UInt8) - d) rest hm hne
+      · exact decodeRexWSpill_8b_mod1_ne_x80 true modrm ((0 : UInt8) - d) rest hm hne
+    exact hrex dst.isExt ((0x45 : UInt8) ||| (dst.low3 <<< 3)) hmod1
+  | storeSpill d src =>
+    rcases hwf with ⟨h1, h2⟩
+    have hne := neg_u8_ne_x80 d h1 h2
+    have hmod1 : (((0x45 : UInt8) ||| (src.low3 <<< 3)) >>> 6) = 1 := by cases src <;> decide
+    have hrex : ∀ (ext : Bool) (modrm : UInt8), modrm >>> 6 = 1 →
+        decodeExtPrefix (rexByte true ext false false :: 0x89 :: modrm :: ((0 : UInt8) - d) :: rest) = none := by
+      intro ext modrm hm
+      cases ext
+      · exact decodeRexWSpill_89_mod1_ne_x80 false modrm ((0 : UInt8) - d) rest hm hne
+      · exact decodeRexWSpill_89_mod1_ne_x80 true modrm ((0 : UInt8) - d) rest hm hne
+    exact hrex src.isExt ((0x45 : UInt8) ||| (src.low3 <<< 3)) hmod1
   | loadMemIdx dst base idx =>
-    cases dst <;> cases base <;> cases idx <;> rfl
+    dsimp only [encodeInst]
+    split
+    · simp only [List.cons_append, List.nil_append]
+      have hrm : ((((0x44 : UInt8) ||| (dst.low3 <<< 3)) &&& 7) == 5) = false := by cases dst <;> decide
+      exact decodeExtPrefix_rexW_memIdx_none dst.isExt idx.isExt base.isExt 0x8b _ _ (Or.inl rfl) hrm
+    · simp only [List.cons_append, List.nil_append]
+      have hrm : ((((0x04 : UInt8) ||| (dst.low3 <<< 3)) &&& 7) == 5) = false := by cases dst <;> decide
+      exact decodeExtPrefix_rexW_memIdx_none dst.isExt idx.isExt base.isExt 0x8b _ _ (Or.inl rfl) hrm
   | storeMemIdx base idx src =>
-    cases base <;> cases idx <;> cases src <;> rfl
+    dsimp only [encodeInst]
+    split
+    · simp only [List.cons_append, List.nil_append]
+      have hrm : ((((0x44 : UInt8) ||| (src.low3 <<< 3)) &&& 7) == 5) = false := by cases src <;> decide
+      exact decodeExtPrefix_rexW_memIdx_none src.isExt idx.isExt base.isExt 0x89 _ _ (Or.inr rfl) hrm
+    · simp only [List.cons_append, List.nil_append]
+      have hrm : ((((0x04 : UInt8) ||| (src.low3 <<< 3)) &&& 7) == 5) = false := by cases src <;> decide
+      exact decodeExtPrefix_rexW_memIdx_none src.isExt idx.isExt base.isExt 0x89 _ _ (Or.inr rfl) hrm
   | jccRel32 cc _ =>
     cases cc <;> rfl
   | jmpRel32 _ | ret => rfl
@@ -979,6 +1169,72 @@ private theorem decodeLinkedPrefix_storeMemSub (w : SubWidth) (base idx src : Gp
     simp only [decodeRexLow, hr, hx, hb, hsib]
     congr 2; omega
 
+private theorem bv32_neg_neg_toNat (d : Nat) (hd : d < 2 ^ 32) :
+    (0#32 - (0#32 - BitVec.ofNat 32 d)).toNat = d := by
+  have h1 : (BitVec.ofNat 32 d).toNat = d := by
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hd]
+  rw [BitVec.toNat_sub, BitVec.toNat_sub, h1]
+  have h0 : (0#32 : BitVec 32).toNat = 0 := rfl
+  rw [h0]
+  by_cases hz : d = 0
+  · subst hz; decide
+  · have hm : (2 ^ 32 - d + 0) % 2 ^ 32 = 2 ^ 32 - d := Nat.mod_eq_of_lt (by omega)
+    rw [hm]
+    have h2 : 2 ^ 32 - (2 ^ 32 - d) + 0 = d := by omega
+    rw [h2, Nat.mod_eq_of_lt hd]
+
+private theorem decodeLinkedPrefix_loadSpillNeg128 (dst : Gpr) (rest : List UInt8) :
+    decodeLinkedPrefix (encodeLinkedInst (.loadSpillNeg128 dst) ++ rest) =
+    some (.loadSpillNeg128 dst, 4) := by
+  cases dst <;> rfl
+
+private theorem decodeLinkedPrefix_storeSpillNeg128 (src : Gpr) (rest : List UInt8) :
+    decodeLinkedPrefix (encodeLinkedInst (.storeSpillNeg128 src) ++ rest) =
+    some (.storeSpillNeg128 src, 4) := by
+  cases src <;> rfl
+
+private theorem decodeLinkedPrefix_loadSpill32 (dst : Gpr) (disp32 : Nat)
+    (hwf : 136 ≤ disp32 ∧ disp32 ≤ 32768 ∧ disp32 % 8 = 0) (rest : List UInt8) :
+    decodeLinkedPrefix (encodeLinkedInst (.loadSpill32 dst disp32) ++ rest) =
+    some (.loadSpill32 dst disp32, 7) := by
+  have hneg := bv32_neg_neg_toNat disp32 (by omega)
+  have hcond : (136 ≤ disp32 && disp32 ≤ 32768 && disp32 % 8 == 0) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]; exact ⟨⟨hwf.1, hwf.2.1⟩, hwf.2.2⟩
+  have hmod1 : ((((0x85 : UInt8) ||| (dst.low3 <<< 3)) >>> 6) == 1) = false := by cases dst <;> decide
+  have hmod2 : ((((0x85 : UInt8) ||| (dst.low3 <<< 3)) >>> 6) == 2) = true := by cases dst <;> decide
+  have hrm5 : ((((0x85 : UInt8) ||| (dst.low3 <<< 3)) &&& 7) == 5) = true := by cases dst <;> decide
+  have hreg : ((((0x85 : UInt8) ||| (dst.low3 <<< 3)) >>> 3) &&& 7) = dst.low3 := by cases dst <;> decide
+  have hrex : ∀ (t : List UInt8), decodeExtPrefix (rexByte true dst.isExt false false :: 0x8b :: t) =
+      decodeRexWSpill dst.isExt (0x8b :: t) := by
+    intro t; cases dst <;> rfl
+  unfold decodeLinkedPrefix encodeLinkedInst u32ToLeBytes
+  simp only [List.cons_append, List.nil_append]
+  rw [hrex]
+  unfold decodeRexWSpill
+  simp only [hmod1, hmod2, hrm5, hreg, Bool.false_and, Bool.true_and, Bool.false_eq_true, ↓reduceIte,
+    leBytesToU32_u32ToLeBytes_local, hneg, hcond, Gpr.ofExtLow3_eq]
+
+private theorem decodeLinkedPrefix_storeSpill32 (disp32 : Nat) (src : Gpr)
+    (hwf : 136 ≤ disp32 ∧ disp32 ≤ 32768 ∧ disp32 % 8 = 0) (rest : List UInt8) :
+    decodeLinkedPrefix (encodeLinkedInst (.storeSpill32 disp32 src) ++ rest) =
+    some (.storeSpill32 disp32 src, 7) := by
+  have hneg := bv32_neg_neg_toNat disp32 (by omega)
+  have hcond : (136 ≤ disp32 && disp32 ≤ 32768 && disp32 % 8 == 0) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]; exact ⟨⟨hwf.1, hwf.2.1⟩, hwf.2.2⟩
+  have hmod1 : ((((0x85 : UInt8) ||| (src.low3 <<< 3)) >>> 6) == 1) = false := by cases src <;> decide
+  have hmod2 : ((((0x85 : UInt8) ||| (src.low3 <<< 3)) >>> 6) == 2) = true := by cases src <;> decide
+  have hrm5 : ((((0x85 : UInt8) ||| (src.low3 <<< 3)) &&& 7) == 5) = true := by cases src <;> decide
+  have hreg : ((((0x85 : UInt8) ||| (src.low3 <<< 3)) >>> 3) &&& 7) = src.low3 := by cases src <;> decide
+  have hrex : ∀ (t : List UInt8), decodeExtPrefix (rexByte true src.isExt false false :: 0x89 :: t) =
+      decodeRexWSpill src.isExt (0x89 :: t) := by
+    intro t; cases src <;> rfl
+  unfold decodeLinkedPrefix encodeLinkedInst u32ToLeBytes
+  simp only [List.cons_append, List.nil_append]
+  rw [hrex]
+  unfold decodeRexWSpill
+  simp only [hmod1, hmod2, hrm5, hreg, Bool.false_and, Bool.true_and, Bool.false_eq_true, ↓reduceIte,
+    leBytesToU32_u32ToLeBytes_local, hneg, hcond, Gpr.ofExtLow3_eq]
+
 /-- Master byte-level decoder roundtrip for ALL `LinkedX86Inst` instructions. -/
 theorem decodeLinkedPrefix_encodeLinkedInst (inst : LinkedX86Inst) (hwf : wfLinkedInst inst)
     (rest : List UInt8) :
@@ -987,13 +1243,17 @@ theorem decodeLinkedPrefix_encodeLinkedInst (inst : LinkedX86Inst) (hwf : wfLink
   cases inst with
   | base b =>
     unfold decodeLinkedPrefix encodeLinkedInst
-    rw [decodeExtPrefix_base_none b rest, decodePrefix_encodeInst b hwf rest]
+    rw [decodeExtPrefix_base_none b hwf rest, decodePrefix_encodeInst b hwf rest]
   | callRel32 rel32 => exact decodeLinkedPrefix_callRel32 rel32 rest
   | loadMemSub w dst base idx => exact decodeLinkedPrefix_loadMemSub w dst base idx hwf rest
   | storeMemSub w base idx src => exact decodeLinkedPrefix_storeMemSub w base idx src hwf rest
   | bswap16Reg r => exact decodeLinkedPrefix_bswap16 r rest
   | bswap32Reg r => exact decodeLinkedPrefix_bswap32 r rest
   | bswap64Reg r => exact decodeLinkedPrefix_bswap64 r rest
+  | loadSpillNeg128 dst => exact decodeLinkedPrefix_loadSpillNeg128 dst rest
+  | storeSpillNeg128 src => exact decodeLinkedPrefix_storeSpillNeg128 src rest
+  | loadSpill32 dst disp32 => exact decodeLinkedPrefix_loadSpill32 dst disp32 hwf rest
+  | storeSpill32 disp32 src => exact decodeLinkedPrefix_storeSpill32 disp32 src hwf rest
 
 theorem decodeLinkedAt_of_hasBytesAt (code : List UInt8) (pc : Nat)
     (inst : LinkedX86Inst) (hwf : wfLinkedInst inst)
@@ -1174,6 +1434,22 @@ def stepRANonCall (readable writable : List MemRange)
   | .bswap64Reg r =>
     if r == .rsp then none
     else some { st with regs := updateReg st.regs r (bswap64 (st.regs r)), pc := nextPc }
+  | .loadSpillNeg128 dst =>
+    if dst == .rsp then none
+    else
+      let addr := st.regs .rbp - BitVec.ofNat 64 128
+      some { st with regs := updateReg st.regs dst (readMem64Le st.mem addr), pc := nextPc }
+  | .storeSpillNeg128 src =>
+    let addr := st.regs .rbp - BitVec.ofNat 64 128
+    some { st with mem := writeMem64Le st.mem addr (st.regs src), pc := nextPc }
+  | .loadSpill32 dst disp32 =>
+    if dst == .rsp then none
+    else
+      let addr := st.regs .rbp - BitVec.ofNat 64 disp32
+      some { st with regs := updateReg st.regs dst (readMem64Le st.mem addr), pc := nextPc }
+  | .storeSpill32 disp32 src =>
+    let addr := st.regs .rbp - BitVec.ofNat 64 disp32
+    some { st with mem := writeMem64Le st.mem addr (st.regs src), pc := nextPc }
   | .base b =>
     match b with
     | .pushReg r =>
@@ -1653,12 +1929,13 @@ theorem memAgreeOn_rw_of_outside_stack
 
 /-- Assigned storage home for a `StoreWorld` virtual slot in a register-allocated linked function:
 - `.reg r`: allocated to GPR `r ∈ {r8..r11, rbx, r12..r15}`
-- `.spill disp8`: private stack home `[rbp - disp8]` (`8 ≤ disp8 ≤ frameBytes ≤ 120`, 8-byte aligned)
+- `.spill disp`: private stack home `[rbp - disp]` (`8 ≤ disp ≤ frameBytes ≤ 32768`, 8-byte aligned;
+  encodes as 4-byte `disp8` for `8..120`, 4-byte `0x80` for `128`, 7-byte `disp32` for `136..32768`)
 - `.const imm`: constant-folded immediate (occupies 0 registers & 0 stack bytes; checked against
   `.setConst` at definition and never overwritten by any runtime instruction). -/
 inductive RALinkedSlotLoc where
   | reg   (r : Gpr)
-  | spill (disp8 : UInt8)
+  | spill (disp : Nat)
   | const (imm : BitVec 64)
   deriving DecidableEq, Repr
 
@@ -1726,7 +2003,7 @@ def wfRALinkedSlotLoc (savedRegs : List Gpr) (frameBytes : Nat) : RALinkedSlotLo
   | .reg r =>
     r.isAllocatable && (if r.isCalleeSaved then savedRegs.contains r else true)
   | .spill d =>
-    (8 ≤ d.toNat) && (d.toNat ≤ frameBytes) && (d.toNat % 8 == 0) && (d.toNat ≤ 120)
+    (8 ≤ d) && (d ≤ frameBytes) && (d % 8 == 0) && (d ≤ 32768)
   | .const _ => true
 
 /-- Whether a GPR is an allocatable System V callee-saved register (`rbx, r12..r15`). -/
@@ -1744,7 +2021,7 @@ def wfRALinkedPlan (plan : RALinkedPlan) (prog : StoreWorldProg) : Bool :=
   (prog.retSlot < plan.numSlots) &&
   listNoDup plan.savedRegs &&
   plan.savedRegs.all isSavedAllocGpr &&
-  (plan.frameBytes ≤ 120) &&
+  (plan.frameBytes ≤ 32768) &&
   (plan.frameBytes % 8 == 0) &&
   plan.slotLocs.all (wfRALinkedSlotLoc plan.savedRegs plan.frameBytes) &&
   (if raStmtHasCall prog.body then raPlanCallerStack plan % 16 == 8 else true)
@@ -2113,14 +2390,39 @@ def emitMovImmInsts (dst : Gpr) (imm : BitVec 64) : List LinkedX86Inst :=
   else if imm.toNat < 2 ^ 31 then [.base (.movImm32Z dst (BitVec.truncate 32 imm))]
   else [.base (.movImm64 dst imm)]
 
+/-- Canonical spill load instruction for byte offset `disp` from `rbp`:
+- `8 ≤ disp ≤ 120`: 4-byte `[rbp - disp8]` (`0x81..0xF8`)
+- `disp = 128`: 4-byte `[rbp - 128]` (`0x80`)
+- `136 ≤ disp ≤ 32768`: 7-byte `[rbp - disp32]` (`mod=10, rm=5`). -/
+def loadSpillInst (dst : Gpr) (disp : Nat) : LinkedX86Inst :=
+  if disp ≤ 120 then .base (.loadSpill dst (UInt8.ofNat disp))
+  else if disp == 128 then .loadSpillNeg128 dst
+  else .loadSpill32 dst disp
+
+/-- Canonical spill store instruction for byte offset `disp` from `rbp`. -/
+def storeSpillInst (disp : Nat) (src : Gpr) : LinkedX86Inst :=
+  if disp ≤ 120 then .base (.storeSpill (UInt8.ofNat disp) src)
+  else if disp == 128 then .storeSpillNeg128 src
+  else .storeSpill32 disp src
+
+/-- Canonical frame prologue `sub rsp, frameBytes` (`imm8` for `≤ 127`, `imm32` for `128..32768`). -/
+def subRspInst (frameBytes : Nat) : LinkedX86Inst :=
+  if frameBytes ≤ 127 then .base (.aluRI8 .sub .rsp (BitVec.ofNat 8 frameBytes))
+  else .base (.aluRI32 .sub .rsp (BitVec.ofNat 32 frameBytes))
+
+/-- Canonical frame epilogue `add rsp, frameBytes` (`imm8` for `≤ 127`, `imm32` for `128..32768`). -/
+def addRspInst (frameBytes : Nat) : LinkedX86Inst :=
+  if frameBytes ≤ 127 then .base (.aluRI8 .add .rsp (BitVec.ofNat 8 frameBytes))
+  else .base (.aluRI32 .add .rsp (BitVec.ofNat 32 frameBytes))
+
 def loadLocToRegInsts (dst : Gpr) : RALinkedSlotLoc → List LinkedX86Inst
   | .reg r => if dst == r then [] else [.base (.movRR dst r)]
-  | .spill d => [.base (.loadSpill dst d)]
+  | .spill d => [loadSpillInst dst d]
   | .const imm => emitMovImmInsts dst imm
 
 def storeRegToLocInsts (src : Gpr) : RALinkedSlotLoc → Option (List LinkedX86Inst)
   | .reg r => some (if r == src then [] else [.base (.movRR r src)])
-  | .spill d => some [.base (.storeSpill d src)]
+  | .spill d => some [storeSpillInst d src]
   | .const _ => none
 
 def encodeLinkedInsts (insts : List LinkedX86Inst) : List UInt8 :=
@@ -2218,14 +2520,13 @@ def validatePrologueArgs (plan : RALinkedPlan) :
 def prologueSaveInsts (plan : RALinkedPlan) : List LinkedX86Inst :=
   (plan.savedRegs.map (fun r => LinkedX86Inst.base (.pushReg r))) ++
   (if plan.frameBytes > 0 then
-    [.base (.pushReg .rbp), .base (.movRR .rbp .rsp),
-     .base (.aluRI8 .sub .rsp (UInt8.ofNat plan.frameBytes).toBitVec)]
+    [.base (.pushReg .rbp), .base (.movRR .rbp .rsp), subRspInst plan.frameBytes]
    else [])
 
 def epilogueRestoreInsts (plan : RALinkedPlan) (retLoc : RALinkedSlotLoc) : List LinkedX86Inst :=
   loadLocToRegInsts .rax retLoc ++
   (if plan.frameBytes > 0 then
-    [.base (.aluRI8 .add .rsp (UInt8.ofNat plan.frameBytes).toBitVec), .base (.popReg .rbp)]
+    [addRspInst plan.frameBytes, .base (.popReg .rbp)]
    else []) ++
   (plan.savedRegs.reverse.map (fun r => LinkedX86Inst.base (.popReg r))) ++
   [.base .ret]
@@ -2260,7 +2561,7 @@ def validateRALinkedStmt (plan : RALinkedPlan) (linkTable : List LinkEntry) :
       | .err => .err
       | .ok c1 r1 pc1 => .ok c1 r1 pc1 (addUniqueNat dst (evictSameLoc plan dst valid))
     | some (.spill d) =>
-      match consumeLinkedInsts (emitMovImmInsts .rax imm ++ [.base (.storeSpill d .rax)]) cur rest pc with
+      match consumeLinkedInsts (emitMovImmInsts .rax imm ++ [storeSpillInst d .rax]) cur rest pc with
       | .err => .err
       | .ok c1 r1 pc1 => .ok c1 r1 pc1 (addUniqueNat dst (evictSameLoc plan dst valid))
   | .copy dst src, cur, rest, pc, valid =>
@@ -2271,7 +2572,7 @@ def validateRALinkedStmt (plan : RALinkedPlan) (linkTable : List LinkEntry) :
         | .err => .err
         | .ok c1 r1 pc1 => .ok c1 r1 pc1 (addUniqueNat dst (evictSameLoc plan dst valid))
       | some locSrc, some (.spill dDst) =>
-        match consumeLinkedInsts (loadLocToRegInsts .rax locSrc ++ [.base (.storeSpill dDst .rax)]) cur rest pc with
+        match consumeLinkedInsts (loadLocToRegInsts .rax locSrc ++ [storeSpillInst dDst .rax]) cur rest pc with
         | .err => .err
         | .ok c1 r1 pc1 => .ok c1 r1 pc1 (addUniqueNat dst (evictSameLoc plan dst valid))
       | _, _ => .err
@@ -2403,11 +2704,11 @@ def validateRALinkedStmt (plan : RALinkedPlan) (linkTable : List LinkEntry) :
       | some locCnt, some locIter =>
         let initInsts? : Option (List LinkedX86Inst) := match locIter with
           | .reg rIter => some [.base (.xorSelf32 rIter)]
-          | .spill dIter => some [.base (.xorSelf32 .rax), .base (.storeSpill dIter .rax)]
+          | .spill dIter => some [.base (.xorSelf32 .rax), storeSpillInst dIter .rax]
           | .const _ => none
         let incInsts? : Option (List LinkedX86Inst) := match locIter with
           | .reg rIter => some [.base (.incReg rIter)]
-          | .spill dIter => some [.base (.loadSpill .rax dIter), .base (.incReg .rax), .base (.storeSpill dIter .rax)]
+          | .spill dIter => some [loadSpillInst .rax dIter, .base (.incReg .rax), storeSpillInst dIter .rax]
           | .const _ => none
         match initInsts?, incInsts? with
         | some initInsts, some incInsts =>
@@ -2504,13 +2805,13 @@ def emitRALinkedStmtLen (plan : RALinkedPlan) : StoreWorldStmt → Nat
     match plan.loc? dst with
     | some (.const _) => 0
     | some (.reg r) => (encodeLinkedInsts (emitMovImmInsts r imm)).length
-    | some (.spill d) => (encodeLinkedInsts (emitMovImmInsts .rax imm ++ [.base (.storeSpill d .rax)])).length
+    | some (.spill d) => (encodeLinkedInsts (emitMovImmInsts .rax imm ++ [storeSpillInst d .rax])).length
     | none => 0
   | .copy dst src =>
     match plan.loc? src, plan.loc? dst with
     | some locSrc, some (.reg rDst) => (encodeLinkedInsts (loadLocToRegInsts rDst locSrc)).length
     | some locSrc, some (.spill dDst) =>
-      (encodeLinkedInsts (loadLocToRegInsts .rax locSrc ++ [.base (.storeSpill dDst .rax)])).length
+      (encodeLinkedInsts (loadLocToRegInsts .rax locSrc ++ [storeSpillInst dDst .rax])).length
     | _, _ => 0
   | .binOp op dst lhs rhs =>
     match plan.loc? lhs, plan.loc? rhs, plan.loc? dst with
@@ -2574,11 +2875,11 @@ def emitRALinkedStmtLen (plan : RALinkedPlan) : StoreWorldStmt → Nat
     | some locCnt, some locIter =>
       let initLen := match locIter with
         | .reg r => (encodeLinkedInsts [.base (.xorSelf32 r)]).length
-        | .spill d => (encodeLinkedInsts [.base (.xorSelf32 .rax), .base (.storeSpill d .rax)]).length
+        | .spill d => (encodeLinkedInsts [.base (.xorSelf32 .rax), storeSpillInst d .rax]).length
         | .const _ => 0
       let incLen := match locIter with
         | .reg r => (encodeLinkedInsts [.base (.incReg r)]).length
-        | .spill d => (encodeLinkedInsts [.base (.loadSpill .rax d), .base (.incReg .rax), .base (.storeSpill d .rax)]).length
+        | .spill d => (encodeLinkedInsts [loadSpillInst .rax d, .base (.incReg .rax), storeSpillInst d .rax]).length
         | .const _ => 0
       let cmpLen := (encodeLinkedInsts (loadLocToRegInsts .rax locIter ++ loadLocToRegInsts .rcx locCnt ++
         [.base (.cmpRR .rax .rcx)])).length
@@ -2596,13 +2897,13 @@ def emitRALinkedStmtChunksAcc (plan : RALinkedPlan) (linkTable : List LinkEntry)
     match plan.loc? dst with
     | some (.const _) => tail
     | some (.reg r) => encodeLinkedInsts (emitMovImmInsts r imm) :: tail
-    | some (.spill d) => encodeLinkedInsts (emitMovImmInsts .rax imm ++ [.base (.storeSpill d .rax)]) :: tail
+    | some (.spill d) => encodeLinkedInsts (emitMovImmInsts .rax imm ++ [storeSpillInst d .rax]) :: tail
     | none => tail
   | .copy dst src =>
     match plan.loc? src, plan.loc? dst with
     | some locSrc, some (.reg rDst) => encodeLinkedInsts (loadLocToRegInsts rDst locSrc) :: tail
     | some locSrc, some (.spill dDst) =>
-      encodeLinkedInsts (loadLocToRegInsts .rax locSrc ++ [.base (.storeSpill dDst .rax)]) :: tail
+      encodeLinkedInsts (loadLocToRegInsts .rax locSrc ++ [storeSpillInst dDst .rax]) :: tail
     | _, _ => tail
   | .binOp op dst lhs rhs =>
     match plan.loc? lhs, plan.loc? rhs, plan.loc? dst with
@@ -2678,11 +2979,11 @@ def emitRALinkedStmtChunksAcc (plan : RALinkedPlan) (linkTable : List LinkEntry)
     | some locCnt, some locIter =>
       let initBytes := encodeLinkedInsts (match locIter with
         | .reg r => [.base (.xorSelf32 r)]
-        | .spill d => [.base (.xorSelf32 .rax), .base (.storeSpill d .rax)]
+        | .spill d => [.base (.xorSelf32 .rax), storeSpillInst d .rax]
         | .const _ => [])
       let incBytes := encodeLinkedInsts (match locIter with
         | .reg r => [.base (.incReg r)]
-        | .spill d => [.base (.loadSpill .rax d), .base (.incReg .rax), .base (.storeSpill d .rax)]
+        | .spill d => [loadSpillInst .rax d, .base (.incReg .rax), storeSpillInst d .rax]
         | .const _ => [])
       let cmpBytes := encodeLinkedInsts (loadLocToRegInsts .rax locIter ++
         loadLocToRegInsts .rcx locCnt ++ [.base (.cmpRR .rax .rcx)])
@@ -2823,7 +3124,7 @@ structure RAStateRel (plan : RALinkedPlan) (init : MemAbiInitState) (stackLimit 
       match plan.loc? s with
       | some (.reg r) => st.regs r = env s
       | some (.spill d) =>
-        readMem64Le st.mem (st.regs .rbp - BitVec.ofNat 64 d.toNat) = env s
+        readMem64Le st.mem (st.regs .rbp - BitVec.ofNat 64 d) = env s
       | some (.const imm) => imm = env s
       | none => False
   heapAgree :
@@ -2940,7 +3241,7 @@ private theorem wfRALinkedPlan_unpack {plan : RALinkedPlan} {prog : StoreWorldPr
     prog.retSlot < plan.numSlots ∧
     listNoDup plan.savedRegs = true ∧
     (∀ r ∈ plan.savedRegs, isSavedAllocGpr r = true) ∧
-    plan.frameBytes ≤ 120 ∧
+    plan.frameBytes ≤ 32768 ∧
     plan.frameBytes % 8 = 0 ∧
     (∀ s loc, plan.loc? s = some loc → wfRALinkedSlotLoc plan.savedRegs plan.frameBytes loc = true) ∧
     (raStmtHasCall prog.body = true → raPlanCallerStack plan % 16 = 8) := by
@@ -3002,7 +3303,7 @@ private theorem savedRegs_len_le5 {rs : List Gpr}
 
 private theorem wfPlan_callerStack_le (plan : RALinkedPlan) (prog : StoreWorldProg)
     (hwf : wfRALinkedPlan plan prog = true) :
-    raPlanCallerStack plan ≤ 168 := by
+    raPlanCallerStack plan ≤ 32816 := by
   obtain ⟨_, _, _, _, _, hnd, hall, hfb, _, _, _⟩ := wfRALinkedPlan_unpack hwf
   have hlen := savedRegs_len_le5 hnd hall
   unfold raPlanCallerStack
@@ -3014,16 +3315,145 @@ private theorem zeroExtend_truncate_eq {imm : BitVec 64} (hlt : imm.toNat < 2 ^ 
   simp only [BitVec.truncate, BitVec.toNat_setWidth]
   rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
 
-private theorem signExtend_ofNat_lt128 (n : Nat) (hlt : n < 128) :
-    BitVec.signExtend 64 (UInt8.ofNat n).toBitVec = BitVec.ofNat 64 n := by
-  have hb : (UInt8.ofNat n).toBitVec.toNat = n := by
-    change (BitVec.ofNat 8 n).toNat = n
+private theorem signExtend_bv8_ofNat_lt128 (n : Nat) (hlt : n < 128) :
+    BitVec.signExtend 64 (BitVec.ofNat 8 n) = BitVec.ofNat 64 n := by
+  have hb : (BitVec.ofNat 8 n).toNat = n := by
     rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-  have hmsb : (UInt8.ofNat n).toBitVec.msb = false := by
+  have hmsb : (BitVec.ofNat 8 n).msb = false := by
     rw [BitVec.msb_eq_decide, hb]
     exact decide_eq_false (by omega)
   apply BitVec.eq_of_toNat_eq
   rw [BitVec.signExtend_eq_setWidth_of_msb_false hmsb, BitVec.toNat_setWidth, hb, BitVec.toNat_ofNat]
+
+private theorem signExtend_bv32_ofNat_lt2p31 (n : Nat) (hlt : n < 2 ^ 31) :
+    BitVec.signExtend 64 (BitVec.ofNat 32 n) = BitVec.ofNat 64 n := by
+  have hb : (BitVec.ofNat 32 n).toNat = n := by
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  have hmsb : (BitVec.ofNat 32 n).msb = false := by
+    rw [BitVec.msb_eq_decide, hb]
+    exact decide_eq_false (by omega)
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.signExtend_eq_setWidth_of_msb_false hmsb, BitVec.toNat_setWidth, hb, BitVec.toNat_ofNat]
+
+private theorem wfLinkedInst_loadSpillInst (dst : Gpr) (d : Nat)
+    (h8 : 8 ≤ d) (hmax : d ≤ 32768) (hmod : d % 8 = 0) :
+    wfLinkedInst (loadSpillInst dst d) := by
+  unfold loadSpillInst
+  split
+  · rename_i h120
+    have hu8 : (UInt8.ofNat d).toNat = d := by
+      change (BitVec.ofNat 8 d).toNat = d
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    exact ⟨by omega, by omega⟩
+  · split
+    · trivial
+    · rename_i hgt hne
+      have hne128 : d ≠ 128 := fun h => by subst h; simp at hne
+      exact ⟨by omega, hmax, hmod⟩
+
+private theorem stepRANonCall_loadSpillInst (readable writable : List MemRange)
+    (dst : Gpr) (hdst : dst ≠ .rsp) (d : Nat)
+    (h8 : 8 ≤ d) (hmax : d ≤ 32768) (hmod : d % 8 = 0)
+    (st : RALinkedState) (nextPc : Nat) :
+    stepRANonCall readable writable (loadSpillInst dst d) st nextPc =
+    some { st with regs := updateReg st.regs dst (readMem64Le st.mem (st.regs .rbp - BitVec.ofNat 64 d)), pc := nextPc } := by
+  have hne : (dst == .rsp) = false := beq_false_of_ne hdst
+  unfold loadSpillInst
+  split
+  · rename_i h120
+    have hu8 : (UInt8.ofNat d).toNat = d := by
+      change (BitVec.ofNat 8 d).toNat = d
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simp [stepRANonCall, hne, hu8]
+  · split
+    · rename_i _ h128
+      have heq : d = 128 := eq_of_beq h128
+      subst heq
+      simp [stepRANonCall, hne]
+    · simp [stepRANonCall, hne]
+
+private theorem wfLinkedInst_storeSpillInst (d : Nat) (src : Gpr)
+    (h8 : 8 ≤ d) (hmax : d ≤ 32768) (hmod : d % 8 = 0) :
+    wfLinkedInst (storeSpillInst d src) := by
+  unfold storeSpillInst
+  split
+  · rename_i h120
+    have hu8 : (UInt8.ofNat d).toNat = d := by
+      change (BitVec.ofNat 8 d).toNat = d
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    exact ⟨by omega, by omega⟩
+  · split
+    · trivial
+    · rename_i hgt hne
+      have hne128 : d ≠ 128 := fun h => by subst h; simp at hne
+      exact ⟨by omega, hmax, hmod⟩
+
+private theorem stepRANonCall_storeSpillInst (readable writable : List MemRange)
+    (d : Nat) (src : Gpr) (h8 : 8 ≤ d) (hmax : d ≤ 32768) (hmod : d % 8 = 0)
+    (st : RALinkedState) (nextPc : Nat) :
+    stepRANonCall readable writable (storeSpillInst d src) st nextPc =
+    some { st with mem := writeMem64Le st.mem (st.regs .rbp - BitVec.ofNat 64 d) (st.regs src), pc := nextPc } := by
+  unfold storeSpillInst
+  split
+  · rename_i h120
+    have hu8 : (UInt8.ofNat d).toNat = d := by
+      change (BitVec.ofNat 8 d).toNat = d
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simp [stepRANonCall, hu8]
+  · split
+    · rename_i _ h128
+      have heq : d = 128 := eq_of_beq h128
+      subst heq
+      simp [stepRANonCall]
+    · simp [stepRANonCall]
+
+private theorem wfLinkedInst_subRspInst (frameBytes : Nat) :
+    wfLinkedInst (subRspInst frameBytes) := by
+  unfold subRspInst; split <;> trivial
+
+private theorem wfLinkedInst_addRspInst (frameBytes : Nat) :
+    wfLinkedInst (addRspInst frameBytes) := by
+  unfold addRspInst; split <;> trivial
+
+private theorem stepRANonCall_subRspInst (readable writable : List MemRange)
+    (frameBytes : Nat) (hfbLe : frameBytes ≤ 32768) (st : RALinkedState) (nextPc : Nat) :
+    stepRANonCall readable writable (subRspInst frameBytes) st nextPc =
+    some { st with
+      regs := updateReg st.regs .rsp (st.regs .rsp - BitVec.ofNat 64 frameBytes)
+      pc := nextPc
+      stackDepth := st.stackDepth + frameBytes
+      peakStack := Nat.max st.peakStack (st.stackDepth + frameBytes) } := by
+  unfold subRspInst
+  split
+  · rename_i hle
+    have hlt : frameBytes < 128 := by omega
+    have hnat : (BitVec.ofNat 8 frameBytes).toNat = frameBytes := by
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simp [stepRANonCall, evalAluOp, hnat, hlt, signExtend_bv8_ofNat_lt128 frameBytes hlt]
+  · have hlt : frameBytes < 2 ^ 31 := by omega
+    have hnat : (BitVec.ofNat 32 frameBytes).toNat = frameBytes := by
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simp [stepRANonCall, evalAluOp, hnat, hlt, signExtend_bv32_ofNat_lt2p31 frameBytes hlt]
+
+private theorem stepRANonCall_addRspInst (readable writable : List MemRange)
+    (frameBytes : Nat) (hfbLe : frameBytes ≤ 32768) (st : RALinkedState) (nextPc : Nat)
+    (hge : st.stackDepth ≥ frameBytes) :
+    stepRANonCall readable writable (addRspInst frameBytes) st nextPc =
+    some { st with
+      regs := updateReg st.regs .rsp (st.regs .rsp + BitVec.ofNat 64 frameBytes)
+      pc := nextPc
+      stackDepth := st.stackDepth - frameBytes } := by
+  unfold addRspInst
+  split
+  · rename_i hle
+    have hlt : frameBytes < 128 := by omega
+    have hnat : (BitVec.ofNat 8 frameBytes).toNat = frameBytes := by
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simp [stepRANonCall, evalAluOp, hnat, hlt, hge, signExtend_bv8_ofNat_lt128 frameBytes hlt]
+  · have hlt : frameBytes < 2 ^ 31 := by omega
+    have hnat : (BitVec.ofNat 32 frameBytes).toNat = frameBytes := by
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simp [stepRANonCall, evalAluOp, hnat, hlt, hge, signExtend_bv32_ofNat_lt2p31 frameBytes hlt]
 
 private theorem consumeLinkedInsts_append {is1 is2 : List LinkedX86Inst}
     {cur c2 : List UInt8} {rest r2 : List (List UInt8)} {pc pc2 : Nat}
@@ -3161,17 +3591,20 @@ private theorem exec_loadLocToRegInsts {image : List UInt8} {callees : List RALi
         exact ⟨1, st.flags, ExecRALinked.single hstep, by omega, hm1⟩
   | spill d =>
     dsimp only at hsm
-    simp only [wfRALinkedSlotLoc, Bool.and_eq_true, decide_eq_true_eq] at hwfLoc
+    simp only [wfRALinkedSlotLoc, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hwfLoc
+    rcases hwfLoc with ⟨⟨⟨hd8, _⟩, hdmod⟩, hdmax⟩
     simp only [loadLocToRegInsts, consumeLinkedInsts] at hcon
-    cases hc : consumeBytesAt (encodeLinkedInst (.base (.loadSpill dst d))) cur rest pc with
+    cases hc : consumeBytesAt (encodeLinkedInst (loadSpillInst dst d)) cur rest pc with
     | err => rw [hc] at hcon; cases hcon
     | ok ca ra pca =>
       rw [hc] at hcon; injection hcon with h1 h2 h3; subst h1 h2 h3
-      have hwfI : wfLinkedInst (.base (.loadSpill dst d)) := ⟨by omega, by omega⟩
+      have hwfI := wfLinkedInst_loadSpillInst dst d hd8 hdmax hdmod
+      have hstEq := stepRANonCall_loadSpillInst readable writable dst hdst d hd8 hdmax hdmod st pca
+      rw [hsm] at hstEq
       obtain ⟨hstep, hm1⟩ := exec_single_nonCall (callees := callees) (readable := readable)
         (writable := writable) (havoc := havoc)
         (st' := { st with regs := updateReg st.regs dst (env s), pc := pca })
-        hm hc hwfI hrel.notHalted hrel.pcEq (by simp [stepRANonCall, hne, hsm])
+        hm hc hwfI hrel.notHalted hrel.pcEq hstEq
       exact ⟨1, st.flags, ExecRALinked.single hstep, by omega, hm1⟩
   | const imm =>
     dsimp only at hsm
@@ -3326,25 +3759,27 @@ private theorem exec_storeRegToLocInsts {image : List UInt8} {callees : List RAL
         }
   | spill d =>
     simp only [wfRALinkedSlotLoc, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hwl
-    rcases hwl with ⟨⟨⟨hd8, hdfb⟩, hdmod⟩, hd120⟩
+    rcases hwl with ⟨⟨⟨hd8, hdfb⟩, hdmod⟩, hdmax⟩
     simp only [storeRegToLocInsts, Option.some.injEq] at hstI; subst hstI
     simp only [consumeLinkedInsts] at hcon
-    cases hc : consumeBytesAt (encodeLinkedInst (.base (.storeSpill d src))) cur rest pc with
+    cases hc : consumeBytesAt (encodeLinkedInst (storeSpillInst d src)) cur rest pc with
     | err => rw [hc] at hcon; cases hcon
     | ok ca ra pca =>
       rw [hc] at hcon; injection hcon with h1 h2 h3; subst h1 h2 h3
-      have hwfI : wfLinkedInst (.base (.storeSpill d src)) := ⟨by omega, by omega⟩
-      let st1 : RALinkedState := { st with mem := writeMem64Le st.mem (st.regs .rbp - BitVec.ofNat 64 d.toNat) val, pc := pca }
+      have hwfI := wfLinkedInst_storeSpillInst d src hd8 hdmax hdmod
+      let st1 : RALinkedState := { st with mem := writeMem64Le st.mem (st.regs .rbp - BitVec.ofNat 64 d) val, pc := pca }
+      have hstEq := stepRANonCall_storeSpillInst readable writable d src hd8 hdmax hdmod st pca
+      rw [hsrcVal] at hstEq
       obtain ⟨hstep, hm1⟩ := exec_single_nonCall (callees := callees) (readable := readable)
         (writable := writable) (havoc := havoc) (st' := st1)
-        hm hc hwfI hrel.notHalted hrel.pcEq (by simp [stepRANonCall, hsrcVal, st1])
+        hm hc hwfI hrel.notHalted hrel.pcEq hstEq
       have hfbPos : plan.frameBytes > 0 := by omega
       have hrbp : st.regs .rbp = init.rsp0 - BitVec.ofNat 64 (8 * plan.savedRegs.length + 8) := by
         have hr := hrel.rbpEq; simp only [hfbPos, ↓reduceIte] at hr; exact hr
-      have haddr : st.regs .rbp - BitVec.ofNat 64 d.toNat =
-          init.rsp0 - BitVec.ofNat 64 (8 * plan.savedRegs.length + 8 + d.toNat) := by
+      have haddr : st.regs .rbp - BitVec.ofNat 64 d =
+          init.rsp0 - BitVec.ofNat 64 (8 * plan.savedRegs.length + 8 + d) := by
         rw [hrbp, bv64_sub_ofNat_sub_ofNat]
-      have hoffLe : 8 * plan.savedRegs.length + 8 + d.toNat ≤ raPlanCallerStack plan := by
+      have hoffLe : 8 * plan.savedRegs.length + 8 + d ≤ raPlanCallerStack plan := by
         unfold raPlanCallerStack; simp only [hfbPos, ↓reduceIte]; omega
       refine ⟨1, st1, ExecRALinked.single hstep, by omega, rfl, rfl, fun _ _ _ _ => rfl, ?_, hm1⟩
       refine {
@@ -3356,7 +3791,7 @@ private theorem exec_storeRegToLocInsts {image : List UInt8} {callees : List RAL
         retSlotIntact := by
           dsimp only [st1]; rw [haddr]
           have hdisj := stackSlot_disjoint_of_diff init.rsp0 (off1 := 0)
-            (off2 := 8 * plan.savedRegs.length + 8 + d.toNat) (by omega) (by omega) (Or.inl (by omega))
+            (off2 := 8 * plan.savedRegs.length + 8 + d) (by omega) (by omega) (Or.inl (by omega))
           have h0 : init.rsp0 - BitVec.ofNat 64 0 = init.rsp0 := by simp
           rw [h0] at hdisj
           rw [readMem64Le_writeMem64Le_disjoint _ _ _ _ hdisj]; exact hrel.retSlotIntact
@@ -3365,14 +3800,14 @@ private theorem exec_storeRegToLocInsts {image : List UInt8} {callees : List RAL
           have hiLt : i < plan.savedRegs.length := (List.getElem?_eq_some_iff.mp hget).1
           dsimp only [st1]; rw [haddr]
           have hdisj := stackSlot_disjoint_of_diff init.rsp0 (off1 := 8 * (i + 1))
-            (off2 := 8 * plan.savedRegs.length + 8 + d.toNat) (by omega) (by omega) (Or.inl (by omega))
+            (off2 := 8 * plan.savedRegs.length + 8 + d) (by omega) (by omega) (Or.inl (by omega))
           rw [readMem64Le_writeMem64Le_disjoint _ _ _ _ hdisj]
           exact hrel.savedRegsIntact i ri hget
         savedRbpIntact := by
           intro _
           dsimp only [st1]; rw [haddr]
           have hdisj := stackSlot_disjoint_of_diff init.rsp0 (off1 := 8 * plan.savedRegs.length + 8)
-            (off2 := 8 * plan.savedRegs.length + 8 + d.toNat) (by omega) (by omega) (Or.inl (by omega))
+            (off2 := 8 * plan.savedRegs.length + 8 + d) (by omega) (by omega) (Or.inl (by omega))
           rw [readMem64Le_writeMem64Le_disjoint _ _ _ _ hdisj]
           exact hrel.savedRbpIntact hfbPos
         unsavedCalleePreserved := hrel.unsavedCalleePreserved
@@ -3392,21 +3827,20 @@ private theorem exec_storeRegToLocInsts {image : List UInt8} {callees : List RAL
               dsimp only [st1] at hsm ⊢
               have hws := hwfU.2.2.2.2.2.2.2.2.2.1 s (.spill ds) hsLoc
               simp only [wfRALinkedSlotLoc, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hws
-              have hneD : ds.toNat ≠ d.toNat := by
+              have hneD : ds ≠ d := by
                 intro heq
-                have hdeq : d = ds := UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq heq.symm)
-                subst hdeq; simp [RALinkedSlotLoc.samePhysicalLoc] at hdiff
-              have hsep : 8 * plan.savedRegs.length + 8 + ds.toNat + 8 ≤
-                  8 * plan.savedRegs.length + 8 + d.toNat ∨
-                  8 * plan.savedRegs.length + 8 + d.toNat + 8 ≤
-                  8 * plan.savedRegs.length + 8 + ds.toNat := by omega
-              have haddrS : st.regs .rbp - BitVec.ofNat 64 ds.toNat =
-                  init.rsp0 - BitVec.ofNat 64 (8 * plan.savedRegs.length + 8 + ds.toNat) := by
+                subst heq; simp [RALinkedSlotLoc.samePhysicalLoc] at hdiff
+              have hsep : 8 * plan.savedRegs.length + 8 + ds + 8 ≤
+                  8 * plan.savedRegs.length + 8 + d ∨
+                  8 * plan.savedRegs.length + 8 + d + 8 ≤
+                  8 * plan.savedRegs.length + 8 + ds := by omega
+              have haddrS : st.regs .rbp - BitVec.ofNat 64 ds =
+                  init.rsp0 - BitVec.ofNat 64 (8 * plan.savedRegs.length + 8 + ds) := by
                 rw [hrbp, bv64_sub_ofNat_sub_ofNat]
               rw [haddr, haddrS]
               have hdisj := stackSlot_disjoint_of_diff init.rsp0
-                (off1 := 8 * plan.savedRegs.length + 8 + ds.toNat)
-                (off2 := 8 * plan.savedRegs.length + 8 + d.toNat) (by omega) (by omega) hsep
+                (off1 := 8 * plan.savedRegs.length + 8 + ds)
+                (off2 := 8 * plan.savedRegs.length + 8 + d) (by omega) (by omega) hsep
               rw [readMem64Le_writeMem64Le_disjoint _ _ _ _ hdisj, ← haddrS]
               exact hsm
             | const imm => exact hsm
@@ -4334,7 +4768,7 @@ private theorem exec_prologue {imageChunks : List (List UInt8)} {callees : List 
         | err => rw [hc2] at hframe; cases hframe
         | ok cb rb pcb =>
           rw [hc2] at hframe; dsimp only at hframe
-          cases hc3 : consumeBytesAt (encodeLinkedInst (.base (.aluRI8 .sub .rsp (UInt8.ofNat plan.frameBytes).toBitVec))) cb rb pcb with
+          cases hc3 : consumeBytesAt (encodeLinkedInst (subRspInst plan.frameBytes)) cb rb pcb with
           | err => rw [hc3] at hframe; cases hframe
           | ok cc rc pcc =>
             rw [hc3] at hframe; dsimp only at hframe; injection hframe with he1 he2 he3; subst he1 he2 he3
@@ -4366,17 +4800,14 @@ private theorem exec_prologue {imageChunks : List (List UInt8)} {callees : List 
             obtain ⟨hs2, hmb⟩ := exec_single_nonCall (callees := callees) (readable := init.readable)
               (writable := writable) (havoc := havoc) (st := st1) (st' := st2) hma hc2 trivial hrunP rfl (by
                 simp [stepRANonCall, st1, st2])
-            have hfbLt : plan.frameBytes < 128 := by have := hwfU.2.2.2.2.2.2.2.1; omega
-            have hfbU8 : (UInt8.ofNat plan.frameBytes).toBitVec.toNat = plan.frameBytes := by
-              change (BitVec.ofNat 8 plan.frameBytes).toNat = plan.frameBytes
-              rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+            have hfbLe : plan.frameBytes ≤ 32768 := hwfU.2.2.2.2.2.2.2.1
             have hcallerEq : raPlanCallerStack plan = offRbp + plan.frameBytes := by
               unfold raPlanCallerStack; simp only [hfb, ↓reduceIte, offRbp]; omega
-            have hrsp2 : st2.regs .rsp - BitVec.signExtend 64 (UInt8.ofNat plan.frameBytes).toBitVec =
+            have hrsp2 : st2.regs .rsp - BitVec.ofNat 64 plan.frameBytes =
                 init.rsp0 - BitVec.ofNat 64 (raPlanCallerStack plan) := by
               have hr2 : st2.regs .rsp = init.rsp0 - BitVec.ofNat 64 offRbp := by
                 dsimp only [st2, st1]; rw [updateReg_ne _ _ (by decide : Gpr.rsp ≠ Gpr.rbp), updateReg_eq]
-              rw [hr2, signExtend_ofNat_lt128 plan.frameBytes hfbLt, bv64_sub_ofNat_sub_ofNat, ← hcallerEq]
+              rw [hr2, bv64_sub_ofNat_sub_ofNat, ← hcallerEq]
             let st3 : RALinkedState := {
               st2 with
               regs := updateReg st2.regs .rsp (init.rsp0 - BitVec.ofNat 64 (raPlanCallerStack plan))
@@ -4384,16 +4815,15 @@ private theorem exec_prologue {imageChunks : List (List UInt8)} {callees : List 
               stackDepth := raPlanCallerStack plan
               peakStack := raPlanCallerStack plan
             }
+            have hstep3 := stepRANonCall_subRspInst init.readable writable plan.frameBytes hfbLe st2 pcc
+            have hdep2 : st2.stackDepth + plan.frameBytes = raPlanCallerStack plan := by
+              simp [st2, st1, hcallerEq]
+            have hpk2 : Nat.max st2.peakStack (raPlanCallerStack plan) = raPlanCallerStack plan := by
+              simp only [Nat.max, st2, st1]; omega
+            rw [hrsp2, hdep2, hpk2] at hstep3
             obtain ⟨hs3, hmc⟩ := exec_single_nonCall (callees := callees) (readable := init.readable)
-              (writable := writable) (havoc := havoc) (st := st2) (st' := st3) hmb hc3 trivial hrunP rfl (by
-                dsimp only [stepRANonCall, evalAluOp]
-                rw [hfbU8]
-                have hdep2 : st2.stackDepth + plan.frameBytes = raPlanCallerStack plan := by
-                  simp [st2, st1, hcallerEq]
-                have hpk2 : Nat.max st2.peakStack (raPlanCallerStack plan) = raPlanCallerStack plan := by
-                  simp only [Nat.max, st2, st1]; omega
-                simp only [hfbLt, decide_true, beq_self_eq_true, Bool.true_and, ↓reduceIte, hrsp2, hdep2, hpk2]
-                rfl)
+              (writable := writable) (havoc := havoc) (st := st2) (st' := st3) hmb hc3
+              (wfLinkedInst_subRspInst plan.frameBytes) hrunP rfl hstep3
             have hoffLe : offRbp ≤ stackLimit := by omega
             refine ⟨3, st3, .step hs1 (.step hs2 (.single hs3)), by omega, rfl, rfl, ?_, ?_, hmc⟩
             · intro k hk
@@ -4715,7 +5145,7 @@ private theorem exec_epilogue {image : List UInt8} {callees : List RALinkedCalle
         CursorMatches image cB rB pcB := by
     by_cases hfb : plan.frameBytes > 0
     · simp only [hfb, ↓reduceIte, consumeLinkedInsts] at hframePop
-      cases hc1 : consumeBytesAt (encodeLinkedInst (.base (.aluRI8 .add .rsp (UInt8.ofNat plan.frameBytes).toBitVec))) cA rA pcA with
+      cases hc1 : consumeBytesAt (encodeLinkedInst (addRspInst plan.frameBytes)) cA rA pcA with
       | err => rw [hc1] at hframePop; cases hframePop
       | ok ca ra pca =>
         rw [hc1] at hframePop; dsimp only at hframePop
@@ -4723,31 +5153,27 @@ private theorem exec_epilogue {image : List UInt8} {callees : List RALinkedCalle
         | err => rw [hc2] at hframePop; cases hframePop
         | ok cb rb pcb =>
           rw [hc2] at hframePop; dsimp only at hframePop; injection hframePop with he1 he2 he3; subst he1 he2 he3
-          have hfbLt : plan.frameBytes < 128 := by have := hwfU.2.2.2.2.2.2.2.1; omega
-          have hfbU8 : (UInt8.ofNat plan.frameBytes).toBitVec.toNat = plan.frameBytes := by
-            change (BitVec.ofNat 8 plan.frameBytes).toNat = plan.frameBytes
-            rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+          have hfbLe : plan.frameBytes ≤ 32768 := hwfU.2.2.2.2.2.2.2.1
           have hcallerEq : raPlanCallerStack plan = 8 * plan.savedRegs.length + 8 + plan.frameBytes := by
             unfold raPlanCallerStack; simp only [hfb, ↓reduceIte]; omega
-          have hrspA : st1.regs .rsp + BitVec.signExtend 64 (UInt8.ofNat plan.frameBytes).toBitVec =
+          have hrspA : st1.regs .rsp + BitVec.ofNat 64 plan.frameBytes =
               init.rsp0 - BitVec.ofNat 64 (8 * plan.savedRegs.length + 8) := by
-            rw [hrel1.rspEq, hcallerEq, ← bv64_sub_ofNat_sub_ofNat,
-                signExtend_ofNat_lt128 plan.frameBytes hfbLt, BitVec.sub_add_cancel]
+            rw [hrel1.rspEq, hcallerEq, ← bv64_sub_ofNat_sub_ofNat, BitVec.sub_add_cancel]
           let stA : RALinkedState := {
             st1 with
             regs := updateReg st1.regs .rsp (init.rsp0 - BitVec.ofNat 64 (8 * plan.savedRegs.length + 8))
             pc := pca
             stackDepth := 8 * plan.savedRegs.length + 8
           }
+          have hge1 : st1.stackDepth ≥ plan.frameBytes := by
+            rw [hrel1.stackDepthEq, hcallerEq]; omega
+          have hsub1 : st1.stackDepth - plan.frameBytes = 8 * plan.savedRegs.length + 8 := by
+            rw [hrel1.stackDepthEq, hcallerEq]; omega
+          have hstepA := stepRANonCall_addRspInst init.readable writable plan.frameBytes hfbLe st1 pca hge1
+          rw [hrspA, hsub1] at hstepA
           obtain ⟨hs1, hma⟩ := exec_single_nonCall (callees := callees) (readable := init.readable)
-            (writable := writable) (havoc := havoc) (st := st1) (st' := stA) hmA hc1 trivial hrel1.notHalted hrel1.pcEq (by
-              dsimp only [stepRANonCall, evalAluOp]
-              rw [hfbU8, hrel1.stackDepthEq, hcallerEq, hrspA]
-              have hge : 8 * plan.savedRegs.length + 8 + plan.frameBytes ≥ plan.frameBytes := by omega
-              have hsub : 8 * plan.savedRegs.length + 8 + plan.frameBytes - plan.frameBytes =
-                  8 * plan.savedRegs.length + 8 := by omega
-              simp only [hfbLt, hge, hsub, decide_true, beq_self_eq_true, Bool.true_and, ↓reduceIte]
-              rfl)
+            (writable := writable) (havoc := havoc) (st := st1) (st' := stA) hmA hc1
+            (wfLinkedInst_addRspInst plan.frameBytes) hrel1.notHalted hrel1.pcEq hstepA
           have hreadRbp : readMem64Le stA.mem (stA.regs .rsp) = init.rbp0 := by
             dsimp only [stA]; rw [updateReg_eq]; exact hrel1.savedRbpIntact hfb
           have hrspB : stA.regs .rsp + 8#64 = init.rsp0 - BitVec.ofNat 64 (8 * plan.savedRegs.length) := by
@@ -5268,7 +5694,7 @@ private theorem exec_callSite {image : List UInt8} {callees : List RALinkedCalle
                           have hrbp1 : st1.regs .rbp = init.rsp0 - BitVec.ofNat 64 (8 * plan.savedRegs.length + 8) := by
                             have hr := hrel1.rbpEq; simp only [hfb, ↓reduceIte] at hr; exact hr
                           have hrbp2 : st2.regs .rbp = st1.regs .rbp := by dsimp [st2, applyCallPostRegs]; exact hrbpP
-                          have hoff : 8 * plan.savedRegs.length + 8 + d.toNat ≤ raPlanCallerStack plan := by
+                          have hoff : 8 * plan.savedRegs.length + 8 + d ≤ raPlanCallerStack plan := by
                             unfold raPlanCallerStack; simp only [hfb, ↓reduceIte]; omega
                           rw [hrbp2, hrbp1, bv64_sub_ofNat_sub_ofNat, hreadCallerSlot _ hoff, ← bv64_sub_ofNat_sub_ofNat, ← hrbp1]
                           exact hsm
@@ -5316,7 +5742,7 @@ private theorem exec_forLoop_iter {image : List UInt8} {callees : List RALinkedC
       ∃ sLoc, plan.loc? s = some sLoc ∧ locIter.samePhysicalLoc sLoc = false)
     (hincDef : incInsts = match locIter with
       | .reg r => [.base (.incReg r)]
-      | .spill d => [.base (.loadSpill .rax d), .base (.incReg .rax), .base (.storeSpill d .rax)]
+      | .spill d => [loadSpillInst .rax d, .base (.incReg .rax), storeSpillInst d .rax]
       | .const _ => [])
     (hnotConst : ∀ imm, locIter ≠ .const imm)
     (hmHead : CursorMatches image cHead rHead pcHead)
@@ -5493,7 +5919,7 @@ private theorem exec_forLoop_iter {image : List UInt8} {callees : List RALinkedC
             exact ⟨1, stI, .single hsI, by omega, rfl, raStateRel_subset_valid hsubEv hrelEv⟩
         | spill dIter =>
           subst hincDef; simp only [consumeLinkedInsts] at hincCon
-          cases hc1 : consumeBytesAt (encodeLinkedInst (.base (.loadSpill .rax dIter))) cInc rInc pcInc with
+          cases hc1 : consumeBytesAt (encodeLinkedInst (loadSpillInst .rax dIter)) cInc rInc pcInc with
           | err => rw [hc1] at hincCon; cases hincCon
           | ok cA rA pcA =>
             rw [hc1] at hincCon; dsimp only at hincCon
@@ -5501,20 +5927,23 @@ private theorem exec_forLoop_iter {image : List UInt8} {callees : List RALinkedC
             | err => rw [hc2] at hincCon; cases hincCon
             | ok cB rB pcB =>
               rw [hc2] at hincCon; dsimp only at hincCon
-              cases hc3 : consumeBytesAt (encodeLinkedInst (.base (.storeSpill dIter .rax))) cB rB pcB with
+              cases hc3 : consumeBytesAt (encodeLinkedInst (storeSpillInst dIter .rax)) cB rB pcB with
               | err => rw [hc3] at hincCon; cases hincCon
               | ok cC rC pcC =>
                 rw [hc3] at hincCon; dsimp only at hincCon; injection hincCon with h1 h2 h3; subst h1 h2 h3
                 have hwl := hwfU.2.2.2.2.2.2.2.2.2.1 iterSlot (.spill dIter) hlocIter
-                simp only [wfRALinkedSlotLoc, Bool.and_eq_true, decide_eq_true_eq] at hwl
-                have hwfL : wfLinkedInst (.base (.loadSpill .rax dIter)) := ⟨by omega, by omega⟩
-                have hcur : readMem64Le stB.mem (stB.regs .rbp - BitVec.ofNat 64 dIter.toNat) = BitVec.ofNat 64 base := by
+                simp only [wfRALinkedSlotLoc, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hwl
+                rcases hwl with ⟨⟨⟨hd8, _⟩, hdmod⟩, hdmax⟩
+                have hwfL := wfLinkedInst_loadSpillInst .rax dIter hd8 hdmax hdmod
+                have hcur : readMem64Le stB.mem (stB.regs .rbp - BitVec.ofNat 64 dIter) = BitVec.ofNat 64 base := by
                   have hsm := hrelB.slotsMatch iterSlot hiterMem
                   rw [hlocIter] at hsm; exact hsm.trans hiterPres
                 let stA : RALinkedState := { stB with regs := updateReg stB.regs .rax (BitVec.ofNat 64 base), pc := pcA }
+                have hstepA := stepRANonCall_loadSpillInst init.readable writable .rax (by decide) dIter hd8 hdmax hdmod stB pcA
+                rw [hcur] at hstepA
                 obtain ⟨hsA, hmA⟩ := exec_single_nonCall (callees := callees) (readable := init.readable)
                   (writable := writable) (havoc := havoc) (st := stB) (st' := stA) hmInc hc1 hwfL
-                  hrelB.notHalted hrelB.pcEq (by simp [stepRANonCall, hcur, stA])
+                  hrelB.notHalted hrelB.pcEq hstepA
                 let stInc : RALinkedState := { stA with regs := updateReg stA.regs .rax (BitVec.ofNat 64 base + 1#64), pc := pcB }
                 obtain ⟨hsInc, hmB⟩ := exec_single_nonCall (callees := callees) (readable := init.readable)
                   (writable := writable) (havoc := havoc) (st := stA) (st' := stInc) hmA hc2 trivial
@@ -5523,7 +5952,7 @@ private theorem exec_forLoop_iter {image : List UInt8} {callees : List RALinkedC
                   raStateRel_update_scratch hwfPlan ⟨rfl, by decide, by decide⟩ hrelB
                 have hrelInc : RAStateRel plan init stackLimit pcB loopInv res1.1 res1.2 stInc :=
                   raStateRel_update_scratch hwfPlan ⟨rfl, by decide, by decide⟩ hrelA
-                have hconStore : consumeLinkedInsts [.base (.storeSpill dIter .rax)] cB rB pcB = .ok cC rC (pcExit - 5) := by
+                have hconStore : consumeLinkedInsts [storeSpillInst dIter .rax] cB rB pcB = .ok cC rC (pcExit - 5) := by
                   simp [consumeLinkedInsts, hc3]
                 obtain ⟨nS, stI, hexS, hnS, hpkS, _, _, hrelS, _⟩ :=
                   exec_storeRegToLocInsts (callees := callees) (readable := init.readable)
@@ -5640,7 +6069,7 @@ private theorem validateRALinkedStmt_cursor {img : List UInt8} {pl : RALinkedPla
           exact consumeLinkedInsts_cursor hm hc
       | spill d =>
         dsimp only at h
-        cases hc : consumeLinkedInsts (emitMovImmInsts .rax imm ++ [.base (.storeSpill d .rax)]) cu re p with
+        cases hc : consumeLinkedInsts (emitMovImmInsts .rax imm ++ [storeSpillInst d .rax]) cu re p with
         | err => rw [hc] at h; cases h
         | ok c1 r1 p1 =>
           rw [hc] at h; simp only [ScanValRes.ok.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl⟩
@@ -5668,7 +6097,7 @@ private theorem validateRALinkedStmt_cursor {img : List UInt8} {pl : RALinkedPla
               exact consumeLinkedInsts_cursor hm hc
           | spill dD =>
             dsimp only at h
-            cases hc : consumeLinkedInsts (loadLocToRegInsts .rax lS ++ [.base (.storeSpill dD .rax)]) cu re p with
+            cases hc : consumeLinkedInsts (loadLocToRegInsts .rax lS ++ [storeSpillInst dD .rax]) cu re p with
             | err => rw [hc] at h; cases h
             | ok c1 r1 p1 =>
               rw [hc] at h; simp only [ScanValRes.ok.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl⟩
@@ -5977,7 +6406,7 @@ private theorem validateRALinkedStmt_sound {image : List UInt8} {callees : List 
             raStateRel_write_reg hwfPlan hloc hrel, hm1⟩
       | spill d =>
         dsimp only at hval
-        cases hcon : consumeLinkedInsts (emitMovImmInsts .rax imm ++ [.base (.storeSpill d .rax)]) cur rest pc with
+        cases hcon : consumeLinkedInsts (emitMovImmInsts .rax imm ++ [storeSpillInst d .rax]) cur rest pc with
         | err => rw [hcon] at hval; cases hval
         | ok c1 r1 pc1 =>
           rw [hcon] at hval; simp only [ScanValRes.ok.injEq] at hval; rcases hval with ⟨rfl, rfl, rfl, rfl⟩
@@ -6028,7 +6457,7 @@ private theorem validateRALinkedStmt_sound {image : List UInt8} {callees : List 
                 raStateRel_write_reg hwfPlan hlocD hrel, hm1⟩
           | spill dDst =>
             dsimp only at hval
-            cases hcon : consumeLinkedInsts (loadLocToRegInsts .rax locSrc ++ [.base (.storeSpill dDst .rax)]) cur rest pc with
+            cases hcon : consumeLinkedInsts (loadLocToRegInsts .rax locSrc ++ [storeSpillInst dDst .rax]) cur rest pc with
             | err => rw [hcon] at hval; cases hval
             | ok c1 r1 pc1 =>
               rw [hcon] at hval; simp only [ScanValRes.ok.injEq] at hval; rcases hval with ⟨rfl, rfl, rfl, rfl⟩
@@ -6405,7 +6834,7 @@ private theorem validateRALinkedStmt_sound {image : List UInt8} {callees : List 
                         have hfb : plan.frameBytes > 0 := by omega
                         have hrbp3 : st3.regs .rbp = init.rsp0 - BitVec.ofNat 64 (8 * plan.savedRegs.length + 8) := by
                           have hr := hrel3.rbpEq; simp only [hfb, ↓reduceIte] at hr; exact hr
-                        have hoff : 8 * plan.savedRegs.length + 8 + d.toNat ≤ raPlanCallerStack plan := by
+                        have hoff : 8 * plan.savedRegs.length + 8 + d ≤ raPlanCallerStack plan := by
                           unfold raPlanCallerStack; simp only [hfb, ↓reduceIte]; omega
                         dsimp only [st4] at hsm ⊢
                         rw [hrbp3, bv64_sub_ofNat_sub_ofNat,
@@ -6542,7 +6971,7 @@ private theorem validateRALinkedStmt_sound {image : List UInt8} {callees : List 
                         have hfb : plan.frameBytes > 0 := by omega
                         have hrbp4 : st4.regs .rbp = init.rsp0 - BitVec.ofNat 64 (8 * plan.savedRegs.length + 8) := by
                           have hr := hrel4.rbpEq; simp only [hfb, ↓reduceIte] at hr; exact hr
-                        have hoff : 8 * plan.savedRegs.length + 8 + d.toNat ≤ raPlanCallerStack plan := by
+                        have hoff : 8 * plan.savedRegs.length + 8 + d ≤ raPlanCallerStack plan := by
                           unfold raPlanCallerStack; simp only [hfb, ↓reduceIte]; omega
                         dsimp only [st5] at hsm ⊢
                         rw [hrbp4, bv64_sub_ofNat_sub_ofNat,
@@ -6868,7 +7297,7 @@ private theorem validateRALinkedStmt_sound {image : List UInt8} {callees : List 
               · cases hval
           | spill dIter =>
             dsimp only at hval
-            cases hInit : consumeLinkedInsts [.base (.xorSelf32 .rax), .base (.storeSpill dIter .rax)] cur rest pc with
+            cases hInit : consumeLinkedInsts [.base (.xorSelf32 .rax), storeSpillInst dIter .rax] cur rest pc with
             | err => rw [hInit] at hval; cases hval
             | ok c1 r1 pcHead =>
               rw [hInit] at hval; dsimp only at hval
@@ -6896,7 +7325,7 @@ private theorem validateRALinkedStmt_sound {image : List UInt8} {callees : List 
                         rw [hBodyVal] at hval; dsimp only at hval
                         split at hval
                         · rename_i hsubOut
-                          cases hInc : consumeLinkedInsts [.base (.loadSpill .rax dIter), .base (.incReg .rax), .base (.storeSpill dIter .rax)] c5 r5 pcInc with
+                          cases hInc : consumeLinkedInsts [loadSpillInst .rax dIter, .base (.incReg .rax), storeSpillInst dIter .rax] c5 r5 pcInc with
                           | err => rw [hInc] at hval; cases hval
                           | ok c6 r6 pc6 =>
                             rw [hInc] at hval; dsimp only at hval
@@ -6912,13 +7341,13 @@ private theorem validateRALinkedStmt_sound {image : List UInt8} {callees : List 
                                 · rename_i htgts
                                   simp only [Bool.and_eq_true, beq_iff_eq, ScanValRes.ok.injEq] at htgts hval
                                   rcases hval with ⟨rfl, rfl, rfl, rfl⟩
-                                  -- Execute `xorSelf32 .rax; storeSpill dIter .rax`
+                                  -- Execute `xorSelf32 .rax; storeSpillInst dIter .rax`
                                   simp only [consumeLinkedInsts] at hInit
                                   cases hcX : consumeBytesAt (encodeLinkedInst (.base (.xorSelf32 .rax))) cur rest pc with
                                   | err => rw [hcX] at hInit; cases hInit
                                   | ok ca ra pca =>
                                     rw [hcX] at hInit; dsimp only at hInit
-                                    cases hcS : consumeBytesAt (encodeLinkedInst (.base (.storeSpill dIter .rax))) ca ra pca with
+                                    cases hcS : consumeBytesAt (encodeLinkedInst (storeSpillInst dIter .rax)) ca ra pca with
                                     | err => rw [hcS] at hInit; cases hInit
                                     | ok cb rb pcb =>
                                       rw [hcS] at hInit; dsimp only at hInit; injection hInit with he1 he2 he3; subst he1 he2 he3
@@ -6928,7 +7357,7 @@ private theorem validateRALinkedStmt_sound {image : List UInt8} {callees : List 
                                         hrel.notHalted hrel.pcEq (by simp [stepRANonCall, stX])
                                       have hrelX : RAStateRel plan init stackLimit pca valid env w stX :=
                                         raStateRel_update_scratch hwfPlan ⟨rfl, by decide, by decide⟩ hrel
-                                      have hconS : consumeLinkedInsts [.base (.storeSpill dIter .rax)] ca ra pca = .ok cb rb pcb := by
+                                      have hconS : consumeLinkedInsts [storeSpillInst dIter .rax] ca ra pca = .ok cb rb pcb := by
                                         simp [consumeLinkedInsts, hcS]
                                       obtain ⟨nS, st0, hexS, hnS, hpk0, _, _, hrel0Full, hmHead⟩ :=
                                         exec_storeRegToLocInsts (callees := callees) (readable := init.readable)
@@ -7368,7 +7797,8 @@ private theorem stepRALinked_eq_stepDet
     rw [hrun]; simp only [Bool.false_eq_true, ↓reduceIte, hdec]
     cases inst with
     | callRel32 _ => simp [stepRANonCall] at hns
-    | base _ | loadMemSub _ _ _ _ | storeMemSub _ _ _ _ | bswap16Reg _ | bswap32Reg _ | bswap64Reg _ =>
+    | base _ | loadMemSub _ _ _ _ | storeMemSub _ _ _ _ | bswap16Reg _ | bswap32Reg _ | bswap64Reg _
+    | loadSpillNeg128 _ | storeSpillNeg128 _ | loadSpill32 _ _ | storeSpill32 _ _ =>
       exact hns
   | callRel32 rel32 nextPc targetOff lc fuel childPeak cPost hrun hdec halign htgt hmemLc hoff hbytes hchildDisj hchildPre hcallExec =>
     refine ⟨hrun, ?_⟩
@@ -8572,6 +9002,245 @@ def raNegLoopBackedgePlan : RALinkedPlan where
 theorem neg_loop_backedge_caller_saved_rejected :
     validateRALinked raScaleLargeDiamondProg raNegLoopBackedgePlan raScaleLargeDiamondCallees
       (emitRALinkedImageChunks raScaleLargeDiamondProg raNegLoopBackedgePlan raScaleLargeDiamondCallees) = false := rfl
+
+/-! ### 6.7 Wide-Spill & Wide-Frame Boundary Witnesses, Full `frameBytes = 136` Proof & Negative Controls -/
+
+/-- Boundary witness: `off = 120` encodes as 4-byte `[rbp - 120]` (`disp8 = 0x88`) and decodes to `.base (.loadSpill / .storeSpill)`. -/
+theorem witness_spill_off_120_decoded :
+    encodeLinkedInst (loadSpillInst .rax 120) = [0x48, 0x8b, 0x45, 0x88] ∧
+    decodeLinkedPrefix (encodeLinkedInst (loadSpillInst .rax 120)) = some (.base (.loadSpill .rax 120), 4) ∧
+    encodeLinkedInst (storeSpillInst 120 .r12) = [0x4c, 0x89, 0x65, 0x88] ∧
+    decodeLinkedPrefix (encodeLinkedInst (storeSpillInst 120 .r12)) = some (.base (.storeSpill 120 .r12), 4) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Boundary witness: `off = 128` encodes as 4-byte `[rbp - 128]` (`disp8 = 0x80`) and decodes to `.loadSpillNeg128 / .storeSpillNeg128`. -/
+theorem witness_spill_off_128_decoded :
+    encodeLinkedInst (loadSpillInst .rax 128) = [0x48, 0x8b, 0x45, 0x80] ∧
+    decodeLinkedPrefix (encodeLinkedInst (loadSpillInst .rax 128)) = some (.loadSpillNeg128 .rax, 4) ∧
+    encodeLinkedInst (storeSpillInst 128 .r12) = [0x4c, 0x89, 0x65, 0x80] ∧
+    decodeLinkedPrefix (encodeLinkedInst (storeSpillInst 128 .r12)) = some (.storeSpillNeg128 .r12, 4) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Boundary witness: `off = 136` encodes as 7-byte `[rbp - 136]` (`disp32 = 0xffffff78`) and decodes to `.loadSpill32 / .storeSpill32`. -/
+theorem witness_spill_off_136_decoded :
+    encodeLinkedInst (loadSpillInst .rax 136) = [0x48, 0x8b, 0x85, 0x78, 0xff, 0xff, 0xff] ∧
+    decodeLinkedPrefix (encodeLinkedInst (loadSpillInst .rax 136)) = some (.loadSpill32 .rax 136, 7) ∧
+    encodeLinkedInst (storeSpillInst 136 .r12) = [0x4c, 0x89, 0xa5, 0x78, 0xff, 0xff, 0xff] ∧
+    decodeLinkedPrefix (encodeLinkedInst (storeSpillInst 136 .r12)) = some (.storeSpill32 136 .r12, 7) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Boundary witness: `frameBytes = 120` uses 4-byte `sub/add rsp, imm8`; `frameBytes = 128, 136` use 7-byte `sub/add rsp, imm32`. -/
+theorem witness_frame_120_128_136_decoded :
+    encodeLinkedInst (subRspInst 120) = [0x48, 0x83, 0xec, 0x78] ∧
+    decodeLinkedPrefix (encodeLinkedInst (subRspInst 120)) = some (.base (.aluRI8 .sub .rsp (BitVec.ofNat 8 120)), 4) ∧
+    encodeLinkedInst (addRspInst 120) = [0x48, 0x83, 0xc4, 0x78] ∧
+    decodeLinkedPrefix (encodeLinkedInst (addRspInst 120)) = some (.base (.aluRI8 .add .rsp (BitVec.ofNat 8 120)), 4) ∧
+    encodeLinkedInst (subRspInst 128) = [0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00] ∧
+    decodeLinkedPrefix (encodeLinkedInst (subRspInst 128)) = some (.base (.aluRI32 .sub .rsp (BitVec.ofNat 32 128)), 7) ∧
+    encodeLinkedInst (addRspInst 128) = [0x48, 0x81, 0xc4, 0x80, 0x00, 0x00, 0x00] ∧
+    decodeLinkedPrefix (encodeLinkedInst (addRspInst 128)) = some (.base (.aluRI32 .add .rsp (BitVec.ofNat 32 128)), 7) ∧
+    encodeLinkedInst (subRspInst 136) = [0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00] ∧
+    decodeLinkedPrefix (encodeLinkedInst (subRspInst 136)) = some (.base (.aluRI32 .sub .rsp (BitVec.ofNat 32 136)), 7) ∧
+    encodeLinkedInst (addRspInst 136) = [0x48, 0x81, 0xc4, 0x88, 0x00, 0x00, 0x00] ∧
+    decodeLinkedPrefix (encodeLinkedInst (addRspInst 136)) = some (.base (.aluRI32 .add .rsp (BitVec.ofNat 32 136)), 7) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Wide-frame linked caller fixture exercising `frameBytes = 136` (`sub/add rsp, 136` via `aluRI32`)
+AND live-across-call store + reload at ALL THREE boundary offsets: `off = 120` (`disp8`),
+`off = 128` (`0x80` `Neg128`), and `off = 136` (`disp32`)! -/
+def raWideFrameBoundaryProg : StoreWorldProg where
+  numSlots := 12
+  frameBytes := 96
+  retSlot := 11
+  body := seqSWStmts [
+    .setConst 4 0#64,
+    .setConst 5 1#64,
+    .setConst 6 8#64,
+    .loadBE .ram .u64 7 1 4,
+    .loadBE .ram .u64 8 1 6,
+    .callSW 9 0 raKvSlotCommitHash [0, 5, 7, 8],
+    .binOp .add 10 9 7,
+    .binOp .bxor 11 10 8
+  ]
+
+def raWideFrameBoundaryPre : StoreWorldEntryPre where
+  writableConst := [(0, 64)]
+  readableConst := [(1, 16)]
+  hasWorldToken := true
+
+/-- Plan with `frameBytes = 136`, `savedRegs = [.rbx]` (`callerStack = 8 + 8 + 136 = 152 ≡ 8 (mod 16)`):
+- slot `1` (`%wire`) at `.spill 120` (`disp8`)
+- slot `7` (`%val`, live across `callSW`!) at `.spill 128` (`0x80` `loadSpillNeg128`/`storeSpillNeg128`)
+- slot `8` (`%delta`, live across `callSW`!) at `.spill 136` (`disp32` `loadSpill32`/`storeSpill32`)
+- `static_stack_bound = 152 + (8 + 32) = 192 B`. -/
+def raWideFrameBoundaryPlan : RALinkedPlan where
+  numSlots := 12
+  argCount := 2
+  slotLocs := [
+    .reg .rbx, .spill 120,
+    .const 0#64, .const 0#64,
+    .const 0#64, .const 1#64, .const 8#64,
+    .spill 128, .spill 136,
+    .reg .r8, .reg .r9, .reg .r10
+  ]
+  savedRegs := [.rbx]
+  frameBytes := 136
+
+noncomputable def raWideFrameBoundaryCallees : List RALinkedCallee :=
+  [raKvSlotCommitCallee 256]
+
+def raWideFrameBoundarySWPreMap : List (Nat × StoreWorldEntryPre) :=
+  [(0, raKvSlotCommitPre)]
+
+noncomputable def raWideFrameBoundaryImageChunks : List (List UInt8) :=
+  emitRALinkedImageChunks raWideFrameBoundaryProg raWideFrameBoundaryPlan raWideFrameBoundaryCallees
+
+theorem raWideFrameBoundary_validated :
+    validateRALinked raWideFrameBoundaryProg raWideFrameBoundaryPlan
+      raWideFrameBoundaryCallees raWideFrameBoundaryImageChunks = true := rfl
+
+theorem raWideFrameBoundary_safe :
+    checkStoreWorldSafeWithCallees raWideFrameBoundaryProg
+      (raWideFrameBoundaryCallees.map RALinkedCallee.toLinkEntry)
+      raWideFrameBoundaryPre raWideFrameBoundarySWPreMap = true := rfl
+
+theorem raWideFrameBoundary_static_stack :
+    raStaticStackBound raWideFrameBoundaryPlan raWideFrameBoundaryProg
+      (raWideFrameBoundaryCallees.map RALinkedCallee.toLinkEntry) = 192 := rfl
+
+theorem raWideFrameBoundary_swPreMap_sound :
+    SWPreMapSound (raWideFrameBoundaryCallees.map RALinkedCallee.toLinkEntry) raWideFrameBoundarySWPreMap :=
+  SWPreMapSound.cons (idx := 0) (cpre := raKvSlotCommitPre)
+    (e := (raKvSlotCommitCallee 256).toLinkEntry)
+    rfl (fun _ _ _ _ _ _ _ h => h) (SWPreMapSound.nil _)
+
+/-- **Full Validated & Proved Wide-Frame (`frameBytes = 136`, `off = 120, 128, 136`) PCC Theorem**:
+Certifies store & reload across a linked `callSW` at `off = 128` (`0x80`) AND `off = 136` (`disp32`)
+with wide `sub/add rsp, 136` (`aluRI32`), arbitrary `stackMem0`, and universal caller-saved havoc! -/
+theorem raWideFrameBoundary_pcc_sound
+    (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
+    (stackMem0 : Mem) (havoc : RAHavoc)
+    (halign : init.rsp0.toNat % 16 = 8)
+    (hstack : 192 ≤ stackLimit)
+    (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
+    (hpre : X86_64StoreWorldSem.SWEntryPreSat raWideFrameBoundaryPre init writable) :
+    ∃ (steps : Nat) (post : RALinkedState),
+      ExecRALinked raWideFrameBoundaryImageChunks.flatten raWideFrameBoundaryCallees
+        init.readable writable havoc steps (mkInitialRAState init stackLimit stackMem0) post ∧
+      steps ≤ raCallerStepBound raWideFrameBoundaryProg raWideFrameBoundaryPlan
+        (raWideFrameBoundaryCallees.map RALinkedCallee.toLinkEntry)
+        init.rdi init.rsi init.rdx init.rcx init.mem0 ∧
+      LinkedPost raWideFrameBoundaryProg raWideFrameBoundaryPlan raWideFrameBoundaryCallees
+        init writable stackLimit post := by
+  have hsafeStmt := checkStoreWorldSafeWithCallees_sound raWideFrameBoundaryProg
+    (raWideFrameBoundaryCallees.map RALinkedCallee.toLinkEntry)
+    raWideFrameBoundaryPre raWideFrameBoundarySWPreMap
+    raWideFrameBoundary_safe raWideFrameBoundary_swPreMap_sound init writable hpre
+  exact validateRALinked_sound raWideFrameBoundaryProg raWideFrameBoundaryPlan
+    raWideFrameBoundaryCallees raWideFrameBoundaryImageChunks raWideFrameBoundary_validated
+    init writable stackLimit stackMem0 havoc
+    ⟨halign, hstack, hdisj, hsafeStmt.2, fun lc hlc => by
+      rcases List.mem_singleton.mp hlc with rfl
+      exact raKvSlotCommit_satisfies_interface 256⟩
+
+/-- Negative Control 7 (`neg_malformed_disp32_rejected`):
+Decoder MUST fail closed (`none`) on positive `disp32` (`+136`), redundant non-canonical `disp32`
+for `-128` (must use 4-byte `0x80`), and out-of-range `disp32` (`-32776 > 32768`). -/
+theorem neg_malformed_disp32_rejected :
+    decodeLinkedPrefix [0x48, 0x8b, 0x85, 0x88, 0x00, 0x00, 0x00] = none ∧
+    decodeLinkedPrefix [0x48, 0x89, 0x85, 0x88, 0x00, 0x00, 0x00] = none ∧
+    decodeLinkedPrefix [0x48, 0x8b, 0x85, 0x80, 0xff, 0xff, 0xff] = none ∧
+    decodeLinkedPrefix [0x48, 0x8b, 0x85, 0xf8, 0x7f, 0xff, 0xff] = none :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Negative Control 8 (`neg_bad_alignment_spill_and_frame_rejected`):
+Decoder rejects misaligned `disp32` (`-132`), and validator rejects misaligned `.spill 132` and
+misaligned `frameBytes = 132`. -/
+def raNegBadAlignSpillPlan : RALinkedPlan where
+  numSlots := 12
+  argCount := 2
+  slotLocs := [
+    .reg .rbx, .spill 120,
+    .const 0#64, .const 0#64,
+    .const 0#64, .const 1#64, .const 8#64,
+    .spill 128, .spill 132,
+    .reg .r8, .reg .r9, .reg .r10
+  ]
+  savedRegs := [.rbx]
+  frameBytes := 136
+
+def raNegBadAlignFramePlan : RALinkedPlan where
+  numSlots := 12
+  argCount := 2
+  slotLocs := [
+    .reg .rbx, .spill 120,
+    .const 0#64, .const 0#64,
+    .const 0#64, .const 1#64, .const 8#64,
+    .spill 128, .spill 120,
+    .reg .r8, .reg .r9, .reg .r10
+  ]
+  savedRegs := [.rbx]
+  frameBytes := 132
+
+theorem neg_bad_alignment_spill_and_frame_rejected :
+    decodeLinkedPrefix [0x48, 0x8b, 0x85, 0x7c, 0xff, 0xff, 0xff] = none ∧
+    decodeLinkedPrefix [0x48, 0x89, 0x85, 0x7c, 0xff, 0xff, 0xff] = none ∧
+    validateRALinked raWideFrameBoundaryProg raNegBadAlignSpillPlan raWideFrameBoundaryCallees
+      (emitRALinkedImageChunks raWideFrameBoundaryProg raNegBadAlignSpillPlan raWideFrameBoundaryCallees) = false ∧
+    validateRALinked raWideFrameBoundaryProg raNegBadAlignFramePlan raWideFrameBoundaryCallees
+      (emitRALinkedImageChunks raWideFrameBoundaryProg raNegBadAlignFramePlan raWideFrameBoundaryCallees) = false :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Tamper prologue `sub rsp, 136` (`0x48 0x81 0xec 0x88 ...`) to `sub rsp, 128` (`0x80`). -/
+private def tamperWideSubRsp : List UInt8 → List UInt8
+  | 0x48 :: 0x81 :: 0xec :: 0x88 :: rest => 0x48 :: 0x81 :: 0xec :: 0x80 :: rest
+  | b :: bs => b :: tamperWideSubRsp bs
+  | [] => []
+
+/-- Tamper prologue `sub rsp, 136` (`aluRI32`) into illegal narrow `sub rsp, imm8` (`0x48 0x83 0xec 0x88`). -/
+private def tamperWideSubRspToImm8 : List UInt8 → List UInt8
+  | 0x48 :: 0x81 :: 0xec :: 0x88 :: 0x00 :: 0x00 :: 0x00 :: rest => 0x48 :: 0x83 :: 0xec :: 0x88 :: rest
+  | b :: bs => b :: tamperWideSubRspToImm8 bs
+  | [] => []
+
+private def tamperFirstChunkWith (f : List UInt8 → List UInt8) : List (List UInt8) → List (List UInt8)
+  | [] => []
+  | c :: cs => f c :: cs
+
+/-- Negative Control 9 (`neg_wrong_wide_frame_adjustment_rejected`):
+Both wrong `imm32` (`sub rsp, 128` instead of `136`) AND narrow `imm8` (`sub rsp, 0x88`) MUST fail closed! -/
+noncomputable def raNegWrongWideFrameChunks : List (List UInt8) :=
+  tamperFirstChunkWith tamperWideSubRsp raWideFrameBoundaryImageChunks
+
+noncomputable def raNegNarrowWideFrameChunks : List (List UInt8) :=
+  tamperFirstChunkWith tamperWideSubRspToImm8 raWideFrameBoundaryImageChunks
+
+theorem neg_wrong_wide_frame_adjustment_rejected :
+    validateRALinked raWideFrameBoundaryProg raWideFrameBoundaryPlan raWideFrameBoundaryCallees
+      raNegWrongWideFrameChunks = false ∧
+    validateRALinked raWideFrameBoundaryProg raWideFrameBoundaryPlan raWideFrameBoundaryCallees
+      raNegNarrowWideFrameChunks = false :=
+  ⟨rfl, rfl⟩
+
+/-- Truncate the first chunk containing a wide `[rbp - 136]` spill (`0x85 0x78 0xff 0xff 0xff` → drop last byte). -/
+private def truncateFirstWideSpillChunk : List (List UInt8) → List (List UInt8)
+  | [] => []
+  | c :: cs =>
+    if c.contains (0x85 : UInt8) then c.dropLast :: cs
+    else c :: truncateFirstWideSpillChunk cs
+
+/-- Negative Control 10 (`neg_truncated_wide_spill_rejected`):
+Truncated 6-byte wide spill fails decoding (`none`) AND truncating a wide-spill chunk inside the
+validated wide-frame binary fails `validateRALinked = false`! -/
+noncomputable def raNegTruncatedWideSpillChunks : List (List UInt8) :=
+  truncateFirstWideSpillChunk raWideFrameBoundaryImageChunks
+
+theorem neg_truncated_wide_spill_rejected :
+    decodeLinkedPrefix [0x48, 0x8b, 0x85, 0x78, 0xff, 0xff] = none ∧
+    decodeLinkedPrefix [0x48, 0x89, 0x85, 0x78, 0xff] = none ∧
+    validateRALinked raWideFrameBoundaryProg raWideFrameBoundaryPlan raWideFrameBoundaryCallees
+      raNegTruncatedWideSpillChunks = false :=
+  ⟨rfl, rfl, rfl⟩
 
 end ConcreteScalingAndNegativeControls
 

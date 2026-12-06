@@ -24,19 +24,60 @@
 //!      `inc reg` and `cmp reg, imm/reg`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use noble_ssa::nssa_call_ir::{Blake3Hex, CallError, CalleeRegistry, LoadWidth, ScalarBinOp};
+use noble_ssa::ir::blake3_domain;
+use noble_ssa::nssa_call_ir::{
+    Blake3Hex, CallError, CalleeOrigin, CalleeRegistry, LoadWidth, ResolvedCallee, ScalarBinOp,
+};
 use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldCalleeStore, StoreWorldSsaProgram,
-    StoreWorldStmt, SwLinkCalleeInput, SwLinkInputTable, UnifiedStoreWorldCallee,
-    MAX_SW_STATIC_STACK_BYTES,
+    parse_store_world_ssa, parse_store_world_ssa_with_sw_store, seq_sw_stmts, MemRegionClass,
+    StoreWidth, StoreWorldCalleeStore, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
+    SwLinkCalleeInput, SwLinkInputTable, UnifiedStoreWorldCallee, WritableTableExtent,
+    MAX_STORE_WORLD_SSA_BYTES, MAX_SW_NESTING_DEPTH, MAX_SW_SLOTS, MAX_SW_STATIC_STACK_BYTES,
+    STORE_WORLD_SSA_DOMAIN,
 };
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::nssa_call_emit::{package_linked_pic_elf64_so, ExportedTextSymbol};
 use crate::store_world_emit::CompiledStoreWorldArtifact;
+
+/// Maximum canonical linked register-allocation frame size (matching `X86_64RegAllocLinkedSem.lean`).
+pub const MAX_CANONICAL_LINKED_FRAME_BYTES: usize = 32_768;
+
+/// Schema identifier for canonical linked register-allocation maps (strictly data-only; zero Lean/proof fields).
+pub const REGALLOC_LINKED_MAP_SCHEMA: &str = "noble-regalloc-linked-map/v1";
+
+/// Accurate signed-displacement check for `[rbp - off]` (`disp8` encodes `-128..=-1`, so `off = 128`
+/// encodes as `0x80` 4-byte `disp8` and `136` is the first 8-byte-aligned wide `disp32` spill).
+pub fn spill_off_fits_disp8(off: u32) -> bool {
+    i32::try_from(off)
+        .ok()
+        .and_then(i32::checked_neg)
+        .is_some_and(|neg| i8::try_from(neg).is_ok())
+}
+
+/// Code-generation mode for the register-allocating `StoreWorld` backend.
+/// - `OptimizedLeaf`: compact peephole lowering (`FusedCond`, immediate folding, compact `IfNz`).
+/// - `CanonicalLinkedPcc`: exact bit-for-bit byte grammar validated by
+///   `X86_64RegAllocLinkedSem.validateRALinked` (zero `FusedCond`, canonical scratch sequences,
+///   explicit `E9` on `IfNz`, signed `-128` `0x80` & wide `disp32` spills, wide `sub/add rsp, imm32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegallocEmitMode {
+    OptimizedLeaf,
+    CanonicalLinkedPcc,
+}
+
+/// Typed selector domain identifying how a placed callee hash binds to caller `call` / `call_sw` sites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegallocCalleeSelectorKind {
+    SwImportId,
+    RawTextBlake3,
+}
 
 /// Hardware x86-64 64-bit general-purpose registers (System V AMD64 encoding).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -253,6 +294,7 @@ pub enum RegallocCalleeAbiKind {
 pub struct RegallocCalleeInput {
     pub callee_idx: usize,
     pub name: String,
+    pub selector_kind: RegallocCalleeSelectorKind,
     pub abi_kind: RegallocCalleeAbiKind,
     /// Exact 64-hex hash matching the AST's `Call`/`CallSW` `callee_hash`
     /// (`raw_text_blake3` for v1/builtin links or portable `SwImportId` for v2 links).
@@ -273,11 +315,18 @@ impl RegallocCalleeInput {
         arity: usize,
         art: &RegallocStoreWorldArtifact,
     ) -> Self {
+        let callee_hash = callee_hash.into();
+        let selector_kind = if callee_hash == art.raw_text_blake3 {
+            RegallocCalleeSelectorKind::RawTextBlake3
+        } else {
+            RegallocCalleeSelectorKind::SwImportId
+        };
         Self {
             callee_idx,
             name: art.fn_name.clone(),
+            selector_kind,
             abi_kind: RegallocCalleeAbiKind::RegallocStoreWorld,
-            callee_hash: callee_hash.into(),
+            callee_hash,
             ssa_blake3: art.ssa_blake3.clone(),
             raw_text_blake3: art.raw_text_blake3.clone(),
             text_blake3: art.text_blake3.clone(),
@@ -294,11 +343,18 @@ impl RegallocCalleeInput {
         arity: usize,
         art: &RegallocLinkedArtifact,
     ) -> Self {
+        let callee_hash = callee_hash.into();
+        let selector_kind = if callee_hash == art.raw_linked_text_blake3 {
+            RegallocCalleeSelectorKind::RawTextBlake3
+        } else {
+            RegallocCalleeSelectorKind::SwImportId
+        };
         Self {
             callee_idx,
             name: art.fn_name.clone(),
+            selector_kind,
             abi_kind: RegallocCalleeAbiKind::RegallocStoreWorld,
-            callee_hash: callee_hash.into(),
+            callee_hash,
             ssa_blake3: art.ssa_blake3.clone(),
             raw_text_blake3: art.raw_linked_text_blake3.clone(),
             text_blake3: art.linked_text_blake3.clone(),
@@ -315,11 +371,18 @@ impl RegallocCalleeInput {
         arity: usize,
         art: &CompiledStoreWorldArtifact,
     ) -> Self {
+        let callee_hash = callee_hash.into();
+        let selector_kind = if callee_hash == art.raw_linked_text_blake3 {
+            RegallocCalleeSelectorKind::RawTextBlake3
+        } else {
+            RegallocCalleeSelectorKind::SwImportId
+        };
         Self {
             callee_idx,
             name: art.fn_name.clone(),
+            selector_kind,
             abi_kind: RegallocCalleeAbiKind::StackStoreWorld,
-            callee_hash: callee_hash.into(),
+            callee_hash,
             ssa_blake3: art.ssa_blake3.clone().unwrap_or_default(),
             raw_text_blake3: art.raw_linked_text_blake3.clone(),
             text_blake3: art.linked_text_blake3.clone(),
@@ -352,13 +415,17 @@ impl RegallocCalleeInput {
             entry_pre: _,
             dependency_sw_hashes: _,
         } = inp;
-        let callee_hash = import_id_hex
-            .as_ref()
-            .map(|h| h.as_str().to_string())
-            .unwrap_or_else(|| raw_text_blake3.as_str().to_string());
+        let (selector_kind, callee_hash) = match import_id_hex {
+            Some(h) => (RegallocCalleeSelectorKind::SwImportId, h.as_str().to_string()),
+            None => (
+                RegallocCalleeSelectorKind::RawTextBlake3,
+                raw_text_blake3.as_str().to_string(),
+            ),
+        };
         Self {
             callee_idx,
             name: canonical_name.clone(),
+            selector_kind,
             abi_kind,
             callee_hash,
             ssa_blake3: ssa_blake3.as_str().to_string(),
@@ -376,6 +443,7 @@ impl RegallocCalleeInput {
 pub struct RegallocPlacedCallee {
     pub callee_idx: usize,
     pub name: String,
+    pub selector_kind: RegallocCalleeSelectorKind,
     pub abi_kind: RegallocCalleeAbiKind,
     pub callee_hash: String,
     pub ssa_blake3: String,
@@ -386,6 +454,109 @@ pub struct RegallocPlacedCallee {
     pub byte_len: usize,
     pub arity: usize,
     pub static_stack_bytes: usize,
+}
+
+/// Canonical linked per-slot storage home aligned 1-to-1 with `X86_64RegAllocLinkedSem.RALinkedSlotLoc`
+/// (zero `FusedCond`, zero `Dead`, explicit `disp: u32` never inferred from `fits_disp8`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RegallocLinkedSlotLocation {
+    Reg { reg: String },
+    Spill { disp: u32, fits_disp8: bool },
+    Const { value: u64 },
+}
+
+/// Single slot entry in [`RegallocLinkedAllocationMap`] (`noble-regalloc-linked-map/v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegallocLinkedSlotEntry {
+    pub slot: usize,
+    #[serde(flatten)]
+    pub location: RegallocLinkedSlotLocation,
+}
+
+/// Strictly data-only placed callee descriptor in [`RegallocLinkedAllocationMap`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegallocLinkedCalleePlacement {
+    pub callee_idx: usize,
+    pub name: String,
+    pub selector_kind: RegallocCalleeSelectorKind,
+    pub callee_hash: String,
+    pub abi_kind: RegallocCalleeAbiKind,
+    pub target_offset: usize,
+    pub byte_len: usize,
+    pub arity: usize,
+    pub static_stack_bytes: usize,
+    pub raw_text_blake3: String,
+}
+
+/// Strictly data-only `noble-regalloc-linked-map/v1` allocation & callee-placement map
+/// emitted by `RegallocEmitMode::CanonicalLinkedPcc` (ZERO Lean source, ZERO tactics,
+/// ZERO proof claims).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegallocLinkedAllocationMap {
+    pub schema: String,
+    pub emit_mode: RegallocEmitMode,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub arg_count: usize,
+    pub num_slots: usize,
+    pub ret_slot: usize,
+    pub slot_locations: Vec<RegallocLinkedSlotEntry>,
+    pub callee_saved_pushed: Vec<String>,
+    pub frame_bytes: usize,
+    pub max_spill_off: u32,
+    pub wide_spills_triggered: bool,
+    pub caller_stack_bytes: usize,
+    pub max_child_call_stack_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub pre_call_rsp_16_aligned: bool,
+    pub reg_pool: Vec<String>,
+    pub regs_allocated: usize,
+    pub spilled_slots: usize,
+    pub spill_frame_slots: usize,
+    pub const_folded_slots: usize,
+    pub callee_placements: Vec<RegallocLinkedCalleePlacement>,
+}
+
+/// Clean JSON CLI output for `noble-lower compile-store-world-regalloc --canonical-linked-pcc`
+/// (and linked callee-table / callee-store invocations).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RegallocLinkedCliOutput {
+    pub schema: String,
+    pub status: String,
+    pub trust_role: String,
+    pub emit_mode: RegallocEmitMode,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub caller_len: usize,
+    pub linked_text_len: usize,
+    pub baseline_caller_len: usize,
+    pub baseline_linked_text_len: usize,
+    pub caller_size_reduction_pct: f64,
+    pub linked_size_reduction_pct: f64,
+    pub regalloc_frame_bytes: usize,
+    pub baseline_frame_bytes: usize,
+    pub max_spill_off: u32,
+    pub wide_spills_triggered: bool,
+    pub caller_stack_bytes: usize,
+    pub max_child_call_stack_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub pre_call_rsp_16_aligned: bool,
+    pub caller_blake3: String,
+    pub raw_caller_blake3: String,
+    pub linked_text_blake3: String,
+    pub raw_linked_text_blake3: String,
+    pub elf_blake3: String,
+    pub regs_allocated: usize,
+    pub spilled_slots: usize,
+    pub spill_frame_slots: usize,
+    pub const_folded_slots: usize,
+    pub fused_cond_slots: usize,
+    pub dead_slots: usize,
+    pub call_site_count: usize,
+    pub callee_saved_pushed: Vec<String>,
+    pub callee_placements: Vec<RegallocLinkedCalleePlacement>,
+    pub outputs: RegallocCliOutputs,
 }
 
 /// Per-call-site metadata emitted for the independent linked regalloc validator.
@@ -410,6 +581,7 @@ pub struct RegallocLinkedCallSite {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegallocLinkedArtifact {
     pub program: String,
+    pub emit_mode: RegallocEmitMode,
     pub fn_name: String,
     pub ssa_blake3: String,
     pub num_slots: usize,
@@ -421,6 +593,8 @@ pub struct RegallocLinkedArtifact {
     pub dead_slots: usize,
     pub saved_callee_regs: Vec<String>,
     pub frame_bytes: usize,
+    pub max_spill_off: u32,
+    pub wide_spills_triggered: bool,
     pub caller_stack_bytes: usize,
     pub max_child_call_stack_bytes: usize,
     pub static_stack_bound_bytes: usize,
@@ -435,6 +609,7 @@ pub struct RegallocLinkedArtifact {
     pub stmt_count: usize,
     pub call_site_count: usize,
     pub alloc_map: RegallocAllocationMap,
+    pub linked_alloc_map: Option<RegallocLinkedAllocationMap>,
     pub callees: Vec<RegallocPlacedCallee>,
     pub call_sites: Vec<RegallocLinkedCallSite>,
     #[serde(skip)]
@@ -539,6 +714,104 @@ pub fn build_regalloc_cli_output(
     }
 }
 
+/// Construct the clean CLI JSON summary for `--canonical-linked-pcc` / linked register allocation.
+pub fn build_regalloc_linked_cli_output(
+    artifact: &RegallocLinkedArtifact,
+    baseline_caller_len: usize,
+    baseline_linked_text_len: usize,
+    baseline_frame_bytes: usize,
+    outputs: RegallocCliOutputs,
+) -> RegallocLinkedCliOutput {
+    let caller_size_reduction_pct = if baseline_caller_len > 0 {
+        ((baseline_caller_len as f64 - artifact.caller_len as f64) * 100.0)
+            / (baseline_caller_len as f64)
+    } else {
+        0.0
+    };
+    let linked_size_reduction_pct = if baseline_linked_text_len > 0 {
+        ((baseline_linked_text_len as f64 - artifact.linked_text_len as f64) * 100.0)
+            / (baseline_linked_text_len as f64)
+    } else {
+        0.0
+    };
+    let callee_placements = artifact
+        .callees
+        .iter()
+        .map(|c| RegallocLinkedCalleePlacement {
+            callee_idx: c.callee_idx,
+            name: c.name.clone(),
+            selector_kind: c.selector_kind,
+            callee_hash: c.callee_hash.clone(),
+            abi_kind: c.abi_kind,
+            target_offset: c.target_offset,
+            byte_len: c.byte_len,
+            arity: c.arity,
+            static_stack_bytes: c.static_stack_bytes,
+            raw_text_blake3: c.raw_text_blake3.clone(),
+        })
+        .collect();
+    RegallocLinkedCliOutput {
+        schema: "noble-lower-compile-store-world-regalloc-linked/v1".to_string(),
+        status: "ok".to_string(),
+        trust_role: "untrusted_compiler_zero_lean_emission".to_string(),
+        emit_mode: artifact.emit_mode,
+        fn_name: artifact.fn_name.clone(),
+        ssa_blake3: artifact.ssa_blake3.clone(),
+        caller_len: artifact.caller_len,
+        linked_text_len: artifact.linked_text_len,
+        baseline_caller_len,
+        baseline_linked_text_len,
+        caller_size_reduction_pct,
+        linked_size_reduction_pct,
+        regalloc_frame_bytes: artifact.frame_bytes,
+        baseline_frame_bytes,
+        max_spill_off: artifact.max_spill_off,
+        wide_spills_triggered: artifact.wide_spills_triggered,
+        caller_stack_bytes: artifact.caller_stack_bytes,
+        max_child_call_stack_bytes: artifact.max_child_call_stack_bytes,
+        static_stack_bound_bytes: artifact.static_stack_bound_bytes,
+        pre_call_rsp_16_aligned: artifact.pre_call_rsp_16_aligned,
+        caller_blake3: artifact.caller_blake3.clone(),
+        raw_caller_blake3: artifact.raw_caller_blake3.clone(),
+        linked_text_blake3: artifact.linked_text_blake3.clone(),
+        raw_linked_text_blake3: artifact.raw_linked_text_blake3.clone(),
+        elf_blake3: artifact.elf_blake3.clone(),
+        regs_allocated: artifact.reg_allocated_slots,
+        spilled_slots: artifact.spilled_slots,
+        spill_frame_slots: artifact.spill_frame_slots,
+        const_folded_slots: artifact.const_folded_slots,
+        fused_cond_slots: artifact.fused_cond_slots,
+        dead_slots: artifact.dead_slots,
+        call_site_count: artifact.call_site_count,
+        callee_saved_pushed: artifact.saved_callee_regs.clone(),
+        callee_placements,
+        outputs,
+    }
+}
+
+/// Borrowed view over a `StoreWorld` program (either `StoreWorldSsaProgram` or link-table-parsed).
+struct RegallocProgRef<'a> {
+    fn_name: &'a str,
+    ssa_blake3: &'a str,
+    arity: usize,
+    num_slots: usize,
+    ret_slot: usize,
+    body: &'a StoreWorldStmt,
+}
+
+impl<'a> RegallocProgRef<'a> {
+    fn from_program(prog: &'a StoreWorldSsaProgram) -> Self {
+        Self {
+            fn_name: prog.fn_name(),
+            ssa_blake3: prog.ssa_blake3(),
+            arity: prog.arity(),
+            num_slots: prog.num_slots(),
+            ret_slot: prog.ret_slot(),
+            body: prog.body(),
+        }
+    }
+}
+
 // ============================================================================
 // Pass 1: Slot Usage Frequency, Constant/Branch Fusion & Interval Coloring
 // ============================================================================
@@ -573,18 +846,22 @@ struct SlotAnalysis {
     written_in_cf: Vec<bool>,
     first_pos: Vec<usize>,
     last_pos: Vec<usize>,
+    write_positions: Vec<Vec<usize>>,
+    for_loops: Vec<(usize, usize, bool)>,
     pos: usize,
 }
 
 impl SlotAnalysis {
-    fn new(num_slots: usize) -> Self {
+    fn new(num_slots: usize, arg_count: usize) -> Self {
         let mut writes = vec![0usize; num_slots];
         let mut first_pos = vec![usize::MAX; num_slots];
         let mut last_pos = vec![0usize; num_slots];
-        for s in 0..4.min(num_slots) {
+        let mut write_positions = vec![Vec::new(); num_slots];
+        for s in 0..arg_count.min(num_slots) {
             writes[s] = 1;
             first_pos[s] = 0;
             last_pos[s] = 0;
+            write_positions[s].push(0);
         }
         Self {
             reads: vec![0; num_slots],
@@ -593,6 +870,8 @@ impl SlotAnalysis {
             written_in_cf: vec![false; num_slots],
             first_pos,
             last_pos,
+            write_positions,
+            for_loops: Vec::new(),
             pos: 1,
         }
     }
@@ -623,8 +902,15 @@ impl SlotAnalysis {
             if in_cf {
                 self.written_in_cf[slot] = true;
             }
+            self.write_positions[slot].push(p);
             self.touch_pos(slot, p);
         }
+    }
+
+    fn slot_written_in_range(&self, slot: usize, start: usize, end: usize) -> bool {
+        self.write_positions
+            .get(slot)
+            .is_some_and(|ps| ps.iter().any(|&p| p >= start && p <= end))
     }
 
     fn walk(&mut self, stmt: &StoreWorldStmt, loop_depth: u32, in_cf: bool) {
@@ -704,6 +990,8 @@ impl SlotAnalysis {
 
                 let loop_end = self.pos;
                 self.pos += 1;
+                self.for_loops
+                    .push((loop_start, loop_end, body.call_count() > 0));
                 self.touch_pos(*count_slot, loop_end);
                 self.touch_pos(*iter_slot, loop_end);
 
@@ -889,13 +1177,376 @@ fn slot_loc_to_entry(slot: usize, loc: SlotLoc) -> RegallocSlotEntry {
         },
         SlotLoc::Stack(off) => RegallocSlotLocation::Spill {
             disp8: off,
-            fits_disp8: i8::try_from(off).is_ok(),
+            fits_disp8: spill_off_fits_disp8(off),
         },
         SlotLoc::Const(value) => RegallocSlotLocation::Const { value },
         SlotLoc::FusedCond => RegallocSlotLocation::FusedCond,
         SlotLoc::Dead => RegallocSlotLocation::Dead,
     };
     RegallocSlotEntry { slot, location }
+}
+
+fn slot_loc_to_linked_entry(
+    slot: usize,
+    loc: SlotLoc,
+) -> Result<RegallocLinkedSlotEntry, CallError> {
+    let location = match loc {
+        SlotLoc::Reg(r) => RegallocLinkedSlotLocation::Reg {
+            reg: r.name().to_string(),
+        },
+        SlotLoc::Stack(off) => RegallocLinkedSlotLocation::Spill {
+            disp: off,
+            fits_disp8: spill_off_fits_disp8(off),
+        },
+        SlotLoc::Const(value) => RegallocLinkedSlotLocation::Const { value },
+        SlotLoc::FusedCond | SlotLoc::Dead => {
+            return Err(CallError::new(
+                "E_REGALLOC_CANONICAL_SLOT_LOC",
+                format!(
+                    "CanonicalLinkedPcc forbids non-canonical slot location {loc:?} on slot {slot}"
+                ),
+            ));
+        }
+    };
+    Ok(RegallocLinkedSlotEntry { slot, location })
+}
+
+fn sw_slot_not_written(slot: usize, stmt: &StoreWorldStmt) -> bool {
+    match stmt {
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        } => true,
+        StoreWorldStmt::SetConst { dst, imm: _ }
+        | StoreWorldStmt::Copy { dst, src: _ }
+        | StoreWorldStmt::BinOp {
+            op: _,
+            dst,
+            lhs: _,
+            rhs: _,
+        }
+        | StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Call {
+            dst,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            dst,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        } => *dst != slot,
+        StoreWorldStmt::IfNz {
+            cond: _,
+            then_body,
+            else_body,
+        } => sw_slot_not_written(slot, then_body) && sw_slot_not_written(slot, else_body),
+        StoreWorldStmt::ForLoop {
+            count_slot: _,
+            iter_slot,
+            body,
+        } => *iter_slot != slot && sw_slot_not_written(slot, body),
+        StoreWorldStmt::Pair(a, b) => {
+            sw_slot_not_written(slot, a) && sw_slot_not_written(slot, b)
+        }
+    }
+}
+
+fn slot_loc_same_physical(a: SlotLoc, b: SlotLoc) -> bool {
+    match (a, b) {
+        (SlotLoc::Reg(r1), SlotLoc::Reg(r2)) => r1 == r2,
+        (SlotLoc::Stack(d1), SlotLoc::Stack(d2)) => d1 == d2,
+        _ => false,
+    }
+}
+
+fn slot_loc_is_call_preserved(loc: SlotLoc) -> bool {
+    match loc {
+        SlotLoc::Reg(r) => r.is_callee_saved(),
+        SlotLoc::Stack(_) | SlotLoc::Const(_) => true,
+        SlotLoc::FusedCond | SlotLoc::Dead => false,
+    }
+}
+
+fn canonical_evict_same_loc(slot_locs: &[SlotLoc], dst: usize, valid: &BTreeSet<usize>) -> BTreeSet<usize> {
+    let Some(&dst_loc) = slot_locs.get(dst) else {
+        return BTreeSet::new();
+    };
+    valid
+        .iter()
+        .copied()
+        .filter(|&s| {
+            slot_locs
+                .get(s)
+                .is_some_and(|&s_loc| !slot_loc_same_physical(dst_loc, s_loc))
+        })
+        .collect()
+}
+
+fn canonical_filter_call_preserved(slot_locs: &[SlotLoc], valid: &BTreeSet<usize>) -> BTreeSet<usize> {
+    valid
+        .iter()
+        .copied()
+        .filter(|&s| slot_locs.get(s).is_some_and(|&loc| slot_loc_is_call_preserved(loc)))
+        .collect()
+}
+
+fn canonical_check_stmt_valid_flow(
+    slot_locs: &[SlotLoc],
+    stmt: &StoreWorldStmt,
+    valid: &BTreeSet<usize>,
+) -> Result<BTreeSet<usize>, CallError> {
+    let require_valid = |s: usize, set: &BTreeSet<usize>| -> Result<(), CallError> {
+        if set.contains(&s) {
+            Ok(())
+        } else {
+            Err(CallError::new(
+                "E_REGALLOC_CANONICAL_FLOW",
+                format!("CanonicalLinkedPcc valid-slot flow check failed: slot {s} not valid at read"),
+            ))
+        }
+    };
+    let require_writable = |dst: usize| -> Result<(), CallError> {
+        match slot_locs.get(dst).copied() {
+            Some(SlotLoc::Reg(_)) | Some(SlotLoc::Stack(_)) => Ok(()),
+            other => Err(CallError::new(
+                "E_REGALLOC_CANONICAL_FLOW",
+                format!("CanonicalLinkedPcc destination slot {dst} has non-writable home {other:?}"),
+            )),
+        }
+    };
+    match stmt {
+        StoreWorldStmt::Nop => Ok(valid.clone()),
+        StoreWorldStmt::SetConst { dst, imm } => match slot_locs.get(*dst).copied() {
+            Some(SlotLoc::Const(c)) => {
+                if c != *imm {
+                    return Err(CallError::new(
+                        "E_REGALLOC_CANONICAL_FLOW",
+                        format!("CanonicalLinkedPcc constant slot {dst} mismatch ({c} != {imm})"),
+                    ));
+                }
+                let mut out = valid.clone();
+                out.insert(*dst);
+                Ok(out)
+            }
+            Some(SlotLoc::Reg(_)) | Some(SlotLoc::Stack(_)) => {
+                let mut out = canonical_evict_same_loc(slot_locs, *dst, valid);
+                out.insert(*dst);
+                Ok(out)
+            }
+            other => Err(CallError::new(
+                "E_REGALLOC_CANONICAL_FLOW",
+                format!("CanonicalLinkedPcc setConst dst {dst} has invalid home {other:?}"),
+            )),
+        },
+        StoreWorldStmt::Copy { dst, src } => {
+            require_valid(*src, valid)?;
+            require_writable(*dst)?;
+            let mut out = canonical_evict_same_loc(slot_locs, *dst, valid);
+            out.insert(*dst);
+            Ok(out)
+        }
+        StoreWorldStmt::BinOp {
+            op: _,
+            dst,
+            lhs,
+            rhs,
+        } => {
+            require_valid(*lhs, valid)?;
+            require_valid(*rhs, valid)?;
+            require_writable(*dst)?;
+            let mut out = canonical_evict_same_loc(slot_locs, *dst, valid);
+            out.insert(*dst);
+            Ok(out)
+        }
+        StoreWorldStmt::Load {
+            rc,
+            width: _,
+            dst,
+            base,
+            idx,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc,
+            width: _,
+            dst,
+            base,
+            idx,
+        } => {
+            if *rc != MemRegionClass::Ram {
+                return Err(CallError::new(
+                    "E_REGALLOC_UNSUPPORTED_EFFECT",
+                    "CanonicalLinkedPcc only supports Ram loads",
+                ));
+            }
+            require_valid(*base, valid)?;
+            require_valid(*idx, valid)?;
+            require_writable(*dst)?;
+            let mut out = canonical_evict_same_loc(slot_locs, *dst, valid);
+            out.insert(*dst);
+            Ok(out)
+        }
+        StoreWorldStmt::Store {
+            rc,
+            width: _,
+            base,
+            idx,
+            val,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc,
+            width: _,
+            base,
+            idx,
+            val,
+        } => {
+            if *rc != MemRegionClass::Ram {
+                return Err(CallError::new(
+                    "E_REGALLOC_UNSUPPORTED_EFFECT",
+                    "CanonicalLinkedPcc only supports Ram stores",
+                ));
+            }
+            require_valid(*base, valid)?;
+            require_valid(*idx, valid)?;
+            require_valid(*val, valid)?;
+            Ok(valid.clone())
+        }
+        StoreWorldStmt::Call {
+            dst,
+            callee_idx: _,
+            callee_hash: _,
+            args,
+        }
+        | StoreWorldStmt::CallSW {
+            dst,
+            callee_idx: _,
+            callee_hash: _,
+            args,
+        } => {
+            for &a in args {
+                require_valid(a, valid)?;
+            }
+            require_writable(*dst)?;
+            let preserved = canonical_filter_call_preserved(slot_locs, valid);
+            let mut out = canonical_evict_same_loc(slot_locs, *dst, &preserved);
+            out.insert(*dst);
+            Ok(out)
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            require_valid(*cond, valid)?;
+            let vt = canonical_check_stmt_valid_flow(slot_locs, then_body, valid)?;
+            let ve = canonical_check_stmt_valid_flow(slot_locs, else_body, valid)?;
+            Ok(vt.intersection(&ve).copied().collect())
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            require_valid(*count_slot, valid)?;
+            require_writable(*iter_slot)?;
+            if count_slot == iter_slot
+                || !sw_slot_not_written(*count_slot, body)
+                || !sw_slot_not_written(*iter_slot, body)
+            {
+                return Err(CallError::new(
+                    "E_REGALLOC_CANONICAL_FLOW",
+                    format!(
+                        "CanonicalLinkedPcc forLoop requires distinct unwritten count ({count_slot}) and iter ({iter_slot})"
+                    ),
+                ));
+            }
+            let mut valid0 = canonical_evict_same_loc(slot_locs, *iter_slot, valid);
+            valid0.insert(*iter_slot);
+            let loop_inv = if body.call_count() > 0 {
+                canonical_filter_call_preserved(slot_locs, &valid0)
+            } else {
+                valid0
+            };
+            if !loop_inv.contains(count_slot) || !loop_inv.contains(iter_slot) {
+                return Err(CallError::new(
+                    "E_REGALLOC_CANONICAL_FLOW",
+                    format!(
+                        "CanonicalLinkedPcc forLoop count ({count_slot}) or iter ({iter_slot}) not preserved across loop invariant"
+                    ),
+                ));
+            }
+            let valid_body_out = canonical_check_stmt_valid_flow(slot_locs, body, &loop_inv)?;
+            if !loop_inv.is_subset(&valid_body_out) {
+                return Err(CallError::new(
+                    "E_REGALLOC_CANONICAL_FLOW",
+                    "CanonicalLinkedPcc forLoop body evicted a slot required by loopInv",
+                ));
+            }
+            Ok(loop_inv)
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            let v1 = canonical_check_stmt_valid_flow(slot_locs, a, valid)?;
+            canonical_check_stmt_valid_flow(slot_locs, b, &v1)
+        }
+    }
+}
+
+fn verify_canonical_valid_flow(
+    prog: &RegallocProgRef<'_>,
+    slot_locs: &[SlotLoc],
+) -> Result<(), CallError> {
+    let mut valid0 = BTreeSet::new();
+    for arg_idx in 0..prog.arity {
+        match slot_locs.get(arg_idx).copied() {
+            Some(SlotLoc::Reg(_)) | Some(SlotLoc::Stack(_)) => {
+                valid0 = canonical_evict_same_loc(slot_locs, arg_idx, &valid0);
+                valid0.insert(arg_idx);
+            }
+            other => {
+                return Err(CallError::new(
+                    "E_REGALLOC_CANONICAL_FLOW",
+                    format!("CanonicalLinkedPcc prologue arg {arg_idx} has non-writable home {other:?}"),
+                ));
+            }
+        }
+    }
+    let valid_end = canonical_check_stmt_valid_flow(slot_locs, prog.body, &valid0)?;
+    if !valid_end.contains(&prog.ret_slot) {
+        return Err(CallError::new(
+            "E_REGALLOC_CANONICAL_FLOW",
+            format!(
+                "CanonicalLinkedPcc return slot {} not valid at function exit",
+                prog.ret_slot
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Fail-closed check rejecting unsupported memory region effects (`MmioVolatile`) in the
@@ -1115,6 +1766,7 @@ fn collect_call_liveness(
     base_ord: usize,
     live_after: &BTreeSet<usize>,
     per_call: &mut BTreeMap<usize, BTreeSet<usize>>,
+    loop_call_preserved: &mut BTreeSet<usize>,
 ) -> BTreeSet<usize> {
     match stmt {
         StoreWorldStmt::Call {
@@ -1143,12 +1795,19 @@ fn collect_call_liveness(
             else_body,
         } => {
             let then_calls = then_body.call_count();
-            let mut out = collect_call_liveness(then_body, base_ord, live_after, per_call);
+            let mut out = collect_call_liveness(
+                then_body,
+                base_ord,
+                live_after,
+                per_call,
+                loop_call_preserved,
+            );
             out.extend(collect_call_liveness(
                 else_body,
                 base_ord + then_calls,
                 live_after,
                 per_call,
+                loop_call_preserved,
             ));
             out.insert(*cond);
             out
@@ -1170,28 +1829,59 @@ fn collect_call_liveness(
                 }
                 loop_head = next;
             }
-            let _ = collect_call_liveness(body, base_ord, &loop_head, per_call);
+            if body.call_count() > 0 {
+                // `X86_64RegAllocLinkedSem.raLoopInv` applies `filterCallPreserved` whenever
+                // `raStmtHasCall body`, so every slot in `loop_head` must be call-preserved.
+                loop_call_preserved.extend(loop_head.iter().copied());
+            }
+            let _ = collect_call_liveness(
+                body,
+                base_ord,
+                &loop_head,
+                per_call,
+                loop_call_preserved,
+            );
             loop_head.remove(iter_slot);
             loop_head.insert(*count_slot);
             loop_head
         }
         StoreWorldStmt::Pair(a, b) => {
             let a_calls = a.call_count();
-            let mid = collect_call_liveness(b, base_ord + a_calls, live_after, per_call);
-            collect_call_liveness(a, base_ord, &mid, per_call)
+            let mid = collect_call_liveness(
+                b,
+                base_ord + a_calls,
+                live_after,
+                per_call,
+                loop_call_preserved,
+            );
+            collect_call_liveness(a, base_ord, &mid, per_call, loop_call_preserved)
         }
         other => live_before_stmt_only(other, live_after),
     }
 }
 
-fn compute_call_liveness(stmt: &StoreWorldStmt, ret_slot: usize) -> CallLivenessReport {
+fn compute_call_liveness_for_mode(
+    stmt: &StoreWorldStmt,
+    ret_slot: usize,
+    emit_mode: RegallocEmitMode,
+) -> CallLivenessReport {
     let mut exit_live = BTreeSet::new();
     exit_live.insert(ret_slot);
     let mut per_call_live_across = BTreeMap::new();
-    let _ = collect_call_liveness(stmt, 0, &exit_live, &mut per_call_live_across);
+    let mut loop_call_preserved = BTreeSet::new();
+    let _ = collect_call_liveness(
+        stmt,
+        0,
+        &exit_live,
+        &mut per_call_live_across,
+        &mut loop_call_preserved,
+    );
     let mut live_across_any_call = BTreeSet::new();
     for set in per_call_live_across.values() {
         live_across_any_call.extend(set.iter().copied());
+    }
+    if emit_mode == RegallocEmitMode::CanonicalLinkedPcc {
+        live_across_any_call.extend(loop_call_preserved);
     }
     CallLivenessReport {
         live_across_any_call,
@@ -1200,19 +1890,55 @@ fn compute_call_liveness(stmt: &StoreWorldStmt, ret_slot: usize) -> CallLiveness
 }
 
 fn plan_allocation(prog: &StoreWorldSsaProgram) -> Result<AllocationPlan, CallError> {
-    plan_allocation_inner(prog, None)
+    let view = RegallocProgRef::from_program(prog);
+    plan_allocation_inner(&view, None, RegallocEmitMode::OptimizedLeaf)
+}
+
+fn slots_conflict_for_location(
+    u: usize,
+    iv_u: (usize, usize),
+    v: usize,
+    iv_v: (usize, usize),
+    analysis: &SlotAnalysis,
+    emit_mode: RegallocEmitMode,
+    loc_is_call_preserved: bool,
+) -> bool {
+    if intervals_overlap(iv_u, iv_v) {
+        return true;
+    }
+    if emit_mode == RegallocEmitMode::CanonicalLinkedPcc {
+        for &(loop_start, loop_end, has_call) in &analysis.for_loops {
+            if !has_call || loc_is_call_preserved {
+                let u_in_v_pre = analysis.slot_written_in_range(u, loop_start, loop_end)
+                    && analysis.first_pos[v] < loop_start;
+                let v_in_u_pre = analysis.slot_written_in_range(v, loop_start, loop_end)
+                    && analysis.first_pos[u] < loop_start;
+                if u_in_v_pre || v_in_u_pre {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn plan_allocation_inner(
-    prog: &StoreWorldSsaProgram,
+    prog: &RegallocProgRef<'_>,
     call_liveness: Option<&CallLivenessReport>,
+    emit_mode: RegallocEmitMode,
 ) -> Result<AllocationPlan, CallError> {
-    let num_slots = prog.num_slots();
-    let ret_slot = prog.ret_slot();
+    let num_slots = prog.num_slots;
+    let ret_slot = prog.ret_slot;
     if num_slots < 4 {
         return Err(CallError::new(
             "E_REGALLOC_INVALID_SLOTS",
             format!("num_slots ({num_slots}) must be >= 4"),
+        ));
+    }
+    if prog.arity > 4 || prog.arity > num_slots {
+        return Err(CallError::new(
+            "E_REGALLOC_ARITY_MISMATCH",
+            format!("arity ({}) invalid for num_slots ({num_slots})", prog.arity),
         ));
     }
     if ret_slot >= num_slots {
@@ -1222,17 +1948,23 @@ fn plan_allocation_inner(
         ));
     }
 
-    let mut analysis = SlotAnalysis::new(num_slots);
-    analysis.walk(prog.body(), 0, false);
+    let init_args = match emit_mode {
+        RegallocEmitMode::OptimizedLeaf => 4.min(num_slots),
+        RegallocEmitMode::CanonicalLinkedPcc => prog.arity,
+    };
+    let mut analysis = SlotAnalysis::new(num_slots, init_args);
+    analysis.walk(prog.body, 0, false);
     let exit_pos = analysis.pos;
     analysis.note_read(ret_slot, 1, exit_pos);
 
     let mut seen_read = vec![false; num_slots];
     let mut consts = vec![None; num_slots];
-    collect_top_level_consts(prog.body(), &analysis, &mut seen_read, &mut consts);
+    collect_top_level_consts(prog.body, &analysis, &mut seen_read, &mut consts);
 
     let mut fused_conds = vec![false; num_slots];
-    collect_fused_conds(prog.body(), &analysis, ret_slot, &mut fused_conds);
+    if emit_mode == RegallocEmitMode::OptimizedLeaf {
+        collect_fused_conds(prog.body, &analysis, ret_slot, &mut fused_conds);
+    }
 
     let live_across_any_call = call_liveness.map(|cl| &cl.live_across_any_call);
     if let Some(live_set) = live_across_any_call {
@@ -1259,20 +1991,35 @@ fn plan_allocation_inner(
         } else if fused_conds[s] {
             slot_locs[s] = SlotLoc::FusedCond;
             fused_cond_slots += 1;
-        } else if analysis.reads[s] > 0 || s == ret_slot {
+        } else if match emit_mode {
+            RegallocEmitMode::OptimizedLeaf => analysis.reads[s] > 0 || s == ret_slot,
+            RegallocEmitMode::CanonicalLinkedPcc => {
+                s < prog.arity || analysis.reads[s] > 0 || analysis.writes[s] > 0 || s == ret_slot
+            }
+        } {
             live_candidates.push((analysis.weighted_uses[s], s));
         } else {
-            slot_locs[s] = SlotLoc::Dead;
-            dead_slots += 1;
+            match emit_mode {
+                RegallocEmitMode::OptimizedLeaf => {
+                    slot_locs[s] = SlotLoc::Dead;
+                    dead_slots += 1;
+                }
+                RegallocEmitMode::CanonicalLinkedPcc => {
+                    // Unreferenced unused parameter slots (`arity..4`) have zero reads/writes
+                    // and map cleanly to `RALinkedSlotLoc.const 0#64` (0 regs, 0 stack bytes).
+                    slot_locs[s] = SlotLoc::Const(0);
+                    const_folded_slots += 1;
+                }
+            }
         }
     }
 
     // Color hottest live intervals first; break ties deterministically by ascending slot index.
     live_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut reg_intervals: [Vec<(usize, usize)>; ALLOCATABLE_REGS.len()] =
+    let mut reg_intervals: [Vec<(usize, (usize, usize))>; ALLOCATABLE_REGS.len()] =
         std::array::from_fn(|_| Vec::new());
-    let mut spill_intervals: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut spill_intervals: Vec<Vec<(usize, (usize, usize))>> = Vec::new();
     let mut reg_allocated_slots = 0usize;
     let mut spilled_slots = 0usize;
 
@@ -1286,8 +2033,19 @@ fn plan_allocation_inner(
             if must_preserve_across_call && !candidate_reg.is_callee_saved() {
                 continue;
             }
-            if intervals.iter().all(|&iv| !intervals_overlap(iv, interval)) {
-                intervals.push(interval);
+            let is_cp = candidate_reg.is_callee_saved();
+            if intervals.iter().all(|&(other_slot, other_iv)| {
+                !slots_conflict_for_location(
+                    slot,
+                    interval,
+                    other_slot,
+                    other_iv,
+                    &analysis,
+                    emit_mode,
+                    is_cp,
+                )
+            }) {
+                intervals.push((slot, interval));
                 assigned_reg = Some(candidate_reg);
                 break;
             }
@@ -1298,8 +2056,18 @@ fn plan_allocation_inner(
         } else {
             let mut assigned_spill = None;
             for (sp_idx, intervals) in spill_intervals.iter_mut().enumerate() {
-                if intervals.iter().all(|&iv| !intervals_overlap(iv, interval)) {
-                    intervals.push(interval);
+                if intervals.iter().all(|&(other_slot, other_iv)| {
+                    !slots_conflict_for_location(
+                        slot,
+                        interval,
+                        other_slot,
+                        other_iv,
+                        &analysis,
+                        emit_mode,
+                        true,
+                    )
+                }) {
+                    intervals.push((slot, interval));
                     assigned_spill = Some(sp_idx);
                     break;
                 }
@@ -1307,7 +2075,7 @@ fn plan_allocation_inner(
             let sp_idx = match assigned_spill {
                 Some(idx) => idx,
                 None => {
-                    spill_intervals.push(vec![interval]);
+                    spill_intervals.push(vec![(slot, interval)]);
                     spill_intervals.len() - 1
                 }
             };
@@ -1332,12 +2100,7 @@ fn plan_allocation_inner(
                     format!("live-across-call slot {slot} out of bounds"),
                 )
             })?;
-            let preserved = match loc {
-                SlotLoc::Reg(r) => r.is_callee_saved(),
-                SlotLoc::Stack(_) | SlotLoc::Const(_) => true,
-                SlotLoc::FusedCond | SlotLoc::Dead => false,
-            };
-            if !preserved {
+            if !slot_loc_is_call_preserved(loc) {
                 return Err(CallError::new(
                     "E_REGALLOC_LIVE_CALLER_SAVED",
                     format!(
@@ -1356,7 +2119,7 @@ fn plan_allocation_inner(
         }
     }
 
-    let has_calls = call_liveness.is_some() && prog.body().call_count() > 0;
+    let has_calls = call_liveness.is_some() && prog.body.call_count() > 0;
     let spill_frame_slots = spill_intervals.len();
     let raw_frame = spill_frame_slots.checked_mul(8).ok_or_else(|| {
         CallError::new("E_REGALLOC_FRAME_OVERFLOW", "frame size overflow")
@@ -1388,7 +2151,20 @@ fn plan_allocation_inner(
             })?
         }
     };
+    if emit_mode == RegallocEmitMode::CanonicalLinkedPcc
+        && frame_bytes > MAX_CANONICAL_LINKED_FRAME_BYTES
+    {
+        return Err(CallError::new(
+            "E_REGALLOC_FRAME_OVERFLOW",
+            format!(
+                "CanonicalLinkedPcc frame_bytes ({frame_bytes}) exceeds limit {MAX_CANONICAL_LINKED_FRAME_BYTES}"
+            ),
+        ));
+    }
     let _ = verify_pre_call_rsp_alignment(saved_callee_regs.len(), frame_bytes, has_calls)?;
+    if emit_mode == RegallocEmitMode::CanonicalLinkedPcc {
+        verify_canonical_valid_flow(prog, &slot_locs)?;
+    }
 
     Ok(AllocationPlan {
         slot_locs,
@@ -1538,7 +2314,7 @@ fn emit_mem_modrm_sib_disp(
     }
 }
 
-/// `mov dst, [rbp - disp8]` (or `[rbp - disp32]` when `disp > 127`), matching `X86_64RegAllocSem.loadSpill`.
+/// `mov dst, [rbp - disp8]` (`8..=128`, including `0x80` for `-128`) or `[rbp - disp32]` (`136..`).
 fn emit_load_stack(out: &mut Vec<u8>, dst: Gpr, off: u32) -> Result<(), CallError> {
     if off == 0 {
         return Err(CallError::new(
@@ -1556,7 +2332,7 @@ fn emit_load_stack(out: &mut Vec<u8>, dst: Gpr, off: u32) -> Result<(), CallErro
     Ok(())
 }
 
-/// `mov [rbp - disp8], src` (or `[rbp - disp32]` when `disp > 127`), matching `X86_64RegAllocSem.storeSpill`.
+/// `mov [rbp - disp8], src` (`8..=128`, including `0x80` for `-128`) or `[rbp - disp32]` (`136..`).
 fn emit_store_stack(out: &mut Vec<u8>, off: u32, src: Gpr) -> Result<(), CallError> {
     if off == 0 {
         return Err(CallError::new(
@@ -1572,6 +2348,218 @@ fn emit_store_stack(out: &mut Vec<u8>, off: u32, src: Gpr) -> Result<(), CallErr
     out.push(0x89);
     emit_mem_modrm_sib_disp(out, src.low3(), Gpr::Rbp, None, disp);
     Ok(())
+}
+
+/// Canonical immediate materialization matching `X86_64RegAllocLinkedSem.emitMovImmInsts`
+/// (`xor0` for `0`, `movImm32Z` for `< 2^31`, `movImm64` otherwise — NEVER `movImm32S`).
+fn emit_mov_imm_canonical(out: &mut Vec<u8>, dst: Gpr, imm: u64) {
+    if imm == 0 {
+        emit_rex(out, false, dst.is_ext(), false, dst.is_ext(), false);
+        out.push(0x31);
+        out.push(0xc0 | (dst.low3() << 3) | dst.low3());
+    } else if imm < (1u64 << 31) {
+        emit_rex(out, false, false, false, dst.is_ext(), false);
+        out.push(0xb8 | dst.low3());
+        out.extend_from_slice(&(imm as u32).to_le_bytes());
+    } else {
+        emit_rex(out, true, false, false, dst.is_ext(), false);
+        out.push(0xb8 | dst.low3());
+        out.extend_from_slice(&imm.to_le_bytes());
+    }
+}
+
+/// Canonical spill load matching `X86_64RegAllocLinkedSem.loadSpillInst` bit-for-bit:
+/// - `8..=120`: 4-byte `[rbp - disp8]` (`0x88..=0xf8`)
+/// - `128`: 4-byte `[rbp - 128]` (`0x80`)
+/// - `136..=32768`: 7-byte `[rbp - disp32]` (`mod=10, rm=5`, exact 32-bit two's-complement negation).
+fn emit_load_stack_canonical(out: &mut Vec<u8>, dst: Gpr, off: u32) -> Result<(), CallError> {
+    if off < 8 || (off as usize) > MAX_CANONICAL_LINKED_FRAME_BYTES || !off.is_multiple_of(8) {
+        return Err(CallError::new(
+            "E_REGALLOC_FRAME_OVERFLOW",
+            format!(
+                "canonical spill load offset {off} must be 8-byte aligned in 8..={MAX_CANONICAL_LINKED_FRAME_BYTES}"
+            ),
+        ));
+    }
+    emit_rex(out, true, dst.is_ext(), false, false, false);
+    out.push(0x8b);
+    if spill_off_fits_disp8(off) {
+        out.push(0x45 | (dst.low3() << 3));
+        out.push(0u8.wrapping_sub(off as u8));
+    } else {
+        out.push(0x85 | (dst.low3() << 3));
+        out.extend_from_slice(&0u32.wrapping_sub(off).to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Canonical spill store matching `X86_64RegAllocLinkedSem.storeSpillInst` bit-for-bit.
+fn emit_store_stack_canonical(out: &mut Vec<u8>, off: u32, src: Gpr) -> Result<(), CallError> {
+    if off < 8 || (off as usize) > MAX_CANONICAL_LINKED_FRAME_BYTES || !off.is_multiple_of(8) {
+        return Err(CallError::new(
+            "E_REGALLOC_FRAME_OVERFLOW",
+            format!(
+                "canonical spill store offset {off} must be 8-byte aligned in 8..={MAX_CANONICAL_LINKED_FRAME_BYTES}"
+            ),
+        ));
+    }
+    emit_rex(out, true, src.is_ext(), false, false, false);
+    out.push(0x89);
+    if spill_off_fits_disp8(off) {
+        out.push(0x45 | (src.low3() << 3));
+        out.push(0u8.wrapping_sub(off as u8));
+    } else {
+        out.push(0x85 | (src.low3() << 3));
+        out.extend_from_slice(&0u32.wrapping_sub(off).to_le_bytes());
+    }
+    Ok(())
+}
+
+fn emit_sub_rsp_canonical(out: &mut Vec<u8>, bytes: usize) -> Result<(), CallError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    if bytes > MAX_CANONICAL_LINKED_FRAME_BYTES || !bytes.is_multiple_of(8) {
+        return Err(CallError::new(
+            "E_REGALLOC_FRAME_OVERFLOW",
+            format!(
+                "canonical frame_bytes ({bytes}) must be 8-byte aligned in 0..={MAX_CANONICAL_LINKED_FRAME_BYTES}"
+            ),
+        ));
+    }
+    if bytes <= 127 {
+        out.extend_from_slice(&[0x48, 0x83, 0xec, bytes as u8]);
+    } else {
+        out.extend_from_slice(&[0x48, 0x81, 0xec]);
+        out.extend_from_slice(&(bytes as u32).to_le_bytes());
+    }
+    Ok(())
+}
+
+fn emit_add_rsp_canonical(out: &mut Vec<u8>, bytes: usize) -> Result<(), CallError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    if bytes > MAX_CANONICAL_LINKED_FRAME_BYTES || !bytes.is_multiple_of(8) {
+        return Err(CallError::new(
+            "E_REGALLOC_FRAME_OVERFLOW",
+            format!(
+                "canonical frame_bytes ({bytes}) must be 8-byte aligned in 0..={MAX_CANONICAL_LINKED_FRAME_BYTES}"
+            ),
+        ));
+    }
+    if bytes <= 127 {
+        out.extend_from_slice(&[0x48, 0x83, 0xc4, bytes as u8]);
+    } else {
+        out.extend_from_slice(&[0x48, 0x81, 0xc4]);
+        out.extend_from_slice(&(bytes as u32).to_le_bytes());
+    }
+    Ok(())
+}
+
+fn emit_load_loc_canonical(out: &mut Vec<u8>, dst: Gpr, loc: SlotLoc) -> Result<(), CallError> {
+    match loc {
+        SlotLoc::Reg(r) => {
+            emit_mov_rr(out, dst, r);
+            Ok(())
+        }
+        SlotLoc::Stack(off) => emit_load_stack_canonical(out, dst, off),
+        SlotLoc::Const(imm) => {
+            emit_mov_imm_canonical(out, dst, imm);
+            Ok(())
+        }
+        SlotLoc::Dead | SlotLoc::FusedCond => Err(CallError::new(
+            "E_REGALLOC_CANONICAL_SLOT_LOC",
+            format!("CanonicalLinkedPcc cannot load non-canonical location {loc:?}"),
+        )),
+    }
+}
+
+fn emit_store_loc_canonical(out: &mut Vec<u8>, src: Gpr, loc: SlotLoc) -> Result<(), CallError> {
+    match loc {
+        SlotLoc::Reg(r) => {
+            emit_mov_rr(out, r, src);
+            Ok(())
+        }
+        SlotLoc::Stack(off) => emit_store_stack_canonical(out, off, src),
+        SlotLoc::Const(_) | SlotLoc::Dead | SlotLoc::FusedCond => Err(CallError::new(
+            "E_REGALLOC_CANONICAL_SLOT_LOC",
+            format!("CanonicalLinkedPcc cannot store to non-writable location {loc:?}"),
+        )),
+    }
+}
+
+fn emit_binop_core_canonical(out: &mut Vec<u8>, op: ScalarBinOp) {
+    match op {
+        ScalarBinOp::Add => emit_alu_rr(out, 0x01, Gpr::Rax, Gpr::Rcx),
+        ScalarBinOp::Sub => emit_alu_rr(out, 0x29, Gpr::Rax, Gpr::Rcx),
+        ScalarBinOp::Mul => emit_imul_rr(out, Gpr::Rax, Gpr::Rcx),
+        ScalarBinOp::Band => emit_alu_rr(out, 0x21, Gpr::Rax, Gpr::Rcx),
+        ScalarBinOp::Bor => emit_alu_rr(out, 0x09, Gpr::Rax, Gpr::Rcx),
+        ScalarBinOp::Bxor => emit_alu_rr(out, 0x31, Gpr::Rax, Gpr::Rcx),
+        ScalarBinOp::Shl => emit_shift_cl(out, false, Gpr::Rax),
+        ScalarBinOp::Shr => emit_shift_cl(out, true, Gpr::Rax),
+        ScalarBinOp::Eq
+        | ScalarBinOp::Ne
+        | ScalarBinOp::Ult
+        | ScalarBinOp::Ule
+        | ScalarBinOp::Slt
+        | ScalarBinOp::Sle => {
+            let setcc_op2 = match op {
+                ScalarBinOp::Eq => 0x94u8,
+                ScalarBinOp::Ne => 0x95u8,
+                ScalarBinOp::Ult => 0x92u8,
+                ScalarBinOp::Ule => 0x96u8,
+                ScalarBinOp::Slt => 0x9cu8,
+                ScalarBinOp::Sle => 0x9eu8,
+                _ => unreachable!(),
+            };
+            emit_alu_rr(out, 0x39, Gpr::Rax, Gpr::Rcx);
+            emit_setcc_to_reg(out, setcc_op2, Gpr::Rax);
+        }
+    }
+}
+
+/// Canonical indexed RAM load into `rax` from `[rax + rcx]` (explicit `0x40` REX on sub-64-bit
+/// widths, matching `X86_64RegAllocLinkedSem.loadMemCoreInst` bit-for-bit).
+fn emit_load_mem_core_canonical(out: &mut Vec<u8>, width: LoadWidth) {
+    match width {
+        LoadWidth::U8 => out.extend_from_slice(&[0x40, 0x0f, 0xb6, 0x04, 0x08]),
+        LoadWidth::U16 => out.extend_from_slice(&[0x40, 0x0f, 0xb7, 0x04, 0x08]),
+        LoadWidth::U32 => out.extend_from_slice(&[0x40, 0x8b, 0x04, 0x08]),
+        LoadWidth::U64 => out.extend_from_slice(&[0x48, 0x8b, 0x04, 0x08]),
+    }
+}
+
+fn emit_bswap_load_canonical(out: &mut Vec<u8>, width: LoadWidth) {
+    match width {
+        LoadWidth::U8 => {}
+        LoadWidth::U16 => out.extend_from_slice(&[0x66, 0xc1, 0xc0, 0x08]),
+        LoadWidth::U32 => out.extend_from_slice(&[0x0f, 0xc8]),
+        LoadWidth::U64 => out.extend_from_slice(&[0x48, 0x0f, 0xc8]),
+    }
+}
+
+/// Canonical indexed RAM store of `rdx` to `[rax + rcx]` (explicit `0x40` REX on sub-64-bit
+/// widths, matching `X86_64RegAllocLinkedSem.storeMemCoreInst` bit-for-bit).
+fn emit_store_mem_core_canonical(out: &mut Vec<u8>, width: StoreWidth) {
+    match width {
+        StoreWidth::U8 => out.extend_from_slice(&[0x40, 0x88, 0x14, 0x08]),
+        StoreWidth::U16 => out.extend_from_slice(&[0x66, 0x40, 0x89, 0x14, 0x08]),
+        StoreWidth::U32 => out.extend_from_slice(&[0x40, 0x89, 0x14, 0x08]),
+        StoreWidth::U64 => out.extend_from_slice(&[0x48, 0x89, 0x14, 0x08]),
+    }
+}
+
+/// Canonical big-endian byte swap on `rdx` prior to `storeMemCoreInst`
+/// (matching `X86_64RegAllocLinkedSem.bswapStoreInsts sw .rdx` bit-for-bit).
+fn emit_bswap_store_canonical(out: &mut Vec<u8>, width: StoreWidth) {
+    match width {
+        StoreWidth::U8 => {}
+        StoreWidth::U16 => out.extend_from_slice(&[0x66, 0xc1, 0xc2, 0x08]),
+        StoreWidth::U32 => out.extend_from_slice(&[0x0f, 0xca]),
+        StoreWidth::U64 => out.extend_from_slice(&[0x48, 0x0f, 0xca]),
+    }
 }
 
 /// ALU register-to-register (`op dst, src`: `Add=0x01, Or=0x09, And=0x21, Sub=0x29, Xor=0x31, Cmp=0x39`).
@@ -2544,6 +3532,347 @@ impl<'a> RegallocEmitter<'a> {
             }
         }
     }
+
+    /// Emit the exact canonical linked x86-64 byte grammar validated by
+    /// `X86_64RegAllocLinkedSem.validateRALinkedStmt` bit-for-bit:
+    /// - zero `FusedCond`, zero `Dead`, zero branch elision (explicit `E9` on every `IfNz`),
+    /// - canonical scratch-register (`rax`/`rcx`/`rdx`) ALU/load/store/bswap sequences,
+    /// - exact `disp8` (`8..=120`), `0x80` (`128`), and `disp32` (`136..=32768`) spill encodings.
+    fn emit_canonical_linked_stmt(&mut self, stmt: &StoreWorldStmt) -> Result<(), CallError> {
+        match stmt {
+            StoreWorldStmt::Nop => Ok(()),
+            StoreWorldStmt::Pair(a, b) => {
+                self.emit_canonical_linked_stmt(a)?;
+                self.emit_canonical_linked_stmt(b)
+            }
+            StoreWorldStmt::SetConst { dst, imm } => match self.loc(*dst)? {
+                SlotLoc::Const(c) => {
+                    if c != *imm {
+                        return Err(CallError::new(
+                            "E_REGALLOC_CANONICAL_SLOT_LOC",
+                            format!("constant slot {dst} mismatch ({c} != {imm})"),
+                        ));
+                    }
+                    Ok(())
+                }
+                SlotLoc::Reg(r) => {
+                    emit_mov_imm_canonical(&mut self.out, r, *imm);
+                    Ok(())
+                }
+                SlotLoc::Stack(off) => {
+                    emit_mov_imm_canonical(&mut self.out, Gpr::Rax, *imm);
+                    emit_store_stack_canonical(&mut self.out, off, Gpr::Rax)
+                }
+                SlotLoc::Dead | SlotLoc::FusedCond => Err(CallError::new(
+                    "E_REGALLOC_CANONICAL_SLOT_LOC",
+                    format!("CanonicalLinkedPcc setConst dst {dst} has non-canonical location"),
+                )),
+            },
+            StoreWorldStmt::Copy { dst, src } => {
+                let loc_src = self.loc(*src)?;
+                match self.loc(*dst)? {
+                    SlotLoc::Reg(r_dst) => emit_load_loc_canonical(&mut self.out, r_dst, loc_src),
+                    SlotLoc::Stack(d_dst) => {
+                        emit_load_loc_canonical(&mut self.out, Gpr::Rax, loc_src)?;
+                        emit_store_stack_canonical(&mut self.out, d_dst, Gpr::Rax)
+                    }
+                    other => Err(CallError::new(
+                        "E_REGALLOC_CANONICAL_SLOT_LOC",
+                        format!("CanonicalLinkedPcc copy dst {dst} has non-writable {other:?}"),
+                    )),
+                }
+            }
+            StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+                let loc_l = self.loc(*lhs)?;
+                let loc_r = self.loc(*rhs)?;
+                let loc_d = self.loc(*dst)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rax, loc_l)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rcx, loc_r)?;
+                emit_binop_core_canonical(&mut self.out, *op);
+                emit_store_loc_canonical(&mut self.out, Gpr::Rax, loc_d)
+            }
+            StoreWorldStmt::Load {
+                rc,
+                width,
+                dst,
+                base,
+                idx,
+            } => {
+                if *rc != MemRegionClass::Ram {
+                    return Err(CallError::new(
+                        "E_REGALLOC_UNSUPPORTED_EFFECT",
+                        "CanonicalLinkedPcc only supports Ram loads",
+                    ));
+                }
+                let loc_b = self.loc(*base)?;
+                let loc_i = self.loc(*idx)?;
+                let loc_d = self.loc(*dst)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rax, loc_b)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rcx, loc_i)?;
+                emit_load_mem_core_canonical(&mut self.out, *width);
+                emit_store_loc_canonical(&mut self.out, Gpr::Rax, loc_d)
+            }
+            StoreWorldStmt::LoadBE {
+                rc,
+                width,
+                dst,
+                base,
+                idx,
+            } => {
+                if *rc != MemRegionClass::Ram {
+                    return Err(CallError::new(
+                        "E_REGALLOC_UNSUPPORTED_EFFECT",
+                        "CanonicalLinkedPcc only supports Ram loads",
+                    ));
+                }
+                let loc_b = self.loc(*base)?;
+                let loc_i = self.loc(*idx)?;
+                let loc_d = self.loc(*dst)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rax, loc_b)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rcx, loc_i)?;
+                emit_load_mem_core_canonical(&mut self.out, *width);
+                emit_bswap_load_canonical(&mut self.out, *width);
+                emit_store_loc_canonical(&mut self.out, Gpr::Rax, loc_d)
+            }
+            StoreWorldStmt::Store {
+                rc,
+                width,
+                base,
+                idx,
+                val,
+            } => {
+                if *rc != MemRegionClass::Ram {
+                    return Err(CallError::new(
+                        "E_REGALLOC_UNSUPPORTED_EFFECT",
+                        "CanonicalLinkedPcc only supports Ram stores",
+                    ));
+                }
+                let loc_b = self.loc(*base)?;
+                let loc_i = self.loc(*idx)?;
+                let loc_v = self.loc(*val)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rax, loc_b)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rcx, loc_i)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rdx, loc_v)?;
+                emit_store_mem_core_canonical(&mut self.out, *width);
+                Ok(())
+            }
+            StoreWorldStmt::StoreBE {
+                rc,
+                width,
+                base,
+                idx,
+                val,
+            } => {
+                if *rc != MemRegionClass::Ram {
+                    return Err(CallError::new(
+                        "E_REGALLOC_UNSUPPORTED_EFFECT",
+                        "CanonicalLinkedPcc only supports Ram stores",
+                    ));
+                }
+                let loc_b = self.loc(*base)?;
+                let loc_i = self.loc(*idx)?;
+                let loc_v = self.loc(*val)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rax, loc_b)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rcx, loc_i)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rdx, loc_v)?;
+                emit_bswap_store_canonical(&mut self.out, *width);
+                emit_store_mem_core_canonical(&mut self.out, *width);
+                Ok(())
+            }
+            StoreWorldStmt::Call {
+                dst,
+                callee_idx,
+                callee_hash,
+                args,
+            }
+            | StoreWorldStmt::CallSW {
+                dst,
+                callee_idx,
+                callee_hash,
+                args,
+            } => {
+                let (call_ord, callee_arity, callee_expected_hash, callee_name, live_across_slots) = {
+                    let Some(ref mut linked) = self.linked else {
+                        return Err(CallError::new(
+                            "E_REGALLOC_NON_LEAF",
+                            "CanonicalLinkedPcc call requires linked state",
+                        ));
+                    };
+                    let ord = linked.next_call_ord;
+                    linked.next_call_ord += 1;
+                    let entry = linked.callees.get(*callee_idx).ok_or_else(|| {
+                        CallError::new(
+                            "E_REGALLOC_UNKNOWN_CALLEE",
+                            format!(
+                                "callee index {callee_idx} missing from regalloc linked callee table"
+                            ),
+                        )
+                    })?;
+                    let live_set = linked
+                        .liveness
+                        .per_call_live_across
+                        .get(&ord)
+                        .cloned()
+                        .unwrap_or_default();
+                    (
+                        ord,
+                        entry.arity,
+                        entry.callee_hash.clone(),
+                        entry.name.clone(),
+                        live_set,
+                    )
+                };
+
+                if callee_expected_hash != callee_hash.as_str() {
+                    return Err(CallError::new(
+                        "E_REGALLOC_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "call site #{call_ord} hash `{callee_hash}` != placed callee `{callee_name}` hash `{callee_expected_hash}`"
+                        ),
+                    ));
+                }
+                if args.len() != callee_arity || args.len() > ARG_REGS.len() {
+                    return Err(CallError::new(
+                        "E_REGALLOC_ARITY_MISMATCH",
+                        format!(
+                            "call to `{callee_name}` passes {} args, callee expects {callee_arity}",
+                            args.len()
+                        ),
+                    ));
+                }
+
+                let dst_loc = self.loc(*dst)?;
+                if !matches!(dst_loc, SlotLoc::Reg(_) | SlotLoc::Stack(_)) {
+                    return Err(CallError::new(
+                        "E_REGALLOC_INVALID_CALL_DST",
+                        format!("call destination slot {dst} assigned non-writable {dst_loc:?}"),
+                    ));
+                }
+
+                let mut live_across_homes = Vec::with_capacity(live_across_slots.len());
+                for &live_slot in &live_across_slots {
+                    let loc = self.loc(live_slot)?;
+                    if !slot_loc_is_call_preserved(loc) {
+                        return Err(CallError::new(
+                            "E_REGALLOC_LIVE_CALLER_SAVED",
+                            format!(
+                                "call site #{call_ord}: live-across slot {live_slot} assigned caller-clobbered {loc:?}"
+                            ),
+                        ));
+                    }
+                    live_across_homes.push(slot_loc_to_entry(live_slot, loc));
+                }
+
+                let mut arg_homes = Vec::with_capacity(args.len());
+                for (arg_i, &arg_slot) in args.iter().enumerate() {
+                    let arg_loc = self.loc(arg_slot)?;
+                    arg_homes.push(slot_loc_to_entry(arg_slot, arg_loc));
+                    emit_load_loc_canonical(&mut self.out, ARG_REGS[arg_i], arg_loc)?;
+                }
+
+                let call_offset = self.out.len();
+                self.out.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
+                emit_store_loc_canonical(&mut self.out, Gpr::Rax, dst_loc)?;
+
+                let dst_home = slot_loc_to_entry(*dst, dst_loc);
+                if let Some(ref mut linked) = self.linked {
+                    linked.pending_calls.push(PendingCallPatch {
+                        call_offset,
+                        callee_idx: *callee_idx,
+                        arg_homes,
+                        dst_home,
+                        live_across_homes,
+                    });
+                }
+                Ok(())
+            }
+            StoreWorldStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let loc_c = self.loc(*cond)?;
+                match loc_c {
+                    SlotLoc::Reg(cr) => emit_test_rr(&mut self.out, cr),
+                    SlotLoc::Stack(_) | SlotLoc::Const(_) => {
+                        emit_load_loc_canonical(&mut self.out, Gpr::Rax, loc_c)?;
+                        emit_test_rr(&mut self.out, Gpr::Rax);
+                    }
+                    SlotLoc::Dead | SlotLoc::FusedCond => {
+                        return Err(CallError::new(
+                            "E_REGALLOC_CANONICAL_SLOT_LOC",
+                            format!("CanonicalLinkedPcc ifNz cond {cond} has non-canonical {loc_c:?}"),
+                        ));
+                    }
+                }
+                // `je else_pc` (`0f 84 rel32`)
+                self.out.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]);
+                let je_disp_off = self.out.len() - 4;
+                self.emit_canonical_linked_stmt(then_body)?;
+                // Always emit explicit `jmp join_pc` (`e9 rel32`) even when `else_body` is `Nop`.
+                self.out.extend_from_slice(&[0xe9, 0, 0, 0, 0]);
+                let jmp_disp_off = self.out.len() - 4;
+                let else_pc = self.out.len();
+                patch_rel32(&mut self.out, je_disp_off, else_pc)?;
+                self.emit_canonical_linked_stmt(else_body)?;
+                let join_pc = self.out.len();
+                patch_rel32(&mut self.out, jmp_disp_off, join_pc)
+            }
+            StoreWorldStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                body,
+            } => {
+                if iter_slot == count_slot
+                    || !sw_slot_not_written(*count_slot, body)
+                    || !sw_slot_not_written(*iter_slot, body)
+                {
+                    return Err(CallError::new(
+                        "E_REGALLOC_LOOP_ALIAS",
+                        format!(
+                            "CanonicalLinkedPcc forLoop requires distinct unwritten count ({count_slot}) and iter ({iter_slot})"
+                        ),
+                    ));
+                }
+                let iter_loc = self.loc(*iter_slot)?;
+                let count_loc = self.loc(*count_slot)?;
+                match iter_loc {
+                    SlotLoc::Reg(ir) => emit_mov_imm_canonical(&mut self.out, ir, 0),
+                    SlotLoc::Stack(off) => {
+                        emit_mov_imm_canonical(&mut self.out, Gpr::Rax, 0);
+                        emit_store_stack_canonical(&mut self.out, off, Gpr::Rax)?;
+                    }
+                    other => {
+                        return Err(CallError::new(
+                            "E_REGALLOC_INVALID_ITER",
+                            format!("CanonicalLinkedPcc forLoop iter_slot {iter_slot} is {other:?}"),
+                        ));
+                    }
+                }
+                let loop_head = self.out.len();
+                emit_load_loc_canonical(&mut self.out, Gpr::Rax, iter_loc)?;
+                emit_load_loc_canonical(&mut self.out, Gpr::Rcx, count_loc)?;
+                emit_alu_rr(&mut self.out, 0x39, Gpr::Rax, Gpr::Rcx);
+                self.out.extend_from_slice(&[0x0f, 0x83, 0, 0, 0, 0]);
+                let exit_disp_off = self.out.len() - 4;
+                self.emit_canonical_linked_stmt(body)?;
+                match iter_loc {
+                    SlotLoc::Reg(ir) => emit_inc_r(&mut self.out, ir),
+                    SlotLoc::Stack(off) => {
+                        emit_load_stack_canonical(&mut self.out, Gpr::Rax, off)?;
+                        emit_inc_r(&mut self.out, Gpr::Rax);
+                        emit_store_stack_canonical(&mut self.out, off, Gpr::Rax)?;
+                    }
+                    SlotLoc::Const(_) | SlotLoc::Dead | SlotLoc::FusedCond => unreachable!(),
+                }
+                self.out.extend_from_slice(&[0xe9, 0, 0, 0, 0]);
+                let back_disp_off = self.out.len() - 4;
+                patch_rel32(&mut self.out, back_disp_off, loop_head)?;
+                let exit_pc = self.out.len();
+                patch_rel32(&mut self.out, exit_disp_off, exit_pc)
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -2629,21 +3958,7 @@ pub fn compile_store_world_regalloc(
         .slot_locs
         .iter()
         .enumerate()
-        .map(|(slot, &loc)| {
-            let location = match loc {
-                SlotLoc::Reg(r) => RegallocSlotLocation::Reg {
-                    reg: r.name().to_string(),
-                },
-                SlotLoc::Stack(off) => RegallocSlotLocation::Spill {
-                    disp8: off,
-                    fits_disp8: i8::try_from(off).is_ok(),
-                },
-                SlotLoc::Const(value) => RegallocSlotLocation::Const { value },
-                SlotLoc::FusedCond => RegallocSlotLocation::FusedCond,
-                SlotLoc::Dead => RegallocSlotLocation::Dead,
-            };
-            RegallocSlotEntry { slot, location }
-        })
+        .map(|(slot, &loc)| slot_loc_to_entry(slot, loc))
         .collect();
     let alloc_map = RegallocAllocationMap {
         schema: "noble-regalloc-map/v1".to_string(),
@@ -2716,6 +4031,7 @@ fn validate_regalloc_callee_inputs(callees: &[RegallocCalleeInput]) -> Result<()
         let RegallocCalleeInput {
             callee_idx,
             name,
+            selector_kind,
             abi_kind: _,
             callee_hash,
             ssa_blake3: _,
@@ -2769,6 +4085,16 @@ fn validate_regalloc_callee_inputs(callees: &[RegallocCalleeInput]) -> Result<()
                 "E_REGALLOC_CALLEE_HASH_MISMATCH",
                 format!(
                     "callee `{name}` raw_text_blake3 mismatch (recorded={raw_text_blake3}, actual={actual_raw})"
+                ),
+            ));
+        }
+        if *selector_kind == RegallocCalleeSelectorKind::RawTextBlake3
+            && callee_hash != raw_text_blake3
+        {
+            return Err(CallError::new(
+                "E_REGALLOC_CALLEE_HASH_MISMATCH",
+                format!(
+                    "callee `{name}` selector_kind=raw_text_blake3 but callee_hash `{callee_hash}` != raw_text_blake3 `{raw_text_blake3}`"
                 ),
             ));
         }
@@ -2878,24 +4204,45 @@ fn max_child_call_stack_checked(
 }
 
 /// Compile and link any `StoreWorldSsaProgram` (including `Call` / `CallSW` sites to mixed
-/// stack-ABI, regalloc-ABI, and builtin leaf callees) using conservative call-preserving
-/// register allocation, 16-byte pre-call `rsp` alignment, direct `0xE8 rel32` calls, and
-/// exact checked peak-stack accounting into a standalone `-nostdlib` PIC ELF64 `.so`.
+/// stack-ABI, regalloc-ABI, and builtin leaf callees) in the requested [`RegallocEmitMode`]:
+/// - [`RegallocEmitMode::OptimizedLeaf`]: compact peephole lowering (`FusedCond`, imm folding).
+/// - [`RegallocEmitMode::CanonicalLinkedPcc`]: exact canonical linked x86-64 byte grammar
+///   validated bit-for-bit by `X86_64RegAllocLinkedSem.validateRALinked`, plus strictly data-only
+///   `noble-regalloc-linked-map/v1` (`linked_alloc_map = Some(...)`).
 ///
 /// Strictly **UNTRUSTED**: emits ZERO Lean source code, ZERO tactics, and ZERO proof claims.
+pub fn compile_store_world_regalloc_linked_with_mode(
+    prog: &StoreWorldSsaProgram,
+    callees: &[RegallocCalleeInput],
+    emit_mode: RegallocEmitMode,
+) -> Result<RegallocLinkedArtifact, CallError> {
+    let view = RegallocProgRef::from_program(prog);
+    compile_store_world_regalloc_linked_core(&view, callees, emit_mode)
+}
+
+/// Backwards-compatible entry point compiling linked `StoreWorldSsaProgram` in
+/// [`RegallocEmitMode::OptimizedLeaf`] mode.
 pub fn compile_store_world_regalloc_linked(
     prog: &StoreWorldSsaProgram,
     callees: &[RegallocCalleeInput],
 ) -> Result<RegallocLinkedArtifact, CallError> {
-    check_supported_linked_effects(prog.body())?;
+    compile_store_world_regalloc_linked_with_mode(prog, callees, RegallocEmitMode::OptimizedLeaf)
+}
+
+fn compile_store_world_regalloc_linked_core(
+    prog: &RegallocProgRef<'_>,
+    callees: &[RegallocCalleeInput],
+    emit_mode: RegallocEmitMode,
+) -> Result<RegallocLinkedArtifact, CallError> {
+    check_supported_linked_effects(prog.body)?;
     validate_regalloc_callee_inputs(callees)?;
 
-    let liveness = compute_call_liveness(prog.body(), prog.ret_slot());
-    let plan = plan_allocation_inner(prog, Some(&liveness))?;
-    let has_calls = prog.body().call_count() > 0;
+    let liveness = compute_call_liveness_for_mode(prog.body, prog.ret_slot, emit_mode);
+    let plan = plan_allocation_inner(prog, Some(&liveness), emit_mode)?;
+    let has_calls = prog.body.call_count() > 0;
     let caller_stack_bytes =
         verify_pre_call_rsp_alignment(plan.saved_callee_regs.len(), plan.frame_bytes, has_calls)?;
-    let max_child_call_stack_bytes = max_child_call_stack_checked(prog.body(), callees)?;
+    let max_child_call_stack_bytes = max_child_call_stack_checked(prog.body, callees)?;
     let static_stack_bound_bytes = caller_stack_bytes
         .checked_add(max_child_call_stack_bytes)
         .ok_or_else(|| {
@@ -2922,26 +4269,54 @@ pub fn compile_store_world_regalloc_linked(
     if plan.frame_bytes > 0 {
         emit_push(&mut emitter.out, Gpr::Rbp);
         emit_mov_rr(&mut emitter.out, Gpr::Rbp, Gpr::Rsp);
-        emit_sub_rsp(&mut emitter.out, plan.frame_bytes)?;
+        match emit_mode {
+            RegallocEmitMode::OptimizedLeaf => emit_sub_rsp(&mut emitter.out, plan.frame_bytes)?,
+            RegallocEmitMode::CanonicalLinkedPcc => {
+                emit_sub_rsp_canonical(&mut emitter.out, plan.frame_bytes)?;
+            }
+        }
     }
 
     // Move live entry arguments `rdi, rsi, rdx, rcx` into their allocated slots.
-    for (slot_idx, &arg_reg) in ARG_REGS.iter().enumerate() {
-        match plan.slot_locs[slot_idx] {
-            SlotLoc::Reg(dr) => emit_mov_rr(&mut emitter.out, dr, arg_reg),
-            SlotLoc::Stack(off) => emit_store_stack(&mut emitter.out, off, arg_reg)?,
-            SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond => {}
+    match emit_mode {
+        RegallocEmitMode::OptimizedLeaf => {
+            for (slot_idx, &arg_reg) in ARG_REGS.iter().enumerate() {
+                match plan.slot_locs[slot_idx] {
+                    SlotLoc::Reg(dr) => emit_mov_rr(&mut emitter.out, dr, arg_reg),
+                    SlotLoc::Stack(off) => emit_store_stack(&mut emitter.out, off, arg_reg)?,
+                    SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond => {}
+                }
+            }
+        }
+        RegallocEmitMode::CanonicalLinkedPcc => {
+            for (slot_idx, &arg_reg) in ARG_REGS.iter().take(prog.arity).enumerate() {
+                emit_store_loc_canonical(&mut emitter.out, arg_reg, plan.slot_locs[slot_idx])?;
+            }
         }
     }
 
     // Body (emitting `0xE8` placeholders for all direct calls).
-    emitter.emit_stmt(prog.body())?;
+    match emit_mode {
+        RegallocEmitMode::OptimizedLeaf => emitter.emit_stmt(prog.body)?,
+        RegallocEmitMode::CanonicalLinkedPcc => emitter.emit_canonical_linked_stmt(prog.body)?,
+    }
 
     // Epilogue: materialize return value into `rax`, release frame, restore callee-saved regs, `ret`.
-    emitter.load_slot_into(prog.ret_slot(), Gpr::Rax)?;
-    if plan.frame_bytes > 0 {
-        emit_add_rsp(&mut emitter.out, plan.frame_bytes)?;
-        emit_pop(&mut emitter.out, Gpr::Rbp);
+    match emit_mode {
+        RegallocEmitMode::OptimizedLeaf => {
+            emitter.load_slot_into(prog.ret_slot, Gpr::Rax)?;
+            if plan.frame_bytes > 0 {
+                emit_add_rsp(&mut emitter.out, plan.frame_bytes)?;
+                emit_pop(&mut emitter.out, Gpr::Rbp);
+            }
+        }
+        RegallocEmitMode::CanonicalLinkedPcc => {
+            emit_load_loc_canonical(&mut emitter.out, Gpr::Rax, plan.slot_locs[prog.ret_slot])?;
+            if plan.frame_bytes > 0 {
+                emit_add_rsp_canonical(&mut emitter.out, plan.frame_bytes)?;
+                emit_pop(&mut emitter.out, Gpr::Rbp);
+            }
+        }
     }
     for &reg in plan.saved_callee_regs.iter().rev() {
         emit_pop(&mut emitter.out, reg);
@@ -2969,6 +4344,7 @@ pub fn compile_store_world_regalloc_linked(
         placed_callees.push(RegallocPlacedCallee {
             callee_idx: c.callee_idx,
             name: c.name.clone(),
+            selector_kind: c.selector_kind,
             abi_kind: c.abi_kind,
             callee_hash: c.callee_hash.clone(),
             ssa_blake3: c.ssa_blake3.clone(),
@@ -3045,13 +4421,24 @@ pub fn compile_store_world_regalloc_linked(
             size: p.byte_len,
         })
         .collect();
-    let elf_bytes = package_linked_pic_elf64_so(prog.fn_name(), &linked_text_bytes, &extra_syms)?;
+    let elf_bytes = package_linked_pic_elf64_so(prog.fn_name, &linked_text_bytes, &extra_syms)?;
 
     let caller_blake3 = hash_pcc_text_bytes(&caller_bytes);
     let raw_caller_blake3 = blake3::hash(&caller_bytes).to_hex().to_string();
     let linked_text_blake3 = hash_pcc_text_bytes(&linked_text_bytes);
     let raw_linked_text_blake3 = blake3::hash(&linked_text_bytes).to_hex().to_string();
     let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
+
+    let max_spill_off = plan
+        .slot_locs
+        .iter()
+        .filter_map(|&loc| match loc {
+            SlotLoc::Stack(off) => Some(off),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let wide_spills_triggered = max_spill_off > 0 && !spill_off_fits_disp8(max_spill_off);
 
     let saved_callee_regs: Vec<String> = plan
         .saved_callee_regs
@@ -3064,20 +4451,21 @@ pub fn compile_store_world_regalloc_linked(
         .enumerate()
         .map(|(slot, &loc)| slot_loc_to_entry(slot, loc))
         .collect();
+    let reg_pool: Vec<String> = ALLOCATABLE_REGS
+        .iter()
+        .map(|r| r.name().to_string())
+        .collect();
     let alloc_map = RegallocAllocationMap {
         schema: "noble-regalloc-map/v1".to_string(),
-        fn_name: prog.fn_name().to_string(),
-        ssa_blake3: prog.ssa_blake3().to_string(),
-        num_slots: prog.num_slots(),
-        ret_slot: prog.ret_slot(),
+        fn_name: prog.fn_name.to_string(),
+        ssa_blake3: prog.ssa_blake3.to_string(),
+        num_slots: prog.num_slots,
+        ret_slot: prog.ret_slot,
         slot_locations,
         callee_saved_pushed: saved_callee_regs.clone(),
         frame_bytes: plan.frame_bytes,
         static_stack_bound_bytes,
-        reg_pool: ALLOCATABLE_REGS
-            .iter()
-            .map(|r| r.name().to_string())
-            .collect(),
+        reg_pool: reg_pool.clone(),
         regs_allocated: plan.reg_allocated_slots,
         spilled_slots: plan.spilled_slots,
         spill_frame_slots: plan.spill_frame_slots,
@@ -3086,11 +4474,61 @@ pub fn compile_store_world_regalloc_linked(
         dead_slots: plan.dead_slots,
     };
 
+    let pre_call_rsp_16_aligned = !has_calls || caller_stack_bytes % 16 == 8;
+    let linked_alloc_map = if emit_mode == RegallocEmitMode::CanonicalLinkedPcc {
+        let mut linked_slots = Vec::with_capacity(plan.slot_locs.len());
+        for (slot, &loc) in plan.slot_locs.iter().enumerate() {
+            linked_slots.push(slot_loc_to_linked_entry(slot, loc)?);
+        }
+        let callee_placements = placed_callees
+            .iter()
+            .map(|p| RegallocLinkedCalleePlacement {
+                callee_idx: p.callee_idx,
+                name: p.name.clone(),
+                selector_kind: p.selector_kind,
+                callee_hash: p.callee_hash.clone(),
+                abi_kind: p.abi_kind,
+                target_offset: p.target_offset,
+                byte_len: p.byte_len,
+                arity: p.arity,
+                static_stack_bytes: p.static_stack_bytes,
+                raw_text_blake3: p.raw_text_blake3.clone(),
+            })
+            .collect();
+        Some(RegallocLinkedAllocationMap {
+            schema: REGALLOC_LINKED_MAP_SCHEMA.to_string(),
+            emit_mode,
+            fn_name: prog.fn_name.to_string(),
+            ssa_blake3: prog.ssa_blake3.to_string(),
+            arg_count: prog.arity,
+            num_slots: prog.num_slots,
+            ret_slot: prog.ret_slot,
+            slot_locations: linked_slots,
+            callee_saved_pushed: saved_callee_regs.clone(),
+            frame_bytes: plan.frame_bytes,
+            max_spill_off,
+            wide_spills_triggered,
+            caller_stack_bytes,
+            max_child_call_stack_bytes,
+            static_stack_bound_bytes,
+            pre_call_rsp_16_aligned,
+            reg_pool,
+            regs_allocated: plan.reg_allocated_slots,
+            spilled_slots: plan.spilled_slots,
+            spill_frame_slots: plan.spill_frame_slots,
+            const_folded_slots: plan.const_folded_slots,
+            callee_placements,
+        })
+    } else {
+        None
+    };
+
     Ok(RegallocLinkedArtifact {
-        program: format!("ssa:{}", prog.fn_name()),
-        fn_name: prog.fn_name().to_string(),
-        ssa_blake3: prog.ssa_blake3().to_string(),
-        num_slots: prog.num_slots(),
+        program: format!("ssa:{}", prog.fn_name),
+        emit_mode,
+        fn_name: prog.fn_name.to_string(),
+        ssa_blake3: prog.ssa_blake3.to_string(),
+        num_slots: prog.num_slots,
         reg_allocated_slots: plan.reg_allocated_slots,
         const_folded_slots: plan.const_folded_slots,
         fused_cond_slots: plan.fused_cond_slots,
@@ -3099,10 +4537,12 @@ pub fn compile_store_world_regalloc_linked(
         dead_slots: plan.dead_slots,
         saved_callee_regs,
         frame_bytes: plan.frame_bytes,
+        max_spill_off,
+        wide_spills_triggered,
         caller_stack_bytes,
         max_child_call_stack_bytes,
         static_stack_bound_bytes,
-        pre_call_rsp_16_aligned: !has_calls || caller_stack_bytes % 16 == 8,
+        pre_call_rsp_16_aligned,
         caller_len,
         linked_text_len: linked_text_bytes.len(),
         caller_blake3,
@@ -3110,9 +4550,10 @@ pub fn compile_store_world_regalloc_linked(
         linked_text_blake3,
         raw_linked_text_blake3,
         elf_blake3,
-        stmt_count: prog.body().stmt_count(),
+        stmt_count: prog.body.stmt_count(),
         call_site_count: call_sites.len(),
         alloc_map,
+        linked_alloc_map,
         callees: placed_callees,
         call_sites,
         caller_bytes,
@@ -3122,12 +4563,13 @@ pub fn compile_store_world_regalloc_linked(
 }
 
 /// Resolve callees from untrusted [`SwLinkInputTable`] + builtin [`CalleeRegistry`] and compile
-/// with [`compile_store_world_regalloc_linked`] (zero fabricated proof records).
-pub fn compile_store_world_regalloc_linked_with_tables(
+/// in the requested [`RegallocEmitMode`] (zero fabricated proof records).
+pub fn compile_store_world_regalloc_linked_with_tables_and_mode(
     prog: &StoreWorldSsaProgram,
     reg: &CalleeRegistry,
     sw_links: Option<&SwLinkInputTable>,
     default_sw_abi: RegallocCalleeAbiKind,
+    emit_mode: RegallocEmitMode,
 ) -> Result<RegallocLinkedArtifact, CallError> {
     let mut entries: Vec<RegallocCalleeInput> = Vec::new();
     for c in prog.callees() {
@@ -3141,6 +4583,7 @@ pub fn compile_store_world_regalloc_linked_with_tables(
         entries.push(RegallocCalleeInput {
             callee_idx: c.callee_idx,
             name: rec.canonical_name.clone(),
+            selector_kind: RegallocCalleeSelectorKind::RawTextBlake3,
             abi_kind: RegallocCalleeAbiKind::BuiltinLeaf,
             callee_hash: rec.raw_text_blake3.clone(),
             ssa_blake3: rec.ssa_blake3.clone(),
@@ -3167,15 +4610,33 @@ pub fn compile_store_world_regalloc_linked_with_tables(
         }
     }
     entries.sort_by_key(|e| e.callee_idx);
-    compile_store_world_regalloc_linked(prog, &entries)
+    compile_store_world_regalloc_linked_with_mode(prog, &entries, emit_mode)
+}
+
+/// Resolve callees from untrusted [`SwLinkInputTable`] + builtin [`CalleeRegistry`] and compile
+/// with [`compile_store_world_regalloc_linked`] (zero fabricated proof records).
+pub fn compile_store_world_regalloc_linked_with_tables(
+    prog: &StoreWorldSsaProgram,
+    reg: &CalleeRegistry,
+    sw_links: Option<&SwLinkInputTable>,
+    default_sw_abi: RegallocCalleeAbiKind,
+) -> Result<RegallocLinkedArtifact, CallError> {
+    compile_store_world_regalloc_linked_with_tables_and_mode(
+        prog,
+        reg,
+        sw_links,
+        default_sw_abi,
+        RegallocEmitMode::OptimizedLeaf,
+    )
 }
 
 /// Resolve callees from a certified [`StoreWorldCalleeStore`] (downgrading strictly to untrusted
-/// link material) + builtin [`CalleeRegistry`] and compile with [`compile_store_world_regalloc_linked`].
-pub fn compile_store_world_regalloc_linked_with_store(
+/// link material) + builtin [`CalleeRegistry`] and compile in the requested [`RegallocEmitMode`].
+pub fn compile_store_world_regalloc_linked_with_store_and_mode(
     prog: &StoreWorldSsaProgram,
     reg: &CalleeRegistry,
     sw_store: Option<&StoreWorldCalleeStore>,
+    emit_mode: RegallocEmitMode,
 ) -> Result<RegallocLinkedArtifact, CallError> {
     let unified = prog.unified_link_callees();
     let mut entries = Vec::with_capacity(unified.len());
@@ -3192,6 +4653,7 @@ pub fn compile_store_world_regalloc_linked_with_store(
                 entries.push(RegallocCalleeInput {
                     callee_idx: c.callee_idx,
                     name: rec.canonical_name.clone(),
+                    selector_kind: RegallocCalleeSelectorKind::RawTextBlake3,
                     abi_kind: RegallocCalleeAbiKind::BuiltinLeaf,
                     callee_hash: rec.raw_text_blake3.clone(),
                     ssa_blake3: rec.ssa_blake3.clone(),
@@ -3227,6 +4689,7 @@ pub fn compile_store_world_regalloc_linked_with_store(
                 entries.push(RegallocCalleeInput {
                     callee_idx: sw.callee_idx,
                     name: rec.canonical_name.clone(),
+                    selector_kind: RegallocCalleeSelectorKind::RawTextBlake3,
                     abi_kind: RegallocCalleeAbiKind::StackStoreWorld,
                     callee_hash: rec.raw_text_blake3.as_str().to_string(),
                     ssa_blake3: rec.ssa_blake3.as_str().to_string(),
@@ -3239,7 +4702,1659 @@ pub fn compile_store_world_regalloc_linked_with_store(
             }
         }
     }
-    compile_store_world_regalloc_linked(prog, &entries)
+    compile_store_world_regalloc_linked_with_mode(prog, &entries, emit_mode)
+}
+
+/// Resolve callees from a certified [`StoreWorldCalleeStore`] (downgrading strictly to untrusted
+/// link material) + builtin [`CalleeRegistry`] and compile with [`compile_store_world_regalloc_linked`].
+pub fn compile_store_world_regalloc_linked_with_store(
+    prog: &StoreWorldSsaProgram,
+    reg: &CalleeRegistry,
+    sw_store: Option<&StoreWorldCalleeStore>,
+) -> Result<RegallocLinkedArtifact, CallError> {
+    compile_store_world_regalloc_linked_with_store_and_mode(
+        prog,
+        reg,
+        sw_store,
+        RegallocEmitMode::OptimizedLeaf,
+    )
+}
+
+// ============================================================================
+// Untrusted Link-Table JSON Loader & `.nssa` Parser for `--callee-link-table`
+// ============================================================================
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SwLinkTableFilePayload {
+    List(Vec<SwLinkCalleeInput>),
+    CalleesWrapper { callees: Vec<SwLinkCalleeInput> },
+    InputsWrapper { inputs: Vec<SwLinkCalleeInput> },
+    Single(Box<SwLinkCalleeInput>),
+}
+
+/// Load an untrusted [`SwLinkInputTable`] from a JSON file (array, `{ "callees": [...] }`,
+/// `{ "inputs": [...] }`, or single [`SwLinkCalleeInput`]) or a directory of `.json` files.
+/// Verifies link integrity and recursive dependency closure fail-closed.
+pub fn load_sw_link_input_table_from_path(path: &Path) -> Result<SwLinkInputTable, CallError> {
+    let mut table = SwLinkInputTable::new();
+    let mut load_file = |file_path: &Path| -> Result<(), CallError> {
+        let raw = std::fs::read_to_string(file_path).map_err(|e| {
+            CallError::new(
+                "E_REGALLOC_IO",
+                format!("failed reading callee link table {}: {e}", file_path.display()),
+            )
+        })?;
+        let payload: SwLinkTableFilePayload = serde_json::from_str(&raw).map_err(|e| {
+            CallError::new(
+                "E_REGALLOC_INVALID_CALLEE_TABLE",
+                format!(
+                    "failed parsing SwLinkInputTable JSON {}: {e}",
+                    file_path.display()
+                ),
+            )
+        })?;
+        let items = match payload {
+            SwLinkTableFilePayload::List(v) => v,
+            SwLinkTableFilePayload::CalleesWrapper { callees } => callees,
+            SwLinkTableFilePayload::InputsWrapper { inputs } => inputs,
+            SwLinkTableFilePayload::Single(one) => vec![*one],
+        };
+        for inp in items {
+            table.register(inp)?;
+        }
+        Ok(())
+    };
+
+    if path.is_dir() {
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(path)
+            .map_err(|e| {
+                CallError::new(
+                    "E_REGALLOC_IO",
+                    format!("failed reading directory {}: {e}", path.display()),
+                )
+            })?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        files.sort();
+        for f in files {
+            load_file(&f)?;
+        }
+    } else {
+        load_file(path)?;
+    }
+
+    table.verify_recursive_dependencies()?;
+    Ok(table)
+}
+
+struct RegallocSwLinkEntry<'a> {
+    callee_idx: usize,
+    is_v2_import: bool,
+    expected_call_hash: Blake3Hex,
+    input: &'a SwLinkCalleeInput,
+}
+
+struct RegallocParsedLinkProg<'a> {
+    fn_name: String,
+    arity: usize,
+    num_slots: usize,
+    ret_slot: usize,
+    body: StoreWorldStmt,
+    builtin_callees: Vec<ResolvedCallee>,
+    sw_link_entries: Vec<RegallocSwLinkEntry<'a>>,
+    ssa_blake3: String,
+}
+
+fn push_checked_u32_regalloc(val: usize, label: &str, out: &mut Vec<u8>) -> Result<(), CallError> {
+    let u = u32::try_from(val).map_err(|_| {
+        CallError::new(
+            "E_SW_PARSE",
+            format!("StoreWorld hash field `{label}` ({val}) exceeds u32"),
+        )
+    })?;
+    out.extend_from_slice(&u.to_le_bytes());
+    Ok(())
+}
+
+fn encode_sw_stmt_for_regalloc_hash(
+    stmt: &StoreWorldStmt,
+    out: &mut Vec<u8>,
+) -> Result<(), CallError> {
+    match stmt {
+        StoreWorldStmt::Nop => out.push(0),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            out.push(1);
+            push_checked_u32_regalloc(*dst, "dst", out)?;
+            out.extend_from_slice(&imm.to_le_bytes());
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            out.push(2);
+            push_checked_u32_regalloc(*dst, "dst", out)?;
+            push_checked_u32_regalloc(*src, "src", out)?;
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            out.push(3);
+            out.push(op.canonical_tag());
+            push_checked_u32_regalloc(*dst, "dst", out)?;
+            push_checked_u32_regalloc(*lhs, "lhs", out)?;
+            push_checked_u32_regalloc(*rhs, "rhs", out)?;
+        }
+        StoreWorldStmt::Load {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push(4);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32_regalloc(*dst, "dst", out)?;
+            push_checked_u32_regalloc(*base, "base", out)?;
+            push_checked_u32_regalloc(*idx, "idx", out)?;
+        }
+        StoreWorldStmt::LoadBE {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push(5);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32_regalloc(*dst, "dst", out)?;
+            push_checked_u32_regalloc(*base, "base", out)?;
+            push_checked_u32_regalloc(*idx, "idx", out)?;
+        }
+        StoreWorldStmt::Store {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push(6);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32_regalloc(*base, "base", out)?;
+            push_checked_u32_regalloc(*idx, "idx", out)?;
+            push_checked_u32_regalloc(*val, "val", out)?;
+        }
+        StoreWorldStmt::StoreBE {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push(7);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32_regalloc(*base, "base", out)?;
+            push_checked_u32_regalloc(*idx, "idx", out)?;
+            push_checked_u32_regalloc(*val, "val", out)?;
+        }
+        StoreWorldStmt::Call {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            out.push(8);
+            push_checked_u32_regalloc(*dst, "dst", out)?;
+            push_checked_u32_regalloc(*callee_idx, "callee_idx", out)?;
+            out.extend_from_slice(callee_hash.as_bytes());
+            out.push(0);
+            push_checked_u32_regalloc(args.len(), "args.len", out)?;
+            for &a in args {
+                push_checked_u32_regalloc(a, "arg", out)?;
+            }
+        }
+        StoreWorldStmt::CallSW {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => {
+            out.push(12);
+            push_checked_u32_regalloc(*dst, "dst", out)?;
+            push_checked_u32_regalloc(*callee_idx, "callee_idx", out)?;
+            out.extend_from_slice(callee_hash.as_bytes());
+            out.push(0);
+            push_checked_u32_regalloc(args.len(), "args.len", out)?;
+            for &a in args {
+                push_checked_u32_regalloc(a, "arg", out)?;
+            }
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            out.push(9);
+            push_checked_u32_regalloc(*cond, "cond", out)?;
+            encode_sw_stmt_for_regalloc_hash(then_body, out)?;
+            encode_sw_stmt_for_regalloc_hash(else_body, out)?;
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            out.push(10);
+            push_checked_u32_regalloc(*count_slot, "count_slot", out)?;
+            push_checked_u32_regalloc(*iter_slot, "iter_slot", out)?;
+            encode_sw_stmt_for_regalloc_hash(body, out)?;
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            out.push(11);
+            encode_sw_stmt_for_regalloc_hash(a, out)?;
+            encode_sw_stmt_for_regalloc_hash(b, out)?;
+        }
+    }
+    Ok(())
+}
+
+struct RegallocLinkHashInput<'a> {
+    arity: usize,
+    num_slots: usize,
+    frame_bytes: usize,
+    ret_slot: usize,
+    body: &'a StoreWorldStmt,
+    entry_pre: &'a StoreWorldEntryPre,
+    builtin_callees: &'a [ResolvedCallee],
+    sw_link_entries: &'a [RegallocSwLinkEntry<'a>],
+}
+
+fn compute_regalloc_link_ssa_blake3(input: &RegallocLinkHashInput<'_>) -> Result<String, CallError> {
+    let RegallocLinkHashInput {
+        arity,
+        num_slots,
+        frame_bytes,
+        ret_slot,
+        body,
+        entry_pre,
+        builtin_callees,
+        sw_link_entries,
+    } = input;
+    let StoreWorldEntryPre {
+        readable_const,
+        writable_const,
+        readable_slices,
+        writable_tables,
+        arg_bounds,
+        has_world_token,
+    } = entry_pre;
+    let mut buf = Vec::with_capacity(512);
+    push_checked_u32_regalloc(*arity, "arity", &mut buf)?;
+    push_checked_u32_regalloc(*num_slots, "num_slots", &mut buf)?;
+    push_checked_u32_regalloc(*frame_bytes, "frame_bytes", &mut buf)?;
+    push_checked_u32_regalloc(*ret_slot, "ret_slot", &mut buf)?;
+    buf.push(u8::from(*has_world_token));
+    push_checked_u32_regalloc(readable_const.len(), "readable_const.len", &mut buf)?;
+    for &(a, n) in readable_const {
+        push_checked_u32_regalloc(a, "readable_const.arg", &mut buf)?;
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    push_checked_u32_regalloc(writable_const.len(), "writable_const.len", &mut buf)?;
+    for &(a, n) in writable_const {
+        push_checked_u32_regalloc(a, "writable_const.arg", &mut buf)?;
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    push_checked_u32_regalloc(readable_slices.len(), "readable_slices.len", &mut buf)?;
+    for &(p, l, m) in readable_slices {
+        push_checked_u32_regalloc(p, "readable_slices.ptr", &mut buf)?;
+        push_checked_u32_regalloc(l, "readable_slices.len_arg", &mut buf)?;
+        buf.extend_from_slice(&m.to_le_bytes());
+    }
+    push_checked_u32_regalloc(writable_tables.len(), "writable_tables.len", &mut buf)?;
+    for t in writable_tables {
+        let WritableTableExtent {
+            ptr_arg,
+            cap_arg,
+            elem_stride,
+            max_cap,
+        } = t;
+        push_checked_u32_regalloc(*ptr_arg, "writable_tables.ptr_arg", &mut buf)?;
+        push_checked_u32_regalloc(*cap_arg, "writable_tables.cap_arg", &mut buf)?;
+        buf.extend_from_slice(&elem_stride.to_le_bytes());
+        buf.extend_from_slice(&max_cap.to_le_bytes());
+    }
+    push_checked_u32_regalloc(arg_bounds.len(), "arg_bounds.len", &mut buf)?;
+    for &(a, lo, hi) in arg_bounds {
+        push_checked_u32_regalloc(a, "arg_bounds.arg", &mut buf)?;
+        buf.extend_from_slice(&lo.to_le_bytes());
+        buf.extend_from_slice(&hi.to_le_bytes());
+    }
+    push_checked_u32_regalloc(builtin_callees.len(), "callees.len", &mut buf)?;
+    for c in *builtin_callees {
+        let builtin_kind_tag = match c.origin {
+            CalleeOrigin::Builtin { kind } => kind.canonical_tag(),
+            _ => {
+                return Err(CallError::new(
+                    "E_SW_BUILTIN_METADATA_MISMATCH",
+                    format!(
+                        "non-builtin callee `{}` in StoreWorld callees list",
+                        c.canonical_name
+                    ),
+                ));
+            }
+        };
+        buf.push(builtin_kind_tag);
+        buf.extend_from_slice(c.ssa_blake3.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(c.raw_text_blake3.as_bytes());
+        buf.push(0);
+    }
+    let v1_entries: Vec<&RegallocSwLinkEntry<'_>> = sw_link_entries
+        .iter()
+        .filter(|e| !e.is_v2_import)
+        .collect();
+    if !v1_entries.is_empty() {
+        buf.push(0xFE);
+        push_checked_u32_regalloc(v1_entries.len(), "sw_callees.len", &mut buf)?;
+        for e in v1_entries {
+            push_checked_u32_regalloc(e.callee_idx, "sw_callees.callee_idx", &mut buf)?;
+            buf.extend_from_slice(e.input.ssa_blake3.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(e.input.raw_text_blake3.as_bytes());
+            buf.push(0);
+        }
+    }
+    let v2_entries: Vec<&RegallocSwLinkEntry<'_>> = sw_link_entries
+        .iter()
+        .filter(|e| e.is_v2_import)
+        .collect();
+    if !v2_entries.is_empty() {
+        buf.push(0xFD);
+        push_checked_u32_regalloc(v2_entries.len(), "sw_imports.len", &mut buf)?;
+        for e in v2_entries {
+            push_checked_u32_regalloc(e.callee_idx, "sw_imports.callee_idx", &mut buf)?;
+            push_checked_u32_regalloc(e.input.arity, "sw_imports.arity", &mut buf)?;
+            buf.extend_from_slice(e.expected_call_hash.as_bytes());
+            buf.push(0);
+        }
+    }
+    encode_sw_stmt_for_regalloc_hash(body, &mut buf)?;
+    Ok(blake3_domain(STORE_WORLD_SSA_DOMAIN, &buf))
+}
+
+fn strip_regalloc_sw_comment(line: &str) -> &str {
+    match line.find("//") {
+        Some(idx) => &line[..idx],
+        None => line,
+    }
+}
+
+fn validate_regalloc_sw_ident(name: &str, line_no: usize) -> Result<String, CallError> {
+    let trimmed = name.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!("line {line_no}: empty function identifier"),
+        ));
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!("line {line_no}: invalid function identifier `{trimmed}`"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_regalloc_sw_var(name: &str, line_no: usize) -> Result<String, CallError> {
+    let trimmed = name.trim();
+    let Some(rest) = trimmed.strip_prefix('%') else {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!("line {line_no}: expected SSA variable starting with `%`, got `{trimmed}`"),
+        ));
+    };
+    if rest.is_empty()
+        || !rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!("line {line_no}: invalid SSA variable name `{trimmed}`"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_regalloc_sw_u64_imm(tok: &str, line_no: usize) -> Result<u64, CallError> {
+    let s = tok.trim().replace('_', "");
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|e| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid hex immediate `{tok}`: {e}"),
+            )
+        })
+    } else if let Some(neg) = s.strip_prefix('-') {
+        let mag = neg.parse::<u64>().map_err(|e| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid negative immediate `{tok}`: {e}"),
+            )
+        })?;
+        Ok(0u64.wrapping_sub(mag))
+    } else {
+        s.parse::<u64>().map_err(|e| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid integer immediate `{tok}`: {e}"),
+            )
+        })
+    }
+}
+
+struct RegallocLinkTableParser<'a> {
+    lines: Vec<(usize, String)>,
+    pos: usize,
+    registry: &'a CalleeRegistry,
+    link_table: &'a SwLinkInputTable,
+    entry_pre: StoreWorldEntryPre,
+    slots: BTreeMap<String, usize>,
+    defined: BTreeSet<String>,
+    nesting_depth: usize,
+    next_slot: usize,
+    builtin_callees: Vec<ResolvedCallee>,
+    sw_link_entries: Vec<RegallocSwLinkEntry<'a>>,
+    builtin_by_hash: BTreeMap<String, usize>,
+    sw_v1_by_key: BTreeMap<(String, String), usize>,
+    sw_v2_by_import: BTreeMap<String, usize>,
+}
+
+impl<'a> RegallocLinkTableParser<'a> {
+    fn new(src: &str, registry: &'a CalleeRegistry, link_table: &'a SwLinkInputTable) -> Self {
+        let mut lines = Vec::new();
+        for (idx, raw) in src.lines().enumerate() {
+            let clean = strip_regalloc_sw_comment(raw).trim();
+            if !clean.is_empty() {
+                lines.push((idx + 1, clean.to_string()));
+            }
+        }
+        Self {
+            lines,
+            pos: 0,
+            registry,
+            link_table,
+            entry_pre: StoreWorldEntryPre::default(),
+            slots: BTreeMap::new(),
+            defined: BTreeSet::new(),
+            nesting_depth: 0,
+            next_slot: 4,
+            builtin_callees: Vec::new(),
+            sw_link_entries: Vec::new(),
+            builtin_by_hash: BTreeMap::new(),
+            sw_v1_by_key: BTreeMap::new(),
+            sw_v2_by_import: BTreeMap::new(),
+        }
+    }
+
+    fn next_unified_callee_idx(&self) -> usize {
+        self.builtin_callees.len() + self.sw_link_entries.len()
+    }
+
+    fn alloc_temp_slot(&mut self) -> usize {
+        let s = self.next_slot;
+        self.next_slot += 1;
+        s
+    }
+
+    fn define_var(&mut self, name: &str, line_no: usize) -> Result<usize, CallError> {
+        let key = validate_regalloc_sw_var(name, line_no)?;
+        let slot = if let Some(&s) = self.slots.get(&key) {
+            s
+        } else {
+            let s = self.next_slot;
+            self.next_slot += 1;
+            self.slots.insert(key.clone(), s);
+            s
+        };
+        self.defined.insert(key);
+        Ok(slot)
+    }
+
+    fn lookup_var(&self, name: &str, line_no: usize) -> Result<usize, CallError> {
+        let key = validate_regalloc_sw_var(name, line_no)?;
+        if !self.defined.contains(&key) {
+            return Err(CallError::new(
+                "E_SW_UNINIT_VAR",
+                format!("line {line_no}: read of unassigned SSA variable `{name}`"),
+            ));
+        }
+        self.slots.get(&key).copied().ok_or_else(|| {
+            CallError::new(
+                "E_SW_UNINIT_VAR",
+                format!("line {line_no}: undefined SSA variable `{name}`"),
+            )
+        })
+    }
+
+    fn resolve_operand(
+        &mut self,
+        tok: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<usize, CallError> {
+        let t = tok.trim();
+        if t.starts_with('%') {
+            self.lookup_var(t, line_no)
+        } else {
+            let imm = parse_regalloc_sw_u64_imm(t, line_no)?;
+            let tmp = self.alloc_temp_slot();
+            stmts.push(StoreWorldStmt::SetConst { dst: tmp, imm });
+            Ok(tmp)
+        }
+    }
+
+    fn resolve_builtin_callee(
+        &mut self,
+        hash_selector: &str,
+        arity: usize,
+    ) -> Result<(usize, Blake3Hex), CallError> {
+        let rec = self.registry.resolve_by_hash(hash_selector, arity)?;
+        let raw_hex = Blake3Hex::parse(&rec.raw_text_blake3)?;
+        if let Some(&idx) = self.builtin_by_hash.get(&rec.raw_text_blake3) {
+            return Ok((idx, raw_hex));
+        }
+        let idx = self.next_unified_callee_idx();
+        self.builtin_callees.push(ResolvedCallee {
+            callee_idx: idx,
+            origin: rec.origin.clone(),
+            depth: rec.depth,
+            canonical_name: rec.canonical_name.clone(),
+            ssa_blake3: rec.ssa_blake3.clone(),
+            raw_text_blake3: rec.raw_text_blake3.clone(),
+            text_blake3: rec.text_blake3.clone(),
+            lean_contract_ident: rec.lean_contract_ident.clone(),
+            arity: rec.arity,
+            static_stack_bytes: rec.static_stack_bytes,
+            text_bytes: rec.text_bytes.clone(),
+            body_subranges: rec.body_subranges.clone(),
+            contract_blake3: None,
+            contract_max_stack_bytes: None,
+            isa_required: rec.isa_required,
+        });
+        self.builtin_by_hash
+            .insert(rec.raw_text_blake3.clone(), idx);
+        Ok((idx, raw_hex))
+    }
+
+    fn resolve_sw_link_callee(
+        &mut self,
+        hash_selector: &str,
+        arity: usize,
+        line_no: usize,
+    ) -> Result<(usize, Blake3Hex), CallError> {
+        let exact = Blake3Hex::parse(hash_selector).map_err(|_| {
+            CallError::new(
+                "E_OS_INVALID_IMPORT_SELECTOR",
+                format!(
+                    "line {line_no}: `call_sw` selector `{hash_selector}` rejected (exact 64-char lowercase hex required)"
+                ),
+            )
+        })?;
+        let (inp, is_v2_import, call_hash) =
+            if self.link_table.find_by_import_id(exact.as_str()).is_some() {
+                let inp = self
+                    .link_table
+                    .resolve_exact_import_id(exact.as_str(), arity)?;
+                (inp, true, exact)
+            } else {
+                let inp = self
+                    .link_table
+                    .resolve_exact_raw_hash(exact.as_str(), arity)?;
+                (inp, false, inp.raw_text_blake3.clone())
+            };
+
+        let callee_writes = !inp.entry_pre.writable_const.is_empty()
+            || !inp.entry_pre.writable_tables.is_empty();
+        if callee_writes {
+            let caller_has_writable = !self.entry_pre.writable_const.is_empty()
+                || !self.entry_pre.writable_tables.is_empty();
+            if !self.entry_pre.has_world_token || !caller_has_writable {
+                return Err(CallError::new(
+                    "E_SW_WRITABLE_EXTENT_ESCAPE",
+                    format!(
+                        "line {line_no}: `call_sw` to mutating link input `{}` requires caller world token and writable extent/table",
+                        inp.canonical_name
+                    ),
+                ));
+            }
+        }
+
+        if is_v2_import {
+            if let Some(&idx) = self.sw_v2_by_import.get(call_hash.as_str()) {
+                return Ok((idx, call_hash));
+            }
+            let idx = self.next_unified_callee_idx();
+            self.sw_v2_by_import
+                .insert(call_hash.as_str().to_string(), idx);
+            self.sw_link_entries.push(RegallocSwLinkEntry {
+                callee_idx: idx,
+                is_v2_import: true,
+                expected_call_hash: call_hash.clone(),
+                input: inp,
+            });
+            Ok((idx, call_hash))
+        } else {
+            let key = (
+                inp.ssa_blake3.as_str().to_string(),
+                inp.raw_text_blake3.as_str().to_string(),
+            );
+            if let Some(&idx) = self.sw_v1_by_key.get(&key) {
+                return Ok((idx, call_hash));
+            }
+            let idx = self.next_unified_callee_idx();
+            self.sw_v1_by_key.insert(key, idx);
+            self.sw_link_entries.push(RegallocSwLinkEntry {
+                callee_idx: idx,
+                is_v2_import: false,
+                expected_call_hash: call_hash.clone(),
+                input: inp,
+            });
+            Ok((idx, call_hash))
+        }
+    }
+
+    fn parse_pre_directive(
+        entry_pre: &mut StoreWorldEntryPre,
+        rest: &str,
+        line_no: usize,
+    ) -> Result<(), CallError> {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let Some(&kind) = tokens.first() else {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: empty `@pre` directive"),
+            ));
+        };
+        let parse_arg_idx = |tok: &str| -> Result<usize, CallError> {
+            let v = parse_regalloc_sw_u64_imm(tok, line_no)? as usize;
+            if v >= 4 {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: @pre arg index {v} out of range (0..4)"),
+                ));
+            }
+            Ok(v)
+        };
+        match kind {
+            "readable_const" => {
+                if tokens.len() != 3 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: expected `@pre readable_const <arg_idx> <bytes>`"),
+                    ));
+                }
+                let a = parse_arg_idx(tokens[1])?;
+                let n = parse_regalloc_sw_u64_imm(tokens[2], line_no)?;
+                if n >= (1u64 << 62) {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: readable_const size {n} must be < 2^62"),
+                    ));
+                }
+                entry_pre.readable_const.push((a, n));
+            }
+            "writable_const" => {
+                if tokens.len() != 3 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: expected `@pre writable_const <arg_idx> <bytes>`"),
+                    ));
+                }
+                let a = parse_arg_idx(tokens[1])?;
+                let n = parse_regalloc_sw_u64_imm(tokens[2], line_no)?;
+                if n >= (1u64 << 62) {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: writable_const size {n} must be < 2^62"),
+                    ));
+                }
+                entry_pre.writable_const.push((a, n));
+            }
+            "readable_slice" => {
+                if tokens.len() != 4 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!(
+                            "line {line_no}: expected `@pre readable_slice <ptr_arg> <len_arg> <max_len>`"
+                        ),
+                    ));
+                }
+                let p = parse_arg_idx(tokens[1])?;
+                let l = parse_arg_idx(tokens[2])?;
+                let m = parse_regalloc_sw_u64_imm(tokens[3], line_no)?;
+                if m >= (1u64 << 62) {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: readable_slice max_len {m} must be < 2^62"),
+                    ));
+                }
+                entry_pre.readable_slices.push((p, l, m));
+            }
+            "writable_table" => {
+                if tokens.len() != 5 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!(
+                            "line {line_no}: expected `@pre writable_table <ptr_arg> <cap_arg> <stride> <max_cap>`"
+                        ),
+                    ));
+                }
+                let ptr_arg = parse_arg_idx(tokens[1])?;
+                let cap_arg = parse_arg_idx(tokens[2])?;
+                let elem_stride = parse_regalloc_sw_u64_imm(tokens[3], line_no)?;
+                let max_cap = parse_regalloc_sw_u64_imm(tokens[4], line_no)?;
+                let ext = WritableTableExtent {
+                    ptr_arg,
+                    cap_arg,
+                    elem_stride,
+                    max_cap,
+                };
+                let _ = ext.stride_shift()?;
+                entry_pre.writable_tables.push(ext);
+            }
+            "arg_bounds" | "arg_bound" => {
+                if tokens.len() != 4 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: expected `@pre arg_bounds <arg_idx> <lo> <hi>`"),
+                    ));
+                }
+                let a = parse_arg_idx(tokens[1])?;
+                let lo = parse_regalloc_sw_u64_imm(tokens[2], line_no)?;
+                let hi = parse_regalloc_sw_u64_imm(tokens[3], line_no)?;
+                if lo > hi {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: arg_bounds lo ({lo}) > hi ({hi})"),
+                    ));
+                }
+                entry_pre.arg_bounds.push((a, lo, hi));
+            }
+            "has_world_token" => {
+                if tokens.len() != 2 {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: expected `@pre has_world_token <true|false>`"),
+                    ));
+                }
+                entry_pre.has_world_token = match tokens[1] {
+                    "true" => true,
+                    "false" => false,
+                    other => {
+                        return Err(CallError::new(
+                            "E_SW_PARSE",
+                            format!("line {line_no}: expected true|false, got `{other}`"),
+                        ));
+                    }
+                };
+            }
+            other => {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: unsupported `@pre` directive `{other}`"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_program(mut self) -> Result<RegallocParsedLinkProg<'a>, CallError> {
+        let mut entry_pre = StoreWorldEntryPre::default();
+        while let Some((line_no, line)) = self.lines.get(self.pos).cloned() {
+            if let Some(rest) = line.strip_prefix("@pre ") {
+                Self::parse_pre_directive(&mut entry_pre, rest.trim(), line_no)?;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.entry_pre = entry_pre.clone();
+
+        let (line_no, header) = self
+            .lines
+            .get(self.pos)
+            .cloned()
+            .ok_or_else(|| CallError::new("E_SW_PARSE", "empty StoreWorld .nssa source"))?;
+        self.pos += 1;
+
+        let rest = header.strip_prefix("fn ").ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `fn <name>(...) -> i64 {{`"),
+            )
+        })?;
+        let open_paren = rest.find('(').ok_or_else(|| {
+            CallError::new("E_SW_PARSE", format!("line {line_no}: missing `(` in fn header"))
+        })?;
+        let close_paren = rest.find(')').ok_or_else(|| {
+            CallError::new("E_SW_PARSE", format!("line {line_no}: missing `)` in fn header"))
+        })?;
+        if close_paren < open_paren {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: malformed parameter list in fn header"),
+            ));
+        }
+        let fn_name = validate_regalloc_sw_ident(&rest[..open_paren], line_no)?;
+        let after_paren = rest[close_paren + 1..].trim();
+        let ret_part = after_paren.strip_suffix('{').ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: function header must end with `{{`"),
+            )
+        })?;
+        let ret_ty = ret_part
+            .trim()
+            .strip_prefix("->")
+            .map(str::trim)
+            .ok_or_else(|| {
+                CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: function header must specify `-> i64 {{`"),
+                )
+            })?;
+        if ret_ty != "i64" {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: StoreWorld functions must return `i64`, got `{ret_ty}`"),
+            ));
+        }
+
+        let params_str = rest[open_paren + 1..close_paren].trim();
+        if params_str.is_empty() {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: function must declare 1..4 parameters"),
+            ));
+        }
+        let mut arity = 0usize;
+        for (slot_idx, raw_param) in params_str.split(',').enumerate() {
+            if slot_idx >= 4 {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: System V ABI supports at most 4 parameters"),
+                ));
+            }
+            arity = slot_idx + 1;
+            let p = raw_param.trim();
+            let name = if let Some(v) = p.strip_prefix("buf.u8 ") {
+                v.trim()
+            } else if let Some(v) = p.strip_prefix("buf ") {
+                v.trim()
+            } else if let Some((v, ty)) = p.split_once(':') {
+                let ty = ty.trim();
+                if ty != "i64" {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: unsupported parameter type `{ty}`"),
+                    ));
+                }
+                v.trim()
+            } else {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: invalid parameter syntax `{p}`"),
+                ));
+            };
+            let vname = validate_regalloc_sw_var(name, line_no)?;
+            if self.slots.insert(vname.clone(), slot_idx).is_some() {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: duplicate parameter `{vname}`"),
+                ));
+            }
+            self.defined.insert(vname);
+        }
+
+        let (stmts, ret_opt) = self.parse_block(true)?;
+        if let Some((trail_line, trailing)) = self.lines.get(self.pos) {
+            return Err(CallError::new(
+                "E_SW_TRAILING_SOURCE",
+                format!(
+                    "line {trail_line}: unexpected trailing source after top-level `}}`: `{trailing}`"
+                ),
+            ));
+        }
+        let ret_slot = ret_opt.ok_or_else(|| {
+            CallError::new("E_SW_PARSE", "function body missing terminal `ret <operand>`")
+        })?;
+
+        let num_slots = self.next_slot.max(4);
+        if num_slots > MAX_SW_SLOTS {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("function uses {num_slots} slots (exceeds cap {MAX_SW_SLOTS})"),
+            ));
+        }
+        let frame_bytes = num_slots
+            .checked_mul(8)
+            .map(|b| b.div_ceil(16) * 16)
+            .ok_or_else(|| CallError::new("E_SW_PARSE", "frame_bytes overflow"))?;
+        let body = seq_sw_stmts(stmts);
+        let ssa_blake3 = compute_regalloc_link_ssa_blake3(&RegallocLinkHashInput {
+            arity,
+            num_slots,
+            frame_bytes,
+            ret_slot,
+            body: &body,
+            entry_pre: &entry_pre,
+            builtin_callees: &self.builtin_callees,
+            sw_link_entries: &self.sw_link_entries,
+        })?;
+
+        Ok(RegallocParsedLinkProg {
+            fn_name,
+            arity,
+            num_slots,
+            ret_slot,
+            body,
+            builtin_callees: self.builtin_callees,
+            sw_link_entries: self.sw_link_entries,
+            ssa_blake3,
+        })
+    }
+
+    fn parse_block(
+        &mut self,
+        is_top_level: bool,
+    ) -> Result<(Vec<StoreWorldStmt>, Option<usize>), CallError> {
+        let mut stmts = Vec::new();
+        let mut ret_slot: Option<usize> = None;
+
+        while self.pos < self.lines.len() {
+            let (line_no, line) = self.lines[self.pos].clone();
+            self.pos += 1;
+
+            if line == "}" {
+                return Ok((stmts, ret_slot));
+            }
+            if line.starts_with("} else") {
+                if is_top_level {
+                    return Err(CallError::new(
+                        "E_SW_TRAILING_SOURCE",
+                        format!(
+                            "line {line_no}: unexpected trailing source after top-level `}}`: `{line}`"
+                        ),
+                    ));
+                }
+                self.pos -= 1;
+                return Ok((stmts, ret_slot));
+            }
+            if line.starts_with('}') {
+                if is_top_level {
+                    return Err(CallError::new(
+                        "E_SW_TRAILING_SOURCE",
+                        format!(
+                            "line {line_no}: unexpected trailing source after top-level `}}`: `{line}`"
+                        ),
+                    ));
+                }
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: unexpected tokens after `}}`: `{line}`"),
+                ));
+            }
+            if is_top_level && ret_slot.is_some() {
+                return Err(CallError::new(
+                    "E_SW_UNREACHABLE_AFTER_RET",
+                    format!(
+                        "line {line_no}: statement `{line}` after terminal `ret` is unreachable"
+                    ),
+                ));
+            }
+            if let Some(arg) = line.strip_prefix("ret ") {
+                if !is_top_level {
+                    return Err(CallError::new(
+                        "E_SW_PARSE",
+                        format!("line {line_no}: `ret` is only permitted at function top level"),
+                    ));
+                }
+                let s = self.resolve_operand(arg, line_no, &mut stmts)?;
+                ret_slot = Some(s);
+                continue;
+            }
+            if line == "ret" {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: `ret` requires a return operand"),
+                ));
+            }
+            if let Some(rest) = line.strip_prefix("if ") {
+                let stmt = self.parse_if_stmt(rest, line_no, &mut stmts)?;
+                stmts.push(stmt);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("for ") {
+                let stmt = self.parse_for_stmt(rest, line_no, &mut stmts)?;
+                stmts.push(stmt);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("buf.store_be.") {
+                self.parse_buf_store(true, rest, line_no, &mut stmts)?;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("buf.store.") {
+                self.parse_buf_store(false, rest, line_no, &mut stmts)?;
+                continue;
+            }
+            let assign_line = line
+                .strip_prefix("let mut ")
+                .or_else(|| line.strip_prefix("set "))
+                .unwrap_or(&line);
+            if let Some((lhs_raw, rhs_raw)) = assign_line.split_once('=') {
+                self.parse_assignment(lhs_raw.trim(), rhs_raw.trim(), line_no, &mut stmts)?;
+                continue;
+            }
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: unrecognized statement `{line}`"),
+            ));
+        }
+
+        Err(CallError::new("E_SW_PARSE", "unexpected EOF before closing `}`"))
+    }
+
+    fn parse_assignment(
+        &mut self,
+        lhs: &str,
+        rhs: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<(), CallError> {
+        if let Some(rest) = rhs.strip_prefix("call_sw ") {
+            let stmt = self.parse_call_sw_rhs(lhs, rest.trim(), line_no, stmts)?;
+            stmts.push(stmt);
+            return Ok(());
+        }
+        if let Some(rest) = rhs.strip_prefix("call ") {
+            let stmt = self.parse_call_rhs(lhs, rest.trim(), line_no, stmts)?;
+            stmts.push(stmt);
+            return Ok(());
+        }
+        if let Some(rest) = rhs.strip_prefix("buf.load_be.") {
+            return self.parse_buf_load(true, lhs, rest, line_no, stmts);
+        }
+        if let Some(rest) = rhs.strip_prefix("buf.load.") {
+            return self.parse_buf_load(false, lhs, rest, line_no, stmts);
+        }
+        if let Some(rest) = rhs.strip_prefix("i64.") {
+            return self.parse_i64_binop(lhs, rest, line_no, stmts);
+        }
+        if let Some(imm_str) = rhs.strip_prefix("const ") {
+            let imm = parse_regalloc_sw_u64_imm(imm_str.trim(), line_no)?;
+            let dst = self.define_var(lhs, line_no)?;
+            stmts.push(StoreWorldStmt::SetConst { dst, imm });
+            return Ok(());
+        }
+        if let Some(src_str) = rhs.strip_prefix("copy ") {
+            let src = self.lookup_var(src_str.trim(), line_no)?;
+            let dst = self.define_var(lhs, line_no)?;
+            stmts.push(StoreWorldStmt::Copy { dst, src });
+            return Ok(());
+        }
+        if rhs.starts_with('%') {
+            let src = self.lookup_var(rhs, line_no)?;
+            let dst = self.define_var(lhs, line_no)?;
+            stmts.push(StoreWorldStmt::Copy { dst, src });
+            return Ok(());
+        }
+        let imm = parse_regalloc_sw_u64_imm(rhs, line_no)?;
+        let dst = self.define_var(lhs, line_no)?;
+        stmts.push(StoreWorldStmt::SetConst { dst, imm });
+        Ok(())
+    }
+
+    fn parse_call_rhs(
+        &mut self,
+        lhs: &str,
+        call_expr: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<StoreWorldStmt, CallError> {
+        let open = call_expr.find('(').ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `(` in call `{call_expr}`"),
+            )
+        })?;
+        let close = call_expr.rfind(')').ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `)` in call `{call_expr}`"),
+            )
+        })?;
+        if close < open || !call_expr[close + 1..].trim().is_empty() {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: malformed call expression `{call_expr}`"),
+            ));
+        }
+        let target = call_expr[..open].trim();
+        let (_, hash_selector) = target.split_once('#').ok_or_else(|| {
+            CallError::new(
+                "E_CALL_UNKNOWN_HASH",
+                format!(
+                    "line {line_no}: call target `{target}` missing mandatory `#<blake3>` hash binding"
+                ),
+            )
+        })?;
+        let args_str = call_expr[open + 1..close].trim();
+        let mut arg_slots = Vec::new();
+        if !args_str.is_empty() {
+            for raw_arg in args_str.split(',') {
+                arg_slots.push(self.resolve_operand(raw_arg.trim(), line_no, stmts)?);
+            }
+        }
+        if arg_slots.len() > 4 {
+            return Err(CallError::new(
+                "E_CALL_ARITY_MISMATCH",
+                format!(
+                    "line {line_no}: call passes {} args (System V ABI max is 4)",
+                    arg_slots.len()
+                ),
+            ));
+        }
+        let (callee_idx, callee_hash) =
+            self.resolve_builtin_callee(hash_selector.trim(), arg_slots.len())?;
+        let dst = self.define_var(lhs, line_no)?;
+        Ok(StoreWorldStmt::Call {
+            dst,
+            callee_idx,
+            callee_hash,
+            args: arg_slots,
+        })
+    }
+
+    fn parse_call_sw_rhs(
+        &mut self,
+        lhs: &str,
+        call_expr: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<StoreWorldStmt, CallError> {
+        let open = call_expr.find('(').ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `(` in call_sw `{call_expr}`"),
+            )
+        })?;
+        let close = call_expr.rfind(')').ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `)` in call_sw `{call_expr}`"),
+            )
+        })?;
+        if close < open || !call_expr[close + 1..].trim().is_empty() {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: malformed call_sw expression `{call_expr}`"),
+            ));
+        }
+        let target = call_expr[..open].trim();
+        let (_, hash_selector) = target.split_once('#').ok_or_else(|| {
+            CallError::new(
+                "E_OS_INVALID_IMPORT_SELECTOR",
+                format!(
+                    "line {line_no}: call_sw target `{target}` missing mandatory `#<blake3>` hash binding"
+                ),
+            )
+        })?;
+        let args_str = call_expr[open + 1..close].trim();
+        let mut arg_slots = Vec::new();
+        if !args_str.is_empty() {
+            for raw_arg in args_str.split(',') {
+                arg_slots.push(self.resolve_operand(raw_arg.trim(), line_no, stmts)?);
+            }
+        }
+        if arg_slots.is_empty() || arg_slots.len() > 4 {
+            return Err(CallError::new(
+                "E_SW_CALLEE_ARITY_MISMATCH",
+                format!(
+                    "line {line_no}: call_sw passes {} args (System V ABI requires 1..=4)",
+                    arg_slots.len()
+                ),
+            ));
+        }
+        let (callee_idx, callee_hash) =
+            self.resolve_sw_link_callee(hash_selector.trim(), arg_slots.len(), line_no)?;
+        let dst = self.define_var(lhs, line_no)?;
+        Ok(StoreWorldStmt::CallSW {
+            dst,
+            callee_idx,
+            callee_hash,
+            args: arg_slots,
+        })
+    }
+
+    fn parse_buf_load(
+        &mut self,
+        is_be: bool,
+        lhs: &str,
+        rest: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<(), CallError> {
+        let (rc, rest) = if let Some(after_vol) = rest.strip_prefix("volatile.") {
+            (MemRegionClass::MmioVolatile, after_vol)
+        } else {
+            (MemRegionClass::Ram, rest)
+        };
+        let (width_tok, ops) = rest.split_once(char::is_whitespace).ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid load syntax `{rest}`"),
+            )
+        })?;
+        let width = match width_tok.trim() {
+            "u8" => LoadWidth::U8,
+            "u16" => LoadWidth::U16,
+            "u32" => LoadWidth::U32,
+            "u64" => LoadWidth::U64,
+            other => {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: unsupported load width `{other}`"),
+                ));
+            }
+        };
+        let parts: Vec<&str> = ops.split(',').collect();
+        if parts.len() != 2 {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: buf.load expects `<base>, <idx>`"),
+            ));
+        }
+        let base = self.resolve_operand(parts[0], line_no, stmts)?;
+        let idx = self.resolve_operand(parts[1], line_no, stmts)?;
+        let dst = self.define_var(lhs, line_no)?;
+        if is_be {
+            stmts.push(StoreWorldStmt::LoadBE {
+                rc,
+                width,
+                dst,
+                base,
+                idx,
+            });
+        } else {
+            stmts.push(StoreWorldStmt::Load {
+                rc,
+                width,
+                dst,
+                base,
+                idx,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_buf_store(
+        &mut self,
+        is_be: bool,
+        rest: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<(), CallError> {
+        let (rc, rest) = if let Some(after_vol) = rest.strip_prefix("volatile.") {
+            (MemRegionClass::MmioVolatile, after_vol)
+        } else {
+            (MemRegionClass::Ram, rest)
+        };
+        let (width_tok, ops) = rest.split_once(char::is_whitespace).ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid store syntax `{rest}`"),
+            )
+        })?;
+        let width = match width_tok.trim() {
+            "u8" => StoreWidth::U8,
+            "u16" => StoreWidth::U16,
+            "u32" => StoreWidth::U32,
+            "u64" => StoreWidth::U64,
+            other => {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: unsupported store width `{other}`"),
+                ));
+            }
+        };
+        let parts: Vec<&str> = ops.split(',').collect();
+        if parts.len() != 3 {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: buf.store expects `<base>, <idx>, <val>`"),
+            ));
+        }
+        let base = self.resolve_operand(parts[0], line_no, stmts)?;
+        let idx = self.resolve_operand(parts[1], line_no, stmts)?;
+        let val = self.resolve_operand(parts[2], line_no, stmts)?;
+        if is_be {
+            stmts.push(StoreWorldStmt::StoreBE {
+                rc,
+                width,
+                base,
+                idx,
+                val,
+            });
+        } else {
+            stmts.push(StoreWorldStmt::Store {
+                rc,
+                width,
+                base,
+                idx,
+                val,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_i64_binop(
+        &mut self,
+        lhs_var: &str,
+        rest: &str,
+        line_no: usize,
+        stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<(), CallError> {
+        let (op_name, ops) = rest.split_once(char::is_whitespace).ok_or_else(|| {
+            CallError::new("E_SW_PARSE", format!("line {line_no}: invalid `i64.{rest}`"))
+        })?;
+        let parts: Vec<&str> = ops.split(',').collect();
+        if parts.len() != 2 {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: `i64.{op_name}` expects two comma-separated operands"),
+            ));
+        }
+        let lhs = self.resolve_operand(parts[0], line_no, stmts)?;
+        let rhs = self.resolve_operand(parts[1], line_no, stmts)?;
+        let (op, a, b) = match op_name.trim() {
+            "add" => (ScalarBinOp::Add, lhs, rhs),
+            "sub" => (ScalarBinOp::Sub, lhs, rhs),
+            "mul" => (ScalarBinOp::Mul, lhs, rhs),
+            "and" => (ScalarBinOp::Band, lhs, rhs),
+            "or" => (ScalarBinOp::Bor, lhs, rhs),
+            "xor" => (ScalarBinOp::Bxor, lhs, rhs),
+            "shl" => (ScalarBinOp::Shl, lhs, rhs),
+            "shr" => (ScalarBinOp::Shr, lhs, rhs),
+            "eq" => (ScalarBinOp::Eq, lhs, rhs),
+            "ne" => (ScalarBinOp::Ne, lhs, rhs),
+            "ult" => (ScalarBinOp::Ult, lhs, rhs),
+            "ule" => (ScalarBinOp::Ule, lhs, rhs),
+            "ugt" => (ScalarBinOp::Ult, rhs, lhs),
+            "uge" => (ScalarBinOp::Ule, rhs, lhs),
+            "lt" | "slt" => (ScalarBinOp::Slt, lhs, rhs),
+            "le" | "sle" => (ScalarBinOp::Sle, lhs, rhs),
+            "gt" | "sgt" => (ScalarBinOp::Slt, rhs, lhs),
+            "ge" | "sge" => (ScalarBinOp::Sle, rhs, lhs),
+            other => {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: unsupported binary op `i64.{other}`"),
+                ));
+            }
+        };
+        let dst = self.define_var(lhs_var, line_no)?;
+        stmts.push(StoreWorldStmt::BinOp {
+            op,
+            dst,
+            lhs: a,
+            rhs: b,
+        });
+        Ok(())
+    }
+
+    fn parse_if_stmt(
+        &mut self,
+        rest: &str,
+        line_no: usize,
+        outer_stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<StoreWorldStmt, CallError> {
+        if self.nesting_depth >= MAX_SW_NESTING_DEPTH {
+            return Err(CallError::new(
+                "E_SW_NESTING_TOO_DEEP",
+                format!(
+                    "line {line_no}: control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}"
+                ),
+            ));
+        }
+        let cond_str = rest
+            .strip_suffix('{')
+            .ok_or_else(|| {
+                CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: `if` header must end with `{{`"),
+                )
+            })?
+            .trim();
+        let cond = self.resolve_operand(cond_str, line_no, outer_stmts)?;
+        let pre_defined = self.defined.clone();
+        self.nesting_depth += 1;
+        let (then_stmts, _) = match self.parse_block(false) {
+            Ok(v) => v,
+            Err(e) => {
+                self.nesting_depth -= 1;
+                return Err(e);
+            }
+        };
+        let then_defined = self.defined.clone();
+        let else_body = if let Some((_, next_line)) = self.lines.get(self.pos) {
+            if next_line == "} else {" {
+                self.pos += 1;
+                self.defined = pre_defined.clone();
+                let (else_stmts, _) = match self.parse_block(false) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.nesting_depth -= 1;
+                        return Err(e);
+                    }
+                };
+                let else_defined = self.defined.clone();
+                self.defined = then_defined
+                    .intersection(&else_defined)
+                    .cloned()
+                    .collect();
+                seq_sw_stmts(else_stmts)
+            } else {
+                self.defined = pre_defined;
+                StoreWorldStmt::Nop
+            }
+        } else {
+            self.defined = pre_defined;
+            StoreWorldStmt::Nop
+        };
+        self.nesting_depth -= 1;
+        Ok(StoreWorldStmt::IfNz {
+            cond,
+            then_body: Box::new(seq_sw_stmts(then_stmts)),
+            else_body: Box::new(else_body),
+        })
+    }
+
+    fn parse_for_stmt(
+        &mut self,
+        rest: &str,
+        line_no: usize,
+        outer_stmts: &mut Vec<StoreWorldStmt>,
+    ) -> Result<StoreWorldStmt, CallError> {
+        if self.nesting_depth >= MAX_SW_NESTING_DEPTH {
+            return Err(CallError::new(
+                "E_SW_NESTING_TOO_DEEP",
+                format!(
+                    "line {line_no}: control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}"
+                ),
+            ));
+        }
+        let header = rest
+            .strip_suffix('{')
+            .ok_or_else(|| {
+                CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: `for` header must end with `{{`"),
+                )
+            })?
+            .trim();
+        let (iter_raw, range_raw) = header.split_once(" in ").ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: expected `for %i in 0..<count> {{`"),
+            )
+        })?;
+        let count_tok = range_raw.trim().strip_prefix("0..").ok_or_else(|| {
+            CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: `for` range must start with `0..`, got `{range_raw}`"),
+            )
+        })?;
+        let count_slot = self.resolve_operand(count_tok.trim(), line_no, outer_stmts)?;
+        let pre_defined = self.defined.clone();
+        let iter_slot = self.define_var(iter_raw.trim(), line_no)?;
+        if iter_slot == count_slot {
+            self.defined = pre_defined;
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: `for` iterator slot must differ from count slot"),
+            ));
+        }
+        self.nesting_depth += 1;
+        let body_res = self.parse_block(false);
+        self.nesting_depth -= 1;
+        let (body_stmts, _) = body_res?;
+        self.defined = pre_defined;
+        Ok(StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body: Box::new(seq_sw_stmts(body_stmts)),
+        })
+    }
+}
+
+/// Parse and compile a `StoreWorld` `.nssa` program (including `call` and `call_sw`) strictly via
+/// untrusted [`SwLinkInputTable`] + builtin [`CalleeRegistry`] in the requested [`RegallocEmitMode`].
+/// ZERO synthetic proof records, ZERO Lean emission!
+pub fn compile_store_world_regalloc_ssa_with_link_table(
+    ssa_src: &str,
+    fn_name_override: Option<&str>,
+    link_table: &SwLinkInputTable,
+    default_sw_abi: RegallocCalleeAbiKind,
+    emit_mode: RegallocEmitMode,
+) -> Result<RegallocLinkedArtifact, CallError> {
+    if ssa_src.len() > MAX_STORE_WORLD_SSA_BYTES {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!(
+                "StoreWorld .nssa source size {} exceeds limit {}",
+                ssa_src.len(),
+                MAX_STORE_WORLD_SSA_BYTES
+            ),
+        ));
+    }
+    link_table.verify_recursive_dependencies()?;
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let parsed = RegallocLinkTableParser::new(ssa_src, &reg, link_table).parse_program()?;
+
+    let mut entries: Vec<RegallocCalleeInput> =
+        Vec::with_capacity(parsed.builtin_callees.len() + parsed.sw_link_entries.len());
+    for c in &parsed.builtin_callees {
+        entries.push(RegallocCalleeInput {
+            callee_idx: c.callee_idx,
+            name: c.canonical_name.clone(),
+            selector_kind: RegallocCalleeSelectorKind::RawTextBlake3,
+            abi_kind: RegallocCalleeAbiKind::BuiltinLeaf,
+            callee_hash: c.raw_text_blake3.clone(),
+            ssa_blake3: c.ssa_blake3.clone(),
+            raw_text_blake3: c.raw_text_blake3.clone(),
+            text_blake3: c.text_blake3.clone(),
+            arity: c.arity,
+            static_stack_bytes: c.static_stack_bytes,
+            text_bytes: c.text_bytes.clone(),
+        });
+    }
+    for e in &parsed.sw_link_entries {
+        let selector_kind = if e.is_v2_import {
+            RegallocCalleeSelectorKind::SwImportId
+        } else {
+            RegallocCalleeSelectorKind::RawTextBlake3
+        };
+        entries.push(RegallocCalleeInput {
+            callee_idx: e.callee_idx,
+            name: e.input.canonical_name.clone(),
+            selector_kind,
+            abi_kind: default_sw_abi,
+            callee_hash: e.expected_call_hash.as_str().to_string(),
+            ssa_blake3: e.input.ssa_blake3.as_str().to_string(),
+            raw_text_blake3: e.input.raw_text_blake3.as_str().to_string(),
+            text_blake3: e.input.text_blake3.as_str().to_string(),
+            arity: e.input.arity,
+            static_stack_bytes: e.input.static_stack_bytes,
+            text_bytes: e.input.text_bytes.clone(),
+        });
+    }
+    entries.sort_by_key(|e| e.callee_idx);
+
+    let effective_fn_name = fn_name_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&parsed.fn_name);
+    let view = RegallocProgRef {
+        fn_name: effective_fn_name,
+        ssa_blake3: &parsed.ssa_blake3,
+        arity: parsed.arity,
+        num_slots: parsed.num_slots,
+        ret_slot: parsed.ret_slot,
+        body: &parsed.body,
+    };
+    compile_store_world_regalloc_linked_core(&view, &entries, emit_mode)
+}
+
+/// Parse and compile a `StoreWorld` `.nssa` program via an optional [`StoreWorldCalleeStore`]
+/// (downgraded to untrusted link material) in the requested [`RegallocEmitMode`].
+pub fn compile_store_world_regalloc_ssa_with_store(
+    ssa_src: &str,
+    fn_name_override: Option<&str>,
+    sw_store: Option<&StoreWorldCalleeStore>,
+    emit_mode: RegallocEmitMode,
+) -> Result<RegallocLinkedArtifact, CallError> {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let parsed = parse_store_world_ssa_with_sw_store(ssa_src, &reg, sw_store)?;
+    let mut art =
+        compile_store_world_regalloc_linked_with_store_and_mode(&parsed, &reg, sw_store, emit_mode)?;
+    if let Some(custom) = fn_name_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if custom != art.fn_name {
+            let extra_syms: Vec<ExportedTextSymbol> = art
+                .callees
+                .iter()
+                .map(|p| ExportedTextSymbol {
+                    name: p.name.clone(),
+                    offset_in_text: p.target_offset,
+                    size: p.byte_len,
+                })
+                .collect();
+            art.fn_name = custom.to_string();
+            art.program = format!("ssa:{custom}");
+            art.alloc_map.fn_name = custom.to_string();
+            if let Some(ref mut lm) = art.linked_alloc_map {
+                lm.fn_name = custom.to_string();
+            }
+            art.elf_bytes =
+                package_linked_pic_elf64_so(custom, &art.linked_text_bytes, &extra_syms)?;
+            art.elf_blake3 = blake3::hash(&art.elf_bytes).to_hex().to_string();
+        }
+    }
+    Ok(art)
 }
 
 #[cfg(test)]
@@ -3335,6 +6450,7 @@ mod tests {
             "validateStoreWorldLinked_sound",
             "#print axioms",
             "theorem ",
+            "independent_kernel_verified",
         ] {
             assert!(
                 !code_only.contains(forbidden),
@@ -4168,5 +7284,769 @@ fn bad_volatile(buf.u8 %mmio) -> i64 {
         let err_stk = compile_store_world_regalloc_linked(&caller_parsed, &[huge_stack])
             .expect_err("stack bound exceeding MAX_SW_STATIC_STACK_BYTES must fail closed");
         assert_eq!(err_stk.code, "E_REGALLOC_STACK_OVERFLOW");
+    }
+
+    #[derive(Default, Debug)]
+    struct CanonicalDecodeStats {
+        inst_count: usize,
+        spill_disp8_le120: usize,
+        spill_neg128: usize,
+        spill_disp32: usize,
+        sub_rsp_imm8: usize,
+        sub_rsp_imm32: usize,
+        add_rsp_imm8: usize,
+        add_rsp_imm32: usize,
+        call_rel32: usize,
+        jmp_e9: usize,
+        jcc_0f84: usize,
+        jcc_0f83: usize,
+        call_targets: Vec<(usize, usize)>,
+    }
+
+    /// Strict independent x86-64 decoder implementing the EXACT canonical linked instruction grammar
+    /// of `X86_64RegAllocLinkedSem.lean` (`decodeLinkedPrefix` + canonical ALU/spill/frame subset).
+    /// Fails closed on ANY non-canonical instruction (such as `movImm32S`, `FusedCond` jcc,
+    /// `cmpStackImm`, redundant `disp32` for `<= 128`, or misaligned spills).
+    fn decode_canonical_linked_caller_stream(
+        caller_bytes: &[u8],
+    ) -> Result<CanonicalDecodeStats, String> {
+        let mut pc = 0usize;
+        let mut stats = CanonicalDecodeStats::default();
+        while pc < caller_bytes.len() {
+            let rem = &caller_bytes[pc..];
+            let b0 = rem[0];
+            let step = if (0x50..=0x5f).contains(&b0) {
+                // push/pop low GPR
+                1
+            } else if b0 == 0xc3 {
+                // ret
+                1
+            } else if b0 == 0xe8 {
+                if rem.len() < 5 {
+                    return Err(format!("pc={pc}: truncated call rel32"));
+                }
+                let rel = i32::from_le_bytes([rem[1], rem[2], rem[3], rem[4]]);
+                let tgt = (pc as i64) + 5 + (rel as i64);
+                if tgt < 0 {
+                    return Err(format!("pc={pc}: negative call target {tgt}"));
+                }
+                stats.call_rel32 += 1;
+                stats.call_targets.push((pc, tgt as usize));
+                5
+            } else if b0 == 0xe9 {
+                if rem.len() < 5 {
+                    return Err(format!("pc={pc}: truncated jmp rel32"));
+                }
+                stats.jmp_e9 += 1;
+                5
+            } else if (0xb8..=0xbf).contains(&b0) {
+                // movImm32Z low GPR
+                if rem.len() < 5 {
+                    return Err(format!("pc={pc}: truncated movImm32Z"));
+                }
+                5
+            } else if b0 == 0x31 {
+                // xorSelf32 low GPR
+                if rem.len() < 2 || (rem[1] >> 6) != 3 {
+                    return Err(format!("pc={pc}: invalid 0x31 xorSelf32"));
+                }
+                2
+            } else if b0 == 0x0f {
+                if rem.len() < 2 {
+                    return Err(format!("pc={pc}: truncated 0x0f opcode"));
+                }
+                match rem[1] {
+                    0x84 => {
+                        if rem.len() < 6 {
+                            return Err(format!("pc={pc}: truncated je rel32"));
+                        }
+                        stats.jcc_0f84 += 1;
+                        6
+                    }
+                    0x83 => {
+                        if rem.len() < 6 {
+                            return Err(format!("pc={pc}: truncated jae rel32"));
+                        }
+                        stats.jcc_0f83 += 1;
+                        6
+                    }
+                    0x92 | 0x94 | 0x95 | 0x96 | 0x9c | 0x9e => {
+                        if rem.len() < 3 || rem[2] != 0xc0 {
+                            return Err(format!("pc={pc}: invalid setcc al"));
+                        }
+                        3
+                    }
+                    0xb6 => {
+                        if rem.len() < 3 || (rem[2] & 0xc7) != 0xc0 {
+                            return Err(format!("pc={pc}: invalid movzxAl"));
+                        }
+                        3
+                    }
+                    0xc8..=0xcf => {
+                        // bswap32Reg low GPR
+                        2
+                    }
+                    other => {
+                        return Err(format!(
+                            "pc={pc}: forbidden/non-canonical 0x0f 0x{other:02x} (FusedCond or unknown)"
+                        ));
+                    }
+                }
+            } else if b0 == 0x66 {
+                if rem.len() >= 4 && rem[1] == 0xc1 && (rem[2] & 0xf8) == 0xc0 && rem[3] == 0x08 {
+                    // bswap16Reg low GPR
+                    4
+                } else if rem.len() >= 5
+                    && rem[1] == 0x41
+                    && rem[2] == 0xc1
+                    && (rem[3] & 0xf8) == 0xc0
+                    && rem[4] == 0x08
+                {
+                    // bswap16Reg ext GPR
+                    5
+                } else if rem.len() >= 5
+                    && (0x40..=0x47).contains(&rem[1])
+                    && rem[2] == 0x89
+                    && (rem[3] & 0xc7) == 0x04
+                {
+                    // storeMemSub .u16 [base + idx]
+                    5
+                } else {
+                    return Err(format!("pc={pc}: invalid 0x66 prefixed instruction"));
+                }
+            } else if (0x40..=0x47).contains(&b0) {
+                if rem.len() < 2 {
+                    return Err(format!("pc={pc}: truncated REX.W=0 instruction"));
+                }
+                if b0 == 0x41 && (0x50..=0x5f).contains(&rem[1]) {
+                    // push/pop ext GPR
+                    2
+                } else if b0 == 0x41 && (0xb8..=0xbf).contains(&rem[1]) {
+                    if rem.len() < 6 {
+                        return Err(format!("pc={pc}: truncated ext movImm32Z"));
+                    }
+                    6
+                } else if b0 == 0x45 && rem[1] == 0x31 {
+                    if rem.len() < 3 || (rem[2] >> 6) != 3 {
+                        return Err(format!("pc={pc}: invalid ext xorSelf32"));
+                    }
+                    3
+                } else if b0 == 0x41 && rem.len() >= 3 && rem[1] == 0x0f && (0xc8..=0xcf).contains(&rem[2]) {
+                    // bswap32Reg ext GPR
+                    3
+                } else if rem[1] == 0x0f && rem.len() >= 5 && (rem[2] == 0xb6 || rem[2] == 0xb7) {
+                    // loadMemSub .u8/.u16
+                    if (rem[3] & 0xc7) != 0x04 {
+                        return Err(format!("pc={pc}: invalid loadMemSub u8/u16 modrm"));
+                    }
+                    5
+                } else if (rem[1] == 0x8b || rem[1] == 0x88 || rem[1] == 0x89) && rem.len() >= 4 {
+                    // loadMemSub .u32 / storeMemSub .u8/.u32
+                    if (rem[2] & 0xc7) != 0x04 {
+                        return Err(format!("pc={pc}: invalid load/storeMemSub modrm"));
+                    }
+                    4
+                } else {
+                    return Err(format!(
+                        "pc={pc}: unrecognized REX.W=0 0x{b0:02x} 0x{:02x}",
+                        rem[1]
+                    ));
+                }
+            } else if (0x48..=0x4f).contains(&b0) {
+                if rem.len() < 2 {
+                    return Err(format!("pc={pc}: truncated REX.W=1 instruction"));
+                }
+                let op = rem[1];
+                match op {
+                    0xb8..=0xbf => {
+                        if rem.len() < 10 {
+                            return Err(format!("pc={pc}: truncated movImm64"));
+                        }
+                        10
+                    }
+                    0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 | 0x85 => {
+                        if rem.len() < 3 || (rem[2] >> 6) != 3 {
+                            return Err(format!("pc={pc}: invalid ALU/CMP/TEST RR"));
+                        }
+                        3
+                    }
+                    0xd3 | 0xff => {
+                        if rem.len() < 3 || (rem[2] >> 6) != 3 {
+                            return Err(format!("pc={pc}: invalid shiftCl/incReg"));
+                        }
+                        3
+                    }
+                    0x83 => {
+                        if rem.len() < 4 {
+                            return Err(format!("pc={pc}: truncated aluRI8"));
+                        }
+                        if b0 == 0x48 && rem[2] == 0xec {
+                            if rem[3] > 127 || rem[3] == 0 || !rem[3].is_multiple_of(8) {
+                                return Err(format!("pc={pc}: invalid sub rsp, imm8 0x{:02x}", rem[3]));
+                            }
+                            stats.sub_rsp_imm8 += 1;
+                        } else if b0 == 0x48 && rem[2] == 0xc4 {
+                            if rem[3] > 127 || rem[3] == 0 || !rem[3].is_multiple_of(8) {
+                                return Err(format!("pc={pc}: invalid add rsp, imm8 0x{:02x}", rem[3]));
+                            }
+                            stats.add_rsp_imm8 += 1;
+                        } else {
+                            return Err(format!("pc={pc}: non-canonical REX.W 0x83 modrm=0x{:02x}", rem[2]));
+                        }
+                        4
+                    }
+                    0x81 => {
+                        if rem.len() < 7 {
+                            return Err(format!("pc={pc}: truncated aluRI32"));
+                        }
+                        let imm32 = u32::from_le_bytes([rem[3], rem[4], rem[5], rem[6]]);
+                        if b0 == 0x48 && rem[2] == 0xec {
+                            if !(128..=32768).contains(&imm32) || !imm32.is_multiple_of(8) {
+                                return Err(format!("pc={pc}: invalid sub rsp, imm32 {imm32}"));
+                            }
+                            stats.sub_rsp_imm32 += 1;
+                        } else if b0 == 0x48 && rem[2] == 0xc4 {
+                            if !(128..=32768).contains(&imm32) || !imm32.is_multiple_of(8) {
+                                return Err(format!("pc={pc}: invalid add rsp, imm32 {imm32}"));
+                            }
+                            stats.add_rsp_imm32 += 1;
+                        } else {
+                            return Err(format!("pc={pc}: non-canonical REX.W 0x81 modrm=0x{:02x}", rem[2]));
+                        }
+                        7
+                    }
+                    0x0f => {
+                        if rem.len() < 3 {
+                            return Err(format!("pc={pc}: truncated REX.W 0x0f"));
+                        }
+                        if rem[2] == 0xaf && rem.len() >= 4 && (rem[3] >> 6) == 3 {
+                            // imulRR
+                            4
+                        } else if (0xc8..=0xcf).contains(&rem[2]) {
+                            // bswap64Reg
+                            3
+                        } else {
+                            return Err(format!("pc={pc}: unknown REX.W 0x0f 0x{:02x}", rem[2]));
+                        }
+                    }
+                    0x89 | 0x8b => {
+                        if rem.len() < 3 {
+                            return Err(format!("pc={pc}: truncated 0x{op:02x}"));
+                        }
+                        let modrm = rem[2];
+                        let mod_bits = modrm >> 6;
+                        let rm = modrm & 7;
+                        if op == 0x89 && mod_bits == 3 {
+                            // movRR
+                            3
+                        } else if mod_bits == 1 && rm == 5 && (b0 == 0x48 || b0 == 0x4c) {
+                            if rem.len() < 4 {
+                                return Err(format!("pc={pc}: truncated disp8 spill"));
+                            }
+                            let disp_byte = rem[3];
+                            if disp_byte == 0x80 {
+                                stats.spill_neg128 += 1;
+                            } else if disp_byte >= 129 {
+                                let off = 0u8.wrapping_sub(disp_byte);
+                                if !(8..=120).contains(&off) || !off.is_multiple_of(8) {
+                                    return Err(format!("pc={pc}: invalid disp8 spill off={off}"));
+                                }
+                                stats.spill_disp8_le120 += 1;
+                            } else {
+                                return Err(format!("pc={pc}: positive/zero disp8 0x{disp_byte:02x}"));
+                            }
+                            4
+                        } else if mod_bits == 2 && rm == 5 && (b0 == 0x48 || b0 == 0x4c) {
+                            if rem.len() < 7 {
+                                return Err(format!("pc={pc}: truncated disp32 spill"));
+                            }
+                            let raw = u32::from_le_bytes([rem[3], rem[4], rem[5], rem[6]]);
+                            let mag = 0u32.wrapping_sub(raw);
+                            if !(136..=32768).contains(&mag) || !mag.is_multiple_of(8) {
+                                return Err(format!(
+                                    "pc={pc}: invalid disp32 spill mag={mag} (raw=0x{raw:08x})"
+                                ));
+                            }
+                            stats.spill_disp32 += 1;
+                            7
+                        } else if mod_bits == 0 && rm == 4 {
+                            // loadMemIdx / storeMemIdx [rax + rcx]
+                            if rem.len() < 4 {
+                                return Err(format!("pc={pc}: truncated SIB mem64"));
+                            }
+                            4
+                        } else {
+                            return Err(format!(
+                                "pc={pc}: invalid REX.W 0x{op:02x} modrm=0x{modrm:02x}"
+                            ));
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "pc={pc}: forbidden/non-canonical REX.W 0x{b0:02x} 0x{other:02x}"
+                        ));
+                    }
+                }
+            } else {
+                return Err(format!("pc={pc}: unrecognized leading byte 0x{b0:02x}"));
+            };
+            pc += step;
+            stats.inst_count += 1;
+        }
+        Ok(stats)
+    }
+
+    #[test]
+    fn regalloc_signed_fits_disp8_boundary_and_wide_spill_encoding() {
+        // Signed x86-64 disp8 covers [-128, 127], so `[rbp - off]` fits disp8 for off=8..=128
+        // (with off=128 encoding as 0x80), and off=136 is the first aligned wide disp32 spill!
+        assert!(spill_off_fits_disp8(8));
+        assert!(spill_off_fits_disp8(120));
+        assert!(spill_off_fits_disp8(128));
+        assert!(!spill_off_fits_disp8(129));
+        assert!(!spill_off_fits_disp8(136));
+        assert!(!spill_off_fits_disp8(32768));
+        assert!(!spill_off_fits_disp8(u32::MAX));
+
+        // Verify slot_loc_to_entry and slot_loc_to_linked_entry at off=120, 128, 136
+        assert_eq!(
+            slot_loc_to_entry(7, SlotLoc::Stack(128)).location,
+            RegallocSlotLocation::Spill {
+                disp8: 128,
+                fits_disp8: true
+            }
+        );
+        assert_eq!(
+            slot_loc_to_entry(8, SlotLoc::Stack(136)).location,
+            RegallocSlotLocation::Spill {
+                disp8: 136,
+                fits_disp8: false
+            }
+        );
+        assert_eq!(
+            slot_loc_to_linked_entry(7, SlotLoc::Stack(128))
+                .expect("linked 128")
+                .location,
+            RegallocLinkedSlotLocation::Spill {
+                disp: 128,
+                fits_disp8: true
+            }
+        );
+        assert_eq!(
+            slot_loc_to_linked_entry(8, SlotLoc::Stack(136))
+                .expect("linked 136")
+                .location,
+            RegallocLinkedSlotLocation::Spill {
+                disp: 136,
+                fits_disp8: false
+            }
+        );
+
+        // Exact x86-64 byte encodings matching X86_64RegAllocLinkedSem witnesses bit-for-bit:
+        let mut buf = Vec::new();
+        emit_load_stack_canonical(&mut buf, Gpr::Rax, 120).expect("load 120");
+        assert_eq!(buf, vec![0x48, 0x8b, 0x45, 0x88]);
+        buf.clear();
+        emit_store_stack_canonical(&mut buf, 120, Gpr::R12).expect("store 120");
+        assert_eq!(buf, vec![0x4c, 0x89, 0x65, 0x88]);
+
+        buf.clear();
+        emit_load_stack_canonical(&mut buf, Gpr::Rax, 128).expect("load 128");
+        assert_eq!(buf, vec![0x48, 0x8b, 0x45, 0x80]);
+        buf.clear();
+        emit_store_stack_canonical(&mut buf, 128, Gpr::R12).expect("store 128");
+        assert_eq!(buf, vec![0x4c, 0x89, 0x65, 0x80]);
+
+        buf.clear();
+        emit_load_stack_canonical(&mut buf, Gpr::Rax, 136).expect("load 136");
+        assert_eq!(buf, vec![0x48, 0x8b, 0x85, 0x78, 0xff, 0xff, 0xff]);
+        buf.clear();
+        emit_store_stack_canonical(&mut buf, 136, Gpr::R12).expect("store 136");
+        assert_eq!(buf, vec![0x4c, 0x89, 0xa5, 0x78, 0xff, 0xff, 0xff]);
+
+        // Frame sub/add rsp boundaries: 120 -> imm8 (4B), 128 & 136 -> imm32 (7B)
+        buf.clear();
+        emit_sub_rsp_canonical(&mut buf, 120).expect("sub 120");
+        assert_eq!(buf, vec![0x48, 0x83, 0xec, 0x78]);
+        buf.clear();
+        emit_add_rsp_canonical(&mut buf, 120).expect("add 120");
+        assert_eq!(buf, vec![0x48, 0x83, 0xc4, 0x78]);
+        buf.clear();
+        emit_sub_rsp_canonical(&mut buf, 128).expect("sub 128");
+        assert_eq!(buf, vec![0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00]);
+        buf.clear();
+        emit_add_rsp_canonical(&mut buf, 128).expect("add 128");
+        assert_eq!(buf, vec![0x48, 0x81, 0xc4, 0x80, 0x00, 0x00, 0x00]);
+        buf.clear();
+        emit_sub_rsp_canonical(&mut buf, 136).expect("sub 136");
+        assert_eq!(buf, vec![0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00]);
+        buf.clear();
+        emit_add_rsp_canonical(&mut buf, 136).expect("add 136");
+        assert_eq!(buf, vec![0x48, 0x81, 0xc4, 0x88, 0x00, 0x00, 0x00]);
+
+        // Fail-closed bad offsets/frames
+        assert!(emit_load_stack_canonical(&mut buf, Gpr::Rax, 0).is_err());
+        assert!(emit_load_stack_canonical(&mut buf, Gpr::Rax, 132).is_err());
+        assert!(emit_load_stack_canonical(&mut buf, Gpr::Rax, 32776).is_err());
+        assert!(emit_sub_rsp_canonical(&mut buf, 132).is_err());
+        assert!(emit_sub_rsp_canonical(&mut buf, 32776).is_err());
+    }
+
+    #[test]
+    fn regalloc_canonical_linked_wide_spill_boundary_fixture_and_export() {
+        use crate::store_world_emit::compile_store_world_ssa_with_link_inputs;
+        use noble_ssa::nssa_store_world_ir::{CodeBodySubrange, UntrustedSwLinkSpec};
+
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let slot_commit_src = include_str!("../../../kernels/nssa2/kv_slot_commit.nssa");
+        let slot_commit_parsed =
+            parse_store_world_ssa(slot_commit_src, &reg).expect("parse kv_slot_commit");
+        let slot_commit_stack =
+            compile_store_world_ssa_to_linked_elf(slot_commit_src, None).expect("compile callee");
+
+        let mut link_table = SwLinkInputTable::new();
+        let callee_hash = slot_commit_stack.raw_linked_text_blake3.clone();
+        let link_in = SwLinkCalleeInput::from_untrusted_compiled(UntrustedSwLinkSpec {
+            parsed_prog: &slot_commit_parsed,
+            text_bytes: slot_commit_stack.linked_text_bytes.clone(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: slot_commit_stack.linked_text_len as u64,
+            }],
+            callee_target_offsets: Vec::new(),
+            import_id_hex: None,
+        })
+        .expect("build SwLinkCalleeInput");
+        link_table.register(link_in).expect("register callee");
+
+        // Construct a linked caller with 23 simultaneous live-across-call values so that:
+        // - all 5 callee-saved GPRs (rbx, r12..r15) fill up,
+        // - >= 18 simultaneous live spill slots allocate at off = 8, 16, ..., 120, 128, 136, 144,
+        // - frame_bytes >= 152 (wide `sub/add rsp, imm32`),
+        // - BOTH off = 128 (4-byte 0x80) AND off = 136 (7-byte disp32) execute store + reload
+        //   across `call_sw @kv_slot_commit`!
+        let mut src = String::from(
+            "@pre writable_const 0 64\n\
+             @pre readable_const 1 256\n\
+             fn wide_spill_boundary_caller(buf.u8 %slot, buf.u8 %wire, %seed: i64, %flag: i64) -> i64 {\n\
+               %c1 = const 1\n",
+        );
+        for i in 0..22usize {
+            let off = i * 8;
+            src.push_str(&format!("  %o{i} = const {off}\n"));
+            src.push_str(&format!("  %w{i} = buf.load.u64 %wire, %o{i}\n"));
+            src.push_str(&format!("  %v{i} = i64.xor %w{i}, %seed\n"));
+        }
+        src.push_str(&format!(
+            "  %rc = call_sw @kv_slot_commit#{callee_hash}(%slot, %c1, %v0, %v1)\n"
+        ));
+        src.push_str("  let mut %acc = copy %rc\n");
+        src.push_str("  if %flag {\n");
+        src.push_str("    %acc = i64.add %acc, %seed\n");
+        src.push_str("  }\n");
+        for i in 0..22usize {
+            let op = if i % 2 == 0 { "add" } else { "xor" };
+            src.push_str(&format!("  %acc = i64.{op} %acc, %v{i}\n"));
+        }
+        src.push_str("  %c0 = const 0\n");
+        src.push_str("  buf.store.u64 %slot, %c0, %acc\n");
+        src.push_str("  ret %acc\n}\n");
+
+        let canonical = compile_store_world_regalloc_ssa_with_link_table(
+            &src,
+            None,
+            &link_table,
+            RegallocCalleeAbiKind::StackStoreWorld,
+            RegallocEmitMode::CanonicalLinkedPcc,
+        )
+        .expect("compile wide_spill_boundary_caller in CanonicalLinkedPcc");
+        let baseline = compile_store_world_ssa_with_link_inputs(&src, None, &link_table)
+            .expect("compile baseline wide_spill_boundary_caller");
+
+        assert_eq!(canonical.emit_mode, RegallocEmitMode::CanonicalLinkedPcc);
+        assert_eq!(
+            Some(canonical.ssa_blake3.as_str()),
+            baseline.ssa_blake3.as_deref()
+        );
+        assert_eq!(canonical.fused_cond_slots, 0);
+        assert_eq!(canonical.dead_slots, 0);
+        assert!(canonical.pre_call_rsp_16_aligned);
+        assert!(
+            canonical.frame_bytes >= 136,
+            "expected frame_bytes >= 136, got {}",
+            canonical.frame_bytes
+        );
+        assert!(
+            canonical.max_spill_off >= 136,
+            "expected max_spill_off >= 136, got {}",
+            canonical.max_spill_off
+        );
+        assert!(canonical.wide_spills_triggered);
+
+        let linked_map = canonical
+            .linked_alloc_map
+            .as_ref()
+            .expect("CanonicalLinkedPcc must produce noble-regalloc-linked-map/v1");
+        assert_eq!(linked_map.schema, REGALLOC_LINKED_MAP_SCHEMA);
+        assert!(linked_map.slot_locations.iter().any(|e| {
+            e.location
+                == RegallocLinkedSlotLocation::Spill {
+                    disp: 128,
+                    fits_disp8: true,
+                }
+        }));
+        assert!(linked_map.slot_locations.iter().any(|e| {
+            e.location
+                == RegallocLinkedSlotLocation::Spill {
+                    disp: 136,
+                    fits_disp8: false,
+                }
+        }));
+        assert_eq!(linked_map.callee_placements.len(), 1);
+        assert_eq!(
+            linked_map.callee_placements[0].selector_kind,
+            RegallocCalleeSelectorKind::RawTextBlake3
+        );
+        let map_json = serde_json::to_string_pretty(linked_map).expect("serialize linked map");
+        for forbidden in ["theorem", "import ", "independent_kernel_verified", "sorry"] {
+            assert!(
+                !map_json.contains(forbidden),
+                "noble-regalloc-linked-map/v1 must NEVER contain `{forbidden}`"
+            );
+        }
+
+        let decoded = decode_canonical_linked_caller_stream(&canonical.caller_bytes)
+            .expect("wide_spill_boundary_caller must decode 100% under canonical linked grammar");
+        assert!(
+            decoded.spill_neg128 >= 2,
+            "expected store + reload at off=128 (0x80), got {}",
+            decoded.spill_neg128
+        );
+        assert!(
+            decoded.spill_disp32 >= 2,
+            "expected store + reload at off=136 (disp32), got {}",
+            decoded.spill_disp32
+        );
+        assert_eq!(decoded.sub_rsp_imm32, 1, "expected wide sub rsp, imm32");
+        assert_eq!(decoded.add_rsp_imm32, 1, "expected wide add rsp, imm32");
+        assert_eq!(decoded.call_rel32, 1);
+        assert_eq!(decoded.jmp_e9, 1, "IfNz with empty else MUST emit explicit E9");
+        assert_eq!(
+            decoded.call_targets[0].1,
+            canonical.callees[0].target_offset
+        );
+
+        eprintln!(
+            "[WIDE-SPILL-BOUNDARY] caller={}B (base {}B) linked={}B frame={}B max_spill_off={} \
+             neg128_ops={} disp32_ops={} sub32={} add32={} insts={}",
+            canonical.caller_len,
+            baseline.caller_len,
+            canonical.linked_text_len,
+            canonical.frame_bytes,
+            canonical.max_spill_off,
+            decoded.spill_neg128,
+            decoded.spill_disp32,
+            decoded.sub_rsp_imm32,
+            decoded.add_rsp_imm32,
+            decoded.inst_count
+        );
+
+        if let Ok(out_dir) = std::env::var("NOBLE_S1_SILICON_OUT_DIR") {
+            let dir = std::path::PathBuf::from(out_dir);
+            std::fs::create_dir_all(&dir).expect("mkdir NOBLE_S1_SILICON_OUT_DIR");
+            std::fs::write(dir.join("wide_spill_canonical.bin"), &canonical.linked_text_bytes)
+                .expect("write wide_spill_canonical.bin");
+            std::fs::write(dir.join("wide_spill_baseline.bin"), &baseline.linked_text_bytes)
+                .expect("write wide_spill_baseline.bin");
+            std::fs::write(dir.join("wide_spill_alloc_map.json"), &map_json)
+                .expect("write wide_spill_alloc_map.json");
+            std::fs::write(dir.join("wide_spill_caller.nssa"), &src)
+                .expect("write wide_spill_caller.nssa");
+            std::fs::write(
+                dir.join("wide_spill_callee.bin"),
+                &slot_commit_stack.linked_text_bytes,
+            )
+            .expect("write wide_spill_callee.bin");
+        }
+    }
+
+    #[test]
+    fn regalloc_canonical_linked_os_step_root_composed_report_and_export() {
+        use crate::store_world_emit::compile_store_world_ssa_with_link_inputs;
+        use noble_ssa::nssa_store_world_ir::{CodeBodySubrange, UntrustedSwLinkSpec};
+
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let child_sources: &[(&str, &str)] = &[
+            (
+                "os_cap_arena",
+                include_str!("../../../kernels/os/os_cap_arena.nssa"),
+            ),
+            (
+                "os_gpu_compositor_auth",
+                include_str!("../../../kernels/os/os_gpu_compositor_auth.nssa"),
+            ),
+            (
+                "os_nvme_queue",
+                include_str!("../../../kernels/os/os_nvme_queue.nssa"),
+            ),
+        ];
+
+        let mut link_inputs = Vec::new();
+        let mut link_table = SwLinkInputTable::new();
+        for &(_label, src) in child_sources {
+            let parsed = parse_store_world_ssa(src, &reg).expect("parse OS child callee");
+            let art = compile_store_world_ssa_to_linked_elf(src, None).expect("compile OS child");
+            let link_in = SwLinkCalleeInput::from_untrusted_compiled(UntrustedSwLinkSpec {
+                parsed_prog: &parsed,
+                text_bytes: art.linked_text_bytes,
+                body_subranges: vec![CodeBodySubrange {
+                    start_offset: 0,
+                    end_offset: art.linked_text_len as u64,
+                }],
+                callee_target_offsets: Vec::new(),
+                import_id_hex: None,
+            })
+            .expect("build SwLinkCalleeInput for OS child");
+            link_inputs.push(link_in.clone());
+            link_table.register(link_in).expect("register OS child");
+        }
+
+        // Verify JSON round-trip via `load_sw_link_input_table_from_path`.
+        let tmp_table = std::env::temp_dir().join(format!(
+            "noble-s1-os-root-link-table-{}.json",
+            std::process::id()
+        ));
+        let table_json = serde_json::to_string_pretty(&serde_json::json!({
+            "callees": link_inputs
+        }))
+        .expect("serialize SwLinkInputTable");
+        std::fs::write(&tmp_table, &table_json).expect("write tmp link table");
+        let reloaded_table =
+            load_sw_link_input_table_from_path(&tmp_table).expect("reload SwLinkInputTable");
+        let _ = std::fs::remove_file(&tmp_table);
+        assert_eq!(reloaded_table.all().len(), 3);
+
+        let root_src = include_str!("../../../kernels/os/os_step_root_composed.nssa");
+        let baseline = compile_store_world_ssa_with_link_inputs(root_src, None, &reloaded_table)
+            .expect("compile baseline os_step_root_composed");
+        let canonical = compile_store_world_regalloc_ssa_with_link_table(
+            root_src,
+            None,
+            &reloaded_table,
+            RegallocCalleeAbiKind::StackStoreWorld,
+            RegallocEmitMode::CanonicalLinkedPcc,
+        )
+        .expect("compile os_step_root_composed in CanonicalLinkedPcc");
+        let optimized = compile_store_world_regalloc_ssa_with_link_table(
+            root_src,
+            None,
+            &reloaded_table,
+            RegallocCalleeAbiKind::StackStoreWorld,
+            RegallocEmitMode::OptimizedLeaf,
+        )
+        .expect("compile os_step_root_composed in OptimizedLeaf");
+
+        assert_eq!(canonical.fn_name, "os_step_root_exec");
+        assert_eq!(
+            Some(canonical.ssa_blake3.as_str()),
+            baseline.ssa_blake3.as_deref()
+        );
+        assert_eq!(canonical.emit_mode, RegallocEmitMode::CanonicalLinkedPcc);
+        assert_eq!(canonical.fused_cond_slots, 0);
+        assert_eq!(canonical.dead_slots, 0);
+        assert!(canonical.pre_call_rsp_16_aligned);
+        assert_eq!(canonical.callees.len(), 3);
+        assert_eq!(canonical.call_site_count, baseline.call_site_count);
+
+        // Verify ALL 3 callees are invoked across call sites.
+        let called_names: BTreeSet<&str> = canonical
+            .call_sites
+            .iter()
+            .map(|cs| cs.callee_name.as_str())
+            .collect();
+        assert!(called_names.contains("os_cap_arena_exec"));
+        assert!(called_names.contains("os_gpu_compositor_auth_exec"));
+        assert!(called_names.contains("os_nvme_queue_exec"));
+
+        // Verify 100% canonical linked x86-64 decoding on caller bytes!
+        let decoded = decode_canonical_linked_caller_stream(&canonical.caller_bytes)
+            .expect("os_step_root_composed must decode 100% under canonical linked grammar");
+        assert_eq!(decoded.call_rel32, canonical.call_site_count);
+        assert_eq!(
+            decoded.jcc_0f84, decoded.jmp_e9,
+            "every IfNz in CanonicalLinkedPcc must pair 0x0f 0x84 with explicit 0xe9"
+        );
+        let placed_offsets: BTreeSet<usize> =
+            canonical.callees.iter().map(|c| c.target_offset).collect();
+        for &(call_pc, tgt) in &decoded.call_targets {
+            assert!(
+                placed_offsets.contains(&tgt),
+                "call at pc={call_pc} target {tgt} not in placed_offsets {placed_offsets:?}"
+            );
+        }
+        if canonical.wide_spills_triggered {
+            assert!(decoded.spill_disp32 > 0);
+        } else {
+            assert_eq!(decoded.spill_disp32, 0);
+        }
+
+        // Verify data-only noble-regalloc-linked-map/v1 JSON.
+        let linked_map = canonical
+            .linked_alloc_map
+            .as_ref()
+            .expect("CanonicalLinkedPcc must emit noble-regalloc-linked-map/v1");
+        assert_eq!(linked_map.schema, REGALLOC_LINKED_MAP_SCHEMA);
+        assert_eq!(linked_map.callee_placements.len(), 3);
+        let map_json = serde_json::to_string_pretty(linked_map).expect("serialize root map");
+        for forbidden in ["theorem", "import ", "independent_kernel_verified", "sorry"] {
+            assert!(
+                !map_json.contains(forbidden),
+                "root noble-regalloc-linked-map/v1 must NEVER contain `{forbidden}`"
+            );
+        }
+
+        eprintln!(
+            "[OS-STEP-ROOT-COMPOSED] canonical_caller={}B (opt={}B, base={}B) | \
+             canonical_linked={}B (opt={}B, base={}B) | \
+             frame={}B (base={}B) max_spill_off={} wide_spills={} | \
+             slots={} regs={} spills={} spill_frame_slots={} consts={} saved={:?} \
+             call_sites={} stack_bound={}B | decoded: insts={} disp8_le120={} neg128={} disp32={} e9={}",
+            canonical.caller_len,
+            optimized.caller_len,
+            baseline.caller_len,
+            canonical.linked_text_len,
+            optimized.linked_text_len,
+            baseline.linked_text_len,
+            canonical.frame_bytes,
+            baseline.frame_bytes,
+            canonical.max_spill_off,
+            canonical.wide_spills_triggered,
+            canonical.num_slots,
+            canonical.reg_allocated_slots,
+            canonical.spilled_slots,
+            canonical.spill_frame_slots,
+            canonical.const_folded_slots,
+            canonical.saved_callee_regs,
+            canonical.call_site_count,
+            canonical.static_stack_bound_bytes,
+            decoded.inst_count,
+            decoded.spill_disp8_le120,
+            decoded.spill_neg128,
+            decoded.spill_disp32,
+            decoded.jmp_e9,
+        );
+
+        if let Ok(out_dir) = std::env::var("NOBLE_S1_SILICON_OUT_DIR") {
+            let dir = std::path::PathBuf::from(out_dir);
+            std::fs::create_dir_all(&dir).expect("mkdir NOBLE_S1_SILICON_OUT_DIR");
+            std::fs::write(dir.join("os_root_canonical.bin"), &canonical.linked_text_bytes)
+                .expect("write os_root_canonical.bin");
+            std::fs::write(dir.join("os_root_baseline.bin"), &baseline.linked_text_bytes)
+                .expect("write os_root_baseline.bin");
+            std::fs::write(dir.join("os_root_alloc_map.json"), &map_json)
+                .expect("write os_root_alloc_map.json");
+            std::fs::write(dir.join("os_root_link_table.json"), &table_json)
+                .expect("write os_root_link_table.json");
+        }
     }
 }
