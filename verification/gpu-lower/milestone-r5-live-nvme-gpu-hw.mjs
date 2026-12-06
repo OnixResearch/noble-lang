@@ -48,7 +48,7 @@ const NOBLE_LOWER_BIN = resolveBin('NOBLE_LOWER_BIN', [
 const QEMU_BIN =
   process.env.NOBLE_QEMU_BIN || '/run/current-system/sw/bin/qemu-system-x86_64';
 
-const EXPECTED_R5_HW_VERIFIED_BYTES = 52610;
+const EXPECTED_R5_HW_VERIFIED_BYTES = 52782;
 const EXPECTED_R5_HW_KERNELS = 11;
 const EXPECTED_BOOT_BANNER = 'NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8';
 const RECEIPT_PATH = path.join(

@@ -300,16 +300,16 @@ pub const EXPECTED_NOS10_VERIFIED_BYTES: usize = EXPECTED_NOS7_VERIFIED_BYTES
     + EXPECTED_OS_GOSSIP_PEER_LEN;
 
 /// Exact byte length and BLAKE3 digest of Lean-proved `os_nvme_queue_exec` (`R4 Track 2` / `R5-HW`).
-pub const EXPECTED_OS_NVME_QUEUE_LEN: usize = 3_288;
+pub const EXPECTED_OS_NVME_QUEUE_LEN: usize = 3_433;
 pub const EXPECTED_OS_NVME_QUEUE_RAW_TEXT_BLAKE3: &str =
-    "62fe5c2eb55722a53200c71096ad19a3b8a222d5be3223b42d82e069ec8c7f34";
+    "b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c";
 
 /// Exact byte length and BLAKE3 digest of Lean-proved `os_gpu_compositor_exec` (`R4 Track 1` / `R5-HW`).
-pub const EXPECTED_OS_GPU_COMPOSITOR_LEN: usize = 4_043;
+pub const EXPECTED_OS_GPU_COMPOSITOR_LEN: usize = 4_070;
 pub const EXPECTED_OS_GPU_COMPOSITOR_RAW_TEXT_BLAKE3: &str =
-    "65a431c33add34d2c67dd910ed5e95f2a2ef33350bb48bc0858190fcf4ddffdb";
+    "f538faa64e03f46d82b658e5f4bc0c7a42e6fa91a14c5e92b32cc0f251ff4010";
 
-/// Combined Lean-proved machine-code bytes in R5-HW (`41,219 + 4,060 + 3,288 + 4,043 = 52,610 B`, 11 kernels).
+/// Combined Lean-proved machine-code bytes in R5-HW (`41,219 + 4,060 + 3,433 + 4,070 = 52,782 B`, 11 kernels).
 pub const EXPECTED_R5_HW_VERIFIED_BYTES: usize = EXPECTED_PURE_OS_KERNEL_LEN
     + EXPECTED_OS_BLAKE3_AUTH_LEN
     + EXPECTED_OS_NVME_QUEUE_LEN
@@ -9462,7 +9462,7 @@ mod tests {
         let verified_total =
             img.verified_kernel_bytes.len() + auth.len() + nvme.len() + gpu.len();
         assert_eq!(verified_total, EXPECTED_R5_HW_VERIFIED_BYTES);
-        assert_eq!(verified_total, 52_610);
+        assert_eq!(verified_total, 52_782);
         assert_eq!(img.callees.len() + 1, 11);
         assert!(img.boot_rx_self_verify_enabled);
         assert!(img.nvme_driver_enabled);

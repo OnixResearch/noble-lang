@@ -2,17 +2,17 @@
   "schema": "noble-r5-live-nvme-gpu-hw-receipt/v1",
   "milestone": "R5-Track3-Live-NVMe-GPU-IRQ-ZeroC11-PureNobleOS",
   "status": "passed",
-  "timestamp_utc": "2026-12-06T00:54:37.904Z",
+  "timestamp_utc": "2026-12-06T01:37:38.400Z",
   "build": {
     "c_lines": 0,
     "clang_invocations": 0,
     "lld_invocations": 0,
     "trampoline_bytes": 3089,
-    "verified_noble_os_bytes": 52610,
-    "verified_code_pct": 94.454,
+    "verified_noble_os_bytes": 52782,
+    "verified_code_pct": 94.471,
     "verified_kernels_count": 11,
     "elf_size_bytes": 90112,
-    "elf_blake3": "3bf8a1a4f547cc043c91b701bb0e19561a75332e913093223b14258b31e1705e",
+    "elf_blake3": "4294ec8592e76e7a9a4147fe7349be473a4b2c4014535a2c563dc250deb9df55",
     "raw_linked_text_blake3": "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191",
     "wx_enforced": true,
     "zero_wx_segments": true,
@@ -74,14 +74,14 @@
       {
         "name": "os_nvme_queue",
         "fn_name": "os_nvme_queue_exec",
-        "byte_len": 3288,
-        "raw_text_blake3": "62fe5c2eb55722a53200c71096ad19a3b8a222d5be3223b42d82e069ec8c7f34"
+        "byte_len": 3433,
+        "raw_text_blake3": "b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c"
       },
       {
         "name": "os_gpu_compositor",
         "fn_name": "os_gpu_compositor_exec",
-        "byte_len": 4043,
-        "raw_text_blake3": "65a431c33add34d2c67dd910ed5e95f2a2ef33350bb48bc0858190fcf4ddffdb"
+        "byte_len": 4070,
+        "raw_text_blake3": "f538faa64e03f46d82b658e5f4bc0c7a42e6fa91a14c5e92b32cc0f251ff4010"
       }
     ]
   },

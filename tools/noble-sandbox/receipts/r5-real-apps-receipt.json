@@ -2,18 +2,18 @@
   "schema": "noble-r5-real-wasi-net-apps-receipt/v1",
   "status": "verified",
   "host_cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
-  "total_elapsed_ms": 384.38,
+  "total_elapsed_ms": 411.66,
   "stage1_real_wasi_apps": {
-    "elapsed_ms": 228.75,
+    "elapsed_ms": 253.9,
     "bridge_kernel": {
       "ssa_path": "kernels/os/os_wasi_cap_bridge.nssa",
-      "text_bytes": 4023,
+      "text_bytes": 3980,
       "ssa_blake3": null
     },
     "mini_sql_app": {
       "wasm_bytes": 5243,
       "exit_code": 0,
-      "elapsed_ms": 2.8,
+      "elapsed_ms": 3.115,
       "result": {
         "engine": "mini_sql_wasm32",
         "where_region": "us-east",
@@ -31,7 +31,7 @@
     "json_digest_app": {
       "wasm_bytes": 6615,
       "exit_code": 0,
-      "elapsed_ms": 0.947,
+      "elapsed_ms": 0.563,
       "result": {
         "tool": "json_digest_wasm32",
         "total_records": 4,
@@ -59,7 +59,7 @@
     "adversarial_exploit_app": {
       "wasm_bytes": 3773,
       "exit_code": 0,
-      "elapsed_ms": 0.317,
+      "elapsed_ms": 0.396,
       "blocked_errnos": {
         "traversal": 2,
         "symlink_escape": 2,
@@ -90,15 +90,15 @@
     }
   },
   "stage2_live_net_microvm": {
-    "elapsed_ms": 151.38,
+    "elapsed_ms": 153.67,
     "microvm": {
       "vmm": "cloud-hypervisor-54.0",
       "mode": "nos3",
       "c_lines": 0,
       "clang_invocations": 0,
-      "build_ms": 8.82,
-      "boot_ms": 4.419,
-      "shutdown_ms": 28.866,
+      "build_ms": 8.95,
+      "boot_ms": 6.034,
+      "shutdown_ms": 17.21,
       "shutdown_exit_code": 0
     },
     "native_kernels": {
@@ -116,8 +116,8 @@
       "smuggling_rejected_status": 400,
       "oversized_rejected_status": 413,
       "benchmark_samples": 15,
-      "latency_p50_ms": 0.711,
-      "latency_p95_ms": 1.282
+      "latency_p50_ms": 0.83,
+      "latency_p95_ms": 1.594
     },
     "quic_aead_udp_gateway": {
       "set_kv_ok": true,
@@ -126,8 +126,8 @@
       "replay_blocked_rc": -34,
       "tamper_auth_failed_rc": -38,
       "benchmark_samples": 15,
-      "latency_p50_ms": 0.527,
-      "latency_p95_ms": 1.264
+      "latency_p50_ms": 0.606,
+      "latency_p95_ms": 2.373
     }
   },
   "hygiene": {
