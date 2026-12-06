@@ -531,10 +531,16 @@ pub struct VerifyLinkedPccReceipt {
     /// Canonical BLAKE3 digest of the persisted store index JSON after `--register-store` commit (R12 P1 #1/#3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_index_blake3: Option<String>,
-    /// Canonical `ReleaseReceipt::receipt_blake3()` minted ONLY when `evaluate_release_gate`
-    /// succeeds under pinned dual-kernel release custody (`None` on dev/unpinned/single-kernel runs).
+    /// Canonical `ReleaseReceipt::receipt_blake3()` minted ONLY when `ReleaseChecker::certify`
+    /// succeeds under pinned triple-kernel release custody (`None` on dev/unpinned/single-kernel runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_receipt_blake3: Option<String>,
+    /// Full v2 triple-kernel `ReleaseReceipt` minted ONLY when `ReleaseChecker::certify`
+    /// succeeds under pinned release custody (`None` on dev/unpinned/single-kernel runs or
+    /// when deserialized from untrusted JSON — readers MUST parse `release_receipt` as
+    /// `UntrustedReceipt` and revalidate via `UntrustedReceipt::revalidate_against`).
+    #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub release_receipt: Option<ReleaseReceipt>,
 }
 
 // ============================================================================
@@ -5111,6 +5117,7 @@ pub fn run_verify_linked_pcc_with_profile(
         authenticated_base_olean_pins,
         independent_kernel_recheck,
         release_receipt_blake3,
+        release_receipt,
         compiled_release_olean,
     ) = if args.independent_kernel && semantics_pinned && callee_store_pinned {
         if let CustodyMode::PinnedRelease(pinned_tc) =
@@ -5164,8 +5171,10 @@ pub fn run_verify_linked_pcc_with_profile(
                 nanoda_sha256: evidence.nanoda_sha256().to_string(),
             };
             let compiled_olean = evidence.compiled_module_olean().clone();
+            let release_trust_model = release_receipt.trust_model().to_string();
+            let release_receipt_b3 = release_receipt.receipt_blake3().to_string();
             (
-                release_receipt.trust_model().to_string(),
+                release_trust_model,
                 evidence.stmt_blake3().to_string(),
                 expected_stack,
                 evidence.lean_ms(),
@@ -5173,7 +5182,8 @@ pub fn run_verify_linked_pcc_with_profile(
                 pins.clone(),
                 Some(pins),
                 Some(ind_report),
-                Some(release_receipt.receipt_blake3().to_string()),
+                Some(release_receipt_b3),
+                Some(release_receipt),
                 Some(compiled_olean),
             )
         } else {
@@ -5361,6 +5371,7 @@ pub fn run_verify_linked_pcc_with_profile(
                 base_olean_pins,
                 authenticated_base_olean_pins,
                 Some(ind_report),
+                None,
                 None,
                 None,
             )
@@ -5557,6 +5568,7 @@ pub fn run_verify_linked_pcc_with_profile(
             independent_kernel_recheck,
             None,
             None,
+            None,
         )
     };
 
@@ -5572,6 +5584,7 @@ pub fn run_verify_linked_pcc_with_profile(
     if args.register_store.is_some()
         && (trust_model != RELEASE_TRUST_MODEL
             || release_receipt_blake3.is_none()
+            || release_receipt.is_none()
             || !is_pinned_release_lean_trust(&args.trust, Some(&verified_tc.lean_binary_sha256)))
     {
         return Err(PccElfError::new(
@@ -5718,6 +5731,7 @@ pub fn run_verify_linked_pcc_with_profile(
         registered_lean_module,
         store_index_blake3,
         release_receipt_blake3,
+        release_receipt,
     })
 }
 

@@ -36,10 +36,10 @@ import path from "node:path";
 import { blake3Bytes, blake3Domain, bytesToHex } from "../tools/noble-spec-dossier/blake3.mjs";
 import { computeAbiId, computeContractId, computeSpecId } from "../tools/noble-spec-dossier/dossier.mjs";
 import {
-  NVME_BEHAVIORAL_SPEC_INPUT,
-  NVME_PORTABLE_CONTRACT_INPUT,
-  NVME_X86_64_SYSV_PVH_ABI_INPUT,
-} from "../tools/noble-spec-dossier/freeze-r5-nvme-dossier.mjs";
+  NVME_V2_BEHAVIORAL_SPEC_INPUT,
+  NVME_V2_PORTABLE_CONTRACT_INPUT,
+  NVME_V2_X86_64_SYSV_PVH_ABI_INPUT,
+} from "../tools/noble-spec-dossier/freeze-r5-nvme-dossier-v2.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const CHECK_ONLY = process.argv.includes("--check-only");
@@ -52,15 +52,15 @@ const OLEAN_DIR =
 const LEDGER_RELPATH = "docs/vault/06-generated-release-claim-ledger.adoc";
 const LEDGER_PATH = path.join(REPO_ROOT, LEDGER_RELPATH);
 const FROZEN_NVME_DOSSIER_RELPATH =
-  "tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v1.json";
+  "tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v2.json";
 const FROZEN_NVME_DOSSIER_SCRIPT_RELPATH =
-  "tools/noble-spec-dossier/freeze-r5-nvme-dossier.mjs";
+  "tools/noble-spec-dossier/freeze-r5-nvme-dossier-v2.mjs";
 
 const FROZEN_NVME_IDENTITY = {
-  dossierBlake3: "90efe30d7c83d23bfd952059240320a6eb98b66b9b5a6c55d66e591ee8049526",
-  specId: "00a0a4f9f7812163d8037568f686ef099b65e3f2082eec9c5ebe87ca5a41d5a6",
-  contractId: "a360713388340f4134c51dd40824d62c57648668c7e58bbc2695fdc1bb476791",
-  abiId: "a84a686892c507cdbd1c5f256e318a4f75613f274993d87237db077774aadabe",
+  dossierBlake3: "cbb80cca9347b220a33606cfdf9390f16c19405f34b5699667fc465fd5a2d1e8",
+  specId: "c6ddf13168995553b55ae51849b2ed0fefacbdfde633349144968942e61e3d5d",
+  contractId: "47fca442e661624dec3463cad5589734e4177e0ce73fccc0d32692d0b2361b01",
+  abiId: "e9c879bbe3bf1d63deaa09833150caff745ad702b8083b63b2db3401d2106fae",
 };
 
 const CLAIM_RECORD_DOMAIN = "noble-claim-record/v2";
@@ -269,7 +269,7 @@ function renderLedgerAdoc({
     "NOTE: This ledger is generated deterministically by `scripts/verify-release-claims.mjs`",
     "via the compiled `noble-lower` and `noble-pcc` binaries (`verify-release-profile`,",
     "`verify-static-pvh-entry`, and `check-claim-registry`) and verified read-only against",
-    "the independently frozen Dual-Spec Dossier (`tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v1.json`).",
+    "the independently frozen Dual-Spec Dossier (`tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v2.json`).",
     "JSON-loaded `ClaimRegistry` entries are strictly `declarative-display-only` and NEVER",
     "mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate with",
     "`bun scripts/verify-release-claims.mjs` and verify in CI with",
@@ -330,6 +330,7 @@ function verifyBehavioralIdentityVectors(nxNvme, p2bGpu) {
   const frozenDossierCheck = JSON.parse(dossierCheckRes.stdout);
   assert.equal(frozenDossierCheck.status, "ok");
   assert.equal(frozenDossierCheck.mode, "check-only");
+  assert.equal(frozenDossierCheck.version, "v2");
   assert.equal(frozenDossierCheck.dossier_blake3, FROZEN_NVME_IDENTITY.dossierBlake3);
   assert.equal(frozenDossierCheck.spec_id, FROZEN_NVME_IDENTITY.specId);
   assert.equal(frozenDossierCheck.contract_id, FROZEN_NVME_IDENTITY.contractId);
@@ -337,6 +338,7 @@ function verifyBehavioralIdentityVectors(nxNvme, p2bGpu) {
   assert.equal(frozenDossierCheck.mutation_kill_rate, 1);
 
   const frozenArtifact = readReceipt(FROZEN_NVME_DOSSIER_RELPATH);
+  assert.equal(frozenArtifact.schema, "noble-frozen-spec-dossier-artifact/v2");
   assert.equal(frozenArtifact.dossier.frozen, true);
   assert.equal(frozenArtifact.dossier.dossier_blake3, FROZEN_NVME_IDENTITY.dossierBlake3);
   assert.equal(frozenArtifact.dossier.identity.spec_id, FROZEN_NVME_IDENTITY.specId);
@@ -347,14 +349,14 @@ function verifyBehavioralIdentityVectors(nxNvme, p2bGpu) {
   );
 
   // 0B: Canonical JS 4-layer derivation invariance vectors (mirroring Rust `pcc_report.rs`)
-  const nvmeSpec = computeSpecId(NVME_BEHAVIORAL_SPEC_INPUT);
+  const nvmeSpec = computeSpecId(NVME_V2_BEHAVIORAL_SPEC_INPUT);
   const nvmeContract = computeContractId({
     spec_id: nvmeSpec.spec_id,
-    ...NVME_PORTABLE_CONTRACT_INPUT,
+    ...NVME_V2_PORTABLE_CONTRACT_INPUT,
   });
   const nvmeAbi = computeAbiId({
     contract_id: nvmeContract.contract_id,
-    ...NVME_X86_64_SYSV_PVH_ABI_INPUT,
+    ...NVME_V2_X86_64_SYSV_PVH_ABI_INPUT,
   });
   assert.equal(nvmeSpec.spec_id, FROZEN_NVME_IDENTITY.specId);
   assert.equal(nvmeContract.contract_id, FROZEN_NVME_IDENTITY.contractId);
@@ -370,12 +372,12 @@ function verifyBehavioralIdentityVectors(nxNvme, p2bGpu) {
   // Vector 2: Capability/rights change mutates `contract_id` & `abi_id`, leaving `spec_id` unchanged
   const nvmeExtraCapContract = computeContractId({
     spec_id: nvmeSpec.spec_id,
-    ...NVME_PORTABLE_CONTRACT_INPUT,
-    capabilities: [...NVME_PORTABLE_CONTRACT_INPUT.capabilities, "nvme.queue.mmio_doorbell"],
+    ...NVME_V2_PORTABLE_CONTRACT_INPUT,
+    capabilities: [...NVME_V2_PORTABLE_CONTRACT_INPUT.capabilities, "nvme.queue.mmio_doorbell"],
   });
   const nvmeExtraCapAbi = computeAbiId({
     contract_id: nvmeExtraCapContract.contract_id,
-    ...NVME_X86_64_SYSV_PVH_ABI_INPUT,
+    ...NVME_V2_X86_64_SYSV_PVH_ABI_INPUT,
   });
   assert.equal(nvmeExtraCapContract.spec_id, nvmeSpec.spec_id);
   assert.notEqual(nvmeExtraCapContract.contract_id, nvmeContract.contract_id);
@@ -384,15 +386,15 @@ function verifyBehavioralIdentityVectors(nxNvme, p2bGpu) {
   // Vector 3: `max_stack_bytes` / `target` change mutates `abi_id` only (`spec_id` & `contract_id` unchanged)
   const nvmeAltStackAbi = computeAbiId({
     contract_id: nvmeContract.contract_id,
-    ...NVME_X86_64_SYSV_PVH_ABI_INPUT,
-    max_stack_bytes: NVME_X86_64_SYSV_PVH_ABI_INPUT.max_stack_bytes + 128,
+    ...NVME_V2_X86_64_SYSV_PVH_ABI_INPUT,
+    max_stack_bytes: NVME_V2_X86_64_SYSV_PVH_ABI_INPUT.max_stack_bytes + 128,
   });
   assert.equal(nvmeAltStackAbi.contract_id, nvmeContract.contract_id);
   assert.notEqual(nvmeAltStackAbi.abi_id, nvmeAbi.abi_id);
 
   const nvmeArm64Abi = computeAbiId({
     contract_id: nvmeContract.contract_id,
-    ...NVME_X86_64_SYSV_PVH_ABI_INPUT,
+    ...NVME_V2_X86_64_SYSV_PVH_ABI_INPUT,
     target: "aarch64-aapcs-pvh",
   });
   assert.equal(nvmeArm64Abi.contract_id, nvmeContract.contract_id);

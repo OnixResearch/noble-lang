@@ -1607,10 +1607,16 @@ pub struct VerifyLeafPccReceipt {
     /// `--write-leaf-manifest` + `--expected-leaf-manifest-blake3` was supplied (`R35 P1-2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_manifest_blake3: Option<String>,
-    /// Canonical `ReleaseReceipt::receipt_blake3()` minted ONLY when `evaluate_release_gate`
-    /// succeeds under pinned dual-kernel release custody (`None` on dev/unpinned/single-kernel runs).
+    /// Canonical `ReleaseReceipt::receipt_blake3()` minted ONLY when `ReleaseChecker::certify`
+    /// succeeds under pinned triple-kernel release custody (`None` on dev/unpinned/single-kernel runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_receipt_blake3: Option<String>,
+    /// Full v2 triple-kernel `ReleaseReceipt` minted ONLY when `ReleaseChecker::certify`
+    /// succeeds under pinned release custody (`None` on dev/unpinned/single-kernel runs or
+    /// when deserialized from untrusted JSON — readers MUST parse `release_receipt` as
+    /// `UntrustedReceipt` and revalidate via `UntrustedReceipt::revalidate_against`).
+    #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub release_receipt: Option<ReleaseReceipt>,
 }
 
 // ============================================================================
@@ -3785,6 +3791,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         authenticated_base_olean_pins,
         independent_kernel_recheck,
         release_receipt_blake3,
+        release_receipt,
         release_certified,
     ) = if args.independent_kernel && semantics_pinned {
         if let CustodyMode::PinnedRelease(pinned_tc) =
@@ -3831,15 +3838,18 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
                 leanexport_sha256: evidence.leanexport_sha256().to_string(),
                 nanoda_sha256: evidence.nanoda_sha256().to_string(),
             };
+            let release_trust_model = release_receipt.trust_model().to_string();
+            let release_receipt_b3 = release_receipt.receipt_blake3().to_string();
             (
-                release_receipt.trust_model().to_string(),
+                release_trust_model,
                 evidence.stmt_blake3().to_string(),
                 evidence.lean_ms(),
                 evidence.axioms().to_vec(),
                 pins.clone(),
                 Some(pins),
                 Some(ind_report),
-                Some(release_receipt.receipt_blake3().to_string()),
+                Some(release_receipt_b3),
+                Some(release_receipt),
                 true,
             )
         } else {
@@ -3978,6 +3988,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
                 base_olean_pins,
                 authenticated_base_olean_pins,
                 Some(ind_report),
+                None,
                 None,
                 false,
             )
@@ -4125,6 +4136,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
             authenticated_base_olean_pins,
             independent_kernel_recheck,
             None,
+            None,
             false,
         )
     };
@@ -4150,6 +4162,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         };
         let strict_ind_ok = release_certified
             && release_receipt_blake3.is_some()
+            && release_receipt.is_some()
             && trust_model == RELEASE_TRUST_MODEL;
         let export_blake3 = if strict_ind_ok {
             independent_kernel_recheck
@@ -4202,6 +4215,7 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         independent_kernel_recheck,
         leaf_manifest_blake3,
         release_receipt_blake3,
+        release_receipt,
     };
 
     if let Some(ref out_path) = args.out_path {
@@ -5892,6 +5906,7 @@ mod tests {
             independent_kernel_recheck: None,
             leaf_manifest_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         };
 
         // 1. Atomic temp+fsync+rename replaces destination directory entry WITHOUT modifying a

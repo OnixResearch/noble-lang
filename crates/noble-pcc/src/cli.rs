@@ -1888,6 +1888,7 @@ mod tests {
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         };
 
         let tmp_dir = std::env::temp_dir().join(format!(

@@ -60,7 +60,9 @@ use crate::pcc_mem::{
     PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3, PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
 };
 use crate::pcc_report::{
-    validate_non_placeholder_digest, PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3,
+    build_v2_release_receipt_check, parse_optional_untrusted_release_receipt,
+    validate_non_placeholder_digest, validate_v2_release_receipt_against_outer,
+    OwnedV2ReleaseReceiptCheck, PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3,
     REQUIRED_NANODA_STACK_BYTES,
 };
 use crate::pcc_store_world::{
@@ -69,6 +71,8 @@ use crate::pcc_store_world::{
     PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
 };
 use crate::refinement_store::ProofScope;
+use crate::release::check::{decode_hex_32, Subject};
+use crate::release::custody::{ApprovedSourceClosure, RELEASE_TRUST_MODEL};
 
 pub const LINKSET_SCHEMA: &str = "noble-linkset/v1";
 pub const LINKSET_HASH_DOMAIN: &str = "noble-linkset/v1";
@@ -719,6 +723,8 @@ struct VerifiedReceiptCore {
     tier: VerifyTier,
     verified: bool,
     independent_kernel_recheck: bool,
+    #[serde(skip)]
+    v2_release_receipt_validated: bool,
     trust_model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     proved_stack_bound: Option<u64>,
@@ -1538,6 +1544,7 @@ fn derive_in_process_node_identity(
         tier,
         verified: _,
         independent_kernel_recheck: _,
+        v2_release_receipt_validated: _,
         trust_model: _,
         proved_stack_bound,
         proved_step_bound,
@@ -2517,12 +2524,13 @@ struct ReceiptTrustCheck<'a> {
     semantics_pinned: bool,
     semantics_blake3: &'a str,
     ind_recheck: Option<IndKernelProvenance<'a>>,
+    v2_release_receipt: Option<&'a OwnedV2ReleaseReceiptCheck>,
     require_independent_kernel: bool,
 }
 
 fn verify_receipt_trust_and_independent_kernel(
     check: ReceiptTrustCheck<'_>,
-) -> Result<bool, LinksetError> {
+) -> Result<(bool, bool), LinksetError> {
     let ReceiptTrustCheck {
         receipt_kind,
         fn_name,
@@ -2531,6 +2539,7 @@ fn verify_receipt_trust_and_independent_kernel(
         semantics_pinned,
         semantics_blake3,
         ind_recheck,
+        v2_release_receipt,
         require_independent_kernel,
     } = check;
     if lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256 {
@@ -2551,6 +2560,7 @@ fn verify_receipt_trust_and_independent_kernel(
     }
 
     let mut ind_verified = false;
+    let mut v2_validated = false;
     if let Some(ind) = ind_recheck {
         let IndKernelProvenance {
             nanoda_passed,
@@ -2612,15 +2622,50 @@ fn verify_receipt_trust_and_independent_kernel(
                 ),
             ));
         }
-        if trust_model != PCC_TRUST_MODEL_DUAL_KERNEL {
-            return Err(LinksetError::new(
-                E_LINKSET_UNVERIFIED_RECEIPT,
-                format!(
-                    "{receipt_kind} receipt for `{fn_name}` has non-release trust_model `{trust_model}` (expected `{PCC_TRUST_MODEL_DUAL_KERNEL}`)"
-                ),
-            ));
+        if let Some(v2) = v2_release_receipt {
+            let validated = validate_v2_release_receipt_against_outer(
+                receipt_kind,
+                fn_name,
+                trust_model,
+                export_blake3,
+                axioms,
+                v2,
+            )
+            .map_err(|e| {
+                LinksetError::new(
+                    E_LINKSET_UNVERIFIED_RECEIPT,
+                    format!("{}: {}", e.code, e.message),
+                )
+            })?;
+            if validated.con_ron_declarations_checked() == 0 {
+                return Err(LinksetError::new(
+                    E_LINKSET_UNVERIFIED_RECEIPT,
+                    format!(
+                        "{receipt_kind} receipt for `{fn_name}` v2 release_receipt reports 0 con-ron declarations checked"
+                    ),
+                ));
+            }
+            ind_verified = true;
+            v2_validated = true;
+        } else {
+            // Strictly dual-only for legacy v1 records without a v2 `release_receipt`!
+            if trust_model != PCC_TRUST_MODEL_DUAL_KERNEL {
+                return Err(LinksetError::new(
+                    E_LINKSET_UNVERIFIED_RECEIPT,
+                    format!(
+                        "{receipt_kind} receipt for `{fn_name}` has non-release trust_model `{trust_model}` (legacy dual-kernel record requires `{PCC_TRUST_MODEL_DUAL_KERNEL}`)"
+                    ),
+                ));
+            }
+            ind_verified = true;
         }
-        ind_verified = true;
+    } else if v2_release_receipt.is_some() {
+        return Err(LinksetError::new(
+            E_LINKSET_UNVERIFIED_RECEIPT,
+            format!(
+                "{receipt_kind} receipt for `{fn_name}` carries v2 release_receipt without independent_kernel_recheck"
+            ),
+        ));
     }
 
     if require_independent_kernel {
@@ -2628,7 +2673,7 @@ fn verify_receipt_trust_and_independent_kernel(
             return Err(LinksetError::new(
                 E_LINKSET_UNVERIFIED_RECEIPT,
                 format!(
-                    "{receipt_kind} receipt for `{fn_name}` lacks required verified independent_kernel_recheck (`{PCC_TRUST_MODEL_DUAL_KERNEL}`)"
+                    "{receipt_kind} receipt for `{fn_name}` lacks required verified independent_kernel_recheck (`{PCC_TRUST_MODEL_DUAL_KERNEL}` or validated v2 `{RELEASE_TRUST_MODEL}`)"
                 ),
             ));
         }
@@ -2641,7 +2686,7 @@ fn verify_receipt_trust_and_independent_kernel(
         ));
     }
 
-    Ok(ind_verified)
+    Ok((ind_verified, v2_validated))
 }
 
 fn is_pinned_mem_semantics(proof_mode: ProofMode, semantics_blake3: &str) -> bool {
@@ -2835,6 +2880,7 @@ struct ParsedVerifiedPccReceipt {
     semantics_blake3: String,
     trust_model: String,
     independent_kernel_recheck: bool,
+    v2_release_receipt_validated: bool,
     proved_stack_bound: Option<u64>,
     proved_step_bound: Option<u64>,
     proved_caller_step_bound: Option<u64>,
@@ -3219,29 +3265,91 @@ fn verify_pcc_receipt_value(
                 &format!("linked PCC receipt for `{}`", receipt.fn_name),
             )?;
 
-            let ind_ok = verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
-                receipt_kind: "linked PCC",
-                fn_name: &receipt.fn_name,
-                trust_model: &receipt.trust_model,
-                lean_binary_sha256: &receipt.lean_binary_sha256,
-                semantics_pinned: receipt.semantics_blake3 == PINNED_CALL_LINK_SEMANTICS_BLAKE3,
-                semantics_blake3: &receipt.semantics_blake3,
-                ind_recheck: receipt
-                    .independent_kernel_recheck
-                    .as_ref()
-                    .map(|ind| IndKernelProvenance {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }),
-                require_independent_kernel,
+            let untrusted_v2 = parse_optional_untrusted_release_receipt(
+                val.get("release_receipt").cloned(),
+                receipt.release_receipt_blake3.as_deref(),
+                "linked PCC",
+                &receipt.fn_name,
+            )
+            .map_err(|e| {
+                LinksetError::new(
+                    E_LINKSET_UNVERIFIED_RECEIPT,
+                    format!("{}: {}", e.code, e.message),
+                )
             })?;
+            let v2_release_check = match untrusted_v2 {
+                Some(untrusted) => {
+                    let v2_bytes =
+                        hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
+                            LinksetError::new(
+                                E_LINKSET_UNVERIFIED_RECEIPT,
+                                format!("invalid verified_linked_text_hex in linked receipt: {e}"),
+                            )
+                        })?;
+                    let ssa_b3 = decode_hex_32(&receipt.ssa_blake3, "ssa_blake3").map_err(|e| {
+                        LinksetError::new(
+                            E_LINKSET_UNVERIFIED_RECEIPT,
+                            format!("{}: {}", e.code, e.message),
+                        )
+                    })?;
+                    let stmt_b3 =
+                        decode_hex_32(&receipt.stmt_blake3, "stmt_blake3").map_err(|e| {
+                            LinksetError::new(
+                                E_LINKSET_UNVERIFIED_RECEIPT,
+                                format!("{}: {}", e.code, e.message),
+                            )
+                        })?;
+                    let elf_text_blake3 = *blake3::hash(&v2_bytes).as_bytes();
+                    Some(
+                        build_v2_release_receipt_check(
+                            untrusted,
+                            receipt.release_receipt_blake3.clone(),
+                            receipt.axioms.clone(),
+                            ApprovedSourceClosure::Linked,
+                            Subject::Linked {
+                                fn_name: receipt.fn_name.clone(),
+                                ssa_blake3: ssa_b3,
+                                elf_text_blake3,
+                                stmt_blake3: stmt_b3,
+                                callee_count: receipt.callees.len(),
+                            },
+                        )
+                        .map_err(|e| {
+                            LinksetError::new(
+                                E_LINKSET_UNVERIFIED_RECEIPT,
+                                format!("{}: {}", e.code, e.message),
+                            )
+                        })?,
+                    )
+                }
+                None => None,
+            };
+
+            let (ind_ok, v2_validated) =
+                verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
+                    receipt_kind: "linked PCC",
+                    fn_name: &receipt.fn_name,
+                    trust_model: &receipt.trust_model,
+                    lean_binary_sha256: &receipt.lean_binary_sha256,
+                    semantics_pinned: receipt.semantics_blake3 == PINNED_CALL_LINK_SEMANTICS_BLAKE3,
+                    semantics_blake3: &receipt.semantics_blake3,
+                    ind_recheck: receipt
+                        .independent_kernel_recheck
+                        .as_ref()
+                        .map(|ind| IndKernelProvenance {
+                            nanoda_passed: ind.nanoda_passed,
+                            leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                            nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                            nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                            export_blake3: &ind.export_blake3,
+                            leanexport_sha256: &ind.leanexport_sha256,
+                            nanoda_sha256: &ind.nanoda_sha256,
+                            leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                            axioms: &ind.axioms,
+                        }),
+                    v2_release_receipt: v2_release_check.as_ref(),
+                    require_independent_kernel,
+                })?;
 
             let code_bytes = hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
                 LinksetError::new(
@@ -3400,6 +3508,7 @@ fn verify_pcc_receipt_value(
                 semantics_blake3: receipt.semantics_blake3,
                 trust_model: receipt.trust_model,
                 independent_kernel_recheck: ind_ok,
+                v2_release_receipt_validated: v2_validated,
                 proved_stack_bound: Some(receipt.static_stack_bound_bytes as u64),
                 proved_step_bound,
                 proved_caller_step_bound,
@@ -3441,29 +3550,96 @@ fn verify_pcc_receipt_value(
                 &format!("StoreWorld PCC receipt for `{}`", receipt.fn_name),
             )?;
 
-            let ind_ok = verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
-                receipt_kind: "StoreWorld PCC",
-                fn_name: &receipt.fn_name,
-                trust_model: &receipt.trust_model,
-                lean_binary_sha256: &receipt.lean_binary_sha256,
-                semantics_pinned: receipt.semantics_blake3 == PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
-                semantics_blake3: &receipt.semantics_blake3,
-                ind_recheck: receipt
-                    .independent_kernel_recheck
-                    .as_ref()
-                    .map(|ind| IndKernelProvenance {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }),
-                require_independent_kernel,
+            let untrusted_v2 = parse_optional_untrusted_release_receipt(
+                val.get("release_receipt").cloned(),
+                receipt.release_receipt_blake3.as_deref(),
+                "StoreWorld PCC",
+                &receipt.fn_name,
+            )
+            .map_err(|e| {
+                LinksetError::new(
+                    E_LINKSET_UNVERIFIED_RECEIPT,
+                    format!("{}: {}", e.code, e.message),
+                )
             })?;
+            let v2_release_check = match untrusted_v2 {
+                Some(untrusted) => {
+                    let v2_bytes =
+                        hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
+                            LinksetError::new(
+                                E_LINKSET_UNVERIFIED_RECEIPT,
+                                format!(
+                                    "invalid verified_linked_text_hex in StoreWorld receipt: {e}"
+                                ),
+                            )
+                        })?;
+                    let ssa_b3 = match receipt.ssa_blake3.as_deref() {
+                        Some(h) => decode_hex_32(h, "ssa_blake3").map_err(|e| {
+                            LinksetError::new(
+                                E_LINKSET_UNVERIFIED_RECEIPT,
+                                format!("{}: {}", e.code, e.message),
+                            )
+                        })?,
+                        None => [0u8; 32],
+                    };
+                    let stmt_b3 =
+                        decode_hex_32(&receipt.stmt_blake3, "stmt_blake3").map_err(|e| {
+                            LinksetError::new(
+                                E_LINKSET_UNVERIFIED_RECEIPT,
+                                format!("{}: {}", e.code, e.message),
+                            )
+                        })?;
+                    let elf_text_blake3 = *blake3::hash(&v2_bytes).as_bytes();
+                    Some(
+                        build_v2_release_receipt_check(
+                            untrusted,
+                            receipt.release_receipt_blake3.clone(),
+                            receipt.axioms.clone(),
+                            ApprovedSourceClosure::StoreWorld,
+                            Subject::StoreWorld {
+                                fn_name: receipt.fn_name.clone(),
+                                ssa_blake3: ssa_b3,
+                                elf_text_blake3,
+                                stmt_blake3: stmt_b3,
+                            },
+                        )
+                        .map_err(|e| {
+                            LinksetError::new(
+                                E_LINKSET_UNVERIFIED_RECEIPT,
+                                format!("{}: {}", e.code, e.message),
+                            )
+                        })?,
+                    )
+                }
+                None => None,
+            };
+
+            let (ind_ok, v2_validated) =
+                verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
+                    receipt_kind: "StoreWorld PCC",
+                    fn_name: &receipt.fn_name,
+                    trust_model: &receipt.trust_model,
+                    lean_binary_sha256: &receipt.lean_binary_sha256,
+                    semantics_pinned: receipt.semantics_blake3
+                        == PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+                    semantics_blake3: &receipt.semantics_blake3,
+                    ind_recheck: receipt
+                        .independent_kernel_recheck
+                        .as_ref()
+                        .map(|ind| IndKernelProvenance {
+                            nanoda_passed: ind.nanoda_passed,
+                            leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                            nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                            nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                            export_blake3: &ind.export_blake3,
+                            leanexport_sha256: &ind.leanexport_sha256,
+                            nanoda_sha256: &ind.nanoda_sha256,
+                            leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                            axioms: &ind.axioms,
+                        }),
+                    v2_release_receipt: v2_release_check.as_ref(),
+                    require_independent_kernel,
+                })?;
 
             let code_bytes = hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
                 LinksetError::new(
@@ -3600,6 +3776,7 @@ fn verify_pcc_receipt_value(
                 semantics_blake3: receipt.semantics_blake3,
                 trust_model: receipt.trust_model,
                 independent_kernel_recheck: ind_ok,
+                v2_release_receipt_validated: v2_validated,
                 proved_stack_bound: Some(receipt.static_stack_bound_bytes as u64),
                 proved_step_bound: None,
                 proved_caller_step_bound: None,
@@ -3659,32 +3836,92 @@ fn verify_pcc_receipt_value(
                 &format!("leaf PCC receipt for `{}`", receipt.fn_name),
             )?;
 
-            let ind_ok = verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
-                receipt_kind: "leaf PCC",
-                fn_name: &receipt.fn_name,
-                trust_model: &receipt.trust_model,
-                lean_binary_sha256: &receipt.lean_binary_sha256,
-                semantics_pinned: is_pinned_leaf_semantics(
-                    &receipt.leaf_name,
-                    &receipt.semantics_blake3,
-                ),
-                semantics_blake3: &receipt.semantics_blake3,
-                ind_recheck: receipt
-                    .independent_kernel_recheck
-                    .as_ref()
-                    .map(|ind| IndKernelProvenance {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }),
-                require_independent_kernel,
+            let untrusted_v2 = parse_optional_untrusted_release_receipt(
+                val.get("release_receipt").cloned(),
+                receipt.release_receipt_blake3.as_deref(),
+                "leaf PCC",
+                &receipt.fn_name,
+            )
+            .map_err(|e| {
+                LinksetError::new(
+                    E_LINKSET_UNVERIFIED_RECEIPT,
+                    format!("{}: {}", e.code, e.message),
+                )
             })?;
+            let v2_release_check = match untrusted_v2 {
+                Some(untrusted) => {
+                    let v2_bytes = hex_to_bytes(&receipt.text_bytes_hex).map_err(|e| {
+                        LinksetError::new(
+                            E_LINKSET_UNVERIFIED_RECEIPT,
+                            format!("invalid text_bytes_hex in leaf receipt: {e}"),
+                        )
+                    })?;
+                    let ssa_b3 = decode_hex_32(&receipt.ssa_blake3, "ssa_blake3").map_err(|e| {
+                        LinksetError::new(
+                            E_LINKSET_UNVERIFIED_RECEIPT,
+                            format!("{}: {}", e.code, e.message),
+                        )
+                    })?;
+                    let stmt_b3 =
+                        decode_hex_32(&receipt.stmt_blake3, "stmt_blake3").map_err(|e| {
+                            LinksetError::new(
+                                E_LINKSET_UNVERIFIED_RECEIPT,
+                                format!("{}: {}", e.code, e.message),
+                            )
+                        })?;
+                    let elf_text_blake3 = *blake3::hash(&v2_bytes).as_bytes();
+                    Some(
+                        build_v2_release_receipt_check(
+                            untrusted,
+                            receipt.release_receipt_blake3.clone(),
+                            receipt.axioms.clone(),
+                            ApprovedSourceClosure::Leaf(leaf),
+                            Subject::Leaf {
+                                fn_name: receipt.fn_name.clone(),
+                                ssa_blake3: ssa_b3,
+                                elf_text_blake3,
+                                stmt_blake3: stmt_b3,
+                            },
+                        )
+                        .map_err(|e| {
+                            LinksetError::new(
+                                E_LINKSET_UNVERIFIED_RECEIPT,
+                                format!("{}: {}", e.code, e.message),
+                            )
+                        })?,
+                    )
+                }
+                None => None,
+            };
+
+            let (ind_ok, v2_validated) =
+                verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
+                    receipt_kind: "leaf PCC",
+                    fn_name: &receipt.fn_name,
+                    trust_model: &receipt.trust_model,
+                    lean_binary_sha256: &receipt.lean_binary_sha256,
+                    semantics_pinned: is_pinned_leaf_semantics(
+                        &receipt.leaf_name,
+                        &receipt.semantics_blake3,
+                    ),
+                    semantics_blake3: &receipt.semantics_blake3,
+                    ind_recheck: receipt
+                        .independent_kernel_recheck
+                        .as_ref()
+                        .map(|ind| IndKernelProvenance {
+                            nanoda_passed: ind.nanoda_passed,
+                            leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                            nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                            nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                            export_blake3: &ind.export_blake3,
+                            leanexport_sha256: &ind.leanexport_sha256,
+                            nanoda_sha256: &ind.nanoda_sha256,
+                            leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                            axioms: &ind.axioms,
+                        }),
+                    v2_release_receipt: v2_release_check.as_ref(),
+                    require_independent_kernel,
+                })?;
 
             // Canonical leaf length, byte-identity, vaddr span, stack bound, SSA spec digest,
             // and consumer-rendered Lean statement digest checks (matching `pcc_leaf.rs` &
@@ -3821,6 +4058,7 @@ fn verify_pcc_receipt_value(
                 semantics_blake3: receipt.semantics_blake3,
                 trust_model: receipt.trust_model,
                 independent_kernel_recheck: ind_ok,
+                v2_release_receipt_validated: v2_validated,
                 proved_stack_bound: Some(leaf.static_stack_bound_bytes()),
                 proved_step_bound: None,
                 proved_caller_step_bound: None,
@@ -3872,32 +4110,34 @@ fn verify_pcc_receipt_value(
                 &format!("mem PCC receipt for `{}`", receipt.fn_name),
             )?;
 
-            let ind_ok = verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
-                receipt_kind: "mem PCC",
-                fn_name: &receipt.fn_name,
-                trust_model: &receipt.trust_model,
-                lean_binary_sha256: &receipt.lean_binary_sha256,
-                semantics_pinned: is_pinned_mem_semantics(
-                    receipt.proof_mode,
-                    &receipt.semantics_blake3,
-                ),
-                semantics_blake3: &receipt.semantics_blake3,
-                ind_recheck: receipt
-                    .independent_kernel_recheck
-                    .as_ref()
-                    .map(|ind| IndKernelProvenance {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }),
-                require_independent_kernel,
-            })?;
+            let (ind_ok, v2_validated) =
+                verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
+                    receipt_kind: "mem PCC",
+                    fn_name: &receipt.fn_name,
+                    trust_model: &receipt.trust_model,
+                    lean_binary_sha256: &receipt.lean_binary_sha256,
+                    semantics_pinned: is_pinned_mem_semantics(
+                        receipt.proof_mode,
+                        &receipt.semantics_blake3,
+                    ),
+                    semantics_blake3: &receipt.semantics_blake3,
+                    ind_recheck: receipt
+                        .independent_kernel_recheck
+                        .as_ref()
+                        .map(|ind| IndKernelProvenance {
+                            nanoda_passed: ind.nanoda_passed,
+                            leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
+                            nanoda_declarations_checked: ind.nanoda_declarations_checked,
+                            nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
+                            export_blake3: &ind.export_blake3,
+                            leanexport_sha256: &ind.leanexport_sha256,
+                            nanoda_sha256: &ind.nanoda_sha256,
+                            leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
+                            axioms: &ind.axioms,
+                        }),
+                    v2_release_receipt: None,
+                    require_independent_kernel,
+                })?;
 
             let code_bytes = hex_to_bytes(&receipt.verified_text_bytes_hex).map_err(|e| {
                 LinksetError::new(
@@ -3980,6 +4220,7 @@ fn verify_pcc_receipt_value(
                 semantics_blake3: receipt.semantics_blake3,
                 trust_model: receipt.trust_model,
                 independent_kernel_recheck: ind_ok,
+                v2_release_receipt_validated: v2_validated,
                 // Balanced RSP on return in `X86_64MemSem` does NOT prove peak stack usage.
                 proved_stack_bound: None,
                 proved_step_bound,
@@ -4119,6 +4360,7 @@ fn verify_pcc_receipt_value_with_binding_origin(
         semantics_blake3: verified_semantics_blake3,
         trust_model: verified_trust_model,
         independent_kernel_recheck: verified_ind_recheck,
+        v2_release_receipt_validated: verified_v2_release_receipt,
         proved_stack_bound,
         proved_step_bound,
         proved_caller_step_bound,
@@ -4267,6 +4509,7 @@ fn verify_pcc_receipt_value_with_binding_origin(
         tier,
         verified: true,
         independent_kernel_recheck: verified_ind_recheck,
+        v2_release_receipt_validated: verified_v2_release_receipt,
         trust_model: verified_trust_model,
         proved_stack_bound,
         proved_step_bound,
@@ -4995,6 +5238,7 @@ fn check_locked_with_verified_cores_inner(
             tier: rec_tier,
             verified: rec_verified,
             independent_kernel_recheck: rec_ind_recheck,
+            v2_release_receipt_validated: rec_v2_release_receipt_validated,
             trust_model: rec_trust_model,
             proved_stack_bound: rec_proved_stack_bound,
             proved_step_bound: rec_proved_step_bound,
@@ -5038,13 +5282,15 @@ fn check_locked_with_verified_cores_inner(
                 ),
             ));
         }
-        if require_independent_kernel
-            && (!*rec_ind_recheck || rec_trust_model != PCC_TRUST_MODEL_DUAL_KERNEL)
-        {
+        let provenance_matches_trust_model = (*rec_v2_release_receipt_validated
+            && rec_trust_model == RELEASE_TRUST_MODEL)
+            || (!*rec_v2_release_receipt_validated
+                && rec_trust_model == PCC_TRUST_MODEL_DUAL_KERNEL);
+        if require_independent_kernel && (!*rec_ind_recheck || !provenance_matches_trust_model) {
             return Err(LinksetError::new(
                 E_LINKSET_RECEIPT_MISMATCH,
                 format!(
-                    "PCC receipt for node `{}` lacks required dual-kernel provenance (`{PCC_TRUST_MODEL_DUAL_KERNEL}`)",
+                    "PCC receipt for node `{}` lacks required independent-kernel provenance (`{PCC_TRUST_MODEL_DUAL_KERNEL}` or validated v2 `{RELEASE_TRUST_MODEL}`)",
                     node.impl_id
                 ),
             ));
@@ -5585,6 +5831,7 @@ fn check_policy_verified_cores(
             tier,
             verified: _,
             independent_kernel_recheck: _,
+            v2_release_receipt_validated: _,
             trust_model: _,
             proved_stack_bound: _,
             proved_step_bound: _,
@@ -7331,6 +7578,7 @@ mod tests {
             registered_lean_module: None,
             store_index_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         }
     }
 
@@ -7618,6 +7866,7 @@ mod tests {
             }),
             leaf_manifest_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         }
     }
 
@@ -8116,6 +8365,7 @@ mod tests {
             }),
             leaf_manifest_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         };
         let fake_json = serde_json::to_string(&fake_receipt).expect("serialize fake leaf receipt");
         let binding = NodeReceiptBinding {
@@ -8342,6 +8592,7 @@ mod tests {
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         };
         let sw_json = serde_json::to_string(&sw_receipt).expect("serialize sw receipt");
         let mut sw_binding = NodeReceiptBinding {
@@ -9683,6 +9934,7 @@ mod tests {
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         };
         let sw_val = serde_json::to_value(&sw_receipt).expect("sw value");
 
@@ -11853,6 +12105,7 @@ mod tests {
                     builtin_manifest_blake3: None,
             base_cert_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
                 }
             };
 
@@ -13094,6 +13347,7 @@ mod tests {
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         };
 
         // 1. `ssa:` program with `ssa_blake3: None` MUST fail closed with `E_LINKSET_MISSING_SSA_BLAKE3`.
@@ -13360,6 +13614,7 @@ mod tests {
                 registered_lean_module: None,
                 store_index_blake3: None,
                 release_receipt_blake3: None,
+                release_receipt: None,
             }
         };
 
@@ -13526,6 +13781,7 @@ mod tests {
                 builtin_manifest_blake3: None,
             base_cert_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
             }
         };
 
@@ -13637,6 +13893,7 @@ mod tests {
             registered_lean_module: None,
             store_index_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         };
 
         let mk_sw = |subranges: Vec<CodeBodySubrange>| VerifyStoreWorldPccReceipt {
@@ -13712,6 +13969,7 @@ mod tests {
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         };
 
         let valid_sub = vec![
@@ -13913,6 +14171,7 @@ mod tests {
                 registered_lean_module: None,
                 store_index_blake3: None,
                 release_receipt_blake3: None,
+                release_receipt: None,
             }
         };
 
@@ -14001,6 +14260,7 @@ mod tests {
                 builtin_manifest_blake3: None,
             base_cert_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
             }
         };
 
@@ -14230,6 +14490,7 @@ mod tests {
                 builtin_manifest_blake3: None,
                 base_cert_blake3: None,
                 release_receipt_blake3: None,
+                release_receipt: None,
             }
         };
 
@@ -14855,5 +15116,474 @@ mod tests {
         )
         .expect_err("detached RxRange from another LoaderImage must fail closed");
         assert_eq!(err_det.code, E_GRAPH_IMAGE_BINDING_MISMATCH);
+    }
+
+    #[test]
+    fn s1_linkset_v2_release_receipt_leaf_linked_store_world_acceptance_and_negative_controls() {
+        use crate::pcc_report::{
+            build_v2_release_receipt_json_for_test, recompute_v2_release_receipt_blake3_for_test,
+        };
+
+        let make_leaf_node = |impl_id: &str, code: &[u8], stack: u64, step: Option<u64>, rank: u64| {
+            let code_b3 = blake3::hash(code).to_hex().to_string();
+            LinkNode {
+                impl_id: impl_id.to_string(),
+                spec_id: None,
+                contract_id: blake3_domain("noble-s1-contract/v1", impl_id.as_bytes()),
+                abi_id: blake3_domain("noble-s1-abi/v1", impl_id.as_bytes()),
+                artifact_blake3: Some(code_b3),
+                receipt_blake3: None,
+                target_fabric: TargetFabric::X86_64,
+                tier: VerifyTier::T1NativeBytes,
+                isa_required: vec![],
+                checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+                max_stack_bytes: stack,
+                live_stack_bytes: stack,
+                clobbers: vec![],
+                step_grade: step,
+                caps: vec![],
+                oom_success_region: OomSuccessRegion::default(),
+                repr_id: None,
+                repr_descriptor: None,
+                rx_pages: vec![rank],
+                rx_bytes: code.len() as u64,
+                arena_bytes: 0,
+                rank,
+                callee_assumptions: vec![],
+            }
+        };
+
+        let verify_strict_bundle =
+            |node: &LinkNode, code: &[u8], receipt_val: serde_json::Value| {
+                let schema = receipt_val["schema"]
+                    .as_str()
+                    .expect("receipt schema")
+                    .to_string();
+                let bundle = make_bundle_from_receipt_json(node, code, &schema, receipt_val);
+                let expected_env = bundle.receipt_envelope_blake3.clone();
+                let commitment = trusted_commitment_for_bundle(&bundle);
+                let bundle_json = serde_json::to_string(&bundle).expect("serialize bundle");
+                NodeReceiptAttestation::verify_from_trusted_commitment_bundle_json(
+                    &bundle_json,
+                    &expected_env,
+                    &commitment,
+                    true,
+                )
+            };
+
+        // -----------------------------------------------------------------
+        // 1. Leaf v2 triple-kernel receipt + exhaustive negative controls
+        // -----------------------------------------------------------------
+        let fnv_code = hex_to_bytes(FNV1A_TEXT_HEX).expect("fnv1a bytes");
+        let leaf_node = make_leaf_node("impl_s1_v2_leaf", &fnv_code, 0, None, 0);
+        let base_leaf = make_canonical_leaf_receipt(LeafKernel::Fnv1aHashU8, &fnv_code);
+        let leaf_exp = base_leaf
+            .independent_kernel_recheck
+            .as_ref()
+            .unwrap()
+            .export_blake3
+            .clone();
+        let leaf_subject = Subject::Leaf {
+            fn_name: base_leaf.fn_name.clone(),
+            ssa_blake3: decode_hex_32(&base_leaf.ssa_blake3, "ssa").unwrap(),
+            elf_text_blake3: *blake3::hash(&fnv_code).as_bytes(),
+            stmt_blake3: decode_hex_32(&base_leaf.stmt_blake3, "stmt").unwrap(),
+        };
+        let (leaf_v2_json, leaf_v2_b3) = build_v2_release_receipt_json_for_test(
+            ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),
+            &leaf_subject,
+            &leaf_exp,
+            &base_leaf.axioms,
+        );
+
+        let mut leaf_v2_val = serde_json::to_value(&base_leaf).unwrap();
+        leaf_v2_val["trust_model"] = json!(RELEASE_TRUST_MODEL);
+        leaf_v2_val["release_receipt_blake3"] = json!(leaf_v2_b3.clone());
+        leaf_v2_val["release_receipt"] = leaf_v2_json;
+
+        let leaf_v2_att = verify_strict_bundle(&leaf_node, &fnv_code, leaf_v2_val.clone())
+            .expect("valid v2 leaf receipt MUST pass linkset strict verification");
+        assert_eq!(leaf_v2_att.trust_model(), RELEASE_TRUST_MODEL);
+
+        // Legacy v1 dual-kernel leaf receipt still passes!
+        let leaf_v1_att = verify_strict_bundle(
+            &leaf_node,
+            &fnv_code,
+            serde_json::to_value(&base_leaf).unwrap(),
+        )
+        .expect("legacy v1 dual-kernel leaf receipt MUST still pass");
+        assert_eq!(leaf_v1_att.trust_model(), PCC_TRUST_MODEL_DUAL_KERNEL);
+
+        // Negative controls on Leaf v2 receipt:
+        // (a) Forged v1-only claiming RELEASE_TRUST_MODEL without release_receipt
+        let mut forged_v1 = serde_json::to_value(&base_leaf).unwrap();
+        forged_v1["trust_model"] = json!(RELEASE_TRUST_MODEL);
+        let err = verify_strict_bundle(&leaf_node, &fnv_code, forged_v1)
+            .expect_err("v1-only leaf claiming RELEASE_TRUST_MODEL without release_receipt MUST fail");
+        assert_eq!(err.code, E_LINKSET_UNVERIFIED_RECEIPT);
+
+        // (b) Dangling release_receipt_blake3 with missing or null release_receipt
+        for null_mode in [false, true] {
+            let mut dangling = serde_json::to_value(&base_leaf).unwrap();
+            dangling["release_receipt_blake3"] = json!(leaf_v2_b3.clone());
+            if null_mode {
+                dangling["release_receipt"] = serde_json::Value::Null;
+            }
+            let err = verify_strict_bundle(&leaf_node, &fnv_code, dangling)
+                .expect_err("dangling release_receipt_blake3 MUST fail");
+            assert_eq!(err.code, E_LINKSET_UNVERIFIED_RECEIPT);
+            assert!(err.message.contains("E_PCC_RELEASE_RECEIPT_MISSING"));
+        }
+
+        // (c) Mismatched / missing outer release_receipt_blake3
+        for bad_outer in [None, Some("aa".repeat(32))] {
+            let mut mutated = leaf_v2_val.clone();
+            match bad_outer {
+                Some(h) => mutated["release_receipt_blake3"] = json!(h),
+                None => {
+                    mutated.as_object_mut().unwrap().remove("release_receipt_blake3");
+                }
+            }
+            let err = verify_strict_bundle(&leaf_node, &fnv_code, mutated)
+                .expect_err("mismatched/missing outer release_receipt_blake3 MUST fail");
+            assert!(err.message.contains("E_PCC_RELEASE_RECEIPT_DIGEST_MISMATCH"));
+        }
+
+        // (d) Tampered field inside release_receipt without recomputing digest
+        let mut tampered = leaf_v2_val.clone();
+        tampered["release_receipt"]["con_ron_declarations_checked"] = json!(777);
+        let err = verify_strict_bundle(&leaf_node, &fnv_code, tampered)
+            .expect_err("tampered release_receipt MUST fail digest check");
+        assert!(err.message.contains("E_RELEASE_RECEIPT_TAMPERED"));
+
+        // (e) Unpinned con_ron_sha256 with recomputed digest + matching outer hash
+        let mut bad_conron = leaf_v2_val.clone();
+        bad_conron["release_receipt"]["con_ron_sha256"] = json!("55".repeat(32));
+        let b3 = recompute_v2_release_receipt_blake3_for_test(&mut bad_conron["release_receipt"]);
+        bad_conron["release_receipt_blake3"] = json!(b3);
+        let err = verify_strict_bundle(&leaf_node, &fnv_code, bad_conron)
+            .expect_err("unpinned con_ron_sha256 MUST fail");
+        assert!(err.message.contains("E_RELEASE_RECEIPT_TOOLCHAIN_PIN"));
+
+        // (f) con_ron_declarations_checked == 0 with recomputed digest
+        let mut zero_conron = leaf_v2_val.clone();
+        zero_conron["release_receipt"]["con_ron_declarations_checked"] = json!(0);
+        let b3 = recompute_v2_release_receipt_blake3_for_test(&mut zero_conron["release_receipt"]);
+        zero_conron["release_receipt_blake3"] = json!(b3);
+        let err = verify_strict_bundle(&leaf_node, &fnv_code, zero_conron)
+            .expect_err("con_ron_declarations_checked == 0 MUST fail");
+        assert!(err.message.contains("E_RELEASE_RECEIPT_CON_RON_DECLS"));
+
+        // (g) Wrong claim_id / artifact_blake3 / subject_kind / source_closure_blake3 / export_blake3 / axioms
+        for (field, bad_val, expected_substr) in [
+            ("claim_id", json!("66".repeat(32)), "E_RELEASE_RECEIPT_CLAIM_MISMATCH"),
+            ("artifact_blake3", json!("77".repeat(32)), "E_RELEASE_RECEIPT_ARTIFACT_MISMATCH"),
+            ("subject_kind", json!("linked"), "E_RELEASE_RECEIPT_SUBJECT_KIND"),
+            (
+                "source_closure_blake3",
+                json!(ApprovedSourceClosure::Linked.pinned_source_closure_blake3()),
+                "E_RELEASE_RECEIPT_SOURCE_CLOSURE_MISMATCH",
+            ),
+            ("export_blake3", json!("88".repeat(32)), "E_PCC_RELEASE_RECEIPT_EXPORT_MISMATCH"),
+            ("axioms", json!(["propext"]), "E_PCC_RELEASE_RECEIPT_AXIOM_MISMATCH"),
+        ] {
+            let mut mutated = leaf_v2_val.clone();
+            mutated["release_receipt"][field] = bad_val;
+            let b3 = recompute_v2_release_receipt_blake3_for_test(&mut mutated["release_receipt"]);
+            mutated["release_receipt_blake3"] = json!(b3);
+            let err = verify_strict_bundle(&leaf_node, &fnv_code, mutated)
+                .expect_err(&format!("mutated release_receipt.{field} MUST fail in linkset"));
+            assert!(
+                err.message.contains(expected_substr),
+                "expected `{expected_substr}` in `{}` for field `{field}`",
+                err.message
+            );
+        }
+
+        // (h) Mismatched top-level receipt.axioms
+        let mut bad_top_ax = leaf_v2_val.clone();
+        bad_top_ax["axioms"] = json!(["propext"]);
+        let err = verify_strict_bundle(&leaf_node, &fnv_code, bad_top_ax)
+            .expect_err("mismatched outer receipt.axioms MUST fail");
+        assert!(err.message.contains("E_PCC_RELEASE_RECEIPT_AXIOM_MISMATCH"));
+
+        // (i) Valid v2 release_receipt with legacy dual trust_model
+        let mut bad_tm = leaf_v2_val.clone();
+        bad_tm["trust_model"] = json!(PCC_TRUST_MODEL_DUAL_KERNEL);
+        let err = verify_strict_bundle(&leaf_node, &fnv_code, bad_tm)
+            .expect_err("v2 release_receipt with dual trust_model MUST fail");
+        assert!(err.message.contains("E_RELEASE_RECEIPT_TRUST_MODEL"));
+
+        // (j) Valid v2 release_receipt with independent_kernel_recheck = None
+        let mut no_ind = leaf_v2_val.clone();
+        no_ind["independent_kernel_recheck"] = serde_json::Value::Null;
+        let err = verify_strict_bundle(&leaf_node, &fnv_code, no_ind)
+            .expect_err("v2 release_receipt without independent_kernel_recheck MUST fail");
+        assert_eq!(err.code, E_LINKSET_UNVERIFIED_RECEIPT);
+
+        // (k) Smuggled extra field inside release_receipt (`deny_unknown_fields`)
+        let mut smuggled = leaf_v2_val.clone();
+        smuggled["release_receipt"]["extra_field"] = json!("evil");
+        let err = verify_strict_bundle(&leaf_node, &fnv_code, smuggled)
+            .expect_err("unknown extra field inside release_receipt MUST fail");
+        assert!(err.message.contains("E_PCC_INVALID_RELEASE_RECEIPT"));
+
+        // -----------------------------------------------------------------
+        // 2. Linked v2 triple-kernel receipt + forged v1-only rejection
+        // -----------------------------------------------------------------
+        let linked_code = [0x48u8, 0x89, 0xF8, 0xC3];
+        let linked_node = make_leaf_node("impl_s1_v2_linked", &linked_code, 32, Some(12), 1);
+        let base_linked = make_genuine_linked_pcc_receipt_with_callees(
+            "s1_linked_fn",
+            &linked_code,
+            32,
+            Some(12),
+            vec![],
+        );
+        let linked_exp = base_linked
+            .independent_kernel_recheck
+            .as_ref()
+            .unwrap()
+            .export_blake3
+            .clone();
+        let linked_subject = Subject::Linked {
+            fn_name: base_linked.fn_name.clone(),
+            ssa_blake3: decode_hex_32(&base_linked.ssa_blake3, "ssa").unwrap(),
+            elf_text_blake3: *blake3::hash(&linked_code).as_bytes(),
+            stmt_blake3: decode_hex_32(&base_linked.stmt_blake3, "stmt").unwrap(),
+            callee_count: 0,
+        };
+        let (linked_v2_json, linked_v2_b3) = build_v2_release_receipt_json_for_test(
+            ApprovedSourceClosure::Linked,
+            &linked_subject,
+            &linked_exp,
+            &base_linked.axioms,
+        );
+        let mut forged_linked = serde_json::to_value(&base_linked).unwrap();
+        forged_linked["trust_model"] = json!(RELEASE_TRUST_MODEL);
+        verify_strict_bundle(&linked_node, &linked_code, forged_linked)
+            .expect_err("forged v1-only linked receipt claiming RELEASE_TRUST_MODEL MUST fail");
+
+        let mut linked_v2_val = serde_json::to_value(&base_linked).unwrap();
+        linked_v2_val["trust_model"] = json!(RELEASE_TRUST_MODEL);
+        linked_v2_val["release_receipt_blake3"] = json!(linked_v2_b3);
+        linked_v2_val["release_receipt"] = linked_v2_json;
+        let linked_v2_att = verify_strict_bundle(&linked_node, &linked_code, linked_v2_val)
+            .expect("valid v2 linked receipt MUST pass linkset strict verification");
+        assert_eq!(linked_v2_att.trust_model(), RELEASE_TRUST_MODEL);
+
+        // -----------------------------------------------------------------
+        // 3. StoreWorld v2 triple-kernel receipts (both built-in and `ssa:*`)
+        // -----------------------------------------------------------------
+        let sw_code = [0x53u8, 0x48, 0x83, 0xec, 0x60, 0x48, 0x83, 0xc4, 0x60, 0x5b, 0xc3, 0x90];
+        let sw_axioms = vec!["propext".to_string(), "Quot.sound".to_string()];
+        let sw_exp = blake3_domain("noble-test-sw-v2-exp/v1", &sw_code);
+
+        for (tag, program, fn_name, ssa_opt) in [
+            ("impl_s1_v2_sw_builtin", "wire_echo_be", "wire_echo_be", None),
+            (
+                "impl_s1_v2_sw_ssa",
+                "ssa:custom_sw",
+                "custom_sw",
+                Some(blake3_domain("noble-test-sw-ssa/v1", b"custom_sw")),
+            ),
+        ] {
+            let sw_node = make_leaf_node(tag, &sw_code, 104, None, 2);
+            let sw_stmt = blake3_domain("noble-test-sw-stmt/v1", tag.as_bytes());
+            let sw_receipt = VerifyStoreWorldPccReceipt {
+                schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+                status: "verified".to_string(),
+                verified: true,
+                trust_model: RELEASE_TRUST_MODEL.to_string(),
+                program: program.to_string(),
+                fn_name: fn_name.to_string(),
+                ssa_blake3: ssa_opt.clone(),
+                stmt_blake3: sw_stmt.clone(),
+                semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+                elf_blake3: blake3_domain("noble-test-sw-elf/v1", tag.as_bytes()),
+                extraction_mode: Some(
+                    crate::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
+                ),
+                caller_len: sw_code.len(),
+                linked_text_len: sw_code.len(),
+                frame_bytes: 96,
+                static_stack_bound_bytes: 104,
+                linked_text_blake3: hash_pcc_text_bytes(&sw_code),
+                raw_linked_text_blake3: blake3::hash(&sw_code).to_hex().to_string(),
+                verified_linked_text_hex: noble_ssa::pcc_ssa::bytes_to_hex(&sw_code),
+                vaddr_start: 0x20_1000,
+                vaddr_end: 0x20_1000 + sw_code.len() as u64,
+                callees: vec![],
+                call_sites: vec![],
+                transitive_isa_required: vec![],
+                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                lean_ms: 55,
+                axioms: sw_axioms.clone(),
+                inclusive_resource_verified: true,
+                entry_pre_nonvacuous_verified: true,
+                base_olean_pins: BTreeMap::new(),
+                authenticated_base_olean_pins: None,
+                independent_kernel_recheck: Some(
+                    crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                        nanoda_passed: true,
+                        nanoda_ms: 40,
+                        nanoda_declarations_checked: 120,
+                        nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                        leanexport_ms: 10,
+                        exported_bytes: 8192,
+                        export_blake3: sw_exp.clone(),
+                        export_format_version: "3.1.2".to_string(),
+                        axioms: sw_axioms.clone(),
+                        leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                        nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                        leanchecker_paranoid_passed: true,
+                        leanchecker_paranoid_ms: 120,
+                        leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256
+                            .to_string(),
+                        exported_theorem_roots: vec![],
+                    },
+                ),
+                builtin_manifest_blake3: None,
+                base_cert_blake3: None,
+                release_receipt_blake3: None,
+                release_receipt: None,
+            };
+
+            // Forged v1-only StoreWorld claiming RELEASE_TRUST_MODEL without release_receipt -> MUST fail!
+            verify_strict_bundle(
+                &sw_node,
+                &sw_code,
+                serde_json::to_value(&sw_receipt).unwrap(),
+            )
+            .expect_err("forged v1-only StoreWorld receipt claiming RELEASE_TRUST_MODEL MUST fail");
+
+            let ssa_b3 = match ssa_opt.as_deref() {
+                Some(h) => decode_hex_32(h, "ssa").unwrap(),
+                None => [0u8; 32],
+            };
+            let sw_subject = Subject::StoreWorld {
+                fn_name: fn_name.to_string(),
+                ssa_blake3: ssa_b3,
+                elf_text_blake3: *blake3::hash(&sw_code).as_bytes(),
+                stmt_blake3: decode_hex_32(&sw_stmt, "stmt").unwrap(),
+            };
+            let (sw_v2_json, sw_v2_b3) = build_v2_release_receipt_json_for_test(
+                ApprovedSourceClosure::StoreWorld,
+                &sw_subject,
+                &sw_exp,
+                &sw_axioms,
+            );
+            let mut sw_v2_val = serde_json::to_value(&sw_receipt).unwrap();
+            sw_v2_val["release_receipt_blake3"] = json!(sw_v2_b3);
+            sw_v2_val["release_receipt"] = sw_v2_json;
+            let sw_v2_att = verify_strict_bundle(&sw_node, &sw_code, sw_v2_val)
+                .expect("valid v2 StoreWorld receipt MUST pass linkset strict verification");
+            assert_eq!(sw_v2_att.trust_model(), RELEASE_TRUST_MODEL);
+
+            let mut single_manifest = LinksetManifest {
+                schema: LINKSET_SCHEMA.to_string(),
+                root_idx: 0,
+                nodes: vec![sw_node],
+                edges: vec![],
+                rx_page_budget: 4,
+                rx_page_size: Some(4096),
+                rx_byte_budget: Some(16384),
+                heap_budget: 0,
+                max_instances: 1,
+                root_max_stack_bytes: Some(1024),
+                state_token_aliases: vec![],
+                linkset_blake3: None,
+            };
+            single_manifest.linkset_blake3 = Some(compute_linkset_blake3(&single_manifest));
+            let admitted = admit_linkset_with_receipts(
+                &single_manifest,
+                &default_policy(),
+                &[sw_v2_att],
+                true,
+            )
+            .expect("admit_linkset_with_receipts MUST admit valid v2 StoreWorld receipt");
+            assert!(admitted.admitted);
+        }
+
+        // -----------------------------------------------------------------
+        // 4. VerifyMemPccReceipt remains strictly dual-only (rejects RELEASE_TRUST_MODEL)
+        // -----------------------------------------------------------------
+        let mem_code = [0x48u8, 0x31, 0xC0, 0xC3];
+        let mem_node = make_leaf_node("impl_s1_mem_dual_only", &mem_code, 0, Some(8), 3);
+        let mut mem_rec = make_mem_pcc_receipt(
+            "mem_dual_only",
+            &mem_code,
+            ProofMode::Bounded,
+            ProofScope::LoopFree,
+            8,
+            false,
+            false,
+        );
+        mem_rec.trust_model = RELEASE_TRUST_MODEL.to_string();
+        verify_strict_bundle(
+            &mem_node,
+            &mem_code,
+            serde_json::to_value(&mem_rec).unwrap(),
+        )
+        .expect_err("VerifyMemPccReceipt MUST stay strictly dual-only and reject RELEASE_TRUST_MODEL");
+
+        // -----------------------------------------------------------------
+        // 5. Full linkset admission succeeds for both v2 triple-kernel and legacy v1 nodes!
+        // -----------------------------------------------------------------
+        let mut v2_leaf_manifest = LinksetManifest {
+            schema: LINKSET_SCHEMA.to_string(),
+            root_idx: 0,
+            nodes: vec![leaf_node.clone()],
+            edges: vec![],
+            rx_page_budget: 4,
+            rx_page_size: Some(4096),
+            rx_byte_budget: Some(16384),
+            heap_budget: 0,
+            max_instances: 1,
+            root_max_stack_bytes: Some(1024),
+            state_token_aliases: vec![],
+            linkset_blake3: None,
+        };
+        v2_leaf_manifest.linkset_blake3 = Some(compute_linkset_blake3(&v2_leaf_manifest));
+        let admitted_v2 = admit_linkset_with_receipts(
+            &v2_leaf_manifest,
+            &default_policy(),
+            &[leaf_v2_att],
+            true,
+        )
+        .expect("v2 leaf receipt MUST admit cleanly");
+        assert!(admitted_v2.admitted);
+        let admitted_v1 = admit_linkset_with_receipts(
+            &v2_leaf_manifest,
+            &default_policy(),
+            &[leaf_v1_att],
+            true,
+        )
+        .expect("legacy v1 leaf receipt MUST still admit cleanly");
+        assert!(admitted_v1.admitted);
+
+        let mut v2_linked_manifest = LinksetManifest {
+            schema: LINKSET_SCHEMA.to_string(),
+            root_idx: 0,
+            nodes: vec![linked_node],
+            edges: vec![],
+            rx_page_budget: 4,
+            rx_page_size: Some(4096),
+            rx_byte_budget: Some(16384),
+            heap_budget: 0,
+            max_instances: 1,
+            root_max_stack_bytes: Some(1024),
+            state_token_aliases: vec![],
+            linkset_blake3: None,
+        };
+        v2_linked_manifest.linkset_blake3 = Some(compute_linkset_blake3(&v2_linked_manifest));
+        let admitted_linked = admit_linkset_with_receipts(
+            &v2_linked_manifest,
+            &default_policy(),
+            &[linked_v2_att],
+            true,
+        )
+        .expect("v2 linked receipt MUST admit cleanly");
+        assert!(admitted_linked.admitted);
     }
 }

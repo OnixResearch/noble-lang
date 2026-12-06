@@ -1544,10 +1544,16 @@ pub struct VerifyStoreWorldPccReceipt {
     /// Always `None` on full-paranoid or uncached runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_cert_blake3: Option<String>,
-    /// Canonical `ReleaseReceipt::receipt_blake3()` minted ONLY when `evaluate_release_gate`
-    /// succeeds under pinned dual-kernel release custody (`None` on dev/unpinned/single-kernel runs).
+    /// Canonical `ReleaseReceipt::receipt_blake3()` minted ONLY when `ReleaseChecker::certify`
+    /// succeeds under pinned triple-kernel release custody (`None` on dev/unpinned/single-kernel runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_receipt_blake3: Option<String>,
+    /// Full v2 triple-kernel `ReleaseReceipt` minted ONLY when `ReleaseChecker::certify`
+    /// succeeds under pinned release custody (`None` on dev/unpinned/single-kernel runs or
+    /// when deserialized from untrusted JSON — readers MUST parse `release_receipt` as
+    /// `UntrustedReceipt` and revalidate via `UntrustedReceipt::revalidate_against`).
+    #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub release_receipt: Option<ReleaseReceipt>,
 }
 
 /// Metadata emitted when `verify-store-world-pcc --register-store` atomically publishes a
@@ -7375,6 +7381,7 @@ pub fn run_verify_store_world_pcc_with_registration(
         independent_kernel_recheck,
         base_cert_blake3,
         release_receipt_blake3,
+        release_receipt,
         compiled_release_olean,
         release_certified,
     ) = if args.independent_kernel
@@ -7456,8 +7463,10 @@ pub fn run_verify_store_world_pcc_with_registration(
                 exported_theorem_roots: evidence.verified_theorems().to_vec(),
             };
             let compiled_olean = evidence.compiled_module_olean().clone();
+            let release_trust_model = release_receipt.trust_model().to_string();
+            let release_receipt_b3 = release_receipt.receipt_blake3().to_string();
             (
-                release_receipt.trust_model().to_string(),
+                release_trust_model,
                 evidence.stmt_blake3().to_string(),
                 evidence.lean_ms(),
                 evidence.axioms().to_vec(),
@@ -7465,7 +7474,8 @@ pub fn run_verify_store_world_pcc_with_registration(
                 Some(pins),
                 Some(ind_report),
                 None,
-                Some(release_receipt.receipt_blake3().to_string()),
+                Some(release_receipt_b3),
+                Some(release_receipt),
                 Some(compiled_olean),
                 true,
             )
@@ -7664,6 +7674,7 @@ pub fn run_verify_store_world_pcc_with_registration(
                 base_olean_pins,
                 authenticated_base_olean_pins,
                 Some(ind_report),
+                None,
                 None,
                 None,
                 None,
@@ -7907,6 +7918,7 @@ pub fn run_verify_store_world_pcc_with_registration(
             base_cert_b3,
             None,
             None,
+            None,
             false,
         )
     };
@@ -7916,6 +7928,7 @@ pub fn run_verify_store_world_pcc_with_registration(
     let registered_receipt = if let Some(ref reg_store_path) = args.register_store {
         if !release_certified
             || release_receipt_blake3.is_none()
+            || release_receipt.is_none()
             || trust_model != RELEASE_TRUST_MODEL
             || verified_toolchain.lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256
             || semantics_blake3 != PINNED_STORE_WORLD_SEMANTICS_BLAKE3
@@ -8010,6 +8023,7 @@ pub fn run_verify_store_world_pcc_with_registration(
         )?;
         let strict_ind_ok = release_certified
             && release_receipt_blake3.is_some()
+            && release_receipt.is_some()
             && trust_model == RELEASE_TRUST_MODEL;
         let export_blake3 = if strict_ind_ok {
             independent_kernel_recheck
@@ -8095,6 +8109,7 @@ pub fn run_verify_store_world_pcc_with_registration(
             builtin_manifest_blake3,
             base_cert_blake3,
             release_receipt_blake3,
+            release_receipt,
         },
         registered_receipt,
     ))
@@ -10366,6 +10381,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         };
         let receipt_json = serde_json::to_string(&receipt).unwrap();
         let report = crate::pcc_report::build_coverage_report_with_authority(
@@ -10694,6 +10710,7 @@ fn wire_echo_be(buf.u8 %a, %b: i64) -> i64 {
             builtin_manifest_blake3: None,
             base_cert_blake3: None,
             release_receipt_blake3: None,
+            release_receipt: None,
         };
         let receipt_json = serde_json::to_string(&receipt).unwrap();
         let report = crate::pcc_report::build_coverage_report_with_authority(
