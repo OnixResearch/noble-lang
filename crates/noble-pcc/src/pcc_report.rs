@@ -44,6 +44,9 @@ use noble_pcc_core::pvh_pt_audit::{
     R5_BOOT_ENTRY, R5_GPU_LEN, R5_GPU_VADDR, R5_GUARD_VADDR, R5_NVME_LEN, R5_NVME_VADDR,
     R5_PML4_VADDR, R5_RX_PAGE_COUNT,
 };
+use noble_ssa::identity::{
+    compute_abi_id, compute_contract_id, compute_spec_id, AbiInput, ContractInput,
+};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
     hex_to_bytes, parse_strict_json_object, validate_strict_json_object_rows, Blake3Hex,
@@ -59,10 +62,10 @@ use crate::claim_registry::{
     ClaimKind, ClaimKindCounts, ClaimProvenance, ClaimRecord, ClaimRegistry,
 };
 use crate::loader_image::{
-    AdmittedEntry, AdmittedOsImage, ConnectedEvidenceIdentity, LoaderImage, ProfileEntry,
-    ReplayedKernelClaim, StaticPvh, StaticPvhProfileContract,
-    E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE, E_PROFILE_MISSING_CONNECTED_OBLIGATION,
-    E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED,
+    AdmittedEntry, AdmittedOsImage, CandidatePinPolicy, ConnectedEvidenceIdentity, LoaderImage,
+    ProfileEntry, ReplayedKernelClaim, StaticPvh, StaticPvhProfileContract,
+    E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+    E_PROFILE_MISSING_CONNECTED_OBLIGATION, E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED,
 };
 
 use crate::pcc_elf::{
@@ -7750,6 +7753,30 @@ pub const R5_GPU_ARTIFACT_BLAKE3: &str =
 pub const R5_GPU_SPEC_SHA256: &str =
     "a1f730c3540369ccaa0c9f7c91cc0163818cf71c490ad30eb1b0c3a9b2db1ddb";
 
+/// Independently frozen Dual-Spec Dossier BLAKE3 (`tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v1.json`).
+pub const R5_NVME_FROZEN_DOSSIER_BLAKE3: &str =
+    "90efe30d7c83d23bfd952059240320a6eb98b66b9b5a6c55d66e591ee8049526";
+
+/// Independently frozen Layer 1 behavioral `spec_id` (`noble-spec/v1`) for `os_nvme_queue_exec`.
+/// Target-, ISA-, stack-, and candidate-SSA-agnostic.
+pub const R5_NVME_FROZEN_SPEC_ID: &str =
+    "00a0a4f9f7812163d8037568f686ef099b65e3f2082eec9c5ebe87ca5a41d5a6";
+
+/// Independently frozen Layer 2 portable `contract_id` (`noble-contract/v1`) for `os_nvme_queue_exec`.
+/// Zero candidate SSA hash and zero target/stack leakage.
+pub const R5_NVME_FROZEN_CONTRACT_ID: &str =
+    "a360713388340f4134c51dd40824d62c57648668c7e58bbc2695fdc1bb476791";
+
+/// Independently frozen Layer 3 target `abi_id` (`noble-abi/v1`) for `os_nvme_queue_exec`
+/// (`x86_64-sysv-pvh`, `sysv_amd64_storeworld_4arg`, `max_stack_bytes = 856`).
+pub const R5_NVME_FROZEN_ABI_ID: &str =
+    "a84a686892c507cdbd1c5f256e318a4f75613f274993d87237db077774aadabe";
+
+/// Exact static stack bound (bytes) for `os_gpu_compositor_exec` (`r4-gpu-display-receipt.json`).
+/// Note: full GPU behavioral Dual-Spec Dossier is deferred until GPU connected `evalStoreWorldProg`
+/// proof work begins.
+pub const R5_GPU_STATIC_STACK_BOUND_BYTES: usize = 872;
+
 /// Exact total mapped executable RX bytes of the R5-HW static PVH image (`15 * 4096 = 61,440 B`).
 pub const R5_HW_TOTAL_RX_BYTES: u64 = R5_RX_PAGE_COUNT * PAGE_SIZE;
 
@@ -7769,9 +7796,214 @@ fn decode_const_hex_32(hex: &str) -> [u8; 32] {
         .expect("compiled-in BLAKE3 digest must be exactly 32 bytes")
 }
 
-fn domain_blake3_32(domain: &str, payload: &str) -> [u8; 32] {
-    let hex = blake3_domain(domain, payload.as_bytes());
-    decode_const_hex_32(&hex)
+/// Decoupled 3-layer behavioral identity derived via `noble_ssa::identity`
+/// (`noble-spec/v1`, `noble-contract/v1`, `noble-abi/v1`) — strictly free of candidate SSA or
+/// machine-byte hashes at Layers 1–3.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedBehavioralIdentity {
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub spec_canonical_json: String,
+    pub contract_canonical_json: String,
+    pub abi_canonical_json: String,
+}
+
+fn derive_r5_nvme_behavioral_identity_with(
+    capabilities: Vec<String>,
+    target: &str,
+    max_stack_bytes: u64,
+) -> DerivedBehavioralIdentity {
+    // Layer 1: Pure behavioral spec AST matching `tools/noble-spec-dossier/freeze-r5-nvme-dossier.mjs`
+    // bit-for-bit (ZERO candidate SSA hash, ZERO target/ABI/stack fields).
+    let pure_spec_ast = serde_json::json!({
+        "entry_symbol": "os_nvme_queue_exec",
+        "queue_size": 16,
+        "sq_entry_bytes": 64,
+        "cq_entry_bytes": 16,
+        "ops": {
+            "submit_cmd": {
+                "op_code": 1,
+                "valid_opcodes": [0, 1, 2],
+                "required_nsid": 1,
+                "nlb_range": [1, 8],
+                "prp1_align_bytes": 4096,
+                "overflow_free_lba_check": "slba <= max_lba && nlb <= max_lba - slba",
+                "full_condition": "(submitted - completed) >= 16",
+                "full_error": -97,
+                "bad_cmd_error": -95,
+                "accept_return": 0,
+                "sq_tail_update": "(sq_tail + 1) & 15",
+                "cid_rule": "submitted & 0xFFFF",
+            },
+            "poll_cq": {
+                "op_code": 2,
+                "phase_mismatch_return": 1,
+                "phase_match_ok_return": 0,
+                "phase_match_error_status_return": -96,
+                "cq_head_update": "(cq_head + 1) & 15",
+                "cq_phase_update": "cq_phase ^ (((cq_head + 1) & 15) == 0 ? 1 : 0)",
+                "completed_update": "completed + 1",
+            },
+        },
+        "invariants": [
+            "invalid_qsize_or_bad_cmd_mutates_zero_state",
+            "full_sq_returns_neg97_and_mutates_zero_state",
+            "valid_submit_writes_exact_64b_sqe_and_advances_sq_tail_mod16_and_submitted",
+            "poll_phase_mismatch_returns_1_and_mutates_zero_state",
+            "poll_phase_match_advances_cq_head_mod16_flips_phase_on_wrap_and_increments_completed_even_on_error_status_neg96",
+        ],
+    });
+    let spec_layer = compute_spec_id(&pure_spec_ast, "noble-nvme-queue-behavioral-sem/v1")
+        .expect("compiled-in NVMe behavioral spec must canonicalize");
+
+    // Layer 2: Portable behavioral contract (ZERO candidate SSA hash, ZERO target/stack leakage).
+    let contract_layer = compute_contract_id(&ContractInput {
+        spec_id: spec_layer.spec_id.clone(),
+        types: serde_json::json!({
+            "entry_symbol": "os_nvme_queue_exec",
+            "params": [
+                { "index": 0, "name": "nvme", "kind": "buf.u8", "min_bytes": 4096, "access": "writable_ram" },
+                { "index": 1, "name": "io", "kind": "buf.u8", "min_bytes": 64, "access": "writable_ram" },
+                { "index": 2, "name": "op", "kind": "i64" },
+                { "index": 3, "name": "arg", "kind": "i64" },
+            ],
+            "ret": "i64",
+        }),
+        ownership: serde_json::json!({
+            "disjoint_buffers": [["nvme", "io"]],
+            "frame_preserved_outside": ["nvme[0..4096)", "io[0..64)"],
+            "memory_effect": "ram_only",
+        }),
+        capabilities,
+        sparse_grades: serde_json::json!({
+            "termination": "total_bounded_step",
+            "mmio_direct": "forbidden",
+        }),
+        oom_success_region: serde_json::json!("no_dynamic_allocation"),
+    })
+    .expect("compiled-in NVMe portable contract must canonicalize");
+
+    // Layer 3: Target ABI & stack ceiling bound strictly here (NOT in spec_id or contract_id).
+    let abi_layer = compute_abi_id(&AbiInput {
+        contract_id: contract_layer.contract_id.clone(),
+        target: target.to_string(),
+        calling_conv: "sysv_amd64_storeworld_4arg".to_string(),
+        max_stack_bytes,
+        allowed_clobbers: vec![
+            "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+    })
+    .expect("compiled-in NVMe target ABI must canonicalize");
+
+    DerivedBehavioralIdentity {
+        spec_id: decode_const_hex_32(&spec_layer.spec_id),
+        contract_id: decode_const_hex_32(&contract_layer.contract_id),
+        abi_id: decode_const_hex_32(&abi_layer.abi_id),
+        spec_canonical_json: spec_layer.canonical_json,
+        contract_canonical_json: contract_layer.canonical_json,
+        abi_canonical_json: abi_layer.canonical_json,
+    }
+}
+
+/// Derive the canonical 4-layer behavioral `(spec_id, contract_id, abi_id)` for
+/// `os_nvme_queue_exec` aligned bit-for-bit with the independently frozen Dual-Spec Dossier
+/// `tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v1.json`.
+pub fn derive_r5_nvme_behavioral_identity() -> DerivedBehavioralIdentity {
+    derive_r5_nvme_behavioral_identity_with(
+        vec![
+            "nvme.queue.ram_state".to_string(),
+            "nvme.queue.io_mailbox".to_string(),
+        ],
+        "x86_64-sysv-pvh",
+        R5_NVME_STATIC_STACK_BOUND_BYTES as u64,
+    )
+}
+
+fn derive_r5_gpu_pre_dossier_identity_with(
+    capabilities: Vec<String>,
+    target: &str,
+    max_stack_bytes: u64,
+) -> DerivedBehavioralIdentity {
+    // Pre-dossier portable GPU identity (full GPU behavioral Dual-Spec Dossier is deferred until
+    // GPU connected `evalStoreWorldProg` proof work begins). Strictly free of candidate SSA hash
+    // (`R5_GPU_CANONICAL_SSA_BLAKE3`) and target/stack leakage at Layers 1–2.
+    let pure_spec_ast = serde_json::json!({
+        "entry_symbol": "os_gpu_compositor_exec",
+        "dossier_status": "deferred_until_gpu_connected_proof",
+        "model_module": "NobleGpuIpcNapiSpec",
+        "model_proof_sha256": R5_GPU_SPEC_SHA256,
+    });
+    let spec_layer = compute_spec_id(&pure_spec_ast, "noble-gpu-compositor-pre-dossier-spec/v1")
+        .expect("compiled-in GPU pre-dossier spec must canonicalize");
+
+    let contract_layer = compute_contract_id(&ContractInput {
+        spec_id: spec_layer.spec_id.clone(),
+        types: serde_json::json!({
+            "entry_symbol": "os_gpu_compositor_exec",
+            "params": [
+                { "index": 0, "name": "disp", "kind": "buf.u8", "min_bytes": 4096, "access": "writable_ram" },
+                { "index": 1, "name": "io", "kind": "buf.u8", "min_bytes": 64, "access": "writable_ram" },
+                { "index": 2, "name": "op", "kind": "i64" },
+                { "index": 3, "name": "arg", "kind": "i64" },
+            ],
+            "ret": "i64",
+        }),
+        ownership: serde_json::json!({
+            "disjoint_buffers": [["disp", "io"]],
+            "frame_preserved_outside": ["disp[0..4096)", "io[0..64)"],
+            "memory_effect": "ram_only",
+        }),
+        capabilities,
+        sparse_grades: serde_json::json!({
+            "termination": "total_bounded_step",
+            "mmio_direct": "forbidden",
+        }),
+        oom_success_region: serde_json::json!("no_dynamic_allocation"),
+    })
+    .expect("compiled-in GPU pre-dossier portable contract must canonicalize");
+
+    let abi_layer = compute_abi_id(&AbiInput {
+        contract_id: contract_layer.contract_id.clone(),
+        target: target.to_string(),
+        calling_conv: "sysv_amd64_storeworld_4arg".to_string(),
+        max_stack_bytes,
+        allowed_clobbers: vec![
+            "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+    })
+    .expect("compiled-in GPU pre-dossier target ABI must canonicalize");
+
+    DerivedBehavioralIdentity {
+        spec_id: decode_const_hex_32(&spec_layer.spec_id),
+        contract_id: decode_const_hex_32(&contract_layer.contract_id),
+        abi_id: decode_const_hex_32(&abi_layer.abi_id),
+        spec_canonical_json: spec_layer.canonical_json,
+        contract_canonical_json: contract_layer.canonical_json,
+        abi_canonical_json: abi_layer.canonical_json,
+    }
+}
+
+/// Derive the candidate-agnostic pre-dossier 4-layer identity for `os_gpu_compositor_exec`.
+///
+/// Honest disclosure: the full GPU behavioral Dual-Spec Dossier is deferred until GPU connected
+/// `evalStoreWorldProg` proof work begins; `ReleaseProfile::R5HwFull` remains honestly denied
+/// with [`E_PROFILE_MISSING_CONNECTED_OBLIGATION`].
+pub fn derive_r5_gpu_pre_dossier_identity() -> DerivedBehavioralIdentity {
+    derive_r5_gpu_pre_dossier_identity_with(
+        vec![
+            "gpu.compositor.disp_state".to_string(),
+            "gpu.compositor.io_mailbox".to_string(),
+        ],
+        "x86_64-sysv-pvh",
+        R5_GPU_STATIC_STACK_BOUND_BYTES as u64,
+    )
 }
 
 /// Compiled-in product release profiles enforced by `noble-pcc verify-release-profile`.
@@ -7817,33 +8049,22 @@ impl ReleaseProfile {
     }
 
     /// Return the compiled-in, non-empty profile specification with fixed R5 boot geometry,
-    /// required kernel entries, and frozen absolute uncovered RX byte ceiling.
+    /// required kernel entries (all strictly [`CandidatePinPolicy::PinnedCandidate`]), true
+    /// 4-layer behavioral `(spec_id, contract_id, abi_id)`, and frozen absolute uncovered RX
+    /// byte ceiling.
     pub fn compiled_spec(self) -> CompiledReleaseProfile {
-        let nvme_spec_id = domain_blake3_32(
-            "noble-spec/v1",
-            &format!("NobleNvmeConnectedE2E:{R5_NVME_CONNECTED_SPEC_SHA256}"),
-        );
-        let nvme_spec_hex = bytes_to_hex(&nvme_spec_id);
-        let nvme_contract_id = domain_blake3_32(
-            "noble-contract/v1",
-            &format!("os_nvme_queue_exec:{nvme_spec_hex}:{R5_NVME_CANONICAL_SSA_BLAKE3}"),
-        );
-        let nvme_contract_hex = bytes_to_hex(&nvme_contract_id);
-        let nvme_abi_id = domain_blake3_32(
-            "noble-abi/v1",
-            &format!(
-                "x86_64-sysv-pvh:{nvme_contract_hex}:stack<={R5_NVME_STATIC_STACK_BOUND_BYTES}"
-            ),
-        );
+        let nvme_id = derive_r5_nvme_behavioral_identity();
         let nvme_entry = ProfileEntry {
             entry_symbol: "os_nvme_queue_exec".to_string(),
             entry_vaddr: R5_NVME_VADDR,
             expected_len: R5_NVME_LEN,
-            expected_spec_id: nvme_spec_id,
-            expected_contract_id: nvme_contract_id,
-            expected_abi_id: nvme_abi_id,
-            expected_canonical_ssa_blake3: decode_const_hex_32(R5_NVME_CANONICAL_SSA_BLAKE3),
-            expected_artifact_blake3: Some(decode_const_hex_32(R5_NVME_ARTIFACT_BLAKE3)),
+            expected_spec_id: nvme_id.spec_id,
+            expected_contract_id: nvme_id.contract_id,
+            expected_abi_id: nvme_id.abi_id,
+            candidate_pin: CandidatePinPolicy::PinnedCandidate {
+                expected_canonical_ssa_blake3: decode_const_hex_32(R5_NVME_CANONICAL_SSA_BLAKE3),
+                expected_artifact_blake3: decode_const_hex_32(R5_NVME_ARTIFACT_BLAKE3),
+            },
             required_source_observation_model: "noble-storeworld-ssa".to_string(),
             required_target_observation_model: "x86_64-sysv-pvh".to_string(),
             required_composition_theorem: "consumer_sw_pcc_sound_connected_e2e".to_string(),
@@ -7866,31 +8087,23 @@ impl ReleaseProfile {
                 entries: vec![nvme_entry],
             },
             Self::R5HwFull => {
-                let gpu_spec_id = domain_blake3_32(
-                    "noble-spec/v1",
-                    &format!("NobleGpuIpcNapiSpec:{R5_GPU_SPEC_SHA256}"),
-                );
-                let gpu_spec_hex = bytes_to_hex(&gpu_spec_id);
-                let gpu_contract_id = domain_blake3_32(
-                    "noble-contract/v1",
-                    &format!("os_gpu_compositor_exec:{gpu_spec_hex}:{R5_GPU_CANONICAL_SSA_BLAKE3}"),
-                );
-                let gpu_contract_hex = bytes_to_hex(&gpu_contract_id);
-                let gpu_abi_id = domain_blake3_32(
-                    "noble-abi/v1",
-                    &format!("x86_64-sysv-pvh:{gpu_contract_hex}"),
-                );
+                // Pre-dossier portable GPU identity (ZERO candidate SSA hash, ZERO target/stack
+                // leakage in `contract_id`). Full GPU behavioral Dual-Spec Dossier is deferred
+                // until GPU connected `evalStoreWorldProg` proof work begins.
+                let gpu_id = derive_r5_gpu_pre_dossier_identity();
                 let gpu_entry = ProfileEntry {
                     entry_symbol: "os_gpu_compositor_exec".to_string(),
                     entry_vaddr: R5_GPU_VADDR,
                     expected_len: R5_GPU_LEN,
-                    expected_spec_id: gpu_spec_id,
-                    expected_contract_id: gpu_contract_id,
-                    expected_abi_id: gpu_abi_id,
-                    expected_canonical_ssa_blake3: decode_const_hex_32(
-                        R5_GPU_CANONICAL_SSA_BLAKE3,
-                    ),
-                    expected_artifact_blake3: Some(decode_const_hex_32(R5_GPU_ARTIFACT_BLAKE3)),
+                    expected_spec_id: gpu_id.spec_id,
+                    expected_contract_id: gpu_id.contract_id,
+                    expected_abi_id: gpu_id.abi_id,
+                    candidate_pin: CandidatePinPolicy::PinnedCandidate {
+                        expected_canonical_ssa_blake3: decode_const_hex_32(
+                            R5_GPU_CANONICAL_SSA_BLAKE3,
+                        ),
+                        expected_artifact_blake3: decode_const_hex_32(R5_GPU_ARTIFACT_BLAKE3),
+                    },
                     required_source_observation_model: "noble-storeworld-ssa".to_string(),
                     required_target_observation_model: "x86_64-sysv-pvh".to_string(),
                     required_composition_theorem:
@@ -7902,7 +8115,7 @@ impl ReleaseProfile {
                     ],
                     connected_proof_available: false,
                     missing_obligation_reason: Some(
-                        "missing connected evalStoreWorldProg E2E proof for os_gpu_compositor_exec (0x0020e000, 4070 B); os_gpu_compositor_auth_exec (4072 B) is a different slot/binary and cannot discharge this obligation".to_string(),
+                        "missing connected evalStoreWorldProg E2E proof for os_gpu_compositor_exec (0x0020e000, 4070 B); GPU behavioral Dual-Spec Dossier is deferred until GPU connected proof work begins, and os_gpu_compositor_auth_exec (4072 B) is a different slot/binary and cannot discharge this obligation".to_string(),
                     ),
                 };
                 CompiledReleaseProfile {
@@ -8045,6 +8258,42 @@ pub(crate) fn run_verify_release_profile_with_spec(
         ));
     }
 
+    // Astra Amendment #1: unconditionally refuse `CandidatePinPolicy::BehavioralContractOnly`
+    // before ANY extraction, replay, or reporting (in both static and `--require-live-replay`
+    // modes). Zero `..` wildcards permitted.
+    for entry in &spec.entries {
+        let ProfileEntry {
+            entry_symbol,
+            entry_vaddr,
+            expected_len,
+            expected_spec_id: _,
+            expected_contract_id: _,
+            expected_abi_id: _,
+            candidate_pin,
+            required_source_observation_model: _,
+            required_target_observation_model: _,
+            required_composition_theorem: _,
+            required_assumptions: _,
+            connected_proof_available: _,
+            missing_obligation_reason: _,
+        } = entry;
+        match candidate_pin {
+            CandidatePinPolicy::PinnedCandidate {
+                expected_canonical_ssa_blake3: _,
+                expected_artifact_blake3: _,
+            } => {}
+            CandidatePinPolicy::BehavioralContractOnly => {
+                return Err(PccElfError::new(
+                    E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                    format!(
+                        "profile `{}` denied: entry `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B) uses CandidatePinPolicy::BehavioralContractOnly, which is unsupported until Step 3 candidate-parametric obligations land",
+                        profile.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+
     let bytes = fs::read(elf_path).map_err(|e| {
         PccElfError::new(
             "E_IO",
@@ -8104,21 +8353,35 @@ pub(crate) fn run_verify_release_profile_with_spec(
     }
 
     for (entry, rx) in spec.entries.iter().zip(extracted_ranges.iter()) {
-        if let Some(expected_art) = entry.expected_artifact_blake3 {
-            if rx.range_blake3() != expected_art {
+        let expected_art = match entry.candidate_pin {
+            CandidatePinPolicy::PinnedCandidate {
+                expected_canonical_ssa_blake3: _,
+                expected_artifact_blake3,
+            } => expected_artifact_blake3,
+            CandidatePinPolicy::BehavioralContractOnly => {
                 return Err(PccElfError::new(
-                    E_LOADER_RANGE_BLAKE3_MISMATCH,
+                    E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
                     format!(
-                        "profile `{}` entry `{}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile digest `{}`",
+                        "profile `{}` entry `{}` uses unsupported CandidatePinPolicy::BehavioralContractOnly",
                         profile.as_str(),
-                        entry.entry_symbol,
-                        rx.vaddr(),
-                        rx.len(),
-                        bytes_to_hex(&rx.range_blake3()),
-                        bytes_to_hex(&expected_art)
+                        entry.entry_symbol
                     ),
                 ));
             }
+        };
+        if rx.range_blake3() != expected_art {
+            return Err(PccElfError::new(
+                E_LOADER_RANGE_BLAKE3_MISMATCH,
+                format!(
+                    "profile `{}` entry `{}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile digest `{}`",
+                    profile.as_str(),
+                    entry.entry_symbol,
+                    rx.vaddr(),
+                    rx.len(),
+                    bytes_to_hex(&rx.range_blake3()),
+                    bytes_to_hex(&expected_art)
+                ),
+            ));
         }
     }
 
@@ -8177,6 +8440,37 @@ pub(crate) fn run_verify_release_profile_with_spec(
         let mut admitted_entries: Vec<AdmittedEntry> = Vec::with_capacity(spec.entries.len());
         let mut entry_summaries = Vec::with_capacity(spec.entries.len());
         for (entry, rx) in spec.entries.iter().zip(extracted_ranges.iter()) {
+            let ProfileEntry {
+                entry_symbol,
+                entry_vaddr,
+                expected_len: _,
+                expected_spec_id,
+                expected_contract_id,
+                expected_abi_id,
+                candidate_pin,
+                required_source_observation_model: _,
+                required_target_observation_model: _,
+                required_composition_theorem,
+                required_assumptions: _,
+                connected_proof_available: _,
+                missing_obligation_reason: _,
+            } = entry;
+            let expected_canonical_ssa_blake3 = match candidate_pin {
+                CandidatePinPolicy::PinnedCandidate {
+                    expected_canonical_ssa_blake3,
+                    expected_artifact_blake3: _,
+                } => *expected_canonical_ssa_blake3,
+                CandidatePinPolicy::BehavioralContractOnly => {
+                    return Err(PccElfError::new(
+                        E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                        format!(
+                            "profile `{}` entry `{entry_symbol}` uses unsupported CandidatePinPolicy::BehavioralContractOnly",
+                            profile.as_str()
+                        ),
+                    ));
+                }
+            };
+
             let ssa_file = ssa_path
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_R5_NVME_SSA_PATH));
@@ -8192,7 +8486,7 @@ pub(crate) fn run_verify_release_profile_with_spec(
                     format!("failed parsing SSA `{}`: {e}", ssa_file.display()),
                 )
             })?;
-            let expected_ssa_hex = bytes_to_hex(&entry.expected_canonical_ssa_blake3);
+            let expected_ssa_hex = bytes_to_hex(&expected_canonical_ssa_blake3);
             if parsed.ssa_blake3() != expected_ssa_hex {
                 return Err(PccElfError::new(
                     "E_PCC_SSA_HASH_MISMATCH",
@@ -8207,12 +8501,12 @@ pub(crate) fn run_verify_release_profile_with_spec(
                 .rx_slice(rx)
                 .map_err(|e| PccElfError::new(e.code, e.message))?;
             let empty_bindings = BTreeMap::new();
-            let obligation = match (*profile, entry.entry_symbol.as_str()) {
+            let obligation = match (*profile, entry_symbol.as_str()) {
                 (ReleaseProfile::R5HwNvmeConnected, "os_nvme_queue_exec") => {
                     BoundObligation::for_store_world_connected_nvme(
                         StoreWorldConnectedNvmeObligationInput {
                             parsed: &parsed,
-                            fn_name: &entry.entry_symbol,
+                            fn_name: entry_symbol,
                             extracted_bytes: slice,
                             static_stack_bound_bytes: R5_NVME_STATIC_STACK_BOUND_BYTES,
                             proof_dir: &canonical_proof_dir,
@@ -8222,7 +8516,7 @@ pub(crate) fn run_verify_release_profile_with_spec(
                 (ReleaseProfile::R5HwNvmeGenericBytesOnly, "os_nvme_queue_exec") => {
                     BoundObligation::for_store_world_ssa(StoreWorldSsaObligationInput {
                         parsed: &parsed,
-                        fn_name: &entry.entry_symbol,
+                        fn_name: entry_symbol,
                         caller_len: slice.len(),
                         linked_image_bytes: slice,
                         verified_callees: &[],
@@ -8238,9 +8532,8 @@ pub(crate) fn run_verify_release_profile_with_spec(
                     return Err(PccElfError::new(
                         E_PROFILE_MISSING_CONNECTED_OBLIGATION,
                         format!(
-                            "no connected release obligation binder for profile `{}` entry `{}`",
+                            "no connected release obligation binder for profile `{}` entry `{entry_symbol}`",
                             profile.as_str(),
-                            entry.entry_symbol
                         ),
                     ));
                 }
@@ -8256,13 +8549,13 @@ pub(crate) fn run_verify_release_profile_with_spec(
             let replayed_claim = ReplayedKernelClaim::from_release_evidence(
                 &evidence,
                 ConnectedEvidenceIdentity {
-                    entry_symbol: entry.entry_symbol.clone(),
-                    slot_vaddr: Some(entry.entry_vaddr),
-                    spec_id: entry.expected_spec_id,
-                    contract_id: entry.expected_contract_id,
-                    abi_id: entry.expected_abi_id,
-                    canonical_ssa_blake3: entry.expected_canonical_ssa_blake3,
-                    composition_theorem: entry.required_composition_theorem.clone(),
+                    entry_symbol: entry_symbol.clone(),
+                    slot_vaddr: Some(*entry_vaddr),
+                    spec_id: *expected_spec_id,
+                    contract_id: *expected_contract_id,
+                    abi_id: *expected_abi_id,
+                    canonical_ssa_blake3: expected_canonical_ssa_blake3,
+                    composition_theorem: required_composition_theorem.clone(),
                 },
             )
             .map_err(|e| PccElfError::new(e.code, e.message))?;
@@ -8330,27 +8623,56 @@ pub(crate) fn run_verify_release_profile_with_spec(
         ));
     }
 
-    let entry_summaries: Vec<ReleaseProfileEntrySummary> = spec
-        .entries
-        .iter()
-        .zip(extracted_ranges.iter())
-        .map(|(entry, rx)| ReleaseProfileEntrySummary {
-            entry_symbol: entry.entry_symbol.clone(),
+    let mut entry_summaries: Vec<ReleaseProfileEntrySummary> =
+        Vec::with_capacity(spec.entries.len());
+    for (entry, rx) in spec.entries.iter().zip(extracted_ranges.iter()) {
+        let ProfileEntry {
+            entry_symbol,
+            entry_vaddr: _,
+            expected_len: _,
+            expected_spec_id,
+            expected_contract_id,
+            expected_abi_id,
+            candidate_pin,
+            required_source_observation_model,
+            required_target_observation_model,
+            required_composition_theorem,
+            required_assumptions: _,
+            connected_proof_available: _,
+            missing_obligation_reason: _,
+        } = entry;
+        let expected_canonical_ssa_blake3 = match candidate_pin {
+            CandidatePinPolicy::PinnedCandidate {
+                expected_canonical_ssa_blake3,
+                expected_artifact_blake3: _,
+            } => *expected_canonical_ssa_blake3,
+            CandidatePinPolicy::BehavioralContractOnly => {
+                return Err(PccElfError::new(
+                    E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                    format!(
+                        "profile `{}` entry `{entry_symbol}` uses unsupported CandidatePinPolicy::BehavioralContractOnly",
+                        profile.as_str()
+                    ),
+                ));
+            }
+        };
+        entry_summaries.push(ReleaseProfileEntrySummary {
+            entry_symbol: entry_symbol.clone(),
             entry_vaddr: rx.vaddr(),
             file_offset: rx.file_offset(),
             len: rx.len(),
             range_blake3: bytes_to_hex(&rx.range_blake3()),
-            spec_id: bytes_to_hex(&entry.expected_spec_id),
-            contract_id: bytes_to_hex(&entry.expected_contract_id),
-            abi_id: bytes_to_hex(&entry.expected_abi_id),
-            canonical_ssa_blake3: bytes_to_hex(&entry.expected_canonical_ssa_blake3),
-            source_observation_model: entry.required_source_observation_model.clone(),
-            target_observation_model: entry.required_target_observation_model.clone(),
-            composition_theorem: entry.required_composition_theorem.clone(),
+            spec_id: bytes_to_hex(expected_spec_id),
+            contract_id: bytes_to_hex(expected_contract_id),
+            abi_id: bytes_to_hex(expected_abi_id),
+            canonical_ssa_blake3: bytes_to_hex(&expected_canonical_ssa_blake3),
+            source_observation_model: required_source_observation_model.clone(),
+            target_observation_model: required_target_observation_model.clone(),
+            composition_theorem: required_composition_theorem.clone(),
             live_replayed: false,
             release_receipt_blake3: None,
-        })
-        .collect();
+        });
+    }
 
     Ok(ReleaseProfileReport {
         schema: PCC_RELEASE_PROFILE_REPORT_SCHEMA.to_string(),
@@ -20453,8 +20775,10 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         // 3. Matching R5HwNvmeConnected spec passes with exact Verus boot facts and exact
         //    58,007 B uncovered RX bytes, honestly reporting admitted=false, live_replayed=false!
         let mut fixture_spec = ReleaseProfile::R5HwNvmeConnected.compiled_spec();
-        fixture_spec.entries[0].expected_artifact_blake3 =
-            Some(*blake3::hash(&nvme_code).as_bytes());
+        fixture_spec.entries[0].candidate_pin = CandidatePinPolicy::PinnedCandidate {
+            expected_canonical_ssa_blake3: decode_const_hex_32(R5_NVME_CANONICAL_SSA_BLAKE3),
+            expected_artifact_blake3: *blake3::hash(&nvme_code).as_bytes(),
+        };
         let ok = run_verify_release_profile_with_spec(
             &make_args(ReleaseProfile::R5HwNvmeConnected),
             &fixture_spec,
@@ -20478,6 +20802,9 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             ok.max_unverified_rx_bytes,
             R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES
         );
+        assert_eq!(ok.entries[0].spec_id, R5_NVME_FROZEN_SPEC_ID);
+        assert_eq!(ok.entries[0].contract_id, R5_NVME_FROZEN_CONTRACT_ID);
+        assert_eq!(ok.entries[0].abi_id, R5_NVME_FROZEN_ABI_ID);
 
         // 4. Excess uncovered RX bytes (ceiling tightened by 1 byte) MUST deny!
         let mut tight_spec = fixture_spec.clone();
@@ -20498,6 +20825,178 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         .expect_err("generic byte-refinement-only profile MUST fail closed on identical bytes");
         assert_eq!(err_generic.code, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE);
 
+        // 6. Astra Amendment #1: `CandidatePinPolicy::BehavioralContractOnly` MUST fail closed
+        //    with `E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED` in BOTH static and live modes!
+        let mut behavioral_spec = fixture_spec;
+        behavioral_spec.entries[0].candidate_pin = CandidatePinPolicy::BehavioralContractOnly;
+        let err_beh_static = run_verify_release_profile_with_spec(
+            &make_args(ReleaseProfile::R5HwNvmeConnected),
+            &behavioral_spec,
+        )
+        .expect_err("BehavioralContractOnly MUST fail closed in static mode");
+        assert_eq!(err_beh_static.code, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED);
+
+        let mut live_args = make_args(ReleaseProfile::R5HwNvmeConnected);
+        live_args.require_live_replay = true;
+        let err_beh_live = run_verify_release_profile_with_spec(&live_args, &behavioral_spec)
+            .expect_err("BehavioralContractOnly MUST fail closed in live-replay mode");
+        assert_eq!(err_beh_live.code, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED);
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r5_four_layer_behavioral_identity_matches_frozen_dossier_and_invariance_vectors() {
+        // 1. Independently derived NVMe 4-layer digests match the frozen dossier hex digests bit-for-bit.
+        let nvme_base = derive_r5_nvme_behavioral_identity();
+        assert_eq!(bytes_to_hex(&nvme_base.spec_id), R5_NVME_FROZEN_SPEC_ID);
+        assert_eq!(
+            bytes_to_hex(&nvme_base.contract_id),
+            R5_NVME_FROZEN_CONTRACT_ID
+        );
+        assert_eq!(bytes_to_hex(&nvme_base.abi_id), R5_NVME_FROZEN_ABI_ID);
+
+        // Zero candidate SSA hash and zero target/stack leakage in spec_id / contract_id canonical JSON!
+        assert!(!nvme_base
+            .spec_canonical_json
+            .contains(R5_NVME_CANONICAL_SSA_BLAKE3));
+        assert!(!nvme_base
+            .contract_canonical_json
+            .contains(R5_NVME_CANONICAL_SSA_BLAKE3));
+        assert!(!nvme_base.contract_canonical_json.contains("x86_64"));
+        assert!(!nvme_base.contract_canonical_json.contains("856"));
+        assert!(nvme_base
+            .abi_canonical_json
+            .contains("\"max_stack_bytes\":856"));
+        assert!(nvme_base
+            .abi_canonical_json
+            .contains("\"target\":\"x86_64-sysv-pvh\""));
+
+        // 2. All compiled release profiles carry the exact frozen NVMe identities and stay strictly
+        //    `CandidatePinPolicy::PinnedCandidate`.
+        for profile in [
+            ReleaseProfile::R5HwNvmeConnected,
+            ReleaseProfile::R5HwNvmeGenericBytesOnly,
+            ReleaseProfile::R5HwFull,
+        ] {
+            let compiled = profile.compiled_spec();
+            let nvme_entry = &compiled.entries[0];
+            assert_eq!(bytes_to_hex(&nvme_entry.expected_spec_id), R5_NVME_FROZEN_SPEC_ID);
+            assert_eq!(
+                bytes_to_hex(&nvme_entry.expected_contract_id),
+                R5_NVME_FROZEN_CONTRACT_ID
+            );
+            assert_eq!(bytes_to_hex(&nvme_entry.expected_abi_id), R5_NVME_FROZEN_ABI_ID);
+            for entry in &compiled.entries {
+                assert!(
+                    matches!(
+                        entry.candidate_pin,
+                        CandidatePinPolicy::PinnedCandidate {
+                            expected_canonical_ssa_blake3: _,
+                            expected_artifact_blake3: _,
+                        }
+                    ),
+                    "production release profile `{}` entry `{}` MUST use PinnedCandidate",
+                    profile.as_str(),
+                    entry.entry_symbol
+                );
+            }
+        }
+
+        // 3. Vector A: Changing ONLY candidate SSA/artifact bytes leaves (spec_id, contract_id, abi_id)
+        //    100% UNCHANGED!
+        let mut alt_candidate_entry = ReleaseProfile::R5HwNvmeConnected.compiled_spec().entries[0].clone();
+        alt_candidate_entry.candidate_pin = CandidatePinPolicy::PinnedCandidate {
+            expected_canonical_ssa_blake3: [0xBEu8; 32],
+            expected_artifact_blake3: [0xEFu8; 32],
+        };
+        let nvme_rederived = derive_r5_nvme_behavioral_identity();
+        assert_eq!(alt_candidate_entry.expected_spec_id, nvme_rederived.spec_id);
+        assert_eq!(
+            alt_candidate_entry.expected_contract_id,
+            nvme_rederived.contract_id
+        );
+        assert_eq!(alt_candidate_entry.expected_abi_id, nvme_rederived.abi_id);
+
+        // 4. Vector B: Changing capabilities/rights changes `contract_id` AND `abi_id`, while
+        //    leaving Layer 1 `spec_id` 100% UNCHANGED!
+        let nvme_extra_cap = derive_r5_nvme_behavioral_identity_with(
+            vec![
+                "nvme.queue.ram_state".to_string(),
+                "nvme.queue.io_mailbox".to_string(),
+                "nvme.queue.mmio_doorbell".to_string(),
+            ],
+            "x86_64-sysv-pvh",
+            R5_NVME_STATIC_STACK_BOUND_BYTES as u64,
+        );
+        assert_eq!(nvme_extra_cap.spec_id, nvme_base.spec_id);
+        assert_ne!(nvme_extra_cap.contract_id, nvme_base.contract_id);
+        assert_ne!(nvme_extra_cap.abi_id, nvme_base.abi_id);
+
+        // 5. Vector C: Changing `max_stack_bytes` OR `target` changes Layer 3 `abi_id`, while
+        //    leaving Layer 1 `spec_id` AND Layer 2 `contract_id` 100% UNCHANGED!
+        let nvme_bigger_stack = derive_r5_nvme_behavioral_identity_with(
+            vec![
+                "nvme.queue.ram_state".to_string(),
+                "nvme.queue.io_mailbox".to_string(),
+            ],
+            "x86_64-sysv-pvh",
+            (R5_NVME_STATIC_STACK_BOUND_BYTES + 128) as u64,
+        );
+        assert_eq!(nvme_bigger_stack.spec_id, nvme_base.spec_id);
+        assert_eq!(nvme_bigger_stack.contract_id, nvme_base.contract_id);
+        assert_ne!(nvme_bigger_stack.abi_id, nvme_base.abi_id);
+
+        let nvme_arm64_target = derive_r5_nvme_behavioral_identity_with(
+            vec![
+                "nvme.queue.ram_state".to_string(),
+                "nvme.queue.io_mailbox".to_string(),
+            ],
+            "aarch64-aapcs-pvh",
+            R5_NVME_STATIC_STACK_BOUND_BYTES as u64,
+        );
+        assert_eq!(nvme_arm64_target.spec_id, nvme_base.spec_id);
+        assert_eq!(nvme_arm64_target.contract_id, nvme_base.contract_id);
+        assert_ne!(nvme_arm64_target.abi_id, nvme_base.abi_id);
+
+        // 6. GPU pre-dossier identity: zero candidate SSA hash and zero target/stack leakage in
+        //    `gpu_contract_id`, with identical 3-layer separation invariants!
+        let gpu_base = derive_r5_gpu_pre_dossier_identity();
+        assert!(!gpu_base
+            .spec_canonical_json
+            .contains(R5_GPU_CANONICAL_SSA_BLAKE3));
+        assert!(!gpu_base
+            .contract_canonical_json
+            .contains(R5_GPU_CANONICAL_SSA_BLAKE3));
+        assert!(!gpu_base.contract_canonical_json.contains("x86_64"));
+        assert!(!gpu_base.contract_canonical_json.contains("872"));
+        assert!(gpu_base
+            .abi_canonical_json
+            .contains("\"max_stack_bytes\":872"));
+
+        let gpu_extra_cap = derive_r5_gpu_pre_dossier_identity_with(
+            vec![
+                "gpu.compositor.disp_state".to_string(),
+                "gpu.compositor.io_mailbox".to_string(),
+                "gpu.compositor.dma_scanout".to_string(),
+            ],
+            "x86_64-sysv-pvh",
+            R5_GPU_STATIC_STACK_BOUND_BYTES as u64,
+        );
+        assert_eq!(gpu_extra_cap.spec_id, gpu_base.spec_id);
+        assert_ne!(gpu_extra_cap.contract_id, gpu_base.contract_id);
+        assert_ne!(gpu_extra_cap.abi_id, gpu_base.abi_id);
+
+        let gpu_alt_stack = derive_r5_gpu_pre_dossier_identity_with(
+            vec![
+                "gpu.compositor.disp_state".to_string(),
+                "gpu.compositor.io_mailbox".to_string(),
+            ],
+            "x86_64-sysv-pvh",
+            (R5_GPU_STATIC_STACK_BOUND_BYTES + 64) as u64,
+        );
+        assert_eq!(gpu_alt_stack.spec_id, gpu_base.spec_id);
+        assert_eq!(gpu_alt_stack.contract_id, gpu_base.contract_id);
+        assert_ne!(gpu_alt_stack.abi_id, gpu_base.abi_id);
     }
 }

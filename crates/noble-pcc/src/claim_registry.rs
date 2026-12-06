@@ -896,4 +896,366 @@ mod tests {
             .expect("checker-replayed join");
         assert_eq!(replayed_join.provenance, ClaimProvenance::CheckerReplayed);
     }
+
+    #[test]
+    fn cross_candidate_join_refused_without_widening_filters() {
+        // Candidate A has only SourceProperty; Candidate B has only ByteRefinement.
+        // Both share the exact same behavioral `(spec_id, contract_id, abi_id)`!
+        let mut reg = ClaimRegistry::new();
+        let shared_spec_id = [0x11u8; 32];
+        let shared_contract_id = [0x22u8; 32];
+        let ssa_a = [0xA1u8; 32];
+        let art_a = [0xA2u8; 32];
+        let ssa_b = [0xB1u8; 32];
+        let art_b = [0xB2u8; 32];
+        let assumptions = vec!["single-core-if=0".to_string(), "wx-4kib-pvh-loader".to_string()];
+
+        let sp_a_ids = TestIds {
+            spec_id: shared_spec_id,
+            contract_id: shared_contract_id,
+            canonical_ssa_blake3: ssa_a,
+            artifact_blake3: [0u8; 32],
+        };
+        let br_b_ids = TestIds {
+            spec_id: shared_spec_id,
+            contract_id: shared_contract_id,
+            canonical_ssa_blake3: ssa_b,
+            artifact_blake3: art_b,
+        };
+
+        let sp_a = make_record(
+            ClaimKind::SourceProperty,
+            "Candidate A canonical SSA satisfies NVMe behavioral spec",
+            &sp_a_ids,
+            "noble-storeworld-ssa",
+            None,
+            assumptions.clone(),
+            vec![],
+        );
+        let br_b = make_record(
+            ClaimKind::ByteRefinement,
+            "Candidate B x86 bytes refine Candidate B canonical SSA",
+            &br_b_ids,
+            "x86_64-sysv-pvh",
+            Some("consumer_sw_pcc_sound_connected_e2e"),
+            assumptions,
+            vec![],
+        );
+        reg.register_declarative(sp_a).unwrap();
+        reg.register_declarative(br_b).unwrap();
+
+        // Querying for Candidate A -> missing Candidate A's ByteRefinement!
+        let err_a = reg
+            .require_release_kernel(shared_spec_id, shared_contract_id, ssa_a, art_a)
+            .expect_err("Candidate A SourceProperty + Candidate B ByteRefinement MUST fail for A");
+        assert_eq!(err_a.code, E_CLAIM_MISSING_BYTE_REFINEMENT);
+
+        // Querying for Candidate B -> missing Candidate B's SourceProperty!
+        let err_b = reg
+            .require_release_kernel(shared_spec_id, shared_contract_id, ssa_b, art_b)
+            .expect_err("Candidate A SourceProperty + Candidate B ByteRefinement MUST fail for B");
+        assert_eq!(err_b.code, E_CLAIM_MISSING_SOURCE_PROPERTY);
+
+        // Cross-querying Candidate A SSA with Candidate B artifact -> MUST also fail closed!
+        let err_cross = reg
+            .require_release_kernel(shared_spec_id, shared_contract_id, ssa_a, art_b)
+            .expect_err("cross-candidate (ssa_A, art_B) query MUST fail closed");
+        assert_eq!(err_cross.code, E_CLAIM_MISSING_BYTE_REFINEMENT);
+    }
+
+    #[test]
+    fn same_candidate_metadata_mismatch_fails_closed() {
+        let shared_spec_id = [0x11u8; 32];
+        let shared_contract_id = [0x22u8; 32];
+        let ssa_a = [0x33u8; 32];
+        let art_a = [0x44u8; 32];
+        let assumptions = vec!["single-core-if=0".to_string()];
+
+        let sp_ids = TestIds {
+            spec_id: shared_spec_id,
+            contract_id: shared_contract_id,
+            canonical_ssa_blake3: ssa_a,
+            artifact_blake3: [0u8; 32],
+        };
+        let br_ids = TestIds {
+            spec_id: shared_spec_id,
+            contract_id: shared_contract_id,
+            canonical_ssa_blake3: ssa_a,
+            artifact_blake3: art_a,
+        };
+
+        // 1. Mismatched `entry_symbol` under identical `(spec_id, contract_id, canonical_ssa_blake3)`
+        let mut reg_sym = ClaimRegistry::new();
+        let sp_sym = make_record(
+            ClaimKind::SourceProperty,
+            "SSA satisfies spec",
+            &sp_ids,
+            "noble-storeworld-ssa",
+            None,
+            assumptions.clone(),
+            vec![],
+        );
+        let mut br_sym = make_record(
+            ClaimKind::ByteRefinement,
+            "bytes refine SSA",
+            &br_ids,
+            "x86_64-sysv-pvh",
+            Some("consumer_sw_pcc_sound_connected_e2e"),
+            assumptions.clone(),
+            vec![sp_sym.claim_id],
+        );
+        br_sym.entry_symbol = "os_impostor_exec".to_string();
+        br_sym.claim_id = compute_claim_id(&br_sym);
+        reg_sym.register_declarative(sp_sym).unwrap();
+        reg_sym.register_declarative(br_sym).unwrap();
+        let err_sym = reg_sym
+            .require_release_kernel(shared_spec_id, shared_contract_id, ssa_a, art_a)
+            .expect_err("mismatched entry_symbol MUST fail closed");
+        assert_eq!(err_sym.code, E_CLAIM_METADATA_MISMATCH);
+
+        // 2. Mismatched `abi_id` under identical `(spec_id, contract_id, canonical_ssa_blake3)`
+        let mut reg_abi = ClaimRegistry::new();
+        let sp_abi = make_record(
+            ClaimKind::SourceProperty,
+            "SSA satisfies spec",
+            &sp_ids,
+            "noble-storeworld-ssa",
+            None,
+            assumptions.clone(),
+            vec![],
+        );
+        let mut br_abi = make_record(
+            ClaimKind::ByteRefinement,
+            "bytes refine SSA",
+            &br_ids,
+            "x86_64-sysv-pvh",
+            Some("consumer_sw_pcc_sound_connected_e2e"),
+            assumptions.clone(),
+            vec![sp_abi.claim_id],
+        );
+        br_abi.abi_id = [0xCDu8; 32];
+        br_abi.claim_id = compute_claim_id(&br_abi);
+        reg_abi.register_declarative(sp_abi).unwrap();
+        reg_abi.register_declarative(br_abi).unwrap();
+        let err_abi = reg_abi
+            .require_release_kernel(shared_spec_id, shared_contract_id, ssa_a, art_a)
+            .expect_err("mismatched abi_id MUST fail closed");
+        assert_eq!(err_abi.code, E_CLAIM_METADATA_MISMATCH);
+
+        // 3. Empty `observation_model` on SourceProperty -> E_CLAIM_METADATA_MISMATCH
+        let mut reg_empty_sp_obs = ClaimRegistry::new();
+        let sp_empty = make_record(
+            ClaimKind::SourceProperty,
+            "SSA satisfies spec",
+            &sp_ids,
+            "   ",
+            None,
+            assumptions.clone(),
+            vec![],
+        );
+        let br_valid = make_record(
+            ClaimKind::ByteRefinement,
+            "bytes refine SSA",
+            &br_ids,
+            "x86_64-sysv-pvh",
+            Some("consumer_sw_pcc_sound_connected_e2e"),
+            assumptions.clone(),
+            vec![sp_empty.claim_id],
+        );
+        reg_empty_sp_obs.register_declarative(sp_empty).unwrap();
+        reg_empty_sp_obs.register_declarative(br_valid).unwrap();
+        let err_sp_obs = reg_empty_sp_obs
+            .require_release_kernel(shared_spec_id, shared_contract_id, ssa_a, art_a)
+            .expect_err("empty SourceProperty observation_model MUST fail closed");
+        assert_eq!(err_sp_obs.code, E_CLAIM_METADATA_MISMATCH);
+
+        // 4. Empty `observation_model` on ByteRefinement -> E_CLAIM_METADATA_MISMATCH
+        let mut reg_empty_br_obs = ClaimRegistry::new();
+        let sp_valid = make_record(
+            ClaimKind::SourceProperty,
+            "SSA satisfies spec",
+            &sp_ids,
+            "noble-storeworld-ssa",
+            None,
+            assumptions.clone(),
+            vec![],
+        );
+        let br_empty = make_record(
+            ClaimKind::ByteRefinement,
+            "bytes refine SSA",
+            &br_ids,
+            "",
+            Some("consumer_sw_pcc_sound_connected_e2e"),
+            assumptions,
+            vec![sp_valid.claim_id],
+        );
+        reg_empty_br_obs.register_declarative(sp_valid).unwrap();
+        reg_empty_br_obs.register_declarative(br_empty).unwrap();
+        let err_br_obs = reg_empty_br_obs
+            .require_release_kernel(shared_spec_id, shared_contract_id, ssa_a, art_a)
+            .expect_err("empty ByteRefinement observation_model MUST fail closed");
+        assert_eq!(err_br_obs.code, E_CLAIM_METADATA_MISMATCH);
+    }
+
+    #[test]
+    fn two_independent_candidates_share_behavioral_spec_contract_abi_identity() {
+        let mut reg = ClaimRegistry::new();
+        let shared_spec_id = [0x10u8; 32];
+        let shared_contract_id = [0x20u8; 32];
+        let shared_abi_id = [0xABu8; 32];
+        let ssa_a = [0xA1u8; 32];
+        let art_a = [0xA2u8; 32];
+        let ssa_b = [0xB1u8; 32];
+        let art_b = [0xB2u8; 32];
+        let assumptions = vec![
+            "single-core-if=0".to_string(),
+            "nvme-controller-phase-compliance".to_string(),
+            "wx-4kib-pvh-loader".to_string(),
+        ];
+
+        // Candidate A
+        let sp_a = make_record(
+            ClaimKind::SourceProperty,
+            "Candidate A (stack-slot) satisfies NVMe behavioral spec",
+            &TestIds {
+                spec_id: shared_spec_id,
+                contract_id: shared_contract_id,
+                canonical_ssa_blake3: ssa_a,
+                artifact_blake3: [0u8; 32],
+            },
+            "noble-storeworld-ssa",
+            None,
+            assumptions.clone(),
+            vec![],
+        );
+        let br_a = make_record(
+            ClaimKind::ByteRefinement,
+            "Candidate A x86 bytes refine Candidate A SSA",
+            &TestIds {
+                spec_id: shared_spec_id,
+                contract_id: shared_contract_id,
+                canonical_ssa_blake3: ssa_a,
+                artifact_blake3: art_a,
+            },
+            "x86_64-sysv-pvh",
+            Some("consumer_sw_pcc_sound_connected_e2e"),
+            assumptions.clone(),
+            vec![sp_a.claim_id],
+        );
+
+        // Candidate B (distinct SSA + distinct bytes, IDENTICAL behavioral spec/contract/abi!)
+        let sp_b = make_record(
+            ClaimKind::SourceProperty,
+            "Candidate B (regalloc) satisfies NVMe behavioral spec",
+            &TestIds {
+                spec_id: shared_spec_id,
+                contract_id: shared_contract_id,
+                canonical_ssa_blake3: ssa_b,
+                artifact_blake3: [0u8; 32],
+            },
+            "noble-storeworld-ssa",
+            None,
+            assumptions.clone(),
+            vec![],
+        );
+        let br_b = make_record(
+            ClaimKind::ByteRefinement,
+            "Candidate B x86 bytes refine Candidate B SSA",
+            &TestIds {
+                spec_id: shared_spec_id,
+                contract_id: shared_contract_id,
+                canonical_ssa_blake3: ssa_b,
+                artifact_blake3: art_b,
+            },
+            "x86_64-sysv-pvh",
+            Some("consumer_sw_pcc_sound_connected_e2e"),
+            assumptions.clone(),
+            vec![sp_b.claim_id],
+        );
+
+        let replayed_a = ReplayedKernelClaim::for_unit_test(
+            art_a,
+            [0x61u8; 32],
+            [0x71u8; 32],
+            ReplayedClaimBinding {
+                entry_symbol: "os_nvme_queue_exec".to_string(),
+                slot_vaddr: Some(0x0020_d000),
+                spec_id: shared_spec_id,
+                contract_id: shared_contract_id,
+                abi_id: shared_abi_id,
+                canonical_ssa_blake3: ssa_a,
+                source_observation_model: "noble-storeworld-ssa".to_string(),
+                target_observation_model: "x86_64-sysv-pvh".to_string(),
+                composition_theorem_name: "consumer_sw_pcc_sound_connected_e2e".to_string(),
+                assumptions: assumptions.clone(),
+            },
+        )
+        .unwrap();
+        let replayed_b = ReplayedKernelClaim::for_unit_test(
+            art_b,
+            [0x62u8; 32],
+            [0x72u8; 32],
+            ReplayedClaimBinding {
+                entry_symbol: "os_nvme_queue_exec".to_string(),
+                slot_vaddr: Some(0x0020_d000),
+                spec_id: shared_spec_id,
+                contract_id: shared_contract_id,
+                abi_id: shared_abi_id,
+                canonical_ssa_blake3: ssa_b,
+                source_observation_model: "noble-storeworld-ssa".to_string(),
+                target_observation_model: "x86_64-sysv-pvh".to_string(),
+                composition_theorem_name: "consumer_sw_pcc_sound_connected_e2e".to_string(),
+                assumptions,
+            },
+        )
+        .unwrap();
+
+        reg.register_replayed(sp_a.clone(), &replayed_a).unwrap();
+        reg.register_replayed(br_a.clone(), &replayed_a).unwrap();
+        reg.register_replayed(sp_b.clone(), &replayed_b).unwrap();
+        reg.register_replayed(br_b.clone(), &replayed_b).unwrap();
+
+        let join_a = reg
+            .require_release_kernel(shared_spec_id, shared_contract_id, ssa_a, art_a)
+            .expect("Candidate A must join cleanly");
+        let join_b = reg
+            .require_release_kernel(shared_spec_id, shared_contract_id, ssa_b, art_b)
+            .expect("Candidate B must join cleanly");
+
+        assert_eq!(join_a.spec_id, shared_spec_id);
+        assert_eq!(join_a.contract_id, shared_contract_id);
+        assert_eq!(join_a.abi_id, shared_abi_id);
+        assert_eq!(join_b.spec_id, shared_spec_id);
+        assert_eq!(join_b.contract_id, shared_contract_id);
+        assert_eq!(join_b.abi_id, shared_abi_id);
+
+        assert_eq!(join_a.canonical_ssa_blake3, ssa_a);
+        assert_eq!(join_a.artifact_blake3, art_a);
+        assert_eq!(join_a.source_property_claim_id, sp_a.claim_id);
+        assert_eq!(join_a.byte_refinement_claim_id, br_a.claim_id);
+        assert_eq!(join_a.provenance, ClaimProvenance::CheckerReplayed);
+
+        assert_eq!(join_b.canonical_ssa_blake3, ssa_b);
+        assert_eq!(join_b.artifact_blake3, art_b);
+        assert_eq!(join_b.source_property_claim_id, sp_b.claim_id);
+        assert_eq!(join_b.byte_refinement_claim_id, br_b.claim_id);
+        assert_eq!(join_b.provenance, ClaimProvenance::CheckerReplayed);
+
+        assert_ne!(join_a.canonical_ssa_blake3, join_b.canonical_ssa_blake3);
+        assert_ne!(join_a.artifact_blake3, join_b.artifact_blake3);
+        assert_ne!(
+            join_a.source_property_claim_id,
+            join_b.source_property_claim_id
+        );
+        assert_ne!(
+            join_a.byte_refinement_claim_id,
+            join_b.byte_refinement_claim_id
+        );
+
+        // Cross-joining Candidate A SSA with Candidate B artifact MUST still fail closed!
+        let err_cross = reg
+            .require_release_kernel(shared_spec_id, shared_contract_id, ssa_a, art_b)
+            .expect_err("cross-candidate (ssa_A, art_B) MUST fail closed even when both A & B exist");
+        assert_eq!(err_cross.code, E_CLAIM_MISSING_BYTE_REFINEMENT);
+    }
 }

@@ -65,6 +65,7 @@ pub const E_PROFILE_UNVERIFIED_RX_CEILING_EXCEEDED: &str =
 pub const E_PROFILE_BOOT_POLICY_MISMATCH: &str = "E_PROFILE_BOOT_POLICY_MISMATCH";
 pub const E_PROFILE_EMPTY_SPEC: &str = "E_PROFILE_EMPTY_SPEC";
 pub const E_PROFILE_UNEXPECTED_ENTRY: &str = "E_PROFILE_UNEXPECTED_ENTRY";
+pub const E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED: &str = "E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED";
 
 /// Explicit physical memory address in guest/loader physical address space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -222,10 +223,87 @@ impl VerifiedR5BootAudit {
     }
 }
 
+/// Closed candidate-pinning policy for a required [`ProfileEntry`].
+///
+/// - [`Self::PinnedCandidate`] pins the slot to one exact candidate `(canonical_ssa_blake3,
+///   artifact_blake3)`. Production R5 release profiles MUST use `PinnedCandidate` in both static
+///   and live modes.
+/// - [`Self::BehavioralContractOnly`] is reserved strictly for Step 3 candidate-parametric
+///   connected obligations and is **UNCONDITIONALLY REFUSED** with
+///   [`E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED`] at every admission/verification authority
+///   constructor (`LoaderImage::<StaticPvh>::admit_entry`, `AdmittedOsImage::admit_static_pvh`,
+///   and `run_verify_release_profile_with_spec`).
+///
+/// Intentionally does NOT implement `Deserialize` or `Default`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidatePinPolicy {
+    PinnedCandidate {
+        expected_canonical_ssa_blake3: [u8; 32],
+        expected_artifact_blake3: [u8; 32],
+    },
+    BehavioralContractOnly,
+}
+
+/// Pure, read-only policy-identity comparison witness returned by
+/// [`ProfileEntry::matches_policy_identity`].
+///
+/// Strictly private fields; NO `Deserialize`, NO `Default`, and intentionally CANNOT convert to
+/// [`AdmittedEntry`] or [`AdmittedOsImage`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyIdentityMatch {
+    entry_symbol: String,
+    entry_vaddr: u64,
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    candidate_canonical_ssa_blake3: [u8; 32],
+    candidate_artifact_blake3: [u8; 32],
+    composition_theorem_name: String,
+    candidate_pin: CandidatePinPolicy,
+}
+
+impl PolicyIdentityMatch {
+    pub fn entry_symbol(&self) -> &str {
+        &self.entry_symbol
+    }
+
+    pub fn entry_vaddr(&self) -> u64 {
+        self.entry_vaddr
+    }
+
+    pub fn spec_id(&self) -> [u8; 32] {
+        self.spec_id
+    }
+
+    pub fn contract_id(&self) -> [u8; 32] {
+        self.contract_id
+    }
+
+    pub fn abi_id(&self) -> [u8; 32] {
+        self.abi_id
+    }
+
+    pub fn candidate_canonical_ssa_blake3(&self) -> [u8; 32] {
+        self.candidate_canonical_ssa_blake3
+    }
+
+    pub fn candidate_artifact_blake3(&self) -> [u8; 32] {
+        self.candidate_artifact_blake3
+    }
+
+    pub fn composition_theorem_name(&self) -> &str {
+        &self.composition_theorem_name
+    }
+
+    pub fn candidate_pin(&self) -> CandidatePinPolicy {
+        self.candidate_pin
+    }
+}
+
 /// Policy-selected required kernel slot inside a compiled-in release profile.
 ///
-/// Exhaustively matched with ZERO `..` wildcards in `LoaderImage::<StaticPvh>::admit_entry`
-/// and `AdmittedOsImage::admit_static_pvh`.
+/// Exhaustively matched with ZERO `..` wildcards in [`ProfileEntry::matches_policy_identity`],
+/// `LoaderImage::<StaticPvh>::admit_entry`, and `AdmittedOsImage::admit_static_pvh`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileEntry {
     pub entry_symbol: String,
@@ -234,14 +312,179 @@ pub struct ProfileEntry {
     pub expected_spec_id: [u8; 32],
     pub expected_contract_id: [u8; 32],
     pub expected_abi_id: [u8; 32],
-    pub expected_canonical_ssa_blake3: [u8; 32],
-    pub expected_artifact_blake3: Option<[u8; 32]>,
+    pub candidate_pin: CandidatePinPolicy,
     pub required_source_observation_model: String,
     pub required_target_observation_model: String,
     pub required_composition_theorem: String,
     pub required_assumptions: Vec<String>,
     pub connected_proof_available: bool,
     pub missing_obligation_reason: Option<String>,
+}
+
+impl ProfileEntry {
+    /// Pure, non-admission policy identity check comparing a sealed [`ReplayedKernelClaim`]
+    /// against this [`ProfileEntry`] without minting any admission authority.
+    ///
+    /// - Enforces strict fixed-slot matching (`claim.slot_vaddr() == Some(self.entry_vaddr)`).
+    /// - Under [`CandidatePinPolicy::PinnedCandidate`], checks exact candidate SSA & artifact digests.
+    /// - Under [`CandidatePinPolicy::BehavioralContractOnly`], matches strictly on behavioral
+    ///   4-layer identity `(spec_id, contract_id, abi_id)`, slot, observation models, composition
+    ///   theorem, and assumptions — permitting multiple distinct candidates `(canonical_ssa_blake3,
+    ///   artifact_blake3)` to match the same behavioral policy while NEVER minting `AdmittedEntry`
+    ///   or `AdmittedOsImage`.
+    pub fn matches_policy_identity(
+        &self,
+        claim: &ReplayedKernelClaim,
+    ) -> Result<PolicyIdentityMatch, LoaderImageError> {
+        let ProfileEntry {
+            entry_symbol,
+            entry_vaddr,
+            expected_len,
+            expected_spec_id,
+            expected_contract_id,
+            expected_abi_id,
+            candidate_pin,
+            required_source_observation_model,
+            required_target_observation_model,
+            required_composition_theorem,
+            required_assumptions,
+            connected_proof_available,
+            missing_obligation_reason,
+        } = self;
+
+        if !*connected_proof_available {
+            let detail = missing_obligation_reason
+                .as_deref()
+                .unwrap_or("connected source-to-bytes proof obligation is not yet discharged");
+            return Err(LoaderImageError::new(
+                E_PROFILE_MISSING_CONNECTED_OBLIGATION,
+                format!(
+                    "policy entry `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B) lacks connected obligation: {detail}"
+                ),
+            ));
+        }
+
+        if claim.entry_symbol() != entry_symbol.as_str() {
+            return Err(LoaderImageError::new(
+                E_LOADER_ENTRY_SYMBOL_MISMATCH,
+                format!(
+                    "claim entry_symbol `{}` disagrees with required `{entry_symbol}`",
+                    claim.entry_symbol()
+                ),
+            ));
+        }
+
+        match claim.slot_vaddr() {
+            Some(claim_slot_va) if claim_slot_va == *entry_vaddr => {}
+            Some(claim_slot_va) => {
+                return Err(LoaderImageError::new(
+                    E_LOADER_SLOT_VADDR_MISMATCH,
+                    format!(
+                        "claim bound to slot 0x{claim_slot_va:x} cannot match fixed slot 0x{entry_vaddr:x} (`{entry_symbol}`)"
+                    ),
+                ));
+            }
+            None => {
+                return Err(LoaderImageError::new(
+                    E_LOADER_SLOT_VADDR_MISMATCH,
+                    format!(
+                        "claim omits required fixed slot_vaddr for slot 0x{entry_vaddr:x} (`{entry_symbol}`)"
+                    ),
+                ));
+            }
+        }
+
+        if claim.spec_id() != *expected_spec_id
+            || claim.contract_id() != *expected_contract_id
+            || claim.abi_id() != *expected_abi_id
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_CLAIM_POLICY_MISMATCH,
+                format!(
+                    "ReplayedKernelClaim (spec_id/contract_id/abi_id) disagrees with ProfileEntry `{entry_symbol}`"
+                ),
+            ));
+        }
+
+        match candidate_pin {
+            CandidatePinPolicy::PinnedCandidate {
+                expected_canonical_ssa_blake3,
+                expected_artifact_blake3,
+            } => {
+                if claim.canonical_ssa_blake3() != *expected_canonical_ssa_blake3 {
+                    return Err(LoaderImageError::new(
+                        E_LOADER_CLAIM_POLICY_MISMATCH,
+                        format!(
+                            "ReplayedKernelClaim canonical_ssa_blake3 disagrees with pinned ProfileEntry `{entry_symbol}`"
+                        ),
+                    ));
+                }
+                if claim.artifact_blake3() != *expected_artifact_blake3 {
+                    return Err(LoaderImageError::new(
+                        E_LOADER_PROOF_ARTIFACT_MISMATCH,
+                        format!(
+                            "ReplayedKernelClaim artifact_blake3 disagrees with pinned ProfileEntry `{entry_symbol}`"
+                        ),
+                    ));
+                }
+            }
+            CandidatePinPolicy::BehavioralContractOnly => {
+                if claim.canonical_ssa_blake3() == [0u8; 32] {
+                    return Err(LoaderImageError::new(
+                        E_LOADER_INVALID_REPLAYED_CLAIM,
+                        "ReplayedKernelClaim canonical_ssa_blake3 must be non-zero",
+                    ));
+                }
+            }
+        }
+
+        if claim.source_observation_model() != required_source_observation_model.as_str()
+            || claim.target_observation_model() != required_target_observation_model.as_str()
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_OBSERVATION_MODEL_MISMATCH,
+                format!(
+                    "ReplayedKernelClaim observation models (`{}` -> `{}`) disagree with required (`{required_source_observation_model}` -> `{required_target_observation_model}`)",
+                    claim.source_observation_model(),
+                    claim.target_observation_model()
+                ),
+            ));
+        }
+
+        if claim.composition_theorem_name().trim().is_empty()
+            || required_composition_theorem.trim().is_empty()
+            || claim.composition_theorem_name() != required_composition_theorem.as_str()
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_COMPOSITION_THEOREM_MISMATCH,
+                format!(
+                    "ReplayedKernelClaim composition_theorem `{}` disagrees with required `{required_composition_theorem}`",
+                    claim.composition_theorem_name()
+                ),
+            ));
+        }
+
+        if claim.assumptions() != required_assumptions.as_slice() {
+            return Err(LoaderImageError::new(
+                E_LOADER_ASSUMPTION_MISMATCH,
+                format!(
+                    "ReplayedKernelClaim assumptions disagree with ProfileEntry `{entry_symbol}`"
+                ),
+            ));
+        }
+
+        Ok(PolicyIdentityMatch {
+            entry_symbol: entry_symbol.clone(),
+            entry_vaddr: *entry_vaddr,
+            spec_id: claim.spec_id(),
+            contract_id: claim.contract_id(),
+            abi_id: claim.abi_id(),
+            candidate_canonical_ssa_blake3: claim.canonical_ssa_blake3(),
+            candidate_artifact_blake3: claim.artifact_blake3(),
+            composition_theorem_name: claim.composition_theorem_name().to_string(),
+            candidate_pin: *candidate_pin,
+        })
+    }
 }
 
 /// Test-only binding fixture used strictly by `#[cfg(test)] ReplayedKernelClaim::for_unit_test`.
@@ -721,6 +964,7 @@ pub struct AdmittedEntry {
     image_generation: u64,
     rx_range: RxRange,
     entry_vaddr: u64,
+    proof_slot_vaddr: Option<u64>,
     entry_symbol: String,
     spec_id: [u8; 32],
     contract_id: [u8; 32],
@@ -749,6 +993,10 @@ impl AdmittedEntry {
 
     pub fn entry_vaddr(&self) -> u64 {
         self.entry_vaddr
+    }
+
+    pub fn proof_slot_vaddr(&self) -> Option<u64> {
+        self.proof_slot_vaddr
     }
 
     pub fn entry_symbol(&self) -> &str {
@@ -907,6 +1155,19 @@ impl AdmittedOsImage {
                     ),
                 ));
             }
+            if entry.proof_slot_vaddr() != Some(entry.entry_vaddr())
+                || entry.rx_range().vaddr() != entry.entry_vaddr()
+            {
+                return Err(LoaderImageError::new(
+                    E_LOADER_SLOT_VADDR_MISMATCH,
+                    format!(
+                        "AdmittedEntry `{}` proof_slot_vaddr ({:?}) disagrees with fixed slot 0x{:x}",
+                        entry.entry_symbol(),
+                        entry.proof_slot_vaddr(),
+                        entry.entry_vaddr()
+                    ),
+                ));
+            }
         }
 
         let mut matched_indices = vec![false; admitted_entries.len()];
@@ -920,8 +1181,7 @@ impl AdmittedOsImage {
                 expected_spec_id,
                 expected_contract_id,
                 expected_abi_id,
-                expected_canonical_ssa_blake3,
-                expected_artifact_blake3,
+                candidate_pin,
                 required_source_observation_model,
                 required_target_observation_model,
                 required_composition_theorem,
@@ -929,6 +1189,21 @@ impl AdmittedOsImage {
                 connected_proof_available,
                 missing_obligation_reason,
             } = req;
+
+            let (expected_canonical_ssa_blake3, expected_artifact_blake3) = match candidate_pin {
+                CandidatePinPolicy::PinnedCandidate {
+                    expected_canonical_ssa_blake3,
+                    expected_artifact_blake3,
+                } => (*expected_canonical_ssa_blake3, *expected_artifact_blake3),
+                CandidatePinPolicy::BehavioralContractOnly => {
+                    return Err(LoaderImageError::new(
+                        E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                        format!(
+                            "profile `{profile_name}` cannot admit `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B): CandidatePinPolicy::BehavioralContractOnly is unsupported until Step 3 candidate-parametric obligations land"
+                        ),
+                    ));
+                }
+            };
 
             if !*connected_proof_available {
                 let detail = missing_obligation_reason.as_deref().unwrap_or(
@@ -946,15 +1221,14 @@ impl AdmittedOsImage {
                 !matched_indices[idx]
                     && adm.entry_symbol() == entry_symbol.as_str()
                     && adm.entry_vaddr() == *entry_vaddr
+                    && adm.proof_slot_vaddr() == Some(*entry_vaddr)
                     && adm.rx_range().vaddr() == *entry_vaddr
                     && adm.rx_range().len() == *expected_len
                     && adm.spec_id() == *expected_spec_id
                     && adm.contract_id() == *expected_contract_id
                     && adm.abi_id() == *expected_abi_id
-                    && adm.canonical_ssa_blake3() == *expected_canonical_ssa_blake3
-                    && expected_artifact_blake3
-                        .map(|exp| adm.rx_range().range_blake3() == exp)
-                        .unwrap_or(true)
+                    && adm.canonical_ssa_blake3() == expected_canonical_ssa_blake3
+                    && adm.rx_range().range_blake3() == expected_artifact_blake3
                     && adm.source_observation_model() == required_source_observation_model.as_str()
                     && adm.target_observation_model() == required_target_observation_model.as_str()
                     && adm.composition_theorem_name() == required_composition_theorem.as_str()
@@ -962,6 +1236,20 @@ impl AdmittedOsImage {
             });
 
             let Some(idx) = found_idx else {
+                let wrong_slot_present = admitted_entries.iter().enumerate().any(|(idx, adm)| {
+                    !matched_indices[idx]
+                        && adm.entry_symbol() == entry_symbol.as_str()
+                        && (adm.proof_slot_vaddr() != Some(*entry_vaddr)
+                            || adm.entry_vaddr() != *entry_vaddr)
+                });
+                if wrong_slot_present {
+                    return Err(LoaderImageError::new(
+                        E_LOADER_SLOT_VADDR_MISMATCH,
+                        format!(
+                            "profile `{profile_name}` received AdmittedEntry for `{entry_symbol}` bound to a different slot than required 0x{entry_vaddr:x}"
+                        ),
+                    ));
+                }
                 return Err(LoaderImageError::new(
                     E_PROFILE_MISSING_CONNECTED_OBLIGATION,
                     format!(
@@ -1016,6 +1304,7 @@ impl AdmittedOsImage {
                 image_generation,
                 rx_range,
                 entry_vaddr,
+                proof_slot_vaddr,
                 entry_symbol,
                 spec_id,
                 contract_id,
@@ -1035,6 +1324,15 @@ impl AdmittedOsImage {
             h.update(&rx_range.len().to_le_bytes());
             h.update(&rx_range.range_blake3());
             h.update(&entry_vaddr.to_le_bytes());
+            match proof_slot_vaddr {
+                Some(va) => {
+                    h.update(&[1u8]);
+                    h.update(&va.to_le_bytes());
+                }
+                None => {
+                    h.update(&[0u8]);
+                }
+            }
             update_len_prefixed_str(&mut h, entry_symbol);
             h.update(spec_id);
             h.update(contract_id);
@@ -1327,12 +1625,17 @@ impl LoaderImage<StaticPvh> {
     }
 
     /// Policy-bound admission of one executable kernel slot:
+    /// - Refuses [`CandidatePinPolicy::BehavioralContractOnly`] fail-closed with
+    ///   [`E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED`] (Step 3 candidate-parametric obligations not
+    ///   yet wired),
     /// - Derives the [`RxRange`] strictly from `requirement.(entry_vaddr, expected_len)` (NEVER
     ///   from a caller-chosen range),
-    /// - Verifies exact `entry_vaddr`, `len`, `range_blake3 == proof.artifact_blake3()`,
-    ///   optional `expected_artifact_blake3`, `entry_symbol == requirement.entry_symbol`,
-    ///   `spec_id`, `contract_id`, `abi_id`, `canonical_ssa_blake3`, separated source/target
-    ///   observation models, non-empty checked composition theorem, and assumptions,
+    /// - Enforces strict fixed-slot proof binding (`proof.slot_vaddr() == Some(entry_vaddr)`,
+    ///   rejecting `None` with [`E_LOADER_SLOT_VADDR_MISMATCH`]),
+    /// - Verifies exact `entry_vaddr`, `len`, pinned `expected_artifact_blake3`,
+    ///   `range_blake3 == proof.artifact_blake3()`, `entry_symbol == requirement.entry_symbol`,
+    ///   `spec_id`, `contract_id`, `abi_id`, pinned `expected_canonical_ssa_blake3`, separated
+    ///   source/target observation models, non-empty checked composition theorem, and assumptions,
     /// - Binds the returned [`AdmittedEntry`] to `(self.image_blake3, self.image_generation)`.
     pub fn admit_entry(
         &self,
@@ -1346,8 +1649,7 @@ impl LoaderImage<StaticPvh> {
             expected_spec_id,
             expected_contract_id,
             expected_abi_id,
-            expected_canonical_ssa_blake3,
-            expected_artifact_blake3,
+            candidate_pin,
             required_source_observation_model,
             required_target_observation_model,
             required_composition_theorem,
@@ -1355,6 +1657,21 @@ impl LoaderImage<StaticPvh> {
             connected_proof_available,
             missing_obligation_reason,
         } = requirement;
+
+        let (expected_canonical_ssa_blake3, expected_artifact_blake3) = match candidate_pin {
+            CandidatePinPolicy::PinnedCandidate {
+                expected_canonical_ssa_blake3,
+                expected_artifact_blake3,
+            } => (*expected_canonical_ssa_blake3, *expected_artifact_blake3),
+            CandidatePinPolicy::BehavioralContractOnly => {
+                return Err(LoaderImageError::new(
+                    E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                    format!(
+                        "cannot admit `{entry_symbol}` (0x{entry_vaddr:x}, {expected_len} B): CandidatePinPolicy::BehavioralContractOnly is unsupported until Step 3 candidate-parametric obligations land"
+                    ),
+                ));
+            }
+        };
 
         if !*connected_proof_available {
             let detail = missing_obligation_reason
@@ -1377,15 +1694,13 @@ impl LoaderImage<StaticPvh> {
             ));
         }
 
-        if let Some(expected_art) = expected_artifact_blake3 {
-            if rx_range.range_blake3() != *expected_art {
-                return Err(LoaderImageError::new(
-                    E_LOADER_RANGE_BLAKE3_MISMATCH,
-                    format!(
-                        "slot `{entry_symbol}` [0x{entry_vaddr:x}..+0x{expected_len:x}) range BLAKE3 disagrees with profile expected_artifact_blake3"
-                    ),
-                ));
-            }
+        if rx_range.range_blake3() != expected_artifact_blake3 {
+            return Err(LoaderImageError::new(
+                E_LOADER_RANGE_BLAKE3_MISMATCH,
+                format!(
+                    "slot `{entry_symbol}` [0x{entry_vaddr:x}..+0x{expected_len:x}) range BLAKE3 disagrees with profile expected_artifact_blake3"
+                ),
+            ));
         }
 
         if proof.entry_symbol() != entry_symbol.as_str() {
@@ -1398,12 +1713,21 @@ impl LoaderImage<StaticPvh> {
             ));
         }
 
-        if let Some(proof_slot_va) = proof.slot_vaddr() {
-            if proof_slot_va != *entry_vaddr {
+        match proof.slot_vaddr() {
+            Some(proof_slot_va) if proof_slot_va == *entry_vaddr => {}
+            Some(proof_slot_va) => {
                 return Err(LoaderImageError::new(
                     E_LOADER_SLOT_VADDR_MISMATCH,
                     format!(
                         "proof bound to slot 0x{proof_slot_va:x} cannot discharge required slot 0x{entry_vaddr:x} (`{entry_symbol}`)"
+                    ),
+                ));
+            }
+            None => {
+                return Err(LoaderImageError::new(
+                    E_LOADER_SLOT_VADDR_MISMATCH,
+                    format!(
+                        "proof omits required fixed slot_vaddr for slot 0x{entry_vaddr:x} (`{entry_symbol}`)"
                     ),
                 ));
             }
@@ -1421,7 +1745,7 @@ impl LoaderImage<StaticPvh> {
         if proof.spec_id() != *expected_spec_id
             || proof.contract_id() != *expected_contract_id
             || proof.abi_id() != *expected_abi_id
-            || proof.canonical_ssa_blake3() != *expected_canonical_ssa_blake3
+            || proof.canonical_ssa_blake3() != expected_canonical_ssa_blake3
         {
             return Err(LoaderImageError::new(
                 E_LOADER_CLAIM_POLICY_MISMATCH,
@@ -1471,6 +1795,7 @@ impl LoaderImage<StaticPvh> {
             image_generation: self.image_generation,
             rx_range,
             entry_vaddr: *entry_vaddr,
+            proof_slot_vaddr: proof.slot_vaddr(),
             entry_symbol: entry_symbol.clone(),
             spec_id: proof.spec_id(),
             contract_id: proof.contract_id(),
@@ -1809,8 +2134,10 @@ mod tests {
             expected_spec_id: [0x11; 32],
             expected_contract_id: [0x22; 32],
             expected_abi_id: [0x33; 32],
-            expected_canonical_ssa_blake3: [0x44; 32],
-            expected_artifact_blake3: Some(artifact_b3),
+            candidate_pin: CandidatePinPolicy::PinnedCandidate {
+                expected_canonical_ssa_blake3: [0x44; 32],
+                expected_artifact_blake3: artifact_b3,
+            },
             required_source_observation_model: "noble-storeworld-ssa".to_string(),
             required_target_observation_model: "x86_64-sysv-pvh".to_string(),
             required_composition_theorem: "consumer_sw_pcc_sound_connected_e2e".to_string(),
@@ -1823,8 +2150,27 @@ mod tests {
         }
     }
 
+    fn pinned_ssa_from_req(req: &ProfileEntry) -> [u8; 32] {
+        match req.candidate_pin {
+            CandidatePinPolicy::PinnedCandidate {
+                expected_canonical_ssa_blake3,
+                expected_artifact_blake3: _,
+            } => expected_canonical_ssa_blake3,
+            CandidatePinPolicy::BehavioralContractOnly => [0x44; 32],
+        }
+    }
+
     fn make_test_replayed_claim(
         req: &ProfileEntry,
+        artifact_b3: [u8; 32],
+        slot_vaddr: Option<u64>,
+    ) -> ReplayedKernelClaim {
+        make_test_replayed_claim_with_ssa(req, pinned_ssa_from_req(req), artifact_b3, slot_vaddr)
+    }
+
+    fn make_test_replayed_claim_with_ssa(
+        req: &ProfileEntry,
+        canonical_ssa_blake3: [u8; 32],
         artifact_b3: [u8; 32],
         slot_vaddr: Option<u64>,
     ) -> ReplayedKernelClaim {
@@ -1838,7 +2184,7 @@ mod tests {
                 spec_id: req.expected_spec_id,
                 contract_id: req.expected_contract_id,
                 abi_id: req.expected_abi_id,
-                canonical_ssa_blake3: req.expected_canonical_ssa_blake3,
+                canonical_ssa_blake3,
                 source_observation_model: req.required_source_observation_model.clone(),
                 target_observation_model: req.required_target_observation_model.clone(),
                 composition_theorem_name: req.required_composition_theorem.clone(),
@@ -1924,22 +2270,32 @@ mod tests {
 
     #[test]
     fn kill_right_proof_for_wrong_slot_denied() {
-        // Case A: distinct bytes in GPU slot -> NVMe proof cannot admit GPU slot.
+        // Case A1: GPU slot pins its real bytes, but receives NVMe proof -> E_LOADER_PROOF_ARTIFACT_MISMATCH.
         let nvme_code = vec![0x90u8; R5_NVME_LEN as usize];
         let gpu_code = vec![0xC3u8; R5_GPU_LEN as usize];
         let elf = build_valid_r5_pvh_fixture(&nvme_code, &gpu_code);
         let nvme_b3 = *blake3::hash(&nvme_code).as_bytes();
+        let gpu_slice_b3 = *blake3::hash(&gpu_code[..R5_NVME_LEN as usize]).as_bytes();
         let img = LoaderImage::<StaticPvh>::from_bytes(elf, 1).unwrap();
 
-        let mut gpu_slot_req = make_nvme_requirement(nvme_b3);
+        let mut gpu_slot_req = make_nvme_requirement(gpu_slice_b3);
         gpu_slot_req.entry_vaddr = R5_GPU_VADDR;
-        gpu_slot_req.expected_artifact_blake3 = None;
-        let nvme_proof = make_test_replayed_claim(&make_nvme_requirement(nvme_b3), nvme_b3, None);
+        let nvme_proof_at_gpu_va =
+            make_test_replayed_claim(&make_nvme_requirement(nvme_b3), nvme_b3, Some(R5_GPU_VADDR));
 
         let err_bytes = img
-            .admit_entry(&gpu_slot_req, &nvme_proof)
+            .admit_entry(&gpu_slot_req, &nvme_proof_at_gpu_va)
             .expect_err("right proof for wrong slot (different bytes) MUST fail closed");
         assert_eq!(err_bytes.code, E_LOADER_PROOF_ARTIFACT_MISMATCH);
+
+        // Case A2 (Astra Req #2): Fixed-slot ProfileEntry MUST reject `slot_vaddr: None` with
+        // `E_LOADER_SLOT_VADDR_MISMATCH`, even on exact matching bytes and identities!
+        let nvme_req = make_nvme_requirement(nvme_b3);
+        let unpinned_slot_proof = make_test_replayed_claim(&nvme_req, nvme_b3, None);
+        let err_none_slot = img
+            .admit_entry(&nvme_req, &unpinned_slot_proof)
+            .expect_err("fixed-slot ProfileEntry MUST reject slot_vaddr: None");
+        assert_eq!(err_none_slot.code, E_LOADER_SLOT_VADDR_MISMATCH);
 
         // Case B: even if BOTH slots contain identical bytes, a proof bound to slot 0x0020d000
         // MUST be denied when applied to slot 0x0020e000!
@@ -1947,13 +2303,40 @@ mod tests {
         let elf_dup = build_valid_r5_pvh_fixture(&identical[..R5_NVME_LEN as usize], &identical);
         let dup_b3 = *blake3::hash(&identical[..R5_NVME_LEN as usize]).as_bytes();
         let img_dup = LoaderImage::<StaticPvh>::from_bytes(elf_dup, 1).unwrap();
+        let boot_dup = img_dup.audit_r5_boot_bound().unwrap();
+
+        let mut dup_gpu_slot_req = make_nvme_requirement(dup_b3);
+        dup_gpu_slot_req.entry_vaddr = R5_GPU_VADDR;
 
         let slot_bound_proof =
             make_test_replayed_claim(&make_nvme_requirement(dup_b3), dup_b3, Some(R5_NVME_VADDR));
         let err_slot = img_dup
-            .admit_entry(&gpu_slot_req, &slot_bound_proof)
+            .admit_entry(&dup_gpu_slot_req, &slot_bound_proof)
             .expect_err("slot-bound proof for another slot MUST fail closed even on identical bytes");
         assert_eq!(err_slot.code, E_LOADER_SLOT_VADDR_MISMATCH);
+
+        // Case C (Astra Req #2): Even an already-admitted entry for 0x0020d000 MUST be denied at
+        // `AdmittedOsImage::admit_static_pvh` when the contract requires slot 0x0020e000!
+        let nvme_dup_req = make_nvme_requirement(dup_b3);
+        let admitted_at_nvme_slot = img_dup
+            .admit_entry(&nvme_dup_req, &slot_bound_proof)
+            .expect("valid admission at NVMe slot");
+        assert_eq!(admitted_at_nvme_slot.proof_slot_vaddr(), Some(R5_NVME_VADDR));
+        let err_os_wrong_slot = AdmittedOsImage::admit_static_pvh(
+            &img_dup,
+            &StaticPvhProfileContract {
+                profile_name: "r5-wrong-slot-check",
+                expected_boot_entry_vaddr: R5_BOOT_ENTRY,
+                expected_pml4_vaddr: R5_PML4_VADDR,
+                expected_guard_vaddr: R5_GUARD_VADDR,
+                max_unverified_rx_bytes: R5_RX_PAGE_COUNT * PAGE_SIZE,
+                required_entries: std::slice::from_ref(&dup_gpu_slot_req),
+            },
+            boot_dup,
+            vec![admitted_at_nvme_slot],
+        )
+        .expect_err("AdmittedOsImage::admit_static_pvh MUST reject AdmittedEntry from wrong slot");
+        assert_eq!(err_os_wrong_slot.code, E_LOADER_SLOT_VADDR_MISMATCH);
     }
 
     #[test]
@@ -2018,7 +2401,7 @@ mod tests {
                 spec_id: base_req.expected_spec_id,
                 contract_id: base_req.expected_contract_id,
                 abi_id: base_req.expected_abi_id,
-                canonical_ssa_blake3: base_req.expected_canonical_ssa_blake3,
+                canonical_ssa_blake3: pinned_ssa_from_req(&base_req),
                 source_observation_model: "noble-storeworld-ssa".to_string(),
                 target_observation_model: "x86_64-sysv-pvh".to_string(),
                 composition_theorem_name: "   ".to_string(),
@@ -2306,13 +2689,14 @@ mod tests {
             .map(|s| (*s).to_string())
             .collect();
 
+        let req_ssa = pinned_ssa_from_req(&req);
         let mk_binding = |thm: &str| ConnectedEvidenceIdentity {
             entry_symbol: req.entry_symbol.clone(),
             slot_vaddr: Some(R5_NVME_VADDR),
             spec_id: req.expected_spec_id,
             contract_id: req.expected_contract_id,
             abi_id: req.expected_abi_id,
-            canonical_ssa_blake3: req.expected_canonical_ssa_blake3,
+            canonical_ssa_blake3: req_ssa,
             composition_theorem: thm.to_string(),
         };
 
@@ -2320,7 +2704,7 @@ mod tests {
         let generic_evidence = ReleaseEvidence::for_unit_test_with_subject(
             Subject::StoreWorld {
                 fn_name: req.entry_symbol.clone(),
-                ssa_blake3: req.expected_canonical_ssa_blake3,
+                ssa_blake3: req_ssa,
                 elf_text_blake3: nvme_b3,
                 stmt_blake3: [0x99; 32],
             },
@@ -2351,7 +2735,7 @@ mod tests {
         let incomplete_connected_evidence = ReleaseEvidence::for_unit_test_with_subject(
             Subject::StoreWorldConnectedNvme {
                 fn_name: req.entry_symbol.clone(),
-                ssa_blake3: req.expected_canonical_ssa_blake3,
+                ssa_blake3: req_ssa,
                 elf_text_blake3: nvme_b3,
                 stmt_blake3: [0x99; 32],
                 connected_theorem: CONNECTED_NVME_E2E_THEOREM.to_string(),
@@ -2370,7 +2754,7 @@ mod tests {
         let connected_evidence = ReleaseEvidence::for_unit_test_with_subject(
             Subject::StoreWorldConnectedNvme {
                 fn_name: req.entry_symbol.clone(),
-                ssa_blake3: req.expected_canonical_ssa_blake3,
+                ssa_blake3: req_ssa,
                 elf_text_blake3: nvme_b3,
                 stmt_blake3: [0xAA; 32],
                 connected_theorem: CONNECTED_NVME_E2E_THEOREM.to_string(),
@@ -2401,5 +2785,232 @@ mod tests {
             .expect("genuine connected ReplayedKernelClaim MUST admit the NVMe slot");
         assert_eq!(admitted.composition_theorem_name(), CONNECTED_NVME_E2E_THEOREM);
         assert_eq!(admitted.rx_range().range_blake3(), nvme_b3);
+    }
+
+    /// Astra Amendment #1: `CandidatePinPolicy::BehavioralContractOnly` MUST be unconditionally
+    /// refused with `E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED` at BOTH public authority constructors
+    /// (`LoaderImage::<StaticPvh>::admit_entry` AND `AdmittedOsImage::admit_static_pvh`) — NEVER
+    /// minting `AdmittedEntry` or `AdmittedOsImage` even in unit tests.
+    #[test]
+    fn kill_behavioral_contract_only_denied_at_both_admission_authorities() {
+        let nvme_code = vec![0x90u8; R5_NVME_LEN as usize];
+        let gpu_code = vec![0xC3u8; R5_GPU_LEN as usize];
+        let elf = build_valid_r5_pvh_fixture(&nvme_code, &gpu_code);
+        let nvme_b3 = *blake3::hash(&nvme_code).as_bytes();
+        let img = LoaderImage::<StaticPvh>::from_bytes(elf, 1).expect("valid StaticPvh");
+        let boot_audit = img.audit_r5_boot_bound().expect("bound boot audit");
+
+        let pinned_req = make_nvme_requirement(nvme_b3);
+        let proof = make_test_replayed_claim(&pinned_req, nvme_b3, Some(R5_NVME_VADDR));
+        let pinned_admitted = img
+            .admit_entry(&pinned_req, &proof)
+            .expect("pinned admission succeeds");
+
+        let mut behavioral_req = pinned_req;
+        behavioral_req.candidate_pin = CandidatePinPolicy::BehavioralContractOnly;
+
+        // 1. Denied at `LoaderImage::<StaticPvh>::admit_entry`
+        let err_admit_entry = img
+            .admit_entry(&behavioral_req, &proof)
+            .expect_err("BehavioralContractOnly MUST be denied at admit_entry");
+        assert_eq!(err_admit_entry.code, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED);
+
+        // 2. Denied at `AdmittedOsImage::admit_static_pvh` (both with empty entries and with a
+        //    valid pinned AdmittedEntry supplied)
+        let contract = StaticPvhProfileContract {
+            profile_name: "r5-behavioral-only-forbidden",
+            expected_boot_entry_vaddr: R5_BOOT_ENTRY,
+            expected_pml4_vaddr: R5_PML4_VADDR,
+            expected_guard_vaddr: R5_GUARD_VADDR,
+            max_unverified_rx_bytes: R5_RX_PAGE_COUNT * PAGE_SIZE - R5_NVME_LEN,
+            required_entries: std::slice::from_ref(&behavioral_req),
+        };
+        let err_os_empty =
+            AdmittedOsImage::admit_static_pvh(&img, &contract, boot_audit, Vec::new())
+                .expect_err("BehavioralContractOnly MUST be denied at admit_static_pvh (empty)");
+        assert_eq!(err_os_empty.code, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED);
+
+        let err_os_with_entry =
+            AdmittedOsImage::admit_static_pvh(&img, &contract, boot_audit, vec![pinned_admitted])
+                .expect_err("BehavioralContractOnly MUST be denied at admit_static_pvh (populated)");
+        assert_eq!(err_os_with_entry.code, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED);
+    }
+
+    /// Pure non-admission `PolicyIdentityMatch` accepts distinct Candidates A & B sharing the exact
+    /// same behavioral `(spec_id, contract_id, abi_id)` while rejecting wrong `slot_vaddr`
+    /// (including `None`), wrong `spec_id`/`contract_id`/`abi_id`, wrong `entry_symbol`, wrong
+    /// `composition_theorem`, wrong observation models, and wrong assumptions.
+    #[test]
+    fn policy_identity_match_multi_candidate_ab_and_negative_controls() {
+        let ssa_a = [0xA1u8; 32];
+        let art_a = [0xA2u8; 32];
+        let ssa_b = [0xB1u8; 32];
+        let art_b = [0xB2u8; 32];
+
+        let mut pinned_a_req = make_nvme_requirement(art_a);
+        pinned_a_req.candidate_pin = CandidatePinPolicy::PinnedCandidate {
+            expected_canonical_ssa_blake3: ssa_a,
+            expected_artifact_blake3: art_a,
+        };
+        let mut behavioral_req = pinned_a_req.clone();
+        behavioral_req.candidate_pin = CandidatePinPolicy::BehavioralContractOnly;
+
+        let claim_a =
+            make_test_replayed_claim_with_ssa(&behavioral_req, ssa_a, art_a, Some(R5_NVME_VADDR));
+        let claim_b =
+            make_test_replayed_claim_with_ssa(&behavioral_req, ssa_b, art_b, Some(R5_NVME_VADDR));
+
+        // 1. BehavioralContractOnly matcher accepts BOTH Candidate A and Candidate B under the
+        //    exact same `(spec_id, contract_id, abi_id)`!
+        let match_a = behavioral_req
+            .matches_policy_identity(&claim_a)
+            .expect("Candidate A must match behavioral policy identity");
+        let match_b = behavioral_req
+            .matches_policy_identity(&claim_b)
+            .expect("Candidate B must match behavioral policy identity");
+        assert_eq!(match_a.entry_symbol(), "os_nvme_queue_exec");
+        assert_eq!(match_a.entry_vaddr(), R5_NVME_VADDR);
+        assert_eq!(match_a.spec_id(), match_b.spec_id());
+        assert_eq!(match_a.contract_id(), match_b.contract_id());
+        assert_eq!(match_a.abi_id(), match_b.abi_id());
+        assert_eq!(match_a.candidate_canonical_ssa_blake3(), ssa_a);
+        assert_eq!(match_a.candidate_artifact_blake3(), art_a);
+        assert_eq!(match_b.candidate_canonical_ssa_blake3(), ssa_b);
+        assert_eq!(match_b.candidate_artifact_blake3(), art_b);
+        assert_ne!(
+            match_a.candidate_canonical_ssa_blake3(),
+            match_b.candidate_canonical_ssa_blake3()
+        );
+        assert_ne!(
+            match_a.candidate_artifact_blake3(),
+            match_b.candidate_artifact_blake3()
+        );
+        assert_eq!(
+            match_a.candidate_pin(),
+            CandidatePinPolicy::BehavioralContractOnly
+        );
+        assert_eq!(
+            match_a.composition_theorem_name(),
+            "consumer_sw_pcc_sound_connected_e2e"
+        );
+
+        // 2. PinnedCandidate accepts Candidate A, rejects Candidate B (wrong SSA / wrong artifact).
+        assert!(pinned_a_req.matches_policy_identity(&claim_a).is_ok());
+        assert_eq!(
+            pinned_a_req
+                .matches_policy_identity(&claim_b)
+                .unwrap_err()
+                .code,
+            E_LOADER_CLAIM_POLICY_MISMATCH
+        );
+        let claim_a_wrong_art =
+            make_test_replayed_claim_with_ssa(&behavioral_req, ssa_a, art_b, Some(R5_NVME_VADDR));
+        assert_eq!(
+            pinned_a_req
+                .matches_policy_identity(&claim_a_wrong_art)
+                .unwrap_err()
+                .code,
+            E_LOADER_PROOF_ARTIFACT_MISMATCH
+        );
+
+        // 3. Rejects `slot_vaddr: None` and wrong `slot_vaddr: Some(R5_GPU_VADDR)`.
+        let claim_none_slot = make_test_replayed_claim_with_ssa(&behavioral_req, ssa_a, art_a, None);
+        assert_eq!(
+            behavioral_req
+                .matches_policy_identity(&claim_none_slot)
+                .unwrap_err()
+                .code,
+            E_LOADER_SLOT_VADDR_MISMATCH
+        );
+        let claim_wrong_slot =
+            make_test_replayed_claim_with_ssa(&behavioral_req, ssa_a, art_a, Some(R5_GPU_VADDR));
+        assert_eq!(
+            behavioral_req
+                .matches_policy_identity(&claim_wrong_slot)
+                .unwrap_err()
+                .code,
+            E_LOADER_SLOT_VADDR_MISMATCH
+        );
+
+        // 4. Rejects wrong `contract_id`, wrong `abi_id`, wrong `spec_id`.
+        let mut bad_contract_req = behavioral_req.clone();
+        bad_contract_req.expected_contract_id = [0x99; 32];
+        assert_eq!(
+            bad_contract_req
+                .matches_policy_identity(&claim_a)
+                .unwrap_err()
+                .code,
+            E_LOADER_CLAIM_POLICY_MISMATCH
+        );
+        let mut bad_abi_req = behavioral_req.clone();
+        bad_abi_req.expected_abi_id = [0x98; 32];
+        assert_eq!(
+            bad_abi_req
+                .matches_policy_identity(&claim_a)
+                .unwrap_err()
+                .code,
+            E_LOADER_CLAIM_POLICY_MISMATCH
+        );
+        let mut bad_spec_req = behavioral_req.clone();
+        bad_spec_req.expected_spec_id = [0x97; 32];
+        assert_eq!(
+            bad_spec_req
+                .matches_policy_identity(&claim_a)
+                .unwrap_err()
+                .code,
+            E_LOADER_CLAIM_POLICY_MISMATCH
+        );
+
+        // 5. Rejects wrong `composition_theorem`, wrong `entry_symbol`, wrong observation model,
+        //    wrong assumptions, and missing connected obligation.
+        let mut bad_thm_req = behavioral_req.clone();
+        bad_thm_req.required_composition_theorem = "sw_store_world_pcc_sound".to_string();
+        assert_eq!(
+            bad_thm_req
+                .matches_policy_identity(&claim_a)
+                .unwrap_err()
+                .code,
+            E_LOADER_COMPOSITION_THEOREM_MISMATCH
+        );
+
+        let mut bad_sym_req = behavioral_req.clone();
+        bad_sym_req.entry_symbol = "os_other_exec".to_string();
+        assert_eq!(
+            bad_sym_req
+                .matches_policy_identity(&claim_a)
+                .unwrap_err()
+                .code,
+            E_LOADER_ENTRY_SYMBOL_MISMATCH
+        );
+
+        let mut bad_obs_req = behavioral_req.clone();
+        bad_obs_req.required_target_observation_model = "aarch64-pvh".to_string();
+        assert_eq!(
+            bad_obs_req
+                .matches_policy_identity(&claim_a)
+                .unwrap_err()
+                .code,
+            E_LOADER_OBSERVATION_MODEL_MISMATCH
+        );
+
+        let mut bad_assump_req = behavioral_req.clone();
+        bad_assump_req.required_assumptions = vec!["single-core-if=0".to_string()];
+        assert_eq!(
+            bad_assump_req
+                .matches_policy_identity(&claim_a)
+                .unwrap_err()
+                .code,
+            E_LOADER_ASSUMPTION_MISMATCH
+        );
+
+        let mut unavail_req = behavioral_req;
+        unavail_req.connected_proof_available = false;
+        assert_eq!(
+            unavail_req
+                .matches_policy_identity(&claim_a)
+                .unwrap_err()
+                .code,
+            E_PROFILE_MISSING_CONNECTED_OBLIGATION
+        );
     }
 }

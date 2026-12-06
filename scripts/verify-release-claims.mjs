@@ -34,6 +34,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { blake3Bytes, blake3Domain, bytesToHex } from "../tools/noble-spec-dossier/blake3.mjs";
+import { computeAbiId, computeContractId, computeSpecId } from "../tools/noble-spec-dossier/dossier.mjs";
+import {
+  NVME_BEHAVIORAL_SPEC_INPUT,
+  NVME_PORTABLE_CONTRACT_INPUT,
+  NVME_X86_64_SYSV_PVH_ABI_INPUT,
+} from "../tools/noble-spec-dossier/freeze-r5-nvme-dossier.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const CHECK_ONLY = process.argv.includes("--check-only");
@@ -45,6 +51,17 @@ const OLEAN_DIR =
     : process.env.NOBLE_OLEAN_DIR || null;
 const LEDGER_RELPATH = "docs/vault/06-generated-release-claim-ledger.adoc";
 const LEDGER_PATH = path.join(REPO_ROOT, LEDGER_RELPATH);
+const FROZEN_NVME_DOSSIER_RELPATH =
+  "tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v1.json";
+const FROZEN_NVME_DOSSIER_SCRIPT_RELPATH =
+  "tools/noble-spec-dossier/freeze-r5-nvme-dossier.mjs";
+
+const FROZEN_NVME_IDENTITY = {
+  dossierBlake3: "90efe30d7c83d23bfd952059240320a6eb98b66b9b5a6c55d66e591ee8049526",
+  specId: "00a0a4f9f7812163d8037568f686ef099b65e3f2082eec9c5ebe87ca5a41d5a6",
+  contractId: "a360713388340f4134c51dd40824d62c57648668c7e58bbc2695fdc1bb476791",
+  abiId: "a84a686892c507cdbd1c5f256e318a4f75613f274993d87237db077774aadabe",
+};
 
 const CLAIM_RECORD_DOMAIN = "noble-claim-record/v2";
 const TEXT_ENCODER = new TextEncoder();
@@ -235,7 +252,14 @@ function readReceipt(relpath) {
   return JSON.parse(fs.readFileSync(fullPath, "utf8"));
 }
 
-function renderLedgerAdoc({ profileReport, nvmeReport, gpuReport, bundleReport, tableAdoc }) {
+function renderLedgerAdoc({
+  frozenDossierCheck,
+  profileReport,
+  nvmeReport,
+  gpuReport,
+  bundleReport,
+  tableAdoc,
+}) {
   const nvmeJoin = bundleReport.joined_kernels[0];
   return [
     "= Generated Release Claim Ledger (Machine-Checked by noble-pcc)",
@@ -244,11 +268,20 @@ function renderLedgerAdoc({ profileReport, nvmeReport, gpuReport, bundleReport, 
     "",
     "NOTE: This ledger is generated deterministically by `scripts/verify-release-claims.mjs`",
     "via the compiled `noble-lower` and `noble-pcc` binaries (`verify-release-profile`,",
-    "`verify-static-pvh-entry`, and `check-claim-registry`). JSON-loaded `ClaimRegistry`",
-    "entries are strictly `declarative-display-only` and NEVER mint `ReplayedKernelClaim`",
-    "or `AdmittedOsImage`. Do not edit by hand; regenerate with",
+    "`verify-static-pvh-entry`, and `check-claim-registry`) and verified read-only against",
+    "the independently frozen Dual-Spec Dossier (`tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v1.json`).",
+    "JSON-loaded `ClaimRegistry` entries are strictly `declarative-display-only` and NEVER",
+    "mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate with",
     "`bun scripts/verify-release-claims.mjs` and verify in CI with",
     "`bun scripts/verify-release-claims.mjs --check-only`.",
+    "",
+    "== Stage 0: Frozen 4-Layer Behavioral Identity (`noble-spec/v1` -> `noble-contract/v1` -> `noble-abi/v1`)",
+    "",
+    "|===",
+    "| Kernel | Dossier BLAKE3 | Layer 1 `spec_id` | Layer 2 `contract_id` | Layer 3 `abi_id` | Dual-Spec & Mutation Gate",
+    `| \`${NVME_ENTRY.symbol}\` | \`${frozenDossierCheck.dossier_blake3}\` | \`${frozenDossierCheck.spec_id}\` | \`${frozenDossierCheck.contract_id}\` | \`${frozenDossierCheck.abi_id}\` | \`cases=${frozenDossierCheck.dual_spec_cases}, mutation_kill_rate=${frozenDossierCheck.mutation_kill_rate}\``,
+    "| `os_gpu_compositor_exec` | deferred until GPU connected proof work begins | pre-dossier portable model | pre-dossier portable contract (0 candidate SSA / target leakage) | `x86_64-sysv-pvh` (`max_stack_bytes=872`) | `r5-hw-full` denied (`E_PROFILE_MISSING_CONNECTED_OBLIGATION`)",
+    "|===",
     "",
     "== Stage 1: Compiled-In Release Profile & Verus Boot Audit (`noble-pcc verify-release-profile`)",
     "",
@@ -287,9 +320,156 @@ function renderLedgerAdoc({ profileReport, nvmeReport, gpuReport, bundleReport, 
   ].join("\n");
 }
 
+function verifyBehavioralIdentityVectors(nxNvme, p2bGpu) {
+  // 0A: Independently check frozen NVMe Dual-Spec Dossier read-only via `--check-only`
+  const dossierCheckRes = runCmd(
+    process.execPath,
+    [path.join(REPO_ROOT, FROZEN_NVME_DOSSIER_SCRIPT_RELPATH), "--check-only"],
+    { label: `bun ${FROZEN_NVME_DOSSIER_SCRIPT_RELPATH} --check-only` }
+  );
+  const frozenDossierCheck = JSON.parse(dossierCheckRes.stdout);
+  assert.equal(frozenDossierCheck.status, "ok");
+  assert.equal(frozenDossierCheck.mode, "check-only");
+  assert.equal(frozenDossierCheck.dossier_blake3, FROZEN_NVME_IDENTITY.dossierBlake3);
+  assert.equal(frozenDossierCheck.spec_id, FROZEN_NVME_IDENTITY.specId);
+  assert.equal(frozenDossierCheck.contract_id, FROZEN_NVME_IDENTITY.contractId);
+  assert.equal(frozenDossierCheck.abi_id, FROZEN_NVME_IDENTITY.abiId);
+  assert.equal(frozenDossierCheck.mutation_kill_rate, 1);
+
+  const frozenArtifact = readReceipt(FROZEN_NVME_DOSSIER_RELPATH);
+  assert.equal(frozenArtifact.dossier.frozen, true);
+  assert.equal(frozenArtifact.dossier.dossier_blake3, FROZEN_NVME_IDENTITY.dossierBlake3);
+  assert.equal(frozenArtifact.dossier.identity.spec_id, FROZEN_NVME_IDENTITY.specId);
+  assert.equal(frozenArtifact.dossier.identity.contract_id, FROZEN_NVME_IDENTITY.contractId);
+  assert.equal(
+    frozenArtifact.dossier.identity.abi_ids[0].abi_id,
+    FROZEN_NVME_IDENTITY.abiId
+  );
+
+  // 0B: Canonical JS 4-layer derivation invariance vectors (mirroring Rust `pcc_report.rs`)
+  const nvmeSpec = computeSpecId(NVME_BEHAVIORAL_SPEC_INPUT);
+  const nvmeContract = computeContractId({
+    spec_id: nvmeSpec.spec_id,
+    ...NVME_PORTABLE_CONTRACT_INPUT,
+  });
+  const nvmeAbi = computeAbiId({
+    contract_id: nvmeContract.contract_id,
+    ...NVME_X86_64_SYSV_PVH_ABI_INPUT,
+  });
+  assert.equal(nvmeSpec.spec_id, FROZEN_NVME_IDENTITY.specId);
+  assert.equal(nvmeContract.contract_id, FROZEN_NVME_IDENTITY.contractId);
+  assert.equal(nvmeAbi.abi_id, FROZEN_NVME_IDENTITY.abiId);
+
+  // Vector 1: Candidate SSA/bytes invariance — ZERO candidate SSA hash or target/stack in Layers 1–2
+  assert.ok(!nvmeSpec.canonical_json.includes(nxNvme.canonical_ssa_blake3));
+  assert.ok(!nvmeContract.canonical_json.includes(nxNvme.canonical_ssa_blake3));
+  assert.ok(!nvmeContract.canonical_json.includes("x86_64"));
+  assert.ok(!nvmeContract.canonical_json.includes("856"));
+  assert.ok(nvmeAbi.canonical_json.includes("\"max_stack_bytes\":856"));
+
+  // Vector 2: Capability/rights change mutates `contract_id` & `abi_id`, leaving `spec_id` unchanged
+  const nvmeExtraCapContract = computeContractId({
+    spec_id: nvmeSpec.spec_id,
+    ...NVME_PORTABLE_CONTRACT_INPUT,
+    capabilities: [...NVME_PORTABLE_CONTRACT_INPUT.capabilities, "nvme.queue.mmio_doorbell"],
+  });
+  const nvmeExtraCapAbi = computeAbiId({
+    contract_id: nvmeExtraCapContract.contract_id,
+    ...NVME_X86_64_SYSV_PVH_ABI_INPUT,
+  });
+  assert.equal(nvmeExtraCapContract.spec_id, nvmeSpec.spec_id);
+  assert.notEqual(nvmeExtraCapContract.contract_id, nvmeContract.contract_id);
+  assert.notEqual(nvmeExtraCapAbi.abi_id, nvmeAbi.abi_id);
+
+  // Vector 3: `max_stack_bytes` / `target` change mutates `abi_id` only (`spec_id` & `contract_id` unchanged)
+  const nvmeAltStackAbi = computeAbiId({
+    contract_id: nvmeContract.contract_id,
+    ...NVME_X86_64_SYSV_PVH_ABI_INPUT,
+    max_stack_bytes: NVME_X86_64_SYSV_PVH_ABI_INPUT.max_stack_bytes + 128,
+  });
+  assert.equal(nvmeAltStackAbi.contract_id, nvmeContract.contract_id);
+  assert.notEqual(nvmeAltStackAbi.abi_id, nvmeAbi.abi_id);
+
+  const nvmeArm64Abi = computeAbiId({
+    contract_id: nvmeContract.contract_id,
+    ...NVME_X86_64_SYSV_PVH_ABI_INPUT,
+    target: "aarch64-aapcs-pvh",
+  });
+  assert.equal(nvmeArm64Abi.contract_id, nvmeContract.contract_id);
+  assert.notEqual(nvmeArm64Abi.abi_id, nvmeAbi.abi_id);
+
+  // Pre-dossier portable GPU 4-layer identity (aligned with `pcc_report.rs::derive_r5_gpu_pre_dossier_identity`;
+  // full GPU behavioral Dual-Spec Dossier deferred until GPU connected proof work begins).
+  const gpuSpec = computeSpecId({
+    spec_sem_id: "noble-gpu-compositor-pre-dossier-spec/v1",
+    pure_spec_ast: {
+      entry_symbol: GPU_ENTRY.symbol,
+      dossier_status: "deferred_until_gpu_connected_proof",
+      model_module: "NobleGpuIpcNapiSpec",
+      model_proof_sha256: p2bGpu.independent_spec_proof.proof_sha256,
+    },
+  });
+  const gpuContract = computeContractId({
+    spec_id: gpuSpec.spec_id,
+    types: {
+      entry_symbol: GPU_ENTRY.symbol,
+      params: [
+        { index: 0, name: "disp", kind: "buf.u8", min_bytes: 4096, access: "writable_ram" },
+        { index: 1, name: "io", kind: "buf.u8", min_bytes: 64, access: "writable_ram" },
+        { index: 2, name: "op", kind: "i64" },
+        { index: 3, name: "arg", kind: "i64" },
+      ],
+      ret: "i64",
+    },
+    ownership: {
+      disjoint_buffers: [["disp", "io"]],
+      frame_preserved_outside: ["disp[0..4096)", "io[0..64)"],
+      memory_effect: "ram_only",
+    },
+    capabilities: ["gpu.compositor.disp_state", "gpu.compositor.io_mailbox"],
+    sparse_grades: {
+      termination: "total_bounded_step",
+      mmio_direct: "forbidden",
+    },
+    oom_success_region: "no_dynamic_allocation",
+  });
+  const gpuAbi = computeAbiId({
+    contract_id: gpuContract.contract_id,
+    target: "x86_64-sysv-pvh",
+    calling_conv: "sysv_amd64_storeworld_4arg",
+    max_stack_bytes: 872,
+    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
+  });
+  assert.ok(!gpuContract.canonical_json.includes(p2bGpu.pvh_elf_gpu_compositor_join.ssa_blake3));
+  assert.ok(!gpuContract.canonical_json.includes("x86_64"));
+  assert.ok(!gpuContract.canonical_json.includes("872"));
+
+  return {
+    frozenDossierCheck,
+    nvmeSpecId: nvmeSpec.spec_id,
+    nvmeContractId: nvmeContract.contract_id,
+    nvmeAbiId: nvmeAbi.abi_id,
+    gpuSpecId: gpuSpec.spec_id,
+    gpuContractId: gpuContract.contract_id,
+    gpuAbiId: gpuAbi.abi_id,
+  };
+}
+
 function main() {
   const noblePccBin = resolveBinary("NOBLE_PCC_BIN", "noble-pcc");
   const nobleLowerBin = resolveBinary("NOBLE_LOWER_BIN", "noble-lower");
+
+  const nxNvme = readReceipt("verification/gpu-lower/receipts/nx-nvme-connected-e2e-receipt.json");
+  const p2bGpu = readReceipt("verification/gpu-lower/receipts/p2b-gpu-ipc-napi-specs-receipt.json");
+  const {
+    frozenDossierCheck,
+    nvmeSpecId,
+    nvmeContractId,
+    nvmeAbiId,
+    gpuSpecId,
+    gpuContractId,
+    gpuAbiId,
+  } = verifyBehavioralIdentityVectors(nxNvme, p2bGpu);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "noble-release-claims-"));
   try {
@@ -331,6 +511,9 @@ function main() {
     assert.equal(profileReport.entries.length, 1);
     assert.equal(profileReport.entries[0].entry_symbol, NVME_ENTRY.symbol);
     assert.equal(profileReport.entries[0].range_blake3, NVME_ENTRY.expectedBlake3);
+    assert.equal(profileReport.entries[0].spec_id, nvmeSpecId);
+    assert.equal(profileReport.entries[0].contract_id, nvmeContractId);
+    assert.equal(profileReport.entries[0].abi_id, nvmeAbiId);
     assert.equal(profileReport.entries[0].source_observation_model, "noble-storeworld-ssa");
     assert.equal(profileReport.entries[0].target_observation_model, "x86_64-sysv-pvh");
     assert.equal(profileReport.entries[0].composition_theorem, NVME_ENTRY.compositionTheorem);
@@ -513,6 +696,9 @@ function main() {
       assert.equal(livePosReport.entries.length, 1);
       assert.equal(livePosReport.entries[0].entry_symbol, NVME_ENTRY.symbol);
       assert.equal(livePosReport.entries[0].range_blake3, NVME_ENTRY.expectedBlake3);
+      assert.equal(livePosReport.entries[0].spec_id, nvmeSpecId);
+      assert.equal(livePosReport.entries[0].contract_id, nvmeContractId);
+      assert.equal(livePosReport.entries[0].abi_id, nvmeAbiId);
       assert.equal(livePosReport.entries[0].composition_theorem, NVME_ENTRY.compositionTheorem);
       assert.equal(livePosReport.entries[0].source_observation_model, "noble-storeworld-ssa");
       assert.equal(livePosReport.entries[0].target_observation_model, "x86_64-sysv-pvh");
@@ -554,9 +740,7 @@ function main() {
     // -------------------------------------------------------------------------
     // Stage 2: Live Closed `ClaimRegistry` Gate via Real `noble-pcc` Binary
     // -------------------------------------------------------------------------
-    const nxNvme = readReceipt("verification/gpu-lower/receipts/nx-nvme-connected-e2e-receipt.json");
     const p2Nvme = readReceipt("verification/gpu-lower/receipts/p2-nvme-e2e-spec-receipt.json");
-    const p2bGpu = readReceipt("verification/gpu-lower/receipts/p2b-gpu-ipc-napi-specs-receipt.json");
     const p3Pt = readReceipt("verification/gpu-lower/receipts/p3-pt-boot-bridge-receipt.json");
     const p2cBv = readReceipt("verification/gpu-lower/receipts/p2c-bp-bv-validator-receipt.json");
     const p2cPddb = readReceipt("verification/gpu-lower/receipts/p2c-pddb-aead-spec-receipt.json");
@@ -565,34 +749,11 @@ function main() {
     const zero32 = "0".repeat(64);
     const leanDualClosure = "lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh";
 
-    // Canonical content-addressed identities matching `ReleaseProfile::R5HwNvmeConnected`
-    const nvmeSpecId = domainHex(
-      "noble-spec/v1",
-      `NobleNvmeConnectedE2E:${nxNvme.stage3_connected_e2e_proof.proof_sha256}`
-    );
-    const nvmeContractId = domainHex(
-      "noble-contract/v1",
-      `os_nvme_queue_exec:${nvmeSpecId}:${nxNvme.canonical_ssa_blake3}`
-    );
-    const nvmeAbiId = domainHex(
-      "noble-abi/v1",
-      `x86_64-sysv-pvh:${nvmeContractId}:stack<=${nxNvme.static_stack_bound_bytes}`
-    );
     const nvmeAssumptions = [
       "single-core-if=0",
       "nvme-controller-phase-compliance",
       "wx-4kib-pvh-loader",
     ];
-
-    const gpuSpecId = domainHex(
-      "noble-spec/v1",
-      `NobleGpuIpcNapiSpec:${p2bGpu.independent_spec_proof.proof_sha256}`
-    );
-    const gpuContractId = domainHex(
-      "noble-contract/v1",
-      `os_gpu_compositor_exec:${gpuSpecId}:${p2bGpu.pvh_elf_gpu_compositor_join.ssa_blake3}`
-    );
-    const gpuAbiId = domainHex("noble-abi/v1", `x86_64-sysv-pvh:${gpuContractId}`);
     const gpuAssumptions = [
       "single-core-if=0",
       "ring0-authenticated-caller-cap",
@@ -847,6 +1008,7 @@ function main() {
 
     const tableAdoc = fs.readFileSync(outAdocPath, "utf8");
     const renderedLedger = renderLedgerAdoc({
+      frozenDossierCheck,
       profileReport,
       nvmeReport,
       gpuReport,
@@ -952,6 +1114,15 @@ function main() {
           mode: CHECK_ONLY ? "check-only" : "generate",
           ledger: LEDGER_RELPATH,
           pvh_image_blake3: profileReport.image_blake3,
+          stage0_frozen_behavioral_identity: {
+            dossier_blake3: frozenDossierCheck.dossier_blake3,
+            spec_id: nvmeSpecId,
+            contract_id: nvmeContractId,
+            abi_id: nvmeAbiId,
+            dual_spec_cases: frozenDossierCheck.dual_spec_cases,
+            mutation_kill_rate: frozenDossierCheck.mutation_kill_rate,
+            invariance_vectors_verified: 3,
+          },
           stage1_release_profile: {
             positive_profile: profileReport.profile,
             positive_status: profileReport.status,
