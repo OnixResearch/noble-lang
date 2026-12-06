@@ -34,6 +34,10 @@ static SW_STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Canonical domain tag for alpha-normalized `StoreWorld` SSA BLAKE3 identity.
 pub const STORE_WORLD_SSA_DOMAIN: &str = "noble-pcc-store-world-ssa/v1";
 
+/// Canonical versioned domain tag for target-byte-independent portable `StoreWorld` program
+/// identity (`noble-sw-portable-prog/v2`), excluding alpha-renamable names and raw machine bytes.
+pub const SW_PORTABLE_PROG_DOMAIN: &str = "noble-sw-portable-prog/v2";
+
 /// Schema tag for persisted certified `StoreWorld` callee stores (`NSSA-2C`).
 pub const STORE_WORLD_CALLEE_STORE_SCHEMA: &str = "noble-store-world-callee-store/v1";
 
@@ -241,11 +245,12 @@ impl StoreWorldStmt {
     }
 
     /// Compute `swMaxCalleeCallStack` matching `X86_64StoreWorldSem.swMaxCalleeCallStack`
-    /// across both built-in callees and certified mutable `StoreWorld` callees.
-    pub fn max_callee_call_stack_with_sw(
+    /// across built-in callees, legacy v1 `StoreWorld` callees, and v2 portable `SwImportId` callees.
+    pub fn max_callee_call_stack_with_imports(
         &self,
         callees: &[ResolvedCallee],
         sw_callees: &[ResolvedStoreWorldCallee],
+        sw_imports: &[ResolvedSwImport],
     ) -> usize {
         match self {
             Self::Nop
@@ -265,19 +270,37 @@ impl StoreWorldStmt {
                 .iter()
                 .find(|c| c.callee_idx == *callee_idx)
                 .map(|c| c.static_stack_bytes.saturating_add(8))
+                .or_else(|| {
+                    sw_imports
+                        .iter()
+                        .find(|c| c.callee_idx == *callee_idx)
+                        .map(|c| c.static_stack_bytes.saturating_add(8))
+                })
                 .unwrap_or(0),
             Self::IfNz {
                 then_body,
                 else_body,
                 ..
             } => then_body
-                .max_callee_call_stack_with_sw(callees, sw_callees)
-                .max(else_body.max_callee_call_stack_with_sw(callees, sw_callees)),
-            Self::ForLoop { body, .. } => body.max_callee_call_stack_with_sw(callees, sw_callees),
+                .max_callee_call_stack_with_imports(callees, sw_callees, sw_imports)
+                .max(else_body.max_callee_call_stack_with_imports(callees, sw_callees, sw_imports)),
+            Self::ForLoop { body, .. } => {
+                body.max_callee_call_stack_with_imports(callees, sw_callees, sw_imports)
+            }
             Self::Pair(a, b) => a
-                .max_callee_call_stack_with_sw(callees, sw_callees)
-                .max(b.max_callee_call_stack_with_sw(callees, sw_callees)),
+                .max_callee_call_stack_with_imports(callees, sw_callees, sw_imports)
+                .max(b.max_callee_call_stack_with_imports(callees, sw_callees, sw_imports)),
         }
+    }
+
+    /// Compute `swMaxCalleeCallStack` matching `X86_64StoreWorldSem.swMaxCalleeCallStack`
+    /// across both built-in callees and certified mutable `StoreWorld` callees.
+    pub fn max_callee_call_stack_with_sw(
+        &self,
+        callees: &[ResolvedCallee],
+        sw_callees: &[ResolvedStoreWorldCallee],
+    ) -> usize {
+        self.max_callee_call_stack_with_imports(callees, sw_callees, &[])
     }
 
     /// Compute `swMaxCalleeCallStack` for built-in callees only (backwards-compatible helper).
@@ -435,6 +458,552 @@ pub struct ResolvedStoreWorldCallee {
     pub lean_contract_theorem: String,
     pub lean_frame_theorem: String,
     pub lean_resource_theorem: String,
+}
+
+/// Versioned portable `SwImportId`-bound callee edge (`noble-sw-import/v2`).
+///
+/// Carries ONLY portable source/contract metadata (ZERO target machine bytes, ZERO raw text
+/// digests, ZERO Lean module/theorem names, and ZERO `verified` flags).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedSwImport {
+    pub callee_idx: usize,
+    pub diagnostic_label: String,
+    pub import_id_hex: Blake3Hex,
+    pub depth: usize,
+    pub arity: usize,
+    pub static_stack_bytes: usize,
+    #[serde(default)]
+    pub isa_required: IsaRequirement,
+    pub entry_pre: StoreWorldEntryPre,
+}
+
+/// Untrusted link-only callee DTO (`SwLinkCalleeInput`) for `noble-lower`.
+///
+/// Explicitly separates untrusted linker inputs (machine code bytes, stack bound, ABI offsets,
+/// subranges, and entry preconditions) from certified PCC proof records (`StoreWorldCalleeRecord`):
+/// - Carries **ZERO** `independent_kernel_verified` flags,
+/// - Carries **ZERO** `stmt_blake3`, `export_blake3`, `semantics_closure_blake3`, or `trust_model`,
+/// - Carries **ZERO** Lean module/theorem identifiers or `.olean` bindings,
+/// - Has NO conversion into `StoreWorldCalleeRecord` (one-way projection from certified records
+///   ONLY), so an untrusted emitter can NEVER fabricate proof authority in order to link!
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwLinkCalleeInput {
+    pub canonical_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_id_hex: Option<Blake3Hex>,
+    pub depth: usize,
+    pub arity: usize,
+    pub frame_bytes: usize,
+    pub static_stack_bytes: usize,
+    #[serde(default)]
+    pub isa_required: IsaRequirement,
+    pub ssa_blake3: Blake3Hex,
+    pub raw_text_blake3: Blake3Hex,
+    pub text_blake3: Blake3Hex,
+    pub text_bytes: Vec<u8>,
+    pub body_subranges: Vec<CodeBodySubrange>,
+    #[serde(default)]
+    pub callee_target_offsets: Vec<(usize, usize)>,
+    pub entry_pre: StoreWorldEntryPre,
+    #[serde(default)]
+    pub dependency_sw_hashes: Vec<Blake3Hex>,
+}
+
+/// Builder inputs for constructing an untrusted [`SwLinkCalleeInput`] from freshly lowered bytes.
+pub struct UntrustedSwLinkSpec<'a> {
+    pub parsed_prog: &'a StoreWorldSsaProgram,
+    pub text_bytes: Vec<u8>,
+    pub body_subranges: Vec<CodeBodySubrange>,
+    pub callee_target_offsets: Vec<(usize, usize)>,
+    pub import_id_hex: Option<Blake3Hex>,
+}
+
+impl SwLinkCalleeInput {
+    /// Construct an untrusted link-only callee input directly from a parsed `StoreWorldSsaProgram`
+    /// and lowered machine code bytes — WITHOUT fabricating any verification flags or proof digests.
+    pub fn from_untrusted_compiled(spec: UntrustedSwLinkSpec<'_>) -> Result<Self, CallError> {
+        let UntrustedSwLinkSpec {
+            parsed_prog,
+            text_bytes,
+            body_subranges,
+            callee_target_offsets,
+            import_id_hex,
+        } = spec;
+        if text_bytes.is_empty() {
+            return Err(CallError::new(
+                "E_SW_LINK_INPUT_INVALID",
+                format!(
+                    "untrusted link input `{}` has empty text_bytes",
+                    parsed_prog.fn_name()
+                ),
+            ));
+        }
+        let raw_text_blake3 = Blake3Hex::parse(&blake3::hash(&text_bytes).to_hex())?;
+        let text_blake3 = Blake3Hex::parse(&hash_pcc_text_bytes(&text_bytes))?;
+        let ssa_blake3 = Blake3Hex::parse(parsed_prog.ssa_blake3())?;
+        let dependency_sw_hashes: Vec<Blake3Hex> = if !parsed_prog.sw_imports().is_empty() {
+            parsed_prog
+                .sw_imports()
+                .iter()
+                .map(|imp| imp.import_id_hex.clone())
+                .collect()
+        } else {
+            parsed_prog
+                .sw_callees()
+                .iter()
+                .map(|c| c.raw_text_blake3.clone())
+                .collect()
+        };
+        let input = Self {
+            canonical_name: parsed_prog.fn_name().to_string(),
+            import_id_hex,
+            depth: parsed_prog.depth(),
+            arity: parsed_prog.arity(),
+            frame_bytes: parsed_prog.frame_bytes(),
+            static_stack_bytes: parsed_prog.static_stack_bound_bytes(),
+            isa_required: parsed_prog.derived_isa_required(),
+            ssa_blake3,
+            raw_text_blake3,
+            text_blake3,
+            text_bytes,
+            body_subranges,
+            callee_target_offsets,
+            entry_pre: parsed_prog.entry_pre().clone(),
+            dependency_sw_hashes,
+        };
+        input.verify_link_integrity()?;
+        Ok(input)
+    }
+
+    /// One-way projection erasing proof fields from a certified [`StoreWorldCalleeRecord`] into
+    /// untrusted linker material. No reverse conversion exists.
+    pub fn from_certified_record(
+        rec: &StoreWorldCalleeRecord,
+        import_id_hex: Option<Blake3Hex>,
+    ) -> Result<Self, CallError> {
+        StoreWorldCalleeStore::verify_record_integrity(rec)?;
+        let StoreWorldCalleeRecord {
+            origin,
+            program: _,
+            canonical_name,
+            depth,
+            arity,
+            frame_bytes,
+            static_stack_bytes,
+            isa_required,
+            ssa_blake3,
+            stmt_blake3: _,
+            raw_text_blake3,
+            text_blake3,
+            text_bytes,
+            text_hex: _,
+            body_subranges,
+            entry_pre,
+            independent_kernel_verified: _,
+            trust_model: _,
+            export_blake3: _,
+            semantics_closure_blake3: _,
+            dependency_sw_hashes,
+        } = rec;
+        let callee_target_offsets = match origin {
+            StoreWorldCalleeOrigin::CertifiedStoreWorld {
+                depth: _,
+                lean_module: _,
+                lean_callee_fn: _,
+                lean_contract_theorem: _,
+                lean_frame_theorem: _,
+                lean_resource_theorem: _,
+                olean_dir: _,
+                olean_blake3: _,
+                callee_target_offsets,
+                parsed_prog: _,
+            } => callee_target_offsets.clone(),
+            StoreWorldCalleeOrigin::Builtin { name } => {
+                return Err(CallError::new(
+                    "E_SW_STORE_BUILTIN_FORBIDDEN",
+                    format!("cannot project Builtin record `{name}` into SwLinkCalleeInput"),
+                ));
+            }
+        };
+        let mut deps = Vec::with_capacity(dependency_sw_hashes.len());
+        for d in dependency_sw_hashes {
+            deps.push(Blake3Hex::parse(d)?);
+        }
+        let input = Self {
+            canonical_name: canonical_name.clone(),
+            import_id_hex,
+            depth: *depth,
+            arity: *arity,
+            frame_bytes: *frame_bytes,
+            static_stack_bytes: *static_stack_bytes,
+            isa_required: *isa_required,
+            ssa_blake3: ssa_blake3.clone(),
+            raw_text_blake3: raw_text_blake3.clone(),
+            text_blake3: text_blake3.clone(),
+            text_bytes: text_bytes.clone(),
+            body_subranges: body_subranges.clone(),
+            callee_target_offsets,
+            entry_pre: entry_pre.clone(),
+            dependency_sw_hashes: deps,
+        };
+        input.verify_link_integrity()?;
+        Ok(input)
+    }
+
+    /// Exhaustively validate structural and cryptographic link-input invariants (ZERO `..` wildcards).
+    pub fn verify_link_integrity(&self) -> Result<(), CallError> {
+        let Self {
+            canonical_name,
+            import_id_hex,
+            depth,
+            arity,
+            frame_bytes,
+            static_stack_bytes,
+            isa_required: _,
+            ssa_blake3: _,
+            raw_text_blake3,
+            text_blake3,
+            text_bytes,
+            body_subranges,
+            callee_target_offsets,
+            entry_pre,
+            dependency_sw_hashes: _,
+        } = self;
+        if canonical_name.trim().is_empty() {
+            return Err(CallError::new(
+                "E_SW_LINK_INPUT_INVALID",
+                "SwLinkCalleeInput has empty canonical_name",
+            ));
+        }
+        if *depth == 0 || *depth > MAX_SW_CALL_DEPTH {
+            return Err(CallError::new(
+                "E_SW_LINK_INPUT_INVALID",
+                format!(
+                    "SwLinkCalleeInput `{canonical_name}` depth {depth} outside 1..={MAX_SW_CALL_DEPTH}"
+                ),
+            ));
+        }
+        if *arity == 0 || *arity > 4 {
+            return Err(CallError::new(
+                "E_SW_LINK_INPUT_INVALID",
+                format!("SwLinkCalleeInput `{canonical_name}` arity {arity} outside 1..=4"),
+            ));
+        }
+        if !frame_bytes.is_multiple_of(16) || *frame_bytes < 32 || *frame_bytes > MAX_SW_FRAME_BYTES
+        {
+            return Err(CallError::new(
+                "E_SW_LINK_INPUT_INVALID",
+                format!("SwLinkCalleeInput `{canonical_name}` has invalid frame_bytes {frame_bytes}"),
+            ));
+        }
+        let min_static_stack = frame_bytes.checked_add(8).ok_or_else(|| {
+            CallError::new(
+                "E_SW_LINK_INPUT_INVALID",
+                format!("SwLinkCalleeInput `{canonical_name}` frame_bytes overflow"),
+            )
+        })?;
+        if *static_stack_bytes < min_static_stack
+            || *static_stack_bytes > MAX_SW_STATIC_STACK_BYTES
+        {
+            return Err(CallError::new(
+                "E_SW_LINK_INPUT_INVALID",
+                format!(
+                    "SwLinkCalleeInput `{canonical_name}` static_stack_bytes ({static_stack_bytes}) outside [{min_static_stack}, {MAX_SW_STATIC_STACK_BYTES}]"
+                ),
+            ));
+        }
+        if text_bytes.is_empty() {
+            return Err(CallError::new(
+                "E_SW_LINK_INPUT_INVALID",
+                format!("SwLinkCalleeInput `{canonical_name}` has empty text_bytes"),
+            ));
+        }
+        let actual_raw = blake3::hash(text_bytes).to_hex().to_string();
+        if raw_text_blake3.as_str() != actual_raw {
+            return Err(CallError::new(
+                "E_SW_LINK_INPUT_HASH_MISMATCH",
+                format!(
+                    "SwLinkCalleeInput `{canonical_name}` raw_text_blake3 mismatch (recorded={raw_text_blake3}, actual={actual_raw})"
+                ),
+            ));
+        }
+        let actual_text = hash_pcc_text_bytes(text_bytes);
+        if text_blake3.as_str() != actual_text {
+            return Err(CallError::new(
+                "E_SW_LINK_INPUT_HASH_MISMATCH",
+                format!(
+                    "SwLinkCalleeInput `{canonical_name}` text_blake3 mismatch (recorded={text_blake3}, actual={actual_text})"
+                ),
+            ));
+        }
+        validate_code_body_subranges(
+            body_subranges,
+            text_bytes.len() as u64,
+            &format!("SwLinkCalleeInput `{canonical_name}`"),
+        )?;
+        for &(cidx, off) in callee_target_offsets {
+            if off >= text_bytes.len() {
+                return Err(CallError::new(
+                    "E_SW_LINK_INPUT_INVALID",
+                    format!(
+                        "SwLinkCalleeInput `{canonical_name}` callee_target_offset ({cidx}, {off}) exceeds text_bytes len {}",
+                        text_bytes.len()
+                    ),
+                ));
+            }
+        }
+        for t in &entry_pre.writable_tables {
+            let _ = t.stride_shift()?;
+        }
+        if let Some(imp) = import_id_hex {
+            if imp == raw_text_blake3 || imp == text_blake3 {
+                return Err(CallError::new(
+                    "E_SW_LINK_INPUT_INVALID",
+                    format!(
+                        "SwLinkCalleeInput `{canonical_name}` import_id_hex collides with machine-code hash"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Untrusted link-only callee table (`SwLinkInputTable`) for `noble-lower`.
+///
+/// Holds ONLY untrusted [`SwLinkCalleeInput`] link material (ZERO proof authority, ZERO prefix
+/// matching, ZERO cross-domain fallback) while preserving recursive dependency closure validation.
+#[derive(Clone, Debug, Default)]
+pub struct SwLinkInputTable {
+    inputs: Vec<SwLinkCalleeInput>,
+    by_import_id: BTreeMap<String, usize>,
+    by_ssa_and_raw: BTreeMap<(String, String), usize>,
+}
+
+impl SwLinkInputTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn all(&self) -> &[SwLinkCalleeInput] {
+        &self.inputs
+    }
+
+    /// Register an untrusted [`SwLinkCalleeInput`], rejecting integrity errors and conflicting
+    /// duplicate definitions fail-closed.
+    pub fn register(&mut self, input: SwLinkCalleeInput) -> Result<(), CallError> {
+        input.verify_link_integrity()?;
+        let ssa_raw_key = (
+            input.ssa_blake3.as_str().to_string(),
+            input.raw_text_blake3.as_str().to_string(),
+        );
+        if let Some(&existing_idx) = self.by_ssa_and_raw.get(&ssa_raw_key) {
+            if self.inputs[existing_idx] == input {
+                return Ok(());
+            }
+            return Err(CallError::new(
+                "E_SW_LINK_INPUT_CONFLICT",
+                format!(
+                    "conflicting SwLinkCalleeInput for (ssa={}, raw={})",
+                    input.ssa_blake3, input.raw_text_blake3
+                ),
+            ));
+        }
+        if let Some(ref imp) = input.import_id_hex {
+            if let Some(&existing_idx) = self.by_import_id.get(imp.as_str()) {
+                if self.inputs[existing_idx] == input {
+                    return Ok(());
+                }
+                return Err(CallError::new(
+                    "E_SW_LINK_INPUT_CONFLICT",
+                    format!("conflicting SwLinkCalleeInput for SwImportId `{imp}`"),
+                ));
+            }
+        }
+        let idx = self.inputs.len();
+        self.by_ssa_and_raw.insert(ssa_raw_key, idx);
+        if let Some(ref imp) = input.import_id_hex {
+            self.by_import_id.insert(imp.as_str().to_string(), idx);
+        }
+        self.inputs.push(input);
+        Ok(())
+    }
+
+    /// One-way downgrade of a certified [`StoreWorldCalleeStore`] into untrusted link material.
+    pub fn from_certified_store(store: &StoreWorldCalleeStore) -> Result<Self, CallError> {
+        store.verify_recursive_dependencies()?;
+        let mut table = Self::new();
+        for rec in store.all() {
+            table.register(SwLinkCalleeInput::from_certified_record(rec, None)?)?;
+        }
+        table.verify_recursive_dependencies()?;
+        Ok(table)
+    }
+
+    /// Verify recursively that every `dependency_sw_hashes` entry referenced by every registered
+    /// link input is present in this table (matching by exact `import_id_hex` or exact
+    /// `raw_text_blake3`).
+    pub fn verify_recursive_dependencies(&self) -> Result<(), CallError> {
+        for inp in &self.inputs {
+            for dep in &inp.dependency_sw_hashes {
+                let present = self.by_import_id.contains_key(dep.as_str())
+                    || self.inputs.iter().any(|cand| cand.raw_text_blake3 == *dep);
+                if !present {
+                    return Err(CallError::new(
+                        "E_SW_LINK_MISSING_DEPENDENCY",
+                        format!(
+                            "SwLinkCalleeInput `{}` depends on `{dep}` which is missing from SwLinkInputTable",
+                            inp.canonical_name
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact 64-hex `SwImportId` lookup (ZERO prefix matching, ZERO cross-domain fallback).
+    pub fn find_by_import_id(&self, import_id_hex: &str) -> Option<&SwLinkCalleeInput> {
+        let exact = Blake3Hex::parse(import_id_hex).ok()?;
+        let &idx = self.by_import_id.get(exact.as_str())?;
+        self.inputs.get(idx)
+    }
+
+    /// Exact `(ssa_blake3, raw_text_blake3)` lookup.
+    pub fn find_by_ssa_and_raw_hash(
+        &self,
+        ssa_blake3: &str,
+        raw_text_blake3: &str,
+    ) -> Option<&SwLinkCalleeInput> {
+        let &idx = self
+            .by_ssa_and_raw
+            .get(&(ssa_blake3.to_string(), raw_text_blake3.to_string()))?;
+        self.inputs.get(idx)
+    }
+
+    /// Strict exact 64-hex `SwImportId` resolution with arity check for v2 linking.
+    pub fn resolve_exact_import_id(
+        &self,
+        import_id_hex: &str,
+        arity: usize,
+    ) -> Result<&SwLinkCalleeInput, CallError> {
+        let exact = Blake3Hex::parse(import_id_hex).map_err(|_| {
+            CallError::new(
+                "E_OS_INVALID_IMPORT_SELECTOR",
+                format!("link table requires exact 64-hex SwImportId, got `{import_id_hex}`"),
+            )
+        })?;
+        let Some(inp) = self.find_by_import_id(exact.as_str()) else {
+            return Err(CallError::new(
+                "E_SW_LINK_MISSING_DEPENDENCY",
+                format!("no SwLinkCalleeInput registered for exact SwImportId `{exact}`"),
+            ));
+        };
+        inp.verify_link_integrity()?;
+        if inp.arity != arity {
+            return Err(CallError::new(
+                "E_SW_CALLEE_ARITY_MISMATCH",
+                format!(
+                    "link input `{}` arity {} != expected {arity}",
+                    inp.canonical_name, inp.arity
+                ),
+            ));
+        }
+        Ok(inp)
+    }
+
+    /// Strict exact 64-hex `raw_text_blake3` resolution with arity check (NO prefix matching!).
+    pub fn resolve_exact_raw_hash(
+        &self,
+        raw_text_hex: &str,
+        arity: usize,
+    ) -> Result<&SwLinkCalleeInput, CallError> {
+        let exact = Blake3Hex::parse(raw_text_hex).map_err(|_| {
+            CallError::new(
+                "E_SW_CALLEE_UNKNOWN_HASH",
+                format!(
+                    "SwLinkInputTable requires exact 64-hex raw_text_blake3, got `{raw_text_hex}`"
+                ),
+            )
+        })?;
+        let matches: Vec<&SwLinkCalleeInput> = self
+            .inputs
+            .iter()
+            .filter(|inp| inp.raw_text_blake3 == exact)
+            .collect();
+        let inp = match matches.len() {
+            0 => {
+                return Err(CallError::new(
+                    "E_SW_LINK_MISSING_DEPENDENCY",
+                    format!("no SwLinkCalleeInput registered for raw_text_blake3 `{exact}`"),
+                ));
+            }
+            1 => matches[0],
+            n => {
+                return Err(CallError::new(
+                    "E_SW_CALLEE_AMBIGUOUS_HASH",
+                    format!(
+                        "multiple ({n}) SwLinkCalleeInputs share raw_text_blake3 `{exact}`; disambiguate via SwImportId"
+                    ),
+                ));
+            }
+        };
+        inp.verify_link_integrity()?;
+        if inp.arity != arity {
+            return Err(CallError::new(
+                "E_SW_CALLEE_ARITY_MISMATCH",
+                format!(
+                    "link input `{}` arity {} != expected {arity}",
+                    inp.canonical_name, inp.arity
+                ),
+            ));
+        }
+        Ok(inp)
+    }
+
+    /// Resolve every `StoreWorld` callee edge of `prog` (either v2 `sw_imports` or legacy v1
+    /// `sw_callees`) into ordered untrusted [`SwLinkCalleeInput`] references.
+    pub fn resolve_for_program(
+        &self,
+        prog: &StoreWorldSsaProgram,
+    ) -> Result<Vec<(usize, &SwLinkCalleeInput)>, CallError> {
+        let mut out = Vec::new();
+        if !prog.sw_imports().is_empty() {
+            for imp in prog.sw_imports() {
+                let inp = self.resolve_exact_import_id(imp.import_id_hex.as_str(), imp.arity)?;
+                out.push((imp.callee_idx, inp));
+            }
+        } else {
+            for c in prog.sw_callees() {
+                let inp = self
+                    .find_by_ssa_and_raw_hash(c.ssa_blake3.as_str(), c.raw_text_blake3.as_str())
+                    .ok_or_else(|| {
+                        CallError::new(
+                            "E_SW_LINK_MISSING_DEPENDENCY",
+                            format!(
+                                "link input for `{}` (ssa={}, raw={}) missing from SwLinkInputTable",
+                                c.canonical_name, c.ssa_blake3, c.raw_text_blake3
+                            ),
+                        )
+                    })?;
+                inp.verify_link_integrity()?;
+                if inp.arity != c.arity {
+                    return Err(CallError::new(
+                        "E_SW_CALLEE_ARITY_MISMATCH",
+                        format!(
+                            "link input `{}` arity {} != expected {}",
+                            inp.canonical_name, inp.arity, c.arity
+                        ),
+                    ));
+                }
+                out.push((c.callee_idx, inp));
+            }
+        }
+        out.sort_by_key(|&(idx, _)| idx);
+        Ok(out)
+    }
 }
 
 /// Unified link-table view over both built-in pure callees (`call`) and certified mutable
@@ -916,6 +1485,7 @@ impl StoreWorldCalleeStore {
                     && ap.entry_pre == bp.entry_pre
                     && ap.callees == bp.callees
                     && ap.sw_callees == bp.sw_callees
+                    && ap.sw_imports == bp.sw_imports
                     && ap.ssa_blake3 == bp.ssa_blake3
             }
             _ => false,
@@ -1151,15 +1721,18 @@ impl StoreWorldCalleeStore {
                         ),
                     ));
                 }
-                let recomputed_ssa = try_compute_store_world_ssa_blake3(
-                    parsed_prog.arity(),
-                    parsed_prog.num_slots(),
-                    parsed_prog.frame_bytes(),
-                    parsed_prog.ret_slot(),
-                    parsed_prog.body(),
-                    parsed_prog.entry_pre(),
-                    parsed_prog.callees(),
-                    parsed_prog.sw_callees(),
+                let recomputed_ssa = try_compute_store_world_ssa_blake3_with_imports(
+                    StoreWorldHashInputs {
+                        arity: parsed_prog.arity(),
+                        num_slots: parsed_prog.num_slots(),
+                        frame_bytes: parsed_prog.frame_bytes(),
+                        ret_slot: parsed_prog.ret_slot(),
+                        body: parsed_prog.body(),
+                        entry_pre: parsed_prog.entry_pre(),
+                        callees: parsed_prog.callees(),
+                        sw_callees: parsed_prog.sw_callees(),
+                        sw_imports: parsed_prog.sw_imports(),
+                    },
                 )?;
                 if parsed_prog.ssa_blake3() != ssa_blake3.as_str()
                     || recomputed_ssa != ssa_blake3.as_str()
@@ -1217,7 +1790,9 @@ impl StoreWorldCalleeStore {
                         ),
                     ));
                 }
-                let total_callees = parsed_prog.callees().len() + parsed_prog.sw_callees().len();
+                let total_callees = parsed_prog.callees().len()
+                    + parsed_prog.sw_callees().len()
+                    + parsed_prog.sw_imports().len();
                 if parsed_prog.fn_name() != canonical_name
                     || *program != format!("ssa:{}", parsed_prog.fn_name())
                 {
@@ -1737,6 +2312,8 @@ struct RawStoreWorldSsaProgram {
     callees: Vec<ResolvedCallee>,
     #[serde(default)]
     sw_callees: Vec<ResolvedStoreWorldCallee>,
+    #[serde(default)]
+    sw_imports: Vec<ResolvedSwImport>,
     ssa_blake3: Blake3Hex,
 }
 
@@ -1833,6 +2410,7 @@ fn validate_sw_stmt_def_init_and_depth(
     num_slots: usize,
     callees: &[ResolvedCallee],
     sw_callees: &[ResolvedStoreWorldCallee],
+    sw_imports: &[ResolvedSwImport],
     defined: &mut BTreeSet<usize>,
     nesting_depth: usize,
 ) -> Result<(), CallError> {
@@ -1955,32 +2533,53 @@ fn validate_sw_stmt_def_init_and_depth(
             callee_hash,
             args,
         } => {
-            let resolved = sw_callees
-                .iter()
-                .find(|c| c.callee_idx == *callee_idx)
-                .ok_or_else(|| {
-                    CallError::new(
-                        "E_SW_PARSE",
-                        format!("CallSW callee_idx {callee_idx} does not match any resolved StoreWorld callee"),
-                    )
-                })?;
-            if args.len() != resolved.arity {
+            if let Some(resolved) = sw_callees.iter().find(|c| c.callee_idx == *callee_idx) {
+                if args.len() != resolved.arity {
+                    return Err(CallError::new(
+                        "E_SW_CALLEE_ARITY_MISMATCH",
+                        format!(
+                            "CallSW to `{}` passes {} args, expected {}",
+                            resolved.canonical_name,
+                            args.len(),
+                            resolved.arity
+                        ),
+                    ));
+                }
+                if callee_hash != &resolved.raw_text_blake3 {
+                    return Err(CallError::new(
+                        "E_SW_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "CallSW callee_hash `{callee_hash}` disagrees with resolved StoreWorld callee `{}` raw_text_blake3 `{}`",
+                            resolved.canonical_name, resolved.raw_text_blake3
+                        ),
+                    ));
+                }
+            } else if let Some(resolved) = sw_imports.iter().find(|c| c.callee_idx == *callee_idx) {
+                if args.len() != resolved.arity {
+                    return Err(CallError::new(
+                        "E_SW_CALLEE_ARITY_MISMATCH",
+                        format!(
+                            "CallSW to `{}` passes {} args, expected {}",
+                            resolved.diagnostic_label,
+                            args.len(),
+                            resolved.arity
+                        ),
+                    ));
+                }
+                if callee_hash != &resolved.import_id_hex {
+                    return Err(CallError::new(
+                        "E_OS_INVALID_IMPORT_SELECTOR",
+                        format!(
+                            "CallSW callee_hash `{callee_hash}` disagrees with resolved SwImportId `{}` for `{}`",
+                            resolved.import_id_hex, resolved.diagnostic_label
+                        ),
+                    ));
+                }
+            } else {
                 return Err(CallError::new(
-                    "E_SW_CALLEE_ARITY_MISMATCH",
+                    "E_SW_PARSE",
                     format!(
-                        "CallSW to `{}` passes {} args, expected {}",
-                        resolved.canonical_name,
-                        args.len(),
-                        resolved.arity
-                    ),
-                ));
-            }
-            if callee_hash != &resolved.raw_text_blake3 {
-                return Err(CallError::new(
-                    "E_SW_CALLEE_HASH_MISMATCH",
-                    format!(
-                        "CallSW callee_hash `{callee_hash}` disagrees with resolved StoreWorld callee `{}` raw_text_blake3 `{}`",
-                        resolved.canonical_name, resolved.raw_text_blake3
+                        "CallSW callee_idx {callee_idx} does not match any resolved StoreWorld callee or SwImportId"
                     ),
                 ));
             }
@@ -2009,6 +2608,7 @@ fn validate_sw_stmt_def_init_and_depth(
                 num_slots,
                 callees,
                 sw_callees,
+                sw_imports,
                 &mut then_def,
                 nesting_depth + 1,
             )?;
@@ -2018,6 +2618,7 @@ fn validate_sw_stmt_def_init_and_depth(
                 num_slots,
                 callees,
                 sw_callees,
+                sw_imports,
                 &mut else_def,
                 nesting_depth + 1,
             )?;
@@ -2052,6 +2653,7 @@ fn validate_sw_stmt_def_init_and_depth(
                 num_slots,
                 callees,
                 sw_callees,
+                sw_imports,
                 &mut body_def,
                 nesting_depth + 1,
             )?;
@@ -2059,8 +2661,24 @@ fn validate_sw_stmt_def_init_and_depth(
             Ok(())
         }
         StoreWorldStmt::Pair(a, b) => {
-            validate_sw_stmt_def_init_and_depth(a, num_slots, callees, sw_callees, defined, nesting_depth)?;
-            validate_sw_stmt_def_init_and_depth(b, num_slots, callees, sw_callees, defined, nesting_depth)
+            validate_sw_stmt_def_init_and_depth(
+                a,
+                num_slots,
+                callees,
+                sw_callees,
+                sw_imports,
+                defined,
+                nesting_depth,
+            )?;
+            validate_sw_stmt_def_init_and_depth(
+                b,
+                num_slots,
+                callees,
+                sw_callees,
+                sw_imports,
+                defined,
+                nesting_depth,
+            )
         }
     }
 }
@@ -2079,8 +2697,15 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
             entry_pre,
             callees: raw_callees,
             sw_callees,
+            sw_imports,
             ssa_blake3,
         } = raw;
+        if !sw_callees.is_empty() && !sw_imports.is_empty() {
+            return Err(CallError::new(
+                "E_SW_MIXED_IMPORT_VERSIONS",
+                "StoreWorldSsaProgram cannot mix legacy v1 sw_callees and v2 sw_imports",
+            ));
+        }
         if arity == 0 || arity > 4 {
             return Err(CallError::new(
                 "E_SW_PARSE",
@@ -2151,7 +2776,45 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
                 ));
             }
         }
-        let total_callees = callees.len() + sw_callees.len();
+        for imp in &sw_imports {
+            if !seen_indices.insert(imp.callee_idx) {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("duplicate callee_idx {} in StoreWorldSsaProgram", imp.callee_idx),
+                ));
+            }
+            if imp.arity == 0 || imp.arity > 4 {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!(
+                        "StoreWorld import `{}` arity {} outside 1..=4",
+                        imp.diagnostic_label, imp.arity
+                    ),
+                ));
+            }
+            if imp.depth == 0 || imp.depth >= MAX_SW_CALL_DEPTH {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!(
+                        "StoreWorld import `{}` depth {} out of bounds",
+                        imp.diagnostic_label, imp.depth
+                    ),
+                ));
+            }
+            if imp.static_stack_bytes > MAX_SW_STATIC_STACK_BYTES {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!(
+                        "StoreWorld import `{}` static_stack_bytes {} exceeds cap",
+                        imp.diagnostic_label, imp.static_stack_bytes
+                    ),
+                ));
+            }
+            for t in &imp.entry_pre.writable_tables {
+                let _ = t.stride_shift()?;
+            }
+        }
+        let total_callees = callees.len() + sw_callees.len() + sw_imports.len();
         if seen_indices.len() != total_callees
             || seen_indices.iter().enumerate().any(|(i, &idx)| i != idx)
         {
@@ -2163,7 +2826,8 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
             ));
         }
 
-        let callee_call_stack = body.max_callee_call_stack_with_sw(&callees, &sw_callees);
+        let callee_call_stack =
+            body.max_callee_call_stack_with_imports(&callees, &sw_callees, &sw_imports);
         let static_stack = frame_bytes
             .checked_add(8)
             .and_then(|v| v.checked_add(callee_call_stack))
@@ -2182,6 +2846,7 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
             num_slots,
             &callees,
             &sw_callees,
+            &sw_imports,
             &mut defined,
             0,
         )?;
@@ -2191,16 +2856,17 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
                 format!("return slot {ret_slot} is not definitely assigned"),
             ));
         }
-        let recomputed = try_compute_store_world_ssa_blake3(
+        let recomputed = try_compute_store_world_ssa_blake3_with_imports(StoreWorldHashInputs {
             arity,
             num_slots,
             frame_bytes,
             ret_slot,
-            &body,
-            &entry_pre,
-            &callees,
-            &sw_callees,
-        )?;
+            body: &body,
+            entry_pre: &entry_pre,
+            callees: &callees,
+            sw_callees: &sw_callees,
+            sw_imports: &sw_imports,
+        })?;
         if recomputed != ssa_blake3.as_str() {
             return Err(CallError::new(
                 "E_SW_STORE_HASH_MISMATCH",
@@ -2219,6 +2885,7 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
             entry_pre,
             callees,
             sw_callees,
+            sw_imports,
             ssa_blake3,
             def_init_checked: CheckedDefInit(()),
         })
@@ -2241,6 +2908,8 @@ pub struct StoreWorldSsaProgram {
     entry_pre: StoreWorldEntryPre,
     callees: Vec<ResolvedCallee>,
     sw_callees: Vec<ResolvedStoreWorldCallee>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sw_imports: Vec<ResolvedSwImport>,
     ssa_blake3: Blake3Hex,
     #[serde(skip)]
     def_init_checked: CheckedDefInit,
@@ -2283,6 +2952,10 @@ impl StoreWorldSsaProgram {
         &self.sw_callees
     }
 
+    pub fn sw_imports(&self) -> &[ResolvedSwImport] {
+        &self.sw_imports
+    }
+
     pub fn ssa_blake3(&self) -> &str {
         self.ssa_blake3.as_str()
     }
@@ -2291,20 +2964,18 @@ impl StoreWorldSsaProgram {
     pub fn static_stack_bound_bytes(&self) -> usize {
         self.frame_bytes
             .saturating_add(8)
-            .saturating_add(
-                self.body
-                    .max_callee_call_stack_with_sw(&self.callees, &self.sw_callees),
-            )
+            .saturating_add(self.body.max_callee_call_stack_with_imports(
+                &self.callees,
+                &self.sw_callees,
+                &self.sw_imports,
+            ))
     }
 
     /// Compositional depth (`1` for leaf StoreWorld calling only built-ins/none; `1 + max(callee.depth)`).
     pub fn depth(&self) -> usize {
-        self.sw_callees
-            .iter()
-            .map(|c| c.depth)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
+        let v1_max = self.sw_callees.iter().map(|c| c.depth).max().unwrap_or(0);
+        let v2_max = self.sw_imports.iter().map(|c| c.depth).max().unwrap_or(0);
+        v1_max.max(v2_max).saturating_add(1)
     }
 
     /// Transitive hardware ISA requirement derived across all built-in and StoreWorld callees.
@@ -2321,7 +2992,13 @@ impl StoreWorldSsaProgram {
             .map(|c| c.isa_required)
             .max()
             .unwrap_or(IsaRequirement::BaselineX86_64);
-        builtin_max.max(sw_max)
+        let imp_max = self
+            .sw_imports
+            .iter()
+            .map(|c| c.isa_required)
+            .max()
+            .unwrap_or(IsaRequirement::BaselineX86_64);
+        builtin_max.max(sw_max).max(imp_max)
     }
 
     /// Return all callees (both built-in and certified `StoreWorld`) ordered strictly by `callee_idx`.
@@ -2490,58 +3167,90 @@ fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) -> Result<
     Ok(())
 }
 
-/// Checked canonical alpha-normalized BLAKE3 (`noble-pcc-store-world-ssa/v1`) over
-/// `(arity, num_slots, frame_bytes, ret_slot, entry_pre, callees, sw_callees, body)`.
-///
-/// Includes `arity` (R8 P1 #2) and uses `u32::try_from` for every `usize` encoding (R8 P2) so
-/// malformed JSON can NEVER truncate or panic! 100% invariant to var/fn renaming & comments.
-#[allow(clippy::too_many_arguments)]
-pub fn try_compute_store_world_ssa_blake3(
+struct StoreWorldHashInputs<'a> {
     arity: usize,
     num_slots: usize,
     frame_bytes: usize,
     ret_slot: usize,
-    body: &StoreWorldStmt,
+    body: &'a StoreWorldStmt,
+    entry_pre: &'a StoreWorldEntryPre,
+    callees: &'a [ResolvedCallee],
+    sw_callees: &'a [ResolvedStoreWorldCallee],
+    sw_imports: &'a [ResolvedSwImport],
+}
+
+fn encode_entry_pre_canonical(
     entry_pre: &StoreWorldEntryPre,
-    callees: &[ResolvedCallee],
-    sw_callees: &[ResolvedStoreWorldCallee],
+    buf: &mut Vec<u8>,
+) -> Result<(), CallError> {
+    let StoreWorldEntryPre {
+        readable_const,
+        writable_const,
+        readable_slices,
+        writable_tables,
+        arg_bounds,
+        has_world_token,
+    } = entry_pre;
+    buf.push(u8::from(*has_world_token));
+    push_checked_u32(readable_const.len(), "readable_const.len", buf)?;
+    for &(a, n) in readable_const {
+        push_checked_u32(a, "readable_const.arg", buf)?;
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    push_checked_u32(writable_const.len(), "writable_const.len", buf)?;
+    for &(a, n) in writable_const {
+        push_checked_u32(a, "writable_const.arg", buf)?;
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    push_checked_u32(readable_slices.len(), "readable_slices.len", buf)?;
+    for &(p, l, m) in readable_slices {
+        push_checked_u32(p, "readable_slices.ptr", buf)?;
+        push_checked_u32(l, "readable_slices.len_arg", buf)?;
+        buf.extend_from_slice(&m.to_le_bytes());
+    }
+    push_checked_u32(writable_tables.len(), "writable_tables.len", buf)?;
+    for t in writable_tables {
+        let WritableTableExtent {
+            ptr_arg,
+            cap_arg,
+            elem_stride,
+            max_cap,
+        } = t;
+        push_checked_u32(*ptr_arg, "writable_tables.ptr_arg", buf)?;
+        push_checked_u32(*cap_arg, "writable_tables.cap_arg", buf)?;
+        buf.extend_from_slice(&elem_stride.to_le_bytes());
+        buf.extend_from_slice(&max_cap.to_le_bytes());
+    }
+    push_checked_u32(arg_bounds.len(), "arg_bounds.len", buf)?;
+    for &(a, lo, hi) in arg_bounds {
+        push_checked_u32(a, "arg_bounds.arg", buf)?;
+        buf.extend_from_slice(&lo.to_le_bytes());
+        buf.extend_from_slice(&hi.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn try_compute_store_world_ssa_blake3_with_imports(
+    inputs: StoreWorldHashInputs<'_>,
 ) -> Result<String, CallError> {
+    let StoreWorldHashInputs {
+        arity,
+        num_slots,
+        frame_bytes,
+        ret_slot,
+        body,
+        entry_pre,
+        callees,
+        sw_callees,
+        sw_imports,
+    } = inputs;
     let mut buf = Vec::with_capacity(512);
     push_checked_u32(arity, "arity", &mut buf)?;
     push_checked_u32(num_slots, "num_slots", &mut buf)?;
     push_checked_u32(frame_bytes, "frame_bytes", &mut buf)?;
     push_checked_u32(ret_slot, "ret_slot", &mut buf)?;
 
-    buf.push(u8::from(entry_pre.has_world_token));
-    push_checked_u32(entry_pre.readable_const.len(), "readable_const.len", &mut buf)?;
-    for &(a, n) in &entry_pre.readable_const {
-        push_checked_u32(a, "readable_const.arg", &mut buf)?;
-        buf.extend_from_slice(&n.to_le_bytes());
-    }
-    push_checked_u32(entry_pre.writable_const.len(), "writable_const.len", &mut buf)?;
-    for &(a, n) in &entry_pre.writable_const {
-        push_checked_u32(a, "writable_const.arg", &mut buf)?;
-        buf.extend_from_slice(&n.to_le_bytes());
-    }
-    push_checked_u32(entry_pre.readable_slices.len(), "readable_slices.len", &mut buf)?;
-    for &(p, l, m) in &entry_pre.readable_slices {
-        push_checked_u32(p, "readable_slices.ptr", &mut buf)?;
-        push_checked_u32(l, "readable_slices.len_arg", &mut buf)?;
-        buf.extend_from_slice(&m.to_le_bytes());
-    }
-    push_checked_u32(entry_pre.writable_tables.len(), "writable_tables.len", &mut buf)?;
-    for t in &entry_pre.writable_tables {
-        push_checked_u32(t.ptr_arg, "writable_tables.ptr_arg", &mut buf)?;
-        push_checked_u32(t.cap_arg, "writable_tables.cap_arg", &mut buf)?;
-        buf.extend_from_slice(&t.elem_stride.to_le_bytes());
-        buf.extend_from_slice(&t.max_cap.to_le_bytes());
-    }
-    push_checked_u32(entry_pre.arg_bounds.len(), "arg_bounds.len", &mut buf)?;
-    for &(a, lo, hi) in &entry_pre.arg_bounds {
-        push_checked_u32(a, "arg_bounds.arg", &mut buf)?;
-        buf.extend_from_slice(&lo.to_le_bytes());
-        buf.extend_from_slice(&hi.to_le_bytes());
-    }
+    encode_entry_pre_canonical(entry_pre, &mut buf)?;
 
     push_checked_u32(callees.len(), "callees.len", &mut buf)?;
     for c in callees {
@@ -2576,8 +3285,308 @@ pub fn try_compute_store_world_ssa_blake3(
         }
     }
 
+    if !sw_imports.is_empty() {
+        buf.push(0xFD);
+        push_checked_u32(sw_imports.len(), "sw_imports.len", &mut buf)?;
+        for imp in sw_imports {
+            push_checked_u32(imp.callee_idx, "sw_imports.callee_idx", &mut buf)?;
+            push_checked_u32(imp.arity, "sw_imports.arity", &mut buf)?;
+            buf.extend_from_slice(imp.import_id_hex.as_bytes());
+            buf.push(0);
+        }
+    }
+
     encode_sw_stmt_canonical(body, &mut buf)?;
     Ok(blake3_domain(STORE_WORLD_SSA_DOMAIN, &buf))
+}
+
+fn encode_sw_stmt_portable(
+    stmt: &StoreWorldStmt,
+    callees: &[ResolvedCallee],
+    sw_callees: &[ResolvedStoreWorldCallee],
+    sw_imports: &[ResolvedSwImport],
+    out: &mut Vec<u8>,
+) -> Result<(), CallError> {
+    match stmt {
+        StoreWorldStmt::Nop => out.push(0),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            out.push(1);
+            push_checked_u32(*dst, "dst", out)?;
+            out.extend_from_slice(&imm.to_le_bytes());
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            out.push(2);
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*src, "src", out)?;
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            out.push(3);
+            out.push(op.canonical_tag());
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*lhs, "lhs", out)?;
+            push_checked_u32(*rhs, "rhs", out)?;
+        }
+        StoreWorldStmt::Load {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push(4);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*base, "base", out)?;
+            push_checked_u32(*idx, "idx", out)?;
+        }
+        StoreWorldStmt::LoadBE {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push(5);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*base, "base", out)?;
+            push_checked_u32(*idx, "idx", out)?;
+        }
+        StoreWorldStmt::Store {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push(6);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32(*base, "base", out)?;
+            push_checked_u32(*idx, "idx", out)?;
+            push_checked_u32(*val, "val", out)?;
+        }
+        StoreWorldStmt::StoreBE {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push(7);
+            out.push(rc.canonical_tag());
+            out.push(width.canonical_tag());
+            push_checked_u32(*base, "base", out)?;
+            push_checked_u32(*idx, "idx", out)?;
+            push_checked_u32(*val, "val", out)?;
+        }
+        StoreWorldStmt::Call {
+            dst,
+            callee_idx,
+            callee_hash: _,
+            args,
+        } => {
+            let resolved = callees
+                .iter()
+                .find(|c| c.callee_idx == *callee_idx)
+                .ok_or_else(|| {
+                    CallError::new(
+                        "E_SW_PARSE",
+                        format!("portable encoding: unknown builtin callee_idx {callee_idx}"),
+                    )
+                })?;
+            let builtin_kind_tag = match resolved.origin {
+                CalleeOrigin::Builtin { kind } => kind.canonical_tag(),
+                _ => {
+                    return Err(CallError::new(
+                        "E_SW_BUILTIN_METADATA_MISMATCH",
+                        format!(
+                            "portable encoding: non-builtin callee `{}`",
+                            resolved.canonical_name
+                        ),
+                    ));
+                }
+            };
+            out.push(8);
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*callee_idx, "callee_idx", out)?;
+            out.push(builtin_kind_tag);
+            out.extend_from_slice(resolved.ssa_blake3.as_bytes());
+            out.push(0);
+            push_checked_u32(args.len(), "args.len", out)?;
+            for &a in args {
+                push_checked_u32(a, "arg", out)?;
+            }
+        }
+        StoreWorldStmt::CallSW {
+            dst,
+            callee_idx,
+            callee_hash: _,
+            args,
+        } => {
+            out.push(12);
+            push_checked_u32(*dst, "dst", out)?;
+            push_checked_u32(*callee_idx, "callee_idx", out)?;
+            if let Some(imp) = sw_imports.iter().find(|c| c.callee_idx == *callee_idx) {
+                out.push(0x02);
+                out.extend_from_slice(imp.import_id_hex.as_bytes());
+                out.push(0);
+            } else if let Some(c) = sw_callees.iter().find(|c| c.callee_idx == *callee_idx) {
+                out.push(0x01);
+                out.extend_from_slice(c.ssa_blake3.as_bytes());
+                out.push(0);
+            } else {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("portable encoding: unknown CallSW callee_idx {callee_idx}"),
+                ));
+            }
+            push_checked_u32(args.len(), "args.len", out)?;
+            for &a in args {
+                push_checked_u32(a, "arg", out)?;
+            }
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            out.push(9);
+            push_checked_u32(*cond, "cond", out)?;
+            encode_sw_stmt_portable(then_body, callees, sw_callees, sw_imports, out)?;
+            encode_sw_stmt_portable(else_body, callees, sw_callees, sw_imports, out)?;
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            out.push(10);
+            push_checked_u32(*count_slot, "count_slot", out)?;
+            push_checked_u32(*iter_slot, "iter_slot", out)?;
+            encode_sw_stmt_portable(body, callees, sw_callees, sw_imports, out)?;
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            out.push(11);
+            encode_sw_stmt_portable(a, callees, sw_callees, sw_imports, out)?;
+            encode_sw_stmt_portable(b, callees, sw_callees, sw_imports, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Compute the target-byte-independent, alpha-normalized canonical BLAKE3 digest
+/// (`noble-sw-portable-prog/v2`) of a parsed [`StoreWorldSsaProgram`].
+///
+/// Commits strictly to `(arity, num_slots, ret_slot, entry_pre, portable callees/imports, body)`
+/// and excludes alpha-renamable names, target frame layout padding, and raw machine-code hashes.
+pub fn compute_portable_store_world_prog_blake3(
+    prog: &StoreWorldSsaProgram,
+) -> Result<[u8; 32], CallError> {
+    let StoreWorldSsaProgram {
+        fn_name: _,
+        arity,
+        num_slots,
+        frame_bytes: _,
+        body,
+        ret_slot,
+        entry_pre,
+        callees,
+        sw_callees,
+        sw_imports,
+        ssa_blake3: _,
+        def_init_checked: _,
+    } = prog;
+    let mut buf = Vec::with_capacity(512);
+    push_checked_u32(*arity, "arity", &mut buf)?;
+    push_checked_u32(*num_slots, "num_slots", &mut buf)?;
+    push_checked_u32(*ret_slot, "ret_slot", &mut buf)?;
+    encode_entry_pre_canonical(entry_pre, &mut buf)?;
+
+    push_checked_u32(callees.len(), "callees.len", &mut buf)?;
+    for c in callees {
+        let builtin_kind_tag = match c.origin {
+            CalleeOrigin::Builtin { kind } => kind.canonical_tag(),
+            _ => {
+                return Err(CallError::new(
+                    "E_SW_BUILTIN_METADATA_MISMATCH",
+                    format!("non-builtin callee `{}` in portable hash", c.canonical_name),
+                ));
+            }
+        };
+        push_checked_u32(c.callee_idx, "callees.callee_idx", &mut buf)?;
+        buf.push(builtin_kind_tag);
+        buf.extend_from_slice(c.ssa_blake3.as_bytes());
+        buf.push(0);
+    }
+
+    push_checked_u32(sw_imports.len(), "sw_imports.len", &mut buf)?;
+    for imp in sw_imports {
+        let ResolvedSwImport {
+            callee_idx,
+            diagnostic_label: _,
+            import_id_hex,
+            depth,
+            arity: imp_arity,
+            static_stack_bytes: _,
+            isa_required: _,
+            entry_pre: imp_pre,
+        } = imp;
+        push_checked_u32(*callee_idx, "sw_imports.callee_idx", &mut buf)?;
+        push_checked_u32(*depth, "sw_imports.depth", &mut buf)?;
+        push_checked_u32(*imp_arity, "sw_imports.arity", &mut buf)?;
+        buf.extend_from_slice(import_id_hex.as_bytes());
+        buf.push(0);
+        encode_entry_pre_canonical(imp_pre, &mut buf)?;
+    }
+
+    push_checked_u32(sw_callees.len(), "sw_callees.len", &mut buf)?;
+    for c in sw_callees {
+        push_checked_u32(c.callee_idx, "sw_callees.callee_idx", &mut buf)?;
+        push_checked_u32(c.depth, "sw_callees.depth", &mut buf)?;
+        push_checked_u32(c.arity, "sw_callees.arity", &mut buf)?;
+        buf.extend_from_slice(c.ssa_blake3.as_bytes());
+        buf.push(0);
+        encode_entry_pre_canonical(&c.entry_pre, &mut buf)?;
+    }
+
+    encode_sw_stmt_portable(body, callees, sw_callees, sw_imports, &mut buf)?;
+    let mut h = blake3::Hasher::new();
+    h.update(SW_PORTABLE_PROG_DOMAIN.as_bytes());
+    h.update(b"\0");
+    h.update(&buf);
+    Ok(*h.finalize().as_bytes())
+}
+
+/// Checked canonical alpha-normalized BLAKE3 (`noble-pcc-store-world-ssa/v1`) over
+/// `(arity, num_slots, frame_bytes, ret_slot, entry_pre, callees, sw_callees, body)`.
+///
+/// Includes `arity` (R8 P1 #2) and uses `u32::try_from` for every `usize` encoding (R8 P2) so
+/// malformed JSON can NEVER truncate or panic! 100% invariant to var/fn renaming & comments.
+#[allow(clippy::too_many_arguments)]
+pub fn try_compute_store_world_ssa_blake3(
+    arity: usize,
+    num_slots: usize,
+    frame_bytes: usize,
+    ret_slot: usize,
+    body: &StoreWorldStmt,
+    entry_pre: &StoreWorldEntryPre,
+    callees: &[ResolvedCallee],
+    sw_callees: &[ResolvedStoreWorldCallee],
+) -> Result<String, CallError> {
+    try_compute_store_world_ssa_blake3_with_imports(StoreWorldHashInputs {
+        arity,
+        num_slots,
+        frame_bytes,
+        ret_slot,
+        body,
+        entry_pre,
+        callees,
+        sw_callees,
+        sw_imports: &[],
+    })
 }
 
 /// Compute canonical alpha-normalized BLAKE3 (`noble-pcc-store-world-ssa/v1`) over slot-indexed
@@ -2756,6 +3765,7 @@ struct SwParser<'a> {
     pos: usize,
     registry: &'a CalleeRegistry,
     sw_store: Option<&'a StoreWorldCalleeStore>,
+    exact_imports: Option<&'a crate::os_roles::ExactImportCatalog>,
     entry_pre: StoreWorldEntryPre,
     slots: BTreeMap<String, usize>,
     defined: BTreeSet<String>,
@@ -2763,8 +3773,10 @@ struct SwParser<'a> {
     next_slot: usize,
     callees: Vec<ResolvedCallee>,
     sw_callees: Vec<ResolvedStoreWorldCallee>,
+    sw_imports: Vec<ResolvedSwImport>,
     callee_by_hash: BTreeMap<String, usize>,
     sw_callee_by_hash: BTreeMap<(String, String), usize>,
+    sw_import_by_id: BTreeMap<[u8; 32], usize>,
 }
 
 impl<'a> SwParser<'a> {
@@ -2772,6 +3784,7 @@ impl<'a> SwParser<'a> {
         src: &str,
         registry: &'a CalleeRegistry,
         sw_store: Option<&'a StoreWorldCalleeStore>,
+        exact_imports: Option<&'a crate::os_roles::ExactImportCatalog>,
     ) -> Self {
         let mut lines = Vec::new();
         for (idx, raw) in src.lines().enumerate() {
@@ -2785,6 +3798,7 @@ impl<'a> SwParser<'a> {
             pos: 0,
             registry,
             sw_store,
+            exact_imports,
             entry_pre: StoreWorldEntryPre::default(),
             slots: BTreeMap::new(),
             defined: BTreeSet::new(),
@@ -2792,13 +3806,15 @@ impl<'a> SwParser<'a> {
             next_slot: 4, // slots 0..3 reserved for System V args (rdi, rsi, rdx, rcx)
             callees: Vec::new(),
             sw_callees: Vec::new(),
+            sw_imports: Vec::new(),
             callee_by_hash: BTreeMap::new(),
             sw_callee_by_hash: BTreeMap::new(),
+            sw_import_by_id: BTreeMap::new(),
         }
     }
 
     fn next_unified_callee_idx(&self) -> usize {
-        self.callees.len() + self.sw_callees.len()
+        self.callees.len() + self.sw_callees.len() + self.sw_imports.len()
     }
 
     fn alloc_temp_slot(&mut self) -> usize {
@@ -2876,6 +3892,54 @@ impl<'a> SwParser<'a> {
         arity: usize,
         line_no: usize,
     ) -> Result<(usize, Blake3Hex), CallError> {
+        if let Some(catalog) = self.exact_imports {
+            let entry = catalog
+                .resolve_selector(hash_selector)
+                .map_err(|e| CallError::new(e.code(), format!("line {line_no}: {e}")))?;
+            if entry.contract().arity != arity {
+                return Err(CallError::new(
+                    "E_SW_CALLEE_ARITY_MISMATCH",
+                    format!(
+                        "line {line_no}: `call_sw` to `{}` passes {arity} args, portable contract expects {}",
+                        entry.diagnostic_label(),
+                        entry.contract().arity
+                    ),
+                ));
+            }
+            let callee_writes = !entry.contract().entry_pre.writable_const.is_empty()
+                || !entry.contract().entry_pre.writable_tables.is_empty();
+            if callee_writes {
+                let caller_has_writable = !self.entry_pre.writable_const.is_empty()
+                    || !self.entry_pre.writable_tables.is_empty();
+                if !self.entry_pre.has_world_token || !caller_has_writable {
+                    return Err(CallError::new(
+                        "E_SW_WRITABLE_EXTENT_ESCAPE",
+                        format!(
+                            "line {line_no}: `call_sw` to mutating import `{}` requires caller world token and writable extent/table",
+                            entry.diagnostic_label()
+                        ),
+                    ));
+                }
+            }
+            let import_bytes = *entry.import_id().as_bytes();
+            let import_hex = entry.import_id().to_blake3_hex();
+            if let Some(&idx) = self.sw_import_by_id.get(&import_bytes) {
+                return Ok((idx, import_hex));
+            }
+            let idx = self.next_unified_callee_idx();
+            self.sw_imports.push(ResolvedSwImport {
+                callee_idx: idx,
+                diagnostic_label: entry.diagnostic_label().to_string(),
+                import_id_hex: import_hex.clone(),
+                depth: entry.depth(),
+                arity: entry.contract().arity,
+                static_stack_bytes: entry.static_stack_bytes(),
+                isa_required: entry.isa_required(),
+                entry_pre: entry.contract().entry_pre.clone(),
+            });
+            self.sw_import_by_id.insert(import_bytes, idx);
+            return Ok((idx, import_hex));
+        }
         let Some(store) = self.sw_store else {
             return Err(CallError::new(
                 "E_SW_CALLEE_UNKNOWN_HASH",
@@ -3194,16 +4258,20 @@ impl<'a> SwParser<'a> {
             .map(|b| b.div_ceil(16) * 16)
             .ok_or_else(|| CallError::new("E_SW_PARSE", "frame_bytes overflow"))?;
         let body = seq_sw_stmts(stmts);
-        let ssa_blake3 = Blake3Hex::parse(&try_compute_store_world_ssa_blake3(
-            arity,
-            num_slots,
-            frame_bytes,
-            ret_slot,
-            &body,
-            &entry_pre,
-            &self.callees,
-            &self.sw_callees,
-        )?)?;
+        let ssa_blake3 =
+            Blake3Hex::parse(&try_compute_store_world_ssa_blake3_with_imports(
+                StoreWorldHashInputs {
+                    arity,
+                    num_slots,
+                    frame_bytes,
+                    ret_slot,
+                    body: &body,
+                    entry_pre: &entry_pre,
+                    callees: &self.callees,
+                    sw_callees: &self.sw_callees,
+                    sw_imports: &self.sw_imports,
+                },
+            )?)?;
 
         Ok(StoreWorldSsaProgram {
             fn_name,
@@ -3215,6 +4283,7 @@ impl<'a> SwParser<'a> {
             entry_pre,
             callees: self.callees.clone(),
             sw_callees: self.sw_callees.clone(),
+            sw_imports: self.sw_imports.clone(),
             ssa_blake3,
             def_init_checked: CheckedDefInit(()),
         })
@@ -3482,14 +4551,23 @@ impl<'a> SwParser<'a> {
         }
         let target = call_expr[..open].trim();
         let (_, hash_selector) = target.split_once('#').ok_or_else(|| {
+            let code = if self.exact_imports.is_some() {
+                "E_OS_INVALID_IMPORT_SELECTOR"
+            } else {
+                "E_SW_CALLEE_UNKNOWN_HASH"
+            };
             CallError::new(
-                "E_SW_CALLEE_UNKNOWN_HASH",
+                code,
                 format!(
                     "line {line_no}: call_sw target `{target}` missing mandatory `#<blake3>` hash binding"
                 ),
             )
         })?;
-        let hash_selector = hash_selector.trim();
+        let hash_selector = if self.exact_imports.is_some() {
+            hash_selector
+        } else {
+            hash_selector.trim()
+        };
 
         let args_str = call_expr[open + 1..close].trim();
         let mut arg_slots = Vec::new();
@@ -3854,7 +4932,29 @@ pub fn parse_store_world_ssa_with_sw_store(
             ),
         ));
     }
-    let mut parser = SwParser::new(src, registry, sw_store);
+    let mut parser = SwParser::new(src, registry, sw_store, None);
+    parser.parse_program()
+}
+
+/// Parse a v2 OS-composition `StoreWorld` `.nssa` source string where every `call_sw @label#<64-hex>`
+/// MUST resolve strictly to an exact 64-hex `SwImportId` (`noble-sw-import/v2`) in `imports`
+/// (ZERO 8-char prefix matching, ZERO cross-domain v1 fallback, ZERO name fallback).
+pub fn parse_store_world_ssa_with_exact_imports(
+    src: &str,
+    registry: &CalleeRegistry,
+    imports: &crate::os_roles::ExactImportCatalog,
+) -> Result<StoreWorldSsaProgram, CallError> {
+    if src.len() > MAX_STORE_WORLD_SSA_BYTES {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!(
+                "StoreWorld .nssa source size {} exceeds limit {}",
+                src.len(),
+                MAX_STORE_WORLD_SSA_BYTES
+            ),
+        ));
+    }
+    let mut parser = SwParser::new(src, registry, None, Some(imports));
     parser.parse_program()
 }
 
