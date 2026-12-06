@@ -279,21 +279,21 @@ function refNapiDmaRingExec(ring, io, op, arg) {
 
   if (opU === OP_NAPI_POLL) {
     const cc0 = readU64LE(ring, 24);
+    let avail = 0n;
+    for (let k = 0; k < 16; k++) {
+      const kOwn = readU64LE(ring, 128 + k * 32);
+      if (kOwn === OWN_CPU_COMPLETED) avail++;
+    }
+    if (avail > cc0) return -74n;
     let drained = 0n;
-    let corrupt = false;
     for (let j = 0; j < 16; j++) {
       const jOff = j * 32;
       const jOwn = readU64LE(ring, 128 + jOff);
       if (jOwn === OWN_CPU_COMPLETED && drained < argU) {
-        if (drained < cc0) {
-          writeU64LE(ring, 128 + jOff, OWN_CPU_FREE);
-          drained++;
-        } else {
-          corrupt = true;
-        }
+        writeU64LE(ring, 128 + jOff, OWN_CPU_FREE);
+        drained++;
       }
     }
-    if (corrupt) return -74n;
     const cc1 = (cc0 - drained) & U64_MASK;
     const fc1 = (readU64LE(ring, 8) + drained) & U64_MASK;
     writeU64LE(ring, 24, cc1);
@@ -706,20 +706,34 @@ async function main() {
     assert.equal(readU64LE(ioHi.u8, 32), OWN_CPU_COMPLETED);
     assert.equal(readU64LE(ioHi.u8, 40), DMA_BASE + 0x1000n);
 
-    // P2 regression: aggregate counter underflow guards (-74 ERR_DMA_STATE_CORRUPT) on corrupted state
+    // P2/P2B regression: aggregate counter underflow guards (-74 ERR_DMA_STATE_CORRUPT) MUST be 100% atomic (0 byte mutation)
     {
       const savedRing = new Uint8Array(ringHi.u8);
-      // 1) free_count == 0 on CPU_FREE desc 1 -> -74 without underflow
+      // 1) free_count == 0 on CPU_FREE desc 1 -> -74 with 0 byte mutation
       writeU64LE(ringHi.u8, 8, 0n);
+      const snapCorrupt1 = new Uint8Array(ringHi.u8);
       setIo(ioHi, 1n, DMA_BASE + 0x2000n, 512n);
       assert.equal(BigInt(execKernel(ringHi.ptr, ioHi.ptr, OP_SUBMIT_DMA, 1n)), -74n);
-      assert.equal(readU64LE(ringHi.u8, 8), 0n, 'free_count must not underflow!');
-      // 2) completed_count == 0 with CPU_COMPLETED desc 0 -> -74 without underflow
+      assert.equal(Buffer.compare(ringHi.u8, snapCorrupt1), 0, 'OP_SUBMIT_DMA -74 must not mutate any byte!');
+      // 2) completed_count == 0 with CPU_COMPLETED desc 0 -> -74 with 0 byte mutation
       ringHi.u8.set(savedRing);
       writeU64LE(ringHi.u8, 24, 0n);
+      const snapCorrupt2 = new Uint8Array(ringHi.u8);
       setIo(ioHi);
       assert.equal(BigInt(execKernel(ringHi.ptr, ioHi.ptr, OP_NAPI_POLL, 8n)), -74n);
-      assert.equal(readU64LE(ringHi.u8, 24), 0n, 'completed_count must not underflow!');
+      assert.equal(Buffer.compare(ringHi.u8, snapCorrupt2), 0, 'OP_NAPI_POLL (cc=0) -74 must not mutate any byte!');
+      // 3) Astra partial-mutation regression: 2 CPU_COMPLETED descriptors (desc 0 & desc 1) with corrupted completed_count=1 -> -74 with 0 descriptor/header mutation!
+      ringHi.u8.set(savedRing);
+      writeU64LE(ringHi.u8, 128 + 1 * 32, OWN_CPU_COMPLETED);
+      writeU64LE(ringHi.u8, 24, 1n);
+      const snapCorrupt3 = new Uint8Array(ringHi.u8);
+      setIo(ioHi);
+      assert.equal(BigInt(execKernel(ringHi.ptr, ioHi.ptr, OP_NAPI_POLL, 8n)), -74n);
+      assert.equal(
+        Buffer.compare(ringHi.u8, snapCorrupt3),
+        0,
+        'OP_NAPI_POLL (2 completed, cc=1) -74 MUST leave all 16 descriptor owner slots AND all header counters bit-for-bit identical!',
+      );
       // Restore valid ring state
       ringHi.u8.set(savedRing);
       refRing.set(savedRing);
