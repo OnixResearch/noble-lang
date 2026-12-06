@@ -1,0 +1,105 @@
+{
+  "milestone": "p2c-bp-bv-validator",
+  "title": "Astra 6.2 Phase 2C Track A: Total 64-Bit Bitvector Semantics & Decoded x86-64 Machine-Byte Validator for Block-Parameter Arithmetic",
+  "timestamp_utc": "2026-12-06T02:25:27.872Z",
+  "status": "PASS",
+  "stage1_lean_proof": {
+    "verified": true,
+    "spec_relpath": "verification/gpu-lower/proofs/NobleBlockParamBvSem.lean",
+    "spec_sha256": "6f5b98ce279bb6a62c372536568d8166f3bc0ad0968de7f160d514971695042a",
+    "line_count": 495,
+    "exported_theorem_count": 9,
+    "exported_theorems": [
+      "NobleBlockParamBvSem.bp_sdiv_by_zero_is_zero",
+      "NobleBlockParamBvSem.bp_sdiv_min_neg1_is_min",
+      "NobleBlockParamBvSem.bp_srem_by_zero_is_zero",
+      "NobleBlockParamBvSem.bp_srem_min_neg1_is_zero",
+      "NobleBlockParamBvSem.bp_shr_masked_count_logical",
+      "NobleBlockParamBvSem.decoded_sdiv_bytes_refine_bpSdiv",
+      "NobleBlockParamBvSem.decoded_srem_bytes_refine_bpSrem",
+      "NobleBlockParamBvSem.decoded_shr_bytes_refine_bpShrLogical",
+      "NobleBlockParamBvSem.neg_sar_opcode_0xF8_rejected_by_shr_validator"
+    ],
+    "sorry_count": 0,
+    "lean_warnings": 0,
+    "observed_axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "per_theorem_axioms": {
+      "NobleBlockParamBvSem.bp_sdiv_by_zero_is_zero": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleBlockParamBvSem.bp_sdiv_min_neg1_is_min": [
+        "propext"
+      ],
+      "NobleBlockParamBvSem.bp_srem_by_zero_is_zero": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleBlockParamBvSem.bp_srem_min_neg1_is_zero": [
+        "propext"
+      ],
+      "NobleBlockParamBvSem.bp_shr_masked_count_logical": [
+        "propext",
+        "Quot.sound"
+      ],
+      "NobleBlockParamBvSem.decoded_sdiv_bytes_refine_bpSdiv": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleBlockParamBvSem.decoded_srem_bytes_refine_bpSrem": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleBlockParamBvSem.decoded_shr_bytes_refine_bpShrLogical": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "NobleBlockParamBvSem.neg_sar_opcode_0xF8_rejected_by_shr_validator": [
+        "propext"
+      ]
+    },
+    "lean_compile_ms": 705.809,
+    "nanoda_8mb_decls": 2385,
+    "nanoda_8mb_ms": 271.549,
+    "leanchecker_paranoid_ms": 44083.088,
+    "stage_wall_ms": 45738.322
+  },
+  "stage2_rust_emitter_and_tests": {
+    "verified": true,
+    "emitter_relpath": "crates/noble-lower/src/bp_o1_dispatch.rs",
+    "emitter_sha256": "ea7316f6c94c4cc17b545c13f2e5380a4f006c8d3a495d32bd9bfd75aaaa67d2",
+    "verified_opcode_snippets": [
+      "test_rcx_rcx",
+      "cmp_rcx_rdx",
+      "cmp_rax_rdx",
+      "cqo",
+      "idiv_rcx",
+      "mov_rax_rdx",
+      "shr_rax_cl_logical",
+      "shl_rax_cl"
+    ],
+    "shr_opcode_hex": "48 d3 e8",
+    "rejected_sar_opcode_hex": "48 d3 f8",
+    "cargo_test_passed": 16,
+    "cargo_test_failed": 0,
+    "cargo_test_ms": 23040.652
+  },
+  "invariants": {
+    "pure_lean_4_35": true,
+    "zero_sorry_admit_axiom": true,
+    "zero_bv_decide_native_decide": true,
+    "nanoda_8mb_stack_verified": true,
+    "leanchecker_paranoid_fresh_verified": true,
+    "zero_oleans_in_proof_dir": true,
+    "zero_host_local_paths": true
+  }
+}
