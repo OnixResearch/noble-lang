@@ -693,6 +693,7 @@ export function runInTerminableWorker({
       worker = new globalThis.Worker(new URL('./wasm-job-worker.mjs', import.meta.url), {
         type: 'module',
       });
+      if (typeof worker.unref === 'function') worker.unref();
     } catch (err) {
       resolve({
         ok: false,

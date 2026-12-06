@@ -626,7 +626,9 @@ async function main() {
   console.log(`\nALL 6 CHECKS PASSED in ${(performance.now() - t0).toFixed(1)} ms.`);
 }
 
-main().catch((err) => {
-  console.error('[FAIL]', err);
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error('[FAIL]', err);
+    process.exit(1);
+  });

@@ -111,6 +111,12 @@ required_files = [
     "verification/gpu-lower/proofs/X86_64HardeningSem.lean",
     "verification/gpu-lower/proofs/FpgaRtlPipelineSem.lean",
     "verification/gpu-lower/proofs/NobleNvmeTransitionSpec.lean",
+    "verification/gpu-lower/proofs/NobleGpuIpcNapiSpec.lean",
+    "verification/gpu-lower/proofs/NobleBlockParamBvSem.lean",
+    "verification/gpu-lower/proofs/NobleSpecializerRelSem.lean",
+    "verification/gpu-lower/proofs/NobleRtlRecurrenceEquivSem.lean",
+    "verification/gpu-lower/proofs/NoblePddbAeadSpec.lean",
+    "verification/gpu-lower/proofs/NoblePtBootInitBridge.lean",
 ]
 hits = []
 for lf in required_files:
