@@ -143,6 +143,9 @@ pub const PINNED_LEANEXPORT_435_SHA256: &str =
 /// Cryptographic SHA-256 of the pinned independent Rust Lean 4 kernel (`nanoda_bin`).
 pub const PINNED_NANODA_435_SHA256: &str =
     "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770";
+/// Cryptographic SHA-256 of the pinned Aeneas-verified independent Rust Lean 4 kernel (`con-ron`).
+pub const PINNED_CON_RON_435_SHA256: &str =
+    "6a546cccd55ca70f1b1337baaa1424fab6a98542491b09ab816fcb7b6882db73";
 /// Cryptographic SHA-256 of the pinned `leanchecker-paranoid` executable.
 pub const PINNED_LEANCHECKER_PARANOID_435_SHA256: &str =
     "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea";
@@ -6856,13 +6859,16 @@ pub struct VerifiedLeanToolchain {
 }
 
 /// Verified pinned independent Lean kernel replay tools (`leanexport`, `nanoda_bin`,
-/// `leanchecker-paranoid`), all path-anchored inside immutable `/nix/store/` and SHA-256 pinned.
+/// `con-ron`, `leanchecker-paranoid`), all path-anchored inside immutable `/nix/store/`
+/// and SHA-256 pinned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedIndependentKernelTools {
     pub leanexport_bin: PathBuf,
     pub leanexport_sha256: String,
     pub nanoda_bin: PathBuf,
     pub nanoda_sha256: String,
+    pub con_ron_bin: PathBuf,
+    pub con_ron_sha256: String,
     pub leanchecker_paranoid_bin: PathBuf,
     pub leanchecker_paranoid_sha256: String,
 }
@@ -7134,8 +7140,8 @@ pub fn resolve_and_verify_lean_toolchain(
 }
 
 /// Resolves and cryptographically pins the independent Lean kernel replay suite
-/// (`leanexport`, `nanoda_bin`, `leanchecker-paranoid`) sibling to `lean_bin`, enforcing
-/// `/nix/store/` path anchoring (`E_PCC_LEAN_UNANCHORED_PATH`) and exact SHA-256 digests
+/// (`leanexport`, `nanoda_bin`, `con-ron`, `leanchecker-paranoid`) sibling to `lean_bin`,
+/// enforcing `/nix/store/` path anchoring (`E_PCC_LEAN_UNANCHORED_PATH`) and exact SHA-256 digests
 /// (`E_PCC_INDEPENDENT_KERNEL_FAILED`) before spawning any independent kernel binary.
 pub fn resolve_and_verify_independent_kernel_tools(
     lean_bin: &Path,
@@ -7191,6 +7197,7 @@ pub fn resolve_and_verify_independent_kernel_tools(
     let (leanexport_bin, leanexport_sha256) =
         verify_tool("leanexport", PINNED_LEANEXPORT_435_SHA256)?;
     let (nanoda_bin, nanoda_sha256) = verify_tool("nanoda_bin", PINNED_NANODA_435_SHA256)?;
+    let (con_ron_bin, con_ron_sha256) = verify_tool("con-ron", PINNED_CON_RON_435_SHA256)?;
     let (leanchecker_paranoid_bin, leanchecker_paranoid_sha256) =
         verify_tool("leanchecker-paranoid", PINNED_LEANCHECKER_PARANOID_435_SHA256)?;
 
@@ -7199,6 +7206,8 @@ pub fn resolve_and_verify_independent_kernel_tools(
         leanexport_sha256,
         nanoda_bin,
         nanoda_sha256,
+        con_ron_bin,
+        con_ron_sha256,
         leanchecker_paranoid_bin,
         leanchecker_paranoid_sha256,
     })
@@ -10747,6 +10756,11 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
             .unwrap();
             assert_eq!(ind_tools.leanexport_sha256, PINNED_LEANEXPORT_435_SHA256);
             assert_eq!(ind_tools.nanoda_sha256, PINNED_NANODA_435_SHA256);
+            assert_eq!(ind_tools.con_ron_sha256, PINNED_CON_RON_435_SHA256);
+            assert!(ind_tools
+                .con_ron_bin
+                .to_string_lossy()
+                .starts_with(PINNED_LEAN_435_STORE_PREFIX));
             assert_eq!(
                 ind_tools.leanchecker_paranoid_sha256,
                 PINNED_LEANCHECKER_PARANOID_435_SHA256

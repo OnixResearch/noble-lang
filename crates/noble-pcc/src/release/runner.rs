@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
-//! Private Dual-Kernel Runner & Export Theorem-Type Verifier (`crates/noble-pcc/src/release/runner.rs`).
+//! Private Triple-Kernel Runner & Export Theorem-Type Verifier (`crates/noble-pcc/src/release/runner.rs`).
 //!
 //! Strictly private (`mod runner;` inside `release/mod.rs` — NEVER `pub`!):
 //! - Owns `DualKernelObservation` with ZERO `pub` or `pub(crate)` constructors outside `release/`.
 //! - Executes pinned `lean`, `leanexport`, `nanoda_bin` (strict `8_388_608`-byte stack,
-//!   `unpermitted_axiom_hard_error: true`, `unsafe_permit_all_axioms: false`), and
+//!   `unpermitted_axiom_hard_error: true`, `unsafe_permit_all_axioms: false`),
+//!   `con-ron --verified --jobs=1` (Aeneas-verified independent Rust kernel veto on the exact
+//!   immutable `export_path`; an ADDITIONAL veto that NEVER replaces `ExportDag`, `#print axioms`,
+//!   `nanoda_bin` 8 MiB hard axiom errors, or `leanchecker-paranoid --fresh`), and
 //!   `leanchecker-paranoid --fresh` in a scrubbed environment (`env_clear()`, pinned `LEAN_SYSROOT`,
 //!   minimal `PATH`, strict staged `LEAN_PATH`) with bounded output capture failing closed on
 //!   truncation, timeout, or nonzero exit.
-//! - Parses the ACTUAL `leanexport` NDJSON consumed by `nanoda_bin` and verifies BOTH:
+//! - Parses the ACTUAL `leanexport` NDJSON consumed by `nanoda_bin` and `con-ron` and verifies:
 //!   1. Every required theorem exists as a monomorphic `thm` (`levelParams == []`) whose
 //!      exported Lean `type` AST matches the consumer-derived `ExpectedTheoremSpec` (NOT merely
 //!      declaration name, nonzero declaration count, or successful exit!).
@@ -49,7 +52,7 @@ const MAX_EXPORT_EXPR_DEPTH: usize = 2048;
 /// Maximum decoded artifact byte-list length inside an exported `def` (256 KiB + headroom).
 const MAX_DECODED_EXPORT_BYTES: usize = 512 * 1024;
 
-/// Strictly private dual-kernel observation minted ONLY by `run_private_dual_kernel_check`.
+/// Strictly private triple-kernel observation minted ONLY by `run_private_dual_kernel_check`.
 ///
 /// - NO `Deserialize`
 /// - NO `Default`
@@ -62,6 +65,9 @@ pub(super) struct DualKernelObservation {
     pub(super) nanoda_ms: u64,
     pub(super) nanoda_stack_size_bytes: u64,
     pub(super) nanoda_declarations_checked: usize,
+    pub(super) con_ron_passed: bool,
+    pub(super) con_ron_ms: u64,
+    pub(super) con_ron_declarations_checked: usize,
     pub(super) leanchecker_paranoid_passed: bool,
     pub(super) leanchecker_paranoid_ms: u64,
     pub(super) leanexport_ms: u64,
@@ -2267,6 +2273,113 @@ fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
     None
 }
 
+/// Strict single-line verdict parser for `con-ron --verified --jobs=1`.
+///
+/// Requires:
+/// - Empty `stderr` (rejects ANY diagnostic output fail-closed)
+/// - Exact single `stdout` line matching `con-ron: accepted <N> declarations (--verified)`
+///   where `<N>` is a strict positive ASCII decimal integer (`N > 0`, no leading zeros or signs)
+/// - Rejects `0`, rejects `(--trusted)`, rejects duplicate verdict lines, rejects extra/malformed
+///   lines (NEVER a loose keyword search!).
+pub(super) fn parse_con_ron_verified_count(
+    stdout: &str,
+    stderr: &str,
+) -> Result<usize, ReleaseDenial> {
+    if !stderr.trim().is_empty() {
+        return Err(ReleaseDenial::new(
+            "E_RELEASE_CON_RON_FAILED",
+            format!(
+                "con-ron --verified emitted unexpected stderr diagnostics: {}",
+                stderr.trim()
+            ),
+        ));
+    }
+    let lines: Vec<&str> = stdout.lines().collect();
+    if lines.len() != 1 {
+        return Err(ReleaseDenial::new(
+            "E_RELEASE_CON_RON_FAILED",
+            format!(
+                "con-ron --verified expected exact single verdict line, got {} line(s)",
+                lines.len()
+            ),
+        ));
+    }
+    let line = lines[0];
+    const PREFIX: &str = "con-ron: accepted ";
+    const SUFFIX: &str = " declarations (--verified)";
+    let Some(rest) = line.strip_prefix(PREFIX) else {
+        return Err(ReleaseDenial::new(
+            "E_RELEASE_CON_RON_FAILED",
+            format!("con-ron --verified malformed verdict line: `{line}`"),
+        ));
+    };
+    let Some(num_str) = rest.strip_suffix(SUFFIX) else {
+        return Err(ReleaseDenial::new(
+            "E_RELEASE_CON_RON_FAILED",
+            format!("con-ron --verified verdict missing `(--verified)` suffix: `{line}`"),
+        ));
+    };
+    if num_str.is_empty()
+        || !num_str.bytes().all(|b| b.is_ascii_digit())
+        || num_str.starts_with('0')
+    {
+        return Err(ReleaseDenial::new(
+            "E_RELEASE_CON_RON_FAILED",
+            format!(
+                "con-ron --verified verdict count `{num_str}` is not a strict positive decimal integer"
+            ),
+        ));
+    }
+    let count = num_str.parse::<usize>().map_err(|e| {
+        ReleaseDenial::new(
+            "E_RELEASE_CON_RON_FAILED",
+            format!("con-ron --verified verdict count `{num_str}` failed integer parse: {e}"),
+        )
+    })?;
+    if count == 0 {
+        return Err(ReleaseDenial::new(
+            "E_RELEASE_CON_RON_FAILED",
+            "con-ron --verified accepted 0 declarations (fail-closed)",
+        ));
+    }
+    Ok(count)
+}
+
+/// Fail-closed exit-code + verdict classifier for `con-ron --verified --jobs=1`:
+/// - exit `0` -> `parse_con_ron_verified_count(stdout, stderr)`
+/// - exit `1` -> `E_RELEASE_CON_RON_REJECTED`
+/// - exit `2` -> `E_RELEASE_CON_RON_DECLINED`
+/// - exit `3` / other / signal -> `E_RELEASE_CON_RON_FAILED`
+pub(super) fn classify_con_ron_outcome(
+    out: &SubprocessOutcome,
+    mod_name: &str,
+) -> Result<usize, ReleaseDenial> {
+    match (out.success, out.exit_code) {
+        (true, Some(0)) => parse_con_ron_verified_count(&out.stdout, &out.stderr),
+        (_, Some(1)) => Err(ReleaseDenial::new(
+            "E_RELEASE_CON_RON_REJECTED",
+            format!(
+                "pinned con-ron --verified rejected `{mod_name}` (exit 1): {}\n{}",
+                out.stdout, out.stderr
+            ),
+        )),
+        (_, Some(2)) => Err(ReleaseDenial::new(
+            "E_RELEASE_CON_RON_DECLINED",
+            format!(
+                "pinned con-ron --verified declined `{mod_name}` (exit 2): {}\n{}",
+                out.stdout, out.stderr
+            ),
+        )),
+        (_, other) => Err(ReleaseDenial::new(
+            "E_RELEASE_CON_RON_FAILED",
+            format!(
+                "pinned con-ron --verified failed for `{mod_name}` (exit {other:?}): {}\n{}",
+                out.stdout, out.stderr
+            ),
+        )),
+    }
+}
+
 fn validate_paranoid_output(mod_name: &str, stdout: &str, stderr: &str) -> Result<(), String> {
     let expected_sentinel = format!("replaying {mod_name} with --fresh");
     if !stdout.contains(&expected_sentinel) {
@@ -2589,7 +2702,35 @@ pub(super) fn run_private_dual_kernel_check(
         ));
     };
 
-    // 5. Pinned `leanchecker-paranoid --fresh --verbose <mod_name>` on the EXACT same staged paths.
+    // 5. Pinned `con-ron --verified --jobs=1 <export_path>` on the EXACT immutable `export_path`
+    //    checked by `ExportDag` and `nanoda_bin` (8 MiB), in scrubbed env with fixed argv
+    //    (NEVER `--trusted`, `--pins`, `--no-pins`).
+    //    CRITICAL (Astra Audit): `con-ron` tolerates `sorryAx` without installing it; it is an
+    //    ADDITIONAL Aeneas-verified kernel veto that NEVER replaces `ExportDag`, `#print axioms`,
+    //    `nanoda_bin` 8 MiB hard axiom errors, or `leanchecker-paranoid --fresh`.
+    let mut con_ron_cmd = Command::new(toolchain.con_ron_bin());
+    con_ron_cmd
+        .arg("--verified")
+        .arg("--jobs=1")
+        .arg(&export_path);
+    apply_scrubbed_lean_env_with_paths(
+        &mut con_ron_cmd,
+        toolchain.lean_bin(),
+        &cwd,
+        &home,
+        &tmp,
+        &[],
+    );
+    let con_ron_out = run_pinned_cmd_bounded(
+        con_ron_cmd,
+        timeout_ms,
+        "con-ron --verified --jobs=1",
+        MAX_RELEASE_DIAG_OUTPUT_BYTES,
+        MAX_RELEASE_DIAG_OUTPUT_BYTES,
+    )?;
+    let con_ron_declarations_checked = classify_con_ron_outcome(&con_ron_out, mod_name)?;
+
+    // 6. Pinned `leanchecker-paranoid --fresh --verbose <mod_name>` on the EXACT same staged paths.
     let paranoid_timeout = timeout_ms.max(paranoid_min_timeout_ms);
     let mut par_cmd = Command::new(toolchain.leanchecker_paranoid_bin());
     par_cmd.args(["--fresh", "--verbose", mod_name]);
@@ -2624,7 +2765,7 @@ pub(super) fn run_private_dual_kernel_check(
         ));
     }
 
-    // 6. Union verified pure-kernel axioms from both `#print axioms` and `leanexport`.
+    // 7. Union verified pure-kernel axioms from both `#print axioms` and `leanexport`.
     for ax in &export_summary.axioms {
         print_ax_set.insert(ax.clone());
     }
@@ -2634,7 +2775,7 @@ pub(super) fn run_private_dual_kernel_check(
         .map(|a| (*a).to_string())
         .collect();
 
-    // 7. Read freshly compiled `<mod_name>.olean` directly from private `out_olean_dir` BEFORE cleanup!
+    // 8. Read freshly compiled `<mod_name>.olean` directly from private `out_olean_dir` BEFORE cleanup!
     let compiled_olean = VerifiedOleanBytes::from_private_sandbox_build(&mod_olean)
         .map_err(|e| ReleaseDenial::new("E_RELEASE_SNAPSHOT_IO", e.to_string()))?;
 
@@ -2645,6 +2786,9 @@ pub(super) fn run_private_dual_kernel_check(
         nanoda_ms: nan_out.elapsed_ms,
         nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
         nanoda_declarations_checked,
+        con_ron_passed: true,
+        con_ron_ms: con_ron_out.elapsed_ms,
+        con_ron_declarations_checked,
         leanchecker_paranoid_passed: true,
         leanchecker_paranoid_ms: par_out.elapsed_ms,
         leanexport_ms: exp_out.elapsed_ms,

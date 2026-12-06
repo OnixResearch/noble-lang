@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::pcc_elf::{
-    PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
+    PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
     PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256,
 };
 
@@ -22,11 +22,11 @@ use super::custody::{
     ReleaseDenial, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
 };
 
-/// Canonical schema tag for `ReleaseReceipt`.
-pub const RELEASE_RECEIPT_SCHEMA: &str = "noble-pcc-release-receipt/v1";
+/// Canonical schema tag for v2 triple-kernel `ReleaseReceipt`.
+pub const RELEASE_RECEIPT_SCHEMA: &str = "noble-pcc-release-receipt/v2";
 
-/// Domain tag for canonical `receipt_blake3` computation over EVERY field.
-pub const RELEASE_RECEIPT_DIGEST_DOMAIN: &str = "noble-pcc-release-receipt-digest/v1";
+/// Domain tag for canonical v2 `receipt_blake3` computation over EVERY field.
+pub const RELEASE_RECEIPT_DIGEST_DOMAIN: &str = "noble-pcc-release-receipt-digest/v2";
 
 const VALID_SUBJECT_KINDS: [&str; 5] = [
     "leaf",
@@ -54,6 +54,8 @@ struct ReceiptDigestInput<'a> {
     leanexport_sha256: &'a str,
     nanoda_sha256: &'a str,
     nanoda_stack_size_bytes: u64,
+    con_ron_sha256: &'a str,
+    con_ron_declarations_checked: usize,
     leanchecker_paranoid_sha256: &'a str,
     axioms: &'a [String],
 }
@@ -74,6 +76,8 @@ fn compute_receipt_blake3(input: ReceiptDigestInput<'_>) -> String {
         leanexport_sha256,
         nanoda_sha256,
         nanoda_stack_size_bytes,
+        con_ron_sha256,
+        con_ron_declarations_checked,
         leanchecker_paranoid_sha256,
         axioms,
     } = input;
@@ -94,6 +98,7 @@ fn compute_receipt_blake3(input: ReceiptDigestInput<'_>) -> String {
         libleanshared_sha256,
         leanexport_sha256,
         nanoda_sha256,
+        con_ron_sha256,
         leanchecker_paranoid_sha256,
     ] {
         h.update(&(field.len() as u64).to_le_bytes());
@@ -101,6 +106,7 @@ fn compute_receipt_blake3(input: ReceiptDigestInput<'_>) -> String {
         h.update(&[0u8]);
     }
     h.update(&nanoda_stack_size_bytes.to_le_bytes());
+    h.update(&(con_ron_declarations_checked as u64).to_le_bytes());
     h.update(&(axioms.len() as u64).to_le_bytes());
     for ax in axioms {
         h.update(&(ax.len() as u64).to_le_bytes());
@@ -110,7 +116,7 @@ fn compute_receipt_blake3(input: ReceiptDigestInput<'_>) -> String {
     h.finalize().to_hex().to_string()
 }
 
-/// Authenticated PCC release receipt.
+/// Authenticated PCC v2 triple-kernel release receipt.
 ///
 /// - Private fields
 /// - `Serialize` ONLY (NO `Deserialize`, NO `Default`, NO `From<Report>`, NO caller-settable `trust_model`)
@@ -131,6 +137,8 @@ pub struct ReleaseReceipt {
     leanexport_sha256: String,
     nanoda_sha256: String,
     nanoda_stack_size_bytes: u64,
+    con_ron_sha256: String,
+    con_ron_declarations_checked: usize,
     leanchecker_paranoid_sha256: String,
     axioms: Vec<String>,
     receipt_blake3: String,
@@ -152,6 +160,8 @@ impl ReleaseReceipt {
         let leanexport_sha256 = evidence.leanexport_sha256().to_string();
         let nanoda_sha256 = evidence.nanoda_sha256().to_string();
         let nanoda_stack_size_bytes = evidence.nanoda_stack_size_bytes();
+        let con_ron_sha256 = evidence.con_ron_sha256().to_string();
+        let con_ron_declarations_checked = evidence.con_ron_declarations_checked();
         let leanchecker_paranoid_sha256 = evidence.leanchecker_paranoid_sha256().to_string();
         let axioms = evidence.axioms().to_vec();
 
@@ -169,6 +179,8 @@ impl ReleaseReceipt {
             leanexport_sha256: &leanexport_sha256,
             nanoda_sha256: &nanoda_sha256,
             nanoda_stack_size_bytes,
+            con_ron_sha256: &con_ron_sha256,
+            con_ron_declarations_checked,
             leanchecker_paranoid_sha256: &leanchecker_paranoid_sha256,
             axioms: &axioms,
         });
@@ -187,6 +199,8 @@ impl ReleaseReceipt {
             leanexport_sha256,
             nanoda_sha256,
             nanoda_stack_size_bytes,
+            con_ron_sha256,
+            con_ron_declarations_checked,
             leanchecker_paranoid_sha256,
             axioms,
             receipt_blake3,
@@ -221,6 +235,14 @@ impl ReleaseReceipt {
         &self.base_closure_blake3
     }
 
+    pub fn con_ron_sha256(&self) -> &str {
+        &self.con_ron_sha256
+    }
+
+    pub fn con_ron_declarations_checked(&self) -> usize {
+        self.con_ron_declarations_checked
+    }
+
     pub fn receipt_blake3(&self) -> &str {
         &self.receipt_blake3
     }
@@ -238,13 +260,15 @@ pub struct ReleasePolicy {
     pub expected_libleanshared_sha256: String,
     pub expected_leanexport_sha256: String,
     pub expected_nanoda_sha256: String,
+    pub expected_con_ron_sha256: String,
     pub expected_leanchecker_paranoid_sha256: String,
     pub required_nanoda_stack_size_bytes: u64,
     pub permitted_axioms: Vec<String>,
 }
 
 impl ReleasePolicy {
-    /// Compiled-in Lean 4.35 + `nanoda_bin` (8 MiB) + `leanchecker-paranoid --fresh` policy.
+    /// Compiled-in Lean 4.35 + `nanoda_bin` (8 MiB) + `con-ron --verified` +
+    /// `leanchecker-paranoid --fresh` v2 triple-kernel policy.
     pub fn pinned_435() -> Self {
         Self {
             expected_trust_model: RELEASE_TRUST_MODEL.to_string(),
@@ -252,6 +276,7 @@ impl ReleasePolicy {
             expected_libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256.to_string(),
             expected_leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
             expected_nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+            expected_con_ron_sha256: PINNED_CON_RON_435_SHA256.to_string(),
             expected_leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
             required_nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
             permitted_axioms: RELEASE_PERMITTED_AXIOMS
@@ -265,8 +290,8 @@ impl ReleasePolicy {
 /// Offline format-and-digest-validated receipt summary produced ONLY by
 /// `UntrustedReceipt::revalidate_against`.
 ///
-/// Explicitly **UNREPLAYED**: reading JSON in another process does NOT replay the Lean or
-/// `nanoda_bin` / `leanchecker-paranoid` proof!
+/// Explicitly **UNREPLAYED**: reading JSON in another process does NOT replay the Lean,
+/// `nanoda_bin`, `con-ron --verified`, or `leanchecker-paranoid` proof!
 /// - Private fields, NO `Deserialize`, NO `Default`
 /// - Structurally CANNOT convert to `ReleaseEvidence` or `ReleaseReceipt`!
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +302,7 @@ pub struct FormatValidatedUnreplayed {
     claim_id: [u8; 32],
     source_closure_blake3: String,
     base_closure_blake3: String,
+    con_ron_declarations_checked: usize,
     receipt_blake3: String,
 }
 
@@ -313,6 +339,10 @@ impl FormatValidatedUnreplayed {
         &self.base_closure_blake3
     }
 
+    pub fn con_ron_declarations_checked(&self) -> usize {
+        self.con_ron_declarations_checked
+    }
+
     pub fn receipt_blake3(&self) -> &str {
         &self.receipt_blake3
     }
@@ -323,10 +353,11 @@ impl FormatValidatedUnreplayed {
     }
 }
 
-/// Untrusted JSON wire representation for reading receipts from disk.
+/// Untrusted JSON wire representation for reading v2 receipts from disk.
 ///
 /// MUST be checked through `UntrustedReceipt::revalidate_against(&policy, expected_artifact_blake3,
 /// expected_claim_id)` to obtain `FormatValidatedUnreplayed` (which still remains unreplayed!).
+/// ZERO `#[serde(default)]` attributes; `#[serde(deny_unknown_fields)]` enforced.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UntrustedReceipt {
@@ -343,6 +374,8 @@ pub struct UntrustedReceipt {
     pub leanexport_sha256: String,
     pub nanoda_sha256: String,
     pub nanoda_stack_size_bytes: u64,
+    pub con_ron_sha256: String,
+    pub con_ron_declarations_checked: usize,
     pub leanchecker_paranoid_sha256: String,
     pub axioms: Vec<String>,
     pub receipt_blake3: String,
@@ -373,6 +406,8 @@ impl UntrustedReceipt {
             ref leanexport_sha256,
             ref nanoda_sha256,
             nanoda_stack_size_bytes,
+            ref con_ron_sha256,
+            con_ron_declarations_checked,
             ref leanchecker_paranoid_sha256,
             ref axioms,
             ref receipt_blake3,
@@ -384,6 +419,7 @@ impl UntrustedReceipt {
             ref expected_libleanshared_sha256,
             ref expected_leanexport_sha256,
             ref expected_nanoda_sha256,
+            ref expected_con_ron_sha256,
             ref expected_leanchecker_paranoid_sha256,
             required_nanoda_stack_size_bytes,
             ref permitted_axioms,
@@ -392,7 +428,7 @@ impl UntrustedReceipt {
         if schema != RELEASE_RECEIPT_SCHEMA {
             return Err(ReleaseDenial::new(
                 "E_RELEASE_RECEIPT_SCHEMA",
-                format!("unexpected receipt schema `{schema}`"),
+                format!("unexpected receipt schema `{schema}` (required `{RELEASE_RECEIPT_SCHEMA}`)"),
             ));
         }
         if !VALID_SUBJECT_KINDS.contains(&subject_kind.as_str()) {
@@ -417,10 +453,17 @@ impl UntrustedReceipt {
                 ),
             ));
         }
+        if con_ron_declarations_checked == 0 {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_CON_RON_DECLS",
+                "receipt con_ron_declarations_checked must be > 0",
+            ));
+        }
         if lean_binary_sha256 != expected_lean_binary_sha256
             || libleanshared_sha256 != expected_libleanshared_sha256
             || leanexport_sha256 != expected_leanexport_sha256
             || nanoda_sha256 != expected_nanoda_sha256
+            || con_ron_sha256 != expected_con_ron_sha256
             || leanchecker_paranoid_sha256 != expected_leanchecker_paranoid_sha256
         {
             return Err(ReleaseDenial::new(
@@ -459,6 +502,8 @@ impl UntrustedReceipt {
             leanexport_sha256,
             nanoda_sha256,
             nanoda_stack_size_bytes,
+            con_ron_sha256,
+            con_ron_declarations_checked,
             leanchecker_paranoid_sha256,
             axioms,
         });
@@ -497,6 +542,7 @@ impl UntrustedReceipt {
             claim_id: parsed_claim,
             source_closure_blake3: source_closure_blake3.clone(),
             base_closure_blake3: base_closure_blake3.clone(),
+            con_ron_declarations_checked,
             receipt_blake3: receipt_blake3.clone(),
         })
     }

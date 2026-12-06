@@ -4489,7 +4489,7 @@ mod tests {
         );
         assert_eq!(
             compute_leaf_trust_model(true, true, PINNED_LEAN_435_BINARY_SHA256, false, false),
-            "lean4.35+nanoda-8MB+leanchecker-paranoid"
+            RELEASE_TRUST_MODEL
         );
         assert_eq!(
             compute_leaf_trust_model(false, true, PINNED_LEAN_435_BINARY_SHA256, false, false),

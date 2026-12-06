@@ -2754,6 +2754,10 @@ pub struct ReleaseEvidence {
     nanoda_sha256: String,
     nanoda_stack_size_bytes: u64,
     nanoda_declarations_checked: usize,
+    con_ron_sha256: String,
+    con_ron_passed: bool,
+    con_ron_ms: u64,
+    con_ron_declarations_checked: usize,
     leanchecker_paranoid_sha256: String,
     export_blake3: [u8; 32],
     export_format_version: String,
@@ -2824,6 +2828,22 @@ impl ReleaseEvidence {
 
     pub fn nanoda_declarations_checked(&self) -> usize {
         self.nanoda_declarations_checked
+    }
+
+    pub fn con_ron_sha256(&self) -> &str {
+        &self.con_ron_sha256
+    }
+
+    pub fn con_ron_passed(&self) -> bool {
+        self.con_ron_passed
+    }
+
+    pub fn con_ron_ms(&self) -> u64 {
+        self.con_ron_ms
+    }
+
+    pub fn con_ron_declarations_checked(&self) -> usize {
+        self.con_ron_declarations_checked
     }
 
     pub fn leanchecker_paranoid_sha256(&self) -> &str {
@@ -3090,6 +3110,10 @@ impl ReleaseEvidence {
             nanoda_sha256: tc.nanoda_sha256().to_string(),
             nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
             nanoda_declarations_checked: 42,
+            con_ron_sha256: tc.con_ron_sha256().to_string(),
+            con_ron_passed: true,
+            con_ron_ms: 5,
+            con_ron_declarations_checked: 37,
             leanchecker_paranoid_sha256: tc.leanchecker_paranoid_sha256().to_string(),
             export_blake3: [0x7Cu8; 32],
             export_format_version: "3.1.0".to_string(),
@@ -3367,6 +3391,9 @@ fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence
         nanoda_ms,
         nanoda_stack_size_bytes,
         nanoda_declarations_checked,
+        con_ron_passed,
+        con_ron_ms,
+        con_ron_declarations_checked,
         leanchecker_paranoid_passed,
         leanchecker_paranoid_ms,
         leanexport_ms,
@@ -3405,6 +3432,12 @@ fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence
             ),
         ));
     }
+    if !con_ron_passed || con_ron_declarations_checked == 0 {
+        return Err(ReleaseDenial::new(
+            "E_RELEASE_CON_RON_FAILED",
+            "independent con-ron --verified kernel check did not pass with >0 checked declarations",
+        ));
+    }
     if !leanchecker_paranoid_passed {
         return Err(ReleaseDenial::new(
             "E_RELEASE_PARANOID_FAILED",
@@ -3414,7 +3447,7 @@ fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence
     if verified_theorems.is_empty() {
         return Err(ReleaseDenial::new(
             "E_RELEASE_THEOREM_MISSING",
-            "dual-kernel observation recorded zero verified target theorems",
+            "triple-kernel observation recorded zero verified target theorems",
         ));
     }
 
@@ -3455,6 +3488,10 @@ fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence
         nanoda_sha256: toolchain.nanoda_sha256().to_string(),
         nanoda_stack_size_bytes,
         nanoda_declarations_checked,
+        con_ron_sha256: toolchain.con_ron_sha256().to_string(),
+        con_ron_passed,
+        con_ron_ms,
+        con_ron_declarations_checked,
         leanchecker_paranoid_sha256: toolchain.leanchecker_paranoid_sha256().to_string(),
         export_blake3,
         export_format_version,
@@ -3492,8 +3529,9 @@ mod tests {
         FormatValidatedUnreplayed, ReleasePolicy, ReleaseReceipt, UntrustedReceipt,
     };
     use crate::release::runner::{
-        inspect_and_verify_export_ndjson, run_pinned_cmd_bounded, ExpectedBinderSpec,
-        ExpectedByteDefSpec, ExpectedConjunctSpec, ExpectedTheoremSpec,
+        classify_con_ron_outcome, inspect_and_verify_export_ndjson, parse_con_ron_verified_count,
+        run_pinned_cmd_bounded, ExpectedBinderSpec, ExpectedByteDefSpec, ExpectedConjunctSpec,
+        ExpectedTheoremSpec, SubprocessOutcome,
     };
 
     fn repo_proof_dir() -> PathBuf {
@@ -4249,6 +4287,9 @@ theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
         assert_eq!(evidence.trust_model(), RELEASE_TRUST_MODEL);
         assert_eq!(evidence.nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
         assert!(evidence.nanoda_declarations_checked() > 0);
+        assert!(evidence.con_ron_passed());
+        assert!(evidence.con_ron_declarations_checked() > 0);
+        assert_eq!(evidence.con_ron_sha256(), tc.con_ron_sha256());
         assert_eq!(
             evidence.verified_theorems(),
             &[
@@ -4365,7 +4406,7 @@ theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
         let manifest_after_nanoda_fail = root.join("manifest_after_nanoda_fail.json");
         let tc_bad_nanoda = tc
             .clone()
-            .with_test_tool_overrides(Some(fail_script.clone()), None);
+            .with_test_tool_overrides(Some(fail_script.clone()), None, None);
         let checker_bad_nanoda =
             ReleaseChecker::new(tc_bad_nanoda, 120_000, Some(warm_cache.clone()));
         let ob_nanoda = BoundObligation::for_leaf(
@@ -4381,11 +4422,46 @@ theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
         assert_eq!(err_nanoda.code, "E_RELEASE_NANODA_FAILED");
         assert!(!manifest_after_nanoda_fail.exists());
 
+        // 4b. Kill Criterion (c-conron): Failure of `con-ron` (exit 1 -> E_RELEASE_CON_RON_REJECTED,
+        //     exit 2 -> E_RELEASE_CON_RON_DECLINED, exit 3 -> E_RELEASE_CON_RON_FAILED) denies
+        //     ReleaseEvidence!
+        let exit2_script = root.join("decline_tool.sh");
+        fs::write(&exit2_script, "#!/bin/sh\nexit 2\n").expect("write decline script");
+        let exit3_script = root.join("err_tool.sh");
+        fs::write(&exit3_script, "#!/bin/sh\nexit 3\n").expect("write err script");
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&exit2_script, fs::Permissions::from_mode(0o700)).expect("chmod");
+            fs::set_permissions(&exit3_script, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        for (script, expected_code) in [
+            (&fail_script, "E_RELEASE_CON_RON_REJECTED"),
+            (&exit2_script, "E_RELEASE_CON_RON_DECLINED"),
+            (&exit3_script, "E_RELEASE_CON_RON_FAILED"),
+        ] {
+            let tc_bad_conron = tc
+                .clone()
+                .with_test_tool_overrides(None, Some(script.clone()), None);
+            let checker_bad_conron =
+                ReleaseChecker::new(tc_bad_conron, 120_000, Some(warm_cache.clone()));
+            let ob_conron = BoundObligation::for_leaf(
+                LeafKernel::Fnv1aHashU8,
+                "fnv1a_hash_u8",
+                &fnv1a_bytes,
+                &proof_dir,
+            )
+            .expect("bind");
+            let err_conron = checker_bad_conron
+                .certify(ob_conron)
+                .expect_err("failing con-ron MUST deny ReleaseEvidence");
+            assert_eq!(err_conron.code, expected_code);
+        }
+
         // 5. Kill Criterion (c): Failure of `leanchecker-paranoid` denies certification & leaves ZERO files!
         let manifest_after_paranoid_fail = root.join("manifest_after_paranoid_fail.json");
         let tc_bad_paranoid = tc
             .clone()
-            .with_test_tool_overrides(None, Some(fail_script.clone()));
+            .with_test_tool_overrides(None, None, Some(fail_script.clone()));
         let checker_bad_paranoid =
             ReleaseChecker::new(tc_bad_paranoid, 120_000, Some(warm_cache.clone()));
         let ob_paranoid = BoundObligation::for_leaf(
@@ -4788,6 +4864,745 @@ theorem bogus_stack_lhs_zero
                 err.code, err.message
             );
         }
+
+        cleanup_dir(&root);
+    }
+
+    /// Strict unit negative controls for `parse_con_ron_verified_count`, `classify_con_ron_outcome`,
+    /// and v2 `UntrustedReceipt::revalidate_against`.
+    #[test]
+    fn con_ron_parser_exit_codes_and_v2_receipt_revalidation_negative_controls() {
+        use crate::pcc_elf::PINNED_CON_RON_435_SHA256;
+        use crate::release::custody::LEGACY_DUAL_KERNEL_TRUST_MODEL;
+        use crate::release::receipt::RELEASE_RECEIPT_SCHEMA;
+
+        // 1. Strict `parse_con_ron_verified_count`: positive control + fail-closed negative controls!
+        assert_eq!(
+            parse_con_ron_verified_count("con-ron: accepted 42 declarations (--verified)\n", "")
+                .expect("valid single verified verdict line must parse"),
+            42
+        );
+        for (label, stdout, stderr) in [
+            (
+                "zero declarations",
+                "con-ron: accepted 0 declarations (--verified)\n",
+                "",
+            ),
+            (
+                "leading zero count",
+                "con-ron: accepted 01 declarations (--verified)\n",
+                "",
+            ),
+            (
+                "signed count",
+                "con-ron: accepted +42 declarations (--verified)\n",
+                "",
+            ),
+            (
+                "trusted mode forbidden",
+                "con-ron: accepted 42 declarations (--trusted)\n",
+                "",
+            ),
+            (
+                "duplicate verdict lines",
+                "con-ron: accepted 42 declarations (--verified)\ncon-ron: accepted 42 declarations (--verified)\n",
+                "",
+            ),
+            (
+                "extra leading line",
+                "con-ron: note\ncon-ron: accepted 42 declarations (--verified)\n",
+                "",
+            ),
+            (
+                "trailing blank line",
+                "con-ron: accepted 42 declarations (--verified)\n\n",
+                "",
+            ),
+            (
+                "non-empty stderr diagnostic",
+                "con-ron: accepted 42 declarations (--verified)\n",
+                "con-ron: warning\n",
+            ),
+            ("empty stdout", "", ""),
+            ("malformed line", "accepted 42 declarations (--verified)\n", ""),
+        ] {
+            let err = parse_con_ron_verified_count(stdout, stderr)
+                .expect_err(&format!("case `{label}` MUST fail closed"));
+            assert_eq!(
+                err.code, "E_RELEASE_CON_RON_FAILED",
+                "case `{label}` returned wrong error code: {}",
+                err.code
+            );
+        }
+
+        // 2. Distinct fail-closed exit-code classification:
+        //    exit 1 -> E_RELEASE_CON_RON_REJECTED
+        //    exit 2 -> E_RELEASE_CON_RON_DECLINED
+        //    exit 3 / other / signal -> E_RELEASE_CON_RON_FAILED
+        let mk_out = |success: bool, exit_code: Option<i32>, stdout: &str, stderr: &str| {
+            SubprocessOutcome {
+                success,
+                exit_code,
+                elapsed_ms: 1,
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+            }
+        };
+        assert_eq!(
+            classify_con_ron_outcome(
+                &mk_out(true, Some(0), "con-ron: accepted 17 declarations (--verified)\n", ""),
+                "TestMod"
+            )
+            .expect("exit 0 verified"),
+            17
+        );
+        assert_eq!(
+            classify_con_ron_outcome(
+                &mk_out(false, Some(1), "", "con-ron: rejected decl foo"),
+                "TestMod"
+            )
+            .expect_err("exit 1")
+            .code,
+            "E_RELEASE_CON_RON_REJECTED"
+        );
+        assert_eq!(
+            classify_con_ron_outcome(
+                &mk_out(false, Some(2), "", "con-ron: declined inductive bar"),
+                "TestMod"
+            )
+            .expect_err("exit 2")
+            .code,
+            "E_RELEASE_CON_RON_DECLINED"
+        );
+        assert_eq!(
+            classify_con_ron_outcome(
+                &mk_out(false, Some(3), "", "con-ron: malformed export"),
+                "TestMod"
+            )
+            .expect_err("exit 3")
+            .code,
+            "E_RELEASE_CON_RON_FAILED"
+        );
+        assert_eq!(
+            classify_con_ron_outcome(&mk_out(false, None, "", "killed"), "TestMod")
+                .expect_err("signal termination")
+                .code,
+            "E_RELEASE_CON_RON_FAILED"
+        );
+
+        // 3. v2 `ReleaseReceipt` & `UntrustedReceipt::revalidate_against` negative controls!
+        let ev = ReleaseEvidence::for_unit_test_with_subject(
+            Subject::Leaf {
+                fn_name: "fnv1a_hash_u8".to_string(),
+                ssa_blake3: [0x11u8; 32],
+                elf_text_blake3: [0x22u8; 32],
+                stmt_blake3: [0x33u8; 32],
+            },
+            vec!["emittedBytes_eq_proved".to_string()],
+        );
+        let receipt = ReleaseReceipt::from_evidence(&ev);
+        assert_eq!(receipt.schema(), RELEASE_RECEIPT_SCHEMA);
+        assert_eq!(receipt.schema(), "noble-pcc-release-receipt/v2");
+        assert_eq!(receipt.trust_model(), RELEASE_TRUST_MODEL);
+        assert_eq!(receipt.con_ron_sha256(), PINNED_CON_RON_435_SHA256);
+        assert!(receipt.con_ron_declarations_checked() > 0);
+
+        let receipt_json = serde_json::to_string(&receipt).expect("serialize v2 receipt");
+        let policy = ReleasePolicy::pinned_435();
+        assert_eq!(policy.expected_con_ron_sha256, PINNED_CON_RON_435_SHA256);
+        assert_eq!(policy.expected_trust_model, RELEASE_TRUST_MODEL);
+
+        let untrusted: UntrustedReceipt =
+            serde_json::from_str(&receipt_json).expect("parse v2 UntrustedReceipt");
+        let reval = untrusted
+            .revalidate_against(&policy, *ev.artifact_blake3(), *ev.claim_id())
+            .expect("genuine v2 receipt must format-revalidate");
+        assert!(!reval.is_live_replayed());
+        assert_eq!(
+            reval.con_ron_declarations_checked(),
+            receipt.con_ron_declarations_checked()
+        );
+
+        // (a) v1 schema string rejected under v2 policy!
+        let mut v1_schema_val: serde_json::Value =
+            serde_json::from_str(&receipt_json).expect("val");
+        v1_schema_val["schema"] = serde_json::json!("noble-pcc-release-receipt/v1");
+        let v1_schema_rec: UntrustedReceipt =
+            serde_json::from_value(v1_schema_val).expect("parse");
+        assert_eq!(
+            v1_schema_rec
+                .revalidate_against(&policy, *ev.artifact_blake3(), *ev.claim_id())
+                .expect_err("v1 schema MUST be rejected under v2 policy")
+                .code,
+            "E_RELEASE_RECEIPT_SCHEMA"
+        );
+
+        // (b) Raw v1 JSON omitting `con_ron_*` fields rejected at deserialize (ZERO #[serde(default)]!)
+        let mut missing_conron_val: serde_json::Value =
+            serde_json::from_str(&receipt_json).expect("val");
+        let obj = missing_conron_val.as_object_mut().expect("object");
+        obj.remove("con_ron_sha256");
+        obj.remove("con_ron_declarations_checked");
+        assert!(
+            serde_json::from_value::<UntrustedReceipt>(missing_conron_val).is_err(),
+            "UntrustedReceipt MUST fail closed when con_ron fields are absent"
+        );
+
+        // (c) Tampered `con_ron_sha256` rejected with E_RELEASE_RECEIPT_TOOLCHAIN_PIN!
+        let mut bad_conron_sha_val: serde_json::Value =
+            serde_json::from_str(&receipt_json).expect("val");
+        bad_conron_sha_val["con_ron_sha256"] = serde_json::json!("c".repeat(64));
+        let bad_conron_sha: UntrustedReceipt =
+            serde_json::from_value(bad_conron_sha_val).expect("parse");
+        assert_eq!(
+            bad_conron_sha
+                .revalidate_against(&policy, *ev.artifact_blake3(), *ev.claim_id())
+                .expect_err("tampered con_ron_sha256 MUST fail closed")
+                .code,
+            "E_RELEASE_RECEIPT_TOOLCHAIN_PIN"
+        );
+
+        // (d) `con_ron_declarations_checked == 0` rejected with E_RELEASE_RECEIPT_CON_RON_DECLS!
+        let mut zero_decls_val: serde_json::Value =
+            serde_json::from_str(&receipt_json).expect("val");
+        zero_decls_val["con_ron_declarations_checked"] = serde_json::json!(0usize);
+        let zero_decls: UntrustedReceipt =
+            serde_json::from_value(zero_decls_val).expect("parse");
+        assert_eq!(
+            zero_decls
+                .revalidate_against(&policy, *ev.artifact_blake3(), *ev.claim_id())
+                .expect_err("con_ron_declarations_checked == 0 MUST fail closed")
+                .code,
+            "E_RELEASE_RECEIPT_CON_RON_DECLS"
+        );
+
+        // (e) Tampering `con_ron_declarations_checked` to a different positive count breaks `receipt_blake3`!
+        let mut bumped_decls_val: serde_json::Value =
+            serde_json::from_str(&receipt_json).expect("val");
+        bumped_decls_val["con_ron_declarations_checked"] =
+            serde_json::json!(receipt.con_ron_declarations_checked() + 1);
+        let bumped_decls: UntrustedReceipt =
+            serde_json::from_value(bumped_decls_val).expect("parse");
+        assert_eq!(
+            bumped_decls
+                .revalidate_against(&policy, *ev.artifact_blake3(), *ev.claim_id())
+                .expect_err("tampered con_ron_declarations_checked MUST fail digest verification")
+                .code,
+            "E_RELEASE_RECEIPT_TAMPERED"
+        );
+
+        // (f) Historical dual-kernel trust_model rejected under v2 triple-kernel policy!
+        let mut dual_trust_val: serde_json::Value =
+            serde_json::from_str(&receipt_json).expect("val");
+        dual_trust_val["trust_model"] = serde_json::json!(LEGACY_DUAL_KERNEL_TRUST_MODEL);
+        let dual_trust: UntrustedReceipt =
+            serde_json::from_value(dual_trust_val).expect("parse");
+        assert_eq!(
+            dual_trust
+                .revalidate_against(&policy, *ev.artifact_blake3(), *ev.claim_id())
+                .expect_err("historical dual trust_model MUST be rejected under v2 policy")
+                .code,
+            "E_RELEASE_RECEIPT_TRUST_MODEL"
+        );
+    }
+
+    fn parse_lean_hex_bytes_section(lean_src: &str, start_marker: &str) -> Vec<u8> {
+        let start = lean_src
+            .find(start_marker)
+            .expect("find Lean byte chunks marker");
+        let rest = &lean_src[start..];
+        let mut bytes = Vec::new();
+        let mut in_outer = false;
+        let mut depth = 0i32;
+        let chars = rest.as_bytes();
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i] == b'[' {
+                in_outer = true;
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            if chars[i] == b']' && in_outer {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                i += 1;
+                continue;
+            }
+            if in_outer && i + 3 < chars.len() && chars[i] == b'0' && chars[i + 1] == b'x' {
+                let hex = std::str::from_utf8(&chars[i + 2..i + 4]).expect("utf8 hex");
+                let b = u8::from_str_radix(hex, 16).expect("parse hex byte");
+                bytes.push(b);
+                i += 4;
+                continue;
+            }
+            i += 1;
+        }
+        bytes
+    }
+
+    fn emit_slot_load_store_prologue(frame_bytes: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(40);
+        out.push(0x53); // push rbx
+        out.extend_from_slice(&[0x48, 0x81, 0xec]); // sub rsp, frame_bytes
+        out.extend_from_slice(&frame_bytes.to_le_bytes());
+        out.extend_from_slice(&[0x48, 0x89, 0xbc, 0x24, 0, 0, 0, 0]); // mov [rsp+0], rdi
+        out.extend_from_slice(&[0x48, 0x89, 0xb4, 0x24, 8, 0, 0, 0]); // mov [rsp+8], rsi
+        out.extend_from_slice(&[0x48, 0x89, 0x94, 0x24, 16, 0, 0, 0]); // mov [rsp+16], rdx
+        out.extend_from_slice(&[0x48, 0x89, 0x8c, 0x24, 24, 0, 0, 0]); // mov [rsp+24], rcx
+        out
+    }
+
+    fn emit_slot_epilogue(ret_slot: u32, frame_bytes: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(17);
+        out.extend_from_slice(&[0x48, 0x8b, 0x84, 0x24]); // mov rax, [rsp + ret_slot*8]
+        out.extend_from_slice(&(ret_slot * 8).to_le_bytes());
+        out.extend_from_slice(&[0x48, 0x81, 0xc4]); // add rsp, frame_bytes
+        out.extend_from_slice(&frame_bytes.to_le_bytes());
+        out.push(0x5b); // pop rbx
+        out.push(0xc3); // ret
+        out
+    }
+
+    /// Live end-to-end triple-kernel `ReleaseChecker::certify` test across ALL FIVE families:
+    /// 1. `Leaf` (`fnv1a_hash_u8`)
+    /// 2. `Linked` (`linked_fnv1a_test` calling `fnv1a_hash_u8`)
+    /// 3. `StoreWorld` (`sw_add_test`)
+    /// 4. `StoreWorldConnectedNvme` (`os_nvme_queue.nssa` + exact 3,433 B `osNvmeQueueChunks`)
+    /// 5. `StoreWorldRegalloc` (`regalloc_mask_test` 25 B register-allocated leaf)
+    ///
+    /// Confirms on EVERY family: `con_ron_declarations_checked > 0`,
+    /// `nanoda_declarations_checked > 0`, `trust_model == RELEASE_TRUST_MODEL`,
+    /// `schema == RELEASE_RECEIPT_SCHEMA`, and successful v2 `UntrustedReceipt::revalidate_against`.
+    #[test]
+    fn live_triple_kernel_certify_all_five_families() {
+        use noble_ssa::nssa_call_ir::{parse_nssa_call_fn, CalleeRegistry};
+        use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+
+        use crate::pcc_elf::PINNED_CON_RON_435_SHA256;
+        use crate::pcc_store_world_regalloc::{
+            RegallocAllocMapInput, RegallocAllocSlotEntry, RegallocAllocSlotLoc,
+            REGALLOC_ALLOC_MAP_SCHEMA,
+        };
+        use crate::release::receipt::RELEASE_RECEIPT_SCHEMA;
+
+        let root = make_test_tmp("live_5_families");
+        let proof_dir = repo_proof_dir();
+        let tc = PinnedToolchain::verify(
+            PinnedToolchain::pinned_for_test().lean_bin(),
+            &LeanTrustOptions::default(),
+        )
+        .expect("pinned Lean 4.35.0 triple-kernel toolchain must verify on host");
+        let policy = ReleasePolicy::pinned_435();
+
+        // Populate a private warm cache dir with cold-compiled `.olean` closures ONCE so all 5
+        // families run via compiled-in `ReleaseBasePin` without redundant base recompiles!
+        // `StoreWorldConnectedNvme` (11 modules) and `StoreWorldRegalloc` (1 module) compile in
+        // parallel, then `X86_64ContractSwapSem` compiles once atop the shared 9-module prefix;
+        // every resulting `.olean` is cryptographically verified by `ReleaseBasePin` inside
+        // `ReleaseChecker::certify`.
+        let warm_cache = root.join("warm_cache");
+        fs::create_dir_all(&warm_cache).expect("mkdir warm_cache");
+        let (sw_nvme_built, regalloc_built) = std::thread::scope(|s| {
+            let h_sw = s.spawn(|| {
+                let snap = SourceSnapshot::materialize_approved_closure(
+                    &root.join("snap_sw_nvme"),
+                    ApprovedSourceClosure::StoreWorldConnectedNvme,
+                    &proof_dir,
+                )
+                .expect("materialize StoreWorldConnectedNvme closure");
+                AdmittedBaseClosure::compile_from_snapshot(
+                    &tc,
+                    &snap,
+                    &root.join("work_sw_nvme"),
+                    &root.join("staged_sw_nvme"),
+                    ApprovedSourceClosure::StoreWorldConnectedNvme.ordered_modules(),
+                    360_000,
+                )
+                .expect("cold compile StoreWorldConnectedNvme closure")
+            });
+            let h_ra = s.spawn(|| {
+                let snap = SourceSnapshot::materialize_approved_closure(
+                    &root.join("snap_regalloc"),
+                    ApprovedSourceClosure::StoreWorldRegalloc,
+                    &proof_dir,
+                )
+                .expect("materialize StoreWorldRegalloc closure");
+                AdmittedBaseClosure::compile_from_snapshot(
+                    &tc,
+                    &snap,
+                    &root.join("work_regalloc"),
+                    &root.join("staged_regalloc"),
+                    ApprovedSourceClosure::StoreWorldRegalloc.ordered_modules(),
+                    360_000,
+                )
+                .expect("cold compile StoreWorldRegalloc closure")
+            });
+            (
+                h_sw.join().expect("join sw_nvme base compile"),
+                h_ra.join().expect("join regalloc base compile"),
+            )
+        });
+        for m in ApprovedSourceClosure::StoreWorldConnectedNvme.ordered_modules() {
+            fs::copy(
+                sw_nvme_built.staged_base_dir().join(format!("{m}.olean")),
+                warm_cache.join(format!("{m}.olean")),
+            )
+            .expect("copy sw_nvme olean into warm_cache");
+        }
+        for m in ApprovedSourceClosure::StoreWorldRegalloc.ordered_modules() {
+            fs::copy(
+                regalloc_built.staged_base_dir().join(format!("{m}.olean")),
+                warm_cache.join(format!("{m}.olean")),
+            )
+            .expect("copy regalloc olean into warm_cache");
+        }
+        {
+            let linked_snap = SourceSnapshot::materialize_approved_closure(
+                &root.join("snap_linked"),
+                ApprovedSourceClosure::Linked,
+                &proof_dir,
+            )
+            .expect("materialize Linked closure");
+            let swap_cwd = root.join("swap_cwd");
+            let swap_home = root.join("swap_home");
+            let swap_tmp = root.join("swap_tmp");
+            for d in [&swap_cwd, &swap_home, &swap_tmp] {
+                fs::create_dir_all(d).expect("mkdir swap dirs");
+            }
+            let swap_olean = warm_cache.join("X86_64ContractSwapSem.olean");
+            let mut swap_cmd = Command::new(tc.lean_bin());
+            swap_cmd
+                .arg("-R")
+                .arg(linked_snap.snapshot_dir())
+                .arg("-o")
+                .arg(&swap_olean)
+                .arg(linked_snap.snapshot_dir().join("X86_64ContractSwapSem.lean"));
+            let paths = [warm_cache.as_path()];
+            apply_scrubbed_lean_env_with_paths(
+                &mut swap_cmd,
+                tc.lean_bin(),
+                &swap_cwd,
+                &swap_home,
+                &swap_tmp,
+                &paths,
+            );
+            let out = run_pinned_cmd_bounded(
+                swap_cmd,
+                360_000,
+                "lean -o X86_64ContractSwapSem.olean",
+                16 * 1024 * 1024,
+                16 * 1024 * 1024,
+            )
+            .expect("spawn X86_64ContractSwapSem compile");
+            assert!(
+                out.success,
+                "X86_64ContractSwapSem compile failed: {}\n{}",
+                out.stdout, out.stderr
+            );
+        }
+
+        let checker = ReleaseChecker::new(tc.clone(), 300_000, Some(warm_cache.clone()));
+        let assert_triple_evidence = |label: &str, ev: &ReleaseEvidence| {
+            eprintln!(
+                "[triple-kernel PASS] {label}: nanoda_decls={} ({} ms), con_ron_decls={} ({} ms), paranoid={} ms, trust_model={}",
+                ev.nanoda_declarations_checked(),
+                ev.nanoda_ms(),
+                ev.con_ron_declarations_checked(),
+                ev.con_ron_ms(),
+                ev.leanchecker_paranoid_ms(),
+                ev.trust_model(),
+            );
+            assert_eq!(
+                ev.trust_model(),
+                RELEASE_TRUST_MODEL,
+                "{label}: trust_model mismatch"
+            );
+            assert_eq!(
+                ev.nanoda_stack_size_bytes(),
+                RELEASE_NANODA_STACK_BYTES,
+                "{label}: nanoda stack mismatch"
+            );
+            assert!(
+                ev.nanoda_declarations_checked() > 0,
+                "{label}: nanoda_declarations_checked must be > 0"
+            );
+            assert!(ev.con_ron_passed(), "{label}: con_ron_passed must be true");
+            assert!(
+                ev.con_ron_declarations_checked() > 0,
+                "{label}: con_ron_declarations_checked must be > 0"
+            );
+            assert_eq!(
+                ev.con_ron_sha256(),
+                PINNED_CON_RON_435_SHA256,
+                "{label}: con_ron_sha256 mismatch"
+            );
+
+            let receipt = ReleaseReceipt::from_evidence(ev);
+            assert_eq!(
+                receipt.schema(),
+                RELEASE_RECEIPT_SCHEMA,
+                "{label}: receipt schema must be v2"
+            );
+            assert_eq!(
+                receipt.trust_model(),
+                RELEASE_TRUST_MODEL,
+                "{label}: receipt trust_model mismatch"
+            );
+            assert_eq!(
+                receipt.con_ron_sha256(),
+                PINNED_CON_RON_435_SHA256,
+                "{label}: receipt con_ron_sha256 mismatch"
+            );
+            assert_eq!(
+                receipt.con_ron_declarations_checked(),
+                ev.con_ron_declarations_checked(),
+                "{label}: receipt con_ron_declarations_checked mismatch"
+            );
+
+            let json = serde_json::to_string(&receipt).expect("serialize v2 receipt");
+            let untrusted: UntrustedReceipt =
+                serde_json::from_str(&json).expect("parse v2 UntrustedReceipt");
+            let reval = untrusted
+                .revalidate_against(&policy, *ev.artifact_blake3(), *ev.claim_id())
+                .expect("v2 receipt revalidation must succeed");
+            assert!(!reval.is_live_replayed());
+            assert_eq!(
+                reval.con_ron_declarations_checked(),
+                ev.con_ron_declarations_checked()
+            );
+        };
+
+        // ---- Bind all 5 families ----
+        let fnv1a_bytes = hex_to_bytes(FNV1A_TEXT_HEX).expect("fnv1a bytes");
+        let leaf_ob = BoundObligation::for_leaf(
+            LeafKernel::Fnv1aHashU8,
+            "fnv1a_hash_u8",
+            &fnv1a_bytes,
+            &proof_dir,
+        )
+        .expect("bind leaf");
+
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let linked_parsed = parse_nssa_call_fn(
+            "@pre readable_slice 0 1 1024\n\
+             fn linked_fnv1a_test(buf.u8 %buf, %n: i64) -> i64 {\n\
+               %h = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %n)\n\
+               ret %h\n\
+             }\n",
+            &reg,
+        )
+        .expect("parse linked ssa");
+        let mut linked_bytes = emit_slot_load_store_prologue(48);
+        linked_bytes.extend_from_slice(&[0x48, 0x8b, 0xbc, 0x24, 0, 0, 0, 0]);
+        linked_bytes.extend_from_slice(&[0x48, 0x8b, 0xb4, 0x24, 8, 0, 0, 0]);
+        linked_bytes.push(0xe8);
+        linked_bytes.extend_from_slice(&35i32.to_le_bytes());
+        linked_bytes.extend_from_slice(&[0x48, 0x89, 0x84, 0x24, 32, 0, 0, 0]);
+        linked_bytes.extend_from_slice(&emit_slot_epilogue(4, 48));
+        let linked_caller_len = linked_bytes.len();
+        assert_eq!(linked_caller_len, 86);
+        linked_bytes.resize(96, 0xCC);
+        linked_bytes.extend_from_slice(&fnv1a_bytes);
+        let linked_ob = BoundObligation::for_linked(LinkedObligationInput {
+            parsed: &linked_parsed,
+            resolved_offsets: &[96],
+            caller_len: linked_caller_len,
+            linked_image_bytes: &linked_bytes,
+            verified_callees_count: 1,
+            caller_memory_effect: CalleeMemoryEffect::ReadOnly,
+            caller_isa_required: IsaRequirement::BaselineX86_64,
+            expected_static_stack_bytes: 64,
+            export_lifted: false,
+            admitted_callees: &[],
+            proof_dir: &proof_dir,
+        })
+        .expect("bind linked");
+
+        let sw_parsed = parse_store_world_ssa(
+            "fn sw_add_test(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n\
+               %r = i64.add %a, %b\n\
+               ret %r\n\
+             }\n",
+            &reg,
+        )
+        .expect("parse store_world ssa");
+        let mut sw_bytes = emit_slot_load_store_prologue(48);
+        sw_bytes.extend_from_slice(&[0x48, 0x8b, 0x84, 0x24, 0, 0, 0, 0]);
+        sw_bytes.extend_from_slice(&[0x48, 0x8b, 0x8c, 0x24, 8, 0, 0, 0]);
+        sw_bytes.extend_from_slice(&[0x48, 0x01, 0xc8]);
+        sw_bytes.extend_from_slice(&[0x48, 0x89, 0x84, 0x24, 32, 0, 0, 0]);
+        sw_bytes.extend_from_slice(&emit_slot_epilogue(4, 48));
+        let empty_sw_bindings = BTreeMap::new();
+        let sw_ob = BoundObligation::for_store_world_ssa(StoreWorldSsaObligationInput {
+            parsed: &sw_parsed,
+            fn_name: "sw_add_test",
+            caller_len: sw_bytes.len(),
+            linked_image_bytes: &sw_bytes,
+            verified_callees: &[],
+            direct_sw_bindings: &empty_sw_bindings,
+            sw_store: None,
+            admitted_sw_oleans: &[],
+            export_lifted: false,
+            static_stack_bound_bytes: 56,
+            proof_dir: &proof_dir,
+        })
+        .expect("bind store_world");
+
+        let nvme_ssa_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/os/os_nvme_queue.nssa");
+        let nvme_ssa_src = fs::read_to_string(&nvme_ssa_path).expect("read os_nvme_queue.nssa");
+        let nvme_parsed = parse_store_world_ssa(&nvme_ssa_src, &reg).expect("parse nvme ssa");
+        let nvme_lean = fs::read_to_string(proof_dir.join("NobleNvmeConnectedE2E.lean"))
+            .expect("read NobleNvmeConnectedE2E.lean");
+        let nvme_bytes =
+            parse_lean_hex_bytes_section(&nvme_lean, "def osNvmeQueueChunks : List (List UInt8) :=");
+        assert_eq!(nvme_bytes.len(), 3433, "expected 3,433 B osNvmeQueueChunks");
+        let nvme_ob = BoundObligation::for_store_world_connected_nvme(
+            StoreWorldConnectedNvmeObligationInput {
+                parsed: &nvme_parsed,
+                fn_name: "os_nvme_queue_exec",
+                extracted_bytes: &nvme_bytes,
+                static_stack_bound_bytes: 856,
+                proof_dir: &proof_dir,
+            },
+        )
+        .expect("bind store_world_connected_nvme");
+
+        let regalloc_parsed = parse_store_world_ssa(
+            "fn regalloc_mask_test(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n\
+               %c1f = const 31\n\
+               %out = i64.and %a, %c1f\n\
+               ret %out\n\
+             }\n",
+            &reg,
+        )
+        .expect("parse regalloc ssa");
+        let alloc_map = RegallocAllocMapInput {
+            schema: REGALLOC_ALLOC_MAP_SCHEMA.to_string(),
+            fn_name: regalloc_parsed.fn_name().to_string(),
+            ssa_blake3: regalloc_parsed.ssa_blake3().to_string(),
+            num_slots: regalloc_parsed.num_slots(),
+            ret_slot: regalloc_parsed.ret_slot(),
+            slot_locations: vec![
+                RegallocAllocSlotEntry {
+                    slot: 0,
+                    location: RegallocAllocSlotLoc::Reg {
+                        reg: "r8".to_string(),
+                    },
+                },
+                RegallocAllocSlotEntry {
+                    slot: 1,
+                    location: RegallocAllocSlotLoc::Reg {
+                        reg: "r9".to_string(),
+                    },
+                },
+                RegallocAllocSlotEntry {
+                    slot: 2,
+                    location: RegallocAllocSlotLoc::Reg {
+                        reg: "r10".to_string(),
+                    },
+                },
+                RegallocAllocSlotEntry {
+                    slot: 3,
+                    location: RegallocAllocSlotLoc::Reg {
+                        reg: "r11".to_string(),
+                    },
+                },
+                RegallocAllocSlotEntry {
+                    slot: 4,
+                    location: RegallocAllocSlotLoc::Const { value: 31 },
+                },
+                RegallocAllocSlotEntry {
+                    slot: 5,
+                    location: RegallocAllocSlotLoc::Reg {
+                        reg: "rbx".to_string(),
+                    },
+                },
+            ],
+            callee_saved_pushed: vec!["rbx".to_string()],
+            frame_bytes: 0,
+            static_stack_bound_bytes: 8,
+            reg_pool: ["r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14", "r15"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            regs_allocated: 5,
+            spilled_slots: 0,
+            spill_frame_slots: 0,
+            const_folded_slots: 1,
+            fused_cond_slots: 0,
+            dead_slots: 0,
+        };
+        let alloc_map_raw = serde_json::to_vec(&alloc_map).expect("serialize alloc_map");
+        let regalloc_bytes: Vec<u8> = vec![
+            0x53, // push rbx
+            0x49, 0x89, 0xf8, // mov r8, rdi
+            0x49, 0x89, 0xf1, // mov r9, rsi
+            0x49, 0x89, 0xd2, // mov r10, rdx
+            0x49, 0x89, 0xcb, // mov r11, rcx
+            0x4c, 0x89, 0xc3, // mov rbx, r8
+            0x48, 0x83, 0xe3, 0x1f, // and rbx, 0x1f
+            0x48, 0x89, 0xd8, // mov rax, rbx
+            0x5b, // pop rbx
+            0xc3, // ret
+        ];
+        let regalloc_ob = BoundObligation::for_store_world_regalloc(
+            &regalloc_parsed,
+            &alloc_map,
+            &alloc_map_raw,
+            &regalloc_bytes,
+            &proof_dir,
+        )
+        .expect("bind store_world_regalloc");
+
+        // ---- Run all 5 live triple-kernel certifications concurrently ----
+        let (leaf_ev, linked_ev, sw_ev, nvme_ev, regalloc_ev) = std::thread::scope(|s| {
+            let h_leaf = s.spawn(|| {
+                checker
+                    .certify(leaf_ob)
+                    .expect("live Leaf triple-kernel certify must pass")
+            });
+            let h_linked = s.spawn(|| {
+                checker
+                    .certify(linked_ob)
+                    .expect("live Linked triple-kernel certify must pass")
+            });
+            let h_sw = s.spawn(|| {
+                checker
+                    .certify(sw_ob)
+                    .expect("live StoreWorld triple-kernel certify must pass")
+            });
+            let h_nvme = s.spawn(|| {
+                checker
+                    .certify(nvme_ob)
+                    .expect("live StoreWorldConnectedNvme triple-kernel certify must pass")
+            });
+            let h_ra = s.spawn(|| {
+                checker
+                    .certify(regalloc_ob)
+                    .expect("live StoreWorldRegalloc triple-kernel certify must pass")
+            });
+            (
+                h_leaf.join().expect("join Leaf"),
+                h_linked.join().expect("join Linked"),
+                h_sw.join().expect("join StoreWorld"),
+                h_nvme.join().expect("join StoreWorldConnectedNvme"),
+                h_ra.join().expect("join StoreWorldRegalloc"),
+            )
+        });
+
+        assert_triple_evidence("Leaf", &leaf_ev);
+        assert_triple_evidence("Linked", &linked_ev);
+        assert_triple_evidence("StoreWorld", &sw_ev);
+        assert_triple_evidence("StoreWorldConnectedNvme", &nvme_ev);
+        assert_eq!(
+            nvme_ev.connected_composition_theorem(),
+            Some(CONNECTED_NVME_E2E_THEOREM)
+        );
+        assert_triple_evidence("StoreWorldRegalloc", &regalloc_ev);
 
         cleanup_dir(&root);
     }
