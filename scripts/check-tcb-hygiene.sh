@@ -125,6 +125,7 @@ required_files = [
     "verification/gpu-lower/proofs/NobleNvmeSsaRefinement.lean",
     "verification/gpu-lower/proofs/NobleNvmeConnectedE2E.lean",
     "verification/gpu-lower/proofs/NobleAuthorityInterfaceSem.lean",
+    "verification/gpu-lower/proofs/X86_64RegAllocLinkedSem.lean",
 ]
 hits = []
 for lf in required_files:
@@ -150,9 +151,16 @@ fi
 
 # 7. Mneme vault hygiene gate (zero host-local paths)
 if ./scripts/sync-mneme-vault.sh --check-hygiene-only >/dev/null 2>&1; then
-  pass "7/7 Mneme vault hygiene gate clean"
+  pass "7/8 Mneme vault hygiene gate clean"
 else
   fail "Mneme vault hygiene gate failed"
+fi
+
+# 8. Zero synthetic certified-record fabrication (`independent_kernel_verified: true`) inside untrusted noble-lower
+if grep -rnE 'independent_kernel_verified\s*:\s*true' crates/noble-lower/src/ 2>/dev/null; then
+  fail "Untrusted noble-lower must NEVER fabricate independent_kernel_verified: true"
+else
+  pass "8/8 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
