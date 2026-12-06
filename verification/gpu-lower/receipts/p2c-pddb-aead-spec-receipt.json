@@ -1,0 +1,82 @@
+{
+  "milestone": "p2c-pddb-aead-spec",
+  "track": "Phase 2C Track D — Crash-Safe AEAD + Durable Nonce Reservation Specification for PDDB",
+  "spec_status": "frozen_production_spec_model",
+  "disclosure": "This receipt certifies the frozen production crash-safe AEAD + durable nonce-reservation specification model in verification/gpu-lower/proofs/NoblePddbAeadSpec.lean. kernels/os/os_pddb_basis.nssa remains fixture-only until wired to a reviewed AEAD implementation and durable NVMe reservation journal.",
+  "source": {
+    "path": "verification/gpu-lower/proofs/NoblePddbAeadSpec.lean",
+    "sha256": "3e427f8e2d09e31864a5763f4b843b1348475ead8b41d5d24ee6b30e62366dfc"
+  },
+  "verification": {
+    "lean_version": "4.35.0",
+    "compile_wall_ms": 469.128,
+    "axiom_audit_wall_ms": 152.796,
+    "leanexport_wall_ms": 371.782,
+    "nanoda_bin_8mib_stack": {
+      "passed": true,
+      "stack_limit_kib": 8192,
+      "unpermitted_axiom_hard_error": true,
+      "wall_ms": 22.663
+    },
+    "leanchecker_paranoid_fresh": {
+      "passed": true,
+      "wall_ms": 48199.306
+    },
+    "oleans_in_proofs_dir": 0,
+    "permitted_axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "theorems": [
+      {
+        "name": "NoblePddbAeadSpec.pddb_init_satisfies_inv",
+        "axioms": []
+      },
+      {
+        "name": "NoblePddbAeadSpec.pddb_step_preserves_inv",
+        "axioms": [
+          "propext"
+        ]
+      },
+      {
+        "name": "NoblePddbAeadSpec.pddb_trace_preserves_inv",
+        "axioms": [
+          "propext"
+        ]
+      },
+      {
+        "name": "NoblePddbAeadSpec.pddb_crash_recovery_never_reuses_nonce",
+        "axioms": []
+      },
+      {
+        "name": "NoblePddbAeadSpec.pddb_exhaustion_blocks_seal_until_rotate",
+        "axioms": [
+          "propext"
+        ]
+      },
+      {
+        "name": "NoblePddbAeadSpec.pddb_unreserved_blocks_seal",
+        "axioms": [
+          "propext"
+        ]
+      },
+      {
+        "name": "NoblePddbAeadSpec.pddb_aead_tamper_fails_closed",
+        "axioms": [
+          "propext"
+        ]
+      },
+      {
+        "name": "NoblePddbAeadSpec.pddb_aead_aad_tamper_fails_closed",
+        "axioms": [
+          "propext"
+        ]
+      },
+      {
+        "name": "NoblePddbAeadSpec.neg_ram_only_counter_reuses_nonce_on_crash",
+        "axioms": []
+      }
+    ]
+  }
+}
