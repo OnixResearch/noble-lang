@@ -52,8 +52,8 @@ use noble_ssa::nssa_store_world_ir::{
     StoreWorldStmt, UnifiedStoreWorldCallee,
 };
 use noble_ssa::os_roles::{
-    ExactImportCatalog, OwnedEffectSet, ParamContractKind, PermitProductionSpec,
-    PortableSwContract, SwImportId,
+    ExactImportCatalog, OwnedEffectSet, ParamContractKind, PermitConsumptionSpec,
+    PermitProductionSpec, PortableSwContract, SwImportId,
 };
 use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccElfError};
 
@@ -2181,62 +2181,241 @@ fn authenticate_sw_callee_and_transitive_oleans(
     Ok(canon_ids)
 }
 
-/// Deterministically derive the canonical single-domain `SwImportId` (`noble-sw-import/v2`),
-/// `PortableSwContract`, and `OwnedEffectSet` directly from a parsed `StoreWorldSsaProgram`.
+/// Consumer-owned per-callee role, protected-region, affine permit, and owned-effect binding
+/// used to derive permit-aware single-domain `SwImportId`s (`noble-sw-import/v2`) and populate
+/// the authenticated [`ExactImportCatalog`] shared between `os_roles::check_os_node` and linked
+/// PCC verification.
 ///
-/// The derived identity depends ONLY on portable program semantics + entry preconditions (ZERO
-/// target machine bytes, ZERO function/variable names), and is guaranteed distinct from legacy v1
-/// `raw_text_blake3`/`text_blake3`/`ssa_blake3` domains.
-pub fn derive_canonical_sw_import_id_for_program(
+/// The [`Default`] value preserves Step 1's empty-permit, empty-effect behavior.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwImportRoleBinding {
+    /// Optional portable `spec_id` override; when `None`, deterministically derived from
+    /// `BLAKE3(PCC_SW_STORE_PORTABLE_SPEC_DOMAIN, portable_prog_blake3)`.
+    pub spec_id_override: Option<Blake3Hex>,
+    /// Optional portable contract name; when `None`, defaults to
+    /// `PCC_SW_STORE_CANONICAL_CONTRACT_NAME`.
+    pub contract_name: Option<String>,
+    /// Optional explicit per-parameter contract kinds (e.g., `ProtectedRegion(...)`,
+    /// `WritableBuffer`, `AffinePermit { .. }`). When `None`, derived from `entry_pre`.
+    pub param_kinds_override: Option<Vec<ParamContractKind>>,
+    /// Affine permit production specification (including `required_op_const`,
+    /// `required_mailbox_consts`, and `bound_request_arg_indices`).
+    pub produces_permit: PermitProductionSpec,
+    /// Optional affine permit consumption specification (with non-empty
+    /// `bound_request_arg_indices` when consuming a request-bound permit).
+    pub consumes_permit: Option<PermitConsumptionSpec>,
+    /// Owned protected regions, MMIO allowance, exported/consumed permits, and required
+    /// authorities committed inside `SwImportId`.
+    pub owned_effects: OwnedEffectSet,
+}
+
+impl Default for SwImportRoleBinding {
+    fn default() -> Self {
+        Self {
+            spec_id_override: None,
+            contract_name: None,
+            param_kinds_override: None,
+            produces_permit: PermitProductionSpec::None,
+            consumes_permit: None,
+            owned_effects: OwnedEffectSet::default(),
+        }
+    }
+}
+
+/// Consumer-owned policy binding authenticated `StoreWorldCalleeStore` programs (keyed strictly
+/// by alpha-invariant `portable_prog_blake3: [u8; 32]`, NEVER by mutable names!) to their
+/// [`SwImportRoleBinding`]s when deriving an [`ExactImportCatalog`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwImportRolePolicy {
+    bindings_by_portable_prog: BTreeMap<[u8; 32], SwImportRoleBinding>,
+    require_explicit_binding_for_all: bool,
+}
+
+impl SwImportRolePolicy {
+    /// Create a default policy (unlisted programs fall back to default empty role bindings,
+    /// matching Step 1 callers and tests).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a strict policy that FAILS CLOSED if ANY program in `StoreWorldCalleeStore`
+    /// lacks an explicit consumer-owned [`SwImportRoleBinding`].
+    pub fn strict() -> Self {
+        Self {
+            bindings_by_portable_prog: BTreeMap::new(),
+            require_explicit_binding_for_all: true,
+        }
+    }
+
+    /// Validate `binding` against parsed `prog`, bind it by alpha-invariant
+    /// `portable_prog_blake3`, and return the exact derived `SwImportId` so downstream sink
+    /// bindings can pin `required_authority_import_id: Some(auth_id)` directly.
+    pub fn bind_program(
+        &mut self,
+        prog: &StoreWorldSsaProgram,
+        binding: SwImportRoleBinding,
+    ) -> Result<SwImportId, PccElfError> {
+        let portable_prog_b3 = compute_portable_store_world_prog_blake3(prog).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                format!(
+                    "failed hashing portable StoreWorld program `{}`: {e}",
+                    prog.fn_name()
+                ),
+            )
+        })?;
+        let (import_id, _, _) = derive_sw_import_id_with_role_binding(prog, &binding)?;
+        self.bind_portable_prog_blake3(portable_prog_b3, binding)?;
+        Ok(import_id)
+    }
+
+    /// Bind an explicit [`SwImportRoleBinding`] to a precomputed alpha-invariant
+    /// `portable_prog_blake3`, rejecting conflicting rebindings fail-closed.
+    pub fn bind_portable_prog_blake3(
+        &mut self,
+        portable_prog_blake3: [u8; 32],
+        binding: SwImportRoleBinding,
+    ) -> Result<(), PccElfError> {
+        if let Some(existing) = self.bindings_by_portable_prog.get(&portable_prog_blake3) {
+            if existing == &binding {
+                return Ok(());
+            }
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                "conflicting SwImportRoleBinding registered for identical portable_prog_blake3",
+            ));
+        }
+        self.bindings_by_portable_prog
+            .insert(portable_prog_blake3, binding);
+        Ok(())
+    }
+
+    pub fn binding_for_portable_prog(
+        &self,
+        portable_prog_blake3: &[u8; 32],
+    ) -> Option<&SwImportRoleBinding> {
+        self.bindings_by_portable_prog.get(portable_prog_blake3)
+    }
+
+    pub fn is_strict(&self) -> bool {
+        self.require_explicit_binding_for_all
+    }
+
+    pub fn len(&self) -> usize {
+        self.bindings_by_portable_prog.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bindings_by_portable_prog.is_empty()
+    }
+}
+
+/// Consumer-owned derived `ExactImportCatalog` + authenticated store record index.
+///
+/// Private fields + NO `Deserialize`: guarantees that `os_roles::check_os_node` and linked
+/// regalloc PCC verification consume the **EXACT SAME** authenticated `ExactImportCatalog`.
+pub struct DerivedSwImportCatalog<'a> {
+    catalog: ExactImportCatalog,
+    by_import_id: BTreeMap<String, Vec<&'a StoreWorldCalleeRecord>>,
+    bindings_by_import_id: BTreeMap<SwImportId, SwImportRoleBinding>,
+}
+
+impl<'a> DerivedSwImportCatalog<'a> {
+    pub fn catalog(&self) -> &ExactImportCatalog {
+        &self.catalog
+    }
+
+    pub fn records_for_import_id(&self, import_id: &SwImportId) -> Option<&[&'a StoreWorldCalleeRecord]> {
+        self.by_import_id.get(&import_id.to_hex()).map(Vec::as_slice)
+    }
+
+    pub fn role_binding_for_import_id(&self, import_id: &SwImportId) -> Option<&SwImportRoleBinding> {
+        self.bindings_by_import_id.get(import_id)
+    }
+}
+
+/// Deterministically derive a consumer-owned single-domain `SwImportId` (`noble-sw-import/v2`),
+/// `PortableSwContract`, and `OwnedEffectSet` from a parsed `StoreWorldSsaProgram` and an
+/// explicit [`SwImportRoleBinding`] (supporting `required_op_const`, `required_mailbox_consts`,
+/// non-empty `bound_request_arg_indices`, `PermitConsumptionSpec`, `ProtectedRegion` params,
+/// and arbitrary authenticated leaf roles such as one-shot boot-init leaves).
+pub fn derive_sw_import_id_with_role_binding(
     prog: &StoreWorldSsaProgram,
+    binding: &SwImportRoleBinding,
 ) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet), PccElfError> {
+    // Exhaustive destructuring: ZERO `..` wildcards!
+    let SwImportRoleBinding {
+        ref spec_id_override,
+        ref contract_name,
+        ref param_kinds_override,
+        ref produces_permit,
+        ref consumes_permit,
+        ref owned_effects,
+    } = *binding;
+
     let portable_prog_b3 = compute_portable_store_world_prog_blake3(prog).map_err(|e| {
         PccElfError::new(
             "E_PCC_REGALLOC_SELECTOR_MISMATCH",
             format!("failed hashing portable StoreWorld program `{}`: {e}", prog.fn_name()),
         )
     })?;
-    let spec_hex = blake3_domain(PCC_SW_STORE_PORTABLE_SPEC_DOMAIN, &portable_prog_b3);
-    let spec_id = Blake3Hex::parse(&spec_hex).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
-            format!("invalid derived portable spec_id: {e}"),
-        )
-    })?;
+    let spec_id = match spec_id_override {
+        Some(explicit) => explicit.clone(),
+        None => {
+            let spec_hex = blake3_domain(PCC_SW_STORE_PORTABLE_SPEC_DOMAIN, &portable_prog_b3);
+            Blake3Hex::parse(&spec_hex).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                    format!("invalid derived portable spec_id: {e}"),
+                )
+            })?
+        }
+    };
 
     let entry_pre = prog.entry_pre();
-    let mut param_kinds = Vec::with_capacity(prog.arity());
-    for arg_idx in 0..prog.arity() {
-        let max_writable = entry_pre
-            .writable_const
-            .iter()
-            .filter_map(|&(a, n)| (a == arg_idx && n > 0 && n < (1u64 << 62)).then_some(n))
-            .max();
-        let max_readable = entry_pre
-            .readable_const
-            .iter()
-            .filter_map(|&(a, n)| (a == arg_idx && n > 0 && n < (1u64 << 62)).then_some(n))
-            .max();
-        if let Some(byte_len) = max_writable {
-            param_kinds.push(ParamContractKind::WritableBuffer { byte_len });
-        } else if let Some(byte_len) = max_readable {
-            param_kinds.push(ParamContractKind::ReadableBuffer { byte_len });
-        } else {
-            param_kinds.push(ParamContractKind::Scalar);
+    let param_kinds = match param_kinds_override {
+        Some(explicit) => explicit.clone(),
+        None => {
+            let mut derived = Vec::with_capacity(prog.arity());
+            for arg_idx in 0..prog.arity() {
+                let max_writable = entry_pre
+                    .writable_const
+                    .iter()
+                    .filter_map(|&(a, n)| (a == arg_idx && n > 0 && n < (1u64 << 62)).then_some(n))
+                    .max();
+                let max_readable = entry_pre
+                    .readable_const
+                    .iter()
+                    .filter_map(|&(a, n)| (a == arg_idx && n > 0 && n < (1u64 << 62)).then_some(n))
+                    .max();
+                if let Some(byte_len) = max_writable {
+                    derived.push(ParamContractKind::WritableBuffer { byte_len });
+                } else if let Some(byte_len) = max_readable {
+                    derived.push(ParamContractKind::ReadableBuffer { byte_len });
+                } else {
+                    derived.push(ParamContractKind::Scalar);
+                }
+            }
+            derived
         }
-    }
+    };
+
+    let resolved_contract_name = match contract_name {
+        Some(name) => name.clone(),
+        None => PCC_SW_STORE_CANONICAL_CONTRACT_NAME.to_string(),
+    };
 
     let contract = PortableSwContract {
         spec_id,
-        contract_name: PCC_SW_STORE_CANONICAL_CONTRACT_NAME.to_string(),
+        contract_name: resolved_contract_name,
         arity: prog.arity(),
         param_kinds,
         entry_pre: entry_pre.clone(),
-        produces_permit: PermitProductionSpec::None,
-        consumes_permit: None,
+        produces_permit: produces_permit.clone(),
+        consumes_permit: consumes_permit.clone(),
     };
-    let owned_effects = OwnedEffectSet::default();
-    let import_id = SwImportId::derive(prog, &contract, &owned_effects).map_err(|e| {
+    let owned_effects_cloned = owned_effects.clone();
+    let import_id = SwImportId::derive(prog, &contract, &owned_effects_cloned).map_err(|e| {
         PccElfError::new(
             "E_PCC_REGALLOC_SELECTOR_MISMATCH",
             format!(
@@ -2245,13 +2424,27 @@ pub fn derive_canonical_sw_import_id_for_program(
             ),
         )
     })?;
-    Ok((import_id, contract, owned_effects))
+    Ok((import_id, contract, owned_effects_cloned))
 }
 
-/// Deterministically derive the canonical `SwImportId` for a certified `StoreWorldCalleeRecord`
-/// from its embedded authenticated `parsed_prog`.
-pub fn derive_canonical_sw_import_id_for_record(
+/// Deterministically derive the canonical single-domain `SwImportId` (`noble-sw-import/v2`),
+/// `PortableSwContract`, and `OwnedEffectSet` directly from a parsed `StoreWorldSsaProgram`
+/// using the default empty role binding.
+///
+/// The derived identity depends ONLY on portable program semantics + entry preconditions (ZERO
+/// target machine bytes, ZERO function/variable names), and is guaranteed distinct from legacy v1
+/// `raw_text_blake3`/`text_blake3`/`ssa_blake3` domains.
+pub fn derive_canonical_sw_import_id_for_program(
+    prog: &StoreWorldSsaProgram,
+) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet), PccElfError> {
+    derive_sw_import_id_with_role_binding(prog, &SwImportRoleBinding::default())
+}
+
+/// Deterministically derive a permit-aware `SwImportId` for a certified `StoreWorldCalleeRecord`
+/// using an explicit consumer-owned [`SwImportRoleBinding`].
+pub fn derive_sw_import_id_for_record_with_role_binding(
     rec: &StoreWorldCalleeRecord,
+    binding: &SwImportRoleBinding,
 ) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet), PccElfError> {
     match &rec.origin {
         StoreWorldCalleeOrigin::CertifiedStoreWorld {
@@ -2265,7 +2458,7 @@ pub fn derive_canonical_sw_import_id_for_record(
             olean_blake3: _,
             callee_target_offsets: _,
             parsed_prog,
-        } => derive_canonical_sw_import_id_for_program(parsed_prog),
+        } => derive_sw_import_id_with_role_binding(parsed_prog, binding),
         StoreWorldCalleeOrigin::Builtin { name } => Err(PccElfError::new(
             "E_SW_STORE_BUILTIN_FORBIDDEN",
             format!("cannot derive SwImportId for forbidden Builtin store record `{name}`"),
@@ -2273,16 +2466,79 @@ pub fn derive_canonical_sw_import_id_for_record(
     }
 }
 
-struct DerivedStoreImportIndex<'a> {
-    catalog: ExactImportCatalog,
-    by_import_id: BTreeMap<String, Vec<&'a StoreWorldCalleeRecord>>,
+/// Deterministically derive the canonical `SwImportId` for a certified `StoreWorldCalleeRecord`
+/// from its embedded authenticated `parsed_prog` (default empty role binding).
+pub fn derive_canonical_sw_import_id_for_record(
+    rec: &StoreWorldCalleeRecord,
+) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet), PccElfError> {
+    derive_sw_import_id_for_record_with_role_binding(rec, &SwImportRoleBinding::default())
 }
 
-fn build_derived_sw_import_index(
-    store: &StoreWorldCalleeStore,
-) -> Result<DerivedStoreImportIndex<'_>, PccElfError> {
+/// Resolve the [`SwImportRoleBinding`] for `rec` under `role_policy` (keyed by alpha-invariant
+/// `portable_prog_blake3`) and derive its permit-aware `SwImportId`.
+pub fn derive_sw_import_id_for_record_with_policy(
+    rec: &StoreWorldCalleeRecord,
+    role_policy: &SwImportRolePolicy,
+) -> Result<(SwImportId, PortableSwContract, OwnedEffectSet, SwImportRoleBinding), PccElfError> {
+    let parsed_prog = match &rec.origin {
+        StoreWorldCalleeOrigin::CertifiedStoreWorld {
+            depth: _,
+            lean_module: _,
+            lean_callee_fn: _,
+            lean_contract_theorem: _,
+            lean_frame_theorem: _,
+            lean_resource_theorem: _,
+            olean_dir: _,
+            olean_blake3: _,
+            callee_target_offsets: _,
+            parsed_prog,
+        } => parsed_prog,
+        StoreWorldCalleeOrigin::Builtin { name } => {
+            return Err(PccElfError::new(
+                "E_SW_STORE_BUILTIN_FORBIDDEN",
+                format!("cannot derive SwImportId for forbidden Builtin store record `{name}`"),
+            ));
+        }
+    };
+    let portable_prog_b3 = compute_portable_store_world_prog_blake3(parsed_prog).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+            format!(
+                "failed hashing portable StoreWorld program `{}`: {e}",
+                rec.canonical_name
+            ),
+        )
+    })?;
+    let binding = match role_policy.binding_for_portable_prog(&portable_prog_b3) {
+        Some(b) => b.clone(),
+        None if role_policy.is_strict() => {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_SELECTOR_MISMATCH",
+                format!(
+                    "strict SwImportRolePolicy missing explicit role binding for store callee `{}`",
+                    rec.canonical_name
+                ),
+            ));
+        }
+        None => SwImportRoleBinding::default(),
+    };
+    let (import_id, contract, owned_effects) =
+        derive_sw_import_id_with_role_binding(parsed_prog, &binding)?;
+    Ok((import_id, contract, owned_effects, binding))
+}
+
+/// Build the consumer-owned authenticated [`DerivedSwImportCatalog`] directly from a verified
+/// [`StoreWorldCalleeStore`] and [`SwImportRolePolicy`].
+///
+/// The returned `DerivedSwImportCatalog::catalog()` is the exact [`ExactImportCatalog`] used
+/// for both `os_roles::check_os_node` and linked PCC verification.
+pub fn build_derived_sw_import_catalog<'a>(
+    store: &'a StoreWorldCalleeStore,
+    role_policy: &SwImportRolePolicy,
+) -> Result<DerivedSwImportCatalog<'a>, PccElfError> {
     let mut catalog = ExactImportCatalog::new();
-    let mut by_import_id: BTreeMap<String, Vec<&StoreWorldCalleeRecord>> = BTreeMap::new();
+    let mut by_import_id: BTreeMap<String, Vec<&'a StoreWorldCalleeRecord>> = BTreeMap::new();
+    let mut bindings_by_import_id: BTreeMap<SwImportId, SwImportRoleBinding> = BTreeMap::new();
     for rec in store.all() {
         let parsed_prog = match &rec.origin {
             StoreWorldCalleeOrigin::CertifiedStoreWorld {
@@ -2304,7 +2560,8 @@ fn build_derived_sw_import_index(
                 ));
             }
         };
-        let (import_id, contract, owned_effects) = derive_canonical_sw_import_id_for_record(rec)?;
+        let (import_id, contract, owned_effects, binding) =
+            derive_sw_import_id_for_record_with_policy(rec, role_policy)?;
         let import_hex = import_id.to_hex();
         if import_hex == rec.raw_text_blake3.as_str()
             || import_hex == rec.text_blake3.as_str()
@@ -2340,10 +2597,12 @@ fn build_derived_sw_import_index(
         catalog.record_legacy_wrong_domain_hash(rec.raw_text_blake3.clone(), "raw_text_blake3");
         catalog.record_legacy_wrong_domain_hash(rec.text_blake3.clone(), "text_blake3");
         by_import_id.entry(import_hex).or_default().push(rec);
+        bindings_by_import_id.insert(import_id, binding);
     }
-    Ok(DerivedStoreImportIndex {
+    Ok(DerivedSwImportCatalog {
         catalog,
         by_import_id,
+        bindings_by_import_id,
     })
 }
 
@@ -2389,8 +2648,9 @@ fn collect_expected_linked_callees<'a>(
 }
 
 /// Independently validate a linked regalloc allocation map (`noble-regalloc-linked-map/v1`),
-/// authenticate all direct & transitive callees from the single-read `CheckedCalleeStoreSnapshot`,
-/// and verify exact ELF64 `.text` layout (caller + padding + placed callees + ZERO trailing bytes).
+/// authenticate all direct & transitive callees from the single-read `CheckedCalleeStoreSnapshot`
+/// using the consumer-owned [`SwImportRolePolicy`], and verify exact ELF64 `.text` layout
+/// (caller + padding + placed callees + ZERO trailing bytes).
 pub(crate) fn validate_and_build_linked_regalloc_plan(
     prog: &StoreWorldSsaProgram,
     alloc_map: &RegallocLinkedAllocMapInput,
@@ -2398,6 +2658,7 @@ pub(crate) fn validate_and_build_linked_regalloc_plan(
     store_snapshot: Option<&CheckedCalleeStoreSnapshot>,
     sw_semantics_blake3: &str,
     trust: &LeanTrustOptions,
+    role_policy: &SwImportRolePolicy,
 ) -> Result<ValidatedLinkedRegallocPlan, PccElfError> {
     // Exhaustive destructuring: ZERO `..` wildcards!
     let RegallocLinkedAllocMapInput {
@@ -2698,7 +2959,7 @@ pub(crate) fn validate_and_build_linked_regalloc_plan(
                 "v2 SwImportId callees require authenticated --callee-store",
             )
         })?;
-        Some(build_derived_sw_import_index(snapshot.store())?)
+        Some(build_derived_sw_import_catalog(snapshot.store(), role_policy)?)
     } else {
         None
     };
@@ -2955,7 +3216,8 @@ pub(crate) fn validate_and_build_linked_regalloc_plan(
                     ));
                 }
                 let rec = matched[0];
-                let (re_derived_id, _, _) = derive_canonical_sw_import_id_for_record(rec)?;
+                let (re_derived_id, _, _, _) =
+                    derive_sw_import_id_for_record_with_policy(rec, role_policy)?;
                 if re_derived_id.to_hex() != imp.import_id_hex.as_str() {
                     return Err(PccElfError::new(
                         "E_PCC_REGALLOC_SELECTOR_MISMATCH",
@@ -5143,9 +5405,20 @@ pub fn run_verify_store_world_regalloc_pcc(
 }
 
 /// Full entry point returning `(VerifyStoreWorldRegallocPccReceipt, Option<ReleaseReceipt>)` so
-/// release callers and tests can independently revalidate `ReleaseReceipt` v2 via `ReleasePolicy`.
+/// release callers and tests can independently revalidate `ReleaseReceipt` v2 via `ReleasePolicy`
+/// (using the default empty [`SwImportRolePolicy`]).
 pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
     args: &VerifyStoreWorldRegallocPccArgs,
+) -> Result<(VerifyStoreWorldRegallocPccReceipt, Option<ReleaseReceipt>), PccElfError> {
+    run_verify_store_world_regalloc_pcc_with_role_policy(args, &SwImportRolePolicy::new())
+}
+
+/// Permit-aware entry point accepting a consumer-owned [`SwImportRolePolicy`] so `.nssa` parsing,
+/// `os_roles::check_os_node`, and linked PCC verification all share the **EXACT SAME**
+/// authenticated `ExactImportCatalog` and permit-bound `SwImportId`s.
+pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
+    args: &VerifyStoreWorldRegallocPccArgs,
+    role_policy: &SwImportRolePolicy,
 ) -> Result<(VerifyStoreWorldRegallocPccReceipt, Option<ReleaseReceipt>), PccElfError> {
     // Exhaustive destructuring: ZERO `..` wildcards!
     let VerifyStoreWorldRegallocPccArgs {
@@ -5208,8 +5481,9 @@ pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
         Ok(p) => p,
         Err(v1_err) if v1_err.code == "E_SW_CALLEE_UNKNOWN_HASH" => {
             if let Some(snap) = store_snapshot.as_ref() {
-                let derived_index = build_derived_sw_import_index(snap.store())?;
-                parse_store_world_ssa_with_exact_imports(&ssa_src, &reg, &derived_index.catalog)
+                let derived_index =
+                    build_derived_sw_import_catalog(snap.store(), role_policy)?;
+                parse_store_world_ssa_with_exact_imports(&ssa_src, &reg, derived_index.catalog())
                     .map_err(|v2_err| {
                         let code = if v2_err.code == "E_OS_INVALID_IMPORT_SELECTOR"
                             && v2_err.message.contains("forbidden domain")
@@ -5313,6 +5587,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
             store_snapshot.as_ref(),
             &sw_semantics_blake3,
             trust,
+            role_policy,
         )?;
 
         // 5A-LINKED. RELEASE-ELIGIBLE PATH: single-input `ReleaseChecker::certify` (triple-kernel!).
@@ -6737,6 +7012,419 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
             err_wrong_domain.to_string().contains("forbidden domain"),
             "unexpected error: {err_wrong_domain}"
         );
+    }
+
+    #[test]
+    fn step2_permit_aware_sw_import_role_policy_derivation_and_os_roles_integration() {
+        use noble_ssa::nssa_store_world_ir::CodeBodySubrange;
+        use noble_ssa::os_roles::{
+            check_os_node, ArenaSubregion, ArenaSubregionKind, CheckedNodeRoleKind,
+            EventDispatchSpec, MailboxWordInvariant, NodeRole, ParamRole, PermitKind,
+            ProfileNodeRule, ProtectedRegionSpec, SuccessPredicate, E_OS_FORGED_PERMIT,
+            E_OS_PERMIT_REQUEST_MISMATCH,
+        };
+        use noble_ssa::pcc_ssa::bytes_to_hex;
+
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+        let cap_spec = ProtectedRegionSpec {
+            region_id: "cap_arena".to_string(),
+            authority_id: "cap_arena_authority".to_string(),
+            byte_len: 2048,
+            writable: true,
+        };
+        let nvme_spec = ProtectedRegionSpec {
+            region_id: "nvme_state".to_string(),
+            authority_id: "nvme_queue_authority".to_string(),
+            byte_len: 4096,
+            writable: true,
+        };
+
+        // 1. Authority primitive (`cap_arena`), plus alpha-renamed copy to verify alpha-invariance.
+        let cap_src = r#"
+@pre writable_const 0 2048
+@pre writable_const 1 128
+fn os_cap_arena_leaf(buf.u8 %arena, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %w = buf.load.u64 %arena, %c0
+  %sch = buf.load.u64 %io, 16
+  ret %c0
+}
+"#;
+        let cap_src_renamed = cap_src
+            .replace("fn os_cap_arena_leaf", "fn cap_leaf_renamed_alpha")
+            .replace("%arena", "%a_buf")
+            .replace("%io", "%m_buf")
+            .replace("%op", "%cmd_op");
+        let cap_prog = parse_store_world_ssa(cap_src, &reg).expect("parse cap");
+        let cap_prog_renamed =
+            parse_store_world_ssa(&cap_src_renamed, &reg).expect("parse cap renamed");
+
+        let cap_binding = SwImportRoleBinding {
+            spec_id_override: None,
+            contract_name: Some("os.cap_arena.check_op2_permit_producer".to_string()),
+            param_kinds_override: Some(vec![
+                ParamContractKind::ProtectedRegion(cap_spec.clone()),
+                ParamContractKind::WritableBuffer { byte_len: 128 },
+                ParamContractKind::Scalar,
+                ParamContractKind::Scalar,
+            ]),
+            produces_permit: PermitProductionSpec::ReturnValue {
+                authority_id: "cap_arena_authority".to_string(),
+                permit_kind: PermitKind::CapabilityGrant,
+                success_pred: SuccessPredicate::ReturnEqZero,
+                required_op_const: Some((2, 2)),
+                required_mailbox_consts: vec![
+                    MailboxWordInvariant::exact(1, 16, 5),
+                    MailboxWordInvariant::in_range(1, 24, 1, 2),
+                ],
+                bound_request_arg_indices: vec![1],
+            },
+            consumes_permit: None,
+            owned_effects: OwnedEffectSet {
+                owned_regions: vec![cap_spec.clone()],
+                allows_mmio_volatile: false,
+                exported_permits: vec![PermitKind::CapabilityGrant],
+                consumed_permits: Vec::new(),
+                required_authorities: vec!["cap_arena_authority".to_string()],
+            },
+        };
+
+        let (cap_id, _, _) =
+            derive_sw_import_id_with_role_binding(&cap_prog, &cap_binding).expect("derive cap");
+        let (cap_id_repeat, _, _) =
+            derive_sw_import_id_with_role_binding(&cap_prog, &cap_binding).expect("derive repeat");
+        let (cap_id_renamed, _, _) =
+            derive_sw_import_id_with_role_binding(&cap_prog_renamed, &cap_binding)
+                .expect("derive alpha-renamed");
+        let (cap_id_default, _, _) =
+            derive_canonical_sw_import_id_for_program(&cap_prog).expect("derive default");
+
+        // Deterministic, alpha-invariant, domain-separated, and distinct from default empty binding!
+        assert_eq!(cap_id, cap_id_repeat, "permit-bearing SwImportId must be deterministic");
+        assert_eq!(
+            cap_id, cap_id_renamed,
+            "permit-bearing SwImportId MUST be alpha-invariant to fn & var renaming"
+        );
+        assert_ne!(
+            cap_id, cap_id_default,
+            "permit-bearing SwImportId MUST differ from default empty-permit SwImportId"
+        );
+        assert_ne!(cap_id.to_hex(), cap_prog.ssa_blake3());
+
+        // Sensitivity to `required_op_const`, `required_mailbox_consts`, and `bound_request_arg_indices`!
+        let mut cap_diff_op = cap_binding.clone();
+        if let PermitProductionSpec::ReturnValue {
+            ref mut required_op_const,
+            ..
+        } = cap_diff_op.produces_permit
+        {
+            *required_op_const = Some((2, 1));
+        }
+        let (id_diff_op, _, _) =
+            derive_sw_import_id_with_role_binding(&cap_prog, &cap_diff_op).expect("diff op");
+        assert_ne!(
+            id_diff_op, cap_id,
+            "SwImportId MUST change when required_op_const changes"
+        );
+
+        let mut cap_diff_bound = cap_binding.clone();
+        if let PermitProductionSpec::ReturnValue {
+            ref mut bound_request_arg_indices,
+            ..
+        } = cap_diff_bound.produces_permit
+        {
+            *bound_request_arg_indices = vec![1, 3];
+        }
+        let (id_diff_bound, _, _) =
+            derive_sw_import_id_with_role_binding(&cap_prog, &cap_diff_bound)
+                .expect("diff bound");
+        assert_ne!(
+            id_diff_bound, cap_id,
+            "SwImportId MUST change when bound_request_arg_indices changes"
+        );
+
+        // 2. Arbitrary authenticated leaf role: one-shot NVMe boot-init leaf owning protected `nvme_state`.
+        let boot_init_src = r#"
+@pre writable_const 0 4096
+@pre writable_const 1 128
+fn os_nvme_boot_init_leaf(buf.u8 %state, buf.u8 %io, %qsize: i64, %max_lba: i64) -> i64 {
+  %c0 = const 0
+  buf.store.u64 %state, 0, %qsize
+  buf.store.u64 %state, 24, 1
+  buf.store.u64 %state, 32, %max_lba
+  ret %c0
+}
+"#;
+        let boot_init_prog =
+            parse_store_world_ssa(boot_init_src, &reg).expect("parse nvme boot_init leaf");
+        let boot_init_binding = SwImportRoleBinding {
+            spec_id_override: None,
+            contract_name: Some("os.nvme.boot_init.event0_only".to_string()),
+            param_kinds_override: Some(vec![
+                ParamContractKind::ProtectedRegion(nvme_spec.clone()),
+                ParamContractKind::WritableBuffer { byte_len: 128 },
+                ParamContractKind::Scalar,
+                ParamContractKind::Scalar,
+            ]),
+            produces_permit: PermitProductionSpec::None,
+            consumes_permit: None,
+            owned_effects: OwnedEffectSet {
+                owned_regions: vec![nvme_spec.clone()],
+                allows_mmio_volatile: false,
+                exported_permits: Vec::new(),
+                consumed_permits: Vec::new(),
+                required_authorities: vec!["nvme_queue_authority".to_string()],
+            },
+        };
+
+        // 3. Permit-consuming NVMe queue sink (`consumes_permit` with non-empty `bound_request_arg_indices`).
+        let nvme_src = r#"
+@pre writable_const 0 4096
+@pre writable_const 1 128
+fn os_nvme_queue_leaf(buf.u8 %state, buf.u8 %io, %sub_op: i64, %permit: i64) -> i64 {
+  %c0 = const 0
+  %cur = buf.load.u64 %state, 8
+  %nxt = i64.add %cur, 1
+  buf.store.u64 %state, 8, %nxt
+  buf.store.u64 %io, 112, %nxt
+  ret %c0
+}
+"#;
+        let nvme_prog = parse_store_world_ssa(nvme_src, &reg).expect("parse nvme queue");
+
+        // Build strict consumer-owned `SwImportRolePolicy`!
+        let mut role_policy = SwImportRolePolicy::strict();
+        let bound_cap_id = role_policy
+            .bind_program(&cap_prog, cap_binding)
+            .expect("bind cap");
+        assert_eq!(bound_cap_id, cap_id);
+
+        let nvme_binding = SwImportRoleBinding {
+            spec_id_override: None,
+            contract_name: Some("os.nvme.queue.permit_consumer_arg3".to_string()),
+            param_kinds_override: Some(vec![
+                ParamContractKind::ProtectedRegion(nvme_spec.clone()),
+                ParamContractKind::WritableBuffer { byte_len: 128 },
+                ParamContractKind::Scalar,
+                ParamContractKind::AffinePermit {
+                    kind: PermitKind::CapabilityGrant,
+                },
+            ]),
+            produces_permit: PermitProductionSpec::None,
+            consumes_permit: Some(PermitConsumptionSpec {
+                permit_arg_idx: 3,
+                required_kind: PermitKind::CapabilityGrant,
+                required_authority_id: "cap_arena_authority".to_string(),
+                required_authority_import_id: Some(bound_cap_id),
+                bound_request_arg_indices: vec![1],
+            }),
+            owned_effects: OwnedEffectSet {
+                owned_regions: vec![nvme_spec.clone()],
+                allows_mmio_volatile: false,
+                exported_permits: Vec::new(),
+                consumed_permits: vec![PermitKind::CapabilityGrant],
+                required_authorities: vec!["cap_arena_authority".to_string()],
+            },
+        };
+        let bound_nvme_id = role_policy
+            .bind_program(&nvme_prog, nvme_binding)
+            .expect("bind nvme");
+        let bound_boot_id = role_policy
+            .bind_program(&boot_init_prog, boot_init_binding)
+            .expect("bind boot_init");
+
+        // Populate a `StoreWorldCalleeStore` with all 3 callees and derive the single shared
+        // `ExactImportCatalog` via `build_derived_sw_import_catalog`!
+        let mk_rec = |prog: &StoreWorldSsaProgram, bytes: &[u8]| StoreWorldCalleeRecord {
+            origin: StoreWorldCalleeOrigin::CertifiedStoreWorld {
+                depth: prog.depth(),
+                lean_module: format!("Mod_{}", prog.fn_name()),
+                lean_callee_fn: format!("fn_{}", prog.fn_name()),
+                lean_contract_theorem: format!("c_{}", prog.fn_name()),
+                lean_frame_theorem: format!("f_{}", prog.fn_name()),
+                lean_resource_theorem: format!("r_{}", prog.fn_name()),
+                olean_dir: None,
+                olean_blake3: None,
+                callee_target_offsets: Vec::new(),
+                parsed_prog: Box::new(prog.clone()),
+            },
+            program: format!("ssa:{}", prog.fn_name()),
+            canonical_name: prog.fn_name().to_string(),
+            depth: prog.depth(),
+            arity: prog.arity(),
+            frame_bytes: prog.frame_bytes(),
+            static_stack_bytes: prog.static_stack_bound_bytes(),
+            isa_required: prog.derived_isa_required(),
+            ssa_blake3: Blake3Hex::parse(prog.ssa_blake3()).expect("ssa"),
+            stmt_blake3: blake3::hash(prog.fn_name().as_bytes()).to_hex().to_string(),
+            raw_text_blake3: Blake3Hex::parse(blake3::hash(bytes).to_hex().as_ref())
+                .expect("raw"),
+            text_blake3: Blake3Hex::parse(&hash_pcc_text_bytes(bytes)).expect("text"),
+            text_bytes: bytes.to_vec(),
+            text_hex: bytes_to_hex(bytes),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: bytes.len() as u64,
+            }],
+            entry_pre: prog.entry_pre().clone(),
+            independent_kernel_verified: true,
+            trust_model: RELEASE_TRUST_MODEL.to_string(),
+            export_blake3: Some(
+                blake3::hash(format!("export:{}", prog.fn_name()).as_bytes())
+                    .to_hex()
+                    .to_string(),
+            ),
+            semantics_closure_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            dependency_sw_hashes: Vec::new(),
+        };
+
+        let mut store = StoreWorldCalleeStore::default();
+        store
+            .register_record(mk_rec(&cap_prog, &[0x48, 0x31, 0xC0, 0xC3]))
+            .expect("register cap");
+        store
+            .register_record(mk_rec(&nvme_prog, &[0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3]))
+            .expect("register nvme");
+        store
+            .register_record(mk_rec(&boot_init_prog, &[0x31, 0xC0, 0xC3]))
+            .expect("register boot_init");
+
+        // Strict policy with missing entry MUST fail closed!
+        let incomplete_policy = SwImportRolePolicy::strict();
+        let err_missing = build_derived_sw_import_catalog(&store, &incomplete_policy)
+            .err()
+            .expect("strict policy missing binding MUST fail closed");
+        assert_eq!(err_missing.code, "E_PCC_REGALLOC_SELECTOR_MISMATCH");
+
+        let derived =
+            build_derived_sw_import_catalog(&store, &role_policy).expect("derive catalog");
+        assert_eq!(derived.catalog().len(), 3);
+        assert_eq!(
+            derived.records_for_import_id(&bound_cap_id).map(<[_]>::len),
+            Some(1)
+        );
+        assert_eq!(
+            derived
+                .records_for_import_id(&bound_nvme_id)
+                .map(<[_]>::len),
+            Some(1)
+        );
+        assert_eq!(
+            derived
+                .records_for_import_id(&bound_boot_id)
+                .map(<[_]>::len),
+            Some(1)
+        );
+
+        // Integrate directly with `os_roles::check_os_node` using the EXACT SAME `derived.catalog()`!
+        let root_rule = ProfileNodeRule {
+            node_name: "os_step_root_nvme_auth_exec".to_string(),
+            role: NodeRole::Root {
+                entry_event_dispatch: EventDispatchSpec {
+                    event_arg_idx: 2,
+                    required_event_ids: vec![0, 3],
+                },
+                allowed_imports: vec![bound_cap_id, bound_nvme_id, bound_boot_id],
+                required_services: vec![bound_cap_id, bound_nvme_id, bound_boot_id],
+            },
+            param_roles: vec![
+                ParamRole::WorldArena {
+                    len_bytes: 16384,
+                    subregions: vec![
+                        ArenaSubregion {
+                            start_offset: 0,
+                            len_bytes: 2048,
+                            kind: ArenaSubregionKind::Protected(cap_spec),
+                        },
+                        ArenaSubregion {
+                            start_offset: 8192,
+                            len_bytes: 4096,
+                            kind: ArenaSubregionKind::Protected(nvme_spec),
+                        },
+                    ],
+                },
+                ParamRole::ScratchBuffer {
+                    len_bytes: 128,
+                    writable: true,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+            ],
+            allow_pure_builtins: false,
+        };
+
+        let root_src = format!(
+            r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {{
+  %p_cap = i64.add %world, 0
+  %p_nvme = i64.add %world, 8192
+  let mut %ret = -2
+  %is_ev0 = i64.eq %event, 0
+  if %is_ev0 {{
+    %bi_rc = call_sw @os_nvme_boot_init_leaf#{bound_boot_id}(%p_nvme, %io, 16, 2048)
+    %m_rc = call_sw @os_cap_arena_leaf#{bound_cap_id}(%p_cap, %io, 1, 0)
+    %ret = copy %m_rc
+  }} else {{
+    %is_ev3 = i64.eq %event, 3
+    if %is_ev3 {{
+      buf.store.u64 %io, 16, 5
+      buf.store.u64 %io, 24, 2
+      %permit = call_sw @os_cap_arena_leaf#{bound_cap_id}(%p_cap, %io, 2, 0)
+      %ok = i64.eq %permit, 0
+      if %ok {{
+        %ret = call_sw @os_nvme_queue_leaf#{bound_nvme_id}(%p_nvme, %io, 1, %permit)
+      }} else {{
+        %ret = copy %permit
+      }}
+    }} else {{
+    }}
+  }}
+  ret %ret
+}}
+"#
+        );
+        let root_prog =
+            parse_store_world_ssa_with_exact_imports(&root_src, &reg, derived.catalog())
+                .expect("parse root via derived catalog");
+        let checked = check_os_node(&root_prog, &root_rule, derived.catalog())
+            .expect("valid composed root MUST pass check_os_node against derived catalog");
+        assert_eq!(checked.role_kind(), CheckedNodeRoleKind::Root);
+        assert_eq!(checked.consumed_permits().len(), 1);
+
+        // Negative control through derived catalog: MINT(1) cannot forge a permit!
+        let bad_mint_src = root_src.replace(
+            &format!("call_sw @os_cap_arena_leaf#{bound_cap_id}(%p_cap, %io, 2, 0)"),
+            &format!("call_sw @os_cap_arena_leaf#{bound_cap_id}(%p_cap, %io, 1, 0)"),
+        );
+        let bad_mint_prog =
+            parse_store_world_ssa_with_exact_imports(&bad_mint_src, &reg, derived.catalog())
+                .expect("parse bad mint root");
+        let err_mint = check_os_node(&bad_mint_prog, &root_rule, derived.catalog())
+            .expect_err("MINT op=1 MUST fail closed via derived catalog");
+        assert_eq!(err_mint.code(), E_OS_FORGED_PERMIT);
+
+        // Negative control through derived catalog: TOCTOU mutation of io_buf between CHECK and sink!
+        let bad_toctou_src = root_src.replace(
+            &format!("%ret = call_sw @os_nvme_queue_leaf#{bound_nvme_id}(%p_nvme, %io, 1, %permit)"),
+            &format!(
+                "buf.store.u64 %io, 32, 9\n        %ret = call_sw @os_nvme_queue_leaf#{bound_nvme_id}(%p_nvme, %io, 1, %permit)"
+            ),
+        );
+        let bad_toctou_prog =
+            parse_store_world_ssa_with_exact_imports(&bad_toctou_src, &reg, derived.catalog())
+                .expect("parse bad toctou root");
+        let err_toctou = check_os_node(&bad_toctou_prog, &root_rule, derived.catalog())
+            .expect_err("TOCTOU io_buf write MUST fail closed via derived catalog");
+        assert_eq!(err_toctou.code(), E_OS_PERMIT_REQUEST_MISMATCH);
     }
 
     /// Positive E2E #1 (Wide-Frame Boundary Linked Caller: `frame_bytes >= 136`, executing BOTH

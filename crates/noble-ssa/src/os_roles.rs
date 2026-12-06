@@ -409,6 +409,86 @@ impl ProtectedRegionSpec {
     }
 }
 
+/// Static invariant required on an 8-byte little-endian mailbox word in a buffer argument
+/// at an authority `call_sw` site in order for that call to produce an affine permit.
+///
+/// For example, binding `io_buf[16] == 5` (BLK scheme) and `io_buf[24] in [1..=2]` (non-zero
+/// BLK read/write rights mask) at `os_cap_arena_exec(..., op=2 CHECK, ...)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MailboxWordInvariant {
+    /// Buffer argument index passed to the authority `call_sw`.
+    pub arg_idx: usize,
+    /// Byte offset inside that buffer argument (must cover `[byte_offset..byte_offset+8)`).
+    pub byte_offset: u64,
+    /// Inclusive minimum allowed unsigned 64-bit value of the stored u64 word.
+    pub min_val: u64,
+    /// Inclusive maximum allowed unsigned 64-bit value of the stored u64 word.
+    pub max_val: u64,
+}
+
+impl MailboxWordInvariant {
+    pub const fn exact(arg_idx: usize, byte_offset: u64, expected_val: u64) -> Self {
+        Self {
+            arg_idx,
+            byte_offset,
+            min_val: expected_val,
+            max_val: expected_val,
+        }
+    }
+
+    pub const fn in_range(arg_idx: usize, byte_offset: u64, min_val: u64, max_val: u64) -> Self {
+        Self {
+            arg_idx,
+            byte_offset,
+            min_val,
+            max_val,
+        }
+    }
+
+    fn validate(&self, arity: usize, param_kinds: &[ParamContractKind]) -> Result<(), OsTypeError> {
+        let Self {
+            arg_idx,
+            byte_offset,
+            min_val,
+            max_val,
+        } = *self;
+        if arg_idx >= arity {
+            return Err(OsTypeError::InvalidRoleRule(format!(
+                "MailboxWordInvariant arg_idx {arg_idx} >= arity {arity}"
+            )));
+        }
+        if min_val > max_val {
+            return Err(OsTypeError::InvalidRoleRule(format!(
+                "MailboxWordInvariant min_val {min_val} > max_val {max_val}"
+            )));
+        }
+        let end = u128::from(byte_offset) + 8u128;
+        match param_kinds.get(arg_idx) {
+            Some(
+                ParamContractKind::ReadableBuffer { byte_len }
+                | ParamContractKind::WritableBuffer { byte_len },
+            ) if end <= u128::from(*byte_len) => Ok(()),
+            _ => Err(OsTypeError::InvalidRoleRule(format!(
+                "MailboxWordInvariant arg_idx {arg_idx} must be a Readable/WritableBuffer covering [{byte_offset}..{end})"
+            ))),
+        }
+    }
+
+    fn encode_canonical(&self, out: &mut Vec<u8>) -> Result<(), OsTypeError> {
+        let Self {
+            arg_idx,
+            byte_offset,
+            min_val,
+            max_val,
+        } = *self;
+        push_len_u32(arg_idx, "mailbox_const.arg_idx", out)?;
+        out.extend_from_slice(&byte_offset.to_le_bytes());
+        out.extend_from_slice(&min_val.to_le_bytes());
+        out.extend_from_slice(&max_val.to_le_bytes());
+        Ok(())
+    }
+}
+
 /// How an authority `call_sw` delivers an affine permit and its success status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermitProductionSpec {
@@ -420,6 +500,13 @@ pub enum PermitProductionSpec {
         authority_id: String,
         permit_kind: PermitKind,
         success_pred: SuccessPredicate,
+        /// Optional `(arg_idx, expected_const)` operation-selector guard: when `Some`, this
+        /// authority call produces a permit ONLY when argument `arg_idx` at the call site is
+        /// statically proven equal to `expected_const` (e.g. `(2, 2)` for `OP_CAP_CHECK`).
+        required_op_const: Option<(usize, i64)>,
+        /// Static invariants required on 8-byte little-endian mailbox words in buffer arguments
+        /// at the call site in order to mint a permit (e.g. `scheme == 5`, `rights in 1..=2`).
+        required_mailbox_consts: Vec<MailboxWordInvariant>,
         bound_request_arg_indices: Vec<usize>,
     },
     /// Return value carries status checked by `success_pred`, while the affine permit word is
@@ -430,6 +517,13 @@ pub enum PermitProductionSpec {
         success_pred: SuccessPredicate,
         io_arg_idx: usize,
         byte_offset: u64,
+        /// Optional `(arg_idx, expected_const)` operation-selector guard: when `Some`, this
+        /// authority call produces a permit ONLY when argument `arg_idx` at the call site is
+        /// statically proven equal to `expected_const`.
+        required_op_const: Option<(usize, i64)>,
+        /// Static invariants required on 8-byte little-endian mailbox words in buffer arguments
+        /// at the call site in order to mint a permit.
+        required_mailbox_consts: Vec<MailboxWordInvariant>,
         bound_request_arg_indices: Vec<usize>,
     },
 }
@@ -442,6 +536,8 @@ impl PermitProductionSpec {
                 authority_id,
                 permit_kind,
                 success_pred: _,
+                required_op_const,
+                required_mailbox_consts,
                 bound_request_arg_indices,
             } => {
                 if authority_id.trim().is_empty() {
@@ -451,6 +547,21 @@ impl PermitProductionSpec {
                 }
                 let mut sink_buf = Vec::new();
                 permit_kind.encode_canonical(&mut sink_buf)?;
+                if let Some((op_arg_idx, _)) = required_op_const {
+                    if *op_arg_idx >= arity {
+                        return Err(OsTypeError::InvalidRoleRule(format!(
+                            "PermitProductionSpec required_op_const arg_idx {op_arg_idx} >= arity {arity}"
+                        )));
+                    }
+                    if !matches!(param_kinds.get(*op_arg_idx), Some(ParamContractKind::Scalar)) {
+                        return Err(OsTypeError::InvalidRoleRule(format!(
+                            "PermitProductionSpec required_op_const arg_idx {op_arg_idx} must be Scalar"
+                        )));
+                    }
+                }
+                for inv in required_mailbox_consts {
+                    inv.validate(arity, param_kinds)?;
+                }
                 for &idx in bound_request_arg_indices {
                     if idx >= arity {
                         return Err(OsTypeError::InvalidRoleRule(format!(
@@ -466,6 +577,8 @@ impl PermitProductionSpec {
                 success_pred: _,
                 io_arg_idx,
                 byte_offset,
+                required_op_const,
+                required_mailbox_consts,
                 bound_request_arg_indices,
             } => {
                 if authority_id.trim().is_empty() {
@@ -490,6 +603,21 @@ impl PermitProductionSpec {
                         )));
                     }
                 }
+                if let Some((op_arg_idx, _)) = required_op_const {
+                    if *op_arg_idx >= arity {
+                        return Err(OsTypeError::InvalidRoleRule(format!(
+                            "PermitProductionSpec required_op_const arg_idx {op_arg_idx} >= arity {arity}"
+                        )));
+                    }
+                    if !matches!(param_kinds.get(*op_arg_idx), Some(ParamContractKind::Scalar)) {
+                        return Err(OsTypeError::InvalidRoleRule(format!(
+                            "PermitProductionSpec required_op_const arg_idx {op_arg_idx} must be Scalar"
+                        )));
+                    }
+                }
+                for inv in required_mailbox_consts {
+                    inv.validate(arity, param_kinds)?;
+                }
                 for &idx in bound_request_arg_indices {
                     if idx >= arity {
                         return Err(OsTypeError::InvalidRoleRule(format!(
@@ -509,12 +637,30 @@ impl PermitProductionSpec {
                 authority_id,
                 permit_kind,
                 success_pred,
+                required_op_const,
+                required_mailbox_consts,
                 bound_request_arg_indices,
             } => {
                 out.push(1);
                 push_str_canonical(authority_id, "authority_id", out)?;
                 permit_kind.encode_canonical(out)?;
                 out.push(success_pred.canonical_tag());
+                match required_op_const {
+                    None => out.push(0),
+                    Some((arg_idx, expected_val)) => {
+                        out.push(1);
+                        push_len_u32(*arg_idx, "required_op_const.arg_idx", out)?;
+                        out.extend_from_slice(&expected_val.to_le_bytes());
+                    }
+                }
+                push_len_u32(
+                    required_mailbox_consts.len(),
+                    "required_mailbox_consts",
+                    out,
+                )?;
+                for inv in required_mailbox_consts {
+                    inv.encode_canonical(out)?;
+                }
                 push_len_u32(bound_request_arg_indices.len(), "bound_req", out)?;
                 for &idx in bound_request_arg_indices {
                     push_len_u32(idx, "bound_req.idx", out)?;
@@ -526,6 +672,8 @@ impl PermitProductionSpec {
                 success_pred,
                 io_arg_idx,
                 byte_offset,
+                required_op_const,
+                required_mailbox_consts,
                 bound_request_arg_indices,
             } => {
                 out.push(2);
@@ -534,6 +682,22 @@ impl PermitProductionSpec {
                 out.push(success_pred.canonical_tag());
                 push_len_u32(*io_arg_idx, "io_arg_idx", out)?;
                 out.extend_from_slice(&byte_offset.to_le_bytes());
+                match required_op_const {
+                    None => out.push(0),
+                    Some((arg_idx, expected_val)) => {
+                        out.push(1);
+                        push_len_u32(*arg_idx, "required_op_const.arg_idx", out)?;
+                        out.extend_from_slice(&expected_val.to_le_bytes());
+                    }
+                }
+                push_len_u32(
+                    required_mailbox_consts.len(),
+                    "required_mailbox_consts",
+                    out,
+                )?;
+                for inv in required_mailbox_consts {
+                    inv.encode_canonical(out)?;
+                }
                 push_len_u32(bound_request_arg_indices.len(), "bound_req", out)?;
                 for &idx in bound_request_arg_indices {
                     push_len_u32(idx, "bound_req.idx", out)?;
@@ -1648,6 +1812,19 @@ struct FlowEnv {
     permit_states: BTreeMap<u64, PermitLifecycle>,
     buffer_epochs: BTreeMap<u32, u64>,
     mailbox_permits: Vec<MailboxPermitEntry>,
+    /// Sound static value ranges of 8-byte little-endian mailbox words written via
+    /// `buf.store.u64` at exact `(base_id, abs_byte_offset)`. Invalidated on any overlapping
+    /// store or writable callee invocation.
+    mailbox_word_ranges: BTreeMap<(u32, u64), U64Range>,
+}
+
+struct StoreOp {
+    rc: MemRegionClass,
+    width: StoreWidth,
+    is_be: bool,
+    base: usize,
+    idx: usize,
+    val: usize,
 }
 
 struct WorldArenaLayout {
@@ -1728,10 +1905,19 @@ impl<'a> CheckContext<'a> {
             let m_hi = m_lo + 8u128;
             write_hi <= m_lo || m_hi <= write_lo
         });
+        env.mailbox_word_ranges.retain(|&(b, off), _| {
+            if b != base_id {
+                return true;
+            }
+            let m_lo = u128::from(off);
+            let m_hi = m_lo + 8u128;
+            write_hi <= m_lo || m_hi <= write_lo
+        });
     }
 
     fn invalidate_all_mailbox_for_base(env: &mut FlowEnv, base_id: u32) {
         env.mailbox_permits.retain(|m| m.base_id != base_id);
+        env.mailbox_word_ranges.retain(|&(b, _), _| b != base_id);
     }
 
     fn record_checked_access(&mut self) {
@@ -1839,11 +2025,20 @@ impl<'a> CheckContext<'a> {
             .cloned()
             .collect();
 
+        // Mailbox word static invariant survives a join ONLY if written on both branches.
+        let mut mailbox_word_ranges = BTreeMap::new();
+        for (&key, &ra) in &a.mailbox_word_ranges {
+            if let Some(&rb) = b.mailbox_word_ranges.get(&key) {
+                mailbox_word_ranges.insert(key, ra.join(rb));
+            }
+        }
+
         let mut joined = FlowEnv {
             slots,
             permit_states,
             buffer_epochs,
             mailbox_permits,
+            mailbox_word_ranges,
         };
         self.sync_permit_slot_flags(&mut joined);
         joined
@@ -1892,14 +2087,34 @@ impl<'a> CheckContext<'a> {
                 base,
                 idx,
                 val,
-            }
-            | StoreWorldStmt::StoreBE {
+            } => self.check_store(
+                StoreOp {
+                    rc: *rc,
+                    width: *width,
+                    is_be: false,
+                    base: *base,
+                    idx: *idx,
+                    val: *val,
+                },
+                env,
+            ),
+            StoreWorldStmt::StoreBE {
                 rc,
                 width,
                 base,
                 idx,
                 val,
-            } => self.check_store(*rc, *width, *base, *idx, *val, env),
+            } => self.check_store(
+                StoreOp {
+                    rc: *rc,
+                    width: *width,
+                    is_be: true,
+                    base: *base,
+                    idx: *idx,
+                    val: *val,
+                },
+                env,
+            ),
             StoreWorldStmt::Call {
                 dst,
                 callee_idx,
@@ -2513,27 +2728,35 @@ impl<'a> CheckContext<'a> {
         Ok(())
     }
 
-    fn check_store(
-        &mut self,
-        rc: MemRegionClass,
-        width: StoreWidth,
-        base: usize,
-        idx: usize,
-        val: usize,
-        env: &mut FlowEnv,
-    ) -> Result<(), OsTypeError> {
+    fn check_store(&mut self, op: StoreOp, env: &mut FlowEnv) -> Result<(), OsTypeError> {
+        let StoreOp {
+            rc,
+            width,
+            is_be,
+            base,
+            idx,
+            val,
+        } = op;
         // POD-only store invariant (`AGENTS.md §2 #4`): NEVER store raw pointers, opaque handles,
         // or affine permits into memory!
-        if !matches!(env.slots[val].prov, ValueProvenance::Scalar { .. }) {
-            return Err(OsTypeError::ProvenanceViolation(format!(
-                "POD-only store invariant violated: storing non-Scalar provenance ({:?}) into memory is forbidden",
-                env.slots[val].prov
-            )));
-        }
+        let scalar_range = match env.slots[val].prov {
+            ValueProvenance::Scalar { range } => range,
+            ref other => {
+                return Err(OsTypeError::ProvenanceViolation(format!(
+                    "POD-only store invariant violated: storing non-Scalar provenance ({other:?}) into memory is forbidden"
+                )));
+            }
+        };
         let width_bytes = width.byte_len() as u64;
         let (base_id, lo, hi) = self.check_mem_access(rc, width_bytes, base, idx, true, env)?;
         self.bump_buffer_epoch(env, base_id);
         Self::invalidate_mailbox_overlap(env, base_id, lo, hi);
+        if !is_be && width == StoreWidth::U64 && lo + 8 == hi {
+            if let Ok(lo64) = u64::try_from(lo) {
+                env.mailbox_word_ranges
+                    .insert((base_id, lo64), scalar_range);
+            }
+        }
         Ok(())
     }
 
@@ -2808,6 +3031,38 @@ impl<'a> CheckContext<'a> {
             )?;
         }
 
+        // 3b. Evaluate operation-specific & static mailbox permit production guards on the
+        //     PRE-CALL environment (BEFORE step 4 invalidates writable buffer mailbox words!).
+        //     If a guard does NOT hold (e.g., op = MINT/ATTENUATE/REVOKE or non-constant op, or
+        //     wrong/missing mailbox scheme/rights), this call executes normally as a plain Scalar
+        //     and produces NO affine permit!
+        let permit_guards_satisfied = match &contract.produces_permit {
+            PermitProductionSpec::None => false,
+            PermitProductionSpec::ReturnValue {
+                authority_id: _,
+                permit_kind: _,
+                success_pred: _,
+                required_op_const,
+                required_mailbox_consts,
+                bound_request_arg_indices: _,
+            }
+            | PermitProductionSpec::ReturnAndMailboxWord {
+                authority_id: _,
+                permit_kind: _,
+                success_pred: _,
+                io_arg_idx: _,
+                byte_offset: _,
+                required_op_const,
+                required_mailbox_consts,
+                bound_request_arg_indices: _,
+            } => check_permit_production_guards(
+                args,
+                *required_op_const,
+                required_mailbox_consts,
+                env,
+            ),
+        };
+
         // 4. Mutate buffer epochs & invalidate overwritten mailbox permits for writable args.
         for &(_, base_id, is_writable, lo, hi) in &views {
             if is_writable {
@@ -2818,26 +3073,45 @@ impl<'a> CheckContext<'a> {
 
         // 5. Capture post-call request bindings so any subsequent mutation by the caller before
         //    the protected sink commit is caught fail-closed as E_OS_PERMIT_REQUEST_MISMATCH!
-        let captured_request_bindings = match &contract.produces_permit {
-            PermitProductionSpec::None => Vec::new(),
-            PermitProductionSpec::ReturnValue {
-                authority_id: _,
-                permit_kind: _,
-                success_pred: _,
-                bound_request_arg_indices,
+        let captured_request_bindings = if permit_guards_satisfied {
+            match &contract.produces_permit {
+                PermitProductionSpec::None => Vec::new(),
+                PermitProductionSpec::ReturnValue {
+                    authority_id: _,
+                    permit_kind: _,
+                    success_pred: _,
+                    required_op_const: _,
+                    required_mailbox_consts: _,
+                    bound_request_arg_indices,
+                }
+                | PermitProductionSpec::ReturnAndMailboxWord {
+                    authority_id: _,
+                    permit_kind: _,
+                    success_pred: _,
+                    io_arg_idx: _,
+                    byte_offset: _,
+                    required_op_const: _,
+                    required_mailbox_consts: _,
+                    bound_request_arg_indices,
+                } => capture_request_bindings(args, bound_request_arg_indices, env),
             }
-            | PermitProductionSpec::ReturnAndMailboxWord {
-                authority_id: _,
-                permit_kind: _,
-                success_pred: _,
-                io_arg_idx: _,
-                byte_offset: _,
-                bound_request_arg_indices,
-            } => capture_request_bindings(args, bound_request_arg_indices, env),
+        } else {
+            Vec::new()
         };
 
         // 6. Produce return provenance (plain Scalar or fresh unchecked Affine Permit!).
         let vid = self.fresh_value_id();
+        if !permit_guards_satisfied {
+            env.slots[dst] = SlotState {
+                prov: ValueProvenance::Scalar {
+                    range: U64Range::TOP,
+                },
+                value_id: vid,
+                status_of_permit: None,
+                cond_fact: None,
+            };
+            return Ok(());
+        }
         match &contract.produces_permit {
             PermitProductionSpec::None => {
                 env.slots[dst] = SlotState {
@@ -2853,6 +3127,8 @@ impl<'a> CheckContext<'a> {
                 authority_id,
                 permit_kind,
                 success_pred,
+                required_op_const: _,
+                required_mailbox_consts: _,
                 bound_request_arg_indices: _,
             } => {
                 let pid = self.fresh_permit_id();
@@ -2888,6 +3164,8 @@ impl<'a> CheckContext<'a> {
                 success_pred,
                 io_arg_idx,
                 byte_offset,
+                required_op_const: _,
+                required_mailbox_consts: _,
                 bound_request_arg_indices: _,
             } => {
                 let io_slot = args[*io_arg_idx];
@@ -3033,10 +3311,18 @@ impl<'a> CheckContext<'a> {
 
         // Verify bound request operands (defeats checking object A / committing object B and
         // TOCTOU mutation of request buffer between authority check and sink commit!).
+        // Fail closed with NO empty-slice escape hatch: if the permit binds request operands,
+        // the consumer MUST also bind matching request operands!
         let meta = self.permit_meta.get(&permit_id).ok_or_else(|| {
             OsTypeError::ForgedPermit(format!("missing metadata for permit #{permit_id}"))
         })?;
-        if !spec.bound_request_arg_indices.is_empty() {
+        if !meta.bound_requests.is_empty() || !spec.bound_request_arg_indices.is_empty() {
+            if spec.bound_request_arg_indices.is_empty() {
+                return Err(OsTypeError::PermitRequestMismatch(format!(
+                    "protected sink `{sink_label}` declares empty bound_request_arg_indices, but permit #{permit_id} from authority `{authority_id}` binds {} request operand(s)",
+                    meta.bound_requests.len()
+                )));
+            }
             let current_bindings =
                 capture_request_bindings(args, &spec.bound_request_arg_indices, env);
             if current_bindings.len() != meta.bound_requests.len() {
@@ -3185,12 +3471,20 @@ impl<'a> CheckContext<'a> {
                         next_s.cond_fact = None;
                     }
                 }
+                for (key, next_r) in &mut next_entry.mailbox_word_ranges {
+                    if let Some(&prev_r) = cur_entry.mailbox_word_ranges.get(key) {
+                        if prev_r != *next_r {
+                            *next_r = U64Range::widen(prev_r, *next_r);
+                        }
+                    }
+                }
             }
             let same_provs = cur_entry
                 .slots
                 .iter()
                 .zip(next_entry.slots.iter())
-                .all(|(a, b)| a.prov == b.prov);
+                .all(|(a, b)| a.prov == b.prov)
+                && cur_entry.mailbox_word_ranges == next_entry.mailbox_word_ranges;
             cur_entry = next_entry;
             if same_provs {
                 break;
@@ -3611,6 +3905,68 @@ fn check_pairwise_view_disjointness(
         }
     }
     Ok(())
+}
+
+fn check_permit_production_guards(
+    args: &[usize],
+    required_op_const: Option<(usize, i64)>,
+    required_mailbox_consts: &[MailboxWordInvariant],
+    env: &FlowEnv,
+) -> bool {
+    if let Some((op_arg_idx, expected_val)) = required_op_const {
+        let Some(&op_slot) = args.get(op_arg_idx) else {
+            return false;
+        };
+        let expected_u64 = expected_val as u64;
+        match &env.slots[op_slot].prov {
+            ValueProvenance::Scalar { range } if range.as_exact() == Some(expected_u64) => {}
+            _ => return false,
+        }
+    }
+    for inv in required_mailbox_consts {
+        let MailboxWordInvariant {
+            arg_idx,
+            byte_offset,
+            min_val,
+            max_val,
+        } = *inv;
+        let Some(&buf_slot) = args.get(arg_idx) else {
+            return false;
+        };
+        let Some((base_id, abs_off)) = (match &env.slots[buf_slot].prov {
+            ValueProvenance::ScratchPtr {
+                base_id,
+                writable: _,
+                slice_start: _,
+                slice_end,
+                offset_range,
+            } => {
+                let Some(base_off) = offset_range.as_exact() else {
+                    return false;
+                };
+                let Some(abs_off) = base_off.checked_add(byte_offset) else {
+                    return false;
+                };
+                let Some(abs_end) = abs_off.checked_add(8) else {
+                    return false;
+                };
+                if abs_end > *slice_end {
+                    return false;
+                }
+                Some((*base_id, abs_off))
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(actual) = env.mailbox_word_ranges.get(&(base_id, abs_off)) else {
+            return false;
+        };
+        if actual.lo < min_val || actual.hi > max_val {
+            return false;
+        }
+    }
+    true
 }
 
 fn capture_request_bindings(
@@ -4150,6 +4506,7 @@ pub fn check_os_node(
         permit_states: BTreeMap::new(),
         buffer_epochs: initial_epochs,
         mailbox_permits: Vec::new(),
+        mailbox_word_ranges: BTreeMap::new(),
     };
 
     let mut ctx = CheckContext {
@@ -4368,6 +4725,8 @@ fn gpu_auth_check(buf.u8 %cap_tbl, buf.u8 %req_io, %surf_id: i64, %rights: i64) 
                 authority_id: "gpu_cap_authority".to_string(),
                 permit_kind: PermitKind::DrawPermit,
                 success_pred: SuccessPredicate::ReturnEqZero,
+                required_op_const: None,
+                required_mailbox_consts: Vec::new(),
                 bound_request_arg_indices: vec![1, 2],
             },
             consumes_permit: None,
@@ -4642,6 +5001,8 @@ fn pddb_seal_auth(buf.u8 %keys, buf.u8 %io, %epoch: i64, %rec_id: i64) -> i64 {
                         success_pred: SuccessPredicate::ReturnEqZero,
                         io_arg_idx: 1,
                         byte_offset: 32,
+                        required_op_const: None,
+                        required_mailbox_consts: Vec::new(),
                         bound_request_arg_indices: vec![2, 3],
                     },
                     consumes_permit: None,
@@ -5544,6 +5905,8 @@ fn nvme_credit_auth(buf.u8 %ring, buf.u8 %io, %qid: i64, %n: i64) -> i64 {
                         authority_id: "nvme_credit_authority".to_string(),
                         permit_kind: PermitKind::CreditToken,
                         success_pred: SuccessPredicate::ReturnEqZero,
+                        required_op_const: None,
+                        required_mailbox_consts: Vec::new(),
                         bound_request_arg_indices: vec![1, 2],
                     },
                     consumes_permit: None,
@@ -5801,5 +6164,555 @@ fn bad_root_snoop(buf.u8 %world, %op: i64) -> i64 {
         let err_broot = check_os_node(&p_broot, &broot_rule, &catalog)
             .expect_err("Root directly reading protected WorldArena subregion MUST fail closed");
         assert_eq!(err_broot.code(), E_OS_PROTECTED_REGION_ACCESS_FORBIDDEN);
+    }
+
+    // ------------------------------------------------------------------------
+    // Step 2: Operation-Specific Permit Guard (`required_op_const`), Static
+    // Mailbox Invariants (`required_mailbox_consts`), and Non-Empty Request
+    // Binding (Eliminating the Empty-Slice Escape Hatch + IO-Buf TOCTOU)
+    // ------------------------------------------------------------------------
+
+    fn build_step2_cap_and_nvme_catalog(
+        sink_bound_request_arg_indices: Vec<usize>,
+    ) -> (
+        ExactImportCatalog,
+        SwImportId,
+        SwImportId,
+        ProtectedRegionSpec,
+        ProtectedRegionSpec,
+    ) {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let cap_spec = ProtectedRegionSpec {
+            region_id: "cap_arena".to_string(),
+            authority_id: "cap_arena_authority".to_string(),
+            byte_len: 2048,
+            writable: true,
+        };
+        let nvme_spec = ProtectedRegionSpec {
+            region_id: "nvme_state".to_string(),
+            authority_id: "nvme_queue_authority".to_string(),
+            byte_len: 4096,
+            writable: true,
+        };
+
+        let cap_src = r#"
+@pre writable_const 0 2048
+@pre writable_const 1 128
+fn cap_arena_mock(buf.u8 %arena, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %w = buf.load.u64 %arena, %c0
+  %sch = buf.load.u64 %io, 16
+  %eq = i64.eq %op, 2
+  let mut %ret = -30
+  if %eq {
+    %ok = i64.eq %sch, 5
+    if %ok {
+      %ret = copy %c0
+    } else {
+    }
+  } else {
+    %ret = copy %c0
+  }
+  ret %ret
+}
+"#;
+        let cap_prog = parse_store_world_ssa(cap_src, &reg).expect("parse cap_arena_mock");
+        let cap_contract = PortableSwContract {
+            spec_id: test_spec_id("spec:cap_arena_op2_blk/v1"),
+            contract_name: "os_cap_arena_blk_check".to_string(),
+            arity: 4,
+            param_kinds: vec![
+                ParamContractKind::ProtectedRegion(cap_spec.clone()),
+                ParamContractKind::WritableBuffer { byte_len: 128 },
+                ParamContractKind::Scalar,
+                ParamContractKind::Scalar,
+            ],
+            entry_pre: cap_prog.entry_pre().clone(),
+            produces_permit: PermitProductionSpec::ReturnValue {
+                authority_id: "cap_arena_authority".to_string(),
+                permit_kind: PermitKind::CapabilityGrant,
+                success_pred: SuccessPredicate::ReturnEqZero,
+                required_op_const: Some((2, 2)),
+                required_mailbox_consts: vec![
+                    MailboxWordInvariant::exact(1, 16, 5),
+                    MailboxWordInvariant::in_range(1, 24, 1, 2),
+                ],
+                bound_request_arg_indices: vec![1],
+            },
+            consumes_permit: None,
+        };
+        let cap_effects = OwnedEffectSet {
+            owned_regions: vec![cap_spec.clone()],
+            allows_mmio_volatile: false,
+            exported_permits: vec![PermitKind::CapabilityGrant],
+            consumed_permits: Vec::new(),
+            required_authorities: vec!["cap_arena_authority".to_string()],
+        };
+
+        let mut catalog = ExactImportCatalog::new();
+        let cap_id = catalog
+            .register("os_cap_arena_exec", &cap_prog, cap_contract, cap_effects)
+            .expect("register cap_arena_mock");
+
+        let nvme_src = r#"
+@pre writable_const 0 4096
+@pre writable_const 1 128
+fn nvme_queue_mock(buf.u8 %state, buf.u8 %io, %sub_op: i64, %permit: i64) -> i64 {
+  %c0 = const 0
+  %cur = buf.load.u64 %state, %c0
+  %next = i64.add %cur, 1
+  buf.store.u64 %state, %c0, %next
+  buf.store.u64 %io, 112, %next
+  ret %c0
+}
+"#;
+        let nvme_prog = parse_store_world_ssa(nvme_src, &reg).expect("parse nvme_queue_mock");
+        let nvme_contract = PortableSwContract {
+            spec_id: test_spec_id("spec:nvme_queue_permit_sink/v1"),
+            contract_name: "os_nvme_queue_exec".to_string(),
+            arity: 4,
+            param_kinds: vec![
+                ParamContractKind::ProtectedRegion(nvme_spec.clone()),
+                ParamContractKind::WritableBuffer { byte_len: 128 },
+                ParamContractKind::Scalar,
+                ParamContractKind::AffinePermit {
+                    kind: PermitKind::CapabilityGrant,
+                },
+            ],
+            entry_pre: nvme_prog.entry_pre().clone(),
+            produces_permit: PermitProductionSpec::None,
+            consumes_permit: Some(PermitConsumptionSpec {
+                permit_arg_idx: 3,
+                required_kind: PermitKind::CapabilityGrant,
+                required_authority_id: "cap_arena_authority".to_string(),
+                required_authority_import_id: Some(cap_id),
+                bound_request_arg_indices: sink_bound_request_arg_indices,
+            }),
+        };
+        let nvme_effects = OwnedEffectSet {
+            owned_regions: vec![nvme_spec.clone()],
+            allows_mmio_volatile: false,
+            exported_permits: Vec::new(),
+            consumed_permits: vec![PermitKind::CapabilityGrant],
+            required_authorities: vec!["cap_arena_authority".to_string()],
+        };
+        let nvme_id = catalog
+            .register("os_nvme_queue_exec", &nvme_prog, nvme_contract, nvme_effects)
+            .expect("register nvme_queue_mock");
+
+        (catalog, cap_id, nvme_id, cap_spec, nvme_spec)
+    }
+
+    fn step2_root_rule(
+        cap_id: SwImportId,
+        nvme_id: SwImportId,
+        cap_spec: ProtectedRegionSpec,
+        nvme_spec: ProtectedRegionSpec,
+    ) -> ProfileNodeRule {
+        ProfileNodeRule {
+            node_name: "os_step_root_nvme_auth_exec".to_string(),
+            role: NodeRole::Root {
+                entry_event_dispatch: EventDispatchSpec {
+                    event_arg_idx: 2,
+                    required_event_ids: vec![0, 3],
+                },
+                allowed_imports: vec![cap_id, nvme_id],
+                required_services: vec![cap_id, nvme_id],
+            },
+            param_roles: vec![
+                ParamRole::WorldArena {
+                    len_bytes: 16384,
+                    subregions: vec![
+                        ArenaSubregion {
+                            start_offset: 0,
+                            len_bytes: 2048,
+                            kind: ArenaSubregionKind::Protected(cap_spec),
+                        },
+                        ArenaSubregion {
+                            start_offset: 8192,
+                            len_bytes: 4096,
+                            kind: ArenaSubregionKind::Protected(nvme_spec),
+                        },
+                    ],
+                },
+                ParamRole::ScratchBuffer {
+                    len_bytes: 128,
+                    writable: true,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+                ParamRole::Scalar {
+                    min: 0,
+                    max: u64::MAX,
+                },
+            ],
+            allow_pure_builtins: false,
+        }
+    }
+
+    #[test]
+    fn positive_step2_op2_check_mailbox_invariants_and_io_buf_binding_passes() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let (catalog, cap_id, nvme_id, cap_spec, nvme_spec) =
+            build_step2_cap_and_nvme_catalog(vec![1]);
+        let rule = step2_root_rule(cap_id, nvme_id, cap_spec, nvme_spec);
+
+        // event=0 calls op=1 (MINT, produces NO permit — allowed for cap management),
+        // event=3 stores scheme=5 and rights in {1, 2}, calls op=2 (CHECK), checks rc==0,
+        // and passes unmodified %io + permit to nvme_queue_mock!
+        let root_src = format!(
+            r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {{
+  %p_cap = i64.add %world, 0
+  %p_nvme = i64.add %world, 8192
+  let mut %ret = -2
+  %is_ev0 = i64.eq %event, 0
+  if %is_ev0 {{
+    %mint_rc = call_sw @os_cap_arena_exec#{cap_id}(%p_cap, %io, 1, 0)
+    %ret = copy %mint_rc
+  }} else {{
+    %is_ev3 = i64.eq %event, 3
+    if %is_ev3 {{
+      %opcode = buf.load.u64 %io, 32
+      let mut %req_right = 1
+      %is_wr = i64.eq %opcode, 1
+      if %is_wr {{
+        %req_right = 2
+      }} else {{
+      }}
+      buf.store.u64 %io, 16, 5
+      buf.store.u64 %io, 24, %req_right
+      %permit = call_sw @os_cap_arena_exec#{cap_id}(%p_cap, %io, 2, 0)
+      %ok = i64.eq %permit, 0
+      if %ok {{
+        %ret = call_sw @os_nvme_queue_exec#{nvme_id}(%p_nvme, %io, 1, %permit)
+      }} else {{
+        %ret = copy %permit
+      }}
+    }} else {{
+    }}
+  }}
+  ret %ret
+}}
+"#
+        );
+        let prog = parse_store_world_ssa_with_exact_imports(&root_src, &reg, &catalog)
+            .expect("parse valid step2 root");
+        let checked = check_os_node(&prog, &rule, &catalog)
+            .expect("valid op=2 CHECK with scheme=5, rights in 1..=2, unmodified io_buf MUST pass");
+        assert_eq!(checked.role_kind(), CheckedNodeRoleKind::Root);
+        assert_eq!(checked.consumed_permits().len(), 1);
+        assert_eq!(
+            checked.consumed_permits()[0].kind(),
+            &PermitKind::CapabilityGrant
+        );
+    }
+
+    #[test]
+    fn negative_step2_forged_permit_via_mint_attenuate_revoke_nonconst_op_and_bad_mailbox_rejected()
+    {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let (catalog, cap_id, nvme_id, cap_spec, nvme_spec) =
+            build_step2_cap_and_nvme_catalog(vec![1]);
+        let rule = step2_root_rule(cap_id, nvme_id, cap_spec, nvme_spec);
+
+        // 1. Forging permit via MINT(1), ATTENUATE(3), REVOKE(4) MUST fail with E_OS_FORGED_PERMIT!
+        for (op_name, op_val) in [("mint", 1i64), ("attenuate", 3i64), ("revoke", 4i64)] {
+            let src = format!(
+                r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn forge_via_{op_name}(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {{
+  %p_cap = i64.add %world, 0
+  %p_nvme = i64.add %world, 8192
+  let mut %ret = -2
+  %is_ev0 = i64.eq %event, 0
+  if %is_ev0 {{
+    %ret = 0
+  }} else {{
+    %is_ev3 = i64.eq %event, 3
+    if %is_ev3 {{
+      buf.store.u64 %io, 16, 5
+      buf.store.u64 %io, 24, 2
+      %fake_permit = call_sw @os_cap_arena_exec#{cap_id}(%p_cap, %io, {op_val}, 0)
+      %ok = i64.eq %fake_permit, 0
+      if %ok {{
+        %ret = call_sw @os_nvme_queue_exec#{nvme_id}(%p_nvme, %io, 1, %fake_permit)
+      }} else {{
+      }}
+    }} else {{
+    }}
+  }}
+  ret %ret
+}}
+"#
+            );
+            let prog = parse_store_world_ssa_with_exact_imports(&src, &reg, &catalog)
+                .expect("parse forge_via_op");
+            let err = check_os_node(&prog, &rule, &catalog).expect_err(&format!(
+                "forging permit via {op_name} (op={op_val}) MUST fail closed"
+            ));
+            assert_eq!(
+                err.code(),
+                E_OS_FORGED_PERMIT,
+                "{op_name} must fail with E_OS_FORGED_PERMIT, got {err}"
+            );
+        }
+
+        // 2. Non-constant `op` (`%arg` parameter passed as op) -> E_OS_FORGED_PERMIT!
+        let nonconst_src = format!(
+            r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn forge_nonconst_op(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {{
+  %p_cap = i64.add %world, 0
+  %p_nvme = i64.add %world, 8192
+  let mut %ret = -2
+  %is_ev0 = i64.eq %event, 0
+  if %is_ev0 {{
+    %ret = 0
+  }} else {{
+    %is_ev3 = i64.eq %event, 3
+    if %is_ev3 {{
+      buf.store.u64 %io, 16, 5
+      buf.store.u64 %io, 24, 2
+      %fake_permit = call_sw @os_cap_arena_exec#{cap_id}(%p_cap, %io, %arg, 0)
+      %ok = i64.eq %fake_permit, 0
+      if %ok {{
+        %ret = call_sw @os_nvme_queue_exec#{nvme_id}(%p_nvme, %io, 1, %fake_permit)
+      }} else {{
+      }}
+    }} else {{
+    }}
+  }}
+  ret %ret
+}}
+"#
+        );
+        let p_nonconst = parse_store_world_ssa_with_exact_imports(&nonconst_src, &reg, &catalog)
+            .expect("parse nonconst_op");
+        let err_nonconst = check_os_node(&p_nonconst, &rule, &catalog)
+            .expect_err("non-constant op MUST NOT produce permit");
+        assert_eq!(err_nonconst.code(), E_OS_FORGED_PERMIT);
+
+        // 3. Wrong mailbox scheme (scheme=1 GPU instead of 5 BLK) -> E_OS_FORGED_PERMIT!
+        let wrong_scheme_src = format!(
+            r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn wrong_mailbox_scheme(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {{
+  %p_cap = i64.add %world, 0
+  %p_nvme = i64.add %world, 8192
+  let mut %ret = -2
+  %is_ev0 = i64.eq %event, 0
+  if %is_ev0 {{
+    %ret = 0
+  }} else {{
+    %is_ev3 = i64.eq %event, 3
+    if %is_ev3 {{
+      buf.store.u64 %io, 16, 1
+      buf.store.u64 %io, 24, 2
+      %fake_permit = call_sw @os_cap_arena_exec#{cap_id}(%p_cap, %io, 2, 0)
+      %ok = i64.eq %fake_permit, 0
+      if %ok {{
+        %ret = call_sw @os_nvme_queue_exec#{nvme_id}(%p_nvme, %io, 1, %fake_permit)
+      }} else {{
+      }}
+    }} else {{
+    }}
+  }}
+  ret %ret
+}}
+"#
+        );
+        let p_wrong_scheme =
+            parse_store_world_ssa_with_exact_imports(&wrong_scheme_src, &reg, &catalog)
+                .expect("parse wrong_scheme");
+        let err_wrong_scheme = check_os_node(&p_wrong_scheme, &rule, &catalog)
+            .expect_err("wrong mailbox scheme MUST NOT produce permit");
+        assert_eq!(err_wrong_scheme.code(), E_OS_FORGED_PERMIT);
+
+        // 4. Invalid mailbox rights (rights=0 outside 1..=2) -> E_OS_FORGED_PERMIT!
+        let zero_rights_src = format!(
+            r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn zero_mailbox_rights(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {{
+  %p_cap = i64.add %world, 0
+  %p_nvme = i64.add %world, 8192
+  let mut %ret = -2
+  %is_ev0 = i64.eq %event, 0
+  if %is_ev0 {{
+    %ret = 0
+  }} else {{
+    %is_ev3 = i64.eq %event, 3
+    if %is_ev3 {{
+      buf.store.u64 %io, 16, 5
+      buf.store.u64 %io, 24, 0
+      %fake_permit = call_sw @os_cap_arena_exec#{cap_id}(%p_cap, %io, 2, 0)
+      %ok = i64.eq %fake_permit, 0
+      if %ok {{
+        %ret = call_sw @os_nvme_queue_exec#{nvme_id}(%p_nvme, %io, 1, %fake_permit)
+      }} else {{
+      }}
+    }} else {{
+    }}
+  }}
+  ret %ret
+}}
+"#
+        );
+        let p_zero_rights =
+            parse_store_world_ssa_with_exact_imports(&zero_rights_src, &reg, &catalog)
+                .expect("parse zero_rights");
+        let err_zero_rights = check_os_node(&p_zero_rights, &rule, &catalog)
+            .expect_err("zero mailbox rights MUST NOT produce permit");
+        assert_eq!(err_zero_rights.code(), E_OS_FORGED_PERMIT);
+
+        // 5. TOCTOU mutation of `io_buf` between op=2 CHECK and sink -> E_OS_PERMIT_REQUEST_MISMATCH!
+        let toctou_src = format!(
+            r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn toctou_io_buf_mutate(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {{
+  %p_cap = i64.add %world, 0
+  %p_nvme = i64.add %world, 8192
+  let mut %ret = -2
+  %is_ev0 = i64.eq %event, 0
+  if %is_ev0 {{
+    %ret = 0
+  }} else {{
+    %is_ev3 = i64.eq %event, 3
+    if %is_ev3 {{
+      buf.store.u64 %io, 16, 5
+      buf.store.u64 %io, 24, 1
+      %permit = call_sw @os_cap_arena_exec#{cap_id}(%p_cap, %io, 2, 0)
+      %ok = i64.eq %permit, 0
+      if %ok {{
+        // Malicious TOCTOU write mutating opcode in io_buf from READ to WRITE after CHECK!
+        buf.store.u64 %io, 32, 1
+        %ret = call_sw @os_nvme_queue_exec#{nvme_id}(%p_nvme, %io, 1, %permit)
+      }} else {{
+      }}
+    }} else {{
+    }}
+  }}
+  ret %ret
+}}
+"#
+        );
+        let p_toctou = parse_store_world_ssa_with_exact_imports(&toctou_src, &reg, &catalog)
+            .expect("parse toctou");
+        let err_toctou = check_os_node(&p_toctou, &rule, &catalog)
+            .expect_err("TOCTOU io_buf write between CHECK and sink MUST fail closed");
+        assert_eq!(err_toctou.code(), E_OS_PERMIT_REQUEST_MISMATCH);
+    }
+
+    #[test]
+    fn negative_step2_empty_consumer_bound_request_arg_indices_escape_hatch_closed() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        // Authority binds arg 1 (`io_buf`), while consumer attempts to pass empty `vec![]`!
+        let (catalog, cap_id, nvme_id, cap_spec, nvme_spec) =
+            build_step2_cap_and_nvme_catalog(Vec::new());
+        let rule = step2_root_rule(cap_id, nvme_id, cap_spec, nvme_spec);
+
+        let src = format!(
+            r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn empty_consumer_binding(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {{
+  %p_cap = i64.add %world, 0
+  %p_nvme = i64.add %world, 8192
+  let mut %ret = -2
+  %is_ev0 = i64.eq %event, 0
+  if %is_ev0 {{
+    %ret = 0
+  }} else {{
+    %is_ev3 = i64.eq %event, 3
+    if %is_ev3 {{
+      buf.store.u64 %io, 16, 5
+      buf.store.u64 %io, 24, 2
+      %permit = call_sw @os_cap_arena_exec#{cap_id}(%p_cap, %io, 2, 0)
+      %ok = i64.eq %permit, 0
+      if %ok {{
+        %ret = call_sw @os_nvme_queue_exec#{nvme_id}(%p_nvme, %io, 1, %permit)
+      }} else {{
+      }}
+    }} else {{
+    }}
+  }}
+  ret %ret
+}}
+"#
+        );
+        let prog = parse_store_world_ssa_with_exact_imports(&src, &reg, &catalog)
+            .expect("parse empty_consumer_binding");
+        let err = check_os_node(&prog, &rule, &catalog).expect_err(
+            "empty consumer bound_request_arg_indices against request-bound permit MUST fail closed",
+        );
+        assert_eq!(err.code(), E_OS_PERMIT_REQUEST_MISMATCH);
+    }
+
+    #[test]
+    fn step2_sw_import_id_commits_to_required_op_const_and_mailbox_invariants() {
+        let (catalog, cap_id, _, _, _) = build_step2_cap_and_nvme_catalog(vec![1]);
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let cap_src = r#"
+@pre writable_const 0 2048
+@pre writable_const 1 128
+fn cap_arena_mock(buf.u8 %arena, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %w = buf.load.u64 %arena, %c0
+  %sch = buf.load.u64 %io, 16
+  %eq = i64.eq %op, 2
+  let mut %ret = -30
+  if %eq {
+    %ok = i64.eq %sch, 5
+    if %ok {
+      %ret = copy %c0
+    } else {
+    }
+  } else {
+    %ret = copy %c0
+  }
+  ret %ret
+}
+"#;
+        let cap_prog = parse_store_world_ssa(cap_src, &reg).expect("parse cap_prog");
+        let entry = catalog.resolve_exact(&cap_id).expect("resolve cap_id");
+
+        let mut c_diff_op = entry.contract().clone();
+        if let PermitProductionSpec::ReturnValue {
+            ref mut required_op_const,
+            ..
+        } = c_diff_op.produces_permit
+        {
+            *required_op_const = Some((2, 1));
+        }
+        let id_diff_op = SwImportId::derive(&cap_prog, &c_diff_op, entry.owned_effects())
+            .expect("derive diff_op");
+        assert_ne!(
+            id_diff_op, cap_id,
+            "SwImportId MUST change when required_op_const changes"
+        );
+
+        let mut c_diff_mb = entry.contract().clone();
+        if let PermitProductionSpec::ReturnValue {
+            ref mut required_mailbox_consts,
+            ..
+        } = c_diff_mb.produces_permit
+        {
+            required_mailbox_consts[0] = MailboxWordInvariant::exact(1, 16, 1);
+        }
+        let id_diff_mb = SwImportId::derive(&cap_prog, &c_diff_mb, entry.owned_effects())
+            .expect("derive diff_mb");
+        assert_ne!(
+            id_diff_mb, cap_id,
+            "SwImportId MUST change when required_mailbox_consts changes"
+        );
     }
 }

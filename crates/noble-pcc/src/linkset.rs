@@ -35,6 +35,7 @@ use noble_ssa::nssa_call_ir::{
 use noble_ssa::nssa_store_world_ir::{
     validate_code_body_subranges, CodeBodySubrange, StoreWorldSsaProgram, StoreWorldStmt,
 };
+use noble_ssa::os_roles::{ExactImportCatalog, SwImportEntry, SwImportId};
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::bridge_audit::decode_direct_call_rel32_sites;
@@ -6116,17 +6117,32 @@ pub struct RootGraphReleasePolicy {
     pub require_independent_kernel: bool,
 }
 
+/// Closed selector domain for a parsed `call_sw` / `call` site.
+///
+/// **TCB Invariant:** Portable `SwImportId` (`noble-sw-import/v2`) and target-specific
+/// `RawArtifactBlake3` are NEVER interchangeable and NEVER compared across domains!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedCallSelector {
+    /// Legacy v1 target-specific raw ELF/text BLAKE3 artifact digest (64-char hex).
+    RawArtifactBlake3(String),
+    /// Portable single-domain `noble-sw-import/v2` [`SwImportId`], resolved strictly via
+    /// authenticated [`SwImportEntry`] -> attested child receipt (`ssa_blake3` + `code_blake3`) ->
+    /// exact placed ELF `RxRange`.
+    PortableSwImport(SwImportId),
+}
+
 /// One parsed `call_sw` / `call` site extracted from a node's StoreWorld AST in exact source order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedCallSwSite {
     pub site_id: u64,
     pub callee_impl_id: String,
-    pub expected_callee_artifact_blake3: String,
+    pub selector: ParsedCallSelector,
 }
 
 impl ParsedCallSwSite {
-    /// Extract all `CallSW` / `Call` sites directly from a parsed [`StoreWorldSsaProgram`] in
-    /// exact left-to-right emission order, resolving `callee_impl_id` from `callee_name_to_impl_id`.
+    /// Extract all legacy v1 `CallSW` / `Call` sites directly from a parsed
+    /// [`StoreWorldSsaProgram`] in exact left-to-right emission order, resolving `callee_impl_id`
+    /// from `callee_name_to_impl_id`.
     pub fn extract_from_store_world_ast(
         prog: &StoreWorldSsaProgram,
         callee_name_to_impl_id: &BTreeMap<String, String>,
@@ -6141,6 +6157,233 @@ impl ParsedCallSwSite {
             &mut out,
         )?;
         Ok(out)
+    }
+
+    /// Extract all v2 portable `SwImportId` `CallSW` (and optional builtin `Call`) sites directly
+    /// from a parsed [`StoreWorldSsaProgram`] in exact left-to-right emission order, authenticating
+    /// every `SwImportId` selector strictly against `import_catalog` and mapping each `SwImportId`
+    /// to its target `impl_id` fail-closed.
+    pub fn extract_from_store_world_ast_v2(
+        prog: &StoreWorldSsaProgram,
+        import_catalog: &ExactImportCatalog,
+        import_id_to_impl_id: &BTreeMap<SwImportId, String>,
+        builtin_name_to_impl_id: &BTreeMap<String, String>,
+    ) -> Result<Vec<Self>, LinksetError> {
+        if !prog.sw_callees().is_empty() {
+            return Err(LinksetError::new(
+                E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                "v2 SwImportId call-site extraction forbids legacy v1 raw_text_blake3 sw_callees",
+            ));
+        }
+        let mut out = Vec::new();
+        let mut next_site_id = 0u64;
+        walk_sw_stmt_call_sites_v2(
+            prog.body(),
+            prog,
+            import_catalog,
+            import_id_to_impl_id,
+            builtin_name_to_impl_id,
+            &mut next_site_id,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+}
+
+fn walk_sw_stmt_call_sites_v2(
+    stmt: &StoreWorldStmt,
+    prog: &StoreWorldSsaProgram,
+    import_catalog: &ExactImportCatalog,
+    import_id_to_impl_id: &BTreeMap<SwImportId, String>,
+    builtin_name_to_impl_id: &BTreeMap<String, String>,
+    next_site_id: &mut u64,
+    out: &mut Vec<ParsedCallSwSite>,
+) -> Result<(), LinksetError> {
+    match stmt {
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { dst: _, imm: _ }
+        | StoreWorldStmt::Copy { dst: _, src: _ }
+        | StoreWorldStmt::BinOp {
+            op: _,
+            dst: _,
+            lhs: _,
+            rhs: _,
+        }
+        | StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        } => Ok(()),
+        StoreWorldStmt::Call {
+            dst: _,
+            callee_idx,
+            callee_hash,
+            args: _,
+        } => {
+            let entry = prog
+                .callees()
+                .iter()
+                .find(|c| c.callee_idx == *callee_idx)
+                .ok_or_else(|| {
+                    LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!("StoreWorld AST Call references unknown callee_idx {callee_idx}"),
+                    )
+                })?;
+            let impl_id = builtin_name_to_impl_id
+                .get(&entry.canonical_name)
+                .cloned()
+                .unwrap_or_else(|| entry.canonical_name.clone());
+            let site_id = *next_site_id;
+            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
+                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
+            })?;
+            out.push(ParsedCallSwSite {
+                site_id,
+                callee_impl_id: impl_id,
+                selector: ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()),
+            });
+            Ok(())
+        }
+        StoreWorldStmt::CallSW {
+            dst: _,
+            callee_idx,
+            callee_hash,
+            args: _,
+        } => {
+            let imp = prog
+                .sw_imports()
+                .iter()
+                .find(|i| i.callee_idx == *callee_idx)
+                .ok_or_else(|| {
+                    LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!(
+                            "StoreWorld v2 AST CallSW references unknown sw_imports callee_idx {callee_idx}"
+                        ),
+                    )
+                })?;
+            if imp.import_id_hex != *callee_hash {
+                return Err(LinksetError::new(
+                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                    format!(
+                        "StoreWorld v2 CallSW callee_hash `{callee_hash}` disagrees with sw_imports[{callee_idx}] `{}`",
+                        imp.import_id_hex
+                    ),
+                ));
+            }
+            let cat_entry = import_catalog
+                .resolve_selector(callee_hash.as_str())
+                .map_err(|e| {
+                    LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!("failed resolving portable SwImportId `{callee_hash}`: {e}"),
+                    )
+                })?;
+            let import_id = cat_entry.import_id();
+            let impl_id = import_id_to_impl_id
+                .get(&import_id)
+                .cloned()
+                .ok_or_else(|| {
+                    LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!(
+                            "portable SwImportId `{import_id}` (`{}`) has no mapped impl_id in graph binding table",
+                            cat_entry.diagnostic_label()
+                        ),
+                    )
+                })?;
+            let site_id = *next_site_id;
+            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
+                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
+            })?;
+            out.push(ParsedCallSwSite {
+                site_id,
+                callee_impl_id: impl_id,
+                selector: ParsedCallSelector::PortableSwImport(import_id),
+            });
+            Ok(())
+        }
+        StoreWorldStmt::IfNz {
+            cond: _,
+            then_body,
+            else_body,
+        } => {
+            walk_sw_stmt_call_sites_v2(
+                then_body,
+                prog,
+                import_catalog,
+                import_id_to_impl_id,
+                builtin_name_to_impl_id,
+                next_site_id,
+                out,
+            )?;
+            walk_sw_stmt_call_sites_v2(
+                else_body,
+                prog,
+                import_catalog,
+                import_id_to_impl_id,
+                builtin_name_to_impl_id,
+                next_site_id,
+                out,
+            )
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot: _,
+            iter_slot: _,
+            body,
+        } => walk_sw_stmt_call_sites_v2(
+            body,
+            prog,
+            import_catalog,
+            import_id_to_impl_id,
+            builtin_name_to_impl_id,
+            next_site_id,
+            out,
+        ),
+        StoreWorldStmt::Pair(a, b) => {
+            walk_sw_stmt_call_sites_v2(
+                a,
+                prog,
+                import_catalog,
+                import_id_to_impl_id,
+                builtin_name_to_impl_id,
+                next_site_id,
+                out,
+            )?;
+            walk_sw_stmt_call_sites_v2(
+                b,
+                prog,
+                import_catalog,
+                import_id_to_impl_id,
+                builtin_name_to_impl_id,
+                next_site_id,
+                out,
+            )
+        }
     }
 }
 
@@ -6214,7 +6457,7 @@ fn walk_sw_stmt_call_sites(
             out.push(ParsedCallSwSite {
                 site_id,
                 callee_impl_id: impl_id,
-                expected_callee_artifact_blake3: callee_hash.as_str().to_string(),
+                selector: ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()),
             });
             Ok(())
         }
@@ -6243,7 +6486,7 @@ fn walk_sw_stmt_call_sites(
             out.push(ParsedCallSwSite {
                 site_id,
                 callee_impl_id: impl_id,
-                expected_callee_artifact_blake3: callee_hash.as_str().to_string(),
+                selector: ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()),
             });
             Ok(())
         }
@@ -6271,13 +6514,21 @@ fn walk_sw_stmt_call_sites(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootGraphNodeBinding {
     pub impl_id: String,
+    /// Optional authenticated [`SwImportEntry`] (minted exclusively by `ExactImportCatalog::register`)
+    /// binding a portable `SwImportId` (`noble-sw-import/v2`) to this child node's attested
+    /// `ssa_blake3` -> attested `code_blake3` -> exact placed ELF `RxRange`.
+    /// Required whenever any incoming edge selects this node via
+    /// [`ParsedCallSelector::PortableSwImport`].
+    pub sw_import_entry: Option<SwImportEntry>,
     /// Verified executable range bound strictly to the `&LoaderImage<StaticPvh>` being certified.
+    /// For composite/linked nodes this is the full linked-image range (`root_linked_range`).
     pub rx_range: RxRange,
     /// Exact entry virtual address of this node (MUST equal `rx_range.vaddr()`).
     pub entry_vaddr: u64,
     /// For contiguous composite nodes whose `rx_range` embeds child blobs after the caller prefix,
-    /// specifies the exact caller-only prefix length `[entry_vaddr, entry_vaddr + caller_code_len)`
-    /// decoded for outgoing `call rel32` sites. `None` decodes the entire `rx_range`.
+    /// specifies the exact caller-only non-padding prefix length
+    /// `[entry_vaddr, entry_vaddr + caller_code_len)` decoded for outgoing `call rel32` sites and
+    /// counted in the consumer-derived non-padding body union. `None` uses the entire `rx_range`.
     pub caller_code_len: Option<u64>,
     /// Parsed `call_sw` sites of this node in exact `site_id` / emission order.
     pub parsed_call_sw_sites: Vec<ParsedCallSwSite>,
@@ -6289,7 +6540,10 @@ pub struct RootGraphNodeBinding {
 ///
 /// - ALL fields are private.
 /// - Intentionally does NOT implement `Deserialize` or `Default`.
-/// - Minted ONLY by [`CertifiedRootGraph::validate`].
+/// - Minted ONLY by [`CertifiedRootGraph::validate`] / [`CertifiedRootGraph::validate_with_import_catalog`].
+/// - Retains BOTH full linked-image identity ([`Self::root_linked_range`]) AND exact
+///   consumer-derived non-padding body union ([`Self::proven_body_ranges`],
+///   [`Self::proven_body_union_bytes`]), strictly excluding inter-function `0xCC` alignment padding!
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertifiedRootGraph {
     image_blake3: [u8; 32],
@@ -6300,7 +6554,11 @@ pub struct CertifiedRootGraph {
     root_impl_id: String,
     root_entry_vaddr: u64,
     root_rx_range: RxRange,
+    root_caller_body_range: RxRange,
     nonroot_rx_ranges: Vec<RxRange>,
+    proven_body_ranges: Vec<RxRange>,
+    proven_body_union_bytes: u64,
+    root_padding_bytes: u64,
     node_count: usize,
     edge_count: usize,
     verified_three_way_sites: usize,
@@ -6343,12 +6601,44 @@ impl CertifiedRootGraph {
         self.root_entry_vaddr
     }
 
+    /// Full linked-image executable range of the certified root (alias for [`Self::root_linked_range`]).
     pub fn root_rx_range(&self) -> &RxRange {
         &self.root_rx_range
     }
 
+    /// Full linked-image executable range of the certified root (`root_linked_range`, matching the
+    /// root attestation's `code_blake3` including embedded children and verified `0xCC` padding).
+    pub fn root_linked_range(&self) -> &RxRange {
+        &self.root_rx_range
+    }
+
+    /// Exact caller-only non-padding body range `[root_entry_vaddr, root_entry_vaddr + caller_code_len)`.
+    pub fn root_caller_body_range(&self) -> &RxRange {
+        &self.root_caller_body_range
+    }
+
+    /// Sorted pairwise-disjoint executable body ranges of all certified non-root child nodes.
     pub fn nonroot_rx_ranges(&self) -> &[RxRange] {
         &self.nonroot_rx_ranges
+    }
+
+    /// Exact consumer-derived **non-padding body union** components (`caller_body ∪ child_bodies`),
+    /// sorted by `(vaddr, len)` and pairwise disjoint, strictly excluding inter-function `0xCC`
+    /// alignment padding so `unverified_rx_bytes = total_exec_rx_bytes - proven_body_union_bytes`
+    /// never credits padding!
+    pub fn proven_body_ranges(&self) -> &[RxRange] {
+        &self.proven_body_ranges
+    }
+
+    /// Exact byte count of the non-padding body union (`caller_body ∪ child_bodies`).
+    pub fn proven_body_union_bytes(&self) -> u64 {
+        self.proven_body_union_bytes
+    }
+
+    /// Exact verified inter-function `0xCC` alignment padding bytes inside `root_linked_range`
+    /// that are excluded from [`Self::proven_body_union_bytes`].
+    pub fn root_padding_bytes(&self) -> u64 {
+        self.root_padding_bytes
     }
 
     pub fn node_count(&self) -> usize {
@@ -6399,17 +6689,53 @@ impl CertifiedRootGraph {
     /// 3. Every required service reachable from the root specifically through its required event
     ///    edge (`E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE`),
     /// 4. Zero disconnected/orphan nodes (`E_GRAPH_DISCONNECTED_NODE`),
-    /// 5. Exact three-way correspondence between parsed `call_sw` sites, decoded ELF `call rel32`
-    ///    sites, and locked linkset edges (`E_GRAPH_THREE_WAY_SITE_MISMATCH`),
+    /// 5. Exact three-way correspondence between parsed `call_sw` sites (supporting both legacy
+    ///    `RawArtifactBlake3` and portable `SwImportId` -> authenticated `SwImportEntry` ->
+    ///    attested child `NodeReceiptAttestation` -> exact placed ELF `RxRange`!), decoded ELF
+    ///    `call rel32` sites, and locked linkset edges (`E_GRAPH_THREE_WAY_SITE_MISMATCH`),
     /// 6. Directional subsumption (`c_new ⊑ c_old`) + revocation checks on every child edge, plus
     ///    full live receipt-backed `authorize_now_with_receipts` admission (`C1`–`C7` + `C5` +
-    ///    rank/site/state-token/resource bounds + bidirectional depgraph closure).
+    ///    rank/site/state-token/resource bounds + bidirectional depgraph closure),
+    /// 7. Exact consumer-derived non-padding body union (`caller_body ∪ child_bodies`, verifying
+    ///    every inter-function gap byte inside composite linked ranges is strictly `0xCC` and
+    ///    excluding padding from `proven_body_union_bytes`).
     pub fn validate(
         image: &LoaderImage<StaticPvh>,
         manifest: &LinksetManifest,
         policy: &RootGraphReleasePolicy,
         receipts: &[NodeReceiptAttestation],
         node_bindings: &[RootGraphNodeBinding],
+    ) -> Result<Self, LinksetError> {
+        Self::validate_inner(image, manifest, policy, receipts, node_bindings, None)
+    }
+
+    /// Same as [`Self::validate`], additionally cross-checking every portable `SwImportId` edge
+    /// and node [`SwImportEntry`] directly against the consumer-owned [`ExactImportCatalog`].
+    pub fn validate_with_import_catalog(
+        image: &LoaderImage<StaticPvh>,
+        manifest: &LinksetManifest,
+        policy: &RootGraphReleasePolicy,
+        receipts: &[NodeReceiptAttestation],
+        node_bindings: &[RootGraphNodeBinding],
+        import_catalog: &ExactImportCatalog,
+    ) -> Result<Self, LinksetError> {
+        Self::validate_inner(
+            image,
+            manifest,
+            policy,
+            receipts,
+            node_bindings,
+            Some(import_catalog),
+        )
+    }
+
+    fn validate_inner(
+        image: &LoaderImage<StaticPvh>,
+        manifest: &LinksetManifest,
+        policy: &RootGraphReleasePolicy,
+        receipts: &[NodeReceiptAttestation],
+        node_bindings: &[RootGraphNodeBinding],
+        import_catalog: Option<&ExactImportCatalog>,
     ) -> Result<Self, LinksetError> {
         // Exhaustive destructuring of RootGraphReleasePolicy (ZERO `..` wildcards!).
         let RootGraphReleasePolicy {
@@ -6658,11 +6984,32 @@ impl CertifiedRootGraph {
         for b in node_bindings {
             let RootGraphNodeBinding {
                 ref impl_id,
+                ref sw_import_entry,
                 rx_range,
                 entry_vaddr,
                 caller_code_len,
                 parsed_call_sw_sites: _,
             } = *b;
+            if let (Some(catalog), Some(entry)) = (import_catalog, sw_import_entry.as_ref()) {
+                let resolved = catalog.resolve_exact(&entry.import_id()).map_err(|e| {
+                    LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!(
+                            "node `{impl_id}` sw_import_entry `{}` not in supplied ExactImportCatalog: {e}",
+                            entry.import_id()
+                        ),
+                    )
+                })?;
+                if resolved != entry {
+                    return Err(LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!(
+                            "node `{impl_id}` sw_import_entry `{}` disagrees with ExactImportCatalog entry",
+                            entry.import_id()
+                        ),
+                    ));
+                }
+            }
             if !idx_by_impl.contains_key(impl_id.as_str()) {
                 return Err(LinksetError::new(
                     E_GRAPH_IMAGE_BINDING_MISMATCH,
@@ -6748,6 +7095,18 @@ impl CertifiedRootGraph {
             own_code_ranges.push((node.impl_id.as_str(), own_rx));
         }
 
+        // Index live attestations early so portable `SwImportId` edges resolve strictly through:
+        // `SwImportId -> authenticated SwImportEntry -> attested child receipt (ssa_blake3 + code_blake3) -> exact placed ELF RxRange`.
+        let mut rec_by_impl: BTreeMap<&str, &NodeReceiptAttestation> = BTreeMap::new();
+        for r in receipts {
+            if rec_by_impl.insert(r.impl_id(), r).is_some() {
+                return Err(LinksetError::new(
+                    E_LINKSET_UNVERIFIED_RECEIPT,
+                    format!("duplicate live attestation supplied for `{}`", r.impl_id()),
+                ));
+            }
+        }
+
         // Group locked edges per caller sorted strictly by `site_id`.
         let mut locked_edges_by_caller: Vec<Vec<&LinkEdge>> = vec![Vec::new(); n];
         for edge in &manifest.edges {
@@ -6818,7 +7177,7 @@ impl CertifiedRootGraph {
                 let ParsedCallSwSite {
                     site_id: parsed_site_id,
                     callee_impl_id: ref parsed_callee_impl_id,
-                    expected_callee_artifact_blake3: ref parsed_callee_art,
+                    ref selector,
                 } = parsed_sites[k];
                 let elf_call = decoded_elf_calls[k];
                 let edge = locked_edges[k];
@@ -6854,14 +7213,102 @@ impl CertifiedRootGraph {
                         ),
                     ));
                 }
-                if parsed_callee_art != &callee_elf_hex {
-                    return Err(LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!(
-                            "node `{}` site {} parsed callee artifact `{parsed_callee_art}` != ELF callee RxRange BLAKE3 `{callee_elf_hex}`",
-                            node.impl_id, edge.site_id
-                        ),
-                    ));
+
+                match selector {
+                    ParsedCallSelector::RawArtifactBlake3(parsed_callee_art) => {
+                        if parsed_callee_art != &callee_elf_hex {
+                            return Err(LinksetError::new(
+                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                                format!(
+                                    "node `{}` site {} parsed callee artifact `{parsed_callee_art}` != ELF callee RxRange BLAKE3 `{callee_elf_hex}`",
+                                    node.impl_id, edge.site_id
+                                ),
+                            ));
+                        }
+                    }
+                    ParsedCallSelector::PortableSwImport(site_import_id) => {
+                        // NEVER compare a portable SwImportId against raw ELF bytes (domain separation)!
+                        if site_import_id.to_hex() == callee_elf_hex {
+                            return Err(LinksetError::new(
+                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                                format!(
+                                    "node `{}` site {} conflates portable SwImportId `{site_import_id}` with raw ELF RxRange BLAKE3",
+                                    node.impl_id, edge.site_id
+                                ),
+                            ));
+                        }
+                        if let Some(catalog) = import_catalog {
+                            let _ = catalog.resolve_exact(site_import_id).map_err(|e| {
+                                LinksetError::new(
+                                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                                    format!(
+                                        "node `{}` site {} portable SwImportId `{site_import_id}` missing from ExactImportCatalog: {e}",
+                                        node.impl_id, edge.site_id
+                                    ),
+                                )
+                            })?;
+                        }
+                        let bound_entry = callee_binding.sw_import_entry.as_ref().ok_or_else(|| {
+                            LinksetError::new(
+                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                                format!(
+                                    "node `{}` site {} references portable SwImportId `{site_import_id}`, but callee `{}` lacks an authenticated SwImportEntry",
+                                    node.impl_id, edge.site_id, callee_node.impl_id
+                                ),
+                            )
+                        })?;
+                        if bound_entry.import_id() != *site_import_id {
+                            return Err(LinksetError::new(
+                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                                format!(
+                                    "node `{}` site {} portable SwImportId `{site_import_id}` != callee `{}` authenticated SwImportEntry `{}`",
+                                    node.impl_id,
+                                    edge.site_id,
+                                    callee_node.impl_id,
+                                    bound_entry.import_id()
+                                ),
+                            ));
+                        }
+                        let callee_att =
+                            rec_by_impl.get(callee_node.impl_id.as_str()).ok_or_else(|| {
+                                LinksetError::new(
+                                    E_LINKSET_MISSING_RECEIPT,
+                                    format!(
+                                        "missing live attestation for portable SwImportId callee `{}`",
+                                        callee_node.impl_id
+                                    ),
+                                )
+                            })?;
+                        if callee_att.ssa_blake3() != bound_entry.legacy_v1_ssa_blake3().as_str() {
+                            return Err(LinksetError::new(
+                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                                format!(
+                                    "node `{}` site {} portable SwImportId `{site_import_id}` program ssa_blake3 `{}` != attested child `{}` ssa_blake3 `{}`",
+                                    node.impl_id,
+                                    edge.site_id,
+                                    bound_entry.legacy_v1_ssa_blake3(),
+                                    callee_node.impl_id,
+                                    callee_att.ssa_blake3()
+                                ),
+                            ));
+                        }
+                        if callee_att.code_blake3() != callee_elf_hex
+                            || callee_att.verified_artifact_bytes() != callee_binding.rx_range.len()
+                        {
+                            return Err(LinksetError::new(
+                                E_GRAPH_IMAGE_BINDING_MISMATCH,
+                                format!(
+                                    "node `{}` site {} attested child `{}` code_blake3/len (`{}` / {}) != placed ELF RxRange (`{callee_elf_hex}` / {})",
+                                    node.impl_id,
+                                    edge.site_id,
+                                    callee_node.impl_id,
+                                    callee_att.code_blake3(),
+                                    callee_att.verified_artifact_bytes(),
+                                    callee_binding.rx_range.len()
+                                ),
+                            ));
+                        }
+                    }
                 }
                 if elf_call.target_vaddr != callee_binding.entry_vaddr {
                     return Err(LinksetError::new(
@@ -6970,12 +7417,8 @@ impl CertifiedRootGraph {
             Some(approved_subsumptions),
         )?;
 
-        // 8. Cryptographically bind every live NodeReceiptAttestation's code_blake3 to the exact
-        //    LoaderImage RxRange bytes!
-        let rec_by_impl: BTreeMap<&str, &NodeReceiptAttestation> = receipts
-            .iter()
-            .map(|r| (r.impl_id(), r))
-            .collect();
+        // 8. Cryptographically bind every live NodeReceiptAttestation's code_blake3 & ssa_blake3
+        //    to its exact LoaderImage RxRange and optional authenticated SwImportEntry!
         for node in &manifest.nodes {
             let binding = binding_by_impl[node.impl_id.as_str()];
             let att = rec_by_impl.get(node.impl_id.as_str()).ok_or_else(|| {
@@ -6997,11 +7440,30 @@ impl CertifiedRootGraph {
                     ),
                 ));
             }
+            if let Some(entry) = binding.sw_import_entry.as_ref() {
+                if att.ssa_blake3() != entry.legacy_v1_ssa_blake3().as_str() {
+                    return Err(LinksetError::new(
+                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                        format!(
+                            "node `{}` SwImportEntry `{}` ssa_blake3 `{}` disagrees with live attested receipt ssa_blake3 `{}`",
+                            node.impl_id,
+                            entry.import_id(),
+                            entry.legacy_v1_ssa_blake3(),
+                            att.ssa_blake3()
+                        ),
+                    ));
+                }
+            }
         }
 
+        // 9. Derive exact consumer-owned non-padding body union (`caller_body ∪ child_bodies`)
+        //    and verify every inter-function gap byte inside any composite linked range is
+        //    strictly `0xCC` (`int3` alignment padding) — NEVER credited as proven body bytes!
         let root_binding = binding_by_impl[expected_root_id];
         let root_rx_range = root_binding.rx_range;
         let root_entry_vaddr = root_binding.entry_vaddr;
+        let root_caller_body_range = own_code_ranges[manifest.root_idx].1;
+
         let mut nonroot_rx_ranges: Vec<RxRange> = Vec::with_capacity(n.saturating_sub(1));
         for (i, &(_, own_rx)) in own_code_ranges.iter().enumerate() {
             if i != manifest.root_idx {
@@ -7009,6 +7471,132 @@ impl CertifiedRootGraph {
             }
         }
         nonroot_rx_ranges.sort_by_key(|r| (r.vaddr(), r.len()));
+
+        let mut proven_body_ranges: Vec<RxRange> = own_code_ranges
+            .iter()
+            .map(|&(_, rx)| rx)
+            .collect();
+        proven_body_ranges.sort_by_key(|r| (r.vaddr(), r.len()));
+
+        let mut proven_body_union_bytes = 0u64;
+        for rx in &proven_body_ranges {
+            proven_body_union_bytes =
+                proven_body_union_bytes.checked_add(rx.len()).ok_or_else(|| {
+                    LinksetError::new(
+                        E_GRAPH_IMAGE_BINDING_MISMATCH,
+                        "proven_body_union_bytes overflowed u64",
+                    )
+                })?;
+        }
+
+        // Verify every composite node's full linked `rx_range` is partitioned strictly into
+        // `own_code_ranges` + pure `0xCC` inter-function alignment padding (ZERO smuggled bytes!).
+        let mut root_padding_bytes = 0u64;
+        for (i, node) in manifest.nodes.iter().enumerate() {
+            let binding = binding_by_impl[node.impl_id.as_str()];
+            if binding.caller_code_len.is_none() {
+                continue;
+            }
+            let linked_rx = binding.rx_range;
+            let linked_start = linked_rx.vaddr();
+            let linked_end = linked_start.checked_add(linked_rx.len()).ok_or_else(|| {
+                LinksetError::new(
+                    E_GRAPH_IMAGE_BINDING_MISMATCH,
+                    format!("node `{}` linked rx_range end overflow", node.impl_id),
+                )
+            })?;
+            let linked_fstart = usize::try_from(linked_rx.file_offset()).map_err(|_| {
+                LinksetError::new(
+                    E_GRAPH_IMAGE_BINDING_MISMATCH,
+                    "linked rx_range file_offset exceeds usize",
+                )
+            })?;
+            let linked_flen = usize::try_from(linked_rx.len()).map_err(|_| {
+                LinksetError::new(
+                    E_GRAPH_IMAGE_BINDING_MISMATCH,
+                    "linked rx_range len exceeds usize",
+                )
+            })?;
+            let linked_bytes = image
+                .bytes()
+                .get(linked_fstart..linked_fstart + linked_flen)
+                .ok_or_else(|| {
+                    LinksetError::new(
+                        E_GRAPH_IMAGE_BINDING_MISMATCH,
+                        "linked rx_range exceeds ELF file bounds",
+                    )
+                })?;
+
+            // Collect all proven body ranges contained inside this composite linked range.
+            let mut inside_bodies: Vec<(u64, u64)> = Vec::new();
+            for rx in &proven_body_ranges {
+                let s = rx.vaddr();
+                let e = s.checked_add(rx.len()).ok_or_else(|| {
+                    LinksetError::new(E_GRAPH_IMAGE_BINDING_MISMATCH, "body range end overflow")
+                })?;
+                if e <= linked_start || s >= linked_end {
+                    continue;
+                }
+                if s < linked_start || e > linked_end {
+                    return Err(LinksetError::new(
+                        E_GRAPH_IMAGE_BINDING_MISMATCH,
+                        format!(
+                            "body range [0x{s:x}..0x{e:x}) partially straddles composite node `{}` linked range [0x{linked_start:x}..0x{linked_end:x})",
+                            node.impl_id
+                        ),
+                    ));
+                }
+                inside_bodies.push((s, e));
+            }
+            inside_bodies.sort_unstable();
+
+            let mut pad_total = 0u64;
+            let mut cursor = linked_start;
+            for (bs, be) in inside_bodies {
+                if bs > cursor {
+                    let gap_lo = (cursor - linked_start) as usize;
+                    let gap_hi = (bs - linked_start) as usize;
+                    for (idx_in_gap, &b) in linked_bytes[gap_lo..gap_hi].iter().enumerate() {
+                        if b != 0xCC {
+                            return Err(LinksetError::new(
+                                E_GRAPH_IMAGE_BINDING_MISMATCH,
+                                format!(
+                                    "non-0xCC byte 0x{b:02x} at 0x{:x} inside composite node `{}` inter-function gap [0x{cursor:x}..0x{bs:x})",
+                                    cursor + idx_in_gap as u64,
+                                    node.impl_id
+                                ),
+                            ));
+                        }
+                    }
+                    pad_total = pad_total.checked_add(bs - cursor).ok_or_else(|| {
+                        LinksetError::new(E_GRAPH_IMAGE_BINDING_MISMATCH, "padding sum overflow")
+                    })?;
+                }
+                cursor = be;
+            }
+            if cursor < linked_end {
+                let gap_lo = (cursor - linked_start) as usize;
+                let gap_hi = (linked_end - linked_start) as usize;
+                for (idx_in_gap, &b) in linked_bytes[gap_lo..gap_hi].iter().enumerate() {
+                    if b != 0xCC {
+                        return Err(LinksetError::new(
+                            E_GRAPH_IMAGE_BINDING_MISMATCH,
+                            format!(
+                                "non-0xCC trailing byte 0x{b:02x} at 0x{:x} inside composite node `{}` trailing gap [0x{cursor:x}..0x{linked_end:x})",
+                                cursor + idx_in_gap as u64,
+                                node.impl_id
+                            ),
+                        ));
+                    }
+                }
+                pad_total = pad_total.checked_add(linked_end - cursor).ok_or_else(|| {
+                    LinksetError::new(E_GRAPH_IMAGE_BINDING_MISMATCH, "padding sum overflow")
+                })?;
+            }
+            if i == manifest.root_idx {
+                root_padding_bytes = pad_total;
+            }
+        }
 
         let image_blake3 = image.image_blake3();
         let image_generation = image.image_generation();
@@ -7036,12 +7624,23 @@ impl CertifiedRootGraph {
         gh.update(&[0u8]);
         gh.update(&root_entry_vaddr.to_le_bytes());
         gh.update(&root_rx_range.range_blake3());
+        gh.update(&root_caller_body_range.vaddr().to_le_bytes());
+        gh.update(&root_caller_body_range.len().to_le_bytes());
+        gh.update(&root_caller_body_range.range_blake3());
         gh.update(&(nonroot_rx_ranges.len() as u64).to_le_bytes());
         for nr in &nonroot_rx_ranges {
             gh.update(&nr.vaddr().to_le_bytes());
             gh.update(&nr.len().to_le_bytes());
             gh.update(&nr.range_blake3());
         }
+        gh.update(&(proven_body_ranges.len() as u64).to_le_bytes());
+        for pb in &proven_body_ranges {
+            gh.update(&pb.vaddr().to_le_bytes());
+            gh.update(&pb.len().to_le_bytes());
+            gh.update(&pb.range_blake3());
+        }
+        gh.update(&proven_body_union_bytes.to_le_bytes());
+        gh.update(&root_padding_bytes.to_le_bytes());
         gh.update(&(verified_three_way_sites as u64).to_le_bytes());
         gh.update(&(required_services_verified as u64).to_le_bytes());
         let graph_blake3 = *gh.finalize().as_bytes();
@@ -7055,7 +7654,11 @@ impl CertifiedRootGraph {
             root_impl_id,
             root_entry_vaddr,
             root_rx_range,
+            root_caller_body_range,
             nonroot_rx_ranges,
+            proven_body_ranges,
+            proven_body_union_bytes,
+            root_padding_bytes,
             node_count: n,
             edge_count,
             verified_three_way_sites,
@@ -14761,6 +15364,7 @@ mod tests {
         let bindings = vec![
             RootGraphNodeBinding {
                 impl_id: "impl_cap_authority".to_string(),
+                sw_import_entry: None,
                 rx_range: cap_rx,
                 entry_vaddr: cap_vaddr,
                 caller_code_len: None,
@@ -14768,6 +15372,7 @@ mod tests {
             },
             RootGraphNodeBinding {
                 impl_id: "impl_gpu_compositor".to_string(),
+                sw_import_entry: None,
                 rx_range: gpu_rx,
                 entry_vaddr: gpu_vaddr,
                 caller_code_len: None,
@@ -14775,6 +15380,7 @@ mod tests {
             },
             RootGraphNodeBinding {
                 impl_id: "impl_os_step".to_string(),
+                sw_import_entry: None,
                 rx_range: root_rx,
                 entry_vaddr: ROOT_VADDR,
                 caller_code_len: Some(caller_len as u64),
@@ -14782,12 +15388,16 @@ mod tests {
                     ParsedCallSwSite {
                         site_id: 0,
                         callee_impl_id: "impl_cap_authority".to_string(),
-                        expected_callee_artifact_blake3: cap_att.artifact_blake3().to_string(),
+                        selector: ParsedCallSelector::RawArtifactBlake3(
+                            cap_att.artifact_blake3().to_string(),
+                        ),
                     },
                     ParsedCallSwSite {
                         site_id: 1,
                         callee_impl_id: "impl_gpu_compositor".to_string(),
-                        expected_callee_artifact_blake3: gpu_att.artifact_blake3().to_string(),
+                        selector: ParsedCallSelector::RawArtifactBlake3(
+                            gpu_att.artifact_blake3().to_string(),
+                        ),
                     },
                 ],
             },
@@ -15116,6 +15726,856 @@ mod tests {
         )
         .expect_err("detached RxRange from another LoaderImage must fail closed");
         assert_eq!(err_det.code, E_GRAPH_IMAGE_BINDING_MISMATCH);
+    }
+
+    #[test]
+    fn step2_certified_root_graph_portable_sw_import_id_non_padding_union_boot_init_and_negatives()
+    {
+        use noble_ssa::nssa_store_world_ir::{
+            parse_store_world_ssa, parse_store_world_ssa_with_exact_imports,
+        };
+        use noble_ssa::os_roles::{
+            MailboxWordInvariant, OwnedEffectSet, ParamContractKind, PermitConsumptionSpec,
+            PermitKind, PermitProductionSpec, ProtectedRegionSpec, SuccessPredicate,
+        };
+
+        const BASE_VADDR: u64 = 0x0020_0000;
+        const ROOT_VADDR: u64 = 0x0020_1000;
+
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let cap_spec = ProtectedRegionSpec {
+            region_id: "cap_arena".to_string(),
+            authority_id: "cap_arena_authority".to_string(),
+            byte_len: 2048,
+            writable: true,
+        };
+        let nvme_spec = ProtectedRegionSpec {
+            region_id: "nvme_state".to_string(),
+            authority_id: "nvme_queue_authority".to_string(),
+            byte_len: 4096,
+            writable: true,
+        };
+
+        let cap_prog = parse_store_world_ssa(
+            r#"
+@pre writable_const 0 2048
+@pre writable_const 1 128
+fn os_cap_arena_exec(buf.u8 %a, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %w = buf.load.u64 %a, %c0
+  ret %c0
+}
+"#,
+            &reg,
+        )
+        .expect("parse cap");
+        let boot_prog = parse_store_world_ssa(
+            r#"
+@pre writable_const 0 4096
+@pre writable_const 1 128
+fn os_nvme_boot_init_exec(buf.u8 %s, buf.u8 %io, %q: i64, %m: i64) -> i64 {
+  %c0 = const 0
+  buf.store.u64 %s, 0, %q
+  ret %c0
+}
+"#,
+            &reg,
+        )
+        .expect("parse boot_init");
+        let nvme_prog = parse_store_world_ssa(
+            r#"
+@pre writable_const 0 4096
+@pre writable_const 1 128
+fn os_nvme_queue_exec(buf.u8 %s, buf.u8 %io, %sub: i64, %permit: i64) -> i64 {
+  %c0 = const 0
+  %cur = buf.load.u64 %s, 8
+  buf.store.u64 %io, 112, %cur
+  ret %c0
+}
+"#,
+            &reg,
+        )
+        .expect("parse nvme");
+
+        // Derive portable SwImportIds through `pcc_store_world_regalloc::SwImportRoleBinding`!
+        let cap_binding = crate::pcc_store_world_regalloc::SwImportRoleBinding {
+            spec_id_override: None,
+            contract_name: Some("os.cap_arena.check_op2_permit_producer".to_string()),
+            param_kinds_override: Some(vec![
+                ParamContractKind::ProtectedRegion(cap_spec.clone()),
+                ParamContractKind::WritableBuffer { byte_len: 128 },
+                ParamContractKind::Scalar,
+                ParamContractKind::Scalar,
+            ]),
+            produces_permit: PermitProductionSpec::ReturnValue {
+                authority_id: "cap_arena_authority".to_string(),
+                permit_kind: PermitKind::CapabilityGrant,
+                success_pred: SuccessPredicate::ReturnEqZero,
+                required_op_const: Some((2, 2)),
+                required_mailbox_consts: vec![
+                    MailboxWordInvariant::exact(1, 16, 5),
+                    MailboxWordInvariant::in_range(1, 24, 1, 2),
+                ],
+                bound_request_arg_indices: vec![1],
+            },
+            consumes_permit: None,
+            owned_effects: OwnedEffectSet {
+                owned_regions: vec![cap_spec],
+                allows_mmio_volatile: false,
+                exported_permits: vec![PermitKind::CapabilityGrant],
+                consumed_permits: Vec::new(),
+                required_authorities: vec!["cap_arena_authority".to_string()],
+            },
+        };
+        let (cap_id, cap_contract, cap_effects) =
+            crate::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
+                &cap_prog,
+                &cap_binding,
+            )
+            .expect("derive cap");
+
+        let boot_binding = crate::pcc_store_world_regalloc::SwImportRoleBinding {
+            spec_id_override: None,
+            contract_name: Some("os.nvme.boot_init.event0_only".to_string()),
+            param_kinds_override: Some(vec![
+                ParamContractKind::ProtectedRegion(nvme_spec.clone()),
+                ParamContractKind::WritableBuffer { byte_len: 128 },
+                ParamContractKind::Scalar,
+                ParamContractKind::Scalar,
+            ]),
+            produces_permit: PermitProductionSpec::None,
+            consumes_permit: None,
+            owned_effects: OwnedEffectSet {
+                owned_regions: vec![nvme_spec.clone()],
+                allows_mmio_volatile: false,
+                exported_permits: Vec::new(),
+                consumed_permits: Vec::new(),
+                required_authorities: vec!["nvme_queue_authority".to_string()],
+            },
+        };
+        let (boot_id, boot_contract, boot_effects) =
+            crate::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
+                &boot_prog,
+                &boot_binding,
+            )
+            .expect("derive boot");
+
+        let nvme_binding = crate::pcc_store_world_regalloc::SwImportRoleBinding {
+            spec_id_override: None,
+            contract_name: Some("os.nvme.queue.permit_consumer_arg3".to_string()),
+            param_kinds_override: Some(vec![
+                ParamContractKind::ProtectedRegion(nvme_spec.clone()),
+                ParamContractKind::WritableBuffer { byte_len: 128 },
+                ParamContractKind::Scalar,
+                ParamContractKind::AffinePermit {
+                    kind: PermitKind::CapabilityGrant,
+                },
+            ]),
+            produces_permit: PermitProductionSpec::None,
+            consumes_permit: Some(PermitConsumptionSpec {
+                permit_arg_idx: 3,
+                required_kind: PermitKind::CapabilityGrant,
+                required_authority_id: "cap_arena_authority".to_string(),
+                required_authority_import_id: Some(cap_id),
+                bound_request_arg_indices: vec![1],
+            }),
+            owned_effects: OwnedEffectSet {
+                owned_regions: vec![nvme_spec],
+                allows_mmio_volatile: false,
+                exported_permits: Vec::new(),
+                consumed_permits: vec![PermitKind::CapabilityGrant],
+                required_authorities: vec!["cap_arena_authority".to_string()],
+            },
+        };
+        let (nvme_id, nvme_contract, nvme_effects) =
+            crate::pcc_store_world_regalloc::derive_sw_import_id_with_role_binding(
+                &nvme_prog,
+                &nvme_binding,
+            )
+            .expect("derive nvme");
+
+        let mut catalog = ExactImportCatalog::new();
+        catalog
+            .register("os_cap_arena_exec", &cap_prog, cap_contract, cap_effects)
+            .expect("reg cap");
+        catalog
+            .register(
+                "os_nvme_boot_init_exec",
+                &boot_prog,
+                boot_contract,
+                boot_effects,
+            )
+            .expect("reg boot");
+        catalog
+            .register(
+                "os_nvme_queue_exec",
+                &nvme_prog,
+                nvme_contract,
+                nvme_effects,
+            )
+            .expect("reg nvme");
+
+        // Parse real v2 root SSA calling all 3 children via portable `SwImportId`s!
+        let root_ssa_src = format!(
+            r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {{
+  %p_cap = i64.add %world, 0
+  %p_nvme = i64.add %world, 8192
+  %b_rc = call_sw @os_nvme_boot_init_exec#{boot_id}(%p_nvme, %io, 16, 2048)
+  %p_rc = call_sw @os_cap_arena_exec#{cap_id}(%p_cap, %io, 2, 0)
+  %n_rc = call_sw @os_nvme_queue_exec#{nvme_id}(%p_nvme, %io, 1, %p_rc)
+  ret %n_rc
+}}
+"#
+        );
+        let root_prog = parse_store_world_ssa_with_exact_imports(&root_ssa_src, &reg, &catalog)
+            .expect("parse v2 root");
+
+        let mut imp_to_impl = BTreeMap::new();
+        imp_to_impl.insert(boot_id, "impl_nvme_boot_init".to_string());
+        imp_to_impl.insert(cap_id, "impl_cap_arena".to_string());
+        imp_to_impl.insert(nvme_id, "impl_nvme_queue".to_string());
+        let parsed_root_sites = ParsedCallSwSite::extract_from_store_world_ast_v2(
+            &root_prog,
+            &catalog,
+            &imp_to_impl,
+            &BTreeMap::new(),
+        )
+        .expect("extract v2 sites");
+        assert_eq!(parsed_root_sites.len(), 3);
+
+        // Build linked root binary WITH explicit 16-byte aligned inter-function `0xCC` padding!
+        let boot_bytes: Vec<u8> = vec![0x31, 0xC0, 0xC3]; // 3 B
+        let cap_bytes: Vec<u8> = vec![0x48, 0x31, 0xC0, 0xC3]; // 4 B
+        let nvme_bytes: Vec<u8> = vec![0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3]; // 6 B
+
+        // Caller prefix: 3 direct calls (15 B) + ret (1 B) = 16 B, followed by 16 B of 0xCC padding!
+        let caller_len = 16usize;
+        let pad1 = 16usize;
+        let boot_off = caller_len + pad1; // 32
+        let pad2 = 13usize; // align 35 -> 48
+        let cap_off = boot_off + boot_bytes.len() + pad2; // 48
+        let pad3 = 12usize; // align 52 -> 64
+        let nvme_off = cap_off + cap_bytes.len() + pad3; // 64
+        let total_pad = (pad1 + pad2 + pad3) as u64; // 41 B of pure 0xCC padding!
+
+        let boot_vaddr = ROOT_VADDR + boot_off as u64;
+        let cap_vaddr = ROOT_VADDR + cap_off as u64;
+        let nvme_vaddr = ROOT_VADDR + nvme_off as u64;
+
+        let build_fixture = |pad_byte: u8| {
+            let mut linked_root = Vec::new();
+            emit_test_call_rel32(&mut linked_root, ROOT_VADDR, boot_vaddr);
+            emit_test_call_rel32(&mut linked_root, ROOT_VADDR + 5, cap_vaddr);
+            emit_test_call_rel32(&mut linked_root, ROOT_VADDR + 10, nvme_vaddr);
+            linked_root.push(0xC3);
+            assert_eq!(linked_root.len(), caller_len);
+            linked_root.extend(std::iter::repeat_n(pad_byte, pad1));
+            linked_root.extend_from_slice(&boot_bytes);
+            linked_root.extend(std::iter::repeat_n(0xCCu8, pad2));
+            linked_root.extend_from_slice(&cap_bytes);
+            linked_root.extend(std::iter::repeat_n(0xCCu8, pad3));
+            linked_root.extend_from_slice(&nvme_bytes);
+
+            let mut bridge = Vec::new();
+            bridge.push(0xFA);
+            emit_test_call_rel32(&mut bridge, BASE_VADDR + 1, ROOT_VADDR);
+            bridge.push(0xF4);
+            let bridge_len = bridge.len() as u64;
+
+            let image = build_graph_test_pvh_elf(&bridge, &linked_root, 7);
+
+            let mk_rec = |fn_name: &str,
+                          ssa_b3: &str,
+                          code: &[u8],
+                          c_len: usize,
+                          vaddr_start: u64,
+                          stack_bound: u64,
+                          callees: Vec<crate::pcc_store_world::VerifiedStoreWorldCalleeInfo>,
+                          call_sites: Vec<VerifiedCallSiteInfo>| {
+                VerifyStoreWorldPccReceipt {
+                    schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+                    status: "verified".to_string(),
+                    verified: true,
+                    trust_model: PCC_TRUST_MODEL_DUAL_KERNEL.to_string(),
+                    program: format!("ssa:{fn_name}"),
+                    fn_name: fn_name.to_string(),
+                    ssa_blake3: Some(ssa_b3.to_string()),
+                    stmt_blake3: blake3_domain("noble-s2-graph-stmt/v1", fn_name.as_bytes()),
+                    semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+                    elf_blake3: blake3::Hash::from_bytes(image.image_blake3())
+                        .to_hex()
+                        .to_string(),
+                    extraction_mode: Some(
+                        crate::pcc_store_world::StoreWorldExtractionMode::StaticPvhVaddr,
+                    ),
+                    caller_len: c_len,
+                    linked_text_len: code.len(),
+                    frame_bytes: stack_bound.saturating_sub(8) as usize,
+                    static_stack_bound_bytes: stack_bound as usize,
+                    linked_text_blake3: hash_pcc_text_bytes(code),
+                    raw_linked_text_blake3: blake3::hash(code).to_hex().to_string(),
+                    verified_linked_text_hex: noble_ssa::pcc_ssa::bytes_to_hex(code),
+                    vaddr_start,
+                    vaddr_end: vaddr_start + code.len() as u64,
+                    callees,
+                    call_sites,
+                    transitive_isa_required: vec![],
+                    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+                    lean_ms: 10,
+                    axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                    inclusive_resource_verified: true,
+                    entry_pre_nonvacuous_verified: true,
+                    base_olean_pins: BTreeMap::new(),
+                    authenticated_base_olean_pins: None,
+                    independent_kernel_recheck: Some(
+                        crate::pcc_store_world::StoreWorldIndependentKernelReport {
+                            nanoda_passed: true,
+                            nanoda_ms: 6,
+                            nanoda_declarations_checked: 64,
+                            nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                            leanexport_ms: 4,
+                            exported_bytes: 2048,
+                            export_blake3: blake3_domain("noble-s2-graph-exp/v1", fn_name.as_bytes()),
+                            export_format_version: "3.1.2".to_string(),
+                            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                            leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                            nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                            leanchecker_paranoid_passed: true,
+                            leanchecker_paranoid_ms: 12,
+                            leanchecker_paranoid_sha256:
+                                PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                            exported_theorem_roots: vec![],
+                        },
+                    ),
+                    builtin_manifest_blake3: None,
+                    base_cert_blake3: None,
+                    release_receipt_blake3: None,
+                    release_receipt: None,
+                }
+            };
+
+            let boot_rec = mk_rec(
+                "os_nvme_boot_init_exec",
+                boot_prog.ssa_blake3(),
+                &boot_bytes,
+                boot_bytes.len(),
+                boot_vaddr,
+                32,
+                vec![],
+                vec![],
+            );
+            let cap_rec = mk_rec(
+                "os_cap_arena_exec",
+                cap_prog.ssa_blake3(),
+                &cap_bytes,
+                cap_bytes.len(),
+                cap_vaddr,
+                32,
+                vec![],
+                vec![],
+            );
+            let nvme_rec = mk_rec(
+                "os_nvme_queue_exec",
+                nvme_prog.ssa_blake3(),
+                &nvme_bytes,
+                nvme_bytes.len(),
+                nvme_vaddr,
+                40,
+                vec![],
+                vec![],
+            );
+            let root_rec = mk_rec(
+                "os_step_root_nvme_auth_exec",
+                root_prog.ssa_blake3(),
+                &linked_root,
+                caller_len,
+                ROOT_VADDR,
+                128,
+                vec![
+                    crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                        callee_idx: 0,
+                        name: "os_nvme_boot_init_exec".to_string(),
+                        builtin_kind: None,
+                        ssa_blake3: boot_prog.ssa_blake3().to_string(),
+                        raw_text_blake3: boot_rec.raw_linked_text_blake3.clone(),
+                        text_blake3: boot_rec.linked_text_blake3.clone(),
+                        target_offset: boot_off,
+                        byte_len: boot_bytes.len(),
+                        arity: 4,
+                        static_stack_bytes: 32,
+                        isa_required: vec![],
+                        body_subranges: vec![CodeBodySubrange {
+                            start_offset: 0,
+                            end_offset: boot_bytes.len() as u64,
+                        }],
+                    },
+                    crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                        callee_idx: 1,
+                        name: "os_cap_arena_exec".to_string(),
+                        builtin_kind: None,
+                        ssa_blake3: cap_prog.ssa_blake3().to_string(),
+                        raw_text_blake3: cap_rec.raw_linked_text_blake3.clone(),
+                        text_blake3: cap_rec.linked_text_blake3.clone(),
+                        target_offset: cap_off,
+                        byte_len: cap_bytes.len(),
+                        arity: 4,
+                        static_stack_bytes: 32,
+                        isa_required: vec![],
+                        body_subranges: vec![CodeBodySubrange {
+                            start_offset: 0,
+                            end_offset: cap_bytes.len() as u64,
+                        }],
+                    },
+                    crate::pcc_store_world::VerifiedStoreWorldCalleeInfo {
+                        callee_idx: 2,
+                        name: "os_nvme_queue_exec".to_string(),
+                        builtin_kind: None,
+                        ssa_blake3: nvme_prog.ssa_blake3().to_string(),
+                        raw_text_blake3: nvme_rec.raw_linked_text_blake3.clone(),
+                        text_blake3: nvme_rec.linked_text_blake3.clone(),
+                        target_offset: nvme_off,
+                        byte_len: nvme_bytes.len(),
+                        arity: 4,
+                        static_stack_bytes: 40,
+                        isa_required: vec![],
+                        body_subranges: vec![CodeBodySubrange {
+                            start_offset: 0,
+                            end_offset: nvme_bytes.len() as u64,
+                        }],
+                    },
+                ],
+                vec![
+                    VerifiedCallSiteInfo {
+                        site_id: "site_0".to_string(),
+                        callee_index: 0,
+                        callee_fn: "os_nvme_boot_init_exec".to_string(),
+                        callee_code_blake3: boot_rec.raw_linked_text_blake3.clone(),
+                        callee_ssa_blake3: boot_prog.ssa_blake3().to_string(),
+                        callee_contract_blake3: None,
+                    },
+                    VerifiedCallSiteInfo {
+                        site_id: "site_1".to_string(),
+                        callee_index: 1,
+                        callee_fn: "os_cap_arena_exec".to_string(),
+                        callee_code_blake3: cap_rec.raw_linked_text_blake3.clone(),
+                        callee_ssa_blake3: cap_prog.ssa_blake3().to_string(),
+                        callee_contract_blake3: None,
+                    },
+                    VerifiedCallSiteInfo {
+                        site_id: "site_2".to_string(),
+                        callee_index: 2,
+                        callee_fn: "os_nvme_queue_exec".to_string(),
+                        callee_code_blake3: nvme_rec.raw_linked_text_blake3.clone(),
+                        callee_ssa_blake3: nvme_prog.ssa_blake3().to_string(),
+                        callee_contract_blake3: None,
+                    },
+                ],
+            );
+
+            let attest = |impl_id: &str, rec: &VerifyStoreWorldPccReceipt| -> NodeReceiptAttestation {
+                let witness =
+                    InProcessVerifiedWitness::from_store_world_receipt(rec).expect("sw witness");
+                let derived = witness.derive_node_identity(true).expect("derive identity");
+                let binding = NodeReceiptBinding {
+                    impl_id: impl_id.to_string(),
+                    contract_id: derived.contract_id,
+                    abi_id: derived.abi_id,
+                    target_fabric: derived.target_fabric,
+                    expected_artifact_blake3: rec.raw_linked_text_blake3.clone(),
+                    impl_cert_blake3: derived.impl_cert_blake3,
+                    isa_required: derived.isa_required,
+                    max_stack_bytes: rec.static_stack_bound_bytes as u64,
+                    clobbers: derived.clobbers,
+                    step_grade: None,
+                };
+                NodeReceiptAttestation::from_in_process_verified(witness, &binding, true)
+                    .expect("in-process attestation")
+            };
+
+            let boot_att = attest("impl_nvme_boot_init", &boot_rec);
+            let cap_att = attest("impl_cap_arena", &cap_rec);
+            let nvme_att = attest("impl_nvme_queue", &nvme_rec);
+            let root_att = attest("impl_os_step_root", &root_rec);
+
+            let clobbers = derive_sysv_x86_64_clobbers(&BTreeSet::new());
+            let mk_leaf_node =
+                |impl_id: &str, att: &NodeReceiptAttestation, stack: u64, rx_len: usize| LinkNode {
+                    impl_id: impl_id.to_string(),
+                    spec_id: None,
+                    contract_id: att.contract_id().to_string(),
+                    abi_id: att.abi_id().to_string(),
+                    artifact_blake3: Some(att.artifact_blake3().to_string()),
+                    receipt_blake3: Some(att.receipt_blake3().to_string()),
+                    target_fabric: TargetFabric::X86_64,
+                    tier: VerifyTier::T1NativeBytes,
+                    isa_required: vec![],
+                    checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+                    max_stack_bytes: stack,
+                    live_stack_bytes: stack,
+                    clobbers: clobbers.clone(),
+                    step_grade: None,
+                    caps: vec![],
+                    oom_success_region: OomSuccessRegion::Scalar(0),
+                    repr_id: None,
+                    repr_descriptor: None,
+                    rx_pages: vec![],
+                    rx_bytes: rx_len as u64,
+                    arena_bytes: 4096,
+                    rank: 0,
+                    callee_assumptions: vec![],
+                };
+            let cap_node = mk_leaf_node("impl_cap_arena", &cap_att, 32, cap_bytes.len());
+            let boot_node = mk_leaf_node("impl_nvme_boot_init", &boot_att, 32, boot_bytes.len());
+            let nvme_node = mk_leaf_node("impl_nvme_queue", &nvme_att, 40, nvme_bytes.len());
+            let root_node = LinkNode {
+                impl_id: "impl_os_step_root".to_string(),
+                spec_id: None,
+                contract_id: root_att.contract_id().to_string(),
+                abi_id: root_att.abi_id().to_string(),
+                artifact_blake3: Some(root_att.artifact_blake3().to_string()),
+                receipt_blake3: Some(root_att.receipt_blake3().to_string()),
+                target_fabric: TargetFabric::X86_64,
+                tier: VerifyTier::T1NativeBytes,
+                isa_required: vec![],
+                checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+                max_stack_bytes: 128,
+                live_stack_bytes: 32,
+                clobbers: clobbers.clone(),
+                step_grade: None,
+                caps: vec![],
+                oom_success_region: OomSuccessRegion::Scalar(0),
+                repr_id: None,
+                repr_descriptor: None,
+                rx_pages: vec![],
+                rx_bytes: linked_root.len() as u64,
+                arena_bytes: 4096,
+                rank: 1,
+                callee_assumptions: vec![
+                    CallSiteAssumption {
+                        site_id: 0,
+                        expected_contract_id: boot_att.contract_id().to_string(),
+                        expected_spec_id: None,
+                        assumed_abi_id: None,
+                        target_fabric: TargetFabric::X86_64,
+                        max_stack_bytes: 32,
+                        allowed_clobbers: clobbers.clone(),
+                        step_grade: None,
+                        caps: vec![],
+                        oom_success_region: OomSuccessRegion::Scalar(0),
+                        expected_repr_id: None,
+                        caller_live_stack: 32,
+                        call_overhead: 8,
+                    },
+                    CallSiteAssumption {
+                        site_id: 1,
+                        expected_contract_id: cap_att.contract_id().to_string(),
+                        expected_spec_id: None,
+                        assumed_abi_id: None,
+                        target_fabric: TargetFabric::X86_64,
+                        max_stack_bytes: 32,
+                        allowed_clobbers: clobbers.clone(),
+                        step_grade: None,
+                        caps: vec![],
+                        oom_success_region: OomSuccessRegion::Scalar(0),
+                        expected_repr_id: None,
+                        caller_live_stack: 32,
+                        call_overhead: 8,
+                    },
+                    CallSiteAssumption {
+                        site_id: 2,
+                        expected_contract_id: nvme_att.contract_id().to_string(),
+                        expected_spec_id: None,
+                        assumed_abi_id: None,
+                        target_fabric: TargetFabric::X86_64,
+                        max_stack_bytes: 40,
+                        allowed_clobbers: clobbers,
+                        step_grade: None,
+                        caps: vec![],
+                        oom_success_region: OomSuccessRegion::Scalar(0),
+                        expected_repr_id: None,
+                        caller_live_stack: 32,
+                        call_overhead: 8,
+                    },
+                ],
+            };
+            // Sorted node order by impl_id:
+            // 0: impl_cap_arena, 1: impl_nvme_boot_init, 2: impl_nvme_queue, 3: impl_os_step_root
+            let mut manifest = LinksetManifest {
+                schema: LINKSET_SCHEMA.to_string(),
+                root_idx: 3,
+                nodes: vec![cap_node, boot_node, nvme_node, root_node],
+                edges: vec![
+                    LinkEdge {
+                        caller_idx: 3,
+                        site_id: 0,
+                        callee_idx: 1,
+                        state_token: None,
+                        subsumption_blake3: None,
+                    },
+                    LinkEdge {
+                        caller_idx: 3,
+                        site_id: 1,
+                        callee_idx: 0,
+                        state_token: None,
+                        subsumption_blake3: None,
+                    },
+                    LinkEdge {
+                        caller_idx: 3,
+                        site_id: 2,
+                        callee_idx: 2,
+                        state_token: None,
+                        subsumption_blake3: None,
+                    },
+                ],
+                rx_page_budget: 16,
+                rx_page_size: Some(DEFAULT_RX_PAGE_SIZE),
+                rx_byte_budget: Some(65_536),
+                heap_budget: 65_536,
+                max_instances: 16,
+                root_max_stack_bytes: Some(256),
+                state_token_aliases: vec![],
+                linkset_blake3: None,
+            };
+            manifest.linkset_blake3 = Some(compute_linkset_blake3(&manifest));
+
+            let bindings = vec![
+                RootGraphNodeBinding {
+                    impl_id: "impl_cap_arena".to_string(),
+                    sw_import_entry: Some(catalog.resolve_exact(&cap_id).unwrap().clone()),
+                    rx_range: image.rx_range(cap_vaddr, cap_bytes.len() as u64).unwrap(),
+                    entry_vaddr: cap_vaddr,
+                    caller_code_len: None,
+                    parsed_call_sw_sites: vec![],
+                },
+                RootGraphNodeBinding {
+                    impl_id: "impl_nvme_boot_init".to_string(),
+                    sw_import_entry: Some(catalog.resolve_exact(&boot_id).unwrap().clone()),
+                    rx_range: image.rx_range(boot_vaddr, boot_bytes.len() as u64).unwrap(),
+                    entry_vaddr: boot_vaddr,
+                    caller_code_len: None,
+                    parsed_call_sw_sites: vec![],
+                },
+                RootGraphNodeBinding {
+                    impl_id: "impl_nvme_queue".to_string(),
+                    sw_import_entry: Some(catalog.resolve_exact(&nvme_id).unwrap().clone()),
+                    rx_range: image.rx_range(nvme_vaddr, nvme_bytes.len() as u64).unwrap(),
+                    entry_vaddr: nvme_vaddr,
+                    caller_code_len: None,
+                    parsed_call_sw_sites: vec![],
+                },
+                RootGraphNodeBinding {
+                    impl_id: "impl_os_step_root".to_string(),
+                    sw_import_entry: None,
+                    rx_range: image
+                        .rx_range(ROOT_VADDR, linked_root.len() as u64)
+                        .unwrap(),
+                    entry_vaddr: ROOT_VADDR,
+                    caller_code_len: Some(caller_len as u64),
+                    parsed_call_sw_sites: parsed_root_sites.clone(),
+                },
+            ];
+
+            let policy = RootGraphReleasePolicy {
+                declared_root_impl_ids: vec!["impl_os_step_root".to_string()],
+                required_services: vec![
+                    RequiredServiceEdge {
+                        service_name: "nvme_boot_init".to_string(),
+                        required_event_id: "EV_BOOT_INIT".to_string(),
+                        root_event_site_id: 0,
+                        service_impl_id: "impl_nvme_boot_init".to_string(),
+                        expected_contract_id: boot_att.contract_id().to_string(),
+                    },
+                    RequiredServiceEdge {
+                        service_name: "cap_arena".to_string(),
+                        required_event_id: "EV_CAP_CHECK".to_string(),
+                        root_event_site_id: 1,
+                        service_impl_id: "impl_cap_arena".to_string(),
+                        expected_contract_id: cap_att.contract_id().to_string(),
+                    },
+                    RequiredServiceEdge {
+                        service_name: "nvme_queue".to_string(),
+                        required_event_id: "EV_NVME_OP".to_string(),
+                        root_event_site_id: 2,
+                        service_impl_id: "impl_nvme_queue".to_string(),
+                        expected_contract_id: nvme_att.contract_id().to_string(),
+                    },
+                ],
+                admit_policy: AdmitPolicy {
+                    allowed_tiers: vec![VerifyTier::T1NativeBytes],
+                    banned_checkers: vec!["legacy-broken-checker-v0".to_string()],
+                    revoked_impls: vec![],
+                    isa_profile: vec![],
+                },
+                approved_subsumptions: BTreeMap::new(),
+                require_independent_kernel: true,
+            };
+
+            (
+                image,
+                manifest,
+                policy,
+                vec![cap_att, boot_att, nvme_att, root_att],
+                bindings,
+                bridge_len,
+                linked_root.len() as u64,
+            )
+        };
+
+        // 1. POSITIVE: portable SwImportId resolution + boot-init leaf closure + exact non-padding
+        //    body union (`caller ∪ children`, strictly excluding 41 B of `0xCC` padding!).
+        let (image, manifest, policy, receipts, bindings, bridge_len, linked_len) =
+            build_fixture(0xCC);
+        let graph = CertifiedRootGraph::validate_with_import_catalog(
+            &image,
+            &manifest,
+            &policy,
+            &receipts,
+            &bindings,
+            &catalog,
+        )
+        .expect("portable SwImportId 4-node graph with boot-init leaf MUST pass");
+
+        let expected_body_union =
+            (caller_len + boot_bytes.len() + cap_bytes.len() + nvme_bytes.len()) as u64;
+        assert_eq!(graph.node_count(), 4);
+        assert_eq!(graph.verified_three_way_sites(), 3);
+        assert_eq!(graph.root_linked_range().len(), linked_len);
+        assert_eq!(graph.root_caller_body_range().len(), caller_len as u64);
+        assert_eq!(graph.proven_body_ranges().len(), 4);
+        assert_eq!(graph.proven_body_union_bytes(), expected_body_union);
+        assert_eq!(graph.root_padding_bytes(), total_pad);
+        assert_eq!(
+            graph.root_linked_range().len(),
+            graph.proven_body_union_bytes() + graph.root_padding_bytes()
+        );
+
+        // Verify bridge audit against CertifiedRootGraph NEVER credits the 41 B of `0xCC` padding!
+        let entry = crate::bridge_audit::BridgeEntrySpec {
+            pvh_boot_entry_vaddr: BASE_VADDR,
+            pm32_boot_range: None,
+            idt_entry_vaddrs: vec![],
+            bridge_rx_range: crate::bridge_audit::VaddrRange::new(BASE_VADDR, bridge_len),
+            allow_int3_trap_padding: true,
+        };
+        let witness =
+            crate::bridge_audit::audit_bridge_against_certified_graph(&image, &graph, &entry)
+                .expect("bridge audit against portable SwImportId graph must pass");
+        assert_eq!(
+            witness.proven_body_bytes(),
+            expected_body_union,
+            "proven_body_bytes MUST exclude inter-function 0xCC padding!"
+        );
+        assert_eq!(
+            witness.unverified_rx_bytes(),
+            3 * 4096 - expected_body_union,
+            "unverified_rx_bytes MUST NOT credit 0xCC alignment padding!"
+        );
+
+        // 2. NEGATIVE: smuggled non-0xCC byte (`0x90`) inside inter-function padding -> FAILS CLOSED!
+        let (img_bad_pad, m_bp, p_bp, r_bp, b_bp, _, _) = build_fixture(0x90);
+        let err_bad_pad = CertifiedRootGraph::validate_with_import_catalog(
+            &img_bad_pad,
+            &m_bp,
+            &p_bp,
+            &r_bp,
+            &b_bp,
+            &catalog,
+        )
+        .expect_err("non-0xCC byte inside inter-function padding MUST fail closed");
+        assert_eq!(err_bad_pad.code, E_GRAPH_IMAGE_BINDING_MISMATCH);
+
+        // 3. NEGATIVE: forged/swapped child SwImportEntry (pairing cap_id's entry with boot_init's
+        //    attested receipt) -> FAILS CLOSED with E_GRAPH_THREE_WAY_SITE_MISMATCH!
+        let mut bad_bindings = bindings.clone();
+        bad_bindings[1].sw_import_entry = Some(catalog.resolve_exact(&cap_id).unwrap().clone());
+        let err_forged_sw = CertifiedRootGraph::validate_with_import_catalog(
+            &image,
+            &manifest,
+            &policy,
+            &receipts,
+            &bad_bindings,
+            &catalog,
+        )
+        .expect_err("swapped SwImportEntry digest MUST fail closed");
+        assert_eq!(err_forged_sw.code, E_GRAPH_THREE_WAY_SITE_MISMATCH);
+
+        // 4. NEGATIVE: forged child ELF bytes (1-byte tamper `mov eax, 0` -> `mov eax, 1` inside
+        //    placed `nvme_queue` ELF bytes while presenting the original attested receipt) ->
+        //    FAILS CLOSED with E_GRAPH_IMAGE_BINDING_MISMATCH!
+        let mut tampered_linked = Vec::new();
+        emit_test_call_rel32(&mut tampered_linked, ROOT_VADDR, boot_vaddr);
+        emit_test_call_rel32(&mut tampered_linked, ROOT_VADDR + 5, cap_vaddr);
+        emit_test_call_rel32(&mut tampered_linked, ROOT_VADDR + 10, nvme_vaddr);
+        tampered_linked.push(0xC3);
+        tampered_linked.extend(std::iter::repeat_n(0xCCu8, pad1));
+        tampered_linked.extend_from_slice(&boot_bytes);
+        tampered_linked.extend(std::iter::repeat_n(0xCCu8, pad2));
+        tampered_linked.extend_from_slice(&cap_bytes);
+        tampered_linked.extend(std::iter::repeat_n(0xCCu8, pad3));
+        let mut forged_nvme_bytes = nvme_bytes.clone();
+        forged_nvme_bytes[1] = 0x01; // mov eax, 1 instead of mov eax, 0!
+        tampered_linked.extend_from_slice(&forged_nvme_bytes);
+
+        let mut bridge_t = Vec::new();
+        bridge_t.push(0xFA);
+        emit_test_call_rel32(&mut bridge_t, BASE_VADDR + 1, ROOT_VADDR);
+        bridge_t.push(0xF4);
+        let tampered_image = build_graph_test_pvh_elf(&bridge_t, &tampered_linked, 8);
+        let tampered_bindings = vec![
+            RootGraphNodeBinding {
+                impl_id: "impl_cap_arena".to_string(),
+                sw_import_entry: Some(catalog.resolve_exact(&cap_id).unwrap().clone()),
+                rx_range: tampered_image
+                    .rx_range(cap_vaddr, cap_bytes.len() as u64)
+                    .unwrap(),
+                entry_vaddr: cap_vaddr,
+                caller_code_len: None,
+                parsed_call_sw_sites: vec![],
+            },
+            RootGraphNodeBinding {
+                impl_id: "impl_nvme_boot_init".to_string(),
+                sw_import_entry: Some(catalog.resolve_exact(&boot_id).unwrap().clone()),
+                rx_range: tampered_image
+                    .rx_range(boot_vaddr, boot_bytes.len() as u64)
+                    .unwrap(),
+                entry_vaddr: boot_vaddr,
+                caller_code_len: None,
+                parsed_call_sw_sites: vec![],
+            },
+            RootGraphNodeBinding {
+                impl_id: "impl_nvme_queue".to_string(),
+                sw_import_entry: Some(catalog.resolve_exact(&nvme_id).unwrap().clone()),
+                rx_range: tampered_image
+                    .rx_range(nvme_vaddr, forged_nvme_bytes.len() as u64)
+                    .unwrap(),
+                entry_vaddr: nvme_vaddr,
+                caller_code_len: None,
+                parsed_call_sw_sites: vec![],
+            },
+            RootGraphNodeBinding {
+                impl_id: "impl_os_step_root".to_string(),
+                sw_import_entry: None,
+                rx_range: tampered_image
+                    .rx_range(ROOT_VADDR, tampered_linked.len() as u64)
+                    .unwrap(),
+                entry_vaddr: ROOT_VADDR,
+                caller_code_len: Some(caller_len as u64),
+                parsed_call_sw_sites: parsed_root_sites,
+            },
+        ];
+        let err_forged_rx = CertifiedRootGraph::validate_with_import_catalog(
+            &tampered_image,
+            &manifest,
+            &policy,
+            &receipts,
+            &tampered_bindings,
+            &catalog,
+        )
+        .expect_err("forged child ELF bytes MUST fail closed");
+        assert_eq!(err_forged_rx.code, E_GRAPH_IMAGE_BINDING_MISMATCH);
     }
 
     #[test]
