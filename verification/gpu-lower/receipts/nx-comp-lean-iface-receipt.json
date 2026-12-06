@@ -1,0 +1,238 @@
+{
+  "schema": "noble.nx_comp_lean_iface_receipt.v1",
+  "milestone": "nx-comp-lean-iface",
+  "track": "Astra 6.2 Mandatory Composition Track 1B",
+  "git_commit": "3f8480bc8513df8241345dd8359b762664ebdc77",
+  "verified": true,
+  "proof_relpath": "verification/gpu-lower/proofs/NobleAuthorityInterfaceSem.lean",
+  "proof_sha256": "55cb960b61b7cc54d8142b8dead761b56718ce6f479a64fd8ba533aac14d1c5e",
+  "imported_store_world_relpath": "verification/gpu-lower/proofs/X86_64StoreWorldSem.lean",
+  "imported_store_world_sha256": "4b682067e015b553df2fc72a532c9be58e46956a5bee27de59f0b436f3bd5ff7",
+  "line_count": 3473,
+  "public_theorem_count": 31,
+  "exported_declaration_count": 32,
+  "exported_declarations": [
+    "NobleAuthorityInterfaceSem.evalWithEvents_erases_to_evalStoreWorldProg",
+    "NobleAuthorityInterfaceSem.checkEventTraceAuthFrom_append",
+    "NobleAuthorityInterfaceSem.execStoreWorldLinked_to_logged",
+    "NobleAuthorityInterfaceSem.execStoreWorldLinkedLogged_erases_to_linked",
+    "NobleAuthorityInterfaceSem.execStoreWorldLinkedLogged_composite_no_direct_protected_access",
+    "NobleAuthorityInterfaceSem.neg_transient_unauthorized_write_detected",
+    "NobleAuthorityInterfaceSem.neg_transient_unauthorized_read_detected",
+    "NobleAuthorityInterfaceSem.childByteFact_of_validateStoreWorldLinked",
+    "NobleAuthorityInterfaceSem.derive_child_interface",
+    "NobleAuthorityInterfaceSem.parametric_caller_composition",
+    "NobleAuthorityInterfaceSem.parametric_caller_composition_single",
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_arity_ok",
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_validated",
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_safe",
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_nonvacuous",
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_source_fact",
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_byte_fact",
+    "NobleAuthorityInterfaceSem.gpuFbCommit_arity_ok",
+    "NobleAuthorityInterfaceSem.gpuFbCommit_validated",
+    "NobleAuthorityInterfaceSem.gpuFbCommit_safe",
+    "NobleAuthorityInterfaceSem.gpuFbCommit_nonvacuous",
+    "NobleAuthorityInterfaceSem.gpuFbCommit_source_fact",
+    "NobleAuthorityInterfaceSem.gpuFbCommit_byte_fact",
+    "NobleAuthorityInterfaceSem.osStepGpuDraw_parametric_source_ok",
+    "NobleAuthorityInterfaceSem.osStepGpuDraw_validated",
+    "NobleAuthorityInterfaceSem.osStepGpuDraw_certified",
+    "NobleAuthorityInterfaceSem.gpu_draw_approved_path_succeeds",
+    "NobleAuthorityInterfaceSem.gpu_draw_missing_permit_rejected",
+    "NobleAuthorityInterfaceSem.gpu_draw_stale_generation_permit_rejected",
+    "NobleAuthorityInterfaceSem.gpu_draw_wrong_surface_permit_rejected",
+    "NobleAuthorityInterfaceSem.gpu_draw_dummy_call_ignored_denial_rejected",
+    "NobleAuthorityInterfaceSem.gpu_draw_acceptance_nonvacuous_witnesses"
+  ],
+  "axioms": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+  ],
+  "theorem_axioms": {
+    "NobleAuthorityInterfaceSem.evalWithEvents_erases_to_evalStoreWorldProg": [
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.checkEventTraceAuthFrom_append": [
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.execStoreWorldLinked_to_logged": [
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.execStoreWorldLinkedLogged_erases_to_linked": [
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.execStoreWorldLinkedLogged_composite_no_direct_protected_access": [
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.neg_transient_unauthorized_write_detected": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.neg_transient_unauthorized_read_detected": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.childByteFact_of_validateStoreWorldLinked": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.derive_child_interface": [
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.parametric_caller_composition": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.parametric_caller_composition_single": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_arity_ok": [
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_validated": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_safe": [
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_source_fact": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_byte_fact": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpuFbCommit_arity_ok": [
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpuFbCommit_validated": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpuFbCommit_safe": [
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpuFbCommit_source_fact": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpuFbCommit_byte_fact": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.osStepGpuDraw_parametric_source_ok": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.osStepGpuDraw_validated": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.osStepGpuDraw_certified": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpu_draw_approved_path_succeeds": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpu_draw_missing_permit_rejected": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpu_draw_stale_generation_permit_rejected": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpu_draw_wrong_surface_permit_rejected": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpu_draw_dummy_call_ignored_denial_rejected": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpu_draw_acceptance_nonvacuous_witnesses": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "NobleAuthorityInterfaceSem.gpuCapAuthority_nonvacuous": [],
+    "NobleAuthorityInterfaceSem.gpuFbCommit_nonvacuous": []
+  },
+  "sorry_count": 0,
+  "forbidden_token_count": 0,
+  "lean_warnings": 0,
+  "independent_kernels": {
+    "lean_version": "4.35.0",
+    "base_closure_ms": 222736.739,
+    "lean_compile_ms": 5756.836,
+    "axiom_audit_ms": 531.775,
+    "leanexport_ms": 3003.889,
+    "export_lines": 1521325,
+    "export_bytes": 78584659,
+    "nanoda_passed": true,
+    "nanoda_ms": 8746.332,
+    "nanoda_declarations_checked": 6194,
+    "nanoda_stack_size_bytes": 8388608,
+    "nanoda_unpermitted_axiom_hard_error": true,
+    "nanoda_unsafe_permit_all_axioms": false,
+    "leanchecker_paranoid_passed": true,
+    "leanchecker_paranoid_ms": 252199.575
+  },
+  "architectural_guarantees": {
+    "operational_event_erasure": "NobleAuthorityInterfaceSem.evalWithEvents_erases_to_evalStoreWorldProg",
+    "machine_logged_event_erasure": "NobleAuthorityInterfaceSem.execStoreWorldLinkedLogged_erases_to_linked",
+    "composite_no_direct_protected_access": "NobleAuthorityInterfaceSem.execStoreWorldLinkedLogged_composite_no_direct_protected_access",
+    "transient_unauthorized_write_detected": "NobleAuthorityInterfaceSem.neg_transient_unauthorized_write_detected",
+    "transient_unauthorized_read_detected": "NobleAuthorityInterfaceSem.neg_transient_unauthorized_read_detected",
+    "three_fact_interface_derivation": "NobleAuthorityInterfaceSem.derive_child_interface",
+    "child_byte_fact_from_validator": "NobleAuthorityInterfaceSem.childByteFact_of_validateStoreWorldLinked",
+    "parametric_caller_composition": "NobleAuthorityInterfaceSem.parametric_caller_composition",
+    "parametric_caller_composition_single": "NobleAuthorityInterfaceSem.parametric_caller_composition_single",
+    "os_step_parametric_source_proof": "NobleAuthorityInterfaceSem.osStepGpuDraw_parametric_source_ok",
+    "os_step_linked_binary_validated": "NobleAuthorityInterfaceSem.osStepGpuDraw_validated",
+    "os_step_end_to_end_certified": "NobleAuthorityInterfaceSem.osStepGpuDraw_certified"
+  },
+  "acceptance_tests": {
+    "test_1_approved_path_succeeds": "NobleAuthorityInterfaceSem.gpu_draw_approved_path_succeeds",
+    "test_2_missing_permit_rejected": "NobleAuthorityInterfaceSem.gpu_draw_missing_permit_rejected",
+    "test_3_stale_generation_permit_rejected": "NobleAuthorityInterfaceSem.gpu_draw_stale_generation_permit_rejected",
+    "test_4_wrong_surface_permit_rejected": "NobleAuthorityInterfaceSem.gpu_draw_wrong_surface_permit_rejected",
+    "test_5_dummy_call_ignored_denial_rejected": "NobleAuthorityInterfaceSem.gpu_draw_dummy_call_ignored_denial_rejected",
+    "constructive_nonvacuity_witnesses": "NobleAuthorityInterfaceSem.gpu_draw_acceptance_nonvacuous_witnesses"
+  },
+  "wall_ms": 493130.754
+}
