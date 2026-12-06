@@ -1,0 +1,60 @@
+{
+  "schema": "noble-p3b-bao-stream-receipt/v1",
+  "milestone": "Phase 3B Track 5 (Roadmap Gap 6: Verified Streaming Merkle Chunk Verifier)",
+  "kernel_source": "kernels/os/os_bao_stream.nssa",
+  "lean_spec_source": "verification/gpu-lower/proofs/NobleBaoStreamSpec.lean",
+  "cryptographic_honesty_note": "Uses a compact 128-bit domain-separated ARX leaf/parent Merkle compression function fitting within a single 4 KiB W^X RX page (<= 4,096 B) rather than full 256-bit BLAKE3; collision-resistance of (compressLeaf, compressParent) is stated explicitly as a hypothesis in NobleBaoStreamSpec.bao_tampered_chunk_fails_closed_under_cr.",
+  "stage1_lean_spec": {
+    "module": "NobleBaoStreamSpec",
+    "lean_version": "4.35.0",
+    "theorems_verified": [
+      "NobleBaoStreamSpec.bao_init_satisfies_inv",
+      "NobleBaoStreamSpec.bao_valid_path_accepts_and_advances",
+      "NobleBaoStreamSpec.bao_tampered_chunk_fails_closed_under_cr",
+      "NobleBaoStreamSpec.bao_aborted_stream_rejects_all_subsequent_chunks",
+      "NobleBaoStreamSpec.bao_trace_preserves_inv"
+    ],
+    "axioms_used": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "zero_sorry": true,
+    "zero_warnings": true,
+    "lean_wall_ms": 375.817,
+    "nanoda_8mb_passed": true,
+    "nanoda_wall_ms": 183.964,
+    "leanchecker_paranoid_fresh_passed": true,
+    "leanchecker_paranoid_wall_ms": 45156.76
+  },
+  "stage2_store_world_pcc": {
+    "function": "os_bao_stream_exec",
+    "text_bytes": 3975,
+    "fits_single_4k_rx_page": true,
+    "compile_wall_ms": 2.018,
+    "pcc_verified": true,
+    "pcc_wall_ms": 560844.668,
+    "pcc_independent_kernel": "lean4.35+nanoda-8MB+leanchecker-paranoid",
+    "elf_1bit_tamper_rejected": true,
+    "elf_1bit_tamper_error_code": "E_PCC_SW_BYTES_MISMATCH"
+  },
+  "stage3_zen5_prot_none": {
+    "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "prot_none_guard_alignments": [
+      "hi",
+      "lo"
+    ],
+    "total_live_calls": 5400,
+    "valid_chunks_accepted": 3200,
+    "tamper_1bit_payload_rejected_neg40": 200,
+    "tamper_chunk_idx_swap_rejected_neg40": 200,
+    "post_abort_rejected_neg42": 200,
+    "duplicate_chunk_rejected_neg43": 200,
+    "oob_chunk_rejected_neg41": 200,
+    "bad_args_rejected_neg44": 200,
+    "mismatches": 0,
+    "sigsegv": 0,
+    "wall_ms": 11.575
+  },
+  "status": "PASS"
+}

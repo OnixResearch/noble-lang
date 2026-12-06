@@ -1,0 +1,250 @@
+// Phase 3B Track 5 (Roadmap Gap 6): Pure Noble SSA Verified Streaming Merkle Chunk Verifier
+// (`bao-tree`-style incremental 4 KiB chunk streaming verifier).
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (0 Clang/LLVM,
+// <= 4,096 B `.text` — single 4 KiB W^X RX page) and independently verified down to exact
+// loader-view machine bytes by `noble-pcc verify-store-world-pcc --independent-kernel`
+// (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid --fresh`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn os_bao_stream_exec(buf.u8 %st, buf.u8 %io, %op: i64, %arg: i64) -> i64
+//   %st  : writable 256 B stream verifier state
+//   %io  : writable 256 B request/response block
+//   %op  : 0=OP_INIT_STREAM | 1=OP_VERIFY_CHUNK | 2=OP_QUERY_STATUS
+//   %arg : chunk_idx for OP_VERIFY_CHUNK (0..total_chunks-1); reserved for other ops
+//
+// `%st` layout (256 B, all words u64 LE):
+//   [0]   root_cv_lo
+//   [8]   root_cv_hi
+//   [16]  total_chunks (1..=256)
+//   [24]  tree_depth (1..=8)
+//   [32]  chunks_verified (0..=total_chunks)
+//   [40]  rejected_count
+//   [48]  stream_aborted (0 or 1)
+//   [56]  reserved
+//   [64..96) verified_bitmap (4 x u64 = 256 bits)
+//
+// `%io` layout (256 B, all words u64 LE):
+//   OP_INIT_STREAM (0):
+//     [0]  root_cv_lo
+//     [8]  root_cv_hi
+//     [16] total_chunks (1..=256)
+//     [24] tree_depth (1..=8)
+//   OP_VERIFY_CHUNK (1):
+//     [0..32)   payload words w0..w3 (4 x u64)
+//     [64..192) Merkle authentication path: level d in 0..depth-1 at 64 + d*16 (sib_lo, sib_hi)
+//   OP_QUERY_STATUS (2):
+//     [0]  chunks_verified
+//     [8]  total_chunks
+//     [16] rejected_count
+//     [24] stream_aborted
+//
+// Return codes:
+//     0  OK (or chunks_verified for OP_QUERY_STATUS)
+//   -40  ERR_BAO_MERKLE_MISMATCH (sets stream_aborted=1, increments rejected_count)
+//   -41  ERR_CHUNK_OOB (chunk_idx >= total_chunks, 0 state mutation)
+//   -42  ERR_STREAM_ABORTED (stream already aborted, 0 state mutation)
+//   -43  ERR_DUPLICATE_CHUNK (chunk_idx already verified, 0 state mutation)
+//   -44  ERR_BAD_ARGS (invalid op or init params, 0 state mutation)
+@pre writable_const 0 256
+@pre writable_const 1 256
+fn os_bao_stream_exec(buf.u8 %st, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+
+  %leaf_iv0 = const 0x6A09E667F3BCC908
+  %leaf_iv1 = const 0xBB67AE8584CAA73B
+  %par_iv0  = const 0x3C6EF372FE94F82B
+  %par_iv1  = const 0xA54FF53A5F1D36F1
+  %root_tag = const 0x510E527FADE682D1
+
+  // Derived base pointers for reflective `checkStoreWorldSafe`.
+  %p_bm    = i64.add %st, 64
+  %p_siblo = i64.add %io, 64
+  %p_sibhi = i64.add %io, 72
+
+  let mut %rc = -44
+
+  %is_op0 = i64.eq %op, %c0
+  if %is_op0 {
+    // ---------------- OP_INIT_STREAM (0) ----------------
+    %in_rlo   = buf.load.u64 %io, %c0
+    %in_rhi   = buf.load.u64 %io, %c8
+    %in_total = buf.load.u64 %io, %c16
+    %in_depth = buf.load.u64 %io, %c24
+
+    %tot_m1 = i64.sub %in_total, %c1
+    %tot_ok = i64.ult %tot_m1, 256
+    %dep_m1 = i64.sub %in_depth, %c1
+    %dep_ok = i64.ult %dep_m1, %c8
+    %init_ok = i64.and %tot_ok, %dep_ok
+
+    if %init_ok {
+      buf.store.u64 %st, %c0, %in_rlo
+      buf.store.u64 %st, %c8, %in_rhi
+      buf.store.u64 %st, %c16, %in_total
+      buf.store.u64 %st, %c24, %in_depth
+      buf.store.u64 %st, %c32, %c0
+      buf.store.u64 %st, %c40, %c0
+      buf.store.u64 %st, %c48, %c0
+      buf.store.u64 %p_bm, %c0, %c0
+      buf.store.u64 %p_bm, %c8, %c0
+      buf.store.u64 %p_bm, %c16, %c0
+      buf.store.u64 %p_bm, %c24, %c0
+      %rc = const 0
+    } else {
+    }
+  } else {
+    %is_op1 = i64.eq %op, %c1
+    if %is_op1 {
+      // ---------------- OP_VERIFY_CHUNK (1) ----------------
+      %aborted = buf.load.u64 %st, %c48
+      %not_aborted = i64.eq %aborted, %c0
+      if %not_aborted {
+        %total = buf.load.u64 %st, %c16
+        %idx_ok = i64.ult %arg, %total
+        if %idx_ok {
+          // Check verified_bitmap for duplicate chunk_idx.
+          %w_idx = i64.shr %arg, 6
+          %w_sh  = i64.shl %w_idx, 3
+          %w_off = i64.and %w_sh, 0x18
+          %b_idx = i64.and %arg, 63
+          %bit   = i64.shl %c1, %b_idx
+          %bm_w  = buf.load.u64 %p_bm, %w_off
+          %seen  = i64.and %bm_w, %bit
+          %is_new = i64.eq %seen, %c0
+          if %is_new {
+            // Load 4 payload words from %io[0..32).
+            %w0 = buf.load.u64 %io, %c0
+            %w1 = buf.load.u64 %io, %c8
+            %w2 = buf.load.u64 %io, %c16
+            %w3 = buf.load.u64 %io, %c24
+
+            // Domain-separated ARX leaf compression: compress_leaf(chunk_idx, w0..w3).
+            %l0 = i64.xor %leaf_iv0, %arg
+            %l1 = i64.add %leaf_iv1, %w0
+            %l2 = i64.xor %l0, %w1
+            %l3 = i64.add %l1, %w2
+            %l4 = i64.xor %l2, %w3
+
+            // ARX mix
+            %r1a = i64.add %l4, %l3
+            %r1b = i64.shl %r1a, 13
+            %r1c = i64.shr %r1a, 51
+            %r1d = i64.or %r1b, %r1c
+            %r1e = i64.xor %r1d, %l1
+            %r1f = i64.add %r1e, %arg
+
+            let mut %cv_lo = i64.xor %r1f, %w2
+            let mut %cv_hi = i64.add %l3, %r1f
+
+            // Fold up `tree_depth` parent levels (static loop bound 8 for checkStoreWorldSafe).
+            %depth = buf.load.u64 %st, %c24
+            %dep_m1_chk = i64.sub %depth, %c1
+            for %d in 0..%c8 {
+              %d_active = i64.ult %d, %depth
+              if %d_active {
+                %d_sh  = i64.shl %d, 4
+                %d_off = i64.and %d_sh, 0x70
+                %sib_lo = buf.load.u64 %p_siblo, %d_off
+                %sib_hi = buf.load.u64 %p_sibhi, %d_off
+
+                %idx_sh = i64.shr %arg, %d
+                %is_right = i64.and %idx_sh, %c1
+
+                let mut %left_lo  = %cv_lo
+                let mut %left_hi  = %cv_hi
+                let mut %right_lo = %sib_lo
+                let mut %right_hi = %sib_hi
+                if %is_right {
+                  %left_lo  = %sib_lo
+                  %left_hi  = %sib_hi
+                  %right_lo = %cv_lo
+                  %right_hi = %cv_hi
+                } else {
+                }
+
+                // Domain-separated ARX parent compression with root flag on final level.
+                %is_root = i64.eq %d, %dep_m1_chk
+                let mut %p0 = i64.xor %par_iv0, %left_lo
+                let mut %p1 = i64.add %par_iv1, %left_hi
+                if %is_root {
+                  %p0 = i64.xor %p0, %root_tag
+                  %p1 = i64.add %p1, %root_tag
+                } else {
+                }
+
+                %p2 = i64.xor %p0, %right_lo
+                %p3 = i64.add %p1, %right_hi
+
+                // Parent ARX mix
+                %pm1a = i64.add %p2, %p3
+                %pm1b = i64.shl %pm1a, 17
+                %pm1c = i64.shr %pm1a, 47
+                %pm1d = i64.or %pm1b, %pm1c
+                %pm1e = i64.xor %pm1d, %left_hi
+
+                %cv_lo = i64.xor %pm1e, %right_hi
+                %cv_hi = i64.add %p3, %pm1e
+              } else {
+              }
+            }
+
+            // Compare computed (cv_lo, cv_hi) against expected (root_cv_lo, root_cv_hi).
+            %exp_lo = buf.load.u64 %st, %c0
+            %exp_hi = buf.load.u64 %st, %c8
+            %eq_lo  = i64.eq %cv_lo, %exp_lo
+            %eq_hi  = i64.eq %cv_hi, %exp_hi
+            %match  = i64.and %eq_lo, %eq_hi
+
+            if %match {
+              %bm_new = i64.or %bm_w, %bit
+              buf.store.u64 %p_bm, %w_off, %bm_new
+              %ver = buf.load.u64 %st, %c32
+              %ver_new = i64.add %ver, %c1
+              buf.store.u64 %st, %c32, %ver_new
+              %rc = const 0
+            } else {
+              %rej = buf.load.u64 %st, %c40
+              %rej_new = i64.add %rej, %c1
+              buf.store.u64 %st, %c40, %rej_new
+              buf.store.u64 %st, %c48, %c1
+              %rc = const -40
+            }
+          } else {
+            %rc = const -43
+          }
+        } else {
+          %rc = const -41
+        }
+      } else {
+        %rc = const -42
+      }
+    } else {
+      %is_op2 = i64.eq %op, %c2
+      if %is_op2 {
+        // ---------------- OP_QUERY_STATUS (2) ----------------
+        %q_ver = buf.load.u64 %st, %c32
+        %q_tot = buf.load.u64 %st, %c16
+        %q_rej = buf.load.u64 %st, %c40
+        %q_abt = buf.load.u64 %st, %c48
+        buf.store.u64 %io, %c0, %q_ver
+        buf.store.u64 %io, %c8, %q_tot
+        buf.store.u64 %io, %c16, %q_rej
+        buf.store.u64 %io, %c24, %q_abt
+        %rc = %q_ver
+      } else {
+        %rc = const -44
+      }
+    }
+  }
+
+  ret %rc
+}
