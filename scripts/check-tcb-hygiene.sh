@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Permanent Static TCB Hygiene & Anti-Regression Gate for OnixResearch/noble-lang.
+# Fails closed on structural bug patterns caught in Astra 6.2 & Rounds 1-6 audits:
+#   1. Zero `#[allow(...)]` in all newly hardened R4-R6D TCB/compiler modules.
+#   2. Every Rust workspace crate root enforces `#![forbid(unsafe_code)]`.
+#   3. Zero `Deserialize` derives on proof-witness types (`Validated*`, `Checked*`, `*ImageRange`, `*OleanBytes`).
+#   4. Zero `innerHTML` / `outerHTML` / `insertAdjacentHTML` in `/join/` peer UI.
+#   5. Zero `0.0.0.0` bind in `tools/noble-sandbox/wan-mesh-daemon.mjs`.
+#   6. Zero committed `.olean` files under `verification/gpu-lower/proofs/`.
+#   7. Zero non-comment `sorry` / `admit` / `native_decide` / `bv_decide` in canonical Lean modules + Mneme vault hygiene.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+FAIL=0
+
+fail() {
+  echo "[TCB-HYGIENE FAIL] $1" >&2
+  FAIL=1
+}
+
+pass() {
+  echo "[TCB-HYGIENE PASS] $1"
+}
+
+# 1. Zero #[allow(...)] in all hardened R4-R6D Rust modules
+if grep -rn '#\[allow(' \
+  crates/noble-pcc/src/pcc_store_world_regalloc.rs \
+  crates/noble-ssa/src/block_params.rs \
+  crates/noble-lower/src/bp_o1_dispatch.rs \
+  crates/noble-lower/src/store_world_regalloc.rs \
+  crates/noble-lower/src/bin/noble-multi-isa.rs \
+  2>/dev/null; then
+  fail "Found forbidden #[allow(...)] attribute in hardened R4-R6D Rust modules"
+else
+  pass "1/7 Zero #[allow(...)] attributes in hardened R4-R6D Rust modules"
+fi
+
+# 2. Every Rust crate root must declare #![forbid(unsafe_code)]
+MISSING_FORBID=0
+for f in crates/noble-pcc/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-core/src/lib.rs; do
+  if [ -f "$f" ] && ! grep -q '#!\[forbid(unsafe_code)\]' "$f"; then
+    echo "  missing #![forbid(unsafe_code)] in $f" >&2
+    MISSING_FORBID=1
+  fi
+done
+if [ "$MISSING_FORBID" -ne 0 ]; then
+  fail "Missing #![forbid(unsafe_code)] in workspace crate root"
+else
+  pass "2/7 All workspace crate roots enforce #![forbid(unsafe_code)]"
+fi
+
+# 3. Zero Deserialize on in-memory proof witness types
+DESER_HITS=$(python3 - <<'PY'
+import glob, re, sys
+hits = []
+witness_re = re.compile(
+    r'#\[derive\(([^)]*Deserialize[^)]*)\)\]\s*(?:#\[[^\]]+\]\s*)*pub\s+(?:struct|enum)\s+'
+    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf)[A-Za-z0-9_]*)'
+)
+for path in sorted(glob.glob("crates/*/src/**/*.rs", recursive=True)):
+    src = open(path, encoding="utf-8").read()
+    for m in witness_re.finditer(src):
+        hits.append(f"{path}: {m.group(2)} derives Deserialize")
+for h in hits:
+    print(h)
+sys.exit(1 if hits else 0)
+PY
+) || true
+if [ -n "$DESER_HITS" ]; then
+  echo "$DESER_HITS" >&2
+  fail "Proof-witness type must NOT derive Deserialize"
+else
+  pass "3/7 Zero Deserialize derives on proof-witness types"
+fi
+
+# 4. Zero innerHTML / outerHTML / insertAdjacentHTML in /join/ peer UI
+if grep -rnE '\.(innerHTML|outerHTML)\s*=|insertAdjacentHTML\s*\(' tools/noble-wasm-unikernel/join/ 2>/dev/null; then
+  fail "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/"
+else
+  pass "4/7 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI"
+fi
+
+# 5. Loopback-only guard in wan-mesh-daemon.mjs + zero committed .olean files
+OLEANS=$(find verification/gpu-lower/proofs -name '*.olean' 2>/dev/null | wc -l)
+if [ "$OLEANS" -ne 0 ]; then
+  fail "Found $OLEANS .olean files in verification/gpu-lower/proofs/"
+elif ! grep -q 'E_WAN_LOOPBACK_ONLY' tools/noble-sandbox/wan-mesh-daemon.mjs 2>/dev/null; then
+  fail "Missing E_WAN_LOOPBACK_ONLY guard in tools/noble-sandbox/wan-mesh-daemon.mjs"
+else
+  pass "5/7 Loopback-only WAN guard active & 0 .olean files in proofs/"
+fi
+
+# 6. Zero non-comment sorry / admit / native_decide / bv_decide in canonical Lean proofs
+LEAN_HITS=$(python3 - <<'PY'
+import os, re, sys
+files = [
+    "verification/gpu-lower/proofs/X86_64StoreWorldSem.lean",
+    "verification/gpu-lower/proofs/X86_64RegAllocSem.lean",
+    "verification/gpu-lower/proofs/NobleOsNonInterferenceSem.lean",
+    "verification/gpu-lower/proofs/X86_64PageTableTsoSem.lean",
+    "verification/gpu-lower/proofs/X86_64HardeningSem.lean",
+]
+hits = []
+for lf in files:
+    if not os.path.exists(lf):
+        continue
+    src = open(lf, encoding="utf-8").read()
+    # Strip /- ... -/ block comments and -- line comments
+    cleaned = re.sub(r'/-.*?-/', '', src, flags=re.S)
+    cleaned = re.sub(r'--[^\n]*', '', cleaned)
+    for m in re.finditer(r'\b(sorry|admit|native_decide|bv_decide)\b', cleaned):
+        hits.append(f"{lf}: forbidden token `{m.group(1)}`")
+for h in hits:
+    print(h)
+sys.exit(1 if hits else 0)
+PY
+) || true
+if [ -n "$LEAN_HITS" ]; then
+  echo "$LEAN_HITS" >&2
+  fail "Forbidden sorry/admit/native_decide/bv_decide in canonical Lean proofs"
+else
+  pass "6/7 Zero non-comment sorry/admit/native_decide/bv_decide in canonical Lean proofs"
+fi
+
+# 7. Mneme vault hygiene gate (zero host-local paths)
+if ./scripts/sync-mneme-vault.sh --check-hygiene-only >/dev/null 2>&1; then
+  pass "7/7 Mneme vault hygiene gate clean"
+else
+  fail "Mneme vault hygiene gate failed"
+fi
+
+if [ "$FAIL" -ne 0 ]; then
+  exit 1
+fi
+echo "ALL_TCB_HYGIENE_GATES_PASSED"

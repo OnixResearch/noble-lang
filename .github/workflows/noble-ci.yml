@@ -188,6 +188,9 @@ jobs:
             console.log("PASS: noble-json strict AST mutation (`if len == 0` -> `if len == 1`) rejected fail-closed with E_JSON_UNSUPPORTED_SOURCE_MUTATION");
           '
 
+      - name: Enforce static TCB hygiene & anti-regression gate
+        run: ./scripts/check-tcb-hygiene.sh
+
       - name: Enforce zero stray .olean files in proof directories
         run: |
           stray="$(find verification/gpu-lower/proofs -name '*.olean' -print)"
