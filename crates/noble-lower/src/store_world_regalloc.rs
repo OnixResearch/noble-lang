@@ -6357,6 +6357,685 @@ pub fn compile_store_world_regalloc_ssa_with_store(
     Ok(art)
 }
 
+/// Summary report emitted by [`run_r5_composed_nvme_guarded_silicon_parity`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposedNvmeGuardedSiliconParityReport {
+    pub total_calls: usize,
+    pub epochs: usize,
+    pub mismatches: usize,
+    pub clobbers: usize,
+    pub canonical_linked_bytes_len: usize,
+    pub baseline_linked_bytes_len: usize,
+    pub stdout_summary: String,
+}
+
+/// Parameterized live AMD Zen 5 `PROT_NONE` guarded + 4 KiB stack-poisoned (`0xA5A5A5A5DEADBEEF`)
+/// differential silicon parity harness for the shipping Step 2/3 composed root
+/// (`os_step_root_nvme_auth_v2`) linked with **ANY candidate Child 3 NVMe queue `.nssa` source**.
+///
+/// Compiles BOTH `RegallocEmitMode::CanonicalLinkedPcc` and baseline stack-slot binaries over
+/// the exact same candidate Child 3 `.nssa`, maps RX & RW buffers flush against `PROT_NONE` guard
+/// pages, poisons 4 KiB of stack below `RSP` before every single call, verifies exact callee-saved
+/// GPR (`rbx, rbp, r12..r15`) & `RSP` preservation, asserts exact behavioral return codes across
+/// all 12 in-scope dossier rows (including wrapping u64 `submit_full`, `poll_error_cqe`,
+/// `poll_ok_sf_zero`, `submit_bad_cmd` across all 6 invalid-cmd modes, and post-revoke denial),
+/// and verifies byte-for-byte parity across all `16,384 B` `world` + `128 B` `io` bytes.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn run_r5_composed_nvme_guarded_silicon_parity(
+    nvme_queue_ssa: &str,
+    total_calls: usize,
+) -> Result<ComposedNvmeGuardedSiliconParityReport, CallError> {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static HARNESS_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if total_calls == 0 {
+        return Err(CallError::new(
+            "E_SILICON_PARITY_USAGE",
+            "total_calls must be > 0",
+        ));
+    }
+
+    let (canon_bytes, base_bytes) =
+        crate::pure_noble_os::compile_r5_composed_root_pair_with_nvme_ssa(nvme_queue_ssa)?;
+    let canonical_linked_bytes_len = canon_bytes.len();
+    let baseline_linked_bytes_len = base_bytes.len();
+
+    let run_id = HARNESS_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "noble-r5-composed-silicon-{}-{run_id}-{total_calls}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| {
+        CallError::new(
+            "E_SILICON_PARITY_IO",
+            format!("failed creating temp dir `{}`: {e}", tmp_dir.display()),
+        )
+    })?;
+
+    let canon_bin = tmp_dir.join("r5_composed_canonical.bin");
+    let base_bin = tmp_dir.join("r5_composed_baseline.bin");
+    let tramp_s = tmp_dir.join("trampoline.S");
+    let harness_c = tmp_dir.join("harness.c");
+    let harness_bin = tmp_dir.join("composed_nvme_silicon_harness");
+
+    let tramp_src = r#"
+.text
+.globl call_abi_checked
+.type call_abi_checked, @function
+call_abi_checked:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $24, %rsp
+    movq %rdi, 0(%rsp)
+    movq %rsp, 8(%rsp)
+    movq %r9, 16(%rsp)
+
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    movq %r8,  %rcx
+
+    movabsq $0xA5A5A5A5DEADBEEF, %rax
+    leaq -4096(%rsp), %r11
+    movq $512, %rbx
+.Lpoison_loop:
+    movq %rax, (%r11)
+    addq $8, %r11
+    decq %rbx
+    jnz .Lpoison_loop
+
+    movabsq $0x1111222233334444, %rbx
+    movabsq $0x2222333344445555, %rbp
+    movabsq $0x3333444455556666, %r12
+    movabsq $0x4444555566667777, %r13
+    movabsq $0x5555666677778888, %r14
+    movabsq $0x6666777788889999, %r15
+
+    movq 0(%rsp), %r10
+    call *%r10
+
+    xorq %rcx, %rcx
+    movabsq $0x1111222233334444, %rdx
+    cmpq %rdx, %rbx
+    je .Lok_rbx
+    orq $1, %rcx
+.Lok_rbx:
+    movabsq $0x2222333344445555, %rdx
+    cmpq %rdx, %rbp
+    je .Lok_rbp
+    orq $2, %rcx
+.Lok_rbp:
+    movabsq $0x3333444455556666, %rdx
+    cmpq %rdx, %r12
+    je .Lok_r12
+    orq $4, %rcx
+.Lok_r12:
+    movabsq $0x4444555566667777, %rdx
+    cmpq %rdx, %r13
+    je .Lok_r13
+    orq $8, %rcx
+.Lok_r13:
+    movabsq $0x5555666677778888, %rdx
+    cmpq %rdx, %r14
+    je .Lok_r14
+    orq $16, %rcx
+.Lok_r14:
+    movabsq $0x6666777788889999, %rdx
+    cmpq %rdx, %r15
+    je .Lok_r15
+    orq $32, %rcx
+.Lok_r15:
+    cmpq 8(%rsp), %rsp
+    je .Lok_rsp
+    orq $64, %rcx
+.Lok_rsp:
+    movq 16(%rsp), %r9
+    movq %rcx, (%r9)
+
+    addq $24, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
+.size call_abi_checked, .-call_abi_checked
+.section .note.GNU-stack,"",@progbits
+"#;
+
+    let harness_src = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+extern uint64_t call_abi_checked(
+    void *fn,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t *clobber_mask
+);
+
+typedef struct {
+    uint8_t *base;
+    uint8_t *data;
+    size_t data_size;
+    size_t total_size;
+} GuardedMem;
+
+static GuardedMem alloc_guarded_rw(size_t data_pages_bytes) {
+    const size_t page = 4096;
+    size_t total = page + data_pages_bytes + page;
+    void *raw = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        perror("mmap guarded rw");
+        exit(2);
+    }
+    uint8_t *b = (uint8_t *)raw;
+    if (mprotect(b, page, PROT_NONE) != 0) {
+        perror("mprotect lo");
+        exit(2);
+    }
+    if (mprotect(b + page + data_pages_bytes, page, PROT_NONE) != 0) {
+        perror("mprotect hi");
+        exit(2);
+    }
+    GuardedMem g;
+    g.base = b;
+    g.data = b + page;
+    g.data_size = data_pages_bytes;
+    g.total_size = total;
+    return g;
+}
+
+static GuardedMem load_guarded_rx(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        perror(path);
+        exit(2);
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        perror("fseek");
+        exit(2);
+    }
+    long sz = ftell(f);
+    if (sz <= 0) {
+        fprintf(stderr, "empty binary: %s\n", path);
+        exit(2);
+    }
+    rewind(f);
+    size_t n = (size_t)sz;
+    size_t data_pages = ((n + 4095) / 4096) * 4096;
+    GuardedMem g = alloc_guarded_rw(data_pages);
+    memset(g.data, 0xCC, data_pages);
+    if (fread(g.data, 1, n, f) != n) {
+        perror("fread");
+        exit(2);
+    }
+    fclose(f);
+    if (mprotect(g.data, data_pages, PROT_READ | PROT_EXEC) != 0) {
+        perror("mprotect RX");
+        exit(2);
+    }
+    return g;
+}
+
+static uint64_t xorshift64(uint64_t *st) {
+    uint64_t x = *st;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *st = x;
+    return x;
+}
+
+static void write_u64_le(uint8_t *buf, size_t off, uint64_t v) {
+    memcpy(buf + off, &v, 8);
+}
+
+static void write_u16_le(uint8_t *buf, size_t off, uint16_t v) {
+    memcpy(buf + off, &v, 2);
+}
+
+static uint64_t read_u64_le(const uint8_t *buf, size_t off) {
+    uint64_t v = 0;
+    memcpy(&v, buf + off, 8);
+    return v;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 4) {
+        fprintf(stderr, "usage: %s <canon_bin> <base_bin> <total_calls>\n", argv[0]);
+        return 2;
+    }
+
+    GuardedMem canon_rx = load_guarded_rx(argv[1]);
+    GuardedMem base_rx  = load_guarded_rx(argv[2]);
+    uint64_t target_calls = strtoull(argv[3], NULL, 10);
+    if (target_calls == 0) {
+        fprintf(stderr, "invalid total_calls\n");
+        return 2;
+    }
+
+    /* 16,384 B world flush simultaneously against BOTH lo and hi PROT_NONE pages;
+     * 128 B io alternating lo-guard and hi-guard PROT_NONE flush on every call. */
+    GuardedMem world_c = alloc_guarded_rw(16384);
+    GuardedMem world_b = alloc_guarded_rw(16384);
+    GuardedMem io_c_mem = alloc_guarded_rw(4096);
+    GuardedMem io_b_mem = alloc_guarded_rw(4096);
+
+    const uint64_t EVENTS_PER_EPOCH = 20;
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+    uint64_t calls = 0;
+    uint64_t epochs = 0;
+    uint64_t mismatches = 0;
+    uint64_t clobbers = 0;
+
+    while (calls < target_calls) {
+        uint64_t ep = epochs++;
+        memset(world_c.data, 0, 16384);
+        memset(world_b.data, 0, 16384);
+
+        uint64_t max_lba = 2048 + (ep & 0x3FF);
+        uint64_t rw_slot = 0, rw_epoch = 0;
+        uint64_t ro_slot = 0, ro_epoch = 0;
+        uint64_t gpu_slot = 0, gpu_epoch = 0;
+
+        for (uint64_t step = 0; step < EVENTS_PER_EPOCH && calls < target_calls; step++) {
+            uint64_t hi = (calls & 1);
+            uint8_t *io_c = hi ? (io_c_mem.data + 4096 - 128) : io_c_mem.data;
+            uint8_t *io_b = hi ? (io_b_mem.data + 4096 - 128) : io_b_mem.data;
+            memset(io_c, 0, 128);
+            memset(io_b, 0, 128);
+
+            uint64_t ev = 0;
+            uint64_t arg = 0;
+            int check_exp_rc = 1;
+            int64_t exp_rc = 0;
+
+            if (step == 0) {
+                /* Unbooted NVMe submit -> -30 */
+                ev = 3;
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 1);
+                exp_rc = -30;
+            } else if (step == 1) {
+                /* BOOT_INIT -> 0 */
+                ev = 0;
+                arg = max_lba;
+                exp_rc = 0;
+            } else if (step == 2) {
+                /* MINT BLK RW capability (scheme=5, rights=3) -> 0 */
+                gpu_slot = read_u64_le(world_c.data, 2240 + 40);
+                gpu_epoch = read_u64_le(world_c.data, 2240 + 48);
+                ev = 1;
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 5);
+                write_u64_le(io_c, 40, 3);
+                exp_rc = 0;
+            } else if (step == 3) {
+                /* MINT BLK RO capability (scheme=5, rights=1) -> 0 */
+                ev = 1;
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 5);
+                write_u64_le(io_c, 40, 1);
+                exp_rc = 0;
+            } else if (step == 4) {
+                /* FLUSH (opcode=0) with RO cap -> -30 (submit_flush_requires_write) */
+                ev = 3;
+                write_u64_le(io_c, 0, ro_slot);
+                write_u64_le(io_c, 8, ro_epoch);
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 0);
+                write_u64_le(io_c, 40, 1);
+                write_u64_le(io_c, 48, 0);
+                write_u64_le(io_c, 56, 1);
+                write_u64_le(io_c, 64, 0x20000);
+                exp_rc = -30;
+            } else if (step == 5) {
+                /* WRITE (opcode=1) with RO cap -> -30 (insufficient_rights) */
+                ev = 3;
+                write_u64_le(io_c, 0, ro_slot);
+                write_u64_le(io_c, 8, ro_epoch);
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 1);
+                write_u64_le(io_c, 40, 1);
+                write_u64_le(io_c, 48, 0);
+                write_u64_le(io_c, 56, 1);
+                write_u64_le(io_c, 64, 0x20000);
+                exp_rc = -30;
+            } else if (step == 6) {
+                /* Stale epoch -> -30 (stale_or_revoked_cap) */
+                ev = 3;
+                write_u64_le(io_c, 0, rw_slot);
+                write_u64_le(io_c, 8, rw_epoch + 7);
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 1);
+                write_u64_le(io_c, 40, 1);
+                write_u64_le(io_c, 48, 0);
+                write_u64_le(io_c, 56, 1);
+                write_u64_le(io_c, 64, 0x20000);
+                exp_rc = -30;
+            } else if (step == 7) {
+                /* Booted invalid sub_op -> -2 */
+                ev = 3;
+                write_u64_le(io_c, 0, rw_slot);
+                write_u64_le(io_c, 8, rw_epoch);
+                write_u64_le(io_c, 24, 9);
+                exp_rc = -2;
+            } else if (step == 8) {
+                /* submit_bad_cmd rotating across all 6 invalid-cmd modes -> -95 */
+                ev = 3;
+                write_u64_le(io_c, 0, rw_slot);
+                write_u64_le(io_c, 8, rw_epoch);
+                write_u64_le(io_c, 24, 1);
+                uint64_t opc = 1, nsid = 1, slba = 0, nlb = 1, prp1 = 0x20000;
+                switch (ep % 6) {
+                    case 0: opc = 9; break;
+                    case 1: nsid = (ep & 1) ? 0 : 2; break;
+                    case 2: prp1 = 0x20001 + (ep & 0x7FE); break;
+                    case 3: nlb = (ep & 1) ? 0 : 9; break;
+                    case 4: slba = max_lba + 1 + (ep & 15); break;
+                    default: slba = max_lba; nlb = 1; break;
+                }
+                write_u64_le(io_c, 32, opc);
+                write_u64_le(io_c, 40, nsid);
+                write_u64_le(io_c, 48, slba);
+                write_u64_le(io_c, 56, nlb);
+                write_u64_le(io_c, 64, prp1);
+                exp_rc = -95;
+            } else if (step == 9) {
+                /* submit_accept READ with RO cap across all 16 SQ slots + tail wrap -> 0 */
+                uint64_t tail = ep & 15;
+                write_u64_le(world_c.data, 8192 + 8, tail);
+                write_u64_le(world_b.data, 8192 + 8, tail);
+                ev = 3;
+                write_u64_le(io_c, 0, ro_slot);
+                write_u64_le(io_c, 8, ro_epoch);
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 2);
+                write_u64_le(io_c, 40, 1);
+                write_u64_le(io_c, 48, ep & 63);
+                write_u64_le(io_c, 56, 1 + (ep & 7));
+                write_u64_le(io_c, 64, 0x20000);
+                exp_rc = 0;
+            } else if (step == 10) {
+                /* submit_accept WRITE with RW cap -> 0 */
+                ev = 3;
+                write_u64_le(io_c, 0, rw_slot);
+                write_u64_le(io_c, 8, rw_epoch);
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 1);
+                write_u64_le(io_c, 40, 1);
+                write_u64_le(io_c, 48, ep & 63);
+                write_u64_le(io_c, 56, 1 + (ep & 7));
+                write_u64_le(io_c, 64, 0x24000);
+                exp_rc = 0;
+            } else if (step == 11) {
+                /* submit_accept FLUSH with RW cap -> 0 */
+                ev = 3;
+                write_u64_le(io_c, 0, rw_slot);
+                write_u64_le(io_c, 8, rw_epoch);
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 0);
+                write_u64_le(io_c, 40, 1);
+                write_u64_le(io_c, 48, 0);
+                write_u64_le(io_c, 56, 1);
+                write_u64_le(io_c, 64, 0x28000);
+                exp_rc = 0;
+            } else if (step == 12) {
+                /* poll_stale_cqe across all 16 CQ slots & both phases -> 1 */
+                uint64_t cqh = ep & 15;
+                uint64_t cqp = ep & 1;
+                size_t cqe_off = 8192 + 1088 + (size_t)cqh * 16;
+                uint16_t stale_stat = (uint16_t)(((ep & 0x7F) << 1) | (cqp ^ 1));
+                write_u64_le(world_c.data, 8192 + 16, cqh);
+                write_u64_le(world_b.data, 8192 + 16, cqh);
+                write_u64_le(world_c.data, 8192 + 24, cqp);
+                write_u64_le(world_b.data, 8192 + 24, cqp);
+                write_u16_le(world_c.data, cqe_off + 12, (uint16_t)(ep & 0xFFFF));
+                write_u16_le(world_b.data, cqe_off + 12, (uint16_t)(ep & 0xFFFF));
+                write_u16_le(world_c.data, cqe_off + 14, stale_stat);
+                write_u16_le(world_b.data, cqe_off + 14, stale_stat);
+                ev = 3;
+                write_u64_le(io_c, 0, ro_slot);
+                write_u64_le(io_c, 8, ro_epoch);
+                write_u64_le(io_c, 24, 2);
+                exp_rc = 1;
+            } else if (step == 13) {
+                /* poll_ok_sf_zero (incl. head wrap 15->0 & phase flip) -> 0 */
+                uint64_t cqh = read_u64_le(world_c.data, 8192 + 16) & 15;
+                uint64_t cqp = read_u64_le(world_c.data, 8192 + 24) & 1;
+                size_t cqe_off = 8192 + 1088 + (size_t)cqh * 16;
+                write_u16_le(world_c.data, cqe_off + 14, (uint16_t)cqp);
+                write_u16_le(world_b.data, cqe_off + 14, (uint16_t)cqp);
+                ev = 3;
+                write_u64_le(io_c, 0, ro_slot);
+                write_u64_le(io_c, 8, ro_epoch);
+                write_u64_le(io_c, 24, 2);
+                exp_rc = 0;
+            } else if (step == 14) {
+                /* poll_error_cqe (incl. u64::MAX completed wrap & phase flip) -> -96 */
+                uint64_t cqh = read_u64_le(world_c.data, 8192 + 16) & 15;
+                uint64_t cqp = read_u64_le(world_c.data, 8192 + 24) & 1;
+                if ((ep & 1) == 0) {
+                    write_u64_le(world_c.data, 8192 + 48, UINT64_MAX);
+                    write_u64_le(world_b.data, 8192 + 48, UINT64_MAX);
+                }
+                size_t cqe_off = 8192 + 1088 + (size_t)cqh * 16;
+                uint16_t err_stat = (uint16_t)((0x12U << 1) | cqp);
+                write_u16_le(world_c.data, cqe_off + 14, err_stat);
+                write_u16_le(world_b.data, cqe_off + 14, err_stat);
+                ev = 3;
+                write_u64_le(io_c, 0, ro_slot);
+                write_u64_le(io_c, 8, ro_epoch);
+                write_u64_le(io_c, 24, 2);
+                exp_rc = -96;
+            } else if (step == 15) {
+                /* submit_full with unsigned u64 wraparound (5 - (2^64-11) == 16) -> -97 */
+                write_u64_le(world_c.data, 8192 + 40, 5);
+                write_u64_le(world_b.data, 8192 + 40, 5);
+                write_u64_le(world_c.data, 8192 + 48, UINT64_MAX - 10);
+                write_u64_le(world_b.data, 8192 + 48, UINT64_MAX - 10);
+                ev = 3;
+                write_u64_le(io_c, 0, rw_slot);
+                write_u64_le(io_c, 8, rw_epoch);
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 1);
+                write_u64_le(io_c, 40, 1);
+                write_u64_le(io_c, 48, 0);
+                write_u64_le(io_c, 56, 1);
+                write_u64_le(io_c, 64, 0x20000);
+                exp_rc = -97;
+            } else if (step == 16) {
+                /* GPU_AUTH_DRAW valid FILL (verifies sibling child parity) */
+                ev = 2;
+                write_u64_le(io_c, 0, gpu_slot);
+                write_u64_le(io_c, 8, gpu_epoch);
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, ep & 7);
+                write_u64_le(io_c, 40, ep & 7);
+                write_u64_le(io_c, 48, 2);
+                write_u64_le(io_c, 56, 2);
+                write_u64_le(io_c, 64, 0x00AABBCCULL ^ ep);
+                check_exp_rc = 0;
+            } else if (step == 17) {
+                /* REVOKE RW capability -> 0 */
+                ev = 1;
+                write_u64_le(io_c, 0, rw_slot);
+                write_u64_le(io_c, 8, rw_epoch);
+                write_u64_le(io_c, 24, 4);
+                exp_rc = 0;
+            } else if (step == 18) {
+                /* Post-revocation WRITE with revoked RW cap -> -30 */
+                ev = 3;
+                write_u64_le(io_c, 0, rw_slot);
+                write_u64_le(io_c, 8, rw_epoch);
+                write_u64_le(io_c, 24, 1);
+                write_u64_le(io_c, 32, 1);
+                write_u64_le(io_c, 40, 1);
+                write_u64_le(io_c, 48, 0);
+                write_u64_le(io_c, 56, 1);
+                write_u64_le(io_c, 64, 0x20000);
+                exp_rc = -30;
+            } else {
+                /* Out-of-scope bad_event (event=4) -> -2 */
+                ev = 4;
+                arg = xorshift64(&rng);
+                exp_rc = -2;
+            }
+
+            memcpy(io_b, io_c, 128);
+
+            uint64_t clob_c = 0, clob_b = 0;
+            uint64_t rc_u = call_abi_checked(
+                canon_rx.data, (uint64_t)(uintptr_t)world_c.data, (uint64_t)(uintptr_t)io_c, ev, arg, &clob_c
+            );
+            uint64_t rb_u = call_abi_checked(
+                base_rx.data, (uint64_t)(uintptr_t)world_b.data, (uint64_t)(uintptr_t)io_b, ev, arg, &clob_b
+            );
+            calls++;
+
+            if (step == 2) {
+                rw_slot = read_u64_le(io_c, 96);
+                rw_epoch = read_u64_le(io_c, 104);
+            } else if (step == 3) {
+                ro_slot = read_u64_le(io_c, 96);
+                ro_epoch = read_u64_le(io_c, 104);
+            }
+
+            if (clob_c != 0 || clob_b != 0) {
+                fprintf(stderr, "composed_nvme call %llu clobber canon=0x%llx base=0x%llx\n",
+                        (unsigned long long)calls, (unsigned long long)clob_c, (unsigned long long)clob_b);
+                clobbers++;
+            }
+            if (rc_u != rb_u
+                || (check_exp_rc && (int64_t)rc_u != exp_rc)
+                || memcmp(world_c.data, world_b.data, 16384) != 0
+                || memcmp(io_c, io_b, 128) != 0) {
+                fprintf(stderr, "composed_nvme ep=%llu step=%llu mismatch rc=%lld rb=%lld exp=%lld\n",
+                        (unsigned long long)ep, (unsigned long long)step,
+                        (long long)(int64_t)rc_u, (long long)(int64_t)rb_u, (long long)exp_rc);
+                mismatches++;
+            }
+        }
+    }
+
+    printf("COMPOSED_NVME_GUARDED_SILICON_PARITY_PASS total_calls=%llu epochs=%llu mismatches=%llu clobbers=%llu\n",
+           (unsigned long long)calls,
+           (unsigned long long)epochs,
+           (unsigned long long)mismatches,
+           (unsigned long long)clobbers);
+    return (mismatches == 0 && clobbers == 0) ? 0 : 1;
+}
+"#;
+
+    let write_tmp = |path: &std::path::Path, data: &[u8]| -> Result<(), CallError> {
+        std::fs::write(path, data).map_err(|e| {
+            CallError::new(
+                "E_SILICON_PARITY_IO",
+                format!("failed writing `{}`: {e}", path.display()),
+            )
+        })
+    };
+    write_tmp(&canon_bin, &canon_bytes)?;
+    write_tmp(&base_bin, &base_bytes)?;
+    write_tmp(&tramp_s, tramp_src.as_bytes())?;
+    write_tmp(&harness_c, harness_src.as_bytes())?;
+
+    let cc = std::env::var("CC")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let nix_clang =
+                "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+            if std::path::Path::new(nix_clang).is_file() {
+                Some(nix_clang.to_string())
+            } else {
+                Some("cc".to_string())
+            }
+        })
+        .ok_or_else(|| CallError::new("E_SILICON_PARITY_CC", "unable to resolve host C compiler"))?;
+
+    let compile = Command::new(&cc)
+        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(&harness_c)
+        .arg(&tramp_s)
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            CallError::new(
+                "E_SILICON_PARITY_CC",
+                format!("failed spawning `{cc}`: {e}"),
+            )
+        })?;
+    if !compile.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(CallError::new(
+            "E_SILICON_PARITY_CC",
+            format!(
+                "failed compiling composed silicon harness with `{cc}`:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&compile.stdout),
+                String::from_utf8_lossy(&compile.stderr)
+            ),
+        ));
+    }
+
+    let run = Command::new(&harness_bin)
+        .arg(&canon_bin)
+        .arg(&base_bin)
+        .arg(total_calls.to_string())
+        .output()
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            CallError::new(
+                "E_SILICON_PARITY_RUN",
+                format!("failed running composed silicon harness: {e}"),
+            )
+        })?;
+    let stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let expected_epochs = total_calls.div_ceil(20);
+    let expected_banner = format!(
+        "COMPOSED_NVME_GUARDED_SILICON_PARITY_PASS total_calls={total_calls} epochs={expected_epochs} mismatches=0 clobbers=0"
+    );
+    if !run.status.success() || !stdout.contains(&expected_banner) {
+        return Err(CallError::new(
+            "E_SILICON_PARITY_FAIL",
+            format!(
+                "composed NVMe guarded silicon parity failed (exit {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                run.status.code()
+            ),
+        ));
+    }
+
+    Ok(ComposedNvmeGuardedSiliconParityReport {
+        total_calls,
+        epochs: expected_epochs,
+        mismatches: 0,
+        clobbers: 0,
+        canonical_linked_bytes_len,
+        baseline_linked_bytes_len,
+        stdout_summary: stdout,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8637,5 +9316,23 @@ int main(int argc, char **argv) {
             "unexpected guarded silicon output:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         eprintln!("[GUARDED-SILICON] {}", stdout.trim());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn r5_composed_nvme_auth_guarded_silicon_6000_parity() {
+        let nvme_v2_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../kernels/os/os_nvme_queue_v2.nssa");
+        let nvme_v2_src = std::fs::read_to_string(&nvme_v2_path)
+            .expect("read shipping kernels/os/os_nvme_queue_v2.nssa");
+
+        let report = run_r5_composed_nvme_guarded_silicon_parity(&nvme_v2_src, 6_000)
+            .expect("6,000-call PROT_NONE + 4 KiB stack-poisoned Zen 5 silicon parity MUST pass");
+        assert_eq!(report.total_calls, 6_000);
+        assert_eq!(report.epochs, 300);
+        assert_eq!(report.mismatches, 0);
+        assert_eq!(report.clobbers, 0);
+        assert_eq!(report.canonical_linked_bytes_len, 13_891);
+        eprintln!("[COMPOSED-NVME-SILICON] {}", report.stdout_summary);
     }
 }

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "bin/noble_synth_check.rs"]
+mod noble_synth_check;
+
 use std::io::Read as _;
 use std::path::PathBuf;
 
@@ -572,6 +575,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--version" {
         println!("noble-lower 0.1.0");
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("synth-check-nvme") {
+        noble_synth_check::main();
         return;
     }
     if args.get(1).map(String::as_str) == Some("propagate-hash") {
@@ -2812,8 +2819,36 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        let pure_args = BuildPureNobleOsArgs { output_path };
-        if cli_has_flag(rest, "--r5-hw-composed") {
+        let has_nvme_ssa_flag = rest
+            .iter()
+            .any(|a| a == "--nvme-queue-ssa" || a.starts_with("--nvme-queue-ssa="));
+        let nvme_queue_ssa = if has_nvme_ssa_flag {
+            match cli_arg_val(rest, "--nvme-queue-ssa") {
+                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => Some(PathBuf::from(p)),
+                _ => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","built":false,"error_code":"E_PURE_OS_USAGE","error":"--nvme-queue-ssa requires <PATH.nssa>"})
+                    );
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            None
+        };
+        let is_r5_hw_composed = cli_has_flag(rest, "--r5-hw-composed");
+        if nvme_queue_ssa.is_some() && !is_r5_hw_composed {
+            println!(
+                "{}",
+                serde_json::json!({"status":"error","built":false,"error_code":"E_PURE_OS_USAGE","error":"--nvme-queue-ssa is only supported with --r5-hw-composed"})
+            );
+            std::process::exit(2);
+        }
+        let pure_args = BuildPureNobleOsArgs {
+            output_path,
+            nvme_queue_ssa,
+        };
+        if is_r5_hw_composed {
             match run_build_pure_noble_os_r5_composed(&pure_args) {
                 Ok(receipt) => {
                     println!(

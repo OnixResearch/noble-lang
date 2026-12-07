@@ -16,6 +16,10 @@ path = "src/lib.rs"
 name = "noble-lower"
 path = "src/main.rs"
 
+[[bin]]
+name = "noble-synth-check"
+path = "src/bin/noble_synth_check.rs"
+
 [dependencies]
 noble-ssa = { path = "../noble-ssa" }
 noble-pcc = { path = "../noble-pcc" }
