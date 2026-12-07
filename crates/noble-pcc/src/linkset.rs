@@ -6567,6 +6567,7 @@ pub struct CertifiedRootGraph {
     distinct_rx_pages: u64,
     total_rx_bytes: u64,
     total_arena_bytes: u64,
+    import_catalog_verified: bool,
     admit_receipt: AdmitReceipt,
     graph_blake3: [u8; 32],
     _sealed: (),
@@ -6671,6 +6672,12 @@ impl CertifiedRootGraph {
 
     pub fn total_arena_bytes(&self) -> u64 {
         self.total_arena_bytes
+    }
+
+    /// True ONLY when this [`CertifiedRootGraph`] was minted via
+    /// [`Self::validate_with_import_catalog`] against a consumer-owned [`ExactImportCatalog`].
+    pub const fn is_import_catalog_verified(&self) -> bool {
+        self.import_catalog_verified
     }
 
     pub fn admit_receipt(&self) -> &AdmitReceipt {
@@ -7610,11 +7617,14 @@ impl CertifiedRootGraph {
         let edge_count = manifest.edges.len();
         let required_services_verified = required_services.len();
 
+        let import_catalog_verified = import_catalog.is_some();
+
         let mut gh = blake3::Hasher::new();
         gh.update(CERTIFIED_ROOT_GRAPH_DOMAIN.as_bytes());
         gh.update(&[0u8]);
         gh.update(&image_blake3);
         gh.update(&image_generation.to_le_bytes());
+        gh.update(&[u8::from(import_catalog_verified)]);
         gh.update(linkset_blake3.as_bytes());
         gh.update(&[0u8]);
         gh.update(policy_blake3.as_bytes());
@@ -7667,6 +7677,7 @@ impl CertifiedRootGraph {
             distinct_rx_pages,
             total_rx_bytes,
             total_arena_bytes,
+            import_catalog_verified,
             admit_receipt,
             graph_blake3,
             _sealed: (),
@@ -15475,6 +15486,10 @@ mod tests {
         assert_eq!(graph.root_impl_id(), "impl_os_step");
         assert_eq!(graph.root_entry_vaddr(), 0x0020_1000);
         assert!(graph.admit_receipt().admitted);
+        assert!(
+            !graph.is_import_catalog_verified(),
+            "legacy CertifiedRootGraph::validate MUST mark is_import_catalog_verified() == false"
+        );
 
         // End-to-end integration with final-ELF hardware bridge auditor:
         let entry = crate::bridge_audit::BridgeEntrySpec {
@@ -16441,6 +16456,10 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         let expected_body_union =
             (caller_len + boot_bytes.len() + cap_bytes.len() + nvme_bytes.len()) as u64;
         assert_eq!(graph.node_count(), 4);
+        assert!(
+            graph.is_import_catalog_verified(),
+            "CertifiedRootGraph::validate_with_import_catalog MUST mark is_import_catalog_verified() == true"
+        );
         assert_eq!(graph.verified_three_way_sites(), 3);
         assert_eq!(graph.root_linked_range().len(), linked_len);
         assert_eq!(graph.root_caller_body_range().len(), caller_len as u64);

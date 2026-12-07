@@ -2217,7 +2217,15 @@ impl<'a> CheckContext<'a> {
         delta: U64Range,
     ) -> Result<ValueProvenance, OsTypeError> {
         match ptr {
-            ValueProvenance::OpaqueHandle { region_id, .. } => {
+            ValueProvenance::OpaqueHandle {
+                base_id: _,
+                region_id,
+                authority_id: _,
+                writable: _,
+                slice_start: _,
+                slice_end: _,
+                offset_range: _,
+            } => {
                 Err(OsTypeError::ProvenanceViolation(format!(
                     "pointer arithmetic on opaque protected-region handle `{region_id}` is forbidden"
                 )))
@@ -2362,9 +2370,45 @@ impl<'a> CheckContext<'a> {
 
     fn permit_id_of_slot(slot: &SlotState) -> Option<u64> {
         match &slot.prov {
-            ValueProvenance::Permit { permit_id, .. } => Some(*permit_id),
-            ValueProvenance::Scalar { .. } => slot.status_of_permit,
-            _ => None,
+            ValueProvenance::Permit {
+                permit_id,
+                kind: _,
+                authority_import_id: _,
+                authority_id: _,
+                source_call_site: _,
+                checked_success: _,
+            } => Some(*permit_id),
+            ValueProvenance::Scalar { range: _ } => slot.status_of_permit,
+            ValueProvenance::ScratchPtr {
+                base_id: _,
+                writable: _,
+                slice_start: _,
+                slice_end: _,
+                offset_range: _,
+            }
+            | ValueProvenance::WorldArenaPtr {
+                base_id: _,
+                arena_len: _,
+                offset_range: _,
+            }
+            | ValueProvenance::ProtectedPtr {
+                base_id: _,
+                region_id: _,
+                authority_id: _,
+                writable: _,
+                slice_start: _,
+                slice_end: _,
+                offset_range: _,
+            }
+            | ValueProvenance::OpaqueHandle {
+                base_id: _,
+                region_id: _,
+                authority_id: _,
+                writable: _,
+                slice_start: _,
+                slice_end: _,
+                offset_range: _,
+            } => None,
         }
     }
 
@@ -3978,14 +4022,48 @@ fn capture_request_bindings(
     for &idx in bound_indices {
         let slot = &env.slots[args[idx]];
         let buffer_epoch = match &slot.prov {
-            ValueProvenance::ScratchPtr { base_id, .. }
-            | ValueProvenance::ProtectedPtr { base_id, .. }
-            | ValueProvenance::OpaqueHandle { base_id, .. }
-            | ValueProvenance::WorldArenaPtr { base_id, .. } => {
+            ValueProvenance::ScratchPtr {
+                base_id,
+                writable: _,
+                slice_start: _,
+                slice_end: _,
+                offset_range: _,
+            }
+            | ValueProvenance::ProtectedPtr {
+                base_id,
+                region_id: _,
+                authority_id: _,
+                writable: _,
+                slice_start: _,
+                slice_end: _,
+                offset_range: _,
+            }
+            | ValueProvenance::OpaqueHandle {
+                base_id,
+                region_id: _,
+                authority_id: _,
+                writable: _,
+                slice_start: _,
+                slice_end: _,
+                offset_range: _,
+            }
+            | ValueProvenance::WorldArenaPtr {
+                base_id,
+                arena_len: _,
+                offset_range: _,
+            } => {
                 let ep = env.buffer_epochs.get(base_id).copied().unwrap_or(0);
                 Some((*base_id, ep))
             }
-            ValueProvenance::Scalar { .. } | ValueProvenance::Permit { .. } => None,
+            ValueProvenance::Scalar { range: _ }
+            | ValueProvenance::Permit {
+                permit_id: _,
+                kind: _,
+                authority_import_id: _,
+                authority_id: _,
+                source_call_site: _,
+                checked_success: _,
+            } => None,
         };
         out.push(RequestOperandBinding {
             value_id: slot.value_id,

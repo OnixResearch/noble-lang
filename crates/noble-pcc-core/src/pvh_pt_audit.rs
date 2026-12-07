@@ -385,12 +385,14 @@ pub enum BootError {
     WritableAliasOfExecutablePage,
     GuardPageMapped,
     RequiredExecMappingInvalid,
+    UnexpectedExecutableMapping,
     InvalidBootLayout,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PhysLeaf {
+    va_base: u64,
     pa_base: u64,
     size: u64,
     eff_rw: bool,
@@ -1074,15 +1076,36 @@ pub open spec fn spec_layout_exec_file_backed_rx(
         }
 }
 
+pub open spec fn spec_pml4_va_prefix(i4: int) -> u64 {
+    if i4 < 256 {
+        (i4 as u64) << 39u64
+    } else {
+        0xffff_0000_0000_0000u64 | ((i4 as u64) << 39u64)
+    }
+}
+
+pub open spec fn spec_canonical_va_2m(i4: int, i3: int, i2: int) -> u64 {
+    spec_pml4_va_prefix(i4) | ((i3 as u64) << 30u64) | ((i2 as u64) << 21u64)
+}
+
+pub open spec fn spec_canonical_va_4k(i4: int, i3: int, i2: int, i1: int) -> u64 {
+    spec_canonical_va_2m(i4, i3, i2) | ((i1 as u64) << 12u64)
+}
+
 spec fn spec_leaf_valid(leaf: PhysLeaf) -> bool {
     (leaf.size == PAGE_SIZE || leaf.size == PAGE_SIZE_2M)
+        && (leaf.va_base as int) % (leaf.size as int) == 0
+        && (leaf.va_base as int) + (leaf.size as int) <= (u64::MAX as int) + 1
         && (leaf.pa_base as int) + (leaf.size as int) <= u64::MAX as int
         && !(leaf.eff_rw && !leaf.eff_nx)
 }
 
-spec fn spec_leaf_covers_translation(leaf: PhysLeaf, tr: SpecTranslation) -> bool {
+spec fn spec_leaf_covers_translation(leaf: PhysLeaf, va: u64, tr: SpecTranslation) -> bool {
     leaf.eff_rw == tr.eff_rw
         && leaf.eff_nx == tr.eff_nx
+        && (leaf.size == PAGE_SIZE_2M) == tr.is_2m
+        && leaf.va_base <= va
+        && (va as int) < (leaf.va_base as int) + (leaf.size as int)
         && (leaf.pa_base as int) <= tr.paddr
         && tr.paddr < (leaf.pa_base as int) + (leaf.size as int)
 }
@@ -1090,20 +1113,22 @@ spec fn spec_leaf_covers_translation(leaf: PhysLeaf, tr: SpecTranslation) -> boo
 spec fn spec_leaves_cover_translation(
     leaves: Seq<PhysLeaf>,
     count: int,
+    va: u64,
     tr: SpecTranslation,
 ) -> bool {
     exists|k: int|
-        0 <= k < count && #[trigger] spec_leaf_covers_translation(leaves[k], tr)
+        0 <= k < count && #[trigger] spec_leaf_covers_translation(leaves[k], va, tr)
 }
 
 spec fn spec_outcome_safe_and_covered(
     outcome: SpecWalkOutcome,
+    va: u64,
     leaves: Seq<PhysLeaf>,
     count: int,
 ) -> bool {
     match outcome {
         SpecWalkOutcome::Unmapped => true,
-        SpecWalkOutcome::Mapped(tr) => spec_leaves_cover_translation(leaves, count, tr),
+        SpecWalkOutcome::Mapped(tr) => spec_leaves_cover_translation(leaves, count, va, tr),
         SpecWalkOutcome::Fault => false,
     }
 }
@@ -1236,8 +1261,128 @@ pub proof fn lemma_r5_rx_page_aligned_canonical(page_va: u64)
     ) by (bit_vector);
 }
 
+pub proof fn lemma_va_from_indices_2m(i4: u64, i3: u64, i2: u64, va: u64)
+    requires
+        i4 < 512u64,
+        i3 < 512u64,
+        i2 < 512u64,
+    ensures
+        (spec_canonical_va_2m(i4 as int, i3 as int, i2 as int) as int) % (PAGE_SIZE_2M as int) == 0,
+        (spec_canonical_va_2m(i4 as int, i3 as int, i2 as int) as int) + (PAGE_SIZE_2M as int)
+            <= (u64::MAX as int) + 1,
+        (spec_is_canonical_vaddr(va)
+            && spec_va_pml4_idx(va) == i4 as int
+            && spec_va_pdpt_idx(va) == i3 as int
+            && spec_va_pd_idx(va) == i2 as int) ==> (
+            spec_canonical_va_2m(i4 as int, i3 as int, i2 as int) <= va
+                && (va as int)
+                    < (spec_canonical_va_2m(i4 as int, i3 as int, i2 as int) as int)
+                        + (PAGE_SIZE_2M as int)
+        ),
+{
+    let base: u64 = spec_canonical_va_2m(i4 as int, i3 as int, i2 as int);
+    if i4 < 256u64 {
+        assert(base == ((i4 << 39u64) | (i3 << 30u64) | (i2 << 21u64)));
+        assert(
+            (i4 < 256u64 && i3 < 512u64 && i2 < 512u64
+                && base == ((i4 << 39u64) | (i3 << 30u64) | (i2 << 21u64)))
+                ==> ((base % 2_097_152u64) == 0u64 && base <= 0xffff_ffff_ffe0_0000u64)
+        ) by (bit_vector);
+        assert(
+            (i4 < 256u64 && i3 < 512u64 && i2 < 512u64
+                && base == ((i4 << 39u64) | (i3 << 30u64) | (i2 << 21u64))
+                && ((va >> 47u64) == 0u64 || (va >> 47u64) == 0x1_ffffu64)
+                && ((va >> 39u64) & 0x1ffu64) == i4
+                && ((va >> 30u64) & 0x1ffu64) == i3
+                && ((va >> 21u64) & 0x1ffu64) == i2)
+                ==> (base <= va && sub(va, base) < 2_097_152u64)
+        ) by (bit_vector);
+    } else {
+        assert(base == ((0xffff_0000_0000_0000u64 | (i4 << 39u64)) | (i3 << 30u64) | (i2 << 21u64)));
+        assert(
+            (256u64 <= i4 && i4 < 512u64 && i3 < 512u64 && i2 < 512u64
+                && base == ((0xffff_0000_0000_0000u64 | (i4 << 39u64)) | (i3 << 30u64) | (i2 << 21u64)))
+                ==> ((base % 2_097_152u64) == 0u64 && base <= 0xffff_ffff_ffe0_0000u64)
+        ) by (bit_vector);
+        assert(
+            (256u64 <= i4 && i4 < 512u64 && i3 < 512u64 && i2 < 512u64
+                && base == ((0xffff_0000_0000_0000u64 | (i4 << 39u64)) | (i3 << 30u64) | (i2 << 21u64))
+                && ((va >> 47u64) == 0u64 || (va >> 47u64) == 0x1_ffffu64)
+                && ((va >> 39u64) & 0x1ffu64) == i4
+                && ((va >> 30u64) & 0x1ffu64) == i3
+                && ((va >> 21u64) & 0x1ffu64) == i2)
+                ==> (base <= va && sub(va, base) < 2_097_152u64)
+        ) by (bit_vector);
+    }
+}
+
+pub proof fn lemma_va_from_indices_4k(i4: u64, i3: u64, i2: u64, i1: u64, va: u64)
+    requires
+        i4 < 512u64,
+        i3 < 512u64,
+        i2 < 512u64,
+        i1 < 512u64,
+    ensures
+        (spec_canonical_va_4k(i4 as int, i3 as int, i2 as int, i1 as int) as int) % (PAGE_SIZE as int) == 0,
+        (spec_canonical_va_4k(i4 as int, i3 as int, i2 as int, i1 as int) as int) + (PAGE_SIZE as int)
+            <= (u64::MAX as int) + 1,
+        (spec_is_canonical_vaddr(va)
+            && spec_va_pml4_idx(va) == i4 as int
+            && spec_va_pdpt_idx(va) == i3 as int
+            && spec_va_pd_idx(va) == i2 as int
+            && spec_va_pt_idx(va) == i1 as int) ==> (
+            spec_canonical_va_4k(i4 as int, i3 as int, i2 as int, i1 as int) <= va
+                && (va as int)
+                    < (spec_canonical_va_4k(i4 as int, i3 as int, i2 as int, i1 as int) as int)
+                        + (PAGE_SIZE as int)
+        ),
+{
+    let base: u64 = spec_canonical_va_4k(i4 as int, i3 as int, i2 as int, i1 as int);
+    if i4 < 256u64 {
+        assert(base == ((i4 << 39u64) | (i3 << 30u64) | (i2 << 21u64) | (i1 << 12u64)));
+        assert(
+            (i4 < 256u64 && i3 < 512u64 && i2 < 512u64 && i1 < 512u64
+                && base == ((i4 << 39u64) | (i3 << 30u64) | (i2 << 21u64) | (i1 << 12u64)))
+                ==> ((base % 4096u64) == 0u64 && base <= 0xffff_ffff_ffff_f000u64)
+        ) by (bit_vector);
+        assert(
+            (i4 < 256u64 && i3 < 512u64 && i2 < 512u64 && i1 < 512u64
+                && base == ((i4 << 39u64) | (i3 << 30u64) | (i2 << 21u64) | (i1 << 12u64))
+                && ((va >> 47u64) == 0u64 || (va >> 47u64) == 0x1_ffffu64)
+                && ((va >> 39u64) & 0x1ffu64) == i4
+                && ((va >> 30u64) & 0x1ffu64) == i3
+                && ((va >> 21u64) & 0x1ffu64) == i2
+                && ((va >> 12u64) & 0x1ffu64) == i1)
+                ==> (base <= va && sub(va, base) < 4096u64)
+        ) by (bit_vector);
+    } else {
+        assert(
+            base == ((0xffff_0000_0000_0000u64 | (i4 << 39u64)) | (i3 << 30u64) | (i2 << 21u64)
+                | (i1 << 12u64))
+        );
+        assert(
+            (256u64 <= i4 && i4 < 512u64 && i3 < 512u64 && i2 < 512u64 && i1 < 512u64
+                && base == ((0xffff_0000_0000_0000u64 | (i4 << 39u64)) | (i3 << 30u64) | (i2 << 21u64)
+                    | (i1 << 12u64)))
+                ==> ((base % 4096u64) == 0u64 && base <= 0xffff_ffff_ffff_f000u64)
+        ) by (bit_vector);
+        assert(
+            (256u64 <= i4 && i4 < 512u64 && i3 < 512u64 && i2 < 512u64 && i1 < 512u64
+                && base == ((0xffff_0000_0000_0000u64 | (i4 << 39u64)) | (i3 << 30u64) | (i2 << 21u64)
+                    | (i1 << 12u64))
+                && ((va >> 47u64) == 0u64 || (va >> 47u64) == 0x1_ffffu64)
+                && ((va >> 39u64) & 0x1ffu64) == i4
+                && ((va >> 30u64) & 0x1ffu64) == i3
+                && ((va >> 21u64) & 0x1ffu64) == i2
+                && ((va >> 12u64) & 0x1ffu64) == i1)
+                ==> (base <= va && sub(va, base) < 4096u64)
+        ) by (bit_vector);
+    }
+}
+
 proof fn lemma_outcome_covered_monotone(
     outcome: SpecWalkOutcome,
+    va: u64,
     old_leaves: Seq<PhysLeaf>,
     old_count: int,
     new_leaves: Seq<PhysLeaf>,
@@ -1247,18 +1392,18 @@ proof fn lemma_outcome_covered_monotone(
         0 <= old_count <= new_count <= new_leaves.len(),
         old_count <= old_leaves.len(),
         forall|k: int| 0 <= k < old_count ==> new_leaves[k] == old_leaves[k],
-        spec_outcome_safe_and_covered(outcome, old_leaves, old_count),
+        spec_outcome_safe_and_covered(outcome, va, old_leaves, old_count),
     ensures
-        spec_outcome_safe_and_covered(outcome, new_leaves, new_count),
+        spec_outcome_safe_and_covered(outcome, va, new_leaves, new_count),
 {
     match outcome {
         SpecWalkOutcome::Unmapped => {},
         SpecWalkOutcome::Fault => {},
         SpecWalkOutcome::Mapped(tr) => {
             let k = choose|k: int|
-                0 <= k < old_count && #[trigger] spec_leaf_covers_translation(old_leaves[k], tr);
+                0 <= k < old_count && #[trigger] spec_leaf_covers_translation(old_leaves[k], va, tr);
             assert(new_leaves[k] == old_leaves[k]);
-            assert(spec_leaf_covers_translation(new_leaves[k], tr));
+            assert(spec_leaf_covers_translation(new_leaves[k], va, tr));
         },
     }
 }
@@ -1386,6 +1531,7 @@ proof fn lemma_global_wx_and_zero_writable_alias(
         forall|va: u64|
             spec_outcome_safe_and_covered(
                 #[trigger] spec_x86_64_walk_va(elf, root_paddr, va),
+                va,
                 leaves,
                 count,
             ),
@@ -1417,6 +1563,7 @@ proof fn lemma_global_wx_and_zero_writable_alias(
     by {
         assert(spec_outcome_safe_and_covered(
             spec_x86_64_walk_va(elf, root_paddr, va),
+            va,
             leaves,
             count,
         ));
@@ -1429,11 +1576,11 @@ proof fn lemma_global_wx_and_zero_writable_alias(
         }
     by {
         let out = spec_x86_64_walk_va(elf, root_paddr, va);
-        assert(spec_outcome_safe_and_covered(out, leaves, count));
+        assert(spec_outcome_safe_and_covered(out, va, leaves, count));
         match out {
             SpecWalkOutcome::Mapped(tr) => {
                 let k = choose|k: int|
-                    0 <= k < count && #[trigger] spec_leaf_covers_translation(leaves[k], tr);
+                    0 <= k < count && #[trigger] spec_leaf_covers_translation(leaves[k], va, tr);
                 assert(spec_leaf_valid(leaves[k]));
             },
             _ => {},
@@ -1452,19 +1599,102 @@ proof fn lemma_global_wx_and_zero_writable_alias(
     by {
         let out_e = spec_x86_64_walk_va(elf, root_paddr, va_exec);
         let out_w = spec_x86_64_walk_va(elf, root_paddr, va_write);
-        assert(spec_outcome_safe_and_covered(out_e, leaves, count));
-        assert(spec_outcome_safe_and_covered(out_w, leaves, count));
+        assert(spec_outcome_safe_and_covered(out_e, va_exec, leaves, count));
+        assert(spec_outcome_safe_and_covered(out_w, va_write, leaves, count));
         match (out_e, out_w) {
             (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) => {
                 if !t_exec.eff_nx && t_write.eff_rw {
                     let a = choose|k: int|
                         0 <= k < count
-                            && #[trigger] spec_leaf_covers_translation(leaves[k], t_exec);
+                            && #[trigger] spec_leaf_covers_translation(leaves[k], va_exec, t_exec);
                     let b = choose|k: int|
                         0 <= k < count
-                            && #[trigger] spec_leaf_covers_translation(leaves[k], t_write);
+                            && #[trigger] spec_leaf_covers_translation(leaves[k], va_write, t_write);
                     assert(!leaves[a].eff_nx && leaves[b].eff_rw);
                     assert(spec_phys_ranges_disjoint(leaves[a], leaves[b]));
+                }
+            },
+            _ => {},
+        }
+    };
+}
+
+/// Exact executable page closure theorem directly over `elf: Seq<u8>`:
+/// every mapped executable translation (`P = 1 && !eff_nx`) anywhere in the
+/// entire 64-bit virtual address space MUST be a 4 KiB identity-mapped R+X page
+/// covered by an active executable interval in `layout` (eliminating stray
+/// read-only executable leaves outside `layout` / `PF_X` segments).
+proof fn lemma_exact_exec_page_closure(
+    elf: Seq<u8>,
+    root_paddr: int,
+    layout: StaticPvhBootLayout,
+    leaves: Seq<PhysLeaf>,
+    count: int,
+)
+    requires
+        0 <= count <= leaves.len(),
+        forall|va: u64|
+            spec_outcome_safe_and_covered(
+                #[trigger] spec_x86_64_walk_va(elf, root_paddr, va),
+                va,
+                leaves,
+                count,
+            ),
+        forall|k: int|
+            0 <= k < count && !(#[trigger] leaves[k]).eff_nx ==> (
+                leaves[k].size == PAGE_SIZE
+                && (forall|va: u64|
+                    leaves[k].va_base <= va
+                        && (va as int) < (leaves[k].va_base as int) + (PAGE_SIZE as int) ==>
+                        #[trigger] spec_va_in_layout_exec_pages(layout, va))
+            ),
+        forall|va: u64|
+            spec_va_in_layout_exec_pages(layout, va) ==>
+                match #[trigger] spec_x86_64_walk_va(elf, root_paddr, va) {
+                    SpecWalkOutcome::Mapped(tr) =>
+                        tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                    _ => false,
+                },
+    ensures
+        forall|va: u64|
+            match #[trigger] spec_x86_64_walk_va(elf, root_paddr, va) {
+                SpecWalkOutcome::Mapped(tr) =>
+                    !tr.eff_nx ==> (
+                        !tr.is_2m
+                        && spec_va_in_layout_exec_pages(layout, va)
+                        && tr.paddr == va as int
+                        && !tr.eff_rw
+                    ),
+                _ => true,
+            },
+{
+    assert forall|va: u64|
+        match #[trigger] spec_x86_64_walk_va(elf, root_paddr, va) {
+            SpecWalkOutcome::Mapped(tr) =>
+                !tr.eff_nx ==> (
+                    !tr.is_2m
+                    && spec_va_in_layout_exec_pages(layout, va)
+                    && tr.paddr == va as int
+                    && !tr.eff_rw
+                ),
+            _ => true,
+        }
+    by {
+        let out = spec_x86_64_walk_va(elf, root_paddr, va);
+        assert(spec_outcome_safe_and_covered(out, va, leaves, count));
+        match out {
+            SpecWalkOutcome::Mapped(tr) => {
+                if !tr.eff_nx {
+                    let k = choose|k: int|
+                        0 <= k < count
+                            && #[trigger] spec_leaf_covers_translation(leaves[k], va, tr);
+                    assert(!leaves[k].eff_nx);
+                    assert(leaves[k].size == PAGE_SIZE);
+                    assert(!tr.is_2m);
+                    assert(leaves[k].va_base <= va
+                        && (va as int) < (leaves[k].va_base as int) + (PAGE_SIZE as int));
+                    assert(spec_va_in_layout_exec_pages(layout, va));
+                    assert(tr.paddr == va as int && !tr.eff_rw);
                 }
             },
             _ => {},
@@ -2101,12 +2331,28 @@ fn require_file_backed_rx_range(
     Ok(())
 }
 
+/// Parent paging-level path indices and inherited permission bits passed down
+/// the 4-level page-table walk (`walk_pml4_root -> walk_pdpt_level -> walk_pd_level -> walk_pt_level`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy)]
+struct WalkLevelCtx {
+    i4: usize,
+    i3: usize,
+    i2: usize,
+    parent_rw: bool,
+    parent_nx: bool,
+}
+
 /// Walks a single 4 KiB PT page (`512` entries), verifying reserved bits,
 /// effective permissions (`eff_rw = parent_rw && pt.rw`, `eff_nx = parent_nx || pt.nx`),
-/// direct W^X, and recording every present 4 KiB leaf in `leaves`.
+/// direct W^X, and recording every present 4 KiB leaf in `leaves` with its exact
+/// canonical virtual page base `va_base`.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
         spec_pt_loads_bind_elf(elf@, pt_loads@),
+        ctx.i4 < PT_ENTRIES,
+        ctx.i3 < PT_ENTRIES,
+        ctx.i2 < PT_ENTRIES,
         old(leaves).len() == MAX_LEAVES,
         old(counters).leaf_count <= MAX_LEAVES,
         old(counters).present_2m_leaves as usize <= old(counters).leaf_count,
@@ -2128,27 +2374,45 @@ fn require_file_backed_rx_range(
             && (forall|k: int| 0 <= k < old(counters).leaf_count ==> final(leaves)[k] == old(leaves)[k])
             && (forall|k: int| 0 <= k < final(counters).leaf_count ==> #[trigger] spec_leaf_valid(final(leaves)[k]))
             && (forall|va: u64|
-                spec_outcome_safe_and_covered(
-                    #[trigger] spec_pt_walk_va(elf@, pt_paddr as int, parent_rw, parent_nx, va),
-                    final(leaves)@,
-                    final(counters).leaf_count as int,
-                ))
+                spec_is_canonical_vaddr(va)
+                    && spec_va_pml4_idx(va) == ctx.i4 as int
+                    && spec_va_pdpt_idx(va) == ctx.i3 as int
+                    && spec_va_pd_idx(va) == ctx.i2 as int ==>
+                    spec_outcome_safe_and_covered(
+                        #[trigger] spec_pt_walk_va(elf@, pt_paddr as int, ctx.parent_rw, ctx.parent_nx, va),
+                        va,
+                        final(leaves)@,
+                        final(counters).leaf_count as int,
+                    ))
         ),
 ))]
 fn walk_pt_level(
     elf: &[u8],
     pt_loads: &[PtLoadEntry],
     pt_paddr: u64,
-    parent_rw: bool,
-    parent_nx: bool,
+    ctx: WalkLevelCtx,
     leaves: &mut [PhysLeaf],
     counters: &mut WalkCounters,
 ) -> Result<(), BootError> {
+    let WalkLevelCtx {
+        i4,
+        i3,
+        i2,
+        parent_rw,
+        parent_nx,
+    } = ctx;
     let pt_foff = resolve_file_backed_table_page(
         elf,
         pt_loads,
         pt_paddr,
     )?;
+
+    let pml4_prefix: u64 = if i4 < 256 {
+        (i4 as u64) << 39
+    } else {
+        0xffff_0000_0000_0000u64 | ((i4 as u64) << 39)
+    };
+    let pd_prefix: u64 = pml4_prefix | ((i3 as u64) << 30) | ((i2 as u64) << 21);
 
     #[cfg(verus_keep_ghost)]
     proof_decl! {
@@ -2162,6 +2426,10 @@ fn walk_pt_level(
             spec_pt_loads_bind_elf(elf@, pt_loads@),
             spec_elf_table_page_file_off(elf@, pt_paddr as int) == Some(pt_foff as int),
             (pt_foff as int) + (PAGE_SIZE as int) <= elf.len() as int,
+            i4 < PT_ENTRIES,
+            i3 < PT_ENTRIES,
+            i2 < PT_ENTRIES,
+            pd_prefix == spec_canonical_va_2m(i4 as int, i3 as int, i2 as int),
             leaves.len() == MAX_LEAVES,
             init_leaves.len() == MAX_LEAVES,
             init_count <= counters.leaf_count <= MAX_LEAVES,
@@ -2175,9 +2443,14 @@ fn walk_pt_level(
             forall|k: int| 0 <= k < init_count ==> #[trigger] leaves[k] == init_leaves[k],
             forall|k: int| 0 <= k < counters.leaf_count ==> #[trigger] spec_leaf_valid(leaves[k]),
             forall|va: u64|
-                spec_va_pt_idx(va) < i1 as int ==>
+                spec_is_canonical_vaddr(va)
+                    && spec_va_pml4_idx(va) == i4 as int
+                    && spec_va_pdpt_idx(va) == i3 as int
+                    && spec_va_pd_idx(va) == i2 as int
+                    && spec_va_pt_idx(va) < i1 as int ==>
                     spec_outcome_safe_and_covered(
                         #[trigger] spec_pt_walk_va(elf@, pt_paddr as int, parent_rw, parent_nx, va),
+                        va,
                         leaves@,
                         counters.leaf_count as int,
                     ),
@@ -2200,6 +2473,7 @@ fn walk_pt_level(
             if counters.leaf_count >= MAX_LEAVES {
                 return Err(BootError::UnexpectedTableLayout);
             }
+            let va_base = pd_prefix | ((i1 as u64) << 12);
             let pa_base = e1 & PTE_ADDR_MASK_4K;
             #[cfg(verus_keep_ghost)]
             proof_decl! {
@@ -2208,6 +2482,7 @@ fn walk_pt_level(
             }
 
             let leaf = PhysLeaf {
+                va_base,
                 pa_base,
                 size: PAGE_SIZE,
                 eff_rw,
@@ -2226,17 +2501,25 @@ fn walk_pt_level(
             #[cfg(verus_keep_ghost)]
             proof! {
                 lemma_pte_addr_4k_bounds(e1);
+                lemma_va_from_indices_4k(i4 as u64, i3 as u64, i2 as u64, i1 as u64, 0u64);
+                assert(va_base == spec_canonical_va_4k(i4 as int, i3 as int, i2 as int, i1 as int));
                 assert(spec_leaf_valid(leaf));
                 assert forall|va: u64|
-                    spec_va_pt_idx(va) < (i1 + 1) as int
+                    spec_is_canonical_vaddr(va)
+                        && spec_va_pml4_idx(va) == i4 as int
+                        && spec_va_pdpt_idx(va) == i3 as int
+                        && spec_va_pd_idx(va) == i2 as int
+                        && spec_va_pt_idx(va) < (i1 + 1) as int
                 implies spec_outcome_safe_and_covered(
                     #[trigger] spec_pt_walk_va(elf@, pt_paddr as int, parent_rw, parent_nx, va),
+                    va,
                     leaves@,
                     counters.leaf_count as int,
                 ) by {
                     if spec_va_pt_idx(va) < i1 as int {
                         lemma_outcome_covered_monotone(
                             spec_pt_walk_va(elf@, pt_paddr as int, parent_rw, parent_nx, va),
+                            va,
                             prev_leaves,
                             prev_count,
                             leaves@,
@@ -2245,11 +2528,12 @@ fn walk_pt_level(
                     } else {
                         assert(spec_va_pt_idx(va) == i1 as int);
                         lemma_va_indices_bounds(va);
+                        lemma_va_from_indices_4k(i4 as u64, i3 as u64, i2 as u64, i1 as u64, va);
                         assert(spec_elf_pte_at(elf@, pt_paddr as int, i1 as int) == Some(e1));
                         let out = spec_pt_walk_va(elf@, pt_paddr as int, parent_rw, parent_nx, va);
                         match out {
                             SpecWalkOutcome::Mapped(tr) => {
-                                assert(spec_leaf_covers_translation(leaves[prev_count], tr));
+                                assert(spec_leaf_covers_translation(leaves[prev_count], va, tr));
                             },
                             _ => {},
                         }
@@ -2260,9 +2544,14 @@ fn walk_pt_level(
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert forall|va: u64|
-                    spec_va_pt_idx(va) < (i1 + 1) as int
+                    spec_is_canonical_vaddr(va)
+                        && spec_va_pml4_idx(va) == i4 as int
+                        && spec_va_pdpt_idx(va) == i3 as int
+                        && spec_va_pd_idx(va) == i2 as int
+                        && spec_va_pt_idx(va) < (i1 + 1) as int
                 implies spec_outcome_safe_and_covered(
                     #[trigger] spec_pt_walk_va(elf@, pt_paddr as int, parent_rw, parent_nx, va),
+                    va,
                     leaves@,
                     counters.leaf_count as int,
                 ) by {
@@ -2279,11 +2568,16 @@ fn walk_pt_level(
     #[cfg(verus_keep_ghost)]
     proof! {
         assert forall|va: u64|
-            spec_outcome_safe_and_covered(
-                #[trigger] spec_pt_walk_va(elf@, pt_paddr as int, parent_rw, parent_nx, va),
-                leaves@,
-                counters.leaf_count as int,
-            ) by {
+            spec_is_canonical_vaddr(va)
+                && spec_va_pml4_idx(va) == i4 as int
+                && spec_va_pdpt_idx(va) == i3 as int
+                && spec_va_pd_idx(va) == i2 as int
+        implies spec_outcome_safe_and_covered(
+            #[trigger] spec_pt_walk_va(elf@, pt_paddr as int, parent_rw, parent_nx, va),
+            va,
+            leaves@,
+            counters.leaf_count as int,
+        ) by {
             lemma_va_indices_bounds(va);
         };
     }
@@ -2297,6 +2591,8 @@ fn walk_pt_level(
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
         spec_pt_loads_bind_elf(elf@, pt_loads@),
+        ctx.i4 < PT_ENTRIES,
+        ctx.i3 < PT_ENTRIES,
         old(leaves).len() == MAX_LEAVES,
         old(counters).leaf_count <= MAX_LEAVES,
         old(counters).present_2m_leaves as usize <= old(counters).leaf_count,
@@ -2317,27 +2613,44 @@ fn walk_pt_level(
             && (forall|k: int| 0 <= k < old(counters).leaf_count ==> final(leaves)[k] == old(leaves)[k])
             && (forall|k: int| 0 <= k < final(counters).leaf_count ==> #[trigger] spec_leaf_valid(final(leaves)[k]))
             && (forall|va: u64|
-                spec_outcome_safe_and_covered(
-                    #[trigger] spec_pd_walk_va(elf@, pd_paddr as int, parent_rw, parent_nx, va),
-                    final(leaves)@,
-                    final(counters).leaf_count as int,
-                ))
+                spec_is_canonical_vaddr(va)
+                    && spec_va_pml4_idx(va) == ctx.i4 as int
+                    && spec_va_pdpt_idx(va) == ctx.i3 as int ==>
+                    spec_outcome_safe_and_covered(
+                        #[trigger] spec_pd_walk_va(elf@, pd_paddr as int, ctx.parent_rw, ctx.parent_nx, va),
+                        va,
+                        final(leaves)@,
+                        final(counters).leaf_count as int,
+                    ))
         ),
 ))]
 fn walk_pd_level(
     elf: &[u8],
     pt_loads: &[PtLoadEntry],
     pd_paddr: u64,
-    parent_rw: bool,
-    parent_nx: bool,
+    ctx: WalkLevelCtx,
     leaves: &mut [PhysLeaf],
     counters: &mut WalkCounters,
 ) -> Result<(), BootError> {
+    let WalkLevelCtx {
+        i4,
+        i3,
+        i2: _,
+        parent_rw,
+        parent_nx,
+    } = ctx;
     let pd_foff = resolve_file_backed_table_page(
         elf,
         pt_loads,
         pd_paddr,
     )?;
+
+    let pml4_prefix: u64 = if i4 < 256 {
+        (i4 as u64) << 39
+    } else {
+        0xffff_0000_0000_0000u64 | ((i4 as u64) << 39)
+    };
+    let pdpt_prefix: u64 = pml4_prefix | ((i3 as u64) << 30);
 
     #[cfg(verus_keep_ghost)]
     proof_decl! {
@@ -2355,6 +2668,9 @@ fn walk_pd_level(
             spec_pt_loads_bind_elf(elf@, pt_loads@),
             spec_elf_table_page_file_off(elf@, pd_paddr as int) == Some(pd_foff as int),
             (pd_foff as int) + (PAGE_SIZE as int) <= elf.len() as int,
+            i4 < PT_ENTRIES,
+            i3 < PT_ENTRIES,
+            pdpt_prefix == (spec_pml4_va_prefix(i4 as int) | ((i3 as u64) << 30u64)),
             leaves.len() == MAX_LEAVES,
             init_leaves.len() == MAX_LEAVES,
             init_count <= counters.leaf_count <= MAX_LEAVES,
@@ -2367,9 +2683,13 @@ fn walk_pd_level(
             forall|k: int| 0 <= k < init_count ==> #[trigger] leaves[k] == init_leaves[k],
             forall|k: int| 0 <= k < counters.leaf_count ==> #[trigger] spec_leaf_valid(leaves[k]),
             forall|va: u64|
-                spec_va_pd_idx(va) < i2 as int ==>
+                spec_is_canonical_vaddr(va)
+                    && spec_va_pml4_idx(va) == i4 as int
+                    && spec_va_pdpt_idx(va) == i3 as int
+                    && spec_va_pd_idx(va) < i2 as int ==>
                     spec_outcome_safe_and_covered(
                         #[trigger] spec_pd_walk_va(elf@, pd_paddr as int, parent_rw, parent_nx, va),
+                        va,
                         leaves@,
                         counters.leaf_count as int,
                     ),
@@ -2394,6 +2714,7 @@ fn walk_pd_level(
                 if counters.leaf_count >= MAX_LEAVES {
                     return Err(BootError::UnexpectedTableLayout);
                 }
+                let va_base = pdpt_prefix | ((i2 as u64) << 21);
                 let pa_base = e2 & PTE_ADDR_MASK_2M;
                 #[cfg(verus_keep_ghost)]
                 proof_decl! {
@@ -2402,6 +2723,7 @@ fn walk_pd_level(
                 }
 
                 let leaf = PhysLeaf {
+                    va_base,
                     pa_base,
                     size: PAGE_SIZE_2M,
                     eff_rw,
@@ -2420,17 +2742,24 @@ fn walk_pd_level(
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     lemma_pte_addr_2m_bounds(e2);
+                    lemma_va_from_indices_2m(i4 as u64, i3 as u64, i2 as u64, 0u64);
+                    assert(va_base == spec_canonical_va_2m(i4 as int, i3 as int, i2 as int));
                     assert(spec_leaf_valid(leaf));
                     assert forall|va: u64|
-                        spec_va_pd_idx(va) < (i2 + 1) as int
+                        spec_is_canonical_vaddr(va)
+                            && spec_va_pml4_idx(va) == i4 as int
+                            && spec_va_pdpt_idx(va) == i3 as int
+                            && spec_va_pd_idx(va) < (i2 + 1) as int
                     implies spec_outcome_safe_and_covered(
                         #[trigger] spec_pd_walk_va(elf@, pd_paddr as int, parent_rw, parent_nx, va),
+                        va,
                         leaves@,
                         counters.leaf_count as int,
                     ) by {
                         if spec_va_pd_idx(va) < i2 as int {
                             lemma_outcome_covered_monotone(
                                 spec_pd_walk_va(elf@, pd_paddr as int, parent_rw, parent_nx, va),
+                                va,
                                 prev_leaves,
                                 prev_count,
                                 leaves@,
@@ -2439,11 +2768,12 @@ fn walk_pd_level(
                         } else {
                             assert(spec_va_pd_idx(va) == i2 as int);
                             lemma_va_indices_bounds(va);
+                            lemma_va_from_indices_2m(i4 as u64, i3 as u64, i2 as u64, va);
                             assert(spec_elf_pte_at(elf@, pd_paddr as int, i2 as int) == Some(e2));
                             let out = spec_pd_walk_va(elf@, pd_paddr as int, parent_rw, parent_nx, va);
                             match out {
                                 SpecWalkOutcome::Mapped(tr) => {
-                                    assert(spec_leaf_covers_translation(leaves[prev_count], tr));
+                                    assert(spec_leaf_covers_translation(leaves[prev_count], va, tr));
                                 },
                                 _ => {},
                             }
@@ -2470,8 +2800,13 @@ fn walk_pd_level(
                     elf,
                     pt_loads,
                     pt_paddr,
-                    eff_rw,
-                    eff_nx,
+                    WalkLevelCtx {
+                        i4,
+                        i3,
+                        i2,
+                        parent_rw: eff_rw,
+                        parent_nx: eff_nx,
+                    },
                     leaves,
                     counters,
                 )?;
@@ -2479,15 +2814,20 @@ fn walk_pd_level(
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     assert forall|va: u64|
-                        spec_va_pd_idx(va) < (i2 + 1) as int
+                        spec_is_canonical_vaddr(va)
+                            && spec_va_pml4_idx(va) == i4 as int
+                            && spec_va_pdpt_idx(va) == i3 as int
+                            && spec_va_pd_idx(va) < (i2 + 1) as int
                     implies spec_outcome_safe_and_covered(
                         #[trigger] spec_pd_walk_va(elf@, pd_paddr as int, parent_rw, parent_nx, va),
+                        va,
                         leaves@,
                         counters.leaf_count as int,
                     ) by {
                         if spec_va_pd_idx(va) < i2 as int {
                             lemma_outcome_covered_monotone(
                                 spec_pd_walk_va(elf@, pd_paddr as int, parent_rw, parent_nx, va),
+                                va,
                                 prev_leaves,
                                 prev_count,
                                 leaves@,
@@ -2506,9 +2846,13 @@ fn walk_pd_level(
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert forall|va: u64|
-                    spec_va_pd_idx(va) < (i2 + 1) as int
+                    spec_is_canonical_vaddr(va)
+                        && spec_va_pml4_idx(va) == i4 as int
+                        && spec_va_pdpt_idx(va) == i3 as int
+                        && spec_va_pd_idx(va) < (i2 + 1) as int
                 implies spec_outcome_safe_and_covered(
                     #[trigger] spec_pd_walk_va(elf@, pd_paddr as int, parent_rw, parent_nx, va),
+                    va,
                     leaves@,
                     counters.leaf_count as int,
                 ) by {
@@ -2525,11 +2869,15 @@ fn walk_pd_level(
     #[cfg(verus_keep_ghost)]
     proof! {
         assert forall|va: u64|
-            spec_outcome_safe_and_covered(
-                #[trigger] spec_pd_walk_va(elf@, pd_paddr as int, parent_rw, parent_nx, va),
-                leaves@,
-                counters.leaf_count as int,
-            ) by {
+            spec_is_canonical_vaddr(va)
+                && spec_va_pml4_idx(va) == i4 as int
+                && spec_va_pdpt_idx(va) == i3 as int
+        implies spec_outcome_safe_and_covered(
+            #[trigger] spec_pd_walk_va(elf@, pd_paddr as int, parent_rw, parent_nx, va),
+            va,
+            leaves@,
+            counters.leaf_count as int,
+        ) by {
             lemma_va_indices_bounds(va);
         };
     }
@@ -2542,6 +2890,7 @@ fn walk_pd_level(
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
         spec_pt_loads_bind_elf(elf@, pt_loads@),
+        ctx.i4 < PT_ENTRIES,
         old(leaves).len() == MAX_LEAVES,
         old(counters).leaf_count <= MAX_LEAVES,
         old(counters).present_2m_leaves as usize <= old(counters).leaf_count,
@@ -2562,22 +2911,31 @@ fn walk_pd_level(
             && (forall|k: int| 0 <= k < old(counters).leaf_count ==> final(leaves)[k] == old(leaves)[k])
             && (forall|k: int| 0 <= k < final(counters).leaf_count ==> #[trigger] spec_leaf_valid(final(leaves)[k]))
             && (forall|va: u64|
-                spec_outcome_safe_and_covered(
-                    #[trigger] spec_pdpt_walk_va(elf@, pdpt_paddr as int, parent_rw, parent_nx, va),
-                    final(leaves)@,
-                    final(counters).leaf_count as int,
-                ))
+                spec_is_canonical_vaddr(va)
+                    && spec_va_pml4_idx(va) == ctx.i4 as int ==>
+                    spec_outcome_safe_and_covered(
+                        #[trigger] spec_pdpt_walk_va(elf@, pdpt_paddr as int, ctx.parent_rw, ctx.parent_nx, va),
+                        va,
+                        final(leaves)@,
+                        final(counters).leaf_count as int,
+                    ))
         ),
 ))]
 fn walk_pdpt_level(
     elf: &[u8],
     pt_loads: &[PtLoadEntry],
     pdpt_paddr: u64,
-    parent_rw: bool,
-    parent_nx: bool,
+    ctx: WalkLevelCtx,
     leaves: &mut [PhysLeaf],
     counters: &mut WalkCounters,
 ) -> Result<(), BootError> {
+    let WalkLevelCtx {
+        i4,
+        i3: _,
+        i2: _,
+        parent_rw,
+        parent_nx,
+    } = ctx;
     let pdpt_foff = resolve_file_backed_table_page(
         elf,
         pt_loads,
@@ -2600,6 +2958,7 @@ fn walk_pdpt_level(
             spec_pt_loads_bind_elf(elf@, pt_loads@),
             spec_elf_table_page_file_off(elf@, pdpt_paddr as int) == Some(pdpt_foff as int),
             (pdpt_foff as int) + (PAGE_SIZE as int) <= elf.len() as int,
+            i4 < PT_ENTRIES,
             leaves.len() == MAX_LEAVES,
             init_leaves.len() == MAX_LEAVES,
             init_count <= counters.leaf_count <= MAX_LEAVES,
@@ -2612,9 +2971,12 @@ fn walk_pdpt_level(
             forall|k: int| 0 <= k < init_count ==> #[trigger] leaves[k] == init_leaves[k],
             forall|k: int| 0 <= k < counters.leaf_count ==> #[trigger] spec_leaf_valid(leaves[k]),
             forall|va: u64|
-                spec_va_pdpt_idx(va) < i3 as int ==>
+                spec_is_canonical_vaddr(va)
+                    && spec_va_pml4_idx(va) == i4 as int
+                    && spec_va_pdpt_idx(va) < i3 as int ==>
                     spec_outcome_safe_and_covered(
                         #[trigger] spec_pdpt_walk_va(elf@, pdpt_paddr as int, parent_rw, parent_nx, va),
+                        va,
                         leaves@,
                         counters.leaf_count as int,
                     ),
@@ -2649,8 +3011,13 @@ fn walk_pdpt_level(
                 elf,
                 pt_loads,
                 pd_paddr,
-                eff_rw,
-                eff_nx,
+                WalkLevelCtx {
+                    i4,
+                    i3,
+                    i2: 0,
+                    parent_rw: eff_rw,
+                    parent_nx: eff_nx,
+                },
                 leaves,
                 counters,
             )?;
@@ -2658,15 +3025,19 @@ fn walk_pdpt_level(
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert forall|va: u64|
-                    spec_va_pdpt_idx(va) < (i3 + 1) as int
+                    spec_is_canonical_vaddr(va)
+                        && spec_va_pml4_idx(va) == i4 as int
+                        && spec_va_pdpt_idx(va) < (i3 + 1) as int
                 implies spec_outcome_safe_and_covered(
                     #[trigger] spec_pdpt_walk_va(elf@, pdpt_paddr as int, parent_rw, parent_nx, va),
+                    va,
                     leaves@,
                     counters.leaf_count as int,
                 ) by {
                     if spec_va_pdpt_idx(va) < i3 as int {
                         lemma_outcome_covered_monotone(
                             spec_pdpt_walk_va(elf@, pdpt_paddr as int, parent_rw, parent_nx, va),
+                            va,
                             prev_leaves,
                             prev_count,
                             leaves@,
@@ -2684,9 +3055,12 @@ fn walk_pdpt_level(
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert forall|va: u64|
-                    spec_va_pdpt_idx(va) < (i3 + 1) as int
+                    spec_is_canonical_vaddr(va)
+                        && spec_va_pml4_idx(va) == i4 as int
+                        && spec_va_pdpt_idx(va) < (i3 + 1) as int
                 implies spec_outcome_safe_and_covered(
                     #[trigger] spec_pdpt_walk_va(elf@, pdpt_paddr as int, parent_rw, parent_nx, va),
+                    va,
                     leaves@,
                     counters.leaf_count as int,
                 ) by {
@@ -2703,11 +3077,14 @@ fn walk_pdpt_level(
     #[cfg(verus_keep_ghost)]
     proof! {
         assert forall|va: u64|
-            spec_outcome_safe_and_covered(
-                #[trigger] spec_pdpt_walk_va(elf@, pdpt_paddr as int, parent_rw, parent_nx, va),
-                leaves@,
-                counters.leaf_count as int,
-            ) by {
+            spec_is_canonical_vaddr(va)
+                && spec_va_pml4_idx(va) == i4 as int
+        implies spec_outcome_safe_and_covered(
+            #[trigger] spec_pdpt_walk_va(elf@, pdpt_paddr as int, parent_rw, parent_nx, va),
+            va,
+            leaves@,
+            counters.leaf_count as int,
+        ) by {
             lemma_va_indices_bounds(va);
         };
     }
@@ -2715,9 +3092,10 @@ fn walk_pdpt_level(
     Ok(())
 }
 
-/// Walks the entire 4-level page-table hierarchy from fixed `root_paddr`
-/// (`R5_PML4_VADDR`), proving that NO virtual address faults and EVERY mapped
-/// virtual address in `0..=u64::MAX` is covered by `leaves[..counters.leaf_count]`.
+/// Walks the entire 4-level page-table hierarchy from `root_paddr`, proving
+/// that NO virtual address faults and EVERY mapped virtual address in
+/// `0..=u64::MAX` is covered by `leaves[..counters.leaf_count]` with its exact
+/// canonical virtual page base.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
         spec_pt_loads_bind_elf(elf@, pt_loads@),
@@ -2732,6 +3110,7 @@ fn walk_pdpt_level(
                 && (forall|va: u64|
                     spec_outcome_safe_and_covered(
                         #[trigger] spec_x86_64_walk_va(elf@, root_paddr as int, va),
+                        va,
                         final(leaves)@,
                         counters.leaf_count as int,
                     )),
@@ -2778,6 +3157,7 @@ fn walk_pml4_root(
                 spec_is_canonical_vaddr(va) && spec_va_pml4_idx(va) < i4 as int ==>
                     spec_outcome_safe_and_covered(
                         #[trigger] spec_x86_64_walk_va(elf@, root_paddr as int, va),
+                        va,
                         leaves@,
                         counters.leaf_count as int,
                     ),
@@ -2809,8 +3189,13 @@ fn walk_pml4_root(
                 elf,
                 pt_loads,
                 pdpt_paddr,
-                eff_rw,
-                eff_nx,
+                WalkLevelCtx {
+                    i4,
+                    i3: 0,
+                    i2: 0,
+                    parent_rw: eff_rw,
+                    parent_nx: eff_nx,
+                },
                 leaves,
                 &mut counters,
             )?;
@@ -2821,12 +3206,14 @@ fn walk_pml4_root(
                     spec_is_canonical_vaddr(va) && spec_va_pml4_idx(va) < (i4 + 1) as int
                 implies spec_outcome_safe_and_covered(
                     #[trigger] spec_x86_64_walk_va(elf@, root_paddr as int, va),
+                    va,
                     leaves@,
                     counters.leaf_count as int,
                 ) by {
                     if spec_va_pml4_idx(va) < i4 as int {
                         lemma_outcome_covered_monotone(
                             spec_x86_64_walk_va(elf@, root_paddr as int, va),
+                            va,
                             prev_leaves,
                             prev_count,
                             leaves@,
@@ -2847,6 +3234,7 @@ fn walk_pml4_root(
                     spec_is_canonical_vaddr(va) && spec_va_pml4_idx(va) < (i4 + 1) as int
                 implies spec_outcome_safe_and_covered(
                     #[trigger] spec_x86_64_walk_va(elf@, root_paddr as int, va),
+                    va,
                     leaves@,
                     counters.leaf_count as int,
                 ) by {
@@ -2865,6 +3253,7 @@ fn walk_pml4_root(
         assert forall|va: u64|
             spec_outcome_safe_and_covered(
                 #[trigger] spec_x86_64_walk_va(elf@, root_paddr as int, va),
+                va,
                 leaves@,
                 counters.leaf_count as int,
             ) by {
@@ -3430,6 +3819,121 @@ fn collect_and_validate_pt_loads(
     Ok(pt_load_count)
 }
 
+/// Verifies that EVERY mapped executable leaf (`!eff_nx`) across the entire
+/// 4-level page-table hierarchy is a 4 KiB page (`size == PAGE_SIZE`) whose
+/// entire 4 KiB virtual page `[va_base, va_base + 4096)` is covered by at least
+/// one active executable interval in `layout`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        spec_valid_static_pvh_boot_layout(*layout),
+        count <= leaves@.len(),
+        forall|k: int| 0 <= k < count ==> #[trigger] spec_leaf_valid(leaves@[k]),
+    ensures
+        res.is_ok() ==> (
+            forall|k: int|
+                0 <= k < count && !(#[trigger] leaves@[k]).eff_nx ==> (
+                    leaves@[k].size == PAGE_SIZE
+                    && (forall|va: u64|
+                        leaves@[k].va_base <= va
+                            && (va as int) < (leaves@[k].va_base as int) + (PAGE_SIZE as int) ==>
+                            #[trigger] spec_va_in_layout_exec_pages(*layout, va))
+                )
+        ),
+))]
+fn check_exec_leaves_covered_by_layout(
+    leaves: &[PhysLeaf],
+    count: usize,
+    layout: &StaticPvhBootLayout,
+) -> Result<(), BootError> {
+    let active = layout.active_exec_count;
+    let mut k: usize = 0;
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            spec_valid_static_pvh_boot_layout(*layout),
+            active == layout.active_exec_count,
+            count <= leaves@.len(),
+            0 <= k <= count,
+            forall|j: int| 0 <= j < count ==> #[trigger] spec_leaf_valid(leaves@[j]),
+            forall|j: int|
+                0 <= j < k && !(#[trigger] leaves@[j]).eff_nx ==> (
+                    leaves@[j].size == PAGE_SIZE
+                    && (forall|va: u64|
+                        leaves@[j].va_base <= va
+                            && (va as int) < (leaves@[j].va_base as int) + (PAGE_SIZE as int) ==>
+                            #[trigger] spec_va_in_layout_exec_pages(*layout, va))
+                ),
+        decreases count - k,
+    ))]
+    while k < count {
+        let leaf = leaves[k];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(spec_leaf_valid(leaves@[k as int]));
+        }
+        if !leaf.eff_nx {
+            if leaf.size != PAGE_SIZE {
+                return Err(BootError::UnexpectedExecutableMapping);
+            }
+            let mut covered = false;
+            let mut i: usize = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant
+                    spec_valid_static_pvh_boot_layout(*layout),
+                    active == layout.active_exec_count,
+                    leaf == leaves@[k as int],
+                    !leaf.eff_nx,
+                    leaf.size == PAGE_SIZE,
+                    (leaf.va_base as int) % (PAGE_SIZE as int) == 0,
+                    (leaf.va_base as int) + (PAGE_SIZE as int) <= (u64::MAX as int) + 1,
+                    0 <= i <= active,
+                    covered ==> (forall|va: u64|
+                        leaf.va_base <= va
+                            && (va as int) < (leaf.va_base as int) + (PAGE_SIZE as int) ==>
+                            #[trigger] spec_va_in_layout_exec_pages(*layout, va)),
+                decreases active - i,
+            ))]
+            while i < active {
+                let iv = layout.exec_intervals[i];
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let iv_spec = layout.exec_intervals@[i as int];
+                    assert(PAGE_SIZE <= iv_spec.start_vaddr
+                        && iv_spec.start_vaddr < iv_spec.end_vaddr
+                        && iv_spec.end_vaddr <= STATIC_PVH_LOW_RAM_LIMIT);
+                }
+                let first_page: u64 = (iv.start_vaddr / PAGE_SIZE) * PAGE_SIZE;
+                let last_page: u64 = ((iv.end_vaddr - 1) / PAGE_SIZE) * PAGE_SIZE;
+                if first_page <= leaf.va_base && leaf.va_base <= last_page {
+                    covered = true;
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        assert(first_page as int == spec_page_start(iv.start_vaddr as int));
+                        assert((last_page as int) + (PAGE_SIZE as int)
+                            == spec_page_end(
+                                iv.start_vaddr as int,
+                                (iv.end_vaddr as int) - (iv.start_vaddr as int),
+                            ));
+                        assert forall|va: u64|
+                            leaf.va_base <= va
+                                && (va as int) < (leaf.va_base as int) + (PAGE_SIZE as int)
+                        implies #[trigger] spec_va_in_layout_exec_pages(*layout, va) by {
+                            assert(spec_va_in_exec_interval_pages(layout.exec_intervals@[i as int], va));
+                        };
+                    }
+                }
+                i += 1;
+            }
+            if !covered {
+                return Err(BootError::UnexpectedExecutableMapping);
+            }
+        }
+        k += 1;
+    }
+
+    Ok(())
+}
+
 /// Audits the complete initial embedded 4-level page-table hierarchy of an R5-HW
 /// image from fixed root `R5_PML4_VADDR`, proving zero faults, unmapped guard
 /// page `R5_GUARD_VADDR`, identity effective R+X on all required executable bytes,
@@ -3477,6 +3981,7 @@ fn audit_r5_embedded_page_tables(
     pt_loads: &[PtLoadEntry],
 ) -> Result<WalkCounters, BootError> {
     let empty_leaf = PhysLeaf {
+        va_base: 0,
         pa_base: 0,
         size: PAGE_SIZE,
         eff_rw: false,
@@ -3504,10 +4009,20 @@ fn audit_r5_embedded_page_tables(
     let guard_walk = translate_4k_page(elf, pt_loads, R5_PML4_VADDR, R5_GUARD_VADDR)?;
     match guard_walk {
         SinglePageWalk::Unmapped => {}
-        SinglePageWalk::Mapped { .. } => return Err(BootError::GuardPageMapped),
+        SinglePageWalk::Mapped {
+            pa_base: _,
+            eff_rw: _,
+            eff_nx: _,
+            is_2m: _,
+        } => return Err(BootError::GuardPageMapped),
     }
 
     check_r5_required_exec_translations(elf, pt_loads)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_r5_boot_layout_valid();
+    }
+    check_exec_leaves_covered_by_layout(&leaves_buf, counters.leaf_count, &R5_BOOT_LAYOUT)?;
     #[cfg(verus_keep_ghost)]
     proof! {
         assert forall|va: u64|
@@ -4114,8 +4629,10 @@ fn check_layout_exec_translations(
 /// Audits the complete initial embedded 4-level page-table hierarchy from
 /// `layout.pml4_vaddr`, proving zero faults, unmapped `layout.guard_vaddr`,
 /// identity effective R+X on every covering 4 KiB page and every byte in every
-/// active executable interval of `layout`, direct W^X, and global zero writable
-/// aliasing of executable physical memory.
+/// active executable interval of `layout`, **exact executable page closure**
+/// (every mapped executable translation in the entire 64-bit address space is a
+/// 4 KiB identity-mapped R+X page covered by `layout`), direct W^X, and global
+/// zero writable aliasing of executable physical memory.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
         spec_pt_loads_bind_elf(elf@, pt_loads@),
@@ -4148,6 +4665,17 @@ fn check_layout_exec_translations(
                         })
                 && (forall|va: u64|
                     match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) =>
+                            !tr.eff_nx ==> (
+                                !tr.is_2m
+                                && spec_va_in_layout_exec_pages(*layout, va)
+                                && tr.paddr == va as int
+                                && !tr.eff_rw
+                            ),
+                        _ => true,
+                    })
+                && (forall|va: u64|
+                    match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
                         SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx),
                         _ => true,
                     })
@@ -4169,6 +4697,7 @@ fn audit_static_pvh_embedded_page_tables(
     layout: &StaticPvhBootLayout,
 ) -> Result<WalkCounters, BootError> {
     let empty_leaf = PhysLeaf {
+        va_base: 0,
         pa_base: 0,
         size: PAGE_SIZE,
         eff_rw: false,
@@ -4201,6 +4730,18 @@ fn audit_static_pvh_embedded_page_tables(
     }
 
     check_layout_exec_translations(elf, pt_loads, layout)?;
+    check_exec_leaves_covered_by_layout(&leaves_buf, counters.leaf_count, layout)?;
+
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_exact_exec_page_closure(
+            elf@,
+            layout.pml4_vaddr as int,
+            *layout,
+            leaves_buf@,
+            counters.leaf_count as int,
+        );
+    }
 
     Ok(counters)
 }
@@ -4208,7 +4749,8 @@ fn audit_static_pvh_embedded_page_tables(
 /// Audits a complete static bare-metal PVH ELF64 image against a caller-supplied
 /// fixed-capacity [`StaticPvhBootLayout`] descriptor, failing closed on any
 /// invalid descriptor, malformed ELF/note, non-file-backed exec interval,
-/// mapped guard page, non-identity/non-RX exec page, or writable exec alias.
+/// mapped guard page, non-identity/non-RX exec page, stray executable mapping
+/// outside `layout`, or writable exec alias.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
         match res {
@@ -4240,6 +4782,17 @@ fn audit_static_pvh_embedded_page_tables(
                                 tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
                             _ => false,
                         })
+                && (forall|va: u64|
+                    match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) =>
+                            !tr.eff_nx ==> (
+                                !tr.is_2m
+                                && spec_va_in_layout_exec_pages(*layout, va)
+                                && tr.paddr == va as int
+                                && !tr.eff_rw
+                            ),
+                        _ => true,
+                    })
                 && (forall|va: u64|
                     match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
                         SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx),
@@ -5468,12 +6021,44 @@ mod tests {
         );
 
         // Negative control 2: making an RX page writable MUST fail closed!
-        let mut bad_wx = elf;
+        let mut bad_wx = elf.clone();
         bad_wx[pt_off + 8..pt_off + 16]
             .copy_from_slice(&(R5_COMPOSED_ROOT_VADDR | PTE_PRESENT | PTE_WRITABLE).to_le_bytes());
         assert_eq!(
             audit_static_pvh_boot_image(&bad_wx, &R5_COMPOSED_BOOT_LAYOUT),
             Err(BootError::DirectWxViolation)
+        );
+
+        // Negative control 3 (exact exec closure): adding an extra stray read-only executable
+        // 4 KiB leaf outside `layout` (P=1, RW=0, NX=0) MUST fail closed!
+        let mut stray_ro_exec = elf.clone();
+        let stray_idx: usize = total_pages + 4;
+        let stray_paddr: u64 = 0x0028_0000;
+        stray_ro_exec[pt_off + stray_idx * 8..pt_off + stray_idx * 8 + 8]
+            .copy_from_slice(&(stray_paddr | PTE_PRESENT).to_le_bytes());
+        assert_eq!(
+            audit_static_pvh_boot_image(&stray_ro_exec, &R5_COMPOSED_BOOT_LAYOUT),
+            Err(BootError::UnexpectedExecutableMapping)
+        );
+
+        // Negative control 4 (exact exec closure): making the low 2 MiB leaf read-only executable
+        // (P=1, RW=0, PS=1, NX=0) outside `layout` MUST fail closed!
+        let mut stray_2m_exec = elf.clone();
+        stray_2m_exec[pd_off..pd_off + 8]
+            .copy_from_slice(&(PTE_PRESENT | PTE_PS).to_le_bytes());
+        assert_eq!(
+            audit_static_pvh_boot_image(&stray_2m_exec, &R5_COMPOSED_BOOT_LAYOUT),
+            Err(BootError::UnexpectedExecutableMapping)
+        );
+
+        // Negative control 5 (exact exec closure): mapping a stray read-only executable 4 KiB
+        // page in the high canonical half (`PML4[256]`) reusing PDPT/PD/PT MUST fail closed!
+        let mut high_half_exec = elf;
+        high_half_exec[pml4_off + 256 * 8..pml4_off + 256 * 8 + 8]
+            .copy_from_slice(&(pdpt_va | PTE_PRESENT | PTE_WRITABLE).to_le_bytes());
+        assert_eq!(
+            audit_static_pvh_boot_image(&high_half_exec, &R5_COMPOSED_BOOT_LAYOUT),
+            Err(BootError::UnexpectedExecutableMapping)
         );
 
         // If `noble-lower` binary is built alongside this test runner (always true in

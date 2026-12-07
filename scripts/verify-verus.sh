@@ -248,6 +248,10 @@ REQUIRED_FUNCS=(
     "lib::pvh_pt_audit::lemma_r5_boot_layout_valid"
     "lib::pvh_pt_audit::lemma_r5_composed_boot_layout_valid"
     "lib::pvh_pt_audit::lemma_r5_boot_layout_equiv_r5_exec"
+    "lib::pvh_pt_audit::lemma_va_from_indices_2m"
+    "lib::pvh_pt_audit::lemma_va_from_indices_4k"
+    "lib::pvh_pt_audit::check_exec_leaves_covered_by_layout"
+    "lib::pvh_pt_audit::lemma_exact_exec_page_closure"
 )
 
 for fn_name in "${REQUIRED_FUNCS[@]}"; do

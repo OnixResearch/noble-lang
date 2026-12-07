@@ -387,6 +387,7 @@ pub struct RatchetPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RatchetVerdict {
     profile_id: String,
+    image_generation: u64,
     candidate_image_blake3: [u8; 32],
     candidate_witness_blake3: [u8; 32],
     predecessor_baseline_blake3: [u8; 32],
@@ -405,6 +406,10 @@ pub struct RatchetVerdict {
 impl RatchetVerdict {
     pub fn profile_id(&self) -> &str {
         &self.profile_id
+    }
+
+    pub fn image_generation(&self) -> u64 {
+        self.image_generation
     }
 
     pub fn candidate_image_blake3(&self) -> [u8; 32] {
@@ -985,6 +990,20 @@ fn decode_one_insn(
                 ));
             }
             (cur, InsnControl::Fallthrough)
+        }
+
+        // MOVSXD r16/32/64, r/m32 (`0x63`, Mode64 only)
+        0x63 if mode == DecodeMode::Mode64 => {
+            if has_f3 {
+                return Err(BridgeAuditError::with_addrs(
+                    E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    format!("forbidden 0xF3 prefix on MOVSXD at 0x{vaddr:x}"),
+                    Some(vaddr),
+                    None,
+                ));
+            }
+            let (_, _, _, next) = decode_modrm(bytes, cur, vaddr)?;
+            (next, InsnControl::Fallthrough)
         }
 
         // PUSH imm32 (`0x68`), PUSH imm8 (`0x6A`)
@@ -2678,6 +2697,7 @@ pub fn audit_bridge_against_certified_graph(
 
 struct VerdictDigestInput<'a> {
     profile_id: &'a str,
+    image_generation: u64,
     candidate_image_blake3: &'a [u8; 32],
     candidate_witness_blake3: &'a [u8; 32],
     predecessor_baseline_blake3: &'a [u8; 32],
@@ -2694,6 +2714,7 @@ struct VerdictDigestInput<'a> {
 fn compute_verdict_blake3(input: VerdictDigestInput<'_>) -> [u8; 32] {
     let VerdictDigestInput {
         profile_id,
+        image_generation,
         candidate_image_blake3,
         candidate_witness_blake3,
         predecessor_baseline_blake3,
@@ -2712,6 +2733,7 @@ fn compute_verdict_blake3(input: VerdictDigestInput<'_>) -> [u8; 32] {
     h.update(&(profile_id.len() as u64).to_le_bytes());
     h.update(profile_id.as_bytes());
     h.update(&[0u8]);
+    h.update(&image_generation.to_le_bytes());
     h.update(candidate_image_blake3);
     h.update(candidate_witness_blake3);
     h.update(predecessor_baseline_blake3);
@@ -2842,6 +2864,7 @@ pub fn evaluate_ratchets_from_witness(
 
     let delta_vs_predecessor = (cand_unverified as i128 - pred_unverified as i128) as i64;
     let strict_reduction_satisfied = cand_unverified < pred_unverified;
+    let image_generation = witness.image_generation();
     let candidate_image_blake3 = witness.image_blake3();
     let candidate_witness_blake3 = witness.witness_blake3();
     let total_exec_mapped_bytes = witness.total_exec_mapped_bytes();
@@ -2849,6 +2872,7 @@ pub fn evaluate_ratchets_from_witness(
 
     let verdict_blake3 = compute_verdict_blake3(VerdictDigestInput {
         profile_id: expected_profile_id,
+        image_generation,
         candidate_image_blake3: &candidate_image_blake3,
         candidate_witness_blake3: &candidate_witness_blake3,
         predecessor_baseline_blake3: &pred_digest,
@@ -2864,6 +2888,7 @@ pub fn evaluate_ratchets_from_witness(
 
     Ok(RatchetVerdict {
         profile_id: expected_profile_id.clone(),
+        image_generation,
         candidate_image_blake3,
         candidate_witness_blake3,
         predecessor_baseline_blake3: pred_digest,
@@ -2972,6 +2997,7 @@ pub struct HardwareAssumptionEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposedNvmeBridgeReceipt {
     image_blake3: [u8; 32],
+    image_generation: u64,
     elf_e_entry: u64,
     derived_pm32_boot_range: VaddrRange,
     derived_mode64_entry_vaddr: u64,
@@ -3009,6 +3035,10 @@ pub struct ComposedNvmeBridgeReceipt {
 impl ComposedNvmeBridgeReceipt {
     pub fn image_blake3(&self) -> [u8; 32] {
         self.image_blake3
+    }
+
+    pub fn image_generation(&self) -> u64 {
+        self.image_generation
     }
 
     pub fn elf_e_entry(&self) -> u64 {
@@ -3270,6 +3300,7 @@ pub fn evaluate_composed_nvme_ratchets(
 
     let delta_vs_predecessor = (cand_unverified as i128 - pred_unverified as i128) as i64;
     let strict_reduction_satisfied = cand_unverified < pred_unverified;
+    let image_generation = receipt.image_generation();
     let candidate_image_blake3 = receipt.image_blake3();
     let candidate_witness_blake3 = receipt.receipt_blake3();
     let total_exec_mapped_bytes = receipt.total_exec_mapped_bytes();
@@ -3277,6 +3308,7 @@ pub fn evaluate_composed_nvme_ratchets(
 
     let verdict_blake3 = compute_verdict_blake3(VerdictDigestInput {
         profile_id: expected_profile_id,
+        image_generation,
         candidate_image_blake3: &candidate_image_blake3,
         candidate_witness_blake3: &candidate_witness_blake3,
         predecessor_baseline_blake3: &pred_digest,
@@ -3292,6 +3324,7 @@ pub fn evaluate_composed_nvme_ratchets(
 
     Ok(RatchetVerdict {
         profile_id: expected_profile_id.clone(),
+        image_generation,
         candidate_image_blake3,
         candidate_witness_blake3,
         predecessor_baseline_blake3: pred_digest,
@@ -3420,6 +3453,12 @@ enum AluOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtendKind {
+    ZeroExtend,
+    SignExtend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailedOp {
     Nop,
     Cli,
@@ -3445,8 +3484,16 @@ enum DetailedOp {
     Fence,
     PortIn { port_imm: Option<u8>, width: u8 },
     PortOut { port_imm: Option<u8>, width: u8 },
-    MovRegImm { dst: u8, imm: u64, width: u8 },
+    MovRegImm { dst: u8, imm: u64, width: u8, high8: bool },
     MovRegReg { dst: u8, src: u8, width: u8 },
+    MovExtendRegReg {
+        dst: u8,
+        src: u8,
+        dst_width: u8,
+        src_width: u8,
+        extend: ExtendKind,
+        src_high8: bool,
+    },
     LoadMem { dst: u8, mem: MemAddr, width: u8, sign_extend: bool },
     StoreMemReg { mem: MemAddr, src: u8, width: u8 },
     StoreMemImm { mem: MemAddr, imm: i64, width: u8 },
@@ -3458,7 +3505,7 @@ enum DetailedOp {
     RepMovs { width: u8, rep: bool },
     RepStos { width: u8, rep: bool },
     Lods { width: u8, rep: bool },
-    AluRegImm { op: AluOp, dst: u8, imm: i64, width: u8 },
+    AluRegImm { op: AluOp, dst: u8, imm: i64, width: u8, high8: bool },
     AluRegReg { op: AluOp, dst: u8, src: u8, width: u8 },
     AluRegMem { op: AluOp, dst: u8, mem: MemAddr, width: u8 },
     AluMemImm { op: AluOp, mem: MemAddr, imm: i64, width: u8 },
@@ -3715,6 +3762,14 @@ fn read_signed_imm(
     }
 }
 
+fn normalize_reg_for_width(reg: u8, width: u8, rex: Option<u8>) -> (u8, bool) {
+    if width == 1 && rex.is_none() && (4..=7).contains(&reg) {
+        (reg - 4, true)
+    } else {
+        (reg, false)
+    }
+}
+
 fn decode_detailed_insn(
     bytes: &[u8],
     start: usize,
@@ -3800,6 +3855,26 @@ fn decode_detailed_insn(
         0x58..=0x5F => DetailedOp::PopReg {
             dst: (rex_b << 3) | (opcode - 0x58),
         },
+        0x63 if mode == DecodeMode::Mode64 => {
+            let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
+            match (m.rm_reg, m.mem) {
+                (Some(r), None) => DetailedOp::MovExtendRegReg {
+                    dst: m.reg_full,
+                    src: r,
+                    dst_width: op_width,
+                    src_width: 4,
+                    extend: ExtendKind::SignExtend,
+                    src_high8: false,
+                },
+                (None, Some(mem)) => DetailedOp::LoadMem {
+                    dst: m.reg_full,
+                    mem,
+                    width: 4,
+                    sign_extend: true,
+                },
+                _ => unreachable!(),
+            }
+        }
         0x68 | 0x6A => {
             let (imm, _) = read_signed_imm(bytes, cur, if opcode == 0x6A { 1 } else { 4 }, vaddr)?;
             DetailedOp::PushImm { imm }
@@ -3833,11 +3908,16 @@ fn decode_detailed_insn(
             width: op_width,
             rep: has_f3,
         },
-        0xB0..=0xB7 => DetailedOp::MovRegImm {
-            dst: (rex_b << 3) | (opcode - 0xB0),
-            imm: u64::from(bytes[cur]),
-            width: 1,
-        },
+        0xB0..=0xB7 => {
+            let raw = (rex_b << 3) | (opcode - 0xB0);
+            let (dst, high8) = normalize_reg_for_width(raw, 1, rex);
+            DetailedOp::MovRegImm {
+                dst,
+                imm: u64::from(bytes[cur]),
+                width: 1,
+                high8,
+            }
+        }
         0xB8..=0xBF => {
             let dst = (rex_b << 3) | (opcode - 0xB8);
             let imm = if rex_w {
@@ -3872,6 +3952,7 @@ fn decode_detailed_insn(
                 dst,
                 imm,
                 width: op_width,
+                high8: false,
             }
         }
         0xE4 => DetailedOp::PortIn {
@@ -3921,30 +4002,37 @@ fn decode_detailed_insn(
             match sub {
                 0 | 1 => {
                     let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
+                    let (reg_norm, _) = normalize_reg_for_width(m.reg_full, w, rex);
                     if group == 7 {
                         match (m.rm_reg, m.mem) {
-                            (Some(r), None) => DetailedOp::CmpTestRegReg {
-                                is_test: false,
-                                a: r,
-                                b: m.reg_full,
-                                width: w,
-                            },
+                            (Some(r), None) => {
+                                let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                                DetailedOp::CmpTestRegReg {
+                                    is_test: false,
+                                    a: r_norm,
+                                    b: reg_norm,
+                                    width: w,
+                                }
+                            }
                             (None, Some(mem)) => DetailedOp::CmpTestMem { mem },
                             _ => unreachable!(),
                         }
                     } else {
                         let aop = alu_op_from_ext(group).unwrap_or(AluOp::Add);
                         match (m.rm_reg, m.mem) {
-                            (Some(r), None) => DetailedOp::AluRegReg {
-                                op: aop,
-                                dst: r,
-                                src: m.reg_full,
-                                width: w,
-                            },
+                            (Some(r), None) => {
+                                let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                                DetailedOp::AluRegReg {
+                                    op: aop,
+                                    dst: r_norm,
+                                    src: reg_norm,
+                                    width: w,
+                                }
+                            }
                             (None, Some(mem)) => DetailedOp::AluMemReg {
                                 op: aop,
                                 mem,
-                                src: m.reg_full,
+                                src: reg_norm,
                                 width: w,
                             },
                             _ => unreachable!(),
@@ -3953,29 +4041,36 @@ fn decode_detailed_insn(
                 }
                 2 | 3 => {
                     let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
+                    let (reg_norm, _) = normalize_reg_for_width(m.reg_full, w, rex);
                     if group == 7 {
                         match (m.rm_reg, m.mem) {
-                            (Some(r), None) => DetailedOp::CmpTestRegReg {
-                                is_test: false,
-                                a: m.reg_full,
-                                b: r,
-                                width: w,
-                            },
+                            (Some(r), None) => {
+                                let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                                DetailedOp::CmpTestRegReg {
+                                    is_test: false,
+                                    a: reg_norm,
+                                    b: r_norm,
+                                    width: w,
+                                }
+                            }
                             (None, Some(mem)) => DetailedOp::CmpTestMem { mem },
                             _ => unreachable!(),
                         }
                     } else {
                         let aop = alu_op_from_ext(group).unwrap_or(AluOp::Add);
                         match (m.rm_reg, m.mem) {
-                            (Some(r), None) => DetailedOp::AluRegReg {
-                                op: aop,
-                                dst: m.reg_full,
-                                src: r,
-                                width: w,
-                            },
+                            (Some(r), None) => {
+                                let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                                DetailedOp::AluRegReg {
+                                    op: aop,
+                                    dst: reg_norm,
+                                    src: r_norm,
+                                    width: w,
+                                }
+                            }
                             (None, Some(mem)) => DetailedOp::AluRegMem {
                                 op: aop,
-                                dst: m.reg_full,
+                                dst: reg_norm,
                                 mem,
                                 width: w,
                             },
@@ -3999,6 +4094,7 @@ fn decode_detailed_insn(
                             dst: REG_RAX,
                             imm,
                             width: w,
+                            high8: false,
                         }
                     }
                 }
@@ -4015,6 +4111,7 @@ fn decode_detailed_insn(
                     dst: m.reg_full,
                     imm,
                     width: op_width,
+                    high8: false,
                 },
                 (Some(_), None) => DetailedOp::UnaryReg { dst: m.reg_full },
                 (None, Some(mem)) => DetailedOp::AluRegMem {
@@ -4033,24 +4130,31 @@ fn decode_detailed_insn(
             let (imm, _) = read_signed_imm(bytes, m.next_off, sz, vaddr)?;
             if m.reg_raw == 7 {
                 match (m.rm_reg, m.mem) {
-                    (Some(r), None) => DetailedOp::CmpTestRegImm {
-                        is_test: false,
-                        a: r,
-                        imm,
-                        width: w,
-                    },
+                    (Some(r), None) => {
+                        let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                        DetailedOp::CmpTestRegImm {
+                            is_test: false,
+                            a: r_norm,
+                            imm,
+                            width: w,
+                        }
+                    }
                     (None, Some(mem)) => DetailedOp::CmpTestMem { mem },
                     _ => unreachable!(),
                 }
             } else {
                 let aop = alu_op_from_ext(m.reg_raw).unwrap_or(AluOp::Add);
                 match (m.rm_reg, m.mem) {
-                    (Some(r), None) => DetailedOp::AluRegImm {
-                        op: aop,
-                        dst: r,
-                        imm,
-                        width: w,
-                    },
+                    (Some(r), None) => {
+                        let (r_norm, high8) = normalize_reg_for_width(r, w, rex);
+                        DetailedOp::AluRegImm {
+                            op: aop,
+                            dst: r_norm,
+                            imm,
+                            width: w,
+                            high8,
+                        }
+                    }
                     (None, Some(mem)) => DetailedOp::AluMemImm {
                         op: aop,
                         mem,
@@ -4064,13 +4168,17 @@ fn decode_detailed_insn(
         0x84 | 0x85 => {
             let w = if opcode == 0x84 { 1 } else { op_width };
             let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
+            let (reg_norm, _) = normalize_reg_for_width(m.reg_full, w, rex);
             match (m.rm_reg, m.mem) {
-                (Some(r), None) => DetailedOp::CmpTestRegReg {
-                    is_test: true,
-                    a: r,
-                    b: m.reg_full,
-                    width: w,
-                },
+                (Some(r), None) => {
+                    let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                    DetailedOp::CmpTestRegReg {
+                        is_test: true,
+                        a: r_norm,
+                        b: reg_norm,
+                        width: w,
+                    }
+                }
                 (None, Some(mem)) => DetailedOp::CmpTestMem { mem },
                 _ => unreachable!(),
             }
@@ -4078,14 +4186,18 @@ fn decode_detailed_insn(
         0x86 | 0x87 => {
             let w = if opcode == 0x86 { 1 } else { op_width };
             let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
+            let (reg_norm, _) = normalize_reg_for_width(m.reg_full, w, rex);
             match (m.rm_reg, m.mem) {
-                (Some(r), None) => DetailedOp::XchgRegReg {
-                    a: r,
-                    b: m.reg_full,
-                },
+                (Some(r), None) => {
+                    let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                    DetailedOp::XchgRegReg {
+                        a: r_norm,
+                        b: reg_norm,
+                    }
+                }
                 (None, Some(mem)) => DetailedOp::XchgMemReg {
                     mem,
-                    reg: m.reg_full,
+                    reg: reg_norm,
                     width: w,
                 },
                 _ => unreachable!(),
@@ -4094,15 +4206,19 @@ fn decode_detailed_insn(
         0x88 | 0x89 => {
             let w = if opcode == 0x88 { 1 } else { op_width };
             let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
+            let (reg_norm, _) = normalize_reg_for_width(m.reg_full, w, rex);
             match (m.rm_reg, m.mem) {
-                (Some(r), None) => DetailedOp::MovRegReg {
-                    dst: r,
-                    src: m.reg_full,
-                    width: w,
-                },
+                (Some(r), None) => {
+                    let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                    DetailedOp::MovRegReg {
+                        dst: r_norm,
+                        src: reg_norm,
+                        width: w,
+                    }
+                }
                 (None, Some(mem)) => DetailedOp::StoreMemReg {
                     mem,
-                    src: m.reg_full,
+                    src: reg_norm,
                     width: w,
                 },
                 _ => unreachable!(),
@@ -4111,14 +4227,18 @@ fn decode_detailed_insn(
         0x8A | 0x8B => {
             let w = if opcode == 0x8A { 1 } else { op_width };
             let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
+            let (reg_norm, _) = normalize_reg_for_width(m.reg_full, w, rex);
             match (m.rm_reg, m.mem) {
-                (Some(r), None) => DetailedOp::MovRegReg {
-                    dst: m.reg_full,
-                    src: r,
-                    width: w,
-                },
+                (Some(r), None) => {
+                    let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                    DetailedOp::MovRegReg {
+                        dst: reg_norm,
+                        src: r_norm,
+                        width: w,
+                    }
+                }
                 (None, Some(mem)) => DetailedOp::LoadMem {
-                    dst: m.reg_full,
+                    dst: reg_norm,
                     mem,
                     width: w,
                     sign_extend: false,
@@ -4164,12 +4284,16 @@ fn decode_detailed_insn(
             let imm = i64::from(bytes[m.next_off]);
             let aop = shift_op_from_ext(m.reg_raw).unwrap_or(AluOp::Other);
             match (m.rm_reg, m.mem) {
-                (Some(r), None) => DetailedOp::AluRegImm {
-                    op: aop,
-                    dst: r,
-                    imm,
-                    width: w,
-                },
+                (Some(r), None) => {
+                    let (r_norm, high8) = normalize_reg_for_width(r, w, rex);
+                    DetailedOp::AluRegImm {
+                        op: aop,
+                        dst: r_norm,
+                        imm,
+                        width: w,
+                        high8,
+                    }
+                }
                 (None, Some(mem)) => DetailedOp::AluMemImm {
                     op: aop,
                     mem,
@@ -4185,18 +4309,25 @@ fn decode_detailed_insn(
             let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
             let aop = shift_op_from_ext(m.reg_raw).unwrap_or(AluOp::Other);
             match (m.rm_reg, m.mem) {
-                (Some(r), None) if !by_cl => DetailedOp::AluRegImm {
-                    op: aop,
-                    dst: r,
-                    imm: 1,
-                    width: w,
-                },
-                (Some(r), None) => DetailedOp::AluRegReg {
-                    op: aop,
-                    dst: r,
-                    src: REG_RCX,
-                    width: w,
-                },
+                (Some(r), None) if !by_cl => {
+                    let (r_norm, high8) = normalize_reg_for_width(r, w, rex);
+                    DetailedOp::AluRegImm {
+                        op: aop,
+                        dst: r_norm,
+                        imm: 1,
+                        width: w,
+                        high8,
+                    }
+                }
+                (Some(r), None) => {
+                    let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                    DetailedOp::AluRegReg {
+                        op: aop,
+                        dst: r_norm,
+                        src: REG_RCX,
+                        width: w,
+                    }
+                }
                 (None, Some(mem)) if !by_cl => DetailedOp::AluMemImm {
                     op: aop,
                     mem,
@@ -4218,11 +4349,15 @@ fn decode_detailed_insn(
             let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
             let (imm, _) = read_signed_imm(bytes, m.next_off, sz, vaddr)?;
             match (m.rm_reg, m.mem) {
-                (Some(r), None) => DetailedOp::MovRegImm {
-                    dst: r,
-                    imm: imm as u64,
-                    width: w,
-                },
+                (Some(r), None) => {
+                    let (r_norm, high8) = normalize_reg_for_width(r, w, rex);
+                    DetailedOp::MovRegImm {
+                        dst: r_norm,
+                        imm: imm as u64,
+                        width: w,
+                        high8,
+                    }
+                }
                 (None, Some(mem)) => DetailedOp::StoreMemImm { mem, imm, width: w },
                 _ => unreachable!(),
             }
@@ -4234,18 +4369,24 @@ fn decode_detailed_insn(
             if m.reg_raw <= 1 {
                 let (imm, _) = read_signed_imm(bytes, m.next_off, sz, vaddr)?;
                 match (m.rm_reg, m.mem) {
-                    (Some(r), None) => DetailedOp::CmpTestRegImm {
-                        is_test: true,
-                        a: r,
-                        imm,
-                        width: w,
-                    },
+                    (Some(r), None) => {
+                        let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                        DetailedOp::CmpTestRegImm {
+                            is_test: true,
+                            a: r_norm,
+                            imm,
+                            width: w,
+                        }
+                    }
                     (None, Some(mem)) => DetailedOp::CmpTestMem { mem },
                     _ => unreachable!(),
                 }
             } else if matches!(m.reg_raw, 2 | 3) {
                 match (m.rm_reg, m.mem) {
-                    (Some(r), None) => DetailedOp::UnaryReg { dst: r },
+                    (Some(r), None) => {
+                        let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                        DetailedOp::UnaryReg { dst: r_norm }
+                    }
                     (None, Some(mem)) => DetailedOp::UnaryMem { mem, width: w },
                     _ => unreachable!(),
                 }
@@ -4261,11 +4402,14 @@ fn decode_detailed_insn(
                 0 | 1 => {
                     let delta = if m.reg_raw == 0 { 1 } else { -1 };
                     match (m.rm_reg, m.mem) {
-                        (Some(r), None) => DetailedOp::IncDecReg {
-                            dst: r,
-                            delta,
-                            width: w,
-                        },
+                        (Some(r), None) => {
+                            let (r_norm, _) = normalize_reg_for_width(r, w, rex);
+                            DetailedOp::IncDecReg {
+                                dst: r_norm,
+                                delta,
+                                width: w,
+                            }
+                        }
                         (None, Some(mem)) => DetailedOp::IncDecMem { mem, width: w },
                         _ => unreachable!(),
                     }
@@ -4358,13 +4502,24 @@ fn decode_detailed_insn(
                 0xB6 | 0xB7 | 0xBE | 0xBF => {
                     let src_w = if matches!(op2, 0xB6 | 0xBE) { 1 } else { 2 };
                     let sign_extend = matches!(op2, 0xBE | 0xBF);
+                    let extend = if sign_extend {
+                        ExtendKind::SignExtend
+                    } else {
+                        ExtendKind::ZeroExtend
+                    };
                     let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
                     match (m.rm_reg, m.mem) {
-                        (Some(r), None) => DetailedOp::MovRegReg {
-                            dst: m.reg_full,
-                            src: r,
-                            width: op_width,
-                        },
+                        (Some(r), None) => {
+                            let (src_norm, src_high8) = normalize_reg_for_width(r, src_w, rex);
+                            DetailedOp::MovExtendRegReg {
+                                dst: m.reg_full,
+                                src: src_norm,
+                                dst_width: op_width,
+                                src_width: src_w,
+                                extend,
+                                src_high8,
+                            }
+                        }
                         (None, Some(mem)) => DetailedOp::LoadMem {
                             dst: m.reg_full,
                             mem,
@@ -4390,6 +4545,7 @@ fn decode_detailed_insn(
                             dst: r,
                             imm: bit,
                             width: op_width,
+                            high8: false,
                         },
                         (None, Some(mem)) if aop == AluOp::Bt => DetailedOp::CmpTestMem { mem },
                         (None, Some(mem)) => DetailedOp::AluMemImm {
@@ -4430,10 +4586,16 @@ const NVME_CQE_RING_OFFSET: u64 = NVME_STATE_OFFSET + 1_088;
 const NVME_QUEUE_PAGE_LEN: u64 = 4_096;
 const MIN_IO_BUF_LEN: u64 = 128;
 const IO_BUF_SUB_OP_OFFSET: u64 = 24;
+const IO_BUF_OPCODE_OFFSET: u64 = 32;
+const IO_BUF_NLB_OFFSET: u64 = 56;
+const IO_BUF_PRP1_OFFSET: u64 = 64;
 const IO_BUF_POLL_NEW_HEAD_OFFSET: u64 = 104;
 const IO_BUF_SUBMIT_NEW_TAIL_OFFSET: u64 = 112;
 const NVME_DOORBELL_BASE_OFFSET: i64 = 0x1000;
 const IDT_ARCH_VECTOR_COUNT: usize = 32;
+/// Minimum required stack headroom below `rsp` at EVERY `call os_step` (strictly covering the
+/// 8-byte call return address + `raStaticStackBound = 1,112` bytes of the composed root!).
+const ROOT_PEAK_STACK_BYTES: u64 = 1_536;
 
 const CR0_PG: u32 = 0x8000_0000;
 const CR0_WP: u32 = 0x0001_0000;
@@ -4470,6 +4632,17 @@ fn read_elf_vaddr_bytes(
             continue;
         };
         if vaddr >= seg.p_vaddr && end <= seg_end {
+            if seg.p_paddr != seg.p_vaddr {
+                return Err(BridgeAuditError::with_addrs(
+                    E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    format!(
+                        "PT_LOAD covering [0x{vaddr:x}..0x{end:x}) has non-identity p_paddr=0x{:x} != p_vaddr=0x{:x}",
+                        seg.p_paddr, seg.p_vaddr
+                    ),
+                    Some(vaddr),
+                    Some(seg.p_paddr),
+                ));
+            }
             let delta = vaddr - seg.p_vaddr;
             let file_off = seg
                 .p_offset
@@ -4645,7 +4818,12 @@ fn audit_pm32_boot_prefix(
                     None,
                 ));
             }
-            DetailedOp::MovRegImm { dst, imm, width: _ } => {
+            DetailedOp::MovRegImm {
+                dst,
+                imm,
+                width: _,
+                high8: _,
+            } => {
                 regs[usize::from(dst)] = Pm32Val::Const(imm as u32);
             }
             DetailedOp::MovRegReg { dst, src, width: _ } => {
@@ -4790,6 +4968,7 @@ fn audit_pm32_boot_prefix(
                 dst,
                 imm,
                 width: _,
+                high8: _,
             } => {
                 let imm32 = imm as u32;
                 let cur = regs[usize::from(dst)];
@@ -4936,11 +5115,64 @@ fn audit_pm32_boot_prefix(
     })
 }
 
+/// Proves that EVERY 4 KiB page covering `[vaddr, vaddr + len)` is:
+/// 1. File-backed inside a `PT_LOAD` segment with `p_paddr == p_vaddr`, AND
+/// 2. Identity-mapped (`phys == virt`, `P = 1`, `U/S = 0`, `NX = 1`) in the static 4-level page
+///    table rooted at `pml4_vaddr`,
+///
+/// guaranteeing that the CPU reads the exact ELF bytes audited by `read_elf_*`.
+fn verify_identity_mapped_file_backed_span(
+    image: &LoaderImage<StaticPvh>,
+    pml4_vaddr: u64,
+    page_tables_range: VaddrRange,
+    vaddr: u64,
+    len: u64,
+    label: &str,
+) -> Result<(), BridgeAuditError> {
+    let len_usize = usize::try_from(len).map_err(|_| {
+        BridgeAuditError::with_addrs(
+            E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            format!("{label} span length {len} exceeds usize"),
+            Some(vaddr),
+            None,
+        )
+    })?;
+    let _ = read_elf_vaddr_bytes(image, vaddr, len_usize)?;
+    let (lo, hi) = page_mapped_span(vaddr, len)?;
+    let mut page = lo;
+    while page < hi {
+        let perms = walk_static_page_table(image, pml4_vaddr, page_tables_range, page)?;
+        if !perms.present || perms.user || !perms.nx || perms.paddr != page {
+            return Err(BridgeAuditError::with_addrs(
+                E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                format!(
+                    "{label} page 0x{page:x} must be identity-mapped Ring-0 NX=1 (got present={} user={} nx={} paddr=0x{:x})",
+                    perms.present, perms.user, perms.nx, perms.paddr
+                ),
+                Some(page),
+                Some(perms.paddr),
+            ));
+        }
+        page += PAGE_SIZE;
+    }
+    Ok(())
+}
+
 fn audit_elf_gdt(
     image: &LoaderImage<StaticPvh>,
+    pml4_vaddr: u64,
+    page_tables_range: VaddrRange,
     gdtr_vaddr: u64,
     gdt_idt_range: VaddrRange,
 ) -> Result<u64, BridgeAuditError> {
+    verify_identity_mapped_file_backed_span(
+        image,
+        pml4_vaddr,
+        page_tables_range,
+        gdtr_vaddr,
+        10,
+        "GDTR",
+    )?;
     let limit = read_elf_u16(image, gdtr_vaddr)?;
     let gdt_base = read_elf_u64(image, gdtr_vaddr + 2)?;
     let table_len = u64::from(limit) + 1;
@@ -4963,6 +5195,14 @@ fn audit_elf_gdt(
             Some(gdt_base),
         ));
     }
+    verify_identity_mapped_file_backed_span(
+        image,
+        pml4_vaddr,
+        page_tables_range,
+        gdt_base,
+        table_len,
+        "GDT",
+    )?;
 
     let null_desc = read_elf_u64(image, gdt_base)?;
     if null_desc != 0 {
@@ -5198,7 +5438,8 @@ fn audit_static_wx_page_tables(
     for (idx, dma) in spec.runtime_dma_ranges.iter().enumerate() {
         check_pages(*dma, &format!("runtime_dma[{idx}]"), true, true, true)?;
     }
-    // Page tables, GDT/IDT, and admin queues MUST be non-executable (NX=1) whenever mapped.
+    // Page tables, GDT/IDT, and admin queues MUST be identity-mapped (phys == virt), Ring-0, and
+    // non-executable (P=1, U/S=0, NX=1).
     for (range, label) in [
         (spec.page_tables_range, "page_tables"),
         (spec.gdt_idt_range, "gdt_idt"),
@@ -5208,15 +5449,15 @@ fn audit_static_wx_page_tables(
         let mut page = lo;
         while page < hi {
             let perms = walk_static_page_table(image, pml4_vaddr, spec.page_tables_range, page)?;
-            if !perms.present || perms.user || !perms.nx {
+            if !perms.present || perms.user || !perms.nx || perms.paddr != page {
                 return Err(BridgeAuditError::with_addrs(
                     E_BRIDGE_BOOT_INVARIANT_VIOLATION,
                     format!(
-                        "{label} page 0x{page:x} must be Ring-0 mapped with NX=1 (got present={} user={} nx={})",
-                        perms.present, perms.user, perms.nx
+                        "{label} page 0x{page:x} must be identity-mapped Ring-0 with NX=1 (got present={} user={} nx={} paddr=0x{:x})",
+                        perms.present, perms.user, perms.nx, perms.paddr
                     ),
                     Some(page),
-                    None,
+                    Some(perms.paddr),
                 ));
             }
             page += PAGE_SIZE;
@@ -5239,6 +5480,7 @@ struct BootPrologueState {
     regs: [Option<u64>; 16],
     stack: Vec<Option<u64>>,
     rsp_init: bool,
+    rsp_offset: Option<i64>,
 }
 
 impl BootPrologueState {
@@ -5247,6 +5489,7 @@ impl BootPrologueState {
             regs: [None; 16],
             stack: Vec::new(),
             rsp_init: false,
+            rsp_offset: None,
         }
     }
 
@@ -5264,6 +5507,10 @@ impl BootPrologueState {
         }
         if self.rsp_init && !other.rsp_init {
             self.rsp_init = false;
+            changed = true;
+        }
+        if self.rsp_offset.is_some() && self.rsp_offset != other.rsp_offset {
+            self.rsp_offset = None;
             changed = true;
         }
         changed
@@ -5286,6 +5533,7 @@ fn eval_const_mem_addr(mem: MemAddr, next_vaddr: u64, regs: &[Option<u64>; 16]) 
 
 fn audit_mode64_boot_prologue_and_idt(
     image: &LoaderImage<StaticPvh>,
+    pml4_vaddr: u64,
     insns: &BTreeMap<u64, DetailedInsn>,
     intra_succs: &BTreeMap<u64, Vec<u64>>,
     derived_mode64_entry_vaddr: u64,
@@ -5312,7 +5560,7 @@ fn audit_mode64_boot_prologue_and_idt(
         if pc == spec.runtime_loop_entry_vaddr {
             runtime_entry_reached = true;
             runtime_rbp_values.push(st.regs[usize::from(REG_RBP)]);
-            if !st.rsp_init {
+            if !st.rsp_init || st.rsp_offset != Some(0) {
                 runtime_entry_rsp_ok = false;
             }
             continue;
@@ -5322,7 +5570,12 @@ fn audit_mode64_boot_prologue_and_idt(
 
         match insn.op {
             DetailedOp::Cld => saw_cld = true,
-            DetailedOp::MovRegImm { dst, imm, width } => {
+            DetailedOp::MovRegImm {
+                dst,
+                imm,
+                width,
+                high8: _,
+            } => {
                 let val = if width == 8 {
                     imm
                 } else if width == 4 {
@@ -5332,11 +5585,21 @@ fn audit_mode64_boot_prologue_and_idt(
                 };
                 if width >= 4 {
                     st.regs[usize::from(dst)] = Some(val);
-                    if dst == REG_RSP && val == stack_top {
-                        st.rsp_init = true;
+                    if dst == REG_RSP {
+                        if val == stack_top {
+                            st.rsp_init = true;
+                            st.rsp_offset = Some(0);
+                        } else {
+                            st.rsp_init = false;
+                            st.rsp_offset = None;
+                        }
                     }
                 } else {
                     st.regs[usize::from(dst)] = None;
+                    if dst == REG_RSP {
+                        st.rsp_init = false;
+                        st.rsp_offset = None;
+                    }
                 }
             }
             DetailedOp::MovRegReg { dst, src, width } => {
@@ -5350,10 +5613,34 @@ fn audit_mode64_boot_prologue_and_idt(
                     });
                     st.regs[usize::from(dst)] = v;
                     if dst == REG_RSP {
-                        st.rsp_init = v == Some(stack_top);
+                        if v == Some(stack_top) {
+                            st.rsp_init = true;
+                            st.rsp_offset = Some(0);
+                        } else {
+                            st.rsp_init = false;
+                            st.rsp_offset = None;
+                        }
                     }
                 } else {
                     st.regs[usize::from(dst)] = None;
+                    if dst == REG_RSP {
+                        st.rsp_init = false;
+                        st.rsp_offset = None;
+                    }
+                }
+            }
+            DetailedOp::MovExtendRegReg {
+                dst,
+                src: _,
+                dst_width: _,
+                src_width: _,
+                extend: _,
+                src_high8: _,
+            } => {
+                st.regs[usize::from(dst)] = None;
+                if dst == REG_RSP {
+                    st.rsp_init = false;
+                    st.rsp_offset = None;
                 }
             }
             DetailedOp::Lea { dst, mem, width } => {
@@ -5365,25 +5652,50 @@ fn audit_mode64_boot_prologue_and_idt(
                     }
                 });
                 st.regs[usize::from(dst)] = addr;
+                if dst == REG_RSP {
+                    if addr == Some(stack_top) {
+                        st.rsp_init = true;
+                        st.rsp_offset = Some(0);
+                    } else {
+                        st.rsp_init = false;
+                        st.rsp_offset = None;
+                    }
+                }
             }
             DetailedOp::PushImm { imm } => {
                 if st.stack.len() < 32 {
                     st.stack.push(Some(imm as u64));
                 }
+                st.rsp_offset = st.rsp_offset.and_then(|d| d.checked_sub(8));
+                st.regs[usize::from(REG_RSP)] =
+                    st.regs[usize::from(REG_RSP)].and_then(|r| r.checked_sub(8));
             }
             DetailedOp::PushReg { src } => {
                 if st.stack.len() < 32 {
                     st.stack.push(st.regs[usize::from(src)]);
                 }
+                st.rsp_offset = st.rsp_offset.and_then(|d| d.checked_sub(8));
+                st.regs[usize::from(REG_RSP)] =
+                    st.regs[usize::from(REG_RSP)].and_then(|r| r.checked_sub(8));
             }
             DetailedOp::PushMem { mem: _ } => {
                 if st.stack.len() < 32 {
                     st.stack.push(None);
                 }
+                st.rsp_offset = st.rsp_offset.and_then(|d| d.checked_sub(8));
+                st.regs[usize::from(REG_RSP)] =
+                    st.regs[usize::from(REG_RSP)].and_then(|r| r.checked_sub(8));
             }
             DetailedOp::PopReg { dst } => {
                 let val = st.stack.pop().flatten();
+                st.rsp_offset = st.rsp_offset.and_then(|d| d.checked_add(8));
+                st.regs[usize::from(REG_RSP)] =
+                    st.regs[usize::from(REG_RSP)].and_then(|r| r.checked_add(8));
                 st.regs[usize::from(dst)] = val;
+                if dst == REG_RSP {
+                    st.rsp_init = false;
+                    st.rsp_offset = None;
+                }
             }
             DetailedOp::AluRegReg {
                 op: AluOp::Xor,
@@ -5392,12 +5704,17 @@ fn audit_mode64_boot_prologue_and_idt(
                 width,
             } if dst == src && width >= 4 => {
                 st.regs[usize::from(dst)] = Some(0);
+                if dst == REG_RSP {
+                    st.rsp_init = false;
+                    st.rsp_offset = None;
+                }
             }
             DetailedOp::AluRegImm {
                 op,
                 dst,
                 imm,
                 width,
+                high8: _,
             } => {
                 st.regs[usize::from(dst)] = if width >= 4 {
                     st.regs[usize::from(dst)].and_then(|v| {
@@ -5414,6 +5731,16 @@ fn audit_mode64_boot_prologue_and_idt(
                 } else {
                     None
                 };
+                if dst == REG_RSP {
+                    if width == 8 && op == AluOp::Add {
+                        st.rsp_offset = st.rsp_offset.and_then(|d| d.checked_add(imm));
+                    } else if width == 8 && op == AluOp::Sub {
+                        st.rsp_offset = st.rsp_offset.and_then(|d| d.checked_sub(imm));
+                    } else {
+                        st.rsp_init = false;
+                        st.rsp_offset = None;
+                    }
+                }
             }
             DetailedOp::StoreMemImm { mem, imm, width } => {
                 if width >= 4 {
@@ -5470,34 +5797,75 @@ fn audit_mode64_boot_prologue_and_idt(
             }
             DetailedOp::CallRel32 { target: _ } => {
                 // System V ABI preserves callee-saved regs (rbx, rbp, r12..r15, rsp); clobber caller-saved.
+                // Helper balance (rsp_delta == 0) is independently proven in Phase 4 (`audit_internal_helpers`).
                 for r in [REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI, 8, 9, 10, 11] {
                     st.regs[usize::from(r)] = None;
                 }
             }
-            DetailedOp::LoadMem { dst, .. }
-            | DetailedOp::AluRegReg { dst, .. }
-            | DetailedOp::AluRegMem { dst, .. }
-            | DetailedOp::IncDecReg { dst, .. }
+            DetailedOp::LoadMem {
+                dst,
+                mem: _,
+                width: _,
+                sign_extend: _,
+            }
+            | DetailedOp::AluRegReg {
+                op: _,
+                dst,
+                src: _,
+                width: _,
+            }
+            | DetailedOp::AluRegMem {
+                op: _,
+                dst,
+                mem: _,
+                width: _,
+            }
+            | DetailedOp::IncDecReg {
+                dst,
+                delta: _,
+                width: _,
+            }
             | DetailedOp::UnaryReg { dst }
             | DetailedOp::CmovReg { dst }
             | DetailedOp::SetccReg { dst }
-            | DetailedOp::MovFromCr { dst, .. } => {
+            | DetailedOp::MovFromCr { cr: _, dst } => {
                 st.regs[usize::from(dst)] = None;
+                if dst == REG_RSP {
+                    st.rsp_init = false;
+                    st.rsp_offset = None;
+                }
             }
             DetailedOp::MulDiv | DetailedOp::Rdmsr | DetailedOp::Rdtsc => {
                 st.regs[usize::from(REG_RAX)] = None;
                 st.regs[usize::from(REG_RDX)] = None;
             }
-            DetailedOp::PortIn { .. } => {
+            DetailedOp::PortIn {
+                port_imm: _,
+                width: _,
+            } => {
                 st.regs[usize::from(REG_RAX)] = None;
             }
             DetailedOp::XchgRegReg { a, b } => {
                 st.regs.swap(usize::from(a), usize::from(b));
+                if a == REG_RSP || b == REG_RSP {
+                    st.rsp_init = false;
+                    st.rsp_offset = None;
+                }
             }
-            DetailedOp::XchgMemReg { reg, .. } => {
+            DetailedOp::XchgMemReg {
+                mem: _,
+                reg,
+                width: _,
+            } => {
                 st.regs[usize::from(reg)] = None;
+                if reg == REG_RSP {
+                    st.rsp_init = false;
+                    st.rsp_offset = None;
+                }
             }
-            DetailedOp::RepMovs { .. } | DetailedOp::RepStos { .. } | DetailedOp::Lods { .. } => {
+            DetailedOp::RepMovs { width: _, rep: _ }
+            | DetailedOp::RepStos { width: _, rep: _ }
+            | DetailedOp::Lods { width: _, rep: _ } => {
                 st.regs[usize::from(REG_RCX)] = None;
                 st.regs[usize::from(REG_RSI)] = None;
                 st.regs[usize::from(REG_RDI)] = None;
@@ -5524,24 +5892,50 @@ fn audit_mode64_boot_prologue_and_idt(
             | DetailedOp::Hlt
             | DetailedOp::Ret
             | DetailedOp::Iretq
-            | DetailedOp::JmpRel { .. }
-            | DetailedOp::Jcc { .. }
-            | DetailedOp::LoopRel8 { .. }
-            | DetailedOp::FarJmp32To64 { .. }
-            | DetailedOp::MovToCr { .. }
+            | DetailedOp::JmpRel { target: _ }
+            | DetailedOp::Jcc { cond: _, target: _ }
+            | DetailedOp::LoopRel8 { target: _ }
+            | DetailedOp::FarJmp32To64 {
+                target: _,
+                selector: _,
+            }
+            | DetailedOp::MovToCr { cr: _, src: _ }
             | DetailedOp::Wrmsr
-            | DetailedOp::Lgdt { .. }
-            | DetailedOp::Invlpg { .. }
+            | DetailedOp::Lgdt { mem: _ }
+            | DetailedOp::Invlpg { mem: _ }
             | DetailedOp::Fence
-            | DetailedOp::PortOut { .. }
-            | DetailedOp::AluMemImm { .. }
-            | DetailedOp::AluMemReg { .. }
-            | DetailedOp::IncDecMem { .. }
-            | DetailedOp::UnaryMem { .. }
-            | DetailedOp::CmpTestRegReg { .. }
-            | DetailedOp::CmpTestRegImm { .. }
-            | DetailedOp::CmpTestMem { .. }
-            | DetailedOp::SetccMem { .. } => {}
+            | DetailedOp::PortOut {
+                port_imm: _,
+                width: _,
+            }
+            | DetailedOp::AluMemImm {
+                op: _,
+                mem: _,
+                imm: _,
+                width: _,
+            }
+            | DetailedOp::AluMemReg {
+                op: _,
+                mem: _,
+                src: _,
+                width: _,
+            }
+            | DetailedOp::IncDecMem { mem: _, width: _ }
+            | DetailedOp::UnaryMem { mem: _, width: _ }
+            | DetailedOp::CmpTestRegReg {
+                is_test: _,
+                a: _,
+                b: _,
+                width: _,
+            }
+            | DetailedOp::CmpTestRegImm {
+                is_test: _,
+                a: _,
+                imm: _,
+                width: _,
+            }
+            | DetailedOp::CmpTestMem { mem: _ }
+            | DetailedOp::SetccMem { mem: _ } => {}
         }
 
         if let Some(succs) = intra_succs.get(&pc) {
@@ -5590,7 +5984,16 @@ fn audit_mode64_boot_prologue_and_idt(
     }
     let idtr_vaddr = *idtr_candidates.iter().next().unwrap();
 
-    // Parse IDTR (10 bytes) + all 32 architectural exception descriptors (16 bytes each) directly from ELF!
+    // Prove IDTR physical identity backing (`phys == virt`, `P=1`, `NX=1`, file-backed `p_paddr == p_vaddr`)
+    // BEFORE reading IDTR!
+    verify_identity_mapped_file_backed_span(
+        image,
+        pml4_vaddr,
+        spec.page_tables_range,
+        idtr_vaddr,
+        10,
+        "IDTR",
+    )?;
     let idt_limit = read_elf_u16(image, idtr_vaddr)?;
     let idt_base_vaddr = read_elf_u64(image, idtr_vaddr + 2)?;
     let idt_len = u64::from(idt_limit) + 1;
@@ -5615,6 +6018,16 @@ fn audit_mode64_boot_prologue_and_idt(
             Some(idt_base_vaddr),
         ));
     }
+    // Prove EVERY IDT page is identity-mapped (`phys == virt`, `P=1`, `NX=1`) AND file-backed in a
+    // `PT_LOAD` (`p_paddr == p_vaddr`) BEFORE reading any IDT gate descriptors!
+    verify_identity_mapped_file_backed_span(
+        image,
+        pml4_vaddr,
+        spec.page_tables_range,
+        idt_base_vaddr,
+        idt_len,
+        "IDT",
+    )?;
 
     let mut idt_handler_vaddrs = Vec::with_capacity(IDT_ARCH_VECTOR_COUNT);
     for vec_idx in 0..IDT_ARCH_VECTOR_COUNT {
@@ -5738,33 +6151,54 @@ fn bfs_interproc(
 fn is_privileged_boot_op(op: DetailedOp) -> bool {
     matches!(
         op,
-        DetailedOp::MovFromCr { .. }
-            | DetailedOp::MovToCr { .. }
+        DetailedOp::MovFromCr { cr: _, dst: _ }
+            | DetailedOp::MovToCr { cr: _, src: _ }
             | DetailedOp::Rdmsr
             | DetailedOp::Wrmsr
-            | DetailedOp::Lgdt { .. }
-            | DetailedOp::Lidt { .. }
-            | DetailedOp::Invlpg { .. }
-            | DetailedOp::MovSreg { .. }
+            | DetailedOp::Lgdt { mem: _ }
+            | DetailedOp::Lidt { mem: _ }
+            | DetailedOp::Invlpg { mem: _ }
+            | DetailedOp::MovSreg { src: _ }
             | DetailedOp::Sti
             | DetailedOp::Iretq
-            | DetailedOp::FarJmp32To64 { .. }
+            | DetailedOp::FarJmp32To64 {
+                target: _,
+                selector: _
+            }
     )
 }
 
 fn op_writes_non_stack_memory(op: DetailedOp) -> bool {
     matches!(
         op,
-        DetailedOp::StoreMemReg { .. }
-            | DetailedOp::StoreMemImm { .. }
-            | DetailedOp::AluMemImm { .. }
-            | DetailedOp::AluMemReg { .. }
-            | DetailedOp::IncDecMem { .. }
-            | DetailedOp::UnaryMem { .. }
-            | DetailedOp::SetccMem { .. }
-            | DetailedOp::XchgMemReg { .. }
-            | DetailedOp::RepMovs { .. }
-            | DetailedOp::RepStos { .. }
+        DetailedOp::StoreMemReg {
+            mem: _,
+            src: _,
+            width: _
+        } | DetailedOp::StoreMemImm {
+            mem: _,
+            imm: _,
+            width: _
+        } | DetailedOp::AluMemImm {
+            op: _,
+            mem: _,
+            imm: _,
+            width: _
+        } | DetailedOp::AluMemReg {
+            op: _,
+            mem: _,
+            src: _,
+            width: _
+        } | DetailedOp::IncDecMem { mem: _, width: _ }
+            | DetailedOp::UnaryMem { mem: _, width: _ }
+            | DetailedOp::SetccMem { mem: _ }
+            | DetailedOp::XchgMemReg {
+                mem: _,
+                reg: _,
+                width: _
+            }
+            | DetailedOp::RepMovs { width: _, rep: _ }
+            | DetailedOp::RepStos { width: _, rep: _ }
     )
 }
 
@@ -6146,9 +6580,9 @@ fn audit_internal_helpers(
             let insn = ctx.insns[&pc];
 
             match insn.op {
-                DetailedOp::PushReg { .. }
-                | DetailedOp::PushImm { .. }
-                | DetailedOp::PushMem { .. } => {
+                DetailedOp::PushReg { src: _ }
+                | DetailedOp::PushImm { imm: _ }
+                | DetailedOp::PushMem { mem: _ } => {
                     st.rsp_delta -= 8;
                     if st.rsp_delta < -4096 {
                         return Err(BridgeAuditError::with_addrs(
@@ -6186,6 +6620,7 @@ fn audit_internal_helpers(
                     dst: REG_RSP,
                     imm,
                     width: 8,
+                    high8: false,
                 } if matches!(op, AluOp::Add | AluOp::Sub) => {
                     let next_delta = if op == AluOp::Sub {
                         st.rsp_delta.checked_sub(imm)
@@ -6295,7 +6730,8 @@ fn audit_internal_helpers(
                     }
                     st.reg_rsp_off[usize::from(reg)] = None;
                 }
-                DetailedOp::RepMovs { .. } | DetailedOp::RepStos { .. } => {
+                DetailedOp::RepMovs { width: _, rep: _ }
+                | DetailedOp::RepStos { width: _, rep: _ } => {
                     if st.reg_rsp_off[usize::from(REG_RDI)].is_some() {
                         return Err(BridgeAuditError::with_addrs(
                             E_BRIDGE_UNSAFE_HELPER_RET,
@@ -6308,7 +6744,7 @@ fn audit_internal_helpers(
                     st.reg_rsp_off[usize::from(REG_RSI)] = None;
                     st.reg_rsp_off[usize::from(REG_RDI)] = None;
                 }
-                DetailedOp::CallRel32 { .. } => {
+                DetailedOp::CallRel32 { target: _ } => {
                     for r in [REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI, 8, 9, 10, 11] {
                         st.reg_rsp_off[usize::from(r)] = None;
                     }
@@ -6338,16 +6774,54 @@ fn audit_internal_helpers(
                     }
                     st.reg_rsp_off.swap(usize::from(a), usize::from(b));
                 }
-                DetailedOp::MovRegImm { dst, .. }
-                | DetailedOp::LoadMem { dst, .. }
-                | DetailedOp::AluRegImm { dst, .. }
-                | DetailedOp::AluRegReg { dst, .. }
-                | DetailedOp::AluRegMem { dst, .. }
-                | DetailedOp::IncDecReg { dst, .. }
+                DetailedOp::MovRegImm {
+                    dst,
+                    imm: _,
+                    width: _,
+                    high8: _,
+                }
+                | DetailedOp::MovExtendRegReg {
+                    dst,
+                    src: _,
+                    dst_width: _,
+                    src_width: _,
+                    extend: _,
+                    src_high8: _,
+                }
+                | DetailedOp::LoadMem {
+                    dst,
+                    mem: _,
+                    width: _,
+                    sign_extend: _,
+                }
+                | DetailedOp::AluRegImm {
+                    op: _,
+                    dst,
+                    imm: _,
+                    width: _,
+                    high8: _,
+                }
+                | DetailedOp::AluRegReg {
+                    op: _,
+                    dst,
+                    src: _,
+                    width: _,
+                }
+                | DetailedOp::AluRegMem {
+                    op: _,
+                    dst,
+                    mem: _,
+                    width: _,
+                }
+                | DetailedOp::IncDecReg {
+                    dst,
+                    delta: _,
+                    width: _,
+                }
                 | DetailedOp::UnaryReg { dst }
                 | DetailedOp::CmovReg { dst }
                 | DetailedOp::SetccReg { dst }
-                | DetailedOp::MovFromCr { dst, .. } => {
+                | DetailedOp::MovFromCr { cr: _, dst } => {
                     if dst == REG_RSP {
                         return Err(BridgeAuditError::with_addrs(
                             E_BRIDGE_UNSAFE_HELPER_RET,
@@ -6365,10 +6839,13 @@ fn audit_internal_helpers(
                     st.reg_rsp_off[usize::from(REG_RAX)] = None;
                     st.reg_rsp_off[usize::from(REG_RDX)] = None;
                 }
-                DetailedOp::PortIn { .. } => {
+                DetailedOp::PortIn {
+                    port_imm: _,
+                    width: _,
+                } => {
                     st.reg_rsp_off[usize::from(REG_RAX)] = None;
                 }
-                DetailedOp::Lods { .. } => {
+                DetailedOp::Lods { width: _, rep: _ } => {
                     st.reg_rsp_off[usize::from(REG_RAX)] = None;
                     st.reg_rsp_off[usize::from(REG_RSI)] = None;
                     st.reg_rsp_off[usize::from(REG_RCX)] = None;
@@ -6380,21 +6857,37 @@ fn audit_internal_helpers(
                 | DetailedOp::Std
                 | DetailedOp::Hlt
                 | DetailedOp::Iretq
-                | DetailedOp::JmpRel { .. }
-                | DetailedOp::Jcc { .. }
-                | DetailedOp::LoopRel8 { .. }
-                | DetailedOp::FarJmp32To64 { .. }
-                | DetailedOp::MovToCr { .. }
+                | DetailedOp::JmpRel { target: _ }
+                | DetailedOp::Jcc { cond: _, target: _ }
+                | DetailedOp::LoopRel8 { target: _ }
+                | DetailedOp::FarJmp32To64 {
+                    target: _,
+                    selector: _,
+                }
+                | DetailedOp::MovToCr { cr: _, src: _ }
                 | DetailedOp::Wrmsr
-                | DetailedOp::Lgdt { .. }
-                | DetailedOp::Lidt { .. }
-                | DetailedOp::Invlpg { .. }
-                | DetailedOp::MovSreg { .. }
+                | DetailedOp::Lgdt { mem: _ }
+                | DetailedOp::Lidt { mem: _ }
+                | DetailedOp::Invlpg { mem: _ }
+                | DetailedOp::MovSreg { src: _ }
                 | DetailedOp::Fence
-                | DetailedOp::PortOut { .. }
-                | DetailedOp::CmpTestRegReg { .. }
-                | DetailedOp::CmpTestRegImm { .. }
-                | DetailedOp::CmpTestMem { .. } => {}
+                | DetailedOp::PortOut {
+                    port_imm: _,
+                    width: _,
+                }
+                | DetailedOp::CmpTestRegReg {
+                    is_test: _,
+                    a: _,
+                    b: _,
+                    width: _,
+                }
+                | DetailedOp::CmpTestRegImm {
+                    is_test: _,
+                    a: _,
+                    imm: _,
+                    width: _,
+                }
+                | DetailedOp::CmpTestMem { mem: _ } => {}
             }
 
             if let Some(succs) = ctx.intra_succs.get(&pc) {
@@ -6440,7 +6933,6 @@ fn audit_internal_helpers(
 
 struct BootMmioAuditInput<'a> {
     insns: &'a BTreeMap<u64, DetailedInsn>,
-    intra_succs: &'a BTreeMap<u64, Vec<u64>>,
     internal_call_targets: &'a BTreeMap<u64, u64>,
     helper_bodies: &'a BTreeMap<u64, BTreeSet<u64>>,
     boot_top_nodes: &'a BTreeSet<u64>,
@@ -6450,13 +6942,242 @@ struct BootMmioAuditInput<'a> {
     spec: &'a ComposedNvmeBridgeSpec,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MmioSym {
+    Unknown,
+    Const(u64),
+    Cr3Reload,
+    TablePtr,
+    PoolCursorUnchecked { must_set: u64 },
+    PoolCursorBounded { must_set: u64 },
+    Bits { must_set: u64 },
+}
+
+impl MmioSym {
+    fn must_set_bits(self) -> u64 {
+        match self {
+            Self::Const(v) => v,
+            Self::PoolCursorUnchecked { must_set }
+            | Self::PoolCursorBounded { must_set }
+            | Self::Bits { must_set } => must_set,
+            Self::Unknown | Self::Cr3Reload | Self::TablePtr => 0,
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        if self == other {
+            return self;
+        }
+        match (self, other) {
+            (Self::TablePtr, Self::PoolCursorBounded { must_set: _ })
+            | (Self::PoolCursorBounded { must_set: _ }, Self::TablePtr) => Self::TablePtr,
+            (Self::PoolCursorBounded { must_set: a }, Self::PoolCursorBounded { must_set: b }) => {
+                Self::PoolCursorBounded { must_set: a & b }
+            }
+            (
+                Self::PoolCursorUnchecked { must_set: a },
+                Self::PoolCursorUnchecked { must_set: b },
+            ) => Self::PoolCursorUnchecked { must_set: a & b },
+            _ => {
+                let common = self.must_set_bits() & other.must_set_bits();
+                if common != 0 {
+                    Self::Bits { must_set: common }
+                } else {
+                    Self::Unknown
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MmioFlags {
+    None,
+    CmpPoolEnd { reg: u8 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BootMmioState {
+    regs: [MmioSym; 16],
+    flags: MmioFlags,
+    cursor_bump_available: bool,
+}
+
+impl BootMmioState {
+    fn entry(bridge_state_start: u64) -> Self {
+        let mut regs = [MmioSym::Unknown; 16];
+        regs[usize::from(REG_RBP)] = MmioSym::Const(bridge_state_start);
+        Self {
+            regs,
+            flags: MmioFlags::None,
+            cursor_bump_available: false,
+        }
+    }
+
+    fn join_from(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for r in 0..16 {
+            let merged = self.regs[r].join(other.regs[r]);
+            if merged != self.regs[r] {
+                self.regs[r] = merged;
+                changed = true;
+            }
+        }
+        if self.flags != MmioFlags::None && self.flags != other.flags {
+            self.flags = MmioFlags::None;
+            changed = true;
+        }
+        let merged_bump = self.cursor_bump_available && other.cursor_bump_available;
+        if merged_bump != self.cursor_bump_available {
+            self.cursor_bump_available = merged_bump;
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn apply_mmio_alu_imm(
+    cur: MmioSym,
+    op: AluOp,
+    imm: i64,
+    width: u8,
+    high8: bool,
+) -> MmioSym {
+    let imm_u64 = imm as u64;
+    let width_bits = match width {
+        1 => {
+            if high8 {
+                (imm_u64 & 0xFF) << 8
+            } else {
+                imm_u64 & 0xFF
+            }
+        }
+        2 => imm_u64 & 0xFFFF,
+        4 => imm_u64 & 0xFFFF_FFFF,
+        _ => imm_u64,
+    };
+    let upper_keep_mask: u64 = if width == 4 { 0xFFFF_FFFF } else { u64::MAX };
+
+    match op {
+        AluOp::Or => match cur {
+            MmioSym::Const(c) => MmioSym::Const((c | width_bits) & upper_keep_mask),
+            MmioSym::PoolCursorUnchecked { must_set } => MmioSym::PoolCursorUnchecked {
+                must_set: (must_set | width_bits) & upper_keep_mask,
+            },
+            MmioSym::PoolCursorBounded { must_set } => MmioSym::PoolCursorBounded {
+                must_set: (must_set | width_bits) & upper_keep_mask,
+            },
+            MmioSym::Bits { must_set } => MmioSym::Bits {
+                must_set: (must_set | width_bits) & upper_keep_mask,
+            },
+            MmioSym::Unknown | MmioSym::Cr3Reload | MmioSym::TablePtr => MmioSym::Bits {
+                must_set: width_bits & upper_keep_mask,
+            },
+        },
+        AluOp::Bts => {
+            let bit_in_range = (width == 8 && (0..64).contains(&imm))
+                || (width == 4 && (0..32).contains(&imm))
+                || (width == 2 && (0..16).contains(&imm));
+            let bit_mask = if bit_in_range {
+                1u64 << (imm as u32)
+            } else {
+                0
+            };
+            match cur {
+                MmioSym::Const(c) => MmioSym::Const((c | bit_mask) & upper_keep_mask),
+                MmioSym::PoolCursorUnchecked { must_set } => MmioSym::PoolCursorUnchecked {
+                    must_set: (must_set | bit_mask) & upper_keep_mask,
+                },
+                MmioSym::PoolCursorBounded { must_set } => MmioSym::PoolCursorBounded {
+                    must_set: (must_set | bit_mask) & upper_keep_mask,
+                },
+                MmioSym::Bits { must_set } => MmioSym::Bits {
+                    must_set: (must_set | bit_mask) & upper_keep_mask,
+                },
+                MmioSym::Unknown | MmioSym::Cr3Reload | MmioSym::TablePtr => MmioSym::Bits {
+                    must_set: bit_mask & upper_keep_mask,
+                },
+            }
+        }
+        AluOp::Btr => {
+            let bit_in_range = (width == 8 && (0..64).contains(&imm))
+                || (width == 4 && (0..32).contains(&imm))
+                || (width == 2 && (0..16).contains(&imm));
+            let clear_mask = if bit_in_range {
+                !(1u64 << (imm as u32))
+            } else {
+                0
+            };
+            match cur {
+                MmioSym::Const(c) => MmioSym::Const((c & clear_mask) & upper_keep_mask),
+                MmioSym::PoolCursorUnchecked { must_set } => MmioSym::PoolCursorUnchecked {
+                    must_set: (must_set & clear_mask) & upper_keep_mask,
+                },
+                MmioSym::PoolCursorBounded { must_set } => MmioSym::PoolCursorBounded {
+                    must_set: (must_set & clear_mask) & upper_keep_mask,
+                },
+                MmioSym::Bits { must_set } => MmioSym::Bits {
+                    must_set: (must_set & clear_mask) & upper_keep_mask,
+                },
+                MmioSym::Unknown | MmioSym::Cr3Reload | MmioSym::TablePtr => MmioSym::Unknown,
+            }
+        }
+        AluOp::And => {
+            // Clearing low 12 PTE flag bits on a TablePtr or PoolCursorBounded yields the 4 KiB-aligned TablePtr.
+            if width == 2
+                && (imm_u64 & 0xFFFF) == 0xF000
+                && matches!(
+                    cur,
+                    MmioSym::TablePtr | MmioSym::PoolCursorBounded { must_set: _ }
+                )
+            {
+                return MmioSym::TablePtr;
+            }
+            if width == 8
+                && (imm_u64 & PTE_ADDR_MASK) == PTE_ADDR_MASK
+                && (imm_u64 & 0xFFF) == 0
+                && matches!(
+                    cur,
+                    MmioSym::TablePtr | MmioSym::PoolCursorBounded { must_set: _ }
+                )
+            {
+                return MmioSym::TablePtr;
+            }
+            let keep = match width {
+                1 => {
+                    if high8 {
+                        (!0xFF00u64) | width_bits
+                    } else {
+                        (!0xFFu64) | width_bits
+                    }
+                }
+                2 => (!0xFFFFu64) | width_bits,
+                4 => width_bits,
+                _ => width_bits,
+            };
+            match cur {
+                MmioSym::Const(c) => MmioSym::Const(c & keep),
+                MmioSym::Bits { must_set } => MmioSym::Bits {
+                    must_set: must_set & keep,
+                },
+                _ => MmioSym::Bits { must_set: 0 },
+            }
+        }
+        _ => MmioSym::Unknown,
+    }
+}
+
 fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAuditError> {
+    const REQUIRED_LEAF_PTE_BITS: u64 =
+        PTE_PRESENT_BIT | PTE_WRITABLE_BIT | PTE_PS_BIT | PTE_NX_BIT;
+    const REQUIRED_INTERMEDIATE_PTE_BITS: u64 = PTE_PRESENT_BIT | PTE_WRITABLE_BIT;
+
     let mut mmio_helpers: Vec<u64> = Vec::new();
     for (&h, body) in inp.helper_bodies {
         let touches_tlb = body.iter().any(|pc| {
             matches!(
                 inp.insns[pc].op,
-                DetailedOp::MovToCr { cr: 3, .. } | DetailedOp::Invlpg { .. }
+                DetailedOp::MovToCr { cr: 3, src: _ } | DetailedOp::Invlpg { mem: _ }
             )
         });
         if touches_tlb {
@@ -6474,6 +7195,20 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
     let pool_end = inp.spec.mmio_pt_pool_range.checked_end().ok_or_else(|| {
         BridgeAuditError::new(E_BRIDGE_INVALID_POLICY, "mmio_pt_pool_range end overflow")
     })?;
+    let Some(cursor_off) = inp.mmio_pt_cursor_state_off else {
+        return Err(BridgeAuditError::new(
+            E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            "boot prologue did not initialize unique MMIO PT pool bump cursor in bridge_state_range",
+        ));
+    };
+    let cursor_addr = inp
+        .spec
+        .bridge_state_range
+        .start
+        .checked_add(cursor_off)
+        .ok_or_else(|| {
+            BridgeAuditError::new(E_BRIDGE_INVALID_POLICY, "MMIO PT cursor address overflow")
+        })?;
 
     for &h in &mmio_helpers {
         // Must be strictly unreachable from runtime loop AND IDT handlers!
@@ -6514,156 +7249,98 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
         }
 
         let body = &inp.helper_bodies[&h];
-        let mut loads_expected_pml4 = false;
-        let mut sets_ps_2m = false;
-        let mut sets_nx_bit63 = false;
-        let mut has_explicit_pool_bound_check = false;
-        let mut uses_pool_cursor_or_addr = false;
 
-        // CFG dataflow verifying EVERY `mov cr3, src` writes ONLY a register reloaded from `mov dst, cr3`
-        // without any intervening overwrite (prevents `mov rax, cr3; mov rax, EVIL; mov cr3, rax`).
-        let mut cr3_states: BTreeMap<u64, [bool; 16]> = BTreeMap::new();
-        let mut cr3_q: VecDeque<u64> = VecDeque::new();
-        cr3_states.insert(h, [false; 16]);
-        cr3_q.push_back(h);
-        while let Some(pc) = cr3_q.pop_front() {
-            let mut is_cr3 = cr3_states[&pc];
-            match inp.insns[&pc].op {
+        // Real forward CFG symbolic dataflow over the entire MMIO mapper proving:
+        // (a) every intermediate PT allocation & cursor bump is strictly bounds-checked `< pool_end`,
+        // (b) every stored 2 MiB BAR0 leaf PTE has `NX (bit 63) == 1`, `PS (bit 7) == 1`,
+        //     `RW (bit 1) == 1`, and `P (bit 0) == 1` computed directly into the stored register,
+        // (c) every `mov cr3, src` writes ONLY a freshly `mov dst, cr3` reloaded register,
+        // (d) zero forbidden privileged ops (`lgdt`, `lidt`, `wrmsr`, non-CR3 writes) or unchecked stores!
+        let mut states: BTreeMap<u64, BootMmioState> = BTreeMap::new();
+        let mut queue: VecDeque<u64> = VecDeque::new();
+        states.insert(h, BootMmioState::entry(inp.spec.bridge_state_range.start));
+        queue.push_back(h);
+
+        let mut verified_pml4_root = false;
+        let mut verified_bounded_pt_alloc = false;
+        let mut verified_2m_nx_leaf_store = false;
+        let mut verified_cr3_reload = false;
+
+        let push_mmio = |states: &mut BTreeMap<u64, BootMmioState>,
+                         queue: &mut VecDeque<u64>,
+                         succ: u64,
+                         next_st: BootMmioState| {
+            if !body.contains(&succ) {
+                return;
+            }
+            if let Some(existing) = states.get_mut(&succ) {
+                if existing.join_from(&next_st) {
+                    queue.push_back(succ);
+                }
+            } else {
+                states.insert(succ, next_st);
+                queue.push_back(succ);
+            }
+        };
+
+        let is_cursor_mem = |mem: MemAddr, st: &BootMmioState| -> bool {
+            if mem.rip_relative || mem.index.is_some() {
+                return false;
+            }
+            match mem.base {
+                Some(b) => match st.regs[usize::from(b)] {
+                    MmioSym::Const(base_v) => {
+                        base_v.wrapping_add(mem.disp as u64) == cursor_addr
+                    }
+                    _ => false,
+                },
+                None => (mem.disp as u64) == cursor_addr,
+            }
+        };
+
+        let is_table_mem = |mem: MemAddr, st: &BootMmioState| -> bool {
+            !mem.rip_relative
+                && mem
+                    .base
+                    .is_some_and(|b| st.regs[usize::from(b)] == MmioSym::TablePtr)
+        };
+
+        let mut mmio_steps = 0usize;
+        while let Some(pc) = queue.pop_front() {
+            mmio_steps += 1;
+            if mmio_steps > 20_000 {
+                return Err(BridgeAuditError::with_addrs(
+                    E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    format!("boot MMIO mapper 0x{h:x} dataflow exceeded iteration limit"),
+                    Some(pc),
+                    Some(h),
+                ));
+            }
+
+            let mut st = states[&pc].clone();
+            let insn = inp.insns[&pc];
+            let next = insn.next_vaddr();
+
+            match insn.op {
                 DetailedOp::MovFromCr { cr: 3, dst } => {
-                    is_cr3[usize::from(dst)] = true;
+                    st.regs[usize::from(dst)] = MmioSym::Cr3Reload;
+                    push_mmio(&mut states, &mut queue, next, st);
                 }
-                DetailedOp::MovToCr { cr: 3, src } if !is_cr3[usize::from(src)] => {
-                    return Err(BridgeAuditError::with_addrs(
-                        E_BRIDGE_BOOT_INVARIANT_VIOLATION,
-                        format!(
-                            "boot MMIO mapper 0x{h:x} writes CR3 at 0x{pc:x} from non-CR3-reloaded register"
-                        ),
-                        Some(pc),
-                        Some(h),
-                    ));
-                }
-                DetailedOp::MovRegReg { dst, src, width: 8 } => {
-                    is_cr3[usize::from(dst)] = is_cr3[usize::from(src)];
-                }
-                DetailedOp::MovRegImm { dst, .. }
-                | DetailedOp::MovRegReg { dst, .. }
-                | DetailedOp::LoadMem { dst, .. }
-                | DetailedOp::Lea { dst, .. }
-                | DetailedOp::PopReg { dst }
-                | DetailedOp::AluRegImm { dst, .. }
-                | DetailedOp::AluRegReg { dst, .. }
-                | DetailedOp::AluRegMem { dst, .. }
-                | DetailedOp::IncDecReg { dst, .. }
-                | DetailedOp::UnaryReg { dst }
-                | DetailedOp::CmovReg { dst }
-                | DetailedOp::SetccReg { dst }
-                | DetailedOp::MovFromCr { dst, .. } => {
-                    is_cr3[usize::from(dst)] = false;
-                }
-                DetailedOp::XchgRegReg { a, b } => {
-                    is_cr3.swap(usize::from(a), usize::from(b));
-                }
-                DetailedOp::XchgMemReg { reg, .. } => {
-                    is_cr3[usize::from(reg)] = false;
-                }
-                DetailedOp::CallRel32 { .. } => {
-                    for r in [REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI, 8, 9, 10, 11] {
-                        is_cr3[usize::from(r)] = false;
+                DetailedOp::MovToCr { cr: 3, src } => {
+                    if st.regs[usize::from(src)] != MmioSym::Cr3Reload {
+                        return Err(BridgeAuditError::with_addrs(
+                            E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                            format!(
+                                "boot MMIO mapper 0x{h:x} writes CR3 at 0x{pc:x} from non-CR3-reloaded register"
+                            ),
+                            Some(pc),
+                            Some(h),
+                        ));
                     }
+                    verified_cr3_reload = true;
+                    push_mmio(&mut states, &mut queue, next, st);
                 }
-                DetailedOp::MulDiv | DetailedOp::Rdmsr | DetailedOp::Rdtsc => {
-                    is_cr3[usize::from(REG_RAX)] = false;
-                    is_cr3[usize::from(REG_RDX)] = false;
-                }
-                DetailedOp::PortIn { .. } => {
-                    is_cr3[usize::from(REG_RAX)] = false;
-                }
-                DetailedOp::RepMovs { .. } | DetailedOp::RepStos { .. } | DetailedOp::Lods { .. } => {
-                    is_cr3[usize::from(REG_RAX)] = false;
-                    is_cr3[usize::from(REG_RCX)] = false;
-                    is_cr3[usize::from(REG_RSI)] = false;
-                    is_cr3[usize::from(REG_RDI)] = false;
-                }
-                _ => {}
-            }
-            if let Some(succs) = inp.intra_succs.get(&pc) {
-                for &succ in succs {
-                    if !body.contains(&succ) {
-                        continue;
-                    }
-                    if let Some(existing) = cr3_states.get_mut(&succ) {
-                        let mut changed = false;
-                        for r in 0..16 {
-                            let merged = existing[r] && is_cr3[r];
-                            if merged != existing[r] {
-                                existing[r] = merged;
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            cr3_q.push_back(succ);
-                        }
-                    } else {
-                        cr3_states.insert(succ, is_cr3);
-                        cr3_q.push_back(succ);
-                    }
-                }
-            }
-        }
-
-        for &pc in body {
-            match inp.insns[&pc].op {
-                DetailedOp::MovRegImm { dst: _, imm, .. } => {
-                    if imm == inp.spec.pml4_vaddr {
-                        loads_expected_pml4 = true;
-                    }
-                    if imm == inp.spec.mmio_pt_pool_range.start {
-                        uses_pool_cursor_or_addr = true;
-                    }
-                    if imm == pool_end {
-                        has_explicit_pool_bound_check = true;
-                    }
-                }
-                DetailedOp::AluRegImm { op, dst: _, imm, width } => {
-                    if op == AluOp::Or {
-                        let bits = imm as u64;
-                        if (bits & PTE_PS_BIT) != 0 {
-                            sets_ps_2m = true;
-                        }
-                        if width == 8 && (bits & PTE_NX_BIT) != 0 {
-                            sets_nx_bit63 = true;
-                        }
-                    }
-                    if op == AluOp::Bts && imm == 63 {
-                        sets_nx_bit63 = true;
-                    }
-                }
-                DetailedOp::CmpTestRegImm {
-                    is_test: false,
-                    a: _,
-                    imm,
-                    width: _,
-                } if (imm as u64) == pool_end || (imm as u64) == inp.spec.mmio_pt_pool_range.len =>
-                {
-                    has_explicit_pool_bound_check = true;
-                }
-                DetailedOp::LoadMem { dst: _, mem, .. }
-                | DetailedOp::AluMemImm { mem, .. } => {
-                    if let Some(off) = inp.mmio_pt_cursor_state_off {
-                        if mem.base == Some(REG_RBP) && mem.disp == off as i64 {
-                            uses_pool_cursor_or_addr = true;
-                        }
-                    }
-                    if mem.base.is_none()
-                        && mem.index.is_none()
-                        && !mem.rip_relative
-                        && inp.spec.mmio_pt_pool_range.contains_addr(mem.disp as u64)
-                    {
-                        uses_pool_cursor_or_addr = true;
-                    }
-                }
-                DetailedOp::MovToCr { cr: 3, src: _ } => {}
-                DetailedOp::MovToCr { cr, .. } => {
+                DetailedOp::MovToCr { cr, src: _ } => {
                     return Err(BridgeAuditError::with_addrs(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
                         format!("boot MMIO mapper 0x{h:x} writes unexpected CR{cr} at 0x{pc:x}"),
@@ -6671,22 +7348,427 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                         Some(h),
                     ));
                 }
-                DetailedOp::Lgdt { .. } | DetailedOp::Lidt { .. } | DetailedOp::Wrmsr => {
+                DetailedOp::Lgdt { mem: _ } | DetailedOp::Lidt { mem: _ } | DetailedOp::Wrmsr => {
                     return Err(BridgeAuditError::with_addrs(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
                         format!(
                             "boot MMIO mapper 0x{h:x} executes forbidden privileged op {:?} at 0x{pc:x}",
-                            inp.insns[&pc].op
+                            insn.op
                         ),
                         Some(pc),
                         Some(h),
                     ));
                 }
-                _ => {}
+                DetailedOp::Invlpg { mem: _ } => {
+                    verified_cr3_reload = true;
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::MovRegImm {
+                    dst,
+                    imm,
+                    width,
+                    high8: _,
+                } => {
+                    let val = if width == 8 {
+                        imm
+                    } else if width == 4 {
+                        imm & 0xFFFF_FFFF
+                    } else {
+                        imm
+                    };
+                    st.regs[usize::from(dst)] = if width >= 4 {
+                        if val == inp.spec.pml4_vaddr {
+                            verified_pml4_root = true;
+                            MmioSym::TablePtr
+                        } else {
+                            MmioSym::Const(val)
+                        }
+                    } else {
+                        MmioSym::Unknown
+                    };
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::MovRegReg { dst, src, width } => {
+                    st.regs[usize::from(dst)] = if width == 8 {
+                        st.regs[usize::from(src)]
+                    } else if width == 4 {
+                        match st.regs[usize::from(src)] {
+                            MmioSym::Const(c) => MmioSym::Const(c & 0xFFFF_FFFF),
+                            _ => MmioSym::Unknown,
+                        }
+                    } else {
+                        MmioSym::Unknown
+                    };
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::MovExtendRegReg {
+                    dst,
+                    src: _,
+                    dst_width: _,
+                    src_width: _,
+                    extend: _,
+                    src_high8: _,
+                } => {
+                    st.regs[usize::from(dst)] = MmioSym::Unknown;
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::LoadMem {
+                    dst,
+                    mem,
+                    width,
+                    sign_extend,
+                } => {
+                    st.regs[usize::from(dst)] = if width >= 4 && !sign_extend && is_cursor_mem(mem, &st)
+                    {
+                        MmioSym::PoolCursorUnchecked { must_set: 0 }
+                    } else if width == 8 && !sign_extend && is_table_mem(mem, &st) {
+                        MmioSym::TablePtr
+                    } else {
+                        MmioSym::Unknown
+                    };
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::CmpTestRegImm {
+                    is_test: false,
+                    a,
+                    imm,
+                    width,
+                } => {
+                    if width >= 4
+                        && (imm as u64) == pool_end
+                        && matches!(
+                            st.regs[usize::from(a)],
+                            MmioSym::PoolCursorUnchecked { must_set: _ }
+                                | MmioSym::PoolCursorBounded { must_set: _ }
+                        )
+                    {
+                        st.flags = MmioFlags::CmpPoolEnd { reg: a };
+                    } else {
+                        st.flags = MmioFlags::None;
+                    }
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::CmpTestRegReg {
+                    is_test: false,
+                    a,
+                    b,
+                    width,
+                } => {
+                    if width >= 4
+                        && st.regs[usize::from(b)] == MmioSym::Const(pool_end)
+                        && matches!(
+                            st.regs[usize::from(a)],
+                            MmioSym::PoolCursorUnchecked { must_set: _ }
+                                | MmioSym::PoolCursorBounded { must_set: _ }
+                        )
+                    {
+                        st.flags = MmioFlags::CmpPoolEnd { reg: a };
+                    } else {
+                        st.flags = MmioFlags::None;
+                    }
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::CmpTestRegReg {
+                    is_test: true,
+                    a: _,
+                    b: _,
+                    width: _,
+                }
+                | DetailedOp::CmpTestRegImm {
+                    is_test: true,
+                    a: _,
+                    imm: _,
+                    width: _,
+                }
+                | DetailedOp::CmpTestMem { mem: _ } => {
+                    st.flags = MmioFlags::None;
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::Jcc { cond, target } => {
+                    let mut taken_st = st.clone();
+                    let mut fall_st = st;
+                    if let MmioFlags::CmpPoolEnd { reg } = taken_st.flags {
+                        match cond {
+                            // `jae oom`: taken is `>= pool_end`, fallthrough is strictly `< pool_end`!
+                            JccCond::Ae => {
+                                if let MmioSym::PoolCursorUnchecked { must_set } =
+                                    fall_st.regs[usize::from(reg)]
+                                {
+                                    fall_st.regs[usize::from(reg)] =
+                                        MmioSym::PoolCursorBounded { must_set };
+                                    fall_st.cursor_bump_available = true;
+                                }
+                            }
+                            // `jb ok`: taken is strictly `< pool_end`, fallthrough is `>= pool_end`!
+                            JccCond::B => {
+                                if let MmioSym::PoolCursorUnchecked { must_set } =
+                                    taken_st.regs[usize::from(reg)]
+                                {
+                                    taken_st.regs[usize::from(reg)] =
+                                        MmioSym::PoolCursorBounded { must_set };
+                                    taken_st.cursor_bump_available = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    push_mmio(&mut states, &mut queue, target, taken_st);
+                    push_mmio(&mut states, &mut queue, next, fall_st);
+                }
+                DetailedOp::JmpRel { target } => {
+                    push_mmio(&mut states, &mut queue, target, st);
+                }
+                DetailedOp::LoopRel8 { target } => {
+                    st.regs[usize::from(REG_RCX)] = MmioSym::Unknown;
+                    push_mmio(&mut states, &mut queue, target, st.clone());
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::AluRegImm {
+                    op,
+                    dst,
+                    imm,
+                    width,
+                    high8,
+                } => {
+                    st.regs[usize::from(dst)] =
+                        apply_mmio_alu_imm(st.regs[usize::from(dst)], op, imm, width, high8);
+                    st.flags = MmioFlags::None;
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::AluRegReg {
+                    op,
+                    dst,
+                    src,
+                    width,
+                } => {
+                    st.regs[usize::from(dst)] = match (op, st.regs[usize::from(dst)], st.regs[usize::from(src)]) {
+                        (AluOp::Or, a, MmioSym::Const(c)) => {
+                            apply_mmio_alu_imm(a, AluOp::Or, c as i64, width, false)
+                        }
+                        (AluOp::Or, MmioSym::Const(c), b) => {
+                            apply_mmio_alu_imm(b, AluOp::Or, c as i64, width, false)
+                        }
+                        _ => MmioSym::Unknown,
+                    };
+                    st.flags = MmioFlags::None;
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::AluMemImm {
+                    op,
+                    mem,
+                    imm,
+                    width,
+                } => {
+                    // Only allow a SINGLE bounded `+ PAGE_SIZE` bump on the pool cursor AFTER `< pool_end` proof!
+                    if is_cursor_mem(mem, &st) {
+                        let has_bounded_cursor = st.regs.iter().any(|r| {
+                            matches!(r, MmioSym::PoolCursorBounded { must_set: _ })
+                        });
+                        if op != AluOp::Add
+                            || imm != PAGE_SIZE as i64
+                            || width < 4
+                            || !has_bounded_cursor
+                            || !st.cursor_bump_available
+                        {
+                            return Err(BridgeAuditError::with_addrs(
+                                E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                                format!(
+                                    "boot MMIO mapper 0x{h:x} mutates pool cursor at 0x{pc:x} without fresh `< pool_end` bounds check (op={op:?} imm={imm} bounded={has_bounded_cursor} bump_avail={})",
+                                    st.cursor_bump_available
+                                ),
+                                Some(pc),
+                                Some(h),
+                            ));
+                        }
+                        st.cursor_bump_available = false;
+                    } else {
+                        return Err(BridgeAuditError::with_addrs(
+                            E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                            format!(
+                                "boot MMIO mapper 0x{h:x} performs unclassified memory ALU at 0x{pc:x}"
+                            ),
+                            Some(pc),
+                            Some(h),
+                        ));
+                    }
+                    st.flags = MmioFlags::None;
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::StoreMemReg { mem, src, width } => {
+                    if is_table_mem(mem, &st) {
+                        if width != 8 {
+                            return Err(BridgeAuditError::with_addrs(
+                                E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                                format!(
+                                    "boot MMIO mapper 0x{h:x} writes non-64-bit PTE (width={width}) at 0x{pc:x}"
+                                ),
+                                Some(pc),
+                                Some(h),
+                            ));
+                        }
+                        let src_val = st.regs[usize::from(src)];
+                        match src_val {
+                            MmioSym::PoolCursorBounded { must_set }
+                                if (must_set & REQUIRED_INTERMEDIATE_PTE_BITS)
+                                    == REQUIRED_INTERMEDIATE_PTE_BITS
+                                    && (must_set & PTE_PS_BIT) == 0 =>
+                            {
+                                verified_bounded_pt_alloc = true;
+                            }
+                            other
+                                if (other.must_set_bits() & REQUIRED_LEAF_PTE_BITS)
+                                    == REQUIRED_LEAF_PTE_BITS =>
+                            {
+                                verified_2m_nx_leaf_store = true;
+                            }
+                            other => {
+                                return Err(BridgeAuditError::with_addrs(
+                                    E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                                    format!(
+                                        "boot MMIO mapper 0x{h:x} stores unchecked/non-NX PTE {other:?} at 0x{pc:x} (must be either bounds-checked `< pool_end` intermediate PT with P|RW or 2 MiB leaf with P|RW|PS|NX)"
+                                    ),
+                                    Some(pc),
+                                    Some(h),
+                                ));
+                            }
+                        }
+                    } else if mem.base == Some(REG_RSP) {
+                        // Safe stack spill inside audited balanced helper frame.
+                    } else {
+                        return Err(BridgeAuditError::with_addrs(
+                            E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                            format!(
+                                "boot MMIO mapper 0x{h:x} stores to non-table memory at 0x{pc:x}"
+                            ),
+                            Some(pc),
+                            Some(h),
+                        ));
+                    }
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::StoreMemImm {
+                    mem,
+                    imm: _,
+                    width: _,
+                } => {
+                    if mem.base != Some(REG_RSP) {
+                        return Err(BridgeAuditError::with_addrs(
+                            E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                            format!(
+                                "boot MMIO mapper 0x{h:x} performs immediate store to non-stack memory at 0x{pc:x}"
+                            ),
+                            Some(pc),
+                            Some(h),
+                        ));
+                    }
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::AluMemReg {
+                    op: _,
+                    mem: _,
+                    src: _,
+                    width: _,
+                }
+                | DetailedOp::IncDecMem { mem: _, width: _ }
+                | DetailedOp::UnaryMem { mem: _, width: _ }
+                | DetailedOp::SetccMem { mem: _ }
+                | DetailedOp::XchgMemReg {
+                    mem: _,
+                    reg: _,
+                    width: _,
+                }
+                | DetailedOp::RepMovs { width: _, rep: _ }
+                | DetailedOp::RepStos { width: _, rep: _ } => {
+                    return Err(BridgeAuditError::with_addrs(
+                        E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        format!(
+                            "boot MMIO mapper 0x{h:x} performs unsupported memory write {:?} at 0x{pc:x}",
+                            insn.op
+                        ),
+                        Some(pc),
+                        Some(h),
+                    ));
+                }
+                DetailedOp::Lea {
+                    dst,
+                    mem: _,
+                    width: _,
+                }
+                | DetailedOp::PopReg { dst }
+                | DetailedOp::AluRegMem {
+                    op: _,
+                    dst,
+                    mem: _,
+                    width: _,
+                }
+                | DetailedOp::IncDecReg {
+                    dst,
+                    delta: _,
+                    width: _,
+                }
+                | DetailedOp::UnaryReg { dst }
+                | DetailedOp::CmovReg { dst }
+                | DetailedOp::SetccReg { dst }
+                | DetailedOp::MovFromCr { cr: _, dst } => {
+                    st.regs[usize::from(dst)] = MmioSym::Unknown;
+                    st.flags = MmioFlags::None;
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::XchgRegReg { a, b } => {
+                    st.regs.swap(usize::from(a), usize::from(b));
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::CallRel32 { target: _ } => {
+                    for r in [REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI, 8, 9, 10, 11] {
+                        st.regs[usize::from(r)] = MmioSym::Unknown;
+                    }
+                    st.flags = MmioFlags::None;
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::MulDiv | DetailedOp::Rdmsr | DetailedOp::Rdtsc => {
+                    st.regs[usize::from(REG_RAX)] = MmioSym::Unknown;
+                    st.regs[usize::from(REG_RDX)] = MmioSym::Unknown;
+                    st.flags = MmioFlags::None;
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::PortIn {
+                    port_imm: _,
+                    width: _,
+                } => {
+                    st.regs[usize::from(REG_RAX)] = MmioSym::Unknown;
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::Lods { width: _, rep: _ } => {
+                    st.regs[usize::from(REG_RAX)] = MmioSym::Unknown;
+                    st.regs[usize::from(REG_RSI)] = MmioSym::Unknown;
+                    st.regs[usize::from(REG_RCX)] = MmioSym::Unknown;
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
+                DetailedOp::Ret | DetailedOp::Hlt | DetailedOp::Iretq => {}
+                DetailedOp::Nop
+                | DetailedOp::Cli
+                | DetailedOp::Sti
+                | DetailedOp::Cld
+                | DetailedOp::Std
+                | DetailedOp::Fence
+                | DetailedOp::PushReg { src: _ }
+                | DetailedOp::PushImm { imm: _ }
+                | DetailedOp::PushMem { mem: _ }
+                | DetailedOp::PortOut {
+                    port_imm: _,
+                    width: _,
+                }
+                | DetailedOp::MovSreg { src: _ }
+                | DetailedOp::FarJmp32To64 {
+                    target: _,
+                    selector: _,
+                } => {
+                    push_mmio(&mut states, &mut queue, next, st);
+                }
             }
         }
 
-        if !loads_expected_pml4 {
+        if !verified_pml4_root {
             return Err(BridgeAuditError::with_addrs(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
                 format!(
@@ -6697,59 +7779,33 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                 Some(inp.spec.pml4_vaddr),
             ));
         }
-        if !sets_ps_2m || !sets_nx_bit63 {
+        if !verified_bounded_pt_alloc {
             return Err(BridgeAuditError::with_addrs(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
                 format!(
-                    "boot MMIO mapper 0x{h:x} must map 2 MiB RW+NX pages (sets_ps_2m={sets_ps_2m}, sets_nx_bit63={sets_nx_bit63})"
+                    "boot MMIO mapper 0x{h:x} does not prove `< pool_end` bounds-checked page-table allocation into TablePtr"
+                ),
+                Some(h),
+                Some(pool_end),
+            ));
+        }
+        if !verified_2m_nx_leaf_store {
+            return Err(BridgeAuditError::with_addrs(
+                E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                format!(
+                    "boot MMIO mapper 0x{h:x} does not store a verified 2 MiB RW+NX leaf PTE (P|RW|PS|NX) into TablePtr"
                 ),
                 Some(h),
                 None,
             ));
         }
-        if !uses_pool_cursor_or_addr {
+        if !verified_cr3_reload {
             return Err(BridgeAuditError::with_addrs(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
-                format!(
-                    "boot MMIO mapper 0x{h:x} does not allocate intermediate page tables from spec.mmio_pt_pool_range"
-                ),
+                format!("boot MMIO mapper 0x{h:x} never performs safe CR3/invlpg TLB flush"),
                 Some(h),
                 None,
             ));
-        }
-
-        // Verify bounded pool usage: either explicit pool-end check inside the mapper, OR every
-        // boot call site is strictly acyclic (non-looping) and `2 * calls * PAGE_SIZE <= pool.len`.
-        if !has_explicit_pool_bound_check {
-            for &cs in &boot_call_sites {
-                let succs = inp.intra_succs.get(&cs).cloned().unwrap_or_default();
-                let reach = bfs_intra(succs, inp.intra_succs, Some(inp.spec.runtime_loop_entry_vaddr));
-                if reach.contains(&cs) {
-                    return Err(BridgeAuditError::with_addrs(
-                        E_BRIDGE_BOOT_INVARIANT_VIOLATION,
-                        format!(
-                            "boot MMIO mapper call at 0x{cs:x} lies inside a boot loop without explicit pool-end bounds check"
-                        ),
-                        Some(cs),
-                        Some(h),
-                    ));
-                }
-            }
-            let max_pages_needed = (boot_call_sites.len() as u64)
-                .saturating_mul(2)
-                .saturating_mul(PAGE_SIZE);
-            if max_pages_needed > inp.spec.mmio_pt_pool_range.len {
-                return Err(BridgeAuditError::with_addrs(
-                    E_BRIDGE_BOOT_INVARIANT_VIOLATION,
-                    format!(
-                        "boot MMIO mapper called {} times requiring up to 0x{max_pages_needed:x} bytes, exceeding mmio_pt_pool_range len 0x{:x}",
-                        boot_call_sites.len(),
-                        inp.spec.mmio_pt_pool_range.len
-                    ),
-                    Some(h),
-                    None,
-                ));
-            }
         }
     }
 
@@ -6784,6 +7840,13 @@ enum TxTag {
     Poll(u64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CqeIngressState {
+    None,
+    Partial { obs_id: u64, mask: u8 },
+    Ready { obs_id: u64 },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SymVal {
     Unknown,
@@ -6797,15 +7860,49 @@ enum SymVal {
     SubmitSlotScaled { tx_id: u64, factor: u64 },
     SubmitSqeSrcPtr(u64),
     SubmitSqeDstPtr(u64),
-    PollCqHead,
-    PollSlotScaled { factor: u64 },
-    PollCqeSrcPtr { byte_off: u64 },
-    PollCqeDstPtr { byte_off: u64 },
-    PollCqeWord0,
-    PollCqeWord1,
+    PollCqHead(u64),
+    PollSlotScaled { obs_id: u64, factor: u64 },
+    PollCqeSrcPtr { obs_id: u64, byte_off: u64 },
+    PollCqeDstPtr { obs_id: u64, byte_off: u64 },
+    PollCqeWord0(u64),
+    PollCqeWord1(u64),
     PollNewHead(u64),
     NvmeBar0Ptr { stride_mult: i64, byte_off: i64 },
     NvmeDbStrideScaled(i64),
+}
+
+impl SymVal {
+    const fn is_tx_or_cqe_token(self) -> bool {
+        matches!(
+            self,
+            Self::SubmitStatus(_)
+                | Self::PollStatus(_)
+                | Self::SubmitNewTail(_)
+                | Self::SubmitOldTailRaw(_)
+                | Self::SubmitSlotScaled {
+                    tx_id: _,
+                    factor: _
+                }
+                | Self::SubmitSqeSrcPtr(_)
+                | Self::SubmitSqeDstPtr(_)
+                | Self::PollCqHead(_)
+                | Self::PollSlotScaled {
+                    obs_id: _,
+                    factor: _
+                }
+                | Self::PollCqeSrcPtr {
+                    obs_id: _,
+                    byte_off: _
+                }
+                | Self::PollCqeDstPtr {
+                    obs_id: _,
+                    byte_off: _
+                }
+                | Self::PollCqeWord0(_)
+                | Self::PollCqeWord1(_)
+                | Self::PollNewHead(_)
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6817,63 +7914,92 @@ enum FlagsKind {
     CmpPoll { tx_id: u64, imm: i64, width: u8 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ActiveTx {
     None,
     Submit {
+        tx_site: u64,
         tx_id: u64,
         domain: u8,
         sqe_copied: bool,
-        doorbell_rung: bool,
+        doorbell_count: u8,
     },
     Poll {
+        tx_site: u64,
         tx_id: u64,
         domain: u8,
-        doorbell_rung: bool,
+        doorbell_count: u8,
     },
 }
 
-impl ActiveTx {
-    fn join(self, other: Self) -> Self {
-        match (self, other) {
-            (
-                Self::Submit {
-                    tx_id: a,
-                    domain: da,
-                    sqe_copied: ca,
-                    doorbell_rung: ra,
-                },
-                Self::Submit {
-                    tx_id: b,
-                    domain: db,
-                    sqe_copied: cb,
-                    doorbell_rung: rb,
-                },
-            ) if a == b => Self::Submit {
-                tx_id: a,
-                domain: da | db,
-                sqe_copied: ca && cb,
-                doorbell_rung: ra || rb,
-            },
-            (
-                Self::Poll {
-                    tx_id: a,
-                    domain: da,
-                    doorbell_rung: ra,
-                },
-                Self::Poll {
-                    tx_id: b,
-                    domain: db,
-                    doorbell_rung: rb,
-                },
-            ) if a == b => Self::Poll {
-                tx_id: a,
-                domain: da | db,
-                doorbell_rung: ra || rb,
-            },
-            _ => Self::None,
+fn compute_tx_instance_id(call_stack: &[u64], call_pc: u64) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"noble-pcc-bridge-tx-instance/v1\0");
+    h.update(&(call_stack.len() as u64).to_le_bytes());
+    for &ret_pc in call_stack {
+        h.update(&ret_pc.to_le_bytes());
+    }
+    h.update(&call_pc.to_le_bytes());
+    let digest = h.finalize();
+    let bytes = digest.as_bytes();
+    let raw = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    if raw == 0 { 1 } else { raw }
+}
+
+fn is_allowed_runtime_port_in(port: u16, width: u8) -> bool {
+    matches!(port, 0x03F8..=0x03FF) && width == 1
+}
+
+fn is_allowed_runtime_port_out(port: u16, width: u8) -> bool {
+    match port {
+        // COM1 16550 UART serial output (8-bit register accesses)
+        0x03F8..=0x03FF => width == 1,
+        // Cloud Hypervisor ACPI GED S5 sleep trigger (8-bit)
+        0x03C0 => width == 1,
+        // QEMU ISA debug-exit (8-bit)
+        0x0501 => width == 1,
+        // Cloud Hypervisor 54.0 PM S5 sleep control (8-bit / 16-bit)
+        0x0600 => width == 1 || width == 2,
+        // QEMU / Bochs ACPI PM1a S5 poweroff (16-bit)
+        0x0604 | 0xB004 => width == 2,
+        // ICH / PIIX system reset (8-bit ONLY; width=1 cannot straddle PCI 0x0CFC!)
+        0x0CF9 => width == 1,
+        _ => false,
+    }
+}
+
+fn compute_dfs_back_edges(
+    entries: impl IntoIterator<Item = u64>,
+    intra_succs: &BTreeMap<u64, Vec<u64>>,
+) -> BTreeSet<(u64, u64)> {
+    let mut back_edges = BTreeSet::new();
+    for entry in entries {
+        let mut color: BTreeMap<u64, u8> = BTreeMap::new(); // 0=white, 1=gray, 2=black
+        let mut stack: Vec<(u64, usize)> = vec![(entry, 0)];
+        color.insert(entry, 1);
+        while let Some((u, idx)) = stack.pop() {
+            let succs = intra_succs.get(&u).map(Vec::as_slice).unwrap_or(&[]);
+            if idx < succs.len() {
+                stack.push((u, idx + 1));
+                let v = succs[idx];
+                match color.get(&v).copied().unwrap_or(0) {
+                    1 => {
+                        back_edges.insert((u, v));
+                    }
+                    0 => {
+                        color.insert(v, 1);
+                        stack.push((v, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color.insert(u, 2);
+            }
         }
     }
+    back_edges
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6881,9 +8007,13 @@ struct RuntimeState {
     regs: [SymVal; 16],
     stack_slots: BTreeMap<i64, SymVal>,
     flags: FlagsKind,
+    dx_port: Option<u16>,
     io_buf_word24: SymVal,
+    io_buf_word32: SymVal,
+    io_buf_word56: SymVal,
+    io_buf_word64: SymVal,
     io_buf_fresh_from: Option<TxTag>,
-    cqe_ingress_mask: u8,
+    cqe_ingress: CqeIngressState,
     active_tx: ActiveTx,
 }
 
@@ -6898,14 +8028,20 @@ impl RuntimeState {
             regs,
             stack_slots: BTreeMap::new(),
             flags: FlagsKind::None,
+            dx_port: None,
             io_buf_word24: SymVal::Unknown,
+            io_buf_word32: SymVal::Unknown,
+            io_buf_word56: SymVal::Unknown,
+            io_buf_word64: SymVal::Unknown,
             io_buf_fresh_from: None,
-            cqe_ingress_mask: 0,
+            cqe_ingress: CqeIngressState::None,
             active_tx: ActiveTx::None,
         }
     }
 
     fn join_from(&mut self, other: &Self) -> bool {
+        debug_assert_eq!(self.active_tx, other.active_tx);
+        debug_assert_eq!(self.cqe_ingress, other.cqe_ingress);
         let mut changed = false;
         for r in 0..16 {
             if self.regs[r] != SymVal::Unknown && self.regs[r] != other.regs[r] {
@@ -6929,26 +8065,370 @@ impl RuntimeState {
             self.flags = FlagsKind::None;
             changed = true;
         }
+        if self.dx_port.is_some() && self.dx_port != other.dx_port {
+            self.dx_port = None;
+            changed = true;
+        }
         if self.io_buf_word24 != SymVal::Unknown && self.io_buf_word24 != other.io_buf_word24 {
             self.io_buf_word24 = SymVal::Unknown;
+            changed = true;
+        }
+        if self.io_buf_word32 != SymVal::Unknown && self.io_buf_word32 != other.io_buf_word32 {
+            self.io_buf_word32 = SymVal::Unknown;
+            changed = true;
+        }
+        if self.io_buf_word56 != SymVal::Unknown && self.io_buf_word56 != other.io_buf_word56 {
+            self.io_buf_word56 = SymVal::Unknown;
+            changed = true;
+        }
+        if self.io_buf_word64 != SymVal::Unknown && self.io_buf_word64 != other.io_buf_word64 {
+            self.io_buf_word64 = SymVal::Unknown;
             changed = true;
         }
         if self.io_buf_fresh_from.is_some() && self.io_buf_fresh_from != other.io_buf_fresh_from {
             self.io_buf_fresh_from = None;
             changed = true;
         }
-        let merged_mask = self.cqe_ingress_mask & other.cqe_ingress_mask;
-        if merged_mask != self.cqe_ingress_mask {
-            self.cqe_ingress_mask = merged_mask;
-            changed = true;
-        }
-        let merged_tx = self.active_tx.join(other.active_tx);
-        if merged_tx != self.active_tx {
-            self.active_tx = merged_tx;
-            changed = true;
-        }
         changed
     }
+}
+
+fn sync_dx_port_from_reg(st: &mut RuntimeState) {
+    st.dx_port = match st.regs[usize::from(REG_RDX)] {
+        SymVal::Const(c) => Some((c & 0xFFFF) as u16),
+        _ => None,
+    };
+}
+
+fn scrub_tx_tokens(st: &mut RuntimeState) {
+    for r in 0..16 {
+        if st.regs[r].is_tx_or_cqe_token() {
+            st.regs[r] = SymVal::Unknown;
+        }
+    }
+    st.stack_slots.retain(|_, v| !v.is_tx_or_cqe_token());
+    st.flags = FlagsKind::None;
+    st.io_buf_fresh_from = None;
+    st.cqe_ingress = CqeIngressState::None;
+    st.active_tx = ActiveTx::None;
+}
+
+fn verify_active_tx_discharged(
+    active_tx: ActiveTx,
+    cqe_ingress: CqeIngressState,
+    pc: u64,
+    allow_ready_cqe_for_poll: bool,
+) -> Result<(), BridgeAuditError> {
+    match cqe_ingress {
+        CqeIngressState::None => {}
+        CqeIngressState::Ready { obs_id: _ } if allow_ready_cqe_for_poll => {}
+        other => {
+            return Err(BridgeAuditError::with_addrs(
+                E_BRIDGE_POLL_TX_VIOLATION,
+                format!(
+                    "unconsumed or partial CQE ingress state {other:?} at boundary 0x{pc:x} (must be consumed immediately by POLL call os_step)"
+                ),
+                Some(pc),
+                None,
+            ));
+        }
+    }
+    match active_tx {
+        ActiveTx::None => Ok(()),
+        ActiveTx::Submit {
+            tx_site,
+            tx_id: _,
+            domain,
+            sqe_copied,
+            doorbell_count,
+        } => {
+            if (domain & SUB_ZERO) != 0 && (!sqe_copied || doorbell_count != 1) {
+                return Err(BridgeAuditError::with_addrs(
+                    E_BRIDGE_SUBMIT_TX_VIOLATION,
+                    format!(
+                        "SUBMIT path from 0x{tx_site:x} reaches boundary 0x{pc:x} with rax==0 feasible (domain=0x{domain:02x}) without exact 64B SQE copy + single SQ1 doorbell (sqe_copied={sqe_copied}, doorbell_count={doorbell_count})"
+                    ),
+                    Some(pc),
+                    Some(tx_site),
+                ));
+            }
+            if (domain & !SUB_ZERO) != 0 && doorbell_count != 0 {
+                return Err(BridgeAuditError::with_addrs(
+                    E_BRIDGE_SUBMIT_TX_VIOLATION,
+                    format!(
+                        "SUBMIT path from 0x{tx_site:x} reaches boundary 0x{pc:x} with non-zero status feasible (domain=0x{domain:02x}) and doorbell_count={doorbell_count}"
+                    ),
+                    Some(pc),
+                    Some(tx_site),
+                ));
+            }
+            Ok(())
+        }
+        ActiveTx::Poll {
+            tx_site,
+            tx_id: _,
+            domain,
+            doorbell_count,
+        } => {
+            if (domain & POLL_ACK_EXACT) != 0 && doorbell_count != 1 {
+                return Err(BridgeAuditError::with_addrs(
+                    E_BRIDGE_POLL_TX_VIOLATION,
+                    format!(
+                        "POLL path from 0x{tx_site:x} reaches boundary 0x{pc:x} with ack-required status feasible (domain=0x{domain:02x}) and doorbell_count={doorbell_count} (expected exact 1)"
+                    ),
+                    Some(pc),
+                    Some(tx_site),
+                ));
+            }
+            if (domain & !POLL_ACK_EXACT) != 0 && doorbell_count != 0 {
+                return Err(BridgeAuditError::with_addrs(
+                    E_BRIDGE_POLL_TX_VIOLATION,
+                    format!(
+                        "POLL path from 0x{tx_site:x} reaches boundary 0x{pc:x} with non-ack status feasible (domain=0x{domain:02x}) and doorbell_count={doorbell_count} (expected 0)"
+                    ),
+                    Some(pc),
+                    Some(tx_site),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn apply_cqe_ingress_copy(
+    st: &mut RuntimeState,
+    obs_id: u64,
+    half_bits: u8,
+    pc: u64,
+) -> Result<(), BridgeAuditError> {
+    match (st.cqe_ingress, half_bits) {
+        (CqeIngressState::None, 0b11) => {
+            st.cqe_ingress = CqeIngressState::Ready { obs_id };
+            Ok(())
+        }
+        (CqeIngressState::None, 0b01 | 0b10) => {
+            st.cqe_ingress = CqeIngressState::Partial {
+                obs_id,
+                mask: half_bits,
+            };
+            Ok(())
+        }
+        (CqeIngressState::Partial { obs_id: cur, mask }, hb)
+            if cur == obs_id && (mask & hb) == 0 && (mask | hb) == 0b11 =>
+        {
+            st.cqe_ingress = CqeIngressState::Ready { obs_id };
+            Ok(())
+        }
+        (cur, hb) => Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_POLL_TX_VIOLATION,
+            format!(
+                "duplicate, mismatched, or stray CQE ingress copy at 0x{pc:x} (cur={cur:?}, obs_id=0x{obs_id:x}, half_bits=0b{hb:02b})"
+            ),
+            Some(pc),
+            None,
+        )),
+    }
+}
+
+fn verify_root_call_stack_preconditions(
+    st: &RuntimeState,
+    spec: &ComposedNvmeBridgeSpec,
+    pc: u64,
+    target: u64,
+) -> Result<(), BridgeAuditError> {
+    let SymVal::StackPtr(delta) = st.regs[usize::from(REG_RSP)] else {
+        return Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!(
+                "call os_step at 0x{pc:x} has untracked rsp {:?}",
+                st.regs[usize::from(REG_RSP)]
+            ),
+            Some(pc),
+            Some(target),
+        ));
+    };
+    if delta > 0 {
+        return Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!("call os_step at 0x{pc:x} has rsp above stack_top (delta={delta})"),
+            Some(pc),
+            Some(target),
+        ));
+    }
+    let stack_top = spec.stack_range.checked_end().ok_or_else(|| {
+        BridgeAuditError::new(E_BRIDGE_INVALID_POLICY, "stack_range end overflow")
+    })?;
+    let used_bytes = delta.unsigned_abs();
+    let rsp_vaddr = stack_top.checked_sub(used_bytes).ok_or_else(|| {
+        BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!("call os_step at 0x{pc:x} rsp underflow"),
+            Some(pc),
+            Some(target),
+        )
+    })?;
+    if rsp_vaddr % 16 != 0 {
+        return Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!(
+                "call os_step at 0x{pc:x} violates System V ABI 16-byte pre-call rsp alignment (rsp=0x{rsp_vaddr:x}, mod 16 = {})",
+                rsp_vaddr % 16
+            ),
+            Some(pc),
+            Some(target),
+        ));
+    }
+    let guard_end = spec.stack_guard_range.checked_end().ok_or_else(|| {
+        BridgeAuditError::new(E_BRIDGE_INVALID_POLICY, "stack_guard_range end overflow")
+    })?;
+    let frame_lo = rsp_vaddr.checked_sub(ROOT_PEAK_STACK_BYTES).ok_or_else(|| {
+        BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!("call os_step at 0x{pc:x} root peak stack underflows address 0"),
+            Some(pc),
+            Some(target),
+        )
+    })?;
+    if frame_lo <= guard_end || frame_lo < spec.stack_range.start {
+        return Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!(
+                "call os_step at 0x{pc:x} insufficient stack headroom: [0x{frame_lo:x}..0x{rsp_vaddr:x}) reaches guard/bottom (guard_end=0x{guard_end:x}, peak={ROOT_PEAK_STACK_BYTES})"
+            ),
+            Some(pc),
+            Some(target),
+        ));
+    }
+    let frame_len = stack_top - frame_lo;
+    let protected: [(&str, u64, u64); 3] = [
+        ("os_world", spec.os_world_vaddr, OS_WORLD_LEN),
+        ("io_buf", spec.io_buf_vaddr, spec.io_buf_len),
+        (
+            "stack_guard",
+            spec.stack_guard_range.start,
+            spec.stack_guard_range.len,
+        ),
+    ];
+    for (name, p_start, p_len) in protected {
+        ensure_ranges_disjoint(frame_lo, frame_len, p_start, p_len).map_err(|e| {
+            BridgeAuditError::with_addrs(
+                E_BRIDGE_OVERLAPPING_REGIONS,
+                format!(
+                    "call os_step at 0x{pc:x} stack frame [0x{frame_lo:x}..0x{stack_top:x}) overlaps {name}: {e:?}"
+                ),
+                Some(pc),
+                Some(p_start),
+            )
+        })?;
+    }
+    for dma in &spec.runtime_dma_ranges {
+        ensure_ranges_disjoint(frame_lo, frame_len, dma.start, dma.len).map_err(|e| {
+            BridgeAuditError::with_addrs(
+                E_BRIDGE_OVERLAPPING_REGIONS,
+                format!(
+                    "call os_step at 0x{pc:x} stack frame [0x{frame_lo:x}..0x{stack_top:x}) overlaps runtime_dma [0x{:x}..+0x{:x}): {e:?}",
+                    dma.start, dma.len
+                ),
+                Some(pc),
+                Some(dma.start),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn verify_submit_dma_prp1_containment(
+    st: &RuntimeState,
+    spec: &ComposedNvmeBridgeSpec,
+    pc: u64,
+    target: u64,
+) -> Result<(), BridgeAuditError> {
+    let SymVal::Const(opcode) = st.io_buf_word32 else {
+        return Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!(
+                "SUBMIT call os_step at 0x{pc:x} has unknown/unproven io_buf[32] (opcode)={:?}",
+                st.io_buf_word32
+            ),
+            Some(pc),
+            Some(target),
+        ));
+    };
+    if opcode > 2 {
+        return Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!(
+                "SUBMIT call os_step at 0x{pc:x} has invalid NVMe opcode={opcode} (expected 0, 1, or 2)"
+            ),
+            Some(pc),
+            Some(target),
+        ));
+    }
+    let SymVal::Const(nlb) = st.io_buf_word56 else {
+        return Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!(
+                "SUBMIT call os_step at 0x{pc:x} has unknown/unproven io_buf[56] (nlb)={:?}",
+                st.io_buf_word56
+            ),
+            Some(pc),
+            Some(target),
+        ));
+    };
+    if !(1..=8).contains(&nlb) {
+        return Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!(
+                "SUBMIT call os_step at 0x{pc:x} has out-of-range io_buf[56] nlb={nlb} (expected 1..=8)"
+            ),
+            Some(pc),
+            Some(target),
+        ));
+    }
+    let SymVal::Const(prp1) = st.io_buf_word64 else {
+        return Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!(
+                "SUBMIT call os_step at 0x{pc:x} has unknown/unproven io_buf[64] (prp1)={:?}",
+                st.io_buf_word64
+            ),
+            Some(pc),
+            Some(target),
+        ));
+    };
+    if prp1 % PAGE_SIZE != 0 {
+        return Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!(
+                "SUBMIT call os_step at 0x{pc:x} has unaligned io_buf[64] prp1=0x{prp1:x} (must be 4 KiB-aligned)"
+            ),
+            Some(pc),
+            Some(prp1),
+        ));
+    }
+    let dma_len = nlb.checked_mul(PAGE_SIZE).ok_or_else(|| {
+        BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!("SUBMIT call os_step at 0x{pc:x} nlb * 4096 overflow"),
+            Some(pc),
+            Some(prp1),
+        )
+    })?;
+    let contained = spec
+        .runtime_dma_ranges
+        .iter()
+        .any(|r| range_contains_span(*r, prp1, dma_len));
+    if !contained {
+        return Err(BridgeAuditError::with_addrs(
+            E_BRIDGE_SUBMIT_TX_VIOLATION,
+            format!(
+                "SUBMIT call os_step at 0x{pc:x} DMA span [0x{prp1:x}..+0x{dma_len:x}) (nlb={nlb}) lies outside spec.runtime_dma_ranges"
+            ),
+            Some(pc),
+            Some(prp1),
+        ));
+    }
+    Ok(())
 }
 
 fn eval_jcc_on_test_submit(cond: JccCond, width: u8, domain: u8) -> (u8, u8) {
@@ -7051,24 +8531,36 @@ fn combine_sym_add(a: SymVal, b: SymVal, spec: &ComposedNvmeBridgeSpec) -> SymVa
                 SymVal::Unknown
             }
         }
-        (SymVal::PollSlotScaled { factor: 16 }, SymVal::Const(c))
-        | (SymVal::Const(c), SymVal::PollSlotScaled { factor: 16 }) => {
+        (SymVal::PollSlotScaled { obs_id, factor: 16 }, SymVal::Const(c))
+        | (SymVal::Const(c), SymVal::PollSlotScaled { obs_id, factor: 16 }) => {
             if c == spec.nvme_iocq_vaddr {
-                SymVal::PollCqeSrcPtr { byte_off: 0 }
+                SymVal::PollCqeSrcPtr {
+                    obs_id,
+                    byte_off: 0,
+                }
             } else if c == nvme_cqe_base {
-                SymVal::PollCqeDstPtr { byte_off: 0 }
+                SymVal::PollCqeDstPtr {
+                    obs_id,
+                    byte_off: 0,
+                }
             } else {
                 SymVal::Unknown
             }
         }
-        (SymVal::PollCqeSrcPtr { byte_off }, SymVal::Const(c))
-        | (SymVal::Const(c), SymVal::PollCqeSrcPtr { byte_off }) => byte_off
+        (SymVal::PollCqeSrcPtr { obs_id, byte_off }, SymVal::Const(c))
+        | (SymVal::Const(c), SymVal::PollCqeSrcPtr { obs_id, byte_off }) => byte_off
             .checked_add(c)
-            .map_or(SymVal::Unknown, |off| SymVal::PollCqeSrcPtr { byte_off: off }),
-        (SymVal::PollCqeDstPtr { byte_off }, SymVal::Const(c))
-        | (SymVal::Const(c), SymVal::PollCqeDstPtr { byte_off }) => byte_off
+            .map_or(SymVal::Unknown, |off| SymVal::PollCqeSrcPtr {
+                obs_id,
+                byte_off: off,
+            }),
+        (SymVal::PollCqeDstPtr { obs_id, byte_off }, SymVal::Const(c))
+        | (SymVal::Const(c), SymVal::PollCqeDstPtr { obs_id, byte_off }) => byte_off
             .checked_add(c)
-            .map_or(SymVal::Unknown, |off| SymVal::PollCqeDstPtr { byte_off: off }),
+            .map_or(SymVal::Unknown, |off| SymVal::PollCqeDstPtr {
+                obs_id,
+                byte_off: off,
+            }),
         (
             SymVal::NvmeBar0Ptr {
                 stride_mult,
@@ -7121,7 +8613,8 @@ fn scale_sym_val(val: SymVal, scale: u8) -> SymVal {
             tx_id,
             factor: factor.saturating_mul(s),
         },
-        SymVal::PollSlotScaled { factor } => SymVal::PollSlotScaled {
+        SymVal::PollSlotScaled { obs_id, factor } => SymVal::PollSlotScaled {
+            obs_id,
             factor: factor.saturating_mul(s),
         },
         SymVal::NvmeDbStrideScaled(k) => {
@@ -7186,14 +8679,19 @@ fn apply_alu_imm(op: AluOp, cur: SymVal, imm: i64, width: u8, spec: &ComposedNvm
         u64::MAX
     };
     match (op, cur) {
-        (AluOp::Add, v) => combine_sym_add(v, SymVal::Const(imm as u64), spec),
+        (AluOp::Add, SymVal::StackPtr(d)) if width == 8 => SymVal::StackPtr(d.wrapping_add(imm)),
+        (AluOp::Add, v) if width == 8 => combine_sym_add(v, SymVal::Const(imm as u64), spec),
+        (AluOp::Add, SymVal::Const(c)) => SymVal::Const(c.wrapping_add(imm as u64) & mask),
         (AluOp::Sub, SymVal::SubmitNewTail(tx)) if imm == 1 => SymVal::SubmitOldTailRaw(tx),
         (AluOp::Sub, SymVal::StackPtr(d)) if width == 8 => SymVal::StackPtr(d.wrapping_sub(imm)),
         (AluOp::Sub, SymVal::Const(c)) => SymVal::Const(c.wrapping_sub(imm as u64) & mask),
         (AluOp::And, SymVal::SubmitOldTailRaw(tx)) if imm == 15 => {
             SymVal::SubmitSlotScaled { tx_id: tx, factor: 1 }
         }
-        (AluOp::And, SymVal::PollCqHead) if imm == 15 => SymVal::PollSlotScaled { factor: 1 },
+        (AluOp::And, SymVal::PollCqHead(obs_id)) if imm == 15 => SymVal::PollSlotScaled {
+            obs_id,
+            factor: 1,
+        },
         (AluOp::And, SymVal::Const(c)) => SymVal::Const((c & (imm as u64)) & mask),
         (AluOp::Or, SymVal::Const(c)) => SymVal::Const((c | (imm as u64)) & mask),
         (AluOp::Xor, SymVal::Const(c)) => SymVal::Const((c ^ (imm as u64)) & mask),
@@ -7203,8 +8701,9 @@ fn apply_alu_imm(op: AluOp, cur: SymVal, imm: i64, width: u8, spec: &ComposedNvm
                 factor: factor.saturating_mul(1u64 << (imm as u32)),
             }
         }
-        (AluOp::Shl, SymVal::PollSlotScaled { factor }) if (0..=16).contains(&imm) => {
+        (AluOp::Shl, SymVal::PollSlotScaled { obs_id, factor }) if (0..=16).contains(&imm) => {
             SymVal::PollSlotScaled {
+                obs_id,
                 factor: factor.saturating_mul(1u64 << (imm as u32)),
             }
         }
@@ -7223,9 +8722,12 @@ fn apply_alu_imm(op: AluOp, cur: SymVal, imm: i64, width: u8, spec: &ComposedNvm
                 factor: factor.saturating_mul(imm as u64),
             }
         }
-        (AluOp::Imul, SymVal::PollSlotScaled { factor }) if imm > 0 => SymVal::PollSlotScaled {
-            factor: factor.saturating_mul(imm as u64),
-        },
+        (AluOp::Imul, SymVal::PollSlotScaled { obs_id, factor }) if imm > 0 => {
+            SymVal::PollSlotScaled {
+                obs_id,
+                factor: factor.saturating_mul(imm as u64),
+            }
+        }
         (AluOp::Imul, SymVal::NvmeDbStrideScaled(k)) => {
             SymVal::NvmeDbStrideScaled(k.wrapping_mul(imm))
         }
@@ -7252,7 +8754,10 @@ fn apply_alu_reg(
         return SymVal::Const(0);
     }
     match (op, dst_val, src_val) {
-        (AluOp::Add, a, b) => combine_sym_add(a, b, spec),
+        (AluOp::Add, a, b) if width == 8 => combine_sym_add(a, b, spec),
+        (AluOp::Add, SymVal::Const(a), SymVal::Const(b)) => {
+            SymVal::Const(a.wrapping_add(b) & 0xFFFF_FFFF)
+        }
         (AluOp::Sub, SymVal::Const(a), SymVal::Const(b)) => {
             let mask = if width == 4 { 0xFFFF_FFFFu64 } else { u64::MAX };
             SymVal::Const(a.wrapping_sub(b) & mask)
@@ -7262,10 +8767,11 @@ fn apply_alu_reg(
         | (AluOp::And, SymVal::Const(15), SymVal::SubmitOldTailRaw(tx)) => {
             SymVal::SubmitSlotScaled { tx_id: tx, factor: 1 }
         }
-        (AluOp::And, SymVal::PollCqHead, SymVal::Const(15))
-        | (AluOp::And, SymVal::Const(15), SymVal::PollCqHead) => {
-            SymVal::PollSlotScaled { factor: 1 }
-        }
+        (AluOp::And, SymVal::PollCqHead(obs_id), SymVal::Const(15))
+        | (AluOp::And, SymVal::Const(15), SymVal::PollCqHead(obs_id)) => SymVal::PollSlotScaled {
+            obs_id,
+            factor: 1,
+        },
         (AluOp::And, SymVal::Const(a), SymVal::Const(b)) => {
             let mask = if width == 4 { 0xFFFF_FFFFu64 } else { u64::MAX };
             SymVal::Const((a & b) & mask)
@@ -7293,15 +8799,18 @@ struct RuntimeAuditOutcome {
 
 struct RuntimeAuditEnv<'a> {
     insns: &'a BTreeMap<u64, DetailedInsn>,
+    back_edges: &'a BTreeSet<(u64, u64)>,
     spec: &'a ComposedNvmeBridgeSpec,
     runtime_entry_rbp: Option<u64>,
 }
 
 struct RuntimeTxTracker {
-    seen_submit_txs: BTreeSet<u64>,
-    verified_submit_txs: BTreeSet<u64>,
-    seen_poll_txs: BTreeSet<u64>,
-    poll_doorbell_domains: BTreeMap<u64, u8>,
+    seen_submit_instances: BTreeSet<(u64, u64)>,
+    verified_submit_instances: BTreeSet<u64>,
+    verified_submit_sites: BTreeSet<u64>,
+    seen_poll_instances: BTreeSet<(u64, u64)>,
+    poll_instance_domains: BTreeMap<u64, u8>,
+    verified_poll_sites: BTreeSet<u64>,
 }
 
 fn classify_and_apply_runtime_store(
@@ -7317,26 +8826,48 @@ fn classify_and_apply_runtime_store(
     match addr_sym {
         SymVal::StackPtr(off) => {
             let stack_len = spec.stack_range.len as i64;
-            if off < -stack_len || off.checked_add(i64::from(width)).is_none_or(|e| e > 0) {
+            let Some(write_end) = off.checked_add(i64::from(width)) else {
                 return Err(BridgeAuditError::with_addrs(
                     E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
-                    format!("runtime stack write at 0x{pc:x} offset {off}..+{} escapes stack_range", width),
+                    format!("runtime stack write at 0x{pc:x} offset overflow"),
+                    Some(pc),
+                    None,
+                ));
+            };
+            if off < -stack_len || write_end > 0 {
+                return Err(BridgeAuditError::with_addrs(
+                    E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                    format!(
+                        "runtime stack write at 0x{pc:x} offset [{off}..{write_end}) escapes stack_range"
+                    ),
                     Some(pc),
                     None,
                 ));
             }
-            if st.stack_slots.get(&off) == Some(&SymVal::SavedRetAddr) {
-                return Err(BridgeAuditError::with_addrs(
-                    E_BRIDGE_UNSAFE_HELPER_RET,
-                    format!("runtime stack write at 0x{pc:x} overwrites saved return address"),
-                    Some(pc),
-                    None,
-                ));
+            // Full-width overlap check against EVERY tracked 8-byte stack slot `[slot_off..slot_off+8)`:
+            // rejects partial and straddling writes (e.g. `mov [rsp + 4], rax` overlapping `[rsp + 8..+16)`!).
+            let mut overlapping_slots: Vec<i64> = Vec::new();
+            for (&slot_off, &slot_val) in &st.stack_slots {
+                let slot_end = slot_off.saturating_add(8);
+                if off < slot_end && slot_off < write_end {
+                    if slot_val == SymVal::SavedRetAddr {
+                        return Err(BridgeAuditError::with_addrs(
+                            E_BRIDGE_UNSAFE_HELPER_RET,
+                            format!(
+                                "runtime stack write at 0x{pc:x} spanning [{off}..{write_end}) overlaps saved return address slot [{slot_off}..{slot_end})"
+                            ),
+                            Some(pc),
+                            None,
+                        ));
+                    }
+                    overlapping_slots.push(slot_off);
+                }
+            }
+            for slot_off in overlapping_slots {
+                st.stack_slots.remove(&slot_off);
             }
             if width == 8 {
                 st.stack_slots.insert(off, written_val);
-            } else {
-                st.stack_slots.remove(&off);
             }
             Ok(())
         }
@@ -7350,10 +8881,38 @@ fn classify_and_apply_runtime_store(
                 } else if spans_overlap(rel, w64, IO_BUF_SUB_OP_OFFSET, 8) {
                     st.io_buf_word24 = SymVal::Unknown;
                 }
+                if rel == IO_BUF_OPCODE_OFFSET && width == 8 {
+                    st.io_buf_word32 = written_val;
+                } else if spans_overlap(rel, w64, IO_BUF_OPCODE_OFFSET, 8) {
+                    st.io_buf_word32 = SymVal::Unknown;
+                }
+                if rel == IO_BUF_NLB_OFFSET && width == 8 {
+                    st.io_buf_word56 = written_val;
+                } else if spans_overlap(rel, w64, IO_BUF_NLB_OFFSET, 8) {
+                    st.io_buf_word56 = SymVal::Unknown;
+                }
+                if rel == IO_BUF_PRP1_OFFSET && width == 8 {
+                    st.io_buf_word64 = written_val;
+                } else if spans_overlap(rel, w64, IO_BUF_PRP1_OFFSET, 8) {
+                    st.io_buf_word64 = SymVal::Unknown;
+                }
                 if spans_overlap(rel, w64, IO_BUF_POLL_NEW_HEAD_OFFSET, 16) {
                     st.io_buf_fresh_from = None;
                 }
                 return Ok(());
+            }
+
+            // While a CQE ingress copy is pending consumption by POLL, forbid intervening non-io_buf writes!
+            if st.cqe_ingress != CqeIngressState::None {
+                return Err(BridgeAuditError::with_addrs(
+                    E_BRIDGE_POLL_TX_VIOLATION,
+                    format!(
+                        "intervening non-io_buf write to 0x{addr:x} at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
+                        st.cqe_ingress
+                    ),
+                    Some(pc),
+                    Some(addr),
+                ));
             }
 
             // 2. Bridge-private state range (EXCEPT immutable boot-initialized bar0 & db_stride!)
@@ -7392,19 +8951,17 @@ fn classify_and_apply_runtime_store(
                 Some(addr),
             ))
         }
-        SymVal::PollCqeDstPtr { byte_off } => {
-            if width == 8 && byte_off == 0 && written_val == SymVal::PollCqeWord0 {
-                st.cqe_ingress_mask |= 0b01;
-                return Ok(());
+        SymVal::PollCqeDstPtr { obs_id, byte_off } => {
+            if width == 8 && byte_off == 0 && written_val == SymVal::PollCqeWord0(obs_id) {
+                return apply_cqe_ingress_copy(st, obs_id, 0b01, pc);
             }
-            if width == 8 && byte_off == 8 && written_val == SymVal::PollCqeWord1 {
-                st.cqe_ingress_mask |= 0b10;
-                return Ok(());
+            if width == 8 && byte_off == 8 && written_val == SymVal::PollCqeWord1(obs_id) {
+                return apply_cqe_ingress_copy(st, obs_id, 0b10, pc);
             }
             Err(BridgeAuditError::with_addrs(
-                E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                E_BRIDGE_POLL_TX_VIOLATION,
                 format!(
-                    "unchecked write to nvme_state CQE ring at 0x{pc:x} (byte_off={byte_off}, width={width})"
+                    "unchecked or mismatched write to nvme_state CQE ring at 0x{pc:x} (obs_id=0x{obs_id:x}, byte_off={byte_off}, width={width}, val={written_val:?})"
                 ),
                 Some(pc),
                 None,
@@ -7414,13 +8971,25 @@ fn classify_and_apply_runtime_store(
             stride_mult,
             byte_off,
         } => {
+            if st.cqe_ingress != CqeIngressState::None {
+                return Err(BridgeAuditError::with_addrs(
+                    E_BRIDGE_POLL_TX_VIOLATION,
+                    format!(
+                        "intervening BAR0 MMIO write at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
+                        st.cqe_ingress
+                    ),
+                    Some(pc),
+                    None,
+                ));
+            }
             if byte_off == NVME_DOORBELL_BASE_OFFSET && stride_mult == 2 {
                 // Frozen exact NVMe SQ1 doorbell write inside verified SUBMIT transaction!
                 let ActiveTx::Submit {
+                    tx_site,
                     tx_id,
                     domain,
                     sqe_copied,
-                    doorbell_rung,
+                    doorbell_count,
                 } = st.active_tx
                 else {
                     return Err(BridgeAuditError::with_addrs(
@@ -7467,7 +9036,7 @@ fn classify_and_apply_runtime_store(
                         None,
                     ));
                 }
-                if doorbell_rung {
+                if doorbell_count != 0 {
                     return Err(BridgeAuditError::with_addrs(
                         E_BRIDGE_SUBMIT_TX_VIOLATION,
                         format!("duplicate/aliasing SQ1 doorbell write at 0x{pc:x}"),
@@ -7476,21 +9045,24 @@ fn classify_and_apply_runtime_store(
                     ));
                 }
                 st.active_tx = ActiveTx::Submit {
+                    tx_site,
                     tx_id,
                     domain,
                     sqe_copied,
-                    doorbell_rung: true,
+                    doorbell_count: 1,
                 };
-                tracker.verified_submit_txs.insert(tx_id);
+                tracker.verified_submit_instances.insert(tx_id);
+                tracker.verified_submit_sites.insert(tx_site);
                 return Ok(());
             }
 
             if byte_off == NVME_DOORBELL_BASE_OFFSET && stride_mult == 3 {
                 // Frozen exact NVMe CQ1 doorbell write inside verified POLL transaction!
                 let ActiveTx::Poll {
+                    tx_site,
                     tx_id,
                     domain,
-                    doorbell_rung,
+                    doorbell_count,
                 } = st.active_tx
                 else {
                     return Err(BridgeAuditError::with_addrs(
@@ -7529,7 +9101,7 @@ fn classify_and_apply_runtime_store(
                         None,
                     ));
                 }
-                if doorbell_rung {
+                if doorbell_count != 0 {
                     return Err(BridgeAuditError::with_addrs(
                         E_BRIDGE_POLL_TX_VIOLATION,
                         format!("duplicate/aliasing CQ1 doorbell write at 0x{pc:x}"),
@@ -7538,11 +9110,13 @@ fn classify_and_apply_runtime_store(
                     ));
                 }
                 st.active_tx = ActiveTx::Poll {
+                    tx_site,
                     tx_id,
                     domain,
-                    doorbell_rung: true,
+                    doorbell_count: 1,
                 };
-                *tracker.poll_doorbell_domains.entry(tx_id).or_insert(0) |= domain;
+                *tracker.poll_instance_domains.entry(tx_id).or_insert(0) |= domain;
+                tracker.verified_poll_sites.insert(tx_site);
                 return Ok(());
             }
 
@@ -7594,11 +9168,13 @@ fn eval_runtime_load(
                 Ok(SymVal::Unknown)
             }
         }
-        SymVal::PollCqeSrcPtr { byte_off } if width == 8 && !sign_extend => match byte_off {
-            0 => Ok(SymVal::PollCqeWord0),
-            8 => Ok(SymVal::PollCqeWord1),
-            _ => Ok(SymVal::Unknown),
-        },
+        SymVal::PollCqeSrcPtr { obs_id, byte_off } if width == 8 && !sign_extend => {
+            match byte_off {
+                0 => Ok(SymVal::PollCqeWord0(obs_id)),
+                8 => Ok(SymVal::PollCqeWord1(obs_id)),
+                _ => Ok(SymVal::Unknown),
+            }
+        }
         SymVal::Const(addr) => {
             if width == 8
                 && !sign_extend
@@ -7619,14 +9195,32 @@ fn eval_runtime_load(
                 && !sign_extend
                 && addr == spec.os_world_vaddr + NVME_CQ_HEAD_OFFSET
             {
-                return Ok(SymVal::PollCqHead);
+                if st.cqe_ingress != CqeIngressState::None {
+                    return Err(BridgeAuditError::with_addrs(
+                        E_BRIDGE_POLL_TX_VIOLATION,
+                        format!(
+                            "re-reading cq_head at 0x{pc:x} while prior CQE ingress copy {:?} is unconsumed",
+                            st.cqe_ingress
+                        ),
+                        Some(pc),
+                        Some(addr),
+                    ));
+                }
+                return Ok(SymVal::PollCqHead(pc));
             }
             if (width == 4 || width == 8)
                 && !sign_extend
                 && addr == spec.io_buf_vaddr + IO_BUF_SUBMIT_NEW_TAIL_OFFSET
             {
                 // MUST ONLY load `new_tail = [io_buf + 112]` strictly AFTER `rax == 0` status check!
-                if let ActiveTx::Submit { tx_id, domain, .. } = st.active_tx {
+                if let ActiveTx::Submit {
+                    tx_site: _,
+                    tx_id,
+                    domain,
+                    sqe_copied: _,
+                    doorbell_count: _,
+                } = st.active_tx
+                {
                     if st.io_buf_fresh_from == Some(TxTag::Submit(tx_id)) {
                         if domain == SUB_ZERO {
                             return Ok(SymVal::SubmitNewTail(tx_id));
@@ -7647,7 +9241,13 @@ fn eval_runtime_load(
                 && !sign_extend
                 && addr == spec.io_buf_vaddr + IO_BUF_POLL_NEW_HEAD_OFFSET
             {
-                if let ActiveTx::Poll { tx_id, .. } = st.active_tx {
+                if let ActiveTx::Poll {
+                    tx_site: _,
+                    tx_id,
+                    domain: _,
+                    doorbell_count: _,
+                } = st.active_tx
+                {
                     if st.io_buf_fresh_from == Some(TxTag::Poll(tx_id)) {
                         return Ok(SymVal::PollNewHead(tx_id));
                     }
@@ -7660,27 +9260,39 @@ fn eval_runtime_load(
     }
 }
 
+type RuntimeStateKey = (Vec<u64>, u64, ActiveTx, CqeIngressState);
+
 fn audit_runtime_semantics(
     env: &RuntimeAuditEnv<'_>,
 ) -> Result<RuntimeAuditOutcome, BridgeAuditError> {
-    let mut states: BTreeMap<(Vec<u64>, u64), RuntimeState> = BTreeMap::new();
-    let mut queue: VecDeque<(Vec<u64>, u64)> = VecDeque::new();
+    let mut states: BTreeMap<RuntimeStateKey, RuntimeState> = BTreeMap::new();
+    let mut queue: VecDeque<RuntimeStateKey> = VecDeque::new();
 
-    let start_key = (Vec::new(), env.spec.runtime_loop_entry_vaddr);
-    states.insert(start_key.clone(), RuntimeState::entry(env.runtime_entry_rbp));
+    let entry_st = RuntimeState::entry(env.runtime_entry_rbp);
+    let start_key: RuntimeStateKey = (
+        Vec::new(),
+        env.spec.runtime_loop_entry_vaddr,
+        entry_st.active_tx,
+        entry_st.cqe_ingress,
+    );
+    states.insert(start_key.clone(), entry_st);
     queue.push_back(start_key);
 
     let mut tracker = RuntimeTxTracker {
-        seen_submit_txs: BTreeSet::new(),
-        verified_submit_txs: BTreeSet::new(),
-        seen_poll_txs: BTreeSet::new(),
-        poll_doorbell_domains: BTreeMap::new(),
+        seen_submit_instances: BTreeSet::new(),
+        verified_submit_instances: BTreeSet::new(),
+        verified_submit_sites: BTreeSet::new(),
+        seen_poll_instances: BTreeSet::new(),
+        poll_instance_domains: BTreeMap::new(),
+        verified_poll_sites: BTreeSet::new(),
     };
 
-    let push_succ = |states: &mut BTreeMap<(Vec<u64>, u64), RuntimeState>,
-                     queue: &mut VecDeque<(Vec<u64>, u64)>,
-                     key: (Vec<u64>, u64),
-                     st: RuntimeState| {
+    let push_state = |states: &mut BTreeMap<RuntimeStateKey, RuntimeState>,
+                      queue: &mut VecDeque<RuntimeStateKey>,
+                      call_stack: Vec<u64>,
+                      succ_pc: u64,
+                      st: RuntimeState| {
+        let key: RuntimeStateKey = (call_stack, succ_pc, st.active_tx, st.cqe_ingress);
         if let Some(existing) = states.get_mut(&key) {
             if existing.join_from(&st) {
                 queue.push_back(key);
@@ -7691,11 +9303,27 @@ fn audit_runtime_semantics(
         }
     };
 
+    let push_intra_edge = |states: &mut BTreeMap<RuntimeStateKey, RuntimeState>,
+                           queue: &mut VecDeque<RuntimeStateKey>,
+                           from_pc: u64,
+                           call_stack: Vec<u64>,
+                           succ_pc: u64,
+                           mut st: RuntimeState|
+     -> Result<(), BridgeAuditError> {
+        if env.back_edges.contains(&(from_pc, succ_pc)) {
+            verify_active_tx_discharged(st.active_tx, st.cqe_ingress, from_pc, false)?;
+            scrub_tx_tokens(&mut st);
+        }
+        push_state(states, queue, call_stack, succ_pc, st);
+        Ok(())
+    };
+
     let mut steps = 0usize;
     const MAX_ABSTRACT_STEPS: usize = 200_000;
 
-    while let Some((call_stack, pc)) = queue.pop_front() {
+    while let Some(cur_key) = queue.pop_front() {
         steps += 1;
+        let (call_stack, pc, _, _) = cur_key.clone();
         if steps > MAX_ABSTRACT_STEPS {
             return Err(BridgeAuditError::with_addrs(
                 E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
@@ -7705,14 +9333,17 @@ fn audit_runtime_semantics(
             ));
         }
 
-        let mut st = states[&(call_stack.clone(), pc)].clone();
+        let mut st = states[&cur_key].clone();
         let insn = env.insns[&pc];
         let next = insn.next_vaddr();
 
         if is_privileged_boot_op(insn.op) {
             return Err(BridgeAuditError::with_addrs(
                 E_BRIDGE_BOOT_REACHABLE_FROM_RUNTIME,
-                format!("privileged boot instruction {:?} reachable in runtime at 0x{pc:x}", insn.op),
+                format!(
+                    "privileged boot instruction {:?} reachable in runtime at 0x{pc:x}",
+                    insn.op
+                ),
                 Some(pc),
                 None,
             ));
@@ -7728,10 +9359,13 @@ fn audit_runtime_semantics(
 
         match insn.op {
             DetailedOp::Nop | DetailedOp::Cli | DetailedOp::Cld | DetailedOp::Fence => {
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
-            DetailedOp::Hlt => {}
+            DetailedOp::Hlt => {
+                verify_active_tx_discharged(st.active_tx, st.cqe_ingress, pc, false)?;
+            }
             DetailedOp::Ret => {
+                verify_active_tx_discharged(st.active_tx, st.cqe_ingress, pc, false)?;
                 let mut parent_stack = call_stack;
                 let Some(ret_pc) = parent_stack.pop() else {
                     return Err(BridgeAuditError::with_addrs(
@@ -7741,14 +9375,33 @@ fn audit_runtime_semantics(
                         None,
                     ));
                 };
-                if let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] {
-                    st.stack_slots.remove(&d);
-                    st.regs[usize::from(REG_RSP)] = SymVal::StackPtr(d + 8);
+                let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] else {
+                    return Err(BridgeAuditError::with_addrs(
+                        E_BRIDGE_UNSAFE_HELPER_RET,
+                        format!("runtime executed ret with untracked rsp at 0x{pc:x}"),
+                        Some(pc),
+                        None,
+                    ));
+                };
+                if st.stack_slots.get(&d) != Some(&SymVal::SavedRetAddr) {
+                    return Err(BridgeAuditError::with_addrs(
+                        E_BRIDGE_UNSAFE_HELPER_RET,
+                        format!(
+                            "runtime ret at 0x{pc:x} does not pop verified SavedRetAddr at stack offset {d}"
+                        ),
+                        Some(pc),
+                        None,
+                    ));
                 }
-                push_succ(&mut states, &mut queue, (parent_stack, ret_pc), st);
+                st.stack_slots.remove(&d);
+                st.regs[usize::from(REG_RSP)] = SymVal::StackPtr(d + 8);
+                // Scrub ALL per-execution status/CQE tokens on helper return so saved status
+                // can NEVER leak into a caller or later transaction!
+                scrub_tx_tokens(&mut st);
+                push_state(&mut states, &mut queue, parent_stack, ret_pc, st);
             }
             DetailedOp::JmpRel { target } => {
-                push_succ(&mut states, &mut queue, (call_stack, target), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, target, st)?;
             }
             DetailedOp::CallRel32 { target } => {
                 if target == env.spec.os_step_vaddr {
@@ -7765,43 +9418,58 @@ fn audit_runtime_semantics(
                             Some(target),
                         ));
                     }
+                    // Verify System V 16-byte pre-call rsp alignment, stack headroom above guard page,
+                    // and strict disjointness of active+root stack frame from world/io/DMA!
+                    verify_root_call_stack_preconditions(&st, env.spec, pc, target)?;
+
                     let event_val = st.regs[usize::from(REG_RDX)];
                     let sub_op_val = st.io_buf_word24;
+                    let is_poll_call =
+                        matches!((event_val, sub_op_val), (SymVal::Const(3), SymVal::Const(2)));
+
+                    // Every prior transaction MUST have been completely discharged on this path
+                    // before entering a new `call os_step`!
+                    verify_active_tx_discharged(st.active_tx, st.cqe_ingress, pc, is_poll_call)?;
+
+                    let tx_id = compute_tx_instance_id(&call_stack, pc);
                     let (ret_sym, new_tx, fresh_tag) = match (event_val, sub_op_val) {
                         (SymVal::Const(3), SymVal::Const(1)) => {
-                            tracker.seen_submit_txs.insert(pc);
+                            verify_submit_dma_prp1_containment(&st, env.spec, pc, target)?;
+                            tracker.seen_submit_instances.insert((tx_id, pc));
                             (
-                                SymVal::SubmitStatus(pc),
+                                SymVal::SubmitStatus(tx_id),
                                 ActiveTx::Submit {
-                                    tx_id: pc,
+                                    tx_site: pc,
+                                    tx_id,
                                     domain: SUB_ALL,
                                     sqe_copied: false,
-                                    doorbell_rung: false,
+                                    doorbell_count: 0,
                                 },
-                                Some(TxTag::Submit(pc)),
+                                Some(TxTag::Submit(tx_id)),
                             )
                         }
                         (SymVal::Const(3), SymVal::Const(2)) => {
-                            if st.cqe_ingress_mask != 0b11 {
+                            if !matches!(st.cqe_ingress, CqeIngressState::Ready { obs_id: _ }) {
                                 return Err(BridgeAuditError::with_addrs(
                                     E_BRIDGE_POLL_TX_VIOLATION,
                                     format!(
-                                        "CQ1 POLL call os_step at 0x{pc:x} missing exact 16-byte CQE ingress copy (mask=0b{:02b})",
-                                        st.cqe_ingress_mask
+                                        "CQ1 POLL call os_step at 0x{pc:x} missing bound 16-byte CQE ingress copy (state={:?})",
+                                        st.cqe_ingress
                                     ),
                                     Some(pc),
                                     Some(target),
                                 ));
                             }
-                            tracker.seen_poll_txs.insert(pc);
+                            tracker.seen_poll_instances.insert((tx_id, pc));
                             (
-                                SymVal::PollStatus(pc),
+                                SymVal::PollStatus(tx_id),
                                 ActiveTx::Poll {
-                                    tx_id: pc,
+                                    tx_site: pc,
+                                    tx_id,
                                     domain: POLL_ALL,
-                                    doorbell_rung: false,
+                                    doorbell_count: 0,
                                 },
-                                Some(TxTag::Poll(pc)),
+                                Some(TxTag::Poll(tx_id)),
                             )
                         }
                         (SymVal::Const(3), SymVal::Const(0)) => {
@@ -7821,28 +9489,61 @@ fn audit_runtime_semantics(
                         _ => (SymVal::Unknown, ActiveTx::None, None),
                     };
 
+                    // Scrub ALL prior tx/CQE tokens across EVERY register AND EVERY stack slot
+                    // before issuing the fresh execution token for THIS call!
+                    scrub_tx_tokens(&mut st);
+
                     // System V ABI: clobber caller-saved regs, preserve callee-saved regs.
                     for r in [REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI, 8, 9, 10, 11] {
                         st.regs[usize::from(r)] = SymVal::Unknown;
                     }
+                    st.dx_port = None;
                     st.regs[usize::from(REG_RAX)] = ret_sym;
                     st.flags = FlagsKind::None;
                     st.io_buf_word24 = SymVal::Unknown;
+                    st.io_buf_word32 = SymVal::Unknown;
+                    st.io_buf_word56 = SymVal::Unknown;
+                    st.io_buf_word64 = SymVal::Unknown;
                     st.io_buf_fresh_from = fresh_tag;
-                    st.cqe_ingress_mask = 0;
+                    st.cqe_ingress = CqeIngressState::None;
                     st.active_tx = new_tx;
-                    push_succ(&mut states, &mut queue, (call_stack, next), st);
+                    push_state(&mut states, &mut queue, call_stack, next, st);
                 } else {
                     // Internal audited non-recursive helper call.
+                    if st.cqe_ingress != CqeIngressState::None {
+                        return Err(BridgeAuditError::with_addrs(
+                            E_BRIDGE_POLL_TX_VIOLATION,
+                            format!(
+                                "intervening helper call to 0x{target:x} at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
+                                st.cqe_ingress
+                            ),
+                            Some(pc),
+                            Some(target),
+                        ));
+                    }
+                    let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] else {
+                        return Err(BridgeAuditError::with_addrs(
+                            E_BRIDGE_UNSAFE_HELPER_RET,
+                            format!("internal helper call at 0x{pc:x} with untracked rsp"),
+                            Some(pc),
+                            Some(target),
+                        ));
+                    };
+                    let new_d = d - 8;
+                    classify_and_apply_runtime_store(
+                        SymVal::StackPtr(new_d),
+                        SymVal::SavedRetAddr,
+                        8,
+                        &mut st,
+                        env.spec,
+                        &mut tracker,
+                        pc,
+                    )?;
                     let mut callee_stack = call_stack;
                     callee_stack.push(next);
-                    if let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] {
-                        let new_d = d - 8;
-                        st.regs[usize::from(REG_RSP)] = SymVal::StackPtr(new_d);
-                        st.stack_slots.insert(new_d, SymVal::SavedRetAddr);
-                    }
+                    st.regs[usize::from(REG_RSP)] = SymVal::StackPtr(new_d);
                     st.flags = FlagsKind::None;
-                    push_succ(&mut states, &mut queue, (callee_stack, target), st);
+                    push_state(&mut states, &mut queue, callee_stack, target, st);
                 }
             }
             DetailedOp::Jcc { cond, target } => {
@@ -7855,26 +9556,29 @@ fn audit_runtime_semantics(
                     (
                         FlagsKind::TestSubmit { tx_id: ftx, width },
                         ActiveTx::Submit {
+                            tx_site,
                             tx_id,
                             domain,
                             sqe_copied,
-                            doorbell_rung,
+                            doorbell_count,
                         },
                     ) if ftx == tx_id => {
                         let (td, fd) = eval_jcc_on_test_submit(cond, width, domain);
                         taken_live = td != 0;
                         fall_live = fd != 0;
                         taken_st.active_tx = ActiveTx::Submit {
+                            tx_site,
                             tx_id,
                             domain: td,
                             sqe_copied,
-                            doorbell_rung,
+                            doorbell_count,
                         };
                         fall_st.active_tx = ActiveTx::Submit {
+                            tx_site,
                             tx_id,
                             domain: fd,
                             sqe_copied,
-                            doorbell_rung,
+                            doorbell_count,
                         };
                     }
                     (
@@ -7884,48 +9588,54 @@ fn audit_runtime_semantics(
                             width,
                         },
                         ActiveTx::Submit {
+                            tx_site,
                             tx_id,
                             domain,
                             sqe_copied,
-                            doorbell_rung,
+                            doorbell_count,
                         },
                     ) if ftx == tx_id => {
                         let (td, fd) = eval_jcc_on_cmp_submit(cond, imm, width, domain);
                         taken_live = td != 0;
                         fall_live = fd != 0;
                         taken_st.active_tx = ActiveTx::Submit {
+                            tx_site,
                             tx_id,
                             domain: td,
                             sqe_copied,
-                            doorbell_rung,
+                            doorbell_count,
                         };
                         fall_st.active_tx = ActiveTx::Submit {
+                            tx_site,
                             tx_id,
                             domain: fd,
                             sqe_copied,
-                            doorbell_rung,
+                            doorbell_count,
                         };
                     }
                     (
                         FlagsKind::TestPoll { tx_id: ftx, width },
                         ActiveTx::Poll {
+                            tx_site,
                             tx_id,
                             domain,
-                            doorbell_rung,
+                            doorbell_count,
                         },
                     ) if ftx == tx_id => {
                         let (td, fd) = eval_jcc_on_test_poll(cond, width, domain);
                         taken_live = td != 0;
                         fall_live = fd != 0;
                         taken_st.active_tx = ActiveTx::Poll {
+                            tx_site,
                             tx_id,
                             domain: td,
-                            doorbell_rung,
+                            doorbell_count,
                         };
                         fall_st.active_tx = ActiveTx::Poll {
+                            tx_site,
                             tx_id,
                             domain: fd,
-                            doorbell_rung,
+                            doorbell_count,
                         };
                     }
                     (
@@ -7935,79 +9645,166 @@ fn audit_runtime_semantics(
                             width,
                         },
                         ActiveTx::Poll {
+                            tx_site,
                             tx_id,
                             domain,
-                            doorbell_rung,
+                            doorbell_count,
                         },
                     ) if ftx == tx_id => {
                         let (td, fd) = eval_jcc_on_cmp_poll(cond, imm, width, domain);
                         taken_live = td != 0;
                         fall_live = fd != 0;
                         taken_st.active_tx = ActiveTx::Poll {
+                            tx_site,
                             tx_id,
                             domain: td,
-                            doorbell_rung,
+                            doorbell_count,
                         };
                         fall_st.active_tx = ActiveTx::Poll {
+                            tx_site,
                             tx_id,
                             domain: fd,
-                            doorbell_rung,
+                            doorbell_count,
                         };
                     }
                     _ => {}
                 }
 
                 if taken_live {
-                    push_succ(&mut states, &mut queue, (call_stack.clone(), target), taken_st);
+                    push_intra_edge(&mut states, &mut queue, pc, call_stack.clone(), target, taken_st)?;
                 }
                 if fall_live {
-                    push_succ(&mut states, &mut queue, (call_stack, next), fall_st);
+                    push_intra_edge(&mut states, &mut queue, pc, call_stack, next, fall_st)?;
                 }
             }
             DetailedOp::LoopRel8 { target } => {
                 st.regs[usize::from(REG_RCX)] = SymVal::Unknown;
-                push_succ(&mut states, &mut queue, (call_stack.clone(), target), st.clone());
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack.clone(), target, st.clone())?;
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
-            DetailedOp::MovRegImm { dst, imm, width } => {
-                st.regs[usize::from(dst)] = if width >= 4 {
-                    let v = if width == 4 { imm & 0xFFFF_FFFF } else { imm };
-                    SymVal::Const(v)
+            DetailedOp::MovRegImm {
+                dst,
+                imm,
+                width,
+                high8,
+            } => {
+                st.regs[usize::from(dst)] = if width == 8 {
+                    SymVal::Const(imm)
+                } else if width == 4 {
+                    SymVal::Const(imm & 0xFFFF_FFFF)
                 } else {
                     SymVal::Unknown
                 };
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                if dst == REG_RDX {
+                    st.dx_port = match (width, high8) {
+                        (8 | 4 | 2, _) => Some((imm & 0xFFFF) as u16),
+                        (1, false) => st
+                            .dx_port
+                            .map(|dx| (dx & 0xFF00) | ((imm & 0xFF) as u16)),
+                        (1, true) => st
+                            .dx_port
+                            .map(|dx| (dx & 0x00FF) | (((imm & 0xFF) as u16) << 8)),
+                        _ => None,
+                    };
+                }
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::MovRegReg { dst, src, width } => {
-                st.regs[usize::from(dst)] = if width >= 4 {
-                    match st.regs[usize::from(src)] {
-                        SymVal::Const(c) if width == 4 => SymVal::Const(c & 0xFFFF_FFFF),
-                        // 32-bit mov preserves small index / status / pointer-offset tokens except full 64-bit status/ptrs
-                        SymVal::SubmitStatus(_) | SymVal::PollStatus(_) if width != 8 => {
-                            SymVal::Unknown
+                let src_val = st.regs[usize::from(src)];
+                st.regs[usize::from(dst)] = if width == 8 {
+                    src_val
+                } else if width == 4 {
+                    match src_val {
+                        SymVal::Const(c) => SymVal::Const(c & 0xFFFF_FFFF),
+                        // Strictly 32-bit ring indices only; ALL 64-bit status/address/auth tokens
+                        // MUST be invalidated on 32-bit narrowing!
+                        SymVal::SubmitNewTail(tx) => SymVal::SubmitNewTail(tx),
+                        SymVal::SubmitOldTailRaw(tx) => SymVal::SubmitOldTailRaw(tx),
+                        SymVal::SubmitSlotScaled { tx_id, factor } => {
+                            SymVal::SubmitSlotScaled { tx_id, factor }
                         }
-                        v => v,
+                        SymVal::PollCqHead(obs_id) => SymVal::PollCqHead(obs_id),
+                        SymVal::PollSlotScaled { obs_id, factor } => {
+                            SymVal::PollSlotScaled { obs_id, factor }
+                        }
+                        SymVal::PollNewHead(tx) => SymVal::PollNewHead(tx),
+                        _ => SymVal::Unknown,
                     }
                 } else {
                     SymVal::Unknown
                 };
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                if dst == REG_RDX {
+                    if src == REG_RDX && width >= 2 {
+                        // `mov dx, dx` / `mov edx, edx` / `mov rdx, rdx` preserves low 16 bits.
+                    } else if width >= 2 {
+                        st.dx_port = match src_val {
+                            SymVal::Const(c) => Some((c & 0xFFFF) as u16),
+                            _ => None,
+                        };
+                    } else {
+                        st.dx_port = None;
+                    }
+                }
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
+            }
+            DetailedOp::MovExtendRegReg {
+                dst,
+                src,
+                dst_width,
+                src_width,
+                extend,
+                src_high8,
+            } => {
+                let src_val = st.regs[usize::from(src)];
+                let extended_const = match src_val {
+                    SymVal::Const(c) => {
+                        let raw = match (src_width, src_high8) {
+                            (1, true) => (c >> 8) & 0xFF,
+                            (1, false) => c & 0xFF,
+                            (2, _) => c & 0xFFFF,
+                            (4, _) => c & 0xFFFF_FFFF,
+                            _ => c,
+                        };
+                        let ext = match extend {
+                            ExtendKind::ZeroExtend => raw,
+                            ExtendKind::SignExtend => match src_width {
+                                1 => (raw as u8 as i8 as i64) as u64,
+                                2 => (raw as u16 as i16 as i64) as u64,
+                                4 => (raw as u32 as i32 as i64) as u64,
+                                _ => raw,
+                            },
+                        };
+                        Some(ext)
+                    }
+                    // NEVER treat narrowing or sign/zero-extending movzx/movsx as a full-64-bit
+                    // status/address/auth token-preserving copy!
+                    _ => None,
+                };
+                st.regs[usize::from(dst)] = match (dst_width, extended_const) {
+                    (8, Some(v)) => SymVal::Const(v),
+                    (4, Some(v)) => SymVal::Const(v & 0xFFFF_FFFF),
+                    _ => SymVal::Unknown,
+                };
+                if dst == REG_RDX {
+                    st.dx_port = extended_const.map(|v| (v & 0xFFFF) as u16);
+                }
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::Lea { dst, mem, width } => {
-                st.regs[usize::from(dst)] = if width >= 4 {
-                    let v = eval_mem_addr_sym(mem, next, &st.regs, env.spec);
-                    if width == 4 {
-                        match v {
-                            SymVal::Const(c) => SymVal::Const(c & 0xFFFF_FFFF),
-                            other => other,
-                        }
-                    } else {
-                        v
+                st.regs[usize::from(dst)] = if width == 8 {
+                    eval_mem_addr_sym(mem, next, &st.regs, env.spec)
+                } else if width == 4 {
+                    match eval_mem_addr_sym(mem, next, &st.regs, env.spec) {
+                        SymVal::Const(c) => SymVal::Const(c & 0xFFFF_FFFF),
+                        _ => SymVal::Unknown,
                     }
                 } else {
                     SymVal::Unknown
                 };
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                if dst == REG_RDX {
+                    sync_dx_port_from_reg(&mut st);
+                }
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::LoadMem {
                 dst,
@@ -8018,7 +9815,10 @@ fn audit_runtime_semantics(
                 let addr_sym = eval_mem_addr_sym(mem, next, &st.regs, env.spec);
                 st.regs[usize::from(dst)] =
                     eval_runtime_load(addr_sym, width, sign_extend, &st, env.spec, pc)?;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                if dst == REG_RDX {
+                    sync_dx_port_from_reg(&mut st);
+                }
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::StoreMemReg { mem, src, width } => {
                 let addr_sym = eval_mem_addr_sym(mem, next, &st.regs, env.spec);
@@ -8032,7 +9832,7 @@ fn audit_runtime_semantics(
                     &mut tracker,
                     pc,
                 )?;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::StoreMemImm { mem, imm, width } => {
                 let addr_sym = eval_mem_addr_sym(mem, next, &st.regs, env.spec);
@@ -8050,10 +9850,20 @@ fn audit_runtime_semantics(
                     &mut tracker,
                     pc,
                 )?;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
-            DetailedOp::AluMemImm { op: _, mem, imm: _, width }
-            | DetailedOp::AluMemReg { op: _, mem, src: _, width }
+            DetailedOp::AluMemImm {
+                op: _,
+                mem,
+                imm: _,
+                width,
+            }
+            | DetailedOp::AluMemReg {
+                op: _,
+                mem,
+                src: _,
+                width,
+            }
             | DetailedOp::IncDecMem { mem, width }
             | DetailedOp::UnaryMem { mem, width } => {
                 let addr_sym = eval_mem_addr_sym(mem, next, &st.regs, env.spec);
@@ -8067,7 +9877,7 @@ fn audit_runtime_semantics(
                     pc,
                 )?;
                 st.flags = FlagsKind::None;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::SetccMem { mem } => {
                 let addr_sym = eval_mem_addr_sym(mem, next, &st.regs, env.spec);
@@ -8080,7 +9890,7 @@ fn audit_runtime_semantics(
                     &mut tracker,
                     pc,
                 )?;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::XchgMemReg { mem, reg, width } => {
                 let addr_sym = eval_mem_addr_sym(mem, next, &st.regs, env.spec);
@@ -8094,7 +9904,10 @@ fn audit_runtime_semantics(
                     pc,
                 )?;
                 st.regs[usize::from(reg)] = SymVal::Unknown;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                if reg == REG_RDX {
+                    st.dx_port = None;
+                }
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::PushReg { src } => {
                 let pushed = st.regs[usize::from(src)];
@@ -8117,7 +9930,7 @@ fn audit_runtime_semantics(
                     pc,
                 )?;
                 st.regs[usize::from(REG_RSP)] = SymVal::StackPtr(new_d);
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::PushImm { imm } => {
                 let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] else {
@@ -8139,7 +9952,7 @@ fn audit_runtime_semantics(
                     pc,
                 )?;
                 st.regs[usize::from(REG_RSP)] = SymVal::StackPtr(new_d);
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::PushMem { mem } => {
                 let src_addr = eval_mem_addr_sym(mem, next, &st.regs, env.spec);
@@ -8163,7 +9976,7 @@ fn audit_runtime_semantics(
                     pc,
                 )?;
                 st.regs[usize::from(REG_RSP)] = SymVal::StackPtr(new_d);
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::PopReg { dst } => {
                 let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] else {
@@ -8174,10 +9987,27 @@ fn audit_runtime_semantics(
                         None,
                     ));
                 };
+                let pop_end = d.saturating_add(8);
+                for (&slot_off, &slot_val) in &st.stack_slots {
+                    let slot_end = slot_off.saturating_add(8);
+                    if d < slot_end && slot_off < pop_end && slot_val == SymVal::SavedRetAddr {
+                        return Err(BridgeAuditError::with_addrs(
+                            E_BRIDGE_UNSAFE_HELPER_RET,
+                            format!(
+                                "runtime pop at 0x{pc:x} pops saved return address slot [{slot_off}..{slot_end})"
+                            ),
+                            Some(pc),
+                            None,
+                        ));
+                    }
+                }
                 let popped = st.stack_slots.remove(&d).unwrap_or(SymVal::Unknown);
                 st.regs[usize::from(REG_RSP)] = SymVal::StackPtr(d + 8);
                 st.regs[usize::from(dst)] = popped;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                if dst == REG_RDX {
+                    sync_dx_port_from_reg(&mut st);
+                }
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::RepMovs { width, rep } => {
                 let rsi_v = st.regs[usize::from(REG_RSI)];
@@ -8185,18 +10015,16 @@ fn audit_runtime_semantics(
                 let rcx_v = st.regs[usize::from(REG_RCX)];
 
                 // Case 1: Frozen exact 64-byte SUBMIT SQE copy (`rcx == 8; rep movsq`)!
-                if width == 8
-                    && rep
-                    && matches!(rdi_v, SymVal::SubmitSqeDstPtr(_))
-                {
+                if width == 8 && rep && matches!(rdi_v, SymVal::SubmitSqeDstPtr(_)) {
                     let SymVal::SubmitSqeDstPtr(dst_tx) = rdi_v else {
                         unreachable!()
                     };
                     let ActiveTx::Submit {
+                        tx_site,
                         tx_id,
                         domain,
                         sqe_copied,
-                        doorbell_rung,
+                        doorbell_count,
                     } = st.active_tx
                     else {
                         return Err(BridgeAuditError::with_addrs(
@@ -8211,58 +10039,97 @@ fn audit_runtime_semantics(
                         || rcx_v != SymVal::Const(8)
                         || domain != SUB_ZERO
                         || sqe_copied
-                        || doorbell_rung
+                        || doorbell_count != 0
+                        || st.cqe_ingress != CqeIngressState::None
                     {
                         return Err(BridgeAuditError::with_addrs(
                             E_BRIDGE_SUBMIT_TX_VIOLATION,
                             format!(
-                                "invalid SUBMIT SQE copy at 0x{pc:x}: rsi={rsi_v:?} rdi={rdi_v:?} rcx={rcx_v:?} domain=0x{domain:02x} sqe_copied={sqe_copied}"
+                                "invalid SUBMIT SQE copy at 0x{pc:x}: rsi={rsi_v:?} rdi={rdi_v:?} rcx={rcx_v:?} domain=0x{domain:02x} sqe_copied={sqe_copied} doorbell_count={doorbell_count}"
                             ),
                             Some(pc),
                             None,
                         ));
                     }
                     st.active_tx = ActiveTx::Submit {
+                        tx_site,
                         tx_id,
                         domain,
                         sqe_copied: true,
-                        doorbell_rung,
+                        doorbell_count,
                     };
                     st.regs[usize::from(REG_RCX)] = SymVal::Const(0);
                     st.regs[usize::from(REG_RSI)] = SymVal::Unknown;
                     st.regs[usize::from(REG_RDI)] = SymVal::Unknown;
-                    push_succ(&mut states, &mut queue, (call_stack, next), st);
+                    push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
                 }
                 // Case 2: Frozen exact 16-byte CQ1 POLL CQE ingress copy (`rcx == 2; rep movsq` OR `movsq; movsq`)!
-                else if width == 8
-                    && rep
-                    && rsi_v == (SymVal::PollCqeSrcPtr { byte_off: 0 })
-                    && rdi_v == (SymVal::PollCqeDstPtr { byte_off: 0 })
-                    && rcx_v == SymVal::Const(2)
+                else if let (
+                    8,
+                    SymVal::PollCqeSrcPtr {
+                        obs_id: src_obs,
+                        byte_off: src_off,
+                    },
+                    SymVal::PollCqeDstPtr {
+                        obs_id: dst_obs,
+                        byte_off: dst_off,
+                    },
+                ) = (width, rsi_v, rdi_v)
                 {
-                    st.cqe_ingress_mask = 0b11;
-                    st.regs[usize::from(REG_RCX)] = SymVal::Const(0);
-                    st.regs[usize::from(REG_RSI)] = SymVal::PollCqeSrcPtr { byte_off: 16 };
-                    st.regs[usize::from(REG_RDI)] = SymVal::PollCqeDstPtr { byte_off: 16 };
-                    push_succ(&mut states, &mut queue, (call_stack, next), st);
-                } else if width == 8
-                    && !rep
-                    && rsi_v == (SymVal::PollCqeSrcPtr { byte_off: 0 })
-                    && rdi_v == (SymVal::PollCqeDstPtr { byte_off: 0 })
-                {
-                    st.cqe_ingress_mask |= 0b01;
-                    st.regs[usize::from(REG_RSI)] = SymVal::PollCqeSrcPtr { byte_off: 8 };
-                    st.regs[usize::from(REG_RDI)] = SymVal::PollCqeDstPtr { byte_off: 8 };
-                    push_succ(&mut states, &mut queue, (call_stack, next), st);
-                } else if width == 8
-                    && !rep
-                    && rsi_v == (SymVal::PollCqeSrcPtr { byte_off: 8 })
-                    && rdi_v == (SymVal::PollCqeDstPtr { byte_off: 8 })
-                {
-                    st.cqe_ingress_mask |= 0b10;
-                    st.regs[usize::from(REG_RSI)] = SymVal::PollCqeSrcPtr { byte_off: 16 };
-                    st.regs[usize::from(REG_RDI)] = SymVal::PollCqeDstPtr { byte_off: 16 };
-                    push_succ(&mut states, &mut queue, (call_stack, next), st);
+                    if src_obs != dst_obs {
+                        return Err(BridgeAuditError::with_addrs(
+                            E_BRIDGE_POLL_TX_VIOLATION,
+                            format!(
+                                "mismatched CQE ingress src/dst cq_head observations at 0x{pc:x} (src=0x{src_obs:x}, dst=0x{dst_obs:x})"
+                            ),
+                            Some(pc),
+                            None,
+                        ));
+                    }
+                    if rep && src_off == 0 && dst_off == 0 && rcx_v == SymVal::Const(2) {
+                        apply_cqe_ingress_copy(&mut st, src_obs, 0b11, pc)?;
+                        st.regs[usize::from(REG_RCX)] = SymVal::Const(0);
+                        st.regs[usize::from(REG_RSI)] = SymVal::PollCqeSrcPtr {
+                            obs_id: src_obs,
+                            byte_off: 16,
+                        };
+                        st.regs[usize::from(REG_RDI)] = SymVal::PollCqeDstPtr {
+                            obs_id: dst_obs,
+                            byte_off: 16,
+                        };
+                        push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
+                    } else if !rep && src_off == 0 && dst_off == 0 {
+                        apply_cqe_ingress_copy(&mut st, src_obs, 0b01, pc)?;
+                        st.regs[usize::from(REG_RSI)] = SymVal::PollCqeSrcPtr {
+                            obs_id: src_obs,
+                            byte_off: 8,
+                        };
+                        st.regs[usize::from(REG_RDI)] = SymVal::PollCqeDstPtr {
+                            obs_id: dst_obs,
+                            byte_off: 8,
+                        };
+                        push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
+                    } else if !rep && src_off == 8 && dst_off == 8 {
+                        apply_cqe_ingress_copy(&mut st, src_obs, 0b10, pc)?;
+                        st.regs[usize::from(REG_RSI)] = SymVal::PollCqeSrcPtr {
+                            obs_id: src_obs,
+                            byte_off: 16,
+                        };
+                        st.regs[usize::from(REG_RDI)] = SymVal::PollCqeDstPtr {
+                            obs_id: dst_obs,
+                            byte_off: 16,
+                        };
+                        push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
+                    } else {
+                        return Err(BridgeAuditError::with_addrs(
+                            E_BRIDGE_POLL_TX_VIOLATION,
+                            format!(
+                                "invalid/duplicate CQE ingress movsq at 0x{pc:x} (rep={rep}, src_off={src_off}, dst_off={dst_off}, rcx={rcx_v:?})"
+                            ),
+                            Some(pc),
+                            None,
+                        ));
+                    }
                 }
                 // Case 3: Bounded copy strictly inside approved writable io_buf or runtime_dma_ranges!
                 else if let SymVal::Const(dst_addr) = rdi_v {
@@ -8308,10 +10175,30 @@ fn audit_runtime_semantics(
                             Some(dst_addr),
                         ));
                     }
+                    if !in_io && st.cqe_ingress != CqeIngressState::None {
+                        return Err(BridgeAuditError::with_addrs(
+                            E_BRIDGE_POLL_TX_VIOLATION,
+                            format!(
+                                "intervening DMA rep movs at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
+                                st.cqe_ingress
+                            ),
+                            Some(pc),
+                            Some(dst_addr),
+                        ));
+                    }
                     if in_io {
                         let rel = dst_addr - env.spec.io_buf_vaddr;
                         if spans_overlap(rel, total_bytes, IO_BUF_SUB_OP_OFFSET, 8) {
                             st.io_buf_word24 = SymVal::Unknown;
+                        }
+                        if spans_overlap(rel, total_bytes, IO_BUF_OPCODE_OFFSET, 8) {
+                            st.io_buf_word32 = SymVal::Unknown;
+                        }
+                        if spans_overlap(rel, total_bytes, IO_BUF_NLB_OFFSET, 8) {
+                            st.io_buf_word56 = SymVal::Unknown;
+                        }
+                        if spans_overlap(rel, total_bytes, IO_BUF_PRP1_OFFSET, 8) {
+                            st.io_buf_word64 = SymVal::Unknown;
                         }
                         if spans_overlap(rel, total_bytes, IO_BUF_POLL_NEW_HEAD_OFFSET, 16) {
                             st.io_buf_fresh_from = None;
@@ -8322,13 +10209,28 @@ fn audit_runtime_semantics(
                     }
                     st.regs[usize::from(REG_RSI)] = SymVal::Unknown;
                     st.regs[usize::from(REG_RDI)] = SymVal::Const(dst_addr.wrapping_add(total_bytes));
-                    push_succ(&mut states, &mut queue, (call_stack, next), st);
+                    push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
                 } else {
-                    // If this was an active SUBMIT transaction trying a malformed SQE copy, report SUBMIT error!
-                    let err_code = if matches!(st.active_tx, ActiveTx::Submit { .. })
-                        && matches!(rsi_v, SymVal::SubmitSqeSrcPtr(_))
+                    let err_code = if matches!(
+                        st.active_tx,
+                        ActiveTx::Submit {
+                            tx_site: _,
+                            tx_id: _,
+                            domain: _,
+                            sqe_copied: _,
+                            doorbell_count: _
+                        }
+                    ) && matches!(rsi_v, SymVal::SubmitSqeSrcPtr(_))
                     {
                         E_BRIDGE_SUBMIT_TX_VIOLATION
+                    } else if matches!(
+                        rdi_v,
+                        SymVal::PollCqeDstPtr {
+                            obs_id: _,
+                            byte_off: _
+                        }
+                    ) {
+                        E_BRIDGE_POLL_TX_VIOLATION
                     } else {
                         E_BRIDGE_FORBIDDEN_RUNTIME_WRITE
                     };
@@ -8348,7 +10250,9 @@ fn audit_runtime_semantics(
                 let SymVal::Const(dst_addr) = rdi_v else {
                     return Err(BridgeAuditError::with_addrs(
                         E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
-                        format!("forbidden runtime rep stos at 0x{pc:x} with non-constant rdi={rdi_v:?}"),
+                        format!(
+                            "forbidden runtime rep stos at 0x{pc:x} with non-constant rdi={rdi_v:?}"
+                        ),
                         Some(pc),
                         None,
                     ));
@@ -8359,7 +10263,9 @@ fn audit_runtime_semantics(
                         _ => {
                             return Err(BridgeAuditError::with_addrs(
                                 E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
-                                format!("forbidden runtime rep stos at 0x{pc:x} with non-constant rcx={rcx_v:?}"),
+                                format!(
+                                    "forbidden runtime rep stos at 0x{pc:x} with non-constant rcx={rcx_v:?}"
+                                ),
                                 Some(pc),
                                 Some(dst_addr),
                             ));
@@ -8393,14 +10299,35 @@ fn audit_runtime_semantics(
                         Some(dst_addr),
                     ));
                 }
+                if !in_io && st.cqe_ingress != CqeIngressState::None {
+                    return Err(BridgeAuditError::with_addrs(
+                        E_BRIDGE_POLL_TX_VIOLATION,
+                        format!(
+                            "intervening DMA rep stos at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
+                            st.cqe_ingress
+                        ),
+                        Some(pc),
+                        Some(dst_addr),
+                    ));
+                }
                 if in_io {
                     let rel = dst_addr - env.spec.io_buf_vaddr;
+                    let fill_sym = if st.regs[usize::from(REG_RAX)] == SymVal::Const(0) {
+                        SymVal::Const(0)
+                    } else {
+                        SymVal::Unknown
+                    };
                     if spans_overlap(rel, total_bytes, IO_BUF_SUB_OP_OFFSET, 8) {
-                        st.io_buf_word24 = if st.regs[usize::from(REG_RAX)] == SymVal::Const(0) {
-                            SymVal::Const(0)
-                        } else {
-                            SymVal::Unknown
-                        };
+                        st.io_buf_word24 = fill_sym;
+                    }
+                    if spans_overlap(rel, total_bytes, IO_BUF_OPCODE_OFFSET, 8) {
+                        st.io_buf_word32 = fill_sym;
+                    }
+                    if spans_overlap(rel, total_bytes, IO_BUF_NLB_OFFSET, 8) {
+                        st.io_buf_word56 = fill_sym;
+                    }
+                    if spans_overlap(rel, total_bytes, IO_BUF_PRP1_OFFSET, 8) {
+                        st.io_buf_word64 = fill_sym;
                     }
                     if spans_overlap(rel, total_bytes, IO_BUF_POLL_NEW_HEAD_OFFSET, 16) {
                         st.io_buf_fresh_from = None;
@@ -8410,21 +10337,39 @@ fn audit_runtime_semantics(
                     st.regs[usize::from(REG_RCX)] = SymVal::Const(0);
                 }
                 st.regs[usize::from(REG_RDI)] = SymVal::Const(dst_addr.wrapping_add(total_bytes));
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
-            DetailedOp::Lods { .. } => {
+            DetailedOp::Lods { width: _, rep: _ } => {
                 st.regs[usize::from(REG_RAX)] = SymVal::Unknown;
                 st.regs[usize::from(REG_RSI)] = SymVal::Unknown;
                 st.regs[usize::from(REG_RCX)] = SymVal::Unknown;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
-            DetailedOp::AluRegImm { op, dst, imm, width } => {
+            DetailedOp::AluRegImm {
+                op,
+                dst,
+                imm,
+                width,
+                high8: _,
+            } => {
                 st.regs[usize::from(dst)] =
                     apply_alu_imm(op, st.regs[usize::from(dst)], imm, width, env.spec);
+                if dst == REG_RDX {
+                    if width >= 4 {
+                        sync_dx_port_from_reg(&mut st);
+                    } else {
+                        st.dx_port = None;
+                    }
+                }
                 st.flags = FlagsKind::None;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
-            DetailedOp::AluRegReg { op, dst, src, width } => {
+            DetailedOp::AluRegReg {
+                op,
+                dst,
+                src,
+                width,
+            } => {
                 st.regs[usize::from(dst)] = apply_alu_reg(
                     op,
                     st.regs[usize::from(dst)],
@@ -8433,10 +10378,22 @@ fn audit_runtime_semantics(
                     width,
                     env.spec,
                 );
+                if dst == REG_RDX {
+                    if width >= 4 {
+                        sync_dx_port_from_reg(&mut st);
+                    } else {
+                        st.dx_port = None;
+                    }
+                }
                 st.flags = FlagsKind::None;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
-            DetailedOp::AluRegMem { op, dst, mem, width } => {
+            DetailedOp::AluRegMem {
+                op,
+                dst,
+                mem,
+                width,
+            } => {
                 let addr_sym = eval_mem_addr_sym(mem, next, &st.regs, env.spec);
                 let rhs = eval_runtime_load(addr_sym, width, false, &st, env.spec, pc)?;
                 st.regs[usize::from(dst)] = apply_alu_reg(
@@ -8447,26 +10404,44 @@ fn audit_runtime_semantics(
                     width,
                     env.spec,
                 );
+                if dst == REG_RDX {
+                    if width >= 4 {
+                        sync_dx_port_from_reg(&mut st);
+                    } else {
+                        st.dx_port = None;
+                    }
+                }
                 st.flags = FlagsKind::None;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::IncDecReg { dst, delta, width } => {
                 let op = if delta >= 0 { AluOp::Add } else { AluOp::Sub };
                 st.regs[usize::from(dst)] =
                     apply_alu_imm(op, st.regs[usize::from(dst)], delta.abs(), width, env.spec);
+                if dst == REG_RDX {
+                    if width >= 4 {
+                        sync_dx_port_from_reg(&mut st);
+                    } else {
+                        st.dx_port = None;
+                    }
+                }
                 st.flags = FlagsKind::None;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::UnaryReg { dst } => {
                 st.regs[usize::from(dst)] = SymVal::Unknown;
+                if dst == REG_RDX {
+                    st.dx_port = None;
+                }
                 st.flags = FlagsKind::None;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::MulDiv => {
                 st.regs[usize::from(REG_RAX)] = SymVal::Unknown;
                 st.regs[usize::from(REG_RDX)] = SymVal::Unknown;
+                st.dx_port = None;
                 st.flags = FlagsKind::None;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::CmpTestRegReg {
                 is_test,
@@ -8499,7 +10474,7 @@ fn audit_runtime_semantics(
                 } else {
                     FlagsKind::None
                 };
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::CmpTestRegImm {
                 is_test,
@@ -8517,126 +10492,167 @@ fn audit_runtime_semantics(
                 } else {
                     FlagsKind::None
                 };
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::CmpTestMem { mem } => {
                 let addr_sym = eval_mem_addr_sym(mem, next, &st.regs, env.spec);
                 let _ = eval_runtime_load(addr_sym, 8, false, &st, env.spec, pc)?;
                 st.flags = FlagsKind::None;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::CmovReg { dst } | DetailedOp::SetccReg { dst } => {
                 st.regs[usize::from(dst)] = SymVal::Unknown;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                if dst == REG_RDX {
+                    st.dx_port = None;
+                }
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::XchgRegReg { a, b } => {
                 st.regs.swap(usize::from(a), usize::from(b));
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                if a == REG_RDX || b == REG_RDX {
+                    sync_dx_port_from_reg(&mut st);
+                }
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::Rdtsc => {
                 st.regs[usize::from(REG_RAX)] = SymVal::Unknown;
                 st.regs[usize::from(REG_RDX)] = SymVal::Unknown;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                st.dx_port = None;
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
-            DetailedOp::PortIn { port_imm, width: _ } => {
-                // Forbid PCI config space reads (0x0CF8/0x0CFC) inside runtime!
-                if port_imm.is_none()
-                    && matches!(
-                        st.regs[usize::from(REG_RDX)],
-                        SymVal::Const(0x0CF8) | SymVal::Const(0x0CFC)
-                    )
-                {
+            DetailedOp::PortIn { port_imm, width } => {
+                if st.cqe_ingress != CqeIngressState::None {
                     return Err(BridgeAuditError::with_addrs(
-                        E_BRIDGE_UNAUTHORIZED_MMIO,
-                        format!("forbidden runtime PCI config port read at 0x{pc:x}"),
+                        E_BRIDGE_POLL_TX_VIOLATION,
+                        format!(
+                            "intervening port input at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
+                            st.cqe_ingress
+                        ),
                         Some(pc),
                         None,
+                    ));
+                }
+                let Some(port) = port_imm.map(u16::from).or(st.dx_port) else {
+                    return Err(BridgeAuditError::with_addrs(
+                        E_BRIDGE_UNAUTHORIZED_MMIO,
+                        format!("runtime port input at 0x{pc:x} uses unknown/unproven DX port"),
+                        Some(pc),
+                        None,
+                    ));
+                };
+                if !is_allowed_runtime_port_in(port, width) {
+                    return Err(BridgeAuditError::with_addrs(
+                        E_BRIDGE_UNAUTHORIZED_MMIO,
+                        format!(
+                            "runtime port input at 0x{pc:x} targets non-allowlisted port 0x{port:04x} (width={width})"
+                        ),
+                        Some(pc),
+                        Some(u64::from(port)),
                     ));
                 }
                 st.regs[usize::from(REG_RAX)] = SymVal::Unknown;
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
-            DetailedOp::PortOut { port_imm, width: _ } => {
-                // Forbid PCI config space writes (0x0CF8/0x0CFC) inside runtime!
-                if port_imm.is_none()
-                    && matches!(
-                        st.regs[usize::from(REG_RDX)],
-                        SymVal::Const(0x0CF8) | SymVal::Const(0x0CFC)
-                    )
-                {
+            DetailedOp::PortOut { port_imm, width } => {
+                if st.cqe_ingress != CqeIngressState::None {
                     return Err(BridgeAuditError::with_addrs(
-                        E_BRIDGE_UNAUTHORIZED_MMIO,
-                        format!("forbidden runtime PCI config port write at 0x{pc:x}"),
+                        E_BRIDGE_POLL_TX_VIOLATION,
+                        format!(
+                            "intervening port output at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
+                            st.cqe_ingress
+                        ),
                         Some(pc),
                         None,
                     ));
                 }
-                push_succ(&mut states, &mut queue, (call_stack, next), st);
+                let Some(port) = port_imm.map(u16::from).or(st.dx_port) else {
+                    return Err(BridgeAuditError::with_addrs(
+                        E_BRIDGE_UNAUTHORIZED_MMIO,
+                        format!("runtime port output at 0x{pc:x} uses unknown/unproven DX port"),
+                        Some(pc),
+                        None,
+                    ));
+                };
+                if !is_allowed_runtime_port_out(port, width) {
+                    return Err(BridgeAuditError::with_addrs(
+                        E_BRIDGE_UNAUTHORIZED_MMIO,
+                        format!(
+                            "runtime port output at 0x{pc:x} targets non-allowlisted port 0x{port:04x} (width={width})"
+                        ),
+                        Some(pc),
+                        Some(u64::from(port)),
+                    ));
+                }
+                push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
             }
             DetailedOp::Sti
             | DetailedOp::Std
             | DetailedOp::Iretq
-            | DetailedOp::FarJmp32To64 { .. }
-            | DetailedOp::MovFromCr { .. }
-            | DetailedOp::MovToCr { .. }
+            | DetailedOp::FarJmp32To64 {
+                target: _,
+                selector: _,
+            }
+            | DetailedOp::MovFromCr { cr: _, dst: _ }
+            | DetailedOp::MovToCr { cr: _, src: _ }
             | DetailedOp::Rdmsr
             | DetailedOp::Wrmsr
-            | DetailedOp::Lgdt { .. }
-            | DetailedOp::Lidt { .. }
-            | DetailedOp::Invlpg { .. }
-            | DetailedOp::MovSreg { .. } => unreachable!(),
+            | DetailedOp::Lgdt { mem: _ }
+            | DetailedOp::Lidt { mem: _ }
+            | DetailedOp::Invlpg { mem: _ }
+            | DetailedOp::MovSreg { src: _ } => unreachable!(),
         }
     }
 
     // Require at least one verified SUBMIT tx and at least one verified POLL tx, and EVERY seen
-    // SUBMIT/POLL call site MUST satisfy its complete frozen transaction contract!
-    if tracker.seen_submit_txs.is_empty() {
+    // per-execution SUBMIT/POLL instance MUST satisfy its complete frozen transaction contract!
+    if tracker.seen_submit_instances.is_empty() {
         return Err(BridgeAuditError::new(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
             "runtime contains zero verified NVMe SUBMIT transactions",
         ));
     }
-    for &tx_id in &tracker.seen_submit_txs {
-        if !tracker.verified_submit_txs.contains(&tx_id) {
+    for &(tx_id, tx_site) in &tracker.seen_submit_instances {
+        if !tracker.verified_submit_instances.contains(&tx_id) {
             return Err(BridgeAuditError::with_addrs(
                 E_BRIDGE_SUBMIT_TX_VIOLATION,
                 format!(
-                    "NVMe SUBMIT call os_step at 0x{tx_id:x} never completes exact rax==0 -> 64B SQE copy -> single SQ1 doorbell transaction"
+                    "NVMe SUBMIT call os_step at 0x{tx_site:x} (instance 0x{tx_id:x}) never completes exact rax==0 -> 64B SQE copy -> single SQ1 doorbell transaction"
                 ),
-                Some(tx_id),
+                Some(tx_site),
                 None,
             ));
         }
     }
 
-    if tracker.seen_poll_txs.is_empty() {
+    if tracker.seen_poll_instances.is_empty() {
         return Err(BridgeAuditError::new(
             E_BRIDGE_POLL_TX_VIOLATION,
             "runtime contains zero verified NVMe CQ1 POLL transactions",
         ));
     }
-    for &tx_id in &tracker.seen_poll_txs {
-        let ack_domain = tracker.poll_doorbell_domains.get(&tx_id).copied().unwrap_or(0);
+    for &(tx_id, tx_site) in &tracker.seen_poll_instances {
+        let ack_domain = tracker.poll_instance_domains.get(&tx_id).copied().unwrap_or(0);
         if ack_domain != POLL_ACK_EXACT {
             return Err(BridgeAuditError::with_addrs(
                 E_BRIDGE_POLL_TX_VIOLATION,
                 format!(
-                    "NVMe CQ1 POLL call os_step at 0x{tx_id:x} rings CQ1 doorbell on status domain=0x{ack_domain:02x}, expected exact 0x{POLL_ACK_EXACT:02x} (BOTH rax==0 AND rax==-96 ONLY!)"
+                    "NVMe CQ1 POLL call os_step at 0x{tx_site:x} (instance 0x{tx_id:x}) rings CQ1 doorbell on status domain=0x{ack_domain:02x}, expected exact 0x{POLL_ACK_EXACT:02x} (BOTH rax==0 AND rax==-96 ONLY!)"
                 ),
-                Some(tx_id),
+                Some(tx_site),
                 None,
             ));
         }
     }
 
     Ok(RuntimeAuditOutcome {
-        verified_submit_tx_count: tracker.verified_submit_txs.len(),
-        verified_poll_tx_count: tracker.seen_poll_txs.len(),
+        verified_submit_tx_count: tracker.verified_submit_sites.len(),
+        verified_poll_tx_count: tracker.verified_poll_sites.len(),
     })
 }
 
 struct ComposedReceiptDigestInput<'a> {
     image_blake3: &'a [u8; 32],
+    image_generation: u64,
     elf_e_entry: u64,
     derived_pm32_boot_range: VaddrRange,
     derived_mode64_entry_vaddr: u64,
@@ -8672,6 +10688,7 @@ struct ComposedReceiptDigestInput<'a> {
 fn compute_composed_nvme_receipt_blake3(inp: ComposedReceiptDigestInput<'_>) -> [u8; 32] {
     let ComposedReceiptDigestInput {
         image_blake3,
+        image_generation,
         elf_e_entry,
         derived_pm32_boot_range,
         derived_mode64_entry_vaddr,
@@ -8708,6 +10725,7 @@ fn compute_composed_nvme_receipt_blake3(inp: ComposedReceiptDigestInput<'_>) -> 
     h.update(COMPOSED_NVME_BRIDGE_RECEIPT_DOMAIN.as_bytes());
     h.update(&[0u8]);
     h.update(image_blake3);
+    h.update(&image_generation.to_le_bytes());
     h.update(&elf_e_entry.to_le_bytes());
     h.update(&derived_pm32_boot_range.start.to_le_bytes());
     h.update(&derived_pm32_boot_range.len.to_le_bytes());
@@ -8764,14 +10782,15 @@ fn compute_composed_nvme_receipt_blake3(inp: ComposedReceiptDigestInput<'_>) -> 
     *h.finalize().as_bytes()
 }
 
-/// Strict Step 2 composed NVMe hardware-bridge auditor.
+/// Strict Step 2 composed NVMe hardware-bridge auditor operating directly on an already-ingested
+/// immutable [`LoaderImage<StaticPvh>`] (preserving its exact single `image_generation()`!).
 ///
 /// Independently verifies EVERY boot, paging/GDT/IDT, one-way boot-to-runtime barrier,
 /// helper `ret` continuation, complete runtime write classification, and frozen NVMe SUBMIT /
 /// CQ1 POLL transaction invariant directly from immutable final-ELF bytes — with **ZERO caller
 /// hints** for PM32 boot bounds, CR3, GDTR, IDTR, or IDT handlers!
-pub fn audit_composed_nvme_bridge(
-    elf_bytes: &[u8],
+pub fn audit_composed_nvme_bridge_for_image(
+    image: &LoaderImage<StaticPvh>,
     spec: &ComposedNvmeBridgeSpec,
 ) -> Result<ComposedNvmeBridgeReceipt, BridgeAuditError> {
     let ComposedNvmeBridgeSpec {
@@ -8800,15 +10819,7 @@ pub fn audit_composed_nvme_bridge(
         state_off_nvme_db_stride,
     } = *spec;
 
-    // Phase 1: Ingest immutable StaticPvh LoaderImage, validate entries, RX coverage & memory layout.
-    let image = LoaderImage::<StaticPvh>::from_bytes(elf_bytes.to_vec(), 1).map_err(|e| {
-        BridgeAuditError::new(
-            E_BRIDGE_INVALID_POLICY,
-            format!("failed to ingest StaticPvh ELF bytes: {e:?}"),
-        )
-    })?;
-
-    let (elf_e_entry, elf_notes) = parse_elf_notes_and_entry(&image)?;
+    let (elf_e_entry, elf_notes) = parse_elf_notes_and_entry(image)?;
     if elf_e_entry != bridge_rx_range.start {
         return Err(BridgeAuditError::with_addrs(
             E_BRIDGE_ENTRY_MISMATCH,
@@ -9199,7 +11210,9 @@ pub fn audit_composed_nvme_bridge(
             ensure_ranges_disjoint(va, la, vb, lb).map_err(|e| {
                 BridgeAuditError::new(
                     E_BRIDGE_OVERLAPPING_REGIONS,
-                    format!("memory region {na} [0x{va:x}..+0x{la:x}) overlaps {nb} [0x{vb:x}..+0x{lb:x}): {e:?}"),
+                    format!(
+                        "memory region {na} [0x{va:x}..+0x{la:x}) overlaps {nb} [0x{vb:x}..+0x{lb:x}): {e:?}"
+                    ),
                 )
             })?;
         }
@@ -9207,7 +11220,7 @@ pub fn audit_composed_nvme_bridge(
 
     // Phase 2: Derive PM32 boot prefix strictly from ELF `e_entry` through first `0xEA` far jump
     //          (ZERO caller hints!) and decode Mode64 remainder.
-    let bridge_bytes = slice_for_rx_range(&image, &bridge_rx)?;
+    let bridge_bytes = slice_for_rx_range(image, &bridge_rx)?;
     let bridge_start = bridge_rx.vaddr();
     let bridge_end = bridge_rx_range.checked_end().ok_or_else(|| {
         BridgeAuditError::new(E_BRIDGE_INVALID_POLICY, "bridge_rx_range end overflow")
@@ -9277,10 +11290,17 @@ pub fn audit_composed_nvme_bridge(
         ));
     }
 
-    // Verify PM32 CR4.PAE, CR3 == pml4_vaddr, EFER.LME|NXE, CR0.PG|WP, LGDT, GDT, and static W^X PTs!
+    // Verify PM32 CR4.PAE, CR3 == pml4_vaddr, EFER.LME|NXE, CR0.PG|WP, static W^X PTs (FIRST!),
+    // and THEN GDTR/GDT physical identity backing (`phys == virt`, `P=1`, `NX=1`, file-backed)!
     let pm32_boot = audit_pm32_boot_prefix(&pm32_insns, spec)?;
-    let derived_gdt_base_vaddr = audit_elf_gdt(&image, pm32_boot.gdtr_vaddr, gdt_idt_range)?;
-    audit_static_wx_page_tables(&image, pm32_boot.cr3_pml4_vaddr, spec)?;
+    audit_static_wx_page_tables(image, pm32_boot.cr3_pml4_vaddr, spec)?;
+    let derived_gdt_base_vaddr = audit_elf_gdt(
+        image,
+        pm32_boot.cr3_pml4_vaddr,
+        page_tables_range,
+        pm32_boot.gdtr_vaddr,
+        gdt_idt_range,
+    )?;
 
     // Phase 3: Linear CFG closure over EVERY decoded bridge instruction!
     let mut intra_succs: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
@@ -9299,7 +11319,9 @@ pub fn audit_composed_nvme_bridge(
         if insn.op == DetailedOp::Iretq {
             return Err(BridgeAuditError::with_addrs(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
-                format!("forbidden iretq instruction at 0x{vaddr:x} (all IDT handlers must be terminal)"),
+                format!(
+                    "forbidden iretq instruction at 0x{vaddr:x} (all IDT handlers must be terminal)"
+                ),
                 Some(vaddr),
                 None,
             ));
@@ -9378,7 +11400,9 @@ pub fn audit_composed_nvme_bridge(
                 if !is_call {
                     return Err(BridgeAuditError::with_addrs(
                         E_BRIDGE_UNAPPROVED_EXIT_TARGET,
-                        format!("bridge must invoke os_step_vaddr 0x{os_step_vaddr:x} via direct call rel32, not jump at 0x{vaddr:x}"),
+                        format!(
+                            "bridge must invoke os_step_vaddr 0x{os_step_vaddr:x} via direct call rel32, not jump at 0x{vaddr:x}"
+                        ),
                         Some(vaddr),
                         Some(target),
                     ));
@@ -9432,9 +11456,10 @@ pub fn audit_composed_nvme_bridge(
         intra_succs.insert(vaddr, succs);
     }
 
-    // Derive Mode64 IDTR + all 32 IDT descriptors & handler vaddrs from ELF bytes (zero caller hints!).
+    // Derive Mode64 IDTR + prove physical identity backing + read all 32 IDT descriptors & handlers!
     let boot_prologue = audit_mode64_boot_prologue_and_idt(
-        &image,
+        image,
+        pm32_boot.cr3_pml4_vaddr,
         &insns,
         &intra_succs,
         derived_mode64_entry_vaddr,
@@ -9536,7 +11561,6 @@ pub fn audit_composed_nvme_bridge(
     // Audit one-shot boot BAR0 MMIO mapper (bounded pool, 2 MiB RW+NX, unreachable from runtime).
     let boot_mmio_mapper_audited = audit_boot_mmio_mapper(&BootMmioAuditInput {
         insns: &insns,
-        intra_succs: &intra_succs,
         internal_call_targets: &internal_call_targets,
         helper_bodies: &helper_bodies,
         boot_top_nodes: &boot_top_nodes,
@@ -9562,15 +11586,27 @@ pub fn audit_composed_nvme_bridge(
         ));
     }
 
+    // Compute per-procedure DFS back-edges for runtime loop + every runtime-reachable helper so
+    // EVERY loop back-edge discharges active transactions and scrubs prior execution tokens!
+    let mut back_edge_roots = vec![runtime_loop_entry_vaddr];
+    for &h in helper_bodies.keys() {
+        if runtime_reachable_all.contains(&h) {
+            back_edge_roots.push(h);
+        }
+    }
+    let runtime_back_edges = compute_dfs_back_edges(back_edge_roots, &intra_succs);
+
     // Phase 5: Complete runtime abstract interpreter (write classification + frozen NVMe SUBMIT/POLL)!
     let runtime_outcome = audit_runtime_semantics(&RuntimeAuditEnv {
         insns: &insns,
+        back_edges: &runtime_back_edges,
         spec,
         runtime_entry_rbp: boot_prologue.runtime_entry_rbp,
     })?;
 
     // Phase 6: Mint sealed ComposedNvmeBridgeReceipt with canonical hardware assumptions ledger!
     let image_blake3 = image.image_blake3();
+    let image_generation = image.image_generation();
     let hardware_assumptions = canonical_composed_nvme_hardware_assumptions();
     let boot_insns = pm32_insns.len() + boot_top_nodes.len();
     let runtime_insns = runtime_reachable_all.len();
@@ -9582,6 +11618,7 @@ pub fn audit_composed_nvme_bridge(
 
     let receipt_blake3 = compute_composed_nvme_receipt_blake3(ComposedReceiptDigestInput {
         image_blake3: &image_blake3,
+        image_generation,
         elf_e_entry,
         derived_pm32_boot_range,
         derived_mode64_entry_vaddr,
@@ -9616,6 +11653,7 @@ pub fn audit_composed_nvme_bridge(
 
     Ok(ComposedNvmeBridgeReceipt {
         image_blake3,
+        image_generation,
         elf_e_entry,
         derived_pm32_boot_range,
         derived_mode64_entry_vaddr,
@@ -9649,6 +11687,25 @@ pub fn audit_composed_nvme_bridge(
         receipt_blake3,
         _sealed: (),
     })
+}
+
+/// Strict Step 2 composed NVMe hardware-bridge auditor from raw ELF bytes.
+///
+/// Ingests an immutable [`LoaderImage<StaticPvh>`] at generation `1` and delegates to
+/// [`audit_composed_nvme_bridge_for_image`]. Callers that already hold a Verus-admitted
+/// `LoaderImage<StaticPvh>` SHOULD call [`audit_composed_nvme_bridge_for_image`] directly to
+/// preserve single-generation binding!
+pub fn audit_composed_nvme_bridge(
+    elf_bytes: &[u8],
+    spec: &ComposedNvmeBridgeSpec,
+) -> Result<ComposedNvmeBridgeReceipt, BridgeAuditError> {
+    let image = LoaderImage::<StaticPvh>::from_bytes(elf_bytes.to_vec(), 1).map_err(|e| {
+        BridgeAuditError::new(
+            E_BRIDGE_INVALID_POLICY,
+            format!("failed to ingest StaticPvh ELF bytes: {e:?}"),
+        )
+    })?;
+    audit_composed_nvme_bridge_for_image(&image, spec)
 }
 
 // ---------------------------------------------------------------------------
@@ -10311,23 +12368,48 @@ mod tests {
         drop_cr0_wp: bool,
         drop_efer_nxe: bool,
         idt_uses_iretq: bool,
+        non_identity_mapped_idt_page: bool,
         mmio_drop_nx: bool,
+        mmio_unused_pool_end_imm: bool,
+        mmio_decoy_bts_other_reg: bool,
         runtime_calls_mmio_mapper: bool,
         direct_call_nonroot: bool,
         submit_jnz_to_nop: bool,
         submit_jnz_to_js: bool,
         submit_test_32bit: bool,
+        submit_movzx_al_status: bool,
+        submit_movsxd_eax_status: bool,
+        submit_movsx_ax_status: bool,
         submit_load_tail_before_check: bool,
+        submit_reuse_saved_status_in_reg_across_call: bool,
+        submit_reuse_saved_status_in_stack_across_call: bool,
+        submit_reuse_saved_status_across_loop: bool,
+        submit_sibling_branch_skips_sq1: bool,
+        submit_unknown_prp1: bool,
+        submit_unaligned_prp1: bool,
+        submit_oob_prp1: bool,
+        submit_nlb_overflows_dma_range: bool,
         poll_ack_on_stale_one: bool,
         poll_skip_neg96: bool,
         poll_skip_cqe_copy: bool,
+        poll_sibling_branch_skips_cq1: bool,
+        poll_intervening_call_after_cqe_copy: bool,
+        poll_intervening_dma_write_after_cqe_copy: bool,
+        poll_double_cqe_copy: bool,
         runtime_write_cap_arena: bool,
         runtime_write_nvme_sq_tail: bool,
         runtime_write_bar0_slot: bool,
         runtime_unauth_mmio_cc: bool,
+        runtime_valid_com1_port_io: bool,
+        runtime_out_unknown_dx: bool,
+        runtime_out_disallowed_port: bool,
+        runtime_out_dh_tamper_to_pci: bool,
         helper_recursive: bool,
         helper_unbalanced_ret: bool,
         helper_overwrite_ret_slot: bool,
+        helper_straddle_ret_slot: bool,
+        misaligned_rsp_at_os_step: bool,
+        insufficient_stack_headroom_at_os_step: bool,
         extra_rx_pad_pages: usize,
     }
 
@@ -10445,6 +12527,12 @@ mod tests {
 
         // 3. Runtime loop entry
         let runtime_loop_entry_vaddr = cur_vaddr(&code);
+        if m.insufficient_stack_headroom_at_os_step {
+            // Allocate 15,104 B (0x3B00, 16B-aligned) on top-level runtime stack so
+            // `rsp - ROOT_PEAK_STACK_BYTES (1536)` overflows into `stack_guard_range`!
+            code.extend_from_slice(&[0x48, 0x81, 0xEC]);
+            code.extend_from_slice(&0x3B00u32.to_le_bytes());
+        }
         let rt_call_exec_pos = code.len();
         code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call fn_nvme_exec_io
 
@@ -10478,30 +12566,75 @@ mod tests {
             code.extend_from_slice(&[0x48, 0x8B, 0x45, state_off_bar0 as u8]);
             code.extend_from_slice(&[0xC7, 0x40, 0x14, 0, 0, 0, 0]);
         }
+        if m.runtime_valid_com1_port_io {
+            // Valid COM1 THRE check + TX byte: mov dx, 0x03FD; in al, dx; mov dl, 0xF8; out dx, al
+            code.extend_from_slice(&[0x66, 0xBA, 0xFD, 0x03, 0xEC, 0xB2, 0xF8, 0xEE]);
+        }
+        if m.runtime_out_unknown_dx {
+            // Clear RDX to unknown (via rdtsc) then `out dx, al` -> MUST FAIL CLOSED!
+            code.extend_from_slice(&[0x0F, 0x31, 0xEE]);
+        }
+        if m.runtime_out_disallowed_port {
+            // mov dx, 0x0CF8; out dx, al -> MUST FAIL CLOSED!
+            code.extend_from_slice(&[0x66, 0xBA, 0xF8, 0x0C, 0xEE]);
+        }
+        if m.runtime_out_dh_tamper_to_pci {
+            // mov dx, 0x03F8; mov dh, 0x0C; out dx, al (DX becomes 0x0CF8!) -> MUST FAIL CLOSED!
+            code.extend_from_slice(&[0x66, 0xBA, 0xF8, 0x03, 0xB6, 0x0C, 0xEE]);
+        }
         // Clean runtime exit -> jmp poweroff (patched below)
         let rt_jmp_poweroff_pos = code.len();
         code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
 
         // 4. Boot-only one-shot BAR0 MMIO mapper helper `map_mmio_2m`
         let fn_map_mmio_vaddr = cur_vaddr(&code);
+        let mmio_pt_pool_end = mmio_pt_pool_vaddr + 4 * PAGE_SIZE;
         code.extend_from_slice(&[0x41, 0xB8]); // mov r8d, pml4
         code.extend_from_slice(&(pml4_vaddr as u32).to_le_bytes());
         code.extend_from_slice(&[0x48, 0x8B, 0x4D, state_off_mmio_next as u8]); // mov rcx, [rbp + 0]
+        let mut jae_oom_pos: Option<usize> = None;
+        if m.mmio_unused_pool_end_imm {
+            // Decoy immediate `mov r10d, mmio_pt_pool_end` without checking `rcx < pool_end`!
+            code.extend_from_slice(&[0x41, 0xBA]);
+            code.extend_from_slice(&(mmio_pt_pool_end as u32).to_le_bytes());
+        } else {
+            code.extend_from_slice(&[0x48, 0x81, 0xF9]); // cmp rcx, mmio_pt_pool_end
+            code.extend_from_slice(&(mmio_pt_pool_end as u32).to_le_bytes());
+            jae_oom_pos = Some(code.len());
+            code.extend_from_slice(&[0x73, 0x00]); // jae oom
+        }
         code.extend_from_slice(&[0x81, 0x45, state_off_mmio_next as u8]); // add dword ptr [rbp + 0], 0x1000
         code.extend_from_slice(&0x1000u32.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x83, 0xC9, 0x03]); // or rcx, 3 (P | RW)
+        code.extend_from_slice(&[0x49, 0x89, 0x08]); // mov [r8], rcx (bounded intermediate PT!)
         code.extend_from_slice(&[0x0C, 0x9B]); // or al, 0x9b (P | RW | PWT | PCD | PS_2M)
         if m.mmio_drop_nx {
             code.extend_from_slice(&[0x90, 0x90, 0x90, 0x90, 0x90]); // 5x nop instead of bts rax, 63!
+        } else if m.mmio_decoy_bts_other_reg {
+            // Decoy `bts r11, 63` leaving stored `rax` without NX bit!
+            code.extend_from_slice(&[0x49, 0x0F, 0xBA, 0xEB, 63]);
         } else {
             code.extend_from_slice(&[0x48, 0x0F, 0xBA, 0xE8, 63]); // bts rax, 63 (PTE_NX!)
         }
         code.extend_from_slice(&[0x49, 0x89, 0x00]); // mov [r8], rax
         code.extend_from_slice(&[0x0F, 0x20, 0xD8, 0x0F, 0x22, 0xD8]); // mov rax, cr3; mov cr3, rax
         code.push(0xC3); // ret
+        if let Some(p) = jae_oom_pos {
+            let oom_pos = code.len();
+            code[p + 1] = ((oom_pos - (p + 2)) as i8) as u8;
+            code.extend_from_slice(&[0xFA, 0xF4, 0xEB, 0xFC]); // cli; hlt; jmp -4
+        }
+
+        // Tiny no-op helper for testing intervening calls after CQE ingress copy.
+        let fn_noop_helper_vaddr = cur_vaddr(&code);
+        code.push(0xC3); // ret
 
         // 5. Runtime NVMe helper `fn_nvme_exec_io` (frozen SUBMIT + frozen CQ1 POLL!)
         let fn_nvme_exec_vaddr = cur_vaddr(&code);
-        code.push(0x53); // push rbx
+        code.push(0x53); // push rbx (aligns rsp to 0 mod 16 before `call os_step`!)
+        if m.misaligned_rsp_at_os_step {
+            code.push(0x50); // extra push rax -> rsp % 16 == 8 (MISALIGNED!)
+        }
         if m.helper_recursive {
             let p = cur_vaddr(&code);
             emit_call_rel32(&mut code, p, fn_nvme_exec_vaddr);
@@ -10510,6 +12643,10 @@ mod tests {
             // mov qword ptr [rsp + 8], rax  (overwrites return slot above saved rbx!)
             code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x08]);
         }
+        if m.helper_straddle_ret_slot {
+            // mov qword ptr [rsp + 4], rax (spans [+4..+12), straddling [+8..+16) return slot!)
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x04]);
+        }
 
         // --- SUBMIT TX ---
         code.push(0xBF); // mov edi, os_world_vaddr
@@ -10517,16 +12654,175 @@ mod tests {
         code.push(0xBE); // mov esi, io_buf_vaddr
         code.extend_from_slice(&(io_buf_vaddr as u32).to_le_bytes());
         code.extend_from_slice(&[0xBA, 3, 0, 0, 0]); // mov edx, 3 (EVENT_NVME)
-        // mov qword ptr [rsi + 24], 1 (SUBMIT)
-        code.extend_from_slice(&[0x48, 0xC7, 0x46, 24, 1, 0, 0, 0]);
+        // Populate SUBMIT mailbox: io[24]=1 (SUBMIT), io[32]=1 (WRITE), io[56]=nlb, io[64]=prp1
+        code.extend_from_slice(&[0x48, 0xC7, 0x46, 24, 1, 0, 0, 0]); // io[24] = 1 (SUBMIT)
+        code.extend_from_slice(&[0x48, 0xC7, 0x46, 32, 1, 0, 0, 0]); // io[32] = 1 (WRITE)
+        let nlb_val: u32 = if m.submit_nlb_overflows_dma_range { 2 } else { 1 };
+        code.extend_from_slice(&[0x48, 0xC7, 0x46, 56]);
+        code.extend_from_slice(&nlb_val.to_le_bytes());
+        if !m.submit_unknown_prp1 {
+            let prp1_val: u64 = if m.submit_unaligned_prp1 {
+                runtime_dma_vaddr + 64
+            } else if m.submit_oob_prp1 {
+                os_world_vaddr
+            } else {
+                runtime_dma_vaddr
+            };
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 64]);
+            code.extend_from_slice(&(prp1_val as u32).to_le_bytes());
+        }
         let call_sub_vaddr = cur_vaddr(&code);
         emit_call_rel32(&mut code, call_sub_vaddr, os_step_vaddr);
+
+        if m.submit_reuse_saved_status_in_reg_across_call {
+            // Save SubmitStatus in callee-saved r12, invoke another `call os_step(event=0)`, then test r12!
+            // First discharge? No: even if first call wasn't discharged or was a benign event=0 call:
+            // Do a fresh event=0 call first so saved r12 is from BEFORE a second SUBMIT!
+            // Actually: test saving SubmitStatus across a SECOND SUBMIT call (first SUBMIT is checked & skipped on nz?
+            // Wait: if we do `mov r12, rax`, then do `call os_step(event=3, sub_op=1)` again, `r12` from call #1 MUST be scrubbed!
+            // Even cleaner: check `rax == 0` -> jump over or just:
+            // 1. Call os_step(SUBMIT) #1 -> test rax, rax; jnz skip1 -> copy SQE + ring SQ1 (valid!)
+            // 2. Save r12 = rax (still holds SubmitStatus #1 on the rax==0 path!)
+            // 3. Call os_step(SUBMIT) #2 -> test r12, r12 (stale saved token!) -> MUST FAIL CLOSED!
+            code.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax (save SubmitStatus #1)
+            // Discharge SUBMIT #1 cleanly on rax == 0 so call #2 is reached legally!
+            code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+            let jnz_dis1 = code.len();
+            code.extend_from_slice(&[0x75, 0x00]); // jnz after_dis1
+            code.push(0xBE);
+            code.extend_from_slice(&(io_buf_vaddr as u32).to_le_bytes());
+            code.extend_from_slice(&[0x8B, 0x5E, 112]); // mov ebx, [rsi + 112]
+            code.extend_from_slice(&[0x89, 0xD8, 0x83, 0xE8, 1, 0x83, 0xE0, 15, 0xC1, 0xE0, 6]);
+            code.extend_from_slice(&[0x48, 0x8D, 0xB0]);
+            code.extend_from_slice(&((os_world_vaddr + NVME_SQE_RING_OFFSET) as u32).to_le_bytes());
+            code.extend_from_slice(&[0x48, 0x8D, 0xB8]);
+            code.extend_from_slice(&(nvme_iosq_vaddr as u32).to_le_bytes());
+            code.extend_from_slice(&[0xB9, 8, 0, 0, 0, 0xF3, 0x48, 0xA5]);
+            code.extend_from_slice(&[0x48, 0x8B, 0x55, state_off_bar0 as u8]);
+            code.extend_from_slice(&[0x48, 0x8B, 0x4D, state_off_db_stride as u8]);
+            code.extend_from_slice(&[0x48, 0x8D, 0x94, 0x4A]);
+            code.extend_from_slice(&0x1000u32.to_le_bytes());
+            code.extend_from_slice(&[0x89, 0x1A]); // mov [rdx], ebx
+            let after_dis1 = code.len();
+            code[jnz_dis1 + 1] = ((after_dis1 - (jnz_dis1 + 2)) as i8) as u8;
+            // Now invoke SUBMIT #2, and try to test stale `r12` instead of fresh `rax`!
+            code.push(0xBF);
+            code.extend_from_slice(&(os_world_vaddr as u32).to_le_bytes());
+            code.push(0xBE);
+            code.extend_from_slice(&(io_buf_vaddr as u32).to_le_bytes());
+            code.extend_from_slice(&[0xBA, 3, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 24, 1, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 32, 1, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 56, 1, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 64]);
+            code.extend_from_slice(&(runtime_dma_vaddr as u32).to_le_bytes());
+            let call_sub2 = cur_vaddr(&code);
+            emit_call_rel32(&mut code, call_sub2, os_step_vaddr);
+            code.extend_from_slice(&[0x4C, 0x89, 0xE0]); // mov rax, r12 (stale saved status!)
+        }
+
+        if m.submit_reuse_saved_status_in_stack_across_call {
+            // Spill SubmitStatus #1 on stack (`sub rsp, 16; mov [rsp], rax`), discharge #1, call SUBMIT #2, reload from stack!
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 16]); // sub rsp, 16 (keeps 16B align)
+            code.extend_from_slice(&[0x48, 0x89, 0x04, 0x24]); // mov [rsp], rax
+            code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+            let jnz_dis1 = code.len();
+            code.extend_from_slice(&[0x75, 0x00]); // jnz after_dis1
+            code.push(0xBE);
+            code.extend_from_slice(&(io_buf_vaddr as u32).to_le_bytes());
+            code.extend_from_slice(&[0x8B, 0x5E, 112]);
+            code.extend_from_slice(&[0x89, 0xD8, 0x83, 0xE8, 1, 0x83, 0xE0, 15, 0xC1, 0xE0, 6]);
+            code.extend_from_slice(&[0x48, 0x8D, 0xB0]);
+            code.extend_from_slice(&((os_world_vaddr + NVME_SQE_RING_OFFSET) as u32).to_le_bytes());
+            code.extend_from_slice(&[0x48, 0x8D, 0xB8]);
+            code.extend_from_slice(&(nvme_iosq_vaddr as u32).to_le_bytes());
+            code.extend_from_slice(&[0xB9, 8, 0, 0, 0, 0xF3, 0x48, 0xA5]);
+            code.extend_from_slice(&[0x48, 0x8B, 0x55, state_off_bar0 as u8]);
+            code.extend_from_slice(&[0x48, 0x8B, 0x4D, state_off_db_stride as u8]);
+            code.extend_from_slice(&[0x48, 0x8D, 0x94, 0x4A]);
+            code.extend_from_slice(&0x1000u32.to_le_bytes());
+            code.extend_from_slice(&[0x89, 0x1A]);
+            let after_dis1 = code.len();
+            code[jnz_dis1 + 1] = ((after_dis1 - (jnz_dis1 + 2)) as i8) as u8;
+            // SUBMIT #2
+            code.push(0xBF);
+            code.extend_from_slice(&(os_world_vaddr as u32).to_le_bytes());
+            code.push(0xBE);
+            code.extend_from_slice(&(io_buf_vaddr as u32).to_le_bytes());
+            code.extend_from_slice(&[0xBA, 3, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 24, 1, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 32, 1, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 56, 1, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 64]);
+            code.extend_from_slice(&(runtime_dma_vaddr as u32).to_le_bytes());
+            let call_sub2 = cur_vaddr(&code);
+            emit_call_rel32(&mut code, call_sub2, os_step_vaddr);
+            code.extend_from_slice(&[0x48, 0x8B, 0x04, 0x24]); // mov rax, [rsp] (stale stack token!)
+            code.extend_from_slice(&[0x48, 0x83, 0xC4, 16]); // add rsp, 16
+        }
+
+        if m.submit_reuse_saved_status_across_loop {
+            // Save SubmitStatus in r12, discharge SUBMIT #1 cleanly, spin through a loop back-edge,
+            // then try to test r12 instead of fresh rax on SUBMIT #2!
+            code.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
+            code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+            let jnz_dis1 = code.len();
+            code.extend_from_slice(&[0x75, 0x00]); // jnz after_dis1
+            code.push(0xBE);
+            code.extend_from_slice(&(io_buf_vaddr as u32).to_le_bytes());
+            code.extend_from_slice(&[0x8B, 0x5E, 112]);
+            code.extend_from_slice(&[0x89, 0xD8, 0x83, 0xE8, 1, 0x83, 0xE0, 15, 0xC1, 0xE0, 6]);
+            code.extend_from_slice(&[0x48, 0x8D, 0xB0]);
+            code.extend_from_slice(&((os_world_vaddr + NVME_SQE_RING_OFFSET) as u32).to_le_bytes());
+            code.extend_from_slice(&[0x48, 0x8D, 0xB8]);
+            code.extend_from_slice(&(nvme_iosq_vaddr as u32).to_le_bytes());
+            code.extend_from_slice(&[0xB9, 8, 0, 0, 0, 0xF3, 0x48, 0xA5]);
+            code.extend_from_slice(&[0x48, 0x8B, 0x55, state_off_bar0 as u8]);
+            code.extend_from_slice(&[0x48, 0x8B, 0x4D, state_off_db_stride as u8]);
+            code.extend_from_slice(&[0x48, 0x8D, 0x94, 0x4A]);
+            code.extend_from_slice(&0x1000u32.to_le_bytes());
+            code.extend_from_slice(&[0x89, 0x1A]);
+            let after_dis1 = code.len();
+            code[jnz_dis1 + 1] = ((after_dis1 - (jnz_dis1 + 2)) as i8) as u8;
+            // Loop back-edge (`spin: dec r13; jnz spin`) scrubs r12!
+            let spin_pos = code.len();
+            code.extend_from_slice(&[0x49, 0xFF, 0xCD]); // dec r13
+            let rel_spin = (spin_pos as isize - (code.len() as isize + 2)) as i8;
+            code.extend_from_slice(&[0x75, rel_spin as u8]); // jnz spin
+            // SUBMIT #2 then overwrite rax with stale r12!
+            code.push(0xBF);
+            code.extend_from_slice(&(os_world_vaddr as u32).to_le_bytes());
+            code.push(0xBE);
+            code.extend_from_slice(&(io_buf_vaddr as u32).to_le_bytes());
+            code.extend_from_slice(&[0xBA, 3, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 24, 1, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 32, 1, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 56, 1, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xC7, 0x46, 64]);
+            code.extend_from_slice(&(runtime_dma_vaddr as u32).to_le_bytes());
+            let call_sub2 = cur_vaddr(&code);
+            emit_call_rel32(&mut code, call_sub2, os_step_vaddr);
+            code.extend_from_slice(&[0x4C, 0x89, 0xE0]); // mov rax, r12
+        }
 
         if m.submit_load_tail_before_check {
             // Load new_tail BEFORE checking rax == 0!
             code.push(0xBE); // mov esi, io_buf_vaddr
             code.extend_from_slice(&(io_buf_vaddr as u32).to_le_bytes());
             code.extend_from_slice(&[0x8B, 0x5E, 112]); // mov ebx, [rsi + 112]
+        }
+
+        if m.submit_movzx_al_status {
+            // Narrowing zero-extension `movzx rax, al` MUST invalidate 64-bit SubmitStatus token!
+            code.extend_from_slice(&[0x48, 0x0F, 0xB6, 0xC0]);
+        }
+        if m.submit_movsxd_eax_status {
+            // Sign-extension `movsxd rax, eax` MUST invalidate 64-bit SubmitStatus token!
+            code.extend_from_slice(&[0x48, 0x63, 0xC0]);
+        }
+        if m.submit_movsx_ax_status {
+            // Sign-extension `movsx rax, ax` MUST invalidate 64-bit SubmitStatus token!
+            code.extend_from_slice(&[0x48, 0x0F, 0xBF, 0xC0]);
         }
 
         if m.submit_test_32bit {
@@ -10542,6 +12838,14 @@ mod tests {
             code.extend_from_slice(&[0x78, 0x00]); // js rel8 (FORBIDDEN!)
         } else {
             code.extend_from_slice(&[0x75, 0x00]); // jnz rel8 (patched to skip_submit)
+        }
+
+        let mut jz_skip_sq1_sibling_pos: Option<usize> = None;
+        if m.submit_sibling_branch_skips_sq1 {
+            // Feasible sibling branch on `rax == 0` that skips SQ1 doorbell while other branch rings it!
+            code.extend_from_slice(&[0x4D, 0x85, 0xE4]); // test r12, r12
+            jz_skip_sq1_sibling_pos = Some(code.len());
+            code.extend_from_slice(&[0x74, 0x00]); // jz skip_submit
         }
 
         // Strictly on rax == 0:
@@ -10574,6 +12878,10 @@ mod tests {
             let rel = (skip_submit_pos - (jnz_submit_pos + 2)) as i8;
             code[jnz_submit_pos + 1] = rel as u8;
         }
+        if let Some(p) = jz_skip_sq1_sibling_pos {
+            let rel = (skip_submit_pos - (p + 2)) as i8;
+            code[p + 1] = rel as u8;
+        }
 
         // --- CQ1 POLL & ACK TX ---
         let poll_loop_pos = code.len();
@@ -10593,6 +12901,20 @@ mod tests {
             code.extend_from_slice(&((os_world_vaddr + NVME_CQE_RING_OFFSET) as u32).to_le_bytes());
             // movsq; movsq (exact 16B CQE ingress copy!)
             code.extend_from_slice(&[0x48, 0xA5, 0x48, 0xA5]);
+            if m.poll_double_cqe_copy {
+                // Repeat a third movsq after 16B copy already finished -> MUST FAIL CLOSED!
+                code.extend_from_slice(&[0x48, 0xA5]);
+            }
+            if m.poll_intervening_call_after_cqe_copy {
+                let p = cur_vaddr(&code);
+                emit_call_rel32(&mut code, p, fn_noop_helper_vaddr);
+            }
+            if m.poll_intervening_dma_write_after_cqe_copy {
+                // Write to runtime_dma_vaddr between CQE copy and POLL -> MUST FAIL CLOSED!
+                code.push(0xB8);
+                code.extend_from_slice(&(runtime_dma_vaddr as u32).to_le_bytes());
+                code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]);
+            }
         }
 
         code.push(0xBF); // mov edi, os_world_vaddr
@@ -10654,6 +12976,13 @@ mod tests {
         if let Some(p) = je_one_ack_pos {
             code[p + 1] = ((ack_cq1_pos - (p + 2)) as i8) as u8;
         }
+        let mut jz_skip_cq1_sibling_pos: Option<usize> = None;
+        if m.poll_sibling_branch_skips_cq1 {
+            // Feasible sibling branch on ack path that skips CQ1 doorbell while other rings it!
+            code.extend_from_slice(&[0x4D, 0x85, 0xE4]); // test r12, r12
+            jz_skip_cq1_sibling_pos = Some(code.len());
+            code.extend_from_slice(&[0x74, 0x00]); // jz poll_done
+        }
         // Load [io_buf + 104], write [bar0 + 0x1000 + 3*db_stride] ONCE!
         code.push(0xBE); // mov esi, io_buf_vaddr
         code.extend_from_slice(&(io_buf_vaddr as u32).to_le_bytes());
@@ -10667,7 +12996,13 @@ mod tests {
 
         let poll_done_pos = code.len();
         code[jmp_done_pos + 1] = ((poll_done_pos - (jmp_done_pos + 2)) as i8) as u8;
+        if let Some(p) = jz_skip_cq1_sibling_pos {
+            code[p + 1] = ((poll_done_pos - (p + 2)) as i8) as u8;
+        }
 
+        if m.misaligned_rsp_at_os_step {
+            code.push(0x58); // pop rax (balances stack for helper audit so misalignment test hits os_step!)
+        }
         if !m.helper_unbalanced_ret {
             code.push(0x5B); // pop rbx
         }
@@ -10781,6 +13116,13 @@ mod tests {
             } else if page_va < rw_base {
                 // Strictly RX: P=1, RW=0, NX=0
                 write_rw_u64(&mut elf, pt_vaddr + (p_idx as u64) * 8, page_va | PTE_PRESENT_BIT);
+            } else if page_va == gdt_idt_page && m.non_identity_mapped_idt_page {
+                // Non-identity physical backing (`paddr != page_va`) on GDT/IDT page -> MUST FAIL CLOSED!
+                write_rw_u64(
+                    &mut elf,
+                    pt_vaddr + (p_idx as u64) * 8,
+                    (page_va + PAGE_SIZE) | PTE_PRESENT_BIT | PTE_WRITABLE_BIT | PTE_NX_BIT,
+                );
             } else {
                 // Strictly RW+NX: P=1, RW=1, NX=1
                 write_rw_u64(
@@ -11238,5 +13580,362 @@ mod tests {
                 .code,
             E_BRIDGE_UNSAFE_HELPER_RET
         );
+    }
+
+    #[test]
+    fn step2_astra62_blocker2_decoder_movzx_movsx_and_port_io_allowlist() {
+        // Positive: allowlisted COM1 8-bit port I/O (`0x03FD` in, `0x03F8` out via `mov dl, 0xF8`) passes!
+        let fx_ok = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            runtime_valid_com1_port_io: true,
+            ..Default::default()
+        });
+        audit_composed_nvme_bridge(&fx_ok.elf_bytes, &fx_ok.spec)
+            .expect("allowlisted COM1 port I/O must pass");
+
+        // Blocker #2a: `movzx rax, al`, `movsxd rax, eax`, and `movsx rax, ax` MUST invalidate 64-bit SubmitStatus!
+        for (name, mut_cfg) in [
+            (
+                "movzx rax, al",
+                ComposedBridgeMutation {
+                    submit_movzx_al_status: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "movsxd rax, eax",
+                ComposedBridgeMutation {
+                    submit_movsxd_eax_status: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "movsx rax, ax",
+                ComposedBridgeMutation {
+                    submit_movsx_ax_status: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let fx = build_composed_nvme_test_fixture(mut_cfg);
+            assert_eq!(
+                audit_composed_nvme_bridge(&fx.elf_bytes, &fx.spec)
+                    .expect_err(&format!("{name} must NOT preserve 64-bit SubmitStatus token"))
+                    .code,
+                E_BRIDGE_SUBMIT_TX_VIOLATION
+            );
+        }
+
+        // Blocker #2b: `out dx, al` with unknown DX, disallowed port `0x0CF8`, or `mov dh, 0x0C` tamper -> FAIL CLOSED!
+        for (name, mut_cfg) in [
+            (
+                "unknown dx",
+                ComposedBridgeMutation {
+                    runtime_out_unknown_dx: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "disallowed port 0x0CF8",
+                ComposedBridgeMutation {
+                    runtime_out_disallowed_port: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "mov dh tamper to 0x0CF8",
+                ComposedBridgeMutation {
+                    runtime_out_dh_tamper_to_pci: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let fx = build_composed_nvme_test_fixture(mut_cfg);
+            assert_eq!(
+                audit_composed_nvme_bridge(&fx.elf_bytes, &fx.spec)
+                    .expect_err(&format!("port output with {name} must fail closed"))
+                    .code,
+                E_BRIDGE_UNAUTHORIZED_MMIO
+            );
+        }
+    }
+
+    #[test]
+    fn step2_astra62_blocker3_per_exec_tokens_per_path_notify_and_bound_cqe() {
+        // Blocker #3a: saved SubmitStatus in callee-saved reg OR stack slot across second call cannot unlock SQ1!
+        let fx_reg = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            submit_reuse_saved_status_in_reg_across_call: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            audit_composed_nvme_bridge(&fx_reg.elf_bytes, &fx_reg.spec)
+                .expect_err("saved SubmitStatus in reg across second call must fail")
+                .code,
+            E_BRIDGE_SUBMIT_TX_VIOLATION
+        );
+
+        let fx_stk = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            submit_reuse_saved_status_in_stack_across_call: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            audit_composed_nvme_bridge(&fx_stk.elf_bytes, &fx_stk.spec)
+                .expect_err("saved SubmitStatus in stack slot across second call must fail")
+                .code,
+            E_BRIDGE_SUBMIT_TX_VIOLATION
+        );
+
+        let fx_loop = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            submit_reuse_saved_status_across_loop: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            audit_composed_nvme_bridge(&fx_loop.elf_bytes, &fx_loop.spec)
+                .expect_err("saved SubmitStatus across loop back-edge must fail")
+                .code,
+            E_BRIDGE_SUBMIT_TX_VIOLATION
+        );
+
+        // Blocker #3b: sibling branch skipping SQ1 on `rax == 0` or skipping CQ1 on ack status -> FAIL CLOSED!
+        let fx_sub_skip = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            submit_sibling_branch_skips_sq1: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            audit_composed_nvme_bridge(&fx_sub_skip.elf_bytes, &fx_sub_skip.spec)
+                .expect_err("sibling branch skipping SQ1 on rax==0 must fail")
+                .code,
+            E_BRIDGE_SUBMIT_TX_VIOLATION
+        );
+
+        let fx_poll_skip = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            poll_sibling_branch_skips_cq1: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            audit_composed_nvme_bridge(&fx_poll_skip.elf_bytes, &fx_poll_skip.spec)
+                .expect_err("sibling branch skipping CQ1 on ack status must fail")
+                .code,
+            E_BRIDGE_POLL_TX_VIOLATION
+        );
+
+        // Blocker #3c: intervening call, intervening DMA write, or extra/double CQE copy -> FAIL CLOSED!
+        for (name, mut_cfg) in [
+            (
+                "intervening helper call after CQE copy",
+                ComposedBridgeMutation {
+                    poll_intervening_call_after_cqe_copy: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "intervening DMA write after CQE copy",
+                ComposedBridgeMutation {
+                    poll_intervening_dma_write_after_cqe_copy: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "double/extra CQE copy",
+                ComposedBridgeMutation {
+                    poll_double_cqe_copy: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let fx = build_composed_nvme_test_fixture(mut_cfg);
+            assert_eq!(
+                audit_composed_nvme_bridge(&fx.elf_bytes, &fx.spec)
+                    .expect_err(&format!("{name} must fail closed"))
+                    .code,
+                E_BRIDGE_POLL_TX_VIOLATION
+            );
+        }
+    }
+
+    #[test]
+    fn step2_astra62_blocker4_idt_identity_backing_and_mmio_mapper_dataflow() {
+        // Blocker #4B: non-identity-mapped GDT/IDT page rejected BEFORE reading descriptors!
+        let fx_idt = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            non_identity_mapped_idt_page: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            audit_composed_nvme_bridge(&fx_idt.elf_bytes, &fx_idt.spec)
+                .expect_err("non-identity-mapped IDT page must fail closed")
+                .code,
+            E_BRIDGE_BOOT_INVARIANT_VIOLATION
+        );
+
+        // Blocker #4C: unused pool_end immediate OR decoy `bts r11, 63` without NX on stored PTE -> FAIL CLOSED!
+        let fx_pool = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            mmio_unused_pool_end_imm: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            audit_composed_nvme_bridge(&fx_pool.elf_bytes, &fx_pool.spec)
+                .expect_err("boot MMIO mapper with unused pool_end immediate must fail closed")
+                .code,
+            E_BRIDGE_BOOT_INVARIANT_VIOLATION
+        );
+
+        let fx_bts = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            mmio_decoy_bts_other_reg: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            audit_composed_nvme_bridge(&fx_bts.elf_bytes, &fx_bts.spec)
+                .expect_err("boot MMIO mapper with decoy bts on unrelated reg must fail closed")
+                .code,
+            E_BRIDGE_BOOT_INVARIANT_VIOLATION
+        );
+    }
+
+    #[test]
+    fn step2_astra62_blocker5_and_6_stack_preconditions_straddle_dma_prp1_and_single_gen() {
+        // Blocker #5A: misaligned rsp (`rsp % 16 != 0`) or insufficient headroom into guard page -> FAIL CLOSED!
+        let fx_align = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            misaligned_rsp_at_os_step: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            audit_composed_nvme_bridge(&fx_align.elf_bytes, &fx_align.spec)
+                .expect_err("misaligned rsp at call os_step must fail closed")
+                .code,
+            E_BRIDGE_SUBMIT_TX_VIOLATION
+        );
+
+        let fx_headroom = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            insufficient_stack_headroom_at_os_step: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            audit_composed_nvme_bridge(&fx_headroom.elf_bytes, &fx_headroom.spec)
+                .expect_err("insufficient stack headroom at call os_step must fail closed")
+                .code,
+            E_BRIDGE_SUBMIT_TX_VIOLATION
+        );
+
+        // Blocker #5B: straddling write `mov qword ptr [rsp + 4], rax` overlapping `[rsp + 8..+16)` -> FAIL CLOSED!
+        let fx_straddle = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            helper_straddle_ret_slot: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            audit_composed_nvme_bridge(&fx_straddle.elf_bytes, &fx_straddle.spec)
+                .expect_err("straddling write overlapping saved return slot must fail closed")
+                .code,
+            E_BRIDGE_UNSAFE_HELPER_RET
+        );
+
+        // Also directly test Phase 5 `classify_and_apply_runtime_store` full-width overlap detection
+        // independently of Phase 4 (`mov [rsp - 4], rax` straddling `SavedRetAddr` at `[-8..0)`):
+        let fx_base = build_composed_nvme_test_fixture(ComposedBridgeMutation::default());
+        let mut rt_st = RuntimeState::entry(Some(fx_base.spec.bridge_state_range.start));
+        rt_st.stack_slots.insert(-8, SymVal::SavedRetAddr);
+        let mut tracker = RuntimeTxTracker {
+            seen_submit_instances: BTreeSet::new(),
+            verified_submit_instances: BTreeSet::new(),
+            verified_submit_sites: BTreeSet::new(),
+            seen_poll_instances: BTreeSet::new(),
+            poll_instance_domains: BTreeMap::new(),
+            verified_poll_sites: BTreeSet::new(),
+        };
+        let err_low_straddle = classify_and_apply_runtime_store(
+            SymVal::StackPtr(-12),
+            SymVal::Const(0),
+            8,
+            &mut rt_st,
+            &fx_base.spec,
+            &mut tracker,
+            0x200100,
+        )
+        .expect_err("Phase 5 straddling store [-12..-4) overlapping [-8..0) must fail closed");
+        assert_eq!(err_low_straddle.code, E_BRIDGE_UNSAFE_HELPER_RET);
+        let err_inner_byte = classify_and_apply_runtime_store(
+            SymVal::StackPtr(-5),
+            SymVal::Const(0),
+            1,
+            &mut rt_st,
+            &fx_base.spec,
+            &mut tracker,
+            0x200104,
+        )
+        .expect_err("Phase 5 partial 1-byte store [-5..-4) inside [-8..0) must fail closed");
+        assert_eq!(err_inner_byte.code, E_BRIDGE_UNSAFE_HELPER_RET);
+
+        // Blocker #5C: DMA PRP1 containment (unknown, unaligned, out-of-bounds, or nlb*4096 overflow) -> FAIL CLOSED!
+        for (name, mut_cfg) in [
+            (
+                "unknown prp1",
+                ComposedBridgeMutation {
+                    submit_unknown_prp1: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "unaligned prp1",
+                ComposedBridgeMutation {
+                    submit_unaligned_prp1: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "out-of-bounds prp1 targeting os_world",
+                ComposedBridgeMutation {
+                    submit_oob_prp1: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "nlb*4096 exceeding runtime_dma_ranges",
+                ComposedBridgeMutation {
+                    submit_nlb_overflows_dma_range: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let fx = build_composed_nvme_test_fixture(mut_cfg);
+            assert_eq!(
+                audit_composed_nvme_bridge(&fx.elf_bytes, &fx.spec)
+                    .expect_err(&format!("SUBMIT with {name} must fail closed"))
+                    .code,
+                E_BRIDGE_SUBMIT_TX_VIOLATION
+            );
+        }
+
+        // Blocker #6: single-generation `audit_composed_nvme_bridge_for_image` propagates `image_generation()`
+        // into BOTH `ComposedNvmeBridgeReceipt` and `RatchetVerdict` and binds it into digests!
+        let fx = build_composed_nvme_test_fixture(ComposedBridgeMutation::default());
+        let img_gen1 = LoaderImage::<StaticPvh>::from_bytes(fx.elf_bytes.clone(), 1).expect("gen 1");
+        let img_gen42 =
+            LoaderImage::<StaticPvh>::from_bytes(fx.elf_bytes.clone(), 42).expect("gen 42");
+        let r1 = audit_composed_nvme_bridge_for_image(&img_gen1, &fx.spec).expect("gen 1 audit");
+        let r42 = audit_composed_nvme_bridge_for_image(&img_gen42, &fx.spec).expect("gen 42 audit");
+        assert_eq!(r1.image_generation(), 1);
+        assert_eq!(r42.image_generation(), 42);
+        assert_ne!(
+            r1.receipt_blake3(),
+            r42.receipt_blake3(),
+            "receipt digest must bind image_generation"
+        );
+
+        let fx_big = build_composed_nvme_test_fixture(ComposedBridgeMutation {
+            extra_rx_pad_pages: 1,
+            ..Default::default()
+        });
+        let r_big = audit_composed_nvme_bridge(&fx_big.elf_bytes, &fx_big.spec).expect("big audit");
+        let pred_big = PredecessorBaseline::from_composed_nvme_receipt("r5-step2-gen42", &r_big);
+        let verdict = evaluate_composed_nvme_ratchets(
+            &r42,
+            &pred_big,
+            &RatchetPolicy {
+                profile_id: "r5-step2-gen42".to_string(),
+                frozen_ceiling: r_big.unverified_rx_bytes(),
+                require_strict_reduction: true,
+                expected_predecessor_baseline_blake3: pred_big.baseline_blake3,
+            },
+        )
+        .expect("ratchet verdict for gen 42 must succeed");
+        assert_eq!(verdict.image_generation(), 42);
     }
 }
