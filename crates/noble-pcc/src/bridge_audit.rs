@@ -5526,15 +5526,17 @@ struct BootPrologueState {
     stack: Vec<Option<u64>>,
     rsp_init: bool,
     rsp_offset: Option<i64>,
+    df_clear: bool,
 }
 
 impl BootPrologueState {
-    fn new() -> Self {
+    fn new(pm32_df_clear: bool) -> Self {
         Self {
             regs: [None; 16],
             stack: Vec::new(),
             rsp_init: false,
             rsp_offset: None,
+            df_clear: pm32_df_clear,
         }
     }
 
@@ -5558,6 +5560,10 @@ impl BootPrologueState {
             self.rsp_offset = None;
             changed = true;
         }
+        if self.df_clear && !other.df_clear {
+            self.df_clear = false;
+            changed = true;
+        }
         changed
     }
 }
@@ -5579,6 +5585,7 @@ fn eval_const_mem_addr(mem: MemAddr, next_vaddr: u64, regs: &[Option<u64>; 16]) 
 fn audit_mode64_boot_prologue_and_idt(
     image: &LoaderImage<StaticPvh>,
     pml4_vaddr: u64,
+    pm32_df_clear: bool,
     insns: &BTreeMap<u64, DetailedInsn>,
     intra_succs: &BTreeMap<u64, Vec<u64>>,
     derived_mode64_entry_vaddr: u64,
@@ -5590,13 +5597,13 @@ fn audit_mode64_boot_prologue_and_idt(
 
     let mut states: BTreeMap<u64, BootPrologueState> = BTreeMap::new();
     let mut queue: VecDeque<u64> = VecDeque::new();
-    states.insert(derived_mode64_entry_vaddr, BootPrologueState::new());
+    states.insert(derived_mode64_entry_vaddr, BootPrologueState::new(pm32_df_clear));
     queue.push_back(derived_mode64_entry_vaddr);
 
     let mut idtr_candidates: BTreeSet<u64> = BTreeSet::new();
     let mut runtime_rbp_values: Vec<Option<u64>> = Vec::new();
     let mut mmio_pt_cursor_offs: BTreeSet<u64> = BTreeSet::new();
-    let mut saw_cld = false;
+    let mut runtime_entry_df_clear = true;
     let mut runtime_entry_reached = false;
     let mut runtime_entry_rsp_ok = true;
 
@@ -5608,13 +5615,24 @@ fn audit_mode64_boot_prologue_and_idt(
             if !st.rsp_init || st.rsp_offset != Some(0) {
                 runtime_entry_rsp_ok = false;
             }
+            if !st.df_clear {
+                runtime_entry_df_clear = false;
+            }
             continue;
         }
         let insn = insns[&pc];
         let next = insn.next_vaddr();
 
         match insn.op {
-            DetailedOp::Cld => saw_cld = true,
+            DetailedOp::Cld => st.df_clear = true,
+            DetailedOp::Std => {
+                return Err(BridgeAuditError::with_addrs(
+                    E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    format!("forbidden STD (DF=1) in 64-bit boot prologue at 0x{pc:x}"),
+                    Some(pc),
+                    None,
+                ));
+            }
             DetailedOp::MovRegImm {
                 dst,
                 imm,
@@ -5944,7 +5962,6 @@ fn audit_mode64_boot_prologue_and_idt(
             DetailedOp::Nop
             | DetailedOp::Cli
             | DetailedOp::Sti
-            | DetailedOp::Std
             | DetailedOp::Hlt
             | DetailedOp::Ret
             | DetailedOp::Iretq
@@ -6145,7 +6162,7 @@ fn audit_mode64_boot_prologue_and_idt(
         idt_handler_vaddrs,
         runtime_entry_rbp,
         mmio_pt_cursor_state_off,
-        saw_cld,
+        saw_cld: runtime_entry_reached && runtime_entry_df_clear,
     })
 }
 
@@ -6918,11 +6935,18 @@ fn audit_internal_helpers(
                     st.reg_rsp_off[usize::from(REG_RSI)] = None;
                     st.reg_rsp_off[usize::from(REG_RCX)] = None;
                 }
+                DetailedOp::Std => {
+                    return Err(BridgeAuditError::with_addrs(
+                        E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        format!("forbidden STD (DF=1) in helper 0x{h:x} at 0x{pc:x}"),
+                        Some(pc),
+                        Some(h),
+                    ));
+                }
                 DetailedOp::Nop
                 | DetailedOp::Cli
                 | DetailedOp::Sti
                 | DetailedOp::Cld
-                | DetailedOp::Std
                 | DetailedOp::Hlt
                 | DetailedOp::Iretq
                 | DetailedOp::JmpRel { target: _ }
@@ -7035,6 +7059,8 @@ enum MmioSym {
     LowByteConst(u8),
     TableIndex,
     Cr3Reload,
+    Bar0Arg,
+    Bar0Frame2M { flags: u64 },
     TablePtr(PtLevel),
     TablePte(PtLevel),
     TablePtePresent(PtLevel),
@@ -7051,6 +7077,7 @@ impl MmioSym {
         match self {
             Self::Const(v) => v,
             Self::LowByteConst(b) => u64::from(b),
+            Self::Bar0Frame2M { flags } => flags,
             Self::PoolCursorBounded {
                 flags,
                 installed_for_level: _,
@@ -7059,6 +7086,7 @@ impl MmioSym {
             Self::Unknown
             | Self::TableIndex
             | Self::Cr3Reload
+            | Self::Bar0Arg
             | Self::TablePtr(_)
             | Self::TablePte(_)
             | Self::TablePtePresent(_)
@@ -7075,6 +7103,9 @@ impl MmioSym {
                 Self::TableIndex
             }
             (Self::Const(a), Self::Const(b)) if a < 512 && b < 512 => Self::TableIndex,
+            (Self::Bar0Frame2M { flags: a }, Self::Bar0Frame2M { flags: b }) => {
+                Self::Bar0Frame2M { flags: a & b }
+            }
             (
                 Self::TablePtePresent(lvl),
                 Self::PoolCursorBounded {
@@ -7139,6 +7170,7 @@ impl BootMmioState {
     fn entry(bridge_state_start: u64) -> Self {
         let mut regs = [MmioSym::Unknown; 16];
         regs[usize::from(REG_RBP)] = MmioSym::Const(bridge_state_start);
+        regs[usize::from(REG_RDI)] = MmioSym::Bar0Arg;
         Self {
             regs,
             flags: MmioFlags::None,
@@ -7233,6 +7265,16 @@ fn apply_mmio_alu_imm(
                     MmioSym::Unknown
                 }
             }
+            MmioSym::Bar0Frame2M { flags } => {
+                // ONLY non-32-bit OR setting strictly low-12 leaf flag bits or bit 63 (NX) preserves Bar0Frame2M.
+                if width != 4 && (width_bits & !0x8000_0000_0000_0FFF) == 0 {
+                    MmioSym::Bar0Frame2M {
+                        flags: flags | width_bits,
+                    }
+                } else {
+                    MmioSym::Unknown
+                }
+            }
             MmioSym::Bits { must_set } => MmioSym::Bits {
                 must_set: (must_set | width_bits) & upper_keep_mask,
             },
@@ -7242,6 +7284,7 @@ fn apply_mmio_alu_imm(
             MmioSym::Unknown
             | MmioSym::TableIndex
             | MmioSym::Cr3Reload
+            | MmioSym::Bar0Arg
             | MmioSym::TablePtr(_)
             | MmioSym::TablePte(_)
             | MmioSym::TablePtePresent(_)
@@ -7260,6 +7303,16 @@ fn apply_mmio_alu_imm(
             };
             match cur {
                 MmioSym::Const(c) => MmioSym::Const((c | bit_mask) & upper_keep_mask),
+                MmioSym::Bar0Frame2M { flags } => {
+                    // ONLY non-32-bit BTS on low-12 flag bits or bit 63 (NX) preserves Bar0Frame2M.
+                    if width != 4 && bit_in_range && ((0..12).contains(&imm) || imm == 63) {
+                        MmioSym::Bar0Frame2M {
+                            flags: flags | bit_mask,
+                        }
+                    } else {
+                        MmioSym::Unknown
+                    }
+                }
                 MmioSym::PoolCursorBounded {
                     flags,
                     installed_for_level,
@@ -7283,6 +7336,7 @@ fn apply_mmio_alu_imm(
                 MmioSym::Unknown
                 | MmioSym::TableIndex
                 | MmioSym::Cr3Reload
+                | MmioSym::Bar0Arg
                 | MmioSym::TablePtr(_)
                 | MmioSym::TablePte(_)
                 | MmioSym::TablePtePresent(_)
@@ -7297,7 +7351,7 @@ fn apply_mmio_alu_imm(
                 MmioSym::PoolCursorBounded {
                     flags: _,
                     installed_for_level: _
-                }
+                } | MmioSym::Bar0Frame2M { flags: _ }
             ) {
                 return MmioSym::Unknown;
             }
@@ -7318,6 +7372,22 @@ fn apply_mmio_alu_imm(
             }
         }
         AluOp::And => {
+            // Exact 64-bit 2 MiB frame alignment (`and r, ~0x1fffff`) converts Bar0Arg into Bar0Frame2M.
+            if matches!(cur, MmioSym::Bar0Arg)
+                && width == 8
+                && (imm_u64 & 0x1F_FFFF) == 0
+                && (imm_u64 & 0x000F_FFFF_FFE0_0000) == 0x000F_FFFF_FFE0_0000
+            {
+                return MmioSym::Bar0Frame2M { flags: 0 };
+            }
+            if matches!(cur, MmioSym::Bar0Frame2M { flags: _ }) {
+                if (width == 4 && (imm_u64 & 0xFFFF_FFFF) <= 0x1FF)
+                    || (width == 8 && imm_u64 <= 0x1FF)
+                {
+                    return MmioSym::TableIndex;
+                }
+                return MmioSym::Unknown;
+            }
             // Exact low-12 PTE flag clear converts a present parent PTE or already-installed
             // PoolCursorBounded into its child TablePtr(child_lvl).
             let is_exact_low12_clear = (width == 2 && (imm_u64 & 0xFFFF) == 0xF000)
@@ -7913,7 +7983,7 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                             (AluOp::Or, a, MmioSym::Const(c)) if width != 1 => {
                                 apply_mmio_alu_imm(a, AluOp::Or, c as i64, width, false)
                             }
-                            (AluOp::Or, MmioSym::Const(c), b) if width != 1 => {
+                            (AluOp::Or, MmioSym::Const(c), b) if width == 8 => {
                                 apply_mmio_alu_imm(b, AluOp::Or, c as i64, width, false)
                             }
                             _ => MmioSym::Unknown,
@@ -8022,28 +8092,24 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                                     ));
                                 }
                             },
-                            PtLevel::Pd => {
-                                if matches!(
-                                    src_val,
-                                    MmioSym::PoolCursorUnchecked
-                                        | MmioSym::PoolCursorBounded {
-                                            flags: _,
-                                            installed_for_level: _
-                                        }
-                                ) || (src_val.must_set_bits() & REQUIRED_LEAF_PTE_BITS)
-                                    != REQUIRED_LEAF_PTE_BITS
+                            PtLevel::Pd => match src_val {
+                                MmioSym::Bar0Frame2M { flags }
+                                    if (flags & REQUIRED_LEAF_PTE_BITS)
+                                        == REQUIRED_LEAF_PTE_BITS =>
                                 {
+                                    verified_2m_nx_leaf_store = true;
+                                }
+                                other => {
                                     return Err(BridgeAuditError::with_addrs(
                                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
                                         format!(
-                                            "boot MMIO mapper 0x{h:x} stores invalid/non-NX leaf PTE {src_val:?} into Pd at 0x{pc:x} (must be 2 MiB leaf with P|RW|PS|NX, never a PoolCursor)"
+                                            "boot MMIO mapper 0x{h:x} stores invalid/unbound leaf PTE {other:?} into Pd at 0x{pc:x} (must be Bar0Frame2M derived from rdi & ~0x1fffff with P|RW|PS|NX)"
                                         ),
                                         Some(pc),
                                         Some(h),
                                     ));
                                 }
-                                verified_2m_nx_leaf_store = true;
-                            }
+                            },
                         }
                     } else if mem.base == Some(REG_RSP) && !mem.rip_relative && mem.index.is_none()
                     {
@@ -8170,11 +8236,18 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                     push_mmio(&mut states, &mut queue, next, st);
                 }
                 DetailedOp::Ret | DetailedOp::Hlt | DetailedOp::Iretq => {}
+                DetailedOp::Std => {
+                    return Err(BridgeAuditError::with_addrs(
+                        E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        format!("forbidden STD (DF=1) in boot MMIO mapper 0x{h:x} at 0x{pc:x}"),
+                        Some(pc),
+                        Some(h),
+                    ));
+                }
                 DetailedOp::Nop
                 | DetailedOp::Cli
                 | DetailedOp::Sti
                 | DetailedOp::Cld
-                | DetailedOp::Std
                 | DetailedOp::Fence
                 | DetailedOp::PushReg { src: _ }
                 | DetailedOp::PushImm { imm: _ }
@@ -9146,11 +9219,13 @@ fn apply_alu_imm(op: AluOp, cur: SymVal, imm: i64, width: u8, spec: &ComposedNvm
         (AluOp::Shl, SymVal::NvmeDbStrideScaled(k)) if (0..=8).contains(&imm) => {
             SymVal::NvmeDbStrideScaled(k.wrapping_mul(1i64 << (imm as u32)))
         }
-        (AluOp::Shl, SymVal::Const(c)) if (0..64).contains(&imm) => {
-            SymVal::Const(c.wrapping_shl(imm as u32) & mask)
+        (AluOp::Shl, SymVal::Const(c)) => {
+            let shift = (imm as u32) & if width == 8 { 63 } else { 31 };
+            SymVal::Const(((c & mask).wrapping_shl(shift)) & mask)
         }
-        (AluOp::Shr, SymVal::Const(c)) if (0..64).contains(&imm) => {
-            SymVal::Const(((c & mask).wrapping_shr(imm as u32)) & mask)
+        (AluOp::Shr, SymVal::Const(c)) => {
+            let shift = (imm as u32) & if width == 8 { 63 } else { 31 };
+            SymVal::Const(((c & mask).wrapping_shr(shift)) & mask)
         }
         (AluOp::Imul, SymVal::SubmitSlotScaled { tx_id, factor }) if imm > 0 => {
             SymVal::SubmitSlotScaled {
@@ -11942,15 +12017,16 @@ pub fn audit_composed_nvme_bridge_for_image(
     let boot_prologue = audit_mode64_boot_prologue_and_idt(
         image,
         pm32_boot.cr3_pml4_vaddr,
+        pm32_boot.saw_cld,
         &insns,
         &intra_succs,
         derived_mode64_entry_vaddr,
         spec,
     )?;
-    if !pm32_boot.saw_cld && !boot_prologue.saw_cld {
+    if !boot_prologue.saw_cld {
         return Err(BridgeAuditError::new(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
-            "bridge boot must execute `cld` (DF=0) before runtime string operations",
+            "bridge boot must guarantee DF=0 (`cld`) along every path to runtime_loop_entry_vaddr",
         ));
     }
 
@@ -12912,6 +12988,9 @@ mod tests {
         helper_straddle_ret_slot: bool,
         misaligned_rsp_at_os_step: bool,
         insufficient_stack_headroom_at_os_step: bool,
+        boot64_emit_std: bool,
+        mmio_cursor_or16_reg: bool,
+        mmio_leaf_unbound_const: bool,
         extra_rx_pad_pages: usize,
     }
 
@@ -13010,6 +13089,9 @@ mod tests {
         assert_eq!(cur_vaddr(&code), mode64_entry_vaddr);
 
         // 2. Mode64 boot prologue
+        if m.boot64_emit_std {
+            code.push(0xFD); // std (DF=1) in 64-bit boot prologue — MUST fail closed!
+        }
         code.push(0xBC); // mov esp, stack_top
         code.extend_from_slice(&(stack_top as u32).to_le_bytes());
         code.extend_from_slice(&[0x6A, 0x10, 0x58]); // push 0x10; pop rax
@@ -13129,8 +13211,14 @@ mod tests {
         // using `[r8 + rdx*8]` addressing (mirroring `emit_r5c_map_mmio_2m`).
         let fn_map_mmio_vaddr = cur_vaddr(&code);
         let mmio_pt_pool_end = mmio_pt_pool_vaddr + 4 * PAGE_SIZE;
-        code.extend_from_slice(&[0x48, 0x89, 0xF8, 0x48, 0x25]); // mov rax, rdi; and rax, ~0x1fffff
-        code.extend_from_slice(&0xFFE0_0000u32.to_le_bytes());
+        if m.mmio_leaf_unbound_const {
+            // Unbound constant physical address (NOT derived from `rdi & ~0x1fffff`)!
+            code.push(0xB8); // mov eax, 0x0020_0000
+            code.extend_from_slice(&0x0020_0000u32.to_le_bytes());
+        } else {
+            code.extend_from_slice(&[0x48, 0x89, 0xF8, 0x48, 0x25]); // mov rax, rdi; and rax, ~0x1fffff
+            code.extend_from_slice(&0xFFE0_0000u32.to_le_bytes());
+        }
         code.extend_from_slice(&[0x41, 0xB8]); // mov r8d, pml4
         code.extend_from_slice(&(pml4_vaddr as u32).to_le_bytes());
         code.extend_from_slice(&[0x41, 0xB1, 39]); // mov r9b, 39
@@ -13183,7 +13271,14 @@ mod tests {
         } else if m.mmio_cursor_btr_12 {
             code.extend_from_slice(&[0x48, 0x0F, 0xBA, 0xF1, 12]); // btr rcx, 12
         }
-        code.extend_from_slice(&[0x49, 0x89, 0x0C, 0xD0]); // mov [r8 + rdx*8], rcx
+        if m.mmio_cursor_or16_reg {
+            // 16-bit register OR trying to launder `PoolCursorBounded` from `rcx` into `r10` (`mov r10d, 3; or r10w, cx; mov [r8+rdx*8], r10`)!
+            code.extend_from_slice(&[0x41, 0xBA, 0x03, 0x00, 0x00, 0x00]); // mov r10d, 3
+            code.extend_from_slice(&[0x66, 0x41, 0x09, 0xCA]); // or r10w, cx
+            code.extend_from_slice(&[0x4D, 0x89, 0x14, 0xD0]); // mov [r8 + rdx*8], r10
+        } else {
+            code.extend_from_slice(&[0x49, 0x89, 0x0C, 0xD0]); // mov [r8 + rdx*8], rcx
+        }
 
         let jnz_pres_target = code.len();
         let jnz_rel = (jnz_pres_target as i32) - ((jnz_pres_pos + 6) as i32);
@@ -14767,5 +14862,88 @@ mod tests {
                 .code,
             E_BRIDGE_SUBMIT_TX_VIOLATION
         );
+    }
+
+    #[test]
+    fn step2_reaudit3_shift32_bar0_or16_and_boot64_std_rejected() {
+        let fx = build_composed_nvme_test_fixture(ComposedBridgeMutation::default());
+        assert!(
+            audit_composed_nvme_bridge(&fx.elf_bytes, &fx.spec).is_ok(),
+            "baseline composed bridge fixture must pass tightened Re-Audit #3 checks"
+        );
+
+        // 1. 32-bit x86 shifts mask the shift count to 5 bits (& 31), NOT 6 bits:
+        //    `shl edx, 32` on Const(3) evaluates to Const(3), NEVER Const(0)!
+        assert_eq!(
+            apply_alu_imm(AluOp::Shl, SymVal::Const(3), 32, 4, &fx.spec),
+            SymVal::Const(3),
+            "32-bit SHL by 32 must mask count & 31 == 0 and preserve event 3"
+        );
+        assert_eq!(
+            apply_alu_imm(AluOp::Shr, SymVal::Const(3), 32, 4, &fx.spec),
+            SymVal::Const(3),
+            "32-bit SHR by 32 must mask count & 31 == 0 and preserve event 3"
+        );
+        assert_eq!(
+            apply_alu_imm(AluOp::Shl, SymVal::Const(3), 32, 8, &fx.spec),
+            SymVal::Const(3u64 << 32),
+            "64-bit SHL by 32 must use 6-bit mask (& 63)"
+        );
+
+        // 2. BAR0 mapper: Bar0Arg -> `and r, ~0x1fffff` -> Bar0Frame2M -> `or al, 0x9b` -> `bts r, 63`
+        //    preserves Bar0Frame2M, while arbitrary constant `0x8000_0000_0000_009B` does NOT!
+        let aligned = apply_mmio_alu_imm(MmioSym::Bar0Arg, AluOp::And, 0xFFFF_FFFF_FFE0_0000u64 as i64, 8, false);
+        assert_eq!(aligned, MmioSym::Bar0Frame2M { flags: 0 });
+        let with_low = apply_mmio_alu_imm(aligned, AluOp::Or, 0x9B, 1, false);
+        let with_nx = apply_mmio_alu_imm(with_low, AluOp::Bts, 63, 8, false);
+        assert_eq!(
+            with_nx,
+            MmioSym::Bar0Frame2M {
+                flags: PTE_PRESENT_BIT | PTE_WRITABLE_BIT | 0x18 | PTE_PS_BIT | PTE_NX_BIT
+            }
+        );
+        // Any non-flag OR on Bar0Frame2M (e.g. modifying physical frame bit 21) invalidates it:
+        assert_eq!(
+            apply_mmio_alu_imm(aligned, AluOp::Or, 0x0020_0000, 8, false),
+            MmioSym::Unknown
+        );
+        // 32-bit OR on Bar0Frame2M zeros upper 32 bits -> must invalidate:
+        assert_eq!(
+            apply_mmio_alu_imm(aligned, AluOp::Or, 0x9B, 4, false),
+            MmioSym::Unknown
+        );
+
+        // 3. End-to-end negative ELF controls for ALL THREE Astra Re-Audit #3 findings:
+        for (label, cfg) in [
+            (
+                "STD (0xFD) in 64-bit boot prologue",
+                ComposedBridgeMutation {
+                    boot64_emit_std: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "16-bit OR reg-reg laundering PoolCursorBounded into intermediate PTE",
+                ComposedBridgeMutation {
+                    mmio_cursor_or16_reg: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "Pd 2 MiB leaf PTE unbound to Bar0Arg & ~0x1fffff",
+                ComposedBridgeMutation {
+                    mmio_leaf_unbound_const: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let bad = build_composed_nvme_test_fixture(cfg);
+            assert_eq!(
+                audit_composed_nvme_bridge(&bad.elf_bytes, &bad.spec)
+                    .expect_err(&format!("{label} must fail closed"))
+                    .code,
+                E_BRIDGE_BOOT_INVARIANT_VIOLATION
+            );
+        }
     }
 }
