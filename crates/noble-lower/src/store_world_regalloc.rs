@@ -9335,4 +9335,24 @@ int main(int argc, char **argv) {
         assert_eq!(report.canonical_linked_bytes_len, 13_891);
         eprintln!("[COMPOSED-NVME-SILICON] {}", report.stdout_summary);
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn r5_composed_nvme_auth_guarded_silicon_6000_parity_ai_b() {
+        let nvme_b_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../kernels/os/os_nvme_queue_v2_ai_b.nssa");
+        let nvme_b_src = std::fs::read_to_string(&nvme_b_path)
+            .expect("read blind cross-family kernels/os/os_nvme_queue_v2_ai_b.nssa");
+
+        let report = run_r5_composed_nvme_guarded_silicon_parity(&nvme_b_src, 6_000).expect(
+            "6,000-call PROT_NONE + 4 KiB stack-poisoned Zen 5 silicon parity for AI Impl B MUST pass",
+        );
+        assert_eq!(report.total_calls, 6_000);
+        assert_eq!(report.epochs, 300);
+        assert_eq!(report.mismatches, 0);
+        assert_eq!(report.clobbers, 0);
+        assert_eq!(report.canonical_linked_bytes_len, 14_312);
+        assert_ne!(report.canonical_linked_bytes_len, 13_891);
+        eprintln!("[COMPOSED-NVME-SILICON-AI-B] {}", report.stdout_summary);
+    }
 }

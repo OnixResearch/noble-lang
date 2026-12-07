@@ -1,349 +1,245 @@
-# Typed Nickel Lattice DAG for Noble Step 3:
-# Blind AI-Synthesized Composed NVMe Queue Replacement (`Candidate A` vs `Candidate B`).
+# Native Lattice Typed Nickel Workflow DAG for Noble Step 3:
+# Blind AI-Synthesized Composed NVMe Queue Replacement (Candidate A vs Blind AI Impl B).
 #
-# Pipeline per candidate:
-#   synth-check -> build-pvh-elf -> admit-triple-kernel -> post-admission-kvm -> tamper-control
+# Topology (2 parallel candidate lanes + Merge + cross-A/B invariant & negative-control gate):
+#   cand-a-synth-check -> cand-a-build-pvh-elf -> cand-a-admit-triple-kernel -> cand-a-post-admission-kvm --\
+#                                                                                                             +--> join-candidates (Merge) -> cross-ab-invariants-and-negative-controls
+#   cand-b-synth-check -> cand-b-build-pvh-elf -> cand-b-admit-triple-kernel -> cand-b-post-admission-kvm --/
 #
-# Ready for Wave 3 execution on a Lattice-capable CI runner (`lattice run workflows/step3-build-admit-kvm.ncl`).
-# Zero host-local absolute paths; all inputs/outputs are repo-relative or artifact-root relative.
+# Usage:
+#   nickel typecheck workflows/step3-build-admit-kvm.ncl
+#   lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" --init
+#   lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" import workflows/step3-build-admit-kvm.ncl
+#   lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" authority inspect noble-step3-build-admit-kvm
+#   lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" run noble-step3-build-admit-kvm --allow-local-effects --output json
+#
+# Zero host-local absolute paths; all inputs/outputs are repo-relative or env-configured.
 
-let NonEmptyString = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.length value > 0
-) in
-
-let NonEmptyArray = std.contract.from_predicate (fun value =>
-  std.is_array value && std.array.length value > 0
-) in
-
-let Blake3Hex = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.length value == 64
-) in
-
-let OneOf = fun allowed => std.contract.from_predicate (fun value =>
-  std.is_string value && std.array.elem value allowed
-) in
-
-let StageKind = OneOf [
-  "synth-check",
-  "build-pvh-elf",
-  "admit-triple-kernel",
-  "post-admission-kvm",
-  "tamper-control",
-] in
-
-let EvidenceClass = OneOf [
-  "FastDiagnostic",
-  "UntrustedBuildArtifact",
-  "TripleKernelAdmission",
-  "ObservedRun",
-  "NegativeTamperControl",
-] in
-
-let CandidateProvenance = OneOf [
-  "step2-shipping-baseline",
-  "step3-blind-ai-synthesized",
-] in
-
-let StageNode = {
-  id | NonEmptyString,
-  candidate_id | NonEmptyString,
-  kind | StageKind,
-  depends_on | Array NonEmptyString,
-  command | NonEmptyArray | Array NonEmptyString,
-  inputs | NonEmptyArray | Array NonEmptyString,
-  outputs | NonEmptyArray | Array NonEmptyString,
-  evidence_class | EvidenceClass,
-  fail_closed | Bool,
-  timeout_seconds | Number,
-  invariants | NonEmptyArray | Array NonEmptyString,
+let Port = { id | Number, label | String, type_tag | String } in
+let Node = {
+  id | Number,
+  label | String,
+  x | Number,
+  y | Number,
+  input_ports | Array Port,
+  output_ports | Array Port,
+} in
+let Edge = { source | Number, target | Number } in
+let EnvVar = { key | String, value | String } in
+let ConditionBranch = { label | String, predicate | String } in
+let NodeConfig = {
+  node_id | Number,
+  kind | String,
+  command | String,
+  cwd | Array String,
+  env | Array EnvVar,
+  timeout_secs | Number,
+  pipe_stdin | Bool,
+  condition_branches | Array ConditionBranch | optional,
+  merge_policy | String | optional,
+  merge_required_inputs | Array String | optional,
+} in
+let Meta = { name | String, description | String, created | String, modified | String } in
+let Workflow = {
+  meta | Meta,
+  nodes | Array Node,
+  edges | Array Edge,
+  configs | Array NodeConfig,
 } in
 
-let DagEdge = {
-  from | NonEmptyString,
-  to | NonEmptyString,
-  artifact | NonEmptyString,
-} in
-
-let CandidateLane = {
-  id | NonEmptyString,
-  label | NonEmptyString,
-  provenance | CandidateProvenance,
-  nvme_queue_ssa | NonEmptyString,
-  expected_child_offset_bytes | Number,
-  expected_child_vaddr_hex | NonEmptyString,
-  max_child_code_bytes | Number,
-  max_child_stack_bytes | Number,
-  max_root_peak_stack_bytes | Number,
-  stages | NonEmptyArray | Array StageNode,
-  edges | NonEmptyArray | Array DagEdge,
-} in
-
-let FrozenDossierBinding = {
-  dossier_path | NonEmptyString,
-  approval_path | NonEmptyString,
-  dossier_blake3 | Blake3Hex,
-  approval_blake3 | Blake3Hex,
-  spec_id | Blake3Hex,
-  contract_id | Blake3Hex,
-  abi_id | Blake3Hex,
-  spec_sem_id | NonEmptyString,
-  release_profile | NonEmptyString,
-} in
-
-let Step3WorkflowDag = {
-  schema_version | OneOf ["noble-lattice-workflow-dag/v1"],
-  workflow_id | NonEmptyString,
-  milestone | NonEmptyString,
-  owner | NonEmptyString,
-  artifact_root | NonEmptyString,
-  frozen_dossier | FrozenDossierBinding,
-  candidates | NonEmptyArray | Array CandidateLane,
-  nodes | NonEmptyArray | Array StageNode,
-  edges | NonEmptyArray | Array DagEdge,
-  dual_candidate_invariants | NonEmptyArray | Array NonEmptyString,
-  non_claims | NonEmptyArray | Array NonEmptyString,
-} in
-
-let mk_candidate_lane = fun cfg =>
-  let cid = cfg.id in
-  let ssa = cfg.nvme_queue_ssa in
-  let out_dir = "artifacts/step3/" ++ cid in
-  let synth_json = out_dir ++ "/synth-check.json" in
-  let elf_path = out_dir ++ "/r5-hw-composed.elf" in
-  let build_json = out_dir ++ "/build-receipt.json" in
-  let admit_json = out_dir ++ "/admission-receipt.json" in
-  let kvm_json = out_dir ++ "/kvm-observed-run.json" in
-  let tamper_json = out_dir ++ "/tamper-control.json" in
-
-  let id_synth = cid ++ ".synth-check" in
-  let id_build = cid ++ ".build-pvh-elf" in
-  let id_admit = cid ++ ".admit-triple-kernel" in
-  let id_kvm = cid ++ ".post-admission-kvm" in
-  let id_tamper = cid ++ ".tamper-control" in
-
-  let lane_stages = [
-    {
-      id = id_synth,
-      candidate_id = cid,
-      kind = "synth-check",
-      depends_on = [],
-      command = [
-        "noble-synth-check",
-        "--ssa",
-        ssa,
-        "--json",
-        "--cases",
-        "10000",
-      ],
-      inputs = [
-        ssa,
-        "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json",
-      ],
-      outputs = [synth_json],
-      evidence_class = "FastDiagnostic",
-      fail_closed = true,
-      timeout_seconds = 10,
-      invariants = [
-        "zero-embedded-candidate-source-in-noble-synth-check",
-        "parse-definite-assignment-and-exact-preconditions",
-        "permit-bearing-os-roles-primitive-and-v2-sw-import-id",
-        "code-len-le-4096-ending-in-0xc3-and-stack-le-1376",
-        "10000-differential-cases-incl-16-wraparound-and-zero-write-footprint-on-reject",
-      ],
-    },
-    {
-      id = id_build,
-      candidate_id = cid,
-      kind = "build-pvh-elf",
-      depends_on = [id_synth],
-      command = [
-        "noble-lower",
-        "build-pure-noble-os",
-        "--r5-hw-composed",
-        "--nvme-queue-ssa",
-        ssa,
-        "--out",
-        elf_path,
-      ],
-      inputs = [
-        ssa,
-        "kernels/os/os_step_root_nvme_auth_v2.nssa",
-        "kernels/os/os_cap_arena.nssa",
-        "kernels/os/os_gpu_compositor_auth.nssa",
-        "kernels/os/os_nvme_boot_init.nssa",
-        synth_json,
-      ],
-      outputs = [elf_path, build_json],
-      evidence_class = "UntrustedBuildArtifact",
-      fail_closed = true,
-      timeout_seconds = 60,
-      invariants = [
-        "child3-placed-at-fixed-offset-10368-vaddr-0x00203880",
-        "all-inter-function-gaps-and-trailing-rx-bytes-padded-with-0xcc",
-        "child3-last-byte-0xc3-ret-and-len-le-4096",
-        "root-peak-stack-le-1536",
-        "bridge-audit-zero-nonroot-edges-and-wx-page-tables",
-      ],
-    },
-    {
-      id = id_admit,
-      candidate_id = cid,
-      kind = "admit-triple-kernel",
-      depends_on = [id_build],
-      command = [
-        "noble-pcc",
-        "verify-release-profile",
-        "--profile",
-        "r5-hw-composed-authorized-nvme",
-        "--elf",
-        elf_path,
-        "--nvme-queue-ssa",
-        ssa,
-        "--require-live-replay",
-      ],
-      inputs = [
-        elf_path,
-        ssa,
-        "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json",
-        "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.approval.json",
-      ],
-      outputs = [admit_json],
-      evidence_class = "TripleKernelAdmission",
-      fail_closed = true,
-      timeout_seconds = 1800,
-      invariants = [
-        "verus-audit-static-pvh-boot-image-dynamic-layout",
-        "lean-4.35-nanoda-8mib-con-ron-leanchecker-paranoid-fresh",
-        "zero-native-axioms-zero-sorry-zero-hand-written-candidate-proof",
-        "exact-export-dag-structural-check-and-pinned-dossier-approval",
-      ],
-    },
-    {
-      id = id_kvm,
-      candidate_id = cid,
-      kind = "post-admission-kvm",
-      depends_on = [id_admit],
-      command = [
-        "bash",
-        "scripts/test-r5-composed-nvme-kvm.sh",
-        "--elf",
-        elf_path,
-        "--nvme-queue-ssa",
-        ssa,
-        "--admitted-receipt",
-        admit_json,
-        "--replay-admission",
-        "--out-json",
-        kvm_json,
-      ],
-      inputs = [elf_path, ssa, admit_json],
-      outputs = [kvm_json],
-      evidence_class = "ObservedRun",
-      fail_closed = true,
-      timeout_seconds = 120,
-      invariants = [
-        "readonly-0400-boot-copy-pre-post-blake3-and-sha256-invariance",
-        "lba0-contains-payload-a-and-zero-bytes-of-revoked-payload-b",
-        "exact-one-sq1-doorbell-and-exact-one-cq1-doorbell-in-qemu-trace",
-        "clean-vm-poweroff-and-zero-host-vm-disturbance",
-      ],
-    },
-    {
-      id = id_tamper,
-      candidate_id = cid,
-      kind = "tamper-control",
-      depends_on = [id_kvm],
-      command = [
-        "bash",
-        "scripts/test-r5-composed-nvme-kvm.sh",
-        "--elf",
-        elf_path,
-        "--nvme-queue-ssa",
-        ssa,
-        "--verify-tamper-control",
-        "--out-json",
-        tamper_json,
-      ],
-      inputs = [elf_path, ssa, admit_json, kvm_json],
-      outputs = [tamper_json],
-      evidence_class = "NegativeTamperControl",
-      fail_closed = true,
-      timeout_seconds = 120,
-      invariants = [
-        "1-bit-flip-in-linked-root-rejected-fail-closed",
-        "1-bit-flip-in-candidate-nvme-child-rejected-fail-closed",
-      ],
-    },
-  ] in
-
-  let lane_edges = [
-    { from = id_synth, to = id_build, artifact = synth_json },
-    { from = id_build, to = id_admit, artifact = elf_path },
-    { from = id_admit, to = id_kvm, artifact = admit_json },
-    { from = id_kvm, to = id_tamper, artifact = kvm_json },
-  ] in
-
+let shell_node = fun node_id node_label first_port column row =>
   {
-    id = cid,
-    label = cfg.label,
-    provenance = cfg.provenance,
-    nvme_queue_ssa = ssa,
-    expected_child_offset_bytes = 10368,
-    expected_child_vaddr_hex = "0x00203880",
-    max_child_code_bytes = 4096,
-    max_child_stack_bytes = 1376,
-    max_root_peak_stack_bytes = 1536,
-    stages = lane_stages,
-    edges = lane_edges,
-  } in
+    id = node_id,
+    label = node_label,
+    x = column * 28,
+    y = row * 10,
+    input_ports = [ { id = first_port, label = "stdin", type_tag = "string" } ],
+    output_ports = [
+      { id = first_port + 1, label = "stdout", type_tag = "string" },
+      { id = first_port + 2, label = "stderr", type_tag = "string" },
+      { id = first_port + 3, label = "exit", type_tag = "exitcode" },
+    ],
+  }
+in
 
-let candidate_a = mk_candidate_lane {
-  id = "candidate-a",
-  label = "Candidate A (Step 2 shipping os_nvme_queue_v2.nssa baseline)",
-  provenance = "step2-shipping-baseline",
-  nvme_queue_ssa = "kernels/os/os_nvme_queue_v2.nssa",
+let merge_node = fun node_id node_label first_port input_labels column row =>
+  let n = std.array.length input_labels in
+  {
+    id = node_id,
+    label = node_label,
+    x = column * 28,
+    y = row * 10,
+    input_ports =
+      std.array.map_with_index
+        (fun i input => { id = first_port + i, label = input, type_tag = "any" })
+        input_labels,
+    output_ports = [ { id = first_port + n, label = "merged", type_tag = "any" } ],
+  }
+in
+
+let base_config = fun nid => {
+  node_id = nid,
+  command = "",
+  cwd = [],
+  env = [],
+  timeout_secs = 60,
+  pipe_stdin = true,
 } in
 
-let candidate_b = mk_candidate_lane {
-  id = "candidate-b",
-  label = "Candidate B (Step 3 blind AI-synthesized os_nvme_queue_v2_ai_b.nssa)",
-  provenance = "step3-blind-ai-synthesized",
-  nvme_queue_ssa = "kernels/os/os_nvme_queue_v2_ai_b.nssa",
-} in
+let shell = fun nid timeout cmd =>
+  base_config nid & { kind = "shell", timeout_secs | force = timeout, command | force = cmd }
+in
 
-let all_candidates = [candidate_a, candidate_b] in
+let merge = fun nid policy inputs =>
+  base_config nid & { kind = "merge", merge_policy = policy, merge_required_inputs = inputs }
+in
 
+let prologue =
+  "set -eu; "
+  ++ "REPO=\"${NOBLE_REPO_ROOT:-$PWD}\"; cd \"$REPO\"; "
+  ++ "OUT_ROOT=\"${NOBLE_STEP3_OUT_DIR:-artifacts/step3}\"; "
+  ++ "PCC=\"${NOBLE_PCC_BIN:-target/release/noble-pcc}\"; "
+  ++ "LOWER=\"${NOBLE_LOWER_BIN:-target/release/noble-lower}\"; "
+  ++ "SYNTH=\"${NOBLE_SYNTH_CHECK_BIN:-target/release/noble-synth-check}\"; "
+in
+
+let mk_synth_cmd = fun cid ssa =>
+  prologue
+  ++ "mkdir -p \"$OUT_ROOT/" ++ cid ++ "\"; "
+  ++ "leaks=\"$(strings \"$SYNTH\" | grep -cE 'os_nvme_queue_v2_exec|p_sq_cdw0|m_sq' || true)\"; "
+  ++ "test \"$leaks\" -eq 0; "
+  ++ "\"$SYNTH\" --ssa \"" ++ ssa ++ "\" --cases 10000 --json > \"$OUT_ROOT/" ++ cid ++ "/synth-check.json\"; "
+  ++ "echo \"" ++ cid ++ ":synth-ok\""
+in
+
+let mk_build_cmd = fun cid ssa =>
+  prologue
+  ++ "mkdir -p \"$OUT_ROOT/" ++ cid ++ "\"; "
+  ++ "\"$LOWER\" build-pure-noble-os --r5-hw-composed "
+  ++ "--nvme-queue-ssa \"" ++ ssa ++ "\" "
+  ++ "--out \"$OUT_ROOT/" ++ cid ++ "/r5-hw-composed.elf\" "
+  ++ "> \"$OUT_ROOT/" ++ cid ++ "/build-receipt.json\"; "
+  ++ "echo \"" ++ cid ++ ":build-ok\""
+in
+
+let mk_admit_cmd = fun cid ssa =>
+  prologue
+  ++ "mkdir -p \"$OUT_ROOT/" ++ cid ++ "\"; "
+  ++ "if [ -n \"${NOBLE_OLEAN_DIR:-}\" ]; then "
+  ++ "\"$PCC\" verify-release-profile --profile r5-hw-authorized-nvme-submit "
+  ++ "--elf \"$OUT_ROOT/" ++ cid ++ "/r5-hw-composed.elf\" "
+  ++ "--candidate-nvme-ssa \"" ++ ssa ++ "\" "
+  ++ "--olean-dir \"$NOBLE_OLEAN_DIR\" --require-live-replay "
+  ++ "> \"$OUT_ROOT/" ++ cid ++ "/admission-receipt.json\"; "
+  ++ "else "
+  ++ "\"$PCC\" verify-release-profile --profile r5-hw-authorized-nvme-submit "
+  ++ "--elf \"$OUT_ROOT/" ++ cid ++ "/r5-hw-composed.elf\" "
+  ++ "--candidate-nvme-ssa \"" ++ ssa ++ "\" --require-live-replay "
+  ++ "> \"$OUT_ROOT/" ++ cid ++ "/admission-receipt.json\"; "
+  ++ "fi; "
+  ++ "echo \"" ++ cid ++ ":admit-ok\""
+in
+
+let mk_kvm_cmd = fun cid ssa =>
+  prologue
+  ++ "if [ -n \"${NOBLE_OLEAN_DIR:-}\" ]; then "
+  ++ "bash scripts/test-r5-composed-nvme-kvm.sh "
+  ++ "--profile r5-hw-authorized-nvme-submit "
+  ++ "--candidate-nvme-ssa \"" ++ ssa ++ "\" "
+  ++ "--elf \"$OUT_ROOT/" ++ cid ++ "/r5-hw-composed.elf\" "
+  ++ "--admitted-receipt \"$OUT_ROOT/" ++ cid ++ "/admission-receipt.json\" "
+  ++ "--noble-pcc-bin \"$PCC\" "
+  ++ "--olean-dir \"$NOBLE_OLEAN_DIR\" "
+  ++ "--replay-admission --verify-tamper-control "
+  ++ "--out-json \"$OUT_ROOT/" ++ cid ++ "/kvm-observed-run.json\"; "
+  ++ "else "
+  ++ "bash scripts/test-r5-composed-nvme-kvm.sh "
+  ++ "--profile r5-hw-authorized-nvme-submit "
+  ++ "--candidate-nvme-ssa \"" ++ ssa ++ "\" "
+  ++ "--elf \"$OUT_ROOT/" ++ cid ++ "/r5-hw-composed.elf\" "
+  ++ "--admitted-receipt \"$OUT_ROOT/" ++ cid ++ "/admission-receipt.json\" "
+  ++ "--noble-pcc-bin \"$PCC\" "
+  ++ "--replay-admission --verify-tamper-control "
+  ++ "--out-json \"$OUT_ROOT/" ++ cid ++ "/kvm-observed-run.json\"; "
+  ++ "fi; "
+  ++ "echo \"" ++ cid ++ ":kvm-and-tamper-ok\""
+in
+
+let cross_ab_cmd =
+  prologue
+  ++ "python3 -c '"
+  ++ "import json, os, subprocess, sys; "
+  ++ "root = os.environ.get(\"NOBLE_STEP3_OUT_DIR\", \"artifacts/step3\"); "
+  ++ "pcc = os.environ.get(\"NOBLE_PCC_BIN\", \"target/release/noble-pcc\"); "
+  ++ "a = json.load(open(os.path.join(root, \"candidate-a/admission-receipt.json\"))); "
+  ++ "b = json.load(open(os.path.join(root, \"candidate-b/admission-receipt.json\"))); "
+  ++ "assert a[\"admitted\"] and b[\"admitted\"] and a[\"live_replayed\"] and b[\"live_replayed\"]; "
+  ++ "ea, eb = a[\"entries\"][0], b[\"entries\"][0]; "
+  ++ "assert ea[\"spec_id\"] == eb[\"spec_id\"] == \"1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f\"; "
+  ++ "assert ea[\"contract_id\"] == eb[\"contract_id\"] == \"02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a\"; "
+  ++ "assert ea[\"abi_id\"] == eb[\"abi_id\"] == \"ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99\"; "
+  ++ "assert a[\"dossier_blake3\"] == b[\"dossier_blake3\"] == \"c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6\"; "
+  ++ "assert a[\"dossier_approval_blake3\"] == b[\"dossier_approval_blake3\"] == \"6a36014a76e731c328929cf02eecca562e2d2d06c05bff2f787404acb79009f7\"; "
+  ++ "assert a[\"image_blake3\"] != b[\"image_blake3\"]; "
+  ++ "assert a[\"admitted_os_image_digest\"] != b[\"admitted_os_image_digest\"]; "
+  ++ "assert ea[\"len\"] != eb[\"len\"] and ea[\"canonical_ssa_blake3\"] != eb[\"canonical_ssa_blake3\"]; "
+  ++ "for elf, ssa in ["
+  ++ "(os.path.join(root, \"candidate-a/r5-hw-composed.elf\"), \"kernels/os/os_nvme_queue_v2_ai_b.nssa\"), "
+  ++ "(os.path.join(root, \"candidate-b/r5-hw-composed.elf\"), \"kernels/os/os_nvme_queue_v2.nssa\")"
+  ++ "]: "
+  ++ "  r = subprocess.run([pcc, \"verify-release-profile\", \"--profile\", \"r5-hw-authorized-nvme-submit\", \"--elf\", elf, \"--candidate-nvme-ssa\", ssa, \"--require-live-replay\"], capture_output=True, text=True); "
+  ++ "  assert r.returncode != 0, f\"crossed ELF/SSA unexpectedly succeeded: {elf} + {ssa}\"; "
+  ++ "for elf, ssa, rec in ["
+  ++ "(os.path.join(root, \"candidate-a/r5-hw-composed.elf\"), \"kernels/os/os_nvme_queue_v2.nssa\", os.path.join(root, \"candidate-b/admission-receipt.json\")), "
+  ++ "(os.path.join(root, \"candidate-b/r5-hw-composed.elf\"), \"kernels/os/os_nvme_queue_v2_ai_b.nssa\", os.path.join(root, \"candidate-a/admission-receipt.json\"))"
+  ++ "]: "
+  ++ "  r = subprocess.run([\"bash\", \"scripts/test-r5-composed-nvme-kvm.sh\", \"--profile\", \"r5-hw-authorized-nvme-submit\", \"--candidate-nvme-ssa\", ssa, \"--elf\", elf, \"--admitted-receipt\", rec], capture_output=True, text=True); "
+  ++ "  assert r.returncode != 0, f\"crossed receipt unexpectedly succeeded: {elf} + {rec}\"; "
+  ++ "print(\"STEP3_LATTICE_DAG_CROSS_AB_PASS=1\")'"
+in
+
+(
 {
-  schema_version = "noble-lattice-workflow-dag/v1",
-  workflow_id = "noble-step3-build-admit-kvm",
-  milestone = "Step-3-Blind-AI-Synthesized-NVMe-Replacement",
-  owner = "noble-maintainers",
-  artifact_root = "artifacts/step3",
-  frozen_dossier = {
-    dossier_path = "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json",
-    approval_path = "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.approval.json",
-    dossier_blake3 = "c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6",
-    approval_blake3 = "6a36014a76e731c328929cf02eecca562e2d2d06c05bff2f787404acb79009f7",
-    spec_id = "1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f",
-    contract_id = "02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a",
-    abi_id = "ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99",
-    spec_sem_id = "noble-composed-auth-nvme-behavioral-sem/v1",
-    release_profile = "r5-hw-composed-authorized-nvme",
+  meta = {
+    name = "noble-step3-build-admit-kvm",
+    description = "Noble Step 3 Day-30 North Star DAG: parallel synth-check -> build-pvh-elf -> triple-kernel r5-hw-authorized-nvme-submit admission -> post-admission QEMU KVM + 1-bit tamper control for Candidate A (os_nvme_queue_v2.nssa) and Blind Cross-Family AI Impl B (os_nvme_queue_v2_ai_b.nssa), joined via native Merge into cross-A/B invariant and crossed-artifact negative controls.",
+    created = "2026-12-07T05:55:00Z",
+    modified = "2026-12-07T21:10:00Z",
   },
-  candidates = all_candidates,
-  nodes = std.array.concat candidate_a.stages candidate_b.stages,
-  edges = std.array.concat candidate_a.edges candidate_b.edges,
-  dual_candidate_invariants = [
-    "candidate-a-and-candidate-b-share-identical-frozen-dossier-spec-contract-abi",
-    "candidate-b-canonical-ssa-blake3-differs-from-candidate-a",
-    "candidate-b-compiled-bytes-len-and-image-blake3-differ-from-candidate-a",
-    "candidate-b-passes-reflective-triple-kernel-admission-with-zero-per-candidate-lean",
-    "noble-synth-check-binary-contains-zero-embedded-candidate-a-source-strings",
-    "zero-modifications-to-frozen-dossier-or-approval-json",
+  nodes = [
+    shell_node 0 "cand-a-synth-check" 0 0 0,
+    shell_node 1 "cand-a-build-pvh-elf" 4 1 0,
+    shell_node 2 "cand-a-admit-triple-kernel" 8 2 0,
+    shell_node 3 "cand-a-post-admission-kvm" 12 3 0,
+    shell_node 4 "cand-b-synth-check" 16 0 1,
+    shell_node 5 "cand-b-build-pvh-elf" 20 1 1,
+    shell_node 6 "cand-b-admit-triple-kernel" 24 2 1,
+    shell_node 7 "cand-b-post-admission-kvm" 28 3 1,
+    merge_node 8 "join-candidates" 32 ["cand_a", "cand_b"] 4 0,
+    shell_node 9 "cross-ab-invariants-and-negative-controls" 35 5 0,
   ],
-  non_claims = [
-    "synth-check-fast-diagnostic-is-not-formal-proof-admission",
-    "untrusted-build-artifact-is-not-verified-until-admit-triple-kernel-passes",
-    "qemu-kvm-observed-run-is-not-hardware-silicon-proof",
+  edges = [
+    { source = 1, target = 4 },
+    { source = 5, target = 8 },
+    { source = 9, target = 12 },
+    { source = 17, target = 20 },
+    { source = 21, target = 24 },
+    { source = 25, target = 28 },
+    { source = 13, target = 32 },
+    { source = 29, target = 33 },
+    { source = 34, target = 35 },
   ],
-} | Step3WorkflowDag
+  configs = [
+    shell 0 30 (mk_synth_cmd "candidate-a" "kernels/os/os_nvme_queue_v2.nssa"),
+    shell 1 120 (mk_build_cmd "candidate-a" "kernels/os/os_nvme_queue_v2.nssa"),
+    shell 2 2400 (mk_admit_cmd "candidate-a" "kernels/os/os_nvme_queue_v2.nssa"),
+    shell 3 2400 (mk_kvm_cmd "candidate-a" "kernels/os/os_nvme_queue_v2.nssa"),
+    shell 4 30 (mk_synth_cmd "candidate-b" "kernels/os/os_nvme_queue_v2_ai_b.nssa"),
+    shell 5 120 (mk_build_cmd "candidate-b" "kernels/os/os_nvme_queue_v2_ai_b.nssa"),
+    shell 6 2400 (mk_admit_cmd "candidate-b" "kernels/os/os_nvme_queue_v2_ai_b.nssa"),
+    shell 7 2400 (mk_kvm_cmd "candidate-b" "kernels/os/os_nvme_queue_v2_ai_b.nssa"),
+    merge 8 "collect" ["cand_a", "cand_b"],
+    shell 9 300 cross_ab_cmd,
+  ],
+} | Workflow
+)

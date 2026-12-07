@@ -1,0 +1,135 @@
+// NVMe 1.4 Queue (v2) Primitive Leaf -- clean-room implementation "ai_b".
+//
+// Shape: every reject path is decided before the first store, so rejects
+// execute zero buf.store.* ops. %rc defaults to -95 (bad header / bad op /
+// bad command) and is only overwritten on the paths that prove otherwise.
+@pre writable_const 0 4096
+@pre writable_const 1 128
+fn os_nvme_queue_v2_ai_b_exec(buf.u8 %nvme, buf.u8 %io, %op: i64, %permit: i64) -> i64 {
+    let mut %rc = const -95
+    %qsize = buf.load.u64 %nvme, 0
+    %q_ok = i64.eq %qsize, 16
+    if %q_ok {
+        %is_submit = i64.eq %op, 1
+        if %is_submit {
+            // ---- SUBMIT: validate (all unsigned, overflow-safe) ----
+            %opcode = buf.load.u64 %io, 32
+            %nsid = buf.load.u64 %io, 40
+            %slba = buf.load.u64 %io, 48
+            %nlb = buf.load.u64 %io, 56
+            %prp1 = buf.load.u64 %io, 64
+            %max_lba = buf.load.u64 %nvme, 32
+
+            %v_opc = i64.ule %opcode, 2
+            %v_ns = i64.eq %nsid, 1
+            %prp_lo = i64.and %prp1, 4095
+            %v_prp = i64.eq %prp_lo, 0
+            // 1 <= nlb <= 8  <=>  (nlb - 1) <u 8 under wrapping sub
+            %nlb_m1 = i64.sub %nlb, 1
+            %v_nlb = i64.ult %nlb_m1, 8
+            // slba + nlb <= max_lba without overflow:
+            // slba <= max_lba && nlb <= max_lba - slba
+            %v_slba = i64.ule %slba, %max_lba
+            %room = i64.sub %max_lba, %slba
+            %v_room = i64.ule %nlb, %room
+
+            %v1 = i64.and %v_opc, %v_ns
+            %v2 = i64.and %v_prp, %v_nlb
+            %v3 = i64.and %v_slba, %v_room
+            %v4 = i64.and %v1, %v2
+            %valid = i64.and %v4, %v3
+            if %valid {
+                %submitted = buf.load.u64 %nvme, 40
+                %completed = buf.load.u64 %nvme, 48
+                %inflight = i64.sub %submitted, %completed
+                %full = i64.uge %inflight, 16
+                if %full {
+                    set %rc = const -97
+                } else {
+                    // ---- submit_accept ----
+                    %sq_tail = buf.load.u64 %nvme, 8
+                    %slot = i64.and %sq_tail, 15
+                    %slot_off = i64.shl %slot, 6
+                    %sq0 = i64.add %slot_off, 64
+                    %sq4 = i64.add %slot_off, 68
+                    %sq8 = i64.add %slot_off, 72
+                    %sq16 = i64.add %slot_off, 80
+                    %sq24 = i64.add %slot_off, 88
+                    %sq32 = i64.add %slot_off, 96
+                    %sq40 = i64.add %slot_off, 104
+                    %sq48 = i64.add %slot_off, 112
+                    %sq52 = i64.add %slot_off, 116
+                    %sq56 = i64.add %slot_off, 120
+
+                    %cid = i64.and %submitted, 0xFFFF
+                    %cid_hi = i64.shl %cid, 16
+                    %cdw0 = i64.or %cid_hi, %opcode
+                    %tail_p1 = i64.add %sq_tail, 1
+                    %new_tail = i64.and %tail_p1, 15
+                    %new_submitted = i64.add %submitted, 1
+
+                    buf.store.u32 %nvme, %sq0, %cdw0
+                    buf.store.u32 %nvme, %sq4, %nsid
+                    buf.store.u64 %nvme, %sq8, 0
+                    buf.store.u64 %nvme, %sq16, 0
+                    buf.store.u64 %nvme, %sq24, %prp1
+                    buf.store.u64 %nvme, %sq32, 0
+                    buf.store.u64 %nvme, %sq40, %slba
+                    buf.store.u32 %nvme, %sq48, %nlb_m1
+                    buf.store.u32 %nvme, %sq52, 0
+                    buf.store.u64 %nvme, %sq56, 0
+
+                    buf.store.u64 %nvme, 8, %new_tail
+                    buf.store.u64 %nvme, 40, %new_submitted
+                    buf.store.u64 %io, 104, %cid
+                    buf.store.u64 %io, 112, %new_tail
+                    set %rc = const 0
+                }
+            } else {
+                // submit_bad_cmd: explicit arm (zero stores executed)
+                set %rc = const -95
+            }
+        } else {
+            %is_poll = i64.eq %op, 2
+            if %is_poll {
+                // ---- POLL ----
+                %cq_head = buf.load.u64 %nvme, 16
+                %cq_phase = buf.load.u64 %nvme, 24
+                %cslot = i64.and %cq_head, 15
+                %cslot_off = i64.shl %cslot, 4
+                %cq12 = i64.add %cslot_off, 1100
+                %cq14 = i64.add %cslot_off, 1102
+                %cqe_cid = buf.load.u16 %nvme, %cq12
+                %cqe_status = buf.load.u16 %nvme, %cq14
+                %p = i64.and %cqe_status, 1
+                %stale = i64.ne %p, %cq_phase
+                if %stale {
+                    set %rc = const 1
+                } else {
+                    %head_p1 = i64.add %cq_head, 1
+                    %new_head = i64.and %head_p1, 15
+                    %wrapped = i64.eq %new_head, 0
+                    %new_phase = i64.xor %cq_phase, %wrapped
+                    %completed_p = buf.load.u64 %nvme, 48
+                    %new_completed = i64.add %completed_p, 1
+
+                    buf.store.u64 %nvme, 16, %new_head
+                    buf.store.u64 %nvme, 24, %new_phase
+                    buf.store.u64 %nvme, 48, %new_completed
+                    buf.store.u64 %io, 96, %cqe_cid
+                    buf.store.u64 %io, 104, %new_head
+                    buf.store.u64 %io, 112, %new_phase
+
+                    %sf = i64.and %cqe_status, 0xFFFE
+                    %sf_zero = i64.eq %sf, 0
+                    if %sf_zero {
+                        set %rc = const 0
+                    } else {
+                        set %rc = const -96
+                    }
+                }
+            }
+        }
+    }
+    ret %rc
+}

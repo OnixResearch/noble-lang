@@ -1,0 +1,171 @@
+= Step 3 Blind Cross-Family AI NVMe Replacement Receipts (`r5-hw-authorized-nvme-submit`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, step3, blind-ai, reflective-pcc, option-a, triple-kernel, release-profile, receipts, observed-run
+:updated: 2026-12-07
+
+== 1. Day-30 North Star Summary (Same Frozen `noble-pcc` Binary Admits Both A & Blind Cross-Family AI Impl B)
+
+Step 3 establishes Noble's **Option A candidate-parametric behavioral admission** (`ReleaseProfile::R5HwAuthorizedNvmeSubmit` / `r5-hw-authorized-nvme-submit`), proving that a **frozen, unchanged `noble-pcc` binary** (`sha256 = 0d967dbecf09e70000fef6dcebf23c8057484ec271040b888e942edd36fdaa17`, frozen at commit `86bc77b4` **before** blind synthesis began) admits **both**:
+
+1. **Candidate A (`kernels/os/os_nvme_queue_v2.nssa`, Gemini 4 Neon baseline)**, and
+2. **Post-Freeze Blind Cross-Family AI Implementation B (`kernels/os/os_nvme_queue_v2_ai_b.nssa`, Anthropic Fable 5.2)** — synthesized in a clean-room workspace containing **only** the untouched frozen Step 2 behavioral dossier (`r5-composed-auth-nvme.v1.json`), standalone ABI/syntax spec (`LEAF_ABI_AND_NSSA_SPEC.md`), and the zero-embedded-source `noble-synth-check` diagnostic binary (`strings` leak count = `0`, audited `40`-event JSONL transcript with `BLINDNESS_VIOLATIONS = 0`),
+
+with **zero per-candidate Lean files, zero untrusted tactics, zero edits to `noble-pcc` or Lean semantics after freeze, zero edits to the Step 2 frozen dossier or detached human approval, and Option B hard-disabled**.
+
+[cols="2,3,3", options="header"]
+|===
+| Dimension | Candidate A (`os_nvme_queue_v2.nssa`) | Blind Cross-Family AI Impl B (`os_nvme_queue_v2_ai_b.nssa`)
+
+| Author Model & Isolation
+| Gemini 4 Neon (Step 2 baseline)
+| Anthropic Fable 5.2 (`underclass/claude-fable-5-2`), post-freeze clean-room (`BLINDNESS_VIOLATIONS = 0`, `40` tool events audited)
+
+| Frozen `noble-pcc` SHA-256
+| `0d967dbecf09e70000fef6dcebf23c8057484ec271040b888e942edd36fdaa17`
+| **IDENTICAL** (`0d967dbecf09e70000fef6dcebf23c8057484ec271040b888e942edd36fdaa17`, `0` bytes changed)
+
+| Release Profile & Theorem
+| `r5-hw-authorized-nvme-submit` / `consumer_parametric_e2e_certified`
+| **IDENTICAL** (`r5-hw-authorized-nvme-submit` / `consumer_parametric_e2e_certified`)
+
+| Layer 1 `spec_id`
+| `1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f`
+| **IDENTICAL**
+
+| Layer 2 `contract_id`
+| `02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a`
+| **IDENTICAL**
+
+| Layer 3 `abi_id` (`<= 1,536 B` stack)
+| `ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99`
+| **IDENTICAL**
+
+| Frozen Dossier (`dossier_blake3`)
+| `c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6` (`2,516` cases, `100%` mutation kill)
+| **IDENTICAL** (untouched Step 2 dossier)
+
+| Detached Approval (`approval_blake3`)
+| `6a36014a76e731c328929cf02eecca562e2d2d06c05bff2f787404acb79009f7`
+| **IDENTICAL**
+
+| Child 3 Source SHA-256
+| `cdb60d8812c8c3408487d0e58c48c7a77923ac7f6527a903e70c62f3872e727e` (`232` lines)
+| `888ff79a643db06ffe6f7413dce602453a72938e5b95fc2073ce71ad95145040` (`135` lines)
+
+| Child 3 `canonical_ssa_blake3`
+| `ecaddc94e8dd7c755b5c2ecad5b1a890234c5a97c9d30f540f890aa7a924efa6`
+| `7943cda3460a53b7e4e9329d148c7a78091f7abca3e6bbcae0c493dd59634317`
+
+| Child 3 v2 `SwImportId`
+| `3f367437de8a26b389a69c5f8a210a9663f8140f876eb731b4cb451683016c87`
+| `6acb9e29c9356e7cebe3f33b19aa7387be00eb7c4982372740d5796c7d42851b`
+
+| Child 3 Code Size / Stack Bound
+| `3,523 B` / `904 B` (`<= 1,376 B`)
+| `3,944 B` / `1,096 B` (`<= 1,376 B`)
+
+| Linked Root Len / Peak Stack
+| `13,891 B` / `1,112 B` (`<= 1,536 B`)
+| `14,312 B` / `1,256 B` (`<= 1,536 B`)
+
+| Linked Root `canonical_ssa_blake3`
+| `e0ab4d7aeb64b231dc01293a01a84a4c7c7c2792ed0f4028a1173a1d8559351e`
+| `707773503d79bfca2fa4a733e78a5dc1900d106bcc4e0bd3ff6df701e19f27bd`
+
+| Linked Root `range_blake3`
+| `9b009dccdce94dd159413b9f3f9ee94bf67ae81e750ae7cc2349de9e38c887dd`
+| `c87942b36b7bcf18428825a371918900fff4c679935eda50461afcad0ac90d54`
+
+| Proven Body Union (`total = 20,480 B`)
+| `13,857 B` (`34 B` inter-fn `0xCC` padding excluded)
+| `14,278 B` (`34 B` inter-fn `0xCC` padding excluded)
+
+| Unverified RX Bytes (vs `58,007 B`)
+| **`6,623 B`** (`-51,384 B`, `-88.58%`)
+| **`6,202 B`** (`-51,805 B`, `-89.31%`)
+
+| Shipping PVH ELF (`45,056 B`) BLAKE3
+| `e57608ef93009ce262d46a4a8f647d0b01743b40a76172bd93f560a33ec65fb2`
+| `29321019b561c4c5aca4cc9f073faf9980d94e3bdeb46586caa557dd278f44a2`
+
+| Shipping PVH ELF SHA-256
+| `0d3f25758fd8be85b9a9fb57fa9772df058a547ff0f1606e7cdfe91f7bd3158f`
+| `d540637a014ed74e244d8d4bfed6af288e5c8122d3ce8f21b727d193d1b7a37c`
+
+| Sealed `AdmittedOsImage` Digest
+| `72e07b701fa13e23403d468a431380ca8a09dabdc78e0286f1b98afe6d91c898`
+| `ec9c6ac8ee03d996c814b4c774fa88941f314635f4b56b68a36c7e8dbc484829`
+
+| Root v2 `ReleaseReceipt` Digest
+| `19848b783b9a48ba74a8ba1f2e3035eba6ec5e7865845e293f9fe87c9b7c1925`
+| `a9a1468580e949acded2e61916a36ca09af9a1dda59819a3f8df924043f8edd7`
+
+| Child 3 v2 `ReleaseReceipt` Digest
+| `65a2fa9f27e5195a5047bedb528cde58cff0f0e0f1543dc0420bc8187f13272f`
+| `4f4537c2f3a929e7f754af13eeaae9f9acaf5befccb785801d526aabd2747f5e`
+
+| `CertifiedRootGraph` Digest
+| `5b336dcfbfb5511ebcd00455446e280ed779e104ae108e29f4cbd3e52130a038`
+| `f0acee99b1adb0bdfdc9056bd5d04de9b6b225838d527482cc31fb46c149c257`
+
+| Bridge Receipt Digest (`0` non-root edges)
+| `afc45bd767ffb3d36bc94b7bdca7a984f6df0ff9e9a5bb5322105bf9ef6e672c`
+| `19d9710a03a6aceee59854ec5db89af1ab4575a7dc0ccd28410e691d23746c9c`
+
+| Ratchet Verdict Digest
+| `8c92cc9df637920bd7c80955915cfbac1b1a725ef6a5c7c2cbc0da7b873c4411`
+| `3150be0b6be2a64f7edc2880f5e5c91384a396b049256cce57809bc6484dcc25`
+
+| Triple-Kernel Export Digest (`con-ron` `9,121` decls)
+| `39834d65818dd54d1354663ff5f183a2609432d2e325261c7095cf1243817ede`
+| `d12151e327698745790cddf8229e41902fc56dce148a92c1440d8e50ca15f1a3`
+|===
+
+== 2. Substantive Control-Flow & Data-Flow Divergence (Candidate A vs Blind AI Impl B)
+
+Blind Cross-Family AI Impl B (`kernels/os/os_nvme_queue_v2_ai_b.nssa`, `135` lines) is not a variable-renamed copy of Candidate A (`232` lines) — it exhibits genuine structural and algebraic divergence discharged uniformly by `NobleNvmeQueueReflectiveSem.checkNvmeV2QueueContract`:
+
+1. **Dynamic per-field offset arithmetic vs hoisted base-pointer table:** Candidate A pre-computes 12 section-base pointers (`%p_sq_cdw0..%p_sq_cdw14`, `%p_cq_cid`, `%p_cq_stat`) at function entry and masks `(slot << 6) & 0x3C0` / `(cslot << 4) & 0xF0`. Blind AI Impl B computes zero section-base pointers at entry and uses unmasked constant shifts (`i64.shl %slot, 6`, `i64.shl %cslot, 4`) + inline per-field `i64.add` directly on `%nvme` (discharged by the general constant-shift interval transfer rule added to `X86_64StoreWorldSem.swTransferBinOp` at `86bc77b4`).
+2. **Wrapping-subtraction range-check idiom:** Candidate A tests `1 <= nlb && nlb <= 8` with two separate unsigned comparisons (`i64.ule 1, %nlb` and `i64.ule %nlb, 8`). Blind AI Impl B tests `(nlb - 1) <u 8` (`%nlb_m1 = i64.sub %nlb, 1; i64.ult %nlb_m1, 8`) and reuses `%nlb_m1` directly as `CDW12`.
+3. **Balanced binary conjunction tree vs left-linear chain:** Candidate A evaluates validation flags in a 6-step left-linear chain; Blind AI Impl B evaluates a balanced binary tree (`v1 = opc & ns`, `v2 = prp & nlb`, `v3 = slba & room`, `v4 = v1 & v2`, `valid = v4 & v3`).
+4. **Inverted branch polarity on BOTH full-queue and stale-CQE paths:** Candidate A branches on `%has_space = i64.ult %inflight, 16` (`then` = accept) and `%phase_ok = i64.eq %p, %cq_phase` (`then` = consume); Blind AI Impl B inverts both predicates (`%full = i64.uge %inflight, 16` with `then` = `-97`; `%stale = i64.ne %p, %cq_phase` with `then` = `1`).
+5. **Inline immediates & distinct machine footprint:** Candidate A hoists 25 `%c*` constants at entry; Blind AI Impl B uses inline immediates (`set %rc = const ...`), producing `+421 B` distinct machine code (`3,944 B` vs `3,523 B`), `+192 B` distinct child stack (`1,096 B` vs `904 B`), and `-421 B` lower unverified RX (`6,202 B` vs `6,623 B`).
+
+== 3. Option A Custody, Triple-Kernel Discharge & Negative Controls
+
+* **Pinned 16-Module Option A Source & Base Closure (`86bc77b4`):**
+  ** `source_closure_blake3 = 37a87fbcf888b1c4075dddef82a4672cc20379a7aed392310b462d74682b8e57`
+  ** `base_closure_blake3 = 1c96c7bfab1234bdcda35996ee40e47db7998a4a74b5c78f306f96984373c0b2`
+  ** Trust model: `lean4.35+nanoda-8MB+con-ron-verified+leanchecker-paranoid` (`0 sorryAx`, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`, `con_ron_declarations_checked = 9,121`, strict `8,388,608 B` `nanoda_bin` stack, `leanchecker-paranoid --fresh`).
+  ** Exact closed monomorphic `ExportDag` AST check on `consumer_parametric_e2e_certified` (`11` binders, `14` let-bindings, `18` conjuncts, dynamic stack `<= 1,536 B` / Child 3 `<= 1,376 B`, zero-hint trailing-`0xCC` Child 3 extraction from ONE immutable `LoaderImage<StaticPvh>`).
+  ** Verus pinned proof closure (`scripts/verify-verus.sh`): `400` verified, `0` errors, `13` pinned closure artifacts, all `64` named production obligations PASS.
+* **Decisive Negative Controls (ALL Fail-Closed):**
+  1. **Crossed source/ELF (both directions on frozen `noble-pcc`):** `Image A ELF + Blind B .nssa` -> rejected (`E_PCC_SW_BYTES_MISMATCH`); `Image B ELF + Candidate A .nssa` -> rejected (`E_PCC_SW_BYTES_MISMATCH`).
+  2. **Crossed receipt substitution (both directions):** `Image A + Admission Receipt B` -> rejected (`exit = 1`, `external_receipt_digest_matched = false`, `release_admitted = false`); `Image B + Admission Receipt A` -> rejected (`exit = 1`, `external_receipt_digest_matched = false`, `release_admitted = false`). Also verified on `UntrustedReceipt::revalidate_against` (`E_RELEASE_RECEIPT_ARTIFACT_MISMATCH`).
+  3. **Wrong Child 3 offset:** Shifted Child 3 by `16 B` -> rejected (`E_PROFILE_PARAMETRIC_LAYOUT_INVALID`).
+  4. **Well-formed, byte-valid, `os_roles`-passing Buggy Candidate C (`i64.slt` on `inflight < 16`):** Passes static layout/Verus/bridge checks and fails live reflective contract check (`E_PCC_NVME_QUEUE_CONTRACT_FAILED`).
+  5. **Legacy `BehavioralContractOnly` refusal preserved:** `r5-hw-nvme-connected`, `r5-hw-composed-authorized-nvme`, and `r5-hw-full` continue to fail closed with `E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED`.
+  6. **1-bit linked-root tamper on BOTH Image A and Blind Image B:** Rejected live under `--profile r5-hw-authorized-nvme-submit --candidate-nvme-ssa ... --require-live-replay` (`tamper_control_rejected_root_1bit = true`).
+
+== 4. Guarded Zen 5 Silicon Parity & Live Post-Admission QEMU KVM (`evidence_class = "ObservedRun"`)
+
+* **6,000-Call `PROT_NONE` + 4 KiB Stack-Poisoned AMD Zen 5 Silicon Differential Parity (CI-Enforced):**
+  ** Candidate A (`r5_composed_nvme_auth_guarded_silicon_6000_parity`): `6,000/6,000` calls (`300` epochs), `0` mismatches, `0` ABI clobbers, `13,891 B`.
+  ** Blind AI Impl B (`r5_composed_nvme_auth_guarded_silicon_6000_parity_ai_b`): `6,000/6,000` calls (`300` epochs), `0` mismatches, `0` ABI clobbers, `14,312 B`.
+* **Blind `noble-synth-check` Zero-Leak Gate (`0` matches in `strings` for `os_nvme_queue_v2_exec|p_sq_cdw0|m_sq`):**
+  ** Candidate A: `10,000/10,000` differential + write-footprint checks PASS (`5 ms`).
+  ** Blind AI Impl B: `10,000/10,000` differential + write-footprint checks PASS (`4 ms`).
+* **Post-Admission Live QEMU KVM Acceptance (`scripts/test-r5-composed-nvme-kvm.sh --profile r5-hw-authorized-nvme-submit --replay-admission --verify-tamper-control`, strictly `"evidence_class": "ObservedRun"`):**
+  ** **Candidate A (`14/14` checks PASS):** `release_admitted = true`, `admission_replayed_on_boot_copy = true`, `external_receipt_digest_matched = true`, `admitted_os_image_digest = 72e07b70...`, `elf_blake3_pre == elf_blake3_post == e57608ef...`, `tamper_control_rejected_root_1bit = true`, `qemu_exit_code = 0`, serial `["AUTH_NVME_WRITE_OK", "UNAUTH_NVME_DENIED"]`, LBA 0 `NOBLE_AUTH_NVME_LBA0_OK_V2` (`0` bytes revoked payload, tail zeroed), `qemu_trace_sq1_doorbell_count = 1`, `qemu_trace_cq1_doorbell_count = 1`.
+  ** **Blind AI Impl B (`14/14` checks PASS):** `release_admitted = true`, `admission_replayed_on_boot_copy = true`, `external_receipt_digest_matched = true`, `admitted_os_image_digest = ec9c6ac8...`, `elf_blake3_pre == elf_blake3_post == 29321019...`, `tamper_control_rejected_root_1bit = true`, `qemu_exit_code = 0`, serial `["AUTH_NVME_WRITE_OK", "UNAUTH_NVME_DENIED"]`, LBA 0 `NOBLE_AUTH_NVME_LBA0_OK_V2` (`0` bytes revoked payload, tail zeroed), `qemu_trace_sq1_doorbell_count = 1`, `qemu_trace_cq1_doorbell_count = 1`.
+* **Typed Native Lattice Nickel DAG (`workflows/step3-build-admit-kvm.ncl`):**
+  ** Verified with `nickel typecheck`, `nickel export`, `lattice import` (`Imported 'noble-step3-build-admit-kvm'`), and `lattice authority inspect` (`schema = lattice.standalone-effect-authority.v1`, 2 parallel candidate lanes + native `Merge` + cross-A/B invariant/negative-control node), wired into `.github/workflows/noble-ci.yml` (`lattice-workflow-dag-gate`).
+
+== 5. Honest Remaining Boundaries & Upstream Friction Audit
+
+* **Option B remains hard-disabled:** Only Option A (pinned consumer-owned reflective symbolic checker) is enabled in production `noble-pcc`. Contracts exceeding Option A's reflective fragment still require dedicated OS-sandboxed export confinement before Option B may ever open.
+* **Single-leaf parametric scope today:** Step 3 parameterizes Child 3 (`os_nvme_queue_v2*`) inside the composed 5-node NVMe-auth root; the remaining 3 children (`boot_init`, `cap_arena`, `gpu_auth`) remain pinned.
+* **Hardware/VMM assumptions & detached approval unchanged from Step 2:** `HW_PVH_LOADER_INTEGRITY`, `HW_X86_MMU_WX_ENFORCEMENT`, `HW_SINGLE_CORE_IF0_POLL_MODE`, `HW_NVME_PCI_DMA_BOUNDARY`, and `detached_repository_approval_record_no_external_pk_key` remain explicitly carried on every receipt.
+* **Legacy `r5-hw-full` preserved:** Continues to fail closed (`E_PROFILE_MISSING_CONNECTED_OBLIGATION`) until a connected `evalStoreWorldProg` proof for `os_gpu_compositor_exec` lands.
+* **Upstream Friction:** none

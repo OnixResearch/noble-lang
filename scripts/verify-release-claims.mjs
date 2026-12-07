@@ -988,6 +988,84 @@ function main() {
     }
 
     // -------------------------------------------------------------------------
+    // Stage 1H: Step 3 Parametric NVMe Submission (`r5-hw-authorized-nvme-submit`)
+    // Static structural + dynamic Verus boot/PT + bridge + ratchet check on BOTH
+    // Candidate A (`os_nvme_queue_v2.nssa`) and Blind Cross-Family AI Impl B
+    // (`os_nvme_queue_v2_ai_b.nssa`). Live triple-kernel admission runs in CI's
+    // self-hosted Nix gate and Lattice DAG gate.
+    // -------------------------------------------------------------------------
+    const step3CandASsa = path.join(REPO_ROOT, "kernels/os/os_nvme_queue_v2.nssa");
+    const step3CandBSsa = path.join(REPO_ROOT, "kernels/os/os_nvme_queue_v2_ai_b.nssa");
+    const step3ImgAElf = path.join(tmpDir, "step3-img-a.elf");
+    const step3ImgBElf = path.join(tmpDir, "step3-img-b.elf");
+    runCmd(
+      nobleLowerBin,
+      ["build-pure-noble-os", "--r5-hw-composed", "--nvme-queue-ssa", step3CandASsa, "--out", step3ImgAElf],
+      { label: "Step 3 build-pure-noble-os Candidate A" }
+    );
+    runCmd(
+      nobleLowerBin,
+      ["build-pure-noble-os", "--r5-hw-composed", "--nvme-queue-ssa", step3CandBSsa, "--out", step3ImgBElf],
+      { label: "Step 3 build-pure-noble-os Blind AI Impl B" }
+    );
+    const step3StaticA = JSON.parse(
+      runCmd(
+        noblePccBin,
+        [
+          "verify-release-profile",
+          "--profile",
+          "r5-hw-authorized-nvme-submit",
+          "--elf",
+          step3ImgAElf,
+          "--candidate-nvme-ssa",
+          step3CandASsa,
+        ],
+        { label: "Step 3 static verify-release-profile Candidate A" }
+      ).stdout
+    );
+    const step3StaticB = JSON.parse(
+      runCmd(
+        noblePccBin,
+        [
+          "verify-release-profile",
+          "--profile",
+          "r5-hw-authorized-nvme-submit",
+          "--elf",
+          step3ImgBElf,
+          "--candidate-nvme-ssa",
+          step3CandBSsa,
+        ],
+        { label: "Step 3 static verify-release-profile Blind AI Impl B" }
+      ).stdout
+    );
+    for (const [label, rep, expUnverified, expLen] of [
+      ["Candidate A", step3StaticA, 6623, 13891],
+      ["Blind AI Impl B", step3StaticB, 6202, 14312],
+    ]) {
+      assert.equal(rep.passed, true, `${label} static parametric check must pass`);
+      assert.equal(rep.profile, "r5-hw-authorized-nvme-submit");
+      assert.equal(rep.admitted, false, `${label} unreplayed check must not set admitted=true`);
+      assert.equal(rep.live_replayed, false);
+      assert.equal(rep.authority_mode, "static-profile-check-unreplayed");
+      assert.equal(rep.dossier_blake3, FROZEN_COMPOSED_IDENTITY.dossierBlake3);
+      assert.equal(rep.dossier_approval_blake3, composedApprovalBlake3);
+      assert.equal(rep.entries[0].spec_id, FROZEN_COMPOSED_IDENTITY.specId);
+      assert.equal(rep.entries[0].contract_id, FROZEN_COMPOSED_IDENTITY.contractId);
+      assert.equal(rep.entries[0].abi_id, FROZEN_COMPOSED_IDENTITY.abiId);
+      assert.equal(rep.entries[0].composition_theorem, "consumer_parametric_e2e_certified");
+      assert.equal(rep.unverified_rx_bytes, expUnverified);
+      assert.equal(rep.entries[0].len, expLen);
+      assert.equal(rep.composed_bridge_audit.bridge_to_nonroot_subsystem_edges, 0);
+      assert.equal(rep.ratchet_verdict.strict_reduction_satisfied, true);
+    }
+    assert.notEqual(step3StaticA.image_blake3, step3StaticB.image_blake3);
+    assert.notEqual(step3StaticA.entries[0].range_blake3, step3StaticB.entries[0].range_blake3);
+    assert.notEqual(
+      step3StaticA.entries[0].canonical_ssa_blake3,
+      step3StaticB.entries[0].canonical_ssa_blake3
+    );
+
+    // -------------------------------------------------------------------------
     // Stage 2: Live Closed `ClaimRegistry` Gate via Real `noble-pcc` Binary
     // -------------------------------------------------------------------------
     const p2Nvme = readReceipt("verification/gpu-lower/receipts/p2-nvme-e2e-spec-receipt.json");
@@ -1406,6 +1484,22 @@ function main() {
             delta_vs_predecessor: composedStaticReport.ratchet_verdict.delta_vs_predecessor,
             tamper_neg_control: "E_LOADER_RANGE_BLAKE3_MISMATCH",
             live_replay: composedLiveSummary,
+          },
+          stage1_step3_parametric_nvme_submit_static: {
+            profile: "r5-hw-authorized-nvme-submit",
+            shared_spec_id: step3StaticA.entries[0].spec_id,
+            shared_contract_id: step3StaticA.entries[0].contract_id,
+            shared_abi_id: step3StaticA.entries[0].abi_id,
+            candidate_a: {
+              image_blake3: step3StaticA.image_blake3,
+              root_len: step3StaticA.entries[0].len,
+              unverified_rx_bytes: step3StaticA.unverified_rx_bytes,
+            },
+            candidate_b_blind_ai: {
+              image_blake3: step3StaticB.image_blake3,
+              root_len: step3StaticB.entries[0].len,
+              unverified_rx_bytes: step3StaticB.unverified_rx_bytes,
+            },
           },
           stage2_claim_counts: {
             provenance: bundleReport.provenance,

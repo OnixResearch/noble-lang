@@ -73,13 +73,18 @@ jobs:
       - name: Run Rust workspace test suite (including noble-pcc-core Verus-verified boot audit tests & guarded silicon parity)
         run: cargo test --locked --workspace
 
-      - name: Enforce repeatable 6,000-call PROT_NONE guarded silicon differential parity test (exact 1 passed; 0 ignored)
+      - name: Enforce repeatable 6,000-call PROT_NONE guarded silicon differential parity tests (Candidate A, Blind Cross-Family AI B & Regalloc Linked — exact 1 passed; 0 ignored)
         run: |
-          out="$(cargo test --locked -p noble-lower --lib -- --exact --nocapture store_world_regalloc::tests::regalloc_canonical_linked_guarded_silicon_differential_parity 2>&1 | tee /dev/stderr)"
-          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 1 passed; 0 failed; 0 ignored;'; then
-            echo "ERROR: guarded silicon differential parity test did not execute with exact '1 passed; 0 failed; 0 ignored;'" >&2
-            exit 1
-          fi
+          for t in \
+            store_world_regalloc::tests::regalloc_canonical_linked_guarded_silicon_differential_parity \
+            store_world_regalloc::tests::r5_composed_nvme_auth_guarded_silicon_6000_parity \
+            store_world_regalloc::tests::r5_composed_nvme_auth_guarded_silicon_6000_parity_ai_b; do
+            out="$(cargo test --locked -p noble-lower --lib -- --exact --nocapture "$t" 2>&1 | tee /dev/stderr)"
+            if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 1 passed; 0 failed; 0 ignored;'; then
+              echo "ERROR: guarded silicon parity test $t did not execute with exact '1 passed; 0 failed; 0 ignored;'" >&2
+              exit 1
+            fi
+          done
 
       - name: Enforce clippy -D warnings across all workspace targets
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -93,8 +98,20 @@ jobs:
           fi
           echo "PASS: noble-pcc has zero dependency on noble-lower"
 
-      - name: Build release noble-pcc and noble-lower binaries for release-profile & downstream gates
-        run: cargo build --locked --release -p noble-pcc -p noble-lower
+      - name: Build release noble-pcc, noble-lower, and noble-synth-check binaries for release-profile & Step 3 gates
+        run: cargo build --locked --release -p noble-pcc -p noble-lower --bins
+
+      - name: Enforce Step 3 noble-synth-check zero-embedded-source blindness & 10,000-case differential parity on Candidate A and Blind AI Impl B
+        run: |
+          set -euo pipefail
+          leak_count="$(strings target/release/noble-synth-check | grep -cE 'os_nvme_queue_v2_exec|p_sq_cdw0|m_sq' || true)"
+          if [ "$leak_count" -ne 0 ]; then
+            echo "ERROR: noble-synth-check leaked $leak_count candidate source symbols!" >&2
+            exit 1
+          fi
+          target/release/noble-synth-check --ssa kernels/os/os_nvme_queue_v2.nssa --json
+          target/release/noble-synth-check --ssa kernels/os/os_nvme_queue_v2_ai_b.nssa --json
+          echo "PASS: noble-synth-check zero-leak blindness (0 matches) and 10,000/10,000 parity on both A and Blind AI Impl B"
 
       - name: Run required End-to-End Release Profile & Claim Registry Gate (verify-release-profile + check-claim-registry)
         env:
@@ -399,15 +416,92 @@ jobs:
           run_exact_ignored pcc_store_world_regalloc::tests::regalloc_linked_sw_import_id_e2e_triple_kernel_and_cli_v2_revalidation
           run_exact_ignored pcc_report::tests::s1_live_producer_to_pcc_report_and_linkset_v2_leaf_roundtrip
           run_exact_ignored pcc_report::tests::s2_live_r5_composed_authorized_nvme_triple_kernel_admission_and_revalidation
+          run_exact_ignored pcc_report::tests::s3_live_r5_authorized_nvme_submit_candidate_a_and_alt_and_negative_controls
 
-      - name: Execute mandatory 6,000-call PROT_NONE guarded silicon differential parity test on self-hosted silicon
+      - name: Execute Step 3 Day-30 North Star live post-admission QEMU KVM acceptance on BOTH Candidate A and Blind Cross-Family AI Impl B using the SAME noble-pcc binary
+        env:
+          NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
+          NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: |
           set -euo pipefail
-          out="$(cargo test --locked -p noble-lower --lib -- --exact --nocapture store_world_regalloc::tests::regalloc_canonical_linked_guarded_silicon_differential_parity 2>&1 | tee /dev/stderr)"
-          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 1 passed; 0 failed; 0 ignored;'; then
-            echo "ERROR: Expected exact 'test result: ok. 1 passed; 0 failed; 0 ignored;' for guarded silicon parity test" >&2
-            exit 1
-          fi
+          ART_DIR="${{ runner.temp }}/ci-step3-artifacts"
+          rm -rf "$ART_DIR"
+          mkdir -p "$ART_DIR"
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          "$NOBLE_LOWER_BIN" build-pure-noble-os --r5-hw-composed --nvme-queue-ssa kernels/os/os_nvme_queue_v2.nssa --out "$WORK_DIR/img-a.elf"
+          "$NOBLE_LOWER_BIN" build-pure-noble-os --r5-hw-composed --nvme-queue-ssa kernels/os/os_nvme_queue_v2_ai_b.nssa --out "$WORK_DIR/img-b.elf"
+          bash scripts/test-r5-composed-nvme-kvm.sh \
+            --profile r5-hw-authorized-nvme-submit \
+            --candidate-nvme-ssa kernels/os/os_nvme_queue_v2.nssa \
+            --elf "$WORK_DIR/img-a.elf" \
+            --noble-pcc-bin "$NOBLE_PCC_BIN" \
+            --replay-admission \
+            --verify-tamper-control \
+            --out-json "$ART_DIR/step3-kvm-candidate-a.json"
+          bash scripts/test-r5-composed-nvme-kvm.sh \
+            --profile r5-hw-authorized-nvme-submit \
+            --candidate-nvme-ssa kernels/os/os_nvme_queue_v2_ai_b.nssa \
+            --elf "$WORK_DIR/img-b.elf" \
+            --noble-pcc-bin "$NOBLE_PCC_BIN" \
+            --replay-admission \
+            --verify-tamper-control \
+            --out-json "$ART_DIR/step3-kvm-candidate-b.json"
+
+      - name: Upload retained Step 3 post-admission KVM ObservedRun artifacts (Candidate A & Blind AI Impl B)
+        uses: actions/upload-artifact@v4
+        with:
+          name: step3-blind-ai-nvme-kvm-observed
+          path: |
+            ${{ runner.temp }}/ci-step3-artifacts/step3-kvm-candidate-a.json
+            ${{ runner.temp }}/ci-step3-artifacts/step3-kvm-candidate-b.json
+          if-no-files-found: error
+
+      - name: Execute mandatory 6,000-call PROT_NONE guarded silicon differential parity tests on self-hosted silicon
+        run: |
+          set -euo pipefail
+          for t in \
+            store_world_regalloc::tests::regalloc_canonical_linked_guarded_silicon_differential_parity \
+            store_world_regalloc::tests::r5_composed_nvme_auth_guarded_silicon_6000_parity \
+            store_world_regalloc::tests::r5_composed_nvme_auth_guarded_silicon_6000_parity_ai_b; do
+            out="$(cargo test --locked -p noble-lower --lib -- --exact --nocapture "$t" 2>&1 | tee /dev/stderr)"
+            if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. 1 passed; 0 failed; 0 ignored;'; then
+              echo "ERROR: Expected exact 'test result: ok. 1 passed; 0 failed; 0 ignored;' for $t" >&2
+              exit 1
+            fi
+          done
 
       - name: Enforce static TCB hygiene & zero-.olean gate after replay
         run: ./scripts/check-tcb-hygiene.sh
+
+  lattice-workflow-dag-gate:
+    name: Step 3 Typed Nickel Lattice DAG Gate (workflows/step3-build-admit-kvm.ncl)
+    runs-on: [self-hosted, linux, x64, lattice]
+    timeout-minutes: 120
+    steps:
+      - name: Check out source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Build release noble-pcc, noble-lower, and noble-synth-check binaries for Lattice DAG
+        run: cargo build --locked --release -p noble-pcc -p noble-lower --bins
+
+      - name: Typecheck, import, inspect authority, and execute Step 3 Lattice Nickel DAG
+        run: |
+          set -euo pipefail
+          nickel typecheck workflows/step3-build-admit-kvm.ncl
+          nickel export workflows/step3-build-admit-kvm.ncl > /dev/null
+          LDIR="$(mktemp -d)"
+          trap 'rm -rf "$LDIR"' EXIT
+          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" --init
+          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" import workflows/step3-build-admit-kvm.ncl
+          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" authority inspect noble-step3-build-admit-kvm
+          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" run noble-step3-build-admit-kvm \
+            --allow-local-effects \
+            --env "NOBLE_REPO_ROOT=$PWD" \
+            --env "NOBLE_STEP3_OUT_DIR=$LDIR/out" \
+            --env "NOBLE_PCC_BIN=$PWD/target/release/noble-pcc" \
+            --env "NOBLE_LOWER_BIN=$PWD/target/release/noble-lower" \
+            --env "NOBLE_SYNTH_CHECK_BIN=$PWD/target/release/noble-synth-check" \
+            --output json
