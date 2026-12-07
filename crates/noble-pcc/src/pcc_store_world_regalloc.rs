@@ -113,7 +113,7 @@ pub const PINNED_REGALLOC_SEMANTICS_BLAKE3: &str =
 
 /// Compiled-in BLAKE3 pin of the 12-module `X86_64RegAllocLinkedSem` Lean semantics closure.
 pub const PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3: &str =
-    "fe61b4e8cff9006c34d3fdb81d4c51c12f5eb4d8655b4951760f0d25e9209aca";
+    "e7e7675ec8c88884c4dc2b3f3a903a20b69fc9ab2014907d39614bd73e382d39";
 
 /// Strict 8 MiB stack size enforced for `nanoda_bin` (`AGENTS.md §5.1`).
 pub const REGALLOC_NANODA_STACK_BYTES: u64 = 8_388_608;

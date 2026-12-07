@@ -5772,7 +5772,26 @@ def swTransferBinOp (pre : StoreWorldEntryPre) (st : SWAbsState)
         match pre.writableTables[tblIdx]? with
         | some t => if t.strideShift == sh then .tblByteOff tblIdx else .top
         | none => .top
+      | .range lo hi, some sh =>
+        if sh < 62 && hi * (2 ^ sh) < 2 ^ 62 then
+          .range (lo * (2 ^ sh)) (hi * (2 ^ sh))
+        else .top
+      | .constVal c, some sh =>
+        if sh < 62 && c.toNat * (2 ^ sh) < 2 ^ 62 then
+          .range (c.toNat * (2 ^ sh)) (c.toNat * (2 ^ sh))
+        else .top
       | _, _ => .top
+    | .mul =>
+      match cL, cR with
+      | _, some c =>
+        match hiL with
+        | some h => if h * c < 2 ^ 62 then .range (getSWLowerBound st lhs * c) (h * c) else .top
+        | none => .top
+      | some c, _ =>
+        match hiR with
+        | some h => if c * h < 2 ^ 62 then .range (c * getSWLowerBound st rhs) (c * h) else .top
+        | none => .top
+      | none, none => .top
     | .add =>
       match vL, vR, cL, cR with
       | .entryArg bArg, .tblByteOff tblIdx, _, _ =>
@@ -7087,7 +7106,26 @@ private theorem sw_transferBinOp_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 :
            match pre.writableTables[tblIdx]? with
            | some t => if t.strideShift == sh then .tblByteOff tblIdx else .top
            | none => .top
+         | .range lo hi, some sh =>
+           if sh < 62 && hi * (2 ^ sh) < 2 ^ 62 then
+             .range (lo * (2 ^ sh)) (hi * (2 ^ sh))
+           else .top
+         | .constVal c, some sh =>
+           if sh < 62 && c.toNat * (2 ^ sh) < 2 ^ 62 then
+             .range (c.toNat * (2 ^ sh)) (c.toNat * (2 ^ sh))
+           else .top
          | _, _ => .top
+       | .mul =>
+         match getSWConstNat st lhs, getSWConstNat st rhs with
+         | _, some c =>
+           match getSWUpperBound st lhs with
+           | some h => if h * c < 2 ^ 62 then .range (getSWLowerBound st lhs * c) (h * c) else .top
+           | none => .top
+         | some c, _ =>
+           match getSWUpperBound st rhs with
+           | some h => if c * h < 2 ^ 62 then .range (c * getSWLowerBound st rhs) (c * h) else .top
+           | none => .top
+         | none, none => .top
        | .add =>
          match getSWAbsSlot st lhs, getSWAbsSlot st rhs, getSWConstNat st lhs, getSWConstNat st rhs with
          | .entryArg bArg, .tblByteOff tblIdx, _, _ =>
@@ -7140,26 +7178,110 @@ private theorem sw_transferBinOp_sound {pre : StoreWorldEntryPre} {a0 a1 a2 a3 :
           | none => trivial
     | shl =>
       simp only [evalScalarBinOp]
-      cases hvL : getSWAbsSlot st lhs <;> cases hcR : getSWConstNat st rhs <;> dsimp only
-      all_goals try exact trivial
-      rename_i tblIdx sh
-      cases ht : pre.writableTables[tblIdx]? with
-      | none => trivial
-      | some t =>
-        dsimp only; split
-        · rename_i hsh_eq
-          have hsh : t.strideShift = sh := eq_of_beq hsh_eq
-          have htsat := hpre.2.2.2.1 t (sw_getElem?_mem ht)
-          have hsh_lt : sh < 30 := by have := htsat.1; omega
-          have hvs := hsat.1 lhs; rw [hvL] at hvs
-          rcases hvs with ⟨t', ht', hle⟩
-          rw [ht] at ht'; injection ht' with hteq; subst hteq
-          have hrm := sw_getConstNat_sound hsat hcR
-          refine ⟨t, (env lhs).toNat, ht, hle, ?_⟩
-          rw [hrm, Nat.mod_eq_of_lt (by omega : sh < 64), hsh]
-          apply BitVec.eq_of_toNat_eq
-          rw [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, Nat.shiftLeft_eq]
-        · trivial
+      cases hvL : getSWAbsSlot st lhs with
+      | tblIdx tblIdx =>
+        cases hcR : getSWConstNat st rhs with
+        | none => exact trivial
+        | some sh =>
+          dsimp only
+          cases ht : pre.writableTables[tblIdx]? with
+          | none => trivial
+          | some t =>
+            dsimp only; split
+            · rename_i hsh_eq
+              have hsh : t.strideShift = sh := eq_of_beq hsh_eq
+              have htsat := hpre.2.2.2.1 t (sw_getElem?_mem ht)
+              have hsh_lt : sh < 30 := by have := htsat.1; omega
+              have hvs := hsat.1 lhs; rw [hvL] at hvs
+              rcases hvs with ⟨t', ht', hle⟩
+              rw [ht] at ht'; injection ht' with hteq; subst hteq
+              have hrm := sw_getConstNat_sound hsat hcR
+              refine ⟨t, (env lhs).toNat, ht, hle, ?_⟩
+              rw [hrm, Nat.mod_eq_of_lt (by omega : sh < 64), hsh]
+              apply BitVec.eq_of_toNat_eq
+              rw [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, Nat.shiftLeft_eq]
+            · trivial
+      | range lo hi =>
+        cases hcR : getSWConstNat st rhs with
+        | none => exact trivial
+        | some sh =>
+          dsimp only; split
+          · rename_i hcond
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+            rcases hcond with ⟨hsh_lt, hhi_lt⟩
+            have hvs := hsat.1 lhs; rw [hvL] at hvs
+            rcases hvs with ⟨hlo, hhi⟩
+            have hrm := sw_getConstNat_sound hsat hcR
+            have hprod_le : (env lhs).toNat * 2 ^ sh ≤ hi * 2 ^ sh := Nat.mul_le_mul_right (2 ^ sh) hhi
+            have hlo_le : lo * 2 ^ sh ≤ (env lhs).toNat * 2 ^ sh := Nat.mul_le_mul_right (2 ^ sh) hlo
+            have hval : ((env lhs) <<< ((env rhs).toNat % 64)).toNat = (env lhs).toNat * 2 ^ sh := by
+              rw [hrm, Nat.mod_eq_of_lt (by omega : sh < 64), BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+              exact Nat.mod_eq_of_lt (by omega)
+            simp only [SWAbsValSat]; omega
+          · trivial
+      | constVal c =>
+        cases hcR : getSWConstNat st rhs with
+        | none => exact trivial
+        | some sh =>
+          dsimp only; split
+          · rename_i hcond
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+            rcases hcond with ⟨hsh_lt, hc_lt⟩
+            have hvs := hsat.1 lhs; rw [hvL] at hvs; simp only [SWAbsValSat] at hvs
+            have hrm := sw_getConstNat_sound hsat hcR
+            have hval : ((env lhs) <<< ((env rhs).toNat % 64)).toNat = c.toNat * 2 ^ sh := by
+              rw [hvs, hrm, Nat.mod_eq_of_lt (by omega : sh < 64), BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+              exact Nat.mod_eq_of_lt (by omega)
+            simp only [SWAbsValSat]; omega
+          · trivial
+      | _ => exact trivial
+    | mul =>
+      simp only [evalScalarBinOp]
+      have hmul_rc : ∀ c, getSWConstNat st rhs = some c →
+          SWAbsValSat pre a0 a1 a2 a3 (env lhs * env rhs)
+            (match getSWUpperBound st lhs with
+             | some h => if h * c < 2 ^ 62 then .range (getSWLowerBound st lhs * c) (h * c) else .top
+             | none => .top) := by
+        intro c hcR
+        cases hub : getSWUpperBound st lhs with
+        | none => trivial
+        | some h =>
+          dsimp only; split
+          · rename_i hlt
+            have hlb := sw_getLowerBound_sound hsat lhs
+            have hub_s := sw_getUpperBound_sound hsat hub
+            have hrm := sw_getConstNat_sound hsat hcR
+            have hlo_le : getSWLowerBound st lhs * c ≤ (env lhs).toNat * c := Nat.mul_le_mul_right c hlb
+            have hhi_le : (env lhs).toNat * c ≤ h * c := Nat.mul_le_mul_right c hub_s
+            have hprod : (env lhs * env rhs).toNat = (env lhs).toNat * c := by
+              rw [BitVec.toNat_mul, hrm, Nat.mod_eq_of_lt (by omega)]
+            simp only [SWAbsValSat]; omega
+          · trivial
+      have hmul_lc : ∀ c, getSWConstNat st lhs = some c →
+          SWAbsValSat pre a0 a1 a2 a3 (env lhs * env rhs)
+            (match getSWUpperBound st rhs with
+             | some h => if c * h < 2 ^ 62 then .range (c * getSWLowerBound st rhs) (c * h) else .top
+             | none => .top) := by
+        intro c hcL
+        cases hub : getSWUpperBound st rhs with
+        | none => trivial
+        | some h =>
+          dsimp only; split
+          · rename_i hlt
+            have hlb := sw_getLowerBound_sound hsat rhs
+            have hub_s := sw_getUpperBound_sound hsat hub
+            have hlm := sw_getConstNat_sound hsat hcL
+            have hlo_le : c * getSWLowerBound st rhs ≤ c * (env rhs).toNat := Nat.mul_le_mul_left c hlb
+            have hhi_le : c * (env rhs).toNat ≤ c * h := Nat.mul_le_mul_left c hub_s
+            have hprod : (env lhs * env rhs).toNat = c * (env rhs).toNat := by
+              rw [BitVec.toNat_mul, hlm, Nat.mod_eq_of_lt (by omega)]
+            simp only [SWAbsValSat]; omega
+          · trivial
+      cases hcL : getSWConstNat st lhs <;> cases hcR : getSWConstNat st rhs <;> dsimp only
+      all_goals first
+        | exact trivial
+        | exact hmul_rc _ hcR
+        | exact hmul_lc _ hcL
     | add =>
       simp only [evalScalarBinOp]
       have hadd_rc : ∀ c, getSWConstNat st rhs = some c →

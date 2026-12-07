@@ -8118,6 +8118,14 @@ impl ReleaseChecker {
         &self,
         input: BoundObligation<'_>,
     ) -> Result<ReleaseEvidence, ReleaseDenial> {
+        self.certify_with_superset(input, None)
+    }
+
+    fn certify_with_superset(
+        &self,
+        input: BoundObligation<'_>,
+        precompiled_superset: Option<&AdmittedBaseClosure>,
+    ) -> Result<ReleaseEvidence, ReleaseDenial> {
         let BoundObligation {
             approved_closure,
             proof_dir,
@@ -8143,39 +8151,45 @@ impl ReleaseChecker {
             proof_dir,
         )?;
 
-        // 2. Obtain `AdmittedBaseClosure`: warm cache ONLY via compiled-in `ReleaseBasePin`,
-        //    otherwise private cold compilation from `source_snapshot`.
+        // 2. Obtain `AdmittedBaseClosure`:
+        //    - From an already-cold-compiled private superset `AdmittedBaseClosure` (batch mode),
+        //    - Or warm cache ONLY via compiled-in `ReleaseBasePin`,
+        //    - Otherwise private cold compilation from `source_snapshot`.
         let ordered_modules = approved_closure.ordered_modules();
-        let base_closure = match self.warm_cache_dir.as_deref() {
-            Some(cache_dir)
-                if ordered_modules.iter().any(|m| {
-                    fs::symlink_metadata(cache_dir.join(format!("{m}.olean"))).is_ok()
-                }) =>
-            {
-                let pin = ReleaseBasePin::for_approved_closure(approved_closure).ok_or_else(
-                    || {
-                        ReleaseDenial::new(
-                            "E_RELEASE_BASE_UNAUTHENTICATED",
-                            "no compiled-in ReleaseBasePin available for warm cache admission",
-                        )
-                    },
-                )?;
-                AdmittedBaseClosure::stage_from_release_pin(
+        let base_closure = if let Some(superset) = precompiled_superset {
+            superset.stage_subset_from_admitted(&source_snapshot, &sandbox.staged_base)?
+        } else {
+            match self.warm_cache_dir.as_deref() {
+                Some(cache_dir)
+                    if ordered_modules.iter().any(|m| {
+                        fs::symlink_metadata(cache_dir.join(format!("{m}.olean"))).is_ok()
+                    }) =>
+                {
+                    let pin = ReleaseBasePin::for_approved_closure(approved_closure).ok_or_else(
+                        || {
+                            ReleaseDenial::new(
+                                "E_RELEASE_BASE_UNAUTHENTICATED",
+                                "no compiled-in ReleaseBasePin available for warm cache admission",
+                            )
+                        },
+                    )?;
+                    AdmittedBaseClosure::stage_from_release_pin(
+                        &self.toolchain,
+                        &source_snapshot,
+                        &sandbox.staged_base,
+                        cache_dir,
+                        pin,
+                    )?
+                }
+                _ => AdmittedBaseClosure::compile_from_snapshot(
                     &self.toolchain,
                     &source_snapshot,
+                    &sandbox.base_build_work,
                     &sandbox.staged_base,
-                    cache_dir,
-                    pin,
-                )?
+                    ordered_modules,
+                    self.timeout_ms.max(360_000),
+                )?,
             }
-            _ => AdmittedBaseClosure::compile_from_snapshot(
-                &self.toolchain,
-                &source_snapshot,
-                &sandbox.base_build_work,
-                &sandbox.staged_base,
-                ordered_modules,
-                self.timeout_ms.max(360_000),
-            )?,
         };
 
         // 3. Execute private dual-kernel runner (`lean` -> `#print axioms` -> `leanexport` ->
@@ -8214,11 +8228,11 @@ impl ReleaseChecker {
     /// [`ApprovedSourceClosure`] ONCE inside a private `0o700` [`CheckerSandbox`] when
     /// `warm_cache_dir` is `None`.
     ///
-    /// Every individual obligation STILL executes [`Self::certify`] through compiled-in
-    /// [`ReleaseBasePin`] byte-for-byte verification + full triple-kernel checking (`nanoda_bin`
-    /// 8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`). When
-    /// `warm_cache_dir` is `Some(_)`, each obligation delegates directly to `self.certify` so
-    /// partial or tampered external `--olean-dir` caches still fail closed.
+    /// Every individual obligation STILL seals its own private `0o500` subset `staged_base/`
+    /// verified against the cold-compiled superset `AdmittedBaseClosure` + runs full triple-kernel
+    /// checking (`nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`).
+    /// When `warm_cache_dir` is `Some(_)`, each obligation delegates directly to `self.certify` so
+    /// partial or tampered external `--olean-dir` caches still fail closed against `ReleaseBasePin`.
     pub(crate) fn certify_batch_sharing_cold_base(
         &self,
         superset_closure: ApprovedSourceClosure,
@@ -8239,7 +8253,7 @@ impl ReleaseChecker {
             superset_closure,
             proof_dir,
         )?;
-        let _shared_base = AdmittedBaseClosure::compile_from_snapshot(
+        let shared_base = AdmittedBaseClosure::compile_from_snapshot(
             &self.toolchain,
             &source_snapshot,
             &shared_sandbox.base_build_work,
@@ -8247,14 +8261,9 @@ impl ReleaseChecker {
             superset_closure.ordered_modules(),
             self.timeout_ms.max(360_000),
         )?;
-        let batch_checker = ReleaseChecker::new(
-            self.toolchain.clone(),
-            self.timeout_ms,
-            Some(shared_sandbox.staged_base.clone()),
-        );
         let mut out = Vec::with_capacity(obligations.len());
         for ob in obligations {
-            out.push(batch_checker.certify(ob)?);
+            out.push(self.certify_with_superset(ob, Some(&shared_base))?);
         }
         Ok(out)
     }

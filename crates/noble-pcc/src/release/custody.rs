@@ -87,17 +87,17 @@ pub const PINNED_RELEASE_SOURCE_CLOSURE_LEAF_VIRTIO_TX: &str =
 pub const PINNED_RELEASE_SOURCE_CLOSURE_LINKED: &str =
     "ca7039a85cf7f39fb21a068f5ea770951e7c0d06c8413bbe35d2392969e81f67";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD: &str =
-    "efc9ceedce67710cdfdcb63b5b63cf3a0a503802595e159e016341905218d617";
+    "81162e8274b1cecf8c083a5fcbd28225fcd7744f94471165c47a1055062a6269";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME: &str =
-    "83e63ab1308d262925a2bd735b968b8f9aef73f20c105e728df71b4862f07887";
+    "3c20a28655e43b3c7aa7d7689473e3ee046f199ed4e0a64ffa565c04fbb084dc";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC: &str =
     "6d23e023f6647e2cf82358396c5676efd87cea33de3c800c9f2824e8c30d28a6";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED: &str =
-    "c1de95fc0ba2a6a56a2495b5b0f994691a051ecbf2bbaf7d5ac345cb58d91e87";
+    "2a4cb1df76b3de03899eb71a1432d57b0a209c85c67ed0f9f7eb243e45d46fc9";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E: &str =
-    "55e5047410541c1562f999753f9cb47332986aca4765a0e20b534a865d7f81a3";
+    "8bf8f82a950668e227436c35d4db9908a1ec0104453e14ce948f16428a9e079a";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC: &str =
-    "96540401498eaf9f3ad7ed59178f24ad158d5fd8521da68eda861f606b8bd0a7";
+    "37a87fbcf888b1c4075dddef82a4672cc20379a7aed392310b462d74682b8e57";
 
 /// Compiled-in exact per-file BLAKE3 pins for the Step 2 & Step 3 Lean semantics & E2E proof
 /// modules (checked in-memory BEFORE materializing `0o500`/`0o400` `src_snapshot/` — ZERO disk
@@ -208,19 +208,19 @@ const PIN_OLEAN_X86_64_CALL_LINK_SEM: &str =
 const PIN_OLEAN_X86_64_CONTRACT_SWAP_SEM: &str =
     "44c164b87a32df24b1510509dbc07c81faa32d660fd770c151af452121749c10";
 const PIN_OLEAN_X86_64_STORE_WORLD_SEM: &str =
-    "871a97678ab5509b3e359220f935b02ec47fd63b9f8112d8c73bd5ba78623b6b";
+    "6db1df11512b64a888cc5be1ad76676ff5a1dc134bf3a3c506e4ff2a1d503dfa";
 const PIN_OLEAN_NOBLE_NVME_CONNECTED_E2E: &str =
-    "2bb40ba875f1ac5bae2143252fbf19fbfe926716b88096220470867ddae94a7e";
+    "02b7b9a3ba5cbdb993ba88ee7ffdf986ed063b75ad82dd38c63801615d398596";
 const PIN_OLEAN_X86_64_REGALLOC_SEM: &str =
     "21d1c916304c6b1cb7984615740bd04b1c4e5299ebf591cd53bd970d2f4da66b";
 const PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM: &str =
-    "9b82e1bfe4c7eba65d4c497946109f87382d4632aa7176a4209dc60fbafa0841";
+    "4dc3ff02447067020e4bb916b2576af59c5cce9feba6a71cde2b0f83588121d3";
 const PIN_OLEAN_NOBLE_AUTHORITY_INTERFACE_SEM: &str =
-    "1c64f031621f1caf58b48ee0ec1e46a4efdca089a5b501f95159ffd1d1eb01d1";
+    "2c81deb15ab6280a103ae67becc05a99821c058b5087df18d2ce82551633f890";
 const PIN_OLEAN_NOBLE_REGALLOC_TRACE_SEM: &str =
     "d6182defd3ad13122282a43cab68088041425ae19e0fb83193b86998707033ce";
 const PIN_OLEAN_NOBLE_COMPOSED_NVME_AUTH_E2E: &str =
-    "2ce9354e6793180b00a14bc1d0ceb81dba565719f1e034cbfb4e590b6d0c64e1";
+    "07f2d2b328218e626891f4ef103e40cca65067e4d2a33b5f490c9010f8e1b08c";
 const PIN_OLEAN_NOBLE_NVME_QUEUE_REFLECTIVE_SEM: &str =
     "c63120e278d2d069401442de723de17dc81db752918169dc0b05b9292183390f";
 
@@ -1566,6 +1566,74 @@ impl AdmittedBaseClosure {
         Self::seal_private_modules(staged_base_dir, snapshot, &verified_owned)
     }
 
+    /// Derive a subset [`AdmittedBaseClosure`] directly from an already-authenticated superset
+    /// [`AdmittedBaseClosure`] (e.g., freshly cold-compiled inside `certify_batch_sharing_cold_base`).
+    ///
+    /// Strictly `pub(super)`: requires an existing `&AdmittedBaseClosure` minted inside this module,
+    /// re-hashes every subset `.olean` from `self.staged_base_dir` against `self.module_digests`
+    /// with `read_regular_file_no_symlink`, and seals a fresh `0o500`/`0o400` `staged_base_dir`.
+    pub(super) fn stage_subset_from_admitted(
+        &self,
+        snapshot: &SourceSnapshot,
+        staged_base_dir: &Path,
+    ) -> Result<Self, ReleaseDenial> {
+        if let Ok(meta) = fs::symlink_metadata(staged_base_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_STAGING_NOT_DIR",
+                    format!(
+                        "staged base path `{}` exists as non-directory or symlink",
+                        staged_base_dir.display()
+                    ),
+                ));
+            }
+            if let Ok(mut rd) = fs::read_dir(staged_base_dir) {
+                if rd.next().is_some() {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_STAGING_NOT_EMPTY",
+                        format!(
+                            "staged base dir `{}` is not empty; refusing pre-populated staging directory",
+                            staged_base_dir.display()
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let ordered_modules = snapshot.approved_closure().ordered_modules();
+        let mut verified_owned: Vec<(String, Vec<u8>)> =
+            Vec::with_capacity(ordered_modules.len());
+        for &module_name in ordered_modules {
+            validate_safe_filename(module_name)?;
+            let Some(expected_digest) = self.module_digests.get(module_name) else {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_BASE_ROSTER_MISMATCH",
+                    format!(
+                        "module `{module_name}` absent from authenticated superset AdmittedBaseClosure"
+                    ),
+                ));
+            };
+            let candidate = self.staged_base_dir.join(format!("{module_name}.olean"));
+            let bytes = read_regular_file_no_symlink(
+                &candidate,
+                "E_RELEASE_BASE_UNAUTHENTICATED",
+                "E_RELEASE_SYMLINK_FORBIDDEN",
+            )?;
+            let actual_digest = *blake3::hash(&bytes).as_bytes();
+            if &actual_digest != expected_digest {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_BASE_TAMPERED",
+                    format!(
+                        "superset staged `{module_name}.olean` digest changed before subset staging"
+                    ),
+                ));
+            }
+            verified_owned.push((module_name.to_string(), bytes));
+        }
+
+        Self::seal_private_modules(staged_base_dir, snapshot, &verified_owned)
+    }
+
     /// Strict `LEAN_PATH` entries: returns ONLY `[fresh_out_dir, staged_base]`.
     /// Raw cache directories NEVER enter `LEAN_PATH`.
     pub fn lean_path_entries(&self, fresh_out_dir: &Path) -> Vec<PathBuf> {
@@ -1706,5 +1774,33 @@ mod tests {
         assert_eq!(err.code, "E_RELEASE_UNAPPROVED_SOURCE_CLOSURE");
 
         cleanup_ro_dir(&tmp);
+    }
+
+    #[test]
+    fn all_approved_source_closures_match_head_proof_dir() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let proof_dir = repo_root.join("verification/gpu-lower/proofs");
+        let closures = [
+            ApprovedSourceClosure::Leaf(LeafKernel::RespIndexLfAvx512),
+            ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),
+            ApprovedSourceClosure::Leaf(LeafKernel::BytesEqAvx512),
+            ApprovedSourceClosure::Leaf(LeafKernel::Rfc1071CksumU8),
+            ApprovedSourceClosure::Leaf(LeafKernel::VirtioRxConsumeValidate),
+            ApprovedSourceClosure::Leaf(LeafKernel::VirtioTxReclaimUsed),
+            ApprovedSourceClosure::Linked,
+            ApprovedSourceClosure::StoreWorld,
+            ApprovedSourceClosure::StoreWorldConnectedNvme,
+            ApprovedSourceClosure::StoreWorldRegalloc,
+            ApprovedSourceClosure::StoreWorldRegallocLinked,
+            ApprovedSourceClosure::ComposedNvmeAuthE2E,
+            ApprovedSourceClosure::ComposedNvmeAuthParametric,
+        ];
+        for (idx, closure) in closures.into_iter().enumerate() {
+            let tmp = make_temp_dir(&format!("all-closures-{idx}"));
+            let snap_dir = tmp.join("snap");
+            let res = SourceSnapshot::materialize_approved_closure(&snap_dir, closure, &proof_dir);
+            cleanup_ro_dir(&tmp);
+            res.unwrap_or_else(|e| panic!("closure {closure:?} failed HEAD pin: {e:?}"));
+        }
     }
 }
