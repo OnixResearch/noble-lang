@@ -95,7 +95,7 @@ pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC: &str =
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED: &str =
     "c1de95fc0ba2a6a56a2495b5b0f994691a051ecbf2bbaf7d5ac345cb58d91e87";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E: &str =
-    "121b1d3134fd5231fe24275484c97ecefedd4c1c1ec5a38c3c93ff43d3973076";
+    "55e5047410541c1562f999753f9cb47332986aca4765a0e20b534a865d7f81a3";
 
 /// Compiled-in exact per-file BLAKE3 pins for the Step 2 Lean semantics & E2E proof modules
 /// (checked in-memory BEFORE materializing `0o500`/`0o400` `src_snapshot/` — ZERO disk TOCTOU!).
@@ -104,7 +104,7 @@ pub const PINNED_NOBLE_AUTHORITY_INTERFACE_SEM_LEAN_BLAKE3: &str =
 pub const PINNED_NOBLE_REGALLOC_TRACE_SEM_LEAN_BLAKE3: &str =
     "63b8a27f8aa6480d35d391df300cd28acfe0ec8a856c0d865ad462198857b66e";
 pub const PINNED_NOBLE_COMPOSED_NVME_AUTH_E2E_LEAN_BLAKE3: &str =
-    "0f939117d6e58dd561103afbc505513151b55eeff005d9f5cf2594b0a81619fd";
+    "b87eb5618d054db38216fae17e38538063a04e6314ea4871e2c927349c22ac5d";
 
 const STORE_WORLD_CONNECTED_NVME_LEAN_MODULES: &[&str] = &[
     "NobleMemSem",
@@ -196,7 +196,7 @@ const PIN_OLEAN_NOBLE_AUTHORITY_INTERFACE_SEM: &str =
 const PIN_OLEAN_NOBLE_REGALLOC_TRACE_SEM: &str =
     "d6182defd3ad13122282a43cab68088041425ae19e0fb83193b86998707033ce";
 const PIN_OLEAN_NOBLE_COMPOSED_NVME_AUTH_E2E: &str =
-    "4f2c07a047315c3c75afb94c7bdd1e70249d588aebe1e232807b0433cbc43806";
+    "2ce9354e6793180b00a14bc1d0ceb81dba565719f1e034cbfb4e590b6d0c64e1";
 
 /// Structured fail-closed denial returned by the release custody, check, and receipt gates.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -72,8 +72,16 @@ use crate::pcc_store_world::{
     PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
 };
 use crate::refinement_store::ProofScope;
-use crate::release::check::{decode_hex_32, Subject};
-use crate::release::custody::{ApprovedSourceClosure, RELEASE_TRUST_MODEL};
+use crate::release::check::{
+    decode_hex_32, ReleaseEvidence, Subject, COMPOSED_NVME_AUTH_E2E_THEOREM,
+};
+use crate::release::custody::{
+    ApprovedSourceClosure, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS,
+    RELEASE_TRUST_MODEL,
+};
+use crate::release::receipt::{
+    ReleasePolicy, ReleaseReceipt, UntrustedReceipt, RELEASE_RECEIPT_SCHEMA,
+};
 
 pub const LINKSET_SCHEMA: &str = "noble-linkset/v1";
 pub const LINKSET_HASH_DOMAIN: &str = "noble-linkset/v1";
@@ -956,6 +964,20 @@ pub fn verify_offline_receipt_json(
     )
 }
 
+/// Inputs for minting a live [`NodeReceiptAttestation`] directly from sealed in-process v2
+/// triple-kernel [`ReleaseEvidence`] + [`ReleaseReceipt`] (zero legacy `Deserialize` adapters,
+/// zero fabricated boolean fields).
+pub(crate) struct LiveReleaseEvidenceAttestationInput<'a> {
+    pub(crate) impl_id: &'a str,
+    pub(crate) evidence: &'a ReleaseEvidence,
+    pub(crate) receipt: &'a ReleaseReceipt,
+    pub(crate) artifact_bytes: &'a [u8],
+    pub(crate) caller_len: usize,
+    pub(crate) proved_stack_bound: u64,
+    pub(crate) embedded_callees: Vec<VerifiedEmbeddedCallee>,
+    pub(crate) call_sites: Vec<VerifiedCallSiteInfo>,
+}
+
 /// Cryptographically validated PCC receipt attestation authorized for **live linkset admission**
 /// (`admitted: true, certificate_bundles_verified: true`).
 ///
@@ -1177,6 +1199,357 @@ impl NodeReceiptAttestation {
                 ),
             ));
         }
+        Ok(Self {
+            core,
+            authority: AttestationAuthority::InProcessVerified,
+            _sealed: (),
+        })
+    }
+
+    /// Construct a live [`NodeReceiptAttestation`] directly from sealed in-process v2 triple-kernel
+    /// [`ReleaseEvidence`] and [`ReleaseReceipt`] — ZERO legacy `VerifyStoreWorldPccReceipt`
+    /// adapters, ZERO `Deserialize` structs, ZERO fabricated booleans, and ZERO `..` wildcards.
+    pub(crate) fn from_live_release_evidence(
+        input: LiveReleaseEvidenceAttestationInput<'_>,
+    ) -> Result<Self, LinksetError> {
+        let LiveReleaseEvidenceAttestationInput {
+            impl_id,
+            evidence,
+            receipt,
+            artifact_bytes,
+            caller_len,
+            proved_stack_bound,
+            embedded_callees,
+            call_sites,
+        } = input;
+
+        if impl_id.trim().is_empty() {
+            return Err(LinksetError::new(
+                E_LINKSET_BINDING_MISMATCH,
+                "from_live_release_evidence requires non-empty impl_id",
+            ));
+        }
+        if artifact_bytes.is_empty() {
+            return Err(LinksetError::new(
+                E_LINKSET_INVALID_EMBEDDED_GEOMETRY,
+                format!("live release node `{impl_id}` has empty artifact_bytes"),
+            ));
+        }
+        if proved_stack_bound == 0 || proved_stack_bound % 8 != 0 {
+            return Err(LinksetError::new(
+                E_LINKSET_BINDING_MISMATCH,
+                format!(
+                    "live release node `{impl_id}` has invalid proved_stack_bound {proved_stack_bound}"
+                ),
+            ));
+        }
+
+        let raw_art_hash = *blake3::hash(artifact_bytes).as_bytes();
+        if raw_art_hash != *evidence.artifact_blake3() {
+            return Err(LinksetError::new(
+                E_LINKSET_RECEIPT_MISMATCH,
+                format!(
+                    "live release node `{impl_id}` artifact_bytes BLAKE3 disagrees with ReleaseEvidence.artifact_blake3"
+                ),
+            ));
+        }
+        if evidence.trust_model() != RELEASE_TRUST_MODEL
+            || evidence.nanoda_stack_size_bytes() != RELEASE_NANODA_STACK_BYTES
+            || evidence.con_ron_declarations_checked() == 0
+            || receipt.schema() != RELEASE_RECEIPT_SCHEMA
+        {
+            return Err(LinksetError::new(
+                E_LINKSET_UNVERIFIED_RECEIPT,
+                format!(
+                    "live release node `{impl_id}` lacks required triple-kernel v2 release provenance"
+                ),
+            ));
+        }
+        for ax in evidence.axioms() {
+            if !RELEASE_PERMITTED_AXIOMS.contains(&ax.as_str()) {
+                return Err(LinksetError::new(
+                    E_LINKSET_UNVERIFIED_RECEIPT,
+                    format!(
+                        "live release node `{impl_id}` carries forbidden axiom `{ax}`"
+                    ),
+                ));
+            }
+        }
+
+        let rec_json = serde_json::to_string(receipt).map_err(|e| {
+            LinksetError::new(
+                E_LINKSET_UNVERIFIED_RECEIPT,
+                format!("failed serializing live v2 ReleaseReceipt for `{impl_id}`: {e}"),
+            )
+        })?;
+        let untrusted: UntrustedReceipt = serde_json::from_str(&rec_json).map_err(|e| {
+            LinksetError::new(
+                E_LINKSET_UNVERIFIED_RECEIPT,
+                format!("failed parsing live v2 ReleaseReceipt for `{impl_id}`: {e}"),
+            )
+        })?;
+        let reval = untrusted
+            .revalidate_against(
+                &ReleasePolicy::pinned_435(),
+                *evidence.artifact_blake3(),
+                *evidence.claim_id(),
+            )
+            .map_err(|e| LinksetError::new(E_LINKSET_UNVERIFIED_RECEIPT, e.to_string()))?;
+        if reval.trust_model() != RELEASE_TRUST_MODEL
+            || reval.subject_kind() != evidence.subject().kind_tag()
+            || reval.receipt_blake3() != receipt.receipt_blake3()
+        {
+            return Err(LinksetError::new(
+                E_LINKSET_RECEIPT_MISMATCH,
+                format!(
+                    "live v2 ReleaseReceipt for `{impl_id}` disagreed with ReleaseEvidence after revalidation"
+                ),
+            ));
+        }
+
+        let hex32 = |b: &[u8; 32]| blake3::Hash::from_bytes(*b).to_hex().to_string();
+        let (receipt_kind, fn_name, ssa_hex, stmt_hex, semantics_hex) = match evidence.subject() {
+            Subject::StoreWorld {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3,
+            } => {
+                if elf_text_blake3 != &raw_art_hash {
+                    return Err(LinksetError::new(
+                        E_LINKSET_RECEIPT_MISMATCH,
+                        format!(
+                            "live StoreWorld node `{impl_id}` Subject.elf_text_blake3 disagrees with artifact_bytes"
+                        ),
+                    ));
+                }
+                let expected_closure =
+                    ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3();
+                if reval.source_closure_blake3() != expected_closure {
+                    return Err(LinksetError::new(
+                        E_LINKSET_UNVERIFIED_RECEIPT,
+                        format!(
+                            "live StoreWorld node `{impl_id}` source_closure_blake3 `{}` != pinned `{expected_closure}`",
+                            reval.source_closure_blake3()
+                        ),
+                    ));
+                }
+                (
+                    "ReleaseEvidence::StoreWorld",
+                    fn_name.as_str(),
+                    hex32(ssa_blake3),
+                    hex32(stmt_blake3),
+                    expected_closure.to_string(),
+                )
+            }
+            Subject::ComposedNvmeAuthE2E {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3,
+                connected_theorem,
+                callee_count,
+            } => {
+                if elf_text_blake3 != &raw_art_hash {
+                    return Err(LinksetError::new(
+                        E_LINKSET_RECEIPT_MISMATCH,
+                        format!(
+                            "live ComposedNvmeAuthE2E node `{impl_id}` Subject.elf_text_blake3 disagrees with artifact_bytes"
+                        ),
+                    ));
+                }
+                if connected_theorem != COMPOSED_NVME_AUTH_E2E_THEOREM {
+                    return Err(LinksetError::new(
+                        E_LINKSET_UNVERIFIED_RECEIPT,
+                        format!(
+                            "live ComposedNvmeAuthE2E node `{impl_id}` theorem `{connected_theorem}` != `{COMPOSED_NVME_AUTH_E2E_THEOREM}`"
+                        ),
+                    ));
+                }
+                if proved_stack_bound != 1112 {
+                    return Err(LinksetError::new(
+                        E_LINKSET_BINDING_MISMATCH,
+                        format!(
+                            "live ComposedNvmeAuthE2E node `{impl_id}` proved_stack_bound {proved_stack_bound} != 1112"
+                        ),
+                    ));
+                }
+                if embedded_callees.len() != *callee_count {
+                    return Err(LinksetError::new(
+                        E_LINKSET_CALL_SITE_COUNT_MISMATCH,
+                        format!(
+                            "live ComposedNvmeAuthE2E node `{impl_id}` embedded_callees.len() {} != Subject.callee_count {}",
+                            embedded_callees.len(),
+                            callee_count
+                        ),
+                    ));
+                }
+                let expected_closure =
+                    ApprovedSourceClosure::ComposedNvmeAuthE2E.pinned_source_closure_blake3();
+                if reval.source_closure_blake3() != expected_closure {
+                    return Err(LinksetError::new(
+                        E_LINKSET_UNVERIFIED_RECEIPT,
+                        format!(
+                            "live ComposedNvmeAuthE2E node `{impl_id}` source_closure_blake3 `{}` != pinned `{expected_closure}`",
+                            reval.source_closure_blake3()
+                        ),
+                    ));
+                }
+                (
+                    "ReleaseEvidence::ComposedNvmeAuthE2E",
+                    fn_name.as_str(),
+                    hex32(ssa_blake3),
+                    hex32(stmt_blake3),
+                    expected_closure.to_string(),
+                )
+            }
+            Subject::Leaf {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::Linked {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
+            }
+            | Subject::StoreWorldConnectedNvme {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+            }
+            | Subject::StoreWorldRegalloc {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+            }
+            | Subject::StoreWorldRegallocLinked {
+                fn_name: _,
+                ssa_blake3: _,
+                alloc_map_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                callee_count: _,
+            }
+            | Subject::TransitionSpec {
+                spec_name: _,
+                spec_blake3: _,
+                stmt_blake3: _,
+            } => {
+                return Err(LinksetError::new(
+                    E_LINKSET_UNVERIFIED_RECEIPT,
+                    format!(
+                        "from_live_release_evidence does not support subject kind `{}` for node `{impl_id}`",
+                        evidence.subject().kind_tag()
+                    ),
+                ));
+            }
+        };
+
+        validate_embedded_callee_geometry(
+            receipt_kind,
+            fn_name,
+            caller_len,
+            artifact_bytes,
+            &embedded_callees,
+        )?;
+        let validated_call_sites = validate_receipt_call_sites(
+            receipt_kind,
+            fn_name,
+            &call_sites,
+            &embedded_callees,
+            false,
+        )?;
+
+        let code_blake3 = hex32(&raw_art_hash);
+        let proved_isa_required: BTreeSet<String> = BTreeSet::new();
+        let derived = derive_in_process_node_identity_from_inputs(VerifierIdentityInputs {
+            ssa_blake3: &ssa_hex,
+            stmt_blake3: &stmt_hex,
+            semantics_blake3: &semantics_hex,
+            artifact_blake3: &code_blake3,
+            target_fabric: TargetFabric::X86_64,
+            proved_stack_bound: Some(proved_stack_bound),
+            proved_step_bound: None,
+            proved_isa_required: &proved_isa_required,
+            checker_id: PCC_CHECKER_ID_LEAN435_V1,
+            tier: VerifyTier::T1NativeBytes,
+        })?;
+
+        let binding = NodeReceiptBinding {
+            impl_id: impl_id.to_string(),
+            contract_id: derived.contract_id.clone(),
+            abi_id: derived.abi_id.clone(),
+            target_fabric: derived.target_fabric,
+            expected_artifact_blake3: code_blake3.clone(),
+            impl_cert_blake3: derived.impl_cert_blake3.clone(),
+            isa_required: derived.isa_required.clone(),
+            max_stack_bytes: proved_stack_bound,
+            clobbers: derived.clobbers.clone(),
+            step_grade: None,
+        };
+        let receipt_envelope_blake3 = compute_receipt_envelope_blake3(
+            &binding,
+            &code_blake3,
+            receipt.schema(),
+            receipt.receipt_blake3(),
+            PCC_CHECKER_ID_LEAN435_V1,
+            VerifyTier::T1NativeBytes,
+        )?;
+
+        let core = VerifiedReceiptCore {
+            impl_id: impl_id.to_string(),
+            derived_impl_id: derived.derived_impl_id.clone(),
+            contract_id: derived.contract_id.clone(),
+            abi_id: derived.abi_id.clone(),
+            target_fabric: derived.target_fabric,
+            artifact_blake3: code_blake3.clone(),
+            code_blake3,
+            verified_artifact_bytes: artifact_bytes.len() as u64,
+            ssa_blake3: ssa_hex,
+            canonical_callee_ssa_blake3: None,
+            behavioral_contract_blake3: None,
+            stmt_blake3: stmt_hex,
+            semantics_blake3: semantics_hex,
+            impl_cert_blake3: derived.impl_cert_blake3.clone(),
+            receipt_envelope_blake3,
+            receipt_schema: receipt.schema().to_string(),
+            receipt_blake3: receipt.receipt_blake3().to_string(),
+            checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
+            tier: VerifyTier::T1NativeBytes,
+            verified: true,
+            independent_kernel_recheck: true,
+            v2_release_receipt_validated: true,
+            trust_model: RELEASE_TRUST_MODEL.to_string(),
+            proved_stack_bound: Some(proved_stack_bound),
+            proved_step_bound: None,
+            proved_caller_step_bound: None,
+            bounded_step_bound: None,
+            proof_scope: None,
+            receipt_proved_isa_required: proved_isa_required.clone(),
+            proved_isa_required,
+            clobbers: derived.clobbers.clone(),
+            embedded_callees,
+            verified_call_sites: validated_call_sites,
+            origin: ReceiptVerificationOrigin::InProcess,
+        };
+        let rederived = derive_in_process_node_identity(&core)?;
+        if rederived != derived {
+            return Err(LinksetError::new(
+                E_LINKSET_BINDING_MISMATCH,
+                format!(
+                    "live release node `{impl_id}` internal derived identity invariant check failed"
+                ),
+            ));
+        }
+
         Ok(Self {
             core,
             authority: AttestationAuthority::InProcessVerified,

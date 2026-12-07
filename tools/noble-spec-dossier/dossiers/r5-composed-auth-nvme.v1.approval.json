@@ -1,0 +1,16 @@
+{
+  "schema": "noble-spec-dossier-human-approval/v1",
+  "dossier_path": "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json",
+  "dossier_blake3": "c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6",
+  "spec_id": "1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f",
+  "contract_id": "02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a",
+  "abi_id": "ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99",
+  "frozen_commit": "70c6266c",
+  "approved_by": "Britton",
+  "approved_at_utc": "2026-12-06T19:04:06Z",
+  "approval_channel": "explicit_interactive_human_approval_before_wave1_dispatch",
+  "signature_kind": "detached_repository_approval_record_no_external_pk_key",
+  "decision_table_rows": 12,
+  "flush_requires_write": true,
+  "poll_cqe_ingress_16b_before_root_entry": true
+}

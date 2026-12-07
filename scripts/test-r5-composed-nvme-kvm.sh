@@ -1,31 +1,53 @@
 #!/usr/bin/env bash
-# Step 2 Wave 2: Live QEMU KVM Smoke Test & Independent Hardware Evidence Harness
+# Step 2: Live QEMU KVM Smoke Test & Immutable Post-Admission ObservedRun Harness
 # for the `--r5-hw-composed` Zero-Bypass Shipping PVH ELF (`os_step_root_nvme_auth_exec`).
 #
 # Independently verifies (never trusting guest prints alone!):
-#   1. Exact BLAKE3 digest of the booted candidate ELF (`--elf <path>`).
-#   2. Guest serial output shows authorized write (`AUTH_NVME_WRITE_OK`), actual cap revocation +
+#   1. Copies `--elf` ONCE to a private read-only (`0400`) file, hashes `elf_blake3_pre` and
+#      `elf_sha256_pre` BEFORE launching QEMU on that exact read-only copy, and re-hashes
+#      `elf_blake3_post` and `elf_sha256_post` AFTER QEMU exits asserting `pre == post`.
+#   2. When `--admitted-receipt <json>` is provided, verifies fail-closed that the receipt has
+#      `admitted == true`, `passed == true`, `live_replayed == true`, `image_blake3 == elf_blake3_pre`,
+#      pinned Step 2 dossier + detached approval digests, closed 4-child theorem name, and a
+#      digest-verified v2 triple-kernel `release_receipt` before setting `"release_admitted": true`
+#      (default `false` without a verified admission receipt!).
+#   3. Records `git_commit` (`git rev-parse HEAD`) and `noble_pcc_sha256` (when `--noble-pcc-bin`
+#      is provided) in the emitted `ObservedRun` JSON.
+#   4. When `--noble-pcc-bin <path>` (or `--verify-tamper-control`) is provided, flips 1 bit in
+#      the linked root range (`offset 8192 + 17`) on a temporary copy and asserts `noble-pcc`
+#      fails closed with `E_LOADER_RANGE_BLAKE3_MISMATCH`.
+#   5. Guest serial output shows authorized write (`AUTH_NVME_WRITE_OK`), actual cap revocation +
 #      post-revocation denial (`UNAUTH_NVME_DENIED`), and zero failure markers (`R5_COMPOSED_FAIL`).
-#   3. Raw NVMe backing disk LBA 0 (bytes 0..512) contains distinctive Payload A
-#      (`NOBLE_AUTH_NVME_LBA0_OK_V2`) and ZERO bytes of Payload B
-#      (`NOBLE_REVOKED_FORBIDDEN_PAYLOAD`).
-#   4. QEMU's own independent `pci_nvme_mmio_doorbell_sq` trace records EXACTLY ONE I/O SQ1
-#      doorbell write (`sqid 1`) across the entire VM run (ZERO SQ1 doorbell on the denied
-#      post-revocation write!), and EXACTLY ONE I/O CQ1 doorbell write (`cqid 1`).
-#   5. Clean VM poweroff exit (exit code 0 within timeout; zero hung VMs; disposable `/tmp` disk).
+#   6. Raw NVMe backing disk LBA 0 (bytes 0..512) contains distinctive Payload A
+#      (`NOBLE_AUTH_NVME_LBA0_OK_V2`) and ZERO bytes of Payload B (`NOBLE_REVOKED_FORBIDDEN_PAYLOAD`).
+#   7. QEMU's own independent `pci_nvme_mmio_doorbell_sq` / `cq` trace records EXACTLY ONE I/O SQ1
+#      doorbell write (`sqid 1`) and EXACTLY ONE I/O CQ1 doorbell write (`cqid 1`).
+#   8. Clean VM poweroff exit (exit code 0 within timeout; zero hung VMs; disposable `/tmp` disk).
 #
-# Honest evidence discipline: emits `"evidence_class": "ObservedRun"`, `"release_admitted": false`.
+# Honest evidence discipline: always emits `"evidence_class": "ObservedRun"`.
 # NEVER disturbs host VMs (`molten-vm-a3-1`, `tap-mvm-a3-1`, etc.).
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 QEMU_BIN="${NOBLE_QEMU_BIN:-/run/current-system/sw/bin/qemu-system-x86_64}"
 ELF_PATH=""
 OUT_JSON=""
+ADMITTED_RECEIPT=""
+NOBLE_PCC_BIN=""
+VERIFY_TAMPER_CONTROL=0
 TIMEOUT_SECS=20
 
 usage() {
     cat >&2 <<'EOF'
-Usage: scripts/test-r5-composed-nvme-kvm.sh --elf <ELF_PATH> [--out-json <JSON_PATH>] [--timeout <SECS>]
+Usage: scripts/test-r5-composed-nvme-kvm.sh \
+  --elf <ELF_PATH> \
+  [--admitted-receipt <ADMISSION_JSON>] \
+  [--noble-pcc-bin <NOBLE_PCC_BIN>] \
+  [--verify-tamper-control] \
+  [--out-json <JSON_PATH>] \
+  [--timeout <SECS>]
 EOF
 }
 
@@ -34,6 +56,18 @@ while [[ $# -gt 0 ]]; do
         --elf)
             ELF_PATH="${2:-}"
             shift 2
+            ;;
+        --admitted-receipt)
+            ADMITTED_RECEIPT="${2:-}"
+            shift 2
+            ;;
+        --noble-pcc-bin)
+            NOBLE_PCC_BIN="${2:-}"
+            shift 2
+            ;;
+        --verify-tamper-control)
+            VERIFY_TAMPER_CONTROL=1
+            shift 1
             ;;
         --out-json)
             OUT_JSON="${2:-}"
@@ -60,20 +94,80 @@ if [[ -z "${ELF_PATH}" || ! -f "${ELF_PATH}" ]]; then
     exit 2
 fi
 
+if [[ -n "${ADMITTED_RECEIPT}" && ! -f "${ADMITTED_RECEIPT}" ]]; then
+    echo "ERROR: --admitted-receipt <path> does not exist (got '${ADMITTED_RECEIPT}')" >&2
+    exit 2
+fi
+
+if [[ -n "${NOBLE_PCC_BIN}" ]]; then
+    if [[ ! -x "${NOBLE_PCC_BIN}" ]]; then
+        echo "ERROR: --noble-pcc-bin is not executable (got '${NOBLE_PCC_BIN}')" >&2
+        exit 2
+    fi
+    VERIFY_TAMPER_CONTROL=1
+elif [[ "${VERIFY_TAMPER_CONTROL}" -eq 1 ]]; then
+    echo "ERROR: --verify-tamper-control requires --noble-pcc-bin <path>" >&2
+    exit 2
+fi
+
 if [[ ! -x "${QEMU_BIN}" ]]; then
     echo "ERROR: QEMU binary not executable at '${QEMU_BIN}'" >&2
     exit 1
 fi
 
-for req in python3 truncate timeout; do
+for req in python3 truncate timeout git; do
     if ! command -v "${req}" >/dev/null 2>&1; then
         echo "ERROR: required tool '${req}' not found in PATH" >&2
         exit 1
     fi
 done
 
+hash_blake3_file() {
+    local target="$1"
+    if command -v b3sum >/dev/null 2>&1; then
+        b3sum "${target}" | awk '{print $1}'
+    elif command -v bun >/dev/null 2>&1; then
+        bun -e '
+          import fs from "node:fs";
+          import { blake3Bytes, bytesToHex } from "./tools/noble-spec-dossier/blake3.mjs";
+          console.log(bytesToHex(blake3Bytes(new Uint8Array(fs.readFileSync(process.argv[1])))));
+        ' "${target}"
+    else
+        echo "ERROR: neither b3sum nor bun is available to compute BLAKE3" >&2
+        return 1
+    fi
+}
+
+hash_sha256_file() {
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
+
+GIT_COMMIT="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+if [[ ! "${GIT_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "ERROR: failed resolving 40-char git HEAD commit (got '${GIT_COMMIT}')" >&2
+    exit 1
+fi
+
+NOBLE_PCC_SHA256=""
+if [[ -n "${NOBLE_PCC_BIN}" ]]; then
+    NOBLE_PCC_SHA256="$(hash_sha256_file "${NOBLE_PCC_BIN}")"
+fi
+
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/noble-r5-composed-kvm.XXXXXX")"
-trap 'rm -rf "${WORK_DIR}"' EXIT
+trap 'chmod -R u+w "${WORK_DIR}" 2>/dev/null || true; rm -rf "${WORK_DIR}"' EXIT
+
+# Copy candidate ELF ONCE into a private read-only (0400) file BEFORE hashing or booting QEMU!
+BOOT_ELF="${WORK_DIR}/boot-candidate.elf"
+cp -- "${ELF_PATH}" "${BOOT_ELF}"
+chmod 0400 "${BOOT_ELF}"
+
+ELF_BLAKE3_PRE="$(cd "${REPO_ROOT}" && hash_blake3_file "${BOOT_ELF}")"
+ELF_SHA256_PRE="$(hash_sha256_file "${BOOT_ELF}")"
+
+if [[ ! "${ELF_BLAKE3_PRE}" =~ ^[0-9a-f]{64}$ || ! "${ELF_SHA256_PRE}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: failed pre-boot hashing of read-only candidate ELF" >&2
+    exit 1
+fi
 
 NVME_RAW="${WORK_DIR}/nvme-disposable.raw"
 SERIAL_LOG="${WORK_DIR}/serial.log"
@@ -91,7 +185,7 @@ timeout -k 3 "${TIMEOUT_SECS}" "${QEMU_BIN}" \
     -monitor none \
     -no-reboot \
     -serial "file:${SERIAL_LOG}" \
-    -kernel "${ELF_PATH}" \
+    -kernel "${BOOT_ELF}" \
     -drive "file=${NVME_RAW},if=none,id=nvm0,format=raw" \
     -device "nvme,serial=noble0,drive=nvm0" \
     -trace pci_nvme_mmio_doorbell_sq \
@@ -101,21 +195,51 @@ timeout -k 3 "${TIMEOUT_SECS}" "${QEMU_BIN}" \
 QEMU_EXIT=$?
 set -e
 
-ELF_BLAKE3=""
-if command -v b3sum >/dev/null 2>&1; then
-    ELF_BLAKE3="$(b3sum "${ELF_PATH}" | awk '{print $1}')"
-fi
+ELF_BLAKE3_POST="$(cd "${REPO_ROOT}" && hash_blake3_file "${BOOT_ELF}")"
+ELF_SHA256_POST="$(hash_sha256_file "${BOOT_ELF}")"
 
-python3 - "${ELF_PATH}" "${ELF_BLAKE3}" "${QEMU_EXIT}" "${SERIAL_LOG}" "${TRACE_LOG}" "${STDERR_LOG}" "${NVME_RAW}" "${OUT_JSON}" <<'PY'
-import hashlib
+python3 - \
+    "${REPO_ROOT}" \
+    "${ELF_PATH}" \
+    "${BOOT_ELF}" \
+    "${ELF_BLAKE3_PRE}" \
+    "${ELF_BLAKE3_POST}" \
+    "${ELF_SHA256_PRE}" \
+    "${ELF_SHA256_POST}" \
+    "${GIT_COMMIT}" \
+    "${NOBLE_PCC_BIN}" \
+    "${NOBLE_PCC_SHA256}" \
+    "${ADMITTED_RECEIPT}" \
+    "${VERIFY_TAMPER_CONTROL}" \
+    "${WORK_DIR}" \
+    "${QEMU_EXIT}" \
+    "${SERIAL_LOG}" \
+    "${TRACE_LOG}" \
+    "${STDERR_LOG}" \
+    "${NVME_RAW}" \
+    "${OUT_JSON}" <<'PY'
 import json
 import os
 import re
+import shutil
+import struct
+import subprocess
 import sys
 
 (
-    elf_path,
-    elf_blake3,
+    repo_root,
+    orig_elf_path,
+    boot_elf_path,
+    elf_blake3_pre,
+    elf_blake3_post,
+    elf_sha256_pre,
+    elf_sha256_post,
+    git_commit,
+    noble_pcc_bin,
+    noble_pcc_sha256,
+    admitted_receipt_path,
+    verify_tamper_control_s,
+    work_dir,
     qemu_exit_s,
     serial_path,
     trace_path,
@@ -124,9 +248,169 @@ import sys
     out_json_path,
 ) = sys.argv[1:]
 
+PINNED_DOSSIER_BLAKE3 = "c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6"
+PINNED_APPROVAL_BLAKE3 = "6a36014a76e731c328929cf02eecca562e2d2d06c05bff2f787404acb79009f7"
+CLOSED_THEOREM = "NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified"
+RELEASE_RECEIPT_SCHEMA = "noble-pcc-release-receipt/v2"
+RELEASE_RECEIPT_DIGEST_DOMAIN = "noble-pcc-release-receipt-digest/v2"
+RELEASE_TRUST_MODEL = "lean4.35+nanoda-8MB+con-ron-verified+leanchecker-paranoid"
+PERMITTED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+
 qemu_exit = int(qemu_exit_s)
-elf_bytes = open(elf_path, "rb").read()
-elf_sha256 = hashlib.sha256(elf_bytes).hexdigest()
+verify_tamper_control = int(verify_tamper_control_s) == 1
+elf_size_bytes = os.path.getsize(boot_elf_path)
+
+
+def blake3_hex_bytes(data: bytes) -> str:
+    if shutil.which("b3sum"):
+        res = subprocess.run(["b3sum", "--no-names", "-"], input=data, capture_output=True, check=True)
+        return res.stdout.decode("ascii").strip()
+    if shutil.which("bun"):
+        tmp_f = os.path.join(work_dir, "hash-payload.bin")
+        with open(tmp_f, "wb") as fh:
+            fh.write(data)
+        res = subprocess.run(
+            [
+                "bun",
+                "-e",
+                'import fs from "node:fs"; import { blake3Bytes, bytesToHex } from "./tools/noble-spec-dossier/blake3.mjs"; console.log(bytesToHex(blake3Bytes(new Uint8Array(fs.readFileSync(process.argv[1])))));',
+                tmp_f,
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            check=True,
+        )
+        return res.stdout.decode("ascii").strip()
+    raise RuntimeError("neither b3sum nor bun available for BLAKE3 computation")
+
+
+def recompute_v2_release_receipt_blake3(rec: dict) -> str:
+    buf = bytearray()
+    buf.extend(RELEASE_RECEIPT_DIGEST_DOMAIN.encode("utf-8"))
+    buf.append(0)
+    str_fields = [
+        "schema",
+        "subject_kind",
+        "trust_model",
+        "artifact_blake3",
+        "claim_id",
+        "source_closure_blake3",
+        "base_closure_blake3",
+        "export_blake3",
+        "lean_binary_sha256",
+        "libleanshared_sha256",
+        "leanexport_sha256",
+        "nanoda_sha256",
+        "con_ron_sha256",
+        "leanchecker_paranoid_sha256",
+    ]
+    for k in str_fields:
+        val = rec.get(k)
+        if not isinstance(val, str):
+            raise ValueError(f"v2 release_receipt field `{k}` must be string")
+        b = val.encode("utf-8")
+        buf.extend(struct.pack("<Q", len(b)))
+        buf.extend(b)
+        buf.append(0)
+    stack_bytes = rec.get("nanoda_stack_size_bytes")
+    con_ron_decls = rec.get("con_ron_declarations_checked")
+    axioms = rec.get("axioms")
+    if not isinstance(stack_bytes, int) or not isinstance(con_ron_decls, int) or not isinstance(axioms, list):
+        raise ValueError("v2 release_receipt numeric/axioms field invalid")
+    buf.extend(struct.pack("<Q", stack_bytes))
+    buf.extend(struct.pack("<Q", con_ron_decls))
+    buf.extend(struct.pack("<Q", len(axioms)))
+    for ax in axioms:
+        if not isinstance(ax, str):
+            raise ValueError("v2 release_receipt axiom must be string")
+        ab = ax.encode("utf-8")
+        buf.extend(struct.pack("<Q", len(ab)))
+        buf.extend(ab)
+        buf.append(0)
+    return blake3_hex_bytes(bytes(buf))
+
+
+# Validate optional --admitted-receipt fail-closed BEFORE marking release_admitted=True!
+release_admitted = False
+admission_receipt_verified = None
+admitted_os_image_digest = None
+admission_receipt_error = None
+
+if admitted_receipt_path:
+    admission_receipt_verified = False
+    try:
+        adm = json.load(open(admitted_receipt_path, "r", encoding="utf-8"))
+        entries = adm.get("entries")
+        v2_rec = adm.get("release_receipt")
+        if not isinstance(entries, list) or len(entries) != 1 or not isinstance(v2_rec, dict):
+            raise ValueError("admission receipt missing entries[0] or v2 release_receipt")
+        entry0 = entries[0]
+        recomputed_v2 = recompute_v2_release_receipt_blake3(v2_rec)
+        v2_axioms = v2_rec.get("axioms", [])
+        ok_adm = (
+            adm.get("passed") is True
+            and adm.get("admitted") is True
+            and adm.get("live_replayed") is True
+            and adm.get("authority_mode") == "live-replayed-admitted-os-image"
+            and adm.get("profile") == "r5-hw-composed-authorized-nvme"
+            and adm.get("image_blake3") == elf_blake3_pre
+            and adm.get("dossier_blake3") == PINNED_DOSSIER_BLAKE3
+            and adm.get("dossier_approval_blake3") == PINNED_APPROVAL_BLAKE3
+            and isinstance(adm.get("admitted_os_image_digest"), str)
+            and len(adm["admitted_os_image_digest"]) == 64
+            and entry0.get("composition_theorem") == CLOSED_THEOREM
+            and entry0.get("live_replayed") is True
+            and v2_rec.get("schema") == RELEASE_RECEIPT_SCHEMA
+            and v2_rec.get("subject_kind") == "composed_nvme_auth_e2e"
+            and v2_rec.get("trust_model") == RELEASE_TRUST_MODEL
+            and v2_rec.get("nanoda_stack_size_bytes") == 8388608
+            and isinstance(v2_rec.get("con_ron_declarations_checked"), int)
+            and v2_rec["con_ron_declarations_checked"] > 0
+            and set(v2_axioms).issubset(PERMITTED_AXIOMS)
+            and v2_rec.get("artifact_blake3") == entry0.get("range_blake3")
+            and v2_rec.get("receipt_blake3") == entry0.get("release_receipt_blake3")
+            and v2_rec.get("receipt_blake3") == recomputed_v2
+        )
+        if not ok_adm:
+            raise ValueError("admission receipt field/digest/v2-receipt verification failed")
+        admission_receipt_verified = True
+        release_admitted = True
+        admitted_os_image_digest = adm["admitted_os_image_digest"]
+    except Exception as exc:
+        admission_receipt_error = str(exc)
+
+# Optional/recommended 1-bit linked-root tamper control via --noble-pcc-bin!
+tamper_control_rejected_root_1bit = None
+tamper_control_output = None
+if verify_tamper_control:
+    tamper_elf = os.path.join(work_dir, "tampered-root-1bit.elf")
+    raw = bytearray(open(boot_elf_path, "rb").read())
+    flip_off = 8192 + 17
+    if flip_off >= len(raw):
+        tamper_control_rejected_root_1bit = False
+        tamper_control_output = f"ELF too short ({len(raw)} B) for linked root offset {flip_off}"
+    else:
+        raw[flip_off] ^= 0x01
+        with open(tamper_elf, "wb") as fh:
+            fh.write(raw)
+        res = subprocess.run(
+            [
+                noble_pcc_bin,
+                "verify-release-profile",
+                "--profile",
+                "r5-hw-composed-authorized-nvme",
+                "--elf",
+                tamper_elf,
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        combined = (res.stdout or "") + "\n" + (res.stderr or "")
+        tamper_control_rejected_root_1bit = (
+            res.returncode != 0 and "E_LOADER_RANGE_BLAKE3_MISMATCH" in combined
+        )
+        tamper_control_output = combined.strip()[-400:]
 
 serial_text = open(serial_path, "r", encoding="utf-8", errors="replace").read() if os.path.exists(serial_path) else ""
 trace_lines = open(trace_path, "r", encoding="utf-8", errors="replace").read().splitlines() if os.path.exists(trace_path) else []
@@ -149,6 +433,12 @@ lba0_no_payload_b = payload_b not in lba0
 lba0_tail_zero = all(b == 0 for b in lba0[len(payload_a):])
 
 checks = {
+    "elf_immutable_blake3_pre_eq_post": (
+        len(elf_blake3_pre) == 64 and elf_blake3_pre == elf_blake3_post
+    ),
+    "elf_immutable_sha256_pre_eq_post": (
+        len(elf_sha256_pre) == 64 and elf_sha256_pre == elf_sha256_post
+    ),
     "qemu_clean_exit_0": qemu_exit == 0,
     "serial_has_auth_nvme_write_ok": has_auth_ok,
     "serial_has_unauth_nvme_denied": has_denied,
@@ -159,17 +449,32 @@ checks = {
     "qemu_trace_sq1_doorbell_count_eq_1": len(sq1_events) == 1,
     "qemu_trace_cq1_doorbell_count_eq_1": len(cq1_events) == 1,
 }
+if admitted_receipt_path:
+    checks["admitted_receipt_verified"] = admission_receipt_verified is True
+if verify_tamper_control:
+    checks["tamper_control_rejected_root_1bit"] = tamper_control_rejected_root_1bit is True
+
 passed = all(checks.values())
 
 report = {
-    "schema": "noble-r5-composed-nvme-kvm-smoke/v1",
+    "schema": "noble-r5-composed-nvme-kvm-smoke/v2",
     "evidence_class": "ObservedRun",
-    "release_admitted": False,
+    "release_admitted": release_admitted,
     "passed": passed,
-    "elf_path": os.path.abspath(elf_path),
-    "elf_size_bytes": len(elf_bytes),
-    "elf_sha256": elf_sha256,
-    "elf_blake3": elf_blake3 if elf_blake3 else None,
+    "git_commit": git_commit,
+    "noble_pcc_sha256": noble_pcc_sha256 if noble_pcc_sha256 else None,
+    "admitted_os_image_digest": admitted_os_image_digest,
+    "admission_receipt_verified": admission_receipt_verified,
+    "admission_receipt_error": admission_receipt_error,
+    "tamper_control_rejected_root_1bit": tamper_control_rejected_root_1bit,
+    "elf_basename": os.path.basename(orig_elf_path),
+    "elf_size_bytes": elf_size_bytes,
+    "elf_sha256_pre": elf_sha256_pre,
+    "elf_sha256_post": elf_sha256_post,
+    "elf_sha256": elf_sha256_pre,
+    "elf_blake3_pre": elf_blake3_pre,
+    "elf_blake3_post": elf_blake3_post,
+    "elf_blake3": elf_blake3_pre,
     "qemu_exit_code": qemu_exit,
     "serial_lines": serial_lines,
     "lba0_prefix_ascii": lba0[:64].rstrip(b"\x00").decode("ascii", errors="replace"),
@@ -181,6 +486,8 @@ report = {
     "checks": checks,
     "qemu_stderr_tail": stderr_text.splitlines()[-10:],
 }
+if tamper_control_output is not None and not tamper_control_rejected_root_1bit:
+    report["tamper_control_output"] = tamper_control_output
 
 rendered = json.dumps(report, indent=2) + "\n"
 if out_json_path:

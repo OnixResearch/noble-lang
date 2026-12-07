@@ -67,6 +67,8 @@ const FROZEN_NVME_DOSSIER_SCRIPT_RELPATH =
   "tools/noble-spec-dossier/freeze-r5-nvme-dossier-v2.mjs";
 const FROZEN_COMPOSED_DOSSIER_RELPATH =
   "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json";
+const FROZEN_COMPOSED_APPROVAL_RELPATH =
+  "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.approval.json";
 const FROZEN_COMPOSED_DOSSIER_SCRIPT_RELPATH =
   "tools/noble-spec-dossier/freeze-r5-composed-auth-nvme-dossier.mjs";
 
@@ -79,6 +81,7 @@ const FROZEN_NVME_IDENTITY = {
 
 const FROZEN_COMPOSED_IDENTITY = {
   dossierBlake3: "c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6",
+  approvalBlake3: "6a36014a76e731c328929cf02eecca562e2d2d06c05bff2f787404acb79009f7",
   specId: "1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f",
   contractId: "02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a",
   abiId: "ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99",
@@ -89,7 +92,7 @@ const FROZEN_COMPOSED_IDENTITY = {
   rootProvenBodyUnion: 13857,
   rootPaddingBytes: 34,
   rootArtifactBlake3: "9b009dccdce94dd159413b9f3f9ee94bf67ae81e750ae7cc2349de9e38c887dd",
-  compositionTheorem: "consumer_composed_nvme_auth_e2e_sound",
+  compositionTheorem: "NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified",
 };
 
 const CLAIM_RECORD_DOMAIN = "noble-claim-record/v2";
@@ -498,9 +501,46 @@ function verifyBehavioralIdentityVectors(nxNvme, p2bGpu) {
     FROZEN_COMPOSED_IDENTITY.dossierBlake3
   );
 
+  // 0D: Independently verify detached auditable human approval record over frozen Step 2 dossier
+  // (Blocker #9: leaves r5-composed-auth-nvme.v1.json 100% untouched; fails closed if missing/tampered!)
+  const approvalFullPath = path.join(REPO_ROOT, FROZEN_COMPOSED_APPROVAL_RELPATH);
+  assert.ok(
+    fs.existsSync(approvalFullPath),
+    `Detached Step 2 human approval record missing at ${FROZEN_COMPOSED_APPROVAL_RELPATH}`
+  );
+  const approvalRawBytes = new Uint8Array(fs.readFileSync(approvalFullPath));
+  const approvalBlake3 = bytesToHex(blake3Bytes(approvalRawBytes));
+  assert.equal(
+    approvalBlake3,
+    FROZEN_COMPOSED_IDENTITY.approvalBlake3,
+    `Detached approval BLAKE3 mismatch: got ${approvalBlake3}, expected ${FROZEN_COMPOSED_IDENTITY.approvalBlake3}`
+  );
+  const approvalRec = JSON.parse(new TextDecoder().decode(approvalRawBytes));
+  assert.equal(approvalRec.schema, "noble-spec-dossier-human-approval/v1");
+  assert.equal(approvalRec.dossier_path, FROZEN_COMPOSED_DOSSIER_RELPATH);
+  assert.equal(approvalRec.dossier_blake3, FROZEN_COMPOSED_IDENTITY.dossierBlake3);
+  assert.equal(approvalRec.spec_id, FROZEN_COMPOSED_IDENTITY.specId);
+  assert.equal(approvalRec.contract_id, FROZEN_COMPOSED_IDENTITY.contractId);
+  assert.equal(approvalRec.abi_id, FROZEN_COMPOSED_IDENTITY.abiId);
+  assert.equal(approvalRec.frozen_commit, "70c6266c");
+  assert.equal(approvalRec.approved_by, "Britton");
+  assert.equal(approvalRec.approved_at_utc, "2026-12-06T19:04:06Z");
+  assert.equal(
+    approvalRec.approval_channel,
+    "explicit_interactive_human_approval_before_wave1_dispatch"
+  );
+  assert.equal(
+    approvalRec.signature_kind,
+    "detached_repository_approval_record_no_external_pk_key"
+  );
+  assert.equal(approvalRec.decision_table_rows, 12);
+  assert.equal(approvalRec.flush_requires_write, true);
+  assert.equal(approvalRec.poll_cqe_ingress_16b_before_root_entry, true);
+
   return {
     frozenDossierCheck,
     frozenComposedDossierCheck,
+    composedApprovalBlake3: approvalBlake3,
     nvmeSpecId: nvmeSpec.spec_id,
     nvmeContractId: nvmeContract.contract_id,
     nvmeAbiId: nvmeAbi.abi_id,
@@ -519,6 +559,7 @@ function main() {
   const {
     frozenDossierCheck,
     frozenComposedDossierCheck,
+    composedApprovalBlake3,
     nvmeSpecId,
     nvmeContractId,
     nvmeAbiId,
@@ -821,6 +862,9 @@ function main() {
     assert.equal(composedStaticReport.live_replayed, false);
     assert.equal(composedStaticReport.authority_mode, "static-profile-check-unreplayed");
     assert.equal(composedStaticReport.dossier_blake3, FROZEN_COMPOSED_IDENTITY.dossierBlake3);
+    assert.equal(composedStaticReport.dossier_approval_blake3, composedApprovalBlake3);
+    assert.equal(composedStaticReport.release_receipt ?? null, null);
+    assert.equal(composedStaticReport.entries[0].composition_theorem, FROZEN_COMPOSED_IDENTITY.compositionTheorem);
     assert.equal(composedStaticReport.total_exec_rx_bytes, 20480);
     assert.equal(composedStaticReport.covered_rx_bytes, FROZEN_COMPOSED_IDENTITY.rootProvenBodyUnion);
     assert.equal(composedStaticReport.unverified_rx_bytes, 6623);
@@ -889,6 +933,23 @@ function main() {
       assert.equal(composedLiveReport.live_replayed, true);
       assert.equal(composedLiveReport.authority_mode, "live-replayed-admitted-os-image");
       assert.match(composedLiveReport.admitted_os_image_digest, /^[0-9a-f]{64}$/);
+      assert.equal(composedLiveReport.dossier_blake3, FROZEN_COMPOSED_IDENTITY.dossierBlake3);
+      assert.equal(composedLiveReport.dossier_approval_blake3, composedApprovalBlake3);
+      assert.equal(
+        composedLiveReport.entries[0].composition_theorem,
+        FROZEN_COMPOSED_IDENTITY.compositionTheorem
+      );
+      assert.ok(composedLiveReport.release_receipt, "live composed admission MUST embed v2 release_receipt");
+      assert.equal(composedLiveReport.release_receipt.schema, "noble-pcc-release-receipt/v2");
+      assert.equal(composedLiveReport.release_receipt.subject_kind, "composed_nvme_auth_e2e");
+      assert.equal(
+        composedLiveReport.release_receipt.trust_model,
+        "lean4.35+nanoda-8MB+con-ron-verified+leanchecker-paranoid"
+      );
+      assert.equal(
+        composedLiveReport.release_receipt.receipt_blake3,
+        composedLiveReport.entries[0].release_receipt_blake3
+      );
       assert.equal(composedLiveReport.total_exec_rx_bytes, 20480);
       assert.equal(composedLiveReport.covered_rx_bytes, FROZEN_COMPOSED_IDENTITY.rootProvenBodyUnion);
       assert.equal(composedLiveReport.unverified_rx_bytes, 6623);
@@ -1328,6 +1389,8 @@ function main() {
           stage1_pvh_entries_verified: 2,
           stage1_composed_authorized_nvme: {
             dossier_blake3: frozenComposedDossierCheck.dossier_blake3,
+            dossier_approval_blake3: composedApprovalBlake3,
+            composition_theorem: FROZEN_COMPOSED_IDENTITY.compositionTheorem,
             spec_id: FROZEN_COMPOSED_IDENTITY.specId,
             contract_id: FROZEN_COMPOSED_IDENTITY.contractId,
             abi_id: FROZEN_COMPOSED_IDENTITY.abiId,

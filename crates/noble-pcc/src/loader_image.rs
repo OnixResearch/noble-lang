@@ -9,7 +9,9 @@
 //! admissions a compile-time impossibility.
 
 use std::fmt;
+use std::fs;
 use std::marker::PhantomData;
+use std::path::Path;
 
 use noble_pcc_core::elf64_loader::{
     ELF64_PHENTSIZE, ElfCoreError, PF_R, PF_W, PF_X, PtLoadEntry, find_containing_pt_load,
@@ -71,6 +73,226 @@ pub const E_PROFILE_EMPTY_SPEC: &str = "E_PROFILE_EMPTY_SPEC";
 pub const E_PROFILE_UNEXPECTED_ENTRY: &str = "E_PROFILE_UNEXPECTED_ENTRY";
 pub const E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED: &str = "E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED";
 pub const E_PROFILE_COMPOSED_WITNESS_MISMATCH: &str = "E_PROFILE_COMPOSED_WITNESS_MISMATCH";
+pub const E_PROFILE_DOSSIER_NOT_PINNED: &str = "E_PROFILE_DOSSIER_NOT_PINNED";
+pub const E_PROFILE_DOSSIER_APPROVAL_INVALID: &str = "E_PROFILE_DOSSIER_APPROVAL_INVALID";
+pub const E_PROFILE_GRAPH_CATALOG_UNVERIFIED: &str = "E_PROFILE_GRAPH_CATALOG_UNVERIFIED";
+
+/// Compiled-in pinned Step 2 frozen dossier digest (`tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json`).
+pub const PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3: &str =
+    "c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6";
+/// Compiled-in pinned BLAKE3 of the detached human approval record
+/// (`tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.approval.json`).
+pub const PINNED_STEP2_COMPOSED_AUTH_NVME_APPROVAL_BLAKE3: &str =
+    "6a36014a76e731c328929cf02eecca562e2d2d06c05bff2f787404acb79009f7";
+pub const PINNED_STEP2_COMPOSED_AUTH_NVME_SPEC_ID: &str =
+    "1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f";
+pub const PINNED_STEP2_COMPOSED_AUTH_NVME_CONTRACT_ID: &str =
+    "02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a";
+pub const PINNED_STEP2_COMPOSED_AUTH_NVME_ABI_ID: &str =
+    "ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99";
+pub const STEP2_COMPOSED_AUTH_NVME_APPROVAL_SCHEMA: &str =
+    "noble-spec-dossier-human-approval/v1";
+pub const STEP2_COMPOSED_AUTH_NVME_APPROVAL_SIGNATURE_KIND: &str =
+    "detached_repository_approval_record_no_external_pk_key";
+pub const STEP2_COMPOSED_AUTH_NVME_APPROVAL_REL_PATH: &str =
+    "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.approval.json";
+pub const STEP2_COMPOSED_AUTH_NVME_DOSSIER_REL_PATH: &str =
+    "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json";
+
+/// Sealed, verified detached human-approval record over the frozen Step 2 dossier.
+///
+/// Strictly PRIVATE fields; ZERO `Deserialize` / `Default` derivations anywhere in `loader_image.rs`.
+/// Minted ONLY by [`VerifiedDossierApproval::verify_step2_composed_nvme_approval_bytes`] or
+/// [`VerifiedDossierApproval::verify_step2_composed_nvme_approval_path`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedDossierApproval {
+    approval_blake3: [u8; 32],
+    dossier_blake3: [u8; 32],
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    approved_by: String,
+    approved_at_utc: String,
+    signature_kind: String,
+}
+
+impl VerifiedDossierApproval {
+    /// Verify raw bytes of `r5-composed-auth-nvme.v1.approval.json` against compiled-in Step 2
+    /// dossier + detached-approval pins (strict exact key-set check; ZERO unknown fields;
+    /// ZERO `..` wildcards; fail-closed on ANY mismatch).
+    pub fn verify_step2_composed_nvme_approval_bytes(
+        raw_bytes: &[u8],
+    ) -> Result<Self, LoaderImageError> {
+        let raw_hash = *blake3::hash(raw_bytes).as_bytes();
+        let pinned_approval =
+            decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_APPROVAL_BLAKE3, "approval_blake3")
+                .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+        if raw_hash != pinned_approval {
+            return Err(LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                format!(
+                    "detached dossier approval BLAKE3 `{}` disagrees with compiled-in pin `{PINNED_STEP2_COMPOSED_AUTH_NVME_APPROVAL_BLAKE3}`",
+                    blake3::Hash::from_bytes(raw_hash).to_hex()
+                ),
+            ));
+        }
+
+        let val: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|e| {
+            LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                format!("malformed detached dossier approval JSON: {e}"),
+            )
+        })?;
+        let obj = val.as_object().ok_or_else(|| {
+            LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                "detached dossier approval JSON root must be an object",
+            )
+        })?;
+        if obj.len() != 14 {
+            return Err(LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                format!(
+                    "detached dossier approval JSON must contain exactly 14 fields, got {}",
+                    obj.len()
+                ),
+            ));
+        }
+        let req_str = |key: &str| -> Result<&str, LoaderImageError> {
+            obj.get(key)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    LoaderImageError::new(
+                        E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                        format!("detached dossier approval missing/non-string field `{key}`"),
+                    )
+                })
+        };
+        let req_u64 = |key: &str| -> Result<u64, LoaderImageError> {
+            obj.get(key)
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    LoaderImageError::new(
+                        E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                        format!("detached dossier approval missing/non-u64 field `{key}`"),
+                    )
+                })
+        };
+        let req_bool = |key: &str| -> Result<bool, LoaderImageError> {
+            obj.get(key)
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(|| {
+                    LoaderImageError::new(
+                        E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                        format!("detached dossier approval missing/non-bool field `{key}`"),
+                    )
+                })
+        };
+
+        let schema = req_str("schema")?;
+        let dossier_path = req_str("dossier_path")?;
+        let dossier_blake3 = req_str("dossier_blake3")?;
+        let spec_id = req_str("spec_id")?;
+        let contract_id = req_str("contract_id")?;
+        let abi_id = req_str("abi_id")?;
+        let frozen_commit = req_str("frozen_commit")?;
+        let approved_by = req_str("approved_by")?;
+        let approved_at_utc = req_str("approved_at_utc")?;
+        let approval_channel = req_str("approval_channel")?;
+        let signature_kind = req_str("signature_kind")?;
+        let decision_table_rows = req_u64("decision_table_rows")?;
+        let flush_requires_write = req_bool("flush_requires_write")?;
+        let poll_cqe_ingress_16b_before_root_entry =
+            req_bool("poll_cqe_ingress_16b_before_root_entry")?;
+
+        if schema != STEP2_COMPOSED_AUTH_NVME_APPROVAL_SCHEMA
+            || dossier_path != STEP2_COMPOSED_AUTH_NVME_DOSSIER_REL_PATH
+            || dossier_blake3 != PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3
+            || spec_id != PINNED_STEP2_COMPOSED_AUTH_NVME_SPEC_ID
+            || contract_id != PINNED_STEP2_COMPOSED_AUTH_NVME_CONTRACT_ID
+            || abi_id != PINNED_STEP2_COMPOSED_AUTH_NVME_ABI_ID
+            || frozen_commit != "70c6266c"
+            || approved_by != "Britton"
+            || approved_at_utc != "2026-12-06T19:04:06Z"
+            || approval_channel != "explicit_interactive_human_approval_before_wave1_dispatch"
+            || signature_kind != STEP2_COMPOSED_AUTH_NVME_APPROVAL_SIGNATURE_KIND
+            || decision_table_rows != 12
+            || !flush_requires_write
+            || !poll_cqe_ingress_16b_before_root_entry
+        {
+            return Err(LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                "detached dossier approval record fields disagree with frozen Step 2 policy",
+            ));
+        }
+
+        let dossier_b3 = decode_hex_32(dossier_blake3, "dossier_blake3")
+            .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+        let spec_b3 = decode_hex_32(spec_id, "spec_id")
+            .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+        let contract_b3 = decode_hex_32(contract_id, "contract_id")
+            .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+        let abi_b3 = decode_hex_32(abi_id, "abi_id")
+            .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+
+        Ok(Self {
+            approval_blake3: raw_hash,
+            dossier_blake3: dossier_b3,
+            spec_id: spec_b3,
+            contract_id: contract_b3,
+            abi_id: abi_b3,
+            approved_by: approved_by.to_string(),
+            approved_at_utc: approved_at_utc.to_string(),
+            signature_kind: signature_kind.to_string(),
+        })
+    }
+
+    /// Read and verify the detached Step 2 human approval JSON from disk.
+    pub fn verify_step2_composed_nvme_approval_path(path: &Path) -> Result<Self, LoaderImageError> {
+        let bytes = fs::read(path).map_err(|e| {
+            LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                format!(
+                    "failed reading detached dossier approval record `{}`: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        Self::verify_step2_composed_nvme_approval_bytes(&bytes)
+    }
+
+    pub fn approval_blake3(&self) -> [u8; 32] {
+        self.approval_blake3
+    }
+
+    pub fn dossier_blake3(&self) -> [u8; 32] {
+        self.dossier_blake3
+    }
+
+    pub fn spec_id(&self) -> [u8; 32] {
+        self.spec_id
+    }
+
+    pub fn contract_id(&self) -> [u8; 32] {
+        self.contract_id
+    }
+
+    pub fn abi_id(&self) -> [u8; 32] {
+        self.abi_id
+    }
+
+    pub fn approved_by(&self) -> &str {
+        &self.approved_by
+    }
+
+    pub fn approved_at_utc(&self) -> &str {
+        &self.approved_at_utc
+    }
+
+    pub fn signature_kind(&self) -> &str {
+        &self.signature_kind
+    }
+}
 
 /// Explicit physical memory address in guest/loader physical address space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1099,6 +1321,7 @@ pub struct AdmittedOsImage {
     unverified_rx_bytes: u64,
     max_unverified_rx_bytes: u64,
     frozen_dossier_blake3: Option<[u8; 32]>,
+    dossier_approval_blake3: Option<[u8; 32]>,
     certified_root_graph_blake3: Option<[u8; 32]>,
     composed_bridge_receipt_blake3: Option<[u8; 32]>,
     ratchet_verdict_blake3: Option<[u8; 32]>,
@@ -1117,7 +1340,8 @@ pub struct StaticPvhProfileContract<'a> {
 }
 
 /// Policy header passed to [`AdmittedOsImage::admit_composed_nvme_pvh`] binding all 5 Step 2
-/// witnesses on ONE immutable `LoaderImage<StaticPvh>` and generation.
+/// witnesses plus the verified detached human approval record on ONE immutable
+/// `LoaderImage<StaticPvh>` and generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposedNvmePvhContract<'a> {
     pub profile_name: &'a str,
@@ -1125,6 +1349,7 @@ pub struct ComposedNvmePvhContract<'a> {
     pub expected_pml4_vaddr: u64,
     pub expected_guard_vaddr: u64,
     pub expected_dossier_blake3: [u8; 32],
+    pub dossier_approval: &'a VerifiedDossierApproval,
     pub max_unverified_rx_bytes: u64,
     pub root_entry: &'a ProfileEntry,
     pub expected_child_count: usize,
@@ -1407,6 +1632,7 @@ impl AdmittedOsImage {
             unverified_rx_bytes: coverage.unverified_rx_bytes,
             max_unverified_rx_bytes,
             frozen_dossier_blake3: None,
+            dossier_approval_blake3: None,
             certified_root_graph_blake3: None,
             composed_bridge_receipt_blake3: None,
             ratchet_verdict_blake3: None,
@@ -1414,15 +1640,15 @@ impl AdmittedOsImage {
         })
     }
 
-    /// Assemble a sealed Step 2 [`AdmittedOsImage`] consuming ALL 5 independent sealed witnesses
-    /// on ONE immutable [`LoaderImage<StaticPvh>`] & generation:
+    /// Assemble a sealed Step 2 [`AdmittedOsImage`] consuming ALL 5 independent sealed witnesses +
+    /// the verified detached human approval record on ONE immutable [`LoaderImage<StaticPvh>`] &
+    /// generation:
     /// 1. [`VerifiedR5BootAudit`] (`audit_static_pvh_boot_bound(&R5_COMPOSED_BOOT_LAYOUT)`),
-    /// 2. [`ComposedNvmeBridgeReceipt`] (`audit_composed_nvme_bridge`),
-    /// 3. [`CertifiedRootGraph`] (`validate_with_import_catalog`, permit-aware 5-node graph +
-    ///    exact non-padding body union),
+    /// 2. [`ComposedNvmeBridgeReceipt`] (`audit_composed_nvme_bridge_for_image` — SAME generation!),
+    /// 3. [`CertifiedRootGraph`] (`validate_with_import_catalog` — `is_import_catalog_verified()`!),
     /// 4. [`AdmittedEntry`] backed by live triple-kernel `ComposedNvmeAuthE2E` evidence,
-    /// 5. [`RatchetVerdict`] (`evaluate_composed_nvme_ratchets`: frozen ceiling + strict reduction
-    ///    below authenticated `58,007 B` `--r5-hw` predecessor baseline).
+    /// 5. [`RatchetVerdict`] (`evaluate_composed_nvme_ratchets` — SAME generation!),
+    /// 6. [`VerifiedDossierApproval`] pinned to compiled-in Step 2 frozen dossier & approval hashes.
     ///
     /// Uses exhaustive field destructuring with ZERO `..` wildcards.
     pub fn admit_composed_nvme_pvh(
@@ -1440,6 +1666,7 @@ impl AdmittedOsImage {
             expected_pml4_vaddr,
             expected_guard_vaddr,
             expected_dossier_blake3,
+            dossier_approval,
             max_unverified_rx_bytes,
             root_entry,
             expected_child_count,
@@ -1449,6 +1676,35 @@ impl AdmittedOsImage {
             return Err(LoaderImageError::new(
                 E_PROFILE_EMPTY_SPEC,
                 "composed release profile requires non-empty name and non-zero frozen dossier digest",
+            ));
+        }
+
+        // Blocker #6(3) + Blocker #9: Enforce compiled-in pinned frozen dossier digest AND verified
+        // detached human approval record (NEVER accept an arbitrary caller-supplied nonzero digest!).
+        let pinned_dossier =
+            decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3, "pinned_dossier")
+                .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_NOT_PINNED, e.message))?;
+        if expected_dossier_blake3 != pinned_dossier {
+            return Err(LoaderImageError::new(
+                E_PROFILE_DOSSIER_NOT_PINNED,
+                format!(
+                    "expected_dossier_blake3 `{}` disagrees with compiled-in pinned Step 2 frozen dossier `{PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3}`",
+                    blake3::Hash::from_bytes(expected_dossier_blake3).to_hex()
+                ),
+            ));
+        }
+        let pinned_approval =
+            decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_APPROVAL_BLAKE3, "pinned_approval")
+                .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+        if dossier_approval.approval_blake3() != pinned_approval
+            || dossier_approval.dossier_blake3() != expected_dossier_blake3
+            || dossier_approval.spec_id() != root_entry.expected_spec_id
+            || dossier_approval.contract_id() != root_entry.expected_contract_id
+            || dossier_approval.abi_id() != root_entry.expected_abi_id
+        {
+            return Err(LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                "VerifiedDossierApproval disagrees with pinned Step 2 frozen dossier/contract/ABI identity",
             ));
         }
 
@@ -1559,13 +1815,20 @@ impl AdmittedOsImage {
             ));
         }
 
-        // Witness 3: Permit-aware CertifiedRootGraph bound to the SAME image & generation.
+        // Witness 3: Permit-aware CertifiedRootGraph bound to the SAME image & generation,
+        // and STRICTLY minted via `validate_with_import_catalog` (Blocker #6(2)).
         if certified_graph.image_blake3() != image.image_blake3()
             || certified_graph.image_generation() != image.image_generation()
         {
             return Err(LoaderImageError::new(
                 E_LOADER_IMAGE_MISMATCH,
                 "CertifiedRootGraph does not belong to this LoaderImage instance/generation",
+            ));
+        }
+        if !certified_graph.is_import_catalog_verified() {
+            return Err(LoaderImageError::new(
+                E_PROFILE_GRAPH_CATALOG_UNVERIFIED,
+                "CertifiedRootGraph MUST be minted via validate_with_import_catalog (legacy catalog-optional validate() is forbidden for composed admission)",
             ));
         }
         if !certified_graph.admit_receipt().admitted
@@ -1586,11 +1849,17 @@ impl AdmittedOsImage {
             ));
         }
 
-        // Witness 2: Hardened composed NVMe bridge audit on the SAME ELF bytes.
-        if bridge_receipt.image_blake3() != image.image_blake3() {
+        // Witness 2: Hardened composed NVMe bridge audit on the SAME ELF bytes AND generation (Blocker #6(1)).
+        if bridge_receipt.image_blake3() != image.image_blake3()
+            || bridge_receipt.image_generation() != image.image_generation()
+        {
             return Err(LoaderImageError::new(
                 E_LOADER_IMAGE_MISMATCH,
-                "ComposedNvmeBridgeReceipt does not belong to this LoaderImage",
+                format!(
+                    "ComposedNvmeBridgeReceipt (generation={}) does not belong to this LoaderImage (generation={})",
+                    bridge_receipt.image_generation(),
+                    image.image_generation(),
+                ),
             ));
         }
         if bridge_receipt.elf_e_entry() != expected_boot_entry_vaddr
@@ -1648,9 +1917,20 @@ impl AdmittedOsImage {
             ));
         }
 
-        // Witness 5: Dual-gate monotonic RX ratchet verdict bound to this image & bridge receipt.
+        // Witness 5: Dual-gate monotonic RX ratchet verdict bound to this image, generation & bridge receipt (Blocker #6(1)).
+        if ratchet_verdict.candidate_image_blake3() != image.image_blake3()
+            || ratchet_verdict.image_generation() != image.image_generation()
+        {
+            return Err(LoaderImageError::new(
+                E_LOADER_IMAGE_MISMATCH,
+                format!(
+                    "RatchetVerdict (generation={}) does not belong to this LoaderImage (generation={})",
+                    ratchet_verdict.image_generation(),
+                    image.image_generation(),
+                ),
+            ));
+        }
         if ratchet_verdict.profile_id() != profile_name
-            || ratchet_verdict.candidate_image_blake3() != image.image_blake3()
             || ratchet_verdict.candidate_witness_blake3() != bridge_receipt.receipt_blake3()
             || ratchet_verdict.bridge_to_nonroot_subsystem_edges() != 0
             || ratchet_verdict.total_exec_mapped_bytes() != coverage.total_exec_rx_bytes
@@ -1674,6 +1954,7 @@ impl AdmittedOsImage {
         let graph_blake3 = certified_graph.graph_blake3();
         let bridge_blake3 = bridge_receipt.receipt_blake3();
         let ratchet_blake3 = ratchet_verdict.verdict_blake3();
+        let approval_blake3 = dossier_approval.approval_blake3();
 
         let mut h = blake3::Hasher::new();
         h.update(ADMITTED_OS_IMAGE_DOMAIN.as_bytes());
@@ -1683,6 +1964,7 @@ impl AdmittedOsImage {
         h.update(&image.image_blake3());
         h.update(&image.image_generation().to_le_bytes());
         h.update(&expected_dossier_blake3);
+        h.update(&approval_blake3);
         h.update(&facts.boot_entry_vaddr.to_le_bytes());
         h.update(&facts.xen_phys32_entry.to_le_bytes());
         h.update(&facts.pml4_vaddr.to_le_bytes());
@@ -1757,6 +2039,7 @@ impl AdmittedOsImage {
             unverified_rx_bytes: coverage.unverified_rx_bytes,
             max_unverified_rx_bytes,
             frozen_dossier_blake3: Some(expected_dossier_blake3),
+            dossier_approval_blake3: Some(approval_blake3),
             certified_root_graph_blake3: Some(graph_blake3),
             composed_bridge_receipt_blake3: Some(bridge_blake3),
             ratchet_verdict_blake3: Some(ratchet_blake3),
@@ -1766,6 +2049,10 @@ impl AdmittedOsImage {
 
     pub fn frozen_dossier_blake3(&self) -> Option<[u8; 32]> {
         self.frozen_dossier_blake3
+    }
+
+    pub fn dossier_approval_blake3(&self) -> Option<[u8; 32]> {
+        self.dossier_approval_blake3
     }
 
     pub fn certified_root_graph_blake3(&self) -> Option<[u8; 32]> {
@@ -3476,5 +3763,70 @@ mod tests {
                 .code,
             E_PROFILE_MISSING_CONNECTED_OBLIGATION
         );
+    }
+
+    /// Blocker #9 unit test: detached human approval record over frozen Step 2 dossier MUST pass
+    /// verbatim and fail closed with `E_PROFILE_DOSSIER_APPROVAL_INVALID` on any missing/tampered byte.
+    #[test]
+    fn step2_detached_dossier_approval_positive_and_tamper_negative_controls() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let approval_path = repo_root.join(STEP2_COMPOSED_AUTH_NVME_APPROVAL_REL_PATH);
+        let verified = VerifiedDossierApproval::verify_step2_composed_nvme_approval_path(
+            &approval_path,
+        )
+        .expect("committed Step 2 detached approval record MUST pass verification");
+        assert_eq!(verified.approved_by(), "Britton");
+        assert_eq!(verified.approved_at_utc(), "2026-12-06T19:04:06Z");
+        assert_eq!(
+            verified.signature_kind(),
+            STEP2_COMPOSED_AUTH_NVME_APPROVAL_SIGNATURE_KIND
+        );
+        assert_eq!(
+            blake3::Hash::from_bytes(verified.dossier_blake3())
+                .to_hex()
+                .as_str(),
+            PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3
+        );
+        assert_eq!(
+            blake3::Hash::from_bytes(verified.approval_blake3())
+                .to_hex()
+                .as_str(),
+            PINNED_STEP2_COMPOSED_AUTH_NVME_APPROVAL_BLAKE3
+        );
+
+        // Missing file MUST fail closed.
+        let missing_err = VerifiedDossierApproval::verify_step2_composed_nvme_approval_path(
+            &repo_root.join("tools/noble-spec-dossier/dossiers/nonexistent.approval.json"),
+        )
+        .expect_err("missing detached approval record MUST fail closed");
+        assert_eq!(missing_err.code, E_PROFILE_DOSSIER_APPROVAL_INVALID);
+
+        // Single-byte tamper in approved_by, dossier_blake3, or flush_requires_write MUST fail closed.
+        let raw = fs::read_to_string(&approval_path).expect("read approval JSON");
+        for (label, from, to) in [
+            ("tamper approved_by", "\"Britton\"", "\"Agent\""),
+            (
+                "tamper dossier_blake3",
+                PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3,
+                "0000000000000000000000000000000000000000000000000000000000000001",
+            ),
+            (
+                "tamper flush_requires_write",
+                "\"flush_requires_write\": true",
+                "\"flush_requires_write\": false",
+            ),
+            ("add unknown field", "}\n", ", \"extra\": 1}\n"),
+        ] {
+            let tampered = raw.replacen(from, to, 1);
+            assert_ne!(tampered, raw, "tamper `{label}` must modify JSON");
+            let err = VerifiedDossierApproval::verify_step2_composed_nvme_approval_bytes(
+                tampered.as_bytes(),
+            )
+            .expect_err(&format!("tamper `{label}` MUST fail closed"));
+            assert_eq!(
+                err.code, E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                "tamper `{label}` returned unexpected error {err}"
+            );
+        }
     }
 }

@@ -122,6 +122,16 @@ pub(super) enum ExpectedExprSpec {
     StrLit(String),
     /// Exact `BitVec` literal (`BitVec.ofNat width val` or `OfNat.ofNat (BitVec width) val _`).
     BitVecLit { width: u64, val: u64 },
+    /// Exact `UInt8` literal decoded with canonical `UInt8.instOfNat` or `UInt8.ofNat`.
+    UInt8Lit(u8),
+    /// Exact `ForallE { ty, body }` quantifier or implication (`A → B`), auditing BOTH domain
+    /// type `ty` and codomain/body `body` structurally.
+    Forall {
+        ty: Box<ExpectedExprSpec>,
+        body: Box<ExpectedExprSpec>,
+    },
+    /// Exact `Lam { body }` abstraction (e.g., payload of `Exists T (Lam body)`), auditing `body`.
+    Lam { body: Box<ExpectedExprSpec> },
     /// Proof-irrelevant `Prop` witness or typeclass-instance argument placeholder (used strictly
     /// for non-semantic slots such as `instLENat` or `harity : swArityOkB ... = true`).
     ProofOrInstanceWildcard,
@@ -1745,9 +1755,11 @@ impl ExportDag {
                 }
                 Ok(())
             }
-            ExpectedBinderSpec::ExactExpr(expr_spec) => {
-                self.verify_expr_spec(thm_name, &format!("binder {idx}"), ty_id, expr_spec)
-            }
+            ExpectedBinderSpec::ExactExpr(expr_spec) => self
+                .verify_expr_spec(thm_name, &format!("binder {idx}"), ty_id, expr_spec)
+                .map_err(|denial| {
+                    ReleaseDenial::new("E_RELEASE_THEOREM_SIGNATURE_MISMATCH", denial.message)
+                }),
         }
     }
 
@@ -1901,6 +1913,62 @@ impl ExportDag {
                 }
                 Ok(())
             }
+            ExpectedExprSpec::UInt8Lit(expected_byte) => {
+                let actual = self.decode_uint8_val_in_env(id, &Rc::new(ByteEvalEnv::Nil));
+                if actual != Some(*expected_byte) {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                        format!(
+                            "theorem `{thm_name}` {context}: expected UInt8 literal `{expected_byte}`, got `{actual:?}` (`{}`)",
+                            self.describe_expr_brief(id)
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            ExpectedExprSpec::Forall {
+                ty: expected_ty,
+                body: expected_body,
+            } => match self.exprs.get(&id) {
+                Some(ExportExpr::ForallE { ty, body }) => {
+                    self.verify_expr_spec(
+                        thm_name,
+                        &format!("{context}.forall.ty"),
+                        *ty,
+                        expected_ty,
+                    )?;
+                    self.verify_expr_spec(
+                        thm_name,
+                        &format!("{context}.forall.body"),
+                        *body,
+                        expected_body,
+                    )
+                }
+                _ => Err(ReleaseDenial::new(
+                    "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                    format!(
+                        "theorem `{thm_name}` {context}: expected ForallE, got `{}`",
+                        self.describe_expr_brief(id)
+                    ),
+                )),
+            },
+            ExpectedExprSpec::Lam {
+                body: expected_body,
+            } => match self.exprs.get(&id) {
+                Some(ExportExpr::Lam { body }) => self.verify_expr_spec(
+                    thm_name,
+                    &format!("{context}.lam.body"),
+                    *body,
+                    expected_body,
+                ),
+                _ => Err(ReleaseDenial::new(
+                    "E_RELEASE_THEOREM_TYPE_MISMATCH",
+                    format!(
+                        "theorem `{thm_name}` {context}: expected Lam, got `{}`",
+                        self.describe_expr_brief(id)
+                    ),
+                )),
+            },
             ExpectedExprSpec::App {
                 head_const,
                 exact_arity,
@@ -2107,9 +2175,11 @@ impl ExportDag {
                 }
                 Ok(())
             }
-            ExpectedConjunctSpec::ExactExpr(expr_spec) => {
-                self.verify_expr_spec(thm_name, &format!("conjunct {idx}"), conj_id, expr_spec)
-            }
+            ExpectedConjunctSpec::ExactExpr(expr_spec) => self
+                .verify_expr_spec(thm_name, &format!("conjunct {idx}"), conj_id, expr_spec)
+                .map_err(|denial| {
+                    ReleaseDenial::new("E_RELEASE_THEOREM_SIGNATURE_MISMATCH", denial.message)
+                }),
             ExpectedConjunctSpec::EqOperands { lhs, rhs } => {
                 let (head, args) = self.unfold_app(conj_id);
                 if self.const_name(head) != Some("Eq") || args.len() != 3 {
@@ -3819,6 +3889,475 @@ mod tests {
             )
             .expect_err(&format!("case `{label}` MUST fail closed"));
             assert_eq!(err.code, "E_RELEASE_EXPORT_BYTES_MISMATCH");
+        }
+    }
+
+    /// Blocker #7 negative + positive controls: verify that the EXACT structural `ExportDag` AST
+    /// checker for `NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified` passes the
+    /// genuine 11-binder / 10-let / 15-conjunct AST and rejects EVERY targeted mutation (event id
+    /// `3 -> 4`, mailbox offsets `24 -> 32` / `8 -> 16`, stack bound `1112 -> 1104`, swapped
+    /// connectives `And`/`Or`/`Ne`/`Not`, mutated conclusions `-30 -> 0` / `childProg_3 ->
+    /// childProg_1` / `io+120 -> io+96` / `callCount 2 -> 1`) with
+    /// `E_RELEASE_THEOREM_SIGNATURE_MISMATCH`!
+    #[test]
+    fn composed_nvme_auth_e2e_exact_export_dag_ast_positive_and_negative_controls() {
+        fn emit_spec_expr(b: &mut TestExportBuilder, spec: &ExpectedExprSpec) -> u64 {
+            match spec {
+                ExpectedExprSpec::Const(name) => b.c(name),
+                ExpectedExprSpec::BVar(idx) => b.bvar(*idx),
+                ExpectedExprSpec::NatLit(n) => b.nat_canonical(*n),
+                ExpectedExprSpec::AnyNatLit => b.nat_canonical(0),
+                ExpectedExprSpec::StrLit(s) => {
+                    b.push_expr(serde_json::json!({"strVal": s}))
+                }
+                ExpectedExprSpec::BitVecLit { width, val } => {
+                    let h = b.c("BitVec.ofNat");
+                    let w = b.nat_canonical(*width);
+                    let v = b.nat_canonical(*val);
+                    b.apps(h, &[w, v])
+                }
+                ExpectedExprSpec::UInt8Lit(byte) => b.uint8_canonical(*byte),
+                ExpectedExprSpec::Forall { ty, body } => {
+                    let ty_id = emit_spec_expr(b, ty);
+                    let body_id = emit_spec_expr(b, body);
+                    b.forall_e(ty_id, body_id)
+                }
+                ExpectedExprSpec::Lam { body } => {
+                    let body_id = emit_spec_expr(b, body);
+                    b.lam(body_id)
+                }
+                ExpectedExprSpec::ProofOrInstanceWildcard => b.c("True"),
+                ExpectedExprSpec::App {
+                    head_const,
+                    exact_arity: _,
+                    tail_args,
+                    required_consts: _,
+                } => {
+                    let head = b.c(head_const);
+                    let arg_ids: Vec<u64> =
+                        tail_args.iter().map(|a| emit_spec_expr(b, a)).collect();
+                    b.apps(head, &arg_ids)
+                }
+                ExpectedExprSpec::BVarApp { fn_bvar, args } => {
+                    let head = b.bvar(*fn_bvar);
+                    let arg_ids: Vec<u64> = args.iter().map(|a| emit_spec_expr(b, a)).collect();
+                    b.apps(head, &arg_ids)
+                }
+                ExpectedExprSpec::DefApp {
+                    def_name,
+                    args,
+                    expected_lams: _,
+                    expected_body: _,
+                } => {
+                    let head = b.c(def_name);
+                    let arg_ids: Vec<u64> = args.iter().map(|a| emit_spec_expr(b, a)).collect();
+                    b.apps(head, &arg_ids)
+                }
+            }
+        }
+
+        fn emit_structured_prop(spec: &ExpectedTheoremSpec) -> Vec<u8> {
+            let ExpectedTheoremSpec::StructuredProp {
+                name,
+                expected_leading_foralls,
+                expected_lets,
+                expected_inner_foralls: _,
+                expected_exists_count: _,
+                expected_body_head: _,
+                expected_conjuncts,
+                required_consts_anywhere: _,
+            } = spec
+            else {
+                panic!("expected StructuredProp");
+            };
+            let mut b = TestExportBuilder::new();
+            let mut conj_ids: Vec<u64> = expected_conjuncts
+                .iter()
+                .map(|c_spec| match c_spec {
+                    ExpectedConjunctSpec::ExactExpr(expr) => emit_spec_expr(&mut b, expr),
+                    _ => panic!("expected ExactExpr conjunct"),
+                })
+                .collect();
+            let mut body = conj_ids.pop().expect("non-empty conjuncts");
+            while let Some(prev) = conj_ids.pop() {
+                let and_c = b.c("And");
+                body = b.apps(and_c, &[prev, body]);
+            }
+            for let_spec in expected_lets.iter().rev() {
+                let val_id = match let_spec {
+                    ExpectedLetSpec::ExactExpr(expr) => emit_spec_expr(&mut b, expr),
+                    _ => panic!("expected ExactExpr let"),
+                };
+                body = b.let_e(val_id, body);
+            }
+            for binder_spec in expected_leading_foralls.iter().rev() {
+                let ty_id = match binder_spec {
+                    ExpectedBinderSpec::ExactExpr(expr) => emit_spec_expr(&mut b, expr),
+                    _ => panic!("expected ExactExpr binder"),
+                };
+                body = b.forall_e(ty_id, body);
+            }
+            b.thm_decl(name, body);
+            b.finish()
+        }
+
+        fn replace_first_bv64(expr: &mut ExpectedExprSpec, from: u64, to: u64) -> bool {
+            match expr {
+                ExpectedExprSpec::BitVecLit { width: 64, val } if *val == from => {
+                    *val = to;
+                    true
+                }
+                ExpectedExprSpec::Forall { ty, body } => {
+                    replace_first_bv64(ty, from, to) || replace_first_bv64(body, from, to)
+                }
+                ExpectedExprSpec::Lam { body } => replace_first_bv64(body, from, to),
+                ExpectedExprSpec::App {
+                    head_const: _,
+                    exact_arity: _,
+                    tail_args,
+                    required_consts: _,
+                } => tail_args.iter_mut().any(|a| replace_first_bv64(a, from, to)),
+                _ => false,
+            }
+        }
+
+        fn replace_first_nat(expr: &mut ExpectedExprSpec, from: u64, to: u64) -> bool {
+            match expr {
+                ExpectedExprSpec::NatLit(v) if *v == from => {
+                    *v = to;
+                    true
+                }
+                ExpectedExprSpec::Forall { ty, body } => {
+                    replace_first_nat(ty, from, to) || replace_first_nat(body, from, to)
+                }
+                ExpectedExprSpec::Lam { body } => replace_first_nat(body, from, to),
+                ExpectedExprSpec::App {
+                    head_const: _,
+                    exact_arity: _,
+                    tail_args,
+                    required_consts: _,
+                } => tail_args.iter_mut().any(|a| replace_first_nat(a, from, to)),
+                _ => false,
+            }
+        }
+
+        fn replace_first_const_or_head(
+            expr: &mut ExpectedExprSpec,
+            from: &str,
+            to: &str,
+        ) -> bool {
+            match expr {
+                ExpectedExprSpec::Const(s) if s == from => {
+                    *s = to.to_string();
+                    true
+                }
+                ExpectedExprSpec::Forall { ty, body } => {
+                    replace_first_const_or_head(ty, from, to)
+                        || replace_first_const_or_head(body, from, to)
+                }
+                ExpectedExprSpec::Lam { body } => replace_first_const_or_head(body, from, to),
+                ExpectedExprSpec::App {
+                    head_const,
+                    exact_arity: _,
+                    tail_args,
+                    required_consts: _,
+                } => {
+                    if head_const == from {
+                        *head_const = to.to_string();
+                        true
+                    } else {
+                        tail_args
+                            .iter_mut()
+                            .any(|a| replace_first_const_or_head(a, from, to))
+                    }
+                }
+                _ => false,
+            }
+        }
+
+        let canonical_spec =
+            crate::release::check::build_composed_nvme_auth_e2e_theorem_spec(1112);
+
+        // Positive control: canonical 11-binder / 10-let / 15-conjunct AST MUST PASS!
+        let good_ndjson = emit_structured_prop(&canonical_spec);
+        let ok = inspect_and_verify_export_ndjson(
+            &good_ndjson,
+            std::slice::from_ref(&canonical_spec),
+            &[],
+        )
+        .expect("canonical closed composed_nvme_auth_e2e_closed_certified AST MUST pass");
+        assert_eq!(
+            ok.verified_theorems,
+            vec![crate::release::check::COMPOSED_NVME_AUTH_E2E_THEOREM.to_string()]
+        );
+
+        type SpecMutator = (&'static str, Box<dyn Fn(&mut ExpectedTheoremSpec)>);
+        let mutations: Vec<SpecMutator> = vec![
+            (
+                "mutate event id 3 -> 4 in hevent binder",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts: _,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedBinderSpec::ExactExpr(ref mut e) =
+                            expected_leading_foralls[5]
+                        {
+                            assert!(replace_first_bv64(e, 3, 4));
+                        }
+                    }
+                }),
+            ),
+            (
+                "swap subOp mailbox offset 24 -> 32 in Let[1]",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts: _,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedLetSpec::ExactExpr(ref mut e) = expected_lets[1] {
+                            assert!(replace_first_bv64(e, 24, 32));
+                        }
+                    }
+                }),
+            ),
+            (
+                "mutate capGen mailbox offset 8 -> 16 in Let[4]",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts: _,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedLetSpec::ExactExpr(ref mut e) = expected_lets[4] {
+                            assert!(replace_first_bv64(e, 8, 16));
+                        }
+                    }
+                }),
+            ),
+            (
+                "mutate stack bound 1112 -> 1104 in hstack binder",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts: _,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedBinderSpec::ExactExpr(ref mut e) =
+                            expected_leading_foralls[7]
+                        {
+                            assert!(replace_first_nat(e, 1112, 1104));
+                        }
+                    }
+                }),
+            ),
+            (
+                "swap And -> Or in Conj[10] all-executions trace authorization",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ref mut e) = expected_conjuncts[10] {
+                            assert!(replace_first_const_or_head(e, "And", "Or"));
+                        }
+                    }
+                }),
+            ),
+            (
+                "swap Ne -> Eq on booted check in Conj[13] denied branch",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ref mut e) = expected_conjuncts[13] {
+                            assert!(replace_first_const_or_head(e, "Ne", "Eq"));
+                        }
+                    }
+                }),
+            ),
+            (
+                "swap Or -> And on subOp ∈ {1,2} in Conj[13] denied branch",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ref mut e) = expected_conjuncts[13] {
+                            assert!(replace_first_const_or_head(e, "Or", "And"));
+                        }
+                    }
+                }),
+            ),
+            (
+                "drop Not on Event3CapAuthorized in Conj[13] denied branch",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ref mut e) = expected_conjuncts[13] {
+                            assert!(replace_first_const_or_head(e, "Not", "id"));
+                        }
+                    }
+                }),
+            ),
+            (
+                "mutate unbooted error code -30 -> 0 in Conj[12]",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ref mut e) = expected_conjuncts[12] {
+                            assert!(replace_first_bv64(e, 18_446_744_073_709_551_586, 0));
+                        }
+                    }
+                }),
+            ),
+            (
+                "swap childProg_3 -> childProg_1 in Conj[14] authorized conclusion",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ref mut e) = expected_conjuncts[14] {
+                            assert!(replace_first_const_or_head(
+                                e,
+                                "NobleComposedNvmeAuthE2E.childProg_3",
+                                "NobleComposedNvmeAuthE2E.childProg_1"
+                            ));
+                        }
+                    }
+                }),
+            ),
+            (
+                "mutate io+120 -> io+96 status output offset in Conj[14]",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ref mut e) = expected_conjuncts[14] {
+                            assert!(replace_first_bv64(e, 120, 96));
+                        }
+                    }
+                }),
+            ),
+            (
+                "mutate authorized callCount 2 -> 1 in Conj[14]",
+                Box::new(|spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ref mut e) = expected_conjuncts[14] {
+                            assert!(replace_first_nat(e, 2, 1));
+                        }
+                    }
+                }),
+            ),
+        ];
+
+        for (label, mutate) in mutations {
+            let mut mutated_spec = canonical_spec.clone();
+            mutate(&mut mutated_spec);
+            let bad_ndjson = emit_structured_prop(&mutated_spec);
+            let err = inspect_and_verify_export_ndjson(
+                &bad_ndjson,
+                std::slice::from_ref(&canonical_spec),
+                &[],
+            )
+            .expect_err(&format!("mutation `{label}` MUST be rejected fail-closed"));
+            assert_eq!(
+                err.code, "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
+                "mutation `{label}` returned unexpected code {}: {}",
+                err.code, err.message
+            );
         }
     }
 }

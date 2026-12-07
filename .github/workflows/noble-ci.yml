@@ -298,11 +298,14 @@ jobs:
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: |
           set -euo pipefail
+          ART_DIR="${{ runner.temp }}/ci-step2-artifacts"
+          rm -rf "$ART_DIR"
+          mkdir -p "$ART_DIR"
           WORK_DIR="$(mktemp -d)"
           trap 'rm -rf "$WORK_DIR"' EXIT
           ADMITTED_ELF="$WORK_DIR/r5-hw-composed-admitted.elf"
-          ADMISSION_JSON="$WORK_DIR/r5-hw-composed-admission.json"
-          KVM_JSON="$WORK_DIR/r5-hw-composed-kvm-observed.json"
+          ADMISSION_JSON="$ART_DIR/r5-hw-composed-admission.json"
+          KVM_JSON="$ART_DIR/r5-hw-composed-kvm-observed.json"
           bun scripts/verify-release-claims.mjs \
             --check-only \
             --live-replay \
@@ -316,30 +319,55 @@ jobs:
             assert.equal(r.admitted, true);
             assert.equal(r.live_replayed, true);
             assert.equal(r.unverified_rx_bytes, 6623);
+            assert.equal(r.entries[0].composition_theorem, "NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified");
+            assert.equal(r.release_receipt?.schema, "noble-pcc-release-receipt/v2");
           ' "$ADMISSION_JSON"
-          bash scripts/test-r5-composed-nvme-kvm.sh --elf "$ADMITTED_ELF" --out-json "$KVM_JSON"
+          bash scripts/test-r5-composed-nvme-kvm.sh \
+            --elf "$ADMITTED_ELF" \
+            --admitted-receipt "$ADMISSION_JSON" \
+            --noble-pcc-bin "$NOBLE_PCC_BIN" \
+            --verify-tamper-control \
+            --out-json "$KVM_JSON"
           bun -e '
             import assert from "node:assert/strict";
             import crypto from "node:crypto";
             import fs from "node:fs";
+            import { execSync } from "node:child_process";
             import { blake3Bytes, bytesToHex } from "./tools/noble-spec-dossier/blake3.mjs";
             const adm = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
             const kvm = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
             const elfBytes = fs.readFileSync(process.argv[3]);
+            const pccBytes = fs.readFileSync(process.argv[4]);
+            const headCommit = execSync("git rev-parse HEAD", { encoding: "utf8" }).trim();
             const expectedSha256 = crypto.createHash("sha256").update(elfBytes).digest("hex");
             const expectedBlake3 = bytesToHex(blake3Bytes(new Uint8Array(elfBytes)));
+            const expectedPccSha256 = crypto.createHash("sha256").update(pccBytes).digest("hex");
             assert.equal(kvm.passed, true);
             assert.equal(kvm.evidence_class, "ObservedRun");
+            assert.equal(kvm.release_admitted, true);
+            assert.equal(kvm.admission_receipt_verified, true);
+            assert.equal(kvm.tamper_control_rejected_root_1bit, true);
+            assert.equal(kvm.git_commit, headCommit);
+            assert.equal(kvm.noble_pcc_sha256, expectedPccSha256);
             assert.equal(adm.image_blake3, expectedBlake3);
-            assert.equal(kvm.elf_sha256, expectedSha256);
-            if (kvm.elf_blake3 !== null) {
-              assert.equal(kvm.elf_blake3, adm.image_blake3);
-            }
+            assert.equal(kvm.elf_blake3_pre, expectedBlake3);
+            assert.equal(kvm.elf_blake3_post, expectedBlake3);
+            assert.equal(kvm.elf_sha256_pre, expectedSha256);
+            assert.equal(kvm.elf_sha256_post, expectedSha256);
             assert.equal(kvm.qemu_exit_code, 0);
             assert.equal(kvm.qemu_trace_sq1_doorbell_count, 1);
             assert.equal(kvm.qemu_trace_cq1_doorbell_count, 1);
-            console.log("PASS: post-admission ObservedRun QEMU KVM verified on exact admitted ELF", adm.image_blake3);
-          ' "$ADMISSION_JSON" "$KVM_JSON" "$ADMITTED_ELF"
+            console.log("PASS: commit-bound post-admission ObservedRun QEMU KVM verified on immutable admitted ELF", adm.image_blake3, "commit", headCommit);
+          ' "$ADMISSION_JSON" "$KVM_JSON" "$ADMITTED_ELF" "$NOBLE_PCC_BIN"
+
+      - name: Upload retained Step 2 admission receipt and post-admission KVM ObservedRun artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: step2-composed-nvme-admission-and-kvm-observed
+          path: |
+            ${{ runner.temp }}/ci-step2-artifacts/r5-hw-composed-admission.json
+            ${{ runner.temp }}/ci-step2-artifacts/r5-hw-composed-kvm-observed.json
+          if-no-files-found: error
 
       - name: Execute EVERY mandatory pinned Nix Lean 4.35 triple-kernel ignored test by exact name (zero silent skips)
         env:
