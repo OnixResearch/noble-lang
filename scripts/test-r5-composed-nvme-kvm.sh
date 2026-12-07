@@ -6,11 +6,17 @@
 #   1. Copies `--elf` ONCE to a private read-only (`0400`) file, hashes `elf_blake3_pre` and
 #      `elf_sha256_pre` BEFORE launching QEMU on that exact read-only copy, and re-hashes
 #      `elf_blake3_post` and `elf_sha256_post` AFTER QEMU exits asserting `pre == post`.
-#   2. When `--admitted-receipt <json>` is provided, verifies fail-closed that the receipt has
+#   2. When `--replay-admission` (requiring `--noble-pcc-bin <path>`, optional `--olean-dir <dir>`)
+#      is provided, executes `noble-pcc verify-release-profile --profile r5-hw-composed-authorized-nvme
+#      --elf <BOOT_ELF> --require-live-replay` DIRECTLY against the exact private `0400` boot copy
+#      BEFORE launching QEMU, and verifies fail-closed that the live-replayed JSON has
 #      `admitted == true`, `passed == true`, `live_replayed == true`, `image_blake3 == elf_blake3_pre`,
 #      pinned Step 2 dossier + detached approval digests, closed 4-child theorem name, and a
-#      digest-verified v2 triple-kernel `release_receipt` before setting `"release_admitted": true`
-#      (default `false` without a verified admission receipt!).
+#      digest-verified v2 triple-kernel `release_receipt`. ONLY a live replay on `<BOOT_ELF>` can
+#      set `"release_admitted": true` and `"admission_replayed_on_boot_copy": true`!
+#      When `--admitted-receipt <json>` is passed WITHOUT `--replay-admission`, this script checks
+#      the external JSON digest (`external_receipt_digest_matched`) but NEVER sets
+#      `"release_admitted": true` (closing caller-JSON spoofing).
 #   3. Records `git_commit` (`git rev-parse HEAD`) and `noble_pcc_sha256` (when `--noble-pcc-bin`
 #      is provided) in the emitted `ObservedRun` JSON.
 #   4. When `--noble-pcc-bin <path>` (or `--verify-tamper-control`) is provided, flips 1 bit in
@@ -36,6 +42,8 @@ ELF_PATH=""
 OUT_JSON=""
 ADMITTED_RECEIPT=""
 NOBLE_PCC_BIN=""
+REPLAY_ADMISSION=0
+OLEAN_DIR=""
 VERIFY_TAMPER_CONTROL=0
 TIMEOUT_SECS=20
 
@@ -45,6 +53,8 @@ Usage: scripts/test-r5-composed-nvme-kvm.sh \
   --elf <ELF_PATH> \
   [--admitted-receipt <ADMISSION_JSON>] \
   [--noble-pcc-bin <NOBLE_PCC_BIN>] \
+  [--replay-admission] \
+  [--olean-dir <OLEAN_DIR>] \
   [--verify-tamper-control] \
   [--out-json <JSON_PATH>] \
   [--timeout <SECS>]
@@ -63,6 +73,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --noble-pcc-bin)
             NOBLE_PCC_BIN="${2:-}"
+            shift 2
+            ;;
+        --replay-admission)
+            REPLAY_ADMISSION=1
+            shift 1
+            ;;
+        --olean-dir)
+            OLEAN_DIR="${2:-}"
             shift 2
             ;;
         --verify-tamper-control)
@@ -105,9 +123,20 @@ if [[ -n "${NOBLE_PCC_BIN}" ]]; then
         exit 2
     fi
     VERIFY_TAMPER_CONTROL=1
-elif [[ "${VERIFY_TAMPER_CONTROL}" -eq 1 ]]; then
-    echo "ERROR: --verify-tamper-control requires --noble-pcc-bin <path>" >&2
+elif [[ "${VERIFY_TAMPER_CONTROL}" -eq 1 || "${REPLAY_ADMISSION}" -eq 1 ]]; then
+    echo "ERROR: --replay-admission and --verify-tamper-control require --noble-pcc-bin <path>" >&2
     exit 2
+fi
+
+if [[ -n "${OLEAN_DIR}" ]]; then
+    if [[ "${REPLAY_ADMISSION}" -ne 1 ]]; then
+        echo "ERROR: --olean-dir requires --replay-admission" >&2
+        exit 2
+    fi
+    if [[ ! -d "${OLEAN_DIR}" ]]; then
+        echo "ERROR: --olean-dir does not exist or is not a directory (got '${OLEAN_DIR}')" >&2
+        exit 2
+    fi
 fi
 
 if [[ ! -x "${QEMU_BIN}" ]]; then
@@ -173,27 +202,51 @@ NVME_RAW="${WORK_DIR}/nvme-disposable.raw"
 SERIAL_LOG="${WORK_DIR}/serial.log"
 TRACE_LOG="${WORK_DIR}/qemu-nvme-trace.log"
 STDERR_LOG="${WORK_DIR}/qemu-stderr.log"
+REPLAY_JSON="${WORK_DIR}/live-admission-replay.json"
+REPLAY_STDERR="${WORK_DIR}/live-admission-replay.stderr"
+REPLAY_EXIT=-1
+
+if [[ "${REPLAY_ADMISSION}" -eq 1 ]]; then
+    REPLAY_ARGS=(
+        verify-release-profile
+        --profile r5-hw-composed-authorized-nvme
+        --elf "${BOOT_ELF}"
+        --require-live-replay
+    )
+    if [[ -n "${OLEAN_DIR}" ]]; then
+        REPLAY_ARGS+=(--olean-dir "${OLEAN_DIR}")
+    fi
+    set +e
+    (cd "${REPO_ROOT}" && "${NOBLE_PCC_BIN}" "${REPLAY_ARGS[@]}") >"${REPLAY_JSON}" 2>"${REPLAY_STDERR}"
+    REPLAY_EXIT=$?
+    set -e
+fi
 
 truncate -s 2M "${NVME_RAW}"
 
-set +e
-timeout -k 3 "${TIMEOUT_SECS}" "${QEMU_BIN}" \
-    -accel kvm \
-    -cpu host \
-    -m 128M \
-    -display none \
-    -monitor none \
-    -no-reboot \
-    -serial "file:${SERIAL_LOG}" \
-    -kernel "${BOOT_ELF}" \
-    -drive "file=${NVME_RAW},if=none,id=nvm0,format=raw" \
-    -device "nvme,serial=noble0,drive=nvm0" \
-    -trace pci_nvme_mmio_doorbell_sq \
-    -trace pci_nvme_mmio_doorbell_cq \
-    -D "${TRACE_LOG}" \
-    2>"${STDERR_LOG}"
-QEMU_EXIT=$?
-set -e
+if [[ "${REPLAY_ADMISSION}" -eq 1 && "${REPLAY_EXIT}" -ne 0 ]]; then
+    # Refuse to launch QEMU on an ELF that failed live admission replay on the exact boot copy!
+    QEMU_EXIT=-1
+else
+    set +e
+    timeout -k 3 "${TIMEOUT_SECS}" "${QEMU_BIN}" \
+        -accel kvm \
+        -cpu host \
+        -m 128M \
+        -display none \
+        -monitor none \
+        -no-reboot \
+        -serial "file:${SERIAL_LOG}" \
+        -kernel "${BOOT_ELF}" \
+        -drive "file=${NVME_RAW},if=none,id=nvm0,format=raw" \
+        -device "nvme,serial=noble0,drive=nvm0" \
+        -trace pci_nvme_mmio_doorbell_sq \
+        -trace pci_nvme_mmio_doorbell_cq \
+        -D "${TRACE_LOG}" \
+        2>"${STDERR_LOG}"
+    QEMU_EXIT=$?
+    set -e
+fi
 
 ELF_BLAKE3_POST="$(cd "${REPO_ROOT}" && hash_blake3_file "${BOOT_ELF}")"
 ELF_SHA256_POST="$(hash_sha256_file "${BOOT_ELF}")"
@@ -210,6 +263,10 @@ python3 - \
     "${NOBLE_PCC_BIN}" \
     "${NOBLE_PCC_SHA256}" \
     "${ADMITTED_RECEIPT}" \
+    "${REPLAY_ADMISSION}" \
+    "${REPLAY_EXIT}" \
+    "${REPLAY_JSON}" \
+    "${REPLAY_STDERR}" \
     "${VERIFY_TAMPER_CONTROL}" \
     "${WORK_DIR}" \
     "${QEMU_EXIT}" \
@@ -238,6 +295,10 @@ import sys
     noble_pcc_bin,
     noble_pcc_sha256,
     admitted_receipt_path,
+    replay_admission_s,
+    replay_exit_s,
+    replay_json_path,
+    replay_stderr_path,
     verify_tamper_control_s,
     work_dir,
     qemu_exit_s,
@@ -256,6 +317,8 @@ RELEASE_RECEIPT_DIGEST_DOMAIN = "noble-pcc-release-receipt-digest/v2"
 RELEASE_TRUST_MODEL = "lean4.35+nanoda-8MB+con-ron-verified+leanchecker-paranoid"
 PERMITTED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
+replay_admission = int(replay_admission_s) == 1
+replay_exit = int(replay_exit_s)
 qemu_exit = int(qemu_exit_s)
 verify_tamper_control = int(verify_tamper_control_s) == 1
 elf_size_bytes = os.path.getsize(boot_elf_path)
@@ -330,54 +393,89 @@ def recompute_v2_release_receipt_blake3(rec: dict) -> str:
     return blake3_hex_bytes(bytes(buf))
 
 
-# Validate optional --admitted-receipt fail-closed BEFORE marking release_admitted=True!
+def validate_admission_json(adm: dict, expected_elf_blake3: str) -> str:
+    entries = adm.get("entries")
+    v2_rec = adm.get("release_receipt")
+    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(v2_rec, dict):
+        raise ValueError("admission receipt missing entries[0] or v2 release_receipt")
+    entry0 = entries[0]
+    recomputed_v2 = recompute_v2_release_receipt_blake3(v2_rec)
+    v2_axioms = v2_rec.get("axioms", [])
+    admitted_digest = adm.get("admitted_os_image_digest")
+    ok_adm = (
+        adm.get("passed") is True
+        and adm.get("admitted") is True
+        and adm.get("live_replayed") is True
+        and adm.get("authority_mode") == "live-replayed-admitted-os-image"
+        and adm.get("profile") == "r5-hw-composed-authorized-nvme"
+        and adm.get("image_blake3") == expected_elf_blake3
+        and adm.get("dossier_blake3") == PINNED_DOSSIER_BLAKE3
+        and adm.get("dossier_approval_blake3") == PINNED_APPROVAL_BLAKE3
+        and isinstance(admitted_digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", admitted_digest) is not None
+        and entry0.get("composition_theorem") == CLOSED_THEOREM
+        and entry0.get("live_replayed") is True
+        and v2_rec.get("schema") == RELEASE_RECEIPT_SCHEMA
+        and v2_rec.get("subject_kind") == "composed_nvme_auth_e2e"
+        and v2_rec.get("trust_model") == RELEASE_TRUST_MODEL
+        and v2_rec.get("nanoda_stack_size_bytes") == 8388608
+        and isinstance(v2_rec.get("con_ron_declarations_checked"), int)
+        and v2_rec["con_ron_declarations_checked"] > 0
+        and set(v2_axioms).issubset(PERMITTED_AXIOMS)
+        and v2_rec.get("artifact_blake3") == entry0.get("range_blake3")
+        and v2_rec.get("receipt_blake3") == entry0.get("release_receipt_blake3")
+        and v2_rec.get("receipt_blake3") == recomputed_v2
+    )
+    if not ok_adm:
+        raise ValueError("admission receipt field/digest/v2-receipt verification failed")
+    return admitted_digest
+
+
+# ONLY live replay (`--replay-admission`) executed directly against the exact private 0400 boot
+# copy (`boot_elf_path`) before QEMU launch may set `release_admitted = True`!
+# Caller-supplied `--admitted-receipt` JSON WITHOUT `--replay-admission` NEVER sets
+# `release_admitted = True` or `admission_replayed_on_boot_copy = True`.
 release_admitted = False
-admission_receipt_verified = None
+admission_replayed_on_boot_copy = False
 admitted_os_image_digest = None
+admission_replay_error = None
+external_receipt_digest_matched = None
 admission_receipt_error = None
 
-if admitted_receipt_path:
-    admission_receipt_verified = False
+if replay_admission:
     try:
-        adm = json.load(open(admitted_receipt_path, "r", encoding="utf-8"))
-        entries = adm.get("entries")
-        v2_rec = adm.get("release_receipt")
-        if not isinstance(entries, list) or len(entries) != 1 or not isinstance(v2_rec, dict):
-            raise ValueError("admission receipt missing entries[0] or v2 release_receipt")
-        entry0 = entries[0]
-        recomputed_v2 = recompute_v2_release_receipt_blake3(v2_rec)
-        v2_axioms = v2_rec.get("axioms", [])
-        ok_adm = (
-            adm.get("passed") is True
-            and adm.get("admitted") is True
-            and adm.get("live_replayed") is True
-            and adm.get("authority_mode") == "live-replayed-admitted-os-image"
-            and adm.get("profile") == "r5-hw-composed-authorized-nvme"
-            and adm.get("image_blake3") == elf_blake3_pre
-            and adm.get("dossier_blake3") == PINNED_DOSSIER_BLAKE3
-            and adm.get("dossier_approval_blake3") == PINNED_APPROVAL_BLAKE3
-            and isinstance(adm.get("admitted_os_image_digest"), str)
-            and len(adm["admitted_os_image_digest"]) == 64
-            and entry0.get("composition_theorem") == CLOSED_THEOREM
-            and entry0.get("live_replayed") is True
-            and v2_rec.get("schema") == RELEASE_RECEIPT_SCHEMA
-            and v2_rec.get("subject_kind") == "composed_nvme_auth_e2e"
-            and v2_rec.get("trust_model") == RELEASE_TRUST_MODEL
-            and v2_rec.get("nanoda_stack_size_bytes") == 8388608
-            and isinstance(v2_rec.get("con_ron_declarations_checked"), int)
-            and v2_rec["con_ron_declarations_checked"] > 0
-            and set(v2_axioms).issubset(PERMITTED_AXIOMS)
-            and v2_rec.get("artifact_blake3") == entry0.get("range_blake3")
-            and v2_rec.get("receipt_blake3") == entry0.get("release_receipt_blake3")
-            and v2_rec.get("receipt_blake3") == recomputed_v2
-        )
-        if not ok_adm:
-            raise ValueError("admission receipt field/digest/v2-receipt verification failed")
-        admission_receipt_verified = True
+        if replay_exit != 0:
+            err_tail = ""
+            if os.path.exists(replay_stderr_path):
+                err_tail = open(replay_stderr_path, "r", encoding="utf-8", errors="replace").read().strip()[-400:]
+            out_tail = ""
+            if os.path.exists(replay_json_path):
+                out_tail = open(replay_json_path, "r", encoding="utf-8", errors="replace").read().strip()[-400:]
+            raise ValueError(
+                f"live replay exited with status {replay_exit}: stderr={err_tail!r} stdout={out_tail!r}"
+            )
+        replay_adm = json.load(open(replay_json_path, "r", encoding="utf-8"))
+        replayed_digest = validate_admission_json(replay_adm, elf_blake3_pre)
+        admission_replayed_on_boot_copy = True
         release_admitted = True
-        admitted_os_image_digest = adm["admitted_os_image_digest"]
+        admitted_os_image_digest = replayed_digest
+    except Exception as exc:
+        admission_replay_error = str(exc)
+
+if admitted_receipt_path:
+    external_receipt_digest_matched = False
+    try:
+        ext_adm = json.load(open(admitted_receipt_path, "r", encoding="utf-8"))
+        ext_digest = validate_admission_json(ext_adm, elf_blake3_pre)
+        if replay_admission and admitted_os_image_digest is not None and ext_digest != admitted_os_image_digest:
+            raise ValueError(
+                f"external receipt admitted_os_image_digest ({ext_digest}) != live-replayed boot copy digest ({admitted_os_image_digest})"
+            )
+        external_receipt_digest_matched = True
     except Exception as exc:
         admission_receipt_error = str(exc)
+
+admission_receipt_verified = admission_replayed_on_boot_copy if replay_admission else False
 
 # Optional/recommended 1-bit linked-root tamper control via --noble-pcc-bin!
 tamper_control_rejected_root_1bit = None
@@ -449,8 +547,10 @@ checks = {
     "qemu_trace_sq1_doorbell_count_eq_1": len(sq1_events) == 1,
     "qemu_trace_cq1_doorbell_count_eq_1": len(cq1_events) == 1,
 }
+if replay_admission:
+    checks["admission_replayed_on_boot_copy"] = admission_replayed_on_boot_copy is True
 if admitted_receipt_path:
-    checks["admitted_receipt_verified"] = admission_receipt_verified is True
+    checks["external_receipt_digest_matched"] = external_receipt_digest_matched is True
 if verify_tamper_control:
     checks["tamper_control_rejected_root_1bit"] = tamper_control_rejected_root_1bit is True
 
@@ -460,11 +560,14 @@ report = {
     "schema": "noble-r5-composed-nvme-kvm-smoke/v2",
     "evidence_class": "ObservedRun",
     "release_admitted": release_admitted,
+    "admission_replayed_on_boot_copy": admission_replayed_on_boot_copy,
     "passed": passed,
     "git_commit": git_commit,
     "noble_pcc_sha256": noble_pcc_sha256 if noble_pcc_sha256 else None,
     "admitted_os_image_digest": admitted_os_image_digest,
     "admission_receipt_verified": admission_receipt_verified,
+    "admission_replay_error": admission_replay_error,
+    "external_receipt_digest_matched": external_receipt_digest_matched,
     "admission_receipt_error": admission_receipt_error,
     "tamper_control_rejected_root_1bit": tamper_control_rejected_root_1bit,
     "elf_basename": os.path.basename(orig_elf_path),

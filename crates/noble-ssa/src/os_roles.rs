@@ -1928,8 +1928,11 @@ impl<'a> CheckContext<'a> {
         for slot in &mut env.slots {
             if let ValueProvenance::Permit {
                 permit_id,
+                kind: _,
+                authority_import_id: _,
+                authority_id: _,
+                source_call_site: _,
                 checked_success,
-                ..
             } = &mut slot.prov
             {
                 *checked_success = matches!(
@@ -2188,12 +2191,26 @@ impl<'a> CheckContext<'a> {
         // a permit/status slot against a constant.
         let lhs_range = match &lhs_slot.prov {
             ValueProvenance::Scalar { range } => *range,
-            ValueProvenance::Permit { .. } => U64Range::TOP,
+            ValueProvenance::Permit {
+                permit_id: _,
+                kind: _,
+                authority_import_id: _,
+                authority_id: _,
+                source_call_site: _,
+                checked_success: _,
+            } => U64Range::TOP,
             _ => unreachable!("pointer provenance handled above"),
         };
         let rhs_range = match &rhs_slot.prov {
             ValueProvenance::Scalar { range } => *range,
-            ValueProvenance::Permit { .. } => U64Range::TOP,
+            ValueProvenance::Permit {
+                permit_id: _,
+                kind: _,
+                authority_import_id: _,
+                authority_id: _,
+                source_call_site: _,
+                checked_success: _,
+            } => U64Range::TOP,
             _ => unreachable!("pointer provenance handled above"),
         };
 
@@ -2360,11 +2377,17 @@ impl<'a> CheckContext<'a> {
                     offset_range: U64Range { lo: lo64, hi: hi64 },
                 })
             }
-            ValueProvenance::Scalar { .. } | ValueProvenance::Permit { .. } => {
-                Err(OsTypeError::ProvenanceViolation(
-                    "expected pointer provenance in derive_ptr_add".to_string(),
-                ))
-            }
+            ValueProvenance::Scalar { range: _ }
+            | ValueProvenance::Permit {
+                permit_id: _,
+                kind: _,
+                authority_import_id: _,
+                authority_id: _,
+                source_call_site: _,
+                checked_success: _,
+            } => Err(OsTypeError::ProvenanceViolation(
+                "expected pointer provenance in derive_ptr_add".to_string(),
+            )),
         }
     }
 
@@ -2596,15 +2619,27 @@ impl<'a> CheckContext<'a> {
 
         let base_prov = &env.slots[base_slot].prov;
         match base_prov {
-            ValueProvenance::Scalar { .. } | ValueProvenance::Permit { .. } => {
+            ValueProvenance::Scalar { range: _ }
+            | ValueProvenance::Permit {
+                permit_id: _,
+                kind: _,
+                authority_import_id: _,
+                authority_id: _,
+                source_call_site: _,
+                checked_success: _,
+            } => {
                 Err(OsTypeError::ProvenanceViolation(format!(
                     "memory base slot {base_slot} is non-pointer ({base_prov:?}); integer/permit-to-pointer cast is forbidden"
                 )))
             }
             ValueProvenance::OpaqueHandle {
+                base_id: _,
                 region_id,
                 authority_id,
-                ..
+                writable: _,
+                slice_start: _,
+                slice_end: _,
+                offset_range: _,
             } => Err(OsTypeError::ProtectedRegionAccessForbidden(format!(
                 "direct {} of opaque protected region `{region_id}` (authority `{authority_id}`) is forbidden",
                 if is_write { "store" } else { "load" }
@@ -2838,20 +2873,47 @@ impl<'a> CheckContext<'a> {
         let mut views: Vec<(usize, u32, bool, u128, u128)> = Vec::new();
         for (i, &slot) in args.iter().enumerate() {
             match &env.slots[slot].prov {
-                ValueProvenance::OpaqueHandle { region_id, .. }
-                | ValueProvenance::ProtectedPtr { region_id, .. } => {
+                ValueProvenance::OpaqueHandle {
+                    base_id: _,
+                    region_id,
+                    authority_id: _,
+                    writable: _,
+                    slice_start: _,
+                    slice_end: _,
+                    offset_range: _,
+                }
+                | ValueProvenance::ProtectedPtr {
+                    base_id: _,
+                    region_id,
+                    authority_id: _,
+                    writable: _,
+                    slice_start: _,
+                    slice_end: _,
+                    offset_range: _,
+                } => {
                     return Err(OsTypeError::ProtectedRegionAccessForbidden(format!(
                         "passing protected region `{region_id}` to builtin `{}` is forbidden",
                         resolved.canonical_name
                     )));
                 }
-                ValueProvenance::Permit { .. } => {
+                ValueProvenance::Permit {
+                    permit_id: _,
+                    kind: _,
+                    authority_import_id: _,
+                    authority_id: _,
+                    source_call_site: _,
+                    checked_success: _,
+                } => {
                     return Err(OsTypeError::ProvenanceViolation(format!(
                         "passing affine permit to builtin `{}` is forbidden",
                         resolved.canonical_name
                     )));
                 }
-                ValueProvenance::WorldArenaPtr { .. } => {
+                ValueProvenance::WorldArenaPtr {
+                    base_id: _,
+                    arena_len: _,
+                    offset_range: _,
+                } => {
                     return Err(OsTypeError::ProtectedRegionAccessForbidden(format!(
                         "passing whole WorldArena pointer to builtin `{}` is forbidden",
                         resolved.canonical_name
@@ -2888,7 +2950,7 @@ impl<'a> CheckContext<'a> {
                         u128::from(*slice_end),
                     ));
                 }
-                ValueProvenance::Scalar { .. } => {}
+                ValueProvenance::Scalar { range: _ } => {}
             }
         }
         check_pairwise_view_disjointness(&views, &resolved.canonical_name)?;
@@ -2971,7 +3033,7 @@ impl<'a> CheckContext<'a> {
             let prov = &env.slots[arg_slot].prov;
             match param_kind {
                 ParamContractKind::Scalar => match prov {
-                    ValueProvenance::Scalar { .. } => {}
+                    ValueProvenance::Scalar { range: _ } => {}
                     other => {
                         return Err(OsTypeError::ProvenanceViolation(format!(
                             "CallSW `{}` arg {i} expects Scalar, found {other:?}",
@@ -3216,8 +3278,10 @@ impl<'a> CheckContext<'a> {
                 let (io_base_id, abs_off) = match &env.slots[io_slot].prov {
                     ValueProvenance::ScratchPtr {
                         base_id,
+                        writable: _,
+                        slice_start: _,
+                        slice_end: _,
                         offset_range,
-                        ..
                     } => {
                         let Some(exact_off) = offset_range.as_exact() else {
                             return Err(OsTypeError::ProvenanceViolation(format!(
@@ -3550,10 +3614,33 @@ impl<'a> CheckContext<'a> {
 fn is_pointer_prov(prov: &ValueProvenance) -> bool {
     matches!(
         prov,
-        ValueProvenance::ScratchPtr { .. }
-            | ValueProvenance::WorldArenaPtr { .. }
-            | ValueProvenance::ProtectedPtr { .. }
-            | ValueProvenance::OpaqueHandle { .. }
+        ValueProvenance::ScratchPtr {
+            base_id: _,
+            writable: _,
+            slice_start: _,
+            slice_end: _,
+            offset_range: _,
+        } | ValueProvenance::WorldArenaPtr {
+            base_id: _,
+            arena_len: _,
+            offset_range: _,
+        } | ValueProvenance::ProtectedPtr {
+            base_id: _,
+            region_id: _,
+            authority_id: _,
+            writable: _,
+            slice_start: _,
+            slice_end: _,
+            offset_range: _,
+        } | ValueProvenance::OpaqueHandle {
+            base_id: _,
+            region_id: _,
+            authority_id: _,
+            writable: _,
+            slice_start: _,
+            slice_end: _,
+            offset_range: _,
+        }
     )
 }
 
@@ -3910,13 +3997,33 @@ fn extract_buffer_call_view(
             }
             Ok((*base_id, view_lo, view_hi))
         }
-        ValueProvenance::OpaqueHandle { region_id, .. }
-        | ValueProvenance::ProtectedPtr { region_id, .. } => {
+        ValueProvenance::OpaqueHandle {
+            base_id: _,
+            region_id,
+            authority_id: _,
+            writable: _,
+            slice_start: _,
+            slice_end: _,
+            offset_range: _,
+        }
+        | ValueProvenance::ProtectedPtr {
+            base_id: _,
+            region_id,
+            authority_id: _,
+            writable: _,
+            slice_start: _,
+            slice_end: _,
+            offset_range: _,
+        } => {
             Err(OsTypeError::ProtectedRegionAccessForbidden(format!(
                 "CallSW `{callee_label}` arg {arg_idx} expects plain buffer, cannot pass protected region `{region_id}`"
             )))
         }
-        ValueProvenance::WorldArenaPtr { .. } => {
+        ValueProvenance::WorldArenaPtr {
+            base_id: _,
+            arena_len: _,
+            offset_range: _,
+        } => {
             Err(OsTypeError::ProtectedRegionAccessForbidden(format!(
                 "CallSW `{callee_label}` arg {arg_idx} expects bounded scratch slice, cannot pass whole WorldArena"
             )))
@@ -4335,7 +4442,7 @@ pub fn check_os_node(
                 }
                 if !matches!(
                     role.param_roles.get(entry_event_dispatch.event_arg_idx),
-                    Some(ParamRole::Scalar { .. })
+                    Some(ParamRole::Scalar { min: _, max: _ })
                 ) {
                     return Err(OsTypeError::InvalidRoleRule(format!(
                         "Root event_arg_idx {} must have ParamRole::Scalar",
@@ -6765,8 +6872,12 @@ fn cap_arena_mock(buf.u8 %arena, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
 
         let mut c_diff_op = entry.contract().clone();
         if let PermitProductionSpec::ReturnValue {
+            authority_id: _,
+            permit_kind: _,
+            success_pred: _,
             ref mut required_op_const,
-            ..
+            required_mailbox_consts: _,
+            bound_request_arg_indices: _,
         } = c_diff_op.produces_permit
         {
             *required_op_const = Some((2, 1));
@@ -6780,8 +6891,12 @@ fn cap_arena_mock(buf.u8 %arena, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
 
         let mut c_diff_mb = entry.contract().clone();
         if let PermitProductionSpec::ReturnValue {
+            authority_id: _,
+            permit_kind: _,
+            success_pred: _,
+            required_op_const: _,
             ref mut required_mailbox_consts,
-            ..
+            bound_request_arg_indices: _,
         } = c_diff_mb.produces_permit
         {
             required_mailbox_consts[0] = MailboxWordInvariant::exact(1, 16, 1);

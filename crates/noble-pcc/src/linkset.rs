@@ -1235,11 +1235,27 @@ impl NodeReceiptAttestation {
                 format!("live release node `{impl_id}` has empty artifact_bytes"),
             ));
         }
-        if proved_stack_bound == 0 || proved_stack_bound % 8 != 0 {
+        let Some(ev_stack_bound) = evidence.certified_max_stack_bytes() else {
             return Err(LinksetError::new(
                 E_LINKSET_BINDING_MISMATCH,
                 format!(
-                    "live release node `{impl_id}` has invalid proved_stack_bound {proved_stack_bound}"
+                    "live release node `{impl_id}` ReleaseEvidence lacks structurally certified_max_stack_bytes"
+                ),
+            ));
+        };
+        if ev_stack_bound == 0 || ev_stack_bound % 8 != 0 {
+            return Err(LinksetError::new(
+                E_LINKSET_BINDING_MISMATCH,
+                format!(
+                    "live release node `{impl_id}` ReleaseEvidence has invalid certified_max_stack_bytes {ev_stack_bound}"
+                ),
+            ));
+        }
+        if proved_stack_bound != ev_stack_bound {
+            return Err(LinksetError::new(
+                E_LINKSET_BINDING_MISMATCH,
+                format!(
+                    "live release node `{impl_id}` caller proved_stack_bound {proved_stack_bound} != ReleaseEvidence.certified_max_stack_bytes {ev_stack_bound}"
                 ),
             ));
         }
@@ -1366,11 +1382,11 @@ impl NodeReceiptAttestation {
                         ),
                     ));
                 }
-                if proved_stack_bound != 1112 {
+                if ev_stack_bound != 1112 {
                     return Err(LinksetError::new(
                         E_LINKSET_BINDING_MISMATCH,
                         format!(
-                            "live ComposedNvmeAuthE2E node `{impl_id}` proved_stack_bound {proved_stack_bound} != 1112"
+                            "live ComposedNvmeAuthE2E node `{impl_id}` certified_max_stack_bytes {ev_stack_bound} != 1112"
                         ),
                     ));
                 }
@@ -1476,7 +1492,7 @@ impl NodeReceiptAttestation {
             semantics_blake3: &semantics_hex,
             artifact_blake3: &code_blake3,
             target_fabric: TargetFabric::X86_64,
-            proved_stack_bound: Some(proved_stack_bound),
+            proved_stack_bound: Some(ev_stack_bound),
             proved_step_bound: None,
             proved_isa_required: &proved_isa_required,
             checker_id: PCC_CHECKER_ID_LEAN435_V1,
@@ -1491,7 +1507,7 @@ impl NodeReceiptAttestation {
             expected_artifact_blake3: code_blake3.clone(),
             impl_cert_blake3: derived.impl_cert_blake3.clone(),
             isa_required: derived.isa_required.clone(),
-            max_stack_bytes: proved_stack_bound,
+            max_stack_bytes: ev_stack_bound,
             clobbers: derived.clobbers.clone(),
             step_grade: None,
         };
@@ -1528,7 +1544,7 @@ impl NodeReceiptAttestation {
             independent_kernel_recheck: true,
             v2_release_receipt_validated: true,
             trust_model: RELEASE_TRUST_MODEL.to_string(),
-            proved_stack_bound: Some(proved_stack_bound),
+            proved_stack_bound: Some(ev_stack_bound),
             proved_step_bound: None,
             proved_caller_step_bound: None,
             bounded_step_bound: None,
@@ -7497,6 +7513,8 @@ impl CertifiedRootGraph {
         }
 
         let mut verified_three_way_sites = 0usize;
+        let mut raw_artifact_edge_count = 0usize;
+        let mut portable_sw_import_edge_count = 0usize;
         for (u_idx, node) in manifest.nodes.iter().enumerate() {
             let binding = binding_by_impl.get(node.impl_id.as_str()).ok_or_else(|| {
                 LinksetError::new(
@@ -7596,6 +7614,7 @@ impl CertifiedRootGraph {
 
                 match selector {
                     ParsedCallSelector::RawArtifactBlake3(parsed_callee_art) => {
+                        raw_artifact_edge_count += 1;
                         if parsed_callee_art != &callee_elf_hex {
                             return Err(LinksetError::new(
                                 E_GRAPH_THREE_WAY_SITE_MISMATCH,
@@ -7607,6 +7626,7 @@ impl CertifiedRootGraph {
                         }
                     }
                     ParsedCallSelector::PortableSwImport(site_import_id) => {
+                        portable_sw_import_edge_count += 1;
                         // NEVER compare a portable SwImportId against raw ELF bytes (domain separation)!
                         if site_import_id.to_hex() == callee_elf_hex {
                             return Err(LinksetError::new(
@@ -7990,7 +8010,14 @@ impl CertifiedRootGraph {
         let edge_count = manifest.edges.len();
         let required_services_verified = required_services.len();
 
-        let import_catalog_verified = import_catalog.is_some();
+        // `import_catalog_verified` holds STRICTLY when an `ExactImportCatalog` was supplied AND
+        // EVERY outgoing edge resolved via `ParsedCallSelector::PortableSwImport` (ZERO raw-artifact
+        // selector edges, non-empty edge set).
+        let import_catalog_verified = import_catalog.is_some()
+            && edge_count > 0
+            && raw_artifact_edge_count == 0
+            && portable_sw_import_edge_count == edge_count
+            && verified_three_way_sites == edge_count;
 
         let mut gh = blake3::Hasher::new();
         gh.update(CERTIFIED_ROOT_GRAPH_DOMAIN.as_bytes());
@@ -9673,7 +9700,7 @@ mod tests {
         assert_eq!(mem_bounded_att.bounded_step_bound(), Some(512));
         assert!(matches!(
             mem_bounded_att.proof_scope(),
-            Some(ProofScope::Bounded { .. })
+            Some(ProofScope::Bounded { lengths: _ })
         ));
         let err_mem_bounded =
             authorize_now_with_receipts(&m, &policy, &[mem_bounded_att], true).unwrap_err();
@@ -17437,5 +17464,89 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         )
         .expect("v2 linked receipt MUST admit cleanly");
         assert!(admitted_linked.admitted);
+    }
+
+    #[test]
+    fn from_live_release_evidence_binds_certified_max_stack_bytes_and_rejects_mismatch_or_none() {
+        let artifact = vec![0x31u8, 0xC0, 0xC3]; // xor eax, eax; ret
+        let elf_b3 = *blake3::hash(&artifact).as_bytes();
+        let sw_closure = decode_hex_32(
+            ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3(),
+            "sw_closure",
+        )
+        .expect("pinned StoreWorld closure hex");
+        let subject = Subject::StoreWorld {
+            fn_name: "os_nvme_boot_init_exec".to_string(),
+            ssa_blake3: [0x11u8; 32],
+            elf_text_blake3: elf_b3,
+            stmt_blake3: [0x22u8; 32],
+        };
+
+        // 1. POSITIVE: matching certified_max_stack_bytes (136 B) succeeds and records 136 B.
+        let ev_ok = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
+            subject.clone(),
+            vec!["sw_store_world_pcc_sound".to_string()],
+            sw_closure,
+            Some(136),
+        );
+        let rec_ok = ReleaseReceipt::from_evidence(&ev_ok);
+        let att_ok = NodeReceiptAttestation::from_live_release_evidence(
+            LiveReleaseEvidenceAttestationInput {
+                impl_id: "impl_nvme_boot_init",
+                evidence: &ev_ok,
+                receipt: &rec_ok,
+                artifact_bytes: &artifact,
+                caller_len: artifact.len(),
+                proved_stack_bound: 136,
+                embedded_callees: Vec::new(),
+                call_sites: Vec::new(),
+            },
+        )
+        .expect("matching ReleaseEvidence certified_max_stack_bytes MUST succeed");
+        assert_eq!(att_ok.proved_stack_bound(), Some(136));
+
+        // 2. NEGATIVE A: mismatched caller proved_stack_bound (64 != 136) FAILS CLOSED!
+        let err_mismatch = NodeReceiptAttestation::from_live_release_evidence(
+            LiveReleaseEvidenceAttestationInput {
+                impl_id: "impl_nvme_boot_init",
+                evidence: &ev_ok,
+                receipt: &rec_ok,
+                artifact_bytes: &artifact,
+                caller_len: artifact.len(),
+                proved_stack_bound: 64,
+                embedded_callees: Vec::new(),
+                call_sites: Vec::new(),
+            },
+        )
+        .expect_err("mismatched proved_stack_bound MUST fail closed");
+        assert_eq!(err_mismatch.code, E_LINKSET_BINDING_MISMATCH);
+        assert!(
+            err_mismatch.message.contains("certified_max_stack_bytes"),
+            "error should explain certified_max_stack_bytes mismatch: {}",
+            err_mismatch.message
+        );
+
+        // 3. NEGATIVE B: ReleaseEvidence lacking certified_max_stack_bytes (`None`) FAILS CLOSED!
+        let ev_none = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
+            subject,
+            vec!["sw_store_world_pcc_sound".to_string()],
+            sw_closure,
+            None,
+        );
+        let rec_none = ReleaseReceipt::from_evidence(&ev_none);
+        let err_none = NodeReceiptAttestation::from_live_release_evidence(
+            LiveReleaseEvidenceAttestationInput {
+                impl_id: "impl_nvme_boot_init",
+                evidence: &ev_none,
+                receipt: &rec_none,
+                artifact_bytes: &artifact,
+                caller_len: artifact.len(),
+                proved_stack_bound: 136,
+                embedded_callees: Vec::new(),
+                call_sites: Vec::new(),
+            },
+        )
+        .expect_err("ReleaseEvidence without certified_max_stack_bytes MUST fail closed");
+        assert_eq!(err_none.code, E_LINKSET_BINDING_MISMATCH);
     }
 }

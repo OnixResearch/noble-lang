@@ -523,6 +523,7 @@ pub struct BoundObligation<'a> {
     expected_byte_defs: Vec<ExpectedByteDefSpec>,
     print_axioms_targets: Vec<String>,
     extra_staged_callees: Vec<(String, Vec<u8>)>,
+    certified_max_stack_bytes: Option<u64>,
     failure_family: LeanFailureFamily,
     paranoid_min_timeout_ms: u64,
 }
@@ -698,6 +699,7 @@ impl<'a> BoundObligation<'a> {
             expected_byte_defs,
             print_axioms_targets,
             extra_staged_callees: Vec::new(),
+            certified_max_stack_bytes: None,
             failure_family: LeanFailureFamily::Leaf,
             paranoid_min_timeout_ms: 180_000,
         })
@@ -935,6 +937,7 @@ impl<'a> BoundObligation<'a> {
             expected_byte_defs,
             print_axioms_targets,
             extra_staged_callees,
+            certified_max_stack_bytes: Some(stack_u64),
             failure_family: LeanFailureFamily::Linked,
             paranoid_min_timeout_ms: 300_000,
         })
@@ -1034,6 +1037,7 @@ impl<'a> BoundObligation<'a> {
             expected_byte_defs,
             print_axioms_targets,
             extra_staged_callees: Vec::new(),
+            certified_max_stack_bytes: Some(stack_u64),
             failure_family: LeanFailureFamily::StoreWorld,
             paranoid_min_timeout_ms: DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
         })
@@ -1474,6 +1478,7 @@ impl<'a> BoundObligation<'a> {
             expected_byte_defs,
             print_axioms_targets,
             extra_staged_callees,
+            certified_max_stack_bytes: Some(stack_u64),
             failure_family: LeanFailureFamily::StoreWorld,
             paranoid_min_timeout_ms: DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
         })
@@ -1736,6 +1741,7 @@ impl<'a> BoundObligation<'a> {
             expected_byte_defs,
             print_axioms_targets,
             extra_staged_callees: Vec::new(),
+            certified_max_stack_bytes: Some(static_stack_bound_bytes as u64),
             failure_family: LeanFailureFamily::StoreWorld,
             paranoid_min_timeout_ms: DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
         })
@@ -2007,6 +2013,7 @@ impl<'a> BoundObligation<'a> {
             expected_byte_defs,
             print_axioms_targets,
             extra_staged_callees: Vec::new(),
+            certified_max_stack_bytes: Some(static_stack_bound_bytes as u64),
             failure_family: LeanFailureFamily::StoreWorldRegallocLinked,
             paranoid_min_timeout_ms: DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
         })
@@ -2271,6 +2278,9 @@ impl<'a> BoundObligation<'a> {
             expected_byte_defs,
             print_axioms_targets,
             extra_staged_callees: Vec::new(),
+            // Leaf regalloc verifies symbolic `planTotalStack regallocPlan` rather than a numeric
+            // Nat literal in ExportDag, so `certified_max_stack_bytes` stays honestly `None`.
+            certified_max_stack_bytes: None,
             failure_family: LeanFailureFamily::StoreWorldRegalloc,
             paranoid_min_timeout_ms: DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
         })
@@ -3119,6 +3129,7 @@ impl<'a> BoundObligation<'a> {
             expected_byte_defs,
             print_axioms_targets: rendered.print_axioms_targets,
             extra_staged_callees,
+            certified_max_stack_bytes: Some(static_stack_u64),
             failure_family: LeanFailureFamily::StoreWorldRegallocLinked,
             paranoid_min_timeout_ms: DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
         })
@@ -5255,6 +5266,7 @@ pub struct ReleaseEvidence {
     leanchecker_paranoid_ms: u64,
     axioms: Vec<String>,
     verified_theorems: Vec<String>,
+    certified_max_stack_bytes: Option<u64>,
     base_olean_pins: BTreeMap<String, String>,
     compiled_module_olean: VerifiedOleanBytes,
     trust_model: &'static str,
@@ -5383,6 +5395,14 @@ impl ReleaseEvidence {
     /// `leanchecker-paranoid --fresh`.
     pub fn verified_theorem_names(&self) -> &[String] {
         &self.verified_theorems
+    }
+
+    /// Structurally verified static stack bound (`Some(bytes)`) directly bound in `BoundObligation`
+    /// and checked against `ExportDag` theorem signatures (e.g., `StoreWorld`, `Linked`,
+    /// `StoreWorldConnectedNvme`, `ComposedNvmeAuthE2E`, `StoreWorldRegallocLinked`), or `None`
+    /// for obligations that do not check a numeric stack-bound literal in `ExportDag`.
+    pub fn certified_max_stack_bytes(&self) -> Option<u64> {
+        self.certified_max_stack_bytes
     }
 
     /// Return the checked connected source-to-bytes composition theorem name ONLY when this
@@ -5640,9 +5660,23 @@ impl ReleaseEvidence {
         subject: Subject,
         verified_theorems: Vec<String>,
     ) -> Self {
+        Self::for_unit_test_with_subject_closure_and_stack(
+            subject,
+            verified_theorems,
+            [0x5Au8; 32],
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_unit_test_with_subject_closure_and_stack(
+        subject: Subject,
+        verified_theorems: Vec<String>,
+        source_closure_blake3: [u8; 32],
+        certified_max_stack_bytes: Option<u64>,
+    ) -> Self {
         let tc = PinnedToolchain::pinned_for_test();
         let artifact_blake3 = subject.artifact_blake3();
-        let source_closure_blake3 = [0x5Au8; 32];
         let claim_id = subject.claim_id(&source_closure_blake3);
         let dummy_olean = vec![0u8; 16];
         let dummy_olean_b3 = blake3::hash(&dummy_olean).to_hex().to_string();
@@ -5675,6 +5709,7 @@ impl ReleaseEvidence {
             leanchecker_paranoid_ms: 5,
             axioms: vec!["propext".to_string()],
             verified_theorems,
+            certified_max_stack_bytes,
             base_olean_pins: BTreeMap::new(),
             compiled_module_olean: VerifiedOleanBytes::from_authenticated_bytes(
                 dummy_olean,
@@ -5831,6 +5866,7 @@ impl ReleaseChecker {
             expected_byte_defs,
             print_axioms_targets,
             extra_staged_callees,
+            certified_max_stack_bytes,
             failure_family,
             paranoid_min_timeout_ms,
         } = input;
@@ -5905,6 +5941,7 @@ impl ReleaseChecker {
             subject,
             lean_module: mod_name,
             stmt_blake3,
+            certified_max_stack_bytes,
             obs,
             compiled_module_olean,
         })
@@ -5967,6 +6004,7 @@ struct MintEvidenceInput<'a> {
     subject: Subject,
     lean_module: String,
     stmt_blake3: String,
+    certified_max_stack_bytes: Option<u64>,
     obs: DualKernelObservation,
     compiled_module_olean: VerifiedOleanBytes,
 }
@@ -5981,6 +6019,7 @@ fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence
         subject,
         lean_module,
         stmt_blake3,
+        certified_max_stack_bytes,
         obs,
         compiled_module_olean,
     } = input;
@@ -6067,6 +6106,74 @@ fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence
         .map(|a| (*a).to_string())
         .collect();
 
+    match &subject {
+        Subject::Linked {
+            fn_name: _,
+            ssa_blake3: _,
+            elf_text_blake3: _,
+            stmt_blake3: _,
+            callee_count: _,
+        }
+        | Subject::StoreWorld {
+            fn_name: _,
+            ssa_blake3: _,
+            elf_text_blake3: _,
+            stmt_blake3: _,
+        }
+        | Subject::StoreWorldConnectedNvme {
+            fn_name: _,
+            ssa_blake3: _,
+            elf_text_blake3: _,
+            stmt_blake3: _,
+            connected_theorem: _,
+        }
+        | Subject::ComposedNvmeAuthE2E {
+            fn_name: _,
+            ssa_blake3: _,
+            elf_text_blake3: _,
+            stmt_blake3: _,
+            connected_theorem: _,
+            callee_count: _,
+        }
+        | Subject::StoreWorldRegallocLinked {
+            fn_name: _,
+            ssa_blake3: _,
+            alloc_map_blake3: _,
+            elf_text_blake3: _,
+            stmt_blake3: _,
+            callee_count: _,
+        } => {
+            if !matches!(certified_max_stack_bytes, Some(b) if b > 0 && b % 8 == 0) {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_STACK_BOUND_INVALID",
+                    format!(
+                        "subject `{}` requires valid 8-byte-aligned certified_max_stack_bytes, got {:?}",
+                        subject.kind_tag(),
+                        certified_max_stack_bytes
+                    ),
+                ));
+            }
+        }
+        Subject::Leaf {
+            fn_name: _,
+            ssa_blake3: _,
+            elf_text_blake3: _,
+            stmt_blake3: _,
+        }
+        | Subject::StoreWorldRegalloc {
+            fn_name: _,
+            ssa_blake3: _,
+            alloc_map_blake3: _,
+            elf_text_blake3: _,
+            stmt_blake3: _,
+        }
+        | Subject::TransitionSpec {
+            spec_name: _,
+            spec_blake3: _,
+            stmt_blake3: _,
+        } => {}
+    }
+
     let artifact_blake3 = subject.artifact_blake3();
     let claim_id = subject.claim_id(source_snapshot.source_closure_blake3());
 
@@ -6102,6 +6209,7 @@ fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence
         leanchecker_paranoid_ms,
         axioms: canonical_axioms,
         verified_theorems,
+        certified_max_stack_bytes,
         base_olean_pins: base_closure.module_digests_hex(),
         compiled_module_olean,
         trust_model: RELEASE_TRUST_MODEL,
@@ -6700,7 +6808,11 @@ theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
         }
         assert!(matches!(
             PinnedToolchain::classify(tc.lean_bin(), &unpinned_cases[0]).expect("classify"),
-            CustodyMode::DevUnpinned { .. }
+            CustodyMode::DevUnpinned {
+                reason: _,
+                lean_bin: _,
+                lean_binary_sha256: _,
+            }
         ));
         // Wrong libleanshared SHA override fails closed even under `classify`!
         let wrong_lib_trust = LeanTrustOptions {

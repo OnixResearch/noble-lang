@@ -25659,6 +25659,52 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
         .expect_err("catalog-unverified CertifiedRootGraph MUST fail closed");
         assert_eq!(err_graph_cat.code, E_PROFILE_GRAPH_CATALOG_UNVERIFIED);
 
+        // 4b. NEGATIVE B2 (Astra Item #6): graph validated WITH `ExactImportCatalog` where even ONE
+        //     edge uses `ParsedCallSelector::RawArtifactBlake3` instead of `PortableSwImport` MUST
+        //     mark `is_import_catalog_verified() == false` and be rejected by `admit_composed_nvme_pvh`!
+        let mut raw_edge_bindings = bindings.clone();
+        let root_binding_mut = raw_edge_bindings
+            .iter_mut()
+            .find(|b| b.impl_id == ROOT_IMPL_ID)
+            .expect("root binding present");
+        let first_callee_id = root_binding_mut.parsed_call_sw_sites[0]
+            .callee_impl_id
+            .clone();
+        let first_callee_elf_hex = bytes_to_hex(
+            &bindings
+                .iter()
+                .find(|b| b.impl_id == first_callee_id)
+                .expect("callee binding present")
+                .rx_range
+                .range_blake3(),
+        );
+        root_binding_mut.parsed_call_sw_sites[0].selector =
+            crate::linkset::ParsedCallSelector::RawArtifactBlake3(first_callee_elf_hex);
+        let graph_raw_edge = CertifiedRootGraph::validate_with_import_catalog(
+            &img_42,
+            &manifest,
+            &graph_policy,
+            &atts,
+            &raw_edge_bindings,
+            &role_bundle.catalog,
+        )
+        .expect("graph with matching RawArtifactBlake3 edge validates structurally");
+        assert!(
+            !graph_raw_edge.is_import_catalog_verified(),
+            "ANY RawArtifactBlake3 selector edge MUST force is_import_catalog_verified() == false"
+        );
+        let err_graph_raw_edge = AdmittedOsImage::admit_composed_nvme_pvh(
+            &img_42,
+            &contract,
+            boot_audit_42,
+            root_admitted.clone(),
+            &graph_raw_edge,
+            &bridge_42,
+            &ratchet_42,
+        )
+        .expect_err("RawArtifactBlake3-edge graph MUST be rejected by admit_composed_nvme_pvh");
+        assert_eq!(err_graph_raw_edge.code, E_PROFILE_GRAPH_CATALOG_UNVERIFIED);
+
         // 5. NEGATIVE C: arbitrary nonzero non-pinned `expected_dossier_blake3` rejected!
         let mut bad_dossier_contract = contract.clone();
         bad_dossier_contract.expected_dossier_blake3 = [0x42u8; 32];
