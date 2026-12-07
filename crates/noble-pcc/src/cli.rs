@@ -30,6 +30,7 @@ use crate::pcc_report::{
     run_coverage_report, run_verify_release_profile, run_verify_static_pvh_entry,
     CheckClaimRegistryArgs, CoverageGateOptions, CoverageReportArgs, ReleaseProfile,
     StoreWorldCoveragePolicy, VerifyReleaseProfileArgs, VerifyStaticPvhEntryArgs,
+    E_PROFILE_MISSING_CANDIDATE_SSA,
 };
 use crate::refinement_store::{
     parse_u64_dec_or_hex, resolve_and_check_call, run_register_refinement_with_options,
@@ -369,7 +370,7 @@ pub fn parse_verify_release_profile_args(
     let profile_raw = cli_arg_val_checked(rest, "--profile")?.ok_or_else(|| {
         PccElfError::new(
             "E_USAGE",
-            "verify-release-profile requires --profile <r5-hw-nvme-connected|r5-hw-full|r5-hw-composed-authorized-nvme> --elf <PATH> [--require-live-replay] [--ssa <PATH>] [--proof-dir <DIR>] [--lean-bin <PATH>] [--olean-dir <DIR>] [--timeout-ms <MS>] [--generation <U64>]",
+            "verify-release-profile requires --profile <r5-hw-nvme-connected|r5-hw-full|r5-hw-composed-authorized-nvme|r5-hw-authorized-nvme-submit> --elf <PATH> [--require-live-replay] [--ssa <PATH>] [--candidate-nvme-ssa <PATH>] [--proof-dir <DIR>] [--lean-bin <PATH>] [--olean-dir <DIR>] [--timeout-ms <MS>] [--generation <U64>]",
         )
     })?;
     let profile = ReleaseProfile::parse_cli(&profile_raw)?;
@@ -378,6 +379,14 @@ pub fn parse_verify_release_profile_args(
     })?);
     let require_live_replay = cli_has_flag(rest, "--require-live-replay");
     let ssa_path = cli_arg_val_checked(rest, "--ssa")?.map(PathBuf::from);
+    let candidate_nvme_ssa_path =
+        cli_arg_val_checked(rest, "--candidate-nvme-ssa")?.map(PathBuf::from);
+    if profile == ReleaseProfile::R5HwAuthorizedNvmeSubmit && candidate_nvme_ssa_path.is_none() {
+        return Err(PccElfError::new(
+            E_PROFILE_MISSING_CANDIDATE_SSA,
+            "verify-release-profile --profile r5-hw-authorized-nvme-submit requires --candidate-nvme-ssa <PATH>",
+        ));
+    }
     let proof_dir = PathBuf::from(
         cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
     );
@@ -394,6 +403,7 @@ pub fn parse_verify_release_profile_args(
         elf_path,
         require_live_replay,
         ssa_path,
+        candidate_nvme_ssa_path,
         proof_dir,
         lean_bin,
         olean_dir,
@@ -3001,5 +3011,53 @@ mod tests {
         ]))
         .expect_err("missing --elf must fail closed");
         assert_eq!(prof_no_elf.code, "E_USAGE");
+
+        let prof_param = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "r5-hw-authorized-nvme-submit",
+            "--elf",
+            "r5-hw-param.elf",
+            "--candidate-nvme-ssa",
+            "kernels/os/os_nvme_queue_v2.nssa",
+            "--require-live-replay",
+            "--generation",
+            "11",
+        ]))
+        .expect("r5-hw-authorized-nvme-submit with --candidate-nvme-ssa must parse");
+        assert_eq!(
+            prof_param.profile,
+            ReleaseProfile::R5HwAuthorizedNvmeSubmit
+        );
+        assert_eq!(
+            prof_param.candidate_nvme_ssa_path,
+            Some(PathBuf::from("kernels/os/os_nvme_queue_v2.nssa"))
+        );
+        assert!(prof_param.require_live_replay);
+        assert_eq!(prof_param.generation, 11);
+
+        let prof_param_missing_cand = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "r5-hw-authorized-nvme-submit",
+            "--elf",
+            "r5-hw-param.elf",
+        ]))
+        .expect_err("r5-hw-authorized-nvme-submit without --candidate-nvme-ssa MUST fail closed");
+        assert_eq!(
+            prof_param_missing_cand.code,
+            crate::pcc_report::E_PROFILE_MISSING_CANDIDATE_SSA
+        );
+
+        let prof_param_dup_cand = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "r5-hw-authorized-nvme-submit",
+            "--elf",
+            "r5-hw-param.elf",
+            "--candidate-nvme-ssa",
+            "a.nssa",
+            "--candidate-nvme-ssa",
+            "b.nssa",
+        ]))
+        .expect_err("duplicate --candidate-nvme-ssa MUST fail closed");
+        assert_eq!(prof_param_dup_cand.code, "E_USAGE");
     }
 }

@@ -96,15 +96,20 @@ pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED: &str =
     "c1de95fc0ba2a6a56a2495b5b0f994691a051ecbf2bbaf7d5ac345cb58d91e87";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E: &str =
     "55e5047410541c1562f999753f9cb47332986aca4765a0e20b534a865d7f81a3";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC: &str =
+    "96540401498eaf9f3ad7ed59178f24ad158d5fd8521da68eda861f606b8bd0a7";
 
-/// Compiled-in exact per-file BLAKE3 pins for the Step 2 Lean semantics & E2E proof modules
-/// (checked in-memory BEFORE materializing `0o500`/`0o400` `src_snapshot/` — ZERO disk TOCTOU!).
+/// Compiled-in exact per-file BLAKE3 pins for the Step 2 & Step 3 Lean semantics & E2E proof
+/// modules (checked in-memory BEFORE materializing `0o500`/`0o400` `src_snapshot/` — ZERO disk
+/// TOCTOU!).
 pub const PINNED_NOBLE_AUTHORITY_INTERFACE_SEM_LEAN_BLAKE3: &str =
     "c204e45b380e706afaa45a7347975047463d9514fda477f87554a32945421409";
 pub const PINNED_NOBLE_REGALLOC_TRACE_SEM_LEAN_BLAKE3: &str =
     "63b8a27f8aa6480d35d391df300cd28acfe0ec8a856c0d865ad462198857b66e";
 pub const PINNED_NOBLE_COMPOSED_NVME_AUTH_E2E_LEAN_BLAKE3: &str =
     "b87eb5618d054db38216fae17e38538063a04e6314ea4871e2c927349c22ac5d";
+pub const PINNED_NOBLE_NVME_QUEUE_REFLECTIVE_SEM_LEAN_BLAKE3: &str =
+    "48534f60183e5d24e017ba3de6a227adb32a3ddc9e56d3d4a9d0e2fb59a71814";
 
 const STORE_WORLD_CONNECTED_NVME_LEAN_MODULES: &[&str] = &[
     "NobleMemSem",
@@ -155,6 +160,25 @@ pub const COMPOSED_NVME_AUTH_E2E_LEAN_MODULES: &[&str] = &[
     "NobleComposedNvmeAuthE2E",
 ];
 
+pub const COMPOSED_NVME_AUTH_PARAMETRIC_LEAN_MODULES: &[&str] = &[
+    "NobleMemSem",
+    "X86_64MemSem",
+    "X86_64LoopInv",
+    "X86_64Avx2Sem",
+    "X86_64Fnv1aSem",
+    "X86_64MemEqSem",
+    "X86_64CksumSem",
+    "X86_64RespIndexSem",
+    "X86_64CallLinkSem",
+    "X86_64StoreWorldSem",
+    "X86_64RegAllocSem",
+    "X86_64RegAllocLinkedSem",
+    "NobleAuthorityInterfaceSem",
+    "NobleRegAllocTraceSem",
+    "NobleComposedNvmeAuthE2E",
+    "NobleNvmeQueueReflectiveSem",
+];
+
 // ============================================================================
 // Compiled-In Independently Cold-Built `.olean` BLAKE3 Digests (Lean 4.35.0)
 // ============================================================================
@@ -197,6 +221,8 @@ const PIN_OLEAN_NOBLE_REGALLOC_TRACE_SEM: &str =
     "d6182defd3ad13122282a43cab68088041425ae19e0fb83193b86998707033ce";
 const PIN_OLEAN_NOBLE_COMPOSED_NVME_AUTH_E2E: &str =
     "2ce9354e6793180b00a14bc1d0ceb81dba565719f1e034cbfb4e590b6d0c64e1";
+const PIN_OLEAN_NOBLE_NVME_QUEUE_REFLECTIVE_SEM: &str =
+    "c63120e278d2d069401442de723de17dc81db752918169dc0b05b9292183390f";
 
 /// Structured fail-closed denial returned by the release custody, check, and receipt gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,6 +264,7 @@ pub enum ApprovedSourceClosure {
     StoreWorldRegalloc,
     StoreWorldRegallocLinked,
     ComposedNvmeAuthE2E,
+    ComposedNvmeAuthParametric,
 }
 
 impl ApprovedSourceClosure {
@@ -251,6 +278,7 @@ impl ApprovedSourceClosure {
             Self::StoreWorldRegalloc => REGALLOC_LEAN_MODULES,
             Self::StoreWorldRegallocLinked => REGALLOC_LINKED_LEAN_MODULES,
             Self::ComposedNvmeAuthE2E => COMPOSED_NVME_AUTH_E2E_LEAN_MODULES,
+            Self::ComposedNvmeAuthParametric => COMPOSED_NVME_AUTH_PARAMETRIC_LEAN_MODULES,
         }
     }
 
@@ -283,6 +311,9 @@ impl ApprovedSourceClosure {
                 PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED
             }
             Self::ComposedNvmeAuthE2E => PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E,
+            Self::ComposedNvmeAuthParametric => {
+                PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC
+            }
         }
     }
 
@@ -298,6 +329,9 @@ impl ApprovedSourceClosure {
             Self::StoreWorldRegalloc => PINNED_REGALLOC_SEMANTICS_BLAKE3,
             Self::StoreWorldRegallocLinked => PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3,
             Self::ComposedNvmeAuthE2E => PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E,
+            Self::ComposedNvmeAuthParametric => {
+                PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC
+            }
         }
     }
 }
@@ -572,6 +606,42 @@ const RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_E2E: ReleaseBasePin = ReleaseBasePin {
     ],
 };
 
+const RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_PARAMETRIC: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::ComposedNvmeAuthParametric,
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
+        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
+        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
+        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
+        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
+        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
+        ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
+        ("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM),
+        ("X86_64RegAllocLinkedSem", PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM),
+        (
+            "NobleAuthorityInterfaceSem",
+            PIN_OLEAN_NOBLE_AUTHORITY_INTERFACE_SEM,
+        ),
+        ("NobleRegAllocTraceSem", PIN_OLEAN_NOBLE_REGALLOC_TRACE_SEM),
+        (
+            "NobleComposedNvmeAuthE2E",
+            PIN_OLEAN_NOBLE_COMPOSED_NVME_AUTH_E2E,
+        ),
+        (
+            "NobleNvmeQueueReflectiveSem",
+            PIN_OLEAN_NOBLE_NVME_QUEUE_REFLECTIVE_SEM,
+        ),
+    ],
+};
+
 impl ReleaseBasePin {
     /// Return the compiled-in reviewed warm-cache `ReleaseBasePin` tuple for `closure`.
     pub const fn for_approved_closure(closure: ApprovedSourceClosure) -> Option<&'static Self> {
@@ -613,6 +683,9 @@ impl ReleaseBasePin {
             }
             ApprovedSourceClosure::ComposedNvmeAuthE2E => {
                 Some(&RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_E2E)
+            }
+            ApprovedSourceClosure::ComposedNvmeAuthParametric => {
+                Some(&RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_PARAMETRIC)
             }
         }
     }
@@ -1203,10 +1276,14 @@ impl SourceSnapshot {
             ));
         }
 
-        // Explicit per-file in-memory digest verification for Step 2 Lean modules BEFORE
+        // Explicit per-file in-memory digest verification for Step 2 & Step 3 Lean modules BEFORE
         // materializing `0o500`/`0o400` `src_snapshot/` (zero disk TOCTOU).
-        if approved_closure == ApprovedSourceClosure::ComposedNvmeAuthE2E {
-            for (fname, expected_file_hex) in [
+        if matches!(
+            approved_closure,
+            ApprovedSourceClosure::ComposedNvmeAuthE2E
+                | ApprovedSourceClosure::ComposedNvmeAuthParametric
+        ) {
+            let mut per_file_pins: Vec<(&str, &str)> = vec![
                 (
                     "NobleAuthorityInterfaceSem.lean",
                     PINNED_NOBLE_AUTHORITY_INTERFACE_SEM_LEAN_BLAKE3,
@@ -1219,11 +1296,18 @@ impl SourceSnapshot {
                     "NobleComposedNvmeAuthE2E.lean",
                     PINNED_NOBLE_COMPOSED_NVME_AUTH_E2E_LEAN_BLAKE3,
                 ),
-            ] {
+            ];
+            if approved_closure == ApprovedSourceClosure::ComposedNvmeAuthParametric {
+                per_file_pins.push((
+                    "NobleNvmeQueueReflectiveSem.lean",
+                    PINNED_NOBLE_NVME_QUEUE_REFLECTIVE_SEM_LEAN_BLAKE3,
+                ));
+            }
+            for (fname, expected_file_hex) in per_file_pins {
                 let Some((file_digest, _)) = file_digests.get(fname) else {
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_SOURCE_MISSING",
-                        format!("missing required Step 2 Lean source `{fname}` in closure"),
+                        format!("missing required Step 2/3 Lean source `{fname}` in closure"),
                     ));
                 };
                 let got_hex = blake3::Hash::from_bytes(*file_digest).to_hex().to_string();
@@ -1231,7 +1315,7 @@ impl SourceSnapshot {
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_UNAPPROVED_SOURCE_CLOSURE",
                         format!(
-                            "Step 2 Lean module `{fname}` BLAKE3 `{got_hex}` disagrees with compiled-in pin `{expected_file_hex}`"
+                            "Step 2/3 Lean module `{fname}` BLAKE3 `{got_hex}` disagrees with compiled-in pin `{expected_file_hex}`"
                         ),
                     ));
                 }
@@ -1523,5 +1607,104 @@ impl AdmittedBaseClosure {
             .iter()
             .map(|(m, b)| (m.clone(), blake3::Hash::from_bytes(*b).to_hex().to_string()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CUSTODY_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let seq = CUSTODY_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "noble-pcc-custody-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn cleanup_ro_dir(dir: &Path) {
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            if let Ok(rd) = fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        cleanup_ro_dir(&p);
+                    } else {
+                        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn composed_nvme_auth_parametric_source_closure_and_release_pin_custody() {
+        let closure = ApprovedSourceClosure::ComposedNvmeAuthParametric;
+        assert_eq!(closure.ordered_modules().len(), 16);
+        assert_eq!(
+            closure.ordered_modules().last().copied(),
+            Some("NobleNvmeQueueReflectiveSem")
+        );
+        assert_eq!(
+            closure.pinned_source_closure_blake3(),
+            PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC
+        );
+
+        let pin = ReleaseBasePin::for_approved_closure(closure)
+            .expect("ComposedNvmeAuthParametric MUST have a compiled-in ReleaseBasePin");
+        assert_eq!(pin.closure, closure);
+        assert_eq!(pin.module_olean_blake3s.len(), 16);
+        assert_eq!(
+            pin.module_olean_blake3s.last().copied(),
+            Some((
+                "NobleNvmeQueueReflectiveSem",
+                PIN_OLEAN_NOBLE_NVME_QUEUE_REFLECTIVE_SEM
+            ))
+        );
+
+        // Positive: real `verification/gpu-lower/proofs` matches the exact 16-module source
+        // closure digest AND per-file `NobleNvmeQueueReflectiveSem.lean` pin.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let proof_dir = repo_root.join("verification/gpu-lower/proofs");
+        let tmp = make_temp_dir("parametric-closure");
+        let snap_dir = tmp.join("src_snapshot");
+        let snap = SourceSnapshot::materialize_approved_closure(&snap_dir, closure, &proof_dir)
+            .expect("real proof_dir MUST pass ComposedNvmeAuthParametric closure pin");
+        assert_eq!(
+            snap.source_closure_blake3_hex(),
+            PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC
+        );
+        assert_eq!(snap.approved_closure(), closure);
+
+        // Negative: 1-byte tamper in `NobleNvmeQueueReflectiveSem.lean` MUST fail closed!
+        let fake_proof_dir = tmp.join("tampered_proofs");
+        fs::create_dir_all(&fake_proof_dir).expect("create fake proof dir");
+        for &m in closure.ordered_modules() {
+            let fname = format!("{m}.lean");
+            let mut bytes = fs::read(proof_dir.join(&fname)).expect("read real lean file");
+            if m == "NobleNvmeQueueReflectiveSem" {
+                bytes.extend_from_slice(b"\n-- tampered\n");
+            }
+            fs::write(fake_proof_dir.join(&fname), bytes).expect("write copied lean file");
+        }
+        let tampered_snap_dir = tmp.join("tampered_snapshot");
+        let err = SourceSnapshot::materialize_approved_closure(
+            &tampered_snap_dir,
+            closure,
+            &fake_proof_dir,
+        )
+        .expect_err("tampered NobleNvmeQueueReflectiveSem.lean MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_UNAPPROVED_SOURCE_CLOSURE");
+
+        cleanup_ro_dir(&tmp);
     }
 }

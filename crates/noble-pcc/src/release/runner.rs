@@ -86,6 +86,7 @@ pub(super) enum LeanFailureFamily {
     StoreWorld,
     StoreWorldRegalloc,
     StoreWorldRegallocLinked,
+    ComposedNvmeAuthParametric,
 }
 
 /// Expected shape of a leading `forallE` binder type in an exported Lean theorem.
@@ -2836,6 +2837,35 @@ fn classify_lean_compile_failure(
             } else if combined.contains("ra_linked_validates")
                 || combined.contains("validateRALinked")
                 || combined.contains("Type mismatch")
+                || combined.contains("is definitionally equal to")
+            {
+                "E_PCC_REGALLOC_BYTES_MISMATCH"
+            } else {
+                "E_PCC_REGALLOC_LEAN_FAILED"
+            }
+        }
+        LeanFailureFamily::ComposedNvmeAuthParametric => {
+            // Check in exact prerequisite order so the first violated obligation determines the
+            // diagnostic code even if Lean reports subsequent declarations in the same file:
+            //   1. Child 3 bytes match Child 3 SSA (`validateStoreWorldLinked`)
+            //   2. Child 3 memory safety (`checkStoreWorldSafe`)
+            //   3. Root AST structure (`checkParametricRootStructure`)
+            //   4. Root + linked ELF bytes (`validateRALinked`)
+            //   5. Shipping layout gaps/offsets (`checkParametricShippingLayout`)
+            //   6. Behavioral NVMe 1.4 contract (`checkNvmeV2QueueContract`)
+            if combined.contains("validateStoreWorldLinked") {
+                "E_PCC_SW_BYTES_MISMATCH"
+            } else if combined.contains("checkStoreWorldSafe") {
+                "E_PCC_STORE_WORLD_SAFETY_FAILED"
+            } else if combined.contains("checkParametricRootStructure") {
+                "E_PCC_PARAMETRIC_ROOT_STRUCTURE_FAILED"
+            } else if combined.contains("validateRALinked") {
+                "E_PCC_REGALLOC_BYTES_MISMATCH"
+            } else if combined.contains("checkParametricShippingLayout") {
+                "E_PCC_PARAMETRIC_LAYOUT_FAILED"
+            } else if combined.contains("checkNvmeV2QueueContract") {
+                "E_PCC_NVME_QUEUE_CONTRACT_FAILED"
+            } else if combined.contains("Type mismatch")
                 || combined.contains("is definitionally equal to")
             {
                 "E_PCC_REGALLOC_BYTES_MISMATCH"

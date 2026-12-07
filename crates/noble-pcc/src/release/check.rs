@@ -243,6 +243,19 @@ pub enum Subject {
         connected_theorem: String,
         callee_count: usize,
     },
+    ComposedNvmeAuthParametric {
+        fn_name: String,
+        ssa_blake3: [u8; 32],
+        elf_text_blake3: [u8; 32],
+        stmt_blake3: [u8; 32],
+        cand_nvme_ssa_blake3: [u8; 32],
+        cand_nvme_import_id: [u8; 32],
+        cand_nvme_bytes_blake3: [u8; 32],
+        cand_nvme_stack_bytes: u64,
+        root_peak_stack_bytes: u64,
+        connected_theorem: String,
+        callee_count: usize,
+    },
     TransitionSpec {
         spec_name: String,
         spec_blake3: [u8; 32],
@@ -302,6 +315,19 @@ impl Subject {
                 connected_theorem: _,
                 callee_count: _,
             } => "composed_nvme_auth_e2e",
+            Self::ComposedNvmeAuthParametric {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                cand_nvme_ssa_blake3: _,
+                cand_nvme_import_id: _,
+                cand_nvme_bytes_blake3: _,
+                cand_nvme_stack_bytes: _,
+                root_peak_stack_bytes: _,
+                connected_theorem: _,
+                callee_count: _,
+            } => "composed_nvme_auth_parametric",
             Self::TransitionSpec {
                 spec_name: _,
                 spec_blake3: _,
@@ -360,6 +386,19 @@ impl Subject {
                 ssa_blake3: _,
                 elf_text_blake3,
                 stmt_blake3: _,
+                connected_theorem: _,
+                callee_count: _,
+            } => *elf_text_blake3,
+            Self::ComposedNvmeAuthParametric {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3,
+                stmt_blake3: _,
+                cand_nvme_ssa_blake3: _,
+                cand_nvme_import_id: _,
+                cand_nvme_bytes_blake3: _,
+                cand_nvme_stack_bytes: _,
+                root_peak_stack_bytes: _,
                 connected_theorem: _,
                 callee_count: _,
             } => *elf_text_blake3,
@@ -482,6 +521,34 @@ impl Subject {
                 h.update(ssa_blake3);
                 h.update(elf_text_blake3);
                 h.update(stmt_blake3);
+                h.update(connected_theorem.as_bytes());
+                h.update(&[0u8]);
+                h.update(&(*callee_count as u64).to_le_bytes());
+            }
+            Self::ComposedNvmeAuthParametric {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3,
+                cand_nvme_ssa_blake3,
+                cand_nvme_import_id,
+                cand_nvme_bytes_blake3,
+                cand_nvme_stack_bytes,
+                root_peak_stack_bytes,
+                connected_theorem,
+                callee_count,
+            } => {
+                h.update(b"composed_nvme_auth_parametric\0");
+                h.update(fn_name.as_bytes());
+                h.update(&[0u8]);
+                h.update(ssa_blake3);
+                h.update(elf_text_blake3);
+                h.update(stmt_blake3);
+                h.update(cand_nvme_ssa_blake3);
+                h.update(cand_nvme_import_id);
+                h.update(cand_nvme_bytes_blake3);
+                h.update(&cand_nvme_stack_bytes.to_le_bytes());
+                h.update(&root_peak_stack_bytes.to_le_bytes());
                 h.update(connected_theorem.as_bytes());
                 h.update(&[0u8]);
                 h.update(&(*callee_count as u64).to_le_bytes());
@@ -625,6 +692,58 @@ const PCC_COMPOSED_NVME_AUTH_E2E_STMT_DOMAIN: &str = "noble-pcc-composed-nvme-au
 
 /// Canonical disclosed residual assumptions for `ComposedNvmeAuthE2E` shipping PVH evidence.
 pub const COMPOSED_NVME_AUTH_E2E_ASSUMPTIONS: [&str; 4] = [
+    "single-core-if=0",
+    "nvme-controller-phase-compliance",
+    "wx-4kib-pvh-loader",
+    "audited-composed-nvme-hardware-bridge",
+];
+
+/// Parameters for binding the Step 3 candidate-parametric composed authorized NVMe root release
+/// obligation (`os_step_root_nvme_auth_v2.nssa` with Child 3 substituted to `cand_nvme_import_id`
+/// + consumer-parsed `cand_nvme_prog` + zero-hint extracted `cand_nvme_bytes` & `linked_root_bytes`
+/// + pinned `NobleNvmeQueueReflectiveSem.lean`).
+pub(crate) struct ComposedNvmeAuthParametricObligationInput<'a> {
+    pub(crate) cand_root_prog: &'a StoreWorldSsaProgram,
+    pub(crate) cand_nvme_prog: &'a StoreWorldSsaProgram,
+    pub(crate) cand_nvme_import_id_hex: &'a str,
+    pub(crate) fn_name: &'a str,
+    pub(crate) linked_root_bytes: &'a [u8],
+    pub(crate) pinned_child_bytes: [&'a [u8]; 3],
+    pub(crate) cand_nvme_bytes: &'a [u8],
+    pub(crate) cand_nvme_stack_bytes: usize,
+    pub(crate) root_peak_stack_bytes: usize,
+    pub(crate) proof_dir: &'a Path,
+}
+
+/// Canonical closed monomorphic theorem exported by the consumer-generated Step 3 parametric
+/// module (`ComposedNvmeAuthParametricPccVerify`) discharging all 11 premises of
+/// `NobleNvmeQueueReflectiveSem.composed_nvme_auth_e2e_parametric_certified_budget1536`.
+pub const COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM: &str = "consumer_parametric_e2e_certified";
+
+/// Domain tag for canonical `stmt_blake3` of Step 3 candidate-parametric composed NVMe obligations.
+const PCC_COMPOSED_NVME_AUTH_PARAMETRIC_STMT_DOMAIN: &str =
+    "noble-pcc-composed-nvme-auth-parametric-stmt/v1";
+
+/// Maximum permitted Child 3 compiled x86_64 code size in bytes (`NobleNvmeQueueReflectiveSem`).
+pub const COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES: usize = 4_096;
+
+/// Maximum permitted Child 3 static stack bound in bytes (`152 + 8 + 1376 = 1536`).
+pub const COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES: usize = 1_376;
+
+/// Maximum permitted composed root peak static stack bound in bytes (`1536 B`).
+pub const COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES: usize = 1_536;
+
+/// Composed root caller live stack (`152 B`) + call return-address overhead (`8 B`).
+pub const COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES: usize = 160;
+
+/// Maximum static stack bound across pinned children 0..2 (`max(136, 632, 952) = 952 B`).
+pub const COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES: usize = 952;
+
+/// Fixed linked-root byte offset where Child 3 (`candNvmeBytes`) begins (`0x0020_3880 - 0x0020_1000`).
+pub const COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET: usize = 10_368;
+
+/// Canonical disclosed residual assumptions for `ComposedNvmeAuthParametric` shipping PVH evidence.
+pub const COMPOSED_NVME_AUTH_PARAMETRIC_ASSUMPTIONS: [&str; 4] = [
     "single-core-if=0",
     "nvme-controller-phase-compliance",
     "wx-4kib-pvh-loader",
@@ -2015,6 +2134,527 @@ impl<'a> BoundObligation<'a> {
             extra_staged_callees: Vec::new(),
             certified_max_stack_bytes: Some(static_stack_bound_bytes as u64),
             failure_family: LeanFailureFamily::StoreWorldRegallocLinked,
+            paranoid_min_timeout_ms: DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
+        })
+    }
+
+    /// Family 3E (`ComposedNvmeAuthParametric`): Option A pure candidate-parametric reflective
+    /// PCC obligation over ANY unseen valid Child 3 NVMe v2 queue candidate (`.nssa`) + extracted
+    /// dynamic-length linked root (`10,368 + cand_len`, `1 <= cand_len <= 4,096`, `last == 0xC3`)
+    /// + pinned `NobleNvmeQueueReflectiveSem.lean`:
+    /// 1. Discharges ALL 11 executable premises of
+    ///    `NobleNvmeQueueReflectiveSem.composed_nvme_auth_e2e_parametric_certified_budget1536`
+    ///    strictly by `rfl` / `decide` inside consumer-generated `ComposedNvmeAuthParametricPccVerify`,
+    /// 2. Exports ONE closed monomorphic theorem `consumer_parametric_e2e_certified` (matching the
+    ///    exact 11-binder / 14-`letE` / 18-conjunct AST of `candidateA_parametric_e2e_certified`),
+    /// 3. Structurally verifies the ENTIRE theorem AST, BOTH `consumerCandNvmeProg` AND
+    ///    `consumerCandRootProg` `StoreWorldProg` ASTs (`DefApp`), `consumerCandNvmeHash`,
+    ///    dynamic stack bounds (`cand_child_stack <= 1,376 B`, `root_peak_stack <= 1,536 B`),
+    ///    5 equality theorems, and ALL 5 `ExpectedByteDefSpec` byte lists directly inside the
+    ///    `leanexport` NDJSON checked by `nanoda_bin` (8 MiB), `con-ron --verified --jobs=1`, and
+    ///    `leanchecker-paranoid --fresh`!
+    pub(crate) fn for_composed_nvme_auth_parametric(
+        input: ComposedNvmeAuthParametricObligationInput<'a>,
+    ) -> Result<Self, ReleaseDenial> {
+        let ComposedNvmeAuthParametricObligationInput {
+            cand_root_prog,
+            cand_nvme_prog,
+            cand_nvme_import_id_hex,
+            fn_name,
+            linked_root_bytes,
+            pinned_child_bytes,
+            cand_nvme_bytes,
+            cand_nvme_stack_bytes,
+            root_peak_stack_bytes,
+            proof_dir,
+        } = input;
+
+        if fn_name != "os_step_root_nvme_auth_exec"
+            || cand_root_prog.fn_name() != "os_step_root_nvme_auth_exec"
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_composed_nvme_auth_parametric only binds `os_step_root_nvme_auth_exec`, got `{fn_name}` / `{}`",
+                    cand_root_prog.fn_name()
+                ),
+            ));
+        }
+        if cand_root_prog.sw_imports().len() != 4 {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_composed_nvme_auth_parametric requires exactly 4 v2 sw_imports, got {}",
+                    cand_root_prog.sw_imports().len()
+                ),
+            ));
+        }
+        if cand_nvme_prog.arity() != 4
+            || !cand_nvme_prog.callees().is_empty()
+            || !cand_nvme_prog.sw_callees().is_empty()
+            || !cand_nvme_prog.sw_imports().is_empty()
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_composed_nvme_auth_parametric requires arity-4 call-free Child 3 leaf, got `{}` (arity {})",
+                    cand_nvme_prog.fn_name(),
+                    cand_nvme_prog.arity()
+                ),
+            ));
+        }
+        let cand_import_b3 = decode_hex_32(cand_nvme_import_id_hex, "cand_nvme_import_id")?;
+        let cand_import_hex_lower = blake3::Hash::from_bytes(cand_import_b3).to_hex().to_string();
+        if cand_nvme_bytes.is_empty()
+            || cand_nvme_bytes.len() > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES
+            || cand_nvme_bytes.last() != Some(&0xC3)
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_composed_nvme_auth_parametric requires Child 3 bytes in 1..={} ending with 0xC3, got len {} last {:?}",
+                    COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES,
+                    cand_nvme_bytes.len(),
+                    cand_nvme_bytes.last()
+                ),
+            ));
+        }
+        let expected_linked_len = COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET + cand_nvme_bytes.len();
+        if linked_root_bytes.len() != expected_linked_len
+            || pinned_child_bytes.iter().any(|b| b.is_empty())
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_composed_nvme_auth_parametric linked_root_bytes len {} != expected {expected_linked_len}",
+                    linked_root_bytes.len()
+                ),
+            ));
+        }
+        let parsed_child_stack = cand_nvme_prog.static_stack_bound_bytes();
+        if cand_nvme_stack_bytes == 0
+            || cand_nvme_stack_bytes % 8 != 0
+            || cand_nvme_stack_bytes != parsed_child_stack
+            || cand_nvme_stack_bytes > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_STACK_BOUND_INVALID",
+                format!(
+                    "for_composed_nvme_auth_parametric Child 3 stack {cand_nvme_stack_bytes} B invalid (parsed={parsed_child_stack} B, max={} B)",
+                    COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES
+                ),
+            ));
+        }
+        let expected_root_peak = COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES
+            + COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES.max(cand_nvme_stack_bytes);
+        if root_peak_stack_bytes != expected_root_peak
+            || root_peak_stack_bytes > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_STACK_BOUND_INVALID",
+                format!(
+                    "for_composed_nvme_auth_parametric root peak stack {root_peak_stack_bytes} B invalid (expected={expected_root_peak} B, max={} B)",
+                    COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES
+                ),
+            ));
+        }
+
+        let mut lean_source = String::with_capacity(linked_root_bytes.len() * 8 + 65_536);
+        lean_source.push_str(
+            "/- Consumer-owned hash-pinned Noble PCC verification module (`ComposedNvmeAuthParametric`). -/\n\
+             import NobleNvmeQueueReflectiveSem\n\n\
+             open NobleMemSem (Mem MemRange inRange readU64)\n\
+             open X86_64MemSem (MemAbiInitState)\n\
+             open X86_64CallLinkSem (LinkEntry StackMemDisjoint hasBytesAt)\n\
+             open X86_64StoreWorldSem (StoreWorldStmt StoreWorldProg StoreWorldEntryPre\n\
+               swArityOkB validateStoreWorldLinked checkStoreWorldSafeWithCallees\n\
+               swStaticStackBound evalStoreWorldProg SWEntryPreSat)\n\
+             open X86_64RegAllocLinkedSem (RALinkedState RALinkedCallee RAHavoc\n\
+               mkInitialRAState validateRALinked raStaticStackBound ExecRALinked)\n\
+             open NobleAuthorityInterfaceSem (ProtectedEvent EventTraceAuthorized)\n\
+             open NobleRegAllocTraceSem (ExecRALinkedWithEvents)\n\
+             open NobleComposedNvmeAuthE2E\n\
+             open NobleNvmeQueueReflectiveSem\n\n\
+             set_option maxRecDepth 65536\n\
+             set_option maxHeartbeats 16000000\n\
+             set_option linter.unusedVariables false\n\n",
+        );
+
+        lean_source.push_str(&format!(
+            "def consumerCandNvmeHash : String := \"{cand_import_hex_lower}\"\n\n"
+        ));
+
+        lean_source.push_str("def consumerComposedEntryPre : StoreWorldEntryPre where\n");
+        fmt_composed_sw_entry_pre_lean(cand_root_prog.entry_pre(), &mut lean_source)?;
+        lean_source.push('\n');
+
+        lean_source.push_str("def consumerCandNvmeEntryPre : StoreWorldEntryPre where\n");
+        fmt_composed_sw_entry_pre_lean(cand_nvme_prog.entry_pre(), &mut lean_source)?;
+        lean_source.push('\n');
+
+        lean_source.push_str(&format!(
+            "def consumerCandNvmeProg : StoreWorldProg where\n  numSlots := {}\n  frameBytes := {}\n  retSlot := {}\n  body :=\n    ",
+            cand_nvme_prog.num_slots(),
+            cand_nvme_prog.frame_bytes(),
+            cand_nvme_prog.ret_slot()
+        ));
+        fmt_composed_sw_stmt_lean(cand_nvme_prog.body(), &mut lean_source, 6);
+        lean_source.push_str("\n\n");
+
+        lean_source.push_str(&format!(
+            "def consumerCandRootProg : StoreWorldProg where\n  numSlots := {}\n  frameBytes := {}\n  retSlot := {}\n  body :=\n    ",
+            cand_root_prog.num_slots(),
+            cand_root_prog.frame_bytes(),
+            cand_root_prog.ret_slot()
+        ));
+        fmt_composed_sw_stmt_lean(cand_root_prog.body(), &mut lean_source, 6);
+        lean_source.push_str("\n\n");
+
+        for (idx, bytes) in pinned_child_bytes.iter().enumerate() {
+            emit_balanced_byte_chunks_def(
+                &format!("consumerChildChunks_{idx}"),
+                bytes,
+                &mut lean_source,
+            );
+            lean_source.push('\n');
+        }
+        emit_balanced_byte_chunks_def(
+            "consumerCandNvmeBytesChunks",
+            cand_nvme_bytes,
+            &mut lean_source,
+        );
+        lean_source.push('\n');
+        emit_balanced_byte_chunks_def(
+            "consumerCandLinkedImageChunks",
+            linked_root_bytes,
+            &mut lean_source,
+        );
+        lean_source.push('\n');
+
+        lean_source.push_str(&format!(
+            "theorem consumer_composedEntryPre_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.osStepRootNvmeAuthEntryPre = consumerComposedEntryPre := rfl\n\n\
+             theorem consumer_candNvmeEntryPre_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.childPre_3 = consumerCandNvmeEntryPre := rfl\n\n\
+             theorem consumer_childChunks_0_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.childBytesChunks_0 = consumerChildChunks_0 := rfl\n\n\
+             theorem consumer_childChunks_1_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.childBytesChunks_1 = consumerChildChunks_1 := rfl\n\n\
+             theorem consumer_childChunks_2_eq :\n\
+             \x20\x20\x20\x20NobleComposedNvmeAuthE2E.childBytesChunks_2 = consumerChildChunks_2 := rfl\n\n\
+             private theorem h_cand_nvme_arity :\n\
+             \x20\x20\x20\x20swArityOkB 4 consumerCandNvmeProg childPre_3 = true := rfl\n\n\
+             private theorem h_cand_nvme_validated :\n\
+             \x20\x20\x20\x20validateStoreWorldLinked consumerCandNvmeProg [] consumerCandNvmeBytesChunks consumerCandNvmeBytesChunks = true := rfl\n\n\
+             private theorem h_cand_nvme_safe :\n\
+             \x20\x20\x20\x20checkStoreWorldSafeWithCallees consumerCandNvmeProg [] childPre_3 [] = true := rfl\n\n\
+             private theorem h_cand_nvme_stack_eq :\n\
+             \x20\x20\x20\x20swStaticStackBound consumerCandNvmeProg [] = {cand_nvme_stack_bytes} := rfl\n\n\
+             private theorem h_cand_nvme_stack_le : ({cand_nvme_stack_bytes} : Nat) ≤ 1376 := by decide\n\n\
+             private theorem h_cand_root_struct :\n\
+             \x20\x20\x20\x20checkParametricRootStructure consumerCandRootProg consumerCandNvmeHash = true := rfl\n\n\
+             private theorem h_cand_root_val_meta :\n\
+             \x20\x20\x20\x20validateRALinked consumerCandRootProg osStepRootNvmeAuthPlan\n\
+             \x20\x20\x20\x20\x20\x20(mkParametricMetaCallees consumerCandNvmeHash {cand_nvme_stack_bytes} consumerCandNvmeBytesChunks)\n\
+             \x20\x20\x20\x20\x20\x20consumerCandLinkedImageChunks = true := rfl\n\n\
+             private theorem h_cand_root_stack_meta :\n\
+             \x20\x20\x20\x20raStaticStackBound osStepRootNvmeAuthPlan consumerCandRootProg\n\
+             \x20\x20\x20\x20\x20\x20((mkParametricMetaCallees consumerCandNvmeHash {cand_nvme_stack_bytes} consumerCandNvmeBytesChunks).map RALinkedCallee.toLinkEntry) =\n\
+             \x20\x20\x20\x20\x20\x20{root_peak_stack_bytes} := rfl\n\n\
+             private theorem h_cand_root_stack_le : ({root_peak_stack_bytes} : Nat) ≤ 1536 := by decide\n\n\
+             private theorem h_cand_layout :\n\
+             \x20\x20\x20\x20checkParametricShippingLayout 2966 consumerCandNvmeBytesChunks consumerCandLinkedImageChunks = true := rfl\n\n\
+             private theorem h_cand_contract :\n\
+             \x20\x20\x20\x20checkNvmeV2QueueContract consumerCandNvmeProg = true := rfl\n\n\
+             theorem {COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM}\n\
+             \x20\x20\x20\x20(init : MemAbiInitState)\n\
+             \x20\x20\x20\x20(writable : List MemRange)\n\
+             \x20\x20\x20\x20(stackLimit : Nat)\n\
+             \x20\x20\x20\x20(stackMem0 : Mem)\n\
+             \x20\x20\x20\x20(havoc : RAHavoc)\n\
+             \x20\x20\x20\x20(hevent : init.rdx = 3#64)\n\
+             \x20\x20\x20\x20(halign : init.rsp0.toNat % 16 = 8)\n\
+             \x20\x20\x20\x20(hstack : 1536 ≤ stackLimit)\n\
+             \x20\x20\x20\x20(hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)\n\
+             \x20\x20\x20\x20(hpre : SWEntryPreSat osStepRootNvmeAuthEntryPre init writable)\n\
+             \x20\x20\x20\x20(hworldIo : RootWorldIoDisjoint init.rdi init.rsi) :\n\
+             \x20\x20\x20\x20let candCallee    := mkCandNvmeCallee consumerCandNvmeHash consumerCandNvmeProg consumerCandNvmeBytesChunks\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20h_cand_nvme_arity h_cand_nvme_validated h_cand_nvme_safe\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(candNvmeStack_lt_2_20 h_cand_nvme_stack_eq h_cand_nvme_stack_le)\n\
+             \x20\x20\x20\x20let callees       := mkParametricCallees candCallee\n\
+             \x20\x20\x20\x20let linkedBytes   := consumerCandLinkedImageChunks.flatten\n\
+             \x20\x20\x20\x20let candNvmeBytes := consumerCandNvmeBytesChunks.flatten\n\
+             \x20\x20\x20\x20let cfg           := realNvmeAuthCfg init.rdi\n\
+             \x20\x20\x20\x20let subOp         := readU64 init.mem0 (init.rsi + 24#64)\n\
+             \x20\x20\x20\x20let opcode        := readU64 init.mem0 (init.rsi + 32#64)\n\
+             \x20\x20\x20\x20let capSlot       := readU64 init.mem0 (init.rsi + 0#64)\n\
+             \x20\x20\x20\x20let capGen        := readU64 init.mem0 (init.rsi + 8#64)\n\
+             \x20\x20\x20\x20let reqR          := requiredNvmeRight subOp opcode\n\
+             \x20\x20\x20\x20let mPre          := memPreCheckEvent3 init.mem0 init.rsi\n\
+             \x20\x20\x20\x20let checkOk       := ((evalStoreWorldProg childProg_1 [] (init.rdi + 0#64) init.rsi 2#64 0#64 mPre).1 == 0#64)\n\
+             \x20\x20\x20\x20let policy        := nvmeAuthPolicy init.rdi capGen reqR checkOk\n\
+             \x20\x20\x20\x20let s0            := mkInitialRAState init stackLimit stackMem0\n\
+             \x20\x20\x20\x20candNvmeBytes.length ≤ 4096 ∧\n\
+             \x20\x20\x20\x20linkedBytes.length = 10368 + candNvmeBytes.length ∧\n\
+             \x20\x20\x20\x20hasBytesAt linkedBytes 2966 (List.replicate (2976 - 2966) (0xcc : UInt8)) ∧\n\
+             \x20\x20\x20\x20hasBytesAt linkedBytes 2976 childBytesChunks_0.flatten ∧\n\
+             \x20\x20\x20\x20hasBytesAt linkedBytes 3545 (List.replicate 7 (0xcc : UInt8)) ∧\n\
+             \x20\x20\x20\x20hasBytesAt linkedBytes 3552 childBytesChunks_1.flatten ∧\n\
+             \x20\x20\x20\x20hasBytesAt linkedBytes 6279 (List.replicate 9 (0xcc : UInt8)) ∧\n\
+             \x20\x20\x20\x20hasBytesAt linkedBytes 6288 childBytesChunks_2.flatten ∧\n\
+             \x20\x20\x20\x20hasBytesAt linkedBytes 10360 (List.replicate 8 (0xcc : UInt8)) ∧\n\
+             \x20\x20\x20\x20hasBytesAt linkedBytes 10368 candNvmeBytes ∧\n\
+             \x20\x20\x20\x20raStaticStackBound osStepRootNvmeAuthPlan consumerCandRootProg (callees.map RALinkedCallee.toLinkEntry) = {root_peak_stack_bytes} ∧\n\
+             \x20\x20\x20\x20{root_peak_stack_bytes} ≤ 1536 ∧\n\
+             \x20\x20\x20\x20(∀ (steps : Nat) (machEvs : List ProtectedEvent) (st : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg linkedBytes callees\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps machEvs s0 st →\n\
+             \x20\x20\x20\x20\x20\x20EventTraceAuthorized policy machEvs ∧\n\
+             \x20\x20\x20\x20\x20\x20SinkPrecededByMatchingCheck machEvs) ∧\n\
+             \x20\x20\x20\x20(∀ (steps : Nat) (st : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20ExecRALinked linkedBytes callees\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps s0 st →\n\
+             \x20\x20\x20\x20\x20\x20∃ machEvs : List ProtectedEvent,\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg linkedBytes callees\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps machEvs s0 st ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20EventTraceAuthorized policy machEvs ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20SinkPrecededByMatchingCheck machEvs) ∧\n\
+             \x20\x20\x20\x20(readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) = 0#64 →\n\
+             \x20\x20\x20\x20\x20\x20(∃ (steps : Nat) (post : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg linkedBytes callees\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps [] s0 post ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.callCount = 0 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.regs .rax = 0xffffffffffffffe2#64 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (nvmeStateRange init.rdi) → post.mem a = init.mem0 a)) ∧\n\
+             \x20\x20\x20\x20\x20\x20(∀ (steps : Nat) (machEvs : List ProtectedEvent) (st : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg linkedBytes callees\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps machEvs s0 st →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20machEvs = [] ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20st.callCount = 0 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (nvmeStateRange init.rdi) → st.mem a = init.mem0 a) ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(st.halted = true → st.regs .rax = 0xffffffffffffffe2#64))) ∧\n\
+             \x20\x20\x20\x20(readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) ≠ 0#64 →\n\
+             \x20\x20\x20\x20\x20\x20subOp ≠ 1#64 → subOp ≠ 2#64 →\n\
+             \x20\x20\x20\x20\x20\x20(∃ (steps : Nat) (post : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg linkedBytes callees\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps [] s0 post ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.callCount = 0 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.regs .rax = 0xfffffffffffffffe#64 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (nvmeStateRange init.rdi) → post.mem a = init.mem0 a)) ∧\n\
+             \x20\x20\x20\x20\x20\x20(∀ (steps : Nat) (machEvs : List ProtectedEvent) (st : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg linkedBytes callees\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps machEvs s0 st →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20machEvs = [] ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20st.callCount = 0 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (nvmeStateRange init.rdi) → st.mem a = init.mem0 a) ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(st.halted = true → st.regs .rax = 0xfffffffffffffffe#64))) ∧\n\
+             \x20\x20\x20\x20(readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) ≠ 0#64 →\n\
+             \x20\x20\x20\x20\x20\x20(subOp = 1#64 ∨ subOp = 2#64) →\n\
+             \x20\x20\x20\x20\x20\x20¬ Event3CapAuthorized init.mem0 init.rdi init.rsi →\n\
+             \x20\x20\x20\x20\x20\x20(evalStoreWorldProg childProg_1 [] (init.rdi + 0#64) init.rsi 2#64 0#64 mPre).1 = 0xffffffffffffffe2#64 ∧\n\
+             \x20\x20\x20\x20\x20\x20(∃ (steps : Nat) (post : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg linkedBytes callees\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[.invokeAuthority capAuthId (mkNvmeAuthRequest init.rdi capSlot capGen reqR) none] s0 post ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.callCount = 1 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.regs .rax = 0xffffffffffffffe2#64 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (nvmeStateRange init.rdi) → post.mem a = init.mem0 a)) ∧\n\
+             \x20\x20\x20\x20\x20\x20(∀ (steps : Nat) (machEvs : List ProtectedEvent) (st : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg linkedBytes callees\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps machEvs s0 st →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20machEvs.countP isNvmeSinkEvent = 0 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (nvmeStateRange init.rdi) → st.mem a = init.mem0 a) ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(st.halted = true →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20machEvs = [.invokeAuthority capAuthId (mkNvmeAuthRequest init.rdi capSlot capGen reqR) none] ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20st.callCount = 1 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20st.regs .rax = 0xffffffffffffffe2#64))) ∧\n\
+             \x20\x20\x20\x20(readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) ≠ 0#64 →\n\
+             \x20\x20\x20\x20\x20\x20(subOp = 1#64 ∨ subOp = 2#64) →\n\
+             \x20\x20\x20\x20\x20\x20Event3CapAuthorized init.mem0 init.rdi init.rsi →\n\
+             \x20\x20\x20\x20\x20\x20(readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 0#64 ∨\n\
+             \x20\x20\x20\x20\x20\x20\x20readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 1#64) →\n\
+             \x20\x20\x20\x20\x20\x20(evalStoreWorldProg childProg_1 [] (init.rdi + 0#64) init.rsi 2#64 0#64 mPre).1 = 0#64 ∧\n\
+             \x20\x20\x20\x20\x20\x20(nvmeV2IsNonMutating init.mem0 (init.rdi + 8192#64) init.rsi subOp →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(evalStoreWorldProgWithLog consumerCandNvmeProg [] (init.rdi + 8192#64) init.rsi subOp 0#64 mPre).2.2 = []) ∧\n\
+             \x20\x20\x20\x20\x20\x20(∃ (steps : Nat) (post : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg linkedBytes callees\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[.invokeAuthority capAuthId (mkNvmeAuthRequest init.rdi capSlot capGen reqR)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(some (mkNvmeAuthPermit init.rdi capSlot capGen reqR)),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20.commitProtectedSink nvmeSinkId (init.rdi + 8192#64)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(some (mkNvmeAuthPermit init.rdi capSlot capGen reqR))]\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20s0 post ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.halted = true ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.callCount = 2 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.regs .rax = (evalStoreWorldProg consumerCandNvmeProg [] (init.rdi + 8192#64) init.rsi subOp 0#64 mPre).1 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20post.regs .rax = nvmeV2FrozenSpecRet init.mem0 (init.rdi + 8192#64) init.rsi subOp ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (nvmeStateRange init.rdi) →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20post.mem a = nvmeV2FrozenSpecMem init.mem0 (init.rdi + 8192#64) init.rsi subOp a) ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (init.rsi + 96#64, 24#64) →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20post.mem a = nvmeV2FrozenSpecMem init.mem0 (init.rdi + 8192#64) init.rsi subOp a) ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20readU64 post.mem (init.rsi + 120#64) = post.regs .rax ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20EventTraceAuthorized (nvmeAuthPolicy init.rdi capGen reqR true)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[.invokeAuthority capAuthId (mkNvmeAuthRequest init.rdi capSlot capGen reqR)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(some (mkNvmeAuthPermit init.rdi capSlot capGen reqR)),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20.commitProtectedSink nvmeSinkId (init.rdi + 8192#64)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(some (mkNvmeAuthPermit init.rdi capSlot capGen reqR))] ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20SinkPrecededByMatchingCheck\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[.invokeAuthority capAuthId (mkNvmeAuthRequest init.rdi capSlot capGen reqR)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(some (mkNvmeAuthPermit init.rdi capSlot capGen reqR)),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20.commitProtectedSink nvmeSinkId (init.rdi + 8192#64)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(some (mkNvmeAuthPermit init.rdi capSlot capGen reqR))]) ∧\n\
+             \x20\x20\x20\x20\x20\x20(∀ (steps : Nat) (machEvs : List ProtectedEvent) (st : RALinkedState),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ExecRALinkedWithEvents cfg linkedBytes callees\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20init.readable writable havoc steps machEvs s0 st →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20st.halted = true →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20machEvs =\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[.invokeAuthority capAuthId (mkNvmeAuthRequest init.rdi capSlot capGen reqR)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(some (mkNvmeAuthPermit init.rdi capSlot capGen reqR)),\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20.commitProtectedSink nvmeSinkId (init.rdi + 8192#64)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20(some (mkNvmeAuthPermit init.rdi capSlot capGen reqR))] ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20st.callCount = 2 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20st.regs .rax = (evalStoreWorldProg consumerCandNvmeProg [] (init.rdi + 8192#64) init.rsi subOp 0#64 mPre).1 ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20st.regs .rax = nvmeV2FrozenSpecRet init.mem0 (init.rdi + 8192#64) init.rsi subOp ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (nvmeStateRange init.rdi) →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20st.mem a = nvmeV2FrozenSpecMem init.mem0 (init.rdi + 8192#64) init.rsi subOp a) ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20(∀ a, inRange a (init.rsi + 96#64, 24#64) →\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20st.mem a = nvmeV2FrozenSpecMem init.mem0 (init.rdi + 8192#64) init.rsi subOp a) ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20readU64 st.mem (init.rsi + 120#64) = st.regs .rax ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20EventTraceAuthorized (nvmeAuthPolicy init.rdi capGen reqR true) machEvs ∧\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20SinkPrecededByMatchingCheck machEvs)) :=\n\
+             \x20\x20composed_nvme_auth_e2e_parametric_certified_budget1536\n\
+             \x20\x20\x20\x20consumerCandNvmeHash consumerCandNvmeProg consumerCandNvmeBytesChunks {cand_nvme_stack_bytes}\n\
+             \x20\x20\x20\x20consumerCandRootProg osStepRootNvmeAuthPlan 2966 {root_peak_stack_bytes} consumerCandLinkedImageChunks\n\
+             \x20\x20\x20\x20h_cand_contract h_cand_nvme_arity h_cand_nvme_validated h_cand_nvme_safe h_cand_nvme_stack_eq\n\
+             \x20\x20\x20\x20h_cand_nvme_stack_le h_cand_root_struct h_cand_root_val_meta h_cand_root_stack_meta\n\
+             \x20\x20\x20\x20h_cand_root_stack_le h_cand_layout\n\
+             \x20\x20\x20\x20init writable stackLimit stackMem0 havoc\n\
+             \x20\x20\x20\x20hevent halign hstack hdisj hpre hworldIo\n\n\
+             #print axioms consumer_composedEntryPre_eq\n\
+             #print axioms consumer_candNvmeEntryPre_eq\n\
+             #print axioms consumer_childChunks_0_eq\n\
+             #print axioms consumer_childChunks_1_eq\n\
+             #print axioms consumer_childChunks_2_eq\n\
+             #print axioms {COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM}\n"
+        ));
+
+        let stmt_blake3_hex = blake3_domain(
+            PCC_COMPOSED_NVME_AUTH_PARAMETRIC_STMT_DOMAIN,
+            lean_source.as_bytes(),
+        );
+        let ssa_b3 = decode_hex_32(cand_root_prog.ssa_blake3(), "ssa_blake3")?;
+        let cand_nvme_ssa_b3 = decode_hex_32(cand_nvme_prog.ssa_blake3(), "cand_nvme_ssa_blake3")?;
+        let elf_b3 = *blake3::hash(linked_root_bytes).as_bytes();
+        let cand_nvme_bytes_b3 = *blake3::hash(cand_nvme_bytes).as_bytes();
+        let stmt_b3 = decode_hex_32(&stmt_blake3_hex, "stmt_blake3")?;
+
+        let subject = Subject::ComposedNvmeAuthParametric {
+            fn_name: fn_name.to_string(),
+            ssa_blake3: ssa_b3,
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+            cand_nvme_ssa_blake3: cand_nvme_ssa_b3,
+            cand_nvme_import_id: cand_import_b3,
+            cand_nvme_bytes_blake3: cand_nvme_bytes_b3,
+            cand_nvme_stack_bytes: cand_nvme_stack_bytes as u64,
+            root_peak_stack_bytes: root_peak_stack_bytes as u64,
+            connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(),
+            callee_count: 4,
+        };
+
+        let expected_theorems = vec![
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_composedEntryPre_eq".to_string(),
+                ty_head_const: "X86_64StoreWorldSem.StoreWorldEntryPre".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.osStepRootNvmeAuthEntryPre".to_string(),
+                rhs_const: "consumerComposedEntryPre".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_candNvmeEntryPre_eq".to_string(),
+                ty_head_const: "X86_64StoreWorldSem.StoreWorldEntryPre".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.childPre_3".to_string(),
+                rhs_const: "consumerCandNvmeEntryPre".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_childChunks_0_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.childBytesChunks_0".to_string(),
+                rhs_const: "consumerChildChunks_0".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_childChunks_1_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.childBytesChunks_1".to_string(),
+                rhs_const: "consumerChildChunks_1".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_childChunks_2_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleComposedNvmeAuthE2E.childBytesChunks_2".to_string(),
+                rhs_const: "consumerChildChunks_2".to_string(),
+            },
+            build_composed_nvme_auth_parametric_theorem_spec(
+                &cand_import_hex_lower,
+                cand_nvme_prog,
+                cand_root_prog,
+                cand_nvme_stack_bytes as u64,
+                root_peak_stack_bytes as u64,
+            ),
+        ];
+
+        let expected_byte_defs = vec![
+            ExpectedByteDefSpec {
+                def_name: "consumerChildChunks_0".to_string(),
+                is_chunked_list: true,
+                expected_bytes: pinned_child_bytes[0].to_vec(),
+            },
+            ExpectedByteDefSpec {
+                def_name: "consumerChildChunks_1".to_string(),
+                is_chunked_list: true,
+                expected_bytes: pinned_child_bytes[1].to_vec(),
+            },
+            ExpectedByteDefSpec {
+                def_name: "consumerChildChunks_2".to_string(),
+                is_chunked_list: true,
+                expected_bytes: pinned_child_bytes[2].to_vec(),
+            },
+            ExpectedByteDefSpec {
+                def_name: "consumerCandNvmeBytesChunks".to_string(),
+                is_chunked_list: true,
+                expected_bytes: cand_nvme_bytes.to_vec(),
+            },
+            ExpectedByteDefSpec {
+                def_name: "consumerCandLinkedImageChunks".to_string(),
+                is_chunked_list: true,
+                expected_bytes: linked_root_bytes.to_vec(),
+            },
+        ];
+
+        let print_axioms_targets = vec![
+            "consumer_composedEntryPre_eq".to_string(),
+            "consumer_candNvmeEntryPre_eq".to_string(),
+            "consumer_childChunks_0_eq".to_string(),
+            "consumer_childChunks_1_eq".to_string(),
+            "consumer_childChunks_2_eq".to_string(),
+            COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(),
+        ];
+
+        Ok(Self {
+            approved_closure: ApprovedSourceClosure::ComposedNvmeAuthParametric,
+            proof_dir,
+            subject,
+            mod_name: "ComposedNvmeAuthParametricPccVerify".to_string(),
+            lean_source,
+            stmt_blake3: stmt_blake3_hex,
+            expected_theorems,
+            expected_byte_defs,
+            print_axioms_targets,
+            extra_staged_callees: Vec::new(),
+            certified_max_stack_bytes: Some(root_peak_stack_bytes as u64),
+            failure_family: LeanFailureFamily::ComposedNvmeAuthParametric,
             paranoid_min_timeout_ms: DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS,
         })
     }
@@ -4978,6 +5618,1577 @@ pub(super) fn build_composed_nvme_auth_e2e_theorem_spec(static_stack: u64) -> Ex
     }
 }
 
+fn build_nat_list_expr_spec(vals: &[usize]) -> ExpectedExprSpec {
+    let mut acc = ExpectedExprSpec::App {
+        head_const: "List.nil".to_string(),
+        exact_arity: Some(1),
+        tail_args: vec![ExpectedExprSpec::Const("Nat".to_string())],
+        required_consts: Vec::new(),
+    };
+    for &v in vals.iter().rev() {
+        acc = ExpectedExprSpec::App {
+            head_const: "List.cons".to_string(),
+            exact_arity: Some(3),
+            tail_args: vec![
+                ExpectedExprSpec::Const("Nat".to_string()),
+                ExpectedExprSpec::NatLit(v as u64),
+                acc,
+            ],
+            required_consts: Vec::new(),
+        };
+    }
+    acc
+}
+
+fn build_store_world_stmt_expr_spec(stmt: &StoreWorldStmt) -> ExpectedExprSpec {
+    let c = |name: String| ExpectedExprSpec::Const(name);
+    let nat = |v: usize| ExpectedExprSpec::NatLit(v as u64);
+    let app = |head: &str, args: Vec<ExpectedExprSpec>| ExpectedExprSpec::App {
+        head_const: head.to_string(),
+        exact_arity: Some(args.len()),
+        tail_args: args,
+        required_consts: Vec::new(),
+    };
+    match stmt {
+        StoreWorldStmt::Nop => c("X86_64StoreWorldSem.StoreWorldStmt.nop".to_string()),
+        StoreWorldStmt::SetConst { dst, imm } => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.setConst",
+            vec![nat(*dst), ExpectedExprSpec::BitVecLit { width: 64, val: *imm }],
+        ),
+        StoreWorldStmt::Copy { dst, src } => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.copy",
+            vec![nat(*dst), nat(*src)],
+        ),
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.binOp",
+            vec![
+                c(format!(
+                    "X86_64CallLinkSem.ScalarBinOp.{}",
+                    op.lean_ctor().trim_start_matches('.')
+                )),
+                nat(*dst),
+                nat(*lhs),
+                nat(*rhs),
+            ],
+        ),
+        StoreWorldStmt::Load {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.load",
+            vec![
+                c(format!(
+                    "X86_64StoreWorldSem.MemRegionClass.{}",
+                    rc.lean_ctor().trim_start_matches('.')
+                )),
+                c(format!(
+                    "X86_64CallLinkSem.LoadWidth.{}",
+                    width.lean_ctor().trim_start_matches('.')
+                )),
+                nat(*dst),
+                nat(*base),
+                nat(*idx),
+            ],
+        ),
+        StoreWorldStmt::LoadBE {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.loadBE",
+            vec![
+                c(format!(
+                    "X86_64StoreWorldSem.MemRegionClass.{}",
+                    rc.lean_ctor().trim_start_matches('.')
+                )),
+                c(format!(
+                    "X86_64CallLinkSem.LoadWidth.{}",
+                    width.lean_ctor().trim_start_matches('.')
+                )),
+                nat(*dst),
+                nat(*base),
+                nat(*idx),
+            ],
+        ),
+        StoreWorldStmt::Store {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.store",
+            vec![
+                c(format!(
+                    "X86_64StoreWorldSem.MemRegionClass.{}",
+                    rc.lean_ctor().trim_start_matches('.')
+                )),
+                c(format!(
+                    "X86_64StoreWorldSem.StoreWidth.{}",
+                    width.lean_ctor().trim_start_matches('.')
+                )),
+                nat(*base),
+                nat(*idx),
+                nat(*val),
+            ],
+        ),
+        StoreWorldStmt::StoreBE {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.storeBE",
+            vec![
+                c(format!(
+                    "X86_64StoreWorldSem.MemRegionClass.{}",
+                    rc.lean_ctor().trim_start_matches('.')
+                )),
+                c(format!(
+                    "X86_64StoreWorldSem.StoreWidth.{}",
+                    width.lean_ctor().trim_start_matches('.')
+                )),
+                nat(*base),
+                nat(*idx),
+                nat(*val),
+            ],
+        ),
+        StoreWorldStmt::Call {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.call",
+            vec![
+                nat(*dst),
+                nat(*callee_idx),
+                ExpectedExprSpec::StrLit(callee_hash.as_str().to_string()),
+                build_nat_list_expr_spec(args),
+            ],
+        ),
+        StoreWorldStmt::CallSW {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        } => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.callSW",
+            vec![
+                nat(*dst),
+                nat(*callee_idx),
+                ExpectedExprSpec::StrLit(callee_hash.as_str().to_string()),
+                build_nat_list_expr_spec(args),
+            ],
+        ),
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.ifNz",
+            vec![
+                nat(*cond),
+                build_store_world_stmt_expr_spec(then_body),
+                build_store_world_stmt_expr_spec(else_body),
+            ],
+        ),
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.forLoop",
+            vec![
+                nat(*count_slot),
+                nat(*iter_slot),
+                build_store_world_stmt_expr_spec(body),
+            ],
+        ),
+        StoreWorldStmt::Pair(a, b) => app(
+            "X86_64StoreWorldSem.StoreWorldStmt.pair",
+            vec![
+                build_store_world_stmt_expr_spec(a),
+                build_store_world_stmt_expr_spec(b),
+            ],
+        ),
+    }
+}
+
+pub(super) fn build_store_world_prog_expr_spec(prog: &StoreWorldSsaProgram) -> ExpectedExprSpec {
+    ExpectedExprSpec::App {
+        head_const: "X86_64StoreWorldSem.StoreWorldProg.mk".to_string(),
+        exact_arity: Some(5),
+        tail_args: vec![
+            ExpectedExprSpec::NatLit(prog.num_slots() as u64),
+            ExpectedExprSpec::NatLit(prog.frame_bytes() as u64),
+            build_store_world_stmt_expr_spec(prog.body()),
+            ExpectedExprSpec::NatLit(prog.ret_slot() as u64),
+            ExpectedExprSpec::Const("Bool.true".to_string()),
+        ],
+        required_consts: Vec::new(),
+    }
+}
+
+pub(super) fn build_composed_nvme_auth_parametric_theorem_spec(
+    cand_nvme_import_id_hex: &str,
+    cand_nvme_prog: &StoreWorldSsaProgram,
+    cand_root_prog: &StoreWorldSsaProgram,
+    cand_child_stack: u64,
+    root_peak_stack: u64,
+) -> ExpectedTheoremSpec {
+    let c = |name: &str| ExpectedExprSpec::Const(name.to_string());
+    let bvar = ExpectedExprSpec::BVar;
+    let nat = ExpectedExprSpec::NatLit;
+    let u8lit = ExpectedExprSpec::UInt8Lit;
+    let bv64 = |val: u64| ExpectedExprSpec::BitVecLit { width: 64, val };
+    let app = |head: &str, args: Vec<ExpectedExprSpec>| ExpectedExprSpec::App {
+        head_const: head.to_string(),
+        exact_arity: Some(args.len()),
+        tail_args: args,
+        required_consts: Vec::new(),
+    };
+    let forall_e = |ty: ExpectedExprSpec, body: ExpectedExprSpec| ExpectedExprSpec::Forall {
+        ty: Box::new(ty),
+        body: Box::new(body),
+    };
+    let lam = |body: ExpectedExprSpec| ExpectedExprSpec::Lam {
+        body: Box::new(body),
+    };
+    let and_e = |a: ExpectedExprSpec, b: ExpectedExprSpec| app("And", vec![a, b]);
+    let or_e = |a: ExpectedExprSpec, b: ExpectedExprSpec| app("Or", vec![a, b]);
+    let not_e = |a: ExpectedExprSpec| app("Not", vec![a]);
+    let eq_e = |ty: ExpectedExprSpec, lhs: ExpectedExprSpec, rhs: ExpectedExprSpec| {
+        app("Eq", vec![ty, lhs, rhs])
+    };
+    let ne_e = |ty: ExpectedExprSpec, lhs: ExpectedExprSpec, rhs: ExpectedExprSpec| {
+        app("Ne", vec![ty, lhs, rhs])
+    };
+    let exists_e = |ty: ExpectedExprSpec, body: ExpectedExprSpec| app("Exists", vec![ty, lam(body)]);
+    let bv64_ty = || app("BitVec", vec![nat(64)]);
+    let bv64_add = |lhs: ExpectedExprSpec, rhs: ExpectedExprSpec| {
+        app(
+            "HAdd.hAdd",
+            vec![
+                bv64_ty(),
+                bv64_ty(),
+                bv64_ty(),
+                app(
+                    "instHAdd",
+                    vec![bv64_ty(), app("BitVec.instAdd", vec![nat(64)])],
+                ),
+                lhs,
+                rhs,
+            ],
+        )
+    };
+    let nat_add = |lhs: ExpectedExprSpec, rhs: ExpectedExprSpec| {
+        app(
+            "HAdd.hAdd",
+            vec![
+                c("Nat"),
+                c("Nat"),
+                c("Nat"),
+                app("instHAdd", vec![c("Nat"), c("instAddNat")]),
+                lhs,
+                rhs,
+            ],
+        )
+    };
+    let nat_sub = |lhs: ExpectedExprSpec, rhs: ExpectedExprSpec| {
+        app(
+            "HSub.hSub",
+            vec![
+                c("Nat"),
+                c("Nat"),
+                c("Nat"),
+                app("instHSub", vec![c("Nat"), c("instSubNat")]),
+                lhs,
+                rhs,
+            ],
+        )
+    };
+    let list_ty = |elem: ExpectedExprSpec| app("List", vec![elem]);
+    let list_nil = |elem: ExpectedExprSpec| app("List.nil", vec![elem]);
+    let list_cons = |elem: ExpectedExprSpec, hd: ExpectedExprSpec, tl: ExpectedExprSpec| {
+        app("List.cons", vec![elem, hd, tl])
+    };
+    let ev_ty = || c("NobleAuthorityInterfaceSem.ProtectedEvent");
+    let permit_ty = || c("NobleAuthorityInterfaceSem.AuthPermit");
+    let write_ty = || c("NobleNvmeQueueReflectiveSem.ConcreteWrite");
+    let init_field = |field: &str, init_bvar: u64| {
+        app(
+            &format!("X86_64MemSem.MemAbiInitState.{field}"),
+            vec![bvar(init_bvar)],
+        )
+    };
+    let init_mem0_at = |init_bvar: u64, addr: ExpectedExprSpec| {
+        app(
+            "X86_64MemSem.MemAbiInitState.mem0",
+            vec![bvar(init_bvar), addr],
+        )
+    };
+    let read_u64 = |mem: ExpectedExprSpec, addr: ExpectedExprSpec| {
+        app("NobleMemSem.readU64", vec![mem, addr])
+    };
+    let ra_halted = |st_bvar: u64| {
+        app(
+            "X86_64RegAllocLinkedSem.RALinkedState.halted",
+            vec![bvar(st_bvar)],
+        )
+    };
+    let ra_call_count = |st_bvar: u64| {
+        app(
+            "X86_64RegAllocLinkedSem.RALinkedState.callCount",
+            vec![bvar(st_bvar)],
+        )
+    };
+    let ra_rax = |st_bvar: u64| {
+        app(
+            "X86_64RegAllocLinkedSem.RALinkedState.regs",
+            vec![bvar(st_bvar), c("X86_64RegAllocSem.Gpr.rax")],
+        )
+    };
+    let ra_mem = |st_bvar: u64| {
+        app(
+            "X86_64RegAllocLinkedSem.RALinkedState.mem",
+            vec![bvar(st_bvar)],
+        )
+    };
+    let ra_mem_at = |st_bvar: u64, addr: ExpectedExprSpec| {
+        app(
+            "X86_64RegAllocLinkedSem.RALinkedState.mem",
+            vec![bvar(st_bvar), addr],
+        )
+    };
+    let booted_word = |init_bvar: u64| {
+        read_u64(
+            init_field("mem0", init_bvar),
+            bv64_add(bv64_add(init_field("rdi", init_bvar), bv64(2240)), bv64(0)),
+        )
+    };
+    let eval_child = |child_const: &str,
+                      arg0: ExpectedExprSpec,
+                      arg1: ExpectedExprSpec,
+                      arg2: ExpectedExprSpec,
+                      arg3: ExpectedExprSpec,
+                      mem: ExpectedExprSpec| {
+        app(
+            "Prod.fst",
+            vec![
+                bv64_ty(),
+                c("NobleMemSem.Mem"),
+                app(
+                    "X86_64StoreWorldSem.evalStoreWorldProg",
+                    vec![
+                        c(child_const),
+                        list_nil(c("X86_64CallLinkSem.LinkEntry")),
+                        arg0,
+                        arg1,
+                        arg2,
+                        arg3,
+                        mem,
+                    ],
+                ),
+            ],
+        )
+    };
+    // Parametric ExecRALinkedWithEvents references let-bound `cfg`, `linkedBytes`, and `callees`
+    // via De Bruijn indices (`linked_b = cfg_b + 2`, `callees_b = cfg_b + 3`).
+    let exec_with_events = |cfg_b: u64,
+                            init_b: u64,
+                            writ_b: u64,
+                            hav_b: u64,
+                            steps_b: u64,
+                            evs: ExpectedExprSpec,
+                            s0_b: u64,
+                            st_b: u64| {
+        app(
+            "NobleRegAllocTraceSem.ExecRALinkedWithEvents",
+            vec![
+                bvar(cfg_b),
+                bvar(cfg_b + 2),
+                bvar(cfg_b + 3),
+                init_field("readable", init_b),
+                bvar(writ_b),
+                bvar(hav_b),
+                bvar(steps_b),
+                evs,
+                bvar(s0_b),
+                bvar(st_b),
+            ],
+        )
+    };
+    let nvme_unchanged = |st_b: u64, init_b: u64| {
+        forall_e(
+            bv64_ty(),
+            forall_e(
+                app(
+                    "NobleMemSem.inRange",
+                    vec![
+                        bvar(0),
+                        app(
+                            "NobleComposedNvmeAuthE2E.nvmeStateRange",
+                            vec![init_field("rdi", init_b + 1)],
+                        ),
+                    ],
+                ),
+                eq_e(
+                    c("UInt8"),
+                    ra_mem_at(st_b + 2, bvar(1)),
+                    init_mem0_at(init_b + 2, bvar(1)),
+                ),
+            ),
+        )
+    };
+    let nvme_matches_spec = |st_b: u64, init_b: u64, sub_op_b: u64| {
+        forall_e(
+            bv64_ty(),
+            forall_e(
+                app(
+                    "NobleMemSem.inRange",
+                    vec![
+                        bvar(0),
+                        app(
+                            "NobleComposedNvmeAuthE2E.nvmeStateRange",
+                            vec![init_field("rdi", init_b + 1)],
+                        ),
+                    ],
+                ),
+                eq_e(
+                    c("UInt8"),
+                    ra_mem_at(st_b + 2, bvar(1)),
+                    app(
+                        "NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecMem",
+                        vec![
+                            init_field("mem0", init_b + 2),
+                            bv64_add(init_field("rdi", init_b + 2), bv64(8192)),
+                            init_field("rsi", init_b + 2),
+                            bvar(sub_op_b + 2),
+                            bvar(1),
+                        ],
+                    ),
+                ),
+            ),
+        )
+    };
+    let io_out_matches_spec = |st_b: u64, init_b: u64, sub_op_b: u64| {
+        forall_e(
+            bv64_ty(),
+            forall_e(
+                app(
+                    "NobleMemSem.inRange",
+                    vec![
+                        bvar(0),
+                        app(
+                            "Prod.mk",
+                            vec![
+                                bv64_ty(),
+                                bv64_ty(),
+                                bv64_add(init_field("rsi", init_b + 1), bv64(96)),
+                                bv64(24),
+                            ],
+                        ),
+                    ],
+                ),
+                eq_e(
+                    c("UInt8"),
+                    ra_mem_at(st_b + 2, bvar(1)),
+                    app(
+                        "NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecMem",
+                        vec![
+                            init_field("mem0", init_b + 2),
+                            bv64_add(init_field("rdi", init_b + 2), bv64(8192)),
+                            init_field("rsi", init_b + 2),
+                            bvar(sub_op_b + 2),
+                            bvar(1),
+                        ],
+                    ),
+                ),
+            ),
+        )
+    };
+    let denied_trace = |init_b: u64, cap_slot_b: u64, cap_gen_b: u64, req_r_b: u64| {
+        list_cons(
+            ev_ty(),
+            app(
+                "NobleAuthorityInterfaceSem.ProtectedEvent.invokeAuthority",
+                vec![
+                    c("NobleComposedNvmeAuthE2E.capAuthId"),
+                    app(
+                        "NobleComposedNvmeAuthE2E.mkNvmeAuthRequest",
+                        vec![
+                            init_field("rdi", init_b),
+                            bvar(cap_slot_b),
+                            bvar(cap_gen_b),
+                            bvar(req_r_b),
+                        ],
+                    ),
+                    app("Option.none", vec![permit_ty()]),
+                ],
+            ),
+            list_nil(ev_ty()),
+        )
+    };
+    let authorized_trace = |init_b: u64, cap_slot_b: u64, cap_gen_b: u64, req_r_b: u64| {
+        let permit = app(
+            "Option.some",
+            vec![
+                permit_ty(),
+                app(
+                    "NobleComposedNvmeAuthE2E.mkNvmeAuthPermit",
+                    vec![
+                        init_field("rdi", init_b),
+                        bvar(cap_slot_b),
+                        bvar(cap_gen_b),
+                        bvar(req_r_b),
+                    ],
+                ),
+            ],
+        );
+        list_cons(
+            ev_ty(),
+            app(
+                "NobleAuthorityInterfaceSem.ProtectedEvent.invokeAuthority",
+                vec![
+                    c("NobleComposedNvmeAuthE2E.capAuthId"),
+                    app(
+                        "NobleComposedNvmeAuthE2E.mkNvmeAuthRequest",
+                        vec![
+                            init_field("rdi", init_b),
+                            bvar(cap_slot_b),
+                            bvar(cap_gen_b),
+                            bvar(req_r_b),
+                        ],
+                    ),
+                    permit.clone(),
+                ],
+            ),
+            list_cons(
+                ev_ty(),
+                app(
+                    "NobleAuthorityInterfaceSem.ProtectedEvent.commitProtectedSink",
+                    vec![
+                        c("NobleComposedNvmeAuthE2E.nvmeSinkId"),
+                        bv64_add(init_field("rdi", init_b), bv64(8192)),
+                        permit,
+                    ],
+                ),
+                list_nil(ev_ty()),
+            ),
+        )
+    };
+    const ERR_EACCES_U64: u64 = 18_446_744_073_709_551_586; // -30i64 as u64 (0xffffffffffffffe2#64)
+    const ERR_EINVAL_U64: u64 = 18_446_744_073_709_551_614; // -2i64 as u64 (0xfffffffffffffffe#64)
+
+    // 11 exact leading forall binders (budget 1536).
+    let leading_foralls = vec![
+        ExpectedBinderSpec::ExactExpr(c("X86_64MemSem.MemAbiInitState")),
+        ExpectedBinderSpec::ExactExpr(list_ty(c("NobleMemSem.MemRange"))),
+        ExpectedBinderSpec::ExactExpr(c("Nat")),
+        ExpectedBinderSpec::ExactExpr(c("NobleMemSem.Mem")),
+        ExpectedBinderSpec::ExactExpr(c("X86_64RegAllocLinkedSem.RAHavoc")),
+        ExpectedBinderSpec::ExactExpr(eq_e(bv64_ty(), init_field("rdx", 4), bv64(3))),
+        ExpectedBinderSpec::ExactExpr(eq_e(
+            c("Nat"),
+            app(
+                "HMod.hMod",
+                vec![
+                    c("Nat"),
+                    c("Nat"),
+                    c("Nat"),
+                    app("instHMod", vec![c("Nat"), c("Nat.instMod")]),
+                    app("BitVec.toNat", vec![nat(64), init_field("rsp0", 5)]),
+                    nat(16),
+                ],
+            ),
+            nat(8),
+        )),
+        ExpectedBinderSpec::ExactExpr(app(
+            "LE.le",
+            vec![
+                c("Nat"),
+                c("instLENat"),
+                nat(COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64),
+                bvar(4),
+            ],
+        )),
+        ExpectedBinderSpec::ExactExpr(app(
+            "X86_64CallLinkSem.StackMemDisjoint",
+            vec![
+                init_field("rsp0", 7),
+                bvar(5),
+                init_field("readable", 7),
+                bvar(6),
+            ],
+        )),
+        ExpectedBinderSpec::ExactExpr(app(
+            "X86_64StoreWorldSem.SWEntryPreSat",
+            vec![
+                c("NobleComposedNvmeAuthE2E.osStepRootNvmeAuthEntryPre"),
+                bvar(8),
+                bvar(7),
+            ],
+        )),
+        ExpectedBinderSpec::ExactExpr(app(
+            "NobleComposedNvmeAuthE2E.RootWorldIoDisjoint",
+            vec![init_field("rdi", 9), init_field("rsi", 9)],
+        )),
+    ];
+
+    // 14 exact let-bindings (auditing `consumerCandNvmeHash`, `consumerCandNvmeProg` AST via
+    // `DefApp`, `consumerCandNvmeBytesChunks`, `cand_child_stack`, and `consumerCandLinkedImageChunks`!).
+    let expected_lets = vec![
+        // Let[0] candCallee := mkCandNvmeCallee consumerCandNvmeHash consumerCandNvmeProg consumerCandNvmeBytesChunks ... (candNvmeStack_lt_2_20 consumerCandNvmeProg <cand_child_stack> _ _)
+        ExpectedLetSpec::ExactExpr(app(
+            "NobleNvmeQueueReflectiveSem.mkCandNvmeCallee",
+            vec![
+                ExpectedExprSpec::DefApp {
+                    def_name: "consumerCandNvmeHash".to_string(),
+                    args: Vec::new(),
+                    expected_lams: 0,
+                    expected_body: Box::new(ExpectedExprSpec::StrLit(
+                        cand_nvme_import_id_hex.to_string(),
+                    )),
+                },
+                ExpectedExprSpec::DefApp {
+                    def_name: "consumerCandNvmeProg".to_string(),
+                    args: Vec::new(),
+                    expected_lams: 0,
+                    expected_body: Box::new(build_store_world_prog_expr_spec(cand_nvme_prog)),
+                },
+                c("consumerCandNvmeBytesChunks"),
+                ExpectedExprSpec::ProofOrInstanceWildcard,
+                ExpectedExprSpec::ProofOrInstanceWildcard,
+                ExpectedExprSpec::ProofOrInstanceWildcard,
+                app(
+                    "NobleNvmeQueueReflectiveSem.candNvmeStack_lt_2_20",
+                    vec![
+                        c("consumerCandNvmeProg"),
+                        nat(cand_child_stack),
+                        ExpectedExprSpec::ProofOrInstanceWildcard,
+                        ExpectedExprSpec::ProofOrInstanceWildcard,
+                    ],
+                ),
+            ],
+        )),
+        // Let[1] callees := mkParametricCallees candCallee
+        ExpectedLetSpec::ExactExpr(app(
+            "NobleNvmeQueueReflectiveSem.mkParametricCallees",
+            vec![bvar(0)],
+        )),
+        // Let[2] linkedBytes := consumerCandLinkedImageChunks.flatten
+        ExpectedLetSpec::ExactExpr(app(
+            "List.flatten",
+            vec![c("UInt8"), c("consumerCandLinkedImageChunks")],
+        )),
+        // Let[3] candNvmeBytes := consumerCandNvmeBytesChunks.flatten
+        ExpectedLetSpec::ExactExpr(app(
+            "List.flatten",
+            vec![c("UInt8"), c("consumerCandNvmeBytesChunks")],
+        )),
+        // Let[4] cfg := realNvmeAuthCfg init.rdi
+        ExpectedLetSpec::ExactExpr(app(
+            "NobleComposedNvmeAuthE2E.realNvmeAuthCfg",
+            vec![init_field("rdi", 14)],
+        )),
+        // Let[5..8] subOp/opcode/capSlot/capGen
+        ExpectedLetSpec::ExactExpr(read_u64(
+            init_field("mem0", 15),
+            bv64_add(init_field("rsi", 15), bv64(24)),
+        )),
+        ExpectedLetSpec::ExactExpr(read_u64(
+            init_field("mem0", 16),
+            bv64_add(init_field("rsi", 16), bv64(32)),
+        )),
+        ExpectedLetSpec::ExactExpr(read_u64(
+            init_field("mem0", 17),
+            bv64_add(init_field("rsi", 17), bv64(0)),
+        )),
+        ExpectedLetSpec::ExactExpr(read_u64(
+            init_field("mem0", 18),
+            bv64_add(init_field("rsi", 18), bv64(8)),
+        )),
+        // Let[9] reqR := requiredNvmeRight subOp opcode
+        ExpectedLetSpec::ExactExpr(app(
+            "NobleComposedNvmeAuthE2E.requiredNvmeRight",
+            vec![bvar(3), bvar(2)],
+        )),
+        // Let[10] mPre := memPreCheckEvent3 init.mem0 init.rsi
+        ExpectedLetSpec::ExactExpr(app(
+            "NobleComposedNvmeAuthE2E.memPreCheckEvent3",
+            vec![init_field("mem0", 20), init_field("rsi", 20)],
+        )),
+        // Let[11] checkOk := (evalStoreWorldProg childProg_1 [] (rdi+0) rsi 2 0 mPre).1 == 0
+        ExpectedLetSpec::ExactExpr(app(
+            "BEq.beq",
+            vec![
+                bv64_ty(),
+                app(
+                    "instBEqOfDecidableEq",
+                    vec![bv64_ty(), app("instDecidableEqBitVec", vec![nat(64)])],
+                ),
+                eval_child(
+                    "NobleComposedNvmeAuthE2E.childProg_1",
+                    bv64_add(init_field("rdi", 21), bv64(0)),
+                    init_field("rsi", 21),
+                    bv64(2),
+                    bv64(0),
+                    bvar(0),
+                ),
+                bv64(0),
+            ],
+        )),
+        // Let[12] policy := nvmeAuthPolicy init.rdi capGen reqR checkOk
+        ExpectedLetSpec::ExactExpr(app(
+            "NobleComposedNvmeAuthE2E.nvmeAuthPolicy",
+            vec![init_field("rdi", 22), bvar(3), bvar(2), bvar(0)],
+        )),
+        // Let[13] s0 := mkInitialRAState init stackLimit stackMem0
+        ExpectedLetSpec::ExactExpr(app(
+            "X86_64RegAllocLinkedSem.mkInitialRAState",
+            vec![bvar(23), bvar(21), bvar(20)],
+        )),
+    ];
+
+    // 18 exact right-nested And conjuncts (including DefApp audit of `consumerCandRootProg`,
+    // dynamic `root_peak_stack <= 1536`, invalid `subOp != 1/2 -> -2`, and `nvmeV2IsNonMutating`
+    // zero-write-log enforcement!).
+    let conjuncts = vec![
+        // Conj[0]: candNvmeBytes.length ≤ 4096
+        ExpectedConjunctSpec::ExactExpr(app(
+            "LE.le",
+            vec![
+                c("Nat"),
+                c("instLENat"),
+                app("List.length", vec![c("UInt8"), bvar(10)]),
+                nat(COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES as u64),
+            ],
+        )),
+        // Conj[1]: linkedBytes.length = 10368 + candNvmeBytes.length
+        ExpectedConjunctSpec::ExactExpr(eq_e(
+            c("Nat"),
+            app("List.length", vec![c("UInt8"), bvar(11)]),
+            nat_add(
+                nat(COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET as u64),
+                app("List.length", vec![c("UInt8"), bvar(10)]),
+            ),
+        )),
+        // Conj[2]: hasBytesAt linkedBytes 2966 (List.replicate (2976 - 2966) 0xcc)
+        ExpectedConjunctSpec::ExactExpr(app(
+            "X86_64CallLinkSem.hasBytesAt",
+            vec![
+                bvar(11),
+                nat(2966),
+                app(
+                    "List.replicate",
+                    vec![c("UInt8"), nat_sub(nat(2976), nat(2966)), u8lit(0xcc)],
+                ),
+            ],
+        )),
+        // Conj[3]: hasBytesAt linkedBytes 2976 childBytesChunks_0.flatten
+        ExpectedConjunctSpec::ExactExpr(app(
+            "X86_64CallLinkSem.hasBytesAt",
+            vec![
+                bvar(11),
+                nat(2976),
+                app(
+                    "List.flatten",
+                    vec![c("UInt8"), c("NobleComposedNvmeAuthE2E.childBytesChunks_0")],
+                ),
+            ],
+        )),
+        // Conj[4]: hasBytesAt linkedBytes 3545 (List.replicate 7 0xcc)
+        ExpectedConjunctSpec::ExactExpr(app(
+            "X86_64CallLinkSem.hasBytesAt",
+            vec![
+                bvar(11),
+                nat(3545),
+                app("List.replicate", vec![c("UInt8"), nat(7), u8lit(0xcc)]),
+            ],
+        )),
+        // Conj[5]: hasBytesAt linkedBytes 3552 childBytesChunks_1.flatten
+        ExpectedConjunctSpec::ExactExpr(app(
+            "X86_64CallLinkSem.hasBytesAt",
+            vec![
+                bvar(11),
+                nat(3552),
+                app(
+                    "List.flatten",
+                    vec![c("UInt8"), c("NobleComposedNvmeAuthE2E.childBytesChunks_1")],
+                ),
+            ],
+        )),
+        // Conj[6]: hasBytesAt linkedBytes 6279 (List.replicate 9 0xcc)
+        ExpectedConjunctSpec::ExactExpr(app(
+            "X86_64CallLinkSem.hasBytesAt",
+            vec![
+                bvar(11),
+                nat(6279),
+                app("List.replicate", vec![c("UInt8"), nat(9), u8lit(0xcc)]),
+            ],
+        )),
+        // Conj[7]: hasBytesAt linkedBytes 6288 childBytesChunks_2.flatten
+        ExpectedConjunctSpec::ExactExpr(app(
+            "X86_64CallLinkSem.hasBytesAt",
+            vec![
+                bvar(11),
+                nat(6288),
+                app(
+                    "List.flatten",
+                    vec![c("UInt8"), c("NobleComposedNvmeAuthE2E.childBytesChunks_2")],
+                ),
+            ],
+        )),
+        // Conj[8]: hasBytesAt linkedBytes 10360 (List.replicate 8 0xcc)
+        ExpectedConjunctSpec::ExactExpr(app(
+            "X86_64CallLinkSem.hasBytesAt",
+            vec![
+                bvar(11),
+                nat(10360),
+                app("List.replicate", vec![c("UInt8"), nat(8), u8lit(0xcc)]),
+            ],
+        )),
+        // Conj[9]: hasBytesAt linkedBytes 10368 candNvmeBytes
+        ExpectedConjunctSpec::ExactExpr(app(
+            "X86_64CallLinkSem.hasBytesAt",
+            vec![bvar(11), nat(10368), bvar(10)],
+        )),
+        // Conj[10]: raStaticStackBound osStepRootNvmeAuthPlan consumerCandRootProg (callees.map toLinkEntry) = <root_peak_stack>
+        ExpectedConjunctSpec::ExactExpr(eq_e(
+            c("Nat"),
+            app(
+                "X86_64RegAllocLinkedSem.raStaticStackBound",
+                vec![
+                    c("NobleComposedNvmeAuthE2E.osStepRootNvmeAuthPlan"),
+                    ExpectedExprSpec::DefApp {
+                        def_name: "consumerCandRootProg".to_string(),
+                        args: Vec::new(),
+                        expected_lams: 0,
+                        expected_body: Box::new(build_store_world_prog_expr_spec(cand_root_prog)),
+                    },
+                    app(
+                        "List.map",
+                        vec![
+                            c("X86_64RegAllocLinkedSem.RALinkedCallee"),
+                            c("X86_64CallLinkSem.LinkEntry"),
+                            c("X86_64RegAllocLinkedSem.RALinkedCallee.toLinkEntry"),
+                            bvar(12),
+                        ],
+                    ),
+                ],
+            ),
+            nat(root_peak_stack),
+        )),
+        // Conj[11]: <root_peak_stack> ≤ 1536
+        ExpectedConjunctSpec::ExactExpr(app(
+            "LE.le",
+            vec![
+                c("Nat"),
+                c("instLENat"),
+                nat(root_peak_stack),
+                nat(COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64),
+            ],
+        )),
+        // Conj[12]: Universal logged trace authorization
+        ExpectedConjunctSpec::ExactExpr(forall_e(
+            c("Nat"),
+            forall_e(
+                list_ty(ev_ty()),
+                forall_e(
+                    c("X86_64RegAllocLinkedSem.RALinkedState"),
+                    forall_e(
+                        exec_with_events(12, 27, 26, 23, 2, bvar(1), 3, 0),
+                        and_e(
+                            app(
+                                "NobleAuthorityInterfaceSem.EventTraceAuthorized",
+                                vec![bvar(5), bvar(2)],
+                            ),
+                            app(
+                                "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck",
+                                vec![bvar(2)],
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )),
+        // Conj[13]: Unlogged ExecRALinked lifts to authorized logged trace
+        ExpectedConjunctSpec::ExactExpr(forall_e(
+            c("Nat"),
+            forall_e(
+                c("X86_64RegAllocLinkedSem.RALinkedState"),
+                forall_e(
+                    app(
+                        "X86_64RegAllocLinkedSem.ExecRALinked",
+                        vec![
+                            bvar(13),
+                            bvar(14),
+                            init_field("readable", 26),
+                            bvar(25),
+                            bvar(22),
+                            bvar(1),
+                            bvar(2),
+                            bvar(0),
+                        ],
+                    ),
+                    exists_e(
+                        list_ty(ev_ty()),
+                        and_e(
+                            exec_with_events(13, 28, 27, 24, 3, bvar(0), 4, 2),
+                            and_e(
+                                app(
+                                    "NobleAuthorityInterfaceSem.EventTraceAuthorized",
+                                    vec![bvar(5), bvar(0)],
+                                ),
+                                app(
+                                    "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck",
+                                    vec![bvar(0)],
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )),
+        // Conj[14]: Unbooted branch (booted = 0#64) -> -30, 0 calls, NVMe unchanged
+        ExpectedConjunctSpec::ExactExpr(forall_e(
+            eq_e(bv64_ty(), booted_word(24), bv64(0)),
+            and_e(
+                exists_e(
+                    c("Nat"),
+                    exists_e(
+                        c("X86_64RegAllocLinkedSem.RALinkedState"),
+                        and_e(
+                            exec_with_events(12, 27, 26, 23, 1, list_nil(ev_ty()), 3, 0),
+                            and_e(
+                                eq_e(c("Bool"), ra_halted(0), c("Bool.true")),
+                                and_e(
+                                    eq_e(c("Nat"), ra_call_count(0), nat(0)),
+                                    and_e(
+                                        eq_e(bv64_ty(), ra_rax(0), bv64(ERR_EACCES_U64)),
+                                        nvme_unchanged(0, 27),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                forall_e(
+                    c("Nat"),
+                    forall_e(
+                        list_ty(ev_ty()),
+                        forall_e(
+                            c("X86_64RegAllocLinkedSem.RALinkedState"),
+                            forall_e(
+                                exec_with_events(13, 28, 27, 24, 2, bvar(1), 4, 0),
+                                and_e(
+                                    eq_e(list_ty(ev_ty()), bvar(2), list_nil(ev_ty())),
+                                    and_e(
+                                        eq_e(c("Nat"), ra_call_count(1), nat(0)),
+                                        and_e(
+                                            nvme_unchanged(1, 29),
+                                            forall_e(
+                                                eq_e(c("Bool"), ra_halted(1), c("Bool.true")),
+                                                eq_e(bv64_ty(), ra_rax(2), bv64(ERR_EACCES_U64)),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )),
+        // Conj[15]: Booted invalid subOp (subOp ≠ 1#64 → subOp ≠ 2#64) -> -2, 0 calls, NVMe unchanged
+        ExpectedConjunctSpec::ExactExpr(forall_e(
+            ne_e(bv64_ty(), booted_word(24), bv64(0)),
+            forall_e(
+                ne_e(bv64_ty(), bvar(9), bv64(1)),
+                forall_e(
+                    ne_e(bv64_ty(), bvar(10), bv64(2)),
+                    and_e(
+                        exists_e(
+                            c("Nat"),
+                            exists_e(
+                                c("X86_64RegAllocLinkedSem.RALinkedState"),
+                                and_e(
+                                    exec_with_events(14, 29, 28, 25, 1, list_nil(ev_ty()), 5, 0),
+                                    and_e(
+                                        eq_e(c("Bool"), ra_halted(0), c("Bool.true")),
+                                        and_e(
+                                            eq_e(c("Nat"), ra_call_count(0), nat(0)),
+                                            and_e(
+                                                eq_e(bv64_ty(), ra_rax(0), bv64(ERR_EINVAL_U64)),
+                                                nvme_unchanged(0, 29),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        forall_e(
+                            c("Nat"),
+                            forall_e(
+                                list_ty(ev_ty()),
+                                forall_e(
+                                    c("X86_64RegAllocLinkedSem.RALinkedState"),
+                                    forall_e(
+                                        exec_with_events(15, 30, 29, 26, 2, bvar(1), 6, 0),
+                                        and_e(
+                                            eq_e(list_ty(ev_ty()), bvar(2), list_nil(ev_ty())),
+                                            and_e(
+                                                eq_e(c("Nat"), ra_call_count(1), nat(0)),
+                                                and_e(
+                                                    nvme_unchanged(1, 31),
+                                                    forall_e(
+                                                        eq_e(
+                                                            c("Bool"),
+                                                            ra_halted(1),
+                                                            c("Bool.true"),
+                                                        ),
+                                                        eq_e(
+                                                            bv64_ty(),
+                                                            ra_rax(2),
+                                                            bv64(ERR_EINVAL_U64),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )),
+        // Conj[16]: Denied branch (booted ≠ 0, subOp ∈ {1,2}, ¬Event3CapAuthorized)
+        ExpectedConjunctSpec::ExactExpr(forall_e(
+            ne_e(bv64_ty(), booted_word(24), bv64(0)),
+            forall_e(
+                or_e(
+                    eq_e(bv64_ty(), bvar(9), bv64(1)),
+                    eq_e(bv64_ty(), bvar(9), bv64(2)),
+                ),
+                forall_e(
+                    not_e(app(
+                        "NobleComposedNvmeAuthE2E.Event3CapAuthorized",
+                        vec![
+                            init_field("mem0", 26),
+                            init_field("rdi", 26),
+                            init_field("rsi", 26),
+                        ],
+                    )),
+                    and_e(
+                        eq_e(
+                            bv64_ty(),
+                            eval_child(
+                                "NobleComposedNvmeAuthE2E.childProg_1",
+                                bv64_add(init_field("rdi", 27), bv64(0)),
+                                init_field("rsi", 27),
+                                bv64(2),
+                                bv64(0),
+                                bvar(6),
+                            ),
+                            bv64(ERR_EACCES_U64),
+                        ),
+                        and_e(
+                            exists_e(
+                                c("Nat"),
+                                exists_e(
+                                    c("X86_64RegAllocLinkedSem.RALinkedState"),
+                                    and_e(
+                                        exec_with_events(
+                                            14,
+                                            29,
+                                            28,
+                                            25,
+                                            1,
+                                            denied_trace(29, 11, 10, 9),
+                                            5,
+                                            0,
+                                        ),
+                                        and_e(
+                                            eq_e(c("Bool"), ra_halted(0), c("Bool.true")),
+                                            and_e(
+                                                eq_e(c("Nat"), ra_call_count(0), nat(1)),
+                                                and_e(
+                                                    eq_e(
+                                                        bv64_ty(),
+                                                        ra_rax(0),
+                                                        bv64(ERR_EACCES_U64),
+                                                    ),
+                                                    nvme_unchanged(0, 29),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            forall_e(
+                                c("Nat"),
+                                forall_e(
+                                    list_ty(ev_ty()),
+                                    forall_e(
+                                        c("X86_64RegAllocLinkedSem.RALinkedState"),
+                                        forall_e(
+                                            exec_with_events(15, 30, 29, 26, 2, bvar(1), 6, 0),
+                                            and_e(
+                                                eq_e(
+                                                    c("Nat"),
+                                                    app(
+                                                        "List.countP",
+                                                        vec![
+                                                            ev_ty(),
+                                                            c("NobleComposedNvmeAuthE2E.isNvmeSinkEvent"),
+                                                            bvar(2),
+                                                        ],
+                                                    ),
+                                                    nat(0),
+                                                ),
+                                                and_e(
+                                                    nvme_unchanged(1, 31),
+                                                    forall_e(
+                                                        eq_e(
+                                                            c("Bool"),
+                                                            ra_halted(1),
+                                                            c("Bool.true"),
+                                                        ),
+                                                        and_e(
+                                                            eq_e(
+                                                                list_ty(ev_ty()),
+                                                                bvar(3),
+                                                                denied_trace(32, 14, 13, 12),
+                                                            ),
+                                                            and_e(
+                                                                eq_e(
+                                                                    c("Nat"),
+                                                                    ra_call_count(2),
+                                                                    nat(1),
+                                                                ),
+                                                                eq_e(
+                                                                    bv64_ty(),
+                                                                    ra_rax(2),
+                                                                    bv64(ERR_EACCES_U64),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )),
+        // Conj[17]: Authorized branch (booted ≠ 0, subOp ∈ {1,2}, Event3CapAuthorized, cq_phase ∈ {0,1})
+        ExpectedConjunctSpec::ExactExpr(forall_e(
+            ne_e(bv64_ty(), booted_word(24), bv64(0)),
+            forall_e(
+                or_e(
+                    eq_e(bv64_ty(), bvar(9), bv64(1)),
+                    eq_e(bv64_ty(), bvar(9), bv64(2)),
+                ),
+                forall_e(
+                    app(
+                        "NobleComposedNvmeAuthE2E.Event3CapAuthorized",
+                        vec![
+                            init_field("mem0", 26),
+                            init_field("rdi", 26),
+                            init_field("rsi", 26),
+                        ],
+                    ),
+                    forall_e(
+                        or_e(
+                            eq_e(
+                                bv64_ty(),
+                                read_u64(
+                                    init_field("mem0", 27),
+                                    bv64_add(
+                                        bv64_add(init_field("rdi", 27), bv64(8192)),
+                                        bv64(24),
+                                    ),
+                                ),
+                                bv64(0),
+                            ),
+                            eq_e(
+                                bv64_ty(),
+                                read_u64(
+                                    init_field("mem0", 27),
+                                    bv64_add(
+                                        bv64_add(init_field("rdi", 27), bv64(8192)),
+                                        bv64(24),
+                                    ),
+                                ),
+                                bv64(1),
+                            ),
+                        ),
+                        and_e(
+                            eq_e(
+                                bv64_ty(),
+                                eval_child(
+                                    "NobleComposedNvmeAuthE2E.childProg_1",
+                                    bv64_add(init_field("rdi", 28), bv64(0)),
+                                    init_field("rsi", 28),
+                                    bv64(2),
+                                    bv64(0),
+                                    bvar(7),
+                                ),
+                                bv64(0),
+                            ),
+                            and_e(
+                                // Zero-write-log enforcement on non-mutating inputs (`nvmeV2IsNonMutating`)!
+                                forall_e(
+                                    app(
+                                        "NobleNvmeQueueReflectiveSem.nvmeV2IsNonMutating",
+                                        vec![
+                                            init_field("mem0", 28),
+                                            bv64_add(init_field("rdi", 28), bv64(8192)),
+                                            init_field("rsi", 28),
+                                            bvar(12),
+                                        ],
+                                    ),
+                                    eq_e(
+                                        list_ty(write_ty()),
+                                        app(
+                                            "Prod.snd",
+                                            vec![
+                                                c("NobleMemSem.Mem"),
+                                                list_ty(write_ty()),
+                                                app(
+                                                    "Prod.snd",
+                                                    vec![
+                                                        bv64_ty(),
+                                                        app(
+                                                            "Prod",
+                                                            vec![
+                                                                c("NobleMemSem.Mem"),
+                                                                list_ty(write_ty()),
+                                                            ],
+                                                        ),
+                                                        app(
+                                                            "NobleNvmeQueueReflectiveSem.evalStoreWorldProgWithLog",
+                                                            vec![
+                                                                c("consumerCandNvmeProg"),
+                                                                list_nil(c("X86_64CallLinkSem.LinkEntry")),
+                                                                bv64_add(
+                                                                    init_field("rdi", 29),
+                                                                    bv64(8192),
+                                                                ),
+                                                                init_field("rsi", 29),
+                                                                bvar(13),
+                                                                bv64(0),
+                                                                bvar(8),
+                                                            ],
+                                                        ),
+                                                    ],
+                                                ),
+                                            ],
+                                        ),
+                                        list_nil(write_ty()),
+                                    ),
+                                ),
+                                and_e(
+                                    exists_e(
+                                        c("Nat"),
+                                        exists_e(
+                                            c("X86_64RegAllocLinkedSem.RALinkedState"),
+                                            and_e(
+                                                exec_with_events(
+                                                    15,
+                                                    30,
+                                                    29,
+                                                    26,
+                                                    1,
+                                                    authorized_trace(30, 12, 11, 10),
+                                                    6,
+                                                    0,
+                                                ),
+                                                and_e(
+                                                    eq_e(c("Bool"), ra_halted(0), c("Bool.true")),
+                                                    and_e(
+                                                        eq_e(c("Nat"), ra_call_count(0), nat(2)),
+                                                        and_e(
+                                                            eq_e(
+                                                                bv64_ty(),
+                                                                ra_rax(0),
+                                                                eval_child(
+                                                                    "consumerCandNvmeProg",
+                                                                    bv64_add(
+                                                                        init_field("rdi", 30),
+                                                                        bv64(8192),
+                                                                    ),
+                                                                    init_field("rsi", 30),
+                                                                    bvar(14),
+                                                                    bv64(0),
+                                                                    bvar(9),
+                                                                ),
+                                                            ),
+                                                            and_e(
+                                                                eq_e(
+                                                                    bv64_ty(),
+                                                                    ra_rax(0),
+                                                                    app(
+                                                                        "NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecRet",
+                                                                        vec![
+                                                                            init_field("mem0", 30),
+                                                                            bv64_add(
+                                                                                init_field(
+                                                                                    "rdi", 30,
+                                                                                ),
+                                                                                bv64(8192),
+                                                                            ),
+                                                                            init_field("rsi", 30),
+                                                                            bvar(14),
+                                                                        ],
+                                                                    ),
+                                                                ),
+                                                                and_e(
+                                                                    nvme_matches_spec(0, 30, 14),
+                                                                    and_e(
+                                                                        io_out_matches_spec(
+                                                                            0, 30, 14,
+                                                                        ),
+                                                                        and_e(
+                                                                            eq_e(
+                                                                                bv64_ty(),
+                                                                                read_u64(
+                                                                                    ra_mem(0),
+                                                                                    bv64_add(
+                                                                                        init_field(
+                                                                                            "rsi",
+                                                                                            30,
+                                                                                        ),
+                                                                                        bv64(120),
+                                                                                    ),
+                                                                                ),
+                                                                                ra_rax(0),
+                                                                            ),
+                                                                            and_e(
+                                                                                app(
+                                                                                    "NobleAuthorityInterfaceSem.EventTraceAuthorized",
+                                                                                    vec![
+                                                                                        app(
+                                                                                            "NobleComposedNvmeAuthE2E.nvmeAuthPolicy",
+                                                                                            vec![
+                                                                                                init_field("rdi", 30),
+                                                                                                bvar(11),
+                                                                                                bvar(10),
+                                                                                                c("Bool.true"),
+                                                                                            ],
+                                                                                        ),
+                                                                                        authorized_trace(
+                                                                                            30, 12,
+                                                                                            11, 10,
+                                                                                        ),
+                                                                                    ],
+                                                                                ),
+                                                                                app(
+                                                                                    "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck",
+                                                                                    vec![
+                                                                                        authorized_trace(
+                                                                                            30, 12,
+                                                                                            11, 10,
+                                                                                        ),
+                                                                                    ],
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                    forall_e(
+                                        c("Nat"),
+                                        forall_e(
+                                            list_ty(ev_ty()),
+                                            forall_e(
+                                                c("X86_64RegAllocLinkedSem.RALinkedState"),
+                                                forall_e(
+                                                    exec_with_events(
+                                                        16,
+                                                        31,
+                                                        30,
+                                                        27,
+                                                        2,
+                                                        bvar(1),
+                                                        7,
+                                                        0,
+                                                    ),
+                                                    forall_e(
+                                                        eq_e(
+                                                            c("Bool"),
+                                                            ra_halted(1),
+                                                            c("Bool.true"),
+                                                        ),
+                                                        and_e(
+                                                            eq_e(
+                                                                list_ty(ev_ty()),
+                                                                bvar(3),
+                                                                authorized_trace(33, 15, 14, 13),
+                                                            ),
+                                                            and_e(
+                                                                eq_e(
+                                                                    c("Nat"),
+                                                                    ra_call_count(2),
+                                                                    nat(2),
+                                                                ),
+                                                                and_e(
+                                                                    eq_e(
+                                                                        bv64_ty(),
+                                                                        ra_rax(2),
+                                                                        eval_child(
+                                                                            "consumerCandNvmeProg",
+                                                                            bv64_add(
+                                                                                init_field(
+                                                                                    "rdi", 33,
+                                                                                ),
+                                                                                bv64(8192),
+                                                                            ),
+                                                                            init_field("rsi", 33),
+                                                                            bvar(17),
+                                                                            bv64(0),
+                                                                            bvar(12),
+                                                                        ),
+                                                                    ),
+                                                                    and_e(
+                                                                        eq_e(
+                                                                            bv64_ty(),
+                                                                            ra_rax(2),
+                                                                            app(
+                                                                                "NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecRet",
+                                                                                vec![
+                                                                                    init_field(
+                                                                                        "mem0", 33,
+                                                                                    ),
+                                                                                    bv64_add(
+                                                                                        init_field(
+                                                                                            "rdi",
+                                                                                            33,
+                                                                                        ),
+                                                                                        bv64(8192),
+                                                                                    ),
+                                                                                    init_field(
+                                                                                        "rsi", 33,
+                                                                                    ),
+                                                                                    bvar(17),
+                                                                                ],
+                                                                            ),
+                                                                        ),
+                                                                        and_e(
+                                                                            nvme_matches_spec(
+                                                                                2, 33, 17,
+                                                                            ),
+                                                                            and_e(
+                                                                                io_out_matches_spec(
+                                                                                    2, 33, 17,
+                                                                                ),
+                                                                                and_e(
+                                                                                    eq_e(
+                                                                                        bv64_ty(),
+                                                                                        read_u64(
+                                                                                            ra_mem(
+                                                                                                2,
+                                                                                            ),
+                                                                                            bv64_add(
+                                                                                                init_field("rsi", 33),
+                                                                                                bv64(120),
+                                                                                            ),
+                                                                                        ),
+                                                                                        ra_rax(2),
+                                                                                    ),
+                                                                                    and_e(
+                                                                                        app(
+                                                                                            "NobleAuthorityInterfaceSem.EventTraceAuthorized",
+                                                                                            vec![
+                                                                                                app(
+                                                                                                    "NobleComposedNvmeAuthE2E.nvmeAuthPolicy",
+                                                                                                    vec![
+                                                                                                        init_field("rdi", 33),
+                                                                                                        bvar(14),
+                                                                                                        bvar(13),
+                                                                                                        c("Bool.true"),
+                                                                                                    ],
+                                                                                                ),
+                                                                                                bvar(3),
+                                                                                            ],
+                                                                                        ),
+                                                                                        app(
+                                                                                            "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck",
+                                                                                            vec![
+                                                                                                bvar(3),
+                                                                                            ],
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )),
+    ];
+
+    ExpectedTheoremSpec::StructuredProp {
+        name: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(),
+        expected_leading_foralls: leading_foralls,
+        expected_lets,
+        expected_inner_foralls: 0,
+        expected_exists_count: 0,
+        expected_body_head: None,
+        expected_conjuncts: conjuncts,
+        required_consts_anywhere: vec![
+            "NobleNvmeQueueReflectiveSem.mkCandNvmeCallee".to_string(),
+            "NobleNvmeQueueReflectiveSem.mkParametricCallees".to_string(),
+            "NobleNvmeQueueReflectiveSem.nvmeV2IsNonMutating".to_string(),
+            "NobleNvmeQueueReflectiveSem.evalStoreWorldProgWithLog".to_string(),
+            "consumerCandNvmeHash".to_string(),
+            "consumerCandNvmeProg".to_string(),
+            "consumerCandRootProg".to_string(),
+            "consumerCandNvmeBytesChunks".to_string(),
+            "consumerCandLinkedImageChunks".to_string(),
+            "NobleComposedNvmeAuthE2E.childProg_1".to_string(),
+            "NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecRet".to_string(),
+            "NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecMem".to_string(),
+            "X86_64RegAllocLinkedSem.raStaticStackBound".to_string(),
+            "X86_64RegAllocLinkedSem.ExecRALinked".to_string(),
+            "NobleRegAllocTraceSem.ExecRALinkedWithEvents".to_string(),
+            "NobleAuthorityInterfaceSem.EventTraceAuthorized".to_string(),
+            "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck".to_string(),
+        ],
+    }
+}
+
 fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
     let thm = leaf.lean_theorem_ident().to_string();
     let bytes_ident = leaf.lean_bytes_ident().to_string();
@@ -5428,6 +7639,19 @@ impl ReleaseEvidence {
                 stmt_blake3: _,
                 connected_theorem,
                 callee_count: _,
+            }
+            | Subject::ComposedNvmeAuthParametric {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                cand_nvme_ssa_blake3: _,
+                cand_nvme_import_id: _,
+                cand_nvme_bytes_blake3: _,
+                cand_nvme_stack_bytes: _,
+                root_peak_stack_bytes: _,
+                connected_theorem,
+                callee_count: _,
             } => self
                 .verified_theorems
                 .iter()
@@ -5493,6 +7717,19 @@ impl ReleaseEvidence {
                 connected_theorem: _,
                 callee_count: _,
             }
+            | Subject::ComposedNvmeAuthParametric {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                cand_nvme_ssa_blake3: _,
+                cand_nvme_import_id: _,
+                cand_nvme_bytes_blake3: _,
+                cand_nvme_stack_bytes: _,
+                root_peak_stack_bytes: _,
+                connected_theorem: _,
+                callee_count: _,
+            }
             | Subject::StoreWorld {
                 fn_name: _,
                 ssa_blake3: _,
@@ -5550,6 +7787,19 @@ impl ReleaseEvidence {
                 ssa_blake3: _,
                 elf_text_blake3: _,
                 stmt_blake3: _,
+                connected_theorem: _,
+                callee_count: _,
+            }
+            | Subject::ComposedNvmeAuthParametric {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                cand_nvme_ssa_blake3: _,
+                cand_nvme_import_id: _,
+                cand_nvme_bytes_blake3: _,
+                cand_nvme_stack_bytes: _,
+                root_peak_stack_bytes: _,
                 connected_theorem: _,
                 callee_count: _,
             } => Some("x86_64-sysv-pvh"),
@@ -5613,6 +7863,19 @@ impl ReleaseEvidence {
                 connected_theorem: _,
                 callee_count: _,
             } => Some(&COMPOSED_NVME_AUTH_E2E_ASSUMPTIONS),
+            Subject::ComposedNvmeAuthParametric {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                cand_nvme_ssa_blake3: _,
+                cand_nvme_import_id: _,
+                cand_nvme_bytes_blake3: _,
+                cand_nvme_stack_bytes: _,
+                root_peak_stack_bytes: _,
+                connected_theorem: _,
+                callee_count: _,
+            } => Some(&COMPOSED_NVME_AUTH_PARAMETRIC_ASSUMPTIONS),
             Subject::Leaf {
                 fn_name: _,
                 ssa_blake3: _,
@@ -6150,6 +8413,38 @@ fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence
                         "subject `{}` requires valid 8-byte-aligned certified_max_stack_bytes, got {:?}",
                         subject.kind_tag(),
                         certified_max_stack_bytes
+                    ),
+                ));
+            }
+        }
+        Subject::ComposedNvmeAuthParametric {
+            fn_name: _,
+            ssa_blake3: _,
+            elf_text_blake3: _,
+            stmt_blake3: _,
+            cand_nvme_ssa_blake3: _,
+            cand_nvme_import_id: _,
+            cand_nvme_bytes_blake3: _,
+            cand_nvme_stack_bytes,
+            root_peak_stack_bytes,
+            connected_theorem: _,
+            callee_count: _,
+        } => {
+            let expected_peak =
+                COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES as u64
+                    + (COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES as u64)
+                        .max(*cand_nvme_stack_bytes);
+            if *cand_nvme_stack_bytes == 0
+                || *cand_nvme_stack_bytes % 8 != 0
+                || *cand_nvme_stack_bytes > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES as u64
+                || *root_peak_stack_bytes != expected_peak
+                || *root_peak_stack_bytes > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64
+                || certified_max_stack_bytes != Some(*root_peak_stack_bytes)
+            {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_STACK_BOUND_INVALID",
+                    format!(
+                        "subject `composed_nvme_auth_parametric` stack invariant violated (cand_stack={cand_nvme_stack_bytes}, root_peak={root_peak_stack_bytes}, expected_peak={expected_peak}, certified={certified_max_stack_bytes:?})"
                     ),
                 ));
             }

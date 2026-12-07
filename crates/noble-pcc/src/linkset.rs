@@ -74,6 +74,10 @@ use crate::pcc_store_world::{
 use crate::refinement_store::ProofScope;
 use crate::release::check::{
     decode_hex_32, ReleaseEvidence, Subject, COMPOSED_NVME_AUTH_E2E_THEOREM,
+    COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM, COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES,
+    COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET, COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES,
+    COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES,
+    COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES,
 };
 use crate::release::custody::{
     ApprovedSourceClosure, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS,
@@ -1413,6 +1417,101 @@ impl NodeReceiptAttestation {
                 }
                 (
                     "ReleaseEvidence::ComposedNvmeAuthE2E",
+                    fn_name.as_str(),
+                    hex32(ssa_blake3),
+                    hex32(stmt_blake3),
+                    expected_closure.to_string(),
+                )
+            }
+            Subject::ComposedNvmeAuthParametric {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3,
+                cand_nvme_ssa_blake3,
+                cand_nvme_import_id: _,
+                cand_nvme_bytes_blake3,
+                cand_nvme_stack_bytes,
+                root_peak_stack_bytes,
+                connected_theorem,
+                callee_count,
+            } => {
+                if elf_text_blake3 != &raw_art_hash {
+                    return Err(LinksetError::new(
+                        E_LINKSET_RECEIPT_MISMATCH,
+                        format!(
+                            "live ComposedNvmeAuthParametric node `{impl_id}` Subject.elf_text_blake3 disagrees with artifact_bytes"
+                        ),
+                    ));
+                }
+                if connected_theorem != COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM {
+                    return Err(LinksetError::new(
+                        E_LINKSET_UNVERIFIED_RECEIPT,
+                        format!(
+                            "live ComposedNvmeAuthParametric node `{impl_id}` theorem `{connected_theorem}` != `{COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM}`"
+                        ),
+                    ));
+                }
+                let expected_peak =
+                    COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES as u64
+                        + (COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES as u64)
+                            .max(*cand_nvme_stack_bytes);
+                if *cand_nvme_stack_bytes == 0
+                    || *cand_nvme_stack_bytes % 8 != 0
+                    || *cand_nvme_stack_bytes
+                        > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES as u64
+                    || *root_peak_stack_bytes != expected_peak
+                    || *root_peak_stack_bytes > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES as u64
+                    || ev_stack_bound != *root_peak_stack_bytes
+                {
+                    return Err(LinksetError::new(
+                        E_LINKSET_BINDING_MISMATCH,
+                        format!(
+                            "live ComposedNvmeAuthParametric node `{impl_id}` dynamic stack bound invalid (cand_stack={cand_nvme_stack_bytes}, root_peak={root_peak_stack_bytes}, expected_peak={expected_peak}, certified={ev_stack_bound})"
+                        ),
+                    ));
+                }
+                if embedded_callees.len() != *callee_count || embedded_callees.len() != 4 {
+                    return Err(LinksetError::new(
+                        E_LINKSET_CALL_SITE_COUNT_MISMATCH,
+                        format!(
+                            "live ComposedNvmeAuthParametric node `{impl_id}` embedded_callees.len() {} != Subject.callee_count {} (required 4)",
+                            embedded_callees.len(),
+                            callee_count
+                        ),
+                    ));
+                }
+                let child3 = &embedded_callees[3];
+                let expected_c3_code = hex32(cand_nvme_bytes_blake3);
+                let expected_c3_ssa = hex32(cand_nvme_ssa_blake3);
+                if child3.text_offset != Some(COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET as u64)
+                    || child3.code_blake3 != expected_c3_code
+                    || child3.ssa_blake3 != expected_c3_ssa
+                {
+                    return Err(LinksetError::new(
+                        E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH,
+                        format!(
+                            "live ComposedNvmeAuthParametric node `{impl_id}` Child 3 embedded descriptor (off={:?}, code={}, ssa={}) disagrees with Subject (off={}, code={expected_c3_code}, ssa={expected_c3_ssa})",
+                            child3.text_offset,
+                            child3.code_blake3,
+                            child3.ssa_blake3,
+                            COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET,
+                        ),
+                    ));
+                }
+                let expected_closure =
+                    ApprovedSourceClosure::ComposedNvmeAuthParametric.pinned_source_closure_blake3();
+                if reval.source_closure_blake3() != expected_closure {
+                    return Err(LinksetError::new(
+                        E_LINKSET_UNVERIFIED_RECEIPT,
+                        format!(
+                            "live ComposedNvmeAuthParametric node `{impl_id}` source_closure_blake3 `{}` != pinned `{expected_closure}`",
+                            reval.source_closure_blake3()
+                        ),
+                    ));
+                }
+                (
+                    "ReleaseEvidence::ComposedNvmeAuthParametric",
                     fn_name.as_str(),
                     hex32(ssa_blake3),
                     hex32(stmt_blake3),
@@ -17548,5 +17647,267 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         )
         .expect_err("ReleaseEvidence without certified_max_stack_bytes MUST fail closed");
         assert_eq!(err_none.code, E_LINKSET_BINDING_MISMATCH);
+    }
+
+    #[test]
+    fn from_live_release_evidence_composed_nvme_auth_parametric_dynamic_stack_and_negative_controls(
+    ) {
+        use crate::pcc_elf::bytes_to_hex;
+        use crate::release::check::COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM;
+
+        let mut artifact = vec![0x90u8; 10_368 + 64];
+        artifact[10_368 + 63] = 0xC3;
+        let elf_b3 = *blake3::hash(&artifact).as_bytes();
+        let child3_bytes = &artifact[10_368..];
+        let child3_b3 = *blake3::hash(child3_bytes).as_bytes();
+        let child3_ssa = *blake3::hash(b"s3-linkset-test-child3-ssa").as_bytes();
+        let root_ssa = *blake3::hash(b"s3-linkset-test-root-ssa").as_bytes();
+        let stmt_b3 = *blake3::hash(b"s3-linkset-test-stmt").as_bytes();
+        let import_id = *blake3::hash(b"s3-linkset-test-import-id").as_bytes();
+        let bad_child3_code = *blake3::hash(b"s3-linkset-test-bad-child3-code").as_bytes();
+        let param_closure = decode_hex_32(
+            ApprovedSourceClosure::ComposedNvmeAuthParametric.pinned_source_closure_blake3(),
+            "param_closure",
+        )
+        .expect("pinned ComposedNvmeAuthParametric closure hex");
+
+        let mk_embedded_callees = |child3_offset: u64, child3_code: [u8; 32]| {
+            let c0 = &artifact[2976..2976 + 569];
+            let c1 = &artifact[3552..3552 + 2727];
+            let c2 = &artifact[6288..6288 + 4072];
+            vec![
+                VerifiedEmbeddedCallee {
+                    fn_name: "os_nvme_boot_init_exec".to_string(),
+                    code_blake3: blake3::hash(c0).to_hex().to_string(),
+                    text_blake3: hash_pcc_text_bytes(c0),
+                    ssa_blake3: blake3::hash(b"s3-linkset-test-c0-ssa").to_hex().to_string(),
+                    contract_blake3: None,
+                    text_offset: Some(2976),
+                    text_size_bytes: Some(569),
+                    body_subranges: vec![CodeBodySubrange {
+                        start_offset: 0,
+                        end_offset: 569,
+                    }],
+                },
+                VerifiedEmbeddedCallee {
+                    fn_name: "os_cap_arena_exec".to_string(),
+                    code_blake3: blake3::hash(c1).to_hex().to_string(),
+                    text_blake3: hash_pcc_text_bytes(c1),
+                    ssa_blake3: blake3::hash(b"s3-linkset-test-c1-ssa").to_hex().to_string(),
+                    contract_blake3: None,
+                    text_offset: Some(3552),
+                    text_size_bytes: Some(2727),
+                    body_subranges: vec![CodeBodySubrange {
+                        start_offset: 0,
+                        end_offset: 2727,
+                    }],
+                },
+                VerifiedEmbeddedCallee {
+                    fn_name: "os_gpu_compositor_auth_exec".to_string(),
+                    code_blake3: blake3::hash(c2).to_hex().to_string(),
+                    text_blake3: hash_pcc_text_bytes(c2),
+                    ssa_blake3: blake3::hash(b"s3-linkset-test-c2-ssa").to_hex().to_string(),
+                    contract_blake3: None,
+                    text_offset: Some(6288),
+                    text_size_bytes: Some(4072),
+                    body_subranges: vec![CodeBodySubrange {
+                        start_offset: 0,
+                        end_offset: 4072,
+                    }],
+                },
+                VerifiedEmbeddedCallee {
+                    fn_name: "os_nvme_queue_alt_exec".to_string(),
+                    code_blake3: bytes_to_hex(&child3_code),
+                    text_blake3: hash_pcc_text_bytes(child3_bytes),
+                    ssa_blake3: bytes_to_hex(&child3_ssa),
+                    contract_blake3: None,
+                    text_offset: Some(child3_offset),
+                    text_size_bytes: Some(child3_bytes.len()),
+                    body_subranges: vec![CodeBodySubrange {
+                        start_offset: 0,
+                        end_offset: child3_bytes.len() as u64,
+                    }],
+                },
+            ]
+        };
+
+        let mk_call_sites = |callees: &[VerifiedEmbeddedCallee]| -> Vec<VerifiedCallSiteInfo> {
+            callees
+                .iter()
+                .enumerate()
+                .map(|(i, c)| VerifiedCallSiteInfo {
+                    site_id: format!("site_{i}"),
+                    callee_index: i,
+                    callee_fn: c.fn_name.clone(),
+                    callee_code_blake3: c.code_blake3.clone(),
+                    callee_ssa_blake3: c.ssa_blake3.clone(),
+                    callee_contract_blake3: None,
+                })
+                .collect()
+        };
+
+        // 1. POSITIVE: dynamic stacks across the full valid envelope (e.g., 856 -> 1112, 1200 -> 1360, 1376 -> 1536)
+        for (cand_stack, expected_root_peak) in [(856u64, 1_112u64), (1_200, 1_360), (1_376, 1_536)]
+        {
+            let subj = Subject::ComposedNvmeAuthParametric {
+                fn_name: "os_step_root_nvme_auth_exec".to_string(),
+                ssa_blake3: root_ssa,
+                elf_text_blake3: elf_b3,
+                stmt_blake3: stmt_b3,
+                cand_nvme_ssa_blake3: child3_ssa,
+                cand_nvme_import_id: import_id,
+                cand_nvme_bytes_blake3: child3_b3,
+                cand_nvme_stack_bytes: cand_stack,
+                root_peak_stack_bytes: expected_root_peak,
+                connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(),
+                callee_count: 4,
+            };
+            let ev = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
+                subj,
+                vec![COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string()],
+                param_closure,
+                Some(expected_root_peak),
+            );
+            let rec = ReleaseReceipt::from_evidence(&ev);
+            let callees = mk_embedded_callees(10_368, child3_b3);
+            let sites = mk_call_sites(&callees);
+            let att = NodeReceiptAttestation::from_live_release_evidence(
+                LiveReleaseEvidenceAttestationInput {
+                    impl_id: "impl_os_step_root_nvme_auth",
+                    evidence: &ev,
+                    receipt: &rec,
+                    artifact_bytes: &artifact,
+                    caller_len: 2_966,
+                    proved_stack_bound: expected_root_peak,
+                    embedded_callees: callees,
+                    call_sites: sites,
+                },
+            )
+            .expect("valid dynamic-stack ComposedNvmeAuthParametric evidence MUST succeed");
+            assert_eq!(att.proved_stack_bound(), Some(expected_root_peak));
+        }
+
+        // 2. NEGATIVE A: Child 3 stack > 1,376 B (e.g., 1,384 -> root 1,544 > 1,536) MUST fail closed!
+        let subj_over = Subject::ComposedNvmeAuthParametric {
+            fn_name: "os_step_root_nvme_auth_exec".to_string(),
+            ssa_blake3: root_ssa,
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+            cand_nvme_ssa_blake3: child3_ssa,
+            cand_nvme_import_id: import_id,
+            cand_nvme_bytes_blake3: child3_b3,
+            cand_nvme_stack_bytes: 1_384,
+            root_peak_stack_bytes: 1_544,
+            connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(),
+            callee_count: 4,
+        };
+        let ev_over = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
+            subj_over,
+            vec![COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string()],
+            param_closure,
+            Some(1_544),
+        );
+        let rec_over = ReleaseReceipt::from_evidence(&ev_over);
+        let callees_over = mk_embedded_callees(10_368, child3_b3);
+        let sites_over = mk_call_sites(&callees_over);
+        let err_over = NodeReceiptAttestation::from_live_release_evidence(
+            LiveReleaseEvidenceAttestationInput {
+                impl_id: "impl_os_step_root_nvme_auth",
+                evidence: &ev_over,
+                receipt: &rec_over,
+                artifact_bytes: &artifact,
+                caller_len: 2_966,
+                proved_stack_bound: 1_544,
+                embedded_callees: callees_over,
+                call_sites: sites_over,
+            },
+        )
+        .expect_err("Child 3 stack > 1,376 B MUST fail closed");
+        assert_eq!(err_over.code, E_LINKSET_BINDING_MISMATCH);
+
+        // 3. NEGATIVE B: wrong Child 3 offset (10,384 != 10,368), even when artifact bytes at
+        //    [10,384..10,384+64) hash to `child3_b3`, MUST fail closed at `E_LINKSET_BINDING_MISMATCH`!
+        let mut shifted_artifact = vec![0x90u8; 10_384 + 64];
+        shifted_artifact[10_384..10_384 + 64].copy_from_slice(child3_bytes);
+        let shifted_elf_b3 = *blake3::hash(&shifted_artifact).as_bytes();
+        let subj_shifted = Subject::ComposedNvmeAuthParametric {
+            fn_name: "os_step_root_nvme_auth_exec".to_string(),
+            ssa_blake3: root_ssa,
+            elf_text_blake3: shifted_elf_b3,
+            stmt_blake3: stmt_b3,
+            cand_nvme_ssa_blake3: child3_ssa,
+            cand_nvme_import_id: import_id,
+            cand_nvme_bytes_blake3: child3_b3,
+            cand_nvme_stack_bytes: 1_200,
+            root_peak_stack_bytes: 1_360,
+            connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(),
+            callee_count: 4,
+        };
+        let ev_shifted = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
+            subj_shifted,
+            vec![COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string()],
+            param_closure,
+            Some(1_360),
+        );
+        let rec_shifted = ReleaseReceipt::from_evidence(&ev_shifted);
+        let callees_off = mk_embedded_callees(10_384, child3_b3);
+        let sites_off = mk_call_sites(&callees_off);
+        let err_off = NodeReceiptAttestation::from_live_release_evidence(
+            LiveReleaseEvidenceAttestationInput {
+                impl_id: "impl_os_step_root_nvme_auth",
+                evidence: &ev_shifted,
+                receipt: &rec_shifted,
+                artifact_bytes: &shifted_artifact,
+                caller_len: 2_966,
+                proved_stack_bound: 1_360,
+                embedded_callees: callees_off,
+                call_sites: sites_off,
+            },
+        )
+        .expect_err("wrong Child 3 offset MUST fail closed");
+        assert_eq!(err_off.code, E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH);
+        assert!(
+            err_off.message.contains("off=Some(10384)"),
+            "expected Child 3 offset mismatch error, got: {}",
+            err_off.message
+        );
+
+        // 4. NEGATIVE C: wrong Child 3 code hash MUST fail closed!
+        let subj_ok = Subject::ComposedNvmeAuthParametric {
+            fn_name: "os_step_root_nvme_auth_exec".to_string(),
+            ssa_blake3: root_ssa,
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+            cand_nvme_ssa_blake3: child3_ssa,
+            cand_nvme_import_id: import_id,
+            cand_nvme_bytes_blake3: child3_b3,
+            cand_nvme_stack_bytes: 1_200,
+            root_peak_stack_bytes: 1_360,
+            connected_theorem: COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string(),
+            callee_count: 4,
+        };
+        let ev_ok = ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
+            subj_ok,
+            vec![COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM.to_string()],
+            param_closure,
+            Some(1_360),
+        );
+        let rec_ok = ReleaseReceipt::from_evidence(&ev_ok);
+        let callees_hash = mk_embedded_callees(10_368, bad_child3_code);
+        let sites_hash = mk_call_sites(&callees_hash);
+        let err_hash = NodeReceiptAttestation::from_live_release_evidence(
+            LiveReleaseEvidenceAttestationInput {
+                impl_id: "impl_os_step_root_nvme_auth",
+                evidence: &ev_ok,
+                receipt: &rec_ok,
+                artifact_bytes: &artifact,
+                caller_len: 2_966,
+                proved_stack_bound: 1_360,
+                embedded_callees: callees_hash,
+                call_sites: sites_hash,
+            },
+        )
+        .expect_err("mismatched Child 3 code hash MUST fail closed");
+        assert_eq!(err_hash.code, E_LINKSET_EMBEDDED_SLICE_HASH_MISMATCH);
     }
 }

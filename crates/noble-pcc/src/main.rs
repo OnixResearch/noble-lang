@@ -45,7 +45,7 @@ fn print_usage() {
            coverage-report         Emit canonical loader-view ELF64 PF_X coverage report from verified PCC receipts\n\
            check-coverage-gate     Fail-closed CI monotonicity gate on absolute unverified_text_bytes\n\
            verify-static-pvh-entry Verify a strictly file-backed, W^X-compliant StaticPvh ELF64 RX range via LoaderImage<StaticPvh>\n\
-           verify-release-profile  Verify a compiled-in R5 static PVH release profile (`r5-hw-nvme-connected` | `r5-hw-full` | `r5-hw-composed-authorized-nvme`) via Verus static PVH boot/PT audit, bridge/graph/ratchet gates & optional `--require-live-replay`\n\
+           verify-release-profile  Verify a compiled-in R5 static PVH release profile (`r5-hw-nvme-connected` | `r5-hw-full` | `r5-hw-composed-authorized-nvme` | `r5-hw-authorized-nvme-submit` [--candidate-nvme-ssa <PATH>]) via Verus static PVH boot/PT audit, bridge/graph/ratchet gates & optional `--require-live-replay`\n\
            check-claim-registry    Evaluate closed ClaimRegistry release-kernel gates & emit deterministic AsciiDoc vault claim table\n\
            prove-elf-btv           Prove & embed scalar ELF64 BTV note\n\
            verify-mem-pcc          Verify memory/loop/SIMD ELF64 PCC certificate (+ nanoda_bin / leanchecker-paranoid)\n\

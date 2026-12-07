@@ -38,6 +38,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 QEMU_BIN="${NOBLE_QEMU_BIN:-/run/current-system/sw/bin/qemu-system-x86_64}"
+PROFILE="r5-hw-composed-authorized-nvme"
+CANDIDATE_NVME_SSA=""
 ELF_PATH=""
 OUT_JSON=""
 ADMITTED_RECEIPT=""
@@ -51,6 +53,8 @@ usage() {
     cat >&2 <<'EOF'
 Usage: scripts/test-r5-composed-nvme-kvm.sh \
   --elf <ELF_PATH> \
+  [--profile <r5-hw-composed-authorized-nvme|r5-hw-authorized-nvme-submit>] \
+  [--candidate-nvme-ssa <CANDIDATE_NSSA_PATH>] \
   [--admitted-receipt <ADMISSION_JSON>] \
   [--noble-pcc-bin <NOBLE_PCC_BIN>] \
   [--replay-admission] \
@@ -63,6 +67,14 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --profile)
+            PROFILE="${2:-}"
+            shift 2
+            ;;
+        --candidate-nvme-ssa)
+            CANDIDATE_NVME_SSA="${2:-}"
+            shift 2
+            ;;
         --elf)
             ELF_PATH="${2:-}"
             shift 2
@@ -107,6 +119,15 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+case "${PROFILE}" in
+    r5-hw-composed-authorized-nvme|r5-hw-authorized-nvme-submit)
+        ;;
+    *)
+        echo "ERROR: unsupported --profile '${PROFILE}' (expected r5-hw-composed-authorized-nvme or r5-hw-authorized-nvme-submit)" >&2
+        exit 2
+        ;;
+esac
+
 if [[ -z "${ELF_PATH}" || ! -f "${ELF_PATH}" ]]; then
     echo "ERROR: --elf <path> is required and must exist (got '${ELF_PATH}')" >&2
     exit 2
@@ -128,9 +149,19 @@ elif [[ "${VERIFY_TAMPER_CONTROL}" -eq 1 || "${REPLAY_ADMISSION}" -eq 1 ]]; then
     exit 2
 fi
 
+if [[ "${PROFILE}" == "r5-hw-authorized-nvme-submit" && ( "${REPLAY_ADMISSION}" -eq 1 || "${VERIFY_TAMPER_CONTROL}" -eq 1 ) ]]; then
+    if [[ -z "${CANDIDATE_NVME_SSA}" || ! -f "${CANDIDATE_NVME_SSA}" ]]; then
+        echo "ERROR: --profile r5-hw-authorized-nvme-submit requires existing --candidate-nvme-ssa <path> (got '${CANDIDATE_NVME_SSA}')" >&2
+        exit 2
+    fi
+elif [[ -n "${CANDIDATE_NVME_SSA}" && ! -f "${CANDIDATE_NVME_SSA}" ]]; then
+    echo "ERROR: --candidate-nvme-ssa <path> does not exist (got '${CANDIDATE_NVME_SSA}')" >&2
+    exit 2
+fi
+
 if [[ -n "${OLEAN_DIR}" ]]; then
-    if [[ "${REPLAY_ADMISSION}" -ne 1 ]]; then
-        echo "ERROR: --olean-dir requires --replay-admission" >&2
+    if [[ "${REPLAY_ADMISSION}" -ne 1 && "${VERIFY_TAMPER_CONTROL}" -ne 1 ]]; then
+        echo "ERROR: --olean-dir requires --replay-admission or --verify-tamper-control" >&2
         exit 2
     fi
     if [[ ! -d "${OLEAN_DIR}" ]]; then
@@ -209,10 +240,13 @@ REPLAY_EXIT=-1
 if [[ "${REPLAY_ADMISSION}" -eq 1 ]]; then
     REPLAY_ARGS=(
         verify-release-profile
-        --profile r5-hw-composed-authorized-nvme
+        --profile "${PROFILE}"
         --elf "${BOOT_ELF}"
         --require-live-replay
     )
+    if [[ -n "${CANDIDATE_NVME_SSA}" ]]; then
+        REPLAY_ARGS+=(--candidate-nvme-ssa "${CANDIDATE_NVME_SSA}")
+    fi
     if [[ -n "${OLEAN_DIR}" ]]; then
         REPLAY_ARGS+=(--olean-dir "${OLEAN_DIR}")
     fi
@@ -253,6 +287,9 @@ ELF_SHA256_POST="$(hash_sha256_file "${BOOT_ELF}")"
 
 python3 - \
     "${REPO_ROOT}" \
+    "${PROFILE}" \
+    "${CANDIDATE_NVME_SSA}" \
+    "${OLEAN_DIR}" \
     "${ELF_PATH}" \
     "${BOOT_ELF}" \
     "${ELF_BLAKE3_PRE}" \
@@ -285,6 +322,9 @@ import sys
 
 (
     repo_root,
+    active_profile,
+    candidate_nvme_ssa,
+    olean_dir,
     orig_elf_path,
     boot_elf_path,
     elf_blake3_pre,
@@ -311,7 +351,16 @@ import sys
 
 PINNED_DOSSIER_BLAKE3 = "c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6"
 PINNED_APPROVAL_BLAKE3 = "6a36014a76e731c328929cf02eecca562e2d2d06c05bff2f787404acb79009f7"
-CLOSED_THEOREM = "NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified"
+EXPECTED_THEOREM_BY_PROFILE = {
+    "r5-hw-composed-authorized-nvme": "NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified",
+    "r5-hw-authorized-nvme-submit": "consumer_parametric_e2e_certified",
+}
+EXPECTED_SUBJECT_KIND_BY_PROFILE = {
+    "r5-hw-composed-authorized-nvme": "composed_nvme_auth_e2e",
+    "r5-hw-authorized-nvme-submit": "composed_nvme_auth_parametric",
+}
+CLOSED_THEOREM = EXPECTED_THEOREM_BY_PROFILE[active_profile]
+EXPECTED_SUBJECT_KIND = EXPECTED_SUBJECT_KIND_BY_PROFILE[active_profile]
 RELEASE_RECEIPT_SCHEMA = "noble-pcc-release-receipt/v2"
 RELEASE_RECEIPT_DIGEST_DOMAIN = "noble-pcc-release-receipt-digest/v2"
 RELEASE_TRUST_MODEL = "lean4.35+nanoda-8MB+con-ron-verified+leanchecker-paranoid"
@@ -407,7 +456,7 @@ def validate_admission_json(adm: dict, expected_elf_blake3: str) -> str:
         and adm.get("admitted") is True
         and adm.get("live_replayed") is True
         and adm.get("authority_mode") == "live-replayed-admitted-os-image"
-        and adm.get("profile") == "r5-hw-composed-authorized-nvme"
+        and adm.get("profile") == active_profile
         and adm.get("image_blake3") == expected_elf_blake3
         and adm.get("dossier_blake3") == PINNED_DOSSIER_BLAKE3
         and adm.get("dossier_approval_blake3") == PINNED_APPROVAL_BLAKE3
@@ -416,7 +465,7 @@ def validate_admission_json(adm: dict, expected_elf_blake3: str) -> str:
         and entry0.get("composition_theorem") == CLOSED_THEOREM
         and entry0.get("live_replayed") is True
         and v2_rec.get("schema") == RELEASE_RECEIPT_SCHEMA
-        and v2_rec.get("subject_kind") == "composed_nvme_auth_e2e"
+        and v2_rec.get("subject_kind") == EXPECTED_SUBJECT_KIND
         and v2_rec.get("trust_model") == RELEASE_TRUST_MODEL
         and v2_rec.get("nanoda_stack_size_bytes") == 8388608
         and isinstance(v2_rec.get("con_ron_declarations_checked"), int)
@@ -478,6 +527,7 @@ if admitted_receipt_path:
 admission_receipt_verified = admission_replayed_on_boot_copy if replay_admission else False
 
 # Optional/recommended 1-bit linked-root tamper control via --noble-pcc-bin!
+# Always exercises the ACTIVE profile, --candidate-nvme-ssa (when set), AND --require-live-replay!
 tamper_control_rejected_root_1bit = None
 tamper_control_output = None
 if verify_tamper_control:
@@ -491,23 +541,35 @@ if verify_tamper_control:
         raw[flip_off] ^= 0x01
         with open(tamper_elf, "wb") as fh:
             fh.write(raw)
+        tamper_cmd = [
+            noble_pcc_bin,
+            "verify-release-profile",
+            "--profile",
+            active_profile,
+            "--elf",
+            tamper_elf,
+            "--require-live-replay",
+        ]
+        if candidate_nvme_ssa:
+            tamper_cmd.extend(["--candidate-nvme-ssa", candidate_nvme_ssa])
+        if olean_dir:
+            tamper_cmd.extend(["--olean-dir", olean_dir])
         res = subprocess.run(
-            [
-                noble_pcc_bin,
-                "verify-release-profile",
-                "--profile",
-                "r5-hw-composed-authorized-nvme",
-                "--elf",
-                tamper_elf,
-            ],
+            tamper_cmd,
             cwd=repo_root,
             capture_output=True,
             text=True,
         )
         combined = (res.stdout or "") + "\n" + (res.stderr or "")
-        tamper_control_rejected_root_1bit = (
-            res.returncode != 0 and "E_LOADER_RANGE_BLAKE3_MISMATCH" in combined
-        )
+        if active_profile == "r5-hw-authorized-nvme-submit":
+            tamper_control_rejected_root_1bit = res.returncode != 0 and (
+                "E_PCC_REGALLOC_BYTES_MISMATCH" in combined
+                or "E_LOADER_RANGE_BLAKE3_MISMATCH" in combined
+            )
+        else:
+            tamper_control_rejected_root_1bit = (
+                res.returncode != 0 and "E_LOADER_RANGE_BLAKE3_MISMATCH" in combined
+            )
         tamper_control_output = combined.strip()[-400:]
 
 serial_text = open(serial_path, "r", encoding="utf-8", errors="replace").read() if os.path.exists(serial_path) else ""
@@ -558,6 +620,7 @@ passed = all(checks.values())
 
 report = {
     "schema": "noble-r5-composed-nvme-kvm-smoke/v2",
+    "profile": active_profile,
     "evidence_class": "ObservedRun",
     "release_admitted": release_admitted,
     "admission_replayed_on_boot_copy": admission_replayed_on_boot_copy,
