@@ -128,6 +128,7 @@ required_files = [
     "verification/gpu-lower/proofs/X86_64RegAllocLinkedSem.lean",
     "verification/gpu-lower/proofs/NobleRegAllocTraceSem.lean",
     "verification/gpu-lower/proofs/NobleComposedNvmeAuthE2E.lean",
+    "verification/gpu-lower/proofs/NobleNvmeQueueReflectiveSem.lean",
 ]
 hits = []
 for lf in required_files:
@@ -162,7 +163,15 @@ fi
 if grep -rnE 'independent_kernel_verified\s*:\s*true' crates/noble-lower/src/ 2>/dev/null; then
   fail "Untrusted noble-lower must NEVER fabricate independent_kernel_verified: true"
 else
-  pass "8/8 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/"
+  pass "8/9 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/"
+fi
+
+# 9. Rule-size ratchet: AGENTS.md MUST stay <= 22,000 bytes (below Antigravity's 24,000-byte silent truncation cliff)
+AGENTS_BYTES=$(wc -c < AGENTS.md | tr -d '[:space:]')
+if [ "$AGENTS_BYTES" -gt 22000 ]; then
+  fail "AGENTS.md is ${AGENTS_BYTES} bytes (> 22,000-byte ratchet limit; trim or split long reference docs into docs/)"
+else
+  pass "9/9 AGENTS.md rule-size ratchet clean (${AGENTS_BYTES} <= 22,000 bytes)"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

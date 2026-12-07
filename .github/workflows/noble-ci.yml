@@ -104,9 +104,12 @@ jobs:
       - name: Enforce Step 3 noble-synth-check zero-embedded-source blindness & 10,000-case differential parity on Candidate A and Blind AI Impl B
         run: |
           set -euo pipefail
-          leak_count="$(strings target/release/noble-synth-check | grep -cE 'os_nvme_queue_v2_exec|p_sq_cdw0|m_sq' || true)"
-          if [ "$leak_count" -ne 0 ]; then
-            echo "ERROR: noble-synth-check leaked $leak_count candidate source symbols!" >&2
+          test -x target/release/noble-synth-check
+          STRINGS_OUT="$(mktemp)"
+          trap 'rm -f "$STRINGS_OUT"' EXIT
+          strings target/release/noble-synth-check > "$STRINGS_OUT"
+          if grep -qE 'os_nvme_queue_v2_exec|p_sq_cdw0|m_sq' "$STRINGS_OUT"; then
+            echo "ERROR: noble-synth-check leaked candidate source symbols!" >&2
             exit 1
           fi
           target/release/noble-synth-check --ssa kernels/os/os_nvme_queue_v2.nssa --json
@@ -418,7 +421,7 @@ jobs:
           run_exact_ignored pcc_report::tests::s2_live_r5_composed_authorized_nvme_triple_kernel_admission_and_revalidation
           run_exact_ignored pcc_report::tests::s3_live_r5_authorized_nvme_submit_candidate_a_and_alt_and_negative_controls
 
-      - name: Execute Step 3 Day-30 North Star live post-admission QEMU KVM acceptance on BOTH Candidate A and Blind Cross-Family AI Impl B using the SAME noble-pcc binary
+      - name: Execute Step 3 Day-30 North Star live admission, crossed A/B negative controls & 14/14 post-admission QEMU KVM acceptance on BOTH Candidate A and Blind Cross-Family AI Impl B using the SAME noble-pcc binary
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
@@ -431,10 +434,21 @@ jobs:
           trap 'rm -rf "$WORK_DIR"' EXIT
           "$NOBLE_LOWER_BIN" build-pure-noble-os --r5-hw-composed --nvme-queue-ssa kernels/os/os_nvme_queue_v2.nssa --out "$WORK_DIR/img-a.elf"
           "$NOBLE_LOWER_BIN" build-pure-noble-os --r5-hw-composed --nvme-queue-ssa kernels/os/os_nvme_queue_v2_ai_b.nssa --out "$WORK_DIR/img-b.elf"
+          "$NOBLE_PCC_BIN" verify-release-profile \
+            --profile r5-hw-authorized-nvme-submit \
+            --elf "$WORK_DIR/img-a.elf" \
+            --candidate-nvme-ssa kernels/os/os_nvme_queue_v2.nssa \
+            --require-live-replay > "$ART_DIR/step3-admit-candidate-a.json"
+          "$NOBLE_PCC_BIN" verify-release-profile \
+            --profile r5-hw-authorized-nvme-submit \
+            --elf "$WORK_DIR/img-b.elf" \
+            --candidate-nvme-ssa kernels/os/os_nvme_queue_v2_ai_b.nssa \
+            --require-live-replay > "$ART_DIR/step3-admit-candidate-b.json"
           bash scripts/test-r5-composed-nvme-kvm.sh \
             --profile r5-hw-authorized-nvme-submit \
             --candidate-nvme-ssa kernels/os/os_nvme_queue_v2.nssa \
             --elf "$WORK_DIR/img-a.elf" \
+            --admitted-receipt "$ART_DIR/step3-admit-candidate-a.json" \
             --noble-pcc-bin "$NOBLE_PCC_BIN" \
             --replay-admission \
             --verify-tamper-control \
@@ -443,16 +457,25 @@ jobs:
             --profile r5-hw-authorized-nvme-submit \
             --candidate-nvme-ssa kernels/os/os_nvme_queue_v2_ai_b.nssa \
             --elf "$WORK_DIR/img-b.elf" \
+            --admitted-receipt "$ART_DIR/step3-admit-candidate-b.json" \
             --noble-pcc-bin "$NOBLE_PCC_BIN" \
             --replay-admission \
             --verify-tamper-control \
             --out-json "$ART_DIR/step3-kvm-candidate-b.json"
+          python3 scripts/step3-check-cross-ab.py \
+            --pcc-bin "$NOBLE_PCC_BIN" \
+            --elf-a "$WORK_DIR/img-a.elf" \
+            --elf-b "$WORK_DIR/img-b.elf" \
+            --admit-a "$ART_DIR/step3-admit-candidate-a.json" \
+            --admit-b "$ART_DIR/step3-admit-candidate-b.json"
 
-      - name: Upload retained Step 3 post-admission KVM ObservedRun artifacts (Candidate A & Blind AI Impl B)
+      - name: Upload retained Step 3 admission & post-admission KVM ObservedRun artifacts (Candidate A & Blind AI Impl B)
         uses: actions/upload-artifact@v4
         with:
           name: step3-blind-ai-nvme-kvm-observed
           path: |
+            ${{ runner.temp }}/ci-step3-artifacts/step3-admit-candidate-a.json
+            ${{ runner.temp }}/ci-step3-artifacts/step3-admit-candidate-b.json
             ${{ runner.temp }}/ci-step3-artifacts/step3-kvm-candidate-a.json
             ${{ runner.temp }}/ci-step3-artifacts/step3-kvm-candidate-b.json
           if-no-files-found: error

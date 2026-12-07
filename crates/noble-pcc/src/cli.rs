@@ -364,9 +364,64 @@ pub fn parse_check_claim_registry_args(
 }
 
 /// Strictly parse `noble-pcc verify-release-profile` CLI flags.
+///
+/// Fails closed with `E_USAGE` on any unknown flag (preventing typos like
+/// `--require-live-reply` from silently falling back to static unreplayed mode),
+/// duplicate boolean flags, unexpected positional arguments, or `--candidate-nvme-ssa`
+/// passed for non-parametric profiles.
 pub fn parse_verify_release_profile_args(
     rest: &[String],
 ) -> Result<VerifyReleaseProfileArgs, PccElfError> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--profile",
+        "--elf",
+        "--ssa",
+        "--candidate-nvme-ssa",
+        "--proof-dir",
+        "--lean-bin",
+        "--olean-dir",
+        "--timeout-ms",
+        "--generation",
+        "--expected-lean-sha256",
+        "--expected-libleanshared-sha256",
+        "--expected-source-closure",
+        "--expected-olean-blake3",
+    ];
+    const BOOL_FLAGS: &[&str] = &[
+        "--require-live-replay",
+        "--allow-unpinned-lean",
+        "--allow-unpinned-semantics",
+        "--require-pinned-oleans",
+        "--allow-unpinned-base-cache",
+    ];
+    let mut seen_bools: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let tok = rest[idx].as_str();
+        if VALUE_FLAGS.contains(&tok) {
+            if idx + 1 >= rest.len() {
+                return Err(PccElfError::new(
+                    "E_USAGE",
+                    format!("verify-release-profile: flag `{tok}` requires a value"),
+                ));
+            }
+            idx += 2;
+        } else if BOOL_FLAGS.contains(&tok) {
+            if !seen_bools.insert(tok) {
+                return Err(PccElfError::new(
+                    "E_USAGE",
+                    format!("verify-release-profile: duplicate flag `{tok}`"),
+                ));
+            }
+            idx += 1;
+        } else {
+            return Err(PccElfError::new(
+                "E_USAGE",
+                format!("verify-release-profile: unknown or unexpected argument `{tok}`"),
+            ));
+        }
+    }
+
     let profile_raw = cli_arg_val_checked(rest, "--profile")?.ok_or_else(|| {
         PccElfError::new(
             "E_USAGE",
@@ -385,6 +440,15 @@ pub fn parse_verify_release_profile_args(
         return Err(PccElfError::new(
             E_PROFILE_MISSING_CANDIDATE_SSA,
             "verify-release-profile --profile r5-hw-authorized-nvme-submit requires --candidate-nvme-ssa <PATH>",
+        ));
+    }
+    if profile != ReleaseProfile::R5HwAuthorizedNvmeSubmit && candidate_nvme_ssa_path.is_some() {
+        return Err(PccElfError::new(
+            "E_USAGE",
+            format!(
+                "verify-release-profile: --candidate-nvme-ssa is only valid with --profile r5-hw-authorized-nvme-submit (got --profile {})",
+                profile.as_str()
+            ),
         ));
     }
     let proof_dir = PathBuf::from(
@@ -3059,5 +3123,49 @@ mod tests {
         ]))
         .expect_err("duplicate --candidate-nvme-ssa MUST fail closed");
         assert_eq!(prof_param_dup_cand.code, "E_USAGE");
+
+        let prof_typo_flag = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "r5-hw-authorized-nvme-submit",
+            "--elf",
+            "r5-hw-param.elf",
+            "--candidate-nvme-ssa",
+            "a.nssa",
+            "--require-live-reply",
+        ]))
+        .expect_err("unknown typo flag --require-live-reply MUST fail closed");
+        assert_eq!(prof_typo_flag.code, "E_USAGE");
+
+        let prof_dup_bool = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "r5-hw-composed-authorized-nvme",
+            "--elf",
+            "r5-hw-composed.elf",
+            "--require-live-replay",
+            "--require-live-replay",
+        ]))
+        .expect_err("duplicate --require-live-replay MUST fail closed");
+        assert_eq!(prof_dup_bool.code, "E_USAGE");
+
+        let prof_extra_pos = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "r5-hw-composed-authorized-nvme",
+            "--elf",
+            "r5-hw-composed.elf",
+            "unexpected-positional",
+        ]))
+        .expect_err("unexpected positional argument MUST fail closed");
+        assert_eq!(prof_extra_pos.code, "E_USAGE");
+
+        let prof_cand_on_legacy = parse_verify_release_profile_args(&to_args(&[
+            "--profile",
+            "r5-hw-composed-authorized-nvme",
+            "--elf",
+            "r5-hw-composed.elf",
+            "--candidate-nvme-ssa",
+            "a.nssa",
+        ]))
+        .expect_err("--candidate-nvme-ssa on non-parametric profile MUST fail closed");
+        assert_eq!(prof_cand_on_legacy.code, "E_USAGE");
     }
 }

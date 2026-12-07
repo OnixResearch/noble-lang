@@ -106,8 +106,10 @@ in
 let mk_synth_cmd = fun cid ssa =>
   prologue
   ++ "mkdir -p \"$OUT_ROOT/" ++ cid ++ "\"; "
-  ++ "leaks=\"$(strings \"$SYNTH\" | grep -cE 'os_nvme_queue_v2_exec|p_sq_cdw0|m_sq' || true)\"; "
-  ++ "test \"$leaks\" -eq 0; "
+  ++ "test -x \"$SYNTH\"; "
+  ++ "strings \"$SYNTH\" > \"$OUT_ROOT/" ++ cid ++ "/synth-strings.txt\"; "
+  ++ "if grep -qE 'os_nvme_queue_v2_exec|p_sq_cdw0|m_sq' \"$OUT_ROOT/" ++ cid ++ "/synth-strings.txt\"; then exit 1; fi; "
+  ++ "rm -f \"$OUT_ROOT/" ++ cid ++ "/synth-strings.txt\"; "
   ++ "\"$SYNTH\" --ssa \"" ++ ssa ++ "\" --cases 10000 --json > \"$OUT_ROOT/" ++ cid ++ "/synth-check.json\"; "
   ++ "echo \"" ++ cid ++ ":synth-ok\""
 in
@@ -167,35 +169,9 @@ in
 
 let cross_ab_cmd =
   prologue
-  ++ "python3 -c '"
-  ++ "import json, os, subprocess, sys; "
-  ++ "root = os.environ.get(\"NOBLE_STEP3_OUT_DIR\", \"artifacts/step3\"); "
-  ++ "pcc = os.environ.get(\"NOBLE_PCC_BIN\", \"target/release/noble-pcc\"); "
-  ++ "a = json.load(open(os.path.join(root, \"candidate-a/admission-receipt.json\"))); "
-  ++ "b = json.load(open(os.path.join(root, \"candidate-b/admission-receipt.json\"))); "
-  ++ "assert a[\"admitted\"] and b[\"admitted\"] and a[\"live_replayed\"] and b[\"live_replayed\"]; "
-  ++ "ea, eb = a[\"entries\"][0], b[\"entries\"][0]; "
-  ++ "assert ea[\"spec_id\"] == eb[\"spec_id\"] == \"1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f\"; "
-  ++ "assert ea[\"contract_id\"] == eb[\"contract_id\"] == \"02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a\"; "
-  ++ "assert ea[\"abi_id\"] == eb[\"abi_id\"] == \"ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99\"; "
-  ++ "assert a[\"dossier_blake3\"] == b[\"dossier_blake3\"] == \"c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6\"; "
-  ++ "assert a[\"dossier_approval_blake3\"] == b[\"dossier_approval_blake3\"] == \"6a36014a76e731c328929cf02eecca562e2d2d06c05bff2f787404acb79009f7\"; "
-  ++ "assert a[\"image_blake3\"] != b[\"image_blake3\"]; "
-  ++ "assert a[\"admitted_os_image_digest\"] != b[\"admitted_os_image_digest\"]; "
-  ++ "assert ea[\"len\"] != eb[\"len\"] and ea[\"canonical_ssa_blake3\"] != eb[\"canonical_ssa_blake3\"]; "
-  ++ "for elf, ssa in ["
-  ++ "(os.path.join(root, \"candidate-a/r5-hw-composed.elf\"), \"kernels/os/os_nvme_queue_v2_ai_b.nssa\"), "
-  ++ "(os.path.join(root, \"candidate-b/r5-hw-composed.elf\"), \"kernels/os/os_nvme_queue_v2.nssa\")"
-  ++ "]: "
-  ++ "  r = subprocess.run([pcc, \"verify-release-profile\", \"--profile\", \"r5-hw-authorized-nvme-submit\", \"--elf\", elf, \"--candidate-nvme-ssa\", ssa, \"--require-live-replay\"], capture_output=True, text=True); "
-  ++ "  assert r.returncode != 0, f\"crossed ELF/SSA unexpectedly succeeded: {elf} + {ssa}\"; "
-  ++ "for elf, ssa, rec in ["
-  ++ "(os.path.join(root, \"candidate-a/r5-hw-composed.elf\"), \"kernels/os/os_nvme_queue_v2.nssa\", os.path.join(root, \"candidate-b/admission-receipt.json\")), "
-  ++ "(os.path.join(root, \"candidate-b/r5-hw-composed.elf\"), \"kernels/os/os_nvme_queue_v2_ai_b.nssa\", os.path.join(root, \"candidate-a/admission-receipt.json\"))"
-  ++ "]: "
-  ++ "  r = subprocess.run([\"bash\", \"scripts/test-r5-composed-nvme-kvm.sh\", \"--profile\", \"r5-hw-authorized-nvme-submit\", \"--candidate-nvme-ssa\", ssa, \"--elf\", elf, \"--admitted-receipt\", rec], capture_output=True, text=True); "
-  ++ "  assert r.returncode != 0, f\"crossed receipt unexpectedly succeeded: {elf} + {rec}\"; "
-  ++ "print(\"STEP3_LATTICE_DAG_CROSS_AB_PASS=1\")'"
+  ++ "python3 scripts/step3-check-cross-ab.py "
+  ++ "--out-root \"$OUT_ROOT\" "
+  ++ "--pcc-bin \"$PCC\""
 in
 
 (
@@ -239,7 +215,7 @@ in
     shell 6 2400 (mk_admit_cmd "candidate-b" "kernels/os/os_nvme_queue_v2_ai_b.nssa"),
     shell 7 2400 (mk_kvm_cmd "candidate-b" "kernels/os/os_nvme_queue_v2_ai_b.nssa"),
     merge 8 "collect" ["cand_a", "cand_b"],
-    shell 9 300 cross_ab_cmd,
+    shell 9 1200 cross_ab_cmd,
   ],
 } | Workflow
 )
