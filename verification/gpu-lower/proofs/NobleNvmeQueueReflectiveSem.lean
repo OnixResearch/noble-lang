@@ -8,7 +8,9 @@ candidate-parametric closed machine-trace E2E authorization theorem for ANY unse
 NVMe v2 queue `.nssa` candidate (`os_nvme_queue_v2` frozen contract) with ZERO per-candidate
 Lean proofs and ZERO untrusted producer tactics!
 
-Imports `NobleComposedNvmeAuthE2E` strictly read-only (ZERO edits to existing `.lean` files).
+Imports `NobleComposedNvmeAuthE2E` strictly read-only. Unconditional across ALL 64-bit `cq_phase`
+values (Fable 5.2 Audit `P1-2` closed: zero external `cq_phase ∈ {0, 1}` antecedent; `phaseMatch`
+implies `cq_phase ∈ {0, 1}` locally on non-stale POLL paths only).
 Axiom footprint: strictly ⊆ `["propext", "Classical.choice", "Quot.sound"]`
 (0 `sorryAx`, 0 `admit`, 0 `native_decide`, 0 `bv_decide`), verified under ALL THREE
 pinned Lean 4.35 kernels (`nanoda_bin` strict 8 MiB stack, `con-ron --verified --jobs=1`,
@@ -3280,11 +3282,11 @@ def matchEqAtomPair (isEq : Bool) (x y : SymVal) : Option NNFProp :=
   else if x == .bin .band (.bin .add symSqTail (.const 1#64)) (.const 15#64) && y == .const 0#64 then some (lit .sqWrap true)
   else if x == .bin .band symSqTail (.const 15#64) && y == .const 15#64 then some (lit .sqWrap true)
   else if x == symCqPhase && y == .const 0#64 then some (lit .cqPhaseIs0 true)
-  else if x == symCqPhase && y == .const 1#64 then some (lit .cqPhaseIs0 false)
+  else if isEq && x == symCqPhase && y == .const 1#64 then some (.lit .cqPhaseIs0 false)
   else none
 
 /-- Match an equality `lhs == rhs` (in either operand order, with `isEq = true` for `==` and
-`false` for `!=`) to an `NNFProp` (under `h_phase : cq_phase ∈ {0, 1}`). -/
+`false` for `!=`) to an `NNFProp` (unconditional over all 64-bit `cq_phase` values). -/
 def matchEqAtom (isEq : Bool) (lhs rhs : SymVal) : NNFProp :=
   match matchEqAtomPair isEq lhs rhs with
   | some p => p
@@ -3466,7 +3468,6 @@ private theorem bv64_beq_comm (a b : BitVec 64) : (a == b) = (b == a) :=
   Bool.eq_iff_iff.mpr ⟨fun h => beq_iff_eq.mpr (eq_of_beq h).symm, fun h => beq_iff_eq.mpr (eq_of_beq h).symm⟩
 
 private theorem matchEqAtom_pair_sound (m : Mem) (n io op arg : BitVec 64)
-    (h_phase : readU64 m (n + 24#64) = 0#64 ∨ readU64 m (n + 24#64) = 1#64)
     (isEq : Bool) (x y : SymVal)
     (heq : (evalSymVal m n io op arg x == evalSymVal m n io op arg y) = isEq)
     (p : NNFProp) (hp : matchEqAtomPair isEq x y = some p) :
@@ -3593,31 +3594,27 @@ private theorem matchEqAtom_pair_sound (m : Mem) (n io op arg : BitVec 64)
     simp only [Bool.and_eq_true, beq_iff_eq] at h18; rcases h18 with ⟨rfl, rfl⟩
     exact hlitT .cqPhaseIs0 (by simpa [evalAtom, symCqPhase, evalSymVal, evalSymVal_canonAddrToSymVal, evalCanonAddr, readLoadWidth] using heq)
   simp only [h18, Bool.false_eq_true, ↓reduceIte] at hp
-  by_cases h19 : (x == symCqPhase && y == .const 1#64) = true
+  by_cases h19 : (isEq && x == symCqPhase && y == .const 1#64) = true
   · simp only [h19, ↓reduceIte, Option.some.injEq] at hp; subst hp
-    simp only [Bool.and_eq_true, beq_iff_eq] at h19; rcases h19 with ⟨rfl, rfl⟩
-    apply hlitF .cqPhaseIs0
-    rw [evalAtom]
-    simp only [symCqPhase, evalSymVal, evalSymVal_canonAddrToSymVal, evalCanonAddr, readLoadWidth] at heq
-    rcases h_phase with hp0 | hp1
-    · rw [hp0] at heq ⊢; cases isEq <;> simp at heq ⊢
-    · rw [hp1] at heq ⊢; cases isEq <;> simp at heq ⊢
+    simp only [Bool.and_eq_true, beq_iff_eq] at h19; rcases h19 with ⟨⟨rfl, rfl⟩, rfl⟩
+    simp only [evalNNF, evalAtom, beq_false]
+    simp only [symCqPhase, evalSymVal, evalSymVal_canonAddrToSymVal, evalCanonAddr, readLoadWidth, beq_iff_eq] at heq
+    rw [heq]; decide
   simp only [h19, Bool.false_eq_true, ↓reduceIte] at hp
   cases hp
 
 private theorem matchEqAtom_sound (m : Mem) (n io op arg : BitVec 64)
-    (h_phase : readU64 m (n + 24#64) = 0#64 ∨ readU64 m (n + 24#64) = 1#64)
     (isEq : Bool) (lhs rhs : SymVal)
     (heq : (evalSymVal m n io op arg lhs == evalSymVal m n io op arg rhs) = isEq) :
     evalNNF m n io op (matchEqAtom isEq lhs rhs) = true := by
   unfold matchEqAtom
   cases hp1 : matchEqAtomPair isEq lhs rhs with
-  | some p => exact matchEqAtom_pair_sound m n io op arg h_phase isEq lhs rhs heq p hp1
+  | some p => exact matchEqAtom_pair_sound m n io op arg isEq lhs rhs heq p hp1
   | none =>
     cases hp2 : matchEqAtomPair isEq rhs lhs with
     | some p =>
       rw [bv64_beq_comm] at heq
-      exact matchEqAtom_pair_sound m n io op arg h_phase isEq rhs lhs heq p hp2
+      exact matchEqAtom_pair_sound m n io op arg isEq rhs lhs heq p hp2
     | none => rfl
 
 private theorem bv64_not_ult_eq_ule (a b : BitVec 64) : (!BitVec.ult a b) = BitVec.ule b a := by
@@ -3887,8 +3884,7 @@ private theorem bv64_sub_eq_zero_iff (a b : BitVec 64) : ((a - b) == 0#64) = (a 
   · intro h; bv_omega
   · intro h; subst h; exact BitVec.sub_self _
 
-theorem symCondToNNF_sound (m : Mem) (n io op arg : BitVec 64)
-    (h_phase : readU64 m (n + 24#64) = 0#64 ∨ readU64 m (n + 24#64) = 1#64) :
+theorem symCondToNNF_sound (m : Mem) (n io op arg : BitVec 64) :
     ∀ (fuel : Nat) (pol : Bool) (v : SymVal),
       (evalSymVal m n io op arg v != 0#64) = pol →
       evalNNF m n io op (symCondToNNF fuel pol v) = true := by
@@ -3927,12 +3923,9 @@ theorem symCondToNNF_sound (m : Mem) (n io op arg : BitVec 64)
       simp only [symCondToNNF]
       by_cases hph : (SymVal.load0 lw a == symCqPhase) = true
       · have hphEq : SymVal.load0 lw a = symCqPhase := eq_of_beq hph
-        simp only [hph, ↓reduceIte, evalNNF, evalAtom]
+        simp only [hph, ↓reduceIte]
         rw [hphEq] at hcond
-        simp only [symCqPhase, evalSymVal, evalSymVal_canonAddrToSymVal, evalCanonAddr, readLoadWidth] at hcond
-        rcases h_phase with hp0 | hp1
-        · rw [hp0] at hcond ⊢; cases pol <;> simp at hcond ⊢
-        · rw [hp1] at hcond ⊢; cases pol <;> simp at hcond ⊢
+        exact h_bne_to_lit .cqPhaseIs0 (readU64 m (n + 24#64)) rfl hcond
       · simp [hph, evalNNF]
     | ite c t e =>
       simp only [symCondToNNF]
@@ -4127,7 +4120,7 @@ theorem symCondToNNF_sound (m : Mem) (n io op arg : BitVec 64)
                  | _ => symCondToNNF fuel (!pol) x
                | p => p) = true := by
           intro x hx
-          have hme := matchEqAtom_sound m n io op arg h_phase pol x (.const 0#64) hx
+          have hme := matchEqAtom_sound m n io op arg pol x (.const 0#64) hx
           cases hm : matchEqAtom pol x (.const 0#64) with
           | ff | lit _ _ | and _ _ | or _ _ => rw [hm] at hme; exact hme
           | tt =>
@@ -4137,11 +4130,11 @@ theorem symCondToNNF_sound (m : Mem) (n io op arg : BitVec 64)
               | bxor =>
                 have hxb : (evalSymVal m n io op arg a == evalSymVal m n io op arg b) = pol := by
                   rw [← bv64_xor_eq_zero_iff]; exact hx
-                exact matchEqAtom_sound m n io op arg h_phase pol a b hxb
+                exact matchEqAtom_sound m n io op arg pol a b hxb
               | sub =>
                 have hsb : (evalSymVal m n io op arg a == evalSymVal m n io op arg b) = pol := by
                   rw [← bv64_sub_eq_zero_iff]; exact hx
-                exact matchEqAtom_sound m n io op arg h_phase pol a b hsb
+                exact matchEqAtom_sound m n io op arg pol a b hsb
               | add | mul | band | bor | shl | shr | eq | ne | ult | ule | slt | sle =>
                 exact ih (!pol) _ (by rw [bne, hx])
             | const _ | arg _ | load0 _ _ | ite _ _ _ =>
@@ -4153,7 +4146,7 @@ theorem symCondToNNF_sound (m : Mem) (n io op arg : BitVec 64)
                | .tt => if isBool01 x then symCondToNNF fuel pol x else .tt
                | p => p) = true := by
           intro x hx
-          have hme := matchEqAtom_sound m n io op arg h_phase pol x (.const 1#64) hx
+          have hme := matchEqAtom_sound m n io op arg pol x (.const 1#64) hx
           cases hm : matchEqAtom pol x (.const 1#64) with
           | ff | lit _ _ | and _ _ | or _ _ => rw [hm] at hme; exact hme
           | tt =>
@@ -4180,7 +4173,7 @@ theorem symCondToNNF_sound (m : Mem) (n io op arg : BitVec 64)
         · simp only [hl1, ↓reduceIte]; have hlEq := eq_of_beq hl1; subst hlEq
           rw [bv64_beq_comm] at hbeq; exact hEqOneCase r hbeq
         simp only [hl1, Bool.false_eq_true, ↓reduceIte]
-        exact matchEqAtom_sound m n io op arg h_phase pol l r hbeq
+        exact matchEqAtom_sound m n io op arg pol l r hbeq
       | ne =>
         have hbeq := h_ne_to_beq l r hcond
         have hNeZeroCase : ∀ x : SymVal,
@@ -4194,7 +4187,7 @@ theorem symCondToNNF_sound (m : Mem) (n io op arg : BitVec 64)
                  | _ => symCondToNNF fuel pol x
                | p => p) = true := by
           intro x hx
-          have hme := matchEqAtom_sound m n io op arg h_phase (!pol) x (.const 0#64) hx
+          have hme := matchEqAtom_sound m n io op arg (!pol) x (.const 0#64) hx
           cases hm : matchEqAtom (!pol) x (.const 0#64) with
           | ff | lit _ _ | and _ _ | or _ _ => rw [hm] at hme; exact hme
           | tt =>
@@ -4204,11 +4197,11 @@ theorem symCondToNNF_sound (m : Mem) (n io op arg : BitVec 64)
               | bxor =>
                 have hxb : (evalSymVal m n io op arg a == evalSymVal m n io op arg b) = !pol := by
                   rw [← bv64_xor_eq_zero_iff]; exact hx
-                exact matchEqAtom_sound m n io op arg h_phase (!pol) a b hxb
+                exact matchEqAtom_sound m n io op arg (!pol) a b hxb
               | sub =>
                 have hsb : (evalSymVal m n io op arg a == evalSymVal m n io op arg b) = !pol := by
                   rw [← bv64_sub_eq_zero_iff]; exact hx
-                exact matchEqAtom_sound m n io op arg h_phase (!pol) a b hsb
+                exact matchEqAtom_sound m n io op arg (!pol) a b hsb
               | add | mul | band | bor | shl | shr | eq | ne | ult | ule | slt | sle =>
                 exact ih pol _ (by rw [bne, hx, Bool.not_not])
             | const _ | arg _ | load0 _ _ | ite _ _ _ =>
@@ -4220,7 +4213,7 @@ theorem symCondToNNF_sound (m : Mem) (n io op arg : BitVec 64)
                | .tt => if isBool01 x then symCondToNNF fuel (!pol) x else .tt
                | p => p) = true := by
           intro x hx
-          have hme := matchEqAtom_sound m n io op arg h_phase (!pol) x (.const 1#64) hx
+          have hme := matchEqAtom_sound m n io op arg (!pol) x (.const 1#64) hx
           cases hm : matchEqAtom (!pol) x (.const 1#64) with
           | ff | lit _ _ | and _ _ | or _ _ => rw [hm] at hme; exact hme
           | tt =>
@@ -4247,7 +4240,7 @@ theorem symCondToNNF_sound (m : Mem) (n io op arg : BitVec 64)
         · simp only [hl1, ↓reduceIte]; have hlEq := eq_of_beq hl1; subst hlEq
           rw [bv64_beq_comm] at hbeq; exact hNeOneCase r hbeq
         simp only [hl1, Bool.false_eq_true, ↓reduceIte]
-        exact matchEqAtom_sound m n io op arg h_phase (!pol) l r hbeq
+        exact matchEqAtom_sound m n io op arg (!pol) l r hbeq
       | ult =>
         simp only [symCondToNNF]
         apply matchUnsignedCmp_sound m n io op arg true pol l r
@@ -4269,7 +4262,6 @@ def pathCondsToNNF (cs : List SymCond) : List NNFProp :=
   cs.map fun c => symCondToNNF 24 c.isTrue c.expr
 
 private theorem pathCondsToNNF_sound (m : Mem) (n io op arg : BitVec 64)
-    (h_phase : readU64 m (n + 24#64) = 0#64 ∨ readU64 m (n + 24#64) = 1#64)
     (cs : List SymCond) (hcs : evalSymConds m n io op arg cs = true) :
     ∀ h ∈ pathCondsToNNF cs, evalNNF m n io op h = true := by
   intro h hh
@@ -4285,7 +4277,7 @@ private theorem pathCondsToNNF_sound (m : Mem) (n io op arg : BitVec 64)
       · exact hxs.1
       · exact ih hxs.2 hrest
   have hcEq := eq_of_beq (hcSat cs hcs hcMem)
-  exact symCondToNNF_sound m n io op arg h_phase 24 c.isTrue c.expr hcEq
+  exact symCondToNNF_sound m n io op arg 24 c.isTrue c.expr hcEq
 
 /-! ### Canonical Disjoint Write-Set Normalization & Permutation Soundness -/
 
@@ -5170,16 +5162,25 @@ def checkNvmeV2QueueContract (candProg : StoreWorldProg) : Bool :=
   | none => false
   | some paths => paths.all checkNvmeV2Path
 
+private theorem bv64_band_one_eq_zero_or_one (x : BitVec 64) :
+    (x &&& 1#64) = 0#64 ∨ (x &&& 1#64) = 1#64 := by
+  have hlt : (x &&& 1#64).toNat < 2 := by
+    rw [BitVec.toNat_and, show (1#64 : BitVec 64).toNat = 1 from rfl]
+    exact Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
+  have hcases : (x &&& 1#64).toNat = 0 ∨ (x &&& 1#64).toNat = 1 := by omega
+  rcases hcases with h0 | h1
+  · left; exact BitVec.eq_of_toNat_eq h0
+  · right; exact BitVec.eq_of_toNat_eq h1
+
 private theorem checkNvmeV2PathLeaf_sound (m : Mem) {n io op arg : BitVec 64}
     (hlay : NvmeV2IoLayout n io)
-    (h_phase : readU64 m (n + 24#64) = 0#64 ∨ readU64 m (n + 24#64) = 1#64)
     (p : SymPath) (hchk : checkNvmeV2PathLeaf p = true)
     (hcond : evalSymConds m n io op arg p.conds = true)
     (hmemEq : p.mem = p.writes.reverse) :
     evalSymVal m n io op arg p.ret = nvmeV2FrozenSpecRet m n io op ∧
     evalSymMem m n io op arg p.mem = nvmeV2FrozenSpecMem m n io op ∧
     (nvmeV2IsNonMutating m n io op → p.writes = []) := by
-  have hhyps := pathCondsToNNF_sound m n io op arg h_phase p.conds hcond
+  have hhyps := pathCondsToNNF_sound m n io op arg p.conds hcond
   have hnilMem : p.writes.isEmpty = true → p.writes = [] ∧ evalSymMem m n io op arg p.mem = m := by
     intro he
     cases hw : p.writes with
@@ -5279,6 +5280,8 @@ private theorem checkNvmeV2PathLeaf_sound (m : Mem) {n io op arg : BitVec 64}
     have hqEq : readU64 m n = 16#64 := eq_of_beq hqT
     have hop2 : op = 2#64 := eq_of_beq ho2T
     have hop1F : (op == 1#64) = false := by rw [hop2]; rfl
+    have h_phase : readU64 m (n + 24#64) = 0#64 ∨ readU64 m (n + 24#64) = 1#64 := by
+      rw [← eq_of_beq hpmT]; exact bv64_band_one_eq_zero_or_one _
     refine ⟨?_, ?_, ?_⟩
     · rw [hret]; simp only [evalSymVal, nvmeV2FrozenSpecRet, hqT, hop1F, ho2T, hpmT, hsfF, Bool.false_eq_true, ↓reduceIte]
     · rw [checkPollConsumeMem_sound m hlay h_phase _ hhyps p.mem hmemChk]
@@ -5303,6 +5306,8 @@ private theorem checkNvmeV2PathLeaf_sound (m : Mem) {n io op arg : BitVec 64}
     have hqEq : readU64 m n = 16#64 := eq_of_beq hqT
     have hop2 : op = 2#64 := eq_of_beq ho2T
     have hop1F : (op == 1#64) = false := by rw [hop2]; rfl
+    have h_phase : readU64 m (n + 24#64) = 0#64 ∨ readU64 m (n + 24#64) = 1#64 := by
+      rw [← eq_of_beq hpmT]; exact bv64_band_one_eq_zero_or_one _
     refine ⟨?_, ?_, ?_⟩
     · rw [hret]; simp only [evalSymVal, nvmeV2FrozenSpecRet, hqT, hop1F, ho2T, hpmT, hsfT, Bool.false_eq_true, ↓reduceIte]
     · rw [checkPollConsumeMem_sound m hlay h_phase _ hhyps p.mem hmemChk]
@@ -5318,8 +5323,7 @@ private theorem checkNvmeV2PathLeaf_sound (m : Mem) {n io op arg : BitVec 64}
   simp only [h6, Bool.false_eq_true, ↓reduceIte] at hchk
 
 private theorem checkNvmeV2PathFuel_sound (m : Mem) {n io op arg : BitVec 64}
-    (hlay : NvmeV2IoLayout n io)
-    (h_phase : readU64 m (n + 24#64) = 0#64 ∨ readU64 m (n + 24#64) = 1#64) :
+    (hlay : NvmeV2IoLayout n io) :
     ∀ (fuel : Nat) (p : SymPath),
       checkNvmeV2PathFuel fuel p = true →
       evalSymConds m n io op arg p.conds = true →
@@ -5347,23 +5351,22 @@ private theorem checkNvmeV2PathFuel_sound (m : Mem) {n io op arg : BitVec 64}
     | const _ | arg _ | bin _ _ _ | load0 _ _ =>
       simp only [checkNvmeV2PathFuel, hret] at hchk
       rw [← hret]
-      exact checkNvmeV2PathLeaf_sound m hlay h_phase p hchk hcond hmemEq
+      exact checkNvmeV2PathLeaf_sound m hlay p hchk hcond hmemEq
 
 private theorem checkNvmeV2Path_sound (m : Mem) {n io op arg : BitVec 64}
     (hlay : NvmeV2IoLayout n io)
-    (h_phase : readU64 m (n + 24#64) = 0#64 ∨ readU64 m (n + 24#64) = 1#64)
     (p : SymPath) (hchk : checkNvmeV2Path p = true)
     (hcond : evalSymConds m n io op arg p.conds = true)
     (hmemEq : p.mem = p.writes.reverse) :
     evalSymVal m n io op arg p.ret = nvmeV2FrozenSpecRet m n io op ∧
     evalSymMem m n io op arg p.mem = nvmeV2FrozenSpecMem m n io op ∧
     (nvmeV2IsNonMutating m n io op → p.writes = []) :=
-  checkNvmeV2PathFuel_sound m hlay h_phase 8 p hchk hcond hmemEq
+  checkNvmeV2PathFuel_sound m hlay 8 p hchk hcond hmemEq
 
 /-- **Master Reusable Soundness Theorem (`checkNvmeV2QueueContract_sound`)**:
 For ANY candidate `candProg : StoreWorldProg`, if the purely decidable consumer checker
 `checkNvmeV2QueueContract candProg = true`, then for EVERY concrete `(n, io, op, arg, m)`
-satisfying `NvmeV2IoLayout n io` and valid `cq_phase ∈ {0, 1}`:
+satisfying `NvmeV2IoLayout n io` (UNCONDITIONAL across ALL 64-bit `cq_phase` values):
 1. `evalStoreWorldProg candProg [] n io op arg m = (nvmeV2FrozenSpecRet m n io op, nvmeV2FrozenSpecMem m n io op)`
    (exact return value AND exact byte-addressed memory & frame preservation across ALL 6+ cases!), AND
 2. On EVERY non-mutating case (`qsize ≠ 16`, invalid `op ∉ {1, 2}`, `submit_bad_cmd`, `submit_full`,
@@ -5372,8 +5375,7 @@ satisfying `NvmeV2IoLayout n io` and valid `cq_phase ∈ {0, 1}`:
 theorem checkNvmeV2QueueContract_sound (candProg : StoreWorldProg)
     (h_chk : checkNvmeV2QueueContract candProg = true)
     (n io op arg : BitVec 64) (m : Mem)
-    (h_layout : NvmeV2IoLayout n io)
-    (h_phase : readU64 m (n + 24#64) = 0#64 ∨ readU64 m (n + 24#64) = 1#64) :
+    (h_layout : NvmeV2IoLayout n io) :
     evalStoreWorldProg candProg [] n io op arg m =
       (nvmeV2FrozenSpecRet m n io op, nvmeV2FrozenSpecMem m n io op) ∧
     (nvmeV2IsNonMutating m n io op →
@@ -5393,7 +5395,7 @@ theorem checkNvmeV2QueueContract_sound (candProg : StoreWorldProg)
         rw [hst] at hsym; simp only [Option.some.injEq] at hsym; subst hsym
         obtain ⟨st, _, rfl⟩ := List.mem_map.mp hpMem
         simp [List.reverse_reverse]
-    obtain ⟨hret, hmem, hwrites⟩ := checkNvmeV2Path_sound m h_layout h_phase p hpChk hcond hmemEq
+    obtain ⟨hret, hmem, hwrites⟩ := checkNvmeV2Path_sound m h_layout p hpChk hcond hmemEq
     refine ⟨by rw [heval, hret, hmem], fun hnm => ?_⟩
     rw [hlog, hwrites hnm]; rfl
 
@@ -5646,7 +5648,172 @@ def altQueueDemoProg : StoreWorldProg where
 /-- Positive Proof 2: Structurally rewritten `altQueueDemoProg` passes `checkNvmeV2QueueContract` by `rfl`! -/
 theorem check_altQueueDemo_ok : checkNvmeV2QueueContract altQueueDemoProg = true := rfl
 
-/-! ### 6 Buggy Mutant Programs (ALL Rejected `= false` by `rfl`!) -/
+/-- Positive Proof 3: Blind cross-family AI Implementation B (`kernels/os/os_nvme_queue_v2_ai_b.nssa`),
+faithfully exercising all its distinct idioms:
+- default `rc = -95` before dispatch,
+- `opcode <=u 2`, `(nlb - 1) <u 8`, `slba <=u max_lba && nlb <=u max_lba - slba` combined via `band`,
+- `16 <=u (submitted - completed)` full check (`i64.uge inflight, 16`),
+- `cslot_off = (cq_head & 15) << 4`, `cq12 = cslot_off + 1100`, `cq14 = cslot_off + 1102`,
+- `(cqe_status & 1) != cq_phase` stale check, `new_phase = cq_phase ^ (new_head == 0)`,
+- `(cqe_status & 0xFFFE) == 0` status-field check. -/
+def aiBQueueDemoProg : StoreWorldProg where
+  numSlots := 85
+  frameBytes := 688
+  retSlot := 50
+  body := X86_64StoreWorldSem.seqSWStmts [
+    -- Constants
+    .setConst 4 0#64,      -- c0
+    .setConst 5 1#64,      -- c1
+    .setConst 6 2#64,      -- c2
+    .setConst 7 4#64,      -- c4
+    .setConst 8 6#64,      -- c6
+    .setConst 9 8#64,      -- c8
+    .setConst 10 15#64,    -- c15
+    .setConst 11 16#64,    -- c16
+    .setConst 12 24#64,    -- c24
+    .setConst 13 32#64,    -- c32
+    .setConst 14 40#64,    -- c40
+    .setConst 15 48#64,    -- c48
+    .setConst 16 56#64,    -- c56
+    .setConst 17 64#64,    -- c64
+    .setConst 18 68#64,    -- c68
+    .setConst 19 72#64,    -- c72
+    .setConst 20 80#64,    -- c80
+    .setConst 21 88#64,    -- c88
+    .setConst 22 96#64,    -- c96
+    .setConst 23 104#64,   -- c104
+    .setConst 24 112#64,   -- c112
+    .setConst 25 116#64,   -- c116
+    .setConst 26 120#64,   -- c120
+    .setConst 27 1100#64,  -- c1100
+    .setConst 28 1102#64,  -- c1102
+    .setConst 29 4095#64,  -- c4095
+    .setConst 30 0xFFFF#64,
+    .setConst 31 0xFFFE#64,
+    .setConst 32 0xffffffffffffffa1#64, -- -95
+    .setConst 33 0xffffffffffffffa0#64, -- -96
+    .setConst 34 0xffffffffffffff9f#64, -- -97
+    -- Default rc = -95
+    .copy 50 32,
+    .load .ram .u64 35 0 4,       -- qsize = nvme[0]
+    .binOp .eq 36 35 11,          -- q_ok = (qsize == 16)
+    .ifNz 36
+      (X86_64StoreWorldSem.seqSWStmts [
+        .binOp .eq 37 2 5,        -- is_submit = (op == 1)
+        .ifNz 37
+          (X86_64StoreWorldSem.seqSWStmts [
+            .load .ram .u64 38 1 13, -- opcode = io[32]
+            .load .ram .u64 39 1 14, -- nsid   = io[40]
+            .load .ram .u64 40 1 15, -- slba   = io[48]
+            .load .ram .u64 41 1 16, -- nlb    = io[56]
+            .load .ram .u64 42 1 17, -- prp1   = io[64]
+            .load .ram .u64 43 0 13, -- max_lba = nvme[32]
+            .binOp .ule 44 38 6,     -- v_opc = opcode <= 2
+            .binOp .eq 45 39 5,      -- v_ns  = nsid == 1
+            .binOp .band 46 42 29,   -- prp_lo = prp1 & 4095
+            .binOp .eq 47 46 4,      -- v_prp = prp_lo == 0
+            .binOp .sub 48 41 5,     -- nlb_m1 = nlb - 1
+            .binOp .ult 49 48 9,     -- v_nlb = nlb_m1 <u 8
+            .binOp .ule 51 40 43,    -- v_slba = slba <= max_lba
+            .binOp .sub 52 43 40,    -- room = max_lba - slba
+            .binOp .ule 53 41 52,    -- v_room = nlb <= room
+            .binOp .band 54 44 45,   -- v1
+            .binOp .band 55 47 49,   -- v2
+            .binOp .band 56 51 53,   -- v3
+            .binOp .band 57 54 55,   -- v4
+            .binOp .band 58 57 56,   -- valid
+            .ifNz 58
+              (X86_64StoreWorldSem.seqSWStmts [
+                .load .ram .u64 59 0 14, -- submitted = nvme[40]
+                .load .ram .u64 60 0 15, -- completed = nvme[48]
+                .binOp .sub 61 59 60,    -- inflight = submitted - completed
+                .binOp .ule 62 11 61,    -- full = 16 <=u inflight
+                .ifNz 62
+                  (.copy 50 34)          -- -97
+                  (X86_64StoreWorldSem.seqSWStmts [
+                    .load .ram .u64 63 0 9,   -- sq_tail = nvme[8]
+                    .binOp .band 64 63 10,    -- slot = sq_tail & 15
+                    .binOp .shl 65 64 8,      -- slot_off = slot << 6
+                    .binOp .add 66 65 17,     -- sq0  = slot_off + 64
+                    .binOp .add 67 65 18,     -- sq4  = slot_off + 68
+                    .binOp .add 68 65 19,     -- sq8  = slot_off + 72
+                    .binOp .add 69 65 20,     -- sq16 = slot_off + 80
+                    .binOp .add 70 65 21,     -- sq24 = slot_off + 88
+                    .binOp .add 71 65 22,     -- sq32 = slot_off + 96
+                    .binOp .add 72 65 23,     -- sq40 = slot_off + 104
+                    .binOp .add 73 65 24,     -- sq48 = slot_off + 112
+                    .binOp .add 74 65 25,     -- sq52 = slot_off + 116
+                    .binOp .add 75 65 26,     -- sq56 = slot_off + 120
+                    .binOp .band 76 59 30,    -- cid = submitted & 0xFFFF
+                    .binOp .shl 77 76 11,     -- cid_hi = cid << 16
+                    .binOp .bor 78 77 38,     -- cdw0 = cid_hi | opcode
+                    .binOp .add 79 63 5,      -- tail_p1 = sq_tail + 1
+                    .binOp .band 80 79 10,    -- new_tail = tail_p1 & 15
+                    .binOp .add 81 59 5,      -- new_submitted = submitted + 1
+                    .store .ram .u32 0 66 78,
+                    .store .ram .u32 0 67 39,
+                    .store .ram .u64 0 68 4,
+                    .store .ram .u64 0 69 4,
+                    .store .ram .u64 0 70 42,
+                    .store .ram .u64 0 71 4,
+                    .store .ram .u64 0 72 40,
+                    .store .ram .u32 0 73 48,
+                    .store .ram .u32 0 74 4,
+                    .store .ram .u64 0 75 4,
+                    .store .ram .u64 0 9 80,
+                    .store .ram .u64 0 14 81,
+                    .store .ram .u64 1 23 76,
+                    .store .ram .u64 1 24 80,
+                    .copy 50 4
+                  ])
+              ])
+              (.copy 50 32)
+          ])
+          (X86_64StoreWorldSem.seqSWStmts [
+            .binOp .eq 38 2 6,           -- is_poll = (op == 2)
+            .ifNz 38
+              (X86_64StoreWorldSem.seqSWStmts [
+                .load .ram .u64 39 0 11, -- cq_head  = nvme[16]
+                .load .ram .u64 40 0 12, -- cq_phase = nvme[24]
+                .binOp .band 41 39 10,   -- cslot = cq_head & 15
+                .binOp .shl 42 41 7,     -- cslot_off = cslot << 4
+                .binOp .add 43 42 27,    -- cq12 = cslot_off + 1100
+                .binOp .add 44 42 28,    -- cq14 = cslot_off + 1102
+                .load .ram .u16 45 0 43, -- cqe_cid
+                .load .ram .u16 46 0 44, -- cqe_status
+                .binOp .band 47 46 5,    -- p = cqe_status & 1
+                .binOp .ne 48 47 40,     -- stale = p != cq_phase
+                .ifNz 48
+                  (.copy 50 5)           -- stale -> 1
+                  (X86_64StoreWorldSem.seqSWStmts [
+                    .binOp .add 49 39 5,     -- head_p1
+                    .binOp .band 51 49 10,   -- new_head
+                    .binOp .eq 52 51 4,      -- wrapped
+                    .binOp .bxor 53 40 52,   -- new_phase = cq_phase ^ wrapped
+                    .load .ram .u64 54 0 15, -- completed
+                    .binOp .add 55 54 5,     -- new_completed
+                    .store .ram .u64 0 11 51,
+                    .store .ram .u64 0 12 53,
+                    .store .ram .u64 0 15 55,
+                    .store .ram .u64 1 22 45,
+                    .store .ram .u64 1 23 51,
+                    .store .ram .u64 1 24 53,
+                    .binOp .band 56 46 31,   -- sf = cqe_status & 0xFFFE
+                    .binOp .eq 57 56 4,      -- sf_zero = sf == 0
+                    .ifNz 57
+                      (.copy 50 4)           -- 0
+                      (.copy 50 33)          -- -96
+                  ])
+              ])
+              (.nop)
+          ])
+      ])
+      (.nop)
+  ]
+
+theorem check_aiBQueueDemo_ok : checkNvmeV2QueueContract aiBQueueDemoProg = true := rfl
+
+/-! ### 7 Buggy Mutant Programs (ALL Rejected `= false` by `rfl`!) -/
 
 /-- Helper to patch a single `StoreWorldStmt` node by predicate. -/
 private def mapSWStmt (f : StoreWorldStmt → StoreWorldStmt) : StoreWorldStmt → StoreWorldStmt
@@ -5717,6 +5884,35 @@ def mutant6_transient_store_restore_full : StoreWorldProg :=
 
 theorem neg_mutant6_transient_store_restore_full :
     checkNvmeV2QueueContract mutant6_transient_store_restore_full = false := rfl
+
+/-- Mutant 7 (Fable 5.2 Audit `P1-2` regression): **Malicious `cq_phase ∉ {0, 1}` trapdoor** —
+guards an unauthorized in-footprint write (`nvme[8] := 1`) behind `cq_phase != 0 && cq_phase != 1`.
+Before closing `P1-2`, `matchEqAtomPair` marked `cq_phase != 0 ∧ cq_phase != 1` contradictory and
+accepted this trapdoor unconditionally; now `checkNvmeV2QueueContract` MUST reject it (`= false` by `rfl`)! -/
+def mutant7_cq_phase_trapdoor : StoreWorldProg :=
+  let base := childProg_3.numSlots
+  { childProg_3 with
+    numSlots := base + 7
+    body := X86_64StoreWorldSem.seqSWStmts [
+      .setConst (base + 0) 24#64,   -- off 24 (cq_phase)
+      .setConst (base + 1) 0#64,    -- c0
+      .setConst (base + 2) 1#64,    -- c1
+      .setConst (base + 3) 8#64,    -- off 8 (sq_tail)
+      .load .ram .u64 (base + 4) 0 (base + 0),          -- cq_phase = nvme[24]
+      .binOp .ne (base + 5) (base + 4) (base + 1),      -- cq_phase != 0
+      .binOp .ne (base + 6) (base + 4) (base + 2),      -- cq_phase != 1
+      .ifNz (base + 5)
+        (.ifNz (base + 6)
+          (X86_64StoreWorldSem.seqSWStmts [
+            .store .ram .u64 0 (base + 3) (base + 2),   -- unauthorized write: nvme[8] := 1
+            .copy childProg_3.retSlot (base + 1)
+          ])
+          childProg_3.body)
+        childProg_3.body
+    ] }
+
+theorem neg_mutant7_cq_phase_trapdoor :
+    checkNvmeV2QueueContract mutant7_cq_phase_trapdoor = false := rfl
 
 /-! ============================================================================
     SECTION 6: Candidate-Parametric Closed Composed E2E Theorem
@@ -8225,21 +8421,19 @@ private theorem parametric_evalWithEvents_event3
       r.1 = 0xffffffffffffffe2#64 ∧
       r.2.2 = [.invokeAuthority capAuthId req none] ∧
       ∀ a, inRange a (nvmeStateRange world) → r.2.1 a = mem a) ∧
-    -- (4) Booted, valid `sub_op`, AUTHORIZED `CHECK == 0`
+    -- (4) Booted, valid `sub_op`, AUTHORIZED `CHECK == 0` (UNCONDITIONAL across all 64-bit `cq_phase`!)
     (booted ≠ 0#64 → (subOp = 1#64 ∨ subOp = 2#64) → rc = 0#64 →
       r.1 = (evalStoreWorldProg candNvmeProg [] (world + 8192#64) io subOp 0#64 mPre).1 ∧
       r.2.2 = [.invokeAuthority capAuthId req (some permit),
                .commitProtectedSink nvmeSinkId (world + 8192#64) (some permit)] ∧
-      ((readU64 mem ((world + 8192#64) + 24#64) = 0#64 ∨
-        readU64 mem ((world + 8192#64) + 24#64) = 1#64) →
-        r.1 = nvmeV2FrozenSpecRet mem (world + 8192#64) io subOp ∧
-        (∀ a, inRange a (nvmeStateRange world) →
-          r.2.1 a = nvmeV2FrozenSpecMem mem (world + 8192#64) io subOp a) ∧
-        (∀ a, inRange a (io + 96#64, 24#64) →
-          r.2.1 a = nvmeV2FrozenSpecMem mem (world + 8192#64) io subOp a) ∧
-        readU64 r.2.1 (io + 120#64) = r.1 ∧
-        (nvmeV2IsNonMutating mem (world + 8192#64) io subOp →
-          (evalStoreWorldProgWithLog candNvmeProg [] (world + 8192#64) io subOp 0#64 mPre).2.2 = []))) := by
+      r.1 = nvmeV2FrozenSpecRet mem (world + 8192#64) io subOp ∧
+      (∀ a, inRange a (nvmeStateRange world) →
+        r.2.1 a = nvmeV2FrozenSpecMem mem (world + 8192#64) io subOp a) ∧
+      (∀ a, inRange a (io + 96#64, 24#64) →
+        r.2.1 a = nvmeV2FrozenSpecMem mem (world + 8192#64) io subOp a) ∧
+      readU64 r.2.1 (io + 120#64) = r.1 ∧
+      (nvmeV2IsNonMutating mem (world + 8192#64) io subOp →
+        (evalStoreWorldProgWithLog candNvmeProg [] (world + 8192#64) io subOp 0#64 mPre).2.2 = [])) := by
   let candCallee := mkCandNvmeCallee candNvmeHash candNvmeProg candNvmeBytesChunks h_arity h_val h_safe h_stack_lt
   let ltCand := (mkParametricCallees candCallee).map RALinkedCallee.toLinkEntry
   let ltReal := realComposedCallees.map RALinkedCallee.toLinkEntry
@@ -8330,13 +8524,10 @@ private theorem parametric_evalWithEvents_event3
         (evalStoreWorldProg candNvmeProg [] (world + 8192#64) io (readU64 mem (io + 24#64)) 0#64
           (memPreCheckEvent3 mem io)).1 :=
       hf1.trans (hRest1.trans h42)
-    refine ⟨hretCand, hf3.trans (hRest3.trans hev), fun h_phase => ?_⟩
-    have h_phasePre : readU64 (memPreCheckEvent3 mem io) ((world + 8192#64) + 24#64) = 0#64 ∨
-        readU64 (memPreCheckEvent3 mem io) ((world + 8192#64) + 24#64) = 1#64 := by
-      rw [readU64_phase_memPreCheck_eq mem hworldIo]; exact h_phase
+    refine ⟨hretCand, hf3.trans (hRest3.trans hev), ?_⟩
     obtain ⟨hfrozen, hwrites⟩ := checkNvmeV2QueueContract_sound candNvmeProg h_contract
       (world + 8192#64) io (readU64 mem (io + 24#64)) 0#64 (memPreCheckEvent3 mem io)
-      hworldIo.toNvmeV2IoLayout h_phasePre
+      hworldIo.toNvmeV2IoLayout
     have hpreEq := nvmeV2FrozenSpec_memPreCheck_eq mem (readU64 mem (io + 24#64)) hworldIo
     dsimp only at hpreEq
     have hfrozenSnd : (evalStoreWorldProg candNvmeProg [] (world + 8192#64) io (readU64 mem (io + 24#64)) 0#64
@@ -9095,8 +9286,6 @@ private theorem parametric_event3_authorized_e2e
     (hbooted : readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) ≠ 0#64)
     (hsubOp : readU64 init.mem0 (init.rsi + 24#64) = 1#64 ∨ readU64 init.mem0 (init.rsi + 24#64) = 2#64)
     (hallowed : Event3CapAuthorized init.mem0 init.rdi init.rsi)
-    (h_phase : readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 0#64 ∨
-               readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 1#64)
     (halign : init.rsp0.toNat % 16 = 8)
     (hstack : candRootStack ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
@@ -9164,10 +9353,9 @@ private theorem parametric_event3_authorized_e2e
     h_arity h_val h_safe h_stack_lt init writable stackLimit hdisj hpre hworldIo.1
   have hsrcAuth := parametric_srcTrace_event3_authorized candNvmeHash candNvmeProg candNvmeBytesChunks candRootProg
     h_contract h_arity h_val h_safe h_stack_lt h_root_struct init.rdi init.rsi init.rcx init.mem0 hworldIo
-  obtain ⟨hretC, hevsC, hphaseConcl⟩ :=
+  obtain ⟨hretC, hevsC, hretFrozC, hmemNvmeC, hmemIo96C, hio120C, hwritesC⟩ :=
     (parametric_evalWithEvents_event3 candNvmeHash candNvmeProg candNvmeBytesChunks candRootProg
       h_contract h_arity h_val h_safe h_stack_lt h_root_struct init.rdi init.rsi init.rcx init.mem0 hworldIo).2.2.2 hbooted hsubOp hrcZero
-  obtain ⟨hretFrozC, hmemNvmeC, hmemIo96C, hio120C, hwritesC⟩ := hphaseConcl h_phase
   have hokT : ((evalStoreWorldProg childProg_1 [] (init.rdi + 0#64) init.rsi 2#64 0#64 (memPreCheckEvent3 init.mem0 init.rsi)).1 == 0#64) = true :=
     beq_iff_eq.mpr hrcZero
   rw [← hevent, hokT] at hsrcAuth
@@ -9406,13 +9594,11 @@ theorem composed_nvme_auth_e2e_parametric_certified
           machEvs = [.invokeAuthority capAuthId (mkNvmeAuthRequest init.rdi capSlot capGen reqR) none] ∧
           st.callCount = 1 ∧
           st.regs .rax = 0xffffffffffffffe2#64))) ∧
-    -- (6) Authorized (`CHECK == 0`, valid `cq_phase ∈ {0, 1}`): concrete `candNvmeProg` matches frozen spec,
+    -- (6) Authorized (`CHECK == 0`, UNCONDITIONAL across all 64-bit `cq_phase`): concrete `candNvmeProg` matches frozen spec,
     --     `writes = []` on every non-mutating queue path, and `CHECK(some p)` strictly precedes `NVME(some p)`
     (readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) ≠ 0#64 →
       (subOp = 1#64 ∨ subOp = 2#64) →
       Event3CapAuthorized init.mem0 init.rdi init.rsi →
-      (readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 0#64 ∨
-       readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 1#64) →
       (evalStoreWorldProg childProg_1 [] (init.rdi + 0#64) init.rsi 2#64 0#64 mPre).1 = 0#64 ∧
       (nvmeV2IsNonMutating init.mem0 (init.rdi + 8192#64) init.rsi subOp →
         (evalStoreWorldProgWithLog candNvmeProg [] (init.rdi + 8192#64) init.rsi subOp 0#64 mPre).2.2 = []) ∧
@@ -9495,11 +9681,11 @@ theorem composed_nvme_auth_e2e_parametric_certified
       candRootProg candRootPlan candRootStack candLinkedImageChunks
       h_contract h_nvme_arity h_nvme_val h_nvme_safe h_nvme_stack h_stack_lt h_root_struct h_root_val h_root_stack
       init writable stackLimit stackMem0 havoc hevent hbooted hsubOp hdenied halign hstack hdisj hpre hworldIo
-  · intro hbooted hsubOp hallowed h_phase
+  · intro hbooted hsubOp hallowed
     exact parametric_event3_authorized_e2e candNvmeHash candNvmeProg candNvmeBytesChunks candNvmeStack
       candRootProg candRootPlan candRootStack candLinkedImageChunks
       h_contract h_nvme_arity h_nvme_val h_nvme_safe h_nvme_stack h_stack_lt h_root_struct h_root_val h_root_stack
-      init writable stackLimit stackMem0 havoc hevent hbooted hsubOp hallowed h_phase halign hstack hdisj hpre hworldIo
+      init writable stackLimit stackMem0 havoc hevent hbooted hsubOp hallowed halign hstack hdisj hpre hworldIo
 
 /-- **Wave 2 Consumer Wrapper (`composed_nvme_auth_e2e_parametric_certified_budget1536`)**:
 Fixes the caller stack budget precondition to `1536 ≤ stackLimit` (discharging `candRootStack ≤ stackLimit`
@@ -9636,8 +9822,6 @@ theorem composed_nvme_auth_e2e_parametric_certified_budget1536
     (readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) ≠ 0#64 →
       (subOp = 1#64 ∨ subOp = 2#64) →
       Event3CapAuthorized init.mem0 init.rdi init.rsi →
-      (readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 0#64 ∨
-       readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 1#64) →
       (evalStoreWorldProg childProg_1 [] (init.rdi + 0#64) init.rsi 2#64 0#64 mPre).1 = 0#64 ∧
       (nvmeV2IsNonMutating init.mem0 (init.rdi + 8192#64) init.rsi subOp →
         (evalStoreWorldProgWithLog candNvmeProg [] (init.rdi + 8192#64) init.rsi subOp 0#64 mPre).2.2 = []) ∧
@@ -9819,8 +10003,6 @@ theorem candidateA_parametric_e2e_certified
     (readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) ≠ 0#64 →
       (subOp = 1#64 ∨ subOp = 2#64) →
       Event3CapAuthorized init.mem0 init.rdi init.rsi →
-      (readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 0#64 ∨
-       readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 1#64) →
       (evalStoreWorldProg childProg_1 [] (init.rdi + 0#64) init.rsi 2#64 0#64 mPre).1 = 0#64 ∧
       (nvmeV2IsNonMutating init.mem0 (init.rdi + 8192#64) init.rsi subOp →
         (evalStoreWorldProgWithLog childProg_3 [] (init.rdi + 8192#64) init.rsi subOp 0#64 mPre).2.2 = []) ∧
