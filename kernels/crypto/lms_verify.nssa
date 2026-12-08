@@ -1,0 +1,1147 @@
+// NIST SP 800-208 / RFC 8554 LMS + LM-OTS Post-Quantum Signature Verifier
+// Parameter Set: LMS_SHAKE_M32_H5 (typecode 0x0000000f) + LMOTS_SHAKE_N32_W8 (typecode 0x0000000c)
+// Hash Primitive: FIPS 202 SHAKE256 (256-bit / 32-byte output, rate 136, pad 0x1f..0x80)
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` &
+// `compile-store-world-regalloc` (zero Clang/LLVM) and verified in `NoblePqcLmsSem.lean`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn lms_verify_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %msg_len: i64) -> i64
+//   %ctx : writable 4096 B scratch (zero mutation to %io!)
+//     [0..200)    25 x u64 LE Keccak-f[1600] state A
+//     [200..240)  5 x u64 LE theta C
+//     [240..280)  5 x u64 LE theta D
+//     [288..480)  24 x u64 LE iota RC
+//     [480..672)  24 x u64 LE rho+pi PI_OFF
+//     [672..864)  24 x u64 LE rho RHO_ROT
+//     [896..960)  Q || Cksm(Q) (34 bytes used)
+//     [960..1024) tmp (32 bytes current chain / Merkle node)
+//     [1024..2176) hash_in (multi-block SHAKE256 input: Q up to 1078 B, Kc = 1110 B)
+//     [2176..2304) small_in (single-block SHAKE256 input: OTS 55 B, leaf 54 B, internal 86 B)
+//   %io  : writable 4096 B (READ-ONLY by contract; never mutated!)
+//     [0..56)     LMS Public Key (pub_lms_type:4BE, pub_ots_type:4BE, I:16B, T[1]:32B)
+//     [64..1356)  LMS Signature  (q:4BE, sig_ots_type:4BE, C:32B, y[0..33]:1088B, sig_lms_type:4BE, path[0..4]:160B)
+//     [1536..2560) Message bytes (msg_len <= 1024)
+//   Returns:
+//       0 : Valid LMS signature (constant-time Tc == T[1])
+//      -1 : msg_len > 1024
+//      -2 : Malformed public key typecodes
+//      -3 : Malformed signature typecodes
+//      -4 : Out-of-range leaf index q >= 32 (2^5)
+//     -33 : Forged / invalid signature (Tc != T[1])
+//     -44 : Unknown %op (!= 1)
+@pre writable_const 0 4096
+@pre writable_const 1 4096
+fn lms_verify_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %msg_len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c16 = const 16
+  %c22 = const 22
+  %c24 = const 24
+  %c25 = const 25
+  %c32 = const 32
+  %c34 = const 34
+  %c40 = const 40
+  %c54 = const 54
+  %c55 = const 55
+  %c63 = const 63
+  %c64 = const 64
+  %c80 = const 80
+  %c86 = const 86
+  %c120 = const 120
+  %c127 = const 127
+  %c135 = const 135
+  %c136 = const 136
+  %c160 = const 160
+  %c200 = const 200
+  %c240 = const 240
+  %c255 = const 255
+  %c288 = const 288
+  %c480 = const 480
+  %c672 = const 672
+  %c896 = const 896
+  %c960 = const 960
+  %c1023 = const 1023
+  %c1024 = const 1024
+  %c1110 = const 1110
+  %c1536 = const 1536
+  %c2047 = const 2047
+  %c2176 = const 2176
+  %c4095 = const 4095
+  %all1 = const -1
+  %pad_shake = const 0x1f
+  %pad_end = const 0x80
+
+  // SP 800-208 algorithm typecodes & domain separators.
+  %k_lms_type = const 0x0000000f
+  %k_ots_type = const 0x0000000c
+  %d_pblc_b = const 0x80
+  %d_mesg_b = const 0x81
+  %d_leaf_b = const 0x82
+  %d_intr_b = const 0x83
+
+  %p_c = i64.add %ctx, %c200
+  %p_d = i64.add %ctx, %c240
+  %p_rc = i64.add %ctx, %c288
+  %p_pi = i64.add %ctx, %c480
+  %p_rot = i64.add %ctx, %c672
+  %p_q = i64.add %ctx, %c896
+  %p_tmp = i64.add %ctx, %c960
+  %p_hin = i64.add %ctx, %c1024
+  %p_sin = i64.add %ctx, %c2176
+  %p_sig = i64.add %io, %c64
+  %p_msg = i64.add %io, %c1536
+
+  let mut %rc = -44
+  let mut %do_verify = 0
+  let mut %q_val = 0
+
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    %len_ok = i64.ule %msg_len, %c1024
+    if %len_ok {
+      // Load big-endian u32 header fields from %io[0..8) and %p_sig[0..8), %p_sig[1128..1132).
+      %o0 = const 0
+      %o1 = const 1
+      %o2 = const 2
+      %o3 = const 3
+      %o4 = const 4
+      %o5 = const 5
+      %o6 = const 6
+      %o7 = const 7
+      %o1128 = const 1128
+      %o1129 = const 1129
+      %o1130 = const 1130
+      %o1131 = const 1131
+
+      %pl0 = buf.load.u8 %io, %o0
+      %pl1 = buf.load.u8 %io, %o1
+      %pl2 = buf.load.u8 %io, %o2
+      %pl3 = buf.load.u8 %io, %o3
+      %pl0s = i64.shl %pl0, %c24
+      %pl1s = i64.shl %pl1, %c16
+      %pl2s = i64.shl %pl2, %c8
+      %pl01 = i64.or %pl0s, %pl1s
+      %pl23 = i64.or %pl2s, %pl3
+      %pub_lms = i64.or %pl01, %pl23
+
+      %po0 = buf.load.u8 %io, %o4
+      %po1 = buf.load.u8 %io, %o5
+      %po2 = buf.load.u8 %io, %o6
+      %po3 = buf.load.u8 %io, %o7
+      %po0s = i64.shl %po0, %c24
+      %po1s = i64.shl %po1, %c16
+      %po2s = i64.shl %po2, %c8
+      %po01 = i64.or %po0s, %po1s
+      %po23 = i64.or %po2s, %po3
+      %pub_ots = i64.or %po01, %po23
+
+      %pub_lms_ok = i64.eq %pub_lms, %k_lms_type
+      %pub_ots_ok = i64.eq %pub_ots, %k_ots_type
+      %pub_ok = i64.and %pub_lms_ok, %pub_ots_ok
+      if %pub_ok {
+        %so0 = buf.load.u8 %p_sig, %o4
+        %so1 = buf.load.u8 %p_sig, %o5
+        %so2 = buf.load.u8 %p_sig, %o6
+        %so3 = buf.load.u8 %p_sig, %o7
+        %so0s = i64.shl %so0, %c24
+        %so1s = i64.shl %so1, %c16
+        %so2s = i64.shl %so2, %c8
+        %so01 = i64.or %so0s, %so1s
+        %so23 = i64.or %so2s, %so3
+        %sig_ots = i64.or %so01, %so23
+
+        %sl0 = buf.load.u8 %p_sig, %o1128
+        %sl1 = buf.load.u8 %p_sig, %o1129
+        %sl2 = buf.load.u8 %p_sig, %o1130
+        %sl3 = buf.load.u8 %p_sig, %o1131
+        %sl0s = i64.shl %sl0, %c24
+        %sl1s = i64.shl %sl1, %c16
+        %sl2s = i64.shl %sl2, %c8
+        %sl01 = i64.or %sl0s, %sl1s
+        %sl23 = i64.or %sl2s, %sl3
+        %sig_lms = i64.or %sl01, %sl23
+
+        %sig_ots_ok = i64.eq %sig_ots, %k_ots_type
+        %sig_lms_ok = i64.eq %sig_lms, %k_lms_type
+        %sig_ok = i64.and %sig_ots_ok, %sig_lms_ok
+        if %sig_ok {
+          %qb0 = buf.load.u8 %p_sig, %o0
+          %qb1 = buf.load.u8 %p_sig, %o1
+          %qb2 = buf.load.u8 %p_sig, %o2
+          %qb3 = buf.load.u8 %p_sig, %o3
+          %qb0s = i64.shl %qb0, %c24
+          %qb1s = i64.shl %qb1, %c16
+          %qb2s = i64.shl %qb2, %c8
+          %qb01 = i64.or %qb0s, %qb1s
+          %qb23 = i64.or %qb2s, %qb3
+          %q_val = i64.or %qb01, %qb23
+
+          %q_ok = i64.ult %q_val, %c32
+          if %q_ok {
+            %do_verify = copy %c1
+          } else {
+            %rc = const -4
+          }
+        } else {
+          %rc = const -3
+        }
+      } else {
+        %rc = const -2
+      }
+    } else {
+      %rc = const -1
+    }
+  } else {
+  }
+
+  if %do_verify {
+    // Populate FIPS 202 Keccak-f[1600] tables into %p_rc, %p_pi, %p_rot.
+    %t0 = const 0
+    %t8 = const 8
+    %t16 = const 16
+    %t24 = const 24
+    %t32 = const 32
+    %t40 = const 40
+    %t48 = const 48
+    %t56 = const 56
+    %t64 = const 64
+    %t72 = const 72
+    %t80 = const 80
+    %t88 = const 88
+    %t96 = const 96
+    %t104 = const 104
+    %t112 = const 112
+    %t120 = const 120
+    %t128 = const 128
+    %t136 = const 136
+    %t144 = const 144
+    %t152 = const 152
+    %t160 = const 160
+    %t168 = const 168
+    %t176 = const 176
+    %t184 = const 184
+
+    %rc0 = const 0x0000000000000001
+    %rc1 = const 0x0000000000008082
+    %rc2 = const 0x800000000000808a
+    %rc3 = const 0x8000000080008000
+    %rc4 = const 0x000000000000808b
+    %rc5 = const 0x0000000080000001
+    %rc6 = const 0x8000000080008081
+    %rc7 = const 0x8000000000008009
+    %rc8 = const 0x000000000000008a
+    %rc9 = const 0x0000000000000088
+    %rc10 = const 0x0000000080008009
+    %rc11 = const 0x000000008000000a
+    %rc12 = const 0x000000008000808b
+    %rc13 = const 0x800000000000008b
+    %rc14 = const 0x8000000000008089
+    %rc15 = const 0x8000000000008003
+    %rc16 = const 0x8000000000008002
+    %rc17 = const 0x8000000000000080
+    %rc18 = const 0x000000000000800a
+    %rc19 = const 0x800000008000000a
+    %rc20 = const 0x8000000080008081
+    %rc21 = const 0x8000000000008080
+    %rc22 = const 0x0000000080000001
+    %rc23 = const 0x8000000080008008
+
+    buf.store.u64 %p_rc, %t0, %rc0
+    buf.store.u64 %p_rc, %t8, %rc1
+    buf.store.u64 %p_rc, %t16, %rc2
+    buf.store.u64 %p_rc, %t24, %rc3
+    buf.store.u64 %p_rc, %t32, %rc4
+    buf.store.u64 %p_rc, %t40, %rc5
+    buf.store.u64 %p_rc, %t48, %rc6
+    buf.store.u64 %p_rc, %t56, %rc7
+    buf.store.u64 %p_rc, %t64, %rc8
+    buf.store.u64 %p_rc, %t72, %rc9
+    buf.store.u64 %p_rc, %t80, %rc10
+    buf.store.u64 %p_rc, %t88, %rc11
+    buf.store.u64 %p_rc, %t96, %rc12
+    buf.store.u64 %p_rc, %t104, %rc13
+    buf.store.u64 %p_rc, %t112, %rc14
+    buf.store.u64 %p_rc, %t120, %rc15
+    buf.store.u64 %p_rc, %t128, %rc16
+    buf.store.u64 %p_rc, %t136, %rc17
+    buf.store.u64 %p_rc, %t144, %rc18
+    buf.store.u64 %p_rc, %t152, %rc19
+    buf.store.u64 %p_rc, %t160, %rc20
+    buf.store.u64 %p_rc, %t168, %rc21
+    buf.store.u64 %p_rc, %t176, %rc22
+    buf.store.u64 %p_rc, %t184, %rc23
+
+    %pi0 = const 80
+    %pi1 = const 56
+    %pi2 = const 88
+    %pi3 = const 136
+    %pi4 = const 144
+    %pi5 = const 24
+    %pi6 = const 40
+    %pi7 = const 128
+    %pi8 = const 64
+    %pi9 = const 168
+    %pi10 = const 192
+    %pi11 = const 32
+    %pi12 = const 120
+    %pi13 = const 184
+    %pi14 = const 152
+    %pi15 = const 104
+    %pi16 = const 96
+    %pi17 = const 16
+    %pi18 = const 160
+    %pi19 = const 112
+    %pi20 = const 176
+    %pi21 = const 72
+    %pi22 = const 48
+    %pi23 = const 8
+
+    buf.store.u64 %p_pi, %t0, %pi0
+    buf.store.u64 %p_pi, %t8, %pi1
+    buf.store.u64 %p_pi, %t16, %pi2
+    buf.store.u64 %p_pi, %t24, %pi3
+    buf.store.u64 %p_pi, %t32, %pi4
+    buf.store.u64 %p_pi, %t40, %pi5
+    buf.store.u64 %p_pi, %t48, %pi6
+    buf.store.u64 %p_pi, %t56, %pi7
+    buf.store.u64 %p_pi, %t64, %pi8
+    buf.store.u64 %p_pi, %t72, %pi9
+    buf.store.u64 %p_pi, %t80, %pi10
+    buf.store.u64 %p_pi, %t88, %pi11
+    buf.store.u64 %p_pi, %t96, %pi12
+    buf.store.u64 %p_pi, %t104, %pi13
+    buf.store.u64 %p_pi, %t112, %pi14
+    buf.store.u64 %p_pi, %t120, %pi15
+    buf.store.u64 %p_pi, %t128, %pi16
+    buf.store.u64 %p_pi, %t136, %pi17
+    buf.store.u64 %p_pi, %t144, %pi18
+    buf.store.u64 %p_pi, %t152, %pi19
+    buf.store.u64 %p_pi, %t160, %pi20
+    buf.store.u64 %p_pi, %t168, %pi21
+    buf.store.u64 %p_pi, %t176, %pi22
+    buf.store.u64 %p_pi, %t184, %pi23
+
+    %r0 = const 1
+    %r1 = const 3
+    %r2 = const 6
+    %r3 = const 10
+    %r4 = const 15
+    %r5 = const 21
+    %r6 = const 28
+    %r7 = const 36
+    %r8 = const 45
+    %r9 = const 55
+    %r10 = const 2
+    %r11 = const 14
+    %r12 = const 27
+    %r13 = const 41
+    %r14 = const 56
+    %r15 = const 8
+    %r16 = const 25
+    %r17 = const 43
+    %r18 = const 62
+    %r19 = const 18
+    %r20 = const 39
+    %r21 = const 61
+    %r22 = const 20
+    %r23 = const 44
+
+    buf.store.u64 %p_rot, %t0, %r0
+    buf.store.u64 %p_rot, %t8, %r1
+    buf.store.u64 %p_rot, %t16, %r2
+    buf.store.u64 %p_rot, %t24, %r3
+    buf.store.u64 %p_rot, %t32, %r4
+    buf.store.u64 %p_rot, %t40, %r5
+    buf.store.u64 %p_rot, %t48, %r6
+    buf.store.u64 %p_rot, %t56, %r7
+    buf.store.u64 %p_rot, %t64, %r8
+    buf.store.u64 %p_rot, %t72, %r9
+    buf.store.u64 %p_rot, %t80, %r10
+    buf.store.u64 %p_rot, %t88, %r11
+    buf.store.u64 %p_rot, %t96, %r12
+    buf.store.u64 %p_rot, %t104, %r13
+    buf.store.u64 %p_rot, %t112, %r14
+    buf.store.u64 %p_rot, %t120, %r15
+    buf.store.u64 %p_rot, %t128, %r16
+    buf.store.u64 %p_rot, %t136, %r17
+    buf.store.u64 %p_rot, %t144, %r18
+    buf.store.u64 %p_rot, %t152, %r19
+    buf.store.u64 %p_rot, %t160, %r20
+    buf.store.u64 %p_rot, %t168, %r21
+    buf.store.u64 %p_rot, %t176, %r22
+    buf.store.u64 %p_rot, %t184, %r23
+
+    // Two-pass multi-block SHAKE256_32 loop:
+    //   job = 0: compute Q = SHAKE256_32(I || q || D_MESG || C || msg), then run 34 OTS chains into hash_in[22..1110).
+    //   job = 1: compute Kc = SHAKE256_32(I || q || D_PBLC || z[0..33]), then run leaf + 5 Merkle internal nodes.
+    let mut %h_len = 0
+    for %job in 0..%c2 {
+      %is_job0 = i64.eq %job, %c0
+      if %is_job0 {
+        // Populate hash_in[0..54 + msg_len) for Q.
+        // [0..16): I = %io[8..24)
+        for %ii in 0..%c16 {
+          %src_i = i64.add %c8, %ii
+          %src_im = i64.and %src_i, %c63
+          %ib = buf.load.u8 %io, %src_im
+          %dst_im = i64.and %ii, %c63
+          buf.store.u8 %p_hin, %dst_im, %ib
+        }
+        // [16..20): u32be(q) = %p_sig[0..4)
+        for %qi in 0..%c4 {
+          %qm = i64.and %qi, %c63
+          %qb = buf.load.u8 %p_sig, %qm
+          %qd_r = i64.add %c16, %qi
+          %qd = i64.and %qd_r, %c63
+          buf.store.u8 %p_hin, %qd, %qb
+        }
+        // [20..22): D_MESG = 0x81 0x81
+        %o20 = const 20
+        %o21 = const 21
+        buf.store.u8 %p_hin, %o20, %d_mesg_b
+        buf.store.u8 %p_hin, %o21, %d_mesg_b
+        // [22..54): C = %p_sig[8..40)
+        for %ci in 0..%c32 {
+          %cs_r = i64.add %c8, %ci
+          %cs = i64.and %cs_r, %c63
+          %cb = buf.load.u8 %p_sig, %cs
+          %cd_r = i64.add %c22, %ci
+          %cd = i64.and %cd_r, %c63
+          buf.store.u8 %p_hin, %cd, %cb
+        }
+        // [54..54+msg_len): msg = %p_msg[0..msg_len)
+        for %mi in 0..%msg_len {
+          %ms = i64.and %mi, %c1023
+          %mb = buf.load.u8 %p_msg, %ms
+          %md_r = i64.add %c54, %mi
+          %md = i64.and %md_r, %c2047
+          buf.store.u8 %p_hin, %md, %mb
+        }
+        %h_len = i64.add %c54, %msg_len
+      } else {
+        // job == 1: z[0..33] are already in hash_in[22..1110); write header [0..22).
+        for %ii in 0..%c16 {
+          %src_i = i64.add %c8, %ii
+          %src_im = i64.and %src_i, %c63
+          %ib = buf.load.u8 %io, %src_im
+          %dst_im = i64.and %ii, %c63
+          buf.store.u8 %p_hin, %dst_im, %ib
+        }
+        for %qi in 0..%c4 {
+          %qm = i64.and %qi, %c63
+          %qb = buf.load.u8 %p_sig, %qm
+          %qd_r = i64.add %c16, %qi
+          %qd = i64.and %qd_r, %c63
+          buf.store.u8 %p_hin, %qd, %qb
+        }
+        %o20 = const 20
+        %o21 = const 21
+        buf.store.u8 %p_hin, %o20, %d_pblc_b
+        buf.store.u8 %p_hin, %o21, %d_pblc_b
+        %h_len = copy %c1110
+      }
+
+      // === SITE A: Multi-block SHAKE256_32(%p_hin[0..%h_len)) -> %ctx[0..32) ===
+      for %zi in 0..%c25 {
+        %zo_r = i64.shl %zi, %c3
+        %zo = i64.and %zo_r, %c255
+        buf.store.u64 %ctx, %zo, %c0
+      }
+      let mut %apos = 0
+      let mut %adone = 0
+      %c10_blk = const 10
+      for %ab in 0..%c10_blk {
+        %akeep = i64.eq %adone, %c0
+        if %akeep {
+          %arem = i64.sub %h_len, %apos
+          %afull = i64.ule %c136, %arem
+          if %afull {
+            for %bi in 0..%c136 {
+              %bm = i64.and %bi, %c255
+              %sr = i64.add %apos, %bi
+              %sm = i64.and %sr, %c2047
+              %sb = buf.load.u8 %ctx, %bm
+              %hb = buf.load.u8 %p_hin, %sm
+              %xb = i64.xor %sb, %hb
+              buf.store.u8 %ctx, %bm, %xb
+            }
+            %apos = i64.add %apos, %c136
+          } else {
+            for %bi in 0..%arem {
+              %bm = i64.and %bi, %c255
+              %sr = i64.add %apos, %bi
+              %sm = i64.and %sr, %c2047
+              %sb = buf.load.u8 %ctx, %bm
+              %hb = buf.load.u8 %p_hin, %sm
+              %xb = i64.xor %sb, %hb
+              buf.store.u8 %ctx, %bm, %xb
+            }
+            %rm = i64.and %arem, %c255
+            %sp = buf.load.u8 %ctx, %rm
+            %xp = i64.xor %sp, %pad_shake
+            buf.store.u8 %ctx, %rm, %xp
+            %se = buf.load.u8 %ctx, %c135
+            %xe = i64.xor %se, %pad_end
+            buf.store.u8 %ctx, %c135, %xe
+            %adone = copy %c1
+          }
+
+          // Keccak-f[1600] 24 rounds (Site A).
+          for %rnd in 0..%c24 {
+            for %x in 0..%c5 {
+              %xo = i64.shl %x, %c3
+              %xo0 = i64.and %xo, %c255
+              %xo1_r = i64.add %xo0, %c40
+              %xo1 = i64.and %xo1_r, %c255
+              %xo2_r = i64.add %xo0, %c80
+              %xo2 = i64.and %xo2_r, %c255
+              %xo3_r = i64.add %xo0, %c120
+              %xo3 = i64.and %xo3_r, %c255
+              %xo4_r = i64.add %xo0, %c160
+              %xo4 = i64.and %xo4_r, %c255
+              %a0 = buf.load.u64 %ctx, %xo0
+              %a1 = buf.load.u64 %ctx, %xo1
+              %a2 = buf.load.u64 %ctx, %xo2
+              %a3 = buf.load.u64 %ctx, %xo3
+              %a4 = buf.load.u64 %ctx, %xo4
+              %k01 = i64.xor %a0, %a1
+              %k23 = i64.xor %a2, %a3
+              %k03 = i64.xor %k01, %k23
+              %cx = i64.xor %k03, %a4
+              buf.store.u64 %p_c, %xo0, %cx
+            }
+            %cc0 = buf.load.u64 %p_c, %t0
+            %cc1 = buf.load.u64 %p_c, %t8
+            %cc2 = buf.load.u64 %p_c, %t16
+            %cc3 = buf.load.u64 %p_c, %t24
+            %cc4 = buf.load.u64 %p_c, %t32
+            %l1 = i64.shl %cc1, %c1
+            %r1s = i64.shr %cc1, %c63
+            %rot1 = i64.or %l1, %r1s
+            %dd0 = i64.xor %cc4, %rot1
+            %l2 = i64.shl %cc2, %c1
+            %r2s = i64.shr %cc2, %c63
+            %rot2 = i64.or %l2, %r2s
+            %dd1 = i64.xor %cc0, %rot2
+            %l3 = i64.shl %cc3, %c1
+            %r3s = i64.shr %cc3, %c63
+            %rot3 = i64.or %l3, %r3s
+            %dd2 = i64.xor %cc1, %rot3
+            %l4 = i64.shl %cc4, %c1
+            %r4s = i64.shr %cc4, %c63
+            %rot4 = i64.or %l4, %r4s
+            %dd3 = i64.xor %cc2, %rot4
+            %l0 = i64.shl %cc0, %c1
+            %r0s = i64.shr %cc0, %c63
+            %rot0 = i64.or %l0, %r0s
+            %dd4 = i64.xor %cc3, %rot0
+            buf.store.u64 %p_d, %t0, %dd0
+            buf.store.u64 %p_d, %t8, %dd1
+            buf.store.u64 %p_d, %t16, %dd2
+            buf.store.u64 %p_d, %t24, %dd3
+            buf.store.u64 %p_d, %t32, %dd4
+            for %y in 0..%c5 {
+              %y5 = i64.mul %y, %c40
+              for %x in 0..%c5 {
+                %xo = i64.shl %x, %c3
+                %xom = i64.and %xo, %c63
+                %dv = buf.load.u64 %p_d, %xom
+                %lo_r = i64.add %y5, %xo
+                %lo = i64.and %lo_r, %c255
+                %av = buf.load.u64 %ctx, %lo
+                %av2 = i64.xor %av, %dv
+                buf.store.u64 %ctx, %lo, %av2
+              }
+            }
+            let mut %cur = buf.load.u64 %ctx, %t8
+            for %step in 0..%c24 {
+              %so_r = i64.shl %step, %c3
+              %so = i64.and %so_r, %c255
+              %dst_r = buf.load.u64 %p_pi, %so
+              %dst = i64.and %dst_r, %c255
+              %rot = buf.load.u64 %p_rot, %so
+              %rsub = i64.sub %c64, %rot
+              %nxt = buf.load.u64 %ctx, %dst
+              %rl = i64.shl %cur, %rot
+              %rr = i64.shr %cur, %rsub
+              %rotv = i64.or %rl, %rr
+              buf.store.u64 %ctx, %dst, %rotv
+              %cur = copy %nxt
+            }
+            for %y in 0..%c5 {
+              %yb = i64.mul %y, %c40
+              %y0 = i64.and %yb, %c255
+              %y1_r = i64.add %yb, %t8
+              %y1 = i64.and %y1_r, %c255
+              %y2_r = i64.add %yb, %t16
+              %y2 = i64.and %y2_r, %c255
+              %y3_r = i64.add %yb, %t24
+              %y3 = i64.and %y3_r, %c255
+              %y4_r = i64.add %yb, %t32
+              %y4 = i64.and %y4_r, %c255
+              %v0 = buf.load.u64 %ctx, %y0
+              %v1 = buf.load.u64 %ctx, %y1
+              %v2 = buf.load.u64 %ctx, %y2
+              %v3 = buf.load.u64 %ctx, %y3
+              %v4 = buf.load.u64 %ctx, %y4
+              %n0 = i64.xor %v0, %all1
+              %n1 = i64.xor %v1, %all1
+              %n2 = i64.xor %v2, %all1
+              %n3 = i64.xor %v3, %all1
+              %n4 = i64.xor %v4, %all1
+              %c_0 = i64.and %n1, %v2
+              %w0 = i64.xor %v0, %c_0
+              %c_1 = i64.and %n2, %v3
+              %w1 = i64.xor %v1, %c_1
+              %c_2 = i64.and %n3, %v4
+              %w2 = i64.xor %v2, %c_2
+              %c_3 = i64.and %n4, %v0
+              %w3 = i64.xor %v3, %c_3
+              %c_4 = i64.and %n0, %v1
+              %w4 = i64.xor %v4, %c_4
+              buf.store.u64 %ctx, %y0, %w0
+              buf.store.u64 %ctx, %y1, %w1
+              buf.store.u64 %ctx, %y2, %w2
+              buf.store.u64 %ctx, %y3, %w3
+              buf.store.u64 %ctx, %y4, %w4
+            }
+            %ro_r = i64.shl %rnd, %c3
+            %ro = i64.and %ro_r, %c255
+            %rcon = buf.load.u64 %p_rc, %ro
+            %a0_cur = buf.load.u64 %ctx, %t0
+            %a0_new = i64.xor %a0_cur, %rcon
+            buf.store.u64 %ctx, %t0, %a0_new
+          }
+        } else {
+        }
+      }
+
+      if %is_job0 {
+        // Save Q[0..32) into %p_q[0..32) and compute Winternitz checksum Cksm(Q).
+        let mut %cksm = 0
+        for %qi in 0..%c32 {
+          %qm = i64.and %qi, %c63
+          %qb = buf.load.u8 %ctx, %qm
+          buf.store.u8 %p_q, %qm, %qb
+          %diff_b = i64.sub %c255, %qb
+          %cksm = i64.add %cksm, %diff_b
+        }
+        %ck_hi = i64.shr %cksm, %c8
+        %ck_hi_b = i64.and %ck_hi, %c255
+        %ck_lo_b = i64.and %cksm, %c255
+        %o32 = const 32
+        %o33 = const 33
+        buf.store.u8 %p_q, %o32, %ck_hi_b
+        buf.store.u8 %p_q, %o33, %ck_lo_b
+
+        // Pre-populate %p_sin[0..20) = I || u32be(q) for OTS chain hashes.
+        for %ii in 0..%c16 {
+          %src_i = i64.add %c8, %ii
+          %src_im = i64.and %src_i, %c63
+          %ib = buf.load.u8 %io, %src_im
+          %dst_im = i64.and %ii, %c63
+          buf.store.u8 %p_sin, %dst_im, %ib
+        }
+        for %qi in 0..%c4 {
+          %qm = i64.and %qi, %c63
+          %qb = buf.load.u8 %p_sig, %qm
+          %qd_r = i64.add %c16, %qi
+          %qd = i64.and %qd_r, %c63
+          buf.store.u8 %p_sin, %qd, %qb
+        }
+
+        // Run all 34 LM-OTS hash chains (w=8, p=34).
+        for %ci in 0..%c34 {
+          %cim = i64.and %ci, %c63
+          %a_val = buf.load.u8 %p_q, %cim
+
+          // Copy y[ci] from %p_sig[40 + ci*32 ..) into %p_tmp[0..32).
+          %ci32 = i64.shl %ci, %c5
+          %y_base = i64.add %c40, %ci32
+          for %bi in 0..%c32 {
+            %ys_r = i64.add %y_base, %bi
+            %ys = i64.and %ys_r, %c2047
+            %yb = buf.load.u8 %p_sig, %ys
+            %bm = i64.and %bi, %c63
+            buf.store.u8 %p_tmp, %bm, %yb
+          }
+
+          // Write u16be(ci) into %p_sin[20..22).
+          %o20 = const 20
+          %o21 = const 21
+          %o22 = const 22
+          %ci_hi = i64.shr %ci, %c8
+          %ci_lo = i64.and %ci, %c255
+          buf.store.u8 %p_sin, %o20, %ci_hi
+          buf.store.u8 %p_sin, %o21, %ci_lo
+
+          %n_steps = i64.sub %c255, %a_val
+          for %st in 0..%n_steps {
+            %j_val = i64.add %a_val, %st
+            %jb = i64.and %j_val, %c255
+            buf.store.u8 %p_sin, %o22, %jb
+
+            // Copy tmp[0..32) into %p_sin[23..55).
+            %c23 = const 23
+            for %bi in 0..%c32 {
+              %bm = i64.and %bi, %c63
+              %tb = buf.load.u8 %p_tmp, %bm
+              %sd_r = i64.add %c23, %bi
+              %sd = i64.and %sd_r, %c127
+              buf.store.u8 %p_sin, %sd, %tb
+            }
+
+            // === SITE B: Single-block SHAKE256_32(%p_sin[0..55)) -> %p_tmp[0..32) ===
+            for %zi in 0..%c25 {
+              %zo_r = i64.shl %zi, %c3
+              %zo = i64.and %zo_r, %c255
+              buf.store.u64 %ctx, %zo, %c0
+            }
+            for %bi in 0..%c55 {
+              %bm = i64.and %bi, %c127
+              %hb = buf.load.u8 %p_sin, %bm
+              buf.store.u8 %ctx, %bm, %hb
+            }
+            buf.store.u8 %ctx, %c55, %pad_shake
+            buf.store.u8 %ctx, %c135, %pad_end
+
+            for %rnd in 0..%c24 {
+              for %x in 0..%c5 {
+                %xo = i64.shl %x, %c3
+                %xo0 = i64.and %xo, %c255
+                %xo1_r = i64.add %xo0, %c40
+                %xo1 = i64.and %xo1_r, %c255
+                %xo2_r = i64.add %xo0, %c80
+                %xo2 = i64.and %xo2_r, %c255
+                %xo3_r = i64.add %xo0, %c120
+                %xo3 = i64.and %xo3_r, %c255
+                %xo4_r = i64.add %xo0, %c160
+                %xo4 = i64.and %xo4_r, %c255
+                %a0 = buf.load.u64 %ctx, %xo0
+                %a1 = buf.load.u64 %ctx, %xo1
+                %a2 = buf.load.u64 %ctx, %xo2
+                %a3 = buf.load.u64 %ctx, %xo3
+                %a4 = buf.load.u64 %ctx, %xo4
+                %k01 = i64.xor %a0, %a1
+                %k23 = i64.xor %a2, %a3
+                %k03 = i64.xor %k01, %k23
+                %cx = i64.xor %k03, %a4
+                buf.store.u64 %p_c, %xo0, %cx
+              }
+              %cc0 = buf.load.u64 %p_c, %t0
+              %cc1 = buf.load.u64 %p_c, %t8
+              %cc2 = buf.load.u64 %p_c, %t16
+              %cc3 = buf.load.u64 %p_c, %t24
+              %cc4 = buf.load.u64 %p_c, %t32
+              %l1 = i64.shl %cc1, %c1
+              %r1s = i64.shr %cc1, %c63
+              %rot1 = i64.or %l1, %r1s
+              %dd0 = i64.xor %cc4, %rot1
+              %l2 = i64.shl %cc2, %c1
+              %r2s = i64.shr %cc2, %c63
+              %rot2 = i64.or %l2, %r2s
+              %dd1 = i64.xor %cc0, %rot2
+              %l3 = i64.shl %cc3, %c1
+              %r3s = i64.shr %cc3, %c63
+              %rot3 = i64.or %l3, %r3s
+              %dd2 = i64.xor %cc1, %rot3
+              %l4 = i64.shl %cc4, %c1
+              %r4s = i64.shr %cc4, %c63
+              %rot4 = i64.or %l4, %r4s
+              %dd3 = i64.xor %cc2, %rot4
+              %l0 = i64.shl %cc0, %c1
+              %r0s = i64.shr %cc0, %c63
+              %rot0 = i64.or %l0, %r0s
+              %dd4 = i64.xor %cc3, %rot0
+              buf.store.u64 %p_d, %t0, %dd0
+              buf.store.u64 %p_d, %t8, %dd1
+              buf.store.u64 %p_d, %t16, %dd2
+              buf.store.u64 %p_d, %t24, %dd3
+              buf.store.u64 %p_d, %t32, %dd4
+              for %y in 0..%c5 {
+                %y5 = i64.mul %y, %c40
+                for %x in 0..%c5 {
+                  %xo = i64.shl %x, %c3
+                  %xom = i64.and %xo, %c63
+                  %dv = buf.load.u64 %p_d, %xom
+                  %lo_r = i64.add %y5, %xo
+                  %lo = i64.and %lo_r, %c255
+                  %av = buf.load.u64 %ctx, %lo
+                  %av2 = i64.xor %av, %dv
+                  buf.store.u64 %ctx, %lo, %av2
+                }
+              }
+              let mut %cur = buf.load.u64 %ctx, %t8
+              for %step in 0..%c24 {
+                %so_r = i64.shl %step, %c3
+                %so = i64.and %so_r, %c255
+                %dst_r = buf.load.u64 %p_pi, %so
+                %dst = i64.and %dst_r, %c255
+                %rot = buf.load.u64 %p_rot, %so
+                %rsub = i64.sub %c64, %rot
+                %nxt = buf.load.u64 %ctx, %dst
+                %rl = i64.shl %cur, %rot
+                %rr = i64.shr %cur, %rsub
+                %rotv = i64.or %rl, %rr
+                buf.store.u64 %ctx, %dst, %rotv
+                %cur = copy %nxt
+              }
+              for %y in 0..%c5 {
+                %yb = i64.mul %y, %c40
+                %y0 = i64.and %yb, %c255
+                %y1_r = i64.add %yb, %t8
+                %y1 = i64.and %y1_r, %c255
+                %y2_r = i64.add %yb, %t16
+                %y2 = i64.and %y2_r, %c255
+                %y3_r = i64.add %yb, %t24
+                %y3 = i64.and %y3_r, %c255
+                %y4_r = i64.add %yb, %t32
+                %y4 = i64.and %y4_r, %c255
+                %v0 = buf.load.u64 %ctx, %y0
+                %v1 = buf.load.u64 %ctx, %y1
+                %v2 = buf.load.u64 %ctx, %y2
+                %v3 = buf.load.u64 %ctx, %y3
+                %v4 = buf.load.u64 %ctx, %y4
+                %n0 = i64.xor %v0, %all1
+                %n1 = i64.xor %v1, %all1
+                %n2 = i64.xor %v2, %all1
+                %n3 = i64.xor %v3, %all1
+                %n4 = i64.xor %v4, %all1
+                %c_0 = i64.and %n1, %v2
+                %w0 = i64.xor %v0, %c_0
+                %c_1 = i64.and %n2, %v3
+                %w1 = i64.xor %v1, %c_1
+                %c_2 = i64.and %n3, %v4
+                %w2 = i64.xor %v2, %c_2
+                %c_3 = i64.and %n4, %v0
+                %w3 = i64.xor %v3, %c_3
+                %c_4 = i64.and %n0, %v1
+                %w4 = i64.xor %v4, %c_4
+                buf.store.u64 %ctx, %y0, %w0
+                buf.store.u64 %ctx, %y1, %w1
+                buf.store.u64 %ctx, %y2, %w2
+                buf.store.u64 %ctx, %y3, %w3
+                buf.store.u64 %ctx, %y4, %w4
+              }
+              %ro_r = i64.shl %rnd, %c3
+              %ro = i64.and %ro_r, %c255
+              %rcon = buf.load.u64 %p_rc, %ro
+              %a0_cur = buf.load.u64 %ctx, %t0
+              %a0_new = i64.xor %a0_cur, %rcon
+              buf.store.u64 %ctx, %t0, %a0_new
+            }
+
+            // Copy %ctx[0..32) -> %p_tmp[0..32).
+            for %wi in 0..%c4 {
+              %wo_r = i64.shl %wi, %c3
+              %wo = i64.and %wo_r, %c63
+              %wv = buf.load.u64 %ctx, %wo
+              buf.store.u64 %p_tmp, %wo, %wv
+            }
+          }
+
+          // Store final z[ci] = %p_tmp[0..32) into %p_hin[22 + ci*32 ..).
+          %z_base = i64.add %c22, %ci32
+          for %bi in 0..%c32 {
+            %bm = i64.and %bi, %c63
+            %zb = buf.load.u8 %p_tmp, %bm
+            %zd_r = i64.add %z_base, %bi
+            %zd = i64.and %zd_r, %c2047
+            buf.store.u8 %p_hin, %zd, %zb
+          }
+        }
+      } else {
+        // job == 1: %ctx[0..32) now holds Kc! Copy Kc -> %p_tmp[0..32).
+        for %wi in 0..%c4 {
+          %wo_r = i64.shl %wi, %c3
+          %wo = i64.and %wo_r, %c63
+          %wv = buf.load.u64 %ctx, %wo
+          buf.store.u64 %p_tmp, %wo, %wv
+        }
+
+        // Merkle tree climb: step 0 = leaf hash (54 B), steps 1..5 = internal node hashes (86 B).
+        let mut %node_num = i64.add %c32, %q_val
+        %c6_tree = const 6
+        for %tk in 0..%c6_tree {
+          %is_leaf = i64.eq %tk, %c0
+          let mut %sin_len = 86
+          if %is_leaf {
+            // [0..16): I already in %p_sin[0..16).
+            // [16..20): u32be(node_num)
+            %nn3 = i64.shr %node_num, %c24
+            %nn3b = i64.and %nn3, %c255
+            %nn2 = i64.shr %node_num, %c16
+            %nn2b = i64.and %nn2, %c255
+            %nn1 = i64.shr %node_num, %c8
+            %nn1b = i64.and %nn1, %c255
+            %nn0b = i64.and %node_num, %c255
+            %o16 = const 16
+            %o17 = const 17
+            %o18 = const 18
+            %o19 = const 19
+            %o20 = const 20
+            %o21 = const 21
+            buf.store.u8 %p_sin, %o16, %nn3b
+            buf.store.u8 %p_sin, %o17, %nn2b
+            buf.store.u8 %p_sin, %o18, %nn1b
+            buf.store.u8 %p_sin, %o19, %nn0b
+            buf.store.u8 %p_sin, %o20, %d_leaf_b
+            buf.store.u8 %p_sin, %o21, %d_leaf_b
+            // [22..54): Kc = %p_tmp[0..32)
+            for %bi in 0..%c32 {
+              %bm = i64.and %bi, %c63
+              %tb = buf.load.u8 %p_tmp, %bm
+              %sd_r = i64.add %c22, %bi
+              %sd = i64.and %sd_r, %c127
+              buf.store.u8 %p_sin, %sd, %tb
+            }
+            %sin_len = copy %c54
+          } else {
+            %is_odd = i64.and %node_num, %c1
+            %node_num = i64.shr %node_num, %c1
+            %nn3 = i64.shr %node_num, %c24
+            %nn3b = i64.and %nn3, %c255
+            %nn2 = i64.shr %node_num, %c16
+            %nn2b = i64.and %nn2, %c255
+            %nn1 = i64.shr %node_num, %c8
+            %nn1b = i64.and %nn1, %c255
+            %nn0b = i64.and %node_num, %c255
+            %o16 = const 16
+            %o17 = const 17
+            %o18 = const 18
+            %o19 = const 19
+            %o20 = const 20
+            %o21 = const 21
+            buf.store.u8 %p_sin, %o16, %nn3b
+            buf.store.u8 %p_sin, %o17, %nn2b
+            buf.store.u8 %p_sin, %o18, %nn1b
+            buf.store.u8 %p_sin, %o19, %nn0b
+            buf.store.u8 %p_sin, %o20, %d_intr_b
+            buf.store.u8 %p_sin, %o21, %d_intr_b
+
+            // path[tk - 1] is at %p_sig[1132 + (tk - 1)*32 ..)
+            %pk_idx = i64.sub %tk, %c1
+            %pk_off = i64.shl %pk_idx, %c5
+            %c1132 = const 1132
+            %path_base = i64.add %c1132, %pk_off
+
+            if %is_odd {
+              // [22..54) = path[k], [54..86) = tmp
+              for %bi in 0..%c32 {
+                %ps_r = i64.add %path_base, %bi
+                %ps = i64.and %ps_r, %c2047
+                %pb = buf.load.u8 %p_sig, %ps
+                %bm = i64.and %bi, %c63
+                %tb = buf.load.u8 %p_tmp, %bm
+                %d1_r = i64.add %c22, %bi
+                %d1 = i64.and %d1_r, %c127
+                %d2_r = i64.add %c54, %bi
+                %d2 = i64.and %d2_r, %c127
+                buf.store.u8 %p_sin, %d1, %pb
+                buf.store.u8 %p_sin, %d2, %tb
+              }
+            } else {
+              // [22..54) = tmp, [54..86) = path[k]
+              for %bi in 0..%c32 {
+                %ps_r = i64.add %path_base, %bi
+                %ps = i64.and %ps_r, %c2047
+                %pb = buf.load.u8 %p_sig, %ps
+                %bm = i64.and %bi, %c63
+                %tb = buf.load.u8 %p_tmp, %bm
+                %d1_r = i64.add %c22, %bi
+                %d1 = i64.and %d1_r, %c127
+                %d2_r = i64.add %c54, %bi
+                %d2 = i64.and %d2_r, %c127
+                buf.store.u8 %p_sin, %d1, %tb
+                buf.store.u8 %p_sin, %d2, %pb
+              }
+            }
+            %sin_len = copy %c86
+          }
+
+          // === SITE C: Single-block SHAKE256_32(%p_sin[0..%sin_len)) -> %p_tmp[0..32) ===
+          for %zi in 0..%c25 {
+            %zo_r = i64.shl %zi, %c3
+            %zo = i64.and %zo_r, %c255
+            buf.store.u64 %ctx, %zo, %c0
+          }
+          for %bi in 0..%sin_len {
+            %bm = i64.and %bi, %c127
+            %hb = buf.load.u8 %p_sin, %bm
+            buf.store.u8 %ctx, %bm, %hb
+          }
+          %slm = i64.and %sin_len, %c127
+          buf.store.u8 %ctx, %slm, %pad_shake
+          buf.store.u8 %ctx, %c135, %pad_end
+
+          for %rnd in 0..%c24 {
+            for %x in 0..%c5 {
+              %xo = i64.shl %x, %c3
+              %xo0 = i64.and %xo, %c255
+              %xo1_r = i64.add %xo0, %c40
+              %xo1 = i64.and %xo1_r, %c255
+              %xo2_r = i64.add %xo0, %c80
+              %xo2 = i64.and %xo2_r, %c255
+              %xo3_r = i64.add %xo0, %c120
+              %xo3 = i64.and %xo3_r, %c255
+              %xo4_r = i64.add %xo0, %c160
+              %xo4 = i64.and %xo4_r, %c255
+              %a0 = buf.load.u64 %ctx, %xo0
+              %a1 = buf.load.u64 %ctx, %xo1
+              %a2 = buf.load.u64 %ctx, %xo2
+              %a3 = buf.load.u64 %ctx, %xo3
+              %a4 = buf.load.u64 %ctx, %xo4
+              %k01 = i64.xor %a0, %a1
+              %k23 = i64.xor %a2, %a3
+              %k03 = i64.xor %k01, %k23
+              %cx = i64.xor %k03, %a4
+              buf.store.u64 %p_c, %xo0, %cx
+            }
+            %cc0 = buf.load.u64 %p_c, %t0
+            %cc1 = buf.load.u64 %p_c, %t8
+            %cc2 = buf.load.u64 %p_c, %t16
+            %cc3 = buf.load.u64 %p_c, %t24
+            %cc4 = buf.load.u64 %p_c, %t32
+            %l1 = i64.shl %cc1, %c1
+            %r1s = i64.shr %cc1, %c63
+            %rot1 = i64.or %l1, %r1s
+            %dd0 = i64.xor %cc4, %rot1
+            %l2 = i64.shl %cc2, %c1
+            %r2s = i64.shr %cc2, %c63
+            %rot2 = i64.or %l2, %r2s
+            %dd1 = i64.xor %cc0, %rot2
+            %l3 = i64.shl %cc3, %c1
+            %r3s = i64.shr %cc3, %c63
+            %rot3 = i64.or %l3, %r3s
+            %dd2 = i64.xor %cc1, %rot3
+            %l4 = i64.shl %cc4, %c1
+            %r4s = i64.shr %cc4, %c63
+            %rot4 = i64.or %l4, %r4s
+            %dd3 = i64.xor %cc2, %rot4
+            %l0 = i64.shl %cc0, %c1
+            %r0s = i64.shr %cc0, %c63
+            %rot0 = i64.or %l0, %r0s
+            %dd4 = i64.xor %cc3, %rot0
+            buf.store.u64 %p_d, %t0, %dd0
+            buf.store.u64 %p_d, %t8, %dd1
+            buf.store.u64 %p_d, %t16, %dd2
+            buf.store.u64 %p_d, %t24, %dd3
+            buf.store.u64 %p_d, %t32, %dd4
+            for %y in 0..%c5 {
+              %y5 = i64.mul %y, %c40
+              for %x in 0..%c5 {
+                %xo = i64.shl %x, %c3
+                %xom = i64.and %xo, %c63
+                %dv = buf.load.u64 %p_d, %xom
+                %lo_r = i64.add %y5, %xo
+                %lo = i64.and %lo_r, %c255
+                %av = buf.load.u64 %ctx, %lo
+                %av2 = i64.xor %av, %dv
+                buf.store.u64 %ctx, %lo, %av2
+              }
+            }
+            let mut %cur = buf.load.u64 %ctx, %t8
+            for %step in 0..%c24 {
+              %so_r = i64.shl %step, %c3
+              %so = i64.and %so_r, %c255
+              %dst_r = buf.load.u64 %p_pi, %so
+              %dst = i64.and %dst_r, %c255
+              %rot = buf.load.u64 %p_rot, %so
+              %rsub = i64.sub %c64, %rot
+              %nxt = buf.load.u64 %ctx, %dst
+              %rl = i64.shl %cur, %rot
+              %rr = i64.shr %cur, %rsub
+              %rotv = i64.or %rl, %rr
+              buf.store.u64 %ctx, %dst, %rotv
+              %cur = copy %nxt
+            }
+            for %y in 0..%c5 {
+              %yb = i64.mul %y, %c40
+              %y0 = i64.and %yb, %c255
+              %y1_r = i64.add %yb, %t8
+              %y1 = i64.and %y1_r, %c255
+              %y2_r = i64.add %yb, %t16
+              %y2 = i64.and %y2_r, %c255
+              %y3_r = i64.add %yb, %t24
+              %y3 = i64.and %y3_r, %c255
+              %y4_r = i64.add %yb, %t32
+              %y4 = i64.and %y4_r, %c255
+              %v0 = buf.load.u64 %ctx, %y0
+              %v1 = buf.load.u64 %ctx, %y1
+              %v2 = buf.load.u64 %ctx, %y2
+              %v3 = buf.load.u64 %ctx, %y3
+              %v4 = buf.load.u64 %ctx, %y4
+              %n0 = i64.xor %v0, %all1
+              %n1 = i64.xor %v1, %all1
+              %n2 = i64.xor %v2, %all1
+              %n3 = i64.xor %v3, %all1
+              %n4 = i64.xor %v4, %all1
+              %c_0 = i64.and %n1, %v2
+              %w0 = i64.xor %v0, %c_0
+              %c_1 = i64.and %n2, %v3
+              %w1 = i64.xor %v1, %c_1
+              %c_2 = i64.and %n3, %v4
+              %w2 = i64.xor %v2, %c_2
+              %c_3 = i64.and %n4, %v0
+              %w3 = i64.xor %v3, %c_3
+              %c_4 = i64.and %n0, %v1
+              %w4 = i64.xor %v4, %c_4
+              buf.store.u64 %ctx, %y0, %w0
+              buf.store.u64 %ctx, %y1, %w1
+              buf.store.u64 %ctx, %y2, %w2
+              buf.store.u64 %ctx, %y3, %w3
+              buf.store.u64 %ctx, %y4, %w4
+            }
+            %ro_r = i64.shl %rnd, %c3
+            %ro = i64.and %ro_r, %c255
+            %rcon = buf.load.u64 %p_rc, %ro
+            %a0_cur = buf.load.u64 %ctx, %t0
+            %a0_new = i64.xor %a0_cur, %rcon
+            buf.store.u64 %ctx, %t0, %a0_new
+          }
+
+          for %wi in 0..%c4 {
+            %wo_r = i64.shl %wi, %c3
+            %wo = i64.and %wo_r, %c63
+            %wv = buf.load.u64 %ctx, %wo
+            buf.store.u64 %p_tmp, %wo, %wv
+          }
+        }
+
+        // Constant-time 256-bit (32-byte) root comparison: %p_tmp[0..32) vs %io[24..56).
+        %tc0 = buf.load.u64 %p_tmp, %t0
+        %tc1 = buf.load.u64 %p_tmp, %t8
+        %tc2 = buf.load.u64 %p_tmp, %t16
+        %tc3 = buf.load.u64 %p_tmp, %t24
+
+        %ex0 = buf.load.u64 %io, %t24
+        %ex1 = buf.load.u64 %io, %t32
+        %ex2 = buf.load.u64 %io, %t40
+        %ex3 = buf.load.u64 %io, %t48
+
+        %x0 = i64.xor %tc0, %ex0
+        %x1 = i64.xor %tc1, %ex1
+        %x2 = i64.xor %tc2, %ex2
+        %x3 = i64.xor %tc3, %ex3
+        %d01 = i64.or %x0, %x1
+        %d23 = i64.or %x2, %x3
+        %diff = i64.or %d01, %d23
+
+        if %diff {
+          %rc = const -33
+        } else {
+          %rc = const 0
+        }
+      }
+    }
+  } else {
+  }
+
+  ret %rc
+}

@@ -1,0 +1,56 @@
+// NIST SP 800-208 / RFC 8554 LMS Constant-Time 256-Bit Merkle Root Verification Gate.
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` and certified
+// bit-for-bit down to exact loader-view machine bytes in `NoblePqcLmsSem.lean` via
+// `X86_64StoreWorldSem.validateStoreWorldLinked_sound` and `checkStoreWorldSafe_sound`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64
+//   %roots : writable 64 B
+//     [0..32)  computed 256-bit LMS Merkle root candidate Tc (4 x u64 LE)
+//     [32..64) expected 256-bit LMS public key root T[1]     (4 x u64 LE)
+//   %out   : writable 64 B
+//     [0..8)   authorization token word (preserved on root match; zeroed on mismatch)
+//   Returns:
+//      0  when Tc[0..32) == T[1][0..32)
+//    -33  when roots differ (fail-closed: zeroes %out[0..8))
+@pre writable_const 0 64
+@pre writable_const 1 64
+fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+
+  %tc0 = buf.load.u64 %roots, %c0
+  %tc1 = buf.load.u64 %roots, %c8
+  %tc2 = buf.load.u64 %roots, %c16
+  %tc3 = buf.load.u64 %roots, %c24
+
+  %ex0 = buf.load.u64 %roots, %c32
+  %ex1 = buf.load.u64 %roots, %c40
+  %ex2 = buf.load.u64 %roots, %c48
+  %ex3 = buf.load.u64 %roots, %c56
+
+  %x0 = i64.xor %tc0, %ex0
+  %x1 = i64.xor %tc1, %ex1
+  %x2 = i64.xor %tc2, %ex2
+  %x3 = i64.xor %tc3, %ex3
+
+  %d01 = i64.or %x0, %x1
+  %d23 = i64.or %x2, %x3
+  %diff = i64.or %d01, %d23
+
+  let mut %rc = 0
+  if %diff {
+    buf.store.u64 %out, %c0, %c0
+    %rc = const -33
+  } else {
+  }
+
+  ret %rc
+}
