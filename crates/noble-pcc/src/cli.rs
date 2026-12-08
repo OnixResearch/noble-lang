@@ -7,9 +7,19 @@ use std::path::PathBuf;
 
 use noble_ssa::ir::X86_64_TRIPLE;
 
+use crate::loader_image::{
+    verify_lms_signed_dossier_approval, UntrustedLmsDossierApproval,
+};
 use crate::pcc_elf::{
     parse_expected_olean_blake3_csv, run_prove_elf_btv, run_verify_elf_pcc, LeanTrustOptions,
     PccElfError, ProveElfBtvArgs, VerifyElfPccArgs, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR,
+};
+use crate::pqc_lms::{
+    decode_hex, verify_lms_signature, LmsPublicKey, LmsSignature,
+};
+use crate::release::check::decode_hex_32;
+use crate::release::receipt::{
+    verify_lms_signed_release_receipt, ReleasePolicy, UntrustedLmsSignedReceiptEnvelope,
 };
 use crate::pcc_leaf::{
     parse_expected_manifest_pin, parse_vaddr_dec_or_hex, run_verify_leaf_pcc,
@@ -475,6 +485,282 @@ pub fn parse_verify_release_profile_args(
         generation,
         trust,
     })
+}
+
+/// Fail-closed CLI error code for unknown or unexpected flags on strict-allowlist commands.
+pub const E_CLI_UNKNOWN_FLAG: &str = "E_CLI_UNKNOWN_FLAG";
+
+/// Supported envelope kinds for `noble-pcc verify-lms-envelope`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyLmsEnvelopeKind {
+    Approval,
+    Receipt,
+    Raw,
+}
+
+impl VerifyLmsEnvelopeKind {
+    pub fn parse_cli(raw: &str) -> Result<Self, PccElfError> {
+        match raw.trim() {
+            "approval" => Ok(Self::Approval),
+            "receipt" => Ok(Self::Receipt),
+            "raw" => Ok(Self::Raw),
+            other => Err(PccElfError::new(
+                "E_USAGE",
+                format!(
+                    "verify-lms-envelope: invalid --kind `{other}` (expected `approval`, `receipt`, or `raw`)"
+                ),
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::Receipt => "receipt",
+            Self::Raw => "raw",
+        }
+    }
+}
+
+/// Validated arguments for `noble-pcc verify-lms-envelope`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyLmsEnvelopeArgs {
+    pub kind: VerifyLmsEnvelopeKind,
+    pub input_path: PathBuf,
+    pub pubkey_hex: String,
+    pub expected_dossier_blake3: Option<String>,
+    pub expected_spec_id: Option<String>,
+    pub expected_contract_id: Option<String>,
+    pub expected_abi_id: Option<String>,
+    pub expected_artifact_blake3: Option<String>,
+    pub expected_claim_id: Option<String>,
+}
+
+/// Strictly parse `noble-pcc verify-lms-envelope` CLI flags with a closed allowlist.
+///
+/// Any unknown flag or unexpected positional argument fails closed with [`E_CLI_UNKNOWN_FLAG`].
+pub fn parse_verify_lms_envelope_args(rest: &[String]) -> Result<VerifyLmsEnvelopeArgs, PccElfError> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--kind",
+        "--input",
+        "--pubkey-hex",
+        "--expected-dossier-blake3",
+        "--expected-spec-id",
+        "--expected-contract-id",
+        "--expected-abi-id",
+        "--expected-artifact-blake3",
+        "--expected-claim-id",
+    ];
+
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let tok = rest[idx].as_str();
+        if VALUE_FLAGS.contains(&tok) {
+            if idx + 1 >= rest.len() {
+                return Err(PccElfError::new(
+                    "E_USAGE",
+                    format!("verify-lms-envelope: flag `{tok}` requires a value"),
+                ));
+            }
+            idx += 2;
+        } else {
+            return Err(PccElfError::new(
+                E_CLI_UNKNOWN_FLAG,
+                format!("verify-lms-envelope: unknown or unexpected argument `{tok}`"),
+            ));
+        }
+    }
+
+    let kind_raw = cli_arg_val_checked(rest, "--kind")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "verify-lms-envelope requires --kind <approval|receipt|raw> --input <JSON> --pubkey-hex <112_HEX>",
+        )
+    })?;
+    let kind = VerifyLmsEnvelopeKind::parse_cli(&kind_raw)?;
+    let input_path = PathBuf::from(cli_arg_val_checked(rest, "--input")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "verify-lms-envelope requires --input <JSON>",
+        )
+    })?);
+    let pubkey_hex = cli_arg_val_checked(rest, "--pubkey-hex")?.ok_or_else(|| {
+        PccElfError::new(
+            "E_USAGE",
+            "verify-lms-envelope requires --pubkey-hex <112_HEX>",
+        )
+    })?;
+    let expected_dossier_blake3 = cli_arg_val_checked(rest, "--expected-dossier-blake3")?;
+    let expected_spec_id = cli_arg_val_checked(rest, "--expected-spec-id")?;
+    let expected_contract_id = cli_arg_val_checked(rest, "--expected-contract-id")?;
+    let expected_abi_id = cli_arg_val_checked(rest, "--expected-abi-id")?;
+    let expected_artifact_blake3 = cli_arg_val_checked(rest, "--expected-artifact-blake3")?;
+    let expected_claim_id = cli_arg_val_checked(rest, "--expected-claim-id")?;
+
+    Ok(VerifyLmsEnvelopeArgs {
+        kind,
+        input_path,
+        pubkey_hex,
+        expected_dossier_blake3,
+        expected_spec_id,
+        expected_contract_id,
+        expected_abi_id,
+        expected_artifact_blake3,
+        expected_claim_id,
+    })
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UntrustedRawLmsEnvelope {
+    msg_hex: String,
+    sig_hex: String,
+}
+
+/// Execute `noble-pcc verify-lms-envelope` fail-closed.
+pub fn run_verify_lms_envelope(
+    args: &VerifyLmsEnvelopeArgs,
+) -> Result<serde_json::Value, PccElfError> {
+    let VerifyLmsEnvelopeArgs {
+        kind,
+        ref input_path,
+        ref pubkey_hex,
+        ref expected_dossier_blake3,
+        ref expected_spec_id,
+        ref expected_contract_id,
+        ref expected_abi_id,
+        ref expected_artifact_blake3,
+        ref expected_claim_id,
+    } = *args;
+
+    let pubkey = LmsPublicKey::from_hex(pubkey_hex)
+        .map_err(|e| PccElfError::new(e.code, e.message))?;
+    let raw_json = std::fs::read_to_string(input_path).map_err(|e| {
+        PccElfError::new(
+            "E_LMS_IO",
+            format!("failed reading LMS envelope `{}`: {e}", input_path.display()),
+        )
+    })?;
+
+    match kind {
+        VerifyLmsEnvelopeKind::Raw => {
+            let env: UntrustedRawLmsEnvelope = serde_json::from_str(&raw_json).map_err(|e| {
+                PccElfError::new(
+                    "E_LMS_JSON_PARSE",
+                    format!("invalid raw LMS envelope JSON: {e}"),
+                )
+            })?;
+            let msg = decode_hex(&env.msg_hex)
+                .map_err(|e| PccElfError::new(e.code, e.message))?;
+            let sig = LmsSignature::from_hex(&env.sig_hex)
+                .map_err(|e| PccElfError::new(e.code, e.message))?;
+            let verified = verify_lms_signature(&pubkey, &sig, &msg)
+                .map_err(|e| PccElfError::new(e.code, e.message))?;
+            Ok(serde_json::json!({
+                "status": "verified",
+                "verified": true,
+                "kind": kind.as_str(),
+                "lms_signature": verified,
+            }))
+        }
+        VerifyLmsEnvelopeKind::Approval => {
+            let approval: UntrustedLmsDossierApproval =
+                serde_json::from_str(&raw_json).map_err(|e| {
+                    PccElfError::new(
+                        "E_LMS_JSON_PARSE",
+                        format!("invalid LMS dossier approval JSON: {e}"),
+                    )
+                })?;
+            let expected_pins_supplied = expected_dossier_blake3.is_some()
+                || expected_spec_id.is_some()
+                || expected_contract_id.is_some()
+                || expected_abi_id.is_some();
+            let exp_dossier = decode_hex_32(
+                expected_dossier_blake3
+                    .as_deref()
+                    .unwrap_or(&approval.dossier_blake3),
+                "dossier_blake3",
+            )
+            .map_err(|e| PccElfError::new("E_LMS_BAD_HEX", e.message))?;
+            let exp_spec = decode_hex_32(
+                expected_spec_id.as_deref().unwrap_or(&approval.spec_id),
+                "spec_id",
+            )
+            .map_err(|e| PccElfError::new("E_LMS_BAD_HEX", e.message))?;
+            let exp_contract = decode_hex_32(
+                expected_contract_id
+                    .as_deref()
+                    .unwrap_or(&approval.contract_id),
+                "contract_id",
+            )
+            .map_err(|e| PccElfError::new("E_LMS_BAD_HEX", e.message))?;
+            let exp_abi = decode_hex_32(
+                expected_abi_id.as_deref().unwrap_or(&approval.abi_id),
+                "abi_id",
+            )
+            .map_err(|e| PccElfError::new("E_LMS_BAD_HEX", e.message))?;
+
+            let verified = verify_lms_signed_dossier_approval(
+                &approval,
+                &pubkey,
+                exp_dossier,
+                exp_spec,
+                exp_contract,
+                exp_abi,
+            )
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+            Ok(serde_json::json!({
+                "status": "verified",
+                "verified": true,
+                "kind": kind.as_str(),
+                "expected_pins_supplied": expected_pins_supplied,
+                "approval": verified,
+            }))
+        }
+        VerifyLmsEnvelopeKind::Receipt => {
+            let envelope: UntrustedLmsSignedReceiptEnvelope = serde_json::from_str(&raw_json)
+                .map_err(|e| {
+                    PccElfError::new(
+                        "E_LMS_JSON_PARSE",
+                        format!("invalid LMS receipt envelope JSON: {e}"),
+                    )
+                })?;
+            let expected_pins_supplied =
+                expected_artifact_blake3.is_some() || expected_claim_id.is_some();
+            let exp_artifact = decode_hex_32(
+                expected_artifact_blake3
+                    .as_deref()
+                    .unwrap_or(&envelope.receipt.artifact_blake3),
+                "artifact_blake3",
+            )
+            .map_err(|e| PccElfError::new("E_LMS_BAD_HEX", e.message))?;
+            let exp_claim = decode_hex_32(
+                expected_claim_id
+                    .as_deref()
+                    .unwrap_or(&envelope.receipt.claim_id),
+                "claim_id",
+            )
+            .map_err(|e| PccElfError::new("E_LMS_BAD_HEX", e.message))?;
+            let policy = ReleasePolicy::pinned_435();
+            let verified = verify_lms_signed_release_receipt(
+                &envelope,
+                &pubkey,
+                &policy,
+                exp_artifact,
+                exp_claim,
+            )
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+            Ok(serde_json::json!({
+                "status": "verified",
+                "verified": true,
+                "kind": kind.as_str(),
+                "live_replayed": verified.is_live_replayed(),
+                "offline_non_live_authentication": verified.is_offline_non_live_authentication(),
+                "expected_pins_supplied": expected_pins_supplied,
+                "receipt_signature": verified,
+            }))
+        }
+    }
 }
 
 /// Strictly parse `certify-sw-base` arguments (`--cache-dir <DIR>` required).
@@ -1777,6 +2063,47 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                             "passed": false,
                             "admitted": false,
                             "profile": pargs.profile.as_str(),
+                            "error_code": err.code,
+                            "error": err.message,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
+        "verify-lms-envelope" => {
+            let largs = match parse_verify_lms_envelope_args(rest) {
+                Ok(a) => a,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "error",
+                            "verified": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(2);
+                }
+            };
+            match run_verify_lms_envelope(&largs) {
+                Ok(summary) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary).unwrap_or_default()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "rejected",
+                            "verified": false,
+                            "kind": largs.kind.as_str(),
                             "error_code": err.code,
                             "error": err.message,
                         }))
@@ -3167,5 +3494,160 @@ mod tests {
         ]))
         .expect_err("--candidate-nvme-ssa on non-parametric profile MUST fail closed");
         assert_eq!(prof_cand_on_legacy.code, "E_USAGE");
+    }
+
+    #[test]
+    fn verify_lms_envelope_cli_strict_allowlist_and_end_to_end_verification() {
+        use crate::loader_image::{
+            LMS_DOSSIER_APPROVAL_SCHEMA, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+        };
+        use crate::pqc_lms::{
+            canonical_approval_signing_message, encode_hex, LmsKeypair, E_LMS_ROOT_MISMATCH,
+        };
+
+        let kp = LmsKeypair::from_seed_deterministic(
+            [0x11u8; 16],
+            *blake3::hash(b"cli-verify-lms-envelope-seed").as_bytes(),
+        );
+        let pk_hex = kp.public_key().to_hex();
+        assert_eq!(pk_hex.len(), 112);
+
+        // 1. Unknown flag -> E_CLI_UNKNOWN_FLAG
+        let unknown_err = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "raw",
+            "--input",
+            "env.json",
+            "--pubkey-hex",
+            &pk_hex,
+            "--bogus-flag",
+        ]))
+        .expect_err("unknown flag MUST fail closed with E_CLI_UNKNOWN_FLAG");
+        assert_eq!(unknown_err.code, E_CLI_UNKNOWN_FLAG);
+
+        // 2. Missing required flag -> E_USAGE
+        let missing_err = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "raw",
+            "--input",
+            "env.json",
+        ]))
+        .expect_err("missing --pubkey-hex MUST fail closed with E_USAGE");
+        assert_eq!(missing_err.code, "E_USAGE");
+
+        // 3. Invalid --kind -> E_USAGE
+        let bad_kind = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "bogus",
+            "--input",
+            "env.json",
+            "--pubkey-hex",
+            &pk_hex,
+        ]))
+        .expect_err("invalid --kind MUST fail closed with E_USAGE");
+        assert_eq!(bad_kind.code, "E_USAGE");
+
+        // 4. End-to-end --kind raw (valid + 1-bit tamper)
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-pcc-lms-cli-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let raw_msg = b"CNSA 2.0 CLI Raw LMS Payload";
+        let raw_sig = kp
+            .sign_lms_message_for_key(2, [0x22u8; 32], raw_msg)
+            .expect("sign raw");
+        let raw_path = tmp_dir.join("raw.json");
+        std::fs::write(
+            &raw_path,
+            serde_json::json!({
+                "msg_hex": encode_hex(raw_msg),
+                "sig_hex": raw_sig.to_hex(),
+            })
+            .to_string(),
+        )
+        .expect("write raw.json");
+
+        let parsed_raw = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "raw",
+            "--input",
+            raw_path.to_str().unwrap(),
+            "--pubkey-hex",
+            &pk_hex,
+        ]))
+        .expect("parse raw args");
+        let ok_raw = run_verify_lms_envelope(&parsed_raw).expect("valid raw MUST pass");
+        assert_eq!(ok_raw["verified"], serde_json::json!(true));
+        assert_eq!(ok_raw["kind"], serde_json::json!("raw"));
+
+        // Tamper 1 bit in raw msg -> E_LMS_ROOT_MISMATCH
+        let mut tampered_msg = raw_msg.to_vec();
+        tampered_msg[0] ^= 0x01;
+        let bad_raw_path = tmp_dir.join("raw_bad.json");
+        std::fs::write(
+            &bad_raw_path,
+            serde_json::json!({
+                "msg_hex": encode_hex(&tampered_msg),
+                "sig_hex": raw_sig.to_hex(),
+            })
+            .to_string(),
+        )
+        .expect("write raw_bad.json");
+        let mut bad_raw_args = parsed_raw.clone();
+        bad_raw_args.input_path = bad_raw_path.clone();
+        assert_eq!(
+            run_verify_lms_envelope(&bad_raw_args).unwrap_err().code,
+            E_LMS_ROOT_MISMATCH
+        );
+
+        // 5. End-to-end --kind approval (valid + tampered)
+        let dossier_b3 = *blake3::hash(b"cli-approval-dossier").as_bytes();
+        let spec_id = *blake3::hash(b"cli-approval-spec").as_bytes();
+        let contract_id = *blake3::hash(b"cli-approval-contract").as_bytes();
+        let abi_id = *blake3::hash(b"cli-approval-abi").as_bytes();
+        let app_msg = canonical_approval_signing_message(
+            &dossier_b3,
+            &spec_id,
+            &contract_id,
+            &abi_id,
+            "Britton",
+            "2026-12-08T02:26:00Z",
+        );
+        let app_sig = kp
+            .sign_lms_message_for_key(9, [0x44u8; 32], &app_msg)
+            .expect("sign approval");
+        let app_path = tmp_dir.join("approval.json");
+        std::fs::write(
+            &app_path,
+            serde_json::json!({
+                "schema": LMS_DOSSIER_APPROVAL_SCHEMA,
+                "dossier_blake3": blake3::Hash::from_bytes(dossier_b3).to_hex().to_string(),
+                "spec_id": blake3::Hash::from_bytes(spec_id).to_hex().to_string(),
+                "contract_id": blake3::Hash::from_bytes(contract_id).to_hex().to_string(),
+                "abi_id": blake3::Hash::from_bytes(abi_id).to_hex().to_string(),
+                "approved_by": "Britton",
+                "approved_at_utc": "2026-12-08T02:26:00Z",
+                "signature_kind": LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+                "lms_signature_hex": app_sig.to_hex(),
+            })
+            .to_string(),
+        )
+        .expect("write approval.json");
+        let app_args = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "approval",
+            "--input",
+            app_path.to_str().unwrap(),
+            "--pubkey-hex",
+            &pk_hex,
+        ]))
+        .expect("parse approval args");
+        let ok_app = run_verify_lms_envelope(&app_args).expect("valid approval MUST pass");
+        assert_eq!(ok_app["verified"], serde_json::json!(true));
+        assert_eq!(ok_app["kind"], serde_json::json!("approval"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

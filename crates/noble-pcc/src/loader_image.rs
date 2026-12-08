@@ -13,6 +13,8 @@ use std::fs;
 use std::marker::PhantomData;
 use std::path::Path;
 
+use serde::Serialize;
+
 use noble_pcc_core::elf64_loader::{
     ELF64_PHENTSIZE, ElfCoreError, PF_R, PF_W, PF_X, PtLoadEntry, find_containing_pt_load,
     parse_elf64_header, read_u32_le, read_u64_le, validate_pt_load_geometry,
@@ -28,6 +30,11 @@ use noble_pcc_core::pvh_pt_audit::{
 
 use crate::bridge_audit::{ComposedNvmeBridgeReceipt, RatchetVerdict};
 use crate::linkset::CertifiedRootGraph;
+use crate::pqc_lms::{
+    canonical_approval_signing_message, verify_lms_signature, LmsPublicKey, LmsSignature,
+    VerifiedLmsSignature,
+};
+pub use crate::pqc_lms::{UntrustedLmsDossierApproval, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND};
 use crate::release::check::{
     ReleaseEvidence, Subject, decode_hex_32, COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM,
     COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES,
@@ -299,6 +306,180 @@ impl VerifiedDossierApproval {
     pub fn signature_kind(&self) -> &str {
         &self.signature_kind
     }
+}
+
+/// Canonical schema tag for CNSA 2.0 LMS-signed detached spec dossier approvals.
+pub const LMS_DOSSIER_APPROVAL_SCHEMA: &str = "noble-spec-dossier-lms-approval/v1";
+
+/// Sealed, cryptographically verified CNSA 2.0 LMS detached dossier approval.
+///
+/// - Strictly PRIVATE fields; `Serialize` ONLY (**ZERO `Deserialize`**, **ZERO `Default`**).
+/// - Minted SOLELY by [`verify_lms_signed_dossier_approval`] after constant-time 256-bit
+///   SP 800-208 LMS Merkle root verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedLmsDossierApproval {
+    dossier_blake3: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    approved_by: String,
+    approved_at_utc: String,
+    signature_kind: String,
+    lms_signature: VerifiedLmsSignature,
+}
+
+impl VerifiedLmsDossierApproval {
+    pub fn dossier_blake3(&self) -> &str {
+        &self.dossier_blake3
+    }
+
+    pub fn spec_id(&self) -> &str {
+        &self.spec_id
+    }
+
+    pub fn contract_id(&self) -> &str {
+        &self.contract_id
+    }
+
+    pub fn abi_id(&self) -> &str {
+        &self.abi_id
+    }
+
+    pub fn approved_by(&self) -> &str {
+        &self.approved_by
+    }
+
+    pub fn approved_at_utc(&self) -> &str {
+        &self.approved_at_utc
+    }
+
+    pub fn signature_kind(&self) -> &str {
+        &self.signature_kind
+    }
+
+    pub fn lms_signature(&self) -> &VerifiedLmsSignature {
+        &self.lms_signature
+    }
+}
+
+/// Verify an [`UntrustedLmsDossierApproval`] against a validated [`LmsPublicKey`] and
+/// expected 4-layer dossier identity `(expected_dossier_blake3, expected_spec_id,
+/// expected_contract_id, expected_abi_id)`.
+///
+/// Exhaustively destructures every field with ZERO `..` wildcards; fails closed on any
+/// schema, `signature_kind`, digest, or cryptographic LMS mismatch.
+pub fn verify_lms_signed_dossier_approval(
+    approval: &UntrustedLmsDossierApproval,
+    pubkey: &LmsPublicKey,
+    expected_dossier_blake3: [u8; 32],
+    expected_spec_id: [u8; 32],
+    expected_contract_id: [u8; 32],
+    expected_abi_id: [u8; 32],
+) -> Result<VerifiedLmsDossierApproval, LoaderImageError> {
+    let UntrustedLmsDossierApproval {
+        ref schema,
+        ref dossier_blake3,
+        ref spec_id,
+        ref contract_id,
+        ref abi_id,
+        ref approved_by,
+        ref approved_at_utc,
+        ref signature_kind,
+        ref lms_signature_hex,
+    } = *approval;
+
+    if schema != LMS_DOSSIER_APPROVAL_SCHEMA {
+        return Err(LoaderImageError::new(
+            E_PROFILE_DOSSIER_APPROVAL_INVALID,
+            format!(
+                "unexpected LMS dossier approval schema `{schema}` (required `{LMS_DOSSIER_APPROVAL_SCHEMA}`)"
+            ),
+        ));
+    }
+    if signature_kind != LMS_DOSSIER_APPROVAL_SIGNATURE_KIND {
+        return Err(LoaderImageError::new(
+            E_PROFILE_DOSSIER_APPROVAL_INVALID,
+            format!(
+                "unexpected LMS dossier approval signature_kind `{signature_kind}` (required `{LMS_DOSSIER_APPROVAL_SIGNATURE_KIND}`)"
+            ),
+        ));
+    }
+    if approved_by.trim().is_empty() || approved_at_utc.trim().is_empty() {
+        return Err(LoaderImageError::new(
+            E_PROFILE_DOSSIER_APPROVAL_INVALID,
+            "LMS dossier approval requires non-empty approved_by and approved_at_utc",
+        ));
+    }
+
+    let parsed_dossier = decode_hex_32(dossier_blake3, "dossier_blake3")
+        .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+    let parsed_spec = decode_hex_32(spec_id, "spec_id")
+        .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+    let parsed_contract = decode_hex_32(contract_id, "contract_id")
+        .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+    let parsed_abi = decode_hex_32(abi_id, "abi_id")
+        .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+
+    if parsed_dossier != expected_dossier_blake3 {
+        return Err(LoaderImageError::new(
+            E_PROFILE_DOSSIER_APPROVAL_INVALID,
+            format!(
+                "LMS dossier approval dossier_blake3 `{dossier_blake3}` disagrees with expected `{}`",
+                blake3::Hash::from_bytes(expected_dossier_blake3).to_hex()
+            ),
+        ));
+    }
+    if parsed_spec != expected_spec_id {
+        return Err(LoaderImageError::new(
+            E_PROFILE_DOSSIER_APPROVAL_INVALID,
+            format!(
+                "LMS dossier approval spec_id `{spec_id}` disagrees with expected `{}`",
+                blake3::Hash::from_bytes(expected_spec_id).to_hex()
+            ),
+        ));
+    }
+    if parsed_contract != expected_contract_id {
+        return Err(LoaderImageError::new(
+            E_PROFILE_DOSSIER_APPROVAL_INVALID,
+            format!(
+                "LMS dossier approval contract_id `{contract_id}` disagrees with expected `{}`",
+                blake3::Hash::from_bytes(expected_contract_id).to_hex()
+            ),
+        ));
+    }
+    if parsed_abi != expected_abi_id {
+        return Err(LoaderImageError::new(
+            E_PROFILE_DOSSIER_APPROVAL_INVALID,
+            format!(
+                "LMS dossier approval abi_id `{abi_id}` disagrees with expected `{}`",
+                blake3::Hash::from_bytes(expected_abi_id).to_hex()
+            ),
+        ));
+    }
+
+    let sig = LmsSignature::from_hex(lms_signature_hex)
+        .map_err(|e| LoaderImageError::new(e.code, e.message))?;
+    let signing_msg = canonical_approval_signing_message(
+        &parsed_dossier,
+        &parsed_spec,
+        &parsed_contract,
+        &parsed_abi,
+        approved_by,
+        approved_at_utc,
+    );
+    let verified_sig = verify_lms_signature(pubkey, &sig, &signing_msg)
+        .map_err(|e| LoaderImageError::new(e.code, e.message))?;
+
+    Ok(VerifiedLmsDossierApproval {
+        dossier_blake3: blake3::Hash::from_bytes(parsed_dossier).to_hex().to_string(),
+        spec_id: blake3::Hash::from_bytes(parsed_spec).to_hex().to_string(),
+        contract_id: blake3::Hash::from_bytes(parsed_contract).to_hex().to_string(),
+        abi_id: blake3::Hash::from_bytes(parsed_abi).to_hex().to_string(),
+        approved_by: approved_by.clone(),
+        approved_at_utc: approved_at_utc.clone(),
+        signature_kind: signature_kind.clone(),
+        lms_signature: verified_sig,
+    })
 }
 
 /// Explicit physical memory address in guest/loader physical address space.
@@ -4711,5 +4892,123 @@ mod tests {
                 "tamper `{label}` returned unexpected error {err}"
             );
         }
+    }
+
+    #[test]
+    fn verify_lms_signed_dossier_approval_roundtrip_and_tamper_kills() {
+        use crate::pqc_lms::{
+            canonical_approval_signing_message, LmsKeypair, E_LMS_ROOT_MISMATCH,
+        };
+
+        let dossier_b3 = *blake3::hash(b"pqc-lms-cnsa2-dossier-bytes").as_bytes();
+        let spec_id = *blake3::hash(b"pqc-lms-cnsa2-spec-id").as_bytes();
+        let contract_id = *blake3::hash(b"pqc-lms-cnsa2-contract-id").as_bytes();
+        let abi_id = *blake3::hash(b"pqc-lms-cnsa2-abi-id").as_bytes();
+        let approved_by = "Britton";
+        let approved_at_utc = "2026-12-08T02:25:00Z";
+
+        let kp = LmsKeypair::from_seed_deterministic(
+            [0x33u8; 16],
+            *blake3::hash(b"lms-dossier-approval-kp-seed").as_bytes(),
+        );
+        let pubkey = kp.public_key();
+        let msg = canonical_approval_signing_message(
+            &dossier_b3,
+            &spec_id,
+            &contract_id,
+            &abi_id,
+            approved_by,
+            approved_at_utc,
+        );
+        let sig = kp
+            .sign_lms_message_for_key(5, [0x99u8; 32], &msg)
+            .expect("sign approval");
+
+        let approval = UntrustedLmsDossierApproval {
+            schema: LMS_DOSSIER_APPROVAL_SCHEMA.to_string(),
+            dossier_blake3: blake3::Hash::from_bytes(dossier_b3).to_hex().to_string(),
+            spec_id: blake3::Hash::from_bytes(spec_id).to_hex().to_string(),
+            contract_id: blake3::Hash::from_bytes(contract_id).to_hex().to_string(),
+            abi_id: blake3::Hash::from_bytes(abi_id).to_hex().to_string(),
+            approved_by: approved_by.to_string(),
+            approved_at_utc: approved_at_utc.to_string(),
+            signature_kind: LMS_DOSSIER_APPROVAL_SIGNATURE_KIND.to_string(),
+            lms_signature_hex: sig.to_hex(),
+        };
+
+        let verified = verify_lms_signed_dossier_approval(
+            &approval,
+            &pubkey,
+            dossier_b3,
+            spec_id,
+            contract_id,
+            abi_id,
+        )
+        .expect("valid LMS dossier approval MUST pass");
+        assert_eq!(verified.approved_by(), approved_by);
+        assert_eq!(verified.signature_kind(), LMS_DOSSIER_APPROVAL_SIGNATURE_KIND);
+        assert_eq!(verified.lms_signature().leaf_index_q(), 5);
+
+        // Tamper dossier_blake3, spec_id, contract_id, abi_id -> fail closed
+        let mut alt = dossier_b3;
+        alt[0] ^= 0x01;
+        assert_eq!(
+            verify_lms_signed_dossier_approval(&approval, &pubkey, alt, spec_id, contract_id, abi_id)
+                .unwrap_err()
+                .code,
+            E_PROFILE_DOSSIER_APPROVAL_INVALID
+        );
+        assert_eq!(
+            verify_lms_signed_dossier_approval(&approval, &pubkey, dossier_b3, alt, contract_id, abi_id)
+                .unwrap_err()
+                .code,
+            E_PROFILE_DOSSIER_APPROVAL_INVALID
+        );
+        assert_eq!(
+            verify_lms_signed_dossier_approval(&approval, &pubkey, dossier_b3, spec_id, alt, abi_id)
+                .unwrap_err()
+                .code,
+            E_PROFILE_DOSSIER_APPROVAL_INVALID
+        );
+        assert_eq!(
+            verify_lms_signed_dossier_approval(&approval, &pubkey, dossier_b3, spec_id, contract_id, alt)
+                .unwrap_err()
+                .code,
+            E_PROFILE_DOSSIER_APPROVAL_INVALID
+        );
+
+        // Tamper approved_by without re-signing -> fails closed with E_LMS_ROOT_MISMATCH
+        let mut bad_approver = approval.clone();
+        bad_approver.approved_by = "Mallory".to_string();
+        assert_eq!(
+            verify_lms_signed_dossier_approval(
+                &bad_approver,
+                &pubkey,
+                dossier_b3,
+                spec_id,
+                contract_id,
+                abi_id
+            )
+            .unwrap_err()
+            .code,
+            E_LMS_ROOT_MISMATCH
+        );
+
+        // Wrong signature_kind -> fails closed
+        let mut bad_kind = approval.clone();
+        bad_kind.signature_kind = STEP2_COMPOSED_AUTH_NVME_APPROVAL_SIGNATURE_KIND.to_string();
+        assert_eq!(
+            verify_lms_signed_dossier_approval(
+                &bad_kind,
+                &pubkey,
+                dossier_b3,
+                spec_id,
+                contract_id,
+                abi_id
+            )
+            .unwrap_err()
+            .code,
+            E_PROFILE_DOSSIER_APPROVAL_INVALID
+        );
     }
 }

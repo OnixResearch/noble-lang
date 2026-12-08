@@ -46,6 +46,7 @@ fn print_usage() {
            check-coverage-gate     Fail-closed CI monotonicity gate on absolute unverified_text_bytes\n\
            verify-static-pvh-entry Verify a strictly file-backed, W^X-compliant StaticPvh ELF64 RX range via LoaderImage<StaticPvh>\n\
            verify-release-profile  Verify a compiled-in R5 static PVH release profile (`r5-hw-nvme-connected` | `r5-hw-full` | `r5-hw-composed-authorized-nvme` | `r5-hw-authorized-nvme-submit` [--candidate-nvme-ssa <PATH>]) via Verus static PVH boot/PT audit, bridge/graph/ratchet gates & optional `--require-live-replay`\n\
+           verify-lms-envelope     Verify a CNSA 2.0 NIST SP 800-208 LMS (`LMS_SHAKE_M32_H5`) signed envelope (--kind <approval|receipt|raw> --input <JSON> --pubkey-hex <112_HEX>)\n\
            check-claim-registry    Evaluate closed ClaimRegistry release-kernel gates & emit deterministic AsciiDoc vault claim table\n\
            prove-elf-btv           Prove & embed scalar ELF64 BTV note\n\
            verify-mem-pcc          Verify memory/loop/SIMD ELF64 PCC certificate (+ nanoda_bin / leanchecker-paranoid)\n\

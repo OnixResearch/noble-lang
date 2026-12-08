@@ -16,6 +16,10 @@ use crate::pcc_elf::{
     PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
     PINNED_LEAN_435_BINARY_SHA256, PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256,
 };
+use crate::pqc_lms::{
+    canonical_receipt_signing_message, verify_lms_signature, LmsPublicKey, LmsSignature,
+    VerifiedLmsSignature, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+};
 
 use super::check::{decode_hex_32, ReleaseEvidence};
 use super::custody::{
@@ -548,5 +552,290 @@ impl UntrustedReceipt {
             con_ron_declarations_checked,
             receipt_blake3: receipt_blake3.clone(),
         })
+    }
+}
+
+/// Canonical schema tag for CNSA 2.0 LMS-signed offline release receipt envelopes.
+pub const LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA: &str = "noble-pcc-lms-signed-receipt-envelope/v1";
+
+/// Untrusted JSON wire envelope pairing an [`UntrustedReceipt`] with an SP 800-208
+/// `LMS_SHAKE_M32_H5` signature (`signature_kind = "lms_shake_m32_h5_cnsa2"`).
+///
+/// Strictly `#[serde(deny_unknown_fields)]`, zero `#[serde(default)]`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UntrustedLmsSignedReceiptEnvelope {
+    pub schema: String,
+    pub signature_kind: String,
+    pub receipt: UntrustedReceipt,
+    pub lms_signature_hex: String,
+}
+
+/// Type alias matching the canonical LMS-signed release receipt envelope name.
+pub type LmsSignedReleaseReceiptEnvelope = UntrustedLmsSignedReceiptEnvelope;
+
+/// Sealed offline cryptographic signature witness over a format-validated release receipt.
+///
+/// Explicitly **NON-LIVE / OFFLINE AUTHENTICATION**:
+/// - Strictly PRIVATE fields; `Serialize` ONLY (**ZERO `Deserialize`**, **ZERO `Default`**).
+/// - Orthogonal to [`ReleaseEvidence`] and [`ReleaseReceipt`]: structurally CANNOT convert
+///   to `ReleaseEvidence` or `ReleaseReceipt` and NEVER claims live Lean/nanoda/con-ron replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedLmsReceiptSignature {
+    offline_non_live_authentication: bool,
+    live_replayed: bool,
+    subject_kind: String,
+    trust_model: String,
+    receipt_blake3: String,
+    artifact_blake3: String,
+    claim_id: String,
+    signature_kind: String,
+    lms_signature: VerifiedLmsSignature,
+}
+
+impl VerifiedLmsReceiptSignature {
+    pub const fn is_live_replayed(&self) -> bool {
+        self.live_replayed
+    }
+
+    pub const fn is_offline_non_live_authentication(&self) -> bool {
+        self.offline_non_live_authentication
+    }
+
+    pub fn subject_kind(&self) -> &str {
+        &self.subject_kind
+    }
+
+    pub fn trust_model(&self) -> &str {
+        &self.trust_model
+    }
+
+    pub fn receipt_blake3(&self) -> &str {
+        &self.receipt_blake3
+    }
+
+    pub fn artifact_blake3(&self) -> &str {
+        &self.artifact_blake3
+    }
+
+    pub fn claim_id(&self) -> &str {
+        &self.claim_id
+    }
+
+    pub fn signature_kind(&self) -> &str {
+        &self.signature_kind
+    }
+
+    pub fn lms_signature(&self) -> &VerifiedLmsSignature {
+        &self.lms_signature
+    }
+}
+
+/// Fail-closed verification of an [`UntrustedLmsSignedReceiptEnvelope`]:
+/// 1. Validates envelope schema & `signature_kind == "lms_shake_m32_h5_cnsa2"`.
+/// 2. Runs [`UntrustedReceipt::revalidate_against`] to obtain [`FormatValidatedUnreplayed`].
+/// 3. Verifies the NIST SP 800-208 `LMS_SHAKE_M32_H5` signature over the canonical
+///    domain-separated `noble-lms-receipt/v1` message binding `(receipt_blake3,
+///    artifact_blake3, claim_id)`.
+///
+/// Exhaustively destructures every field with ZERO `..` wildcards.
+/// Returns [`VerifiedLmsReceiptSignature`] (strictly offline non-live authentication;
+/// NEVER converts to `ReleaseEvidence` or `ReleaseReceipt`).
+pub fn verify_lms_signed_release_receipt(
+    envelope: &UntrustedLmsSignedReceiptEnvelope,
+    pubkey: &LmsPublicKey,
+    policy: &ReleasePolicy,
+    expected_artifact_blake3: [u8; 32],
+    expected_claim_id: [u8; 32],
+) -> Result<VerifiedLmsReceiptSignature, ReleaseDenial> {
+    let UntrustedLmsSignedReceiptEnvelope {
+        ref schema,
+        ref signature_kind,
+        ref receipt,
+        ref lms_signature_hex,
+    } = *envelope;
+
+    if schema != LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA {
+        return Err(ReleaseDenial::new(
+            "E_LMS_RECEIPT_ENVELOPE_SCHEMA",
+            format!(
+                "unexpected LMS receipt envelope schema `{schema}` (required `{LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA}`)"
+            ),
+        ));
+    }
+    if signature_kind != LMS_DOSSIER_APPROVAL_SIGNATURE_KIND {
+        return Err(ReleaseDenial::new(
+            "E_LMS_RECEIPT_SIGNATURE_KIND",
+            format!(
+                "unexpected LMS receipt signature_kind `{signature_kind}` (required `{LMS_DOSSIER_APPROVAL_SIGNATURE_KIND}`)"
+            ),
+        ));
+    }
+
+    let validated =
+        receipt.revalidate_against(policy, expected_artifact_blake3, expected_claim_id)?;
+    let receipt_b3 = decode_hex_32(validated.receipt_blake3(), "receipt_blake3")?;
+    let sig = LmsSignature::from_hex(lms_signature_hex)
+        .map_err(|e| ReleaseDenial::new(e.code, e.message))?;
+    let signing_msg = canonical_receipt_signing_message(
+        &receipt_b3,
+        validated.artifact_blake3(),
+        validated.claim_id(),
+    );
+    let verified_sig = verify_lms_signature(pubkey, &sig, &signing_msg)
+        .map_err(|e| ReleaseDenial::new(e.code, e.message))?;
+
+    Ok(VerifiedLmsReceiptSignature {
+        offline_non_live_authentication: true,
+        live_replayed: false,
+        subject_kind: validated.subject_kind().to_string(),
+        trust_model: validated.trust_model().to_string(),
+        receipt_blake3: validated.receipt_blake3().to_string(),
+        artifact_blake3: validated.artifact_blake3_hex(),
+        claim_id: validated.claim_id_hex(),
+        signature_kind: signature_kind.clone(),
+        lms_signature: verified_sig,
+    })
+}
+
+#[cfg(test)]
+mod lms_receipt_tests {
+    use super::*;
+    use crate::pqc_lms::{
+        LmsKeypair, E_LMS_OOB_LEAF, E_LMS_ROOT_MISMATCH, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+    };
+
+    fn sample_untrusted_receipt(artifact: [u8; 32], claim: [u8; 32]) -> UntrustedReceipt {
+        let policy = ReleasePolicy::pinned_435();
+        let artifact_hex = hex32(&artifact);
+        let claim_hex = hex32(&claim);
+        let source_hex = hex32(blake3::hash(b"lms-receipt-test-source").as_bytes());
+        let base_hex = hex32(blake3::hash(b"lms-receipt-test-base").as_bytes());
+        let export_hex = hex32(blake3::hash(b"lms-receipt-test-export").as_bytes());
+        let axioms = vec!["propext".to_string(), "Quot.sound".to_string()];
+        let receipt_blake3 = compute_receipt_blake3(ReceiptDigestInput {
+            schema: RELEASE_RECEIPT_SCHEMA,
+            subject_kind: "store_world",
+            trust_model: &policy.expected_trust_model,
+            artifact_blake3: &artifact_hex,
+            claim_id: &claim_hex,
+            source_closure_blake3: &source_hex,
+            base_closure_blake3: &base_hex,
+            export_blake3: &export_hex,
+            lean_binary_sha256: &policy.expected_lean_binary_sha256,
+            libleanshared_sha256: &policy.expected_libleanshared_sha256,
+            leanexport_sha256: &policy.expected_leanexport_sha256,
+            nanoda_sha256: &policy.expected_nanoda_sha256,
+            nanoda_stack_size_bytes: policy.required_nanoda_stack_size_bytes,
+            con_ron_sha256: &policy.expected_con_ron_sha256,
+            con_ron_declarations_checked: 42,
+            leanchecker_paranoid_sha256: &policy.expected_leanchecker_paranoid_sha256,
+            axioms: &axioms,
+        });
+        UntrustedReceipt {
+            schema: RELEASE_RECEIPT_SCHEMA.to_string(),
+            subject_kind: "store_world".to_string(),
+            trust_model: policy.expected_trust_model,
+            artifact_blake3: artifact_hex,
+            claim_id: claim_hex,
+            source_closure_blake3: source_hex,
+            base_closure_blake3: base_hex,
+            export_blake3: export_hex,
+            lean_binary_sha256: policy.expected_lean_binary_sha256,
+            libleanshared_sha256: policy.expected_libleanshared_sha256,
+            leanexport_sha256: policy.expected_leanexport_sha256,
+            nanoda_sha256: policy.expected_nanoda_sha256,
+            nanoda_stack_size_bytes: policy.required_nanoda_stack_size_bytes,
+            con_ron_sha256: policy.expected_con_ron_sha256,
+            con_ron_declarations_checked: 42,
+            leanchecker_paranoid_sha256: policy.expected_leanchecker_paranoid_sha256,
+            axioms,
+            receipt_blake3,
+        }
+    }
+
+    #[test]
+    fn verify_lms_signed_release_receipt_roundtrip_and_tamper_kills() {
+        let policy = ReleasePolicy::pinned_435();
+        let artifact = *blake3::hash(b"lms-signed-artifact-v1").as_bytes();
+        let claim = *blake3::hash(b"lms-signed-claim-v1").as_bytes();
+        let receipt = sample_untrusted_receipt(artifact, claim);
+        let receipt_b3 = decode_hex_32(&receipt.receipt_blake3, "receipt_blake3").unwrap();
+
+        let kp = LmsKeypair::from_seed_deterministic(
+            [0x55u8; 16],
+            *blake3::hash(b"lms-receipt-kp-seed").as_bytes(),
+        );
+        let pubkey = kp.public_key();
+        let msg = canonical_receipt_signing_message(&receipt_b3, &artifact, &claim);
+        let sig = kp
+            .sign_lms_message_for_key(3, [0x77u8; 32], &msg)
+            .expect("sign receipt");
+
+        let envelope = UntrustedLmsSignedReceiptEnvelope {
+            schema: LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA.to_string(),
+            signature_kind: LMS_DOSSIER_APPROVAL_SIGNATURE_KIND.to_string(),
+            receipt: receipt.clone(),
+            lms_signature_hex: sig.to_hex(),
+        };
+
+        let verified =
+            verify_lms_signed_release_receipt(&envelope, &pubkey, &policy, artifact, claim)
+                .expect("valid LMS-signed receipt envelope MUST pass");
+        assert!(!verified.is_live_replayed());
+        assert!(verified.is_offline_non_live_authentication());
+        assert_eq!(verified.receipt_blake3(), receipt.receipt_blake3);
+        assert_eq!(verified.lms_signature().leaf_index_q(), 3);
+
+        // Tamper receipt_blake3 -> fails closed in revalidate_against
+        let mut bad_rb3 = envelope.clone();
+        bad_rb3.receipt.receipt_blake3 = hex32(blake3::hash(b"forged-receipt-b3").as_bytes());
+        let err = verify_lms_signed_release_receipt(&bad_rb3, &pubkey, &policy, artifact, claim)
+            .unwrap_err();
+        assert_eq!(err.code, "E_RELEASE_RECEIPT_TAMPERED");
+
+        // Re-hash a tampered receipt without re-signing -> fails closed with E_LMS_ROOT_MISMATCH
+        let mut tampered_artifact = artifact;
+        tampered_artifact[0] ^= 0x01;
+        let forged_receipt = sample_untrusted_receipt(tampered_artifact, claim);
+        let forged_env = UntrustedLmsSignedReceiptEnvelope {
+            schema: LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA.to_string(),
+            signature_kind: LMS_DOSSIER_APPROVAL_SIGNATURE_KIND.to_string(),
+            receipt: forged_receipt,
+            lms_signature_hex: sig.to_hex(),
+        };
+        let err = verify_lms_signed_release_receipt(
+            &forged_env,
+            &pubkey,
+            &policy,
+            tampered_artifact,
+            claim,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, E_LMS_ROOT_MISMATCH);
+
+        // Wrong pubkey -> fails closed with E_LMS_ROOT_MISMATCH
+        let wrong_kp = LmsKeypair::from_seed_deterministic(
+            [0x55u8; 16],
+            *blake3::hash(b"wrong-receipt-kp-seed").as_bytes(),
+        );
+        let err = verify_lms_signed_release_receipt(
+            &envelope,
+            &wrong_kp.public_key(),
+            &policy,
+            artifact,
+            claim,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, E_LMS_ROOT_MISMATCH);
+
+        // OOB leaf q = 32 -> fails closed with E_LMS_OOB_LEAF
+        let mut bad_q_bytes = sig.to_bytes();
+        bad_q_bytes[0..4].copy_from_slice(&32u32.to_be_bytes());
+        let mut bad_q_env = envelope.clone();
+        bad_q_env.lms_signature_hex = crate::pqc_lms::encode_hex(&bad_q_bytes);
+        let err = verify_lms_signed_release_receipt(&bad_q_env, &pubkey, &policy, artifact, claim)
+            .unwrap_err();
+        assert_eq!(err.code, E_LMS_OOB_LEAF);
     }
 }
