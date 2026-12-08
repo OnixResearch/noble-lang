@@ -133,6 +133,7 @@ required_files = [
     "verification/gpu-lower/proofs/NobleRfc8439Sem.lean",
     "verification/gpu-lower/proofs/NoblePqcLmsSem.lean",
     "verification/gpu-lower/proofs/NobleMlKem1024Sem.lean",
+    "verification/gpu-lower/proofs/NobleMlDsa87Sem.lean",
 ]
 hits = []
 for lf in required_files:

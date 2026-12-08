@@ -42,7 +42,36 @@ Responding to the December 2026 NSA Cybersecurity Advisory (*Immediate Actions t
   ** Triple-kernel verified: `nanoda_bin` strict 8 MiB (`5,371` decls, `0` errors), `con-ron --verified --jobs=1` (`4,889` decls), `leanchecker-paranoid --fresh` (exit `0`), axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`.
 * **Live AMD Zen 5 `PROT_NONE` + Poisoned-Stack Silicon Parity:** **`6,206` live calls** across both SW & regalloc `.so` binaries for all 3 kernels (NTT→MultiplyNTTs→INTT vs schoolbook negacyclic, Barrett/Montgomery, Compress/Decompress, ByteEncode/Decode_12 + `200` `≥ 3329` negative controls, CBD_2, CT select): `0` mismatches, `0` SIGSEGV, `0` ABI clobbers.
 
-== 4. Honest Remaining Boundaries & Upstream Friction Audit
+== 4. Wave 2 — NIST FIPS 204 ML-DSA-87 (`631160e2`) & Trusted `noble-pcc` SP 800-208 LMS Signing (`add8304f`)
 
-* **Standalone crypto modules vs wired release admission:** Both `NoblePqcLmsSem.lean` (`700 B` `lms_ct_root_eq`) and `NobleMlKem1024Sem.lean` (`922 B` `mlkem1024_ct_select`) certify exact x86-64 machine bytes for their constant-time decision gates as standalone Lean modules (not yet wired into `noble-pcc`'s shipping `ReleaseChecker::certify` or PVH unikernel boot). Full machine-byte refinement of the multi-loop `keccak_f1600.nssa` / `lms_verify.nssa` / `mlkem1024_ntt.nssa` / `mlkem1024_poly.nssa` kernels is currently backed by `11,496` live Zen 5 `PROT_NONE` silicon calls and queued for loop-refined `StoreWorld` PCC + full FIPS 204 ML-DSA-87 + CNSA 2.0 `r5-hw` LMS boot-receipt signing in Wave 2.
+=== 4.1 Track 3 — NIST FIPS 204 ML-DSA-87 Security Category 5 (`631160e2`)
+
+* **Pure `.nssa` Kernels (`kernels/crypto/`, zero Clang/LLVM):**
+  ** `ml_dsa87_ntt.nssa` (`ssa_blake3 = 5fd3ed0e...`): `6,390 B` SW (`1,688 B` stack) → `2,214 B` regalloc (`192 B` stack, `-65.4%`); FIPS 204 Alg 41 NTT, Alg 42 INTT (`256^-1 = 8347681`), Alg 45 `MultiplyNTT`, unsigned Montgomery/Barrett mod `q = 8380417`, self-contained `BitRev8` `ζ = 1753` table.
+  ** `ml_dsa87_poly.nssa` (`ssa_blake3 = 856bab45...`): `4,877 B` SW (`1,192 B` stack) → `1,461 B` regalloc (`112 B` stack, `-70.0%`); FIPS 204 Algs 35–40 (`Power2Round` `d = 13`, division-free `Decompose` with `r - r0 == q - 1` wraparound, `HighBits`, `LowBits`, `MakeHint`, `UseHint`, `||z||_inf < 524168`, `sum(h) <= 75`).
+  ** `ml_dsa87_verify_gate.nssa` (`ssa_blake3 = 2da0694e...`): `1,536 B` SW (`520 B` stack) → `299 B` regalloc (`80 B` stack, `-80.5%`); branchless constant-time final verification gate (`||z||_inf < 524168`, `hint_cnt <= 75`, 64-byte `c_tilde == c_tilde'` 8×u64 XOR-OR; returns `0` / `-55` fail-closed).
+* **Frozen 4-Layer Spec Dossier (`tools/noble-spec-dossier/dossiers/pqc-mldsa87-cnsa2.v1.json`, `--check-only` PASS):**
+  ** `dossier_blake3 = 26ba0daf828821065e3be23621dc426317c70c5af5d23333cdcb360ae24e2715`
+  ** `spec_id = 25acbaf51f254f4f0079e5117f44f30c2b662aaa31b048211fe944eb41ecc9ae`
+  ** `contract_id = 92c9f8ca8ffc24100772b7c2860bfc691f2b1c48a07a0ed1d7a0307de27911c9`
+  ** `abi_id = a187d73986c3cb94c62ca825ccf77e122672d77d08a667fc463eaa98856212de`
+  ** Dual-spec (NTT/division-free vs schoolbook negacyclic `Z_8380417[X]/(X^256+1)`): **`523/523`** cases PASS; Mutation kill rate: **`1.0` (`10/10` mutants killed)**.
+* **Triple-Kernel Lean 4.35 Proof (`verification/gpu-lower/proofs/NobleMlDsa87Sem.lean`):**
+  ** `23` exported theorems (`q_eq_mersenne_form`, `zeta_256_eq_neg_one`, `inv256_mul_256_mod_q`, `montReduce_{lt_q,mod_eq}`, `barrettReduce_{lt_q,mod_eq}`, `nttButterfly_stage1_inv`, `power2Round_{reconstruct,r0_bounds}`, `decomposeFast_eq_exact`, `decompose_wrap_q_minus_1`, `decompose_{bounds,reconstruct}`, `makeHint_useHint_exact`, `ctChallengeEq_iff_eq`, `verifyGate_{accept_iff,rejects_norm_or_hint_or_ctilde_tamper}`, plus zero-gap `1,536 B` machine-code certification `mlDsa87VerifyGate_x86_bytes_sound` + `mlDsa87VerifyGate_non_vacuous`).
+  ** Triple-kernel verified: `nanoda_bin` strict 8 MiB (`5,439` decls, `0` errors), `con-ron --verified --jobs=1` (`4,957` decls), `leanchecker-paranoid --fresh` (exit `0`), axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`.
+* **Live AMD Zen 5 `PROT_NONE` + Poisoned-Stack Silicon Parity:** **`6,164` live calls** across all 6 `.so` binaries (SW + regalloc for all 3 kernels): `0` mismatches, `0` SIGSEGV, `0` ABI clobbers.
+
+=== 4.2 Track 4 — Cryptographic SP 800-208 LMS Verification Wired Into Trusted `noble-pcc` (`add8304f`)
+
+* **`crates/noble-pcc/src/pqc_lms.rs`:** Pure `#![forbid(unsafe_code)]`, zero-new-dependency Rust FIPS 202 Keccak-f[1600]/SHAKE256 + NIST SP 800-208 `LMS_SHAKE_M32_H5` (`0x0000000f`) + `LMOTS_SHAKE_N32_W8` (`0x0000000c`) verifier matching `NoblePqcLmsSem.lean` and `pqc-lms-cnsa2.v1.json` bit-for-bit (`0` `#[allow(...)]`, `0` `..` struct wildcards, private-constructor `LmsPublicKey` / `LmsSignature` / `VerifiedLmsSignature` with zero `Deserialize` on verified witnesses, constant-time XOR-OR 256-bit root check).
+* **Detached Dossier Approvals & Offline Signed Release Receipts (`loader_image.rs`, `release/receipt.rs`, `cli.rs`, `main.rs`):**
+  ** `verify_lms_signed_dossier_approval` -> `VerifiedLmsDossierApproval` (`signature_kind = "lms_shake_m32_h5_cnsa2"`, domain `noble-lms-approval/v1`, zero `Deserialize`, preserving backwards-compatible Step 2/3 pinned detached approval tests).
+  ** `verify_lms_signed_release_receipt` -> `VerifiedLmsReceiptSignature` (`domain = noble-lms-receipt/v1`, explicitly `live_replayed = false` / `offline_non_live_authentication = true`, strictly orthogonal to `ReleaseEvidence`).
+  ** Strict-allowlist CLI subcommand: `noble-pcc verify-lms-envelope --kind <approval|receipt|raw> --input <JSON> --pubkey-hex <112_HEX>` (`--bogus-flag` -> `E_CLI_UNKNOWN_FLAG`).
+  ** Verified via `cargo test --locked -p noble-pcc` (`419 passed, 0 failed`), `cargo clippy --locked --workspace --all-targets -- -D warnings` (`0` warnings), and `./scripts/check-tcb-hygiene.sh` (`9/9` PASS).
+
+== 5. Honest Remaining Boundaries & Upstream Friction Audit
+
+* **Standalone crypto modules vs wired release admission:** `NoblePqcLmsSem.lean` (`700 B` `lms_ct_root_eq`), `NobleMlKem1024Sem.lean` (`922 B` `mlkem1024_ct_select`), and `NobleMlDsa87Sem.lean` (`1,536 B` `ml_dsa87_verify_gate`) certify exact x86-64 machine bytes for their constant-time decision gates as standalone Lean modules; full machine-byte refinement of the multi-loop Keccak/LMS/NTT/poly kernels is currently backed by **`17,660` live Zen 5 `PROT_NONE` silicon calls** (`5,290` + `6,206` + `6,164`) and queued for loop-refined `StoreWorld` PCC.
+* **LMS approvals in `noble-pcc`:** Cryptographic `lms_shake_m32_h5_cnsa2` verification is now live in `noble-pcc` (`loader_image.rs`, `release/receipt.rs`, `verify-lms-envelope`), while legacy Step 2/3 `r5-composed-auth-nvme.v1.approval.json` retains its backwards-compatible pinned `detached_repository_approval_record_no_external_pk_key` until rotated to an external LMS root key.
 * **Upstream Friction:** `onixresearch/mneme-core`: pre-upgrade `document import` idempotency-key replay fails after command-schema evolution -> blocked by active Kiln fence `4446`.
