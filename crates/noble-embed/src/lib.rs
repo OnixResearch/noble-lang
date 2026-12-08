@@ -2,31 +2,38 @@
 //! `noble-embed` — `inlean`-Inspired Hash-Addressed Rust Consumer Boundary Crate.
 //!
 //! Binds foreign Rust call sites strictly to content-addressed 4-layer behavioral identity
-//! (`contract_id`, `abi_id`, `artifact_blake3`, and optional SP 800-208 `LMS_SHAKE_M32_H5`
-//! public key), never trusting human filenames or C symbol names as identity.
+//! (`contract_id`, `abi_id`, `artifact_blake3`, and REQUIRED caller-pinned NIST SP 800-208
+//! `LMS_SHAKE_M32_H5` public key), never trusting human filenames, C symbol names, or
+//! self-asserted manifest keys as identity.
 //!
 //! Security & TCB Invariants:
 //! - `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..` struct wildcards in digest,
 //!   binding, serialization-check, or admission functions.
+//! - Strict JSON parsing rejects duplicate keys at ANY nesting level (`E_EMBED_DUPLICATE_JSON_KEY`),
+//!   unknown fields (`#[serde(deny_unknown_fields)]`), and `#[serde(default)]` on security fields.
 //! - [`VerifiedContractBinding`] has strictly PRIVATE fields, `Serialize` ONLY (**ZERO
-//!   `Deserialize`**, **ZERO `Default`**), and is minted SOLELY after full fail-closed
-//!   manifest MAC, ELF64 loader-view W^X + symbol extraction, `noble-pcc` triple-kernel
-//!   `ReleaseReceipt` (`RELEASE_TRUST_MODEL`, `nanoda_stack_size_bytes == 8_388_608`,
-//!   pinned `Subject::claim_id`), and optional LMS signature verification.
-//! - Rejects `"unverified-build-artifact"` and ANY 1-bit manifest, `.so`, receipt, or
-//!   signature tamper fail-closed.
+//!   `Deserialize`**, **ZERO `Default`**), and is minted SOLELY by
+//!   [`load_admitted_boundary_package_pinned`] after:
+//!   1. Strict JSON + manifest MAC + `impl_cert_blake3` + `export_aliases` verification,
+//!   2. Loader-view ELF64 `ET_DYN` W^X + `unverified_text_bytes == 0` enforcement (exact certified
+//!      symbol body + bounded `<= 63` B trailing `0xCC`/`0x90` alignment padding ONLY),
+//!   3. `noble-pcc` triple-kernel `ReleaseReceipt` revalidation (`RELEASE_TRUST_MODEL`,
+//!      `nanoda_stack_size_bytes == 8_388_608`, pinned `Subject::claim_id`), AND
+//!   4. Dedicated domain-separated `"noble-lms-boundary-package/v1"` SP 800-208 LMS signature
+//!      verification against a **caller-pinned** `LmsPublicKey` binding ALL 11 fields:
+//!      `(spec_id, contract_id, abi_id, dossier_blake3, so_blake3, impl_cert_blake3,
+//!        merkle_v2_blake3, static_stack_bound_bytes, receipt_blake3, symbol_text_blake3, claim_id)`.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
 use noble_pcc::pcc_elf::extract_elf_dynamic_symbol_text_loader_view_only;
-use noble_pcc::pqc_lms::LmsPublicKey;
+use noble_pcc::pqc_lms::{
+    verify_lms_signature, LmsPublicKey, LmsSignature, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+};
 use noble_pcc::release::custody::{
     PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD, PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC,
-};
-use noble_pcc::release::receipt::{
-    verify_lms_signed_release_receipt, UntrustedLmsSignedReceiptEnvelope,
 };
 use noble_pcc::release::{
     ReleasePolicy, Subject, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL,
@@ -40,14 +47,21 @@ pub const BOUNDARY_PACKAGE_SCHEMA: &str = "boundary-package/v1";
 pub const UNVERIFIED_BUILD_ARTIFACT_STATUS: &str = "unverified-build-artifact";
 
 /// Only admission status accepted by `noble-embed` (must additionally pass full cryptographic
-/// `noble-pcc` triple-kernel `ReleaseReceipt` revalidation).
+/// `noble-pcc` triple-kernel `ReleaseReceipt` revalidation AND caller-pinned LMS authentication).
 pub const TRIPLE_KERNEL_ADMITTED_STATUS: &str = "triple-kernel-admitted";
 
 /// Canonical domain separator for `impl_cert_blake3`.
 pub const IMPL_CERT_DOMAIN: &str = "noble-impl-cert/v1";
 
+/// Canonical domain separator for LMS-authenticated boundary package envelopes.
+pub const BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN: &str = "noble-lms-boundary-package/v1";
+
+/// Schema identifier for LMS-authenticated boundary package envelopes.
+pub const BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA: &str = "noble-lms-boundary-package-envelope/v1";
+
 const MANIFEST_MAC_KEY_CONTEXT: &str = "noble/boundary-package/v1/manifest-mac";
 const MAX_BOUNDARY_TEXT_BYTES: usize = 262_144;
+const MAX_BOUNDARY_EXEC_PADDING_BYTES: usize = 63;
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ET_DYN: u16 = 3;
@@ -91,20 +105,214 @@ impl fmt::Display for EmbedError {
 
 impl std::error::Error for EmbedError {}
 
+/// Strict duplicate-key-rejecting JSON object parser (mirrors `noble_ssa::nssa_call_ir::parse_strict_json_object`).
+struct StrictJsonValueSeed<'a> {
+    dup_key: &'a mut Option<String>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonValueSeed<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictJsonValueSeed<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON float"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut vec = Vec::new();
+        while let Some(elem) = seq.next_element_seed(StrictJsonValueSeed {
+            dup_key: self.dup_key,
+        })? {
+            vec.push(elem);
+        }
+        Ok(serde_json::Value::Array(vec))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut obj = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if obj.contains_key(&key) {
+                *self.dup_key = Some(key.clone());
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON object key `{key}`"
+                )));
+            }
+            let val = map.next_value_seed(StrictJsonValueSeed {
+                dup_key: self.dup_key,
+            })?;
+            obj.insert(key, val);
+        }
+        Ok(serde_json::Value::Object(obj))
+    }
+}
+
+fn parse_strict_json_object(raw: &str) -> Result<serde_json::Value, EmbedError> {
+    let mut dup_key = None;
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let parsed = serde::de::DeserializeSeed::deserialize(
+        StrictJsonValueSeed {
+            dup_key: &mut dup_key,
+        },
+        &mut de,
+    );
+    if let Some(key) = dup_key {
+        return Err(EmbedError::new(
+            "E_EMBED_DUPLICATE_JSON_KEY",
+            format!("duplicate JSON object key `{key}` in boundary manifest"),
+        ));
+    }
+    let val = parsed.map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_MANIFEST_PARSE",
+            format!("invalid boundary-manifest JSON: {e}"),
+        )
+    })?;
+    de.end().map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_MANIFEST_PARSE",
+            format!("trailing tokens in boundary-manifest JSON: {e}"),
+        )
+    })?;
+    if !val.is_object() {
+        return Err(EmbedError::new(
+            "E_EMBED_MANIFEST_PARSE",
+            "boundary-manifest root JSON value must be an object",
+        ));
+    }
+    Ok(val)
+}
+
 /// Compile-time or caller-supplied content-addressed pin for a foreign Rust consumer call site.
+///
+/// `lms_pubkey_hex` is REQUIRED (non-optional) so unauthenticated admission is a compile-time
+/// impossibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContractPin<'a> {
     pub contract_id: &'a str,
     pub abi_id: Option<&'a str>,
     pub artifact_blake3: Option<&'a str>,
-    pub lms_pubkey_hex: Option<&'a str>,
+    pub lms_pubkey_hex: &'a str,
 }
 
-/// Authenticated consumer binding minted SOLELY by [`load_admitted_boundary_package`] /
-/// [`load_admitted_boundary_package_pinned`].
+/// All 11 fields cryptographically bound by the `"noble-lms-boundary-package/v1"` LMS signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundaryPackageSigningInputs {
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub dossier_blake3: [u8; 32],
+    pub so_blake3: [u8; 32],
+    pub impl_cert_blake3: [u8; 32],
+    pub merkle_v2_blake3: [u8; 32],
+    pub static_stack_bound_bytes: u64,
+    pub receipt_blake3: [u8; 32],
+    pub symbol_text_blake3: [u8; 32],
+    pub claim_id: [u8; 32],
+}
+
+/// Compute the canonical domain-separated `"noble-lms-boundary-package/v1"` signing message
+/// (fixed 368 bytes, strictly `<= LMS_MAX_MSG_BYTES`) binding ALL 11 package identity and
+/// proof fields with ZERO `..` wildcards.
+pub fn canonical_boundary_package_signing_message(inputs: &BoundaryPackageSigningInputs) -> Vec<u8> {
+    let BoundaryPackageSigningInputs {
+        spec_id,
+        contract_id,
+        abi_id,
+        dossier_blake3,
+        so_blake3,
+        impl_cert_blake3,
+        merkle_v2_blake3,
+        static_stack_bound_bytes,
+        receipt_blake3,
+        symbol_text_blake3,
+        claim_id,
+    } = *inputs;
+
+    let mut msg = Vec::with_capacity(BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN.len() + 1 + 10 * 33 + 8);
+    msg.extend_from_slice(BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN.as_bytes());
+    msg.push(0u8);
+    msg.extend_from_slice(&spec_id);
+    msg.push(0u8);
+    msg.extend_from_slice(&contract_id);
+    msg.push(0u8);
+    msg.extend_from_slice(&abi_id);
+    msg.push(0u8);
+    msg.extend_from_slice(&dossier_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&so_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&impl_cert_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&merkle_v2_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&static_stack_bound_bytes.to_le_bytes());
+    msg.push(0u8);
+    msg.extend_from_slice(&receipt_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&symbol_text_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&claim_id);
+    msg
+}
+
+/// Authenticated consumer binding minted SOLELY by [`load_admitted_boundary_package_pinned`].
 ///
 /// - Strictly PRIVATE fields
 /// - `Serialize` ONLY (**ZERO `Deserialize`**, **ZERO `Default`**)
+/// - Always carries a verified caller-pinned SP 800-208 LMS public key and leaf index `q`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedContractBinding {
     schema: String,
@@ -123,8 +331,8 @@ pub struct VerifiedContractBinding {
     symbol_vaddr: u64,
     symbol_text_len: usize,
     static_stack_bound_bytes: usize,
-    lms_authenticated_pubkey_hex: Option<String>,
-    lms_leaf_index_q: Option<u32>,
+    lms_authenticated_pubkey_hex: String,
+    lms_leaf_index_q: u32,
 }
 
 impl VerifiedContractBinding {
@@ -192,16 +400,39 @@ impl VerifiedContractBinding {
         self.static_stack_bound_bytes
     }
 
-    pub fn lms_authenticated_pubkey_hex(&self) -> Option<&str> {
-        self.lms_authenticated_pubkey_hex.as_deref()
+    pub fn lms_authenticated_pubkey_hex(&self) -> &str {
+        &self.lms_authenticated_pubkey_hex
     }
 
-    pub const fn lms_leaf_index_q(&self) -> Option<u32> {
+    pub const fn lms_leaf_index_q(&self) -> u32 {
         self.lms_leaf_index_q
     }
 }
 
+/// Untrusted JSON wire representation of a `"noble-lms-boundary-package/v1"` LMS envelope.
+///
+/// Strictly `#[serde(deny_unknown_fields)]`, ZERO `#[serde(default)]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UntrustedBoundaryPackageLmsEnvelope {
+    pub schema: String,
+    pub signature_kind: String,
+    pub spec_id: String,
+    pub contract_id: String,
+    pub abi_id: String,
+    pub dossier_blake3: String,
+    pub so_blake3: String,
+    pub impl_cert_blake3: String,
+    pub merkle_v2_blake3: String,
+    pub static_stack_bound_bytes: u64,
+    pub receipt_blake3: String,
+    pub symbol_text_blake3: String,
+    pub claim_id: String,
+    pub lms_signature_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireElfSecuritySummary {
     elf_type: String,
     wx_clean: bool,
@@ -214,6 +445,7 @@ struct WireElfSecuritySummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WirePccAdmission {
     receipt_schema: String,
     subject_kind: String,
@@ -225,19 +457,14 @@ struct WirePccAdmission {
     pcc_receipt_blake3: String,
     release_receipt_blake3: String,
     release_receipt: serde_json::Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    lms_envelope_filename: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    lms_envelope_blake3: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    lms_pubkey_hex: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    lms_leaf_index_q: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    lms_envelope: Option<serde_json::Value>,
+    lms_envelope_filename: String,
+    lms_envelope_blake3: String,
+    lms_pubkey_hex: String,
+    lms_leaf_index_q: u32,
+    lms_envelope: UntrustedBoundaryPackageLmsEnvelope,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct WireManifestPayload {
     schema: String,
     admission_status: String,
@@ -251,8 +478,7 @@ struct WireManifestPayload {
     abi_id: String,
     dossier_blake3: String,
     ssa_blake3: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    merkle_v2_blake3: Option<String>,
+    merkle_v2_blake3: String,
     so_blake3: String,
     so_size_bytes: usize,
     symbol_vaddr: u64,
@@ -264,19 +490,43 @@ struct WireManifestPayload {
     frame_bytes: usize,
     saved_callee_regs: Vec<String>,
     elf_security: WireElfSecuritySummary,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    impl_cert_blake3: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pcc_admission: Option<WirePccAdmission>,
+    impl_cert_blake3: String,
+    pcc_admission: WirePccAdmission,
 }
 
+/// Flat wire envelope deserialization struct so `#[serde(deny_unknown_fields)]` works strictly
+/// without `#[serde(flatten)]` and with ZERO `#[serde(default)]` on any security field.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireManifestEnvelope {
-    #[serde(flatten)]
-    payload: WireManifestPayload,
+    schema: String,
+    admission_status: String,
+    trust_role: String,
+    fn_name: String,
+    so_filename: String,
+    header_filename: String,
+    alloc_map_filename: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    dossier_blake3: String,
+    ssa_blake3: String,
+    merkle_v2_blake3: String,
+    so_blake3: String,
+    so_size_bytes: usize,
+    symbol_vaddr: u64,
+    symbol_text_len: usize,
+    symbol_text_blake3: String,
+    alloc_map_blake3: String,
+    header_blake3: String,
+    static_stack_bound_bytes: usize,
+    frame_bytes: usize,
+    saved_callee_regs: Vec<String>,
+    elf_security: WireElfSecuritySummary,
+    impl_cert_blake3: Option<String>,
+    pcc_admission: Option<WirePccAdmission>,
     payload_blake3: String,
     keyed_mac_blake3: String,
-    #[serde(default)]
     export_aliases: BTreeMap<String, String>,
 }
 
@@ -401,6 +651,91 @@ fn inspect_so_loader_view(
             format!("loader-view dynamic symbol extraction failed for `{fn_name}`: {e}"),
         )
     })?;
+
+    // Enforce `unverified_text_bytes == 0` across ALL `PF_X` `PT_LOAD` segments:
+    // - Exactly one `PF_X` `PT_LOAD` segment,
+    // - File-backed only (`p_memsz == p_filesz`),
+    // - Starts at exact certified symbol vaddr (`p_vaddr == extracted.vaddr`),
+    // - Exact certified symbol body followed ONLY by bounded (`<= 63` B) `0xCC`/`0x90` padding.
+    let exec_segs: Vec<_> = loader_img
+        .pt_loads()
+        .iter()
+        .filter(|seg| (seg.p_flags & PF_X) != 0)
+        .collect();
+    if exec_segs.len() != 1 {
+        return Err(EmbedError::new(
+            "E_EMBED_UNVERIFIED_EXEC_BYTES",
+            format!(
+                "expected exactly 1 PF_X PT_LOAD segment for unverified_text_bytes == 0, found {}",
+                exec_segs.len()
+            ),
+        ));
+    }
+    let exec_seg = exec_segs[0];
+    if exec_seg.p_memsz != exec_seg.p_filesz {
+        return Err(EmbedError::new(
+            "E_EMBED_UNVERIFIED_EXEC_BYTES",
+            format!(
+                "PF_X PT_LOAD has non-file-backed executable bytes (p_filesz={}, p_memsz={})",
+                exec_seg.p_filesz, exec_seg.p_memsz
+            ),
+        ));
+    }
+    if exec_seg.p_vaddr != extracted.vaddr {
+        return Err(EmbedError::new(
+            "E_EMBED_UNVERIFIED_EXEC_BYTES",
+            format!(
+                "PF_X PT_LOAD vaddr 0x{:x} != certified symbol vaddr 0x{:x} (unverified prefix bytes)",
+                exec_seg.p_vaddr, extracted.vaddr
+            ),
+        ));
+    }
+    let exec_filesz = usize::try_from(exec_seg.p_filesz).map_err(|_| {
+        EmbedError::new("E_EMBED_UNVERIFIED_EXEC_BYTES", "PF_X p_filesz overflows usize")
+    })?;
+    let exec_off = usize::try_from(exec_seg.p_offset).map_err(|_| {
+        EmbedError::new("E_EMBED_UNVERIFIED_EXEC_BYTES", "PF_X p_offset overflows usize")
+    })?;
+    if exec_filesz < extracted.bytes.len() {
+        return Err(EmbedError::new(
+            "E_EMBED_UNVERIFIED_EXEC_BYTES",
+            "PF_X PT_LOAD smaller than extracted symbol length",
+        ));
+    }
+    let trailing_len = exec_filesz - extracted.bytes.len();
+    if trailing_len > MAX_BOUNDARY_EXEC_PADDING_BYTES {
+        return Err(EmbedError::new(
+            "E_EMBED_UNVERIFIED_EXEC_BYTES",
+            format!(
+                "PF_X PT_LOAD contains {trailing_len} unverified trailing bytes (max alignment padding is {MAX_BOUNDARY_EXEC_PADDING_BYTES})"
+            ),
+        ));
+    }
+    let exec_end = exec_off
+        .checked_add(exec_filesz)
+        .filter(|&end| end <= so_bytes.len())
+        .ok_or_else(|| {
+            EmbedError::new(
+                "E_EMBED_UNVERIFIED_EXEC_BYTES",
+                "PF_X PT_LOAD file range out of bounds",
+            )
+        })?;
+    let exec_slice = &so_bytes[exec_off..exec_end];
+    if &exec_slice[..extracted.bytes.len()] != extracted.bytes.as_slice() {
+        return Err(EmbedError::new(
+            "E_EMBED_UNVERIFIED_EXEC_BYTES",
+            "PF_X PT_LOAD body disagrees with loader-view extracted symbol bytes",
+        ));
+    }
+    if !exec_slice[extracted.bytes.len()..]
+        .iter()
+        .all(|&b| b == 0xCC || b == 0x90)
+    {
+        return Err(EmbedError::new(
+            "E_EMBED_UNVERIFIED_EXEC_BYTES",
+            "PF_X PT_LOAD contains non-padding (non-0xCC/0x90) unverified executable bytes",
+        ));
+    }
 
     let e_phoff = usize::try_from(read_u64_le(so_bytes, 32)?)
         .map_err(|_| EmbedError::new("E_EMBED_ELF_PHDR", "e_phoff overflows usize"))?;
@@ -552,32 +887,11 @@ fn compute_impl_cert_blake3(
     h.finalize().to_hex().to_string()
 }
 
-/// Fail-closed consumer admission of a `boundary-package/v1` manifest + `.so` bytes pinned to
-/// `expected_contract_id`.
-///
-/// Rejects `"unverified-build-artifact"` and ANY 1-bit tamper in the manifest, `.so`,
-/// embedded `noble-pcc` triple-kernel `ReleaseReceipt`, or outer `export_aliases` table.
-pub fn load_admitted_boundary_package(
-    manifest_json: &str,
-    so_bytes: &[u8],
-    expected_contract_id: &str,
-) -> Result<VerifiedContractBinding, EmbedError> {
-    load_admitted_boundary_package_pinned(
-        manifest_json,
-        so_bytes,
-        &ContractPin {
-            contract_id: expected_contract_id,
-            abi_id: None,
-            artifact_blake3: None,
-            lms_pubkey_hex: None,
-        },
-    )
-}
-
 /// Full content-addressed consumer admission pinned to `contract_id`, optional `abi_id`,
-/// optional `artifact_blake3` (`.so` BLAKE3), and optional SP 800-208 LMS public key.
+/// optional `artifact_blake3` (`.so` BLAKE3), and REQUIRED caller-pinned SP 800-208 LMS
+/// public key (`pin.lms_pubkey_hex`).
 ///
-/// Exhaustively destructures every manifest & admission field (ZERO `..` wildcards).
+/// Exhaustively destructures every manifest, receipt, and LMS envelope field (ZERO `..` wildcards).
 pub fn load_admitted_boundary_package_pinned(
     manifest_json: &str,
     so_bytes: &[u8],
@@ -599,31 +913,30 @@ pub fn load_admitted_boundary_package_pinned(
         Some(a) => Some(validate_hex_64(a, "expected_artifact_blake3")?),
         None => None,
     };
-
-    let env: WireManifestEnvelope = serde_json::from_str(manifest_json).map_err(|e| {
+    let pinned_pubkey = LmsPublicKey::from_hex(expected_lms_pubkey_hex).map_err(|e| {
         EmbedError::new(
-            "E_EMBED_MANIFEST_PARSE",
-            format!("invalid boundary-manifest JSON: {e}"),
+            "E_EMBED_LMS_INVALID_PUBKEY",
+            format!("invalid caller-pinned LMS public key: {e}"),
         )
     })?;
 
-    let (recomputed_payload_b3, recomputed_mac_b3) = compute_manifest_digests(&env.payload)?;
+    // Strict JSON parse first: rejects duplicate keys at ANY nesting level.
+    let strict_val = parse_strict_json_object(manifest_json)?;
+    let env: WireManifestEnvelope = serde_json::from_value(strict_val).map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_MANIFEST_PARSE",
+            format!("invalid boundary-manifest schema: {e}"),
+        )
+    })?;
 
     let WireManifestEnvelope {
-        payload,
-        payload_blake3,
-        keyed_mac_blake3,
-        export_aliases,
-    } = env;
-
-    let WireManifestPayload {
         schema,
         admission_status,
-        trust_role: _,
+        trust_role,
         fn_name,
-        so_filename: _,
-        header_filename: _,
-        alloc_map_filename: _,
+        so_filename,
+        header_filename,
+        alloc_map_filename,
         spec_id,
         contract_id,
         abi_id,
@@ -638,12 +951,15 @@ pub fn load_admitted_boundary_package_pinned(
         alloc_map_blake3,
         header_blake3,
         static_stack_bound_bytes,
-        frame_bytes: _,
-        saved_callee_regs: _,
+        frame_bytes,
+        saved_callee_regs,
         elf_security,
         impl_cert_blake3,
         pcc_admission,
-    } = payload;
+        payload_blake3,
+        keyed_mac_blake3,
+        export_aliases,
+    } = env;
 
     if schema != BOUNDARY_PACKAGE_SCHEMA {
         return Err(EmbedError::new(
@@ -654,7 +970,7 @@ pub fn load_admitted_boundary_package_pinned(
     if admission_status == UNVERIFIED_BUILD_ARTIFACT_STATUS {
         return Err(EmbedError::new(
             "E_EMBED_UNVERIFIED_ARTIFACT",
-            "refusing to admit `unverified-build-artifact` (requires noble-pcc triple-kernel certification)",
+            "refusing to admit `unverified-build-artifact` (requires noble-pcc triple-kernel + LMS certification)",
         ));
     }
     if admission_status != TRIPLE_KERNEL_ADMITTED_STATUS {
@@ -666,15 +982,60 @@ pub fn load_admitted_boundary_package_pinned(
         ));
     }
 
-    let _ = validate_hex_64(&spec_id, "spec_id")?;
-    let _ = validate_hex_64(&contract_id, "contract_id")?;
-    let _ = validate_hex_64(&abi_id, "abi_id")?;
-    let _ = validate_hex_64(&dossier_blake3, "dossier_blake3")?;
-    let _ = validate_hex_64(&ssa_blake3, "ssa_blake3")?;
+    let recorded_impl_cert = impl_cert_blake3.ok_or_else(|| {
+        EmbedError::new(
+            "E_EMBED_MISSING_IMPL_CERT",
+            "admitted manifest missing impl_cert_blake3",
+        )
+    })?;
+    let pcc_wire = pcc_admission.ok_or_else(|| {
+        EmbedError::new(
+            "E_EMBED_MISSING_PCC_ADMISSION",
+            "admitted manifest missing pcc_admission block",
+        )
+    })?;
+
+    let payload = WireManifestPayload {
+        schema: schema.clone(),
+        admission_status: admission_status.clone(),
+        trust_role,
+        fn_name: fn_name.clone(),
+        so_filename,
+        header_filename,
+        alloc_map_filename,
+        spec_id: spec_id.clone(),
+        contract_id: contract_id.clone(),
+        abi_id: abi_id.clone(),
+        dossier_blake3: dossier_blake3.clone(),
+        ssa_blake3: ssa_blake3.clone(),
+        merkle_v2_blake3: merkle_v2_blake3.clone(),
+        so_blake3: so_blake3.clone(),
+        so_size_bytes,
+        symbol_vaddr,
+        symbol_text_len,
+        symbol_text_blake3: symbol_text_blake3.clone(),
+        alloc_map_blake3: alloc_map_blake3.clone(),
+        header_blake3: header_blake3.clone(),
+        static_stack_bound_bytes,
+        frame_bytes,
+        saved_callee_regs,
+        elf_security: elf_security.clone(),
+        impl_cert_blake3: recorded_impl_cert.clone(),
+        pcc_admission: pcc_wire.clone(),
+    };
+    let (recomputed_payload_b3, recomputed_mac_b3) = compute_manifest_digests(&payload)?;
+
+    let spec_id_arr = decode_hex_32(&spec_id, "spec_id")?;
+    let contract_id_arr = decode_hex_32(&contract_id, "contract_id")?;
+    let abi_id_arr = decode_hex_32(&abi_id, "abi_id")?;
+    let dossier_b3_arr = decode_hex_32(&dossier_blake3, "dossier_blake3")?;
+    let ssa_b3 = decode_hex_32(&ssa_blake3, "ssa_blake3")?;
+    let merkle_v2_b3_arr = decode_hex_32(&merkle_v2_blake3, "merkle_v2_blake3")?;
     let _ = validate_hex_64(&so_blake3, "so_blake3")?;
     let _ = validate_hex_64(&symbol_text_blake3, "symbol_text_blake3")?;
-    let _ = validate_hex_64(&alloc_map_blake3, "alloc_map_blake3")?;
+    let alloc_b3 = decode_hex_32(&alloc_map_blake3, "alloc_map_blake3")?;
     let _ = validate_hex_64(&header_blake3, "header_blake3")?;
+    let _ = validate_hex_64(&recorded_impl_cert, "impl_cert_blake3")?;
 
     if payload_blake3 != recomputed_payload_b3 {
         return Err(EmbedError::new(
@@ -711,10 +1072,16 @@ pub fn load_admitted_boundary_package_pinned(
     if so_bytes.len() != so_size_bytes {
         return Err(EmbedError::new(
             "E_EMBED_SO_SIZE_MISMATCH",
-            format!(".so byte length ({}) != manifest so_size_bytes ({so_size_bytes})", so_bytes.len()),
+            format!(
+                ".so byte length ({}) != manifest so_size_bytes ({so_size_bytes})",
+                so_bytes.len()
+            ),
         ));
     }
-    let actual_so_b3 = blake3::hash(so_bytes).to_hex().to_string();
+    let actual_so_b3_arr = *blake3::hash(so_bytes).as_bytes();
+    let actual_so_b3 = blake3::Hash::from_bytes(actual_so_b3_arr)
+        .to_hex()
+        .to_string();
     if actual_so_b3 != so_blake3 {
         return Err(EmbedError::new(
             "E_EMBED_SO_TAMPERED",
@@ -753,29 +1120,6 @@ pub fn load_admitted_boundary_package_pinned(
         ));
     }
 
-    let merkle_v2_blake3 = merkle_v2_blake3.ok_or_else(|| {
-        EmbedError::new(
-            "E_EMBED_MISSING_MERKLE_V2",
-            "admitted manifest missing merkle_v2_blake3",
-        )
-    })?;
-    let _ = validate_hex_64(&merkle_v2_blake3, "merkle_v2_blake3")?;
-
-    let recorded_impl_cert = impl_cert_blake3.ok_or_else(|| {
-        EmbedError::new(
-            "E_EMBED_MISSING_IMPL_CERT",
-            "admitted manifest missing impl_cert_blake3",
-        )
-    })?;
-    let _ = validate_hex_64(&recorded_impl_cert, "impl_cert_blake3")?;
-
-    let pcc_wire = pcc_admission.ok_or_else(|| {
-        EmbedError::new(
-            "E_EMBED_MISSING_PCC_ADMISSION",
-            "admitted manifest missing pcc_admission block",
-        )
-    })?;
-
     let WirePccAdmission {
         receipt_schema: _,
         subject_kind,
@@ -797,7 +1141,9 @@ pub fn load_admitted_boundary_package_pinned(
     if trust_model != RELEASE_TRUST_MODEL {
         return Err(EmbedError::new(
             "E_EMBED_PCC_TRUST_MODEL",
-            format!("pcc_admission trust_model `{trust_model}` != required `{RELEASE_TRUST_MODEL}`"),
+            format!(
+                "pcc_admission trust_model `{trust_model}` != required `{RELEASE_TRUST_MODEL}`"
+            ),
         ));
     }
     if nanoda_stack_size_bytes != RELEASE_NANODA_STACK_BYTES {
@@ -809,12 +1155,13 @@ pub fn load_admitted_boundary_package_pinned(
         ));
     }
 
-    let untrusted_release: UntrustedReceipt = serde_json::from_value(release_receipt).map_err(|e| {
-        EmbedError::new(
-            "E_EMBED_PCC_RECEIPT_INVALID",
-            format!("invalid embedded UntrustedReceipt: {e}"),
-        )
-    })?;
+    let untrusted_release: UntrustedReceipt =
+        serde_json::from_value(release_receipt).map_err(|e| {
+            EmbedError::new(
+                "E_EMBED_PCC_RECEIPT_INVALID",
+                format!("invalid embedded UntrustedReceipt: {e}"),
+            )
+        })?;
     if untrusted_release.subject_kind != subject_kind {
         return Err(EmbedError::new(
             "E_EMBED_PCC_RECEIPT_INVALID",
@@ -822,9 +1169,7 @@ pub fn load_admitted_boundary_package_pinned(
         ));
     }
 
-    let ssa_b3 = decode_hex_32(&ssa_blake3, "ssa_blake3")?;
     let stmt_b3 = decode_hex_32(&stmt_blake3, "stmt_blake3")?;
-    let alloc_b3 = decode_hex_32(&alloc_map_blake3, "alloc_map_blake3")?;
     let src_closure_b3 = decode_hex_32(
         &untrusted_release.source_closure_blake3,
         "source_closure_blake3",
@@ -914,68 +1259,107 @@ pub fn load_admitted_boundary_package_pinned(
         ));
     }
 
-    // Optional SP 800-208 LMS cryptographic signature verification when pinned by caller
-    let (lms_authenticated_pubkey_hex, lms_leaf_index_q) = if let Some(pinned_pk_hex) =
-        expected_lms_pubkey_hex
+    // REQUIRED caller-pinned SP 800-208 LMS cryptographic authentication over ALL 11 fields
+    // under domain `"noble-lms-boundary-package/v1"`.
+    let UntrustedBoundaryPackageLmsEnvelope {
+        schema: lms_schema,
+        signature_kind: lms_sig_kind,
+        spec_id: lms_spec_id,
+        contract_id: lms_contract_id,
+        abi_id: lms_abi_id,
+        dossier_blake3: lms_dossier_b3,
+        so_blake3: lms_so_b3,
+        impl_cert_blake3: lms_impl_cert_b3,
+        merkle_v2_blake3: lms_merkle_v2_b3,
+        static_stack_bound_bytes: lms_stack_bound,
+        receipt_blake3: lms_receipt_b3,
+        symbol_text_blake3: lms_sym_b3,
+        claim_id: lms_claim_id,
+        lms_signature_hex,
+    } = lms_envelope;
+
+    if lms_schema != BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA {
+        return Err(EmbedError::new(
+            "E_EMBED_LMS_INVALID_ENVELOPE",
+            format!(
+                "LMS envelope schema `{lms_schema}` != required `{BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA}`"
+            ),
+        ));
+    }
+    if lms_sig_kind != LMS_DOSSIER_APPROVAL_SIGNATURE_KIND {
+        return Err(EmbedError::new(
+            "E_EMBED_LMS_INVALID_ENVELOPE",
+            format!(
+                "LMS envelope signature_kind `{lms_sig_kind}` != required `{LMS_DOSSIER_APPROVAL_SIGNATURE_KIND}`"
+            ),
+        ));
+    }
+
+    let claim_id_hex = validated.claim_id_hex();
+    let static_stack_u64 = u64::try_from(static_stack_bound_bytes).map_err(|_| {
+        EmbedError::new(
+            "E_EMBED_LMS_BINDING_MISMATCH",
+            "static_stack_bound_bytes overflows u64",
+        )
+    })?;
+    if lms_spec_id != spec_id
+        || lms_contract_id != contract_id
+        || lms_abi_id != abi_id
+        || lms_dossier_b3 != dossier_blake3
+        || lms_so_b3 != actual_so_b3
+        || lms_impl_cert_b3 != recomputed_impl_cert
+        || lms_merkle_v2_b3 != merkle_v2_blake3
+        || lms_stack_bound != static_stack_u64
+        || lms_receipt_b3 != validated.receipt_blake3()
+        || lms_sym_b3 != actual_sym_b3_hex
+        || lms_claim_id != claim_id_hex
     {
-        let pubkey = LmsPublicKey::from_hex(pinned_pk_hex).map_err(|e| {
-            EmbedError::new("E_EMBED_LMS_INVALID_PUBKEY", format!("invalid pinned LMS pubkey: {e}"))
-        })?;
-        let env_val = lms_envelope.ok_or_else(|| {
-            EmbedError::new(
-                "E_EMBED_LMS_MISSING_ENVELOPE",
-                "caller pinned LMS public key but manifest carries no lms_envelope",
-            )
-        })?;
-        let lms_env: UntrustedLmsSignedReceiptEnvelope =
-            serde_json::from_value(env_val).map_err(|e| {
-                EmbedError::new(
-                    "E_EMBED_LMS_INVALID_ENVELOPE",
-                    format!("invalid UntrustedLmsSignedReceiptEnvelope: {e}"),
-                )
-            })?;
-        let verified_lms = verify_lms_signed_release_receipt(
-            &lms_env,
-            &pubkey,
-            &policy,
-            actual_sym_b3_arr,
-            expected_claim_id,
+        return Err(EmbedError::new(
+            "E_EMBED_LMS_BINDING_MISMATCH",
+            "LMS boundary-package envelope fields disagree with recomputed package identity/proof bindings",
+        ));
+    }
+
+    let impl_cert_b3_arr = decode_hex_32(&recomputed_impl_cert, "impl_cert_blake3")?;
+    let receipt_b3_arr = decode_hex_32(validated.receipt_blake3(), "receipt_blake3")?;
+    let signing_msg = canonical_boundary_package_signing_message(&BoundaryPackageSigningInputs {
+        spec_id: spec_id_arr,
+        contract_id: contract_id_arr,
+        abi_id: abi_id_arr,
+        dossier_blake3: dossier_b3_arr,
+        so_blake3: actual_so_b3_arr,
+        impl_cert_blake3: impl_cert_b3_arr,
+        merkle_v2_blake3: merkle_v2_b3_arr,
+        static_stack_bound_bytes: static_stack_u64,
+        receipt_blake3: receipt_b3_arr,
+        symbol_text_blake3: actual_sym_b3_arr,
+        claim_id: expected_claim_id,
+    });
+    let sig = LmsSignature::from_hex(&lms_signature_hex).map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_LMS_SIGNATURE_INVALID",
+            format!("malformed LMS signature in boundary-package envelope: {e}"),
         )
-        .map_err(|denial| {
-            EmbedError::new(
-                "E_EMBED_LMS_SIGNATURE_INVALID",
-                format!("LMS-signed release receipt failed verification: {denial}"),
-            )
-        })?;
-        if verified_lms.receipt_blake3() != validated.receipt_blake3() {
-            return Err(EmbedError::new(
-                "E_EMBED_LMS_RECEIPT_MISMATCH",
-                "LMS envelope receipt_blake3 disagrees with admitted ReleaseReceipt",
-            ));
-        }
-        if let Some(ref wpk) = wire_lms_pubkey_hex {
-            if wpk != &pubkey.to_hex() {
-                return Err(EmbedError::new(
-                    "E_EMBED_LMS_PUBKEY_MISMATCH",
-                    "manifest lms_pubkey_hex disagrees with caller-pinned LMS public key",
-                ));
-            }
-        }
-        if let Some(wq) = wire_lms_leaf_q {
-            if wq != verified_lms.lms_signature().leaf_index_q() {
-                return Err(EmbedError::new(
-                    "E_EMBED_LMS_LEAF_MISMATCH",
-                    "manifest lms_leaf_index_q disagrees with verified LMS signature leaf",
-                ));
-            }
-        }
-        (
-            Some(pubkey.to_hex()),
-            Some(verified_lms.lms_signature().leaf_index_q()),
+    })?;
+    let verified_lms = verify_lms_signature(&pinned_pubkey, &sig, &signing_msg).map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_LMS_SIGNATURE_INVALID",
+            format!("LMS boundary-package signature verification failed: {e}"),
         )
-    } else {
-        (None, None)
-    };
+    })?;
+    let pinned_pk_canonical = pinned_pubkey.to_hex();
+    if wire_lms_pubkey_hex != pinned_pk_canonical {
+        return Err(EmbedError::new(
+            "E_EMBED_LMS_PUBKEY_MISMATCH",
+            "manifest lms_pubkey_hex disagrees with caller-pinned LMS public key",
+        ));
+    }
+    if wire_lms_leaf_q != verified_lms.leaf_index_q() {
+        return Err(EmbedError::new(
+            "E_EMBED_LMS_LEAF_MISMATCH",
+            "manifest lms_leaf_index_q disagrees with verified LMS signature leaf",
+        ));
+    }
 
     Ok(VerifiedContractBinding {
         schema,
@@ -989,61 +1373,23 @@ pub fn load_admitted_boundary_package_pinned(
         ssa_blake3,
         merkle_v2_blake3,
         release_receipt_blake3: validated.receipt_blake3().to_string(),
-        claim_id_hex: validated.claim_id_hex(),
+        claim_id_hex,
         export_alias: fn_name,
         symbol_vaddr,
         symbol_text_len,
         static_stack_bound_bytes,
-        lms_authenticated_pubkey_hex,
-        lms_leaf_index_q,
+        lms_authenticated_pubkey_hex: pinned_pk_canonical,
+        lms_leaf_index_q: verified_lms.leaf_index_q(),
     })
 }
 
 /// `inlean`-inspired declarative macro binding a foreign Rust call site strictly to a
-/// compile-time-pinned `contract_id` + `abi_id` + `artifact_blake3` (and optional
-/// SP 800-208 `lms_pubkey_hex`).
+/// compile-time-pinned `contract_id` + `abi_id` + `artifact_blake3` + **REQUIRED**
+/// SP 800-208 `lms_pubkey_hex`.
 ///
-/// Enforces compile-time digest length invariants (`64` hex chars for BLAKE3 pins, `112` hex
-/// chars for LMS public keys) and generates `load(manifest_json, so_bytes)` returning a
-/// [`VerifiedContractBinding`] or failing closed on `"unverified-build-artifact"` or any tamper.
+/// Unauthenticated bindings without `lms_pubkey_hex` are statically impossible.
 #[macro_export]
 macro_rules! noble_bind_contract {
-    (
-        $vis:vis mod $mod_name:ident {
-            contract_id: $contract_id:expr,
-            abi_id: $abi_id:expr,
-            artifact_blake3: $artifact_blake3:expr $(,)?
-        }
-    ) => {
-        $vis mod $mod_name {
-            pub const CONTRACT_ID: &str = $contract_id;
-            pub const ABI_ID: &str = $abi_id;
-            pub const ARTIFACT_BLAKE3: &str = $artifact_blake3;
-            pub const LMS_PUBKEY_HEX: Option<&str> = None;
-
-            const _: () = {
-                assert!(CONTRACT_ID.len() == 64, "noble_bind_contract!: contract_id must be 64 hex chars");
-                assert!(ABI_ID.len() == 64, "noble_bind_contract!: abi_id must be 64 hex chars");
-                assert!(ARTIFACT_BLAKE3.len() == 64, "noble_bind_contract!: artifact_blake3 must be 64 hex chars");
-            };
-
-            pub const fn pin() -> $crate::ContractPin<'static> {
-                $crate::ContractPin {
-                    contract_id: CONTRACT_ID,
-                    abi_id: Some(ABI_ID),
-                    artifact_blake3: Some(ARTIFACT_BLAKE3),
-                    lms_pubkey_hex: LMS_PUBKEY_HEX,
-                }
-            }
-
-            pub fn load(
-                manifest_json: &str,
-                so_bytes: &[u8],
-            ) -> Result<$crate::VerifiedContractBinding, $crate::EmbedError> {
-                $crate::load_admitted_boundary_package_pinned(manifest_json, so_bytes, &pin())
-            }
-        }
-    };
     (
         $vis:vis mod $mod_name:ident {
             contract_id: $contract_id:expr,
@@ -1056,13 +1402,25 @@ macro_rules! noble_bind_contract {
             pub const CONTRACT_ID: &str = $contract_id;
             pub const ABI_ID: &str = $abi_id;
             pub const ARTIFACT_BLAKE3: &str = $artifact_blake3;
-            pub const LMS_PUBKEY_HEX: Option<&str> = Some($lms_pubkey_hex);
+            pub const LMS_PUBKEY_HEX: &str = $lms_pubkey_hex;
 
             const _: () = {
-                assert!(CONTRACT_ID.len() == 64, "noble_bind_contract!: contract_id must be 64 hex chars");
-                assert!(ABI_ID.len() == 64, "noble_bind_contract!: abi_id must be 64 hex chars");
-                assert!(ARTIFACT_BLAKE3.len() == 64, "noble_bind_contract!: artifact_blake3 must be 64 hex chars");
-                assert!(($lms_pubkey_hex).len() == 112, "noble_bind_contract!: lms_pubkey_hex must be 112 hex chars");
+                assert!(
+                    CONTRACT_ID.len() == 64,
+                    "noble_bind_contract!: contract_id must be 64 hex chars"
+                );
+                assert!(
+                    ABI_ID.len() == 64,
+                    "noble_bind_contract!: abi_id must be 64 hex chars"
+                );
+                assert!(
+                    ARTIFACT_BLAKE3.len() == 64,
+                    "noble_bind_contract!: artifact_blake3 must be 64 hex chars"
+                );
+                assert!(
+                    LMS_PUBKEY_HEX.len() == 112,
+                    "noble_bind_contract!: lms_pubkey_hex must be 112 hex chars"
+                );
             };
 
             pub const fn pin() -> $crate::ContractPin<'static> {
@@ -1088,12 +1446,9 @@ macro_rules! noble_bind_contract {
 mod tests {
     use super::*;
     use noble_pcc::pqc_lms::{
-        canonical_receipt_signing_message, shake256_32, LmsSignature, LMOTS_SHAKE_N32_W8,
-        LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_SHAKE_M32_H5,
+        shake256_32, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
     };
-    use noble_pcc::release::receipt::{
-        LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, RELEASE_RECEIPT_DIGEST_DOMAIN,
-    };
+    use noble_pcc::release::receipt::RELEASE_RECEIPT_DIGEST_DOMAIN;
     use noble_pcc::release::RELEASE_RECEIPT_SCHEMA;
 
     struct TestLmsSigner {
@@ -1205,32 +1560,40 @@ mod tests {
         }
     }
 
-    /// Build a minimal valid ELF64 PIC ET_DYN `.so` exporting `fn_name` with exact `code` bytes.
-    fn build_minimal_et_dyn_so(fn_name: &str, code: &[u8]) -> Vec<u8> {
+    /// Build a minimal valid ELF64 PIC ET_DYN `.so` exporting `fn_name` with exact `code` bytes
+    /// and optional trailing bytes inside `PF_X` `PT_LOAD` (`unverified_text_bytes == 0` when empty
+    /// or bounded `0xCC`/`0x90` padding).
+    fn build_minimal_et_dyn_so_with_trailing(
+        fn_name: &str,
+        code: &[u8],
+        trailing_exec_bytes: &[u8],
+    ) -> Vec<u8> {
+        let exec_sz = (code.len() + trailing_exec_bytes.len()) as u64;
         let mut elf = vec![0u8; 0x3000];
-        // ELF64 header
         elf[0..4].copy_from_slice(&ELF_MAGIC);
-        elf[4] = 2; // ELFCLASS64
-        elf[5] = 1; // ELFDATA2LSB
-        elf[6] = 1; // EV_CURRENT
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
         elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
         elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
         elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-        elf[40..48].copy_from_slice(&0x2000u64.to_le_bytes()); // e_shoff
-        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-        elf[56..58].copy_from_slice(&4u16.to_le_bytes()); // e_phnum = 4 (2 PT_LOAD + PT_DYNAMIC + PT_GNU_STACK)
-        elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
-        elf[60..62].copy_from_slice(&5u16.to_le_bytes()); // e_shnum = 5
-        elf[62..64].copy_from_slice(&4u16.to_le_bytes()); // e_shstrndx = 4 (.shstrtab)
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[40..48].copy_from_slice(&0x2000u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&4u16.to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&5u16.to_le_bytes());
+        elf[62..64].copy_from_slice(&4u16.to_le_bytes());
 
-        // Layout:
-        //   0x0000..0x1000: R-- headers + dynstr (0x400) + dynsym (0x500) + hash (0x600) + dynamic (0x700)
-        //   0x1000..0x2000: R-X .text (code at 0x1000)
-        //   0x2000..0x2400: section headers (5 * 64 = 320 B)
-        //   0x2400..0x2500: .shstrtab
-        let write_phdr = |buf: &mut [u8], idx: usize, p_type: u32, flags: u32, off: u64, vaddr: u64, sz: u64, align: u64| {
+        let write_phdr = |buf: &mut [u8],
+                          idx: usize,
+                          p_type: u32,
+                          flags: u32,
+                          off: u64,
+                          vaddr: u64,
+                          sz: u64,
+                          align: u64| {
             let p = 64 + idx * 56;
             buf[p..p + 4].copy_from_slice(&p_type.to_le_bytes());
             buf[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
@@ -1242,39 +1605,35 @@ mod tests {
             buf[p + 48..p + 56].copy_from_slice(&align.to_le_bytes());
         };
         write_phdr(&mut elf, 0, PT_LOAD, 4, 0, 0, 0x1000, 0x1000); // PF_R
-        write_phdr(&mut elf, 1, PT_LOAD, 5, 0x1000, 0x1000, 0x1000, 0x1000); // PF_R | PF_X
+        write_phdr(&mut elf, 1, PT_LOAD, 5, 0x1000, 0x1000, exec_sz, 0x1000); // PF_R | PF_X
         write_phdr(&mut elf, 2, PT_DYNAMIC, 4, 0x700, 0x700, 0x100, 8);
-        write_phdr(&mut elf, 3, 0x6474_e551, 6, 0, 0, 0, 16); // PT_GNU_STACK (PF_R | PF_W)
+        write_phdr(&mut elf, 3, 0x6474_e551, 6, 0, 0, 0, 16); // PT_GNU_STACK
 
-        // .dynstr at 0x400: "\0<fn_name>\0"
         let dynstr_off = 0x400usize;
         elf[dynstr_off] = 0;
         elf[dynstr_off + 1..dynstr_off + 1 + fn_name.len()].copy_from_slice(fn_name.as_bytes());
         elf[dynstr_off + 1 + fn_name.len()] = 0;
         let strsz = (fn_name.len() + 2) as u64;
 
-        // .dynsym at 0x500: entry 0 (null), entry 1 (STT_FUNC, STB_GLOBAL, shndx=3 .text)
         let sym1 = 0x500 + 24;
-        elf[sym1..sym1 + 4].copy_from_slice(&1u32.to_le_bytes()); // st_name = 1
-        elf[sym1 + 4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
-        elf[sym1 + 6..sym1 + 8].copy_from_slice(&3u16.to_le_bytes()); // st_shndx = 3 (.text)
-        elf[sym1 + 8..sym1 + 16].copy_from_slice(&0x1000u64.to_le_bytes()); // st_value
-        elf[sym1 + 16..sym1 + 24].copy_from_slice(&(code.len() as u64).to_le_bytes()); // st_size
+        elf[sym1..sym1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[sym1 + 4] = (1 << 4) | 2;
+        elf[sym1 + 6..sym1 + 8].copy_from_slice(&3u16.to_le_bytes());
+        elf[sym1 + 8..sym1 + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[sym1 + 16..sym1 + 24].copy_from_slice(&(code.len() as u64).to_le_bytes());
 
-        // DT_HASH (SYSV hash) at 0x600: nbucket=1, nchain=2, bucket[0]=1, chain[0]=0, chain[1]=0
         let hash_off = 0x600usize;
         elf[hash_off..hash_off + 4].copy_from_slice(&1u32.to_le_bytes());
         elf[hash_off + 4..hash_off + 8].copy_from_slice(&2u32.to_le_bytes());
         elf[hash_off + 8..hash_off + 12].copy_from_slice(&1u32.to_le_bytes());
 
-        // PT_DYNAMIC at 0x700
         let dyn_entries: [(i64, u64); 6] = [
-            (4, 0x600),  // DT_HASH
-            (5, 0x400),  // DT_STRTAB
-            (6, 0x500),  // DT_SYMTAB
-            (10, strsz), // DT_STRSZ
-            (11, 24),    // DT_SYMENT
-            (0, 0),      // DT_NULL
+            (4, 0x600),
+            (5, 0x400),
+            (6, 0x500),
+            (10, strsz),
+            (11, 24),
+            (0, 0),
         ];
         for (i, (tag, val)) in dyn_entries.iter().enumerate() {
             let p = 0x700 + i * 16;
@@ -1282,13 +1641,24 @@ mod tests {
             elf[p + 8..p + 16].copy_from_slice(&val.to_le_bytes());
         }
 
-        // .text at 0x1000
         elf[0x1000..0x1000 + code.len()].copy_from_slice(code);
+        elf[0x1000 + code.len()..0x1000 + code.len() + trailing_exec_bytes.len()]
+            .copy_from_slice(trailing_exec_bytes);
 
-        // .shstrtab at 0x2400
         let shstrtab = b"\0.dynsym\0.dynstr\0.text\0.shstrtab\0";
         elf[0x2400..0x2400 + shstrtab.len()].copy_from_slice(shstrtab);
-        let write_shdr = |buf: &mut [u8], idx: usize, name: u32, ty: u32, flags: u64, addr: u64, off: u64, sz: u64, link: u32, info: u32, align: u64, entsz: u64| {
+        let write_shdr = |buf: &mut [u8],
+                          idx: usize,
+                          name: u32,
+                          ty: u32,
+                          flags: u64,
+                          addr: u64,
+                          off: u64,
+                          sz: u64,
+                          link: u32,
+                          info: u32,
+                          align: u64,
+                          entsz: u64| {
             let p = 0x2000 + idx * 64;
             buf[p..p + 4].copy_from_slice(&name.to_le_bytes());
             buf[p + 4..p + 8].copy_from_slice(&ty.to_le_bytes());
@@ -1301,10 +1671,23 @@ mod tests {
             buf[p + 48..p + 56].copy_from_slice(&align.to_le_bytes());
             buf[p + 56..p + 64].copy_from_slice(&entsz.to_le_bytes());
         };
-        write_shdr(&mut elf, 1, 1, 11, 2, 0x500, 0x500, 48, 2, 1, 8, 24); // .dynsym
-        write_shdr(&mut elf, 2, 9, 3, 2, 0x400, 0x400, strsz, 0, 0, 1, 0); // .dynstr
-        write_shdr(&mut elf, 3, 17, 1, 6, 0x1000, 0x1000, code.len() as u64, 0, 0, 16, 0); // .text
-        write_shdr(&mut elf, 4, 23, 3, 0, 0, 0x2400, shstrtab.len() as u64, 0, 0, 1, 0); // .shstrtab
+        write_shdr(&mut elf, 1, 1, 11, 2, 0x500, 0x500, 48, 2, 1, 8, 24);
+        write_shdr(&mut elf, 2, 9, 3, 2, 0x400, 0x400, strsz, 0, 0, 1, 0);
+        write_shdr(&mut elf, 3, 17, 1, 6, 0x1000, 0x1000, exec_sz, 0, 0, 16, 0);
+        write_shdr(
+            &mut elf,
+            4,
+            23,
+            3,
+            0,
+            0,
+            0x2400,
+            shstrtab.len() as u64,
+            0,
+            0,
+            1,
+            0,
+        );
         elf
     }
 
@@ -1334,7 +1717,12 @@ mod tests {
             h.update(&[0u8]);
         }
         h.update(&v["nanoda_stack_size_bytes"].as_u64().unwrap().to_le_bytes());
-        h.update(&v["con_ron_declarations_checked"].as_u64().unwrap().to_le_bytes());
+        h.update(
+            &v["con_ron_declarations_checked"]
+                .as_u64()
+                .unwrap()
+                .to_le_bytes(),
+        );
         let axioms = v["axioms"].as_array().unwrap();
         h.update(&(axioms.len() as u64).to_le_bytes());
         for ax in axioms {
@@ -1346,21 +1734,41 @@ mod tests {
         h.finalize().to_hex().to_string()
     }
 
-    fn make_admitted_fixture(with_lms: bool) -> (String, Vec<u8>, String, String, String, String) {
+    struct AdmittedFixture {
+        manifest_json: String,
+        so_bytes: Vec<u8>,
+        contract_id: String,
+        abi_id: String,
+        so_blake3: String,
+        pubkey_hex: String,
+        payload: WireManifestPayload,
+    }
+
+    fn make_admitted_fixture_with_opts(
+        code: &[u8],
+        trailing_exec_bytes: &[u8],
+        signer: &TestLmsSigner,
+        contract_id: &str,
+        abi_id: &str,
+    ) -> AdmittedFixture {
         let fn_name = "mcp_json_egress_gatekeeper";
-        let code = [0x48u8, 0x31, 0xc0, 0xc3]; // xor rax, rax; ret
-        let so_bytes = build_minimal_et_dyn_so(fn_name, &code);
-        let so_blake3 = blake3::hash(&so_bytes).to_hex().to_string();
-        let sym_b3_arr = *blake3::hash(&code).as_bytes();
+        let so_bytes =
+            build_minimal_et_dyn_so_with_trailing(fn_name, code, trailing_exec_bytes);
+        let so_b3_arr = *blake3::hash(&so_bytes).as_bytes();
+        let so_blake3 = blake3::Hash::from_bytes(so_b3_arr).to_hex().to_string();
+        let sym_b3_arr = *blake3::hash(code).as_bytes();
         let sym_b3_hex = blake3::Hash::from_bytes(sym_b3_arr).to_hex().to_string();
 
-        let spec_id = blake3::hash(b"embed-spec-v1").to_hex().to_string();
-        let contract_id = "1111111111111111111111111111111111111111111111111111111111111111".to_string();
-        let abi_id = "2222222222222222222222222222222222222222222222222222222222222222".to_string();
-        let dossier_blake3 = blake3::hash(b"embed-dossier-v1").to_hex().to_string();
+        let spec_id_arr = *blake3::hash(b"embed-spec-v1").as_bytes();
+        let spec_id = blake3::Hash::from_bytes(spec_id_arr).to_hex().to_string();
+        let contract_id_arr = decode_hex_32(contract_id, "contract_id").unwrap();
+        let abi_id_arr = decode_hex_32(abi_id, "abi_id").unwrap();
+        let dossier_b3_arr = *blake3::hash(b"embed-dossier-v1").as_bytes();
+        let dossier_blake3 = blake3::Hash::from_bytes(dossier_b3_arr).to_hex().to_string();
         let ssa_b3_arr = *blake3::hash(b"embed-ssa-v1").as_bytes();
         let ssa_blake3 = blake3::Hash::from_bytes(ssa_b3_arr).to_hex().to_string();
-        let merkle_v2_blake3 = blake3::hash(b"embed-merkle-v2").to_hex().to_string();
+        let merkle_v2_arr = *blake3::hash(b"embed-merkle-v2").as_bytes();
+        let merkle_v2_blake3 = blake3::Hash::from_bytes(merkle_v2_arr).to_hex().to_string();
         let alloc_b3_arr = *blake3::hash(b"embed-alloc-v1").as_bytes();
         let alloc_map_blake3 = blake3::Hash::from_bytes(alloc_b3_arr).to_hex().to_string();
         let header_blake3 = blake3::hash(b"embed-header-v1").to_hex().to_string();
@@ -1405,33 +1813,49 @@ mod tests {
         rr["receipt_blake3"] = serde_json::Value::String(rb3_hex.clone());
         let rb3_arr = decode_hex_32(&rb3_hex, "rb3").unwrap();
 
-        let kp = TestLmsSigner::from_seed(
-            [0x33u8; 16],
-            *blake3::hash(b"noble-embed-lms-seed").as_bytes(),
-        );
-        let pubkey_hex = kp.pubkey_hex();
-        let (lms_env_opt, lms_pk_opt, lms_q_opt) = if with_lms {
-            let msg = canonical_receipt_signing_message(&rb3_arr, &sym_b3_arr, &claim_id);
-            let sig_hex = kp.sign_hex(2, [0x77u8; 32], &msg);
-            let env = serde_json::json!({
-                "schema": LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA,
-                "signature_kind": LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
-                "receipt": rr,
-                "lms_signature_hex": sig_hex,
-            });
-            (Some(env), Some(pubkey_hex.clone()), Some(2u32))
-        } else {
-            (None, None, None)
-        };
-
         let impl_cert = compute_impl_cert_blake3(
-            &abi_id,
+            abi_id,
             &so_blake3,
             &sym_b3_hex,
             &ssa_blake3,
             &merkle_v2_blake3,
             &rb3_hex,
         );
+        let impl_cert_arr = decode_hex_32(&impl_cert, "impl_cert").unwrap();
+
+        let static_stack_bound_bytes = 512usize;
+        let signing_msg = canonical_boundary_package_signing_message(&BoundaryPackageSigningInputs {
+            spec_id: spec_id_arr,
+            contract_id: contract_id_arr,
+            abi_id: abi_id_arr,
+            dossier_blake3: dossier_b3_arr,
+            so_blake3: so_b3_arr,
+            impl_cert_blake3: impl_cert_arr,
+            merkle_v2_blake3: merkle_v2_arr,
+            static_stack_bound_bytes: static_stack_bound_bytes as u64,
+            receipt_blake3: rb3_arr,
+            symbol_text_blake3: sym_b3_arr,
+            claim_id,
+        });
+        let sig_hex = signer.sign_hex(2, [0x77u8; 32], &signing_msg);
+        let pubkey_hex = signer.pubkey_hex();
+
+        let lms_envelope = UntrustedBoundaryPackageLmsEnvelope {
+            schema: BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA.to_string(),
+            signature_kind: LMS_DOSSIER_APPROVAL_SIGNATURE_KIND.to_string(),
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.to_string(),
+            abi_id: abi_id.to_string(),
+            dossier_blake3: dossier_blake3.clone(),
+            so_blake3: so_blake3.clone(),
+            impl_cert_blake3: impl_cert.clone(),
+            merkle_v2_blake3: merkle_v2_blake3.clone(),
+            static_stack_bound_bytes: static_stack_bound_bytes as u64,
+            receipt_blake3: rb3_hex.clone(),
+            symbol_text_blake3: sym_b3_hex.clone(),
+            claim_id: claim_hex,
+            lms_signature_hex: sig_hex,
+        };
 
         let payload = WireManifestPayload {
             schema: BOUNDARY_PACKAGE_SCHEMA.to_string(),
@@ -1442,11 +1866,11 @@ mod tests {
             header_filename: format!("{fn_name}.h"),
             alloc_map_filename: format!("{fn_name}.alloc_map.json"),
             spec_id,
-            contract_id: contract_id.clone(),
-            abi_id: abi_id.clone(),
+            contract_id: contract_id.to_string(),
+            abi_id: abi_id.to_string(),
             dossier_blake3,
             ssa_blake3,
-            merkle_v2_blake3: Some(merkle_v2_blake3),
+            merkle_v2_blake3,
             so_blake3: so_blake3.clone(),
             so_size_bytes: so_bytes.len(),
             symbol_vaddr: 0x1000,
@@ -1454,7 +1878,7 @@ mod tests {
             symbol_text_blake3: sym_b3_hex,
             alloc_map_blake3,
             header_blake3,
-            static_stack_bound_bytes: 512,
+            static_stack_bound_bytes,
             frame_bytes: 464,
             saved_callee_regs: vec!["rbx".to_string()],
             elf_security: WireElfSecuritySummary {
@@ -1467,8 +1891,8 @@ mod tests {
                 dt_textrel_present: false,
                 dt_reloc_present: false,
             },
-            impl_cert_blake3: Some(impl_cert.clone()),
-            pcc_admission: Some(WirePccAdmission {
+            impl_cert_blake3: impl_cert.clone(),
+            pcc_admission: WirePccAdmission {
                 receipt_schema: "noble-pcc-store-world-regalloc-receipt/v1".to_string(),
                 subject_kind: "store_world_regalloc".to_string(),
                 trust_model: RELEASE_TRUST_MODEL.to_string(),
@@ -1479,119 +1903,242 @@ mod tests {
                 pcc_receipt_blake3: blake3::hash(b"pcc-file").to_hex().to_string(),
                 release_receipt_blake3: rb3_hex,
                 release_receipt: rr,
-                lms_envelope_filename: lms_env_opt.as_ref().map(|_| "lms-envelope.json".to_string()),
-                lms_envelope_blake3: lms_env_opt
-                    .as_ref()
-                    .map(|_| blake3::hash(b"lms-file").to_hex().to_string()),
-                lms_pubkey_hex: lms_pk_opt,
-                lms_leaf_index_q: lms_q_opt,
-                lms_envelope: lms_env_opt,
-            }),
+                lms_envelope_filename: "lms-envelope.json".to_string(),
+                lms_envelope_blake3: blake3::hash(b"lms-file").to_hex().to_string(),
+                lms_pubkey_hex: pubkey_hex.clone(),
+                lms_leaf_index_q: 2,
+                lms_envelope,
+            },
         };
-        let (pb3, mac) = compute_manifest_digests(&payload).unwrap();
-        let mut export_aliases = BTreeMap::new();
-        export_aliases.insert(fn_name.to_string(), impl_cert.clone());
+        let manifest_json = render_manifest_json(&payload, fn_name, &impl_cert);
+        AdmittedFixture {
+            manifest_json,
+            so_bytes,
+            contract_id: contract_id.to_string(),
+            abi_id: abi_id.to_string(),
+            so_blake3,
+            pubkey_hex,
+            payload,
+        }
+    }
 
-        let mut env_json = serde_json::to_value(&payload).unwrap();
+    fn render_manifest_json(
+        payload: &WireManifestPayload,
+        fn_name: &str,
+        impl_cert: &str,
+    ) -> String {
+        let (pb3, mac) = compute_manifest_digests(payload).unwrap();
+        let mut export_aliases = BTreeMap::new();
+        export_aliases.insert(fn_name.to_string(), impl_cert.to_string());
+        let mut env_json = serde_json::to_value(payload).unwrap();
         env_json["payload_blake3"] = serde_json::Value::String(pb3);
         env_json["keyed_mac_blake3"] = serde_json::Value::String(mac);
         env_json["export_aliases"] = serde_json::to_value(&export_aliases).unwrap();
-        let manifest_json = serde_json::to_string_pretty(&env_json).unwrap();
-        (manifest_json, so_bytes, contract_id, abi_id, so_blake3, pubkey_hex)
+        serde_json::to_string_pretty(&env_json).unwrap()
     }
 
     noble_bind_contract! {
-        mod test_bound_contract {
+        mod test_bound_contract_wrong_artifact {
             contract_id: "1111111111111111111111111111111111111111111111111111111111111111",
             abi_id: "2222222222222222222222222222222222222222222222222222222222222222",
             artifact_blake3: "3333333333333333333333333333333333333333333333333333333333333333",
+            lms_pubkey_hex: "0000000f0000000c333333333333333333333333333333330000000000000000000000000000000000000000000000000000000000000000",
         }
     }
 
     #[test]
-    fn load_admitted_boundary_package_and_lms_pin_succeed_and_reject_tamper() {
-        let (manifest_json, so_bytes, contract_id, abi_id, so_blake3, pubkey_hex) =
-            make_admitted_fixture(true);
+    fn load_admitted_boundary_package_pinned_succeeds_and_closes_p0_3_and_p2_1() {
+        let trusted_kp = TestLmsSigner::from_seed(
+            [0x33u8; 16],
+            *blake3::hash(b"noble-embed-lms-seed").as_bytes(),
+        );
+        let contract_id = "1111111111111111111111111111111111111111111111111111111111111111";
+        let abi_id = "2222222222222222222222222222222222222222222222222222222222222222";
+        let code = [0x48u8, 0x31, 0xc0, 0xc3]; // xor rax, rax; ret
+        let fix = make_admitted_fixture_with_opts(
+            &code,
+            &[0xCCu8; 12], // bounded 0xCC alignment padding allowed
+            &trusted_kp,
+            contract_id,
+            abi_id,
+        );
 
-        // 1. Standard admitted load
-        let binding = load_admitted_boundary_package(&manifest_json, &so_bytes, &contract_id)
-            .expect("valid triple-kernel-admitted bundle MUST load");
-        assert_eq!(binding.admission_status(), TRIPLE_KERNEL_ADMITTED_STATUS);
-        assert_eq!(binding.contract_id(), contract_id);
-        assert_eq!(binding.abi_id(), abi_id);
-        assert_eq!(binding.artifact_blake3(), so_blake3);
-        assert_eq!(binding.export_alias(), "mcp_json_egress_gatekeeper");
-
-        // 2. Full pinned load including SP 800-208 LMS public key
+        // 1. Valid caller-pinned LMS admission MUST succeed
         let pinned = load_admitted_boundary_package_pinned(
-            &manifest_json,
-            &so_bytes,
+            &fix.manifest_json,
+            &fix.so_bytes,
             &ContractPin {
-                contract_id: &contract_id,
-                abi_id: Some(&abi_id),
-                artifact_blake3: Some(&so_blake3),
-                lms_pubkey_hex: Some(&pubkey_hex),
+                contract_id: &fix.contract_id,
+                abi_id: Some(&fix.abi_id),
+                artifact_blake3: Some(&fix.so_blake3),
+                lms_pubkey_hex: &fix.pubkey_hex,
             },
         )
-        .expect("LMS-pinned load MUST succeed");
-        assert_eq!(pinned.lms_leaf_index_q(), Some(2));
-        assert_eq!(pinned.lms_authenticated_pubkey_hex(), Some(pubkey_hex.as_str()));
+        .expect("caller-pinned LMS load MUST succeed");
+        assert_eq!(pinned.admission_status(), TRIPLE_KERNEL_ADMITTED_STATUS);
+        assert_eq!(pinned.contract_id(), fix.contract_id);
+        assert_eq!(pinned.abi_id(), fix.abi_id);
+        assert_eq!(pinned.artifact_blake3(), fix.so_blake3);
+        assert_eq!(pinned.lms_leaf_index_q(), 2);
+        assert_eq!(pinned.lms_authenticated_pubkey_hex(), fix.pubkey_hex);
 
-        // 3. Macro-pinned artifact_blake3 mismatch MUST fail closed
-        let err_macro = test_bound_contract::load(&manifest_json, &so_bytes)
+        // 2. Macro 4-field pin catches artifact mismatch
+        let err_macro = test_bound_contract_wrong_artifact::load(&fix.manifest_json, &fix.so_bytes)
             .expect_err("wrong pinned artifact_blake3 MUST fail closed");
         assert_eq!(err_macro.code, "E_EMBED_ARTIFACT_MISMATCH");
 
-        // 4. Reject `unverified-build-artifact` fail-closed
-        let mut unv: serde_json::Value = serde_json::from_str(&manifest_json).unwrap();
-        unv["admission_status"] = serde_json::Value::String(UNVERIFIED_BUILD_ARTIFACT_STATUS.to_string());
-        let err_unv = load_admitted_boundary_package(
+        // 3. P0-3 Exploit A: attacker packages arbitrary shellcode `.so` with self-computed
+        //    public BLAKE3s + `keyed_mac_blake3` + attacker-owned LMS key -> MUST fail closed
+        //    against caller-pinned `trusted_kp.pubkey_hex()`!
+        let attacker_kp = TestLmsSigner::from_seed(
+            [0x99u8; 16],
+            *blake3::hash(b"attacker-shellcode-lms-seed").as_bytes(),
+        );
+        let shellcode = [0x48u8, 0xc7, 0xc0, 0x3b, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3];
+        let exploit_a = make_admitted_fixture_with_opts(
+            &shellcode,
+            &[],
+            &attacker_kp,
+            contract_id,
+            abi_id,
+        );
+        let err_a = load_admitted_boundary_package_pinned(
+            &exploit_a.manifest_json,
+            &exploit_a.so_bytes,
+            &ContractPin {
+                contract_id,
+                abi_id: Some(abi_id),
+                artifact_blake3: None,
+                lms_pubkey_hex: &fix.pubkey_hex,
+            },
+        )
+        .expect_err("P0-3 Exploit A (attacker-signed shellcode .so) MUST fail closed");
+        assert_eq!(err_a.code, "E_EMBED_LMS_SIGNATURE_INVALID");
+
+        // 4. P0-3 Exploit B (1): valid LMS signature from trusted key replayed under swapped
+        //    `contract_id` (with recomputed public MAC + impl_cert) -> MUST fail closed!
+        let swapped_contract = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut replay_payload = fix.payload.clone();
+        replay_payload.contract_id = swapped_contract.to_string();
+        replay_payload.pcc_admission.lms_envelope.contract_id = swapped_contract.to_string();
+        let replay_json = render_manifest_json(
+            &replay_payload,
+            &replay_payload.fn_name,
+            &replay_payload.impl_cert_blake3,
+        );
+        let err_b1 = load_admitted_boundary_package_pinned(
+            &replay_json,
+            &fix.so_bytes,
+            &ContractPin {
+                contract_id: swapped_contract,
+                abi_id: Some(abi_id),
+                artifact_blake3: None,
+                lms_pubkey_hex: &fix.pubkey_hex,
+            },
+        )
+        .expect_err("P0-3 Exploit B (replayed LMS sig under swapped contract_id) MUST fail closed");
+        assert_eq!(err_b1.code, "E_EMBED_LMS_SIGNATURE_INVALID");
+
+        // 5. P0-3 Exploit B (2): valid LMS signature replayed under swapped `abi_id` -> MUST fail closed!
+        let swapped_abi = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut replay_abi_payload = fix.payload.clone();
+        replay_abi_payload.abi_id = swapped_abi.to_string();
+        let new_ic = compute_impl_cert_blake3(
+            swapped_abi,
+            &replay_abi_payload.so_blake3,
+            &replay_abi_payload.symbol_text_blake3,
+            &replay_abi_payload.ssa_blake3,
+            &replay_abi_payload.merkle_v2_blake3,
+            &replay_abi_payload.pcc_admission.release_receipt_blake3,
+        );
+        replay_abi_payload.impl_cert_blake3 = new_ic.clone();
+        replay_abi_payload.pcc_admission.lms_envelope.abi_id = swapped_abi.to_string();
+        replay_abi_payload.pcc_admission.lms_envelope.impl_cert_blake3 = new_ic.clone();
+        let replay_abi_json =
+            render_manifest_json(&replay_abi_payload, &replay_abi_payload.fn_name, &new_ic);
+        let err_b2 = load_admitted_boundary_package_pinned(
+            &replay_abi_json,
+            &fix.so_bytes,
+            &ContractPin {
+                contract_id,
+                abi_id: Some(swapped_abi),
+                artifact_blake3: None,
+                lms_pubkey_hex: &fix.pubkey_hex,
+            },
+        )
+        .expect_err("P0-3 Exploit B (replayed LMS sig under swapped abi_id) MUST fail closed");
+        assert_eq!(err_b2.code, "E_EMBED_LMS_SIGNATURE_INVALID");
+
+        // 6. P0-3 Exploit B (3): extra unverified executable code appended in PF_X outside st_size
+        //    (even if signed!) -> MUST fail closed with `E_EMBED_UNVERIFIED_EXEC_BYTES`!
+        let extra_exec_fix = make_admitted_fixture_with_opts(
+            &code,
+            &[0x48, 0x31, 0xff, 0xc3], // unverified extra function bytes in PF_X!
+            &trusted_kp,
+            contract_id,
+            abi_id,
+        );
+        let err_b3 = load_admitted_boundary_package_pinned(
+            &extra_exec_fix.manifest_json,
+            &extra_exec_fix.so_bytes,
+            &ContractPin {
+                contract_id,
+                abi_id: Some(abi_id),
+                artifact_blake3: None,
+                lms_pubkey_hex: &extra_exec_fix.pubkey_hex,
+            },
+        )
+        .expect_err("P0-3 Exploit B (extra unverified executable bytes in PF_X) MUST fail closed");
+        assert_eq!(err_b3.code, "E_EMBED_UNVERIFIED_EXEC_BYTES");
+
+        // 7. P2-1: duplicate JSON keys in manifest -> MUST fail closed (`E_EMBED_DUPLICATE_JSON_KEY`)
+        let dup_json = fix
+            .manifest_json
+            .replacen("\"schema\":", "\"schema\": \"ignored\", \"schema\":", 1);
+        let err_dup = load_admitted_boundary_package_pinned(
+            &dup_json,
+            &fix.so_bytes,
+            &ContractPin {
+                contract_id,
+                abi_id: Some(abi_id),
+                artifact_blake3: Some(&fix.so_blake3),
+                lms_pubkey_hex: &fix.pubkey_hex,
+            },
+        )
+        .expect_err("duplicate JSON keys MUST fail closed");
+        assert_eq!(err_dup.code, "E_EMBED_DUPLICATE_JSON_KEY");
+
+        // 8. P2-1: unknown JSON field in manifest -> MUST fail closed (`E_EMBED_MANIFEST_PARSE`)
+        let mut unk_val: serde_json::Value = serde_json::from_str(&fix.manifest_json).unwrap();
+        unk_val["shadow_field"] = serde_json::json!(true);
+        let err_unk = load_admitted_boundary_package_pinned(
+            &serde_json::to_string(&unk_val).unwrap(),
+            &fix.so_bytes,
+            &ContractPin {
+                contract_id,
+                abi_id: Some(abi_id),
+                artifact_blake3: Some(&fix.so_blake3),
+                lms_pubkey_hex: &fix.pubkey_hex,
+            },
+        )
+        .expect_err("unknown manifest field MUST fail closed");
+        assert_eq!(err_unk.code, "E_EMBED_MANIFEST_PARSE");
+
+        // 9. Reject `unverified-build-artifact` fail-closed
+        let mut unv: serde_json::Value = serde_json::from_str(&fix.manifest_json).unwrap();
+        unv["admission_status"] =
+            serde_json::Value::String(UNVERIFIED_BUILD_ARTIFACT_STATUS.to_string());
+        let err_unv = load_admitted_boundary_package_pinned(
             &serde_json::to_string(&unv).unwrap(),
-            &so_bytes,
-            &contract_id,
+            &fix.so_bytes,
+            &ContractPin {
+                contract_id,
+                abi_id: Some(abi_id),
+                artifact_blake3: Some(&fix.so_blake3),
+                lms_pubkey_hex: &fix.pubkey_hex,
+            },
         )
         .expect_err("unverified-build-artifact MUST fail closed");
         assert_eq!(err_unv.code, "E_EMBED_UNVERIFIED_ARTIFACT");
-
-        // 5. Reject 1-bit tamper in `.so` code bytes fail-closed
-        let mut bad_so = so_bytes.clone();
-        bad_so[0x1000] ^= 0x01;
-        let err_so = load_admitted_boundary_package(&manifest_json, &bad_so, &contract_id)
-            .expect_err("1-bit .so tamper MUST fail closed");
-        assert_eq!(err_so.code, "E_EMBED_SO_TAMPERED");
-
-        // 6. Reject 1-bit tamper in manifest JSON fail-closed
-        let mut bad_m: serde_json::Value = serde_json::from_str(&manifest_json).unwrap();
-        bad_m["static_stack_bound_bytes"] = serde_json::json!(520u64);
-        let err_m = load_admitted_boundary_package(
-            &serde_json::to_string(&bad_m).unwrap(),
-            &so_bytes,
-            &contract_id,
-        )
-        .expect_err("1-bit manifest tamper MUST fail closed");
-        assert_eq!(err_m.code, "E_EMBED_MANIFEST_TAMPERED");
-
-        // 7. Reject wrong contract_id fail-closed
-        let err_cid = load_admitted_boundary_package(&manifest_json, &so_bytes, &"f".repeat(64))
-            .expect_err("wrong contract_id MUST fail closed");
-        assert_eq!(err_cid.code, "E_EMBED_CONTRACT_MISMATCH");
-
-        // 8. Reject wrong LMS public key fail-closed
-        let wrong_kp = TestLmsSigner::from_seed(
-            [0x33u8; 16],
-            *blake3::hash(b"wrong-embed-lms-seed").as_bytes(),
-        );
-        let err_lms = load_admitted_boundary_package_pinned(
-            &manifest_json,
-            &so_bytes,
-            &ContractPin {
-                contract_id: &contract_id,
-                abi_id: Some(&abi_id),
-                artifact_blake3: Some(&so_blake3),
-                lms_pubkey_hex: Some(&wrong_kp.pubkey_hex()),
-            },
-        )
-        .expect_err("wrong LMS public key MUST fail closed");
-        assert_eq!(err_lms.code, "E_EMBED_LMS_SIGNATURE_INVALID");
     }
 }

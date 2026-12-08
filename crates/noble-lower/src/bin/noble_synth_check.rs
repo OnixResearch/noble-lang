@@ -2127,145 +2127,192 @@ fn load_and_verify_dossier(dossier_path: &Path) -> Result<VerifiedDossier, (Stri
         ));
     }
 
-    let mut spec_json_val: Option<Value> = None;
-    if let Some(spec_canon) = outer.get("spec_canonical_json").and_then(Value::as_str) {
-        let raw_hash = blake3_domain(DOMAIN_SPEC, spec_canon.as_bytes());
-        if raw_hash != declared_spec_id {
-            return Err((
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                format!("spec_id mismatch: declared {declared_spec_id}, recomputed {raw_hash}"),
-                json!({ "layer": 1, "declared": declared_spec_id, "recomputed": raw_hash }),
-            ));
-        }
-        let parsed: Value = serde_json::from_str(spec_canon).map_err(|e| {
+    let spec_canon = outer
+        .get("spec_canonical_json")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
             (
-                "E_SYNTH_DOSSIER_PARSE".to_string(),
-                format!("invalid spec_canonical_json: {e}"),
-                json!({ "layer": 1 }),
+                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+                "missing required Layer 1 `spec_canonical_json` in dossier artifact".to_string(),
+                json!({ "layer": 1, "missing_field": "spec_canonical_json" }),
             )
         })?;
-        if let (Some(ast), Some(sem_id)) = (
-            parsed.get("pure_spec_ast"),
-            parsed.get("spec_sem_id").and_then(Value::as_str),
-        ) {
-            let computed = compute_spec_id(ast, sem_id).map_err(|e| {
-                (
-                    "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                    format!("compute_spec_id failed: {e}"),
-                    json!({ "layer": 1 }),
-                )
-            })?;
-            if computed.spec_id != declared_spec_id {
-                return Err((
-                    "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                    format!(
-                        "canonical spec_id mismatch: declared {declared_spec_id}, computed {}",
-                        computed.spec_id
-                    ),
-                    json!({ "layer": 1, "declared": declared_spec_id, "recomputed": computed.spec_id }),
-                ));
-            }
-        }
-        spec_json_val = Some(parsed);
+    let spec_raw_hash = blake3_domain(DOMAIN_SPEC, spec_canon.as_bytes());
+    if spec_raw_hash != declared_spec_id {
+        return Err((
+            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+            format!("spec_id mismatch: declared {declared_spec_id}, recomputed {spec_raw_hash}"),
+            json!({ "layer": 1, "declared": declared_spec_id, "recomputed": spec_raw_hash }),
+        ));
     }
+    let parsed_spec: Value = serde_json::from_str(spec_canon).map_err(|e| {
+        (
+            "E_SYNTH_DOSSIER_PARSE".to_string(),
+            format!("invalid spec_canonical_json: {e}"),
+            json!({ "layer": 1 }),
+        )
+    })?;
+    let spec_ast = parsed_spec.get("pure_spec_ast").ok_or_else(|| {
+        (
+            "E_SYNTH_DOSSIER_PARSE".to_string(),
+            "spec_canonical_json missing required `pure_spec_ast` field".to_string(),
+            json!({ "layer": 1, "missing_field": "pure_spec_ast" }),
+        )
+    })?;
+    let spec_sem_id = parsed_spec
+        .get("spec_sem_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                "E_SYNTH_DOSSIER_PARSE".to_string(),
+                "spec_canonical_json missing required `spec_sem_id` string".to_string(),
+                json!({ "layer": 1, "missing_field": "spec_sem_id" }),
+            )
+        })?;
+    let computed_spec = compute_spec_id(spec_ast, spec_sem_id).map_err(|e| {
+        (
+            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+            format!("compute_spec_id failed: {e}"),
+            json!({ "layer": 1 }),
+        )
+    })?;
+    if computed_spec.spec_id != declared_spec_id {
+        return Err((
+            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+            format!(
+                "canonical spec_id mismatch: declared {declared_spec_id}, computed {}",
+                computed_spec.spec_id
+            ),
+            json!({ "layer": 1, "declared": declared_spec_id, "recomputed": computed_spec.spec_id }),
+        ));
+    }
+    let spec_json_val: Option<Value> = Some(parsed_spec);
 
-    let mut contract_json_val: Option<Value> = None;
-    if let Some(contract_canon) = outer.get("contract_canonical_json").and_then(Value::as_str) {
-        let raw_hash = blake3_domain(DOMAIN_CONTRACT, contract_canon.as_bytes());
-        if raw_hash != declared_contract_id {
-            return Err((
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                format!(
-                    "contract_id mismatch: declared {declared_contract_id}, recomputed {raw_hash}"
-                ),
-                json!({ "layer": 2, "declared": declared_contract_id, "recomputed": raw_hash }),
-            ));
-        }
-        let parsed: Value = serde_json::from_str(contract_canon).map_err(|e| {
+    let contract_canon = outer
+        .get("contract_canonical_json")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
             (
-                "E_SYNTH_DOSSIER_PARSE".to_string(),
-                format!("invalid contract_canonical_json: {e}"),
-                json!({ "layer": 2 }),
+                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+                "missing required Layer 2 `contract_canonical_json` in dossier artifact".to_string(),
+                json!({ "layer": 2, "missing_field": "contract_canonical_json" }),
             )
         })?;
-        if parsed.get("spec_id").and_then(Value::as_str) != Some(declared_spec_id.as_str()) {
-            return Err((
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                "contract_canonical_json.spec_id does not bind identity.spec_id".to_string(),
-                json!({ "layer": 2 }),
-            ));
-        }
-        if let Ok(ci) = serde_json::from_value::<ContractInput>(parsed.clone()) {
-            let computed = compute_contract_id(&ci).map_err(|e| {
-                (
-                    "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                    format!("compute_contract_id failed: {e}"),
-                    json!({ "layer": 2 }),
-                )
-            })?;
-            if computed.contract_id != declared_contract_id {
-                return Err((
-                    "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                    format!(
-                        "canonical contract_id mismatch: declared {declared_contract_id}, computed {}",
-                        computed.contract_id
-                    ),
-                    json!({ "layer": 2, "declared": declared_contract_id, "recomputed": computed.contract_id }),
-                ));
-            }
-        }
-        contract_json_val = Some(parsed);
+    let contract_raw_hash = blake3_domain(DOMAIN_CONTRACT, contract_canon.as_bytes());
+    if contract_raw_hash != declared_contract_id {
+        return Err((
+            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+            format!(
+                "contract_id mismatch: declared {declared_contract_id}, recomputed {contract_raw_hash}"
+            ),
+            json!({ "layer": 2, "declared": declared_contract_id, "recomputed": contract_raw_hash }),
+        ));
     }
+    let parsed_contract: Value = serde_json::from_str(contract_canon).map_err(|e| {
+        (
+            "E_SYNTH_DOSSIER_PARSE".to_string(),
+            format!("invalid contract_canonical_json: {e}"),
+            json!({ "layer": 2 }),
+        )
+    })?;
+    if parsed_contract.get("spec_id").and_then(Value::as_str) != Some(declared_spec_id.as_str()) {
+        return Err((
+            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+            "contract_canonical_json.spec_id does not bind identity.spec_id".to_string(),
+            json!({ "layer": 2 }),
+        ));
+    }
+    let ci: ContractInput = serde_json::from_value(parsed_contract.clone()).map_err(|e| {
+        (
+            "E_SYNTH_DOSSIER_PARSE".to_string(),
+            format!("contract_canonical_json failed ContractInput schema decode: {e}"),
+            json!({ "layer": 2 }),
+        )
+    })?;
+    let computed_contract = compute_contract_id(&ci).map_err(|e| {
+        (
+            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+            format!("compute_contract_id failed: {e}"),
+            json!({ "layer": 2 }),
+        )
+    })?;
+    if computed_contract.contract_id != declared_contract_id {
+        return Err((
+            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+            format!(
+                "canonical contract_id mismatch: declared {declared_contract_id}, computed {}",
+                computed_contract.contract_id
+            ),
+            json!({ "layer": 2, "declared": declared_contract_id, "recomputed": computed_contract.contract_id }),
+        ));
+    }
+    let contract_json_val: Option<Value> = Some(parsed_contract);
 
-    let mut abi_json_val: Option<Value> = None;
-    if let Some(abi_canon) = outer.get("abi_canonical_json").and_then(Value::as_str) {
-        let raw_hash = blake3_domain(DOMAIN_ABI, abi_canon.as_bytes());
-        let abi_listed = abi_entries
-            .iter()
-            .any(|e| e.get("abi_id").and_then(Value::as_str) == Some(raw_hash.as_str()));
-        if !abi_listed {
-            return Err((
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                format!("abi_id mismatch: declared {declared_abi_id}, recomputed {raw_hash}"),
-                json!({ "layer": 3, "declared": declared_abi_id, "recomputed": raw_hash }),
-            ));
-        }
-        let parsed: Value = serde_json::from_str(abi_canon).map_err(|e| {
+    let abi_canon = outer
+        .get("abi_canonical_json")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
             (
-                "E_SYNTH_DOSSIER_PARSE".to_string(),
-                format!("invalid abi_canonical_json: {e}"),
-                json!({ "layer": 3 }),
+                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+                "missing required Layer 3 `abi_canonical_json` in dossier artifact".to_string(),
+                json!({ "layer": 3, "missing_field": "abi_canonical_json" }),
             )
         })?;
-        if parsed.get("contract_id").and_then(Value::as_str) != Some(declared_contract_id.as_str())
-        {
-            return Err((
-                "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                "abi_canonical_json.contract_id does not bind identity.contract_id".to_string(),
-                json!({ "layer": 3 }),
-            ));
-        }
-        if let Ok(ai) = serde_json::from_value::<AbiInput>(parsed.clone()) {
-            let computed = compute_abi_id(&ai).map_err(|e| {
-                (
-                    "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                    format!("compute_abi_id failed: {e}"),
-                    json!({ "layer": 3 }),
-                )
-            })?;
-            if computed.abi_id != raw_hash {
-                return Err((
-                    "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-                    format!(
-                        "canonical abi_id mismatch: raw {raw_hash}, computed {}",
-                        computed.abi_id
-                    ),
-                    json!({ "layer": 3 }),
-                ));
-            }
-        }
-        abi_json_val = Some(parsed);
+    let abi_raw_hash = blake3_domain(DOMAIN_ABI, abi_canon.as_bytes());
+    let abi_listed = abi_entries
+        .iter()
+        .any(|e| e.get("abi_id").and_then(Value::as_str) == Some(abi_raw_hash.as_str()));
+    if !abi_listed {
+        return Err((
+            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+            format!("abi_id mismatch: declared {declared_abi_id}, recomputed {abi_raw_hash}"),
+            json!({ "layer": 3, "declared": declared_abi_id, "recomputed": abi_raw_hash }),
+        ));
     }
+    let parsed_abi: Value = serde_json::from_str(abi_canon).map_err(|e| {
+        (
+            "E_SYNTH_DOSSIER_PARSE".to_string(),
+            format!("invalid abi_canonical_json: {e}"),
+            json!({ "layer": 3 }),
+        )
+    })?;
+    if parsed_abi.get("contract_id").and_then(Value::as_str) != Some(declared_contract_id.as_str())
+    {
+        return Err((
+            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+            "abi_canonical_json.contract_id does not bind identity.contract_id".to_string(),
+            json!({ "layer": 3 }),
+        ));
+    }
+    let ai: AbiInput = serde_json::from_value(parsed_abi.clone()).map_err(|e| {
+        (
+            "E_SYNTH_DOSSIER_PARSE".to_string(),
+            format!("abi_canonical_json failed AbiInput schema decode: {e}"),
+            json!({ "layer": 3 }),
+        )
+    })?;
+    let computed_abi = compute_abi_id(&ai).map_err(|e| {
+        (
+            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+            format!("compute_abi_id failed: {e}"),
+            json!({ "layer": 3 }),
+        )
+    })?;
+    if computed_abi.abi_id != abi_raw_hash {
+        return Err((
+            "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
+            format!(
+                "canonical abi_id mismatch: raw {abi_raw_hash}, computed {}",
+                computed_abi.abi_id
+            ),
+            json!({ "layer": 3, "declared": abi_raw_hash, "recomputed": computed_abi.abi_id }),
+        ));
+    }
+    let abi_json_val: Option<Value> = Some(parsed_abi);
 
     // 3. Verify every oracle vector's `vector_blake3` when present
     let oracle_vectors: Vec<Value> = dossier_obj
@@ -6162,9 +6209,12 @@ mod tests {
             "abi_canonical_json": abi_id_res.canonical_json,
             "dossier": dossier_full
         });
+        static DOSSIER_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = DOSSIER_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "noble-synth-test-dossier-{}-{}-{}-{}.json",
+            "noble-synth-test-dossier-{}-{}-{}-{}-{}.json",
             std::process::id(),
+            seq,
             max_stack_bytes,
             max_text_bytes,
             u8::from(tamper_dossier_hash)
@@ -6321,5 +6371,94 @@ fn custom_add_kernel(buf.u8 %ro_in, buf.u8 %wr_out, %k: i64, %mode: i64) -> i64 
         let _ = std::fs::remove_file(dossier_tampered);
         let _ = std::fs::remove_file(dossier_tiny_stack);
         let _ = std::fs::remove_file(dossier_tiny_code);
+    }
+
+    #[test]
+    fn dossier_gate_rejects_missing_or_schema_invalid_canonical_json_layers() {
+        let base_path = build_custom_declarative_dossier_file(512, 4096, false);
+        let base_raw = std::fs::read_to_string(&base_path).expect("read base dossier");
+        let base_val: Value = serde_json::from_str(&base_raw).expect("parse base dossier");
+        let tmp_dir = std::env::temp_dir();
+
+        // 1. Missing spec_canonical_json / contract_canonical_json / abi_canonical_json MUST fail closed
+        for field in [
+            "spec_canonical_json",
+            "contract_canonical_json",
+            "abi_canonical_json",
+        ] {
+            let mut stripped = base_val.clone();
+            stripped.as_object_mut().expect("obj").remove(field);
+            let p = tmp_dir.join(format!("p2_5_missing_{field}_{}.json", std::process::id()));
+            std::fs::write(&p, serde_json::to_string_pretty(&stripped).unwrap()).unwrap();
+            let err = load_and_verify_dossier(&p)
+                .expect_err(&format!("missing {field} MUST fail closed"));
+            assert_eq!(err.0, "E_SYNTH_DOSSIER_INTEGRITY");
+            let _ = std::fs::remove_file(&p);
+        }
+
+        // 2. Schema-invalid contract_canonical_json (missing `types` / `ownership`) MUST fail closed
+        {
+            let mut bad = base_val.clone();
+            let spec_id = bad["dossier"]["identity"]["spec_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let bad_contract = serde_json::to_string(&json!({ "spec_id": spec_id })).unwrap();
+            let bad_cid = blake3_domain(DOMAIN_CONTRACT, bad_contract.as_bytes());
+            bad["contract_canonical_json"] = Value::String(bad_contract);
+            bad["dossier"]["identity"]["contract_id"] = Value::String(bad_cid);
+            // Recompute dossier_blake3 so we specifically hit Layer 2 schema decode failure
+            let d_obj = bad["dossier"].as_object().unwrap().clone();
+            let mut core = Map::new();
+            for (k, v) in d_obj {
+                if k != "dossier_blake3" {
+                    core.insert(k, v);
+                }
+            }
+            let new_db3 = blake3_domain(
+                DOMAIN_DOSSIER,
+                &canonical_json_bytes(&Value::Object(core)).unwrap(),
+            );
+            bad["dossier"]["dossier_blake3"] = Value::String(new_db3);
+            let p = tmp_dir.join(format!("p2_5_bad_contract_schema_{}.json", std::process::id()));
+            std::fs::write(&p, serde_json::to_string_pretty(&bad).unwrap()).unwrap();
+            let err = load_and_verify_dossier(&p)
+                .expect_err("schema-invalid contract_canonical_json MUST fail closed");
+            assert_eq!(err.0, "E_SYNTH_DOSSIER_PARSE");
+            let _ = std::fs::remove_file(&p);
+        }
+
+        // 3. Schema-invalid abi_canonical_json (missing `target` / `calling_conv`) MUST fail closed
+        {
+            let mut bad = base_val.clone();
+            let contract_id = bad["dossier"]["identity"]["contract_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let bad_abi = serde_json::to_string(&json!({ "contract_id": contract_id })).unwrap();
+            let bad_aid = blake3_domain(DOMAIN_ABI, bad_abi.as_bytes());
+            bad["abi_canonical_json"] = Value::String(bad_abi);
+            bad["dossier"]["identity"]["abi_ids"][0]["abi_id"] = Value::String(bad_aid);
+            let d_obj = bad["dossier"].as_object().unwrap().clone();
+            let mut core = Map::new();
+            for (k, v) in d_obj {
+                if k != "dossier_blake3" {
+                    core.insert(k, v);
+                }
+            }
+            let new_db3 = blake3_domain(
+                DOMAIN_DOSSIER,
+                &canonical_json_bytes(&Value::Object(core)).unwrap(),
+            );
+            bad["dossier"]["dossier_blake3"] = Value::String(new_db3);
+            let p = tmp_dir.join(format!("p2_5_bad_abi_schema_{}.json", std::process::id()));
+            std::fs::write(&p, serde_json::to_string_pretty(&bad).unwrap()).unwrap();
+            let err = load_and_verify_dossier(&p)
+                .expect_err("schema-invalid abi_canonical_json MUST fail closed");
+            assert_eq!(err.0, "E_SYNTH_DOSSIER_PARSE");
+            let _ = std::fs::remove_file(&p);
+        }
+
+        let _ = std::fs::remove_file(&base_path);
     }
 }

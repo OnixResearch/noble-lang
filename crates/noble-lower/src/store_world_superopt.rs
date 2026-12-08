@@ -2850,6 +2850,19 @@ impl<'a> SuperoptEmitter<'a> {
                                 let s2_c = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
                                 if s2_c != Gpr::Rax {
                                     self.emit_forward_overlap_guard(md_r, 0, s2_c, fallback_lbl);
+                                } else {
+                                    // Spilled src2 is materialized in Rax; emit forward-overlap
+                                    // guard for `1 <= md_r - src2 < 32` without clobbering md_r:
+                                    //   sub rax, md_r   -> rax = src2 - md_r
+                                    //   neg rax         -> rax = md_r - src2
+                                    //   sub rax, 1      -> rax = (md_r - src2) - 1
+                                    //   cmp rax, 31
+                                    //   jb fallback_lbl
+                                    emit_alu_rr(&mut self.code.cur, 0x29, Gpr::Rax, md_r);
+                                    self.code.cur.extend_from_slice(&[0x48, 0xf7, 0xd8]);
+                                    emit_alu_ri(&mut self.code.cur, 5, Gpr::Rax, 1);
+                                    emit_alu_ri(&mut self.code.cur, 7, Gpr::Rax, 31);
+                                    self.code.emit_jcc(0x82, fallback_lbl);
                                 }
                                 self.emit_forward_overlap_guard(md_r, 0, dst_r, fallback_lbl);
                             }
@@ -4052,6 +4065,97 @@ int main(int argc, char **argv) {
 }
 
 #[cfg(test)]
+const ZEN5_ABI_TRAMPOLINE_ASM: &str = r#"
+.text
+.globl call_abi_checked
+.type call_abi_checked, @function
+call_abi_checked:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $24, %rsp
+    movq %rdi, 0(%rsp)
+    movq %rsp, 8(%rsp)
+    movq %r9, 16(%rsp)
+
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    movq %r8,  %rcx
+
+    movabsq $0xA5A5A5A5DEADBEEF, %rax
+    leaq -4096(%rsp), %r11
+    movq $512, %rbx
+.Lpoison_loop:
+    movq %rax, (%r11)
+    addq $8, %r11
+    decq %rbx
+    jnz .Lpoison_loop
+
+    movabsq $0x1111222233334444, %rbx
+    movabsq $0x2222333344445555, %rbp
+    movabsq $0x3333444455556666, %r12
+    movabsq $0x4444555566667777, %r13
+    movabsq $0x5555666677778888, %r14
+    movabsq $0x6666777788889999, %r15
+
+    movq 0(%rsp), %r10
+    call *%r10
+
+    xorq %rcx, %rcx
+    movabsq $0x1111222233334444, %rdx
+    cmpq %rdx, %rbx
+    je .Lok_rbx
+    orq $1, %rcx
+.Lok_rbx:
+    movabsq $0x2222333344445555, %rdx
+    cmpq %rdx, %rbp
+    je .Lok_rbp
+    orq $2, %rcx
+.Lok_rbp:
+    movabsq $0x3333444455556666, %rdx
+    cmpq %rdx, %r12
+    je .Lok_r12
+    orq $4, %rcx
+.Lok_r12:
+    movabsq $0x4444555566667777, %rdx
+    cmpq %rdx, %r13
+    je .Lok_r13
+    orq $8, %rcx
+.Lok_r13:
+    movabsq $0x5555666677778888, %rdx
+    cmpq %rdx, %r14
+    je .Lok_r14
+    orq $16, %rcx
+.Lok_r14:
+    movabsq $0x6666777788889999, %rdx
+    cmpq %rdx, %r15
+    je .Lok_r15
+    orq $32, %rcx
+.Lok_r15:
+    cmpq 8(%rsp), %rsp
+    je .Lok_rsp
+    orq $64, %rcx
+.Lok_rsp:
+    movq 16(%rsp), %r9
+    movq %rcx, (%r9)
+
+    addq $24, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
+.size call_abi_checked, .-call_abi_checked
+.section .note.GNU-stack,"",@progbits
+"#;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -4193,5 +4297,311 @@ mod tests {
                 k.avx2_instructions,
             );
         }
+    }
+
+    #[test]
+    fn superopt_add32x8_mirror_spilled_src2_forward_overlap_guard_parity() {
+        // Construct a 4-arg kernel whose `Add32x8` loop has a conditional mirror store
+        // (`mirror_dst_slot` = `%mdst`) and high live register pressure across the loop so
+        // `src2_slot` (`%src2`, arg 2) spills to the stack (`SlotLoc::Stack`) while `%mdst`
+        // (arg 3) remains in a GPR (`SlotLoc::Reg`), triggering the exact P1-4 branch
+        // (`!no_ov_m && md_r != Rax && s2_c == Gpr::Rax`).
+        const KERNEL_NSSA: &str = r#"
+@pre writable_const 0 64
+@pre readable_const 1 64
+@pre readable_const 2 64
+@pre writable_const 3 64
+fn superopt_spilled_src2_mirror_add(buf.u8 %dst, buf.u8 %src1, buf.u8 %src2, buf.u8 %mdst) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c28 = const 28
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c44 = const 44
+  %m60 = const 60
+  %m32 = const 0xffffffff
+
+  // Create 12 independent loaded scalars (cannot be folded as FoldedAddr!) live across the
+  // SIMD loop + repeated hot uses of %mdst so %mdst stays in a GPR while %src2 spills to stack.
+  %h0 = buf.load.u32 %src1, %c0
+  %h1 = buf.load.u32 %src1, %c4
+  %h2 = buf.load.u32 %src1, %c8
+  %h3 = buf.load.u32 %src1, %c12
+  %h4 = buf.load.u32 %src1, %c16
+  %h5 = buf.load.u32 %src1, %c20
+  %h6 = buf.load.u32 %src1, %c24
+  %h7 = buf.load.u32 %src1, %c28
+  %h8 = buf.load.u32 %src1, %c32
+  %h9 = buf.load.u32 %src1, %c36
+  %h10 = buf.load.u32 %src1, %c40
+  %h11 = buf.load.u32 %src1, %c44
+  %cond = i64.or %c1, %c0
+
+  // Reference %mdst before and after the loop so its spill priority strictly beats %src2.
+  %pre_m = buf.load.u32 %mdst, %c0
+
+  for %i in 0..%c16 {
+    %sh = i64.shl %i, %c2
+    %off = i64.and %sh, %m60
+    %a = buf.load.u32 %src1, %off
+    %b = buf.load.u32 %src2, %off
+    %sum = i64.add %a, %b
+    %out_w = i64.and %sum, %m32
+    buf.store.u32 %dst, %off, %out_w
+    if %cond {
+      buf.store.u32 %mdst, %off, %out_w
+    } else {
+    }
+  }
+
+  // Keep %h0..%h11 and %mdst hot inside a post-loop so their register-allocation priority
+  // strictly beats %src2 (which is only touched once at the SIMD loop), forcing %src2 to spill
+  // to `SlotLoc::Stack` while %mdst stays in `SlotLoc::Reg`!
+  let mut %acc = 0
+  for %j0 in 0..%c1 {
+    for %j1 in 0..%c2 {
+      for %j2 in 0..%c4 {
+        %m0 = buf.load.u32 %mdst, %c0
+        %m1 = buf.load.u32 %mdst, %c8
+        %acc = i64.xor %acc, %h0
+        %acc = i64.add %acc, %h0
+        %acc = i64.xor %acc, %h1
+        %acc = i64.add %acc, %h1
+        %acc = i64.xor %acc, %h2
+        %acc = i64.add %acc, %h2
+        %acc = i64.xor %acc, %h3
+        %acc = i64.add %acc, %h3
+        %acc = i64.xor %acc, %h4
+        %acc = i64.add %acc, %h4
+        %acc = i64.xor %acc, %h5
+        %acc = i64.add %acc, %h5
+        %acc = i64.xor %acc, %h6
+        %acc = i64.add %acc, %h6
+        %acc = i64.xor %acc, %h7
+        %acc = i64.add %acc, %h7
+        %acc = i64.xor %acc, %h8
+        %acc = i64.add %acc, %h8
+        %acc = i64.xor %acc, %h9
+        %acc = i64.add %acc, %h9
+        %acc = i64.xor %acc, %h10
+        %acc = i64.add %acc, %h10
+        %acc = i64.xor %acc, %h11
+        %acc = i64.add %acc, %h11
+        %acc = i64.xor %acc, %m0
+        %acc = i64.xor %acc, %m1
+        %acc = i64.xor %acc, %pre_m
+      }
+    }
+  }
+  ret %acc
+}
+"#;
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let prog = parse_store_world_ssa(KERNEL_NSSA, &reg).expect("parse kernel");
+        let plan = build_superopt_plan(&prog).expect("build superopt plan");
+
+        // Confirm the exact P1-4 trigger conditions are satisfied:
+        // 1. Add32x8 with mirror_dst_slot matched
+        let (src2_slot, md_slot) = plan
+            .simd_loops
+            .values()
+            .find_map(|p| match *p {
+                SimdLoopPlan::Add32x8 {
+                    src2_slot,
+                    mirror_dst_slot: Some(md_slot),
+                    ..
+                } => Some((src2_slot, md_slot)),
+                _ => None,
+            })
+            .expect("expected Add32x8 with conditional mirror_dst_slot");
+        assert!(
+            matches!(plan.slot_locs[src2_slot], SlotLoc::Stack(_)),
+            "regression test must spill src2_slot (got {:?})",
+            plan.slot_locs[src2_slot]
+        );
+        assert!(
+            matches!(plan.slot_locs[md_slot], SlotLoc::Reg(_)),
+            "regression test must keep mirror_dst_slot in a GPR (got {:?})",
+            plan.slot_locs[md_slot]
+        );
+
+        let base = compile_store_world_regalloc(&prog).expect("compile baseline");
+        let opt = compile_store_world_ssa_superopt(KERNEL_NSSA, None).expect("compile superopt");
+        assert_eq!(opt.witness.stats.avx2_add32_8x_loops, 1);
+        assert_eq!(opt.witness.simd_sites.len(), 1);
+        assert_eq!(
+            opt.witness.simd_sites[0].kind,
+            SuperoptSimdKind::Add32x8WithCondMirror
+        );
+        assert!(
+            opt.witness.simd_sites[0].runtime_alias_guarded,
+            "mirror_dst vs spilled src2 must be runtime alias guarded"
+        );
+
+        // Live AMD Zen 5 PROT_NONE + poisoned-stack parity harness sweeping ALL forward-overlap
+        // deltas `mirror_dst - src2 ∈ 0..=32` (specifically catching 1..=31 where missing guard
+        // miscompiles!).
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-p1-4-spilled-src2-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        let base_bin = tmp_dir.join("base.bin");
+        let opt_bin = tmp_dir.join("opt.bin");
+        let tramp_s = tmp_dir.join("tramp.S");
+        let harness_c = tmp_dir.join("harness.c");
+        let exe = tmp_dir.join("p1_4_parity");
+
+        std::fs::write(&base_bin, &base.text_bytes).expect("write base");
+        std::fs::write(&opt_bin, &opt.text_bytes).expect("write opt");
+        std::fs::write(&tramp_s, ZEN5_ABI_TRAMPOLINE_ASM).expect("write tramp");
+
+        let c_src = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+extern uint64_t call_abi_checked(
+    void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *clob
+);
+
+static uint8_t *alloc_guarded(size_t pages_bytes) {
+    size_t total = 4096 + pages_bytes + 4096;
+    uint8_t *b = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (b == MAP_FAILED) { perror("mmap"); exit(2); }
+    if (mprotect(b, 4096, PROT_NONE) != 0) exit(2);
+    if (mprotect(b + 4096 + pages_bytes, 4096, PROT_NONE) != 0) exit(2);
+    return b + 4096;
+}
+
+static void *load_rx(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) exit(2);
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    rewind(f);
+    size_t pages = (((size_t)n + 4095) / 4096) * 4096;
+    uint8_t *p = alloc_guarded(pages);
+    memset(p, 0xCC, pages);
+    if (fread(p, 1, (size_t)n, f) != (size_t)n) exit(2);
+    fclose(f);
+    if (mprotect(p, pages, PROT_READ | PROT_EXEC) != 0) exit(2);
+    return p;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    void *fn_base = load_rx(argv[1]);
+    void *fn_opt  = load_rx(argv[2]);
+
+    uint8_t *dst_b  = alloc_guarded(4096);
+    uint8_t *dst_o  = alloc_guarded(4096);
+    uint8_t *src1   = alloc_guarded(4096);
+    uint8_t *shared_b = alloc_guarded(4096);
+    uint8_t *shared_o = alloc_guarded(4096);
+
+    uint64_t mismatches = 0, clobbers = 0, calls = 0;
+    for (int trial = 0; trial < 32; trial++) {
+        for (int delta = 0; delta <= 36; delta++) {
+            for (int k = 0; k < 256; k++) {
+                src1[k] = (uint8_t)((k * 37 + trial * 13 + 7) & 0xff);
+                uint8_t v = (uint8_t)((k * 53 + delta * 11 + trial * 5 + 1) & 0xff);
+                shared_b[k] = v;
+                shared_o[k] = v;
+            }
+            memset(dst_b, 0xAA, 128);
+            memset(dst_o, 0xAA, 128);
+
+            uint64_t clob_b = 0, clob_o = 0;
+            uint64_t rb = call_abi_checked(
+                fn_base,
+                (uint64_t)(uintptr_t)dst_b,
+                (uint64_t)(uintptr_t)src1,
+                (uint64_t)(uintptr_t)shared_b,
+                (uint64_t)(uintptr_t)(shared_b + delta),
+                &clob_b
+            );
+            uint64_t ro = call_abi_checked(
+                fn_opt,
+                (uint64_t)(uintptr_t)dst_o,
+                (uint64_t)(uintptr_t)src1,
+                (uint64_t)(uintptr_t)shared_o,
+                (uint64_t)(uintptr_t)(shared_o + delta),
+                &clob_o
+            );
+            calls++;
+            if (clob_b != 0 || clob_o != 0) clobbers++;
+            if (rb != ro || memcmp(dst_b, dst_o, 128) != 0 || memcmp(shared_b, shared_o, 256) != 0) {
+                if (mismatches < 5) {
+                    fprintf(stderr, "MISMATCH trial=%d delta=%d rb=0x%llx ro=0x%llx\n",
+                        trial, delta, (unsigned long long)rb, (unsigned long long)ro);
+                }
+                mismatches++;
+            }
+        }
+    }
+    printf("CALLS=%llu MISMATCHES=%llu CLOBBERS=%llu\n",
+        (unsigned long long)calls,
+        (unsigned long long)mismatches,
+        (unsigned long long)clobbers);
+    return (mismatches == 0 && clobbers == 0) ? 0 : 1;
+}
+"#;
+        std::fs::write(&harness_c, c_src).expect("write harness.c");
+
+        let cc = std::env::var("CC")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let nix_clang =
+                    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+                if std::path::Path::new(nix_clang).is_file() {
+                    nix_clang.to_string()
+                } else {
+                    "cc".to_string()
+                }
+            });
+        let comp = std::process::Command::new(&cc)
+            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg(&harness_c)
+            .arg(&tramp_s)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("compile harness");
+        assert!(
+            comp.status.success(),
+            "harness compile failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = std::process::Command::new(&exe)
+            .arg(&base_bin)
+            .arg(&opt_bin)
+            .output()
+            .expect("run harness");
+        assert!(
+            run.status.success(),
+            "P1-4 spilled-src2 mirror forward-overlap parity failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "CALLS=1184 MISMATCHES=0 CLOBBERS=0"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

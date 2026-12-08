@@ -2,12 +2,15 @@
 //
 // Replaces fixed-offset scanning with a full single-pass RFC 8259 streaming JSON state machine:
 //   a. Arbitrary whitespace (` `, `\t`, `\n`, `\r`) and arbitrary top-level key ordering
-//   b. Fail-closed top-level duplicate key rejection (`-6 = E_DUPLICATE_KEY`), including
-//      `\uXXXX`-escaped key aliases (e.g. `"method"` vs `"\u006dethod"`)
-//   c. Full RFC 8259 string escape + `\uXXXX` Unicode escape decoding catching
-//      `\u002e\u002e` / `.\u002e` / `\u002e.` / `..` path traversal (`-4 = E_TRAVERSAL`) and
-//      `\u003b` `;`, `\u007c` `|`, `\u0060` `` ` ``, `\u0024` `$`, `\u0000`..`\u001f`
-//      (outside `\t\n\r`), `\u007f`, and strict-mode `\` (`-3 = E_FORBIDDEN_CHAR`)
+//   b. Fail-closed duplicate key rejection (`-6 = E_DUPLICATE_KEY`) across ALL object nesting
+//      depths (top-level AND nested `params`/`arguments` objects), including `\uXXXX`-escaped
+//      key aliases (e.g. `"method"` vs `"\u006dethod"`, `"name"` vs `"\u006eame"`)
+//   c. Strict ASCII-only egress (rejects raw bytes `>= 0x80`, overlong/invalid UTF-8, non-ASCII
+//      `\u0080..\uFFFF`, and lone/reversed UTF-16 surrogates fail-closed with `-2 = E_JSON_SYNTAX`)
+//      plus full RFC 8259 string escape + ASCII `\u00XX` decoding catching `\u002e\u002e` /
+//      `.\u002e` / `\u002e.` / `..` path traversal (`-4 = E_TRAVERSAL`) and `\u003b` `;`,
+//      `\u007c` `|`, `\u0060` `` ` ``, `\u0024` `$`, `\u0000`..`\u001f` (outside `\t\n\r`),
+//      `\u007f`, and strict-mode `\` (`-3 = E_FORBIDDEN_CHAR`)
 //   d. Explicit 32-level `{}`/`[]` bracket-type stack validation + rejection of trailing
 //      multi-object payloads (`{...}{...}`), trailing commas, and invalid RFC 8259 numbers/literals
 //   e. Exact allowlist enforcement for MCP methods (`initialize`, `tools/list`, `tools/call`,
@@ -26,7 +29,7 @@
 //   [16..24)  u64 max_depth          (must satisfy 1 <= max_depth <= 32)
 //   [24..32)  u64 reserved
 //   [32..64)  32 B internal `{}`/`[]` nesting stack scratch (1 = object, 2 = array)
-//   [64..96)  32 B reserved scratch
+//   [64..96)  32 B per-depth scoped object key-stack base indices (`key_base[depth]`)
 //   [96..104) i64 audit.decision_code     (0=ALLOW, -1=E_LEN, -2=E_JSON_SYNTAX,
 //                                          -3=E_FORBIDDEN_CHAR, -4=E_TRAVERSAL,
 //                                          -5=E_METHOD_DENIED, -6=E_DUPLICATE_KEY)
@@ -34,7 +37,7 @@
 //   [112..120) i64 audit.matched_method   (0=initialize, 1=tools/list, 2=tools/call,
 //                                          3=resources/list, 4=resources/read, 5=ping; -1 on DENY)
 //   [120..128) u64 audit.scanned_bytes    (bytes inspected before decision)
-//   [128..512) 16 x 24 B top-level key deduplication table scratch
+//   [128..512) 16 x 24 B scoped object key deduplication stack (all active ancestor depths)
 @pre readable_const 0 4096
 @pre writable_const 1 512
 fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags: i64) -> i64 {
@@ -50,6 +53,7 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
   %c16 = const 16
   %c24 = const 24
   %c32 = const 32
+  %c64 = const 64
   %c96 = const 96
   %c104 = const 104
   %c112 = const 112
@@ -116,7 +120,7 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
     let mut %expect = 0
     let mut %tok_mode = 0
     let mut %depth = 0
-    let mut %top_key_count = 0
+    let mut %key_sp = 0
     let mut %val_role = 0
     let mut %method_id = -1
     let mut %method_off = 0
@@ -174,9 +178,10 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
             %_t0 = i64.eq %ch, %_k0
             if %_t0 {
               // End of JSON string token
-              %_t0 = i64.eq %str_role, %c1
+              %role_top_key = i64.eq %str_role, %c1
               %role_sub_key = i64.eq %str_role, %c2
-              if %_t0 {
+              %role_any_key = i64.or %role_top_key, %role_sub_key
+              if %role_any_key {
                 // Build exact (<=16 ASCII) or 128-bit dual-hash key signature
                 %_t0 = i64.ule %str_len, %c16
                 %_t1 = i64.and %_t0, %str_ascii
@@ -194,12 +199,20 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
                   %sig_k2 = copy %str_h2
                 }
 
-                // Check for duplicate top-level key across recorded keys
+                // Load current object's scoped key-stack base index `key_base[depth - 1]`
+                %_t0 = i64.sub %depth, %c1
+                %_t1 = i64.add %c64, %_t0
+                %_t2 = i64.and %_t1, %c511
+                %obj_key_base = buf.load.u8 %policy, %_t2
+
+                // Check for duplicate key within the current object's active slice [obj_key_base..key_sp)
                 for %k in 0..%c16 {
-                  %_t0 = i64.ult %k, %top_key_count
-                  %_t1 = i64.eq %err, %c0
+                  %_t0 = i64.ule %obj_key_base, %k
+                  %_t1 = i64.ult %k, %key_sp
                   %_t2 = i64.and %_t0, %_t1
-                  if %_t2 {
+                  %_t0 = i64.eq %err, %c0
+                  %_t1 = i64.and %_t2, %_t0
+                  if %_t1 {
                     %_t0 = i64.mul %k, %c24
                     %_t1 = i64.add %c128, %_t0
                     %_t0 = i64.and %_t1, %c504
@@ -227,9 +240,9 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
 
                 %_t0 = i64.eq %err, %c0
                 if %_t0 {
-                  %_t0 = i64.ult %top_key_count, %c16
+                  %_t0 = i64.ult %key_sp, %c16
                   if %_t0 {
-                    %_t0 = i64.mul %top_key_count, %c24
+                    %_t0 = i64.mul %key_sp, %c24
                     %_t1 = i64.add %c128, %_t0
                     %_t0 = i64.and %_t1, %c504
                     %_t2 = i64.add %_t1, %c8
@@ -239,31 +252,34 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
                     buf.store.u64 %policy, %_t0, %sig_len
                     buf.store.u64 %policy, %_t3, %sig_k1
                     buf.store.u64 %policy, %_t1, %sig_k2
-                    %top_key_count = i64.add %top_key_count, %c1
+                    %key_sp = i64.add %key_sp, %c1
 
-                    // Classify top-level key ("method" -> 1, "jsonrpc" -> 2, other -> 0)
-                    %val_role = copy %c0
-                    %_t0 = i64.eq %str_len, %c6
-                    %_k0 = const 0x0000646f6874656d
-                    %_t1 = i64.eq %str_w0, %_k0
-                    %_t2 = i64.eq %str_w1, %c0
-                    %_t3 = i64.and %str_ascii, %_t0
-                    %_t0 = i64.and %_t1, %_t2
-                    %_t1 = i64.and %_t3, %_t0
-                    if %_t1 {
-                      %val_role = copy %c1
-                    } else {
-                    }
+                    if %role_top_key {
+                      // Classify top-level key ("method" -> 1, "jsonrpc" -> 2, other -> 0)
+                      %val_role = copy %c0
+                      %_t0 = i64.eq %str_len, %c6
+                      %_k0 = const 0x0000646f6874656d
+                      %_t1 = i64.eq %str_w0, %_k0
+                      %_t2 = i64.eq %str_w1, %c0
+                      %_t3 = i64.and %str_ascii, %_t0
+                      %_t0 = i64.and %_t1, %_t2
+                      %_t1 = i64.and %_t3, %_t0
+                      if %_t1 {
+                        %val_role = copy %c1
+                      } else {
+                      }
 
-                    %_t0 = i64.eq %str_len, %c7
-                    %_k0 = const 0x006370726e6f736a
-                    %_t1 = i64.eq %str_w0, %_k0
-                    %_t2 = i64.eq %str_w1, %c0
-                    %_t3 = i64.and %str_ascii, %_t0
-                    %_t0 = i64.and %_t1, %_t2
-                    %_t1 = i64.and %_t3, %_t0
-                    if %_t1 {
-                      %val_role = copy %c2
+                      %_t0 = i64.eq %str_len, %c7
+                      %_k0 = const 0x006370726e6f736a
+                      %_t1 = i64.eq %str_w0, %_k0
+                      %_t2 = i64.eq %str_w1, %c0
+                      %_t3 = i64.and %str_ascii, %_t0
+                      %_t0 = i64.and %_t1, %_t2
+                      %_t1 = i64.and %_t3, %_t0
+                      if %_t1 {
+                        %val_role = copy %c2
+                      } else {
+                      }
                     } else {
                     }
 
@@ -277,124 +293,119 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
                 } else {
                 }
               } else {
-                if %role_sub_key {
-                  %expect = copy %c3
-                  %tok_mode = copy %c0
+                // String value (str_role == 3)
+                %_t0 = i64.eq %depth, %c1
+                %_t1 = i64.eq %val_role, %c1
+                %_t2 = i64.and %_t0, %_t1
+                if %_t2 {
+                  %_k0 = const -2
+                  %method_id = copy %_k0
+                  %method_off = copy %str_start_off
+
+                  %_k0 = const 10
+                  %_t1 = i64.eq %str_len, %_k0
+                  %_k0 = const 14
+                  %_t2 = i64.eq %str_len, %_k0
+                  %_t3 = i64.eq %str_len, %c4
+                  %_t4 = i64.and %str_ascii, %_t1
+                  %_t1 = i64.and %str_ascii, %_t2
+                  %_t2 = i64.and %str_ascii, %_t3
+
+                  // 0: initialize
+                  %_k0 = const 0x696c616974696e69
+                  %_t3 = i64.eq %str_w0, %_k0
+                  %_k0 = const 0x000000000000657a
+                  %_t5 = i64.eq %str_w1, %_k0
+                  %_t6 = i64.and %_t3, %_t5
+                  %_t3 = i64.and %_t4, %_t6
+                  if %_t3 {
+                    %method_id = copy %c0
+                  } else {
+                  }
+
+                  // 1: tools/list
+                  %_k0 = const 0x696c2f736c6f6f74
+                  %_t3 = i64.eq %str_w0, %_k0
+                  %_k0 = const 0x0000000000007473
+                  %_t5 = i64.eq %str_w1, %_k0
+                  %_t6 = i64.and %_t3, %_t5
+                  %_t3 = i64.and %_t4, %_t6
+                  if %_t3 {
+                    %method_id = copy %c1
+                  } else {
+                  }
+
+                  // 2: tools/call
+                  %_k0 = const 0x61632f736c6f6f74
+                  %_t3 = i64.eq %str_w0, %_k0
+                  %_k0 = const 0x0000000000006c6c
+                  %_t5 = i64.eq %str_w1, %_k0
+                  %_t6 = i64.and %_t3, %_t5
+                  %_t3 = i64.and %_t4, %_t6
+                  if %_t3 {
+                    %method_id = copy %c2
+                  } else {
+                  }
+
+                  // 3: resources/list
+                  %_k0 = const 0x656372756f736572
+                  %_t3 = i64.eq %str_w0, %_k0
+                  %_k0 = const 0x00007473696c2f73
+                  %_t4 = i64.eq %str_w1, %_k0
+                  %_t5 = i64.and %_t3, %_t4
+                  %_t4 = i64.and %_t1, %_t5
+                  if %_t4 {
+                    %method_id = copy %c3
+                  } else {
+                  }
+
+                  // 4: resources/read
+                  %_k0 = const 0x0000646165722f73
+                  %_t4 = i64.eq %str_w1, %_k0
+                  %_t5 = i64.and %_t3, %_t4
+                  %_t3 = i64.and %_t1, %_t5
+                  if %_t3 {
+                    %method_id = copy %c4
+                  } else {
+                  }
+
+                  // 5: ping
+                  %_k0 = const 0x00000000676e6970
+                  %_t1 = i64.eq %str_w0, %_k0
+                  %_t3 = i64.eq %str_w1, %c0
+                  %_t4 = i64.and %_t1, %_t3
+                  %_t1 = i64.and %_t2, %_t4
+                  if %_t1 {
+                    %method_id = copy %c5
+                  } else {
+                  }
+
+                  %val_role = copy %c0
                 } else {
-                  // String value (str_role == 3)
-                  %_t0 = i64.eq %depth, %c1
-                  %_t1 = i64.eq %val_role, %c1
-                  %_t2 = i64.and %_t0, %_t1
-                  if %_t2 {
-                    %_k0 = const -2
-                    %method_id = copy %_k0
-                    %method_off = copy %str_start_off
-
-                    %_k0 = const 10
-                    %_t1 = i64.eq %str_len, %_k0
-                    %_k0 = const 14
-                    %_t2 = i64.eq %str_len, %_k0
-                    %_t3 = i64.eq %str_len, %c4
-                    %_t4 = i64.and %str_ascii, %_t1
-                    %_t1 = i64.and %str_ascii, %_t2
-                    %_t2 = i64.and %str_ascii, %_t3
-
-                    // 0: initialize
-                    %_k0 = const 0x696c616974696e69
-                    %_t3 = i64.eq %str_w0, %_k0
-                    %_k0 = const 0x000000000000657a
-                    %_t5 = i64.eq %str_w1, %_k0
-                    %_t6 = i64.and %_t3, %_t5
-                    %_t3 = i64.and %_t4, %_t6
-                    if %_t3 {
-                      %method_id = copy %c0
-                    } else {
-                    }
-
-                    // 1: tools/list
-                    %_k0 = const 0x696c2f736c6f6f74
-                    %_t3 = i64.eq %str_w0, %_k0
-                    %_k0 = const 0x0000000000007473
-                    %_t5 = i64.eq %str_w1, %_k0
-                    %_t6 = i64.and %_t3, %_t5
-                    %_t3 = i64.and %_t4, %_t6
-                    if %_t3 {
-                      %method_id = copy %c1
-                    } else {
-                    }
-
-                    // 2: tools/call
-                    %_k0 = const 0x61632f736c6f6f74
-                    %_t3 = i64.eq %str_w0, %_k0
-                    %_k0 = const 0x0000000000006c6c
-                    %_t5 = i64.eq %str_w1, %_k0
-                    %_t6 = i64.and %_t3, %_t5
-                    %_t3 = i64.and %_t4, %_t6
-                    if %_t3 {
-                      %method_id = copy %c2
-                    } else {
-                    }
-
-                    // 3: resources/list
-                    %_k0 = const 0x656372756f736572
-                    %_t3 = i64.eq %str_w0, %_k0
-                    %_k0 = const 0x00007473696c2f73
-                    %_t4 = i64.eq %str_w1, %_k0
-                    %_t5 = i64.and %_t3, %_t4
-                    %_t4 = i64.and %_t1, %_t5
-                    if %_t4 {
-                      %method_id = copy %c3
-                    } else {
-                    }
-
-                    // 4: resources/read
-                    %_k0 = const 0x0000646165722f73
-                    %_t4 = i64.eq %str_w1, %_k0
-                    %_t5 = i64.and %_t3, %_t4
-                    %_t3 = i64.and %_t1, %_t5
-                    if %_t3 {
-                      %method_id = copy %c4
-                    } else {
-                    }
-
-                    // 5: ping
-                    %_k0 = const 0x00000000676e6970
-                    %_t1 = i64.eq %str_w0, %_k0
-                    %_t3 = i64.eq %str_w1, %c0
-                    %_t4 = i64.and %_t1, %_t3
-                    %_t1 = i64.and %_t2, %_t4
-                    if %_t1 {
-                      %method_id = copy %c5
-                    } else {
-                    }
-
-                    %val_role = copy %c0
-                  } else {
-                  }
-
-                  %_t1 = i64.eq %val_role, %c2
-                  %_t2 = i64.and %_t0, %_t1
-                  if %_t2 {
-                    %_t0 = i64.eq %str_len, %c3
-                    %_k0 = const 0x0000000000302e32
-                    %_t1 = i64.eq %str_w0, %_k0
-                    %_t2 = i64.eq %str_w1, %c0
-                    %_t3 = i64.and %str_ascii, %_t0
-                    %_t0 = i64.and %_t1, %_t2
-                    %_t1 = i64.and %_t3, %_t0
-                    if %_t1 {
-                      %jsonrpc_state = copy %c1
-                    } else {
-                      %jsonrpc_state = copy %c2
-                      %jsonrpc_off = copy %str_start_off
-                    }
-                    %val_role = copy %c0
-                  } else {
-                  }
-
-                  %expect = copy %c6
-                  %tok_mode = copy %c0
                 }
+
+                %_t1 = i64.eq %val_role, %c2
+                %_t2 = i64.and %_t0, %_t1
+                if %_t2 {
+                  %_t0 = i64.eq %str_len, %c3
+                  %_k0 = const 0x0000000000302e32
+                  %_t1 = i64.eq %str_w0, %_k0
+                  %_t2 = i64.eq %str_w1, %c0
+                  %_t3 = i64.and %str_ascii, %_t0
+                  %_t0 = i64.and %_t1, %_t2
+                  %_t1 = i64.and %_t3, %_t0
+                  if %_t1 {
+                    %jsonrpc_state = copy %c1
+                  } else {
+                    %jsonrpc_state = copy %c2
+                    %jsonrpc_off = copy %str_start_off
+                  }
+                  %val_role = copy %c0
+                } else {
+                }
+
+                %expect = copy %c6
+                %tok_mode = copy %c0
               }
             } else {
               %_k0 = const 92
@@ -409,9 +420,16 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
                   %err = copy %_k0
                   %err_off = copy %i
                 } else {
-                  %emit_char = copy %c1
-                  %cp = copy %ch
-                  %cp_off = copy %i
+                  %_t0 = i64.ule %c128, %ch
+                  if %_t0 {
+                    %_k0 = const -2
+                    %err = copy %_k0
+                    %err_off = copy %i
+                  } else {
+                    %emit_char = copy %c1
+                    %cp = copy %ch
+                    %cp_off = copy %i
+                  }
                 }
               }
             }
@@ -568,10 +586,17 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
               %u_rem = i64.sub %u_rem, %c1
               %_t0 = i64.eq %u_rem, %c0
               if %_t0 {
-                %emit_char = copy %c1
-                %cp = copy %u_acc
-                %cp_off = copy %esc_start_off
-                %str_esc = copy %c0
+                %_t0 = i64.ule %c128, %u_acc
+                if %_t0 {
+                  %_k0 = const -2
+                  %err = copy %_k0
+                  %err_off = copy %esc_start_off
+                } else {
+                  %emit_char = copy %c1
+                  %cp = copy %u_acc
+                  %cp_off = copy %esc_start_off
+                  %str_esc = copy %c0
+                }
               } else {
               }
             } else {
@@ -905,6 +930,7 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
               %_t0 = i64.eq %ch, %_k0
               if %_t0 {
                 buf.store.u8 %policy, %c32, %c1
+                buf.store.u8 %policy, %c64, %c0
                 %depth = copy %c1
                 %expect = copy %c1
               } else {
@@ -920,7 +946,11 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
               %_k0 = const 125
               %_t0 = i64.eq %ch, %_k0
               if %_t0 {
-                %depth = i64.sub %depth, %c1
+                %_t0 = i64.sub %depth, %c1
+                %_t1 = i64.add %c64, %_t0
+                %_t2 = i64.and %_t1, %c511
+                %key_sp = buf.load.u8 %policy, %_t2
+                %depth = copy %_t0
                 %_t0 = i64.eq %depth, %c0
                 if %_t0 {
                   %expect = copy %c7
@@ -1038,6 +1068,9 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
                     %_t0 = i64.add %c32, %depth
                     %_t1 = i64.and %_t0, %c511
                     buf.store.u8 %policy, %_t1, %c1
+                    %_t0 = i64.add %c64, %depth
+                    %_t1 = i64.and %_t0, %c511
+                    buf.store.u8 %policy, %_t1, %key_sp
                     %depth = i64.add %depth, %c1
                     %expect = copy %c1
                   } else {
@@ -1155,6 +1188,9 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
                 %_t1 = i64.eq %ch, %_k0
                 if %_t1 {
                   if %_t2 {
+                    %_t1 = i64.add %c64, %_t0
+                    %_t3 = i64.and %_t1, %c511
+                    %key_sp = buf.load.u8 %policy, %_t3
                     %depth = copy %_t0
                     %_t1 = i64.eq %depth, %c0
                     if %_t1 {

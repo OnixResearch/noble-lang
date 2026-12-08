@@ -267,7 +267,18 @@ export function auditDossierObject(outer, dossierPath = '<in-memory>') {
     }
   }
 
-  if (typeof outer?.spec_canonical_json === 'string') {
+  if (typeof outer?.spec_canonical_json !== 'string' || outer.spec_canonical_json.trim().length === 0) {
+    integrityVerified = false;
+    addFinding({
+      id: 'SB_INT_003_MISSING_SPEC_CANONICAL_JSON',
+      category: 'integrity',
+      severity: 'critical',
+      title: 'Missing required Layer 1 spec_canonical_json payload',
+      loophole_mechanism: 'Omitting outer spec_canonical_json silently bypasses Layer 1 spec_id integrity verification.',
+      evidence: { declared: identity.spec_id ?? null, spec_canonical_json: outer?.spec_canonical_json ?? null },
+      human_review_question: 'Regenerate this dossier so Layer 1 spec_canonical_json is explicitly bound and verified.',
+    });
+  } else {
     const recomputedSpec = blake3Domain(DOMAIN_SPEC, outer.spec_canonical_json);
     if (recomputedSpec !== String(identity.spec_id || '').toLowerCase()) {
       integrityVerified = false;
@@ -281,8 +292,41 @@ export function auditDossierObject(outer, dossierPath = '<in-memory>') {
         human_review_question: 'Verify why Layer 1 spec_id does not match spec_canonical_json before sign-off.',
       });
     }
+    const parsedSpec = parseJsonSafe(outer.spec_canonical_json);
+    if (
+      !parsedSpec ||
+      typeof parsedSpec !== 'object' ||
+      Array.isArray(parsedSpec) ||
+      !parsedSpec.pure_spec_ast ||
+      typeof parsedSpec.pure_spec_ast !== 'object' ||
+      typeof parsedSpec.spec_sem_id !== 'string' ||
+      parsedSpec.spec_sem_id.length === 0
+    ) {
+      integrityVerified = false;
+      addFinding({
+        id: 'SB_INT_003_INVALID_SPEC_CANONICAL_JSON',
+        category: 'integrity',
+        severity: 'critical',
+        title: 'Layer 1 spec_canonical_json failed schema validation',
+        loophole_mechanism: 'Malformed spec_canonical_json allows bypassing Layer 1 behavioral AST inspection.',
+        evidence: { declared: identity.spec_id ?? null },
+        human_review_question: 'Fix spec_canonical_json so it decodes to an object with pure_spec_ast and spec_sem_id.',
+      });
+    }
   }
-  if (typeof outer?.contract_canonical_json === 'string') {
+
+  if (typeof outer?.contract_canonical_json !== 'string' || outer.contract_canonical_json.trim().length === 0) {
+    integrityVerified = false;
+    addFinding({
+      id: 'SB_INT_004_MISSING_CONTRACT_CANONICAL_JSON',
+      category: 'integrity',
+      severity: 'critical',
+      title: 'Missing required Layer 2 contract_canonical_json payload',
+      loophole_mechanism: 'Omitting outer contract_canonical_json silently bypasses Layer 2 contract_id integrity verification.',
+      evidence: { declared: identity.contract_id ?? null, contract_canonical_json: outer?.contract_canonical_json ?? null },
+      human_review_question: 'Regenerate this dossier so Layer 2 contract_canonical_json is explicitly bound and verified.',
+    });
+  } else {
     const recomputedContract = blake3Domain(DOMAIN_CONTRACT, outer.contract_canonical_json);
     if (recomputedContract !== String(identity.contract_id || '').toLowerCase()) {
       integrityVerified = false;
@@ -296,8 +340,42 @@ export function auditDossierObject(outer, dossierPath = '<in-memory>') {
         human_review_question: 'Verify why Layer 2 contract_id does not match contract_canonical_json.',
       });
     }
+    const parsedContract = parseJsonSafe(outer.contract_canonical_json);
+    if (
+      !parsedContract ||
+      typeof parsedContract !== 'object' ||
+      Array.isArray(parsedContract) ||
+      String(parsedContract.spec_id || '').toLowerCase() !== String(identity.spec_id || '').toLowerCase() ||
+      !parsedContract.types ||
+      typeof parsedContract.types !== 'object' ||
+      !parsedContract.ownership ||
+      typeof parsedContract.ownership !== 'object'
+    ) {
+      integrityVerified = false;
+      addFinding({
+        id: 'SB_INT_004_INVALID_CONTRACT_CANONICAL_JSON',
+        category: 'integrity',
+        severity: 'critical',
+        title: 'Layer 2 contract_canonical_json failed schema or spec_id binding check',
+        loophole_mechanism: 'Malformed or unlinked contract_canonical_json bypasses Layer 2 contract verification.',
+        evidence: { declared: identity.contract_id ?? null, bound_spec_id: parsedContract?.spec_id ?? null },
+        human_review_question: 'Fix contract_canonical_json so it binds identity.spec_id with valid types and ownership.',
+      });
+    }
   }
-  if (typeof outer?.abi_canonical_json === 'string') {
+
+  if (typeof outer?.abi_canonical_json !== 'string' || outer.abi_canonical_json.trim().length === 0) {
+    integrityVerified = false;
+    addFinding({
+      id: 'SB_INT_005_MISSING_ABI_CANONICAL_JSON',
+      category: 'integrity',
+      severity: 'critical',
+      title: 'Missing required Layer 3 abi_canonical_json payload',
+      loophole_mechanism: 'Omitting outer abi_canonical_json silently bypasses Layer 3 abi_id integrity verification.',
+      evidence: { declared: identity.abi_ids?.[0]?.abi_id ?? null, abi_canonical_json: outer?.abi_canonical_json ?? null },
+      human_review_question: 'Regenerate this dossier so Layer 3 abi_canonical_json is explicitly bound and verified.',
+    });
+  } else {
     const recomputedAbi = blake3Domain(DOMAIN_ABI, outer.abi_canonical_json);
     const abiMatch = Array.isArray(identity.abi_ids)
       && identity.abi_ids.some((a) => String(a?.abi_id || '').toLowerCase() === recomputedAbi);
@@ -311,6 +389,31 @@ export function auditDossierObject(outer, dossierPath = '<in-memory>') {
         loophole_mechanism: 'ABI stack/clobber bounds tampered relative to identity.abi_ids.',
         evidence: { declared: identity.abi_ids?.[0]?.abi_id ?? null, recomputed: recomputedAbi },
         human_review_question: 'Verify why Layer 3 abi_id does not match abi_canonical_json.',
+      });
+    }
+    const parsedAbi = parseJsonSafe(outer.abi_canonical_json);
+    if (
+      !parsedAbi ||
+      typeof parsedAbi !== 'object' ||
+      Array.isArray(parsedAbi) ||
+      String(parsedAbi.contract_id || '').toLowerCase() !== String(identity.contract_id || '').toLowerCase() ||
+      typeof parsedAbi.target !== 'string' ||
+      parsedAbi.target.length === 0 ||
+      typeof parsedAbi.calling_conv !== 'string' ||
+      parsedAbi.calling_conv.length === 0 ||
+      typeof parsedAbi.max_stack_bytes !== 'number' ||
+      !Number.isInteger(parsedAbi.max_stack_bytes) ||
+      parsedAbi.max_stack_bytes < 0
+    ) {
+      integrityVerified = false;
+      addFinding({
+        id: 'SB_INT_005_INVALID_ABI_CANONICAL_JSON',
+        category: 'integrity',
+        severity: 'critical',
+        title: 'Layer 3 abi_canonical_json failed schema or contract_id binding check',
+        loophole_mechanism: 'Malformed or unlinked abi_canonical_json bypasses Layer 3 ABI verification.',
+        evidence: { declared: identity.abi_ids?.[0]?.abi_id ?? null, bound_contract_id: parsedAbi?.contract_id ?? null },
+        human_review_question: 'Fix abi_canonical_json so it binds identity.contract_id with valid target, calling_conv, and max_stack_bytes.',
       });
     }
   }
@@ -1068,6 +1171,48 @@ function runSelfTest() {
         r.findings.some((f) => f.id === 'SB_ABI_001_CALLEE_SAVED_CLOBBER') &&
         r.findings.some((f) => f.id === 'SB_ABI_002_FAKE_OOO_CYCLE_WCET'),
       'must catch callee-saved clobber and dishonest OoO cycle_wcet',
+    );
+  }
+
+  // 7b. Missing outer *_canonical_json payloads & schema-invalid canonical payloads MUST fail closed (P2-5)
+  {
+    const draftMissing = JSON.parse(JSON.stringify(baseNvme));
+    delete draftMissing.spec_canonical_json;
+    delete draftMissing.contract_canonical_json;
+    delete draftMissing.abi_canonical_json;
+    const repMissing = auditDossierObject(draftMissing, '<self-test:missing_canonical_json>');
+    checkCase(
+      'missing_outer_canonical_json_layers',
+      repMissing,
+      (r) =>
+        !r.integrity_verified &&
+        r.findings.some((f) => f.id === 'SB_INT_003_MISSING_SPEC_CANONICAL_JSON') &&
+        r.findings.some((f) => f.id === 'SB_INT_004_MISSING_CONTRACT_CANONICAL_JSON') &&
+        r.findings.some((f) => f.id === 'SB_INT_005_MISSING_ABI_CANONICAL_JSON'),
+      'must fail closed when outer spec/contract/abi_canonical_json fields are omitted',
+    );
+
+    const draftBadSchema = JSON.parse(JSON.stringify(baseNvme));
+    draftBadSchema.contract_canonical_json = canonicalJson({ bogus: true });
+    draftBadSchema.dossier.identity.contract_id = blake3Domain(
+      DOMAIN_CONTRACT,
+      draftBadSchema.contract_canonical_json,
+    );
+    draftBadSchema.abi_canonical_json = canonicalJson({ bogus: true });
+    draftBadSchema.dossier.identity.abi_ids[0].abi_id = blake3Domain(
+      DOMAIN_ABI,
+      draftBadSchema.abi_canonical_json,
+    );
+    const rehashedBad = rehashDraftDossier(draftBadSchema);
+    const repBad = auditDossierObject(rehashedBad, '<self-test:invalid_canonical_schema>');
+    checkCase(
+      'invalid_canonical_json_schema',
+      repBad,
+      (r) =>
+        !r.integrity_verified &&
+        r.findings.some((f) => f.id === 'SB_INT_004_INVALID_CONTRACT_CANONICAL_JSON') &&
+        r.findings.some((f) => f.id === 'SB_INT_005_INVALID_ABI_CANONICAL_JSON'),
+      'must fail closed when contract_canonical_json or abi_canonical_json violates schema',
     );
   }
 

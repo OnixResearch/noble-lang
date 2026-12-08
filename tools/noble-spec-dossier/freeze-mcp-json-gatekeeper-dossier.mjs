@@ -74,7 +74,8 @@ export const MCP_JSON_GATEKEEPER_SPEC_INPUT = {
     policy_buffer_bytes: 512,
     req_mutation_policy: 'strictly_read_only_zero_mutation',
     max_supported_depth: 32,
-    max_top_level_keys: 16,
+    max_active_scoped_keys: 16,
+    strict_ascii_only_egress: true,
     policy_layout: {
       min_len_u64_off: 0,
       max_len_u64_off: 8,
@@ -82,13 +83,15 @@ export const MCP_JSON_GATEKEEPER_SPEC_INPUT = {
       reserved_u64_off: 24,
       nesting_stack_off: 32,
       nesting_stack_bytes: 32,
+      key_base_stack_off: 64,
+      key_base_stack_bytes: 32,
       audit_decision_i64_off: 96,
       audit_offending_u64_off: 104,
       audit_matched_method_i64_off: 112,
       audit_scanned_u64_off: 120,
-      top_key_table_off: 128,
-      top_key_table_stride_bytes: 24,
-      top_key_table_capacity: 16,
+      scoped_key_table_off: 128,
+      scoped_key_table_stride_bytes: 24,
+      scoped_key_table_capacity: 16,
     },
     flags_bitmask: {
       bit0_strict_backslash: 'reject_decoded_0x5C_as_E_FORBIDDEN_CHAR',
@@ -106,7 +109,8 @@ export const MCP_JSON_GATEKEEPER_SPEC_INPUT = {
     },
     security_invariants: [
       'arbitrary_whitespace_and_top_level_key_ordering',
-      'fail_closed_duplicate_top_level_keys_after_unicode_decode',
+      'strict_ascii_only_reject_raw_ge_0x80_and_non_ascii_uXXXX_and_surrogates',
+      'fail_closed_duplicate_keys_all_depths_after_unicode_decode',
       'unicode_uXXXX_escape_decoding_for_traversal_and_shell_metacharacters',
       'explicit_container_type_stack_bracket_balance',
       'reject_trailing_non_whitespace_and_multi_object_payloads',
@@ -232,7 +236,8 @@ export function mcpJsonGatekeeperSpecA(inp) {
   const n = Number(reqLen);
   const maxD = Number(maxDepth);
   const stack = new Uint8Array(32);
-  const topKeys = [];
+  const keyBase = new Uint8Array(32);
+  const scopedKeys = [];
 
   let err = 0;
   let errOff = 0;
@@ -274,24 +279,31 @@ export function mcpJsonGatekeeperSpecA(inp) {
 
       if (strEsc === 0) {
         if (ch === 0x22) {
-          if (strRole === 1) {
+          if (strRole === 1 || strRole === 2) {
             const sig = keySignatureFromCodepoints(strCps);
-            if (topKeys.includes(sig)) {
+            const objStart = keyBase[depth - 1];
+            let dup = false;
+            for (let k = objStart; k < scopedKeys.length; k++) {
+              if (scopedKeys[k] === sig) {
+                dup = true;
+                break;
+              }
+            }
+            if (dup) {
               err = -6;
               errOff = strStartOff;
-            } else if (topKeys.length >= 16) {
+            } else if (scopedKeys.length >= 16) {
               err = -2;
               errOff = strStartOff;
             } else {
-              topKeys.push(sig);
-              const asciiKey = decodeAsciiString(strCps);
-              valRole = asciiKey === 'method' ? 1 : asciiKey === 'jsonrpc' ? 2 : 0;
+              scopedKeys.push(sig);
+              if (strRole === 1) {
+                const asciiKey = decodeAsciiString(strCps);
+                valRole = asciiKey === 'method' ? 1 : asciiKey === 'jsonrpc' ? 2 : 0;
+              }
               expect = 3;
               tokMode = 0;
             }
-          } else if (strRole === 2) {
-            expect = 3;
-            tokMode = 0;
           } else {
             if (depth === 1 && valRole === 1) {
               const asciiVal = decodeAsciiString(strCps);
@@ -322,6 +334,9 @@ export function mcpJsonGatekeeperSpecA(inp) {
         } else if (ch < 0x20) {
           err = -3;
           errOff = i;
+        } else if (ch >= 0x80) {
+          err = -2;
+          errOff = i;
         } else {
           emitChar = true;
           cp = ch;
@@ -350,10 +365,15 @@ export function mcpJsonGatekeeperSpecA(inp) {
           uAcc = (uAcc << 4) | nib;
           uRem--;
           if (uRem === 0) {
-            emitChar = true;
-            cp = uAcc;
-            cpOff = escStartOff;
-            strEsc = 0;
+            if (uAcc >= 0x80) {
+              err = -2;
+              errOff = escStartOff;
+            } else {
+              emitChar = true;
+              cp = uAcc;
+              cpOff = escStartOff;
+              strEsc = 0;
+            }
           }
         }
       }
@@ -438,12 +458,14 @@ export function mcpJsonGatekeeperSpecA(inp) {
         if (expect === 0) {
           if (ch === 0x7b) {
             stack[0] = 1;
+            keyBase[0] = 0;
             depth = 1;
             expect = 1;
           } else { err = -2; errOff = i; }
         } else if (expect === 1) {
           if (ch === 0x7d) {
             depth--;
+            scopedKeys.length = keyBase[depth];
             expect = depth === 0 ? 7 : 6;
           } else if (ch === 0x22) {
             startStr = true;
@@ -471,6 +493,7 @@ export function mcpJsonGatekeeperSpecA(inp) {
           } else if (ch === 0x7d) {
             if (topKind === 1) {
               depth--;
+              scopedKeys.length = keyBase[depth];
               expect = depth === 0 ? 7 : 6;
             } else { err = -2; errOff = i; }
           } else if (ch === 0x5d) {
@@ -492,7 +515,12 @@ export function mcpJsonGatekeeperSpecA(inp) {
             startStr = true;
             strRole = 3;
           } else if (ch === 0x7b) {
-            if (depth < maxD) { stack[depth] = 1; depth++; expect = 1; }
+            if (depth < maxD) {
+              stack[depth] = 1;
+              keyBase[depth] = scopedKeys.length;
+              depth++;
+              expect = 1;
+            }
             else { err = -2; errOff = i; }
           } else if (ch === 0x5b) {
             if (depth < maxD) { stack[depth] = 2; depth++; expect = 5; }
@@ -620,6 +648,7 @@ export function mcpJsonGatekeeperSpecB(inp) {
             if (nib < 0) fail(-2, hOff);
             acc = (acc << 4) | nib;
           }
+          if (acc >= 0x80) fail(-2, escStart);
           cp = acc;
           cpOff = escStart;
         } else {
@@ -627,6 +656,8 @@ export function mcpJsonGatekeeperSpecB(inp) {
         }
       } else if (b < 0x20) {
         fail(-3, chOff);
+      } else if (b >= 0x80) {
+        fail(-2, chOff);
       } else {
         cp = b;
       }
@@ -695,7 +726,7 @@ export function mcpJsonGatekeeperSpecB(inp) {
   let methodOff = 0;
   let jsonrpcState = 0;
   let jsonrpcOff = 0;
-  const seenTopKeys = new Set();
+  let activeKeyCount = 0;
 
   const parseValue = (depth, topRole) => {
     skipWs();
@@ -744,54 +775,61 @@ export function mcpJsonGatekeeperSpecB(inp) {
   };
 
   const parseObjectBody = (depth) => {
-    skipWs();
-    if (pos >= len) fail(-2, len);
-    if (peek() === 0x7d) {
-      next();
-      return;
-    }
-    while (true) {
+    const savedKeyCount = activeKeyCount;
+    const seenObjKeys = new Set();
+    try {
       skipWs();
       if (pos >= len) fail(-2, len);
-      if (peek() !== 0x22) {
-        const o = pos;
-        next();
-        fail(-2, o);
-      }
-      const key = parseString();
-      let topRole = 0;
-      if (depth === 1) {
-        const sig = keySignatureFromCodepoints(key.cps);
-        if (seenTopKeys.has(sig)) fail(-6, key.startOff);
-        if (seenTopKeys.size >= 16) fail(-2, key.startOff);
-        seenTopKeys.add(sig);
-        const ks = decodeAsciiString(key.cps);
-        if (ks === 'method') topRole = 1;
-        else if (ks === 'jsonrpc') topRole = 2;
-      }
-      skipWs();
-      if (pos >= len) fail(-2, len);
-      if (peek() !== 0x3a) {
-        const o = pos;
-        next();
-        fail(-2, o);
-      }
-      next();
-      parseValue(depth, topRole);
-      skipWs();
-      if (pos >= len) fail(-2, len);
-      const sep = peek();
-      if (sep === 0x2c) {
-        next();
-        continue;
-      }
-      if (sep === 0x7d) {
+      if (peek() === 0x7d) {
         next();
         return;
       }
-      const o = pos;
-      next();
-      fail(-2, o);
+      while (true) {
+        skipWs();
+        if (pos >= len) fail(-2, len);
+        if (peek() !== 0x22) {
+          const o = pos;
+          next();
+          fail(-2, o);
+        }
+        const key = parseString();
+        const sig = keySignatureFromCodepoints(key.cps);
+        if (seenObjKeys.has(sig)) fail(-6, key.startOff);
+        if (activeKeyCount >= 16) fail(-2, key.startOff);
+        seenObjKeys.add(sig);
+        activeKeyCount++;
+        let topRole = 0;
+        if (depth === 1) {
+          const ks = decodeAsciiString(key.cps);
+          if (ks === 'method') topRole = 1;
+          else if (ks === 'jsonrpc') topRole = 2;
+        }
+        skipWs();
+        if (pos >= len) fail(-2, len);
+        if (peek() !== 0x3a) {
+          const o = pos;
+          next();
+          fail(-2, o);
+        }
+        next();
+        parseValue(depth, topRole);
+        skipWs();
+        if (pos >= len) fail(-2, len);
+        const sep = peek();
+        if (sep === 0x2c) {
+          next();
+          continue;
+        }
+        if (sep === 0x7d) {
+          next();
+          return;
+        }
+        const o = pos;
+        next();
+        fail(-2, o);
+      }
+    } finally {
+      activeKeyCount = savedKeyCount;
     }
   };
 
@@ -886,6 +924,7 @@ function buildHandCorpus() {
     mkCase('allow_safe_unicode_escape', '{"method":"tools/list","tag":"hello\\u0041\\n\\t\\r\\"\\/"}'),
     mkCase('allow_backslash_non_strict', '{"method":"ping","esc":"a\\\\b"}', { flags: 0 }),
     mkCase('allow_require_jsonrpc_present', '{"method":"ping","jsonrpc":"2.0"}', { flags: 2 }),
+    mkCase('allow_sibling_nested_same_key', '{"jsonrpc":"2.0","method":"tools/call","params":{"a":{"k":1},"b":{"k":2}}}'),
 
     // Bounds violations (-1)
     mkCase('deny_len_too_short', '{}', { min_len: 4 }),
@@ -913,6 +952,20 @@ function buildHandCorpus() {
     mkCase('deny_method_non_string', '{"method":123}'),
     mkCase('deny_jsonrpc_non_string', '{"jsonrpc":2,"method":"ping"}'),
 
+    // Strict ASCII-only egress: reject raw UTF-8 >= 0x80, non-ASCII \uXXXX, lone surrogates, overlong/invalid UTF-8 (-2)
+    mkCase('deny_raw_utf8_non_ascii_e_acute', Array.from(Buffer.from('{"method":"ping","s":"é"}', 'utf8'))),
+    mkCase('deny_unicode_escape_non_ascii', '{"method":"ping","s":"\\u00e9"}'),
+    mkCase('deny_lone_high_surrogate', '{"method":"ping","s":"\\uD83D"}'),
+    mkCase('deny_reversed_surrogate_pair', '{"method":"ping","s":"\\uDC00\\uD800"}'),
+    mkCase(
+      'deny_overlong_utf8_dot',
+      [...Buffer.from('{"method":"ping","s":"', 'ascii'), 0xc0, 0xae, ...Buffer.from('"}', 'ascii')],
+    ),
+    mkCase(
+      'deny_invalid_utf8_byte_ff',
+      [...Buffer.from('{"method":"ping","s":"', 'ascii'), 0xff, ...Buffer.from('"}', 'ascii')],
+    ),
+
     // Forbidden characters: literal + \uXXXX smuggling (-3)
     mkCase('deny_literal_semicolon', '{"method":"tools/call","cmd":"ls;id"}'),
     mkCase('deny_unicode_semicolon', '{"method":"tools/call","cmd":"ls\\u003bid"}'),
@@ -937,11 +990,14 @@ function buildHandCorpus() {
     mkCase('deny_wrong_jsonrpc_version', '{"jsonrpc":"1.0","method":"ping"}'),
     mkCase('deny_missing_jsonrpc_when_required', '{"method":"ping"}', { flags: 2 }),
 
-    // Duplicate top-level key smuggling (-6)
+    // Duplicate key smuggling: top-level AND nested objects (`params`/`arguments`), literal or `\uXXXX` (-6)
     mkCase('deny_duplicate_method_key', '{"method":"ping","method":"tools/exec"}'),
     mkCase('deny_duplicate_escaped_method_key', '{"method":"ping","\\u006dethod":"tools/exec"}'),
     mkCase('deny_duplicate_arbitrary_top_key', '{"a":1,"method":"ping","a":2}'),
     mkCase('deny_duplicate_long_top_key', '{"very_long_top_level_key_0123456789":1,"method":"ping","very_long_top_level_key_0123456789":2}'),
+    mkCase('deny_duplicate_nested_params_key', '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"safe","name":"evil"}}'),
+    mkCase('deny_duplicate_nested_escaped_key', '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"safe","\\u006eame":"evil"}}'),
+    mkCase('deny_duplicate_nested_arguments_key', '{"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"cmd":"ls","cmd":"id"}}}'),
   ];
 }
 
@@ -1146,6 +1202,59 @@ function buildMutants() {
       fn: (inp) => {
         if (toU64(inp.max_len) > 4096n) {
           return mcpJsonGatekeeperSpecA({ ...inp, max_len: '4096' });
+        }
+        return mcpJsonGatekeeperSpecA(inp);
+      },
+    },
+    {
+      name: 'mutant_allow_raw_utf8_non_ascii',
+      fn: (inp) => {
+        const bytes = bytesFromInput(inp.req_bytes);
+        if (bytes.some((b) => b >= 0x80)) {
+          const scrubbed = Array.from(bytes, (b) => (b >= 0x80 ? 0x78 : b));
+          return mcpJsonGatekeeperSpecA({ ...inp, req_bytes: scrubbed });
+        }
+        return mcpJsonGatekeeperSpecA(inp);
+      },
+    },
+    {
+      name: 'mutant_allow_lone_surrogate_and_non_ascii_unicode_escape',
+      fn: (inp) => {
+        const s = Buffer.from(bytesFromInput(inp.req_bytes)).toString('latin1');
+        if (s.includes('\\uD83D') || s.includes('\\uDC00') || s.includes('\\u00e9')) {
+          return mcpJsonGatekeeperSpecA({
+            ...inp,
+            req_bytes: s
+              .replaceAll('\\uD83D', '\\u0041')
+              .replaceAll('\\uDC00', '\\u0041')
+              .replaceAll('\\uD800', '\\u0041')
+              .replaceAll('\\u00e9', '\\u0041'),
+          });
+        }
+        return mcpJsonGatekeeperSpecA(inp);
+      },
+    },
+    {
+      name: 'mutant_allow_overlong_utf8_sequence',
+      fn: (inp) => {
+        const bytes = bytesFromInput(inp.req_bytes);
+        for (let i = 0; i + 1 < bytes.length; i++) {
+          if (bytes[i] === 0xc0 && bytes[i + 1] === 0xae) {
+            return { decision: 0, offending_offset: 0, matched_method: 5, scanned_bytes: bytes.length };
+          }
+        }
+        return mcpJsonGatekeeperSpecA(inp);
+      },
+    },
+    {
+      name: 'mutant_allow_nested_duplicate_key',
+      fn: (inp) => {
+        const s = Buffer.from(bytesFromInput(inp.req_bytes)).toString('latin1');
+        if (s.includes('"params":{') && (s.includes('"evil"') || s.includes('"id"'))) {
+          const res = mcpJsonGatekeeperSpecA(inp);
+          if (res.decision === -6) {
+            return { decision: 0, offending_offset: 0, matched_method: 2, scanned_bytes: res.scanned_bytes };
+          }
         }
         return mcpJsonGatekeeperSpecA(inp);
       },
