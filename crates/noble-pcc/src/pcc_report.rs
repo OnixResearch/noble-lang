@@ -103,7 +103,7 @@ use crate::pcc_elf::{
 };
 use crate::release::check::{
     decode_hex_32, BoundObligation, ComposedNvmeAuthE2EObligationInput,
-    ComposedNvmeAuthParametricObligationInput, ReleaseChecker,
+    ComposedNvmeAuthParametricObligationInput, GpuConnectedE2EObligationInput, ReleaseChecker,
     StoreWorldConnectedNvmeObligationInput, StoreWorldSsaObligationInput, Subject,
     COMPOSED_NVME_AUTH_E2E_ASSUMPTIONS, COMPOSED_NVME_AUTH_E2E_THEOREM,
     COMPOSED_NVME_AUTH_PARAMETRIC_ASSUMPTIONS, COMPOSED_NVME_AUTH_PARAMETRIC_THEOREM,
@@ -111,7 +111,7 @@ use crate::release::check::{
     COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES, COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET,
     COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES,
     COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES,
-    COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES,
+    COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES, CONNECTED_GPU_E2E_THEOREM,
 };
 use crate::release::custody::{
     ApprovedSourceClosure, CustodyMode, PinnedToolchain, LEGACY_DUAL_KERNEL_TRUST_MODEL,
@@ -8125,6 +8125,9 @@ pub const R5_NVME_CONNECTED_SPEC_SHA256: &str =
 /// Exact static stack bound (bytes) for `os_nvme_queue_exec` (`nx-nvme-connected-e2e`).
 pub const R5_NVME_STATIC_STACK_BOUND_BYTES: usize = 856;
 
+/// Default SSA source path for live `--require-live-replay` on `os_gpu_compositor_exec`.
+pub const DEFAULT_R5_GPU_SSA_PATH: &str = "kernels/os/os_gpu_compositor.nssa";
+
 /// Canonical BLAKE3 digest of `os_gpu_compositor_exec` (`0x0020_e000`, `4,070 B`).
 pub const R5_GPU_CANONICAL_SSA_BLAKE3: &str =
     "f6de613fb347c3a26710959f7ccb4821e01c4c902375d329e3d0525c395503c6";
@@ -8136,6 +8139,24 @@ pub const R5_GPU_ARTIFACT_BLAKE3: &str =
 /// SHA-256 of `verification/gpu-lower/proofs/NobleGpuIpcNapiSpec.lean`.
 pub const R5_GPU_SPEC_SHA256: &str =
     "a1f730c3540369ccaa0c9f7c91cc0163818cf71c490ad30eb1b0c3a9b2db1ddb";
+
+/// Independently frozen Dual-Spec Dossier v1 BLAKE3 (`tools/noble-spec-dossier/dossiers/r5-gpu-compositor.v1.json`).
+pub const R5_GPU_FROZEN_DOSSIER_BLAKE3: &str =
+    "b52d7305d56f447dfbf8637ea5bd150ad870ebcb09cef49018a0259d2ce42b83";
+
+/// Independently frozen Layer 1 behavioral `spec_id` (`noble-spec/v1`, `noble-gpu-compositor-behavioral-sem/v1`)
+/// for `os_gpu_compositor_exec` (exact 6 proved `GpuFrozenCase` theorems of `NobleGpuConnectedE2E`).
+pub const R5_GPU_FROZEN_SPEC_ID: &str =
+    "c71ae0ed88dc74f7878d7d4744d1aff38c165c5dc01bcb73e9033b01e550f8a2";
+
+/// Independently frozen Layer 2 portable `contract_id` (`noble-contract/v1`) for `os_gpu_compositor_exec`.
+pub const R5_GPU_FROZEN_CONTRACT_ID: &str =
+    "befe387246c03dceef454748b5909940b552ece683adf8cb68760733593e3869";
+
+/// Independently frozen Layer 3 target `abi_id` (`noble-abi/v1`, `max_stack_bytes = 872`) for
+/// `os_gpu_compositor_exec`.
+pub const R5_GPU_FROZEN_ABI_ID: &str =
+    "8f5ec2a3e231924851bea21bdcc61768f5e2f0826c81d602026e659fd590764a";
 
 /// Independently frozen Dual-Spec Dossier v2 BLAKE3 (`tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v2.json`).
 pub const R5_NVME_FROZEN_DOSSIER_BLAKE3: &str =
@@ -8181,6 +8202,14 @@ pub const R5_HW_FULL_MAX_UNVERIFIED_RX_BYTES: u64 =
 
 /// Default SSA source path for the Step 2 composed root (`os_step_root_nvme_auth_exec`).
 pub const DEFAULT_R5_COMPOSED_ROOT_SSA_PATH: &str = "kernels/os/os_step_root_nvme_auth_v2.nssa";
+
+/// Exact pinned raw BLAKE3 digest of the Step 2/3 composed root SSA template
+/// (`kernels/os/os_step_root_nvme_auth_v2.nssa`) verified BEFORE Child 3 `SwImportId` substitution.
+pub const PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3: &str =
+    "0f6556c1434b6e78347380a34207c4d7af6cec7e668a9424898cac8451fcc732";
+
+/// Fail-closed error code when the composed root SSA template drifts from the pinned Step 2/3 hash.
+pub const E_PROFILE_ROOT_TEMPLATE_MISMATCH: &str = "E_PROFILE_ROOT_TEMPLATE_MISMATCH";
 
 /// Independently frozen human-approved Step 2 Dual-Spec Dossier BLAKE3
 /// (`tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json`).
@@ -8512,17 +8541,68 @@ fn derive_r5_gpu_pre_dossier_identity_with(
     target: &str,
     max_stack_bytes: u64,
 ) -> DerivedBehavioralIdentity {
-    // Pre-dossier portable GPU identity (full GPU behavioral Dual-Spec Dossier is deferred until
-    // GPU connected `evalStoreWorldProg` proof work begins). Strictly free of candidate SSA hash
-    // (`R5_GPU_CANONICAL_SSA_BLAKE3`) and target/stack leakage at Layers 1–2.
+    // Frozen 4-layer behavioral GPU identity matching `tools/noble-spec-dossier/dossiers/r5-gpu-compositor.v1.json`
+    // bit-for-bit (all 6 proved `GpuFrozenCase` cases of `NobleGpuConnectedE2E`). Strictly free of
+    // candidate SSA hash (`R5_GPU_CANONICAL_SSA_BLAKE3`) and target/stack leakage at Layers 1–2.
     let pure_spec_ast = serde_json::json!({
+        "arithmetic_width_bits": 64,
+        "cases": {
+            "composite_accept": {
+                "fb_pixel_fill": "for r in 0..sh_u8, c in 0..sw_u8: u32 at disp + 1088 + ((((sy+r)<<4)+(sx+c))<<2) & 0x3FC <- new_rgba",
+                "frame_seq_update": "u64_add(frame_seq, 1) at disp + 40",
+                "precond": "op == 2 && slot < 8 && s_active == 1 && s_owner == caller_sip",
+                "return_i64": "u64_mul(sw_u8, sh_u8)",
+                "surface_rgba_update": "new_rgba = a1 & 0xFFFFFFFF at disp + 64 + 64 * slot + 48",
+            },
+            "composite_denied": {
+                "memory_effect": "unchanged",
+                "precond": "op == 2 && !(slot < 8 && s_active == 1 && s_owner == caller_sip)",
+                "return_i64": -30,
+            },
+            "create_accept": {
+                "header_updates": {
+                    "fb_height": 16,
+                    "fb_width": 16,
+                    "surface_count": "u64_add(sc0, s_active == 0 ? 1 : 0)",
+                },
+                "precond": "op == 1 && slot < 8 && valid_rect_16x16(x, y, w, h) && (s_active == 0 || s_owner == req_owner)",
+                "return_i64": 0,
+                "surface_slot_update": "disp + 64 + 64 * slot <- (1, req_owner, x, y, w, h, rgba & 0xFFFFFFFF, z)",
+            },
+            "create_denied": {
+                "memory_effect": "unchanged",
+                "precond": "op == 1 && slot < 8 && valid_rect_16x16(x, y, w, h) && s_active != 0 && s_owner != req_owner",
+                "return_i64": -30,
+            },
+            "create_oob": {
+                "memory_effect": "unchanged",
+                "precond": "op == 1 && !(slot < 8 && valid_rect_16x16(x, y, w, h))",
+                "return_i64": -90,
+            },
+            "invalid_op": {
+                "memory_effect": "unchanged",
+                "precond": "op != 1 && op != 2 && op != 3 && op != 4",
+                "return_i64": -2,
+            },
+        },
         "entry_symbol": "os_gpu_compositor_exec",
-        "dossier_status": "deferred_until_gpu_connected_proof",
-        "model_module": "NobleGpuIpcNapiSpec",
-        "model_proof_sha256": R5_GPU_SPEC_SHA256,
+        "fb_dim": 16,
+        "fb_tile_bytes": 1024,
+        "fb_tile_offset": 1088,
+        "max_surfaces": 8,
+        "out_of_scope_unproved_cases": ["submit_gpu_job", "migrate_surface_snapshot"],
+        "proved_cases": [
+            "create_oob",
+            "create_denied",
+            "create_accept",
+            "composite_denied",
+            "composite_accept",
+            "invalid_op",
+        ],
+        "surface_entry_bytes": 64,
     });
-    let spec_layer = compute_spec_id(&pure_spec_ast, "noble-gpu-compositor-pre-dossier-spec/v1")
-        .expect("compiled-in GPU pre-dossier spec must canonicalize");
+    let spec_layer = compute_spec_id(&pure_spec_ast, "noble-gpu-compositor-behavioral-sem/v1")
+        .expect("compiled-in GPU behavioral spec must canonicalize");
 
     let contract_layer = compute_contract_id(&ContractInput {
         spec_id: spec_layer.spec_id.clone(),
@@ -8994,9 +9074,9 @@ impl ReleaseProfile {
                 entries: vec![nvme_entry],
             },
             Self::R5HwFull => {
-                // Pre-dossier portable GPU identity (ZERO candidate SSA hash, ZERO target/stack
-                // leakage in `contract_id`). Full GPU behavioral Dual-Spec Dossier is deferred
-                // until GPU connected `evalStoreWorldProg` proof work begins.
+                // Frozen 4-layer GPU behavioral identity matching
+                // `tools/noble-spec-dossier/dossiers/r5-gpu-compositor.v1.json` bit-for-bit
+                // (`spec_id = c71ae0ed...`, `contract_id = befe3872...`, `abi_id = 8f5ec2a3...`).
                 let gpu_id = derive_r5_gpu_pre_dossier_identity();
                 let gpu_entry = ProfileEntry {
                     entry_symbol: "os_gpu_compositor_exec".to_string(),
@@ -9013,17 +9093,14 @@ impl ReleaseProfile {
                     },
                     required_source_observation_model: "noble-storeworld-ssa".to_string(),
                     required_target_observation_model: "x86_64-sysv-pvh".to_string(),
-                    required_composition_theorem:
-                        "os_gpu_compositor_exec_evalStoreWorldProg_connected_e2e".to_string(),
+                    required_composition_theorem: CONNECTED_GPU_E2E_THEOREM.to_string(),
                     required_assumptions: vec![
                         "single-core-if=0".to_string(),
                         "ring0-authenticated-caller-cap".to_string(),
                         "wx-4kib-pvh-loader".to_string(),
                     ],
-                    connected_proof_available: false,
-                    missing_obligation_reason: Some(
-                        "missing connected evalStoreWorldProg E2E proof for os_gpu_compositor_exec (0x0020e000, 4070 B); GPU behavioral Dual-Spec Dossier is deferred until GPU connected proof work begins, and os_gpu_compositor_auth_exec (4072 B) is a different slot/binary and cannot discharge this obligation".to_string(),
-                    ),
+                    connected_proof_available: true,
+                    missing_obligation_reason: None,
                 };
                 CompiledReleaseProfile {
                     profile: self,
@@ -9267,6 +9344,8 @@ pub struct ReleaseProfileReport {
     pub covered_rx_bytes: u64,
     pub unverified_rx_bytes: u64,
     pub max_unverified_rx_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_0xcc_padding_bytes: Option<u64>,
     pub entries: Vec<ReleaseProfileEntrySummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dossier_blake3: Option<String>,
@@ -9552,9 +9631,12 @@ pub(crate) fn run_verify_release_profile_with_spec(
                 }
             };
 
-            let ssa_file = ssa_path
-                .clone()
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_R5_NVME_SSA_PATH));
+            let ssa_file = match entry_symbol.as_str() {
+                "os_gpu_compositor_exec" => PathBuf::from(DEFAULT_R5_GPU_SSA_PATH),
+                _ => ssa_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_R5_NVME_SSA_PATH)),
+            };
             let ssa_src = fs::read_to_string(&ssa_file).map_err(|e| {
                 PccElfError::new(
                     "E_IO",
@@ -9583,16 +9665,26 @@ pub(crate) fn run_verify_release_profile_with_spec(
                 .map_err(|e| PccElfError::new(e.code, e.message))?;
             let empty_bindings = BTreeMap::new();
             let obligation = match (*profile, entry_symbol.as_str()) {
-                (ReleaseProfile::R5HwNvmeConnected, "os_nvme_queue_exec") => {
-                    BoundObligation::for_store_world_connected_nvme(
-                        StoreWorldConnectedNvmeObligationInput {
-                            parsed: &parsed,
-                            fn_name: entry_symbol,
-                            extracted_bytes: slice,
-                            static_stack_bound_bytes: R5_NVME_STATIC_STACK_BOUND_BYTES,
-                            proof_dir: &canonical_proof_dir,
-                        },
-                    )?
+                (
+                    ReleaseProfile::R5HwNvmeConnected | ReleaseProfile::R5HwFull,
+                    "os_nvme_queue_exec",
+                ) => BoundObligation::for_store_world_connected_nvme(
+                    StoreWorldConnectedNvmeObligationInput {
+                        parsed: &parsed,
+                        fn_name: entry_symbol,
+                        extracted_bytes: slice,
+                        static_stack_bound_bytes: R5_NVME_STATIC_STACK_BOUND_BYTES,
+                        proof_dir: &canonical_proof_dir,
+                    },
+                )?,
+                (ReleaseProfile::R5HwFull, "os_gpu_compositor_exec") => {
+                    BoundObligation::for_gpu_connected_e2e(GpuConnectedE2EObligationInput {
+                        parsed: &parsed,
+                        fn_name: entry_symbol,
+                        extracted_bytes: slice,
+                        static_stack_bound_bytes: R5_GPU_STATIC_STACK_BOUND_BYTES,
+                        proof_dir: &canonical_proof_dir,
+                    })?
                 }
                 (ReleaseProfile::R5HwNvmeGenericBytesOnly, "os_nvme_queue_exec") => {
                     BoundObligation::for_store_world_ssa(StoreWorldSsaObligationInput {
@@ -9693,6 +9785,7 @@ pub(crate) fn run_verify_release_profile_with_spec(
             covered_rx_bytes: admitted_os.admitted_rx_union_bytes(),
             unverified_rx_bytes: admitted_os.unverified_rx_bytes(),
             max_unverified_rx_bytes: admitted_os.max_unverified_rx_bytes(),
+            trailing_0xcc_padding_bytes: None,
             entries: entry_summaries,
             dossier_blake3: None,
             dossier_approval_blake3: None,
@@ -9779,6 +9872,7 @@ pub(crate) fn run_verify_release_profile_with_spec(
         covered_rx_bytes: coverage.admitted_rx_union_bytes,
         unverified_rx_bytes: coverage.unverified_rx_bytes,
         max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
+        trailing_0xcc_padding_bytes: None,
         entries: entry_summaries,
         dossier_blake3: None,
         dossier_approval_blake3: None,
@@ -10858,6 +10952,7 @@ fn run_verify_composed_nvme_profile_inner(
             covered_rx_bytes: rx_coverage.admitted_rx_union_bytes,
             unverified_rx_bytes: rx_coverage.unverified_rx_bytes,
             max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
+            trailing_0xcc_padding_bytes: None,
             entries: vec![entry_summary],
             dossier_blake3: Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3.to_string()),
             dossier_approval_blake3: Some(dossier_approval_blake3_hex),
@@ -11444,6 +11539,7 @@ fn run_verify_composed_nvme_profile_inner(
         covered_rx_bytes: admitted_os.admitted_rx_union_bytes(),
         unverified_rx_bytes: admitted_os.unverified_rx_bytes(),
         max_unverified_rx_bytes: admitted_os.max_unverified_rx_bytes(),
+        trailing_0xcc_padding_bytes: None,
         entries: vec![root_entry_summary],
         dossier_blake3: Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3.to_string()),
         dossier_approval_blake3: Some(
@@ -12052,6 +12148,8 @@ fn load_and_check_r5_composed_parametric_ssa_and_roles(
 
     // Reconstruct the pinned composed root AST substituting ONLY Child 3's queue selector
     // (`R5_COMPOSED_CHILDREN[3].sw_import_id_hex`) to `cand_nvme_import_id`!
+    // Fable 5.2 P2 hardening: hash-pin the composed root SSA template BEFORE substitution
+    // so any drift in the root template fails closed with `E_PROFILE_ROOT_TEMPLATE_MISMATCH`.
     let root_template_src = fs::read_to_string(root_ssa_path).map_err(|e| {
         PccElfError::new(
             "E_IO",
@@ -12061,6 +12159,16 @@ fn load_and_check_r5_composed_parametric_ssa_and_roles(
             ),
         )
     })?;
+    let root_template_b3 = blake3::hash(root_template_src.as_bytes()).to_hex().to_string();
+    if root_template_b3 != PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3 {
+        return Err(PccElfError::new(
+            E_PROFILE_ROOT_TEMPLATE_MISMATCH,
+            format!(
+                "composed root SSA template `{}` BLAKE3 `{root_template_b3}` disagrees with pinned Step 2/3 template `{PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3}`",
+                root_ssa_path.display()
+            ),
+        ));
+    }
     let default_child3_call = format!(
         "call_sw @os_nvme_queue_v2_exec#{} (",
         R5_COMPOSED_CHILDREN[3].sw_import_id_hex
@@ -12318,6 +12426,7 @@ fn run_verify_composed_nvme_parametric_profile_inner(
     let cand_len = extract_parametric_child3_len_zero_hint(kernel_window_slice)?;
     let cand_len_u64 = cand_len as u64;
     let linked_len = COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET as u64 + cand_len_u64;
+    let trailing_0xcc_padding_bytes = R5_COMPOSED_KERNEL_RX_WINDOW_BYTES.saturating_sub(linked_len);
 
     // Construct ONE checked dynamic `StaticPvhBootLayout` with exact Child 3 interval
     // `[0x0020_3880 .. 0x0020_3880 + cand_len)` and run Witness 1 (Verus static PVH boot audit)!
@@ -12555,6 +12664,7 @@ fn run_verify_composed_nvme_parametric_profile_inner(
             covered_rx_bytes: rx_coverage.admitted_rx_union_bytes,
             unverified_rx_bytes: rx_coverage.unverified_rx_bytes,
             max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
+            trailing_0xcc_padding_bytes: Some(trailing_0xcc_padding_bytes),
             entries: vec![entry_summary],
             dossier_blake3: Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3.to_string()),
             dossier_approval_blake3: Some(dossier_approval_blake3_hex),
@@ -13138,6 +13248,7 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         covered_rx_bytes: admitted_os.admitted_rx_union_bytes(),
         unverified_rx_bytes: admitted_os.unverified_rx_bytes(),
         max_unverified_rx_bytes: admitted_os.max_unverified_rx_bytes(),
+        trailing_0xcc_padding_bytes: Some(trailing_0xcc_padding_bytes),
         entries: vec![root_entry_summary],
         dossier_blake3: Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3.to_string()),
         dossier_approval_blake3: Some(
@@ -25258,13 +25369,102 @@ fn r37_rep_nested(buf.u8 %input, buf %out_stats, %n: i64) -> i64 {
             trust: LeanTrustOptions::default(),
         };
 
-        // 1. Production R5HwFull MUST fail closed with E_PROFILE_MISSING_CONNECTED_OBLIGATION
-        //    naming `os_gpu_compositor_exec` (and refusing wrong-slot `os_gpu_compositor_auth_exec`).
-        let err_full = run_verify_release_profile(&make_args(ReleaseProfile::R5HwFull))
-            .expect_err("R5HwFull MUST deny when GPU connected proof is absent");
-        assert_eq!(err_full.code, E_PROFILE_MISSING_CONNECTED_OBLIGATION);
-        assert!(err_full.message.contains("os_gpu_compositor_exec"));
-        assert!(err_full.message.contains("os_gpu_compositor_auth_exec"));
+        // 1. Production R5HwFull is now honestly GREEN: requires BOTH connected NVMe (`0x0020d000`)
+        //    and connected GPU (`0x0020e000`, `4,070 B`) obligations! Mismatched bytes at
+        //    `0x0020e000` MUST fail closed with `E_LOADER_RANGE_BLAKE3_MISMATCH`.
+        let mut full_fixture_spec = ReleaseProfile::R5HwFull.compiled_spec();
+        assert_eq!(full_fixture_spec.entries.len(), 2);
+        assert!(full_fixture_spec.entries[0].connected_proof_available);
+        assert!(full_fixture_spec.entries[1].connected_proof_available);
+        assert_eq!(
+            bytes_to_hex(&full_fixture_spec.entries[1].expected_spec_id),
+            R5_GPU_FROZEN_SPEC_ID
+        );
+        assert_eq!(
+            bytes_to_hex(&full_fixture_spec.entries[1].expected_contract_id),
+            R5_GPU_FROZEN_CONTRACT_ID
+        );
+        assert_eq!(
+            bytes_to_hex(&full_fixture_spec.entries[1].expected_abi_id),
+            R5_GPU_FROZEN_ABI_ID
+        );
+        full_fixture_spec.entries[0].candidate_pin = CandidatePinPolicy::PinnedCandidate {
+            expected_canonical_ssa_blake3: decode_const_hex_32(R5_NVME_CANONICAL_SSA_BLAKE3),
+            expected_artifact_blake3: *blake3::hash(&nvme_code).as_bytes(),
+        };
+        // Tampered GPU pin mismatch -> E_LOADER_RANGE_BLAKE3_MISMATCH!
+        let err_gpu_tamper = run_verify_release_profile_with_spec(
+            &make_args(ReleaseProfile::R5HwFull),
+            &full_fixture_spec,
+        )
+        .expect_err("mismatched GPU bytes at 0x0020e000 MUST fail closed");
+        assert_eq!(err_gpu_tamper.code, E_LOADER_RANGE_BLAKE3_MISMATCH);
+
+        // Matching BOTH NVMe + GPU bytes passes R5HwFull with exact 53,937 B uncovered RX ceiling!
+        full_fixture_spec.entries[1].candidate_pin = CandidatePinPolicy::PinnedCandidate {
+            expected_canonical_ssa_blake3: decode_const_hex_32(R5_GPU_CANONICAL_SSA_BLAKE3),
+            expected_artifact_blake3: *blake3::hash(&gpu_code).as_bytes(),
+        };
+        let ok_full = run_verify_release_profile_with_spec(
+            &make_args(ReleaseProfile::R5HwFull),
+            &full_fixture_spec,
+        )
+        .expect("matching R5HwFull fixture must pass static check");
+        assert!(ok_full.passed);
+        assert_eq!(ok_full.entries.len(), 2);
+        assert_eq!(ok_full.covered_rx_bytes, R5_NVME_LEN + R5_GPU_LEN);
+        assert_eq!(
+            ok_full.unverified_rx_bytes,
+            R5_HW_FULL_MAX_UNVERIFIED_RX_BYTES
+        );
+        assert_eq!(ok_full.unverified_rx_bytes, 53_937);
+        assert_eq!(ok_full.entries[1].spec_id, R5_GPU_FROZEN_SPEC_ID);
+        assert_eq!(ok_full.entries[1].contract_id, R5_GPU_FROZEN_CONTRACT_ID);
+        assert_eq!(ok_full.entries[1].abi_id, R5_GPU_FROZEN_ABI_ID);
+
+        // Dedicated negative control: generic non-connected GPU StoreWorld evidence MUST still
+        // fail closed with `E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE`!
+        let gpu_ssa_b3 = decode_const_hex_32(R5_GPU_CANONICAL_SSA_BLAKE3);
+        let gpu_art_b3 = *blake3::hash(&gpu_code).as_bytes();
+        let generic_gpu_ev = crate::release::check::ReleaseEvidence::for_unit_test_with_subject_closure_and_stack(
+            Subject::StoreWorld {
+                fn_name: "os_gpu_compositor_exec".to_string(),
+                ssa_blake3: gpu_ssa_b3,
+                elf_text_blake3: gpu_art_b3,
+                stmt_blake3: [0x11u8; 32],
+            },
+            vec![
+                "sw_store_world_pcc_sound".to_string(),
+                "sw_inclusive_resource_sound".to_string(),
+                "sw_entry_pre_nonvacuous".to_string(),
+            ],
+            [0x22u8; 32],
+            Some(R5_GPU_STATIC_STACK_BOUND_BYTES as u64),
+        );
+        let err_generic_gpu = crate::loader_image::ReplayedKernelClaim::from_release_evidence(
+            &generic_gpu_ev,
+            crate::loader_image::ConnectedEvidenceIdentity {
+                entry_symbol: "os_gpu_compositor_exec".to_string(),
+                slot_vaddr: Some(R5_GPU_VADDR),
+                spec_id: full_fixture_spec.entries[1].expected_spec_id,
+                contract_id: full_fixture_spec.entries[1].expected_contract_id,
+                abi_id: full_fixture_spec.entries[1].expected_abi_id,
+                canonical_ssa_blake3: gpu_ssa_b3,
+                composition_theorem: CONNECTED_GPU_E2E_THEOREM.to_string(),
+            },
+        )
+        .expect_err("generic non-connected GPU evidence MUST fail closed");
+        assert_eq!(err_generic_gpu.code, E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE);
+
+        // BehavioralContractOnly MUST remain strictly refused on R5HwFull!
+        let mut full_beh_spec = full_fixture_spec.clone();
+        full_beh_spec.entries[1].candidate_pin = CandidatePinPolicy::BehavioralContractOnly;
+        let err_full_beh = run_verify_release_profile_with_spec(
+            &make_args(ReleaseProfile::R5HwFull),
+            &full_beh_spec,
+        )
+        .expect_err("R5HwFull MUST refuse BehavioralContractOnly");
+        assert_eq!(err_full_beh.code, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED);
 
         // 2. Production R5HwNvmeConnected rejects mismatched bytes at 0x0020d000 with
         //    E_LOADER_RANGE_BLAKE3_MISMATCH!
@@ -28848,6 +29048,44 @@ fn os_nvme_queue_alt_exec(buf.u8 %nvme, buf.u8 %io, %op: i64, %permit: i64) -> i
                 .expect_err("Case 7: legacy profiles MUST still refuse BehavioralContractOnly");
             assert_eq!(err.code, E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED);
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parametric_root_ssa_template_hash_pin_fails_closed_on_drift() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root_ssa = repo_root.join(DEFAULT_R5_COMPOSED_ROOT_SSA_PATH);
+        let cand_ssa = repo_root.join("kernels/os").join(R5_COMPOSED_CHILDREN[3].ssa_filename);
+
+        // Positive control: canonical Step 2/3 root template passes hash-pin + role check.
+        let bundle = load_and_check_r5_composed_parametric_ssa_and_roles(&root_ssa, &cand_ssa)
+            .expect("canonical root SSA template MUST pass hash-pin");
+        assert_eq!(bundle.root_prog.fn_name(), "os_step_root_nvme_auth_exec");
+
+        // Negative control: 1-byte comment drift in root template MUST fail closed with
+        // `E_PROFILE_ROOT_TEMPLATE_MISMATCH`!
+        let tmp = std::env::temp_dir().join(format!(
+            "noble-pcc-root-template-drift-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let drifted_root = tmp.join("os_step_root_nvme_auth_v2.nssa");
+        for child in &R5_COMPOSED_CHILDREN[..3] {
+            let src = repo_root.join("kernels/os").join(child.ssa_filename);
+            fs::copy(&src, tmp.join(child.ssa_filename)).expect("copy sibling child SSA");
+        }
+        let mut drifted_src = fs::read_to_string(&root_ssa).expect("read real root template");
+        drifted_src.push_str("\n// drifted root template\n");
+        fs::write(&drifted_root, drifted_src).expect("write drifted root template");
+
+        let err = match load_and_check_r5_composed_parametric_ssa_and_roles(&drifted_root, &cand_ssa)
+        {
+            Ok(_) => panic!("drifted composed root SSA template MUST fail closed"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, E_PROFILE_ROOT_TEMPLATE_MISMATCH);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -936,6 +936,13 @@ impl ReplayedKernelClaim {
                 elf_text_blake3,
                 stmt_blake3: _,
                 connected_theorem: _,
+            }
+            | Subject::GpuConnectedE2E {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3: _,
+                connected_theorem: _,
             } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
             Subject::ComposedNvmeAuthE2E {
                 fn_name,
@@ -2285,6 +2292,13 @@ impl AdmittedOsImage {
                 stmt_blake3: _,
                 connected_theorem: _,
             }
+            | Subject::GpuConnectedE2E {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+            }
             | Subject::StoreWorldRegalloc {
                 fn_name: _,
                 ssa_blake3: _,
@@ -3219,6 +3233,13 @@ impl LoaderImage<StaticPvh> {
                 stmt_blake3: _,
             }
             | Subject::StoreWorldConnectedNvme {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+            }
+            | Subject::GpuConnectedE2E {
                 fn_name: _,
                 ssa_blake3: _,
                 elf_text_blake3: _,

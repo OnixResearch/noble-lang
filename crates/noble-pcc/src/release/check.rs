@@ -220,6 +220,13 @@ pub enum Subject {
         stmt_blake3: [u8; 32],
         connected_theorem: String,
     },
+    GpuConnectedE2E {
+        fn_name: String,
+        ssa_blake3: [u8; 32],
+        elf_text_blake3: [u8; 32],
+        stmt_blake3: [u8; 32],
+        connected_theorem: String,
+    },
     StoreWorldRegalloc {
         fn_name: String,
         ssa_blake3: [u8; 32],
@@ -286,6 +293,13 @@ impl Subject {
                 stmt_blake3: _,
             } => "store_world",
             Self::StoreWorldConnectedNvme {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+            } => "store_world",
+            Self::GpuConnectedE2E {
                 fn_name: _,
                 ssa_blake3: _,
                 elf_text_blake3: _,
@@ -360,6 +374,13 @@ impl Subject {
                 stmt_blake3: _,
             } => *elf_text_blake3,
             Self::StoreWorldConnectedNvme {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3,
+                stmt_blake3: _,
+                connected_theorem: _,
+            } => *elf_text_blake3,
+            Self::GpuConnectedE2E {
                 fn_name: _,
                 ssa_blake3: _,
                 elf_text_blake3,
@@ -467,6 +488,22 @@ impl Subject {
                 connected_theorem,
             } => {
                 h.update(b"store_world_connected_nvme\0");
+                h.update(fn_name.as_bytes());
+                h.update(&[0u8]);
+                h.update(ssa_blake3);
+                h.update(elf_text_blake3);
+                h.update(stmt_blake3);
+                h.update(connected_theorem.as_bytes());
+                h.update(&[0u8]);
+            }
+            Self::GpuConnectedE2E {
+                fn_name,
+                ssa_blake3,
+                elf_text_blake3,
+                stmt_blake3,
+                connected_theorem,
+            } => {
+                h.update(b"gpu_connected_e2e\0");
                 h.update(fn_name.as_bytes());
                 h.update(&[0u8]);
                 h.update(ssa_blake3);
@@ -667,6 +704,31 @@ const PCC_CONNECTED_NVME_STMT_DOMAIN: &str = "noble-pcc-connected-nvme-stmt/v1";
 pub const CONNECTED_NVME_E2E_ASSUMPTIONS: [&str; 3] = [
     "single-core-if=0",
     "nvme-controller-phase-compliance",
+    "wx-4kib-pvh-loader",
+];
+
+/// Parameters for binding a connected end-to-end GPU compositor `StoreWorld` release obligation
+/// (`os_gpu_compositor.nssa` + extracted `0x0020e000` `4,070 B` bytes + pinned
+/// `NobleGpuConnectedE2E.lean` theorem `NobleGpuConnectedE2E.os_gpu_compositor_connected_e2e_certified`).
+pub(crate) struct GpuConnectedE2EObligationInput<'a> {
+    pub(crate) parsed: &'a StoreWorldSsaProgram,
+    pub(crate) fn_name: &'a str,
+    pub(crate) extracted_bytes: &'a [u8],
+    pub(crate) static_stack_bound_bytes: usize,
+    pub(crate) proof_dir: &'a Path,
+}
+
+/// Canonical connected E2E theorem name checked by `BoundObligation::for_gpu_connected_e2e`.
+pub const CONNECTED_GPU_E2E_THEOREM: &str =
+    "NobleGpuConnectedE2E.os_gpu_compositor_connected_e2e_certified";
+
+/// Domain tag for canonical `stmt_blake3` of connected GPU obligations.
+const PCC_CONNECTED_GPU_STMT_DOMAIN: &str = "noble-pcc-connected-gpu-stmt/v1";
+
+/// Canonical disclosed residual assumptions for `GpuConnectedE2E` evidence.
+pub const CONNECTED_GPU_E2E_ASSUMPTIONS: [&str; 3] = [
+    "single-core-if=0",
+    "ring0-authenticated-caller-cap",
     "wx-4kib-pvh-loader",
 ];
 
@@ -1866,6 +1928,211 @@ impl<'a> BoundObligation<'a> {
         })
     }
 
+    /// Family 3C-GPU (`GpuConnectedE2E`): bind ONE consumer-parsed `os_gpu_compositor.nssa` +
+    /// extracted `0x0020e000` (`4,070 B`) bytes + pinned `NobleGpuConnectedE2E.lean` bridge
+    /// proving BOTH:
+    /// 1. Consumer byte refinement (`sw_store_world_pcc_sound`, `sw_inclusive_resource_sound`,
+    ///    `sw_entry_pre_nonvacuous`),
+    /// 2. Exact `rfl` definitional equalities (`consumer_gpu_prog_eq`,
+    ///    `consumer_gpu_entry_pre_eq`, `consumer_gpu_chunks_eq`, `consumer_gpu_caller_chunks_eq`)
+    ///    linking consumer-generated `swParsedProg`, `swParsedEntryPre`, `swLinkedImageChunks`,
+    ///    `swCallerChunks` directly to
+    ///    `NobleGpuConnectedE2E.{osGpuCompositorSwProg,osGpuCompositorEntryPre,osGpuCompositorChunks}`, AND
+    /// 3. The full connected end-to-end theorem
+    ///    `NobleGpuConnectedE2E.os_gpu_compositor_connected_e2e_certified` checked through Lean
+    ///    4.35 + `ExportDag` NDJSON + `nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` +
+    ///    `leanchecker-paranoid --fresh`.
+    pub(crate) fn for_gpu_connected_e2e(
+        input: GpuConnectedE2EObligationInput<'a>,
+    ) -> Result<Self, ReleaseDenial> {
+        let GpuConnectedE2EObligationInput {
+            parsed,
+            fn_name,
+            extracted_bytes,
+            static_stack_bound_bytes,
+            proof_dir,
+        } = input;
+
+        if fn_name != "os_gpu_compositor_exec" {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_gpu_connected_e2e only binds `os_gpu_compositor_exec`, got `{fn_name}`"
+                ),
+            ));
+        }
+        if !parsed.callees().is_empty() {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_gpu_connected_e2e requires leaf os_gpu_compositor.nssa (0 callees), got {}",
+                    parsed.callees().len()
+                ),
+            ));
+        }
+        if static_stack_bound_bytes != 872 {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "for_gpu_connected_e2e requires static_stack_bound_bytes == 872, got {static_stack_bound_bytes}"
+                ),
+            ));
+        }
+
+        let empty_bindings = BTreeMap::new();
+        let (base_lean_source, _base_stmt_hex, binding_theorems) =
+            render_store_world_ssa_pcc_lean_and_canonical_stmt(
+                parsed,
+                extracted_bytes,
+                extracted_bytes,
+                &[],
+                &empty_bindings,
+                None,
+                None,
+            )
+            .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.to_string()))?;
+        if !binding_theorems.is_empty() {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                "for_gpu_connected_e2e encountered unexpected callee binding theorems",
+            ));
+        }
+
+        const IMPORT_ANCHOR: &str = "import X86_64StoreWorldSem\n";
+        if !base_lean_source.contains(IMPORT_ANCHOR) {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                "base StoreWorld Lean module missing `import X86_64StoreWorldSem` anchor",
+            ));
+        }
+        let mut lean_source = base_lean_source.replacen(
+            IMPORT_ANCHOR,
+            "import X86_64StoreWorldSem\nimport NobleGpuConnectedE2E\n",
+            1,
+        );
+        lean_source.push_str(
+            "\ntheorem consumer_gpu_prog_eq :\n\
+             \x20\x20\x20\x20NobleGpuConnectedE2E.osGpuCompositorSwProg = swParsedProg := rfl\n\n\
+             theorem consumer_gpu_entry_pre_eq :\n\
+             \x20\x20\x20\x20NobleGpuConnectedE2E.osGpuCompositorEntryPre = swParsedEntryPre := rfl\n\n\
+             theorem consumer_gpu_chunks_eq :\n\
+             \x20\x20\x20\x20NobleGpuConnectedE2E.osGpuCompositorChunks = swLinkedImageChunks := rfl\n\n\
+             theorem consumer_gpu_caller_chunks_eq :\n\
+             \x20\x20\x20\x20NobleGpuConnectedE2E.osGpuCompositorChunks = swCallerChunks := rfl\n\n\
+             #print axioms consumer_gpu_prog_eq\n\
+             #print axioms consumer_gpu_entry_pre_eq\n\
+             #print axioms consumer_gpu_chunks_eq\n\
+             #print axioms consumer_gpu_caller_chunks_eq\n\
+             #print axioms NobleGpuConnectedE2E.os_gpu_compositor_connected_e2e_certified\n",
+        );
+
+        let stmt_blake3_hex = blake3_domain(PCC_CONNECTED_GPU_STMT_DOMAIN, lean_source.as_bytes());
+        let ssa_b3 = decode_hex_32(parsed.ssa_blake3(), "ssa_blake3")?;
+        let elf_b3 = *blake3::hash(extracted_bytes).as_bytes();
+        let stmt_b3 = decode_hex_32(&stmt_blake3_hex, "stmt_blake3")?;
+
+        let subject = Subject::GpuConnectedE2E {
+            fn_name: fn_name.to_string(),
+            ssa_blake3: ssa_b3,
+            elf_text_blake3: elf_b3,
+            stmt_blake3: stmt_b3,
+            connected_theorem: CONNECTED_GPU_E2E_THEOREM.to_string(),
+        };
+
+        let stack_u64 = static_stack_bound_bytes as u64;
+        let expected_theorems = vec![
+            build_store_world_sound_theorem_spec(
+                "sw_store_world_pcc_sound",
+                stack_u64,
+                "swParsedProg",
+                "swParsedEntryPre",
+                "swLinkedImageChunks",
+                "swLinkedCallees",
+                false,
+            ),
+            build_store_world_sound_theorem_spec(
+                "sw_inclusive_resource_sound",
+                stack_u64,
+                "swParsedProg",
+                "swParsedEntryPre",
+                "swLinkedImageChunks",
+                "swLinkedCallees",
+                true,
+            ),
+            build_nonvacuous_theorem_spec(
+                "sw_entry_pre_nonvacuous",
+                stack_u64,
+                "X86_64StoreWorldSem.SWEntryPreSat",
+                "swParsedEntryPre",
+            ),
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_gpu_prog_eq".to_string(),
+                ty_head_const: "X86_64StoreWorldSem.StoreWorldProg".to_string(),
+                lhs_const: "NobleGpuConnectedE2E.osGpuCompositorSwProg".to_string(),
+                rhs_const: "swParsedProg".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_gpu_entry_pre_eq".to_string(),
+                ty_head_const: "X86_64StoreWorldSem.StoreWorldEntryPre".to_string(),
+                lhs_const: "NobleGpuConnectedE2E.osGpuCompositorEntryPre".to_string(),
+                rhs_const: "swParsedEntryPre".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_gpu_chunks_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleGpuConnectedE2E.osGpuCompositorChunks".to_string(),
+                rhs_const: "swLinkedImageChunks".to_string(),
+            },
+            ExpectedTheoremSpec::ExactConstEq {
+                name: "consumer_gpu_caller_chunks_eq".to_string(),
+                ty_head_const: "List".to_string(),
+                lhs_const: "NobleGpuConnectedE2E.osGpuCompositorChunks".to_string(),
+                rhs_const: "swCallerChunks".to_string(),
+            },
+            build_gpu_connected_e2e_theorem_spec(stack_u64),
+        ];
+
+        let expected_byte_defs = vec![
+            ExpectedByteDefSpec {
+                def_name: "swLinkedImageChunks".to_string(),
+                is_chunked_list: true,
+                expected_bytes: extracted_bytes.to_vec(),
+            },
+            ExpectedByteDefSpec {
+                def_name: "swCallerChunks".to_string(),
+                is_chunked_list: true,
+                expected_bytes: extracted_bytes.to_vec(),
+            },
+        ];
+
+        let print_axioms_targets = vec![
+            "sw_store_world_pcc_sound".to_string(),
+            "sw_inclusive_resource_sound".to_string(),
+            "sw_entry_pre_nonvacuous".to_string(),
+            "consumer_gpu_prog_eq".to_string(),
+            "consumer_gpu_entry_pre_eq".to_string(),
+            "consumer_gpu_chunks_eq".to_string(),
+            "consumer_gpu_caller_chunks_eq".to_string(),
+            CONNECTED_GPU_E2E_THEOREM.to_string(),
+        ];
+
+        Ok(Self {
+            approved_closure: ApprovedSourceClosure::GpuConnectedE2E,
+            proof_dir,
+            subject,
+            mod_name: "GpuConnectedE2EPccVerify".to_string(),
+            lean_source,
+            stmt_blake3: stmt_blake3_hex,
+            expected_theorems,
+            expected_byte_defs,
+            print_axioms_targets,
+            extra_staged_callees: Vec::new(),
+            certified_max_stack_bytes: Some(static_stack_bound_bytes as u64),
+            failure_family: LeanFailureFamily::StoreWorld,
+            paranoid_min_timeout_ms: DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
+        })
+    }
+
     /// Family 3D (`ComposedNvmeAuthE2E`): bind ONE consumer-parsed
     /// `os_step_root_nvme_auth_v2.nssa` + extracted `13,891 B` linked root + ALL 4 extracted
     /// child byte slices (`569 B`, `2,727 B`, `4,072 B`, `3,523 B`) + pinned
@@ -2474,8 +2741,6 @@ impl<'a> BoundObligation<'a> {
              \x20\x20\x20\x20(readU64 init.mem0 (init.rdi + 0x8c0#64 + 0#64) ≠ 0#64 →\n\
              \x20\x20\x20\x20\x20\x20(subOp = 1#64 ∨ subOp = 2#64) →\n\
              \x20\x20\x20\x20\x20\x20Event3CapAuthorized init.mem0 init.rdi init.rsi →\n\
-             \x20\x20\x20\x20\x20\x20(readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 0#64 ∨\n\
-             \x20\x20\x20\x20\x20\x20\x20readU64 init.mem0 ((init.rdi + 8192#64) + 24#64) = 1#64) →\n\
              \x20\x20\x20\x20\x20\x20(evalStoreWorldProg childProg_1 [] (init.rdi + 0#64) init.rsi 2#64 0#64 mPre).1 = 0#64 ∧\n\
              \x20\x20\x20\x20\x20\x20(nvmeV2IsNonMutating init.mem0 (init.rdi + 8192#64) init.rsi subOp →\n\
              \x20\x20\x20\x20\x20\x20\x20\x20(evalStoreWorldProgWithLog consumerCandNvmeProg [] (init.rdi + 8192#64) init.rsi subOp 0#64 mPre).2.2 = []) ∧\n\
@@ -4392,6 +4657,163 @@ fn build_connected_nvme_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSp
             "NobleMemSem.memFramePreserved".to_string(),
             "swParsedProg".to_string(),
             "swLinkedImageChunks".to_string(),
+        ],
+    }
+}
+
+fn build_gpu_connected_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSpec {
+    // Leading foralls (11 binders for `NobleGpuConnectedE2E.os_gpu_compositor_connected_e2e_certified`):
+    // 0:c (GpuFrozenCase), 1:init, 2:writable, 3:stackLimit, 4:stackMem0, 5:halign, 6:hstack,
+    // 7:hdisj, 8:hpre (SWEntryPreSat osGpuCompositorEntryPre init writable),
+    // 9:hcase (GpuCasePrecond c init), 10:havoc (Nat → CallerSavedHavoc).
+    // 0 lets, 0 inner foralls, 2 exists (11:steps, 12:post).
+    // Inside conjunction body: post = BVar(0), init = BVar(11), c = BVar(12).
+    // Inside `∀ addr : BitVec 64`: addr = BVar(0), post = BVar(1), init = BVar(12), c = BVar(13).
+    let post_bvar = 0u64;
+    let init_bvar = 11u64;
+    let case_bvar = 12u64;
+
+    let leading_foralls = vec![
+        ExpectedBinderSpec::AppHead {
+            head_const: "NobleGpuConnectedE2E.GpuFrozenCase".to_string(),
+            required_consts: vec!["NobleGpuConnectedE2E.GpuFrozenCase".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64MemSem.MemAbiInitState".to_string(),
+            required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "List".to_string(),
+            required_consts: vec!["NobleMemSem.MemRange".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "Nat".to_string(),
+            required_consts: vec!["Nat".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "NobleMemSem.Mem".to_string(),
+            required_consts: vec!["NobleMemSem.Mem".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "Eq".to_string(),
+            required_consts: vec!["Eq".to_string(), "HMod.hMod".to_string()],
+        },
+        ExpectedBinderSpec::NatLeLowerBound {
+            expected_lhs_nat: static_stack,
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
+            required_consts: vec!["X86_64CallLinkSem.StackMemDisjoint".to_string()],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
+            required_consts: vec![
+                "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
+                "NobleGpuConnectedE2E.osGpuCompositorEntryPre".to_string(),
+            ],
+        },
+        ExpectedBinderSpec::AppHead {
+            head_const: "NobleGpuConnectedE2E.GpuCasePrecond".to_string(),
+            required_consts: vec!["NobleGpuConnectedE2E.GpuCasePrecond".to_string()],
+        },
+        ExpectedBinderSpec::Arrow {
+            required_consts: vec![
+                "Nat".to_string(),
+                "X86_64CallLinkSem.CallerSavedHavoc".to_string(),
+            ],
+        },
+    ];
+
+    let mut conjuncts = vec![
+        ExpectedConjunctSpec::AppHead {
+            head_const: "X86_64StoreWorldSem.ExecStoreWorldLinked".to_string(),
+            required_consts: vec![
+                "X86_64StoreWorldSem.ExecStoreWorldLinked".to_string(),
+                "NobleGpuConnectedE2E.osGpuCompositorChunks".to_string(),
+                "X86_64CallLinkSem.initCallLinkState".to_string(),
+            ],
+        },
+        ExpectedConjunctSpec::AppHead {
+            head_const: "LE.le".to_string(),
+            required_consts: vec![
+                "X86_64StoreWorldSem.swStepBound".to_string(),
+                "NobleGpuConnectedE2E.osGpuCompositorSwProg".to_string(),
+            ],
+        },
+        // post.halted = true
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("halted", post_bvar),
+            rhs: ExpectedExprSpec::Const("Bool.true".to_string()),
+        },
+        // post.rax = NobleGpuConnectedE2E.gpuExpectedRax c init.mem0 init.rdi init.rsi
+        ExpectedConjunctSpec::EqOperands {
+            lhs: post_field("rax", post_bvar),
+            rhs: ExpectedExprSpec::App {
+                head_const: "NobleGpuConnectedE2E.gpuExpectedRax".to_string(),
+                exact_arity: Some(4),
+                tail_args: vec![
+                    ExpectedExprSpec::BVar(case_bvar),
+                    init_field("mem0", init_bvar),
+                    init_field("rdi", init_bvar),
+                    init_field("rsi", init_bvar),
+                ],
+                required_consts: Vec::new(),
+            },
+        },
+        // ∀ addr : BitVec 64, post.mem addr = NobleGpuConnectedE2E.gpuExpectedMem c init.mem0 init.rdi init.rsi addr
+        ExpectedConjunctSpec::ForallEqOperands {
+            binder_count: 1,
+            required_consts: vec![
+                "BitVec".to_string(),
+                "Eq".to_string(),
+                "NobleGpuConnectedE2E.gpuExpectedMem".to_string(),
+            ],
+            lhs: ExpectedExprSpec::App {
+                head_const: "X86_64CallLinkSem.CallLinkState.mem".to_string(),
+                exact_arity: Some(2),
+                tail_args: vec![
+                    ExpectedExprSpec::BVar(post_bvar + 1),
+                    ExpectedExprSpec::BVar(0),
+                ],
+                required_consts: Vec::new(),
+            },
+            rhs: ExpectedExprSpec::App {
+                head_const: "NobleGpuConnectedE2E.gpuExpectedMem".to_string(),
+                exact_arity: Some(5),
+                tail_args: vec![
+                    ExpectedExprSpec::BVar(case_bvar + 1),
+                    init_field("mem0", init_bvar + 1),
+                    init_field("rdi", init_bvar + 1),
+                    init_field("rsi", init_bvar + 1),
+                    ExpectedExprSpec::BVar(0),
+                ],
+                required_consts: Vec::new(),
+            },
+        },
+    ];
+    conjuncts.extend(abi_preserved_and_stack_conjuncts(
+        static_stack,
+        post_bvar,
+        init_bvar,
+    ));
+
+    ExpectedTheoremSpec::StructuredProp {
+        name: CONNECTED_GPU_E2E_THEOREM.to_string(),
+        expected_leading_foralls: leading_foralls,
+        expected_lets: Vec::new(),
+        expected_inner_foralls: 0,
+        expected_exists_count: 2,
+        expected_body_head: None,
+        expected_conjuncts: conjuncts,
+        required_consts_anywhere: vec![
+            "X86_64StoreWorldSem.ExecStoreWorldLinked".to_string(),
+            "NobleGpuConnectedE2E.GpuFrozenCase".to_string(),
+            "NobleGpuConnectedE2E.GpuCasePrecond".to_string(),
+            "NobleGpuConnectedE2E.gpuExpectedRax".to_string(),
+            "NobleGpuConnectedE2E.gpuExpectedMem".to_string(),
+            "NobleMemSem.memFramePreserved".to_string(),
+            "NobleGpuConnectedE2E.osGpuCompositorSwProg".to_string(),
+            "NobleGpuConnectedE2E.osGpuCompositorChunks".to_string(),
         ],
     }
 }
@@ -6794,7 +7216,7 @@ pub(super) fn build_composed_nvme_auth_parametric_theorem_spec(
                 ),
             ),
         )),
-        // Conj[17]: Authorized branch (booted ≠ 0, subOp ∈ {1,2}, Event3CapAuthorized, cq_phase ∈ {0,1})
+        // Conj[17]: Authorized branch (booted ≠ 0, subOp ∈ {1,2}, Event3CapAuthorized — UNCONDITIONAL across all 64-bit cq_phase)
         ExpectedConjunctSpec::ExactExpr(forall_e(
             ne_e(bv64_ty(), booted_word(24), bv64(0)),
             forall_e(
@@ -6811,79 +7233,97 @@ pub(super) fn build_composed_nvme_auth_parametric_theorem_spec(
                             init_field("rsi", 26),
                         ],
                     ),
-                    forall_e(
-                        or_e(
-                            eq_e(
-                                bv64_ty(),
-                                read_u64(
-                                    init_field("mem0", 27),
-                                    bv64_add(
-                                        bv64_add(init_field("rdi", 27), bv64(8192)),
-                                        bv64(24),
-                                    ),
-                                ),
+                    and_e(
+                        eq_e(
+                            bv64_ty(),
+                            eval_child(
+                                "NobleComposedNvmeAuthE2E.childProg_1",
+                                bv64_add(init_field("rdi", 27), bv64(0)),
+                                init_field("rsi", 27),
+                                bv64(2),
                                 bv64(0),
+                                bvar(6),
                             ),
-                            eq_e(
-                                bv64_ty(),
-                                read_u64(
-                                    init_field("mem0", 27),
-                                    bv64_add(
-                                        bv64_add(init_field("rdi", 27), bv64(8192)),
-                                        bv64(24),
-                                    ),
-                                ),
-                                bv64(1),
-                            ),
+                            bv64(0),
                         ),
                         and_e(
-                            eq_e(
-                                bv64_ty(),
-                                eval_child(
-                                    "NobleComposedNvmeAuthE2E.childProg_1",
-                                    bv64_add(init_field("rdi", 28), bv64(0)),
-                                    init_field("rsi", 28),
-                                    bv64(2),
-                                    bv64(0),
-                                    bvar(7),
+                            // Zero-write-log enforcement on non-mutating inputs (`nvmeV2IsNonMutating`)!
+                            forall_e(
+                                app(
+                                    "NobleNvmeQueueReflectiveSem.nvmeV2IsNonMutating",
+                                    vec![
+                                        init_field("mem0", 27),
+                                        bv64_add(init_field("rdi", 27), bv64(8192)),
+                                        init_field("rsi", 27),
+                                        bvar(11),
+                                    ],
                                 ),
-                                bv64(0),
-                            ),
-                            and_e(
-                                // Zero-write-log enforcement on non-mutating inputs (`nvmeV2IsNonMutating`)!
-                                forall_e(
+                                eq_e(
+                                    list_ty(write_ty()),
                                     app(
-                                        "NobleNvmeQueueReflectiveSem.nvmeV2IsNonMutating",
+                                        "Prod.snd",
                                         vec![
-                                            init_field("mem0", 28),
-                                            bv64_add(init_field("rdi", 28), bv64(8192)),
-                                            init_field("rsi", 28),
-                                            bvar(12),
+                                            c("NobleMemSem.Mem"),
+                                            list_ty(write_ty()),
+                                            app(
+                                                "Prod.snd",
+                                                vec![
+                                                    bv64_ty(),
+                                                    app(
+                                                        "Prod",
+                                                        vec![
+                                                            c("NobleMemSem.Mem"),
+                                                            list_ty(write_ty()),
+                                                        ],
+                                                    ),
+                                                    app(
+                                                        "NobleNvmeQueueReflectiveSem.evalStoreWorldProgWithLog",
+                                                        vec![
+                                                            c("consumerCandNvmeProg"),
+                                                            list_nil(c("X86_64CallLinkSem.LinkEntry")),
+                                                            bv64_add(
+                                                                init_field("rdi", 28),
+                                                                bv64(8192),
+                                                            ),
+                                                            init_field("rsi", 28),
+                                                            bvar(12),
+                                                            bv64(0),
+                                                            bvar(7),
+                                                        ],
+                                                    ),
+                                                ],
+                                            ),
                                         ],
                                     ),
-                                    eq_e(
-                                        list_ty(write_ty()),
-                                        app(
-                                            "Prod.snd",
-                                            vec![
-                                                c("NobleMemSem.Mem"),
-                                                list_ty(write_ty()),
-                                                app(
-                                                    "Prod.snd",
-                                                    vec![
-                                                        bv64_ty(),
-                                                        app(
-                                                            "Prod",
-                                                            vec![
-                                                                c("NobleMemSem.Mem"),
-                                                                list_ty(write_ty()),
-                                                            ],
-                                                        ),
-                                                        app(
-                                                            "NobleNvmeQueueReflectiveSem.evalStoreWorldProgWithLog",
-                                                            vec![
-                                                                c("consumerCandNvmeProg"),
-                                                                list_nil(c("X86_64CallLinkSem.LinkEntry")),
+                                    list_nil(write_ty()),
+                                ),
+                            ),
+                            and_e(
+                                exists_e(
+                                    c("Nat"),
+                                    exists_e(
+                                        c("X86_64RegAllocLinkedSem.RALinkedState"),
+                                        and_e(
+                                            exec_with_events(
+                                                14,
+                                                29,
+                                                28,
+                                                25,
+                                                1,
+                                                authorized_trace(29, 11, 10, 9),
+                                                5,
+                                                0,
+                                            ),
+                                            and_e(
+                                                eq_e(c("Bool"), ra_halted(0), c("Bool.true")),
+                                                and_e(
+                                                    eq_e(c("Nat"), ra_call_count(0), nat(2)),
+                                                    and_e(
+                                                        eq_e(
+                                                            bv64_ty(),
+                                                            ra_rax(0),
+                                                            eval_child(
+                                                                "consumerCandNvmeProg",
                                                                 bv64_add(
                                                                     init_field("rdi", 29),
                                                                     bv64(8192),
@@ -6892,119 +7332,75 @@ pub(super) fn build_composed_nvme_auth_parametric_theorem_spec(
                                                                 bvar(13),
                                                                 bv64(0),
                                                                 bvar(8),
-                                                            ],
+                                                            ),
                                                         ),
-                                                    ],
-                                                ),
-                                            ],
-                                        ),
-                                        list_nil(write_ty()),
-                                    ),
-                                ),
-                                and_e(
-                                    exists_e(
-                                        c("Nat"),
-                                        exists_e(
-                                            c("X86_64RegAllocLinkedSem.RALinkedState"),
-                                            and_e(
-                                                exec_with_events(
-                                                    15,
-                                                    30,
-                                                    29,
-                                                    26,
-                                                    1,
-                                                    authorized_trace(30, 12, 11, 10),
-                                                    6,
-                                                    0,
-                                                ),
-                                                and_e(
-                                                    eq_e(c("Bool"), ra_halted(0), c("Bool.true")),
-                                                    and_e(
-                                                        eq_e(c("Nat"), ra_call_count(0), nat(2)),
                                                         and_e(
                                                             eq_e(
                                                                 bv64_ty(),
                                                                 ra_rax(0),
-                                                                eval_child(
-                                                                    "consumerCandNvmeProg",
-                                                                    bv64_add(
-                                                                        init_field("rdi", 30),
-                                                                        bv64(8192),
-                                                                    ),
-                                                                    init_field("rsi", 30),
-                                                                    bvar(14),
-                                                                    bv64(0),
-                                                                    bvar(9),
+                                                                app(
+                                                                    "NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecRet",
+                                                                    vec![
+                                                                        init_field("mem0", 29),
+                                                                        bv64_add(
+                                                                            init_field(
+                                                                                "rdi", 29,
+                                                                            ),
+                                                                            bv64(8192),
+                                                                        ),
+                                                                        init_field("rsi", 29),
+                                                                        bvar(13),
+                                                                    ],
                                                                 ),
                                                             ),
                                                             and_e(
-                                                                eq_e(
-                                                                    bv64_ty(),
-                                                                    ra_rax(0),
-                                                                    app(
-                                                                        "NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecRet",
-                                                                        vec![
-                                                                            init_field("mem0", 30),
-                                                                            bv64_add(
-                                                                                init_field(
-                                                                                    "rdi", 30,
-                                                                                ),
-                                                                                bv64(8192),
-                                                                            ),
-                                                                            init_field("rsi", 30),
-                                                                            bvar(14),
-                                                                        ],
-                                                                    ),
-                                                                ),
+                                                                nvme_matches_spec(0, 29, 13),
                                                                 and_e(
-                                                                    nvme_matches_spec(0, 30, 14),
+                                                                    io_out_matches_spec(
+                                                                        0, 29, 13,
+                                                                    ),
                                                                     and_e(
-                                                                        io_out_matches_spec(
-                                                                            0, 30, 14,
+                                                                        eq_e(
+                                                                            bv64_ty(),
+                                                                            read_u64(
+                                                                                ra_mem(0),
+                                                                                bv64_add(
+                                                                                    init_field(
+                                                                                        "rsi",
+                                                                                        29,
+                                                                                    ),
+                                                                                    bv64(120),
+                                                                                ),
+                                                                            ),
+                                                                            ra_rax(0),
                                                                         ),
                                                                         and_e(
-                                                                            eq_e(
-                                                                                bv64_ty(),
-                                                                                read_u64(
-                                                                                    ra_mem(0),
-                                                                                    bv64_add(
-                                                                                        init_field(
-                                                                                            "rsi",
-                                                                                            30,
-                                                                                        ),
-                                                                                        bv64(120),
+                                                                            app(
+                                                                                "NobleAuthorityInterfaceSem.EventTraceAuthorized",
+                                                                                vec![
+                                                                                    app(
+                                                                                        "NobleComposedNvmeAuthE2E.nvmeAuthPolicy",
+                                                                                        vec![
+                                                                                            init_field("rdi", 29),
+                                                                                            bvar(10),
+                                                                                            bvar(9),
+                                                                                            c("Bool.true"),
+                                                                                        ],
                                                                                     ),
-                                                                                ),
-                                                                                ra_rax(0),
+                                                                                    authorized_trace(
+                                                                                        29, 11,
+                                                                                        10, 9,
+                                                                                    ),
+                                                                                ],
                                                                             ),
-                                                                            and_e(
-                                                                                app(
-                                                                                    "NobleAuthorityInterfaceSem.EventTraceAuthorized",
-                                                                                    vec![
-                                                                                        app(
-                                                                                            "NobleComposedNvmeAuthE2E.nvmeAuthPolicy",
-                                                                                            vec![
-                                                                                                init_field("rdi", 30),
-                                                                                                bvar(11),
-                                                                                                bvar(10),
-                                                                                                c("Bool.true"),
-                                                                                            ],
-                                                                                        ),
-                                                                                        authorized_trace(
-                                                                                            30, 12,
-                                                                                            11, 10,
-                                                                                        ),
-                                                                                    ],
-                                                                                ),
-                                                                                app(
-                                                                                    "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck",
-                                                                                    vec![
-                                                                                        authorized_trace(
-                                                                                            30, 12,
-                                                                                            11, 10,
-                                                                                        ),
-                                                                                    ],
-                                                                                ),
+                                                                            app(
+                                                                                "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck",
+                                                                                vec![
+                                                                                    authorized_trace(
+                                                                                        29, 11,
+                                                                                        10, 9,
+                                                                                    ),
+                                                                                ],
                                                                             ),
                                                                         ),
                                                                     ),
@@ -7016,127 +7412,127 @@ pub(super) fn build_composed_nvme_auth_parametric_theorem_spec(
                                             ),
                                         ),
                                     ),
+                                ),
+                                forall_e(
+                                    c("Nat"),
                                     forall_e(
-                                        c("Nat"),
+                                        list_ty(ev_ty()),
                                         forall_e(
-                                            list_ty(ev_ty()),
+                                            c("X86_64RegAllocLinkedSem.RALinkedState"),
                                             forall_e(
-                                                c("X86_64RegAllocLinkedSem.RALinkedState"),
+                                                exec_with_events(
+                                                    15,
+                                                    30,
+                                                    29,
+                                                    26,
+                                                    2,
+                                                    bvar(1),
+                                                    6,
+                                                    0,
+                                                ),
                                                 forall_e(
-                                                    exec_with_events(
-                                                        16,
-                                                        31,
-                                                        30,
-                                                        27,
-                                                        2,
-                                                        bvar(1),
-                                                        7,
-                                                        0,
+                                                    eq_e(
+                                                        c("Bool"),
+                                                        ra_halted(1),
+                                                        c("Bool.true"),
                                                     ),
-                                                    forall_e(
+                                                    and_e(
                                                         eq_e(
-                                                            c("Bool"),
-                                                            ra_halted(1),
-                                                            c("Bool.true"),
+                                                            list_ty(ev_ty()),
+                                                            bvar(3),
+                                                            authorized_trace(32, 14, 13, 12),
                                                         ),
                                                         and_e(
                                                             eq_e(
-                                                                list_ty(ev_ty()),
-                                                                bvar(3),
-                                                                authorized_trace(33, 15, 14, 13),
+                                                                c("Nat"),
+                                                                ra_call_count(2),
+                                                                nat(2),
                                                             ),
                                                             and_e(
                                                                 eq_e(
-                                                                    c("Nat"),
-                                                                    ra_call_count(2),
-                                                                    nat(2),
+                                                                    bv64_ty(),
+                                                                    ra_rax(2),
+                                                                    eval_child(
+                                                                        "consumerCandNvmeProg",
+                                                                        bv64_add(
+                                                                            init_field(
+                                                                                "rdi", 32,
+                                                                            ),
+                                                                            bv64(8192),
+                                                                        ),
+                                                                        init_field("rsi", 32),
+                                                                        bvar(16),
+                                                                        bv64(0),
+                                                                        bvar(11),
+                                                                    ),
                                                                 ),
                                                                 and_e(
                                                                     eq_e(
                                                                         bv64_ty(),
                                                                         ra_rax(2),
-                                                                        eval_child(
-                                                                            "consumerCandNvmeProg",
-                                                                            bv64_add(
+                                                                        app(
+                                                                            "NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecRet",
+                                                                            vec![
                                                                                 init_field(
-                                                                                    "rdi", 33,
+                                                                                    "mem0", 32,
                                                                                 ),
-                                                                                bv64(8192),
-                                                                            ),
-                                                                            init_field("rsi", 33),
-                                                                            bvar(17),
-                                                                            bv64(0),
-                                                                            bvar(12),
+                                                                                bv64_add(
+                                                                                    init_field(
+                                                                                        "rdi",
+                                                                                        32,
+                                                                                    ),
+                                                                                    bv64(8192),
+                                                                                ),
+                                                                                init_field(
+                                                                                    "rsi", 32,
+                                                                                ),
+                                                                                bvar(16),
+                                                                            ],
                                                                         ),
                                                                     ),
                                                                     and_e(
-                                                                        eq_e(
-                                                                            bv64_ty(),
-                                                                            ra_rax(2),
-                                                                            app(
-                                                                                "NobleComposedNvmeAuthE2E.nvmeV2FrozenSpecRet",
-                                                                                vec![
-                                                                                    init_field(
-                                                                                        "mem0", 33,
-                                                                                    ),
-                                                                                    bv64_add(
-                                                                                        init_field(
-                                                                                            "rdi",
-                                                                                            33,
-                                                                                        ),
-                                                                                        bv64(8192),
-                                                                                    ),
-                                                                                    init_field(
-                                                                                        "rsi", 33,
-                                                                                    ),
-                                                                                    bvar(17),
-                                                                                ],
-                                                                            ),
+                                                                        nvme_matches_spec(
+                                                                            2, 32, 16,
                                                                         ),
                                                                         and_e(
-                                                                            nvme_matches_spec(
-                                                                                2, 33, 17,
+                                                                            io_out_matches_spec(
+                                                                                2, 32, 16,
                                                                             ),
                                                                             and_e(
-                                                                                io_out_matches_spec(
-                                                                                    2, 33, 17,
+                                                                                eq_e(
+                                                                                    bv64_ty(),
+                                                                                    read_u64(
+                                                                                        ra_mem(
+                                                                                            2,
+                                                                                        ),
+                                                                                        bv64_add(
+                                                                                            init_field("rsi", 32),
+                                                                                            bv64(120),
+                                                                                        ),
+                                                                                    ),
+                                                                                    ra_rax(2),
                                                                                 ),
                                                                                 and_e(
-                                                                                    eq_e(
-                                                                                        bv64_ty(),
-                                                                                        read_u64(
-                                                                                            ra_mem(
-                                                                                                2,
+                                                                                    app(
+                                                                                        "NobleAuthorityInterfaceSem.EventTraceAuthorized",
+                                                                                        vec![
+                                                                                            app(
+                                                                                                "NobleComposedNvmeAuthE2E.nvmeAuthPolicy",
+                                                                                                vec![
+                                                                                                    init_field("rdi", 32),
+                                                                                                    bvar(13),
+                                                                                                    bvar(12),
+                                                                                                    c("Bool.true"),
+                                                                                                ],
                                                                                             ),
-                                                                                            bv64_add(
-                                                                                                init_field("rsi", 33),
-                                                                                                bv64(120),
-                                                                                            ),
-                                                                                        ),
-                                                                                        ra_rax(2),
+                                                                                            bvar(3),
+                                                                                        ],
                                                                                     ),
-                                                                                    and_e(
-                                                                                        app(
-                                                                                            "NobleAuthorityInterfaceSem.EventTraceAuthorized",
-                                                                                            vec![
-                                                                                                app(
-                                                                                                    "NobleComposedNvmeAuthE2E.nvmeAuthPolicy",
-                                                                                                    vec![
-                                                                                                        init_field("rdi", 33),
-                                                                                                        bvar(14),
-                                                                                                        bvar(13),
-                                                                                                        c("Bool.true"),
-                                                                                                    ],
-                                                                                                ),
-                                                                                                bvar(3),
-                                                                                            ],
-                                                                                        ),
-                                                                                        app(
-                                                                                            "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck",
-                                                                                            vec![
-                                                                                                bvar(3),
-                                                                                            ],
-                                                                                        ),
+                                                                                    app(
+                                                                                        "NobleComposedNvmeAuthE2E.SinkPrecededByMatchingCheck",
+                                                                                        vec![
+                                                                                            bvar(3),
+                                                                                        ],
                                                                                     ),
                                                                                 ),
                                                                             ),
@@ -7632,6 +8028,13 @@ impl ReleaseEvidence {
                 stmt_blake3: _,
                 connected_theorem,
             }
+            | Subject::GpuConnectedE2E {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem,
+            }
             | Subject::ComposedNvmeAuthE2E {
                 fn_name: _,
                 ssa_blake3: _,
@@ -7703,6 +8106,13 @@ impl ReleaseEvidence {
     pub const fn source_observation_model(&self) -> Option<&'static str> {
         match &self.subject {
             Subject::StoreWorldConnectedNvme {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+            }
+            | Subject::GpuConnectedE2E {
                 fn_name: _,
                 ssa_blake3: _,
                 elf_text_blake3: _,
@@ -7782,6 +8192,13 @@ impl ReleaseEvidence {
                 stmt_blake3: _,
                 connected_theorem: _,
             }
+            | Subject::GpuConnectedE2E {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+            }
             | Subject::ComposedNvmeAuthE2E {
                 fn_name: _,
                 ssa_blake3: _,
@@ -7855,6 +8272,13 @@ impl ReleaseEvidence {
                 stmt_blake3: _,
                 connected_theorem: _,
             } => Some(&CONNECTED_NVME_E2E_ASSUMPTIONS),
+            Subject::GpuConnectedE2E {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+            } => Some(&CONNECTED_GPU_E2E_ASSUMPTIONS),
             Subject::ComposedNvmeAuthE2E {
                 fn_name: _,
                 ssa_blake3: _,
@@ -8393,6 +8817,13 @@ fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence
             stmt_blake3: _,
         }
         | Subject::StoreWorldConnectedNvme {
+            fn_name: _,
+            ssa_blake3: _,
+            elf_text_blake3: _,
+            stmt_blake3: _,
+            connected_theorem: _,
+        }
+        | Subject::GpuConnectedE2E {
             fn_name: _,
             ssa_blake3: _,
             elf_text_blake3: _,

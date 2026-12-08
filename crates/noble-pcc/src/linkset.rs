@@ -1538,6 +1538,13 @@ impl NodeReceiptAttestation {
                 stmt_blake3: _,
                 connected_theorem: _,
             }
+            | Subject::GpuConnectedE2E {
+                fn_name: _,
+                ssa_blake3: _,
+                elf_text_blake3: _,
+                stmt_blake3: _,
+                connected_theorem: _,
+            }
             | Subject::StoreWorldRegalloc {
                 fn_name: _,
                 ssa_blake3: _,

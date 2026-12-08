@@ -90,6 +90,8 @@ pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD: &str =
     "81162e8274b1cecf8c083a5fcbd28225fcd7744f94471165c47a1055062a6269";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME: &str =
     "3c20a28655e43b3c7aa7d7689473e3ee046f199ed4e0a64ffa565c04fbb084dc";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_GPU_CONNECTED_E2E: &str =
+    "8a3fe6f1ade28cff2a81090300604648bfd74bfb5e7c04c1035d0a953b2fa584";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC: &str =
     "6d23e023f6647e2cf82358396c5676efd87cea33de3c800c9f2824e8c30d28a6";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED: &str =
@@ -97,11 +99,11 @@ pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED: &str =
 pub const PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E: &str =
     "8bf8f82a950668e227436c35d4db9908a1ec0104453e14ce948f16428a9e079a";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC: &str =
-    "37a87fbcf888b1c4075dddef82a4672cc20379a7aed392310b462d74682b8e57";
+    "dcbfcdd1d4783c49da71e526553734804c2c09e3b1b3a72cece618818a8bb51a";
 
-/// Compiled-in exact per-file BLAKE3 pins for the Step 2 & Step 3 Lean semantics & E2E proof
-/// modules (checked in-memory BEFORE materializing `0o500`/`0o400` `src_snapshot/` — ZERO disk
-/// TOCTOU!).
+/// Compiled-in exact per-file BLAKE3 pins for the Step 2, Step 3, and R5-HW GPU Lean semantics &
+/// E2E proof modules (checked in-memory BEFORE materializing `0o500`/`0o400` `src_snapshot/` —
+/// ZERO disk TOCTOU!).
 pub const PINNED_NOBLE_AUTHORITY_INTERFACE_SEM_LEAN_BLAKE3: &str =
     "c204e45b380e706afaa45a7347975047463d9514fda477f87554a32945421409";
 pub const PINNED_NOBLE_REGALLOC_TRACE_SEM_LEAN_BLAKE3: &str =
@@ -109,7 +111,9 @@ pub const PINNED_NOBLE_REGALLOC_TRACE_SEM_LEAN_BLAKE3: &str =
 pub const PINNED_NOBLE_COMPOSED_NVME_AUTH_E2E_LEAN_BLAKE3: &str =
     "b87eb5618d054db38216fae17e38538063a04e6314ea4871e2c927349c22ac5d";
 pub const PINNED_NOBLE_NVME_QUEUE_REFLECTIVE_SEM_LEAN_BLAKE3: &str =
-    "48534f60183e5d24e017ba3de6a227adb32a3ddc9e56d3d4a9d0e2fb59a71814";
+    "f99122f9664d1ec57ca1ca33047e0338c69a5ec933d2679ba0ac85bf4cc9810e";
+pub const PINNED_NOBLE_GPU_CONNECTED_E2E_LEAN_BLAKE3: &str =
+    "e6cf1ca98a7a7f199b1a90efc9456a607cbdd298bdad8685d1aaa47d8f387802";
 
 const STORE_WORLD_CONNECTED_NVME_LEAN_MODULES: &[&str] = &[
     "NobleMemSem",
@@ -123,6 +127,20 @@ const STORE_WORLD_CONNECTED_NVME_LEAN_MODULES: &[&str] = &[
     "X86_64CallLinkSem",
     "X86_64StoreWorldSem",
     "NobleNvmeConnectedE2E",
+];
+
+const GPU_CONNECTED_E2E_LEAN_MODULES: &[&str] = &[
+    "NobleMemSem",
+    "X86_64MemSem",
+    "X86_64LoopInv",
+    "X86_64Avx2Sem",
+    "X86_64Fnv1aSem",
+    "X86_64MemEqSem",
+    "X86_64CksumSem",
+    "X86_64RespIndexSem",
+    "X86_64CallLinkSem",
+    "X86_64StoreWorldSem",
+    "NobleGpuConnectedE2E",
 ];
 
 const REGALLOC_LEAN_MODULES: &[&str] = &["X86_64RegAllocSem"];
@@ -211,6 +229,8 @@ const PIN_OLEAN_X86_64_STORE_WORLD_SEM: &str =
     "6db1df11512b64a888cc5be1ad76676ff5a1dc134bf3a3c506e4ff2a1d503dfa";
 const PIN_OLEAN_NOBLE_NVME_CONNECTED_E2E: &str =
     "02b7b9a3ba5cbdb993ba88ee7ffdf986ed063b75ad82dd38c63801615d398596";
+const PIN_OLEAN_NOBLE_GPU_CONNECTED_E2E: &str =
+    "30e6ad2538d7917d2b73c9fe3d2cf0aca5cd06a180f9b1917463262eba27ccbf";
 const PIN_OLEAN_X86_64_REGALLOC_SEM: &str =
     "21d1c916304c6b1cb7984615740bd04b1c4e5299ebf591cd53bd970d2f4da66b";
 const PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM: &str =
@@ -222,7 +242,7 @@ const PIN_OLEAN_NOBLE_REGALLOC_TRACE_SEM: &str =
 const PIN_OLEAN_NOBLE_COMPOSED_NVME_AUTH_E2E: &str =
     "07f2d2b328218e626891f4ef103e40cca65067e4d2a33b5f490c9010f8e1b08c";
 const PIN_OLEAN_NOBLE_NVME_QUEUE_REFLECTIVE_SEM: &str =
-    "c63120e278d2d069401442de723de17dc81db752918169dc0b05b9292183390f";
+    "e15fdd18e01f7599b2347d2c64658486ba633adb8281ebfa3163e31af00cc94e";
 
 /// Structured fail-closed denial returned by the release custody, check, and receipt gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,6 +281,7 @@ pub enum ApprovedSourceClosure {
     Linked,
     StoreWorld,
     StoreWorldConnectedNvme,
+    GpuConnectedE2E,
     StoreWorldRegalloc,
     StoreWorldRegallocLinked,
     ComposedNvmeAuthE2E,
@@ -275,6 +296,7 @@ impl ApprovedSourceClosure {
             Self::Linked => CALL_LINK_LEAN_MODULES,
             Self::StoreWorld => STORE_WORLD_LEAN_MODULES,
             Self::StoreWorldConnectedNvme => STORE_WORLD_CONNECTED_NVME_LEAN_MODULES,
+            Self::GpuConnectedE2E => GPU_CONNECTED_E2E_LEAN_MODULES,
             Self::StoreWorldRegalloc => REGALLOC_LEAN_MODULES,
             Self::StoreWorldRegallocLinked => REGALLOC_LINKED_LEAN_MODULES,
             Self::ComposedNvmeAuthE2E => COMPOSED_NVME_AUTH_E2E_LEAN_MODULES,
@@ -306,6 +328,7 @@ impl ApprovedSourceClosure {
             Self::StoreWorldConnectedNvme => {
                 PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME
             }
+            Self::GpuConnectedE2E => PINNED_RELEASE_SOURCE_CLOSURE_GPU_CONNECTED_E2E,
             Self::StoreWorldRegalloc => PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC,
             Self::StoreWorldRegallocLinked => {
                 PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED
@@ -326,6 +349,7 @@ impl ApprovedSourceClosure {
             Self::StoreWorldConnectedNvme => {
                 PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_CONNECTED_NVME
             }
+            Self::GpuConnectedE2E => PINNED_RELEASE_SOURCE_CLOSURE_GPU_CONNECTED_E2E,
             Self::StoreWorldRegalloc => PINNED_REGALLOC_SEMANTICS_BLAKE3,
             Self::StoreWorldRegallocLinked => PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3,
             Self::ComposedNvmeAuthE2E => PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E,
@@ -541,6 +565,28 @@ const RELEASE_BASE_PIN_STORE_WORLD_CONNECTED_NVME: ReleaseBasePin = ReleaseBaseP
     ],
 };
 
+const RELEASE_BASE_PIN_GPU_CONNECTED_E2E: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::GpuConnectedE2E,
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_GPU_CONNECTED_E2E,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
+        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
+        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
+        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
+        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
+        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
+        ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
+        ("NobleGpuConnectedE2E", PIN_OLEAN_NOBLE_GPU_CONNECTED_E2E),
+    ],
+};
+
 const RELEASE_BASE_PIN_STORE_WORLD_REGALLOC: ReleaseBasePin = ReleaseBasePin {
     closure: ApprovedSourceClosure::StoreWorldRegalloc,
     source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC,
@@ -675,6 +721,7 @@ impl ReleaseBasePin {
             ApprovedSourceClosure::StoreWorldConnectedNvme => {
                 Some(&RELEASE_BASE_PIN_STORE_WORLD_CONNECTED_NVME)
             }
+            ApprovedSourceClosure::GpuConnectedE2E => Some(&RELEASE_BASE_PIN_GPU_CONNECTED_E2E),
             ApprovedSourceClosure::StoreWorldRegalloc => {
                 Some(&RELEASE_BASE_PIN_STORE_WORLD_REGALLOC)
             }
@@ -1276,38 +1323,50 @@ impl SourceSnapshot {
             ));
         }
 
-        // Explicit per-file in-memory digest verification for Step 2 & Step 3 Lean modules BEFORE
-        // materializing `0o500`/`0o400` `src_snapshot/` (zero disk TOCTOU).
+        // Explicit per-file in-memory digest verification for Step 2, Step 3, and R5-HW GPU Lean
+        // modules BEFORE materializing `0o500`/`0o400` `src_snapshot/` (zero disk TOCTOU).
         if matches!(
             approved_closure,
             ApprovedSourceClosure::ComposedNvmeAuthE2E
                 | ApprovedSourceClosure::ComposedNvmeAuthParametric
+                | ApprovedSourceClosure::GpuConnectedE2E
         ) {
-            let mut per_file_pins: Vec<(&str, &str)> = vec![
-                (
+            let mut per_file_pins: Vec<(&str, &str)> = Vec::new();
+            if matches!(
+                approved_closure,
+                ApprovedSourceClosure::ComposedNvmeAuthE2E
+                    | ApprovedSourceClosure::ComposedNvmeAuthParametric
+            ) {
+                per_file_pins.push((
                     "NobleAuthorityInterfaceSem.lean",
                     PINNED_NOBLE_AUTHORITY_INTERFACE_SEM_LEAN_BLAKE3,
-                ),
-                (
+                ));
+                per_file_pins.push((
                     "NobleRegAllocTraceSem.lean",
                     PINNED_NOBLE_REGALLOC_TRACE_SEM_LEAN_BLAKE3,
-                ),
-                (
+                ));
+                per_file_pins.push((
                     "NobleComposedNvmeAuthE2E.lean",
                     PINNED_NOBLE_COMPOSED_NVME_AUTH_E2E_LEAN_BLAKE3,
-                ),
-            ];
+                ));
+            }
             if approved_closure == ApprovedSourceClosure::ComposedNvmeAuthParametric {
                 per_file_pins.push((
                     "NobleNvmeQueueReflectiveSem.lean",
                     PINNED_NOBLE_NVME_QUEUE_REFLECTIVE_SEM_LEAN_BLAKE3,
                 ));
             }
+            if approved_closure == ApprovedSourceClosure::GpuConnectedE2E {
+                per_file_pins.push((
+                    "NobleGpuConnectedE2E.lean",
+                    PINNED_NOBLE_GPU_CONNECTED_E2E_LEAN_BLAKE3,
+                ));
+            }
             for (fname, expected_file_hex) in per_file_pins {
                 let Some((file_digest, _)) = file_digests.get(fname) else {
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_SOURCE_MISSING",
-                        format!("missing required Step 2/3 Lean source `{fname}` in closure"),
+                        format!("missing required pinned Lean source `{fname}` in closure"),
                     ));
                 };
                 let got_hex = blake3::Hash::from_bytes(*file_digest).to_hex().to_string();
@@ -1315,7 +1374,7 @@ impl SourceSnapshot {
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_UNAPPROVED_SOURCE_CLOSURE",
                         format!(
-                            "Step 2/3 Lean module `{fname}` BLAKE3 `{got_hex}` disagrees with compiled-in pin `{expected_file_hex}`"
+                            "pinned Lean module `{fname}` BLAKE3 `{got_hex}` disagrees with compiled-in pin `{expected_file_hex}`"
                         ),
                     ));
                 }
@@ -1790,6 +1849,7 @@ mod tests {
             ApprovedSourceClosure::Linked,
             ApprovedSourceClosure::StoreWorld,
             ApprovedSourceClosure::StoreWorldConnectedNvme,
+            ApprovedSourceClosure::GpuConnectedE2E,
             ApprovedSourceClosure::StoreWorldRegalloc,
             ApprovedSourceClosure::StoreWorldRegallocLinked,
             ApprovedSourceClosure::ComposedNvmeAuthE2E,
@@ -1802,5 +1862,134 @@ mod tests {
             cleanup_ro_dir(&tmp);
             res.unwrap_or_else(|e| panic!("closure {closure:?} failed HEAD pin: {e:?}"));
         }
+    }
+
+    #[test]
+    fn gpu_connected_e2e_source_closure_and_release_pin_custody() {
+        let closure = ApprovedSourceClosure::GpuConnectedE2E;
+        assert_eq!(closure.ordered_modules().len(), 11);
+        assert_eq!(
+            closure.ordered_modules().last().copied(),
+            Some("NobleGpuConnectedE2E")
+        );
+        assert_eq!(
+            closure.pinned_source_closure_blake3(),
+            PINNED_RELEASE_SOURCE_CLOSURE_GPU_CONNECTED_E2E
+        );
+
+        let pin = ReleaseBasePin::for_approved_closure(closure)
+            .expect("GpuConnectedE2E MUST have a compiled-in ReleaseBasePin");
+        assert_eq!(pin.closure, closure);
+        assert_eq!(pin.module_olean_blake3s.len(), 11);
+        assert_eq!(
+            pin.module_olean_blake3s.last().copied(),
+            Some(("NobleGpuConnectedE2E", PIN_OLEAN_NOBLE_GPU_CONNECTED_E2E))
+        );
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let proof_dir = repo_root.join("verification/gpu-lower/proofs");
+        let tmp = make_temp_dir("gpu-connected-closure");
+        let snap_dir = tmp.join("src_snapshot");
+        let snap = SourceSnapshot::materialize_approved_closure(&snap_dir, closure, &proof_dir)
+            .expect("real proof_dir MUST pass GpuConnectedE2E closure pin");
+        assert_eq!(
+            snap.source_closure_blake3_hex(),
+            PINNED_RELEASE_SOURCE_CLOSURE_GPU_CONNECTED_E2E
+        );
+
+        // Negative: 1-byte tamper in `NobleGpuConnectedE2E.lean` MUST fail closed!
+        let fake_proof_dir = tmp.join("tampered_proofs");
+        fs::create_dir_all(&fake_proof_dir).expect("create fake proof dir");
+        for &m in closure.ordered_modules() {
+            let fname = format!("{m}.lean");
+            let mut bytes = fs::read(proof_dir.join(&fname)).expect("read real lean file");
+            if m == "NobleGpuConnectedE2E" {
+                bytes.extend_from_slice(b"\n-- tampered\n");
+            }
+            fs::write(fake_proof_dir.join(&fname), bytes).expect("write copied lean file");
+        }
+        let err = SourceSnapshot::materialize_approved_closure(
+            &tmp.join("tampered_snap"),
+            closure,
+            &fake_proof_dir,
+        )
+        .expect_err("tampered NobleGpuConnectedE2E.lean MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_UNAPPROVED_SOURCE_CLOSURE");
+
+        cleanup_ro_dir(&tmp);
+    }
+
+    #[test]
+    fn stage_subset_from_admitted_rejects_tampered_olean_and_wrong_module_set() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let proof_dir = repo_root.join("verification/gpu-lower/proofs");
+        let tmp = make_temp_dir("stage-subset-neg");
+
+        let superset_snap = SourceSnapshot::materialize_approved_closure(
+            &tmp.join("superset_snap"),
+            ApprovedSourceClosure::StoreWorld,
+            &proof_dir,
+        )
+        .expect("materialize StoreWorld superset snapshot");
+
+        let fake_modules: Vec<(String, Vec<u8>)> = ApprovedSourceClosure::StoreWorld
+            .ordered_modules()
+            .iter()
+            .map(|&m| (m.to_string(), format!("fake-olean-bytes-{m}").into_bytes()))
+            .collect();
+        let superset_dir = tmp.join("superset_base");
+        let superset =
+            AdmittedBaseClosure::seal_private_modules(&superset_dir, &superset_snap, &fake_modules)
+                .expect("seal superset AdmittedBaseClosure");
+
+        // Positive control: subset Leaf(Fnv1aHashU8) succeeds and preserves exact module digests.
+        let subset_snap = SourceSnapshot::materialize_approved_closure(
+            &tmp.join("subset_snap"),
+            ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),
+            &proof_dir,
+        )
+        .expect("materialize Fnv1a subset snapshot");
+        let subset_ok_dir = tmp.join("subset_ok");
+        let subset_ok = superset
+            .stage_subset_from_admitted(&subset_snap, &subset_ok_dir)
+            .expect("valid subset MUST stage cleanly");
+        assert_eq!(subset_ok.module_digests().len(), 4);
+
+        // Negative 1: wrong module set (GpuConnectedE2E requires NobleGpuConnectedE2E absent from StoreWorld).
+        let gpu_snap = SourceSnapshot::materialize_approved_closure(
+            &tmp.join("gpu_snap"),
+            ApprovedSourceClosure::GpuConnectedE2E,
+            &proof_dir,
+        )
+        .expect("materialize GpuConnectedE2E snapshot");
+        let err_roster = superset
+            .stage_subset_from_admitted(&gpu_snap, &tmp.join("subset_wrong_roster"))
+            .expect_err("missing superset module MUST fail closed");
+        assert_eq!(err_roster.code, "E_RELEASE_BASE_ROSTER_MISMATCH");
+
+        // Negative 2: non-empty staging directory MUST fail closed.
+        let err_non_empty = superset
+            .stage_subset_from_admitted(&subset_snap, &subset_ok_dir)
+            .expect_err("pre-populated staging dir MUST fail closed");
+        assert_eq!(err_non_empty.code, "E_RELEASE_STAGING_NOT_EMPTY");
+
+        // Negative 3: 1-byte tamper in superset staged `.olean` MUST fail closed (`E_RELEASE_BASE_TAMPERED`).
+        let target_olean = superset_dir.join("NobleMemSem.olean");
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&superset_dir, fs::Permissions::from_mode(0o700))
+                .expect("unlock superset dir");
+            fs::set_permissions(&target_olean, fs::Permissions::from_mode(0o600))
+                .expect("unlock target olean");
+        }
+        let mut tampered = fs::read(&target_olean).expect("read target olean");
+        tampered[0] ^= 0x01;
+        fs::write(&target_olean, tampered).expect("write tampered olean");
+        let err_tamper = superset
+            .stage_subset_from_admitted(&subset_snap, &tmp.join("subset_tampered"))
+            .expect_err("tampered superset .olean MUST fail closed");
+        assert_eq!(err_tamper.code, "E_RELEASE_BASE_TAMPERED");
+
+        cleanup_ro_dir(&tmp);
     }
 }

@@ -5,7 +5,8 @@
 NOTE: This ledger is generated deterministically by `scripts/verify-release-claims.mjs`
 via the compiled `noble-lower` and `noble-pcc` binaries (`verify-release-profile`,
 `verify-static-pvh-entry`, and `check-claim-registry`) and verified read-only against
-the independently frozen Dual-Spec Dossier (`tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v2.json`).
+the independently frozen Dual-Spec Dossiers (`r5-nvme-queue-behavioral.v2.json`,
+`r5-gpu-compositor.v1.json`, `r5-composed-auth-nvme.v1.json`, RFC 8439, and MCP egress).
 JSON-loaded `ClaimRegistry` entries are strictly `declarative-display-only` and NEVER
 mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate with
 `bun scripts/verify-release-claims.mjs` and verify in CI with
@@ -16,7 +17,9 @@ mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate
 |===
 | Kernel | Dossier BLAKE3 | Layer 1 `spec_id` | Layer 2 `contract_id` | Layer 3 `abi_id` | Dual-Spec & Mutation Gate
 | `os_nvme_queue_exec` | `cbb80cca9347b220a33606cfdf9390f16c19405f34b5699667fc465fd5a2d1e8` | `c6ddf13168995553b55ae51849b2ed0fefacbdfde633349144968942e61e3d5d` | `47fca442e661624dec3463cad5589734e4177e0ce73fccc0d32692d0b2361b01` | `e9c879bbe3bf1d63deaa09833150caff745ad702b8083b63b2db3401d2106fae` | `cases=2007, mutation_kill_rate=1`
-| `os_gpu_compositor_exec` | deferred until GPU connected proof work begins | pre-dossier portable model | pre-dossier portable contract (0 candidate SSA / target leakage) | `x86_64-sysv-pvh` (`max_stack_bytes=872`) | `r5-hw-full` denied (`E_PROFILE_MISSING_CONNECTED_OBLIGATION`)
+| `os_gpu_compositor_exec` | `b52d7305d56f447dfbf8637ea5bd150ad870ebcb09cef49018a0259d2ce42b83` | `c71ae0ed88dc74f7878d7d4744d1aff38c165c5dc01bcb73e9033b01e550f8a2` | `befe387246c03dceef454748b5909940b552ece683adf8cb68760733593e3869` | `8f5ec2a3e231924851bea21bdcc61768f5e2f0826c81d602026e659fd590764a` | `cases=2010, mutation_kill_rate=1`
+| `rfc8439_chacha20_poly1305` | `2697eaf205c31aa1b5172b3e4968484915f5e21d9b1a78df542d2888914d8ef5` | `a434347957feb557a7f9627715405e40737d515d062812885e1082c4b8e3cf62` | `a78568922e2b37d445ffddab7c9cd1576ea87b02f5ac9e3e9c3f17053c748458` | `1737e78dc14fca1942b085dce18e24c23bd2232c3ae7a3f25a9084cf359bd88a` | `cases=512, mutation_kill_rate=1`
+| `mcp_egress_gatekeeper` | `8a41fca2f9b5235f206c63bea286e8d18464f3c0e4cf9bfc558e54106ad6cb7a` | `2a38b856410eb6a8520c9ebfc4cdc0b65061a13e3288c4eef3159a2927f61ed5` | `b3a643a42f438ef7c55a852db2b012672098479b48aec867dab545bb96036314` | `95f003f2d4a3f0a102095746fbf692251b707ed3d18170a49d909fcc06b12010` | `cases=1052, mutation_kill_rate=1`
 |===
 
 == Stage 1: Compiled-In Release Profile & Verus Boot Audit (`noble-pcc verify-release-profile`)
@@ -24,7 +27,7 @@ mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate
 |===
 | Profile | Status | Authority Mode | Boot Entry / PML4 / Guard | Exec RX / Covered / Uncovered (Ceiling)
 | `r5-hw-nvme-connected` | `verified_static_unreplayed` (`live_replayed=false`, `admitted=false`) | `static-profile-check-unreplayed` | `0x200000` / `0x20f000` / `0x230000` (`initial_embedded_mappings_only=true`) | 61440 B / 3433 B / 58007 B (<= 58007 B)
-| `r5-hw-full` | `rejected` (`E_PROFILE_MISSING_CONNECTED_OBLIGATION`) | fail-closed | requires connected `os_gpu_compositor_exec` (4070 B) proof | denied honestly until GPU connected proof lands
+| `r5-hw-full` | `verified_static_unreplayed` (`live_replayed=false`, `admitted=false`) | `static-profile-check-unreplayed` | `0x200000` / `0x20f000` / `0x230000` (`initial_embedded_mappings_only=true`) | 61440 B / 7503 B / 53937 B (<= 53937 B)
 |===
 
 === Static PVH-ELF Entry Verification (`noble-pcc verify-static-pvh-entry`)
@@ -46,7 +49,7 @@ mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate
 | `ByteRefinement` | 2
 | `ImageComposition` | 1
 | `ObservedRun` | 2
-| Connected Joined Kernels | 1 (`os_nvme_queue_exec`: `noble-storeworld-ssa` -> `x86_64-sysv-pvh` via `consumer_sw_pcc_sound_connected_e2e`)
+| Connected Joined Kernels | 2 (`os_nvme_queue_exec`: `noble-storeworld-ssa` -> `x86_64-sysv-pvh` via `consumer_sw_pcc_sound_connected_e2e`; `os_gpu_compositor_exec`: `noble-storeworld-ssa` -> `x86_64-sysv-pvh` via `NobleGpuConnectedE2E.os_gpu_compositor_connected_e2e_certified`)
 |===
 
 == Authoritative Claim Tables (Emitted by `noble-pcc check-claim-registry --out-adoc`)
@@ -65,22 +68,22 @@ mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate
 |===
 | Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
 | `2f54fd00605dd259` | `os_nvme_queue_exec` | `noble-storeworld-ssa` | `none` | `declarative-display-only` | NobleNvmeConnectedE2E (18 theorems: exact evalStoreWorldProg submit-full/accept/error-cqe/stale-cqe + 4 constructive witnesses) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; nvme-controller-phase-compliance; wx-4kib-pvh-loader
-| `deeb789bf6dc1ff3` | `os_gpu_compositor_exec` | `noble-storeworld-ssa` | `none` | `declarative-display-only` | NobleGpuIpcNapiSpec (12 theorems: GPU surface isolation model; connected evalStoreWorldProg proof pending) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; ring0-authenticated-caller-cap; wx-4kib-pvh-loader
+| `a31a21e0e19f67e8` | `os_gpu_compositor_exec` | `noble-storeworld-ssa` | `none` | `declarative-display-only` | NobleGpuConnectedE2E (6 frozen evalStoreWorldProg cases: create_oob/denied/accept, composite_denied/accept, invalid_op + 6 constructive witnesses) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; ring0-authenticated-caller-cap; wx-4kib-pvh-loader
 |===
 
 === ByteRefinement
 
 |===
 | Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
+| `13f3204a1f4aa684` | `os_gpu_compositor_exec` | `x86_64-sysv-pvh` | `NobleGpuConnectedE2E.os_gpu_compositor_connected_e2e_certified` | `declarative-display-only` | x86-64 PVH RX bytes (4070 B @ 0x0020e000, stack<=872 B) composed via rfl consumer bridge with os_gpu_compositor_exec | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; ring0-authenticated-caller-cap; wx-4kib-pvh-loader
 | `410267d64ada6f76` | `os_nvme_queue_exec` | `x86_64-sysv-pvh` | `consumer_sw_pcc_sound_connected_e2e` | `declarative-display-only` | x86-64 PVH RX bytes (3433 B @ 0x0020d000, stack<=856 B) composed via rfl consumer bridge with os_nvme_queue_exec | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; nvme-controller-phase-compliance; wx-4kib-pvh-loader
-| `5c31ccd389f8a544` | `os_gpu_compositor_exec` | `x86_64-sysv-pvh` | `none` | `declarative-display-only` | x86-64 PVH RX bytes (4070 B @ 0x0020e000) refine os_gpu_compositor_exec SSA (connected evalStoreWorldProg composition theorem pending) | `lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh` | single-core-if=0; ring0-authenticated-caller-cap; wx-4kib-pvh-loader
 |===
 
 === ImageComposition
 
 |===
 | Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
-| `5cd5e9aa0f8c7778` | `r5_hw_pure_noble_os_pvh_elf` | `elf64-loader-view-static-pvh` | `noble_pcc_core::pvh_pt_audit::audit_r5_boot_image` | `declarative-display-only` | R5-HW Pure-Noble PVH ELF (90112 B, 0 C lines, Verus audit_r5_boot_image PASS, uncovered RX 58007 B <= 58007 B) | `noble-pcc:verify-release-profile+Verus-audit_r5_boot_image+LoaderImage<StaticPvh>` | pvh-loader-honors-pt-load; wx-4kib-pvh-loader; initial-embedded-mappings-only
+| `1f9b96910ee1a2c5` | `r5_hw_pure_noble_os_pvh_elf` | `elf64-loader-view-static-pvh` | `noble_pcc_core::pvh_pt_audit::audit_r5_boot_image` | `declarative-display-only` | R5-HW Pure-Noble PVH ELF (90112 B, 0 C lines, Verus audit_r5_boot_image PASS, uncovered RX 58007 B <= 58007 B) | `noble-pcc:verify-release-profile+Verus-audit_r5_boot_image+LoaderImage<StaticPvh>` | pvh-loader-honors-pt-load; wx-4kib-pvh-loader; initial-embedded-mappings-only
 |===
 
 === ObservedRun

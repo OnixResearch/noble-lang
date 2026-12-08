@@ -71,6 +71,35 @@ const FROZEN_COMPOSED_APPROVAL_RELPATH =
   "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.approval.json";
 const FROZEN_COMPOSED_DOSSIER_SCRIPT_RELPATH =
   "tools/noble-spec-dossier/freeze-r5-composed-auth-nvme-dossier.mjs";
+const FROZEN_GPU_DOSSIER_RELPATH =
+  "tools/noble-spec-dossier/dossiers/r5-gpu-compositor.v1.json";
+const FROZEN_GPU_DOSSIER_SCRIPT_RELPATH =
+  "tools/noble-spec-dossier/freeze-r5-gpu-dossier.mjs";
+const FROZEN_RFC8439_DOSSIER_SCRIPT_RELPATH =
+  "tools/noble-spec-dossier/freeze-rfc8439-dossier.mjs";
+const FROZEN_MCP_EGRESS_DOSSIER_SCRIPT_RELPATH =
+  "tools/noble-spec-dossier/freeze-mcp-egress-dossier.mjs";
+
+const FROZEN_GPU_IDENTITY = {
+  dossierBlake3: "b52d7305d56f447dfbf8637ea5bd150ad870ebcb09cef49018a0259d2ce42b83",
+  specId: "c71ae0ed88dc74f7878d7d4744d1aff38c165c5dc01bcb73e9033b01e550f8a2",
+  contractId: "befe387246c03dceef454748b5909940b552ece683adf8cb68760733593e3869",
+  abiId: "8f5ec2a3e231924851bea21bdcc61768f5e2f0826c81d602026e659fd590764a",
+};
+
+const FROZEN_RFC8439_IDENTITY = {
+  dossierBlake3: "2697eaf205c31aa1b5172b3e4968484915f5e21d9b1a78df542d2888914d8ef5",
+  specId: "a434347957feb557a7f9627715405e40737d515d062812885e1082c4b8e3cf62",
+  contractId: "a78568922e2b37d445ffddab7c9cd1576ea87b02f5ac9e3e9c3f17053c748458",
+  abiId: "1737e78dc14fca1942b085dce18e24c23bd2232c3ae7a3f25a9084cf359bd88a",
+};
+
+const FROZEN_MCP_EGRESS_IDENTITY = {
+  dossierBlake3: "8a41fca2f9b5235f206c63bea286e8d18464f3c0e4cf9bfc558e54106ad6cb7a",
+  specId: "2a38b856410eb6a8520c9ebfc4cdc0b65061a13e3288c4eef3159a2927f61ed5",
+  contractId: "b3a643a42f438ef7c55a852db2b012672098479b48aec867dab545bb96036314",
+  abiId: "95f003f2d4a3f0a102095746fbf692251b707ed3d18170a49d909fcc06b12010",
+};
 
 const FROZEN_NVME_IDENTITY = {
   dossierBlake3: "cbb80cca9347b220a33606cfdf9390f16c19405f34b5699667fc465fd5a2d1e8",
@@ -112,6 +141,7 @@ const GPU_ENTRY = {
   vaddr: "0x0020e000",
   len: 4070,
   expectedBlake3: "f538faa64e03f46d82b658e5f4bc0c7a42e6fa91a14c5e92b32cc0f251ff4010",
+  compositionTheorem: "NobleGpuConnectedE2E.os_gpu_compositor_connected_e2e_certified",
 };
 
 let cachedCargoTargetDir = undefined;
@@ -286,13 +316,22 @@ function readReceipt(relpath) {
 
 function renderLedgerAdoc({
   frozenDossierCheck,
+  frozenGpuDossierCheck,
+  frozenRfc8439DossierCheck,
+  frozenMcpEgressDossierCheck,
   profileReport,
+  fullProfileReport,
   nvmeReport,
   gpuReport,
   bundleReport,
   tableAdoc,
 }) {
-  const nvmeJoin = bundleReport.joined_kernels[0];
+  const joinedSummary = bundleReport.joined_kernels
+    .map(
+      (j) =>
+        `\`${j.entry_symbol}\`: \`${j.source_observation_model}\` -> \`${j.target_observation_model}\` via \`${j.composition_theorem}\``
+    )
+    .join("; ");
   return [
     "= Generated Release Claim Ledger (Machine-Checked by noble-pcc)",
     ":scope: noble",
@@ -301,7 +340,8 @@ function renderLedgerAdoc({
     "NOTE: This ledger is generated deterministically by `scripts/verify-release-claims.mjs`",
     "via the compiled `noble-lower` and `noble-pcc` binaries (`verify-release-profile`,",
     "`verify-static-pvh-entry`, and `check-claim-registry`) and verified read-only against",
-    "the independently frozen Dual-Spec Dossier (`tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v2.json`).",
+    "the independently frozen Dual-Spec Dossiers (`r5-nvme-queue-behavioral.v2.json`,",
+    "`r5-gpu-compositor.v1.json`, `r5-composed-auth-nvme.v1.json`, RFC 8439, and MCP egress).",
     "JSON-loaded `ClaimRegistry` entries are strictly `declarative-display-only` and NEVER",
     "mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate with",
     "`bun scripts/verify-release-claims.mjs` and verify in CI with",
@@ -312,7 +352,9 @@ function renderLedgerAdoc({
     "|===",
     "| Kernel | Dossier BLAKE3 | Layer 1 `spec_id` | Layer 2 `contract_id` | Layer 3 `abi_id` | Dual-Spec & Mutation Gate",
     `| \`${NVME_ENTRY.symbol}\` | \`${frozenDossierCheck.dossier_blake3}\` | \`${frozenDossierCheck.spec_id}\` | \`${frozenDossierCheck.contract_id}\` | \`${frozenDossierCheck.abi_id}\` | \`cases=${frozenDossierCheck.dual_spec_cases}, mutation_kill_rate=${frozenDossierCheck.mutation_kill_rate}\``,
-    "| `os_gpu_compositor_exec` | deferred until GPU connected proof work begins | pre-dossier portable model | pre-dossier portable contract (0 candidate SSA / target leakage) | `x86_64-sysv-pvh` (`max_stack_bytes=872`) | `r5-hw-full` denied (`E_PROFILE_MISSING_CONNECTED_OBLIGATION`)",
+    `| \`${GPU_ENTRY.symbol}\` | \`${frozenGpuDossierCheck.dossier_blake3}\` | \`${frozenGpuDossierCheck.spec_id}\` | \`${frozenGpuDossierCheck.contract_id}\` | \`${frozenGpuDossierCheck.abi_id}\` | \`cases=${frozenGpuDossierCheck.dual_spec_cases}, mutation_kill_rate=${frozenGpuDossierCheck.mutation_kill_rate}\``,
+    `| \`rfc8439_chacha20_poly1305\` | \`${frozenRfc8439DossierCheck.dossier_blake3}\` | \`${frozenRfc8439DossierCheck.spec_id}\` | \`${frozenRfc8439DossierCheck.contract_id}\` | \`${frozenRfc8439DossierCheck.abi_id}\` | \`cases=${frozenRfc8439DossierCheck.dual_spec_cases}, mutation_kill_rate=${frozenRfc8439DossierCheck.mutation_kill_rate}\``,
+    `| \`mcp_egress_gatekeeper\` | \`${frozenMcpEgressDossierCheck.dossier_blake3}\` | \`${frozenMcpEgressDossierCheck.spec_id}\` | \`${frozenMcpEgressDossierCheck.contract_id}\` | \`${frozenMcpEgressDossierCheck.abi_id}\` | \`cases=${frozenMcpEgressDossierCheck.dual_spec_cases}, mutation_kill_rate=${frozenMcpEgressDossierCheck.mutation_kill_rate}\``,
     "|===",
     "",
     "== Stage 1: Compiled-In Release Profile & Verus Boot Audit (`noble-pcc verify-release-profile`)",
@@ -320,7 +362,7 @@ function renderLedgerAdoc({
     "|===",
     "| Profile | Status | Authority Mode | Boot Entry / PML4 / Guard | Exec RX / Covered / Uncovered (Ceiling)",
     `| \`${profileReport.profile}\` | \`${profileReport.status}\` (\`live_replayed=${profileReport.live_replayed}\`, \`admitted=${profileReport.admitted}\`) | \`${profileReport.authority_mode}\` | \`0x${profileReport.boot_audit.boot_entry_vaddr.toString(16)}\` / \`0x${profileReport.boot_audit.pml4_vaddr.toString(16)}\` / \`0x${profileReport.boot_audit.guard_vaddr.toString(16)}\` (\`initial_embedded_mappings_only=${profileReport.boot_audit.initial_embedded_mappings_only}\`) | ${profileReport.total_exec_rx_bytes} B / ${profileReport.covered_rx_bytes} B / ${profileReport.unverified_rx_bytes} B (<= ${profileReport.max_unverified_rx_bytes} B)`,
-    "| `r5-hw-full` | `rejected` (`E_PROFILE_MISSING_CONNECTED_OBLIGATION`) | fail-closed | requires connected `os_gpu_compositor_exec` (4070 B) proof | denied honestly until GPU connected proof lands",
+    `| \`${fullProfileReport.profile}\` | \`${fullProfileReport.status}\` (\`live_replayed=${fullProfileReport.live_replayed}\`, \`admitted=${fullProfileReport.admitted}\`) | \`${fullProfileReport.authority_mode}\` | \`0x${fullProfileReport.boot_audit.boot_entry_vaddr.toString(16)}\` / \`0x${fullProfileReport.boot_audit.pml4_vaddr.toString(16)}\` / \`0x${fullProfileReport.boot_audit.guard_vaddr.toString(16)}\` (\`initial_embedded_mappings_only=${fullProfileReport.boot_audit.initial_embedded_mappings_only}\`) | ${fullProfileReport.total_exec_rx_bytes} B / ${fullProfileReport.covered_rx_bytes} B / ${fullProfileReport.unverified_rx_bytes} B (<= ${fullProfileReport.max_unverified_rx_bytes} B)`,
     "|===",
     "",
     "=== Static PVH-ELF Entry Verification (`noble-pcc verify-static-pvh-entry`)",
@@ -342,7 +384,7 @@ function renderLedgerAdoc({
     `| \`ByteRefinement\` | ${bundleReport.byte_refinement_count}`,
     `| \`ImageComposition\` | ${bundleReport.image_composition_count}`,
     `| \`ObservedRun\` | ${bundleReport.observed_run_count}`,
-    `| Connected Joined Kernels | ${bundleReport.joined_kernels.length} (\`${nvmeJoin.entry_symbol}\`: \`${nvmeJoin.source_observation_model}\` -> \`${nvmeJoin.target_observation_model}\` via \`${nvmeJoin.composition_theorem}\`)`,
+    `| Connected Joined Kernels | ${bundleReport.joined_kernels.length} (${joinedSummary})`,
     "|===",
     "",
     "== Authoritative Claim Tables (Emitted by `noble-pcc check-claim-registry --out-adoc`)",
@@ -432,51 +474,64 @@ function verifyBehavioralIdentityVectors(nxNvme, p2bGpu) {
   assert.equal(nvmeArm64Abi.contract_id, nvmeContract.contract_id);
   assert.notEqual(nvmeArm64Abi.abi_id, nvmeAbi.abi_id);
 
-  // Pre-dossier portable GPU 4-layer identity (aligned with `pcc_report.rs::derive_r5_gpu_pre_dossier_identity`;
-  // full GPU behavioral Dual-Spec Dossier deferred until GPU connected proof work begins).
-  const gpuSpec = computeSpecId({
-    spec_sem_id: "noble-gpu-compositor-pre-dossier-spec/v1",
-    pure_spec_ast: {
-      entry_symbol: GPU_ENTRY.symbol,
-      dossier_status: "deferred_until_gpu_connected_proof",
-      model_module: "NobleGpuIpcNapiSpec",
-      model_proof_sha256: p2bGpu.independent_spec_proof.proof_sha256,
-    },
-  });
-  const gpuContract = computeContractId({
-    spec_id: gpuSpec.spec_id,
-    types: {
-      entry_symbol: GPU_ENTRY.symbol,
-      params: [
-        { index: 0, name: "disp", kind: "buf.u8", min_bytes: 4096, access: "writable_ram" },
-        { index: 1, name: "io", kind: "buf.u8", min_bytes: 64, access: "writable_ram" },
-        { index: 2, name: "op", kind: "i64" },
-        { index: 3, name: "arg", kind: "i64" },
-      ],
-      ret: "i64",
-    },
-    ownership: {
-      disjoint_buffers: [["disp", "io"]],
-      frame_preserved_outside: ["disp[0..4096)", "io[0..64)"],
-      memory_effect: "ram_only",
-    },
-    capabilities: ["gpu.compositor.disp_state", "gpu.compositor.io_mailbox"],
-    sparse_grades: {
-      termination: "total_bounded_step",
-      mmio_direct: "forbidden",
-    },
-    oom_success_region: "no_dynamic_allocation",
-  });
-  const gpuAbi = computeAbiId({
-    contract_id: gpuContract.contract_id,
-    target: "x86_64-sysv-pvh",
-    calling_conv: "sysv_amd64_storeworld_4arg",
-    max_stack_bytes: 872,
-    allowed_clobbers: ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"],
-  });
-  assert.ok(!gpuContract.canonical_json.includes(p2bGpu.pvh_elf_gpu_compositor_join.ssa_blake3));
-  assert.ok(!gpuContract.canonical_json.includes("x86_64"));
-  assert.ok(!gpuContract.canonical_json.includes("872"));
+  // 0B-GPU: Independently check frozen GPU Compositor Dual-Spec Dossier read-only via `--check-only`
+  const gpuDossierCheckRes = runCmd(
+    process.execPath,
+    [path.join(REPO_ROOT, FROZEN_GPU_DOSSIER_SCRIPT_RELPATH), "--check-only"],
+    { label: `bun ${FROZEN_GPU_DOSSIER_SCRIPT_RELPATH} --check-only` }
+  );
+  const frozenGpuDossierCheck = JSON.parse(gpuDossierCheckRes.stdout);
+  assert.equal(frozenGpuDossierCheck.status, "ok");
+  assert.equal(frozenGpuDossierCheck.mode, "check-only");
+  assert.equal(frozenGpuDossierCheck.dossier_blake3, FROZEN_GPU_IDENTITY.dossierBlake3);
+  assert.equal(frozenGpuDossierCheck.spec_id, FROZEN_GPU_IDENTITY.specId);
+  assert.equal(frozenGpuDossierCheck.contract_id, FROZEN_GPU_IDENTITY.contractId);
+  assert.equal(frozenGpuDossierCheck.abi_id, FROZEN_GPU_IDENTITY.abiId);
+  assert.equal(frozenGpuDossierCheck.mutation_kill_rate, 1);
+
+  const frozenGpuArtifact = readReceipt(FROZEN_GPU_DOSSIER_RELPATH);
+  assert.equal(frozenGpuArtifact.schema, "noble-frozen-spec-dossier-artifact/v1");
+  assert.equal(frozenGpuArtifact.dossier.frozen, true);
+  assert.equal(frozenGpuArtifact.dossier.dossier_blake3, FROZEN_GPU_IDENTITY.dossierBlake3);
+  assert.equal(frozenGpuArtifact.dossier.identity.spec_id, FROZEN_GPU_IDENTITY.specId);
+  assert.equal(frozenGpuArtifact.dossier.identity.contract_id, FROZEN_GPU_IDENTITY.contractId);
+  assert.equal(
+    frozenGpuArtifact.dossier.identity.abi_ids[0].abi_id,
+    FROZEN_GPU_IDENTITY.abiId
+  );
+  assert.ok(!frozenGpuArtifact.contract_canonical_json.includes(p2bGpu.pvh_elf_gpu_compositor_join.ssa_blake3));
+  assert.ok(!frozenGpuArtifact.contract_canonical_json.includes("x86_64"));
+  assert.ok(!frozenGpuArtifact.contract_canonical_json.includes("872"));
+
+  // 0B-RFC8439: Independently check frozen RFC 8439 ChaCha20-Poly1305 Dual-Spec Dossier
+  const rfc8439DossierCheckRes = runCmd(
+    process.execPath,
+    [path.join(REPO_ROOT, FROZEN_RFC8439_DOSSIER_SCRIPT_RELPATH), "--check-only"],
+    { label: `bun ${FROZEN_RFC8439_DOSSIER_SCRIPT_RELPATH} --check-only` }
+  );
+  const frozenRfc8439DossierCheck = JSON.parse(rfc8439DossierCheckRes.stdout);
+  assert.equal(frozenRfc8439DossierCheck.status, "ok");
+  assert.equal(frozenRfc8439DossierCheck.mode, "check-only");
+  assert.equal(frozenRfc8439DossierCheck.dossier_blake3, FROZEN_RFC8439_IDENTITY.dossierBlake3);
+  assert.equal(frozenRfc8439DossierCheck.spec_id, FROZEN_RFC8439_IDENTITY.specId);
+  assert.equal(frozenRfc8439DossierCheck.contract_id, FROZEN_RFC8439_IDENTITY.contractId);
+  assert.equal(frozenRfc8439DossierCheck.abi_id, FROZEN_RFC8439_IDENTITY.abiId);
+  assert.equal(frozenRfc8439DossierCheck.mutation_kill_rate, 1);
+
+  // 0B-MCP: Independently check frozen MCP Egress Gatekeeper Dual-Spec Dossier
+  const mcpEgressDossierCheckRes = runCmd(
+    process.execPath,
+    [path.join(REPO_ROOT, FROZEN_MCP_EGRESS_DOSSIER_SCRIPT_RELPATH), "--check-only"],
+    { label: `bun ${FROZEN_MCP_EGRESS_DOSSIER_SCRIPT_RELPATH} --check-only` }
+  );
+  const frozenMcpEgressDossierCheck = JSON.parse(mcpEgressDossierCheckRes.stdout);
+  assert.equal(frozenMcpEgressDossierCheck.status, "ok");
+  assert.equal(frozenMcpEgressDossierCheck.mode, "check-only");
+  assert.equal(frozenMcpEgressDossierCheck.dossier_blake3, FROZEN_MCP_EGRESS_IDENTITY.dossierBlake3);
+  assert.equal(frozenMcpEgressDossierCheck.spec_id, FROZEN_MCP_EGRESS_IDENTITY.specId);
+  assert.equal(frozenMcpEgressDossierCheck.contract_id, FROZEN_MCP_EGRESS_IDENTITY.contractId);
+  assert.equal(frozenMcpEgressDossierCheck.abi_id, FROZEN_MCP_EGRESS_IDENTITY.abiId);
+  assert.equal(frozenMcpEgressDossierCheck.mutation_kill_rate, 1);
 
   // 0C: Independently check frozen Step 2 Composed Authorized NVMe Dossier read-only via `--check-only`
   const composedDossierCheckRes = runCmd(
@@ -539,14 +594,17 @@ function verifyBehavioralIdentityVectors(nxNvme, p2bGpu) {
 
   return {
     frozenDossierCheck,
+    frozenGpuDossierCheck,
+    frozenRfc8439DossierCheck,
+    frozenMcpEgressDossierCheck,
     frozenComposedDossierCheck,
     composedApprovalBlake3: approvalBlake3,
     nvmeSpecId: nvmeSpec.spec_id,
     nvmeContractId: nvmeContract.contract_id,
     nvmeAbiId: nvmeAbi.abi_id,
-    gpuSpecId: gpuSpec.spec_id,
-    gpuContractId: gpuContract.contract_id,
-    gpuAbiId: gpuAbi.abi_id,
+    gpuSpecId: frozenGpuDossierCheck.spec_id,
+    gpuContractId: frozenGpuDossierCheck.contract_id,
+    gpuAbiId: frozenGpuDossierCheck.abi_id,
   };
 }
 
@@ -558,6 +616,9 @@ function main() {
   const p2bGpu = readReceipt("verification/gpu-lower/receipts/p2b-gpu-ipc-napi-specs-receipt.json");
   const {
     frozenDossierCheck,
+    frozenGpuDossierCheck,
+    frozenRfc8439DossierCheck,
+    frozenMcpEgressDossierCheck,
     frozenComposedDossierCheck,
     composedApprovalBlake3,
     nvmeSpecId,
@@ -615,8 +676,10 @@ function main() {
     assert.equal(profileReport.entries[0].target_observation_model, "x86_64-sysv-pvh");
     assert.equal(profileReport.entries[0].composition_theorem, NVME_ENTRY.compositionTheorem);
 
-    // Stage 1B Negative Control: `verify-release-profile --profile r5-hw-full` MUST deny honestly
-    const fullNegRes = runCmd(
+    // Stage 1B Positive Control: `verify-release-profile --profile r5-hw-full` is now honestly GREEN
+    // requiring BOTH connected NVMe (`3,433 B` @ `0x0020d000`) AND connected GPU (`4,070 B` @ `0x0020e000`)
+    // with monotonic RX ceiling `53,937 B` (`-4,070 B` below `r5-hw-nvme-connected`!).
+    const fullPosRes = runCmd(
       noblePccBin,
       [
         "verify-release-profile",
@@ -626,19 +689,28 @@ function main() {
         pvhElfPath,
       ],
       {
-        expectFailure: true,
-        label: "negative control: verify-release-profile --profile r5-hw-full",
+        label: "positive control: verify-release-profile --profile r5-hw-full",
       }
     );
-    const fullNegCombined = fullNegRes.stdout + fullNegRes.stderr;
-    assert.ok(
-      fullNegCombined.includes("E_PROFILE_MISSING_CONNECTED_OBLIGATION"),
-      "r5-hw-full MUST fail closed with E_PROFILE_MISSING_CONNECTED_OBLIGATION"
-    );
-    assert.ok(
-      fullNegCombined.includes("os_gpu_compositor_exec"),
-      "r5-hw-full denial MUST name missing os_gpu_compositor_exec obligation"
-    );
+    const fullProfileReport = JSON.parse(fullPosRes.stdout);
+    assert.equal(fullProfileReport.passed, true);
+    assert.equal(fullProfileReport.profile, "r5-hw-full");
+    assert.equal(fullProfileReport.live_replayed, false);
+    assert.equal(fullProfileReport.admitted, false);
+    assert.equal(fullProfileReport.authority_mode, "static-profile-check-unreplayed");
+    assert.equal(fullProfileReport.total_exec_rx_bytes, 61440);
+    assert.equal(fullProfileReport.covered_rx_bytes, NVME_ENTRY.len + GPU_ENTRY.len);
+    assert.equal(fullProfileReport.unverified_rx_bytes, 53937);
+    assert.equal(fullProfileReport.max_unverified_rx_bytes, 53937);
+    assert.equal(fullProfileReport.entries.length, 2);
+    assert.equal(fullProfileReport.entries[0].entry_symbol, NVME_ENTRY.symbol);
+    assert.equal(fullProfileReport.entries[0].range_blake3, NVME_ENTRY.expectedBlake3);
+    assert.equal(fullProfileReport.entries[1].entry_symbol, GPU_ENTRY.symbol);
+    assert.equal(fullProfileReport.entries[1].range_blake3, GPU_ENTRY.expectedBlake3);
+    assert.equal(fullProfileReport.entries[1].spec_id, gpuSpecId);
+    assert.equal(fullProfileReport.entries[1].contract_id, gpuContractId);
+    assert.equal(fullProfileReport.entries[1].abi_id, gpuAbiId);
+    assert.equal(fullProfileReport.entries[1].composition_theorem, GPU_ENTRY.compositionTheorem);
 
     // Stage 1C: `verify-static-pvh-entry` on NVMe + GPU slots
     const nvmeRes = runCmd(
@@ -738,6 +810,33 @@ function main() {
     assert.ok(
       (tamperRes.stdout + tamperRes.stderr).includes("E_LOADER_RANGE_BLAKE3_MISMATCH"),
       "1-bit tampered PVH ELF must fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH"
+    );
+
+    // Stage 1D-GPU Fail-Closed Negative Control: flip 1 bit at 0x0020e000 (`gpuReport.file_offset`)
+    // MUST fail closed on `r5-hw-full` with `E_LOADER_RANGE_BLAKE3_MISMATCH`!
+    const tamperedGpuElfPath = path.join(tmpDir, "pure-noble-os-r5-hw-tampered-gpu.elf");
+    const gpuTamperedBytes = new Uint8Array(fs.readFileSync(pvhElfPath));
+    gpuTamperedBytes[gpuReport.file_offset] ^= 0x01;
+    fs.writeFileSync(tamperedGpuElfPath, gpuTamperedBytes);
+    const fullGpuTamperRes = runCmd(
+      noblePccBin,
+      [
+        "verify-release-profile",
+        "--profile",
+        "r5-hw-full",
+        "--elf",
+        tamperedGpuElfPath,
+      ],
+      {
+        expectFailure: true,
+        label: "negative control: 1-bit tampered PVH ELF at 0x0020e000 via r5-hw-full",
+      }
+    );
+    assert.ok(
+      (fullGpuTamperRes.stdout + fullGpuTamperRes.stderr).includes(
+        "E_LOADER_RANGE_BLAKE3_MISMATCH"
+      ),
+      "1-bit tampered GPU slot at 0x0020e000 must fail closed on r5-hw-full with E_LOADER_RANGE_BLAKE3_MISMATCH"
     );
 
     // Stage 1E Discriminating Negative Control (Astra Audit #4 Push-Blocker #2):
@@ -1156,7 +1255,7 @@ function main() {
 
     const gpuSourceProp = makeRecord({
       kind: "SourceProperty",
-      proposition: `NobleGpuIpcNapiSpec (${p2bGpu.independent_spec_proof.exported_theorem_count} theorems: GPU surface isolation model; connected evalStoreWorldProg proof pending)`,
+      proposition: `NobleGpuConnectedE2E (6 frozen evalStoreWorldProg cases: create_oob/denied/accept, composite_denied/accept, invalid_op + 6 constructive witnesses)`,
       artifact_blake3: zero32,
       entry_symbol: GPU_ENTRY.symbol,
       spec_id: gpuSpecId,
@@ -1170,8 +1269,8 @@ function main() {
       dependencies: [],
     });
 
-    // 3. ByteRefinement records (strictly in `x86_64-sysv-pvh` observation model; NVMe carries
-    //    explicit connected `composition_theorem`, GPU honestly sets `composition_theorem: null`)
+    // 3. ByteRefinement records (strictly in `x86_64-sysv-pvh` observation model; BOTH NVMe
+    //    and GPU now carry explicit connected `composition_theorem`s!)
     const nvmeByteRef = makeRecord({
       kind: "ByteRefinement",
       proposition: `x86-64 PVH RX bytes (${NVME_ENTRY.len} B @ ${NVME_ENTRY.vaddr}, stack<=${nxNvme.static_stack_bound_bytes} B) composed via rfl consumer bridge with os_nvme_queue_exec`,
@@ -1190,7 +1289,7 @@ function main() {
 
     const gpuByteRef = makeRecord({
       kind: "ByteRefinement",
-      proposition: `x86-64 PVH RX bytes (${GPU_ENTRY.len} B @ ${GPU_ENTRY.vaddr}) refine os_gpu_compositor_exec SSA (connected evalStoreWorldProg composition theorem pending)`,
+      proposition: `x86-64 PVH RX bytes (${GPU_ENTRY.len} B @ ${GPU_ENTRY.vaddr}, stack<=872 B) composed via rfl consumer bridge with os_gpu_compositor_exec`,
       artifact_blake3: gpuReport.range_blake3,
       entry_symbol: GPU_ENTRY.symbol,
       spec_id: gpuSpecId,
@@ -1198,7 +1297,7 @@ function main() {
       abi_id: gpuAbiId,
       canonical_ssa_blake3: p2bGpu.pvh_elf_gpu_compositor_join.ssa_blake3,
       observation_model: "x86_64-sysv-pvh",
-      composition_theorem: null,
+      composition_theorem: GPU_ENTRY.compositionTheorem,
       assumptions: gpuAssumptions,
       checker_closure: leanDualClosure,
       dependencies: [gpuSourceProp.claim_id],
@@ -1282,10 +1381,12 @@ function main() {
         registryPath,
         "--require-kernel",
         nvmeQuery,
+        "--require-kernel",
+        gpuQuery,
         "--out-adoc",
         outAdocPath,
       ],
-      { label: "noble-pcc check-claim-registry (connected NVMe bundle)" }
+      { label: "noble-pcc check-claim-registry (connected NVMe + GPU bundle)" }
     );
     const bundleReport = JSON.parse(regRes.stdout);
     assert.equal(bundleReport.passed, true);
@@ -1296,7 +1397,7 @@ function main() {
     assert.equal(bundleReport.byte_refinement_count, 2);
     assert.equal(bundleReport.image_composition_count, 1);
     assert.equal(bundleReport.observed_run_count, 2);
-    assert.equal(bundleReport.joined_kernels.length, 1);
+    assert.equal(bundleReport.joined_kernels.length, 2);
     assert.equal(bundleReport.joined_kernels[0].entry_symbol, NVME_ENTRY.symbol);
     assert.equal(
       bundleReport.joined_kernels[0].source_observation_model,
@@ -1311,14 +1412,39 @@ function main() {
       NVME_ENTRY.compositionTheorem
     );
     assert.equal(bundleReport.joined_kernels[0].provenance, "declarative-display-only");
+    assert.equal(bundleReport.joined_kernels[1].entry_symbol, GPU_ENTRY.symbol);
+    assert.equal(
+      bundleReport.joined_kernels[1].composition_theorem,
+      GPU_ENTRY.compositionTheorem
+    );
 
-    // Stage 2 Fail-Closed Negative Control A: GPU lacks composition_theorem -> MUST fail closed
+    // Stage 2 Fail-Closed Negative Control A: missing `composition_theorem` MUST still fail closed!
+    const gpuMissingThmByteRef = makeRecord({
+      kind: "ByteRefinement",
+      proposition: `Generic StoreWorld byte refinement only for ${GPU_ENTRY.symbol} (missing connected composition theorem)`,
+      artifact_blake3: gpuReport.range_blake3,
+      entry_symbol: GPU_ENTRY.symbol,
+      spec_id: gpuSpecId,
+      contract_id: gpuContractId,
+      abi_id: gpuAbiId,
+      canonical_ssa_blake3: p2bGpu.pvh_elf_gpu_compositor_join.ssa_blake3,
+      observation_model: "x86_64-sysv-pvh",
+      composition_theorem: null,
+      assumptions: gpuAssumptions,
+      checker_closure: leanDualClosure,
+      dependencies: [gpuSourceProp.claim_id],
+    });
+    const gpuMissingThmRegPath = path.join(tmpDir, "gpu-missing-theorem-registry.json");
+    fs.writeFileSync(
+      gpuMissingThmRegPath,
+      JSON.stringify({ records: [gpuSourceProp, gpuMissingThmByteRef] }, null, 2) + "\n"
+    );
     const gpuMissingThmRes = runCmd(
       noblePccBin,
       [
         "check-claim-registry",
         "--registry",
-        registryPath,
+        gpuMissingThmRegPath,
         "--require-kernel",
         gpuQuery,
       ],
@@ -1337,7 +1463,11 @@ function main() {
     const tableAdoc = fs.readFileSync(outAdocPath, "utf8");
     const renderedLedger = renderLedgerAdoc({
       frozenDossierCheck,
+      frozenGpuDossierCheck,
+      frozenRfc8439DossierCheck,
+      frozenMcpEgressDossierCheck,
       profileReport,
+      fullProfileReport,
       nvmeReport,
       gpuReport,
       bundleReport,
@@ -1459,7 +1589,10 @@ function main() {
             guard_vaddr: `0x${profileReport.boot_audit.guard_vaddr.toString(16)}`,
             unverified_rx_bytes: profileReport.unverified_rx_bytes,
             max_unverified_rx_bytes: profileReport.max_unverified_rx_bytes,
-            r5_hw_full_neg_control: "E_PROFILE_MISSING_CONNECTED_OBLIGATION",
+            r5_hw_full_positive_status: fullProfileReport.status,
+            r5_hw_full_unverified_rx_bytes: fullProfileReport.unverified_rx_bytes,
+            r5_hw_full_entries: fullProfileReport.entries.length,
+            r5_hw_full_gpu_tamper_neg_control: "E_LOADER_RANGE_BLAKE3_MISMATCH",
             tamper_neg_control: "E_LOADER_RANGE_BLAKE3_MISMATCH",
             generic_identical_bytes_neg_control: "E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE",
             live_replay: liveReplaySummary,

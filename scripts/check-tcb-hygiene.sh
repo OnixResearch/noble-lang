@@ -129,6 +129,8 @@ required_files = [
     "verification/gpu-lower/proofs/NobleRegAllocTraceSem.lean",
     "verification/gpu-lower/proofs/NobleComposedNvmeAuthE2E.lean",
     "verification/gpu-lower/proofs/NobleNvmeQueueReflectiveSem.lean",
+    "verification/gpu-lower/proofs/NobleGpuConnectedE2E.lean",
+    "verification/gpu-lower/proofs/NobleRfc8439Sem.lean",
 ]
 hits = []
 for lf in required_files:

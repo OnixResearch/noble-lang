@@ -4390,4 +4390,375 @@ mod tests {
             );
         }
     }
+
+    /// Fable 5.2 P2 hardening: targeted positive + negative `ExportDag` AST mutation tests for
+    /// `build_composed_nvme_auth_parametric_theorem_spec` covering:
+    /// 1. Mutated stack bound (`root_peak_stack` / `1536`),
+    /// 2. Swapped child (`childProg_1` -> `childProg_0`),
+    /// 3. Weakened conclusion (`callCount 2 -> 1`, weakened `EventTraceAuthorized`),
+    /// 4. Re-injected `cq_phase` antecedent in `Conj[17]` (`P1-2` regression guard!).
+    #[test]
+    fn composed_nvme_auth_parametric_export_dag_negative_mutations() {
+        use std::collections::BTreeSet;
+
+        fn emit_spec_expr_with_defs(
+            b: &mut TestExportBuilder,
+            emitted_defs: &mut BTreeSet<String>,
+            spec: &ExpectedExprSpec,
+        ) -> u64 {
+            match spec {
+                ExpectedExprSpec::Const(name) => b.c(name),
+                ExpectedExprSpec::BVar(idx) => b.bvar(*idx),
+                ExpectedExprSpec::NatLit(n) => b.nat_canonical(*n),
+                ExpectedExprSpec::AnyNatLit => b.nat_canonical(0),
+                ExpectedExprSpec::StrLit(s) => b.push_expr(serde_json::json!({"strVal": s})),
+                ExpectedExprSpec::BitVecLit { width, val } => {
+                    let h = b.c("BitVec.ofNat");
+                    let w = b.nat_canonical(*width);
+                    let v = b.nat_canonical(*val);
+                    b.apps(h, &[w, v])
+                }
+                ExpectedExprSpec::UInt8Lit(byte) => b.uint8_canonical(*byte),
+                ExpectedExprSpec::Forall { ty, body } => {
+                    let ty_id = emit_spec_expr_with_defs(b, emitted_defs, ty);
+                    let body_id = emit_spec_expr_with_defs(b, emitted_defs, body);
+                    b.forall_e(ty_id, body_id)
+                }
+                ExpectedExprSpec::Lam { body } => {
+                    let body_id = emit_spec_expr_with_defs(b, emitted_defs, body);
+                    b.lam(body_id)
+                }
+                ExpectedExprSpec::ProofOrInstanceWildcard => b.c("True"),
+                ExpectedExprSpec::App {
+                    head_const,
+                    exact_arity: _,
+                    tail_args,
+                    required_consts: _,
+                } => {
+                    let head = b.c(head_const);
+                    let arg_ids: Vec<u64> = tail_args
+                        .iter()
+                        .map(|a| emit_spec_expr_with_defs(b, emitted_defs, a))
+                        .collect();
+                    b.apps(head, &arg_ids)
+                }
+                ExpectedExprSpec::BVarApp { fn_bvar, args } => {
+                    let head = b.bvar(*fn_bvar);
+                    let arg_ids: Vec<u64> = args
+                        .iter()
+                        .map(|a| emit_spec_expr_with_defs(b, emitted_defs, a))
+                        .collect();
+                    b.apps(head, &arg_ids)
+                }
+                ExpectedExprSpec::DefApp {
+                    def_name,
+                    args,
+                    expected_lams,
+                    expected_body,
+                } => {
+                    if emitted_defs.insert(def_name.clone()) {
+                        let mut val_id = emit_spec_expr_with_defs(b, emitted_defs, expected_body);
+                        for _ in 0..*expected_lams {
+                            val_id = b.lam(val_id);
+                        }
+                        b.def_decl(def_name, val_id);
+                    }
+                    let head = b.c(def_name);
+                    let arg_ids: Vec<u64> = args
+                        .iter()
+                        .map(|a| emit_spec_expr_with_defs(b, emitted_defs, a))
+                        .collect();
+                    b.apps(head, &arg_ids)
+                }
+            }
+        }
+
+        fn emit_parametric_prop(spec: &ExpectedTheoremSpec) -> Vec<u8> {
+            let ExpectedTheoremSpec::StructuredProp {
+                name,
+                expected_leading_foralls,
+                expected_lets,
+                expected_inner_foralls: _,
+                expected_exists_count: _,
+                expected_body_head: _,
+                expected_conjuncts,
+                required_consts_anywhere: _,
+            } = spec
+            else {
+                panic!("expected StructuredProp");
+            };
+            let mut b = TestExportBuilder::new();
+            let mut emitted_defs = BTreeSet::new();
+            let mut conj_ids: Vec<u64> = expected_conjuncts
+                .iter()
+                .map(|c_spec| match c_spec {
+                    ExpectedConjunctSpec::ExactExpr(e) => {
+                        emit_spec_expr_with_defs(&mut b, &mut emitted_defs, e)
+                    }
+                    other => panic!("unexpected conjunct spec {other:?}"),
+                })
+                .collect();
+            let mut body_id = conj_ids.pop().expect("non-empty conjuncts");
+            while let Some(prev) = conj_ids.pop() {
+                let and_c = b.c("And");
+                body_id = b.apps(and_c, &[prev, body_id]);
+            }
+            for let_spec in expected_lets.iter().rev() {
+                let val_id = match let_spec {
+                    ExpectedLetSpec::ExactExpr(e) => {
+                        emit_spec_expr_with_defs(&mut b, &mut emitted_defs, e)
+                    }
+                    other => panic!("unexpected let spec {other:?}"),
+                };
+                body_id = b.let_e(val_id, body_id);
+            }
+            for binder in expected_leading_foralls.iter().rev() {
+                let ty_id = match binder {
+                    ExpectedBinderSpec::ExactExpr(e) => {
+                        emit_spec_expr_with_defs(&mut b, &mut emitted_defs, e)
+                    }
+                    other => panic!("unexpected binder spec {other:?}"),
+                };
+                body_id = b.forall_e(ty_id, body_id);
+            }
+            b.thm_decl(name, body_id);
+            b.finish()
+        }
+
+        fn replace_first_const(e: &mut ExpectedExprSpec, from: &str, to: &str) -> bool {
+            match e {
+                ExpectedExprSpec::Const(n) => {
+                    if n == from {
+                        *n = to.to_string();
+                        return true;
+                    }
+                    false
+                }
+                ExpectedExprSpec::App {
+                    head_const,
+                    exact_arity: _,
+                    tail_args,
+                    required_consts: _,
+                } => {
+                    if head_const == from {
+                        *head_const = to.to_string();
+                        return true;
+                    }
+                    for a in tail_args {
+                        if replace_first_const(a, from, to) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                ExpectedExprSpec::Forall { ty, body } => {
+                    replace_first_const(ty, from, to) || replace_first_const(body, from, to)
+                }
+                ExpectedExprSpec::Lam { body } => replace_first_const(body, from, to),
+                ExpectedExprSpec::BVarApp { fn_bvar: _, args } => {
+                    args.iter_mut().any(|a| replace_first_const(a, from, to))
+                }
+                ExpectedExprSpec::DefApp {
+                    def_name: _,
+                    args,
+                    expected_lams: _,
+                    expected_body,
+                } => {
+                    args.iter_mut().any(|a| replace_first_const(a, from, to))
+                        || replace_first_const(expected_body, from, to)
+                }
+                ExpectedExprSpec::BVar(_)
+                | ExpectedExprSpec::NatLit(_)
+                | ExpectedExprSpec::AnyNatLit
+                | ExpectedExprSpec::StrLit(_)
+                | ExpectedExprSpec::BitVecLit { .. }
+                | ExpectedExprSpec::UInt8Lit(_)
+                | ExpectedExprSpec::ProofOrInstanceWildcard => false,
+            }
+        }
+
+        fn replace_first_nat_lit(e: &mut ExpectedExprSpec, from: u64, to: u64) -> bool {
+            match e {
+                ExpectedExprSpec::NatLit(v) => {
+                    if *v == from {
+                        *v = to;
+                        return true;
+                    }
+                    false
+                }
+                ExpectedExprSpec::App {
+                    head_const: _,
+                    exact_arity: _,
+                    tail_args,
+                    required_consts: _,
+                } => tail_args
+                    .iter_mut()
+                    .any(|a| replace_first_nat_lit(a, from, to)),
+                ExpectedExprSpec::Forall { ty, body } => {
+                    replace_first_nat_lit(ty, from, to) || replace_first_nat_lit(body, from, to)
+                }
+                ExpectedExprSpec::Lam { body } => replace_first_nat_lit(body, from, to),
+                ExpectedExprSpec::BVarApp { fn_bvar: _, args } => {
+                    args.iter_mut().any(|a| replace_first_nat_lit(a, from, to))
+                }
+                ExpectedExprSpec::DefApp {
+                    def_name: _,
+                    args,
+                    expected_lams: _,
+                    expected_body,
+                } => {
+                    args.iter_mut().any(|a| replace_first_nat_lit(a, from, to))
+                        || replace_first_nat_lit(expected_body, from, to)
+                }
+                ExpectedExprSpec::Const(_)
+                | ExpectedExprSpec::BVar(_)
+                | ExpectedExprSpec::AnyNatLit
+                | ExpectedExprSpec::StrLit(_)
+                | ExpectedExprSpec::BitVecLit { .. }
+                | ExpectedExprSpec::UInt8Lit(_)
+                | ExpectedExprSpec::ProofOrInstanceWildcard => false,
+            }
+        }
+
+        let builtins = noble_ssa::nssa_call_ir::CalleeRegistry::with_builtin_proved_kernels();
+        let minimal_ssa = "fn minimal_cand(buf.u8 %a, buf.u8 %b, %c: i64, %d: i64) -> i64 {\n  ret %c\n}\n";
+        let cand_prog = noble_ssa::nssa_store_world_ir::parse_store_world_ssa(minimal_ssa, &builtins)
+            .expect("parse minimal candidate");
+        let root_prog = noble_ssa::nssa_store_world_ir::parse_store_world_ssa(minimal_ssa, &builtins)
+            .expect("parse minimal root");
+
+        let canonical_spec = crate::release::check::build_composed_nvme_auth_parametric_theorem_spec(
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            &cand_prog,
+            &root_prog,
+            856,
+            1080,
+        );
+
+        // Positive control: canonical parametric theorem MUST pass ExportDag verification.
+        let good_ndjson = emit_parametric_prop(&canonical_spec);
+        inspect_and_verify_export_ndjson(
+            &good_ndjson,
+            std::slice::from_ref(&canonical_spec),
+            &[],
+        )
+        .expect("canonical parametric theorem spec MUST pass ExportDag verification");
+
+        type ParametricSpecMutation = (&'static str, fn(&mut ExpectedTheoremSpec));
+        let mutations: Vec<ParametricSpecMutation> = vec![
+            (
+                "mutated root stack bound 1080 -> 1088",
+                |spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ref mut e) = expected_conjuncts[10] {
+                            assert!(replace_first_nat_lit(e, 1080, 1088));
+                        }
+                    }
+                },
+            ),
+            (
+                "swapped childProg_1 -> childProg_0 in Conj[16]",
+                |spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ref mut e) = expected_conjuncts[16] {
+                            assert!(replace_first_const(
+                                e,
+                                "NobleComposedNvmeAuthE2E.childProg_1",
+                                "NobleComposedNvmeAuthE2E.childProg_0",
+                            ));
+                        }
+                    }
+                },
+            ),
+            (
+                "weakened conclusion: authorized callCount 2 -> 1 in Conj[17]",
+                |spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ref mut e) = expected_conjuncts[17] {
+                            assert!(replace_first_nat_lit(e, 2, 1));
+                        }
+                    }
+                },
+            ),
+            (
+                "re-injected cq_phase antecedent in Conj[17] (P1-2 regression)",
+                |spec| {
+                    if let ExpectedTheoremSpec::StructuredProp {
+                        name: _,
+                        expected_leading_foralls: _,
+                        expected_lets: _,
+                        expected_inner_foralls: _,
+                        expected_exists_count: _,
+                        expected_body_head: _,
+                        expected_conjuncts,
+                        required_consts_anywhere: _,
+                    } = spec
+                    {
+                        if let ExpectedConjunctSpec::ExactExpr(ExpectedExprSpec::Forall {
+                            ty: _,
+                            body: b1,
+                        }) = &mut expected_conjuncts[17]
+                        {
+                            if let ExpectedExprSpec::Forall { ty: _, body: b2 } = b1.as_mut() {
+                                if let ExpectedExprSpec::Forall { ty: _, body: b3 } = b2.as_mut() {
+                                    let inner = b3.as_ref().clone();
+                                    **b3 = ExpectedExprSpec::Forall {
+                                        ty: Box::new(ExpectedExprSpec::Const("True".to_string())),
+                                        body: Box::new(inner),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                },
+            ),
+        ];
+
+        for (label, mutate) in mutations {
+            let mut mutated_spec = canonical_spec.clone();
+            mutate(&mut mutated_spec);
+            let bad_ndjson = emit_parametric_prop(&mutated_spec);
+            let err = inspect_and_verify_export_ndjson(
+                &bad_ndjson,
+                std::slice::from_ref(&canonical_spec),
+                &[],
+            )
+            .expect_err(&format!("parametric mutation `{label}` MUST fail closed"));
+            assert_eq!(
+                err.code, "E_RELEASE_THEOREM_SIGNATURE_MISMATCH",
+                "parametric mutation `{label}` returned unexpected code {}: {}",
+                err.code, err.message
+            );
+        }
+    }
 }
