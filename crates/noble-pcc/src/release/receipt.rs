@@ -762,7 +762,7 @@ mod lms_receipt_tests {
         let receipt = sample_untrusted_receipt(artifact, claim);
         let receipt_b3 = decode_hex_32(&receipt.receipt_blake3, "receipt_blake3").unwrap();
 
-        let kp = LmsKeypair::from_seed_deterministic(
+        let mut kp = LmsKeypair::from_seed_deterministic(
             [0x55u8; 16],
             *blake3::hash(b"lms-receipt-kp-seed").as_bytes(),
         );

@@ -4907,7 +4907,7 @@ mod tests {
         let approved_by = "Britton";
         let approved_at_utc = "2026-12-08T02:25:00Z";
 
-        let kp = LmsKeypair::from_seed_deterministic(
+        let mut kp = LmsKeypair::from_seed_deterministic(
             [0x33u8; 16],
             *blake3::hash(b"lms-dossier-approval-kp-seed").as_bytes(),
         );

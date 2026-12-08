@@ -3505,7 +3505,7 @@ mod tests {
             canonical_approval_signing_message, encode_hex, LmsKeypair, E_LMS_ROOT_MISMATCH,
         };
 
-        let kp = LmsKeypair::from_seed_deterministic(
+        let mut kp = LmsKeypair::from_seed_deterministic(
             [0x11u8; 16],
             *blake3::hash(b"cli-verify-lms-envelope-seed").as_bytes(),
         );

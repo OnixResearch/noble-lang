@@ -386,7 +386,7 @@ fn read_u32_be(buf: &[u8], off: usize) -> u32 {
 /// Validated NIST SP 800-208 `LMS_SHAKE_M32_H5` + `LMOTS_SHAKE_N32_W8` public key.
 ///
 /// Strictly private fields; constructible ONLY via [`LmsPublicKey::from_bytes`],
-/// [`LmsPublicKey::from_hex`], or [`LmsKeypair::public_key`].
+/// [`LmsPublicKey::from_hex`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LmsPublicKey {
     lms_type: u32,
@@ -879,19 +879,28 @@ pub fn canonical_receipt_signing_message(
 // SECTION 5: Deterministic Test/Tooling LMS Keypair & Signing Helper
 // ============================================================================
 
-/// Deterministic test/tooling helper holding an `LMS_SHAKE_M32_H5` Merkle tree keypair.
+/// Error code for attempting to reuse an already-consumed one-time LM-OTS leaf.
+#[cfg(test)]
+pub const E_LMS_LEAF_ALREADY_USED: &str = "E_LMS_LEAF_ALREADY_USED";
+
+/// Deterministic test-only helper holding an `LMS_SHAKE_M32_H5` Merkle tree keypair.
 ///
-/// NOTE: Strictly for deterministic test fixtures and offline tooling; `noble-pcc`
-/// verification paths are strictly read-only and never call keygen or signing.
-#[derive(Clone, Debug)]
+/// Strictly `#[cfg(test)]` so production `noble-pcc` is verification-only (zero private-key
+/// signing code compiled into release builds) and tracks consumed leaves via `used_leaves`
+/// so one-time LM-OTS leaves can never be reused.
+#[cfg(test)]
+#[derive(Debug)]
 pub struct LmsKeypair {
     tree_i: [u8; 16],
     seed: [u8; 32],
     /// 1-indexed Merkle tree nodes `T[1..63]` (`nodes[0]` unused, `nodes[1]` = root,
     /// `nodes[32..64]` = leaves `q = 0..31`).
     nodes: [[u8; 32]; 64],
+    /// Irreversible bitmask of consumed one-time leaves (`bit q == 1` => leaf `q` spent).
+    used_leaves: u32,
 }
 
+#[cfg(test)]
 impl LmsKeypair {
     /// Derive a deterministic 32-leaf `LMS_SHAKE_M32_H5` keypair from `(tree_i, seed)`.
     pub fn from_seed_deterministic(tree_i: [u8; 16], seed: [u8; 32]) -> Self {
@@ -916,6 +925,7 @@ impl LmsKeypair {
             tree_i,
             seed,
             nodes,
+            used_leaves: 0,
         }
     }
 
@@ -939,9 +949,11 @@ impl LmsKeypair {
         }
     }
 
-    /// Sign `msg` with leaf index `q < 32` and randomizer `c` (test/tooling helper).
+    /// Sign `msg` with one-time leaf index `q < 32` and randomizer `c` (test-only helper).
+    ///
+    /// Irreversibly marks leaf `q` consumed and refuses reuse with [`E_LMS_LEAF_ALREADY_USED`].
     pub fn sign_lms_message_for_key(
-        &self,
+        &mut self,
         q: u32,
         c: [u8; 32],
         msg: &[u8],
@@ -950,6 +962,13 @@ impl LmsKeypair {
             return Err(LmsError::new(
                 E_LMS_OOB_LEAF,
                 format!("LMS leaf index q={q} out of bounds (< {LMS_MAX_LEAVES})"),
+            ));
+        }
+        let leaf_bit = 1u32 << q;
+        if (self.used_leaves & leaf_bit) != 0 {
+            return Err(LmsError::new(
+                E_LMS_LEAF_ALREADY_USED,
+                format!("LMS one-time leaf q={q} has already been consumed"),
             ));
         }
         if msg.len() > LMS_MAX_MSG_BYTES {
@@ -961,6 +980,7 @@ impl LmsKeypair {
                 ),
             ));
         }
+        self.used_leaves |= leaf_bit;
         let q_be = q.to_be_bytes();
         let mut q_in = Vec::with_capacity(16 + 4 + 2 + 32 + msg.len());
         q_in.extend_from_slice(&self.tree_i);
@@ -1139,7 +1159,7 @@ mod tests {
             0xfe, 0x0f,
         ];
         let seed: [u8; 32] = *blake3::hash(b"noble-pqc-lms-unit-test-seed/v1").as_bytes();
-        let kp = LmsKeypair::from_seed_deterministic(tree_i, seed);
+        let mut kp = LmsKeypair::from_seed_deterministic(tree_i, seed);
         let pubkey = kp.public_key();
         assert_eq!(pubkey.to_hex().len(), 112);
 
@@ -1161,10 +1181,21 @@ mod tests {
             assert_eq!(verified.tree_i_hex(), encode_hex(&tree_i));
         }
 
-        // Adversarial 1-bit tamper kill suite on q = 17
+        // One-time leaf reuse MUST fail closed with E_LMS_LEAF_ALREADY_USED
+        let reuse_err = kp
+            .sign_lms_message_for_key(17, [0x42u8; 32], b"reused leaf must fail")
+            .unwrap_err();
+        assert_eq!(reuse_err.code, E_LMS_LEAF_ALREADY_USED);
+
+        // Adversarial 1-bit tamper kill suite on fresh tree leaf q = 17
+        let mut kp_tamper = LmsKeypair::from_seed_deterministic(
+            tree_i,
+            *blake3::hash(b"noble-pqc-lms-unit-test-tamper-seed/v1").as_bytes(),
+        );
+        let pubkey = kp_tamper.public_key();
         let base_msg = b"CNSA 2.0 Verified Firmware Release Payload".to_vec();
         let base_c = [0x42u8; 32];
-        let base_sig = kp
+        let base_sig = kp_tamper
             .sign_lms_message_for_key(17, base_c, &base_msg)
             .expect("sign leaf 17");
         let base_sig_bytes = base_sig.to_bytes();

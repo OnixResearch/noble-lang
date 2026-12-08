@@ -1,8 +1,14 @@
-# Native Lattice Typed Nickel Workflow DAG for Noble Phase 2 Commercial Wedge:
-# Zero-Review Verified Boundary Binary — MCP / JSON-RPC Egress Gatekeeper (`mcp_egress_filter`).
+# Native Lattice Typed Nickel Workflow DAG for Noble Phase 2 Commercial Wedge Prototype:
+# Fixed-Offset Wire Byte Prefilter (`mcp_egress_filter`).
 #
 # Topology:
-#   freeze-dossier-check -> package-so -> verify-manifest -> pcc-store-world-verify
+#   freeze-dossier-check -> package-so (regalloc, unverified-build-artifact) -> verify-manifest -> pcc-store-world-sibling-verify
+#
+# Honest Artifact Boundary:
+#   - `package-so` emits regalloc `mcp_egress_filter.so` tagged `"admission_status": "unverified-build-artifact"`
+#     in `boundary-manifest.json` (X86_64RegAllocSem does not yet model `buf.load.u8`).
+#   - `pcc-store-world-sibling-verify` compiles and PCC-certifies the baseline StoreWorld sibling
+#     `mcp_egress_filter.sw.so` via `noble-pcc verify-store-world-pcc --independent-kernel`.
 #
 # Usage:
 #   nickel typecheck workflows/phase2-gatekeeper-package.ncl
@@ -139,15 +145,15 @@ in
 {
   meta = {
     name = "noble-phase2-gatekeeper-package",
-    description = "Noble Phase 2 Commercial Wedge DAG: frozen 4-layer MCP egress spec dossier check -> noble-package standalone PIC ELF64 .so build -> fail-closed boundary-package/v1 manifest & loader-view W^X verification -> trusted noble-pcc StoreWorld regalloc triple-kernel verification.",
+    description = "Noble Phase 2 Prototype DAG: frozen 4-layer fixed-offset prefilter dossier check -> noble-package regalloc PIC ELF64 .so (explicitly unverified-build-artifact until X86_64RegAllocSem supports buf.load.u8) -> boundary-package/v1 manifest & W^X check -> independent noble-pcc verify-store-world-pcc certification of baseline StoreWorld sibling mcp_egress_filter.sw.so.",
     created = "2026-12-08T00:15:00Z",
-    modified = "2026-12-08T00:15:00Z",
+    modified = "2026-12-08T12:52:00Z",
   },
   nodes = [
     shell_node 0 "freeze-dossier-check" 0 0 0,
     shell_node 1 "package-so" 4 1 0,
     shell_node 2 "verify-manifest" 8 2 0,
-    shell_node 3 "pcc-store-world-verify" 12 3 0,
+    shell_node 3 "pcc-store-world-sibling-verify" 12 3 0,
   ],
   edges = [
     { source = 1, target = 4 },
