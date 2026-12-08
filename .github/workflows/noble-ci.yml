@@ -164,11 +164,16 @@ jobs:
       - name: Run Spec Dossier verification suite
         run: bun tools/noble-spec-dossier/verify-spec-dossier.mjs
 
-      - name: Enforce R5 NVMe & Step 2 Composed Auth NVMe Dual-Spec Dossier freeze & 100% mutation kill-rate gates
+      - name: Enforce R5 NVMe, GPU, RFC 8439, Phase 2 & CNSA 2.0 PQC Dual-Spec Dossier freeze & 100% mutation kill-rate gates
         run: |
           bun tools/noble-spec-dossier/freeze-r5-nvme-dossier.mjs --check-only
           bun tools/noble-spec-dossier/freeze-r5-nvme-dossier-v2.mjs --check-only
           bun tools/noble-spec-dossier/freeze-r5-composed-auth-nvme-dossier.mjs --check-only
+          bun tools/noble-spec-dossier/freeze-r5-gpu-dossier.mjs --check-only
+          bun tools/noble-spec-dossier/freeze-rfc8439-dossier.mjs --check-only
+          bun tools/noble-spec-dossier/freeze-mcp-egress-dossier.mjs --check-only
+          bun tools/noble-spec-dossier/freeze-pqc-lms-dossier.mjs --check-only
+          bun tools/noble-spec-dossier/freeze-mlkem1024-dossier.mjs --check-only
 
       - name: Run D2 Linkset Solver verification suite (live JS<->Rust noble-pcc interop)
         env:

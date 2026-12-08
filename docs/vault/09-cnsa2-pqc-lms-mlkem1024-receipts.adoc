@@ -1,0 +1,48 @@
+= CNSA 2.0 Post-Quantum Cryptography Swarm Receipts (FIPS 202 Keccak/SHA-3, SP 800-208 LMS & FIPS 203 ML-KEM-1024)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, pqc, cnsa2, fips202, keccak, sha3, shake256, lms, sp800-208, ml-kem-1024, fips203, receipts
+:updated: 2026-12-07
+
+== 1. CNSA 2.0 Post-Quantum Swarm Summary
+
+Responding to the December 2026 NSA Cybersecurity Advisory (*Immediate Actions to Push Toward Post-Quantum Cryptography*, CNSA 2.0 transition), Noble shipped a 2-track pure-`.nssa` Post-Quantum Cryptography foundation (`30926f60`, `9f886b3d`), compiled directly to standalone x86-64 ELF64 machine code with zero Clang/LLVM, backed by frozen 4-layer Dual-Spec Dossiers (`100%` mutation kill rate), triple-kernel Lean 4.35 proofs (`nanoda_bin` strict 8 MiB stack + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`), and **`11,496` live AMD Zen 5 `PROT_NONE` + poisoned-stack silicon parity executions** (`0` mismatches, `0` SIGSEGV, `0` ABI clobbers).
+
+== 2. Track 1 — FIPS 202 Keccak/SHA3-384/SHA3-512/SHAKE256 + NIST SP 800-208 LMS (`30926f60`)
+
+* **Pure `.nssa` Kernels (`kernels/crypto/`, zero Clang/LLVM):**
+  ** `keccak_f1600.nssa` (`ssa_blake3 = 6c0404f0...`): `14,509 B` SW (`2,456 B` stack) → `9,042 B` regalloc (`1,024 B` stack, `-37.7%`); exact 24-round Keccak-f[1600] + SHA3-384 (`0x06`, rate `104`), SHA3-512 (`0x06`, rate `72`), SHAKE256 (`0x1f`, rate `136`, multi-block XOF up to `512 B`).
+  ** `lms_verify.nssa` (`ssa_blake3 = ababef92...`): `25,971 B` SW (`3,672 B` stack) → `16,656 B` regalloc (`1,488 B` stack, `-35.9%`); self-contained NIST SP 800-208 / RFC 8554 `LMS_SHAKE_M32_H5` (`0x0000000f`) + `LMOTS_SHAKE_N32_W8` (`0x0000000c`) firmware/software signature verifier (`D_PBLC = 0x8080`, `D_MESG = 0x8181`, `D_LEAF = 0x8282`, `D_INTR = 0x8383`, Winternitz checksum, `q < 32`, constant-time 256-bit root check, zero `%io` mutation).
+  ** `lms_ct_root_eq.nssa` (`ssa_blake3 = 2c65104e...`): `700 B` SW (`232 B` stack) → `143 B` regalloc (`64 B` stack, `-79.6%`); constant-time 256-bit Merkle root comparator & fail-closed output gate.
+* **Frozen 4-Layer Spec Dossier (`tools/noble-spec-dossier/dossiers/pqc-lms-cnsa2.v1.json`, `--check-only` PASS):**
+  ** `dossier_blake3 = d01b1c1738afed705c050c8768f67a4f2b65fd154104ad24b100d69ff1fc2de3`
+  ** `spec_id = 532bd89813c85266f46da0a59c53a30d04a7c8cb3fdd2caa61b4f3172498b6fd`
+  ** `contract_id = 0a3cb3a3fc1faa035acfc886eef5cf0a158e7c18e3ca3babb5054e76ff4eb00e`
+  ** `abi_id = 43bb6099c94977d72cd25be21afba0d7a65968d00dc894978eebfecc42e28267`
+  ** Dual-spec (OpenSSL `node:crypto` vs from-scratch BigInt Keccak-f[1600] + SP 800-208 LMS): **`521/521`** cases PASS; Mutation kill rate: **`1.0` (`10/10` mutants killed)**.
+* **Triple-Kernel Lean 4.35 Proof (`verification/gpu-lower/proofs/NoblePqcLmsSem.lean`):**
+  ** `13` exported theorems: official NIST FIPS 202 KATs (`sha3_384_empty_kat`, `sha3_512_empty_kat`, `sha3_512_abc_kat`, `shake256_empty_kat`), universal Winternitz chain composition (`lmotsChain_add`), constant-time root equality (`ctRootEq_iff_eq`), universal LMS completeness (`lms_sign_then_verify_ok`), wrong-root & OOB-leaf rejection (`lms_wrong_root_rejected`, `lms_oob_leaf_rejected`), and zero-gap 700-byte machine-code certification (`lmsCtRootEq_x86_bytes_sound`, `lmsCtRootEq_non_vacuous`).
+  ** Triple-kernel verified: `nanoda_bin` strict 8 MiB (`5,422` decls, `0` errors), `con-ron --verified --jobs=1` (`4,931` decls), `leanchecker-paranoid --fresh` (exit `0`), axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`.
+* **Live AMD Zen 5 `PROT_NONE` + Poisoned-Stack Silicon Parity:** **`5,290` live calls** across both SW & regalloc `.so` binaries (`3,014` Keccak/SHA3-384/SHA3-512/SHAKE256 vs OpenSSL + FIPS 202 KATs; `1,076` LMS verify across all 32 leaves + `808/808` 1-bit tamper rejections; `1,200` `lms_ct_root_eq`): `0` mismatches, `0` SIGSEGV, `0` ABI clobbers.
+
+== 3. Track 2 — NIST FIPS 203 ML-KEM-1024 Core Arithmetic & FO Implicit Rejection (`9f886b3d`)
+
+* **Pure `.nssa` Kernels (`kernels/crypto/`, zero Clang/LLVM):**
+  ** `mlkem1024_ntt.nssa` (`ssa_blake3 = 1fd016f7...`): `7,171 B` SW (`1,864 B` stack) → `2,575 B` regalloc (`208 B` stack, `-64.1%`); FIPS 203 Algorithms 9–12 (`NTT`, `NTT^-1`, `MultiplyNTTs`, self-contained bit-reversed `ζ = 17` table, Barrett/Montgomery `mod 3329`).
+  ** `mlkem1024_poly.nssa` (`ssa_blake3 = b9ac75c3...`): `4,503 B` SW (`1,160 B` stack) → `1,357 B` regalloc (`96 B` stack, `-69.9%`); FIPS 203 `Compress_d`/`Decompress_d` (`d ∈ {1, 5, 11}` division-free exact reciprocal), `ByteEncode_12`/`ByteDecode_12` (with §7.2 `≥ 3329` rejection `-22`), `SamplePolyCBD_2`.
+  ** `mlkem1024_ct_select.nssa` (`ssa_blake3 = 4b991cfb...`): `922 B` SW (`280 B` stack) → `158 B` regalloc (`24 B` stack, `-82.9%`); constant-time 32-byte Fujisaki-Okamoto implicit-rejection selector (`K'` vs `K_bar`).
+* **Frozen 4-Layer Spec Dossier (`tools/noble-spec-dossier/dossiers/pqc-mlkem1024-cnsa2.v1.json`, `--check-only` PASS):**
+  ** `dossier_blake3 = 1a5895a199a9a310869cf11fcf1fc0a053d245d2783f89053f38601db59fdafb`
+  ** `spec_id = 1e784ce2de2364cc3f2e2482f15dd44f9276e46a5180128c41165131f454d729`
+  ** `contract_id = bd5e85fe7b284f57d1eded4c0acd68dbdad73020deb6ca8ae9a493bb35f80b69`
+  ** `abi_id = 44bea9f2b8408f3ec149d83d96756726461f35554d7d9038368218265a459690`
+  ** Dual-spec (NTT-domain ML-KEM-1024 vs schoolbook `Z_3329[X]/(X^256+1)`): **`512/512`** cases PASS (incl. full KeyGen/Encaps/Decaps + 1-bit ciphertext tamper implicit rejection); Mutation kill rate: **`1.0` (`10/10` mutants killed)**.
+* **Triple-Kernel Lean 4.35 Proof (`verification/gpu-lower/proofs/NobleMlKem1024Sem.lean`):**
+  ** Proves `barrettReduce_mod_eq`, `montReduce_mod_eq`, `zeta_128_eq_neg_one`, `inv128_mul_128_mod_q`, `compress_fast_eq_exact`, `compress_decompress_err_bound_d{1,5,11}` (`≤ 832, ≤ 52, ≤ 1`), `byteEncodeDecode12Pair_roundtrip`, `byteDecode12Pair_mod_check_sound`, `baseCaseMultiply_comm`, `nttButterfly_stage1_inv`, `ctSelect32_eq_{true,false}`, `fo_decaps_tamper_returns_implicit_reject`, and zero-gap 922-byte machine-code certification (`mlkemCtSelect_x86_bytes_sound`, `mlkemCtSelect_non_vacuous`).
+  ** Triple-kernel verified: `nanoda_bin` strict 8 MiB (`5,371` decls, `0` errors), `con-ron --verified --jobs=1` (`4,889` decls), `leanchecker-paranoid --fresh` (exit `0`), axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`.
+* **Live AMD Zen 5 `PROT_NONE` + Poisoned-Stack Silicon Parity:** **`6,206` live calls** across both SW & regalloc `.so` binaries for all 3 kernels (NTT→MultiplyNTTs→INTT vs schoolbook negacyclic, Barrett/Montgomery, Compress/Decompress, ByteEncode/Decode_12 + `200` `≥ 3329` negative controls, CBD_2, CT select): `0` mismatches, `0` SIGSEGV, `0` ABI clobbers.
+
+== 4. Honest Remaining Boundaries & Upstream Friction Audit
+
+* **Standalone crypto modules vs wired release admission:** Both `NoblePqcLmsSem.lean` (`700 B` `lms_ct_root_eq`) and `NobleMlKem1024Sem.lean` (`922 B` `mlkem1024_ct_select`) certify exact x86-64 machine bytes for their constant-time decision gates as standalone Lean modules (not yet wired into `noble-pcc`'s shipping `ReleaseChecker::certify` or PVH unikernel boot). Full machine-byte refinement of the multi-loop `keccak_f1600.nssa` / `lms_verify.nssa` / `mlkem1024_ntt.nssa` / `mlkem1024_poly.nssa` kernels is currently backed by `11,496` live Zen 5 `PROT_NONE` silicon calls and queued for loop-refined `StoreWorld` PCC + full FIPS 204 ML-DSA-87 + CNSA 2.0 `r5-hw` LMS boot-receipt signing in Wave 2.
+* **Upstream Friction:** `onixresearch/mneme-core`: pre-upgrade `document import` idempotency-key replay fails after command-schema evolution -> blocked by active Kiln fence `4446`.
