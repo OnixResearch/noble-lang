@@ -1,0 +1,764 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v1",
+  "spec_canonical_json": "{\"pure_spec_ast\":{\"arithmetic_width_bits\":64,\"cases\":{\"composite_accept\":{\"fb_pixel_fill\":\"for r in 0..sh_u8, c in 0..sw_u8: u32 at disp + 1088 + ((((sy+r)<<4)+(sx+c))<<2) & 0x3FC <- new_rgba\",\"frame_seq_update\":\"u64_add(frame_seq, 1) at disp + 40\",\"precond\":\"op == 2 && slot < 8 && s_active == 1 && s_owner == caller_sip\",\"return_i64\":\"u64_mul(sw_u8, sh_u8)\",\"surface_rgba_update\":\"new_rgba = a1 & 0xFFFFFFFF at disp + 64 + 64 * slot + 48\"},\"composite_denied\":{\"memory_effect\":\"unchanged\",\"precond\":\"op == 2 && !(slot < 8 && s_active == 1 && s_owner == caller_sip)\",\"return_i64\":-30},\"create_accept\":{\"header_updates\":{\"fb_height\":16,\"fb_width\":16,\"surface_count\":\"u64_add(sc0, s_active == 0 ? 1 : 0)\"},\"precond\":\"op == 1 && slot < 8 && valid_rect_16x16(x, y, w, h) && (s_active == 0 || s_owner == req_owner)\",\"return_i64\":0,\"surface_slot_update\":\"disp + 64 + 64 * slot <- (1, req_owner, x, y, w, h, rgba & 0xFFFFFFFF, z)\"},\"create_denied\":{\"memory_effect\":\"unchanged\",\"precond\":\"op == 1 && slot < 8 && valid_rect_16x16(x, y, w, h) && s_active != 0 && s_owner != req_owner\",\"return_i64\":-30},\"create_oob\":{\"memory_effect\":\"unchanged\",\"precond\":\"op == 1 && !(slot < 8 && valid_rect_16x16(x, y, w, h))\",\"return_i64\":-90},\"invalid_op\":{\"memory_effect\":\"unchanged\",\"precond\":\"op != 1 && op != 2 && op != 3 && op != 4\",\"return_i64\":-2}},\"entry_symbol\":\"os_gpu_compositor_exec\",\"fb_dim\":16,\"fb_tile_bytes\":1024,\"fb_tile_offset\":1088,\"max_surfaces\":8,\"out_of_scope_unproved_cases\":[\"submit_gpu_job\",\"migrate_surface_snapshot\"],\"proved_cases\":[\"create_oob\",\"create_denied\",\"create_accept\",\"composite_denied\",\"composite_accept\",\"invalid_op\"],\"surface_entry_bytes\":64},\"spec_sem_id\":\"noble-gpu-compositor-behavioral-sem/v1\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"gpu.compositor.disp_state\",\"gpu.compositor.io_mailbox\"],\"oom_success_region\":\"no_dynamic_allocation\",\"ownership\":{\"disjoint_buffers\":[[\"disp\",\"io\"]],\"frame_preserved_outside\":[\"disp[0..4096)\",\"io[0..64)\"],\"memory_effect\":\"ram_only\"},\"sparse_grades\":{\"mmio_direct\":\"forbidden\",\"termination\":\"total_bounded_step\"},\"spec_id\":\"c71ae0ed88dc74f7878d7d4744d1aff38c165c5dc01bcb73e9033b01e550f8a2\",\"types\":{\"entry_symbol\":\"os_gpu_compositor_exec\",\"params\":[{\"access\":\"writable_ram\",\"index\":0,\"kind\":\"buf.u8\",\"min_bytes\":4096,\"name\":\"disp\"},{\"access\":\"writable_ram\",\"index\":1,\"kind\":\"buf.u8\",\"min_bytes\":64,\"name\":\"io\"},{\"index\":2,\"kind\":\"i64\",\"name\":\"op\"},{\"index\":3,\"kind\":\"i64\",\"name\":\"arg\"}],\"ret\":\"i64\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rflags\",\"rsi\"],\"calling_conv\":\"sysv_amd64_storeworld_4arg\",\"contract_id\":\"befe387246c03dceef454748b5909940b552ece683adf8cb68760733593e3869\",\"max_stack_bytes\":872,\"target\":\"x86_64-sysv-pvh\"}",
+  "dossier": {
+    "assumption_ledger": [],
+    "capability_manifest": [
+      "gpu.compositor.disp_state",
+      "gpu.compositor.io_mailbox"
+    ],
+    "decision_table": [
+      {
+        "case": "create_oob (op=1 && !(slot<8 && ValidGpuRect))",
+        "mutation": "none",
+        "rc": -90
+      },
+      {
+        "case": "create_denied (op=1 && slot<8 && ValidGpuRect && s_active!=0 && s_owner!=a1)",
+        "mutation": "none",
+        "rc": -30
+      },
+      {
+        "case": "create_accept (op=1 && slot<8 && ValidGpuRect && (s_active==0 || s_owner==a1))",
+        "mutation": "16x16 hdr + surface_count + 64B surface slot",
+        "rc": 0
+      },
+      {
+        "case": "composite_denied (op=2 && !(slot<8 && s_active==1 && s_owner==arg))",
+        "mutation": "none",
+        "rc": -30
+      },
+      {
+        "case": "composite_accept (op=2 && slot<8 && s_active==1 && s_owner==arg)",
+        "mutation": "surface rgba + frame_seq+1 + exact pixel rect fill in disp[1088..2112)",
+        "rc": "sw*sh"
+      },
+      {
+        "case": "invalid_op (op not in {1,2,3,4})",
+        "mutation": "none",
+        "rc": -2
+      }
+    ],
+    "dual_spec_agreement": {
+      "agreed": true,
+      "agreement_blake3": "85ac5b11bab8bcc40cd2c29a4777aaeb6084d258b9ae825aaa07e6ec7282dc75",
+      "cases_checked": 2010,
+      "exhaustive_cases": 10,
+      "outcome_counts": {
+        "composite_accept": 81,
+        "composite_denied": 327,
+        "create_accept": 47,
+        "create_denied": 15,
+        "create_oob": 351,
+        "invalid_op": 1189
+      },
+      "random_cases": 2000
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "8f5ec2a3e231924851bea21bdcc61768f5e2f0826c81d602026e659fd590764a",
+          "calling_conv": "sysv_amd64_storeworld_4arg",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 872,
+          "target": "x86_64-sysv-pvh"
+        }
+      ],
+      "contract_id": "befe387246c03dceef454748b5909940b552ece683adf8cb68760733593e3869",
+      "spec_id": "c71ae0ed88dc74f7878d7d4744d1aff38c165c5dc01bcb73e9033b01e550f8a2",
+      "spec_sem_id": "noble-gpu-compositor-behavioral-sem/v1"
+    },
+    "mutation_kill_summary": {
+      "kill_rate": 1,
+      "killed_count": 9,
+      "results": [
+        {
+          "description": "Off-by-one rect check allowing x+w == 17 instead of rejecting with -90",
+          "id": "M1_allow_rect_x_plus_w_eq_17",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "create_oob",
+            "mutant_outcome": "create_accept",
+            "test_name": "lean_witness_1_create_oob_rect_overflow",
+            "violated_clause": "exact_6case_gpu_compositor_transition_equality"
+          }
+        },
+        {
+          "description": "Fails to reject slot == 8 with -90",
+          "id": "M2_allow_slot_eq_8",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "create_oob",
+            "mutant_outcome": "create_accept",
+            "test_name": "create_oob_slot_eq_8",
+            "violated_clause": "exact_6case_gpu_compositor_transition_equality"
+          }
+        },
+        {
+          "description": "Allows a different owner to overwrite an active surface instead of returning -30",
+          "id": "M3_allow_cross_sip_overwrite",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "create_denied",
+            "mutant_outcome": "create_accept",
+            "test_name": "lean_witness_2_create_denied_cross_sip",
+            "violated_clause": "exact_6case_gpu_compositor_transition_equality"
+          }
+        },
+        {
+          "description": "Writes unmasked 64-bit rgba instead of rgba & 0xFFFFFFFF on create_accept",
+          "id": "M4_no_rgba_u32_mask_on_create",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "create_accept",
+            "mutant_outcome": "create_accept",
+            "test_name": "lean_witness_3_create_accept_fresh_slot_u64_count_wrap",
+            "violated_clause": "exact_6case_gpu_compositor_transition_equality"
+          }
+        },
+        {
+          "description": "Increments surface_count even when reconfiguring an already-active surface",
+          "id": "M5_inc_surface_count_on_same_owner_recreate",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "create_accept",
+            "mutant_outcome": "create_accept",
+            "test_name": "create_accept_same_owner_reconfigure_no_count_inc",
+            "violated_clause": "exact_6case_gpu_compositor_transition_equality"
+          }
+        },
+        {
+          "description": "Allows composite even when caller_sip != s_owner",
+          "id": "M6_ignore_caller_sip_on_composite",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "composite_denied",
+            "mutant_outcome": "composite_accept",
+            "test_name": "lean_witness_4_composite_denied_wrong_caller_sip",
+            "violated_clause": "exact_6case_gpu_compositor_transition_equality"
+          }
+        },
+        {
+          "description": "Forgets to increment frame_seq on composite_accept",
+          "id": "M7_skip_frame_seq_inc_on_composite",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "composite_accept",
+            "mutant_outcome": "composite_accept",
+            "test_name": "lean_witness_5_composite_accept_2x3_rect_frame_seq_wrap",
+            "violated_clause": "exact_6case_gpu_compositor_transition_equality"
+          }
+        },
+        {
+          "description": "Drops last pixel write on composite_accept",
+          "id": "M8_wrong_pixel_offset_stride",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "composite_accept",
+            "mutant_outcome": "composite_accept",
+            "test_name": "lean_witness_5_composite_accept_2x3_rect_frame_seq_wrap",
+            "violated_clause": "exact_6case_gpu_compositor_transition_equality"
+          }
+        },
+        {
+          "description": "Returns -90 instead of -2 on invalid_op",
+          "id": "M9_wrong_invalid_op_rc",
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": "invalid_op",
+            "mutant_outcome": "invalid_op",
+            "test_name": "lean_witness_6_invalid_op_99",
+            "violated_clause": "exact_6case_gpu_compositor_transition_equality"
+          }
+        }
+      ],
+      "total_mutants": 9
+    },
+    "oom_success_region": "no_dynamic_allocation",
+    "oracle_vectors": [
+      {
+        "expected": {
+          "outcome": "create_oob",
+          "rc": -90,
+          "state": {
+            "fb_height": "16",
+            "fb_width": "16",
+            "fb_writes": [],
+            "frame_seq": "10",
+            "surface": {
+              "active": "0",
+              "h": "0",
+              "owner": "0",
+              "rgba": "0",
+              "w": "0",
+              "x": "0",
+              "y": "0",
+              "z": "0"
+            },
+            "surface_count": "2"
+          }
+        },
+        "input": {
+          "a0": "3",
+          "a1": "100",
+          "a2": "14",
+          "a3": "2",
+          "a4": "3",
+          "a5": "2",
+          "a6": "0",
+          "a7": "0",
+          "arg": "100",
+          "fb_height": "16",
+          "fb_width": "16",
+          "frame_seq": "10",
+          "op": "1",
+          "s_active": "0",
+          "s_h": "0",
+          "s_owner": "0",
+          "s_rgba": "0",
+          "s_w": "0",
+          "s_x": "0",
+          "s_y": "0",
+          "s_z": "0",
+          "surface_count": "2"
+        },
+        "name": "lean_witness_1_create_oob_rect_overflow",
+        "vector_blake3": "cf66c2c99f02b25d690768f06b8d68068d712502841515036fe61c7c251d9145"
+      },
+      {
+        "expected": {
+          "outcome": "create_oob",
+          "rc": -90,
+          "state": {
+            "fb_height": "16",
+            "fb_width": "16",
+            "fb_writes": [],
+            "frame_seq": "10",
+            "surface": {
+              "active": "0",
+              "h": "0",
+              "owner": "0",
+              "rgba": "0",
+              "w": "0",
+              "x": "0",
+              "y": "0",
+              "z": "0"
+            },
+            "surface_count": "2"
+          }
+        },
+        "input": {
+          "a0": "1",
+          "a1": "100",
+          "a2": "0",
+          "a3": "0",
+          "a4": "0",
+          "a5": "4",
+          "a6": "0",
+          "a7": "0",
+          "arg": "100",
+          "fb_height": "16",
+          "fb_width": "16",
+          "frame_seq": "10",
+          "op": "1",
+          "s_active": "0",
+          "s_h": "0",
+          "s_owner": "0",
+          "s_rgba": "0",
+          "s_w": "0",
+          "s_x": "0",
+          "s_y": "0",
+          "s_z": "0",
+          "surface_count": "2"
+        },
+        "name": "create_oob_zero_width",
+        "vector_blake3": "81bdb763afea2b808904a4dcf69f48f5ef859495fa7c17847a252f7dadf6b5d5"
+      },
+      {
+        "expected": {
+          "outcome": "create_oob",
+          "rc": -90,
+          "state": {
+            "fb_height": "16",
+            "fb_width": "16",
+            "fb_writes": [],
+            "frame_seq": "10",
+            "surface": {
+              "active": "0",
+              "h": "0",
+              "owner": "0",
+              "rgba": "0",
+              "w": "0",
+              "x": "0",
+              "y": "0",
+              "z": "0"
+            },
+            "surface_count": "2"
+          }
+        },
+        "input": {
+          "a0": "8",
+          "a1": "100",
+          "a2": "0",
+          "a3": "0",
+          "a4": "4",
+          "a5": "4",
+          "a6": "0",
+          "a7": "0",
+          "arg": "100",
+          "fb_height": "16",
+          "fb_width": "16",
+          "frame_seq": "10",
+          "op": "1",
+          "s_active": "0",
+          "s_h": "0",
+          "s_owner": "0",
+          "s_rgba": "0",
+          "s_w": "0",
+          "s_x": "0",
+          "s_y": "0",
+          "s_z": "0",
+          "surface_count": "2"
+        },
+        "name": "create_oob_slot_eq_8",
+        "vector_blake3": "d1f94b7bd57e63e06a379d32b15b66dc16743d4a8be26e61514ec621c5587631"
+      },
+      {
+        "expected": {
+          "outcome": "create_denied",
+          "rc": -30,
+          "state": {
+            "fb_height": "16",
+            "fb_width": "16",
+            "fb_writes": [],
+            "frame_seq": "10",
+            "surface": {
+              "active": "1",
+              "h": "0",
+              "owner": "101",
+              "rgba": "0",
+              "w": "0",
+              "x": "0",
+              "y": "0",
+              "z": "0"
+            },
+            "surface_count": "2"
+          }
+        },
+        "input": {
+          "a0": "2",
+          "a1": "202",
+          "a2": "4",
+          "a3": "4",
+          "a4": "4",
+          "a5": "4",
+          "a6": "0",
+          "a7": "0",
+          "arg": "100",
+          "fb_height": "16",
+          "fb_width": "16",
+          "frame_seq": "10",
+          "op": "1",
+          "s_active": "1",
+          "s_h": "0",
+          "s_owner": "101",
+          "s_rgba": "0",
+          "s_w": "0",
+          "s_x": "0",
+          "s_y": "0",
+          "s_z": "0",
+          "surface_count": "2"
+        },
+        "name": "lean_witness_2_create_denied_cross_sip",
+        "vector_blake3": "07847d6ce0d1c5a0854037d0bedf9caa1e56c190a1cd0e1707840e05eb3669fb"
+      },
+      {
+        "expected": {
+          "outcome": "create_accept",
+          "rc": 0,
+          "state": {
+            "fb_height": "16",
+            "fb_width": "16",
+            "fb_writes": [],
+            "frame_seq": "10",
+            "surface": {
+              "active": "1",
+              "h": "3",
+              "owner": "77",
+              "rgba": "2596069104",
+              "w": "4",
+              "x": "12",
+              "y": "13",
+              "z": "9"
+            },
+            "surface_count": "0"
+          }
+        },
+        "input": {
+          "a0": "5",
+          "a1": "77",
+          "a2": "12",
+          "a3": "13",
+          "a4": "4",
+          "a5": "3",
+          "a6": "0x123456789ABCDEF0",
+          "a7": "9",
+          "arg": "100",
+          "fb_height": "16",
+          "fb_width": "16",
+          "frame_seq": "10",
+          "op": "1",
+          "s_active": "0",
+          "s_h": "0",
+          "s_owner": "0",
+          "s_rgba": "0",
+          "s_w": "0",
+          "s_x": "0",
+          "s_y": "0",
+          "s_z": "0",
+          "surface_count": "18446744073709551615"
+        },
+        "name": "lean_witness_3_create_accept_fresh_slot_u64_count_wrap",
+        "vector_blake3": "377738582f4f0fe3c79e049cf10fe1b8ec38db67d6b2d7a188401bfe6f1b0ab7"
+      },
+      {
+        "expected": {
+          "outcome": "create_accept",
+          "rc": 0,
+          "state": {
+            "fb_height": "16",
+            "fb_width": "16",
+            "fb_writes": [],
+            "frame_seq": "10",
+            "surface": {
+              "active": "1",
+              "h": "16",
+              "owner": "77",
+              "rgba": "4278233685",
+              "w": "16",
+              "x": "0",
+              "y": "0",
+              "z": "4"
+            },
+            "surface_count": "3"
+          }
+        },
+        "input": {
+          "a0": "5",
+          "a1": "77",
+          "a2": "0",
+          "a3": "0",
+          "a4": "16",
+          "a5": "16",
+          "a6": "0xFF00AA55",
+          "a7": "4",
+          "arg": "100",
+          "fb_height": "16",
+          "fb_width": "16",
+          "frame_seq": "10",
+          "op": "1",
+          "s_active": "1",
+          "s_h": "0",
+          "s_owner": "77",
+          "s_rgba": "0",
+          "s_w": "0",
+          "s_x": "0",
+          "s_y": "0",
+          "s_z": "0",
+          "surface_count": "3"
+        },
+        "name": "create_accept_same_owner_reconfigure_no_count_inc",
+        "vector_blake3": "15066f878bd622de7e5ba5950b72db5ef41b7122c1b99f7cc4339bc5a9edd910"
+      },
+      {
+        "expected": {
+          "outcome": "composite_denied",
+          "rc": -30,
+          "state": {
+            "fb_height": "16",
+            "fb_width": "16",
+            "fb_writes": [],
+            "frame_seq": "10",
+            "surface": {
+              "active": "1",
+              "h": "2",
+              "owner": "77",
+              "rgba": "0",
+              "w": "2",
+              "x": "2",
+              "y": "3",
+              "z": "0"
+            },
+            "surface_count": "2"
+          }
+        },
+        "input": {
+          "a0": "1",
+          "a1": "0xAABBCCDD",
+          "a2": "0",
+          "a3": "0",
+          "a4": "1",
+          "a5": "1",
+          "a6": "0",
+          "a7": "0",
+          "arg": "999",
+          "fb_height": "16",
+          "fb_width": "16",
+          "frame_seq": "10",
+          "op": "2",
+          "s_active": "1",
+          "s_h": "2",
+          "s_owner": "77",
+          "s_rgba": "0",
+          "s_w": "2",
+          "s_x": "2",
+          "s_y": "3",
+          "s_z": "0",
+          "surface_count": "2"
+        },
+        "name": "lean_witness_4_composite_denied_wrong_caller_sip",
+        "vector_blake3": "0e3764d81a4c3022545e89ebfe21e3348333c32c4f4c072928d755d96eaa67c4"
+      },
+      {
+        "expected": {
+          "outcome": "composite_denied",
+          "rc": -30,
+          "state": {
+            "fb_height": "16",
+            "fb_width": "16",
+            "fb_writes": [],
+            "frame_seq": "10",
+            "surface": {
+              "active": "0",
+              "h": "0",
+              "owner": "77",
+              "rgba": "0",
+              "w": "0",
+              "x": "0",
+              "y": "0",
+              "z": "0"
+            },
+            "surface_count": "2"
+          }
+        },
+        "input": {
+          "a0": "1",
+          "a1": "0xAABBCCDD",
+          "a2": "0",
+          "a3": "0",
+          "a4": "1",
+          "a5": "1",
+          "a6": "0",
+          "a7": "0",
+          "arg": "77",
+          "fb_height": "16",
+          "fb_width": "16",
+          "frame_seq": "10",
+          "op": "2",
+          "s_active": "0",
+          "s_h": "0",
+          "s_owner": "77",
+          "s_rgba": "0",
+          "s_w": "0",
+          "s_x": "0",
+          "s_y": "0",
+          "s_z": "0",
+          "surface_count": "2"
+        },
+        "name": "composite_denied_inactive_surface",
+        "vector_blake3": "ace33f008835de384620af8bc22f38650ad431dca6b7cd755a8c345d2a15cc89"
+      },
+      {
+        "expected": {
+          "outcome": "composite_accept",
+          "rc": 6,
+          "state": {
+            "fb_height": "16",
+            "fb_width": "16",
+            "fb_writes": [
+              {
+                "off": 360,
+                "rgba": "287454020"
+              },
+              {
+                "off": 364,
+                "rgba": "287454020"
+              },
+              {
+                "off": 424,
+                "rgba": "287454020"
+              },
+              {
+                "off": 428,
+                "rgba": "287454020"
+              },
+              {
+                "off": 488,
+                "rgba": "287454020"
+              },
+              {
+                "off": 492,
+                "rgba": "287454020"
+              }
+            ],
+            "frame_seq": "0",
+            "surface": {
+              "active": "1",
+              "h": "3",
+              "owner": "77",
+              "rgba": "287454020",
+              "w": "2",
+              "x": "10",
+              "y": "5",
+              "z": "3"
+            },
+            "surface_count": "2"
+          }
+        },
+        "input": {
+          "a0": "4",
+          "a1": "0xDEAD000011223344",
+          "a2": "0",
+          "a3": "0",
+          "a4": "1",
+          "a5": "1",
+          "a6": "0",
+          "a7": "0",
+          "arg": "77",
+          "fb_height": "16",
+          "fb_width": "16",
+          "frame_seq": "18446744073709551615",
+          "op": "2",
+          "s_active": "1",
+          "s_h": "3",
+          "s_owner": "77",
+          "s_rgba": "0x00000001",
+          "s_w": "2",
+          "s_x": "10",
+          "s_y": "5",
+          "s_z": "3",
+          "surface_count": "2"
+        },
+        "name": "lean_witness_5_composite_accept_2x3_rect_frame_seq_wrap",
+        "vector_blake3": "a735338d2fcb8f0d8bebef15d80da5035d87b926abba472d31ec92101511b949"
+      },
+      {
+        "expected": {
+          "outcome": "invalid_op",
+          "rc": -2,
+          "state": {
+            "fb_height": "16",
+            "fb_width": "16",
+            "fb_writes": [],
+            "frame_seq": "10",
+            "surface": {
+              "active": "0",
+              "h": "0",
+              "owner": "0",
+              "rgba": "0",
+              "w": "0",
+              "x": "0",
+              "y": "0",
+              "z": "0"
+            },
+            "surface_count": "2"
+          }
+        },
+        "input": {
+          "a0": "0",
+          "a1": "77",
+          "a2": "0",
+          "a3": "0",
+          "a4": "1",
+          "a5": "1",
+          "a6": "0",
+          "a7": "0",
+          "arg": "100",
+          "fb_height": "16",
+          "fb_width": "16",
+          "frame_seq": "10",
+          "op": "99",
+          "s_active": "0",
+          "s_h": "0",
+          "s_owner": "0",
+          "s_rgba": "0",
+          "s_w": "0",
+          "s_x": "0",
+          "s_y": "0",
+          "s_z": "0",
+          "surface_count": "2"
+        },
+        "name": "lean_witness_6_invalid_op_99",
+        "vector_blake3": "ea9f487a78417dc061bbedb4d3910b55f7567452895d816fb58a895cc22bdae5"
+      }
+    ],
+    "pod_store_invariant": "ram_only_fixed_4096B_disp_and_64B_io_zero_pointers",
+    "requirement_blake3": "a0a260e953c9254dd6161850466b2147160a983db79c9a6e9256965d16caccb4",
+    "requirement_id": "NOBLE-R5-GPU-COMPOSITOR-BEHAVIORAL-V1",
+    "requirement_text": "Exact 64-bit unsigned wrapping behavioral specification matching the 6 proved GpuFrozenCase theorems of NobleGpuConnectedE2E (create_oob -> -90 zero mutation; create_denied -> -30 zero mutation; create_accept -> 0 header 16x16 + surface_count + 64B slot; composite_denied -> -30 zero mutation; composite_accept -> sw*sh exact surface rgba + frame_seq+1 + nested 16x16 RGBA32 framebuffer tile pixel writes; invalid_op -> -2 zero mutation). Target-, ISA-, and candidate-SSA-agnostic at Layers 1-2; x86_64-sysv-pvh stack ceiling <= 872 B bound strictly at Layer 3.",
+    "reviewer_signoff": {
+      "note": "Generated & checked independently prior to Wave 2 consumer wiring; does not claim an external cryptographic signature.",
+      "self_generated_not_cryptographic_signature": true,
+      "spec_impl_separation_enforced": true,
+      "status": "front_gate_checked_pending_external_cryptographic_signature"
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "lean_witness_1_create_oob_rect_overflow",
+        "outcome": "create_oob",
+        "rc": -90
+      },
+      {
+        "name": "create_oob_zero_width",
+        "outcome": "create_oob",
+        "rc": -90
+      },
+      {
+        "name": "create_oob_slot_eq_8",
+        "outcome": "create_oob",
+        "rc": -90
+      },
+      {
+        "name": "lean_witness_2_create_denied_cross_sip",
+        "outcome": "create_denied",
+        "rc": -30
+      },
+      {
+        "name": "lean_witness_3_create_accept_fresh_slot_u64_count_wrap",
+        "outcome": "create_accept",
+        "rc": 0
+      },
+      {
+        "name": "create_accept_same_owner_reconfigure_no_count_inc",
+        "outcome": "create_accept",
+        "rc": 0
+      },
+      {
+        "name": "lean_witness_4_composite_denied_wrong_caller_sip",
+        "outcome": "composite_denied",
+        "rc": -30
+      },
+      {
+        "name": "composite_denied_inactive_surface",
+        "outcome": "composite_denied",
+        "rc": -30
+      },
+      {
+        "name": "lean_witness_5_composite_accept_2x3_rect_frame_seq_wrap",
+        "outcome": "composite_accept",
+        "rc": 6
+      },
+      {
+        "name": "lean_witness_6_invalid_op_99",
+        "outcome": "invalid_op",
+        "rc": -2
+      }
+    ],
+    "schema": "noble-spec-dossier/v1",
+    "title": "R5-HW GPU 2D Framebuffer Compositor 6-Case Behavioral Contract v1 (os_gpu_compositor_exec)",
+    "dossier_blake3": "b52d7305d56f447dfbf8637ea5bd150ad870ebcb09cef49018a0259d2ce42b83"
+  }
+}
