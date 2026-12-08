@@ -56,6 +56,9 @@ pub const LMS_APPROVAL_SIGNING_DOMAIN: &str = "noble-lms-approval/v1";
 /// Canonical domain separator for LMS-signed offline release receipt envelopes.
 pub const LMS_RECEIPT_SIGNING_DOMAIN: &str = "noble-lms-receipt/v1";
 
+/// Canonical domain separator for LMS-signed content-addressed spec profile manifests.
+pub const LMS_SPEC_MANIFEST_DOMAIN: &str = "noble-lms-spec-manifest/v1";
+
 /// Untrusted JSON wire representation of a CNSA 2.0 NIST SP 800-208 `LMS_SHAKE_M32_H5`
 /// detached dossier approval (`signature_kind = "lms_shake_m32_h5_cnsa2"`).
 ///
@@ -890,6 +893,24 @@ pub fn canonical_receipt_signing_message(
     out.extend_from_slice(receipt_blake3);
     out.extend_from_slice(artifact_blake3);
     out.extend_from_slice(claim_id);
+    out
+}
+
+/// Build the canonical domain-separated signing message (`noble-lms-spec-manifest/v1`) for
+/// an LMS-signed content-addressed spec profile manifest.
+pub fn canonical_spec_manifest_signing_message(
+    manifest_blake3: &[u8; 32],
+    spec_id: &[u8; 32],
+    contract_id: &[u8; 32],
+    abi_id: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(LMS_SPEC_MANIFEST_DOMAIN.len() + 1 + 128);
+    out.extend_from_slice(LMS_SPEC_MANIFEST_DOMAIN.as_bytes());
+    out.push(0u8);
+    out.extend_from_slice(manifest_blake3);
+    out.extend_from_slice(spec_id);
+    out.extend_from_slice(contract_id);
+    out.extend_from_slice(abi_id);
     out
 }
 

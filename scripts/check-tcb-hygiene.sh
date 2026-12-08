@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Permanent Static TCB Hygiene & Anti-Regression Gate for OnixResearch/noble-lang.
 # Fails closed on structural bug patterns caught in Astra 6.2 & Rounds 1-6 audits:
-#   1. Zero `#[allow(...)]` in all newly hardened R4-R6D TCB/compiler modules.
+#   1. Zero `#[allow(...)]` in all newly hardened R4-R6D, PQC LMS, SpecProfileManifest, and noble-pcc-core TCB modules.
 #   2. Every Rust workspace crate root enforces `#![forbid(unsafe_code)]`.
-#   3. Zero `Deserialize` derives on proof-witness types (`Validated*`, `Checked*`, `*ImageRange`, `*OleanBytes`).
+#   3. Zero `Deserialize` derives on proof-witness types (`Validated*`, `Checked*`, `Verified*`, `Release*`, etc.).
 #   4. Zero `innerHTML` / `outerHTML` / `insertAdjacentHTML` in `/join/` peer UI.
-#   5. Zero `0.0.0.0` bind in `tools/noble-sandbox/wan-mesh-daemon.mjs`.
-#   6. Zero committed `.olean` files under `verification/gpu-lower/proofs/`.
-#   7. Zero non-comment `sorry` / `admit` / `native_decide` / `bv_decide` in canonical Lean modules + Mneme vault hygiene.
+#   5. Zero `0.0.0.0` bind in `tools/noble-sandbox/wan-mesh-daemon.mjs` + zero committed `.olean` files.
+#   6. Zero non-comment `sorry` / `admit` / `native_decide` / `bv_decide` in canonical Lean modules.
+#   7. Mneme vault hygiene gate (zero host-local paths).
+#   8. Zero synthetic `independent_kernel_verified: true` in untrusted `crates/noble-lower/src/`.
+#   9. Rule-size ratchet: `AGENTS.md` <= 22,000 bytes.
+#  10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,13 +27,16 @@ pass() {
   echo "[TCB-HYGIENE PASS] $1"
 }
 
-# 1. Zero #[allow(...)] in all hardened R4-R6D & Wave 1-2 TCB Rust modules
+# 1. Zero #[allow(...)] in all hardened R4-R6D, Wave 1-2, PQC LMS, SpecProfileManifest & noble-pcc-core TCB Rust modules
 if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/src/pcc_store_world_regalloc.rs \
   crates/noble-pcc/src/loader_image.rs \
   crates/noble-pcc/src/claim_registry.rs \
   crates/noble-pcc/src/bridge_audit.rs \
+  crates/noble-pcc/src/pqc_lms.rs \
   crates/noble-pcc/src/release/ \
+  crates/noble-pcc/src/release/spec_manifest.rs \
+  crates/noble-pcc-core/src/ \
   crates/noble-ssa/src/block_params.rs \
   crates/noble-lower/src/bp_o1_dispatch.rs \
   crates/noble-lower/src/store_world_regalloc.rs \
@@ -38,7 +44,7 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   2>/dev/null; then
   fail "Found forbidden #[allow(...)] attribute in hardened TCB/compiler Rust modules"
 else
-  pass "1/7 Zero #[allow(...)] attributes in hardened TCB/compiler Rust modules"
+  pass "1/10 Zero #[allow(...)] attributes in hardened TCB/compiler Rust modules"
 fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
@@ -52,7 +58,7 @@ done
 if [ "$MISSING_FORBID" -ne 0 ]; then
   fail "Missing #![forbid(unsafe_code)] in workspace crate root"
 else
-  pass "2/7 All workspace crate roots enforce #![forbid(unsafe_code)]"
+  pass "2/10 All workspace crate roots enforce #![forbid(unsafe_code)]"
 fi
 
 # 3. Zero Deserialize on in-memory proof witness types (fail-closed: scanner errors fail check)
@@ -62,7 +68,7 @@ import glob, re, sys
 hits = []
 witness_re = re.compile(
     r'#\[derive\(([^)]*Deserialize[^)]*)\)\]\s*(?:#\[[^\]]+\]\s*)*pub\s+(?:struct|enum)\s+'
-    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf|R5BootAudit)[A-Za-z0-9_]*|Release(?:Receipt|Evidence)|FormatValidatedUnreplayed|LoaderImage|RxRange|Admitted(?:Entry|DispatchEntry|OsImage)|ReplayedKernelClaim|BridgeAuditWitness|ComposedNvmeBridgeReceipt|RatchetVerdict|CertifiedRootGraph|CheckedOsNode|SwImportId)'
+    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf|R5BootAudit|SpecProfileManifest|LmsDossierApproval|LmsReceiptSignature|LmsSignature)[A-Za-z0-9_]*|Release(?:Receipt|Evidence)|FormatValidatedUnreplayed|LoaderImage|RxRange|Admitted(?:Entry|DispatchEntry|OsImage)|ReplayedKernelClaim|BridgeAuditWitness|ComposedNvmeBridgeReceipt|RatchetVerdict|CertifiedRootGraph|CheckedOsNode|SwImportId)'
 )
 paths = sorted(glob.glob("crates/*/src/**/*.rs", recursive=True))
 if not paths:
@@ -81,14 +87,14 @@ if [ "$DESER_EXIT" -ne 0 ]; then
   [ -n "$DESER_HITS" ] && echo "$DESER_HITS" >&2
   fail "Proof-witness Deserialize scan failed (exit=$DESER_EXIT)"
 else
-  pass "3/7 Zero Deserialize derives on proof-witness types"
+  pass "3/10 Zero Deserialize derives on proof-witness types"
 fi
 
 # 4. Zero innerHTML / outerHTML / insertAdjacentHTML in /join/ peer UI
 if grep -rnE '\.(innerHTML|outerHTML)\s*=|insertAdjacentHTML\s*\(' tools/noble-wasm-unikernel/join/ 2>/dev/null; then
   fail "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/"
 else
-  pass "4/7 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI"
+  pass "4/10 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI"
 fi
 
 # 5. Loopback-only guard in wan-mesh-daemon.mjs + zero committed .olean files
@@ -98,7 +104,7 @@ if [ "$OLEANS" -ne 0 ]; then
 elif ! grep -q 'E_WAN_LOOPBACK_ONLY' tools/noble-sandbox/wan-mesh-daemon.mjs 2>/dev/null; then
   fail "Missing E_WAN_LOOPBACK_ONLY guard in tools/noble-sandbox/wan-mesh-daemon.mjs"
 else
-  pass "5/7 Loopback-only WAN guard active & 0 .olean files in proofs/"
+  pass "5/10 Loopback-only WAN guard active & 0 .olean files in proofs/"
 fi
 
 # 6. Zero non-comment sorry / admit / native_decide / bv_decide in canonical Lean proofs (fail-closed)
@@ -154,12 +160,12 @@ if [ "$LEAN_EXIT" -ne 0 ]; then
   [ -n "$LEAN_HITS" ] && echo "$LEAN_HITS" >&2
   fail "Canonical Lean sorry/admit/native_decide/bv_decide scan failed (exit=$LEAN_EXIT)"
 else
-  pass "6/7 Zero non-comment sorry/admit/native_decide/bv_decide in canonical Lean proofs"
+  pass "6/10 Zero non-comment sorry/admit/native_decide/bv_decide in canonical Lean proofs"
 fi
 
 # 7. Mneme vault hygiene gate (zero host-local paths)
 if ./scripts/sync-mneme-vault.sh --check-hygiene-only >/dev/null 2>&1; then
-  pass "7/8 Mneme vault hygiene gate clean"
+  pass "7/10 Mneme vault hygiene gate clean"
 else
   fail "Mneme vault hygiene gate failed"
 fi
@@ -168,7 +174,7 @@ fi
 if grep -rnE 'independent_kernel_verified\s*:\s*true' crates/noble-lower/src/ 2>/dev/null; then
   fail "Untrusted noble-lower must NEVER fabricate independent_kernel_verified: true"
 else
-  pass "8/9 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/"
+  pass "8/10 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/"
 fi
 
 # 9. Rule-size ratchet: AGENTS.md MUST stay <= 22,000 bytes (below Antigravity's 24,000-byte silent truncation cliff)
@@ -176,7 +182,162 @@ AGENTS_BYTES=$(wc -c < AGENTS.md | tr -d '[:space:]')
 if [ "$AGENTS_BYTES" -gt 22000 ]; then
   fail "AGENTS.md is ${AGENTS_BYTES} bytes (> 22,000-byte ratchet limit; trim or split long reference docs into docs/)"
 else
-  pass "9/9 AGENTS.md rule-size ratchet clean (${AGENTS_BYTES} <= 22,000 bytes)"
+  pass "9/10 AGENTS.md rule-size ratchet clean (${AGENTS_BYTES} <= 22,000 bytes)"
+fi
+
+# 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
+#     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing; baseline = 111,175 prod LOC)
+PCC_LOC_CEILING=112500
+PCC_LOC_EXIT=0
+PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
+import glob, sys
+
+ceiling = int(sys.argv[1])
+
+def count_prod_loc(src: str) -> tuple[int, int]:
+    n = len(src)
+    code_chars = list(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch == '/' and i + 1 < n and src[i + 1] == '/':
+            while i < n and src[i] != '\n':
+                code_chars[i] = ' '
+                i += 1
+            continue
+        if ch == '/' and i + 1 < n and src[i + 1] == '*':
+            depth = 1
+            code_chars[i] = ' '
+            code_chars[i + 1] = ' '
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == '/' and i + 1 < n and src[i + 1] == '*':
+                    depth += 1
+                    code_chars[i] = ' '
+                    code_chars[i + 1] = ' '
+                    i += 2
+                elif src[i] == '*' and i + 1 < n and src[i + 1] == '/':
+                    depth -= 1
+                    code_chars[i] = ' '
+                    code_chars[i + 1] = ' '
+                    i += 2
+                else:
+                    if src[i] != '\n':
+                        code_chars[i] = ' '
+                    i += 1
+            continue
+        if ch == 'r' or (ch == 'b' and i + 1 < n and src[i + 1] == 'r'):
+            j = i + (2 if ch == 'b' else 1)
+            hashes = 0
+            while j < n and src[j] == '#':
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                if i == 0 or not (src[i - 1].isalnum() or src[i - 1] == '_'):
+                    for k in range(i, j + 1):
+                        code_chars[k] = ' '
+                    i = j + 1
+                    end_seq = '"' + ('#' * hashes)
+                    end_pos = src.find(end_seq, i)
+                    stop = n if end_pos == -1 else end_pos + len(end_seq)
+                    for k in range(i, stop):
+                        if src[k] != '\n':
+                            code_chars[k] = ' '
+                    i = stop
+                    continue
+        if ch == '"':
+            code_chars[i] = ' '
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == '\\' and i + 1 < n:
+                    if src[i] != '\n':
+                        code_chars[i] = ' '
+                    if src[i + 1] != '\n':
+                        code_chars[i + 1] = ' '
+                    i += 2
+                elif c == '"':
+                    code_chars[i] = ' '
+                    i += 1
+                    break
+                else:
+                    if c != '\n':
+                        code_chars[i] = ' '
+                    i += 1
+            continue
+        if ch == "'" and i + 2 < n:
+            if src[i + 1] == '\\':
+                k = i + 2
+                while k < n and src[k] != '\n' and src[k] != "'":
+                    k += 1
+                if k < n and src[k] == "'":
+                    for m in range(i, k + 1):
+                        code_chars[m] = ' '
+                    i = k + 1
+                    continue
+            elif src[i + 2] == "'":
+                code_chars[i] = ' '
+                code_chars[i + 1] = ' '
+                code_chars[i + 2] = ' '
+                i += 3
+                continue
+        i += 1
+
+    clean_lines = "".join(code_chars).splitlines()
+    raw_lines = src.splitlines()
+    total = len(raw_lines)
+    prod = 0
+    in_cfg_test = False
+    awaiting_item = False
+    brace_depth = 0
+    for clean in clean_lines:
+        cs = clean.strip()
+        if not in_cfg_test and not awaiting_item:
+            if cs.startswith("#[cfg(test)]"):
+                awaiting_item = True
+                continue
+            prod += 1
+            continue
+        opens = clean.count("{")
+        closes = clean.count("}")
+        if awaiting_item:
+            if opens > 0:
+                in_cfg_test = True
+                awaiting_item = False
+                brace_depth = opens - closes
+                if brace_depth <= 0:
+                    in_cfg_test = False
+                    brace_depth = 0
+            elif cs.endswith(";"):
+                awaiting_item = False
+        elif in_cfg_test:
+            brace_depth += opens - closes
+            if brace_depth <= 0:
+                in_cfg_test = False
+                brace_depth = 0
+    return total, prod
+
+paths = sorted(glob.glob("crates/noble-pcc/src/**/*.rs", recursive=True))
+if not paths:
+    sys.stderr.write("ERROR: no Rust source files matched under crates/noble-pcc/src/\n")
+    sys.exit(2)
+
+total_loc = 0
+prod_loc = 0
+for p in paths:
+    t, pr = count_prod_loc(open(p, encoding="utf-8").read())
+    total_loc += t
+    prod_loc += pr
+
+print(f"prod_loc={prod_loc} <= ceiling={ceiling} (total_loc={total_loc}, files={len(paths)})")
+sys.exit(1 if prod_loc > ceiling else 0)
+PY
+) || PCC_LOC_EXIT=$?
+if [ "$PCC_LOC_EXIT" -ne 0 ]; then
+  [ -n "$PCC_LOC_SUMMARY" ] && echo "  $PCC_LOC_SUMMARY" >&2
+  fail "noble-pcc production-LOC ceiling ratchet exceeded (exit=$PCC_LOC_EXIT; ceiling=${PCC_LOC_CEILING})"
+else
+  pass "10/10 noble-pcc production-LOC ceiling ratchet clean (${PCC_LOC_SUMMARY})"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

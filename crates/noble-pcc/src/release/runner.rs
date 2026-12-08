@@ -2877,7 +2877,188 @@ fn classify_lean_compile_failure(
 }
 
 // ============================================================================
-// Private Full Dual-Kernel Pipeline Execution
+// Parallel Triple-Kernel Execution (`nanoda_bin` || `con-ron` || `paranoid`)
+// ============================================================================
+
+/// Dedicated per-kernel empty private scratch directories (`cwd`, `home`, `tmp`)
+/// guaranteeing ZERO shared mutable scratch state during concurrent triple-kernel replay.
+struct TripleKernelScratchDirs {
+    nanoda_cwd: PathBuf,
+    nanoda_home: PathBuf,
+    nanoda_tmp: PathBuf,
+    con_ron_cwd: PathBuf,
+    con_ron_home: PathBuf,
+    con_ron_tmp: PathBuf,
+    paranoid_cwd: PathBuf,
+    paranoid_home: PathBuf,
+    paranoid_tmp: PathBuf,
+}
+
+impl TripleKernelScratchDirs {
+    fn create_under(work_root: &Path) -> Result<Self, ReleaseDenial> {
+        let dirs = Self {
+            nanoda_cwd: work_root.join("run_nanoda_cwd"),
+            nanoda_home: work_root.join("run_nanoda_home"),
+            nanoda_tmp: work_root.join("run_nanoda_tmp"),
+            con_ron_cwd: work_root.join("run_con_ron_cwd"),
+            con_ron_home: work_root.join("run_con_ron_home"),
+            con_ron_tmp: work_root.join("run_con_ron_tmp"),
+            paranoid_cwd: work_root.join("run_paranoid_cwd"),
+            paranoid_home: work_root.join("run_paranoid_home"),
+            paranoid_tmp: work_root.join("run_paranoid_tmp"),
+        };
+        for dir in [
+            &dirs.nanoda_cwd,
+            &dirs.nanoda_home,
+            &dirs.nanoda_tmp,
+            &dirs.con_ron_cwd,
+            &dirs.con_ron_home,
+            &dirs.con_ron_tmp,
+            &dirs.paranoid_cwd,
+            &dirs.paranoid_home,
+            &dirs.paranoid_tmp,
+        ] {
+            create_empty_private_dir(dir)?;
+        }
+        Ok(dirs)
+    }
+}
+
+/// Verified outcome of concurrent triple-kernel execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TripleKernelOutcome {
+    nanoda_ms: u64,
+    nanoda_declarations_checked: usize,
+    con_ron_ms: u64,
+    con_ron_declarations_checked: usize,
+    leanchecker_paranoid_ms: u64,
+}
+
+/// Execute `nanoda_bin`, `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh`
+/// concurrently via [`std::thread::scope`] over already-materialized immutable inputs
+/// (`export.ndjson`, `nanoda_8mb.json`, and `<mod_name>.olean`).
+///
+/// Guarantees:
+/// - All three scoped threads are joined before returning (zero orphaned subprocesses).
+/// - Strict deterministic error precedence identical to sequential execution:
+///   `nanoda_bin` -> `con-ron --verified --jobs=1` -> `leanchecker-paranoid --fresh`.
+/// - All exit-code, stdout/stderr sentinel, and bounded-output invariants remain fail-closed.
+fn run_triple_kernels_parallel(
+    nan_cmd: Command,
+    con_ron_cmd: Command,
+    par_cmd: Command,
+    mod_name: &str,
+    timeout_ms: u64,
+    paranoid_timeout_ms: u64,
+) -> Result<TripleKernelOutcome, ReleaseDenial> {
+    let (nan_res, con_ron_res, par_res) = thread::scope(|scope| {
+        let nan_handle = scope.spawn(move || -> Result<(u64, usize), ReleaseDenial> {
+            let nan_out = run_pinned_cmd_bounded(
+                nan_cmd,
+                timeout_ms,
+                "nanoda_bin (8 MiB stack)",
+                MAX_RELEASE_DIAG_OUTPUT_BYTES,
+                MAX_RELEASE_DIAG_OUTPUT_BYTES,
+            )?;
+            if !nan_out.success || nan_out.exit_code != Some(0) {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_NANODA_FAILED",
+                    format!(
+                        "pinned nanoda_bin (8 MiB stack) rejected `{mod_name}` (exit {:?}): {}\n{}",
+                        nan_out.exit_code, nan_out.stdout, nan_out.stderr
+                    ),
+                ));
+            }
+            let Some(nanoda_declarations_checked) = parse_nanoda_checked_count(&nan_out.stdout)
+            else {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_NANODA_FAILED",
+                    "pinned nanoda_bin exited 0 without positive `Checked N declarations with no errors` sentinel",
+                ));
+            };
+            Ok((nan_out.elapsed_ms, nanoda_declarations_checked))
+        });
+
+        let con_ron_handle = scope.spawn(move || -> Result<(u64, usize), ReleaseDenial> {
+            let con_ron_out = run_pinned_cmd_bounded(
+                con_ron_cmd,
+                timeout_ms,
+                "con-ron --verified --jobs=1",
+                MAX_RELEASE_DIAG_OUTPUT_BYTES,
+                MAX_RELEASE_DIAG_OUTPUT_BYTES,
+            )?;
+            let con_ron_declarations_checked = classify_con_ron_outcome(&con_ron_out, mod_name)?;
+            Ok((con_ron_out.elapsed_ms, con_ron_declarations_checked))
+        });
+
+        let par_handle = scope.spawn(move || -> Result<u64, ReleaseDenial> {
+            let par_out = run_pinned_cmd_bounded(
+                par_cmd,
+                paranoid_timeout_ms,
+                "leanchecker-paranoid --fresh",
+                MAX_RELEASE_DIAG_OUTPUT_BYTES,
+                MAX_RELEASE_DIAG_OUTPUT_BYTES,
+            )?;
+            if !par_out.success || par_out.exit_code != Some(0) {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_PARANOID_FAILED",
+                    format!(
+                        "pinned leanchecker-paranoid --fresh rejected `{mod_name}` (exit {:?}): {}\n{}",
+                        par_out.exit_code, par_out.stdout, par_out.stderr
+                    ),
+                ));
+            }
+            if let Err(reason) = validate_paranoid_output(mod_name, &par_out.stdout, &par_out.stderr)
+            {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_PARANOID_FAILED",
+                    format!(
+                        "leanchecker-paranoid --fresh sentinel check failed for `{mod_name}`: {reason}"
+                    ),
+                ));
+            }
+            Ok(par_out.elapsed_ms)
+        });
+
+        let nan_joined = nan_handle.join().unwrap_or_else(|_| {
+            Err(ReleaseDenial::new(
+                "E_RELEASE_SUBPROCESS_IO",
+                "nanoda_bin worker thread panicked",
+            ))
+        });
+        let con_ron_joined = con_ron_handle.join().unwrap_or_else(|_| {
+            Err(ReleaseDenial::new(
+                "E_RELEASE_SUBPROCESS_IO",
+                "con-ron worker thread panicked",
+            ))
+        });
+        let par_joined = par_handle.join().unwrap_or_else(|_| {
+            Err(ReleaseDenial::new(
+                "E_RELEASE_SUBPROCESS_IO",
+                "leanchecker-paranoid worker thread panicked",
+            ))
+        });
+
+        (nan_joined, con_ron_joined, par_joined)
+    });
+
+    // Strict deterministic error precedence:
+    //   1. nanoda_bin -> 2. con-ron --verified --jobs=1 -> 3. leanchecker-paranoid --fresh
+    let (nanoda_ms, nanoda_declarations_checked) = nan_res?;
+    let (con_ron_ms, con_ron_declarations_checked) = con_ron_res?;
+    let leanchecker_paranoid_ms = par_res?;
+
+    Ok(TripleKernelOutcome {
+        nanoda_ms,
+        nanoda_declarations_checked,
+        con_ron_ms,
+        con_ron_declarations_checked,
+        leanchecker_paranoid_ms,
+    })
+}
+
+// ============================================================================
+// Private Full Triple-Kernel Pipeline Execution
 // ============================================================================
 
 /// Execute the full release verification pipeline privately inside `release::runner`:
@@ -2886,9 +3067,10 @@ fn classify_lean_compile_failure(
 /// 3. Audit `#print axioms` on every target obligation
 /// 4. Run pinned `leanexport` and verify EVERY `ExpectedTheoremSpec` (name + Lean `type` AST),
 ///    EVERY `ExpectedByteDefSpec` (byte-for-byte artifact match), and EVERY exported `axiom`
-/// 5. Run pinned `nanoda_bin` with strict `8_388_608`-byte stack and hard axiom errors
-/// 6. Run pinned `leanchecker-paranoid --fresh --verbose <mod_name>` on the exact same staged paths
-/// 7. Read `<out_olean>/<mod_name>.olean` into `VerifiedOleanBytes` and return `(DualKernelObservation, VerifiedOleanBytes)`
+/// 5. Concurrently execute pinned `nanoda_bin` (strict `8_388_608`-byte stack, hard axiom errors),
+///    pinned `con-ron --verified --jobs=1`, and pinned `leanchecker-paranoid --fresh --verbose <mod_name>`
+///    via `std::thread::scope` with isolated per-kernel scratch dirs and deterministic error precedence
+/// 6. Read `<out_olean>/<mod_name>.olean` into `VerifiedOleanBytes` and return `(DualKernelObservation, VerifiedOleanBytes)`
 pub(super) fn run_private_dual_kernel_check(
     req: ReleaseRunRequest<'_>,
 ) -> Result<(DualKernelObservation, VerifiedOleanBytes), ReleaseDenial> {
@@ -3044,7 +3226,7 @@ pub(super) fn run_private_dual_kernel_check(
         ));
     }
 
-    // Inspect the EXACT exported bytes BEFORE handing them to `nanoda_bin`!
+    // Inspect the EXACT exported bytes BEFORE handing them to the independent kernels!
     let export_bytes = exp_out.stdout.as_bytes();
     let export_summary =
         inspect_and_verify_export_ndjson(export_bytes, expected_theorems, expected_byte_defs)?;
@@ -3056,7 +3238,7 @@ pub(super) fn run_private_dual_kernel_check(
     })?;
     set_mode_release(&export_path, 0o400)?;
 
-    // 4. Pinned `nanoda_bin` (strict 8_388_608-byte stack, unpermitted_axiom_hard_error: true).
+    // Materialize immutable `nanoda_8mb.json` (`0o400`) and dedicated per-kernel scratch dirs.
     let cfg_path = work_root.join("nanoda_8mb.json");
     let cfg = serde_json::json!({
         "export_file_path": export_path.display().to_string(),
@@ -3085,42 +3267,23 @@ pub(super) fn run_private_dual_kernel_check(
     })?;
     set_mode_release(&cfg_path, 0o400)?;
 
+    let scratch = TripleKernelScratchDirs::create_under(work_root)?;
+
+    // 4. Prepare pinned `nanoda_bin` (strict 8_388_608-byte stack, hard axiom errors).
     let mut nan_cmd = Command::new(toolchain.nanoda_bin());
     nan_cmd.arg(&cfg_path);
     apply_scrubbed_lean_env_with_paths(
         &mut nan_cmd,
         toolchain.lean_bin(),
-        &cwd,
-        &home,
-        &tmp,
+        &scratch.nanoda_cwd,
+        &scratch.nanoda_home,
+        &scratch.nanoda_tmp,
         &[],
     );
-    let nan_out = run_pinned_cmd_bounded(
-        nan_cmd,
-        timeout_ms,
-        "nanoda_bin (8 MiB stack)",
-        MAX_RELEASE_DIAG_OUTPUT_BYTES,
-        MAX_RELEASE_DIAG_OUTPUT_BYTES,
-    )?;
-    if !nan_out.success || nan_out.exit_code != Some(0) {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_NANODA_FAILED",
-            format!(
-                "pinned nanoda_bin (8 MiB stack) rejected `{mod_name}` (exit {:?}): {}\n{}",
-                nan_out.exit_code, nan_out.stdout, nan_out.stderr
-            ),
-        ));
-    }
-    let Some(nanoda_declarations_checked) = parse_nanoda_checked_count(&nan_out.stdout) else {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_NANODA_FAILED",
-            "pinned nanoda_bin exited 0 without positive `Checked N declarations with no errors` sentinel",
-        ));
-    };
 
-    // 5. Pinned `con-ron --verified --jobs=1 <export_path>` on the EXACT immutable `export_path`
-    //    checked by `ExportDag` and `nanoda_bin` (8 MiB), in scrubbed env with fixed argv
-    //    (NEVER `--trusted`, `--pins`, `--no-pins`).
+    // 5. Prepare pinned `con-ron --verified --jobs=1 <export_path>` on the EXACT immutable
+    //    `export_path` checked by `ExportDag` and `nanoda_bin` (8 MiB), in scrubbed env with
+    //    fixed argv (NEVER `--trusted`, `--pins`, `--no-pins`).
     //    CRITICAL (Astra Audit): `con-ron` tolerates `sorryAx` without installing it; it is an
     //    ADDITIONAL Aeneas-verified kernel veto that NEVER replaces `ExportDag`, `#print axioms`,
     //    `nanoda_bin` 8 MiB hard axiom errors, or `leanchecker-paranoid --fresh`.
@@ -3132,54 +3295,35 @@ pub(super) fn run_private_dual_kernel_check(
     apply_scrubbed_lean_env_with_paths(
         &mut con_ron_cmd,
         toolchain.lean_bin(),
-        &cwd,
-        &home,
-        &tmp,
+        &scratch.con_ron_cwd,
+        &scratch.con_ron_home,
+        &scratch.con_ron_tmp,
         &[],
     );
-    let con_ron_out = run_pinned_cmd_bounded(
-        con_ron_cmd,
-        timeout_ms,
-        "con-ron --verified --jobs=1",
-        MAX_RELEASE_DIAG_OUTPUT_BYTES,
-        MAX_RELEASE_DIAG_OUTPUT_BYTES,
-    )?;
-    let con_ron_declarations_checked = classify_con_ron_outcome(&con_ron_out, mod_name)?;
 
-    // 6. Pinned `leanchecker-paranoid --fresh --verbose <mod_name>` on the EXACT same staged paths.
+    // 6. Prepare pinned `leanchecker-paranoid --fresh --verbose <mod_name>` on the EXACT same staged paths.
     let paranoid_timeout = timeout_ms.max(paranoid_min_timeout_ms);
     let mut par_cmd = Command::new(toolchain.leanchecker_paranoid_bin());
     par_cmd.args(["--fresh", "--verbose", mod_name]);
     apply_scrubbed_lean_env_with_paths(
         &mut par_cmd,
         toolchain.lean_bin(),
-        &cwd,
-        &home,
-        &tmp,
+        &scratch.paranoid_cwd,
+        &scratch.paranoid_home,
+        &scratch.paranoid_tmp,
         &lean_paths,
     );
-    let par_out = run_pinned_cmd_bounded(
+
+    // Run all three independent kernels concurrently over immutable `export.ndjson` + `<mod_name>.olean`
+    // with ZERO shared mutable scratch directories and deterministic error precedence!
+    let triple = run_triple_kernels_parallel(
+        nan_cmd,
+        con_ron_cmd,
         par_cmd,
+        mod_name,
+        timeout_ms,
         paranoid_timeout,
-        "leanchecker-paranoid --fresh",
-        MAX_RELEASE_DIAG_OUTPUT_BYTES,
-        MAX_RELEASE_DIAG_OUTPUT_BYTES,
     )?;
-    if !par_out.success || par_out.exit_code != Some(0) {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_PARANOID_FAILED",
-            format!(
-                "pinned leanchecker-paranoid --fresh rejected `{mod_name}` (exit {:?}): {}\n{}",
-                par_out.exit_code, par_out.stdout, par_out.stderr
-            ),
-        ));
-    }
-    if let Err(reason) = validate_paranoid_output(mod_name, &par_out.stdout, &par_out.stderr) {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_PARANOID_FAILED",
-            format!("leanchecker-paranoid --fresh sentinel check failed for `{mod_name}`: {reason}"),
-        ));
-    }
 
     // 7. Union verified pure-kernel axioms from both `#print axioms` and `leanexport`.
     for ax in &export_summary.axioms {
@@ -3199,14 +3343,14 @@ pub(super) fn run_private_dual_kernel_check(
         lean_exit_ok: true,
         lean_ms: lean_out.elapsed_ms,
         nanoda_passed: true,
-        nanoda_ms: nan_out.elapsed_ms,
+        nanoda_ms: triple.nanoda_ms,
         nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
-        nanoda_declarations_checked,
+        nanoda_declarations_checked: triple.nanoda_declarations_checked,
         con_ron_passed: true,
-        con_ron_ms: con_ron_out.elapsed_ms,
-        con_ron_declarations_checked,
+        con_ron_ms: triple.con_ron_ms,
+        con_ron_declarations_checked: triple.con_ron_declarations_checked,
         leanchecker_paranoid_passed: true,
-        leanchecker_paranoid_ms: par_out.elapsed_ms,
+        leanchecker_paranoid_ms: triple.leanchecker_paranoid_ms,
         leanexport_ms: exp_out.elapsed_ms,
         exported_bytes: export_summary.exported_bytes,
         export_format_version: export_summary.format_version,
@@ -4760,5 +4904,236 @@ mod tests {
                 err.code, err.message
             );
         }
+    }
+
+    fn sh_cmd(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        cmd
+    }
+
+    fn mock_nanoda_ok(sleep_sec: &str, count: usize) -> Command {
+        sh_cmd(&format!(
+            "sleep {sleep_sec}; printf 'Checked {count} declarations with no errors\\n'"
+        ))
+    }
+
+    fn mock_con_ron_ok(sleep_sec: &str, count: usize) -> Command {
+        sh_cmd(&format!(
+            "sleep {sleep_sec}; printf 'con-ron: accepted {count} declarations (--verified)\\n'"
+        ))
+    }
+
+    fn mock_paranoid_ok(sleep_sec: &str, mod_name: &str) -> Command {
+        sh_cmd(&format!(
+            "sleep {sleep_sec}; printf 'replaying {mod_name} with --fresh\\n'"
+        ))
+    }
+
+    #[test]
+    fn parallel_triple_kernel_reduces_wall_clock_latency_and_preserves_counts() {
+        let wall_start = Instant::now();
+        let outcome = run_triple_kernels_parallel(
+            mock_nanoda_ok("0.15", 137),
+            mock_con_ron_ok("0.15", 137),
+            mock_paranoid_ok("0.15", "ParallelMod"),
+            "ParallelMod",
+            5_000,
+            5_000,
+        )
+        .expect("all three concurrent kernels MUST pass");
+        let wall_ms = wall_start.elapsed().as_millis() as u64;
+
+        assert_eq!(outcome.nanoda_declarations_checked, 137);
+        assert_eq!(outcome.con_ron_declarations_checked, 137);
+        let serial_sum_ms = outcome
+            .nanoda_ms
+            .saturating_add(outcome.con_ron_ms)
+            .saturating_add(outcome.leanchecker_paranoid_ms);
+        assert!(
+            wall_ms < serial_sum_ms,
+            "parallel triple-kernel wall clock ({wall_ms} ms) MUST be strictly less than serial sum ({serial_sum_ms} ms = {} + {} + {})",
+            outcome.nanoda_ms,
+            outcome.con_ron_ms,
+            outcome.leanchecker_paranoid_ms
+        );
+    }
+
+    #[test]
+    fn parallel_triple_kernel_fail_closed_when_each_individual_kernel_fails() {
+        // 1a. nanoda_bin nonzero exit -> E_RELEASE_NANODA_FAILED
+        let err = run_triple_kernels_parallel(
+            sh_cmd("echo 'forbidden axiom' >&2; exit 1"),
+            mock_con_ron_ok("0", 42),
+            mock_paranoid_ok("0", "ModA"),
+            "ModA",
+            5_000,
+            5_000,
+        )
+        .expect_err("nanoda nonzero exit MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_NANODA_FAILED");
+
+        // 1b. nanoda_bin exits 0 without required sentinel -> E_RELEASE_NANODA_FAILED
+        let err = run_triple_kernels_parallel(
+            sh_cmd("printf 'Checked 0 declarations with no errors\\n'"),
+            mock_con_ron_ok("0", 42),
+            mock_paranoid_ok("0", "ModA"),
+            "ModA",
+            5_000,
+            5_000,
+        )
+        .expect_err("nanoda missing positive sentinel MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_NANODA_FAILED");
+
+        // 2a. con-ron exit 1 -> E_RELEASE_CON_RON_REJECTED
+        let err = run_triple_kernels_parallel(
+            mock_nanoda_ok("0", 42),
+            sh_cmd("echo 'type error' >&2; exit 1"),
+            mock_paranoid_ok("0", "ModB"),
+            "ModB",
+            5_000,
+            5_000,
+        )
+        .expect_err("con-ron exit 1 MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_CON_RON_REJECTED");
+
+        // 2b. con-ron exit 2 -> E_RELEASE_CON_RON_DECLINED
+        let err = run_triple_kernels_parallel(
+            mock_nanoda_ok("0", 42),
+            sh_cmd("exit 2"),
+            mock_paranoid_ok("0", "ModB"),
+            "ModB",
+            5_000,
+            5_000,
+        )
+        .expect_err("con-ron exit 2 MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_CON_RON_DECLINED");
+
+        // 2c. con-ron exit 3 -> E_RELEASE_CON_RON_FAILED
+        let err = run_triple_kernels_parallel(
+            mock_nanoda_ok("0", 42),
+            sh_cmd("exit 3"),
+            mock_paranoid_ok("0", "ModB"),
+            "ModB",
+            5_000,
+            5_000,
+        )
+        .expect_err("con-ron exit 3 MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_CON_RON_FAILED");
+
+        // 2d. con-ron exit 0 with non-empty stderr -> E_RELEASE_CON_RON_FAILED
+        let err = run_triple_kernels_parallel(
+            mock_nanoda_ok("0", 42),
+            sh_cmd("printf 'con-ron: accepted 42 declarations (--verified)\\n'; printf ' ' >&2"),
+            mock_paranoid_ok("0", "ModB"),
+            "ModB",
+            5_000,
+            5_000,
+        )
+        .expect_err("con-ron non-empty stderr MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_CON_RON_FAILED");
+
+        // 3a. leanchecker-paranoid exit 1 -> E_RELEASE_PARANOID_FAILED
+        let err = run_triple_kernels_parallel(
+            mock_nanoda_ok("0", 42),
+            mock_con_ron_ok("0", 42),
+            sh_cmd("echo 'kernel error' >&2; exit 1"),
+            "ModC",
+            5_000,
+            5_000,
+        )
+        .expect_err("paranoid exit 1 MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_PARANOID_FAILED");
+
+        // 3b. leanchecker-paranoid missing sentinel -> E_RELEASE_PARANOID_FAILED
+        let err = run_triple_kernels_parallel(
+            mock_nanoda_ok("0", 42),
+            mock_con_ron_ok("0", 42),
+            sh_cmd("printf 'replaying WrongMod with --fresh\\n'"),
+            "ModC",
+            5_000,
+            5_000,
+        )
+        .expect_err("paranoid wrong module sentinel MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_PARANOID_FAILED");
+
+        // 3c. leanchecker-paranoid emits forbidden diagnostic -> E_RELEASE_PARANOID_FAILED
+        let err = run_triple_kernels_parallel(
+            mock_nanoda_ok("0", 42),
+            mock_con_ron_ok("0", 42),
+            sh_cmd("printf 'replaying ModC with --fresh\\nerror: corrupted olean\\n'"),
+            "ModC",
+            5_000,
+            5_000,
+        )
+        .expect_err("paranoid error diagnostic MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_PARANOID_FAILED");
+    }
+
+    #[test]
+    fn parallel_triple_kernel_preserves_deterministic_error_precedence() {
+        // Even when paranoid fails IMMEDIATELY (0s), con-ron fails second (0.04s), and
+        // nanoda fails LAST (0.10s), precedence MUST stay nanoda > con-ron > paranoid!
+        let err = run_triple_kernels_parallel(
+            sh_cmd("sleep 0.10; exit 1"),
+            sh_cmd("sleep 0.04; exit 1"),
+            sh_cmd("exit 1"),
+            "PrecMod",
+            5_000,
+            5_000,
+        )
+        .expect_err("all-fail case MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_NANODA_FAILED");
+
+        // When nanoda succeeds SLOWLY (0.10s), paranoid fails IMMEDIATELY (0s), and
+        // con-ron fails at 0.04s (exit 1), precedence MUST return con-ron's error!
+        let err = run_triple_kernels_parallel(
+            mock_nanoda_ok("0.10", 19),
+            sh_cmd("sleep 0.04; exit 1"),
+            sh_cmd("exit 1"),
+            "PrecMod",
+            5_000,
+            5_000,
+        )
+        .expect_err("con-ron + paranoid fail MUST return con-ron error");
+        assert_eq!(err.code, "E_RELEASE_CON_RON_REJECTED");
+    }
+
+    #[test]
+    fn triple_kernel_scratch_dirs_are_pairwise_disjoint() {
+        let unique = format!(
+            "noble-pcc-triple-scratch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&root).expect("create temp test root");
+        let scratch = TripleKernelScratchDirs::create_under(&root)
+            .expect("create isolated triple-kernel scratch dirs");
+        let all_dirs = [
+            &scratch.nanoda_cwd,
+            &scratch.nanoda_home,
+            &scratch.nanoda_tmp,
+            &scratch.con_ron_cwd,
+            &scratch.con_ron_home,
+            &scratch.con_ron_tmp,
+            &scratch.paranoid_cwd,
+            &scratch.paranoid_home,
+            &scratch.paranoid_tmp,
+        ];
+        let mut unique_paths = BTreeSet::new();
+        for d in all_dirs {
+            assert!(d.is_dir(), "scratch dir `{}` must exist", d.display());
+            assert!(
+                unique_paths.insert(d.clone()),
+                "duplicate scratch dir `{}`",
+                d.display()
+            );
+        }
+        assert_eq!(unique_paths.len(), 9);
+        let _ = fs::remove_dir_all(&root);
     }
 }

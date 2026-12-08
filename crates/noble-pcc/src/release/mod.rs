@@ -32,6 +32,7 @@ pub mod custody;
 pub mod option_b_sandbox;
 pub mod receipt;
 mod runner;
+pub mod spec_manifest;
 
 pub use check::{BoundObligation, DevDiagnostic, ReleaseChecker, ReleaseEvidence, Subject};
 pub use custody::{
