@@ -1,0 +1,454 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v1",
+  "spec_canonical_json": "{\"pure_spec_ast\":{\"aead\":{\"cipher_initial_counter\":1,\"mac_construction\":\"AAD || pad16(AAD) || CT || pad16(CT) || le64(len(AAD)) || le64(len(CT))\",\"max_aad_bytes\":256,\"max_msg_bytes\":896,\"ops\":{\"open\":{\"auth_fail_output_policy\":\"zero_all_plaintext_bytes\",\"auth_fail_return\":-33,\"bad_len_return\":-1,\"ok_return\":0,\"op_code\":2},\"seal\":{\"bad_len_return\":-1,\"ok_return\":0,\"op_code\":1},\"unknown_op_return\":-44},\"otk_counter\":0},\"chacha20\":{\"block_bytes\":64,\"constants_le32\":[1634760805,857760878,2036477234,1797285236],\"counter_bits\":32,\"key_bytes\":32,\"nonce_bytes\":12,\"quarter_round_rotations\":[16,12,8,7],\"rounds\":20},\"entry_symbol\":\"rfc8439_aead_exec\",\"invariants\":[\"exact_rfc8439_2_3_2_chacha20_block_vector\",\"exact_rfc8439_2_4_2_chacha20_xor_vector\",\"exact_rfc8439_2_5_2_poly1305_mac_vector\",\"exact_rfc8439_2_8_2_aead_seal_open_vector\",\"aead_roundtrip_seal_then_open_recovers_exact_plaintext\",\"constant_time_128bit_tag_verification\",\"tamper_in_ct_aad_or_tag_returns_neg33_and_zeroes_plaintext_output\",\"out_of_range_lengths_fail_closed_with_neg1\"],\"poly1305\":{\"hibit_byte\":1,\"key_bytes\":32,\"prime\":\"2^130 - 5\",\"r_clamp_hi_hex\":\"0ffffffc0ffffffc\",\"r_clamp_lo_hex\":\"0ffffffc0fffffff\",\"tag_bytes\":16},\"standard\":\"IETF-RFC-8439\"},\"spec_sem_id\":\"noble-rfc8439-chacha20-poly1305-sem/v1\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"crypto.rfc8439.aead\",\"crypto.rfc8439.chacha20\",\"crypto.rfc8439.poly1305\"],\"oom_success_region\":\"no_dynamic_allocation\",\"ownership\":{\"disjoint_buffers\":[[\"ctx\",\"io\"]],\"frame_preserved_outside\":[\"ctx[0..512)\",\"io[0..2048)\"],\"memory_effect\":\"ram_only\"},\"sparse_grades\":{\"mmio_direct\":\"forbidden\",\"secret_dependent_branches\":\"forbidden_in_poly1305_and_tag_compare\",\"termination\":\"total_bounded_step\"},\"spec_id\":\"a434347957feb557a7f9627715405e40737d515d062812885e1082c4b8e3cf62\",\"types\":{\"entry_symbol\":\"rfc8439_aead_exec\",\"params\":[{\"access\":\"writable_ram\",\"index\":0,\"kind\":\"buf.u8\",\"min_bytes\":512,\"name\":\"ctx\"},{\"access\":\"writable_ram\",\"index\":1,\"kind\":\"buf.u8\",\"min_bytes\":2048,\"name\":\"io\"},{\"index\":2,\"kind\":\"i64\",\"name\":\"op\"},{\"index\":3,\"kind\":\"i64\",\"name\":\"msg_len\"}],\"ret\":\"i64\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rflags\",\"rsi\"],\"calling_conv\":\"sysv_amd64_storeworld_4arg\",\"contract_id\":\"a78568922e2b37d445ffddab7c9cd1576ea87b02f5ac9e3e9c3f17053c748458\",\"max_stack_bytes\":2600,\"target\":\"x86_64-sysv-pvh\"}",
+  "dossier": {
+    "assumption_ledger": [],
+    "capability_manifest": [
+      "crypto.rfc8439.aead",
+      "crypto.rfc8439.chacha20",
+      "crypto.rfc8439.poly1305"
+    ],
+    "decision_table": [
+      {
+        "case": "unknown op (!= 1 && != 2)",
+        "mutation": "none",
+        "rc": -44
+      },
+      {
+        "case": "aad_len > 256 || msg_len > 896",
+        "mutation": "none",
+        "rc": -1
+      },
+      {
+        "case": "op=1 SEAL valid lengths",
+        "mutation": "writes CT to io[1152..1152+msg_len) & 16B tag to ctx[48..64)",
+        "rc": 0
+      },
+      {
+        "case": "op=2 OPEN valid tag",
+        "mutation": "writes PT to io[1152..1152+msg_len)",
+        "rc": 0
+      },
+      {
+        "case": "op=2 OPEN invalid tag (CT/AAD/tag tamper)",
+        "mutation": "zeroes io[1152..1152+msg_len)",
+        "rc": -33
+      }
+    ],
+    "dual_spec_agreement": {
+      "agreed": true,
+      "agreement_blake3": "e25df8c8e008019a321b59dc0c98e922e5b041dd3ee08e2e8fb06d8b4aa6d3d7",
+      "cases_checked": 512,
+      "exhaustive_cases": 12,
+      "outcome_counts": {
+        "ok": 512
+      },
+      "random_cases": 500
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "1737e78dc14fca1942b085dce18e24c23bd2232c3ae7a3f25a9084cf359bd88a",
+          "calling_conv": "sysv_amd64_storeworld_4arg",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 2600,
+          "target": "x86_64-sysv-pvh"
+        }
+      ],
+      "contract_id": "a78568922e2b37d445ffddab7c9cd1576ea87b02f5ac9e3e9c3f17053c748458",
+      "spec_id": "a434347957feb557a7f9627715405e40737d515d062812885e1082c4b8e3cf62",
+      "spec_sem_id": "noble-rfc8439-chacha20-poly1305-sem/v1"
+    },
+    "mutation_kill_summary": {
+      "kill_rate": 1,
+      "killed_count": 10,
+      "results": [
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_3_2_chacha20_block",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_5_2_poly1305_mac",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_5_2_poly1305_mac",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_8_2_aead_seal",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_8_2_aead_open_tamper_ct",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_8_2_aead_open_tamper_ct",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_8_2_aead_seal",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "rfc8439_2_8_2_aead_seal",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "aead_bad_aad_len_over_256",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "aead_unknown_op_99",
+            "violated_clause": "exact_rfc8439_behavioral_equality"
+          }
+        }
+      ],
+      "total_mutants": 10
+    },
+    "oom_success_region": "no_dynamic_allocation",
+    "oracle_vectors": [
+      {
+        "expected": {
+          "ok": true,
+          "out_hex": "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e",
+          "rc": 64
+        },
+        "input": {
+          "counter": 1,
+          "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "kind": "chacha20_block",
+          "nonce_hex": "000000090000004a00000000"
+        },
+        "name": "rfc8439_2_3_2_chacha20_block",
+        "vector_blake3": "f6bdaefe5052eabeafa06b71ce0925dd0d5b1fdaa8c5012fec7b92b7022921d4"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "out_hex": "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d",
+          "rc": 114
+        },
+        "input": {
+          "counter": 1,
+          "in_hex": "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e",
+          "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "kind": "chacha20_xor",
+          "nonce_hex": "000000000000004a00000000"
+        },
+        "name": "rfc8439_2_4_2_chacha20_xor",
+        "vector_blake3": "599b9cc93073b7e5b5bebe82cd7ca186f5995601cfac46fd2a173899ffad46a6"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "rc": 16,
+          "tag_hex": "a8061dc1305136c6c22b8baf0c0127a9"
+        },
+        "input": {
+          "key_hex": "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b",
+          "kind": "poly1305_mac",
+          "msg_hex": "43727970746f6772617068696320466f72756d2052657365617263682047726f7570"
+        },
+        "name": "rfc8439_2_5_2_poly1305_mac",
+        "vector_blake3": "c9e8f6791f642e4c58da2bf4f0fa6da6c3b0085d999557f957b859dd19feb8b4"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "out_hex": "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+          "rc": 0,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "input": {
+          "aad_hex": "50515253c0c1c2c3c4c5c6c7",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e",
+          "nonce_hex": "070000004041424344454647",
+          "op": 1
+        },
+        "name": "rfc8439_2_8_2_aead_seal",
+        "vector_blake3": "30ab56e6b223f8054d72f01b6b908a1eb21a37ff25faa26cc1243152259c564f"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "out_hex": "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e",
+          "rc": 0,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "input": {
+          "aad_hex": "50515253c0c1c2c3c4c5c6c7",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+          "nonce_hex": "070000004041424344454647",
+          "op": 2,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "name": "rfc8439_2_8_2_aead_open_valid",
+        "vector_blake3": "ab5a56bdd39919929ded40597e738c7a1fcaf18cc22ac0770a7b2c02ff504c82"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "rc": -33,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "input": {
+          "aad_hex": "50515253c0c1c2c3c4c5c6c7",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "d21a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+          "nonce_hex": "070000004041424344454647",
+          "op": 2,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "name": "rfc8439_2_8_2_aead_open_tamper_ct",
+        "vector_blake3": "640543b5e44e66e426904e09438eecf679961d7c431390ae49c908fa3497b806"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "rc": -33,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "input": {
+          "aad_hex": "51515253c0c1c2c3c4c5c6c7",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+          "nonce_hex": "070000004041424344454647",
+          "op": 2,
+          "tag_hex": "1ae10b594f09e26a7e902ecbd0600691"
+        },
+        "name": "rfc8439_2_8_2_aead_open_tamper_aad",
+        "vector_blake3": "2289f110cd79651fc147abc9e2e65e237ddc5b3110b1eb97541d19a9d1e3eea6"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "rc": -33,
+          "tag_hex": "1be10b594f09e26a7e902ecbd0600691"
+        },
+        "input": {
+          "aad_hex": "50515253c0c1c2c3c4c5c6c7",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+          "nonce_hex": "070000004041424344454647",
+          "op": 2,
+          "tag_hex": "1be10b594f09e26a7e902ecbd0600691"
+        },
+        "name": "rfc8439_2_8_2_aead_open_tamper_tag",
+        "vector_blake3": "168b043be3e319d557f64b269563851b082b29b4cfb7610fd871dd00b2d68386"
+      },
+      {
+        "expected": {
+          "ok": true,
+          "out_hex": "",
+          "rc": 0,
+          "tag_hex": "a0784d7a4716f3feb4f64e7f4b39bf04"
+        },
+        "input": {
+          "aad_hex": "",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "",
+          "nonce_hex": "070000004041424344454647",
+          "op": 1
+        },
+        "name": "aead_empty_aad_and_empty_pt",
+        "vector_blake3": "6fae875266a2f107780be7ceb0a4297c896b98969f78ee6c8eac9cd9bac35e08"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "",
+          "rc": -1,
+          "tag_hex": ""
+        },
+        "input": {
+          "aad_hex": "",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "",
+          "nonce_hex": "070000004041424344454647",
+          "op": 1,
+          "override_aad_len": 257
+        },
+        "name": "aead_bad_aad_len_over_256",
+        "vector_blake3": "e5f0beb96761c070b8cc57b1b9e2b6f6ae17b5bedc59f6fb2cf01d94755eaf51"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "",
+          "rc": -1,
+          "tag_hex": ""
+        },
+        "input": {
+          "aad_hex": "",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "",
+          "nonce_hex": "070000004041424344454647",
+          "op": 1,
+          "override_msg_len": 897
+        },
+        "name": "aead_bad_msg_len_over_896",
+        "vector_blake3": "3385234c1516078bb28257879e20c9f77e40fc160f2b0f0135b64a0ec7381493"
+      },
+      {
+        "expected": {
+          "ok": false,
+          "out_hex": "",
+          "rc": -44,
+          "tag_hex": ""
+        },
+        "input": {
+          "aad_hex": "",
+          "key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "kind": "aead",
+          "msg_hex": "",
+          "nonce_hex": "070000004041424344454647",
+          "op": 99
+        },
+        "name": "aead_unknown_op_99",
+        "vector_blake3": "c832e48218f1726cf8f15865433c00212f1fe55dcf18958815ca71e15fe0f5f0"
+      }
+    ],
+    "pod_store_invariant": "ram_only_fixed_512B_ctx_and_2048B_io_zero_pointers",
+    "requirement_blake3": "483ee2524e9626af0baa7b60c8b999d425f89ecbe93f121a84d56d17d829b70f",
+    "requirement_id": "NOBLE-RFC8439-CHACHA20-POLY1305-V1",
+    "requirement_text": "Pure behavioral specification of IETF RFC 8439 ChaCha20 (20-round block & XOR keystream), Poly1305 (130-bit prime 2^130 - 5 with r-clamping & constant-time 16-byte tag verification), and AEAD_CHACHA20_POLY1305 seal/open with fail-closed zeroing of output plaintext on authentication failure. Target-, ISA-, and candidate-SSA-agnostic at Layers 1-2; x86_64-sysv-pvh ABI bound strictly at Layer 3.",
+    "reviewer_signoff": {
+      "note": "4-layer BLAKE3 identity decoupled from candidate .nssa and target machine bytes.",
+      "role": "spec_front_gate_rfc8439",
+      "spec_impl_separation_enforced": true,
+      "status": "frozen_behavioral_spec"
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "rfc8439_2_3_2_chacha20_block",
+        "ok": true,
+        "rc": 64
+      },
+      {
+        "name": "rfc8439_2_4_2_chacha20_xor",
+        "ok": true,
+        "rc": 114
+      },
+      {
+        "name": "rfc8439_2_5_2_poly1305_mac",
+        "ok": true,
+        "rc": 16
+      },
+      {
+        "name": "rfc8439_2_8_2_aead_seal",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "rfc8439_2_8_2_aead_open_valid",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "rfc8439_2_8_2_aead_open_tamper_ct",
+        "ok": false,
+        "rc": -33
+      },
+      {
+        "name": "rfc8439_2_8_2_aead_open_tamper_aad",
+        "ok": false,
+        "rc": -33
+      },
+      {
+        "name": "rfc8439_2_8_2_aead_open_tamper_tag",
+        "ok": false,
+        "rc": -33
+      },
+      {
+        "name": "aead_empty_aad_and_empty_pt",
+        "ok": true,
+        "rc": 0
+      },
+      {
+        "name": "aead_bad_aad_len_over_256",
+        "ok": false,
+        "rc": -1
+      },
+      {
+        "name": "aead_bad_msg_len_over_896",
+        "ok": false,
+        "rc": -1
+      },
+      {
+        "name": "aead_unknown_op_99",
+        "ok": false,
+        "rc": -44
+      }
+    ],
+    "schema": "noble-spec-dossier/v1",
+    "title": "RFC 8439 ChaCha20-Poly1305 AEAD Behavioral Contract (rfc8439_aead_exec)",
+    "dossier_blake3": "2697eaf205c31aa1b5172b3e4968484915f5e21d9b1a78df542d2888914d8ef5"
+  }
+}

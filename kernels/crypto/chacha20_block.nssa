@@ -1,0 +1,236 @@
+// RFC 8439 ChaCha20 Block Function (§2.3.2) & Keystream XOR Encryption/Decryption (§2.4.2).
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` /
+// `compile-store-world-regalloc` (zero Clang/LLVM) and verified in `NobleRfc8439Sem.lean`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn rfc8439_chacha20_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64
+//   %ctx : writable 256 B
+//     [0..32)    256-bit key (8 x u32 LE)
+//     [32..44)   96-bit nonce (3 x u32 LE)
+//     [44..48)   u32 LE initial block counter
+//     [48..64)   reserved
+//     [64..128)  working state (16 x u32 LE)
+//     [128..192) initial state (16 x u32 LE)
+//     [192..256) serialized 64-byte keystream block
+//   %io  : writable 2048 B
+//     op 1 (BLOCK): writes 64-byte block to %io[0..64), returns 64.
+//     op 2 (XOR):   reads %io[0..%len), XORs with keystream, writes %io[1024..1024+%len),
+//                   requires %len <= 1024, returns %len (or -1 on bad len).
+//   Unknown %op returns -44.
+@pre writable_const 0 256
+@pre writable_const 1 2048
+fn rfc8439_chacha20_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c25 = const 25
+  %c28 = const 28
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c52 = const 52
+  %c56 = const 56
+  %c60 = const 60
+  %c63 = const 63
+  %c64 = const 64
+  %c128 = const 128
+  %c192 = const 192
+  %c1024 = const 1024
+  %m1023 = const 1023
+  %m32 = const 0xffffffff
+
+  // RFC 8439 §2.3 constants: "expand 32-byte k" in little-endian u32 words.
+  %k_exp0 = const 0x61707865
+  %k_exp1 = const 0x3320646e
+  %k_exp2 = const 0x79622d32
+  %k_exp3 = const 0x6b206574
+
+  %p_st = i64.add %ctx, %c64
+  %p_init = i64.add %ctx, %c128
+  %p_ks = i64.add %ctx, %c192
+  %p_io_out = i64.add %io, %c1024
+
+  let mut %rc = -44
+  let mut %n_blocks = 0
+  let mut %eff_len = 0
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, %c2
+
+  if %is_op1 {
+    %n_blocks = copy %c1
+    %rc = copy %c64
+  } else {
+    if %is_op2 {
+      %len_ok = i64.ule %len, %c1024
+      if %len_ok {
+        %eff_len = copy %len
+        %lp63 = i64.add %len, %c63
+        %n_blocks = i64.shr %lp63, %c6
+        %rc = copy %len
+      } else {
+        %rc = const -1
+      }
+    } else {
+    }
+  }
+
+  %init_ctr = buf.load.u32 %ctx, %c44
+  %n0 = buf.load.u32 %ctx, %c32
+  %n1 = buf.load.u32 %ctx, %c36
+  %n2 = buf.load.u32 %ctx, %c40
+
+  for %blk in 0..%n_blocks {
+    // Load initial state into %p_init[0..64) and %p_st[0..64).
+    buf.store.u32 %p_init, %c0, %k_exp0
+    buf.store.u32 %p_init, %c4, %k_exp1
+    buf.store.u32 %p_init, %c8, %k_exp2
+    buf.store.u32 %p_init, %c12, %k_exp3
+
+    for %ki in 0..%c8 {
+      %ko = i64.shl %ki, %c2
+      %kom = i64.and %ko, %c28
+      %kw = buf.load.u32 %ctx, %kom
+      %dst_off = i64.add %kom, %c16
+      %dst_m = i64.and %dst_off, %c60
+      buf.store.u32 %p_init, %dst_m, %kw
+    }
+
+    %ctr_raw = i64.add %init_ctr, %blk
+    %ctr = i64.and %ctr_raw, %m32
+    buf.store.u32 %p_init, %c48, %ctr
+    buf.store.u32 %p_init, %c52, %n0
+    buf.store.u32 %p_init, %c56, %n1
+    buf.store.u32 %p_init, %c60, %n2
+
+    for %wi in 0..%c16 {
+      %wo = i64.shl %wi, %c2
+      %wom = i64.and %wo, %c60
+      %wv = buf.load.u32 %p_init, %wom
+      buf.store.u32 %p_st, %wom, %wv
+    }
+
+    // 20 rounds = 10 double rounds (even %half: column, odd %half: diagonal).
+    for %half in 0..%c20 {
+      %diag = i64.and %half, %c1
+      %diag2 = i64.shl %diag, %c1
+      %diag3 = i64.add %diag, %diag2
+
+      for %col in 0..%c4 {
+        %c1_idx = i64.add %col, %diag
+        %c1_m = i64.and %c1_idx, %c3
+        %r1 = i64.add %c4, %c1_m
+
+        %c2_idx = i64.add %col, %diag2
+        %c2_m = i64.and %c2_idx, %c3
+        %r2 = i64.add %c8, %c2_m
+
+        %c3_idx = i64.add %col, %diag3
+        %c3_m = i64.and %c3_idx, %c3
+        %r3 = i64.add %c12, %c3_m
+
+        %o0_raw = i64.shl %col, %c2
+        %o0 = i64.and %o0_raw, %c60
+        %o1_raw = i64.shl %r1, %c2
+        %o1 = i64.and %o1_raw, %c60
+        %o2_raw = i64.shl %r2, %c2
+        %o2 = i64.and %o2_raw, %c60
+        %o3_raw = i64.shl %r3, %c2
+        %o3 = i64.and %o3_raw, %c60
+
+        let mut %a = buf.load.u32 %p_st, %o0
+        let mut %b = buf.load.u32 %p_st, %o1
+        let mut %c = buf.load.u32 %p_st, %o2
+        let mut %d = buf.load.u32 %p_st, %o3
+
+        // Quarter-round step 1: a += b; d ^= a; d <<<= 16
+        %a1 = i64.add %a, %b
+        %a = i64.and %a1, %m32
+        %d1 = i64.xor %d, %a
+        %dl1 = i64.shl %d1, %c16
+        %dl1m = i64.and %dl1, %m32
+        %dr1 = i64.shr %d1, %c16
+        %d = i64.or %dl1m, %dr1
+
+        // Quarter-round step 2: c += d; b ^= c; b <<<= 12
+        %c_1 = i64.add %c, %d
+        %c = i64.and %c_1, %m32
+        %b1 = i64.xor %b, %c
+        %bl1 = i64.shl %b1, %c12
+        %bl1m = i64.and %bl1, %m32
+        %br1 = i64.shr %b1, %c20
+        %b = i64.or %bl1m, %br1
+
+        // Quarter-round step 3: a += b; d ^= a; d <<<= 8
+        %a2 = i64.add %a, %b
+        %a = i64.and %a2, %m32
+        %d2 = i64.xor %d, %a
+        %dl2 = i64.shl %d2, %c8
+        %dl2m = i64.and %dl2, %m32
+        %dr2 = i64.shr %d2, %c24
+        %d = i64.or %dl2m, %dr2
+
+        // Quarter-round step 4: c += d; b ^= c; b <<<= 7
+        %c_2 = i64.add %c, %d
+        %c = i64.and %c_2, %m32
+        %b2 = i64.xor %b, %c
+        %bl2 = i64.shl %b2, %c7
+        %bl2m = i64.and %bl2, %m32
+        %br2 = i64.shr %b2, %c25
+        %b = i64.or %bl2m, %br2
+
+        buf.store.u32 %p_st, %o0, %a
+        buf.store.u32 %p_st, %o1, %b
+        buf.store.u32 %p_st, %o2, %c
+        buf.store.u32 %p_st, %o3, %d
+      }
+    }
+
+    // Add initial state modulo 2^32 and serialize to %p_ks[0..64).
+    for %fi in 0..%c16 {
+      %fo = i64.shl %fi, %c2
+      %fom = i64.and %fo, %c60
+      %sw = buf.load.u32 %p_st, %fom
+      %iw = buf.load.u32 %p_init, %fom
+      %sum = i64.add %sw, %iw
+      %out_w = i64.and %sum, %m32
+      buf.store.u32 %p_ks, %fom, %out_w
+      if %is_op1 {
+        buf.store.u32 %io, %fom, %out_w
+      } else {
+      }
+    }
+
+    // For op 2 (XOR): XOR up to 64 bytes into %io[1024 + pos].
+    if %is_op2 {
+      %blk_base = i64.shl %blk, %c6
+      for %j in 0..%c64 {
+        %pos = i64.add %blk_base, %j
+        %in_bounds = i64.ult %pos, %eff_len
+        if %in_bounds {
+          %pos_m = i64.and %pos, %m1023
+          %jm = i64.and %j, %c63
+          %kb = buf.load.u8 %p_ks, %jm
+          %ib = buf.load.u8 %io, %pos_m
+          %ob = i64.xor %ib, %kb
+          buf.store.u8 %p_io_out, %pos_m, %ob
+        } else {
+        }
+      }
+    } else {
+    }
+  }
+
+  ret %rc
+}

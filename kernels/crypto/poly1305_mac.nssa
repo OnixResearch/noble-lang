@@ -1,0 +1,323 @@
+// RFC 8439 Poly1305 130-bit MAC (§2.5) with r-clamping & constant-time 16-byte verify.
+//
+// Uses exact 5 x 26-bit limb arithmetic modulo (2^130 - 5) in pure 64-bit unsigned integer
+// arithmetic (zero 128-bit multiplies, zero overflow, zero secret-dependent branches).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn rfc8439_poly1305_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64
+//   %ctx : writable 128 B
+//     [0..32)   256-bit one-time key (r[0..16), s[16..32))
+//     [32..48)  16-byte output tag (op 1) or expected tag (op 2)
+//     [48..80)  32-byte scratch (17-byte padded message block)
+//     [80..128) reserved
+//   %io  : writable 1024 B
+//     [0..%len) message bytes (%len <= 1024)
+//   %op  : 1 = MAC (writes 16-byte tag to %ctx[32..48), returns 16)
+//          2 = VERIFY (constant-time compare vs %ctx[32..48), returns 0 on match, -33 on mismatch)
+//   Returns -1 if %len > 1024, -44 on unknown %op.
+@pre writable_const 0 128
+@pre writable_const 1 1024
+fn rfc8439_poly1305_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c12 = const 12
+  %c14 = const 14
+  %c15 = const 15
+  %c16 = const 16
+  %c24 = const 24
+  %c26 = const 26
+  %c31 = const 31
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c52 = const 52
+  %c1024 = const 1024
+  %m1023 = const 1023
+  %m26 = const 0x3ffffff
+  %all_ones = const 0xffffffffffffffff
+
+  // RFC 8439 §2.5 r-clamping masks (little-endian 64-bit words):
+  // bytes 3,7,11,15 &= 0x0f; bytes 4,8,12 &= 0xfc.
+  %r_mask_lo = const 0x0ffffffc0fffffff
+  %r_mask_hi = const 0x0ffffffc0ffffffc
+
+  %p_tag = i64.add %ctx, %c32
+  %p_blk = i64.add %ctx, %c48
+
+  let mut %rc = -44
+  let mut %run = 0
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, %c2
+  %op_ok = i64.or %is_op1, %is_op2
+
+  if %op_ok {
+    %len_ok = i64.ule %len, %c1024
+    if %len_ok {
+      %run = copy %c1
+    } else {
+      %rc = const -1
+    }
+  } else {
+  }
+
+  if %run {
+    // Load and clamp r = key[0..16), split into 5 x 26-bit limbs.
+    %r_raw_lo = buf.load.u64 %ctx, %c0
+    %r_raw_hi = buf.load.u64 %ctx, %c8
+    %r_lo = i64.and %r_raw_lo, %r_mask_lo
+    %r_hi = i64.and %r_raw_hi, %r_mask_hi
+
+    %r0 = i64.and %r_lo, %m26
+    %r1_s = i64.shr %r_lo, %c26
+    %r1 = i64.and %r1_s, %m26
+    %r2_a = i64.shr %r_lo, %c52
+    %r2_b = i64.shl %r_hi, %c12
+    %r2_c = i64.or %r2_a, %r2_b
+    %r2 = i64.and %r2_c, %m26
+    %r3_s = i64.shr %r_hi, %c14
+    %r3 = i64.and %r3_s, %m26
+    %r4 = i64.shr %r_hi, %c40
+
+    %s1 = i64.mul %r1, %c5
+    %s2 = i64.mul %r2, %c5
+    %s3 = i64.mul %r3, %c5
+    %s4 = i64.mul %r4, %c5
+
+    let mut %h0 = 0
+    let mut %h1 = 0
+    let mut %h2 = 0
+    let mut %h3 = 0
+    let mut %h4 = 0
+
+    // Number of 16-byte blocks: ceil(len / 16) = (len + 15) >> 4.
+    %lp15 = i64.add %len, %c15
+    %n_blocks = i64.shr %lp15, %c4
+
+    for %bi in 0..%n_blocks {
+      // Zero scratch 32-byte block area.
+      buf.store.u64 %p_blk, %c0, %c0
+      buf.store.u64 %p_blk, %c8, %c0
+      buf.store.u64 %p_blk, %c16, %c0
+
+      %blk_base = i64.shl %bi, %c4
+      %rem = i64.sub %len, %blk_base
+      let mut %blen = copy %c16
+      %is_partial = i64.ult %rem, %c16
+      if %is_partial {
+        %blen = copy %rem
+      } else {
+      }
+
+      for %j in 0..%blen {
+        %jm = i64.and %j, %c15
+        %src_pos = i64.add %blk_base, %jm
+        %src_m = i64.and %src_pos, %m1023
+        %mb = buf.load.u8 %io, %src_m
+        buf.store.u8 %p_blk, %jm, %mb
+      }
+
+      // Append 0x01 hibit byte at %p_blk[blen] (blen <= 16 < 32).
+      %blen_m = i64.and %blen, %c31
+      buf.store.u8 %p_blk, %blen_m, %c1
+
+      %b_lo = buf.load.u64 %p_blk, %c0
+      %b_hi = buf.load.u64 %p_blk, %c8
+      %b_top = buf.load.u8 %p_blk, %c16
+
+      // Add block limbs to accumulator h.
+      %b0 = i64.and %b_lo, %m26
+      %b1_s = i64.shr %b_lo, %c26
+      %b1 = i64.and %b1_s, %m26
+      %b2_a = i64.shr %b_lo, %c52
+      %b2_b = i64.shl %b_hi, %c12
+      %b2_c = i64.or %b2_a, %b2_b
+      %b2 = i64.and %b2_c, %m26
+      %b3_s = i64.shr %b_hi, %c14
+      %b3 = i64.and %b3_s, %m26
+      %b4_a = i64.shr %b_hi, %c40
+      %b4_b = i64.shl %b_top, %c24
+      %b4 = i64.or %b4_a, %b4_b
+
+      %h0 = i64.add %h0, %b0
+      %h1 = i64.add %h1, %b1
+      %h2 = i64.add %h2, %b2
+      %h3 = i64.add %h3, %b3
+      %h4 = i64.add %h4, %b4
+
+      // Schoolbook multiply h * r mod (2^130 - 5) in 64-bit unsigned.
+      %p00 = i64.mul %h0, %r0
+      %p01 = i64.mul %h1, %s4
+      %p02 = i64.mul %h2, %s3
+      %p03 = i64.mul %h3, %s2
+      %p04 = i64.mul %h4, %s1
+      %d0_a = i64.add %p00, %p01
+      %d0_b = i64.add %p02, %p03
+      %d0_c = i64.add %d0_a, %d0_b
+      %d0 = i64.add %d0_c, %p04
+
+      %p10 = i64.mul %h0, %r1
+      %p11 = i64.mul %h1, %r0
+      %p12 = i64.mul %h2, %s4
+      %p13 = i64.mul %h3, %s3
+      %p14 = i64.mul %h4, %s2
+      %d1_a = i64.add %p10, %p11
+      %d1_b = i64.add %p12, %p13
+      %d1_c = i64.add %d1_a, %d1_b
+      %d1_0 = i64.add %d1_c, %p14
+
+      %p20 = i64.mul %h0, %r2
+      %p21 = i64.mul %h1, %r1
+      %p22 = i64.mul %h2, %r0
+      %p23 = i64.mul %h3, %s4
+      %p24 = i64.mul %h4, %s3
+      %d2_a = i64.add %p20, %p21
+      %d2_b = i64.add %p22, %p23
+      %d2_c = i64.add %d2_a, %d2_b
+      %d2_0 = i64.add %d2_c, %p24
+
+      %p30 = i64.mul %h0, %r3
+      %p31 = i64.mul %h1, %r2
+      %p32 = i64.mul %h2, %r1
+      %p33 = i64.mul %h3, %r0
+      %p34 = i64.mul %h4, %s4
+      %d3_a = i64.add %p30, %p31
+      %d3_b = i64.add %p32, %p33
+      %d3_c = i64.add %d3_a, %d3_b
+      %d3_0 = i64.add %d3_c, %p34
+
+      %p40 = i64.mul %h0, %r4
+      %p41 = i64.mul %h1, %r3
+      %p42 = i64.mul %h2, %r2
+      %p43 = i64.mul %h3, %r1
+      %p44 = i64.mul %h4, %r0
+      %d4_a = i64.add %p40, %p41
+      %d4_b = i64.add %p42, %p43
+      %d4_c = i64.add %d4_a, %d4_b
+      %d4_0 = i64.add %d4_c, %p44
+
+      // Partial carry propagation.
+      %c_0 = i64.shr %d0, %c26
+      %h0 = i64.and %d0, %m26
+      %d1 = i64.add %d1_0, %c_0
+      %c_1 = i64.shr %d1, %c26
+      %h1 = i64.and %d1, %m26
+      %d2 = i64.add %d2_0, %c_1
+      %c_2 = i64.shr %d2, %c26
+      %h2 = i64.and %d2, %m26
+      %d3 = i64.add %d3_0, %c_2
+      %c_3 = i64.shr %d3, %c26
+      %h3 = i64.and %d3, %m26
+      %d4 = i64.add %d4_0, %c_3
+      %c_4 = i64.shr %d4, %c26
+      %h4 = i64.and %d4, %m26
+      %c4_5 = i64.mul %c_4, %c5
+      %h0_2 = i64.add %h0, %c4_5
+      %c_0b = i64.shr %h0_2, %c26
+      %h0 = i64.and %h0_2, %m26
+      %h1 = i64.add %h1, %c_0b
+    }
+
+    // Final full carry propagation + constant-time reduction mod (2^130 - 5).
+    %fc1 = i64.shr %h1, %c26
+    %h1 = i64.and %h1, %m26
+    %h2 = i64.add %h2, %fc1
+    %fc2 = i64.shr %h2, %c26
+    %h2 = i64.and %h2, %m26
+    %h3 = i64.add %h3, %fc2
+    %fc3 = i64.shr %h3, %c26
+    %h3 = i64.and %h3, %m26
+    %h4 = i64.add %h4, %fc3
+    %fc4 = i64.shr %h4, %c26
+    %h4 = i64.and %h4, %m26
+    %fc4_5 = i64.mul %fc4, %c5
+    %h0 = i64.add %h0, %fc4_5
+    %fc0 = i64.shr %h0, %c26
+    %h0 = i64.and %h0, %m26
+    %h1 = i64.add %h1, %fc0
+
+    // Compute g = h + 5 - 2^130 and constant-time select.
+    %g0_r = i64.add %h0, %c5
+    %gc0 = i64.shr %g0_r, %c26
+    %g0 = i64.and %g0_r, %m26
+    %g1_r = i64.add %h1, %gc0
+    %gc1 = i64.shr %g1_r, %c26
+    %g1 = i64.and %g1_r, %m26
+    %g2_r = i64.add %h2, %gc1
+    %gc2 = i64.shr %g2_r, %c26
+    %g2 = i64.and %g2_r, %m26
+    %g3_r = i64.add %h3, %gc2
+    %gc3 = i64.shr %g3_r, %c26
+    %g3 = i64.and %g3_r, %m26
+    %g4_r = i64.add %h4, %gc3
+    %use_g = i64.shr %g4_r, %c26
+    %g4 = i64.and %g4_r, %m26
+
+    %mask = i64.sub %c0, %use_g
+    %nmask = i64.xor %mask, %all_ones
+
+    %fh0_a = i64.and %h0, %nmask
+    %fh0_b = i64.and %g0, %mask
+    %fh0 = i64.or %fh0_a, %fh0_b
+
+    %fh1_a = i64.and %h1, %nmask
+    %fh1_b = i64.and %g1, %mask
+    %fh1 = i64.or %fh1_a, %fh1_b
+
+    %fh2_a = i64.and %h2, %nmask
+    %fh2_b = i64.and %g2, %mask
+    %fh2 = i64.or %fh2_a, %fh2_b
+
+    %fh3_a = i64.and %h3, %nmask
+    %fh3_b = i64.and %g3, %mask
+    %fh3 = i64.or %fh3_a, %fh3_b
+
+    %fh4_a = i64.and %h4, %nmask
+    %fh4_b = i64.and %g4, %mask
+    %fh4 = i64.or %fh4_a, %fh4_b
+
+    // Pack reduced h into (t_lo, t_hi) and add s = key[16..32) mod 2^128.
+    %t_lo_a = i64.shl %fh1, %c26
+    %t_lo_b = i64.shl %fh2, %c52
+    %t_lo_c = i64.or %fh0, %t_lo_a
+    %t_lo = i64.or %t_lo_c, %t_lo_b
+
+    %t_hi_a = i64.shr %fh2, %c12
+    %t_hi_b = i64.shl %fh3, %c14
+    %t_hi_c = i64.shl %fh4, %c40
+    %t_hi_d = i64.or %t_hi_a, %t_hi_b
+    %t_hi = i64.or %t_hi_d, %t_hi_c
+
+    %s_lo = buf.load.u64 %ctx, %c16
+    %s_hi = buf.load.u64 %ctx, %c24
+
+    %out_lo = i64.add %t_lo, %s_lo
+    %carry_lo = i64.ult %out_lo, %t_lo
+    %out_hi_a = i64.add %t_hi, %s_hi
+    %out_hi = i64.add %out_hi_a, %carry_lo
+
+    if %is_op1 {
+      buf.store.u64 %p_tag, %c0, %out_lo
+      buf.store.u64 %p_tag, %c8, %out_hi
+      %rc = copy %c16
+    } else {
+      // Constant-time 128-bit tag verification.
+      %exp_lo = buf.load.u64 %p_tag, %c0
+      %exp_hi = buf.load.u64 %p_tag, %c8
+      %x_lo = i64.xor %out_lo, %exp_lo
+      %x_hi = i64.xor %out_hi, %exp_hi
+      %diff = i64.or %x_lo, %x_hi
+      if %diff {
+        %rc = const -33
+      } else {
+        %rc = copy %c0
+      }
+    }
+  } else {
+  }
+
+  ret %rc
+}

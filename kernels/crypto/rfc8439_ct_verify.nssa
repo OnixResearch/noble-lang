@@ -1,0 +1,43 @@
+// RFC 8439 Constant-Time 128-Bit Poly1305 Tag Verification & Fail-Closed Output Gate.
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` and certified
+// bit-for-bit down to exact loader-view machine bytes in `NobleRfc8439Sem.lean` via
+// `X86_64StoreWorldSem.validateStoreWorldLinked_sound` and `checkStoreWorldSafe_sound`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn rfc8439_ct_verify_exec(buf.u8 %tags, buf.u8 %out, %op: i64, %arg: i64) -> i64
+//   %tags : writable 64 B
+//     [0..16)  computed 128-bit Poly1305 tag (lo: u64 LE, hi: u64 LE)
+//     [16..32) expected 128-bit Poly1305 tag (lo: u64 LE, hi: u64 LE)
+//   %out  : writable 64 B
+//     [0..16)  plaintext output block (preserved on tag match; zeroed on tag mismatch)
+//   Returns:
+//      0  when computed[0..16) == expected[0..16)
+//    -33  when tags differ (fail-closed: zeroes %out[0..16))
+@pre writable_const 0 64
+@pre writable_const 1 64
+fn rfc8439_ct_verify_exec(buf.u8 %tags, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+
+  %comp_lo = buf.load.u64 %tags, %c0
+  %comp_hi = buf.load.u64 %tags, %c8
+  %exp_lo = buf.load.u64 %tags, %c16
+  %exp_hi = buf.load.u64 %tags, %c24
+
+  %x_lo = i64.xor %comp_lo, %exp_lo
+  %x_hi = i64.xor %comp_hi, %exp_hi
+  %diff = i64.or %x_lo, %x_hi
+
+  let mut %rc = 0
+  if %diff {
+    buf.store.u64 %out, %c0, %c0
+    buf.store.u64 %out, %c8, %c0
+    %rc = const -33
+  } else {
+  }
+
+  ret %rc
+}
