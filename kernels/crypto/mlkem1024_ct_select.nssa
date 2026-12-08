@@ -38,33 +38,36 @@ fn mlkem1024_ct_select_exec(buf.u8 %keys, buf.u8 %out, %ct_eq: i64, %arg: i64) -
   %is_eq = i64.eq %ct_eq, %c0
   %mask = i64.sub %c0, %is_eq
 
-  // Word 0: out[0..8) = rej0 ^ ((real0 ^ rej0) & mask)
+  // Load all 8 input u64 words (K' and K_bar) BEFORE any store to %out so the
+  // selector is 100% aliasing-safe even if %out overlaps %keys (e.g. out = keys + 8).
   %real0 = buf.load.u64 %keys, %c0
+  %real1 = buf.load.u64 %keys, %c8
+  %real2 = buf.load.u64 %keys, %c16
+  %real3 = buf.load.u64 %keys, %c24
   %rej0 = buf.load.u64 %keys, %c32
+  %rej1 = buf.load.u64 %keys, %c40
+  %rej2 = buf.load.u64 %keys, %c48
+  %rej3 = buf.load.u64 %keys, %c56
+
+  // Word 0: out[0..8) = rej0 ^ ((real0 ^ rej0) & mask)
   %d0 = i64.xor %real0, %rej0
   %m0 = i64.and %d0, %mask
   %o0 = i64.xor %rej0, %m0
   buf.store.u64 %out, %c0, %o0
 
   // Word 1: out[8..16) = rej1 ^ ((real1 ^ rej1) & mask)
-  %real1 = buf.load.u64 %keys, %c8
-  %rej1 = buf.load.u64 %keys, %c40
   %d1 = i64.xor %real1, %rej1
   %m1 = i64.and %d1, %mask
   %o1 = i64.xor %rej1, %m1
   buf.store.u64 %out, %c8, %o1
 
   // Word 2: out[16..24) = rej2 ^ ((real2 ^ rej2) & mask)
-  %real2 = buf.load.u64 %keys, %c16
-  %rej2 = buf.load.u64 %keys, %c48
   %d2 = i64.xor %real2, %rej2
   %m2 = i64.and %d2, %mask
   %o2 = i64.xor %rej2, %m2
   buf.store.u64 %out, %c16, %o2
 
   // Word 3: out[24..32) = rej3 ^ ((real3 ^ rej3) & mask)
-  %real3 = buf.load.u64 %keys, %c24
-  %rej3 = buf.load.u64 %keys, %c56
   %d3 = i64.xor %real3, %rej3
   %m3 = i64.and %d3, %mask
   %o3 = i64.xor %rej3, %m3

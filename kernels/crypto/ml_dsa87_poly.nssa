@@ -194,12 +194,16 @@ fn ml_dsa87_poly_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
 
   // Op 6: UseHint (FIPS 204 Algorithm 40)
   //   r in io[0..1024), h in io[2048..3072) -> r1' in io[1024..2048)
+  //   Rejects any hint bit h[i] > 1 fail-closed (-55) and scrubs r1' to 0.
   if %is_op6 {
+    let mut %bad_h6 = 0
     for %i6 in 0..%c256 {
       %bo6_raw = i64.shl %i6, %c2
       %bo6 = i64.and %bo6_raw, %m1023
       %r6 = buf.load.u32 %io, %bo6
       %h6_raw = buf.load.u32 %p_c, %bo6
+      %h6_gt1 = i64.ugt %h6_raw, %c1
+      %bad_h6 = i64.or %bad_h6, %h6_gt1
       %h6 = i64.and %h6_raw, %c1
 
       // (r1, r0) = Decompose(r6)
@@ -224,7 +228,16 @@ fn ml_dsa87_poly_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
       %r1_out6 = i64.and %r1_sum, %c15
       buf.store.u32 %p_b, %bo6, %r1_out6
     }
-    %rc = copy %c0
+    if %bad_h6 {
+      for %s6 in 0..%c256 {
+        %s6_raw = i64.shl %s6, %c2
+        %s6_off = i64.and %s6_raw, %m1023
+        buf.store.u32 %p_b, %s6_off, %c0
+      }
+      %rc = const -55
+    } else {
+      %rc = copy %c0
+    }
   } else {
   }
 
@@ -254,10 +267,14 @@ fn ml_dsa87_poly_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
       %sel_m = i64.and %diff_m, %mask_m
       %max_norm = i64.xor %max_norm, %sel_m
     }
-    buf.store.u32 %p_b, %c0, %max_norm
     %norm_ok = i64.ult %max_norm, %norm_bound
     %coeff_ok = i64.eq %bad_coeff, %c0
     %ok7 = i64.and %norm_ok, %coeff_ok
+    if %coeff_ok {
+      buf.store.u32 %p_b, %c0, %max_norm
+    } else {
+      buf.store.u32 %p_b, %c0, %q
+    }
     if %ok7 {
       %rc = copy %c0
     } else {
