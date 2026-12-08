@@ -38,8 +38,11 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/src/release/spec_manifest.rs \
   crates/noble-pcc-core/src/ \
   crates/noble-ssa/src/block_params.rs \
+  crates/noble-ssa/src/sw_merkle_bridge.rs \
+  crates/noble-embed/src/ \
   crates/noble-lower/src/bp_o1_dispatch.rs \
   crates/noble-lower/src/store_world_regalloc.rs \
+  crates/noble-lower/src/store_world_superopt.rs \
   crates/noble-lower/src/bin/noble-multi-isa.rs \
   2>/dev/null; then
   fail "Found forbidden #[allow(...)] attribute in hardened TCB/compiler Rust modules"
@@ -49,7 +52,7 @@ fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
 MISSING_FORBID=0
-for f in crates/noble-pcc/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-core/src/lib.rs; do
+for f in crates/noble-pcc/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs; do
   if [ -f "$f" ] && ! grep -q '#!\[forbid(unsafe_code)\]' "$f"; then
     echo "  missing #![forbid(unsafe_code)] in $f" >&2
     MISSING_FORBID=1
@@ -68,7 +71,7 @@ import glob, re, sys
 hits = []
 witness_re = re.compile(
     r'#\[derive\(([^)]*Deserialize[^)]*)\)\]\s*(?:#\[[^\]]+\]\s*)*pub\s+(?:struct|enum)\s+'
-    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf|R5BootAudit|SpecProfileManifest|LmsDossierApproval|LmsReceiptSignature|LmsSignature)[A-Za-z0-9_]*|Release(?:Receipt|Evidence)|FormatValidatedUnreplayed|LoaderImage|RxRange|Admitted(?:Entry|DispatchEntry|OsImage)|ReplayedKernelClaim|BridgeAuditWitness|ComposedNvmeBridgeReceipt|RatchetVerdict|CertifiedRootGraph|CheckedOsNode|SwImportId)'
+    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf|R5BootAudit|SpecProfileManifest|LmsDossierApproval|LmsReceiptSignature|LmsSignature|ContractBinding|PccAdmission)[A-Za-z0-9_]*|Release(?:Receipt|Evidence)|FormatValidatedUnreplayed|LoaderImage|RxRange|Admitted(?:Entry|DispatchEntry|OsImage)|ReplayedKernelClaim|BridgeAuditWitness|ComposedNvmeBridgeReceipt|RatchetVerdict|CertifiedRootGraph|CheckedOsNode|SwImportId)'
 )
 paths = sorted(glob.glob("crates/*/src/**/*.rs", recursive=True))
 if not paths:
@@ -140,6 +143,9 @@ required_files = [
     "verification/gpu-lower/proofs/NoblePqcLmsSem.lean",
     "verification/gpu-lower/proofs/NobleMlKem1024Sem.lean",
     "verification/gpu-lower/proofs/NobleMlDsa87Sem.lean",
+    "verification/gpu-lower/proofs/NobleOptionBTactics.lean",
+    "verification/gpu-lower/proofs/NobleRfc8439LoopByteProof.lean",
+    "verification/gpu-lower/proofs/X86_64RegAllocSuperoptSem.lean",
 ]
 hits = []
 for lf in required_files:
@@ -186,8 +192,8 @@ else
 fi
 
 # 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
-#     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing; baseline = 111,175 prod LOC)
-PCC_LOC_CEILING=112500
+#     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing; baseline = 112,171 prod LOC)
+PCC_LOC_CEILING=112171
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys

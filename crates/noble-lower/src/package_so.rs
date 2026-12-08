@@ -3532,15 +3532,10 @@ int main(int argc, char **argv) {
                 if !is_ws {
                     let mut parse_val = false;
                     match expect {
-                        0 => {
-                            if ch == b'{' {
-                                stack[0] = 1;
-                                depth = 1;
-                                expect = 1;
-                            } else {
-                                err = -2;
-                                err_off = i as u64;
-                            }
+                        0 if ch == b'{' => {
+                            stack[0] = 1;
+                            depth = 1;
+                            expect = 1;
                         }
                         1 => {
                             if ch == b'}' {
@@ -3554,22 +3549,12 @@ int main(int argc, char **argv) {
                                 err_off = i as u64;
                             }
                         }
-                        2 => {
-                            if ch == b'"' {
-                                start_str = true;
-                                str_role = if depth == 1 { 1 } else { 2 };
-                            } else {
-                                err = -2;
-                                err_off = i as u64;
-                            }
+                        2 if ch == b'"' => {
+                            start_str = true;
+                            str_role = if depth == 1 { 1 } else { 2 };
                         }
-                        3 => {
-                            if ch == b':' {
-                                expect = 4;
-                            } else {
-                                err = -2;
-                                err_off = i as u64;
-                            }
+                        3 if ch == b':' => {
+                            expect = 4;
                         }
                         4 => parse_val = true,
                         5 => {

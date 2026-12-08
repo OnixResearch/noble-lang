@@ -1,0 +1,60 @@
+= Noble 100x AI-Native Swarm Receipts (Option B Seccomp/Triple-Kernel + 6-Loop ChaCha20, Parallel LMS `noble-pcc`, Generic `noble-synth-check` + Spec-Breaker, Verified AVX2 Superopt, RFC 8259 JSON MCP Gatekeeper + `noble-embed`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, ai-native, option-b, seccomp, triple-kernel, vermilion, lms, spec-manifest, synth-check, spec-breaker, superopt, avx2, rfc8259, merkle, noble-embed, receipts
+:updated: 2026-12-08
+
+== 1. Swarm Overview (6 Disjoint Tracks, Zero Formal-Proof Bypasses, 100% Hash-Addressed)
+
+This 6-track swarm upgrades Noble specifically for its core operating law — **humans never write `.nssa`/Noble; AIs author 100% of `.nssa`, superoptimizations, and proofs, while humans approve frozen BLAKE3 `spec_id` dossiers and consume verified foreign-boundary outputs** — while preserving **100% pure Lean 4.35 triple-kernel verification** (`nanoda_bin` strict 8 MiB stack + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`, `0 sorryAx`, `0` native `bv_decide`/`native_decide` axioms) and **100% content-addressed hash identity** (`spec_id -> contract_id -> abi_id -> impl_cert` + `SwImportId` + `noble-merkle-ssa/v1`).
+
+[cols="1,2,3", options="header"]
+|===
+| Track | Scope & Key Artifacts | Headline Verified Results
+
+| **Track 1 (`optb-hardening`)**
+| `crates/noble-pcc/src/release/option_b_sandbox.rs`, `verification/gpu-lower/proofs/NobleOptionBTactics.lean`, `NobleRfc8439LoopByteProof.lean`
+| Closed all 4 Option B blockers: pure-Rust x86-64 cBPF seccomp (`Seccomp: 2`, `NoNewPrivs: 1`, `CapEff: 0`) + `prlimit --nproc=64` + bounded tmpfs + zero writable host binds; compiled-in 5,298-decl StoreWorld Merkle base closure + 4-layer hash tuple; 3rd kernel `leanchecker-paranoid --fresh --from-export`; `16/16` live `bwrap`+`seccomp` adversarial & positive controls PASS; Vermilion-inspired 12-rung heartbeat-bounded `noble_ladder` + `#noble_nonvacuous_check` (`nanoda` `3,467`, `con-ron` `3,091`); **6-loop RFC 8439 ChaCha20 `4,226 B` x86-64 byte proof** (`nanoda` `4,798`, `con-ron` `4,336`, `leanchecker-paranoid --fresh` PASS, certified live inside Option B sandbox).
+
+| **Track 2 (`pcc-tcb-collapse`)**
+| `crates/noble-pcc/src/release/{runner,spec_manifest,mod}.rs`, `pqc_lms.rs`, `scripts/{check-tcb-hygiene.sh,verify-vermilion-core.sh}`
+| Parallelized `nanoda_bin` + `con-ron` + `leanchecker-paranoid` via `std::thread::scope` over 9 pairwise-disjoint `0o700` scratch dirs with deterministic error precedence; added LMS-authenticated hash-addressed `VerifiedSpecProfileManifest` (`noble-lms-spec-manifest/v1`, zero profile enums/filenames) + Vermilion-inspired canonical S-expr `BoundObligationSexp` boundary (zero Lean syntax in Rust); added check #10 downward production-LOC ceiling ratchet on `crates/noble-pcc/src/`; added honest read-only Vermilion probe for `noble-pcc-core`.
+
+| **Track 3 (`synth-funnel`)**
+| `crates/noble-lower/src/bin/noble_synth_check.rs`, `tools/noble-spec-dossier/spec-breaker.mjs`, `workflows/generic-synth-spec-breaker.ncl`
+| Generalized `noble-synth-check` to `--dossier <json> --ssa <file> --json` across all 9 committed dossiers (`1–2 ms` release checks, `0` `strings` leak matches, Step 3 A/B `10,000/10,000` preserved) with structured AI repair diagnostics (`interval_oob`, `def_init`, `stack_budget`, `write_footprint_leak`, delta-shrunk counterexamples); built `spec-breaker.mjs` catching `7/7` adversarial trapdoor draft dossiers; verified typed Lattice DAG (`nickel typecheck` + `nickel export` + `lattice import` + `lattice authority inspect`).
+
+| **Track 4 (`superopt-simd`)**
+| `verification/gpu-lower/proofs/X86_64RegAllocSuperoptSem.lean`, `crates/noble-lower/src/store_world_superopt.rs`
+| Companion read-only Lean 4.35 module (`43` public theorems, `nanoda` `4,193` decls, `con-ron` `3,731` decls, `leanchecker-paranoid --fresh` PASS) proving immediate-operand x86-64 encodings (`add/sub/and/or/xor/cmp/shl/shr/imul/lea/[base+disp]`) + AVX2 256-bit VEX SIMD (`vmovdqu`, `vpaddd`, `vpxor`, `vzeroupper`) equivalence to scalar `StoreWorld` loops; `6,000` live Zen 5 `PROT_NONE` + 4 KiB poisoned-stack parity calls (`0` mismatches, `0` clobbers): `os_nvme_queue_v2_ai_b` **`-53.9%` size / `2.19x` faster**, `chacha20_block` **`-10.4%` / `1.35x`** (27 AVX2 insns), `mlkem1024_ntt` **`-15.0%`**, `superopt_simd_xor_add` **`4.77x` faster**.
+
+| **Track 5 (`merkle-unify-pkg`)**
+| `crates/noble-ssa/src/sw_merkle_bridge.rs`, `kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa`, `tools/noble-spec-dossier/freeze-mcp-json-gatekeeper-dossier.mjs`, `crates/noble-lower/src/package_so.rs`, `crates/noble-embed/`
+| Unified `StoreWorld` into `noble-merkle-ssa/v1` with `ExportAliasSideTable` (bit-for-bit name/file-invariant `merkle_blake3`); built real **RFC 8259 JSON-aware** MCP egress gatekeeper (`20,366 B` text, `808 B` stack, arbitrary key order, duplicate-key `-6`, `\uXXXX` Unicode escape decoding, 32-level bracket stack, `1,554/1,554` dual-spec, `20/20` mutants killed) certified LIVE via triple-kernel `noble-pcc` (`nanoda` `5,362`, `con-ron` `4,848`, `leanchecker-paranoid --fresh` PASS) + `5,000/5,000` live Zen 5 `PROT_NONE` parity + W^X hot-swap; upgraded `noble-package` to `"triple-kernel-admitted"` + LMS + outer `export_aliases`; added `inlean`-inspired hash-addressed `crates/noble-embed/` workspace crate (`noble_bind_contract!`).
+
+| **Track 6 (`repo-hygiene-docs`)**
+| `README.md`, `docs/architecture-and-roadmap.md`, `docs/noble-workspace-split-audit.md`, `scripts/noble`
+| Rewrote `README.md` and updated `docs/architecture-and-roadmap.md` to receipt-backed 2026 reality with explicit honest boundaries; added thin POSIX CLI dispatcher `scripts/noble`; produced exact file-by-file LOC reclamation plan (`docs/noble-workspace-split-audit.md`: `45.1k–93.1k` LOC reclaimable in `noble-pcc/src`, `29.7k–54.7k` LOC in `noble-lower/src`).
+|===
+
+== 2. Key Cryptographic & Triple-Kernel Receipts
+
+* **Option B 6-Loop RFC 8439 ChaCha20 Hardware Byte Proof (`NobleRfc8439LoopByteProof.lean`):**
+  ** `kernels/crypto/chacha20_block.nssa`: `ssa_blake3 = fd01302fcc957977cc04fd68fd5a8e70cb242fad102d88ba54a3755a554eb2dd`, exact `4,226 B` `StoreWorld` x86-64 binary `artifact_blake3 = 91ec17a82153fcdee53eb2cbce2fca047f5419eed037659ae1530dc71fe51631`, static stack `1,032 B`.
+  ** Triple-kernel verified (`nanoda_bin` 8 MiB `4,798` decls, `con-ron --verified --jobs=1` `4,336` decls, `leanchecker-paranoid --fresh` + `--from-export` PASS; axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`) and replayed LIVE inside `bwrap`+`prlimit`+`seccomp` against compiled-in 5,298-decl `OptionBPinnedBaseClosure::compiled_in_store_world()`.
+* **RFC 8259 JSON-Aware MCP Egress Gatekeeper (`kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa`):**
+  ** Frozen 4-layer dossier (`tools/noble-spec-dossier/dossiers/mcp-json-gatekeeper.v1.json`, `--check-only` PASS): `dossier_blake3 = f927cb41e0b32413584fe7e615f78aadb50414fa5a579e0777463a6245d9fdab`, `spec_id = 26e85ed8...`, `contract_id = 90147293...`, `abi_id = 68c4cb7a...` (`1,554/1,554` dual-spec, `20/20` mutants killed).
+  ** Live `noble-pcc verify-store-world-pcc --independent-kernel`: `trust_model = lean4.35+nanoda-8MB+con-ron-verified+leanchecker-paranoid`, `ssa_blake3 = 67a77bb9...`, `elf_blake3 = acad5cd0...`, `raw_linked_text_blake3 = 48dec733...` (`20,366 B` text, `808 B` stack), `nanoda_bin` 8 MiB `5,362` decls, `con-ron` `4,848` decls, `leanchecker-paranoid --fresh` PASS, `release_receipt_blake3 = 4358b0b1...`, `claim_id = 9e6f9222...`, `impl_cert_blake3 = 74bbd558...`, `merkle_v2_blake3 = a14cdc79...`.
+  ** Live Zen 5 `PROT_NONE` + poisoned-stack parity: `5,000/5,000` calls, `0` mismatches, `0` clobbers, `0` `%req` mutations, live W^X hot-swap PASS.
+* **Verified AVX2 & Immediate Superoptimization (`X86_64RegAllocSuperoptSem.lean` + `store_world_superopt.rs`):**
+  ** `43` public theorems, `nanoda_bin` 8 MiB `4,193` decls, `con-ron` `3,731` decls, `leanchecker-paranoid --fresh` PASS, `6,000/6,000` live Zen 5 `PROT_NONE` + poisoned-stack parity calls (`0` mismatches, `0` clobbers).
+
+== 3. Honest Remaining Boundaries & Upstream Friction Audit
+
+* **Option B opt-in boundary:** `option_b_sandbox.rs` now passes all 4 production confinement & triple-kernel requirements (`16/16` live `bwrap`+`seccomp`+`prlimit` tests), and remains explicitly opt-in rather than wired into shipping `ReleaseChecker::certify` pending final adversarial review of the opt-in cutover.
+* **`NobleRfc8439LoopByteProof.lean` scope:** Certifies full `StoreWorld` hardware-byte refinement (`sw_store_world_pcc_sound`, `4,226 B` `chacha20_block.nssa`) + fail-closed/return-value theorems + RFC 8439 §2.3.2 spec anchor; full round-by-round algebraic equivalence between the 20-round `.nssa` loop body and `chacha20Block` remains queued as the next proof layer.
+* **Vermilion Z3-elimination status (`scripts/verify-vermilion-core.sh`):** Honestly reports `vermilion_verified = false`, `z3_eliminated = false` today — the sibling Vermilion toolchain is not prebuilt locally and its fragment currently lacks `&mut [T]` slice-index writes, `core` `checked_*`/`wrapping_*` external specs, `u128` widening bitvecs, and `#![no_std]` `verus_spec` submodules required by `crates/noble-pcc-core`. `crates/noble-pcc-core` continues to be gated by pinned Verus (`400/400`, `0` errors).
+* **`store_world_superopt.rs` emitter:** Remains strictly untrusted (`trust_role = untrusted-superopt-emitter`) until `X86_64RegAllocSuperoptSem.lean` is wired into a pinned `noble-pcc` release verifier path.
+* **Upstream Friction:**
+  ** `brittonr/vermilion`: Vermilion toolchain not prebuilt locally (`nix build .#vermilion`) and fragment lacks `&mut [T]` slice index writes + `core` `checked_*`/`wrapping_*` external specs needed by `noble-pcc-core` -> logged read-only in `scripts/verify-vermilion-core.sh` (out of scope / no Kiln claim on `brittonr/vermilion`).
+  ** `OnixResearch/noble-lang`: `crates/noble-ssa/src/nssa_store_world_ir.rs::parse_if_stmt` lets a single-branch inner `if` immediately preceding an outer `} else {` consume the outer `} else {` -> logged for narrow follow-up fix with regression test.

@@ -12,7 +12,7 @@
 //!   source-path hints live strictly in [`ExportAliasSideTable`], outside the Merkle hash.
 //!
 //! TCB invariants:
-//! - `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `Command::new`/`std::process`.
+//! - `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO subprocess spawning or compiler invocations.
 //! - Exhaustive struct destructuring (ZERO `..` wildcards) across all digest/encoding functions.
 
 use std::collections::BTreeMap;
