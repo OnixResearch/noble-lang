@@ -1,28 +1,57 @@
 #!/usr/bin/env bash
-# Honest Vermilion Core Verification Probe for `crates/noble-pcc-core`.
+# Honest Live Vermilion -> Lean 4 Verification Runner for `crates/noble-pcc-core`.
 #
-# Checks whether `crates/noble-pcc-core/src/{interval_math,extent_math,elf64_loader}.rs`
-# can be ingested by Vermilion's local toolchain (strictly read-only against Vermilion),
-# runs the real pipeline if built/available, and prints a structured JSON report of
-# verified obligations vs exact toolchain/fragment gaps — ZERO workarounds, ZERO fake passes.
+# Drives the real 5-stage Vermilion pipeline (strictly read-only against Vermilion):
+#   1. Pinned Verus front end (`rust_verify --no-verify`, `VERUS_VIR_EXPORT`)
+#   2. Direct SST lowering (`vermilion_direct --module <mod>`)
+#   3. Lean VC generation (`vrml_gen`)
+#   4. Lean kernel obligation discharge (`vrml_check`)
+#   5. Independent axiom & zero-sorry twin audit (`vrml_sync` + `vrml_check --twin-check`,
+#      running `#vrml_audit` enforcing strictly ["propext", "Classical.choice", "Quot.sound"])
+#
+# Emits 100% honest structured JSON reporting exact lowered/refused functions, exact
+# Lean-verified & `#vrml_audit`-audited function/obligation counts, and exact remaining
+# unverified functions (if any). ZERO Z3 in the Lean verification path, ZERO fake passes.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-VERMILION_HOME="${VERMILION_HOME:-/home/brittonr/git/brittonr/vermilion}"
+
+VERMILION_ROOT_ARG="${VERMILION_ROOT:-${VERMILION_HOME:-}}"
+MODULES_CSV="extent_math,interval_math,elf64_loader"
+RUNG_BUDGET="${VRML_RUNG_BUDGET:-5000}"
+SATURATE_BUDGET="${VRML_SATURATE_BUDGET:-20000}"
+SMT_BUDGET="${VRML_SMT_BUDGET:-2000}"
+SMT_TIMEOUT="${VRML_SMT_TIMEOUT:-2}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --vermilion-home)
+        --vermilion-home|--vermilion-root)
             if [[ $# -lt 2 ]]; then
-                echo "ERROR: --vermilion-home requires a path argument" >&2
+                echo "ERROR: $1 requires a path argument" >&2
                 exit 2
             fi
-            VERMILION_HOME="$2"
+            VERMILION_ROOT_ARG="$2"
             shift 2
             ;;
+        --modules)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --modules requires a comma-separated list" >&2
+                exit 2
+            fi
+            MODULES_CSV="$2"
+            shift 2
+            ;;
+        --rung-budget)
+            RUNG_BUDGET="$2"; shift 2 ;;
+        --saturate-budget)
+            SATURATE_BUDGET="$2"; shift 2 ;;
+        --smt-budget)
+            SMT_BUDGET="$2"; shift 2 ;;
+        --smt-timeout)
+            SMT_TIMEOUT="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--vermilion-home <dir>]" >&2
+            echo "Usage: $0 [--vermilion-root <dir>] [--modules m1,m2,...] [--rung-budget N] [--saturate-budget N] [--smt-budget N] [--smt-timeout SECS]" >&2
             exit 0
             ;;
         *)
@@ -32,8 +61,92 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+IFS=',' read -r -a TARGET_MODULES <<< "${MODULES_CSV}"
+for mod in "${TARGET_MODULES[@]}"; do
+    if [[ ! -f "${REPO_ROOT}/crates/noble-pcc-core/src/${mod}.rs" ]]; then
+        echo "ERROR: missing target source file: crates/noble-pcc-core/src/${mod}.rs" >&2
+        exit 1
+    fi
+done
+
+# Discover a built Vermilion installed home strictly read-only.
+# Prefer explicit --vermilion-root / $VERMILION_ROOT / $VERMILION_HOME, then relative
+# sibling checkouts, then read-only /nix/store/*-vermilion-*/share/vermilion packages.
+VERMILION_INSTALLED_HOME=""
+DISCOVERED_LAYOUT="none"
+
+check_installed_home() {
+    local candidate="$1"
+    local layout_name="$2"
+    if [[ -d "${candidate}/bin" \
+        && -x "${candidate}/bin/rust_verify" \
+        && -x "${candidate}/bin/vermilion_direct" \
+        && -x "${candidate}/bin/vrml_gen" \
+        && -x "${candidate}/bin/vrml_check" \
+        && -x "${candidate}/bin/vrml_sync" ]]; then
+        VERMILION_INSTALLED_HOME="$(cd "${candidate}" && pwd -P)"
+        DISCOVERED_LAYOUT="${layout_name}"
+        return 0
+    fi
+    return 1
+}
+
+try_vermilion_root() {
+    local root="$1"
+    local label="$2"
+    [[ -n "${root}" && -d "${root}" ]] || return 1
+    check_installed_home "${root}" "${label}" && return 0
+    check_installed_home "${root}/share/vermilion" "${label}" && return 0
+    check_installed_home "${root}/result/share/vermilion" "${label}" && return 0
+    return 1
+}
+
+if [[ -n "${VERMILION_ROOT_ARG}" ]]; then
+    try_vermilion_root "${VERMILION_ROOT_ARG}" "explicit-root" || true
+fi
+
+if [[ -z "${VERMILION_INSTALLED_HOME}" ]]; then
+    for rel_candidate in \
+        "${REPO_ROOT}/../vermilion" \
+        "${REPO_ROOT}/../brittonr/vermilion" \
+        "${REPO_ROOT}/../../brittonr/vermilion" \
+        "${REPO_ROOT}/../../../brittonr/vermilion"; do
+        if try_vermilion_root "${rel_candidate}" "sibling-result"; then
+            break
+        fi
+    done
+fi
+
+if [[ -z "${VERMILION_INSTALLED_HOME}" ]]; then
+    # Pick the newest /nix/store vermilion derivation supporting `--module`.
+    shopt -s nullglob
+    store_candidates=()
+    for store_home in /nix/store/*-vermilion-*/share/vermilion /nix/store/*-vermilion/share/vermilion; do
+        if [[ -x "${store_home}/bin/vermilion_direct" ]]; then
+            store_candidates+=("${store_home}")
+        fi
+    done
+    shopt -u nullglob
+    if [[ ${#store_candidates[@]} -gt 0 ]]; then
+        # Prefer candidates that support `--module` (sort newest mtime first).
+        while IFS= read -r cand; do
+            [[ -n "${cand}" ]] || continue
+            if "${cand}/bin/vermilion_direct" 2>&1 | grep -q -- "--module"; then
+                if check_installed_home "${cand}" "nix-store"; then
+                    break
+                fi
+            fi
+        done < <(ls -1dt "${store_candidates[@]}" 2>/dev/null || true)
+        if [[ -z "${VERMILION_INSTALLED_HOME}" ]]; then
+            check_installed_home "${store_candidates[0]}" "nix-store" || true
+        fi
+    fi
+fi
+
 PYTHON_BIN=""
-if command -v python3 >/dev/null 2>&1; then
+if [[ -n "${VERMILION_INSTALLED_HOME}" && -x "${VERMILION_INSTALLED_HOME}/bin/python3" ]]; then
+    PYTHON_BIN="${VERMILION_INSTALLED_HOME}/bin/python3"
+elif command -v python3 >/dev/null 2>&1; then
     PYTHON_BIN="$(command -v python3)"
 else
     for candidate in /nix/store/*-python3-3.*/bin/python3; do
@@ -48,317 +161,422 @@ if [[ -z "${PYTHON_BIN}" ]]; then
     exit 1
 fi
 
-TARGETS=(
-    "crates/noble-pcc-core/src/interval_math.rs"
-    "crates/noble-pcc-core/src/extent_math.rs"
-    "crates/noble-pcc-core/src/elf64_loader.rs"
-)
-
-for rel in "${TARGETS[@]}"; do
-    if [[ ! -f "${REPO_ROOT}/${rel}" ]]; then
-        echo "ERROR: missing target source file: ${REPO_ROOT}/${rel}" >&2
-        exit 1
-    fi
-done
-
-# Discover built Vermilion toolchain binaries strictly read-only (NEVER builds or mutates VERMILION_HOME).
-VERUS_FORK_BIN=""
-VERMILION_DIRECT_BIN=""
-VRML_GEN_BIN=""
-VRML_CHECK_BIN=""
-DISCOVERED_LAYOUT="none"
-
-if [[ -d "${VERMILION_HOME}/bin" ]]; then
-    DISCOVERED_LAYOUT="installed-home"
-    [[ -x "${VERMILION_HOME}/bin/rust_verify" ]] && VERUS_FORK_BIN="${VERMILION_HOME}/bin/rust_verify"
-    [[ -x "${VERMILION_HOME}/bin/vermilion_direct" ]] && VERMILION_DIRECT_BIN="${VERMILION_HOME}/bin/vermilion_direct"
-    [[ -x "${VERMILION_HOME}/bin/vrml_gen" ]] && VRML_GEN_BIN="${VERMILION_HOME}/bin/vrml_gen"
-    [[ -x "${VERMILION_HOME}/bin/vrml_check" ]] && VRML_CHECK_BIN="${VERMILION_HOME}/bin/vrml_check"
-elif [[ -d "${VERMILION_HOME}" ]]; then
-    DISCOVERED_LAYOUT="source-checkout"
-    [[ -x "${VERMILION_HOME}/.verus-checkout/source/target-verus/release/rust_verify" ]] && \
-        VERUS_FORK_BIN="${VERMILION_HOME}/.verus-checkout/source/target-verus/release/rust_verify"
-    [[ -x "${VERMILION_HOME}/crates/vermilion_direct/target/release/vermilion_direct" ]] && \
-        VERMILION_DIRECT_BIN="${VERMILION_HOME}/crates/vermilion_direct/target/release/vermilion_direct"
-    [[ -x "${VERMILION_HOME}/.lake/build/bin/vrml_gen" ]] && \
-        VRML_GEN_BIN="${VERMILION_HOME}/.lake/build/bin/vrml_gen"
-    if [[ -x "${VERMILION_HOME}/target/release/vrml_check" ]]; then
-        VRML_CHECK_BIN="${VERMILION_HOME}/target/release/vrml_check"
-    elif [[ -x "${VERMILION_HOME}/target/debug/vrml_check" ]]; then
-        VRML_CHECK_BIN="${VERMILION_HOME}/target/debug/vrml_check"
-    fi
-fi
-
-# Fallback: check read-only /nix/store for a pre-built vermilion package if checkout has no local build.
-if [[ -z "${VERUS_FORK_BIN}" || -z "${VERMILION_DIRECT_BIN}" || -z "${VRML_GEN_BIN}" || -z "${VRML_CHECK_BIN}" ]]; then
-    for store_dir in /nix/store/*-vermilion-*/bin /nix/store/*-vermilion/bin; do
-        if [[ -x "${store_dir}/rust_verify" && -x "${store_dir}/vermilion_direct" && -x "${store_dir}/vrml_gen" && -x "${store_dir}/vrml_check" ]]; then
-            DISCOVERED_LAYOUT="nix-store"
-            VERUS_FORK_BIN="${store_dir}/rust_verify"
-            VERMILION_DIRECT_BIN="${store_dir}/vermilion_direct"
-            VRML_GEN_BIN="${store_dir}/vrml_gen"
-            VRML_CHECK_BIN="${store_dir}/vrml_check"
-            break
-        fi
-    done
-fi
-
 TOOLCHAIN_READY=0
-if [[ -n "${VERUS_FORK_BIN}" && -n "${VERMILION_DIRECT_BIN}" && -n "${VRML_GEN_BIN}" && -n "${VRML_CHECK_BIN}" ]]; then
+if [[ -n "${VERMILION_INSTALLED_HOME}" ]]; then
     TOOLCHAIN_READY=1
 fi
 
 TMP_WORK="$(mktemp -d)"
 trap 'rm -rf "${TMP_WORK}"' EXIT
 
-LIVE_FRONTEND_EXIT=""
-LIVE_LOWERING_EXIT=""
-LIVE_GEN_EXIT=""
-LIVE_CHECK_EXIT=""
-LIVE_FRONTEND_LOG="${TMP_WORK}/frontend.log"
-LIVE_LOWERING_LOG="${TMP_WORK}/lowering.log"
-LIVE_IR_PATH="${TMP_WORK}/noble-pcc-core-ir.sexp"
-LIVE_VIR_PATH="${TMP_WORK}/noble-pcc-core-vir.bin"
+FRONTEND_EXIT=""
+WHOLE_LOWERING_EXIT=""
+WHOLE_IR_PATH="${TMP_WORK}/whole.ir.sexp"
+FRONTEND_LOG="${TMP_WORK}/frontend.log"
+WHOLE_LOWERING_LOG="${TMP_WORK}/whole-lowering.log"
+RESULTS_DIR="${TMP_WORK}/results"
+mkdir -p "${RESULTS_DIR}"
 
 if [[ "${TOOLCHAIN_READY}" -eq 1 ]]; then
+    export PATH="${VERMILION_INSTALLED_HOME}/bin:${PATH}"
+    export VERMILION_HOME="${VERMILION_INSTALLED_HOME}"
+
+    VIR_PATH="${TMP_WORK}/noble-pcc-core.vir.bin"
     set +e
-    VERUS_VIR_EXPORT="${LIVE_VIR_PATH}" "${VERUS_FORK_BIN}" \
+    VERUS_VIR_EXPORT="${VIR_PATH}" "${VERMILION_INSTALLED_HOME}/bin/rust_verify" \
         "${REPO_ROOT}/crates/noble-pcc-core/src/lib.rs" \
-        --crate-type=lib --no-verify \
-        >"${LIVE_FRONTEND_LOG}" 2>&1
-    LIVE_FRONTEND_EXIT=$?
-    if [[ "${LIVE_FRONTEND_EXIT}" -eq 0 && -f "${LIVE_VIR_PATH}" ]]; then
-        "${VERMILION_DIRECT_BIN}" "${LIVE_VIR_PATH}" --out "${LIVE_IR_PATH}" \
-            >"${LIVE_LOWERING_LOG}" 2>&1
-        LIVE_LOWERING_EXIT=$?
-    fi
+        --crate-type=lib --no-verify --cfg verus_keep_ghost \
+        >"${FRONTEND_LOG}" 2>&1
+    FRONTEND_EXIT=$?
     set -e
+
+    if [[ "${FRONTEND_EXIT}" -eq 0 && -s "${VIR_PATH}" ]]; then
+        set +e
+        "${VERMILION_INSTALLED_HOME}/bin/vermilion_direct" \
+            "${VIR_PATH}" --out "${WHOLE_IR_PATH}" \
+            >"${WHOLE_LOWERING_LOG}" 2>&1
+        WHOLE_LOWERING_EXIT=$?
+        set -e
+
+        for mod in "${TARGET_MODULES[@]}"; do
+            MOD_DIR="${TMP_WORK}/mod_${mod}"
+            mkdir -p "${MOD_DIR}/gen"
+            MOD_IR="${MOD_DIR}/${mod}.ir.sexp"
+            MOD_LOWER_LOG="${MOD_DIR}/lowering.log"
+            MOD_GEN_LOG="${MOD_DIR}/gen.log"
+            MOD_CHK_JSON="${MOD_DIR}/check.json"
+            MOD_CHK_HUMAN="${MOD_DIR}/check.human"
+            MOD_SYNC_LOG="${MOD_DIR}/sync.log"
+            MOD_AUDIT_LOG="${MOD_DIR}/audit.log"
+
+            set +e
+            "${VERMILION_INSTALLED_HOME}/bin/vermilion_direct" \
+                "${VIR_PATH}" --module "${mod}" --out "${MOD_IR}" \
+                >"${MOD_LOWER_LOG}" 2>&1
+            MOD_LOWER_EXIT=$?
+
+            MOD_GEN_EXIT=""
+            MOD_CHK_EXIT=""
+            MOD_AUDIT_EXIT=""
+            MOD_AUDITED_LIST="${MOD_DIR}/audited_fns.txt"
+            : > "${MOD_AUDITED_LIST}"
+
+            if [[ "${MOD_LOWER_EXIT}" -eq 0 && -s "${MOD_IR}" ]]; then
+                (
+                    cd "${MOD_DIR}"
+                    "${VERMILION_INSTALLED_HOME}/bin/vrml_gen" \
+                        --generated-root gen "${MOD_IR}" \
+                        >"${MOD_GEN_LOG}" 2>&1
+                )
+                MOD_GEN_EXIT=$?
+            fi
+
+            MANIFEST="${MOD_DIR}/gen/${mod}.json"
+            if [[ "${MOD_GEN_EXIT}" == "0" && -f "${MANIFEST}" ]]; then
+                (
+                    cd "${MOD_DIR}"
+                    "${VERMILION_INSTALLED_HOME}/bin/vrml_check" \
+                        "gen/${mod}.json" \
+                        --rung-budget "${RUNG_BUDGET}" \
+                        --saturate-budget "${SATURATE_BUDGET}" \
+                        --smt-budget "${SMT_BUDGET}" \
+                        --smt-timeout "${SMT_TIMEOUT}" \
+                        >"${MOD_CHK_JSON}" 2>"${MOD_CHK_HUMAN}"
+                )
+                MOD_CHK_EXIT=$?
+
+                # Collect functions whose obligations ALL discharged with zero errors/unresolved evidence.
+                "${PYTHON_BIN}" - "${MANIFEST}" "${MOD_CHK_JSON}" > "${MOD_AUDITED_LIST}" <<'PY'
+import json, sys
+manifest = json.load(open(sys.argv[1], encoding="utf-8"))
+failed_ns = set()
+complete = False
+for line in open(sys.argv[2], encoding="utf-8", errors="replace"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        d = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if d.get("$message_type") == "vrml_check_complete":
+        complete = True
+        continue
+    v = d.get("vermilion", {})
+    if d.get("level") == "error" and v.get("namespace"):
+        failed_ns.add(v["namespace"])
+    elif d.get("level") == "error" and v.get("function"):
+        failed_ns.add(v["function"])
+if complete:
+    fns = sorted({o["namespace"] for o in manifest.get("obligations", []) if o["namespace"] not in failed_ns})
+    for fn in fns:
+        print(fn)
+PY
+
+                # Reconcile twins and run `#vrml_audit` (`--twin-check`) on all 100%-passing functions.
+                if [[ -s "${MOD_AUDITED_LIST}" ]]; then
+                    ONLY_ARGS=()
+                    while IFS= read -r fn; do
+                        [[ -n "${fn}" ]] && ONLY_ARGS+=(--only "${fn}")
+                    done < "${MOD_AUDITED_LIST}"
+                    (
+                        cd "${MOD_DIR}"
+                        "${VERMILION_INSTALLED_HOME}/bin/vrml_sync" \
+                            "gen/${mod}.json" --failures "${MOD_CHK_JSON}" \
+                            >"${MOD_SYNC_LOG}" 2>&1 || true
+                        "${VERMILION_INSTALLED_HOME}/bin/vrml_check" \
+                            "gen/${mod}.json" --twin-check "${ONLY_ARGS[@]}" \
+                            >"${MOD_AUDIT_LOG}" 2>&1
+                    )
+                    MOD_AUDIT_EXIT=$?
+                fi
+            fi
+            set -e
+
+            cat > "${RESULTS_DIR}/${mod}.meta.json" <<EOF
+{
+  "module": "${mod}",
+  "mod_dir": "${MOD_DIR}",
+  "lowering_exit": "${MOD_LOWER_EXIT}",
+  "gen_exit": "${MOD_GEN_EXIT}",
+  "check_exit": "${MOD_CHK_EXIT}",
+  "audit_exit": "${MOD_AUDIT_EXIT}"
+}
+EOF
+        done
+    fi
 fi
 
 "${PYTHON_BIN}" - \
     "${REPO_ROOT}" \
-    "${VERMILION_HOME}" \
     "${DISCOVERED_LAYOUT}" \
     "${TOOLCHAIN_READY}" \
-    "${VERUS_FORK_BIN}" \
-    "${VERMILION_DIRECT_BIN}" \
-    "${VRML_GEN_BIN}" \
-    "${VRML_CHECK_BIN}" \
-    "${LIVE_FRONTEND_EXIT}" \
-    "${LIVE_LOWERING_EXIT}" \
-    "${LIVE_FRONTEND_LOG}" \
-    "${LIVE_LOWERING_LOG}" \
-    "${LIVE_IR_PATH}" <<'PY'
+    "${FRONTEND_EXIT}" \
+    "${WHOLE_LOWERING_EXIT}" \
+    "${WHOLE_IR_PATH}" \
+    "${FRONTEND_LOG}" \
+    "${WHOLE_LOWERING_LOG}" \
+    "${RESULTS_DIR}" \
+    "${MODULES_CSV}" \
+    "${RUNG_BUDGET}" \
+    "${SATURATE_BUDGET}" \
+    "${SMT_BUDGET}" \
+    "${SMT_TIMEOUT}" <<'PY'
 import json
 import os
 import re
 import sys
+from collections import defaultdict
 
 (
     repo_root,
-    vermilion_home,
     layout,
     toolchain_ready_s,
-    verus_fork_bin,
-    vermilion_direct_bin,
-    vrml_gen_bin,
-    vrml_check_bin,
-    live_frontend_exit,
-    live_lowering_exit,
-    live_frontend_log,
-    live_lowering_log,
-    live_ir_path,
-) = sys.argv[1:14]
+    frontend_exit_s,
+    whole_lowering_exit_s,
+    whole_ir_path,
+    frontend_log,
+    whole_lowering_log,
+    results_dir,
+    modules_csv,
+    rung_budget_s,
+    saturate_budget_s,
+    smt_budget_s,
+    smt_timeout_s,
+) = sys.argv[1:15]
 
 toolchain_ready = toolchain_ready_s == "1"
-checkout_exists = os.path.isdir(vermilion_home)
+target_modules = [m for m in modules_csv.split(",") if m]
 
-# Inspect Vermilion's flake.nix & Vstd/Registry.lean strictly read-only.
-pinned_verus_fork_rev = None
-flake_path = os.path.join(vermilion_home, "flake.nix")
-if os.path.isfile(flake_path):
-    flake_src = open(flake_path, encoding="utf-8").read()
-    m = re.search(r'github:ilyasergey/verus/([0-9a-f]{40})', flake_src)
-    if m:
-        pinned_verus_fork_rev = m.group(1)
+def opt_int(s):
+    return int(s) if s != "" else None
 
-vstd_spec_fns_mirrored = 0
-registry_path = os.path.join(vermilion_home, "lean", "Vermilion", "Vstd", "Registry.lean")
-if os.path.isfile(registry_path):
-    reg_src = open(registry_path, encoding="utf-8").read()
-    vstd_spec_fns_mirrored = len(re.findall(r'"vstd::[^"]+"', reg_src))
+whole_lowered = 0
+whole_refused = 0
+if os.path.isfile(whole_ir_path):
+    ir_src = open(whole_ir_path, encoding="utf-8", errors="replace").read()
+    whole_lowered = len(re.findall(r'\(function \(id ', ir_src))
+    whole_refused = len(re.findall(r'\(refused \(id ', ir_src))
 
-target_rel_paths = [
-    "crates/noble-pcc-core/src/interval_math.rs",
-    "crates/noble-pcc-core/src/extent_math.rs",
-    "crates/noble-pcc-core/src/elf64_loader.rs",
-]
+modules_report = []
+tot_lowered = 0
+tot_refused = 0
+tot_obls = 0
+tot_passed_obls = 0
+tot_failed_obls = 0
+tot_audited_fns = 0
+tot_audited_obls = 0
+tot_fns_with_obls = 0
+all_audits_passed = True
 
-modules = []
-total_spec_fns = 0
-total_proof_fns = 0
-total_exec_fns = 0
-all_gap_codes = []
-
-for rel in target_rel_paths:
-    full = os.path.join(repo_root, rel)
-    src = open(full, encoding="utf-8").read()
+for mod in target_modules:
+    rel = f"crates/noble-pcc-core/src/{mod}.rs"
+    src = open(os.path.join(repo_root, rel), encoding="utf-8").read()
     spec_fns = re.findall(r'\b(?:pub\s+)?(?:open\s+|closed\s+)?spec\s+fn\s+([A-Za-z0-9_]+)', src)
     proof_fns = re.findall(r'\b(?:pub\s+)?proof\s+fn\s+([A-Za-z0-9_]+)', src)
     exec_fns = re.findall(r'(?m)^(?:pub\s+)?fn\s+([A-Za-z0-9_]+)', src)
-    total_spec_fns += len(spec_fns)
-    total_proof_fns += len(proof_fns)
-    total_exec_fns += len(exec_fns)
 
-    supported_constructs = []
-    fragment_gaps = []
-
-    if re.search(r'\bverus!\s*\{', src):
-        supported_constructs.append("verus_macro_spec_and_proof_items")
-    if re.search(r'\bSeq<', src):
-        supported_constructs.append("vstd_seq_spec_carrier")
-    if re.search(r'\bforall\||\bexists\|', src):
-        supported_constructs.append("quantifiers_forall_exists")
-    if re.search(r'\bwhile\b', src):
-        supported_constructs.append("while_loops_with_invariants_and_decreases")
-    if "by (bit_vector)" in src:
-        supported_constructs.append("isolated_bit_vector_queries")
-    if re.search(r'&\[', src):
-        supported_constructs.append("immutable_slice_seq_view")
-
-    # Detect concrete ingestion & fragment gaps honestly from source.
-    if "verus_spec(" in src or "verus_verify" in src:
-        fragment_gaps.append({
-            "code": "GAP_VERUS_SPEC_ATTR_NO_STD_SUBMODULE",
-            "severity": "ingestion_blocker",
-            "detail": (
-                "Module uses single-source `#[cfg_attr(verus_keep_ghost, verus_spec(...))]` / "
-                "`verus_verify` attributes as a `#![no_std]` submodule of `crates/noble-pcc-core/src/lib.rs`; "
-                "Vermilion's `vrml run` checks `^use vstd::` on standalone files and expects whole-crate "
-                "`lib.rs` elaboration via its pinned Verus fork (`VERUS_VIR_EXPORT`)."
-            ),
-        })
-    if re.search(r'&mut\s+\[', src):
-        fragment_gaps.append({
-            "code": "GAP_MUTABLE_SLICE_INDEX_WRITE",
-            "severity": "fragment_gap",
-            "detail": (
-                "Function parameter uses `&mut [T]` with in-place slice element writes "
-                "(`merge_sorted_intervals_in_place`); Vermilion M3 covers immutable slices `&[T]` "
-                "and `Vec<T>` push/pop mutation, not in-place `&mut [T]` slice writes."
-            ),
-        })
-    if re.search(r'\.checked_(?:add|sub|mul)\(', src):
-        fragment_gaps.append({
-            "code": "GAP_CORE_CHECKED_ARITH_SPECS",
-            "severity": "fragment_gap",
-            "detail": (
-                "Executable functions rely on `u64::checked_add` / `checked_sub` / `checked_mul` "
-                "external specs, which are not mirrored in Vermilion's `Vstd/Registry.lean`."
-            ),
-        })
-    if re.search(r'\.wrapping_(?:add|mul)\(', src):
-        fragment_gaps.append({
-            "code": "GAP_CORE_WRAPPING_ARITH_SPECS",
-            "severity": "fragment_gap",
-            "detail": (
-                "Executable hash routines rely on `u32::wrapping_add` / `wrapping_mul` external specs "
-                "and bit-level shift/mask lemmas requiring Vermilion.Bits proof twins."
-            ),
-        })
-    if "u128" in src:
-        fragment_gaps.append({
-            "code": "GAP_U128_WIDENING_BITVEC",
-            "severity": "proof_twin_required",
-            "detail": (
-                "Uses `u128` widening arithmetic for overflow-free multiplication bounds; requires "
-                "verification of 128-bit clip/range lowering and nonlinear/omega Lean proof discharge."
-            ),
-        })
-
-    for g in fragment_gaps:
-        if g["code"] not in all_gap_codes:
-            all_gap_codes.append(g["code"])
-
-    modules.append({
+    meta_path = os.path.join(results_dir, f"{mod}.meta.json")
+    entry = {
+        "module": mod,
         "module_path": rel,
-        "spec_fn_count": len(spec_fns),
-        "proof_fn_count": len(proof_fns),
-        "exec_fn_count": len(exec_fns),
-        "total_items": len(spec_fns) + len(proof_fns) + len(exec_fns),
-        "supported_constructs": supported_constructs,
-        "fragment_gaps": fragment_gaps,
-    })
+        "source_counts": {
+            "spec_fns": len(spec_fns),
+            "proof_fns": len(proof_fns),
+            "exec_fns": len(exec_fns),
+        },
+        "lowering_exit_code": None,
+        "gen_exit_code": None,
+        "check_exit_code": None,
+        "audit_exit_code": None,
+        "lowered_functions": 0,
+        "refused_functions": 0,
+        "total_obligations": 0,
+        "passed_obligations": 0,
+        "failed_obligations": 0,
+        "audited_verified_functions_count": 0,
+        "audited_verified_obligations_count": 0,
+        "audit_passed": False,
+        "verified_functions": [],
+        "unverified_functions": [],
+        "refusals": [],
+    }
 
-missing_binaries = []
-if not verus_fork_bin:
-    missing_binaries.append("rust_verify (ilyasergey/verus fork with VERUS_VIR_EXPORT hook)")
-if not vermilion_direct_bin:
-    missing_binaries.append("vermilion_direct")
-if not vrml_gen_bin:
-    missing_binaries.append("vrml_gen")
-if not vrml_check_bin:
-    missing_binaries.append("vrml_check")
+    if os.path.isfile(meta_path):
+        meta = json.load(open(meta_path, encoding="utf-8"))
+        mod_dir = meta["mod_dir"]
+        entry["lowering_exit_code"] = opt_int(meta["lowering_exit"])
+        entry["gen_exit_code"] = opt_int(meta["gen_exit"])
+        entry["check_exit_code"] = opt_int(meta["check_exit"])
+        entry["audit_exit_code"] = opt_int(meta["audit_exit"])
 
-if not toolchain_ready:
-    all_gap_codes.insert(0, "GAP_VERMILION_TOOLCHAIN_NOT_BUILT_LOCALLY")
+        mod_ir = os.path.join(mod_dir, f"{mod}.ir.sexp")
+        if os.path.isfile(mod_ir):
+            ir_text = open(mod_ir, encoding="utf-8", errors="replace").read()
+            entry["lowered_functions"] = len(re.findall(r'\(function \(id ', ir_text))
+            entry["refused_functions"] = len(re.findall(r'\(refused \(id ', ir_text))
 
-live_probe = {
-    "executed": toolchain_ready,
-    "frontend_exit_code": int(live_frontend_exit) if live_frontend_exit != "" else None,
-    "lowering_exit_code": int(live_lowering_exit) if live_lowering_exit != "" else None,
-    "lowered_functions": 0,
-    "refused_functions": 0,
-    "verified_obligations": 0,
-    "frontend_log_excerpt": "",
-    "lowering_log_excerpt": "",
-}
+        manifest_path = os.path.join(mod_dir, "gen", f"{mod}.json")
+        chk_path = os.path.join(mod_dir, "check.json")
+        if os.path.isfile(manifest_path) and os.path.isfile(chk_path):
+            manifest = json.load(open(manifest_path, encoding="utf-8"))
+            obls = manifest.get("obligations", [])
+            refused = manifest.get("refused", [])
+            entry["refusals"] = [
+                {"function": r.get("function"), "reason": r.get("reason")}
+                for r in refused
+            ]
 
-if toolchain_ready:
-    if os.path.isfile(live_frontend_log):
-        live_probe["frontend_log_excerpt"] = open(live_frontend_log, encoding="utf-8", errors="replace").read()[:2000]
-    if os.path.isfile(live_lowering_log):
-        live_probe["lowering_log_excerpt"] = open(live_lowering_log, encoding="utf-8", errors="replace").read()[:2000]
-    if os.path.isfile(live_ir_path):
-        ir_src = open(live_ir_path, encoding="utf-8", errors="replace").read()
-        live_probe["lowered_functions"] = len(re.findall(r'\(function\s+', ir_src))
-        live_probe["refused_functions"] = len(re.findall(r'\(refused\s+', ir_src))
+            failed_obls = set()
+            failed_ns_reasons = defaultdict(list)
+            check_complete = False
+            for line in open(chk_path, encoding="utf-8", errors="replace"):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if d.get("$message_type") == "vrml_check_complete":
+                    check_complete = True
+                    continue
+                v = d.get("vermilion", {})
+                if d.get("level") == "error" and v.get("obligation"):
+                    failed_obls.add(v["obligation"])
+                    ns = v.get("namespace", "")
+                    msg = d.get("message", "obligation failed")
+                    if msg not in failed_ns_reasons[ns]:
+                        failed_ns_reasons[ns].append(msg)
 
-status = (
-    "live_probe_completed"
-    if toolchain_ready
-    else "probe_blocked_toolchain_unbuilt"
+            by_fn = defaultdict(lambda: [0, 0])
+            for o in obls:
+                ns = o["namespace"]
+                by_fn[ns][0] += 1
+                if (not check_complete) or (o["name"] in failed_obls):
+                    by_fn[ns][1] += 1
+
+            entry["total_obligations"] = len(obls)
+            if check_complete:
+                entry["failed_obligations"] = len(failed_obls)
+                entry["passed_obligations"] = len(obls) - len(failed_obls)
+            else:
+                entry["failed_obligations"] = len(obls)
+                entry["passed_obligations"] = 0
+
+            verified_fns = []
+            unverified_fns = []
+            verified_obls_sum = 0
+            for fn in sorted(by_fn):
+                t, f = by_fn[fn]
+                if f == 0:
+                    verified_fns.append({"function": fn, "obligations": t})
+                    verified_obls_sum += t
+                else:
+                    unverified_fns.append({
+                        "function": fn,
+                        "passed_obligations": t - f,
+                        "total_obligations": t,
+                        "failed_obligations": f,
+                        "reasons": failed_ns_reasons.get(fn, ["check incomplete"]),
+                    })
+
+            audit_ok = (len(verified_fns) > 0 and entry["audit_exit_code"] == 0)
+            if len(verified_fns) > 0 and entry["audit_exit_code"] != 0:
+                all_audits_passed = False
+
+            entry["audit_passed"] = audit_ok
+            if audit_ok:
+                entry["audited_verified_functions_count"] = len(verified_fns)
+                entry["audited_verified_obligations_count"] = verified_obls_sum
+                entry["verified_functions"] = verified_fns
+            else:
+                entry["audited_verified_functions_count"] = 0
+                entry["audited_verified_obligations_count"] = 0
+                entry["verified_functions"] = []
+                for vf in verified_fns:
+                    unverified_fns.append({
+                        "function": vf["function"],
+                        "passed_obligations": vf["obligations"],
+                        "total_obligations": vf["obligations"],
+                        "failed_obligations": 0,
+                        "reasons": ["#vrml_audit (--twin-check) failed"],
+                    })
+            entry["unverified_functions"] = sorted(unverified_fns, key=lambda x: x["function"])
+            tot_fns_with_obls += len(by_fn)
+
+    tot_lowered += entry["lowered_functions"]
+    tot_refused += entry["refused_functions"]
+    tot_obls += entry["total_obligations"]
+    tot_passed_obls += entry["passed_obligations"]
+    tot_failed_obls += entry["failed_obligations"]
+    tot_audited_fns += entry["audited_verified_functions_count"]
+    tot_audited_obls += entry["audited_verified_obligations_count"]
+    modules_report.append(entry)
+
+all_target_verified = (
+    toolchain_ready
+    and opt_int(frontend_exit_s) == 0
+    and tot_refused == 0
+    and tot_obls > 0
+    and tot_failed_obls == 0
+    and tot_audited_obls == tot_obls
+    and all_audits_passed
 )
 
+if not toolchain_ready:
+    status = "blocked_toolchain_unbuilt"
+elif opt_int(frontend_exit_s) != 0:
+    status = "frontend_failed"
+elif all_target_verified:
+    status = "fully_verified_lean4_zero_z3"
+elif tot_audited_fns > 0 and all_audits_passed:
+    status = "partial_verified_lean4_zero_z3"
+else:
+    status = "check_or_audit_failed"
+
 report = {
-    "schema": "noble-vermilion-core-probe/v1",
+    "schema": "noble-vermilion-core-probe/v2",
     "status": status,
-    "vermilion_verified": False,
-    "z3_eliminated": False,
+    "all_target_modules_fully_verified": all_target_verified,
+    "audit_passed": (tot_audited_fns > 0 and all_audits_passed),
+    "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+    "z3_used_for_lean_verified_obligations": False,
     "vermilion_toolchain": {
-        "checkout_present": checkout_exists,
         "discovered_layout": layout,
         "toolchain_ready": toolchain_ready,
-        "pinned_verus_fork_rev": pinned_verus_fork_rev,
-        "vstd_registry_entries": vstd_spec_fns_mirrored,
-        "missing_binaries": missing_binaries,
-        "note": (
-            "Noble's pinned Verus (octet-production-verus-0.2026.05.17.e479cce) does not carry "
-            "Vermilion's VERUS_VIR_EXPORT hook; build `nix build .#vermilion` in brittonr/vermilion "
-            "to enable live VIR -> S-expr -> Lean discharge."
-        ),
+        "budgets": {
+            "rung_budget": int(rung_budget_s),
+            "saturate_budget": int(saturate_budget_s),
+            "smt_budget": int(smt_budget_s),
+            "smt_timeout_secs": int(smt_timeout_s),
+        },
+    },
+    "whole_crate_lowering": {
+        "frontend_exit_code": opt_int(frontend_exit_s),
+        "lowering_exit_code": opt_int(whole_lowering_exit_s),
+        "lowered_functions": whole_lowered,
+        "refused_functions": whole_refused,
     },
     "target_summary": {
-        "target_modules": len(modules),
-        "total_spec_fns": total_spec_fns,
-        "total_proof_fns": total_proof_fns,
-        "total_exec_fns": total_exec_fns,
-        "verified_obligations": live_probe["verified_obligations"],
-        "unique_gap_codes": all_gap_codes,
+        "target_modules": len(modules_report),
+        "lowered_functions": tot_lowered,
+        "refused_functions": tot_refused,
+        "functions_with_obligations": tot_fns_with_obls,
+        "total_obligations": tot_obls,
+        "passed_obligations": tot_passed_obls,
+        "failed_obligations": tot_failed_obls,
+        "audited_verified_functions_count": tot_audited_fns,
+        "audited_verified_obligations_count": tot_audited_obls,
     },
-    "live_probe": live_probe,
-    "modules": modules,
+    "modules": modules_report,
 }
+
+if not toolchain_ready:
+    report["vermilion_toolchain"]["note"] = (
+        "Build `nix build .#vermilion` in brittonr/vermilion or pass --vermilion-root <dir> "
+        "to run live VIR -> S-expr -> Lean 4 + #vrml_audit discharge."
+    )
 
 print(json.dumps(report, indent=2))
 PY

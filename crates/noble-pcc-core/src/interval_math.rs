@@ -501,8 +501,13 @@ pub fn ensure_ranges_disjoint(
     b_len: u64,
 ) -> Result<(), IntervalCoreError> {
     match ranges_disjoint_checked(a_base, a_len, b_base, b_len) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(IntervalCoreError::RangesOverlap),
+        Ok(disjoint) => {
+            if disjoint {
+                Ok(())
+            } else {
+                Err(IntervalCoreError::RangesOverlap)
+            }
+        }
         Err(e) => Err(e),
     }
 }

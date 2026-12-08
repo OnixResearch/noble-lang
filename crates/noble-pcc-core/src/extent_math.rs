@@ -785,9 +785,18 @@ pub fn half_open_ranges_disjoint(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> 
 pub fn check_three_region_call_geometry(
     geom: ThreeRegionCallGeometry,
 ) -> Result<(), ExtentCoreError> {
-    let in_end = check_ptr_nonnull_aligned_nowrap(geom.rdi, geom.rdx_len, geom.rdi_align)?;
-    let out_end = check_ptr_nonnull_aligned_nowrap(geom.rsi, geom.out_bytes, geom.rsi_align)?;
-    let (stack_lo, stack_len) = checked_stack_arena_range(geom.rsp, geom.stack_bytes)?;
+    let in_end = match check_ptr_nonnull_aligned_nowrap(geom.rdi, geom.rdx_len, geom.rdi_align) {
+        Ok(end) => end,
+        Err(e) => return Err(e),
+    };
+    let out_end = match check_ptr_nonnull_aligned_nowrap(geom.rsi, geom.out_bytes, geom.rsi_align) {
+        Ok(end) => end,
+        Err(e) => return Err(e),
+    };
+    let (stack_lo, stack_len) = match checked_stack_arena_range(geom.rsp, geom.stack_bytes) {
+        Ok(pair) => pair,
+        Err(e) => return Err(e),
+    };
     let stack_end = stack_lo + stack_len;
 
     if !half_open_ranges_disjoint(geom.rdi, in_end, geom.rsi, out_end) {
