@@ -1,9 +1,12 @@
 //! Phase 2 Boundary Binary Packager (`noble-package`):
 //! Packages a compiled StoreWorld `.nssa` kernel into a standalone, drop-in ELF64 PIC `.so`
-//! with a canonical BLAKE3 + keyed-MAC `boundary-package/v1` manifest envelope and C header.
+//! with a canonical BLAKE3 + domain-separated integrity-binding `boundary-package/v1` manifest
+//! envelope and C header.
 //!
 //! `noble-lower` is strictly **untrusted**: every emitted manifest is explicitly tagged
 //! `"admission_status": "unverified-build-artifact"` until independently certified by `noble-pcc`.
+//! Note: `keyed_mac_blake3` is derived from public 4-layer identity fields (domain-separated
+//! structural integrity binding, NOT a secret-key authentication MAC against bundle writers).
 
 use crate::store_world_regalloc::{
     compile_store_world_ssa_regalloc, RegallocStoreWorldArtifact,

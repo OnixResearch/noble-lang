@@ -5,8 +5,8 @@
 #      Builds & tests the entire locked Cargo workspace (`--locked`), enforces `clippy -D warnings`,
 #      enforces `noble-pcc` zero-dependency on `noble-lower`, builds release `noble-pcc` &
 #      `noble-lower`, and runs `bun scripts/verify-release-claims.mjs --check-only` (live
-#      `verify-release-profile --profile r5-hw-nvme-connected`, `r5-hw-full` DENY, 1-bit tamper
-#      DENY, and closed `ClaimRegistry` verification).
+#      `verify-release-profile --profile r5-hw-nvme-connected` & `r5-hw-full` positive controls,
+#      1-bit NVMe/GPU tamper DENY, and closed `ClaimRegistry` verification).
 #   2. `bun-and-hygiene` (ubuntu-24.04):
 #      Runs all fast Bun verification suites (Spec Dossier, D2 Linkset live JS<->Rust interop,
 #      Pure-Noble Browser WASM MVP, Dashboard, ULEB128/JSON AST regressions, Mneme vault hygiene,
@@ -420,6 +420,15 @@ jobs:
           run_exact_ignored pcc_report::tests::s1_live_producer_to_pcc_report_and_linkset_v2_leaf_roundtrip
           run_exact_ignored pcc_report::tests::s2_live_r5_composed_authorized_nvme_triple_kernel_admission_and_revalidation
           run_exact_ignored pcc_report::tests::s3_live_r5_authorized_nvme_submit_candidate_a_and_alt_and_negative_controls
+          run_exact_ignored release::option_b_sandbox::tests::kill_optb_escape_read_etc_hostname
+          run_exact_ignored release::option_b_sandbox::tests::kill_optb_escape_read_host_workspace_file
+          run_exact_ignored release::option_b_sandbox::tests::kill_optb_escape_write_outside_scratch
+          run_exact_ignored release::option_b_sandbox::tests::kill_optb_escape_host_env_scrubbed
+          run_exact_ignored release::option_b_sandbox::tests::kill_optb_escape_network_namespace_isolated
+          run_exact_ignored release::option_b_sandbox::tests::kill_optb_dos_cpu_infinite_loop
+          run_exact_ignored release::option_b_sandbox::tests::kill_optb_dos_memory_allocation_bomb
+          run_exact_ignored release::option_b_sandbox::tests::kill_optb_dos_oversized_export_quota
+          run_exact_ignored release::option_b_sandbox::tests::positive_control_optb_live_sandbox_verify_and_triple_kernel_replay
 
       - name: Execute Step 3 Day-30 North Star live admission, crossed A/B negative controls & 14/14 post-admission QEMU KVM acceptance on BOTH Candidate A and Blind Cross-Family AI Impl B using the SAME noble-pcc binary
         env:

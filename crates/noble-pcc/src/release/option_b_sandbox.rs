@@ -1115,18 +1115,29 @@ impl OptionBExportDag {
                 if let Some(part) = item.get("str").or_else(|| item.get("num")) {
                     if let Some(pre_id) = part.get("pre").and_then(|v| v.as_u64()) {
                         if let Some(prefix) = names.get(&pre_id) {
-                            if let Some(tail) = part
-                                .get("str")
-                                .and_then(|v| v.as_str())
-                                .map(ToString::to_string)
-                                .or_else(|| {
-                                    part.get("i").and_then(|v| v.as_u64()).map(|n| n.to_string())
-                                })
-                            {
+                            if let Some(tail_str) = part.get("str").and_then(|v| v.as_str()) {
+                                // P0-A guard: forbid embedded `.` inside a single Lean `str` name
+                                // segment so guillemet identifiers like `«NobleBase.spec»` can
+                                // NEVER collide with hierarchical `NobleBase.spec` after flattening.
+                                if tail_str.contains('.') {
+                                    return Err(ReleaseDenial::new(
+                                        "E_OPTB_EXPORT_INVALID",
+                                        format!(
+                                            "Option B export contains illegal `.` inside single name segment `{tail_str}`"
+                                        ),
+                                    ));
+                                }
                                 let full = if prefix.is_empty() {
-                                    tail
+                                    tail_str.to_string()
                                 } else {
-                                    format!("{prefix}.{tail}")
+                                    format!("{prefix}.{tail_str}")
+                                };
+                                names.insert(index, full);
+                            } else if let Some(n) = part.get("i").and_then(|v| v.as_u64()) {
+                                let full = if prefix.is_empty() {
+                                    n.to_string()
+                                } else {
+                                    format!("{prefix}.{n}")
                                 };
                                 names.insert(index, full);
                             }
@@ -1148,13 +1159,35 @@ impl OptionBExportDag {
                     .ok_or_else(|| {
                         ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "axiom missing integer name")
                     })?;
+                let type_expr = ax_obj
+                    .get("type")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "axiom missing integer type")
+                    })?;
+                let level_params_empty = ax_obj
+                    .get("levelParams")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.is_empty());
                 let name = names.get(&name_id).cloned().ok_or_else(|| {
                     ReleaseDenial::new(
                         "E_OPTB_EXPORT_INVALID",
                         format!("axiom references unknown name id {name_id}"),
                     )
                 })?;
-                axioms.insert(name);
+                axioms.insert(name.clone());
+                let decl = RawExportDecl {
+                    kind: "axiom",
+                    level_params_empty,
+                    type_expr,
+                    value_expr: None,
+                };
+                if all_decls.insert(name.clone(), decl).is_some() {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("duplicate declaration `{name}` in Option B export NDJSON"),
+                    ));
+                }
                 continue;
             }
 
@@ -1234,11 +1267,78 @@ impl OptionBExportDag {
                         format!("duplicate def `{name}` in Option B export NDJSON"),
                     ));
                 }
-                all_decls.insert(name, decl);
+                if all_decls.insert(name.clone(), decl).is_some() {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("duplicate declaration `{name}` in Option B export NDJSON"),
+                    ));
+                }
                 continue;
             }
 
             // Record inductive / ctor / rec declarations in `all_decls` for base closure pinning.
+            // Supports BOTH pinned `leanexport` 3.1.0 block format
+            // (`{"inductive":{"types":[...],"ctors":[...],"recs":[...]}}`) AND flat forms.
+            if let Some(ind_obj) = item.get("inductive") {
+                let mut parsed_block = false;
+                for (arr_key, kind) in [("types", "ind"), ("ctors", "ctor"), ("recs", "rec")] {
+                    if let Some(entries) = ind_obj.get(arr_key).and_then(|v| v.as_array()) {
+                        parsed_block = true;
+                        for entry in entries {
+                            let name_id = entry
+                                .get("name")
+                                .and_then(|v| v.as_u64())
+                                .ok_or_else(|| {
+                                    ReleaseDenial::new(
+                                        "E_OPTB_EXPORT_INVALID",
+                                        format!("inductive.{arr_key} entry missing integer name"),
+                                    )
+                                })?;
+                            let type_expr = entry
+                                .get("type")
+                                .and_then(|v| v.as_u64())
+                                .ok_or_else(|| {
+                                    ReleaseDenial::new(
+                                        "E_OPTB_EXPORT_INVALID",
+                                        format!("inductive.{arr_key} entry missing integer type"),
+                                    )
+                                })?;
+                            let name = names.get(&name_id).cloned().ok_or_else(|| {
+                                ReleaseDenial::new(
+                                    "E_OPTB_EXPORT_INVALID",
+                                    format!("inductive.{arr_key} references unknown name id {name_id}"),
+                                )
+                            })?;
+                            let level_params_empty = entry
+                                .get("levelParams")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|arr| arr.is_empty());
+                            if all_decls
+                                .insert(
+                                    name.clone(),
+                                    RawExportDecl {
+                                        kind,
+                                        level_params_empty,
+                                        type_expr,
+                                        value_expr: None,
+                                    },
+                                )
+                                .is_some()
+                            {
+                                return Err(ReleaseDenial::new(
+                                    "E_OPTB_EXPORT_INVALID",
+                                    format!(
+                                        "duplicate declaration `{name}` in Option B export NDJSON"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if parsed_block {
+                    continue;
+                }
+            }
             for (field, kind) in [("inductive", "ind"), ("ctor", "ctor"), ("rec", "rec")] {
                 if let Some(obj) = item.get(field) {
                     if let (Some(name_id), Some(type_expr)) = (
@@ -1250,15 +1350,25 @@ impl OptionBExportDag {
                                 .get("levelParams")
                                 .and_then(|v| v.as_array())
                                 .is_some_and(|arr| arr.is_empty());
-                            all_decls.insert(
-                                name,
-                                RawExportDecl {
-                                    kind,
-                                    level_params_empty,
-                                    type_expr,
-                                    value_expr: None,
-                                },
-                            );
+                            if all_decls
+                                .insert(
+                                    name.clone(),
+                                    RawExportDecl {
+                                        kind,
+                                        level_params_empty,
+                                        type_expr,
+                                        value_expr: None,
+                                    },
+                                )
+                                .is_some()
+                            {
+                                return Err(ReleaseDenial::new(
+                                    "E_OPTB_EXPORT_INVALID",
+                                    format!(
+                                        "duplicate declaration `{name}` in Option B export NDJSON"
+                                    ),
+                                ));
+                            }
                         }
                     }
                     break;
@@ -2110,6 +2220,7 @@ mod tests {
     // ------------------------------------------------------------------------
 
     #[test]
+    #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
     fn kill_optb_escape_read_etc_hostname() {
         let policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
         let tc = PinnedToolchain::pinned_for_test();
@@ -2134,6 +2245,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
     }
 
     #[test]
+    #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
     fn kill_optb_escape_read_host_workspace_file() {
         let policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
         let tc = PinnedToolchain::pinned_for_test();
@@ -2162,6 +2274,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
     }
 
     #[test]
+    #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
     fn kill_optb_escape_write_outside_scratch() {
         let policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
         let tc = PinnedToolchain::pinned_for_test();
@@ -2186,6 +2299,7 @@ theorem optb_target_prop : True := trivial
     }
 
     #[test]
+    #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
     fn kill_optb_escape_host_env_scrubbed() {
         let policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
         let tc = PinnedToolchain::pinned_for_test();
@@ -2215,6 +2329,7 @@ theorem optb_target_prop : True := trivial
     }
 
     #[test]
+    #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
     fn kill_optb_escape_network_namespace_isolated() {
         let policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
         let tc = PinnedToolchain::pinned_for_test();
@@ -2283,6 +2398,7 @@ theorem optb_target_prop : True := trivial
     // ------------------------------------------------------------------------
 
     #[test]
+    #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
     fn kill_optb_dos_cpu_infinite_loop() {
         let base_policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
         let tight = base_policy
@@ -2307,6 +2423,7 @@ theorem optb_target_prop : True := trivial
     }
 
     #[test]
+    #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
     fn kill_optb_dos_memory_allocation_bomb() {
         let base_policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
         // Tight 512 MiB AS cap + 5s wall cap so a 1 GiB ByteArray allocation fails immediately.
@@ -2335,6 +2452,7 @@ theorem optb_target_prop : True := trivial
     }
 
     #[test]
+    #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
     fn kill_optb_dos_oversized_export_quota() {
         let base_policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
         // 128-byte export quota is far smaller than any valid leanexport NDJSON stream.
@@ -2552,6 +2670,65 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
     // ------------------------------------------------------------------------
 
     #[test]
+    fn kill_optb_p0a_guillemet_name_collision_and_leanexport_inductive_block() {
+        let binding = sample_binding("slot_nvme_v2", 0xAA, 0xBB);
+        let expected = expected_nat_add_one_one_ast();
+
+        // (P0-A1) Single-segment guillemet name containing `.` (`«NobleBase.spec»`) MUST fail closed
+        // so it can never alias hierarchical `NobleBase.spec` after flattening.
+        let guillemet_ndjson = concat!(
+            r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+            "\n",
+            r#"{"in":1,"str":{"pre":0,"str":"NobleBase.spec"}}"#,
+            "\n"
+        );
+        let e_guil = verify_option_b_export(
+            guillemet_ndjson.as_bytes(),
+            &binding,
+            &expected,
+            &empty_base_closure(),
+        )
+        .expect_err("single name segment containing `.` MUST fail closed");
+        assert_eq!(e_guil.code, "E_OPTB_EXPORT_INVALID");
+
+        // (P0-A2) `leanexport` 3.1.0 block-format inductive (`{"inductive":{"types":[...],"ctors":[...],"recs":[...]}}`)
+        // injected under protected namespace `NobleBase.` MUST be parsed into `all_decls` and rejected!
+        let mut b = OptBTestDagBuilder::new();
+        b.add_binding_defs(&binding);
+        b.def_nat("NobleBase.magicConst", "42");
+        let target = b.build_nat_add_one_one_eq("Eq");
+        let proof = b.c("Eq.refl");
+        b.thm("optb_target_prop", &[], target, proof);
+        let clean_bytes = b.finish();
+        let pinned_digest = compute_pinned_base_decl_digest(&clean_bytes, "NobleBase.magicConst")
+            .expect("compute base digest");
+        let pinned_base = OptionBPinnedBaseClosure {
+            required_decl_digests: BTreeMap::from([(
+                "NobleBase.magicConst".to_string(),
+                pinned_digest,
+            )]),
+            protected_namespace_prefixes: vec!["NobleBase.".to_string()],
+        };
+
+        let mut injected = String::from_utf8(clean_bytes).expect("utf8");
+        injected.push_str(r#"{"in":9001,"str":{"pre":0,"str":"NobleBase"}}"#);
+        injected.push('\n');
+        injected.push_str(r#"{"in":9002,"str":{"pre":9001,"str":"Injected"}}"#);
+        injected.push('\n');
+        injected.push_str(r#"{"ie":9003,"sort":0}"#);
+        injected.push('\n');
+        injected.push_str(
+            r#"{"inductive":{"types":[{"name":9002,"levelParams":[],"type":9003}],"ctors":[],"recs":[]}}"#,
+        );
+        injected.push('\n');
+
+        let e_ind = verify_option_b_export(injected.as_bytes(), &binding, &expected, &pinned_base)
+            .expect_err("injected block-format inductive under protected prefix MUST fail closed");
+        assert_eq!(e_ind.code, "E_OPTB_UNPINNED_BASE_DECL");
+    }
+
+    #[test]
+    #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
     fn positive_control_optb_live_sandbox_verify_and_triple_kernel_replay() {
         let policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
         let tc = PinnedToolchain::pinned_for_test();

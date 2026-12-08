@@ -924,11 +924,51 @@ function main() {
         "live generic StoreWorld byte-refinement evidence on identical 3,433 NVMe bytes MUST fail closed with E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE"
       );
 
+      const liveFullPosRes = runCmd(
+        noblePccBin,
+        [
+          "verify-release-profile",
+          "--profile",
+          "r5-hw-full",
+          "--elf",
+          pvhElfPath,
+          "--require-live-replay",
+          ...oleanArgs,
+        ],
+        { label: "live replay positive control: verify-release-profile --profile r5-hw-full --require-live-replay" }
+      );
+      const liveFullPosReport = JSON.parse(liveFullPosRes.stdout);
+      assert.equal(liveFullPosReport.passed, true);
+      assert.equal(liveFullPosReport.live_replayed, true);
+      assert.equal(liveFullPosReport.admitted, true);
+      assert.equal(liveFullPosReport.authority_mode, "live-replayed-admitted-os-image");
+      assert.match(liveFullPosReport.admitted_os_image_digest, /^[0-9a-f]{64}$/);
+      assert.equal(liveFullPosReport.covered_rx_bytes, NVME_ENTRY.len + GPU_ENTRY.len);
+      assert.equal(liveFullPosReport.unverified_rx_bytes, 53937);
+      assert.equal(liveFullPosReport.entries.length, 2);
+      assert.equal(liveFullPosReport.entries[0].entry_symbol, NVME_ENTRY.symbol);
+      assert.equal(liveFullPosReport.entries[0].range_blake3, NVME_ENTRY.expectedBlake3);
+      assert.equal(liveFullPosReport.entries[0].composition_theorem, NVME_ENTRY.compositionTheorem);
+      assert.equal(liveFullPosReport.entries[0].live_replayed, true);
+      assert.match(liveFullPosReport.entries[0].release_receipt_blake3, /^[0-9a-f]{64}$/);
+      assert.equal(liveFullPosReport.entries[1].entry_symbol, GPU_ENTRY.symbol);
+      assert.equal(liveFullPosReport.entries[1].range_blake3, GPU_ENTRY.expectedBlake3);
+      assert.equal(liveFullPosReport.entries[1].spec_id, gpuSpecId);
+      assert.equal(liveFullPosReport.entries[1].contract_id, gpuContractId);
+      assert.equal(liveFullPosReport.entries[1].abi_id, gpuAbiId);
+      assert.equal(liveFullPosReport.entries[1].composition_theorem, GPU_ENTRY.compositionTheorem);
+      assert.equal(liveFullPosReport.entries[1].live_replayed, true);
+      assert.match(liveFullPosReport.entries[1].release_receipt_blake3, /^[0-9a-f]{64}$/);
+
       liveReplaySummary = {
         connected_positive_admitted: livePosReport.admitted,
         connected_composition_theorem: livePosReport.entries[0].composition_theorem,
         admitted_os_image_digest: livePosReport.admitted_os_image_digest,
         release_receipt_blake3: livePosReport.entries[0].release_receipt_blake3,
+        r5_hw_full_admitted: liveFullPosReport.admitted,
+        r5_hw_full_unverified_rx_bytes: liveFullPosReport.unverified_rx_bytes,
+        r5_hw_full_gpu_composition_theorem: liveFullPosReport.entries[1].composition_theorem,
+        r5_hw_full_admitted_os_image_digest: liveFullPosReport.admitted_os_image_digest,
         generic_identical_bytes_neg_control: "E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE",
       };
     }
