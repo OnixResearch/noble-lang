@@ -1,0 +1,4197 @@
+#![forbid(unsafe_code)]
+//! Untrusted Superoptimizing x86-64 + AVX2 256-Bit SIMD Backend for Leaf `StoreWorld` SSA (`noble-lower`).
+//!
+//! **Strict TCB Boundary (`AGENTS.md §3`):**
+//! - This module is 100% **UNTRUSTED** and emits **ZERO** Lean source code, **ZERO** proof
+//!   tactics, **ZERO** theorem statements, and **ZERO** `independent_kernel_verified` flags.
+//! - Every emitted compact immediate-operand, `[base + disp]`, `lea`, `imul r, r, imm`,
+//!   `mov r32, r32`, `shl/shr r, 1`, and AVX2 VEX (`0xC5`/`0xC4` `vmovdqu`/`vpaddd`/`vpxor`/
+//!   `vzeroupper`) instruction matches the formal semantics in
+//!   `verification/gpu-lower/proofs/X86_64RegAllocSuperoptSem.lean` bit-for-bit.
+//! - Emits a strictly data-only [`SuperoptWitness`] recording applied rewrites and AVX2 vector
+//!   sites alongside the standalone PIC ELF64 `.so` and raw `.text` bytes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use noble_ssa::nssa_call_ir::{CallError, CalleeRegistry, LoadWidth, ScalarBinOp};
+use noble_ssa::nssa_store_world_ir::{
+    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldSsaProgram, StoreWorldStmt,
+};
+use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
+
+use crate::nssa_call_emit::package_linked_pic_elf64_so;
+use crate::store_world_regalloc::compile_store_world_regalloc;
+
+/// Data-only schema identifier for untrusted superoptimizer witnesses.
+pub const SUPEROPT_WITNESS_SCHEMA: &str = "noble-store-world-superopt-witness/v1";
+
+static PARITY_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Hardware x86-64 64-bit general-purpose registers (System V AMD64 encoding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum Gpr {
+    Rax = 0,
+    Rcx = 1,
+    Rdx = 2,
+    Rbx = 3,
+    Rsp = 4,
+    Rbp = 5,
+    Rsi = 6,
+    Rdi = 7,
+    R8 = 8,
+    R9 = 9,
+    R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15,
+}
+
+impl Gpr {
+    const fn enc(self) -> u8 {
+        self as u8
+    }
+
+    const fn low3(self) -> u8 {
+        (self as u8) & 7
+    }
+
+    const fn is_ext(self) -> bool {
+        (self as u8) >= 8
+    }
+
+    const fn is_callee_saved(self) -> bool {
+        matches!(
+            self,
+            Self::Rbx | Self::R12 | Self::R13 | Self::R14 | Self::R15
+        )
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Rax => "rax",
+            Self::Rcx => "rcx",
+            Self::Rdx => "rdx",
+            Self::Rbx => "rbx",
+            Self::Rsp => "rsp",
+            Self::Rbp => "rbp",
+            Self::Rsi => "rsi",
+            Self::Rdi => "rdi",
+            Self::R8 => "r8",
+            Self::R9 => "r9",
+            Self::R10 => "r10",
+            Self::R11 => "r11",
+            Self::R12 => "r12",
+            Self::R13 => "r13",
+            Self::R14 => "r14",
+            Self::R15 => "r15",
+        }
+    }
+}
+
+/// Hardware AVX2 256-bit YMM register index (`ymm0..ymm15`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Ymm {
+    Ymm0 = 0,
+    Ymm1 = 1,
+}
+
+impl Ymm {
+    const fn enc(self) -> u8 {
+        self as u8
+    }
+
+    const fn low3(self) -> u8 {
+        (self as u8) & 7
+    }
+
+    const fn is_ext(self) -> bool {
+        (self as u8) >= 8
+    }
+}
+
+/// Expanded 11-register leaf allocatable pool:
+/// caller-saved `rdi, rsi, r8..r11` first (zero save/restore cost; arg0/arg1 stay in place!),
+/// then callee-saved `rbx, r12..r15`. Scratch regs are `rax, rcx, rdx`.
+const SUPEROPT_POOL: [Gpr; 11] = [
+    Gpr::Rdi,
+    Gpr::Rsi,
+    Gpr::R8,
+    Gpr::R9,
+    Gpr::R10,
+    Gpr::R11,
+    Gpr::Rbx,
+    Gpr::R12,
+    Gpr::R13,
+    Gpr::R14,
+    Gpr::R15,
+];
+
+const ENTRY_ARG_REGS: [Gpr; 4] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx];
+
+/// AVX2 SIMD vectorization pattern recognized by the superoptimizer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuperoptSimdKind {
+    Xor32Bytes,
+    Add32x8Lanes,
+    Copy32Bytes,
+    Add32x8WithCondMirror,
+}
+
+/// Data-only witness entry for a vectorized AVX2 SIMD site (zero Lean/proof fields).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuperoptSimdSite {
+    pub kind: SuperoptSimdKind,
+    pub byte_offset: usize,
+    pub byte_len: usize,
+    pub vector_chunks: usize,
+    pub scalar_iters_replaced: usize,
+    pub runtime_alias_guarded: bool,
+}
+
+/// Counts of superoptimization rewrites applied during lowering.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuperoptPassStats {
+    pub imm_alu_folded: usize,
+    pub imm_cmp_folded: usize,
+    pub imm_shift_folded: usize,
+    pub imm_mul_folded: usize,
+    pub mov32_zext_folded: usize,
+    pub disp_mem_folded: usize,
+    pub addr_index_folded: usize,
+    pub lea_folded: usize,
+    pub short_branch_relaxed: usize,
+    pub avx2_xor32_loops: usize,
+    pub avx2_add32_8x_loops: usize,
+    pub avx2_copy32_loops: usize,
+    pub avx2_instructions_emitted: usize,
+}
+
+/// Strictly data-only witness emitted by `compile_store_world_superopt`.
+/// Contains ZERO Lean code, ZERO proof terms, and ZERO verification status flags.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuperoptWitness {
+    pub schema: String,
+    pub trust_role: String,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub text_blake3: String,
+    pub raw_text_blake3: String,
+    pub isa_required: String,
+    pub stats: SuperoptPassStats,
+    pub simd_sites: Vec<SuperoptSimdSite>,
+}
+
+/// Compiled superoptimized leaf `StoreWorld` artifact.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SuperoptStoreWorldArtifact {
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub text_len: usize,
+    pub baseline_regalloc_text_len: usize,
+    pub size_reduction_bytes: isize,
+    pub size_reduction_pct: f64,
+    pub frame_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub saved_callee_regs: Vec<String>,
+    pub text_blake3: String,
+    pub raw_text_blake3: String,
+    pub elf_blake3: String,
+    pub witness: SuperoptWitness,
+    #[serde(skip)]
+    pub text_bytes: Vec<u8>,
+    #[serde(skip)]
+    pub elf_bytes: Vec<u8>,
+}
+
+/// Per-kernel result from live AMD Zen 5 `PROT_NONE` + poisoned-stack silicon parity & latency benchmark.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SuperoptKernelParityResult {
+    pub kernel_name: String,
+    pub calls_executed: u64,
+    pub mismatches: u64,
+    pub clobbers: u64,
+    pub baseline_text_len: usize,
+    pub superopt_text_len: usize,
+    pub size_reduction_pct: f64,
+    pub baseline_ns_per_call: f64,
+    pub superopt_ns_per_call: f64,
+    pub speedup_ratio: f64,
+    pub avx2_instructions: usize,
+}
+
+/// Aggregate result of the live AMD Zen 5 `PROT_NONE` guarded parity suite.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SuperoptSiliconParityReport {
+    pub total_calls: u64,
+    pub total_mismatches: u64,
+    pub total_clobbers: u64,
+    pub kernels: Vec<SuperoptKernelParityResult>,
+}
+
+// ============================================================================
+// Internal IR & Analysis: Constants, Pointer Offsets, Foldable Addr-Idx, SIMD
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotLoc {
+    Const(u64),
+    FusedCond,
+    FoldedAddr { base_idx_slot: usize, disp: i32 },
+    Reg(Gpr),
+    Stack(u32),
+    Dead,
+}
+
+/// Derived base+const pointer provenance (`slot == root_slot + const_off`) for static alias proofs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PtrOrigin {
+    root: usize,
+    offset: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimdLoopPlan {
+    /// `for i in 0..(32 * chunks)`: `dst[i] = src1[i] ^ src2[i]` (u8).
+    Xor32 {
+        dst_slot: usize,
+        src1_slot: usize,
+        src2_slot: usize,
+        iter_slot: usize,
+        chunks: usize,
+    },
+    /// `for i in 0..(8 * chunks)`: `dst[4*i] = (src1[4*i] + src2[4*i]) & 0xffffffff` (u32).
+    Add32x8 {
+        dst_slot: usize,
+        src1_slot: usize,
+        src2_slot: usize,
+        iter_slot: usize,
+        chunks: usize,
+        mirror_cond_slot: Option<usize>,
+        mirror_dst_slot: Option<usize>,
+    },
+    /// `for i in 0..(8 * chunks)`: `dst[dst_disp + 4*i] = src[4*i]` (u32).
+    Copy32 {
+        dst_slot: usize,
+        dst_disp: i32,
+        src_slot: usize,
+        iter_slot: usize,
+        chunks: usize,
+    },
+}
+
+fn fits_i32(v: u64) -> Option<i32> {
+    let s = v as i64;
+    i32::try_from(s).ok()
+}
+
+fn fits_i8(v: i32) -> Option<i8> {
+    i8::try_from(v).ok()
+}
+
+fn is_cmp_op(op: ScalarBinOp) -> bool {
+    matches!(
+        op,
+        ScalarBinOp::Eq
+            | ScalarBinOp::Ne
+            | ScalarBinOp::Ult
+            | ScalarBinOp::Ule
+            | ScalarBinOp::Slt
+            | ScalarBinOp::Sle
+    )
+}
+
+fn flatten_pairs<'a>(stmt: &'a StoreWorldStmt, out: &mut Vec<&'a StoreWorldStmt>) {
+    match stmt {
+        StoreWorldStmt::Pair(a, b) => {
+            flatten_pairs(a, out);
+            flatten_pairs(b, out);
+        }
+        StoreWorldStmt::Nop => {}
+        other => out.push(other),
+    }
+}
+
+fn collect_written_slots(stmt: &StoreWorldStmt, out: &mut BTreeMap<usize, usize>) {
+    match stmt {
+        StoreWorldStmt::Nop | StoreWorldStmt::Store { .. } | StoreWorldStmt::StoreBE { .. } => {}
+        StoreWorldStmt::SetConst { dst, .. }
+        | StoreWorldStmt::Copy { dst, .. }
+        | StoreWorldStmt::BinOp { dst, .. }
+        | StoreWorldStmt::Load { dst, .. }
+        | StoreWorldStmt::LoadBE { dst, .. }
+        | StoreWorldStmt::Call { dst, .. }
+        | StoreWorldStmt::CallSW { dst, .. } => {
+            *out.entry(*dst).or_insert(0) += 1;
+        }
+        StoreWorldStmt::IfNz {
+            then_body,
+            else_body,
+            ..
+        } => {
+            collect_written_slots(then_body, out);
+            collect_written_slots(else_body, out);
+        }
+        StoreWorldStmt::ForLoop {
+            iter_slot, body, ..
+        } => {
+            *out.entry(*iter_slot).or_insert(0) += 2;
+            collect_written_slots(body, out);
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            collect_written_slots(a, out);
+            collect_written_slots(b, out);
+        }
+    }
+}
+
+fn collect_scoped_single_def_consts(
+    stmt: &StoreWorldStmt,
+    writes: &BTreeMap<usize, usize>,
+    total_reads: &BTreeMap<usize, usize>,
+    arity: usize,
+    out: &mut BTreeMap<usize, u64>,
+) {
+    struct Ctx<'a> {
+        writes: &'a BTreeMap<usize, usize>,
+        total_reads: &'a BTreeMap<usize, usize>,
+        arity: usize,
+        seen_read: BTreeSet<usize>,
+        out: &'a mut BTreeMap<usize, u64>,
+    }
+
+    fn walk(
+        stmt: &StoreWorldStmt,
+        ctx: &mut Ctx<'_>,
+        in_branch: bool,
+        scope_reads: Option<&BTreeMap<usize, usize>>,
+    ) {
+        match stmt {
+            StoreWorldStmt::Pair(a, b) => {
+                walk(a, ctx, in_branch, scope_reads);
+                walk(b, ctx, in_branch, scope_reads);
+            }
+            StoreWorldStmt::SetConst { dst, imm } => {
+                if *dst >= ctx.arity
+                    && ctx.writes.get(dst).copied().unwrap_or(0) == 1
+                    && !ctx.seen_read.contains(dst)
+                {
+                    let all_reads_in_scope = if !in_branch {
+                        true
+                    } else if let Some(sr) = scope_reads {
+                        sr.get(dst).copied().unwrap_or(0)
+                            == ctx.total_reads.get(dst).copied().unwrap_or(0)
+                    } else {
+                        false
+                    };
+                    if all_reads_in_scope {
+                        ctx.out.insert(*dst, *imm);
+                    }
+                }
+            }
+            StoreWorldStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                ctx.seen_read.insert(*cond);
+                let mut then_reads = BTreeMap::new();
+                count_slot_reads(then_body, &mut then_reads);
+                walk(then_body, ctx, true, Some(&then_reads));
+                let mut else_reads = BTreeMap::new();
+                count_slot_reads(else_body, &mut else_reads);
+                walk(else_body, ctx, true, Some(&else_reads));
+            }
+            StoreWorldStmt::ForLoop {
+                count_slot, body, ..
+            } => {
+                ctx.seen_read.insert(*count_slot);
+                let mut body_reads = BTreeMap::new();
+                count_slot_reads(body, &mut body_reads);
+                walk(body, ctx, true, Some(&body_reads));
+            }
+            StoreWorldStmt::Copy { src, .. } => {
+                ctx.seen_read.insert(*src);
+            }
+            StoreWorldStmt::BinOp { lhs, rhs, .. } => {
+                ctx.seen_read.insert(*lhs);
+                ctx.seen_read.insert(*rhs);
+            }
+            StoreWorldStmt::Load { base, idx, .. } | StoreWorldStmt::LoadBE { base, idx, .. } => {
+                ctx.seen_read.insert(*base);
+                ctx.seen_read.insert(*idx);
+            }
+            StoreWorldStmt::Store { base, idx, val, .. }
+            | StoreWorldStmt::StoreBE { base, idx, val, .. } => {
+                ctx.seen_read.insert(*base);
+                ctx.seen_read.insert(*idx);
+                ctx.seen_read.insert(*val);
+            }
+            StoreWorldStmt::Call { args, .. } | StoreWorldStmt::CallSW { args, .. } => {
+                for &a in args {
+                    ctx.seen_read.insert(a);
+                }
+            }
+            StoreWorldStmt::Nop => {}
+        }
+    }
+
+    let mut ctx = Ctx {
+        writes,
+        total_reads,
+        arity,
+        seen_read: BTreeSet::new(),
+        out,
+    };
+    walk(stmt, &mut ctx, false, None);
+}
+
+fn collect_top_level_ptr_origins(
+    stmt: &StoreWorldStmt,
+    writes: &BTreeMap<usize, usize>,
+    consts: &BTreeMap<usize, u64>,
+    arity: usize,
+    out: &mut BTreeMap<usize, PtrOrigin>,
+) {
+    for a in 0..arity {
+        if writes.get(&a).copied().unwrap_or(0) == 0 {
+            out.entry(a).or_insert(PtrOrigin { root: a, offset: 0 });
+        }
+    }
+    match stmt {
+        StoreWorldStmt::Pair(a, b) => {
+            collect_top_level_ptr_origins(a, writes, consts, arity, out);
+            collect_top_level_ptr_origins(b, writes, consts, arity, out);
+        }
+        StoreWorldStmt::BinOp {
+            op: ScalarBinOp::Add,
+            dst,
+            lhs,
+            rhs,
+        } if *dst >= arity && writes.get(dst).copied().unwrap_or(0) == 1 => {
+            if let (Some(base), Some(&c)) = (out.get(lhs).copied(), consts.get(rhs)) {
+                if let Some(off) = base.offset.checked_add(c as i64) {
+                    out.insert(
+                        *dst,
+                        PtrOrigin {
+                            root: base.root,
+                            offset: off,
+                        },
+                    );
+                }
+            } else if let (Some(base), Some(&c)) = (out.get(rhs).copied(), consts.get(lhs)) {
+                if let Some(off) = base.offset.checked_add(c as i64) {
+                    out.insert(
+                        *dst,
+                        PtrOrigin {
+                            root: base.root,
+                            offset: off,
+                        },
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Static proof that writing `[dst, dst + span)` has zero forward RAW overlap with `[src, src + span)`.
+fn provably_no_forward_overlap(
+    dst_slot: usize,
+    dst_disp: i64,
+    src_slot: usize,
+    span: i64,
+    origins: &BTreeMap<usize, PtrOrigin>,
+) -> bool {
+    if dst_slot == src_slot && dst_disp == 0 {
+        return true;
+    }
+    if let (Some(d), Some(s)) = (origins.get(&dst_slot), origins.get(&src_slot)) {
+        if d.root == s.root {
+            let diff = (d.offset + dst_disp) - s.offset;
+            // Forward RAW overlap occurs iff 1 <= diff < span.
+            return diff <= 0 || diff >= span;
+        }
+    }
+    false
+}
+
+/// Detect whether a `ForLoop` matches one of the formally verified AVX2 SIMD vector loop schemas.
+fn detect_simd_loop(
+    count_slot: usize,
+    iter_slot: usize,
+    body: &StoreWorldStmt,
+    consts: &BTreeMap<usize, u64>,
+    slot_reads: &BTreeMap<usize, usize>,
+) -> Option<SimdLoopPlan> {
+    let count = *consts.get(&count_slot)?;
+    let mut seq = Vec::new();
+    flatten_pairs(body, &mut seq);
+
+    // Helper: check that a temporary slot is only read inside the loop (never escapes after loop)
+    // by verifying its total read count equals expected_reads.
+    let single_use = |s: usize, expected: usize| -> bool {
+        slot_reads.get(&s).copied().unwrap_or(0) == expected
+    };
+
+    // Pattern 1: 32*K byte XOR loop:
+    //   %a = load.u8 %s1, %i
+    //   %b = load.u8 %s2, %i
+    //   %x = xor %a, %b
+    //   store.u8 %dst, %i, %x
+    if count >= 32 && count % 32 == 0 && count <= 4096 && seq.len() == 4 {
+        if let (
+            StoreWorldStmt::Load {
+                rc: MemRegionClass::Ram,
+                width: LoadWidth::U8,
+                dst: a,
+                base: s1,
+                idx: i1,
+            },
+            StoreWorldStmt::Load {
+                rc: MemRegionClass::Ram,
+                width: LoadWidth::U8,
+                dst: b,
+                base: s2,
+                idx: i2,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Bxor,
+                dst: x,
+                lhs,
+                rhs,
+            },
+            StoreWorldStmt::Store {
+                rc: MemRegionClass::Ram,
+                width: StoreWidth::U8,
+                base: dst,
+                idx: i3,
+                val,
+            },
+        ) = (seq[0], seq[1], seq[2], seq[3])
+        {
+            let xor_uses_ab = (*lhs == *a && *rhs == *b) || (*lhs == *b && *rhs == *a);
+            if *i1 == iter_slot
+                && *i2 == iter_slot
+                && *i3 == iter_slot
+                && xor_uses_ab
+                && *val == *x
+                && *s1 != iter_slot
+                && *s2 != iter_slot
+                && *dst != iter_slot
+                && *a != *b
+                && *a != *s2
+                && *a != *dst
+                && *b != *dst
+                && *x != *dst
+                && single_use(*a, 1)
+                && single_use(*b, 1)
+                && single_use(*x, 1)
+            {
+                return Some(SimdLoopPlan::Xor32 {
+                    dst_slot: *dst,
+                    src1_slot: *s1,
+                    src2_slot: *s2,
+                    iter_slot,
+                    chunks: (count / 32) as usize,
+                });
+            }
+        }
+    }
+
+    // Helper for u32 offset computation at loop start:
+    //   %o = shl %i, 2
+    //   optional: %om = and %o, mask  (where mask >= (count - 1) * 4 and mask & 3 == 0 and (mask+4) power of 2)
+    let match_u32_offset = |stmts: &[&StoreWorldStmt]| -> Option<(usize, usize)> {
+        if stmts.is_empty() {
+            return None;
+        }
+        let StoreWorldStmt::BinOp {
+            op: ScalarBinOp::Shl,
+            dst: raw_off,
+            lhs,
+            rhs,
+        } = stmts[0]
+        else {
+            return None;
+        };
+        if *lhs != iter_slot || consts.get(rhs).copied() != Some(2) {
+            return None;
+        }
+        if stmts.len() >= 2 {
+            if let StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst: masked_off,
+                lhs: m_lhs,
+                rhs: m_rhs,
+            } = stmts[1]
+            {
+                if *m_lhs == *raw_off {
+                    if let Some(&mask) = consts.get(m_rhs) {
+                        let span_bytes = count.saturating_mul(4);
+                        if span_bytes > 0
+                            && (mask + 4).is_power_of_two()
+                            && mask + 4 >= span_bytes
+                            && (mask & 3) == 0
+                            && single_use(*raw_off, 1)
+                        {
+                            return Some((*masked_off, 2));
+                        }
+                    }
+                }
+            }
+        }
+        Some((*raw_off, 1))
+    };
+
+    // Pattern 2: 8*K x u32 lane-add loop (including ChaCha20 state finalization!):
+    //   %off = (i << 2) [& mask]
+    //   %a = load.u32 %s1, %off
+    //   %b = load.u32 %s2, %off
+    //   %sum = add %a, %b
+    //   %out = and %sum, 0xffffffff
+    //   store.u32 %dst, %off, %out
+    //   [optional: if %cond { store.u32 %dst2, %off, %out }]
+    if count >= 8 && count % 8 == 0 && count <= 1024 {
+        if let Some((off_slot, off_consumed)) = match_u32_offset(&seq) {
+            let tail = &seq[off_consumed..];
+            if tail.len() == 5 || tail.len() == 6 {
+                if let (
+                    StoreWorldStmt::Load {
+                        rc: MemRegionClass::Ram,
+                        width: LoadWidth::U32,
+                        dst: a,
+                        base: s1,
+                        idx: i1,
+                    },
+                    StoreWorldStmt::Load {
+                        rc: MemRegionClass::Ram,
+                        width: LoadWidth::U32,
+                        dst: b,
+                        base: s2,
+                        idx: i2,
+                    },
+                    StoreWorldStmt::BinOp {
+                        op: ScalarBinOp::Add,
+                        dst: sum,
+                        lhs,
+                        rhs,
+                    },
+                    StoreWorldStmt::BinOp {
+                        op: ScalarBinOp::Band,
+                        dst: out_w,
+                        lhs: m_lhs,
+                        rhs: m_rhs,
+                    },
+                    StoreWorldStmt::Store {
+                        rc: MemRegionClass::Ram,
+                        width: StoreWidth::U32,
+                        base: dst,
+                        idx: i3,
+                        val,
+                    },
+                ) = (tail[0], tail[1], tail[2], tail[3], tail[4])
+                {
+                    let add_uses_ab = (*lhs == *a && *rhs == *b) || (*lhs == *b && *rhs == *a);
+                    let mask_is_u32 = (*m_lhs == *sum && consts.get(m_rhs).copied() == Some(0xffff_ffff))
+                        || (*m_rhs == *sum && consts.get(m_lhs).copied() == Some(0xffff_ffff));
+                    let mirror_info = if tail.len() == 6 {
+                        if let StoreWorldStmt::IfNz {
+                            cond,
+                            then_body,
+                            else_body,
+                        } = tail[5]
+                        {
+                            let mut tseq = Vec::new();
+                            let mut eseq = Vec::new();
+                            flatten_pairs(then_body, &mut tseq);
+                            flatten_pairs(else_body, &mut eseq);
+                            if eseq.is_empty() && tseq.len() == 1 {
+                                if let StoreWorldStmt::Store {
+                                    rc: MemRegionClass::Ram,
+                                    width: StoreWidth::U32,
+                                    base: m_dst,
+                                    idx: m_idx,
+                                    val: m_val,
+                                } = tseq[0]
+                                {
+                                    if *m_idx == off_slot && *m_val == *out_w {
+                                        Some((Some(*cond), Some(*m_dst)))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some((None, None))
+                    };
+                    if let Some((mirror_cond_slot, mirror_dst_slot)) = mirror_info {
+                        let expected_off_reads = if mirror_cond_slot.is_some() { 4 } else { 3 };
+                        let expected_out_reads = if mirror_cond_slot.is_some() { 2 } else { 1 };
+                        if *i1 == off_slot
+                            && *i2 == off_slot
+                            && *i3 == off_slot
+                            && add_uses_ab
+                            && mask_is_u32
+                            && *val == *out_w
+                            && single_use(off_slot, expected_off_reads)
+                            && single_use(*a, 1)
+                            && single_use(*b, 1)
+                            && single_use(*sum, 1)
+                            && single_use(*out_w, expected_out_reads)
+                        {
+                            return Some(SimdLoopPlan::Add32x8 {
+                                dst_slot: *dst,
+                                src1_slot: *s1,
+                                src2_slot: *s2,
+                                iter_slot,
+                                chunks: (count / 8) as usize,
+                                mirror_cond_slot,
+                                mirror_dst_slot,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Pattern 3: 8*K x u32 copy loop (e.g., ChaCha20 key & state copy):
+            //   %off = (i << 2) [& mask]
+            //   %v = load.u32 %src, %off
+            //   [optional: %dst_off = add %off, disp; %dst_m = and %dst_off, mask2]
+            //   store.u32 %dst, %off_or_dst_m, %v
+            if tail.len() == 2 {
+                if let (
+                    StoreWorldStmt::Load {
+                        rc: MemRegionClass::Ram,
+                        width: LoadWidth::U32,
+                        dst: v,
+                        base: src,
+                        idx: i1,
+                    },
+                    StoreWorldStmt::Store {
+                        rc: MemRegionClass::Ram,
+                        width: StoreWidth::U32,
+                        base: dst,
+                        idx: i2,
+                        val,
+                    },
+                ) = (tail[0], tail[1])
+                {
+                    if *i1 == off_slot
+                        && *i2 == off_slot
+                        && *val == *v
+                        && single_use(off_slot, 2)
+                        && single_use(*v, 1)
+                    {
+                        return Some(SimdLoopPlan::Copy32 {
+                            dst_slot: *dst,
+                            dst_disp: 0,
+                            src_slot: *src,
+                            iter_slot,
+                            chunks: (count / 8) as usize,
+                        });
+                    }
+                }
+            } else if tail.len() == 4 {
+                if let (
+                    StoreWorldStmt::Load {
+                        rc: MemRegionClass::Ram,
+                        width: LoadWidth::U32,
+                        dst: v,
+                        base: src,
+                        idx: i1,
+                    },
+                    StoreWorldStmt::BinOp {
+                        op: ScalarBinOp::Add,
+                        dst: d_off,
+                        lhs: a_lhs,
+                        rhs: a_rhs,
+                    },
+                    StoreWorldStmt::BinOp {
+                        op: ScalarBinOp::Band,
+                        dst: d_mask,
+                        lhs: m_lhs,
+                        rhs: m_rhs,
+                    },
+                    StoreWorldStmt::Store {
+                        rc: MemRegionClass::Ram,
+                        width: StoreWidth::U32,
+                        base: dst,
+                        idx: i2,
+                        val,
+                    },
+                ) = (tail[0], tail[1], tail[2], tail[3])
+                {
+                    let disp_opt = if *a_lhs == off_slot {
+                        consts.get(a_rhs).copied()
+                    } else if *a_rhs == off_slot {
+                        consts.get(a_lhs).copied()
+                    } else {
+                        None
+                    };
+                    let mask2_opt = if *m_lhs == *d_off {
+                        consts.get(m_rhs).copied()
+                    } else if *m_rhs == *d_off {
+                        consts.get(m_lhs).copied()
+                    } else {
+                        None
+                    };
+                    if let (Some(disp_u64), Some(mask2)) = (disp_opt, mask2_opt) {
+                        if let Some(disp_i32) = fits_i32(disp_u64) {
+                            let end_byte = disp_u64.saturating_add(count.saturating_mul(4));
+                            if *i1 == off_slot
+                                && *i2 == *d_mask
+                                && *val == *v
+                                && disp_i32 >= 0
+                                && (mask2 + 4).is_power_of_two()
+                                && mask2 + 4 >= end_byte
+                                && (mask2 & 3) == 0
+                                && single_use(off_slot, 2)
+                                && single_use(*v, 1)
+                                && single_use(*d_off, 1)
+                                && single_use(*d_mask, 1)
+                            {
+                                return Some(SimdLoopPlan::Copy32 {
+                                    dst_slot: *dst,
+                                    dst_disp: disp_i32,
+                                    src_slot: *src,
+                                    iter_slot,
+                                    chunks: (count / 8) as usize,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+// ============================================================================
+// Pass 1: Live-Range Analysis, Address-Index Folding & 11-Reg Interval Coloring
+// ============================================================================
+
+fn count_slot_reads(stmt: &StoreWorldStmt, reads: &mut BTreeMap<usize, usize>) {
+    let mut bump = |s: usize| *reads.entry(s).or_insert(0) += 1;
+    match stmt {
+        StoreWorldStmt::Nop | StoreWorldStmt::SetConst { .. } => {}
+        StoreWorldStmt::Copy { src, .. } => bump(*src),
+        StoreWorldStmt::BinOp { lhs, rhs, .. } => {
+            bump(*lhs);
+            bump(*rhs);
+        }
+        StoreWorldStmt::Load { base, idx, .. } | StoreWorldStmt::LoadBE { base, idx, .. } => {
+            bump(*base);
+            bump(*idx);
+        }
+        StoreWorldStmt::Store { base, idx, val, .. }
+        | StoreWorldStmt::StoreBE { base, idx, val, .. } => {
+            bump(*base);
+            bump(*idx);
+            bump(*val);
+        }
+        StoreWorldStmt::Call { args, .. } | StoreWorldStmt::CallSW { args, .. } => {
+            for &a in args {
+                bump(a);
+            }
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            bump(*cond);
+            count_slot_reads(then_body, reads);
+            count_slot_reads(else_body, reads);
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot, body, ..
+        } => {
+            bump(*count_slot);
+            count_slot_reads(body, reads);
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            count_slot_reads(a, reads);
+            count_slot_reads(b, reads);
+        }
+    }
+}
+
+fn find_fused_conds(
+    stmt: &StoreWorldStmt,
+    writes: &BTreeMap<usize, usize>,
+    reads: &BTreeMap<usize, usize>,
+    fused: &mut BTreeSet<usize>,
+) {
+    let mut seq = Vec::new();
+    flatten_pairs(stmt, &mut seq);
+    for idx in 0..seq.len() {
+        if idx + 1 < seq.len() {
+            if let (
+                StoreWorldStmt::BinOp { op, dst, .. },
+                StoreWorldStmt::IfNz { cond, .. },
+            ) = (seq[idx], seq[idx + 1])
+            {
+                if is_cmp_op(*op)
+                    && *dst == *cond
+                    && writes.get(dst).copied().unwrap_or(0) == 1
+                    && reads.get(dst).copied().unwrap_or(0) == 1
+                {
+                    fused.insert(*dst);
+                }
+            }
+        }
+        match seq[idx] {
+            StoreWorldStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                find_fused_conds(then_body, writes, reads, fused);
+                find_fused_conds(else_body, writes, reads, fused);
+            }
+            StoreWorldStmt::ForLoop { body, .. } => {
+                find_fused_conds(body, writes, reads, fused);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Detect single-assignment, single-use `%addr_idx = i64.add %base_idx, const` slots
+/// consumed solely as the `idx` operand of RAM `Load`/`Store`/`LoadBE`/`StoreBE`, where
+/// `%base_idx` is single-assignment (so its value cannot change between definition and use!).
+fn find_foldable_addr_indices(
+    stmt: &StoreWorldStmt,
+    writes: &BTreeMap<usize, usize>,
+    reads: &BTreeMap<usize, usize>,
+    consts: &BTreeMap<usize, u64>,
+    arity: usize,
+    ret_slot: usize,
+    out: &mut BTreeMap<usize, (usize, i32)>,
+) {
+    struct Ctx<'a> {
+        writes: &'a BTreeMap<usize, usize>,
+        reads: &'a BTreeMap<usize, usize>,
+        consts: &'a BTreeMap<usize, u64>,
+        arity: usize,
+        ret_slot: usize,
+        candidates: BTreeMap<usize, (usize, i32)>,
+        non_mem_idx_uses: BTreeSet<usize>,
+        mem_idx_uses: BTreeSet<usize>,
+    }
+
+    fn walk(stmt: &StoreWorldStmt, ctx: &mut Ctx<'_>) {
+        match stmt {
+            StoreWorldStmt::Pair(a, b) => {
+                walk(a, ctx);
+                walk(b, ctx);
+            }
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                ctx.non_mem_idx_uses.insert(*lhs);
+                ctx.non_mem_idx_uses.insert(*rhs);
+                if *dst >= ctx.arity
+                    && *dst != ctx.ret_slot
+                    && ctx.writes.get(dst).copied().unwrap_or(0) == 1
+                    && ctx.reads.get(dst).copied().unwrap_or(0) >= 1
+                {
+                    let candidate = if let Some(&c) = ctx.consts.get(rhs) {
+                        fits_i32(c).map(|d| (*lhs, d))
+                    } else if let Some(&c) = ctx.consts.get(lhs) {
+                        fits_i32(c).map(|d| (*rhs, d))
+                    } else {
+                        None
+                    };
+                    if let Some((base_idx, disp)) = candidate {
+                        if !ctx.consts.contains_key(&base_idx)
+                            && ctx.writes.get(&base_idx).copied().unwrap_or(0) <= 1
+                        {
+                            ctx.candidates.insert(*dst, (base_idx, disp));
+                        }
+                    }
+                }
+            }
+            StoreWorldStmt::BinOp { lhs, rhs, .. } => {
+                ctx.non_mem_idx_uses.insert(*lhs);
+                ctx.non_mem_idx_uses.insert(*rhs);
+            }
+            StoreWorldStmt::Copy { src, .. } => {
+                ctx.non_mem_idx_uses.insert(*src);
+            }
+            StoreWorldStmt::Load { base, idx, .. } | StoreWorldStmt::LoadBE { base, idx, .. } => {
+                ctx.non_mem_idx_uses.insert(*base);
+                ctx.mem_idx_uses.insert(*idx);
+            }
+            StoreWorldStmt::Store { base, idx, val, .. }
+            | StoreWorldStmt::StoreBE { base, idx, val, .. } => {
+                ctx.non_mem_idx_uses.insert(*base);
+                ctx.non_mem_idx_uses.insert(*val);
+                ctx.mem_idx_uses.insert(*idx);
+            }
+            StoreWorldStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                ctx.non_mem_idx_uses.insert(*cond);
+                walk(then_body, ctx);
+                walk(else_body, ctx);
+            }
+            StoreWorldStmt::ForLoop {
+                count_slot, body, ..
+            } => {
+                ctx.non_mem_idx_uses.insert(*count_slot);
+                walk(body, ctx);
+            }
+            StoreWorldStmt::Call { args, .. } | StoreWorldStmt::CallSW { args, .. } => {
+                for &a in args {
+                    ctx.non_mem_idx_uses.insert(a);
+                }
+            }
+            StoreWorldStmt::Nop | StoreWorldStmt::SetConst { .. } => {}
+        }
+    }
+
+    let mut ctx = Ctx {
+        writes,
+        reads,
+        consts,
+        arity,
+        ret_slot,
+        candidates: BTreeMap::new(),
+        non_mem_idx_uses: BTreeSet::new(),
+        mem_idx_uses: BTreeSet::new(),
+    };
+    walk(stmt, &mut ctx);
+
+    for (dst, (base_idx, disp)) in ctx.candidates {
+        if ctx.mem_idx_uses.contains(&dst) && !ctx.non_mem_idx_uses.contains(&dst) {
+            out.insert(dst, (base_idx, disp));
+        }
+    }
+}
+
+struct LiveStats {
+    first: Vec<Option<usize>>,
+    last: Vec<Option<usize>>,
+    weight: Vec<u64>,
+    pos: usize,
+}
+
+struct LiveScanCtx<'a> {
+    consts: &'a BTreeMap<usize, u64>,
+    writes: &'a BTreeMap<usize, usize>,
+    origins: &'a BTreeMap<usize, PtrOrigin>,
+    folded_addr: &'a BTreeMap<usize, (usize, i32)>,
+    simd_loops: &'a BTreeMap<usize, SimdLoopPlan>,
+}
+
+impl LiveStats {
+    fn new(num_slots: usize) -> Self {
+        Self {
+            first: vec![None; num_slots],
+            last: vec![None; num_slots],
+            weight: vec![0; num_slots],
+            pos: 1,
+        }
+    }
+
+    fn touch(&mut self, slot: usize, pos: usize, w: u64) {
+        if slot >= self.first.len() {
+            return;
+        }
+        if self.first[slot].is_none() {
+            self.first[slot] = Some(pos);
+        }
+        self.last[slot] = Some(self.last[slot].map_or(pos, |cur| cur.max(pos)));
+        self.weight[slot] = self.weight[slot].saturating_add(w);
+    }
+
+    fn scan(
+        &mut self,
+        stmt: &StoreWorldStmt,
+        depth: u32,
+        ctx: &LiveScanCtx<'_>,
+        loop_ord: &mut usize,
+    ) {
+        let w = 1u64 << depth.min(12);
+        let touch_use = |this: &mut Self, slot: usize, pos: usize| {
+            if let Some(&(base_idx, _)) = ctx.folded_addr.get(&slot) {
+                if !ctx.consts.contains_key(&base_idx) {
+                    this.touch(base_idx, pos, w);
+                }
+            } else if !ctx.consts.contains_key(&slot) {
+                this.touch(slot, pos, w);
+            }
+        };
+
+        match stmt {
+            StoreWorldStmt::Nop => {}
+            StoreWorldStmt::Pair(a, b) => {
+                self.scan(a, depth, ctx, loop_ord);
+                self.scan(b, depth, ctx, loop_ord);
+            }
+            StoreWorldStmt::SetConst { dst, .. } => {
+                let p = self.pos;
+                self.pos += 1;
+                if !ctx.consts.contains_key(dst) {
+                    self.touch(*dst, p, w);
+                }
+            }
+            StoreWorldStmt::Copy { dst, src } => {
+                let p = self.pos;
+                self.pos += 1;
+                touch_use(self, *src, p);
+                self.touch(*dst, p, w);
+            }
+            StoreWorldStmt::BinOp { dst, lhs, rhs, .. } => {
+                let p = self.pos;
+                self.pos += 1;
+                if ctx.folded_addr.contains_key(dst) {
+                    return;
+                }
+                touch_use(self, *lhs, p);
+                touch_use(self, *rhs, p);
+                self.touch(*dst, p, w);
+            }
+            StoreWorldStmt::Load { dst, base, idx, .. }
+            | StoreWorldStmt::LoadBE { dst, base, idx, .. } => {
+                let p = self.pos;
+                self.pos += 1;
+                touch_use(self, *base, p);
+                touch_use(self, *idx, p);
+                self.touch(*dst, p, w);
+            }
+            StoreWorldStmt::Store { base, idx, val, .. }
+            | StoreWorldStmt::StoreBE { base, idx, val, .. } => {
+                let p = self.pos;
+                self.pos += 1;
+                touch_use(self, *base, p);
+                touch_use(self, *idx, p);
+                touch_use(self, *val, p);
+            }
+            StoreWorldStmt::Call { dst, args, .. } | StoreWorldStmt::CallSW { dst, args, .. } => {
+                let p = self.pos;
+                self.pos += 1;
+                for &a in args {
+                    touch_use(self, a, p);
+                }
+                self.touch(*dst, p, w);
+            }
+            StoreWorldStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let p = self.pos;
+                self.pos += 1;
+                touch_use(self, *cond, p);
+                self.scan(then_body, depth, ctx, loop_ord);
+                self.scan(else_body, depth, ctx, loop_ord);
+            }
+            StoreWorldStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                body,
+            } => {
+                let this_ord = *loop_ord;
+                *loop_ord += 1;
+                let loop_start = self.pos;
+                self.pos += 1;
+                if let Some(plan) = ctx.simd_loops.get(&this_ord) {
+                    let static_safe = match *plan {
+                        SimdLoopPlan::Xor32 {
+                            dst_slot,
+                            src1_slot,
+                            src2_slot,
+                            chunks,
+                            ..
+                        } => {
+                            let span = (chunks as i64) * 32;
+                            touch_use(self, dst_slot, loop_start);
+                            touch_use(self, src1_slot, loop_start);
+                            touch_use(self, src2_slot, loop_start);
+                            provably_no_forward_overlap(dst_slot, 0, src1_slot, span, ctx.origins)
+                                && provably_no_forward_overlap(
+                                    dst_slot,
+                                    0,
+                                    src2_slot,
+                                    span,
+                                    ctx.origins,
+                                )
+                        }
+                        SimdLoopPlan::Add32x8 {
+                            dst_slot,
+                            src1_slot,
+                            src2_slot,
+                            chunks,
+                            mirror_cond_slot,
+                            mirror_dst_slot,
+                            ..
+                        } => {
+                            let span = (chunks as i64) * 32;
+                            touch_use(self, dst_slot, loop_start);
+                            touch_use(self, src1_slot, loop_start);
+                            touch_use(self, src2_slot, loop_start);
+                            if let Some(c) = mirror_cond_slot {
+                                touch_use(self, c, loop_start);
+                            }
+                            if let Some(md) = mirror_dst_slot {
+                                touch_use(self, md, loop_start);
+                            }
+                            let main_ok = provably_no_forward_overlap(
+                                dst_slot,
+                                0,
+                                src1_slot,
+                                span,
+                                ctx.origins,
+                            ) && provably_no_forward_overlap(
+                                dst_slot,
+                                0,
+                                src2_slot,
+                                span,
+                                ctx.origins,
+                            );
+                            let mirror_ok = match mirror_dst_slot {
+                                None => true,
+                                Some(md) => {
+                                    provably_no_forward_overlap(md, 0, src1_slot, span, ctx.origins)
+                                        && provably_no_forward_overlap(
+                                            md,
+                                            0,
+                                            src2_slot,
+                                            span,
+                                            ctx.origins,
+                                        )
+                                        && provably_no_forward_overlap(
+                                            md,
+                                            0,
+                                            dst_slot,
+                                            span,
+                                            ctx.origins,
+                                        )
+                                }
+                            };
+                            main_ok && mirror_ok
+                        }
+                        SimdLoopPlan::Copy32 {
+                            dst_slot,
+                            dst_disp,
+                            src_slot,
+                            chunks,
+                            ..
+                        } => {
+                            let span = (chunks as i64) * 32;
+                            touch_use(self, dst_slot, loop_start);
+                            touch_use(self, src_slot, loop_start);
+                            provably_no_forward_overlap(
+                                dst_slot,
+                                i64::from(dst_disp),
+                                src_slot,
+                                span,
+                                ctx.origins,
+                            )
+                        }
+                    };
+                    if !static_safe {
+                        self.touch(*iter_slot, loop_start, w);
+                        touch_use(self, *count_slot, loop_start);
+                        self.scan(body, depth + 1, ctx, loop_ord);
+                    }
+                } else {
+                    self.touch(*iter_slot, loop_start, w.saturating_mul(4));
+                    touch_use(self, *count_slot, loop_start);
+                    self.scan(body, depth + 1, ctx, loop_ord);
+                }
+                let loop_end = self.pos;
+                self.pos += 1;
+                for s in 0..self.first.len() {
+                    if let (Some(f), Some(l)) = (self.first[s], self.last[s]) {
+                        if (f < loop_start && l >= loop_start)
+                            || s == *iter_slot
+                            || (f >= loop_start
+                                && l <= loop_end
+                                && ctx.writes.get(&s).copied().unwrap_or(0) > 1)
+                        {
+                            self.last[s] = Some(l.max(loop_end));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_simd_loops(
+    stmt: &StoreWorldStmt,
+    consts: &BTreeMap<usize, u64>,
+    reads: &BTreeMap<usize, usize>,
+    loop_ord: &mut usize,
+    out: &mut BTreeMap<usize, SimdLoopPlan>,
+) {
+    match stmt {
+        StoreWorldStmt::Pair(a, b) => {
+            collect_simd_loops(a, consts, reads, loop_ord, out);
+            collect_simd_loops(b, consts, reads, loop_ord, out);
+        }
+        StoreWorldStmt::IfNz {
+            then_body,
+            else_body,
+            ..
+        } => {
+            collect_simd_loops(then_body, consts, reads, loop_ord, out);
+            collect_simd_loops(else_body, consts, reads, loop_ord, out);
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            let ord = *loop_ord;
+            *loop_ord += 1;
+            if let Some(plan) = detect_simd_loop(*count_slot, *iter_slot, body, consts, reads) {
+                out.insert(ord, plan);
+            }
+            collect_simd_loops(body, consts, reads, loop_ord, out);
+        }
+        _ => {}
+    }
+}
+
+fn intervals_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+struct SuperoptPlan {
+    slot_locs: Vec<SlotLoc>,
+    saved_callee_regs: Vec<Gpr>,
+    frame_bytes: usize,
+    origins: BTreeMap<usize, PtrOrigin>,
+    simd_loops: BTreeMap<usize, SimdLoopPlan>,
+}
+
+fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, CallError> {
+    let num_slots = prog.num_slots();
+    let arity = prog.arity();
+    let mut writes = BTreeMap::new();
+    collect_written_slots(prog.body(), &mut writes);
+    let mut reads = BTreeMap::new();
+    count_slot_reads(prog.body(), &mut reads);
+    *reads.entry(prog.ret_slot()).or_insert(0) += 1;
+
+    let mut consts = BTreeMap::new();
+    collect_scoped_single_def_consts(prog.body(), &writes, &reads, arity, &mut consts);
+
+    let mut origins = BTreeMap::new();
+    collect_top_level_ptr_origins(prog.body(), &writes, &consts, arity, &mut origins);
+
+    let mut simd_loops = BTreeMap::new();
+    let mut loop_ord = 0usize;
+    collect_simd_loops(prog.body(), &consts, &reads, &mut loop_ord, &mut simd_loops);
+
+    let mut fused_conds = BTreeSet::new();
+    find_fused_conds(prog.body(), &writes, &reads, &mut fused_conds);
+
+    let mut folded_addr = BTreeMap::new();
+    find_foldable_addr_indices(
+        prog.body(),
+        &writes,
+        &reads,
+        &consts,
+        arity,
+        prog.ret_slot(),
+        &mut folded_addr,
+    );
+
+    let mut live = LiveStats::new(num_slots);
+    for a in 0..arity {
+        if reads.get(&a).copied().unwrap_or(0) > 0 {
+            live.touch(a, 0, 8);
+        }
+    }
+    let mut scan_ord = 0usize;
+    let scan_ctx = LiveScanCtx {
+        consts: &consts,
+        writes: &writes,
+        origins: &origins,
+        folded_addr: &folded_addr,
+        simd_loops: &simd_loops,
+    };
+    live.scan(prog.body(), 0, &scan_ctx, &mut scan_ord);
+    let end_pos = live.pos;
+    if !consts.contains_key(&prog.ret_slot()) {
+        live.touch(prog.ret_slot(), end_pos, 8);
+    }
+
+    let mut slot_locs = vec![SlotLoc::Dead; num_slots];
+    for (&s, &v) in &consts {
+        slot_locs[s] = SlotLoc::Const(v);
+    }
+    for &s in &fused_conds {
+        if slot_locs[s] == SlotLoc::Dead {
+            slot_locs[s] = SlotLoc::FusedCond;
+        }
+    }
+    for (&s, &(base_idx_slot, disp)) in &folded_addr {
+        if slot_locs[s] == SlotLoc::Dead {
+            slot_locs[s] = SlotLoc::FoldedAddr {
+                base_idx_slot,
+                disp,
+            };
+        }
+    }
+
+    // Collect live intervals for slots needing physical homes.
+    let mut active_slots: Vec<(usize, (usize, usize), u64)> = Vec::new();
+    for (s, loc) in slot_locs.iter().enumerate() {
+        if *loc != SlotLoc::Dead {
+            continue;
+        }
+        if let (Some(f), Some(l)) = (live.first[s], live.last[s]) {
+            if reads.get(&s).copied().unwrap_or(0) > 0 || writes.get(&s).copied().unwrap_or(0) > 0 {
+                active_slots.push((s, (f, l), live.weight[s]));
+            }
+        }
+    }
+
+    // Priority: hot loop-weighted slots first, then arg0/arg1 (to keep in rdi/rsi!), then shorter intervals.
+    active_slots.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| (a.1 .1 - a.1 .0).cmp(&(b.1 .1 - b.1 .0)))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut reg_intervals: Vec<Vec<(usize, usize)>> = vec![Vec::new(); SUPEROPT_POOL.len()];
+    let mut spill_intervals: Vec<Vec<(usize, usize)>> = Vec::new();
+
+    // Pre-assign arg0 -> rdi and arg1 -> rsi if live (zero prologue copy!).
+    let mut assigned = BTreeSet::new();
+    for &(arg_slot, reg_idx) in &[(0usize, 0usize), (1usize, 1usize)] {
+        if arg_slot < arity {
+            if let Some(&(_, iv, _)) = active_slots.iter().find(|x| x.0 == arg_slot) {
+                slot_locs[arg_slot] = SlotLoc::Reg(SUPEROPT_POOL[reg_idx]);
+                reg_intervals[reg_idx].push(iv);
+                assigned.insert(arg_slot);
+            }
+        }
+    }
+
+    for &(slot, iv, _) in &active_slots {
+        if assigned.contains(&slot) {
+            continue;
+        }
+        let mut placed = false;
+        for (reg_idx, &reg) in SUPEROPT_POOL.iter().enumerate() {
+            if !reg_intervals[reg_idx]
+                .iter()
+                .any(|&other| intervals_overlap(iv, other))
+            {
+                slot_locs[slot] = SlotLoc::Reg(reg);
+                reg_intervals[reg_idx].push(iv);
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            let mut spill_color = None;
+            for (c_idx, c_ivs) in spill_intervals.iter_mut().enumerate() {
+                if !c_ivs.iter().any(|&other| intervals_overlap(iv, other)) {
+                    c_ivs.push(iv);
+                    spill_color = Some(c_idx);
+                    break;
+                }
+            }
+            let c_idx = match spill_color {
+                Some(idx) => idx,
+                None => {
+                    spill_intervals.push(vec![iv]);
+                    spill_intervals.len() - 1
+                }
+            };
+            let off = u32::try_from((c_idx + 1).saturating_mul(8)).map_err(|_| {
+                CallError::new("E_SUPEROPT_FRAME_OVERFLOW", "spill offset exceeds u32")
+            })?;
+            slot_locs[slot] = SlotLoc::Stack(off);
+        }
+    }
+
+    let mut saved_set = BTreeSet::new();
+    for &loc in &slot_locs {
+        if let SlotLoc::Reg(r) = loc {
+            if r.is_callee_saved() {
+                saved_set.insert(r);
+            }
+        }
+    }
+    let saved_callee_regs: Vec<Gpr> = saved_set.into_iter().collect();
+    let raw_frame = spill_intervals.len().saturating_mul(8);
+    let frame_bytes = (raw_frame + 15) & !15;
+
+    Ok(SuperoptPlan {
+        slot_locs,
+        saved_callee_regs,
+        frame_bytes,
+        origins,
+        simd_loops,
+    })
+}
+
+// ============================================================================
+// Pass 2: Exact x86-64 + AVX2 VEX Byte Emitters & Short-Branch Relaxer
+// ============================================================================
+
+fn emit_rex(out: &mut Vec<u8>, w: bool, r: bool, x: bool, b: bool, force: bool) {
+    let byte = 0x40
+        | (if w { 8 } else { 0 })
+        | (if r { 4 } else { 0 })
+        | (if x { 2 } else { 0 })
+        | (if b { 1 } else { 0 });
+    if byte != 0x40 || force {
+        out.push(byte);
+    }
+}
+
+fn emit_push(out: &mut Vec<u8>, r: Gpr) {
+    if r.is_ext() {
+        out.push(0x41);
+    }
+    out.push(0x50 | r.low3());
+}
+
+fn emit_pop(out: &mut Vec<u8>, r: Gpr) {
+    if r.is_ext() {
+        out.push(0x41);
+    }
+    out.push(0x58 | r.low3());
+}
+
+fn emit_mov_rr(out: &mut Vec<u8>, dst: Gpr, src: Gpr) {
+    if dst == src {
+        return;
+    }
+    emit_rex(out, true, src.is_ext(), false, dst.is_ext(), false);
+    out.push(0x89);
+    out.push(0xc0 | (src.low3() << 3) | dst.low3());
+}
+
+/// 2–3 byte `mov dst32, src32` (exact `src & 0xFFFFFFFF`, matching `SuperoptInst.mov32ZextRR`).
+fn emit_mov32_zext_rr(out: &mut Vec<u8>, dst: Gpr, src: Gpr) {
+    emit_rex(out, false, src.is_ext(), false, dst.is_ext(), false);
+    out.push(0x89);
+    out.push(0xc0 | (src.low3() << 3) | dst.low3());
+}
+
+fn emit_mov_imm(out: &mut Vec<u8>, dst: Gpr, imm: u64, stats: &mut SuperoptPassStats) {
+    if imm == 0 {
+        let modrm = 0xc0 | (dst.low3() << 3) | dst.low3();
+        if dst.is_ext() {
+            out.extend_from_slice(&[0x45, 0x31, modrm]);
+        } else {
+            out.extend_from_slice(&[0x31, modrm]);
+        }
+        stats.mov32_zext_folded += 1;
+    } else if imm <= u32::MAX as u64 {
+        if dst.is_ext() {
+            out.push(0x41);
+        }
+        out.push(0xb8 | dst.low3());
+        out.extend_from_slice(&(imm as u32).to_le_bytes());
+        stats.mov32_zext_folded += 1;
+    } else if let Some(s32) = fits_i32(imm) {
+        emit_rex(out, true, false, false, dst.is_ext(), false);
+        out.push(0xc7);
+        out.push(0xc0 | dst.low3());
+        out.extend_from_slice(&s32.to_le_bytes());
+    } else {
+        emit_rex(out, true, false, false, dst.is_ext(), false);
+        out.push(0xb8 | dst.low3());
+        out.extend_from_slice(&imm.to_le_bytes());
+    }
+}
+
+fn emit_sub_rsp(out: &mut Vec<u8>, bytes: usize) -> Result<(), CallError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let imm = i32::try_from(bytes)
+        .map_err(|_| CallError::new("E_SUPEROPT_FRAME_OVERFLOW", "frame exceeds i32"))?;
+    emit_alu_ri(out, 5, Gpr::Rsp, imm);
+    Ok(())
+}
+
+fn emit_add_rsp(out: &mut Vec<u8>, bytes: usize) -> Result<(), CallError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let imm = i32::try_from(bytes)
+        .map_err(|_| CallError::new("E_SUPEROPT_FRAME_OVERFLOW", "frame exceeds i32"))?;
+    emit_alu_ri(out, 0, Gpr::Rsp, imm);
+    Ok(())
+}
+
+fn emit_alu_rr(out: &mut Vec<u8>, opcode: u8, dst: Gpr, src: Gpr) {
+    emit_rex(out, true, src.is_ext(), false, dst.is_ext(), false);
+    out.push(opcode);
+    out.push(0xc0 | (src.low3() << 3) | dst.low3());
+}
+
+fn emit_alu_ri(out: &mut Vec<u8>, subop: u8, dst: Gpr, imm: i32) {
+    emit_rex(out, true, false, false, dst.is_ext(), false);
+    if let Some(imm8) = fits_i8(imm) {
+        out.push(0x83);
+        out.push(0xc0 | ((subop & 7) << 3) | dst.low3());
+        out.push(imm8 as u8);
+    } else {
+        out.push(0x81);
+        out.push(0xc0 | ((subop & 7) << 3) | dst.low3());
+        out.extend_from_slice(&imm.to_le_bytes());
+    }
+}
+
+fn emit_imul_rr(out: &mut Vec<u8>, dst: Gpr, src: Gpr) {
+    emit_rex(out, true, dst.is_ext(), false, src.is_ext(), false);
+    out.extend_from_slice(&[0x0f, 0xaf, 0xc0 | (dst.low3() << 3) | src.low3()]);
+}
+
+/// 3-operand `imul dst, src, imm8/imm32` (`SuperoptInst.imulRRI8` / `imulRRI32`).
+fn emit_imul_rri(out: &mut Vec<u8>, dst: Gpr, src: Gpr, imm: i32) {
+    emit_rex(out, true, dst.is_ext(), false, src.is_ext(), false);
+    if let Some(imm8) = fits_i8(imm) {
+        out.extend_from_slice(&[0x6b, 0xc0 | (dst.low3() << 3) | src.low3(), imm8 as u8]);
+    } else {
+        out.extend_from_slice(&[0x69, 0xc0 | (dst.low3() << 3) | src.low3()]);
+        out.extend_from_slice(&imm.to_le_bytes());
+    }
+}
+
+fn emit_shift_cl(out: &mut Vec<u8>, is_shr: bool, dst: Gpr) {
+    emit_rex(out, true, false, false, dst.is_ext(), false);
+    out.push(0xd3);
+    out.push((if is_shr { 0xe8 } else { 0xe0 }) | dst.low3());
+}
+
+/// Compact `shl/shr dst, imm8` (`REX.W D1` 3-byte form for 1, `REX.W C1` 4-byte form for 2..63).
+fn emit_shift_imm(out: &mut Vec<u8>, is_shr: bool, dst: Gpr, shamt: u8) {
+    let sh = shamt & 63;
+    if sh == 0 {
+        return;
+    }
+    emit_rex(out, true, false, false, dst.is_ext(), false);
+    let modrm = (if is_shr { 0xe8 } else { 0xe0 }) | dst.low3();
+    if sh == 1 {
+        out.extend_from_slice(&[0xd1, modrm]);
+    } else {
+        out.extend_from_slice(&[0xc1, modrm, sh]);
+    }
+}
+
+fn emit_test_rr(out: &mut Vec<u8>, reg: Gpr) {
+    emit_rex(out, true, reg.is_ext(), false, reg.is_ext(), false);
+    out.extend_from_slice(&[0x85, 0xc0 | (reg.low3() << 3) | reg.low3()]);
+}
+
+fn emit_inc_r(out: &mut Vec<u8>, reg: Gpr) {
+    emit_rex(out, true, false, false, reg.is_ext(), false);
+    out.extend_from_slice(&[0xff, 0xc0 | reg.low3()]);
+}
+
+fn emit_setcc_to_reg(out: &mut Vec<u8>, setcc_op2: u8, dst: Gpr) {
+    out.extend_from_slice(&[0x0f, setcc_op2, 0xc0]);
+    emit_rex(out, false, dst.is_ext(), false, false, false);
+    out.extend_from_slice(&[0x0f, 0xb6, 0xc0 | (dst.low3() << 3)]);
+}
+
+fn emit_mem_modrm_sib_disp(
+    out: &mut Vec<u8>,
+    reg_low3: u8,
+    base: Gpr,
+    index: Option<Gpr>,
+    disp: i32,
+) {
+    let reg_bits = (reg_low3 & 7) << 3;
+    let need_disp0 = base.low3() == 5 && disp == 0;
+    let (mod_bits, disp_len): (u8, usize) = if disp == 0 && !need_disp0 {
+        (0x00, 0)
+    } else if fits_i8(disp).is_some() {
+        (0x40, 1)
+    } else {
+        (0x80, 4)
+    };
+    match index {
+        Some(idx) => {
+            out.push(mod_bits | reg_bits | 4);
+            out.push((idx.low3() << 3) | base.low3());
+        }
+        None => {
+            if base.low3() == 4 {
+                out.push(mod_bits | reg_bits | 4);
+                out.push(0x24);
+            } else {
+                out.push(mod_bits | reg_bits | base.low3());
+            }
+        }
+    }
+    match disp_len {
+        0 => {}
+        1 => out.push((disp as i8) as u8),
+        4 => out.extend_from_slice(&disp.to_le_bytes()),
+        _ => unreachable!(),
+    }
+}
+
+/// 3-operand `lea dst, [base + index + disp]` (`SuperoptInst.leaDisp` when `index = None`).
+fn emit_lea(out: &mut Vec<u8>, dst: Gpr, base: Gpr, index: Option<Gpr>, disp: i32) {
+    let x = index.is_some_and(Gpr::is_ext);
+    emit_rex(out, true, dst.is_ext(), x, base.is_ext(), false);
+    out.push(0x8d);
+    emit_mem_modrm_sib_disp(out, dst.low3(), base, index, disp);
+}
+
+fn emit_load_stack(out: &mut Vec<u8>, dst: Gpr, off: u32) -> Result<(), CallError> {
+    let disp = i32::try_from(off)
+        .ok()
+        .and_then(i32::checked_neg)
+        .ok_or_else(|| CallError::new("E_SUPEROPT_FRAME_OVERFLOW", "spill offset exceeds i32"))?;
+    emit_rex(out, true, dst.is_ext(), false, false, false);
+    out.push(0x8b);
+    emit_mem_modrm_sib_disp(out, dst.low3(), Gpr::Rbp, None, disp);
+    Ok(())
+}
+
+fn emit_store_stack(out: &mut Vec<u8>, off: u32, src: Gpr) -> Result<(), CallError> {
+    let disp = i32::try_from(off)
+        .ok()
+        .and_then(i32::checked_neg)
+        .ok_or_else(|| CallError::new("E_SUPEROPT_FRAME_OVERFLOW", "spill offset exceeds i32"))?;
+    emit_rex(out, true, src.is_ext(), false, false, false);
+    out.push(0x89);
+    emit_mem_modrm_sib_disp(out, src.low3(), Gpr::Rbp, None, disp);
+    Ok(())
+}
+
+fn emit_cmp_stack_imm(out: &mut Vec<u8>, off: u32, imm: i32) -> Result<(), CallError> {
+    let disp = i32::try_from(off)
+        .ok()
+        .and_then(i32::checked_neg)
+        .ok_or_else(|| CallError::new("E_SUPEROPT_FRAME_OVERFLOW", "spill offset exceeds i32"))?;
+    emit_rex(out, true, false, false, false, false);
+    if let Some(imm8) = fits_i8(imm) {
+        out.push(0x83);
+        emit_mem_modrm_sib_disp(out, 7, Gpr::Rbp, None, disp);
+        out.push(imm8 as u8);
+    } else {
+        out.push(0x81);
+        emit_mem_modrm_sib_disp(out, 7, Gpr::Rbp, None, disp);
+        out.extend_from_slice(&imm.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn emit_mem_load(
+    out: &mut Vec<u8>,
+    width: LoadWidth,
+    dst: Gpr,
+    base: Gpr,
+    index: Option<Gpr>,
+    disp: i32,
+) {
+    let x = index.is_some_and(Gpr::is_ext);
+    match width {
+        LoadWidth::U8 => {
+            emit_rex(out, false, dst.is_ext(), x, base.is_ext(), false);
+            out.extend_from_slice(&[0x0f, 0xb6]);
+            emit_mem_modrm_sib_disp(out, dst.low3(), base, index, disp);
+        }
+        LoadWidth::U16 => {
+            emit_rex(out, false, dst.is_ext(), x, base.is_ext(), false);
+            out.extend_from_slice(&[0x0f, 0xb7]);
+            emit_mem_modrm_sib_disp(out, dst.low3(), base, index, disp);
+        }
+        LoadWidth::U32 => {
+            emit_rex(out, false, dst.is_ext(), x, base.is_ext(), false);
+            out.push(0x8b);
+            emit_mem_modrm_sib_disp(out, dst.low3(), base, index, disp);
+        }
+        LoadWidth::U64 => {
+            emit_rex(out, true, dst.is_ext(), x, base.is_ext(), false);
+            out.push(0x8b);
+            emit_mem_modrm_sib_disp(out, dst.low3(), base, index, disp);
+        }
+    }
+}
+
+fn emit_mem_store(
+    out: &mut Vec<u8>,
+    width: StoreWidth,
+    src: Gpr,
+    base: Gpr,
+    index: Option<Gpr>,
+    disp: i32,
+) {
+    let x = index.is_some_and(Gpr::is_ext);
+    match width {
+        StoreWidth::U8 => {
+            let force_rex = src.enc() >= 4;
+            emit_rex(out, false, src.is_ext(), x, base.is_ext(), force_rex);
+            out.push(0x88);
+            emit_mem_modrm_sib_disp(out, src.low3(), base, index, disp);
+        }
+        StoreWidth::U16 => {
+            out.push(0x66);
+            emit_rex(out, false, src.is_ext(), x, base.is_ext(), false);
+            out.push(0x89);
+            emit_mem_modrm_sib_disp(out, src.low3(), base, index, disp);
+        }
+        StoreWidth::U32 => {
+            emit_rex(out, false, src.is_ext(), x, base.is_ext(), false);
+            out.push(0x89);
+            emit_mem_modrm_sib_disp(out, src.low3(), base, index, disp);
+        }
+        StoreWidth::U64 => {
+            emit_rex(out, true, src.is_ext(), x, base.is_ext(), false);
+            out.push(0x89);
+            emit_mem_modrm_sib_disp(out, src.low3(), base, index, disp);
+        }
+    }
+}
+
+fn emit_bswap_load(out: &mut Vec<u8>, width: LoadWidth, reg: Gpr) {
+    match width {
+        LoadWidth::U8 => {}
+        LoadWidth::U16 => {
+            out.push(0x66);
+            emit_rex(out, false, false, false, reg.is_ext(), false);
+            out.extend_from_slice(&[0xc1, 0xc0 | reg.low3(), 0x08]);
+        }
+        LoadWidth::U32 => {
+            emit_rex(out, false, false, false, reg.is_ext(), false);
+            out.extend_from_slice(&[0x0f, 0xc8 | reg.low3()]);
+        }
+        LoadWidth::U64 => {
+            emit_rex(out, true, false, false, reg.is_ext(), false);
+            out.extend_from_slice(&[0x0f, 0xc8 | reg.low3()]);
+        }
+    }
+}
+
+fn emit_bswap_store_rax(out: &mut Vec<u8>, width: StoreWidth) {
+    match width {
+        StoreWidth::U8 => {}
+        StoreWidth::U16 => out.extend_from_slice(&[0x66, 0xc1, 0xc0, 0x08]),
+        StoreWidth::U32 => out.extend_from_slice(&[0x0f, 0xc8]),
+        StoreWidth::U64 => out.extend_from_slice(&[0x48, 0x0f, 0xc8]),
+    }
+}
+
+// --- Exact AVX2 VEX 2-byte (`0xC5`) / 3-byte (`0xC4`) Emitters ---
+// Matches `X86_64RegAllocSuperoptSem.encodeVex256` / `encodeSuperoptInst` bit-for-bit!
+
+fn emit_vex256(out: &mut Vec<u8>, r_ext: bool, x_ext: bool, b_ext: bool, vvvv: u8, pp: u8) {
+    let vvvv_inv = 0x0f - (vvvv & 0x0f);
+    let b2 = (vvvv_inv << 3) | 0x04 | (pp & 0x03);
+    if !x_ext && !b_ext {
+        out.push(0xc5);
+        out.push((if r_ext { 0x00 } else { 0x80 }) | b2);
+    } else {
+        let b1 = (if r_ext { 0x00 } else { 0x80 })
+            | (if x_ext { 0x00 } else { 0x40 })
+            | (if b_ext { 0x00 } else { 0x20 })
+            | 0x01;
+        out.extend_from_slice(&[0xc4, b1, b2]);
+    }
+}
+
+fn emit_vmovdqu_load(out: &mut Vec<u8>, dst: Ymm, base: Gpr, disp: i32, stats: &mut SuperoptPassStats) {
+    emit_vex256(out, dst.is_ext(), false, base.is_ext(), 0, 0x02);
+    out.push(0x6f);
+    emit_mem_modrm_sib_disp(out, dst.low3(), base, None, disp);
+    stats.avx2_instructions_emitted += 1;
+}
+
+fn emit_vmovdqu_store(out: &mut Vec<u8>, base: Gpr, disp: i32, src: Ymm, stats: &mut SuperoptPassStats) {
+    emit_vex256(out, src.is_ext(), false, base.is_ext(), 0, 0x02);
+    out.push(0x7f);
+    emit_mem_modrm_sib_disp(out, src.low3(), base, None, disp);
+    stats.avx2_instructions_emitted += 1;
+}
+
+fn emit_vpxor(out: &mut Vec<u8>, dst: Ymm, src1: Ymm, src2: Ymm, stats: &mut SuperoptPassStats) {
+    emit_vex256(out, dst.is_ext(), false, src2.is_ext(), src1.enc(), 0x01);
+    out.extend_from_slice(&[0xef, 0xc0 | (dst.low3() << 3) | src2.low3()]);
+    stats.avx2_instructions_emitted += 1;
+}
+
+fn emit_vpaddd(out: &mut Vec<u8>, dst: Ymm, src1: Ymm, src2: Ymm, stats: &mut SuperoptPassStats) {
+    emit_vex256(out, dst.is_ext(), false, src2.is_ext(), src1.enc(), 0x01);
+    out.extend_from_slice(&[0xfe, 0xc0 | (dst.low3() << 3) | src2.low3()]);
+    stats.avx2_instructions_emitted += 1;
+}
+
+fn emit_vzeroupper(out: &mut Vec<u8>, stats: &mut SuperoptPassStats) {
+    out.extend_from_slice(&[0xc5, 0xf8, 0x77]);
+    stats.avx2_instructions_emitted += 1;
+}
+
+fn cmp_jcc_op2(op: ScalarBinOp, jump_if_true: bool) -> u8 {
+    match (op, jump_if_true) {
+        (ScalarBinOp::Eq, true) => 0x84,
+        (ScalarBinOp::Eq, false) => 0x85,
+        (ScalarBinOp::Ne, true) => 0x85,
+        (ScalarBinOp::Ne, false) => 0x84,
+        (ScalarBinOp::Ult, true) => 0x82,
+        (ScalarBinOp::Ult, false) => 0x83,
+        (ScalarBinOp::Ule, true) => 0x86,
+        (ScalarBinOp::Ule, false) => 0x87,
+        (ScalarBinOp::Slt, true) => 0x8c,
+        (ScalarBinOp::Slt, false) => 0x8d,
+        (ScalarBinOp::Sle, true) => 0x8e,
+        (ScalarBinOp::Sle, false) => 0x8f,
+        _ => unreachable!(),
+    }
+}
+
+/// Label-aware code chunk stream enabling exact 2-pass `rel8` / `rel32` branch relaxation!
+#[derive(Clone, Debug)]
+enum CodeItem {
+    Bytes(Vec<u8>),
+    Label(usize),
+    /// Conditional jump (`op2` in `0x80..=0x8f`; short `rel8` opcode is `op2 - 0x10`).
+    Jcc { op2: u8, target: usize },
+    /// Unconditional jump (`0xEB rel8` or `0xE9 rel32`).
+    Jmp { target: usize },
+    /// Marker recording the start/end byte range of a vectorized SIMD site.
+    SimdMarkStart(usize),
+    SimdMarkEnd(usize),
+}
+
+struct SuperoptCodeStream {
+    items: Vec<CodeItem>,
+    cur: Vec<u8>,
+    next_label: usize,
+}
+
+impl SuperoptCodeStream {
+    fn new() -> Self {
+        Self {
+            items: Vec::with_capacity(256),
+            cur: Vec::with_capacity(256),
+            next_label: 0,
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.cur.is_empty() {
+            let bytes = std::mem::take(&mut self.cur);
+            self.items.push(CodeItem::Bytes(bytes));
+        }
+    }
+
+    fn new_label(&mut self) -> usize {
+        let id = self.next_label;
+        self.next_label += 1;
+        id
+    }
+
+    fn bind_label(&mut self, label: usize) {
+        self.flush();
+        self.items.push(CodeItem::Label(label));
+    }
+
+    fn emit_jcc(&mut self, op2: u8, target: usize) {
+        self.flush();
+        self.items.push(CodeItem::Jcc { op2, target });
+    }
+
+    fn emit_jmp(&mut self, target: usize) {
+        self.flush();
+        self.items.push(CodeItem::Jmp { target });
+    }
+
+    fn mark_simd_start(&mut self, site_idx: usize) {
+        self.flush();
+        self.items.push(CodeItem::SimdMarkStart(site_idx));
+    }
+
+    fn mark_simd_end(&mut self, site_idx: usize) {
+        self.flush();
+        self.items.push(CodeItem::SimdMarkEnd(site_idx));
+    }
+
+    /// Assemble with exact iterative `rel8`/`rel32` branch relaxation!
+    fn assemble(
+        mut self,
+        simd_sites: &mut [SuperoptSimdSite],
+        stats: &mut SuperoptPassStats,
+    ) -> Result<Vec<u8>, CallError> {
+        self.flush();
+        let n_items = self.items.len();
+        // Start optimistically with short 2-byte branches and widen any out-of-range branch monotonically
+        // until fixed point (guaranteed to terminate in <= n_items iterations!).
+        let mut is_short = vec![true; n_items];
+        let mut label_offsets = vec![0usize; self.next_label];
+
+        loop {
+            let mut pc = 0usize;
+            for (idx, item) in self.items.iter().enumerate() {
+                match item {
+                    CodeItem::Bytes(b) => pc += b.len(),
+                    CodeItem::Label(l) => label_offsets[*l] = pc,
+                    CodeItem::Jcc { .. } => pc += if is_short[idx] { 2 } else { 6 },
+                    CodeItem::Jmp { .. } => pc += if is_short[idx] { 2 } else { 5 },
+                    CodeItem::SimdMarkStart(_) | CodeItem::SimdMarkEnd(_) => {}
+                }
+            }
+
+            let mut changed = false;
+            pc = 0;
+            for (idx, item) in self.items.iter().enumerate() {
+                match item {
+                    CodeItem::Bytes(b) => pc += b.len(),
+                    CodeItem::Label(_) | CodeItem::SimdMarkStart(_) | CodeItem::SimdMarkEnd(_) => {}
+                    CodeItem::Jcc { target, .. } => {
+                        let len = if is_short[idx] { 2 } else { 6 };
+                        let rel = (label_offsets[*target] as i64) - ((pc + len) as i64);
+                        if is_short[idx] && i8::try_from(rel).is_err() {
+                            is_short[idx] = false;
+                            changed = true;
+                        }
+                        pc += len;
+                    }
+                    CodeItem::Jmp { target } => {
+                        let len = if is_short[idx] { 2 } else { 5 };
+                        let rel = (label_offsets[*target] as i64) - ((pc + len) as i64);
+                        if is_short[idx] && i8::try_from(rel).is_err() {
+                            is_short[idx] = false;
+                            changed = true;
+                        }
+                        pc += len;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut out = Vec::with_capacity(512);
+        for (idx, item) in self.items.iter().enumerate() {
+            match item {
+                CodeItem::Bytes(b) => out.extend_from_slice(b),
+                CodeItem::Label(_) => {}
+                CodeItem::SimdMarkStart(si) => {
+                    if let Some(site) = simd_sites.get_mut(*si) {
+                        site.byte_offset = out.len();
+                    }
+                }
+                CodeItem::SimdMarkEnd(si) => {
+                    if let Some(site) = simd_sites.get_mut(*si) {
+                        site.byte_len = out.len().saturating_sub(site.byte_offset);
+                    }
+                }
+                CodeItem::Jcc { op2, target } => {
+                    if is_short[idx] {
+                        let rel = (label_offsets[*target] as i64) - ((out.len() + 2) as i64);
+                        let rel8 = i8::try_from(rel).map_err(|_| {
+                            CallError::new("E_SUPEROPT_REL8_RANGE", "short jcc overflow")
+                        })?;
+                        out.push(op2 - 0x10);
+                        out.push(rel8 as u8);
+                        stats.short_branch_relaxed += 1;
+                    } else {
+                        let rel = (label_offsets[*target] as i64) - ((out.len() + 6) as i64);
+                        let rel32 = i32::try_from(rel).map_err(|_| {
+                            CallError::new("E_SUPEROPT_REL32_RANGE", "jcc disp exceeds i32")
+                        })?;
+                        out.extend_from_slice(&[0x0f, *op2]);
+                        out.extend_from_slice(&rel32.to_le_bytes());
+                    }
+                }
+                CodeItem::Jmp { target } => {
+                    if is_short[idx] {
+                        let rel = (label_offsets[*target] as i64) - ((out.len() + 2) as i64);
+                        let rel8 = i8::try_from(rel).map_err(|_| {
+                            CallError::new("E_SUPEROPT_REL8_RANGE", "short jmp overflow")
+                        })?;
+                        out.push(0xeb);
+                        out.push(rel8 as u8);
+                        stats.short_branch_relaxed += 1;
+                    } else {
+                        let rel = (label_offsets[*target] as i64) - ((out.len() + 5) as i64);
+                        let rel32 = i32::try_from(rel).map_err(|_| {
+                            CallError::new("E_SUPEROPT_REL32_RANGE", "jmp disp exceeds i32")
+                        })?;
+                        out.push(0xe9);
+                        out.extend_from_slice(&rel32.to_le_bytes());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ============================================================================
+// Pass 3: Superoptimizing Statement Emitter
+// ============================================================================
+
+struct SuperoptEmitter<'a> {
+    plan: &'a SuperoptPlan,
+    code: SuperoptCodeStream,
+    stats: SuperoptPassStats,
+    simd_sites: Vec<SuperoptSimdSite>,
+    loop_ord: usize,
+}
+
+impl<'a> SuperoptEmitter<'a> {
+    fn new(plan: &'a SuperoptPlan) -> Self {
+        Self {
+            plan,
+            code: SuperoptCodeStream::new(),
+            stats: SuperoptPassStats::default(),
+            simd_sites: Vec::new(),
+            loop_ord: 0,
+        }
+    }
+
+    fn loc(&self, slot: usize) -> Result<SlotLoc, CallError> {
+        self.plan.slot_locs.get(slot).copied().ok_or_else(|| {
+            CallError::new(
+                "E_SUPEROPT_SLOT_OOB",
+                format!(
+                    "slot {slot} out of bounds (num_slots={})",
+                    self.plan.slot_locs.len()
+                ),
+            )
+        })
+    }
+
+    fn materialize_in_reg(&mut self, slot: usize, scratch: Gpr) -> Result<Gpr, CallError> {
+        match self.loc(slot)? {
+            SlotLoc::Reg(r) => Ok(r),
+            SlotLoc::Stack(off) => {
+                emit_load_stack(&mut self.code.cur, scratch, off)?;
+                Ok(scratch)
+            }
+            SlotLoc::Const(imm) => {
+                emit_mov_imm(&mut self.code.cur, scratch, imm, &mut self.stats);
+                Ok(scratch)
+            }
+            SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FoldedAddr { .. } => Err(CallError::new(
+                "E_SUPEROPT_NON_MATERIALIZED",
+                format!("internal error: direct read of non-materialized slot {slot}"),
+            )),
+        }
+    }
+
+    fn load_slot_into(&mut self, slot: usize, dst: Gpr) -> Result<(), CallError> {
+        match self.loc(slot)? {
+            SlotLoc::Reg(r) => emit_mov_rr(&mut self.code.cur, dst, r),
+            SlotLoc::Stack(off) => emit_load_stack(&mut self.code.cur, dst, off)?,
+            SlotLoc::Const(imm) => emit_mov_imm(&mut self.code.cur, dst, imm, &mut self.stats),
+            SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FoldedAddr { .. } => {
+                return Err(CallError::new(
+                    "E_SUPEROPT_NON_MATERIALIZED",
+                    format!("internal error: load of non-materialized slot {slot}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn store_reg_to_slot(&mut self, dst_slot: usize, src: Gpr) -> Result<(), CallError> {
+        match self.loc(dst_slot)? {
+            SlotLoc::Reg(r) => emit_mov_rr(&mut self.code.cur, r, src),
+            SlotLoc::Stack(off) => emit_store_stack(&mut self.code.cur, off, src)?,
+            SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond | SlotLoc::FoldedAddr { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn resolve_base_index(
+        &mut self,
+        base_slot: usize,
+        idx_slot: usize,
+    ) -> Result<(Gpr, Option<Gpr>, i32), CallError> {
+        // Use `rdx` as base scratch (disjoint from `rax` value scratch & `rcx` index scratch
+        // AND disjoint from the 11-reg allocatable pool!).
+        let base_reg = self.materialize_in_reg(base_slot, Gpr::Rdx)?;
+        match self.loc(idx_slot)? {
+            SlotLoc::Const(c) => {
+                if let Some(disp) = fits_i32(c) {
+                    self.stats.disp_mem_folded += 1;
+                    Ok((base_reg, None, disp))
+                } else {
+                    emit_mov_imm(&mut self.code.cur, Gpr::Rcx, c, &mut self.stats);
+                    Ok((base_reg, Some(Gpr::Rcx), 0))
+                }
+            }
+            SlotLoc::FoldedAddr {
+                base_idx_slot,
+                disp,
+            } => {
+                let ir = self.materialize_in_reg(base_idx_slot, Gpr::Rcx)?;
+                self.stats.addr_index_folded += 1;
+                self.stats.disp_mem_folded += 1;
+                Ok((base_reg, Some(ir), disp))
+            }
+            SlotLoc::Reg(ir) => Ok((base_reg, Some(ir), 0)),
+            SlotLoc::Stack(off) => {
+                emit_load_stack(&mut self.code.cur, Gpr::Rcx, off)?;
+                Ok((base_reg, Some(Gpr::Rcx), 0))
+            }
+            SlotLoc::Dead | SlotLoc::FusedCond => Err(CallError::new(
+                "E_SUPEROPT_NON_MATERIALIZED",
+                format!("internal error: read of non-materialized index slot {idx_slot}"),
+            )),
+        }
+    }
+
+    fn is_effectively_nop(&self, stmt: &StoreWorldStmt) -> bool {
+        match stmt {
+            StoreWorldStmt::Nop => true,
+            StoreWorldStmt::SetConst { dst, .. } => matches!(
+                self.plan.slot_locs.get(*dst),
+                Some(SlotLoc::Const(_) | SlotLoc::Dead)
+            ),
+            StoreWorldStmt::Copy { dst, src } => {
+                *dst == *src || matches!(self.plan.slot_locs.get(*dst), Some(SlotLoc::Dead))
+            }
+            StoreWorldStmt::BinOp { dst, .. } => matches!(
+                self.plan.slot_locs.get(*dst),
+                Some(SlotLoc::Dead | SlotLoc::FoldedAddr { .. })
+            ),
+            StoreWorldStmt::Pair(a, b) => {
+                self.is_effectively_nop(a) && self.is_effectively_nop(b)
+            }
+            _ => false,
+        }
+    }
+
+    fn emit_cmp_slots(&mut self, lhs: usize, rhs: usize) -> Result<(), CallError> {
+        match (self.loc(lhs)?, self.loc(rhs)?) {
+            (SlotLoc::Stack(off), SlotLoc::Const(c)) if fits_i32(c).is_some() => {
+                self.stats.imm_cmp_folded += 1;
+                emit_cmp_stack_imm(&mut self.code.cur, off, fits_i32(c).unwrap_or(0))
+            }
+            _ => {
+                let lr = self.materialize_in_reg(lhs, Gpr::Rax)?;
+                match self.loc(rhs)? {
+                    SlotLoc::Const(c) if fits_i32(c).is_some() => {
+                        self.stats.imm_cmp_folded += 1;
+                        emit_alu_ri(&mut self.code.cur, 7, lr, fits_i32(c).unwrap_or(0));
+                    }
+                    _ => {
+                        let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+                        emit_alu_rr(&mut self.code.cur, 0x39, lr, rr);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_branch_bodies(
+        &mut self,
+        jcc_if_false: u8,
+        jcc_if_true: u8,
+        then_body: &StoreWorldStmt,
+        else_body: &StoreWorldStmt,
+    ) -> Result<(), CallError> {
+        let then_empty = self.is_effectively_nop(then_body);
+        let else_empty = self.is_effectively_nop(else_body);
+        if else_empty {
+            let end_lbl = self.code.new_label();
+            self.code.emit_jcc(jcc_if_false, end_lbl);
+            self.emit_stmt(then_body)?;
+            self.code.bind_label(end_lbl);
+            Ok(())
+        } else if then_empty {
+            let end_lbl = self.code.new_label();
+            self.code.emit_jcc(jcc_if_true, end_lbl);
+            self.emit_stmt(else_body)?;
+            self.code.bind_label(end_lbl);
+            Ok(())
+        } else {
+            let else_lbl = self.code.new_label();
+            let end_lbl = self.code.new_label();
+            self.code.emit_jcc(jcc_if_false, else_lbl);
+            self.emit_stmt(then_body)?;
+            self.code.emit_jmp(end_lbl);
+            self.code.bind_label(else_lbl);
+            self.emit_stmt(else_body)?;
+            self.code.bind_label(end_lbl);
+            Ok(())
+        }
+    }
+
+    fn emit_alu_binop(
+        &mut self,
+        op: ScalarBinOp,
+        dst: usize,
+        lhs: usize,
+        rhs: usize,
+    ) -> Result<(), CallError> {
+        let dst_loc = self.loc(dst)?;
+        if matches!(
+            dst_loc,
+            SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond | SlotLoc::FoldedAddr { .. }
+        ) {
+            return Ok(());
+        }
+
+        let lhs_loc = self.loc(lhs)?;
+        let rhs_loc = self.loc(rhs)?;
+
+        // Superopt A.11: `x & 0xFFFFFFFF` -> 2–3 byte `mov dst32, src32`!
+        if op == ScalarBinOp::Band {
+            let other = if rhs_loc == SlotLoc::Const(0xffff_ffff) {
+                Some(lhs)
+            } else if lhs_loc == SlotLoc::Const(0xffff_ffff) {
+                Some(rhs)
+            } else {
+                None
+            };
+            if let Some(src_slot) = other {
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                let sr = self.materialize_in_reg(src_slot, Gpr::Rax)?;
+                emit_mov32_zext_rr(&mut self.code.cur, target, sr);
+                self.stats.mov32_zext_folded += 1;
+                return self.store_reg_to_slot(dst, target);
+            }
+        }
+
+        // Superopt A.9: 3-operand `lea dst, [base + disp]` / `lea dst, [lhs + rhs]`!
+        if op == ScalarBinOp::Add {
+            if let SlotLoc::Reg(dr) = dst_loc {
+                if let (SlotLoc::Reg(lr), SlotLoc::Const(c)) = (lhs_loc, rhs_loc) {
+                    if dr != lr {
+                        if let Some(disp) = fits_i32(c) {
+                            emit_lea(&mut self.code.cur, dr, lr, None, disp);
+                            self.stats.lea_folded += 1;
+                            self.stats.imm_alu_folded += 1;
+                            return Ok(());
+                        }
+                    }
+                }
+                if let (SlotLoc::Const(c), SlotLoc::Reg(rr)) = (lhs_loc, rhs_loc) {
+                    if dr != rr {
+                        if let Some(disp) = fits_i32(c) {
+                            emit_lea(&mut self.code.cur, dr, rr, None, disp);
+                            self.stats.lea_folded += 1;
+                            self.stats.imm_alu_folded += 1;
+                            return Ok(());
+                        }
+                    }
+                }
+                if let (SlotLoc::Reg(lr), SlotLoc::Reg(rr)) = (lhs_loc, rhs_loc) {
+                    if dr != lr && dr != rr {
+                        emit_lea(&mut self.code.cur, dr, lr, Some(rr), 0);
+                        self.stats.lea_folded += 1;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let (rr_op, ri_subop, commutative) = match op {
+            ScalarBinOp::Add => (0x01u8, 0u8, true),
+            ScalarBinOp::Bor => (0x09u8, 1u8, true),
+            ScalarBinOp::Band => (0x21u8, 4u8, true),
+            ScalarBinOp::Sub => (0x29u8, 5u8, false),
+            ScalarBinOp::Bxor => (0x31u8, 6u8, true),
+            _ => unreachable!(),
+        };
+
+        if let SlotLoc::Reg(dr) = dst_loc {
+            if let SlotLoc::Const(c) = rhs_loc {
+                if let Some(imm) = fits_i32(c) {
+                    self.load_slot_into(lhs, dr)?;
+                    if imm != 0 || op == ScalarBinOp::Band {
+                        emit_alu_ri(&mut self.code.cur, ri_subop, dr, imm);
+                        self.stats.imm_alu_folded += 1;
+                    }
+                    return Ok(());
+                }
+            }
+            if commutative {
+                if let SlotLoc::Const(c) = lhs_loc {
+                    if let Some(imm) = fits_i32(c) {
+                        self.load_slot_into(rhs, dr)?;
+                        if imm != 0 || op == ScalarBinOp::Band {
+                            emit_alu_ri(&mut self.code.cur, ri_subop, dr, imm);
+                            self.stats.imm_alu_folded += 1;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            if let SlotLoc::Reg(rr) = rhs_loc {
+                if dr != rr {
+                    self.load_slot_into(lhs, dr)?;
+                    emit_alu_rr(&mut self.code.cur, rr_op, dr, rr);
+                    return Ok(());
+                } else if commutative {
+                    let lr = self.materialize_in_reg(lhs, Gpr::Rax)?;
+                    emit_alu_rr(&mut self.code.cur, rr_op, dr, lr);
+                    return Ok(());
+                }
+            }
+            if lhs_loc == SlotLoc::Reg(dr) {
+                let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+                emit_alu_rr(&mut self.code.cur, rr_op, dr, rr);
+                return Ok(());
+            }
+        }
+
+        self.load_slot_into(lhs, Gpr::Rax)?;
+        match rhs_loc {
+            SlotLoc::Const(c) if fits_i32(c).is_some() => {
+                let imm = fits_i32(c).unwrap_or(0);
+                if imm != 0 || op == ScalarBinOp::Band {
+                    emit_alu_ri(&mut self.code.cur, ri_subop, Gpr::Rax, imm);
+                    self.stats.imm_alu_folded += 1;
+                }
+            }
+            _ => {
+                let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+                emit_alu_rr(&mut self.code.cur, rr_op, Gpr::Rax, rr);
+            }
+        }
+        self.store_reg_to_slot(dst, Gpr::Rax)
+    }
+
+    fn emit_binop(
+        &mut self,
+        op: ScalarBinOp,
+        dst: usize,
+        lhs: usize,
+        rhs: usize,
+    ) -> Result<(), CallError> {
+        let dst_loc = self.loc(dst)?;
+        if matches!(
+            dst_loc,
+            SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond | SlotLoc::FoldedAddr { .. }
+        ) {
+            return Ok(());
+        }
+        match op {
+            ScalarBinOp::Add
+            | ScalarBinOp::Sub
+            | ScalarBinOp::Band
+            | ScalarBinOp::Bor
+            | ScalarBinOp::Bxor => self.emit_alu_binop(op, dst, lhs, rhs),
+
+            // Superopt A.10: 3-operand `imul dst, src, imm8/imm32`!
+            ScalarBinOp::Mul => {
+                let lhs_loc = self.loc(lhs)?;
+                let rhs_loc = self.loc(rhs)?;
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                if let SlotLoc::Const(c) = rhs_loc {
+                    if let Some(imm) = fits_i32(c) {
+                        let sr = self.materialize_in_reg(lhs, Gpr::Rax)?;
+                        emit_imul_rri(&mut self.code.cur, target, sr, imm);
+                        self.stats.imm_mul_folded += 1;
+                        return self.store_reg_to_slot(dst, target);
+                    }
+                }
+                if let SlotLoc::Const(c) = lhs_loc {
+                    if let Some(imm) = fits_i32(c) {
+                        let sr = self.materialize_in_reg(rhs, Gpr::Rax)?;
+                        emit_imul_rri(&mut self.code.cur, target, sr, imm);
+                        self.stats.imm_mul_folded += 1;
+                        return self.store_reg_to_slot(dst, target);
+                    }
+                }
+                if let SlotLoc::Reg(dr) = dst_loc {
+                    if rhs_loc != SlotLoc::Reg(dr) {
+                        self.load_slot_into(lhs, dr)?;
+                        let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+                        emit_imul_rr(&mut self.code.cur, dr, rr);
+                        return Ok(());
+                    } else if lhs_loc != SlotLoc::Reg(dr) {
+                        let lr = self.materialize_in_reg(lhs, Gpr::Rax)?;
+                        emit_imul_rr(&mut self.code.cur, dr, lr);
+                        return Ok(());
+                    } else {
+                        emit_imul_rr(&mut self.code.cur, dr, dr);
+                        return Ok(());
+                    }
+                }
+                self.load_slot_into(lhs, Gpr::Rax)?;
+                let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+                emit_imul_rr(&mut self.code.cur, Gpr::Rax, rr);
+                self.store_reg_to_slot(dst, Gpr::Rax)
+            }
+
+            ScalarBinOp::Shl | ScalarBinOp::Shr => {
+                let is_shr = op == ScalarBinOp::Shr;
+                let rhs_loc = self.loc(rhs)?;
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                if let SlotLoc::Const(c) = rhs_loc {
+                    self.load_slot_into(lhs, target)?;
+                    emit_shift_imm(&mut self.code.cur, is_shr, target, (c & 63) as u8);
+                    self.stats.imm_shift_folded += 1;
+                } else {
+                    self.load_slot_into(rhs, Gpr::Rcx)?;
+                    self.load_slot_into(lhs, target)?;
+                    emit_shift_cl(&mut self.code.cur, is_shr, target);
+                }
+                self.store_reg_to_slot(dst, target)
+            }
+
+            ScalarBinOp::Eq
+            | ScalarBinOp::Ne
+            | ScalarBinOp::Ult
+            | ScalarBinOp::Ule
+            | ScalarBinOp::Slt
+            | ScalarBinOp::Sle => {
+                let setcc_op2 = match op {
+                    ScalarBinOp::Eq => 0x94u8,
+                    ScalarBinOp::Ne => 0x95u8,
+                    ScalarBinOp::Ult => 0x92u8,
+                    ScalarBinOp::Ule => 0x96u8,
+                    ScalarBinOp::Slt => 0x9cu8,
+                    ScalarBinOp::Sle => 0x9eu8,
+                    _ => unreachable!(),
+                };
+                self.emit_cmp_slots(lhs, rhs)?;
+                match dst_loc {
+                    SlotLoc::Reg(dr) => emit_setcc_to_reg(&mut self.code.cur, setcc_op2, dr),
+                    SlotLoc::Stack(off) => {
+                        emit_setcc_to_reg(&mut self.code.cur, setcc_op2, Gpr::Rax);
+                        emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+                    }
+                    SlotLoc::Dead
+                    | SlotLoc::Const(_)
+                    | SlotLoc::FusedCond
+                    | SlotLoc::FoldedAddr { .. } => {}
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Emit runtime non-forward-overlap check: branches to `fallback_lbl` iff
+    /// `1 <= (dst + dst_disp) - src < 32` (unsigned: `(dst + dst_disp - src - 1) <_u 31`).
+    fn emit_forward_overlap_guard(
+        &mut self,
+        dst_reg: Gpr,
+        dst_disp: i32,
+        src_reg: Gpr,
+        fallback_lbl: usize,
+    ) {
+        if dst_disp == 0 {
+            emit_mov_rr(&mut self.code.cur, Gpr::Rax, dst_reg);
+        } else {
+            emit_lea(&mut self.code.cur, Gpr::Rax, dst_reg, None, dst_disp);
+        }
+        emit_alu_rr(&mut self.code.cur, 0x29, Gpr::Rax, src_reg); // sub rax, src_reg
+        emit_alu_ri(&mut self.code.cur, 5, Gpr::Rax, 1); // sub rax, 1
+        emit_alu_ri(&mut self.code.cur, 7, Gpr::Rax, 31); // cmp rax, 31
+        self.code.emit_jcc(0x82, fallback_lbl); // jb fallback_lbl
+    }
+
+    /// Emit a scalar `ForLoop` (used for non-SIMD loops and runtime alias fallbacks).
+    fn emit_scalar_for_loop(
+        &mut self,
+        count_slot: usize,
+        iter_slot: usize,
+        body: &StoreWorldStmt,
+    ) -> Result<(), CallError> {
+        let iter_loc = self.loc(iter_slot)?;
+        match iter_loc {
+            SlotLoc::Reg(ir) => emit_mov_imm(&mut self.code.cur, ir, 0, &mut self.stats),
+            SlotLoc::Stack(off) => {
+                emit_mov_imm(&mut self.code.cur, Gpr::Rax, 0, &mut self.stats);
+                emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+            }
+            _ => {
+                return Err(CallError::new(
+                    "E_SUPEROPT_INVALID_ITER",
+                    format!("forLoop iter_slot ({iter_slot}) is not writable"),
+                ));
+            }
+        }
+        let head_lbl = self.code.new_label();
+        let exit_lbl = self.code.new_label();
+        self.code.bind_label(head_lbl);
+        self.emit_cmp_slots(iter_slot, count_slot)?;
+        self.code.emit_jcc(0x83, exit_lbl); // jae exit_lbl
+        self.emit_stmt(body)?;
+        match iter_loc {
+            SlotLoc::Reg(ir) => emit_inc_r(&mut self.code.cur, ir),
+            SlotLoc::Stack(off) => {
+                emit_load_stack(&mut self.code.cur, Gpr::Rax, off)?;
+                emit_inc_r(&mut self.code.cur, Gpr::Rax);
+                emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+            }
+            _ => unreachable!(),
+        }
+        self.code.emit_jmp(head_lbl);
+        self.code.bind_label(exit_lbl);
+        Ok(())
+    }
+
+    fn emit_simd_for_loop(
+        &mut self,
+        plan: SimdLoopPlan,
+        count_slot: usize,
+        iter_slot: usize,
+        body: &StoreWorldStmt,
+    ) -> Result<(), CallError> {
+        match plan {
+            SimdLoopPlan::Xor32 {
+                dst_slot,
+                src1_slot,
+                src2_slot,
+                iter_slot: it,
+                chunks,
+            } => {
+                let no_ov1 = provably_no_forward_overlap(
+                    dst_slot,
+                    0,
+                    src1_slot,
+                    (chunks as i64) * 32,
+                    &self.plan.origins,
+                );
+                let no_ov2 = provably_no_forward_overlap(
+                    dst_slot,
+                    0,
+                    src2_slot,
+                    (chunks as i64) * 32,
+                    &self.plan.origins,
+                );
+                let need_guard = !no_ov1 || !no_ov2;
+                let fallback_lbl = self.code.new_label();
+                let done_lbl = self.code.new_label();
+
+                let site_idx = self.simd_sites.len();
+                self.simd_sites.push(SuperoptSimdSite {
+                    kind: SuperoptSimdKind::Xor32Bytes,
+                    byte_offset: 0,
+                    byte_len: 0,
+                    vector_chunks: chunks,
+                    scalar_iters_replaced: chunks * 32,
+                    runtime_alias_guarded: need_guard,
+                });
+                self.code.mark_simd_start(site_idx);
+
+                let dst_r = self.materialize_in_reg(dst_slot, Gpr::Rdx)?;
+                let s1_r = self.materialize_in_reg(src1_slot, Gpr::Rcx)?;
+                // If s2 needs scratch, guard/load carefully.
+                if need_guard {
+                    if !no_ov1 {
+                        self.emit_forward_overlap_guard(dst_r, 0, s1_r, fallback_lbl);
+                    }
+                    if !no_ov2 {
+                        let s2_check = if let SlotLoc::Reg(r) = self.loc(src2_slot)? {
+                            r
+                        } else {
+                            self.load_slot_into(src2_slot, Gpr::Rax)?;
+                            Gpr::Rax
+                        };
+                        if s2_check == Gpr::Rax {
+                            // Need to compare dst_r - rax without clobbering rax first:
+                            // `sub rax, dst_r; neg rax` -> dst_r - s2
+                            emit_alu_rr(&mut self.code.cur, 0x29, Gpr::Rax, dst_r);
+                            // neg rax = 48 f7 d8
+                            self.code.cur.extend_from_slice(&[0x48, 0xf7, 0xd8]);
+                            emit_alu_ri(&mut self.code.cur, 5, Gpr::Rax, 1);
+                            emit_alu_ri(&mut self.code.cur, 7, Gpr::Rax, 31);
+                            self.code.emit_jcc(0x82, fallback_lbl);
+                        } else {
+                            self.emit_forward_overlap_guard(dst_r, 0, s2_check, fallback_lbl);
+                        }
+                    }
+                }
+
+                let s2_r = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
+                for c in 0..chunks {
+                    let disp = (c * 32) as i32;
+                    emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm0, s1_r, disp, &mut self.stats);
+                    emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm1, s2_r, disp, &mut self.stats);
+                    emit_vpxor(
+                        &mut self.code.cur,
+                        Ymm::Ymm0,
+                        Ymm::Ymm0,
+                        Ymm::Ymm1,
+                        &mut self.stats,
+                    );
+                    emit_vmovdqu_store(&mut self.code.cur, dst_r, disp, Ymm::Ymm0, &mut self.stats);
+                }
+                emit_vzeroupper(&mut self.code.cur, &mut self.stats);
+                // Preserve exact final iter_slot value (`count = 32 * chunks`)!
+                match self.loc(it)? {
+                    SlotLoc::Reg(ir) => {
+                        emit_mov_imm(&mut self.code.cur, ir, (chunks * 32) as u64, &mut self.stats);
+                    }
+                    SlotLoc::Stack(off) => {
+                        emit_mov_imm(
+                            &mut self.code.cur,
+                            Gpr::Rax,
+                            (chunks * 32) as u64,
+                            &mut self.stats,
+                        );
+                        emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+                    }
+                    _ => {}
+                }
+                self.code.mark_simd_end(site_idx);
+                self.stats.avx2_xor32_loops += 1;
+
+                if need_guard {
+                    self.code.emit_jmp(done_lbl);
+                    self.code.bind_label(fallback_lbl);
+                    self.emit_scalar_for_loop(count_slot, iter_slot, body)?;
+                    self.code.bind_label(done_lbl);
+                }
+                Ok(())
+            }
+
+            SimdLoopPlan::Add32x8 {
+                dst_slot,
+                src1_slot,
+                src2_slot,
+                iter_slot: it,
+                chunks,
+                mirror_cond_slot,
+                mirror_dst_slot,
+            } => {
+                let span = (chunks as i64) * 32;
+                let no_ov1 =
+                    provably_no_forward_overlap(dst_slot, 0, src1_slot, span, &self.plan.origins);
+                let no_ov2 =
+                    provably_no_forward_overlap(dst_slot, 0, src2_slot, span, &self.plan.origins);
+                let no_ov_m = match mirror_dst_slot {
+                    None => true,
+                    Some(md) => {
+                        provably_no_forward_overlap(md, 0, src1_slot, span, &self.plan.origins)
+                            && provably_no_forward_overlap(md, 0, src2_slot, span, &self.plan.origins)
+                            && provably_no_forward_overlap(md, 0, dst_slot, span, &self.plan.origins)
+                    }
+                };
+                let need_guard = !no_ov1 || !no_ov2 || !no_ov_m;
+                let fallback_lbl = self.code.new_label();
+                let done_lbl = self.code.new_label();
+
+                let site_idx = self.simd_sites.len();
+                self.simd_sites.push(SuperoptSimdSite {
+                    kind: if mirror_cond_slot.is_some() {
+                        SuperoptSimdKind::Add32x8WithCondMirror
+                    } else {
+                        SuperoptSimdKind::Add32x8Lanes
+                    },
+                    byte_offset: 0,
+                    byte_len: 0,
+                    vector_chunks: chunks,
+                    scalar_iters_replaced: chunks * 8,
+                    runtime_alias_guarded: need_guard,
+                });
+                self.code.mark_simd_start(site_idx);
+
+                let dst_r = self.materialize_in_reg(dst_slot, Gpr::Rdx)?;
+                let s1_r = self.materialize_in_reg(src1_slot, Gpr::Rcx)?;
+                if need_guard {
+                    if !no_ov1 {
+                        self.emit_forward_overlap_guard(dst_r, 0, s1_r, fallback_lbl);
+                    }
+                    if !no_ov2 {
+                        let s2_r = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
+                        if s2_r == Gpr::Rax {
+                            emit_alu_rr(&mut self.code.cur, 0x29, Gpr::Rax, dst_r);
+                            self.code.cur.extend_from_slice(&[0x48, 0xf7, 0xd8]);
+                            emit_alu_ri(&mut self.code.cur, 5, Gpr::Rax, 1);
+                            emit_alu_ri(&mut self.code.cur, 7, Gpr::Rax, 31);
+                            self.code.emit_jcc(0x82, fallback_lbl);
+                        } else {
+                            self.emit_forward_overlap_guard(dst_r, 0, s2_r, fallback_lbl);
+                        }
+                    }
+                    if let Some(md) = mirror_dst_slot {
+                        if !no_ov_m {
+                            let md_r = self.materialize_in_reg(md, Gpr::Rax)?;
+                            if md_r == Gpr::Rax {
+                                // Conservative: if mirror dst is spilled, guard against s1_r.
+                                self.code.emit_jmp(fallback_lbl);
+                            } else {
+                                self.emit_forward_overlap_guard(md_r, 0, s1_r, fallback_lbl);
+                                let s2_c = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
+                                if s2_c != Gpr::Rax {
+                                    self.emit_forward_overlap_guard(md_r, 0, s2_c, fallback_lbl);
+                                }
+                                self.emit_forward_overlap_guard(md_r, 0, dst_r, fallback_lbl);
+                            }
+                        }
+                    }
+                }
+
+                let s2_r = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
+                if let (Some(cond_slot), Some(md_slot)) = (mirror_cond_slot, mirror_dst_slot) {
+                    let skip_mirror_lbl = self.code.new_label();
+                    let after_chunks_lbl = self.code.new_label();
+                    // Check mirror condition once outside the chunks!
+                    match self.loc(cond_slot)? {
+                        SlotLoc::Reg(cr) => emit_test_rr(&mut self.code.cur, cr),
+                        SlotLoc::Stack(off) => {
+                            // Preserve s2_r if it was in Rax by reloading after branch if needed
+                            emit_load_stack(&mut self.code.cur, Gpr::Rax, off)?;
+                            emit_test_rr(&mut self.code.cur, Gpr::Rax);
+                        }
+                        SlotLoc::Const(0) => {
+                            self.code.emit_jmp(skip_mirror_lbl);
+                        }
+                        _ => {}
+                    }
+                    if !matches!(self.loc(cond_slot)?, SlotLoc::Const(_)) {
+                        self.code.emit_jcc(0x84, skip_mirror_lbl); // je skip_mirror
+                    }
+                    // Mirror-enabled path: write both dst and mirror_dst
+                    let s2_r1 = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
+                    let md_in_reg = match self.loc(md_slot)? {
+                        SlotLoc::Reg(r) => Some(r),
+                        _ => None,
+                    };
+                    for c in 0..chunks {
+                        let disp = (c * 32) as i32;
+                        emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm0, s1_r, disp, &mut self.stats);
+                        emit_vmovdqu_load(
+                            &mut self.code.cur,
+                            Ymm::Ymm1,
+                            s2_r1,
+                            disp,
+                            &mut self.stats,
+                        );
+                        emit_vpaddd(
+                            &mut self.code.cur,
+                            Ymm::Ymm0,
+                            Ymm::Ymm0,
+                            Ymm::Ymm1,
+                            &mut self.stats,
+                        );
+                        emit_vmovdqu_store(
+                            &mut self.code.cur,
+                            dst_r,
+                            disp,
+                            Ymm::Ymm0,
+                            &mut self.stats,
+                        );
+                        let md_r = match md_in_reg {
+                            Some(r) => r,
+                            None => self.materialize_in_reg(md_slot, Gpr::Rax)?,
+                        };
+                        emit_vmovdqu_store(
+                            &mut self.code.cur,
+                            md_r,
+                            disp,
+                            Ymm::Ymm0,
+                            &mut self.stats,
+                        );
+                        if md_in_reg.is_none() && s2_r1 == Gpr::Rax {
+                            let _ = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
+                        }
+                    }
+                    self.code.emit_jmp(after_chunks_lbl);
+
+                    // Non-mirror path: write only dst
+                    self.code.bind_label(skip_mirror_lbl);
+                    let s2_r2 = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
+                    for c in 0..chunks {
+                        let disp = (c * 32) as i32;
+                        emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm0, s1_r, disp, &mut self.stats);
+                        emit_vmovdqu_load(
+                            &mut self.code.cur,
+                            Ymm::Ymm1,
+                            s2_r2,
+                            disp,
+                            &mut self.stats,
+                        );
+                        emit_vpaddd(
+                            &mut self.code.cur,
+                            Ymm::Ymm0,
+                            Ymm::Ymm0,
+                            Ymm::Ymm1,
+                            &mut self.stats,
+                        );
+                        emit_vmovdqu_store(
+                            &mut self.code.cur,
+                            dst_r,
+                            disp,
+                            Ymm::Ymm0,
+                            &mut self.stats,
+                        );
+                    }
+                    self.code.bind_label(after_chunks_lbl);
+                } else {
+                    for c in 0..chunks {
+                        let disp = (c * 32) as i32;
+                        emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm0, s1_r, disp, &mut self.stats);
+                        emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm1, s2_r, disp, &mut self.stats);
+                        emit_vpaddd(
+                            &mut self.code.cur,
+                            Ymm::Ymm0,
+                            Ymm::Ymm0,
+                            Ymm::Ymm1,
+                            &mut self.stats,
+                        );
+                        emit_vmovdqu_store(
+                            &mut self.code.cur,
+                            dst_r,
+                            disp,
+                            Ymm::Ymm0,
+                            &mut self.stats,
+                        );
+                    }
+                }
+                emit_vzeroupper(&mut self.code.cur, &mut self.stats);
+                match self.loc(it)? {
+                    SlotLoc::Reg(ir) => {
+                        emit_mov_imm(&mut self.code.cur, ir, (chunks * 8) as u64, &mut self.stats);
+                    }
+                    SlotLoc::Stack(off) => {
+                        emit_mov_imm(
+                            &mut self.code.cur,
+                            Gpr::Rax,
+                            (chunks * 8) as u64,
+                            &mut self.stats,
+                        );
+                        emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+                    }
+                    _ => {}
+                }
+                self.code.mark_simd_end(site_idx);
+                self.stats.avx2_add32_8x_loops += 1;
+
+                if need_guard {
+                    self.code.emit_jmp(done_lbl);
+                    self.code.bind_label(fallback_lbl);
+                    self.emit_scalar_for_loop(count_slot, iter_slot, body)?;
+                    self.code.bind_label(done_lbl);
+                }
+                Ok(())
+            }
+
+            SimdLoopPlan::Copy32 {
+                dst_slot,
+                dst_disp,
+                src_slot,
+                iter_slot: it,
+                chunks,
+            } => {
+                let span = (chunks as i64) * 32;
+                let no_ov = provably_no_forward_overlap(
+                    dst_slot,
+                    i64::from(dst_disp),
+                    src_slot,
+                    span,
+                    &self.plan.origins,
+                );
+                let need_guard = !no_ov;
+                let fallback_lbl = self.code.new_label();
+                let done_lbl = self.code.new_label();
+
+                let site_idx = self.simd_sites.len();
+                self.simd_sites.push(SuperoptSimdSite {
+                    kind: SuperoptSimdKind::Copy32Bytes,
+                    byte_offset: 0,
+                    byte_len: 0,
+                    vector_chunks: chunks,
+                    scalar_iters_replaced: chunks * 8,
+                    runtime_alias_guarded: need_guard,
+                });
+                self.code.mark_simd_start(site_idx);
+
+                let dst_r = self.materialize_in_reg(dst_slot, Gpr::Rdx)?;
+                let src_r = self.materialize_in_reg(src_slot, Gpr::Rcx)?;
+                if need_guard {
+                    self.emit_forward_overlap_guard(dst_r, dst_disp, src_r, fallback_lbl);
+                }
+                for c in 0..chunks {
+                    let s_disp = (c * 32) as i32;
+                    let d_disp = dst_disp + s_disp;
+                    emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm0, src_r, s_disp, &mut self.stats);
+                    emit_vmovdqu_store(&mut self.code.cur, dst_r, d_disp, Ymm::Ymm0, &mut self.stats);
+                }
+                emit_vzeroupper(&mut self.code.cur, &mut self.stats);
+                match self.loc(it)? {
+                    SlotLoc::Reg(ir) => {
+                        emit_mov_imm(&mut self.code.cur, ir, (chunks * 8) as u64, &mut self.stats);
+                    }
+                    SlotLoc::Stack(off) => {
+                        emit_mov_imm(
+                            &mut self.code.cur,
+                            Gpr::Rax,
+                            (chunks * 8) as u64,
+                            &mut self.stats,
+                        );
+                        emit_store_stack(&mut self.code.cur, off, Gpr::Rax)?;
+                    }
+                    _ => {}
+                }
+                self.code.mark_simd_end(site_idx);
+                self.stats.avx2_copy32_loops += 1;
+
+                if need_guard {
+                    self.code.emit_jmp(done_lbl);
+                    self.code.bind_label(fallback_lbl);
+                    self.emit_scalar_for_loop(count_slot, iter_slot, body)?;
+                    self.code.bind_label(done_lbl);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_stmt(&mut self, stmt: &StoreWorldStmt) -> Result<(), CallError> {
+        let mut seq = Vec::new();
+        flatten_pairs(stmt, &mut seq);
+        let mut i = 0usize;
+        while i < seq.len() {
+            if i + 1 < seq.len() {
+                if let (
+                    StoreWorldStmt::BinOp { op, dst, lhs, rhs },
+                    StoreWorldStmt::IfNz {
+                        cond,
+                        then_body,
+                        else_body,
+                    },
+                ) = (seq[i], seq[i + 1])
+                {
+                    if is_cmp_op(*op) && *dst == *cond && self.loc(*dst)? == SlotLoc::FusedCond {
+                        if !(self.is_effectively_nop(then_body)
+                            && self.is_effectively_nop(else_body))
+                        {
+                            self.emit_cmp_slots(*lhs, *rhs)?;
+                            self.emit_branch_bodies(
+                                cmp_jcc_op2(*op, false),
+                                cmp_jcc_op2(*op, true),
+                                then_body,
+                                else_body,
+                            )?;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            self.emit_single_stmt(seq[i])?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn emit_single_stmt(&mut self, stmt: &StoreWorldStmt) -> Result<(), CallError> {
+        match stmt {
+            StoreWorldStmt::Nop | StoreWorldStmt::Pair(_, _) => Ok(()),
+
+            StoreWorldStmt::SetConst { dst, imm } => match self.loc(*dst)? {
+                SlotLoc::Const(_)
+                | SlotLoc::Dead
+                | SlotLoc::FusedCond
+                | SlotLoc::FoldedAddr { .. } => Ok(()),
+                SlotLoc::Reg(dr) => {
+                    emit_mov_imm(&mut self.code.cur, dr, *imm, &mut self.stats);
+                    Ok(())
+                }
+                SlotLoc::Stack(off) => {
+                    emit_mov_imm(&mut self.code.cur, Gpr::Rax, *imm, &mut self.stats);
+                    emit_store_stack(&mut self.code.cur, off, Gpr::Rax)
+                }
+            },
+
+            StoreWorldStmt::Copy { dst, src } => {
+                if dst == src {
+                    return Ok(());
+                }
+                match self.loc(*dst)? {
+                    SlotLoc::Dead
+                    | SlotLoc::Const(_)
+                    | SlotLoc::FusedCond
+                    | SlotLoc::FoldedAddr { .. } => Ok(()),
+                    SlotLoc::Reg(dr) => self.load_slot_into(*src, dr),
+                    SlotLoc::Stack(off) => match self.loc(*src)? {
+                        SlotLoc::Reg(sr) => emit_store_stack(&mut self.code.cur, off, sr),
+                        _ => {
+                            self.load_slot_into(*src, Gpr::Rax)?;
+                            emit_store_stack(&mut self.code.cur, off, Gpr::Rax)
+                        }
+                    },
+                }
+            }
+
+            StoreWorldStmt::BinOp { op, dst, lhs, rhs } => self.emit_binop(*op, *dst, *lhs, *rhs),
+
+            StoreWorldStmt::Load {
+                rc,
+                width,
+                dst,
+                base,
+                idx,
+            } => {
+                let dst_loc = self.loc(*dst)?;
+                if matches!(dst_loc, SlotLoc::Dead) && *rc == MemRegionClass::Ram {
+                    return Ok(());
+                }
+                let (base_reg, idx_reg, disp) = self.resolve_base_index(*base, *idx)?;
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                emit_mem_load(&mut self.code.cur, *width, target, base_reg, idx_reg, disp);
+                self.store_reg_to_slot(*dst, target)
+            }
+
+            StoreWorldStmt::LoadBE {
+                rc,
+                width,
+                dst,
+                base,
+                idx,
+            } => {
+                let dst_loc = self.loc(*dst)?;
+                if matches!(dst_loc, SlotLoc::Dead) && *rc == MemRegionClass::Ram {
+                    return Ok(());
+                }
+                let (base_reg, idx_reg, disp) = self.resolve_base_index(*base, *idx)?;
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                emit_mem_load(&mut self.code.cur, *width, target, base_reg, idx_reg, disp);
+                emit_bswap_load(&mut self.code.cur, *width, target);
+                self.store_reg_to_slot(*dst, target)
+            }
+
+            StoreWorldStmt::Store {
+                rc: _,
+                width,
+                base,
+                idx,
+                val,
+            } => {
+                let (base_reg, idx_reg, disp) = self.resolve_base_index(*base, *idx)?;
+                let val_reg = self.materialize_in_reg(*val, Gpr::Rax)?;
+                emit_mem_store(&mut self.code.cur, *width, val_reg, base_reg, idx_reg, disp);
+                Ok(())
+            }
+
+            StoreWorldStmt::StoreBE {
+                rc: _,
+                width,
+                base,
+                idx,
+                val,
+            } => {
+                let (base_reg, idx_reg, disp) = self.resolve_base_index(*base, *idx)?;
+                self.load_slot_into(*val, Gpr::Rax)?;
+                emit_bswap_store_rax(&mut self.code.cur, *width);
+                emit_mem_store(&mut self.code.cur, *width, Gpr::Rax, base_reg, idx_reg, disp);
+                Ok(())
+            }
+
+            StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => Err(CallError::new(
+                "E_SUPEROPT_NON_LEAF",
+                "compile_store_world_superopt supports leaf StoreWorld programs only",
+            )),
+
+            StoreWorldStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                if let SlotLoc::Const(v) = self.loc(*cond)? {
+                    return if v != 0 {
+                        self.emit_stmt(then_body)
+                    } else {
+                        self.emit_stmt(else_body)
+                    };
+                }
+                if self.is_effectively_nop(then_body) && self.is_effectively_nop(else_body) {
+                    return Ok(());
+                }
+                match self.loc(*cond)? {
+                    SlotLoc::Reg(cr) => emit_test_rr(&mut self.code.cur, cr),
+                    SlotLoc::Stack(off) => {
+                        emit_load_stack(&mut self.code.cur, Gpr::Rax, off)?;
+                        emit_test_rr(&mut self.code.cur, Gpr::Rax);
+                    }
+                    _ => unreachable!(),
+                }
+                self.emit_branch_bodies(0x84, 0x85, then_body, else_body)
+            }
+
+            StoreWorldStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                body,
+            } => {
+                if iter_slot == count_slot {
+                    return Err(CallError::new(
+                        "E_SUPEROPT_LOOP_ALIAS",
+                        format!("forLoop iter_slot ({iter_slot}) must not equal count_slot"),
+                    ));
+                }
+                let ord = self.loop_ord;
+                self.loop_ord += 1;
+                if let Some(simd_plan) = self.plan.simd_loops.get(&ord).copied() {
+                    self.emit_simd_for_loop(simd_plan, *count_slot, *iter_slot, body)
+                } else {
+                    self.emit_scalar_for_loop(*count_slot, *iter_slot, body)
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+/// Compile any leaf `StoreWorldSsaProgram` using the untrusted superoptimizing + AVX2 SIMD backend.
+///
+/// Emits a strictly data-only [`SuperoptWitness`] (ZERO Lean code, ZERO `independent_kernel_verified`).
+pub fn compile_store_world_superopt(
+    prog: &StoreWorldSsaProgram,
+) -> Result<SuperoptStoreWorldArtifact, CallError> {
+    if prog.body().call_count() > 0 {
+        return Err(CallError::new(
+            "E_SUPEROPT_NON_LEAF",
+            format!(
+                "function `{}` has {} call sites; compile_store_world_superopt supports leaf programs only",
+                prog.fn_name(),
+                prog.body().call_count()
+            ),
+        ));
+    }
+
+    let baseline = compile_store_world_regalloc(prog)?;
+    let plan = build_superopt_plan(prog)?;
+    let mut emitter = SuperoptEmitter::new(&plan);
+
+    // System V AMD64 Prologue
+    for &reg in &plan.saved_callee_regs {
+        emit_push(&mut emitter.code.cur, reg);
+    }
+    if plan.frame_bytes > 0 {
+        emit_push(&mut emitter.code.cur, Gpr::Rbp);
+        emit_mov_rr(&mut emitter.code.cur, Gpr::Rbp, Gpr::Rsp);
+        emit_sub_rsp(&mut emitter.code.cur, plan.frame_bytes)?;
+    }
+
+    // Move live entry args into allocated slots.
+    // Note: arg0 is pre-colored to `rdi` and arg1 to `rsi`, so only arg2 (`rdx`) and arg3 (`rcx`)
+    // (or any spilled arg) need prologue moves!
+    // Emit `rcx`/`rdx` moves first, then `rsi`/`rdi` only if relocated (never clobbering a live arg!).
+    for slot_idx in (0..prog.arity().min(4)).rev() {
+        let arg_reg = ENTRY_ARG_REGS[slot_idx];
+        match plan.slot_locs[slot_idx] {
+            SlotLoc::Reg(dr) if dr != arg_reg => emit_mov_rr(&mut emitter.code.cur, dr, arg_reg),
+            SlotLoc::Stack(off) => emit_store_stack(&mut emitter.code.cur, off, arg_reg)?,
+            _ => {}
+        }
+    }
+
+    emitter.emit_stmt(prog.body())?;
+
+    // Epilogue
+    emitter.load_slot_into(prog.ret_slot(), Gpr::Rax)?;
+    if plan.frame_bytes > 0 {
+        emit_add_rsp(&mut emitter.code.cur, plan.frame_bytes)?;
+        emit_pop(&mut emitter.code.cur, Gpr::Rbp);
+    }
+    for &reg in plan.saved_callee_regs.iter().rev() {
+        emit_pop(&mut emitter.code.cur, reg);
+    }
+    emitter.code.cur.push(0xc3);
+
+    let mut simd_sites = emitter.simd_sites;
+    let mut stats = emitter.stats;
+    let text_bytes = emitter.code.assemble(&mut simd_sites, &mut stats)?;
+    let elf_bytes = package_linked_pic_elf64_so(prog.fn_name(), &text_bytes, &[])?;
+    let text_blake3 = hash_pcc_text_bytes(&text_bytes);
+    let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
+    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
+
+    let frame_stack_bytes = if plan.frame_bytes > 0 {
+        plan.frame_bytes.saturating_add(8)
+    } else {
+        0
+    };
+    let static_stack_bound_bytes = plan
+        .saved_callee_regs
+        .len()
+        .saturating_mul(8)
+        .saturating_add(frame_stack_bytes);
+    let saved_callee_regs: Vec<String> = plan
+        .saved_callee_regs
+        .iter()
+        .map(|r| r.name().to_string())
+        .collect();
+
+    let baseline_len = baseline.text_len;
+    let superopt_len = text_bytes.len();
+    let size_reduction_bytes = (baseline_len as isize) - (superopt_len as isize);
+    let size_reduction_pct = if baseline_len > 0 {
+        (size_reduction_bytes as f64) * 100.0 / (baseline_len as f64)
+    } else {
+        0.0
+    };
+
+    let isa_required = if stats.avx2_instructions_emitted > 0 {
+        "x86_64+avx2".to_string()
+    } else {
+        "x86_64".to_string()
+    };
+
+    let witness = SuperoptWitness {
+        schema: SUPEROPT_WITNESS_SCHEMA.to_string(),
+        trust_role: "untrusted-superopt-emitter".to_string(),
+        fn_name: prog.fn_name().to_string(),
+        ssa_blake3: prog.ssa_blake3().to_string(),
+        text_blake3: text_blake3.clone(),
+        raw_text_blake3: raw_text_blake3.clone(),
+        isa_required,
+        stats,
+        simd_sites,
+    };
+
+    Ok(SuperoptStoreWorldArtifact {
+        fn_name: prog.fn_name().to_string(),
+        ssa_blake3: prog.ssa_blake3().to_string(),
+        text_len: superopt_len,
+        baseline_regalloc_text_len: baseline_len,
+        size_reduction_bytes,
+        size_reduction_pct,
+        frame_bytes: plan.frame_bytes,
+        static_stack_bound_bytes,
+        saved_callee_regs,
+        text_blake3,
+        raw_text_blake3,
+        elf_blake3,
+        witness,
+        text_bytes,
+        elf_bytes,
+    })
+}
+
+/// Parse and compile a leaf `StoreWorld` `.nssa` source string via `compile_store_world_superopt`.
+pub fn compile_store_world_ssa_superopt(
+    ssa_src: &str,
+    fn_name_override: Option<&str>,
+) -> Result<SuperoptStoreWorldArtifact, CallError> {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let parsed = parse_store_world_ssa(ssa_src, &reg)?;
+    let mut art = compile_store_world_superopt(&parsed)?;
+    if let Some(custom) = fn_name_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if custom != art.fn_name {
+            art.fn_name = custom.to_string();
+            art.witness.fn_name = custom.to_string();
+            art.elf_bytes = package_linked_pic_elf64_so(custom, &art.text_bytes, &[])?;
+            art.elf_blake3 = blake3::hash(&art.elf_bytes).to_hex().to_string();
+        }
+    }
+    Ok(art)
+}
+
+/// Canonical 32-byte SIMD XOR + 8×u32 SIMD ADD leaf `.nssa` kernel used to exercise BOTH
+/// verified AVX2 primitives (`vpxor` + `vpaddd` + `vmovdqu` + `vzeroupper`) under live
+/// Zen 5 `PROT_NONE` parity testing (disjoint, in-place, and forward-overlap fallback).
+pub const SIMD_XOR_ADD_KERNEL_NSSA: &str = r#"
+@pre writable_const 0 64
+@pre writable_const 1 64
+fn superopt_simd_xor_add_exec(buf.u8 %dst, buf.u8 %src1, buf.u8 %src2, %op: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c8 = const 8
+  %c32 = const 32
+  %m32 = const 0xffffffff
+  let mut %rc = const -1
+  %is_xor = i64.eq %op, %c1
+  if %is_xor {
+    for %i in 0..%c32 {
+      %a = buf.load.u8 %src1, %i
+      %b = buf.load.u8 %src2, %i
+      %x = i64.xor %a, %b
+      buf.store.u8 %dst, %i, %x
+    }
+    set %rc = const 32
+  } else {
+    %is_add = i64.eq %op, %c2
+    if %is_add {
+      for %j in 0..%c8 {
+        %off = i64.shl %j, %c2
+        %u = buf.load.u32 %src1, %off
+        %v = buf.load.u32 %src2, %off
+        %s = i64.add %u, %v
+        %sm = i64.and %s, %m32
+        buf.store.u32 %dst, %off, %sm
+      }
+      set %rc = const 8
+    } else {
+    }
+  }
+  ret %rc
+}
+"#;
+
+fn find_clang_binary() -> String {
+    let pinned = "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+    if Path::new(pinned).is_file() {
+        return pinned.to_string();
+    }
+    let raw = "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang";
+    if Path::new(raw).is_file() {
+        return raw.to_string();
+    }
+    "clang".to_string()
+}
+
+/// Run `>= 5,000` live AMD Zen 5 `PROT_NONE` guard-page + 4 KiB stack-poisoned (`0xA5A5A5A5DEADBEEF`)
+/// differential parity calls comparing `compile_store_world_superopt` against baseline
+/// `compile_store_world_regalloc` across 4 real kernels:
+/// 1. `kernels/os/os_nvme_queue_v2_ai_b.nssa` (1,500 calls)
+/// 2. `kernels/crypto/chacha20_block.nssa` (1,000 calls)
+/// 3. `kernels/crypto/mlkem1024_ntt.nssa` (1,000 calls)
+/// 4. `superopt_simd_xor_add_exec` (2,500 calls: disjoint, in-place, backward & forward overlap)
+///
+/// Total = 6,000 live guarded silicon parity calls!
+pub fn run_superopt_guarded_silicon_parity(
+    repo_root: &Path,
+) -> Result<SuperoptSiliconParityReport, CallError> {
+    let nvme_src = std::fs::read_to_string(repo_root.join("kernels/os/os_nvme_queue_v2_ai_b.nssa"))
+        .map_err(|e| CallError::new("E_SUPEROPT_IO", format!("read nvme nssa: {e}")))?;
+    let chacha_src = std::fs::read_to_string(repo_root.join("kernels/crypto/chacha20_block.nssa"))
+        .map_err(|e| CallError::new("E_SUPEROPT_IO", format!("read chacha nssa: {e}")))?;
+    let mlkem_src = std::fs::read_to_string(repo_root.join("kernels/crypto/mlkem1024_ntt.nssa"))
+        .map_err(|e| CallError::new("E_SUPEROPT_IO", format!("read mlkem nssa: {e}")))?;
+
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let nvme_prog = parse_store_world_ssa(&nvme_src, &reg)?;
+    let chacha_prog = parse_store_world_ssa(&chacha_src, &reg)?;
+    let mlkem_prog = parse_store_world_ssa(&mlkem_src, &reg)?;
+    let simd_prog = parse_store_world_ssa(SIMD_XOR_ADD_KERNEL_NSSA, &reg)?;
+
+    let nvme_base = compile_store_world_regalloc(&nvme_prog)?;
+    let nvme_opt = compile_store_world_superopt(&nvme_prog)?;
+    let chacha_base = compile_store_world_regalloc(&chacha_prog)?;
+    let chacha_opt = compile_store_world_superopt(&chacha_prog)?;
+    let mlkem_base = compile_store_world_regalloc(&mlkem_prog)?;
+    let mlkem_opt = compile_store_world_superopt(&mlkem_prog)?;
+    let simd_base = compile_store_world_regalloc(&simd_prog)?;
+    let simd_opt = compile_store_world_superopt(&simd_prog)?;
+
+    let run_id = PARITY_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "noble-superopt-zen5-parity-{}-{run_id}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| CallError::new("E_SUPEROPT_IO", format!("mkdir tmp: {e}")))?;
+
+    let write_bin = |name: &str, bytes: &[u8]| -> Result<std::path::PathBuf, CallError> {
+        let p = tmp_dir.join(name);
+        std::fs::write(&p, bytes)
+            .map_err(|e| CallError::new("E_SUPEROPT_IO", format!("write {name}: {e}")))?;
+        Ok(p)
+    };
+
+    let p_nvme_b = write_bin("nvme_base.bin", &nvme_base.text_bytes)?;
+    let p_nvme_o = write_bin("nvme_opt.bin", &nvme_opt.text_bytes)?;
+    let p_chacha_b = write_bin("chacha_base.bin", &chacha_base.text_bytes)?;
+    let p_chacha_o = write_bin("chacha_opt.bin", &chacha_opt.text_bytes)?;
+    let p_mlkem_b = write_bin("mlkem_base.bin", &mlkem_base.text_bytes)?;
+    let p_mlkem_o = write_bin("mlkem_opt.bin", &mlkem_opt.text_bytes)?;
+    let p_simd_b = write_bin("simd_base.bin", &simd_base.text_bytes)?;
+    let p_simd_o = write_bin("simd_opt.bin", &simd_opt.text_bytes)?;
+
+    let tramp_s = tmp_dir.join("trampoline.S");
+    let harness_c = tmp_dir.join("harness.c");
+    let harness_bin = tmp_dir.join("superopt_zen5_parity");
+
+    let tramp_src = r#"
+.text
+.globl call_abi_checked
+.type call_abi_checked, @function
+call_abi_checked:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $24, %rsp
+    movq %rdi, 0(%rsp)
+    movq %rsp, 8(%rsp)
+    movq %r9, 16(%rsp)
+
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    movq %r8,  %rcx
+
+    movabsq $0xA5A5A5A5DEADBEEF, %rax
+    leaq -4096(%rsp), %r11
+    movq $512, %rbx
+.Lpoison_loop:
+    movq %rax, (%r11)
+    addq $8, %r11
+    decq %rbx
+    jnz .Lpoison_loop
+
+    movabsq $0x1111222233334444, %rbx
+    movabsq $0x2222333344445555, %rbp
+    movabsq $0x3333444455556666, %r12
+    movabsq $0x4444555566667777, %r13
+    movabsq $0x5555666677778888, %r14
+    movabsq $0x6666777788889999, %r15
+
+    movq 0(%rsp), %r10
+    call *%r10
+
+    xorq %rcx, %rcx
+    movabsq $0x1111222233334444, %rdx
+    cmpq %rdx, %rbx
+    je .Lok_rbx
+    orq $1, %rcx
+.Lok_rbx:
+    movabsq $0x2222333344445555, %rdx
+    cmpq %rdx, %rbp
+    je .Lok_rbp
+    orq $2, %rcx
+.Lok_rbp:
+    movabsq $0x3333444455556666, %rdx
+    cmpq %rdx, %r12
+    je .Lok_r12
+    orq $4, %rcx
+.Lok_r12:
+    movabsq $0x4444555566667777, %rdx
+    cmpq %rdx, %r13
+    je .Lok_r13
+    orq $8, %rcx
+.Lok_r13:
+    movabsq $0x5555666677778888, %rdx
+    cmpq %rdx, %r14
+    je .Lok_r14
+    orq $16, %rcx
+.Lok_r14:
+    movabsq $0x6666777788889999, %rdx
+    cmpq %rdx, %r15
+    je .Lok_r15
+    orq $32, %rcx
+.Lok_r15:
+    cmpq 8(%rsp), %rsp
+    je .Lok_rsp
+    orq $64, %rcx
+.Lok_rsp:
+    movq 16(%rsp), %r9
+    movq %rcx, (%r9)
+
+    addq $24, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
+.size call_abi_checked, .-call_abi_checked
+.section .note.GNU-stack,"",@progbits
+"#;
+
+    let harness_src = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+
+extern uint64_t call_abi_checked(
+    void *fn,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t *clobber_mask
+);
+
+typedef struct {
+    uint8_t *base;
+    uint8_t *data;
+    size_t data_size;
+    size_t total_size;
+} GuardedMem;
+
+static GuardedMem alloc_guarded_rw(size_t data_pages_bytes) {
+    const size_t page = 4096;
+    size_t total = page + data_pages_bytes + page;
+    void *raw = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) { perror("mmap rw"); exit(2); }
+    uint8_t *b = (uint8_t *)raw;
+    if (mprotect(b, page, PROT_NONE) != 0) { perror("mprotect lo"); exit(2); }
+    if (mprotect(b + page + data_pages_bytes, page, PROT_NONE) != 0) { perror("mprotect hi"); exit(2); }
+    GuardedMem g = { b, b + page, data_pages_bytes, total };
+    return g;
+}
+
+static GuardedMem load_guarded_rx(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); exit(2); }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz <= 0) { fprintf(stderr, "empty bin %s\n", path); exit(2); }
+    rewind(f);
+    size_t n = (size_t)sz;
+    size_t pages = ((n + 4095) / 4096) * 4096;
+    GuardedMem g = alloc_guarded_rw(pages);
+    memset(g.data, 0xCC, pages);
+    if (fread(g.data, 1, n, f) != n) { perror("fread"); exit(2); }
+    fclose(f);
+    if (mprotect(g.data, pages, PROT_READ | PROT_EXEC) != 0) { perror("mprotect rx"); exit(2); }
+    return g;
+}
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t xorshift64(uint64_t *st) {
+    uint64_t x = *st;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    *st = x;
+    return x;
+}
+
+static void fill_rand(uint8_t *p, size_t n, uint64_t *rng) {
+    for (size_t i = 0; i < n; i++) p[i] = (uint8_t)(xorshift64(rng) & 0xFF);
+}
+
+static void write_u64_le(uint8_t *buf, size_t off, uint64_t v) { memcpy(buf + off, &v, 8); }
+static void write_u16_le(uint8_t *buf, size_t off, uint16_t v) { memcpy(buf + off, &v, 2); }
+
+typedef uint64_t (*sw_direct_fn)(uint64_t, uint64_t, uint64_t, uint64_t);
+
+int main(int argc, char **argv) {
+    if (argc != 9) {
+        fprintf(stderr, "need 8 binary paths\n");
+        return 2;
+    }
+    GuardedMem nvme_b   = load_guarded_rx(argv[1]);
+    GuardedMem nvme_o   = load_guarded_rx(argv[2]);
+    GuardedMem chacha_b = load_guarded_rx(argv[3]);
+    GuardedMem chacha_o = load_guarded_rx(argv[4]);
+    GuardedMem mlkem_b  = load_guarded_rx(argv[5]);
+    GuardedMem mlkem_o  = load_guarded_rx(argv[6]);
+    GuardedMem simd_b   = load_guarded_rx(argv[7]);
+    GuardedMem simd_o   = load_guarded_rx(argv[8]);
+
+    uint64_t rng = 0x50E30771D192ED03ULL;
+    volatile uint64_t sink = 0;
+
+    /* 1. NVMe Queue v2 (1,500 PROT_NONE + stack-poisoned parity calls + 20,000 direct bench calls) */
+    {
+        GuardedMem w_b = alloc_guarded_rw(4096), w_o = alloc_guarded_rw(4096);
+        GuardedMem io_b_m = alloc_guarded_rw(4096), io_o_m = alloc_guarded_rw(4096);
+        uint64_t calls = 1500, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            uint8_t *io_b = (i & 1) ? (io_b_m.data + 4096 - 128) : io_b_m.data;
+            uint8_t *io_o = (i & 1) ? (io_o_m.data + 4096 - 128) : io_o_m.data;
+            memset(w_b.data, 0, 4096);
+            memset(io_b, 0, 128);
+            write_u64_le(w_b.data, 0, (i % 17 == 0) ? 8 : 16);
+            write_u64_le(w_b.data, 8, i & 15);
+            write_u64_le(w_b.data, 16, (i >> 2) & 15);
+            write_u64_le(w_b.data, 24, i & 1);
+            write_u64_le(w_b.data, 32, 4096);
+            write_u64_le(w_b.data, 40, (i % 13 == 0) ? 16 : (i & 7));
+            write_u64_le(w_b.data, 48, 0);
+            size_t cqe_off = 1088 + (size_t)(((i >> 2) & 15) * 16);
+            write_u16_le(w_b.data, cqe_off + 12, (uint16_t)(i & 0xFFFF));
+            write_u16_le(w_b.data, cqe_off + 14, (uint16_t)((i % 5 == 0 ? 4 : 0) | ((i + (i % 3 == 0)) & 1)));
+            write_u64_le(io_b, 32, i % 4);
+            write_u64_le(io_b, 40, (i % 11 == 0) ? 2 : 1);
+            write_u64_le(io_b, 48, i & 511);
+            write_u64_le(io_b, 56, 1 + (i & 7));
+            write_u64_le(io_b, 64, (i % 9 == 0) ? 0x20001 : 0x20000);
+            memcpy(w_o.data, w_b.data, 4096);
+            memcpy(io_o, io_b, 128);
+            uint64_t op = (i % 7 == 0) ? 3 : ((i & 1) ? 1 : 2);
+            uint64_t cb = 0, co = 0;
+            uint64_t rb = call_abi_checked(nvme_b.data, (uint64_t)w_b.data, (uint64_t)io_b, op, 1, &cb);
+            uint64_t ro = call_abi_checked(nvme_o.data, (uint64_t)w_o.data, (uint64_t)io_o, op, 1, &co);
+            if (cb || co) clob++;
+            if (rb != ro || memcmp(w_b.data, w_o.data, 4096) != 0 || memcmp(io_b, io_o, 128) != 0) mis++;
+        }
+        /* Direct Zen 5 kernel timing (no stack-poison overhead, submit hot path) */
+        sw_direct_fn fb = (sw_direct_fn)nvme_b.data, fo = (sw_direct_fn)nvme_o.data;
+        memset(w_b.data, 0, 4096); memset(io_b_m.data, 0, 128);
+        write_u64_le(w_b.data, 0, 16); write_u64_le(w_b.data, 32, 4096);
+        write_u64_le(io_b_m.data, 32, 2); write_u64_le(io_b_m.data, 40, 1);
+        write_u64_le(io_b_m.data, 48, 8); write_u64_le(io_b_m.data, 56, 4); write_u64_le(io_b_m.data, 64, 0x20000);
+        memcpy(w_o.data, w_b.data, 4096); memcpy(io_o_m.data, io_b_m.data, 128);
+        const uint64_t reps = 20000;
+        uint64_t t0 = now_ns();
+        for (uint64_t i = 0; i < reps; i++) {
+            write_u64_le(w_b.data, 40, 0);
+            sink ^= fb((uint64_t)w_b.data, (uint64_t)io_b_m.data, 1, 1);
+        }
+        uint64_t t1 = now_ns();
+        for (uint64_t i = 0; i < reps; i++) {
+            write_u64_le(w_o.data, 40, 0);
+            sink ^= fo((uint64_t)w_o.data, (uint64_t)io_o_m.data, 1, 1);
+        }
+        uint64_t t2 = now_ns();
+        printf("RESULT os_nvme_queue_v2_ai_b %llu %llu %llu %.3f %.3f\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob,
+               (double)(t1 - t0) / (double)reps, (double)(t2 - t1) / (double)reps);
+    }
+
+    /* 2. ChaCha20 Block & XOR (1,000 PROT_NONE parity calls + 5,000 direct bench calls) */
+    {
+        GuardedMem c_b_m = alloc_guarded_rw(4096), c_o_m = alloc_guarded_rw(4096);
+        GuardedMem io_b_m = alloc_guarded_rw(4096), io_o_m = alloc_guarded_rw(4096);
+        uint64_t calls = 1000, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            uint8_t *c_b  = (i & 1) ? (c_b_m.data + 4096 - 256)  : c_b_m.data;
+            uint8_t *c_o  = (i & 1) ? (c_o_m.data + 4096 - 256)  : c_o_m.data;
+            uint8_t *io_b = (i & 1) ? (io_b_m.data + 4096 - 2048) : io_b_m.data;
+            uint8_t *io_o = (i & 1) ? (io_o_m.data + 4096 - 2048) : io_o_m.data;
+            fill_rand(c_b, 256, &rng);
+            fill_rand(io_b, 2048, &rng);
+            memcpy(c_o, c_b, 256);
+            memcpy(io_o, io_b, 2048);
+            uint64_t op = (i % 10 == 0) ? 9 : ((i & 1) ? 1 : 2);
+            uint64_t len = (i % 19 == 0) ? 1025 : ((i * 37) % 257);
+            uint64_t cb = 0, co = 0;
+            uint64_t rb = call_abi_checked(chacha_b.data, (uint64_t)c_b, (uint64_t)io_b, op, len, &cb);
+            uint64_t ro = call_abi_checked(chacha_o.data, (uint64_t)c_o, (uint64_t)io_o, op, len, &co);
+            if (cb || co) clob++;
+            if (rb != ro || memcmp(c_b, c_o, 256) != 0 || memcmp(io_b, io_o, 2048) != 0) mis++;
+        }
+        sw_direct_fn fb = (sw_direct_fn)chacha_b.data, fo = (sw_direct_fn)chacha_o.data;
+        const uint64_t reps = 5000;
+        uint64_t t0 = now_ns();
+        for (uint64_t i = 0; i < reps; i++) {
+            sink ^= fb((uint64_t)c_b_m.data, (uint64_t)io_b_m.data, 1, 64);
+        }
+        uint64_t t1 = now_ns();
+        for (uint64_t i = 0; i < reps; i++) {
+            sink ^= fo((uint64_t)c_o_m.data, (uint64_t)io_o_m.data, 1, 64);
+        }
+        uint64_t t2 = now_ns();
+        printf("RESULT chacha20_block %llu %llu %llu %.3f %.3f\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob,
+               (double)(t1 - t0) / (double)reps, (double)(t2 - t1) / (double)reps);
+    }
+
+    /* 3. ML-KEM-1024 NTT (1,000 PROT_NONE parity calls + 2,000 direct bench calls) */
+    {
+        GuardedMem c_b_m = alloc_guarded_rw(4096), c_o_m = alloc_guarded_rw(4096);
+        GuardedMem io_b_m = alloc_guarded_rw(4096), io_o_m = alloc_guarded_rw(4096);
+        uint64_t calls = 1000, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            uint8_t *c_b  = (i & 1) ? (c_b_m.data + 4096 - 1024) : c_b_m.data;
+            uint8_t *c_o  = (i & 1) ? (c_o_m.data + 4096 - 1024) : c_o_m.data;
+            uint8_t *io_b = (i & 1) ? (io_b_m.data + 4096 - 2048) : io_b_m.data;
+            uint8_t *io_o = (i & 1) ? (io_o_m.data + 4096 - 2048) : io_o_m.data;
+            memset(c_b, 0, 1024);
+            memset(io_b, 0, 2048);
+            for (size_t k = 0; k < 512; k++) {
+                uint16_t v = (uint16_t)(xorshift64(&rng) % 3329);
+                write_u16_le(io_b, k * 2, v);
+            }
+            memcpy(c_o, c_b, 1024);
+            memcpy(io_o, io_b, 2048);
+            uint64_t op = (i % 5) + 1;
+            uint64_t arg = xorshift64(&rng) % (3329ULL * 65536ULL);
+            uint64_t cb = 0, co = 0;
+            uint64_t rb = call_abi_checked(mlkem_b.data, (uint64_t)c_b, (uint64_t)io_b, op, arg, &cb);
+            uint64_t ro = call_abi_checked(mlkem_o.data, (uint64_t)c_o, (uint64_t)io_o, op, arg, &co);
+            if (cb || co) clob++;
+            if (rb != ro || memcmp(c_b, c_o, 1024) != 0 || memcmp(io_b, io_o, 2048) != 0) mis++;
+        }
+        sw_direct_fn fb = (sw_direct_fn)mlkem_b.data, fo = (sw_direct_fn)mlkem_o.data;
+        const uint64_t reps = 2000;
+        uint64_t t0 = now_ns();
+        for (uint64_t i = 0; i < reps; i++) {
+            sink ^= fb((uint64_t)c_b_m.data, (uint64_t)io_b_m.data, 1, 0);
+        }
+        uint64_t t1 = now_ns();
+        for (uint64_t i = 0; i < reps; i++) {
+            sink ^= fo((uint64_t)c_o_m.data, (uint64_t)io_o_m.data, 1, 0);
+        }
+        uint64_t t2 = now_ns();
+        printf("RESULT mlkem1024_ntt %llu %llu %llu %.3f %.3f\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob,
+               (double)(t1 - t0) / (double)reps, (double)(t2 - t1) / (double)reps);
+    }
+
+    /* 4. AVX2 SIMD 32B XOR + 8x u32 ADD (2,500 PROT_NONE parity calls + 50,000 direct bench calls) */
+    {
+        GuardedMem b_b = alloc_guarded_rw(4096), b_o = alloc_guarded_rw(4096);
+        uint64_t calls = 2500, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            size_t base_off = (i & 1) ? (4096 - 192) : 0;
+            uint8_t *p_b = b_b.data + base_off;
+            uint8_t *p_o = b_o.data + base_off;
+            fill_rand(p_b, 192, &rng);
+            memcpy(p_o, p_b, 192);
+
+            size_t d_off, s1_off, s2_off;
+            switch (i % 5) {
+                case 0: d_off = 0;  s1_off = 64; s2_off = 128; break; /* disjoint */
+                case 1: d_off = 0;  s1_off = 0;  s2_off = 64;  break; /* in-place dst==src1 */
+                case 2: d_off = 0;  s1_off = 64; s2_off = 0;   break; /* in-place dst==src2 */
+                case 3: d_off = 0;  s1_off = 4;  s2_off = 64;  break; /* backward overlap dst < src1 */
+                default: d_off = 1 + (i % 28); s1_off = 0; s2_off = 64; break; /* forward overlap! */
+            }
+            uint64_t op = (i % 2 == 0) ? 1 : 2;
+            uint64_t cb = 0, co = 0;
+            uint64_t rb = call_abi_checked(simd_b.data, (uint64_t)(p_b + d_off), (uint64_t)(p_b + s1_off), (uint64_t)(p_b + s2_off), op, &cb);
+            uint64_t ro = call_abi_checked(simd_o.data, (uint64_t)(p_o + d_off), (uint64_t)(p_o + s1_off), (uint64_t)(p_o + s2_off), op, &co);
+            if (cb || co) clob++;
+            if (rb != ro || memcmp(p_b, p_o, 192) != 0) mis++;
+        }
+        sw_direct_fn fb = (sw_direct_fn)simd_b.data, fo = (sw_direct_fn)simd_o.data;
+        const uint64_t reps = 50000;
+        uint64_t t0 = now_ns();
+        for (uint64_t i = 0; i < reps; i++) {
+            sink ^= fb((uint64_t)b_b.data, (uint64_t)(b_b.data + 64), (uint64_t)(b_b.data + 128), 1);
+            sink ^= fb((uint64_t)b_b.data, (uint64_t)(b_b.data + 64), (uint64_t)(b_b.data + 128), 2);
+        }
+        uint64_t t1 = now_ns();
+        for (uint64_t i = 0; i < reps; i++) {
+            sink ^= fo((uint64_t)b_o.data, (uint64_t)(b_o.data + 64), (uint64_t)(b_o.data + 128), 1);
+            sink ^= fo((uint64_t)b_o.data, (uint64_t)(b_o.data + 64), (uint64_t)(b_o.data + 128), 2);
+        }
+        uint64_t t2 = now_ns();
+        printf("RESULT superopt_simd_xor_add %llu %llu %llu %.3f %.3f\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob,
+               (double)(t1 - t0) / (double)(reps * 2), (double)(t2 - t1) / (double)(reps * 2));
+    }
+
+    (void)sink;
+    return 0;
+}
+"#;
+
+    std::fs::write(&tramp_s, tramp_src)
+        .map_err(|e| CallError::new("E_SUPEROPT_IO", format!("write trampoline: {e}")))?;
+    std::fs::write(&harness_c, harness_src)
+        .map_err(|e| CallError::new("E_SUPEROPT_IO", format!("write harness: {e}")))?;
+
+    let clang = find_clang_binary();
+    let cc_out = Command::new(&clang)
+        .args(["-O2", "-Wall", "-Wextra", "-o"])
+        .arg(&harness_bin)
+        .arg(&harness_c)
+        .arg(&tramp_s)
+        .output()
+        .map_err(|e| CallError::new("E_SUPEROPT_CC", format!("failed spawning {clang}: {e}")))?;
+    if !cc_out.status.success() {
+        return Err(CallError::new(
+            "E_SUPEROPT_CC",
+            format!(
+                "clang failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&cc_out.stdout),
+                String::from_utf8_lossy(&cc_out.stderr)
+            ),
+        ));
+    }
+
+    let run_out = Command::new(&harness_bin)
+        .args([
+            &p_nvme_b, &p_nvme_o, &p_chacha_b, &p_chacha_o, &p_mlkem_b, &p_mlkem_o, &p_simd_b,
+            &p_simd_o,
+        ])
+        .output()
+        .map_err(|e| CallError::new("E_SUPEROPT_RUN", format!("failed running parity bin: {e}")))?;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    if !run_out.status.success() {
+        return Err(CallError::new(
+            "E_SUPEROPT_PARITY_CRASH",
+            format!(
+                "Zen 5 PROT_NONE parity harness exited {}:\nstdout: {}\nstderr: {}",
+                run_out.status,
+                String::from_utf8_lossy(&run_out.stdout),
+                String::from_utf8_lossy(&run_out.stderr)
+            ),
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let meta = [
+        (
+            "os_nvme_queue_v2_ai_b",
+            nvme_base.text_len,
+            nvme_opt.text_len,
+            nvme_opt.size_reduction_pct,
+            nvme_opt.witness.stats.avx2_instructions_emitted,
+        ),
+        (
+            "chacha20_block",
+            chacha_base.text_len,
+            chacha_opt.text_len,
+            chacha_opt.size_reduction_pct,
+            chacha_opt.witness.stats.avx2_instructions_emitted,
+        ),
+        (
+            "mlkem1024_ntt",
+            mlkem_base.text_len,
+            mlkem_opt.text_len,
+            mlkem_opt.size_reduction_pct,
+            mlkem_opt.witness.stats.avx2_instructions_emitted,
+        ),
+        (
+            "superopt_simd_xor_add",
+            simd_base.text_len,
+            simd_opt.text_len,
+            simd_opt.size_reduction_pct,
+            simd_opt.witness.stats.avx2_instructions_emitted,
+        ),
+    ];
+
+    let mut kernels = Vec::new();
+    let mut total_calls = 0u64;
+    let mut total_mismatches = 0u64;
+    let mut total_clobbers = 0u64;
+
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() == 7 && parts[0] == "RESULT" {
+            let name = parts[1];
+            let calls: u64 = parts[2]
+                .parse()
+                .map_err(|_| CallError::new("E_SUPEROPT_PARSE", "bad calls"))?;
+            let mismatches: u64 = parts[3]
+                .parse()
+                .map_err(|_| CallError::new("E_SUPEROPT_PARSE", "bad mismatches"))?;
+            let clobbers: u64 = parts[4]
+                .parse()
+                .map_err(|_| CallError::new("E_SUPEROPT_PARSE", "bad clobbers"))?;
+            let base_ns: f64 = parts[5]
+                .parse()
+                .map_err(|_| CallError::new("E_SUPEROPT_PARSE", "bad base_ns"))?;
+            let opt_ns: f64 = parts[6]
+                .parse()
+                .map_err(|_| CallError::new("E_SUPEROPT_PARSE", "bad opt_ns"))?;
+            let &(_, b_len, o_len, red_pct, avx2_insns) = meta
+                .iter()
+                .find(|m| m.0 == name)
+                .ok_or_else(|| CallError::new("E_SUPEROPT_PARSE", format!("unknown kernel {name}")))?;
+            let speedup = if opt_ns > 0.0 { base_ns / opt_ns } else { 1.0 };
+            total_calls += calls;
+            total_mismatches += mismatches;
+            total_clobbers += clobbers;
+            kernels.push(SuperoptKernelParityResult {
+                kernel_name: name.to_string(),
+                calls_executed: calls,
+                mismatches,
+                clobbers,
+                baseline_text_len: b_len,
+                superopt_text_len: o_len,
+                size_reduction_pct: red_pct,
+                baseline_ns_per_call: base_ns,
+                superopt_ns_per_call: opt_ns,
+                speedup_ratio: speedup,
+                avx2_instructions: avx2_insns,
+            });
+        }
+    }
+
+    if kernels.len() != 4 {
+        return Err(CallError::new(
+            "E_SUPEROPT_PARSE",
+            format!("expected 4 kernel parity results, got {}:\n{stdout}", kernels.len()),
+        ));
+    }
+
+    Ok(SuperoptSiliconParityReport {
+        total_calls,
+        total_mismatches,
+        total_clobbers,
+        kernels,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf()
+    }
+
+    #[test]
+    fn superopt_real_kernels_reduce_code_size_and_emit_data_only_witness() {
+        let root = repo_root();
+        let nvme_src = std::fs::read_to_string(root.join("kernels/os/os_nvme_queue_v2_ai_b.nssa"))
+            .expect("read nvme");
+        let chacha_src = std::fs::read_to_string(root.join("kernels/crypto/chacha20_block.nssa"))
+            .expect("read chacha");
+        let mlkem_src = std::fs::read_to_string(root.join("kernels/crypto/mlkem1024_ntt.nssa"))
+            .expect("read mlkem");
+
+        let nvme = compile_store_world_ssa_superopt(&nvme_src, None).expect("superopt nvme");
+        let chacha = compile_store_world_ssa_superopt(&chacha_src, None).expect("superopt chacha");
+        let mlkem = compile_store_world_ssa_superopt(&mlkem_src, None).expect("superopt mlkem");
+        let simd = compile_store_world_ssa_superopt(SIMD_XOR_ADD_KERNEL_NSSA, None)
+            .expect("superopt simd");
+
+        // All 3 real committed kernels MUST be strictly smaller than baseline `compile_store_world_regalloc`!
+        assert!(
+            nvme.text_len < nvme.baseline_regalloc_text_len,
+            "nvme should shrink: {} vs {}",
+            nvme.text_len,
+            nvme.baseline_regalloc_text_len
+        );
+        assert!(
+            chacha.text_len < chacha.baseline_regalloc_text_len,
+            "chacha should shrink: {} vs {}",
+            chacha.text_len,
+            chacha.baseline_regalloc_text_len
+        );
+        assert!(
+            mlkem.text_len < mlkem.baseline_regalloc_text_len,
+            "mlkem should shrink: {} vs {}",
+            mlkem.text_len,
+            mlkem.baseline_regalloc_text_len
+        );
+
+        // Verify real superopt rewrites actually fired!
+        assert!(nvme.witness.stats.addr_index_folded >= 8, "nvme addr_index_folded");
+        assert!(chacha.witness.stats.avx2_add32_8x_loops >= 1, "chacha AVX2 vpaddd");
+        assert!(chacha.witness.stats.avx2_copy32_loops >= 2, "chacha AVX2 copy");
+        assert!(chacha.witness.stats.mov32_zext_folded >= 10, "chacha mov32 zext");
+        assert!(mlkem.witness.stats.imm_mul_folded >= 6, "mlkem imul imm");
+        assert_eq!(simd.witness.stats.avx2_xor32_loops, 1);
+        assert_eq!(simd.witness.stats.avx2_add32_8x_loops, 1);
+        assert_eq!(simd.witness.isa_required, "x86_64+avx2");
+
+        // Verify witness is strictly data-only (never fabricates verification claims!).
+        let w_json = serde_json::to_string(&simd.witness).expect("serialize witness");
+        assert!(!w_json.contains("independent_kernel_verified"));
+        assert!(!w_json.contains("sorry"));
+        assert!(!w_json.contains("theorem"));
+        assert_eq!(simd.witness.trust_role, "untrusted-superopt-emitter");
+    }
+
+    #[test]
+    fn superopt_avx2_vex_bytes_match_lean_superopt_sem() {
+        let mut out = Vec::new();
+        let mut stats = SuperoptPassStats::default();
+        emit_vmovdqu_load(&mut out, Ymm::Ymm0, Gpr::Rsi, 0, &mut stats);
+        emit_vmovdqu_load(&mut out, Ymm::Ymm1, Gpr::Rdx, 0, &mut stats);
+        emit_vpxor(&mut out, Ymm::Ymm0, Ymm::Ymm0, Ymm::Ymm1, &mut stats);
+        emit_vmovdqu_store(&mut out, Gpr::Rdi, 0, Ymm::Ymm0, &mut stats);
+        emit_vzeroupper(&mut out, &mut stats);
+        out.push(0xc3);
+
+        // Exact byte-for-byte match with `X86_64RegAllocSuperoptSem.avx2Xor32KernelBytes`!
+        let expected_xor: [u8; 20] = [
+            0xc5, 0xfe, 0x6f, 0x06,
+            0xc5, 0xfe, 0x6f, 0x0a,
+            0xc5, 0xfd, 0xef, 0xc1,
+            0xc5, 0xfe, 0x7f, 0x07,
+            0xc5, 0xf8, 0x77,
+            0xc3,
+        ];
+        assert_eq!(out.as_slice(), &expected_xor);
+        assert_eq!(stats.avx2_instructions_emitted, 5);
+
+        let mut out_add = Vec::new();
+        emit_vmovdqu_load(&mut out_add, Ymm::Ymm0, Gpr::Rsi, 0, &mut stats);
+        emit_vmovdqu_load(&mut out_add, Ymm::Ymm1, Gpr::Rdx, 0, &mut stats);
+        emit_vpaddd(&mut out_add, Ymm::Ymm0, Ymm::Ymm0, Ymm::Ymm1, &mut stats);
+        emit_vmovdqu_store(&mut out_add, Gpr::Rdi, 0, Ymm::Ymm0, &mut stats);
+        emit_vzeroupper(&mut out_add, &mut stats);
+        out_add.push(0xc3);
+
+        // Exact byte-for-byte match with `X86_64RegAllocSuperoptSem.avx2Add32x8KernelBytes`!
+        let expected_add: [u8; 20] = [
+            0xc5, 0xfe, 0x6f, 0x06,
+            0xc5, 0xfe, 0x6f, 0x0a,
+            0xc5, 0xfd, 0xfe, 0xc1,
+            0xc5, 0xfe, 0x7f, 0x07,
+            0xc5, 0xf8, 0x77,
+            0xc3,
+        ];
+        assert_eq!(out_add.as_slice(), &expected_add);
+    }
+
+    #[test]
+    fn superopt_live_zen5_prot_none_6000_calls_zero_mismatches() {
+        let report = run_superopt_guarded_silicon_parity(&repo_root())
+            .expect("live Zen 5 PROT_NONE guarded parity");
+        assert!(
+            report.total_calls >= 5_000,
+            "must execute >= 5,000 live Zen 5 parity calls, got {}",
+            report.total_calls
+        );
+        assert_eq!(
+            report.total_mismatches, 0,
+            "expected 0 silicon parity mismatches: {report:#?}"
+        );
+        assert_eq!(
+            report.total_clobbers, 0,
+            "expected 0 System V callee-saved/RSP clobbers: {report:#?}"
+        );
+        eprintln!("=== Zen 5 PROT_NONE Superopt + AVX2 Parity Report ({} calls) ===", report.total_calls);
+        for k in &report.kernels {
+            eprintln!(
+                "  {:<24} calls={:<5} base={}B opt={}B ({:+.1}%) base={:.1}ns opt={:.1}ns ({:.2}x) avx2_insns={}",
+                k.kernel_name,
+                k.calls_executed,
+                k.baseline_text_len,
+                k.superopt_text_len,
+                -k.size_reduction_pct,
+                k.baseline_ns_per_call,
+                k.superopt_ns_per_call,
+                k.speedup_ratio,
+                k.avx2_instructions,
+            );
+        }
+    }
+}
