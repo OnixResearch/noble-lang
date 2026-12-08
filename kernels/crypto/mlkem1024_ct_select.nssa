@@ -1,0 +1,74 @@
+// CNSA 2.0 NIST FIPS 203 ML-KEM-1024 Constant-Time Implicit-Rejection Shared-Secret Selector.
+//
+// Implements the Fujisaki-Okamoto (FO) implicit-rejection step of ML-KEM.Decaps_internal
+// (FIPS 203 Algorithm 18): selects the 32-byte real shared secret K' when ciphertext
+// re-encryption matches (ct_eq == 0), or the 32-byte pseudorandom rejection key K_bar = J(z || c)
+// when any ciphertext byte differs (ct_eq != 0), with ZERO secret-dependent branches.
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` and certified
+// bit-for-bit down to exact loader-view machine bytes in `NobleMlKem1024Sem.lean` via
+// `X86_64StoreWorldSem.validateStoreWorldLinked_sound` and `checkStoreWorldSafe_sound`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn mlkem1024_ct_select_exec(buf.u8 %keys, buf.u8 %out, %ct_eq: i64, %arg: i64) -> i64
+//   %keys : writable 128 B
+//     [0..32)   K'    (real 32-byte decapsulated shared secret, 4 x u64 LE)
+//     [32..64)  K_bar (implicit-rejection 32-byte key J(z || c), 4 x u64 LE)
+//   %out  : writable 64 B
+//     [0..32)   selected 32-byte shared secret K (4 x u64 LE)
+//   %ct_eq: 0 iff re-encrypted ciphertext equals input ciphertext; non-zero on mismatch
+//   Returns:
+//     1  when ct_eq == 0 (K' selected)
+//     0  when ct_eq != 0 (K_bar selected — implicit rejection)
+@pre writable_const 0 128
+@pre writable_const 1 64
+fn mlkem1024_ct_select_exec(buf.u8 %keys, buf.u8 %out, %ct_eq: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+
+  // Branchless mask derivation:
+  //   is_eq = (ct_eq == 0) ? 1 : 0
+  //   mask  = 0 - is_eq = 0xffffffffffffffff (match) or 0 (mismatch)
+  %is_eq = i64.eq %ct_eq, %c0
+  %mask = i64.sub %c0, %is_eq
+
+  // Word 0: out[0..8) = rej0 ^ ((real0 ^ rej0) & mask)
+  %real0 = buf.load.u64 %keys, %c0
+  %rej0 = buf.load.u64 %keys, %c32
+  %d0 = i64.xor %real0, %rej0
+  %m0 = i64.and %d0, %mask
+  %o0 = i64.xor %rej0, %m0
+  buf.store.u64 %out, %c0, %o0
+
+  // Word 1: out[8..16) = rej1 ^ ((real1 ^ rej1) & mask)
+  %real1 = buf.load.u64 %keys, %c8
+  %rej1 = buf.load.u64 %keys, %c40
+  %d1 = i64.xor %real1, %rej1
+  %m1 = i64.and %d1, %mask
+  %o1 = i64.xor %rej1, %m1
+  buf.store.u64 %out, %c8, %o1
+
+  // Word 2: out[16..24) = rej2 ^ ((real2 ^ rej2) & mask)
+  %real2 = buf.load.u64 %keys, %c16
+  %rej2 = buf.load.u64 %keys, %c48
+  %d2 = i64.xor %real2, %rej2
+  %m2 = i64.and %d2, %mask
+  %o2 = i64.xor %rej2, %m2
+  buf.store.u64 %out, %c16, %o2
+
+  // Word 3: out[24..32) = rej3 ^ ((real3 ^ rej3) & mask)
+  %real3 = buf.load.u64 %keys, %c24
+  %rej3 = buf.load.u64 %keys, %c56
+  %d3 = i64.xor %real3, %rej3
+  %m3 = i64.and %d3, %mask
+  %o3 = i64.xor %rej3, %m3
+  buf.store.u64 %out, %c24, %o3
+
+  ret %is_eq
+}

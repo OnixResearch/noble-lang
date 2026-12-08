@@ -1,0 +1,249 @@
+// CNSA 2.0 NIST FIPS 203 ML-KEM-1024 Polynomial Codec & Sampling Kernels:
+//   - Compress_d / Decompress_d for d in {1, 5, 11} (ML-KEM-1024: d_u = 11, d_v = 5, msg d = 1)
+//   - ByteEncode_12 / ByteDecode_12 with FIPS 203 §7.2 encapsulation-key modulus check (< 3329)
+//   - SamplePolyCBD_2 (FIPS 203 Algorithm 8, eta_1 = eta_2 = 2 for ML-KEM-1024)
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` /
+// `compile-store-world-regalloc` (zero Clang/LLVM) and verified in `NobleMlKem1024Sem.lean`.
+//
+// Exact Compression Arithmetic (FIPS 203 §4.2.1):
+//   Compress_d(x) = floor((x * 2^{d+1} + 3329) / 6658) mod 2^d
+//   With reciprocal M = 10321340 = ceil(2^36 / 6658), floor((num * M) >> 36) equals
+//   floor(num / 6658) EXACTLY for every 0 <= x < 3329 and every d <= 11 (zero division, zero branch).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn mlkem1024_poly_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64
+//   %ctx : writable 64 B (reserved)
+//   %io  : writable 1024 B
+//     [0..512)   256 x u16 LE polynomial coefficients
+//     [512..896) 384 B encoded bytes (ByteEncode_12 / ByteDecode_12) or 128 B seed (SamplePolyCBD_2)
+//   %op  :
+//     1 = Compress_d in-place on io[0..512) (%arg = d in {1, 5, 11}); returns 0, or -1 on invalid d
+//     2 = Decompress_d in-place on io[0..512) (%arg = d in {1, 5, 11}); returns 0, or -1 on invalid d
+//     3 = ByteEncode_12: io[0..512) -> io[512..896); returns 384
+//     4 = ByteDecode_12 + §7.2 modulus check (< 3329): io[512..896) -> io[0..512);
+//         returns 0 if all 256 coeffs < 3329, or -22 if any coeff >= 3329
+//     5 = SamplePolyCBD_2: io[512..640) -> io[0..512); returns 0
+//   Unknown %op returns -44.
+@pre writable_const 0 64
+@pre writable_const 1 1024
+fn mlkem1024_poly_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c11 = const 11
+  %c12 = const 12
+  %c36 = const 36
+  %c128 = const 128
+  %c256 = const 256
+  %c384 = const 384
+  %c512 = const 512
+  %m4 = const 0xf
+  %m8 = const 0xff
+  %m511 = const 511
+  %q = const 3329
+  %comp_mul = const 10321340
+
+  %p_bytes = i64.add %io, %c512
+  let mut %rc = -44
+
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, %c2
+  %is_op3 = i64.eq %op, %c3
+  %is_op4 = i64.eq %op, %c4
+  %is_op5 = i64.eq %op, %c5
+
+  // Op 1: Compress_d for d in {1, 5, 11}
+  if %is_op1 {
+    %d_is_1 = i64.eq %arg, %c1
+    %d_is_5 = i64.eq %arg, %c5
+    %d_is_11 = i64.eq %arg, %c11
+    %d_ok_a = i64.or %d_is_1, %d_is_5
+    %d_ok = i64.or %d_ok_a, %d_is_11
+    if %d_ok {
+      %sh = i64.add %arg, %c1
+      %pow_d = i64.shl %c1, %arg
+      %mask_d = i64.sub %pow_d, %c1
+      for %i in 0..%c256 {
+        %bo_raw = i64.shl %i, %c1
+        %bo = i64.and %bo_raw, %m511
+        %x = buf.load.u16 %io, %bo
+        %xs = i64.shl %x, %sh
+        %num = i64.add %xs, %q
+        %prod = i64.mul %num, %comp_mul
+        %quot = i64.shr %prod, %c36
+        %res = i64.and %quot, %mask_d
+        buf.store.u16 %io, %bo, %res
+      }
+      %rc = copy %c0
+    } else {
+      %rc = const -1
+    }
+  } else {
+  }
+
+  // Op 2: Decompress_d for d in {1, 5, 11}
+  if %is_op2 {
+    %d2_is_1 = i64.eq %arg, %c1
+    %d2_is_5 = i64.eq %arg, %c5
+    %d2_is_11 = i64.eq %arg, %c11
+    %d2_ok_a = i64.or %d2_is_1, %d2_is_5
+    %d2_ok = i64.or %d2_ok_a, %d2_is_11
+    if %d2_ok {
+      %dm1 = i64.sub %arg, %c1
+      %half = i64.shl %c1, %dm1
+      for %i2 in 0..%c256 {
+        %bo2_raw = i64.shl %i2, %c1
+        %bo2 = i64.and %bo2_raw, %m511
+        %y = buf.load.u16 %io, %bo2
+        %yq = i64.mul %y, %q
+        %num2 = i64.add %yq, %half
+        %res2 = i64.shr %num2, %arg
+        buf.store.u16 %io, %bo2, %res2
+      }
+      %rc = copy %c0
+    } else {
+      %rc = const -1
+    }
+  } else {
+  }
+
+  // Op 3: ByteEncode_12 (FIPS 203 Algorithm 5, d = 12)
+  if %is_op3 {
+    for %p3 in 0..%c128 {
+      %f_off0_raw = i64.shl %p3, %c2
+      %f_off0 = i64.and %f_off0_raw, %m511
+      %f_off1_raw = i64.add %f_off0_raw, %c2
+      %f_off1 = i64.and %f_off1_raw, %m511
+      %a = buf.load.u16 %io, %f_off0
+      %b = buf.load.u16 %io, %f_off1
+
+      %byte0 = i64.and %a, %m8
+      %a_hi = i64.shr %a, %c8
+      %a_hi4 = i64.and %a_hi, %m4
+      %b_lo4 = i64.and %b, %m4
+      %b_lo4_s = i64.shl %b_lo4, %c4
+      %byte1 = i64.or %a_hi4, %b_lo4_s
+      %b_hi = i64.shr %b, %c4
+      %byte2 = i64.and %b_hi, %m8
+
+      %o3_0_raw = i64.mul %p3, %c3
+      %o3_0 = i64.and %o3_0_raw, %m511
+      %o3_1_raw = i64.add %o3_0_raw, %c1
+      %o3_1 = i64.and %o3_1_raw, %m511
+      %o3_2_raw = i64.add %o3_0_raw, %c2
+      %o3_2 = i64.and %o3_2_raw, %m511
+
+      buf.store.u8 %p_bytes, %o3_0, %byte0
+      buf.store.u8 %p_bytes, %o3_1, %byte1
+      buf.store.u8 %p_bytes, %o3_2, %byte2
+    }
+    %rc = copy %c384
+  } else {
+  }
+
+  // Op 4: ByteDecode_12 with FIPS 203 §7.2 modulus check (all 256 coeffs < 3329)
+  if %is_op4 {
+    let mut %any_bad = 0
+    for %p4 in 0..%c128 {
+      %i4_0_raw = i64.mul %p4, %c3
+      %i4_0 = i64.and %i4_0_raw, %m511
+      %i4_1_raw = i64.add %i4_0_raw, %c1
+      %i4_1 = i64.and %i4_1_raw, %m511
+      %i4_2_raw = i64.add %i4_0_raw, %c2
+      %i4_2 = i64.and %i4_2_raw, %m511
+
+      %db0 = buf.load.u8 %p_bytes, %i4_0
+      %db1 = buf.load.u8 %p_bytes, %i4_1
+      %db2 = buf.load.u8 %p_bytes, %i4_2
+
+      %db1_lo = i64.and %db1, %m4
+      %db1_lo_s = i64.shl %db1_lo, %c8
+      %c_a = i64.or %db0, %db1_lo_s
+
+      %db1_hi = i64.shr %db1, %c4
+      %db2_s = i64.shl %db2, %c4
+      %c_b = i64.or %db1_hi, %db2_s
+
+      %f4_0_raw = i64.shl %p4, %c2
+      %f4_0 = i64.and %f4_0_raw, %m511
+      %f4_1_raw = i64.add %f4_0_raw, %c2
+      %f4_1 = i64.and %f4_1_raw, %m511
+      buf.store.u16 %io, %f4_0, %c_a
+      buf.store.u16 %io, %f4_1, %c_b
+
+      %bad_a = i64.uge %c_a, %q
+      %bad_b = i64.uge %c_b, %q
+      %bad_pair = i64.or %bad_a, %bad_b
+      %any_bad = i64.or %any_bad, %bad_pair
+    }
+    if %any_bad {
+      %rc = const -22
+    } else {
+      %rc = copy %c0
+    }
+  } else {
+  }
+
+  // Op 5: SamplePolyCBD_2 (FIPS 203 Algorithm 8, eta = 2, 128 seed bytes -> 256 coeffs in Z_3329)
+  if %is_op5 {
+    for %k in 0..%c128 {
+      %km = i64.and %k, %m511
+      %sb = buf.load.u8 %p_bytes, %km
+
+      // Low nibble -> coeff 2k
+      %x0_a = i64.and %sb, %c1
+      %sb_s1 = i64.shr %sb, %c1
+      %x0_b = i64.and %sb_s1, %c1
+      %x0 = i64.add %x0_a, %x0_b
+
+      %sb_s2 = i64.shr %sb, %c2
+      %y0_a = i64.and %sb_s2, %c1
+      %sb_s3 = i64.shr %sb, %c3
+      %y0_b = i64.and %sb_s3, %c1
+      %y0 = i64.add %y0_a, %y0_b
+
+      %d0_raw = i64.add %x0, %q
+      %d0_sub = i64.sub %d0_raw, %y0
+      %d0_ge = i64.uge %d0_sub, %q
+      %d0_fix = i64.mul %d0_ge, %q
+      %coeff0 = i64.sub %d0_sub, %d0_fix
+
+      // High nibble -> coeff 2k + 1
+      %sb_s4 = i64.shr %sb, %c4
+      %x1_a = i64.and %sb_s4, %c1
+      %sb_s5 = i64.shr %sb, %c5
+      %x1_b = i64.and %sb_s5, %c1
+      %x1 = i64.add %x1_a, %x1_b
+
+      %c6 = const 6
+      %c7 = const 7
+      %sb_s6 = i64.shr %sb, %c6
+      %y1_a = i64.and %sb_s6, %c1
+      %sb_s7 = i64.shr %sb, %c7
+      %y1_b = i64.and %sb_s7, %c1
+      %y1 = i64.add %y1_a, %y1_b
+
+      %d1_raw = i64.add %x1, %q
+      %d1_sub = i64.sub %d1_raw, %y1
+      %d1_ge = i64.uge %d1_sub, %q
+      %d1_fix = i64.mul %d1_ge, %q
+      %coeff1 = i64.sub %d1_sub, %d1_fix
+
+      %fo5_0_raw = i64.shl %k, %c2
+      %fo5_0 = i64.and %fo5_0_raw, %m511
+      %fo5_1_raw = i64.add %fo5_0_raw, %c2
+      %fo5_1 = i64.and %fo5_1_raw, %m511
+      buf.store.u16 %io, %fo5_0, %coeff0
+      buf.store.u16 %io, %fo5_1, %coeff1
+    }
+    %rc = copy %c0
+  } else {
+  }
+
+  ret %rc
+}

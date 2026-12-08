@@ -1,0 +1,371 @@
+// CNSA 2.0 NIST FIPS 203 ML-KEM-1024 NTT / INTT, MultiplyNTTs / BaseCaseMultiply,
+// and Montgomery / Barrett Reduction Modulo q = 3329 over Z_q[X]/(X^256 + 1).
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` /
+// `compile-store-world-regalloc` (zero Clang/LLVM) and verified in `NobleMlKem1024Sem.lean`.
+//
+// Parameters (FIPS 203 §4.3, ML-KEM-1024: k=4, n=256, q=3329, zeta=17):
+//   - Primitive 256th root of unity: zeta = 17 (17^128 == 3328 == -1 mod 3329)
+//   - INTT scaling factor: 128^{-1} mod 3329 = 3303
+//   - Barrett multiplier: floor(2^32 / 3329) = 1290167 (exact for all x < 2^28)
+//   - Montgomery R = 2^16 = 65536, (-q)^{-1} mod 2^16 = 3327
+//   - Self-contained FIPS 203 bit-reversed zeta table: zeta[k] = 17^{BitRev7(k)} mod 3329
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn mlkem1024_ntt_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64
+//   %ctx : writable 1024 B (scratch for pow17[0..128) at [0..256) and zeta[0..128) at [256..512))
+//   %io  : writable 2048 B
+//     [0..512)     poly f   (256 x u16 LE, coefficients in [0, 3329))
+//     [512..1024)  poly g   (256 x u16 LE, second operand for op=3 MultiplyNTTs)
+//     [1024..1536) poly out (256 x u16 LE, result for op=3 MultiplyNTTs)
+//   %op  :
+//     1 = Forward NTT (FIPS 203 Algorithm 9) in-place on io[0..512), returns 0
+//     2 = Inverse NTT (FIPS 203 Algorithm 10) in-place on io[0..512), returns 0
+//     3 = MultiplyNTTs / BaseCaseMultiply (FIPS 203 Alg 11-12) io[0..512) x io[512..1024) -> io[1024..1536), returns 0
+//     4 = MontgomeryReduce(%arg) mod 3329 (0 <= %arg < 3329 * 65536), returns reduced value
+//     5 = BarrettReduce(%arg) mod 3329 (0 <= %arg < 2^28), returns reduced value
+//   Unknown %op returns -44.
+@pre writable_const 0 1024
+@pre writable_const 1 2048
+fn mlkem1024_ntt_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c16 = const 16
+  %c17 = const 17
+  %c32 = const 32
+  %c127 = const 127
+  %c128 = const 128
+  %c255 = const 255
+  %c256 = const 256
+  %c512 = const 512
+  %c1024 = const 1024
+  %m16 = const 0xffff
+  %m511 = const 511
+  %m255 = const 255
+  %q = const 3329
+  %inv128 = const 3303
+  %barrett_m = const 1290167
+  %mont_qinv = const 3327
+
+  %p_zeta = i64.add %ctx, %c256
+  %p_g = i64.add %io, %c512
+  %p_out = i64.add %io, %c1024
+
+  let mut %rc = -44
+
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, %c2
+  %is_op3 = i64.eq %op, %c3
+  %is_op4 = i64.eq %op, %c4
+  %is_op5 = i64.eq %op, %c5
+
+  %need_table_a = i64.or %is_op1, %is_op2
+  %need_table = i64.or %need_table_a, %is_op3
+
+  // Build exact FIPS 203 bit-reversed zeta table in %ctx:
+  //   pow17[m] = 17^m mod 3329 for m = 0..127
+  //   zeta[k]  = pow17[BitRev7(k)] for k = 0..127
+  if %need_table {
+    let mut %pw = copy %c1
+    for %m in 0..%c128 {
+      %mo_raw = i64.shl %m, %c1
+      %mo = i64.and %mo_raw, %m255
+      buf.store.u16 %ctx, %mo, %pw
+      %pw_mul = i64.mul %pw, %c17
+      %pw_bm = i64.mul %pw_mul, %barrett_m
+      %pw_t = i64.shr %pw_bm, %c32
+      %pw_tq = i64.mul %pw_t, %q
+      %pw_r = i64.sub %pw_mul, %pw_tq
+      %pw_ge = i64.uge %pw_r, %q
+      %pw_sub = i64.mul %pw_ge, %q
+      %pw = i64.sub %pw_r, %pw_sub
+    }
+
+    for %k in 0..%c128 {
+      // BitRev7(k)
+      %b0 = i64.and %k, %c1
+      %s0 = i64.shl %b0, %c6
+      %k1 = i64.shr %k, %c1
+      %b1 = i64.and %k1, %c1
+      %s1 = i64.shl %b1, %c5
+      %k2 = i64.shr %k, %c2
+      %b2 = i64.and %k2, %c1
+      %s2 = i64.shl %b2, %c4
+      %k3 = i64.shr %k, %c3
+      %b3 = i64.and %k3, %c1
+      %s3 = i64.shl %b3, %c3
+      %k4 = i64.shr %k, %c4
+      %b4 = i64.and %k4, %c1
+      %s4 = i64.shl %b4, %c2
+      %k5 = i64.shr %k, %c5
+      %b5 = i64.and %k5, %c1
+      %s5 = i64.shl %b5, %c1
+      %k6 = i64.shr %k, %c6
+      %b6 = i64.and %k6, %c1
+
+      %r01 = i64.or %s0, %s1
+      %r23 = i64.or %s2, %s3
+      %r45 = i64.or %s4, %s5
+      %r0123 = i64.or %r01, %r23
+      %r456 = i64.or %r45, %b6
+      %br = i64.or %r0123, %r456
+
+      %br_off_raw = i64.shl %br, %c1
+      %br_off = i64.and %br_off_raw, %m255
+      %zv = buf.load.u16 %ctx, %br_off
+      %ko_raw = i64.shl %k, %c1
+      %ko = i64.and %ko_raw, %m255
+      buf.store.u16 %p_zeta, %ko, %zv
+    }
+  } else {
+  }
+
+  // Op 1: Forward NTT (FIPS 203 Algorithm 9)
+  if %is_op1 {
+    let mut %zi = copy %c1
+    let mut %len = copy %c128
+    for %stage in 0..%c7 {
+      %step = i64.shl %len, %c1
+      %n_blocks = i64.shl %c1, %stage
+      for %blk in 0..%n_blocks {
+        %start = i64.mul %blk, %step
+        %z_off_raw = i64.shl %zi, %c1
+        %z_off = i64.and %z_off_raw, %m255
+        %zeta = buf.load.u16 %p_zeta, %z_off
+        %zi = i64.add %zi, %c1
+
+        for %j_off in 0..%len {
+          %j = i64.add %start, %j_off
+          %jl = i64.add %j, %len
+          %j_bo_raw = i64.shl %j, %c1
+          %j_bo = i64.and %j_bo_raw, %m511
+          %jl_bo_raw = i64.shl %jl, %c1
+          %jl_bo = i64.and %jl_bo_raw, %m511
+
+          %fj = buf.load.u16 %io, %j_bo
+          %fjl = buf.load.u16 %io, %jl_bo
+
+          // t = (zeta * f[j + len]) mod q
+          %prod = i64.mul %zeta, %fjl
+          %bm = i64.mul %prod, %barrett_m
+          %bt = i64.shr %bm, %c32
+          %btq = i64.mul %bt, %q
+          %tr = i64.sub %prod, %btq
+          %tge = i64.uge %tr, %q
+          %tsub = i64.mul %tge, %q
+          %t = i64.sub %tr, %tsub
+
+          // f[j + len] = (f[j] + q - t) mod q
+          %d_raw = i64.add %fj, %q
+          %d_sub = i64.sub %d_raw, %t
+          %d_ge = i64.uge %d_sub, %q
+          %d_fix = i64.mul %d_ge, %q
+          %new_fjl = i64.sub %d_sub, %d_fix
+
+          // f[j] = (f[j] + t) mod q
+          %s_raw = i64.add %fj, %t
+          %s_ge = i64.uge %s_raw, %q
+          %s_fix = i64.mul %s_ge, %q
+          %new_fj = i64.sub %s_raw, %s_fix
+
+          buf.store.u16 %io, %j_bo, %new_fj
+          buf.store.u16 %io, %jl_bo, %new_fjl
+        }
+      }
+      %len = i64.shr %len, %c1
+    }
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 2: Inverse NTT (FIPS 203 Algorithm 10)
+  if %is_op2 {
+    let mut %zi2 = copy %c127
+    let mut %len2 = copy %c2
+    for %stage2 in 0..%c7 {
+      %step2 = i64.shl %len2, %c1
+      %sh_cnt = i64.sub %c6, %stage2
+      %n_blocks2 = i64.shl %c1, %sh_cnt
+      for %blk2 in 0..%n_blocks2 {
+        %start2 = i64.mul %blk2, %step2
+        %z2_off_raw = i64.shl %zi2, %c1
+        %z2_off = i64.and %z2_off_raw, %m255
+        %zeta2 = buf.load.u16 %p_zeta, %z2_off
+        %zi2 = i64.sub %zi2, %c1
+
+        for %j_off2 in 0..%len2 {
+          %j2 = i64.add %start2, %j_off2
+          %jl2 = i64.add %j2, %len2
+          %j2_bo_raw = i64.shl %j2, %c1
+          %j2_bo = i64.and %j2_bo_raw, %m511
+          %jl2_bo_raw = i64.shl %jl2, %c1
+          %jl2_bo = i64.and %jl2_bo_raw, %m511
+
+          %t2 = buf.load.u16 %io, %j2_bo
+          %fjl2 = buf.load.u16 %io, %jl2_bo
+
+          // f[j] = (t + f[j + len]) mod q
+          %s2_raw = i64.add %t2, %fjl2
+          %s2_ge = i64.uge %s2_raw, %q
+          %s2_fix = i64.mul %s2_ge, %q
+          %new_fj2 = i64.sub %s2_raw, %s2_fix
+
+          // diff = (f[j + len] + q - t) mod q
+          %df_raw = i64.add %fjl2, %q
+          %df_sub = i64.sub %df_raw, %t2
+          %df_ge = i64.uge %df_sub, %q
+          %df_fix = i64.mul %df_ge, %q
+          %df = i64.sub %df_sub, %df_fix
+
+          // f[j + len] = (zeta * diff) mod q
+          %p2 = i64.mul %zeta2, %df
+          %bm2 = i64.mul %p2, %barrett_m
+          %bt2 = i64.shr %bm2, %c32
+          %btq2 = i64.mul %bt2, %q
+          %r2 = i64.sub %p2, %btq2
+          %ge2 = i64.uge %r2, %q
+          %sub2 = i64.mul %ge2, %q
+          %new_fjl2 = i64.sub %r2, %sub2
+
+          buf.store.u16 %io, %j2_bo, %new_fj2
+          buf.store.u16 %io, %jl2_bo, %new_fjl2
+        }
+      }
+      %len2 = i64.shl %len2, %c1
+    }
+
+    // Final scaling by 128^{-1} mod 3329 = 3303
+    for %fi in 0..%c256 {
+      %fi_bo_raw = i64.shl %fi, %c1
+      %fi_bo = i64.and %fi_bo_raw, %m511
+      %fv = buf.load.u16 %io, %fi_bo
+      %sp = i64.mul %fv, %inv128
+      %sbm = i64.mul %sp, %barrett_m
+      %sbt = i64.shr %sbm, %c32
+      %sbtq = i64.mul %sbt, %q
+      %sr = i64.sub %sp, %sbtq
+      %sge = i64.uge %sr, %q
+      %ssub = i64.mul %sge, %q
+      %sf = i64.sub %sr, %ssub
+      buf.store.u16 %io, %fi_bo, %sf
+    }
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 3: MultiplyNTTs / BaseCaseMultiply (FIPS 203 Algorithms 11-12)
+  // For i in 0..127:
+  //   gamma_i = zeta^{2*BitRev7(i) + 1} mod q = (zeta[i]^2 * 17) mod q
+  //   c0 = (a0*b0 + a1*b1*gamma_i) mod q
+  //   c1 = (a0*b1 + a1*b0) mod q
+  if %is_op3 {
+    for %pi in 0..%c128 {
+      %z3_off_raw = i64.shl %pi, %c1
+      %z3_off = i64.and %z3_off_raw, %m255
+      %z3 = buf.load.u16 %p_zeta, %z3_off
+
+      // z3_sq = z3^2 mod q
+      %z3sq_raw = i64.mul %z3, %z3
+      %z3sq_bm = i64.mul %z3sq_raw, %barrett_m
+      %z3sq_t = i64.shr %z3sq_bm, %c32
+      %z3sq_tq = i64.mul %z3sq_t, %q
+      %z3sq_r = i64.sub %z3sq_raw, %z3sq_tq
+      %z3sq_ge = i64.uge %z3sq_r, %q
+      %z3sq_sub = i64.mul %z3sq_ge, %q
+      %z3sq = i64.sub %z3sq_r, %z3sq_sub
+
+      // gamma = (z3_sq * 17) mod q
+      %gm_raw = i64.mul %z3sq, %c17
+      %gm_bm = i64.mul %gm_raw, %barrett_m
+      %gm_t = i64.shr %gm_bm, %c32
+      %gm_tq = i64.mul %gm_t, %q
+      %gm_r = i64.sub %gm_raw, %gm_tq
+      %gm_ge = i64.uge %gm_r, %q
+      %gm_sub = i64.mul %gm_ge, %q
+      %gamma = i64.sub %gm_r, %gm_sub
+
+      %idx0 = i64.shl %pi, %c2
+      %bo0 = i64.and %idx0, %m511
+      %idx1 = i64.add %idx0, %c2
+      %bo1 = i64.and %idx1, %m511
+
+      %a0 = buf.load.u16 %io, %bo0
+      %a1 = buf.load.u16 %io, %bo1
+      %b0 = buf.load.u16 %p_g, %bo0
+      %b1 = buf.load.u16 %p_g, %bo1
+
+      // a1b1 = (a1 * b1) mod q
+      %a1b1_raw = i64.mul %a1, %b1
+      %a1b1_bm = i64.mul %a1b1_raw, %barrett_m
+      %a1b1_t = i64.shr %a1b1_bm, %c32
+      %a1b1_tq = i64.mul %a1b1_t, %q
+      %a1b1_r = i64.sub %a1b1_raw, %a1b1_tq
+      %a1b1_ge = i64.uge %a1b1_r, %q
+      %a1b1_sub = i64.mul %a1b1_ge, %q
+      %a1b1 = i64.sub %a1b1_r, %a1b1_sub
+
+      // c0 = (a0*b0 + a1b1*gamma) mod q
+      %a0b0 = i64.mul %a0, %b0
+      %a1b1g = i64.mul %a1b1, %gamma
+      %c0_raw = i64.add %a0b0, %a1b1g
+      %c0_bm = i64.mul %c0_raw, %barrett_m
+      %c0_t = i64.shr %c0_bm, %c32
+      %c0_tq = i64.mul %c0_t, %q
+      %c0_r = i64.sub %c0_raw, %c0_tq
+      %c0_ge = i64.uge %c0_r, %q
+      %c0_sub = i64.mul %c0_ge, %q
+      %out0 = i64.sub %c0_r, %c0_sub
+
+      // c1 = (a0*b1 + a1*b0) mod q
+      %a0b1 = i64.mul %a0, %b1
+      %a1b0 = i64.mul %a1, %b0
+      %c1_raw = i64.add %a0b1, %a1b0
+      %c1_bm = i64.mul %c1_raw, %barrett_m
+      %c1_t = i64.shr %c1_bm, %c32
+      %c1_tq = i64.mul %c1_t, %q
+      %c1_r = i64.sub %c1_raw, %c1_tq
+      %c1_ge = i64.uge %c1_r, %q
+      %c1_sub = i64.mul %c1_ge, %q
+      %out1 = i64.sub %c1_r, %c1_sub
+
+      buf.store.u16 %p_out, %bo0, %out0
+      buf.store.u16 %p_out, %bo1, %out1
+    }
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 4: Unsigned Montgomery reduction mod q = 3329 (R = 2^16, qinv = (-q)^{-1} mod 2^16 = 3327)
+  // Computes arg * 2^{-16} mod 3329 for 0 <= arg < 3329 * 65536.
+  if %is_op4 {
+    %m_raw = i64.mul %arg, %mont_qinv
+    %m = i64.and %m_raw, %m16
+    %mq = i64.mul %m, %q
+    %sum_m = i64.add %arg, %mq
+    %t_m = i64.shr %sum_m, %c16
+    %ge_m = i64.uge %t_m, %q
+    %sub_m = i64.mul %ge_m, %q
+    %rc = i64.sub %t_m, %sub_m
+  } else {
+  }
+
+  // Op 5: Unsigned Barrett reduction mod q = 3329 (exact for 0 <= arg < 2^28)
+  if %is_op5 {
+    %bm5 = i64.mul %arg, %barrett_m
+    %t5 = i64.shr %bm5, %c32
+    %tq5 = i64.mul %t5, %q
+    %r5 = i64.sub %arg, %tq5
+    %ge5 = i64.uge %r5, %q
+    %sub5 = i64.mul %ge5, %q
+    %rc = i64.sub %r5, %sub5
+  } else {
+  }
+
+  ret %rc
+}
