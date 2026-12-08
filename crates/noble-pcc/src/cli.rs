@@ -597,6 +597,60 @@ pub fn parse_verify_lms_envelope_args(rest: &[String]) -> Result<VerifyLmsEnvelo
     let expected_artifact_blake3 = cli_arg_val_checked(rest, "--expected-artifact-blake3")?;
     let expected_claim_id = cli_arg_val_checked(rest, "--expected-claim-id")?;
 
+    // Strict per-kind flag allowlist: fail closed with `E_CLI_UNKNOWN_FLAG` on any
+    // `--expected-*` flag that does not belong to the chosen `--kind`.
+    match kind {
+        VerifyLmsEnvelopeKind::Raw => {
+            for (flag, present) in [
+                ("--expected-dossier-blake3", expected_dossier_blake3.is_some()),
+                ("--expected-spec-id", expected_spec_id.is_some()),
+                ("--expected-contract-id", expected_contract_id.is_some()),
+                ("--expected-abi-id", expected_abi_id.is_some()),
+                ("--expected-artifact-blake3", expected_artifact_blake3.is_some()),
+                ("--expected-claim-id", expected_claim_id.is_some()),
+            ] {
+                if present {
+                    return Err(PccElfError::new(
+                        E_CLI_UNKNOWN_FLAG,
+                        format!("verify-lms-envelope: flag `{flag}` is not allowed with --kind raw"),
+                    ));
+                }
+            }
+        }
+        VerifyLmsEnvelopeKind::Approval => {
+            for (flag, present) in [
+                ("--expected-artifact-blake3", expected_artifact_blake3.is_some()),
+                ("--expected-claim-id", expected_claim_id.is_some()),
+            ] {
+                if present {
+                    return Err(PccElfError::new(
+                        E_CLI_UNKNOWN_FLAG,
+                        format!(
+                            "verify-lms-envelope: flag `{flag}` is not allowed with --kind approval"
+                        ),
+                    ));
+                }
+            }
+        }
+        VerifyLmsEnvelopeKind::Receipt => {
+            for (flag, present) in [
+                ("--expected-dossier-blake3", expected_dossier_blake3.is_some()),
+                ("--expected-spec-id", expected_spec_id.is_some()),
+                ("--expected-contract-id", expected_contract_id.is_some()),
+                ("--expected-abi-id", expected_abi_id.is_some()),
+            ] {
+                if present {
+                    return Err(PccElfError::new(
+                        E_CLI_UNKNOWN_FLAG,
+                        format!(
+                            "verify-lms-envelope: flag `{flag}` is not allowed with --kind receipt"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     Ok(VerifyLmsEnvelopeArgs {
         kind,
         input_path,
@@ -671,10 +725,23 @@ pub fn run_verify_lms_envelope(
                         format!("invalid LMS dossier approval JSON: {e}"),
                     )
                 })?;
-            let expected_pins_supplied = expected_dossier_blake3.is_some()
-                || expected_spec_id.is_some()
-                || expected_contract_id.is_some()
-                || expected_abi_id.is_some();
+            let mut pinned_fields: Vec<&'static str> = Vec::new();
+            if expected_dossier_blake3.is_some() {
+                pinned_fields.push("dossier_blake3");
+            }
+            if expected_spec_id.is_some() {
+                pinned_fields.push("spec_id");
+            }
+            if expected_contract_id.is_some() {
+                pinned_fields.push("contract_id");
+            }
+            if expected_abi_id.is_some() {
+                pinned_fields.push("abi_id");
+            }
+            let all_expected_pins_supplied = expected_dossier_blake3.is_some()
+                && expected_spec_id.is_some()
+                && expected_contract_id.is_some()
+                && expected_abi_id.is_some();
             let exp_dossier = decode_hex_32(
                 expected_dossier_blake3
                     .as_deref()
@@ -713,7 +780,8 @@ pub fn run_verify_lms_envelope(
                 "status": "verified",
                 "verified": true,
                 "kind": kind.as_str(),
-                "expected_pins_supplied": expected_pins_supplied,
+                "all_expected_pins_supplied": all_expected_pins_supplied,
+                "pinned_fields": pinned_fields,
                 "approval": verified,
             }))
         }
@@ -725,8 +793,15 @@ pub fn run_verify_lms_envelope(
                         format!("invalid LMS receipt envelope JSON: {e}"),
                     )
                 })?;
-            let expected_pins_supplied =
-                expected_artifact_blake3.is_some() || expected_claim_id.is_some();
+            let mut pinned_fields: Vec<&'static str> = Vec::new();
+            if expected_artifact_blake3.is_some() {
+                pinned_fields.push("artifact_blake3");
+            }
+            if expected_claim_id.is_some() {
+                pinned_fields.push("claim_id");
+            }
+            let all_expected_pins_supplied =
+                expected_artifact_blake3.is_some() && expected_claim_id.is_some();
             let exp_artifact = decode_hex_32(
                 expected_artifact_blake3
                     .as_deref()
@@ -756,7 +831,8 @@ pub fn run_verify_lms_envelope(
                 "kind": kind.as_str(),
                 "live_replayed": verified.is_live_replayed(),
                 "offline_non_live_authentication": verified.is_offline_non_live_authentication(),
-                "expected_pins_supplied": expected_pins_supplied,
+                "all_expected_pins_supplied": all_expected_pins_supplied,
+                "pinned_fields": pinned_fields,
                 "receipt_signature": verified,
             }))
         }
@@ -3602,11 +3678,15 @@ mod tests {
             E_LMS_ROOT_MISMATCH
         );
 
-        // 5. End-to-end --kind approval (valid + tampered)
+        // 5. End-to-end --kind approval (valid, partial-pin honesty, full-pin honesty, cross-kind reject)
         let dossier_b3 = *blake3::hash(b"cli-approval-dossier").as_bytes();
         let spec_id = *blake3::hash(b"cli-approval-spec").as_bytes();
         let contract_id = *blake3::hash(b"cli-approval-contract").as_bytes();
         let abi_id = *blake3::hash(b"cli-approval-abi").as_bytes();
+        let dossier_b3_hex = blake3::Hash::from_bytes(dossier_b3).to_hex().to_string();
+        let spec_id_hex = blake3::Hash::from_bytes(spec_id).to_hex().to_string();
+        let contract_id_hex = blake3::Hash::from_bytes(contract_id).to_hex().to_string();
+        let abi_id_hex = blake3::Hash::from_bytes(abi_id).to_hex().to_string();
         let app_msg = canonical_approval_signing_message(
             &dossier_b3,
             &spec_id,
@@ -3614,7 +3694,8 @@ mod tests {
             &abi_id,
             "Britton",
             "2026-12-08T02:26:00Z",
-        );
+        )
+        .expect("canonical approval signing message");
         let app_sig = kp
             .sign_lms_message_for_key(9, [0x44u8; 32], &app_msg)
             .expect("sign approval");
@@ -3623,10 +3704,10 @@ mod tests {
             &app_path,
             serde_json::json!({
                 "schema": LMS_DOSSIER_APPROVAL_SCHEMA,
-                "dossier_blake3": blake3::Hash::from_bytes(dossier_b3).to_hex().to_string(),
-                "spec_id": blake3::Hash::from_bytes(spec_id).to_hex().to_string(),
-                "contract_id": blake3::Hash::from_bytes(contract_id).to_hex().to_string(),
-                "abi_id": blake3::Hash::from_bytes(abi_id).to_hex().to_string(),
+                "dossier_blake3": dossier_b3_hex,
+                "spec_id": spec_id_hex,
+                "contract_id": contract_id_hex,
+                "abi_id": abi_id_hex,
                 "approved_by": "Britton",
                 "approved_at_utc": "2026-12-08T02:26:00Z",
                 "signature_kind": LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
@@ -3635,6 +3716,8 @@ mod tests {
             .to_string(),
         )
         .expect("write approval.json");
+
+        // Zero pins -> all_expected_pins_supplied == false, pinned_fields == []
         let app_args = parse_verify_lms_envelope_args(&to_args(&[
             "--kind",
             "approval",
@@ -3647,6 +3730,280 @@ mod tests {
         let ok_app = run_verify_lms_envelope(&app_args).expect("valid approval MUST pass");
         assert_eq!(ok_app["verified"], serde_json::json!(true));
         assert_eq!(ok_app["kind"], serde_json::json!("approval"));
+        assert_eq!(ok_app["all_expected_pins_supplied"], serde_json::json!(false));
+        assert_eq!(ok_app["pinned_fields"], serde_json::json!([]));
+
+        // Partial pins (2 of 4) -> all_expected_pins_supplied == false, exact pinned_fields
+        let app_partial_args = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "approval",
+            "--input",
+            app_path.to_str().unwrap(),
+            "--pubkey-hex",
+            &pk_hex,
+            "--expected-dossier-blake3",
+            &dossier_b3_hex,
+            "--expected-abi-id",
+            &abi_id_hex,
+        ]))
+        .expect("parse partial approval args");
+        let ok_app_partial =
+            run_verify_lms_envelope(&app_partial_args).expect("partial-pin approval MUST pass");
+        assert_eq!(
+            ok_app_partial["all_expected_pins_supplied"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            ok_app_partial["pinned_fields"],
+            serde_json::json!(["dossier_blake3", "abi_id"])
+        );
+
+        // Full pins (4 of 4) -> all_expected_pins_supplied == true
+        let app_full_args = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "approval",
+            "--input",
+            app_path.to_str().unwrap(),
+            "--pubkey-hex",
+            &pk_hex,
+            "--expected-dossier-blake3",
+            &dossier_b3_hex,
+            "--expected-spec-id",
+            &spec_id_hex,
+            "--expected-contract-id",
+            &contract_id_hex,
+            "--expected-abi-id",
+            &abi_id_hex,
+        ]))
+        .expect("parse full approval args");
+        let ok_app_full =
+            run_verify_lms_envelope(&app_full_args).expect("full-pin approval MUST pass");
+        assert_eq!(
+            ok_app_full["all_expected_pins_supplied"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            ok_app_full["pinned_fields"],
+            serde_json::json!(["dossier_blake3", "spec_id", "contract_id", "abi_id"])
+        );
+
+        // 6. Strict per-kind cross-flag rejection -> E_CLI_UNKNOWN_FLAG
+        let zero64 = "00".repeat(32);
+        for (kind_str, forbidden_flag) in [
+            ("raw", "--expected-dossier-blake3"),
+            ("raw", "--expected-spec-id"),
+            ("raw", "--expected-contract-id"),
+            ("raw", "--expected-abi-id"),
+            ("raw", "--expected-artifact-blake3"),
+            ("raw", "--expected-claim-id"),
+            ("approval", "--expected-artifact-blake3"),
+            ("approval", "--expected-claim-id"),
+            ("receipt", "--expected-dossier-blake3"),
+            ("receipt", "--expected-spec-id"),
+            ("receipt", "--expected-contract-id"),
+            ("receipt", "--expected-abi-id"),
+        ] {
+            let err = parse_verify_lms_envelope_args(&to_args(&[
+                "--kind",
+                kind_str,
+                "--input",
+                "env.json",
+                "--pubkey-hex",
+                &pk_hex,
+                forbidden_flag,
+                &zero64,
+            ]))
+            .expect_err("cross-kind expected flag MUST fail closed with E_CLI_UNKNOWN_FLAG");
+            assert_eq!(
+                err.code, E_CLI_UNKNOWN_FLAG,
+                "kind={kind_str} flag={forbidden_flag} err={err}"
+            );
+        }
+
+        // 7. End-to-end --kind receipt (valid, partial/full pin honesty, tampered receipt, tampered sig, pin mismatch)
+        use crate::pqc_lms::canonical_receipt_signing_message;
+        use crate::release::receipt::{
+            LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, RELEASE_RECEIPT_DIGEST_DOMAIN,
+            RELEASE_RECEIPT_SCHEMA,
+        };
+        let policy = ReleasePolicy::pinned_435();
+        let artifact = *blake3::hash(b"cli-receipt-artifact-v1").as_bytes();
+        let claim = *blake3::hash(b"cli-receipt-claim-v1").as_bytes();
+        let artifact_hex = blake3::Hash::from_bytes(artifact).to_hex().to_string();
+        let claim_hex = blake3::Hash::from_bytes(claim).to_hex().to_string();
+        let source_hex = blake3::hash(b"cli-receipt-source").to_hex().to_string();
+        let base_hex = blake3::hash(b"cli-receipt-base").to_hex().to_string();
+        let export_hex = blake3::hash(b"cli-receipt-export").to_hex().to_string();
+        let axioms = vec!["propext".to_string(), "Quot.sound".to_string()];
+
+        let mut h = blake3::Hasher::new();
+        h.update(RELEASE_RECEIPT_DIGEST_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        for field in [
+            RELEASE_RECEIPT_SCHEMA,
+            "store_world",
+            policy.expected_trust_model.as_str(),
+            artifact_hex.as_str(),
+            claim_hex.as_str(),
+            source_hex.as_str(),
+            base_hex.as_str(),
+            export_hex.as_str(),
+            policy.expected_lean_binary_sha256.as_str(),
+            policy.expected_libleanshared_sha256.as_str(),
+            policy.expected_leanexport_sha256.as_str(),
+            policy.expected_nanoda_sha256.as_str(),
+            policy.expected_con_ron_sha256.as_str(),
+            policy.expected_leanchecker_paranoid_sha256.as_str(),
+        ] {
+            h.update(&(field.len() as u64).to_le_bytes());
+            h.update(field.as_bytes());
+            h.update(&[0u8]);
+        }
+        h.update(&policy.required_nanoda_stack_size_bytes.to_le_bytes());
+        h.update(&(42u64).to_le_bytes());
+        h.update(&(axioms.len() as u64).to_le_bytes());
+        for ax in &axioms {
+            h.update(&(ax.len() as u64).to_le_bytes());
+            h.update(ax.as_bytes());
+            h.update(&[0u8]);
+        }
+        let receipt_b3_bytes = *h.finalize().as_bytes();
+        let receipt_b3_hex = blake3::Hash::from_bytes(receipt_b3_bytes)
+            .to_hex()
+            .to_string();
+
+        let rec_msg = canonical_receipt_signing_message(&receipt_b3_bytes, &artifact, &claim);
+        let rec_sig = kp
+            .sign_lms_message_for_key(12, [0x55u8; 32], &rec_msg)
+            .expect("sign receipt");
+        let build_rec_json = |decl_count: usize, sig_hex: String| {
+            serde_json::json!({
+                "schema": LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA,
+                "signature_kind": LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+                "receipt": {
+                    "schema": RELEASE_RECEIPT_SCHEMA,
+                    "subject_kind": "store_world",
+                    "trust_model": policy.expected_trust_model,
+                    "artifact_blake3": artifact_hex,
+                    "claim_id": claim_hex,
+                    "source_closure_blake3": source_hex,
+                    "base_closure_blake3": base_hex,
+                    "export_blake3": export_hex,
+                    "lean_binary_sha256": policy.expected_lean_binary_sha256,
+                    "libleanshared_sha256": policy.expected_libleanshared_sha256,
+                    "leanexport_sha256": policy.expected_leanexport_sha256,
+                    "nanoda_sha256": policy.expected_nanoda_sha256,
+                    "nanoda_stack_size_bytes": policy.required_nanoda_stack_size_bytes,
+                    "con_ron_sha256": policy.expected_con_ron_sha256,
+                    "con_ron_declarations_checked": decl_count,
+                    "leanchecker_paranoid_sha256": policy.expected_leanchecker_paranoid_sha256,
+                    "axioms": axioms,
+                    "receipt_blake3": receipt_b3_hex,
+                },
+                "lms_signature_hex": sig_hex,
+            })
+            .to_string()
+        };
+        let rec_path = tmp_dir.join("receipt.json");
+        std::fs::write(&rec_path, build_rec_json(42, rec_sig.to_hex()))
+            .expect("write receipt.json");
+
+        // Partial pin (1 of 2) -> all_expected_pins_supplied == false, pinned_fields == ["artifact_blake3"]
+        let rec_partial_args = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "receipt",
+            "--input",
+            rec_path.to_str().unwrap(),
+            "--pubkey-hex",
+            &pk_hex,
+            "--expected-artifact-blake3",
+            &artifact_hex,
+        ]))
+        .expect("parse partial receipt args");
+        let ok_rec_partial =
+            run_verify_lms_envelope(&rec_partial_args).expect("partial-pin receipt MUST pass");
+        assert_eq!(ok_rec_partial["verified"], serde_json::json!(true));
+        assert_eq!(ok_rec_partial["kind"], serde_json::json!("receipt"));
+        assert_eq!(ok_rec_partial["live_replayed"], serde_json::json!(false));
+        assert_eq!(
+            ok_rec_partial["offline_non_live_authentication"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            ok_rec_partial["all_expected_pins_supplied"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            ok_rec_partial["pinned_fields"],
+            serde_json::json!(["artifact_blake3"])
+        );
+
+        // Full pin (2 of 2) -> all_expected_pins_supplied == true
+        let rec_full_args = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "receipt",
+            "--input",
+            rec_path.to_str().unwrap(),
+            "--pubkey-hex",
+            &pk_hex,
+            "--expected-artifact-blake3",
+            &artifact_hex,
+            "--expected-claim-id",
+            &claim_hex,
+        ]))
+        .expect("parse full receipt args");
+        let ok_rec_full =
+            run_verify_lms_envelope(&rec_full_args).expect("full-pin receipt MUST pass");
+        assert_eq!(
+            ok_rec_full["all_expected_pins_supplied"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            ok_rec_full["pinned_fields"],
+            serde_json::json!(["artifact_blake3", "claim_id"])
+        );
+
+        // Pin mismatch rejection (wrong --expected-claim-id)
+        let rec_pin_mismatch = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "receipt",
+            "--input",
+            rec_path.to_str().unwrap(),
+            "--pubkey-hex",
+            &pk_hex,
+            "--expected-artifact-blake3",
+            &artifact_hex,
+            "--expected-claim-id",
+            &zero64,
+        ]))
+        .expect("parse pin-mismatch receipt args");
+        let err_pin = run_verify_lms_envelope(&rec_pin_mismatch)
+            .expect_err("mismatched --expected-claim-id MUST fail closed");
+        assert_ne!(err_pin.code, "");
+
+        // Tampered receipt digest rejection
+        let bad_rec_path = tmp_dir.join("receipt_tampered.json");
+        std::fs::write(&bad_rec_path, build_rec_json(999, rec_sig.to_hex()))
+            .expect("write receipt_tampered.json");
+        let mut bad_rec_args = rec_full_args.clone();
+        bad_rec_args.input_path = bad_rec_path;
+        assert_eq!(
+            run_verify_lms_envelope(&bad_rec_args).unwrap_err().code,
+            "E_RELEASE_RECEIPT_TAMPERED"
+        );
+
+        // Tampered signature rejection (flip 1 bit in lms_signature_hex)
+        let mut tampered_sig_bytes = rec_sig.to_bytes();
+        tampered_sig_bytes[1132] ^= 0x01;
+        let bad_sig_path = tmp_dir.join("receipt_bad_sig.json");
+        std::fs::write(&bad_sig_path, build_rec_json(42, encode_hex(&tampered_sig_bytes)))
+            .expect("write receipt_bad_sig.json");
+        let mut bad_sig_args = rec_full_args;
+        bad_sig_args.input_path = bad_sig_path;
+        assert_eq!(
+            run_verify_lms_envelope(&bad_sig_args).unwrap_err().code,
+            E_LMS_ROOT_MISMATCH
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

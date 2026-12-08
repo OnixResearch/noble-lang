@@ -466,7 +466,8 @@ pub fn verify_lms_signed_dossier_approval(
         &parsed_abi,
         approved_by,
         approved_at_utc,
-    );
+    )
+    .map_err(|e| LoaderImageError::new(e.code, e.message))?;
     let verified_sig = verify_lms_signature(pubkey, &sig, &signing_msg)
         .map_err(|e| LoaderImageError::new(e.code, e.message))?;
 
@@ -4919,7 +4920,8 @@ mod tests {
             &abi_id,
             approved_by,
             approved_at_utc,
-        );
+        )
+        .expect("canonical approval signing message");
         let sig = kp
             .sign_lms_message_for_key(5, [0x99u8; 32], &msg)
             .expect("sign approval");

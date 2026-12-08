@@ -980,6 +980,103 @@ enum RawExportExpr {
     Other,
 }
 
+/// Structural Lean `Name` segment distinguishing `Name.str` from `Name.num` so
+/// `Name.str pre "0"` can NEVER collide with `Name.num pre 0`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LeanNameSeg {
+    Str(String),
+    Num(u64),
+}
+
+/// Structural Lean `Name` represented as a sequence of typed segments.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LeanName(Vec<LeanNameSeg>);
+
+impl LeanName {
+    fn anonymous() -> Self {
+        Self(Vec::new())
+    }
+
+    fn from_dotted_str(s: &str) -> Self {
+        if s.is_empty() {
+            return Self::anonymous();
+        }
+        Self(
+            s.split('.')
+                .map(|seg| LeanNameSeg::Str(seg.to_string()))
+                .collect(),
+        )
+    }
+
+    fn with_str(&self, seg: String) -> Self {
+        let mut next = self.0.clone();
+        next.push(LeanNameSeg::Str(seg));
+        Self(next)
+    }
+
+    fn with_num(&self, n: u64) -> Self {
+        let mut next = self.0.clone();
+        next.push(LeanNameSeg::Num(n));
+        Self(next)
+    }
+
+    fn matches_dotted_str(&self, expected: &str) -> bool {
+        *self == Self::from_dotted_str(expected)
+    }
+
+    fn in_protected_namespace(&self, prefix: &str) -> bool {
+        let trimmed = prefix.trim_end_matches('.');
+        if trimmed.is_empty() {
+            return false;
+        }
+        let prefix_segs: Vec<&str> = trimmed.split('.').collect();
+        if self.0.len() < prefix_segs.len() {
+            return false;
+        }
+        if prefix.ends_with('.') && self.0.len() == prefix_segs.len() {
+            return false;
+        }
+        prefix_segs
+            .iter()
+            .enumerate()
+            .all(|(i, p)| matches!(&self.0[i], LeanNameSeg::Str(s) if s == p))
+    }
+
+    fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&(self.0.len() as u64).to_le_bytes());
+        for seg in &self.0 {
+            match seg {
+                LeanNameSeg::Str(s) => {
+                    hasher.update(&[1u8]);
+                    hasher.update(&(s.len() as u64).to_le_bytes());
+                    hasher.update(s.as_bytes());
+                }
+                LeanNameSeg::Num(n) => {
+                    hasher.update(&[2u8]);
+                    hasher.update(&n.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    fn display_lossy(&self) -> String {
+        let mut out = String::new();
+        for (i, seg) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push('.');
+            }
+            match seg {
+                LeanNameSeg::Str(s) => out.push_str(s),
+                LeanNameSeg::Num(n) => {
+                    out.push('#');
+                    out.push_str(&n.to_string());
+                }
+            }
+        }
+        out
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RawExportDecl {
     kind: &'static str,
@@ -989,12 +1086,12 @@ struct RawExportDecl {
 }
 
 struct OptionBExportDag {
-    names: BTreeMap<u64, String>,
+    names: BTreeMap<u64, LeanName>,
     exprs: BTreeMap<u64, RawExportExpr>,
-    theorems: BTreeMap<String, RawExportDecl>,
-    defs: BTreeMap<String, RawExportDecl>,
-    all_decls: BTreeMap<String, RawExportDecl>,
-    axioms: BTreeSet<String>,
+    theorems: BTreeMap<LeanName, RawExportDecl>,
+    defs: BTreeMap<LeanName, RawExportDecl>,
+    all_decls: BTreeMap<LeanName, RawExportDecl>,
+    axioms: BTreeSet<LeanName>,
     format_version: Option<String>,
 }
 
@@ -1075,12 +1172,12 @@ impl OptionBExportDag {
             ));
         }
 
-        let mut names: BTreeMap<u64, String> = BTreeMap::from([(0u64, String::new())]);
+        let mut names: BTreeMap<u64, LeanName> = BTreeMap::from([(0u64, LeanName::anonymous())]);
         let mut exprs: BTreeMap<u64, RawExportExpr> = BTreeMap::new();
-        let mut theorems: BTreeMap<String, RawExportDecl> = BTreeMap::new();
-        let mut defs: BTreeMap<String, RawExportDecl> = BTreeMap::new();
-        let mut all_decls: BTreeMap<String, RawExportDecl> = BTreeMap::new();
-        let mut axioms: BTreeSet<String> = BTreeSet::new();
+        let mut theorems: BTreeMap<LeanName, RawExportDecl> = BTreeMap::new();
+        let mut defs: BTreeMap<LeanName, RawExportDecl> = BTreeMap::new();
+        let mut all_decls: BTreeMap<LeanName, RawExportDecl> = BTreeMap::new();
+        let mut axioms: BTreeSet<LeanName> = BTreeSet::new();
         let mut format_version: Option<String> = None;
 
         for (line_idx, line_res) in BufReader::new(raw_bytes).lines().enumerate() {
@@ -1101,53 +1198,160 @@ impl OptionBExportDag {
                 )
             })?;
 
-            if let Some(ver) = item
-                .get("meta")
-                .and_then(|m| m.get("format"))
-                .and_then(|f| f.get("version"))
-                .and_then(|v| v.as_str())
-            {
+            if item.get("meta").is_some() {
+                let ver = item
+                    .get("meta")
+                    .and_then(|m| m.get("format"))
+                    .and_then(|f| f.get("version"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        ReleaseDenial::new(
+                            "E_OPTB_EXPORT_INVALID",
+                            format!(
+                                "malformed meta record missing meta.format.version at line {}",
+                                line_idx + 1
+                            ),
+                        )
+                    })?;
                 format_version = Some(ver.to_string());
                 continue;
             }
 
-            if let Some(index) = item.get("in").and_then(|v| v.as_u64()) {
-                if let Some(part) = item.get("str").or_else(|| item.get("num")) {
-                    if let Some(pre_id) = part.get("pre").and_then(|v| v.as_u64()) {
-                        if let Some(prefix) = names.get(&pre_id) {
-                            if let Some(tail_str) = part.get("str").and_then(|v| v.as_str()) {
-                                // P0-A guard: forbid embedded `.` inside a single Lean `str` name
-                                // segment so guillemet identifiers like `«NobleBase.spec»` can
-                                // NEVER collide with hierarchical `NobleBase.spec` after flattening.
-                                if tail_str.contains('.') {
-                                    return Err(ReleaseDenial::new(
-                                        "E_OPTB_EXPORT_INVALID",
-                                        format!(
-                                            "Option B export contains illegal `.` inside single name segment `{tail_str}`"
-                                        ),
-                                    ));
-                                }
-                                let full = if prefix.is_empty() {
-                                    tail_str.to_string()
-                                } else {
-                                    format!("{prefix}.{tail_str}")
-                                };
-                                names.insert(index, full);
-                            } else if let Some(n) = part.get("i").and_then(|v| v.as_u64()) {
-                                let full = if prefix.is_empty() {
-                                    n.to_string()
-                                } else {
-                                    format!("{prefix}.{n}")
-                                };
-                                names.insert(index, full);
-                            }
+            if item.get("in").is_some() {
+                let index = item.get("in").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("malformed `in` index at line {}", line_idx + 1),
+                    )
+                })?;
+                if names.contains_key(&index) {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!(
+                            "duplicate name index `in`: {index} at line {}",
+                            line_idx + 1
+                        ),
+                    ));
+                }
+                let str_part = item.get("str");
+                let num_part = item.get("num");
+                let full = match (str_part, num_part) {
+                    (Some(part), None) => {
+                        let pre_id = part.get("pre").and_then(|v| v.as_u64()).ok_or_else(|| {
+                            ReleaseDenial::new(
+                                "E_OPTB_EXPORT_INVALID",
+                                format!("name str record missing integer `pre` at line {}", line_idx + 1),
+                            )
+                        })?;
+                        let prefix = names.get(&pre_id).ok_or_else(|| {
+                            ReleaseDenial::new(
+                                "E_OPTB_EXPORT_INVALID",
+                                format!(
+                                    "name str record references unknown prefix id {pre_id} at line {}",
+                                    line_idx + 1
+                                ),
+                            )
+                        })?;
+                        let tail_str =
+                            part.get("str").and_then(|v| v.as_str()).ok_or_else(|| {
+                                ReleaseDenial::new(
+                                    "E_OPTB_EXPORT_INVALID",
+                                    format!(
+                                        "name str record missing string `str` field at line {}",
+                                        line_idx + 1
+                                    ),
+                                )
+                            })?;
+                        if tail_str.is_empty() {
+                            return Err(ReleaseDenial::new(
+                                "E_OPTB_EXPORT_INVALID",
+                                format!(
+                                    "Option B export contains empty string name segment at line {}",
+                                    line_idx + 1
+                                ),
+                            ));
                         }
+                        // P0-A guard: forbid embedded `.` inside a single Lean `str` name
+                        // segment so guillemet identifiers like `«NobleBase.spec»` can
+                        // NEVER collide with hierarchical `NobleBase.spec`.
+                        if tail_str.contains('.') {
+                            return Err(ReleaseDenial::new(
+                                "E_OPTB_EXPORT_INVALID",
+                                format!(
+                                    "Option B export contains illegal `.` inside single name segment `{tail_str}`"
+                                ),
+                            ));
+                        }
+                        prefix.with_str(tail_str.to_string())
                     }
+                    (None, Some(part)) => {
+                        let pre_id = part.get("pre").and_then(|v| v.as_u64()).ok_or_else(|| {
+                            ReleaseDenial::new(
+                                "E_OPTB_EXPORT_INVALID",
+                                format!("name num record missing integer `pre` at line {}", line_idx + 1),
+                            )
+                        })?;
+                        let prefix = names.get(&pre_id).ok_or_else(|| {
+                            ReleaseDenial::new(
+                                "E_OPTB_EXPORT_INVALID",
+                                format!(
+                                    "name num record references unknown prefix id {pre_id} at line {}",
+                                    line_idx + 1
+                                ),
+                            )
+                        })?;
+                        let n = part.get("i").and_then(|v| v.as_u64()).ok_or_else(|| {
+                            ReleaseDenial::new(
+                                "E_OPTB_EXPORT_INVALID",
+                                format!(
+                                    "name num record missing integer `i` field at line {}",
+                                    line_idx + 1
+                                ),
+                            )
+                        })?;
+                        prefix.with_num(n)
+                    }
+                    _ => {
+                        return Err(ReleaseDenial::new(
+                            "E_OPTB_EXPORT_INVALID",
+                            format!(
+                                "malformed `in` record must contain exactly one of `str` or `num` at line {}",
+                                line_idx + 1
+                            ),
+                        ));
+                    }
+                };
+                names.insert(index, full);
+                continue;
+            }
+
+            if item.get("il").is_some() {
+                let _il = item.get("il").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("malformed `il` universe level index at line {}", line_idx + 1),
+                    )
+                })?;
+                let has_kind = item.get("succ").is_some()
+                    || item.get("max").is_some()
+                    || item.get("imax").is_some()
+                    || item.get("param").is_some();
+                if !has_kind {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("malformed `il` universe level record at line {}", line_idx + 1),
+                    ));
                 }
                 continue;
             }
 
-            if let Some(ie) = item.get("ie").and_then(|v| v.as_u64()) {
+            if item.get("ie").is_some() {
+                let ie = item.get("ie").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("malformed `ie` expression index at line {}", line_idx + 1),
+                    )
+                })?;
                 exprs.insert(ie, parse_raw_export_expr(&item));
                 continue;
             }
@@ -1185,7 +1389,10 @@ impl OptionBExportDag {
                 if all_decls.insert(name.clone(), decl).is_some() {
                     return Err(ReleaseDenial::new(
                         "E_OPTB_EXPORT_INVALID",
-                        format!("duplicate declaration `{name}` in Option B export NDJSON"),
+                        format!(
+                            "duplicate declaration `{}` in Option B export NDJSON",
+                            name.display_lossy()
+                        ),
                     ));
                 }
                 continue;
@@ -1224,10 +1431,21 @@ impl OptionBExportDag {
                 if theorems.insert(name.clone(), decl.clone()).is_some() {
                     return Err(ReleaseDenial::new(
                         "E_OPTB_EXPORT_INVALID",
-                        format!("duplicate theorem `{name}` in Option B export NDJSON"),
+                        format!(
+                            "duplicate theorem `{}` in Option B export NDJSON",
+                            name.display_lossy()
+                        ),
                     ));
                 }
-                all_decls.insert(name, decl);
+                if all_decls.insert(name.clone(), decl).is_some() {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!(
+                            "duplicate declaration `{}` in Option B export NDJSON",
+                            name.display_lossy()
+                        ),
+                    ));
+                }
                 continue;
             }
 
@@ -1264,13 +1482,102 @@ impl OptionBExportDag {
                 if defs.insert(name.clone(), decl.clone()).is_some() {
                     return Err(ReleaseDenial::new(
                         "E_OPTB_EXPORT_INVALID",
-                        format!("duplicate def `{name}` in Option B export NDJSON"),
+                        format!(
+                            "duplicate def `{}` in Option B export NDJSON",
+                            name.display_lossy()
+                        ),
                     ));
                 }
                 if all_decls.insert(name.clone(), decl).is_some() {
                     return Err(ReleaseDenial::new(
                         "E_OPTB_EXPORT_INVALID",
-                        format!("duplicate declaration `{name}` in Option B export NDJSON"),
+                        format!(
+                            "duplicate declaration `{}` in Option B export NDJSON",
+                            name.display_lossy()
+                        ),
+                    ));
+                }
+                continue;
+            }
+
+            if let Some(opaque_obj) = item.get("opaque") {
+                let name_id = opaque_obj
+                    .get("name")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "opaque missing integer name")
+                    })?;
+                let type_expr = opaque_obj
+                    .get("type")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "opaque missing integer type")
+                    })?;
+                let value_expr = opaque_obj.get("value").and_then(|v| v.as_u64());
+                let level_params_empty = opaque_obj
+                    .get("levelParams")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.is_empty());
+                let name = names.get(&name_id).cloned().ok_or_else(|| {
+                    ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("opaque references unknown name id {name_id}"),
+                    )
+                })?;
+                let decl = RawExportDecl {
+                    kind: "opaque",
+                    level_params_empty,
+                    type_expr,
+                    value_expr,
+                };
+                if all_decls.insert(name.clone(), decl).is_some() {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!(
+                            "duplicate declaration `{}` in Option B export NDJSON",
+                            name.display_lossy()
+                        ),
+                    ));
+                }
+                continue;
+            }
+
+            if let Some(quot_obj) = item.get("quot") {
+                let name_id = quot_obj
+                    .get("name")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "quot missing integer name")
+                    })?;
+                let type_expr = quot_obj
+                    .get("type")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "quot missing integer type")
+                    })?;
+                let level_params_empty = quot_obj
+                    .get("levelParams")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.is_empty());
+                let name = names.get(&name_id).cloned().ok_or_else(|| {
+                    ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("quot references unknown name id {name_id}"),
+                    )
+                })?;
+                let decl = RawExportDecl {
+                    kind: "quot",
+                    level_params_empty,
+                    type_expr,
+                    value_expr: None,
+                };
+                if all_decls.insert(name.clone(), decl).is_some() {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!(
+                            "duplicate declaration `{}` in Option B export NDJSON",
+                            name.display_lossy()
+                        ),
                     ));
                 }
                 continue;
@@ -1278,102 +1585,143 @@ impl OptionBExportDag {
 
             // Record inductive / ctor / rec declarations in `all_decls` for base closure pinning.
             // Supports BOTH pinned `leanexport` 3.1.0 block format
-            // (`{"inductive":{"types":[...],"ctors":[...],"recs":[...]}}`) AND flat forms.
+            // (`{"inductive":{"types":[...],"ctors":[...],"recs":[...]}}`) AND flat forms,
+            // failing closed on any malformed entry.
             if let Some(ind_obj) = item.get("inductive") {
-                let mut parsed_block = false;
-                for (arr_key, kind) in [("types", "ind"), ("ctors", "ctor"), ("recs", "rec")] {
-                    if let Some(entries) = ind_obj.get(arr_key).and_then(|v| v.as_array()) {
-                        parsed_block = true;
-                        for entry in entries {
-                            let name_id = entry
-                                .get("name")
-                                .and_then(|v| v.as_u64())
-                                .ok_or_else(|| {
-                                    ReleaseDenial::new(
-                                        "E_OPTB_EXPORT_INVALID",
-                                        format!("inductive.{arr_key} entry missing integer name"),
-                                    )
-                                })?;
-                            let type_expr = entry
-                                .get("type")
-                                .and_then(|v| v.as_u64())
-                                .ok_or_else(|| {
-                                    ReleaseDenial::new(
-                                        "E_OPTB_EXPORT_INVALID",
-                                        format!("inductive.{arr_key} entry missing integer type"),
-                                    )
-                                })?;
-                            let name = names.get(&name_id).cloned().ok_or_else(|| {
+                let has_block = ind_obj.get("types").is_some()
+                    || ind_obj.get("ctors").is_some()
+                    || ind_obj.get("recs").is_some();
+                if has_block {
+                    for (arr_key, kind) in [("types", "ind"), ("ctors", "ctor"), ("recs", "rec")] {
+                        if let Some(val) = ind_obj.get(arr_key) {
+                            let entries = val.as_array().ok_or_else(|| {
                                 ReleaseDenial::new(
                                     "E_OPTB_EXPORT_INVALID",
-                                    format!("inductive.{arr_key} references unknown name id {name_id}"),
+                                    format!("inductive.{arr_key} must be an array"),
                                 )
                             })?;
-                            let level_params_empty = entry
-                                .get("levelParams")
-                                .and_then(|v| v.as_array())
-                                .is_some_and(|arr| arr.is_empty());
-                            if all_decls
-                                .insert(
-                                    name.clone(),
-                                    RawExportDecl {
-                                        kind,
-                                        level_params_empty,
-                                        type_expr,
-                                        value_expr: None,
-                                    },
-                                )
-                                .is_some()
-                            {
-                                return Err(ReleaseDenial::new(
-                                    "E_OPTB_EXPORT_INVALID",
-                                    format!(
-                                        "duplicate declaration `{name}` in Option B export NDJSON"
-                                    ),
-                                ));
+                            for entry in entries {
+                                let name_id = entry
+                                    .get("name")
+                                    .and_then(|v| v.as_u64())
+                                    .ok_or_else(|| {
+                                        ReleaseDenial::new(
+                                            "E_OPTB_EXPORT_INVALID",
+                                            format!("inductive.{arr_key} entry missing integer name"),
+                                        )
+                                    })?;
+                                let type_expr = entry
+                                    .get("type")
+                                    .and_then(|v| v.as_u64())
+                                    .ok_or_else(|| {
+                                        ReleaseDenial::new(
+                                            "E_OPTB_EXPORT_INVALID",
+                                            format!("inductive.{arr_key} entry missing integer type"),
+                                        )
+                                    })?;
+                                let name = names.get(&name_id).cloned().ok_or_else(|| {
+                                    ReleaseDenial::new(
+                                        "E_OPTB_EXPORT_INVALID",
+                                        format!("inductive.{arr_key} references unknown name id {name_id}"),
+                                    )
+                                })?;
+                                let level_params_empty = entry
+                                    .get("levelParams")
+                                    .and_then(|v| v.as_array())
+                                    .is_some_and(|arr| arr.is_empty());
+                                if all_decls
+                                    .insert(
+                                        name.clone(),
+                                        RawExportDecl {
+                                            kind,
+                                            level_params_empty,
+                                            type_expr,
+                                            value_expr: None,
+                                        },
+                                    )
+                                    .is_some()
+                                {
+                                    return Err(ReleaseDenial::new(
+                                        "E_OPTB_EXPORT_INVALID",
+                                        format!(
+                                            "duplicate declaration `{}` in Option B export NDJSON",
+                                            name.display_lossy()
+                                        ),
+                                    ));
+                                }
                             }
                         }
                     }
-                }
-                if parsed_block {
                     continue;
                 }
             }
+
+            let mut matched_flat = false;
             for (field, kind) in [("inductive", "ind"), ("ctor", "ctor"), ("rec", "rec")] {
                 if let Some(obj) = item.get(field) {
-                    if let (Some(name_id), Some(type_expr)) = (
-                        obj.get("name").and_then(|v| v.as_u64()),
-                        obj.get("type").and_then(|v| v.as_u64()),
-                    ) {
-                        if let Some(name) = names.get(&name_id).cloned() {
-                            let level_params_empty = obj
-                                .get("levelParams")
-                                .and_then(|v| v.as_array())
-                                .is_some_and(|arr| arr.is_empty());
-                            if all_decls
-                                .insert(
-                                    name.clone(),
-                                    RawExportDecl {
-                                        kind,
-                                        level_params_empty,
-                                        type_expr,
-                                        value_expr: None,
-                                    },
-                                )
-                                .is_some()
-                            {
-                                return Err(ReleaseDenial::new(
-                                    "E_OPTB_EXPORT_INVALID",
-                                    format!(
-                                        "duplicate declaration `{name}` in Option B export NDJSON"
-                                    ),
-                                ));
-                            }
-                        }
+                    matched_flat = true;
+                    let name_id = obj
+                        .get("name")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| {
+                            ReleaseDenial::new(
+                                "E_OPTB_EXPORT_INVALID",
+                                format!("flat `{field}` record missing integer name"),
+                            )
+                        })?;
+                    let type_expr = obj
+                        .get("type")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| {
+                            ReleaseDenial::new(
+                                "E_OPTB_EXPORT_INVALID",
+                                format!("flat `{field}` record missing integer type"),
+                            )
+                        })?;
+                    let name = names.get(&name_id).cloned().ok_or_else(|| {
+                        ReleaseDenial::new(
+                            "E_OPTB_EXPORT_INVALID",
+                            format!("flat `{field}` record references unknown name id {name_id}"),
+                        )
+                    })?;
+                    let level_params_empty = obj
+                        .get("levelParams")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| arr.is_empty());
+                    if all_decls
+                        .insert(
+                            name.clone(),
+                            RawExportDecl {
+                                kind,
+                                level_params_empty,
+                                type_expr,
+                                value_expr: None,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(ReleaseDenial::new(
+                            "E_OPTB_EXPORT_INVALID",
+                            format!(
+                                "duplicate declaration `{}` in Option B export NDJSON",
+                                name.display_lossy()
+                            ),
+                        ));
                     }
                     break;
                 }
             }
+            if matched_flat {
+                continue;
+            }
+
+            return Err(ReleaseDenial::new(
+                "E_OPTB_EXPORT_INVALID",
+                format!(
+                    "unrecognized Option B export NDJSON record at line {}",
+                    line_idx + 1
+                ),
+            ));
         }
 
         Ok(Self {
@@ -1428,8 +1776,7 @@ impl OptionBExportDag {
                     )
                 })?;
                 hasher.update(b"const:");
-                hasher.update(&(nm.len() as u64).to_le_bytes());
-                hasher.update(nm.as_bytes());
+                nm.hash_into(hasher);
             }
             RawExportExpr::App { fn_id, arg_id } => {
                 hasher.update(b"app(");
@@ -1469,8 +1816,7 @@ impl OptionBExportDag {
                     )
                 })?;
                 hasher.update(b"proj:");
-                hasher.update(&(tn.len() as u64).to_le_bytes());
-                hasher.update(tn.as_bytes());
+                tn.hash_into(hasher);
                 hasher.update(&idx.to_le_bytes());
                 self.hash_expr(*struct_id, depth + 1, hasher)?;
             }
@@ -1496,7 +1842,11 @@ impl OptionBExportDag {
 
     /// Compute canonical domain-separated structural BLAKE3 digest of a declaration (`kind`,
     /// `name`, `level_params_empty`, `type_expr`, optional `value_expr`).
-    fn compute_decl_digest(&self, name: &str, decl: &RawExportDecl) -> Result<[u8; 32], ReleaseDenial> {
+    fn compute_decl_digest(
+        &self,
+        name: &LeanName,
+        decl: &RawExportDecl,
+    ) -> Result<[u8; 32], ReleaseDenial> {
         let RawExportDecl {
             kind,
             level_params_empty,
@@ -1508,7 +1858,7 @@ impl OptionBExportDag {
         hasher.update(&[0u8]);
         hasher.update(kind.as_bytes());
         hasher.update(&[0u8]);
-        hasher.update(name.as_bytes());
+        name.hash_into(&mut hasher);
         hasher.update(&[0u8, u8::from(level_params_empty)]);
         self.hash_expr(type_expr, 0, &mut hasher)?;
         match value_expr {
@@ -1549,14 +1899,15 @@ impl OptionBExportDag {
             (RawExportExpr::BVar(a), OptionBExprAst::BVar(e)) if a == e => Ok(()),
             (RawExportExpr::Sort, OptionBExprAst::Sort) => Ok(()),
             (RawExportExpr::Const { name }, OptionBExprAst::Const(exp_name)) => {
-                let actual_name = self.names.get(name).map(String::as_str);
-                if actual_name == Some(exp_name.as_str()) {
+                let actual_name = self.names.get(name);
+                if actual_name.is_some_and(|nm| nm.matches_dotted_str(exp_name)) {
                     Ok(())
                 } else {
                     Err(ReleaseDenial::new(
                         "E_OPTB_PROPOSITION_MISMATCH",
                         format!(
-                            "constant mismatch: expected `{exp_name}`, found `{actual_name:?}`"
+                            "constant mismatch: expected `{exp_name}`, found `{:?}`",
+                            actual_name.map(LeanName::display_lossy)
                         ),
                     ))
                 }
@@ -1603,12 +1954,13 @@ impl OptionBExportDag {
                     struct_expr: exp_struct,
                 },
             ) => {
-                let actual_tn = self.names.get(type_name).map(String::as_str);
-                if actual_tn != Some(exp_tn.as_str()) || idx != exp_idx {
+                let actual_tn = self.names.get(type_name);
+                if !actual_tn.is_some_and(|nm| nm.matches_dotted_str(exp_tn)) || idx != exp_idx {
                     return Err(ReleaseDenial::new(
                         "E_OPTB_PROPOSITION_MISMATCH",
                         format!(
-                            "proj mismatch: expected `{exp_tn}.{exp_idx}`, found `{actual_tn:?}.{idx}`"
+                            "proj mismatch: expected `{exp_tn}.{exp_idx}`, found `{:?}.{idx}`",
+                            actual_tn.map(LeanName::display_lossy)
                         ),
                     ));
                 }
@@ -1630,7 +1982,8 @@ impl OptionBExportDag {
         def_name: &str,
         expected_str: &str,
     ) -> Result<(), ReleaseDenial> {
-        let def = self.defs.get(def_name).ok_or_else(|| {
+        let key = LeanName::from_dotted_str(def_name);
+        let def = self.defs.get(&key).ok_or_else(|| {
             ReleaseDenial::new(
                 "E_OPTB_BINDING_MISMATCH",
                 format!("export DAG omits required identity binding def `{def_name}`"),
@@ -1668,13 +2021,14 @@ pub fn compute_pinned_base_decl_digest(
     decl_name: &str,
 ) -> Result<[u8; 32], ReleaseDenial> {
     let dag = OptionBExportDag::parse(raw_ndjson)?;
-    let decl = dag.all_decls.get(decl_name).ok_or_else(|| {
+    let key = LeanName::from_dotted_str(decl_name);
+    let decl = dag.all_decls.get(&key).ok_or_else(|| {
         ReleaseDenial::new(
             "E_OPTB_UNPINNED_BASE_DECL",
             format!("declaration `{decl_name}` absent from export DAG"),
         )
     })?;
-    dag.compute_decl_digest(decl_name, decl)
+    dag.compute_decl_digest(&key, decl)
 }
 
 /// Clean, consumer-owned external verifier for Option B raw NDJSON exports.
@@ -1713,28 +2067,35 @@ pub fn verify_option_b_export(
 
     // 1. Audit axioms strictly against `RELEASE_PERMITTED_AXIOMS`.
     for ax in &dag.axioms {
-        if !RELEASE_PERMITTED_AXIOMS.contains(&ax.as_str()) {
+        if !RELEASE_PERMITTED_AXIOMS
+            .iter()
+            .any(|allowed| ax.matches_dotted_str(allowed))
+        {
             return Err(ReleaseDenial::new(
                 "E_OPTB_FORBIDDEN_AXIOM",
-                format!("Option B export declares forbidden axiom `{ax}`"),
+                format!(
+                    "Option B export declares forbidden axiom `{}`",
+                    ax.display_lossy()
+                ),
             ));
         }
     }
     let ordered_axioms: Vec<String> = RELEASE_PERMITTED_AXIOMS
         .iter()
-        .filter(|a| dag.axioms.contains(**a))
+        .filter(|a| dag.axioms.contains(&LeanName::from_dotted_str(a)))
         .map(|a| (*a).to_string())
         .collect();
 
     // 2. Audit pinned base declarations & reject injected declarations under protected prefixes.
     for (req_name, expected_digest) in required_decl_digests {
-        let decl = dag.all_decls.get(req_name).ok_or_else(|| {
+        let req_key = LeanName::from_dotted_str(req_name);
+        let decl = dag.all_decls.get(&req_key).ok_or_else(|| {
             ReleaseDenial::new(
                 "E_OPTB_UNPINNED_BASE_DECL",
                 format!("required pinned base declaration `{req_name}` missing from export DAG"),
             )
         })?;
-        let actual_digest = dag.compute_decl_digest(req_name, decl)?;
+        let actual_digest = dag.compute_decl_digest(&req_key, decl)?;
         if actual_digest != *expected_digest {
             return Err(ReleaseDenial::new(
                 "E_OPTB_UNPINNED_BASE_DECL",
@@ -1749,19 +2110,24 @@ pub fn verify_option_b_export(
     for decl_name in dag.all_decls.keys() {
         let in_protected_ns = protected_namespace_prefixes
             .iter()
-            .any(|prefix| decl_name.starts_with(prefix.as_str()));
-        if in_protected_ns && !required_decl_digests.contains_key(decl_name) {
+            .any(|prefix| decl_name.in_protected_namespace(prefix));
+        let is_pinned = required_decl_digests
+            .keys()
+            .any(|req_name| decl_name.matches_dotted_str(req_name));
+        if in_protected_ns && !is_pinned {
             return Err(ReleaseDenial::new(
                 "E_OPTB_UNPINNED_BASE_DECL",
                 format!(
-                    "unpinned declaration `{decl_name}` injected inside protected base namespace"
+                    "unpinned declaration `{}` injected inside protected base namespace",
+                    decl_name.display_lossy()
                 ),
             ));
         }
     }
 
     // 3. Locate target theorem, enforce monomorphism (`levelParams == []`), and verify exact AST.
-    let thm = dag.theorems.get(theorem_name).ok_or_else(|| {
+    let thm_key = LeanName::from_dotted_str(theorem_name);
+    let thm = dag.theorems.get(&thm_key).ok_or_else(|| {
         ReleaseDenial::new(
             "E_OPTB_THEOREM_MISSING",
             format!("target theorem `{theorem_name}` missing from Option B export DAG"),
@@ -2725,6 +3091,153 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         let e_ind = verify_option_b_export(injected.as_bytes(), &binding, &expected, &pinned_base)
             .expect_err("injected block-format inductive under protected prefix MUST fail closed");
         assert_eq!(e_ind.code, "E_OPTB_UNPINNED_BASE_DECL");
+    }
+
+    #[test]
+    fn kill_optb_p1_3_opaque_quot_unknown_dup_thm_and_structural_name_hardening() {
+        let binding = sample_binding("slot_nvme_v2", 0xAA, 0xBB);
+        let expected = expected_nat_add_one_one_ast();
+
+        let mut b = OptBTestDagBuilder::new();
+        b.add_binding_defs(&binding);
+        b.def_nat("NobleBase.magicConst", "42");
+        let target = b.build_nat_add_one_one_eq("Eq");
+        let proof = b.c("Eq.refl");
+        b.thm("optb_target_prop", &[], target, proof);
+        let clean_bytes = b.finish();
+        let pinned_digest = compute_pinned_base_decl_digest(&clean_bytes, "NobleBase.magicConst")
+            .expect("compute base digest");
+        let pinned_base = OptionBPinnedBaseClosure {
+            required_decl_digests: BTreeMap::from([(
+                "NobleBase.magicConst".to_string(),
+                pinned_digest,
+            )]),
+            protected_namespace_prefixes: vec!["NobleBase.".to_string()],
+        };
+        let clean_str = String::from_utf8(clean_bytes).expect("utf8");
+
+        // 1. Injected `opaque` (and `quot`) inside protected namespace `NobleBase.` -> E_OPTB_UNPINNED_BASE_DECL
+        for (rec_kind, rec_json) in [
+            (
+                "opaque",
+                r#"{"opaque":{"name":9102,"levelParams":[],"type":9103,"value":9103}}"#,
+            ),
+            (
+                "quot",
+                r#"{"quot":{"name":9102,"levelParams":[],"type":9103,"kind":"type"}}"#,
+            ),
+        ] {
+            let mut s = clean_str.clone();
+            s.push_str(r#"{"in":9101,"str":{"pre":0,"str":"NobleBase"}}"#);
+            s.push('\n');
+            s.push_str(r#"{"in":9102,"str":{"pre":9101,"str":"Injected"}}"#);
+            s.push('\n');
+            s.push_str(r#"{"ie":9103,"sort":0}"#);
+            s.push('\n');
+            s.push_str(rec_json);
+            s.push('\n');
+            let err = verify_option_b_export(s.as_bytes(), &binding, &expected, &pinned_base)
+                .expect_err("injected opaque/quot in protected namespace MUST fail closed");
+            assert_eq!(
+                err.code, "E_OPTB_UNPINNED_BASE_DECL",
+                "record={rec_kind} err={err}"
+            );
+        }
+
+        // 2. Unrecognized top-level NDJSON record -> E_OPTB_EXPORT_INVALID
+        {
+            let mut s = clean_str.clone();
+            s.push_str(r#"{"evil_unknown_record":{"name":1,"type":1}}"#);
+            s.push('\n');
+            let err = verify_option_b_export(s.as_bytes(), &binding, &expected, &pinned_base)
+                .expect_err("unknown top-level NDJSON record MUST fail closed");
+            assert_eq!(err.code, "E_OPTB_EXPORT_INVALID");
+        }
+
+        // 3. Duplicate `thm` overwriting an existing `def` (`NobleBase.magicConst`) -> E_OPTB_EXPORT_INVALID
+        {
+            let mut s = clean_str.clone();
+            s.push_str(r#"{"in":9201,"str":{"pre":0,"str":"NobleBase"}}"#);
+            s.push('\n');
+            s.push_str(r#"{"in":9202,"str":{"pre":9201,"str":"magicConst"}}"#);
+            s.push('\n');
+            s.push_str(r#"{"ie":9203,"sort":0}"#);
+            s.push('\n');
+            s.push_str(r#"{"thm":{"name":9202,"levelParams":[],"type":9203,"value":9203}}"#);
+            s.push('\n');
+            let err = verify_option_b_export(s.as_bytes(), &binding, &expected, &pinned_base)
+                .expect_err("duplicate thm colliding with existing def MUST fail closed");
+            assert_eq!(err.code, "E_OPTB_EXPORT_INVALID");
+        }
+
+        // 4. Structural `Name.str "0"` vs `Name.num 0` non-collision:
+        //    (a) Both `Foo."0"` and `Foo.#0` coexist in the same DAG without colliding;
+        //    (b) `NobleBase.#0` (Num segment under protected prefix) is rejected as unpinned!
+        {
+            let mut s = clean_str.clone();
+            s.push_str(r#"{"in":9301,"str":{"pre":0,"str":"Foo"}}"#);
+            s.push('\n');
+            s.push_str(r#"{"in":9302,"str":{"pre":9301,"str":"0"}}"#);
+            s.push('\n');
+            s.push_str(r#"{"in":9303,"num":{"pre":9301,"i":0}}"#);
+            s.push('\n');
+            s.push_str(r#"{"ie":9304,"sort":0}"#);
+            s.push('\n');
+            s.push_str(r#"{"def":{"name":9302,"levelParams":[],"type":9304,"value":9304}}"#);
+            s.push('\n');
+            s.push_str(r#"{"def":{"name":9303,"levelParams":[],"type":9304,"value":9304}}"#);
+            s.push('\n');
+            verify_option_b_export(s.as_bytes(), &binding, &expected, &pinned_base)
+                .expect("Name.str \"0\" and Name.num 0 MUST NOT collide");
+
+            let mut s_prot = clean_str.clone();
+            s_prot.push_str(r#"{"in":9311,"str":{"pre":0,"str":"NobleBase"}}"#);
+            s_prot.push('\n');
+            s_prot.push_str(r#"{"in":9312,"num":{"pre":9311,"i":0}}"#);
+            s_prot.push('\n');
+            s_prot.push_str(r#"{"ie":9313,"sort":0}"#);
+            s_prot.push('\n');
+            s_prot.push_str(r#"{"def":{"name":9312,"levelParams":[],"type":9313,"value":9313}}"#);
+            s_prot.push('\n');
+            let err = verify_option_b_export(s_prot.as_bytes(), &binding, &expected, &pinned_base)
+                .expect_err("Name.num inside protected namespace MUST fail closed");
+            assert_eq!(err.code, "E_OPTB_UNPINNED_BASE_DECL");
+        }
+
+        // 5. Empty `str` segment (`""`) and duplicate `"in"` index -> E_OPTB_EXPORT_INVALID
+        {
+            let empty_seg = concat!(
+                r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+                "\n",
+                r#"{"in":1,"str":{"pre":0,"str":""}}"#,
+                "\n"
+            );
+            let e_empty = verify_option_b_export(
+                empty_seg.as_bytes(),
+                &binding,
+                &expected,
+                &empty_base_closure(),
+            )
+            .expect_err("empty str name segment MUST fail closed");
+            assert_eq!(e_empty.code, "E_OPTB_EXPORT_INVALID");
+
+            let dup_in = concat!(
+                r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+                "\n",
+                r#"{"in":1,"str":{"pre":0,"str":"Alpha"}}"#,
+                "\n",
+                r#"{"in":1,"str":{"pre":0,"str":"Beta"}}"#,
+                "\n"
+            );
+            let e_dup = verify_option_b_export(
+                dup_in.as_bytes(),
+                &binding,
+                &expected,
+                &empty_base_closure(),
+            )
+            .expect_err("duplicate `in` index MUST fail closed");
+            assert_eq!(e_dup.code, "E_OPTB_EXPORT_INVALID");
+        }
     }
 
     #[test]

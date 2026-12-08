@@ -370,9 +370,9 @@ fn hex_nibble(b: u8) -> Result<u8, LmsError> {
 pub fn ct_root_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff: u8 = 0;
     for i in 0..32 {
-        diff |= a[i] ^ b[i];
+        diff = std::hint::black_box(diff | (a[i] ^ b[i]));
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn read_u32_be(buf: &[u8], off: usize) -> u32 {
@@ -836,7 +836,25 @@ pub fn canonical_approval_signing_message(
     abi_id: &[u8; 32],
     approved_by: &str,
     approved_at_utc: &str,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, LmsError> {
+    let approved_by_len = u32::try_from(approved_by.len()).map_err(|_| {
+        LmsError::new(
+            E_LMS_MSG_TOO_LONG,
+            format!(
+                "approved_by length {} exceeds u32::MAX",
+                approved_by.len()
+            ),
+        )
+    })?;
+    let approved_at_len = u32::try_from(approved_at_utc.len()).map_err(|_| {
+        LmsError::new(
+            E_LMS_MSG_TOO_LONG,
+            format!(
+                "approved_at_utc length {} exceeds u32::MAX",
+                approved_at_utc.len()
+            ),
+        )
+    })?;
     let mut out = Vec::with_capacity(
         LMS_APPROVAL_SIGNING_DOMAIN.len()
             + 1
@@ -852,11 +870,11 @@ pub fn canonical_approval_signing_message(
     out.extend_from_slice(spec_id);
     out.extend_from_slice(contract_id);
     out.extend_from_slice(abi_id);
-    out.extend_from_slice(&(approved_by.len() as u32).to_be_bytes());
+    out.extend_from_slice(&approved_by_len.to_be_bytes());
     out.extend_from_slice(approved_by.as_bytes());
-    out.extend_from_slice(&(approved_at_utc.len() as u32).to_be_bytes());
+    out.extend_from_slice(&approved_at_len.to_be_bytes());
     out.extend_from_slice(approved_at_utc.as_bytes());
-    out
+    Ok(out)
 }
 
 /// Build the canonical domain-separated signing message (`noble-lms-receipt/v1`) for
@@ -929,13 +947,15 @@ impl LmsKeypair {
         }
     }
 
+    /// RFC 8554 Appendix A deterministic OTS secret derivation:
+    /// `SHAKE256_32(I || u32be(q) || u16be(i) || 0xff || SEED)`.
     fn derive_ots_secret(seed: &[u8; 32], tree_i: &[u8; 16], q: u32, i: u16) -> [u8; 32] {
-        let mut buf = [0u8; 32 + 16 + 4 + 2 + 1];
-        buf[0..32].copy_from_slice(seed);
-        buf[32..48].copy_from_slice(tree_i);
-        buf[48..52].copy_from_slice(&q.to_be_bytes());
-        buf[52..54].copy_from_slice(&i.to_be_bytes());
-        buf[54] = 0xff;
+        let mut buf = [0u8; 16 + 4 + 2 + 1 + 32];
+        buf[0..16].copy_from_slice(tree_i);
+        buf[16..20].copy_from_slice(&q.to_be_bytes());
+        buf[20..22].copy_from_slice(&i.to_be_bytes());
+        buf[22] = 0xff;
+        buf[23..55].copy_from_slice(seed);
         shake256_32(&buf)
     }
 

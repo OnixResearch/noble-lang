@@ -116,6 +116,11 @@ jobs:
           target/release/noble-synth-check --ssa kernels/os/os_nvme_queue_v2_ai_b.nssa --json
           echo "PASS: noble-synth-check zero-leak blindness (0 matches) and 10,000/10,000 parity on both A and Blind AI Impl B"
 
+      - name: Compile all 9 CNSA 2.0 PQC .nssa kernels (store-world + regalloc) and assert exact byte-for-byte equality with Lean chunks
+        env:
+          NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
+        run: bash scripts/verify-pqc-ci.sh --compile-and-byte-eq
+
       - name: Run required End-to-End Release Profile & Claim Registry Gate (verify-release-profile + check-claim-registry)
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
@@ -508,6 +513,9 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Compile and triple-kernel verify all 3 CNSA 2.0 PQC Lean modules (NoblePqcLmsSem, NobleMlKem1024Sem, NobleMlDsa87Sem)
+        run: bash scripts/verify-pqc-ci.sh --lean-triple-kernel
 
       - name: Enforce static TCB hygiene & zero-.olean gate after replay
         run: ./scripts/check-tcb-hygiene.sh
