@@ -73,6 +73,25 @@ jobs:
       - name: Run Rust workspace test suite (including noble-pcc-core Verus-verified boot audit tests & guarded silicon parity)
         run: cargo test --locked --workspace
 
+      - name: Enforce Wave 1 noble-embed, store_world_superopt, and noble-synth-check --dossier test suites (exact 0 failed; 0 ignored)
+        run: |
+          set -euo pipefail
+          out_embed="$(cargo test --locked -p noble-embed 2>&1 | tee /dev/stderr)"
+          if ! printf '%s\n' "$out_embed" | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: noble-embed tests did not execute with >=1 passed, 0 failed, 0 ignored" >&2
+            exit 1
+          fi
+          out_so="$(cargo test --locked -p noble-lower --lib store_world_superopt:: 2>&1 | tee /dev/stderr)"
+          if ! printf '%s\n' "$out_so" | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: store_world_superopt tests did not execute with >=1 passed, 0 failed, 0 ignored" >&2
+            exit 1
+          fi
+          out_sc="$(cargo test --locked -p noble-lower --bin noble-synth-check 2>&1 | tee /dev/stderr)"
+          if ! printf '%s\n' "$out_sc" | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: noble-synth-check tests did not execute with >=1 passed, 0 failed, 0 ignored" >&2
+            exit 1
+          fi
+
       - name: Enforce repeatable 6,000-call PROT_NONE guarded silicon differential parity tests (Candidate A, Blind Cross-Family AI B & Regalloc Linked — exact 1 passed; 0 ignored)
         run: |
           for t in \
@@ -89,19 +108,19 @@ jobs:
       - name: Enforce clippy -D warnings across all workspace targets
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Enforce trusted noble-pcc zero dependency on untrusted noble-lower
+      - name: Enforce trusted noble-pcc zero dependency on untrusted noble-lower or noble-research
         run: |
           cargo test --locked -p noble-pcc -- --nocapture noble_pcc_has_zero_dependency_on_noble_lower
-          if cargo tree --locked -p noble-pcc | grep -q 'noble-lower'; then
-            echo "ERROR: TCB violation — noble-pcc depends on untrusted noble-lower!"
+          if cargo tree --locked -p noble-pcc | grep -qE 'noble-lower|noble-research'; then
+            echo "ERROR: TCB violation — noble-pcc depends on untrusted noble-lower or noble-research!"
             exit 1
           fi
-          echo "PASS: noble-pcc has zero dependency on noble-lower"
+          echo "PASS: noble-pcc has zero dependency on noble-lower and noble-research"
 
       - name: Build release noble-pcc, noble-lower, and noble-synth-check binaries for release-profile & Step 3 gates
         run: cargo build --locked --release -p noble-pcc -p noble-lower --bins
 
-      - name: Enforce Step 3 noble-synth-check zero-embedded-source blindness & 10,000-case differential parity on Candidate A and Blind AI Impl B
+      - name: Enforce Step 3 noble-synth-check zero-embedded-source blindness, 10,000-case differential parity & generic --dossier gate
         run: |
           set -euo pipefail
           test -x target/release/noble-synth-check
@@ -114,7 +133,11 @@ jobs:
           fi
           target/release/noble-synth-check --ssa kernels/os/os_nvme_queue_v2.nssa --json
           target/release/noble-synth-check --ssa kernels/os/os_nvme_queue_v2_ai_b.nssa --json
-          echo "PASS: noble-synth-check zero-leak blindness (0 matches) and 10,000/10,000 parity on both A and Blind AI Impl B"
+          target/release/noble-synth-check \
+            --dossier tools/noble-spec-dossier/dossiers/mcp-egress-filter.v1.json \
+            --ssa kernels/gatekeeper/mcp_egress_filter.nssa \
+            --json
+          echo "PASS: noble-synth-check zero-leak blindness (0 matches), 10,000/10,000 parity on A & B, and generic --dossier gate"
 
       - name: Compile all 9 CNSA 2.0 PQC .nssa kernels (store-world + regalloc) and assert exact byte-for-byte equality with Lean chunks
         env:
@@ -169,7 +192,7 @@ jobs:
       - name: Run Spec Dossier verification suite
         run: bun tools/noble-spec-dossier/verify-spec-dossier.mjs
 
-      - name: Enforce R5 NVMe, GPU, RFC 8439, Phase 2 & CNSA 2.0 PQC Dual-Spec Dossier freeze & 100% mutation kill-rate gates
+      - name: Enforce R5 NVMe, GPU, RFC 8439, Phase 2, MCP JSON Gatekeeper & CNSA 2.0 PQC Dual-Spec Dossier freeze & 100% mutation kill-rate gates
         run: |
           bun tools/noble-spec-dossier/freeze-r5-nvme-dossier.mjs --check-only
           bun tools/noble-spec-dossier/freeze-r5-nvme-dossier-v2.mjs --check-only
@@ -177,9 +200,13 @@ jobs:
           bun tools/noble-spec-dossier/freeze-r5-gpu-dossier.mjs --check-only
           bun tools/noble-spec-dossier/freeze-rfc8439-dossier.mjs --check-only
           bun tools/noble-spec-dossier/freeze-mcp-egress-dossier.mjs --check-only
+          bun tools/noble-spec-dossier/freeze-mcp-json-gatekeeper-dossier.mjs --check-only
           bun tools/noble-spec-dossier/freeze-pqc-lms-dossier.mjs --check-only
           bun tools/noble-spec-dossier/freeze-mlkem1024-dossier.mjs --check-only
           bun tools/noble-spec-dossier/freeze-mldsa87-dossier.mjs --check-only
+
+      - name: Run Adversarial Spec-Breaker red-team self-test (adversarial trapdoors + all committed dossiers)
+        run: bun tools/noble-spec-dossier/spec-breaker.mjs --self-test --json
 
       - name: Run D2 Linkset Solver verification suite (live JS<->Rust noble-pcc interop)
         env:
@@ -524,7 +551,7 @@ jobs:
         run: ./scripts/check-tcb-hygiene.sh
 
   lattice-workflow-dag-gate:
-    name: Step 3 Typed Nickel Lattice DAG Gate (workflows/step3-build-admit-kvm.ncl)
+    name: Typed Nickel Lattice DAG Gates (step3-build-admit-kvm + generic-synth-spec-breaker)
     runs-on: [self-hosted, linux, x64, lattice]
     timeout-minutes: 120
     steps:
@@ -535,6 +562,17 @@ jobs:
 
       - name: Build release noble-pcc, noble-lower, and noble-synth-check binaries for Lattice DAG
         run: cargo build --locked --release -p noble-pcc -p noble-lower --bins
+
+      - name: Typecheck, export, import, and inspect authority of Generic AI Synthesis Funnel Lattice DAG (workflows/generic-synth-spec-breaker.ncl)
+        run: |
+          set -euo pipefail
+          nickel typecheck workflows/generic-synth-spec-breaker.ncl
+          nickel export workflows/generic-synth-spec-breaker.ncl > /dev/null
+          LDIR="$(mktemp -d)"
+          trap 'rm -rf "$LDIR"' EXIT
+          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" --init
+          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" import workflows/generic-synth-spec-breaker.ncl
+          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" authority inspect noble-generic-synth-spec-breaker
 
       - name: Typecheck, import, inspect authority, and execute Step 3 Lattice Nickel DAG
         run: |

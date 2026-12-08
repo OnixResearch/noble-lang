@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use noble_pcc::equiv::InputRelation;
-use noble_ssa::ir::blake3_domain;
-use crate::lower_llvm_gpu::{X86_64_DATALAYOUT, X86_64_TRIPLE};
+use crate::equiv::InputRelation;
+use noble_ssa::ir::{blake3_domain, X86_64_DATALAYOUT, X86_64_TRIPLE};
 
 /// Input magnitude bounds for the RWKV-7 WKV7 bounded-`Scan` recurrence:
 /// `S_t = w_t * S_{t-1} + k_t * v_t`, `y_t = r_t * S_t` for `t = 0..T-1`.

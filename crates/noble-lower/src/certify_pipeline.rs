@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use noble_pcc::certify::{
+use noble_research::certify::{
     build_f32_cache_domain, env_or, mlir_to_llvm_ir, run_cmd_capture, run_lean_proof_check,
     validate_cached_f32_cert_file, CertifyArgs,
 };
-use noble_pcc::equiv::{
+use noble_research::equiv::{
     certify_f32_error_bound, compute_reference_checksum_i64, generate_compiler_lab_128_vectors,
     F32InputBound, InputRelation,
 };

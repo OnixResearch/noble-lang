@@ -1,0 +1,19 @@
+[package]
+name = "noble-research"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Untrusted opt-in research/experimental Noble emitters & legacy helpers (RWKV-7 PTX/Metal, CUDA/HIP, MLX, MLIR, tiled GEMM, LSP server, legacy certify/equiv)."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_research"
+path = "src/lib.rs"
+
+[dependencies]
+noble-ssa = { path = "../noble-ssa" }
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

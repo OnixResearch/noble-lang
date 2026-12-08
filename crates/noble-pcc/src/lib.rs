@@ -9,13 +9,11 @@
 //! - Zero-trust loader-view ELF64 extraction (`pcc_elf`, `verify_elf`)
 //! - Content-addressed BLAKE3 proof/artifact store (`refinement_store`)
 //! - Consumer-owned hash-pinned Lean 4.35 theorem binder and independent kernel re-check
-//!   runner (`nanoda_bin` + `leanchecker-paranoid --fresh`) (`pcc_mem`, `certify`, `equiv`)
+//!   runner (`nanoda_bin` + `con-ron` + `leanchecker-paranoid --fresh`) (`release`, `pcc_store_world*`, `pcc_mem`)
 
 pub mod bridge_audit;
-pub mod certify;
 pub mod claim_registry;
 pub mod cli;
-pub mod equiv;
 pub mod linkset;
 pub mod loader_image;
 pub mod pcc_elf;
@@ -40,6 +38,10 @@ mod tcb_boundary_tests {
         assert!(
             !manifest.contains("noble-lower") && !manifest.contains("noble_lower"),
             "TCB VIOLATION: crates/noble-pcc/Cargo.toml MUST NEVER depend on noble-lower!"
+        );
+        assert!(
+            !manifest.contains("noble-research") && !manifest.contains("noble_research"),
+            "TCB VIOLATION: crates/noble-pcc/Cargo.toml MUST NEVER depend on noble-research!"
         );
         // Also verify only allowed crate dependencies appear under [dependencies]
         let deps_section = manifest

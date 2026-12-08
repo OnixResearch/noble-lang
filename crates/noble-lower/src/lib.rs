@@ -18,24 +18,12 @@ pub mod build_ffi;
 pub mod certify_pipeline;
 pub mod crossover_search;
 pub mod emit_kernels;
-pub mod lower_cuda_hip;
-pub mod lower_gemm_tiled;
 pub mod lower_llvm_gpu;
-pub mod lower_mlir;
-pub mod lower_mlx;
 pub mod lower_noble_native;
-pub mod lower_rwkv7_1b5;
-pub mod lower_rwkv7_1b5_fast;
-pub mod lower_rwkv7_layer;
-pub mod lower_rwkv7_scaled;
-pub mod lower_wkv7_scan;
-pub mod lsp_server;
 pub mod nssa_call_emit;
 pub mod package_so;
 pub mod propagate_hash;
 pub mod pure_noble_os;
-pub mod rwkv7_constrained_decode;
-pub mod rwkv7_tensor_superopt;
 pub mod store_world_emit;
 pub mod store_world_regalloc;
 pub mod store_world_superopt;
@@ -46,7 +34,12 @@ pub mod unikernel_net;
 pub mod unikernel_os;
 pub mod unikernel_resp;
 
-pub use noble_pcc::{certify, equiv, pcc_elf, pcc_mem, refinement_store, verify_elf};
+pub use noble_pcc::{pcc_elf, pcc_mem, refinement_store, verify_elf};
+pub use noble_research::{
+    certify, equiv, lower_cuda_hip, lower_gemm_tiled, lower_mlir, lower_mlx, lower_rwkv7_1b5,
+    lower_rwkv7_1b5_fast, lower_rwkv7_layer, lower_rwkv7_scaled, lower_wkv7_scan, lsp_server,
+    rwkv7_constrained_decode, rwkv7_tensor_superopt,
+};
 pub use noble_ssa::{
     affine_check, ir, nssa_call_ir, nssa_merkle, nssa_module, pcc_ssa, ssa_surface,
 };

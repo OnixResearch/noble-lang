@@ -40,6 +40,7 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-ssa/src/block_params.rs \
   crates/noble-ssa/src/sw_merkle_bridge.rs \
   crates/noble-embed/src/ \
+  crates/noble-research/src/ \
   crates/noble-lower/src/bp_o1_dispatch.rs \
   crates/noble-lower/src/store_world_regalloc.rs \
   crates/noble-lower/src/store_world_superopt.rs \
@@ -52,7 +53,7 @@ fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
 MISSING_FORBID=0
-for f in crates/noble-pcc/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs; do
+for f in crates/noble-pcc/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs; do
   if [ -f "$f" ] && ! grep -q '#!\[forbid(unsafe_code)\]' "$f"; then
     echo "  missing #![forbid(unsafe_code)] in $f" >&2
     MISSING_FORBID=1
@@ -176,11 +177,11 @@ else
   fail "Mneme vault hygiene gate failed"
 fi
 
-# 8. Zero synthetic certified-record fabrication (`independent_kernel_verified: true`) inside untrusted noble-lower
-if grep -rnE 'independent_kernel_verified\s*:\s*true' crates/noble-lower/src/ 2>/dev/null; then
-  fail "Untrusted noble-lower must NEVER fabricate independent_kernel_verified: true"
+# 8. Zero synthetic certified-record fabrication (`independent_kernel_verified: true`) inside untrusted noble-lower or noble-research
+if grep -rnE 'independent_kernel_verified\s*:\s*true' crates/noble-lower/src/ crates/noble-research/src/ 2>/dev/null; then
+  fail "Untrusted noble-lower/noble-research must NEVER fabricate independent_kernel_verified: true"
 else
-  pass "8/10 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/"
+  pass "8/10 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/ and crates/noble-research/src/"
 fi
 
 # 9. Rule-size ratchet: AGENTS.md MUST stay <= 22,000 bytes (below Antigravity's 24,000-byte silent truncation cliff)
@@ -192,8 +193,10 @@ else
 fi
 
 # 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
-#     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing; baseline = 112,171 prod LOC)
-PCC_LOC_CEILING=112171
+#     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing;
+#     shrunk from 112,171 -> 111,160 prod LOC after extracting certify.rs + equiv.rs to noble-research;
+#     temporary +600 headroom = 111,760 for concurrent Wave 2 Track B merge before final tighten)
+PCC_LOC_CEILING=111760
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys

@@ -3760,6 +3760,20 @@ fn resolved_sw_callee_from_record(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockMode {
+    TopLevel,
+    IfThen,
+    ClosedOnly,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BlockClose {
+    Brace,
+    ElseBrace,
+    ElseIf { rest: String, line_no: usize },
+}
+
 struct SwParser<'a> {
     lines: Vec<(usize, String)>,
     pos: usize,
@@ -4233,7 +4247,8 @@ impl<'a> SwParser<'a> {
             self.defined.insert(vname);
         }
 
-        let (stmts, ret_opt) = self.parse_block(true)?;
+        let (stmts, ret_opt, close) = self.parse_block(BlockMode::TopLevel)?;
+        debug_assert_eq!(close, BlockClose::Brace);
         if let Some((trail_line, trailing)) = self.lines.get(self.pos) {
             return Err(CallError::new(
                 "E_SW_TRAILING_SOURCE",
@@ -4291,8 +4306,9 @@ impl<'a> SwParser<'a> {
 
     fn parse_block(
         &mut self,
-        is_top_level: bool,
-    ) -> Result<(Vec<StoreWorldStmt>, Option<usize>), CallError> {
+        mode: BlockMode,
+    ) -> Result<(Vec<StoreWorldStmt>, Option<usize>, BlockClose), CallError> {
+        let is_top_level = mode == BlockMode::TopLevel;
         let mut stmts = Vec::new();
         let mut ret_slot: Option<usize> = None;
 
@@ -4301,33 +4317,53 @@ impl<'a> SwParser<'a> {
             self.pos += 1;
 
             if line == "}" {
-                return Ok((stmts, ret_slot));
+                return Ok((stmts, ret_slot, BlockClose::Brace));
             }
-            if line.starts_with("} else") {
-                if is_top_level {
-                    return Err(CallError::new(
-                        "E_SW_TRAILING_SOURCE",
-                        format!(
-                            "line {line_no}: unexpected trailing source after top-level `}}`: `{line}`"
-                        ),
-                    ));
+            if let Some(after_brace) = line.strip_prefix('}') {
+                let after_brace = after_brace.trim();
+                match mode {
+                    BlockMode::TopLevel => {
+                        return Err(CallError::new(
+                            "E_SW_TRAILING_SOURCE",
+                            format!(
+                                "line {line_no}: unexpected trailing source after top-level `}}`: `{line}`"
+                            ),
+                        ));
+                    }
+                    BlockMode::IfThen => {
+                        if let Some(after_else) = after_brace.strip_prefix("else") {
+                            let after_else_trimmed = after_else.trim();
+                            if after_else_trimmed == "{" {
+                                return Ok((stmts, ret_slot, BlockClose::ElseBrace));
+                            }
+                            if let Some(else_if_rest) = after_else
+                                .strip_prefix(|c: char| c.is_whitespace())
+                                .map(str::trim_start)
+                                .and_then(|s| s.strip_prefix("if"))
+                                .and_then(|s| s.strip_prefix(|c: char| c.is_whitespace()))
+                            {
+                                return Ok((
+                                    stmts,
+                                    ret_slot,
+                                    BlockClose::ElseIf {
+                                        rest: else_if_rest.trim_start().to_string(),
+                                        line_no,
+                                    },
+                                ));
+                            }
+                        }
+                        return Err(CallError::new(
+                            "E_SW_PARSE",
+                            format!("line {line_no}: unexpected tokens after `}}`: `{line}`"),
+                        ));
+                    }
+                    BlockMode::ClosedOnly => {
+                        return Err(CallError::new(
+                            "E_SW_PARSE",
+                            format!("line {line_no}: unexpected tokens after `}}`: `{line}`"),
+                        ));
+                    }
                 }
-                self.pos -= 1;
-                return Ok((stmts, ret_slot));
-            }
-            if line.starts_with('}') {
-                if is_top_level {
-                    return Err(CallError::new(
-                        "E_SW_TRAILING_SOURCE",
-                        format!(
-                            "line {line_no}: unexpected trailing source after top-level `}}`: `{line}`"
-                        ),
-                    ));
-                }
-                return Err(CallError::new(
-                    "E_SW_PARSE",
-                    format!("line {line_no}: unexpected tokens after `}}`: `{line}`"),
-                ));
             }
 
             if is_top_level && ret_slot.is_some() {
@@ -4805,8 +4841,8 @@ impl<'a> SwParser<'a> {
 
         let pre_defined = self.defined.clone();
         self.nesting_depth += 1;
-        let then_res = self.parse_block(false);
-        let (then_stmts, _) = match then_res {
+        let then_res = self.parse_block(BlockMode::IfThen);
+        let (then_stmts, _, close) = match then_res {
             Ok(v) => v,
             Err(e) => {
                 self.nesting_depth -= 1;
@@ -4815,31 +4851,52 @@ impl<'a> SwParser<'a> {
         };
         let then_defined = self.defined.clone();
 
-        let else_body = if let Some((_, next_line)) = self.lines.get(self.pos) {
-            if next_line == "} else {" {
-                self.pos += 1;
+        let else_body = match close {
+            BlockClose::Brace => {
+                // `}` closed this `if` with no `else`; never peek past `}` into an enclosing `if`.
+                self.defined = pre_defined;
+                StoreWorldStmt::Nop
+            }
+            BlockClose::ElseBrace => {
                 self.defined = pre_defined.clone();
-                let else_res = self.parse_block(false);
-                let (else_stmts, _) = match else_res {
+                let else_res = self.parse_block(BlockMode::ClosedOnly);
+                let (else_stmts, _, else_close) = match else_res {
                     Ok(v) => v,
                     Err(e) => {
                         self.nesting_depth -= 1;
                         return Err(e);
                     }
                 };
+                debug_assert_eq!(else_close, BlockClose::Brace);
                 let else_defined = self.defined.clone();
                 self.defined = then_defined
                     .intersection(&else_defined)
                     .cloned()
                     .collect();
                 seq_sw_stmts(else_stmts)
-            } else {
-                self.defined = pre_defined;
-                StoreWorldStmt::Nop
             }
-        } else {
-            self.defined = pre_defined;
-            StoreWorldStmt::Nop
+            BlockClose::ElseIf {
+                rest: else_if_rest,
+                line_no: else_if_line,
+            } => {
+                self.defined = pre_defined.clone();
+                let mut else_stmts = Vec::new();
+                let nested_if =
+                    match self.parse_if_stmt(&else_if_rest, else_if_line, &mut else_stmts) {
+                        Ok(stmt) => stmt,
+                        Err(e) => {
+                            self.nesting_depth -= 1;
+                            return Err(e);
+                        }
+                    };
+                else_stmts.push(nested_if);
+                let else_defined = self.defined.clone();
+                self.defined = then_defined
+                    .intersection(&else_defined)
+                    .cloned()
+                    .collect();
+                seq_sw_stmts(else_stmts)
+            }
         };
         self.nesting_depth -= 1;
 
@@ -4896,9 +4953,10 @@ impl<'a> SwParser<'a> {
             ));
         }
         self.nesting_depth += 1;
-        let body_res = self.parse_block(false);
+        let body_res = self.parse_block(BlockMode::ClosedOnly);
         self.nesting_depth -= 1;
-        let (body_stmts, _) = body_res?;
+        let (body_stmts, _, close) = body_res?;
+        debug_assert_eq!(close, BlockClose::Brace);
         // Restore pre-loop defined set (sound for 0-trip loops).
         self.defined = pre_defined;
         Ok(StoreWorldStmt::ForLoop {
@@ -6302,5 +6360,197 @@ fn wire_echo_be(buf.u8 %state, %delta: i64) -> i64 {
         assert_eq!(err_dup_dir.code, "E_PCC_DUPLICATE_JSON_KEY");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_if_stmt_never_steals_outer_else_across_nested_if_else_if_and_loops() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+        // 1. Single-branch inner `if` immediately preceding outer `} else {`:
+        //    Previously, `parse_if_stmt` consumed inner `}` and then peeked at the outer `} else {`,
+        //    greedily stealing the outer `else` branch!
+        let nested_single_branch = r#"
+fn nested_single(%outer: i64, %inner: i64) -> i64 {
+  %res = const 0
+  if %outer {
+    %res = const 10
+    if %inner {
+      %res = const 20
+    }
+  } else {
+    %res = const 30
+  }
+  ret %res
+}
+"#;
+        let prog1 = parse_store_world_ssa(nested_single_branch, &reg)
+            .expect("single-branch inner if before outer else MUST parse cleanly");
+        let mut mem = BTreeMap::new();
+        assert_eq!(eval_store_world_ssa(&prog1, [1, 0, 0, 0], &mut mem).unwrap(), 10);
+        assert_eq!(eval_store_world_ssa(&prog1, [1, 1, 0, 0], &mut mem).unwrap(), 20);
+        assert_eq!(eval_store_world_ssa(&prog1, [0, 0, 0, 0], &mut mem).unwrap(), 30);
+        assert_eq!(eval_store_world_ssa(&prog1, [0, 1, 0, 0], &mut mem).unwrap(), 30);
+
+        // Verify triple-nested single-branch `if` immediately preceding outer `} else {`:
+        let triple_single_branch = r#"
+fn triple_single(%a: i64, %b: i64, %c: i64) -> i64 {
+  %res = const 1
+  if %a {
+    %res = const 2
+    if %b {
+      %res = const 3
+      if %c {
+        %res = const 4
+      }
+    }
+  } else {
+    %res = const 99
+  }
+  ret %res
+}
+"#;
+        let prog_triple = parse_store_world_ssa(triple_single_branch, &reg)
+            .expect("triple-nested single-branch if before outer else MUST parse cleanly");
+        assert_eq!(eval_store_world_ssa(&prog_triple, [1, 0, 0, 0], &mut mem).unwrap(), 2);
+        assert_eq!(eval_store_world_ssa(&prog_triple, [1, 1, 0, 0], &mut mem).unwrap(), 3);
+        assert_eq!(eval_store_world_ssa(&prog_triple, [1, 1, 1, 0], &mut mem).unwrap(), 4);
+        assert_eq!(eval_store_world_ssa(&prog_triple, [0, 1, 1, 0], &mut mem).unwrap(), 99);
+
+        // 2. Two-branch inner `if ... else ...` nested inside outer `if { ... } else { ... }`:
+        let nested_two_branch = r#"
+fn nested_two(%outer: i64, %inner: i64) -> i64 {
+  if %outer {
+    if %inner {
+      %res = const 11
+    } else {
+      %res = const 22
+    }
+  } else {
+    %res = const 33
+  }
+  ret %res
+}
+"#;
+        let prog2 = parse_store_world_ssa(nested_two_branch, &reg)
+            .expect("two-branch inner if inside outer if/else MUST parse cleanly");
+        assert_eq!(eval_store_world_ssa(&prog2, [1, 1, 0, 0], &mut mem).unwrap(), 11);
+        assert_eq!(eval_store_world_ssa(&prog2, [1, 0, 0, 0], &mut mem).unwrap(), 22);
+        assert_eq!(eval_store_world_ssa(&prog2, [0, 1, 0, 0], &mut mem).unwrap(), 33);
+        assert_eq!(eval_store_world_ssa(&prog2, [0, 0, 0, 0], &mut mem).unwrap(), 33);
+
+        // 3. `else if` chains (including single-branch inner `if` inside an `else if` branch
+        //    and definite-assignment enforcement across the chain):
+        let else_if_chain = r#"
+fn classify(%a: i64, %b: i64, %c: i64) -> i64 {
+  if %a {
+    %res = const 100
+    if %c {
+      %res = const 101
+    }
+  } else if %b {
+    %res = const 200
+    if %c {
+      %res = const 201
+    }
+  } else {
+    %res = const 300
+  }
+  ret %res
+}
+"#;
+        let prog3 = parse_store_world_ssa(else_if_chain, &reg)
+            .expect("else-if chain with nested single-branch ifs MUST parse cleanly");
+        assert_eq!(eval_store_world_ssa(&prog3, [1, 0, 0, 0], &mut mem).unwrap(), 100);
+        assert_eq!(eval_store_world_ssa(&prog3, [1, 0, 1, 0], &mut mem).unwrap(), 101);
+        assert_eq!(eval_store_world_ssa(&prog3, [0, 1, 0, 0], &mut mem).unwrap(), 200);
+        assert_eq!(eval_store_world_ssa(&prog3, [0, 1, 1, 0], &mut mem).unwrap(), 201);
+        assert_eq!(eval_store_world_ssa(&prog3, [0, 0, 1, 0], &mut mem).unwrap(), 300);
+
+        // `else if` without terminal `else` must NOT treat branch-local `%res` as definitely assigned:
+        let else_if_uninit = r#"
+fn uninit_else_if(%a: i64, %b: i64) -> i64 {
+  if %a {
+    %res = const 1
+  } else if %b {
+    %res = const 2
+  }
+  ret %res
+}
+"#;
+        let err_uninit = parse_store_world_ssa(else_if_uninit, &reg)
+            .expect_err("else-if without final else must reject uninit var");
+        assert_eq!(err_uninit.code, "E_SW_UNINIT_VAR");
+
+        // `else if` condition must NOT see variables defined only inside the preceding `then` branch:
+        let else_if_then_leak = r#"
+fn leak_cond(%a: i64) -> i64 {
+  %res = const 0
+  if %a {
+    %only_then = const 1
+  } else if %only_then {
+    %res = const 2
+  }
+  ret %res
+}
+"#;
+        let err_leak = parse_store_world_ssa(else_if_then_leak, &reg)
+            .expect_err("else-if condition must not see then-branch-only variable");
+        assert_eq!(err_leak.code, "E_SW_UNINIT_VAR");
+
+        // 4. Loop nesting: `for` + inner single-branch `if` inside outer `if { ... } else { ... }`:
+        let loop_and_if_nested = r#"
+fn loop_nested(%outer: i64, %n: i64, %flag: i64) -> i64 {
+  %acc = const 0
+  if %outer {
+    for %i in 0..%n {
+      %acc = i64.add %acc, 1
+      if %flag {
+        %acc = i64.add %acc, 10
+      }
+    }
+  } else {
+    %acc = const 777
+  }
+  ret %acc
+}
+"#;
+        let prog4 = parse_store_world_ssa(loop_and_if_nested, &reg)
+            .expect("loop containing single-branch if inside outer if/else MUST parse cleanly");
+        assert_eq!(eval_store_world_ssa(&prog4, [1, 3, 0, 0], &mut mem).unwrap(), 3);
+        assert_eq!(eval_store_world_ssa(&prog4, [1, 3, 1, 0], &mut mem).unwrap(), 33);
+        assert_eq!(eval_store_world_ssa(&prog4, [0, 3, 1, 0], &mut mem).unwrap(), 777);
+
+        // Negative controls: `else` attached directly to a `for` loop or repeated `else` MUST fail closed:
+        let bad_for_else = r#"
+fn bad_for(%n: i64) -> i64 {
+  %acc = const 0
+  for %i in 0..%n {
+    %acc = i64.add %acc, 1
+  } else {
+    %acc = const 9
+  }
+  ret %acc
+}
+"#;
+        let err_for_else = parse_store_world_ssa(bad_for_else, &reg)
+            .expect_err("`for { ... } else { ... }` must be rejected fail-closed");
+        assert_eq!(err_for_else.code, "E_SW_PARSE");
+
+        let bad_double_else = r#"
+fn bad_double(%a: i64) -> i64 {
+  %acc = const 0
+  if %a {
+    %acc = const 1
+  } else {
+    %acc = const 2
+  } else {
+    %acc = const 3
+  }
+  ret %acc
+}
+"#;
+        let err_double_else = parse_store_world_ssa(bad_double_else, &reg)
+            .expect_err("duplicate `} else {` must be rejected fail-closed");
+        assert_eq!(err_double_else.code, "E_SW_PARSE");
     }
 }

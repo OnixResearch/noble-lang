@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use noble_pcc::equiv::InputRelation;
+use crate::equiv::InputRelation;
 use noble_ssa::ir::blake3_domain;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

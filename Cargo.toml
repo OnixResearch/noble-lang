@@ -3,6 +3,7 @@ members = [
     "crates/noble-ssa",
     "crates/noble-pcc-core",
     "crates/noble-pcc",
+    "crates/noble-research",
     "crates/noble-lower",
     "crates/noble-embed",
 ]
