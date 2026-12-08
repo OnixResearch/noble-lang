@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Unified thin CLI dispatcher for Noble (`OnixResearch/noble-lang`).
+# Single-stage command dispatch only — multi-stage pipelines are orchestrated as
+# typed Lattice Nickel DAGs under `workflows/*.ncl` (see `AGENTS.md §7`).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/noble <command> [args...]
+
+Thin turnkey CLI dispatcher for OnixResearch/noble-lang.
+Multi-stage pipelines (build -> admit -> KVM -> cross-A/B checks) live in
+typed Lattice Nickel DAGs under `workflows/*.ncl`.
+
+Commands:
+  check [cargo-test-args...]   Run `cargo test --locked --workspace` and `./scripts/check-tcb-hygiene.sh`
+  verus [args...]              Run pinned Verus proof gate (`./scripts/verify-verus.sh`)
+  synth-check [args...]        Invoke `target/release/noble-synth-check`
+  verify [args...]             Invoke trusted `target/release/noble-pcc`
+  lower [args...]              Invoke untrusted `target/release/noble-lower`
+  package [args...]            Invoke untrusted `target/release/noble-package`
+  pqc-silicon [args...]        Run CNSA 2.0 PQC Zen 5 PROT_NONE silicon parity (`./tools/pqc-silicon-harness/run-all.sh`)
+  help                         Show this help message
+
+Environment:
+  CARGO_TARGET_DIR             Optional Cargo target directory (default: <repo>/target)
+
+Quick Start:
+  nix develop
+  cargo build --locked --release --workspace --bins
+  ./scripts/noble check
+  ./scripts/noble verify --help
+  ./scripts/noble lower --help
+EOF
+}
+
+run_release_bin() {
+  local bin_name="$1"
+  shift
+  local bin_path="$TARGET_DIR/release/$bin_name"
+  if [ ! -x "$bin_path" ]; then
+    echo "ERROR: release binary not found or not executable: $bin_path" >&2
+    echo "Build it first with: cargo build --locked --release --workspace --bins" >&2
+    exit 1
+  fi
+  exec "$bin_path" "$@"
+}
+
+if [ $# -eq 0 ]; then
+  usage
+  exit 0
+fi
+
+cmd="$1"
+shift
+
+case "$cmd" in
+  help|--help|-h)
+    usage
+    exit 0
+    ;;
+  check)
+    cd "$REPO_ROOT"
+    cargo test --locked --workspace "$@"
+    exec "$REPO_ROOT/scripts/check-tcb-hygiene.sh"
+    ;;
+  verus)
+    cd "$REPO_ROOT"
+    exec "$REPO_ROOT/scripts/verify-verus.sh" "$@"
+    ;;
+  synth-check)
+    run_release_bin "noble-synth-check" "$@"
+    ;;
+  verify)
+    run_release_bin "noble-pcc" "$@"
+    ;;
+  lower)
+    run_release_bin "noble-lower" "$@"
+    ;;
+  package)
+    run_release_bin "noble-package" "$@"
+    ;;
+  pqc-silicon)
+    cd "$REPO_ROOT"
+    exec "$REPO_ROOT/tools/pqc-silicon-harness/run-all.sh" "$@"
+    ;;
+  *)
+    echo "ERROR: unknown subcommand '$cmd'" >&2
+    echo "Run './scripts/noble help' for available commands." >&2
+    exit 2
+    ;;
+esac
