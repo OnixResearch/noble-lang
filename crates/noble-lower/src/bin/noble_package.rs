@@ -4,14 +4,17 @@
 //! `noble-package` belongs to untrusted `noble-lower` and explicitly tags all emitted manifests
 //! `"admission_status": "unverified-build-artifact"` until independently certified by `noble-pcc`.
 
-use noble_lower::package_so::{build_boundary_package, verify_boundary_manifest, PackageError};
+use noble_lower::package_so::{
+    build_boundary_package_with_admission, verify_boundary_manifest, BoundaryAdmissionInputs,
+    PackageError,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn print_usage() {
     eprintln!(
         "Usage:\n\
-         \x20 noble-package build --ssa <FILE.nssa> --dossier <DOSSIER.json> --out-dir <DIR>\n\
+         \x20 noble-package build --ssa <FILE.nssa> --dossier <DOSSIER.json> --out-dir <DIR> [--pcc-receipt <RECEIPT.json>] [--lms-envelope <LMS.json> --lms-pubkey-hex <112-HEX>] [--prebuilt-so <FILE.so>]\n\
          \x20 noble-package verify-manifest --bundle-dir <DIR>"
     );
 }
@@ -30,6 +33,10 @@ fn run_build(args: &[String]) -> Result<(), PackageError> {
     let mut ssa: Option<PathBuf> = None;
     let mut dossier: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut pcc_receipt: Option<PathBuf> = None;
+    let mut lms_envelope: Option<PathBuf> = None;
+    let mut lms_pubkey_hex: Option<String> = None;
+    let mut prebuilt_so: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -55,6 +62,37 @@ fn run_build(args: &[String]) -> Result<(), PackageError> {
                 })?;
                 out_dir = Some(PathBuf::from(val));
             }
+            "--pcc-receipt" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    PackageError::new("E_PKG_CLI_ARG", "--pcc-receipt requires a path argument")
+                })?;
+                pcc_receipt = Some(PathBuf::from(val));
+            }
+            "--lms-envelope" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    PackageError::new("E_PKG_CLI_ARG", "--lms-envelope requires a path argument")
+                })?;
+                lms_envelope = Some(PathBuf::from(val));
+            }
+            "--lms-pubkey-hex" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    PackageError::new(
+                        "E_PKG_CLI_ARG",
+                        "--lms-pubkey-hex requires a 112-hex public key argument",
+                    )
+                })?;
+                lms_pubkey_hex = Some(val.clone());
+            }
+            "--prebuilt-so" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    PackageError::new("E_PKG_CLI_ARG", "--prebuilt-so requires a path argument")
+                })?;
+                prebuilt_so = Some(PathBuf::from(val));
+            }
             other => {
                 return Err(PackageError::new(
                     "E_PKG_CLI_ARG",
@@ -71,7 +109,27 @@ fn run_build(args: &[String]) -> Result<(), PackageError> {
     let out_dir =
         out_dir.ok_or_else(|| PackageError::new("E_PKG_CLI_ARG", "missing --out-dir <DIR>"))?;
 
-    let report = build_boundary_package(&ssa, &dossier, &out_dir)?;
+    if lms_envelope.is_some() && pcc_receipt.is_none() {
+        return Err(PackageError::new(
+            "E_PKG_CLI_ARG",
+            "--lms-envelope requires --pcc-receipt <RECEIPT.json>",
+        ));
+    }
+    if prebuilt_so.is_some() && pcc_receipt.is_none() {
+        return Err(PackageError::new(
+            "E_PKG_CLI_ARG",
+            "--prebuilt-so requires --pcc-receipt <RECEIPT.json>",
+        ));
+    }
+
+    let admission = pcc_receipt.as_deref().map(|receipt_path| BoundaryAdmissionInputs {
+        pcc_receipt_path: receipt_path,
+        lms_envelope_path: lms_envelope.as_deref(),
+        lms_pubkey_hex: lms_pubkey_hex.as_deref(),
+        prebuilt_so_path: prebuilt_so.as_deref(),
+    });
+
+    let report = build_boundary_package_with_admission(&ssa, &dossier, &out_dir, admission)?;
     let rendered = serde_json::to_string_pretty(&report).map_err(|e| {
         PackageError::new("E_PKG_SER", format!("failed serializing build report: {e}"))
     })?;

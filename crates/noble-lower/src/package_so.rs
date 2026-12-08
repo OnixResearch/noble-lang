@@ -13,7 +13,22 @@ use crate::store_world_regalloc::{
 };
 use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
 use noble_pcc::pcc_elf::extract_elf_dynamic_symbol_text_loader_view_only;
+use noble_pcc::pqc_lms::LmsPublicKey;
+use noble_pcc::release::custody::{
+    PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD, PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC,
+};
+use noble_pcc::release::receipt::{
+    verify_lms_signed_release_receipt, UntrustedLmsSignedReceiptEnvelope,
+};
+use noble_pcc::release::{
+    ReleasePolicy, Subject, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL,
+};
+use noble_ssa::nssa_call_ir::CalleeRegistry;
+use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
+use noble_ssa::sw_merkle_bridge::hash_store_world_as_merkle_v2;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +38,13 @@ pub const BOUNDARY_PACKAGE_SCHEMA: &str = "boundary-package/v1";
 
 /// Honest pre-certification status emitted by untrusted `noble-lower`.
 pub const UNVERIFIED_BUILD_ARTIFACT_STATUS: &str = "unverified-build-artifact";
+
+/// Strict admitted status emitted ONLY after digest-verified `noble-pcc` triple-kernel
+/// `ReleaseReceipt` validation (Lean 4.35 + `nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid`).
+pub const TRIPLE_KERNEL_ADMITTED_STATUS: &str = "triple-kernel-admitted";
+
+/// Canonical domain separator for `impl_cert_blake3` outer export-alias binding.
+pub const IMPL_CERT_DOMAIN: &str = "noble-impl-cert/v1";
 
 /// Domain separation context for keyed BLAKE3 MAC derivation.
 const MANIFEST_MAC_KEY_CONTEXT: &str = "noble/boundary-package/v1/manifest-mac";
@@ -82,6 +104,8 @@ pub struct DossierIdentity {
     pub entry_symbol: Option<String>,
     pub max_stack_bytes: Option<usize>,
     pub max_text_bytes: Option<usize>,
+    pub req_buffer_bytes: usize,
+    pub policy_buffer_bytes: usize,
 }
 
 /// Loader-view ELF64 `.so` security audit summary.
@@ -95,6 +119,74 @@ pub struct ElfSecuritySummary {
     pub dt_fini_present: bool,
     pub dt_textrel_present: bool,
     pub dt_reloc_present: bool,
+}
+
+/// Serialized triple-kernel PCC admission metadata stored in `boundary-manifest.json`.
+///
+/// Always treated as untrusted on load: `verify_boundary_manifest` re-parses `release_receipt`
+/// into `noble_pcc::release::UntrustedReceipt` and re-validates every digest, toolchain SHA-256,
+/// stack limit (`8_388_608`), `RELEASE_TRUST_MODEL`, `Subject::claim_id`, and optional LMS
+/// signature fail-closed against the actual `.so` bytes on disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundaryPccAdmissionWire {
+    pub receipt_schema: String,
+    pub subject_kind: String,
+    pub trust_model: String,
+    pub nanoda_stack_size_bytes: u64,
+    pub stmt_blake3: String,
+    pub semantics_blake3: String,
+    pub pcc_receipt_filename: String,
+    pub pcc_receipt_blake3: String,
+    pub release_receipt_blake3: String,
+    pub release_receipt: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lms_envelope_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lms_envelope_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lms_pubkey_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lms_leaf_index_q: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lms_envelope: Option<serde_json::Value>,
+}
+
+/// Private-constructor, `Serialize`-only (`ZERO Deserialize`) proof-binding witness minted
+/// SOLELY by [`verify_pcc_receipt_for_package`] after recomputing and checking every PCC
+/// triple-kernel receipt digest, `RELEASE_TRUST_MODEL`, `nanoda_stack_size_bytes == 8_388_608`,
+/// `Subject::claim_id`, `.so` / symbol / SSA bindings, and optional LMS envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedPccAdmission {
+    wire: BoundaryPccAdmissionWire,
+    impl_cert_blake3: String,
+    claim_id_hex: String,
+}
+
+impl VerifiedPccAdmission {
+    pub fn impl_cert_blake3(&self) -> &str {
+        &self.impl_cert_blake3
+    }
+
+    pub fn release_receipt_blake3(&self) -> &str {
+        &self.wire.release_receipt_blake3
+    }
+
+    pub fn claim_id_hex(&self) -> &str {
+        &self.claim_id_hex
+    }
+
+    pub fn wire(&self) -> &BoundaryPccAdmissionWire {
+        &self.wire
+    }
+}
+
+/// Optional certification inputs for `noble-package build --pcc-receipt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundaryAdmissionInputs<'a> {
+    pub pcc_receipt_path: &'a Path,
+    pub lms_envelope_path: Option<&'a Path>,
+    pub lms_pubkey_hex: Option<&'a str>,
+    pub prebuilt_so_path: Option<&'a Path>,
 }
 
 /// Canonical manifest payload covered by `payload_blake3` and `keyed_mac_blake3`.
@@ -112,6 +204,8 @@ pub struct BoundaryManifestPayload {
     pub abi_id: String,
     pub dossier_blake3: String,
     pub ssa_blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merkle_v2_blake3: Option<String>,
     pub so_blake3: String,
     pub so_size_bytes: usize,
     pub symbol_vaddr: u64,
@@ -123,15 +217,24 @@ pub struct BoundaryManifestPayload {
     pub frame_bytes: usize,
     pub saved_callee_regs: Vec<String>,
     pub elf_security: ElfSecuritySummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impl_cert_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcc_admission: Option<BoundaryPccAdmissionWire>,
 }
 
 /// Outer manifest envelope written to `boundary-manifest.json`.
+///
+/// Foreign C symbol names live strictly in the outer `export_aliases` table mapping
+/// C symbol name → `impl_cert_blake3` (when admitted) or `merkle_v2_blake3` (unverified).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundaryManifestEnvelope {
     #[serde(flatten)]
     pub payload: BoundaryManifestPayload,
     pub payload_blake3: String,
     pub keyed_mac_blake3: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub export_aliases: BTreeMap<String, String>,
 }
 
 /// Result of `noble-package build`.
@@ -150,12 +253,18 @@ pub struct BoundaryPackageBuildReport {
     pub abi_id: String,
     pub dossier_blake3: String,
     pub ssa_blake3: String,
+    pub merkle_v2_blake3: String,
     pub so_blake3: String,
     pub symbol_text_len: usize,
     pub symbol_text_blake3: String,
     pub static_stack_bound_bytes: usize,
     pub payload_blake3: String,
     pub keyed_mac_blake3: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impl_cert_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_receipt_blake3: Option<String>,
+    pub export_aliases: BTreeMap<String, String>,
 }
 
 /// Result of `noble-package verify-manifest`.
@@ -171,6 +280,11 @@ pub struct BoundaryManifestVerifyReport {
     pub payload_blake3: String,
     pub keyed_mac_blake3: String,
     pub elf_security: ElfSecuritySummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impl_cert_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_receipt_blake3: Option<String>,
+    pub export_aliases: BTreeMap<String, String>,
 }
 
 fn validate_hex_64(raw: &str, field: &str) -> Result<String, PackageError> {
@@ -266,6 +380,30 @@ pub fn parse_dossier_identity(dossier_path: &Path) -> Result<DossierIdentity, Pa
         .or_else(|| root.pointer("/abi_layers/0/max_text_bytes"))
         .and_then(serde_json::Value::as_u64)
         .and_then(|v| usize::try_from(v).ok());
+    let spec_ast = val
+        .get("spec_canonical_json")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    let req_buffer_bytes = root
+        .pointer("/spec_layer/pure_spec_ast/req_buffer_bytes")
+        .or_else(|| {
+            spec_ast
+                .as_ref()
+                .and_then(|v| v.pointer("/pure_spec_ast/req_buffer_bytes"))
+        })
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(4096);
+    let policy_buffer_bytes = root
+        .pointer("/spec_layer/pure_spec_ast/policy_buffer_bytes")
+        .or_else(|| {
+            spec_ast
+                .as_ref()
+                .and_then(|v| v.pointer("/pure_spec_ast/policy_buffer_bytes"))
+        })
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(128);
 
     Ok(DossierIdentity {
         spec_id: validate_hex_64(spec_id, "spec_id")?,
@@ -275,6 +413,8 @@ pub fn parse_dossier_identity(dossier_path: &Path) -> Result<DossierIdentity, Pa
         entry_symbol,
         max_stack_bytes,
         max_text_bytes,
+        req_buffer_bytes,
+        policy_buffer_bytes,
     })
 }
 
@@ -504,22 +644,631 @@ fn compute_manifest_digests(
     Ok((payload_blake3, keyed_mac_blake3))
 }
 
+fn decode_hex_32(raw: &str, field: &str) -> Result<[u8; 32], PackageError> {
+    let hex = validate_hex_64(raw, field)?;
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = match bytes[i * 2] {
+            b'0'..=b'9' => bytes[i * 2] - b'0',
+            b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+            _ => {
+                return Err(PackageError::new(
+                    "E_PKG_INVALID_DIGEST",
+                    format!("invalid hex in `{field}`"),
+                ));
+            }
+        };
+        let lo = match bytes[i * 2 + 1] {
+            b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+            _ => {
+                return Err(PackageError::new(
+                    "E_PKG_INVALID_DIGEST",
+                    format!("invalid hex in `{field}`"),
+                ));
+            }
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+/// Compute canonical domain-separated `impl_cert_blake3` binding Layer 3 `abi_id`,
+/// packaged `.so`, extracted loader-view symbol text, canonical SSA, Merkle v2 node hash,
+/// and triple-kernel `ReleaseReceipt` digest.
+pub fn compute_impl_cert_blake3(
+    abi_id: &str,
+    so_blake3: &str,
+    symbol_text_blake3: &str,
+    ssa_blake3: &str,
+    merkle_v2_blake3: &str,
+    release_receipt_blake3: &str,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(IMPL_CERT_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    for part in [
+        abi_id,
+        so_blake3,
+        symbol_text_blake3,
+        ssa_blake3,
+        merkle_v2_blake3,
+        release_receipt_blake3,
+    ] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+        h.update(&[0u8]);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Inputs required to validate a `noble-pcc` triple-kernel receipt against a packaged `.so`.
+pub struct PccReceiptBindingInputs<'a> {
+    pub fn_name: &'a str,
+    pub abi_id: &'a str,
+    pub ssa_blake3: &'a str,
+    pub merkle_v2_blake3: &'a str,
+    pub so_bytes: &'a [u8],
+    pub symbol_bytes: &'a [u8],
+    pub alloc_map_bytes: &'a [u8],
+    pub pcc_receipt_raw: &'a [u8],
+    pub pcc_receipt_filename: &'a str,
+    pub lms_envelope_raw: Option<&'a [u8]>,
+    pub lms_envelope_filename: Option<&'a str>,
+    pub lms_pubkey_hex: Option<&'a str>,
+}
+
+/// Fail-closed verification of a `noble-pcc` triple-kernel receipt (plus optional SP 800-208 LMS
+/// signed receipt envelope) against the exact packaged `.so`, loader-view symbol text, alloc map,
+/// and canonical `.nssa` digest.
+///
+/// Recomputes `artifact_blake3` (`blake3(symbol_bytes)`), `claim_id` (`Subject::claim_id`),
+/// `elf_blake3` (`blake3(so_bytes)`), `text_blake3` (`hash_pcc_text_bytes(symbol_bytes)`), and
+/// calls `noble_pcc::release::UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435(), ...)`
+/// — ZERO `Deserialize` bypasses, ZERO `..` wildcards.
+pub fn verify_pcc_receipt_for_package(
+    inputs: PccReceiptBindingInputs<'_>,
+) -> Result<VerifiedPccAdmission, PackageError> {
+    let PccReceiptBindingInputs {
+        fn_name,
+        abi_id,
+        ssa_blake3,
+        merkle_v2_blake3,
+        so_bytes,
+        symbol_bytes,
+        alloc_map_bytes,
+        pcc_receipt_raw,
+        pcc_receipt_filename,
+        lms_envelope_raw,
+        lms_envelope_filename,
+        lms_pubkey_hex,
+    } = inputs;
+
+    validate_safe_filename(pcc_receipt_filename, "pcc_receipt_filename")?;
+    let pcc_receipt_blake3 = blake3::hash(pcc_receipt_raw).to_hex().to_string();
+
+    let receipt_val: serde_json::Value = serde_json::from_slice(pcc_receipt_raw).map_err(|e| {
+        PackageError::new(
+            "E_PKG_PCC_RECEIPT_PARSE",
+            format!("invalid JSON in PCC receipt `{pcc_receipt_filename}`: {e}"),
+        )
+    })?;
+
+    let status = receipt_val
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| PackageError::new("E_PKG_PCC_STATUS", "PCC receipt missing `status`"))?;
+    if status != "verified" {
+        return Err(PackageError::new(
+            "E_PKG_PCC_STATUS",
+            format!("PCC receipt status `{status}` != `verified`"),
+        ));
+    }
+    let verified_flag = receipt_val
+        .get("verified")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| PackageError::new("E_PKG_PCC_STATUS", "PCC receipt missing `verified`"))?;
+    if !verified_flag {
+        return Err(PackageError::new(
+            "E_PKG_PCC_STATUS",
+            "PCC receipt `verified` flag is false",
+        ));
+    }
+
+    let trust_model = receipt_val
+        .get("trust_model")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            PackageError::new("E_PKG_PCC_TRUST_MODEL", "PCC receipt missing `trust_model`")
+        })?;
+    if trust_model != RELEASE_TRUST_MODEL {
+        return Err(PackageError::new(
+            "E_PKG_PCC_TRUST_MODEL",
+            format!(
+                "PCC receipt trust_model `{trust_model}` != required `{RELEASE_TRUST_MODEL}`"
+            ),
+        ));
+    }
+
+    let receipt_schema = receipt_val
+        .get("schema")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            PackageError::new("E_PKG_PCC_SCHEMA", "PCC receipt missing `schema`")
+        })?
+        .to_string();
+
+    let receipt_fn = receipt_val
+        .get("fn_name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            PackageError::new("E_PKG_PCC_FN_MISMATCH", "PCC receipt missing `fn_name`")
+        })?;
+    if receipt_fn != fn_name {
+        return Err(PackageError::new(
+            "E_PKG_PCC_FN_MISMATCH",
+            format!("PCC receipt fn_name `{receipt_fn}` != packaged fn_name `{fn_name}`"),
+        ));
+    }
+
+    let ind = receipt_val
+        .get("independent_kernel_recheck")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            PackageError::new(
+                "E_PKG_PCC_KERNEL_FAILED",
+                "PCC receipt missing `independent_kernel_recheck`",
+            )
+        })?;
+    if ind.get("nanoda_passed").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(PackageError::new(
+            "E_PKG_PCC_KERNEL_FAILED",
+            "PCC receipt independent_kernel_recheck.nanoda_passed != true",
+        ));
+    }
+    let ind_stack = ind
+        .get("nanoda_stack_size_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            PackageError::new(
+                "E_PKG_PCC_STACK_LIMIT",
+                "PCC receipt missing independent_kernel_recheck.nanoda_stack_size_bytes",
+            )
+        })?;
+    if ind_stack != RELEASE_NANODA_STACK_BYTES {
+        return Err(PackageError::new(
+            "E_PKG_PCC_STACK_LIMIT",
+            format!(
+                "PCC receipt nanoda_stack_size_bytes ({ind_stack}) != required ({RELEASE_NANODA_STACK_BYTES})"
+            ),
+        ));
+    }
+    if ind
+        .get("leanchecker_paranoid_passed")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        return Err(PackageError::new(
+            "E_PKG_PCC_KERNEL_FAILED",
+            "PCC receipt independent_kernel_recheck.leanchecker_paranoid_passed != true",
+        ));
+    }
+    if let Some(cr_val) = ind.get("con_ron_passed") {
+        if cr_val.as_bool() != Some(true) {
+            return Err(PackageError::new(
+                "E_PKG_PCC_KERNEL_FAILED",
+                "PCC receipt independent_kernel_recheck.con_ron_passed != true",
+            ));
+        }
+    }
+
+    let receipt_ssa = receipt_val
+        .get("ssa_blake3")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            PackageError::new("E_PKG_PCC_DIGEST_MISMATCH", "PCC receipt missing `ssa_blake3`")
+        })?;
+    if receipt_ssa != ssa_blake3 {
+        return Err(PackageError::new(
+            "E_PKG_PCC_DIGEST_MISMATCH",
+            format!(
+                "PCC receipt ssa_blake3 `{receipt_ssa}` != compiled canonical_ssa_blake3 `{ssa_blake3}`"
+            ),
+        ));
+    }
+
+    let stmt_blake3 = validate_hex_64(
+        receipt_val
+            .get("stmt_blake3")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                PackageError::new("E_PKG_PCC_DIGEST_MISMATCH", "PCC receipt missing `stmt_blake3`")
+            })?,
+        "stmt_blake3",
+    )?;
+    let semantics_blake3 = validate_hex_64(
+        receipt_val
+            .get("semantics_blake3")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                PackageError::new(
+                    "E_PKG_PCC_DIGEST_MISMATCH",
+                    "PCC receipt missing `semantics_blake3`",
+                )
+            })?,
+        "semantics_blake3",
+    )?;
+
+    let release_receipt_val = receipt_val
+        .get("release_receipt")
+        .cloned()
+        .ok_or_else(|| {
+            PackageError::new(
+                "E_PKG_MISSING_RELEASE_RECEIPT",
+                "PCC receipt missing embedded v2 triple-kernel `release_receipt`",
+            )
+        })?;
+    let untrusted_release: UntrustedReceipt = serde_json::from_value(release_receipt_val.clone())
+        .map_err(|e| {
+        PackageError::new(
+            "E_PKG_PCC_RECEIPT_INVALID",
+            format!("failed parsing embedded `release_receipt` as UntrustedReceipt: {e}"),
+        )
+    })?;
+
+    let actual_so_blake3 = blake3::hash(so_bytes).to_hex().to_string();
+    let actual_sym_raw_b3 = *blake3::hash(symbol_bytes).as_bytes();
+    let actual_sym_raw_hex = blake3::Hash::from_bytes(actual_sym_raw_b3)
+        .to_hex()
+        .to_string();
+    let actual_pcc_text_hex = hash_pcc_text_bytes(symbol_bytes);
+    let actual_alloc_b3 = *blake3::hash(alloc_map_bytes).as_bytes();
+    let actual_alloc_hex = blake3::Hash::from_bytes(actual_alloc_b3)
+        .to_hex()
+        .to_string();
+
+    if let Some(elf_b3_str) = receipt_val
+        .get("elf_blake3")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if elf_b3_str != actual_so_blake3 {
+            return Err(PackageError::new(
+                "E_PKG_PCC_DIGEST_MISMATCH",
+                format!(
+                    "PCC receipt elf_blake3 `{elf_b3_str}` != packaged .so blake3 `{actual_so_blake3}`"
+                ),
+            ));
+        }
+    }
+
+    let ssa_b3 = decode_hex_32(ssa_blake3, "ssa_blake3")?;
+    let stmt_b3 = decode_hex_32(&stmt_blake3, "stmt_blake3")?;
+    let source_closure_b3 =
+        decode_hex_32(&untrusted_release.source_closure_blake3, "source_closure_blake3")?;
+
+    let expected_claim_id = match untrusted_release.subject_kind.as_str() {
+        "store_world_regalloc" => {
+            let rec_raw = receipt_val
+                .get("raw_text_blake3")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    PackageError::new(
+                        "E_PKG_PCC_DIGEST_MISMATCH",
+                        "regalloc PCC receipt missing `raw_text_blake3`",
+                    )
+                })?;
+            if rec_raw != actual_sym_raw_hex {
+                return Err(PackageError::new(
+                    "E_PKG_PCC_DIGEST_MISMATCH",
+                    format!(
+                        "PCC receipt raw_text_blake3 `{rec_raw}` != .so symbol blake3 `{actual_sym_raw_hex}`"
+                    ),
+                ));
+            }
+            let rec_text = receipt_val
+                .get("elf_text_blake3")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    PackageError::new(
+                        "E_PKG_PCC_DIGEST_MISMATCH",
+                        "regalloc PCC receipt missing `elf_text_blake3`",
+                    )
+                })?;
+            if rec_text != actual_pcc_text_hex {
+                return Err(PackageError::new(
+                    "E_PKG_PCC_DIGEST_MISMATCH",
+                    format!(
+                        "PCC receipt elf_text_blake3 `{rec_text}` != .so pcc text_blake3 `{actual_pcc_text_hex}`"
+                    ),
+                ));
+            }
+            let rec_alloc = receipt_val
+                .get("alloc_map_blake3")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    PackageError::new(
+                        "E_PKG_PCC_DIGEST_MISMATCH",
+                        "regalloc PCC receipt missing `alloc_map_blake3`",
+                    )
+                })?;
+            if rec_alloc != actual_alloc_hex {
+                return Err(PackageError::new(
+                    "E_PKG_PCC_DIGEST_MISMATCH",
+                    format!(
+                        "PCC receipt alloc_map_blake3 `{rec_alloc}` != packaged alloc_map blake3 `{actual_alloc_hex}`"
+                    ),
+                ));
+            }
+            if untrusted_release.source_closure_blake3
+                != PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC
+            {
+                return Err(PackageError::new(
+                    "E_PKG_PCC_SOURCE_CLOSURE",
+                    format!(
+                        "regalloc release_receipt source_closure_blake3 `{}` != compiled-in pin `{PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC}`",
+                        untrusted_release.source_closure_blake3
+                    ),
+                ));
+            }
+            Subject::StoreWorldRegalloc {
+                fn_name: fn_name.to_string(),
+                ssa_blake3: ssa_b3,
+                alloc_map_blake3: actual_alloc_b3,
+                elf_text_blake3: actual_sym_raw_b3,
+                stmt_blake3: stmt_b3,
+            }
+            .claim_id(&source_closure_b3)
+        }
+        "store_world" => {
+            let rec_elf = receipt_val
+                .get("elf_blake3")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    PackageError::new(
+                        "E_PKG_PCC_DIGEST_MISMATCH",
+                        "store_world PCC receipt missing `elf_blake3`",
+                    )
+                })?;
+            if rec_elf != actual_so_blake3 {
+                return Err(PackageError::new(
+                    "E_PKG_PCC_DIGEST_MISMATCH",
+                    format!(
+                        "PCC receipt elf_blake3 `{rec_elf}` != packaged .so blake3 `{actual_so_blake3}`"
+                    ),
+                ));
+            }
+            let rec_raw = receipt_val
+                .get("raw_linked_text_blake3")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    PackageError::new(
+                        "E_PKG_PCC_DIGEST_MISMATCH",
+                        "store_world PCC receipt missing `raw_linked_text_blake3`",
+                    )
+                })?;
+            if rec_raw != actual_sym_raw_hex {
+                return Err(PackageError::new(
+                    "E_PKG_PCC_DIGEST_MISMATCH",
+                    format!(
+                        "PCC receipt raw_linked_text_blake3 `{rec_raw}` != .so symbol blake3 `{actual_sym_raw_hex}`"
+                    ),
+                ));
+            }
+            let rec_text = receipt_val
+                .get("linked_text_blake3")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    PackageError::new(
+                        "E_PKG_PCC_DIGEST_MISMATCH",
+                        "store_world PCC receipt missing `linked_text_blake3`",
+                    )
+                })?;
+            if rec_text != actual_pcc_text_hex {
+                return Err(PackageError::new(
+                    "E_PKG_PCC_DIGEST_MISMATCH",
+                    format!(
+                        "PCC receipt linked_text_blake3 `{rec_text}` != .so pcc text_blake3 `{actual_pcc_text_hex}`"
+                    ),
+                ));
+            }
+            if untrusted_release.source_closure_blake3 != PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD
+            {
+                return Err(PackageError::new(
+                    "E_PKG_PCC_SOURCE_CLOSURE",
+                    format!(
+                        "store_world release_receipt source_closure_blake3 `{}` != compiled-in pin `{PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD}`",
+                        untrusted_release.source_closure_blake3
+                    ),
+                ));
+            }
+            Subject::StoreWorld {
+                fn_name: fn_name.to_string(),
+                ssa_blake3: ssa_b3,
+                elf_text_blake3: actual_sym_raw_b3,
+                stmt_blake3: stmt_b3,
+            }
+            .claim_id(&source_closure_b3)
+        }
+        other => {
+            return Err(PackageError::new(
+                "E_PKG_PCC_UNSUPPORTED_SUBJECT",
+                format!("unsupported PCC release_receipt subject_kind `{other}`"),
+            ));
+        }
+    };
+
+    let policy = ReleasePolicy::pinned_435();
+    let validated = untrusted_release
+        .revalidate_against(&policy, actual_sym_raw_b3, expected_claim_id)
+        .map_err(|denial| {
+            PackageError::new(
+                "E_PKG_PCC_RECEIPT_INVALID",
+                format!("noble-pcc ReleaseReceipt revalidation failed: {denial}"),
+            )
+        })?;
+
+    if let Some(top_rb3) = receipt_val
+        .get("release_receipt_blake3")
+        .and_then(serde_json::Value::as_str)
+    {
+        if top_rb3 != validated.receipt_blake3() {
+            return Err(PackageError::new(
+                "E_PKG_PCC_DIGEST_MISMATCH",
+                format!(
+                    "PCC receipt top-level release_receipt_blake3 `{top_rb3}` != validated `{}`",
+                    validated.receipt_blake3()
+                ),
+            ));
+        }
+    }
+
+    // Optional SP 800-208 LMS-signed offline release receipt envelope verification.
+    let (
+        lms_envelope_filename_out,
+        lms_envelope_blake3_out,
+        lms_pubkey_hex_out,
+        lms_leaf_index_q_out,
+        lms_envelope_val_out,
+    ) = if let Some(lms_raw) = lms_envelope_raw {
+        let fname = lms_envelope_filename.ok_or_else(|| {
+            PackageError::new(
+                "E_PKG_LMS_INVALID",
+                "missing lms_envelope_filename for provided LMS envelope",
+            )
+        })?;
+        validate_safe_filename(fname, "lms_envelope_filename")?;
+        let pub_hex = lms_pubkey_hex.ok_or_else(|| {
+            PackageError::new(
+                "E_PKG_LMS_MISSING_PUBKEY",
+                "--lms-envelope requires --lms-pubkey-hex <112-hex>",
+            )
+        })?;
+        let pubkey = LmsPublicKey::from_hex(pub_hex).map_err(|e| {
+            PackageError::new("E_PKG_LMS_INVALID", format!("invalid LMS public key: {e}"))
+        })?;
+        let lms_val: serde_json::Value = serde_json::from_slice(lms_raw).map_err(|e| {
+            PackageError::new("E_PKG_LMS_INVALID", format!("invalid LMS envelope JSON: {e}"))
+        })?;
+        let envelope: UntrustedLmsSignedReceiptEnvelope =
+            serde_json::from_value(lms_val.clone()).map_err(|e| {
+                PackageError::new(
+                    "E_PKG_LMS_INVALID",
+                    format!("invalid UntrustedLmsSignedReceiptEnvelope: {e}"),
+                )
+            })?;
+        let verified_lms = verify_lms_signed_release_receipt(
+            &envelope,
+            &pubkey,
+            &policy,
+            actual_sym_raw_b3,
+            expected_claim_id,
+        )
+        .map_err(|denial| {
+            PackageError::new(
+                "E_PKG_LMS_INVALID",
+                format!("LMS-signed release receipt verification failed: {denial}"),
+            )
+        })?;
+        if verified_lms.receipt_blake3() != validated.receipt_blake3() {
+            return Err(PackageError::new(
+                "E_PKG_LMS_RECEIPT_MISMATCH",
+                format!(
+                    "LMS envelope receipt_blake3 `{}` != PCC receipt `{}`",
+                    verified_lms.receipt_blake3(),
+                    validated.receipt_blake3()
+                ),
+            ));
+        }
+        (
+            Some(fname.to_string()),
+            Some(blake3::hash(lms_raw).to_hex().to_string()),
+            Some(pubkey.to_hex()),
+            Some(verified_lms.lms_signature().leaf_index_q()),
+            Some(lms_val),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
+
+    let impl_cert_blake3 = compute_impl_cert_blake3(
+        abi_id,
+        &actual_so_blake3,
+        &actual_sym_raw_hex,
+        ssa_blake3,
+        merkle_v2_blake3,
+        validated.receipt_blake3(),
+    );
+
+    let wire = BoundaryPccAdmissionWire {
+        receipt_schema,
+        subject_kind: validated.subject_kind().to_string(),
+        trust_model: validated.trust_model().to_string(),
+        nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+        stmt_blake3,
+        semantics_blake3,
+        pcc_receipt_filename: pcc_receipt_filename.to_string(),
+        pcc_receipt_blake3,
+        release_receipt_blake3: validated.receipt_blake3().to_string(),
+        release_receipt: release_receipt_val,
+        lms_envelope_filename: lms_envelope_filename_out,
+        lms_envelope_blake3: lms_envelope_blake3_out,
+        lms_pubkey_hex: lms_pubkey_hex_out,
+        lms_leaf_index_q: lms_leaf_index_q_out,
+        lms_envelope: lms_envelope_val_out,
+    };
+
+    Ok(VerifiedPccAdmission {
+        wire,
+        impl_cert_blake3,
+        claim_id_hex: validated.claim_id_hex(),
+    })
+}
+
 /// Render a drop-in C header with exact System V AMD64 signature & ABI bounds.
 pub fn render_boundary_c_header(
     art: &RegallocStoreWorldArtifact,
     dossier: &DossierIdentity,
 ) -> String {
+    render_boundary_c_header_with_admission(
+        &art.fn_name,
+        &art.ssa_blake3,
+        art.static_stack_bound_bytes,
+        art.text_len,
+        dossier,
+        UNVERIFIED_BUILD_ARTIFACT_STATUS,
+        None,
+    )
+}
+
+fn render_boundary_c_header_with_admission(
+    fn_name: &str,
+    ssa_blake3: &str,
+    static_stack_bound_bytes: usize,
+    text_len: usize,
+    dossier: &DossierIdentity,
+    admission_status: &str,
+    impl_cert_blake3: Option<&str>,
+) -> String {
     let guard = format!(
         "NOBLE_BOUNDARY_{}_H",
-        art.fn_name
+        fn_name
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
             .collect::<String>()
     );
+    let cert_line = match impl_cert_blake3 {
+        Some(cert) => format!(
+            " *   impl_cert:      {cert}\n *   (Certified via noble-pcc triple-kernel ReleaseReceipt.)\n"
+        ),
+        None => " *   (Requires independent noble-pcc certification before production admission.)\n"
+            .to_string(),
+    };
     format!(
         "/* Auto-generated by noble-package ({BOUNDARY_PACKAGE_SCHEMA})\n\
-         * Admission status: {UNVERIFIED_BUILD_ARTIFACT_STATUS}\n\
-         *   (Requires independent noble-pcc certification before production admission.)\n\
+         * Admission status: {admission_status}\n\
+         {cert_line}\
          *\n\
          * 4-Layer Behavioral Identity:\n\
          *   spec_id:        {spec_id}\n\
@@ -538,13 +1287,13 @@ pub fn render_boundary_c_header(
          extern \"C\" {{\n\
          #endif\n\
          \n\
-         #define NOBLE_BOUNDARY_REQ_BUF_BYTES     4096u\n\
-         #define NOBLE_BOUNDARY_POLICY_BUF_BYTES  128u\n\
+         #define NOBLE_BOUNDARY_REQ_BUF_BYTES     {req_bytes}u\n\
+         #define NOBLE_BOUNDARY_POLICY_BUF_BYTES  {policy_bytes}u\n\
          #define NOBLE_BOUNDARY_STACK_BOUND_BYTES {stack_bytes}u\n\
          #define NOBLE_BOUNDARY_TEXT_BYTES        {text_bytes}u\n\
          \n\
          /* System V AMD64 4-arg StoreWorld ABI (rdi, rsi, rdx, rcx -> rax).\n\
-          * Caller MUST supply 4096 B readable `req` and 128 B writable `policy` buffers.\n\
+          * Caller MUST supply {req_bytes} B readable `req` and {policy_bytes} B writable `policy` buffers.\n\
           * `req` is never mutated by the gatekeeper; audit results are written to `policy[96..128)`.\n\
           */\n\
          int64_t {fn_name}(\n\
@@ -563,18 +1312,37 @@ pub fn render_boundary_c_header(
         contract_id = dossier.contract_id,
         abi_id = dossier.abi_id,
         dossier_blake3 = dossier.dossier_blake3,
-        ssa_blake3 = art.ssa_blake3,
-        stack_bytes = art.static_stack_bound_bytes,
-        text_bytes = art.text_len,
-        fn_name = art.fn_name,
+        ssa_blake3 = ssa_blake3,
+        req_bytes = dossier.req_buffer_bytes,
+        policy_bytes = dossier.policy_buffer_bytes,
+        stack_bytes = static_stack_bound_bytes,
+        text_bytes = text_len,
+        fn_name = fn_name,
     )
 }
 
-/// Compile a StoreWorld `.nssa` file and package it into a drop-in `.so` bundle directory.
+/// Compile a StoreWorld `.nssa` file and package it into a drop-in `.so` bundle directory
+/// (honest `"unverified-build-artifact"` when no PCC receipt is supplied).
 pub fn build_boundary_package(
     ssa_path: &Path,
     dossier_path: &Path,
     out_dir: &Path,
+) -> Result<BoundaryPackageBuildReport, PackageError> {
+    build_boundary_package_with_admission(ssa_path, dossier_path, out_dir, None)
+}
+
+/// Compile (or package a pre-certified `.so`) for a StoreWorld `.nssa` file into a drop-in
+/// `boundary-package/v1` bundle directory.
+///
+/// Emits `"admission_status": "triple-kernel-admitted"` ONLY when `admission` supplies a genuine,
+/// digest-verified `noble-pcc` triple-kernel receipt matching the exact packaged `.so`, symbol
+/// text, canonical `.nssa` digest, `RELEASE_TRUST_MODEL`, `nanoda_stack_size_bytes == 8_388_608`,
+/// and optional LMS envelope. Otherwise emits honest `"unverified-build-artifact"`.
+pub fn build_boundary_package_with_admission(
+    ssa_path: &Path,
+    dossier_path: &Path,
+    out_dir: &Path,
+    admission: Option<BoundaryAdmissionInputs<'_>>,
 ) -> Result<BoundaryPackageBuildReport, PackageError> {
     let ssa_src = fs::read_to_string(ssa_path).map_err(|e| {
         PackageError::new(
@@ -584,12 +1352,52 @@ pub fn build_boundary_package(
     })?;
     let dossier = parse_dossier_identity(dossier_path)?;
 
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let parsed_sw = parse_store_world_ssa(&ssa_src, &reg).map_err(|e| {
+        PackageError::new(
+            "E_PKG_SSA_PARSE",
+            format!("failed parsing StoreWorld `.nssa`: {e}"),
+        )
+    })?;
+    let merkle_node = hash_store_world_as_merkle_v2(&parsed_sw).map_err(|e| {
+        PackageError::new(
+            "E_PKG_MERKLE",
+            format!("failed computing StoreWorld Merkle v2 digest: {e}"),
+        )
+    })?;
+    let merkle_v2_blake3 = merkle_node.merkle_blake3.as_str().to_string();
+
     let art = compile_store_world_ssa_regalloc(&ssa_src, None).map_err(|e| {
         PackageError::new(
             "E_PKG_COMPILE",
             format!("failed compiling StoreWorld `.nssa`: {e}"),
         )
     })?;
+
+    let (so_bytes, static_stack_bound_bytes, frame_bytes, saved_callee_regs, check_exact_regalloc) =
+        if let Some(prebuilt_path) = admission.as_ref().and_then(|a| a.prebuilt_so_path) {
+            let bytes = fs::read(prebuilt_path).map_err(|e| {
+                PackageError::new(
+                    "E_PKG_SO_IO",
+                    format!("failed reading prebuilt `.so` `{}`: {e}", prebuilt_path.display()),
+                )
+            })?;
+            (
+                bytes,
+                parsed_sw.static_stack_bound_bytes(),
+                parsed_sw.frame_bytes(),
+                vec!["rbx".to_string()],
+                false,
+            )
+        } else {
+            (
+                art.elf_bytes.clone(),
+                art.static_stack_bound_bytes,
+                art.frame_bytes,
+                art.saved_callee_regs.clone(),
+                true,
+            )
+        };
 
     if let Some(expected_sym) = dossier.entry_symbol.as_deref() {
         if expected_sym != art.fn_name {
@@ -602,37 +1410,37 @@ pub fn build_boundary_package(
             ));
         }
     }
+
+    // Self-check the `.so` via strict loader-view ELF64 audit before writing.
+    let (elf_security, symbol_vaddr, extracted_text) =
+        inspect_elf64_so_security(&so_bytes, &art.fn_name)?;
+    if check_exact_regalloc && extracted_text != art.text_bytes {
+        return Err(PackageError::new(
+            "E_PKG_SYMBOL_BYTES_MISMATCH",
+            "extracted loader-view symbol bytes differ from compiled text_bytes",
+        ));
+    }
+
     if let Some(max_stack) = dossier.max_stack_bytes {
-        if art.static_stack_bound_bytes > max_stack {
+        if static_stack_bound_bytes > max_stack {
             return Err(PackageError::new(
                 "E_PKG_STACK_BOUND",
                 format!(
-                    "compiled static_stack_bound_bytes ({}) exceeds dossier ABI max_stack_bytes ({max_stack})",
-                    art.static_stack_bound_bytes
+                    "compiled static_stack_bound_bytes ({static_stack_bound_bytes}) exceeds dossier ABI max_stack_bytes ({max_stack})"
                 ),
             ));
         }
     }
     if let Some(max_text) = dossier.max_text_bytes {
-        if art.text_len > max_text {
+        if extracted_text.len() > max_text {
             return Err(PackageError::new(
                 "E_PKG_TEXT_BOUND",
                 format!(
                     "compiled text_len ({}) exceeds dossier ABI max_text_bytes ({max_text})",
-                    art.text_len
+                    extracted_text.len()
                 ),
             ));
         }
-    }
-
-    // Self-check the emitted `.so` via strict loader-view ELF64 audit before writing.
-    let (elf_security, symbol_vaddr, extracted_text) =
-        inspect_elf64_so_security(&art.elf_bytes, &art.fn_name)?;
-    if extracted_text != art.text_bytes {
-        return Err(PackageError::new(
-            "E_PKG_SYMBOL_BYTES_MISMATCH",
-            "extracted loader-view symbol bytes differ from compiled text_bytes",
-        ));
     }
 
     let so_filename = format!("{}.so", art.fn_name);
@@ -642,7 +1450,6 @@ pub fn build_boundary_package(
     validate_safe_filename(&header_filename, "header_filename")?;
     validate_safe_filename(&alloc_map_filename, "alloc_map_filename")?;
 
-    let header_text = render_boundary_c_header(&art, &dossier);
     let alloc_map_json = serde_json::to_string_pretty(&art.alloc_map).map_err(|e| {
         PackageError::new(
             "E_PKG_ALLOC_MAP_SER",
@@ -650,15 +1457,84 @@ pub fn build_boundary_package(
         )
     })? + "\n";
 
-    let so_blake3 = blake3::hash(&art.elf_bytes).to_hex().to_string();
+    // Strictly verify PCC triple-kernel receipt (+ optional LMS envelope) if supplied.
+    let mut pcc_receipt_bytes_opt: Option<Vec<u8>> = None;
+    let mut lms_envelope_bytes_opt: Option<Vec<u8>> = None;
+    let verified_admission: Option<VerifiedPccAdmission> = if let Some(adm) = admission {
+        let pcc_raw = fs::read(adm.pcc_receipt_path).map_err(|e| {
+            PackageError::new(
+                "E_PKG_PCC_RECEIPT_IO",
+                format!(
+                    "failed reading PCC receipt `{}`: {e}",
+                    adm.pcc_receipt_path.display()
+                ),
+            )
+        })?;
+        let lms_raw = match adm.lms_envelope_path {
+            Some(p) => Some(fs::read(p).map_err(|e| {
+                PackageError::new(
+                    "E_PKG_LMS_IO",
+                    format!("failed reading LMS envelope `{}`: {e}", p.display()),
+                )
+            })?),
+            None => None,
+        };
+        let verified = verify_pcc_receipt_for_package(PccReceiptBindingInputs {
+            fn_name: &art.fn_name,
+            abi_id: &dossier.abi_id,
+            ssa_blake3: &art.ssa_blake3,
+            merkle_v2_blake3: &merkle_v2_blake3,
+            so_bytes: &so_bytes,
+            symbol_bytes: &extracted_text,
+            alloc_map_bytes: alloc_map_json.as_bytes(),
+            pcc_receipt_raw: &pcc_raw,
+            pcc_receipt_filename: "pcc-receipt.json",
+            lms_envelope_raw: lms_raw.as_deref(),
+            lms_envelope_filename: lms_raw.as_ref().map(|_| "lms-envelope.json"),
+            lms_pubkey_hex: adm.lms_pubkey_hex,
+        })?;
+        pcc_receipt_bytes_opt = Some(pcc_raw);
+        lms_envelope_bytes_opt = lms_raw;
+        Some(verified)
+    } else {
+        None
+    };
+
+    let (admission_status, trust_role, impl_cert_blake3, pcc_admission_wire) =
+        match verified_admission.as_ref() {
+            Some(v) => (
+                TRIPLE_KERNEL_ADMITTED_STATUS.to_string(),
+                "triple_kernel_pcc_admitted_boundary_artifact".to_string(),
+                Some(v.impl_cert_blake3().to_string()),
+                Some(v.wire().clone()),
+            ),
+            None => (
+                UNVERIFIED_BUILD_ARTIFACT_STATUS.to_string(),
+                "untrusted_build_artifact_requires_noble_pcc_certification".to_string(),
+                None,
+                None,
+            ),
+        };
+
+    let header_text = render_boundary_c_header_with_admission(
+        &art.fn_name,
+        &art.ssa_blake3,
+        static_stack_bound_bytes,
+        extracted_text.len(),
+        &dossier,
+        &admission_status,
+        impl_cert_blake3.as_deref(),
+    );
+
+    let so_blake3 = blake3::hash(&so_bytes).to_hex().to_string();
     let symbol_text_blake3 = blake3::hash(&extracted_text).to_hex().to_string();
     let alloc_map_blake3 = blake3::hash(alloc_map_json.as_bytes()).to_hex().to_string();
     let header_blake3 = blake3::hash(header_text.as_bytes()).to_hex().to_string();
 
     let payload = BoundaryManifestPayload {
         schema: BOUNDARY_PACKAGE_SCHEMA.to_string(),
-        admission_status: UNVERIFIED_BUILD_ARTIFACT_STATUS.to_string(),
-        trust_role: "untrusted_build_artifact_requires_noble_pcc_certification".to_string(),
+        admission_status: admission_status.clone(),
+        trust_role,
         fn_name: art.fn_name.clone(),
         so_filename: so_filename.clone(),
         header_filename: header_filename.clone(),
@@ -668,24 +1544,34 @@ pub fn build_boundary_package(
         abi_id: dossier.abi_id.clone(),
         dossier_blake3: dossier.dossier_blake3.clone(),
         ssa_blake3: art.ssa_blake3.clone(),
+        merkle_v2_blake3: Some(merkle_v2_blake3.clone()),
         so_blake3: so_blake3.clone(),
-        so_size_bytes: art.elf_bytes.len(),
+        so_size_bytes: so_bytes.len(),
         symbol_vaddr,
         symbol_text_len: extracted_text.len(),
         symbol_text_blake3: symbol_text_blake3.clone(),
         alloc_map_blake3,
         header_blake3,
-        static_stack_bound_bytes: art.static_stack_bound_bytes,
-        frame_bytes: art.frame_bytes,
-        saved_callee_regs: art.saved_callee_regs.clone(),
+        static_stack_bound_bytes,
+        frame_bytes,
+        saved_callee_regs,
         elf_security,
+        impl_cert_blake3: impl_cert_blake3.clone(),
+        pcc_admission: pcc_admission_wire,
     };
 
     let (payload_blake3, keyed_mac_blake3) = compute_manifest_digests(&payload)?;
+    let mut export_aliases = BTreeMap::new();
+    let alias_target = impl_cert_blake3
+        .clone()
+        .unwrap_or_else(|| merkle_v2_blake3.clone());
+    export_aliases.insert(art.fn_name.clone(), alias_target);
+
     let envelope = BoundaryManifestEnvelope {
         payload,
         payload_blake3: payload_blake3.clone(),
         keyed_mac_blake3: keyed_mac_blake3.clone(),
+        export_aliases: export_aliases.clone(),
     };
     let manifest_json = serde_json::to_string_pretty(&envelope).map_err(|e| {
         PackageError::new(
@@ -706,7 +1592,7 @@ pub fn build_boundary_package(
     let alloc_map_path = out_dir.join(&alloc_map_filename);
     let manifest_path = out_dir.join("boundary-manifest.json");
 
-    fs::write(&so_path, &art.elf_bytes).map_err(|e| {
+    fs::write(&so_path, &so_bytes).map_err(|e| {
         PackageError::new("E_PKG_OUT_IO", format!("failed writing `{}`: {e}", so_path.display()))
     })?;
     fs::write(&header_path, header_text.as_bytes()).map_err(|e| {
@@ -721,6 +1607,16 @@ pub fn build_boundary_package(
             format!("failed writing `{}`: {e}", alloc_map_path.display()),
         )
     })?;
+    if let Some(pcc_bytes) = pcc_receipt_bytes_opt {
+        fs::write(out_dir.join("pcc-receipt.json"), &pcc_bytes).map_err(|e| {
+            PackageError::new("E_PKG_OUT_IO", format!("failed writing pcc-receipt.json: {e}"))
+        })?;
+    }
+    if let Some(lms_bytes) = lms_envelope_bytes_opt {
+        fs::write(out_dir.join("lms-envelope.json"), &lms_bytes).map_err(|e| {
+            PackageError::new("E_PKG_OUT_IO", format!("failed writing lms-envelope.json: {e}"))
+        })?;
+    }
     fs::write(&manifest_path, manifest_json.as_bytes()).map_err(|e| {
         PackageError::new(
             "E_PKG_OUT_IO",
@@ -730,7 +1626,7 @@ pub fn build_boundary_package(
 
     Ok(BoundaryPackageBuildReport {
         status: "ok".to_string(),
-        admission_status: UNVERIFIED_BUILD_ARTIFACT_STATUS.to_string(),
+        admission_status,
         fn_name: art.fn_name,
         out_dir: out_dir.display().to_string(),
         so_path: so_path.display().to_string(),
@@ -742,19 +1638,27 @@ pub fn build_boundary_package(
         abi_id: dossier.abi_id,
         dossier_blake3: dossier.dossier_blake3,
         ssa_blake3: art.ssa_blake3,
+        merkle_v2_blake3,
         so_blake3,
         symbol_text_len: extracted_text.len(),
         symbol_text_blake3,
-        static_stack_bound_bytes: art.static_stack_bound_bytes,
+        static_stack_bound_bytes,
         payload_blake3,
         keyed_mac_blake3,
+        impl_cert_blake3,
+        release_receipt_blake3: verified_admission
+            .as_ref()
+            .map(|v| v.release_receipt_blake3().to_string()),
+        export_aliases,
     })
 }
 
 /// Fail-closed verification of a `boundary-package/v1` bundle directory.
 /// Verifies manifest integrity (canonical BLAKE3 + keyed MAC), honest `admission_status`,
 /// exact ELF64 loader-view symbol extraction, `PT_LOAD` W^X, zero `DT_NEEDED`/`DT_INIT`/
-/// `DT_FINI`/`DT_TEXTREL`, and exact BLAKE3 match for `.so`, symbol bytes, header, and alloc_map.
+/// `DT_FINI`/`DT_TEXTREL`, exact BLAKE3 match for `.so`, symbol bytes, header, and alloc_map,
+/// AND — when `"triple-kernel-admitted"` — full fail-closed `noble-pcc` triple-kernel
+/// `ReleaseReceipt` + optional LMS envelope revalidation!
 pub fn verify_boundary_manifest(bundle_dir: &Path) -> Result<BoundaryManifestVerifyReport, PackageError> {
     let manifest_path: PathBuf = bundle_dir.join("boundary-manifest.json");
     let raw_manifest = fs::read_to_string(&manifest_path).map_err(|e| {
@@ -779,15 +1683,27 @@ pub fn verify_boundary_manifest(bundle_dir: &Path) -> Result<BoundaryManifestVer
             ),
         ));
     }
-    if env.payload.admission_status != UNVERIFIED_BUILD_ARTIFACT_STATUS {
-        return Err(PackageError::new(
-            "E_PKG_FORGED_ADMISSION_STATUS",
-            format!(
-                "manifest admission_status `{}` is forbidden for boundary-package/v1 (must be `{UNVERIFIED_BUILD_ARTIFACT_STATUS}` until certified by noble-pcc)",
-                env.payload.admission_status
-            ),
-        ));
-    }
+
+    let is_admitted = match env.payload.admission_status.as_str() {
+        UNVERIFIED_BUILD_ARTIFACT_STATUS => {
+            if env.payload.pcc_admission.is_some() || env.payload.impl_cert_blake3.is_some() {
+                return Err(PackageError::new(
+                    "E_PKG_FORGED_ADMISSION_STATUS",
+                    "unverified-build-artifact manifest must not carry pcc_admission or impl_cert_blake3",
+                ));
+            }
+            false
+        }
+        TRIPLE_KERNEL_ADMITTED_STATUS => true,
+        other => {
+            return Err(PackageError::new(
+                "E_PKG_FORGED_ADMISSION_STATUS",
+                format!(
+                    "manifest admission_status `{other}` is forbidden for boundary-package/v1 (must be `{UNVERIFIED_BUILD_ARTIFACT_STATUS}` or `{TRIPLE_KERNEL_ADMITTED_STATUS}`)"
+                ),
+            ));
+        }
+    };
 
     // Validate all digest formats and safe filenames before touching disk.
     let _ = validate_hex_64(&env.payload.spec_id, "spec_id")?;
@@ -795,6 +1711,9 @@ pub fn verify_boundary_manifest(bundle_dir: &Path) -> Result<BoundaryManifestVer
     let _ = validate_hex_64(&env.payload.abi_id, "abi_id")?;
     let _ = validate_hex_64(&env.payload.dossier_blake3, "dossier_blake3")?;
     let _ = validate_hex_64(&env.payload.ssa_blake3, "ssa_blake3")?;
+    if let Some(ref m2) = env.payload.merkle_v2_blake3 {
+        let _ = validate_hex_64(m2, "merkle_v2_blake3")?;
+    }
     let _ = validate_hex_64(&env.payload.so_blake3, "so_blake3")?;
     let _ = validate_hex_64(&env.payload.symbol_text_blake3, "symbol_text_blake3")?;
     let _ = validate_hex_64(&env.payload.alloc_map_blake3, "alloc_map_blake3")?;
@@ -921,6 +1840,119 @@ pub fn verify_boundary_manifest(bundle_dir: &Path) -> Result<BoundaryManifestVer
         ));
     }
 
+    // 4. If `triple-kernel-admitted`, strictly re-verify bundled PCC receipt (+ optional LMS)
+    let (verified_impl_cert, verified_release_b3) = if is_admitted {
+        let pcc_wire = env.payload.pcc_admission.as_ref().ok_or_else(|| {
+            PackageError::new(
+                "E_PKG_MISSING_PCC_RECEIPT",
+                "triple-kernel-admitted manifest is missing pcc_admission block",
+            )
+        })?;
+        let merkle_v2 = env.payload.merkle_v2_blake3.as_deref().ok_or_else(|| {
+            PackageError::new(
+                "E_PKG_MISSING_MERKLE_V2",
+                "triple-kernel-admitted manifest is missing merkle_v2_blake3",
+            )
+        })?;
+        let recorded_impl_cert = env.payload.impl_cert_blake3.as_deref().ok_or_else(|| {
+            PackageError::new(
+                "E_PKG_MISSING_IMPL_CERT",
+                "triple-kernel-admitted manifest is missing impl_cert_blake3",
+            )
+        })?;
+        validate_safe_filename(&pcc_wire.pcc_receipt_filename, "pcc_receipt_filename")?;
+        let pcc_bytes =
+            fs::read(bundle_dir.join(&pcc_wire.pcc_receipt_filename)).map_err(|e| {
+                PackageError::new(
+                    "E_PKG_PCC_RECEIPT_IO",
+                    format!(
+                        "failed reading bundled PCC receipt `{}`: {e}",
+                        pcc_wire.pcc_receipt_filename
+                    ),
+                )
+            })?;
+        let actual_pcc_file_b3 = blake3::hash(&pcc_bytes).to_hex().to_string();
+        if actual_pcc_file_b3 != pcc_wire.pcc_receipt_blake3 {
+            return Err(PackageError::new(
+                "E_PKG_PCC_RECEIPT_TAMPERED",
+                format!(
+                    "bundled PCC receipt BLAKE3 mismatch (recorded={}, actual={actual_pcc_file_b3})",
+                    pcc_wire.pcc_receipt_blake3
+                ),
+            ));
+        }
+
+        let lms_bytes = match pcc_wire.lms_envelope_filename.as_deref() {
+            Some(fname) => {
+                validate_safe_filename(fname, "lms_envelope_filename")?;
+                let bytes = fs::read(bundle_dir.join(fname)).map_err(|e| {
+                    PackageError::new(
+                        "E_PKG_LMS_IO",
+                        format!("failed reading bundled LMS envelope `{fname}`: {e}"),
+                    )
+                })?;
+                let actual_lms_b3 = blake3::hash(&bytes).to_hex().to_string();
+                if pcc_wire.lms_envelope_blake3.as_deref() != Some(actual_lms_b3.as_str()) {
+                    return Err(PackageError::new(
+                        "E_PKG_LMS_TAMPERED",
+                        "bundled LMS envelope BLAKE3 mismatch",
+                    ));
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
+
+        let verified = verify_pcc_receipt_for_package(PccReceiptBindingInputs {
+            fn_name: &env.payload.fn_name,
+            abi_id: &env.payload.abi_id,
+            ssa_blake3: &env.payload.ssa_blake3,
+            merkle_v2_blake3: merkle_v2,
+            so_bytes: &so_bytes,
+            symbol_bytes: &symbol_bytes,
+            alloc_map_bytes: &alloc_map_bytes,
+            pcc_receipt_raw: &pcc_bytes,
+            pcc_receipt_filename: &pcc_wire.pcc_receipt_filename,
+            lms_envelope_raw: lms_bytes.as_deref(),
+            lms_envelope_filename: pcc_wire.lms_envelope_filename.as_deref(),
+            lms_pubkey_hex: pcc_wire.lms_pubkey_hex.as_deref(),
+        })?;
+
+        if verified.wire() != pcc_wire {
+            return Err(PackageError::new(
+                "E_PKG_PCC_RECEIPT_TAMPERED",
+                "recomputed PCC admission metadata disagrees with manifest pcc_admission block",
+            ));
+        }
+        if verified.impl_cert_blake3() != recorded_impl_cert {
+            return Err(PackageError::new(
+                "E_PKG_IMPL_CERT_MISMATCH",
+                format!(
+                    "manifest impl_cert_blake3 `{recorded_impl_cert}` != recomputed `{}`",
+                    verified.impl_cert_blake3()
+                ),
+            ));
+        }
+        if env.export_aliases.get(&env.payload.fn_name).map(String::as_str)
+            != Some(verified.impl_cert_blake3())
+        {
+            return Err(PackageError::new(
+                "E_PKG_EXPORT_ALIAS_MISMATCH",
+                format!(
+                    "outer export_aliases[`{}`] must bind exact impl_cert_blake3 `{}`",
+                    env.payload.fn_name,
+                    verified.impl_cert_blake3()
+                ),
+            ));
+        }
+        (
+            Some(verified.impl_cert_blake3().to_string()),
+            Some(verified.release_receipt_blake3().to_string()),
+        )
+    } else {
+        (None, None)
+    };
+
     Ok(BoundaryManifestVerifyReport {
         status: "ok".to_string(),
         admission_status: env.payload.admission_status,
@@ -932,6 +1964,9 @@ pub fn verify_boundary_manifest(bundle_dir: &Path) -> Result<BoundaryManifestVer
         payload_blake3: expected_payload_b3,
         keyed_mac_blake3: expected_mac_b3,
         elf_security,
+        impl_cert_blake3: verified_impl_cert,
+        release_receipt_blake3: verified_release_b3,
+        export_aliases: env.export_aliases,
     })
 }
 
@@ -1628,6 +2663,1467 @@ int main(int argc, char **argv) {
         assert!(
             run.status.success(),
             "5,000-call Zen 5 PROT_NONE parity harness failed (text_len={} B, stack={} B):\nstdout: {stdout}\nstderr: {stderr}",
+            report.symbol_text_len,
+            report.static_stack_bound_bytes
+        );
+        assert_eq!(
+            stdout,
+            "CALLS=5000 MISMATCHES=0 CLOBBERS=0 REQ_MUTATIONS=0 HOTSWAPS=1",
+            "unexpected silicon harness output"
+        );
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    fn test_compute_release_receipt_blake3(v: &serde_json::Value) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(noble_pcc::release::receipt::RELEASE_RECEIPT_DIGEST_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        for k in [
+            "schema",
+            "subject_kind",
+            "trust_model",
+            "artifact_blake3",
+            "claim_id",
+            "source_closure_blake3",
+            "base_closure_blake3",
+            "export_blake3",
+            "lean_binary_sha256",
+            "libleanshared_sha256",
+            "leanexport_sha256",
+            "nanoda_sha256",
+            "con_ron_sha256",
+            "leanchecker_paranoid_sha256",
+        ] {
+            let s = v.get(k).and_then(serde_json::Value::as_str).expect(k);
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+            h.update(&[0u8]);
+        }
+        let stack = v["nanoda_stack_size_bytes"].as_u64().expect("stack");
+        let cr_decls = v["con_ron_declarations_checked"].as_u64().expect("cr_decls");
+        let axioms = v["axioms"].as_array().expect("axioms");
+        h.update(&stack.to_le_bytes());
+        h.update(&cr_decls.to_le_bytes());
+        h.update(&(axioms.len() as u64).to_le_bytes());
+        for ax in axioms {
+            let s = ax.as_str().expect("ax");
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+            h.update(&[0u8]);
+        }
+        h.finalize().to_hex().to_string()
+    }
+
+    fn build_valid_regalloc_pcc_receipt_fixture(
+        fn_name: &str,
+        ssa_blake3: &str,
+        so_bytes: &[u8],
+        symbol_bytes: &[u8],
+        alloc_map_bytes: &[u8],
+    ) -> (serde_json::Value, [u8; 32], [u8; 32]) {
+        let policy = ReleasePolicy::pinned_435();
+        let sym_b3 = *blake3::hash(symbol_bytes).as_bytes();
+        let sym_hex = blake3::Hash::from_bytes(sym_b3).to_hex().to_string();
+        let pcc_text_hex = hash_pcc_text_bytes(symbol_bytes);
+        let alloc_b3 = *blake3::hash(alloc_map_bytes).as_bytes();
+        let alloc_hex = blake3::Hash::from_bytes(alloc_b3).to_hex().to_string();
+        let ssa_b3 = decode_hex_32(ssa_blake3, "ssa_blake3").expect("ssa_b3");
+        let stmt_b3 = *blake3::hash(b"test-stmt-binding-v1").as_bytes();
+        let stmt_hex = blake3::Hash::from_bytes(stmt_b3).to_hex().to_string();
+        let src_closure_hex = PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC;
+        let src_closure_b3 = decode_hex_32(src_closure_hex, "src_closure").expect("src_closure");
+        let claim_id = Subject::StoreWorldRegalloc {
+            fn_name: fn_name.to_string(),
+            ssa_blake3: ssa_b3,
+            alloc_map_blake3: alloc_b3,
+            elf_text_blake3: sym_b3,
+            stmt_blake3: stmt_b3,
+        }
+        .claim_id(&src_closure_b3);
+        let claim_hex = blake3::Hash::from_bytes(claim_id).to_hex().to_string();
+        let base_hex = blake3::hash(b"test-base-closure").to_hex().to_string();
+        let export_hex = blake3::hash(b"test-export-ndjson").to_hex().to_string();
+        let sem_hex = blake3::hash(b"test-regalloc-sem").to_hex().to_string();
+
+        let mut release_receipt = serde_json::json!({
+            "schema": noble_pcc::release::RELEASE_RECEIPT_SCHEMA,
+            "subject_kind": "store_world_regalloc",
+            "trust_model": policy.expected_trust_model,
+            "artifact_blake3": sym_hex,
+            "claim_id": claim_hex,
+            "source_closure_blake3": src_closure_hex,
+            "base_closure_blake3": base_hex,
+            "export_blake3": export_hex,
+            "lean_binary_sha256": policy.expected_lean_binary_sha256,
+            "libleanshared_sha256": policy.expected_libleanshared_sha256,
+            "leanexport_sha256": policy.expected_leanexport_sha256,
+            "nanoda_sha256": policy.expected_nanoda_sha256,
+            "nanoda_stack_size_bytes": policy.required_nanoda_stack_size_bytes,
+            "con_ron_sha256": policy.expected_con_ron_sha256,
+            "con_ron_declarations_checked": 128,
+            "leanchecker_paranoid_sha256": policy.expected_leanchecker_paranoid_sha256,
+            "axioms": ["propext", "Quot.sound"],
+            "receipt_blake3": "",
+        });
+        let rb3 = test_compute_release_receipt_blake3(&release_receipt);
+        release_receipt["receipt_blake3"] = serde_json::Value::String(rb3.clone());
+
+        let outer = serde_json::json!({
+            "schema": "noble-pcc-store-world-regalloc-receipt/v1",
+            "status": "verified",
+            "verified": true,
+            "trust_model": RELEASE_TRUST_MODEL,
+            "fn_name": fn_name,
+            "elf_symbol": fn_name,
+            "ssa_blake3": ssa_blake3,
+            "alloc_map_blake3": alloc_hex,
+            "elf_blake3": blake3::hash(so_bytes).to_hex().to_string(),
+            "raw_text_blake3": sym_hex,
+            "elf_text_blake3": pcc_text_hex,
+            "stmt_blake3": stmt_hex,
+            "semantics_blake3": sem_hex,
+            "independent_kernel_recheck": {
+                "nanoda_passed": true,
+                "nanoda_stack_size_bytes": RELEASE_NANODA_STACK_BYTES,
+                "con_ron_passed": true,
+                "leanchecker_paranoid_passed": true
+            },
+            "release_receipt_blake3": rb3,
+            "release_receipt": release_receipt,
+        });
+        (outer, sym_b3, claim_id)
+    }
+
+    struct TestLmsSigner {
+        tree_i: [u8; 16],
+        seed: [u8; 32],
+        nodes: [[u8; 32]; 64],
+    }
+
+    impl TestLmsSigner {
+        fn chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, cur: &[u8; 32]) -> [u8; 32] {
+            let mut buf = [0u8; 55];
+            buf[0..16].copy_from_slice(tree_i);
+            buf[16..20].copy_from_slice(q_be);
+            buf[20..22].copy_from_slice(&i.to_be_bytes());
+            buf[22] = j;
+            buf[23..55].copy_from_slice(cur);
+            noble_pcc::pqc_lms::shake256_32(&buf)
+        }
+
+        fn derive_secret(seed: &[u8; 32], tree_i: &[u8; 16], q: u32, i: u16) -> [u8; 32] {
+            let mut buf = [0u8; 55];
+            buf[0..16].copy_from_slice(tree_i);
+            buf[16..20].copy_from_slice(&q.to_be_bytes());
+            buf[20..22].copy_from_slice(&i.to_be_bytes());
+            buf[22] = 0xff;
+            buf[23..55].copy_from_slice(seed);
+            noble_pcc::pqc_lms::shake256_32(&buf)
+        }
+
+        fn from_seed(tree_i: [u8; 16], seed: [u8; 32]) -> Self {
+            let mut nodes = [[0u8; 32]; 64];
+            for q in 0..32u32 {
+                let q_be = q.to_be_bytes();
+                let mut kc_in = Vec::with_capacity(22 + 34 * 32);
+                kc_in.extend_from_slice(&tree_i);
+                kc_in.extend_from_slice(&q_be);
+                kc_in.extend_from_slice(&[0x80, 0x80]);
+                for i in 0..34u16 {
+                    let mut tmp = Self::derive_secret(&seed, &tree_i, q, i);
+                    for j in 0..255u8 {
+                        tmp = Self::chain_step(&tree_i, &q_be, i, j, &tmp);
+                    }
+                    kc_in.extend_from_slice(&tmp);
+                }
+                let kc = noble_pcc::pqc_lms::shake256_32(&kc_in);
+                let mut leaf_in = [0u8; 54];
+                leaf_in[0..16].copy_from_slice(&tree_i);
+                leaf_in[16..20].copy_from_slice(&(32 + q).to_be_bytes());
+                leaf_in[20..22].copy_from_slice(&[0x82, 0x82]);
+                leaf_in[22..54].copy_from_slice(&kc);
+                nodes[(32 + q) as usize] = noble_pcc::pqc_lms::shake256_32(&leaf_in);
+            }
+            for r in (1..32usize).rev() {
+                let mut intr = [0u8; 86];
+                intr[0..16].copy_from_slice(&tree_i);
+                intr[16..20].copy_from_slice(&(r as u32).to_be_bytes());
+                intr[20..22].copy_from_slice(&[0x83, 0x83]);
+                intr[22..54].copy_from_slice(&nodes[2 * r]);
+                intr[54..86].copy_from_slice(&nodes[2 * r + 1]);
+                nodes[r] = noble_pcc::pqc_lms::shake256_32(&intr);
+            }
+            Self { tree_i, seed, nodes }
+        }
+
+        fn pubkey_hex(&self) -> String {
+            let mut raw = [0u8; 56];
+            raw[0..4].copy_from_slice(&noble_pcc::pqc_lms::LMS_SHAKE_M32_H5.to_be_bytes());
+            raw[4..8].copy_from_slice(&noble_pcc::pqc_lms::LMOTS_SHAKE_N32_W8.to_be_bytes());
+            raw[8..24].copy_from_slice(&self.tree_i);
+            raw[24..56].copy_from_slice(&self.nodes[1]);
+            LmsPublicKey::from_bytes(&raw).expect("valid pubkey").to_hex()
+        }
+
+        fn sign_hex(&self, q: u32, c: [u8; 32], msg: &[u8]) -> String {
+            let q_be = q.to_be_bytes();
+            let mut q_in = Vec::with_capacity(54 + msg.len());
+            q_in.extend_from_slice(&self.tree_i);
+            q_in.extend_from_slice(&q_be);
+            q_in.extend_from_slice(&[0x81, 0x81]);
+            q_in.extend_from_slice(&c);
+            q_in.extend_from_slice(msg);
+            let q_hash = noble_pcc::pqc_lms::shake256_32(&q_in);
+            let mut cksm = 0u16;
+            for &b in &q_hash {
+                cksm = cksm.wrapping_add(u16::from(255u8 - b));
+            }
+            let mut q_cksm = [0u8; 34];
+            q_cksm[0..32].copy_from_slice(&q_hash);
+            q_cksm[32..34].copy_from_slice(&cksm.to_be_bytes());
+
+            let mut sig = Vec::with_capacity(1292);
+            sig.extend_from_slice(&q_be);
+            sig.extend_from_slice(&noble_pcc::pqc_lms::LMOTS_SHAKE_N32_W8.to_be_bytes());
+            sig.extend_from_slice(&c);
+            for (i, &a) in q_cksm.iter().enumerate() {
+                let mut tmp = Self::derive_secret(&self.seed, &self.tree_i, q, i as u16);
+                for j in 0..a {
+                    tmp = Self::chain_step(&self.tree_i, &q_be, i as u16, j, &tmp);
+                }
+                sig.extend_from_slice(&tmp);
+            }
+            sig.extend_from_slice(&noble_pcc::pqc_lms::LMS_SHAKE_M32_H5.to_be_bytes());
+            let mut node_num = (32 + q) as usize;
+            for _ in 0..5 {
+                sig.extend_from_slice(&self.nodes[node_num ^ 1]);
+                node_num >>= 1;
+            }
+            noble_pcc::pqc_lms::LmsSignature::from_bytes(&sig)
+                .expect("valid sig")
+                .to_hex()
+        }
+    }
+
+    #[test]
+    fn pcc_receipt_and_lms_envelope_admission_and_fail_closed_tamper_controls() {
+        let root = repo_root();
+        let ssa_path = root.join("kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa");
+        let dossier_path =
+            root.join("tools/noble-spec-dossier/dossiers/mcp-json-gatekeeper.v1.json");
+        let unverified_dir = temp_test_dir("pcc-admit-unverified");
+        let admitted_dir = temp_test_dir("pcc-admit-verified");
+
+        // 1. Build unverified first to get exact deterministic .so + alloc_map bytes
+        let base_report = build_boundary_package(&ssa_path, &dossier_path, &unverified_dir)
+            .expect("unverified build succeeds");
+        assert_eq!(base_report.admission_status, UNVERIFIED_BUILD_ARTIFACT_STATUS);
+        assert!(base_report.impl_cert_blake3.is_none());
+
+        let so_bytes = fs::read(&base_report.so_path).expect("read .so");
+        let alloc_bytes = fs::read(&base_report.alloc_map_path).expect("read alloc_map");
+        let (_, _, symbol_bytes) =
+            inspect_elf64_so_security(&so_bytes, "mcp_json_egress_gatekeeper")
+                .expect("extract symbol");
+
+        let (receipt_val, artifact_b3, claim_id) = build_valid_regalloc_pcc_receipt_fixture(
+            "mcp_json_egress_gatekeeper",
+            &base_report.ssa_blake3,
+            &so_bytes,
+            &symbol_bytes,
+            &alloc_bytes,
+        );
+        let receipt_path = unverified_dir.join("input-pcc-receipt.json");
+        fs::write(
+            &receipt_path,
+            serde_json::to_string_pretty(&receipt_val).expect("ser receipt"),
+        )
+        .expect("write receipt");
+
+        // Sign the release receipt with a real SP 800-208 LMS keypair
+        let kp = TestLmsSigner::from_seed(
+            [0x42u8; 16],
+            *blake3::hash(b"noble-package-lms-test-seed").as_bytes(),
+        );
+        let pubkey_hex = kp.pubkey_hex();
+        let rb3_hex = receipt_val["release_receipt_blake3"].as_str().expect("rb3");
+        let rb3_arr = decode_hex_32(rb3_hex, "rb3").expect("rb3 arr");
+        let signing_msg = noble_pcc::pqc_lms::canonical_receipt_signing_message(
+            &rb3_arr,
+            &artifact_b3,
+            &claim_id,
+        );
+        let sig_hex = kp.sign_hex(5, [0x99u8; 32], &signing_msg);
+        let lms_env = serde_json::json!({
+            "schema": noble_pcc::release::receipt::LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA,
+            "signature_kind": noble_pcc::pqc_lms::LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+            "receipt": receipt_val["release_receipt"],
+            "lms_signature_hex": sig_hex,
+        });
+        let lms_path = unverified_dir.join("input-lms-envelope.json");
+        fs::write(
+            &lms_path,
+            serde_json::to_string_pretty(&lms_env).expect("ser lms"),
+        )
+        .expect("write lms");
+
+        // 2. Build admitted bundle with --pcc-receipt + --lms-envelope
+        let admit_report = build_boundary_package_with_admission(
+            &ssa_path,
+            &dossier_path,
+            &admitted_dir,
+            Some(BoundaryAdmissionInputs {
+                pcc_receipt_path: &receipt_path,
+                lms_envelope_path: Some(&lms_path),
+                lms_pubkey_hex: Some(&pubkey_hex),
+                prebuilt_so_path: None,
+            }),
+        )
+        .expect("certified admission build MUST succeed");
+        assert_eq!(admit_report.admission_status, TRIPLE_KERNEL_ADMITTED_STATUS);
+        let impl_cert = admit_report
+            .impl_cert_blake3
+            .as_deref()
+            .expect("admitted bundle carries impl_cert_blake3");
+        assert_eq!(
+            admit_report
+                .export_aliases
+                .get("mcp_json_egress_gatekeeper")
+                .map(String::as_str),
+            Some(impl_cert)
+        );
+
+        let verify = verify_boundary_manifest(&admitted_dir)
+            .expect("verify_boundary_manifest MUST pass on admitted bundle");
+        assert_eq!(verify.admission_status, TRIPLE_KERNEL_ADMITTED_STATUS);
+        assert_eq!(verify.impl_cert_blake3.as_deref(), Some(impl_cert));
+        assert_eq!(verify.release_receipt_blake3.as_deref(), Some(rb3_hex));
+
+        // 3. Negative controls: every single tamper MUST fail closed with exact E_PKG_* code!
+        // (a) status != verified
+        let mut bad_status = receipt_val.clone();
+        bad_status["status"] = serde_json::Value::String("unverified".to_string());
+        let bad_p = unverified_dir.join("bad-status.json");
+        fs::write(&bad_p, serde_json::to_vec(&bad_status).unwrap()).unwrap();
+        let err = build_boundary_package_with_admission(
+            &ssa_path,
+            &dossier_path,
+            &temp_test_dir("neg-status"),
+            Some(BoundaryAdmissionInputs {
+                pcc_receipt_path: &bad_p,
+                lms_envelope_path: None,
+                lms_pubkey_hex: None,
+                prebuilt_so_path: None,
+            }),
+        )
+        .expect_err("non-verified status MUST fail");
+        assert_eq!(err.code, "E_PKG_PCC_STATUS");
+
+        // (b) downgraded trust_model
+        let mut bad_tm = receipt_val.clone();
+        bad_tm["trust_model"] = serde_json::Value::String("unpinned-dev".to_string());
+        let bad_tm_p = unverified_dir.join("bad-tm.json");
+        fs::write(&bad_tm_p, serde_json::to_vec(&bad_tm).unwrap()).unwrap();
+        let err = build_boundary_package_with_admission(
+            &ssa_path,
+            &dossier_path,
+            &temp_test_dir("neg-tm"),
+            Some(BoundaryAdmissionInputs {
+                pcc_receipt_path: &bad_tm_p,
+                lms_envelope_path: None,
+                lms_pubkey_hex: None,
+                prebuilt_so_path: None,
+            }),
+        )
+        .expect_err("downgraded trust_model MUST fail");
+        assert_eq!(err.code, "E_PKG_PCC_TRUST_MODEL");
+
+        // (c) wrong nanoda_stack_size_bytes (16 MiB != 8 MiB)
+        let mut bad_stack = receipt_val.clone();
+        bad_stack["independent_kernel_recheck"]["nanoda_stack_size_bytes"] =
+            serde_json::json!(16_777_216u64);
+        let bad_st_p = unverified_dir.join("bad-stack.json");
+        fs::write(&bad_st_p, serde_json::to_vec(&bad_stack).unwrap()).unwrap();
+        let err = build_boundary_package_with_admission(
+            &ssa_path,
+            &dossier_path,
+            &temp_test_dir("neg-stack"),
+            Some(BoundaryAdmissionInputs {
+                pcc_receipt_path: &bad_st_p,
+                lms_envelope_path: None,
+                lms_pubkey_hex: None,
+                prebuilt_so_path: None,
+            }),
+        )
+        .expect_err("wrong nanoda stack size MUST fail");
+        assert_eq!(err.code, "E_PKG_PCC_STACK_LIMIT");
+
+        // (d) tampered release_receipt digest
+        let mut bad_rr = receipt_val.clone();
+        bad_rr["release_receipt"]["con_ron_declarations_checked"] = serde_json::json!(999u64);
+        let bad_rr_p = unverified_dir.join("bad-rr.json");
+        fs::write(&bad_rr_p, serde_json::to_vec(&bad_rr).unwrap()).unwrap();
+        let err = build_boundary_package_with_admission(
+            &ssa_path,
+            &dossier_path,
+            &temp_test_dir("neg-rr"),
+            Some(BoundaryAdmissionInputs {
+                pcc_receipt_path: &bad_rr_p,
+                lms_envelope_path: None,
+                lms_pubkey_hex: None,
+                prebuilt_so_path: None,
+            }),
+        )
+        .expect_err("tampered release_receipt MUST fail");
+        assert_eq!(err.code, "E_PKG_PCC_RECEIPT_INVALID");
+
+        // (e) mismatched elf_blake3
+        let mut bad_elf = receipt_val.clone();
+        bad_elf["elf_blake3"] = serde_json::Value::String("0".repeat(64));
+        let bad_elf_p = unverified_dir.join("bad-elf.json");
+        fs::write(&bad_elf_p, serde_json::to_vec(&bad_elf).unwrap()).unwrap();
+        let err = build_boundary_package_with_admission(
+            &ssa_path,
+            &dossier_path,
+            &temp_test_dir("neg-elf"),
+            Some(BoundaryAdmissionInputs {
+                pcc_receipt_path: &bad_elf_p,
+                lms_envelope_path: None,
+                lms_pubkey_hex: None,
+                prebuilt_so_path: None,
+            }),
+        )
+        .expect_err("mismatched elf_blake3 MUST fail");
+        assert_eq!(err.code, "E_PKG_PCC_DIGEST_MISMATCH");
+
+        // (f) wrong LMS pubkey -> E_PKG_LMS_INVALID
+        let wrong_kp = TestLmsSigner::from_seed(
+            [0x42u8; 16],
+            *blake3::hash(b"wrong-lms-seed").as_bytes(),
+        );
+        let err = build_boundary_package_with_admission(
+            &ssa_path,
+            &dossier_path,
+            &temp_test_dir("neg-lms"),
+            Some(BoundaryAdmissionInputs {
+                pcc_receipt_path: &receipt_path,
+                lms_envelope_path: Some(&lms_path),
+                lms_pubkey_hex: Some(&wrong_kp.pubkey_hex()),
+                prebuilt_so_path: None,
+            }),
+        )
+        .expect_err("wrong LMS pubkey MUST fail");
+        assert_eq!(err.code, "E_PKG_LMS_INVALID");
+
+        // (g) forged admission_status="triple-kernel-admitted" without pcc_admission MUST fail
+        let mpath = unverified_dir.join("boundary-manifest.json");
+        let orig_m = fs::read_to_string(&mpath).expect("read manifest");
+        let mut forged: BoundaryManifestEnvelope = serde_json::from_str(&orig_m).unwrap();
+        forged.payload.admission_status = TRIPLE_KERNEL_ADMITTED_STATUS.to_string();
+        let (pb3, mac) = compute_manifest_digests(&forged.payload).unwrap();
+        forged.payload_blake3 = pb3;
+        forged.keyed_mac_blake3 = mac;
+        fs::write(&mpath, serde_json::to_string_pretty(&forged).unwrap()).unwrap();
+        let err = verify_boundary_manifest(&unverified_dir)
+            .expect_err("forged triple-kernel-admitted without receipt MUST fail");
+        assert_eq!(err.code, "E_PKG_MISSING_PCC_RECEIPT");
+
+        // (h) tampered outer export_aliases on admitted bundle -> E_PKG_EXPORT_ALIAS_MISMATCH
+        let adm_mpath = admitted_dir.join("boundary-manifest.json");
+        let orig_adm = fs::read_to_string(&adm_mpath).unwrap();
+        let mut bad_alias: BoundaryManifestEnvelope = serde_json::from_str(&orig_adm).unwrap();
+        bad_alias
+            .export_aliases
+            .insert("mcp_json_egress_gatekeeper".to_string(), "f".repeat(64));
+        fs::write(&adm_mpath, serde_json::to_string_pretty(&bad_alias).unwrap()).unwrap();
+        let err = verify_boundary_manifest(&admitted_dir)
+            .expect_err("tampered export_aliases MUST fail");
+        assert_eq!(err.code, "E_PKG_EXPORT_ALIAS_MISMATCH");
+
+        let _ = fs::remove_dir_all(&unverified_dir);
+        let _ = fs::remove_dir_all(&admitted_dir);
+    }
+
+    /// Independent Rust reference oracle for RFC 8259 `mcp_json_egress_gatekeeper`.
+    fn mcp_json_gatekeeper_oracle_rust(
+        req: &[u8; 4096],
+        policy: &[u8; 512],
+        req_len: u64,
+        flags: u64,
+    ) -> (i64, u64, i64, u64) {
+        let rd_u64 = |off: usize| -> u64 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&policy[off..off + 8]);
+            u64::from_le_bytes(b)
+        };
+        let min_len = rd_u64(0);
+        let max_len = rd_u64(8);
+        let max_depth = rd_u64(16);
+        let strict_bs = (flags & 1) != 0;
+        let req_jsonrpc = (flags & 2) != 0;
+
+        if !(2 <= min_len
+            && min_len <= max_len
+            && max_len <= 4096
+            && min_len <= req_len
+            && req_len <= max_len
+            && (1..=32).contains(&max_depth))
+        {
+            return (-1, 0, -1, 0);
+        }
+
+        const METHODS: [&str; 6] = [
+            "initialize",
+            "tools/list",
+            "tools/call",
+            "resources/list",
+            "resources/read",
+            "ping",
+        ];
+
+        let key_sig = |cps: &[u32]| -> (u64, u64, u64) {
+            let mut ascii = true;
+            let mut w0: u64 = 0;
+            let mut w1: u64 = 0;
+            let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+            for (idx, &cp) in cps.iter().enumerate() {
+                if cp >= 128 {
+                    ascii = false;
+                }
+                if idx < 8 {
+                    w0 |= u64::from(cp & 0xff) << (idx * 8);
+                } else if idx < 16 {
+                    w1 |= u64::from(cp & 0xff) << ((idx - 8) * 8);
+                }
+                h1 = (h1 ^ u64::from(cp)).wrapping_mul(0x0000_0100_0000_01b3);
+                h2 = (h2 ^ u64::from(cp))
+                    .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                    .wrapping_add(0x94d0_49bb_1331_11eb);
+            }
+            if cps.len() <= 16 && ascii {
+                (cps.len() as u64, w0, w1)
+            } else {
+                ((cps.len() as u64) | 0x8000_0000, h1, h2)
+            }
+        };
+
+        let n = req_len as usize;
+        let max_d = max_depth as usize;
+        let mut stack = [0u8; 32];
+        let mut top_keys: Vec<(u64, u64, u64)> = Vec::new();
+        let mut err: i64 = 0;
+        let mut err_off: u64 = 0;
+        let mut expect: u8 = 0;
+        let mut tok_mode: u8 = 0;
+        let mut depth: usize = 0;
+        let mut val_role: u8 = 0;
+        let mut method_id: i64 = -1;
+        let mut method_off: u64 = 0;
+        let mut jsonrpc_state: u8 = 0;
+        let mut jsonrpc_off: u64 = 0;
+        let mut scanned: u64 = 0;
+
+        let mut str_role: u8 = 0;
+        let mut str_esc: u8 = 0;
+        let mut u_rem: u8 = 0;
+        let mut u_acc: u32 = 0;
+        let mut esc_start_off: u64 = 0;
+        let mut str_start_off: u64 = 0;
+        let mut str_cps: Vec<u32> = Vec::new();
+        let mut str_prev_dot = false;
+        let mut str_prev_dot_off: u64 = 0;
+
+        let mut lit_expect: &[u8] = b"";
+        let mut lit_idx: usize = 0;
+        let mut num_st: u8 = 0;
+
+        for (i, &ch) in req[..n].iter().enumerate() {
+            if err != 0 {
+                break;
+            }
+            scanned = (i + 1) as u64;
+            let mut consumed = false;
+            let mut start_str = false;
+
+            if tok_mode == 1 {
+                consumed = true;
+                let mut emit_cp: Option<(u32, u64)> = None;
+                match str_esc {
+                    0 => {
+                        if ch == b'"' {
+                            if str_role == 1 {
+                                let sig = key_sig(&str_cps);
+                                if top_keys.contains(&sig) {
+                                    err = -6;
+                                    err_off = str_start_off;
+                                } else if top_keys.len() >= 16 {
+                                    err = -2;
+                                    err_off = str_start_off;
+                                } else {
+                                    top_keys.push(sig);
+                                    let ascii: Option<String> = str_cps
+                                        .iter()
+                                        .all(|&c| c < 128)
+                                        .then(|| {
+                                            str_cps.iter().map(|&c| c as u8 as char).collect()
+                                        });
+                                    val_role = match ascii.as_deref() {
+                                        Some("method") => 1,
+                                        Some("jsonrpc") => 2,
+                                        _ => 0,
+                                    };
+                                    expect = 3;
+                                    tok_mode = 0;
+                                }
+                            } else if str_role == 2 {
+                                expect = 3;
+                                tok_mode = 0;
+                            } else {
+                                if depth == 1 && val_role == 1 {
+                                    let ascii: Option<String> = str_cps
+                                        .iter()
+                                        .all(|&c| c < 128)
+                                        .then(|| {
+                                            str_cps.iter().map(|&c| c as u8 as char).collect()
+                                        });
+                                    match ascii
+                                        .as_deref()
+                                        .and_then(|s| METHODS.iter().position(|&m| m == s))
+                                    {
+                                        Some(idx) => method_id = idx as i64,
+                                        None => {
+                                            method_id = -2;
+                                            method_off = str_start_off;
+                                        }
+                                    }
+                                    val_role = 0;
+                                } else if depth == 1 && val_role == 2 {
+                                    let is_20 = str_cps == [b'2' as u32, b'.' as u32, b'0' as u32];
+                                    if is_20 {
+                                        jsonrpc_state = 1;
+                                    } else {
+                                        jsonrpc_state = 2;
+                                        jsonrpc_off = str_start_off;
+                                    }
+                                    val_role = 0;
+                                }
+                                expect = 6;
+                                tok_mode = 0;
+                            }
+                        } else if ch == b'\\' {
+                            str_esc = 1;
+                            esc_start_off = i as u64;
+                        } else if ch < 0x20 {
+                            err = -3;
+                            err_off = i as u64;
+                        } else {
+                            emit_cp = Some((u32::from(ch), i as u64));
+                        }
+                    }
+                    1 => match ch {
+                        b'"' => {
+                            emit_cp = Some((0x22, esc_start_off));
+                            str_esc = 0;
+                        }
+                        b'\\' => {
+                            emit_cp = Some((0x5c, esc_start_off));
+                            str_esc = 0;
+                        }
+                        b'/' => {
+                            emit_cp = Some((0x2f, esc_start_off));
+                            str_esc = 0;
+                        }
+                        b'b' => {
+                            emit_cp = Some((0x08, esc_start_off));
+                            str_esc = 0;
+                        }
+                        b'f' => {
+                            emit_cp = Some((0x0c, esc_start_off));
+                            str_esc = 0;
+                        }
+                        b'n' => {
+                            emit_cp = Some((0x0a, esc_start_off));
+                            str_esc = 0;
+                        }
+                        b'r' => {
+                            emit_cp = Some((0x0d, esc_start_off));
+                            str_esc = 0;
+                        }
+                        b't' => {
+                            emit_cp = Some((0x09, esc_start_off));
+                            str_esc = 0;
+                        }
+                        b'u' => {
+                            str_esc = 2;
+                            u_rem = 4;
+                            u_acc = 0;
+                        }
+                        _ => {
+                            err = -2;
+                            err_off = i as u64;
+                        }
+                    },
+                    _ => {
+                        let nib = match ch {
+                            b'0'..=b'9' => Some(u32::from(ch - b'0')),
+                            b'a'..=b'f' => Some(u32::from(ch - b'a' + 10)),
+                            b'A'..=b'F' => Some(u32::from(ch - b'A' + 10)),
+                            _ => None,
+                        };
+                        match nib {
+                            Some(nb) => {
+                                u_acc = (u_acc << 4) | nb;
+                                u_rem -= 1;
+                                if u_rem == 0 {
+                                    emit_cp = Some((u_acc, esc_start_off));
+                                    str_esc = 0;
+                                }
+                            }
+                            None => {
+                                err = -2;
+                                err_off = i as u64;
+                            }
+                        }
+                    }
+                }
+                if let Some((cp, cp_off)) = emit_cp {
+                    let bad_ctrl = cp < 0x20 && cp != 9 && cp != 10 && cp != 13;
+                    let forbid = bad_ctrl
+                        || matches!(cp, 0x7f | 0x3b | 0x7c | 0x60 | 0x24)
+                        || (strict_bs && cp == 0x5c);
+                    if forbid {
+                        err = -3;
+                        err_off = cp_off;
+                    } else if cp == 0x2e {
+                        if str_prev_dot {
+                            err = -4;
+                            err_off = str_prev_dot_off;
+                        } else {
+                            str_prev_dot = true;
+                            str_prev_dot_off = cp_off;
+                        }
+                    } else {
+                        str_prev_dot = false;
+                    }
+                    if err == 0 {
+                        str_cps.push(cp);
+                    }
+                }
+            }
+
+            if !consumed && tok_mode == 2 {
+                consumed = true;
+                if ch == lit_expect[lit_idx] {
+                    lit_idx += 1;
+                    if lit_idx == lit_expect.len() {
+                        tok_mode = 0;
+                        expect = 6;
+                    }
+                } else {
+                    err = -2;
+                    err_off = i as u64;
+                }
+            }
+
+            if !consumed && tok_mode == 3 {
+                let is_dig = ch.is_ascii_digit();
+                let is_nz = (b'1'..=b'9').contains(&ch);
+                let is_e = ch == b'e' || ch == b'E';
+                let is_sgn = ch == b'+' || ch == b'-';
+                match num_st {
+                    0 => {
+                        if ch == b'0' {
+                            num_st = 1;
+                            consumed = true;
+                        } else if is_nz {
+                            num_st = 2;
+                            consumed = true;
+                        } else {
+                            err = -2;
+                            err_off = i as u64;
+                            consumed = true;
+                        }
+                    }
+                    1 => {
+                        if ch == b'.' {
+                            num_st = 3;
+                            consumed = true;
+                        } else if is_e {
+                            num_st = 5;
+                            consumed = true;
+                        } else {
+                            tok_mode = 0;
+                            expect = 6;
+                        }
+                    }
+                    2 => {
+                        if is_dig {
+                            consumed = true;
+                        } else if ch == b'.' {
+                            num_st = 3;
+                            consumed = true;
+                        } else if is_e {
+                            num_st = 5;
+                            consumed = true;
+                        } else {
+                            tok_mode = 0;
+                            expect = 6;
+                        }
+                    }
+                    3 => {
+                        if is_dig {
+                            num_st = 4;
+                            consumed = true;
+                        } else {
+                            err = -2;
+                            err_off = i as u64;
+                            consumed = true;
+                        }
+                    }
+                    4 => {
+                        if is_dig {
+                            consumed = true;
+                        } else if is_e {
+                            num_st = 5;
+                            consumed = true;
+                        } else {
+                            tok_mode = 0;
+                            expect = 6;
+                        }
+                    }
+                    5 => {
+                        if is_sgn {
+                            num_st = 6;
+                            consumed = true;
+                        } else if is_dig {
+                            num_st = 7;
+                            consumed = true;
+                        } else {
+                            err = -2;
+                            err_off = i as u64;
+                            consumed = true;
+                        }
+                    }
+                    6 => {
+                        if is_dig {
+                            num_st = 7;
+                            consumed = true;
+                        } else {
+                            err = -2;
+                            err_off = i as u64;
+                            consumed = true;
+                        }
+                    }
+                    _ => {
+                        if is_dig {
+                            consumed = true;
+                        } else {
+                            tok_mode = 0;
+                            expect = 6;
+                        }
+                    }
+                }
+            }
+
+            if !consumed && err == 0 && tok_mode == 0 {
+                let is_ws = matches!(ch, b' ' | b'\t' | b'\n' | b'\r');
+                if !is_ws {
+                    let mut parse_val = false;
+                    match expect {
+                        0 => {
+                            if ch == b'{' {
+                                stack[0] = 1;
+                                depth = 1;
+                                expect = 1;
+                            } else {
+                                err = -2;
+                                err_off = i as u64;
+                            }
+                        }
+                        1 => {
+                            if ch == b'}' {
+                                depth -= 1;
+                                expect = if depth == 0 { 7 } else { 6 };
+                            } else if ch == b'"' {
+                                start_str = true;
+                                str_role = if depth == 1 { 1 } else { 2 };
+                            } else {
+                                err = -2;
+                                err_off = i as u64;
+                            }
+                        }
+                        2 => {
+                            if ch == b'"' {
+                                start_str = true;
+                                str_role = if depth == 1 { 1 } else { 2 };
+                            } else {
+                                err = -2;
+                                err_off = i as u64;
+                            }
+                        }
+                        3 => {
+                            if ch == b':' {
+                                expect = 4;
+                            } else {
+                                err = -2;
+                                err_off = i as u64;
+                            }
+                        }
+                        4 => parse_val = true,
+                        5 => {
+                            if ch == b']' {
+                                depth -= 1;
+                                expect = if depth == 0 { 7 } else { 6 };
+                            } else {
+                                parse_val = true;
+                            }
+                        }
+                        6 => {
+                            let top_kind = stack[depth - 1];
+                            if ch == b',' {
+                                expect = if top_kind == 1 { 2 } else { 4 };
+                            } else if ch == b'}' {
+                                if top_kind == 1 {
+                                    depth -= 1;
+                                    expect = if depth == 0 { 7 } else { 6 };
+                                } else {
+                                    err = -2;
+                                    err_off = i as u64;
+                                }
+                            } else if ch == b']' {
+                                if top_kind == 2 {
+                                    depth -= 1;
+                                    expect = if depth == 0 { 7 } else { 6 };
+                                } else {
+                                    err = -2;
+                                    err_off = i as u64;
+                                }
+                            } else {
+                                err = -2;
+                                err_off = i as u64;
+                            }
+                        }
+                        _ => {
+                            err = -2;
+                            err_off = i as u64;
+                        }
+                    }
+                    if parse_val {
+                        if depth == 1 && val_role != 0 && ch != b'"' {
+                            err = -2;
+                            err_off = i as u64;
+                        } else if ch == b'"' {
+                            start_str = true;
+                            str_role = 3;
+                        } else if ch == b'{' {
+                            if depth < max_d {
+                                stack[depth] = 1;
+                                depth += 1;
+                                expect = 1;
+                            } else {
+                                err = -2;
+                                err_off = i as u64;
+                            }
+                        } else if ch == b'[' {
+                            if depth < max_d {
+                                stack[depth] = 2;
+                                depth += 1;
+                                expect = 5;
+                            } else {
+                                err = -2;
+                                err_off = i as u64;
+                            }
+                        } else if ch == b't' {
+                            tok_mode = 2;
+                            lit_expect = b"rue";
+                            lit_idx = 0;
+                        } else if ch == b'f' {
+                            tok_mode = 2;
+                            lit_expect = b"alse";
+                            lit_idx = 0;
+                        } else if ch == b'n' {
+                            tok_mode = 2;
+                            lit_expect = b"ull";
+                            lit_idx = 0;
+                        } else if ch == b'-' {
+                            tok_mode = 3;
+                            num_st = 0;
+                        } else if ch == b'0' {
+                            tok_mode = 3;
+                            num_st = 1;
+                        } else if (b'1'..=b'9').contains(&ch) {
+                            tok_mode = 3;
+                            num_st = 2;
+                        } else {
+                            err = -2;
+                            err_off = i as u64;
+                        }
+                    }
+                }
+            }
+
+            if start_str {
+                tok_mode = 1;
+                str_esc = 0;
+                u_rem = 0;
+                u_acc = 0;
+                str_start_off = i as u64;
+                str_cps.clear();
+                str_prev_dot = false;
+                str_prev_dot_off = 0;
+            }
+        }
+
+        if err != 0 {
+            return (err, err_off, -1, scanned);
+        }
+        if tok_mode != 0 || expect != 7 || depth != 0 {
+            return (-2, req_len, -1, scanned);
+        }
+        if jsonrpc_state == 2 {
+            return (-5, jsonrpc_off, -1, scanned);
+        }
+        if req_jsonrpc && jsonrpc_state == 0 {
+            return (-5, 0, -1, scanned);
+        }
+        if (0..=5).contains(&method_id) {
+            return (0, 0, method_id, scanned);
+        }
+        (-5, method_off, -1, scanned)
+    }
+
+    #[test]
+    fn mcp_json_egress_gatekeeper_5000_call_zen5_prot_none_silicon_parity_and_hotswap() {
+        let root = repo_root();
+        let ssa_path = root.join("kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa");
+        let dossier_path =
+            root.join("tools/noble-spec-dossier/dossiers/mcp-json-gatekeeper.v1.json");
+        let out_dir = temp_test_dir("json-gk-silicon-5000");
+
+        let report = build_boundary_package(&ssa_path, &dossier_path, &out_dir)
+            .expect("build_boundary_package must succeed on mcp_json_egress_gatekeeper.nssa");
+        let so_bytes = fs::read(out_dir.join("mcp_json_egress_gatekeeper.so")).expect("read .so");
+        let (_, _, symbol_bytes) =
+            inspect_elf64_so_security(&so_bytes, "mcp_json_egress_gatekeeper")
+                .expect("extract symbol");
+
+        const TOTAL_CALLS: usize = 5000;
+        let mut rng: u64 = 0x5246_4338_3235_3947;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let methods: [&str; 8] = [
+            "initialize",
+            "tools/list",
+            "tools/call",
+            "resources/list",
+            "resources/read",
+            "ping",
+            "tools/exec",
+            "admin/shell",
+        ];
+
+        let mut vectors = Vec::with_capacity(TOTAL_CALLS * 700);
+        vectors.extend_from_slice(&(TOTAL_CALLS as u64).to_le_bytes());
+
+        let mut code_counts = [0usize; 7]; // decisions 0, -1, -2, -3, -4, -5, -6
+
+        for case_idx in 0..TOTAL_CALLS {
+            let mut req = [0u8; 4096];
+            let mut policy = [0u8; 512];
+            let mut min_len: u64 = 2;
+            let max_len: u64 = 4096;
+            let mut max_depth: u64 = 16;
+            let flags: u64 = next_u64() & 3;
+            let method = methods[(next_u64() as usize) % methods.len()];
+            let id = next_u64() & 0xffff;
+
+            let mode = case_idx % 20;
+            let payload_str: String = match mode {
+                0..=2 => format!(
+                    " \t\n{{\"method\":\"{method}\",\"jsonrpc\":\"2.0\",\"id\":{id},\"params\":{{\"ok\":true,\"f\":false,\"n\":null,\"v\":-3.14e+2,\"arr\":[1,2]}}}} \r\n"
+                ),
+                3..=5 => format!(
+                    "{{\"id\":{id},\"params\":{{\"nested\":{{\"method\":\"inner\"}}}},\"jsonrpc\":\"2.0\",\"method\":\"{method}\"}}"
+                ),
+                6 => format!("{{\"\\u006dethod\":\"{method}\",\"jsonrpc\":\"2.0\"}}"),
+                7 => format!("{{\"method\":\"{method}\",\"method\":\"ping\"}}"),
+                8 => format!("{{\"method\":\"{method}\",\"\\u006dethod\":\"tools/exec\"}}"),
+                9 => format!("{{\"method\":\"{method}\",\"p\":\"\\u002e\\u002e/etc/passwd\"}}"),
+                10 => format!("{{\"method\":\"{method}\",\"p\":\".\\u002e/etc/shadow\"}}"),
+                11 => format!("{{\"method\":\"{method}\",\"c\":\"a\\u003bb\"}}"),
+                12 => format!("{{\"method\":\"{method}\",\"c\":\"a\\u007cb\"}}"),
+                13 => format!("{{\"method\":\"{method}\",\"c\":\"\\u0060id\\u0060\"}}"),
+                14 => format!("{{\"method\":\"{method}\",\"c\":\"\\u0024(id)\"}}"),
+                15 => format!("{{\"method\":\"{method}\"}}{{\"method\":\"ping\"}}"),
+                16 => format!("{{\"method\":\"{method}\",\"a\":[1,2}}]"),
+                17 => {
+                    if (case_idx & 1) == 0 {
+                        format!("{{\"method\":\"{method}\",\"s\":\"a\\\\b\"}}")
+                    } else {
+                        format!("{{\"jsonrpc\":\"1.0\",\"method\":\"{method}\"}}")
+                    }
+                }
+                18 => {
+                    if (case_idx & 1) == 0 {
+                        min_len = 512;
+                    } else {
+                        max_depth = 0;
+                    }
+                    format!("{{\"method\":\"{method}\"}}")
+                }
+                _ => {
+                    // Exact 4096 B max-length payload (exercises hi PROT_NONE flush!)
+                    let mut s = format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"pad\":\"");
+                    while s.len() < 4094 {
+                        s.push('x');
+                    }
+                    s.push_str("\"}");
+                    s
+                }
+            };
+            let payload = payload_str.as_bytes();
+            let req_len = if mode == 18 && (case_idx % 4) == 3 {
+                u64::MAX
+            } else {
+                payload.len() as u64
+            };
+
+            policy[0..8].copy_from_slice(&min_len.to_le_bytes());
+            policy[8..16].copy_from_slice(&max_len.to_le_bytes());
+            policy[16..24].copy_from_slice(&max_depth.to_le_bytes());
+            let copy_len = payload.len().min(4096);
+            req[..copy_len].copy_from_slice(&payload[..copy_len]);
+
+            let (exp_rc, exp_off, exp_m, exp_scan) =
+                mcp_json_gatekeeper_oracle_rust(&req, &policy, req_len, flags);
+            let bucket = (-exp_rc) as usize;
+            assert!(bucket < 7, "unexpected oracle decision {exp_rc}");
+            code_counts[bucket] += 1;
+
+            vectors.extend_from_slice(&req_len.to_le_bytes());
+            vectors.extend_from_slice(&flags.to_le_bytes());
+            vectors.extend_from_slice(&policy);
+            vectors.extend_from_slice(&(copy_len as u32).to_le_bytes());
+            vectors.extend_from_slice(&payload[..copy_len]);
+            vectors.extend_from_slice(&exp_rc.to_le_bytes());
+            vectors.extend_from_slice(&exp_off.to_le_bytes());
+            vectors.extend_from_slice(&exp_m.to_le_bytes());
+            vectors.extend_from_slice(&exp_scan.to_le_bytes());
+        }
+
+        for (idx, &cnt) in code_counts.iter().enumerate() {
+            assert!(
+                cnt > 0,
+                "decision code -{} was not exercised in 5,000-call JSON gatekeeper silicon suite",
+                idx
+            );
+        }
+
+        let sym_bin = out_dir.join("gk_symbol.bin");
+        let vec_bin = out_dir.join("gk_vectors.bin");
+        let tramp_s = out_dir.join("trampoline.S");
+        let harness_c = out_dir.join("harness.c");
+        let harness_bin = out_dir.join("gk_silicon_harness");
+
+        let tramp_src = r#"
+.text
+.globl call_abi_checked
+.type call_abi_checked, @function
+call_abi_checked:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $24, %rsp
+    movq %rdi, 0(%rsp)
+    movq %rsp, 8(%rsp)
+    movq %r9, 16(%rsp)
+
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    movq %r8,  %rcx
+
+    movabsq $0xA5A5A5A5DEADBEEF, %rax
+    leaq -4096(%rsp), %r11
+    movq $512, %rbx
+.Lpoison_loop:
+    movq %rax, (%r11)
+    addq $8, %r11
+    decq %rbx
+    jnz .Lpoison_loop
+
+    movabsq $0x1111222233334444, %rbx
+    movabsq $0x2222333344445555, %rbp
+    movabsq $0x3333444455556666, %r12
+    movabsq $0x4444555566667777, %r13
+    movabsq $0x5555666677778888, %r14
+    movabsq $0x6666777788889999, %r15
+
+    movq 0(%rsp), %r10
+    call *%r10
+
+    xorq %rcx, %rcx
+    movabsq $0x1111222233334444, %rdx
+    cmpq %rdx, %rbx
+    je .Lok_rbx
+    orq $1, %rcx
+.Lok_rbx:
+    movabsq $0x2222333344445555, %rdx
+    cmpq %rdx, %rbp
+    je .Lok_rbp
+    orq $2, %rcx
+.Lok_rbp:
+    movabsq $0x3333444455556666, %rdx
+    cmpq %rdx, %r12
+    je .Lok_r12
+    orq $4, %rcx
+.Lok_r12:
+    movabsq $0x4444555566667777, %rdx
+    cmpq %rdx, %r13
+    je .Lok_r13
+    orq $8, %rcx
+.Lok_r13:
+    movabsq $0x5555666677778888, %rdx
+    cmpq %rdx, %r14
+    je .Lok_r14
+    orq $16, %rcx
+.Lok_r14:
+    movabsq $0x6666777788889999, %rdx
+    cmpq %rdx, %r15
+    je .Lok_r15
+    orq $32, %rcx
+.Lok_r15:
+    cmpq 8(%rsp), %rsp
+    je .Lok_rsp
+    orq $64, %rcx
+.Lok_rsp:
+    movq 16(%rsp), %r9
+    movq %rcx, (%r9)
+
+    addq $24, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
+.size call_abi_checked, .-call_abi_checked
+.section .note.GNU-stack,"",@progbits
+"#;
+
+        let harness_src = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+extern uint64_t call_abi_checked(
+    void *fn,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t *clobber_mask
+);
+
+typedef struct {
+    uint8_t *base;
+    uint8_t *data;
+    size_t data_size;
+    size_t total_size;
+} GuardedMem;
+
+static GuardedMem alloc_guarded_rw(size_t data_pages_bytes) {
+    const size_t page = 4096;
+    size_t total = page + data_pages_bytes + page;
+    void *raw = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) { perror("mmap"); exit(2); }
+    uint8_t *b = (uint8_t *)raw;
+    if (mprotect(b, page, PROT_NONE) != 0) { perror("mprotect lo"); exit(2); }
+    if (mprotect(b + page + data_pages_bytes, page, PROT_NONE) != 0) { perror("mprotect hi"); exit(2); }
+    GuardedMem g = { b, b + page, data_pages_bytes, total };
+    return g;
+}
+
+static GuardedMem load_guarded_rx(const uint8_t *code, size_t n) {
+    size_t data_pages = ((n + 4095) / 4096) * 4096;
+    GuardedMem g = alloc_guarded_rw(data_pages);
+    memset(g.data, 0xCC, data_pages);
+    memcpy(g.data, code, n);
+    if (mprotect(g.data, data_pages, PROT_READ | PROT_EXEC) != 0) {
+        perror("mprotect RX");
+        exit(2);
+    }
+    return g;
+}
+
+static uint64_t rd_u64(const uint8_t *p) {
+    uint64_t v = 0;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    FILE *fc = fopen(argv[1], "rb");
+    if (!fc) return 2;
+    fseek(fc, 0, SEEK_END);
+    long csz = ftell(fc);
+    rewind(fc);
+    uint8_t *code = (uint8_t *)malloc((size_t)csz);
+    if (!code || fread(code, 1, (size_t)csz, fc) != (size_t)csz) return 2;
+    fclose(fc);
+
+    FILE *fv = fopen(argv[2], "rb");
+    if (!fv) return 2;
+    uint64_t total_calls = 0;
+    if (fread(&total_calls, 8, 1, fv) != 1) return 2;
+
+    GuardedMem rx_a = load_guarded_rx(code, (size_t)csz);
+    GuardedMem rx_b = { NULL, NULL, 0, 0 };
+    void *active_fn = rx_a.data;
+
+    GuardedMem req_mem = alloc_guarded_rw(4096);
+    GuardedMem pol_mem = alloc_guarded_rw(4096);
+    uint8_t req_snap[4096];
+    uint8_t pol_hdr_snap[32];
+
+    uint64_t mismatches = 0, clobbers = 0, req_mutations = 0, hotswaps = 0;
+
+    for (uint64_t i = 0; i < total_calls; i++) {
+        if (i == total_calls / 2) {
+            rx_b = load_guarded_rx(code, (size_t)csz);
+            if (mprotect(rx_a.data, rx_a.data_size, PROT_NONE) != 0) return 2;
+            active_fn = rx_b.data;
+            hotswaps++;
+        }
+
+        uint64_t req_len = 0, flags = 0;
+        uint8_t pol_in[512];
+        uint32_t plen = 0;
+        if (fread(&req_len, 8, 1, fv) != 1 ||
+            fread(&flags, 8, 1, fv) != 1 ||
+            fread(pol_in, 1, 512, fv) != 512 ||
+            fread(&plen, 4, 1, fv) != 1 ||
+            plen > 4096) return 2;
+        memset(req_mem.data, 0, 4096);
+        if (plen > 0 && fread(req_mem.data, 1, plen, fv) != plen) return 2;
+        int64_t exp_rc = 0, exp_m = 0;
+        uint64_t exp_off = 0, exp_scan = 0;
+        if (fread(&exp_rc, 8, 1, fv) != 1 ||
+            fread(&exp_off, 8, 1, fv) != 1 ||
+            fread(&exp_m, 8, 1, fv) != 1 ||
+            fread(&exp_scan, 8, 1, fv) != 1) return 2;
+
+        uint8_t *pol = (i & 1) ? (pol_mem.data + 4096 - 512) : pol_mem.data;
+        memcpy(pol, pol_in, 512);
+        memcpy(req_snap, req_mem.data, 4096);
+        memcpy(pol_hdr_snap, pol_in, 32);
+
+        uint64_t clob = 0;
+        uint64_t rc_u = call_abi_checked(
+            active_fn,
+            (uint64_t)(uintptr_t)req_mem.data,
+            (uint64_t)(uintptr_t)pol,
+            req_len,
+            flags,
+            &clob
+        );
+        int64_t got_rc = (int64_t)rc_u;
+        int64_t got_dec = (int64_t)rd_u64(pol + 96);
+        uint64_t got_off = rd_u64(pol + 104);
+        int64_t got_m = (int64_t)rd_u64(pol + 112);
+        uint64_t got_scan = rd_u64(pol + 120);
+
+        if (clob != 0) clobbers++;
+        if (memcmp(req_mem.data, req_snap, 4096) != 0) req_mutations++;
+        if (memcmp(pol, pol_hdr_snap, 32) != 0 ||
+            got_rc != exp_rc ||
+            got_dec != exp_rc ||
+            got_off != exp_off ||
+            got_m != exp_m ||
+            got_scan != exp_scan) {
+            if (mismatches < 5) {
+                fprintf(stderr,
+                    "MISMATCH call=%llu got=(rc=%lld dec=%lld off=%llu m=%lld scan=%llu) exp=(rc=%lld off=%llu m=%lld scan=%llu)\n",
+                    (unsigned long long)i,
+                    (long long)got_rc, (long long)got_dec, (unsigned long long)got_off,
+                    (long long)got_m, (unsigned long long)got_scan,
+                    (long long)exp_rc, (unsigned long long)exp_off,
+                    (long long)exp_m, (unsigned long long)exp_scan);
+            }
+            mismatches++;
+        }
+    }
+
+    fclose(fv);
+    free(code);
+    printf("CALLS=%llu MISMATCHES=%llu CLOBBERS=%llu REQ_MUTATIONS=%llu HOTSWAPS=%llu\n",
+        (unsigned long long)total_calls,
+        (unsigned long long)mismatches,
+        (unsigned long long)clobbers,
+        (unsigned long long)req_mutations,
+        (unsigned long long)hotswaps);
+    return (mismatches == 0 && clobbers == 0 && req_mutations == 0 && hotswaps == 1) ? 0 : 1;
+}
+"#;
+
+        fs::write(&sym_bin, &symbol_bytes).expect("write symbol bin");
+        fs::write(&vec_bin, &vectors).expect("write vectors bin");
+        fs::write(&tramp_s, tramp_src.as_bytes()).expect("write trampoline.S");
+        fs::write(&harness_c, harness_src.as_bytes()).expect("write harness.c");
+
+        let cc = std::env::var("CC")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let nix_clang =
+                    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+                if Path::new(nix_clang).is_file() {
+                    nix_clang.to_string()
+                } else {
+                    "cc".to_string()
+                }
+            });
+
+        let compile = Command::new(&cc)
+            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg(&harness_c)
+            .arg(&tramp_s)
+            .arg("-o")
+            .arg(&harness_bin)
+            .output()
+            .expect("spawn host C compiler");
+        assert!(
+            compile.status.success(),
+            "failed compiling JSON gatekeeper silicon harness:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let run = Command::new(&harness_bin)
+            .arg(&sym_bin)
+            .arg(&vec_bin)
+            .output()
+            .expect("run JSON gatekeeper Zen 5 PROT_NONE silicon harness");
+        let stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+        assert!(
+            run.status.success(),
+            "5,000-call JSON gatekeeper Zen 5 PROT_NONE parity harness failed (text_len={} B, stack={} B):\nstdout: {stdout}\nstderr: {stderr}",
             report.symbol_text_len,
             report.static_stack_bound_bytes
         );

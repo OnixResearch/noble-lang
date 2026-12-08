@@ -1,0 +1,1295 @@
+// Pure Noble SSA RFC 8259 JSON-Aware MCP Egress Gatekeeper (`mcp_json_egress_gatekeeper`)
+//
+// Replaces fixed-offset scanning with a full single-pass RFC 8259 streaming JSON state machine:
+//   a. Arbitrary whitespace (` `, `\t`, `\n`, `\r`) and arbitrary top-level key ordering
+//   b. Fail-closed top-level duplicate key rejection (`-6 = E_DUPLICATE_KEY`), including
+//      `\uXXXX`-escaped key aliases (e.g. `"method"` vs `"\u006dethod"`)
+//   c. Full RFC 8259 string escape + `\uXXXX` Unicode escape decoding catching
+//      `\u002e\u002e` / `.\u002e` / `\u002e.` / `..` path traversal (`-4 = E_TRAVERSAL`) and
+//      `\u003b` `;`, `\u007c` `|`, `\u0060` `` ` ``, `\u0024` `$`, `\u0000`..`\u001f`
+//      (outside `\t\n\r`), `\u007f`, and strict-mode `\` (`-3 = E_FORBIDDEN_CHAR`)
+//   d. Explicit 32-level `{}`/`[]` bracket-type stack validation + rejection of trailing
+//      multi-object payloads (`{...}{...}`), trailing commas, and invalid RFC 8259 numbers/literals
+//   e. Exact allowlist enforcement for MCP methods (`initialize`, `tools/list`, `tools/call`,
+//      `resources/list`, `resources/read`, `ping`) with structural read-only `%req` (`@pre readable_const`)
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %req     : u8* (4096 B, strictly READ-ONLY — `@pre readable_const 0 4096`)
+//   rsi = %policy  : u8* (512 B, `@pre writable_const 1 512`)
+//   rdx = %req_len : i64 (raw wire request byte length; unsigned bounds checked)
+//   rcx = %flags   : i64 (bit 0 = STRICT_BACKSLASH; bit 1 = REQUIRE_JSONRPC_2_0)
+//   rax = decision : i64
+//
+// Policy buffer layout (`%policy`, 512 bytes):
+//   [0..8)    u64 min_len            (must satisfy 2 <= min_len <= max_len <= 4096)
+//   [8..16)   u64 max_len            (must satisfy max_len <= 4096)
+//   [16..24)  u64 max_depth          (must satisfy 1 <= max_depth <= 32)
+//   [24..32)  u64 reserved
+//   [32..64)  32 B internal `{}`/`[]` nesting stack scratch (1 = object, 2 = array)
+//   [64..96)  32 B reserved scratch
+//   [96..104) i64 audit.decision_code     (0=ALLOW, -1=E_LEN, -2=E_JSON_SYNTAX,
+//                                          -3=E_FORBIDDEN_CHAR, -4=E_TRAVERSAL,
+//                                          -5=E_METHOD_DENIED, -6=E_DUPLICATE_KEY)
+//   [104..112) u64 audit.offending_offset (0 on ALLOW/E_LEN/missing-method; byte offset on DENY)
+//   [112..120) i64 audit.matched_method   (0=initialize, 1=tools/list, 2=tools/call,
+//                                          3=resources/list, 4=resources/read, 5=ping; -1 on DENY)
+//   [120..128) u64 audit.scanned_bytes    (bytes inspected before decision)
+//   [128..512) 16 x 24 B top-level key deduplication table scratch
+@pre readable_const 0 4096
+@pre writable_const 1 512
+fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c96 = const 96
+  %c104 = const 104
+  %c112 = const 112
+  %c120 = const 120
+  %c128 = const 128
+  %c255 = const 255
+  %c504 = const 504
+  %c511 = const 511
+  %c4095 = const 4095
+  %c4096 = const 4096
+
+  // Dual 64-bit hash constants for >16 B or non-ASCII top-level keys
+
+  // Exact little-endian packed ASCII constants for JSON-RPC keys, version, literals & 6 MCP methods
+
+  %min_len = buf.load.u64 %policy, %c0
+  %max_len = buf.load.u64 %policy, %c8
+  %max_depth = buf.load.u64 %policy, %c16
+  %strict_bs = i64.and %flags, %c1
+  %req_jsonrpc = i64.and %flags, %c2
+  let mut %_k0 = 0
+  let mut %_k1 = 0
+  let mut %_t0 = 0
+  let mut %_t1 = 0
+  let mut %_t2 = 0
+  let mut %_t3 = 0
+  let mut %_t4 = 0
+  let mut %_t5 = 0
+  let mut %_t6 = 0
+  let mut %_t7 = 0
+  let mut %_t8 = 0
+  let mut %_t9 = 0
+  let mut %_t10 = 0
+  let mut %_t11 = 0
+  let mut %_t12 = 0
+  let mut %_t13 = 0
+
+  let mut %decision = -1
+  let mut %offending = 0
+  let mut %matched_method = -1
+  let mut %scanned = 0
+
+  // Step 1: Policy & length bounds validation
+  %_t0 = i64.ule %c2, %min_len
+  %_t1 = i64.ule %max_len, %c4096
+  %_t2 = i64.ule %min_len, %max_len
+  %_t3 = i64.ule %min_len, %req_len
+  %_t4 = i64.ule %req_len, %max_len
+  %len_le4096 = i64.ule %req_len, %c4096
+  %_t5 = i64.ule %c1, %max_depth
+  %_t6 = i64.ule %max_depth, %c32
+  %_t7 = i64.and %_t0, %_t1
+  %_t0 = i64.and %_t7, %_t2
+  %_t1 = i64.and %_t0, %_t3
+  %_t0 = i64.and %_t1, %_t4
+  %_t1 = i64.and %_t0, %len_le4096
+  %_t0 = i64.and %_t1, %_t5
+  %bounds_ok = i64.and %_t0, %_t6
+
+  if %bounds_ok {
+    if %len_le4096 {
+    let mut %err = 0
+    let mut %err_off = 0
+    let mut %expect = 0
+    let mut %tok_mode = 0
+    let mut %depth = 0
+    let mut %top_key_count = 0
+    let mut %val_role = 0
+    let mut %method_id = -1
+    let mut %method_off = 0
+    let mut %jsonrpc_state = 0
+    let mut %jsonrpc_off = 0
+
+    // String & escape parser state
+    let mut %str_role = 0
+    let mut %str_esc = 0
+    let mut %u_rem = 0
+    let mut %u_acc = 0
+    let mut %esc_start_off = 0
+    let mut %str_start_off = 0
+    let mut %str_len = 0
+    let mut %str_w0 = 0
+    let mut %str_w1 = 0
+    let mut %str_ascii = 1
+    let mut %str_h1 = 0
+    let mut %str_h2 = 0
+    let mut %str_prev_dot = 0
+    let mut %str_prev_dot_off = 0
+
+    // Literal & number parser state
+    let mut %lit_expect = 0
+    let mut %lit_rem = 0
+    let mut %num_st = 0
+
+    for %i in 0..%req_len {
+      %_t0 = i64.eq %err, %c0
+      if %_t0 {
+        %_t0 = i64.and %i, %c4095
+        %ch = buf.load.u8 %req, %_t0
+        %_t0 = i64.add %i, %c1
+        %scanned = copy %_t0
+
+        let mut %consumed = 0
+        let mut %start_str = 0
+
+        // -----------------------------------------------------------------
+        // Phase A: TOK_STRING (%tok_mode == 1)
+        // -----------------------------------------------------------------
+        %_t0 = i64.eq %tok_mode, %c1
+        if %_t0 {
+          %consumed = copy %c1
+          let mut %emit_char = 0
+          let mut %cp = 0
+          let mut %cp_off = 0
+
+          %_t0 = i64.eq %str_esc, %c0
+          %esc1 = i64.eq %str_esc, %c1
+          %esc2 = i64.eq %str_esc, %c2
+
+          if %_t0 {
+            %_k0 = const 34
+            %_t0 = i64.eq %ch, %_k0
+            if %_t0 {
+              // End of JSON string token
+              %_t0 = i64.eq %str_role, %c1
+              %role_sub_key = i64.eq %str_role, %c2
+              if %_t0 {
+                // Build exact (<=16 ASCII) or 128-bit dual-hash key signature
+                %_t0 = i64.ule %str_len, %c16
+                %_t1 = i64.and %_t0, %str_ascii
+                let mut %sig_len = 0
+                let mut %sig_k1 = 0
+                let mut %sig_k2 = 0
+                if %_t1 {
+                  %sig_len = copy %str_len
+                  %sig_k1 = copy %str_w0
+                  %sig_k2 = copy %str_w1
+                } else {
+                  %_k0 = const 0x80000000
+                  %sig_len = i64.or %str_len, %_k0
+                  %sig_k1 = copy %str_h1
+                  %sig_k2 = copy %str_h2
+                }
+
+                // Check for duplicate top-level key across recorded keys
+                for %k in 0..%c16 {
+                  %_t0 = i64.ult %k, %top_key_count
+                  %_t1 = i64.eq %err, %c0
+                  %_t2 = i64.and %_t0, %_t1
+                  if %_t2 {
+                    %_t0 = i64.mul %k, %c24
+                    %_t1 = i64.add %c128, %_t0
+                    %_t0 = i64.and %_t1, %c504
+                    %_t2 = i64.add %_t1, %c8
+                    %_t3 = i64.and %_t2, %c504
+                    %_t2 = i64.add %_t1, %c16
+                    %_t1 = i64.and %_t2, %c504
+                    %_t2 = buf.load.u64 %policy, %_t0
+                    %_t0 = buf.load.u64 %policy, %_t3
+                    %_t3 = buf.load.u64 %policy, %_t1
+                    %_t1 = i64.eq %_t2, %sig_len
+                    %_t2 = i64.eq %_t0, %sig_k1
+                    %_t0 = i64.eq %_t3, %sig_k2
+                    %_t3 = i64.and %_t1, %_t2
+                    %_t1 = i64.and %_t3, %_t0
+                    if %_t1 {
+                      %_k0 = const -6
+                      %err = copy %_k0
+                      %err_off = copy %str_start_off
+                    } else {
+                    }
+                  } else {
+                  }
+                }
+
+                %_t0 = i64.eq %err, %c0
+                if %_t0 {
+                  %_t0 = i64.ult %top_key_count, %c16
+                  if %_t0 {
+                    %_t0 = i64.mul %top_key_count, %c24
+                    %_t1 = i64.add %c128, %_t0
+                    %_t0 = i64.and %_t1, %c504
+                    %_t2 = i64.add %_t1, %c8
+                    %_t3 = i64.and %_t2, %c504
+                    %_t2 = i64.add %_t1, %c16
+                    %_t1 = i64.and %_t2, %c504
+                    buf.store.u64 %policy, %_t0, %sig_len
+                    buf.store.u64 %policy, %_t3, %sig_k1
+                    buf.store.u64 %policy, %_t1, %sig_k2
+                    %top_key_count = i64.add %top_key_count, %c1
+
+                    // Classify top-level key ("method" -> 1, "jsonrpc" -> 2, other -> 0)
+                    %val_role = copy %c0
+                    %_t0 = i64.eq %str_len, %c6
+                    %_k0 = const 0x0000646f6874656d
+                    %_t1 = i64.eq %str_w0, %_k0
+                    %_t2 = i64.eq %str_w1, %c0
+                    %_t3 = i64.and %str_ascii, %_t0
+                    %_t0 = i64.and %_t1, %_t2
+                    %_t1 = i64.and %_t3, %_t0
+                    if %_t1 {
+                      %val_role = copy %c1
+                    } else {
+                    }
+
+                    %_t0 = i64.eq %str_len, %c7
+                    %_k0 = const 0x006370726e6f736a
+                    %_t1 = i64.eq %str_w0, %_k0
+                    %_t2 = i64.eq %str_w1, %c0
+                    %_t3 = i64.and %str_ascii, %_t0
+                    %_t0 = i64.and %_t1, %_t2
+                    %_t1 = i64.and %_t3, %_t0
+                    if %_t1 {
+                      %val_role = copy %c2
+                    } else {
+                    }
+
+                    %expect = copy %c3
+                    %tok_mode = copy %c0
+                  } else {
+                    %_k0 = const -2
+                    %err = copy %_k0
+                    %err_off = copy %str_start_off
+                  }
+                } else {
+                }
+              } else {
+                if %role_sub_key {
+                  %expect = copy %c3
+                  %tok_mode = copy %c0
+                } else {
+                  // String value (str_role == 3)
+                  %_t0 = i64.eq %depth, %c1
+                  %_t1 = i64.eq %val_role, %c1
+                  %_t2 = i64.and %_t0, %_t1
+                  if %_t2 {
+                    %_k0 = const -2
+                    %method_id = copy %_k0
+                    %method_off = copy %str_start_off
+
+                    %_k0 = const 10
+                    %_t1 = i64.eq %str_len, %_k0
+                    %_k0 = const 14
+                    %_t2 = i64.eq %str_len, %_k0
+                    %_t3 = i64.eq %str_len, %c4
+                    %_t4 = i64.and %str_ascii, %_t1
+                    %_t1 = i64.and %str_ascii, %_t2
+                    %_t2 = i64.and %str_ascii, %_t3
+
+                    // 0: initialize
+                    %_k0 = const 0x696c616974696e69
+                    %_t3 = i64.eq %str_w0, %_k0
+                    %_k0 = const 0x000000000000657a
+                    %_t5 = i64.eq %str_w1, %_k0
+                    %_t6 = i64.and %_t3, %_t5
+                    %_t3 = i64.and %_t4, %_t6
+                    if %_t3 {
+                      %method_id = copy %c0
+                    } else {
+                    }
+
+                    // 1: tools/list
+                    %_k0 = const 0x696c2f736c6f6f74
+                    %_t3 = i64.eq %str_w0, %_k0
+                    %_k0 = const 0x0000000000007473
+                    %_t5 = i64.eq %str_w1, %_k0
+                    %_t6 = i64.and %_t3, %_t5
+                    %_t3 = i64.and %_t4, %_t6
+                    if %_t3 {
+                      %method_id = copy %c1
+                    } else {
+                    }
+
+                    // 2: tools/call
+                    %_k0 = const 0x61632f736c6f6f74
+                    %_t3 = i64.eq %str_w0, %_k0
+                    %_k0 = const 0x0000000000006c6c
+                    %_t5 = i64.eq %str_w1, %_k0
+                    %_t6 = i64.and %_t3, %_t5
+                    %_t3 = i64.and %_t4, %_t6
+                    if %_t3 {
+                      %method_id = copy %c2
+                    } else {
+                    }
+
+                    // 3: resources/list
+                    %_k0 = const 0x656372756f736572
+                    %_t3 = i64.eq %str_w0, %_k0
+                    %_k0 = const 0x00007473696c2f73
+                    %_t4 = i64.eq %str_w1, %_k0
+                    %_t5 = i64.and %_t3, %_t4
+                    %_t4 = i64.and %_t1, %_t5
+                    if %_t4 {
+                      %method_id = copy %c3
+                    } else {
+                    }
+
+                    // 4: resources/read
+                    %_k0 = const 0x0000646165722f73
+                    %_t4 = i64.eq %str_w1, %_k0
+                    %_t5 = i64.and %_t3, %_t4
+                    %_t3 = i64.and %_t1, %_t5
+                    if %_t3 {
+                      %method_id = copy %c4
+                    } else {
+                    }
+
+                    // 5: ping
+                    %_k0 = const 0x00000000676e6970
+                    %_t1 = i64.eq %str_w0, %_k0
+                    %_t3 = i64.eq %str_w1, %c0
+                    %_t4 = i64.and %_t1, %_t3
+                    %_t1 = i64.and %_t2, %_t4
+                    if %_t1 {
+                      %method_id = copy %c5
+                    } else {
+                    }
+
+                    %val_role = copy %c0
+                  } else {
+                  }
+
+                  %_t1 = i64.eq %val_role, %c2
+                  %_t2 = i64.and %_t0, %_t1
+                  if %_t2 {
+                    %_t0 = i64.eq %str_len, %c3
+                    %_k0 = const 0x0000000000302e32
+                    %_t1 = i64.eq %str_w0, %_k0
+                    %_t2 = i64.eq %str_w1, %c0
+                    %_t3 = i64.and %str_ascii, %_t0
+                    %_t0 = i64.and %_t1, %_t2
+                    %_t1 = i64.and %_t3, %_t0
+                    if %_t1 {
+                      %jsonrpc_state = copy %c1
+                    } else {
+                      %jsonrpc_state = copy %c2
+                      %jsonrpc_off = copy %str_start_off
+                    }
+                    %val_role = copy %c0
+                  } else {
+                  }
+
+                  %expect = copy %c6
+                  %tok_mode = copy %c0
+                }
+              }
+            } else {
+              %_k0 = const 92
+              %_t0 = i64.eq %ch, %_k0
+              if %_t0 {
+                %str_esc = copy %c1
+                %esc_start_off = copy %i
+              } else {
+                %_t0 = i64.ult %ch, %c32
+                if %_t0 {
+                  %_k0 = const -3
+                  %err = copy %_k0
+                  %err_off = copy %i
+                } else {
+                  %emit_char = copy %c1
+                  %cp = copy %ch
+                  %cp_off = copy %i
+                }
+              }
+            }
+          } else {
+          }
+
+          if %esc1 {
+            let mut %esc_valid = 0
+            %_k0 = const 34
+            %_t0 = i64.eq %ch, %_k0
+            if %_t0 {
+              %esc_valid = copy %c1
+              %emit_char = copy %c1
+              %_k0 = const 34
+              %cp = copy %_k0
+              %cp_off = copy %esc_start_off
+              %str_esc = copy %c0
+            } else {
+            }
+            %_k0 = const 92
+            %_t0 = i64.eq %ch, %_k0
+            if %_t0 {
+              %esc_valid = copy %c1
+              %emit_char = copy %c1
+              %_k0 = const 92
+              %cp = copy %_k0
+              %cp_off = copy %esc_start_off
+              %str_esc = copy %c0
+            } else {
+            }
+            %_k0 = const 47
+            %_t0 = i64.eq %ch, %_k0
+            if %_t0 {
+              %esc_valid = copy %c1
+              %emit_char = copy %c1
+              %_k0 = const 47
+              %cp = copy %_k0
+              %cp_off = copy %esc_start_off
+              %str_esc = copy %c0
+            } else {
+            }
+            %_k0 = const 98
+            %_t0 = i64.eq %ch, %_k0
+            if %_t0 {
+              %esc_valid = copy %c1
+              %emit_char = copy %c1
+              %cp = copy %c8
+              %cp_off = copy %esc_start_off
+              %str_esc = copy %c0
+            } else {
+            }
+            %_k0 = const 102
+            %_t0 = i64.eq %ch, %_k0
+            if %_t0 {
+              %esc_valid = copy %c1
+              %emit_char = copy %c1
+              %_k0 = const 12
+              %cp = copy %_k0
+              %cp_off = copy %esc_start_off
+              %str_esc = copy %c0
+            } else {
+            }
+            %_k0 = const 110
+            %_t0 = i64.eq %ch, %_k0
+            if %_t0 {
+              %esc_valid = copy %c1
+              %emit_char = copy %c1
+              %_k0 = const 10
+              %cp = copy %_k0
+              %cp_off = copy %esc_start_off
+              %str_esc = copy %c0
+            } else {
+            }
+            %_k0 = const 114
+            %_t0 = i64.eq %ch, %_k0
+            if %_t0 {
+              %esc_valid = copy %c1
+              %emit_char = copy %c1
+              %_k0 = const 13
+              %cp = copy %_k0
+              %cp_off = copy %esc_start_off
+              %str_esc = copy %c0
+            } else {
+            }
+            %_k0 = const 116
+            %_t0 = i64.eq %ch, %_k0
+            if %_t0 {
+              %esc_valid = copy %c1
+              %emit_char = copy %c1
+              %_k0 = const 9
+              %cp = copy %_k0
+              %cp_off = copy %esc_start_off
+              %str_esc = copy %c0
+            } else {
+            }
+            %_k0 = const 117
+            %_t0 = i64.eq %ch, %_k0
+            if %_t0 {
+              %esc_valid = copy %c1
+              %str_esc = copy %c2
+              %u_rem = copy %c4
+              %u_acc = copy %c0
+            } else {
+            }
+            %_t0 = i64.eq %esc_valid, %c0
+            if %_t0 {
+              %_k0 = const -2
+              %err = copy %_k0
+              %err_off = copy %i
+            } else {
+            }
+          } else {
+          }
+
+          if %esc2 {
+            // Decode 1 hex nibble for \uXXXX
+            %_k0 = const 48
+            %_t0 = i64.ule %_k0, %ch
+            %_k0 = const 57
+            %_t1 = i64.ule %ch, %_k0
+            %_t2 = i64.and %_t0, %_t1
+            %_k0 = const 97
+            %_t0 = i64.ule %_k0, %ch
+            %_k0 = const 102
+            %_t1 = i64.ule %ch, %_k0
+            %_t3 = i64.and %_t0, %_t1
+            %_k0 = const 65
+            %_t0 = i64.ule %_k0, %ch
+            %_k0 = const 70
+            %_t1 = i64.ule %ch, %_k0
+            %_t4 = i64.and %_t0, %_t1
+            %_t0 = i64.or %_t2, %_t3
+            %_t1 = i64.or %_t0, %_t4
+
+            if %_t1 {
+              let mut %nib = 0
+              if %_t2 {
+                %_k0 = const 48
+                %nib = i64.sub %ch, %_k0
+              } else {
+              }
+              if %_t3 {
+                %_k0 = const 87
+                %nib = i64.sub %ch, %_k0
+              } else {
+              }
+              if %_t4 {
+                %_k0 = const 55
+                %nib = i64.sub %ch, %_k0
+              } else {
+              }
+              %_t0 = i64.shl %u_acc, %c4
+              %u_acc = i64.or %_t0, %nib
+              %u_rem = i64.sub %u_rem, %c1
+              %_t0 = i64.eq %u_rem, %c0
+              if %_t0 {
+                %emit_char = copy %c1
+                %cp = copy %u_acc
+                %cp_off = copy %esc_start_off
+                %str_esc = copy %c0
+              } else {
+              }
+            } else {
+              %_k0 = const -2
+              %err = copy %_k0
+              %err_off = copy %i
+            }
+          } else {
+          }
+
+          // Inspect & accumulate decoded string codepoint %cp
+          %_t0 = i64.eq %emit_char, %c1
+          %_t1 = i64.eq %err, %c0
+          %_t2 = i64.and %_t0, %_t1
+          if %_t2 {
+            %_t0 = i64.ult %cp, %c32
+            %_k0 = const 9
+            %_t1 = i64.eq %cp, %_k0
+            %_k0 = const 10
+            %_t2 = i64.eq %cp, %_k0
+            %_k0 = const 13
+            %_t3 = i64.eq %cp, %_k0
+            %_t4 = i64.or %_t1, %_t2
+            %_t1 = i64.or %_t4, %_t3
+            %_t2 = i64.eq %_t1, %c0
+            %_t1 = i64.and %_t0, %_t2
+
+            %_k0 = const 127
+            %_t0 = i64.eq %cp, %_k0
+            %_k0 = const 59
+            %_t2 = i64.eq %cp, %_k0
+            %_k0 = const 124
+            %_t3 = i64.eq %cp, %_k0
+            %_t4 = i64.eq %cp, %c96
+            %_k0 = const 36
+            %_t5 = i64.eq %cp, %_k0
+            %_k0 = const 92
+            %_t6 = i64.eq %cp, %_k0
+            %_t7 = i64.and %strict_bs, %_t6
+
+            %_t6 = i64.or %_t1, %_t0
+            %_t0 = i64.or %_t6, %_t2
+            %_t1 = i64.or %_t0, %_t3
+            %_t0 = i64.or %_t1, %_t4
+            %_t1 = i64.or %_t0, %_t5
+            %_t0 = i64.or %_t1, %_t7
+
+            if %_t0 {
+              %_k0 = const -3
+              %err = copy %_k0
+              %err_off = copy %cp_off
+            } else {
+              %_k0 = const 46
+              %_t0 = i64.eq %cp, %_k0
+              if %_t0 {
+                %_t0 = i64.eq %str_prev_dot, %c1
+                if %_t0 {
+                  %_k0 = const -4
+                  %err = copy %_k0
+                  %err_off = copy %str_prev_dot_off
+                } else {
+                  %str_prev_dot = copy %c1
+                  %str_prev_dot_off = copy %cp_off
+                }
+              } else {
+                %str_prev_dot = copy %c0
+              }
+            }
+
+            %_t0 = i64.eq %err, %c0
+            if %_t0 {
+              %_t0 = i64.ule %c128, %cp
+              if %_t0 {
+                %str_ascii = copy %c0
+              } else {
+              }
+              %_t0 = i64.ult %str_len, %c8
+              if %_t0 {
+                %_t0 = i64.shl %str_len, %c3
+                %_t1 = i64.and %cp, %c255
+                %_t2 = i64.shl %_t1, %_t0
+                %str_w0 = i64.or %str_w0, %_t2
+              } else {
+                %_t0 = i64.ult %str_len, %c16
+                if %_t0 {
+                  %_t0 = i64.sub %str_len, %c8
+                  %_t1 = i64.shl %_t0, %c3
+                  %_t0 = i64.and %cp, %c255
+                  %_t2 = i64.shl %_t0, %_t1
+                  %str_w1 = i64.or %str_w1, %_t2
+                } else {
+                }
+              }
+              %_t0 = i64.xor %str_h1, %cp
+              %_k0 = const 0x00000100000001b3
+              %str_h1 = i64.mul %_t0, %_k0
+              %_t0 = i64.xor %str_h2, %cp
+              %_k0 = const 0xbf58476d1ce4e5b9
+              %_t1 = i64.mul %_t0, %_k0
+              %_k0 = const 0x94d049bb133111eb
+              %str_h2 = i64.add %_t1, %_k0
+              %str_len = i64.add %str_len, %c1
+            } else {
+            }
+          } else {
+          }
+        } else {
+        }
+
+        // -----------------------------------------------------------------
+        // Phase B: TOK_LIT (%tok_mode == 2: true / false / null)
+        // -----------------------------------------------------------------
+        %_t0 = i64.eq %consumed, %c0
+        %_t1 = i64.eq %tok_mode, %c2
+        %_t2 = i64.and %_t0, %_t1
+        if %_t2 {
+          %consumed = copy %c1
+          %_t0 = i64.and %lit_expect, %c255
+          %_t1 = i64.eq %ch, %_t0
+          if %_t1 {
+            %lit_expect = i64.shr %lit_expect, %c8
+            %lit_rem = i64.sub %lit_rem, %c1
+            %_t0 = i64.eq %lit_rem, %c0
+            if %_t0 {
+              %tok_mode = copy %c0
+              %expect = copy %c6
+            } else {
+            }
+          } else {
+            %_k0 = const -2
+            %err = copy %_k0
+            %err_off = copy %i
+          }
+        } else {
+        }
+
+        // -----------------------------------------------------------------
+        // Phase C: TOK_NUM (%tok_mode == 3: RFC 8259 JSON number)
+        // -----------------------------------------------------------------
+        %_t0 = i64.eq %consumed, %c0
+        %_t1 = i64.eq %tok_mode, %c3
+        %_t2 = i64.and %_t0, %_t1
+        if %_t2 {
+          %_k0 = const 48
+          %_t0 = i64.ule %_k0, %ch
+          %_k0 = const 57
+          %_t1 = i64.ule %ch, %_k0
+          %_t2 = i64.and %_t0, %_t1
+          %_k0 = const 48
+          %_t0 = i64.eq %ch, %_k0
+          %_k0 = const 49
+          %_t3 = i64.ule %_k0, %ch
+          %_t4 = i64.and %_t3, %_t1
+          %_k0 = const 46
+          %_t1 = i64.eq %ch, %_k0
+          %_k0 = const 101
+          %_t3 = i64.eq %ch, %_k0
+          %_k0 = const 69
+          %_t5 = i64.eq %ch, %_k0
+          %_t6 = i64.or %_t3, %_t5
+          %_k0 = const 43
+          %_t3 = i64.eq %ch, %_k0
+          %_k0 = const 45
+          %_t5 = i64.eq %ch, %_k0
+          %_t7 = i64.or %_t3, %_t5
+
+          %_t3 = i64.eq %num_st, %c0
+          %_t5 = i64.eq %num_st, %c1
+          %_t8 = i64.eq %num_st, %c2
+          %_t9 = i64.eq %num_st, %c3
+          %_t10 = i64.eq %num_st, %c4
+          %_t11 = i64.eq %num_st, %c5
+          %_t12 = i64.eq %num_st, %c6
+          %_t13 = i64.eq %num_st, %c7
+
+          if %_t3 {
+            if %_t0 {
+              %num_st = copy %c1
+              %consumed = copy %c1
+            } else {
+              if %_t4 {
+                %num_st = copy %c2
+                %consumed = copy %c1
+              } else {
+                %_k0 = const -2
+                %err = copy %_k0
+                %err_off = copy %i
+                %consumed = copy %c1
+              }
+            }
+          } else {
+          }
+          if %_t5 {
+            if %_t1 {
+              %num_st = copy %c3
+              %consumed = copy %c1
+            } else {
+              if %_t6 {
+                %num_st = copy %c5
+                %consumed = copy %c1
+              } else {
+                %tok_mode = copy %c0
+                %expect = copy %c6
+              }
+            }
+          } else {
+          }
+          if %_t8 {
+            if %_t2 {
+              %consumed = copy %c1
+            } else {
+              if %_t1 {
+                %num_st = copy %c3
+                %consumed = copy %c1
+              } else {
+                if %_t6 {
+                  %num_st = copy %c5
+                  %consumed = copy %c1
+                } else {
+                  %tok_mode = copy %c0
+                  %expect = copy %c6
+                }
+              }
+            }
+          } else {
+          }
+          if %_t9 {
+            if %_t2 {
+              %num_st = copy %c4
+              %consumed = copy %c1
+            } else {
+              %_k0 = const -2
+              %err = copy %_k0
+              %err_off = copy %i
+              %consumed = copy %c1
+            }
+          } else {
+          }
+          if %_t10 {
+            if %_t2 {
+              %consumed = copy %c1
+            } else {
+              if %_t6 {
+                %num_st = copy %c5
+                %consumed = copy %c1
+              } else {
+                %tok_mode = copy %c0
+                %expect = copy %c6
+              }
+            }
+          } else {
+          }
+          if %_t11 {
+            if %_t7 {
+              %num_st = copy %c6
+              %consumed = copy %c1
+            } else {
+              if %_t2 {
+                %num_st = copy %c7
+                %consumed = copy %c1
+              } else {
+                %_k0 = const -2
+                %err = copy %_k0
+                %err_off = copy %i
+                %consumed = copy %c1
+              }
+            }
+          } else {
+          }
+          if %_t12 {
+            if %_t2 {
+              %num_st = copy %c7
+              %consumed = copy %c1
+            } else {
+              %_k0 = const -2
+              %err = copy %_k0
+              %err_off = copy %i
+              %consumed = copy %c1
+            }
+          } else {
+          }
+          if %_t13 {
+            if %_t2 {
+              %consumed = copy %c1
+            } else {
+              %tok_mode = copy %c0
+              %expect = copy %c6
+            }
+          } else {
+          }
+        } else {
+        }
+
+        // -----------------------------------------------------------------
+        // Phase D: Structural JSON grammar dispatch (%tok_mode == 0)
+        // -----------------------------------------------------------------
+        %_t0 = i64.eq %consumed, %c0
+        %_t1 = i64.eq %err, %c0
+        %_t2 = i64.eq %tok_mode, %c0
+        %_t3 = i64.and %_t0, %_t1
+        %_t0 = i64.and %_t3, %_t2
+
+        if %_t0 {
+          %_t0 = i64.eq %ch, %c32
+          %_k0 = const 9
+          %_t1 = i64.eq %ch, %_k0
+          %_k0 = const 10
+          %_t2 = i64.eq %ch, %_k0
+          %_k0 = const 13
+          %_t3 = i64.eq %ch, %_k0
+          %_t4 = i64.or %_t0, %_t1
+          %_t0 = i64.or %_t2, %_t3
+          %_t1 = i64.or %_t4, %_t0
+          %_t0 = i64.eq %_t1, %c0
+
+          if %_t0 {
+            %_t0 = i64.eq %expect, %c0
+            %_t1 = i64.eq %expect, %c1
+            %_t2 = i64.eq %expect, %c2
+            %_t3 = i64.eq %expect, %c3
+            %_t4 = i64.eq %expect, %c4
+            %_t5 = i64.eq %expect, %c5
+            %_t6 = i64.eq %expect, %c6
+            %_t7 = i64.eq %expect, %c7
+
+            let mut %parse_val = 0
+
+            // EXP_ROOT_OBJ (0): require `{`
+            if %_t0 {
+              %_k0 = const 123
+              %_t0 = i64.eq %ch, %_k0
+              if %_t0 {
+                buf.store.u8 %policy, %c32, %c1
+                %depth = copy %c1
+                %expect = copy %c1
+              } else {
+                %_k0 = const -2
+                %err = copy %_k0
+                %err_off = copy %i
+              }
+            } else {
+            }
+
+            // EXP_OBJ_KEY_OR_CLOSE (1): `}` or `"`
+            if %_t1 {
+              %_k0 = const 125
+              %_t0 = i64.eq %ch, %_k0
+              if %_t0 {
+                %depth = i64.sub %depth, %c1
+                %_t0 = i64.eq %depth, %c0
+                if %_t0 {
+                  %expect = copy %c7
+                } else {
+                  %expect = copy %c6
+                }
+              } else {
+                %_k0 = const 34
+                %_t0 = i64.eq %ch, %_k0
+                if %_t0 {
+                  %start_str = copy %c1
+                  %_t0 = i64.eq %depth, %c1
+                  if %_t0 {
+                    %str_role = copy %c1
+                  } else {
+                    %str_role = copy %c2
+                  }
+                } else {
+                  %_k0 = const -2
+                  %err = copy %_k0
+                  %err_off = copy %i
+                }
+              }
+            } else {
+            }
+
+            // EXP_OBJ_KEY (2): MUST be `"` (forbids trailing comma)
+            if %_t2 {
+              %_k0 = const 34
+              %_t0 = i64.eq %ch, %_k0
+              if %_t0 {
+                %start_str = copy %c1
+                %_t0 = i64.eq %depth, %c1
+                if %_t0 {
+                  %str_role = copy %c1
+                } else {
+                  %str_role = copy %c2
+                }
+              } else {
+                %_k0 = const -2
+                %err = copy %_k0
+                %err_off = copy %i
+              }
+            } else {
+            }
+
+            // EXP_COLON (3): MUST be `:`
+            if %_t3 {
+              %_k0 = const 58
+              %_t0 = i64.eq %ch, %_k0
+              if %_t0 {
+                %expect = copy %c4
+              } else {
+                %_k0 = const -2
+                %err = copy %_k0
+                %err_off = copy %i
+              }
+            } else {
+            }
+
+            // EXP_VALUE (4)
+            if %_t4 {
+              %parse_val = copy %c1
+            } else {
+            }
+
+            // EXP_ARR_VAL_OR_CLOSE (5): `]` or any JSON value
+            if %_t5 {
+              %_k0 = const 93
+              %_t0 = i64.eq %ch, %_k0
+              if %_t0 {
+                %depth = i64.sub %depth, %c1
+                %_t0 = i64.eq %depth, %c0
+                if %_t0 {
+                  %expect = copy %c7
+                } else {
+                  %expect = copy %c6
+                }
+              } else {
+                %parse_val = copy %c1
+              }
+            } else {
+            }
+
+            // Shared JSON value starter for EXP_VALUE (4) and EXP_ARR_VAL_OR_CLOSE (5)
+            %_t0 = i64.eq %parse_val, %c1
+            if %_t0 {
+              // Top-level "method" and "jsonrpc" MUST have string values
+              %_t0 = i64.eq %depth, %c1
+              %_t1 = i64.ne %val_role, %c0
+              %_t2 = i64.and %_t0, %_t1
+              %_k0 = const 34
+              %_t0 = i64.eq %ch, %_k0
+              %_t1 = i64.eq %_t0, %c0
+              %_t3 = i64.and %_t2, %_t1
+
+              if %_t3 {
+                %_k0 = const -2
+                %err = copy %_k0
+                %err_off = copy %i
+              } else {
+                let mut %val_started = 0
+                if %_t0 {
+                  %val_started = copy %c1
+                  %start_str = copy %c1
+                  %str_role = copy %c3
+                } else {
+                }
+                %_k0 = const 123
+                %_t0 = i64.eq %ch, %_k0
+                if %_t0 {
+                  %val_started = copy %c1
+                  %_t0 = i64.ult %depth, %max_depth
+                  if %_t0 {
+                    %_t0 = i64.add %c32, %depth
+                    %_t1 = i64.and %_t0, %c511
+                    buf.store.u8 %policy, %_t1, %c1
+                    %depth = i64.add %depth, %c1
+                    %expect = copy %c1
+                  } else {
+                    %_k0 = const -2
+                    %err = copy %_k0
+                    %err_off = copy %i
+                  }
+                } else {
+                }
+                %_k0 = const 91
+                %_t0 = i64.eq %ch, %_k0
+                if %_t0 {
+                  %val_started = copy %c1
+                  %_t0 = i64.ult %depth, %max_depth
+                  if %_t0 {
+                    %_t0 = i64.add %c32, %depth
+                    %_t1 = i64.and %_t0, %c511
+                    buf.store.u8 %policy, %_t1, %c2
+                    %depth = i64.add %depth, %c1
+                    %expect = copy %c5
+                  } else {
+                    %_k0 = const -2
+                    %err = copy %_k0
+                    %err_off = copy %i
+                  }
+                } else {
+                }
+                %_k0 = const 116
+                %_t0 = i64.eq %ch, %_k0
+                if %_t0 {
+                  %val_started = copy %c1
+                  %tok_mode = copy %c2
+                  %_k0 = const 0x0000000000657572
+                  %lit_expect = copy %_k0
+                  %lit_rem = copy %c3
+                } else {
+                }
+                %_k0 = const 102
+                %_t0 = i64.eq %ch, %_k0
+                if %_t0 {
+                  %val_started = copy %c1
+                  %tok_mode = copy %c2
+                  %_k0 = const 0x0000000065736c61
+                  %lit_expect = copy %_k0
+                  %lit_rem = copy %c4
+                } else {
+                }
+                %_k0 = const 110
+                %_t0 = i64.eq %ch, %_k0
+                if %_t0 {
+                  %val_started = copy %c1
+                  %tok_mode = copy %c2
+                  %_k0 = const 0x00000000006c6c75
+                  %lit_expect = copy %_k0
+                  %lit_rem = copy %c3
+                } else {
+                }
+                %_k0 = const 45
+                %_t0 = i64.eq %ch, %_k0
+                if %_t0 {
+                  %val_started = copy %c1
+                  %tok_mode = copy %c3
+                  %num_st = copy %c0
+                } else {
+                }
+                %_k0 = const 48
+                %_t0 = i64.eq %ch, %_k0
+                if %_t0 {
+                  %val_started = copy %c1
+                  %tok_mode = copy %c3
+                  %num_st = copy %c1
+                } else {
+                }
+                %_k0 = const 49
+                %_t0 = i64.ule %_k0, %ch
+                %_k0 = const 57
+                %_t1 = i64.ule %ch, %_k0
+                %_t2 = i64.and %_t0, %_t1
+                if %_t2 {
+                  %val_started = copy %c1
+                  %tok_mode = copy %c3
+                  %num_st = copy %c2
+                } else {
+                }
+                %_t0 = i64.eq %val_started, %c0
+                if %_t0 {
+                  %_k0 = const -2
+                  %err = copy %_k0
+                  %err_off = copy %i
+                } else {
+                }
+              }
+            } else {
+            }
+
+            // EXP_AFTER_VAL (6): `,`, `}`, or `]` matching explicit container stack
+            if %_t6 {
+              %_t0 = i64.sub %depth, %c1
+              %_t1 = i64.add %c32, %_t0
+              %_t2 = i64.and %_t1, %c511
+              %_t1 = buf.load.u8 %policy, %_t2
+              %_t2 = i64.eq %_t1, %c1
+              %_t3 = i64.eq %_t1, %c2
+
+              %_k0 = const 44
+              %_t1 = i64.eq %ch, %_k0
+              if %_t1 {
+                if %_t2 {
+                  %expect = copy %c2
+                } else {
+                  %expect = copy %c4
+                }
+              } else {
+                %_k0 = const 125
+                %_t1 = i64.eq %ch, %_k0
+                if %_t1 {
+                  if %_t2 {
+                    %depth = copy %_t0
+                    %_t1 = i64.eq %depth, %c0
+                    if %_t1 {
+                      %expect = copy %c7
+                    } else {
+                      %expect = copy %c6
+                    }
+                  } else {
+                    %_k0 = const -2
+                    %err = copy %_k0
+                    %err_off = copy %i
+                  }
+                } else {
+                  %_k0 = const 93
+                  %_t1 = i64.eq %ch, %_k0
+                  if %_t1 {
+                    if %_t3 {
+                      %depth = copy %_t0
+                      %_t0 = i64.eq %depth, %c0
+                      if %_t0 {
+                        %expect = copy %c7
+                      } else {
+                        %expect = copy %c6
+                      }
+                    } else {
+                      %_k0 = const -2
+                      %err = copy %_k0
+                      %err_off = copy %i
+                    }
+                  } else {
+                    %_k0 = const -2
+                    %err = copy %_k0
+                    %err_off = copy %i
+                  }
+                }
+              }
+            } else {
+            }
+
+            // EXP_EOF (7): reject any non-whitespace trailing payload (`{...}{...}`)
+            if %_t7 {
+              %_k0 = const -2
+              %err = copy %_k0
+              %err_off = copy %i
+            } else {
+            }
+          } else {
+          }
+        } else {
+        }
+
+        // Initialize fresh string token state when Phase D entered `"`
+        %_t0 = i64.eq %start_str, %c1
+        if %_t0 {
+          %tok_mode = copy %c1
+          %str_esc = copy %c0
+          %u_rem = copy %c0
+          %u_acc = copy %c0
+          %str_start_off = copy %i
+          %str_len = copy %c0
+          %str_w0 = copy %c0
+          %str_w1 = copy %c0
+          %str_ascii = copy %c1
+          %_k0 = const 0xcbf29ce484222325
+          %str_h1 = copy %_k0
+          %_k0 = const 0x9e3779b97f4a7c15
+          %str_h2 = copy %_k0
+          %str_prev_dot = copy %c0
+          %str_prev_dot_off = copy %c0
+        } else {
+        }
+      } else {
+      }
+    }
+
+    // Step 3: Post-loop EOF completeness & MCP method / jsonrpc allowlist decision
+    %_t0 = i64.eq %err, %c0
+    if %_t0 {
+      %_t0 = i64.eq %tok_mode, %c0
+      %_t1 = i64.eq %expect, %c7
+      %_t2 = i64.eq %depth, %c0
+      %_t3 = i64.and %_t0, %_t1
+      %_t0 = i64.and %_t3, %_t2
+
+      if %_t0 {
+        %_t0 = i64.eq %jsonrpc_state, %c2
+        %_t1 = i64.eq %jsonrpc_state, %c0
+        %_t2 = i64.ne %req_jsonrpc, %c0
+        %_t3 = i64.and %_t2, %_t1
+
+        if %_t0 {
+          %_k0 = const -5
+          %decision = copy %_k0
+          %offending = copy %jsonrpc_off
+        } else {
+          if %_t3 {
+            %_k0 = const -5
+            %decision = copy %_k0
+            %offending = copy %c0
+          } else {
+            %_t0 = i64.sle %c0, %method_id
+            %_t1 = i64.sle %method_id, %c5
+            %_t2 = i64.and %_t0, %_t1
+            if %_t2 {
+              %decision = copy %c0
+              %offending = copy %c0
+              %matched_method = copy %method_id
+            } else {
+              %_k0 = const -5
+              %decision = copy %_k0
+              %offending = copy %method_off
+            }
+          }
+        }
+      } else {
+        %_k0 = const -2
+        %decision = copy %_k0
+        %offending = copy %req_len
+      }
+    } else {
+      %decision = copy %err
+      %offending = copy %err_off
+    }
+    } else {
+    }
+  } else {
+    %_k0 = const -1
+    %decision = copy %_k0
+    %offending = copy %c0
+    %scanned = copy %c0
+  }
+
+  buf.store.u64 %policy, %c96, %decision
+  buf.store.u64 %policy, %c104, %offending
+  buf.store.u64 %policy, %c112, %matched_method
+  buf.store.u64 %policy, %c120, %scanned
+  ret %decision
+}
