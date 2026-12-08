@@ -383,7 +383,8 @@ private def mlkemCtSelectWord3 : StoreWorldStmt :=
 
 /-- Exact `StoreWorldProg` AST matching `kernels/crypto/mlkem1024_ct_select.nssa`
 (`ssa_blake3 = cfd0d8c39eafb97b3a013ea7b4c37bbc98da0a8002cf9bb128cb38983dfbf262`, 34 slots).
-Loads all 8 input `u64` words before any store to `%out` for 100% aliasing safety. -/
+All 8 input `u64` words (`K'` and `K_bar`) are loaded before any store to `%out`, making the
+selector aliasing-safe under arbitrary `%keys`/`%out` overlap. -/
 def mlkemCtSelectProg : StoreWorldProg where
   numSlots := 34
   frameBytes := 272
@@ -396,7 +397,7 @@ def mlkemCtSelectProg : StoreWorldProg where
         (.pair mlkemCtSelectWord2 mlkemCtSelectWord3))
 
 /-- Exact 922-byte x86-64 machine code emitted by `noble-lower compile-store-world`
-for aliasing-safe `kernels/crypto/mlkem1024_ct_select.nssa`. -/
+for `kernels/crypto/mlkem1024_ct_select.nssa`. -/
 def mlkemCtSelectChunks : List (List UInt8) :=
 [
   [0x53, 0x48, 0x81, 0xec, 0x10, 0x01, 0x00, 0x00, 0x48, 0x89, 0xbc, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xb4, 0x24, 0x08, 0x00, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24, 0x10, 0x00, 0x00, 0x00, 0x48, 0x89, 0x8c, 0x24, 0x18, 0x00, 0x00, 0x00, 0x48, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x84, 0x24, 0x20, 0x00, 0x00, 0x00, 0x48, 0xb8, 0x08, 0x00, 0x00, 0x00],
@@ -437,29 +438,17 @@ private theorem evalSW_pair (lt : List LinkEntry) (s1 s2 : StoreWorldStmt) (env 
   change (let (e', w') := evalStoreWorldStmt lt s1 env w; evalStoreWorldStmt lt s2 e' w') = res
   rw [h1]; exact h2
 
-/-- Write the 32-byte (4 x u64) selected shared secret to `out[0..32)`. -/
+/-- Write a 32-byte (4 × u64) shared secret tuple into `mem` at `out[0..32)`. -/
 def writeSelected32 (mem : Mem) (out : BitVec 64)
-    (sel : BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64) : Mem :=
-  writeU64
-    (writeU64
-      (writeU64
-        (writeU64 mem out sel.1)
-        (out + 8#64) sel.2.1)
-      (out + 16#64) sel.2.2.1)
-    (out + 24#64) sel.2.2.2
+    (w : BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64) : Mem :=
+  writeU64 (writeU64 (writeU64 (writeU64 mem out w.1) (out + 8#64) w.2.1) (out + 16#64) w.2.2.1) (out + 24#64) w.2.2.2
 
 private theorem mlkemCtSelectProg_ast_exact (keys out ctEq arg : BitVec 64) (mem : Mem) :
     let isEq : BitVec 64 := if ctEq == 0#64 then 1#64 else 0#64
-    let kPrime :=
-      (readU64 mem keys,
-       readU64 mem (keys + 8#64),
-       readU64 mem (keys + 16#64),
-       readU64 mem (keys + 24#64))
-    let kBar :=
-      (readU64 mem (keys + 32#64),
-       readU64 mem (keys + 40#64),
-       readU64 mem (keys + 48#64),
-       readU64 mem (keys + 56#64))
+    let kPrime := (readU64 mem keys, readU64 mem (keys + 8#64),
+                   readU64 mem (keys + 16#64), readU64 mem (keys + 24#64))
+    let kBar   := (readU64 mem (keys + 32#64), readU64 mem (keys + 40#64),
+                   readU64 mem (keys + 48#64), readU64 mem (keys + 56#64))
     evalStoreWorldProg mlkemCtSelectProg [] keys out ctEq arg mem =
       (isEq, writeSelected32 mem out (ctSelect32 kPrime kBar ctEq)) := by
   dsimp only
@@ -470,6 +459,9 @@ private theorem mlkemCtSelectProg_ast_exact (keys out ctEq arg : BitVec 64) (mem
               (updateSlot (updateSlot e0 4 0#64) 5 8#64) 6 16#64) 7 24#64)
               8 32#64) 9 40#64) 10 48#64) 11 56#64
   let eM := updateSlot (updateSlot eC 12 isEq) 13 mask
+  let w0 : World := { mem := mem }
+  have hC : evalStoreWorldStmt [] mlkemCtSelectConsts e0 w0 = (eC, w0) := rfl
+  have hM : evalStoreWorldStmt [] mlkemCtSelectMask eC w0 = (eM, w0) := rfl
   let r0 := readU64 mem keys
   let r1 := readU64 mem (keys + 8#64)
   let r2 := readU64 mem (keys + 16#64)
@@ -481,23 +473,15 @@ private theorem mlkemCtSelectProg_ast_exact (keys out ctEq arg : BitVec 64) (mem
   let eL := updateSlot (updateSlot (updateSlot (updateSlot (updateSlot (updateSlot
               (updateSlot (updateSlot eM 14 r0) 15 r1) 16 r2) 17 r3)
               18 j0) 19 j1) 20 j2) 21 j3
-  let w0 : World := { mem := mem }
-  have hC : evalStoreWorldStmt [] mlkemCtSelectConsts e0 w0 = (eC, w0) := rfl
-  have hM : evalStoreWorldStmt [] mlkemCtSelectMask eC w0 = (eM, w0) := rfl
   have hL : evalStoreWorldStmt [] mlkemCtSelectLoads eM w0 = (eL, w0) := by
     have hk0 : keys + 0#64 = keys := BitVec.add_zero keys
     change (updateSlot (updateSlot (updateSlot (updateSlot (updateSlot (updateSlot
-              (updateSlot (updateSlot eM 14 (readU64 mem (keys + 0#64)))
-                15 (readU64 mem (keys + 8#64)))
-                16 (readU64 mem (keys + 16#64)))
-                17 (readU64 mem (keys + 24#64)))
-                18 (readU64 mem (keys + 32#64)))
-                19 (readU64 mem (keys + 40#64)))
-                20 (readU64 mem (keys + 48#64)))
-                21 (readU64 mem (keys + 56#64)), w0) = (eL, w0)
+              (updateSlot (updateSlot eM 14 (readU64 mem (keys + 0#64))) 15 r1) 16 r2) 17 r3)
+              18 j0) 19 j1) 20 j2) 21 j3, w0) = (eL, w0)
     rw [hk0]
   let o0 := ctSelectWord r0 j0 ctEq
-  let eW0 := updateSlot (updateSlot (updateSlot eL 22 (r0 ^^^ j0)) 23 ((r0 ^^^ j0) &&& mask)) 24 o0
+  let eW0 := updateSlot (updateSlot (updateSlot eL
+               22 (r0 ^^^ j0)) 23 ((r0 ^^^ j0) &&& mask)) 24 o0
   let m1 := writeU64 mem out o0
   let w1 : World := { mem := m1 }
   have hW0 : evalStoreWorldStmt [] mlkemCtSelectWord0 eL w0 = (eW0, w1) := by
@@ -505,17 +489,20 @@ private theorem mlkemCtSelectProg_ast_exact (keys out ctEq arg : BitVec 64) (mem
     change (eW0, { mem := writeU64 mem (out + 0#64) o0 }) = (eW0, w1)
     rw [ho0]
   let o1 := ctSelectWord r1 j1 ctEq
-  let eW1 := updateSlot (updateSlot (updateSlot eW0 25 (r1 ^^^ j1)) 26 ((r1 ^^^ j1) &&& mask)) 27 o1
+  let eW1 := updateSlot (updateSlot (updateSlot eW0
+               25 (r1 ^^^ j1)) 26 ((r1 ^^^ j1) &&& mask)) 27 o1
   let m2 := writeU64 m1 (out + 8#64) o1
   let w2 : World := { mem := m2 }
   have hW1 : evalStoreWorldStmt [] mlkemCtSelectWord1 eW0 w1 = (eW1, w2) := rfl
   let o2 := ctSelectWord r2 j2 ctEq
-  let eW2 := updateSlot (updateSlot (updateSlot eW1 28 (r2 ^^^ j2)) 29 ((r2 ^^^ j2) &&& mask)) 30 o2
+  let eW2 := updateSlot (updateSlot (updateSlot eW1
+               28 (r2 ^^^ j2)) 29 ((r2 ^^^ j2) &&& mask)) 30 o2
   let m3 := writeU64 m2 (out + 16#64) o2
   let w3 : World := { mem := m3 }
   have hW2 : evalStoreWorldStmt [] mlkemCtSelectWord2 eW1 w2 = (eW2, w3) := rfl
   let o3 := ctSelectWord r3 j3 ctEq
-  let eW3 := updateSlot (updateSlot (updateSlot eW2 31 (r3 ^^^ j3)) 32 ((r3 ^^^ j3) &&& mask)) 33 o3
+  let eW3 := updateSlot (updateSlot (updateSlot eW2
+               31 (r3 ^^^ j3)) 32 ((r3 ^^^ j3) &&& mask)) 33 o3
   let m4 := writeU64 m3 (out + 24#64) o3
   let w4 : World := { mem := m4 }
   have hW3 : evalStoreWorldStmt [] mlkemCtSelectWord3 eW2 w3 = (eW3, w4) := rfl
@@ -529,13 +516,14 @@ private theorem mlkemCtSelectProg_ast_exact (keys out ctEq arg : BitVec 64) (mem
   rfl
 
 /-- **Theorem (`mlkemCtSelect_x86_bytes_sound`)**:
-ZERO-GAP End-to-End Machine-Code Certification for aliasing-safe `kernels/crypto/mlkem1024_ct_select.nssa`!
+ZERO-GAP End-to-End Machine-Code Certification for `kernels/crypto/mlkem1024_ct_select.nssa`!
 Composes `mlkemCtSelectProg_validated`, `mlkemCtSelectProg_safe`, `checkStoreWorldSafe_sound`,
 and `validateStoreWorldLinked_sound` on the actual 922-byte `noble-lower compile-store-world`
-x86-64 binary under arbitrary `havoc`, arbitrary `stackMem0`, and arbitrary `keys`/`out` overlap:
+x86-64 binary under arbitrary `havoc`, arbitrary `stackMem0`, and arbitrary `%keys`/`%out` aliasing:
   - Halts within `swStepBound` with full System V AMD64 ABI & `maxStackUsed ≤ 280`
   - Explicitly proves `post.mem = writeSelected32 init.mem0 init.rsi (ctSelect32 kPrime kBar init.rdx)`
-    (all 4 `u64` words match `K'` when `ct_eq = 0` or `K_bar` when `ct_eq ≠ 0`, even when `%out` overlaps `%keys`)! -/
+  - Branchlessly selects all 32 bytes (4 x u64) of `K'` when `ct_eq = 0` (returning `1`)
+  - Branchlessly selects all 32 bytes (4 x u64) of `K_bar` when `ct_eq ≠ 0` (returning `0`)! -/
 theorem mlkemCtSelect_x86_bytes_sound
     (init : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
     (stackMem0 : Mem)
@@ -543,16 +531,10 @@ theorem mlkemCtSelect_x86_bytes_sound
     (hstack : 280 ≤ stackLimit)
     (hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable)
     (hpre : SWEntryPreSat mlkemCtSelectEntryPre init writable) :
-    let kPrime :=
-      (readU64 init.mem0 init.rdi,
-       readU64 init.mem0 (init.rdi + 8#64),
-       readU64 init.mem0 (init.rdi + 16#64),
-       readU64 init.mem0 (init.rdi + 24#64))
-    let kBar :=
-      (readU64 init.mem0 (init.rdi + 32#64),
-       readU64 init.mem0 (init.rdi + 40#64),
-       readU64 init.mem0 (init.rdi + 48#64),
-       readU64 init.mem0 (init.rdi + 56#64))
+    let kPrime := (readU64 init.mem0 init.rdi, readU64 init.mem0 (init.rdi + 8#64),
+                   readU64 init.mem0 (init.rdi + 16#64), readU64 init.mem0 (init.rdi + 24#64))
+    let kBar   := (readU64 init.mem0 (init.rdi + 32#64), readU64 init.mem0 (init.rdi + 40#64),
+                   readU64 init.mem0 (init.rdi + 48#64), readU64 init.mem0 (init.rdi + 56#64))
     ∀ (havoc : Nat → CallerSavedHavoc),
     ∃ (steps : Nat) (post : CallLinkState),
       ExecStoreWorldLinked mlkemCtSelectChunks.flatten [] havoc steps
@@ -586,23 +568,12 @@ theorem mlkemCtSelect_x86_bytes_sound
   rcases hsound with ⟨steps, post, hexec, hsteps, hhalt, hrax, hmemPt, hframe,
                       hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hstk⟩
   dsimp only [List.map] at hsteps hrax hmemPt hstk
+  have hmemEq : post.mem =
+      (evalStoreWorldProg mlkemCtSelectProg [] init.rdi init.rsi init.rdx init.rcx init.mem0).2 :=
+    funext hmemPt
   have hast := mlkemCtSelectProg_ast_exact init.rdi init.rsi init.rdx init.rcx init.mem0
   dsimp only at hast
-  have hmemEq : post.mem =
-      writeSelected32 init.mem0 init.rsi
-        (ctSelect32
-          (readU64 init.mem0 init.rdi,
-           readU64 init.mem0 (init.rdi + 8#64),
-           readU64 init.mem0 (init.rdi + 16#64),
-           readU64 init.mem0 (init.rdi + 24#64))
-          (readU64 init.mem0 (init.rdi + 32#64),
-           readU64 init.mem0 (init.rdi + 40#64),
-           readU64 init.mem0 (init.rdi + 48#64),
-           readU64 init.mem0 (init.rdi + 56#64))
-          init.rdx) := by
-    have h0 := funext hmemPt
-    rw [hast] at h0
-    exact h0
+  rw [hast] at hmemEq
   rw [mlkemCtSelectProg_static_stack_bound] at hstk
   refine ⟨steps, post, hexec, hsteps, hhalt, ?_, ?_, hmemEq, hframe,
           hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hstk⟩

@@ -22,7 +22,7 @@
 //     2 = Decompress_d in-place on io[0..512) (%arg = d in {1, 5, 11}); returns 0, or -1 on invalid d
 //     3 = ByteEncode_12: io[0..512) -> io[512..896); returns 384
 //     4 = ByteDecode_12 + §7.2 modulus check (< 3329): io[512..896) -> io[0..512);
-//         returns 0 if all 256 coeffs < 3329, or -22 if any coeff >= 3329
+//         returns 0 if all 256 coeffs < 3329, or -22 (with io[0..512) scrubbed to 0) if any coeff >= 3329
 //     5 = SamplePolyCBD_2: io[512..640) -> io[0..512); returns 0
 //   Unknown %op returns -44.
 @pre writable_const 0 64

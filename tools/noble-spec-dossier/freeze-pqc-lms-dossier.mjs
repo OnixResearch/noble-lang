@@ -165,10 +165,6 @@ function u32be(v) {
   return new Uint8Array([(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]);
 }
 
-function readU32be(buf, off) {
-  return (((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0);
-}
-
 function concatBytes(...parts) {
   let total = 0;
   for (const p of parts) total += p.length;
@@ -196,30 +192,38 @@ function shake256_32_A(data) {
   return new Uint8Array(crypto.createHash('shake256', { outputLength: 32 }).update(data).digest());
 }
 
+/**
+ * Independent Spec A SP 800-208 / RFC 8554 LMS verifier (OpenSSL node:crypto SHAKE256).
+ * Shares ZERO verification code with Spec B (`lmsVerifySpecB`).
+ */
 function lmsVerifySpecA(pub, sig, msg, op, overrideMsgLen) {
   if (op !== 1) return { ok: false, rc: -44 };
   const effLen = overrideMsgLen !== undefined ? overrideMsgLen : msg.length;
   if (effLen > 1024) return { ok: false, rc: -1 };
   if (pub.length !== 56) return { ok: false, rc: -2 };
   if (sig.length !== 1292) return { ok: false, rc: -3 };
-  const pubLms = readU32be(pub, 0);
-  const pubOts = readU32be(pub, 4);
+
+  const pubView = new DataView(pub.buffer, pub.byteOffset, pub.byteLength);
+  const pubLms = pubView.getUint32(0, false);
+  const pubOts = pubView.getUint32(4, false);
   if (pubLms !== LMS_SHAKE_M32_H5 || pubOts !== LMOTS_SHAKE_N32_W8) {
     return { ok: false, rc: -2 };
   }
-  const q = readU32be(sig, 0);
-  const sigOts = readU32be(sig, 4);
-  const sigLms = readU32be(sig, 1128);
+
+  const sigView = new DataView(sig.buffer, sig.byteOffset, sig.byteLength);
+  const q = sigView.getUint32(0, false);
+  const sigOts = sigView.getUint32(4, false);
+  const sigLms = sigView.getUint32(1128, false);
   if (sigOts !== LMOTS_SHAKE_N32_W8 || sigLms !== LMS_SHAKE_M32_H5) {
     return { ok: false, rc: -3 };
   }
   if (q >= 32) return { ok: false, rc: -4 };
 
-  const I = pub.slice(8, 24);
-  const expectedRoot = pub.slice(24, 56);
-  const C = sig.slice(8, 40);
+  const I = pub.subarray(8, 24);
+  const expectedRoot = pub.subarray(24, 56);
+  const C = sig.subarray(8, 40);
   const qBe = u32be(q);
-  const Q = shake256_32_A(concatBytes(I, qBe, D_MESG, C, msg));
+  const Q = shake256_32_A(Buffer.concat([I, qBe, D_MESG, C, msg]));
 
   let cksm = 0;
   for (let i = 0; i < 32; i++) cksm += 255 - Q[i];
@@ -228,27 +232,33 @@ function lmsVerifySpecA(pub, sig, msg, op, overrideMsgLen) {
   qCksm[32] = (cksm >>> 8) & 0xff;
   qCksm[33] = cksm & 0xff;
 
-  const zs = [];
+  const kcHasher = crypto.createHash('shake256', { outputLength: 32 });
+  kcHasher.update(I);
+  kcHasher.update(qBe);
+  kcHasher.update(D_PBLC);
   for (let i = 0; i < 34; i++) {
-    const a = qCksm[i];
-    let tmp = sig.slice(40 + i * 32, 40 + (i + 1) * 32);
-    for (let j = a; j < 255; j++) {
-      const hdr = new Uint8Array([0, i & 0xff, j & 0xff]);
-      tmp = shake256_32_A(concatBytes(I, qBe, hdr, tmp));
+    let cur = sig.subarray(40 + i * 32, 40 + (i + 1) * 32);
+    for (let j = qCksm[i]; j < 255; j++) {
+      const stepHash = crypto.createHash('shake256', { outputLength: 32 });
+      stepHash.update(I);
+      stepHash.update(qBe);
+      stepHash.update(Uint8Array.of(0, i & 0xff, j & 0xff));
+      stepHash.update(cur);
+      cur = new Uint8Array(stepHash.digest());
     }
-    zs.push(tmp);
+    kcHasher.update(cur);
   }
-  const Kc = shake256_32_A(concatBytes(I, qBe, D_PBLC, ...zs));
+  const Kc = new Uint8Array(kcHasher.digest());
 
   let nodeNum = 32 + q;
-  let tmp = shake256_32_A(concatBytes(I, u32be(nodeNum), D_LEAF, Kc));
+  let tmp = shake256_32_A(Buffer.concat([I, u32be(nodeNum), D_LEAF, Kc]));
   for (let k = 0; k < 5; k++) {
-    const isOdd = (nodeNum & 1) === 1;
+    const isRightChild = (nodeNum & 1) === 1;
     nodeNum >>>= 1;
-    const sibling = sig.slice(1132 + k * 32, 1132 + (k + 1) * 32);
-    tmp = isOdd
-      ? shake256_32_A(concatBytes(I, u32be(nodeNum), D_INTR, sibling, tmp))
-      : shake256_32_A(concatBytes(I, u32be(nodeNum), D_INTR, tmp, sibling));
+    const sibling = sig.subarray(1132 + k * 32, 1132 + (k + 1) * 32);
+    tmp = isRightChild
+      ? shake256_32_A(Buffer.concat([I, u32be(nodeNum), D_INTR, sibling, tmp]))
+      : shake256_32_A(Buffer.concat([I, u32be(nodeNum), D_INTR, tmp, sibling]));
   }
 
   let diff = 0;
@@ -379,149 +389,149 @@ function keccakSpongeB(msg, rate, padByte, outLen, rounds = 24) {
   return out;
 }
 
-// Independent Spec B wire parser (DataView big-endian, zero code shared with Spec A)
-function parseLmsPubKeyB(raw) {
-  if (raw.byteLength !== 56) return null;
-  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  return {
-    lmsAlg: view.getUint32(0, false),
-    otsAlg: view.getUint32(4, false),
-    treeId: raw.subarray(8, 24),
-    rootT1: raw.subarray(24, 56),
-  };
+// Completely independent Spec B SP 800-208 / RFC 8554 LMS verifier helpers
+// (ZERO code shared with Spec A: separate wire parser, separate Winternitz checksum,
+// separate OTS chain evaluation, separate Merkle climb, and separate constant-time compare).
+
+function be32ArrayB(val) {
+  return [(val >>> 24) & 0xff, (val >>> 16) & 0xff, (val >>> 8) & 0xff, val & 0xff];
 }
 
-function parseLmsSigB(raw) {
-  if (raw.byteLength !== 1292) return null;
-  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  const leafIndex = view.getUint32(0, false);
-  const otsAlg = view.getUint32(4, false);
-  const nonceC = raw.subarray(8, 40);
+function parseBe32CursorB(bytes, cursor) {
+  const b0 = bytes[cursor.pos++];
+  const b1 = bytes[cursor.pos++];
+  const b2 = bytes[cursor.pos++];
+  const b3 = bytes[cursor.pos++];
+  return (((b0 * 16777216) + (b1 * 65536) + (b2 * 256) + b3) >>> 0);
+}
+
+function takeSliceCursorB(bytes, cursor, len) {
+  const out = [];
+  for (let i = 0; i < len; i++) out.push(bytes[cursor.pos++]);
+  return out;
+}
+
+function parseLmsPubKeyB(rawBytes) {
+  if (rawBytes.length !== 56) return null;
+  const cursor = { pos: 0 };
+  const lmsType = parseBe32CursorB(rawBytes, cursor);
+  const otsType = parseBe32CursorB(rawBytes, cursor);
+  const treeI = takeSliceCursorB(rawBytes, cursor, 16);
+  const rootT1 = takeSliceCursorB(rawBytes, cursor, 32);
+  if (cursor.pos !== 56) return null;
+  return { lmsType, otsType, treeI, rootT1 };
+}
+
+function parseLmsSigB(rawBytes) {
+  if (rawBytes.length !== 1292) return null;
+  const cursor = { pos: 0 };
+  const leafQ = parseBe32CursorB(rawBytes, cursor);
+  const otsType = parseBe32CursorB(rawBytes, cursor);
+  const randC = takeSliceCursorB(rawBytes, cursor, 32);
   const yChains = [];
-  for (let idx = 0; idx < 34; idx++) {
-    const start = 40 + idx * 32;
-    yChains.push(raw.subarray(start, start + 32));
+  for (let i = 0; i < 34; i++) {
+    yChains.push(takeSliceCursorB(rawBytes, cursor, 32));
   }
-  const lmsAlg = view.getUint32(1128, false);
+  const lmsType = parseBe32CursorB(rawBytes, cursor);
   const authPath = [];
-  for (let lvl = 0; lvl < 5; lvl++) {
-    const start = 1132 + lvl * 32;
-    authPath.push(raw.subarray(start, start + 32));
+  for (let k = 0; k < 5; k++) {
+    authPath.push(takeSliceCursorB(rawBytes, cursor, 32));
   }
-  return { leafIndex, otsAlg, nonceC, yChains, lmsAlg, authPath };
+  if (cursor.pos !== 1292) return null;
+  return { leafQ, otsType, randC, yChains, lmsType, authPath };
 }
 
-function be32B(n) {
-  const buf = new ArrayBuffer(4);
-  new DataView(buf).setUint32(0, n >>> 0, false);
-  return new Uint8Array(buf);
-}
-
-function joinB(chunks) {
-  const len = chunks.reduce((acc, c) => acc + c.byteLength, 0);
-  const res = new Uint8Array(len);
-  let cursor = 0;
-  for (const c of chunks) {
-    res.set(c, cursor);
-    cursor += c.byteLength;
+function computeWinternitzDigestB(qBytes, badCksm) {
+  // RFC 8554 §4.4 Checksum(S) for w = 8, ls = 0: sum_{i=0}^{31} ((2^w - 1) - coef(S, i, w))
+  const topVal = badCksm ? 254n : 255n;
+  let acc = 0n;
+  for (let idx = 0; idx < 32; idx++) {
+    acc += topVal - BigInt(qBytes[idx]);
   }
-  return res;
+  const digits = [];
+  for (let idx = 0; idx < 32; idx++) digits.push(qBytes[idx]);
+  digits.push(Number((acc >> 8n) & 0xffn));
+  digits.push(Number(acc & 0xffn));
+  return digits;
 }
 
-// Independent Spec B Winternitz checksum (RFC 8554 §4.4, w=8, ls=0)
-function computeWinternitzCoeffsB(digestQ, badCksm) {
-  const ceiling = badCksm ? 254 : 255;
-  let sum = 0;
-  const coeffs = [];
-  for (let k = 0; k < 32; k++) {
-    const b = digestQ[k] & 0xff;
-    coeffs.push(b);
-    sum += ceiling - b;
+function evalLmotsPublicKeyB(treeI, leafQ, digits, yChains, shake32B) {
+  const qBytes = be32ArrayB(leafQ);
+  const preimageKc = [...treeI, ...qBytes, 0x80, 0x80];
+  for (let chainIdx = 0; chainIdx < 34; chainIdx++) {
+    let cur = yChains[chainIdx];
+    const startStep = digits[chainIdx];
+    const idxHi = (chainIdx >>> 8) & 0xff;
+    const idxLo = chainIdx & 0xff;
+    for (let step = startStep; step < 255; step++) {
+      const stepInput = [...treeI, ...qBytes, idxHi, idxLo, step & 0xff, ...cur];
+      cur = Array.from(shake32B(Uint8Array.from(stepInput)));
+    }
+    for (let b = 0; b < 32; b++) preimageKc.push(cur[b]);
   }
-  coeffs.push((sum >>> 8) & 0xff);
-  coeffs.push(sum & 0xff);
-  return coeffs;
+  return Array.from(shake32B(Uint8Array.from(preimageKc)));
 }
 
-// Independent Spec B LM-OTS hash chain completion (RFC 8554 §4.6 Algorithm 4b)
-function runOtsChainB(treeId, qBytes, chainIdx, startStep, startVal, h32B) {
-  let acc = new Uint8Array(startVal);
-  for (let step = startStep; step < 255; step++) {
-    const stepFrame = joinB([
-      treeId,
-      qBytes,
-      new Uint8Array([(chainIdx >>> 8) & 0xff, chainIdx & 0xff, step & 0xff]),
-      acc,
-    ]);
-    acc = h32B(stepFrame);
-  }
-  return acc;
-}
-
-// Independent Spec B Merkle authentication-path climb (RFC 8554 §5.4.2 Algorithm 6b)
-function climbMerkleTreeB(treeId, leafIndex, leafHash, authPath, h32B, opts) {
-  const intrSep = opts.badDIntr ? new Uint8Array([0x82, 0x82]) : new Uint8Array([0x83, 0x83]);
-  let nodeId = 32 + leafIndex;
-  let cur = leafHash;
+function climbMerkleTreeB(treeI, leafQ, kcBytes, authPath, shake32B, opts) {
+  const dIntrBytes = opts.badDIntr ? [0x82, 0x82] : [0x83, 0x83];
+  let nodeIdx = 32 + leafQ;
+  let curNode = Array.from(
+    shake32B(Uint8Array.from([...treeI, ...be32ArrayB(nodeIdx), 0x82, 0x82, ...kcBytes])),
+  );
   for (let level = 0; level < 5; level++) {
-    const isRightChild = (nodeId % 2) === 1;
-    nodeId = Math.floor(nodeId / 2);
+    const oddBit = nodeIdx % 2 === 1;
+    nodeIdx = Math.floor(nodeIdx / 2);
     const sib = authPath[level];
-    const putSibFirst = opts.swapMerkle ? !isRightChild : isRightChild;
-    const preimage = putSibFirst
-      ? joinB([treeId, be32B(nodeId), intrSep, sib, cur])
-      : joinB([treeId, be32B(nodeId), intrSep, cur, sib]);
-    cur = h32B(preimage);
+    const rightSide = opts.swapMerkle ? !oddBit : oddBit;
+    const combined = rightSide
+      ? [...treeI, ...be32ArrayB(nodeIdx), ...dIntrBytes, ...sib, ...curNode]
+      : [...treeI, ...be32ArrayB(nodeIdx), ...dIntrBytes, ...curNode, ...sib];
+    curNode = Array.from(shake32B(Uint8Array.from(combined)));
   }
-  return cur;
+  return curNode;
 }
 
-function lmsVerifySpecB(pubRaw, sigRaw, msgRaw, op, opts = {}) {
+function lmsVerifySpecB(pubBytes, sigBytes, msgBytes, op, overrideMsgLen, opts) {
   if (op !== 1) return { ok: false, rc: -44 };
-  const effectiveLen = opts.overrideMsgLen !== undefined ? opts.overrideMsgLen : msgRaw.byteLength;
-  if (effectiveLen > 1024) return { ok: false, rc: -1 };
+  const effLen = overrideMsgLen !== undefined ? overrideMsgLen : msgBytes.length;
+  if (effLen > 1024) return { ok: false, rc: -1 };
 
-  const pub = parseLmsPubKeyB(pubRaw);
-  if (!pub) return { ok: false, rc: -2 };
-  if (!opts.skipTypeCheck && (pub.lmsAlg !== 0x0000000f || pub.otsAlg !== 0x0000000c)) {
+  const pk = parseLmsPubKeyB(pubBytes);
+  if (!pk) return { ok: false, rc: -2 };
+  if (!opts.skipTypeCheck && (pk.lmsType !== 0x0000000f || pk.otsType !== 0x0000000c)) {
     return { ok: false, rc: -2 };
   }
 
-  const sig = parseLmsSigB(sigRaw);
+  const sig = parseLmsSigB(sigBytes);
   if (!sig) return { ok: false, rc: -3 };
-  if (!opts.skipTypeCheck && (sig.otsAlg !== 0x0000000c || sig.lmsAlg !== 0x0000000f)) {
+  if (!opts.skipTypeCheck && (sig.otsType !== 0x0000000c || sig.lmsType !== 0x0000000f)) {
     return { ok: false, rc: -3 };
   }
-  if (!opts.skipLeafBound && sig.leafIndex >= 32) {
-    return { ok: false, rc: -4 };
-  }
+  if (!opts.skipLeafBound && sig.leafQ >= 32) return { ok: false, rc: -4 };
 
   const rounds = opts.rounds || 24;
   const shakePad = opts.shakePad ?? 0x1f;
-  const h32B = (data) => keccakSpongeB(data, 136, shakePad, 32, rounds);
+  const shake32B = (buf) => keccakSpongeB(buf, 136, shakePad, 32, rounds);
 
-  const qBytes = be32B(sig.leafIndex);
-  const mesgSep = opts.badDMesg ? new Uint8Array([0x80, 0x80]) : new Uint8Array([0x81, 0x81]);
-  const digestQ = h32B(joinB([pub.treeId, qBytes, mesgSep, sig.nonceC, msgRaw]));
+  const dMesgBytes = opts.badDMesg ? [0x80, 0x80] : [0x81, 0x81];
+  const msgPreimage = [
+    ...pk.treeI,
+    ...be32ArrayB(sig.leafQ),
+    ...dMesgBytes,
+    ...sig.randC,
+    ...Array.from(msgBytes),
+  ];
+  const qDigest = Array.from(shake32B(Uint8Array.from(msgPreimage)));
+  const wDigits = computeWinternitzDigestB(qDigest, Boolean(opts.badCksm));
+  const kcBytes = evalLmotsPublicKeyB(pk.treeI, sig.leafQ, wDigits, sig.yChains, shake32B);
+  const candRoot = climbMerkleTreeB(pk.treeI, sig.leafQ, kcBytes, sig.authPath, shake32B, opts);
 
-  const coeffs = computeWinternitzCoeffsB(digestQ, Boolean(opts.badCksm));
-  const endpoints = [];
-  for (let i = 0; i < 34; i++) {
-    endpoints.push(runOtsChainB(pub.treeId, qBytes, i, coeffs[i], sig.yChains[i], h32B));
+  const cmpLen = opts.halfRootCompare ? 16 : 32;
+  let accumXor = 0;
+  for (let i = 0; i < cmpLen; i++) {
+    accumXor |= candRoot[i] ^ pk.rootT1[i];
   }
-
-  const pblcSep = new Uint8Array([0x80, 0x80]);
-  const candKc = h32B(joinB([pub.treeId, qBytes, pblcSep, ...endpoints]));
-  const leafSep = new Uint8Array([0x82, 0x82]);
-  const leafHash = h32B(joinB([pub.treeId, be32B(32 + sig.leafIndex), leafSep, candKc]));
-  const candRoot = climbMerkleTreeB(pub.treeId, sig.leafIndex, leafHash, sig.authPath, h32B, opts);
-
-  const compareLen = opts.halfRootCompare ? 16 : 32;
-  let accDiff = 0;
-  for (let i = 0; i < compareLen; i++) {
-    accDiff |= candRoot[i] ^ pub.rootT1[i];
-  }
-  return accDiff === 0 ? { ok: true, rc: 0 } : { ok: false, rc: -33 };
+  return accumXor === 0 ? { ok: true, rc: 0 } : { ok: false, rc: -33 };
 }
 
 function pqcLmsSpecB(inp, opts = {}) {
@@ -553,7 +563,8 @@ function pqcLmsSpecB(inp, opts = {}) {
     hexToBytes(inp.sig_hex),
     hexToBytes(inp.msg_hex),
     inp.op,
-    { ...opts, overrideMsgLen: inp.override_len },
+    inp.override_len,
+    opts,
   );
 }
 
@@ -644,20 +655,30 @@ function buildCorpus() {
   const badQSig = new Uint8Array(sig0);
   badQSig.set(u32be(32), 0);
 
-  // Externally cross-checked RFC 8554 Appendix A / Appendix F seed & tree ID adapted to
-  // SP 800-208 LMS_SHAKE_M32_H5 + LMOTS_SHAKE_N32_W8 (root T[1] independently verified via
-  // Python hashlib.shake_256 with RFC 8554 Appendix A H(I || u32be(q) || u16be(i) || 0xff || SEED)).
-  const appAI = hexToBytes('d08fabd4a2091ff0a8cb4ed834e74534');
-  const appASeed = hexToBytes('a1c4696e2608035a886100d05cd99945eb3370731884a8235e2fb3d4d71f2547');
-  const appA = lmsKeygenRef(appAI, appASeed);
-  assert.equal(
-    bytesToHex(appA.T[1]),
-    'cfcab0fd3e570aad339cf0222a1da86d11431fda96ee4bd07b373ea15a2fc90f',
-    'RFC 8554 Appendix A / SP 800-208 T[1] root must match independent Python hashlib.shake_256',
+  // Externally cross-checked RFC 8554 Appendix A / SP 800-208 §4.2 derivation vector:
+  // x[i] = H(I || u32be(q) || u16be(i) || 0xff || SEED) with RFC 8554 Appendix C tree I, SEED, and message
+  const rfcI = hexToBytes('d08fabd4a2091ff0a8cb4ed834e74534');
+  const rfcSeed = hexToBytes('a1c4696e2608035a886100d05cd99945eb3370731884a8235e2fb3d4d71f2547');
+  const rfcC = hexToBytes('1394058e625e0e740b63e794c4e43767312e577e9f9d4558148d7f9f5d5e1c3f');
+  const rfcMsg = new TextEncoder().encode(
+    'The enumeration in the Constitution, of certain rights, shall not be construed to deny or disparage others retained by the people.\n',
   );
-  const appAMsg = new TextEncoder().encode('The enumeration in the Constitution, of certain rights, shall not be construed to deny or disparage others retained by the people.');
-  const appAC = hexToBytes('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f');
-  const appASig0 = lmsSignRef(appAI, 0, appA.otsPrivs[0], appA.T, appAC, appAMsg);
+  const rfcX0Preimage = concatBytes(rfcI, u32be(0), new Uint8Array([0x00, 0x00, 0xff]), rfcSeed);
+  const rfcTree = lmsKeygenRef(rfcI, rfcSeed);
+  const rfcSig0 = lmsSignRef(rfcI, 0, rfcTree.otsPrivs[0], rfcTree.T, rfcC, rfcMsg);
+  const rfcSig17 = lmsSignRef(rfcI, 17, rfcTree.otsPrivs[17], rfcTree.T, rfcC, rfcMsg);
+
+  // External cross-check assertions (verified independently via Python hashlib.shake_256)
+  assert.equal(
+    bytesToHex(shake256_32_A(rfcX0Preimage)),
+    'b77dba3443751e844b0678cd37c2f29b1281bd797461cff6274a845d386b9bb6',
+    'RFC 8554 App A x[0] derivation digest mismatch',
+  );
+  assert.equal(
+    bytesToHex(rfcTree.T[1]),
+    'cfcab0fd3e570aad339cf0222a1da86d11431fda96ee4bd07b373ea15a2fc90f',
+    'RFC 8554 / SP 800-208 App A Merkle root T[1] mismatch',
+  );
 
   // Sanity-check official NIST FIPS 202 KAT expectations
   assert.equal(
@@ -685,12 +706,15 @@ function buildCorpus() {
     { name: 'fips202_sha3_512_multiblock_200b', input: { kind: 'keccak', op: 3, msg_hex: 'ab'.repeat(200) } },
     { name: 'fips202_shake256_empty_32', input: { kind: 'keccak', op: 4, msg_hex: '', out_len: 32 } },
     { name: 'fips202_shake256_empty_200', input: { kind: 'keccak', op: 4, msg_hex: '', out_len: 200 } },
+    { name: 'rfc8554_sp800_208_app_a_x0_derivation', input: { kind: 'keccak', op: 4, msg_hex: bytesToHex(rfcX0Preimage), out_len: 32 } },
     { name: 'fips202_bad_op', input: { kind: 'keccak', op: 99, msg_hex: '' } },
     { name: 'fips202_bad_len', input: { kind: 'keccak', op: 3, msg_hex: '', override_len: 1025 } },
     { name: 'sp800_208_lms_valid_leaf0', input: { kind: 'lms', op: 1, pub_hex: bytesToHex(pub), sig_hex: bytesToHex(sig0), msg_hex: bytesToHex(msg0) } },
     { name: 'sp800_208_lms_valid_leaf15', input: { kind: 'lms', op: 1, pub_hex: bytesToHex(pub), sig_hex: bytesToHex(sig15), msg_hex: bytesToHex(msg0) } },
     { name: 'sp800_208_lms_valid_leaf31', input: { kind: 'lms', op: 1, pub_hex: bytesToHex(pub), sig_hex: bytesToHex(sig31), msg_hex: bytesToHex(msg0) } },
-    { name: 'rfc8554_appA_sp800_208_lms_shake_m32_h5_leaf0', input: { kind: 'lms', op: 1, pub_hex: bytesToHex(appA.pub), sig_hex: bytesToHex(appASig0), msg_hex: bytesToHex(appAMsg) } },
+    { name: 'rfc8554_sp800_208_app_a_lms_valid_leaf0', input: { kind: 'lms', op: 1, pub_hex: bytesToHex(rfcTree.pub), sig_hex: bytesToHex(rfcSig0), msg_hex: bytesToHex(rfcMsg) } },
+    { name: 'rfc8554_sp800_208_app_a_lms_valid_leaf17', input: { kind: 'lms', op: 1, pub_hex: bytesToHex(rfcTree.pub), sig_hex: bytesToHex(rfcSig17), msg_hex: bytesToHex(rfcMsg) } },
+    { name: 'rfc8554_sp800_208_app_a_lms_forged_1bit', input: { kind: 'lms', op: 1, pub_hex: bytesToHex(rfcTree.pub), sig_hex: bytesToHex(flipBit(rfcSig17, 1132)), msg_hex: bytesToHex(rfcMsg) } },
     { name: 'sp800_208_lms_forged_msg_1bit', input: { kind: 'lms', op: 1, pub_hex: bytesToHex(pub), sig_hex: bytesToHex(sig0), msg_hex: bytesToHex(flipBit(msg0, 0)) } },
     { name: 'sp800_208_lms_forged_ots_1bit', input: { kind: 'lms', op: 1, pub_hex: bytesToHex(pub), sig_hex: bytesToHex(flipBit(sig0, 40)), msg_hex: bytesToHex(msg0) } },
     { name: 'sp800_208_lms_forged_path_1bit', input: { kind: 'lms', op: 1, pub_hex: bytesToHex(pub), sig_hex: bytesToHex(flipBit(sig0, 1132)), msg_hex: bytesToHex(msg0) } },

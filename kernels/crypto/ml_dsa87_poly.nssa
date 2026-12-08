@@ -33,8 +33,8 @@
 //     3 = HighBits:    io[0..1024) -> r1 in io[1024..2048); returns 0
 //     4 = LowBits:     io[0..1024) -> r0 in io[2048..3072); returns 0
 //     5 = MakeHint:    z=io[0..1024), r=io[1024..2048) -> h in io[2048..3072); returns hint count
-//     6 = UseHint:     r=io[0..1024), h=io[2048..3072) -> r1' in io[1024..2048); returns 0
-//     7 = CheckNorm:   z=io[0..1024), writes max_norm to io[1024..1028); returns 0 if ||z||_inf < 524168 else -55
+//     6 = UseHint:     r=io[0..1024), h=io[2048..3072) -> r1' in io[1024..2048); returns 0, or -55 (with r1' scrubbed to 0) if any h[i] > 1
+//     7 = CheckNorm:   z=io[0..1024), writes max_norm (or 0 if any coeff >= q) to io[1024..1028); returns 0 if ||z||_inf < 524168 & all coeffs < q else -55
 //     8 = CheckHintWt: h=io[2048..3072), writes weight to io[1024..1028); returns 0 if valid & weight <= 75 else -55
 //   Unknown %op returns -44.
 @pre writable_const 0 64
@@ -273,7 +273,7 @@ fn ml_dsa87_poly_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
     if %coeff_ok {
       buf.store.u32 %p_b, %c0, %max_norm
     } else {
-      buf.store.u32 %p_b, %c0, %q
+      buf.store.u32 %p_b, %c0, %c0
     }
     if %ok7 {
       %rc = copy %c0

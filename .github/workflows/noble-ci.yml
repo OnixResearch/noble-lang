@@ -119,7 +119,7 @@ jobs:
       - name: Compile all 9 CNSA 2.0 PQC .nssa kernels (store-world + regalloc) and assert exact byte-for-byte equality with Lean chunks
         env:
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
-        run: bash scripts/verify-pqc-ci.sh --compile-and-byte-eq
+        run: bash scripts/verify-pqc-ci.sh --mode hosted --noble-lower "$NOBLE_LOWER_BIN"
 
       - name: Run required End-to-End Release Profile & Claim Registry Gate (verify-release-profile + check-claim-registry)
         env:
@@ -514,8 +514,11 @@ jobs:
             fi
           done
 
+      - name: Execute reproducible 17,820-call CNSA 2.0 PQC PROT_NONE silicon parity suite across all 9 kernels (18 SW+RA binaries)
+        run: bash tools/pqc-silicon-harness/run-all.sh --noble-lower "${{ github.workspace }}/target/release/noble-lower"
+
       - name: Compile and triple-kernel verify all 3 CNSA 2.0 PQC Lean modules (NoblePqcLmsSem, NobleMlKem1024Sem, NobleMlDsa87Sem)
-        run: bash scripts/verify-pqc-ci.sh --lean-triple-kernel
+        run: bash scripts/verify-pqc-ci.sh --mode lean-triple-kernel
 
       - name: Enforce static TCB hygiene & zero-.olean gate after replay
         run: ./scripts/check-tcb-hygiene.sh

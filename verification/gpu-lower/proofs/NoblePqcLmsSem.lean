@@ -13,6 +13,7 @@
          - Universal completeness (`lms_sign_then_verify_ok`)
          - Universal wrong-root rejection (`lms_wrong_root_rejected`)
          - Universal out-of-bounds leaf rejection (`lms_oob_leaf_rejected`)
+         - Universal short/empty Merkle path rejection (`lms_short_path_rejected`)
     3. Zero-gap `X86_64StoreWorldSem` machine-code certification of compiled
        `kernels/crypto/lms_ct_root_eq.nssa` (exact 700-byte `noble-lower compile-store-world`
        output, 232 B static stack): `validateStoreWorldLinked`, `checkStoreWorldSafe`,
@@ -470,9 +471,10 @@ def lmsComputeRoot (I : List Nat) (sig : LmsSig) (msg : List Nat) : List Nat :=
   let leaf := lmsLeafHash I sig.q Kc
   lmsMerkleClimb I (32 + sig.q) leaf sig.path
 
-/-- Exact structural length invariants for `LMS_SHAKE_M32_H5` + `LMOTS_SHAKE_N32_W8`
-(`I`: 16 B, `root`: 32 B, `C`: 32 B, `y`: 34 × 32 B, `path`: 5 × 32 B). -/
-def lmsStructValid (pub : LmsPubKey) (sig : LmsSig) : Bool :=
+/-- Exact structural well-formedness check for `LMS_SHAKE_M32_H5` + `LMOTS_SHAKE_N32_W8`
+public keys and signatures (`|I| = 16`, `|root| = 32`, `|C| = 32`, `|y| = 34` x 32 B,
+`|path| = 5` x 32 B). Rejects empty `path = []` or any truncated field fail-closed. -/
+def lmsWellFormed (pub : LmsPubKey) (sig : LmsSig) : Bool :=
   pub.treeI.length == 16 &&
   pub.root.length == 32 &&
   sig.C.length == 32 &&
@@ -487,7 +489,7 @@ def lmsVerify (pub : LmsPubKey) (sig : LmsSig) (msg : List Nat) : LmsVerifyResul
   else if pub.lmsType != lmsShakeM32H5 || pub.otsType != lmotsShakeN32W8 then .err (-2)
   else if sig.otsType != lmotsShakeN32W8 || sig.lmsType != lmsShakeM32H5 then .err (-3)
   else if sig.q ≥ 32 then .err (-4)
-  else if !lmsStructValid pub sig then .err (-5)
+  else if !lmsWellFormed pub sig then .err (-5)
   else
     let tc := lmsComputeRoot pub.treeI sig msg
     if ctRootEq tc pub.root then .ok else .err (-33)
@@ -504,32 +506,33 @@ theorem lms_oob_leaf_rejected (pub : LmsPubKey) (sig : LmsSig) (msg : List Nat)
   have h1 : ¬(msg.length > 1024) := by omega
   simp [h1, hpubLms, hpubOts, hsigOts, hsigLms, hoob]
 
-/-- **Theorem (`lms_short_path_rejected`)**: Any signature with `sig.path.length ≠ 5`
-(e.g. empty `path = []` or truncated Merkle authentication path) is rejected fail-closed with `-5`. -/
+/-- **Theorem (`lms_short_path_rejected`)**: Any signature whose Merkle authentication path
+does not have exact length `h = 5` (including empty `path = []` or truncated paths) is
+rejected fail-closed by `lmsVerify` (never returns `.ok`). -/
 theorem lms_short_path_rejected (pub : LmsPubKey) (sig : LmsSig) (msg : List Nat)
-    (hlen : msg.length ≤ 1024)
-    (hpubLms : pub.lmsType = lmsShakeM32H5) (hpubOts : pub.otsType = lmotsShakeN32W8)
-    (hsigOts : sig.otsType = lmotsShakeN32W8) (hsigLms : sig.lmsType = lmsShakeM32H5)
-    (hq : sig.q < 32)
-    (hshort : sig.path.length ≠ 5) :
-    lmsVerify pub sig msg = .err (-5) := by
-  unfold lmsVerify
-  have h1 : ¬(msg.length > 1024) := by omega
-  have h2 : ¬(sig.q ≥ 32) := by omega
-  have hp : (sig.path.length == 5) = false := beq_false_of_ne hshort
-  have hs : lmsStructValid pub sig = false := by
-    unfold lmsStructValid
-    simp [hp]
-  simp [h1, h2, hpubLms, hpubOts, hsigOts, hsigLms, hs]
+    (hpathLen : sig.path.length ≠ 5) :
+    lmsVerify pub sig msg ≠ .ok := by
+  unfold lmsVerify lmsWellFormed
+  have hp : (sig.path.length == 5) = false := beq_false_of_ne hpathLen
+  simp only [hp, Bool.and_false, Bool.false_and, Bool.not_false]
+  split
+  · intro h; cases h
+  · split
+    · intro h; cases h
+    · split
+      · intro h; cases h
+      · split
+        · intro h; cases h
+        · simp
 
 /-- **Theorem (`lms_wrong_root_rejected`)**: Whenever the computed Merkle root `Tc` differs
-from the public key root `T[1]` on a structurally valid signature, `lmsVerify` fails closed with `-33`. -/
+from the public key root `T[1]`, `lmsVerify` fails closed with `-33`. -/
 theorem lms_wrong_root_rejected (pub : LmsPubKey) (sig : LmsSig) (msg : List Nat)
     (hlen : msg.length ≤ 1024)
     (hpubLms : pub.lmsType = lmsShakeM32H5) (hpubOts : pub.otsType = lmotsShakeN32W8)
     (hsigOts : sig.otsType = lmotsShakeN32W8) (hsigLms : sig.lmsType = lmsShakeM32H5)
     (hq : sig.q < 32)
-    (hstruct : lmsStructValid pub sig = true)
+    (hwf : lmsWellFormed pub sig = true)
     (hne : lmsComputeRoot pub.treeI sig msg ≠ pub.root) :
     lmsVerify pub sig msg = .err (-33) := by
   unfold lmsVerify
@@ -539,7 +542,7 @@ theorem lms_wrong_root_rejected (pub : LmsPubKey) (sig : LmsSig) (msg : List Nat
     cases h : ctRootEq (lmsComputeRoot pub.treeI sig msg) pub.root
     · rfl
     · exact absurd ((ctRootEq_iff_eq _ _).mp h) hne
-  simp [h1, h2, hpubLms, hpubOts, hsigOts, hsigLms, hstruct, hct]
+  simp [h1, h2, hpubLms, hpubOts, hsigOts, hsigLms, hwf, hct]
 
 /-- LM-OTS signing: advance each secret `x_i` by `a_i` chain steps. -/
 def lmotsSignChains (I : List Nat) (q : Nat) : Nat → List Nat → List (List Nat) → List (List Nat)
@@ -557,23 +560,28 @@ private theorem keccakReadBlockAux_length (st : KeccakState) (pos k : Nat) :
     (keccakReadBlockAux st pos k).length = k := by
   induction k generalizing pos with
   | zero => rfl
-  | succ k ih => simp [keccakReadBlockAux, ih]
+  | succ n ih => simp [keccakReadBlockAux, ih]
 
 private theorem shake256_32_length (msg : List Nat) : (shake256_32 msg).length = 32 := by
   unfold shake256_32 shake256 keccakSponge keccakSqueeze
-  simp [keccakReadBlockAux_length]
+  dsimp only
+  exact keccakReadBlockAux_length _ 0 32
+
+private theorem lmotsQWithCksm_length (Q : List Nat) (hQ : Q.length = 32) :
+    (lmotsQWithCksm Q).length = 34 := by
+  unfold lmotsQWithCksm u16be
+  simp [hQ]
 
 private theorem lmotsChain_length (I : List Nat) (q i j steps : Nat) (x : List Nat)
-    (hx : x.length = 32) : (lmotsChain I q i j steps x).length = 32 := by
+    (hx : x.length = 32) :
+    (lmotsChain I q i j steps x).length = 32 := by
   induction steps generalizing j x with
   | zero => exact hx
-  | succ k ih =>
-    simp only [lmotsChain]
-    exact ih (j + 1) (lmotsChainStep I q i j x) (shake256_32_length _)
+  | succ k ih => exact ih (j + 1) _ (shake256_32_length _)
 
 private theorem lmotsSignChains_length (I : List Nat) (q idx : Nat)
     (as : List Nat) (priv : List (List Nat)) (hlen : as.length = priv.length) :
-    (lmotsSignChains I q idx as priv).length = priv.length := by
+    (lmotsSignChains I q idx as priv).length = as.length := by
   induction as generalizing idx priv with
   | nil =>
     cases priv with
@@ -587,14 +595,13 @@ private theorem lmotsSignChains_length (I : List Nat) (q idx : Nat)
       rw [ih (idx + 1) xs (by simpa using hlen)]
 
 private theorem lmotsSignChains_all_32 (I : List Nat) (q idx : Nat)
-    (as : List Nat) (priv : List (List Nat))
-    (hall : priv.all (·.length == 32) = true) :
+    (as : List Nat) (priv : List (List Nat)) (hall : priv.all (·.length == 32) = true) :
     (lmotsSignChains I q idx as priv).all (·.length == 32) = true := by
   induction as generalizing idx priv with
-  | nil => rfl
+  | nil => simp [lmotsSignChains]
   | cons a as ih =>
     cases priv with
-    | nil => rfl
+    | nil => simp [lmotsSignChains]
     | cons x xs =>
       simp only [List.all_cons, Bool.and_eq_true, beq_iff_eq] at hall
       simp only [lmotsSignChains, List.all_cons, Bool.and_eq_true, beq_iff_eq]
@@ -623,20 +630,21 @@ private theorem lmotsRecover_sign_eq_pub (I : List Nat) (q idx : Nat)
       rw [hstep, ih (idx + 1) xs (by simpa using hlen)]
 
 /-- **Theorem (`lms_sign_then_verify_ok`)**: Universal SP 800-208 LMS Completeness.
-For ANY 16-byte tree identifier `I`, leaf `q < 32`, 32-byte randomizer `C`, message `msg` (`≤ 1024` B),
-34 × 32-byte LM-OTS secrets `priv`, and 5 × 32-byte authentication path `path` whose Merkle climb from
-`leaf(K_q)` equals the 32-byte `root`, signing `msg` produces a signature accepted by `lmsVerify`. -/
+For ANY well-formed 16-byte tree identifier `I`, leaf `q < 32`, 32-byte randomizer `C`,
+message `msg` (`≤ 1024` B), 34 × 32-byte LM-OTS secrets `priv`, and 5 × 32-byte authentication
+path `path` whose Merkle climb from `leaf(K_q)` equals 32-byte `pub.root`, signing `msg`
+produces a signature accepted by `lmsVerify`. -/
 theorem lms_sign_then_verify_ok
     (I C msg : List Nat) (q : Nat) (priv path : List (List Nat)) (root : List Nat)
     (hlen : msg.length ≤ 1024)
     (hq : q < 32)
     (hI : I.length = 16)
-    (hRoot : root.length = 32)
     (hC : C.length = 32)
-    (hPrivLen : priv.length = 34)
-    (hPrivElem : priv.all (·.length == 32) = true)
-    (hPathLen : path.length = 5)
-    (hPathElem : path.all (·.length == 32) = true)
+    (hrootLen : root.length = 32)
+    (hprivLen : priv.length = 34)
+    (hprivElem : priv.all (·.length == 32) = true)
+    (hpathLen : path.length = 5)
+    (hpathElem : path.all (·.length == 32) = true)
     (hpath :
       let Kq := lmotsDeriveKc I q (lmotsPubChains I q 0 priv)
       lmsMerkleClimb I (32 + q) (lmsLeafHash I q Kq) path = root) :
@@ -649,32 +657,26 @@ theorem lms_sign_then_verify_ok
   dsimp only
   have h1 : ¬(msg.length > 1024) := by omega
   have h2 : ¬(q ≥ 32) := by omega
-  have hqLen : (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))).length = 34 := by
-    unfold lmotsQWithCksm u16be
-    simp [shake256_32_length]
-  have hEqLen : (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))).length = priv.length := by
-    rw [hqLen, hPrivLen]
-  have hyLen : (lmotsSignChains I q 0 (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))) priv).length = 34 := by
-    rw [lmotsSignChains_length _ _ _ _ _ hEqLen, hPrivLen]
-  have hyAll : (lmotsSignChains I q 0 (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))) priv).all (·.length == 32) = true :=
-    lmotsSignChains_all_32 _ _ _ _ _ hPrivElem
-  have hstruct :
-      lmsStructValid ⟨lmsShakeM32H5, lmotsShakeN32W8, I, root⟩
-        ⟨q, lmotsShakeN32W8, C,
-          lmotsSignChains I q 0 (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))) priv,
-          lmsShakeM32H5, path⟩ = true := by
-    unfold lmsStructValid
-    dsimp only
-    rw [hI, hRoot, hC, hyLen, hPathLen, hyAll, hPathElem]
-    rfl
-  rw [hstruct]
+  have hqCksmLen : (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))).length = 34 :=
+    lmotsQWithCksm_length _ (shake256_32_length _)
+  have hlenEq : (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))).length = priv.length :=
+    hqCksmLen.trans hprivLen.symm
+  have hyLen : (lmotsSignChains I q 0 (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))) priv).length = 34 :=
+    (lmotsSignChains_length I q 0 _ priv hlenEq).trans hqCksmLen
+  have hyElem : (lmotsSignChains I q 0 (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))) priv).all (·.length == 32) = true :=
+    lmotsSignChains_all_32 I q 0 _ priv hprivElem
+  have hwf : lmsWellFormed ⟨lmsShakeM32H5, lmotsShakeN32W8, I, root⟩
+      ⟨q, lmotsShakeN32W8, C, lmotsSignChains I q 0 (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))) priv, lmsShakeM32H5, path⟩ = true := by
+    unfold lmsWellFormed
+    simp only [hI, hrootLen, hC, hyLen, hpathLen, hyElem, hpathElem, beq_self_eq_true, Bool.and_true]
   have hrec := lmotsRecover_sign_eq_pub I q 0
-    (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))) priv hEqLen
+    (lmotsQWithCksm (shake256_32 (I ++ u32be q ++ dMesg ++ C ++ msg))) priv hlenEq
   rw [hrec]
   have hroot : lmsMerkleClimb I (32 + q) (lmsLeafHash I q (lmotsDeriveKc I q (lmotsPubChains I q 0 priv))) path = root := hpath
   rw [hroot]
   have hct : ctRootEq root root = true := (ctRootEq_iff_eq root root).mpr rfl
-  simp [h1, h2, hct]
+  simp only [h1, h2, hwf, hct, bne_self_eq_false, Bool.or_self, Bool.false_eq_true,
+    Bool.not_true, ↓reduceIte]
 
 /-! ============================================================================
     SECTION 3: Zero-Gap `X86_64StoreWorldSem` Machine-Bytes Certification

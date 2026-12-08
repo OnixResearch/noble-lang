@@ -1,205 +1,382 @@
 #!/usr/bin/env bash
+# CNSA 2.0 Post-Quantum Cryptography CI Verification Gate (P1-4).
+#
+# Modes:
+#   --mode hosted [--noble-lower <PATH>]
+#       1. Compiles all 9 CNSA 2.0 PQC `.nssa` kernels via BOTH
+#          `noble-lower compile-store-world` AND `noble-lower compile-store-world-regalloc`
+#          into a temporary build directory (cleaned up via trap).
+#       2. Dynamically parses the embedded byte-chunk literals (`lmsCtRootEqChunks`,
+#          `mlkemCtSelectChunks`, `mlDsa87VerifyGateChunks`) directly from
+#          `verification/gpu-lower/proofs/Noble{PqcLms,MlKem1024,MlDsa87}Sem.lean`
+#          and asserts exact byte-for-byte equality against `compile-store-world --out-bin`.
+#
+#   --mode lean-triple-kernel [--lean-bin-dir <DIR>]
+#       1. Compiles the exact transitive Lean import closure plus all 3 CNSA 2.0 PQC
+#          Lean modules (`NoblePqcLmsSem`, `NobleMlKem1024Sem`, `NobleMlDsa87Sem`)
+#          into an out-of-tree temp build directory (`$RUNNER_TEMP` or `/var/tmp`) so
+#          ZERO `.olean` files ever touch the repository.
+#       2. Audits `#print axioms` on every exported theorem (`⊆ {propext, Classical.choice, Quot.sound}`).
+#       3. Exports ONLY the module's exported `theorem` declarations via `leanexport <Mod> -- <thms>`
+#          and verifies them across ALL 3 independent kernels:
+#            - `nanoda_bin` under strict `ulimit -s 8192` (`stack_size_bytes: 8388608`,
+#              `unpermitted_axiom_hard_error: true`, `unsafe_permit_all_axioms: false`)
+#            - `con-ron --verified --jobs=1`
+#            - `leanchecker-paranoid --fresh --verbose <Mod>`
 set -euo pipefail
 
-# CNSA 2.0 Post-Quantum Cryptography CI Verification Helper
-# Modes:
-#   --compile-and-byte-eq   Compile all 9 PQC .nssa kernels (both compile-store-world and
-#                           compile-store-world-regalloc) and assert exact byte-for-byte
-#                           equality between emitted machine code and embedded Lean chunks.
-#   --lean-triple-kernel    Compile and triple-kernel verify (lean, leanexport, nanoda_bin
-#                           strict 8 MiB stack, con-ron --verified --jobs=1,
-#                           leanchecker-paranoid --fresh) NoblePqcLmsSem, NobleMlKem1024Sem,
-#                           and NobleMlDsa87Sem in a temporary build directory (0 stray .oleans).
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODE=""
+NOBLE_LOWER="${NOBLE_LOWER_BIN:-$ROOT/target/release/noble-lower}"
+LEAN_BIN_DIR="${NOBLE_LEAN_BIN_DIR:-/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-cd "$REPO_ROOT"
-
-MODE="${1:-}"
-if [ -z "$MODE" ]; then
-  echo "Usage: $0 [--compile-and-byte-eq | --lean-triple-kernel]" >&2
+usage() {
+  cat >&2 <<'EOF'
+Usage: scripts/verify-pqc-ci.sh --mode <hosted|lean-triple-kernel> [--noble-lower <PATH>] [--lean-bin-dir <DIR>]
+EOF
   exit 2
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mode)
+      [ $# -ge 2 ] || usage
+      MODE="$2"
+      shift 2
+      ;;
+    --noble-lower)
+      [ $# -ge 2 ] || usage
+      NOBLE_LOWER="$2"
+      shift 2
+      ;;
+    --lean-bin-dir)
+      [ $# -ge 2 ] || usage
+      LEAN_BIN_DIR="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      usage
+      ;;
+  esac
+done
+
+if [ -z "$MODE" ]; then
+  echo "ERROR: --mode <hosted|lean-triple-kernel> is required" >&2
+  usage
 fi
 
 TMP_BASE="${RUNNER_TEMP:-/var/tmp}"
-WORK_DIR="$(mktemp -d "${TMP_BASE%/}/noble-pqc-ci.XXXXXX")"
+mkdir -p "$TMP_BASE"
+WORK_DIR="$(mktemp -d "${TMP_BASE}/noble-pqc-ci-${MODE}.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-case "$MODE" in
-  --compile-and-byte-eq)
-    NOBLE_LOWER_BIN="${NOBLE_LOWER_BIN:-$REPO_ROOT/target/release/noble-lower}"
-    if [ ! -x "$NOBLE_LOWER_BIN" ]; then
-      echo "ERROR: noble-lower binary not found or not executable at $NOBLE_LOWER_BIN" >&2
+run_hosted() {
+  if [ ! -x "$NOBLE_LOWER" ]; then
+    echo "ERROR: noble-lower binary not executable at: $NOBLE_LOWER" >&2
+    exit 1
+  fi
+
+  local kernels=(
+    keccak_f1600
+    lms_verify
+    lms_ct_root_eq
+    mlkem1024_ntt
+    mlkem1024_poly
+    mlkem1024_ct_select
+    ml_dsa87_ntt
+    ml_dsa87_poly
+    ml_dsa87_verify_gate
+  )
+
+  echo "=== [PQC-CI hosted] Compiling all ${#kernels[@]} CNSA 2.0 PQC kernels (store-world + regalloc) ==="
+  for k in "${kernels[@]}"; do
+    local ssa="$ROOT/kernels/crypto/${k}.nssa"
+    if [ ! -f "$ssa" ]; then
+      echo "ERROR: missing PQC kernel source: $ssa" >&2
       exit 1
     fi
+    local sw_bin="$WORK_DIR/${k}.sw.bin"
+    local ra_bin="$WORK_DIR/${k}.ra.bin"
+    "$NOBLE_LOWER" compile-store-world --ssa "$ssa" --out-bin "$sw_bin" > "$WORK_DIR/${k}.sw.json"
+    "$NOBLE_LOWER" compile-store-world-regalloc --ssa "$ssa" --out-bin "$ra_bin" > "$WORK_DIR/${k}.ra.json"
+    local sw_sz ra_sz
+    sw_sz="$(wc -c < "$sw_bin" | tr -d '[:space:]')"
+    ra_sz="$(wc -c < "$ra_bin" | tr -d '[:space:]')"
+    if [ "$sw_sz" -le 0 ] || [ "$ra_sz" -le 0 ]; then
+      echo "ERROR: empty compiled output for $k (sw=${sw_sz}B, ra=${ra_sz}B)" >&2
+      exit 1
+    fi
+    echo "  [OK] ${k}.nssa -> store-world=${sw_sz}B, regalloc=${ra_sz}B"
+  done
 
-    PQC_KERNELS=(
-      keccak_f1600
-      lms_verify
-      lms_ct_root_eq
-      mlkem1024_ntt
-      mlkem1024_poly
-      mlkem1024_ct_select
-      ml_dsa87_ntt
-      ml_dsa87_poly
-      ml_dsa87_verify_gate
-    )
+  echo "=== [PQC-CI hosted] Asserting exact byte-for-byte equality with Lean embedded chunks ==="
+  python3 - "$ROOT" "$WORK_DIR" <<'PY'
+import hashlib, os, re, sys
 
-    for k in "${PQC_KERNELS[@]}"; do
-      ssa="kernels/crypto/${k}.nssa"
-      if [ ! -f "$ssa" ]; then
-        echo "ERROR: missing PQC kernel $ssa" >&2
-        exit 1
-      fi
-      "$NOBLE_LOWER_BIN" compile-store-world \
-        --ssa "$ssa" \
-        --out-bin "$WORK_DIR/${k}.sw.bin" >/dev/null
-      "$NOBLE_LOWER_BIN" compile-store-world-regalloc \
-        --ssa "$ssa" \
-        --out-bin "$WORK_DIR/${k}.regalloc.bin" >/dev/null
-      test -s "$WORK_DIR/${k}.sw.bin"
-      test -s "$WORK_DIR/${k}.regalloc.bin"
-      echo "PASS: compiled $ssa (sw=$(wc -c < "$WORK_DIR/${k}.sw.bin") B, regalloc=$(wc -c < "$WORK_DIR/${k}.regalloc.bin") B)"
-    done
-
-    python3 - "$WORK_DIR" <<'PY'
-import pathlib, re, sys
-
-work_dir = pathlib.Path(sys.argv[1])
+root, work_dir = sys.argv[1], sys.argv[2]
 
 checks = [
-    (
-        "verification/gpu-lower/proofs/NoblePqcLmsSem.lean",
-        "lmsCtRootEqChunks",
-        work_dir / "lms_ct_root_eq.sw.bin",
-    ),
-    (
-        "verification/gpu-lower/proofs/NobleMlKem1024Sem.lean",
-        "mlkemCtSelectChunks",
-        work_dir / "mlkem1024_ct_select.sw.bin",
-    ),
-    (
-        "verification/gpu-lower/proofs/NobleMlDsa87Sem.lean",
-        "mlDsa87VerifyGateChunks",
-        work_dir / "ml_dsa87_verify_gate.sw.bin",
-    ),
+    ("verification/gpu-lower/proofs/NoblePqcLmsSem.lean", "lmsCtRootEqChunks", "lms_ct_root_eq.sw.bin"),
+    ("verification/gpu-lower/proofs/NobleMlKem1024Sem.lean", "mlkemCtSelectChunks", "mlkem1024_ct_select.sw.bin"),
+    ("verification/gpu-lower/proofs/NobleMlDsa87Sem.lean", "mlDsa87VerifyGateChunks", "ml_dsa87_verify_gate.sw.bin"),
 ]
 
-def extract_lean_chunks_bytes(lean_path: pathlib.Path, def_name: str) -> bytes:
-    text = lean_path.read_text(encoding="utf-8")
-    m = re.search(rf"def\s+{re.escape(def_name)}\s*:\s*List\s*\(\s*List\s+UInt8\s*\)\s*:=", text)
+def strip_lean_comments(src: str) -> str:
+    src = re.sub(r'/-.*?-/', '', src, flags=re.S)
+    src = re.sub(r'--[^\n]*', '', src)
+    return src
+
+def parse_chunks_bytes(lean_path: str, def_name: str) -> bytes:
+    with open(lean_path, encoding="utf-8") as f:
+        cleaned = strip_lean_comments(f.read())
+    pat = re.compile(rf'\bdef\s+{re.escape(def_name)}\s*:\s*List\s*\(\s*List\s+UInt8\s*\)\s*:=', re.M)
+    m = pat.search(cleaned)
     if not m:
-        raise RuntimeError(f"could not locate `def {def_name} : List (List UInt8) :=` in {lean_path}")
-    start = text.find("[", m.end())
-    if start < 0:
-        raise RuntimeError(f"missing opening '[' for {def_name} in {lean_path}")
+        raise SystemExit(f"ERROR: failed to find `def {def_name} : List (List UInt8) :=` in {lean_path}")
+    i = m.end()
+    while i < len(cleaned) and cleaned[i].isspace():
+        i += 1
+    if i >= len(cleaned) or cleaned[i] != '[':
+        raise SystemExit(f"ERROR: expected '[' after `def {def_name}` in {lean_path}")
     depth = 0
-    end = -1
-    for i in range(start, len(text)):
-        ch = text[i]
-        if ch == "[":
+    start = i
+    end = None
+    while i < len(cleaned):
+        ch = cleaned[i]
+        if ch == '[':
             depth += 1
-        elif ch == "]":
+        elif ch == ']':
             depth -= 1
             if depth == 0:
                 end = i + 1
                 break
-    if end < 0:
-        raise RuntimeError(f"unterminated list literal for {def_name} in {lean_path}")
-    body = text[start:end]
-    hex_bytes = re.findall(r"0x([0-9a-fA-F]{1,2})\b", body)
-    if not hex_bytes:
-        raise RuntimeError(f"no byte literals parsed for {def_name} in {lean_path}")
-    return bytes(int(h, 16) for h in hex_bytes)
+        i += 1
+    if end is None:
+        raise SystemExit(f"ERROR: unterminated bracket literal for `{def_name}` in {lean_path}")
+    block = cleaned[start:end]
+    # Validate tokens inside the nested list literal (only brackets, commas, whitespace, and byte literals).
+    inner_lists = re.findall(r'\[([^\[\]]*)\]', block)
+    if not inner_lists:
+        raise SystemExit(f"ERROR: `{def_name}` in {lean_path} contains no byte chunks")
+    out = bytearray()
+    for chunk in inner_lists:
+        chunk_s = chunk.strip()
+        if not chunk_s:
+            continue
+        for tok in chunk_s.split(','):
+            t = tok.strip()
+            if not t:
+                continue
+            val = int(t, 0)
+            if not (0 <= val <= 255):
+                raise SystemExit(f"ERROR: out-of-range UInt8 literal `{t}` in `{def_name}`")
+            out.append(val)
+    if not out:
+        raise SystemExit(f"ERROR: parsed 0 bytes for `{def_name}` in {lean_path}")
+    return bytes(out)
 
-for lean_rel, def_name, bin_path in checks:
-    lean_bytes = extract_lean_chunks_bytes(pathlib.Path(lean_rel), def_name)
-    emitted_bytes = bin_path.read_bytes()
-    if lean_bytes != emitted_bytes:
+for rel_lean, def_name, bin_name in checks:
+    lean_path = os.path.join(root, rel_lean)
+    bin_path = os.path.join(work_dir, bin_name)
+    lean_bytes = parse_chunks_bytes(lean_path, def_name)
+    with open(bin_path, "rb") as f:
+        bin_bytes = f.read()
+    if lean_bytes != bin_bytes:
         raise SystemExit(
-            f"ERROR: byte mismatch for {def_name} ({lean_rel}) vs {bin_path.name}: "
-            f"lean={len(lean_bytes)} B, emitted={len(emitted_bytes)} B"
+            f"ERROR: byte mismatch for {def_name} ({rel_lean}) vs {bin_name}: "
+            f"lean={len(lean_bytes)}B ({hashlib.sha256(lean_bytes).hexdigest()[:16]}), "
+            f"compiled={len(bin_bytes)}B ({hashlib.sha256(bin_bytes).hexdigest()[:16]})"
         )
-    print(f"PASS: exact byte-for-byte equality {def_name} == {bin_path.name} ({len(emitted_bytes)} bytes)")
+    digest = hashlib.sha256(bin_bytes).hexdigest()
+    print(f"  [OK] {def_name} == {bin_name} ({len(bin_bytes)}B exact match, sha256={digest[:16]}...)")
 PY
-    ;;
 
-  --lean-triple-kernel)
-    LEAN_BIN_DIR="${NOBLE_LEAN_BIN_DIR:-/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin}"
-    export PATH="${LEAN_BIN_DIR}:${PATH}"
-    for tool in lean leanexport nanoda_bin con-ron leanchecker-paranoid; do
-      if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "ERROR: required pinned Lean tool `$tool` not found in PATH ($LEAN_BIN_DIR)" >&2
-        exit 1
-      fi
-    done
+  echo "PASS: PQC-CI hosted mode (9/9 store-world + 9/9 regalloc + 3/3 exact Lean byte equality)"
+}
 
-    PROOF_DIR="$REPO_ROOT/verification/gpu-lower/proofs"
-    OLEAN_DIR="$WORK_DIR/oleans"
-    mkdir -p "$OLEAN_DIR"
+run_lean_triple_kernel() {
+  local lean_bin="$LEAN_BIN_DIR/lean"
+  local leanexport_bin="$LEAN_BIN_DIR/leanexport"
+  local nanoda_bin="$LEAN_BIN_DIR/nanoda_bin"
+  local con_ron_bin="$LEAN_BIN_DIR/con-ron"
+  local paranoid_bin="$LEAN_BIN_DIR/leanchecker-paranoid"
 
-    # Resolve topological import closure of the 3 CNSA 2.0 PQC Lean modules dynamically.
-    readarray -t MOD_ORDER < <(python3 - "$PROOF_DIR" <<'PY'
-import pathlib, re, sys
+  for tool in "$lean_bin" "$leanexport_bin" "$nanoda_bin" "$con_ron_bin" "$paranoid_bin"; do
+    if [ ! -x "$tool" ]; then
+      echo "ERROR: required pinned Lean/kernel tool not executable: $tool" >&2
+      exit 1
+    fi
+  done
 
-root = pathlib.Path(sys.argv[1])
-seen = []
+  local proofs_dir="$ROOT/verification/gpu-lower/proofs"
+  local olean_dir="$WORK_DIR/oleans"
+  mkdir -p "$olean_dir"
+
+  local pqc_mods=(NoblePqcLmsSem NobleMlKem1024Sem NobleMlDsa87Sem)
+
+  # Compute exact topological import closure dynamically from the 3 PQC modules.
+  mapfile -t compile_order < <(python3 - "$proofs_dir" "${pqc_mods[@]}" <<'PY'
+import os, re, sys
+
+proofs_dir = sys.argv[1]
+roots = sys.argv[2:]
+visited = set()
+visiting = set()
+order = []
+
+def strip_comments(src: str) -> str:
+    src = re.sub(r'/-.*?-/', '', src, flags=re.S)
+    src = re.sub(r'--[^\n]*', '', src)
+    return src
 
 def visit(mod: str):
-    if mod in seen:
+    if mod in visited:
         return
-    p = root / f"{mod}.lean"
-    if not p.exists():
+    if mod in visiting:
+        raise SystemExit(f"ERROR: cyclic Lean import involving {mod}")
+    path = os.path.join(proofs_dir, f"{mod}.lean")
+    if not os.path.exists(path):
+        # Stdlib / Init module
         return
-    for line in p.read_text(encoding="utf-8").splitlines():
-        m = re.match(r"^import\s+([A-Za-z0-9_.]+)", line)
-        if m:
-            visit(m.group(1))
-    seen.append(mod)
+    visiting.add(mod)
+    with open(path, encoding="utf-8") as f:
+        cleaned = strip_comments(f.read())
+    for m in re.finditer(r'^\s*import\s+([A-Za-z0-9_.]+)', cleaned, re.M):
+        visit(m.group(1))
+    visiting.remove(mod)
+    visited.add(mod)
+    order.append(mod)
 
-for target in ("NoblePqcLmsSem", "NobleMlKem1024Sem", "NobleMlDsa87Sem"):
-    visit(target)
+for r in roots:
+    path = os.path.join(proofs_dir, f"{r}.lean")
+    if not os.path.exists(path):
+        raise SystemExit(f"ERROR: missing PQC Lean module: {path}")
+    visit(r)
 
-for m in seen:
-    print(m)
+for mod in order:
+    print(mod)
 PY
-    )
+)
 
-    for mod in "${MOD_ORDER[@]}"; do
-      echo "=== [LEAN 4.35] compiling ${mod}.lean ==="
-      LEAN_PATH="$OLEAN_DIR" lean -R "$PROOF_DIR" -o "$OLEAN_DIR/${mod}.olean" "$PROOF_DIR/${mod}.lean"
-    done
+  echo "=== [PQC-CI lean-triple-kernel] Compiling ${#compile_order[@]} Lean modules into out-of-tree temp dir ==="
+  for mod in "${compile_order[@]}"; do
+    echo "  [lean] compiling ${mod}.lean"
+    PATH="$LEAN_BIN_DIR:$PATH" LEAN_PATH="$olean_dir" \
+      "$lean_bin" -R "$proofs_dir" -o "$olean_dir/${mod}.olean" "$proofs_dir/${mod}.lean"
+  done
 
-    PQC_MODS=(NoblePqcLmsSem NobleMlKem1024Sem NobleMlDsa87Sem)
-    for mod in "${PQC_MODS[@]}"; do
-      readarray -t THMS < <(python3 - "$PROOF_DIR/${mod}.lean" "$mod" <<'PY'
-import pathlib, re, sys
+  for mod in "${pqc_mods[@]}"; do
+    echo "=== [PQC-CI lean-triple-kernel] Auditing & triple-kernel verifying ${mod} ==="
 
-text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-ns = sys.argv[2]
+    # 1. Extract all exported (non-private) theorem declarations in the module.
+    mapfile -t fq_thms < <(python3 - "$proofs_dir/${mod}.lean" <<'PY'
+import re, sys
+
+lean_path = sys.argv[1]
+with open(lean_path, encoding="utf-8") as f:
+    src = f.read()
+
+# Strip block and line comments while preserving line structure.
+cleaned = re.sub(r'/-.*?-/', lambda m: '\n' * m.group(0).count('\n'), src, flags=re.S)
+cleaned = re.sub(r'--[^\n]*', '', cleaned)
+
+ns_stack = []
 thms = []
-for line in text.splitlines():
-    if re.match(r"^\s*private\s+theorem\b", line):
+for raw_line in cleaned.splitlines():
+    line = raw_line.strip()
+    if not line:
         continue
-    m = re.match(r"^theorem\s+([A-Za-z0-9_']+)", line)
-    if m:
-        thms.append(f"{ns}.{m.group(1)}")
+    m_ns = re.match(r'^namespace\s+([A-Za-z0-9_.]+)\b', line)
+    if m_ns:
+        ns_stack.extend(m_ns.group(1).split('.'))
+        continue
+    m_end = re.match(r'^end\s+([A-Za-z0-9_.]+)\b', line)
+    if m_end:
+        parts = m_end.group(1).split('.')
+        for part in reversed(parts):
+            if ns_stack and ns_stack[-1] == part:
+                ns_stack.pop()
+        continue
+    # Match exported (non-private) theorems only.
+    m_thm = re.match(r'^(?:@\[[^\]]*\]\s*)*(?:protected\s+)?theorem\s+([A-Za-z0-9_\'\.]+)\b', line)
+    if m_thm:
+        name = m_thm.group(1)
+        fq = '.'.join(ns_stack + [name]) if ns_stack else name
+        thms.append(fq)
+
 if not thms:
-    raise SystemExit(f"ERROR: no exported theorems found in {sys.argv[1]}")
+    raise SystemExit(f"ERROR: found 0 exported theorems in {lean_path}")
+
 for t in thms:
     print(t)
 PY
-      )
+)
+    echo "  [theorems] ${mod}: ${#fq_thms[@]} exported theorems"
 
-      EXPORT_FILE="$WORK_DIR/${mod}.ndjson"
-      echo "=== [LEANEXPORT] ${mod} (${#THMS[@]} exported theorems) ==="
-      LEAN_PATH="$OLEAN_DIR" leanexport "$mod" -- "${THMS[@]}" > "$EXPORT_FILE"
-      test -s "$EXPORT_FILE"
+    # 2. Verify `#print axioms` on EVERY exported theorem is strictly ⊆ {propext, Classical.choice, Quot.sound}.
+    local ax_lean="$WORK_DIR/CheckAxioms_${mod}.lean"
+    local ax_out="$WORK_DIR/CheckAxioms_${mod}.out"
+    {
+      echo "import ${mod}"
+      for thm in "${fq_thms[@]}"; do
+        echo "#print axioms ${thm}"
+      done
+    } > "$ax_lean"
+    PATH="$LEAN_BIN_DIR:$PATH" LEAN_PATH="$olean_dir" \
+      "$lean_bin" -R "$WORK_DIR" "$ax_lean" > "$ax_out" 2>&1
 
-      NANODA_CFG="$WORK_DIR/${mod}.nanoda.json"
-      cat > "$NANODA_CFG" <<EOF
+    python3 - "$ax_out" "${fq_thms[@]}" <<'PY'
+import re, sys
+
+out_path = sys.argv[1]
+expected = set(sys.argv[2:])
+allowed = {"propext", "Classical.choice", "Quot.sound"}
+
+with open(out_path, encoding="utf-8") as f:
+    text = f.read()
+
+seen = set()
+for line in text.splitlines():
+    s = line.strip()
+    m_none = re.match(r"^'([^']+)' does not depend on any axioms$", s)
+    if m_none:
+        seen.add(m_none.group(1))
+        continue
+    m_dep = re.match(r"^'([^']+)' depends on axioms:\s*\[([^\]]*)\]$", s)
+    if m_dep:
+        thm = m_dep.group(1)
+        axs = [a.strip() for a in m_dep.group(2).split(',') if a.strip()]
+        bad = [a for a in axs if a not in allowed]
+        if bad:
+            raise SystemExit(f"ERROR: theorem `{thm}` uses forbidden axiom(s): {bad}")
+        seen.add(thm)
+        continue
+
+missing = sorted(expected - seen)
+if missing:
+    raise SystemExit(f"ERROR: missing `#print axioms` output for theorem(s): {missing}\n--- output ---\n{text}")
+print(f"  [axioms OK] all {len(expected)} exported theorems strictly ⊆ {sorted(allowed)}")
+PY
+
+    # 3. Export ONLY the module's top-level exported theorems via `leanexport <Mod> -- <thms>`.
+    local export_file="$WORK_DIR/${mod}.export.ndjson"
+    PATH="$LEAN_BIN_DIR:$PATH" LEAN_PATH="$olean_dir" \
+      "$leanexport_bin" "$mod" -- "${fq_thms[@]}" > "$export_file"
+    if [ ! -s "$export_file" ]; then
+      echo "ERROR: leanexport produced empty output for ${mod}" >&2
+      exit 1
+    fi
+
+    # 4. Kernel 1: `nanoda_bin` under strict `ulimit -s 8192` (8 MiB stack, hard axiom errors).
+    local nanoda_cfg="$WORK_DIR/${mod}.nanoda.json"
+    local nanoda_out="$WORK_DIR/${mod}.nanoda.out"
+    cat > "$nanoda_cfg" <<EOF
 {
-  "export_file_path": "${EXPORT_FILE}",
+  "export_file_path": "${export_file}",
   "use_stdin": false,
   "num_threads": 1,
   "stack_size_bytes": 8388608,
@@ -212,25 +389,74 @@ PY
   "pp_to_stdout": true
 }
 EOF
+    (
+      ulimit -s 8192
+      "$nanoda_bin" "$nanoda_cfg"
+    ) > "$nanoda_out" 2>&1
+    if ! grep -qE 'Checked [1-9][0-9]* declarations with no errors' "$nanoda_out"; then
+      echo "ERROR: nanoda_bin (8 MiB stack) did not report positive declaration check for ${mod}:" >&2
+      cat "$nanoda_out" >&2
+      exit 1
+    fi
+    echo "  [nanoda_bin 8 MiB OK] $(grep -E 'Checked [1-9][0-9]* declarations with no errors' "$nanoda_out" | tail -n 1)"
 
-      echo "=== [NANODA_BIN 8 MiB] ${mod} ==="
-      (
-        ulimit -s 8192
-        nanoda_bin "$NANODA_CFG"
-      )
+    # 5. Kernel 2: `con-ron --verified --jobs=1`.
+    local con_ron_out="$WORK_DIR/${mod}.con_ron.out"
+    local con_ron_err="$WORK_DIR/${mod}.con_ron.err"
+    "$con_ron_bin" --verified --jobs=1 "$export_file" > "$con_ron_out" 2> "$con_ron_err"
+    if [ -s "$con_ron_err" ]; then
+      # con-ron prints an informational stderr line when Nat.mul/Nat.add grounding declarations
+      # are hoisted ahead of pinned Nat operations; reject ANY other stderr output fail-closed.
+      local bad_err
+      bad_err="$(grep -vE '^con-ron: [1-9][0-9]* declarations? hoisted ahead of the pinned Nat operations they ground: ' "$con_ron_err" || true)"
+      if [ -n "$bad_err" ]; then
+        echo "ERROR: con-ron --verified emitted unexpected stderr for ${mod}:" >&2
+        cat "$con_ron_err" >&2
+        exit 1
+      fi
+    fi
+    local con_ron_lines
+    con_ron_lines="$(wc -l < "$con_ron_out" | tr -d '[:space:]')"
+    local con_ron_line
+    con_ron_line="$(cat "$con_ron_out")"
+    if [ "$con_ron_lines" -ne 1 ] || ! printf '%s\n' "$con_ron_line" | grep -qE '^con-ron: accepted [1-9][0-9]* declarations \(--verified\)$'; then
+      echo "ERROR: unexpected con-ron --verified verdict for ${mod}: ${con_ron_line}" >&2
+      exit 1
+    fi
+    echo "  [con-ron --verified OK] ${con_ron_line}"
 
-      echo "=== [CON-RON --verified --jobs=1] ${mod} ==="
-      con-ron --verified --jobs=1 "$EXPORT_FILE"
+    # 6. Kernel 3: `leanchecker-paranoid --fresh --verbose <Mod>`.
+    local paranoid_out="$WORK_DIR/${mod}.paranoid.out"
+    PATH="$LEAN_BIN_DIR:$PATH" LEAN_PATH="$olean_dir" \
+      "$paranoid_bin" --fresh --verbose "$mod" > "$paranoid_out" 2>&1
+    if ! grep -qF "replaying ${mod} with --fresh" "$paranoid_out"; then
+      echo "ERROR: leanchecker-paranoid missing expected replay sentinel for ${mod}:" >&2
+      cat "$paranoid_out" >&2
+      exit 1
+    fi
+    echo "  [leanchecker-paranoid --fresh OK] ${mod} verified"
+  done
 
-      echo "=== [LEANCHECKER-PARANOID --fresh] ${mod} ==="
-      LEAN_PATH="$OLEAN_DIR" leanchecker-paranoid --fresh "$mod"
+  # Ensure ZERO `.olean` files touched the repo.
+  local stray
+  stray="$(find "$proofs_dir" -name '*.olean' -print)"
+  if [ -n "$stray" ]; then
+    echo "ERROR: stray .olean files detected in $proofs_dir: $stray" >&2
+    exit 1
+  fi
 
-      echo "PASS: triple-kernel verified ${mod} (${#THMS[@]} theorems)"
-    done
+  echo "PASS: PQC-CI lean-triple-kernel mode (3/3 modules verified by Lean 4.35 + nanoda_bin 8 MiB + con-ron --verified + leanchecker-paranoid --fresh; 0 stray .olean)"
+}
+
+case "$MODE" in
+  hosted)
+    run_hosted
     ;;
-
+  lean-triple-kernel)
+    run_lean_triple_kernel
+    ;;
   *)
-    echo "ERROR: unknown mode '$MODE' (expected --compile-and-byte-eq or --lean-triple-kernel)" >&2
-    exit 2
+    echo "ERROR: invalid --mode '$MODE' (expected 'hosted' or 'lean-triple-kernel')" >&2
+    usage
     ;;
 esac

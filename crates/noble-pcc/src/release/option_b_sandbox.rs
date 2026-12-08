@@ -1197,8 +1197,23 @@ impl OptionBExportDag {
                     format!("malformed Option B NDJSON at line {}: {e}", line_idx + 1),
                 )
             })?;
+            let obj = item.as_object().ok_or_else(|| {
+                ReleaseDenial::new(
+                    "E_OPTB_EXPORT_INVALID",
+                    format!(
+                        "Option B NDJSON record at line {} must be a JSON object",
+                        line_idx + 1
+                    ),
+                )
+            })?;
 
-            if item.get("meta").is_some() {
+            if obj.contains_key("meta") {
+                if obj.len() != 1 {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("meta record at line {} has unexpected extra keys", line_idx + 1),
+                    ));
+                }
                 let ver = item
                     .get("meta")
                     .and_then(|m| m.get("format"))
@@ -1217,7 +1232,16 @@ impl OptionBExportDag {
                 continue;
             }
 
-            if item.get("in").is_some() {
+            if obj.contains_key("in") {
+                if obj.len() != 2 {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!(
+                            "`in` record at line {} must have exactly 2 top-level keys",
+                            line_idx + 1
+                        ),
+                    ));
+                }
                 let index = item.get("in").and_then(|v| v.as_u64()).ok_or_else(|| {
                     ReleaseDenial::new(
                         "E_OPTB_EXPORT_INVALID",
@@ -1325,7 +1349,16 @@ impl OptionBExportDag {
                 continue;
             }
 
-            if item.get("il").is_some() {
+            if obj.contains_key("il") {
+                if obj.len() != 2 {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!(
+                            "`il` record at line {} must have exactly 2 top-level keys",
+                            line_idx + 1
+                        ),
+                    ));
+                }
                 let _il = item.get("il").and_then(|v| v.as_u64()).ok_or_else(|| {
                     ReleaseDenial::new(
                         "E_OPTB_EXPORT_INVALID",
@@ -1345,15 +1378,42 @@ impl OptionBExportDag {
                 continue;
             }
 
-            if item.get("ie").is_some() {
+            if obj.contains_key("ie") {
+                if obj.len() != 2 {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!(
+                            "`ie` record at line {} must have exactly 2 top-level keys",
+                            line_idx + 1
+                        ),
+                    ));
+                }
                 let ie = item.get("ie").and_then(|v| v.as_u64()).ok_or_else(|| {
                     ReleaseDenial::new(
                         "E_OPTB_EXPORT_INVALID",
                         format!("malformed `ie` expression index at line {}", line_idx + 1),
                     )
                 })?;
-                exprs.insert(ie, parse_raw_export_expr(&item));
+                if exprs.insert(ie, parse_raw_export_expr(&item)).is_some() {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!(
+                            "duplicate expression index `ie`: {ie} at line {}",
+                            line_idx + 1
+                        ),
+                    ));
+                }
                 continue;
+            }
+
+            if obj.len() != 1 {
+                return Err(ReleaseDenial::new(
+                    "E_OPTB_EXPORT_INVALID",
+                    format!(
+                        "declaration record at line {} must have exactly 1 top-level key",
+                        line_idx + 1
+                    ),
+                ));
             }
 
             if let Some(ax_obj) = item.get("axiom") {

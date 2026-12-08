@@ -3872,11 +3872,7 @@ mod tests {
             .to_hex()
             .to_string();
 
-        let rec_msg = canonical_receipt_signing_message(&receipt_b3_bytes, &artifact, &claim);
-        let rec_sig = kp
-            .sign_lms_message_for_key(12, [0x55u8; 32], &rec_msg)
-            .expect("sign receipt");
-        let build_rec_json = |decl_count: usize, sig_hex: String| {
+        let make_receipt_envelope_json = |con_ron_decls: usize, sig_hex: &str| {
             serde_json::json!({
                 "schema": LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA,
                 "signature_kind": LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
@@ -3895,7 +3891,7 @@ mod tests {
                     "nanoda_sha256": policy.expected_nanoda_sha256,
                     "nanoda_stack_size_bytes": policy.required_nanoda_stack_size_bytes,
                     "con_ron_sha256": policy.expected_con_ron_sha256,
-                    "con_ron_declarations_checked": decl_count,
+                    "con_ron_declarations_checked": con_ron_decls,
                     "leanchecker_paranoid_sha256": policy.expected_leanchecker_paranoid_sha256,
                     "axioms": axioms,
                     "receipt_blake3": receipt_b3_hex,
@@ -3904,9 +3900,34 @@ mod tests {
             })
             .to_string()
         };
+
+        let rec_msg = canonical_receipt_signing_message(&receipt_b3_bytes, &artifact, &claim);
+        let rec_sig = kp
+            .sign_lms_message_for_key(12, [0x55u8; 32], &rec_msg)
+            .expect("sign receipt");
+        let rec_sig_hex = rec_sig.to_hex();
         let rec_path = tmp_dir.join("receipt.json");
-        std::fs::write(&rec_path, build_rec_json(42, rec_sig.to_hex()))
+        std::fs::write(&rec_path, make_receipt_envelope_json(42, &rec_sig_hex))
             .expect("write receipt.json");
+
+        // Zero pins -> all_expected_pins_supplied == false, pinned_fields == []
+        let rec_zero_args = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "receipt",
+            "--input",
+            rec_path.to_str().unwrap(),
+            "--pubkey-hex",
+            &pk_hex,
+        ]))
+        .expect("parse zero-pin receipt args");
+        let ok_rec_zero =
+            run_verify_lms_envelope(&rec_zero_args).expect("zero-pin receipt MUST pass");
+        assert_eq!(ok_rec_zero["verified"], serde_json::json!(true));
+        assert_eq!(
+            ok_rec_zero["all_expected_pins_supplied"],
+            serde_json::json!(false)
+        );
+        assert_eq!(ok_rec_zero["pinned_fields"], serde_json::json!([]));
 
         // Partial pin (1 of 2) -> all_expected_pins_supplied == false, pinned_fields == ["artifact_blake3"]
         let rec_partial_args = parse_verify_lms_envelope_args(&to_args(&[
@@ -3963,8 +3984,8 @@ mod tests {
             serde_json::json!(["artifact_blake3", "claim_id"])
         );
 
-        // Pin mismatch rejection (wrong --expected-claim-id)
-        let rec_pin_mismatch = parse_verify_lms_envelope_args(&to_args(&[
+        // Pin mismatch rejection (wrong --expected-claim-id and wrong --expected-artifact-blake3)
+        let rec_claim_mismatch = parse_verify_lms_envelope_args(&to_args(&[
             "--kind",
             "receipt",
             "--input",
@@ -3976,14 +3997,36 @@ mod tests {
             "--expected-claim-id",
             &zero64,
         ]))
-        .expect("parse pin-mismatch receipt args");
-        let err_pin = run_verify_lms_envelope(&rec_pin_mismatch)
-            .expect_err("mismatched --expected-claim-id MUST fail closed");
-        assert_ne!(err_pin.code, "");
+        .expect("parse claim-mismatch receipt args");
+        assert_eq!(
+            run_verify_lms_envelope(&rec_claim_mismatch)
+                .expect_err("mismatched --expected-claim-id MUST fail closed")
+                .code,
+            "E_RELEASE_RECEIPT_CLAIM_MISMATCH"
+        );
+        let rec_artifact_mismatch = parse_verify_lms_envelope_args(&to_args(&[
+            "--kind",
+            "receipt",
+            "--input",
+            rec_path.to_str().unwrap(),
+            "--pubkey-hex",
+            &pk_hex,
+            "--expected-artifact-blake3",
+            &zero64,
+            "--expected-claim-id",
+            &claim_hex,
+        ]))
+        .expect("parse artifact-mismatch receipt args");
+        assert_eq!(
+            run_verify_lms_envelope(&rec_artifact_mismatch)
+                .expect_err("mismatched --expected-artifact-blake3 MUST fail closed")
+                .code,
+            "E_RELEASE_RECEIPT_ARTIFACT_MISMATCH"
+        );
 
         // Tampered receipt digest rejection
         let bad_rec_path = tmp_dir.join("receipt_tampered.json");
-        std::fs::write(&bad_rec_path, build_rec_json(999, rec_sig.to_hex()))
+        std::fs::write(&bad_rec_path, make_receipt_envelope_json(999, &rec_sig_hex))
             .expect("write receipt_tampered.json");
         let mut bad_rec_args = rec_full_args.clone();
         bad_rec_args.input_path = bad_rec_path;
@@ -3996,8 +4039,11 @@ mod tests {
         let mut tampered_sig_bytes = rec_sig.to_bytes();
         tampered_sig_bytes[1132] ^= 0x01;
         let bad_sig_path = tmp_dir.join("receipt_bad_sig.json");
-        std::fs::write(&bad_sig_path, build_rec_json(42, encode_hex(&tampered_sig_bytes)))
-            .expect("write receipt_bad_sig.json");
+        std::fs::write(
+            &bad_sig_path,
+            make_receipt_envelope_json(42, &encode_hex(&tampered_sig_bytes)),
+        )
+        .expect("write receipt_bad_sig.json");
         let mut bad_sig_args = rec_full_args;
         bad_sig_args.input_path = bad_sig_path;
         assert_eq!(
