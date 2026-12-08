@@ -1,0 +1,251 @@
+// Pure Noble SSA MCP / JSON-RPC Agent Tool Egress Gatekeeper (`mcp_egress_filter`)
+// Phase 2 Commercial Wedge ("Zero-Review Verified Boundary Binaries").
+//
+// Single canonical source language: Noble SSA (`.nssa`) — zero Clang/LLVM, zero runtime GC.
+// Compiled directly to standalone PIC x86-64 ELF64 `.so` by `noble-package` (`noble-lower`
+// `store_world_regalloc`) and formally verifiable down to exact loader-view bytes by `noble-pcc`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %req     : u8* (4096 B, read-only by contract; zero mutations performed)
+//   rsi = %policy  : u8* (128 B, policy header [0..96) read-only + audit output [96..128) written)
+//   rdx = %req_len : i64 (raw wire request byte length; unsigned bounds checked against policy)
+//   rcx = %flags   : i64 (bit 0 = STRICT_BACKSLASH: when set, rejects `\` 0x5C as E_FORBIDDEN_BYTE)
+//   rax = decision : i64
+//
+// Policy buffer layout (`%policy`, 128 bytes):
+//   [0..8)    u64 min_len        (must satisfy 2 <= min_len <= max_len <= 4096)
+//   [8..16)   u64 max_len        (must satisfy max_len <= 4096)
+//   [16..24)  u64 slot_count     (active allowlist prefix slots: 1..=4; 0 or >4 fails closed -5)
+//   [24..32)  u64 prefix_offset  (byte offset in %req where method/tool prefix starts)
+//   [32..48)  slot 0: byte[0] = len (1..=15), bytes[1..1+len] = exact ASCII method/tool prefix
+//   [48..64)  slot 1: byte[0] = len (1..=15), bytes[1..1+len] = exact ASCII method/tool prefix
+//   [64..80)  slot 2: byte[0] = len (1..=15), bytes[1..1+len] = exact ASCII method/tool prefix
+//   [80..96)  slot 3: byte[0] = len (1..=15), bytes[1..1+len] = exact ASCII method/tool prefix
+//   [96..104) i64 audit.decision_code    (0=ALLOW, -1=E_LEN, -2=E_FRAMING, -3=E_FORBIDDEN_BYTE,
+//                                         -4=E_TRAVERSAL, -5=E_METHOD_DENIED)
+//   [104..112) u64 audit.offending_offset (0 on ALLOW/E_LEN; exact byte offset on DENY)
+//   [112..120) i64 audit.matched_slot     (0..=3 on ALLOW; -1 on DENY)
+//   [120..128) u64 audit.scanned_bytes    (bytes inspected before decision)
+@pre writable_const 0 4096
+@pre writable_const 1 128
+fn mcp_egress_filter(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c13 = const 13
+  %c15 = const 15
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c46 = const 46
+  %c59 = const 59
+  %c92 = const 92
+  %c96 = const 96
+  %c104 = const 104
+  %c112 = const 112
+  %c120 = const 120
+  %c123 = const 123
+  %c124 = const 124
+  %c125 = const 125
+  %c127 = const 127
+  %c4095 = const 4095
+  %c4096 = const 4096
+
+  %min_len = buf.load.u64 %policy, %c0
+  %max_len = buf.load.u64 %policy, %c8
+  %slot_count = buf.load.u64 %policy, %c16
+  %prefix_off = buf.load.u64 %policy, %c24
+  %strict_bs = i64.and %flags, %c1
+
+  let mut %decision = -1
+  let mut %offending = 0
+  let mut %matched_slot = -1
+  let mut %scanned = 0
+
+  // Step 1: Bounds validation (2 <= min_len <= max_len <= 4096 && min_len <= req_len <= max_len)
+  %min_ge2 = i64.ule %c2, %min_len
+  %max_le4096 = i64.ule %max_len, %c4096
+  %min_le_max = i64.ule %min_len, %max_len
+  %len_ge_min = i64.ule %min_len, %req_len
+  %len_le_max = i64.ule %req_len, %max_len
+  %b1 = i64.and %min_ge2, %max_le4096
+  %b2 = i64.and %b1, %min_le_max
+  %b3 = i64.and %b2, %len_ge_min
+  %len_ok = i64.and %b3, %len_le_max
+
+  if %len_ok {
+    // Step 2: JSON object framing `{...}`
+    %first_b = buf.load.u8 %req, %c0
+    %first_ok = i64.eq %first_b, %c123
+    if %first_ok {
+      %last_idx_raw = i64.sub %req_len, %c1
+      %last_idx = i64.and %last_idx_raw, %c4095
+      %last_b = buf.load.u8 %req, %last_idx
+      %last_ok = i64.eq %last_b, %c125
+      if %last_ok {
+        // Step 3: Single-pass forbidden byte / command-injection / traversal scan
+        let mut %scan_err = 0
+        let mut %err_off = 0
+        let mut %prev = 0
+
+        for %i in 0..%req_len {
+          %still_ok = i64.eq %scan_err, %c0
+          if %still_ok {
+            %i_masked = i64.and %i, %c4095
+            %ch = buf.load.u8 %req, %i_masked
+            %ip1 = i64.add %i, %c1
+            %scanned = copy %ip1
+
+            // Control bytes < 0x20 outside \t (9), \n (10), \r (13) — includes NUL (0x00)
+            %lt_sp = i64.ult %ch, %c32
+            %is_tab = i64.eq %ch, %c9
+            %is_lf = i64.eq %ch, %c10
+            %is_cr = i64.eq %ch, %c13
+            %ws1 = i64.or %is_tab, %is_lf
+            %is_ok_ws = i64.or %ws1, %is_cr
+            %not_ok_ws = i64.eq %is_ok_ws, %c0
+            %bad_ctrl = i64.and %lt_sp, %not_ok_ws
+
+            // DEL (0x7F) and shell metacharacters: backtick (0x60), pipe (0x7C), semicolon (0x3B)
+            %is_del = i64.eq %ch, %c127
+            %is_bt = i64.eq %ch, %c96
+            %is_pipe = i64.eq %ch, %c124
+            %is_semi = i64.eq %ch, %c59
+            %is_bs_ch = i64.eq %ch, %c92
+            %bad_bs = i64.and %strict_bs, %is_bs_ch
+
+            %f1 = i64.or %bad_ctrl, %is_del
+            %f2 = i64.or %f1, %is_bt
+            %f3 = i64.or %f2, %is_pipe
+            %f4 = i64.or %f3, %is_semi
+            %is_forbid = i64.or %f4, %bad_bs
+
+            if %is_forbid {
+              %scan_err = const -3
+              %err_off = copy %i
+            } else {
+              // Command substitution `$(` (0x24 followed by 0x28)
+              %prev_dlr = i64.eq %prev, %c36
+              %ch_lp = i64.eq %ch, %c40
+              %is_cmdsub = i64.and %prev_dlr, %ch_lp
+              if %is_cmdsub {
+                %scan_err = const -3
+                %im1 = i64.sub %i, %c1
+                %err_off = copy %im1
+              } else {
+                // Path traversal `..` (0x2E followed by 0x2E)
+                %prev_dot = i64.eq %prev, %c46
+                %ch_dot = i64.eq %ch, %c46
+                %is_trav = i64.and %prev_dot, %ch_dot
+                if %is_trav {
+                  %scan_err = const -4
+                  %im1_t = i64.sub %i, %c1
+                  %err_off = copy %im1_t
+                } else {
+                }
+              }
+            }
+            %prev = copy %ch
+          } else {
+          }
+        }
+
+        %scan_clean = i64.eq %scan_err, %c0
+        if %scan_clean {
+          // Step 4: Exact allowlisted method/tool prefix matching (1..=4 slots in %policy[32..96))
+          %sc_ge1 = i64.ule %c1, %slot_count
+          %sc_le4 = i64.ule %slot_count, %c4
+          %po_lt_len = i64.ult %prefix_off, %req_len
+          %sc_ok = i64.and %sc_ge1, %sc_le4
+          %match_ready = i64.and %sc_ok, %po_lt_len
+
+          if %match_ready {
+            %avail = i64.sub %req_len, %prefix_off
+            let mut %found = 0
+
+            for %s in 0..%slot_count {
+              %not_found = i64.eq %found, %c0
+              if %not_found {
+                %s_off = i64.shl %s, %c4
+                %slot_base_raw = i64.add %c32, %s_off
+                %slot_base = i64.and %slot_base_raw, %c127
+                %slot_len = buf.load.u8 %policy, %slot_base
+
+                %sl_ge1 = i64.ule %c1, %slot_len
+                %sl_le15 = i64.ule %slot_len, %c15
+                %sl_fits = i64.ule %slot_len, %avail
+                %sl1 = i64.and %sl_ge1, %sl_le15
+                %sl_ok = i64.and %sl1, %sl_fits
+
+                if %sl_ok {
+                  %slot_data_base = i64.add %slot_base, %c1
+                  let mut %all_eq = 1
+                  for %j in 0..%slot_len {
+                    %p_idx_raw = i64.add %slot_data_base, %j
+                    %p_idx = i64.and %p_idx_raw, %c127
+                    %r_idx_raw = i64.add %prefix_off, %j
+                    %r_idx = i64.and %r_idx_raw, %c4095
+                    %pb = buf.load.u8 %policy, %p_idx
+                    %rb = buf.load.u8 %req, %r_idx
+                    %eq_b = i64.eq %pb, %rb
+                    if %eq_b {
+                    } else {
+                      %all_eq = copy %c0
+                    }
+                  }
+                  %hit = i64.eq %all_eq, %c1
+                  if %hit {
+                    %found = copy %c1
+                    %matched_slot = copy %s
+                  } else {
+                  }
+                } else {
+                }
+              } else {
+              }
+            }
+
+            %is_allow = i64.eq %found, %c1
+            if %is_allow {
+              %decision = copy %c0
+              %offending = copy %c0
+            } else {
+              %decision = const -5
+              %offending = copy %prefix_off
+            }
+          } else {
+            %decision = const -5
+            %offending = copy %prefix_off
+          }
+        } else {
+          %decision = copy %scan_err
+          %offending = copy %err_off
+        }
+      } else {
+        %decision = const -2
+        %offending = copy %last_idx
+        %scanned = copy %req_len
+      }
+    } else {
+      %decision = const -2
+      %offending = copy %c0
+      %scanned = copy %c1
+    }
+  } else {
+    %decision = const -1
+    %offending = copy %c0
+    %scanned = copy %c0
+  }
+
+  buf.store.u64 %policy, %c96, %decision
+  buf.store.u64 %policy, %c104, %offending
+  buf.store.u64 %policy, %c112, %matched_slot
+  buf.store.u64 %policy, %c120, %scanned
+  ret %decision
+}

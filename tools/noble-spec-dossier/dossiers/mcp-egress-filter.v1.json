@@ -1,0 +1,1993 @@
+{
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"pure_spec_ast\":{\"arithmetic_width_bits\":64,\"entry_symbol\":\"mcp_egress_filter\",\"error_codes\":{\"ALLOW\":0,\"E_FORBIDDEN_BYTE\":-3,\"E_FRAMING\":-2,\"E_LEN\":-1,\"E_METHOD_DENIED\":-5,\"E_TRAVERSAL\":-4},\"flags_bitmask\":{\"bit0_strict_backslash\":\"reject_0x5C_as_E_FORBIDDEN_BYTE\"},\"policy_buffer_bytes\":128,\"policy_layout\":{\"audit_decision_i64_off\":96,\"audit_matched_slot_i64_off\":112,\"audit_offending_u64_off\":104,\"audit_scanned_u64_off\":120,\"max_len_u64_off\":8,\"max_prefix_len\":15,\"max_slots\":4,\"min_len_u64_off\":0,\"prefix_offset_u64_off\":24,\"slot_count_u64_off\":16,\"slot_stride_bytes\":16,\"slots_base_off\":32},\"req_buffer_bytes\":4096,\"req_mutation_policy\":\"strictly_read_only_zero_mutation\",\"validation_order\":[\"bounds_2_le_min_le_max_le_4096_and_min_le_req_len_le_max\",\"json_object_framing_open_0x7B_close_0x7D\",\"left_to_right_scan_ctrl_nul_del_shell_meta_cmdsub_traversal\",\"exact_allowlist_prefix_slot_match_1_to_4\"]},\"spec_sem_id\":\"noble-mcp-egress-gatekeeper-sem/v1\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mcp.egress.policy_audit_write\",\"mcp.egress.req_inspect\"],\"oom_success_region\":\"no_dynamic_allocation\",\"ownership\":{\"disjoint_buffers\":[[\"req\",\"policy\"]],\"memory_effect\":\"ram_only\",\"read_only_regions\":[\"req[0..4096)\",\"policy[0..96)\"],\"writable_regions\":[\"policy[96..128)\"]},\"sparse_grades\":{\"mmio_direct\":\"forbidden\",\"req_mutation\":\"forbidden\",\"termination\":\"total_bounded_step\"},\"spec_id\":\"2a38b856410eb6a8520c9ebfc4cdc0b65061a13e3288c4eef3159a2927f61ed5\",\"types\":{\"entry_symbol\":\"mcp_egress_filter\",\"params\":[{\"access\":\"read_only_ram\",\"index\":0,\"kind\":\"buf.u8\",\"min_bytes\":4096,\"name\":\"req\"},{\"access\":\"writable_ram\",\"index\":1,\"kind\":\"buf.u8\",\"min_bytes\":128,\"name\":\"policy\"},{\"index\":2,\"kind\":\"i64\",\"name\":\"req_len\"},{\"index\":3,\"kind\":\"i64\",\"name\":\"flags\"}],\"ret\":\"i64\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rflags\",\"rsi\"],\"calling_conv\":\"sysv_amd64_storeworld_4arg\",\"contract_id\":\"b3a643a42f438ef7c55a852db2b012672098479b48aec867dab545bb96036314\",\"max_stack_bytes\":1024,\"target\":\"x86_64-sysv-pic-so\"}",
+  "dossier": {
+    "assumption_ledger": [],
+    "capability_manifest": [
+      "mcp.egress.policy_audit_write",
+      "mcp.egress.req_inspect"
+    ],
+    "decision_table": [
+      {
+        "case": "ALLOW (all checks pass + allowlist slot match)",
+        "mutation": "policy[96..128) audit only; req untouched",
+        "rc": 0
+      },
+      {
+        "case": "E_LEN (bounds violation)",
+        "mutation": "policy[96..128) audit only; req untouched",
+        "rc": -1
+      },
+      {
+        "case": "E_FRAMING (missing { or })",
+        "mutation": "policy[96..128) audit only; req untouched",
+        "rc": -2
+      },
+      {
+        "case": "E_FORBIDDEN_BYTE (NUL/ctrl/DEL/shell/`/$(/|/;/strict-\\)",
+        "mutation": "policy[96..128) audit only; req untouched",
+        "rc": -3
+      },
+      {
+        "case": "E_TRAVERSAL (.. sequence)",
+        "mutation": "policy[96..128) audit only; req untouched",
+        "rc": -4
+      },
+      {
+        "case": "E_METHOD_DENIED (no allowlist prefix match / bad slot_count)",
+        "mutation": "policy[96..128) audit only; req untouched",
+        "rc": -5
+      }
+    ],
+    "dual_spec_agreement": {
+      "agreed": true,
+      "agreement_blake3": "b35c155b00cbbac4e599ea6cadf158e4f6d6061abd30857a41d3b2ccb49e3150",
+      "cases_checked": 1052,
+      "exhaustive_cases": 28,
+      "outcome_counts": {
+        "ok": 1052
+      },
+      "random_cases": 1024
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "95f003f2d4a3f0a102095746fbf692251b707ed3d18170a49d909fcc06b12010",
+          "calling_conv": "sysv_amd64_storeworld_4arg",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 1024,
+          "target": "x86_64-sysv-pic-so"
+        }
+      ],
+      "contract_id": "b3a643a42f438ef7c55a852db2b012672098479b48aec867dab545bb96036314",
+      "spec_id": "2a38b856410eb6a8520c9ebfc4cdc0b65061a13e3288c4eef3159a2927f61ed5",
+      "spec_sem_id": "noble-mcp-egress-gatekeeper-sem/v1"
+    },
+    "mutation_kill_summary": {
+      "kill_rate": 1,
+      "killed_count": 14,
+      "results": [
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_policy_max_gt_4096",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_policy_min_lt_2",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_framing_no_open_brace",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_framing_no_close_brace",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_forbidden_nul",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_forbidden_backtick",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_forbidden_pipe",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_forbidden_semicolon",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_forbidden_cmdsub",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_traversal_dotdot",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_forbidden_backslash_strict",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "allow_tabs_newlines_cr",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_forbidden_cmdsub",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "deny_slot_count_gt_4",
+            "violated_clause": "exact_mcp_egress_decision_and_audit_equality"
+          }
+        }
+      ],
+      "total_mutants": 14
+    },
+    "oom_success_region": "no_dynamic_allocation",
+    "oracle_vectors": [
+      {
+        "expected": {
+          "decision": 0,
+          "matched_slot": 0,
+          "offending_offset": 0,
+          "scanned_bytes": 48
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            34,
+            112,
+            97,
+            116,
+            104,
+            34,
+            58,
+            34,
+            47,
+            100,
+            111,
+            99,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            109,
+            101,
+            46,
+            109,
+            100,
+            34,
+            125
+          ],
+          "req_len": "48",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "allow_slot0_tools_read",
+        "vector_blake3": "f1dea15b10a2fba3a1627fc04256c21ea186d1417c06688185677a78206f1715"
+      },
+      {
+        "expected": {
+          "decision": 0,
+          "matched_slot": 1,
+          "offending_offset": 0,
+          "scanned_bytes": 42
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            108,
+            105,
+            115,
+            116,
+            34,
+            44,
+            34,
+            99,
+            117,
+            114,
+            115,
+            111,
+            114,
+            34,
+            58,
+            34,
+            97,
+            98,
+            99,
+            45,
+            49,
+            50,
+            51,
+            34,
+            125
+          ],
+          "req_len": "42",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "allow_slot1_tools_list",
+        "vector_blake3": "27f93d2061cd51679b7939b5060d01f192ba58705c3d8f098126a34c462a9689"
+      },
+      {
+        "expected": {
+          "decision": 0,
+          "matched_slot": 2,
+          "offending_offset": 0,
+          "scanned_bytes": 48
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            114,
+            101,
+            115,
+            111,
+            117,
+            114,
+            99,
+            101,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            34,
+            117,
+            114,
+            105,
+            34,
+            58,
+            34,
+            102,
+            105,
+            108,
+            101,
+            58,
+            47,
+            47,
+            97,
+            46,
+            116,
+            120,
+            116,
+            34,
+            125
+          ],
+          "req_len": "48",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "allow_slot2_resources_read",
+        "vector_blake3": "7481747ded88de1d296fceca63e51e91681f3979e464c29e41d2bb728ac2fa5d"
+      },
+      {
+        "expected": {
+          "decision": 0,
+          "matched_slot": 3,
+          "offending_offset": 0,
+          "scanned_bytes": 43
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            112,
+            114,
+            111,
+            109,
+            112,
+            116,
+            115,
+            47,
+            103,
+            101,
+            116,
+            34,
+            44,
+            34,
+            110,
+            97,
+            109,
+            101,
+            34,
+            58,
+            34,
+            115,
+            117,
+            109,
+            109,
+            97,
+            114,
+            105,
+            122,
+            101,
+            34,
+            125
+          ],
+          "req_len": "43",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "allow_slot3_prompts_get",
+        "vector_blake3": "340eaafbc8452a6d00ac62bb84d2621b7cd8122805e8219839bc6616915564cd"
+      },
+      {
+        "expected": {
+          "decision": -5,
+          "matched_slot": -1,
+          "offending_offset": 11,
+          "scanned_bytes": 37
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            9,
+            10,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            13,
+            10,
+            34,
+            111,
+            107,
+            34,
+            58,
+            116,
+            114,
+            117,
+            101,
+            125
+          ],
+          "req_len": "37",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "allow_tabs_newlines_cr",
+        "vector_blake3": "6a7ead75ed1669e28eb616dc211fb33c8fd5702933aaa112d4bad258f487b349"
+      },
+      {
+        "expected": {
+          "decision": 0,
+          "matched_slot": 0,
+          "offending_offset": 0,
+          "scanned_bytes": 37
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            34,
+            112,
+            114,
+            105,
+            99,
+            101,
+            34,
+            58,
+            34,
+            36,
+            52,
+            50,
+            34,
+            125
+          ],
+          "req_len": "37",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "allow_dollar_without_lparen",
+        "vector_blake3": "12fdce1f08b99aeb6480e1041fc47763e14eabd817e606365f05fcbf8dd65535"
+      },
+      {
+        "expected": {
+          "decision": 0,
+          "matched_slot": 0,
+          "offending_offset": 0,
+          "scanned_bytes": 38
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            34,
+            102,
+            105,
+            108,
+            101,
+            34,
+            58,
+            34,
+            97,
+            46,
+            98,
+            46,
+            99,
+            34,
+            125
+          ],
+          "req_len": "38",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "allow_single_dot",
+        "vector_blake3": "3f76a9ceaca54591b8a20ecc957bb58e2d51232e291b2530abe95d61969ffffc"
+      },
+      {
+        "expected": {
+          "decision": 0,
+          "matched_slot": 0,
+          "offending_offset": 0,
+          "scanned_bytes": 36
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            34,
+            101,
+            115,
+            99,
+            34,
+            58,
+            34,
+            97,
+            92,
+            110,
+            98,
+            34,
+            125
+          ],
+          "req_len": "36",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "allow_backslash_when_non_strict",
+        "vector_blake3": "381e647d06ff676144c56812778f363ddb51a3ec46146d1f57d18629b54a97ad"
+      },
+      {
+        "expected": {
+          "decision": -1,
+          "matched_slot": -1,
+          "offending_offset": 0,
+          "scanned_bytes": 0
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "4",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            125
+          ],
+          "req_len": "2",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_len_too_short",
+        "vector_blake3": "1db3cdbacfdc5473864dbea492eb146b7dc98d649eeb25440610814ea740d002"
+      },
+      {
+        "expected": {
+          "decision": -1,
+          "matched_slot": -1,
+          "offending_offset": 0,
+          "scanned_bytes": 0
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "10",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            125
+          ],
+          "req_len": "23",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_len_too_long",
+        "vector_blake3": "91dd68896b813ee6d27a37038be772f5b7a180cb21b14e96934ee6eb15b9aed3"
+      },
+      {
+        "expected": {
+          "decision": -1,
+          "matched_slot": -1,
+          "offending_offset": 0,
+          "scanned_bytes": 0
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            125
+          ],
+          "req_len": "-1",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_len_negative_u64",
+        "vector_blake3": "6648e8d941b08c0f5f09c78e888ad78f1c06785955cd2c676f3ef070627f8832"
+      },
+      {
+        "expected": {
+          "decision": -1,
+          "matched_slot": -1,
+          "offending_offset": 0,
+          "scanned_bytes": 0
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4097",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            125
+          ],
+          "req_len": "23",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_policy_max_gt_4096",
+        "vector_blake3": "df271ee09fb169a610ca2aa1701951899af18b70a905c97723b9547e3b3d8d35"
+      },
+      {
+        "expected": {
+          "decision": -1,
+          "matched_slot": -1,
+          "offending_offset": 0,
+          "scanned_bytes": 0
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "1",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            125
+          ],
+          "req_len": "23",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_policy_min_lt_2",
+        "vector_blake3": "f24e519c7599bffa4d82384c9d79f8883f1936317eb3d9e6f139105378745dd1"
+      },
+      {
+        "expected": {
+          "decision": -2,
+          "matched_slot": -1,
+          "offending_offset": 0,
+          "scanned_bytes": 1
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            91,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            125
+          ],
+          "req_len": "23",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_framing_no_open_brace",
+        "vector_blake3": "9836d0f63e6bfc12c7f3f6954877d97fba42934d459b17f0d46db23dfcc3a021"
+      },
+      {
+        "expected": {
+          "decision": -2,
+          "matched_slot": -1,
+          "offending_offset": 22,
+          "scanned_bytes": 23
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            93
+          ],
+          "req_len": "23",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_framing_no_close_brace",
+        "vector_blake3": "f80dbdbc5def02112ecea38208f61cca590b1beeda9e0b9decef34ae72e95a25"
+      },
+      {
+        "expected": {
+          "decision": -3,
+          "matched_slot": -1,
+          "offending_offset": 21,
+          "scanned_bytes": 22
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            0,
+            34,
+            125
+          ],
+          "req_len": "24",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_forbidden_nul",
+        "vector_blake3": "b47ead0ad3e2d707ca1171448999eb5f6260bfdc086308ababe6384e22e249c1"
+      },
+      {
+        "expected": {
+          "decision": -3,
+          "matched_slot": -1,
+          "offending_offset": 21,
+          "scanned_bytes": 22
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            7,
+            34,
+            125
+          ],
+          "req_len": "24",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_forbidden_ctrl_0x07",
+        "vector_blake3": "e02e1fe6916e3df2555fa0b2fa78b9f216e9516a2f61dadeeeb7a0a3d81c9f3c"
+      },
+      {
+        "expected": {
+          "decision": -3,
+          "matched_slot": -1,
+          "offending_offset": 21,
+          "scanned_bytes": 22
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            127,
+            34,
+            125
+          ],
+          "req_len": "24",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_forbidden_del_0x7f",
+        "vector_blake3": "b1d1d1812d6f6fc45b11cecf1b0aebb806d8f7440719fd1f568a4ef46a532384"
+      },
+      {
+        "expected": {
+          "decision": -3,
+          "matched_slot": -1,
+          "offending_offset": 30,
+          "scanned_bytes": 31
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            34,
+            99,
+            109,
+            100,
+            34,
+            58,
+            34,
+            96,
+            105,
+            100,
+            96,
+            34,
+            125
+          ],
+          "req_len": "36",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_forbidden_backtick",
+        "vector_blake3": "0b45a26d5b75f6d489df4942d43097550ee5dd83b08b241ee4784913c3fb7dd0"
+      },
+      {
+        "expected": {
+          "decision": -3,
+          "matched_slot": -1,
+          "offending_offset": 31,
+          "scanned_bytes": 32
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            34,
+            99,
+            109,
+            100,
+            34,
+            58,
+            34,
+            97,
+            124,
+            98,
+            34,
+            125
+          ],
+          "req_len": "35",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_forbidden_pipe",
+        "vector_blake3": "2ccfe4bfe905c68301d7cdd63de42954971863e2b4ef5ebef54267a219c5cba2"
+      },
+      {
+        "expected": {
+          "decision": -3,
+          "matched_slot": -1,
+          "offending_offset": 31,
+          "scanned_bytes": 32
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            34,
+            99,
+            109,
+            100,
+            34,
+            58,
+            34,
+            97,
+            59,
+            98,
+            34,
+            125
+          ],
+          "req_len": "35",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_forbidden_semicolon",
+        "vector_blake3": "29df969938233e458660e7906dc5cde5be70e7d6f86b5e5b1d3b4409d5f08470"
+      },
+      {
+        "expected": {
+          "decision": -3,
+          "matched_slot": -1,
+          "offending_offset": 30,
+          "scanned_bytes": 32
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            34,
+            99,
+            109,
+            100,
+            34,
+            58,
+            34,
+            36,
+            40,
+            119,
+            104,
+            111,
+            97,
+            109,
+            105,
+            41,
+            34,
+            125
+          ],
+          "req_len": "41",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_forbidden_cmdsub",
+        "vector_blake3": "6c32910301c8e7418fa9e158c6cd34f86b22a3840ecd765f63d609e2d41909b3"
+      },
+      {
+        "expected": {
+          "decision": -3,
+          "matched_slot": -1,
+          "offending_offset": 31,
+          "scanned_bytes": 32
+        },
+        "input": {
+          "flags": "1",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            34,
+            101,
+            115,
+            99,
+            34,
+            58,
+            34,
+            97,
+            92,
+            110,
+            98,
+            34,
+            125
+          ],
+          "req_len": "36",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_forbidden_backslash_strict",
+        "vector_blake3": "c9eaada2ca8b207937a3c4b4b2e96b9a978eb7c7feaf8c81dae5eb721e4c68f4"
+      },
+      {
+        "expected": {
+          "decision": -4,
+          "matched_slot": -1,
+          "offending_offset": 31,
+          "scanned_bytes": 33
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            44,
+            34,
+            112,
+            97,
+            116,
+            104,
+            34,
+            58,
+            34,
+            46,
+            46,
+            47,
+            46,
+            46,
+            47,
+            101,
+            116,
+            99,
+            47,
+            112,
+            97,
+            115,
+            115,
+            119,
+            100,
+            34,
+            125
+          ],
+          "req_len": "49",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_traversal_dotdot",
+        "vector_blake3": "0075ad1bc3b962f0509b15115c01379a24a58c8f178d679292e1f0b43830f4c1"
+      },
+      {
+        "expected": {
+          "decision": -5,
+          "matched_slot": -1,
+          "offending_offset": 11,
+          "scanned_bytes": 34
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            101,
+            120,
+            101,
+            99,
+            34,
+            44,
+            34,
+            99,
+            109,
+            100,
+            34,
+            58,
+            34,
+            108,
+            115,
+            34,
+            125
+          ],
+          "req_len": "34",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_method_not_allowlisted",
+        "vector_blake3": "1ad87f5bab33b929649d1ac5549e13a75f30b03d481d5a3db074df06ccd0cd66"
+      },
+      {
+        "expected": {
+          "decision": -5,
+          "matched_slot": -1,
+          "offending_offset": 11,
+          "scanned_bytes": 23
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            125
+          ],
+          "req_len": "23",
+          "slot_count": "0",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_slot_count_zero",
+        "vector_blake3": "b930b239b68354f0852881d489b3371c7623c45d6824a4129faab569a5ecdd8b"
+      },
+      {
+        "expected": {
+          "decision": -5,
+          "matched_slot": -1,
+          "offending_offset": 11,
+          "scanned_bytes": 23
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "11",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            125
+          ],
+          "req_len": "23",
+          "slot_count": "5",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_slot_count_gt_4",
+        "vector_blake3": "13aee8f7e310bf09f7b742e9fdbe4c44cbf52d7350d39ddbd6d5326cda24b992"
+      },
+      {
+        "expected": {
+          "decision": -5,
+          "matched_slot": -1,
+          "offending_offset": 64,
+          "scanned_bytes": 23
+        },
+        "input": {
+          "flags": "0",
+          "max_len": "4096",
+          "min_len": "2",
+          "prefix_offset": "64",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            114,
+            101,
+            97,
+            100,
+            34,
+            125
+          ],
+          "req_len": "23",
+          "slot_count": "4",
+          "slots": [
+            "tools/read",
+            "tools/list",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "name": "deny_prefix_offset_oob",
+        "vector_blake3": "67ad41fe7b60809432d6a142ebbc6e43d1e78438cf1f8f661859115f42bb8bbf"
+      }
+    ],
+    "pod_store_invariant": "ram_only_4096B_ro_req_128B_policy_zero_pointers",
+    "requirement_blake3": "327ad87d94e184db830fa37edd4389906d9d9a31d17a35c322beaab9a9dcae84",
+    "requirement_id": "NOBLE-PHASE2-MCP-EGRESS-FILTER-V1",
+    "requirement_text": "Pure StoreWorld boundary gatekeeper over 4096B read-only %req and 128B %policy buffers. Enforces unsigned bounds [min_len, max_len] within [2, 4096] (-1=E_LEN), JSON object framing {...} (-2=E_FRAMING), single-pass scan rejecting NUL/control bytes outside \\t\\n\\r, DEL, backtick, pipe, semicolon, $( command substitution, and strict-mode backslash (-3=E_FORBIDDEN_BYTE) plus .. path traversal (-4=E_TRAVERSAL), and exact allowlisted method/tool prefix matching across 1..=4 policy slots (-5=E_METHOD_DENIED, 0=ALLOW). Writes exact decision, offending byte offset, matched slot, and scanned byte count to %policy[96..128) with zero mutation to %req.",
+    "reviewer_signoff": {
+      "note": "Generated & checked independently prior to consumer packaging; does not claim an external cryptographic signature.",
+      "self_generated_not_cryptographic_signature": true,
+      "spec_impl_separation_enforced": true,
+      "status": "front_gate_checked_pending_external_cryptographic_signature"
+    },
+    "satisfiability_witnesses": [
+      {
+        "decision": 0,
+        "matched_slot": 0,
+        "name": "allow_slot0_tools_read",
+        "offending_offset": 0
+      },
+      {
+        "decision": 0,
+        "matched_slot": 1,
+        "name": "allow_slot1_tools_list",
+        "offending_offset": 0
+      },
+      {
+        "decision": 0,
+        "matched_slot": 2,
+        "name": "allow_slot2_resources_read",
+        "offending_offset": 0
+      },
+      {
+        "decision": 0,
+        "matched_slot": 3,
+        "name": "allow_slot3_prompts_get",
+        "offending_offset": 0
+      },
+      {
+        "decision": -5,
+        "matched_slot": -1,
+        "name": "allow_tabs_newlines_cr",
+        "offending_offset": 11
+      },
+      {
+        "decision": 0,
+        "matched_slot": 0,
+        "name": "allow_dollar_without_lparen",
+        "offending_offset": 0
+      },
+      {
+        "decision": 0,
+        "matched_slot": 0,
+        "name": "allow_single_dot",
+        "offending_offset": 0
+      },
+      {
+        "decision": 0,
+        "matched_slot": 0,
+        "name": "allow_backslash_when_non_strict",
+        "offending_offset": 0
+      },
+      {
+        "decision": -1,
+        "matched_slot": -1,
+        "name": "deny_len_too_short",
+        "offending_offset": 0
+      },
+      {
+        "decision": -1,
+        "matched_slot": -1,
+        "name": "deny_len_too_long",
+        "offending_offset": 0
+      },
+      {
+        "decision": -1,
+        "matched_slot": -1,
+        "name": "deny_len_negative_u64",
+        "offending_offset": 0
+      },
+      {
+        "decision": -1,
+        "matched_slot": -1,
+        "name": "deny_policy_max_gt_4096",
+        "offending_offset": 0
+      },
+      {
+        "decision": -1,
+        "matched_slot": -1,
+        "name": "deny_policy_min_lt_2",
+        "offending_offset": 0
+      },
+      {
+        "decision": -2,
+        "matched_slot": -1,
+        "name": "deny_framing_no_open_brace",
+        "offending_offset": 0
+      },
+      {
+        "decision": -2,
+        "matched_slot": -1,
+        "name": "deny_framing_no_close_brace",
+        "offending_offset": 22
+      },
+      {
+        "decision": -3,
+        "matched_slot": -1,
+        "name": "deny_forbidden_nul",
+        "offending_offset": 21
+      },
+      {
+        "decision": -3,
+        "matched_slot": -1,
+        "name": "deny_forbidden_ctrl_0x07",
+        "offending_offset": 21
+      },
+      {
+        "decision": -3,
+        "matched_slot": -1,
+        "name": "deny_forbidden_del_0x7f",
+        "offending_offset": 21
+      },
+      {
+        "decision": -3,
+        "matched_slot": -1,
+        "name": "deny_forbidden_backtick",
+        "offending_offset": 30
+      },
+      {
+        "decision": -3,
+        "matched_slot": -1,
+        "name": "deny_forbidden_pipe",
+        "offending_offset": 31
+      },
+      {
+        "decision": -3,
+        "matched_slot": -1,
+        "name": "deny_forbidden_semicolon",
+        "offending_offset": 31
+      },
+      {
+        "decision": -3,
+        "matched_slot": -1,
+        "name": "deny_forbidden_cmdsub",
+        "offending_offset": 30
+      },
+      {
+        "decision": -3,
+        "matched_slot": -1,
+        "name": "deny_forbidden_backslash_strict",
+        "offending_offset": 31
+      },
+      {
+        "decision": -4,
+        "matched_slot": -1,
+        "name": "deny_traversal_dotdot",
+        "offending_offset": 31
+      },
+      {
+        "decision": -5,
+        "matched_slot": -1,
+        "name": "deny_method_not_allowlisted",
+        "offending_offset": 11
+      },
+      {
+        "decision": -5,
+        "matched_slot": -1,
+        "name": "deny_slot_count_zero",
+        "offending_offset": 11
+      },
+      {
+        "decision": -5,
+        "matched_slot": -1,
+        "name": "deny_slot_count_gt_4",
+        "offending_offset": 11
+      },
+      {
+        "decision": -5,
+        "matched_slot": -1,
+        "name": "deny_prefix_offset_oob",
+        "offending_offset": 64
+      }
+    ],
+    "schema": "noble-spec-dossier/v1",
+    "title": "Phase 2 MCP / JSON-RPC Agent Tool Egress Gatekeeper (mcp_egress_filter)",
+    "dossier_blake3": "8a41fca2f9b5235f206c63bea286e8d18464f3c0e4cf9bfc558e54106ad6cb7a"
+  }
+}
