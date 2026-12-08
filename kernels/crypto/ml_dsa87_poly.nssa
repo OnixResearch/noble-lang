@@ -1,0 +1,294 @@
+// CNSA 2.0 NIST FIPS 204 ML-DSA-87 Polynomial Decomposition, Hint, Norm & Weight Kernels:
+//   - Power2Round (FIPS 204 Algorithm 35, d = 13)
+//   - Decompose   (FIPS 204 Algorithm 36, gamma2 = (q-1)/32 = 261888, exact q-1 wraparound)
+//   - HighBits    (FIPS 204 Algorithm 37)
+//   - LowBits     (FIPS 204 Algorithm 38)
+//   - MakeHint    (FIPS 204 Algorithm 39)
+//   - UseHint     (FIPS 204 Algorithm 40)
+//   - Centered Infinity-Norm Check (||z||_inf < gamma1 - beta = 524168)
+//   - Hint-Weight Check (sum(h) <= omega = 75, each h[i] in {0, 1})
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` /
+// `compile-store-world-regalloc` (zero Clang/LLVM) and verified in `NobleMlDsa87Sem.lean`.
+//
+// Exact Division-Free Decompose Arithmetic (ML-DSA-87: q=8380417, gamma2=261888, 2*gamma2=523776):
+//   With M44 = ceil(2^44 / 523776) = 33587233, floor(((r + 261887) * M44) >> 44) equals
+//   floor((r + 261887) / 523776) EXACTLY for all 0 <= r < 8380417 (verified across all q values):
+//     k      = ((r + 261887) * 33587233) >> 44   in [0, 16]
+//     r0_raw = r - k * 523776                    in [-261887, 261888]
+//     is_wrap = (k == 16)                        (iff r - r0_raw == q - 1)
+//     r1     = k & 15                            (0 when k == 16, else k)
+//     r0     = r0_raw - is_wrap                  (r0_raw - 1 when k == 16, else r0_raw)
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn ml_dsa87_poly_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64
+//   %ctx : writable 64 B (reserved)
+//   %io  : writable 4096 B
+//     [0..1024)    poly a / r / z (256 x u32 LE in [0, 8380417))
+//     [1024..2048) poly b / r1    (256 x u32 LE)
+//     [2048..3072) poly c / r0 / h (256 x u32 LE; signed r0 as two's-complement i32)
+//   %op  :
+//     1 = Power2Round: io[0..1024) -> r1 in io[1024..2048), r0 in io[2048..3072); returns 0
+//     2 = Decompose:   io[0..1024) -> r1 in io[1024..2048), r0 in io[2048..3072); returns 0
+//     3 = HighBits:    io[0..1024) -> r1 in io[1024..2048); returns 0
+//     4 = LowBits:     io[0..1024) -> r0 in io[2048..3072); returns 0
+//     5 = MakeHint:    z=io[0..1024), r=io[1024..2048) -> h in io[2048..3072); returns hint count
+//     6 = UseHint:     r=io[0..1024), h=io[2048..3072) -> r1' in io[1024..2048); returns 0
+//     7 = CheckNorm:   z=io[0..1024), writes max_norm to io[1024..1028); returns 0 if ||z||_inf < 524168 else -55
+//     8 = CheckHintWt: h=io[2048..3072), writes weight to io[1024..1028); returns 0 if valid & weight <= 75 else -55
+//   Unknown %op returns -44.
+@pre writable_const 0 64
+@pre writable_const 1 4096
+fn ml_dsa87_poly_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c13 = const 13
+  %c15 = const 15
+  %c16 = const 16
+  %c44 = const 44
+  %c75 = const 75
+  %c256 = const 256
+  %c1024 = const 1024
+  %c2048 = const 2048
+  %m1023 = const 1023
+  %q = const 8380417
+  %half_q = const 4190208
+  %p2r_half_m1 = const 4095
+  %g2_m1 = const 261887
+  %two_g2 = const 523776
+  %decomp_m44 = const 33587233
+  %norm_bound = const 524168
+
+  %p_b = i64.add %io, %c1024
+  %p_c = i64.add %io, %c2048
+
+  let mut %rc = -44
+
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, %c2
+  %is_op3 = i64.eq %op, %c3
+  %is_op4 = i64.eq %op, %c4
+  %is_op5 = i64.eq %op, %c5
+  %is_op6 = i64.eq %op, %c6
+  %is_op7 = i64.eq %op, %c7
+  %is_op8 = i64.eq %op, %c8
+
+  // Op 1: Power2Round (FIPS 204 Algorithm 35, d = 13)
+  //   r1 = (r + 4095) >> 13
+  //   r0 = r - (r1 << 13)
+  if %is_op1 {
+    for %i1 in 0..%c256 {
+      %bo1_raw = i64.shl %i1, %c2
+      %bo1 = i64.and %bo1_raw, %m1023
+      %r1_in = buf.load.u32 %io, %bo1
+      %r1_adj = i64.add %r1_in, %p2r_half_m1
+      %r1_hi = i64.shr %r1_adj, %c13
+      %r1_hi_sh = i64.shl %r1_hi, %c13
+      %r1_lo = i64.sub %r1_in, %r1_hi_sh
+      buf.store.u32 %p_b, %bo1, %r1_hi
+      buf.store.u32 %p_c, %bo1, %r1_lo
+    }
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 2: Decompose (FIPS 204 Algorithm 36, gamma2 = 261888)
+  if %is_op2 {
+    for %i2 in 0..%c256 {
+      %bo2_raw = i64.shl %i2, %c2
+      %bo2 = i64.and %bo2_raw, %m1023
+      %r2 = buf.load.u32 %io, %bo2
+      %x2 = i64.add %r2, %g2_m1
+      %p2 = i64.mul %x2, %decomp_m44
+      %k2 = i64.shr %p2, %c44
+      %k2_mul = i64.mul %k2, %two_g2
+      %r0_raw2 = i64.sub %r2, %k2_mul
+      %wrap2 = i64.eq %k2, %c16
+      %r1_out2 = i64.and %k2, %c15
+      %r0_out2 = i64.sub %r0_raw2, %wrap2
+      buf.store.u32 %p_b, %bo2, %r1_out2
+      buf.store.u32 %p_c, %bo2, %r0_out2
+    }
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 3: HighBits (FIPS 204 Algorithm 37)
+  if %is_op3 {
+    for %i3 in 0..%c256 {
+      %bo3_raw = i64.shl %i3, %c2
+      %bo3 = i64.and %bo3_raw, %m1023
+      %r3 = buf.load.u32 %io, %bo3
+      %x3 = i64.add %r3, %g2_m1
+      %p3 = i64.mul %x3, %decomp_m44
+      %k3 = i64.shr %p3, %c44
+      %r1_out3 = i64.and %k3, %c15
+      buf.store.u32 %p_b, %bo3, %r1_out3
+    }
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 4: LowBits (FIPS 204 Algorithm 38)
+  if %is_op4 {
+    for %i4 in 0..%c256 {
+      %bo4_raw = i64.shl %i4, %c2
+      %bo4 = i64.and %bo4_raw, %m1023
+      %r4 = buf.load.u32 %io, %bo4
+      %x4 = i64.add %r4, %g2_m1
+      %p4 = i64.mul %x4, %decomp_m44
+      %k4 = i64.shr %p4, %c44
+      %k4_mul = i64.mul %k4, %two_g2
+      %r0_raw4 = i64.sub %r4, %k4_mul
+      %wrap4 = i64.eq %k4, %c16
+      %r0_out4 = i64.sub %r0_raw4, %wrap4
+      buf.store.u32 %p_c, %bo4, %r0_out4
+    }
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 5: MakeHint (FIPS 204 Algorithm 39)
+  //   z in io[0..1024), r in io[1024..2048) -> h in io[2048..3072)
+  //   h[i] = (HighBits(r[i]) != HighBits((r[i] + z[i]) mod q)) ? 1 : 0
+  if %is_op5 {
+    let mut %h_cnt = 0
+    for %i5 in 0..%c256 {
+      %bo5_raw = i64.shl %i5, %c2
+      %bo5 = i64.and %bo5_raw, %m1023
+      %z5 = buf.load.u32 %io, %bo5
+      %r5 = buf.load.u32 %p_b, %bo5
+
+      // r1 = HighBits(r5)
+      %xr5 = i64.add %r5, %g2_m1
+      %pr5 = i64.mul %xr5, %decomp_m44
+      %kr5 = i64.shr %pr5, %c44
+      %r1_5 = i64.and %kr5, %c15
+
+      // rz = (r5 + z5) mod q
+      %rz_raw = i64.add %r5, %z5
+      %rz_ge = i64.uge %rz_raw, %q
+      %rz_fix = i64.mul %rz_ge, %q
+      %rz = i64.sub %rz_raw, %rz_fix
+
+      // v1 = HighBits(rz)
+      %xv5 = i64.add %rz, %g2_m1
+      %pv5 = i64.mul %xv5, %decomp_m44
+      %kv5 = i64.shr %pv5, %c44
+      %v1_5 = i64.and %kv5, %c15
+
+      %hb = i64.ne %r1_5, %v1_5
+      buf.store.u32 %p_c, %bo5, %hb
+      %h_cnt = i64.add %h_cnt, %hb
+    }
+    %rc = copy %h_cnt
+  } else {
+  }
+
+  // Op 6: UseHint (FIPS 204 Algorithm 40)
+  //   r in io[0..1024), h in io[2048..3072) -> r1' in io[1024..2048)
+  if %is_op6 {
+    for %i6 in 0..%c256 {
+      %bo6_raw = i64.shl %i6, %c2
+      %bo6 = i64.and %bo6_raw, %m1023
+      %r6 = buf.load.u32 %io, %bo6
+      %h6_raw = buf.load.u32 %p_c, %bo6
+      %h6 = i64.and %h6_raw, %c1
+
+      // (r1, r0) = Decompose(r6)
+      %x6 = i64.add %r6, %g2_m1
+      %p6 = i64.mul %x6, %decomp_m44
+      %k6 = i64.shr %p6, %c44
+      %k6_mul = i64.mul %k6, %two_g2
+      %r0_raw6 = i64.sub %r6, %k6_mul
+      %wrap6 = i64.eq %k6, %c16
+      %r1_6 = i64.and %k6, %c15
+      %r0_6 = i64.sub %r0_raw6, %wrap6
+
+      // Branchless UseHint:
+      //   if h == 0: r1
+      //   if h == 1 and r0 > 0:  (r1 + 1) mod 16  == (r1 + 17) & 15
+      //   if h == 1 and r0 <= 0: (r1 - 1) mod 16  == (r1 + 15) & 15
+      %r0_pos = i64.sgt %r0_6, %c0
+      %step2 = i64.mul %r0_pos, %c2
+      %delta = i64.add %c15, %step2
+      %adj = i64.mul %h6, %delta
+      %r1_sum = i64.add %r1_6, %adj
+      %r1_out6 = i64.and %r1_sum, %c15
+      buf.store.u32 %p_b, %bo6, %r1_out6
+    }
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 7: Centered Infinity-Norm Check (||z||_inf < gamma1 - beta = 524168)
+  if %is_op7 {
+    let mut %max_norm = 0
+    let mut %bad_coeff = 0
+    for %i7 in 0..%c256 {
+      %bo7_raw = i64.shl %i7, %c2
+      %bo7 = i64.and %bo7_raw, %m1023
+      %zv = buf.load.u32 %io, %bo7
+      %ge_q = i64.uge %zv, %q
+      %bad_coeff = i64.or %bad_coeff, %ge_q
+
+      // abs_centered = (zv <= (q-1)/2) ? zv : (q - zv)
+      %gt_half = i64.ugt %zv, %half_q
+      %mask_gt = i64.sub %c0, %gt_half
+      %neg_z = i64.sub %q, %zv
+      %diff_z = i64.xor %zv, %neg_z
+      %sel_z = i64.and %diff_z, %mask_gt
+      %mag = i64.xor %zv, %sel_z
+
+      // max_norm = max(max_norm, mag) branchlessly
+      %is_gt = i64.ugt %mag, %max_norm
+      %mask_m = i64.sub %c0, %is_gt
+      %diff_m = i64.xor %max_norm, %mag
+      %sel_m = i64.and %diff_m, %mask_m
+      %max_norm = i64.xor %max_norm, %sel_m
+    }
+    buf.store.u32 %p_b, %c0, %max_norm
+    %norm_ok = i64.ult %max_norm, %norm_bound
+    %coeff_ok = i64.eq %bad_coeff, %c0
+    %ok7 = i64.and %norm_ok, %coeff_ok
+    if %ok7 {
+      %rc = copy %c0
+    } else {
+      %rc = const -55
+    }
+  } else {
+  }
+
+  // Op 8: Hint-Weight Check (sum(h) <= omega = 75, every h[i] in {0, 1})
+  if %is_op8 {
+    let mut %wt = 0
+    let mut %bad_h = 0
+    for %i8 in 0..%c256 {
+      %bo8_raw = i64.shl %i8, %c2
+      %bo8 = i64.and %bo8_raw, %m1023
+      %hv = buf.load.u32 %p_c, %bo8
+      %gt1 = i64.ugt %hv, %c1
+      %bad_h = i64.or %bad_h, %gt1
+      %wt = i64.add %wt, %hv
+    }
+    buf.store.u32 %p_b, %c0, %wt
+    %wt_ok = i64.ule %wt, %c75
+    %h_bits_ok = i64.eq %bad_h, %c0
+    %ok8 = i64.and %wt_ok, %h_bits_ok
+    if %ok8 {
+      %rc = copy %c0
+    } else {
+      %rc = const -55
+    }
+  } else {
+  }
+
+  ret %rc
+}

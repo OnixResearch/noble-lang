@@ -1,0 +1,106 @@
+// CNSA 2.0 NIST FIPS 204 ML-DSA-87 Constant-Time Final Verification Gate.
+//
+// Enforces all three final acceptance conditions of ML-DSA.Verify_internal
+// (FIPS 204 Algorithm 8, ML-DSA-87 Security Category 5) with ZERO secret-dependent branches:
+//   1. ||z||_inf < gamma1 - beta = 524288 - 120 = 524168
+//   2. hint_count <= omega = 75
+//   3. Constant-time 64-byte (512-bit) commitment challenge hash equality: c_tilde == c_tilde'
+//      (8 x u64 LE XOR-OR accumulator)
+//
+// Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` and certified
+// bit-for-bit down to exact loader-view machine bytes in `NobleMlDsa87Sem.lean` via
+// `X86_64StoreWorldSem.validateStoreWorldLinked_sound` and `checkStoreWorldSafe_sound`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn ml_dsa87_verify_gate_exec(buf.u8 %ctilde, buf.u8 %out, %z_norm: i64, %hint_cnt: i64) -> i64
+//   %ctilde : writable 128 B
+//     [0..64)   candidate 64-byte commitment challenge hash c_tilde  (8 x u64 LE)
+//     [64..128) recomputed 64-byte commitment challenge hash c_tilde' (8 x u64 LE)
+//   %out    : writable 64 B
+//     [0..8)    branchless acceptance flag (1 on valid signature, 0 on rejection)
+//   %z_norm   : unsigned ||z||_inf (valid iff < 524168)
+//   %hint_cnt : unsigned hint weight (valid iff <= 75)
+//   Returns:
+//       0   when ||z||_inf < 524168 AND hint_cnt <= 75 AND c_tilde == c_tilde'
+//     -55   fail-closed on any norm, hint-weight, or challenge-hash violation
+@pre writable_const 0 128
+@pre writable_const 1 64
+fn ml_dsa87_verify_gate_exec(buf.u8 %ctilde, buf.u8 %out, %z_norm: i64, %hint_cnt: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c88 = const 88
+  %c96 = const 96
+  %c104 = const 104
+  %c112 = const 112
+  %c120 = const 120
+  %z_bound = const 524168
+  %h_bound = const 75
+  %err_mag = const 55
+
+  // 1. Check ||z||_inf < 524168 and hint_cnt <= 75
+  %z_ok = i64.ult %z_norm, %z_bound
+  %h_ok = i64.ule %hint_cnt, %h_bound
+  %zh_ok = i64.and %z_ok, %h_ok
+
+  // 2. Constant-time 64-byte (8 x u64 LE) c_tilde == c_tilde' XOR-OR check
+  %a0 = buf.load.u64 %ctilde, %c0
+  %b0 = buf.load.u64 %ctilde, %c64
+  %x0 = i64.xor %a0, %b0
+
+  %a1 = buf.load.u64 %ctilde, %c8
+  %b1 = buf.load.u64 %ctilde, %c72
+  %x1 = i64.xor %a1, %b1
+
+  %a2 = buf.load.u64 %ctilde, %c16
+  %b2 = buf.load.u64 %ctilde, %c80
+  %x2 = i64.xor %a2, %b2
+
+  %a3 = buf.load.u64 %ctilde, %c24
+  %b3 = buf.load.u64 %ctilde, %c88
+  %x3 = i64.xor %a3, %b3
+
+  %a4 = buf.load.u64 %ctilde, %c32
+  %b4 = buf.load.u64 %ctilde, %c96
+  %x4 = i64.xor %a4, %b4
+
+  %a5 = buf.load.u64 %ctilde, %c40
+  %b5 = buf.load.u64 %ctilde, %c104
+  %x5 = i64.xor %a5, %b5
+
+  %a6 = buf.load.u64 %ctilde, %c48
+  %b6 = buf.load.u64 %ctilde, %c112
+  %x6 = i64.xor %a6, %b6
+
+  %a7 = buf.load.u64 %ctilde, %c56
+  %b7 = buf.load.u64 %ctilde, %c120
+  %x7 = i64.xor %a7, %b7
+
+  %d01 = i64.or %x0, %x1
+  %d23 = i64.or %x2, %x3
+  %d45 = i64.or %x4, %x5
+  %d67 = i64.or %x6, %x7
+  %d03 = i64.or %d01, %d23
+  %d47 = i64.or %d45, %d67
+  %diff = i64.or %d03, %d47
+
+  %c_ok = i64.eq %diff, %c0
+
+  // 3. Branchless acceptance flag & fail-closed return code (0 or -55)
+  %all_ok = i64.and %zh_ok, %c_ok
+  buf.store.u64 %out, %c0, %all_ok
+
+  %fail = i64.sub %c1, %all_ok
+  %fail_mag = i64.mul %fail, %err_mag
+  %rc = i64.sub %c0, %fail_mag
+  ret %rc
+}
