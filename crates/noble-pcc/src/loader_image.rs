@@ -110,6 +110,12 @@ pub const STEP2_COMPOSED_AUTH_NVME_APPROVAL_SIGNATURE_KIND: &str =
     "detached_repository_approval_record_no_external_pk_key";
 pub const STEP2_COMPOSED_AUTH_NVME_APPROVAL_REL_PATH: &str =
     "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.approval.json";
+pub const STEP2_COMPOSED_AUTH_NVME_LMS_APPROVAL_REL_PATH: &str =
+    "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.lms-approval.json";
+pub const PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_PUBKEY_HEX: &str =
+    "0000000f0000000cff65e9b9f0d64bcbea4ea481ddb079bbe11315b2ace3cdd20964f989c8d3a75a5ddeedd0f1c6b3e8be6f01ff2b893cf9";
+pub const PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_APPROVAL_BLAKE3: &str =
+    "201c554ed04dcc54831b6148f39dd6af8bac47ca58c8de9a6549f6505f06272b";
 pub const STEP2_COMPOSED_AUTH_NVME_DOSSIER_REL_PATH: &str =
     "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json";
 
@@ -359,6 +365,83 @@ impl VerifiedLmsDossierApproval {
 
     pub fn lms_signature(&self) -> &VerifiedLmsSignature {
         &self.lms_signature
+    }
+
+    /// Verify raw JSON bytes of `r5-composed-auth-nvme.v1.lms-approval.json` against compiled-in
+    /// Step 2 dossier + SP 800-208 `LMS_SHAKE_M32_H5` public-key pins (strict duplicate-key JSON
+    /// parsing + constant-time Merkle root verification; fails closed on any tamper).
+    pub fn verify_step2_composed_nvme_lms_approval_bytes(
+        raw_bytes: &[u8],
+    ) -> Result<Self, LoaderImageError> {
+        let raw_hash = *blake3::hash(raw_bytes).as_bytes();
+        let pinned_hash = decode_hex_32(
+            PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_APPROVAL_BLAKE3,
+            "lms_approval_blake3",
+        )
+        .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+        if raw_hash != pinned_hash {
+            return Err(LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                format!(
+                    "LMS dossier approval BLAKE3 `{}` disagrees with compiled-in pin `{PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_APPROVAL_BLAKE3}`",
+                    blake3::Hash::from_bytes(raw_hash).to_hex()
+                ),
+            ));
+        }
+        let raw_str = std::str::from_utf8(raw_bytes).map_err(|e| {
+            LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                format!("LMS dossier approval is not valid UTF-8: {e}"),
+            )
+        })?;
+        let val = noble_ssa::nssa_call_ir::parse_strict_json_object(raw_str).map_err(|e| {
+            LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                format!("strict JSON parse failed on LMS dossier approval: {e}"),
+            )
+        })?;
+        let untrusted: UntrustedLmsDossierApproval = serde_json::from_value(val).map_err(|e| {
+            LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                format!("malformed LMS dossier approval schema: {e}"),
+            )
+        })?;
+        let pubkey = LmsPublicKey::from_hex(PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_PUBKEY_HEX)
+            .map_err(|e| LoaderImageError::new(e.code, e.message))?;
+        let expected_dossier =
+            decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3, "dossier_blake3")
+                .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+        let expected_spec = decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_SPEC_ID, "spec_id")
+            .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+        let expected_contract =
+            decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_CONTRACT_ID, "contract_id")
+                .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+        let expected_abi = decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_ABI_ID, "abi_id")
+            .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
+        verify_lms_signed_dossier_approval(
+            &untrusted,
+            &pubkey,
+            expected_dossier,
+            expected_spec,
+            expected_contract,
+            expected_abi,
+        )
+    }
+
+    /// Read and cryptographically verify `r5-composed-auth-nvme.v1.lms-approval.json` from disk.
+    pub fn verify_step2_composed_nvme_lms_approval_path(
+        path: &Path,
+    ) -> Result<Self, LoaderImageError> {
+        let bytes = fs::read(path).map_err(|e| {
+            LoaderImageError::new(
+                E_PROFILE_DOSSIER_APPROVAL_INVALID,
+                format!(
+                    "failed reading LMS dossier approval record `{}`: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        Self::verify_step2_composed_nvme_lms_approval_bytes(&bytes)
     }
 }
 
@@ -1147,36 +1230,31 @@ impl ReplayedKernelClaim {
                 connected_theorem: _,
                 callee_count: _,
             } => (fn_name.as_str(), *ssa_blake3, *elf_text_blake3),
-            Subject::Leaf {
-                fn_name,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-            }
-            | Subject::Linked {
-                fn_name,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                callee_count: _,
-            }
-            | Subject::StoreWorld {
-                fn_name,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-            }
-            | Subject::StoreWorldRegalloc {
-                fn_name,
-                ssa_blake3: _,
-                alloc_map_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-            } => {
+            Subject::Leaf { fn_name, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+            | Subject::Linked { fn_name, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
+            | Subject::StoreWorld { fn_name, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+            | Subject::StoreWorldRegalloc { fn_name, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+            | Subject::StoreWorldSuperopt { fn_name, kernel: _, elf_text_blake3: _, stmt_blake3: _ } => {
                 return Err(LoaderImageError::new(
                     E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
                     format!(
                         "generic byte-refinement evidence for `{fn_name}` cannot mint a connected ReplayedKernelClaim"
+                    ),
+                ));
+            }
+            Subject::OptionBVerifiedExport {
+                spec_id: _,
+                contract_id: _,
+                abi_id: _,
+                candidate_ssa_blake3: _,
+                artifact_blake3: _,
+                theorem_name,
+                target_theorem_ast_blake3: _,
+            } => {
+                return Err(LoaderImageError::new(
+                    E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
+                    format!(
+                        "Option B export evidence for `{theorem_name}` cannot mint a connected shipping PVH ReplayedKernelClaim directly"
                     ),
                 ));
             }
@@ -2448,67 +2526,17 @@ impl AdmittedOsImage {
                 connected_theorem.as_str(),
                 *callee_count,
             ),
-            Subject::Leaf {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-            }
-            | Subject::Linked {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                callee_count: _,
-            }
-            | Subject::StoreWorld {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-            }
-            | Subject::StoreWorldConnectedNvme {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                connected_theorem: _,
-            }
-            | Subject::GpuConnectedE2E {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                connected_theorem: _,
-            }
-            | Subject::StoreWorldRegalloc {
-                fn_name: _,
-                ssa_blake3: _,
-                alloc_map_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-            }
-            | Subject::StoreWorldRegallocLinked {
-                fn_name: _,
-                ssa_blake3: _,
-                alloc_map_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                callee_count: _,
-            }
-            | Subject::ComposedNvmeAuthE2E {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                connected_theorem: _,
-                callee_count: _,
-            }
-            | Subject::TransitionSpec {
-                spec_name: _,
-                spec_blake3: _,
-                stmt_blake3: _,
-            } => {
+            Subject::Leaf { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+            | Subject::Linked { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
+            | Subject::StoreWorld { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+            | Subject::StoreWorldConnectedNvme { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
+            | Subject::GpuConnectedE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
+            | Subject::StoreWorldRegalloc { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+            | Subject::StoreWorldRegallocLinked { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
+            | Subject::ComposedNvmeAuthE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _, callee_count: _ }
+            | Subject::TransitionSpec { spec_name: _, spec_blake3: _, stmt_blake3: _ }
+            | Subject::OptionBVerifiedExport { spec_id: _, contract_id: _, abi_id: _, candidate_ssa_blake3: _, artifact_blake3: _, theorem_name: _, target_theorem_ast_blake3: _ }
+            | Subject::StoreWorldSuperopt { fn_name: _, kernel: _, elf_text_blake3: _, stmt_blake3: _ } => {
                 return Err(LoaderImageError::new(
                     E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
                     format!(
@@ -3395,67 +3423,17 @@ impl LoaderImage<StaticPvh> {
                 *elf_text_blake3,
                 *root_peak_stack_bytes,
             ),
-            Subject::Leaf {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-            }
-            | Subject::Linked {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                callee_count: _,
-            }
-            | Subject::StoreWorld {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-            }
-            | Subject::StoreWorldConnectedNvme {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                connected_theorem: _,
-            }
-            | Subject::GpuConnectedE2E {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                connected_theorem: _,
-            }
-            | Subject::StoreWorldRegalloc {
-                fn_name: _,
-                ssa_blake3: _,
-                alloc_map_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-            }
-            | Subject::StoreWorldRegallocLinked {
-                fn_name: _,
-                ssa_blake3: _,
-                alloc_map_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                callee_count: _,
-            }
-            | Subject::ComposedNvmeAuthE2E {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                connected_theorem: _,
-                callee_count: _,
-            }
-            | Subject::TransitionSpec {
-                spec_name: _,
-                spec_blake3: _,
-                stmt_blake3: _,
-            } => {
+            Subject::Leaf { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+            | Subject::Linked { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
+            | Subject::StoreWorld { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+            | Subject::StoreWorldConnectedNvme { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
+            | Subject::GpuConnectedE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
+            | Subject::StoreWorldRegalloc { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+            | Subject::StoreWorldRegallocLinked { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
+            | Subject::ComposedNvmeAuthE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _, callee_count: _ }
+            | Subject::TransitionSpec { spec_name: _, spec_blake3: _, stmt_blake3: _ }
+            | Subject::OptionBVerifiedExport { spec_id: _, contract_id: _, abi_id: _, candidate_ssa_blake3: _, artifact_blake3: _, theorem_name: _, target_theorem_ast_blake3: _ }
+            | Subject::StoreWorldSuperopt { fn_name: _, kernel: _, elf_text_blake3: _, stmt_blake3: _ } => {
                 return Err(LoaderImageError::new(
                     E_CLAIM_THEOREM_NOT_PROVED_IN_EVIDENCE,
                     format!(
@@ -5010,6 +4988,47 @@ mod tests {
             )
             .unwrap_err()
             .code,
+            E_PROFILE_DOSSIER_APPROVAL_INVALID
+        );
+    }
+
+    #[test]
+    fn step2_composed_auth_nvme_committed_lms_approval_verifies_and_rejects_tamper() {
+        let approval_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../")
+            .join(STEP2_COMPOSED_AUTH_NVME_LMS_APPROVAL_REL_PATH);
+        let verified = VerifiedLmsDossierApproval::verify_step2_composed_nvme_lms_approval_path(
+            &approval_path,
+        )
+        .expect("committed SP 800-208 LMS approval JSON must verify");
+        assert_eq!(verified.dossier_blake3(), PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3);
+        assert_eq!(verified.spec_id(), PINNED_STEP2_COMPOSED_AUTH_NVME_SPEC_ID);
+        assert_eq!(verified.contract_id(), PINNED_STEP2_COMPOSED_AUTH_NVME_CONTRACT_ID);
+        assert_eq!(verified.abi_id(), PINNED_STEP2_COMPOSED_AUTH_NVME_ABI_ID);
+        assert_eq!(verified.approved_by(), "Britton");
+        assert_eq!(verified.signature_kind(), LMS_DOSSIER_APPROVAL_SIGNATURE_KIND);
+        assert_eq!(verified.lms_signature().leaf_index_q(), 0);
+
+        // Existing detached approval remains 100% backwards-compatible!
+        let detached_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../")
+            .join(STEP2_COMPOSED_AUTH_NVME_APPROVAL_REL_PATH);
+        let detached = VerifiedDossierApproval::verify_step2_composed_nvme_approval_path(
+            &detached_path,
+        )
+        .expect("existing detached Step 2 approval must remain valid");
+        assert_eq!(
+            blake3::Hash::from_bytes(detached.spec_id()).to_hex().as_str(),
+            verified.spec_id()
+        );
+
+        // 1-byte tamper of committed LMS approval JSON fails closed!
+        let mut raw = fs::read(&approval_path).expect("read lms approval");
+        raw[10] ^= 0x01;
+        assert_eq!(
+            VerifiedLmsDossierApproval::verify_step2_composed_nvme_lms_approval_bytes(&raw)
+                .unwrap_err()
+                .code,
             E_PROFILE_DOSSIER_APPROVAL_INVALID
         );
     }

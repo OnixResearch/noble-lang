@@ -100,10 +100,12 @@ pub const PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E: &str =
     "8bf8f82a950668e227436c35d4db9908a1ec0104453e14ce948f16428a9e079a";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC: &str =
     "dcbfcdd1d4783c49da71e526553734804c2c09e3b1b3a72cece618818a8bb51a";
+pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_SUPEROPT: &str =
+    "2566be59b1dd3c0e569e134ebef2b3179d63c67e0f32c6cb11c436373481a540";
 
-/// Compiled-in exact per-file BLAKE3 pins for the Step 2, Step 3, and R5-HW GPU Lean semantics &
-/// E2E proof modules (checked in-memory BEFORE materializing `0o500`/`0o400` `src_snapshot/` —
-/// ZERO disk TOCTOU!).
+/// Compiled-in exact per-file BLAKE3 pins for the Step 2, Step 3, R5-HW GPU, and Wave-2 Superopt
+/// Lean semantics & E2E proof modules (checked in-memory BEFORE materializing `0o500`/`0o400`
+/// `src_snapshot/` — ZERO disk TOCTOU!).
 pub const PINNED_NOBLE_AUTHORITY_INTERFACE_SEM_LEAN_BLAKE3: &str =
     "c204e45b380e706afaa45a7347975047463d9514fda477f87554a32945421409";
 pub const PINNED_NOBLE_REGALLOC_TRACE_SEM_LEAN_BLAKE3: &str =
@@ -114,6 +116,8 @@ pub const PINNED_NOBLE_NVME_QUEUE_REFLECTIVE_SEM_LEAN_BLAKE3: &str =
     "f99122f9664d1ec57ca1ca33047e0338c69a5ec933d2679ba0ac85bf4cc9810e";
 pub const PINNED_NOBLE_GPU_CONNECTED_E2E_LEAN_BLAKE3: &str =
     "e6cf1ca98a7a7f199b1a90efc9456a607cbdd298bdad8685d1aaa47d8f387802";
+pub const PINNED_X86_64_REGALLOC_SUPEROPT_SEM_LEAN_BLAKE3: &str =
+    "3d7e6306af6f712b291aba98b643e2d54cffb096d6cc9f6a79cad98e0b25dc00";
 
 const STORE_WORLD_CONNECTED_NVME_LEAN_MODULES: &[&str] = &[
     "NobleMemSem",
@@ -197,6 +201,22 @@ pub const COMPOSED_NVME_AUTH_PARAMETRIC_LEAN_MODULES: &[&str] = &[
     "NobleNvmeQueueReflectiveSem",
 ];
 
+pub const STORE_WORLD_SUPEROPT_LEAN_MODULES: &[&str] = &[
+    "NobleMemSem",
+    "X86_64MemSem",
+    "X86_64LoopInv",
+    "X86_64Avx2Sem",
+    "X86_64Fnv1aSem",
+    "X86_64MemEqSem",
+    "X86_64CksumSem",
+    "X86_64RespIndexSem",
+    "X86_64CallLinkSem",
+    "X86_64StoreWorldSem",
+    "X86_64RegAllocSem",
+    "X86_64RegAllocLinkedSem",
+    "X86_64RegAllocSuperoptSem",
+];
+
 // ============================================================================
 // Compiled-In Independently Cold-Built `.olean` BLAKE3 Digests (Lean 4.35.0)
 // ============================================================================
@@ -243,6 +263,8 @@ const PIN_OLEAN_NOBLE_COMPOSED_NVME_AUTH_E2E: &str =
     "07f2d2b328218e626891f4ef103e40cca65067e4d2a33b5f490c9010f8e1b08c";
 const PIN_OLEAN_NOBLE_NVME_QUEUE_REFLECTIVE_SEM: &str =
     "e15fdd18e01f7599b2347d2c64658486ba633adb8281ebfa3163e31af00cc94e";
+const PIN_OLEAN_X86_64_REGALLOC_SUPEROPT_SEM: &str =
+    "b5fe1d0f0548bf3851ec85f809076318d44e9b7d0f118ad1bb87bd32ee927064";
 
 /// Structured fail-closed denial returned by the release custody, check, and receipt gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,6 +306,7 @@ pub enum ApprovedSourceClosure {
     GpuConnectedE2E,
     StoreWorldRegalloc,
     StoreWorldRegallocLinked,
+    StoreWorldSuperopt,
     ComposedNvmeAuthE2E,
     ComposedNvmeAuthParametric,
 }
@@ -299,6 +322,7 @@ impl ApprovedSourceClosure {
             Self::GpuConnectedE2E => GPU_CONNECTED_E2E_LEAN_MODULES,
             Self::StoreWorldRegalloc => REGALLOC_LEAN_MODULES,
             Self::StoreWorldRegallocLinked => REGALLOC_LINKED_LEAN_MODULES,
+            Self::StoreWorldSuperopt => STORE_WORLD_SUPEROPT_LEAN_MODULES,
             Self::ComposedNvmeAuthE2E => COMPOSED_NVME_AUTH_E2E_LEAN_MODULES,
             Self::ComposedNvmeAuthParametric => COMPOSED_NVME_AUTH_PARAMETRIC_LEAN_MODULES,
         }
@@ -333,6 +357,7 @@ impl ApprovedSourceClosure {
             Self::StoreWorldRegallocLinked => {
                 PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC_LINKED
             }
+            Self::StoreWorldSuperopt => PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_SUPEROPT,
             Self::ComposedNvmeAuthE2E => PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E,
             Self::ComposedNvmeAuthParametric => {
                 PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC
@@ -352,6 +377,7 @@ impl ApprovedSourceClosure {
             Self::GpuConnectedE2E => PINNED_RELEASE_SOURCE_CLOSURE_GPU_CONNECTED_E2E,
             Self::StoreWorldRegalloc => PINNED_REGALLOC_SEMANTICS_BLAKE3,
             Self::StoreWorldRegallocLinked => PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3,
+            Self::StoreWorldSuperopt => PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_SUPEROPT,
             Self::ComposedNvmeAuthE2E => PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_E2E,
             Self::ComposedNvmeAuthParametric => {
                 PINNED_RELEASE_SOURCE_CLOSURE_COMPOSED_NVME_AUTH_PARAMETRIC
@@ -688,6 +714,33 @@ const RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_PARAMETRIC: ReleaseBasePin = ReleaseBa
     ],
 };
 
+const RELEASE_BASE_PIN_STORE_WORLD_SUPEROPT: ReleaseBasePin = ReleaseBasePin {
+    closure: ApprovedSourceClosure::StoreWorldSuperopt,
+    source_closure_blake3: PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_SUPEROPT,
+    lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+    build_config_tag: RELEASE_BASE_BUILD_CONFIG_TAG,
+    module_olean_blake3s: &[
+        ("NobleMemSem", PIN_OLEAN_NOBLE_MEM_SEM),
+        ("X86_64MemSem", PIN_OLEAN_X86_64_MEM_SEM),
+        ("X86_64LoopInv", PIN_OLEAN_X86_64_LOOP_INV),
+        ("X86_64Avx2Sem", PIN_OLEAN_X86_64_AVX2_SEM),
+        ("X86_64Fnv1aSem", PIN_OLEAN_X86_64_FNV1A_SEM),
+        ("X86_64MemEqSem", PIN_OLEAN_X86_64_MEM_EQ_SEM),
+        ("X86_64CksumSem", PIN_OLEAN_X86_64_CKSUM_SEM),
+        ("X86_64RespIndexSem", PIN_OLEAN_X86_64_RESP_INDEX_SEM),
+        ("X86_64CallLinkSem", PIN_OLEAN_X86_64_CALL_LINK_SEM),
+        ("X86_64StoreWorldSem", PIN_OLEAN_X86_64_STORE_WORLD_SEM),
+        ("X86_64RegAllocSem", PIN_OLEAN_X86_64_REGALLOC_SEM),
+        ("X86_64RegAllocLinkedSem", PIN_OLEAN_X86_64_REGALLOC_LINKED_SEM),
+        (
+            "X86_64RegAllocSuperoptSem",
+            PIN_OLEAN_X86_64_REGALLOC_SUPEROPT_SEM,
+        ),
+    ],
+};
+
 impl ReleaseBasePin {
     /// Return the compiled-in reviewed warm-cache `ReleaseBasePin` tuple for `closure`.
     pub const fn for_approved_closure(closure: ApprovedSourceClosure) -> Option<&'static Self> {
@@ -727,6 +780,9 @@ impl ReleaseBasePin {
             }
             ApprovedSourceClosure::StoreWorldRegallocLinked => {
                 Some(&RELEASE_BASE_PIN_STORE_WORLD_REGALLOC_LINKED)
+            }
+            ApprovedSourceClosure::StoreWorldSuperopt => {
+                Some(&RELEASE_BASE_PIN_STORE_WORLD_SUPEROPT)
             }
             ApprovedSourceClosure::ComposedNvmeAuthE2E => {
                 Some(&RELEASE_BASE_PIN_COMPOSED_NVME_AUTH_E2E)
@@ -1330,6 +1386,7 @@ impl SourceSnapshot {
             ApprovedSourceClosure::ComposedNvmeAuthE2E
                 | ApprovedSourceClosure::ComposedNvmeAuthParametric
                 | ApprovedSourceClosure::GpuConnectedE2E
+                | ApprovedSourceClosure::StoreWorldSuperopt
         ) {
             let mut per_file_pins: Vec<(&str, &str)> = Vec::new();
             if matches!(
@@ -1360,6 +1417,12 @@ impl SourceSnapshot {
                 per_file_pins.push((
                     "NobleGpuConnectedE2E.lean",
                     PINNED_NOBLE_GPU_CONNECTED_E2E_LEAN_BLAKE3,
+                ));
+            }
+            if approved_closure == ApprovedSourceClosure::StoreWorldSuperopt {
+                per_file_pins.push((
+                    "X86_64RegAllocSuperoptSem.lean",
+                    PINNED_X86_64_REGALLOC_SUPEROPT_SEM_LEAN_BLAKE3,
                 ));
             }
             for (fname, expected_file_hex) in per_file_pins {
@@ -1852,6 +1915,7 @@ mod tests {
             ApprovedSourceClosure::GpuConnectedE2E,
             ApprovedSourceClosure::StoreWorldRegalloc,
             ApprovedSourceClosure::StoreWorldRegallocLinked,
+            ApprovedSourceClosure::StoreWorldSuperopt,
             ApprovedSourceClosure::ComposedNvmeAuthE2E,
             ApprovedSourceClosure::ComposedNvmeAuthParametric,
         ];

@@ -52,14 +52,27 @@ pub const NOBLE_OBLIGATION_SEXP_VERSION: u32 = 1;
 /// Domain separator for [`BoundObligationSexp::canonical_blake3`].
 pub const BOUND_OBLIGATION_SEXP_DIGEST_DOMAIN: &str = "noble-bound-obligation-sexp/v1";
 
-/// Maximum S-expression nesting depth accepted by [`BoundObligationSexp::parse_canonical_sexp`].
+/// Maximum S-expression nesting depth accepted by [`UntrustedObligationSexp::parse_canonical_sexp`].
 pub const MAX_SEXP_DEPTH: usize = 64;
 
-/// Maximum S-expression token count accepted by [`BoundObligationSexp::parse_canonical_sexp`].
+/// Maximum S-expression input byte length accepted by [`UntrustedObligationSexp::parse_canonical_sexp`].
+pub const MAX_SEXP_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum byte length of any single S-expression string/symbol/int token.
+pub const MAX_SEXP_TOKEN_LEN: usize = 4096;
+
+/// Maximum arguments in an `(app ...)` or `(and ...)` expression.
+pub const MAX_SEXP_APP_ARGS: usize = 256;
+
+/// Maximum S-expression token count accepted by [`UntrustedObligationSexp::parse_canonical_sexp`].
 pub const MAX_SEXP_TOKENS: usize = 65_536;
 
 /// Maximum obligation clauses accepted in a single [`BoundObligationSexp`].
 pub const MAX_OBLIGATION_CLAUSES: usize = 256;
+
+/// Starting depth for expression nodes inside `(noble-obligation 1 ... (clauses (theorem-target _ <expr>)))`
+/// so `validate_expr`, `SexpCursor::parse_node`, and `decode_expr_node` share exact round-trip depth bounds.
+const SEXP_EXPR_BASE_DEPTH: usize = 4;
 
 // ============================================================================
 // Exact Fail-Closed Error Codes (`E_MANIFEST_*` & `E_SEXP_*`)
@@ -96,6 +109,8 @@ pub const E_SEXP_INVALID_HEX: &str = "E_SEXP_INVALID_HEX";
 pub const E_SEXP_INVALID_SYMBOL: &str = "E_SEXP_INVALID_SYMBOL";
 pub const E_SEXP_DUPLICATE_IMPORT: &str = "E_SEXP_DUPLICATE_IMPORT";
 pub const E_SEXP_LIMIT_EXCEEDED: &str = "E_SEXP_LIMIT_EXCEEDED";
+pub const E_SEXP_MANIFEST_MISMATCH: &str = "E_SEXP_MANIFEST_MISMATCH";
+pub const E_SEXP_CLAUSE_MISMATCH: &str = "E_SEXP_CLAUSE_MISMATCH";
 
 // ============================================================================
 // SECTION 1: Data-Driven Hash-Addressed Spec Profile Manifest & HardeningPolicy
@@ -670,12 +685,101 @@ pub enum ObligationClauseSexp {
     },
 }
 
+/// Unauthenticated S-expression parsed from untrusted wire text.
+///
+/// Cannot be used where a [`BoundObligationSexp`] is required until authenticated via
+/// [`UntrustedObligationSexp::verify_against_manifest`] against an LMS-verified
+/// [`VerifiedSpecProfileManifest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UntrustedObligationSexp {
+    inner: BoundObligationSexp,
+}
+
+impl UntrustedObligationSexp {
+    /// Fail-closed lexer and parser for canonical Vermilion-style `(noble-obligation 1 ...)`
+    /// S-expressions. Produces an unauthenticated [`UntrustedObligationSexp`] that MUST be
+    /// bound to a [`VerifiedSpecProfileManifest`] via [`Self::verify_against_manifest`].
+    pub fn parse_canonical_sexp(input: &str) -> Result<Self, SexpError> {
+        let tokens = tokenize_sexp(input)?;
+        if tokens.is_empty() {
+            return Err(SexpError::new(
+                E_SEXP_EMPTY_INPUT,
+                "canonical S-expr input is empty",
+            ));
+        }
+        let mut cursor = SexpCursor { tokens: &tokens, pos: 0 };
+        let root = cursor.parse_node(0)?;
+        if cursor.pos < cursor.tokens.len() {
+            return Err(SexpError::new(
+                E_SEXP_TRAILING_TOKENS,
+                format!(
+                    "unexpected trailing token(s) after top-level S-expr at token index {}",
+                    cursor.pos
+                ),
+            ));
+        }
+        Ok(Self {
+            inner: decode_bound_obligation_root(&root)?,
+        })
+    }
+
+    /// Authenticate this untrusted parsed obligation against an LMS-verified
+    /// [`VerifiedSpecProfileManifest`], checking exhaustive field equality, manifest digest,
+    /// and all clause-vs-header invariants with ZERO `..` wildcards.
+    pub fn verify_against_manifest(
+        self,
+        manifest: &VerifiedSpecProfileManifest,
+    ) -> Result<BoundObligationSexp, SexpError> {
+        let BoundObligationSexp {
+            version,
+            manifest_blake3,
+            spec_id,
+            contract_id,
+            abi_id,
+            semantics_closure_blake3,
+            target_theorem_ast_blake3,
+            artifact_blake3: _,
+            ref allowed_sw_imports,
+            max_stack_bytes,
+            max_unverified_rx_bytes,
+            hardening_policy,
+            clauses: _,
+        } = self.inner;
+        let mut manifest_imports: Vec<[u8; 32]> = manifest
+            .allowed_sw_imports()
+            .iter()
+            .map(|id| *id.as_bytes())
+            .collect();
+        manifest_imports.sort_unstable();
+        if version != NOBLE_OBLIGATION_SEXP_VERSION
+            || manifest_blake3 != *manifest.manifest_blake3()
+            || spec_id != *manifest.spec_id()
+            || contract_id != *manifest.contract_id()
+            || abi_id != *manifest.abi_id()
+            || semantics_closure_blake3 != *manifest.semantics_closure_blake3()
+            || target_theorem_ast_blake3 != *manifest.target_theorem_ast_blake3()
+            || allowed_sw_imports != &manifest_imports
+            || max_stack_bytes != manifest.max_stack_bytes()
+            || max_unverified_rx_bytes != manifest.max_unverified_rx_bytes()
+            || hardening_policy != manifest.hardening_policy()
+        {
+            return Err(SexpError::new(
+                E_SEXP_MANIFEST_MISMATCH,
+                "untrusted S-expr obligation header does not match verified LMS SpecProfileManifest",
+            ));
+        }
+        validate_obligation_consistency(&self.inner)?;
+        Ok(self.inner)
+    }
+}
+
 /// Vermilion-style pure typed S-expression representation of a content-addressed bound
 /// verification obligation (`(noble-obligation 1 ...)`).
 ///
-/// Rust NEVER formats Lean syntax strings across this boundary; all identities, bounds,
-/// hardening flags, imports, and structured clauses travel as canonical S-expression data
-/// with fail-closed lexing/parsing and a deterministic BLAKE3 digest.
+/// Strictly private-constructor authenticated witness: minted ONLY via
+/// [`BoundObligationSexp::from_verified_manifest`] or
+/// [`BoundObligationSexp::parse_and_verify_against_manifest`] (requiring an LMS-verified
+/// [`VerifiedSpecProfileManifest`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BoundObligationSexp {
     version: u32,
@@ -726,6 +830,12 @@ fn validate_expr(expr: &ObligationExprSexp, depth: usize) -> Result<(), SexpErro
                     format!("invalid S-expr app head symbol `{head}`"),
                 ));
             }
+            if args.len() > MAX_SEXP_APP_ARGS {
+                return Err(SexpError::new(
+                    E_SEXP_LIMIT_EXCEEDED,
+                    format!("`app` arg count {} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})", args.len()),
+                ));
+            }
             for arg in args {
                 validate_expr(arg, depth + 1)?;
             }
@@ -740,6 +850,12 @@ fn validate_expr(expr: &ObligationExprSexp, depth: usize) -> Result<(), SexpErro
                 return Err(SexpError::new(
                     E_SEXP_INVALID_ARITY,
                     "`and` S-expr requires at least one conjunct",
+                ));
+            }
+            if items.len() > MAX_SEXP_APP_ARGS {
+                return Err(SexpError::new(
+                    E_SEXP_LIMIT_EXCEEDED,
+                    format!("`and` conjunct count {} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})", items.len()),
                 ));
             }
             for item in items {
@@ -765,8 +881,94 @@ fn validate_clause(clause: &ObligationClauseSexp) -> Result<(), SexpError> {
         ObligationClauseSexp::TheoremTarget {
             ast_blake3: _,
             expr,
-        } => validate_expr(expr, 1),
+        } => validate_expr(expr, SEXP_EXPR_BASE_DEPTH),
     }
+}
+
+fn validate_obligation_consistency(ob: &BoundObligationSexp) -> Result<(), SexpError> {
+    let BoundObligationSexp {
+        version: _,
+        manifest_blake3,
+        spec_id,
+        contract_id,
+        abi_id,
+        semantics_closure_blake3,
+        target_theorem_ast_blake3,
+        artifact_blake3,
+        ref allowed_sw_imports,
+        max_stack_bytes,
+        max_unverified_rx_bytes,
+        hardening_policy,
+        ref clauses,
+    } = *ob;
+    let recomputed = compute_spec_profile_manifest_blake3(&SpecProfileIdentityInput {
+        spec_id,
+        contract_id,
+        abi_id,
+        semantics_closure_blake3,
+        target_theorem_ast_blake3,
+        allowed_sw_imports: allowed_sw_imports.clone(),
+        max_stack_bytes,
+        max_unverified_rx_bytes,
+        hardening_policy,
+    });
+    if recomputed != manifest_blake3 {
+        return Err(SexpError::new(
+            E_SEXP_MANIFEST_MISMATCH,
+            "S-expr `manifest` digest does not match recomputed SpecProfileManifest identity digest",
+        ));
+    }
+    for clause in clauses {
+        validate_clause(clause)?;
+        match clause {
+            ObligationClauseSexp::ArtifactBytes { digest, byte_len: _ } => {
+                if digest != &artifact_blake3 {
+                    return Err(SexpError::new(
+                        E_SEXP_CLAUSE_MISMATCH,
+                        "`artifact-bytes` clause digest does not match obligation `artifact` digest",
+                    ));
+                }
+            }
+            ObligationClauseSexp::StackBound { max_bytes } => {
+                if *max_bytes > max_stack_bytes {
+                    return Err(SexpError::new(
+                        E_SEXP_CLAUSE_MISMATCH,
+                        format!("`stack-bound` ({max_bytes}) exceeds manifest `max-stack-bytes` ({max_stack_bytes})"),
+                    ));
+                }
+            }
+            ObligationClauseSexp::UnverifiedRxBound { max_bytes } => {
+                if *max_bytes > max_unverified_rx_bytes {
+                    return Err(SexpError::new(
+                        E_SEXP_CLAUSE_MISMATCH,
+                        format!(
+                            "`unverified-rx-bound` ({max_bytes}) exceeds manifest `max-unverified-rx-bytes` ({max_unverified_rx_bytes})"
+                        ),
+                    ));
+                }
+            }
+            ObligationClauseSexp::ImportBinding {
+                sw_import_id,
+                callee_offset: _,
+            } => {
+                if allowed_sw_imports.binary_search(sw_import_id).is_err() {
+                    return Err(SexpError::new(
+                        E_SEXP_CLAUSE_MISMATCH,
+                        "`import-binding` SwImportId is not in manifest `sw-imports`",
+                    ));
+                }
+            }
+            ObligationClauseSexp::TheoremTarget { ast_blake3, expr: _ } => {
+                if ast_blake3 != &target_theorem_ast_blake3 {
+                    return Err(SexpError::new(
+                        E_SEXP_CLAUSE_MISMATCH,
+                        "`theorem-target` ast_blake3 does not match manifest `theorem-ast`",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_sexp_string(out: &mut String, s: &str) {
@@ -902,16 +1104,13 @@ impl BoundObligationSexp {
                 ),
             ));
         }
-        for clause in &clauses {
-            validate_clause(clause)?;
-        }
         let mut allowed_sw_imports: Vec<[u8; 32]> = manifest
             .allowed_sw_imports()
             .iter()
             .map(|id| *id.as_bytes())
             .collect();
         allowed_sw_imports.sort_unstable();
-        Ok(Self {
+        let ob = Self {
             version: NOBLE_OBLIGATION_SEXP_VERSION,
             manifest_blake3: *manifest.manifest_blake3(),
             spec_id: *manifest.spec_id(),
@@ -925,7 +1124,9 @@ impl BoundObligationSexp {
             max_unverified_rx_bytes: manifest.max_unverified_rx_bytes(),
             hardening_policy: manifest.hardening_policy(),
             clauses,
-        })
+        };
+        validate_obligation_consistency(&ob)?;
+        Ok(ob)
     }
 
     pub const fn version(&self) -> u32 {
@@ -1069,29 +1270,13 @@ impl BoundObligationSexp {
         encode_hex(&self.canonical_blake3())
     }
 
-    /// Fail-closed lexer and parser for canonical Vermilion-style `(noble-obligation 1 ...)`
-    /// S-expressions. Rejects unknown heads, malformed tokens, unbalanced parens, trailing
-    /// tokens, excessive depth, duplicate imports, and invalid digests with `E_SEXP_*`.
-    pub fn parse_canonical_sexp(input: &str) -> Result<Self, SexpError> {
-        let tokens = tokenize_sexp(input)?;
-        if tokens.is_empty() {
-            return Err(SexpError::new(
-                E_SEXP_EMPTY_INPUT,
-                "canonical S-expr input is empty",
-            ));
-        }
-        let mut cursor = SexpCursor { tokens: &tokens, pos: 0 };
-        let root = cursor.parse_node(0)?;
-        if cursor.pos < cursor.tokens.len() {
-            return Err(SexpError::new(
-                E_SEXP_TRAILING_TOKENS,
-                format!(
-                    "unexpected trailing token(s) after top-level S-expr at token index {}",
-                    cursor.pos
-                ),
-            ));
-        }
-        decode_bound_obligation_root(&root)
+    /// Fail-closed parser that authenticates an untrusted canonical `(noble-obligation 1 ...)`
+    /// S-expression strictly against an LMS-verified [`VerifiedSpecProfileManifest`].
+    pub fn parse_and_verify_against_manifest(
+        input: &str,
+        manifest: &VerifiedSpecProfileManifest,
+    ) -> Result<Self, SexpError> {
+        UntrustedObligationSexp::parse_canonical_sexp(input)?.verify_against_manifest(manifest)
     }
 }
 
@@ -1117,6 +1302,15 @@ enum SexpNode {
 }
 
 fn tokenize_sexp(input: &str) -> Result<Vec<SexpToken>, SexpError> {
+    if input.len() > MAX_SEXP_INPUT_BYTES {
+        return Err(SexpError::new(
+            E_SEXP_LIMIT_EXCEEDED,
+            format!(
+                "S-expr input byte length {} exceeds MAX_SEXP_INPUT_BYTES ({MAX_SEXP_INPUT_BYTES})",
+                input.len()
+            ),
+        ));
+    }
     let bytes = input.as_bytes();
     let mut tokens: Vec<SexpToken> = Vec::new();
     let mut i = 0usize;
@@ -1183,6 +1377,12 @@ fn tokenize_sexp(input: &str) -> Result<Vec<SexpToken>, SexpError> {
                     } else {
                         out.push(ch);
                     }
+                    if out.len() > MAX_SEXP_TOKEN_LEN {
+                        return Err(SexpError::new(
+                            E_SEXP_LIMIT_EXCEEDED,
+                            format!("S-expr string token length exceeded MAX_SEXP_TOKEN_LEN ({MAX_SEXP_TOKEN_LEN})"),
+                        ));
+                    }
                 }
                 if !closed {
                     return Err(SexpError::new(
@@ -1199,6 +1399,12 @@ fn tokenize_sexp(input: &str) -> Result<Vec<SexpToken>, SexpError> {
                     && !matches!(bytes[i], b'(' | b')' | b';' | b'"')
                 {
                     i += 1;
+                    if i - start > MAX_SEXP_TOKEN_LEN {
+                        return Err(SexpError::new(
+                            E_SEXP_LIMIT_EXCEEDED,
+                            format!("S-expr integer token length exceeded MAX_SEXP_TOKEN_LEN ({MAX_SEXP_TOKEN_LEN})"),
+                        ));
+                    }
                 }
                 let raw = &input[start..i];
                 if !raw.bytes().all(|c| c.is_ascii_digit()) {
@@ -1228,6 +1434,12 @@ fn tokenize_sexp(input: &str) -> Result<Vec<SexpToken>, SexpError> {
                     && !matches!(bytes[i], b'(' | b')' | b';' | b'"')
                 {
                     i += 1;
+                    if i - start > MAX_SEXP_TOKEN_LEN {
+                        return Err(SexpError::new(
+                            E_SEXP_LIMIT_EXCEEDED,
+                            format!("S-expr symbol token length exceeded MAX_SEXP_TOKEN_LEN ({MAX_SEXP_TOKEN_LEN})"),
+                        ));
+                    }
                 }
                 let sym = &input[start..i];
                 if !is_valid_sexp_symbol(sym) {
@@ -1448,6 +1660,12 @@ fn decode_expr_node(node: &SexpNode, depth: usize) -> Result<ObligationExprSexp,
                     "`app` expects a head symbol followed by 0 or more args",
                 ));
             }
+            if items.len() - 2 > MAX_SEXP_APP_ARGS {
+                return Err(SexpError::new(
+                    E_SEXP_LIMIT_EXCEEDED,
+                    format!("`app` arg count {} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})", items.len() - 2),
+                ));
+            }
             let SexpNode::Sym(app_head) = &items[1] else {
                 return Err(SexpError::new(
                     E_SEXP_INVALID_SYMBOL,
@@ -1492,6 +1710,12 @@ fn decode_expr_node(node: &SexpNode, depth: usize) -> Result<ObligationExprSexp,
                 return Err(SexpError::new(
                     E_SEXP_INVALID_ARITY,
                     "`and` expects at least 1 expression argument",
+                ));
+            }
+            if items.len() - 1 > MAX_SEXP_APP_ARGS {
+                return Err(SexpError::new(
+                    E_SEXP_LIMIT_EXCEEDED,
+                    format!("`and` conjunct count {} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})", items.len() - 1),
                 ));
             }
             let mut conjuncts = Vec::with_capacity(items.len() - 1);
@@ -1566,7 +1790,7 @@ fn decode_clause_node(node: &SexpNode) -> Result<ObligationClauseSexp, SexpError
             }
             Ok(ObligationClauseSexp::TheoremTarget {
                 ast_blake3: expect_hex32(&items[1], "theorem-target.ast_blake3")?,
-                expr: decode_expr_node(&items[2], 1)?,
+                expr: decode_expr_node(&items[2], SEXP_EXPR_BASE_DEPTH)?,
             })
         }
         unknown => Err(SexpError::new(
@@ -1709,7 +1933,7 @@ fn decode_bound_obligation_root(node: &SexpNode) -> Result<BoundObligationSexp, 
         clauses.push(decode_clause_node(clause_node)?);
     }
 
-    Ok(BoundObligationSexp {
+    let ob = BoundObligationSexp {
         version: NOBLE_OBLIGATION_SEXP_VERSION,
         manifest_blake3,
         spec_id,
@@ -1723,7 +1947,9 @@ fn decode_bound_obligation_root(node: &SexpNode) -> Result<BoundObligationSexp, 
         max_unverified_rx_bytes,
         hardening_policy,
         clauses,
-    })
+    };
+    validate_obligation_consistency(&ob)?;
+    Ok(ob)
 }
 
 #[cfg(test)]
@@ -2116,8 +2342,8 @@ mod tests {
         assert!(!sexp_text.contains("theorem "));
         assert!(!sexp_text.contains(":="));
 
-        let reparsed = BoundObligationSexp::parse_canonical_sexp(&sexp_text)
-            .expect("canonical S-expr MUST round-trip cleanly");
+        let reparsed = BoundObligationSexp::parse_and_verify_against_manifest(&sexp_text, &verified)
+            .expect("canonical S-expr MUST round-trip and authenticate cleanly");
         assert_eq!(reparsed, obligation);
         assert_eq!(reparsed.canonical_blake3(), obligation.canonical_blake3());
         assert_eq!(
@@ -2127,25 +2353,26 @@ mod tests {
 
         // Comments and extra whitespace round-trip to the exact same canonical AST & digest!
         let commented = format!("; vermilion-style header comment\n  {sexp_text}  \n");
-        let reparsed_ws = BoundObligationSexp::parse_canonical_sexp(&commented)
-            .expect("whitespace/commented S-expr MUST parse");
+        let reparsed_ws =
+            BoundObligationSexp::parse_and_verify_against_manifest(&commented, &verified)
+                .expect("whitespace/commented S-expr MUST parse");
         assert_eq!(reparsed_ws.canonical_blake3(), obligation.canonical_blake3());
 
         // Fail-closed negative controls covering every `E_SEXP_*` failure mode:
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp("   ; only comment\n")
+            UntrustedObligationSexp::parse_canonical_sexp("   ; only comment\n")
                 .unwrap_err()
                 .code,
             E_SEXP_EMPTY_INPUT
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp("(unknown-root 1)")
+            UntrustedObligationSexp::parse_canonical_sexp("(unknown-root 1)")
                 .unwrap_err()
                 .code,
             E_SEXP_UNKNOWN_HEAD
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
+            UntrustedObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
                 "(noble-obligation 1 ",
                 "(noble-obligation 2 ",
                 1
@@ -2155,7 +2382,7 @@ mod tests {
             E_SEXP_UNSUPPORTED_VERSION
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
+            UntrustedObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
                 "(stack-bound 1536)",
                 "(evil-clause 1536)",
                 1
@@ -2165,7 +2392,7 @@ mod tests {
             E_SEXP_UNKNOWN_HEAD
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
+            UntrustedObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
                 "(bvar 0)",
                 "(evil-expr 0)",
                 1
@@ -2175,37 +2402,37 @@ mod tests {
             E_SEXP_UNKNOWN_HEAD
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp(&format!("{sexp_text} (extra)"))
+            UntrustedObligationSexp::parse_canonical_sexp(&format!("{sexp_text} (extra)"))
                 .unwrap_err()
                 .code,
             E_SEXP_TRAILING_TOKENS
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp(&sexp_text[..sexp_text.len() - 1])
+            UntrustedObligationSexp::parse_canonical_sexp(&sexp_text[..sexp_text.len() - 1])
                 .unwrap_err()
                 .code,
             E_SEXP_UNBALANCED_PAREN
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp("(noble-obligation \"unterminated)")
+            UntrustedObligationSexp::parse_canonical_sexp("(noble-obligation \"unterminated)")
                 .unwrap_err()
                 .code,
             E_SEXP_UNTERMINATED_STRING
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp("(noble-obligation \"bad\\xescape\")")
+            UntrustedObligationSexp::parse_canonical_sexp("(noble-obligation \"bad\\xescape\")")
                 .unwrap_err()
                 .code,
             E_SEXP_INVALID_ESCAPE
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp("(noble-obligation @badchar)")
+            UntrustedObligationSexp::parse_canonical_sexp("(noble-obligation @badchar)")
                 .unwrap_err()
                 .code,
             E_SEXP_UNEXPECTED_CHAR
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
+            UntrustedObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
                 "(max-stack-bytes 1536)",
                 "(max-stack-bytes 01536)",
                 1
@@ -2215,7 +2442,7 @@ mod tests {
             E_SEXP_INVALID_INTEGER
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
+            UntrustedObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
                 "(w-xor-x true)",
                 "(w-xor-x maybe)",
                 1
@@ -2225,7 +2452,7 @@ mod tests {
             E_SEXP_INVALID_BOOL
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
+            UntrustedObligationSexp::parse_canonical_sexp(&sexp_text.replacen(
                 &encode_hex(&artifact),
                 "deadbeef",
                 1
@@ -2239,7 +2466,7 @@ mod tests {
         let imp1 = fx.resolved_imports[1].to_hex();
         let dup_imp_sexp = sexp_text.replacen(&imp1, &imp0, 1);
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp(&dup_imp_sexp)
+            UntrustedObligationSexp::parse_canonical_sexp(&dup_imp_sexp)
                 .unwrap_err()
                 .code,
             E_SEXP_DUPLICATE_IMPORT
@@ -2251,10 +2478,202 @@ mod tests {
             ")".repeat(MAX_SEXP_DEPTH + 4)
         );
         assert_eq!(
-            BoundObligationSexp::parse_canonical_sexp(&deep)
+            UntrustedObligationSexp::parse_canonical_sexp(&deep)
                 .unwrap_err()
                 .code,
             E_SEXP_DEPTH_EXCEEDED
+        );
+    }
+
+    #[test]
+    fn p1_2_and_p2_2_sexp_manifest_binding_clause_consistency_and_bounds_regression() {
+        let fx = build_signed_fixture();
+        let verified = verify_spec_profile_manifest(&fx.manifest, &fx.pubkey, &fx.resolved_imports)
+            .expect("valid manifest");
+        let artifact = hash_label(b"elf-text-artifact/v1");
+        let wrong_hash = hash_label(b"wrong-hash/v1");
+        let thm_ast = *verified.target_theorem_ast_blake3();
+
+        // P1-2a: Forged manifest_blake3 in S-expr text MUST fail closed with E_SEXP_MANIFEST_MISMATCH
+        let valid_ob = BoundObligationSexp::from_verified_manifest(
+            &verified,
+            artifact,
+            vec![
+                ObligationClauseSexp::ArtifactBytes {
+                    digest: artifact,
+                    byte_len: 64,
+                },
+                ObligationClauseSexp::StackBound { max_bytes: 1024 },
+                ObligationClauseSexp::UnverifiedRxBound { max_bytes: 0 },
+                ObligationClauseSexp::ImportBinding {
+                    sw_import_id: *fx.resolved_imports[0].as_bytes(),
+                    callee_offset: 64,
+                },
+                ObligationClauseSexp::TheoremTarget {
+                    ast_blake3: thm_ast,
+                    expr: ObligationExprSexp::Bool(true),
+                },
+            ],
+        )
+        .expect("consistent obligation");
+        let sexp_text = valid_ob.to_canonical_sexp();
+        let forged_manifest_sexp = sexp_text.replacen(
+            &encode_hex(&fx.manifest_bytes),
+            &encode_hex(&wrong_hash),
+            1,
+        );
+        assert_eq!(
+            UntrustedObligationSexp::parse_canonical_sexp(&forged_manifest_sexp)
+                .unwrap_err()
+                .code,
+            E_SEXP_MANIFEST_MISMATCH
+        );
+
+        // P1-2b: Self-consistent S-expr with different max_stack_bytes MUST fail verification against `verified`
+        let mut alt_manifest = fx.manifest.clone();
+        alt_manifest.max_stack_bytes = 2048;
+        let alt_digest = recompute_wire_digest(&alt_manifest);
+        let alt_sexp = sexp_text
+            .replacen(&encode_hex(&fx.manifest_bytes), &alt_digest, 1)
+            .replacen("(max-stack-bytes 1536)", "(max-stack-bytes 2048)", 1);
+        let untrusted_alt = UntrustedObligationSexp::parse_canonical_sexp(&alt_sexp)
+            .expect("self-consistent untrusted S-expr parses to UntrustedObligationSexp only");
+        assert_eq!(
+            untrusted_alt
+                .verify_against_manifest(&verified)
+                .unwrap_err()
+                .code,
+            E_SEXP_MANIFEST_MISMATCH
+        );
+
+        // P1-2c: All 5 clause-vs-header consistency violations MUST fail closed with E_SEXP_CLAUSE_MISMATCH
+        assert_eq!(
+            BoundObligationSexp::from_verified_manifest(
+                &verified,
+                artifact,
+                vec![ObligationClauseSexp::ArtifactBytes {
+                    digest: wrong_hash,
+                    byte_len: 64,
+                }],
+            )
+            .unwrap_err()
+            .code,
+            E_SEXP_CLAUSE_MISMATCH
+        );
+        assert_eq!(
+            BoundObligationSexp::from_verified_manifest(
+                &verified,
+                artifact,
+                vec![ObligationClauseSexp::StackBound { max_bytes: 1537 }],
+            )
+            .unwrap_err()
+            .code,
+            E_SEXP_CLAUSE_MISMATCH
+        );
+        assert_eq!(
+            BoundObligationSexp::from_verified_manifest(
+                &verified,
+                artifact,
+                vec![ObligationClauseSexp::UnverifiedRxBound { max_bytes: 1 }],
+            )
+            .unwrap_err()
+            .code,
+            E_SEXP_CLAUSE_MISMATCH
+        );
+        assert_eq!(
+            BoundObligationSexp::from_verified_manifest(
+                &verified,
+                artifact,
+                vec![ObligationClauseSexp::ImportBinding {
+                    sw_import_id: wrong_hash,
+                    callee_offset: 0,
+                }],
+            )
+            .unwrap_err()
+            .code,
+            E_SEXP_CLAUSE_MISMATCH
+        );
+        assert_eq!(
+            BoundObligationSexp::from_verified_manifest(
+                &verified,
+                artifact,
+                vec![ObligationClauseSexp::TheoremTarget {
+                    ast_blake3: wrong_hash,
+                    expr: ObligationExprSexp::Bool(true),
+                }],
+            )
+            .unwrap_err()
+            .code,
+            E_SEXP_CLAUSE_MISMATCH
+        );
+
+        // P2-2a: Exact max-depth expression round-trips cleanly; depth + 1 fails E_SEXP_DEPTH_EXCEEDED
+        let mut expr_max = ObligationExprSexp::Nat(7);
+        for _ in 0..(MAX_SEXP_DEPTH - SEXP_EXPR_BASE_DEPTH) {
+            expr_max = ObligationExprSexp::And(vec![expr_max]);
+        }
+        let max_depth_ob = BoundObligationSexp::from_verified_manifest(
+            &verified,
+            artifact,
+            vec![ObligationClauseSexp::TheoremTarget {
+                ast_blake3: thm_ast,
+                expr: expr_max.clone(),
+            }],
+        )
+        .expect("exact max-depth expression MUST construct");
+        let reparsed_max = BoundObligationSexp::parse_and_verify_against_manifest(
+            &max_depth_ob.to_canonical_sexp(),
+            &verified,
+        )
+        .expect("exact max-depth expression MUST round-trip cleanly");
+        assert_eq!(reparsed_max, max_depth_ob);
+
+        let too_deep = ObligationExprSexp::And(vec![expr_max]);
+        assert_eq!(
+            BoundObligationSexp::from_verified_manifest(
+                &verified,
+                artifact,
+                vec![ObligationClauseSexp::TheoremTarget {
+                    ast_blake3: thm_ast,
+                    expr: too_deep,
+                }],
+            )
+            .unwrap_err()
+            .code,
+            E_SEXP_DEPTH_EXCEEDED
+        );
+
+        // P2-2b: Token length, input length, and app-arg bounds fail closed with E_SEXP_LIMIT_EXCEEDED
+        let huge_str = format!("\"{}\"", "a".repeat(MAX_SEXP_TOKEN_LEN + 1));
+        assert_eq!(
+            UntrustedObligationSexp::parse_canonical_sexp(&huge_str)
+                .unwrap_err()
+                .code,
+            E_SEXP_LIMIT_EXCEEDED
+        );
+        let huge_input = " ".repeat(MAX_SEXP_INPUT_BYTES + 1);
+        assert_eq!(
+            UntrustedObligationSexp::parse_canonical_sexp(&huge_input)
+                .unwrap_err()
+                .code,
+            E_SEXP_LIMIT_EXCEEDED
+        );
+        let too_many_args = ObligationExprSexp::App {
+            head: "f".to_string(),
+            args: vec![ObligationExprSexp::Nat(0); MAX_SEXP_APP_ARGS + 1],
+        };
+        assert_eq!(
+            BoundObligationSexp::from_verified_manifest(
+                &verified,
+                artifact,
+                vec![ObligationClauseSexp::TheoremTarget {
+                    ast_blake3: thm_ast,
+                    expr: too_many_args,
+                }],
+            )
+            .unwrap_err()
+            .code,
+            E_SEXP_LIMIT_EXCEEDED
         );
     }
 }

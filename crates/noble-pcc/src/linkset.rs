@@ -1518,53 +1518,15 @@ impl NodeReceiptAttestation {
                     expected_closure.to_string(),
                 )
             }
-            Subject::Leaf {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-            }
-            | Subject::Linked {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                callee_count: _,
-            }
-            | Subject::StoreWorldConnectedNvme {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                connected_theorem: _,
-            }
-            | Subject::GpuConnectedE2E {
-                fn_name: _,
-                ssa_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                connected_theorem: _,
-            }
-            | Subject::StoreWorldRegalloc {
-                fn_name: _,
-                ssa_blake3: _,
-                alloc_map_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-            }
-            | Subject::StoreWorldRegallocLinked {
-                fn_name: _,
-                ssa_blake3: _,
-                alloc_map_blake3: _,
-                elf_text_blake3: _,
-                stmt_blake3: _,
-                callee_count: _,
-            }
-            | Subject::TransitionSpec {
-                spec_name: _,
-                spec_blake3: _,
-                stmt_blake3: _,
-            } => {
+            Subject::Leaf { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+            | Subject::Linked { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
+            | Subject::StoreWorldConnectedNvme { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
+            | Subject::GpuConnectedE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ }
+            | Subject::StoreWorldRegalloc { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _ }
+            | Subject::StoreWorldRegallocLinked { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ }
+            | Subject::TransitionSpec { spec_name: _, spec_blake3: _, stmt_blake3: _ }
+            | Subject::OptionBVerifiedExport { spec_id: _, contract_id: _, abi_id: _, candidate_ssa_blake3: _, artifact_blake3: _, theorem_name: _, target_theorem_ast_blake3: _ }
+            | Subject::StoreWorldSuperopt { fn_name: _, kernel: _, elf_text_blake3: _, stmt_blake3: _ } => {
                 return Err(LinksetError::new(
                     E_LINKSET_UNVERIFIED_RECEIPT,
                     format!(
