@@ -5520,7 +5520,7 @@ fn mint_option_b_release_evidence(
         leanchecker_paranoid_sha256: toolchain.leanchecker_paranoid_sha256().to_string(),
         export_blake3: verified_export.export_blake3(),
         export_format_version: verified_export.format_version().to_string(),
-        exported_bytes: verified_export.raw_ndjson().len(),
+        exported_bytes: verified_export.export_byte_len() as usize,
         lean_ms: 0,
         leanexport_ms: 0,
         nanoda_ms: 0,
