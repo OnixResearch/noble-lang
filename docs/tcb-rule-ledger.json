@@ -1,0 +1,566 @@
+{
+  "schema": "noble-tcb-rule-ledger/v1",
+  "repo": "OnixResearch/noble-lang",
+  "description": "Machine-audited TCB Rule Ledger & Per-Component Bedrock LOC Firewalls mapping all 18 Never-Regress TCB Invariants (INV-01..INV-18), Option B / LMS / Pre-Flight / Boundary Ledger rules (OPTB-01..OPTB-06), standalone noble-witness-check rules (WITNESS-01..WITNESS-04), and Vermilion Zero-Z3 rules (VRML-01..VRML-02) to verified repository symbols, positive tests, and negative exploit tests.",
+  "rules": [
+    {
+      "rule_id": "INV-01",
+      "title": "Consumer-Owned Statement & Receipt Binding",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/release/check.rs", "symbol": "ReleaseChecker" },
+        { "path": "crates/noble-pcc/src/release/receipt.rs", "symbol": "ReleaseReceipt" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "live_triple_kernel_certify_all_five_families" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "kill_a_valid_proof_of_wrong_theorem_denied_fail_closed" },
+        { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "kill_e_bogus_eq_tautology_theorems_rejected_by_export_dag" }
+      ]
+    },
+    {
+      "rule_id": "INV-02",
+      "title": "In-Memory Pinned src_snapshot/ (Zero Disk TOCTOU)",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "SourceSnapshot" },
+        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "materialize_approved_closure" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/release/custody.rs", "test_name": "all_approved_source_closures_match_head_proof_dir" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "kill_b_sealed_custody_rejects_tampered_source_tampered_cache_cli_override_and_dirty_stage" }
+      ]
+    },
+    {
+      "rule_id": "INV-03",
+      "title": "Staged LEAN_PATH Order ([out_olean, staged_base])",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "AdmittedBaseClosure" },
+        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "lean_path_entries" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/release/custody.rs", "test_name": "composed_nvme_auth_parametric_source_closure_and_release_pin_custody" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/release/custody.rs", "test_name": "stage_subset_from_admitted_rejects_tampered_olean_and_wrong_module_set" }
+      ]
+    },
+    {
+      "rule_id": "INV-04",
+      "title": "Canonicalize Proof & Cache Directories Before Sandbox chdir",
+      "severity": "P1_ISOLATION",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "materialize_approved_closure" },
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "symbol": "canonicalize_preserving_multicall_name" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/release/custody.rs", "test_name": "gpu_connected_e2e_source_closure_and_release_pin_custody" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "test_name": "kill_optb_w3_p1_1_ephemeral_drop_symlink_immunity_and_nested_000_cleanup" }
+      ]
+    },
+    {
+      "rule_id": "INV-05",
+      "title": "Exact Tool-Pin Equality in trust_model & Registration",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/pcc_elf.rs", "symbol": "PINNED_LEAN_435_BINARY_SHA256" },
+        { "path": "crates/noble-pcc/src/release/check.rs", "symbol": "is_release_pinned_trust" },
+        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "PinnedToolchain" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/pcc_leaf.rs", "test_name": "leaf_release_authority_cutover_downgrades_unpinned_and_binds_approved_closure" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "sha256_fips_vectors_and_pinned_lean_binary_fail_closed" },
+        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "hw50_libleanshared_pin_and_env_scrub_fail_closed" }
+      ]
+    },
+    {
+      "rule_id": "INV-06",
+      "title": "Strict 8 MiB nanoda_bin + con-ron --verified + Fresh leanchecker-paranoid Sentinel",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "RELEASE_NANODA_STACK_BYTES" },
+        { "path": "crates/noble-pcc/src/release/runner.rs", "symbol": "write_nanoda_8mb_config" },
+        { "path": "crates/noble-pcc/src/release/runner.rs", "symbol": "classify_con_ron_outcome" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/release/runner.rs", "test_name": "parallel_triple_kernel_reduces_wall_clock_latency_and_preserves_counts" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/release/runner.rs", "test_name": "parallel_triple_kernel_fail_closed_when_each_individual_kernel_fails" },
+        { "path": "crates/noble-pcc/src/release/runner.rs", "test_name": "con_ron_rejects_whitespace_only_stderr_fail_closed" }
+      ]
+    },
+    {
+      "rule_id": "INV-07",
+      "title": "Reject Disk-Smuggled Builtin Origins & Unpinned Callees",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/pcc_linked.rs", "symbol": "VerifiedOleanBytes" },
+        { "path": "crates/noble-pcc/src/pcc_store_world_regalloc.rs", "symbol": "load_and_authenticate_callee_store_snapshot" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-ssa/src/nssa_call_ir.rs", "test_name": "builtin_registry_has_all_seven_proved_kernels_with_exact_hashes" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-ssa/src/nssa_call_ir.rs", "test_name": "disk_store_rejects_forged_builtin_origin_fail_closed" },
+        { "path": "crates/noble-pcc/src/pcc_linked.rs", "test_name": "w5_p1_1_sealed_callee_olean_authenticator_enforces_module_name_sidecar_and_trust" }
+      ]
+    },
+    {
+      "rule_id": "INV-08",
+      "title": "Static-PVH Physical Non-Overlap Across ALL PT_LOADs",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc-core/src/elf64_loader.rs", "symbol": "validate_pvh_physical_placement" },
+        { "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs", "symbol": "audit_static_pvh_boot_image" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc-core/src/lib.rs", "test_name": "elf64_pt_load_geometry_pvh_containment_and_hashes" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs", "test_name": "negative_writable_aliases_4k_and_2m_and_wx_leaf_rejected" },
+        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "r21_p1_3_rejects_page_rounded_pt_load_overlap_and_page_incongruence" }
+      ]
+    },
+    {
+      "rule_id": "INV-09",
+      "title": "PT_DYNAMIC Mapped-Byte Equality & Closed Dynamic Tag Allowlist",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/pcc_elf.rs", "symbol": "parse_elf64_full" },
+        { "path": "crates/noble-pcc/src/pcc_elf.rs", "symbol": "extract_elf_dynamic_symbol_text_loader_view_only" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "r32_p2_a_reconciles_pt_dynamic_flags_with_containing_pt_load" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "pt_dynamic_loader_view_mismatch_fails_closed" },
+        { "path": "crates/noble-pcc/src/pcc_elf.rs", "test_name": "r30_p1_a_strict_closed_dynamic_tag_allowlist_and_duplicate_rejection" }
+      ]
+    },
+    {
+      "rule_id": "INV-10",
+      "title": "Authoritative Loader-View Coverage & Recomputed Gate Invariants",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc-core/src/interval_math.rs", "symbol": "compute_unverified_exec_bytes" },
+        { "path": "crates/noble-pcc-core/src/interval_math.rs", "symbol": "check_monotonic_unverified_gate" },
+        { "path": "crates/noble-pcc/src/pcc_report.rs", "symbol": "run_verify_static_pvh_entry" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc-core/src/lib.rs", "test_name": "interval_math_merge_canonical_containment_and_monotonic_gate" },
+        { "path": "crates/noble-pcc/src/bridge_audit.rs", "test_name": "positive_clean_bridge_calling_only_os_step_passes_and_computes_exact_unverified_rx" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/bridge_audit.rs", "test_name": "kill6_unverified_rx_regression_and_ratchet_invariants_fail_closed" },
+        { "path": "crates/noble-pcc/src/loader_image.rs", "test_name": "kill_right_proof_for_wrong_slot_denied" }
+      ]
+    },
+    {
+      "rule_id": "INV-11",
+      "title": "Every Claimed Boot Image Verified + Host/Guest Tamper Controls",
+      "severity": "P1_ISOLATION",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/pcc_report.rs", "symbol": "run_verify_static_pvh_entry" },
+        { "path": "crates/noble-pcc/src/loader_image.rs", "symbol": "VerifiedDossierApproval" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/loader_image.rs", "test_name": "valid_r5_static_pvh_boot_audit_admit_entry_and_admitted_os_image" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/pcc_report.rs", "test_name": "p3_verify_static_pvh_entry_succeeds_and_fails_closed_on_tamper_bss_wx" },
+        { "path": "crates/noble-pcc/src/loader_image.rs", "test_name": "kill_wrong_image_or_generation_denied" }
+      ]
+    },
+    {
+      "rule_id": "INV-12",
+      "title": "Single-Read Verified Snapshots & Non-Widening ProofScope",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/refinement_store.rs", "symbol": "ProofScope" },
+        { "path": "crates/noble-pcc/src/refinement_store.rs", "symbol": "admits_call_len" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc-legacy/src/refinement_store.rs", "test_name": "proof_scope_exact_u64_string_and_resolve_and_check_call_5_preconditions" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc-legacy/src/refinement_store.rs", "test_name": "bounded_unroll_precondition_cannot_be_widened_by_proof_scope_and_in_memory_snapshot_has_no_toctou" },
+        { "path": "crates/noble-pcc-legacy/src/refinement_store.rs", "test_name": "proof_scope_enforced_fail_closed_on_resolve_pinned" }
+      ]
+    },
+    {
+      "rule_id": "INV-13",
+      "title": "Whole-Input Parser Exhaustion & Structural AST Fidelity",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-ssa/src/nssa_call_ir.rs", "symbol": "parse_strict_json_object" },
+        { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "symbol": "parse_store_world_ssa" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "test_name": "parse_and_eval_be_roundtrip_and_alpha_invariance" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-ssa/src/nssa_call_ir.rs", "test_name": "trailing_source_and_unreachable_after_ret_fail_closed" },
+        { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "test_name": "parser_rejects_trailing_source_fail_closed" }
+      ]
+    },
+    {
+      "rule_id": "INV-14",
+      "title": "Exact Width & Spec Parity on Target Decoders (WASM 5th-Byte ULEB128 <= 0x0f)",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "verification/gpu-lower/proofs/NobleCoreWasmT2Sem.lean", "symbol": "decodeUleb128" },
+        { "path": "verification/gpu-lower/proofs/NobleCoreWasmT2Sem.lean", "symbol": "validateWasmT2" }
+      ],
+      "positive_tests": [
+        { "path": "verification/gpu-lower/proofs/NobleCoreWasmT2Sem.lean", "test_name": "decodeUleb128_lt_u32" },
+        { "path": "verification/gpu-lower/proofs/NobleCoreWasmT2Sem.lean", "test_name": "validateWasmT2_sound" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "verification/gpu-lower/proofs/NobleCoreWasmT2Sem.lean", "test_name": "neg_malformed_leb128_5th_byte_rejected" },
+        { "path": "verification/gpu-lower/proofs/NobleCoreWasmT2Sem.lean", "test_name": "neg_bad_wasm_opcode_rejected" }
+      ]
+    },
+    {
+      "rule_id": "INV-15",
+      "title": "Commit-Bound Receipts, Honest Admission Labels & Zero Subprocess in noble-ssa",
+      "severity": "P1_ISOLATION",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/lib.rs", "symbol": "noble_pcc_has_zero_dependency_on_noble_lower" },
+        { "path": "crates/noble-pcc/src/claim_registry.rs", "symbol": "observed_run_and_model_theorem_cannot_satisfy_release_kernel" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/lib.rs", "test_name": "noble_pcc_has_zero_dependency_on_noble_lower" },
+        { "path": "crates/noble-pcc/src/claim_registry.rs", "test_name": "separated_observation_models_join_cleanly_with_composition_theorem_and_provenance" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc-legacy/src/pcc_linked.rs", "test_name": "noble_ssa_source_tree_contains_zero_command_new_or_clang_invocations" },
+        { "path": "crates/noble-pcc/src/claim_registry.rs", "test_name": "observed_run_and_model_theorem_cannot_satisfy_release_kernel" }
+      ]
+    },
+    {
+      "rule_id": "INV-16",
+      "title": "Make Invalid States Unrepresentable (Private Newtypes, Closed Enums, Zero .. Wildcards)",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/pcc_linked.rs", "symbol": "CanonicalCalleeIdentifiers" },
+        { "path": "crates/noble-pcc/src/pcc_linked.rs", "symbol": "compute_callee_contract_digest" },
+        { "path": "crates/noble-pcc/src/pcc_store_world.rs", "symbol": "StoreWorldExtractionMode" },
+        { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "symbol": "CheckedDefInit" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/linkset.rs", "test_name": "from_live_release_evidence_binds_certified_max_stack_bytes_and_rejects_mismatch_or_none" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "p2_2_option_b_evidence_has_no_fake_empty_olean_sentinel" },
+        { "path": "crates/noble-pcc/src/release/check.rs", "test_name": "w5_p2_2_for_linked_rejects_mismatched_verified_callees_count" }
+      ]
+    },
+    {
+      "rule_id": "INV-17",
+      "title": "Arbitrary stackMem0, Definite Assignment & Concrete LinkedCallee.peakStackFn",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "verification/gpu-lower/proofs/X86_64CallLinkSem.lean", "symbol": "initCallLinkState" },
+        { "path": "verification/gpu-lower/proofs/X86_64CallLinkSem.lean", "symbol": "checkProgDefInit" },
+        { "path": "verification/gpu-lower/proofs/X86_64StoreWorldSem.lean", "symbol": "checkSWProgDefInit" }
+      ],
+      "positive_tests": [
+        { "path": "verification/gpu-lower/proofs/X86_64CallLinkSem.lean", "test_name": "checkStmtDefInit_mono" },
+        { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "test_name": "parse_and_eval_nested_if_for_calls_and_mutable_slots" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-ssa/src/nssa_store_world_ir.rs", "test_name": "parser_enforces_definite_assignment_and_nesting_cap" },
+        { "path": "verification/gpu-lower/proofs/X86_64CallLinkSem.lean", "test_name": "neg_stack_overflow_blocked" }
+      ]
+    },
+    {
+      "rule_id": "INV-18",
+      "title": "Equal-Flag Unikernel Baselines, #ifdef Fallback Removal & Instruction-Derived Traces",
+      "severity": "P1_ISOLATION",
+      "enforced_in": [
+        { "path": "crates/noble-lower/src/unikernel.rs", "symbol": "UNIKERNEL_C_OPT_FLAG" },
+        { "path": "verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean", "symbol": "execX86MemLogged_iff_execX86Mem" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-lower/src/unikernel.rs", "test_name": "build_unikernel_end_to_end_produces_compact_wx_pvh_elf" },
+        { "path": "verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean", "test_name": "virtio_rx_full_cycle_x86_3tier_device_mem_isolated" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean", "test_name": "neg_x86_forbidden_load_and_discard_refuted" },
+        { "path": "crates/noble-lower/src/unikernel.rs", "test_name": "pvh_elf_audit_rejects_wx_segment_and_missing_pvh_note_and_oversized" }
+      ]
+    },
+    {
+      "rule_id": "OPTB-01",
+      "title": "Default-Deny Lean 4 Syntactic Pre-Flight Gate (< 1 ms, Zero Cheat/IO/Elab Bypasses)",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "symbol": "preflight_check_option_b_lean_source" },
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "symbol": "E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/tests/anneal_preflight_boundary.rs", "test_name": "preflight_passes_all_four_canonical_crypto_byte_proofs" },
+        { "path": "crates/noble-pcc/tests/anneal_preflight_boundary.rs", "test_name": "preflight_ignores_forbidden_keywords_in_comments_nested_comments_and_strings" },
+        { "path": "crates/noble-pcc/tests/kernel_arena_exploits.rs", "test_name": "arena_positive_control_clean_lean_source_passes_preflight" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/tests/anneal_preflight_boundary.rs", "test_name": "preflight_rejects_every_forbidden_construct_under_1ms_with_exact_location" },
+        { "path": "crates/noble-pcc/tests/kernel_arena_exploits.rs", "test_name": "exploit_03_elaboration_rce_and_dynamic_add_decl_rejected_under_1ms" }
+      ]
+    },
+    {
+      "rule_id": "OPTB-02",
+      "title": "Two-Stage Disposable bwrap+prlimit+seccomp Sandbox & Zero Untrusted .olean Crossing",
+      "severity": "P1_ISOLATION",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "symbol": "elaborate_and_export_in_sandbox" },
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "symbol": "validate_crossing_output_dir" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "test_name": "positive_control_optb_live_sandbox_verify_and_triple_kernel_replay" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "test_name": "kill_optb_crossing_artifact_rejects_symlinks_oleans_and_non_regular" },
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "test_name": "kill_optb_p2_3_seccomp_blocks_extended_escape_syscalls" }
+      ]
+    },
+    {
+      "rule_id": "OPTB-03",
+      "title": "External ExportDag Verification, Compiled-In Axiom/Base Merkle Pins & Typeclass Anti-Hijack",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "symbol": "verify_option_b_export" },
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "symbol": "PINNED_PERMITTED_AXIOM_MERKLE_PINS" },
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "symbol": "OptionBPinnedBaseClosure" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "test_name": "compiled_in_base_closures_are_strictly_populated_and_protected" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/tests/kernel_arena_exploits.rs", "test_name": "exploit_01_forged_standard_axioms_rejected_by_preflight_and_merkle_pin" },
+        { "path": "crates/noble-pcc/tests/kernel_arena_exploits.rs", "test_name": "exploit_02_cheat_axioms_and_native_decide_rejected_by_preflight_and_ndjson" },
+        { "path": "crates/noble-pcc/tests/kernel_arena_exploits.rs", "test_name": "exploit_04_unpinned_prelude_redefinitions_rejected_in_ndjson" },
+        { "path": "crates/noble-pcc/tests/kernel_arena_exploits.rs", "test_name": "exploit_05_custom_happend_and_ofnat_instance_hijack_rejected" },
+        { "path": "crates/noble-pcc/tests/kernel_arena_exploits.rs", "test_name": "exploit_06_dup_keys_unsafe_flags_universe_params_and_decoy_bytelist_rejected" },
+        { "path": "crates/noble-pcc/tests/kernel_arena_exploits.rs", "test_name": "exploit_07_non_positive_inductive_and_recursor_smuggling_rejected" }
+      ]
+    },
+    {
+      "rule_id": "OPTB-04",
+      "title": "Triple Independent Kernel Replay on Immutable Option B Export Bytes",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/release/option_b_sandbox.rs", "symbol": "replay_option_b_export_triple_kernel" },
+        { "path": "crates/noble-pcc/src/release/check.rs", "symbol": "certify_option_b" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/tests/option_b_facade.rs", "test_name": "live_option_b_facade_certifies_and_revalidates_receipt" },
+        { "path": "crates/noble-pcc/tests/kernel_arena_exploits.rs", "test_name": "live_kernel_arena_sandboxed_replay_and_full_store_world_exploits" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/tests/option_b_facade.rs", "test_name": "facade_rejects_wrong_pubkey_tampered_manifest_forged_export_and_unpinned_base_decl" }
+      ]
+    },
+    {
+      "rule_id": "OPTB-05",
+      "title": "CNSA 2.0 NIST SP 800-208 LMS_SHAKE_M32_H5 Signed Manifest & Receipt Envelopes",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/pqc_lms.rs", "symbol": "verify_lms_signature" },
+        { "path": "crates/noble-pcc/src/release/spec_manifest.rs", "symbol": "verify_spec_profile_manifest_json" },
+        { "path": "crates/noble-pcc/src/release/receipt.rs", "symbol": "verify_lms_signed_release_receipt" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/src/pqc_lms.rs", "test_name": "fips202_official_kat_vectors_match_lean_sem" },
+        { "path": "crates/noble-pcc/src/release/spec_manifest.rs", "test_name": "valid_lms_signed_manifest_admits_and_display_metadata_never_alters_hash" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/src/release/spec_manifest.rs", "test_name": "one_bit_tamper_on_every_single_manifest_field_fails_closed" },
+        { "path": "crates/noble-pcc/src/release/receipt.rs", "test_name": "verify_lms_signed_release_receipt_roundtrip_and_tamper_kills" }
+      ]
+    },
+    {
+      "rule_id": "OPTB-06",
+      "title": "Unified Machine-Readable BoundaryAuditLedger & Exhaustive Digest Binding",
+      "severity": "P1_ISOLATION",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/release/boundary_ledger.rs", "symbol": "BoundaryAuditLedger" },
+        { "path": "crates/noble-pcc/src/release/boundary_ledger.rs", "symbol": "compute_boundary_ledger_blake3" },
+        { "path": "crates/noble-pcc/src/release/boundary_ledger.rs", "symbol": "verify_boundary_ledger_json" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/tests/anneal_preflight_boundary.rs", "test_name": "pinned_axiom_entries_match_exact_three_permitted_axioms" },
+        { "path": "crates/noble-pcc/src/release/boundary_ledger.rs", "test_name": "boundary_ledger_from_authenticated_roundtrip_and_tamper_kills" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/tests/anneal_preflight_boundary.rs", "test_name": "boundary_ledger_determinism_tamper_rejection_and_strict_json_checks" },
+        { "path": "crates/noble-pcc/tests/anneal_preflight_boundary.rs", "test_name": "boundary_audit_cli_and_offline_receipt_revalidation_fail_closed_and_stay_honest" }
+      ]
+    },
+    {
+      "rule_id": "WITNESS-01",
+      "title": "Out-of-Tree Zero-Compiler-Dependency Witness Checker & Self-Disclosure Boundary",
+      "severity": "P1_ISOLATION",
+      "enforced_in": [
+        { "path": "crates/noble-witness-check/src/lib.rs", "symbol": "self_disclosure" },
+        { "path": "crates/noble-witness-check/src/lib.rs", "symbol": "SelfDisclosure" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-witness-check/src/lib.rs", "test_name": "noble_witness_check_has_strict_tcb_dependency_isolation" },
+        { "path": "crates/noble-witness-check/tests/witness_check_cli.rs", "test_name": "self_disclosure_reports_exact_tcb_pins_and_cli_roundtrip" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-witness-check/src/lib.rs", "test_name": "noble_witness_check_has_zero_allow_attributes_in_src" },
+        { "path": "crates/noble-witness-check/tests/witness_check_cli.rs", "test_name": "cli_rejects_unknown_flags_and_missing_required_args" }
+      ]
+    },
+    {
+      "rule_id": "WITNESS-02",
+      "title": "Standalone Offline LMS Manifest & Triple-Kernel Receipt Verification",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-witness-check/src/lib.rs", "symbol": "verify_lms_manifest_json" },
+        { "path": "crates/noble-witness-check/src/lib.rs", "symbol": "verify_receipt_json" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-witness-check/tests/witness_check_cli.rs", "test_name": "verify_lms_manifest_positive_and_fail_closed_negatives" },
+        { "path": "crates/noble-witness-check/tests/witness_check_cli.rs", "test_name": "verify_receipt_positive_and_corrupted_negative_controls" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-witness-check/tests/witness_check_cli.rs", "test_name": "verify_receipt_tampered_digest_and_manifest_binding_negatives" }
+      ]
+    },
+    {
+      "rule_id": "WITNESS-03",
+      "title": "Standalone Option B Export Verification & Decoy-Def Anti-Spoofing",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-witness-check/src/option_b.rs", "symbol": "verify_option_b_export_standalone" },
+        { "path": "crates/noble-witness-check/src/option_b.rs", "symbol": "verify_option_b_export_with_binding" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-witness-check/tests/witness_check_cli.rs", "test_name": "self_disclosure_reports_exact_tcb_pins_and_cli_roundtrip" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-witness-check/tests/witness_check_cli.rs", "test_name": "verify_option_b_export_fail_closed_controls" },
+        { "path": "crates/noble-witness-check/tests/witness_check_cli.rs", "test_name": "p0_1_option_b_decoy_a_spoofed_and_unpinned_cli_fail_closed" }
+      ]
+    },
+    {
+      "rule_id": "WITNESS-04",
+      "title": "Standalone .so Boundary Package Verification (Zero W+X, Non-Exec Stack, LMS Envelope)",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-witness-check/src/package_so.rs", "symbol": "verify_package_so_bytes" },
+        { "path": "crates/noble-witness-check/src/package_so.rs", "symbol": "compute_impl_cert_blake3" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-witness-check/tests/witness_check_cli.rs", "test_name": "verify_package_so_positive_and_tamper_negative_controls" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-witness-check/tests/witness_check_cli.rs", "test_name": "p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed" }
+      ]
+    },
+    {
+      "rule_id": "VRML-01",
+      "title": "Verus & Vermilion Zero-Z3 #![no_std] TCB Core (elf64_loader, interval_math, extent_math, pvh_pt_audit)",
+      "severity": "P0_SOUNDNESS",
+      "enforced_in": [
+        { "path": "crates/noble-pcc-core/src/elf64_loader.rs", "symbol": "parse_elf64_header" },
+        { "path": "crates/noble-pcc-core/src/interval_math.rs", "symbol": "validate_canonical_intervals" },
+        { "path": "crates/noble-pcc-core/src/extent_math.rs", "symbol": "check_three_region_call_geometry" },
+        { "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs", "symbol": "audit_r5_boot_image" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc-core/src/lib.rs", "test_name": "extent_math_loop_extents_stack_arena_and_three_region_geometry" },
+        { "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs", "test_name": "positive_r5_fixture_passes_with_exact_facts" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs", "test_name": "negative_guard_page_mapped_4k_and_2m_rejected" },
+        { "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs", "test_name": "negative_cross_pml4_alias_note_malformed_bss_rx_and_rela_section_rejected" }
+      ]
+    },
+    {
+      "rule_id": "VRML-02",
+      "title": "Honest Vermilion Zero-Z3 Probe Ingestion & Contradiction Fail-Closed Guard in BoundaryAuditLedger",
+      "severity": "P2_HYGIENE",
+      "enforced_in": [
+        { "path": "crates/noble-pcc/src/release/boundary_ledger.rs", "symbol": "VermilionCoreBoundarySummary" },
+        { "path": "crates/noble-pcc/src/release/boundary_ledger.rs", "symbol": "from_vermilion_probe_json" },
+        { "path": "crates/noble-pcc/src/release/boundary_ledger.rs", "symbol": "validate_vermilion_summary" }
+      ],
+      "positive_tests": [
+        { "path": "crates/noble-pcc/tests/anneal_preflight_boundary.rs", "test_name": "boundary_audit_cli_and_offline_receipt_revalidation_fail_closed_and_stay_honest" }
+      ],
+      "negative_exploit_tests": [
+        { "path": "crates/noble-pcc/tests/anneal_preflight_boundary.rs", "test_name": "vermilion_summary_rejects_vacuous_or_partial_all_target_modules_fully_verified" }
+      ]
+    }
+  ],
+  "bedrock_loc_firewalls": [
+    {
+      "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
+      "max_prod_loc": 4648,
+      "tier": "option_b_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/release/spec_manifest.rs",
+      "max_prod_loc": 1954,
+      "tier": "option_b_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/release/boundary_ledger.rs",
+      "max_prod_loc": 609,
+      "tier": "option_b_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/release/receipt.rs",
+      "max_prod_loc": 723,
+      "tier": "option_b_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/release/custody.rs",
+      "max_prod_loc": 1490,
+      "tier": "option_b_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/release/runner.rs",
+      "max_prod_loc": 2799,
+      "tier": "option_b_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/pqc_lms.rs",
+      "max_prod_loc": 929,
+      "tier": "option_b_bedrock"
+    },
+    {
+      "path": "crates/noble-witness-check/src/lib.rs",
+      "max_prod_loc": 532,
+      "tier": "witness_check_bedrock"
+    },
+    {
+      "path": "crates/noble-witness-check/src/main.rs",
+      "max_prod_loc": 215,
+      "tier": "witness_check_bedrock"
+    },
+    {
+      "path": "crates/noble-witness-check/src/option_b.rs",
+      "max_prod_loc": 454,
+      "tier": "witness_check_bedrock"
+    },
+    {
+      "path": "crates/noble-witness-check/src/package_so.rs",
+      "max_prod_loc": 691,
+      "tier": "witness_check_bedrock"
+    }
+  ]
+}

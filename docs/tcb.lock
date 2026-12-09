@@ -1,0 +1,269 @@
+{
+  "schema": "noble-tcb-lock/v1",
+  "repo": "OnixResearch/noble-lang",
+  "description": "Declared, version-pinned Trusted Computing Base (TCB) crate dependency, forbidden-edge, and cryptographic toolchain lockfile audited fail-closed by scripts/check-tcb-rule-ledger.mjs.",
+  "forbidden_transitive_deps": [
+    "noble-lower",
+    "noble-research",
+    "noble-pcc-legacy",
+    "noble-embed"
+  ],
+  "workspace_tcb_crates": [
+    {
+      "name": "noble-pcc-core",
+      "version": "0.1.0",
+      "manifest_path": "crates/noble-pcc-core/Cargo.toml",
+      "root_files": [
+        "crates/noble-pcc-core/src/lib.rs"
+      ],
+      "no_std": true,
+      "forbid_unsafe_code": true,
+      "verus_verified": true,
+      "direct_workspace_deps": [],
+      "direct_external_deps": []
+    },
+    {
+      "name": "noble-ssa",
+      "version": "0.1.0",
+      "manifest_path": "crates/noble-ssa/Cargo.toml",
+      "root_files": [
+        "crates/noble-ssa/src/lib.rs"
+      ],
+      "no_std": false,
+      "forbid_unsafe_code": true,
+      "verus_verified": false,
+      "direct_workspace_deps": [],
+      "direct_external_deps": [
+        "blake3",
+        "serde",
+        "serde_json"
+      ]
+    },
+    {
+      "name": "noble-pcc",
+      "version": "0.1.0",
+      "manifest_path": "crates/noble-pcc/Cargo.toml",
+      "root_files": [
+        "crates/noble-pcc/src/lib.rs",
+        "crates/noble-pcc/src/main.rs"
+      ],
+      "no_std": false,
+      "forbid_unsafe_code": true,
+      "verus_verified": false,
+      "direct_workspace_deps": [
+        "noble-pcc-core",
+        "noble-ssa"
+      ],
+      "direct_external_deps": [
+        "blake3",
+        "serde",
+        "serde_json"
+      ]
+    },
+    {
+      "name": "noble-witness-check",
+      "version": "0.1.0",
+      "manifest_path": "crates/noble-witness-check/Cargo.toml",
+      "root_files": [
+        "crates/noble-witness-check/src/lib.rs",
+        "crates/noble-witness-check/src/main.rs"
+      ],
+      "no_std": false,
+      "forbid_unsafe_code": true,
+      "verus_verified": false,
+      "direct_workspace_deps": [
+        "noble-pcc",
+        "noble-pcc-core",
+        "noble-ssa"
+      ],
+      "direct_external_deps": [
+        "blake3",
+        "serde",
+        "serde_json"
+      ]
+    }
+  ],
+  "allowed_external_crates": [
+    {
+      "name": "blake3",
+      "version": "1.8.8",
+      "role": "direct",
+      "checksum": "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
+    },
+    {
+      "name": "serde",
+      "version": "1.0.229",
+      "role": "direct",
+      "checksum": "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+    },
+    {
+      "name": "serde_json",
+      "version": "1.0.154",
+      "role": "direct",
+      "checksum": "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+    },
+    {
+      "name": "arrayvec",
+      "version": "0.7.9",
+      "role": "transitive_leaf",
+      "via": "blake3",
+      "checksum": "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+    },
+    {
+      "name": "cc",
+      "version": "1.12.0",
+      "role": "transitive_build",
+      "via": "blake3",
+      "checksum": "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
+    },
+    {
+      "name": "cfg-if",
+      "version": "1.0.5",
+      "role": "transitive_leaf",
+      "via": "blake3",
+      "checksum": "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+    },
+    {
+      "name": "constant_time_eq",
+      "version": "0.6.2",
+      "role": "transitive_leaf",
+      "via": "blake3",
+      "checksum": "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+    },
+    {
+      "name": "cpufeatures",
+      "version": "0.3.1",
+      "role": "transitive_leaf",
+      "via": "blake3",
+      "checksum": "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
+    },
+    {
+      "name": "find-msvc-tools",
+      "version": "0.1.16",
+      "role": "transitive_build",
+      "via": "blake3->cc",
+      "checksum": "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
+    },
+    {
+      "name": "itoa",
+      "version": "1.0.19",
+      "role": "transitive_leaf",
+      "via": "serde_json",
+      "checksum": "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+    },
+    {
+      "name": "libc",
+      "version": "0.2.191",
+      "role": "transitive_target_conditional",
+      "via": "blake3->cpufeatures",
+      "checksum": "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+    },
+    {
+      "name": "memchr",
+      "version": "2.8.3",
+      "role": "transitive_leaf",
+      "via": "serde_json",
+      "checksum": "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+    },
+    {
+      "name": "proc-macro2",
+      "version": "1.0.107",
+      "role": "transitive_proc_macro",
+      "via": "serde->serde_derive",
+      "checksum": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+    },
+    {
+      "name": "quote",
+      "version": "1.0.47",
+      "role": "transitive_proc_macro",
+      "via": "serde->serde_derive",
+      "checksum": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
+    },
+    {
+      "name": "rustversion",
+      "version": "1.0.23",
+      "role": "transitive_build",
+      "via": "blake3->constant_time_eq",
+      "checksum": "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+    },
+    {
+      "name": "serde_core",
+      "version": "1.0.229",
+      "role": "transitive_leaf",
+      "via": "serde",
+      "checksum": "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+    },
+    {
+      "name": "serde_derive",
+      "version": "1.0.229",
+      "role": "transitive_proc_macro",
+      "via": "serde",
+      "checksum": "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+    },
+    {
+      "name": "shlex",
+      "version": "2.0.1",
+      "role": "transitive_build",
+      "via": "blake3->cc",
+      "checksum": "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+    },
+    {
+      "name": "syn",
+      "version": "3.0.10",
+      "role": "transitive_proc_macro",
+      "via": "serde->serde_derive",
+      "checksum": "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+    },
+    {
+      "name": "unicode-ident",
+      "version": "1.0.27",
+      "role": "transitive_proc_macro",
+      "via": "serde->serde_derive->proc-macro2",
+      "checksum": "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+    },
+    {
+      "name": "zmij",
+      "version": "1.0.23",
+      "role": "transitive_leaf",
+      "via": "serde_json",
+      "checksum": "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+    }
+  ],
+  "pinned_toolchain": {
+    "source_files": [
+      "crates/noble-pcc/src/pcc_elf.rs",
+      "crates/noble-pcc/src/release/custody.rs",
+      "crates/noble-pcc/src/release/option_b_sandbox.rs",
+      "crates/noble-pcc/src/pqc_lms.rs"
+    ],
+    "PINNED_LEAN_435_STORE_PREFIX": "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/",
+    "PINNED_LEAN_435_BINARY_SHA256": "f494cd9b0cbe5b85fe87ab98e31b4b1d2b3857db19db4acbfd5eb0c0af39380c",
+    "PINNED_LIBLEANSHARED_435_SHA256": "efef27df56f2197139afe12f1a2b63913a05f1aba81ce88824c44100431ed8c4",
+    "PINNED_LIBINIT_SHARED_435_SHA256": "7831b707e868cee76c353d26649fbd8981b2f4d7e0329af55bbf4fa9e0c69350",
+    "PINNED_LEANEXPORT_435_SHA256": "beb75c89dab5e6e40e781a006fe4340dcca81d5896e61f305e858fea491fc57f",
+    "PINNED_NANODA_435_SHA256": "42c552c48618da739861c1b807240df6b83587ab38b015b69dff0d850ed95770",
+    "PINNED_CON_RON_435_SHA256": "6a546cccd55ca70f1b1337baaa1424fab6a98542491b09ab816fcb7b6882db73",
+    "PINNED_LEANCHECKER_PARANOID_435_SHA256": "ff6f621b28bd12e7cf7c3836d80d7f8e5dc9a9661b188a6837ea53044297f8ea",
+    "STRICT_NANODA_STACK_BYTES": 8388608,
+    "RELEASE_TRUST_MODEL": "lean4.35+nanoda-8MB+con-ron-verified+leanchecker-paranoid",
+    "LMS_ALGORITHM_LABEL": "LMS_SHAKE_M32_H5+LMOTS_SHAKE_N32_W8",
+    "LMS_SHAKE_M32_H5": 15,
+    "LMOTS_SHAKE_N32_W8": 12,
+    "LMS_PUBKEY_BYTES": 56,
+    "LMS_SIGNATURE_BYTES": 1292,
+    "permitted_axioms": [
+      {
+        "axiom": "propext",
+        "merkle_pin_blake3": "058ed42bc1c2439945697caed0a1d80585771f64ffaf84e93b7e971ff334f97a"
+      },
+      {
+        "axiom": "Classical.choice",
+        "merkle_pin_blake3": "33f85606a192824cba6fbde975f0d53a9f4641e51331fe90d80fb2fd37b65b52"
+      },
+      {
+        "axiom": "Quot.sound",
+        "merkle_pin_blake3": "a61d69833baf16308cb4655d5ee1ab263ffe73bd63f850f5f329e7b940ddd651"
+      }
+    ]
+  }
+}
