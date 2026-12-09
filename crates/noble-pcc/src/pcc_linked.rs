@@ -46,7 +46,7 @@ pub const PCC_LINKED_SEMANTICS_DOMAIN: &str = "noble-pcc-linked-semantics/v1";
 /// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `--allow-unpinned-semantics` is explicitly passed (which
 /// marks `trust_model = "unpinned-dev"`).
 pub const PINNED_CALL_LINK_SEMANTICS_BLAKE3: &str =
-    "6f02c65748639bd36814156fd477958847fe4270e6dbd33c0cf668e9459083cb";
+    "9033c506efb2a2a2a736514f16280397f973ae221ac722a5d9d9fbed31b53497";
 
 /// Schema tag for the base `.olean` cache sidecar manifest written by `ensure_call_link_oleans`.
 pub const BASE_OLEANS_MANIFEST_SCHEMA: &str = "noble-pcc-calllink-base-oleans/v1";

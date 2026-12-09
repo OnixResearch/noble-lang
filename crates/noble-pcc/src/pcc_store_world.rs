@@ -70,7 +70,7 @@ pub const PCC_STORE_WORLD_SEMANTICS_DOMAIN: &str = "noble-pcc-store-world-semant
 /// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `--allow-unpinned-semantics` is explicitly passed (which
 /// marks `trust_model = "unpinned-dev"`).
 pub const PINNED_STORE_WORLD_SEMANTICS_BLAKE3: &str =
-    "9b7e67f231118699755558010cd9a4bffdb8722c2a3f60205ca23e481e6bd28e";
+    "b2e82cb077003352b9ebfe61490c4143036245925d4f3ffcb183dda1f3ade21f";
 pub const PCC_SW_MODULE_ID_DOMAIN: &str = "noble-sw-module/v1";
 
 /// Domain tag for core `StoreWorld` contract+impl identity digest (before Lean module derivation).

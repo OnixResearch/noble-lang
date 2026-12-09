@@ -46,6 +46,10 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/tests/anneal_preflight_boundary.rs \
   crates/noble-pcc/tests/kernel_arena_exploits.rs \
   crates/noble-pcc/tests/mean_bean_polyglot_probe.rs \
+  crates/noble-pcc/tests/virtio_dma_3tier_ownership.rs \
+  crates/noble-pcc/tests/option_b_streaming_ndjson.rs \
+  crates/noble-pcc/tests/depth3_inclusive_resources_g4.rs \
+  tools/noble-iroh-store/src/ \
   crates/noble-pcc-core/src/ \
   crates/noble-witness-check/src/ \
   crates/noble-ssa/src/block_params.rs \
@@ -127,6 +131,9 @@ LEAN_EXIT=0
 LEAN_HITS=$(python3 - <<'PY'
 import os, re, sys
 required_files = [
+    "verification/gpu-lower/proofs/X86_64MemSem.lean",
+    "verification/gpu-lower/proofs/X86_64LoopInv.lean",
+    "verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean",
     "verification/gpu-lower/proofs/X86_64CallLinkSem.lean",
     "verification/gpu-lower/proofs/X86_64ContractSwapSem.lean",
     "verification/gpu-lower/proofs/X86_64StoreWorldSem.lean",
@@ -213,9 +220,9 @@ fi
 # 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
 #     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing;
 #     shrunk from 112,171 -> 110,257 (Wave 2) -> 90,046 (Wave 3) -> 69,818 (Wave 4) -> 43,469 (Wave 5)
-#     -> 44,992 (Wave 6) -> 45,156 (Wave 6 audit P1-1 pre-flight hardening & P2-2 ledger closure/Vermilion
-#     checks; net -67,015 / -59.74% from Wave 1))
-PCC_LOC_CEILING=45156
+#     -> 44,992 (Wave 6) -> 45,156 (Wave 6 audit) -> 45,127 (Wave 8 streaming NDJSON verifier;
+#     net -67,044 / -59.77% from Wave 1))
+PCC_LOC_CEILING=45127
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys

@@ -1,0 +1,50 @@
+= Waves 6–9 Receipts: Anneal Hardening, Mean-Bean Polyglot/Streaming, CNSA 2.0 Trifecta, NSSA-2B G3/G4, `bv_decide` Purge, Iroh Zero-Trust Store & Vermilion OS Progress
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave6, wave7, wave8, wave9, anneal, mean-bean, iroh, vermilion, pqc, nssa-2b, receipts
+:updated: 2026-12-09
+
+== 1. Executive Summary
+
+Waves 6–9 delivered four compounding upgrades across `OnixResearch/noble-lang` and upstream Rising-Tide partner `brittonr/vermilion`, with **zero bypass of 100% formal verification**, **zero `#[allow]`**, **`#![forbid(unsafe_code)]`**, and **0 open P0/P1/P2 audit findings** across Wave-5, Wave-6, and Wave-7 adversarial audits:
+
+1. **Anneal-Inspired AI & Offline Witness Infrastructure (Wave 6 + Wave-6 Audit Closures):**
+   - 4 bundled AI authoring skills (`skills/noble-{spec-authoring,nssa-synth,proof-scaling,boundary-audit}/SKILL.md`), untrusted stdio MCP server (`tools/noble-mcp/server.mjs`, `108/108` assertions), and `scripts/noble` wrapper.
+   - Standalone out-of-tree witness checker `crates/noble-witness-check/` (`1,457` prod LOC, 6-crate dep tree `{blake3, noble-pcc, noble-pcc-core, noble-ssa, serde, serde_json}`, zero compiler/legacy deps, honest `format_validated_unreplayed` vs live-replayed `verified` status labels).
+   - `< 1 ms` default-deny syntactic Option B pre-flight gate (`preflight_check_option_b_lean_source`, 83 bypass controls blocked) + `BoundaryAuditLedger` (`crates/noble-pcc/src/release/boundary_ledger.rs`) + permanent CI + Lattice Nickel DAG (`workflows/anneal-certify-pipeline.ncl`).
+2. **Mean-Bean Kernel-Arena Hardening, TCB Rule Ledger & `< 256 MiB` Streaming NDJSON (Waves 7–8):**
+   - Live 4th polyglot independent kernel probe with OCaml `paul-snively/mean-bean` (`c0763341`, `1,795` audited LOC, 0 external deps) across real Noble Lean 4.35 exports (`scripts/verify-mean-bean-4th-kernel.sh`, `docs/mean-bean-polyglot-4th-kernel.md`), isolating the 1-line upstream `bean_backend.ml:234` `small_count` bug on `2^0` and confirming `bean` is strictly a type-checking veto layered on top of `ExportDag` Merkle axiom pins.
+   - Machine-verified TCB Rule Ledger (`docs/tcb-rule-ledger.json`: `30` rules, `72` symbols, `100` tests, `19` bedrock TCB files = `36,249` prod LOC), `docs/tcb.lock`, `scripts/check-tcb-rule-ledger.mjs`, and 8 kernel-arena exploit regressions (`crates/noble-pcc/tests/kernel_arena_exploits.rs`).
+   - Streaming bounded-memory NDJSON verifier in `crates/noble-pcc/src/release/option_b_sandbox.rs`: sealed `0o400` disk-backed export (`SealedExportFile`), zero-DOM `JsonCursor`, compact interned arenas + disk-backed `ExprSlab` (`~18.8 MiB` fixed RAM cache). Streams `~88 MiB` (`2,000,000` dense `ie` expressions) at **`VmRSS = 4.0 MiB`**, **`VmHWM = 30.5 MiB`** (`8.4x` headroom below `256 MiB`) while shrinking `crates/noble-pcc/src/` prod LOC by `-29` (`45,156 -> 45,127`, `-59.77%` cumulative from Wave 1's `112,171`).
+3. **Full CNSA 2.0 + RFC 8439 Machine-Byte Proof Trifecta (Wave 7):**
+   - `verification/gpu-lower/proofs/NoblePoly1305FullByteProof.lean` (`6,257 B` x86-64, 20 theorems, RFC 8439 §2.5 + §2.5.2 KATs).
+   - `verification/gpu-lower/proofs/NobleMlDsa87PolyFullByteProof.lean` (`5,185 B` x86-64, 22 theorems, FIPS 204 `Power2Round`/`Decompose`/`HighBits`/`LowBits`/`MakeHint`/`UseHint`/norm/weight).
+   - `verification/gpu-lower/proofs/NobleMlKem1024PolyFullByteProof.lean` (`4,644 B` x86-64, 24 theorems, FIPS 203 `Compress`/`Decompress`/`ByteEncode_12`/`ByteDecode_12` + §7.2 scrub `-22` + `SamplePolyCBD_2` + universal roundtrips).
+   - All 3 pass Lean 4.35 (`0 sorryAx`, `⊆ ["propext", "Classical.choice", "Quot.sound"]`), `nanoda_bin` (strict 8 MiB stack), `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`, and live `certify_option_b` + `BoundaryAuditLedger` integration tests.
+4. **`NSSA-2B` Exit Gates G3 & G4 + Complete Residual `bv_decide` Purge (Wave 8):**
+   - **Exit Gate G3 (`X86_64VirtioDmaSem.lean`):** `virtio_rx_full_cycle_x86_all_3tiers_device_mem_isolated` proves write restriction, read-dependence restriction, and instruction-derived issued-access restriction (`execX86MemLogged`), plus 6 explicit functional & real x86-64 machine-byte negative counterexamples (including 6-byte `0F B6 02 31 C0 C3` forbidden load-and-discard). Triple-kernel PASS (`nanoda_bin` 8 MiB `4,410` decls, `con-ron` `3,911` decls, `leanchecker-paranoid --fresh`).
+   - **Exit Gate G4 (`X86_64CallLinkSem.lean`, `X86_64StoreWorldSem.lean`, `crates/noble-pcc/tests/depth3_inclusive_resources_g4.rs`):** Explicit modeled instruction/step units, concrete `peakStackFn` (zero unconstrained existentials), depth-2 -> depth-3 inclusive resource composition with zero dropped flags, and constructive non-vacuity (`EntryPreSat`) with fail-closed rejection of unsatisfiable contracts. Triple-kernel PASS on both modules (`5,480` + `6,788` `nanoda_bin` 8 MiB decls).
+   - **Open Boundary §2.4 Closed (`X86_64MemSem.lean`, `X86_64LoopInv.lean`):** Purged ALL `15` residual `bv_decide` invocations + `2` `Std.Tactic.BVDecide` imports; all `22/22` pinned Lean closure modules cold-built cleanly with refreshed `PINNED_RELEASE_SOURCE_CLOSURE_*` and `PIN_OLEAN_*` hashes in `crates/noble-pcc/src/release/custody.rs` and permanent Gate 6 enforcement in `scripts/check-tcb-hygiene.sh`.
+5. **Standalone Zero-Trust Distributed Code/Proof Store Over Iroh (`tools/noble-iroh-store/`, Wave 9):**
+   - Strictly outside root `Cargo.toml` / `Cargo.lock` and all TCB crates (`0` TCB LOC / dep impact).
+   - Hexagonal pure core (`#![forbid(unsafe_code)]`, zero `#[allow]`) implementing conflict-free 4-layer BLAKE3 `iroh-docs` keys (`spec/<spec_id>`, `contract/<spec_id>/<contract_id>`, `impl/<abi_id>/<artifact_blake3>`), anti-DoS caps, demand-filtered sync, real `iroh 1.5.0` QUIC transport (`src/iroh_transport.rs`), and OS-process-boundary `noble-witness-check` admission (`src/witness_adapter.rs`, rejecting `format_validated_unreplayed` fail-closed).
+   - Live 3-peer loopback `iroh 1.5.0` QUIC test (`9/9` PASS): Peer A v1 (200-step) -> Peer B install -> Peer A v2 (80-step) -> Peer B atomic hot-swap -> Hostile Peer C 1-bit-tampered 8-step blob rejected fail-closed (`BlobIntegrityMismatch`), v2 retained.
+6. **Upstream Rising-Tide Vermilion Zero-Z3 Verification (`brittonr/vermilion` `20e1725`):**
+   - **3-Core TCB Gate (`extent_math`, `interval_math`, `elf64_loader`):** **`680/680` (`100.0%`), `57/57` functions `#vrml_audit`-clean, `z3=false`**.
+   - **8-Module Subtotal:** `1,377/1,486` (`92.7%`) -> **`1,404/1,486` (`94.5%`, `+27` obs, `z3=false`)** (`sip_loader` `96.9%`, `cap_arena` `91.0%`, `mesh_proto` `88.8%`, `linear_ring` `87.7%`, `ca_fs` `80.4%`).
+   - **`pvh_pt_audit` Unlocked:** `Specs.lean` (`spec_parse_pt_note_stream`) now compiles in `10 s` with `0 sorry` / `0` custom axioms (`0/1,252` -> **`118/1,252`**, `21/54` full units pure-Lean zero-Z3); 9-module combined `1,377 -> 1,522 / 2,738` (`+145` obs).
+   - Differential parity (`c303..c318`, `--smt-budget 0`): **`16/16` PASS** (`0` false acceptances, 100% exact failure-span parity); Verus gate **`400 verified, 0 errors`**.
+
+== 2. Adversarial Audit Closure Summary
+
+* **Wave-5 Audit (`w6-audit-wave5`):** `0 P0 / 1 P1 / 2 P2` -> **0 open** (sealed `AdmittedCalleeOlean`, `DetailedOp::CallRel32 { disp32, target }`, `verified_callees_count` fail-closed).
+* **Wave-6 Audit (`w7-audit-wave6`):** `1 P0 / 4 P1 / 3 P2` -> **0 open** (removed sentinel defaults & untrusted NDJSON discovery in `noble-witness-check`, 83-case pre-flight hardening, `PT_DYNAMIC` mapped-byte equality, bounded chunked MCP stdin + module cap, `scripts/noble` `--` + ancestor symlink walk, `BoundaryAuditLedger` closure/Vermilion cross-check).
+* **Wave-7 Audit (`w8-audit-wave7`):** `0 P0 / 1 P1 / 3 P2` -> **0 open** (`noble-witness-check` honest `format_validated_unreplayed` status on `option_b`/`package_so`, 19-file TCB bedrock firewall + `(name, version)` `Cargo.lock` matching, permanent Wave-7 CI gates, `verify-mean-bean-4th-kernel.sh` `--` + `env -i`).
+
+== 3. Honest Open Boundaries
+
+* **`NobleMlKem1024ComposedE2E.lean`:** End-to-end algebraic composition of ML-KEM-1024 `KeyGen`/`Encaps`/`Decaps` over our verified NTT/Poly/Keccak byte proofs remains open for follow-up (initial elaboration timed out and was kept out of `main`).
+* **`pvh_pt_audit` remaining obligations in Vermilion:** Remaining large `Result<..., PvhAuditError>` exec functions exceed per-unit budget due to eager unfolding of 100+ visible specs in `vrml_norm` (tracked for demand-driven selective unfolding upstream in `brittonr/vermilion`).
+* **Iroh Store TCB Boundary:** `tools/noble-iroh-store/` is strictly untrusted host/user-space transport outside the Lean/Verus TCB and covers immutable code/proof bundles (`impl/<abi_id>/<artifact_blake3>`), not distributed consensus for mutable single-writer `World` state.
+
+Upstream Friction: `brittonr/vermilion`: `Seq<u8>` element-range erasure in `spec_parse_pt_note_stream`, missing pure-Lean BitVec rungs, and 2-ctor-only `datatype_cases` -> fixed upstream in `brittonr/vermilion` `20e1725ff674d87d57f194597227a3c0cd4f007b` (residual eager spec unfolding in `vrml_norm` logged for follow-up).

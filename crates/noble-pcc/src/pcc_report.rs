@@ -89,7 +89,7 @@ pub const MAX_ELF_LOADER_HASH_BYTES: u64 = 64 * 1024 * 1024;
 pub const PCC_IMAGE_ID_DOMAIN: &str = "noble-pcc-image-id/v1";
 /// Compiled-in BLAKE3 pin of `resp-index-avx512` semantics closure (`noble-pcc-mem-semantics/v6-resp-index-avx512`).
 pub const PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3: &str =
-    "e869c82420ee1b0de0bf60052b17d6de962b2fcd60b8e65af10dd98eeac7c232";
+    "76e267415a66f5d6c25e28ec257d7cd54243d7e3fdac1bd1c6f829d64da9ec88";
 
 macro_rules! pcc_map {
     ($res:expr) => {

@@ -45,7 +45,7 @@ use noble_pcc::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_L
 /// unless overridden via `--expected-source-closure <hex>` or explicitly opted out via
 /// `--allow-unpinned-semantics` / `--allow-unpinned-lean`.
 pub const PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3: &str =
-    "a522fef485205528623491edb14626070914e034ba1800691d6228de1faf9d12";
+    "7e1566d7b6680b883998dc2f722064588c4f114df57daea3d254ef77536b406e";
 
 /// Maximum number of distinct bounded length cases permitted in `ProofMode::Bounded` (`R33 P2-3`).
 /// Enforced BEFORE Lean statement rendering in both `pcc_mem` and `pcc_report` fail-closed with
@@ -61,7 +61,7 @@ pub const DEFAULT_MEM_BOUNDED_LENGTHS: [u64; 4] = [0, 1, 2, 4];
 /// Enforced fail-closed (`E_PCC_SOURCE_CLOSURE_MISMATCH`) in `ProofMode::Unbounded` unless overridden
 /// via `--expected-source-closure <hex>` or explicitly opted out via `--allow-unpinned-lean`.
 pub const ANCHORED_SOURCE_CLOSURE: Option<&str> =
-    Some("0d048b5a86d582decbcac98af122bc342f157035d52c03858e03f93f4f0a6c42");
+    Some("fa40bcdf9e8852f8ec75d1177be708d4f59206cddd1274d5dac2ef716170b4af");
 
 /// Compiled-in deterministic, path-independent BLAKE3 `.olean` anchors for `ANCHORED_SOURCE_CLOSURE`
 /// compiled by `PINNED_LEAN_435_BINARY_SHA256`. Automatically enforced in `ProofMode::Unbounded`
@@ -74,18 +74,18 @@ pub const ANCHORED_UNBOUNDED_OLEAN_BLAKE3: &[(&str, &str)] = &[
     ),
     (
         "X86_64MemSem",
-        "30c39bc8f432cd05fba5abeb2e398f8718f62453bf07bdfd662b1cf8f05a572e",
+        "16da8b1e515a9f21303a9eaeb72c7d44f9f76cd1e6d15e202b2f355319c4dfb8",
     ),
     (
         "X86_64LoopInv",
-        "e8580551ac10ac83e604f8c26087b4f86e7bb7104e678839b60dd179e6a43aae",
+        "c91b4d8e95adb7980787bed9c4eb0ddcb94873f66e22316dea31a513c4a08e91",
     ),
 ];
 
 /// Compiled-in BLAKE3 anchor for the 4-module AVX2 pure-kernel unbounded source closure
 /// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean`).
 pub const ANCHORED_AVX2_SOURCE_CLOSURE: Option<&str> =
-    Some("baf775c936065cc82e3a167d1379cd1061a2eda258d3e1b23fc83a78876a11bd");
+    Some("571fbaad0d9603357261f960d6b800a8ce10d18b53d458a6cac7e96287cf74c3");
 
 /// Compiled-in deterministic BLAKE3 `.olean` anchors for `ProofMode::Avx2Unbounded`.
 pub const ANCHORED_AVX2_OLEAN_BLAKE3: &[(&str, &str)] = &[
@@ -95,22 +95,22 @@ pub const ANCHORED_AVX2_OLEAN_BLAKE3: &[(&str, &str)] = &[
     ),
     (
         "X86_64MemSem",
-        "30c39bc8f432cd05fba5abeb2e398f8718f62453bf07bdfd662b1cf8f05a572e",
+        "16da8b1e515a9f21303a9eaeb72c7d44f9f76cd1e6d15e202b2f355319c4dfb8",
     ),
     (
         "X86_64LoopInv",
-        "e8580551ac10ac83e604f8c26087b4f86e7bb7104e678839b60dd179e6a43aae",
+        "c91b4d8e95adb7980787bed9c4eb0ddcb94873f66e22316dea31a513c4a08e91",
     ),
     (
         "X86_64Avx2Sem",
-        "359faee2b8ca614a758c6b3897419995332117ec29c84de62ac52fe9cbff4f3c",
+        "aefd9741535c2a39b982790833fd33e32fc4063be82c9ef3cd5bf9e0cf2e0224",
     ),
 ];
 
 /// Compiled-in BLAKE3 anchor for the 4-module AVX-512BW full-u8 pure-kernel unbounded source closure
 /// (`NobleMemSem.lean`, `X86_64MemSem.lean`, `X86_64LoopInv.lean`, `X86_64Avx2Sem.lean`).
 pub const ANCHORED_AVX512_SOURCE_CLOSURE: Option<&str> =
-    Some("30470c1c13468036074f4108a49384573c1238f3e94f2044269715d5016c5389");
+    Some("1780c9b92c2efa1b4aa8f28f9b6e6ec12fdfc98ddbd1b7ec6f20fb74fa334964");
 
 /// Compiled-in deterministic BLAKE3 `.olean` anchors for `ProofMode::Avx512Unbounded`.
 pub const ANCHORED_AVX512_OLEAN_BLAKE3: &[(&str, &str)] = &[
@@ -120,15 +120,15 @@ pub const ANCHORED_AVX512_OLEAN_BLAKE3: &[(&str, &str)] = &[
     ),
     (
         "X86_64MemSem",
-        "30c39bc8f432cd05fba5abeb2e398f8718f62453bf07bdfd662b1cf8f05a572e",
+        "16da8b1e515a9f21303a9eaeb72c7d44f9f76cd1e6d15e202b2f355319c4dfb8",
     ),
     (
         "X86_64LoopInv",
-        "e8580551ac10ac83e604f8c26087b4f86e7bb7104e678839b60dd179e6a43aae",
+        "c91b4d8e95adb7980787bed9c4eb0ddcb94873f66e22316dea31a513c4a08e91",
     ),
     (
         "X86_64Avx2Sem",
-        "359faee2b8ca614a758c6b3897419995332117ec29c84de62ac52fe9cbff4f3c",
+        "aefd9741535c2a39b982790833fd33e32fc4063be82c9ef3cd5bf9e0cf2e0224",
     ),
 ];
 

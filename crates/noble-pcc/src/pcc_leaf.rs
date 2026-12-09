@@ -75,42 +75,42 @@ pub const DEFAULT_LEAF_LEAN_TIMEOUT_MS: u64 = 120_000;
 /// Compiled-in full transitive closure BLAKE3 pin for `resp_index_lf_avx512`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Avx2Sem`, `X86_64RespIndexSem`).
 pub const PINNED_LEAF_CLOSURE_RESP_INDEX_LF_AVX512: &str =
-    "8da60f6fd5be08cd9bdce8e900571855685c60b4d042d34a7c178d98a2e4bf84";
+    "0e5a3ea55022ec0787c3ed464c1aacd74f28c648c8c10169302d8a6f0766134e";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `fnv1a_hash_u8`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Fnv1aSem`).
 pub const PINNED_LEAF_CLOSURE_FNV1A_HASH_U8: &str =
-    "1b85418164b59f18ae09956892a461adf59a520bcbae0800111e56ba147857fa";
+    "5328307e8ea5c00471b81ca2f74f9b17885ecd0ef479ab4f7728958c65689573";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `bytes_eq_avx512`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64Avx2Sem`, `X86_64MemEqSem`).
 pub const PINNED_LEAF_CLOSURE_BYTES_EQ_AVX512: &str =
-    "7d0dcc94a89148c331dd1e44c274ef22180f92a482d81771b4493df9b619818c";
+    "55a1756c6ea7e1e7d3102b936138826ab2ebeaf3437d5c042134c5dadf92b0de";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `rfc1071_cksum_u8`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64CksumSem`).
 pub const PINNED_LEAF_CLOSURE_RFC1071_CKSUM_U8: &str =
-    "9fbc26101b05af210acd451532248d15b31a5ae8f20d30f09b9aed59a8aa2e47";
+    "83f2644a5a55fd65d8b5c533cdd1349ea9891bc673e78445006b57e4d7fe992d";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `virtio_rx_consume_validate`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`).
 pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_CONSUME_VALIDATE: &str =
-    "a202ff755b970408a7b7f4132eec4bc50fb30a9b3eae21c05f72bdc18ca82611";
+    "f37bb8961c6458126a217f1f4c300a4d02155cfe6d360fccaa6c6f84779cd26b";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `virtio_rx_recycle_avail`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`).
 pub const PINNED_LEAF_CLOSURE_VIRTIO_RX_RECYCLE_AVAIL: &str =
-    "a202ff755b970408a7b7f4132eec4bc50fb30a9b3eae21c05f72bdc18ca82611";
+    "f37bb8961c6458126a217f1f4c300a4d02155cfe6d360fccaa6c6f84779cd26b";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `virtio_tx_reclaim_used`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`, `X86_64VirtioTxSem`).
 pub const PINNED_LEAF_CLOSURE_VIRTIO_TX_RECLAIM_USED: &str =
-    "b69a1001592375222fa97c32d475f82da983ac3831a01a7330166917f24aeab4";
+    "3b886ecfe1ff214820a10c90f178fa98fb8e9fe3e8f1bc3e9d441b43e95add5c";
 
 /// Compiled-in full transitive closure BLAKE3 pin for `virtio_tx_submit_avail`
 /// (`NobleMemSem`, `X86_64MemSem`, `X86_64LoopInv`, `X86_64VirtioDmaSem`, `X86_64VirtioTxSem`).
 pub const PINNED_LEAF_CLOSURE_VIRTIO_TX_SUBMIT_AVAIL: &str =
-    "b69a1001592375222fa97c32d475f82da983ac3831a01a7330166917f24aeab4";
+    "3b886ecfe1ff214820a10c90f178fa98fb8e9fe3e8f1bc3e9d441b43e95add5c";
 
 /// Union of all 10 Lean modules appearing across the 8 proved leaf closures.
 pub const ALL_LEAF_CACHE_MODULES: &[&str] = &[
