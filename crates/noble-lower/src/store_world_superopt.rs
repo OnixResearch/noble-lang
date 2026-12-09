@@ -639,8 +639,9 @@ fn detect_simd_loop(
                     if let Some(&mask) = consts.get(m_rhs) {
                         let span_bytes = count.saturating_mul(4);
                         if span_bytes > 0
-                            && (mask + 4).is_power_of_two()
-                            && mask + 4 >= span_bytes
+                            && mask
+                                .checked_add(4)
+                                .is_some_and(|m4| m4.is_power_of_two() && m4 >= span_bytes)
                             && (mask & 3) == 0
                             && single_use(*raw_off, 1)
                         {
@@ -885,8 +886,10 @@ fn detect_simd_loop(
                                 && !temps.contains(src)
                                 && !temps.contains(dst)
                                 && disp_i32 >= 0
-                                && (mask2 + 4).is_power_of_two()
-                                && mask2 + 4 >= end_byte
+                                && (disp_u64 & 3) == 0
+                                && mask2
+                                    .checked_add(4)
+                                    .is_some_and(|m4| m4.is_power_of_two() && m4 >= end_byte)
                                 && (mask2 & 3) == 0
                                 && single_use(off_slot, 2)
                                 && single_use(*v, 1)
@@ -4763,6 +4766,147 @@ int main(int argc, char **argv) {
         assert!(
             run_detect(&make_copy_body(1, iter_slot)).is_none(),
             "Copy32 MUST fall back to scalar when dst == iter_slot"
+        );
+    }
+
+    #[test]
+    fn p2_1_copy32_rejects_unaligned_disp_and_mask_overflow() {
+        let iter_slot = 0usize;
+        let src_slot = 1usize;
+        let dst_slot = 2usize;
+        let shl_const_slot = 10usize;
+        let count_slot = 11usize;
+        let disp_slot = 12usize;
+        let mask2_slot = 13usize;
+        let mask1_slot = 14usize;
+
+        let make_copy_disp_body = |with_mask1: bool| {
+            let mut stmts = vec![StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shl,
+                dst: 20,
+                lhs: iter_slot,
+                rhs: shl_const_slot,
+            }];
+            let off_slot = if with_mask1 {
+                stmts.push(StoreWorldStmt::BinOp {
+                    op: ScalarBinOp::Band,
+                    dst: 21,
+                    lhs: 20,
+                    rhs: mask1_slot,
+                });
+                21
+            } else {
+                20
+            };
+            stmts.push(StoreWorldStmt::Load {
+                rc: MemRegionClass::Ram,
+                width: LoadWidth::U32,
+                dst: 22,
+                base: src_slot,
+                idx: off_slot,
+            });
+            stmts.push(StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 23,
+                lhs: off_slot,
+                rhs: disp_slot,
+            });
+            stmts.push(StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst: 24,
+                lhs: 23,
+                rhs: mask2_slot,
+            });
+            stmts.push(StoreWorldStmt::Store {
+                rc: MemRegionClass::Ram,
+                width: StoreWidth::U32,
+                base: dst_slot,
+                idx: 24,
+                val: 22,
+            });
+            stmts
+                .into_iter()
+                .rev()
+                .reduce(|acc, st| StoreWorldStmt::Pair(Box::new(st), Box::new(acc)))
+                .expect("non-empty Copy32 body")
+        };
+
+        let run_case = |with_mask1: bool, mask1: u64, disp: u64, mask2: u64| {
+            let mut consts = BTreeMap::new();
+            consts.insert(shl_const_slot, 2u64);
+            consts.insert(count_slot, 8u64);
+            consts.insert(disp_slot, disp);
+            consts.insert(mask2_slot, mask2);
+            consts.insert(mask1_slot, mask1);
+            let body = make_copy_disp_body(with_mask1);
+            let mut reads = BTreeMap::new();
+            count_slot_reads(&body, &mut reads);
+            detect_simd_loop(count_slot, iter_slot, &body, &consts, &reads)
+        };
+
+        // Positive control: 4-byte-aligned disp = 16 with mask2 = 60 (`60 + 4 = 64 >= 16 + 32`).
+        assert_eq!(
+            run_case(true, 28, 16, 60),
+            Some(SimdLoopPlan::Copy32 {
+                dst_slot,
+                dst_disp: 16,
+                src_slot,
+                iter_slot,
+                chunks: 1,
+            })
+        );
+
+        // Negative control (P2-1a): unaligned `disp_u64 = 1` (and 2, 3) with `mask2 = 60` MUST
+        // NOT vectorize because `((i << 2) + disp) & 60` truncates the low 2 bits in scalar IR.
+        for bad_disp in [1u64, 2u64, 3u64, 5u64] {
+            assert!(
+                run_case(false, 28, bad_disp, 60).is_none(),
+                "Copy32 MUST reject unaligned dst displacement disp={bad_disp}"
+            );
+        }
+
+        // End-to-end compile check: unaligned disp = 1 in full `.nssa` pipeline stays scalar
+        // (zero AVX2 Copy32 sites emitted).
+        const UNALIGNED_DISP_KERNEL_NSSA: &str = r#"
+@pre writable_const 0 64
+@pre writable_const 1 64
+fn p2_1_unaligned_copy32(buf.u8 %dst, buf.u8 %src, %unused2: i64, %unused3: i64) -> i64 {
+  %c2 = const 2
+  %c8 = const 8
+  %c1 = const 1
+  %m60 = const 60
+  for %i in 0..%c8 {
+    %off = i64.shl %i, %c2
+    %v = buf.load.u32 %src, %off
+    %doff = i64.add %off, %c1
+    %dmask = i64.and %doff, %m60
+    buf.store.u32 %dst, %dmask, %v
+  }
+  %z = const 0
+  ret %z
+}
+"#;
+        let opt = compile_store_world_ssa_superopt(UNALIGNED_DISP_KERNEL_NSSA, None)
+            .expect("compile unaligned-disp Copy32 kernel");
+        assert_eq!(
+            opt.witness.stats.avx2_copy32_loops, 0,
+            "unaligned disp=1 Copy32 loop MUST NOT be vectorized"
+        );
+        assert!(
+            opt.witness.simd_sites.is_empty(),
+            "unaligned disp=1 Copy32 loop MUST emit zero SIMD sites"
+        );
+
+        // Negative control (P2-1b): `mask == u64::MAX - 3` in both `match_u32_offset` (`mask`)
+        // and `Copy32` (`mask2`) MUST NOT panic/overflow and MUST reject vectorization.
+        let overflow_mask = u64::MAX - 3;
+        assert!(
+            run_case(true, overflow_mask, 0, 60).is_none(),
+            "match_u32_offset MUST fail closed without overflow on mask == u64::MAX - 3"
+        );
+        assert!(
+            run_case(false, 28, 0, overflow_mask).is_none(),
+            "Copy32 MUST fail closed without overflow on mask2 == u64::MAX - 3"
         );
     }
 }
