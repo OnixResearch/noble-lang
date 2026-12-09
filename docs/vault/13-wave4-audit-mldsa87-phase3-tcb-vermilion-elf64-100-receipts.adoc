@@ -1,0 +1,54 @@
+= Noble Wave 4 Receipts — Wave 3 Audit Closures (`0 P0 + 3 P1 + 2 P2 -> 0 Open`), Phase 3 TCB Slimming (`90,046 -> 69,818` Prod LOC / `-37.76%` Cumulative) + Public `certify_option_b` Façade, Full FIPS 204 ML-DSA-87 6,390 B Machine-Byte Proof & 100% Zero-Z3 Vermilion `elf64_loader` (`238/238`) + `extent_math` (`135/135`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave4, audit, option-b, tcb-slimming, certify-option-b, mldsa87, fips204, cnsa2, vermilion, elf64-loader, zero-z3, receipts
+:updated: 2026-12-09
+
+== 1. Wave 4 Summary (5 Disjoint Tracks, Zero P0s Found, Zero Formal-Proof Bypasses)
+
+Wave 4 ran a read-only adversarial security audit over all Wave 3 commits (`d7a1102b..47e6d822` in `OnixResearch/noble-lang` and `fef13ed..9d615c0c` in `brittonr/vermilion`) finding **`0 P0`**, `3 P1`, and `2 P2` — closing **100% of findings (`5/5 -> 0 open`)** in the same wave. Alongside those closures, Wave 4 exposed the public fail-closed `certify_option_b` / `certify_option_b_export` façade, shrank trusted `crates/noble-pcc/src/` by another **`-20,228` prod LOC (`90,046 -> 69,818`, `-22.46%` in Wave 4 / `-37.76%` cumulative from Wave 1's `112,171`)**, completed **full CNSA 2.0 post-quantum crypto machine-byte proofs** by proving **FIPS 204 ML-DSA-87 NTT (`6,390 B`)** end-to-end under triple-kernel + live Option B replay alongside Wave 3's FIPS 203 ML-KEM-1024 (`7,171 B`) and Wave 2's RFC 8439 ChaCha20 (`4,226 B`), and drove upstream `brittonr/vermilion` (`16fae281..f95fe41`) to **100.0% zero-Z3 `#vrml_audit` verification of `elf64_loader.rs` (`238/238`, `18/18` functions)** while holding `extent_math.rs` at **100.0% (`135/135`, `20/20` functions)** and lifting `interval_math.rs` to **`270/308` (`87.7%`, `14/19` functions)** for **`643/681` (`94.4%`, `52/57` functions, `508` `#vrml_audit`-clean obligations)** with **zero Z3**.
+
+[cols="1,2,3", options="header"]
+|===
+| Track | Commits & Scope | Verified Results
+
+| **Track 1 (`w4-audit-wave3`)**
+| Read-only adversarial audit of Wave 3 (`d7a1102b..47e6d822` + `brittonr/vermilion` `fef13ed..9d615c0c`)
+| **0 P0** (monotonic drop: Wave 1 `3 P0` -> Wave 2 `1 P0` -> Wave 3 `0 P0`), **3 P1, 2 P2**: `P1-1` symlink-following `chmod(0600)` & nested `0o000` leak in `EphemeralPrivateDir::drop`; `P1-2` unpinned standard axioms (`propext`, `Classical.choice`, `Quot.sound`) + 34 missing root prelude namespaces in `option_b_sandbox.rs`; `P1-3` incomplete consumer `expected_defs` binding in `mlkem1024_option_b_proof.rs`; `P2-1` unaligned `Copy32` `disp_u64` & unchecked `mask + 4` in `store_world_superopt.rs`; `P2-2` missing `Meta.isProp` guard in `normalizeImpFalse` & sibling-goal restore in `collapseInRangeEmods` (`brittonr/vermilion`). Verified Phase 2 slimming, `NobleMlKem1024FullByteProof.lean`, `mcp_json_egress_gatekeeper.nssa`, and Vermilion soundness clean.
+
+| **Track 3 (`w4-tcb-phase3-facade`)**
+| `c93886eb` (`crates/noble-pcc/src/**`, `crates/noble-pcc-legacy/**`, `crates/noble-pcc/tests/option_b_facade.rs`, `scripts/check-tcb-hygiene.sh`)
+| Exposed public fail-closed `certify_option_b`, `certify_option_b_export`, and `ReleaseChecker::{certify_option_b, certify_option_b_export, certify_verified_option_b}` with exhaustive non-`Deserialize` request structs + `UntrustedReceipt::revalidate_against` round-trip (`live_option_b_facade_certifies_and_revalidates_receipt` PASS). Shrank trusted `crates/noble-pcc/src/` from **`90,046 -> 69,818` prod LOC (`-20,228` / `-22.46%`; `-42,353` / `-37.76%` cumulative from Wave 1)** (`total_loc` `150,747 -> 103,571`) via `crates/noble-pcc-legacy` extraction (`linkset_offline`, `pcc_leaf`, `pcc_linked`, `pcc_mem_core`, `pcc_report`). Closed **`P1-1`** (recursive `symlink_metadata`-safe `safe_remove_private_tree` + unit kill test), **`P1-2`** (Merkle-pinned `propext`/`Classical.choice`/`Nonempty`/`Quot.sound`/`Quot` + 34 prelude namespaces + live `axiom propext : False` kill test), and pinned `X86_64MemSem.emptyMem` (`19/19` live Option B tests PASS). Tightened `PCC_LOC_CEILING=69818`.
+
+| **Track 5 (`w4-audit-closures`)**
+| `be1ec5d5` (`crates/noble-pcc/tests/mlkem1024_option_b_proof.rs`, `crates/noble-lower/src/store_world_superopt.rs`)
+| Closed **`P1-3`**: upgraded `mlkem1024_target_binding(&parsed)` to bind all 4 consumer-derived declarations (`ByteListMatchingBlake3` for `mlkem1024NttChunks`, `CompanionTheoremAst` for `optb_mlkem1024NttProg_eq`, `ExactDefValueAst` for `mlkem1024NttEntryPre`, `CompanionTheoremAst` for `mlkem1024Ntt_sw_pcc_sound_nonvacuous`) + live vacuous-precondition and swapped-`.nop`-prog negative controls (`nanoda_bin=4,747` @ 8 MiB, `con-ron=4,285`, `leanchecker-paranoid=PASS`). Closed **`P2-1`**: required `(disp_u64 & 3) == 0` in `Copy32` + `checked_add(4)` on `mask`/`mask2` + unit regression test (`6/6` `store_world_superopt` tests PASS including 6,000-call Zen 5 `PROT_NONE` parity).
+
+| **Track 2 (`w4-mldsa87-byte-proof`)**
+| `2fa74b39` (`verification/gpu-lower/proofs/NobleMlDsa87FullByteProof.lean`, `crates/noble-pcc/tests/mldsa87_option_b_proof.rs`)
+| Proved **all 5 FIPS 204 ML-DSA-87 NTT operations (`op=1..5`) + unknown-op `-44` zero-mutation + universal `INTT(NTT(f)) = f` across all `8380417^256` polynomials + Appendix B zeta anchors + 4-call Convolution Theorem** directly on the **verbatim 6,390 B x86-64 binary** (`ExecStoreWorldLinked mlDsa87NttChunks.flatten`, `artifact_blake3=f6f0271c69d8559720bbfe0cdc309dffdb9524b95475d26ba60136eddae09fd4`, alpha-normalized `ssa_blake3=5fd3ed0e30362091027af782f2ff064edaa405fd54f4cd1d4b8ba972e99b907c`). Pure Lean 4.35 (7,173 lines, 21 exported theorems, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`, `0 sorryAx`/`native_decide`/`bv_decide`): **`nanoda_bin` 8 MiB `5,870` decls PASS**, **`con-ron --verified --jobs=1` `5,405` decls PASS**, **`leanchecker-paranoid --fresh --from-export` PASS**. Live Option B test (with full P1-3 consumer bindings + vacuous-precondition/swapped-prog negative controls) re-verified PASS against hardened `c93886eb` `option_b_sandbox.rs` (`nanoda_bin=4,782` @ 8 MiB, `con-ron=4,320`, `leanchecker-paranoid=PASS`).
+
+| **Track 4 (`w4-vermilion-core-100`)**
+| `1d09f515` (`scripts/verify-vermilion-core.sh`) + upstream `brittonr/vermilion` `16fae281`, `f95fe41` (0 edits to `crates/noble-pcc-core/src/*.rs`)
+| Rising-Tide upstream improvements in `brittonr/vermilion` (`subrange_zero_of_eq_len`, `pred_ite_*`, `ediv_*`, `vrml_emod_eq_of_lt`, sound `vrml_fast_omega`, `reduceIteAccessors`, `injectSeqLenNonneg`, modularized `vrml_quant_saturate`, plus **`P2-2`** defensive `Meta.isProp` & `origGoals` restore in `f95fe41`; differential parity suite `c279..c300` **`22/22` PASS**, `11/11` failure-span parity, `0` false acceptances): **`elf64_loader.rs` reached `100.0%` (`238/238`, `18/18` functions `#vrml_audit`-clean, zero Z3)**, **`extent_math.rs` held `100.0%` (`135/135`, `20/20` functions)**, **`interval_math.rs` rose `228/308 -> 270/308` (`87.7%`, `14/19` functions / `135` audited obs)**. 3-module total: **`643/681` (`94.4%`, `+80` obs)** and **`52/57` functions (`508` `#vrml_audit`-clean obs, `+241` / `+90.3%`)** with **zero Z3** (`275/275` whole-crate lowered, `0` refusals). Added `--all-modules` (all 9 `noble-pcc-core` modules) to `scripts/verify-vermilion-core.sh`.
+|===
+
+== 2. Full Workspace Verification Receipts (Wave 4 Head)
+
+* **Workspace Rust Tests (`cargo test --locked --workspace`):** **`721 passed, 0 failed`** across all 7 crates (`noble-embed`, `noble-lower`, `noble-pcc`, `noble-pcc-core`, `noble-pcc-legacy`, `noble-research`, `noble-ssa`).
+* **Workspace Clippy (`cargo clippy --locked --workspace --all-targets -- -D warnings`):** **PASS (`0` warnings)**.
+* **TCB Dependency Graph (`cargo tree -p noble-pcc --depth 2`):** Strictly `{blake3, noble-pcc-core, noble-ssa, serde, serde_json}` — zero dependency on `noble-lower`, `noble-research`, or `noble-pcc-legacy`.
+* **Live Option B Integration Gates (against hardened `P1-1`/`P1-2` `option_b_sandbox.rs`):**
+  ** `option_b_facade` (`live_option_b_facade_certifies_and_revalidates_receipt`): **PASS** (`454.89s`).
+  ** `mldsa87_option_b_proof` (`live_option_b_mldsa87_6390b_triple_kernel_and_lms_manifest_binding`): **PASS** (`426.20s`, `nanoda_bin=4,782` @ 8 MiB, `con-ron=4,320`, `leanchecker-paranoid=PASS`).
+  ** `mlkem1024_option_b_proof` (`live_option_b_mlkem1024_7171b_triple_kernel_and_lms_manifest_binding`): **PASS** (`nanoda_bin=4,747` @ 8 MiB, `con-ron=4,285`, `leanchecker-paranoid=PASS`).
+  ** `option_b_sandbox::tests` (`--ignored --test-threads=1`): **`19/19` PASS** (including live `axiom propext : False` kill test).
+* **TCB Hygiene (`./scripts/check-tcb-hygiene.sh`):** **10/10 PASS** (`0` `.olean` files, `AGENTS.md` `13,743 <= 22,000` bytes, `prod_loc=69818 <= ceiling=69818`, `total_loc=103571` across 23 files).
+* **Spec Dossiers & Red-Team Gates:** `freeze-mcp-json-gatekeeper-dossier.mjs --check-only` PASS (`1,567` cases, **`25/25` `100%` mutants killed**); `spec-breaker.mjs --self-test --json` PASS (`9/9` adversarial cases, `10/10` committed dossiers audited).
+* **Verus + Vermilion Core:** `./scripts/verify-verus.sh` PASS (**`400 verified, 0 errors`, `64/64` obligations**); `./scripts/verify-vermilion-core.sh` PASS (**`extent_math` `135/135` `100.0%`**, **`elf64_loader` `238/238` `100.0%`**, **`interval_math` `270/308` `87.7%`**, total **`643/681` `94.4%`**, **`52/57` fns / `508` audited obs**, `z3_used_for_lean_verified_obligations=false`).
+
+== 3. Honest Remaining Boundaries & Upstream Friction Audit
+
+* **Vermilion Z3 Elimination (`2/3` core modules at 100%, `643/681` = `94.4%`):** `extent_math.rs` (`135/135`) and `elf64_loader.rs` (`238/238`) are now **100.0% zero-Z3 verified in Lean 4**; only `38/681` obligations remain in `interval_math.rs` (`ensure_ranges_disjoint` typeclass evidence + 4 merge/canonicalization functions) plus the 6 remaining `noble-pcc-core` OS/PVH modules (`sip_loader`, `linear_ring`, `mesh_proto`, `cap_arena`, `ca_fs`, `pvh_pt_audit`). Pinned Verus (`400/400`) remains mandatory in CI until 100% of `noble-pcc-core` clears `#vrml_audit`.
+* **Further TCB Slimming:** `crates/noble-pcc/src/` is down **`-37.76%`** (`112,171 -> 69,818` prod LOC) with a clean public `certify_option_b` façade. Next slimming targets are retiring legacy non-Option-B proof families inside `release/check.rs` and `bridge_audit.rs` as remaining kernels migrate onto Option B.
+* **Upstream Friction:** `brittonr/vermilion`: omega `splitDisjunctions` blowup on `P -> Q`/bitwise `Or` hyps, symbolic `usizeMod` `emod`/`ediv`, `ite`/`dite` accessor collapse, loop-step/`Iff`/struct-proj quantifier saturation, and defensive `normalizeImpFalse`/`collapseInRangeEmods` guards -> fixed upstream in `brittonr/vermilion` commits `16fae281386e274858248e39bce457030c41f5c4` and `f95fe41` (with `c293..c300` differential parity tests; local `main`, not pushed).

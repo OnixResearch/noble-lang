@@ -37,6 +37,7 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/src/release/ \
   crates/noble-pcc/src/release/spec_manifest.rs \
   crates/noble-pcc/tests/mlkem1024_option_b_proof.rs \
+  crates/noble-pcc/tests/mldsa87_option_b_proof.rs \
   crates/noble-pcc/tests/option_b_facade.rs \
   crates/noble-pcc-core/src/ \
   crates/noble-ssa/src/block_params.rs \
@@ -150,6 +151,7 @@ required_files = [
     "verification/gpu-lower/proofs/NobleRfc8439LoopByteProof.lean",
     "verification/gpu-lower/proofs/NobleRfc8439FullAlgByteProof.lean",
     "verification/gpu-lower/proofs/NobleMlKem1024FullByteProof.lean",
+    "verification/gpu-lower/proofs/NobleMlDsa87FullByteProof.lean",
     "verification/gpu-lower/proofs/X86_64RegAllocSuperoptSem.lean",
 ]
 hits = []
