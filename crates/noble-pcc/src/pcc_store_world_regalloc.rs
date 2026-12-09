@@ -28,14 +28,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -59,9 +55,10 @@ use noble_ssa::pcc_ssa::{hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_elf::{
     apply_scrubbed_lean_env_with_paths, extract_elf_dynamic_symbol_text_loader_view_only,
-    resolve_and_verify_independent_kernel_tools, LeanTrustOptions, MAX_PCC_LINKED_TEXT_BYTES,
+    is_pure_kernel_axiom, materialize_readonly_source_snapshot,
+    run_command_with_timeout as run_cmd_timeout, run_shared_dual_kernel_recheck, set_mode_checked,
+    LeanSandbox, LeanTrustOptions, SharedDualKernelParams, MAX_PCC_LINKED_TEXT_BYTES,
 };
-use crate::pcc_linked::validate_leanchecker_paranoid_output;
 use crate::pcc_store_world::{
     compute_store_world_contract_core_digest, read_and_hash_store_world_semantics_snapshot,
     validate_callee_store_pin, verify_and_read_sw_callee_olean_binding_with_trust,
@@ -141,7 +138,6 @@ const ALLOCATABLE_REG_NAMES: &[&str] = &[
 /// Callee-saved subset of `ALLOCATABLE_REG_NAMES`.
 const CALLEE_SAVED_ALLOC_REGS: &[&str] = &["rbx", "r12", "r13", "r14", "r15"];
 
-static REGALLOC_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
 // Strictly Data-Only Allocation Map Input Types (ZERO `..` Wildcards!)
@@ -1065,6 +1061,85 @@ fn lower_stmt_for_validator(
     }
 }
 
+fn validate_callee_saved_pushed(
+    callee_saved_pushed: &[String],
+) -> Result<(Vec<LeanGpr>, BTreeSet<LeanGpr>), PccElfError> {
+    let mut saved_callee_regs = Vec::with_capacity(callee_saved_pushed.len());
+    let mut saved_set = BTreeSet::new();
+    for reg_name in callee_saved_pushed {
+        if !CALLEE_SAVED_ALLOC_REGS.contains(&reg_name.as_str()) {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                format!("invalid register `{reg_name}` in callee_saved_pushed"),
+            ));
+        }
+        let gpr = LeanGpr::parse_allocatable(reg_name).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                format!("unknown register `{reg_name}` in callee_saved_pushed"),
+            )
+        })?;
+        if !saved_set.insert(gpr) {
+            return Err(PccElfError::new(
+                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+                format!("duplicate register `{reg_name}` in callee_saved_pushed"),
+            ));
+        }
+        saved_callee_regs.push(gpr);
+    }
+    Ok((saved_callee_regs, saved_set))
+}
+
+fn validate_const_folded_slot(
+    idx: usize,
+    arg_count: usize,
+    value: u64,
+    audit: &SlotAccessAudit,
+    map_label: &str,
+) -> Result<(), PccElfError> {
+    if idx < arg_count {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!("entry argument slot {idx} cannot be const-folded"),
+        ));
+    }
+    if audit.writes[idx] != 1
+        || audit.written_in_cf[idx]
+        || audit.read_before_const_def[idx]
+        || audit.top_level_const[idx] != Some(value)
+    {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "{map_label} claims slot {idx} is Const({value}), contradicting `.nssa` source audit"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_alloc_slot_gpr(
+    idx: usize,
+    reg: &str,
+    saved_set: &BTreeSet<LeanGpr>,
+) -> Result<LeanGpr, PccElfError> {
+    let gpr = LeanGpr::parse_allocatable(reg).ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!("slot {idx} assigned non-allocatable register `{reg}`"),
+        )
+    })?;
+    if gpr.is_callee_saved() && !saved_set.contains(&gpr) {
+        return Err(PccElfError::new(
+            "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
+            format!(
+                "slot {idx} uses callee-saved register `{reg}` missing from callee_saved_pushed"
+            ),
+        ));
+    }
+    Ok(gpr)
+}
+
 pub(crate) fn validate_and_build_consumer_plan_and_prog(
     prog: &StoreWorldSsaProgram,
     alloc_map: &RegallocAllocMapInput,
@@ -1160,29 +1235,7 @@ pub(crate) fn validate_and_build_consumer_plan_and_prog(
     }
 
     // Validate `callee_saved_pushed` (all unique allocatable callee-saved registers).
-    let mut saved_callee_regs = Vec::with_capacity(callee_saved_pushed.len());
-    let mut saved_set = BTreeSet::new();
-    for reg_name in callee_saved_pushed {
-        if !CALLEE_SAVED_ALLOC_REGS.contains(&reg_name.as_str()) {
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("invalid register `{reg_name}` in callee_saved_pushed"),
-            ));
-        }
-        let gpr = LeanGpr::parse_allocatable(reg_name).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("unknown register `{reg_name}` in callee_saved_pushed"),
-            )
-        })?;
-        if !saved_set.insert(gpr) {
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("duplicate register `{reg_name}` in callee_saved_pushed"),
-            ));
-        }
-        saved_callee_regs.push(gpr);
-    }
+    let (saved_callee_regs, saved_set) = validate_callee_saved_pushed(callee_saved_pushed)?;
 
     let frame_stack_bytes = if frame_bytes > 0 {
         frame_bytes.saturating_add(8)
@@ -1223,20 +1276,7 @@ pub(crate) fn validate_and_build_consumer_plan_and_prog(
         }
         match location {
             RegallocAllocSlotLoc::Reg { reg } => {
-                let gpr = LeanGpr::parse_allocatable(reg).ok_or_else(|| {
-                    PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!("slot {idx} assigned non-allocatable register `{reg}`"),
-                    )
-                })?;
-                if gpr.is_callee_saved() && !saved_set.contains(&gpr) {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!(
-                            "slot {idx} uses callee-saved register `{reg}` missing from callee_saved_pushed"
-                        ),
-                    ));
-                }
+                let gpr = validate_alloc_slot_gpr(idx, reg, &saved_set)?;
                 let loc = LeanSlotLoc::Reg(gpr);
                 if !seen_locs.insert(loc) {
                     return Err(PccElfError::new(
@@ -1274,24 +1314,7 @@ pub(crate) fn validate_and_build_consumer_plan_and_prog(
                 count_spill += 1;
             }
             RegallocAllocSlotLoc::Const { value } => {
-                if idx < 4 {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!("entry argument slot {idx} cannot be const-folded"),
-                    ));
-                }
-                if audit.writes[idx] != 1
-                    || audit.written_in_cf[idx]
-                    || audit.read_before_const_def[idx]
-                    || audit.top_level_const[idx] != Some(*value)
-                {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!(
-                            "alloc-map claims slot {idx} is Const({value}), contradicting `.nssa` source audit"
-                        ),
-                    ));
-                }
+                validate_const_folded_slot(idx, 4, *value, &audit, "alloc-map")?;
                 resolutions.push(SlotResolution::Const(*value));
                 count_const += 1;
             }
@@ -2780,29 +2803,7 @@ pub(crate) fn validate_and_build_linked_regalloc_plan(
     check_linked_ram_only_effects(prog.body())?;
 
     // Validate `callee_saved_pushed` (all unique allocatable callee-saved registers).
-    let mut saved_callee_regs = Vec::with_capacity(callee_saved_pushed.len());
-    let mut saved_set = BTreeSet::new();
-    for reg_name in callee_saved_pushed {
-        if !CALLEE_SAVED_ALLOC_REGS.contains(&reg_name.as_str()) {
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("invalid register `{reg_name}` in callee_saved_pushed"),
-            ));
-        }
-        let gpr = LeanGpr::parse_allocatable(reg_name).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("unknown register `{reg_name}` in callee_saved_pushed"),
-            )
-        })?;
-        if !saved_set.insert(gpr) {
-            return Err(PccElfError::new(
-                "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                format!("duplicate register `{reg_name}` in callee_saved_pushed"),
-            ));
-        }
-        saved_callee_regs.push(gpr);
-    }
+    let (saved_callee_regs, saved_set) = validate_callee_saved_pushed(callee_saved_pushed)?;
 
     // Strict 16-byte pre-call RSP alignment invariant (System V AMD64 ABI + X86_64RegAllocLinkedSem).
     let expected_caller_stack_bytes = saved_callee_regs
@@ -2848,20 +2849,7 @@ pub(crate) fn validate_and_build_linked_regalloc_plan(
         }
         match location {
             RegallocLinkedSlotLocInput::Reg { reg } => {
-                let gpr = LeanGpr::parse_allocatable(reg).ok_or_else(|| {
-                    PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!("slot {idx} assigned non-allocatable register `{reg}`"),
-                    )
-                })?;
-                if gpr.is_callee_saved() && !saved_set.contains(&gpr) {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!(
-                            "slot {idx} uses callee-saved register `{reg}` missing from callee_saved_pushed"
-                        ),
-                    ));
-                }
+                let gpr = validate_alloc_slot_gpr(idx, reg, &saved_set)?;
                 slot_locs.push(LeanLinkedSlotLoc::Reg(gpr));
                 count_reg += 1;
             }
@@ -2885,24 +2873,7 @@ pub(crate) fn validate_and_build_linked_regalloc_plan(
                 count_spill += 1;
             }
             RegallocLinkedSlotLocInput::Const { value } => {
-                if idx < arg_count {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!("entry argument slot {idx} cannot be const-folded"),
-                    ));
-                }
-                if audit.writes[idx] != 1
-                    || audit.written_in_cf[idx]
-                    || audit.read_before_const_def[idx]
-                    || audit.top_level_const[idx] != Some(*value)
-                {
-                    return Err(PccElfError::new(
-                        "E_PCC_REGALLOC_ALLOC_MAP_INVALID",
-                        format!(
-                            "linked alloc-map claims slot {idx} is Const({value}), contradicting `.nssa` source audit"
-                        ),
-                    ));
-                }
+                validate_const_folded_slot(idx, arg_count, *value, &audit, "linked alloc-map")?;
                 slot_locs.push(LeanLinkedSlotLoc::Const(*value));
                 count_const += 1;
             }
@@ -4491,188 +4462,12 @@ pub(crate) fn render_regalloc_linked_pcc_lean_module(
     })
 }
 
-struct RegallocSandbox {
-    root: PathBuf,
-    cwd: PathBuf,
-    home: PathBuf,
-    tmp: PathBuf,
-    src_snapshot: PathBuf,
-    staged_base: PathBuf,
-    out_olean: PathBuf,
-}
-
-impl RegallocSandbox {
-    fn create() -> Result<Self, PccElfError> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = REGALLOC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "noble-pcc-regalloc-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        let cwd = root.join("cwd");
-        let home = root.join("home");
-        let tmp = root.join("tmp");
-        let src_snapshot = root.join("src_snapshot");
-        let staged_base = root.join("staged_base");
-        let out_olean = root.join("out_olean");
-        for dir in [
-            &root,
-            &cwd,
-            &home,
-            &tmp,
-            &src_snapshot,
-            &staged_base,
-            &out_olean,
-        ] {
-            let mut b = fs::DirBuilder::new();
-            b.recursive(true);
-            #[cfg(unix)]
-            b.mode(0o700);
-            b.create(dir).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!("failed creating regalloc sandbox dir `{}`: {e}", dir.display()),
-                )
-            })?;
-        }
-        Ok(Self {
-            root,
-            cwd,
-            home,
-            tmp,
-            src_snapshot,
-            staged_base,
-            out_olean,
-        })
-    }
-}
-
-impl Drop for RegallocSandbox {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let _ = fs::set_permissions(&self.src_snapshot, fs::Permissions::from_mode(0o700));
-            let _ = fs::set_permissions(&self.staged_base, fs::Permissions::from_mode(0o700));
-        }
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
 
 /// Strictly order `LEAN_PATH = [out_olean, staged_base]`. Raw `--olean-dir` NEVER enters `LEAN_PATH`.
 pub fn build_regalloc_lean_paths<'a>(out_olean: &'a Path, staged_base: &'a Path) -> [&'a Path; 2] {
     [out_olean, staged_base]
 }
 
-fn read_bounded_stream<R: std::io::Read>(reader: R, limit: usize) -> (String, bool) {
-    let mut buf = Vec::new();
-    let mut limited = reader.take((limit as u64).saturating_add(1));
-    let _ = limited.read_to_end(&mut buf);
-    let truncated = buf.len() > limit;
-    if truncated {
-        buf.truncate(limit);
-    }
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
-}
-
-struct CmdRunOutput {
-    success: bool,
-    exit_code: Option<i32>,
-    stdout: String,
-    stderr: String,
-    elapsed_ms: u64,
-}
-
-fn run_cmd_timeout(
-    cmd: Command,
-    timeout_ms: u64,
-    label: &str,
-) -> Result<CmdRunOutput, PccElfError> {
-    run_cmd_timeout_capped(cmd, timeout_ms, label, MAX_REGALLOC_SUBPROCESS_OUTPUT_BYTES)
-}
-
-fn run_cmd_timeout_capped(
-    mut cmd: Command,
-    timeout_ms: u64,
-    label: &str,
-    max_output_bytes: usize,
-) -> Result<CmdRunOutput, PccElfError> {
-    let t0 = Instant::now();
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| {
-        PccElfError::new(
-            "E_PCC_SUBPROCESS_SPAWN",
-            format!("failed spawning {label}: {e}"),
-        )
-    })?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_thread = thread::spawn(move || {
-        stdout_pipe
-            .map(|p| read_bounded_stream(p, max_output_bytes))
-            .unwrap_or_else(|| (String::new(), false))
-    });
-    let stderr_thread = thread::spawn(move || {
-        stderr_pipe
-            .map(|p| read_bounded_stream(p, MAX_REGALLOC_SUBPROCESS_OUTPUT_BYTES))
-            .unwrap_or_else(|| (String::new(), false))
-    });
-
-    let deadline = Duration::from_millis(timeout_ms);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if t0.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
-                    return Err(PccElfError::new(
-                        "E_PCC_TIMEOUT",
-                        format!("{label} exceeded timeout ({timeout_ms} ms)"),
-                    ));
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
-                return Err(PccElfError::new(
-                    "E_PCC_SUBPROCESS_WAIT",
-                    format!("failed waiting on {label}: {e}"),
-                ));
-            }
-        }
-    };
-    let (stdout, stdout_trunc) = stdout_thread.join().unwrap_or_else(|_| (String::new(), false));
-    let (stderr, stderr_trunc) = stderr_thread.join().unwrap_or_else(|_| (String::new(), false));
-    if stdout_trunc || stderr_trunc {
-        return Err(PccElfError::new(
-            "E_PCC_SUBPROCESS_OUTPUT_OVERFLOW",
-            format!(
-                "{label} exceeded {MAX_REGALLOC_SUBPROCESS_OUTPUT_BYTES}-byte output cap"
-            ),
-        ));
-    }
-    Ok(CmdRunOutput {
-        success: status.success(),
-        exit_code: status.code(),
-        stdout,
-        stderr,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-    })
-}
-
-fn is_pure_kernel_axiom(ax: &str) -> bool {
-    matches!(ax, "propext" | "Classical.choice" | "Quot.sound")
-}
 
 fn parse_and_audit_theorem_axioms(
     stdout: &str,
@@ -4742,145 +4537,6 @@ fn parse_and_audit_theorem_axioms(
     ))
 }
 
-fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
-    for line in stdout.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("Checked ") {
-            if let Some(num_str) = rest.strip_suffix(" declarations with no errors") {
-                if let Ok(n) = num_str.trim().parse::<usize>() {
-                    if n > 0 {
-                        return Some(n);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn inspect_regalloc_export_closure(
-    export_path: &Path,
-    required_theorems: &[&str],
-) -> Result<(String, usize, String, Vec<String>), PccElfError> {
-    let raw_bytes = fs::read(export_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!("failed reading leanexport output: {e}"),
-        )
-    })?;
-    if raw_bytes.is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            "leanexport produced an empty file",
-        ));
-    }
-    let exported_bytes = raw_bytes.len();
-    let export_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
-    let mut names: BTreeMap<u64, String> = BTreeMap::from([(0u64, String::new())]);
-    let mut found_theorems: BTreeSet<String> = BTreeSet::new();
-    let mut axioms: BTreeSet<String> = BTreeSet::new();
-    let mut format_version: Option<String> = None;
-
-    for (line_idx, line_res) in BufReader::new(raw_bytes.as_slice()).lines().enumerate() {
-        let line = line_res.map_err(|e| {
-            PccElfError::new(
-                "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                format!("NDJSON read error line {}: {e}", line_idx + 1),
-            )
-        })?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let item: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                format!("malformed NDJSON line {}: {e}", line_idx + 1),
-            )
-        })?;
-        if let Some(ver) = item
-            .get("meta")
-            .and_then(|m| m.get("format"))
-            .and_then(|f| f.get("version"))
-            .and_then(|v| v.as_str())
-        {
-            format_version = Some(ver.to_string());
-        }
-        if let Some(index) = item.get("in").and_then(|v| v.as_u64()) {
-            if let Some(part) = item.get("str").or_else(|| item.get("num")) {
-                if let Some(pre_id) = part.get("pre").and_then(|v| v.as_u64()) {
-                    if let Some(prefix) = names.get(&pre_id) {
-                        if let Some(tail) = part
-                            .get("str")
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
-                            .or_else(|| {
-                                part.get("i").and_then(|v| v.as_u64()).map(|n| n.to_string())
-                            })
-                        {
-                            let full = if prefix.is_empty() {
-                                tail
-                            } else {
-                                format!("{prefix}.{tail}")
-                            };
-                            names.insert(index, full);
-                        }
-                    }
-                }
-            }
-        }
-        for kind in ["axiom", "thm"] {
-            if let Some(id) = item
-                .get(kind)
-                .and_then(|o| o.get("name"))
-                .and_then(|v| v.as_u64())
-            {
-                if let Some(name) = names.get(&id) {
-                    if kind == "axiom" {
-                        axioms.insert(name.clone());
-                    } else {
-                        found_theorems.insert(name.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    let format_version = format_version.ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            "leanexport NDJSON missing meta.format.version",
-        )
-    })?;
-    for req in required_theorems {
-        if !found_theorems.contains(*req) {
-            return Err(PccElfError::new(
-                "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                format!("export closure omits required theorem `{req}`"),
-            ));
-        }
-    }
-    let forbidden: Vec<String> = axioms
-        .iter()
-        .filter(|a| !is_pure_kernel_axiom(a))
-        .cloned()
-        .collect();
-    if !forbidden.is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_FORBIDDEN_AXIOM",
-            format!(
-                "export closure declares forbidden axiom(s): [{}]",
-                forbidden.join(", ")
-            ),
-        ));
-    }
-    let ordered: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
-        .iter()
-        .filter(|a| axioms.contains(**a))
-        .map(|a| (*a).to_string())
-        .collect();
-    Ok((format_version, exported_bytes, export_blake3, ordered))
-}
 
 /// Diagnostic-only staging helper for non-release/single-kernel regalloc runs.
 ///
@@ -4891,361 +4547,23 @@ fn inspect_regalloc_export_closure(
 /// Even on diagnostic runs, this helper:
 /// - **NEVER** reuses an unauthenticated `.olean` on file-existence alone (`E_RELEASE_BASE_UNAUTHENTICATED`
 ///   / `E_RELEASE_BASE_TAMPERED`),
-/// - **NEVER** puts caller-supplied raw `olean_dir` on `LEAN_PATH`.
-fn prepare_staged_regalloc_base_olean(
-    sem_bytes: &[u8],
-    lean_bin: &Path,
-    olean_dir: Option<&Path>,
-    sandbox: &RegallocSandbox,
-    timeout_ms: u64,
-    trust: &LeanTrustOptions,
-) -> Result<(), PccElfError> {
-    let src_copy = sandbox.src_snapshot.join("X86_64RegAllocSem.lean");
-    fs::write(&src_copy, sem_bytes).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed writing X86_64RegAllocSem.lean snapshot: {e}"),
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(&src_copy, fs::Permissions::from_mode(0o400)).map_err(|e| {
-            PccElfError::new("E_PCC_TEMP_IO", format!("failed locking src snapshot file: {e}"))
-        })?;
-        fs::set_permissions(&sandbox.src_snapshot, fs::Permissions::from_mode(0o500)).map_err(
-            |e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!("failed locking src snapshot dir: {e}"),
-                )
-            },
-        )?;
-    }
-
-    let stage_bytes = |bytes: &[u8]| -> Result<(), PccElfError> {
-        let staged_dst = sandbox.staged_base.join("X86_64RegAllocSem.olean");
-        fs::write(&staged_dst, bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed staging X86_64RegAllocSem.olean: {e}"),
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            fs::set_permissions(&staged_dst, fs::Permissions::from_mode(0o400)).map_err(|e| {
-                PccElfError::new("E_PCC_TEMP_IO", format!("failed locking staged olean: {e}"))
-            })?;
-            fs::set_permissions(&sandbox.staged_base, fs::Permissions::from_mode(0o500)).map_err(
-                |e| {
-                    PccElfError::new(
-                        "E_PCC_TEMP_IO",
-                        format!("failed locking staged_base dir: {e}"),
-                    )
-                },
-            )?;
-        }
-        Ok(())
-    };
-
-    if let Some(dir) = olean_dir {
-        let candidate = dir.join("X86_64RegAllocSem.olean");
-        if candidate.exists() {
-            let expected_pin = trust
-                .expected_olean_blake3
-                .get("X86_64RegAllocSem")
-                .or_else(|| trust.expected_olean_blake3.get("X86_64RegAllocSem.olean"))
-                .ok_or_else(|| {
-                    PccElfError::new(
-                        "E_RELEASE_BASE_UNAUTHENTICATED",
-                        "refusing unauthenticated cached `X86_64RegAllocSem.olean` without an explicit BLAKE3 pin",
-                    )
-                })?;
-            let cached_bytes = fs::read(&candidate).map_err(|e| {
-                PccElfError::new(
-                    "E_RELEASE_BASE_UNAUTHENTICATED",
-                    format!("failed reading cached `{}`: {e}", candidate.display()),
-                )
-            })?;
-            let actual_hex = blake3::hash(&cached_bytes).to_hex().to_string();
-            if !actual_hex.eq_ignore_ascii_case(expected_pin.trim()) {
-                return Err(PccElfError::new(
-                    "E_RELEASE_BASE_TAMPERED",
-                    format!(
-                        "cached `X86_64RegAllocSem.olean` BLAKE3 `{actual_hex}` disagrees with expected pin `{}`",
-                        expected_pin.trim()
-                    ),
-                ));
-            }
-            return stage_bytes(&cached_bytes);
-        }
-    }
-
-    let tmp_olean = sandbox.root.join("X86_64RegAllocSem.olean.tmp");
-    let mut cmd = Command::new(lean_bin);
-    cmd.arg("-R")
-        .arg(&sandbox.src_snapshot)
-        .arg("-o")
-        .arg(&tmp_olean)
-        .arg(&src_copy);
-    // Strict isolation: EMPTY `LEAN_PATH` during cold base compilation (never raw `--olean-dir`!).
-    apply_scrubbed_lean_env_with_paths(
-        &mut cmd,
-        lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        &[],
-    );
-    let out = run_cmd_timeout(cmd, timeout_ms.max(180_000), "lean (X86_64RegAllocSem)")?;
-    if !out.success || out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_BASE_BUILD_FAILED",
-            format!(
-                "failed building X86_64RegAllocSem.olean (exit {:?})",
-                out.exit_code
-            ),
-        )
-        .with_lean_details(
-            out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", out.stdout, out.stderr)),
-        ));
-    }
-    let built_bytes = fs::read(&tmp_olean).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed reading freshly built X86_64RegAllocSem.olean: {e}"),
-        )
-    })?;
-    if let Some(expected_hex) = trust
-        .expected_olean_blake3
-        .get("X86_64RegAllocSem")
-        .or_else(|| trust.expected_olean_blake3.get("X86_64RegAllocSem.olean"))
-    {
-        let actual_hex = blake3::hash(&built_bytes).to_hex().to_string();
-        if !actual_hex.eq_ignore_ascii_case(expected_hex.trim()) {
-            return Err(PccElfError::new(
-                "E_RELEASE_BASE_TAMPERED",
-                format!(
-                    "cold-compiled X86_64RegAllocSem.olean BLAKE3 ({actual_hex}) disagrees with explicit pin ({})",
-                    expected_hex.trim()
-                ),
-            ));
-        }
-    }
-    stage_bytes(&built_bytes)
-}
-
-fn run_regalloc_independent_kernel(
-    lean_bin: &Path,
-    olean_paths: &[&Path],
-    mod_name: &str,
-    required_theorems: &[&str],
-    sandbox: &RegallocSandbox,
-    timeout_ms: u64,
-    trust: &LeanTrustOptions,
-) -> Result<RegallocIndependentKernelReport, PccElfError> {
-    let ind_tools = resolve_and_verify_independent_kernel_tools(lean_bin, trust)?;
-    let export_path = sandbox.root.join(format!("{mod_name}.export.ndjson"));
-
-    // 1. `leanexport`
-    let mut exp_cmd = Command::new(&ind_tools.leanexport_bin);
-    exp_cmd.arg(mod_name).arg("--");
-    for req in required_theorems {
-        exp_cmd.arg(req);
-    }
-    apply_scrubbed_lean_env_with_paths(
-        &mut exp_cmd,
-        lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        olean_paths,
-    );
-    let exp_out = run_cmd_timeout_capped(
-        exp_cmd,
-        timeout_ms,
-        "leanexport",
-        MAX_REGALLOC_LEANEXPORT_OUTPUT_BYTES,
-    )?;
-    if !exp_out.success || exp_out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!("leanexport failed (exit {:?})", exp_out.exit_code),
-        )
-        .with_lean_details(
-            exp_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", exp_out.stdout, exp_out.stderr)),
-        ));
-    }
-    fs::write(&export_path, exp_out.stdout.as_bytes()).map_err(|e| {
-        PccElfError::new("E_PCC_TEMP_IO", format!("failed writing export file: {e}"))
-    })?;
-
-    let (format_version, exported_bytes, export_blake3, axioms) =
-        inspect_regalloc_export_closure(&export_path, required_theorems)?;
-
-    // 2. `nanoda_bin` (strict 8 MiB stack)
-    let cfg_path = sandbox.root.join("nanoda_8mb.json");
-    let cfg = serde_json::json!({
-        "export_file_path": export_path.display().to_string(),
-        "use_stdin": false,
-        "num_threads": 1,
-        "stack_size_bytes": REGALLOC_NANODA_STACK_BYTES,
-        "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
-        "unpermitted_axiom_hard_error": true,
-        "unsafe_permit_all_axioms": false,
-        "nat_extension": true,
-        "string_extension": true,
-        "print_success_message": true,
-        "pp_to_stdout": true
-    });
-    fs::write(
-        &cfg_path,
-        serde_json::to_vec_pretty(&cfg).unwrap_or_default(),
-    )
-    .map_err(|e| PccElfError::new("E_PCC_TEMP_IO", format!("failed writing nanoda cfg: {e}")))?;
-
-    let mut nan_cmd = Command::new(&ind_tools.nanoda_bin);
-    nan_cmd.arg(&cfg_path);
-    apply_scrubbed_lean_env_with_paths(
-        &mut nan_cmd,
-        lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        &[],
-    );
-    let nan_out = run_cmd_timeout(nan_cmd, timeout_ms, "nanoda_bin (8 MiB stack)")?;
-    if !nan_out.success || nan_out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!(
-                "nanoda_bin (8 MiB stack) rejected export (exit {:?})",
-                nan_out.exit_code
-            ),
-        )
-        .with_lean_details(
-            nan_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", nan_out.stdout, nan_out.stderr)),
-        ));
-    }
-    let Some(checked) = parse_nanoda_checked_count(&nan_out.stdout) else {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            "nanoda_bin exited 0 without `Checked N declarations with no errors` sentinel",
-        ));
-    };
-
-    // 3. `leanchecker-paranoid --fresh --verbose <mod_name>`
-    let paranoid_timeout_ms = timeout_ms.max(DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS);
-    let mut lc_cmd = Command::new(&ind_tools.leanchecker_paranoid_bin);
-    lc_cmd.args(["--fresh", "--verbose", mod_name]);
-    apply_scrubbed_lean_env_with_paths(
-        &mut lc_cmd,
-        lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        olean_paths,
-    );
-    let lc_out = run_cmd_timeout(lc_cmd, paranoid_timeout_ms, "leanchecker-paranoid --fresh")?;
-    if !lc_out.success || lc_out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!(
-                "leanchecker-paranoid --fresh rejected `{mod_name}` (exit {:?})",
-                lc_out.exit_code
-            ),
-        )
-        .with_lean_details(
-            lc_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", lc_out.stdout, lc_out.stderr)),
-        ));
-    }
-    if let Err(reason) =
-        validate_leanchecker_paranoid_output(mod_name, &lc_out.stdout, &lc_out.stderr)
-    {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!(
-                "leanchecker-paranoid --fresh sentinel check failed for `{mod_name}`: {reason}"
-            ),
-        )
-        .with_lean_details(
-            lc_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", lc_out.stdout, lc_out.stderr)),
-        ));
-    }
-
-    Ok(RegallocIndependentKernelReport {
-        nanoda_passed: true,
-        nanoda_ms: nan_out.elapsed_ms,
-        nanoda_declarations_checked: checked,
-        nanoda_stack_size_bytes: REGALLOC_NANODA_STACK_BYTES,
-        con_ron_passed: None,
-        con_ron_ms: None,
-        con_ron_declarations_checked: None,
-        con_ron_sha256: None,
-        leanexport_ms: exp_out.elapsed_ms,
-        exported_bytes,
-        export_blake3,
-        export_format_version: format_version,
-        axioms,
-        leanexport_sha256: ind_tools.leanexport_sha256,
-        nanoda_sha256: ind_tools.nanoda_sha256,
-        leanchecker_paranoid_passed: true,
-        leanchecker_paranoid_ms: lc_out.elapsed_ms,
-        leanchecker_paranoid_sha256: ind_tools.leanchecker_paranoid_sha256,
-    })
-}
-
-fn prepare_staged_regalloc_linked_base_oleans(
+fn prepare_staged_regalloc_closure_oleans(
+    modules: &[&str],
     source_snapshot: &BTreeMap<String, Vec<u8>>,
     lean_bin: &Path,
     olean_dir: Option<&Path>,
-    sandbox: &RegallocSandbox,
+    sandbox: &LeanSandbox,
     timeout_ms: u64,
     trust: &LeanTrustOptions,
 ) -> Result<(), PccElfError> {
-    for &mod_name in REGALLOC_LINKED_LEAN_MODULES {
-        let bytes = source_snapshot.get(mod_name).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_PROOF_LIB_MISSING",
-                format!("missing `{mod_name}.lean` in regalloc-linked snapshot"),
-            )
-        })?;
-        let src_copy = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
-        fs::write(&src_copy, bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed writing `{mod_name}.lean` snapshot: {e}"),
-            )
-        })?;
-        #[cfg(unix)]
-        fs::set_permissions(&src_copy, fs::Permissions::from_mode(0o400)).map_err(|e| {
-            PccElfError::new("E_PCC_TEMP_IO", format!("failed locking src snapshot: {e}"))
-        })?;
-    }
-    #[cfg(unix)]
-    fs::set_permissions(&sandbox.src_snapshot, fs::Permissions::from_mode(0o500)).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed locking src_snapshot dir: {e}"),
-        )
-    })?;
+    materialize_readonly_source_snapshot(modules, source_snapshot, &sandbox.src_snapshot)?;
 
-    // Check if ALL 12 modules can be admitted from `olean_dir` via explicit CLI pins.
     if let Some(dir) = olean_dir {
-        let all_present = REGALLOC_LINKED_LEAN_MODULES
+        let all_present = modules
             .iter()
             .all(|m| dir.join(format!("{m}.olean")).exists());
         if all_present {
-            for &mod_name in REGALLOC_LINKED_LEAN_MODULES {
+            for &mod_name in modules {
                 let expected_pin = trust
                     .expected_olean_blake3
                     .get(mod_name)
@@ -5282,31 +4600,14 @@ fn prepare_staged_regalloc_linked_base_oleans(
                         format!("failed staging `{mod_name}.olean`: {e}"),
                     )
                 })?;
-                #[cfg(unix)]
-                fs::set_permissions(&staged_dst, fs::Permissions::from_mode(0o400)).map_err(
-                    |e| {
-                        PccElfError::new(
-                            "E_PCC_TEMP_IO",
-                            format!("failed locking staged olean: {e}"),
-                        )
-                    },
-                )?;
+                set_mode_checked(&staged_dst, 0o400)?;
             }
-            #[cfg(unix)]
-            fs::set_permissions(&sandbox.staged_base, fs::Permissions::from_mode(0o500)).map_err(
-                |e| {
-                    PccElfError::new(
-                        "E_PCC_TEMP_IO",
-                        format!("failed locking staged_base dir: {e}"),
-                    )
-                },
-            )?;
+            set_mode_checked(&sandbox.staged_base, 0o500)?;
             return Ok(());
         }
     }
 
-    // Cold-build all 12 topological modules strictly inside `sandbox.staged_base`.
-    for &mod_name in REGALLOC_LINKED_LEAN_MODULES {
+    for &mod_name in modules {
         let src_copy = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
         let dst_olean = sandbox.staged_base.join(format!("{mod_name}.olean"));
         let mut cmd = Command::new(lean_bin);
@@ -5316,19 +4617,20 @@ fn prepare_staged_regalloc_linked_base_oleans(
             .arg(&dst_olean)
             .arg(&src_copy);
         let build_paths = [sandbox.staged_base.as_path()];
+        let lean_paths: &[&Path] = if modules.len() == 1 {
+            &[]
+        } else {
+            &build_paths
+        };
         apply_scrubbed_lean_env_with_paths(
             &mut cmd,
             lean_bin,
             &sandbox.cwd,
             &sandbox.home,
             &sandbox.tmp,
-            &build_paths,
+            lean_paths,
         );
-        let out = run_cmd_timeout(
-            cmd,
-            timeout_ms.max(180_000),
-            &format!("lean ({mod_name})"),
-        )?;
+        let out = run_cmd_timeout(cmd, timeout_ms.max(180_000), &format!("lean ({mod_name})"))?;
         if !out.success || out.exit_code != Some(0) {
             return Err(PccElfError::new(
                 "E_PCC_BASE_BUILD_FAILED",
@@ -5340,19 +4642,116 @@ fn prepare_staged_regalloc_linked_base_oleans(
                 Some(format!("{}\n{}", out.stdout, out.stderr)),
             ));
         }
-        #[cfg(unix)]
-        fs::set_permissions(&dst_olean, fs::Permissions::from_mode(0o400)).map_err(|e| {
-            PccElfError::new("E_PCC_TEMP_IO", format!("failed locking built olean: {e}"))
-        })?;
+        if let Some(expected_hex) = trust
+            .expected_olean_blake3
+            .get(mod_name)
+            .or_else(|| trust.expected_olean_blake3.get(&format!("{mod_name}.olean")))
+        {
+            let built_bytes = fs::read(&dst_olean).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed reading freshly built {mod_name}.olean: {e}"),
+                )
+            })?;
+            let actual_hex = blake3::hash(&built_bytes).to_hex().to_string();
+            if !actual_hex.eq_ignore_ascii_case(expected_hex.trim()) {
+                return Err(PccElfError::new(
+                    "E_RELEASE_BASE_TAMPERED",
+                    format!(
+                        "cold-compiled {mod_name}.olean BLAKE3 ({actual_hex}) disagrees with explicit pin ({})",
+                        expected_hex.trim()
+                    ),
+                ));
+            }
+        }
+        set_mode_checked(&dst_olean, 0o400)?;
     }
-    #[cfg(unix)]
-    fs::set_permissions(&sandbox.staged_base, fs::Permissions::from_mode(0o500)).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed locking staged_base dir: {e}"),
-        )
-    })?;
+    set_mode_checked(&sandbox.staged_base, 0o500)?;
     Ok(())
+}
+
+/// - **NEVER** puts caller-supplied raw `olean_dir` on `LEAN_PATH`.
+fn prepare_staged_regalloc_base_olean(
+    sem_bytes: &[u8],
+    lean_bin: &Path,
+    olean_dir: Option<&Path>,
+    sandbox: &LeanSandbox,
+    timeout_ms: u64,
+    trust: &LeanTrustOptions,
+) -> Result<(), PccElfError> {
+    let mut snapshot = BTreeMap::new();
+    snapshot.insert("X86_64RegAllocSem".to_string(), sem_bytes.to_vec());
+    prepare_staged_regalloc_closure_oleans(
+        &["X86_64RegAllocSem"],
+        &snapshot,
+        lean_bin,
+        olean_dir,
+        sandbox,
+        timeout_ms,
+        trust,
+    )
+}
+
+fn run_regalloc_independent_kernel(
+    lean_bin: &Path,
+    olean_paths: &[&Path],
+    mod_name: &str,
+    required_theorems: &[&str],
+    sandbox: &LeanSandbox,
+    timeout_ms: u64,
+    trust: &LeanTrustOptions,
+) -> Result<RegallocIndependentKernelReport, PccElfError> {
+    let out = run_shared_dual_kernel_recheck(&SharedDualKernelParams {
+        lean_bin,
+        olean_paths,
+        mod_name,
+        required_theorems,
+        sandbox,
+        timeout_ms,
+        paranoid_timeout_ms: timeout_ms.max(DEFAULT_REGALLOC_INDEPENDENT_KERNEL_TIMEOUT_MS),
+        run_paranoid: true,
+        leanexport_max_bytes: Some(MAX_REGALLOC_LEANEXPORT_OUTPUT_BYTES),
+        trust,
+    })?;
+    Ok(RegallocIndependentKernelReport {
+        nanoda_passed: true,
+        nanoda_ms: out.nanoda_ms,
+        nanoda_declarations_checked: out.nanoda_declarations_checked,
+        nanoda_stack_size_bytes: out.nanoda_stack_size_bytes,
+        con_ron_passed: None,
+        con_ron_ms: None,
+        con_ron_declarations_checked: None,
+        con_ron_sha256: None,
+        leanexport_ms: out.leanexport_ms,
+        exported_bytes: out.exported_bytes,
+        export_blake3: out.export_blake3,
+        export_format_version: out.export_format_version,
+        axioms: out.axioms,
+        leanexport_sha256: out.leanexport_sha256,
+        nanoda_sha256: out.nanoda_sha256,
+        leanchecker_paranoid_passed: out.leanchecker_paranoid_passed,
+        leanchecker_paranoid_ms: out.leanchecker_paranoid_ms,
+        leanchecker_paranoid_sha256: out.leanchecker_paranoid_sha256,
+    })
+}
+
+fn prepare_staged_regalloc_linked_base_oleans(
+    source_snapshot: &BTreeMap<String, Vec<u8>>,
+    lean_bin: &Path,
+    olean_dir: Option<&Path>,
+    sandbox: &LeanSandbox,
+    timeout_ms: u64,
+    trust: &LeanTrustOptions,
+) -> Result<(), PccElfError> {
+    prepare_staged_regalloc_closure_oleans(
+        REGALLOC_LINKED_LEAN_MODULES,
+        source_snapshot,
+        lean_bin,
+        olean_dir,
+        sandbox,
+        timeout_ms,
+        trust,
+    )
 }
 
 /// Compute honest `trust_model` label: ANY explicit tool/shared-library hash override or
@@ -5411,6 +4810,173 @@ pub fn run_verify_store_world_regalloc_pcc_with_release_receipt(
     args: &VerifyStoreWorldRegallocPccArgs,
 ) -> Result<(VerifyStoreWorldRegallocPccReceipt, Option<ReleaseReceipt>), PccElfError> {
     run_verify_store_world_regalloc_pcc_with_role_policy(args, &SwImportRolePolicy::new())
+}
+
+impl RegallocIndependentKernelReport {
+    fn from_release_evidence(evidence: &crate::release::check::ReleaseEvidence) -> Self {
+        Self {
+            nanoda_passed: true,
+            nanoda_ms: evidence.nanoda_ms(),
+            nanoda_declarations_checked: evidence.nanoda_declarations_checked(),
+            nanoda_stack_size_bytes: evidence.nanoda_stack_size_bytes(),
+            con_ron_passed: Some(evidence.con_ron_passed()),
+            con_ron_ms: Some(evidence.con_ron_ms()),
+            con_ron_declarations_checked: Some(evidence.con_ron_declarations_checked()),
+            con_ron_sha256: Some(evidence.con_ron_sha256().to_string()),
+            leanexport_ms: evidence.leanexport_ms(),
+            exported_bytes: evidence.exported_bytes(),
+            export_blake3: evidence.export_blake3_hex(),
+            export_format_version: evidence.export_format_version().to_string(),
+            axioms: evidence.axioms().to_vec(),
+            leanexport_sha256: evidence.leanexport_sha256().to_string(),
+            nanoda_sha256: evidence.nanoda_sha256().to_string(),
+            leanchecker_paranoid_passed: true,
+            leanchecker_paranoid_ms: evidence.leanchecker_paranoid_ms(),
+            leanchecker_paranoid_sha256: evidence.leanchecker_paranoid_sha256().to_string(),
+        }
+    }
+}
+
+fn resolve_diagnostic_lean_bin(custody_mode: &CustodyMode) -> (PathBuf, String) {
+    match custody_mode {
+        CustodyMode::PinnedRelease(tc) => (
+            tc.lean_bin().to_path_buf(),
+            tc.lean_binary_sha256().to_string(),
+        ),
+        CustodyMode::DevUnpinned {
+            reason: _,
+            lean_bin: dev_bin,
+            lean_binary_sha256: dev_sha,
+        } => (dev_bin.clone(), dev_sha.clone()),
+    }
+}
+
+struct RegallocDiagLeanRun<'a> {
+    resolved_lean_bin: &'a Path,
+    lean_binary_sha256: &'a str,
+    sandbox: &'a LeanSandbox,
+    olean_paths: &'a [&'a Path],
+    mod_name: &'a str,
+    lean_source: &'a str,
+    fn_name: &'a str,
+    lean_label: &'a str,
+    diag_scope: &'static str,
+    is_linked: bool,
+    print_axioms_targets: &'a [String],
+    independent_kernel: bool,
+    semantics_pinned: bool,
+    timeout_ms: u64,
+    trust: &'a LeanTrustOptions,
+}
+
+struct RegallocDiagLeanOutcome {
+    trust_model: String,
+    lean_ms: u64,
+    axioms: Vec<String>,
+    independent_kernel_recheck: Option<RegallocIndependentKernelReport>,
+}
+
+fn run_regalloc_diagnostic_lean_and_audit(
+    run: RegallocDiagLeanRun<'_>,
+) -> Result<RegallocDiagLeanOutcome, PccElfError> {
+    let mod_lean_path = run.sandbox.cwd.join(format!("{}.lean", run.mod_name));
+    let mod_olean_path = run.sandbox.out_olean.join(format!("{}.olean", run.mod_name));
+    fs::write(&mod_lean_path, run.lean_source.as_bytes()).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed staging consumer Lean module: {e}"),
+        )
+    })?;
+    let mut lean_cmd = Command::new(run.resolved_lean_bin);
+    lean_cmd.arg("-o").arg(&mod_olean_path).arg(&mod_lean_path);
+    apply_scrubbed_lean_env_with_paths(
+        &mut lean_cmd,
+        run.resolved_lean_bin,
+        &run.sandbox.cwd,
+        &run.sandbox.home,
+        &run.sandbox.tmp,
+        run.olean_paths,
+    );
+    let lean_out = run_cmd_timeout(lean_cmd, run.timeout_ms, run.lean_label)?;
+    if !lean_out.success || lean_out.exit_code != Some(0) {
+        let combined = format!("{}\n{}", lean_out.stdout, lean_out.stderr);
+        let code = if run.is_linked
+            && combined.contains("checkStoreWorldSafe")
+            && !combined.contains("validateRALinked")
+            && !combined.contains("ra_linked_validates")
+        {
+            "E_PCC_STORE_WORLD_SAFETY_FAILED"
+        } else if (run.is_linked
+            && (combined.contains("ra_linked_validates") || combined.contains("validateRALinked")))
+            || (!run.is_linked && combined.contains("regalloc_elf_validates"))
+            || combined.contains("Type mismatch")
+            || combined.contains("is definitionally equal to")
+        {
+            "E_PCC_REGALLOC_BYTES_MISMATCH"
+        } else {
+            "E_PCC_REGALLOC_LEAN_FAILED"
+        };
+        return Err(PccElfError::new(
+            code,
+            format!(
+                "Lean 4.35 rejected {}register-allocated ELF `.text` for `{}` (exit {:?})",
+                if run.is_linked { "linked " } else { "" },
+                run.fn_name,
+                lean_out.exit_code
+            ),
+        )
+        .with_lean_details(lean_out.elapsed_ms, Vec::new(), Some(combined)));
+    }
+    let mut ax_set: BTreeSet<String> = BTreeSet::new();
+    for target in run.print_axioms_targets {
+        for a in parse_and_audit_theorem_axioms(&lean_out.stdout, target)? {
+            ax_set.insert(a);
+        }
+    }
+    let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
+        .iter()
+        .filter(|a| ax_set.contains(**a))
+        .map(|a| (*a).to_string())
+        .collect();
+    let target_refs: Vec<&str> = run.print_axioms_targets.iter().map(String::as_str).collect();
+    let independent_kernel_recheck = if run.independent_kernel {
+        Some(run_regalloc_independent_kernel(
+            run.resolved_lean_bin,
+            run.olean_paths,
+            run.mod_name,
+            &target_refs,
+            run.sandbox,
+            run.timeout_ms,
+            run.trust,
+        )?)
+    } else {
+        None
+    };
+    let raw_diag_trust = compute_regalloc_trust_model(
+        independent_kernel_recheck.is_some(),
+        run.semantics_pinned,
+        run.trust,
+        run.lean_binary_sha256,
+    );
+    let diag_trust = if raw_diag_trust == RELEASE_TRUST_MODEL
+        || raw_diag_trust == LEGACY_DUAL_KERNEL_TRUST_MODEL
+    {
+        "unpinned-dev".to_string()
+    } else {
+        raw_diag_trust
+    };
+    let diag = DevDiagnostic::new(
+        diag_trust,
+        "non-release custody or single-kernel run",
+        run.diag_scope,
+        run.lean_binary_sha256.to_string(),
+    );
+    Ok(RegallocDiagLeanOutcome {
+        trust_model: diag.trust_model,
+        lean_ms: lean_out.elapsed_ms,
+        axioms,
+        independent_kernel_recheck,
+    })
 }
 
 /// Permit-aware entry point accepting a consumer-owned [`SwImportRolePolicy`] so `.nssa` parsing,
@@ -5639,26 +5205,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
                 // Side effect (`--out-lean`) strictly AFTER triple-kernel `certify` succeeds!
                 write_out_lean_if_requested(out_lean.as_deref(), &rendered_lean)?;
 
-                let ind_report = RegallocIndependentKernelReport {
-                    nanoda_passed: true,
-                    nanoda_ms: evidence.nanoda_ms(),
-                    nanoda_declarations_checked: evidence.nanoda_declarations_checked(),
-                    nanoda_stack_size_bytes: evidence.nanoda_stack_size_bytes(),
-                    con_ron_passed: Some(evidence.con_ron_passed()),
-                    con_ron_ms: Some(evidence.con_ron_ms()),
-                    con_ron_declarations_checked: Some(evidence.con_ron_declarations_checked()),
-                    con_ron_sha256: Some(evidence.con_ron_sha256().to_string()),
-                    leanexport_ms: evidence.leanexport_ms(),
-                    exported_bytes: evidence.exported_bytes(),
-                    export_blake3: evidence.export_blake3_hex(),
-                    export_format_version: evidence.export_format_version().to_string(),
-                    axioms: evidence.axioms().to_vec(),
-                    leanexport_sha256: evidence.leanexport_sha256().to_string(),
-                    nanoda_sha256: evidence.nanoda_sha256().to_string(),
-                    leanchecker_paranoid_passed: true,
-                    leanchecker_paranoid_ms: evidence.leanchecker_paranoid_ms(),
-                    leanchecker_paranoid_sha256: evidence.leanchecker_paranoid_sha256().to_string(),
-                };
+                let ind_report = RegallocIndependentKernelReport::from_release_evidence(&evidence);
 
                 let receipt = VerifyStoreWorldRegallocPccReceipt {
                     schema: PCC_REGALLOC_RECEIPT_SCHEMA.to_string(),
@@ -5697,17 +5244,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
         }
 
         // 5B-LINKED. NON-RELEASE / DIAGNOSTIC PATH (`lean4.35-only` or `unpinned-dev`).
-        let (resolved_lean_bin, lean_binary_sha256) = match &custody_mode {
-            CustodyMode::PinnedRelease(tc) => (
-                tc.lean_bin().to_path_buf(),
-                tc.lean_binary_sha256().to_string(),
-            ),
-            CustodyMode::DevUnpinned {
-                reason: _,
-                lean_bin: dev_bin,
-                lean_binary_sha256: dev_sha,
-            } => (dev_bin.clone(), dev_sha.clone()),
-        };
+        let (resolved_lean_bin, lean_binary_sha256) = resolve_diagnostic_lean_bin(&custody_mode);
 
         let rendered = render_regalloc_linked_pcc_lean_module(
             &parsed,
@@ -5718,7 +5255,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
                 .as_ref()
                 .map(CheckedCalleeStoreSnapshot::store),
         )?;
-        let sandbox = RegallocSandbox::create()?;
+        let sandbox = LeanSandbox::create("regalloc")?;
         prepare_staged_regalloc_linked_base_oleans(
             &linked_sem_snapshot,
             &resolved_lean_bin,
@@ -5769,104 +5306,23 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
             olean_paths_vec.push(&staged_callees_dir);
         }
 
-        let mod_lean_path = sandbox.cwd.join(format!("{}.lean", rendered.mod_name));
-        let mod_olean_path = sandbox.out_olean.join(format!("{}.olean", rendered.mod_name));
-        fs::write(&mod_lean_path, rendered.lean_source.as_bytes()).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed staging consumer linked Lean module: {e}"),
-            )
-        })?;
-
-        let mut lean_cmd = Command::new(&resolved_lean_bin);
-        lean_cmd.arg("-o").arg(&mod_olean_path).arg(&mod_lean_path);
-        apply_scrubbed_lean_env_with_paths(
-            &mut lean_cmd,
-            &resolved_lean_bin,
-            &sandbox.cwd,
-            &sandbox.home,
-            &sandbox.tmp,
-            &olean_paths_vec,
-        );
-        let lean_out = run_cmd_timeout(lean_cmd, timeout_ms, "lean (regalloc linked PCC)")?;
-        if !lean_out.success || lean_out.exit_code != Some(0) {
-            let combined = format!("{}\n{}", lean_out.stdout, lean_out.stderr);
-            let code = if combined.contains("checkStoreWorldSafe")
-                && !combined.contains("validateRALinked")
-                && !combined.contains("ra_linked_validates")
-            {
-                "E_PCC_STORE_WORLD_SAFETY_FAILED"
-            } else if combined.contains("ra_linked_validates")
-                || combined.contains("validateRALinked")
-                || combined.contains("Type mismatch")
-                || combined.contains("is definitionally equal to")
-            {
-                "E_PCC_REGALLOC_BYTES_MISMATCH"
-            } else {
-                "E_PCC_REGALLOC_LEAN_FAILED"
-            };
-            return Err(PccElfError::new(
-                code,
-                format!(
-                    "Lean 4.35 rejected linked register-allocated ELF `.text` for `{}` (exit {:?})",
-                    parsed.fn_name(),
-                    lean_out.exit_code
-                ),
-            )
-            .with_lean_details(lean_out.elapsed_ms, Vec::new(), Some(combined)));
-        }
-
-        let mut ax_set: BTreeSet<String> = BTreeSet::new();
-        for target in &rendered.print_axioms_targets {
-            for a in parse_and_audit_theorem_axioms(&lean_out.stdout, target)? {
-                ax_set.insert(a);
-            }
-        }
-        let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
-            .iter()
-            .filter(|a| ax_set.contains(**a))
-            .map(|a| (*a).to_string())
-            .collect();
-
-        let target_refs: Vec<&str> = rendered
-            .print_axioms_targets
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let independent_kernel_recheck = if independent_kernel {
-            Some(run_regalloc_independent_kernel(
-                &resolved_lean_bin,
-                &olean_paths_vec,
-                &rendered.mod_name,
-                &target_refs,
-                &sandbox,
-                timeout_ms,
-                trust,
-            )?)
-        } else {
-            None
-        };
-
-        let raw_diag_trust = compute_regalloc_trust_model(
-            independent_kernel_recheck.is_some(),
+        let diag_out = run_regalloc_diagnostic_lean_and_audit(RegallocDiagLeanRun {
+            resolved_lean_bin: &resolved_lean_bin,
+            lean_binary_sha256: &lean_binary_sha256,
+            sandbox: &sandbox,
+            olean_paths: &olean_paths_vec,
+            mod_name: &rendered.mod_name,
+            lean_source: &rendered.lean_source,
+            fn_name: parsed.fn_name(),
+            lean_label: "lean (regalloc linked PCC)",
+            diag_scope: "store_world_regalloc_linked",
+            is_linked: true,
+            print_axioms_targets: &rendered.print_axioms_targets,
+            independent_kernel,
             semantics_pinned,
+            timeout_ms,
             trust,
-            &lean_binary_sha256,
-        );
-        let diag_trust = if raw_diag_trust == RELEASE_TRUST_MODEL
-            || raw_diag_trust == LEGACY_DUAL_KERNEL_TRUST_MODEL
-        {
-            "unpinned-dev".to_string()
-        } else {
-            raw_diag_trust
-        };
-        let diag = DevDiagnostic::new(
-            diag_trust,
-            "non-release custody or single-kernel run",
-            "store_world_regalloc_linked",
-            lean_binary_sha256.clone(),
-        );
-
+        })?;
         write_out_lean_if_requested(out_lean.as_deref(), &rendered.lean_source)?;
 
         return Ok((
@@ -5875,7 +5331,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
                 status: "verified".to_string(),
                 verified: true,
                 verification_scope: REGALLOC_VERIFICATION_SCOPE_LINKED.to_string(),
-                trust_model: diag.trust_model,
+                trust_model: diag_out.trust_model,
                 fn_name: parsed.fn_name().to_string(),
                 elf_symbol: sym_name,
                 ssa_blake3: parsed.ssa_blake3().to_string(),
@@ -5896,9 +5352,9 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
                 callee_saved_pushed: linked_alloc_map.callee_saved_pushed,
                 callee_store_blake3,
                 lean_binary_sha256,
-                lean_ms: lean_out.elapsed_ms,
-                axioms,
-                independent_kernel_recheck,
+                lean_ms: diag_out.lean_ms,
+                axioms: diag_out.axioms,
+                independent_kernel_recheck: diag_out.independent_kernel_recheck,
                 release_receipt_blake3: None,
                 release_receipt: None,
             },
@@ -5952,26 +5408,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
 
             write_out_lean_if_requested(out_lean.as_deref(), &rendered_lean)?;
 
-            let ind_report = RegallocIndependentKernelReport {
-                nanoda_passed: true,
-                nanoda_ms: evidence.nanoda_ms(),
-                nanoda_declarations_checked: evidence.nanoda_declarations_checked(),
-                nanoda_stack_size_bytes: evidence.nanoda_stack_size_bytes(),
-                con_ron_passed: Some(evidence.con_ron_passed()),
-                con_ron_ms: Some(evidence.con_ron_ms()),
-                con_ron_declarations_checked: Some(evidence.con_ron_declarations_checked()),
-                con_ron_sha256: Some(evidence.con_ron_sha256().to_string()),
-                leanexport_ms: evidence.leanexport_ms(),
-                exported_bytes: evidence.exported_bytes(),
-                export_blake3: evidence.export_blake3_hex(),
-                export_format_version: evidence.export_format_version().to_string(),
-                axioms: evidence.axioms().to_vec(),
-                leanexport_sha256: evidence.leanexport_sha256().to_string(),
-                nanoda_sha256: evidence.nanoda_sha256().to_string(),
-                leanchecker_paranoid_passed: true,
-                leanchecker_paranoid_ms: evidence.leanchecker_paranoid_ms(),
-                leanchecker_paranoid_sha256: evidence.leanchecker_paranoid_sha256().to_string(),
-            };
+            let ind_report = RegallocIndependentKernelReport::from_release_evidence(&evidence);
 
             let receipt = VerifyStoreWorldRegallocPccReceipt {
                 schema: PCC_REGALLOC_RECEIPT_SCHEMA.to_string(),
@@ -6011,17 +5448,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
 
     // 5B. NON-RELEASE / DIAGNOSTIC LEAF PATH (`lean4.35-only` or `unpinned-dev`):
     //     Produces `DevDiagnostic` ONLY — NEVER `ReleaseEvidence` or `RELEASE_TRUST_MODEL`.
-    let (resolved_lean_bin, lean_binary_sha256) = match &custody_mode {
-        CustodyMode::PinnedRelease(tc) => (
-            tc.lean_bin().to_path_buf(),
-            tc.lean_binary_sha256().to_string(),
-        ),
-        CustodyMode::DevUnpinned {
-            reason: _,
-            lean_bin: dev_bin,
-            lean_binary_sha256: dev_sha,
-        } => (dev_bin.clone(), dev_sha.clone()),
-    };
+    let (resolved_lean_bin, lean_binary_sha256) = resolve_diagnostic_lean_bin(&custody_mode);
 
     let mod_id_hash = blake3_domain(
         "noble-pcc-regalloc-mod/v1",
@@ -6039,7 +5466,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
         render_regalloc_pcc_lean_module(&mod_name, parsed.fn_name(), &plan, &prog, &elf_text_bytes);
     let stmt_blake3 = blake3_domain(PCC_REGALLOC_STMT_DOMAIN, lean_src.as_bytes());
 
-    let sandbox = RegallocSandbox::create()?;
+    let sandbox = LeanSandbox::create("regalloc")?;
     prepare_staged_regalloc_base_olean(
         &sem_bytes,
         &resolved_lean_bin,
@@ -6049,96 +5476,28 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
         trust,
     )?;
 
-    let mod_lean_path = sandbox.cwd.join(format!("{mod_name}.lean"));
-    let mod_olean_path = sandbox.out_olean.join(format!("{mod_name}.olean"));
-    fs::write(&mod_lean_path, lean_src.as_bytes()).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed staging consumer Lean module: {e}"),
-        )
-    })?;
-
     let olean_paths = build_regalloc_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
-    let mut lean_cmd = Command::new(&resolved_lean_bin);
-    lean_cmd.arg("-o").arg(&mod_olean_path).arg(&mod_lean_path);
-    apply_scrubbed_lean_env_with_paths(
-        &mut lean_cmd,
-        &resolved_lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        &olean_paths,
-    );
-    let lean_out = run_cmd_timeout(lean_cmd, timeout_ms, "lean (regalloc PCC)")?;
-    if !lean_out.success || lean_out.exit_code != Some(0) {
-        let combined = format!("{}\n{}", lean_out.stdout, lean_out.stderr);
-        let code = if combined.contains("regalloc_elf_validates")
-            || combined.contains("Type mismatch")
-            || combined.contains("is definitionally equal to")
-        {
-            "E_PCC_REGALLOC_BYTES_MISMATCH"
-        } else {
-            "E_PCC_REGALLOC_LEAN_FAILED"
-        };
-        return Err(PccElfError::new(
-            code,
-            format!(
-                "Lean 4.35 rejected register-allocated ELF `.text` for `{}` (exit {:?})",
-                parsed.fn_name(),
-                lean_out.exit_code
-            ),
-        )
-        .with_lean_details(lean_out.elapsed_ms, Vec::new(), Some(combined)));
-    }
-
-    let thm_val = format!("{mod_name}.regalloc_elf_validates");
-    let thm_snd = format!("{mod_name}.regalloc_elf_sound");
-    let ax_val = parse_and_audit_theorem_axioms(&lean_out.stdout, &thm_val)?;
-    let ax_snd = parse_and_audit_theorem_axioms(&lean_out.stdout, &thm_snd)?;
-    let mut ax_set: BTreeSet<String> = BTreeSet::new();
-    for a in ax_val.into_iter().chain(ax_snd) {
-        ax_set.insert(a);
-    }
-    let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
-        .iter()
-        .filter(|a| ax_set.contains(**a))
-        .map(|a| (*a).to_string())
-        .collect();
-
-    let independent_kernel_recheck = if independent_kernel {
-        Some(run_regalloc_independent_kernel(
-            &resolved_lean_bin,
-            &olean_paths,
-            &mod_name,
-            &[thm_val.as_str(), thm_snd.as_str()],
-            &sandbox,
-            timeout_ms,
-            trust,
-        )?)
-    } else {
-        None
-    };
-
-    let raw_diag_trust = compute_regalloc_trust_model(
-        independent_kernel_recheck.is_some(),
+    let print_axioms_targets = vec![
+        format!("{mod_name}.regalloc_elf_validates"),
+        format!("{mod_name}.regalloc_elf_sound"),
+    ];
+    let diag_out = run_regalloc_diagnostic_lean_and_audit(RegallocDiagLeanRun {
+        resolved_lean_bin: &resolved_lean_bin,
+        lean_binary_sha256: &lean_binary_sha256,
+        sandbox: &sandbox,
+        olean_paths: &olean_paths,
+        mod_name: &mod_name,
+        lean_source: &lean_src,
+        fn_name: parsed.fn_name(),
+        lean_label: "lean (regalloc PCC)",
+        diag_scope: "store_world_regalloc",
+        is_linked: false,
+        print_axioms_targets: &print_axioms_targets,
+        independent_kernel,
         semantics_pinned,
+        timeout_ms,
         trust,
-        &lean_binary_sha256,
-    );
-    let diag_trust = if raw_diag_trust == RELEASE_TRUST_MODEL
-        || raw_diag_trust == LEGACY_DUAL_KERNEL_TRUST_MODEL
-    {
-        "unpinned-dev".to_string()
-    } else {
-        raw_diag_trust
-    };
-    let diag = DevDiagnostic::new(
-        diag_trust,
-        "non-release custody or single-kernel run",
-        "store_world_regalloc",
-        lean_binary_sha256.clone(),
-    );
-
+    })?;
     write_out_lean_if_requested(out_lean.as_deref(), &lean_src)?;
 
     Ok((
@@ -6147,7 +5506,7 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
             status: "verified".to_string(),
             verified: true,
             verification_scope: REGALLOC_VERIFICATION_SCOPE_LEAF.to_string(),
-            trust_model: diag.trust_model,
+            trust_model: diag_out.trust_model,
             fn_name: parsed.fn_name().to_string(),
             elf_symbol: sym_name,
             ssa_blake3: parsed.ssa_blake3().to_string(),
@@ -6168,9 +5527,9 @@ pub fn run_verify_store_world_regalloc_pcc_with_role_policy(
             callee_saved_pushed: alloc_map.callee_saved_pushed,
             callee_store_blake3,
             lean_binary_sha256,
-            lean_ms: lean_out.elapsed_ms,
-            axioms,
-            independent_kernel_recheck,
+            lean_ms: diag_out.lean_ms,
+            axioms: diag_out.axioms,
+            independent_kernel_recheck: diag_out.independent_kernel_recheck,
             release_receipt_blake3: None,
             release_receipt: None,
         },
@@ -6323,7 +5682,7 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
 
     #[test]
     fn regalloc_rogue_olean_in_olean_dir_fails_closed_and_never_enters_lean_path() {
-        let sandbox = RegallocSandbox::create().expect("create sandbox");
+        let sandbox = LeanSandbox::create("regalloc").expect("create sandbox");
         let caller_olean_dir = sandbox.root.join("caller_untrusted_oleans");
         fs::create_dir_all(&caller_olean_dir).expect("mkdir caller_olean_dir");
         fs::write(
@@ -6350,7 +5709,7 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
         assert_eq!(err_unpinned.code, "E_RELEASE_BASE_UNAUTHENTICATED");
 
         // (b) Wrong pin MUST fail closed (using a fresh sandbox so staging dir is empty)!
-        let sandbox_b = RegallocSandbox::create().expect("sandbox_b");
+        let sandbox_b = LeanSandbox::create("regalloc").expect("sandbox_b");
         let mut wrong_pin_trust = LeanTrustOptions::default();
         wrong_pin_trust
             .expected_olean_blake3
@@ -6415,7 +5774,7 @@ fn cap_attenuate_test(%rights: i64, %mask: i64, %a2: i64, %a3: i64) -> i64 {
             "PINNED_REGALLOC_LINKED_SEMANTICS_BLAKE3 mismatch: got `{actual_sem}`"
         );
 
-        let sandbox = RegallocSandbox::create().expect("sandbox");
+        let sandbox = LeanSandbox::create("regalloc").expect("sandbox");
         let snap = SourceSnapshot::materialize_approved_closure(
             &sandbox.root.join("snap_linked"),
             ApprovedSourceClosure::StoreWorldRegallocLinked,
@@ -7439,7 +6798,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         let lower_bin = resolve_untrusted_noble_lower_bin_for_test();
         let proof_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../verification/gpu-lower/proofs");
-        let sandbox = RegallocSandbox::create().expect("sandbox");
+        let sandbox = LeanSandbox::create("regalloc").expect("sandbox");
         let store_dir = sandbox.root.join("certified_store");
 
         // 1. Certify & register `kernels/nssa2/kv_slot_commit.nssa` via triple-kernel `verify-store-world-pcc`.
@@ -7825,7 +7184,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         let lower_bin = resolve_untrusted_noble_lower_bin_for_test();
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let proof_dir = repo_root.join("verification/gpu-lower/proofs");
-        let sandbox = RegallocSandbox::create().expect("sandbox");
+        let sandbox = LeanSandbox::create("regalloc").expect("sandbox");
         let store_dir = sandbox.root.join("os_certified_store");
 
         // 1. Compile & triple-kernel-certify all 3 OS StoreWorld callees in parallel, then commit
@@ -8008,7 +7367,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         let pcc_bin = resolve_noble_pcc_bin_for_test();
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let proof_dir = repo_root.join("verification/gpu-lower/proofs");
-        let sandbox = RegallocSandbox::create().expect("sandbox");
+        let sandbox = LeanSandbox::create("regalloc").expect("sandbox");
         let store_dir = sandbox.root.join("sw_import_store");
 
         // 1. Certify & register `kv_slot_commit.nssa` into a `StoreWorldCalleeStore`.

@@ -112,6 +112,14 @@ impl BridgeAuditError {
             offending_target,
         }
     }
+
+    fn at(code: &'static str, vaddr: u64, message: impl Into<String>) -> Self {
+        Self::with_addrs(code, message, Some(vaddr), None)
+    }
+
+    fn edge(code: &'static str, vaddr: u64, target: u64, message: impl Into<String>) -> Self {
+        Self::with_addrs(code, message, Some(vaddr), Some(target))
+    }
 }
 
 impl fmt::Display for BridgeAuditError {
@@ -501,22 +509,20 @@ fn read_i8(bytes: &[u8], off: usize, vaddr: u64) -> Result<i8, BridgeAuditError>
         .copied()
         .map(|b| b as i8)
         .ok_or_else(|| {
-            BridgeAuditError::with_addrs(
+            BridgeAuditError::at(
                 E_BRIDGE_TRUNCATED_INSTRUCTION,
+                vaddr,
                 format!("truncated rel8/imm8 operand at 0x{vaddr:x}"),
-                Some(vaddr),
-                None,
             )
         })
 }
 
 fn read_i32_le_checked(bytes: &[u8], off: usize, vaddr: u64) -> Result<i32, BridgeAuditError> {
     let raw = read_u32_le(bytes, off).ok_or_else(|| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::at(
             E_BRIDGE_TRUNCATED_INSTRUCTION,
+            vaddr,
             format!("truncated rel32/imm32 operand at 0x{vaddr:x}"),
-            Some(vaddr),
-            None,
         )
     })?;
     Ok(raw as i32)
@@ -524,22 +530,20 @@ fn read_i32_le_checked(bytes: &[u8], off: usize, vaddr: u64) -> Result<i32, Brid
 
 fn ensure_len(bytes: &[u8], off: usize, need: usize, vaddr: u64) -> Result<usize, BridgeAuditError> {
     let end = off.checked_add(need).ok_or_else(|| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::at(
             E_BRIDGE_TRUNCATED_INSTRUCTION,
+            vaddr,
             format!("instruction length overflow at 0x{vaddr:x}"),
-            Some(vaddr),
-            None,
         )
     })?;
     if end > bytes.len() {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::at(
             E_BRIDGE_TRUNCATED_INSTRUCTION,
+            vaddr,
             format!(
                 "truncated instruction at 0x{vaddr:x}: need {need} more byte(s) at offset {off}, slice len {}",
                 bytes.len()
             ),
-            Some(vaddr),
-            None,
         ));
     }
     Ok(end)
@@ -553,11 +557,10 @@ fn decode_modrm(
     vaddr: u64,
 ) -> Result<(u8, u8, u8, usize), BridgeAuditError> {
     let modrm = *bytes.get(off).ok_or_else(|| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::at(
             E_BRIDGE_TRUNCATED_INSTRUCTION,
+            vaddr,
             format!("truncated ModRM byte at 0x{vaddr:x}"),
-            Some(vaddr),
-            None,
         )
     })?;
     let mod_bits = (modrm >> 6) & 0x03;
@@ -570,11 +573,10 @@ fn decode_modrm(
         0 => {
             if rm == 4 {
                 let sib = *bytes.get(cur).ok_or_else(|| {
-                    BridgeAuditError::with_addrs(
+                    BridgeAuditError::at(
                         E_BRIDGE_TRUNCATED_INSTRUCTION,
+                        vaddr,
                         format!("truncated SIB byte at 0x{vaddr:x}"),
-                        Some(vaddr),
-                        None,
                     )
                 })?;
                 cur += 1;
@@ -609,21 +611,19 @@ fn checked_rel_target(
     rel: i64,
 ) -> Result<u64, BridgeAuditError> {
     let next = insn_vaddr.checked_add(insn_len as u64).ok_or_else(|| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::at(
             E_BRIDGE_UNAPPROVED_EXIT_TARGET,
+            insn_vaddr,
             format!("instruction next_vaddr overflow at 0x{insn_vaddr:x}"),
-            Some(insn_vaddr),
-            None,
         )
     })?;
     next.checked_add_signed(rel).ok_or_else(|| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::at(
             E_BRIDGE_UNAPPROVED_EXIT_TARGET,
+            insn_vaddr,
             format!(
                 "relative branch target wraparound at 0x{insn_vaddr:x} (next=0x{next:x}, rel={rel})"
             ),
-            Some(insn_vaddr),
-            None,
         )
     })
 }
@@ -652,21 +652,19 @@ fn decode_one_insn(
     // Parse legacy prefixes (at most one 0x66 and one 0xF3; reject all segment/addr-size/lock/f2).
     loop {
         let b = *bytes.get(cur).ok_or_else(|| {
-            BridgeAuditError::with_addrs(
+            BridgeAuditError::at(
                 E_BRIDGE_TRUNCATED_INSTRUCTION,
+                vaddr,
                 format!("unexpected end of buffer while decoding prefixes at 0x{vaddr:x}"),
-                Some(vaddr),
-                None,
             )
         })?;
         match b {
             0x66 => {
                 if has_66 {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                        vaddr,
                         format!("duplicate 0x66 prefix at 0x{vaddr:x}"),
-                        Some(vaddr),
-                        None,
                     ));
                 }
                 has_66 = true;
@@ -674,22 +672,20 @@ fn decode_one_insn(
             }
             0xF3 => {
                 if has_f3 {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                        vaddr,
                         format!("duplicate 0xF3 prefix at 0x{vaddr:x}"),
-                        Some(vaddr),
-                        None,
                     ));
                 }
                 has_f3 = true;
                 cur += 1;
             }
             0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x67 | 0xF0 | 0xF2 => {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden legacy prefix 0x{b:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             _ => break,
@@ -700,11 +696,10 @@ fn decode_one_insn(
     let mut rex: Option<u8> = None;
     if mode == DecodeMode::Mode64 {
         let b = *bytes.get(cur).ok_or_else(|| {
-            BridgeAuditError::with_addrs(
+            BridgeAuditError::at(
                 E_BRIDGE_TRUNCATED_INSTRUCTION,
+                vaddr,
                 format!("truncated opcode after prefix at 0x{vaddr:x}"),
-                Some(vaddr),
-                None,
             )
         })?;
         if (0x40..=0x4F).contains(&b) {
@@ -714,20 +709,18 @@ fn decode_one_insn(
     }
     let rex_w = rex.is_some_and(|r| (r & 0x08) != 0);
     if has_66 && rex_w {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::at(
             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+            vaddr,
             format!("ambiguous combined 0x66 + REX.W prefix at 0x{vaddr:x}"),
-            Some(vaddr),
-            None,
         ));
     }
 
     let op = *bytes.get(cur).ok_or_else(|| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::at(
             E_BRIDGE_TRUNCATED_INSTRUCTION,
+            vaddr,
             format!("truncated primary opcode at 0x{vaddr:x}"),
-            Some(vaddr),
-            None,
         )
     })?;
     cur += 1;
@@ -735,22 +728,20 @@ fn decode_one_insn(
     let (end, control) = match op {
         // Explicit forbidden indirect / privilege control transfers
         0x9A | 0xC2 | 0xCA | 0xCB | 0xCD | 0xCE => {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN,
+                vaddr,
                 format!("forbidden indirect/far/interrupt transfer opcode 0x{op:02x} at 0x{vaddr:x}"),
-                Some(vaddr),
-                None,
             ));
         }
 
         // Direct near CALL rel32 (`0xE8`)
         0xE8 => {
             if has_66 || has_f3 || rex.is_some() {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden prefix on CALL rel32 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let disp32 = read_i32_le_checked(bytes, cur, vaddr)?;
@@ -763,11 +754,10 @@ fn decode_one_insn(
         // Direct near JMP rel32 (`0xE9`)
         0xE9 => {
             if has_66 || has_f3 || rex.is_some() {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden prefix on JMP rel32 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let disp32 = read_i32_le_checked(bytes, cur, vaddr)?;
@@ -780,35 +770,31 @@ fn decode_one_insn(
         // Direct 32-bit far JMP ptr16:32 (`0xEA`) — ONLY permitted in Mode32Boot!
         0xEA => {
             if mode != DecodeMode::Mode32Boot || has_66 || has_f3 || rex.is_some() {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN,
+                    vaddr,
                     format!("far jump 0xEA forbidden outside 32-bit PVH boot prefix at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let off32 = read_u32_le(bytes, cur).ok_or_else(|| {
-                BridgeAuditError::with_addrs(
+                BridgeAuditError::at(
                     E_BRIDGE_TRUNCATED_INSTRUCTION,
+                    vaddr,
                     format!("truncated 0xEA far jump offset at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 )
             })?;
             let sel_lo = *bytes.get(cur + 4).ok_or_else(|| {
-                BridgeAuditError::with_addrs(
+                BridgeAuditError::at(
                     E_BRIDGE_TRUNCATED_INSTRUCTION,
+                    vaddr,
                     format!("truncated 0xEA selector at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 )
             })?;
             let sel_hi = *bytes.get(cur + 5).ok_or_else(|| {
-                BridgeAuditError::with_addrs(
+                BridgeAuditError::at(
                     E_BRIDGE_TRUNCATED_INSTRUCTION,
+                    vaddr,
                     format!("truncated 0xEA selector at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 )
             })?;
             let selector = u16::from_le_bytes([sel_lo, sel_hi]);
@@ -824,11 +810,10 @@ fn decode_one_insn(
         // Short unconditional JMP rel8 (`0xEB`)
         0xEB => {
             if has_66 || has_f3 || rex.is_some() {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden prefix on JMP rel8 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let rel8 = read_i8(bytes, cur, vaddr)?;
@@ -841,11 +826,10 @@ fn decode_one_insn(
         // Short conditional Jcc rel8 (`0x70..=0x7F`) and LOOP/JRCXZ rel8 (`0xE0..=0xE3`)
         0x70..=0x7F | 0xE0..=0xE3 => {
             if has_66 || has_f3 || rex.is_some() {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden prefix on short branch 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let rel8 = read_i8(bytes, cur, vaddr)?;
@@ -858,11 +842,10 @@ fn decode_one_insn(
         // Near RET (`0xC3`)
         0xC3 => {
             if has_66 || has_f3 || rex.is_some() {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden prefix on RET at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (cur, InsnControl::Terminator)
@@ -871,11 +854,10 @@ fn decode_one_insn(
         // IRETQ (`0x48 0xCF`) in 64-bit mode ONLY
         0xCF => {
             if mode != DecodeMode::Mode64 || has_66 || has_f3 || rex != Some(0x48) {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("0xCF requires exact 64-bit iretq (`0x48 0xCF`) at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (cur, InsnControl::Terminator)
@@ -884,11 +866,10 @@ fn decode_one_insn(
         // HLT (`0xF4`)
         0xF4 => {
             if has_66 || has_f3 || rex.is_some() {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden prefix on HLT at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (cur, InsnControl::Terminator)
@@ -897,11 +878,10 @@ fn decode_one_insn(
         // Group 5 (`0xFF`): INC/DEC/PUSH allowed; CALL/JMP r/m (/2, /3, /4, /5) FORBIDDEN!
         0xFF => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0xFF at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_mod_bits, reg, _rm, next) = decode_modrm(bytes, cur, vaddr)?;
@@ -909,29 +889,26 @@ fn decode_one_insn(
                 0 | 1 => (next, InsnControl::Fallthrough),
                 6 => {
                     if has_66 {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!("forbidden 0x66 16-bit prefix on 0xFF /6 push at 0x{vaddr:x}"),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     (next, InsnControl::Fallthrough)
                 }
                 2..=5 => {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN,
+                        vaddr,
                         format!("forbidden indirect control transfer `0xFF /{reg}` at 0x{vaddr:x}"),
-                        Some(vaddr),
-                        None,
                     ));
                 }
                 _ => {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                        vaddr,
                         format!("undefined 0xFF /{reg} opcode at 0x{vaddr:x}"),
-                        Some(vaddr),
-                        None,
                     ));
                 }
             }
@@ -940,20 +917,18 @@ fn decode_one_insn(
         // Group 4 (`0xFE`): INC/DEC r/m8
         0xFE => {
             if has_66 || has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden prefix on 0xFE at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_mod_bits, reg, _rm, next) = decode_modrm(bytes, cur, vaddr)?;
             if reg > 1 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("undefined 0xFE /{reg} opcode at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (next, InsnControl::Fallthrough)
@@ -969,11 +944,10 @@ fn decode_one_insn(
         | 0x30..=0x35
         | 0x38..=0x3D => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on ALU 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             match op & 0x07 {
@@ -993,11 +967,10 @@ fn decode_one_insn(
         // PUSH/POP reg (`0x50..=0x5F`) — forbid 0x66 (16-bit 2-byte push/pop) and 0xF3!
         0x50..=0x5F => {
             if has_66 || has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0x66/0xF3 prefix on push/pop 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (cur, InsnControl::Fallthrough)
@@ -1006,11 +979,10 @@ fn decode_one_insn(
         // MOVSXD r16/32/64, r/m32 (`0x63`, Mode64 only)
         0x63 if mode == DecodeMode::Mode64 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on MOVSXD at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, _, _, next) = decode_modrm(bytes, cur, vaddr)?;
@@ -1020,22 +992,20 @@ fn decode_one_insn(
         // PUSH imm32 (`0x68`), PUSH imm8 (`0x6A`)
         0x68 => {
             if has_66 || has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden prefix on PUSH imm32 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (ensure_len(bytes, cur, 4, vaddr)?, InsnControl::Fallthrough)
         }
         0x6A => {
             if has_66 || has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden prefix on PUSH imm8 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (ensure_len(bytes, cur, 1, vaddr)?, InsnControl::Fallthrough)
@@ -1044,11 +1014,10 @@ fn decode_one_insn(
         // IMUL r, r/m, imm32 (`0x69`) and IMUL r, r/m, imm8 (`0x6B`)
         0x69 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on IMUL at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, _, _, next) = decode_modrm(bytes, cur, vaddr)?;
@@ -1059,11 +1028,10 @@ fn decode_one_insn(
         }
         0x6B => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on IMUL imm8 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, _, _, next) = decode_modrm(bytes, cur, vaddr)?;
@@ -1073,11 +1041,10 @@ fn decode_one_insn(
         // Group 1 ALU r/m, imm (`0x80`, `0x81`, `0x83`)
         0x80 | 0x83 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, _, _, next) = decode_modrm(bytes, cur, vaddr)?;
@@ -1085,11 +1052,10 @@ fn decode_one_insn(
         }
         0x81 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0x81 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, _, _, next) = decode_modrm(bytes, cur, vaddr)?;
@@ -1102,11 +1068,10 @@ fn decode_one_insn(
         // TEST / XCHG / MOV / LEA (`0x84..=0x8B`, `0x8D`)
         0x84..=0x8B | 0x8D => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, _, _, next) = decode_modrm(bytes, cur, vaddr)?;
@@ -1116,20 +1081,18 @@ fn decode_one_insn(
         // MOV Sreg, r/m16 (`0x8E`): reject invalid Sreg encodings (`reg == 1` CS or `reg >= 6`)
         0x8E => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0x8E at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, reg, _, next) = decode_modrm(bytes, cur, vaddr)?;
             if reg == 1 || reg >= 6 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("invalid MOV Sreg encoding reg={reg} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (next, InsnControl::Fallthrough)
@@ -1139,22 +1102,20 @@ fn decode_one_insn(
         0x90 => {
             let rex_b = rex.map(|r| r & 0x01).unwrap_or(0);
             if rex_b != 0 && has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on REX.B XCHG 0x90 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (cur, InsnControl::Fallthrough)
         }
         0x91..=0x97 | 0x99 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (cur, InsnControl::Fallthrough)
@@ -1166,22 +1127,20 @@ fn decode_one_insn(
         // TEST AL, imm8 (`0xA8`) / TEST rAX, imm16/32 (`0xA9`)
         0xA8 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0xA8 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (ensure_len(bytes, cur, 1, vaddr)?, InsnControl::Fallthrough)
         }
         0xA9 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0xA9 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (
@@ -1193,11 +1152,10 @@ fn decode_one_insn(
         // MOV r8, imm8 (`0xB0..=0xB7`)
         0xB0..=0xB7 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (ensure_len(bytes, cur, 1, vaddr)?, InsnControl::Fallthrough)
@@ -1206,11 +1164,10 @@ fn decode_one_insn(
         // MOV reg, imm16/32/64 (`0xB8..=0xBF`)
         0xB8..=0xBF => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let imm_sz = if rex_w {
@@ -1229,40 +1186,36 @@ fn decode_one_insn(
         // Shift Group 2 (`0xC0`, `0xC1` with imm8; `0xD0..=0xD3` without imm)
         0xC0 | 0xC1 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on shift 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, reg, _, next) = decode_modrm(bytes, cur, vaddr)?;
             if reg == 6 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("undefined shift 0x{op:02x} /6 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (ensure_len(bytes, next, 1, vaddr)?, InsnControl::Fallthrough)
         }
         0xD0..=0xD3 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on shift 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, reg, _, next) = decode_modrm(bytes, cur, vaddr)?;
             if reg == 6 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("undefined shift 0x{op:02x} /6 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (next, InsnControl::Fallthrough)
@@ -1271,40 +1224,36 @@ fn decode_one_insn(
         // MOV r/m8, imm8 (`0xC6 /0`) and MOV r/m, imm16/32 (`0xC7 /0`)
         0xC6 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0xC6 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, reg, _, next) = decode_modrm(bytes, cur, vaddr)?;
             if reg != 0 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("unsupported 0xC6 /{reg} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (ensure_len(bytes, next, 1, vaddr)?, InsnControl::Fallthrough)
         }
         0xC7 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0xC7 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, reg, _, next) = decode_modrm(bytes, cur, vaddr)?;
             if reg != 0 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("unsupported 0xC7 /{reg} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (
@@ -1316,22 +1265,20 @@ fn decode_one_insn(
         // Port I/O (`in`/`out` imm8 or DX)
         0xE4..=0xE7 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on port I/O 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (ensure_len(bytes, cur, 1, vaddr)?, InsnControl::Fallthrough)
         }
         0xEC..=0xEF => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on port I/O 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (cur, InsnControl::Fallthrough)
@@ -1340,11 +1287,10 @@ fn decode_one_insn(
         // Group 3 (`0xF6` / `0xF7`): TEST/NOT/NEG/MUL/IMUL/DIV/IDIV
         0xF6 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0xF6 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, reg, _, next) = decode_modrm(bytes, cur, vaddr)?;
@@ -1357,11 +1303,10 @@ fn decode_one_insn(
         }
         0xF7 => {
             if has_f3 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden 0xF3 prefix on 0xF7 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             let (_, reg, _, next) = decode_modrm(bytes, cur, vaddr)?;
@@ -1376,11 +1321,10 @@ fn decode_one_insn(
         // Interrupt/direction flag ops (`cli`, `sti`, `cld`, `std`)
         0xFA..=0xFD => {
             if has_66 || has_f3 || rex.is_some() {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("forbidden prefix on flag op 0x{op:02x} at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 ));
             }
             (cur, InsnControl::Fallthrough)
@@ -1389,35 +1333,32 @@ fn decode_one_insn(
         // Two-byte `0x0F` opcode map
         0x0F => {
             let op2 = *bytes.get(cur).ok_or_else(|| {
-                BridgeAuditError::with_addrs(
+                BridgeAuditError::at(
                     E_BRIDGE_TRUNCATED_INSTRUCTION,
+                    vaddr,
                     format!("truncated 0x0F second opcode byte at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 )
             })?;
             cur += 1;
             match op2 {
                 // Forbidden syscall/sysret/sysenter/sysexit
                 0x05 | 0x07 | 0x34 | 0x35 => {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_INDIRECT_TRANSFER_FORBIDDEN,
+                        vaddr,
                         format!(
                             "forbidden syscall/sysenter transfer `0x0F 0x{op2:02x}` at 0x{vaddr:x}"
                         ),
-                        Some(vaddr),
-                        None,
                     ));
                 }
 
                 // Near conditional Jcc rel32 (`0x0F 0x80..=0x8F`)
                 0x80..=0x8F => {
                     if has_66 || has_f3 || rex.is_some() {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!("forbidden prefix on Jcc rel32 at 0x{vaddr:x}"),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     let disp32 = read_i32_le_checked(bytes, cur, vaddr)?;
@@ -1430,22 +1371,20 @@ fn decode_one_insn(
                 // Group 7 (`0x0F 0x01`): strictly `lgdt` (/2), `lidt` (/3), `invlpg` (/7) with mem operand
                 0x01 => {
                     if has_66 || has_f3 {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!("forbidden prefix on 0x0F 0x01 at 0x{vaddr:x}"),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     let (mod_bits, reg, _, next) = decode_modrm(bytes, cur, vaddr)?;
                     if mod_bits == 3 || !matches!(reg, 2 | 3 | 7) {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!(
                                 "forbidden 0x0F 0x01 variant (mod={mod_bits}, reg={reg}) at 0x{vaddr:x}"
                             ),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     (next, InsnControl::Fallthrough)
@@ -1460,22 +1399,20 @@ fn decode_one_insn(
                 // Control-register moves (`mov r, CRn` `0x0F 0x20`, `mov CRn, r` `0x0F 0x22`)
                 0x20 | 0x22 => {
                     if has_66 || has_f3 {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!("forbidden prefix on CR move 0x0F 0x{op2:02x} at 0x{vaddr:x}"),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     let (mod_bits, reg, _, next) = decode_modrm(bytes, cur, vaddr)?;
                     if mod_bits != 3 || !matches!(reg, 0 | 2 | 3 | 4) {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!(
                                 "invalid CR move (mod={mod_bits}, cr={reg}) at 0x{vaddr:x}"
                             ),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     (next, InsnControl::Fallthrough)
@@ -1484,11 +1421,10 @@ fn decode_one_insn(
                 // WRMSR (`0x0F 0x30`), RDTSC (`0x0F 0x31`), RDMSR (`0x0F 0x32`)
                 0x30..=0x32 => {
                     if has_66 || has_f3 || rex.is_some() {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!("forbidden prefix on 0x0F 0x{op2:02x} at 0x{vaddr:x}"),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     (cur, InsnControl::Fallthrough)
@@ -1498,11 +1434,10 @@ fn decode_one_insn(
                 // MOVZX/MOVSX (`0x0F 0xB6`, `0x0F 0xB7`, `0x0F 0xBE`, `0x0F 0xBF`)
                 0x40..=0x4F | 0x90..=0x9F | 0xAF | 0xB6 | 0xB7 | 0xBE | 0xBF => {
                     if has_f3 {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!("forbidden 0xF3 prefix on 0x0F 0x{op2:02x} at 0x{vaddr:x}"),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     let (_, _, _, next) = decode_modrm(bytes, cur, vaddr)?;
@@ -1512,22 +1447,20 @@ fn decode_one_insn(
                 // Memory fences (`0x0F 0xAE` mod=3 reg in {5=lfence, 6=mfence, 7=sfence})
                 0xAE => {
                     if has_66 || has_f3 || rex.is_some() {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!("forbidden prefix on fence 0x0F 0xAE at 0x{vaddr:x}"),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     let (mod_bits, reg, _, next) = decode_modrm(bytes, cur, vaddr)?;
                     if mod_bits != 3 || !matches!(reg, 5..=7) {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!(
                                 "forbidden 0x0F 0xAE variant (mod={mod_bits}, reg={reg}) at 0x{vaddr:x}"
                             ),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     (next, InsnControl::Fallthrough)
@@ -1536,20 +1469,18 @@ fn decode_one_insn(
                 // Bit test/set/reset/complement with imm8 (`0x0F 0xBA`, reg in 4..=7)
                 0xBA => {
                     if has_f3 {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!("forbidden 0xF3 prefix on 0x0F 0xBA at 0x{vaddr:x}"),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     let (_, reg, _, next) = decode_modrm(bytes, cur, vaddr)?;
                     if reg < 4 {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!("undefined 0x0F 0xBA /{reg} at 0x{vaddr:x}"),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     (ensure_len(bytes, next, 1, vaddr)?, InsnControl::Fallthrough)
@@ -1558,33 +1489,30 @@ fn decode_one_insn(
                 // BSWAP r32/r64 (`0x0F 0xC8..=0xCF`)
                 0xC8..=0xCF => {
                     if has_66 || has_f3 {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!("forbidden prefix on BSWAP 0x0F 0x{op2:02x} at 0x{vaddr:x}"),
-                            Some(vaddr),
-                            None,
                         ));
                     }
                     (cur, InsnControl::Fallthrough)
                 }
 
                 other => {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                        vaddr,
                         format!("unclassified two-byte opcode `0x0F 0x{other:02x}` at 0x{vaddr:x}"),
-                        Some(vaddr),
-                        None,
                     ));
                 }
             }
         }
 
         other => {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                vaddr,
                 format!("unclassified opcode `0x{other:02x}` at 0x{vaddr:x}"),
-                Some(vaddr),
-                None,
             ));
         }
     };
@@ -1929,25 +1857,25 @@ pub fn audit_bridge_closure(
     // 1. Verify ELF entry and optional Xen PHYS32_ENTRY PT_NOTE match policy.pvh_boot_entry_vaddr.
     let (elf_e_entry, elf_notes) = parse_elf_notes_and_entry(image)?;
     if elf_e_entry != pvh_boot_entry_vaddr {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_ENTRY_MISMATCH,
+            elf_e_entry,
+            pvh_boot_entry_vaddr,
             format!(
                 "ELF e_entry 0x{elf_e_entry:x} disagrees with policy.pvh_boot_entry_vaddr 0x{pvh_boot_entry_vaddr:x}"
             ),
-            Some(elf_e_entry),
-            Some(pvh_boot_entry_vaddr),
         ));
     }
     for note in &elf_notes {
         for &xen_entry in &note.xen_phys32_entries {
             if xen_entry != pvh_boot_entry_vaddr {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_ENTRY_MISMATCH,
+                    xen_entry,
+                    pvh_boot_entry_vaddr,
                     format!(
                         "Xen PHYS32_ENTRY 0x{xen_entry:x} disagrees with policy.pvh_boot_entry_vaddr 0x{pvh_boot_entry_vaddr:x}"
                     ),
-                    Some(xen_entry),
-                    Some(pvh_boot_entry_vaddr),
                 ));
             }
         }
@@ -1971,14 +1899,14 @@ pub fn audit_bridge_closure(
             )
         })?;
     if os_step_vaddr != root_rx.vaddr() {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_INVALID_POLICY,
+            os_step_vaddr,
+            root_rx.vaddr(),
             format!(
                 "os_step_vaddr 0x{os_step_vaddr:x} must equal exact root_rx_range.start 0x{:x}",
                 root_rx.vaddr()
             ),
-            Some(os_step_vaddr),
-            Some(root_rx.vaddr()),
         ));
     }
 
@@ -2162,14 +2090,13 @@ pub fn audit_bridge_closure(
         }
         // Any non-file-backed zero-filled executable BSS tail (`p_memsz > p_filesz`) is unclassified!
         if seg.p_memsz > seg.p_filesz {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNCLASSIFIED_RX_BYTES,
+                seg.p_vaddr + seg.p_filesz,
                 format!(
                     "PF_X PT_LOAD at 0x{:x} has non-file-backed executable tail (p_memsz=0x{:x} > p_filesz=0x{:x})",
                     seg.p_vaddr, seg.p_memsz, seg.p_filesz
                 ),
-                Some(seg.p_vaddr + seg.p_filesz),
-                None,
             ));
         }
 
@@ -2203,13 +2130,12 @@ pub fn audit_bridge_closure(
             .filter(|iv| iv.lo >= seg_start && iv.hi <= seg_end)
             .collect();
         if seg_classified.is_empty() {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNCLASSIFIED_RX_BYTES,
+                seg_start,
                 format!(
                     "PF_X PT_LOAD segment [0x{seg_start:x}..0x{seg_end:x}) contains zero classified ranges"
                 ),
-                Some(seg_start),
-                None,
             ));
         }
 
@@ -2276,14 +2202,14 @@ pub fn audit_bridge_closure(
             ));
         }
         if pvh_boot_entry_vaddr != pm32.start {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::edge(
                 E_BRIDGE_ENTRY_MISMATCH,
+                pvh_boot_entry_vaddr,
+                pm32.start,
                 format!(
                     "pvh_boot_entry_vaddr 0x{pvh_boot_entry_vaddr:x} must equal pm32_boot_range.start 0x{:x}",
                     pm32.start
                 ),
-                Some(pvh_boot_entry_vaddr),
-                Some(pm32.start),
             ));
         }
         usize::try_from(pm32.len).map_err(|_| {
@@ -2311,22 +2237,21 @@ pub fn audit_bridge_closure(
             Some(InsnControl::FarJump32To64 { target, selector }) => {
                 let mode64_start_vaddr = bridge_start + mode64_start_off as u64;
                 if selector != 0x0008 || target != mode64_start_vaddr {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_UNAPPROVED_EXIT_TARGET,
+                        bridge_start,
+                        target,
                         format!(
                             "32-bit PVH far jump targets 0x{selector:04x}:0x{target:x}, expected 0x0008:0x{mode64_start_vaddr:x}"
                         ),
-                        Some(bridge_start),
-                        Some(target),
                     ));
                 }
             }
             _ => {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_FALLTHROUGH_OUT_OF_BOUNDS,
+                    bridge_start + mode64_start_off as u64,
                     "pm32_boot_range must terminate with a direct 0xEA far jump into 64-bit bridge code",
-                    Some(bridge_start + mode64_start_off as u64),
-                    None,
                 ));
             }
         }
@@ -2347,24 +2272,22 @@ pub fn audit_bridge_closure(
 
     // 5. Validate entry points land on exact decoded instruction boundaries.
     if !insns.contains_key(&pvh_boot_entry_vaddr) {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::at(
             E_BRIDGE_ENTRY_MISMATCH,
+            pvh_boot_entry_vaddr,
             format!(
                 "pvh_boot_entry_vaddr 0x{pvh_boot_entry_vaddr:x} is not a decoded instruction boundary in bridge_rx_range"
             ),
-            Some(pvh_boot_entry_vaddr),
-            None,
         ));
     }
     for &idt_vaddr in idt_entry_vaddrs {
         if idt_vaddr < mode64_start_vaddr || !insns.contains_key(&idt_vaddr) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNALIGNED_TARGET,
+                idt_vaddr,
                 format!(
                     "IDT entry 0x{idt_vaddr:x} is not a decoded 64-bit instruction boundary in bridge_rx_range"
                 ),
-                Some(idt_vaddr),
-                None,
             ));
         }
     }
@@ -2376,11 +2299,10 @@ pub fn audit_bridge_closure(
 
     for (&vaddr, insn) in &insns {
         let next_vaddr = vaddr.checked_add(insn.len as u64).ok_or_else(|| {
-            BridgeAuditError::with_addrs(
+            BridgeAuditError::at(
                 E_BRIDGE_FALLTHROUGH_OUT_OF_BOUNDS,
+                vaddr,
                 format!("next_vaddr overflow at 0x{vaddr:x}"),
-                Some(vaddr),
-                None,
             )
         })?;
         let mode_hi = if insn.mode == DecodeMode::Mode32Boot {
@@ -2396,13 +2318,13 @@ pub fn audit_bridge_closure(
 
         let check_fallthrough = |succs: &mut Vec<u64>| -> Result<(), BridgeAuditError> {
             if next_vaddr >= mode_hi || !insns.contains_key(&next_vaddr) {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_FALLTHROUGH_OUT_OF_BOUNDS,
+                    vaddr,
+                    next_vaddr,
                     format!(
                         "instruction at 0x{vaddr:x} falls through to 0x{next_vaddr:x} outside bridge bounds [0x{mode_lo:x}..0x{mode_hi:x})"
                     ),
-                    Some(vaddr),
-                    Some(next_vaddr),
                 ));
             }
             succs.push(next_vaddr);
@@ -2415,13 +2337,13 @@ pub fn audit_bridge_closure(
             if target >= bridge_start && target < bridge_end {
                 // Internal bridge transfer: must stay within same decode mode and hit exact insn boundary.
                 if target < mode_lo || target >= mode_hi || !insns.contains_key(&target) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_UNALIGNED_TARGET,
+                        vaddr,
+                        target,
                         format!(
                             "internal bridge branch at 0x{vaddr:x} targets unaligned/wrong-mode address 0x{target:x}"
                         ),
-                        Some(vaddr),
-                        Some(target),
                     ));
                 }
                 succs.push(target);
@@ -2431,13 +2353,13 @@ pub fn audit_bridge_closure(
             // Outgoing transfer leaving bridge_rx_range:
             // Mode32Boot may NEVER exit bridge_rx_range directly.
             if insn.mode == DecodeMode::Mode32Boot {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_UNAPPROVED_EXIT_TARGET,
+                    vaddr,
+                    target,
                     format!(
                         "32-bit boot instruction at 0x{vaddr:x} transfers outside bridge to 0x{target:x}"
                     ),
-                    Some(vaddr),
-                    Some(target),
                 ));
             }
 
@@ -2451,27 +2373,27 @@ pub fn audit_bridge_closure(
             // `E_BRIDGE_DIRECT_SUBSYSTEM_CALL` (even if `os_step_vaddr` is present elsewhere!).
             for sub in admitted_nonroot_ranges {
                 if sub.contains_addr(target) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_DIRECT_SUBSYSTEM_CALL,
+                        vaddr,
+                        target,
                         format!(
                             "bridge instruction at 0x{vaddr:x} directly targets non-root subsystem address 0x{target:x} inside [0x{:x}..+0x{:x}); all subsystem dispatch MUST go through os_step at 0x{os_step_vaddr:x}",
                             sub.start, sub.len
                         ),
-                        Some(vaddr),
-                        Some(target),
                     ));
                 }
             }
 
             // Rule 3: Any other external target (including mid-root e.g. `os_step_vaddr + 4`,
             // padding, RW memory, unmapped space) FAILS CLOSED with `E_BRIDGE_UNAPPROVED_EXIT_TARGET`!
-            Err(BridgeAuditError::with_addrs(
+            Err(BridgeAuditError::edge(
                 E_BRIDGE_UNAPPROVED_EXIT_TARGET,
+                vaddr,
+                target,
                 format!(
                     "bridge instruction at 0x{vaddr:x} transfers to unapproved target 0x{target:x} (ONLY exact os_step_vaddr 0x{os_step_vaddr:x} is permitted)"
                 ),
-                Some(vaddr),
-                Some(target),
             ))
         };
 
@@ -2495,13 +2417,13 @@ pub fn audit_bridge_closure(
             InsnControl::FarJump32To64 { target, selector } => {
                 if selector != 0x0008 || target != mode64_start_vaddr || !insns.contains_key(&target)
                 {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_UNAPPROVED_EXIT_TARGET,
+                        vaddr,
+                        target,
                         format!(
                             "unexpected 32-to-64 far jump at 0x{vaddr:x} -> 0x{selector:04x}:0x{target:x}"
                         ),
-                        Some(vaddr),
-                        Some(target),
                     ));
                 }
                 succs.push(target);
@@ -2533,13 +2455,13 @@ pub fn audit_bridge_closure(
         .filter(|addr| visited.contains(addr))
         .count();
     if boot_reachable_root_exits == 0 {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_ROOT_UNREACHABLE,
+            pvh_boot_entry_vaddr,
+            os_step_vaddr,
             format!(
                 "no reachable path from PVH boot entry 0x{pvh_boot_entry_vaddr:x} enters certified root os_step_vaddr 0x{os_step_vaddr:x}"
             ),
-            Some(pvh_boot_entry_vaddr),
-            Some(os_step_vaddr),
         ));
     }
 
@@ -2616,14 +2538,13 @@ fn check_rx_gap(
     allow_int3_trap_padding: bool,
 ) -> Result<(), BridgeAuditError> {
     if !allow_int3_trap_padding {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::at(
             E_BRIDGE_UNCLASSIFIED_RX_BYTES,
+            gap_lo,
             format!(
                 "unclassified executable RX gap [0x{gap_lo:x}..0x{gap_hi:x}) ({} bytes)",
                 gap_hi - gap_lo
             ),
-            Some(gap_lo),
-            None,
         ));
     }
     let delta = gap_lo - seg_p_vaddr;
@@ -2645,13 +2566,12 @@ fn check_rx_gap(
     for (idx, &b) in gap_slice.iter().enumerate() {
         if b != 0xCC {
             let bad_vaddr = gap_lo + idx as u64;
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNCLASSIFIED_RX_BYTES,
+                bad_vaddr,
                 format!(
                     "unclassified non-int3 executable byte 0x{b:02x} at 0x{bad_vaddr:x} inside RX gap [0x{gap_lo:x}..0x{gap_hi:x})"
                 ),
-                Some(bad_vaddr),
-                None,
             ));
         }
     }
@@ -3602,11 +3522,10 @@ fn decode_modrm_detailed(
     rex: Option<u8>,
 ) -> Result<ModRmDetailed, BridgeAuditError> {
     let modrm = *bytes.get(off).ok_or_else(|| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::at(
             E_BRIDGE_TRUNCATED_INSTRUCTION,
+            vaddr,
             format!("truncated ModRM byte at 0x{vaddr:x}"),
-            Some(vaddr),
-            None,
         )
     })?;
     let rex_r = rex.map_or(0u8, |r| (r >> 2) & 1);
@@ -3636,11 +3555,10 @@ fn decode_modrm_detailed(
 
     if rm_raw == 4 {
         let sib = *bytes.get(cur).ok_or_else(|| {
-            BridgeAuditError::with_addrs(
+            BridgeAuditError::at(
                 E_BRIDGE_TRUNCATED_INSTRUCTION,
+                vaddr,
                 format!("truncated SIB byte at 0x{vaddr:x}"),
-                Some(vaddr),
-                None,
             )
         })?;
         cur += 1;
@@ -3651,11 +3569,10 @@ fn decode_modrm_detailed(
         if mod_bits == 0 && base_raw == 5 {
             base = None;
             let raw = read_u32_le(bytes, cur).ok_or_else(|| {
-                BridgeAuditError::with_addrs(
+                BridgeAuditError::at(
                     E_BRIDGE_TRUNCATED_INSTRUCTION,
+                    vaddr,
                     format!("truncated SIB disp32 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 )
             })?;
             cur += 4;
@@ -3687,11 +3604,10 @@ fn decode_modrm_detailed(
         scale = 1;
         if mode == DecodeMode::Mode32Boot {
             let raw = read_u32_le(bytes, cur).ok_or_else(|| {
-                BridgeAuditError::with_addrs(
+                BridgeAuditError::at(
                     E_BRIDGE_TRUNCATED_INSTRUCTION,
+                    vaddr,
                     format!("truncated Mode32 disp32 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 )
             })?;
             cur += 4;
@@ -3771,21 +3687,19 @@ fn read_signed_imm(
         1 => Ok((i64::from(read_i8(bytes, off, vaddr)?), off + 1)),
         2 => {
             let v = read_u16_le(bytes, off).ok_or_else(|| {
-                BridgeAuditError::with_addrs(
+                BridgeAuditError::at(
                     E_BRIDGE_TRUNCATED_INSTRUCTION,
+                    vaddr,
                     format!("truncated imm16 at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 )
             })?;
             Ok((i64::from(v as i16), off + 2))
         }
         4 => Ok((i64::from(read_i32_le_checked(bytes, off, vaddr)?), off + 4)),
-        _ => Err(BridgeAuditError::with_addrs(
+        _ => Err(BridgeAuditError::at(
             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+            vaddr,
             format!("unsupported imm width {sz} at 0x{vaddr:x}"),
-            Some(vaddr),
-            None,
         )),
     }
 }
@@ -3960,29 +3874,26 @@ fn decode_detailed_insn(
             let dst = (rex_b << 3) | (opcode - 0xB8);
             let imm = if rex_w {
                 read_u64_le(bytes, cur).ok_or_else(|| {
-                    BridgeAuditError::with_addrs(
+                    BridgeAuditError::at(
                         E_BRIDGE_TRUNCATED_INSTRUCTION,
+                        vaddr,
                         format!("truncated mov imm64 at 0x{vaddr:x}"),
-                        Some(vaddr),
-                        None,
                     )
                 })?
             } else if has_66 {
                 u64::from(read_u16_le(bytes, cur).ok_or_else(|| {
-                    BridgeAuditError::with_addrs(
+                    BridgeAuditError::at(
                         E_BRIDGE_TRUNCATED_INSTRUCTION,
+                        vaddr,
                         format!("truncated mov imm16 at 0x{vaddr:x}"),
-                        Some(vaddr),
-                        None,
                     )
                 })?)
             } else {
                 u64::from(read_u32_le(bytes, cur).ok_or_else(|| {
-                    BridgeAuditError::with_addrs(
+                    BridgeAuditError::at(
                         E_BRIDGE_TRUNCATED_INSTRUCTION,
+                        vaddr,
                         format!("truncated mov imm32 at 0x{vaddr:x}"),
-                        Some(vaddr),
-                        None,
                     )
                 })?)
             };
@@ -4292,11 +4203,10 @@ fn decode_detailed_insn(
         0x8D => {
             let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
             let mem = m.mem.ok_or_else(|| {
-                BridgeAuditError::with_addrs(
+                BridgeAuditError::at(
                     E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                    vaddr,
                     format!("LEA requires memory operand at 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 )
             })?;
             DetailedOp::Lea {
@@ -4481,11 +4391,10 @@ fn decode_detailed_insn(
                 0x01 => {
                     let m = decode_modrm_detailed(bytes, cur, vaddr, mode, rex)?;
                     let mem = m.mem.ok_or_else(|| {
-                        BridgeAuditError::with_addrs(
+                        BridgeAuditError::at(
                             E_BRIDGE_UNCLASSIFIED_INSTRUCTION,
+                            vaddr,
                             format!("0x0F 0x01 requires mem operand at 0x{vaddr:x}"),
-                            Some(vaddr),
-                            None,
                         )
                     })?;
                     match m.reg_raw {
@@ -4662,11 +4571,10 @@ fn read_elf_vaddr_bytes(
     len: usize,
 ) -> Result<&[u8], BridgeAuditError> {
     let end = range_end_checked(vaddr, len as u64).ok_or_else(|| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::at(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            vaddr,
             format!("ELF memory read [0x{vaddr:x}..+0x{len:x}) overflowed u64"),
-            Some(vaddr),
-            None,
         )
     })?;
     for seg in image.pt_loads() {
@@ -4678,14 +4586,14 @@ fn read_elf_vaddr_bytes(
         };
         if vaddr >= seg.p_vaddr && end <= seg_end {
             if seg.p_paddr != seg.p_vaddr {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    vaddr,
+                    seg.p_paddr,
                     format!(
                         "PT_LOAD covering [0x{vaddr:x}..0x{end:x}) has non-identity p_paddr=0x{:x} != p_vaddr=0x{:x}",
                         seg.p_paddr, seg.p_vaddr
                     ),
-                    Some(vaddr),
-                    Some(seg.p_paddr),
                 ));
             }
             let delta = vaddr - seg.p_vaddr;
@@ -4694,36 +4602,32 @@ fn read_elf_vaddr_bytes(
                 .checked_add(delta)
                 .and_then(|o| usize::try_from(o).ok())
                 .ok_or_else(|| {
-                    BridgeAuditError::with_addrs(
+                    BridgeAuditError::at(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        vaddr,
                         format!("ELF file offset overflow for 0x{vaddr:x}"),
-                        Some(vaddr),
-                        None,
                     )
                 })?;
             let file_end = file_off.checked_add(len).ok_or_else(|| {
-                BridgeAuditError::with_addrs(
+                BridgeAuditError::at(
                     E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    vaddr,
                     format!("ELF slice end overflow for 0x{vaddr:x}"),
-                    Some(vaddr),
-                    None,
                 )
             })?;
             return image.bytes().get(file_off..file_end).ok_or_else(|| {
-                BridgeAuditError::with_addrs(
+                BridgeAuditError::at(
                     E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    vaddr,
                     format!("ELF file truncated for virtual range [0x{vaddr:x}..0x{end:x})"),
-                    Some(vaddr),
-                    None,
                 )
             });
         }
     }
-    Err(BridgeAuditError::with_addrs(
+    Err(BridgeAuditError::at(
         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+        vaddr,
         format!("virtual range [0x{vaddr:x}..0x{end:x}) is not file-backed in any PT_LOAD"),
-        Some(vaddr),
-        None,
     ))
 }
 
@@ -4848,19 +4752,17 @@ fn audit_pm32_boot_prefix(
             DetailedOp::Cli => saw_cli = true,
             DetailedOp::Cld => saw_cld = true,
             DetailedOp::Sti => {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    insn.vaddr,
                     format!("forbidden STI (IF=1) in PM32 boot prefix at 0x{:x}", insn.vaddr),
-                    Some(insn.vaddr),
-                    None,
                 ));
             }
             DetailedOp::Std => {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    insn.vaddr,
                     format!("forbidden STD (DF=1) in PM32 boot prefix at 0x{:x}", insn.vaddr),
-                    Some(insn.vaddr),
-                    None,
                 ));
             }
             DetailedOp::MovRegImm {
@@ -4897,14 +4799,13 @@ fn audit_pm32_boot_prefix(
                 match cr {
                     4 => {
                         if !val.has_bits_set(CR4_PAE, Some(Pm32RegKind::Cr4)) {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::at(
                                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                                insn.vaddr,
                                 format!(
                                     "PM32 mov cr4 at 0x{:x} fails to statically set CR4.PAE (0x20)",
                                     insn.vaddr
                                 ),
-                                Some(insn.vaddr),
-                                None,
                             ));
                         }
                         cr4_pae_set = true;
@@ -4913,50 +4814,47 @@ fn audit_pm32_boot_prefix(
                         Pm32Val::Const(c) => {
                             let cr3_val = u64::from(c);
                             if cr3_val != spec.pml4_vaddr {
-                                return Err(BridgeAuditError::with_addrs(
+                                return Err(BridgeAuditError::edge(
                                     E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                                    insn.vaddr,
+                                    cr3_val,
                                     format!(
                                         "PM32 mov cr3 at 0x{:x} installs 0x{cr3_val:x}, expected spec.pml4_vaddr 0x{:x}",
                                         insn.vaddr, spec.pml4_vaddr
                                     ),
-                                    Some(insn.vaddr),
-                                    Some(cr3_val),
                                 ));
                             }
                             derived_cr3 = Some(cr3_val);
                         }
                         _ => {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::at(
                                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                                insn.vaddr,
                                 format!(
                                     "PM32 mov cr3 at 0x{:x} installs non-constant PML4 address",
                                     insn.vaddr
                                 ),
-                                Some(insn.vaddr),
-                                None,
                             ));
                         }
                     },
                     0 => {
                         if !val.has_bits_set(CR0_PG | CR0_WP, Some(Pm32RegKind::Cr0)) {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::at(
                                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                                insn.vaddr,
                                 format!(
                                     "PM32 mov cr0 at 0x{:x} fails to statically set CR0.PG|WP (0x80010000)",
                                     insn.vaddr
                                 ),
-                                Some(insn.vaddr),
-                                None,
                             ));
                         }
                         cr0_pg_wp_set = true;
                     }
                     other => {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                            insn.vaddr,
                             format!("unexpected CR{other} write in PM32 boot at 0x{:x}", insn.vaddr),
-                            Some(insn.vaddr),
-                            None,
                         ));
                     }
                 }
@@ -4970,40 +4868,37 @@ fn audit_pm32_boot_prefix(
                     };
                     regs[usize::from(REG_RDX)] = Pm32Val::Unknown;
                 } else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        insn.vaddr,
                         format!(
                             "PM32 rdmsr at 0x{:x} targets MSR other than IA32_EFER (0xC0000080)",
                             insn.vaddr
                         ),
-                        Some(insn.vaddr),
-                        None,
                     ));
                 }
             }
             DetailedOp::Wrmsr => {
                 if regs[usize::from(REG_RCX)] != Pm32Val::Const(MSR_IA32_EFER) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        insn.vaddr,
                         format!(
                             "PM32 wrmsr at 0x{:x} writes non-IA32_EFER MSR",
                             insn.vaddr
                         ),
-                        Some(insn.vaddr),
-                        None,
                     ));
                 }
                 if !regs[usize::from(REG_RAX)]
                     .has_bits_set(EFER_LME | EFER_NXE, Some(Pm32RegKind::Efer))
                 {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        insn.vaddr,
                         format!(
                             "PM32 wrmsr(EFER) at 0x{:x} fails to statically set EFER.LME|NXE (0x900)",
                             insn.vaddr
                         ),
-                        Some(insn.vaddr),
-                        None,
                     ));
                 }
                 efer_lme_nxe_set = true;
@@ -5075,25 +4970,24 @@ fn audit_pm32_boot_prefix(
             }
             DetailedOp::Lgdt { mem } => {
                 let gdtr = eval_pm32_addr(mem, &regs).ok_or_else(|| {
-                    BridgeAuditError::with_addrs(
+                    BridgeAuditError::at(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        insn.vaddr,
                         format!(
                             "PM32 lgdt at 0x{:x} does not resolve to a constant GDTR address",
                             insn.vaddr
                         ),
-                        Some(insn.vaddr),
-                        None,
                     )
                 })?;
                 if !range_contains_span(spec.gdt_idt_range, gdtr, 10) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        insn.vaddr,
+                        gdtr,
                         format!(
                             "PM32 lgdt at 0x{:x} loads GDTR 0x{gdtr:x} outside gdt_idt_range [0x{:x}..+0x{:x})",
                             insn.vaddr, spec.gdt_idt_range.start, spec.gdt_idt_range.len
                         ),
-                        Some(insn.vaddr),
-                        Some(gdtr),
                     ));
                 }
                 derived_gdtr = Some(gdtr);
@@ -5103,14 +4997,13 @@ fn audit_pm32_boot_prefix(
                 selector: _,
             } => break,
             _ => {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    insn.vaddr,
                     format!(
                         "unexpected instruction {:?} in PM32 boot prefix at 0x{:x}",
                         insn.op, insn.vaddr
                     ),
-                    Some(insn.vaddr),
-                    None,
                 ));
             }
         }
@@ -5175,11 +5068,10 @@ fn verify_identity_mapped_file_backed_span(
     label: &str,
 ) -> Result<(), BridgeAuditError> {
     let len_usize = usize::try_from(len).map_err(|_| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::at(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            vaddr,
             format!("{label} span length {len} exceeds usize"),
-            Some(vaddr),
-            None,
         )
     })?;
     let _ = read_elf_vaddr_bytes(image, vaddr, len_usize)?;
@@ -5188,14 +5080,14 @@ fn verify_identity_mapped_file_backed_span(
     while page < hi {
         let perms = walk_static_page_table(image, pml4_vaddr, page_tables_range, page)?;
         if !perms.present || perms.user || !perms.nx || perms.paddr != page {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::edge(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                page,
+                perms.paddr,
                 format!(
                     "{label} page 0x{page:x} must be identity-mapped Ring-0 NX=1 (got present={} user={} nx={} paddr=0x{:x})",
                     perms.present, perms.user, perms.nx, perms.paddr
                 ),
-                Some(page),
-                Some(perms.paddr),
             ));
         }
         page += PAGE_SIZE;
@@ -5222,22 +5114,22 @@ fn audit_elf_gdt(
     let gdt_base = read_elf_u64(image, gdtr_vaddr + 2)?;
     let table_len = u64::from(limit) + 1;
     if table_len < 24 {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            gdtr_vaddr,
+            gdt_base,
             format!("GDT limit {limit} too small (need >= 23 for null + 0x08 + 0x10)"),
-            Some(gdtr_vaddr),
-            Some(gdt_base),
         ));
     }
     if !range_contains_span(gdt_idt_range, gdt_base, table_len) {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            gdtr_vaddr,
+            gdt_base,
             format!(
                 "GDT [0x{gdt_base:x}..+0x{table_len:x}) lies outside gdt_idt_range [0x{:x}..+0x{:x})",
                 gdt_idt_range.start, gdt_idt_range.len
             ),
-            Some(gdtr_vaddr),
-            Some(gdt_base),
         ));
     }
     verify_identity_mapped_file_backed_span(
@@ -5251,11 +5143,10 @@ fn audit_elf_gdt(
 
     let null_desc = read_elf_u64(image, gdt_base)?;
     if null_desc != 0 {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::at(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            gdt_base,
             format!("GDT[0] null descriptor must be 0, found 0x{null_desc:016x}"),
-            Some(gdt_base),
-            None,
         ));
     }
     let code_desc = read_elf_u64(image, gdt_base + 8)?;
@@ -5263,26 +5154,24 @@ fn audit_elf_gdt(
     let code_flags = ((code_desc >> 52) & 0x0F) as u8;
     // Present(0x80) | DPL=0(0x00) | S=1(0x10) | Exec=1(0x08); L=1(0x02) & D=0(0x04 clear)
     if (code_acc & 0xF8) != 0x98 || (code_flags & 0x06) != 0x02 {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::at(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            gdt_base + 8,
             format!(
                 "GDT selector 0x0008 (0x{code_desc:016x}) is not a valid 64-bit Ring-0 code segment"
             ),
-            Some(gdt_base + 8),
-            None,
         ));
     }
     let data_desc = read_elf_u64(image, gdt_base + 16)?;
     let data_acc = ((data_desc >> 40) & 0xFF) as u8;
     // Present(0x80) | DPL=0(0x00) | S=1(0x10) | Exec=0 | Writable=1(0x02)
     if (data_acc & 0xFA) != 0x92 {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::at(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            gdt_base + 16,
             format!(
                 "GDT selector 0x0010 (0x{data_desc:016x}) is not a valid Ring-0 writable data segment"
             ),
-            Some(gdt_base + 16),
-            None,
         ));
     }
     Ok(gdt_base)
@@ -5316,13 +5205,13 @@ fn walk_static_page_table(
 
     for (level, &idx) in indices.iter().enumerate() {
         if !range_contains_span(page_tables_range, table_addr, PAGE_SIZE) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::edge(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                vaddr,
+                table_addr,
                 format!(
                     "page-table walk for 0x{vaddr:x} level {level} references table 0x{table_addr:x} outside page_tables_range"
                 ),
-                Some(vaddr),
-                Some(table_addr),
             ));
         }
         let entry = read_elf_u64(image, table_addr + idx * 8)?;
@@ -5378,54 +5267,50 @@ fn audit_static_wx_page_tables(
             let perms = walk_static_page_table(image, pml4_vaddr, spec.page_tables_range, page)?;
             if !expect_present {
                 if perms.present {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        page,
                         format!(
                             "{label} page 0x{page:x} must be unmapped (P=0) in static page tables"
                         ),
-                        Some(page),
-                        None,
                     ));
                 }
             } else {
                 if !perms.present {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        page,
                         format!(
                             "{label} page 0x{page:x} is unmapped (P=0) in static page tables"
                         ),
-                        Some(page),
-                        None,
                     ));
                 }
                 if perms.paddr != page {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        page,
+                        perms.paddr,
                         format!(
                             "{label} page 0x{page:x} maps to non-identity paddr 0x{:x}",
                             perms.paddr
                         ),
-                        Some(page),
-                        Some(perms.paddr),
                     ));
                 }
                 if perms.user {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        page,
                         format!("{label} page 0x{page:x} has forbidden U/S=1 bit"),
-                        Some(page),
-                        None,
                     ));
                 }
                 if perms.writable != expect_rw || perms.nx != expect_nx {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        page,
                         format!(
                             "{label} page 0x{page:x} W^X mismatch: got RW={} NX={}, expected RW={expect_rw} NX={expect_nx}",
                             perms.writable, perms.nx
                         ),
-                        Some(page),
-                        None,
                     ));
                 }
             }
@@ -5495,14 +5380,14 @@ fn audit_static_wx_page_tables(
         while page < hi {
             let perms = walk_static_page_table(image, pml4_vaddr, spec.page_tables_range, page)?;
             if !perms.present || perms.user || !perms.nx || perms.paddr != page {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    page,
+                    perms.paddr,
                     format!(
                         "{label} page 0x{page:x} must be identity-mapped Ring-0 with NX=1 (got present={} user={} nx={} paddr=0x{:x})",
                         perms.present, perms.user, perms.nx, perms.paddr
                     ),
-                    Some(page),
-                    Some(perms.paddr),
                 ));
             }
             page += PAGE_SIZE;
@@ -5626,11 +5511,10 @@ fn audit_mode64_boot_prologue_and_idt(
         match insn.op {
             DetailedOp::Cld => st.df_clear = true,
             DetailedOp::Std => {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    pc,
                     format!("forbidden STD (DF=1) in 64-bit boot prologue at 0x{pc:x}"),
-                    Some(pc),
-                    None,
                 ));
             }
             DetailedOp::MovRegImm {
@@ -5837,23 +5721,22 @@ fn audit_mode64_boot_prologue_and_idt(
             }
             DetailedOp::Lidt { mem } => {
                 let idtr = eval_const_mem_addr(mem, next, &st.regs).ok_or_else(|| {
-                    BridgeAuditError::with_addrs(
+                    BridgeAuditError::at(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        pc,
                         format!(
                             "Mode64 lidt at 0x{pc:x} does not resolve to a constant IDTR address"
                         ),
-                        Some(pc),
-                        None,
                     )
                 })?;
                 if !range_contains_span(spec.gdt_idt_range, idtr, 10) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        pc,
+                        idtr,
                         format!(
                             "Mode64 lidt at 0x{pc:x} loads IDTR 0x{idtr:x} outside gdt_idt_range"
                         ),
-                        Some(pc),
-                        Some(idtr),
                     ));
                 }
                 idtr_candidates.insert(idtr);
@@ -5947,14 +5830,13 @@ fn audit_mode64_boot_prologue_and_idt(
             DetailedOp::MovSreg { src } => {
                 if let Some(sel) = st.regs[usize::from(src)] {
                     if (sel & 0xFFFF) != 0x0010 {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                            pc,
                             format!(
                                 "Mode64 mov sreg at 0x{pc:x} loads selector 0x{:04x}, expected 0x0010",
                                 sel & 0xFFFF
                             ),
-                            Some(pc),
-                            None,
                         ));
                     }
                 }
@@ -6027,24 +5909,24 @@ fn audit_mode64_boot_prologue_and_idt(
     }
 
     if !runtime_entry_reached {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            derived_mode64_entry_vaddr,
+            spec.runtime_loop_entry_vaddr,
             format!(
                 "runtime_loop_entry_vaddr 0x{:x} is unreachable from Mode64 boot entry 0x{derived_mode64_entry_vaddr:x}",
                 spec.runtime_loop_entry_vaddr
             ),
-            Some(derived_mode64_entry_vaddr),
-            Some(spec.runtime_loop_entry_vaddr),
         ));
     }
     if !runtime_entry_rsp_ok {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            derived_mode64_entry_vaddr,
+            stack_top,
             format!(
                 "Mode64 boot prologue does not initialize rsp = stack_top (0x{stack_top:x}) on all paths reaching runtime_loop_entry_vaddr"
             ),
-            Some(derived_mode64_entry_vaddr),
-            Some(stack_top),
         ));
     }
     if idtr_candidates.len() != 1 {
@@ -6073,23 +5955,23 @@ fn audit_mode64_boot_prologue_and_idt(
     let idt_len = u64::from(idt_limit) + 1;
     let min_idt_len = (IDT_ARCH_VECTOR_COUNT * 16) as u64;
     if idt_len < min_idt_len {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            idtr_vaddr,
+            idt_base_vaddr,
             format!(
                 "IDT limit {idt_limit} covers only {idt_len} bytes, need >= {min_idt_len} for all 32 exception vectors"
             ),
-            Some(idtr_vaddr),
-            Some(idt_base_vaddr),
         ));
     }
     if !range_contains_span(spec.gdt_idt_range, idt_base_vaddr, idt_len) {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            idtr_vaddr,
+            idt_base_vaddr,
             format!(
                 "IDT [0x{idt_base_vaddr:x}..+0x{idt_len:x}) lies outside gdt_idt_range"
             ),
-            Some(idtr_vaddr),
-            Some(idt_base_vaddr),
         ));
     }
     // Prove EVERY IDT page is identity-mapped (`phys == virt`, `P=1`, `NX=1`) AND file-backed in a
@@ -6116,25 +5998,24 @@ fn audit_mode64_boot_prologue_and_idt(
         let reserved = read_elf_u32(image, desc_addr + 12)?;
 
         if selector != 0x0008 || ist != 0 || type_attr != 0x8E || reserved != 0 {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                desc_addr,
                 format!(
                     "IDT[{vec_idx}] invalid 64-bit interrupt gate: selector=0x{selector:04x} ist={ist} type_attr=0x{type_attr:02x} reserved=0x{reserved:x}"
                 ),
-                Some(desc_addr),
-                None,
             ));
         }
         let handler_vaddr =
             u64::from(off_lo) | (u64::from(off_mid) << 16) | (u64::from(off_hi) << 32);
         if handler_vaddr < derived_mode64_entry_vaddr || !insns.contains_key(&handler_vaddr) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::edge(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                desc_addr,
+                handler_vaddr,
                 format!(
                     "IDT[{vec_idx}] handler 0x{handler_vaddr:x} does not land on a decoded Mode64 instruction boundary inside bridge_rx_range"
                 ),
-                Some(desc_addr),
-                Some(handler_vaddr),
             ));
         }
         idt_handler_vaddrs.push(handler_vaddr);
@@ -6372,46 +6253,41 @@ fn audit_idt_handlers(
     for &pc in &idt_top_nodes {
         let op = insns[&pc].op;
         if op == DetailedOp::Iretq {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                pc,
                 format!("IDT fault handler at 0x{pc:x} executes forbidden iretq (must be terminal)"),
-                Some(pc),
-                None,
             ));
         }
         if op == DetailedOp::Ret {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                pc,
                 format!("top-level IDT fault handler at 0x{pc:x} executes forbidden ret"),
-                Some(pc),
-                None,
             ));
         }
         if root_exit_insns.contains(&pc) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                pc,
                 format!("IDT fault handler at 0x{pc:x} calls os_step"),
-                Some(pc),
-                None,
             ));
         }
         if is_privileged_boot_op(op) || op_writes_non_stack_memory(op) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                pc,
                 format!(
                     "IDT fault handler at 0x{pc:x} executes forbidden privileged/memory-write op {:?}",
                     op
                 ),
-                Some(pc),
-                None,
             ));
         }
         if !reaches_hlt.contains(&pc) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                pc,
                 format!("IDT fault handler node 0x{pc:x} cannot reach terminal hlt"),
-                Some(pc),
-                None,
             ));
         }
         if let Some(&callee) = internal_call_targets.get(&pc) {
@@ -6433,14 +6309,13 @@ fn audit_idt_handlers(
             || is_privileged_boot_op(op)
             || op_writes_non_stack_memory(op)
         {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                pc,
                 format!(
                     "helper called from IDT handler executes forbidden op {:?} at 0x{pc:x}",
                     op
                 ),
-                Some(pc),
-                None,
             ));
         }
     }
@@ -6487,49 +6362,44 @@ fn check_helper_mem_write_not_ret_slot(
         .index
         .is_some_and(|ix| st.reg_rsp_off[usize::from(ix)].is_some());
     if idx_is_rsp {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::at(
             E_BRIDGE_UNSAFE_HELPER_RET,
+            pc,
             format!("helper at 0x{pc:x} performs indexed stack write that may overwrite [rsp] return slot"),
-            Some(pc),
-            None,
         ));
     }
     if let Some(b_off) = base_off {
         if mem.index.is_some() {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNSAFE_HELPER_RET,
+                pc,
                 format!("helper at 0x{pc:x} performs indexed write relative to stack pointer"),
-                Some(pc),
-                None,
             ));
         }
         let off = b_off.checked_add(mem.disp).ok_or_else(|| {
-            BridgeAuditError::with_addrs(
+            BridgeAuditError::at(
                 E_BRIDGE_UNSAFE_HELPER_RET,
+                pc,
                 format!("helper stack write offset overflow at 0x{pc:x}"),
-                Some(pc),
-                None,
             )
         })?;
         let end = off.checked_add(i64::from(width)).ok_or_else(|| {
-            BridgeAuditError::with_addrs(
+            BridgeAuditError::at(
                 E_BRIDGE_UNSAFE_HELPER_RET,
+                pc,
                 format!("helper stack write end overflow at 0x{pc:x}"),
-                Some(pc),
-                None,
             )
         })?;
         // `[0..8)` relative to helper entry `rsp_0` is the saved return address!
         // Reject ANY write reaching >= 0 (return slot or caller frame) or below current rsp.
         if end > 0 || off < st.rsp_delta {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNSAFE_HELPER_RET,
+                pc,
                 format!(
                     "helper write at 0x{pc:x} targets stack offset [{off}..{end}) overlapping return slot [0..8) or outside frame [{}, 0)",
                     st.rsp_delta
                 ),
-                Some(pc),
-                None,
             ));
         }
     }
@@ -6544,11 +6414,10 @@ fn audit_internal_helpers(
     // 1. Top-level boot/runtime/IDT code MUST NEVER execute `ret`!
     for &pc in ctx.top_level_nodes {
         if ctx.insns[&pc].op == DetailedOp::Ret {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNSAFE_HELPER_RET,
+                pc,
                 format!("top-level bridge code at 0x{pc:x} executes ret without a valid caller frame"),
-                Some(pc),
-                None,
             ));
         }
     }
@@ -6559,32 +6428,31 @@ fn audit_internal_helpers(
 
     for &h in ctx.helper_entries {
         if idt_entry_set.contains(&h) || ctx.reserved_top_entries.contains(&h) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNSAFE_HELPER_RET,
+                h,
                 format!("internal call target 0x{h:x} aliases a top-level or IDT fault handler entry"),
-                Some(h),
-                None,
             ));
         }
         let body = bfs_intra([h], ctx.intra_succs, None);
         let mut callees = BTreeSet::new();
         for &pc in &body {
             if idt_entry_set.contains(&pc) || ctx.idt_only_nodes.contains(&pc) {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_UNSAFE_HELPER_RET,
+                    pc,
+                    h,
                     format!(
                         "helper 0x{h:x} body node 0x{pc:x} overlaps terminal IDT fault stub"
                     ),
-                    Some(pc),
-                    Some(h),
                 ));
             }
             if ctx.insns[&pc].op == DetailedOp::Iretq {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_UNSAFE_HELPER_RET,
+                    pc,
+                    h,
                     format!("helper 0x{h:x} executes forbidden iretq at 0x{pc:x}"),
-                    Some(pc),
-                    Some(h),
                 ));
             }
             if let Some(&callee) = ctx.internal_call_targets.get(&pc) {
@@ -6610,11 +6478,10 @@ fn audit_internal_helpers(
             match color.get(&node).copied().unwrap_or(0) {
                 2 => continue,
                 1 => {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_UNSAFE_HELPER_RET,
+                        node,
                         format!("recursive helper call cycle detected at 0x{node:x}"),
-                        Some(node),
-                        None,
                     ));
                 }
                 _ => {}
@@ -6625,13 +6492,13 @@ fn audit_internal_helpers(
                 for &callee in callees {
                     match color.get(&callee).copied().unwrap_or(0) {
                         1 => {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::edge(
                                 E_BRIDGE_UNSAFE_HELPER_RET,
+                                node,
+                                callee,
                                 format!(
                                     "recursive helper call edge 0x{node:x} -> 0x{callee:x} forbidden"
                                 ),
-                                Some(node),
-                                Some(callee),
                             ));
                         }
                         0 => stack.push((callee, false)),
@@ -6659,31 +6526,31 @@ fn audit_internal_helpers(
                 | DetailedOp::PushMem { mem: _ } => {
                     st.rsp_delta -= 8;
                     if st.rsp_delta < -4096 {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
+                            h,
                             format!("helper 0x{h:x} stack frame exceeds 4 KiB at 0x{pc:x}"),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     st.reg_rsp_off[usize::from(REG_RSP)] = Some(st.rsp_delta);
                 }
                 DetailedOp::PopReg { dst } => {
                     if dst == REG_RSP {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
+                            h,
                             format!("helper 0x{h:x} executes forbidden `pop rsp` at 0x{pc:x}"),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     st.rsp_delta += 8;
                     if st.rsp_delta > 0 {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
+                            h,
                             format!("helper 0x{h:x} stack underflows past return slot at 0x{pc:x}"),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     st.reg_rsp_off[usize::from(REG_RSP)] = Some(st.rsp_delta);
@@ -6702,21 +6569,21 @@ fn audit_internal_helpers(
                         st.rsp_delta.checked_add(imm)
                     }
                     .ok_or_else(|| {
-                        BridgeAuditError::with_addrs(
+                        BridgeAuditError::edge(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
+                            h,
                             format!("helper 0x{h:x} rsp arithmetic overflow at 0x{pc:x}"),
-                            Some(pc),
-                            Some(h),
                         )
                     })?;
                     if !(-4096..=0).contains(&next_delta) {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
+                            h,
                             format!(
                                 "helper 0x{h:x} rsp_delta={next_delta} out of [-4096..0] at 0x{pc:x}"
                             ),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     st.rsp_delta = next_delta;
@@ -6725,19 +6592,19 @@ fn audit_internal_helpers(
                 DetailedOp::MovRegReg { dst, src, width } => {
                     if dst == REG_RSP {
                         let Some(new_d) = (width == 8).then(|| st.reg_rsp_off[usize::from(src)]).flatten() else {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::edge(
                                 E_BRIDGE_UNSAFE_HELPER_RET,
+                                pc,
+                                h,
                                 format!("helper 0x{h:x} overwrites rsp with non-tracked value at 0x{pc:x}"),
-                                Some(pc),
-                                Some(h),
                             ));
                         };
                         if !(-4096..=0).contains(&new_d) {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::edge(
                                 E_BRIDGE_UNSAFE_HELPER_RET,
+                                pc,
+                                h,
                                 format!("helper 0x{h:x} sets out-of-range rsp_delta={new_d} at 0x{pc:x}"),
-                                Some(pc),
-                                Some(h),
                             ));
                         }
                         st.rsp_delta = new_d;
@@ -6760,19 +6627,19 @@ fn audit_internal_helpers(
                     };
                     if dst == REG_RSP {
                         let Some(new_d) = derived_off else {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::edge(
                                 E_BRIDGE_UNSAFE_HELPER_RET,
+                                pc,
+                                h,
                                 format!("helper 0x{h:x} computes untracked lea rsp at 0x{pc:x}"),
-                                Some(pc),
-                                Some(h),
                             ));
                         };
                         if !(-4096..=0).contains(&new_d) {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::edge(
                                 E_BRIDGE_UNSAFE_HELPER_RET,
+                                pc,
+                                h,
                                 format!("helper 0x{h:x} sets out-of-range rsp_delta={new_d} at 0x{pc:x}"),
-                                Some(pc),
-                                Some(h),
                             ));
                         }
                         st.rsp_delta = new_d;
@@ -6795,11 +6662,11 @@ fn audit_internal_helpers(
                 DetailedOp::XchgMemReg { mem, reg, width } => {
                     check_helper_mem_write_not_ret_slot(mem, width, &st, pc)?;
                     if reg == REG_RSP {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
+                            h,
                             format!("helper 0x{h:x} modifies rsp via xchg at 0x{pc:x}"),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     st.reg_rsp_off[usize::from(reg)] = None;
@@ -6807,11 +6674,11 @@ fn audit_internal_helpers(
                 DetailedOp::RepMovs { width: _, rep: _ }
                 | DetailedOp::RepStos { width: _, rep: _ } => {
                     if st.reg_rsp_off[usize::from(REG_RDI)].is_some() {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
+                            h,
                             format!("helper 0x{h:x} executes rep movs/stos targeting stack at 0x{pc:x}"),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     st.reg_rsp_off[usize::from(REG_RCX)] = None;
@@ -6825,14 +6692,14 @@ fn audit_internal_helpers(
                 }
                 DetailedOp::Ret => {
                     if st.rsp_delta != 0 {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
+                            h,
                             format!(
                                 "helper 0x{h:x} returns with unbalanced stack rsp_delta={} at 0x{pc:x}",
                                 st.rsp_delta
                             ),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     continue;
@@ -6845,11 +6712,11 @@ fn audit_internal_helpers(
                     b_high8,
                 } => {
                     if a == REG_RSP || b == REG_RSP {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
+                            h,
                             format!("helper 0x{h:x} modifies rsp via xchg at 0x{pc:x}"),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     if width == 8 && !a_high8 && !b_high8 {
@@ -6908,14 +6775,14 @@ fn audit_internal_helpers(
                 | DetailedOp::SetccReg { dst }
                 | DetailedOp::MovFromCr { cr: _, dst } => {
                     if dst == REG_RSP {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
+                            h,
                             format!(
                                 "helper 0x{h:x} executes untracked write {:?} to rsp at 0x{pc:x}",
                                 insn.op
                             ),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     st.reg_rsp_off[usize::from(dst)] = None;
@@ -6936,11 +6803,11 @@ fn audit_internal_helpers(
                     st.reg_rsp_off[usize::from(REG_RCX)] = None;
                 }
                 DetailedOp::Std => {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        pc,
+                        h,
                         format!("forbidden STD (DF=1) in helper 0x{h:x} at 0x{pc:x}"),
-                        Some(pc),
-                        Some(h),
                     ));
                 }
                 DetailedOp::Nop
@@ -6990,14 +6857,14 @@ fn audit_internal_helpers(
                     }
                     if let Some(existing) = states.get_mut(&succ) {
                         if existing.rsp_delta != st.rsp_delta {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::edge(
                                 E_BRIDGE_UNSAFE_HELPER_RET,
+                                succ,
+                                h,
                                 format!(
                                     "helper 0x{h:x} has inconsistent stack depth ({} vs {}) at merge 0x{succ:x}",
                                     existing.rsp_delta, st.rsp_delta
                                 ),
-                                Some(succ),
-                                Some(h),
                             ));
                         }
                         let mut changed = false;
@@ -7538,22 +7405,21 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
     for &h in &mmio_helpers {
         // Must be strictly unreachable from runtime loop AND IDT handlers!
         if inp.runtime_reachable_all.contains(&h) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::edge(
                 E_BRIDGE_BOOT_REACHABLE_FROM_RUNTIME,
+                h,
+                inp.spec.runtime_loop_entry_vaddr,
                 format!(
                     "boot-only MMIO mapper helper 0x{h:x} is reachable from runtime_loop_entry_vaddr 0x{:x}",
                     inp.spec.runtime_loop_entry_vaddr
                 ),
-                Some(h),
-                Some(inp.spec.runtime_loop_entry_vaddr),
             ));
         }
         if inp.idt_called_helpers.contains(&h) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                h,
                 format!("boot-only MMIO mapper helper 0x{h:x} is called by an IDT handler"),
-                Some(h),
-                None,
             ));
         }
 
@@ -7565,11 +7431,10 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
             }
         }
         if boot_call_sites.is_empty() {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                h,
                 format!("boot MMIO mapper helper 0x{h:x} is never invoked by boot setup"),
-                Some(h),
-                None,
             ));
         }
 
@@ -7651,11 +7516,11 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
         while let Some(key) = queue.pop_front() {
             mmio_steps += 1;
             if mmio_steps > 20_000 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                    key.0,
+                    h,
                     format!("boot MMIO mapper 0x{h:x} dataflow exceeded iteration limit"),
-                    Some(key.0),
-                    Some(h),
                 ));
             }
 
@@ -7671,35 +7536,35 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                 }
                 DetailedOp::MovToCr { cr: 3, src } => {
                     if st.regs[usize::from(src)] != MmioSym::Cr3Reload {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                            pc,
+                            h,
                             format!(
                                 "boot MMIO mapper 0x{h:x} writes CR3 at 0x{pc:x} from non-CR3-reloaded register"
                             ),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     verified_cr3_reload = true;
                     push_mmio(&mut states, &mut queue, next, st);
                 }
                 DetailedOp::MovToCr { cr, src: _ } => {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        pc,
+                        h,
                         format!("boot MMIO mapper 0x{h:x} writes unexpected CR{cr} at 0x{pc:x}"),
-                        Some(pc),
-                        Some(h),
                     ));
                 }
                 DetailedOp::Lgdt { mem: _ } | DetailedOp::Lidt { mem: _ } | DetailedOp::Wrmsr => {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        pc,
+                        h,
                         format!(
                             "boot MMIO mapper 0x{h:x} executes forbidden privileged op {:?} at 0x{pc:x}",
                             insn.op
                         ),
-                        Some(pc),
-                        Some(h),
                     ));
                 }
                 DetailedOp::Invlpg { mem: _ } => {
@@ -8014,25 +7879,25 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                             || !has_bounded_cursor
                             || !st.cursor_bump_available
                         {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::edge(
                                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                                pc,
+                                h,
                                 format!(
                                     "boot MMIO mapper 0x{h:x} mutates pool cursor at 0x{pc:x} without fresh `< pool_end` bounds check (op={op:?} imm={imm} bounded={has_bounded_cursor} bump_avail={})",
                                     st.cursor_bump_available
                                 ),
-                                Some(pc),
-                                Some(h),
                             ));
                         }
                         st.cursor_bump_available = false;
                     } else {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                            pc,
+                            h,
                             format!(
                                 "boot MMIO mapper 0x{h:x} performs unclassified memory ALU at 0x{pc:x}"
                             ),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     st.flags = MmioFlags::None;
@@ -8041,13 +7906,13 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                 DetailedOp::StoreMemReg { mem, src, width } => {
                     if let Some(lvl) = classify_table_mem(mem, &st) {
                         if width != 8 {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::edge(
                                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                                pc,
+                                h,
                                 format!(
                                     "boot MMIO mapper 0x{h:x} writes non-64-bit PTE (width={width}) at 0x{pc:x}"
                                 ),
-                                Some(pc),
-                                Some(h),
                             ));
                         }
                         let src_val = st.regs[usize::from(src)];
@@ -8082,13 +7947,13 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                                     }
                                 }
                                 other => {
-                                    return Err(BridgeAuditError::with_addrs(
+                                    return Err(BridgeAuditError::edge(
                                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                                        pc,
+                                        h,
                                         format!(
                                             "boot MMIO mapper 0x{h:x} stores invalid intermediate PTE {other:?} into {lvl:?} at 0x{pc:x} (must be fresh bumped `< pool_end` PoolCursorBounded with P|RW and !PS)"
                                         ),
-                                        Some(pc),
-                                        Some(h),
                                     ));
                                 }
                             },
@@ -8100,13 +7965,13 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                                     verified_2m_nx_leaf_store = true;
                                 }
                                 other => {
-                                    return Err(BridgeAuditError::with_addrs(
+                                    return Err(BridgeAuditError::edge(
                                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                                        pc,
+                                        h,
                                         format!(
                                             "boot MMIO mapper 0x{h:x} stores invalid/unbound leaf PTE {other:?} into Pd at 0x{pc:x} (must be Bar0Frame2M derived from rdi & ~0x1fffff with P|RW|PS|NX)"
                                         ),
-                                        Some(pc),
-                                        Some(h),
                                     ));
                                 }
                             },
@@ -8115,13 +7980,13 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                     {
                         // Safe stack spill inside audited balanced helper frame.
                     } else {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                            pc,
+                            h,
                             format!(
                                 "boot MMIO mapper 0x{h:x} stores to non-table or improperly-addressed memory {mem:?} at 0x{pc:x}"
                             ),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     push_mmio(&mut states, &mut queue, next, st);
@@ -8132,13 +7997,13 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                     width: _,
                 } => {
                     if mem.base != Some(REG_RSP) || mem.rip_relative || mem.index.is_some() {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                            pc,
+                            h,
                             format!(
                                 "boot MMIO mapper 0x{h:x} performs immediate store to non-stack memory at 0x{pc:x}"
                             ),
-                            Some(pc),
-                            Some(h),
                         ));
                     }
                     push_mmio(&mut states, &mut queue, next, st);
@@ -8159,14 +8024,14 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                 }
                 | DetailedOp::RepMovs { width: _, rep: _ }
                 | DetailedOp::RepStos { width: _, rep: _ } => {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        pc,
+                        h,
                         format!(
                             "boot MMIO mapper 0x{h:x} performs unsupported memory write {:?} at 0x{pc:x}",
                             insn.op
                         ),
-                        Some(pc),
-                        Some(h),
                     ));
                 }
                 DetailedOp::Lea {
@@ -8237,11 +8102,11 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                 }
                 DetailedOp::Ret | DetailedOp::Hlt | DetailedOp::Iretq => {}
                 DetailedOp::Std => {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        pc,
+                        h,
                         format!("forbidden STD (DF=1) in boot MMIO mapper 0x{h:x} at 0x{pc:x}"),
-                        Some(pc),
-                        Some(h),
                     ));
                 }
                 DetailedOp::Nop
@@ -8267,42 +8132,40 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
         }
 
         if !verified_pml4_root {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::edge(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                h,
+                inp.spec.pml4_vaddr,
                 format!(
                     "boot MMIO mapper 0x{h:x} does not root page-table walk at spec.pml4_vaddr 0x{:x}",
                     inp.spec.pml4_vaddr
                 ),
-                Some(h),
-                Some(inp.spec.pml4_vaddr),
             ));
         }
         if !verified_pml4_alloc || !verified_pdpt_alloc {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::edge(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                h,
+                pool_end,
                 format!(
                     "boot MMIO mapper 0x{h:x} does not prove `< pool_end` bounds-checked intermediate PT allocations across PML4 ({verified_pml4_alloc}) and PDPT ({verified_pdpt_alloc})"
                 ),
-                Some(h),
-                Some(pool_end),
             ));
         }
         if !verified_2m_nx_leaf_store {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                h,
                 format!(
                     "boot MMIO mapper 0x{h:x} does not store a verified 2 MiB RW+NX leaf PTE (P|RW|PS|NX) into Pd"
                 ),
-                Some(h),
-                None,
             ));
         }
         if !verified_cr3_reload {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                h,
                 format!("boot MMIO mapper 0x{h:x} never performs safe CR3/invlpg TLB flush"),
-                Some(h),
-                None,
             ));
         }
     }
@@ -8632,13 +8495,12 @@ fn verify_active_tx_discharged(
         CqeIngressState::None => {}
         CqeIngressState::Ready { obs_id: _ } if allow_ready_cqe_for_poll => {}
         other => {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_POLL_TX_VIOLATION,
+                pc,
                 format!(
                     "unconsumed or partial CQE ingress state {other:?} at boundary 0x{pc:x} (must be consumed immediately by POLL call os_step)"
                 ),
-                Some(pc),
-                None,
             ));
         }
     }
@@ -8652,23 +8514,23 @@ fn verify_active_tx_discharged(
             doorbell_count,
         } => {
             if (domain & SUB_ZERO) != 0 && (!sqe_copied || doorbell_count != 1) {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_SUBMIT_TX_VIOLATION,
+                    pc,
+                    tx_site,
                     format!(
                         "SUBMIT path from 0x{tx_site:x} reaches boundary 0x{pc:x} with rax==0 feasible (domain=0x{domain:02x}) without exact 64B SQE copy + single SQ1 doorbell (sqe_copied={sqe_copied}, doorbell_count={doorbell_count})"
                     ),
-                    Some(pc),
-                    Some(tx_site),
                 ));
             }
             if (domain & !SUB_ZERO) != 0 && doorbell_count != 0 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_SUBMIT_TX_VIOLATION,
+                    pc,
+                    tx_site,
                     format!(
                         "SUBMIT path from 0x{tx_site:x} reaches boundary 0x{pc:x} with non-zero status feasible (domain=0x{domain:02x}) and doorbell_count={doorbell_count}"
                     ),
-                    Some(pc),
-                    Some(tx_site),
                 ));
             }
             Ok(())
@@ -8680,23 +8542,23 @@ fn verify_active_tx_discharged(
             doorbell_count,
         } => {
             if (domain & POLL_ACK_EXACT) != 0 && doorbell_count != 1 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_POLL_TX_VIOLATION,
+                    pc,
+                    tx_site,
                     format!(
                         "POLL path from 0x{tx_site:x} reaches boundary 0x{pc:x} with ack-required status feasible (domain=0x{domain:02x}) and doorbell_count={doorbell_count} (expected exact 1)"
                     ),
-                    Some(pc),
-                    Some(tx_site),
                 ));
             }
             if (domain & !POLL_ACK_EXACT) != 0 && doorbell_count != 0 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_POLL_TX_VIOLATION,
+                    pc,
+                    tx_site,
                     format!(
                         "POLL path from 0x{tx_site:x} reaches boundary 0x{pc:x} with non-ack status feasible (domain=0x{domain:02x}) and doorbell_count={doorbell_count} (expected 0)"
                     ),
-                    Some(pc),
-                    Some(tx_site),
                 ));
             }
             Ok(())
@@ -8728,13 +8590,12 @@ fn apply_cqe_ingress_copy(
             st.cqe_ingress = CqeIngressState::Ready { obs_id };
             Ok(())
         }
-        (cur, hb) => Err(BridgeAuditError::with_addrs(
+        (cur, hb) => Err(BridgeAuditError::at(
             E_BRIDGE_POLL_TX_VIOLATION,
+            pc,
             format!(
                 "duplicate, mismatched, or stray CQE ingress copy at 0x{pc:x} (cur={cur:?}, obs_id=0x{obs_id:x}, half_bits=0b{hb:02b})"
             ),
-            Some(pc),
-            None,
         )),
     }
 }
@@ -8746,22 +8607,22 @@ fn verify_root_call_stack_preconditions(
     target: u64,
 ) -> Result<(), BridgeAuditError> {
     let SymVal::StackPtr(delta) = st.regs[usize::from(REG_RSP)] else {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            target,
             format!(
                 "call os_step at 0x{pc:x} has untracked rsp {:?}",
                 st.regs[usize::from(REG_RSP)]
             ),
-            Some(pc),
-            Some(target),
         ));
     };
     if delta > 0 {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            target,
             format!("call os_step at 0x{pc:x} has rsp above stack_top (delta={delta})"),
-            Some(pc),
-            Some(target),
         ));
     }
     let stack_top = spec.stack_range.checked_end().ok_or_else(|| {
@@ -8769,43 +8630,43 @@ fn verify_root_call_stack_preconditions(
     })?;
     let used_bytes = delta.unsigned_abs();
     let rsp_vaddr = stack_top.checked_sub(used_bytes).ok_or_else(|| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            target,
             format!("call os_step at 0x{pc:x} rsp underflow"),
-            Some(pc),
-            Some(target),
         )
     })?;
     if rsp_vaddr % 16 != 0 {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            target,
             format!(
                 "call os_step at 0x{pc:x} violates System V ABI 16-byte pre-call rsp alignment (rsp=0x{rsp_vaddr:x}, mod 16 = {})",
                 rsp_vaddr % 16
             ),
-            Some(pc),
-            Some(target),
         ));
     }
     let guard_end = spec.stack_guard_range.checked_end().ok_or_else(|| {
         BridgeAuditError::new(E_BRIDGE_INVALID_POLICY, "stack_guard_range end overflow")
     })?;
     let frame_lo = rsp_vaddr.checked_sub(ROOT_PEAK_STACK_BYTES).ok_or_else(|| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            target,
             format!("call os_step at 0x{pc:x} root peak stack underflows address 0"),
-            Some(pc),
-            Some(target),
         )
     })?;
     if frame_lo <= guard_end || frame_lo < spec.stack_range.start {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            target,
             format!(
                 "call os_step at 0x{pc:x} insufficient stack headroom: [0x{frame_lo:x}..0x{rsp_vaddr:x}) reaches guard/bottom (guard_end=0x{guard_end:x}, peak={ROOT_PEAK_STACK_BYTES})"
             ),
-            Some(pc),
-            Some(target),
         ));
     }
     let frame_len = stack_top - frame_lo;
@@ -8820,26 +8681,26 @@ fn verify_root_call_stack_preconditions(
     ];
     for (name, p_start, p_len) in protected {
         ensure_ranges_disjoint(frame_lo, frame_len, p_start, p_len).map_err(|e| {
-            BridgeAuditError::with_addrs(
+            BridgeAuditError::edge(
                 E_BRIDGE_OVERLAPPING_REGIONS,
+                pc,
+                p_start,
                 format!(
                     "call os_step at 0x{pc:x} stack frame [0x{frame_lo:x}..0x{stack_top:x}) overlaps {name}: {e:?}"
                 ),
-                Some(pc),
-                Some(p_start),
             )
         })?;
     }
     for dma in &spec.runtime_dma_ranges {
         ensure_ranges_disjoint(frame_lo, frame_len, dma.start, dma.len).map_err(|e| {
-            BridgeAuditError::with_addrs(
+            BridgeAuditError::edge(
                 E_BRIDGE_OVERLAPPING_REGIONS,
+                pc,
+                dma.start,
                 format!(
                     "call os_step at 0x{pc:x} stack frame [0x{frame_lo:x}..0x{stack_top:x}) overlaps runtime_dma [0x{:x}..+0x{:x}): {e:?}",
                     dma.start, dma.len
                 ),
-                Some(pc),
-                Some(dma.start),
             )
         })?;
     }
@@ -8853,74 +8714,74 @@ fn verify_submit_dma_prp1_containment(
     target: u64,
 ) -> Result<(), BridgeAuditError> {
     let SymVal::Const(opcode) = st.io_buf_word32 else {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            target,
             format!(
                 "SUBMIT call os_step at 0x{pc:x} has unknown/unproven io_buf[32] (opcode)={:?}",
                 st.io_buf_word32
             ),
-            Some(pc),
-            Some(target),
         ));
     };
     if opcode > 2 {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            target,
             format!(
                 "SUBMIT call os_step at 0x{pc:x} has invalid NVMe opcode={opcode} (expected 0, 1, or 2)"
             ),
-            Some(pc),
-            Some(target),
         ));
     }
     let SymVal::Const(nlb) = st.io_buf_word56 else {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            target,
             format!(
                 "SUBMIT call os_step at 0x{pc:x} has unknown/unproven io_buf[56] (nlb)={:?}",
                 st.io_buf_word56
             ),
-            Some(pc),
-            Some(target),
         ));
     };
     if !(1..=8).contains(&nlb) {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            target,
             format!(
                 "SUBMIT call os_step at 0x{pc:x} has out-of-range io_buf[56] nlb={nlb} (expected 1..=8)"
             ),
-            Some(pc),
-            Some(target),
         ));
     }
     let SymVal::Const(prp1) = st.io_buf_word64 else {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            target,
             format!(
                 "SUBMIT call os_step at 0x{pc:x} has unknown/unproven io_buf[64] (prp1)={:?}",
                 st.io_buf_word64
             ),
-            Some(pc),
-            Some(target),
         ));
     };
     if prp1 % PAGE_SIZE != 0 {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            prp1,
             format!(
                 "SUBMIT call os_step at 0x{pc:x} has unaligned io_buf[64] prp1=0x{prp1:x} (must be 4 KiB-aligned)"
             ),
-            Some(pc),
-            Some(prp1),
         ));
     }
     let dma_len = nlb.checked_mul(PAGE_SIZE).ok_or_else(|| {
-        BridgeAuditError::with_addrs(
+        BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            prp1,
             format!("SUBMIT call os_step at 0x{pc:x} nlb * 4096 overflow"),
-            Some(pc),
-            Some(prp1),
         )
     })?;
     let contained = spec
@@ -8928,13 +8789,13 @@ fn verify_submit_dma_prp1_containment(
         .iter()
         .any(|r| range_contains_span(*r, prp1, dma_len));
     if !contained {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_SUBMIT_TX_VIOLATION,
+            pc,
+            prp1,
             format!(
                 "SUBMIT call os_step at 0x{pc:x} DMA span [0x{prp1:x}..+0x{dma_len:x}) (nlb={nlb}) lies outside spec.runtime_dma_ranges"
             ),
-            Some(pc),
-            Some(prp1),
         ));
     }
     Ok(())
@@ -9338,21 +9199,19 @@ fn classify_and_apply_runtime_store(
         SymVal::StackPtr(off) => {
             let stack_len = spec.stack_range.len as i64;
             let Some(write_end) = off.checked_add(i64::from(width)) else {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                    pc,
                     format!("runtime stack write at 0x{pc:x} offset overflow"),
-                    Some(pc),
-                    None,
                 ));
             };
             if off < -stack_len || write_end > 0 {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                    pc,
                     format!(
                         "runtime stack write at 0x{pc:x} offset [{off}..{write_end}) escapes stack_range"
                     ),
-                    Some(pc),
-                    None,
                 ));
             }
             // Full-width overlap check against EVERY tracked 8-byte stack slot `[slot_off..slot_off+8)`:
@@ -9362,13 +9221,12 @@ fn classify_and_apply_runtime_store(
                 let slot_end = slot_off.saturating_add(8);
                 if off < slot_end && slot_off < write_end {
                     if slot_val == SymVal::SavedRetAddr {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
                             format!(
                                 "runtime stack write at 0x{pc:x} spanning [{off}..{write_end}) overlaps saved return address slot [{slot_off}..{slot_end})"
                             ),
-                            Some(pc),
-                            None,
                         ));
                     }
                     overlapping_slots.push(slot_off);
@@ -9415,14 +9273,14 @@ fn classify_and_apply_runtime_store(
 
             // While a CQE ingress copy is pending consumption by POLL, forbid intervening non-io_buf writes!
             if st.cqe_ingress != CqeIngressState::None {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_POLL_TX_VIOLATION,
+                    pc,
+                    addr,
                     format!(
                         "intervening non-io_buf write to 0x{addr:x} at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
                         st.cqe_ingress
                     ),
-                    Some(pc),
-                    Some(addr),
                 ));
             }
 
@@ -9432,13 +9290,13 @@ fn classify_and_apply_runtime_store(
                 if spans_overlap(rel, w64, spec.state_off_nvme_bar0, 8)
                     || spans_overlap(rel, w64, spec.state_off_nvme_db_stride, 8)
                 {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                        pc,
+                        addr,
                         format!(
                             "runtime write at 0x{pc:x} mutates boot-immutable NVMe BAR0/db_stride state at offset 0x{rel:x}"
                         ),
-                        Some(pc),
-                        Some(addr),
                     ));
                 }
                 return Ok(());
@@ -9453,13 +9311,13 @@ fn classify_and_apply_runtime_store(
 
             // 4. Everything else (cap_arena, gpu_disp, nvme_state, page tables, GDT/IDT, admin queues,
             //    IOSQ/IOCQ outside checked copy, stack guard, PF_X, unknown) -> FAIL CLOSED!
-            Err(BridgeAuditError::with_addrs(
+            Err(BridgeAuditError::edge(
                 E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                pc,
+                addr,
                 format!(
                     "forbidden runtime write at 0x{pc:x} targeting [0x{addr:x}..+0x{w64:x})"
                 ),
-                Some(pc),
-                Some(addr),
             ))
         }
         SymVal::PollCqeDstPtr { obs_id, byte_off } => {
@@ -9469,13 +9327,12 @@ fn classify_and_apply_runtime_store(
             if width == 8 && byte_off == 8 && written_val == SymVal::PollCqeWord1(obs_id) {
                 return apply_cqe_ingress_copy(st, obs_id, 0b10, pc);
             }
-            Err(BridgeAuditError::with_addrs(
+            Err(BridgeAuditError::at(
                 E_BRIDGE_POLL_TX_VIOLATION,
+                pc,
                 format!(
                     "unchecked or mismatched write to nvme_state CQE ring at 0x{pc:x} (obs_id=0x{obs_id:x}, byte_off={byte_off}, width={width}, val={written_val:?})"
                 ),
-                Some(pc),
-                None,
             ))
         }
         SymVal::NvmeBar0Ptr {
@@ -9483,14 +9340,13 @@ fn classify_and_apply_runtime_store(
             byte_off,
         } => {
             if st.cqe_ingress != CqeIngressState::None {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::at(
                     E_BRIDGE_POLL_TX_VIOLATION,
+                    pc,
                     format!(
                         "intervening BAR0 MMIO write at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
                         st.cqe_ingress
                     ),
-                    Some(pc),
-                    None,
                 ));
             }
             if byte_off == NVME_DOORBELL_BASE_OFFSET && stride_mult == 2 {
@@ -9503,56 +9359,50 @@ fn classify_and_apply_runtime_store(
                     doorbell_count,
                 } = st.active_tx
                 else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_SUBMIT_TX_VIOLATION,
+                        pc,
                         format!("SQ1 doorbell write at 0x{pc:x} outside an active SUBMIT transaction"),
-                        Some(pc),
-                        None,
                     ));
                 };
                 if domain != SUB_ZERO {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_SUBMIT_TX_VIOLATION,
+                        pc,
                         format!(
                             "SQ1 doorbell write at 0x{pc:x} reachable with non-zero SUBMIT status domain=0x{domain:02x} (must be exact rax == 0 ONLY!)"
                         ),
-                        Some(pc),
-                        None,
                     ));
                 }
                 if width != 4 {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_SUBMIT_TX_VIOLATION,
+                        pc,
                         format!("SQ1 doorbell write at 0x{pc:x} width={width}, expected 32-bit (4)"),
-                        Some(pc),
-                        None,
                     ));
                 }
                 if written_val != SymVal::SubmitNewTail(tx_id) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_SUBMIT_TX_VIOLATION,
+                        pc,
                         format!(
                             "SQ1 doorbell write at 0x{pc:x} writes {:?}, expected post-check new_tail [io_buf + 112]",
                             written_val
                         ),
-                        Some(pc),
-                        None,
                     ));
                 }
                 if !sqe_copied {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_SUBMIT_TX_VIOLATION,
+                        pc,
                         format!("SQ1 doorbell written at 0x{pc:x} before exact 64B SQE copy"),
-                        Some(pc),
-                        None,
                     ));
                 }
                 if doorbell_count != 0 {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_SUBMIT_TX_VIOLATION,
+                        pc,
                         format!("duplicate/aliasing SQ1 doorbell write at 0x{pc:x}"),
-                        Some(pc),
-                        None,
                     ));
                 }
                 st.active_tx = ActiveTx::Submit {
@@ -9576,48 +9426,43 @@ fn classify_and_apply_runtime_store(
                     doorbell_count,
                 } = st.active_tx
                 else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_POLL_TX_VIOLATION,
+                        pc,
                         format!("CQ1 doorbell write at 0x{pc:x} outside an active POLL transaction"),
-                        Some(pc),
-                        None,
                     ));
                 };
                 if domain == 0 || (domain & !POLL_ACK_EXACT) != 0 {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_POLL_TX_VIOLATION,
+                        pc,
                         format!(
                             "CQ1 doorbell write at 0x{pc:x} reachable with forbidden POLL status domain=0x{domain:02x} (allowed ONLY rax==0 || rax==-96)"
                         ),
-                        Some(pc),
-                        None,
                     ));
                 }
                 if width != 4 {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_POLL_TX_VIOLATION,
+                        pc,
                         format!("CQ1 doorbell write at 0x{pc:x} width={width}, expected 32-bit (4)"),
-                        Some(pc),
-                        None,
                     ));
                 }
                 if written_val != SymVal::PollNewHead(tx_id) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_POLL_TX_VIOLATION,
+                        pc,
                         format!(
                             "CQ1 doorbell write at 0x{pc:x} writes {:?}, expected [io_buf + 104]",
                             written_val
                         ),
-                        Some(pc),
-                        None,
                     ));
                 }
                 if doorbell_count != 0 {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_POLL_TX_VIOLATION,
+                        pc,
                         format!("duplicate/aliasing CQ1 doorbell write at 0x{pc:x}"),
-                        Some(pc),
-                        None,
                     ));
                 }
                 st.active_tx = ActiveTx::Poll {
@@ -9631,23 +9476,21 @@ fn classify_and_apply_runtime_store(
                 return Ok(());
             }
 
-            Err(BridgeAuditError::with_addrs(
+            Err(BridgeAuditError::at(
                 E_BRIDGE_UNAUTHORIZED_MMIO,
+                pc,
                 format!(
                     "unauthorized runtime BAR0 MMIO write at 0x{pc:x} (stride_mult={stride_mult}, byte_off=0x{byte_off:x})"
                 ),
-                Some(pc),
-                None,
             ))
         }
-        _ => Err(BridgeAuditError::with_addrs(
+        _ => Err(BridgeAuditError::at(
             E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+            pc,
             format!(
                 "unclassified/forbidden runtime memory write at 0x{pc:x} targeting {:?}",
                 addr_sym
             ),
-            Some(pc),
-            None,
         )),
     }
 }
@@ -9664,13 +9507,12 @@ fn eval_runtime_load(
         SymVal::NvmeBar0Ptr {
             stride_mult,
             byte_off,
-        } => Err(BridgeAuditError::with_addrs(
+        } => Err(BridgeAuditError::at(
             E_BRIDGE_UNAUTHORIZED_MMIO,
+            pc,
             format!(
                 "unauthorized runtime BAR0 MMIO read at 0x{pc:x} (stride_mult={stride_mult}, byte_off=0x{byte_off:x})"
             ),
-            Some(pc),
-            None,
         )),
         SymVal::StackPtr(off) => {
             if width == 8 && !sign_extend {
@@ -9707,14 +9549,14 @@ fn eval_runtime_load(
                 && addr == spec.os_world_vaddr + NVME_CQ_HEAD_OFFSET
             {
                 if st.cqe_ingress != CqeIngressState::None {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_POLL_TX_VIOLATION,
+                        pc,
+                        addr,
                         format!(
                             "re-reading cq_head at 0x{pc:x} while prior CQE ingress copy {:?} is unconsumed",
                             st.cqe_ingress
                         ),
-                        Some(pc),
-                        Some(addr),
                     ));
                 }
                 return Ok(SymVal::PollCqHead(pc));
@@ -9736,13 +9578,13 @@ fn eval_runtime_load(
                         if domain == SUB_ZERO {
                             return Ok(SymVal::SubmitNewTail(tx_id));
                         }
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_SUBMIT_TX_VIOLATION,
+                            pc,
+                            addr,
                             format!(
                                 "SUBMIT transaction loads new_tail [io_buf + 112] at 0x{pc:x} before proving exact rax == 0 (domain=0x{domain:02x})"
                             ),
-                            Some(pc),
-                            Some(addr),
                         ));
                     }
                 }
@@ -9837,11 +9679,10 @@ fn audit_runtime_semantics(
         steps += 1;
         let (call_stack, pc, _, _) = cur_key.clone();
         if steps > MAX_ABSTRACT_STEPS {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                pc,
                 "runtime abstract interpreter exceeded step budget without converging",
-                Some(pc),
-                None,
             ));
         }
 
@@ -9850,22 +9691,20 @@ fn audit_runtime_semantics(
         let next = insn.next_vaddr();
 
         if is_privileged_boot_op(insn.op) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_REACHABLE_FROM_RUNTIME,
+                pc,
                 format!(
                     "privileged boot instruction {:?} reachable in runtime at 0x{pc:x}",
                     insn.op
                 ),
-                Some(pc),
-                None,
             ));
         }
         if insn.op == DetailedOp::Std {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                pc,
                 format!("forbidden STD (DF=1) in runtime at 0x{pc:x}"),
-                Some(pc),
-                None,
             ));
         }
 
@@ -9880,29 +9719,26 @@ fn audit_runtime_semantics(
                 verify_active_tx_discharged(st.active_tx, st.cqe_ingress, pc, false)?;
                 let mut parent_stack = call_stack;
                 let Some(ret_pc) = parent_stack.pop() else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_UNSAFE_HELPER_RET,
+                        pc,
                         format!("runtime executed ret with empty call stack at 0x{pc:x}"),
-                        Some(pc),
-                        None,
                     ));
                 };
                 let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_UNSAFE_HELPER_RET,
+                        pc,
                         format!("runtime executed ret with untracked rsp at 0x{pc:x}"),
-                        Some(pc),
-                        None,
                     ));
                 };
                 if st.stack_slots.get(&d) != Some(&SymVal::SavedRetAddr) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_UNSAFE_HELPER_RET,
+                        pc,
                         format!(
                             "runtime ret at 0x{pc:x} does not pop verified SavedRetAddr at stack offset {d}"
                         ),
-                        Some(pc),
-                        None,
                     ));
                 }
                 st.stack_slots.remove(&d);
@@ -9921,13 +9757,13 @@ fn audit_runtime_semantics(
                     if st.regs[usize::from(REG_RDI)] != SymVal::Const(env.spec.os_world_vaddr)
                         || st.regs[usize::from(REG_RSI)] != SymVal::Const(env.spec.io_buf_vaddr)
                     {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_SUBMIT_TX_VIOLATION,
+                            pc,
+                            target,
                             format!(
                                 "call os_step at 0x{pc:x} does not pass exact (rdi=os_world, rsi=io_buf)"
                             ),
-                            Some(pc),
-                            Some(target),
                         ));
                     }
                     // Verify System V 16-byte pre-call rsp alignment, stack headroom above guard page,
@@ -9937,23 +9773,23 @@ fn audit_runtime_semantics(
                     let event_val = st.regs[usize::from(REG_RDX)];
                     let sub_op_val = st.io_buf_word24;
                     let SymVal::Const(event_code) = event_val else {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_SUBMIT_TX_VIOLATION,
+                            pc,
+                            target,
                             format!(
                                 "call os_step at 0x{pc:x} has unknown/unproven event register rdx={event_val:?}"
                             ),
-                            Some(pc),
-                            Some(target),
                         ));
                     };
                     if !matches!(event_code, 0..=4) {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_SUBMIT_TX_VIOLATION,
+                            pc,
+                            target,
                             format!(
                                 "call os_step at 0x{pc:x} has out-of-range event code rdx={event_code} (allowed 0..=4)"
                             ),
-                            Some(pc),
-                            Some(target),
                         ));
                     }
                     let is_poll_call = event_code == 3 && sub_op_val == SymVal::Const(2);
@@ -9963,11 +9799,11 @@ fn audit_runtime_semantics(
                     verify_active_tx_discharged(st.active_tx, st.cqe_ingress, pc, is_poll_call)?;
 
                     tx_exec_epoch = tx_exec_epoch.checked_add(1).ok_or_else(|| {
-                        BridgeAuditError::with_addrs(
+                        BridgeAuditError::edge(
                             E_BRIDGE_SUBMIT_TX_VIOLATION,
+                            pc,
+                            target,
                             format!("call os_step at 0x{pc:x} exhausted monotonic tx_epoch"),
-                            Some(pc),
-                            Some(target),
                         )
                     })?;
                     let tx_id = compute_tx_instance_id(&call_stack, pc, tx_exec_epoch);
@@ -9989,14 +9825,14 @@ fn audit_runtime_semantics(
                         }
                         (3, SymVal::Const(2)) => {
                             if !matches!(st.cqe_ingress, CqeIngressState::Ready { obs_id: _ }) {
-                                return Err(BridgeAuditError::with_addrs(
+                                return Err(BridgeAuditError::edge(
                                     E_BRIDGE_POLL_TX_VIOLATION,
+                                    pc,
+                                    target,
                                     format!(
                                         "CQ1 POLL call os_step at 0x{pc:x} missing bound 16-byte CQE ingress copy (state={:?})",
                                         st.cqe_ingress
                                     ),
-                                    Some(pc),
-                                    Some(target),
                                 ));
                             }
                             tracker.seen_poll_instances.insert((tx_id, pc));
@@ -10016,13 +9852,13 @@ fn audit_runtime_semantics(
                             (SymVal::Unknown, ActiveTx::None, None)
                         }
                         (3, other) => {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::edge(
                                 E_BRIDGE_SUBMIT_TX_VIOLATION,
+                                pc,
+                                target,
                                 format!(
                                     "NVMe event=3 call os_step at 0x{pc:x} has unclassified io_buf[24] sub_op={other:?}"
                                 ),
-                                Some(pc),
-                                Some(target),
                             ));
                         }
                         (0 | 1 | 2 | 4, _) => (SymVal::Unknown, ActiveTx::None, None),
@@ -10051,22 +9887,22 @@ fn audit_runtime_semantics(
                 } else {
                     // Internal audited non-recursive helper call.
                     if st.cqe_ingress != CqeIngressState::None {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_POLL_TX_VIOLATION,
+                            pc,
+                            target,
                             format!(
                                 "intervening helper call to 0x{target:x} at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
                                 st.cqe_ingress
                             ),
-                            Some(pc),
-                            Some(target),
                         ));
                     }
                     let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] else {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
+                            target,
                             format!("internal helper call at 0x{pc:x} with untracked rsp"),
-                            Some(pc),
-                            Some(target),
                         ));
                     };
                     let new_d = d - 8;
@@ -10452,11 +10288,10 @@ fn audit_runtime_semantics(
             DetailedOp::PushReg { src } => {
                 let pushed = st.regs[usize::from(src)];
                 let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                        pc,
                         format!("runtime push at 0x{pc:x} with untracked rsp"),
-                        Some(pc),
-                        None,
                     ));
                 };
                 let new_d = d - 8;
@@ -10474,11 +10309,10 @@ fn audit_runtime_semantics(
             }
             DetailedOp::PushImm { imm } => {
                 let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                        pc,
                         format!("runtime push imm at 0x{pc:x} with untracked rsp"),
-                        Some(pc),
-                        None,
                     ));
                 };
                 let new_d = d - 8;
@@ -10498,11 +10332,10 @@ fn audit_runtime_semantics(
                 let src_addr = eval_mem_addr_sym(mem, next, &st.regs, env.spec);
                 let val = eval_runtime_load(src_addr, 8, false, &st, env.spec, pc)?;
                 let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                        pc,
                         format!("runtime push mem at 0x{pc:x} with untracked rsp"),
-                        Some(pc),
-                        None,
                     ));
                 };
                 let new_d = d - 8;
@@ -10520,24 +10353,22 @@ fn audit_runtime_semantics(
             }
             DetailedOp::PopReg { dst } => {
                 let SymVal::StackPtr(d) = st.regs[usize::from(REG_RSP)] else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                        pc,
                         format!("runtime pop at 0x{pc:x} with untracked rsp"),
-                        Some(pc),
-                        None,
                     ));
                 };
                 let pop_end = d.saturating_add(8);
                 for (&slot_off, &slot_val) in &st.stack_slots {
                     let slot_end = slot_off.saturating_add(8);
                     if d < slot_end && slot_off < pop_end && slot_val == SymVal::SavedRetAddr {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_UNSAFE_HELPER_RET,
+                            pc,
                             format!(
                                 "runtime pop at 0x{pc:x} pops saved return address slot [{slot_off}..{slot_end})"
                             ),
-                            Some(pc),
-                            None,
                         ));
                     }
                 }
@@ -10567,11 +10398,10 @@ fn audit_runtime_semantics(
                         doorbell_count,
                     } = st.active_tx
                     else {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_SUBMIT_TX_VIOLATION,
+                            pc,
                             format!("SQE rep movsq at 0x{pc:x} outside active SUBMIT transaction"),
-                            Some(pc),
-                            None,
                         ));
                     };
                     if dst_tx != tx_id
@@ -10582,13 +10412,12 @@ fn audit_runtime_semantics(
                         || doorbell_count != 0
                         || st.cqe_ingress != CqeIngressState::None
                     {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_SUBMIT_TX_VIOLATION,
+                            pc,
                             format!(
                                 "invalid SUBMIT SQE copy at 0x{pc:x}: rsi={rsi_v:?} rdi={rdi_v:?} rcx={rcx_v:?} domain=0x{domain:02x} sqe_copied={sqe_copied} doorbell_count={doorbell_count}"
                             ),
-                            Some(pc),
-                            None,
                         ));
                     }
                     st.active_tx = ActiveTx::Submit {
@@ -10617,13 +10446,12 @@ fn audit_runtime_semantics(
                 ) = (width, rsi_v, rdi_v)
                 {
                     if src_obs != dst_obs {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_POLL_TX_VIOLATION,
+                            pc,
                             format!(
                                 "mismatched CQE ingress src/dst cq_head observations at 0x{pc:x} (src=0x{src_obs:x}, dst=0x{dst_obs:x})"
                             ),
-                            Some(pc),
-                            None,
                         ));
                     }
                     if rep && src_off == 0 && dst_off == 0 && rcx_v == SymVal::Const(2) {
@@ -10661,13 +10489,12 @@ fn audit_runtime_semantics(
                         };
                         push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
                     } else {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::at(
                             E_BRIDGE_POLL_TX_VIOLATION,
+                            pc,
                             format!(
                                 "invalid/duplicate CQE ingress movsq at 0x{pc:x} (rep={rep}, src_off={src_off}, dst_off={dst_off}, rcx={rcx_v:?})"
                             ),
-                            Some(pc),
-                            None,
                         ));
                     }
                 }
@@ -10677,13 +10504,13 @@ fn audit_runtime_semantics(
                         match rcx_v {
                             SymVal::Const(c) if c > 0 => c,
                             _ => {
-                                return Err(BridgeAuditError::with_addrs(
+                                return Err(BridgeAuditError::edge(
                                     E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                                    pc,
+                                    dst_addr,
                                     format!(
                                         "runtime rep movs at 0x{pc:x} has non-constant/zero rcx={rcx_v:?}"
                                     ),
-                                    Some(pc),
-                                    Some(dst_addr),
                                 ));
                             }
                         }
@@ -10691,11 +10518,11 @@ fn audit_runtime_semantics(
                         1
                     };
                     let total_bytes = count.checked_mul(u64::from(width)).ok_or_else(|| {
-                        BridgeAuditError::with_addrs(
+                        BridgeAuditError::edge(
                             E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                            pc,
+                            dst_addr,
                             format!("runtime rep movs length overflow at 0x{pc:x}"),
-                            Some(pc),
-                            Some(dst_addr),
                         )
                     })?;
                     let io_range = VaddrRange::new(env.spec.io_buf_vaddr, env.spec.io_buf_len);
@@ -10706,24 +10533,24 @@ fn audit_runtime_semantics(
                         .iter()
                         .any(|r| range_contains_span(*r, dst_addr, total_bytes));
                     if !in_io && !in_dma {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                            pc,
+                            dst_addr,
                             format!(
                                 "forbidden runtime rep movs at 0x{pc:x} writing [0x{dst_addr:x}..+0x{total_bytes:x})"
                             ),
-                            Some(pc),
-                            Some(dst_addr),
                         ));
                     }
                     if !in_io && st.cqe_ingress != CqeIngressState::None {
-                        return Err(BridgeAuditError::with_addrs(
+                        return Err(BridgeAuditError::edge(
                             E_BRIDGE_POLL_TX_VIOLATION,
+                            pc,
+                            dst_addr,
                             format!(
                                 "intervening DMA rep movs at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
                                 st.cqe_ingress
                             ),
-                            Some(pc),
-                            Some(dst_addr),
                         ));
                     }
                     if in_io {
@@ -10774,13 +10601,12 @@ fn audit_runtime_semantics(
                     } else {
                         E_BRIDGE_FORBIDDEN_RUNTIME_WRITE
                     };
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         err_code,
+                        pc,
                         format!(
                             "forbidden/unchecked runtime movs at 0x{pc:x}: rsi={rsi_v:?} rdi={rdi_v:?} rcx={rcx_v:?} width={width} rep={rep}"
                         ),
-                        Some(pc),
-                        None,
                     ));
                 }
             }
@@ -10788,26 +10614,25 @@ fn audit_runtime_semantics(
                 let rdi_v = st.regs[usize::from(REG_RDI)];
                 let rcx_v = st.regs[usize::from(REG_RCX)];
                 let SymVal::Const(dst_addr) = rdi_v else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                        pc,
                         format!(
                             "forbidden runtime rep stos at 0x{pc:x} with non-constant rdi={rdi_v:?}"
                         ),
-                        Some(pc),
-                        None,
                     ));
                 };
                 let count = if rep {
                     match rcx_v {
                         SymVal::Const(c) if c > 0 => c,
                         _ => {
-                            return Err(BridgeAuditError::with_addrs(
+                            return Err(BridgeAuditError::edge(
                                 E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                                pc,
+                                dst_addr,
                                 format!(
                                     "forbidden runtime rep stos at 0x{pc:x} with non-constant rcx={rcx_v:?}"
                                 ),
-                                Some(pc),
-                                Some(dst_addr),
                             ));
                         }
                     }
@@ -10815,11 +10640,11 @@ fn audit_runtime_semantics(
                     1
                 };
                 let total_bytes = count.checked_mul(u64::from(width)).ok_or_else(|| {
-                    BridgeAuditError::with_addrs(
+                    BridgeAuditError::edge(
                         E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                        pc,
+                        dst_addr,
                         format!("runtime rep stos length overflow at 0x{pc:x}"),
-                        Some(pc),
-                        Some(dst_addr),
                     )
                 })?;
                 let io_range = VaddrRange::new(env.spec.io_buf_vaddr, env.spec.io_buf_len);
@@ -10830,24 +10655,24 @@ fn audit_runtime_semantics(
                     .iter()
                     .any(|r| range_contains_span(*r, dst_addr, total_bytes));
                 if !in_io && !in_dma {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_FORBIDDEN_RUNTIME_WRITE,
+                        pc,
+                        dst_addr,
                         format!(
                             "forbidden runtime rep stos at 0x{pc:x} writing [0x{dst_addr:x}..+0x{total_bytes:x})"
                         ),
-                        Some(pc),
-                        Some(dst_addr),
                     ));
                 }
                 if !in_io && st.cqe_ingress != CqeIngressState::None {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_POLL_TX_VIOLATION,
+                        pc,
+                        dst_addr,
                         format!(
                             "intervening DMA rep stos at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
                             st.cqe_ingress
                         ),
-                        Some(pc),
-                        Some(dst_addr),
                     ));
                 }
                 if in_io {
@@ -11079,32 +10904,30 @@ fn audit_runtime_semantics(
             }
             DetailedOp::PortIn { port_imm, width } => {
                 if st.cqe_ingress != CqeIngressState::None {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_POLL_TX_VIOLATION,
+                        pc,
                         format!(
                             "intervening port input at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
                             st.cqe_ingress
                         ),
-                        Some(pc),
-                        None,
                     ));
                 }
                 let Some(port) = port_imm.map(u16::from).or(st.dx_port) else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_UNAUTHORIZED_MMIO,
+                        pc,
                         format!("runtime port input at 0x{pc:x} uses unknown/unproven DX port"),
-                        Some(pc),
-                        None,
                     ));
                 };
                 if !is_allowed_runtime_port_in(port, width) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_UNAUTHORIZED_MMIO,
+                        pc,
+                        u64::from(port),
                         format!(
                             "runtime port input at 0x{pc:x} targets non-allowlisted port 0x{port:04x} (width={width})"
                         ),
-                        Some(pc),
-                        Some(u64::from(port)),
                     ));
                 }
                 st.regs[usize::from(REG_RAX)] = SymVal::Unknown;
@@ -11112,32 +10935,30 @@ fn audit_runtime_semantics(
             }
             DetailedOp::PortOut { port_imm, width } => {
                 if st.cqe_ingress != CqeIngressState::None {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_POLL_TX_VIOLATION,
+                        pc,
                         format!(
                             "intervening port output at 0x{pc:x} while CQE ingress copy {:?} is pending POLL",
                             st.cqe_ingress
                         ),
-                        Some(pc),
-                        None,
                     ));
                 }
                 let Some(port) = port_imm.map(u16::from).or(st.dx_port) else {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::at(
                         E_BRIDGE_UNAUTHORIZED_MMIO,
+                        pc,
                         format!("runtime port output at 0x{pc:x} uses unknown/unproven DX port"),
-                        Some(pc),
-                        None,
                     ));
                 };
                 if !is_allowed_runtime_port_out(port, width) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_UNAUTHORIZED_MMIO,
+                        pc,
+                        u64::from(port),
                         format!(
                             "runtime port output at 0x{pc:x} targets non-allowlisted port 0x{port:04x} (width={width})"
                         ),
-                        Some(pc),
-                        Some(u64::from(port)),
                     ));
                 }
                 push_intra_edge(&mut states, &mut queue, pc, call_stack, next, st)?;
@@ -11170,13 +10991,12 @@ fn audit_runtime_semantics(
     }
     for &(tx_id, tx_site) in &tracker.seen_submit_instances {
         if !tracker.verified_submit_instances.contains(&tx_id) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_SUBMIT_TX_VIOLATION,
+                tx_site,
                 format!(
                     "NVMe SUBMIT call os_step at 0x{tx_site:x} (instance 0x{tx_id:x}) never completes exact rax==0 -> 64B SQE copy -> single SQ1 doorbell transaction"
                 ),
-                Some(tx_site),
-                None,
             ));
         }
     }
@@ -11190,13 +11010,12 @@ fn audit_runtime_semantics(
     for &(tx_id, tx_site) in &tracker.seen_poll_instances {
         let ack_domain = tracker.poll_instance_domains.get(&tx_id).copied().unwrap_or(0);
         if ack_domain != POLL_ACK_EXACT {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_POLL_TX_VIOLATION,
+                tx_site,
                 format!(
                     "NVMe CQ1 POLL call os_step at 0x{tx_site:x} (instance 0x{tx_id:x}) rings CQ1 doorbell on status domain=0x{ack_domain:02x}, expected exact 0x{POLL_ACK_EXACT:02x} (BOTH rax==0 AND rax==-96 ONLY!)"
                 ),
-                Some(tx_site),
-                None,
             ));
         }
     }
@@ -11378,50 +11197,49 @@ pub fn audit_composed_nvme_bridge_for_image(
 
     let (elf_e_entry, elf_notes) = parse_elf_notes_and_entry(image)?;
     if elf_e_entry != bridge_rx_range.start {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_ENTRY_MISMATCH,
+            elf_e_entry,
+            bridge_rx_range.start,
             format!(
                 "ELF e_entry 0x{elf_e_entry:x} disagrees with bridge_rx_range.start 0x{:x}",
                 bridge_rx_range.start
             ),
-            Some(elf_e_entry),
-            Some(bridge_rx_range.start),
         ));
     }
     for note in &elf_notes {
         for &phys32 in &note.xen_phys32_entries {
             if phys32 != elf_e_entry {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_ENTRY_MISMATCH,
+                    phys32,
+                    elf_e_entry,
                     format!(
                         "Xen PHYS32_ENTRY 0x{phys32:x} disagrees with ELF e_entry 0x{elf_e_entry:x}"
                     ),
-                    Some(phys32),
-                    Some(elf_e_entry),
                 ));
             }
         }
     }
 
     if os_step_vaddr != root_rx_range.start {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_INVALID_POLICY,
+            os_step_vaddr,
+            root_rx_range.start,
             format!(
                 "os_step_vaddr 0x{os_step_vaddr:x} must equal root_rx_range.start 0x{:x}",
                 root_rx_range.start
             ),
-            Some(os_step_vaddr),
-            Some(root_rx_range.start),
         ));
     }
     if !bridge_rx_range.contains_addr(runtime_loop_entry_vaddr) {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::at(
             E_BRIDGE_INVALID_POLICY,
+            runtime_loop_entry_vaddr,
             format!(
                 "runtime_loop_entry_vaddr 0x{runtime_loop_entry_vaddr:x} lies outside bridge_rx_range"
             ),
-            Some(runtime_loop_entry_vaddr),
-            None,
         ));
     }
 
@@ -11608,14 +11426,13 @@ pub fn audit_composed_nvme_bridge_for_image(
             continue;
         }
         if seg.p_memsz > seg.p_filesz {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNCLASSIFIED_RX_BYTES,
+                seg.p_vaddr + seg.p_filesz,
                 format!(
                     "PF_X PT_LOAD at 0x{:x} has non-file-backed executable tail",
                     seg.p_vaddr
                 ),
-                Some(seg.p_vaddr + seg.p_filesz),
-                None,
             ));
         }
         let (page_lo, page_hi) = page_mapped_span(seg.p_vaddr, seg.p_memsz)?;
@@ -11641,11 +11458,10 @@ pub fn audit_composed_nvme_bridge_for_image(
             .filter(|iv| iv.lo >= seg_start && iv.hi <= seg_end)
             .collect();
         if seg_classified.is_empty() {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNCLASSIFIED_RX_BYTES,
+                seg_start,
                 format!("PF_X segment [0x{seg_start:x}..0x{seg_end:x}) has zero classified ranges"),
-                Some(seg_start),
-                None,
             ));
         }
         let mut cursor = seg_start;
@@ -11800,11 +11616,10 @@ pub fn audit_composed_nvme_bridge_for_image(
         }
     }
     let Some((fj_target, fj_selector)) = far_jmp_target else {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::at(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            bridge_start,
             "PM32 boot prefix never executed 0xEA far jump into 64-bit long mode",
-            Some(bridge_start),
-            None,
         ));
     };
     let mode64_start_off = off;
@@ -11816,13 +11631,13 @@ pub fn audit_composed_nvme_bridge_for_image(
     }
     let derived_mode64_entry_vaddr = bridge_start + mode64_start_off as u64;
     if fj_selector != 0x0008 || fj_target != derived_mode64_entry_vaddr {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+            bridge_start,
+            fj_target,
             format!(
                 "PM32 0xEA far jump targets 0x{fj_selector:04x}:0x{fj_target:x}, expected 0x0008:0x{derived_mode64_entry_vaddr:x}"
             ),
-            Some(bridge_start),
-            Some(fj_target),
         ));
     }
     let derived_pm32_boot_range = VaddrRange::new(bridge_start, mode64_start_off as u64);
@@ -11837,13 +11652,12 @@ pub fn audit_composed_nvme_bridge_for_image(
     if runtime_loop_entry_vaddr < derived_mode64_entry_vaddr
         || !insns.contains_key(&runtime_loop_entry_vaddr)
     {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::at(
             E_BRIDGE_UNALIGNED_TARGET,
+            runtime_loop_entry_vaddr,
             format!(
                 "runtime_loop_entry_vaddr 0x{runtime_loop_entry_vaddr:x} is not a decoded Mode64 instruction boundary"
             ),
-            Some(runtime_loop_entry_vaddr),
-            None,
         ));
     }
 
@@ -11866,21 +11680,19 @@ pub fn audit_composed_nvme_bridge_for_image(
 
     for (&vaddr, insn) in &insns {
         if insn.op == DetailedOp::Sti {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                vaddr,
                 format!("forbidden STI (IF=1) instruction at 0x{vaddr:x}"),
-                Some(vaddr),
-                None,
             ));
         }
         if insn.op == DetailedOp::Iretq {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                vaddr,
                 format!(
                     "forbidden iretq instruction at 0x{vaddr:x} (all IDT handlers must be terminal)"
                 ),
-                Some(vaddr),
-                None,
             ));
         }
         let next_vaddr = insn.next_vaddr();
@@ -11897,11 +11709,11 @@ pub fn audit_composed_nvme_bridge_for_image(
 
         let check_fall = |succs: &mut Vec<u64>| -> Result<(), BridgeAuditError> {
             if next_vaddr >= mode_hi || !insns.contains_key(&next_vaddr) {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_FALLTHROUGH_OUT_OF_BOUNDS,
+                    vaddr,
+                    next_vaddr,
                     format!("instruction at 0x{vaddr:x} falls through out of bridge bounds"),
-                    Some(vaddr),
-                    Some(next_vaddr),
                 ));
             }
             succs.push(next_vaddr);
@@ -11914,13 +11726,13 @@ pub fn audit_composed_nvme_bridge_for_image(
          -> Result<(), BridgeAuditError> {
             if target >= bridge_start && target < bridge_end {
                 if target < mode_lo || target >= mode_hi || !insns.contains_key(&target) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_UNALIGNED_TARGET,
+                        vaddr,
+                        target,
                         format!(
                             "internal bridge branch at 0x{vaddr:x} targets unaligned/wrong-mode 0x{target:x}"
                         ),
-                        Some(vaddr),
-                        Some(target),
                     ));
                 }
                 if is_call {
@@ -11932,49 +11744,49 @@ pub fn audit_composed_nvme_bridge_for_image(
             }
 
             if insn.mode == DecodeMode::Mode32Boot {
-                return Err(BridgeAuditError::with_addrs(
+                return Err(BridgeAuditError::edge(
                     E_BRIDGE_UNAPPROVED_EXIT_TARGET,
+                    vaddr,
+                    target,
                     format!("PM32 instruction at 0x{vaddr:x} transfers outside bridge to 0x{target:x}"),
-                    Some(vaddr),
-                    Some(target),
                 ));
             }
 
             // Check non-root subsystems FIRST so any direct bridge -> subsystem edge yields exact code.
             for sub in admitted_nonroot_ranges {
                 if sub.contains_addr(target) {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_DIRECT_SUBSYSTEM_CALL,
+                        vaddr,
+                        target,
                         format!(
                             "bridge instruction at 0x{vaddr:x} directly targets non-root subsystem 0x{target:x}"
                         ),
-                        Some(vaddr),
-                        Some(target),
                     ));
                 }
             }
             if target == os_step_vaddr {
                 if !is_call {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_UNAPPROVED_EXIT_TARGET,
+                        vaddr,
+                        target,
                         format!(
                             "bridge must invoke os_step_vaddr 0x{os_step_vaddr:x} via direct call rel32, not jump at 0x{vaddr:x}"
                         ),
-                        Some(vaddr),
-                        Some(target),
                     ));
                 }
                 root_exit_insns.insert(vaddr);
                 return Ok(());
             }
 
-            Err(BridgeAuditError::with_addrs(
+            Err(BridgeAuditError::edge(
                 E_BRIDGE_UNAPPROVED_EXIT_TARGET,
+                vaddr,
+                target,
                 format!(
                     "bridge instruction at 0x{vaddr:x} transfers to unapproved target 0x{target:x}"
                 ),
-                Some(vaddr),
-                Some(target),
             ))
         };
 
@@ -11997,13 +11809,13 @@ pub fn audit_composed_nvme_bridge_for_image(
                     || target != derived_mode64_entry_vaddr
                     || !insns.contains_key(&target)
                 {
-                    return Err(BridgeAuditError::with_addrs(
+                    return Err(BridgeAuditError::edge(
                         E_BRIDGE_BOOT_INVARIANT_VIOLATION,
+                        vaddr,
+                        target,
                         format!(
                             "unexpected 32-to-64 far jump at 0x{vaddr:x} -> 0x{selector:04x}:0x{target:x}"
                         ),
-                        Some(vaddr),
-                        Some(target),
                     ));
                 }
                 succs.push(target);
@@ -12062,32 +11874,31 @@ pub fn audit_composed_nvme_bridge_for_image(
             && boot_top_nodes.contains(&pc)
             && !terminal_poweroff_nodes.contains(&pc)
         {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::edge(
                 E_BRIDGE_BOOT_REACHABLE_FROM_RUNTIME,
+                pc,
+                runtime_loop_entry_vaddr,
                 format!(
                     "boot setup instruction 0x{pc:x} is reachable from runtime_loop_entry_vaddr 0x{runtime_loop_entry_vaddr:x}"
                 ),
-                Some(pc),
-                Some(runtime_loop_entry_vaddr),
             ));
         }
         if is_privileged_boot_op(insns[&pc].op) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::edge(
                 E_BRIDGE_BOOT_REACHABLE_FROM_RUNTIME,
+                pc,
+                runtime_loop_entry_vaddr,
                 format!(
                     "privileged boot instruction {:?} at 0x{pc:x} is reachable from runtime loop",
                     insns[&pc].op
                 ),
-                Some(pc),
-                Some(runtime_loop_entry_vaddr),
             ));
         }
         if idt_top_nodes.contains(&pc) && !terminal_poweroff_nodes.contains(&pc) {
-            return Err(BridgeAuditError::with_addrs(
+            return Err(BridgeAuditError::at(
                 E_BRIDGE_UNSAFE_HELPER_RET,
+                pc,
                 format!("runtime reaches non-poweroff IDT fault stub node 0x{pc:x}"),
-                Some(pc),
-                None,
             ));
         }
     }
@@ -12134,13 +11945,13 @@ pub fn audit_composed_nvme_bridge_for_image(
         .filter(|pc| runtime_reachable_all.contains(pc))
         .count();
     if runtime_root_exits == 0 {
-        return Err(BridgeAuditError::with_addrs(
+        return Err(BridgeAuditError::edge(
             E_BRIDGE_ROOT_UNREACHABLE,
+            runtime_loop_entry_vaddr,
+            os_step_vaddr,
             format!(
                 "runtime_loop_entry_vaddr 0x{runtime_loop_entry_vaddr:x} cannot reach os_step_vaddr 0x{os_step_vaddr:x}"
             ),
-            Some(runtime_loop_entry_vaddr),
-            Some(os_step_vaddr),
         ));
     }
 

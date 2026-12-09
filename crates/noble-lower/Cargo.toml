@@ -27,6 +27,7 @@ path = "src/bin/noble_package.rs"
 [dependencies]
 noble-ssa = { path = "../noble-ssa" }
 noble-pcc = { path = "../noble-pcc" }
+noble-pcc-legacy = { path = "../noble-pcc-legacy" }
 noble-research = { path = "../noble-research" }
 blake3.workspace = true
 serde.workspace = true

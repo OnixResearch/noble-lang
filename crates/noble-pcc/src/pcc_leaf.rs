@@ -34,13 +34,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::Write as _;
 #[cfg(unix)]
-use std::os::unix::fs::{
-    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
-};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+#[cfg(all(test, unix))]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
@@ -51,13 +51,11 @@ use crate::release::custody::{
     ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin, RELEASE_TRUST_MODEL,
 };
 use crate::release::receipt::ReleaseReceipt;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use noble_pcc_core::elf64_loader::{
-    read_u16_le as core_read_u16_le, read_u32_le as core_read_u32_le,
-    read_u64_le as core_read_u64_le,
     validate_pvh_physical_placement as core_validate_pvh_physical_placement, ElfCoreError,
     PtLoadEntry,
 };
@@ -70,11 +68,18 @@ use noble_ssa::nssa_call_ir::{
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_elf::{
-    apply_scrubbed_lean_env_with_paths, emit_lean_byte_list,
-    extract_elf_symbol_text_with_max_bytes, resolve_and_verify_independent_kernel_tools,
-    resolve_and_verify_lean_toolchain, resolve_private_olean_cache_root, LeanTrustOptions,
-    MAX_PCC_TEXT_BYTES,
+    apply_scrubbed_lean_env_with_paths,
+    compile_and_publish_base_module_in_sandbox, emit_lean_byte_list,
+    extract_elf_symbol_text_with_max_bytes, materialize_readonly_source_snapshot,
+    parse_and_validate_pure_kernel_axioms, read_regular_olean_authenticated, read_u16_le,
+    read_u32_le, read_u64_le, resolve_and_verify_lean_toolchain, resolve_private_olean_cache_root,
+    run_command_with_timeout as run_cmd_timeout, run_shared_dual_kernel_recheck, set_mode_checked,
+    stage_verified_oleans_into_dir, verify_semantics_closure_pin, CompileBaseModuleParams,
+    LeanSandbox, LeanTrustOptions, SharedDualKernelParams, MAX_PCC_TEXT_BYTES,
 };
+pub use crate::pcc_elf::inspect_pure_export_closure as inspect_leaf_export_closure;
+#[cfg(test)]
+use crate::pcc_elf::validate_leanchecker_paranoid_output;
 use crate::pcc_linked::VerifiedOleanBytes;
 use crate::pcc_report::{parse_elf64_loader_view, ExecSegmentRange};
 
@@ -481,17 +486,17 @@ pub fn parse_expected_manifest_pin(
 /// inside the canonical destination directory (same lockfile mechanism as `StoreWorldStoreLock`)
 /// and released unconditionally on `Drop`.
 #[derive(Debug)]
-pub(crate) struct ManifestFileLock {
+pub struct ManifestFileLock {
     canon_path: PathBuf,
     lock_path: PathBuf,
 }
 
 impl ManifestFileLock {
-    pub(crate) fn canon_path(&self) -> &Path {
+    pub fn canon_path(&self) -> &Path {
         &self.canon_path
     }
 
-    pub(crate) fn acquire(
+    pub fn acquire(
         dest_path: &Path,
         max_attempts: usize,
         backoff: Duration,
@@ -1701,17 +1706,6 @@ fn slice_wx_clean_exec_vaddr<'a>(
     ))
 }
 
-fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    core_read_u16_le(bytes, off)
-}
-
-fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    core_read_u32_le(bytes, off)
-}
-
-fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
-    core_read_u64_le(bytes, off)
-}
 
 /// Enforce the explicit static-PVH / no-relocation loader policy required for `--vaddr`:
 /// - ELF64 little-endian `EM_X86_64` with `e_type == ET_EXEC` (`E_PCC_LEAF_DYNAMIC_VADDR_FORBIDDEN`
@@ -2160,25 +2154,7 @@ pub fn write_pinned_source_snapshot(
             ),
         ));
     }
-    set_mode_checked(snapshot_dir, 0o700)?;
-    for &mod_name in closure {
-        let bytes = sources.get(mod_name).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_PROOF_LIB_MISSING",
-                format!("in-memory source snapshot missing `{mod_name}`"),
-            )
-        })?;
-        let dst = snapshot_dir.join(format!("{mod_name}.lean"));
-        fs::write(&dst, bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed writing pinned source snapshot {}: {e}", dst.display()),
-            )
-        })?;
-        set_mode_checked(&dst, 0o400)?;
-    }
-    set_mode_checked(snapshot_dir, 0o500)?;
-    Ok(())
+    materialize_readonly_source_snapshot(closure, sources, snapshot_dir)
 }
 
 /// Verify compiled-in leaf closure pin (and optional `--expected-source-closure`).
@@ -2188,39 +2164,13 @@ pub fn verify_leaf_semantics_pin(
     semantics_blake3: &str,
     trust: &LeanTrustOptions,
 ) -> Result<bool, PccElfError> {
-    if let Some(ref explicit) = trust.expected_source_closure {
-        let norm = explicit.trim().to_ascii_lowercase();
-        if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(PccElfError::new(
-                "E_PCC_SEMANTICS_PIN_MISMATCH",
-                format!(
-                    "invalid --expected-source-closure digest `{explicit}` (expected 64 hex chars)"
-                ),
-            ));
-        }
-        if semantics_blake3 != norm {
-            return Err(PccElfError::new(
-                "E_PCC_SEMANTICS_PIN_MISMATCH",
-                format!(
-                    "leaf `{}` semantics_blake3 ({semantics_blake3}) disagrees with --expected-source-closure ({norm})",
-                    leaf.canonical_name()
-                ),
-            ));
-        }
-    }
-
-    let expected_pin = leaf.pinned_semantics_blake3();
-    let matches_pin = semantics_blake3 == expected_pin;
-    if !matches_pin && !trust.allow_unpinned_semantics {
-        return Err(PccElfError::new(
-            "E_PCC_SEMANTICS_PIN_MISMATCH",
-            format!(
-                "leaf `{}` semantics_blake3 ({semantics_blake3}) disagrees with compiled-in pin ({expected_pin}); pass --allow-unpinned-semantics only for unpinned-dev runs",
-                leaf.canonical_name()
-            ),
-        ));
-    }
-    Ok(matches_pin)
+    verify_semantics_closure_pin(
+        &format!("leaf `{}`", leaf.canonical_name()),
+        "pin",
+        semantics_blake3,
+        leaf.pinned_semantics_blake3(),
+        trust,
+    )
 }
 
 /// Compute honest `trust_model` label unified with `pcc_linked.rs` and `pcc_store_world.rs`,
@@ -2331,111 +2281,7 @@ pub fn compute_leaf_stmt_blake3(lean_source: &str) -> String {
 // Private Sandbox, Shared Authenticated `.olean` Cache & Dual-Kernel Replay
 // ============================================================================
 
-#[cfg(unix)]
-fn set_mode_best_effort(path: &Path, mode: u32) {
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-}
 
-#[cfg(not(unix))]
-fn set_mode_best_effort(_path: &Path, _mode: u32) {}
-
-#[cfg(unix)]
-fn set_mode_checked(path: &Path, mode: u32) -> Result<(), PccElfError> {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!(
-                "failed setting permissions 0o{mode:o} on {}: {e}",
-                path.display()
-            ),
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn set_mode_checked(_path: &Path, _mode: u32) -> Result<(), PccElfError> {
-    Ok(())
-}
-
-struct LeafSandbox {
-    root: PathBuf,
-    cwd: PathBuf,
-    home: PathBuf,
-    tmp: PathBuf,
-    src: PathBuf,
-    src_snapshot: PathBuf,
-    out_olean: PathBuf,
-    staged_base: PathBuf,
-    build_stage: PathBuf,
-}
-
-impl LeafSandbox {
-    fn create(tag: &str) -> Result<Self, PccElfError> {
-        let pid = std::process::id();
-        let seq = LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("noble_pcc_leaf_{tag}_{pid}_{seq}"));
-        let cwd = root.join("cwd");
-        let home = root.join("home");
-        let tmp = root.join("tmp");
-        let src = root.join("src");
-        let src_snapshot = root.join("src_snapshot");
-        let out_olean = root.join("olean");
-        let staged_base = root.join("staged_base");
-        let build_stage = root.join("build_stage");
-        for dir in [
-            &root,
-            &cwd,
-            &home,
-            &tmp,
-            &src,
-            &src_snapshot,
-            &out_olean,
-            &staged_base,
-            &build_stage,
-        ] {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            builder.mode(0o700);
-            builder.create(dir).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!("failed creating sandbox dir {}: {e}", dir.display()),
-                )
-            })?;
-            set_mode_checked(dir, 0o700)?;
-        }
-        Ok(Self {
-            root,
-            cwd,
-            home,
-            tmp,
-            src,
-            src_snapshot,
-            out_olean,
-            staged_base,
-            build_stage,
-        })
-    }
-}
-
-impl Drop for LeafSandbox {
-    fn drop(&mut self) {
-        for dir in [
-            &self.cwd,
-            &self.home,
-            &self.tmp,
-            &self.src,
-            &self.src_snapshot,
-            &self.out_olean,
-            &self.staged_base,
-            &self.build_stage,
-            &self.root,
-        ] {
-            set_mode_best_effort(dir, 0o700);
-        }
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
 
 /// Canonicalize `proof_dir` before switching `cwd` into the isolated sandbox so relative
 /// paths (such as default `verification/gpu-lower/proofs`) work cleanly on cold caches.
@@ -2467,45 +2313,18 @@ pub fn stage_admitted_leaf_base_oleans_from_verified(
     verified_oleans: &BTreeMap<String, VerifiedOleanBytes>,
     staged_base_dir: &Path,
 ) -> Result<(), PccElfError> {
-    set_mode_checked(staged_base_dir, 0o700)?;
-    for &mod_name in leaf.closure_modules() {
-        let verified = verified_oleans.get(mod_name).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("verified leaf `.olean` map missing required module `{mod_name}`"),
-            )
-        })?;
-        let staged_path = staged_base_dir.join(format!("{mod_name}.olean"));
-        fs::write(&staged_path, verified.as_bytes()).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed staging verified `{mod_name}.olean`: {e}"),
-            )
-        })?;
-        set_mode_checked(&staged_path, 0o400)?;
-    }
-    set_mode_checked(staged_base_dir, 0o500)?;
-    Ok(())
+    stage_verified_oleans_into_dir(leaf.closure_modules(), verified_oleans, staged_base_dir, true)
 }
 
-/// Copy ONLY the explicitly admitted closure `.olean` modules (`leaf.closure_modules()`, each
-/// authenticated against `leaf-base-oleans-manifest.json` using the exact in-memory pinned
-/// `closure_sources` + optional `--expected-olean-blake3` pins) from `olean_dir` into private
-/// `staged_base_dir`, then lock `staged_base_dir` to `0o500`.
-///
-/// Any extra/rogue `.olean` files present in `olean_dir` (e.g. `NoblePccLeaf_<tag>.olean`) are
-/// NEVER copied and NEVER placed on `LEAN_PATH`. External disk `.lean` files are NEVER re-read.
-pub fn stage_admitted_leaf_base_oleans_from_sources(
+fn authenticate_leaf_closure_oleans_from_sources(
     olean_dir: &Path,
     closure_sources: &BTreeMap<String, Vec<u8>>,
     leaf: LeafKernel,
     expected_lean_binary_sha256: &str,
     trust: &LeanTrustOptions,
-    staged_base_dir: &Path,
-) -> Result<(), PccElfError> {
+) -> Result<(LeafBaseOleansManifest, BTreeMap<String, VerifiedOleanBytes>), PccElfError> {
     let manifest = load_and_verify_leaf_oleans_manifest(olean_dir, expected_lean_binary_sha256)?;
-    set_mode_checked(staged_base_dir, 0o700)?;
-
+    let mut verified_map: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
     for &mod_name in leaf.closure_modules() {
         let src_bytes = closure_sources.get(mod_name).ok_or_else(|| {
             PccElfError::new(
@@ -2534,51 +2353,32 @@ pub fn stage_admitted_leaf_base_oleans_from_sources(
                 format!("leaf `.olean` manifest missing `.olean` digest for `{mod_name}`"),
             ));
         };
-        let olean_path = olean_dir.join(format!("{mod_name}.olean"));
-        let meta = fs::symlink_metadata(&olean_path).map_err(|_| {
-            PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("leaf `.olean` cache missing `{mod_name}.olean` listed in manifest"),
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!(
-                    "leaf `.olean` {} must be a regular non-symlink file",
-                    olean_path.display()
-                ),
-            ));
-        }
-        let olean_bytes = fs::read(&olean_path).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("failed reading `{}`: {e}", olean_path.display()),
-            )
-        })?;
-        let actual_olean_hash = blake3::hash(&olean_bytes).to_hex().to_string();
-        if actual_olean_hash != *recorded_olean {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!(
-                    "tampered leaf `.olean` `{mod_name}.olean`: manifest expected {recorded_olean}, actual BLAKE3 is {actual_olean_hash}"
-                ),
-            ));
-        }
-        check_leaf_pinned_olean_expectations(mod_name, &actual_olean_hash, trust)?;
-
-        let staged_path = staged_base_dir.join(format!("{mod_name}.olean"));
-        fs::write(&staged_path, &olean_bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed staging `{mod_name}.olean`: {e}"),
-            )
-        })?;
-        set_mode_checked(&staged_path, 0o400)?;
+        let verified = read_regular_olean_authenticated(olean_dir, mod_name, recorded_olean, trust)?;
+        verified_map.insert(mod_name.to_string(), verified);
     }
+    Ok((manifest, verified_map))
+}
 
-    set_mode_checked(staged_base_dir, 0o500)?;
-    Ok(())
+/// Copy ONLY the explicitly admitted closure `.olean` modules (`leaf.closure_modules()`, each
+/// authenticated against `leaf-base-oleans-manifest.json` using the exact in-memory pinned
+/// `closure_sources` + optional `--expected-olean-blake3` pins) from `olean_dir` into private
+/// `staged_base_dir`, then lock `staged_base_dir` to `0o500`.
+pub fn stage_admitted_leaf_base_oleans_from_sources(
+    olean_dir: &Path,
+    closure_sources: &BTreeMap<String, Vec<u8>>,
+    leaf: LeafKernel,
+    expected_lean_binary_sha256: &str,
+    trust: &LeanTrustOptions,
+    staged_base_dir: &Path,
+) -> Result<(), PccElfError> {
+    let (_manifest, verified_map) = authenticate_leaf_closure_oleans_from_sources(
+        olean_dir,
+        closure_sources,
+        leaf,
+        expected_lean_binary_sha256,
+        trust,
+    )?;
+    stage_admitted_leaf_base_oleans_from_verified(leaf, &verified_map, staged_base_dir)
 }
 
 /// Copy ONLY the explicitly admitted closure `.olean` modules (`leaf.closure_modules()`, each
@@ -2606,87 +2406,6 @@ pub fn stage_admitted_leaf_base_oleans(
     )
 }
 
-struct CmdOut {
-    exit_code: Option<i32>,
-    success: bool,
-    stdout: String,
-    stderr: String,
-    elapsed_ms: u64,
-}
-
-fn run_cmd_timeout(
-    mut cmd: Command,
-    timeout_ms: u64,
-    label: &str,
-) -> Result<CmdOut, PccElfError> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let start = Instant::now();
-    let mut child = cmd.spawn().map_err(|e| {
-        PccElfError::new(
-            "E_PCC_LEAN_UNAVAILABLE",
-            format!("failed spawning `{label}`: {e}"),
-        )
-    })?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let t_out = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let t_err = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let deadline = Duration::from_millis(timeout_ms);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if start.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = t_out.join();
-                let _ = t_err.join();
-                return Err(PccElfError::new(
-                    "E_PCC_LEAN_UNAVAILABLE",
-                    format!("failed waiting on `{label}`: {e}"),
-                ));
-            }
-        }
-    };
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    let stdout = String::from_utf8_lossy(&t_out.join().unwrap_or_default()).to_string();
-    let stderr = String::from_utf8_lossy(&t_err.join().unwrap_or_default()).to_string();
-    let Some(st) = status else {
-        return Err(PccElfError::new(
-            "E_PCC_LEAN_TIMEOUT",
-            format!("`{label}` exceeded hard timeout of {timeout_ms} ms"),
-        )
-        .with_lean_details(elapsed_ms, Vec::new(), Some(format!("{stdout}{stderr}"))));
-    };
-    Ok(CmdOut {
-        exit_code: st.code(),
-        success: st.success(),
-        stdout,
-        stderr,
-        elapsed_ms,
-    })
-}
 
 /// Cryptographic sidecar manifest (`leaf-base-oleans-manifest.json`) shared across all 6 HW-56
 /// leaf closures so warm runs reuse `NobleMemSem`/`X86_64MemSem`/`X86_64LoopInv`/`X86_64Avx2Sem`
@@ -2729,37 +2448,6 @@ pub fn compute_leaf_base_oleans_manifest_blake3(
         buf.push(0);
     }
     blake3_domain(LEAF_BASE_OLEANS_MANIFEST_DOMAIN, &buf)
-}
-
-fn check_leaf_pinned_olean_expectations(
-    mod_name: &str,
-    actual_hash: &str,
-    trust: &LeanTrustOptions,
-) -> Result<(), PccElfError> {
-    let has_pins = !trust.expected_olean_blake3.is_empty();
-    if trust.require_pinned_oleans && !has_pins {
-        return Err(PccElfError::new(
-            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
-            "pinned .olean verification required (--require-pinned-oleans), but no --expected-olean-blake3 pins were supplied",
-        ));
-    }
-    if has_pins {
-        let Some(expected_hash) = trust.expected_olean_blake3.get(mod_name) else {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
-                format!("expected_olean_blake3 pin table missing module `{mod_name}`"),
-            ));
-        };
-        if actual_hash != expected_hash {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
-                format!(
-                    "module `{mod_name}.olean` BLAKE3 ({actual_hash}) disagrees with pinned expected BLAKE3 ({expected_hash})"
-                ),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Read and authenticate an existing `leaf-base-oleans-manifest.json` file fail-closed.
@@ -2836,70 +2524,15 @@ pub fn verify_leaf_closure_oleans_manifest(
     expected_lean_binary_sha256: &str,
     trust: &LeanTrustOptions,
 ) -> Result<LeafBaseOleansManifest, PccElfError> {
-    let manifest = load_and_verify_leaf_oleans_manifest(olean_dir, expected_lean_binary_sha256)?;
-    for &mod_name in leaf.closure_modules() {
-        let src_path = proof_dir.join(format!("{mod_name}.lean"));
-        let src_bytes = fs::read(&src_path).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_PROOF_LIB_MISSING",
-                format!("failed reading {}: {e}", src_path.display()),
-            )
-        })?;
-        let expected_src_hash = compute_single_module_source_hash(mod_name, &src_bytes);
-        let Some(recorded_src) = manifest.module_sources.get(mod_name) else {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("leaf `.olean` manifest missing source digest for `{mod_name}`"),
-            ));
-        };
-        if recorded_src != &expected_src_hash {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!(
-                    "leaf `.olean` manifest source digest mismatch for `{mod_name}` (cached {recorded_src} != current {expected_src_hash})"
-                ),
-            ));
-        }
-        let Some(recorded_olean) = manifest.module_oleans.get(mod_name) else {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("leaf `.olean` manifest missing `.olean` digest for `{mod_name}`"),
-            ));
-        };
-        let olean_path = olean_dir.join(format!("{mod_name}.olean"));
-        let meta = fs::symlink_metadata(&olean_path).map_err(|_| {
-            PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("leaf `.olean` cache missing `{mod_name}.olean` listed in manifest"),
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!(
-                    "leaf `.olean` {} must be a regular non-symlink file",
-                    olean_path.display()
-                ),
-            ));
-        }
-        let olean_bytes = fs::read(&olean_path).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("failed reading `{}`: {e}", olean_path.display()),
-            )
-        })?;
-        let actual_olean_hash = blake3::hash(&olean_bytes).to_hex().to_string();
-        if actual_olean_hash != *recorded_olean {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!(
-                    "tampered leaf `.olean` `{mod_name}.olean`: manifest expected {recorded_olean}, actual BLAKE3 is {actual_olean_hash}"
-                ),
-            ));
-        }
-        check_leaf_pinned_olean_expectations(mod_name, &actual_olean_hash, trust)?;
-    }
-    Ok(manifest)
+    let closure_sources = read_leaf_closure_sources(proof_dir, leaf)?;
+    authenticate_leaf_closure_oleans_from_sources(
+        olean_dir,
+        &closure_sources,
+        leaf,
+        expected_lean_binary_sha256,
+        trust,
+    )
+    .map(|(manifest, _)| manifest)
 }
 
 fn compute_shared_leaf_cache_key(
@@ -2983,7 +2616,7 @@ struct EnsureLeafOleansParams<'a> {
     lean_bin: &'a Path,
     lean_binary_sha256: &'a str,
     explicit_olean_dir: Option<&'a Path>,
-    sandbox: &'a LeafSandbox,
+    sandbox: &'a LeanSandbox,
     trust: &'a LeanTrustOptions,
 }
 
@@ -3146,34 +2779,8 @@ fn ensure_leaf_closure_oleans(
                     ),
                 ));
             }
-            let meta = fs::symlink_metadata(&olean_path).map_err(|_| {
-                PccElfError::new(
-                    "E_PCC_OLEAN_CACHE_TAMPERED",
-                    format!("cached `{mod_name}.olean` listed in manifest is missing"),
-                )
-            })?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(PccElfError::new(
-                    "E_PCC_OLEAN_CACHE_TAMPERED",
-                    format!(
-                        "cached `{}` must be a regular non-symlink file",
-                        olean_path.display()
-                    ),
-                ));
-            }
-            let olean_bytes = fs::read(&olean_path).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_OLEAN_CACHE_TAMPERED",
-                    format!("failed reading cached `{}`: {e}", olean_path.display()),
-                )
-            })?;
-            let verified = VerifiedOleanBytes::from_authenticated_bytes(
-                olean_bytes,
-                recorded_olean,
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                &format!("tampered cached `{mod_name}.olean`"),
-            )?;
-            check_leaf_pinned_olean_expectations(mod_name, verified.blake3(), trust)?;
+            let verified =
+                read_regular_olean_authenticated(&olean_dir, mod_name, recorded_olean, trust)?;
             fs::write(&build_stage_olean, verified.as_bytes()).map_err(|e| {
                 PccElfError::new(
                     "E_PCC_TEMP_IO",
@@ -3185,8 +2792,6 @@ fn ensure_leaf_closure_oleans(
             continue;
         }
 
-        // Module not yet in manifest: refuse bare pre-existing `.olean` on disk when not rebuilding
-        // default private cache!
         if explicit_olean_dir.is_some() && fs::symlink_metadata(&olean_path).is_ok() {
             return Err(PccElfError::new(
                 "E_PCC_OLEAN_CACHE_TAMPERED",
@@ -3197,9 +2802,6 @@ fn ensure_leaf_closure_oleans(
             ));
         }
 
-        // Materialize the exact in-memory pinned bytes into read-only `sandbox.src_snapshot`
-        // (`0o400` files, `0o500` dir) once before any cold Lean compilation so external disk
-        // `.lean` files are NEVER re-opened during compilation (zero-TOCTOU).
         if !snapshot_materialized {
             write_pinned_source_snapshot(
                 leaf,
@@ -3209,90 +2811,14 @@ fn ensure_leaf_closure_oleans(
             )?;
             snapshot_materialized = true;
         }
-        let snapshot_src_path = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
-
-        // Compile strictly inside private `sandbox.build_stage`, read & hash into
-        // `VerifiedOleanBytes` BEFORE atomically publishing a copy into shared `olean_dir`
-        // (ZERO compilation inside external `olean_dir` and ZERO re-read from it!).
-        let private_tmp_olean = sandbox.build_stage.join(format!(
-            ".{mod_name}.olean.compile.{}.{}",
-            std::process::id(),
-            LEAF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut cmd = Command::new(lean_bin);
-        cmd.arg("-R")
-            .arg(&sandbox.src_snapshot)
-            .arg("-o")
-            .arg(&private_tmp_olean)
-            .arg(&snapshot_src_path);
-        apply_scrubbed_lean_env_with_paths(
-            &mut cmd,
+        let verified = compile_and_publish_base_module_in_sandbox(&CompileBaseModuleParams {
+            mod_name,
             lean_bin,
-            &sandbox.cwd,
-            &sandbox.home,
-            &sandbox.tmp,
-            &[sandbox.build_stage.as_path()],
-        );
-        let out = run_cmd_timeout(
-            cmd,
-            LEAF_OLEAN_BUILD_TIMEOUT_MS,
-            &format!("lean -o {mod_name}.olean"),
-        )?;
-        if !out.success || out.exit_code != Some(0) {
-            let _ = fs::remove_file(&private_tmp_olean);
-            return Err(PccElfError::new(
-                "E_PCC_PROOF_LIB_BUILD_FAILED",
-                format!(
-                    "failed compiling `{mod_name}.lean` into private sandbox build_stage (exit {:?})",
-                    out.exit_code
-                ),
-            )
-            .with_lean_details(
-                out.elapsed_ms,
-                Vec::new(),
-                Some(format!("{}\n{}", out.stdout, out.stderr)),
-            ));
-        }
-        let verified = VerifiedOleanBytes::from_private_sandbox_build(&private_tmp_olean)?;
-        if let Some(expected_hash) = trust
-            .expected_olean_blake3
-            .get(mod_name)
-            .or_else(|| trust.expected_olean_blake3.get(&format!("{mod_name}.olean")))
-        {
-            if !verified.blake3().eq_ignore_ascii_case(expected_hash.trim()) {
-                let _ = fs::remove_file(&private_tmp_olean);
-                return Err(PccElfError::new(
-                    "E_RELEASE_BASE_TAMPERED",
-                    format!(
-                        "cold-built module `{mod_name}.olean` BLAKE3 ({}) disagrees with pinned expected BLAKE3 ({})",
-                        verified.blake3(),
-                        expected_hash.trim()
-                    ),
-                ));
-            }
-        }
-        fs::rename(&private_tmp_olean, &build_stage_olean).map_err(|e| {
-            let _ = fs::remove_file(&private_tmp_olean);
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed staging compiled dependency `{mod_name}.olean`: {e}"),
-            )
-        })?;
-        set_mode_checked(&build_stage_olean, 0o400)?;
-
-        // Atomically publish a COPY of the already-verified private bytes into `olean_dir`
-        // via exclusive `create_new(true)` temp file + `sync_all()` + rename (R12 P1 #2).
-        let pub_tmp = crate::pcc_store_world::write_unique_exclusive_tmp(
-            &olean_dir,
-            &format!("{mod_name}.olean"),
-            verified.as_bytes(),
-        )?;
-        fs::rename(&pub_tmp, &olean_path).map_err(|e| {
-            let _ = fs::remove_file(&pub_tmp);
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed moving `{mod_name}.olean` into place: {e}"),
-            )
+            sandbox,
+            olean_dir: &olean_dir,
+            timeout_ms: LEAF_OLEAN_BUILD_TIMEOUT_MS,
+            trust,
+            enforce_pinned_table: false,
         })?;
         module_sources.insert(mod_name.to_string(), expected_src_hash);
         module_oleans.insert(mod_name.to_string(), verified.blake3().to_string());
@@ -3312,227 +2838,6 @@ fn ensure_leaf_closure_oleans(
     Ok((verified_map, base_oleans_authenticated))
 }
 
-fn is_pure_kernel_axiom(ax: &str) -> bool {
-    matches!(ax, "propext" | "Classical.choice" | "Quot.sound")
-}
-
-fn parse_and_validate_pure_kernel_axioms(
-    stdout: &str,
-    theorem_name: &str,
-) -> Result<Vec<String>, PccElfError> {
-    let prefix_dep = format!("'{theorem_name}' depends on axioms: [");
-    let prefix_none = format!("'{theorem_name}' does not depend on any axioms");
-    for line in stdout.lines() {
-        let t = line.trim();
-        if t == prefix_none {
-            return Ok(Vec::new());
-        }
-        if let Some(rest) = t.strip_prefix(&prefix_dep) {
-            let Some(inner) = rest.strip_suffix(']') else {
-                return Err(PccElfError::new(
-                    "E_PCC_AXIOM_AUDIT_FAILED",
-                    format!("malformed `#print axioms` line: `{t}`"),
-                ));
-            };
-            let axioms: Vec<String> = inner
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let forbidden: Vec<String> = axioms
-                .iter()
-                .filter(|a| !is_pure_kernel_axiom(a))
-                .cloned()
-                .collect();
-            if !forbidden.is_empty() {
-                return Err(PccElfError::new(
-                    "E_PCC_FORBIDDEN_AXIOM",
-                    format!(
-                        "theorem `{theorem_name}` depends on forbidden axiom(s): [{}]",
-                        forbidden.join(", ")
-                    ),
-                ));
-            }
-            return Ok(axioms);
-        }
-    }
-    Err(PccElfError::new(
-        "E_PCC_AXIOM_AUDIT_FAILED",
-        format!("missing `#print axioms` output for `{theorem_name}`"),
-    ))
-}
-
-fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
-    for line in stdout.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("Checked ") {
-            if let Some(num_str) = rest.strip_suffix(" declarations with no errors") {
-                if let Ok(n) = num_str.trim().parse::<usize>() {
-                    if n > 0 {
-                        return Some(n);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Audit a `leanexport` NDJSON file requiring EVERY theorem in `required_theorems` to appear
-/// as a `thm` declaration and rejecting any axiom outside `["propext", "Classical.choice", "Quot.sound"]`.
-pub fn inspect_leaf_export_closure(
-    export_path: &Path,
-    required_theorems: &[&str],
-) -> Result<(String, usize, String, Vec<String>), PccElfError> {
-    let raw_bytes = fs::read(export_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!("failed reading leanexport output: {e}"),
-        )
-    })?;
-    if raw_bytes.is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            "leanexport produced an empty file",
-        ));
-    }
-    let exported_bytes = raw_bytes.len();
-    let export_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
-    let mut names: BTreeMap<u64, String> = BTreeMap::from([(0u64, String::new())]);
-    let mut found_theorems: BTreeSet<String> = BTreeSet::new();
-    let mut axioms: BTreeSet<String> = BTreeSet::new();
-    let mut format_version: Option<String> = None;
-
-    for (line_idx, line_res) in BufReader::new(raw_bytes.as_slice()).lines().enumerate() {
-        let line = line_res.map_err(|e| {
-            PccElfError::new(
-                "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                format!("NDJSON read error line {}: {e}", line_idx + 1),
-            )
-        })?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let item: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                format!("malformed NDJSON line {}: {e}", line_idx + 1),
-            )
-        })?;
-        if let Some(ver) = item
-            .get("meta")
-            .and_then(|m| m.get("format"))
-            .and_then(|f| f.get("version"))
-            .and_then(|v| v.as_str())
-        {
-            format_version = Some(ver.to_string());
-        }
-        if let Some(index) = item.get("in").and_then(|v| v.as_u64()) {
-            if let Some(part) = item.get("str").or_else(|| item.get("num")) {
-                if let Some(pre_id) = part.get("pre").and_then(|v| v.as_u64()) {
-                    if let Some(prefix) = names.get(&pre_id) {
-                        if let Some(tail) = part
-                            .get("str")
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
-                            .or_else(|| {
-                                part.get("i")
-                                    .and_then(|v| v.as_u64())
-                                    .map(|n| n.to_string())
-                            })
-                        {
-                            let full = if prefix.is_empty() {
-                                tail
-                            } else {
-                                format!("{prefix}.{tail}")
-                            };
-                            names.insert(index, full);
-                        }
-                    }
-                }
-            }
-        }
-        for kind in ["axiom", "thm"] {
-            if let Some(id) = item
-                .get(kind)
-                .and_then(|o| o.get("name"))
-                .and_then(|v| v.as_u64())
-            {
-                if let Some(name) = names.get(&id) {
-                    if kind == "axiom" {
-                        axioms.insert(name.clone());
-                    } else {
-                        found_theorems.insert(name.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    let format_version = format_version.ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            "leanexport NDJSON missing meta.format.version",
-        )
-    })?;
-    for &req in required_theorems {
-        if !found_theorems.contains(req) {
-            return Err(PccElfError::new(
-                "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                format!("export closure omits required theorem `{req}`"),
-            ));
-        }
-    }
-    let forbidden: Vec<String> = axioms
-        .iter()
-        .filter(|a| !is_pure_kernel_axiom(a))
-        .cloned()
-        .collect();
-    if !forbidden.is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_FORBIDDEN_AXIOM",
-            format!(
-                "export closure declares forbidden axiom(s): [{}]",
-                forbidden.join(", ")
-            ),
-        ));
-    }
-    let ordered: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
-        .iter()
-        .filter(|a| axioms.contains(**a))
-        .map(|a| (*a).to_string())
-        .collect();
-    Ok((format_version, exported_bytes, export_blake3, ordered))
-}
-
-fn validate_leanchecker_paranoid_output(
-    mod_name: &str,
-    stdout: &str,
-    stderr: &str,
-) -> Result<(), String> {
-    let expected_sentinel = format!("replaying {mod_name} with --fresh");
-    if !stdout.contains(&expected_sentinel) {
-        return Err(format!(
-            "missing expected leanchecker-paranoid sentinel `{expected_sentinel}`"
-        ));
-    }
-    let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    for forbidden in [
-        "error:",
-        "unknown module",
-        "unknown constant",
-        "unknown declaration",
-        "panic",
-    ] {
-        if combined_lower.contains(forbidden) {
-            return Err(format!(
-                "leanchecker-paranoid output contained unexpected diagnostic `{forbidden}`"
-            ));
-        }
-    }
-    Ok(())
-}
 
 fn classify_leaf_lean_failure(stdout: &str, stderr: &str) -> &'static str {
     let combined = format!("{stdout}\n{stderr}");
@@ -3559,164 +2864,37 @@ fn run_leaf_independent_dual_kernel_recheck(
     olean_paths: &[&Path],
     mod_name: &str,
     required_theorems: &[&str],
-    sandbox: &LeafSandbox,
+    sandbox: &LeanSandbox,
     timeout_ms: u64,
     trust: &LeanTrustOptions,
 ) -> Result<LeafIndependentKernelReport, PccElfError> {
-    let ind_tools = resolve_and_verify_independent_kernel_tools(lean_bin, trust)?;
-    let export_path = sandbox.root.join(format!("{mod_name}.export.ndjson"));
-
-    // Step 1: `leanexport` exporting BOTH root theorems
-    let mut exp_cmd = Command::new(&ind_tools.leanexport_bin);
-    exp_cmd.arg(mod_name).arg("--");
-    for &thm in required_theorems {
-        exp_cmd.arg(thm);
-    }
-    apply_scrubbed_lean_env_with_paths(
-        &mut exp_cmd,
+    let out = run_shared_dual_kernel_recheck(&SharedDualKernelParams {
         lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
         olean_paths,
-    );
-    let exp_out = run_cmd_timeout(exp_cmd, timeout_ms, "leanexport")?;
-    if !exp_out.success || exp_out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!("leanexport failed (exit {:?})", exp_out.exit_code),
-        )
-        .with_lean_details(
-            exp_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", exp_out.stdout, exp_out.stderr)),
-        ));
-    }
-    fs::write(&export_path, exp_out.stdout.as_bytes()).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed writing export file: {e}"),
-        )
+        mod_name,
+        required_theorems,
+        sandbox,
+        timeout_ms,
+        paranoid_timeout_ms: timeout_ms,
+        run_paranoid: true,
+        leanexport_max_bytes: None,
+        trust,
     })?;
-
-    let (format_version, exported_bytes, export_blake3, axioms) =
-        inspect_leaf_export_closure(&export_path, required_theorems)?;
-
-    // Step 2: `nanoda_bin` (strict 8 MiB stack, unpermitted_axiom_hard_error: true)
-    let cfg_path = sandbox.root.join("nanoda_8mb.json");
-    let cfg = serde_json::json!({
-        "export_file_path": export_path.display().to_string(),
-        "use_stdin": false,
-        "num_threads": 1,
-        "stack_size_bytes": LEAF_NANODA_STRICT_STACK_BYTES,
-        "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
-        "unpermitted_axiom_hard_error": true,
-        "unsafe_permit_all_axioms": false,
-        "nat_extension": true,
-        "string_extension": true,
-        "print_success_message": true,
-        "pp_to_stdout": true
-    });
-    fs::write(
-        &cfg_path,
-        serde_json::to_vec_pretty(&cfg).unwrap_or_default(),
-    )
-    .map_err(|e| PccElfError::new("E_PCC_TEMP_IO", format!("failed writing nanoda cfg: {e}")))?;
-
-    let mut nan_cmd = Command::new(&ind_tools.nanoda_bin);
-    nan_cmd.arg(&cfg_path);
-    apply_scrubbed_lean_env_with_paths(
-        &mut nan_cmd,
-        lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        &[],
-    );
-    let nan_out = run_cmd_timeout(nan_cmd, timeout_ms, "nanoda_bin (8 MB stack)")?;
-    if !nan_out.success || nan_out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!(
-                "nanoda_bin (8 MB stack) rejected leaf export (exit {:?})",
-                nan_out.exit_code
-            ),
-        )
-        .with_lean_details(
-            nan_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", nan_out.stdout, nan_out.stderr)),
-        ));
-    }
-    let Some(checked) = parse_nanoda_checked_count(&nan_out.stdout) else {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            "nanoda_bin succeeded without positive `Checked N declarations with no errors` sentinel",
-        )
-        .with_lean_details(
-            nan_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", nan_out.stdout, nan_out.stderr)),
-        ));
-    };
-
-    // Step 3: `leanchecker-paranoid --fresh --verbose <mod_name>`
-    let mut par_cmd = Command::new(&ind_tools.leanchecker_paranoid_bin);
-    par_cmd.arg("--fresh").arg("--verbose").arg(mod_name);
-    apply_scrubbed_lean_env_with_paths(
-        &mut par_cmd,
-        lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        olean_paths,
-    );
-    let par_out = run_cmd_timeout(par_cmd, timeout_ms, "leanchecker-paranoid --fresh")?;
-    if !par_out.success || par_out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!(
-                "leanchecker-paranoid --fresh rejected `{mod_name}` (exit {:?})",
-                par_out.exit_code
-            ),
-        )
-        .with_lean_details(
-            par_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", par_out.stdout, par_out.stderr)),
-        ));
-    }
-    if let Err(reason) =
-        validate_leanchecker_paranoid_output(mod_name, &par_out.stdout, &par_out.stderr)
-    {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!(
-                "leanchecker-paranoid --fresh sentinel/diagnostic check failed for `{mod_name}`: {reason}"
-            ),
-        )
-        .with_lean_details(
-            par_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", par_out.stdout, par_out.stderr)),
-        ));
-    }
-
     Ok(LeafIndependentKernelReport {
         nanoda_passed: true,
-        nanoda_ms: nan_out.elapsed_ms,
-        nanoda_declarations_checked: checked,
-        nanoda_stack_size_bytes: LEAF_NANODA_STRICT_STACK_BYTES,
-        leanchecker_paranoid_passed: true,
-        leanchecker_paranoid_ms: par_out.elapsed_ms,
-        leanchecker_paranoid_sha256: ind_tools.leanchecker_paranoid_sha256,
-        leanexport_ms: exp_out.elapsed_ms,
-        exported_bytes,
-        export_blake3,
-        export_format_version: format_version,
-        axioms,
-        leanexport_sha256: ind_tools.leanexport_sha256,
-        nanoda_sha256: ind_tools.nanoda_sha256,
+        nanoda_ms: out.nanoda_ms,
+        nanoda_declarations_checked: out.nanoda_declarations_checked,
+        nanoda_stack_size_bytes: out.nanoda_stack_size_bytes,
+        leanchecker_paranoid_passed: out.leanchecker_paranoid_passed,
+        leanchecker_paranoid_ms: out.leanchecker_paranoid_ms,
+        leanchecker_paranoid_sha256: out.leanchecker_paranoid_sha256,
+        leanexport_ms: out.leanexport_ms,
+        exported_bytes: out.exported_bytes,
+        export_blake3: out.export_blake3,
+        export_format_version: out.export_format_version,
+        axioms: out.axioms,
+        leanexport_sha256: out.leanexport_sha256,
+        nanoda_sha256: out.nanoda_sha256,
     })
 }
 
@@ -3782,6 +2960,19 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
 
     // 3. Execute verification FIRST (ZERO manifest/receipt side effects until AFTER verification succeeds!).
     //    Release-eligible runs execute exclusively through `ReleaseChecker::certify(BoundObligation::for_leaf(...))`.
+    let pinned_release_tc = if args.independent_kernel && semantics_pinned {
+        match PinnedToolchain::classify(&verified_tc.lean_bin, &args.trust)? {
+            CustodyMode::PinnedRelease(tc) => Some(tc),
+            CustodyMode::DevUnpinned {
+                reason: _,
+                lean_bin: _,
+                lean_binary_sha256: _,
+            } => None,
+        }
+    } else {
+        None
+    };
+
     let (
         trust_model,
         stmt_blake3,
@@ -3793,209 +2984,64 @@ pub fn run_verify_leaf_pcc(args: &VerifyLeafPccArgs) -> Result<VerifyLeafPccRece
         release_receipt_blake3,
         release_receipt,
         release_certified,
-    ) = if args.independent_kernel && semantics_pinned {
-        if let CustodyMode::PinnedRelease(pinned_tc) =
-            PinnedToolchain::classify(&verified_tc.lean_bin, &args.trust)?
-        {
-            // CLI `--expected-olean-blake3` can NEVER override compiled-in `ReleaseBasePin`.
-            if !args.trust.expected_olean_blake3.is_empty() {
-                let compiled_pin =
-                    ReleaseBasePin::for_approved_closure(ApprovedSourceClosure::Leaf(args.leaf))
-                        .ok_or_else(|| {
-                            PccElfError::new(
-                                "E_RELEASE_BASE_UNAUTHENTICATED",
-                                "missing compiled-in ReleaseBasePin for leaf closure",
-                            )
-                        })?;
-                compiled_pin.reject_conflicting_cli_pins(&args.trust.expected_olean_blake3)?;
-            }
-
-            let obligation = BoundObligation::for_leaf(
-                args.leaf,
-                &fn_name,
-                &extracted_bytes,
-                &canonical_proof_dir,
-            )?;
-            let checker =
-                ReleaseChecker::new(pinned_tc, args.timeout_ms, args.olean_dir.clone());
-            let evidence = checker.certify(obligation)?;
-            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
-
-            let pins = evidence.base_olean_pins().clone();
-            let ind_report = LeafIndependentKernelReport {
-                nanoda_passed: true,
-                nanoda_ms: evidence.nanoda_ms(),
-                nanoda_declarations_checked: evidence.nanoda_declarations_checked(),
-                nanoda_stack_size_bytes: evidence.nanoda_stack_size_bytes(),
-                leanchecker_paranoid_passed: true,
-                leanchecker_paranoid_ms: evidence.leanchecker_paranoid_ms(),
-                leanchecker_paranoid_sha256: evidence.leanchecker_paranoid_sha256().to_string(),
-                leanexport_ms: evidence.leanexport_ms(),
-                exported_bytes: evidence.exported_bytes(),
-                export_blake3: evidence.export_blake3_hex(),
-                export_format_version: evidence.export_format_version().to_string(),
-                axioms: evidence.axioms().to_vec(),
-                leanexport_sha256: evidence.leanexport_sha256().to_string(),
-                nanoda_sha256: evidence.nanoda_sha256().to_string(),
-            };
-            let release_trust_model = release_receipt.trust_model().to_string();
-            let release_receipt_b3 = release_receipt.receipt_blake3().to_string();
-            (
-                release_trust_model,
-                evidence.stmt_blake3().to_string(),
-                evidence.lean_ms(),
-                evidence.axioms().to_vec(),
-                pins.clone(),
-                Some(pins),
-                Some(ind_report),
-                Some(release_receipt_b3),
-                Some(release_receipt),
-                true,
-            )
-        } else {
-            // Non-release custody (dev / unpinned flags) -> DevDiagnostic ONLY!
-            let sandbox = LeafSandbox::create(args.leaf.canonical_name())?;
-            let (verified_base_oleans, base_oleans_authenticated) =
-                ensure_leaf_closure_oleans(EnsureLeafOleansParams {
-                    canon_proof_dir: &canonical_proof_dir,
-                    closure_sources: &closure_sources,
-                    semantics_blake3: &semantics_blake3,
-                    leaf: args.leaf,
-                    lean_bin: &verified_tc.lean_bin,
-                    lean_binary_sha256: &verified_tc.lean_binary_sha256,
-                    explicit_olean_dir: args.olean_dir.as_deref(),
-                    sandbox: &sandbox,
-                    trust: &args.trust,
-                })?;
-            let base_olean_pins: BTreeMap<String, String> = verified_base_oleans
-                .iter()
-                .map(|(m, v)| (m.clone(), v.blake3().to_string()))
-                .collect();
-            let authenticated_base_olean_pins = compute_leaf_authenticated_base_olean_pins(
-                &base_olean_pins,
-                base_oleans_authenticated,
-                semantics_pinned,
-                &args.trust,
-                &verified_tc.lean_binary_sha256,
-            );
-            stage_admitted_leaf_base_oleans_from_verified(
-                args.leaf,
-                &verified_base_oleans,
-                &sandbox.staged_base,
-            )?;
-
-            let lean_source = render_leaf_verification_lean(args.leaf, &extracted_bytes);
-            let stmt_blake3 = compute_leaf_stmt_blake3(&lean_source);
-            let mod_name = format!("NoblePccLeaf_{}", args.leaf.canonical_name());
-            let lean_file = sandbox.src.join(format!("{mod_name}.lean"));
-            let mod_olean = sandbox.out_olean.join(format!("{mod_name}.olean"));
-            fs::write(&lean_file, &lean_source).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!("failed writing consumer leaf Lean module: {e}"),
-                )
-            })?;
-            set_mode_checked(&lean_file, 0o400)?;
-
-            let olean_paths = build_leaf_lean_paths(&sandbox.out_olean, &sandbox.staged_base);
-            let mut lean_cmd = Command::new(&verified_tc.lean_bin);
-            lean_cmd
-                .arg("-R")
-                .arg(&sandbox.src)
-                .arg("-o")
-                .arg(&mod_olean)
-                .arg(&lean_file);
-            apply_scrubbed_lean_env_with_paths(
-                &mut lean_cmd,
-                &verified_tc.lean_bin,
-                &sandbox.cwd,
-                &sandbox.home,
-                &sandbox.tmp,
-                &olean_paths,
-            );
-            let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean (verify-leaf-pcc)")?;
-            set_mode_checked(&lean_file, 0o600)?;
-            if !lean_out.success || lean_out.exit_code != Some(0) {
-                let err_code = classify_leaf_lean_failure(&lean_out.stdout, &lean_out.stderr);
-                let msg = if err_code == "E_PCC_LEAF_BYTES_MISMATCH" {
-                    format!(
-                        "pinned Lean 4.35 rejected leaf `{}` byte equality check (exit {:?})",
-                        args.leaf.canonical_name(),
-                        lean_out.exit_code
-                    )
-                } else {
-                    format!(
-                        "pinned Lean 4.35 failed checking leaf `{}` verification module (exit {:?})",
-                        args.leaf.canonical_name(),
-                        lean_out.exit_code
-                    )
-                };
-                return Err(PccElfError::new(err_code, msg).with_lean_details(
-                    lean_out.elapsed_ms,
-                    Vec::new(),
-                    Some(format!("{}\n{}", lean_out.stdout, lean_out.stderr)),
-                ));
-            }
-            let thm_axioms = parse_and_validate_pure_kernel_axioms(
-                &lean_out.stdout,
-                args.leaf.lean_theorem_ident(),
-            )?;
-            let eq_axioms =
-                parse_and_validate_pure_kernel_axioms(&lean_out.stdout, "emittedBytes_eq_proved")?;
-            let mut axiom_set: BTreeSet<String> = BTreeSet::new();
-            for a in thm_axioms.into_iter().chain(eq_axioms) {
-                axiom_set.insert(a);
-            }
-            let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
-                .iter()
-                .filter(|a| axiom_set.contains(**a))
-                .map(|a| (*a).to_string())
-                .collect();
-            let ind_timeout = args.timeout_ms.max(DEFAULT_LEAF_INDEPENDENT_KERNEL_TIMEOUT_MS);
-            let required_roots = [args.leaf.lean_theorem_ident(), "emittedBytes_eq_proved"];
-            let ind_report = run_leaf_independent_dual_kernel_recheck(
-                &verified_tc.lean_bin,
-                &olean_paths,
-                &mod_name,
-                &required_roots,
-                &sandbox,
-                ind_timeout,
-                &args.trust,
-            )?;
-            let raw_trust = compute_leaf_trust_model_with_pins(
-                true,
-                semantics_pinned,
-                base_oleans_authenticated,
-                &args.trust,
-                &verified_tc.lean_binary_sha256,
-            );
-            let honest_trust = if raw_trust == RELEASE_TRUST_MODEL {
-                "unpinned-dev".to_string()
-            } else {
-                raw_trust
-            };
-            let diag = DevDiagnostic::new(
-                honest_trust,
-                "non-release custody run",
-                "leaf",
-                verified_tc.lean_binary_sha256.clone(),
-            );
-            (
-                diag.trust_model,
-                stmt_blake3,
-                lean_out.elapsed_ms,
-                axioms,
-                base_olean_pins,
-                authenticated_base_olean_pins,
-                Some(ind_report),
-                None,
-                None,
-                false,
-            )
+    ) = if let Some(pinned_tc) = pinned_release_tc {
+        // CLI `--expected-olean-blake3` can NEVER override compiled-in `ReleaseBasePin`.
+        if !args.trust.expected_olean_blake3.is_empty() {
+            let compiled_pin =
+                ReleaseBasePin::for_approved_closure(ApprovedSourceClosure::Leaf(args.leaf))
+                    .ok_or_else(|| {
+                        PccElfError::new(
+                            "E_RELEASE_BASE_UNAUTHENTICATED",
+                            "missing compiled-in ReleaseBasePin for leaf closure",
+                        )
+                    })?;
+            compiled_pin.reject_conflicting_cli_pins(&args.trust.expected_olean_blake3)?;
         }
+
+        let obligation = BoundObligation::for_leaf(
+            args.leaf,
+            &fn_name,
+            &extracted_bytes,
+            &canonical_proof_dir,
+        )?;
+        let checker = ReleaseChecker::new(pinned_tc, args.timeout_ms, args.olean_dir.clone());
+        let evidence = checker.certify(obligation)?;
+        let release_receipt = ReleaseReceipt::from_evidence(&evidence);
+
+        let pins = evidence.base_olean_pins().clone();
+        let ind_report = LeafIndependentKernelReport {
+            nanoda_passed: true,
+            nanoda_ms: evidence.nanoda_ms(),
+            nanoda_declarations_checked: evidence.nanoda_declarations_checked(),
+            nanoda_stack_size_bytes: evidence.nanoda_stack_size_bytes(),
+            leanchecker_paranoid_passed: true,
+            leanchecker_paranoid_ms: evidence.leanchecker_paranoid_ms(),
+            leanchecker_paranoid_sha256: evidence.leanchecker_paranoid_sha256().to_string(),
+            leanexport_ms: evidence.leanexport_ms(),
+            exported_bytes: evidence.exported_bytes(),
+            export_blake3: evidence.export_blake3_hex(),
+            export_format_version: evidence.export_format_version().to_string(),
+            axioms: evidence.axioms().to_vec(),
+            leanexport_sha256: evidence.leanexport_sha256().to_string(),
+            nanoda_sha256: evidence.nanoda_sha256().to_string(),
+        };
+        let release_trust_model = release_receipt.trust_model().to_string();
+        let release_receipt_b3 = release_receipt.receipt_blake3().to_string();
+        (
+            release_trust_model,
+            evidence.stmt_blake3().to_string(),
+            evidence.lean_ms(),
+            evidence.axioms().to_vec(),
+            pins.clone(),
+            Some(pins),
+            Some(ind_report),
+            Some(release_receipt_b3),
+            Some(release_receipt),
+            true,
+        )
     } else {
         // Non-release diagnostic path (`!args.independent_kernel` or `!semantics_pinned`):
-        let sandbox = LeafSandbox::create(args.leaf.canonical_name())?;
+        let sandbox = LeanSandbox::create(args.leaf.canonical_name())?;
         let (verified_base_oleans, base_oleans_authenticated) =
             ensure_leaf_closure_oleans(EnsureLeafOleansParams {
                 canon_proof_dir: &canonical_proof_dir,
@@ -4608,7 +3654,7 @@ mod tests {
         // R11 P1 #3: Pre-elaboration unpinned warm `--olean-dir` enforcement in `ensure_leaf_closure_oleans`!
         let closure_sources = read_leaf_closure_sources(&proof_dir, leaf).unwrap();
         let sem_b3 = compute_leaf_semantics_blake3_from_sources(leaf, &closure_sources).unwrap();
-        let sandbox = LeafSandbox::create("r11_leaf_base_cache").unwrap();
+        let sandbox = LeanSandbox::create("r11_leaf_base_cache").unwrap();
 
         // Restore valid X86_64Fnv1aSem.olean first (we'll test tamper after)
         let err_unpinned = ensure_leaf_closure_oleans(EnsureLeafOleansParams {
@@ -4672,7 +3718,7 @@ mod tests {
             require_pinned_oleans: true,
             ..LeanTrustOptions::default()
         };
-        let sandbox_pinned = LeafSandbox::create("r11_leaf_base_cache_pinned").unwrap();
+        let sandbox_pinned = LeanSandbox::create("r11_leaf_base_cache_pinned").unwrap();
         let (_pinned_map, pinned_auth) = ensure_leaf_closure_oleans(EnsureLeafOleansParams {
             canon_proof_dir: &proof_dir,
             closure_sources: &closure_sources,
@@ -4806,7 +3852,7 @@ mod tests {
         .unwrap();
         fs::write(olean_dir.join("RogueShadow.olean"), b"ROGUE_EXTRA_OLEAN").unwrap();
 
-        let sandbox = LeafSandbox::create("stage_test").unwrap();
+        let sandbox = LeanSandbox::create("stage_test").unwrap();
         stage_admitted_leaf_base_oleans(
             &olean_dir,
             &proof_dir,
@@ -4931,7 +3977,7 @@ mod tests {
         }
         let expected_hash =
             compute_leaf_semantics_blake3_from_sources(leaf, &sources).expect("hash snapshot");
-        let sandbox = LeafSandbox::create("snapshot_test").unwrap();
+        let sandbox = LeanSandbox::create("snapshot_test").unwrap();
 
         write_pinned_source_snapshot(leaf, &sources, &expected_hash, &sandbox.src_snapshot)
             .expect("valid pinned source snapshot must materialize cleanly");
@@ -4963,7 +4009,7 @@ mod tests {
             .get_mut("X86_64Fnv1aSem")
             .unwrap()
             .extend_from_slice(b"-- evil\n");
-        let sandbox2 = LeafSandbox::create("snapshot_tamper").unwrap();
+        let sandbox2 = LeanSandbox::create("snapshot_tamper").unwrap();
         let err_div =
             write_pinned_source_snapshot(leaf, &tampered, &expected_hash, &sandbox2.src_snapshot)
                 .expect_err("divergent source map must fail closed");
@@ -6067,7 +5113,7 @@ mod tests {
             *blake3::hash(&canonical_fnv1a_bytes).as_bytes()
         );
 
-        let sandbox = LeafSandbox::create("release_cutover").expect("sandbox");
+        let sandbox = LeanSandbox::create("release_cutover").expect("sandbox");
         let snap = SourceSnapshot::materialize_approved_closure(
             &sandbox.root.join("approved_snap"),
             ApprovedSourceClosure::Leaf(LeafKernel::Fnv1aHashU8),

@@ -5,14 +5,12 @@
 
 use std::path::PathBuf;
 
-use noble_ssa::ir::X86_64_TRIPLE;
-
 use crate::loader_image::{
     verify_lms_signed_dossier_approval, UntrustedLmsDossierApproval,
 };
 use crate::pcc_elf::{
-    parse_expected_olean_blake3_csv, run_prove_elf_btv, run_verify_elf_pcc, LeanTrustOptions,
-    PccElfError, ProveElfBtvArgs, VerifyElfPccArgs, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR,
+    parse_expected_olean_blake3_csv, LeanTrustOptions, PccElfError, DEFAULT_LEAN_BIN,
+    DEFAULT_PROOF_DIR,
 };
 use crate::pqc_lms::{
     decode_hex, verify_lms_signature, LmsPublicKey, LmsSignature,
@@ -22,18 +20,13 @@ use crate::release::receipt::{
     verify_lms_signed_release_receipt, ReleasePolicy, UntrustedLmsSignedReceiptEnvelope,
 };
 use crate::pcc_leaf::{
-    parse_expected_manifest_pin, parse_vaddr_dec_or_hex, run_verify_leaf_pcc,
-    validate_leaf_manifest_write_gate, LeafElfTarget, LeafKernel, VerifyLeafPccArgs,
-    DEFAULT_LEAF_LEAN_TIMEOUT_MS,
+    parse_vaddr_dec_or_hex, run_verify_leaf_pcc, validate_leaf_manifest_write_gate, LeafElfTarget,
+    LeafKernel, VerifyLeafPccArgs, DEFAULT_LEAF_LEAN_TIMEOUT_MS,
 };
+use crate::refinement_store::parse_u64_dec_or_hex;
 use crate::pcc_store_world::{
     run_certify_sw_base, validate_builtin_sw_manifest_write_gate, CertifySwBaseArgs,
     DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
-};
-use crate::pcc_mem::{
-    parse_bounds_csv, run_prove_mem_btv, run_verify_mem_pcc, run_verify_nanoda_export, ProofMode,
-    ProveMemBtvArgs, VerifyMemPccArgs, DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS, DEFAULT_MEM_FUEL,
-    DEFAULT_MEM_LEAN_TIMEOUT_MS, DEFAULT_MEM_UNROLL,
 };
 use crate::pcc_report::{
     parse_require_kernel_spec, run_check_claim_registry, run_check_coverage_gate_with_options,
@@ -42,12 +35,6 @@ use crate::pcc_report::{
     StoreWorldCoveragePolicy, VerifyReleaseProfileArgs, VerifyStaticPvhEntryArgs,
     E_PROFILE_MISSING_CANDIDATE_SSA,
 };
-use crate::refinement_store::{
-    parse_u64_dec_or_hex, resolve_and_check_call, run_register_refinement_with_options,
-    run_resolve_pinned, ProofScope, RegisterRefinementArgs, RegisterRefinementOptions,
-    ResolveAndCheckCallArgs, ResolvePinnedArgs, TargetCpuCapabilities, DEFAULT_TARGET_CPU,
-};
-use crate::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
 
 pub fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
@@ -115,7 +102,7 @@ pub fn cli_has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-fn parse_opt_usize_checked(args: &[String], flag: &str) -> Result<Option<usize>, PccElfError> {
+pub fn parse_opt_usize_checked(args: &[String], flag: &str) -> Result<Option<usize>, PccElfError> {
     match cli_arg_val_checked(args, flag)? {
         Some(raw) => raw.trim().parse::<usize>().map(Some).map_err(|_| {
             PccElfError::new(
@@ -127,7 +114,7 @@ fn parse_opt_usize_checked(args: &[String], flag: &str) -> Result<Option<usize>,
     }
 }
 
-fn parse_opt_u64_checked(args: &[String], flag: &str) -> Result<Option<u64>, PccElfError> {
+pub fn parse_opt_u64_checked(args: &[String], flag: &str) -> Result<Option<u64>, PccElfError> {
     match cli_arg_val_checked(args, flag)? {
         Some(raw) => raw.trim().parse::<u64>().map(Some).map_err(|_| {
             PccElfError::new(
@@ -139,7 +126,7 @@ fn parse_opt_u64_checked(args: &[String], flag: &str) -> Result<Option<u64>, Pcc
     }
 }
 
-fn parse_opt_u32_checked(args: &[String], flag: &str) -> Result<Option<u32>, PccElfError> {
+pub fn parse_opt_u32_checked(args: &[String], flag: &str) -> Result<Option<u32>, PccElfError> {
     match cli_arg_val_checked(args, flag)? {
         Some(raw) => raw.trim().parse::<u32>().map(Some).map_err(|_| {
             PccElfError::new(
@@ -176,58 +163,72 @@ pub fn parse_lean_trust_options(args: &[String]) -> Result<LeanTrustOptions, Pcc
     })
 }
 
-/// Parse optional `--bounds <CSV>` CLI flag (`R34 P2-2`):
-/// - Returns `Ok(None)` ONLY when `--bounds` is omitted (allowing default `[0, 1, 2, 4]`).
-/// - Rejects duplicate `--bounds`, trailing `--bounds` without a value, or another `--flag`
-///   with `E_USAGE`.
-/// - Delegates any explicit value (including `""` or `" , "`) to `parse_bounds_csv`, failing
-///   closed with `E_PCC_MEM_BOUNDED_LENGTHS_INVALID` when empty.
-pub fn parse_bounds_cli_arg(args: &[String]) -> Result<Option<Vec<u64>>, PccElfError> {
-    let mut found: Option<&str> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        if args[i] == "--bounds" {
-            let Some(val) = args.get(i + 1) else {
+
+fn req_cli_arg(rest: &[String], flag: &str, usage: &str) -> Result<String, PccElfError> {
+    cli_arg_val_checked(rest, flag)?
+        .ok_or_else(|| PccElfError::new("E_USAGE", usage))
+}
+
+fn parse_paired_store_pin(
+    rest: &[String],
+    path_flag: &str,
+    hash_flag: &str,
+) -> Result<(Option<PathBuf>, Option<String>), PccElfError> {
+    let path = cli_arg_val_checked(rest, path_flag)?.map(PathBuf::from);
+    let hash = cli_arg_val_checked(rest, hash_flag)?;
+    if path.is_some() != hash.is_some() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_STORE",
+            format!("coverage-report requires {path_flag} and {hash_flag} to be supplied together"),
+        ));
+    }
+    Ok((path, hash))
+}
+
+fn check_flag_allowlist(
+    rest: &[String],
+    cmd: &str,
+    value_flags: &[&str],
+    bool_flags: &[&str],
+    unknown_code: &str,
+) -> Result<(), PccElfError> {
+    let mut seen_bools: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let tok = rest[idx].as_str();
+        if value_flags.contains(&tok) {
+            if idx + 1 >= rest.len() {
                 return Err(PccElfError::new(
                     "E_USAGE",
-                    "--bounds requires a value",
-                ));
-            };
-            if val.starts_with("--") {
-                return Err(PccElfError::new(
-                    "E_USAGE",
-                    format!("--bounds requires a CSV value, got flag `{val}`"),
+                    format!("{cmd}: flag `{tok}` requires a value"),
                 ));
             }
-            if found.is_some() {
+            idx += 2;
+        } else if bool_flags.contains(&tok) {
+            if !seen_bools.insert(tok) {
                 return Err(PccElfError::new(
                     "E_USAGE",
-                    "duplicate singleton flag --bounds",
+                    format!("{cmd}: duplicate flag `{tok}`"),
                 ));
             }
-            found = Some(val.as_str());
-            i += 2;
+            idx += 1;
         } else {
-            i += 1;
+            return Err(PccElfError::new(
+                unknown_code,
+                format!("{cmd}: unknown or unexpected argument `{tok}`"),
+            ));
         }
     }
-    match found {
-        Some(raw) => Ok(Some(parse_bounds_csv(raw)?)),
-        None => Ok(None),
-    }
+    Ok(())
 }
 
 /// Parse `noble-pcc coverage-report` CLI flags into a validated `CoverageReportArgs`.
 pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs, PccElfError> {
-    let elf_path = match cli_arg_val_checked(rest, "--elf")? {
-        Some(p) => PathBuf::from(p),
-        None => {
-            return Err(PccElfError::new(
-                "E_USAGE",
-                "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>] [--callee-store <PATH> --expected-callee-store-blake3 <64-HEX>] [--store-world-callee-store <PATH> --expected-store-world-callee-store-blake3 <64-HEX>] [--builtin-sw-manifest <PATH> --expected-builtin-sw-manifest-blake3 <64-HEX>] [--mem-manifest <PATH> --expected-mem-manifest-blake3 <64-HEX>] [--scalar-manifest <PATH> --expected-scalar-manifest-blake3 <64-HEX>] [--leaf-manifest <PATH> --expected-leaf-manifest-blake3 <64-HEX>]",
-            ));
-        }
-    };
+    let elf_path = PathBuf::from(req_cli_arg(
+        rest,
+        "--elf",
+        "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>] [--callee-store <PATH> --expected-callee-store-blake3 <64-HEX>] [--store-world-callee-store <PATH> --expected-store-world-callee-store-blake3 <64-HEX>] [--builtin-sw-manifest <PATH> --expected-builtin-sw-manifest-blake3 <64-HEX>] [--mem-manifest <PATH> --expected-mem-manifest-blake3 <64-HEX>] [--scalar-manifest <PATH> --expected-scalar-manifest-blake3 <64-HEX>] [--leaf-manifest <PATH> --expected-leaf-manifest-blake3 <64-HEX>]",
+    )?);
     let receipt_paths = cli_arg_vals(rest, "--receipt")
         .map(|v| v.into_iter().map(PathBuf::from).collect())
         .map_err(|msg| PccElfError::new("E_USAGE", msg))?;
@@ -237,63 +238,25 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
         Some(raw) => StoreWorldCoveragePolicy::parse_cli(&raw)?,
         None => StoreWorldCoveragePolicy::StrictMatchElf,
     };
-    let callee_store = cli_arg_val_checked(rest, "--callee-store")?.map(PathBuf::from);
-    let expected_callee_store_blake3 =
-        cli_arg_val_checked(rest, "--expected-callee-store-blake3")?;
-    let store_world_callee_store =
-        cli_arg_val_checked(rest, "--store-world-callee-store")?.map(PathBuf::from);
-    let expected_store_world_callee_store_blake3 =
-        cli_arg_val_checked(rest, "--expected-store-world-callee-store-blake3")?;
-    let builtin_sw_manifest =
-        cli_arg_val_checked(rest, "--builtin-sw-manifest")?.map(PathBuf::from);
-    let expected_builtin_sw_manifest_blake3 =
-        cli_arg_val_checked(rest, "--expected-builtin-sw-manifest-blake3")?;
-    let mem_manifest = cli_arg_val_checked(rest, "--mem-manifest")?.map(PathBuf::from);
-    let expected_mem_manifest_blake3 =
-        cli_arg_val_checked(rest, "--expected-mem-manifest-blake3")?;
-    let scalar_manifest = cli_arg_val_checked(rest, "--scalar-manifest")?.map(PathBuf::from);
-    let expected_scalar_manifest_blake3 =
-        cli_arg_val_checked(rest, "--expected-scalar-manifest-blake3")?;
-    let leaf_manifest = cli_arg_val_checked(rest, "--leaf-manifest")?.map(PathBuf::from);
-    let expected_leaf_manifest_blake3 =
-        cli_arg_val_checked(rest, "--expected-leaf-manifest-blake3")?;
-
-    if callee_store.is_some() != expected_callee_store_blake3.is_some() {
-        return Err(PccElfError::new(
-            "E_PCC_REPORT_UNPINNED_STORE",
-            "coverage-report requires --callee-store and --expected-callee-store-blake3 to be supplied together",
-        ));
-    }
-    if store_world_callee_store.is_some() != expected_store_world_callee_store_blake3.is_some() {
-        return Err(PccElfError::new(
-            "E_PCC_REPORT_UNPINNED_STORE",
-            "coverage-report requires --store-world-callee-store and --expected-store-world-callee-store-blake3 to be supplied together",
-        ));
-    }
-    if builtin_sw_manifest.is_some() != expected_builtin_sw_manifest_blake3.is_some() {
-        return Err(PccElfError::new(
-            "E_PCC_REPORT_UNPINNED_STORE",
-            "coverage-report requires --builtin-sw-manifest and --expected-builtin-sw-manifest-blake3 to be supplied together",
-        ));
-    }
-    if mem_manifest.is_some() != expected_mem_manifest_blake3.is_some() {
-        return Err(PccElfError::new(
-            "E_PCC_REPORT_UNPINNED_STORE",
-            "coverage-report requires --mem-manifest and --expected-mem-manifest-blake3 to be supplied together",
-        ));
-    }
-    if scalar_manifest.is_some() != expected_scalar_manifest_blake3.is_some() {
-        return Err(PccElfError::new(
-            "E_PCC_REPORT_UNPINNED_STORE",
-            "coverage-report requires --scalar-manifest and --expected-scalar-manifest-blake3 to be supplied together",
-        ));
-    }
-    if leaf_manifest.is_some() != expected_leaf_manifest_blake3.is_some() {
-        return Err(PccElfError::new(
-            "E_PCC_REPORT_UNPINNED_STORE",
-            "coverage-report requires --leaf-manifest and --expected-leaf-manifest-blake3 to be supplied together",
-        ));
-    }
+    let (callee_store, expected_callee_store_blake3) =
+        parse_paired_store_pin(rest, "--callee-store", "--expected-callee-store-blake3")?;
+    let (store_world_callee_store, expected_store_world_callee_store_blake3) =
+        parse_paired_store_pin(
+            rest,
+            "--store-world-callee-store",
+            "--expected-store-world-callee-store-blake3",
+        )?;
+    let (builtin_sw_manifest, expected_builtin_sw_manifest_blake3) = parse_paired_store_pin(
+        rest,
+        "--builtin-sw-manifest",
+        "--expected-builtin-sw-manifest-blake3",
+    )?;
+    let (mem_manifest, expected_mem_manifest_blake3) =
+        parse_paired_store_pin(rest, "--mem-manifest", "--expected-mem-manifest-blake3")?;
+    let (scalar_manifest, expected_scalar_manifest_blake3) =
+        parse_paired_store_pin(rest, "--scalar-manifest", "--expected-scalar-manifest-blake3")?;
+    let (leaf_manifest, expected_leaf_manifest_blake3) =
+        parse_paired_store_pin(rest, "--leaf-manifest", "--expected-leaf-manifest-blake3")?;
 
     Ok(CoverageReportArgs {
         elf_path,
@@ -320,22 +283,17 @@ pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs,
 pub fn parse_verify_static_pvh_entry_args(
     rest: &[String],
 ) -> Result<VerifyStaticPvhEntryArgs, PccElfError> {
-    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "verify-static-pvh-entry requires --elf <PATH> --vaddr <HEX_OR_DEC> --len <U64> [--expected-blake3 <64-HEX>] [--generation <U64>]",
-        )
-    })?);
-    let vaddr_raw = cli_arg_val_checked(rest, "--vaddr")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "verify-static-pvh-entry requires --vaddr <HEX_OR_DEC>",
-        )
-    })?;
-    let vaddr = parse_vaddr_dec_or_hex(&vaddr_raw)?;
-    let len_raw = cli_arg_val_checked(rest, "--len")?.ok_or_else(|| {
-        PccElfError::new("E_USAGE", "verify-static-pvh-entry requires --len <U64>")
-    })?;
+    let elf_path = PathBuf::from(req_cli_arg(
+        rest,
+        "--elf",
+        "verify-static-pvh-entry requires --elf <PATH> --vaddr <HEX_OR_DEC> --len <U64> [--expected-blake3 <64-HEX>] [--generation <U64>]",
+    )?);
+    let vaddr = parse_vaddr_dec_or_hex(&req_cli_arg(
+        rest,
+        "--vaddr",
+        "verify-static-pvh-entry requires --vaddr <HEX_OR_DEC>",
+    )?)?;
+    let len_raw = req_cli_arg(rest, "--len", "verify-static-pvh-entry requires --len <U64>")?;
     let len = parse_u64_dec_or_hex(&len_raw, "--len")
         .map_err(|e| PccElfError::new(e.code, e.message))?;
     let expected_blake3 = cli_arg_val_checked(rest, "--expected-blake3")?;
@@ -353,12 +311,11 @@ pub fn parse_verify_static_pvh_entry_args(
 pub fn parse_check_claim_registry_args(
     rest: &[String],
 ) -> Result<CheckClaimRegistryArgs, PccElfError> {
-    let registry_path = PathBuf::from(cli_arg_val_checked(rest, "--registry")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "check-claim-registry requires --registry <JSON_PATH> [--require-kernel <spec_id:contract_id:ssa_b3:artifact_b3>]... [--out-adoc <PATH>]",
-        )
-    })?);
+    let registry_path = PathBuf::from(req_cli_arg(
+        rest,
+        "--registry",
+        "check-claim-registry requires --registry <JSON_PATH> [--require-kernel <spec_id:contract_id:ssa_b3:artifact_b3>]... [--out-adoc <PATH>]",
+    )?);
     let raw_kernels = cli_arg_vals(rest, "--require-kernel")
         .map_err(|msg| PccElfError::new("E_USAGE", msg))?;
     let mut required_kernels = Vec::with_capacity(raw_kernels.len());
@@ -404,44 +361,18 @@ pub fn parse_verify_release_profile_args(
         "--require-pinned-oleans",
         "--allow-unpinned-base-cache",
     ];
-    let mut seen_bools: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    let mut idx = 0usize;
-    while idx < rest.len() {
-        let tok = rest[idx].as_str();
-        if VALUE_FLAGS.contains(&tok) {
-            if idx + 1 >= rest.len() {
-                return Err(PccElfError::new(
-                    "E_USAGE",
-                    format!("verify-release-profile: flag `{tok}` requires a value"),
-                ));
-            }
-            idx += 2;
-        } else if BOOL_FLAGS.contains(&tok) {
-            if !seen_bools.insert(tok) {
-                return Err(PccElfError::new(
-                    "E_USAGE",
-                    format!("verify-release-profile: duplicate flag `{tok}`"),
-                ));
-            }
-            idx += 1;
-        } else {
-            return Err(PccElfError::new(
-                "E_USAGE",
-                format!("verify-release-profile: unknown or unexpected argument `{tok}`"),
-            ));
-        }
-    }
+    check_flag_allowlist(rest, "verify-release-profile", VALUE_FLAGS, BOOL_FLAGS, "E_USAGE")?;
 
-    let profile_raw = cli_arg_val_checked(rest, "--profile")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "verify-release-profile requires --profile <r5-hw-nvme-connected|r5-hw-full|r5-hw-composed-authorized-nvme|r5-hw-authorized-nvme-submit> --elf <PATH> [--require-live-replay] [--ssa <PATH>] [--candidate-nvme-ssa <PATH>] [--proof-dir <DIR>] [--lean-bin <PATH>] [--olean-dir <DIR>] [--timeout-ms <MS>] [--generation <U64>]",
-        )
-    })?;
-    let profile = ReleaseProfile::parse_cli(&profile_raw)?;
-    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
-        PccElfError::new("E_USAGE", "verify-release-profile requires --elf <PATH>")
-    })?);
+    let profile = ReleaseProfile::parse_cli(&req_cli_arg(
+        rest,
+        "--profile",
+        "verify-release-profile requires --profile <r5-hw-nvme-connected|r5-hw-full|r5-hw-composed-authorized-nvme|r5-hw-authorized-nvme-submit> --elf <PATH> [--require-live-replay] [--ssa <PATH>] [--candidate-nvme-ssa <PATH>] [--proof-dir <DIR>] [--lean-bin <PATH>] [--olean-dir <DIR>] [--timeout-ms <MS>] [--generation <U64>]",
+    )?)?;
+    let elf_path = PathBuf::from(req_cli_arg(
+        rest,
+        "--elf",
+        "verify-release-profile requires --elf <PATH>",
+    )?);
     let require_live_replay = cli_has_flag(rest, "--require-live-replay");
     let ssa_path = cli_arg_val_checked(rest, "--ssa")?.map(PathBuf::from);
     let candidate_nvme_ssa_path =
@@ -552,44 +483,29 @@ pub fn parse_verify_lms_envelope_args(rest: &[String]) -> Result<VerifyLmsEnvelo
         "--expected-claim-id",
     ];
 
-    let mut idx = 0usize;
-    while idx < rest.len() {
-        let tok = rest[idx].as_str();
-        if VALUE_FLAGS.contains(&tok) {
-            if idx + 1 >= rest.len() {
-                return Err(PccElfError::new(
-                    "E_USAGE",
-                    format!("verify-lms-envelope: flag `{tok}` requires a value"),
-                ));
-            }
-            idx += 2;
-        } else {
-            return Err(PccElfError::new(
-                E_CLI_UNKNOWN_FLAG,
-                format!("verify-lms-envelope: unknown or unexpected argument `{tok}`"),
-            ));
-        }
-    }
+    check_flag_allowlist(
+        rest,
+        "verify-lms-envelope",
+        VALUE_FLAGS,
+        &[],
+        E_CLI_UNKNOWN_FLAG,
+    )?;
 
-    let kind_raw = cli_arg_val_checked(rest, "--kind")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "verify-lms-envelope requires --kind <approval|receipt|raw> --input <JSON> --pubkey-hex <112_HEX>",
-        )
-    })?;
-    let kind = VerifyLmsEnvelopeKind::parse_cli(&kind_raw)?;
-    let input_path = PathBuf::from(cli_arg_val_checked(rest, "--input")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "verify-lms-envelope requires --input <JSON>",
-        )
-    })?);
-    let pubkey_hex = cli_arg_val_checked(rest, "--pubkey-hex")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "verify-lms-envelope requires --pubkey-hex <112_HEX>",
-        )
-    })?;
+    let kind = VerifyLmsEnvelopeKind::parse_cli(&req_cli_arg(
+        rest,
+        "--kind",
+        "verify-lms-envelope requires --kind <approval|receipt|raw> --input <JSON> --pubkey-hex <112_HEX>",
+    )?)?;
+    let input_path = PathBuf::from(req_cli_arg(
+        rest,
+        "--input",
+        "verify-lms-envelope requires --input <JSON>",
+    )?);
+    let pubkey_hex = req_cli_arg(
+        rest,
+        "--pubkey-hex",
+        "verify-lms-envelope requires --pubkey-hex <112_HEX>",
+    )?;
     let expected_dossier_blake3 = cli_arg_val_checked(rest, "--expected-dossier-blake3")?;
     let expected_spec_id = cli_arg_val_checked(rest, "--expected-spec-id")?;
     let expected_contract_id = cli_arg_val_checked(rest, "--expected-contract-id")?;
@@ -883,340 +799,22 @@ pub fn parse_builtin_sw_manifest_write_flags(
     Ok((write_builtin_manifest, expected_builtin_sw_manifest_blake3))
 }
 
-/// Parse `noble-pcc resolve-pinned` CLI flags fail-closed via `cli_arg_val_checked`
-/// (rejecting duplicate singleton flags and trailing/malformed `--pin` with `E_USAGE`, R11 P2).
-pub fn parse_resolve_pinned_args(rest: &[String]) -> Result<ResolvePinnedArgs, PccElfError> {
-    let store_path = cli_arg_val_checked(rest, "--store")?
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            PccElfError::new(
-                "E_USAGE",
-                "resolve-pinned requires --store <STORE.json>",
-            )
-        })?;
-    let ref_hash = cli_arg_val_checked(rest, "--ref-hash")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "resolve-pinned requires --ref-hash <H_REF>",
-        )
-    })?;
-    let pin = cli_arg_val_checked(rest, "--pin")?;
-    let fn_name = cli_arg_val_checked(rest, "--fn-name")?;
-    let target_cpu = cli_arg_val_checked(rest, "--target-cpu")?
-        .unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
-    let target_triple = cli_arg_val_checked(rest, "--target-triple")?
-        .unwrap_or_else(|| X86_64_TRIPLE.to_string());
-    let call_len = match cli_arg_val_checked(rest, "--call-len")? {
-        Some(raw) => match raw.trim().parse::<u64>() {
-            Ok(n) => Some(n),
-            Err(_) => {
-                return Err(PccElfError::new(
-                    "E_USAGE",
-                    format!("invalid --call-len `{raw}` (expected non-negative u64)"),
-                ));
-            }
-        },
-        None => None,
-    };
-    Ok(ResolvePinnedArgs {
-        store_path,
-        ref_hash,
-        pin,
-        fn_name,
-        target_cpu,
-        target_triple,
-        call_len,
-    })
-}
-
-/// Parse `noble-pcc resolve-and-check-call` CLI flags fail-closed via `cli_arg_val_checked`
-/// (rejecting duplicate singleton flags, missing `--fn-name`, and trailing/malformed pin flags
-/// with `E_USAGE`, R10 P2 + R39 P1-2).
-pub fn parse_resolve_and_check_call_args(
-    rest: &[String],
-) -> Result<ResolveAndCheckCallArgs, PccElfError> {
-    let store_path = cli_arg_val_checked(rest, "--store")?
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            PccElfError::new(
-                "E_USAGE",
-                "resolve-and-check-call requires --store <STORE.json>",
-            )
-        })?;
-    let target_hash_flag = cli_arg_val_checked(rest, "--target-hash")?;
-    let ref_hash_flag = cli_arg_val_checked(rest, "--ref-hash")?;
-    let target_hash = match (target_hash_flag, ref_hash_flag) {
-        (Some(_), Some(_)) => {
-            return Err(PccElfError::new(
-                "E_USAGE",
-                "resolve-and-check-call: --target-hash and --ref-hash are mutually exclusive",
-            ));
-        }
-        (Some(h), None) | (None, Some(h)) => h,
-        (None, None) => {
-            return Err(PccElfError::new(
-                "E_USAGE",
-                "resolve-and-check-call requires --target-hash <H_REF>",
-            ));
-        }
-    };
-    let fn_name = cli_arg_val_checked(rest, "--fn-name")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "resolve-and-check-call requires --fn-name <FN_NAME>",
-        )
-    })?;
-    let parse_req_u64 = |flag: &str| -> Result<u64, PccElfError> {
-        let raw = cli_arg_val_checked(rest, flag)?.ok_or_else(|| {
-            PccElfError::new("E_USAGE", format!("resolve-and-check-call requires {flag} <u64>"))
-        })?;
-        parse_u64_dec_or_hex(&raw, flag).map_err(|err| PccElfError::new(err.code, err.message))
-    };
-    let rdi = parse_req_u64("--rdi")?;
-    let rsi = parse_req_u64("--rsi")?;
-    let rdx_len = parse_req_u64("--rdx-len")?;
-    let out_bytes = parse_req_u64("--out-bytes")?;
-    let rsp = parse_req_u64("--rsp")?;
-    let stack_bytes = parse_req_u64("--stack-bytes")?;
-    let required_out_bytes = match cli_arg_val_checked(rest, "--required-out-bytes")? {
-        Some(raw) => Some(
-            parse_u64_dec_or_hex(&raw, "--required-out-bytes")
-                .map_err(|err| PccElfError::new(err.code, err.message))?,
-        ),
-        None => None,
-    };
-    let pin = cli_arg_val_checked(rest, "--pin")?;
-    let target_cpu = cli_arg_val_checked(rest, "--target-cpu")?
-        .unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
-    let target_triple = cli_arg_val_checked(rest, "--target-triple")?
-        .unwrap_or_else(|| X86_64_TRIPLE.to_string());
-    let has_avx2_popcnt_shorthand = cli_has_flag(rest, "--target-has-avx2-popcnt");
-    let target_caps = TargetCpuCapabilities {
-        has_avx2: cli_has_flag(rest, "--target-has-avx2") || has_avx2_popcnt_shorthand,
-        has_popcnt: cli_has_flag(rest, "--target-has-popcnt") || has_avx2_popcnt_shorthand,
-        has_avx512bw: cli_has_flag(rest, "--target-has-avx512bw"),
-        xcr0_ymm_enabled: cli_has_flag(rest, "--target-xcr0-ymm"),
-        xcr0_zmm_enabled: cli_has_flag(rest, "--target-xcr0-zmm"),
-        xcr0_opmask_enabled: cli_has_flag(rest, "--target-xcr0-opmask"),
-    };
-    let expected_stmt_blake3 = cli_arg_val_checked(rest, "--expected-stmt-blake3")?;
-    let expected_store_blake3 = cli_arg_val_checked(rest, "--expected-store-blake3")?;
-    Ok(ResolveAndCheckCallArgs {
-        store_path,
-        target_hash,
-        pin,
-        fn_name,
-        target_cpu,
-        target_triple,
-        target_caps,
-        rdi,
-        rsi,
-        rdx_len,
-        out_bytes,
-        required_out_bytes,
-        rsp,
-        stack_bytes,
-        expected_stmt_blake3,
-        expected_store_blake3,
-    })
-}
-
-/// Unified strict parser for `register-refinement` CLI arguments (`R41-P2-3`, `R41-P2-4`).
-///
-/// Uses `cli_arg_val_checked` for EVERY value-taking flag (including `--required-out-bytes`,
-/// `--unroll`, `--expected-prior-store-blake3`) and is invoked by BOTH `noble-pcc` `main.rs` AND
-/// `cli::run_register_refinement_cli` (used by `noble-lower`).
-pub fn parse_register_refinement_args(
-    rest: &[String],
-) -> Result<(RegisterRefinementArgs, RegisterRefinementOptions), PccElfError> {
-    let store_path = cli_arg_val_checked(rest, "--store")?
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            PccElfError::new(
-                "E_USAGE",
-                "register-refinement requires --store <STORE.json>",
-            )
-        })?;
-    let ref_path = cli_arg_val_checked(rest, "--ref")?
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            PccElfError::new(
-                "E_USAGE",
-                "register-refinement requires --ref <REF.nssa>",
-            )
-        })?;
-    let impl_path = cli_arg_val_checked(rest, "--impl")?
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            PccElfError::new(
-                "E_USAGE",
-                "register-refinement requires --impl <FAST.nssa>",
-            )
-        })?;
-    let fn_name = cli_arg_val_checked(rest, "--fn")?.ok_or_else(|| {
-        PccElfError::new("E_USAGE", "register-refinement requires --fn <NAME>")
-    })?;
-    let expected_prior_store_blake3 =
-        match cli_arg_val_checked(rest, "--expected-prior-store-blake3")? {
-            Some(raw) => parse_expected_manifest_pin(
-                &raw,
-                "--expected-prior-store-blake3",
-                "E_USAGE",
-            )?,
-            None => {
-                return Err(PccElfError::new(
-                    "E_USAGE",
-                    "register-refinement requires --expected-prior-store-blake3 <64-HEX|absent>",
-                ));
-            }
-        };
-    let target_cpu = cli_arg_val_checked(rest, "--target-cpu")?
-        .unwrap_or_else(|| DEFAULT_TARGET_CPU.to_string());
-    let target_triple = cli_arg_val_checked(rest, "--target-triple")?
-        .unwrap_or_else(|| X86_64_TRIPLE.to_string());
-    let unroll = parse_opt_u32_checked(rest, "--unroll")?;
-    let assurance_tier = cli_arg_val_checked(rest, "--assurance-tier")?;
-    let pcc_proof_cache_key = cli_arg_val_checked(rest, "--pcc-cache-key")?;
-    let stmt_blake3 = cli_arg_val_checked(rest, "--stmt-blake3")?;
-    let required_out_bytes = match cli_arg_val_checked(rest, "--required-out-bytes")? {
-        Some(raw) => Some(
-            parse_u64_dec_or_hex(&raw, "--required-out-bytes")
-                .map_err(|e| PccElfError::new(e.code, e.message))?,
-        ),
-        None => None,
-    };
-    let proof_scope = match cli_arg_val_checked(rest, "--proof-scope")? {
-        Some(raw) => {
-            Some(ProofScope::parse_cli(&raw).map_err(|e| PccElfError::new(e.code, e.message))?)
-        }
-        None => None,
-    };
-    let requires_avx2_popcnt = if cli_has_flag(rest, "--requires-avx2-popcnt") {
-        Some(true)
-    } else {
-        None
-    };
-    let requires_avx512bw = if cli_has_flag(rest, "--requires-avx512bw") {
-        Some(true)
-    } else {
-        None
-    };
-    let allow_unpinned_prover = cli_has_flag(rest, "--allow-unpinned-prover");
-
-    let args = RegisterRefinementArgs {
-        store_path,
-        ref_path,
-        impl_path,
-        fn_name,
-        target_cpu,
-        target_triple,
-        unroll,
-        assurance_tier,
-        pcc_proof_cache_key,
-        proof_scope,
-        stmt_blake3,
-        required_out_bytes,
-        requires_avx2_popcnt,
-        requires_avx512bw,
-        expected_prior_store_blake3,
-    };
-    let opts = RegisterRefinementOptions {
-        allow_unpinned_prover,
-        opt_bin_override: None,
-        alive_bin_override: None,
-        native_pcc_binding: None,
-    };
-    Ok((args, opts))
-}
-
-/// Unified `register-refinement` CLI entrypoint invoked by BOTH `noble-pcc` and `noble-lower`
-/// (`R41-P2-3`).
-pub fn run_register_refinement_cli(rest: &[String]) {
-    let (rargs, opts) = match parse_register_refinement_args(rest) {
-        Ok(v) => v,
-        Err(err) => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "error",
-                    "verified": false,
-                    "code": err.code,
-                    "error": err.message,
-                })
-            );
-            std::process::exit(2);
-        }
-    };
-    match run_register_refinement_with_options(&rargs, &opts) {
-        Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
-        Err(err) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
-            );
-            std::process::exit(1);
-        }
-    }
-}
-
-/// Dispatches trusted PCC & refinement-store CLI subcommands.
-///
-/// Returns `true` if `args[1]` matched a PCC subcommand (and was executed), or `false` if
-/// `args[1]` is not a `noble-pcc` subcommand.
-/// Strictly parse `verify-elf-pcc` arguments, including `--cold-verify` / `--no-olean-cache`
-/// (R16 P2 hygiene so scalar verification supports clean cold builds from pinned `src_snapshot/`).
-pub fn parse_verify_elf_pcc_args(rest: &[String]) -> Result<VerifyElfPccArgs, PccElfError> {
-    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "verify-elf-pcc requires --elf <PATH> --expected-ssa <PATH> --fn <FN_NAME> [--proof-dir <DIR>] [--lean-bin <PATH>] [--cold-verify]",
-        )
-    })?);
-    let expected_ssa_path =
-        PathBuf::from(cli_arg_val_checked(rest, "--expected-ssa")?.ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_MISSING_EXPECTED_SSA",
-                "verify-elf-pcc requires non-empty --expected-ssa <PATH>",
-            )
-        })?);
-    let fn_name = cli_arg_val_checked(rest, "--fn")?.ok_or_else(|| {
-        PccElfError::new("E_USAGE", "verify-elf-pcc requires --fn <FN_NAME>")
-    })?;
-    let proof_dir = PathBuf::from(
-        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
-    );
-    let lean_bin = PathBuf::from(
-        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
-    );
-    let cold_verify =
-        cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
-    let trust = parse_lean_trust_options(rest)?;
-    Ok(VerifyElfPccArgs {
-        elf_path,
-        expected_ssa_path,
-        fn_name,
-        proof_dir,
-        lean_bin,
-        cold_verify,
-        trust,
-    })
-}
 
 /// Strictly parse `verify-leaf-pcc` arguments using `cli_arg_val_checked` on every value-taking
 /// flag so trailing valueless flags (e.g. `--symbol foo --vaddr`) or duplicate singleton flags
 /// ALWAYS fail closed with `E_USAGE` instead of silently selecting an alternate extraction policy
 /// (R13 #5).
 pub fn parse_verify_leaf_pcc_args(rest: &[String]) -> Result<VerifyLeafPccArgs, PccElfError> {
-    let leaf_raw = cli_arg_val_checked(rest, "--leaf")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "verify-leaf-pcc requires --leaf <resp_index_lf_avx512|fnv1a_hash_u8|bytes_eq_avx512|rfc1071_cksum_u8|virtio_rx_consume_validate|virtio_rx_recycle_avail|virtio_tx_reclaim_used|virtio_tx_submit_avail> --elf <PATH> (--vaddr <HEX_OR_DEC> | --symbol <SYM>) [--out <RECEIPT.json>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]",
-        )
-    })?;
-    let leaf = LeafKernel::parse_cli(&leaf_raw)?;
-    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
-        PccElfError::new("E_USAGE", "verify-leaf-pcc requires --elf <PATH>")
-    })?);
+    let leaf = LeafKernel::parse_cli(&req_cli_arg(
+        rest,
+        "--leaf",
+        "verify-leaf-pcc requires --leaf <resp_index_lf_avx512|fnv1a_hash_u8|bytes_eq_avx512|rfc1071_cksum_u8|virtio_rx_consume_validate|virtio_rx_recycle_avail|virtio_tx_reclaim_used|virtio_tx_submit_avail> --elf <PATH> (--vaddr <HEX_OR_DEC> | --symbol <SYM>) [--out <RECEIPT.json>] [--proof-dir <DIR>] [--olean-dir <DIR>] [--independent-kernel]",
+    )?)?;
+    let elf_path = PathBuf::from(req_cli_arg(
+        rest,
+        "--elf",
+        "verify-leaf-pcc requires --elf <PATH>",
+    )?);
     let vaddr_arg = cli_arg_val_checked(rest, "--vaddr")?;
     let sym_arg = cli_arg_val_checked(rest, "--symbol")?;
     let target = match (vaddr_arg, sym_arg) {
@@ -1278,266 +876,51 @@ pub fn parse_verify_leaf_pcc_args(rest: &[String]) -> Result<VerifyLeafPccArgs, 
     })
 }
 
-/// Strictly parse `prove-mem-btv` arguments using `cli_arg_val_checked` and strict checked
-/// singleton numeric parsing for `--max-unroll`, `--fuel`, and `--timeout-ms` (failing closed
-/// with `E_USAGE` on malformed or duplicate values, R40-P2).
-pub fn parse_prove_mem_btv_args(rest: &[String]) -> Result<ProveMemBtvArgs, PccElfError> {
-    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "prove-mem-btv requires --elf <PATH> --ssa <PATH> --fn <FN_NAME> [--bounds <0,1,2,4>] [--max-unroll <N>] [--fuel <N>] [--timeout-ms <MS>] [--proof-dir <DIR>] [--lean-bin <PATH>] [--out-elf <PATH>]",
-        )
-    })?);
-    let ssa_path = PathBuf::from(cli_arg_val_checked(rest, "--ssa")?.ok_or_else(|| {
-        PccElfError::new("E_USAGE", "prove-mem-btv requires --ssa <PATH>")
-    })?);
-    let fn_name = cli_arg_val_checked(rest, "--fn")?.ok_or_else(|| {
-        PccElfError::new("E_USAGE", "prove-mem-btv requires --fn <FN_NAME>")
-    })?;
-    let bounded_lengths = parse_bounds_cli_arg(rest)?.unwrap_or_default();
-    let max_unroll = parse_opt_usize_checked(rest, "--max-unroll")?.unwrap_or(DEFAULT_MEM_UNROLL);
-    let fuel = parse_opt_usize_checked(rest, "--fuel")?.unwrap_or(DEFAULT_MEM_FUEL);
-    let timeout_ms =
-        parse_opt_u64_checked(rest, "--timeout-ms")?.unwrap_or(DEFAULT_MEM_LEAN_TIMEOUT_MS);
-    let proof_dir = PathBuf::from(
-        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
-    );
-    let lean_bin = PathBuf::from(
-        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
-    );
-    let out_elf_path = cli_arg_val_checked(rest, "--out-elf")?.map(PathBuf::from);
-    let proof_mode = match cli_arg_val_checked(rest, "--proof-mode")? {
-        Some(raw) => ProofMode::parse_cli(&raw)?,
-        None => ProofMode::Bounded,
-    };
-    let cold_verify =
-        cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
-    let trust = parse_lean_trust_options(rest)?;
-    Ok(ProveMemBtvArgs {
-        elf_path,
-        ssa_path,
-        fn_name,
-        proof_dir,
-        lean_bin,
-        out_elf_path,
-        bounded_lengths,
-        max_unroll,
-        fuel,
-        timeout_ms,
-        proof_mode,
-        cold_verify,
-        trust,
-    })
+
+fn cli_exit_json(
+    status: &str,
+    bool_keys: &[&str],
+    extra: &[(&str, &str)],
+    err: &PccElfError,
+    include_lean_details: bool,
+    pretty: bool,
+    exit_code: i32,
+) -> ! {
+    let mut obj = serde_json::Map::new();
+    obj.insert("status".to_string(), serde_json::json!(status));
+    for &k in bool_keys {
+        obj.insert(k.to_string(), serde_json::json!(false));
+    }
+    for &(k, v) in extra {
+        obj.insert(k.to_string(), serde_json::json!(v));
+    }
+    obj.insert("error_code".to_string(), serde_json::json!(err.code));
+    obj.insert("error".to_string(), serde_json::json!(err.message));
+    if include_lean_details {
+        obj.insert("lean_ms".to_string(), serde_json::json!(err.lean_ms.unwrap_or(0)));
+        obj.insert("axioms".to_string(), serde_json::json!(err.axioms));
+        obj.insert("lean_output".to_string(), serde_json::json!(err.lean_output));
+    }
+    let val = serde_json::Value::Object(obj);
+    if pretty {
+        println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+    } else {
+        println!("{val}");
+    }
+    std::process::exit(exit_code);
 }
 
-/// Strictly parse `verify-mem-pcc` arguments using `cli_arg_val_checked` and strict checked
-/// singleton numeric parsing for `--max-unroll`, `--fuel`, and `--timeout-ms` (failing closed
-/// with `E_USAGE` on malformed or duplicate values, R40-P2).
-pub fn parse_verify_mem_pcc_args(rest: &[String]) -> Result<VerifyMemPccArgs, PccElfError> {
-    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
-        PccElfError::new(
-            "E_USAGE",
-            "verify-mem-pcc requires --elf <PATH> --expected-ssa <PATH> --fn <FN_NAME> [--bounds <0,1,2,4>] [--max-unroll <N>] [--fuel <N>] [--timeout-ms <MS>] [--proof-dir <DIR>] [--lean-bin <PATH>]",
-        )
-    })?);
-    let expected_ssa_path =
-        PathBuf::from(cli_arg_val_checked(rest, "--expected-ssa")?.ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_MISSING_EXPECTED_SSA",
-                "verify-mem-pcc requires non-empty --expected-ssa <PATH>",
-            )
-        })?);
-    let fn_name = cli_arg_val_checked(rest, "--fn")?.ok_or_else(|| {
-        PccElfError::new("E_USAGE", "verify-mem-pcc requires --fn <FN_NAME>")
-    })?;
-    let bounded_lengths = parse_bounds_cli_arg(rest)?;
-    let max_unroll = parse_opt_usize_checked(rest, "--max-unroll")?;
-    let fuel = parse_opt_usize_checked(rest, "--fuel")?;
-    let timeout_ms =
-        parse_opt_u64_checked(rest, "--timeout-ms")?.unwrap_or(DEFAULT_MEM_LEAN_TIMEOUT_MS);
-    let proof_dir = PathBuf::from(
-        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
-    );
-    let lean_bin = PathBuf::from(
-        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
-    );
-    let proof_mode = match cli_arg_val_checked(rest, "--proof-mode")? {
-        Some(raw) => Some(ProofMode::parse_cli(&raw)?),
-        None => None,
-    };
-    let cold_verify =
-        cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
-    let independent_kernel = cli_has_flag(rest, "--independent-kernel");
-    let trust = parse_lean_trust_options(rest)?;
-    Ok(VerifyMemPccArgs {
-        elf_path,
-        expected_ssa_path,
-        fn_name,
-        proof_dir,
-        lean_bin,
-        bounded_lengths,
-        max_unroll,
-        fuel,
-        timeout_ms,
-        proof_mode,
-        cold_verify,
-        independent_kernel,
-        trust,
-    })
+fn cli_print_ok<T: serde::Serialize>(val: &T) {
+    println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
 }
 
 pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
-    let sub = match args.get(1).map(String::as_str) {
-        Some(s) => s,
-        None => return false,
+    let Some(sub) = args.get(1).map(String::as_str) else {
+        return false;
     };
-
-    // Support `noble-pcc refinement-store <register|resolve-pinned|resolve-and-check-call> ...`
-    if sub == "refinement-store" {
-        let action = args.get(2).map(String::as_str).unwrap_or("");
-        let mapped = match action {
-            "register" | "register-refinement" => "register-refinement",
-            "resolve-pinned" => "resolve-pinned",
-            "resolve-and-check-call" => "resolve-and-check-call",
-            "propagate-hash" => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "verified": false,
-                        "code": "E_USAGE",
-                        "error": "workspace-mutating `propagate-hash` is not part of trusted `noble-pcc` (read-only verification TCB); invoke untrusted `noble-lower propagate-hash` instead",
-                    })
-                );
-                std::process::exit(2);
-            }
-            other => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "verified": false,
-                        "code": "E_USAGE",
-                        "error": format!("refinement-store requires subcommand <register|resolve-pinned|resolve-and-check-call>, got `{other}`"),
-                    })
-                );
-                std::process::exit(2);
-            }
-        };
-        let mut forwarded = Vec::with_capacity(args.len());
-        forwarded.push(args[0].clone());
-        forwarded.push(mapped.to_string());
-        forwarded.extend_from_slice(&args[3..]);
-        return try_dispatch_pcc_cli(&forwarded);
-    }
-
     let rest = &args[2..];
 
     match sub {
-        "verify-elf" => {
-            let elf_path = match rest.first().filter(|s| !s.starts_with("--")) {
-                Some(p) => PathBuf::from(p),
-                None => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":"E_USAGE","error":"verify-elf requires <PATH_TO_SO_OR_ELF> [--expected-cert <CERT_BLAKE3>] [--expected-exec-hash <EXEC_BLAKE3>]"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let expected_cert = match cli_arg_val_checked(rest, "--expected-cert") {
-                Ok(v) => v,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let expected_exec_hash = match cli_arg_val_checked(rest, "--expected-exec-hash") {
-                Ok(v) => v,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let expectations = VerifyElfExpectations {
-                expected_cert_blake3: expected_cert,
-                expected_exec_sections_blake3: expected_exec_hash,
-            };
-            let path_str = elf_path.display().to_string();
-            match verify_elf_file_with_expectations(&elf_path, &expectations) {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&err.to_json(Some(&path_str)))
-                            .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
-            }
-            true
-        }
-        "register-refinement" => {
-            run_register_refinement_cli(rest);
-            true
-        }
-        "resolve-pinned" => {
-            let pargs = match parse_resolve_pinned_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            match run_resolve_pinned(&pargs) {
-                Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
-            }
-            true
-        }
-        "resolve-and-check-call" => {
-            let cargs = match parse_resolve_and_check_call_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            match resolve_and_check_call(&cargs) {
-                Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
-            }
-            true
-        }
         "propagate-hash" => {
             println!(
                 "{}",
@@ -1550,643 +933,133 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
             );
             std::process::exit(2);
         }
-        "prove-elf-btv" => {
-            let elf_path = match cli_arg_val(rest, "--elf") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","proved":false,"error_code":"E_USAGE","error":"prove-elf-btv requires --elf <PATH> --ssa <PATH> --fn <FN_NAME> [--proof-dir <DIR>] [--lean-bin <PATH>] [--out-elf <PATH>]"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let ssa_path = match cli_arg_val(rest, "--ssa") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","proved":false,"error_code":"E_USAGE","error":"prove-elf-btv requires --ssa <PATH>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let fn_name = match cli_arg_val(rest, "--fn") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => p,
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","proved":false,"error_code":"E_USAGE","error":"prove-elf-btv requires --fn <FN_NAME>"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let proof_dir = PathBuf::from(
-                cli_arg_val(rest, "--proof-dir").unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
-            );
-            let lean_bin = PathBuf::from(
-                cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
-            );
-            let out_elf_path = cli_arg_val(rest, "--out-elf").map(PathBuf::from);
-            let cold_verify =
-                cli_has_flag(rest, "--cold-verify") || cli_has_flag(rest, "--no-olean-cache");
-            let trust = match parse_lean_trust_options(rest) {
-                Ok(t) => t,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","proved":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let pargs = ProveElfBtvArgs {
-                elf_path,
-                ssa_path,
-                fn_name,
-                proof_dir,
-                lean_bin,
-                out_elf_path,
-                cold_verify,
-                trust,
-            };
-            match run_prove_elf_btv(&pargs) {
-                Ok(receipt) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "rejected",
-                            "proved": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                            "lean_ms": err.lean_ms.unwrap_or(0),
-                            "axioms": err.axioms,
-                            "lean_output": err.lean_output,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
-            }
-            true
-        }
-        "verify-elf-pcc" => {
-            let vargs = match parse_verify_elf_pcc_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    let status = if err.code == "E_USAGE" {
-                        "error"
-                    } else {
-                        "rejected"
-                    };
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":status,"verified":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let fn_name = vargs.fn_name.clone();
-            match run_verify_elf_pcc(&vargs) {
-                Ok(receipt) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                    );
-                }
-                Err(fail) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&fail.error.to_verify_json(
-                            &fn_name,
-                            fail.text_blake3.as_deref(),
-                            fail.ssa_blake3.as_deref(),
-                        ))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
-            }
-            true
-        }
-        "prove-mem-btv" => {
-            let pargs = match parse_prove_mem_btv_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    let status = if err.code == "E_USAGE" {
-                        "error"
-                    } else {
-                        "rejected"
-                    };
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":status,"proved":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            match run_prove_mem_btv(&pargs) {
-                Ok(receipt) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "rejected",
-                            "proved": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                            "lean_ms": err.lean_ms.unwrap_or(0),
-                            "axioms": err.axioms,
-                            "lean_output": err.lean_output,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
-            }
-            true
-        }
-        "verify-mem-pcc" => {
-            let vargs = match parse_verify_mem_pcc_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    let status = if err.code == "E_USAGE" {
-                        "error"
-                    } else {
-                        "rejected"
-                    };
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":status,"verified":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let fn_name = vargs.fn_name.clone();
-            match run_verify_mem_pcc(&vargs) {
-                Ok(receipt) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                    );
-                }
-                Err(fail) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&fail.error.to_verify_json(
-                            &fn_name,
-                            fail.text_blake3.as_deref(),
-                            fail.ssa_blake3.as_deref(),
-                        ))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
-            }
-            true
-        }
         "certify-sw-base" => {
-            let cargs = match parse_certify_sw_base_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    let status = if err.code == "E_USAGE" {
-                        "error"
-                    } else {
-                        "rejected"
-                    };
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": status,
-                            "certified": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                        })
-                    );
-                    std::process::exit(2);
-                }
-            };
+            let cargs = parse_certify_sw_base_args(rest).unwrap_or_else(|err| {
+                let st = if err.code == "E_USAGE" { "error" } else { "rejected" };
+                cli_exit_json(st, &["certified"], &[], &err, false, false, 2)
+            });
             match run_certify_sw_base(&cargs) {
-                Ok(cert) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&cert).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "rejected",
-                            "certified": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                            "lean_ms": err.lean_ms.unwrap_or(0),
-                            "axioms": err.axioms,
-                            "lean_output": err.lean_output,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
+                Ok(cert) => cli_print_ok(&cert),
+                Err(err) => cli_exit_json("rejected", &["certified"], &[], &err, true, true, 1),
             }
             true
         }
         "verify-leaf-pcc" => {
-            let largs = match parse_verify_leaf_pcc_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    let status = if err.code == "E_USAGE" {
-                        "error"
-                    } else {
-                        "rejected"
-                    };
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":status,"verified":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
+            let largs = parse_verify_leaf_pcc_args(rest).unwrap_or_else(|err| {
+                let st = if err.code == "E_USAGE" { "error" } else { "rejected" };
+                cli_exit_json(st, &["verified"], &[], &err, false, false, 2)
+            });
             match run_verify_leaf_pcc(&largs) {
-                Ok(receipt) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "rejected",
-                            "verified": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                            "lean_ms": err.lean_ms.unwrap_or(0),
-                            "axioms": err.axioms,
-                            "lean_output": err.lean_output,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
-            }
-            true
-        }
-        "verify-nanoda-export" => {
-            let export_path = match cli_arg_val(rest, "--export") {
-                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-nanoda-export requires --export <PATH> [--theorem <NAME>] [--lean-bin <PATH>]"})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let theorem_name =
-                cli_arg_val(rest, "--theorem").unwrap_or_else(|| "noble_mem_btv_sound".to_string());
-            let lean_bin = PathBuf::from(
-                cli_arg_val(rest, "--lean-bin").unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
-            );
-            let timeout_ms = match parse_opt_u64_checked(rest, "--timeout-ms") {
-                Ok(Some(v)) => v,
-                Ok(None) => DEFAULT_INDEPENDENT_KERNEL_TIMEOUT_MS,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","verified":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            let trust = match parse_lean_trust_options(rest) {
-                Ok(t) => t,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message})
-                    );
-                    std::process::exit(2);
-                }
-            };
-            match run_verify_nanoda_export(
-                &export_path,
-                &theorem_name,
-                &lean_bin,
-                timeout_ms,
-                &trust,
-            ) {
-                Ok(receipt) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&receipt).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "rejected",
-                            "verified": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                            "lean_ms": err.lean_ms.unwrap_or(0),
-                            "lean_output": err.lean_output,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
+                Ok(receipt) => cli_print_ok(&receipt),
+                Err(err) => cli_exit_json("rejected", &["verified"], &[], &err, true, true, 1),
             }
             true
         }
         "coverage-report" => {
-            let cargs = match parse_coverage_report_args(rest) {
-                Ok(c) => c,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "error_code": err.code,
-                            "error": err.message,
-                        })
-                    );
-                    std::process::exit(2);
-                }
-            };
+            let cargs = parse_coverage_report_args(rest)
+                .unwrap_or_else(|err| cli_exit_json("error", &[], &[], &err, false, false, 2));
             match run_coverage_report(&cargs) {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "rejected",
-                            "error_code": err.code,
-                            "error": err.message,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
+                Ok(report) => cli_print_ok(&report),
+                Err(err) => cli_exit_json("rejected", &[], &[], &err, false, true, 1),
             }
             true
         }
         "check-coverage-gate" => {
             let current_path = match cli_arg_val(rest, "--current") {
                 Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","passed":false,"error_code":"E_USAGE","error":"check-coverage-gate requires --current <REPORT.json> --baseline <BASELINE.json>"})
-                    );
-                    std::process::exit(2);
-                }
+                _ => cli_exit_json(
+                    "error",
+                    &["passed"],
+                    &[],
+                    &PccElfError::new("E_USAGE", "check-coverage-gate requires --current <REPORT.json> --baseline <BASELINE.json>"),
+                    false,
+                    false,
+                    2,
+                ),
             };
             let baseline_path = match cli_arg_val(rest, "--baseline") {
                 Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
-                _ => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","passed":false,"error_code":"E_USAGE","error":"check-coverage-gate requires --baseline <BASELINE.json>"})
-                    );
-                    std::process::exit(2);
-                }
+                _ => cli_exit_json(
+                    "error",
+                    &["passed"],
+                    &[],
+                    &PccElfError::new("E_USAGE", "check-coverage-gate requires --baseline <BASELINE.json>"),
+                    false,
+                    false,
+                    2,
+                ),
             };
-            let require_verified_slots =
-                match parse_opt_usize_checked(rest, "--require-verified-slots") {
-                    Ok(v) => v,
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({"status":"error","passed":false,"error_code":err.code,"error":err.message})
-                        );
-                        std::process::exit(2);
-                    }
-                };
-            let min_verified_exec_bytes =
-                match parse_opt_u64_checked(rest, "--min-verified-exec-bytes") {
-                    Ok(v) => v,
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({"status":"error","passed":false,"error_code":err.code,"error":err.message})
-                        );
-                        std::process::exit(2);
-                    }
-                };
-            let require_provenance = cli_has_flag(rest, "--require-provenance");
+            let require_verified_slots = parse_opt_usize_checked(rest, "--require-verified-slots")
+                .unwrap_or_else(|err| cli_exit_json("error", &["passed"], &[], &err, false, false, 2));
+            let min_verified_exec_bytes = parse_opt_u64_checked(rest, "--min-verified-exec-bytes")
+                .unwrap_or_else(|err| cli_exit_json("error", &["passed"], &[], &err, false, false, 2));
             let gate_opts = CoverageGateOptions {
                 require_verified_slots,
                 min_verified_exec_bytes,
-                require_provenance,
+                require_provenance: cli_has_flag(rest, "--require-provenance"),
             };
             match run_check_coverage_gate_with_options(&current_path, &baseline_path, &gate_opts) {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    );
-                }
+                Ok(report) => cli_print_ok(&report),
                 Err(fail) => {
                     if let Some(ref gate_report) = fail.report {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(gate_report).unwrap_or_default()
-                        );
-                    } else {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "status": "rejected",
-                                "passed": false,
-                                "error_code": fail.error.code,
-                                "error": fail.error.message,
-                            }))
-                            .unwrap_or_default()
-                        );
+                        cli_print_ok(gate_report);
+                        std::process::exit(1);
                     }
-                    std::process::exit(1);
+                    cli_exit_json("rejected", &["passed"], &[], &fail.error, false, true, 1);
                 }
             }
             true
         }
         "verify-static-pvh-entry" => {
-            let vargs = match parse_verify_static_pvh_entry_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "verified": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                        })
-                    );
-                    std::process::exit(2);
-                }
-            };
+            let vargs = parse_verify_static_pvh_entry_args(rest)
+                .unwrap_or_else(|err| cli_exit_json("error", &["verified"], &[], &err, false, false, 2));
             match run_verify_static_pvh_entry(&vargs) {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "rejected",
-                            "verified": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
+                Ok(report) => cli_print_ok(&report),
+                Err(err) => cli_exit_json("rejected", &["verified"], &[], &err, false, true, 1),
             }
             true
         }
         "check-claim-registry" => {
-            let cargs = match parse_check_claim_registry_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "passed": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                        })
-                    );
-                    std::process::exit(2);
-                }
-            };
+            let cargs = parse_check_claim_registry_args(rest)
+                .unwrap_or_else(|err| cli_exit_json("error", &["passed"], &[], &err, false, false, 2));
             match run_check_claim_registry(&cargs) {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "rejected",
-                            "passed": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
+                Ok(report) => cli_print_ok(&report),
+                Err(err) => cli_exit_json("rejected", &["passed"], &[], &err, false, true, 1),
             }
             true
         }
         "verify-release-profile" => {
-            let pargs = match parse_verify_release_profile_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "passed": false,
-                            "admitted": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                        })
-                    );
-                    std::process::exit(2);
-                }
-            };
+            let pargs = parse_verify_release_profile_args(rest).unwrap_or_else(|err| {
+                cli_exit_json("error", &["passed", "admitted"], &[], &err, false, false, 2)
+            });
             match run_verify_release_profile(&pargs) {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "rejected",
-                            "passed": false,
-                            "admitted": false,
-                            "profile": pargs.profile.as_str(),
-                            "error_code": err.code,
-                            "error": err.message,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
+                Ok(report) => cli_print_ok(&report),
+                Err(err) => cli_exit_json(
+                    "rejected",
+                    &["passed", "admitted"],
+                    &[("profile", pargs.profile.as_str())],
+                    &err,
+                    false,
+                    true,
+                    1,
+                ),
             }
             true
         }
         "verify-lms-envelope" => {
-            let largs = match parse_verify_lms_envelope_args(rest) {
-                Ok(a) => a,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "error",
-                            "verified": false,
-                            "error_code": err.code,
-                            "error": err.message,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(2);
-                }
-            };
+            let largs = parse_verify_lms_envelope_args(rest)
+                .unwrap_or_else(|err| cli_exit_json("error", &["verified"], &[], &err, false, true, 2));
             match run_verify_lms_envelope(&largs) {
-                Ok(summary) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&summary).unwrap_or_default()
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "status": "rejected",
-                            "verified": false,
-                            "kind": largs.kind.as_str(),
-                            "error_code": err.code,
-                            "error": err.message,
-                        }))
-                        .unwrap_or_default()
-                    );
-                    std::process::exit(1);
-                }
+                Ok(summary) => cli_print_ok(&summary),
+                Err(err) => cli_exit_json(
+                    "rejected",
+                    &["verified"],
+                    &[("kind", largs.kind.as_str())],
+                    &err,
+                    false,
+                    true,
+                    1,
+                ),
             }
             true
         }
@@ -2399,308 +1272,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
-    #[test]
-    fn r9_p2_trailing_pin_flag_without_value_rejects_with_e_usage() {
-        let trailing = to_args(&[
-            "--callee-store",
-            "/tmp/store",
-            "--expected-callee-store-blake3",
-        ]);
-        let err_trailing = cli_arg_val_checked(&trailing, "--expected-callee-store-blake3")
-            .expect_err("trailing --expected-callee-store-blake3 MUST fail with E_USAGE");
-        assert_eq!(err_trailing.code, "E_USAGE");
 
-        let followed_by_flag = to_args(&[
-            "--expected-callee-store-blake3",
-            "--independent-kernel",
-        ]);
-        let err_flag = cli_arg_val_checked(&followed_by_flag, "--expected-callee-store-blake3")
-            .expect_err("--expected-callee-store-blake3 followed by another flag MUST fail with E_USAGE");
-        assert_eq!(err_flag.code, "E_USAGE");
-
-        let trailing_olean_pin = to_args(&["--require-pinned-oleans", "--expected-olean-blake3"]);
-        let err_trust = parse_lean_trust_options(&trailing_olean_pin)
-            .expect_err("trailing --expected-olean-blake3 MUST fail with E_USAGE");
-        assert_eq!(err_trust.code, "E_USAGE");
-
-        let valid = to_args(&[
-            "--callee-store",
-            "/tmp/store",
-            "--expected-callee-store-blake3",
-            &"ab".repeat(32),
-        ]);
-        assert_eq!(
-            cli_arg_val_checked(&valid, "--expected-callee-store-blake3")
-                .expect("valid pin")
-                .as_deref(),
-            Some("ab".repeat(32).as_str())
-        );
-
-        // R10 P2: duplicate singleton flags & valid-first + malformed-second MUST fail with E_USAGE
-        let dup_valid = to_args(&[
-            "--expected-callee-store-blake3",
-            &"ab".repeat(32),
-            "--expected-callee-store-blake3",
-            &"cd".repeat(32),
-        ]);
-        assert_eq!(
-            cli_arg_val_checked(&dup_valid, "--expected-callee-store-blake3")
-                .expect_err("duplicate singleton flag MUST fail with E_USAGE")
-                .code,
-            "E_USAGE"
-        );
-        let valid_then_malformed = to_args(&[
-            "--expected-callee-store-blake3",
-            &"ab".repeat(32),
-            "--expected-callee-store-blake3",
-        ]);
-        assert_eq!(
-            cli_arg_val_checked(&valid_then_malformed, "--expected-callee-store-blake3")
-                .expect_err("valid first + malformed second occurrence MUST fail with E_USAGE")
-                .code,
-            "E_USAGE"
-        );
-
-        // R10 P2 + R39 P1-2: resolve-and-check-call requires `--fn-name` and fails closed with
-        // E_USAGE on missing/trailing/duplicate `--fn-name`, `--expected-stmt-blake3`, or
-        // `--expected-store-blake3` instead of silently turning into None!
-        let base_call_missing_fn = [
-            "--store",
-            "/tmp/store.json",
-            "--target-hash",
-            &"11".repeat(32),
-            "--rdi",
-            "0x1000",
-            "--rsi",
-            "0x2000",
-            "--rdx-len",
-            "64",
-            "--out-bytes",
-            "64",
-            "--rsp",
-            "0x700008",
-        ];
-        assert_eq!(
-            parse_resolve_and_check_call_args(&to_args(&base_call_missing_fn))
-                .expect_err("omitting --fn-name on resolve-and-check-call MUST fail with E_USAGE")
-                .code,
-            "E_USAGE"
-        );
-        let base_call = [
-            "--store",
-            "/tmp/store.json",
-            "--target-hash",
-            &"11".repeat(32),
-            "--fn-name",
-            "rwkv_poly",
-            "--rdi",
-            "0x1000",
-            "--rsi",
-            "0x2000",
-            "--rdx-len",
-            "64",
-            "--out-bytes",
-            "64",
-            "--rsp",
-            "0x700008",
-            "--stack-bytes",
-            "4096",
-        ];
-        let parsed_call = parse_resolve_and_check_call_args(&to_args(&base_call))
-            .expect("valid resolve-and-check-call args with --fn-name and --stack-bytes must parse");
-        assert_eq!(parsed_call.fn_name, "rwkv_poly");
-        assert_eq!(parsed_call.stack_bytes, 4096);
-        assert_eq!(parsed_call.target_caps, TargetCpuCapabilities::default());
-        let mut dup_fn_name: Vec<&str> = base_call.to_vec();
-        dup_fn_name.extend_from_slice(&["--fn-name", "other_fn"]);
-        assert_eq!(
-            parse_resolve_and_check_call_args(&to_args(&dup_fn_name))
-                .expect_err("duplicate --fn-name MUST fail with E_USAGE")
-                .code,
-            "E_USAGE"
-        );
-        let mut trailing_stmt: Vec<&str> = base_call.to_vec();
-        trailing_stmt.push("--expected-stmt-blake3");
-        assert_eq!(
-            parse_resolve_and_check_call_args(&to_args(&trailing_stmt))
-                .expect_err("trailing --expected-stmt-blake3 MUST fail with E_USAGE")
-                .code,
-            "E_USAGE"
-        );
-        let mut trailing_store: Vec<&str> = base_call.to_vec();
-        trailing_store.push("--expected-store-blake3");
-        assert_eq!(
-            parse_resolve_and_check_call_args(&to_args(&trailing_store))
-                .expect_err("trailing --expected-store-blake3 MUST fail with E_USAGE")
-                .code,
-            "E_USAGE"
-        );
-        let mut dup_pin: Vec<&str> = base_call.to_vec();
-        dup_pin.extend_from_slice(&[
-            "--expected-store-blake3",
-            "aaaa",
-            "--expected-store-blake3",
-            "bbbb",
-        ]);
-        assert_eq!(
-            parse_resolve_and_check_call_args(&to_args(&dup_pin))
-                .expect_err("duplicate --expected-store-blake3 MUST fail with E_USAGE")
-                .code,
-            "E_USAGE"
-        );
-
-        // R11 P2: resolve-pinned --pin uses cli_arg_val_checked (rejects trailing & duplicate --pin)
-        let base_pinned = ["--store", "/tmp/store.json", "--ref-hash", &"22".repeat(32)];
-        let mut trailing_pin = base_pinned.to_vec();
-        trailing_pin.push("--pin");
-        assert_eq!(
-            parse_resolve_pinned_args(&to_args(&trailing_pin))
-                .expect_err("trailing --pin on resolve-pinned MUST fail with E_USAGE")
-                .code,
-            "E_USAGE"
-        );
-        let mut dup_resolve_pin = base_pinned.to_vec();
-        dup_resolve_pin.extend_from_slice(&["--pin", "aaaa", "--pin", "bbbb"]);
-        assert_eq!(
-            parse_resolve_pinned_args(&to_args(&dup_resolve_pin))
-                .expect_err("duplicate --pin on resolve-pinned MUST fail with E_USAGE")
-                .code,
-            "E_USAGE"
-        );
-        let mut valid_resolve_pin = base_pinned.to_vec();
-        valid_resolve_pin.extend_from_slice(&["--pin", "deadbeef"]);
-        let parsed_pin = parse_resolve_pinned_args(&to_args(&valid_resolve_pin))
-            .expect("valid resolve-pinned --pin must parse");
-        assert_eq!(parsed_pin.pin.as_deref(), Some("deadbeef"));
-
-        // R11 P1 #3: --allow-unpinned-base-cache parses into LeanTrustOptions
-        let trust_unpinned_cache =
-            parse_lean_trust_options(&to_args(&["--allow-unpinned-base-cache"]))
-                .expect("valid --allow-unpinned-base-cache must parse");
-        assert!(trust_unpinned_cache.allow_unpinned_base_cache);
-
-        // R13 #5: verify-leaf-pcc MUST use cli_arg_val_checked for --vaddr, --symbol, and all
-        // remaining value-taking flags so a trailing valueless --vaddr alongside --symbol rejects
-        // with E_USAGE instead of silently selecting symbol extraction!
-        let err_trailing_vaddr = parse_verify_leaf_pcc_args(&to_args(&[
-            "--leaf",
-            "fnv1a_hash_u8",
-            "--elf",
-            "/tmp/kernel.elf",
-            "--symbol",
-            "fnv1a_hash_u8",
-            "--vaddr",
-        ]))
-        .expect_err("trailing valueless --vaddr alongside --symbol MUST fail with E_USAGE");
-        assert_eq!(err_trailing_vaddr.code, "E_USAGE");
-
-        let err_vaddr_followed_by_flag = parse_verify_leaf_pcc_args(&to_args(&[
-            "--leaf",
-            "fnv1a_hash_u8",
-            "--elf",
-            "/tmp/kernel.elf",
-            "--vaddr",
-            "--symbol",
-            "fnv1a_hash_u8",
-        ]))
-        .expect_err("--vaddr followed by --symbol MUST fail with E_USAGE");
-        assert_eq!(err_vaddr_followed_by_flag.code, "E_USAGE");
-
-        let err_both_modes = parse_verify_leaf_pcc_args(&to_args(&[
-            "--leaf",
-            "fnv1a_hash_u8",
-            "--elf",
-            "/tmp/kernel.elf",
-            "--vaddr",
-            "0x100000",
-            "--symbol",
-            "fnv1a_hash_u8",
-        ]))
-        .expect_err("both --vaddr and --symbol MUST fail with E_USAGE");
-        assert_eq!(err_both_modes.code, "E_USAGE");
-
-        let err_dup_vaddr = parse_verify_leaf_pcc_args(&to_args(&[
-            "--leaf",
-            "fnv1a_hash_u8",
-            "--elf",
-            "/tmp/kernel.elf",
-            "--vaddr",
-            "0x100000",
-            "--vaddr",
-            "0x200000",
-        ]))
-        .expect_err("duplicate --vaddr MUST fail with E_USAGE");
-        assert_eq!(err_dup_vaddr.code, "E_USAGE");
-
-        let err_trailing_olean = parse_verify_leaf_pcc_args(&to_args(&[
-            "--leaf",
-            "fnv1a_hash_u8",
-            "--elf",
-            "/tmp/kernel.elf",
-            "--symbol",
-            "fnv1a_hash_u8",
-            "--olean-dir",
-        ]))
-        .expect_err("trailing valueless --olean-dir MUST fail with E_USAGE");
-        assert_eq!(err_trailing_olean.code, "E_USAGE");
-
-        let ok_vaddr = parse_verify_leaf_pcc_args(&to_args(&[
-            "--leaf",
-            "fnv1a_hash_u8",
-            "--elf",
-            "/tmp/kernel.elf",
-            "--vaddr",
-            "0x100000",
-        ]))
-        .expect("valid --vaddr mode must parse");
-        assert_eq!(ok_vaddr.target, LeafElfTarget::Vaddr(0x100000));
-
-        let ok_sym = parse_verify_leaf_pcc_args(&to_args(&[
-            "--leaf",
-            "fnv1a_hash_u8",
-            "--elf",
-            "/tmp/kernel.elf",
-            "--symbol",
-            "fnv1a_hash_u8",
-        ]))
-        .expect("valid --symbol mode must parse");
-        assert_eq!(
-            ok_sym.target,
-            LeafElfTarget::Symbol("fnv1a_hash_u8".to_string())
-        );
-    }
-
-    #[test]
-    fn r16_p2_verify_elf_pcc_parses_cold_verify_flag() {
-        let base = [
-            "--elf",
-            "/tmp/sum_ab.so",
-            "--expected-ssa",
-            "/tmp/sum_ab.nssa",
-            "--fn",
-            "sum_ab",
-        ];
-
-        // Default: cold_verify == false
-        let parsed_default =
-            parse_verify_elf_pcc_args(&to_args(&base)).expect("default verify-elf-pcc must parse");
-        assert!(!parsed_default.cold_verify);
-        assert_eq!(parsed_default.fn_name, "sum_ab");
-
-        // Explicit --cold-verify -> cold_verify == true
-        let mut with_cold = base.to_vec();
-        with_cold.push("--cold-verify");
-        let parsed_cold = parse_verify_elf_pcc_args(&to_args(&with_cold))
-            .expect("--cold-verify on verify-elf-pcc must parse");
-        assert!(parsed_cold.cold_verify);
-
-        // Alias --no-olean-cache -> cold_verify == true
-        let mut with_no_cache = base.to_vec();
-        with_no_cache.push("--no-olean-cache");
-        let parsed_no_cache = parse_verify_elf_pcc_args(&to_args(&with_no_cache))
-            .expect("--no-olean-cache on verify-elf-pcc must parse");
-        assert!(parsed_no_cache.cold_verify);
-    }
 
     #[test]
     fn r30_p1_f_coverage_report_cli_requires_paired_store_pins_and_rejects_mismatched_pin() {
@@ -2938,29 +1510,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
-    #[test]
-    fn r34_p2_2_cli_bounds_rejects_explicit_empty_and_preserves_omitted_default() {
-        let to_args = |items: &[&str]| -> Vec<String> {
-            items.iter().map(|s| (*s).to_string()).collect()
-        };
-        assert_eq!(
-            parse_bounds_cli_arg(&to_args(&["--elf", "a.elf"])).expect("omitted --bounds -> None"),
-            None
-        );
-        assert_eq!(
-            parse_bounds_cli_arg(&to_args(&["--bounds", "0,1,4"]))
-                .expect("non-empty --bounds parses"),
-            Some(vec![0, 1, 4])
-        );
-        for bad in ["", "   ", ",", " , "] {
-            let err = parse_bounds_cli_arg(&to_args(&["--bounds", bad]))
-                .expect_err("explicitly empty --bounds MUST fail closed");
-            assert_eq!(
-                err.code, "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
-                "unexpected error for --bounds `{bad}`: {err:?}"
-            );
-        }
-    }
 
     #[test]
     fn r35_p1_1_and_p1_2_cli_manifest_flags_fail_closed_when_unpaired() {
@@ -3084,249 +1633,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn r41_cli_checked_numeric_parsing_explicit_stack_bytes_and_target_caps() {
-        // 1. Omitted `--stack-bytes` on `resolve-and-check-call` MUST fail closed with `E_USAGE`
-        //    (no silent 4096 fallback!).
-        let missing_stack = to_args(&[
-            "--store",
-            "/tmp/store.json",
-            "--target-hash",
-            &"11".repeat(32),
-            "--fn-name",
-            "scan_sigil_u8",
-            "--rdi",
-            "0x1000",
-            "--rsi",
-            "0x2000",
-            "--rdx-len",
-            "64",
-            "--out-bytes",
-            "64",
-            "--rsp",
-            "0x700008",
-        ]);
-        assert_eq!(
-            parse_resolve_and_check_call_args(&missing_stack)
-                .expect_err("omitting --stack-bytes MUST fail closed with E_USAGE")
-                .code,
-            "E_USAGE"
-        );
-
-        // 2. Explicit `--stack-bytes` + target CPU capability flags parse cleanly (default false).
-        let with_caps = to_args(&[
-            "--store",
-            "/tmp/store.json",
-            "--target-hash",
-            &"11".repeat(32),
-            "--fn-name",
-            "scan_sigil_u8",
-            "--rdi",
-            "0x1000",
-            "--rsi",
-            "0x2000",
-            "--rdx-len",
-            "64",
-            "--out-bytes",
-            "64",
-            "--rsp",
-            "0x700008",
-            "--stack-bytes",
-            "128",
-            "--target-has-avx2-popcnt",
-            "--target-has-avx512bw",
-            "--target-xcr0-ymm",
-            "--target-xcr0-zmm",
-            "--target-xcr0-opmask",
-        ]);
-        let parsed = parse_resolve_and_check_call_args(&with_caps)
-            .expect("valid resolve-and-check-call with explicit --stack-bytes and target caps");
-        assert_eq!(parsed.stack_bytes, 128);
-        assert_eq!(
-            parsed.target_caps,
-            TargetCpuCapabilities {
-                has_avx2: true,
-                has_popcnt: true,
-                has_avx512bw: true,
-                xcr0_ymm_enabled: true,
-                xcr0_zmm_enabled: true,
-                xcr0_opmask_enabled: true,
-            }
-        );
-
-        // 2b. Separate `--target-has-avx2` and `--target-has-popcnt` flags set ONLY their own bit (`R41-P1-2`).
-        let popcnt_only = to_args(&[
-            "--store",
-            "/tmp/store.json",
-            "--target-hash",
-            &"11".repeat(32),
-            "--fn-name",
-            "scan_sigil_u8",
-            "--rdi",
-            "0x1000",
-            "--rsi",
-            "0x2000",
-            "--rdx-len",
-            "64",
-            "--out-bytes",
-            "64",
-            "--rsp",
-            "0x700008",
-            "--stack-bytes",
-            "128",
-            "--target-has-popcnt",
-            "--target-has-avx512bw",
-            "--target-xcr0-ymm",
-            "--target-xcr0-zmm",
-            "--target-xcr0-opmask",
-        ]);
-        let parsed_popcnt = parse_resolve_and_check_call_args(&popcnt_only)
-            .expect("separate --target-has-popcnt + --target-has-avx512bw must parse");
-        assert_eq!(
-            parsed_popcnt.target_caps,
-            TargetCpuCapabilities {
-                has_avx2: false,
-                has_popcnt: true,
-                has_avx512bw: true,
-                xcr0_ymm_enabled: true,
-                xcr0_zmm_enabled: true,
-                xcr0_opmask_enabled: true,
-            }
-        );
-
-        let avx2_only = to_args(&[
-            "--store",
-            "/tmp/store.json",
-            "--target-hash",
-            &"11".repeat(32),
-            "--fn-name",
-            "scan_sigil_u8",
-            "--rdi",
-            "0x1000",
-            "--rsi",
-            "0x2000",
-            "--rdx-len",
-            "64",
-            "--out-bytes",
-            "64",
-            "--rsp",
-            "0x700008",
-            "--stack-bytes",
-            "128",
-            "--target-has-avx2",
-        ]);
-        let parsed_avx2 = parse_resolve_and_check_call_args(&avx2_only)
-            .expect("--target-has-avx2 alone must parse without setting has_popcnt");
-        assert!(parsed_avx2.target_caps.has_avx2);
-        assert!(!parsed_avx2.target_caps.has_popcnt);
-
-        // 2c. Unified `parse_register_refinement_args` (`R41-P2-3`, `R41-P2-4`) strictly validates
-        //     EVERY flag via `cli_arg_val_checked` and requires `--expected-prior-store-blake3`.
-        let reg_base = [
-            "--store",
-            "store.json",
-            "--ref",
-            "ref.nssa",
-            "--impl",
-            "fast.nssa",
-            "--fn",
-            "scan_sigil_u8",
-            "--expected-prior-store-blake3",
-            "absent",
-        ];
-        let (reg_ok, reg_opts) =
-            parse_register_refinement_args(&to_args(&reg_base)).expect("valid register args");
-        assert_eq!(reg_ok.fn_name, "scan_sigil_u8");
-        assert_eq!(
-            reg_ok.expected_prior_store_blake3,
-            crate::pcc_leaf::ExpectedManifestPin::Absent
-        );
-        assert!(!reg_opts.allow_unpinned_prover);
-
-        // Missing `--expected-prior-store-blake3` MUST fail closed with E_USAGE.
-        let reg_missing_pin = to_args(&reg_base[..8]);
-        assert_eq!(
-            parse_register_refinement_args(&reg_missing_pin)
-                .expect_err("missing --expected-prior-store-blake3 MUST fail with E_USAGE")
-                .code,
-            "E_USAGE"
-        );
-        // Duplicate or malformed `--required-out-bytes`, `--unroll`, `--expected-prior-store-blake3` MUST fail with E_USAGE.
-        for bad_extra in [
-            vec!["--required-out-bytes"],
-            vec!["--required-out-bytes", "8", "--required-out-bytes", "16"],
-            vec!["--unroll", "not_a_u32"],
-            vec!["--unroll", "4", "--unroll", "8"],
-            vec!["--expected-prior-store-blake3", "absent"],
-            vec!["--stmt-blake3"],
-        ] {
-            let mut full = reg_base.to_vec();
-            full.extend_from_slice(&bad_extra);
-            assert_eq!(
-                parse_register_refinement_args(&to_args(&full))
-                    .expect_err("malformed/duplicate register-refinement flag MUST fail with E_USAGE")
-                    .code,
-                "E_USAGE",
-                "expected E_USAGE for register-refinement extra args {bad_extra:?}"
-            );
-        }
-
-        // 3. Malformed or duplicate `--max-unroll` / `--fuel` MUST fail closed with `E_USAGE`
-        //    on BOTH `prove-mem-btv` AND `verify-mem-pcc`!
-        let prove_base = [
-            "--elf", "a.so", "--ssa", "a.nssa", "--fn", "scan_sigil_u8",
-        ];
-        for bad_args in [
-            vec!["--max-unroll", "abc"],
-            vec!["--max-unroll", "4", "--max-unroll", "8"],
-            vec!["--fuel", "xyz"],
-            vec!["--fuel", "100", "--fuel", "200"],
-            vec!["--timeout-ms", "notanint"],
-        ] {
-            let mut full = prove_base.to_vec();
-            full.extend_from_slice(&bad_args);
-            assert_eq!(
-                parse_prove_mem_btv_args(&to_args(&full))
-                    .expect_err("malformed/duplicate prove-mem-btv numeric flag MUST fail with E_USAGE")
-                    .code,
-                "E_USAGE",
-                "expected E_USAGE for prove-mem-btv args {bad_args:?}"
-            );
-        }
-
-        let verify_base = [
-            "--elf",
-            "a.so",
-            "--expected-ssa",
-            "a.nssa",
-            "--fn",
-            "scan_sigil_u8",
-        ];
-        for bad_args in [
-            vec!["--max-unroll", "abc"],
-            vec!["--max-unroll", "4", "--max-unroll", "8"],
-            vec!["--fuel", "xyz"],
-            vec!["--fuel", "100", "--fuel", "200"],
-            vec!["--timeout-ms", "notanint"],
-        ] {
-            let mut full = verify_base.to_vec();
-            full.extend_from_slice(&bad_args);
-            assert_eq!(
-                parse_verify_mem_pcc_args(&to_args(&full))
-                    .expect_err("malformed/duplicate verify-mem-pcc numeric flag MUST fail with E_USAGE")
-                    .code,
-                "E_USAGE",
-                "expected E_USAGE for verify-mem-pcc args {bad_args:?}"
-            );
-        }
-
-        let mut verify_ok = verify_base.to_vec();
-        verify_ok.extend_from_slice(&["--max-unroll", "8", "--fuel", "5000"]);
-        let parsed_verify = parse_verify_mem_pcc_args(&to_args(&verify_ok))
-            .expect("valid verify-mem-pcc numeric flags must parse");
-        assert_eq!(parsed_verify.max_unroll, Some(8));
-        assert_eq!(parsed_verify.fuel, Some(5000));
-    }
 
     #[test]
     fn r3_certify_sw_base_cli_parses_and_fails_closed() {

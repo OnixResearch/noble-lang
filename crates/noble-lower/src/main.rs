@@ -591,7 +591,7 @@ fn main() {
         noble_lower::propagate_hash::run_propagate_hash_cli(&args[3..]);
         return;
     }
-    if try_dispatch_pcc_cli(&args) {
+    if try_dispatch_pcc_cli(&args) || noble_pcc_legacy::cli::try_dispatch_legacy_pcc_cli(&args) {
         return;
     }
     if args.get(1).map(String::as_str) == Some("compile-store-world-regalloc") {

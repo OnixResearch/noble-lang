@@ -56,9 +56,9 @@ use crate::pcc_linked::{
     VerifyLinkedPccReceipt, PCC_LINKED_RECEIPT_SCHEMA, PINNED_CALL_LINK_SEMANTICS_BLAKE3,
 };
 use crate::pcc_mem::{
-    run_verify_mem_pcc, ProofMode, VerifyMemPccArgs, VerifyMemPccReceipt,
-    ANCHORED_AVX2_SOURCE_CLOSURE, ANCHORED_AVX512_SOURCE_CLOSURE, ANCHORED_SOURCE_CLOSURE,
-    PCC_MEM_PROOF_SCHEMA, PCC_MEM_PROOF_SCHEMA_V3, PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
+    ProofMode, VerifyMemPccReceipt, ANCHORED_AVX2_SOURCE_CLOSURE,
+    ANCHORED_AVX512_SOURCE_CLOSURE, ANCHORED_SOURCE_CLOSURE, PCC_MEM_PROOF_SCHEMA,
+    PCC_MEM_PROOF_SCHEMA_V3, PINNED_BOUNDED_MEM_SEMANTICS_BLAKE3,
 };
 use crate::pcc_report::{
     build_v2_release_receipt_check, parse_optional_untrusted_release_receipt,
@@ -648,19 +648,6 @@ impl InProcessVerifiedWitness {
             LinksetError::new(
                 E_LINKSET_UNVERIFIED_RECEIPT,
                 format!("failed serializing in-process VerifyLeafPccReceipt: {e}"),
-            )
-        })?;
-        Ok(Self {
-            receipt_json,
-            _sealed: (),
-        })
-    }
-
-    pub(crate) fn from_mem_receipt(receipt: &VerifyMemPccReceipt) -> Result<Self, LinksetError> {
-        let receipt_json = serde_json::to_value(receipt).map_err(|e| {
-            LinksetError::new(
-                E_LINKSET_UNVERIFIED_RECEIPT,
-                format!("failed serializing in-process VerifyMemPccReceipt: {e}"),
             )
         })?;
         Ok(Self {
@@ -1771,18 +1758,6 @@ pub fn verify_leaf_in_process_for_linkset(
     NodeReceiptAttestation::from_in_process_verified(witness, binding, args.independent_kernel)
 }
 
-/// Run `verify-mem-pcc` in-process and bind the freshly verified receipt into a live
-/// `NodeReceiptAttestation` via `InProcessVerifiedWitness`.
-pub fn verify_mem_in_process_for_linkset(
-    args: &VerifyMemPccArgs,
-    binding: &NodeReceiptBinding,
-) -> Result<NodeReceiptAttestation, LinksetError> {
-    let receipt = run_verify_mem_pcc(args)
-        .map_err(|e| LinksetError::new(E_LINKSET_UNVERIFIED_RECEIPT, format!("{}: {}", e.error.code, e.error.message)))?;
-    let witness = InProcessVerifiedWitness::from_mem_receipt(&receipt)?;
-    NodeReceiptAttestation::from_in_process_verified(witness, binding, args.independent_kernel)
-}
-
 fn verify_tier_to_identity_tier(tier: VerifyTier) -> noble_ssa::identity::VerificationTier {
     match tier {
         VerifyTier::T1NativeBytes => noble_ssa::identity::VerificationTier::T1NativeBytes,
@@ -2864,45 +2839,12 @@ fn check_locked_inner(
     }
 
     // Bottom-up exact DAG peak stack in ascending rank order (nested calls add, siblings take max!)
-    let mut order: Vec<usize> = (0..manifest.nodes.len()).collect();
-    order.sort_by_key(|&i| manifest.nodes[i].rank);
-    let mut peak_stack = vec![0u64; manifest.nodes.len()];
-    for u_idx in order {
-        let node = &manifest.nodes[u_idx];
-        let mut peak = node.live_stack_bytes;
-        for site in &node.callee_assumptions {
-            let edge = edge_by_site
-                .get(&(u_idx, site.site_id))
-                .expect("edge checked in C1");
-            let callee_peak = peak_stack[edge.callee_idx];
-            let call_total = site
-                .caller_live_stack
-                .checked_add(site.call_overhead)
-                .and_then(|x| x.checked_add(callee_peak))
-                .ok_or_else(|| {
-                    LinksetError::new(
-                        E_LINKSET_STACK_EXCEEDED,
-                        format!(
-                            "stack arithmetic overflow at `{}`[site {}]",
-                            node.impl_id, site.site_id
-                        ),
-                    )
-                })?;
-            if call_total > peak {
-                peak = call_total;
-            }
-        }
-        if peak > node.max_stack_bytes {
-            return Err(LinksetError::new(
-                E_LINKSET_STACK_EXCEEDED,
-                format!(
-                    "node `{}` peak stack {peak} exceeds max_stack_bytes {}",
-                    node.impl_id, node.max_stack_bytes
-                ),
-            ));
-        }
-        peak_stack[u_idx] = peak;
-    }
+    let peak_stack = compute_dag_peak_stack(
+        manifest,
+        &edge_by_site,
+        |idx| manifest.nodes[idx].live_stack_bytes,
+        "",
+    )?;
 
     let root_peak = peak_stack[manifest.root_idx];
     let root_max = manifest
@@ -2957,6 +2899,54 @@ fn validate_pure_standard_axioms(axioms: &[String], context: &str) -> Result<(),
     Ok(())
 }
 
+fn compute_dag_peak_stack(
+    manifest: &LinksetManifest,
+    edge_by_site: &BTreeMap<(usize, u64), &LinkEdge>,
+    base_stack: impl Fn(usize) -> u64,
+    label_prefix: &str,
+) -> Result<Vec<u64>, LinksetError> {
+    let mut order: Vec<usize> = (0..manifest.nodes.len()).collect();
+    order.sort_by_key(|&i| manifest.nodes[i].rank);
+    let mut peak_stack = vec![0u64; manifest.nodes.len()];
+    for u_idx in order {
+        let node = &manifest.nodes[u_idx];
+        let mut peak = base_stack(u_idx);
+        for site in &node.callee_assumptions {
+            let edge = edge_by_site
+                .get(&(u_idx, site.site_id))
+                .expect("edge checked in C1");
+            let callee_peak = peak_stack[edge.callee_idx];
+            let call_total = site
+                .caller_live_stack
+                .checked_add(site.call_overhead)
+                .and_then(|x| x.checked_add(callee_peak))
+                .ok_or_else(|| {
+                    LinksetError::new(
+                        E_LINKSET_STACK_EXCEEDED,
+                        format!(
+                            "{label_prefix}stack arithmetic overflow at `{}`[site {}]",
+                            node.impl_id, site.site_id
+                        ),
+                    )
+                })?;
+            if call_total > peak {
+                peak = call_total;
+            }
+        }
+        if peak > node.max_stack_bytes {
+            return Err(LinksetError::new(
+                E_LINKSET_STACK_EXCEEDED,
+                format!(
+                    "node `{}` {label_prefix}peak stack {peak} exceeds max_stack_bytes {}",
+                    node.impl_id, node.max_stack_bytes
+                ),
+            ));
+        }
+        peak_stack[u_idx] = peak;
+    }
+    Ok(peak_stack)
+}
+
 fn validate_non_placeholder_digest_linkset(val: &str, field_name: &str) -> Result<(), LinksetError> {
     validate_non_placeholder_digest(val, field_name)
         .map_err(|e| LinksetError::new(E_LINKSET_UNVERIFIED_RECEIPT, e.message))
@@ -2973,6 +2963,39 @@ struct IndKernelProvenance<'a> {
     leanchecker_paranoid_sha256: &'a str,
     axioms: &'a [String],
 }
+
+trait AsIndKernelProvenance {
+    fn as_ind_kernel_provenance(&self) -> IndKernelProvenance<'_>;
+}
+
+macro_rules! impl_as_ind_kernel_provenance {
+    ($($ty:path),+ $(,)?) => {
+        $(
+            impl AsIndKernelProvenance for $ty {
+                fn as_ind_kernel_provenance(&self) -> IndKernelProvenance<'_> {
+                    IndKernelProvenance {
+                        nanoda_passed: self.nanoda_passed,
+                        leanchecker_paranoid_passed: self.leanchecker_paranoid_passed,
+                        nanoda_declarations_checked: self.nanoda_declarations_checked,
+                        nanoda_stack_size_bytes: self.nanoda_stack_size_bytes,
+                        export_blake3: &self.export_blake3,
+                        leanexport_sha256: &self.leanexport_sha256,
+                        nanoda_sha256: &self.nanoda_sha256,
+                        leanchecker_paranoid_sha256: &self.leanchecker_paranoid_sha256,
+                        axioms: &self.axioms,
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_as_ind_kernel_provenance!(
+    crate::pcc_linked::LinkedNanodaReport,
+    crate::pcc_store_world::StoreWorldIndependentKernelReport,
+    crate::pcc_leaf::LeafIndependentKernelReport,
+    crate::pcc_mem::IndependentKernelRecheckReport,
+);
 
 struct ReceiptTrustCheck<'a> {
     receipt_kind: &'a str,
@@ -3679,6 +3702,142 @@ fn validate_embedded_callee_geometry(
     Ok(())
 }
 
+fn unverified_pcc_err(e: impl Into<noble_ssa::pcc_ssa::PccElfError>) -> LinksetError {
+    let e = e.into();
+    LinksetError::new(
+        E_LINKSET_UNVERIFIED_RECEIPT,
+        format!("{}: {}", e.code, e.message),
+    )
+}
+
+struct ReceiptCoreDigestCheck<'a> {
+    receipt_kind: &'a str,
+    fn_name: &'a str,
+    verified: bool,
+    status: &'a str,
+    ssa_blake3: Option<&'a str>,
+    stmt_blake3: &'a str,
+    semantics_blake3: &'a str,
+    lean_binary_sha256: &'a str,
+    axioms: &'a [String],
+}
+
+fn check_receipt_verified_and_core_digests(
+    check: ReceiptCoreDigestCheck<'_>,
+) -> Result<(), LinksetError> {
+    let ReceiptCoreDigestCheck {
+        receipt_kind,
+        fn_name,
+        verified,
+        status,
+        ssa_blake3,
+        stmt_blake3,
+        semantics_blake3,
+        lean_binary_sha256,
+        axioms,
+    } = check;
+    if !verified || status != "verified" {
+        return Err(LinksetError::new(
+            E_LINKSET_UNVERIFIED_RECEIPT,
+            format!(
+                "{receipt_kind} receipt for `{fn_name}` is not verified (status=`{status}`, verified={verified})"
+            ),
+        ));
+    }
+    if let Some(ssa_h) = ssa_blake3 {
+        validate_non_placeholder_digest_linkset(ssa_h, "ssa_blake3")?;
+    }
+    validate_non_placeholder_digest_linkset(stmt_blake3, "stmt_blake3")?;
+    validate_non_placeholder_digest_linkset(semantics_blake3, "semantics_blake3")?;
+    validate_non_placeholder_digest_linkset(lean_binary_sha256, "lean_binary_sha256")?;
+    validate_pure_standard_axioms(axioms, &format!("{receipt_kind} receipt for `{fn_name}`"))
+}
+
+struct OptionalV2LinksetInput<'a> {
+    val: &'a serde_json::Value,
+    receipt_kind: &'a str,
+    fn_name: &'a str,
+    release_receipt_blake3: Option<&'a str>,
+    axioms: &'a [String],
+    text_hex: &'a str,
+    text_hex_label: &'a str,
+    ssa_blake3: Option<&'a str>,
+    stmt_blake3: &'a str,
+    closure: ApprovedSourceClosure,
+}
+
+fn build_optional_v2_release_check_linkset(
+    input: OptionalV2LinksetInput<'_>,
+    make_subject: impl FnOnce([u8; 32], [u8; 32], [u8; 32]) -> Subject,
+) -> Result<Option<OwnedV2ReleaseReceiptCheck>, LinksetError> {
+    let Some(untrusted) = parse_optional_untrusted_release_receipt(
+        input.val.get("release_receipt").cloned(),
+        input.release_receipt_blake3,
+        input.receipt_kind,
+        input.fn_name,
+    )
+    .map_err(unverified_pcc_err)?
+    else {
+        return Ok(None);
+    };
+    let v2_bytes = hex_to_bytes(input.text_hex).map_err(|e| {
+        LinksetError::new(
+            E_LINKSET_UNVERIFIED_RECEIPT,
+            format!("invalid {} in {} receipt: {e}", input.text_hex_label, input.receipt_kind),
+        )
+    })?;
+    let ssa_b3 = match input.ssa_blake3 {
+        Some(h) => decode_hex_32(h, "ssa_blake3").map_err(unverified_pcc_err)?,
+        None => [0u8; 32],
+    };
+    let stmt_b3 = decode_hex_32(input.stmt_blake3, "stmt_blake3").map_err(unverified_pcc_err)?;
+    let elf_text_blake3 = *blake3::hash(&v2_bytes).as_bytes();
+    build_v2_release_receipt_check(
+        untrusted,
+        input.release_receipt_blake3.map(str::to_string),
+        input.axioms.to_vec(),
+        input.closure,
+        make_subject(ssa_b3, elf_text_blake3, stmt_b3),
+    )
+    .map(Some)
+    .map_err(unverified_pcc_err)
+}
+
+fn decode_and_verify_linked_receipt_code_bytes(
+    receipt_label: &str,
+    fn_name: &str,
+    hex_str: &str,
+    expected_len: usize,
+    expected_raw_blake3: Option<&str>,
+    expected_domain_blake3: &str,
+) -> Result<(Vec<u8>, String), LinksetError> {
+    let code_bytes = hex_to_bytes(hex_str).map_err(|e| {
+        LinksetError::new(
+            E_LINKSET_UNVERIFIED_RECEIPT,
+            format!("invalid text hex in {receipt_label} receipt: {e}"),
+        )
+    })?;
+    if code_bytes.is_empty() || code_bytes.len() != expected_len {
+        return Err(LinksetError::new(
+            E_LINKSET_UNVERIFIED_RECEIPT,
+            format!(
+                "{receipt_label} receipt `{fn_name}` text len ({expected_len}) disagrees with decoded byte length ({})",
+                code_bytes.len()
+            ),
+        ));
+    }
+    let raw_code_blake3 = blake3::hash(&code_bytes).to_hex().to_string();
+    if expected_raw_blake3.is_some_and(|raw| raw_code_blake3 != raw)
+        || hash_pcc_text_bytes(&code_bytes) != expected_domain_blake3
+    {
+        return Err(LinksetError::new(
+            E_LINKSET_UNVERIFIED_RECEIPT,
+            format!("{receipt_label} receipt `{fn_name}` failed internal machine-code BLAKE3 self-check"),
+        ));
+    }
+    Ok((code_bytes, raw_code_blake3))
+}
+
 fn verify_pcc_receipt_value(
     val: &serde_json::Value,
     require_independent_kernel: bool,
@@ -3702,86 +3861,39 @@ fn verify_pcc_receipt_value(
                         format!("malformed VerifyLinkedPccReceipt JSON: {e}"),
                     )
                 })?;
-            if !receipt.verified || receipt.status != "verified" {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "linked PCC receipt for `{}` is not verified (status=`{}`, verified={})",
-                        receipt.fn_name, receipt.status, receipt.verified
-                    ),
-                ));
-            }
-            validate_non_placeholder_digest_linkset(&receipt.ssa_blake3, "ssa_blake3")?;
-            validate_non_placeholder_digest_linkset(&receipt.stmt_blake3, "stmt_blake3")?;
-            validate_non_placeholder_digest_linkset(&receipt.semantics_blake3, "semantics_blake3")?;
-            validate_non_placeholder_digest_linkset(
-                &receipt.lean_binary_sha256,
-                "lean_binary_sha256",
-            )?;
-            validate_pure_standard_axioms(
-                &receipt.axioms,
-                &format!("linked PCC receipt for `{}`", receipt.fn_name),
-            )?;
-
-            let untrusted_v2 = parse_optional_untrusted_release_receipt(
-                val.get("release_receipt").cloned(),
-                receipt.release_receipt_blake3.as_deref(),
-                "linked PCC",
-                &receipt.fn_name,
-            )
-            .map_err(|e| {
-                LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!("{}: {}", e.code, e.message),
-                )
+            check_receipt_verified_and_core_digests(ReceiptCoreDigestCheck {
+                receipt_kind: "linked PCC",
+                fn_name: &receipt.fn_name,
+                verified: receipt.verified,
+                status: &receipt.status,
+                ssa_blake3: Some(&receipt.ssa_blake3),
+                stmt_blake3: &receipt.stmt_blake3,
+                semantics_blake3: &receipt.semantics_blake3,
+                lean_binary_sha256: &receipt.lean_binary_sha256,
+                axioms: &receipt.axioms,
             })?;
-            let v2_release_check = match untrusted_v2 {
-                Some(untrusted) => {
-                    let v2_bytes =
-                        hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
-                            LinksetError::new(
-                                E_LINKSET_UNVERIFIED_RECEIPT,
-                                format!("invalid verified_linked_text_hex in linked receipt: {e}"),
-                            )
-                        })?;
-                    let ssa_b3 = decode_hex_32(&receipt.ssa_blake3, "ssa_blake3").map_err(|e| {
-                        LinksetError::new(
-                            E_LINKSET_UNVERIFIED_RECEIPT,
-                            format!("{}: {}", e.code, e.message),
-                        )
-                    })?;
-                    let stmt_b3 =
-                        decode_hex_32(&receipt.stmt_blake3, "stmt_blake3").map_err(|e| {
-                            LinksetError::new(
-                                E_LINKSET_UNVERIFIED_RECEIPT,
-                                format!("{}: {}", e.code, e.message),
-                            )
-                        })?;
-                    let elf_text_blake3 = *blake3::hash(&v2_bytes).as_bytes();
-                    Some(
-                        build_v2_release_receipt_check(
-                            untrusted,
-                            receipt.release_receipt_blake3.clone(),
-                            receipt.axioms.clone(),
-                            ApprovedSourceClosure::Linked,
-                            Subject::Linked {
-                                fn_name: receipt.fn_name.clone(),
-                                ssa_blake3: ssa_b3,
-                                elf_text_blake3,
-                                stmt_blake3: stmt_b3,
-                                callee_count: receipt.callees.len(),
-                            },
-                        )
-                        .map_err(|e| {
-                            LinksetError::new(
-                                E_LINKSET_UNVERIFIED_RECEIPT,
-                                format!("{}: {}", e.code, e.message),
-                            )
-                        })?,
-                    )
-                }
-                None => None,
-            };
+
+            let v2_release_check = build_optional_v2_release_check_linkset(
+                OptionalV2LinksetInput {
+                    val,
+                    receipt_kind: "linked PCC",
+                    fn_name: &receipt.fn_name,
+                    release_receipt_blake3: receipt.release_receipt_blake3.as_deref(),
+                    axioms: &receipt.axioms,
+                    text_hex: &receipt.verified_linked_text_hex,
+                    text_hex_label: "verified_linked_text_hex",
+                    ssa_blake3: Some(&receipt.ssa_blake3),
+                    stmt_blake3: &receipt.stmt_blake3,
+                    closure: ApprovedSourceClosure::Linked,
+                },
+                |ssa_blake3, elf_text_blake3, stmt_blake3| Subject::Linked {
+                    fn_name: receipt.fn_name.clone(),
+                    ssa_blake3,
+                    elf_text_blake3,
+                    stmt_blake3,
+                    callee_count: receipt.callees.len(),
+                },
+            )?;
 
             let (ind_ok, v2_validated) =
                 verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
@@ -3794,50 +3906,19 @@ fn verify_pcc_receipt_value(
                     ind_recheck: receipt
                         .independent_kernel_recheck
                         .as_ref()
-                        .map(|ind| IndKernelProvenance {
-                            nanoda_passed: ind.nanoda_passed,
-                            leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                            nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                            nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                            export_blake3: &ind.export_blake3,
-                            leanexport_sha256: &ind.leanexport_sha256,
-                            nanoda_sha256: &ind.nanoda_sha256,
-                            leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                            axioms: &ind.axioms,
-                        }),
+                        .map(AsIndKernelProvenance::as_ind_kernel_provenance),
                     v2_release_receipt: v2_release_check.as_ref(),
                     require_independent_kernel,
                 })?;
 
-            let code_bytes = hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
-                LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!("invalid verified_linked_text_hex in linked receipt: {e}"),
-                )
-            })?;
-            if code_bytes.is_empty() || code_bytes.len() != receipt.linked_text_len {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "linked receipt `{}` linked_text_len ({}) disagrees with decoded byte length ({})",
-                        receipt.fn_name,
-                        receipt.linked_text_len,
-                        code_bytes.len()
-                    ),
-                ));
-            }
-            let raw_code_blake3 = blake3::hash(&code_bytes).to_hex().to_string();
-            if raw_code_blake3 != receipt.raw_linked_text_blake3
-                || hash_pcc_text_bytes(&code_bytes) != receipt.linked_text_blake3
-            {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "linked receipt `{}` failed internal machine-code BLAKE3 self-check",
-                        receipt.fn_name
-                    ),
-                ));
-            }
+            let (code_bytes, raw_code_blake3) = decode_and_verify_linked_receipt_code_bytes(
+                "linked",
+                &receipt.fn_name,
+                &receipt.verified_linked_text_hex,
+                receipt.linked_text_len,
+                Some(&receipt.raw_linked_text_blake3),
+                &receipt.linked_text_blake3,
+            )?;
 
             let mut proved_isa_required = BTreeSet::new();
             insert_isa_feature_list(&mut proved_isa_required, &receipt.transitive_isa_required);
@@ -3985,92 +4066,38 @@ fn verify_pcc_receipt_value(
                         format!("malformed VerifyStoreWorldPccReceipt JSON: {e}"),
                     )
                 })?;
-            if !receipt.verified || receipt.status != "verified" {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "StoreWorld PCC receipt for `{}` is not verified (status=`{}`, verified={})",
-                        receipt.fn_name, receipt.status, receipt.verified
-                    ),
-                ));
-            }
-            if let Some(ssa_h) = &receipt.ssa_blake3 {
-                validate_non_placeholder_digest_linkset(ssa_h, "ssa_blake3")?;
-            }
-            validate_non_placeholder_digest_linkset(&receipt.stmt_blake3, "stmt_blake3")?;
-            validate_non_placeholder_digest_linkset(&receipt.semantics_blake3, "semantics_blake3")?;
-            validate_non_placeholder_digest_linkset(
-                &receipt.lean_binary_sha256,
-                "lean_binary_sha256",
-            )?;
-            validate_pure_standard_axioms(
-                &receipt.axioms,
-                &format!("StoreWorld PCC receipt for `{}`", receipt.fn_name),
-            )?;
-
-            let untrusted_v2 = parse_optional_untrusted_release_receipt(
-                val.get("release_receipt").cloned(),
-                receipt.release_receipt_blake3.as_deref(),
-                "StoreWorld PCC",
-                &receipt.fn_name,
-            )
-            .map_err(|e| {
-                LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!("{}: {}", e.code, e.message),
-                )
+            check_receipt_verified_and_core_digests(ReceiptCoreDigestCheck {
+                receipt_kind: "StoreWorld PCC",
+                fn_name: &receipt.fn_name,
+                verified: receipt.verified,
+                status: &receipt.status,
+                ssa_blake3: receipt.ssa_blake3.as_deref(),
+                stmt_blake3: &receipt.stmt_blake3,
+                semantics_blake3: &receipt.semantics_blake3,
+                lean_binary_sha256: &receipt.lean_binary_sha256,
+                axioms: &receipt.axioms,
             })?;
-            let v2_release_check = match untrusted_v2 {
-                Some(untrusted) => {
-                    let v2_bytes =
-                        hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
-                            LinksetError::new(
-                                E_LINKSET_UNVERIFIED_RECEIPT,
-                                format!(
-                                    "invalid verified_linked_text_hex in StoreWorld receipt: {e}"
-                                ),
-                            )
-                        })?;
-                    let ssa_b3 = match receipt.ssa_blake3.as_deref() {
-                        Some(h) => decode_hex_32(h, "ssa_blake3").map_err(|e| {
-                            LinksetError::new(
-                                E_LINKSET_UNVERIFIED_RECEIPT,
-                                format!("{}: {}", e.code, e.message),
-                            )
-                        })?,
-                        None => [0u8; 32],
-                    };
-                    let stmt_b3 =
-                        decode_hex_32(&receipt.stmt_blake3, "stmt_blake3").map_err(|e| {
-                            LinksetError::new(
-                                E_LINKSET_UNVERIFIED_RECEIPT,
-                                format!("{}: {}", e.code, e.message),
-                            )
-                        })?;
-                    let elf_text_blake3 = *blake3::hash(&v2_bytes).as_bytes();
-                    Some(
-                        build_v2_release_receipt_check(
-                            untrusted,
-                            receipt.release_receipt_blake3.clone(),
-                            receipt.axioms.clone(),
-                            ApprovedSourceClosure::StoreWorld,
-                            Subject::StoreWorld {
-                                fn_name: receipt.fn_name.clone(),
-                                ssa_blake3: ssa_b3,
-                                elf_text_blake3,
-                                stmt_blake3: stmt_b3,
-                            },
-                        )
-                        .map_err(|e| {
-                            LinksetError::new(
-                                E_LINKSET_UNVERIFIED_RECEIPT,
-                                format!("{}: {}", e.code, e.message),
-                            )
-                        })?,
-                    )
-                }
-                None => None,
-            };
+
+            let v2_release_check = build_optional_v2_release_check_linkset(
+                OptionalV2LinksetInput {
+                    val,
+                    receipt_kind: "StoreWorld PCC",
+                    fn_name: &receipt.fn_name,
+                    release_receipt_blake3: receipt.release_receipt_blake3.as_deref(),
+                    axioms: &receipt.axioms,
+                    text_hex: &receipt.verified_linked_text_hex,
+                    text_hex_label: "verified_linked_text_hex",
+                    ssa_blake3: receipt.ssa_blake3.as_deref(),
+                    stmt_blake3: &receipt.stmt_blake3,
+                    closure: ApprovedSourceClosure::StoreWorld,
+                },
+                |ssa_blake3, elf_text_blake3, stmt_blake3| Subject::StoreWorld {
+                    fn_name: receipt.fn_name.clone(),
+                    ssa_blake3,
+                    elf_text_blake3,
+                    stmt_blake3,
+                },
+            )?;
 
             let (ind_ok, v2_validated) =
                 verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
@@ -4084,50 +4111,19 @@ fn verify_pcc_receipt_value(
                     ind_recheck: receipt
                         .independent_kernel_recheck
                         .as_ref()
-                        .map(|ind| IndKernelProvenance {
-                            nanoda_passed: ind.nanoda_passed,
-                            leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                            nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                            nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                            export_blake3: &ind.export_blake3,
-                            leanexport_sha256: &ind.leanexport_sha256,
-                            nanoda_sha256: &ind.nanoda_sha256,
-                            leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                            axioms: &ind.axioms,
-                        }),
+                        .map(AsIndKernelProvenance::as_ind_kernel_provenance),
                     v2_release_receipt: v2_release_check.as_ref(),
                     require_independent_kernel,
                 })?;
 
-            let code_bytes = hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
-                LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!("invalid verified_linked_text_hex in StoreWorld receipt: {e}"),
-                )
-            })?;
-            if code_bytes.is_empty() || code_bytes.len() != receipt.linked_text_len {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "StoreWorld receipt `{}` linked_text_len ({}) disagrees with decoded byte length ({})",
-                        receipt.fn_name,
-                        receipt.linked_text_len,
-                        code_bytes.len()
-                    ),
-                ));
-            }
-            let raw_code_blake3 = blake3::hash(&code_bytes).to_hex().to_string();
-            if raw_code_blake3 != receipt.raw_linked_text_blake3
-                || hash_pcc_text_bytes(&code_bytes) != receipt.linked_text_blake3
-            {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "StoreWorld receipt `{}` failed internal machine-code BLAKE3 self-check",
-                        receipt.fn_name
-                    ),
-                ));
-            }
+            let (code_bytes, raw_code_blake3) = decode_and_verify_linked_receipt_code_bytes(
+                "StoreWorld",
+                &receipt.fn_name,
+                &receipt.verified_linked_text_hex,
+                receipt.linked_text_len,
+                Some(&receipt.raw_linked_text_blake3),
+                &receipt.linked_text_blake3,
+            )?;
 
             let mut proved_isa_required = BTreeSet::new();
             insert_isa_feature_list(&mut proved_isa_required, &receipt.transitive_isa_required);
@@ -4253,15 +4249,6 @@ fn verify_pcc_receipt_value(
                         format!("malformed VerifyLeafPccReceipt JSON: {e}"),
                     )
                 })?;
-            if !receipt.verified || receipt.status != "verified" {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "leaf PCC receipt for `{}` is not verified (status=`{}`, verified={})",
-                        receipt.fn_name, receipt.status, receipt.verified
-                    ),
-                ));
-            }
             let leaf = LeafKernel::parse_cli(&receipt.leaf_name).map_err(|e| {
                 LinksetError::new(
                     E_LINKSET_UNVERIFIED_RECEIPT,
@@ -4281,76 +4268,39 @@ fn verify_pcc_receipt_value(
                     ),
                 ));
             }
-            validate_non_placeholder_digest_linkset(&receipt.ssa_blake3, "ssa_blake3")?;
-            validate_non_placeholder_digest_linkset(&receipt.stmt_blake3, "stmt_blake3")?;
-            validate_non_placeholder_digest_linkset(&receipt.semantics_blake3, "semantics_blake3")?;
-            validate_non_placeholder_digest_linkset(&receipt.elf_blake3, "elf_blake3")?;
-            validate_non_placeholder_digest_linkset(
-                &receipt.lean_binary_sha256,
-                "lean_binary_sha256",
-            )?;
-            validate_pure_standard_axioms(
-                &receipt.axioms,
-                &format!("leaf PCC receipt for `{}`", receipt.fn_name),
-            )?;
-
-            let untrusted_v2 = parse_optional_untrusted_release_receipt(
-                val.get("release_receipt").cloned(),
-                receipt.release_receipt_blake3.as_deref(),
-                "leaf PCC",
-                &receipt.fn_name,
-            )
-            .map_err(|e| {
-                LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!("{}: {}", e.code, e.message),
-                )
+            check_receipt_verified_and_core_digests(ReceiptCoreDigestCheck {
+                receipt_kind: "leaf PCC",
+                fn_name: &receipt.fn_name,
+                verified: receipt.verified,
+                status: &receipt.status,
+                ssa_blake3: Some(&receipt.ssa_blake3),
+                stmt_blake3: &receipt.stmt_blake3,
+                semantics_blake3: &receipt.semantics_blake3,
+                lean_binary_sha256: &receipt.lean_binary_sha256,
+                axioms: &receipt.axioms,
             })?;
-            let v2_release_check = match untrusted_v2 {
-                Some(untrusted) => {
-                    let v2_bytes = hex_to_bytes(&receipt.text_bytes_hex).map_err(|e| {
-                        LinksetError::new(
-                            E_LINKSET_UNVERIFIED_RECEIPT,
-                            format!("invalid text_bytes_hex in leaf receipt: {e}"),
-                        )
-                    })?;
-                    let ssa_b3 = decode_hex_32(&receipt.ssa_blake3, "ssa_blake3").map_err(|e| {
-                        LinksetError::new(
-                            E_LINKSET_UNVERIFIED_RECEIPT,
-                            format!("{}: {}", e.code, e.message),
-                        )
-                    })?;
-                    let stmt_b3 =
-                        decode_hex_32(&receipt.stmt_blake3, "stmt_blake3").map_err(|e| {
-                            LinksetError::new(
-                                E_LINKSET_UNVERIFIED_RECEIPT,
-                                format!("{}: {}", e.code, e.message),
-                            )
-                        })?;
-                    let elf_text_blake3 = *blake3::hash(&v2_bytes).as_bytes();
-                    Some(
-                        build_v2_release_receipt_check(
-                            untrusted,
-                            receipt.release_receipt_blake3.clone(),
-                            receipt.axioms.clone(),
-                            ApprovedSourceClosure::Leaf(leaf),
-                            Subject::Leaf {
-                                fn_name: receipt.fn_name.clone(),
-                                ssa_blake3: ssa_b3,
-                                elf_text_blake3,
-                                stmt_blake3: stmt_b3,
-                            },
-                        )
-                        .map_err(|e| {
-                            LinksetError::new(
-                                E_LINKSET_UNVERIFIED_RECEIPT,
-                                format!("{}: {}", e.code, e.message),
-                            )
-                        })?,
-                    )
-                }
-                None => None,
-            };
+            validate_non_placeholder_digest_linkset(&receipt.elf_blake3, "elf_blake3")?;
+
+            let v2_release_check = build_optional_v2_release_check_linkset(
+                OptionalV2LinksetInput {
+                    val,
+                    receipt_kind: "leaf PCC",
+                    fn_name: &receipt.fn_name,
+                    release_receipt_blake3: receipt.release_receipt_blake3.as_deref(),
+                    axioms: &receipt.axioms,
+                    text_hex: &receipt.text_bytes_hex,
+                    text_hex_label: "text_bytes_hex",
+                    ssa_blake3: Some(&receipt.ssa_blake3),
+                    stmt_blake3: &receipt.stmt_blake3,
+                    closure: ApprovedSourceClosure::Leaf(leaf),
+                },
+                |ssa_blake3, elf_text_blake3, stmt_blake3| Subject::Leaf {
+                    fn_name: receipt.fn_name.clone(),
+                    ssa_blake3,
+                    elf_text_blake3,
+                    stmt_blake3,
+                },
+            )?;
 
             let (ind_ok, v2_validated) =
                 verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
@@ -4366,17 +4316,7 @@ fn verify_pcc_receipt_value(
                     ind_recheck: receipt
                         .independent_kernel_recheck
                         .as_ref()
-                        .map(|ind| IndKernelProvenance {
-                            nanoda_passed: ind.nanoda_passed,
-                            leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                            nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                            nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                            export_blake3: &ind.export_blake3,
-                            leanexport_sha256: &ind.leanexport_sha256,
-                            nanoda_sha256: &ind.nanoda_sha256,
-                            leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                            axioms: &ind.axioms,
-                        }),
+                        .map(AsIndKernelProvenance::as_ind_kernel_provenance),
                     v2_release_receipt: v2_release_check.as_ref(),
                     require_independent_kernel,
                 })?;
@@ -4396,35 +4336,14 @@ fn verify_pcc_receipt_value(
                     ),
                 ));
             }
-            let code_bytes = hex_to_bytes(&receipt.text_bytes_hex).map_err(|e| {
-                LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!("invalid text_bytes_hex in leaf receipt: {e}"),
-                )
-            })?;
-            if code_bytes.len() != leaf.expected_len()
-                || code_bytes.len() != receipt.text_size_bytes
-            {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "leaf receipt `{}` decoded byte length ({}) disagrees with canonical `{}` length ({})",
-                        receipt.fn_name,
-                        code_bytes.len(),
-                        leaf.canonical_name(),
-                        leaf.expected_len()
-                    ),
-                ));
-            }
-            if hash_pcc_text_bytes(&code_bytes) != receipt.text_blake3 {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "leaf receipt `{}` failed internal machine-code BLAKE3 self-check",
-                        receipt.fn_name
-                    ),
-                ));
-            }
+            let (code_bytes, raw_code_blake3) = decode_and_verify_linked_receipt_code_bytes(
+                "leaf",
+                &receipt.fn_name,
+                &receipt.text_bytes_hex,
+                leaf.expected_len(),
+                None,
+                &receipt.text_blake3,
+            )?;
             if let Some(ref mode) = receipt.extraction_mode {
                 if mode != LEAF_EXTRACTION_MODE_STATIC_PVH_VADDR
                     && mode != LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL
@@ -4500,7 +4419,6 @@ fn verify_pcc_receipt_value(
                     ),
                 ));
             }
-            let raw_code_blake3 = blake3::hash(&code_bytes).to_hex().to_string();
             let canonical_callee_ssa_blake3 = canonical_builtin_ssa_for_leaf(leaf);
             let behavioral_contract_blake3 = canonical_builtin_behavioral_contract_for_leaf(leaf);
 
@@ -4535,15 +4453,6 @@ fn verify_pcc_receipt_value(
                         format!("malformed VerifyMemPccReceipt JSON: {e}"),
                     )
                 })?;
-            if !receipt.verified || receipt.status != "verified" {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "mem PCC receipt for `{}` is not verified (status=`{}`, verified={})",
-                        receipt.fn_name, receipt.status, receipt.verified
-                    ),
-                ));
-            }
             if receipt.consumer_native_axioms_count != 0 || receipt.library_native_axioms_count != 0
             {
                 return Err(LinksetError::new(
@@ -4556,17 +4465,17 @@ fn verify_pcc_receipt_value(
                     ),
                 ));
             }
-            validate_non_placeholder_digest_linkset(&receipt.ssa_blake3, "ssa_blake3")?;
-            validate_non_placeholder_digest_linkset(&receipt.stmt_blake3, "stmt_blake3")?;
-            validate_non_placeholder_digest_linkset(&receipt.semantics_blake3, "semantics_blake3")?;
-            validate_non_placeholder_digest_linkset(
-                &receipt.lean_binary_sha256,
-                "lean_binary_sha256",
-            )?;
-            validate_pure_standard_axioms(
-                &receipt.axioms,
-                &format!("mem PCC receipt for `{}`", receipt.fn_name),
-            )?;
+            check_receipt_verified_and_core_digests(ReceiptCoreDigestCheck {
+                receipt_kind: "mem PCC",
+                fn_name: &receipt.fn_name,
+                verified: receipt.verified,
+                status: &receipt.status,
+                ssa_blake3: Some(&receipt.ssa_blake3),
+                stmt_blake3: &receipt.stmt_blake3,
+                semantics_blake3: &receipt.semantics_blake3,
+                lean_binary_sha256: &receipt.lean_binary_sha256,
+                axioms: &receipt.axioms,
+            })?;
 
             let (ind_ok, v2_validated) =
                 verify_receipt_trust_and_independent_kernel(ReceiptTrustCheck {
@@ -4582,48 +4491,19 @@ fn verify_pcc_receipt_value(
                     ind_recheck: receipt
                         .independent_kernel_recheck
                         .as_ref()
-                        .map(|ind| IndKernelProvenance {
-                            nanoda_passed: ind.nanoda_passed,
-                            leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                            nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                            nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                            export_blake3: &ind.export_blake3,
-                            leanexport_sha256: &ind.leanexport_sha256,
-                            nanoda_sha256: &ind.nanoda_sha256,
-                            leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                            axioms: &ind.axioms,
-                        }),
+                        .map(AsIndKernelProvenance::as_ind_kernel_provenance),
                     v2_release_receipt: None,
                     require_independent_kernel,
                 })?;
 
-            let code_bytes = hex_to_bytes(&receipt.verified_text_bytes_hex).map_err(|e| {
-                LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!("invalid verified_text_bytes_hex in mem receipt: {e}"),
-                )
-            })?;
-            if code_bytes.is_empty() || code_bytes.len() != receipt.text_size_bytes {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "mem receipt `{}` text_size_bytes ({}) disagrees with decoded byte length ({})",
-                        receipt.fn_name,
-                        receipt.text_size_bytes,
-                        code_bytes.len()
-                    ),
-                ));
-            }
-            if hash_pcc_text_bytes(&code_bytes) != receipt.text_blake3 {
-                return Err(LinksetError::new(
-                    E_LINKSET_UNVERIFIED_RECEIPT,
-                    format!(
-                        "mem receipt `{}` failed internal machine-code BLAKE3 self-check",
-                        receipt.fn_name
-                    ),
-                ));
-            }
-            let raw_code_blake3 = blake3::hash(&code_bytes).to_hex().to_string();
+            let (code_bytes, raw_code_blake3) = decode_and_verify_linked_receipt_code_bytes(
+                "mem",
+                &receipt.fn_name,
+                &receipt.verified_text_bytes_hex,
+                receipt.text_size_bytes,
+                None,
+                &receipt.text_blake3,
+            )?;
 
             let mut proved_isa_required = BTreeSet::new();
             if receipt.requires_avx2_popcnt || receipt.proof_mode.requires_avx2_popcnt() {
@@ -5983,45 +5863,12 @@ fn check_locked_with_verified_cores_inner(
     for edge in &manifest.edges {
         edge_by_site.insert((edge.caller_idx, edge.site_id), edge);
     }
-    let mut order: Vec<usize> = (0..manifest.nodes.len()).collect();
-    order.sort_by_key(|&i| manifest.nodes[i].rank);
-    let mut verified_peak_stack = vec![0u64; manifest.nodes.len()];
-    for u_idx in order {
-        let node = &manifest.nodes[u_idx];
-        let mut peak = node.live_stack_bytes.max(proved_stack_by_idx[u_idx]);
-        for site in &node.callee_assumptions {
-            let edge = edge_by_site
-                .get(&(u_idx, site.site_id))
-                .expect("edge checked in C1");
-            let callee_peak = verified_peak_stack[edge.callee_idx];
-            let call_total = site
-                .caller_live_stack
-                .checked_add(site.call_overhead)
-                .and_then(|x| x.checked_add(callee_peak))
-                .ok_or_else(|| {
-                    LinksetError::new(
-                        E_LINKSET_STACK_EXCEEDED,
-                        format!(
-                            "verified stack arithmetic overflow at `{}`[site {}]",
-                            node.impl_id, site.site_id
-                        ),
-                    )
-                })?;
-            if call_total > peak {
-                peak = call_total;
-            }
-        }
-        if peak > node.max_stack_bytes {
-            return Err(LinksetError::new(
-                E_LINKSET_STACK_EXCEEDED,
-                format!(
-                    "node `{}` verified peak stack {peak} exceeds max_stack_bytes {}",
-                    node.impl_id, node.max_stack_bytes
-                ),
-            ));
-        }
-        verified_peak_stack[u_idx] = peak;
-    }
+    let verified_peak_stack = compute_dag_peak_stack(
+        manifest,
+        &edge_by_site,
+        |idx| manifest.nodes[idx].live_stack_bytes.max(proved_stack_by_idx[idx]),
+        "verified ",
+    )?;
 
     let verified_root_peak = verified_peak_stack[manifest.root_idx];
     if let Some(root_limit) = manifest.root_max_stack_bytes {
@@ -6647,6 +6494,162 @@ impl ParsedCallSwSite {
     }
 }
 
+enum SwCallSiteWalkMode<'a> {
+    V2 {
+        import_catalog: &'a ExactImportCatalog,
+        import_id_to_impl_id: &'a BTreeMap<SwImportId, String>,
+        builtin_name_to_impl_id: &'a BTreeMap<String, String>,
+    },
+    V1 {
+        callee_name_to_impl_id: &'a BTreeMap<String, String>,
+    },
+}
+
+fn walk_sw_stmt_call_sites_unified(
+    stmt: &StoreWorldStmt,
+    prog: &StoreWorldSsaProgram,
+    mode: &SwCallSiteWalkMode<'_>,
+    next_site_id: &mut u64,
+    out: &mut Vec<ParsedCallSwSite>,
+) -> Result<(), LinksetError> {
+    match stmt {
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { dst: _, imm: _ }
+        | StoreWorldStmt::Copy { dst: _, src: _ }
+        | StoreWorldStmt::BinOp { op: _, dst: _, lhs: _, rhs: _ }
+        | StoreWorldStmt::Load { rc: _, width: _, dst: _, base: _, idx: _ }
+        | StoreWorldStmt::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
+        | StoreWorldStmt::Store { rc: _, width: _, base: _, idx: _, val: _ }
+        | StoreWorldStmt::StoreBE { rc: _, width: _, base: _, idx: _, val: _ } => Ok(()),
+        StoreWorldStmt::Call { dst: _, callee_idx, callee_hash, args: _ } => {
+            let (entry, name_map) = match mode {
+                SwCallSiteWalkMode::V2 { builtin_name_to_impl_id, .. } => (
+                    prog.callees()
+                        .iter()
+                        .find(|c| c.callee_idx == *callee_idx)
+                        .ok_or_else(|| {
+                            LinksetError::new(
+                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                                format!("StoreWorld AST Call references unknown callee_idx {callee_idx}"),
+                            )
+                        })?,
+                    *builtin_name_to_impl_id,
+                ),
+                SwCallSiteWalkMode::V1 { callee_name_to_impl_id } => (
+                    prog.callees().get(*callee_idx).ok_or_else(|| {
+                        LinksetError::new(
+                            E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                            format!("StoreWorld AST Call references out-of-range callee_idx {callee_idx}"),
+                        )
+                    })?,
+                    *callee_name_to_impl_id,
+                ),
+            };
+            let impl_id = name_map
+                .get(&entry.canonical_name)
+                .cloned()
+                .unwrap_or_else(|| entry.canonical_name.clone());
+            let site_id = *next_site_id;
+            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
+                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
+            })?;
+            out.push(ParsedCallSwSite {
+                site_id,
+                callee_impl_id: impl_id,
+                selector: ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()),
+            });
+            Ok(())
+        }
+        StoreWorldStmt::CallSW { dst: _, callee_idx, callee_hash, args: _ } => {
+            let (impl_id, selector) = match mode {
+                SwCallSiteWalkMode::V2 {
+                    import_catalog,
+                    import_id_to_impl_id,
+                    builtin_name_to_impl_id: _,
+                } => {
+                    let imp = prog
+                        .sw_imports()
+                        .iter()
+                        .find(|i| i.callee_idx == *callee_idx)
+                        .ok_or_else(|| {
+                            LinksetError::new(
+                                E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                                format!(
+                                    "StoreWorld v2 AST CallSW references unknown sw_imports callee_idx {callee_idx}"
+                                ),
+                            )
+                        })?;
+                    if imp.import_id_hex != *callee_hash {
+                        return Err(LinksetError::new(
+                            E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                            format!(
+                                "StoreWorld v2 CallSW callee_hash `{callee_hash}` disagrees with sw_imports[{callee_idx}] `{}`",
+                                imp.import_id_hex
+                            ),
+                        ));
+                    }
+                    let cat_entry = import_catalog.resolve_selector(callee_hash.as_str()).map_err(|e| {
+                        LinksetError::new(
+                            E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                            format!("failed resolving portable SwImportId `{callee_hash}`: {e}"),
+                        )
+                    })?;
+                    let import_id = cat_entry.import_id();
+                    let impl_id = import_id_to_impl_id.get(&import_id).cloned().ok_or_else(|| {
+                        LinksetError::new(
+                            E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                            format!(
+                                "portable SwImportId `{import_id}` (`{}`) has no mapped impl_id in graph binding table",
+                                cat_entry.diagnostic_label()
+                            ),
+                        )
+                    })?;
+                    (impl_id, ParsedCallSelector::PortableSwImport(import_id))
+                }
+                SwCallSiteWalkMode::V1 { callee_name_to_impl_id } => {
+                    let entry = prog.sw_callees().get(*callee_idx).ok_or_else(|| {
+                        LinksetError::new(
+                            E_GRAPH_THREE_WAY_SITE_MISMATCH,
+                            format!(
+                                "StoreWorld AST CallSW references out-of-range callee_idx {callee_idx}"
+                            ),
+                        )
+                    })?;
+                    let impl_id = callee_name_to_impl_id
+                        .get(&entry.canonical_name)
+                        .cloned()
+                        .unwrap_or_else(|| entry.canonical_name.clone());
+                    (
+                        impl_id,
+                        ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()),
+                    )
+                }
+            };
+            let site_id = *next_site_id;
+            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
+                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
+            })?;
+            out.push(ParsedCallSwSite {
+                site_id,
+                callee_impl_id: impl_id,
+                selector,
+            });
+            Ok(())
+        }
+        StoreWorldStmt::IfNz { cond: _, then_body, else_body } => {
+            walk_sw_stmt_call_sites_unified(then_body, prog, mode, next_site_id, out)?;
+            walk_sw_stmt_call_sites_unified(else_body, prog, mode, next_site_id, out)
+        }
+        StoreWorldStmt::ForLoop { count_slot: _, iter_slot: _, body } => {
+            walk_sw_stmt_call_sites_unified(body, prog, mode, next_site_id, out)
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            walk_sw_stmt_call_sites_unified(a, prog, mode, next_site_id, out)?;
+            walk_sw_stmt_call_sites_unified(b, prog, mode, next_site_id, out)
+        }
+    }
+}
+
 fn walk_sw_stmt_call_sites_v2(
     stmt: &StoreWorldStmt,
     prog: &StoreWorldSsaProgram,
@@ -6656,192 +6659,17 @@ fn walk_sw_stmt_call_sites_v2(
     next_site_id: &mut u64,
     out: &mut Vec<ParsedCallSwSite>,
 ) -> Result<(), LinksetError> {
-    match stmt {
-        StoreWorldStmt::Nop
-        | StoreWorldStmt::SetConst { dst: _, imm: _ }
-        | StoreWorldStmt::Copy { dst: _, src: _ }
-        | StoreWorldStmt::BinOp {
-            op: _,
-            dst: _,
-            lhs: _,
-            rhs: _,
-        }
-        | StoreWorldStmt::Load {
-            rc: _,
-            width: _,
-            dst: _,
-            base: _,
-            idx: _,
-        }
-        | StoreWorldStmt::LoadBE {
-            rc: _,
-            width: _,
-            dst: _,
-            base: _,
-            idx: _,
-        }
-        | StoreWorldStmt::Store {
-            rc: _,
-            width: _,
-            base: _,
-            idx: _,
-            val: _,
-        }
-        | StoreWorldStmt::StoreBE {
-            rc: _,
-            width: _,
-            base: _,
-            idx: _,
-            val: _,
-        } => Ok(()),
-        StoreWorldStmt::Call {
-            dst: _,
-            callee_idx,
-            callee_hash,
-            args: _,
-        } => {
-            let entry = prog
-                .callees()
-                .iter()
-                .find(|c| c.callee_idx == *callee_idx)
-                .ok_or_else(|| {
-                    LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!("StoreWorld AST Call references unknown callee_idx {callee_idx}"),
-                    )
-                })?;
-            let impl_id = builtin_name_to_impl_id
-                .get(&entry.canonical_name)
-                .cloned()
-                .unwrap_or_else(|| entry.canonical_name.clone());
-            let site_id = *next_site_id;
-            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
-                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
-            })?;
-            out.push(ParsedCallSwSite {
-                site_id,
-                callee_impl_id: impl_id,
-                selector: ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()),
-            });
-            Ok(())
-        }
-        StoreWorldStmt::CallSW {
-            dst: _,
-            callee_idx,
-            callee_hash,
-            args: _,
-        } => {
-            let imp = prog
-                .sw_imports()
-                .iter()
-                .find(|i| i.callee_idx == *callee_idx)
-                .ok_or_else(|| {
-                    LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!(
-                            "StoreWorld v2 AST CallSW references unknown sw_imports callee_idx {callee_idx}"
-                        ),
-                    )
-                })?;
-            if imp.import_id_hex != *callee_hash {
-                return Err(LinksetError::new(
-                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                    format!(
-                        "StoreWorld v2 CallSW callee_hash `{callee_hash}` disagrees with sw_imports[{callee_idx}] `{}`",
-                        imp.import_id_hex
-                    ),
-                ));
-            }
-            let cat_entry = import_catalog
-                .resolve_selector(callee_hash.as_str())
-                .map_err(|e| {
-                    LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!("failed resolving portable SwImportId `{callee_hash}`: {e}"),
-                    )
-                })?;
-            let import_id = cat_entry.import_id();
-            let impl_id = import_id_to_impl_id
-                .get(&import_id)
-                .cloned()
-                .ok_or_else(|| {
-                    LinksetError::new(
-                        E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                        format!(
-                            "portable SwImportId `{import_id}` (`{}`) has no mapped impl_id in graph binding table",
-                            cat_entry.diagnostic_label()
-                        ),
-                    )
-                })?;
-            let site_id = *next_site_id;
-            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
-                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
-            })?;
-            out.push(ParsedCallSwSite {
-                site_id,
-                callee_impl_id: impl_id,
-                selector: ParsedCallSelector::PortableSwImport(import_id),
-            });
-            Ok(())
-        }
-        StoreWorldStmt::IfNz {
-            cond: _,
-            then_body,
-            else_body,
-        } => {
-            walk_sw_stmt_call_sites_v2(
-                then_body,
-                prog,
-                import_catalog,
-                import_id_to_impl_id,
-                builtin_name_to_impl_id,
-                next_site_id,
-                out,
-            )?;
-            walk_sw_stmt_call_sites_v2(
-                else_body,
-                prog,
-                import_catalog,
-                import_id_to_impl_id,
-                builtin_name_to_impl_id,
-                next_site_id,
-                out,
-            )
-        }
-        StoreWorldStmt::ForLoop {
-            count_slot: _,
-            iter_slot: _,
-            body,
-        } => walk_sw_stmt_call_sites_v2(
-            body,
-            prog,
+    walk_sw_stmt_call_sites_unified(
+        stmt,
+        prog,
+        &SwCallSiteWalkMode::V2 {
             import_catalog,
             import_id_to_impl_id,
             builtin_name_to_impl_id,
-            next_site_id,
-            out,
-        ),
-        StoreWorldStmt::Pair(a, b) => {
-            walk_sw_stmt_call_sites_v2(
-                a,
-                prog,
-                import_catalog,
-                import_id_to_impl_id,
-                builtin_name_to_impl_id,
-                next_site_id,
-                out,
-            )?;
-            walk_sw_stmt_call_sites_v2(
-                b,
-                prog,
-                import_catalog,
-                import_id_to_impl_id,
-                builtin_name_to_impl_id,
-                next_site_id,
-                out,
-            )
-        }
-    }
+        },
+        next_site_id,
+        out,
+    )
 }
 
 fn walk_sw_stmt_call_sites(
@@ -6851,120 +6679,15 @@ fn walk_sw_stmt_call_sites(
     next_site_id: &mut u64,
     out: &mut Vec<ParsedCallSwSite>,
 ) -> Result<(), LinksetError> {
-    match stmt {
-        StoreWorldStmt::Nop
-        | StoreWorldStmt::SetConst { dst: _, imm: _ }
-        | StoreWorldStmt::Copy { dst: _, src: _ }
-        | StoreWorldStmt::BinOp {
-            op: _,
-            dst: _,
-            lhs: _,
-            rhs: _,
-        }
-        | StoreWorldStmt::Load {
-            rc: _,
-            width: _,
-            dst: _,
-            base: _,
-            idx: _,
-        }
-        | StoreWorldStmt::LoadBE {
-            rc: _,
-            width: _,
-            dst: _,
-            base: _,
-            idx: _,
-        }
-        | StoreWorldStmt::Store {
-            rc: _,
-            width: _,
-            base: _,
-            idx: _,
-            val: _,
-        }
-        | StoreWorldStmt::StoreBE {
-            rc: _,
-            width: _,
-            base: _,
-            idx: _,
-            val: _,
-        } => Ok(()),
-        StoreWorldStmt::Call {
-            dst: _,
-            callee_idx,
-            callee_hash,
-            args: _,
-        } => {
-            let entry = prog.callees().get(*callee_idx).ok_or_else(|| {
-                LinksetError::new(
-                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                    format!(
-                        "StoreWorld AST Call references out-of-range callee_idx {callee_idx}"
-                    ),
-                )
-            })?;
-            let impl_id = callee_name_to_impl_id
-                .get(&entry.canonical_name)
-                .cloned()
-                .unwrap_or_else(|| entry.canonical_name.clone());
-            let site_id = *next_site_id;
-            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
-                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
-            })?;
-            out.push(ParsedCallSwSite {
-                site_id,
-                callee_impl_id: impl_id,
-                selector: ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()),
-            });
-            Ok(())
-        }
-        StoreWorldStmt::CallSW {
-            dst: _,
-            callee_idx,
-            callee_hash,
-            args: _,
-        } => {
-            let entry = prog.sw_callees().get(*callee_idx).ok_or_else(|| {
-                LinksetError::new(
-                    E_GRAPH_THREE_WAY_SITE_MISMATCH,
-                    format!(
-                        "StoreWorld AST CallSW references out-of-range callee_idx {callee_idx}"
-                    ),
-                )
-            })?;
-            let impl_id = callee_name_to_impl_id
-                .get(&entry.canonical_name)
-                .cloned()
-                .unwrap_or_else(|| entry.canonical_name.clone());
-            let site_id = *next_site_id;
-            *next_site_id = next_site_id.checked_add(1).ok_or_else(|| {
-                LinksetError::new(E_GRAPH_THREE_WAY_SITE_MISMATCH, "site_id overflow")
-            })?;
-            out.push(ParsedCallSwSite {
-                site_id,
-                callee_impl_id: impl_id,
-                selector: ParsedCallSelector::RawArtifactBlake3(callee_hash.as_str().to_string()),
-            });
-            Ok(())
-        }
-        StoreWorldStmt::IfNz {
-            cond: _,
-            then_body,
-            else_body,
-        } => {
-            walk_sw_stmt_call_sites(then_body, prog, callee_name_to_impl_id, next_site_id, out)?;
-            walk_sw_stmt_call_sites(else_body, prog, callee_name_to_impl_id, next_site_id, out)
-        }
-        StoreWorldStmt::ForLoop {
-            count_slot: _,
-            iter_slot: _,
-            body,
-        } => walk_sw_stmt_call_sites(body, prog, callee_name_to_impl_id, next_site_id, out),
-        StoreWorldStmt::Pair(a, b) => {
-            walk_sw_stmt_call_sites(a, prog, callee_name_to_impl_id, next_site_id, out)?;
-            walk_sw_stmt_call_sites(b, prog, callee_name_to_impl_id, next_site_id, out)
-        }
-    }
+    walk_sw_stmt_call_sites_unified(
+        stmt,
+        prog,
+        &SwCallSiteWalkMode::V1 {
+            callee_name_to_impl_id,
+        },
+        next_site_id,
+        out,
+    )
 }
 
 /// LoaderImage placement + parsed `call_sw` call sites for one node in a `LinksetManifest`.

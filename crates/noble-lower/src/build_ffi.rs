@@ -8,13 +8,13 @@ use serde::{Deserialize, Serialize};
 use noble_ssa::ir::{blake3_domain, sanitize_ident};
 use crate::lower_llvm_gpu::{X86_64_DATALAYOUT, X86_64_TRIPLE};
 use noble_ssa::ssa_surface::{lower_noble_ssa_to_native_llvm, NobleSsaArtifacts};
-use noble_pcc::verify_elf::{
+use noble_pcc_legacy::verify_elf::{
     collect_exec_sections, extract_elf64_section, hash_elf_text_bytes,
     verify_elf_bytes_with_expectations, SectionDigest, VerifyElfExpectations, ELF_RECEIPT_KIND,
     ELF_TEXT_SECTION,
 };
 
-pub use noble_pcc::verify_elf::{NobleFfiCert, NobleFfiCertPayload, LEAN_NOALIAS_THEOREM};
+pub use noble_pcc_legacy::verify_elf::{NobleFfiCert, NobleFfiCertPayload, LEAN_NOALIAS_THEOREM};
 const ELF_NOTE_OWNER: &str = "NOBLE";
 const ELF_NOTE_TYPE_CERT: u32 = 0x4e42_4c31; // "NBL1"
 

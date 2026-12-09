@@ -92,7 +92,8 @@ use noble_pcc_core::elf64_loader::{
     validate_pt_load_geometry as core_validate_pt_load_geometry, ElfCoreError, PtLoadEntry,
 };
 use noble_ssa::ir::blake3_domain;
-use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
+
+use crate::pcc_linked::VerifiedOleanBytes;
 
 pub const PCC_NOTE_SECTION: &str = ".note.noble.proof";
 pub const PCC_NOTE_OWNER: &str = "NOBLE";
@@ -157,20 +158,18 @@ pub const MAX_PCC_TEXT_BYTES: usize = 4_096;
 /// Maximum executable `.text` image size allowed for linked compositional PCC binaries (256 KiB).
 pub const MAX_PCC_LINKED_TEXT_BYTES: usize = 262_144;
 pub const DEFAULT_LEAN_TIMEOUT_MS: u64 = 30_000;
-const OLEAN_COMPILE_TIMEOUT_MS: u64 = 90_000;
-const LEAN_VERSION_TIMEOUT_MS: u64 = 10_000;
 
-const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
-const ELFCLASS64: u8 = 2;
-const ELFDATA2LSB: u8 = 1;
+pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+pub const ELFCLASS64: u8 = 2;
+pub const ELFDATA2LSB: u8 = 1;
 const EV_CURRENT: u8 = 1;
 const ET_REL: u16 = 1;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
-const ELF64_EHDR_SIZE: usize = 64;
+pub const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_MIN_SIZE: usize = 56;
-const ELF64_SHDR_MIN_SIZE: usize = 64;
+pub const ELF64_SHDR_MIN_SIZE: usize = 64;
 const ELF64_SYM_SIZE: usize = 24;
 const ELF64_RELA_SIZE: usize = 24;
 const ELF64_REL_SIZE: usize = 16;
@@ -198,7 +197,7 @@ const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
 const SHT_DYNAMIC: u32 = 6;
-const SHT_NOTE: u32 = 7;
+pub const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
 const SHT_DYNSYM: u32 = 11;
@@ -213,8 +212,8 @@ const SHT_GNU_VERSYM: u32 = 0x6fff_ffff;
 const SHF_ALLOC: u64 = 0x2;
 const SHF_EXECINSTR: u64 = 0x4;
 const SHN_UNDEF: u16 = 0;
-const SHN_LORESERVE: u16 = 0xff00;
-const SHN_XINDEX: u16 = 0xffff;
+pub const SHN_LORESERVE: u16 = 0xff00;
+pub const SHN_XINDEX: u16 = 0xffff;
 
 #[cfg(test)]
 const STB_LOCAL: u8 = 0;
@@ -308,51 +307,6 @@ pub use noble_ssa::pcc_ssa::{
 
 /// Strictly data-only ELF `.note.noble.proof` JSON payload (`noble-pcc-btv/v2`).
 ///
-/// Carries ZERO proof tactics or Lean source code. Any unknown field or legacy schema
-/// is rejected fail-closed with `E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct NoblePccProofNote {
-    pub schema: String,
-    pub fn_name: String,
-    pub text_bytes_hex: String,
-    pub text_blake3: String,
-    pub ssa_source: String,
-    pub ssa_blake3: String,
-    pub lean_version: String,
-    pub verified_axioms: Vec<String>,
-    #[serde(default)]
-    pub proof_cache_key: String,
-    #[serde(default)]
-    pub assurance_tier: String,
-    pub btv_proved: bool,
-}
-
-/// Receipt returned by `prove-elf-btv`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ProveElfBtvReceipt {
-    pub status: String,
-    pub proved: bool,
-    pub schema: String,
-    pub fn_name: String,
-    pub elf_path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub out_elf_path: Option<String>,
-    pub text_section: String,
-    pub text_file_offset: u64,
-    pub text_size_bytes: usize,
-    pub text_bytes_hex: String,
-    pub text_blake3: String,
-    pub ssa_blake3: String,
-    pub semantics_blake3: String,
-    pub proof_cache_key: String,
-    pub assurance_tier: String,
-    pub lean_version: String,
-    pub lean_ms: u64,
-    pub axioms: Vec<String>,
-    pub btv_proved: bool,
-}
-
 /// Receipt returned by `verify-elf-pcc`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct VerifyElfPccReceipt {
@@ -414,29 +368,6 @@ pub struct LeanTrustOptions {
     pub allow_unpinned_base_cache: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct ProveElfBtvArgs {
-    pub elf_path: PathBuf,
-    pub ssa_path: PathBuf,
-    pub fn_name: String,
-    pub proof_dir: PathBuf,
-    pub lean_bin: PathBuf,
-    pub out_elf_path: Option<PathBuf>,
-    pub cold_verify: bool,
-    pub trust: LeanTrustOptions,
-}
-
-#[derive(Clone, Debug)]
-pub struct VerifyElfPccArgs {
-    pub elf_path: PathBuf,
-    pub expected_ssa_path: PathBuf,
-    pub fn_name: String,
-    pub proof_dir: PathBuf,
-    pub lean_bin: PathBuf,
-    pub cold_verify: bool,
-    pub trust: LeanTrustOptions,
-}
-
 /// Raw `.text` bytes extracted via the loader view (`PT_LOAD` + `.dynsym`, cross-checked
 /// against `.symtab` and `.text`) for a specific function symbol from an ELF64 file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -449,14 +380,6 @@ pub struct ExtractedSymbolText {
     pub bytes: Vec<u8>,
     pub hex: String,
     pub blake3: String,
-}
-
-/// Structured failure from `verify-elf-pcc`, boxed to keep `Result` small.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifyElfPccFailure {
-    pub error: PccElfError,
-    pub text_blake3: Option<String>,
-    pub ssa_blake3: Option<String>,
 }
 
 /// Operand in a pure-`i64` `noble-ssa/0` program (`NobleSsaSem.Operand`).
@@ -482,7 +405,7 @@ pub enum PccBinOp {
 }
 
 impl PccBinOp {
-    fn lean_ctor(self) -> &'static str {
+    pub fn lean_ctor(self) -> &'static str {
         match self {
             PccBinOp::Add => ".add",
             PccBinOp::Sub => ".sub",
@@ -535,50 +458,50 @@ pub struct PccSsaFunction {
 // ============================================================================
 
 #[derive(Clone, Debug)]
-struct Elf64Phdr {
-    p_type: u32,
-    p_flags: u32,
-    p_offset: u64,
-    p_vaddr: u64,
-    p_paddr: u64,
-    p_filesz: u64,
-    p_memsz: u64,
-    p_align: u64,
+pub struct Elf64Phdr {
+    pub p_type: u32,
+    pub p_flags: u32,
+    pub p_offset: u64,
+    pub p_vaddr: u64,
+    pub p_paddr: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+    pub p_align: u64,
 }
 
 #[derive(Clone, Debug)]
-struct Elf64ShdrFull<'a> {
-    index: usize,
-    name: &'a str,
-    sh_name: u32,
-    sh_type: u32,
-    sh_flags: u64,
-    sh_addr: u64,
-    sh_offset: u64,
-    sh_size: u64,
-    sh_link: u32,
-    sh_info: u32,
-    sh_addralign: u64,
-    sh_entsize: u64,
-    data: &'a [u8],
+pub struct Elf64ShdrFull<'a> {
+    pub index: usize,
+    pub name: &'a str,
+    pub sh_name: u32,
+    pub sh_type: u32,
+    pub sh_flags: u64,
+    pub sh_addr: u64,
+    pub sh_offset: u64,
+    pub sh_size: u64,
+    pub sh_link: u32,
+    pub sh_info: u32,
+    pub sh_addralign: u64,
+    pub sh_entsize: u64,
+    pub data: &'a [u8],
 }
 
 #[derive(Clone, Debug)]
-struct Elf64Parsed<'a> {
-    file_len: usize,
-    e_type: u16,
-    e_machine: u16,
-    e_phoff: u64,
-    phdr_table_bytes: u64,
-    e_shentsize: usize,
-    e_shstrndx: usize,
-    phdrs: Vec<Elf64Phdr>,
-    sections: Vec<Elf64ShdrFull<'a>>,
+pub struct Elf64Parsed<'a> {
+    pub file_len: usize,
+    pub e_type: u16,
+    pub e_machine: u16,
+    pub e_phoff: u64,
+    pub phdr_table_bytes: u64,
+    pub e_shentsize: usize,
+    pub e_shstrndx: usize,
+    pub phdrs: Vec<Elf64Phdr>,
+    pub sections: Vec<Elf64ShdrFull<'a>>,
     /// Pre-indexed `SHT_SYMTAB_SHNDX` lookup: `symtab_sh_idx -> shndx_sh_idx`.
     /// Built once in `parse_elf64_full` (rejecting duplicate `SHT_SYMTAB_SHNDX` for the same
     /// `sh_link`) so `find_symbol_in_table` resolves `SHN_XINDEX` in `O(log s)` without
     /// rescanning all sections per symbol table.
-    symtab_shndx_by_symtab: BTreeMap<usize, usize>,
+    pub symtab_shndx_by_symtab: BTreeMap<usize, usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -613,15 +536,15 @@ struct DynamicInfo {
     dt_relcount: Option<u64>,
 }
 
-fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+pub fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
     core_read_u16_le(bytes, off)
 }
 
-fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+pub fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
     core_read_u32_le(bytes, off)
 }
 
-fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+pub fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
     core_read_u64_le(bytes, off)
 }
 
@@ -629,7 +552,7 @@ fn read_i64_le(bytes: &[u8], off: usize) -> Option<i64> {
     read_u64_le(bytes, off).map(|v| v as i64)
 }
 
-fn align_up(n: usize, align: usize) -> Option<usize> {
+pub fn align_up(n: usize, align: usize) -> Option<usize> {
     debug_assert!(align.is_power_of_two());
     n.checked_add(align - 1).map(|v| v & !(align - 1))
 }
@@ -1147,38 +1070,6 @@ pub(crate) fn reject_pn_xnum_for_loader_view(e_phnum: u16) -> Result<(), PccElfE
     Ok(())
 }
 
-pub fn read_scalar_semantics_snapshot(
-    proof_dir: &Path,
-) -> Result<(BTreeMap<String, Vec<u8>>, String), PccElfError> {
-    let ssa_lean_path = proof_dir.join("NobleSsaSem.lean");
-    let x86_lean_path = proof_dir.join("X86_64Sem.lean");
-    let ssa_src = fs::read(&ssa_lean_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_PROOF_LIB_MISSING",
-            format!("failed reading {}: {e}", ssa_lean_path.display()),
-        )
-    })?;
-    let x86_src = fs::read(&x86_lean_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_PROOF_LIB_MISSING",
-            format!("failed reading {}: {e}", x86_lean_path.display()),
-        )
-    })?;
-    let mut buf = Vec::with_capacity(ssa_src.len() + x86_src.len() + 1);
-    buf.extend_from_slice(&ssa_src);
-    buf.push(0);
-    buf.extend_from_slice(&x86_src);
-    let digest = blake3_domain(PCC_SEMANTICS_DOMAIN, &buf);
-    let mut sources = BTreeMap::new();
-    sources.insert("NobleSsaSem".to_string(), ssa_src);
-    sources.insert("X86_64Sem".to_string(), x86_src);
-    Ok((sources, digest))
-}
-
-pub fn compute_semantics_blake3(proof_dir: &Path) -> Result<String, PccElfError> {
-    read_scalar_semantics_snapshot(proof_dir).map(|(_, h)| h)
-}
-
 pub fn compute_proof_cache_key(
     source_blake3: &str,
     text_blake3: &str,
@@ -1198,7 +1089,7 @@ pub fn compute_proof_cache_key(
     blake3_domain(PCC_CACHE_KEY_DOMAIN, &buf)
 }
 
-fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
+pub fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
     if bytes.len() < ELF64_EHDR_SIZE {
         return Err(PccElfError::new(
             "E_PCC_NOT_ELF64",
@@ -5332,450 +5223,6 @@ fn extract_relocatable_symbol_text(
     })
 }
 
-/// Encodes a standard `Elf64_Nhdr` note entry (owner `"NOBLE\0"`, type `"NBLP"`, data-only JSON + NUL).
-pub fn encode_pcc_note_payload(note: &NoblePccProofNote) -> Result<Vec<u8>, PccElfError> {
-    if note.schema != PCC_PROOF_SCHEMA {
-        return Err(PccElfError::new(
-            "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
-            format!(
-                "refusing to encode non-v2 note schema `{}` (expected `{PCC_PROOF_SCHEMA}`)",
-                note.schema
-            ),
-        ));
-    }
-    let json = serde_json::to_string(note).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_NOTE_ENCODE",
-            format!("failed serializing NoblePccProofNote JSON: {e}"),
-        )
-    })?;
-    if json.bytes().any(|b| b == 0) {
-        return Err(PccElfError::new(
-            "E_PCC_NOTE_ENCODE",
-            "note JSON must not contain NUL bytes",
-        ));
-    }
-    let owner_bytes = b"NOBLE\0";
-    let mut desc_bytes = json.into_bytes();
-    desc_bytes.push(0);
-
-    let namesz = u32::try_from(owner_bytes.len())
-        .map_err(|_| PccElfError::new("E_PCC_NOTE_ENCODE", "owner too large"))?;
-    let descsz = u32::try_from(desc_bytes.len())
-        .map_err(|_| PccElfError::new("E_PCC_NOTE_ENCODE", "descriptor too large"))?;
-
-    let mut out = Vec::with_capacity(12 + owner_bytes.len() + desc_bytes.len() + 8);
-    out.extend_from_slice(&namesz.to_le_bytes());
-    out.extend_from_slice(&descsz.to_le_bytes());
-    out.extend_from_slice(&PCC_NOTE_TYPE_PROOF.to_le_bytes());
-    out.extend_from_slice(owner_bytes);
-    while out.len() % 4 != 0 {
-        out.push(0);
-    }
-    out.extend_from_slice(&desc_bytes);
-    while out.len() % 4 != 0 {
-        out.push(0);
-    }
-    if out.len() > MAX_PCC_NOTE_BYTES {
-        return Err(PccElfError::new(
-            "E_PCC_NOTE_TOO_LARGE",
-            format!(
-                "encoded `.note.noble.proof` payload ({} bytes) exceeds limit ({MAX_PCC_NOTE_BYTES} bytes)",
-                out.len()
-            ),
-        ));
-    }
-    Ok(out)
-}
-
-const ALLOWED_V2_NOTE_KEYS: &[&str] = &[
-    "schema",
-    "fn_name",
-    "text_bytes_hex",
-    "text_blake3",
-    "ssa_source",
-    "ssa_blake3",
-    "lean_version",
-    "verified_axioms",
-    "proof_cache_key",
-    "assurance_tier",
-    "btv_proved",
-];
-
-/// Parses a strictly data-only `.note.noble.proof` ELF64 `SHT_NOTE` payload (`noble-pcc-btv/v2`).
-///
-/// Enforces:
-/// - `note_bytes.len() <= MAX_PCC_NOTE_BYTES` (`E_PCC_NOTE_TOO_LARGE`)
-/// - `schema == "noble-pcc-btv/v2"` and ZERO `lean_proof_tactic` / unknown fields
-///   (`E_PCC_UNTRUSTED_TACTIC_FORBIDDEN`)
-pub fn parse_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccProofNote, PccElfError> {
-    if note_bytes.len() > MAX_PCC_NOTE_BYTES {
-        return Err(PccElfError::new(
-            "E_PCC_NOTE_TOO_LARGE",
-            format!(
-                "`.note.noble.proof` payload ({} bytes) exceeds maximum allowed {MAX_PCC_NOTE_BYTES} bytes",
-                note_bytes.len()
-            ),
-        ));
-    }
-
-    let mut pos = 0usize;
-    let expected_owner = b"NOBLE\0";
-    let mut found_note: Option<NoblePccProofNote> = None;
-
-    while pos < note_bytes.len() {
-        let namesz = read_u32_le(note_bytes, pos).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_NOTE",
-                "truncated Elf64_Nhdr.n_namesz in .note.noble.proof",
-            )
-        })? as usize;
-        let descsz = read_u32_le(note_bytes, pos + 4).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_NOTE",
-                "truncated Elf64_Nhdr.n_descsz in .note.noble.proof",
-            )
-        })? as usize;
-        let n_type = read_u32_le(note_bytes, pos + 8).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_NOTE",
-                "truncated Elf64_Nhdr.n_type in .note.noble.proof",
-            )
-        })?;
-
-        let name_start = pos
-            .checked_add(12)
-            .ok_or_else(|| PccElfError::new("E_PCC_INVALID_NOTE", "note header offset overflow"))?;
-        let name_end = name_start
-            .checked_add(namesz)
-            .ok_or_else(|| PccElfError::new("E_PCC_INVALID_NOTE", "note name size overflow"))?;
-        let name_bytes = note_bytes.get(name_start..name_end).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_NOTE",
-                "note owner exceeds .note.noble.proof bounds",
-            )
-        })?;
-
-        let desc_start = name_start
-            .checked_add(align_up(namesz, 4).ok_or_else(|| {
-                PccElfError::new("E_PCC_INVALID_NOTE", "note name align overflow")
-            })?)
-            .ok_or_else(|| PccElfError::new("E_PCC_INVALID_NOTE", "note desc offset overflow"))?;
-        let desc_end = desc_start
-            .checked_add(descsz)
-            .ok_or_else(|| PccElfError::new("E_PCC_INVALID_NOTE", "note desc size overflow"))?;
-        let desc_bytes = note_bytes.get(desc_start..desc_end).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_NOTE",
-                "note descriptor exceeds .note.noble.proof bounds",
-            )
-        })?;
-
-        let next_pos = desc_start
-            .checked_add(align_up(descsz, 4).ok_or_else(|| {
-                PccElfError::new("E_PCC_INVALID_NOTE", "note desc align overflow")
-            })?)
-            .ok_or_else(|| PccElfError::new("E_PCC_INVALID_NOTE", "note advance overflow"))?;
-        if next_pos <= pos {
-            return Err(PccElfError::new(
-                "E_PCC_INVALID_NOTE",
-                "non-advancing Elf64_Nhdr in .note.noble.proof",
-            ));
-        }
-        if next_pos > note_bytes.len() {
-            return Err(PccElfError::new(
-                "E_PCC_INVALID_NOTE",
-                "truncated Elf64_Nhdr alignment padding in .note.noble.proof",
-            ));
-        }
-
-        if n_type == PCC_NOTE_TYPE_PROOF && name_bytes == expected_owner {
-            if found_note.is_some() {
-                return Err(PccElfError::new(
-                    "E_PCC_DUPLICATE_PROOF_NOTE",
-                    format!(
-                        "duplicate ELF note with owner \"{PCC_NOTE_OWNER}\\0\" and type 0x{PCC_NOTE_TYPE_PROOF:08x} found in {PCC_NOTE_SECTION}"
-                    ),
-                ));
-            }
-            let mut end = desc_bytes.len();
-            while end > 0 && desc_bytes[end - 1] == 0 {
-                end -= 1;
-            }
-            let raw_json = std::str::from_utf8(&desc_bytes[..end]).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_INVALID_NOTE",
-                    format!(".note.noble.proof descriptor is not valid UTF-8: {e}"),
-                )
-            })?;
-
-            // Inspect raw JSON Value via strict duplicate-key-rejecting parser BEFORE schema/field
-            // checks or struct deserialization so duplicate keys (`E_PCC_DUPLICATE_JSON_KEY`),
-            // untrusted tactic fields, and legacy v1 schemas ALWAYS fail closed (`R37-P2-2`).
-            let raw_val: serde_json::Value = parse_strict_json_object(raw_json).map_err(|e| {
-                match e {
-                    StrictJsonError::DuplicateKey(k) => PccElfError::new(
-                        "E_PCC_DUPLICATE_JSON_KEY",
-                        format!(".note.noble.proof JSON contains duplicate key `{k}`"),
-                    ),
-                    StrictJsonError::NonObjectRoot => PccElfError::new(
-                        "E_PCC_INVALID_NOTE",
-                        ".note.noble.proof JSON payload must be an object",
-                    ),
-                    StrictJsonError::Syntax(msg) => PccElfError::new(
-                        "E_PCC_INVALID_NOTE",
-                        format!("invalid JSON in .note.noble.proof: {msg}"),
-                    ),
-                }
-            })?;
-            let obj = raw_val.as_object().ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_INVALID_NOTE",
-                    ".note.noble.proof JSON payload must be an object",
-                )
-            })?;
-
-            if obj.contains_key("lean_proof_tactic") {
-                return Err(PccElfError::new(
-                    "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
-                    "`.note.noble.proof` contains forbidden `lean_proof_tactic` field; v2 carrier is strictly data-only",
-                ));
-            }
-            let schema_str = obj.get("schema").and_then(|v| v.as_str());
-            if schema_str != Some(PCC_PROOF_SCHEMA) {
-                return Err(PccElfError::new(
-                    "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
-                    format!(
-                        "`.note.noble.proof` schema {:?} is forbidden (required `{PCC_PROOF_SCHEMA}` data-only schema)",
-                        schema_str
-                    ),
-                ));
-            }
-            for key in obj.keys() {
-                if !ALLOWED_V2_NOTE_KEYS.contains(&key.as_str()) {
-                    return Err(PccElfError::new(
-                        "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
-                        format!(
-                            "`.note.noble.proof` carries forbidden unknown/smuggled field `{key}` under `{PCC_PROOF_SCHEMA}`"
-                        ),
-                    ));
-                }
-            }
-
-            let note: NoblePccProofNote = serde_json::from_value(raw_val).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_INVALID_NOTE",
-                    format!("invalid NoblePccProofNote v2 JSON in .note.noble.proof: {e}"),
-                )
-            })?;
-            found_note = Some(note);
-        }
-
-        pos = next_pos;
-    }
-
-    found_note.ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_MISSING_PROOF_NOTE",
-            format!(
-                "no valid ELF note with owner \"{PCC_NOTE_OWNER}\\0\" and type 0x{PCC_NOTE_TYPE_PROOF:08x} found in {PCC_NOTE_SECTION}"
-            ),
-        )
-    })
-}
-
-/// Reads `.note.noble.proof` from raw ELF64 bytes with strict size and uniqueness enforcement.
-pub fn read_pcc_note_from_elf(elf_bytes: &[u8]) -> Result<NoblePccProofNote, PccElfError> {
-    let elf = parse_elf64_full(elf_bytes)?;
-    let matches: Vec<&Elf64ShdrFull<'_>> = elf
-        .sections
-        .iter()
-        .filter(|s| s.name == PCC_NOTE_SECTION)
-        .collect();
-    if matches.is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_NOTE_MISSING",
-            format!("ELF64 `{PCC_NOTE_SECTION}` section not found"),
-        ));
-    }
-    if matches.len() > 1 {
-        return Err(PccElfError::new(
-            "E_PCC_INVALID_NOTE",
-            format!(
-                "ELF64 contains {} duplicate `{PCC_NOTE_SECTION}` sections",
-                matches.len()
-            ),
-        ));
-    }
-    let note_sec = matches[0];
-    if note_sec.sh_type != SHT_NOTE {
-        return Err(PccElfError::new(
-            "E_PCC_INVALID_NOTE",
-            format!(
-                "`{PCC_NOTE_SECTION}` has sh_type {} (expected SHT_NOTE={SHT_NOTE})",
-                note_sec.sh_type
-            ),
-        ));
-    }
-    if note_sec.sh_size > MAX_PCC_NOTE_BYTES as u64 || note_sec.data.len() > MAX_PCC_NOTE_BYTES {
-        return Err(PccElfError::new(
-            "E_PCC_NOTE_TOO_LARGE",
-            format!(
-                "`{PCC_NOTE_SECTION}` size ({} bytes) exceeds maximum allowed {MAX_PCC_NOTE_BYTES} bytes",
-                note_sec.sh_size.max(note_sec.data.len() as u64)
-            ),
-        ));
-    }
-    parse_pcc_note_payload(note_sec.data)
-}
-
-#[derive(Clone, Debug)]
-struct ShdrOwned {
-    sh_name: u32,
-    sh_type: u32,
-    sh_flags: u64,
-    sh_addr: u64,
-    sh_offset: u64,
-    sh_size: u64,
-    sh_link: u32,
-    sh_info: u32,
-    sh_addralign: u64,
-    sh_entsize: u64,
-}
-
-fn write_shdr(out: &mut Vec<u8>, s: &ShdrOwned, shentsize: usize) {
-    let start = out.len();
-    out.extend_from_slice(&s.sh_name.to_le_bytes());
-    out.extend_from_slice(&s.sh_type.to_le_bytes());
-    out.extend_from_slice(&s.sh_flags.to_le_bytes());
-    out.extend_from_slice(&s.sh_addr.to_le_bytes());
-    out.extend_from_slice(&s.sh_offset.to_le_bytes());
-    out.extend_from_slice(&s.sh_size.to_le_bytes());
-    out.extend_from_slice(&s.sh_link.to_le_bytes());
-    out.extend_from_slice(&s.sh_info.to_le_bytes());
-    out.extend_from_slice(&s.sh_addralign.to_le_bytes());
-    out.extend_from_slice(&s.sh_entsize.to_le_bytes());
-    while out.len() - start < shentsize {
-        out.push(0);
-    }
-}
-
-/// Pure `#![forbid(unsafe_code)]` ELF64 `.note.noble.proof` embedder.
-///
-/// Appends the non-ALLOC `SHT_NOTE` section, updated `.shstrtab`, and new section header table
-/// at the end of the ELF file while keeping ALL existing sections (`.text`, `.dynsym`, `.dynstr`,
-/// `.dynamic`, `.symtab`, `.strtab`, `PT_LOAD` segments, and every existing section index) intact.
-pub fn embed_pcc_note_in_elf(
-    elf_bytes: &[u8],
-    note: &NoblePccProofNote,
-) -> Result<Vec<u8>, PccElfError> {
-    let elf = parse_elf64_full(elf_bytes)?;
-    let note_payload = encode_pcc_note_payload(note)?;
-
-    let mut shdrs: Vec<ShdrOwned> = elf
-        .sections
-        .iter()
-        .map(|s| ShdrOwned {
-            sh_name: s.sh_name,
-            sh_type: s.sh_type,
-            sh_flags: s.sh_flags,
-            sh_addr: s.sh_addr,
-            sh_offset: s.sh_offset,
-            sh_size: s.sh_size,
-            sh_link: s.sh_link,
-            sh_info: s.sh_info,
-            sh_addralign: s.sh_addralign,
-            sh_entsize: s.sh_entsize,
-        })
-        .collect();
-
-    let mut out = elf_bytes.to_vec();
-
-    // Align and append the new `.note.noble.proof` payload.
-    let note_off = align_up(out.len(), 8)
-        .ok_or_else(|| PccElfError::new("E_PCC_NOTE_EMBED", "ELF size overflow"))?;
-    out.resize(note_off, 0);
-    out.extend_from_slice(&note_payload);
-
-    // Update existing `.note.noble.proof` section header in place, or append a new section.
-    if let Some(existing_idx) = elf
-        .sections
-        .iter()
-        .position(|s| s.name == PCC_NOTE_SECTION)
-    {
-        shdrs[existing_idx].sh_type = SHT_NOTE;
-        shdrs[existing_idx].sh_flags = 0;
-        shdrs[existing_idx].sh_addr = 0;
-        shdrs[existing_idx].sh_offset = note_off as u64;
-        shdrs[existing_idx].sh_size = note_payload.len() as u64;
-        shdrs[existing_idx].sh_addralign = 4;
-        shdrs[existing_idx].sh_entsize = 0;
-    } else {
-        // Copy `.shstrtab` to an aligned offset at the end and append `.note.noble.proof\0`.
-        let mut new_shstrtab = elf.sections[elf.e_shstrndx].data.to_vec();
-        if new_shstrtab.is_empty() {
-            new_shstrtab.push(0);
-        }
-        let name_off = u32::try_from(new_shstrtab.len())
-            .map_err(|_| PccElfError::new("E_PCC_NOTE_EMBED", ".shstrtab offset overflow"))?;
-        new_shstrtab.extend_from_slice(PCC_NOTE_SECTION.as_bytes());
-        new_shstrtab.push(0);
-
-        let shstr_off = align_up(out.len(), 8)
-            .ok_or_else(|| PccElfError::new("E_PCC_NOTE_EMBED", "ELF size overflow"))?;
-        out.resize(shstr_off, 0);
-        out.extend_from_slice(&new_shstrtab);
-
-        shdrs[elf.e_shstrndx].sh_offset = shstr_off as u64;
-        shdrs[elf.e_shstrndx].sh_size = new_shstrtab.len() as u64;
-
-        shdrs.push(ShdrOwned {
-            sh_name: name_off,
-            sh_type: SHT_NOTE,
-            sh_flags: 0,
-            sh_addr: 0,
-            sh_offset: note_off as u64,
-            sh_size: note_payload.len() as u64,
-            sh_link: 0,
-            sh_info: 0,
-            sh_addralign: 4,
-            sh_entsize: 0,
-        });
-    }
-
-    // Write the updated section header table at an 8-byte aligned offset.
-    let new_shoff = align_up(out.len(), 8)
-        .ok_or_else(|| PccElfError::new("E_PCC_NOTE_EMBED", "ELF size overflow"))?;
-    out.resize(new_shoff, 0);
-
-    let new_shnum = shdrs.len();
-    if new_shnum >= usize::from(SHN_LORESERVE) {
-        shdrs[0].sh_size = new_shnum as u64;
-    }
-    for s in &shdrs {
-        write_shdr(&mut out, s, elf.e_shentsize);
-    }
-
-    // Patch e_shoff (bytes 40..48) and e_shnum (bytes 60..62) in the ELF64 header.
-    out[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
-    let e_shnum_u16 = if new_shnum >= usize::from(SHN_LORESERVE) {
-        0u16
-    } else {
-        new_shnum as u16
-    };
-    out[60..62].copy_from_slice(&e_shnum_u16.to_le_bytes());
-
-    // Self-check round-trip before returning.
-    let roundtrip = read_pcc_note_from_elf(&out)?;
-    if &roundtrip != note {
-        return Err(PccElfError::new(
-            "E_PCC_NOTE_EMBED",
-            "embedded .note.noble.proof failed internal round-trip check",
-        ));
-    }
-
-    Ok(out)
-}
 
 // ============================================================================
 // Pure-i64 `noble-ssa/0` Parser (12 ops: add/sub/mul/neg/xor/and/or/shl/shr/lt/eq/if)
@@ -6187,56 +5634,6 @@ pub fn parse_pcc_ssa_function(
 // Consumer-Owned Lean 4.35 Code Generation, Sandboxed Execution & Meta Audit
 // ============================================================================
 
-fn emit_lean_operand(op: &PccSsaOperand) -> String {
-    match op {
-        PccSsaOperand::Var(id) => format!("(.var {id})"),
-        PccSsaOperand::Imm(v) => {
-            let bits = *v as u64;
-            format!("(.imm {bits}#64)")
-        }
-    }
-}
-
-fn emit_lean_stmt(stmt: &PccSsaStmt) -> String {
-    match stmt {
-        PccSsaStmt::Bin { dst, op, lhs, rhs } => format!(
-            "(.bin {dst} {} {} {})",
-            op.lean_ctor(),
-            emit_lean_operand(lhs),
-            emit_lean_operand(rhs)
-        ),
-        PccSsaStmt::Neg { dst, arg } => format!("(.un {dst} .neg {})", emit_lean_operand(arg)),
-        PccSsaStmt::Ite {
-            dst,
-            cond,
-            then_stmts,
-            then_yield,
-            else_stmts,
-            else_yield,
-        } => {
-            let ts: Vec<String> = then_stmts.iter().map(emit_lean_stmt).collect();
-            let es: Vec<String> = else_stmts.iter().map(emit_lean_stmt).collect();
-            format!(
-                "(.ite {dst} {} [{}] {} [{}] {})",
-                emit_lean_operand(cond),
-                ts.join(", "),
-                emit_lean_operand(then_yield),
-                es.join(", "),
-                emit_lean_operand(else_yield)
-            )
-        }
-    }
-}
-
-/// Renders a `PccSsaFunction` into a Lean 4.35 `NobleSsaSem.Program` literal.
-pub fn emit_lean_ssa_program(ssa_fn: &PccSsaFunction) -> String {
-    let stmts: Vec<String> = ssa_fn.stmts.iter().map(emit_lean_stmt).collect();
-    format!(
-        "({{ stmts := [{}], ret := {} }} : NobleSsaSem.Program)",
-        stmts.join(", "),
-        emit_lean_operand(&ssa_fn.ret)
-    )
-}
 
 /// Renders raw `.text` machine bytes as a Lean `List UInt8` literal.
 pub fn emit_lean_byte_list(bytes: &[u8]) -> String {
@@ -6244,154 +5641,6 @@ pub fn emit_lean_byte_list(bytes: &[u8]) -> String {
     format!("[{}]", items.join(", "))
 }
 
-/// Constructs the 100% consumer-owned Lean 4.35 verification module from ONLY typed raw `.text`
-/// bytes and parsed `NobleSsaSem.Program` constructors (ZERO untrusted strings, ZERO tactics from
-/// the producer!).
-///
-/// Emits:
-/// 1. Full universally quantified System V AMD64 ABI + poison-flag theorem:
-///    `theorem noble_btv_sound (init : X86_64Sem.AbiInitState) : X86_64Sem.abiRefines [...] ... init := by btv_reduce; all_goals bv_decide`
-/// 2. Programmatic `Lean.Elab.Command` / `Lean.Meta` environment verification tail calling
-///    `Lean.collectAxioms ``_root_.noble_btv_sound` AND verifying `ConstantInfo.type` + `.thmInfo`
-///    in the Lean kernel environment (NO `#print axioms` stdout scraping!).
-pub fn render_btv_lean_module(text_bytes: &[u8], ssa_fn: &PccSsaFunction) -> String {
-    let byte_list = emit_lean_byte_list(text_bytes);
-    let prog_term = emit_lean_ssa_program(ssa_fn);
-
-    [
-        "import Lean".to_string(),
-        "import Std.Tactic.BVDecide".to_string(),
-        "import NobleSsaSem".to_string(),
-        "import X86_64Sem".to_string(),
-        String::new(),
-        format!("theorem {PCC_THEOREM_NAME} (init : X86_64Sem.AbiInitState) :"),
-        format!("    X86_64Sem.abiRefines {byte_list} {prog_term} init := by"),
-        "  btv_reduce".to_string(),
-        "  all_goals bv_decide".to_string(),
-        String::new(),
-        "section NoblePccAudit".to_string(),
-        "open Lean Elab Command Meta in".to_string(),
-        "#eval show CommandElabM Unit from do".to_string(),
-        "  if (← get).messages.hasErrors then".to_string(),
-        "    throwError \"E_PCC_PRIOR_ERRORS: refusing audit after elaboration errors\"".to_string(),
-        "  let env ← getEnv".to_string(),
-        format!("  let thmName := ``_root_.{PCC_THEOREM_NAME}"),
-        "  let some cinfo := env.find? thmName".to_string(),
-        "    | throwError \"E_PCC_MISSING_THEOREM: constant not found\"".to_string(),
-        "  match cinfo with".to_string(),
-        "  | .thmInfo val =>".to_string(),
-        "      if !val.levelParams.isEmpty then".to_string(),
-        "        throwError \"E_PCC_TYPE_MISMATCH: theorem must have empty universe parameters\""
-            .to_string(),
-        "  | _ => throwError \"E_PCC_NOT_THEOREM: constant is not a kernel theorem\"".to_string(),
-        "  let expectedType ← liftTermElabM do".to_string(),
-        format!(
-            "    let stx ← `(∀ (init : X86_64Sem.AbiInitState), X86_64Sem.abiRefines {byte_list} {prog_term} init)"
-        ),
-        "    let e ← Term.elabType stx".to_string(),
-        "    Term.synthesizeSyntheticMVarsNoPostponing".to_string(),
-        "    instantiateMVars e".to_string(),
-        "  let typeOk ← liftTermElabM do".to_string(),
-        "    withReducible <| isDefEq cinfo.type expectedType".to_string(),
-        "  if !typeOk then".to_string(),
-        "    throwError \"E_PCC_TYPE_MISMATCH: ConstantInfo.type does not match consumer abiRefines proposition\""
-            .to_string(),
-        "  let axioms ← Lean.collectAxioms thmName".to_string(),
-        "  let isIdentChar (c : Char) : Bool :=".to_string(),
-        "    c.isAlphanum || c == '_' || c == '.'".to_string(),
-        "  let allowed (ax : Name) : Bool :=".to_string(),
-        "    let s := ax.toString".to_string(),
-        format!("    let pfx := \"{PCC_THEOREM_NAME}._native.bv_decide.\""),
-        "    s == \"propext\" || s == \"Classical.choice\" || s == \"Quot.sound\" ||".to_string(),
-        "    (s.startsWith pfx && s.length > pfx.length && (s.toList.drop pfx.length).all isIdentChar)"
-            .to_string(),
-        "  let forbidden := axioms.filter (fun ax => !allowed ax)".to_string(),
-        "  if !forbidden.isEmpty then".to_string(),
-        "    let fStr := String.intercalate \", \" (forbidden.toList.map Name.toString)"
-            .to_string(),
-        "    throwError \"E_PCC_FORBIDDEN_AXIOM: [{fStr}]\"".to_string(),
-        "  let axList := String.intercalate \",\" (axioms.toList.map Name.toString)".to_string(),
-        format!("  IO.println s!\"{PCC_AUDIT_MARKER_PREFIX}{{axList}}]\""),
-        "end NoblePccAudit".to_string(),
-        String::new(),
-    ]
-    .join("\n")
-}
-
-/// Checks whether a single Lean axiom name is strictly in the GPU-HW-45C allowlist.
-pub fn is_allowed_btv_axiom(axiom: &str, theorem_name: &str) -> bool {
-    if matches!(axiom, "propext" | "Classical.choice" | "Quot.sound") {
-        return true;
-    }
-    let native_prefix = format!("{theorem_name}._native.bv_decide.");
-    if let Some(rest) = axiom.strip_prefix(&native_prefix) {
-        return !rest.is_empty()
-            && rest
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
-    }
-    false
-}
-
-/// Parses the structured programmatic audit marker emitted by the consumer-owned Lean
-/// `CommandElabM` tail (`NOBLE_PCC_AUDIT_OK:[...]`) and independently re-validates every axiom
-/// against `is_allowed_btv_axiom`.
-pub fn parse_and_validate_lean_axioms(
-    stdout: &str,
-    theorem_name: &str,
-) -> Result<Vec<String>, PccElfError> {
-    let mut parsed: Option<Vec<String>> = None;
-
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim();
-        if let Some(rest) = line.strip_prefix(PCC_AUDIT_MARKER_PREFIX) {
-            let inner = rest.strip_suffix(']').ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_INVALID_AXIOMS",
-                    format!("malformed programmatic Lean audit marker: `{line}`"),
-                )
-            })?;
-            if parsed.is_some() {
-                return Err(PccElfError::new(
-                    "E_PCC_INVALID_AXIOMS",
-                    "multiple programmatic Lean audit markers detected",
-                ));
-            }
-            let axioms: Vec<String> = inner
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            parsed = Some(axioms);
-        }
-    }
-
-    let axioms = parsed.ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_MISSING_AUDIT_SENTINEL",
-            format!("Lean output missing programmatic `{PCC_AUDIT_MARKER_PREFIX}...]` audit sentinel"),
-        )
-    })?;
-
-    let forbidden: Vec<String> = axioms
-        .iter()
-        .filter(|ax| !is_allowed_btv_axiom(ax, theorem_name))
-        .cloned()
-        .collect();
-    if !forbidden.is_empty() {
-        let mut err = PccElfError::new(
-            "E_PCC_FORBIDDEN_AXIOM",
-            format!(
-                "theorem `{theorem_name}` depends on forbidden axiom(s): [{}]",
-                forbidden.join(", ")
-            ),
-        );
-        err.axioms = axioms;
-        return Err(err);
-    }
-
-    Ok(axioms)
-}
 
 fn minimal_lean_env_path(lean_bin: &Path) -> String {
     lean_bin
@@ -6401,7 +5650,7 @@ fn minimal_lean_env_path(lean_bin: &Path) -> String {
 }
 
 #[cfg(unix)]
-fn set_mode_checked(path: &Path, mode: u32) -> Result<(), PccElfError> {
+pub fn set_mode_checked(path: &Path, mode: u32) -> Result<(), PccElfError> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
         PccElfError::new(
             "E_PCC_TEMP_IO",
@@ -6414,23 +5663,33 @@ fn set_mode_checked(path: &Path, mode: u32) -> Result<(), PccElfError> {
 }
 
 #[cfg(not(unix))]
-fn set_mode_checked(_path: &Path, _mode: u32) -> Result<(), PccElfError> {
+pub fn set_mode_checked(_path: &Path, _mode: u32) -> Result<(), PccElfError> {
     Ok(())
 }
 
-struct SubprocessOutput {
-    exit_code: Option<i32>,
-    success: bool,
-    stdout: String,
-    stderr: String,
-    elapsed_ms: u64,
+pub struct SubprocessOutput {
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub elapsed_ms: u64,
 }
 
 /// Runs a subprocess with hard wall-clock timeout and non-blocking stdout/stderr pipe draining.
-fn run_command_with_timeout(
+pub fn run_command_with_timeout(
+    cmd: Command,
+    timeout_ms: u64,
+    label: &str,
+) -> Result<SubprocessOutput, PccElfError> {
+    run_command_with_timeout_capped(cmd, timeout_ms, label, None)
+}
+
+/// Runs a subprocess with hard wall-clock timeout and optional bounded stdout/stderr cap.
+pub fn run_command_with_timeout_capped(
     mut cmd: Command,
     timeout_ms: u64,
     label: &str,
+    max_stream_bytes: Option<usize>,
 ) -> Result<SubprocessOutput, PccElfError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -6446,21 +5705,37 @@ fn run_command_with_timeout(
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
+    let cap_out = max_stream_bytes;
+    let cap_err = max_stream_bytes;
 
-    let stdout_handle = thread::spawn(move || {
+    fn read_stream<R: std::io::Read>(pipe: &mut Option<R>, cap: Option<usize>) -> (Vec<u8>, bool) {
         let mut buf = Vec::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
+        let mut overflow = false;
+        if let Some(p) = pipe {
+            if let Some(limit) = cap {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if buf.len().saturating_add(n) > limit {
+                                overflow = true;
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            } else {
+                let _ = p.read_to_end(&mut buf);
+            }
         }
-        buf
-    });
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
+        (buf, overflow)
+    }
+
+    let stdout_handle = thread::spawn(move || read_stream(&mut stdout_pipe, cap_out));
+    let stderr_handle = thread::spawn(move || read_stream(&mut stderr_pipe, cap_err));
 
     let deadline = Duration::from_millis(timeout_ms);
     let status = loop {
@@ -6488,8 +5763,16 @@ fn run_command_with_timeout(
     };
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
-    let stdout_bytes = stdout_handle.join().unwrap_or_default();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let (stdout_bytes, stdout_overflow) = stdout_handle.join().unwrap_or_default();
+    let (stderr_bytes, stderr_overflow) = stderr_handle.join().unwrap_or_default();
+    if let Some(limit) = max_stream_bytes {
+        if stdout_overflow || stderr_overflow {
+            return Err(PccElfError::new(
+                "E_PCC_OUTPUT_LIMIT_EXCEEDED",
+                format!("`{label}` exceeded maximum output size of {limit} bytes"),
+            ));
+        }
+    }
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
 
@@ -6519,15 +5802,17 @@ fn run_command_with_timeout(
     })
 }
 
-struct LeanSandbox {
-    root: PathBuf,
-    cwd: PathBuf,
-    home: PathBuf,
-    tmp: PathBuf,
-    src_snapshot: PathBuf,
-    build_stage: PathBuf,
-    staged_base: PathBuf,
-    out_olean: PathBuf,
+pub struct LeanSandbox {
+    pub root: PathBuf,
+    pub cwd: PathBuf,
+    pub home: PathBuf,
+    pub tmp: PathBuf,
+    pub src: PathBuf,
+    pub src_snapshot: PathBuf,
+    pub build_stage: PathBuf,
+    pub staged_base: PathBuf,
+    pub staged_callees: PathBuf,
+    pub out_olean: PathBuf,
 }
 
 /// Applies a minimal scrubbed child environment before EVERY `lean` / `leanexport` /
@@ -6580,29 +5865,33 @@ pub fn apply_scrubbed_lean_env(
 }
 
 impl LeanSandbox {
-    fn create(tag: &str) -> Result<Self, PccElfError> {
+    pub fn create(tag: &str) -> Result<Self, PccElfError> {
         let root =
             create_unique_private_sandbox_root(&std::env::temp_dir(), &format!("noble_pcc_{tag}"))?;
         let cwd = root.join("cwd");
         let home = root.join("home");
         let tmp = root.join("tmp");
+        let src = root.join("src");
         let src_snapshot = root.join("src_snapshot");
         let build_stage = root.join("build_stage");
         let staged_base = root.join("staged_base");
+        let staged_callees = root.join("staged_callees");
         let out_olean = root.join("out_olean");
         let init_res: Result<(), PccElfError> = (|| {
             for dir in [
                 &cwd,
                 &home,
                 &tmp,
+                &src,
                 &src_snapshot,
                 &build_stage,
                 &staged_base,
+                &staged_callees,
                 &out_olean,
             ] {
                 create_exclusive_private_sandbox_dir(dir)?;
             }
-            set_mode_checked(&cwd, 0o500)?;
+            set_mode_checked(&cwd, 0o700)?;
             set_mode_checked(&home, 0o500)?;
             set_mode_checked(&tmp, 0o700)?;
             Ok(())
@@ -6611,9 +5900,11 @@ impl LeanSandbox {
             for dir in [
                 &cwd,
                 &home,
+                &src,
                 &src_snapshot,
                 &build_stage,
                 &staged_base,
+                &staged_callees,
                 &out_olean,
                 &root,
             ] {
@@ -6627,14 +5918,16 @@ impl LeanSandbox {
             cwd,
             home,
             tmp,
+            src,
             src_snapshot,
             build_stage,
             staged_base,
+            staged_callees,
             out_olean,
         })
     }
 
-    fn apply_sanitized_env(&self, cmd: &mut Command, lean_bin: &Path, olean_dir: Option<&Path>) {
+    pub fn apply_sanitized_env(&self, cmd: &mut Command, lean_bin: &Path, olean_dir: Option<&Path>) {
         apply_scrubbed_lean_env(cmd, lean_bin, &self.cwd, &self.home, &self.tmp, olean_dir);
     }
 }
@@ -6644,9 +5937,12 @@ impl Drop for LeanSandbox {
         for dir in [
             &self.cwd,
             &self.home,
+            &self.tmp,
+            &self.src,
             &self.src_snapshot,
             &self.build_stage,
             &self.staged_base,
+            &self.staged_callees,
             &self.out_olean,
             &self.root,
         ] {
@@ -6654,6 +5950,1041 @@ impl Drop for LeanSandbox {
         }
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// Strict pure-kernel axiom allowlist (`["propext", "Classical.choice", "Quot.sound"]`).
+pub fn is_pure_kernel_axiom(ax: &str) -> bool {
+    matches!(ax, "propext" | "Classical.choice" | "Quot.sound")
+}
+
+/// Parse `#print axioms <theorem_name>` output and enforce STRICT pure-kernel axioms
+/// (`⊆ ["propext", "Classical.choice", "Quot.sound"]`, `0 sorryAx`, `0` native axioms).
+pub fn parse_and_validate_pure_kernel_axioms(
+    stdout: &str,
+    theorem_name: &str,
+) -> Result<Vec<String>, PccElfError> {
+    let prefix_dep = format!("'{theorem_name}' depends on axioms: [");
+    let prefix_none = format!("'{theorem_name}' does not depend on any axioms");
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t == prefix_none {
+            return Ok(Vec::new());
+        }
+        if let Some(rest) = t.strip_prefix(&prefix_dep) {
+            let Some(inner) = rest.strip_suffix(']') else {
+                return Err(PccElfError::new(
+                    "E_PCC_AXIOM_AUDIT_FAILED",
+                    format!("malformed `#print axioms` line: `{t}`"),
+                ));
+            };
+            let axioms: Vec<String> = inner
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let forbidden: Vec<String> = axioms
+                .iter()
+                .filter(|a| !is_pure_kernel_axiom(a))
+                .cloned()
+                .collect();
+            if !forbidden.is_empty() {
+                return Err(PccElfError::new(
+                    "E_PCC_FORBIDDEN_AXIOM",
+                    format!(
+                        "theorem `{theorem_name}` depends on forbidden axiom(s): [{}]",
+                        forbidden.join(", ")
+                    ),
+                ));
+            }
+            return Ok(axioms);
+        }
+    }
+    Err(PccElfError::new(
+        "E_PCC_AXIOM_AUDIT_FAILED",
+        format!("missing `#print axioms` output for `{theorem_name}`"),
+    ))
+}
+
+/// Parse `nanoda_bin` stdout for `Checked N declarations with no errors` (`N > 0`).
+pub fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
+    for line in stdout.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Checked ") {
+            if let Some(num_str) = rest.strip_suffix(" declarations with no errors") {
+                if let Ok(n) = num_str.trim().parse::<usize>() {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Single canonical `leanexport` NDJSON closure auditor shared by `pcc_leaf`, `pcc_linked`,
+/// `pcc_store_world`, and `pcc_store_world_regalloc`.
+pub fn inspect_pure_export_closure(
+    export_path: &Path,
+    required_theorems: &[&str],
+) -> Result<(String, usize, String, Vec<String>), PccElfError> {
+    use std::io::{BufRead as _, BufReader};
+    let raw_bytes = fs::read(export_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!("failed reading leanexport output: {e}"),
+        )
+    })?;
+    if raw_bytes.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            "leanexport produced an empty file",
+        ));
+    }
+    let exported_bytes = raw_bytes.len();
+    let export_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
+    let mut names: BTreeMap<u64, String> = BTreeMap::from([(0u64, String::new())]);
+    let mut found_theorems: BTreeSet<String> = BTreeSet::new();
+    let mut axioms: BTreeSet<String> = BTreeSet::new();
+    let mut format_version: Option<String> = None;
+
+    for (line_idx, line_res) in BufReader::new(raw_bytes.as_slice()).lines().enumerate() {
+        let line = line_res.map_err(|e| {
+            PccElfError::new(
+                "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                format!("NDJSON read error line {}: {e}", line_idx + 1),
+            )
+        })?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                format!("malformed NDJSON line {}: {e}", line_idx + 1),
+            )
+        })?;
+        if let Some(ver) = item
+            .get("meta")
+            .and_then(|m| m.get("format"))
+            .and_then(|f| f.get("version"))
+            .and_then(|v| v.as_str())
+        {
+            format_version = Some(ver.to_string());
+        }
+        if let Some(index) = item.get("in").and_then(|v| v.as_u64()) {
+            if let Some(part) = item.get("str").or_else(|| item.get("num")) {
+                if let Some(pre_id) = part.get("pre").and_then(|v| v.as_u64()) {
+                    if let Some(prefix) = names.get(&pre_id) {
+                        if let Some(tail) = part
+                            .get("str")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                            .or_else(|| {
+                                part.get("i").and_then(|v| v.as_u64()).map(|n| n.to_string())
+                            })
+                        {
+                            let full = if prefix.is_empty() {
+                                tail
+                            } else {
+                                format!("{prefix}.{tail}")
+                            };
+                            names.insert(index, full);
+                        }
+                    }
+                }
+            }
+        }
+        for kind in ["axiom", "thm"] {
+            if let Some(id) = item
+                .get(kind)
+                .and_then(|o| o.get("name"))
+                .and_then(|v| v.as_u64())
+            {
+                if let Some(name) = names.get(&id) {
+                    if kind == "axiom" {
+                        axioms.insert(name.clone());
+                    } else {
+                        found_theorems.insert(name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let format_version = format_version.ok_or_else(|| {
+        PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            "leanexport NDJSON missing meta.format.version",
+        )
+    })?;
+    for &req in required_theorems {
+        if !found_theorems.contains(req) {
+            return Err(PccElfError::new(
+                "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                format!("export closure omits required theorem `{req}`"),
+            ));
+        }
+    }
+    let forbidden: Vec<String> = axioms
+        .iter()
+        .filter(|a| !is_pure_kernel_axiom(a))
+        .cloned()
+        .collect();
+    if !forbidden.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_FORBIDDEN_AXIOM",
+            format!(
+                "export closure declares forbidden axiom(s): [{}]",
+                forbidden.join(", ")
+            ),
+        ));
+    }
+    let ordered: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
+        .iter()
+        .filter(|a| axioms.contains(**a))
+        .map(|a| (*a).to_string())
+        .collect();
+    Ok((format_version, exported_bytes, export_blake3, ordered))
+}
+
+/// Validate `leanchecker-paranoid --fresh --verbose <mod_name>` stdout/stderr sentinel and
+/// zero diagnostic error tokens (Invariant #6).
+pub fn validate_leanchecker_paranoid_output(
+    mod_name: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(), String> {
+    let expected_sentinel = format!("replaying {mod_name} with --fresh");
+    if !stdout.contains(&expected_sentinel) {
+        return Err(format!(
+            "missing expected leanchecker-paranoid sentinel `{expected_sentinel}`"
+        ));
+    }
+    let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    for forbidden in [
+        "error:",
+        "unknown module",
+        "unknown constant",
+        "unknown declaration",
+        "panic",
+    ] {
+        if combined_lower.contains(forbidden) {
+            return Err(format!(
+                "leanchecker-paranoid output contained unexpected diagnostic `{forbidden}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct SharedDualKernelParams<'a> {
+    pub lean_bin: &'a Path,
+    pub olean_paths: &'a [&'a Path],
+    pub mod_name: &'a str,
+    pub required_theorems: &'a [&'a str],
+    pub sandbox: &'a LeanSandbox,
+    pub timeout_ms: u64,
+    pub paranoid_timeout_ms: u64,
+    pub run_paranoid: bool,
+    pub leanexport_max_bytes: Option<usize>,
+    pub trust: &'a LeanTrustOptions,
+}
+
+pub(crate) struct SharedDualKernelOutput {
+    pub nanoda_ms: u64,
+    pub nanoda_declarations_checked: usize,
+    pub nanoda_stack_size_bytes: u64,
+    pub leanchecker_paranoid_passed: bool,
+    pub leanchecker_paranoid_ms: u64,
+    pub leanchecker_paranoid_sha256: String,
+    pub leanexport_ms: u64,
+    pub exported_bytes: usize,
+    pub export_blake3: String,
+    pub export_format_version: String,
+    pub axioms: Vec<String>,
+    pub leanexport_sha256: String,
+    pub nanoda_sha256: String,
+}
+
+/// Canonical shared dual-kernel independent re-checker (`leanexport` + strict 8 MiB `nanoda_bin` +
+/// optional `leanchecker-paranoid --fresh --verbose`) used by `pcc_leaf`, `pcc_linked`,
+/// `pcc_store_world`, and `pcc_store_world_regalloc`.
+pub(crate) fn run_shared_dual_kernel_recheck(
+    params: &SharedDualKernelParams<'_>,
+) -> Result<SharedDualKernelOutput, PccElfError> {
+    const STRICT_NANODA_STACK_BYTES: u64 = 8_388_608;
+    let SharedDualKernelParams {
+        lean_bin,
+        olean_paths,
+        mod_name,
+        required_theorems,
+        sandbox,
+        timeout_ms,
+        paranoid_timeout_ms,
+        run_paranoid,
+        leanexport_max_bytes,
+        trust,
+    } = *params;
+    let ind_tools = resolve_and_verify_independent_kernel_tools(lean_bin, trust)?;
+    let export_path = sandbox.root.join(format!("{mod_name}.export.ndjson"));
+
+    let mut exp_cmd = Command::new(&ind_tools.leanexport_bin);
+    exp_cmd.arg(mod_name).arg("--");
+    for &req in required_theorems {
+        exp_cmd.arg(req);
+    }
+    apply_scrubbed_lean_env_with_paths(
+        &mut exp_cmd,
+        lean_bin,
+        &sandbox.cwd,
+        &sandbox.home,
+        &sandbox.tmp,
+        olean_paths,
+    );
+    let exp_out = run_command_with_timeout_capped(
+        exp_cmd,
+        timeout_ms,
+        "leanexport",
+        leanexport_max_bytes,
+    )?;
+    if !exp_out.success || exp_out.exit_code != Some(0) {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!("leanexport failed (exit {:?})", exp_out.exit_code),
+        )
+        .with_lean_details(
+            exp_out.elapsed_ms,
+            Vec::new(),
+            Some(format!("{}\n{}", exp_out.stdout, exp_out.stderr)),
+        ));
+    }
+    fs::write(&export_path, exp_out.stdout.as_bytes()).map_err(|e| {
+        PccElfError::new("E_PCC_TEMP_IO", format!("failed writing export file: {e}"))
+    })?;
+
+    let (format_version, exported_bytes, export_blake3, axioms) =
+        inspect_pure_export_closure(&export_path, required_theorems)?;
+
+    let cfg_path = sandbox.root.join("nanoda_8mb.json");
+    let cfg = serde_json::json!({
+        "export_file_path": export_path.display().to_string(),
+        "use_stdin": false,
+        "num_threads": 1,
+        "stack_size_bytes": STRICT_NANODA_STACK_BYTES,
+        "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+        "unpermitted_axiom_hard_error": true,
+        "unsafe_permit_all_axioms": false,
+        "nat_extension": true,
+        "string_extension": true,
+        "print_success_message": true,
+        "pp_to_stdout": true
+    });
+    fs::write(
+        &cfg_path,
+        serde_json::to_vec_pretty(&cfg).unwrap_or_default(),
+    )
+    .map_err(|e| PccElfError::new("E_PCC_TEMP_IO", format!("failed writing nanoda cfg: {e}")))?;
+
+    let mut nan_cmd = Command::new(&ind_tools.nanoda_bin);
+    nan_cmd.arg(&cfg_path);
+    apply_scrubbed_lean_env_with_paths(
+        &mut nan_cmd,
+        lean_bin,
+        &sandbox.cwd,
+        &sandbox.home,
+        &sandbox.tmp,
+        &[],
+    );
+    let nan_out = run_command_with_timeout(nan_cmd, timeout_ms, "nanoda_bin (8 MiB stack)")?;
+    if !nan_out.success || nan_out.exit_code != Some(0) {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            format!(
+                "nanoda_bin (8 MiB stack) rejected export (exit {:?})",
+                nan_out.exit_code
+            ),
+        )
+        .with_lean_details(
+            nan_out.elapsed_ms,
+            Vec::new(),
+            Some(format!("{}\n{}", nan_out.stdout, nan_out.stderr)),
+        ));
+    }
+    let Some(checked) = parse_nanoda_checked_count(&nan_out.stdout) else {
+        return Err(PccElfError::new(
+            "E_PCC_INDEPENDENT_KERNEL_FAILED",
+            "nanoda_bin exited 0 without `Checked N declarations with no errors` sentinel",
+        )
+        .with_lean_details(
+            nan_out.elapsed_ms,
+            Vec::new(),
+            Some(format!("{}\n{}", nan_out.stdout, nan_out.stderr)),
+        ));
+    };
+
+    let (leanchecker_paranoid_passed, leanchecker_paranoid_ms) = if run_paranoid {
+        let mut lc_cmd = Command::new(&ind_tools.leanchecker_paranoid_bin);
+        lc_cmd.args(["--fresh", "--verbose", mod_name]);
+        apply_scrubbed_lean_env_with_paths(
+            &mut lc_cmd,
+            lean_bin,
+            &sandbox.cwd,
+            &sandbox.home,
+            &sandbox.tmp,
+            olean_paths,
+        );
+        let lc_out = run_command_with_timeout(
+            lc_cmd,
+            paranoid_timeout_ms,
+            "leanchecker-paranoid --fresh",
+        )?;
+        if !lc_out.success || lc_out.exit_code != Some(0) {
+            return Err(PccElfError::new(
+                "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                format!(
+                    "leanchecker-paranoid --fresh rejected `{mod_name}` (exit {:?})",
+                    lc_out.exit_code
+                ),
+            )
+            .with_lean_details(
+                lc_out.elapsed_ms,
+                Vec::new(),
+                Some(format!("{}\n{}", lc_out.stdout, lc_out.stderr)),
+            ));
+        }
+        if let Err(reason) =
+            validate_leanchecker_paranoid_output(mod_name, &lc_out.stdout, &lc_out.stderr)
+        {
+            return Err(PccElfError::new(
+                "E_PCC_INDEPENDENT_KERNEL_FAILED",
+                format!(
+                    "leanchecker-paranoid --fresh sentinel/diagnostic check failed for `{mod_name}`: {reason}"
+                ),
+            )
+            .with_lean_details(
+                lc_out.elapsed_ms,
+                Vec::new(),
+                Some(format!("{}\n{}", lc_out.stdout, lc_out.stderr)),
+            ));
+        }
+        (true, lc_out.elapsed_ms)
+    } else {
+        (false, 0)
+    };
+
+    Ok(SharedDualKernelOutput {
+        nanoda_ms: nan_out.elapsed_ms,
+        nanoda_declarations_checked: checked,
+        nanoda_stack_size_bytes: STRICT_NANODA_STACK_BYTES,
+        leanchecker_paranoid_passed,
+        leanchecker_paranoid_ms,
+        leanchecker_paranoid_sha256: ind_tools.leanchecker_paranoid_sha256,
+        leanexport_ms: exp_out.elapsed_ms,
+        exported_bytes,
+        export_blake3,
+        export_format_version: format_version,
+        axioms,
+        leanexport_sha256: ind_tools.leanexport_sha256,
+        nanoda_sha256: ind_tools.nanoda_sha256,
+    })
+}
+
+// ============================================================================
+// Shared Zero-TOCTOU Base-`.olean` Closure Compilation, Manifest & Staging
+// ============================================================================
+
+/// Cryptographic sidecar manifest (`base-oleans-manifest.json`) authenticating every base
+/// semantics `.olean` in a cache directory against `semantics_blake3` and `lean_binary_sha256`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseOleansManifest {
+    pub schema: String,
+    pub semantics_blake3: String,
+    pub lean_binary_sha256: String,
+    pub modules: BTreeMap<String, String>,
+    pub manifest_blake3: String,
+}
+
+/// Parameterization for a base Lean semantics `.olean` closure (`pcc_linked`, `pcc_store_world`).
+#[derive(Clone, Copy, Debug)]
+pub struct BaseOleanClosureSpec<'a> {
+    pub manifest_filename: &'a str,
+    pub manifest_schema: &'a str,
+    pub manifest_domain: &'a str,
+    pub cache_prefix: &'a str,
+    pub modules: &'a [&'a str],
+    pub build_timeout_ms: u64,
+}
+
+/// Compute canonical domain-separated BLAKE3 over `BaseOleansManifest` fields.
+pub fn compute_base_oleans_manifest_blake3_for(
+    schema: &str,
+    domain: &str,
+    semantics_blake3: &str,
+    lean_binary_sha256: &str,
+    modules: &BTreeMap<String, String>,
+) -> String {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(schema.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(semantics_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(lean_binary_sha256.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(modules.len() as u64).to_le_bytes());
+    for (k, v) in modules {
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(v.as_bytes());
+        buf.push(0);
+    }
+    blake3_domain(domain, &buf)
+}
+
+/// Verify compiled-in semantics closure pin (and optional `--expected-source-closure`).
+/// Fails closed with `E_PCC_SEMANTICS_PIN_MISMATCH` unless `trust.allow_unpinned_semantics`.
+pub fn verify_semantics_closure_pin(
+    label: &str,
+    pin_name: &str,
+    semantics_blake3: &str,
+    compiled_in_pin: &str,
+    trust: &LeanTrustOptions,
+) -> Result<bool, PccElfError> {
+    if let Some(ref explicit) = trust.expected_source_closure {
+        let norm = explicit.trim().to_ascii_lowercase();
+        if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PccElfError::new(
+                "E_PCC_SEMANTICS_PIN_MISMATCH",
+                format!(
+                    "invalid --expected-source-closure digest `{explicit}` (expected 64 hex chars)"
+                ),
+            ));
+        }
+        if semantics_blake3 != norm {
+            return Err(PccElfError::new(
+                "E_PCC_SEMANTICS_PIN_MISMATCH",
+                format!(
+                    "{label} semantics_blake3 ({semantics_blake3}) disagrees with --expected-source-closure ({norm})"
+                ),
+            ));
+        }
+    }
+    let matches_pin = semantics_blake3 == compiled_in_pin;
+    if !matches_pin && !trust.allow_unpinned_semantics {
+        return Err(PccElfError::new(
+            "E_PCC_SEMANTICS_PIN_MISMATCH",
+            format!(
+                "{label} semantics_blake3 ({semantics_blake3}) disagrees with compiled-in {pin_name} ({compiled_in_pin}); pass --allow-unpinned-semantics only for unpinned-dev runs"
+            ),
+        ));
+    }
+    Ok(matches_pin)
+}
+
+/// Enforce optional `--require-pinned-oleans` / `--expected-olean-blake3` expectations on a
+/// single module hash fail-closed with `E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED`.
+pub fn check_pinned_olean_expectations(
+    mod_name: &str,
+    actual_hash: &str,
+    trust: &LeanTrustOptions,
+) -> Result<(), PccElfError> {
+    let has_pins = !trust.expected_olean_blake3.is_empty();
+    if trust.require_pinned_oleans && !has_pins {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+            "pinned .olean verification required (--require-pinned-oleans), but no --expected-olean-blake3 pins were supplied",
+        ));
+    }
+    if has_pins {
+        let Some(expected_hash) = trust.expected_olean_blake3.get(mod_name) else {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+                format!("expected_olean_blake3 pin table missing module `{mod_name}`"),
+            ));
+        };
+        if actual_hash != expected_hash {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+                format!(
+                    "module `{mod_name}.olean` BLAKE3 ({actual_hash}) disagrees with pinned expected BLAKE3 ({expected_hash})"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Materialize exact in-memory `sources` for `modules` into private `snapshot_dir` (`0o400` files
+/// inside `0o500` dir) for zero-TOCTOU cold Lean compilation.
+pub fn materialize_readonly_source_snapshot(
+    modules: &[&str],
+    sources: &BTreeMap<String, Vec<u8>>,
+    snapshot_dir: &Path,
+) -> Result<(), PccElfError> {
+    set_mode_checked(snapshot_dir, 0o700)?;
+    for &mod_name in modules {
+        let bytes = sources.get(mod_name).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_PROOF_LIB_MISSING",
+                format!("in-memory source snapshot missing `{mod_name}`"),
+            )
+        })?;
+        let dst = snapshot_dir.join(format!("{mod_name}.lean"));
+        fs::write(&dst, bytes).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed writing pinned source snapshot {}: {e}", dst.display()),
+            )
+        })?;
+        set_mode_checked(&dst, 0o400)?;
+    }
+    set_mode_checked(snapshot_dir, 0o500)?;
+    Ok(())
+}
+
+/// Stage ONLY already-verified in-memory `VerifiedOleanBytes` for `modules` into private
+/// `staged_base_dir` (`0o400` files, optionally locking `staged_base_dir` to `0o500`).
+pub fn stage_verified_oleans_into_dir(
+    modules: &[&str],
+    verified_oleans: &BTreeMap<String, VerifiedOleanBytes>,
+    staged_base_dir: &Path,
+    lock_dir: bool,
+) -> Result<(), PccElfError> {
+    set_mode_checked(staged_base_dir, 0o700)?;
+    for &mod_name in modules {
+        let verified = verified_oleans.get(mod_name).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("verified base `.olean` map missing module `{mod_name}`"),
+            )
+        })?;
+        let staged_path = staged_base_dir.join(format!("{mod_name}.olean"));
+        fs::write(&staged_path, verified.as_bytes()).map_err(|e| {
+            PccElfError::new(
+                "E_PCC_TEMP_IO",
+                format!("failed staging `{mod_name}.olean`: {e}"),
+            )
+        })?;
+        set_mode_checked(&staged_path, 0o400)?;
+    }
+    if lock_dir {
+        set_mode_checked(staged_base_dir, 0o500)?;
+    }
+    Ok(())
+}
+
+/// Read one regular non-symlink `.olean` file from `olean_dir`, authenticate its raw bytes
+/// against `recorded_hash` into `VerifiedOleanBytes`, and enforce external `trust` pins.
+pub fn read_regular_olean_authenticated(
+    olean_dir: &Path,
+    mod_name: &str,
+    recorded_hash: &str,
+    trust: &LeanTrustOptions,
+) -> Result<VerifiedOleanBytes, PccElfError> {
+    let olean_path = olean_dir.join(format!("{mod_name}.olean"));
+    let meta = fs::symlink_metadata(&olean_path).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("base `.olean` cache missing `{mod_name}.olean` listed in manifest"),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "base `.olean` {} must be a regular non-symlink file",
+                olean_path.display()
+            ),
+        ));
+    }
+    let bytes = fs::read(&olean_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("failed reading `{}`: {e}", olean_path.display()),
+        )
+    })?;
+    let verified = VerifiedOleanBytes::from_authenticated_bytes(
+        bytes,
+        recorded_hash,
+        "E_PCC_OLEAN_CACHE_TAMPERED",
+        &format!("tampered base `.olean` `{mod_name}.olean`"),
+    )?;
+    check_pinned_olean_expectations(mod_name, verified.blake3(), trust)?;
+    Ok(verified)
+}
+
+/// Parameters for `compile_and_publish_base_module_in_sandbox`.
+pub struct CompileBaseModuleParams<'a> {
+    pub mod_name: &'a str,
+    pub lean_bin: &'a Path,
+    pub sandbox: &'a LeanSandbox,
+    pub olean_dir: &'a Path,
+    pub timeout_ms: u64,
+    pub trust: &'a LeanTrustOptions,
+    pub enforce_pinned_table: bool,
+}
+
+/// Compile one base semantics `.lean` module strictly inside private `sandbox.build_stage` from
+/// `sandbox.src_snapshot`, authenticate into `VerifiedOleanBytes`, check optional external pins,
+/// lock `0o400` in `sandbox.build_stage`, and atomically publish a copy to `olean_dir`.
+pub fn compile_and_publish_base_module_in_sandbox(
+    params: &CompileBaseModuleParams<'_>,
+) -> Result<VerifiedOleanBytes, PccElfError> {
+    let CompileBaseModuleParams {
+        mod_name,
+        lean_bin,
+        sandbox,
+        olean_dir,
+        timeout_ms,
+        trust,
+        enforce_pinned_table,
+    } = *params;
+    let src_path = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
+    let olean_path = olean_dir.join(format!("{mod_name}.olean"));
+    let build_stage_olean = sandbox.build_stage.join(format!("{mod_name}.olean"));
+    let private_tmp_olean = sandbox.build_stage.join(format!(
+        ".{mod_name}.olean.compile.{}.{}",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut cmd = Command::new(lean_bin);
+    cmd.arg("-R")
+        .arg(&sandbox.src_snapshot)
+        .arg("-o")
+        .arg(&private_tmp_olean)
+        .arg(&src_path);
+    apply_scrubbed_lean_env_with_paths(
+        &mut cmd,
+        lean_bin,
+        &sandbox.cwd,
+        &sandbox.home,
+        &sandbox.tmp,
+        &[sandbox.build_stage.as_path()],
+    );
+    let out = run_command_with_timeout_capped(
+        cmd,
+        timeout_ms,
+        &format!("lean -o {mod_name}.olean"),
+        None,
+    )?;
+    if !out.success || out.exit_code != Some(0) {
+        let _ = fs::remove_file(&private_tmp_olean);
+        return Err(PccElfError::new(
+            "E_PCC_PROOF_LIB_BUILD_FAILED",
+            format!(
+                "failed compiling `{mod_name}.lean` into private sandbox build_stage (exit {:?})",
+                out.exit_code
+            ),
+        )
+        .with_lean_details(
+            out.elapsed_ms,
+            Vec::new(),
+            Some(format!("{}\n{}", out.stdout, out.stderr)),
+        ));
+    }
+    let verified = VerifiedOleanBytes::from_private_sandbox_build(&private_tmp_olean)?;
+    if let Some(expected_hash) = trust
+        .expected_olean_blake3
+        .get(mod_name)
+        .or_else(|| trust.expected_olean_blake3.get(&format!("{mod_name}.olean")))
+    {
+        if !verified.blake3().eq_ignore_ascii_case(expected_hash.trim()) {
+            let _ = fs::remove_file(&private_tmp_olean);
+            return Err(PccElfError::new(
+                "E_RELEASE_BASE_TAMPERED",
+                format!(
+                    "cold-built module `{mod_name}.olean` BLAKE3 ({}) disagrees with pinned expected BLAKE3 ({})",
+                    verified.blake3(),
+                    expected_hash.trim()
+                ),
+            ));
+        }
+    }
+    if enforce_pinned_table {
+        if let Err(err) = check_pinned_olean_expectations(mod_name, verified.blake3(), trust) {
+            let _ = fs::remove_file(&private_tmp_olean);
+            return Err(err);
+        }
+    }
+    fs::rename(&private_tmp_olean, &build_stage_olean).map_err(|e| {
+        let _ = fs::remove_file(&private_tmp_olean);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed staging compiled dependency `{mod_name}.olean`: {e}"),
+        )
+    })?;
+    set_mode_checked(&build_stage_olean, 0o400)?;
+    let pub_tmp = crate::pcc_store_world::write_unique_exclusive_tmp(
+        olean_dir,
+        &format!("{mod_name}.olean"),
+        verified.as_bytes(),
+    )?;
+    fs::rename(&pub_tmp, &olean_path).map_err(|e| {
+        let _ = fs::remove_file(&pub_tmp);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed moving `{mod_name}.olean` into cache: {e}"),
+        )
+    })?;
+    Ok(verified)
+}
+
+/// Verify `base-oleans-manifest.json` and read EVERY base `.olean` in `spec.modules` ONCE into
+/// `VerifiedOleanBytes` fail-closed.
+pub fn verify_and_read_shared_base_oleans_manifest(
+    spec: &BaseOleanClosureSpec<'_>,
+    olean_dir: &Path,
+    expected_semantics_blake3: &str,
+    expected_lean_binary_sha256: &str,
+    trust: &LeanTrustOptions,
+) -> Result<(BaseOleansManifest, BTreeMap<String, VerifiedOleanBytes>), PccElfError> {
+    let manifest_path = olean_dir.join(spec.manifest_filename);
+    let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "missing cryptographic base `.olean` manifest {} (refusing bare/unmanifested `.olean` files)",
+                manifest_path.display()
+            ),
+        )
+    })?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "base `.olean` manifest {} must be a regular non-symlink file",
+                manifest_path.display()
+            ),
+        ));
+    }
+    let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("failed reading base `.olean` manifest {}: {e}", manifest_path.display()),
+        )
+    })?;
+    let manifest: BaseOleansManifest = serde_json::from_str(&raw).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("malformed base `.olean` manifest {}: {e}", manifest_path.display()),
+        )
+    })?;
+    let expected_manifest_hash = compute_base_oleans_manifest_blake3_for(
+        spec.manifest_schema,
+        spec.manifest_domain,
+        &manifest.semantics_blake3,
+        &manifest.lean_binary_sha256,
+        &manifest.modules,
+    );
+    if manifest.schema != spec.manifest_schema
+        || manifest.semantics_blake3 != expected_semantics_blake3
+        || manifest.lean_binary_sha256 != expected_lean_binary_sha256
+        || manifest.manifest_blake3 != expected_manifest_hash
+        || manifest.modules.len() != spec.modules.len()
+    {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!(
+                "base `.olean` manifest at {} failed semantics_blake3/lean_binary_sha256/integrity check (expected semantics={}, manifest semantics={})",
+                manifest_path.display(),
+                expected_semantics_blake3,
+                manifest.semantics_blake3
+            ),
+        ));
+    }
+    let mut verified_map: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
+    for &mod_name in spec.modules {
+        let Some(recorded_hash) = manifest.modules.get(mod_name) else {
+            return Err(PccElfError::new(
+                "E_PCC_OLEAN_CACHE_TAMPERED",
+                format!("base `.olean` manifest missing module `{mod_name}`"),
+            ));
+        };
+        let verified = read_regular_olean_authenticated(olean_dir, mod_name, recorded_hash, trust)?;
+        verified_map.insert(mod_name.to_string(), verified);
+    }
+    Ok((manifest, verified_map))
+}
+
+/// Parameters for `ensure_shared_base_closure_oleans`.
+pub struct EnsureBaseClosureOleansParams<'a> {
+    pub spec: &'a BaseOleanClosureSpec<'a>,
+    pub source_snapshot: &'a BTreeMap<String, Vec<u8>>,
+    pub lean_bin: &'a Path,
+    pub lean_binary_sha256: &'a str,
+    pub semantics_blake3: &'a str,
+    pub explicit_olean_dir: Option<&'a Path>,
+    pub is_registering: bool,
+    pub sandbox: &'a LeanSandbox,
+    pub trust: &'a LeanTrustOptions,
+}
+
+/// Shared warm-authentication / cold-sandbox-build driver for `pcc_linked` and `pcc_store_world`
+/// base `.olean` closures.
+pub fn ensure_shared_base_closure_oleans(
+    params: &EnsureBaseClosureOleansParams<'_>,
+) -> Result<(BTreeMap<String, VerifiedOleanBytes>, bool), PccElfError> {
+    let EnsureBaseClosureOleansParams {
+        spec,
+        source_snapshot,
+        lean_bin,
+        lean_binary_sha256,
+        semantics_blake3,
+        explicit_olean_dir,
+        is_registering,
+        sandbox,
+        trust,
+    } = *params;
+    let olean_dir = match explicit_olean_dir {
+        Some(p) => {
+            fs::create_dir_all(p).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed creating olean dir {}: {e}", p.display()),
+                )
+            })?;
+            fs::canonicalize(p).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed canonicalizing olean dir {}: {e}", p.display()),
+                )
+            })?
+        }
+        None => {
+            let root = resolve_private_olean_cache_root()?;
+            let lean_tag = &lean_binary_sha256[..lean_binary_sha256.len().min(12)];
+            let dir = root.join(format!("{}_{}_{lean_tag}", spec.cache_prefix, &semantics_blake3[..16]));
+            fs::create_dir_all(&dir).map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_TEMP_IO",
+                    format!("failed creating private olean cache dir {}: {e}", dir.display()),
+                )
+            })?;
+            set_mode_checked(&dir, 0o700)?;
+            fs::canonicalize(&dir).unwrap_or(dir)
+        }
+    };
+
+    let manifest_path = olean_dir.join(spec.manifest_filename);
+    let has_any_existing_olean = spec
+        .modules
+        .iter()
+        .any(|m| fs::symlink_metadata(olean_dir.join(format!("{m}.olean"))).is_ok());
+    let has_warm_cache = fs::symlink_metadata(&manifest_path).is_ok() || has_any_existing_olean;
+    let has_external_base_pins =
+        trust.require_pinned_oleans && !trust.expected_olean_blake3.is_empty();
+
+    if trust.require_pinned_oleans && trust.expected_olean_blake3.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
+            "pinned .olean verification required (--require-pinned-oleans), but no --expected-olean-blake3 pins were supplied",
+        ));
+    }
+
+    if has_warm_cache {
+        if has_external_base_pins {
+            let (_manifest, verified_map) = verify_and_read_shared_base_oleans_manifest(
+                spec,
+                &olean_dir,
+                semantics_blake3,
+                lean_binary_sha256,
+                trust,
+            )?;
+            return Ok((verified_map, true));
+        }
+        if is_registering {
+            if explicit_olean_dir.is_some() {
+                return Err(PccElfError::new(
+                    "E_PCC_REGISTER_UNPINNED_BASE_CACHE",
+                    format!(
+                        "--register-store refuses unpinned warm --olean-dir `{}`; pass an empty --olean-dir for a clean cold build or supply --require-pinned-oleans with explicit --expected-olean-blake3 pins",
+                        olean_dir.display()
+                    ),
+                ));
+            }
+        } else if explicit_olean_dir.is_some() {
+            if !trust.allow_unpinned_base_cache {
+                return Err(PccElfError::new(
+                    "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN",
+                    format!(
+                        "refusing unpinned warm --olean-dir `{}` pre-elaboration; pass an empty --olean-dir for a clean cold build, supply --require-pinned-oleans --expected-olean-blake3 <MOD=HEX,...>, or pass --allow-unpinned-base-cache for downgraded unpinned-dev diagnostics",
+                        olean_dir.display()
+                    ),
+                ));
+            }
+            let (_manifest, verified_map) = verify_and_read_shared_base_oleans_manifest(
+                spec,
+                &olean_dir,
+                semantics_blake3,
+                lean_binary_sha256,
+                trust,
+            )?;
+            return Ok((verified_map, false));
+        } else if trust.allow_unpinned_base_cache {
+            let (_manifest, verified_map) = verify_and_read_shared_base_oleans_manifest(
+                spec,
+                &olean_dir,
+                semantics_blake3,
+                lean_binary_sha256,
+                trust,
+            )?;
+            return Ok((verified_map, false));
+        }
+    }
+
+    materialize_readonly_source_snapshot(spec.modules, source_snapshot, &sandbox.src_snapshot)?;
+    let mut modules: BTreeMap<String, String> = BTreeMap::new();
+    let mut verified_map: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
+    for &mod_name in spec.modules {
+        let verified = compile_and_publish_base_module_in_sandbox(&CompileBaseModuleParams {
+            mod_name,
+            lean_bin,
+            sandbox,
+            olean_dir: &olean_dir,
+            timeout_ms: spec.build_timeout_ms,
+            trust,
+            enforce_pinned_table: true,
+        })?;
+        modules.insert(mod_name.to_string(), verified.blake3().to_string());
+        verified_map.insert(mod_name.to_string(), verified);
+    }
+
+    let manifest_blake3 = compute_base_oleans_manifest_blake3_for(
+        spec.manifest_schema,
+        spec.manifest_domain,
+        semantics_blake3,
+        lean_binary_sha256,
+        &modules,
+    );
+    let manifest = BaseOleansManifest {
+        schema: spec.manifest_schema.to_string(),
+        semantics_blake3: semantics_blake3.to_string(),
+        lean_binary_sha256: lean_binary_sha256.to_string(),
+        modules,
+        manifest_blake3,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed serializing base olean manifest: {e}"),
+        )
+    })?;
+    let manifest_payload = format!("{manifest_json}\n");
+    let tmp_manifest = crate::pcc_store_world::write_unique_exclusive_tmp(
+        &olean_dir,
+        spec.manifest_filename,
+        manifest_payload.as_bytes(),
+    )?;
+    fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_manifest);
+        PccElfError::new(
+            "E_PCC_TEMP_IO",
+            format!("failed renaming base olean manifest into place: {e}"),
+        )
+    })?;
+    Ok((verified_map, true))
 }
 
 // ============================================================================
@@ -7315,73 +7646,6 @@ pub fn build_mem_tcb_disclosure(
     }
 }
 
-/// Cryptographic manifest pinning every cached `.olean` file inside a private `0700` directory.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct OleanCacheManifest {
-    pub schema: String,
-    pub lean_version: String,
-    #[serde(default)]
-    pub lean_binary_sha256: String,
-    pub source_blake3_closure: String,
-    pub module_olean_blake3: BTreeMap<String, String>,
-}
-
-/// Verified `.olean` bundle handle; holds in-memory `VerifiedOleanBytes` (ZERO re-read from
-/// external cache directories!) and stages ONLY explicitly enumerated modules into a private
-/// `0o500` `staged_base/` directory for Lean / `leanchecker-paranoid` / `leanexport` imports.
-#[derive(Debug)]
-pub struct AuthenticatedOleanDir {
-    pub path: PathBuf,
-    pub cache_mode: &'static str,
-    pub module_olean_blake3: BTreeMap<String, String>,
-    pub verified_oleans: BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes>,
-    pub manifest_pinned: bool,
-    /// `true` iff every base `.olean` was either cold-compiled directly from the pinned
-    /// in-memory `src_snapshot/` OR authenticated on warm hit against complete explicit
-    /// per-module `--require-pinned-oleans --expected-olean-blake3` digests.
-    pub base_oleans_authenticated: bool,
-    ephemeral_cleanup: Option<PathBuf>,
-}
-
-impl AuthenticatedOleanDir {
-    /// Stage ONLY the explicitly enumerated `ordered_modules` from in-memory `VerifiedOleanBytes`
-    /// into a private `0o500` directory (`0o400` files) — NEVER placing raw cache directories on
-    /// `LEAN_PATH` and NEVER re-reading external `.olean` files from disk!
-    pub fn stage_into_private_dir(
-        &self,
-        ordered_modules: &[&str],
-        staged_base_dir: &Path,
-    ) -> Result<(), PccElfError> {
-        set_mode_checked(staged_base_dir, 0o700)?;
-        for &mod_name in ordered_modules {
-            let verified = self.verified_oleans.get(mod_name).ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_OLEAN_CACHE_TAMPERED",
-                    format!("verified `.olean` bundle missing required module `{mod_name}`"),
-                )
-            })?;
-            let staged_path = staged_base_dir.join(format!("{mod_name}.olean"));
-            fs::write(&staged_path, verified.as_bytes()).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!("failed staging verified `{mod_name}.olean`: {e}"),
-                )
-            })?;
-            set_mode_checked(&staged_path, 0o400)?;
-        }
-        set_mode_checked(staged_base_dir, 0o500)?;
-        Ok(())
-    }
-}
-
-impl Drop for AuthenticatedOleanDir {
-    fn drop(&mut self) {
-        if let Some(dir) = &self.ephemeral_cleanup {
-            let _ = set_mode_checked(dir, 0o700);
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
-}
 
 /// Returns the current process effective UID using pure safe Rust (`#![forbid(unsafe_code)]`).
 #[cfg(unix)]
@@ -7443,7 +7707,7 @@ pub fn generate_audit_nonce_hex() -> Result<String, PccElfError> {
 ///
 /// Fails closed if `dir` already exists (directory, file, or symlink) or if `0o700` permissions
 /// cannot be enforced via `set_mode_checked`.
-pub(crate) fn create_exclusive_private_sandbox_dir(dir: &Path) -> Result<(), PccElfError> {
+pub fn create_exclusive_private_sandbox_dir(dir: &Path) -> Result<(), PccElfError> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
@@ -7476,7 +7740,7 @@ pub(crate) fn create_exclusive_private_sandbox_dir(dir: &Path) -> Result<(), Pcc
 /// Creates a brand-new exclusive private `0o700` sandbox root under `parent` using a unique
 /// `PID + nanos + atomic seq` nonce. Retries ONLY by generating a fresh unique name on collision;
 /// NEVER reuses an existing directory or symlink.
-pub(crate) fn create_unique_private_sandbox_root(
+pub fn create_unique_private_sandbox_root(
     parent: &Path,
     prefix: &str,
 ) -> Result<PathBuf, PccElfError> {
@@ -7524,7 +7788,7 @@ pub(crate) fn create_unique_private_sandbox_root(
 /// races strictly for external cache roots; the caller MUST immediately verify ownership,
 /// non-symlink type, and `0o700` permissions via `verify_private_cache_dir`).
 /// NEVER use this for private build/consumer sandboxes!
-fn ensure_existing_cache_dir(dir: &Path) -> Result<(), PccElfError> {
+pub fn ensure_existing_cache_dir(dir: &Path) -> Result<(), PccElfError> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
@@ -7699,531 +7963,6 @@ pub fn resolve_private_olean_cache_root() -> Result<PathBuf, PccElfError> {
     Ok(root)
 }
 
-struct VerifyOleanEntryParams<'a> {
-    entry_dir: &'a Path,
-    expected_uid: u32,
-    expected_lean_version: &'a str,
-    expected_lean_binary_sha256: &'a str,
-    expected_source_closure: &'a str,
-    modules: &'a [(&'a str, PathBuf)],
-    expected_olean_blake3: &'a BTreeMap<String, String>,
-    require_pinned_oleans: bool,
-}
-
-/// Cryptographically authenticates every `.olean` in `entry_dir` against `manifest.json`
-/// (and optional external/compiled-in `expected_olean_blake3` pins) via BLAKE3 +
-/// `symlink_metadata` ownership/permission checks.
-///
-/// Fails closed with:
-/// - `E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED` when `expected_olean_blake3` is supplied (or
-///   `require_pinned_oleans` is set) and `manifest.json` omits or disagrees with a pinned
-///   `.olean` hash (defeating a same-UID attacker who co-edits BOTH `.olean` AND `manifest.json`!)
-/// - `E_PCC_OLEAN_CACHE_TAMPERED` on any file/manifest mismatch (never silently rebuilds!).
-#[allow(clippy::too_many_arguments)]
-pub fn verify_authenticated_olean_entry(
-    entry_dir: &Path,
-    expected_uid: u32,
-    expected_lean_version: &str,
-    expected_lean_binary_sha256: &str,
-    expected_source_closure: &str,
-    modules: &[(&str, PathBuf)],
-    expected_olean_blake3: &BTreeMap<String, String>,
-    require_pinned_oleans: bool,
-) -> Result<BTreeMap<String, String>, PccElfError> {
-    let verified = verify_authenticated_olean_entry_into_verified_bytes(&VerifyOleanEntryParams {
-        entry_dir,
-        expected_uid,
-        expected_lean_version,
-        expected_lean_binary_sha256,
-        expected_source_closure,
-        modules,
-        expected_olean_blake3,
-        require_pinned_oleans,
-    })?;
-    Ok(verified
-        .into_iter()
-        .map(|(m, v)| (m, v.blake3().to_string()))
-        .collect())
-}
-
-/// Same authentication as `verify_authenticated_olean_entry`, reading each `.olean` file ONCE
-/// into memory and wrapping its authenticated bytes in `VerifiedOleanBytes` (zero TOCTOU).
-fn verify_authenticated_olean_entry_into_verified_bytes(
-    params: &VerifyOleanEntryParams<'_>,
-) -> Result<BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes>, PccElfError> {
-    let VerifyOleanEntryParams {
-        entry_dir,
-        expected_uid,
-        expected_lean_version,
-        expected_lean_binary_sha256,
-        expected_source_closure,
-        modules,
-        expected_olean_blake3,
-        require_pinned_oleans,
-    } = *params;
-    verify_private_cache_dir(entry_dir, expected_uid)?;
-
-    if require_pinned_oleans && expected_olean_blake3.is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
-            "pinned .olean verification required, but no expected .olean BLAKE3 pins were supplied",
-        ));
-    }
-
-    let manifest_path = entry_dir.join("manifest.json");
-    if fs::symlink_metadata(&manifest_path).is_err() {
-        return Err(PccElfError::new(
-            "E_PCC_OLEAN_CACHE_TAMPERED",
-            format!(
-                "missing cryptographic `.olean` cache manifest at {}",
-                manifest_path.display()
-            ),
-        ));
-    }
-    verify_private_cache_file(&manifest_path, expected_uid)?;
-
-    let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_OLEAN_CACHE_TAMPERED",
-            format!(
-                "failed reading `.olean` cache manifest {}: {e}",
-                manifest_path.display()
-            ),
-        )
-    })?;
-    let manifest: OleanCacheManifest = serde_json::from_str(&manifest_raw).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_OLEAN_CACHE_TAMPERED",
-            format!(
-                "corrupt `.olean` cache manifest JSON at {}: {e}",
-                manifest_path.display()
-            ),
-        )
-    })?;
-
-    if manifest.schema != PCC_OLEAN_MANIFEST_SCHEMA
-        || manifest.lean_version != expected_lean_version
-        || manifest.lean_binary_sha256 != expected_lean_binary_sha256
-        || manifest.source_blake3_closure != expected_source_closure
-        || manifest.module_olean_blake3.len() != modules.len()
-    {
-        return Err(PccElfError::new(
-            "E_PCC_OLEAN_CACHE_TAMPERED",
-            format!(
-                "`.olean` cache manifest at {} failed metadata/version/binary/closure authentication",
-                manifest_path.display()
-            ),
-        ));
-    }
-
-    let has_pins = !expected_olean_blake3.is_empty();
-    let mut verified_map: BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes> = BTreeMap::new();
-
-    for (mod_name, _) in modules {
-        let Some(manifest_hash) = manifest.module_olean_blake3.get(*mod_name) else {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!(
-                    "`.olean` cache manifest missing BLAKE3 digest for module `{mod_name}`"
-                ),
-            ));
-        };
-        if has_pins {
-            let Some(pinned_hash) = expected_olean_blake3.get(*mod_name) else {
-                return Err(PccElfError::new(
-                    "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
-                    format!(
-                        "pinned `.olean` table missing expected BLAKE3 for module `{mod_name}`"
-                    ),
-                ));
-            };
-            if manifest_hash != pinned_hash {
-                return Err(PccElfError::new(
-                    "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
-                    format!(
-                        "`.olean` cache manifest digest for `{mod_name}` ({manifest_hash}) disagrees with pinned expected digest ({pinned_hash}); rejecting forged/unauthenticated manifest"
-                    ),
-                ));
-            }
-        }
-        let olean_path = entry_dir.join(format!("{mod_name}.olean"));
-        verify_private_cache_file(&olean_path, expected_uid)?;
-        let bytes = fs::read(&olean_path).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("failed reading cached `{mod_name}.olean`: {e}"),
-            )
-        })?;
-        let verified = crate::pcc_linked::VerifiedOleanBytes::from_authenticated_bytes(
-            bytes,
-            manifest_hash,
-            "E_PCC_OLEAN_CACHE_TAMPERED",
-            &format!("cached `{mod_name}.olean` BLAKE3 mismatch vs manifest"),
-        )?;
-        if let Some(pinned_hash) = expected_olean_blake3.get(*mod_name) {
-            if verified.blake3() != pinned_hash {
-                return Err(PccElfError::new(
-                    "E_PCC_OLEAN_CACHE_TAMPERED",
-                    format!(
-                        "cached `{mod_name}.olean` BLAKE3 mismatch vs pinned digest (pinned {pinned_hash}, got {})",
-                        verified.blake3()
-                    ),
-                ));
-            }
-        }
-        verified_map.insert((*mod_name).to_string(), verified);
-    }
-
-    Ok(verified_map)
-}
-
-/// Request parameters for `ensure_authenticated_oleans` (R14 P1 #1 zero-TOCTOU).
-pub struct EnsureOleansRequest<'a> {
-    pub cache_prefix: &'a str,
-    pub modules: &'a [(&'a str, PathBuf)],
-    /// In-memory `.lean` source bytes read ONCE by the caller (from which `source_blake3_closure`
-    /// was computed). Cold compilation materializes strictly from these bytes into a private
-    /// `0o500`/`0o400` `src_snapshot/` directory and NEVER re-opens external disk `.lean` paths.
-    pub module_sources: &'a BTreeMap<String, Vec<u8>>,
-    pub lean_bin: &'a Path,
-    pub lean_version: &'a str,
-    pub lean_binary_sha256: &'a str,
-    pub source_blake3_closure: &'a str,
-    pub expected_olean_blake3: &'a BTreeMap<String, String>,
-    pub require_pinned_oleans: bool,
-    pub allow_unpinned_base_cache: bool,
-    pub cold_verify: bool,
-    pub compile_timeout_ms: u64,
-}
-
-/// Compiles and cryptographically authenticates an ordered list of Lean modules using the
-/// zero-TOCTOU snapshot pattern (R14 P1 #1):
-/// - Materializes `module_sources` into a private `0o500`/`0o400` `src_snapshot/` dir and compiles
-///   strictly with `-R <src_snapshot>` inside private `sandbox.build_stage`.
-/// - Hashes cold-compiled `.olean` bytes into `VerifiedOleanBytes` BEFORE publishing copies to
-///   any external cache via `write_unique_exclusive_tmp` (`create_new(true)`).
-/// - On warm hit, requires complete explicit per-module `--require-pinned-oleans --expected-olean-blake3`
-///   pins to earn `base_oleans_authenticated = true`; unpinned warm reuse fails closed pre-elaboration
-///   (`E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN`) unless `allow_unpinned_base_cache` is passed (which
-///   sets `base_oleans_authenticated = false`, downgrading `trust_model` to `"unpinned-dev"`).
-pub fn ensure_authenticated_oleans(
-    req: &EnsureOleansRequest<'_>,
-) -> Result<AuthenticatedOleanDir, PccElfError> {
-    let EnsureOleansRequest {
-        cache_prefix,
-        modules,
-        module_sources,
-        lean_bin,
-        lean_version,
-        lean_binary_sha256,
-        source_blake3_closure,
-        expected_olean_blake3,
-        require_pinned_oleans,
-        allow_unpinned_base_cache,
-        cold_verify,
-        compile_timeout_ms,
-    } = *req;
-    for (mod_name, _) in modules {
-        if !module_sources.contains_key(*mod_name) {
-            return Err(PccElfError::new(
-                "E_PCC_PROOF_LIB_MISSING",
-                format!("in-memory source snapshot missing required module `{mod_name}`"),
-            ));
-        }
-    }
-    if module_sources.len() != modules.len() {
-        return Err(PccElfError::new(
-            "E_PCC_SOURCE_CLOSURE_MISMATCH",
-            format!(
-                "in-memory source snapshot has {} modules, expected {} enumerated modules",
-                module_sources.len(),
-                modules.len()
-            ),
-        ));
-    }
-
-    let uid = current_effective_uid()?;
-    let pid = std::process::id();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nonce = generate_audit_nonce_hex()?;
-    let all_modules_externally_pinned = require_pinned_oleans
-        && !modules.is_empty()
-        && modules
-            .iter()
-            .all(|(m, _)| expected_olean_blake3.contains_key(*m));
-    let manifest_pinned = !expected_olean_blake3.is_empty();
-
-    // Compile strictly from the in-memory `module_sources` snapshot materialized into private
-    // `0o500`/`0o400` `sandbox.src_snapshot/`, producing `VerifiedOleanBytes` inside private
-    // `sandbox.build_stage` BEFORE any external cache publication!
-    let compile_from_snapshot =
-        || -> Result<BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes>, PccElfError> {
-            let sandbox = LeanSandbox::create("olean")?;
-            set_mode_checked(&sandbox.src_snapshot, 0o700)?;
-            for (mod_name, _) in modules {
-                let src_bytes = module_sources.get(*mod_name).ok_or_else(|| {
-                    PccElfError::new(
-                        "E_PCC_PROOF_LIB_MISSING",
-                        format!("in-memory source snapshot missing `{mod_name}`"),
-                    )
-                })?;
-                let snap_path = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
-                fs::write(&snap_path, src_bytes).map_err(|e| {
-                    PccElfError::new(
-                        "E_PCC_TEMP_IO",
-                        format!("failed writing source snapshot `{mod_name}.lean`: {e}"),
-                    )
-                })?;
-                set_mode_checked(&snap_path, 0o400)?;
-            }
-            set_mode_checked(&sandbox.src_snapshot, 0o500)?;
-
-            let mut verified_map: BTreeMap<String, crate::pcc_linked::VerifiedOleanBytes> =
-                BTreeMap::new();
-            for (mod_name, _) in modules {
-                let snap_src = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
-                let private_tmp_olean = sandbox.build_stage.join(format!(
-                    ".{mod_name}.olean.compile.{pid}.{}",
-                    TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-                ));
-                let build_stage_olean = sandbox.build_stage.join(format!("{mod_name}.olean"));
-                let mut cmd = Command::new(lean_bin);
-                cmd.arg("-R")
-                    .arg(&sandbox.src_snapshot)
-                    .arg("-o")
-                    .arg(&private_tmp_olean)
-                    .arg(&snap_src);
-                apply_scrubbed_lean_env_with_paths(
-                    &mut cmd,
-                    lean_bin,
-                    &sandbox.cwd,
-                    &sandbox.home,
-                    &sandbox.tmp,
-                    &[sandbox.build_stage.as_path()],
-                );
-
-                let out = run_command_with_timeout(cmd, compile_timeout_ms, mod_name)?;
-                if !out.success || out.exit_code != Some(0) {
-                    let _ = fs::remove_file(&private_tmp_olean);
-                    let combined = format!("{}{}", out.stdout, out.stderr);
-                    return Err(PccElfError::new(
-                        "E_PCC_PROOF_LIB_COMPILE",
-                        format!("failed compiling {mod_name}.lean from src_snapshot with pinned Lean: {combined}"),
-                    ));
-                }
-                let verified =
-                    crate::pcc_linked::VerifiedOleanBytes::from_private_sandbox_build(
-                        &private_tmp_olean,
-                    )?;
-                if let Some(expected_hash) = expected_olean_blake3.get(*mod_name) {
-                    if verified.blake3() != expected_hash {
-                        let _ = fs::remove_file(&private_tmp_olean);
-                        return Err(PccElfError::new(
-                            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
-                            format!(
-                                "cold-built `{mod_name}.olean` BLAKE3 ({}) disagrees with pinned expected BLAKE3 ({expected_hash})",
-                                verified.blake3()
-                            ),
-                        ));
-                    }
-                }
-                fs::rename(&private_tmp_olean, &build_stage_olean).map_err(|e| {
-                    let _ = fs::remove_file(&private_tmp_olean);
-                    PccElfError::new(
-                        "E_PCC_TEMP_IO",
-                        format!("failed staging compiled dependency `{mod_name}.olean`: {e}"),
-                    )
-                })?;
-                set_mode_checked(&build_stage_olean, 0o400)?;
-                verified_map.insert((*mod_name).to_string(), verified);
-            }
-            Ok(verified_map)
-        };
-
-    if cold_verify {
-        let verified_oleans = compile_from_snapshot()?;
-        let module_olean_blake3 = verified_oleans
-            .iter()
-            .map(|(m, v)| (m.clone(), v.blake3().to_string()))
-            .collect();
-        return Ok(AuthenticatedOleanDir {
-            path: PathBuf::new(),
-            cache_mode: "cold_ephemeral",
-            module_olean_blake3,
-            verified_oleans,
-            manifest_pinned,
-            base_oleans_authenticated: true,
-            ephemeral_cleanup: None,
-        });
-    }
-
-    let cache_root = resolve_private_olean_cache_root()?;
-    let mut key_buf = Vec::new();
-    key_buf.extend_from_slice(lean_version.as_bytes());
-    key_buf.push(0);
-    key_buf.extend_from_slice(lean_binary_sha256.as_bytes());
-    key_buf.push(0);
-    key_buf.extend_from_slice(cache_prefix.as_bytes());
-    key_buf.push(0);
-    key_buf.extend_from_slice(source_blake3_closure.as_bytes());
-    let key = blake3_domain("noble-pcc-olean-cache/v4", &key_buf);
-    let entry_dir = cache_root.join(format!("{cache_prefix}-{}", &key[..24]));
-
-    match fs::symlink_metadata(&entry_dir) {
-        Ok(_) => {
-            if !all_modules_externally_pinned && !allow_unpinned_base_cache {
-                return Err(PccElfError::new(
-                    "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN",
-                    format!(
-                        "refusing unpinned warm .olean cache `{}` pre-elaboration (missing complete --require-pinned-oleans --expected-olean-blake3 pins); pass --cold-verify for a clean cold build from pinned src_snapshot, supply complete per-module pins, or pass --allow-unpinned-base-cache for downgraded unpinned-dev diagnostics",
-                        entry_dir.display()
-                    ),
-                ));
-            }
-            let verified_oleans = verify_authenticated_olean_entry_into_verified_bytes(
-                &VerifyOleanEntryParams {
-                    entry_dir: &entry_dir,
-                    expected_uid: uid,
-                    expected_lean_version: lean_version,
-                    expected_lean_binary_sha256: lean_binary_sha256,
-                    expected_source_closure: source_blake3_closure,
-                    modules,
-                    expected_olean_blake3,
-                    require_pinned_oleans,
-                },
-            )?;
-            let module_olean_blake3 = verified_oleans
-                .iter()
-                .map(|(m, v)| (m.clone(), v.blake3().to_string()))
-                .collect();
-            return Ok(AuthenticatedOleanDir {
-                path: entry_dir,
-                cache_mode: if all_modules_externally_pinned {
-                    "private_0700_pinned_blake3_authenticated"
-                } else {
-                    "private_0700_unpinned_diag_warm"
-                },
-                module_olean_blake3,
-                verified_oleans,
-                manifest_pinned,
-                base_oleans_authenticated: all_modules_externally_pinned,
-                ephemeral_cleanup: None,
-            });
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(PccElfError::new(
-                "E_PCC_CACHE_IO",
-                format!(
-                    "failed inspecting .olean cache entry {}: {e}",
-                    entry_dir.display()
-                ),
-            ));
-        }
-    }
-
-    // Cold cache miss: compile in private `sandbox.build_stage` from `0o500`/`0o400` `src_snapshot/`
-    // into `VerifiedOleanBytes` FIRST, then publish copies via `write_unique_exclusive_tmp`
-    // (`create_new(true)`) into `staging_dir` and atomically rename into `entry_dir` — NEVER
-    // re-reading from `entry_dir`!
-    let verified_oleans = compile_from_snapshot()?;
-    let module_olean_blake3: BTreeMap<String, String> = verified_oleans
-        .iter()
-        .map(|(m, v)| (m.clone(), v.blake3().to_string()))
-        .collect();
-
-    let staging_dir = cache_root.join(format!(
-        ".staging-{cache_prefix}-{pid}-{seq}-{}",
-        &nonce[..12]
-    ));
-    create_exclusive_private_sandbox_dir(&staging_dir)?;
-    verify_private_cache_dir(&staging_dir, uid)?;
-
-    let publish_res: Result<(), PccElfError> = (|| {
-        for (mod_name, _) in modules {
-            let verified = verified_oleans.get(*mod_name).ok_or_else(|| {
-                PccElfError::new(
-                    "E_PCC_CACHE_IO",
-                    format!("missing verified `{mod_name}.olean` for cache publication"),
-                )
-            })?;
-            let tmp_path = crate::pcc_store_world::write_unique_exclusive_tmp(
-                &staging_dir,
-                &format!("{mod_name}.olean"),
-                verified.as_bytes(),
-            )?;
-            let dst_path = staging_dir.join(format!("{mod_name}.olean"));
-            fs::rename(&tmp_path, &dst_path).map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
-                PccElfError::new(
-                    "E_PCC_CACHE_IO",
-                    format!("failed moving staged `{mod_name}.olean` into place: {e}"),
-                )
-            })?;
-            set_mode_checked(&dst_path, 0o600)?;
-        }
-        let manifest = OleanCacheManifest {
-            schema: PCC_OLEAN_MANIFEST_SCHEMA.to_string(),
-            lean_version: lean_version.to_string(),
-            lean_binary_sha256: lean_binary_sha256.to_string(),
-            source_blake3_closure: source_blake3_closure.to_string(),
-            module_olean_blake3: module_olean_blake3.clone(),
-        };
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_CACHE_IO",
-                format!("failed serializing .olean cache manifest: {e}"),
-            )
-        })?;
-        let tmp_manifest = crate::pcc_store_world::write_unique_exclusive_tmp(
-            &staging_dir,
-            "manifest.json",
-            &manifest_bytes,
-        )?;
-        let manifest_path = staging_dir.join("manifest.json");
-        fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_manifest);
-            PccElfError::new(
-                "E_PCC_CACHE_IO",
-                format!("failed moving staged manifest.json into place: {e}"),
-            )
-        })?;
-        set_mode_checked(&manifest_path, 0o600)?;
-        Ok(())
-    })();
-
-    if let Err(e) = publish_res {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(e);
-    }
-
-    if let Err(rename_err) = fs::rename(&staging_dir, &entry_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        if fs::symlink_metadata(&entry_dir).is_err() {
-            return Err(PccElfError::new(
-                "E_PCC_CACHE_IO",
-                format!(
-                    "failed atomically publishing .olean cache entry {}: {rename_err}",
-                    entry_dir.display()
-                ),
-            ));
-        }
-    }
-
-    Ok(AuthenticatedOleanDir {
-        path: entry_dir,
-        cache_mode: if all_modules_externally_pinned {
-            "private_0700_pinned_blake3_authenticated"
-        } else {
-            "private_0700_cold_built_from_snapshot"
-        },
-        module_olean_blake3,
-        verified_oleans,
-        manifest_pinned,
-        base_oleans_authenticated: true,
-        ephemeral_cleanup: None,
-    })
-}
 
 /// Validates strict carrier grammar for function names (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`).
 /// Validates strict lowercase hex byte string (`^([0-9a-f]{2}){1,MAX_PCC_TEXT_BYTES}$`).
@@ -8250,563 +7989,6 @@ pub fn validate_carrier_hex_bytes(hex: &str, max_bytes: usize) -> Result<(), Pcc
     Ok(())
 }
 
-fn query_lean_version(lean_bin: &Path) -> Result<String, PccElfError> {
-    let sandbox = LeanSandbox::create("ver")?;
-    let mut cmd = Command::new(lean_bin);
-    cmd.arg("--version");
-    sandbox.apply_sanitized_env(&mut cmd, lean_bin, None);
-    let out = run_command_with_timeout(cmd, LEAN_VERSION_TIMEOUT_MS, "lean --version")?;
-    if !out.success || out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_LEAN_UNAVAILABLE",
-            format!(
-                "`{}` --version exited with status {:?}",
-                lean_bin.display(),
-                out.exit_code
-            ),
-        ));
-    }
-    let ver = out.stdout.trim().to_string();
-    if ver.is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_LEAN_UNAVAILABLE",
-            "empty output from `lean --version`",
-        ));
-    }
-    Ok(ver)
-}
-
-struct ScalarOleansRequest<'a> {
-    proof_dir: &'a Path,
-    module_sources: &'a BTreeMap<String, Vec<u8>>,
-    lean_bin: &'a Path,
-    lean_version: &'a str,
-    lean_binary_sha256: &'a str,
-    semantics_blake3: &'a str,
-    cold_verify: bool,
-    trust: &'a LeanTrustOptions,
-}
-
-/// Compiles `NobleSsaSem.lean` and `X86_64Sem.lean` from the in-memory `module_sources` snapshot
-/// into a private `0700` BLAKE3-authenticated `.olean` cache keyed by
-/// `blake3(lean_version || lean_binary_sha256 || semantics_blake3)` (never `/tmp`!).
-fn ensure_proof_dir_oleans(
-    req: &ScalarOleansRequest<'_>,
-) -> Result<AuthenticatedOleanDir, PccElfError> {
-    let modules = [
-        ("NobleSsaSem", req.proof_dir.join("NobleSsaSem.lean")),
-        ("X86_64Sem", req.proof_dir.join("X86_64Sem.lean")),
-    ];
-    ensure_authenticated_oleans(&EnsureOleansRequest {
-        cache_prefix: "scalar-v2",
-        modules: &modules,
-        module_sources: req.module_sources,
-        lean_bin: req.lean_bin,
-        lean_version: req.lean_version,
-        lean_binary_sha256: req.lean_binary_sha256,
-        source_blake3_closure: req.semantics_blake3,
-        expected_olean_blake3: &req.trust.expected_olean_blake3,
-        require_pinned_oleans: req.trust.require_pinned_oleans,
-        allow_unpinned_base_cache: req.trust.allow_unpinned_base_cache,
-        cold_verify: req.cold_verify,
-        compile_timeout_ms: OLEAN_COMPILE_TIMEOUT_MS,
-    })
-}
-
-#[derive(Clone, Debug)]
-struct LeanCheckResult {
-    lean_version: String,
-    lean_binary_sha256: String,
-    semantics_blake3: String,
-    lean_ms: u64,
-    axioms: Vec<String>,
-    base_oleans_authenticated: bool,
-}
-
-/// Enforces pre-elaboration scalar semantics source-closure pinning (`NobleSsaSem.lean` +
-/// `X86_64Sem.lean`).
-/// - If `--expected-source-closure` is explicitly supplied, requires exact match
-///   (`E_PCC_SOURCE_CLOSURE_MISMATCH`).
-/// - Otherwise, unless `--allow-unpinned-semantics` is passed, enforces the compiled-in
-///   `PINNED_SCALAR_SEMANTICS_BLAKE3` pin BEFORE elaboration (`E_PCC_SEMANTICS_PIN_MISMATCH`).
-fn enforce_scalar_source_closure_pin(
-    semantics_blake3: &str,
-    trust: &LeanTrustOptions,
-) -> Result<(), PccElfError> {
-    if let Some(expected_closure) = &trust.expected_source_closure {
-        let norm = normalize_hash_64_hex(expected_closure, "--expected-source-closure")?;
-        if semantics_blake3 != norm {
-            return Err(PccElfError::new(
-                "E_PCC_SOURCE_CLOSURE_MISMATCH",
-                format!(
-                    "Lean scalar semantics source closure {} != expected {}",
-                    semantics_blake3, norm
-                ),
-            ));
-        }
-        return Ok(());
-    }
-    if !trust.allow_unpinned_semantics && semantics_blake3 != PINNED_SCALAR_SEMANTICS_BLAKE3 {
-        return Err(PccElfError::new(
-            "E_PCC_SEMANTICS_PIN_MISMATCH",
-            format!(
-                "Lean scalar semantics source closure {} != compiled-in pin {} (pass --allow-unpinned-semantics for downgraded unpinned-dev diagnostics)",
-                semantics_blake3, PINNED_SCALAR_SEMANTICS_BLAKE3
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Computes `(trust_model, assurance_tier)` for scalar `verify-elf-pcc` receipts,
-/// downgrading honestly to `"unpinned-dev"` / diagnostic whenever base `.olean`s are
-/// unauthenticated (`!base_oleans_authenticated`), `--allow-unpinned-base-cache` /
-/// `--allow-unpinned-semantics` / `--allow-unpinned-lean` is active, or the Lean binary /
-/// scalar semantics source closure differs from compiled-in pins.
-pub fn compute_scalar_trust_and_assurance(
-    semantics_blake3: &str,
-    lean_binary_sha256: &str,
-    base_oleans_authenticated: bool,
-    trust: &LeanTrustOptions,
-) -> (String, String) {
-    if !base_oleans_authenticated
-        || trust.allow_unpinned_base_cache
-        || trust.allow_unpinned_semantics
-        || trust.allow_unpinned_lean
-        || semantics_blake3 != PINNED_SCALAR_SEMANTICS_BLAKE3
-        || lean_binary_sha256 != PINNED_LEAN_435_BINARY_SHA256
-    {
-        (
-            "unpinned-dev".to_string(),
-            PCC_ASSURANCE_TIER_UNPINNED_DIAG.to_string(),
-        )
-    } else {
-        (
-            "data_only_v2_loader_view_consumer_reconstructed_lean_kernel".to_string(),
-            PCC_ASSURANCE_TIER.to_string(),
-        )
-    }
-}
-
-fn run_lean_btv_check(
-    lean_source: &str,
-    proof_dir: &Path,
-    lean_bin: &Path,
-    timeout_ms: u64,
-    cold_verify: bool,
-    trust: &LeanTrustOptions,
-) -> Result<LeanCheckResult, PccElfError> {
-    let (verified_lean_bin, lean_binary_sha256) =
-        resolve_and_verify_lean_binary(lean_bin, trust)?;
-    let (module_sources, semantics_blake3) = read_scalar_semantics_snapshot(proof_dir)?;
-    enforce_scalar_source_closure_pin(&semantics_blake3, trust)?;
-    let lean_version = query_lean_version(&verified_lean_bin)?;
-    let olean_dir = ensure_proof_dir_oleans(&ScalarOleansRequest {
-        proof_dir,
-        module_sources: &module_sources,
-        lean_bin: &verified_lean_bin,
-        lean_version: &lean_version,
-        lean_binary_sha256: &lean_binary_sha256,
-        semantics_blake3: &semantics_blake3,
-        cold_verify,
-        trust,
-    })?;
-
-    let sandbox = LeanSandbox::create("btv")?;
-    olean_dir.stage_into_private_dir(&["NobleSsaSem", "X86_64Sem"], &sandbox.staged_base)?;
-    let tmp_lean = sandbox.root.join("Verify.lean");
-    fs::write(&tmp_lean, lean_source).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed writing temporary Lean verification module: {e}"),
-        )
-    })?;
-    set_mode_checked(&tmp_lean, 0o400)?;
-
-    let mut cmd = Command::new(&verified_lean_bin);
-    cmd.arg(&tmp_lean);
-    apply_scrubbed_lean_env_with_paths(
-        &mut cmd,
-        &verified_lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        &[sandbox.out_olean.as_path(), sandbox.staged_base.as_path()],
-    );
-
-    let out = run_command_with_timeout(cmd, timeout_ms, "lean")?;
-    let lean_ms = out.elapsed_ms;
-    set_mode_checked(&tmp_lean, 0o600)?;
-
-    let combined = if out.stderr.is_empty() {
-        out.stdout.clone()
-    } else if out.stdout.is_empty() {
-        out.stderr.clone()
-    } else {
-        format!("{}\n{}", out.stdout, out.stderr)
-    };
-
-    if !out.success || out.exit_code != Some(0) {
-        let first_error_is_forbidden_axiom = combined
-            .lines()
-            .find(|line| line.contains(": error"))
-            .is_some_and(|line| line.contains("E_PCC_FORBIDDEN_AXIOM:"));
-        let code = if first_error_is_forbidden_axiom {
-            "E_PCC_FORBIDDEN_AXIOM"
-        } else {
-            "E_PCC_LEAN_FAILED"
-        };
-        return Err(PccElfError::new(
-            code,
-            format!(
-                "pinned Lean kernel rejected `{PCC_THEOREM_NAME}` (exit {:?})",
-                out.exit_code
-            ),
-        )
-        .with_lean_details(lean_ms, Vec::new(), Some(combined)));
-    }
-
-    let axioms = parse_and_validate_lean_axioms(&out.stdout, PCC_THEOREM_NAME).map_err(|err| {
-        let found_axioms = err.axioms.clone();
-        err.with_lean_details(lean_ms, found_axioms, Some(combined.clone()))
-    })?;
-
-    Ok(LeanCheckResult {
-        lean_version,
-        lean_binary_sha256,
-        semantics_blake3,
-        lean_ms,
-        axioms,
-        base_oleans_authenticated: olean_dir.base_oleans_authenticated,
-    })
-}
-
-// ============================================================================
-// Public Subcommand Entrypoints: `prove-elf-btv` & `verify-elf-pcc`
-// ============================================================================
-
-/// Producer: proves an ELF64 function's loader-view `.text` bytes satisfy the full universally
-/// quantified System V ABI + poison-flag refinement (`X86_64Sem.abiRefines`) via pinned
-/// Lean 4.35.0, and optionally embeds a data-only v2 `.note.noble.proof` into `--out-elf`.
-pub fn run_prove_elf_btv(args: &ProveElfBtvArgs) -> Result<ProveElfBtvReceipt, PccElfError> {
-    let elf_bytes = fs::read(&args.elf_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_IO",
-            format!("failed reading ELF {}: {e}", args.elf_path.display()),
-        )
-    })?;
-    let ssa_source = fs::read_to_string(&args.ssa_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_IO",
-            format!("failed reading SSA {}: {e}", args.ssa_path.display()),
-        )
-    })?;
-
-    let extracted = extract_elf_symbol_text(&elf_bytes, &args.fn_name)?;
-    let ssa_fn = parse_pcc_ssa_function(&ssa_source, &args.fn_name)?;
-    let ssa_blake3 = hash_pcc_ssa_source(&ssa_source);
-    let lean_module = render_btv_lean_module(&extracted.bytes, &ssa_fn);
-    let check = run_lean_btv_check(
-        &lean_module,
-        &args.proof_dir,
-        &args.lean_bin,
-        DEFAULT_LEAN_TIMEOUT_MS,
-        args.cold_verify,
-        &args.trust,
-    )?;
-    let proof_cache_key = compute_proof_cache_key(
-        &ssa_blake3,
-        &extracted.blake3,
-        &check.semantics_blake3,
-        &check.lean_version,
-    );
-
-    let note = NoblePccProofNote {
-        schema: PCC_PROOF_SCHEMA.to_string(),
-        fn_name: args.fn_name.clone(),
-        text_bytes_hex: extracted.hex.clone(),
-        text_blake3: extracted.blake3.clone(),
-        ssa_source,
-        ssa_blake3: ssa_blake3.clone(),
-        lean_version: check.lean_version.clone(),
-        verified_axioms: check.axioms.clone(),
-        proof_cache_key: proof_cache_key.clone(),
-        assurance_tier: PCC_ASSURANCE_TIER.to_string(),
-        btv_proved: true,
-    };
-
-    let out_elf_path_str = if let Some(out_path) = &args.out_elf_path {
-        let embedded_elf = embed_pcc_note_in_elf(&elf_bytes, &note)?;
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    PccElfError::new(
-                        "E_PCC_IO",
-                        format!("failed creating output dir {}: {e}", parent.display()),
-                    )
-                })?;
-            }
-        }
-        fs::write(out_path, &embedded_elf).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_IO",
-                format!("failed writing PCC ELF {}: {e}", out_path.display()),
-            )
-        })?;
-        Some(out_path.display().to_string())
-    } else {
-        None
-    };
-
-    Ok(ProveElfBtvReceipt {
-        status: "ok".to_string(),
-        proved: true,
-        schema: PCC_PROOF_SCHEMA.to_string(),
-        fn_name: args.fn_name.clone(),
-        elf_path: args.elf_path.display().to_string(),
-        out_elf_path: out_elf_path_str,
-        text_section: extracted.section_name,
-        text_file_offset: extracted.file_offset,
-        text_size_bytes: extracted.bytes.len(),
-        text_bytes_hex: extracted.hex,
-        text_blake3: extracted.blake3,
-        ssa_blake3,
-        semantics_blake3: check.semantics_blake3,
-        proof_cache_key,
-        assurance_tier: PCC_ASSURANCE_TIER.to_string(),
-        lean_version: check.lean_version,
-        lean_ms: check.lean_ms,
-        axioms: check.axioms,
-        btv_proved: true,
-    })
-}
-
-fn verify_fail(
-    error: PccElfError,
-    text_blake3: Option<String>,
-    ssa_blake3: Option<String>,
-) -> Box<VerifyElfPccFailure> {
-    Box::new(VerifyElfPccFailure {
-        error,
-        text_blake3,
-        ssa_blake3,
-    })
-}
-
-/// Zero-trust Consumer: enforces mandatory `--expected-ssa`, loader-view ELF64 validation
-/// (`PT_LOAD` + `PT_DYNAMIC` + `.dynsym` + relocation & W+X & init refusal), data-only v2 note
-/// enforcement (ZERO untrusted tactics!), consumer-owned Lean 4.35 ABI theorem reconstruction,
-/// sandboxed execution with 30s timeout, and programmatic Lean environment axiom & type audit.
-pub fn run_verify_elf_pcc(
-    args: &VerifyElfPccArgs,
-) -> Result<VerifyElfPccReceipt, Box<VerifyElfPccFailure>> {
-    if args.expected_ssa_path.as_os_str().is_empty() {
-        return Err(verify_fail(
-            PccElfError::new(
-                "E_PCC_MISSING_EXPECTED_SSA",
-                "verify-elf-pcc requires a non-empty --expected-ssa path",
-            ),
-            None,
-            None,
-        ));
-    }
-
-    let elf_bytes = fs::read(&args.elf_path).map_err(|e| {
-        verify_fail(
-            PccElfError::new(
-                "E_PCC_IO",
-                format!("failed reading ELF {}: {e}", args.elf_path.display()),
-            ),
-            None,
-            None,
-        )
-    })?;
-    let expected_ssa = fs::read_to_string(&args.expected_ssa_path).map_err(|e| {
-        verify_fail(
-            PccElfError::new(
-                "E_PCC_IO",
-                format!(
-                    "failed reading expected SSA {}: {e}",
-                    args.expected_ssa_path.display()
-                ),
-            ),
-            None,
-            None,
-        )
-    })?;
-    if expected_ssa.trim().is_empty() {
-        return Err(verify_fail(
-            PccElfError::new(
-                "E_PCC_MISSING_EXPECTED_SSA",
-                format!(
-                    "expected SSA file {} is empty",
-                    args.expected_ssa_path.display()
-                ),
-            ),
-            None,
-            None,
-        ));
-    }
-    if expected_ssa.len() > MAX_PCC_SSA_BYTES {
-        return Err(verify_fail(
-            PccElfError::new(
-                "E_PCC_SSA_TOO_LARGE",
-                format!(
-                    "expected SSA ({} bytes) exceeds maximum allowed {MAX_PCC_SSA_BYTES} bytes",
-                    expected_ssa.len()
-                ),
-            ),
-            None,
-            None,
-        ));
-    }
-
-    let expected_ssa_blake3 = hash_pcc_ssa_source(&expected_ssa);
-
-    // 1. Independently validate ELF64 loader view & extract raw machine bytes for `<fn_name>`.
-    let extracted = extract_elf_symbol_text(&elf_bytes, &args.fn_name)
-        .map_err(|e| verify_fail(e, None, Some(expected_ssa_blake3.clone())))?;
-    let actual_text_blake3 = extracted.blake3.clone();
-
-    // 2. Read strictly data-only v2 `.note.noble.proof` and fail closed on any tamper/legacy/smuggling.
-    let note = read_pcc_note_from_elf(&elf_bytes).map_err(|e| {
-        verify_fail(
-            e,
-            Some(actual_text_blake3.clone()),
-            Some(expected_ssa_blake3.clone()),
-        )
-    })?;
-
-    if note.schema != PCC_PROOF_SCHEMA {
-        return Err(verify_fail(
-            PccElfError::new(
-                "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN",
-                format!(
-                    "unexpected proof note schema `{}` (expected `{PCC_PROOF_SCHEMA}`)",
-                    note.schema
-                ),
-            ),
-            Some(actual_text_blake3),
-            Some(expected_ssa_blake3),
-        ));
-    }
-    if !note.btv_proved {
-        return Err(verify_fail(
-            PccElfError::new(
-                "E_PCC_NOT_PROVED",
-                "embedded .note.noble.proof reports btv_proved == false",
-            ),
-            Some(actual_text_blake3),
-            Some(expected_ssa_blake3),
-        ));
-    }
-    if note.fn_name != args.fn_name {
-        return Err(verify_fail(
-            PccElfError::new(
-                "E_PCC_FN_MISMATCH",
-                format!(
-                    ".note.noble.proof fn_name `{}` != requested `{}`",
-                    note.fn_name, args.fn_name
-                ),
-            ),
-            Some(actual_text_blake3),
-            Some(expected_ssa_blake3),
-        ));
-    }
-    if note.text_bytes_hex != extracted.hex || note.text_blake3 != actual_text_blake3 {
-        return Err(verify_fail(
-            PccElfError::new(
-                "E_PCC_TEXT_MISMATCH",
-                format!(
-                    "actual ELF `.text` for `{}` disagrees with `.note.noble.proof` (actual_blake3={}, note_blake3={})",
-                    args.fn_name, actual_text_blake3, note.text_blake3
-                ),
-            ),
-            Some(actual_text_blake3),
-            Some(expected_ssa_blake3),
-        ));
-    }
-    if note.ssa_blake3 != expected_ssa_blake3 || note.ssa_source != expected_ssa {
-        return Err(verify_fail(
-            PccElfError::new(
-                "E_PCC_SPEC_MISMATCH",
-                format!(
-                    "expected SSA disagrees with `.note.noble.proof` (expected_blake3={}, note_blake3={})",
-                    expected_ssa_blake3, note.ssa_blake3
-                ),
-            ),
-            Some(actual_text_blake3),
-            Some(expected_ssa_blake3),
-        ));
-    }
-
-    // 3. Independently parse `--expected-ssa`.
-    let ssa_fn = parse_pcc_ssa_function(&expected_ssa, &args.fn_name).map_err(|e| {
-        verify_fail(
-            e,
-            Some(actual_text_blake3.clone()),
-            Some(expected_ssa_blake3.clone()),
-        )
-    })?;
-
-    // 4. Independently reconstruct the 100% consumer-owned Lean 4.35 ABI theorem & programmatic
-    //    environment audit tail from `(actual_elf_text_bytes, expected_ssa)` and run pinned Lean
-    //    from scratch inside an isolated sandbox with 30s timeout.
-    let lean_module = render_btv_lean_module(&extracted.bytes, &ssa_fn);
-    let check = run_lean_btv_check(
-        &lean_module,
-        &args.proof_dir,
-        &args.lean_bin,
-        DEFAULT_LEAN_TIMEOUT_MS,
-        args.cold_verify,
-        &args.trust,
-    )
-    .map_err(|e| {
-        verify_fail(
-            e,
-            Some(actual_text_blake3.clone()),
-            Some(expected_ssa_blake3.clone()),
-        )
-    })?;
-
-    let proof_cache_key = compute_proof_cache_key(
-        &expected_ssa_blake3,
-        &actual_text_blake3,
-        &check.semantics_blake3,
-        &check.lean_version,
-    );
-    let (trust_model, assurance_tier) = compute_scalar_trust_and_assurance(
-        &check.semantics_blake3,
-        &check.lean_binary_sha256,
-        check.base_oleans_authenticated,
-        &args.trust,
-    );
-
-    Ok(VerifyElfPccReceipt {
-        status: "verified".to_string(),
-        verified: true,
-        schema: PCC_PROOF_SCHEMA.to_string(),
-        error_code: None,
-        error: None,
-        fn_name: args.fn_name.clone(),
-        elf_path: args.elf_path.display().to_string(),
-        text_section: extracted.section_name,
-        text_file_offset: extracted.file_offset,
-        text_size_bytes: extracted.bytes.len(),
-        verified_text_bytes_hex: extracted.hex.clone(),
-        text_bytes_hex: extracted.hex,
-        text_blake3: actual_text_blake3,
-        ssa_blake3: expected_ssa_blake3,
-        semantics_blake3: check.semantics_blake3,
-        proof_cache_key,
-        assurance_tier,
-        lean_version: check.lean_version,
-        lean_ms: check.lean_ms,
-        axioms: check.axioms,
-        base_oleans_authenticated: check.base_oleans_authenticated,
-        trust_model,
-    })
-}
 
 #[cfg(test)]
 pub(crate) fn build_synthetic_elf64_obj_for_test(fn_name: &str, text_bytes: &[u8]) -> Vec<u8> {
@@ -8816,6 +7998,37 @@ pub(crate) fn build_synthetic_elf64_obj_for_test(fn_name: &str, text_bytes: &[u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Debug)]
+    struct ShdrOwned {
+        sh_name: u32,
+        sh_type: u32,
+        sh_flags: u64,
+        sh_addr: u64,
+        sh_offset: u64,
+        sh_size: u64,
+        sh_link: u32,
+        sh_info: u32,
+        sh_addralign: u64,
+        sh_entsize: u64,
+    }
+
+    fn write_shdr(out: &mut Vec<u8>, s: &ShdrOwned, shentsize: usize) {
+        let start = out.len();
+        out.extend_from_slice(&s.sh_name.to_le_bytes());
+        out.extend_from_slice(&s.sh_type.to_le_bytes());
+        out.extend_from_slice(&s.sh_flags.to_le_bytes());
+        out.extend_from_slice(&s.sh_addr.to_le_bytes());
+        out.extend_from_slice(&s.sh_offset.to_le_bytes());
+        out.extend_from_slice(&s.sh_size.to_le_bytes());
+        out.extend_from_slice(&s.sh_link.to_le_bytes());
+        out.extend_from_slice(&s.sh_info.to_le_bytes());
+        out.extend_from_slice(&s.sh_addralign.to_le_bytes());
+        out.extend_from_slice(&s.sh_entsize.to_le_bytes());
+        while out.len() - start < shentsize {
+            out.push(0);
+        }
+    }
 
     /// Synthesizes a minimal valid ELF64 x86_64 relocatable object (`.o`) containing
     /// `.text`, `.symtab`, `.strtab`, and `.shstrtab` for unit tests.
@@ -9788,74 +9001,7 @@ mod tests {
         elf
     }
 
-    fn encode_raw_note_json(raw_json: &str) -> Vec<u8> {
-        let owner = b"NOBLE\0";
-        let mut desc = raw_json.as_bytes().to_vec();
-        desc.push(0);
-        let mut out = Vec::new();
-        out.extend_from_slice(&(owner.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(desc.len() as u32).to_le_bytes());
-        out.extend_from_slice(&PCC_NOTE_TYPE_PROOF.to_le_bytes());
-        out.extend_from_slice(owner);
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-        out.extend_from_slice(&desc);
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-        out
-    }
 
-    #[test]
-    fn elf_symbol_text_extraction_and_v2_note_roundtrip() {
-        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3]; // leaq (%rdi,%rsi), %rax; retq
-        let elf = build_synthetic_elf64_obj("sum_ab", &code);
-
-        let extracted = extract_elf_symbol_text(&elf, "sum_ab").unwrap();
-        assert_eq!(extracted.bytes, code);
-        assert_eq!(extracted.hex, "488d0437c3");
-        assert_eq!(extracted.section_name, ".text");
-        assert_eq!(extracted.file_offset, 64);
-
-        // Missing symbol fails closed
-        let missing = extract_elf_symbol_text(&elf, "nonexistent").unwrap_err();
-        assert_eq!(missing.code, "E_PCC_SYMBOL_MISSING");
-
-        // Empty symbol fails closed
-        let empty_elf = build_synthetic_elf64_obj("empty_fn", &[]);
-        let empty_err = extract_elf_symbol_text(&empty_elf, "empty_fn").unwrap_err();
-        assert_eq!(empty_err.code, "E_PCC_SYMBOL_EMPTY");
-
-        // Oversized .text fails closed
-        let huge_code = vec![0x90u8; MAX_PCC_TEXT_BYTES + 1];
-        let huge_elf = build_synthetic_elf64_obj("huge_fn", &huge_code);
-        assert_eq!(
-            extract_elf_symbol_text(&huge_elf, "huge_fn").unwrap_err().code,
-            "E_PCC_TEXT_TOO_LARGE"
-        );
-
-        // Embed v2 data-only `.note.noble.proof` and verify `.text` stays byte-identical
-        let ssa = "fn sum_ab(%a: i64, %b: i64) -> i64 {\n  %o = i64.add %a, %b\n  ret %o\n}\n";
-        let note = NoblePccProofNote {
-            schema: PCC_PROOF_SCHEMA.to_string(),
-            fn_name: "sum_ab".to_string(),
-            text_bytes_hex: extracted.hex.clone(),
-            text_blake3: extracted.blake3.clone(),
-            ssa_source: ssa.to_string(),
-            ssa_blake3: hash_pcc_ssa_source(ssa),
-            lean_version: "Lean (version 4.35.0)".to_string(),
-            verified_axioms: vec!["propext".to_string()],
-            proof_cache_key: "abc123".to_string(),
-            assurance_tier: PCC_ASSURANCE_TIER.to_string(),
-            btv_proved: true,
-        };
-        let embedded = embed_pcc_note_in_elf(&elf, &note).unwrap();
-        let extracted_after = extract_elf_symbol_text(&embedded, "sum_ab").unwrap();
-        assert_eq!(extracted_after.bytes, code);
-        assert_eq!(extracted_after.file_offset, extracted.file_offset);
-        assert_eq!(read_pcc_note_from_elf(&embedded).unwrap(), note);
-    }
 
     #[test]
     fn loader_view_elf_hardening_rejects_all_tamper_classes() {
@@ -10207,374 +9353,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn data_only_v2_note_forbids_legacy_tactics_and_oversized_notes() {
-        // Legacy v1 note with lean_proof_tactic -> E_PCC_UNTRUSTED_TACTIC_FORBIDDEN
-        let v1_json = serde_json::json!({
-            "schema": "noble-pcc-btv/v1",
-            "fn_name": "sum_ab",
-            "text_bytes_hex": "488d0437c3",
-            "text_blake3": "aa",
-            "ssa_source": "fn sum_ab(%a: i64) -> i64 { ret %a }",
-            "ssa_blake3": "bb",
-            "lean_proof_tactic": "exact True.intro",
-            "lean_version": "Lean 4.35.0",
-            "verified_axioms": [],
-            "btv_proved": true
-        })
-        .to_string();
-        assert_eq!(
-            parse_pcc_note_payload(&encode_raw_note_json(&v1_json))
-                .unwrap_err()
-                .code,
-            "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN"
-        );
-
-        // v2 note smuggling lean_proof_tactic -> E_PCC_UNTRUSTED_TACTIC_FORBIDDEN
-        let v2_smuggle = serde_json::json!({
-            "schema": "noble-pcc-btv/v2",
-            "fn_name": "sum_ab",
-            "text_bytes_hex": "488d0437c3",
-            "text_blake3": "aa",
-            "ssa_source": "fn sum_ab(%a: i64) -> i64 { ret %a }",
-            "ssa_blake3": "bb",
-            "lean_proof_tactic": "sorry",
-            "lean_version": "Lean 4.35.0",
-            "verified_axioms": [],
-            "btv_proved": true
-        })
-        .to_string();
-        assert_eq!(
-            parse_pcc_note_payload(&encode_raw_note_json(&v2_smuggle))
-                .unwrap_err()
-                .code,
-            "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN"
-        );
-
-        // v2 note smuggling extra unknown field -> E_PCC_UNTRUSTED_TACTIC_FORBIDDEN
-        let v2_extra = serde_json::json!({
-            "schema": "noble-pcc-btv/v2",
-            "fn_name": "sum_ab",
-            "text_bytes_hex": "488d0437c3",
-            "text_blake3": "aa",
-            "ssa_source": "fn sum_ab(%a: i64) -> i64 { ret %a }",
-            "ssa_blake3": "bb",
-            "extra_script": "#print axioms",
-            "lean_version": "Lean 4.35.0",
-            "verified_axioms": [],
-            "btv_proved": true
-        })
-        .to_string();
-        assert_eq!(
-            parse_pcc_note_payload(&encode_raw_note_json(&v2_extra))
-                .unwrap_err()
-                .code,
-            "E_PCC_UNTRUSTED_TACTIC_FORBIDDEN"
-        );
-
-        // Oversized note payload (>64 KiB) -> E_PCC_NOTE_TOO_LARGE
-        let oversized = vec![0u8; MAX_PCC_NOTE_BYTES + 4];
-        assert_eq!(
-            parse_pcc_note_payload(&oversized).unwrap_err().code,
-            "E_PCC_NOTE_TOO_LARGE"
-        );
-    }
-
-    #[test]
-    fn r37_p2_2_rejects_duplicate_json_keys_in_elf_proof_note() {
-        // 1. Duplicate top-level `schema` key (smuggling legacy v1 before v2) -> E_PCC_DUPLICATE_JSON_KEY
-        let dup_schema_json = r#"{"schema":"noble-pcc-btv/v1","schema":"noble-pcc-btv/v2","fn_name":"sum_ab","text_bytes_hex":"488d0437c3","text_blake3":"aa","ssa_source":"fn sum_ab(%a: i64) -> i64 { ret %a }","ssa_blake3":"bb","lean_version":"Lean 4.35.0","verified_axioms":[],"btv_proved":true}"#;
-        let err_schema = parse_pcc_note_payload(&encode_raw_note_json(dup_schema_json))
-            .expect_err("duplicate top-level `schema` key in .note.noble.proof MUST fail closed");
-        assert_eq!(err_schema.code, "E_PCC_DUPLICATE_JSON_KEY");
-
-        // 2. Duplicate top-level `fn_name` key -> E_PCC_DUPLICATE_JSON_KEY
-        let dup_fn_json = r#"{"schema":"noble-pcc-btv/v2","fn_name":"evil_fn","fn_name":"sum_ab","text_bytes_hex":"488d0437c3","text_blake3":"aa","ssa_source":"fn sum_ab(%a: i64) -> i64 { ret %a }","ssa_blake3":"bb","lean_version":"Lean 4.35.0","verified_axioms":[],"btv_proved":true}"#;
-        let err_fn = parse_pcc_note_payload(&encode_raw_note_json(dup_fn_json))
-            .expect_err("duplicate top-level `fn_name` key in .note.noble.proof MUST fail closed");
-        assert_eq!(err_fn.code, "E_PCC_DUPLICATE_JSON_KEY");
-
-        // 3. Duplicate key inside nested JSON object -> E_PCC_DUPLICATE_JSON_KEY
-        let dup_nested_json = r#"{"schema":"noble-pcc-btv/v2","fn_name":"sum_ab","text_bytes_hex":"488d0437c3","text_blake3":"aa","ssa_source":"fn sum_ab(%a: i64) -> i64 { ret %a }","ssa_blake3":"bb","lean_version":"Lean 4.35.0","verified_axioms":[{"k":1,"k":2}],"btv_proved":true}"#;
-        let err_nested = parse_pcc_note_payload(&encode_raw_note_json(dup_nested_json))
-            .expect_err("duplicate nested key in .note.noble.proof MUST fail closed");
-        assert_eq!(err_nested.code, "E_PCC_DUPLICATE_JSON_KEY");
-
-        // 4. Non-object JSON root and malformed JSON preserve E_PCC_INVALID_NOTE
-        let err_non_obj = parse_pcc_note_payload(&encode_raw_note_json(r#"["noble-pcc-btv/v2"]"#))
-            .expect_err("non-object .note.noble.proof payload MUST fail closed");
-        assert_eq!(err_non_obj.code, "E_PCC_INVALID_NOTE");
-
-        let err_malformed = parse_pcc_note_payload(&encode_raw_note_json(r#"{"schema":"#))
-            .expect_err("malformed JSON in .note.noble.proof MUST fail closed");
-        assert_eq!(err_malformed.code, "E_PCC_INVALID_NOTE");
-    }
-
-    #[test]
-    fn r37_p2_3_scans_entire_proof_note_section_and_requires_exact_uniqueness() {
-        let valid_json = r#"{"schema":"noble-pcc-btv/v2","fn_name":"sum_ab","text_bytes_hex":"488d0437c3","text_blake3":"aa","ssa_source":"fn sum_ab(%a: i64) -> i64 { ret %a }","ssa_blake3":"bb","lean_version":"Lean 4.35.0","verified_axioms":[],"btv_proved":true}"#;
-        let valid_note = encode_raw_note_json(valid_json);
-
-        // 0. Sanity: single valid note succeeds cleanly.
-        let ok = parse_pcc_note_payload(&valid_note).expect("single valid note must parse");
-        assert_eq!(ok.fn_name, "sum_ab");
-
-        // 1. Two `"NOBLE\0"` proof notes in the same `.note.noble.proof` section -> E_PCC_DUPLICATE_PROOF_NOTE.
-        let mut dup_notes = valid_note.clone();
-        dup_notes.extend_from_slice(&valid_note);
-        let err_dup = parse_pcc_note_payload(&dup_notes)
-            .expect_err("duplicate NOBLE proof notes in one section MUST fail closed");
-        assert_eq!(err_dup.code, "E_PCC_DUPLICATE_PROOF_NOTE");
-
-        // 2. Valid note followed by malformed/truncated trailing bytes -> E_PCC_INVALID_NOTE.
-        for trailing in [vec![0xde, 0xad, 0xbe], vec![0x06, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]] {
-            let mut with_garbage = valid_note.clone();
-            with_garbage.extend_from_slice(&trailing);
-            let err_trail = parse_pcc_note_payload(&with_garbage)
-                .expect_err("malformed/truncated trailing bytes after valid note MUST fail closed");
-            assert_eq!(err_trail.code, "E_PCC_INVALID_NOTE");
-        }
-
-        // 3. Zero matching proof notes (empty section or only non-NOBLE note) -> E_PCC_MISSING_PROOF_NOTE.
-        let err_empty = parse_pcc_note_payload(&[])
-            .expect_err("empty .note.noble.proof section MUST fail closed");
-        assert_eq!(err_empty.code, "E_PCC_MISSING_PROOF_NOTE");
-
-        let mut other_note = Vec::new();
-        other_note.extend_from_slice(&4u32.to_le_bytes()); // namesz = 4 ("GNU\0")
-        other_note.extend_from_slice(&4u32.to_le_bytes()); // descsz = 4
-        other_note.extend_from_slice(&3u32.to_le_bytes()); // NT_GNU_BUILD_ID
-        other_note.extend_from_slice(b"GNU\0");
-        other_note.extend_from_slice(&[1, 2, 3, 4]);
-        let err_missing = parse_pcc_note_payload(&other_note)
-            .expect_err("section without NOBLE proof note MUST fail closed");
-        assert_eq!(err_missing.code, "E_PCC_MISSING_PROOF_NOTE");
-
-        // 4. Positive control: one valid `"NOBLE\0"` proof note + one well-formed non-NOBLE note passes!
-        let mut mixed = valid_note;
-        mixed.extend_from_slice(&other_note);
-        let ok_mixed = parse_pcc_note_payload(&mixed)
-            .expect("single valid NOBLE proof note plus well-formed non-NOBLE note must pass");
-        assert_eq!(ok_mixed.fn_name, "sum_ab");
-    }
-
-    #[test]
-    fn ssa_parser_all_12_ops_and_nested_if_to_lean() {
-        let src = r#"
-fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
-  %t0 = i64.add %a, %b
-  %t1 = i64.sub %t0, %c
-  %t2 = i64.mul %t1, 3
-  %t3 = i64.neg %t2
-  %t4 = i64.xor %t3, %d
-  %t5 = i64.and %t4, 255
-  %t6 = i64.or %t5, 1
-  %t7 = i64.shl %t6, 2
-  %t8 = i64.shr %t7, 1
-  %c0 = i64.lt %t8, 0
-  %out = if %c0 {
-    yield 0
-  } else {
-    %c1 = i64.eq %a, %b
-    %inner = if %c1 {
-      yield 64
-    } else {
-      yield %t8
-    }
-    yield %inner
-  }
-  ret %out
-}
-"#;
-        let parsed = parse_pcc_ssa_function(src, "clamp_mix").unwrap();
-        assert_eq!(parsed.name, "clamp_mix");
-        assert_eq!(parsed.params, vec!["%a", "%b", "%c", "%d"]);
-        let lean_prog = emit_lean_ssa_program(&parsed);
-        for needle in [
-            ".add",
-            ".sub",
-            ".mul",
-            ".un ",
-            ".neg",
-            ".xor",
-            ".and",
-            ".or",
-            ".shl",
-            ".shr",
-            ".lt",
-            ".eq",
-            ".ite",
-            ".var 0",
-            ".var 3",
-            ".imm 64#64",
-            "NobleSsaSem.Program",
-        ] {
-            assert!(
-                lean_prog.contains(needle),
-                "expected `{needle}` in Lean Program: {lean_prog}"
-            );
-        }
-
-        // Consumer-owned rendered module uses AbiInitState + abiRefines + fail-closed programmatic audit
-        let rendered = render_btv_lean_module(&[0x48, 0x8d, 0x04, 0x37, 0xc3], &parsed);
-        assert!(rendered.contains("X86_64Sem.AbiInitState"));
-        assert!(rendered.contains("X86_64Sem.abiRefines"));
-        assert!(rendered.contains("Lean.collectAxioms"));
-        assert!(rendered.contains("E_PCC_PRIOR_ERRORS"));
-        assert!(rendered.contains("NOBLE_PCC_AUDIT_OK:["));
-        assert!(!rendered.contains("if (← get).messages.hasErrors then\n    return"));
-        assert!(!rendered.contains("#print axioms"));
-    }
-
-    #[test]
-    fn programmatic_axiom_audit_and_allowlist_enforcement() {
-        let ok1 = "NOBLE_PCC_AUDIT_OK:[propext,Classical.choice,Quot.sound,noble_btv_sound._native.bv_decide.ax_1_5]\n";
-        let axs = parse_and_validate_lean_axioms(ok1, PCC_THEOREM_NAME).unwrap();
-        assert_eq!(axs.len(), 4);
-
-        let ok0 = "NOBLE_PCC_AUDIT_OK:[]\n";
-        assert!(parse_and_validate_lean_axioms(ok0, PCC_THEOREM_NAME)
-            .unwrap()
-            .is_empty());
-
-        let bad_sorry = "NOBLE_PCC_AUDIT_OK:[propext,sorryAx,Classical.choice]\n";
-        let err_sorry = parse_and_validate_lean_axioms(bad_sorry, PCC_THEOREM_NAME).unwrap_err();
-        assert_eq!(err_sorry.code, "E_PCC_FORBIDDEN_AXIOM");
-        assert!(err_sorry.axioms.contains(&"sorryAx".to_string()));
-
-        let bad_custom = "NOBLE_PCC_AUDIT_OK:[propext,evil]\n";
-        assert_eq!(
-            parse_and_validate_lean_axioms(bad_custom, PCC_THEOREM_NAME)
-                .unwrap_err()
-                .code,
-            "E_PCC_FORBIDDEN_AXIOM"
-        );
-
-        let bad_rb = "NOBLE_PCC_AUDIT_OK:[Lean.ofReduceBool]\n";
-        assert_eq!(
-            parse_and_validate_lean_axioms(bad_rb, PCC_THEOREM_NAME)
-                .unwrap_err()
-                .code,
-            "E_PCC_FORBIDDEN_AXIOM"
-        );
-
-        // Old `#print axioms` output or empty output without positive sentinel MUST fail closed
-        let spoofed_print = "'noble_btv_sound' depends on axioms: [propext]\n";
-        assert_eq!(
-            parse_and_validate_lean_axioms(spoofed_print, PCC_THEOREM_NAME)
-                .unwrap_err()
-                .code,
-            "E_PCC_MISSING_AUDIT_SENTINEL"
-        );
-        assert_eq!(
-            parse_and_validate_lean_axioms("", PCC_THEOREM_NAME)
-                .unwrap_err()
-                .code,
-            "E_PCC_MISSING_AUDIT_SENTINEL"
-        );
-    }
-
-    #[test]
-    fn verify_elf_pcc_fail_closed_metadata_and_tamper_checks() {
-        let code = [0x48u8, 0x8d, 0x04, 0x37, 0xc3];
-        let ssa = "fn sum_ab(%a: i64, %b: i64) -> i64 {\n  %o = i64.add %a, %b\n  ret %o\n}\n";
-        let other_ssa =
-            "fn diff_ab(%a: i64, %b: i64) -> i64 {\n  %o = i64.sub %a, %b\n  ret %o\n}\n";
-
-        let base_elf = build_synthetic_elf64_dyn("sum_ab", &code, &SyntheticDynOpts::default());
-        let extracted = extract_elf_symbol_text(&base_elf, "sum_ab").unwrap();
-
-        let tmp = std::env::temp_dir().join(format!(
-            "noble_pcc_unit_{}_{}",
-            std::process::id(),
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&tmp).unwrap();
-        let ssa_path = tmp.join("sum_ab.nssa");
-        let other_ssa_path = tmp.join("diff_ab.nssa");
-        let empty_ssa_path = tmp.join("empty.nssa");
-        fs::write(&ssa_path, ssa).unwrap();
-        fs::write(&other_ssa_path, other_ssa).unwrap();
-        fs::write(&empty_ssa_path, "   \n").unwrap();
-
-        // 0. Empty --expected-ssa -> E_PCC_MISSING_EXPECTED_SSA
-        let no_note_path = tmp.join("no_note.so");
-        fs::write(&no_note_path, &base_elf).unwrap();
-        let err = run_verify_elf_pcc(&VerifyElfPccArgs {
-            elf_path: no_note_path.clone(),
-            expected_ssa_path: empty_ssa_path,
-            fn_name: "sum_ab".to_string(),
-            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
-            lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
-            cold_verify: false,
-            trust: LeanTrustOptions::default(),
-        })
-        .unwrap_err();
-        assert_eq!(err.error.code, "E_PCC_MISSING_EXPECTED_SSA");
-
-        // 1. Missing `.note.noble.proof` -> E_PCC_NOTE_MISSING
-        let err = run_verify_elf_pcc(&VerifyElfPccArgs {
-            elf_path: no_note_path,
-            expected_ssa_path: ssa_path.clone(),
-            fn_name: "sum_ab".to_string(),
-            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
-            lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
-            cold_verify: false,
-            trust: LeanTrustOptions::default(),
-        })
-        .unwrap_err();
-        assert_eq!(err.error.code, "E_PCC_NOTE_MISSING");
-
-        // Build ELF with embedded v2 note
-        let note = NoblePccProofNote {
-            schema: PCC_PROOF_SCHEMA.to_string(),
-            fn_name: "sum_ab".to_string(),
-            text_bytes_hex: extracted.hex.clone(),
-            text_blake3: extracted.blake3.clone(),
-            ssa_source: ssa.to_string(),
-            ssa_blake3: hash_pcc_ssa_source(ssa),
-            lean_version: "Lean 4.35.0".to_string(),
-            verified_axioms: vec!["propext".to_string()],
-            proof_cache_key: "deadbeef".to_string(),
-            assurance_tier: PCC_ASSURANCE_TIER.to_string(),
-            btv_proved: true,
-        };
-        let proved_elf = embed_pcc_note_in_elf(&base_elf, &note).unwrap();
-
-        // 2. 1-byte bitflip inside `.text` -> E_PCC_TEXT_MISMATCH
-        let mut flipped_elf = proved_elf.clone();
-        flipped_elf[extracted.file_offset as usize] ^= 0x01;
-        let flipped_path = tmp.join("flipped.so");
-        fs::write(&flipped_path, &flipped_elf).unwrap();
-        let err = run_verify_elf_pcc(&VerifyElfPccArgs {
-            elf_path: flipped_path,
-            expected_ssa_path: ssa_path.clone(),
-            fn_name: "sum_ab".to_string(),
-            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
-            lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
-            cold_verify: false,
-            trust: LeanTrustOptions::default(),
-        })
-        .unwrap_err();
-        assert_eq!(err.error.code, "E_PCC_TEXT_MISMATCH");
-
-        // 3. Spec swap -> E_PCC_SPEC_MISMATCH
-        let proved_path = tmp.join("proved.so");
-        fs::write(&proved_path, &proved_elf).unwrap();
-        let err = run_verify_elf_pcc(&VerifyElfPccArgs {
-            elf_path: proved_path,
-            expected_ssa_path: other_ssa_path,
-            fn_name: "sum_ab".to_string(),
-            proof_dir: PathBuf::from(DEFAULT_PROOF_DIR),
-            lean_bin: PathBuf::from(DEFAULT_LEAN_BIN),
-            cold_verify: false,
-            trust: LeanTrustOptions::default(),
-        })
-        .unwrap_err();
-        assert_eq!(err.error.code, "E_PCC_SPEC_MISMATCH");
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
 
     #[test]
     fn sha256_fips_vectors_and_pinned_lean_binary_fail_closed() {
@@ -10944,139 +9722,6 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn r15_scalar_source_closure_pin_matches_head_and_enforces_pre_elaboration() {
-        let proof_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(DEFAULT_PROOF_DIR);
-        let head_digest = compute_semantics_blake3(&proof_dir)
-            .expect("compute scalar semantics closure against HEAD");
-        assert_eq!(
-            head_digest, PINNED_SCALAR_SEMANTICS_BLAKE3,
-            "PINNED_SCALAR_SEMANTICS_BLAKE3 out of sync with HEAD"
-        );
-
-        let default_trust = LeanTrustOptions::default();
-        enforce_scalar_source_closure_pin(&head_digest, &default_trust)
-            .expect("matching scalar semantics pin must pass pre-elaboration");
-
-        let tampered = "ff".repeat(32);
-        let err_mismatch = enforce_scalar_source_closure_pin(&tampered, &default_trust)
-            .expect_err("mismatched scalar semantics must fail closed pre-elaboration");
-        assert_eq!(err_mismatch.code, "E_PCC_SEMANTICS_PIN_MISMATCH");
-
-        let allow_unpinned = LeanTrustOptions {
-            allow_unpinned_semantics: true,
-            ..LeanTrustOptions::default()
-        };
-        enforce_scalar_source_closure_pin(&tampered, &allow_unpinned)
-            .expect("explicit --allow-unpinned-semantics permits diagnostic override");
-
-        let explicit_match = LeanTrustOptions {
-            expected_source_closure: Some(tampered.clone()),
-            ..LeanTrustOptions::default()
-        };
-        enforce_scalar_source_closure_pin(&tampered, &explicit_match)
-            .expect("explicit --expected-source-closure matching digest must pass");
-
-        let explicit_mismatch = LeanTrustOptions {
-            expected_source_closure: Some("aa".repeat(32)),
-            ..LeanTrustOptions::default()
-        };
-        let err_explicit = enforce_scalar_source_closure_pin(&tampered, &explicit_mismatch)
-            .expect_err("mismatched --expected-source-closure must fail closed");
-        assert_eq!(err_explicit.code, "E_PCC_SOURCE_CLOSURE_MISMATCH");
-    }
-
-    #[test]
-    fn r15_scalar_receipt_discloses_base_oleans_authenticated_and_downgrades_unpinned() {
-        let default_trust = LeanTrustOptions::default();
-
-        // 1. Authenticated base .oleans + pinned scalar semantics + pinned Lean 4.35 -> authenticated label.
-        let (tm_ok, tier_ok) = compute_scalar_trust_and_assurance(
-            PINNED_SCALAR_SEMANTICS_BLAKE3,
-            PINNED_LEAN_435_BINARY_SHA256,
-            true,
-            &default_trust,
-        );
-        assert_eq!(
-            tm_ok,
-            "data_only_v2_loader_view_consumer_reconstructed_lean_kernel"
-        );
-        assert_eq!(tier_ok, PCC_ASSURANCE_TIER);
-
-        // 2. Unauthenticated base .oleans (`base_oleans_authenticated = false`) -> downgraded to unpinned-dev + diagnostic tier!
-        let (tm_unauth, tier_unauth) = compute_scalar_trust_and_assurance(
-            PINNED_SCALAR_SEMANTICS_BLAKE3,
-            PINNED_LEAN_435_BINARY_SHA256,
-            false,
-            &default_trust,
-        );
-        assert_eq!(tm_unauth, "unpinned-dev");
-        assert_eq!(tier_unauth, PCC_ASSURANCE_TIER_UNPINNED_DIAG);
-
-        // 3. Explicit `--allow-unpinned-base-cache` -> downgraded even if base_oleans_authenticated were true!
-        let diag_cache_trust = LeanTrustOptions {
-            allow_unpinned_base_cache: true,
-            ..LeanTrustOptions::default()
-        };
-        let (tm_diag, tier_diag) = compute_scalar_trust_and_assurance(
-            PINNED_SCALAR_SEMANTICS_BLAKE3,
-            PINNED_LEAN_435_BINARY_SHA256,
-            true,
-            &diag_cache_trust,
-        );
-        assert_eq!(tm_diag, "unpinned-dev");
-        assert_eq!(tier_diag, PCC_ASSURANCE_TIER_UNPINNED_DIAG);
-
-        // 4. Explicit `--allow-unpinned-semantics` or unpinned Lean SHA -> downgraded.
-        let unpinned_sem = LeanTrustOptions {
-            allow_unpinned_semantics: true,
-            ..LeanTrustOptions::default()
-        };
-        let (tm_sem, tier_sem) = compute_scalar_trust_and_assurance(
-            PINNED_SCALAR_SEMANTICS_BLAKE3,
-            PINNED_LEAN_435_BINARY_SHA256,
-            true,
-            &unpinned_sem,
-        );
-        assert_eq!(tm_sem, "unpinned-dev");
-        assert_eq!(tier_sem, PCC_ASSURANCE_TIER_UNPINNED_DIAG);
-
-        // 5. VerifyElfPccReceipt JSON explicitly serializes `base_oleans_authenticated`.
-        let receipt = VerifyElfPccReceipt {
-            status: "verified".to_string(),
-            verified: true,
-            schema: PCC_PROOF_SCHEMA.to_string(),
-            error_code: None,
-            error: None,
-            fn_name: "sum_ab".to_string(),
-            elf_path: "sum_ab.so".to_string(),
-            text_section: ".text".to_string(),
-            text_file_offset: 0x1000,
-            text_size_bytes: 4,
-            text_bytes_hex: "01f789f8".to_string(),
-            verified_text_bytes_hex: "01f789f8".to_string(),
-            text_blake3: "11".repeat(32),
-            ssa_blake3: "22".repeat(32),
-            semantics_blake3: PINNED_SCALAR_SEMANTICS_BLAKE3.to_string(),
-            proof_cache_key: "33".repeat(32),
-            assurance_tier: tier_unauth.clone(),
-            lean_version: "Lean 4.35.0".to_string(),
-            lean_ms: 10,
-            axioms: vec!["propext".to_string()],
-            base_oleans_authenticated: false,
-            trust_model: tm_unauth.clone(),
-        };
-        let json: serde_json::Value = serde_json::to_value(&receipt).unwrap();
-        assert_eq!(json["base_oleans_authenticated"], serde_json::json!(false));
-        assert_eq!(json["trust_model"], serde_json::json!("unpinned-dev"));
-        assert_eq!(
-            json["assurance_tier"],
-            serde_json::json!(PCC_ASSURANCE_TIER_UNPINNED_DIAG)
-        );
-    }
 
     #[test]
     fn r17_p1_5_rejects_irelative_and_unsupported_relocs_outside_certified_fn() {
@@ -16551,12 +15196,6 @@ fn clamp_mix(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
                 )
                 .expect_err("non-current e_version must fail loader-view-only extraction")
                 .code,
-                "E_PCC_ELF_BAD_VERSION"
-            );
-            assert_eq!(
-                read_pcc_note_from_elf(&bad_dyn)
-                    .expect_err("non-current e_version must fail read_pcc_note_from_elf")
-                    .code,
                 "E_PCC_ELF_BAD_VERSION"
             );
 

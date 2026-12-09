@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
 use noble_pcc::pcc_elf::{extract_elf_symbol_text, PccElfError, PCC_TEXT_DOMAIN};
-use noble_pcc::pcc_mem::{
+use noble_pcc_legacy::pcc_mem::{
     read_mem_pcc_note_from_elf, validate_mem_proof_note_carrier, NoblePccMemProofNote,
     PCC_MEM_PROOF_SCHEMA_V3,
 };
@@ -6813,7 +6813,7 @@ mod tests {
     use crate::avx2_emit::{
         emit_avx512_nibble_lut_text, package_pic_text_as_elf64_so, synthesize_avx512_nibble_lut,
     };
-    use noble_pcc::pcc_mem::{embed_mem_pcc_note_in_elf, UnboundedLoopSpec};
+    use noble_pcc_legacy::pcc_mem::{embed_mem_pcc_note_in_elf, UnboundedLoopSpec};
     use noble_pcc::refinement_store::ProofScope;
 
     fn make_minimal_pvh_elf(p_flags_exec: u32, include_pvh_note: bool, note_type: u32) -> Vec<u8> {

@@ -28,16 +28,15 @@
 //!
 //!      When omitted, reports honest `trust_model = "lean4.35-only"`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::io::Write as _;
+#[cfg(all(test, unix))]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -57,17 +56,23 @@ use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes, PccElfError};
 
 use crate::pcc_linked::VerifiedCallSiteInfo;
 use crate::pcc_elf::{
-    apply_scrubbed_lean_env_with_paths, extract_elf_dynamic_symbol_text_loader_view_only,
+    apply_scrubbed_lean_env_with_paths, check_pinned_olean_expectations,
+    compute_base_oleans_manifest_blake3_for, ensure_shared_base_closure_oleans,
+    extract_elf_dynamic_symbol_text_loader_view_only, is_pure_kernel_axiom,
+    materialize_readonly_source_snapshot, parse_and_validate_pure_kernel_axioms,
     resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain,
-    resolve_private_olean_cache_root, LeanTrustOptions, VerifiedIndependentKernelTools,
-    VerifiedLeanToolchain, MAX_PCC_LINKED_TEXT_BYTES, PINNED_LEAN_435_BINARY_SHA256,
-    PINNED_LIBLEANSHARED_435_SHA256,
+    run_command_with_timeout as run_cmd_timeout, run_shared_dual_kernel_recheck, set_mode_checked,
+    stage_verified_oleans_into_dir, verify_and_read_shared_base_oleans_manifest,
+    verify_semantics_closure_pin, BaseOleanClosureSpec, BaseOleansManifest,
+    EnsureBaseClosureOleansParams, LeanSandbox, LeanTrustOptions, SharedDualKernelParams,
+    VerifiedIndependentKernelTools, VerifiedLeanToolchain, MAX_PCC_LINKED_TEXT_BYTES,
+    PINNED_LEAN_435_BINARY_SHA256,
 };
 use crate::pcc_leaf::{
-    extract_static_pvh_vaddr_bytes, parse_expected_manifest_pin, ExpectedManifestPin,
-    ManifestFileLock,
+    extract_static_pvh_vaddr_bytes, parse_expected_manifest_pin, resolve_output_path_strict,
+    ExpectedManifestPin, ManifestFileLock,
 };
-use crate::pcc_linked::{validate_leanchecker_paranoid_output, VerifiedOleanBytes};
+use crate::pcc_linked::VerifiedOleanBytes;
 use crate::release::check::{
     classify_trust_model_with_label, is_release_pinned_trust, BoundObligation, DevDiagnostic,
     ReleaseChecker, StoreWorldBuiltinObligationInput, StoreWorldSsaObligationInput,
@@ -423,322 +428,28 @@ pub fn validate_builtin_store_world_entry(
     Ok(builtin_prog)
 }
 
-/// Linux `MAXSYMLINKS` / `SYMLOOP_MAX` cap enforced during POSIX filesystem-order path resolution
-/// (`R36-P2-1`).
-const MAX_POSIX_SYMLINK_HOPS: usize = 40;
-
-#[derive(Clone, Debug)]
-struct ResolvedStoreWorldOutputPath {
-    canonical_path: PathBuf,
-    #[cfg(unix)]
-    dev_ino: Option<(u64, u64)>,
-}
-
-#[derive(Clone, Debug)]
-enum PosixPathStep {
-    Root,
-    CurDir,
-    ParentDir,
-    Normal(std::ffi::OsString),
-    RequireDir,
-}
-
-/// Returns `true` when raw path bytes carry POSIX terminal directory semantics
-/// (trailing `/`, `/.`, `/..`, or bare `.` / `..`), which `Path::components()` would
-/// otherwise silently strip (`R37-P2-1`).
-fn has_terminal_dir_semantics(path: &Path) -> bool {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    bytes.ends_with(b"/")
-        || bytes.ends_with(b"/.")
-        || bytes.ends_with(b"/..")
-        || bytes == b"."
-        || bytes == b".."
-}
-
-fn push_posix_path_steps_front(queue: &mut VecDeque<PosixPathStep>, path: &Path) {
-    use std::path::Component;
-    let steps: Vec<PosixPathStep> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Prefix(_) => None,
-            Component::RootDir => Some(PosixPathStep::Root),
-            Component::CurDir => Some(PosixPathStep::CurDir),
-            Component::ParentDir => Some(PosixPathStep::ParentDir),
-            Component::Normal(seg) => Some(PosixPathStep::Normal(seg.to_os_string())),
-        })
-        .collect();
-    for step in steps.into_iter().rev() {
-        queue.push_front(step);
-    }
-}
-
-/// Strict POSIX filesystem-order path resolver for StoreWorld manifest/receipt alias rejection
-/// (`R36-P2-1`):
-/// - Resolves components left-to-right against the real filesystem, NEVER collapsing `..`
-///   lexically before resolving preceding symlinks.
-/// - Follows symlinks (including dangling final symlinks) up to `MAX_POSIX_SYMLINK_HOPS` (40);
-///   exceeding 40 hops or encountering a symlink loop fails closed with
-///   `E_PCC_MANIFEST_PATH_UNRESOLVABLE`.
-/// - Permits an absent final leaf ONLY inside an existing, fully resolved parent directory; any
-///   missing intermediate directory, `..`/`.` past a missing component or non-directory, or OS I/O
-///   error fails closed with `E_PCC_MANIFEST_PATH_UNRESOLVABLE`.
-fn resolve_store_world_output_path_strict(
-    path: &Path,
-) -> Result<ResolvedStoreWorldOutputPath, PccElfError> {
-    if path.as_os_str().is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-            "cannot resolve empty manifest/output path",
-        ));
-    }
-    if has_terminal_dir_semantics(path) {
-        return Err(PccElfError::new(
-            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-            format!(
-                "manifest/output path `{}` has terminal directory semantics (trailing `/`, `/.`, `/..`, `.`, or `..`) and cannot name a file",
-                path.display()
-            ),
-        ));
-    }
-
-    let mut cur = if path.is_absolute() {
-        PathBuf::from("/")
-    } else {
-        let cwd = std::env::current_dir().map_err(|e| {
-            PccElfError::new(
-                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                format!(
-                    "failed determining current working directory to resolve `{}`: {e}",
-                    path.display()
-                ),
-            )
-        })?;
-        fs::canonicalize(&cwd).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                format!(
-                    "failed canonicalizing current working directory `{}`: {e}",
-                    cwd.display()
-                ),
-            )
-        })?
-    };
-
-    let mut queue: VecDeque<PosixPathStep> = VecDeque::new();
-    push_posix_path_steps_front(&mut queue, path);
-
-    let mut symlink_hops: usize = 0;
-    let mut cur_is_dir = true;
-    let mut missing_tail = false;
-
-    while let Some(step) = queue.pop_front() {
-        match step {
-            PosixPathStep::Root => {
-                if missing_tail {
-                    return Err(PccElfError::new(
-                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                        format!(
-                            "unexpected root component after missing path segment in `{}`",
-                            path.display()
-                        ),
-                    ));
-                }
-                cur = PathBuf::from("/");
-                cur_is_dir = true;
-            }
-            PosixPathStep::CurDir => {
-                if missing_tail || !cur_is_dir {
-                    return Err(PccElfError::new(
-                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                        format!(
-                            "cannot traverse `.` through missing or non-directory `{}` while resolving `{}`",
-                            cur.display(),
-                            path.display()
-                        ),
-                    ));
-                }
-            }
-            PosixPathStep::ParentDir => {
-                if missing_tail || !cur_is_dir {
-                    return Err(PccElfError::new(
-                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                        format!(
-                            "cannot traverse `..` through missing or non-directory `{}` while resolving `{}`",
-                            cur.display(),
-                            path.display()
-                        ),
-                    ));
-                }
-                cur.pop();
-                cur_is_dir = true;
-            }
-            PosixPathStep::RequireDir => {
-                if missing_tail || !cur_is_dir || queue.is_empty() {
-                    return Err(PccElfError::new(
-                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                        format!(
-                            "path `{}` requires `{}` to be an existing directory with a following file component",
-                            path.display(),
-                            cur.display()
-                        ),
-                    ));
-                }
-            }
-            PosixPathStep::Normal(seg) => {
-                if missing_tail || !cur_is_dir {
-                    return Err(PccElfError::new(
-                        "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                        format!(
-                            "parent directory `{}` does not exist or is not a directory while resolving `{}`",
-                            cur.display(),
-                            path.display()
-                        ),
-                    ));
-                }
-                cur.push(&seg);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            symlink_hops += 1;
-                            if symlink_hops > MAX_POSIX_SYMLINK_HOPS {
-                                return Err(PccElfError::new(
-                                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                                    format!(
-                                        "symlink traversal for `{}` exceeded {MAX_POSIX_SYMLINK_HOPS} hops (possible symlink loop or deep chain)",
-                                        path.display()
-                                    ),
-                                ));
-                            }
-                            let target = fs::read_link(&cur).map_err(|e| {
-                                PccElfError::new(
-                                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                                    format!(
-                                        "failed reading symlink `{}` while resolving `{}`: {e}",
-                                        cur.display(),
-                                        path.display()
-                                    ),
-                                )
-                            })?;
-                            if target.as_os_str().is_empty() {
-                                return Err(PccElfError::new(
-                                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                                    format!(
-                                        "symlink `{}` has empty target while resolving `{}`",
-                                        cur.display(),
-                                        path.display()
-                                    ),
-                                ));
-                            }
-                            let target_has_dir_semantics = has_terminal_dir_semantics(&target);
-                            if queue.is_empty() && target_has_dir_semantics {
-                                return Err(PccElfError::new(
-                                    "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                                    format!(
-                                        "terminal symlink `{}` in `{}` targets directory-semantics path `{}`",
-                                        cur.display(),
-                                        path.display(),
-                                        target.display()
-                                    ),
-                                ));
-                            }
-                            if target.is_absolute() {
-                                cur = PathBuf::from("/");
-                            } else {
-                                cur.pop();
-                            }
-                            cur_is_dir = true;
-                            if target_has_dir_semantics {
-                                queue.push_front(PosixPathStep::RequireDir);
-                            }
-                            push_posix_path_steps_front(&mut queue, &target);
-                        } else {
-                            cur_is_dir = meta.is_dir();
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        missing_tail = true;
-                        cur_is_dir = false;
-                    }
-                    Err(e) => {
-                        return Err(PccElfError::new(
-                            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                            format!(
-                                "failed inspecting `{}` while resolving `{}`: {e}",
-                                cur.display(),
-                                path.display()
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    if !missing_tail && cur_is_dir {
-        return Err(PccElfError::new(
-            "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-            format!(
-                "manifest/output path `{}` resolved to existing directory `{}`",
-                path.display(),
-                cur.display()
-            ),
-        ));
-    }
-
-    #[cfg(unix)]
-    let dev_ino = if missing_tail {
-        None
-    } else {
-        use std::os::unix::fs::MetadataExt;
-        let meta = fs::symlink_metadata(&cur).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_MANIFEST_PATH_UNRESOLVABLE",
-                format!(
-                    "failed final stat on resolved path `{}`: {e}",
-                    cur.display()
-                ),
-            )
-        })?;
-        Some((meta.dev(), meta.ino()))
-    };
-
-    Ok(ResolvedStoreWorldOutputPath {
-        canonical_path: cur,
-        #[cfg(unix)]
-        dev_ino,
-    })
-}
-
 fn reject_aliased_store_world_paths(
     manifest_path: &Path,
     other_path: &Path,
     manifest_flag: &str,
     other_flag: &str,
 ) -> Result<PathBuf, PccElfError> {
-    let resolved_manifest = resolve_store_world_output_path_strict(manifest_path)?;
-    let resolved_other = resolve_store_world_output_path_strict(other_path)?;
-    let mut aliased = resolved_manifest.canonical_path == resolved_other.canonical_path;
-    #[cfg(unix)]
-    if !aliased {
-        if let (Some(dm), Some(do_)) = (resolved_manifest.dev_ino, resolved_other.dev_ino) {
-            if dm == do_ {
-                aliased = true;
-            }
-        }
-    }
+    let resolved_manifest = resolve_output_path_strict(manifest_path)?;
+    let resolved_other = resolve_output_path_strict(other_path)?;
+    let aliased = resolved_manifest.aliases(&resolved_other);
     if aliased {
         return Err(PccElfError::new(
             "E_PCC_MANIFEST_RECEIPT_PATH_ALIAS",
             format!(
                 "{manifest_flag} `{}` (resolved `{}`) aliases {other_flag} `{}` (resolved `{}`); manifest and receipt/file paths MUST be distinct to prevent overwriting a published manifest",
                 manifest_path.display(),
-                resolved_manifest.canonical_path.display(),
+                resolved_manifest.path().display(),
                 other_path.display(),
-                resolved_other.canonical_path.display()
+                resolved_other.path().display()
             ),
         ));
     }
-    Ok(resolved_manifest.canonical_path)
+    Ok(resolved_manifest.path().to_path_buf())
 }
 
 /// Fail closed with `E_PCC_MANIFEST_RECEIPT_PATH_ALIAS` if `--write-builtin-manifest` aliases a
@@ -2120,7 +1831,7 @@ pub fn validate_sw_register_store_gate(
     }
     if trust.allow_unpinned_semantics
         || trust.allow_unpinned_lean
-        || !is_pinned_release_lean_trust(trust, PINNED_LEAN_435_BINARY_SHA256)
+        || !is_release_pinned_trust(true, true, true, trust, PINNED_LEAN_435_BINARY_SHA256)
     {
         return Err(PccElfError::new(
             "E_PCC_REGISTER_REQUIRES_PINNED_TRUST",
@@ -2458,7 +2169,7 @@ fn authenticate_transitive_sw_callees(
 
 /// Write bytes into a unique exclusive (`create_new(true)`) temporary file inside `dir`,
 /// using PID + wall-clock nanos + atomic counter (NEVER PID-only!).
-pub(crate) fn write_unique_exclusive_tmp(
+pub fn write_unique_exclusive_tmp(
     dir: &Path,
     prefix: &str,
     bytes: &[u8],
@@ -4975,105 +4686,6 @@ pub fn render_store_world_ssa_pcc_lean_module(
 // `leanchecker-paranoid --fresh` Runner
 // ============================================================================
 
-#[cfg(unix)]
-fn set_mode_checked(path: &Path, mode: u32) -> Result<(), PccElfError> {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed setting permissions 0o{mode:o} on `{}`: {e}", path.display()),
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn set_mode_checked(_path: &Path, _mode: u32) -> Result<(), PccElfError> {
-    Ok(())
-}
-
-struct StoreWorldSandbox {
-    root: PathBuf,
-    cwd: PathBuf,
-    home: PathBuf,
-    tmp: PathBuf,
-    src: PathBuf,
-    src_snapshot: PathBuf,
-    out_olean: PathBuf,
-    staged_base: PathBuf,
-    staged_callees: PathBuf,
-    build_stage: PathBuf,
-}
-
-impl StoreWorldSandbox {
-    fn create(tag: &str) -> Result<Self, PccElfError> {
-        let pid = std::process::id();
-        let seq = STORE_WORLD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("noble_pcc_sw_{tag}_{pid}_{seq}"));
-        let cwd = root.join("cwd");
-        let home = root.join("home");
-        let tmp = root.join("tmp");
-        let src = root.join("src");
-        let src_snapshot = root.join("src_snapshot");
-        let out_olean = root.join("olean");
-        let staged_base = root.join("staged_base");
-        let staged_callees = root.join("staged_callees");
-        let build_stage = root.join("build_stage");
-        for dir in [
-            &root,
-            &cwd,
-            &home,
-            &tmp,
-            &src,
-            &src_snapshot,
-            &out_olean,
-            &staged_base,
-            &staged_callees,
-            &build_stage,
-        ] {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            builder.mode(0o700);
-            builder.create(dir).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!("failed creating sandbox dir {}: {e}", dir.display()),
-                )
-            })?;
-            set_mode_checked(dir, 0o700)?;
-        }
-        Ok(Self {
-            root,
-            cwd,
-            home,
-            tmp,
-            src,
-            src_snapshot,
-            out_olean,
-            staged_base,
-            staged_callees,
-            build_stage,
-        })
-    }
-}
-
-impl Drop for StoreWorldSandbox {
-    fn drop(&mut self) {
-        for dir in [
-            &self.cwd,
-            &self.home,
-            &self.tmp,
-            &self.src,
-            &self.src_snapshot,
-            &self.out_olean,
-            &self.staged_base,
-            &self.staged_callees,
-            &self.build_stage,
-            &self.root,
-        ] {
-            let _ = set_mode_checked(dir, 0o700);
-        }
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
 
 /// Canonicalize `proof_dir` before switching `cwd` into the isolated sandbox so relative
 /// paths (such as default `verification/gpu-lower/proofs`) work cleanly on cold caches.
@@ -5137,127 +4749,28 @@ pub fn stage_admitted_sw_callee_oleans(
     Ok(())
 }
 
+const STORE_WORLD_BASE_SPEC: BaseOleanClosureSpec<'static> = BaseOleanClosureSpec {
+    manifest_filename: STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME,
+    manifest_schema: STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA,
+    manifest_domain: STORE_WORLD_BASE_OLEANS_MANIFEST_DOMAIN,
+    cache_prefix: "storeworld_v2",
+    modules: STORE_WORLD_LEAN_MODULES,
+    build_timeout_ms: STORE_WORLD_OLEAN_BUILD_TIMEOUT_MS,
+};
+
 /// Write the pinned in-memory `STORE_WORLD_LEAN_MODULES` source snapshot into a private read-only
 /// sandbox `src_snapshot/` directory (`0o400` files inside `0o500` dir) for zero-TOCTOU cold builds.
 pub fn materialize_readonly_store_world_source_snapshot(
     source_snapshot: &BTreeMap<String, Vec<u8>>,
     snapshot_dir: &Path,
 ) -> Result<(), PccElfError> {
-    set_mode_checked(snapshot_dir, 0o700)?;
-    for &mod_name in STORE_WORLD_LEAN_MODULES {
-        let bytes = source_snapshot.get(mod_name).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_PROOF_LIB_MISSING",
-                format!("pinned in-memory StoreWorld source snapshot missing `{mod_name}.lean`"),
-            )
-        })?;
-        let dst = snapshot_dir.join(format!("{mod_name}.lean"));
-        fs::write(&dst, bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed writing source snapshot `{}`: {e}", dst.display()),
-            )
-        })?;
-        set_mode_checked(&dst, 0o400)?;
-    }
-    set_mode_checked(snapshot_dir, 0o500)?;
-    Ok(())
-}
-
-struct CmdOut {
-    exit_code: Option<i32>,
-    success: bool,
-    stdout: String,
-    stderr: String,
-    elapsed_ms: u64,
-}
-
-fn run_cmd_timeout(
-    mut cmd: Command,
-    timeout_ms: u64,
-    label: &str,
-) -> Result<CmdOut, PccElfError> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let start = Instant::now();
-    let mut child = cmd.spawn().map_err(|e| {
-        PccElfError::new(
-            "E_PCC_LEAN_UNAVAILABLE",
-            format!("failed spawning `{label}`: {e}"),
-        )
-    })?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let t_out = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let t_err = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let deadline = Duration::from_millis(timeout_ms);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if start.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = t_out.join();
-                let _ = t_err.join();
-                return Err(PccElfError::new(
-                    "E_PCC_LEAN_UNAVAILABLE",
-                    format!("failed waiting on `{label}`: {e}"),
-                ));
-            }
-        }
-    };
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    let stdout = String::from_utf8_lossy(&t_out.join().unwrap_or_default()).to_string();
-    let stderr = String::from_utf8_lossy(&t_err.join().unwrap_or_default()).to_string();
-    let Some(st) = status else {
-        return Err(PccElfError::new(
-            "E_PCC_LEAN_TIMEOUT",
-            format!("`{label}` exceeded hard timeout of {timeout_ms} ms"),
-        )
-        .with_lean_details(elapsed_ms, Vec::new(), Some(format!("{stdout}{stderr}"))));
-    };
-    Ok(CmdOut {
-        exit_code: st.code(),
-        success: st.success(),
-        stdout,
-        stderr,
-        elapsed_ms,
-    })
+    materialize_readonly_source_snapshot(STORE_WORLD_LEAN_MODULES, source_snapshot, snapshot_dir)
 }
 
 /// Cryptographic sidecar manifest (`base-oleans-manifest.json`) authenticating every base
 /// `STORE_WORLD_LEAN_MODULES` `.olean` in a cache directory against `semantics_blake3` and
 /// `lean_binary_sha256`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StoreWorldBaseOleansManifest {
-    pub schema: String,
-    pub semantics_blake3: String,
-    pub lean_binary_sha256: String,
-    pub modules: BTreeMap<String, String>,
-    pub manifest_blake3: String,
-}
+pub type StoreWorldBaseOleansManifest = BaseOleansManifest;
 
 /// Compute canonical domain-separated BLAKE3 over `StoreWorldBaseOleansManifest` fields.
 pub fn compute_store_world_base_oleans_manifest_blake3(
@@ -5265,87 +4778,27 @@ pub fn compute_store_world_base_oleans_manifest_blake3(
     lean_binary_sha256: &str,
     modules: &BTreeMap<String, String>,
 ) -> String {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(semantics_blake3.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(lean_binary_sha256.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(&(modules.len() as u64).to_le_bytes());
-    for (k, v) in modules {
-        buf.extend_from_slice(k.as_bytes());
-        buf.push(0);
-        buf.extend_from_slice(v.as_bytes());
-        buf.push(0);
-    }
-    blake3_domain(STORE_WORLD_BASE_OLEANS_MANIFEST_DOMAIN, &buf)
+    compute_base_oleans_manifest_blake3_for(
+        STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA,
+        STORE_WORLD_BASE_OLEANS_MANIFEST_DOMAIN,
+        semantics_blake3,
+        lean_binary_sha256,
+        modules,
+    )
 }
 
 /// Verify compiled-in `PINNED_STORE_WORLD_SEMANTICS_BLAKE3` (and optional `--expected-source-closure`).
-///
-/// Rejects any `--proof-dir` whose semantics closure hash disagrees fail-closed with
-/// `E_PCC_SEMANTICS_PIN_MISMATCH` unless `trust.allow_unpinned_semantics == true`.
-/// Returns `Ok(true)` when `semantics_blake3 == PINNED_STORE_WORLD_SEMANTICS_BLAKE3`, or
-/// `Ok(false)` when explicitly opted into `--allow-unpinned-semantics` on a non-pinned closure.
 pub fn verify_store_world_semantics_pin(
     semantics_blake3: &str,
     trust: &LeanTrustOptions,
 ) -> Result<bool, PccElfError> {
-    if let Some(ref explicit) = trust.expected_source_closure {
-        let norm = explicit.trim().to_ascii_lowercase();
-        if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(PccElfError::new(
-                "E_PCC_SEMANTICS_PIN_MISMATCH",
-                format!("invalid --expected-source-closure digest `{explicit}` (expected 64 hex chars)"),
-            ));
-        }
-        if semantics_blake3 != norm {
-            return Err(PccElfError::new(
-                "E_PCC_SEMANTICS_PIN_MISMATCH",
-                format!(
-                    "proof-dir semantics_blake3 ({semantics_blake3}) disagrees with --expected-source-closure ({norm})"
-                ),
-            ));
-        }
-    }
-
-    let matches_pin = semantics_blake3 == PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
-    if !matches_pin && !trust.allow_unpinned_semantics {
-        return Err(PccElfError::new(
-            "E_PCC_SEMANTICS_PIN_MISMATCH",
-            format!(
-                "proof-dir semantics_blake3 ({semantics_blake3}) disagrees with compiled-in PINNED_STORE_WORLD_SEMANTICS_BLAKE3 ({PINNED_STORE_WORLD_SEMANTICS_BLAKE3}); pass --allow-unpinned-semantics only for unpinned-dev runs"
-            ),
-        ));
-    }
-    Ok(matches_pin)
-}
-
-fn is_pinned_release_lean_trust(
-    trust: &LeanTrustOptions,
-    resolved_lean_binary_sha256: &str,
-) -> bool {
-    if trust.allow_unpinned_lean {
-        return false;
-    }
-    if let Some(ref explicit) = trust.expected_lean_sha256 {
-        if !explicit
-            .trim()
-            .eq_ignore_ascii_case(PINNED_LEAN_435_BINARY_SHA256)
-        {
-            return false;
-        }
-    }
-    if let Some(ref explicit_lib) = trust.expected_libleanshared_sha256 {
-        if !explicit_lib
-            .trim()
-            .eq_ignore_ascii_case(PINNED_LIBLEANSHARED_435_SHA256)
-        {
-            return false;
-        }
-    }
-    resolved_lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256
+    verify_semantics_closure_pin(
+        "proof-dir",
+        "PINNED_STORE_WORLD_SEMANTICS_BLAKE3",
+        semantics_blake3,
+        PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+        trust,
+    )
 }
 
 /// Closed enum describing which independent-kernel check mode ran for `verify-store-world-pcc`.
@@ -5361,8 +4814,7 @@ pub enum StoreWorldIndependentKernelMode {
 }
 
 /// Compute honest `trust_model` label for `VerifyStoreWorldPccReceipt` for a closed
-/// `StoreWorldIndependentKernelMode`, enforcing strict pinned release Lean 4.35, pinned semantics,
-/// authenticated base `.olean`s, and pinned external `--callee-store` (if used).
+/// `StoreWorldIndependentKernelMode`.
 pub fn compute_store_world_trust_model_for_mode(
     mode: StoreWorldIndependentKernelMode,
     semantics_pinned: bool,
@@ -5386,13 +4838,7 @@ pub fn compute_store_world_trust_model_for_mode(
     )
 }
 
-/// Compute honest `trust_model` label for `VerifyStoreWorldPccReceipt`, incorporating BOTH
-/// external `--callee-store` pinning (R9 P0) AND base `.olean` cache authentication (R9 P1 #4).
-///
-/// Requires strict pinned release Lean 4.35 (`lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256`),
-/// pinned semantics, authenticated base `.olean`s (cold build or explicit `--require-pinned-oleans`
-/// with `--expected-olean-blake3`), AND pinned external `--callee-store` (if used) to claim
-/// `"lean4.35+nanoda-8MB+leanchecker-paranoid"`.
+/// Compute honest `trust_model` label for `VerifyStoreWorldPccReceipt`.
 pub fn compute_store_world_trust_model_with_pins(
     independent_kernel: bool,
     semantics_pinned: bool,
@@ -5416,12 +4862,7 @@ pub fn compute_store_world_trust_model_with_pins(
     )
 }
 
-/// Mint release-consumable `authenticated_base_olean_pins` ONLY when ALL FOUR hold (R11 P1 #2 + R12 #1):
-/// 1. `base_oleans_authenticated == true` (cold build or externally pinned warm cache),
-/// 2. `semantics_pinned && !trust.allow_unpinned_semantics`,
-/// 3. `callee_store_pinned == true` (`!allow_unpinned_callee_store` and pinned/absent external store), AND
-/// 4. strict pinned release Lean 4.35 (`!allow_unpinned_lean`, no non-release `--expected-lean-sha256`
-///    / `--expected-libleanshared-sha256`, and `lean_binary_sha256 == PINNED_LEAN_435_BINARY_SHA256`).
+/// Mint release-consumable `authenticated_base_olean_pins` ONLY on release-pinned inputs.
 pub fn compute_authenticated_base_olean_pins(
     base_olean_pins: &BTreeMap<String, String>,
     base_oleans_authenticated: bool,
@@ -5461,147 +4902,22 @@ pub fn compute_store_world_trust_model(
     )
 }
 
-fn check_store_world_pinned_olean_expectations(
-    mod_name: &str,
-    actual_hash: &str,
-    trust: &LeanTrustOptions,
-) -> Result<(), PccElfError> {
-    let has_pins = !trust.expected_olean_blake3.is_empty();
-    if trust.require_pinned_oleans && !has_pins {
-        return Err(PccElfError::new(
-            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
-            "pinned .olean verification required (--require-pinned-oleans), but no --expected-olean-blake3 pins were supplied",
-        ));
-    }
-    if has_pins {
-        let Some(expected_hash) = trust.expected_olean_blake3.get(mod_name) else {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
-                format!("expected_olean_blake3 pin table missing module `{mod_name}`"),
-            ));
-        };
-        if actual_hash != expected_hash {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
-                format!(
-                    "module `{mod_name}.olean` BLAKE3 ({actual_hash}) disagrees with pinned expected BLAKE3 ({expected_hash})"
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn verify_and_read_store_world_base_oleans_manifest(
     olean_dir: &Path,
     expected_semantics_blake3: &str,
     expected_lean_binary_sha256: &str,
     trust: &LeanTrustOptions,
 ) -> Result<(StoreWorldBaseOleansManifest, BTreeMap<String, VerifiedOleanBytes>), PccElfError> {
-    let manifest_path = olean_dir.join(STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME);
-    let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
-        PccElfError::new(
-            "E_PCC_OLEAN_CACHE_TAMPERED",
-            format!(
-                "missing cryptographic base `.olean` manifest {} (refusing bare/unmanifested `.olean` files)",
-                manifest_path.display()
-            ),
-        )
-    })?;
-    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
-        return Err(PccElfError::new(
-            "E_PCC_OLEAN_CACHE_TAMPERED",
-            format!(
-                "base `.olean` manifest {} must be a regular non-symlink file",
-                manifest_path.display()
-            ),
-        ));
-    }
-
-    let raw = fs::read_to_string(&manifest_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_OLEAN_CACHE_TAMPERED",
-            format!("failed reading base `.olean` manifest {}: {e}", manifest_path.display()),
-        )
-    })?;
-    let manifest: StoreWorldBaseOleansManifest = serde_json::from_str(&raw).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_OLEAN_CACHE_TAMPERED",
-            format!("malformed base `.olean` manifest {}: {e}", manifest_path.display()),
-        )
-    })?;
-
-    let expected_manifest_hash = compute_store_world_base_oleans_manifest_blake3(
-        &manifest.semantics_blake3,
-        &manifest.lean_binary_sha256,
-        &manifest.modules,
-    );
-    if manifest.schema != STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA
-        || manifest.semantics_blake3 != expected_semantics_blake3
-        || manifest.lean_binary_sha256 != expected_lean_binary_sha256
-        || manifest.manifest_blake3 != expected_manifest_hash
-        || manifest.modules.len() != STORE_WORLD_LEAN_MODULES.len()
-    {
-        return Err(PccElfError::new(
-            "E_PCC_OLEAN_CACHE_TAMPERED",
-            format!(
-                "base `.olean` manifest at {} failed semantics_blake3/lean_binary_sha256/integrity check (expected semantics={}, manifest semantics={})",
-                manifest_path.display(),
-                expected_semantics_blake3,
-                manifest.semantics_blake3
-            ),
-        ));
-    }
-
-    let mut verified_map: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
-    for &mod_name in STORE_WORLD_LEAN_MODULES {
-        let Some(recorded_hash) = manifest.modules.get(mod_name) else {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("base `.olean` manifest missing module `{mod_name}`"),
-            ));
-        };
-        let olean_path = olean_dir.join(format!("{mod_name}.olean"));
-        let meta = fs::symlink_metadata(&olean_path).map_err(|_| {
-            PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("base `.olean` cache missing `{mod_name}.olean` listed in manifest"),
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!(
-                    "base `.olean` {} must be a regular non-symlink file",
-                    olean_path.display()
-                ),
-            ));
-        }
-        let bytes = fs::read(&olean_path).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("failed reading `{}`: {e}", olean_path.display()),
-            )
-        })?;
-        let verified = VerifiedOleanBytes::from_authenticated_bytes(
-            bytes,
-            recorded_hash,
-            "E_PCC_OLEAN_CACHE_TAMPERED",
-            &format!("tampered base `.olean` `{mod_name}.olean`"),
-        )?;
-        check_store_world_pinned_olean_expectations(mod_name, verified.blake3(), trust)?;
-        verified_map.insert(mod_name.to_string(), verified);
-    }
-
-    Ok((manifest, verified_map))
+    verify_and_read_shared_base_oleans_manifest(
+        &STORE_WORLD_BASE_SPEC,
+        olean_dir,
+        expected_semantics_blake3,
+        expected_lean_binary_sha256,
+        trust,
+    )
 }
 
 /// Verify `base-oleans-manifest.json` and EVERY base `.olean` file in `olean_dir` fail-closed.
-///
-/// Rejects bare `.olean`s, symlinked `.olean`/manifest files, corrupt JSON, mismatched
-/// `semantics_blake3` / `lean_binary_sha256` / `manifest_blake3`, or any byte mismatch with
-/// `E_PCC_OLEAN_CACHE_TAMPERED` (and enforces `trust.expected_olean_blake3` /
-/// `trust.require_pinned_oleans` with `E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED`).
 pub fn verify_store_world_base_oleans_manifest(
     olean_dir: &Path,
     expected_semantics_blake3: &str,
@@ -5618,40 +4934,15 @@ pub fn verify_store_world_base_oleans_manifest(
 }
 
 /// Stage ONLY already-verified in-memory `VerifiedOleanBytes` for `STORE_WORLD_LEAN_MODULES`
-/// into private read-only `staged_base_dir` (`0o400` files inside `0o500` dir). Never touches or
-/// re-reads any external cache directory!
+/// into private read-only `staged_base_dir` (`0o400` files inside `0o500` dir).
 pub fn stage_admitted_store_world_base_oleans_from_verified(
     base_oleans: &BTreeMap<String, VerifiedOleanBytes>,
     staged_base_dir: &Path,
 ) -> Result<(), PccElfError> {
-    set_mode_checked(staged_base_dir, 0o700)?;
-
-    for &mod_name in STORE_WORLD_LEAN_MODULES {
-        let verified = base_oleans.get(mod_name).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_OLEAN_CACHE_TAMPERED",
-                format!("verified base `.olean` map missing module `{mod_name}`"),
-            )
-        })?;
-        let staged_path = staged_base_dir.join(format!("{mod_name}.olean"));
-        fs::write(&staged_path, verified.as_bytes()).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed staging `{mod_name}.olean`: {e}"),
-            )
-        })?;
-        set_mode_checked(&staged_path, 0o400)?;
-    }
-
-    set_mode_checked(staged_base_dir, 0o500)?;
-    Ok(())
+    stage_verified_oleans_into_dir(STORE_WORLD_LEAN_MODULES, base_oleans, staged_base_dir, true)
 }
 
-/// Authenticate and stage ONLY the explicitly admitted `STORE_WORLD_LEAN_MODULES` `.olean`s
-/// from `olean_dir` (verified against `base-oleans-manifest.json` + optional
-/// `--expected-olean-blake3` pins) into private read-only `staged_base_dir` (`0o400` files inside
-/// `0o500` dir). Any extra/rogue `.olean` (such as `StoreWorldPccVerify.olean`) sitting in
-/// `--olean-dir` is NEVER staged and NEVER placed on `LEAN_PATH`.
+/// Authenticate and stage ONLY `STORE_WORLD_LEAN_MODULES` `.olean`s into `staged_base_dir`.
 pub fn stage_admitted_store_world_base_oleans(
     olean_dir: &Path,
     expected_semantics_blake3: &str,
@@ -5675,450 +4966,24 @@ struct EnsureStoreWorldOleansParams<'a> {
     semantics_blake3: &'a str,
     explicit_olean_dir: Option<&'a Path>,
     is_registering: bool,
-    sandbox: &'a StoreWorldSandbox,
+    sandbox: &'a LeanSandbox,
     trust: &'a LeanTrustOptions,
 }
 
 fn ensure_store_world_oleans(
     params: EnsureStoreWorldOleansParams<'_>,
 ) -> Result<(BTreeMap<String, VerifiedOleanBytes>, bool), PccElfError> {
-    let EnsureStoreWorldOleansParams {
-        source_snapshot,
-        lean_bin,
-        lean_binary_sha256,
-        semantics_blake3,
-        explicit_olean_dir,
-        is_registering,
-        sandbox,
-        trust,
-    } = params;
-    let olean_dir = match explicit_olean_dir {
-        Some(p) => {
-            fs::create_dir_all(p).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!("failed creating olean dir {}: {e}", p.display()),
-                )
-            })?;
-            fs::canonicalize(p).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!("failed canonicalizing olean dir {}: {e}", p.display()),
-                )
-            })?
-        }
-        None => {
-            let root = resolve_private_olean_cache_root()?;
-            let lean_tag = &lean_binary_sha256[..lean_binary_sha256.len().min(12)];
-            let dir = root.join(format!("storeworld_v2_{}_{lean_tag}", &semantics_blake3[..16]));
-            fs::create_dir_all(&dir).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_TEMP_IO",
-                    format!("failed creating private olean cache dir {}: {e}", dir.display()),
-                )
-            })?;
-            set_mode_checked(&dir, 0o700)?;
-            fs::canonicalize(&dir).unwrap_or(dir)
-        }
-    };
-
-    let manifest_path = olean_dir.join(STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME);
-    let has_any_existing_olean = STORE_WORLD_LEAN_MODULES
-        .iter()
-        .any(|m| fs::symlink_metadata(olean_dir.join(format!("{m}.olean"))).is_ok());
-    let has_warm_cache = fs::symlink_metadata(&manifest_path).is_ok() || has_any_existing_olean;
-    let has_external_base_pins =
-        trust.require_pinned_oleans && !trust.expected_olean_blake3.is_empty();
-
-    if trust.require_pinned_oleans && trust.expected_olean_blake3.is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED",
-            "pinned .olean verification required (--require-pinned-oleans), but no --expected-olean-blake3 pins were supplied",
-        ));
-    }
-
-    if has_warm_cache {
-        if has_external_base_pins {
-            // Externally pinned warm cache: authenticate manifest + every module against
-            // explicit `--expected-olean-blake3` pins BEFORE staging or elaboration!
-            let (_manifest, verified_map) = verify_and_read_store_world_base_oleans_manifest(
-                &olean_dir,
-                semantics_blake3,
-                lean_binary_sha256,
-                trust,
-            )?;
-            return Ok((verified_map, true));
-        }
-        if is_registering {
-            if explicit_olean_dir.is_some() {
-                return Err(PccElfError::new(
-                    "E_PCC_REGISTER_UNPINNED_BASE_CACHE",
-                    format!(
-                        "--register-store refuses unpinned warm --olean-dir `{}`; pass an empty --olean-dir for a clean cold build or supply --require-pinned-oleans with explicit --expected-olean-blake3 pins",
-                        olean_dir.display()
-                    ),
-                ));
-            }
-            // Default private cache during `--register-store` without external per-module pins:
-            // fall through to force a clean cold build from `sandbox.src_snapshot`!
-        } else if explicit_olean_dir.is_some() {
-            if !trust.allow_unpinned_base_cache {
-                return Err(PccElfError::new(
-                    "E_PCC_UNPINNED_BASE_CACHE_FORBIDDEN",
-                    format!(
-                        "refusing unpinned warm --olean-dir `{}` pre-elaboration; pass an empty --olean-dir for a clean cold build, supply --require-pinned-oleans --expected-olean-blake3 <MOD=HEX,...>, or pass --allow-unpinned-base-cache for downgraded unpinned-dev diagnostics",
-                        olean_dir.display()
-                    ),
-                ));
-            }
-            // Explicit `--allow-unpinned-base-cache` diagnostic opt-in: still verify manifest &
-            // bytes, but report `base_oleans_authenticated = false` (`trust_model = "unpinned-dev"`).
-            let (_manifest, verified_map) = verify_and_read_store_world_base_oleans_manifest(
-                &olean_dir,
-                semantics_blake3,
-                lean_binary_sha256,
-                trust,
-            )?;
-            return Ok((verified_map, false));
-        } else if trust.allow_unpinned_base_cache {
-            let (_manifest, verified_map) = verify_and_read_store_world_base_oleans_manifest(
-                &olean_dir,
-                semantics_blake3,
-                lean_binary_sha256,
-                trust,
-            )?;
-            return Ok((verified_map, false));
-        }
-        // Default private cache without `--allow-unpinned-base-cache` or external pins:
-        // fall through to force a clean cold build from pinned `sandbox.src_snapshot`!
-    }
-
-    // Fresh empty cache: materialize the exact pinned in-memory source snapshot into a private
-    // read-only sandbox `src_snapshot/` dir (`0o400` files in `0o500` dir) for zero-TOCTOU builds.
-    // Compile EVERY `.olean` inside private `sandbox.build_stage`, read & hash from private
-    // `sandbox.build_stage` BEFORE atomically publishing to `olean_dir`, and return those
-    // `VerifiedOleanBytes` directly (ZERO re-read from `olean_dir`!).
-    materialize_readonly_store_world_source_snapshot(source_snapshot, &sandbox.src_snapshot)?;
-
-    let mut modules: BTreeMap<String, String> = BTreeMap::new();
-    let mut verified_map: BTreeMap<String, VerifiedOleanBytes> = BTreeMap::new();
-    for &mod_name in STORE_WORLD_LEAN_MODULES {
-        let src_path = sandbox.src_snapshot.join(format!("{mod_name}.lean"));
-        let olean_path = olean_dir.join(format!("{mod_name}.olean"));
-        let build_stage_olean = sandbox.build_stage.join(format!("{mod_name}.olean"));
-        let private_tmp_olean = sandbox.build_stage.join(format!(
-            ".{mod_name}.olean.compile.{}.{}",
-            std::process::id(),
-            STORE_WORLD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut cmd = Command::new(lean_bin);
-        cmd.arg("-R")
-            .arg(&sandbox.src_snapshot)
-            .arg("-o")
-            .arg(&private_tmp_olean)
-            .arg(&src_path);
-        apply_scrubbed_lean_env_with_paths(
-            &mut cmd,
-            lean_bin,
-            &sandbox.cwd,
-            &sandbox.home,
-            &sandbox.tmp,
-            &[sandbox.build_stage.as_path()],
-        );
-        let out = run_cmd_timeout(
-            cmd,
-            STORE_WORLD_OLEAN_BUILD_TIMEOUT_MS,
-            &format!("lean -o {mod_name}.olean"),
-        )?;
-        if !out.success || out.exit_code != Some(0) {
-            let _ = fs::remove_file(&private_tmp_olean);
-            return Err(PccElfError::new(
-                "E_PCC_PROOF_LIB_BUILD_FAILED",
-                format!(
-                    "failed compiling `{mod_name}.lean` into private sandbox build_stage (exit {:?})",
-                    out.exit_code
-                ),
-            )
-            .with_lean_details(
-                out.elapsed_ms,
-                Vec::new(),
-                Some(format!("{}\n{}", out.stdout, out.stderr)),
-            ));
-        }
-        let verified = VerifiedOleanBytes::from_private_sandbox_build(&private_tmp_olean)?;
-        if let Some(expected_hash) = trust
-            .expected_olean_blake3
-            .get(mod_name)
-            .or_else(|| trust.expected_olean_blake3.get(&format!("{mod_name}.olean")))
-        {
-            if !verified.blake3().eq_ignore_ascii_case(expected_hash.trim()) {
-                let _ = fs::remove_file(&private_tmp_olean);
-                return Err(PccElfError::new(
-                    "E_RELEASE_BASE_TAMPERED",
-                    format!(
-                        "cold-built module `{mod_name}.olean` BLAKE3 ({}) disagrees with pinned expected BLAKE3 ({})",
-                        verified.blake3(),
-                        expected_hash.trim()
-                    ),
-                ));
-            }
-        }
-        if let Err(err) =
-            check_store_world_pinned_olean_expectations(mod_name, verified.blake3(), trust)
-        {
-            let _ = fs::remove_file(&private_tmp_olean);
-            return Err(err);
-        }
-        fs::rename(&private_tmp_olean, &build_stage_olean).map_err(|e| {
-            let _ = fs::remove_file(&private_tmp_olean);
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed staging compiled dependency `{mod_name}.olean`: {e}"),
-            )
-        })?;
-        set_mode_checked(&build_stage_olean, 0o400)?;
-
-        // Atomically publish the already-verified private bytes to external `olean_dir` using
-        // exclusive `create_new(true)` temp files + `sync_all()` + `rename` (R10 P1-4).
-        let pub_tmp = write_unique_exclusive_tmp(
-            &olean_dir,
-            &format!("{mod_name}.olean"),
-            verified.as_bytes(),
-        )?;
-        fs::rename(&pub_tmp, &olean_path).map_err(|e| {
-            let _ = fs::remove_file(&pub_tmp);
-            PccElfError::new(
-                "E_PCC_TEMP_IO",
-                format!("failed moving `{mod_name}.olean` into cache: {e}"),
-            )
-        })?;
-        modules.insert(mod_name.to_string(), verified.blake3().to_string());
-        verified_map.insert(mod_name.to_string(), verified);
-    }
-
-    let manifest_blake3 = compute_store_world_base_oleans_manifest_blake3(
-        semantics_blake3,
-        lean_binary_sha256,
-        &modules,
-    );
-    let manifest = StoreWorldBaseOleansManifest {
-        schema: STORE_WORLD_BASE_OLEANS_MANIFEST_SCHEMA.to_string(),
-        semantics_blake3: semantics_blake3.to_string(),
-        lean_binary_sha256: lean_binary_sha256.to_string(),
-        modules,
-        manifest_blake3,
-    };
-    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed serializing base olean manifest: {e}"),
-        )
-    })?;
-    let manifest_payload = format!("{manifest_json}\n");
-    let tmp_manifest = write_unique_exclusive_tmp(
-        &olean_dir,
-        STORE_WORLD_BASE_OLEANS_MANIFEST_FILENAME,
-        manifest_payload.as_bytes(),
-    )?;
-    fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_manifest);
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed renaming base olean manifest into place: {e}"),
-        )
-    })?;
-
-    Ok((verified_map, true))
-}
-
-fn is_pure_kernel_axiom(ax: &str) -> bool {
-    matches!(ax, "propext" | "Classical.choice" | "Quot.sound")
-}
-
-fn parse_and_validate_pure_kernel_axioms(
-    stdout: &str,
-    theorem_name: &str,
-) -> Result<Vec<String>, PccElfError> {
-    let prefix_dep = format!("'{theorem_name}' depends on axioms: [");
-    let prefix_none = format!("'{theorem_name}' does not depend on any axioms");
-    for line in stdout.lines() {
-        let t = line.trim();
-        if t == prefix_none {
-            return Ok(Vec::new());
-        }
-        if let Some(rest) = t.strip_prefix(&prefix_dep) {
-            let Some(inner) = rest.strip_suffix(']') else {
-                return Err(PccElfError::new(
-                    "E_PCC_AXIOM_AUDIT_FAILED",
-                    format!("malformed `#print axioms` line: `{t}`"),
-                ));
-            };
-            let axioms: Vec<String> = inner
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let forbidden: Vec<String> = axioms
-                .iter()
-                .filter(|a| !is_pure_kernel_axiom(a))
-                .cloned()
-                .collect();
-            if !forbidden.is_empty() {
-                return Err(PccElfError::new(
-                    "E_PCC_FORBIDDEN_AXIOM",
-                    format!(
-                        "theorem `{theorem_name}` depends on forbidden axiom(s): [{}]",
-                        forbidden.join(", ")
-                    ),
-                ));
-            }
-            return Ok(axioms);
-        }
-    }
-    Err(PccElfError::new(
-        "E_PCC_AXIOM_AUDIT_FAILED",
-        format!("missing `#print axioms` output for `{theorem_name}`"),
-    ))
-}
-
-fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
-    for line in stdout.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("Checked ") {
-            if let Some(num_str) = rest.strip_suffix(" declarations with no errors") {
-                if let Ok(n) = num_str.trim().parse::<usize>() {
-                    if n > 0 {
-                        return Some(n);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn inspect_export_closure(
-    export_path: &Path,
-    required_theorems: &[&str],
-) -> Result<(String, usize, String, Vec<String>), PccElfError> {
-    let raw_bytes = fs::read(export_path).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!("failed reading leanexport output: {e}"),
-        )
-    })?;
-    if raw_bytes.is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            "leanexport produced an empty file",
-        ));
-    }
-    let exported_bytes = raw_bytes.len();
-    let export_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
-    let mut names: BTreeMap<u64, String> = BTreeMap::from([(0u64, String::new())]);
-    let mut found_theorems: BTreeSet<String> = BTreeSet::new();
-    let mut axioms: BTreeSet<String> = BTreeSet::new();
-    let mut format_version: Option<String> = None;
-
-    for (line_idx, line_res) in BufReader::new(raw_bytes.as_slice()).lines().enumerate() {
-        let line = line_res.map_err(|e| {
-            PccElfError::new(
-                "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                format!("NDJSON read error line {}: {e}", line_idx + 1),
-            )
-        })?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let item: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                format!("malformed NDJSON line {}: {e}", line_idx + 1),
-            )
-        })?;
-        if let Some(ver) = item
-            .get("meta")
-            .and_then(|m| m.get("format"))
-            .and_then(|f| f.get("version"))
-            .and_then(|v| v.as_str())
-        {
-            format_version = Some(ver.to_string());
-        }
-        if let Some(index) = item.get("in").and_then(|v| v.as_u64()) {
-            if let Some(part) = item.get("str").or_else(|| item.get("num")) {
-                if let Some(pre_id) = part.get("pre").and_then(|v| v.as_u64()) {
-                    if let Some(prefix) = names.get(&pre_id) {
-                        if let Some(tail) = part
-                            .get("str")
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
-                            .or_else(|| {
-                                part.get("i").and_then(|v| v.as_u64()).map(|n| n.to_string())
-                            })
-                        {
-                            let full = if prefix.is_empty() {
-                                tail
-                            } else {
-                                format!("{prefix}.{tail}")
-                            };
-                            names.insert(index, full);
-                        }
-                    }
-                }
-            }
-        }
-        for kind in ["axiom", "thm"] {
-            if let Some(id) = item
-                .get(kind)
-                .and_then(|o| o.get("name"))
-                .and_then(|v| v.as_u64())
-            {
-                if let Some(name) = names.get(&id) {
-                    if kind == "axiom" {
-                        axioms.insert(name.clone());
-                    } else {
-                        found_theorems.insert(name.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    let format_version = format_version.ok_or_else(|| {
-        PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            "leanexport NDJSON missing meta.format.version",
-        )
-    })?;
-    for req in required_theorems {
-        if !found_theorems.contains(*req) {
-            return Err(PccElfError::new(
-                "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                format!("export closure omits required theorem `{req}`"),
-            ));
-        }
-    }
-    let forbidden: Vec<String> = axioms
-        .iter()
-        .filter(|a| !is_pure_kernel_axiom(a))
-        .cloned()
-        .collect();
-    if !forbidden.is_empty() {
-        return Err(PccElfError::new(
-            "E_PCC_FORBIDDEN_AXIOM",
-            format!(
-                "export closure declares forbidden axiom(s): [{}]",
-                forbidden.join(", ")
-            ),
-        ));
-    }
-    let ordered: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
-        .iter()
-        .filter(|a| axioms.contains(**a))
-        .map(|a| (*a).to_string())
-        .collect();
-    Ok((format_version, exported_bytes, export_blake3, ordered))
+    ensure_shared_base_closure_oleans(&EnsureBaseClosureOleansParams {
+        spec: &STORE_WORLD_BASE_SPEC,
+        source_snapshot: params.source_snapshot,
+        lean_bin: params.lean_bin,
+        lean_binary_sha256: params.lean_binary_sha256,
+        semantics_blake3: params.semantics_blake3,
+        explicit_olean_dir: params.explicit_olean_dir,
+        is_registering: params.is_registering,
+        sandbox: params.sandbox,
+        trust: params.trust,
+    })
 }
 
 // ============================================================================
@@ -6559,7 +5424,7 @@ pub fn authenticate_store_world_base_cache(
             "E_PCC_BASE_CACHE_OLEAN_MISMATCH",
             &format!("certified base cache `.olean` mismatch for `{mod_name}.olean`"),
         )?;
-        check_store_world_pinned_olean_expectations(mod_name, verified.blake3(), trust)?;
+        check_pinned_olean_expectations(mod_name, verified.blake3(), trust)?;
         verified_oleans.insert(mod_name.to_string(), verified);
     }
 
@@ -6582,7 +5447,7 @@ struct IndependentKernelRecheckParams<'a> {
     olean_paths: &'a [&'a Path],
     mod_name: &'a str,
     required_theorems: &'a [&'a str],
-    sandbox: &'a StoreWorldSandbox,
+    sandbox: &'a LeanSandbox,
     timeout_ms: u64,
     trust: &'a LeanTrustOptions,
     paranoid_mode: ParanoidCheckMode<'a>,
@@ -6610,173 +5475,45 @@ fn run_independent_dual_kernel_recheck(
         trust,
         ref paranoid_mode,
     } = *params;
-    let ind_tools = resolve_and_verify_independent_kernel_tools(lean_bin, trust)?;
-    let export_path = sandbox.root.join(format!("{mod_name}.export.ndjson"));
-
-    // Step 1: `leanexport`
-    let mut exp_cmd = Command::new(&ind_tools.leanexport_bin);
-    exp_cmd.arg(mod_name).arg("--");
-    for req in required_theorems {
-        exp_cmd.arg(req);
-    }
-    apply_scrubbed_lean_env_with_paths(
-        &mut exp_cmd,
-        lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        olean_paths,
-    );
-    let exp_out = run_cmd_timeout(exp_cmd, timeout_ms, "leanexport")?;
-    if !exp_out.success || exp_out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!("leanexport failed (exit {:?})", exp_out.exit_code),
-        )
-        .with_lean_details(
-            exp_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", exp_out.stdout, exp_out.stderr)),
-        ));
-    }
-    fs::write(&export_path, exp_out.stdout.as_bytes()).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_TEMP_IO",
-            format!("failed writing export file: {e}"),
-        )
-    })?;
-
-    let (format_version, exported_bytes, export_blake3, axioms) =
-        inspect_export_closure(&export_path, required_theorems)?;
-
-    // Step 2: `nanoda_bin` (strict 8 MB stack)
-    let cfg_path = sandbox.root.join("nanoda_8mb.json");
-    let cfg = serde_json::json!({
-        "export_file_path": export_path.display().to_string(),
-        "use_stdin": false,
-        "num_threads": 1,
-        "stack_size_bytes": STORE_WORLD_NANODA_STACK_BYTES,
-        "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
-        "unpermitted_axiom_hard_error": true,
-        "unsafe_permit_all_axioms": false,
-        "nat_extension": true,
-        "string_extension": true,
-        "print_success_message": true,
-        "pp_to_stdout": true
-    });
-    fs::write(
-        &cfg_path,
-        serde_json::to_vec_pretty(&cfg).unwrap_or_default(),
-    )
-    .map_err(|e| PccElfError::new("E_PCC_TEMP_IO", format!("failed writing nanoda cfg: {e}")))?;
-
-    let mut nan_cmd = Command::new(&ind_tools.nanoda_bin);
-    nan_cmd.arg(&cfg_path);
-    apply_scrubbed_lean_env_with_paths(
-        &mut nan_cmd,
-        lean_bin,
-        &sandbox.cwd,
-        &sandbox.home,
-        &sandbox.tmp,
-        &[],
-    );
-    let nan_out = run_cmd_timeout(nan_cmd, timeout_ms, "nanoda_bin (8 MB stack)")?;
-    if !nan_out.success || nan_out.exit_code != Some(0) {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            format!(
-                "nanoda_bin (8 MB stack) rejected export (exit {:?})",
-                nan_out.exit_code
-            ),
-        )
-        .with_lean_details(
-            nan_out.elapsed_ms,
-            Vec::new(),
-            Some(format!("{}\n{}", nan_out.stdout, nan_out.stderr)),
-        ));
-    }
-    let Some(checked) = parse_nanoda_checked_count(&nan_out.stdout) else {
-        return Err(PccElfError::new(
-            "E_PCC_INDEPENDENT_KERNEL_FAILED",
-            "nanoda_bin exited 0 without `Checked N declarations with no errors` sentinel",
-        ));
-    };
-
-    // Step 3: `leanchecker-paranoid --fresh --verbose <mod_name>` (only under FullFresh!)
-    let (leanchecker_paranoid_passed, leanchecker_paranoid_ms) = match paranoid_mode {
-        ParanoidCheckMode::FullFresh => {
-            let paranoid_timeout_ms =
-                timeout_ms.max(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
-            let mut lc_cmd = Command::new(&ind_tools.leanchecker_paranoid_bin);
-            lc_cmd.args(["--fresh", "--verbose", mod_name]);
-            apply_scrubbed_lean_env_with_paths(
-                &mut lc_cmd,
-                lean_bin,
-                &sandbox.cwd,
-                &sandbox.home,
-                &sandbox.tmp,
-                olean_paths,
-            );
-            let lc_out =
-                run_cmd_timeout(lc_cmd, paranoid_timeout_ms, "leanchecker-paranoid --fresh")?;
-            if !lc_out.success || lc_out.exit_code != Some(0) {
-                return Err(PccElfError::new(
-                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                    format!(
-                        "leanchecker-paranoid --fresh rejected `{mod_name}` (exit {:?})",
-                        lc_out.exit_code
-                    ),
-                )
-                .with_lean_details(
-                    lc_out.elapsed_ms,
-                    Vec::new(),
-                    Some(format!("{}\n{}", lc_out.stdout, lc_out.stderr)),
-                ));
-            }
-            if let Err(reason) =
-                validate_leanchecker_paranoid_output(mod_name, &lc_out.stdout, &lc_out.stderr)
-            {
-                return Err(PccElfError::new(
-                    "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                    format!(
-                        "leanchecker-paranoid --fresh sentinel/diagnostic check failed for `{mod_name}`: {reason}"
-                    ),
-                )
-                .with_lean_details(
-                    lc_out.elapsed_ms,
-                    Vec::new(),
-                    Some(format!("{}\n{}", lc_out.stdout, lc_out.stderr)),
-                ));
-            }
-            (true, lc_out.elapsed_ms)
-        }
+    let run_paranoid = match paranoid_mode {
+        ParanoidCheckMode::FullFresh => true,
         ParanoidCheckMode::CertifiedBaseCache(auth_base) => {
-            // Double-check invariant on the authenticated handle (guaranteed true by constructor).
             if !auth_base.cert().paranoid_verified || !auth_base.cert().nanoda_8mb_verified {
                 return Err(PccElfError::new(
                     "E_PCC_BASE_CACHE_TAMPERED",
                     "authenticated base cache missing paranoid/nanoda certification invariant",
                 ));
             }
-            (false, 0)
+            false
         }
     };
-
+    let out = run_shared_dual_kernel_recheck(&SharedDualKernelParams {
+        lean_bin,
+        olean_paths,
+        mod_name,
+        required_theorems,
+        sandbox,
+        timeout_ms,
+        paranoid_timeout_ms: timeout_ms.max(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS),
+        run_paranoid,
+        leanexport_max_bytes: None,
+        trust,
+    })?;
     Ok(StoreWorldIndependentKernelReport {
         nanoda_passed: true,
-        nanoda_ms: nan_out.elapsed_ms,
-        nanoda_declarations_checked: checked,
-        nanoda_stack_size_bytes: STORE_WORLD_NANODA_STACK_BYTES,
-        leanexport_ms: exp_out.elapsed_ms,
-        exported_bytes,
-        export_blake3,
-        export_format_version: format_version,
-        axioms,
-        leanexport_sha256: ind_tools.leanexport_sha256,
-        nanoda_sha256: ind_tools.nanoda_sha256,
-        leanchecker_paranoid_passed,
-        leanchecker_paranoid_ms,
-        leanchecker_paranoid_sha256: ind_tools.leanchecker_paranoid_sha256,
+        nanoda_ms: out.nanoda_ms,
+        nanoda_declarations_checked: out.nanoda_declarations_checked,
+        nanoda_stack_size_bytes: out.nanoda_stack_size_bytes,
+        leanexport_ms: out.leanexport_ms,
+        exported_bytes: out.exported_bytes,
+        export_blake3: out.export_blake3,
+        export_format_version: out.export_format_version,
+        axioms: out.axioms,
+        leanexport_sha256: out.leanexport_sha256,
+        nanoda_sha256: out.nanoda_sha256,
+        leanchecker_paranoid_passed: out.leanchecker_paranoid_passed,
+        leanchecker_paranoid_ms: out.leanchecker_paranoid_ms,
+        leanchecker_paranoid_sha256: out.leanchecker_paranoid_sha256,
         exported_theorem_roots: required_theorems.iter().map(|s| (*s).to_string()).collect(),
     })
 }
@@ -6797,7 +5534,7 @@ pub fn run_certify_sw_base(args: &CertifySwBaseArgs) -> Result<StoreWorldBaseCer
     let ind_tools =
         resolve_and_verify_independent_kernel_tools(&verified_toolchain.lean_bin, &args.trust)?;
 
-    let sandbox = StoreWorldSandbox::create("certify_sw_base")?;
+    let sandbox = LeanSandbox::create("certify_sw_base")?;
     materialize_readonly_store_world_source_snapshot(&source_snapshot, &sandbox.src_snapshot)?;
 
     let mut olean_blake3: BTreeMap<String, String> = BTreeMap::new();
@@ -6846,7 +5583,7 @@ pub fn run_certify_sw_base(args: &CertifySwBaseArgs) -> Result<StoreWorldBaseCer
         }
         let verified = VerifiedOleanBytes::from_private_sandbox_build(&private_tmp_olean)?;
         if let Err(err) =
-            check_store_world_pinned_olean_expectations(mod_name, verified.blake3(), &args.trust)
+            check_pinned_olean_expectations(mod_name, verified.blake3(), &args.trust)
         {
             let _ = fs::remove_file(&private_tmp_olean);
             return Err(err);
@@ -7371,6 +6108,23 @@ pub fn run_verify_store_world_pcc_with_registration(
 
     // Execute verification FIRST (ZERO `--register-store` or `--write-builtin-manifest` side
     // effects until AFTER `ReleaseChecker::certify` succeeds!).
+    let pinned_release_tc = if args.independent_kernel
+        && semantics_pinned
+        && callee_store_pinned
+        && args.certified_base_cache.is_none()
+    {
+        match PinnedToolchain::classify(&verified_toolchain.lean_bin, &args.trust)? {
+            CustodyMode::PinnedRelease(tc) => Some(tc),
+            CustodyMode::DevUnpinned {
+                reason: _,
+                lean_bin: _,
+                lean_binary_sha256: _,
+            } => None,
+        }
+    } else {
+        None
+    };
+
     let (
         trust_model,
         stmt_blake3,
@@ -7384,303 +6138,93 @@ pub fn run_verify_store_world_pcc_with_registration(
         release_receipt,
         compiled_release_olean,
         release_certified,
-    ) = if args.independent_kernel
-        && semantics_pinned
-        && callee_store_pinned
-        && args.certified_base_cache.is_none()
-    {
-        if let CustodyMode::PinnedRelease(pinned_tc) =
-            PinnedToolchain::classify(&verified_toolchain.lean_bin, &args.trust)?
-        {
-            if !args.trust.expected_olean_blake3.is_empty() {
-                let compiled_pin =
-                    ReleaseBasePin::for_approved_closure(ApprovedSourceClosure::StoreWorld)
-                        .ok_or_else(|| {
-                            PccElfError::new(
-                                "E_RELEASE_BASE_UNAUTHENTICATED",
-                                "missing compiled-in ReleaseBasePin for StoreWorld closure",
-                            )
-                        })?;
-                compiled_pin.reject_conflicting_cli_pins(&args.trust.expected_olean_blake3)?;
-            }
-
-            let obligation = match (builtin_program_opt, parsed_opt.as_ref()) {
-                (Some(program), None) => {
-                    BoundObligation::for_store_world_builtin(StoreWorldBuiltinObligationInput {
-                        program,
-                        fn_name: &default_symbol,
-                        caller_len: witness.caller_len,
-                        linked_image_bytes,
-                        verified_callees: &verified_callees,
-                        static_stack_bound_bytes: witness.static_stack_bound_bytes,
-                        proof_dir: &canonical_proof_dir,
-                    })?
-                }
-                (None, Some(parsed)) => {
-                    BoundObligation::for_store_world_ssa(StoreWorldSsaObligationInput {
-                        parsed,
-                        fn_name: &default_symbol,
-                        caller_len: witness.caller_len,
-                        linked_image_bytes,
-                        verified_callees: &verified_callees,
-                        direct_sw_bindings: &direct_sw_bindings,
-                        sw_store: sw_store.as_ref(),
-                        admitted_sw_oleans: &admitted_sw_oleans,
-                        export_lifted: args.register_store.is_some(),
-                        static_stack_bound_bytes: witness.static_stack_bound_bytes,
-                        proof_dir: &canonical_proof_dir,
-                    })?
-                }
-                _ => {
-                    return Err(PccElfError::new(
-                        "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
-                        "inconsistent StoreWorldVerifySpec state",
-                    ));
-                }
-            };
-
-            let checker =
-                ReleaseChecker::new(pinned_tc, args.timeout_ms, args.olean_dir.clone());
-            let evidence = checker.certify(obligation)?;
-            let release_receipt = ReleaseReceipt::from_evidence(&evidence);
-
-            let pins = evidence.base_olean_pins().clone();
-            let ind_report = StoreWorldIndependentKernelReport {
-                nanoda_passed: true,
-                nanoda_ms: evidence.nanoda_ms(),
-                nanoda_declarations_checked: evidence.nanoda_declarations_checked(),
-                nanoda_stack_size_bytes: evidence.nanoda_stack_size_bytes(),
-                leanchecker_paranoid_passed: true,
-                leanchecker_paranoid_ms: evidence.leanchecker_paranoid_ms(),
-                leanchecker_paranoid_sha256: evidence.leanchecker_paranoid_sha256().to_string(),
-                leanexport_ms: evidence.leanexport_ms(),
-                exported_bytes: evidence.exported_bytes(),
-                export_blake3: evidence.export_blake3_hex(),
-                export_format_version: evidence.export_format_version().to_string(),
-                axioms: evidence.axioms().to_vec(),
-                leanexport_sha256: evidence.leanexport_sha256().to_string(),
-                nanoda_sha256: evidence.nanoda_sha256().to_string(),
-                exported_theorem_roots: evidence.verified_theorems().to_vec(),
-            };
-            let compiled_olean = evidence.compiled_module_olean().clone();
-            let release_trust_model = release_receipt.trust_model().to_string();
-            let release_receipt_b3 = release_receipt.receipt_blake3().to_string();
-            (
-                release_trust_model,
-                evidence.stmt_blake3().to_string(),
-                evidence.lean_ms(),
-                evidence.axioms().to_vec(),
-                pins.clone(),
-                Some(pins),
-                Some(ind_report),
-                None,
-                Some(release_receipt_b3),
-                Some(release_receipt),
-                Some(compiled_olean),
-                true,
-            )
-        } else {
-            // Non-release custody (dev / unpinned flags) -> DevDiagnostic ONLY!
-            let (lean_src, stmt_blake3, binding_theorems) =
-                match (builtin_program_opt, parsed_opt.as_ref()) {
-                    (Some(program), None) => {
-                        let caller_bytes = &linked_image_bytes[..witness.caller_len];
-                        let src = render_store_world_pcc_lean_module(
-                            program,
-                            caller_bytes,
-                            linked_image_bytes,
-                            &verified_callees,
-                        )?;
-                        let sb3 = blake3_domain(PCC_STORE_WORLD_STMT_DOMAIN, src.as_bytes());
-                        (src, sb3, Vec::new())
-                    }
-                    (None, Some(parsed)) => {
-                        let raw_linked_hash =
-                            blake3::hash(linked_image_bytes).to_hex().to_string();
-                        let raw_linked_hash_hex = Blake3Hex::parse(&raw_linked_hash)
-                            .map_err(|e| PccElfError::new(e.code, e.message))?;
-                        let caller_bytes = &linked_image_bytes[..witness.caller_len];
-                        render_store_world_ssa_pcc_lean_and_canonical_stmt(
-                            parsed,
-                            caller_bytes,
-                            linked_image_bytes,
-                            &verified_callees,
-                            &direct_sw_bindings,
-                            sw_store.as_ref(),
-                            register_canon_ids
-                                .as_ref()
-                                .map(|ids| (ids, &raw_linked_hash_hex)),
-                        )?
-                    }
-                    _ => {
-                        return Err(PccElfError::new(
-                            "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
-                            "inconsistent StoreWorldVerifySpec state",
-                        ));
-                    }
-                };
-            let sandbox = StoreWorldSandbox::create(&sandbox_tag)?;
-            let (verified_base_oleans, base_oleans_authenticated) =
-                ensure_store_world_oleans(EnsureStoreWorldOleansParams {
-                    source_snapshot: &source_snapshot,
-                    lean_bin: &verified_toolchain.lean_bin,
-                    lean_binary_sha256: &verified_toolchain.lean_binary_sha256,
-                    semantics_blake3: &semantics_blake3,
-                    explicit_olean_dir: args.olean_dir.as_deref(),
-                    is_registering: args.register_store.is_some(),
-                    sandbox: &sandbox,
-                    trust: &args.trust,
-                })?;
-            let base_olean_pins: BTreeMap<String, String> = verified_base_oleans
-                .iter()
-                .map(|(m, v)| (m.clone(), v.blake3().to_string()))
-                .collect();
-            let authenticated_base_olean_pins = compute_authenticated_base_olean_pins(
-                &base_olean_pins,
-                base_oleans_authenticated,
-                semantics_pinned,
-                callee_store_pinned,
-                &args.trust,
-                &verified_toolchain.lean_binary_sha256,
-            );
-            stage_admitted_store_world_base_oleans_from_verified(
-                &verified_base_oleans,
-                &sandbox.staged_base,
-            )?;
-            stage_admitted_sw_callee_oleans(&admitted_sw_oleans, &sandbox.staged_callees)?;
-
-            let mod_name: String = register_canon_ids
-                .as_ref()
-                .map(|ids| ids.lean_module().to_string())
-                .unwrap_or_else(|| "StoreWorldPccVerify".to_string());
-            let lean_path = sandbox.src.join(format!("{mod_name}.lean"));
-            let mod_olean_path = sandbox.out_olean.join(format!("{mod_name}.olean"));
-            fs::write(&lean_path, &lean_src).map_err(|e| {
-                PccElfError::new("E_PCC_TEMP_IO", format!("failed writing {mod_name}.lean: {e}"))
-            })?;
-            set_mode_checked(&lean_path, 0o400)?;
-
-            let olean_paths = build_store_world_lean_paths(
-                &sandbox.out_olean,
-                &sandbox.staged_base,
-                &sandbox.staged_callees,
-            );
-            let mut lean_cmd = Command::new(&verified_toolchain.lean_bin);
-            lean_cmd
-                .arg("-R")
-                .arg(&sandbox.src)
-                .arg("-o")
-                .arg(&mod_olean_path)
-                .arg(&lean_path);
-            apply_scrubbed_lean_env_with_paths(
-                &mut lean_cmd,
-                &verified_toolchain.lean_bin,
-                &sandbox.cwd,
-                &sandbox.home,
-                &sandbox.tmp,
-                &olean_paths,
-            );
-            let lean_out = run_cmd_timeout(lean_cmd, args.timeout_ms, "lean StoreWorldPccVerify")?;
-            set_mode_checked(&lean_path, 0o600)?;
-
-            let combined = if lean_out.stderr.is_empty() {
-                lean_out.stdout.clone()
-            } else if lean_out.stdout.is_empty() {
-                lean_out.stderr.clone()
-            } else {
-                format!("{}\n{}", lean_out.stdout, lean_out.stderr)
-            };
-            if !lean_out.success || lean_out.exit_code != Some(0) {
-                let err_code = classify_store_world_lean_failure(&combined);
-                return Err(PccElfError::new(
-                    err_code,
-                    format!(
-                        "Lean 4.35 rejected consumer-owned StoreWorld proof for `{program_label}` (exit {:?})",
-                        lean_out.exit_code
-                    ),
-                )
-                .with_lean_details(lean_out.elapsed_ms, Vec::new(), Some(combined)));
-            }
-
-            let mut required_theorems_owned: Vec<String> =
-                if let Some(ref canon_ids) = register_canon_ids {
-                    let ns = canon_ids.lean_module();
-                    vec![
-                        format!("{ns}.sw_store_world_pcc_sound"),
-                        format!("{ns}.sw_inclusive_resource_sound"),
-                        format!("{ns}.sw_entry_pre_nonvacuous"),
-                        canon_ids.lean_frame_theorem().to_string(),
-                        canon_ids.lean_resource_theorem().to_string(),
-                        canon_ids.lean_contract_theorem().to_string(),
-                    ]
-                } else {
-                    vec![
-                        "sw_store_world_pcc_sound".to_string(),
-                        "sw_inclusive_resource_sound".to_string(),
-                        "sw_entry_pre_nonvacuous".to_string(),
-                    ]
-                };
-            required_theorems_owned.extend(binding_theorems);
-            let required_theorems: Vec<&str> =
-                required_theorems_owned.iter().map(String::as_str).collect();
-
-            let mut axiom_set: BTreeSet<String> = BTreeSet::new();
-            for thm in &required_theorems {
-                for ax in parse_and_validate_pure_kernel_axioms(&lean_out.stdout, thm)? {
-                    axiom_set.insert(ax);
-                }
-            }
-            let axioms: Vec<String> = ["propext", "Classical.choice", "Quot.sound"]
-                .iter()
-                .filter(|a| axiom_set.contains(**a))
-                .map(|a| (*a).to_string())
-                .collect();
-
-            let ind_report =
-                run_independent_dual_kernel_recheck(&IndependentKernelRecheckParams {
-                    lean_bin: &verified_toolchain.lean_bin,
-                    olean_paths: &olean_paths,
-                    mod_name: &mod_name,
-                    required_theorems: &required_theorems,
-                    sandbox: &sandbox,
-                    timeout_ms: args.timeout_ms,
-                    trust: &args.trust,
-                    paranoid_mode: ParanoidCheckMode::FullFresh,
-                })?;
-            let raw_trust = compute_store_world_trust_model_for_mode(
-                StoreWorldIndependentKernelMode::FullParanoid,
-                semantics_pinned,
-                base_oleans_authenticated,
-                callee_store_pinned,
-                &args.trust,
-                &verified_toolchain.lean_binary_sha256,
-            );
-            let honest_trust = if raw_trust == RELEASE_TRUST_MODEL {
-                "unpinned-dev".to_string()
-            } else {
-                raw_trust
-            };
-            let diag = DevDiagnostic::new(
-                honest_trust,
-                "non-release custody run",
-                "store_world",
-                verified_toolchain.lean_binary_sha256.clone(),
-            );
-            (
-                diag.trust_model,
-                stmt_blake3,
-                lean_out.elapsed_ms,
-                axioms,
-                base_olean_pins,
-                authenticated_base_olean_pins,
-                Some(ind_report),
-                None,
-                None,
-                None,
-                None,
-                false,
-            )
+    ) = if let Some(pinned_tc) = pinned_release_tc {
+        if !args.trust.expected_olean_blake3.is_empty() {
+            let compiled_pin =
+                ReleaseBasePin::for_approved_closure(ApprovedSourceClosure::StoreWorld)
+                    .ok_or_else(|| {
+                        PccElfError::new(
+                            "E_RELEASE_BASE_UNAUTHENTICATED",
+                            "missing compiled-in ReleaseBasePin for StoreWorld closure",
+                        )
+                    })?;
+            compiled_pin.reject_conflicting_cli_pins(&args.trust.expected_olean_blake3)?;
         }
+
+        let obligation = match (builtin_program_opt, parsed_opt.as_ref()) {
+            (Some(program), None) => {
+                BoundObligation::for_store_world_builtin(StoreWorldBuiltinObligationInput {
+                    program,
+                    fn_name: &default_symbol,
+                    caller_len: witness.caller_len,
+                    linked_image_bytes,
+                    verified_callees: &verified_callees,
+                    static_stack_bound_bytes: witness.static_stack_bound_bytes,
+                    proof_dir: &canonical_proof_dir,
+                })?
+            }
+            (None, Some(parsed)) => {
+                BoundObligation::for_store_world_ssa(StoreWorldSsaObligationInput {
+                    parsed,
+                    fn_name: &default_symbol,
+                    caller_len: witness.caller_len,
+                    linked_image_bytes,
+                    verified_callees: &verified_callees,
+                    direct_sw_bindings: &direct_sw_bindings,
+                    sw_store: sw_store.as_ref(),
+                    admitted_sw_oleans: &admitted_sw_oleans,
+                    export_lifted: args.register_store.is_some(),
+                    static_stack_bound_bytes: witness.static_stack_bound_bytes,
+                    proof_dir: &canonical_proof_dir,
+                })?
+            }
+            _ => {
+                return Err(PccElfError::new(
+                    "E_PCC_STORE_WORLD_WITNESS_MISMATCH",
+                    "inconsistent StoreWorldVerifySpec state",
+                ));
+            }
+        };
+
+        let checker = ReleaseChecker::new(pinned_tc, args.timeout_ms, args.olean_dir.clone());
+        let evidence = checker.certify(obligation)?;
+        let release_receipt = ReleaseReceipt::from_evidence(&evidence);
+
+        let pins = evidence.base_olean_pins().clone();
+        let ind_report = StoreWorldIndependentKernelReport {
+            nanoda_passed: true,
+            nanoda_ms: evidence.nanoda_ms(),
+            nanoda_declarations_checked: evidence.nanoda_declarations_checked(),
+            nanoda_stack_size_bytes: evidence.nanoda_stack_size_bytes(),
+            leanchecker_paranoid_passed: true,
+            leanchecker_paranoid_ms: evidence.leanchecker_paranoid_ms(),
+            leanchecker_paranoid_sha256: evidence.leanchecker_paranoid_sha256().to_string(),
+            leanexport_ms: evidence.leanexport_ms(),
+            exported_bytes: evidence.exported_bytes(),
+            export_blake3: evidence.export_blake3_hex(),
+            export_format_version: evidence.export_format_version().to_string(),
+            axioms: evidence.axioms().to_vec(),
+            leanexport_sha256: evidence.leanexport_sha256().to_string(),
+            nanoda_sha256: evidence.nanoda_sha256().to_string(),
+            exported_theorem_roots: evidence.verified_theorems().to_vec(),
+        };
+        let compiled_olean = evidence.compiled_module_olean().clone();
+        let release_trust_model = release_receipt.trust_model().to_string();
+        let release_receipt_b3 = release_receipt.receipt_blake3().to_string();
+        (
+            release_trust_model,
+            evidence.stmt_blake3().to_string(),
+            evidence.lean_ms(),
+            evidence.axioms().to_vec(),
+            pins.clone(),
+            Some(pins),
+            Some(ind_report),
+            None,
+            Some(release_receipt_b3),
+            Some(release_receipt),
+            Some(compiled_olean),
+            true,
+        )
     } else {
         // Non-release diagnostic / single-kernel / `--certified-base-cache` path:
         let (lean_src, stmt_blake3, binding_theorems) =
@@ -7739,7 +6283,7 @@ pub fn run_verify_store_world_pcc_with_registration(
             } else {
                 None
             };
-        let sandbox = StoreWorldSandbox::create(&sandbox_tag)?;
+        let sandbox = LeanSandbox::create(&sandbox_tag)?;
         let (verified_base_oleans, base_oleans_authenticated) = match auth_base_cache.as_ref() {
             Some(auth) => (auth.verified_oleans().clone(), true),
             None => ensure_store_world_oleans(EnsureStoreWorldOleansParams {
@@ -8345,7 +6889,7 @@ mod tests {
 
     #[test]
     fn store_world_base_olean_cache_rejects_bare_tampered_stale_symlink_and_unpinned_oleans() {
-        let sandbox = StoreWorldSandbox::create("base_olean_manifest_test").expect("sandbox");
+        let sandbox = LeanSandbox::create("base_olean_manifest_test").expect("sandbox");
         let olean_dir = sandbox.cwd.join("oleans");
         fs::create_dir_all(&olean_dir).expect("mkdir oleans");
         let canon_olean_dir = fs::canonicalize(&olean_dir).expect("canonicalize oleans");
@@ -8587,7 +7131,7 @@ mod tests {
 
     #[test]
     fn store_world_staged_base_excludes_rogue_oleans_and_lean_path_is_fresh_first() {
-        let sandbox = StoreWorldSandbox::create("staged_base_test").expect("sandbox");
+        let sandbox = LeanSandbox::create("staged_base_test").expect("sandbox");
         let olean_dir = sandbox.cwd.join("raw_sw_oleans");
         let proof_dir = sandbox.cwd.join("proofs");
         fs::create_dir_all(&olean_dir).expect("mkdir raw_sw_oleans");
@@ -8932,7 +7476,7 @@ fn bump_b(buf.u8 %state, %delta: i64) -> i64 {
             "two distinct contracts for identical machine bytes MUST get distinct Lean module names!"
         );
 
-        let sandbox = StoreWorldSandbox::create("coexist_test").expect("sandbox");
+        let sandbox = LeanSandbox::create("coexist_test").expect("sandbox");
         let reg_dir = sandbox.cwd.join("sw_store");
         let olean_a_src = sandbox.out_olean.join("a.olean");
         let olean_b_src = sandbox.out_olean.join("b.olean");
@@ -9517,7 +8061,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
 
     #[test]
     fn r14_verify_store_world_pcc_rejects_et_rel_for_dynamic_symbol() {
-        let sandbox = StoreWorldSandbox::create("r14_et_rel").expect("sandbox");
+        let sandbox = LeanSandbox::create("r14_et_rel").expect("sandbox");
         let et_rel_bytes = crate::pcc_elf::build_synthetic_elf64_obj_for_test(
             "sw_kv_store_v1",
             &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3],
@@ -9569,7 +8113,7 @@ fn outer_chain(buf.u8 %buf, %d: i64) -> i64 {{
     #[test]
     fn r19_p1_2_non_builtin_sw_child_isa_propagates_through_witness_validation_and_transitive_union()
     {
-        let sandbox = StoreWorldSandbox::create("r19_p1_2_sw_isa").expect("sandbox");
+        let sandbox = LeanSandbox::create("r19_p1_2_sw_isa").expect("sandbox");
         let reg = CalleeRegistry::with_builtin_proved_kernels();
         let beq = reg.find_by_name("bytes_eq_avx512").expect("bytes_eq_avx512");
         let k1 = reg.find_by_name("k1_avx2_lut").expect("k1_avx2_lut");
@@ -9837,7 +8381,7 @@ fn sw_parent_mixed(buf.u8 %a, buf.u8 %b, %n: i64, buf.u8 %out) -> i64 {{
 
     #[test]
     fn r27_p1_b_store_world_registration_persists_and_propagates_nested_body_subranges() {
-        let sandbox = StoreWorldSandbox::create("r27_p1_b_nested").expect("sandbox");
+        let sandbox = LeanSandbox::create("r27_p1_b_nested").expect("sandbox");
         let reg = CalleeRegistry::with_builtin_proved_kernels();
         let sem_b3 = PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
         let strict = LeanTrustOptions::default();
@@ -10110,7 +8654,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
             buf
         };
 
-        let sandbox = StoreWorldSandbox::create("r28_p2_2_sw_depth3_e2e").expect("sandbox");
+        let sandbox = LeanSandbox::create("r28_p2_2_sw_depth3_e2e").expect("sandbox");
         let reg = CalleeRegistry::with_builtin_proved_kernels();
         let sem_b3 = PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
         let strict = LeanTrustOptions::default();
@@ -10530,7 +9074,7 @@ fn kv_batch_outer(buf.u8 %state, %delta: i64) -> i64 {{
 
     #[test]
     fn r34_p1_a_builtin_store_world_authority_is_physically_disjoint_from_callable_store() {
-        let sandbox = StoreWorldSandbox::create("r34_p1_a_builtin_manifest").expect("sandbox");
+        let sandbox = LeanSandbox::create("r34_p1_a_builtin_manifest").expect("sandbox");
         let sem_b3 = PINNED_STORE_WORLD_SEMANTICS_BLAKE3;
 
         // 1. Attempting to publish a built-in `"wire_echo_be"` into callable
@@ -10837,7 +9381,7 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
 
     #[test]
     fn r35_p1_1_builtin_sw_manifest_predecessor_pin_and_chaining() {
-        let sandbox = StoreWorldSandbox::create("r35_p1_1_builtin_pin").expect("sandbox");
+        let sandbox = LeanSandbox::create("r35_p1_1_builtin_pin").expect("sandbox");
         let manifest_path = sandbox.cwd.join("builtin-sw-manifest.json");
 
         // 1. Unpaired flags fail closed with `E_PCC_BUILTIN_MANIFEST_PIN_REQUIRED`
@@ -11574,7 +10118,7 @@ fn sw_p2_5_fn(buf.u8 %state, %delta: i64) -> i64 {
         assert!(PinnedToolchain::verify(Path::new("/nonexistent/lean"), &custom_lib).is_err());
 
         let proof_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/gpu-lower/proofs");
-        let sandbox = StoreWorldSandbox::create("release_cutover").expect("sandbox");
+        let sandbox = LeanSandbox::create("release_cutover").expect("sandbox");
         let snap = SourceSnapshot::materialize_approved_closure(
             &sandbox.root.join("approved_sw_snap"),
             ApprovedSourceClosure::StoreWorld,

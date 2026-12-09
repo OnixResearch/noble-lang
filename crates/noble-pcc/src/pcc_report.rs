@@ -95,7 +95,7 @@ use crate::loader_image::{
 };
 
 use crate::pcc_elf::{
-    compute_proof_cache_key, extract_elf_dynamic_symbol_text_loader_view_only,
+    compute_proof_cache_key, read_u16_le, read_u32_le, read_u64_le, extract_elf_dynamic_symbol_text_loader_view_only,
     resolve_and_verify_lean_toolchain, LeanTrustOptions, VerifyElfPccReceipt,
     MAX_PCC_LINKED_TEXT_BYTES, MAX_PCC_TEXT_BYTES, PCC_PROOF_SCHEMA,
     PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
@@ -447,22 +447,131 @@ pub struct PinnedCalleeStore {
     store_blake3: String,
 }
 
+fn parse_expected_pin_digest(
+    expected_blake3: &str,
+    flag_name: &str,
+    field_name: &str,
+) -> Result<Blake3Hex, PccElfError> {
+    let expected_hex = Blake3Hex::parse(expected_blake3).map_err(|_| {
+        PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_STORE",
+            format!(
+                "invalid {flag_name} `{expected_blake3}` (expected 64-hex BLAKE3 digest)"
+            ),
+        )
+    })?;
+    validate_non_placeholder_digest(expected_hex.as_str(), field_name)
+        .map_err(|e| PccElfError::new("E_PCC_REPORT_UNPINNED_STORE", e.message))?;
+    Ok(expected_hex)
+}
+
+fn validate_non_placeholder_digests(
+    digests: &[(&str, &str)],
+    err_code: &'static str,
+) -> Result<(), PccElfError> {
+    for &(val, label) in digests {
+        validate_non_placeholder_digest(val, label)
+            .map_err(|e| PccElfError::new(err_code, e.message))?;
+    }
+    Ok(())
+}
+
+struct PinnedManifestLoadSpec<'a> {
+    flag_name: &'a str,
+    field_name: &'a str,
+    label: &'a str,
+    parse_err_code: &'static str,
+    deser_err_code: &'static str,
+    require_row_key: Option<&'a str>,
+}
+
+fn load_pinned_manifest_json<T: serde::de::DeserializeOwned>(
+    manifest_path: &Path,
+    expected_blake3: &str,
+    spec: &PinnedManifestLoadSpec<'_>,
+) -> Result<(T, String), PccElfError> {
+    let expected_hex = parse_expected_pin_digest(expected_blake3, spec.flag_name, spec.field_name)?;
+    let raw_bytes = fs::read(manifest_path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_REPORT_STORE_LOAD",
+            format!(
+                "failed reading pinned {} {}: {e}",
+                spec.label,
+                manifest_path.display()
+            ),
+        )
+    })?;
+    let actual_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
+    if actual_blake3 != expected_hex.as_str() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_STORE_PIN_MISMATCH",
+            format!(
+                "{} {} BLAKE3 `{actual_blake3}` disagrees with {} `{}`",
+                spec.label,
+                manifest_path.display(),
+                spec.flag_name,
+                expected_hex.as_str()
+            ),
+        ));
+    }
+    let raw_str = std::str::from_utf8(&raw_bytes).map_err(|e| {
+        PccElfError::new(
+            spec.deser_err_code,
+            format!(
+                "pinned {} {} is not valid UTF-8: {e}",
+                spec.label,
+                manifest_path.display()
+            ),
+        )
+    })?;
+    let raw_val = parse_strict_json_object(raw_str).map_err(|e| match e {
+        StrictJsonError::DuplicateKey(k) => PccElfError::new(
+            "E_PCC_DUPLICATE_JSON_KEY",
+            format!(
+                "pinned {} {} contains duplicate JSON object key `{k}`",
+                spec.label,
+                manifest_path.display()
+            ),
+        ),
+        other => PccElfError::new(
+            spec.parse_err_code,
+            format!(
+                "failed parsing pinned {} {}: {other}",
+                spec.label,
+                manifest_path.display()
+            ),
+        ),
+    })?;
+    validate_strict_json_object_rows(
+        &raw_val,
+        "entries",
+        spec.require_row_key,
+        &format!("pinned {} {}", spec.label, manifest_path.display()),
+    )
+    .map_err(|msg| PccElfError::new(spec.parse_err_code, msg))?;
+    let file: T = serde_json::from_value(raw_val).map_err(|e| {
+        PccElfError::new(
+            spec.deser_err_code,
+            format!(
+                "failed deserializing pinned {} {}: {e}",
+                spec.label,
+                manifest_path.display()
+            ),
+        )
+    })?;
+    Ok((file, actual_blake3))
+}
+
 impl PinnedCalleeStore {
     /// Load a scalar `CalleeRegistry` store from disk and authenticate its raw on-disk index JSON
     /// against `expected_blake3` (single-read, zero TOCTOU), verifying recursive dependencies and
     /// every record's cryptographic integrity fail-closed.
     pub fn load_pinned(store_path: &Path, expected_blake3: &str) -> Result<Self, PccElfError> {
-        let expected_hex = Blake3Hex::parse(expected_blake3).map_err(|_| {
-            PccElfError::new(
-                "E_PCC_REPORT_UNPINNED_STORE",
-                format!(
-                    "invalid --expected-callee-store-blake3 `{expected_blake3}` (expected 64-hex BLAKE3 digest)"
-                ),
-            )
-        })?;
-        validate_non_placeholder_digest(expected_hex.as_str(), "expected_callee_store_blake3")
-            .map_err(|e| PccElfError::new("E_PCC_REPORT_UNPINNED_STORE", e.message))?;
-
+        let expected_hex = parse_expected_pin_digest(
+            expected_blake3,
+            "--expected-callee-store-blake3",
+            "expected_callee_store_blake3",
+        )?;
         let (registry, actual_opt) =
             CalleeRegistry::with_builtin_and_store_with_blake3(Some(store_path)).map_err(|e| {
                 if e.code == "E_PCC_DUPLICATE_JSON_KEY" {
@@ -554,20 +663,11 @@ impl PinnedStoreWorldCalleeStore {
     /// against `expected_blake3` (single-read, zero TOCTOU), verifying recursive dependencies and
     /// every record's cryptographic integrity fail-closed.
     pub fn load_pinned(store_path: &Path, expected_blake3: &str) -> Result<Self, PccElfError> {
-        let expected_hex = Blake3Hex::parse(expected_blake3).map_err(|_| {
-            PccElfError::new(
-                "E_PCC_REPORT_UNPINNED_STORE",
-                format!(
-                    "invalid --expected-store-world-callee-store-blake3 `{expected_blake3}` (expected 64-hex BLAKE3 digest)"
-                ),
-            )
-        })?;
-        validate_non_placeholder_digest(
-            expected_hex.as_str(),
+        let expected_hex = parse_expected_pin_digest(
+            expected_blake3,
+            "--expected-store-world-callee-store-blake3",
             "expected_store_world_callee_store_blake3",
-        )
-        .map_err(|e| PccElfError::new("E_PCC_REPORT_UNPINNED_STORE", e.message))?;
-
+        )?;
         let (store, actual_blake3) = StoreWorldCalleeStore::load_from_path_with_blake3(store_path)
             .map_err(|e| {
                 if e.code == "E_PCC_DUPLICATE_JSON_KEY" {
@@ -641,83 +741,19 @@ impl PinnedBuiltinStoreWorldManifest {
     /// `"export_blake3"` JSON key presence (`R34 P2-1`), canonical built-in invariants, and
     /// `independent_kernel_verified == export_blake3.is_some()` fail-closed.
     pub fn load_pinned(manifest_path: &Path, expected_blake3: &str) -> Result<Self, PccElfError> {
-        let expected_hex = Blake3Hex::parse(expected_blake3).map_err(|_| {
-            PccElfError::new(
-                "E_PCC_REPORT_UNPINNED_STORE",
-                format!(
-                    "invalid --expected-builtin-sw-manifest-blake3 `{expected_blake3}` (expected 64-hex BLAKE3 digest)"
-                ),
-            )
-        })?;
-        validate_non_placeholder_digest(
-            expected_hex.as_str(),
-            "expected_builtin_sw_manifest_blake3",
-        )
-        .map_err(|e| PccElfError::new("E_PCC_REPORT_UNPINNED_STORE", e.message))?;
-
-        let raw_bytes = fs::read(manifest_path).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_STORE_LOAD",
-                format!(
-                    "failed reading pinned built-in StoreWorld manifest {}: {e}",
-                    manifest_path.display()
-                ),
-            )
-        })?;
-        let actual_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
-        if actual_blake3 != expected_hex.as_str() {
-            return Err(PccElfError::new(
-                "E_PCC_REPORT_STORE_PIN_MISMATCH",
-                format!(
-                    "built-in StoreWorld manifest {} BLAKE3 `{actual_blake3}` disagrees with --expected-builtin-sw-manifest-blake3 `{}`",
-                    manifest_path.display(),
-                    expected_hex.as_str()
-                ),
-            ));
-        }
-
-        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
-                format!(
-                    "pinned built-in StoreWorld manifest {} is not valid UTF-8: {e}",
-                    manifest_path.display()
-                ),
-            )
-        })?;
-        let raw_val = parse_strict_json_object(raw_str).map_err(|e| match e {
-            StrictJsonError::DuplicateKey(k) => PccElfError::new(
-                "E_PCC_DUPLICATE_JSON_KEY",
-                format!(
-                    "pinned built-in StoreWorld manifest {} contains duplicate JSON object key `{k}`",
-                    manifest_path.display()
-                ),
-            ),
-            other => PccElfError::new(
-                "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
-                format!(
-                    "failed parsing pinned built-in StoreWorld manifest {}: {other}",
-                    manifest_path.display()
-                ),
-            ),
-        })?;
-        validate_strict_json_object_rows(
-            &raw_val,
-            "entries",
-            Some("export_blake3"),
-            &format!("pinned built-in StoreWorld manifest {}", manifest_path.display()),
-        )
-        .map_err(|msg| PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", msg))?;
-        let file: PinnedBuiltinStoreWorldManifestFile =
-            serde_json::from_value(raw_val).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
-                    format!(
-                        "failed deserializing pinned built-in StoreWorld manifest {}: {e}",
-                        manifest_path.display()
-                    ),
-                )
-            })?;
+        let (file, actual_blake3): (PinnedBuiltinStoreWorldManifestFile, String) =
+            load_pinned_manifest_json(
+                manifest_path,
+                expected_blake3,
+                &PinnedManifestLoadSpec {
+                    flag_name: "--expected-builtin-sw-manifest-blake3",
+                    field_name: "expected_builtin_sw_manifest_blake3",
+                    label: "built-in StoreWorld manifest",
+                    parse_err_code: "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                    deser_err_code: "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                    require_row_key: Some("export_blake3"),
+                },
+            )?;
         if file.schema != PCC_BUILTIN_SW_MANIFEST_SCHEMA {
             return Err(PccElfError::new(
                 "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
@@ -730,33 +766,20 @@ impl PinnedBuiltinStoreWorldManifest {
         }
         for entry in &file.entries {
             let _ = validate_builtin_store_world_entry(entry)?;
-            validate_non_placeholder_digest(&entry.code_blake3, "builtin_sw_manifest.code_blake3")
-                .map_err(|e| {
-                    PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", e.message)
-                })?;
-            validate_non_placeholder_digest(
-                &entry.raw_text_blake3,
-                "builtin_sw_manifest.raw_text_blake3",
-            )
-            .map_err(|e| {
-                PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", e.message)
-            })?;
-            validate_non_placeholder_digest(&entry.stmt_blake3, "builtin_sw_manifest.stmt_blake3")
-                .map_err(|e| {
-                    PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", e.message)
-                })?;
-            validate_non_placeholder_digest(
-                &entry.semantics_blake3,
-                "builtin_sw_manifest.semantics_blake3",
-            )
-            .map_err(|e| {
-                PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", e.message)
-            })?;
+            validate_non_placeholder_digests(
+                &[
+                    (&entry.code_blake3, "builtin_sw_manifest.code_blake3"),
+                    (&entry.raw_text_blake3, "builtin_sw_manifest.raw_text_blake3"),
+                    (&entry.stmt_blake3, "builtin_sw_manifest.stmt_blake3"),
+                    (&entry.semantics_blake3, "builtin_sw_manifest.semantics_blake3"),
+                ],
+                "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+            )?;
             if let Some(ref exp_b3) = entry.export_blake3 {
-                validate_non_placeholder_digest(exp_b3, "builtin_sw_manifest.export_blake3")
-                    .map_err(|e| {
-                        PccElfError::new("E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST", e.message)
-                    })?;
+                validate_non_placeholder_digests(
+                    &[(exp_b3, "builtin_sw_manifest.export_blake3")],
+                    "E_PCC_REPORT_INVALID_BUILTIN_SW_MANIFEST",
+                )?;
             }
         }
         Ok(Self {
@@ -825,79 +848,19 @@ impl PinnedMemProofManifest {
     /// against `expected_blake3` (single-read, zero TOCTOU), validating schema, digests,
     /// provenance invariants (`R33 P1-3`), and `.nssa` parseability of every entry fail-closed.
     pub fn load_pinned(manifest_path: &Path, expected_blake3: &str) -> Result<Self, PccElfError> {
-        let expected_hex = Blake3Hex::parse(expected_blake3).map_err(|_| {
-            PccElfError::new(
-                "E_PCC_REPORT_UNPINNED_STORE",
-                format!(
-                    "invalid --expected-mem-manifest-blake3 `{expected_blake3}` (expected 64-hex BLAKE3 digest)"
-                ),
-            )
-        })?;
-        validate_non_placeholder_digest(expected_hex.as_str(), "expected_mem_manifest_blake3")
-            .map_err(|e| PccElfError::new("E_PCC_REPORT_UNPINNED_STORE", e.message))?;
-
-        let raw_bytes = fs::read(manifest_path).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_STORE_LOAD",
-                format!(
-                    "failed reading pinned mem manifest {}: {e}",
-                    manifest_path.display()
-                ),
-            )
-        })?;
-        let actual_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
-        if actual_blake3 != expected_hex.as_str() {
-            return Err(PccElfError::new(
-                "E_PCC_REPORT_STORE_PIN_MISMATCH",
-                format!(
-                    "mem manifest {} BLAKE3 `{actual_blake3}` disagrees with --expected-mem-manifest-blake3 `{}`",
-                    manifest_path.display(),
-                    expected_hex.as_str()
-                ),
-            ));
-        }
-
-        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_STORE_LOAD",
-                format!(
-                    "pinned mem manifest {} is not valid UTF-8: {e}",
-                    manifest_path.display()
-                ),
-            )
-        })?;
-        let raw_val = parse_strict_json_object(raw_str).map_err(|e| match e {
-            StrictJsonError::DuplicateKey(k) => PccElfError::new(
-                "E_PCC_DUPLICATE_JSON_KEY",
-                format!(
-                    "pinned mem manifest {} contains duplicate JSON object key `{k}`",
-                    manifest_path.display()
-                ),
-            ),
-            other => PccElfError::new(
-                "E_PCC_REPORT_INVALID_MEM_MANIFEST",
-                format!(
-                    "failed parsing pinned mem manifest {}: {other}",
-                    manifest_path.display()
-                ),
-            ),
-        })?;
-        validate_strict_json_object_rows(
-            &raw_val,
-            "entries",
-            Some("export_blake3"),
-            &format!("pinned mem manifest {}", manifest_path.display()),
-        )
-        .map_err(|msg| PccElfError::new("E_PCC_REPORT_INVALID_MEM_MANIFEST", msg))?;
-        let file: PinnedMemProofManifestFile = serde_json::from_value(raw_val).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_STORE_LOAD",
-                format!(
-                    "failed parsing pinned mem manifest {}: {e}",
-                    manifest_path.display()
-                ),
-            )
-        })?;
+        let (file, actual_blake3): (PinnedMemProofManifestFile, String) =
+            load_pinned_manifest_json(
+                manifest_path,
+                expected_blake3,
+                &PinnedManifestLoadSpec {
+                    flag_name: "--expected-mem-manifest-blake3",
+                    field_name: "expected_mem_manifest_blake3",
+                    label: "mem manifest",
+                    parse_err_code: "E_PCC_REPORT_INVALID_MEM_MANIFEST",
+                    deser_err_code: "E_PCC_REPORT_STORE_LOAD",
+                    require_row_key: Some("export_blake3"),
+                },
+            )?;
         if file.schema != PCC_MEM_MANIFEST_SCHEMA {
             return Err(PccElfError::new(
                 "E_PCC_REPORT_STORE_LOAD",
@@ -929,12 +892,14 @@ impl PinnedMemProofManifest {
                     ),
                 ));
             }
-            validate_non_placeholder_digest(text_blake3, "mem_manifest.text_blake3")
-                .map_err(|e| PccElfError::new("E_PCC_REPORT_STORE_LOAD", e.message))?;
-            validate_non_placeholder_digest(stmt_blake3, "mem_manifest.stmt_blake3")
-                .map_err(|e| PccElfError::new("E_PCC_REPORT_STORE_LOAD", e.message))?;
-            validate_non_placeholder_digest(semantics_blake3, "mem_manifest.semantics_blake3")
-                .map_err(|e| PccElfError::new("E_PCC_REPORT_STORE_LOAD", e.message))?;
+            validate_non_placeholder_digests(
+                &[
+                    (text_blake3, "mem_manifest.text_blake3"),
+                    (stmt_blake3, "mem_manifest.stmt_blake3"),
+                    (semantics_blake3, "mem_manifest.semantics_blake3"),
+                ],
+                "E_PCC_REPORT_STORE_LOAD",
+            )?;
             if *independent_kernel_verified != export_blake3.is_some() {
                 return Err(PccElfError::new(
                     "E_PCC_REPORT_INVALID_MEM_MANIFEST",
@@ -946,8 +911,9 @@ impl PinnedMemProofManifest {
                 ));
             }
             if let Some(exp_b3) = export_blake3 {
-                validate_non_placeholder_digest(exp_b3, "mem_manifest.export_blake3").map_err(
-                    |e| PccElfError::new("E_PCC_REPORT_INVALID_MEM_MANIFEST", e.message),
+                validate_non_placeholder_digests(
+                    &[(exp_b3, "mem_manifest.export_blake3")],
+                    "E_PCC_REPORT_INVALID_MEM_MANIFEST",
                 )?;
             }
             let parsed_ssa = parse_mem_ssa_for_report(ssa_source, fn_name).map_err(|e| {
@@ -1028,80 +994,19 @@ impl PinnedScalarElfProofManifest {
     /// against `expected_blake3` (single-read, zero TOCTOU), validating schema and entry digests
     /// fail-closed.
     pub fn load_pinned(manifest_path: &Path, expected_blake3: &str) -> Result<Self, PccElfError> {
-        let expected_hex = Blake3Hex::parse(expected_blake3).map_err(|_| {
-            PccElfError::new(
-                "E_PCC_REPORT_UNPINNED_STORE",
-                format!(
-                    "invalid --expected-scalar-manifest-blake3 `{expected_blake3}` (expected 64-hex BLAKE3 digest)"
-                ),
-            )
-        })?;
-        validate_non_placeholder_digest(expected_hex.as_str(), "expected_scalar_manifest_blake3")
-            .map_err(|e| PccElfError::new("E_PCC_REPORT_UNPINNED_STORE", e.message))?;
-
-        let raw_bytes = fs::read(manifest_path).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_STORE_LOAD",
-                format!(
-                    "failed reading pinned scalar ELF manifest {}: {e}",
-                    manifest_path.display()
-                ),
-            )
-        })?;
-        let actual_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
-        if actual_blake3 != expected_hex.as_str() {
-            return Err(PccElfError::new(
-                "E_PCC_REPORT_STORE_PIN_MISMATCH",
-                format!(
-                    "scalar ELF manifest {} BLAKE3 `{actual_blake3}` disagrees with --expected-scalar-manifest-blake3 `{}`",
-                    manifest_path.display(),
-                    expected_hex.as_str()
-                ),
-            ));
-        }
-
-        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_STORE_LOAD",
-                format!(
-                    "pinned scalar ELF manifest {} is not valid UTF-8: {e}",
-                    manifest_path.display()
-                ),
-            )
-        })?;
-        let raw_val = parse_strict_json_object(raw_str).map_err(|e| match e {
-            StrictJsonError::DuplicateKey(k) => PccElfError::new(
-                "E_PCC_DUPLICATE_JSON_KEY",
-                format!(
-                    "pinned scalar ELF manifest {} contains duplicate JSON object key `{k}`",
-                    manifest_path.display()
-                ),
-            ),
-            other => PccElfError::new(
-                "E_PCC_REPORT_STORE_LOAD",
-                format!(
-                    "failed parsing pinned scalar ELF manifest {}: {other}",
-                    manifest_path.display()
-                ),
-            ),
-        })?;
-        validate_strict_json_object_rows(
-            &raw_val,
-            "entries",
-            None,
-            &format!("pinned scalar ELF manifest {}", manifest_path.display()),
-        )
-        .map_err(|msg| PccElfError::new("E_PCC_REPORT_STORE_LOAD", msg))?;
-        let file: PinnedScalarElfProofManifestFile =
-            serde_json::from_value(raw_val).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_REPORT_STORE_LOAD",
-                    format!(
-                        "failed parsing pinned scalar ELF manifest {}: {e}",
-                        manifest_path.display()
-                    ),
-                )
-            })?;
+        let (file, actual_blake3): (PinnedScalarElfProofManifestFile, String) =
+            load_pinned_manifest_json(
+                manifest_path,
+                expected_blake3,
+                &PinnedManifestLoadSpec {
+                    flag_name: "--expected-scalar-manifest-blake3",
+                    field_name: "expected_scalar_manifest_blake3",
+                    label: "scalar ELF manifest",
+                    parse_err_code: "E_PCC_REPORT_STORE_LOAD",
+                    deser_err_code: "E_PCC_REPORT_STORE_LOAD",
+                    require_row_key: None,
+                },
+            )?;
         if file.schema != PCC_SCALAR_ELF_MANIFEST_SCHEMA {
             return Err(PccElfError::new(
                 "E_PCC_REPORT_STORE_LOAD",
@@ -1133,12 +1038,14 @@ impl PinnedScalarElfProofManifest {
                     ),
                 ));
             }
-            validate_non_placeholder_digest(text_blake3, "scalar_manifest.text_blake3")
-                .map_err(|e| PccElfError::new("E_PCC_REPORT_STORE_LOAD", e.message))?;
-            validate_non_placeholder_digest(semantics_blake3, "scalar_manifest.semantics_blake3")
-                .map_err(|e| PccElfError::new("E_PCC_REPORT_STORE_LOAD", e.message))?;
-            validate_non_placeholder_digest(proof_cache_key, "scalar_manifest.proof_cache_key")
-                .map_err(|e| PccElfError::new("E_PCC_REPORT_STORE_LOAD", e.message))?;
+            validate_non_placeholder_digests(
+                &[
+                    (text_blake3, "scalar_manifest.text_blake3"),
+                    (semantics_blake3, "scalar_manifest.semantics_blake3"),
+                    (proof_cache_key, "scalar_manifest.proof_cache_key"),
+                ],
+                "E_PCC_REPORT_STORE_LOAD",
+            )?;
             crate::pcc_elf::parse_pcc_ssa_function(ssa_source, fn_name).map_err(|e| {
                 PccElfError::new(
                     "E_PCC_REPORT_STORE_LOAD",
@@ -1185,81 +1092,19 @@ impl PinnedLeafProvenanceManifest {
     /// presence (`R35 P2-1`), unique `leaf_name`, canonical leaf `stmt_blake3` &
     /// `semantics_blake3`, and `independent_kernel_verified == export_blake3.is_some()` fail-closed.
     pub fn load_pinned(manifest_path: &Path, expected_blake3: &str) -> Result<Self, PccElfError> {
-        let expected_hex = Blake3Hex::parse(expected_blake3).map_err(|_| {
-            PccElfError::new(
-                "E_PCC_REPORT_UNPINNED_STORE",
-                format!(
-                    "invalid --expected-leaf-manifest-blake3 `{expected_blake3}` (expected 64-hex BLAKE3 digest)"
-                ),
-            )
-        })?;
-        validate_non_placeholder_digest(expected_hex.as_str(), "expected_leaf_manifest_blake3")
-            .map_err(|e| PccElfError::new("E_PCC_REPORT_UNPINNED_STORE", e.message))?;
-
-        let raw_bytes = fs::read(manifest_path).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_STORE_LOAD",
-                format!(
-                    "failed reading pinned leaf manifest {}: {e}",
-                    manifest_path.display()
-                ),
-            )
-        })?;
-        let actual_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
-        if actual_blake3 != expected_hex.as_str() {
-            return Err(PccElfError::new(
-                "E_PCC_REPORT_STORE_PIN_MISMATCH",
-                format!(
-                    "leaf manifest {} BLAKE3 `{actual_blake3}` disagrees with --expected-leaf-manifest-blake3 `{}`",
-                    manifest_path.display(),
-                    expected_hex.as_str()
-                ),
-            ));
-        }
-
-        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|e| {
-            PccElfError::new(
-                "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
-                format!(
-                    "pinned leaf manifest {} is not valid UTF-8: {e}",
-                    manifest_path.display()
-                ),
-            )
-        })?;
-        let raw_val = parse_strict_json_object(raw_str).map_err(|e| match e {
-            StrictJsonError::DuplicateKey(k) => PccElfError::new(
-                "E_PCC_DUPLICATE_JSON_KEY",
-                format!(
-                    "pinned leaf manifest {} contains duplicate JSON object key `{k}`",
-                    manifest_path.display()
-                ),
-            ),
-            other => PccElfError::new(
-                "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
-                format!(
-                    "failed parsing pinned leaf manifest {}: {other}",
-                    manifest_path.display()
-                ),
-            ),
-        })?;
-        validate_strict_json_object_rows(
-            &raw_val,
-            "entries",
-            Some("export_blake3"),
-            &format!("pinned leaf manifest {}", manifest_path.display()),
-        )
-        .map_err(|msg| PccElfError::new("E_PCC_REPORT_INVALID_LEAF_MANIFEST", msg))?;
-
-        let file: PinnedLeafProvenanceManifestFile =
-            serde_json::from_value(raw_val).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
-                    format!(
-                        "failed deserializing pinned leaf manifest {}: {e}",
-                        manifest_path.display()
-                    ),
-                )
-            })?;
+        let (file, actual_blake3): (PinnedLeafProvenanceManifestFile, String) =
+            load_pinned_manifest_json(
+                manifest_path,
+                expected_blake3,
+                &PinnedManifestLoadSpec {
+                    flag_name: "--expected-leaf-manifest-blake3",
+                    field_name: "expected_leaf_manifest_blake3",
+                    label: "leaf manifest",
+                    parse_err_code: "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                    deser_err_code: "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+                    require_row_key: Some("export_blake3"),
+                },
+            )?;
         if file.schema != PCC_LEAF_MANIFEST_SCHEMA {
             return Err(PccElfError::new(
                 "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
@@ -1283,16 +1128,17 @@ impl PinnedLeafProvenanceManifest {
                     ),
                 ));
             }
-            validate_non_placeholder_digest(&entry.stmt_blake3, "leaf_manifest.stmt_blake3")
-                .map_err(|e| PccElfError::new("E_PCC_REPORT_INVALID_LEAF_MANIFEST", e.message))?;
-            validate_non_placeholder_digest(
-                &entry.semantics_blake3,
-                "leaf_manifest.semantics_blake3",
-            )
-            .map_err(|e| PccElfError::new("E_PCC_REPORT_INVALID_LEAF_MANIFEST", e.message))?;
+            validate_non_placeholder_digests(
+                &[
+                    (&entry.stmt_blake3, "leaf_manifest.stmt_blake3"),
+                    (&entry.semantics_blake3, "leaf_manifest.semantics_blake3"),
+                ],
+                "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
+            )?;
             if let Some(ref exp_b3) = entry.export_blake3 {
-                validate_non_placeholder_digest(exp_b3, "leaf_manifest.export_blake3").map_err(
-                    |e| PccElfError::new("E_PCC_REPORT_INVALID_LEAF_MANIFEST", e.message),
+                validate_non_placeholder_digests(
+                    &[(exp_b3, "leaf_manifest.export_blake3")],
+                    "E_PCC_REPORT_INVALID_LEAF_MANIFEST",
                 )?;
             }
         }
@@ -1617,20 +1463,6 @@ pub struct LoaderViewElf {
     pub(crate) exec_segments: Vec<ExecSegmentRange>,
 }
 
-fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let slice: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
-    Some(u16::from_le_bytes(slice))
-}
-
-fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let slice: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(slice))
-}
-
-fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
-    let slice: [u8; 8] = bytes.get(off..off.checked_add(8)?)?.try_into().ok()?;
-    Some(u64::from_le_bytes(slice))
-}
 
 /// Parse an ELF64 image strictly from its ELF header and Program Header Table (NEVER reading
 /// section headers or `.text`!).
@@ -2512,6 +2344,7 @@ struct StrictProvenanceCheck<'a> {
     require_independent_kernel: bool,
 }
 
+#[derive(Clone, Copy)]
 struct IndRecheckFields<'a> {
     nanoda_passed: bool,
     leanchecker_paranoid_passed: bool,
@@ -3197,6 +3030,96 @@ fn verify_leaf_provenance_authority(check: &LeafProvenanceCheck<'_>) -> Result<b
 ///    `collect_verified_linked_call_sites(&parsed_fn.prog.body, &receipt.callees)`
 ///    (`E_PCC_REPORT_UNPINNED_OUTER_LAYOUT` / `E_PCC_REPORT_LAYOUT_MISMATCH` /
 ///    `E_PCC_REPORT_CALL_SITE_MISMATCH`).
+fn compute_relative_subranges(
+    receipt_kind: &str,
+    fn_name: &str,
+    vaddr_start: u64,
+    verified_code_ranges: &[VaddrRange],
+) -> Result<Vec<CodeBodySubrange>, PccElfError> {
+    let mut out = Vec::with_capacity(verified_code_ranges.len());
+    for r in verified_code_ranges {
+        let start_offset = r.vaddr_start.checked_sub(vaddr_start).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_VERIFIED_RANGE",
+                format!(
+                    "{receipt_kind} receipt `{fn_name}` verified_code_range start 0x{:x} < vaddr_start 0x{vaddr_start:x}",
+                    r.vaddr_start
+                ),
+            )
+        })?;
+        let end_offset = r.vaddr_end.checked_sub(vaddr_start).ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_INVALID_VERIFIED_RANGE",
+                format!(
+                    "{receipt_kind} receipt `{fn_name}` verified_code_range end 0x{:x} < vaddr_start 0x{vaddr_start:x}",
+                    r.vaddr_end
+                ),
+            )
+        })?;
+        out.push(CodeBodySubrange {
+            start_offset,
+            end_offset,
+        });
+    }
+    Ok(out)
+}
+
+struct PinnedEntryProvenanceCheck<'a> {
+    receipt_kind: &'a str,
+    pinned_label: &'a str,
+    fn_name: &'a str,
+    trust_model: &'a str,
+    semantics_blake3: &'a str,
+    semantics_pinned: bool,
+    lean_binary_sha256: &'a str,
+    ind_recheck: Option<IndRecheckFields<'a>>,
+    v2_release_receipt: Option<&'a OwnedV2ReleaseReceiptCheck>,
+    pinned_ind_verified: bool,
+    pinned_export_blake3: Option<&'a str>,
+    require_independent_kernel: bool,
+    unpinned_code: &'static str,
+    export_mismatch_code: &'static str,
+}
+
+fn verify_pinned_entry_ind_provenance(
+    check: &PinnedEntryProvenanceCheck<'_>,
+) -> Result<bool, PccElfError> {
+    if !check.pinned_ind_verified {
+        if check.require_independent_kernel {
+            return Err(PccElfError::new(
+                check.unpinned_code,
+                format!(
+                    "{} receipt `{}` matched {} with independent_kernel_verified=false under --require-independent-kernel",
+                    check.receipt_kind, check.fn_name, check.pinned_label
+                ),
+            ));
+        }
+        return Ok(false);
+    }
+    let receipt_export = check.ind_recheck.as_ref().map(|r| r.export_blake3);
+    enforce_receipt_provenance(&StrictProvenanceCheck {
+        receipt_kind: check.receipt_kind,
+        fn_name: check.fn_name,
+        trust_model: check.trust_model,
+        semantics_blake3: check.semantics_blake3,
+        semantics_pinned: check.semantics_pinned,
+        lean_binary_sha256: check.lean_binary_sha256,
+        ind_recheck: check.ind_recheck,
+        v2_release_receipt: check.v2_release_receipt,
+        require_independent_kernel: true,
+    })?;
+    if check.pinned_export_blake3.is_none() || receipt_export != check.pinned_export_blake3 {
+        return Err(PccElfError::new(
+            check.export_mismatch_code,
+            format!(
+                "{} receipt `{}` independent_kernel_recheck.export_blake3 ({receipt_export:?}) disagrees with {} export_blake3 ({:?})",
+                check.receipt_kind, check.fn_name, check.pinned_label, check.pinned_export_blake3
+            ),
+        ));
+    }
+    Ok(check.require_independent_kernel)
+}
+
 fn verify_linked_layout_authority(
     receipt: &VerifyLinkedPccReceipt,
     expected_bytes: &[u8],
@@ -3297,31 +3220,12 @@ fn verify_linked_layout_authority(
     }
 
     // 2. Compute exact unmerged relative subranges from `verified_code_ranges`.
-    let mut computed_relative_subranges = Vec::with_capacity(verified_code_ranges.len());
-    for r in verified_code_ranges {
-        let start_offset = r.vaddr_start.checked_sub(vaddr_start).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_VERIFIED_RANGE",
-                format!(
-                    "linked PCC receipt `{}` verified_code_range start 0x{:x} < vaddr_start 0x{vaddr_start:x}",
-                    receipt.fn_name, r.vaddr_start
-                ),
-            )
-        })?;
-        let end_offset = r.vaddr_end.checked_sub(vaddr_start).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_VERIFIED_RANGE",
-                format!(
-                    "linked PCC receipt `{}` verified_code_range end 0x{:x} < vaddr_start 0x{vaddr_start:x}",
-                    receipt.fn_name, r.vaddr_end
-                ),
-            )
-        })?;
-        computed_relative_subranges.push(CodeBodySubrange {
-            start_offset,
-            end_offset,
-        });
-    }
+    let computed_relative_subranges = compute_relative_subranges(
+        "linked PCC",
+        &receipt.fn_name,
+        vaddr_start,
+        verified_code_ranges,
+    )?;
 
     // 3a. Compiled-in atomic leaf check (ONLY permitted when `receipt.callees.is_empty()`).
     if receipt.callees.is_empty() {
@@ -3394,19 +3298,10 @@ fn verify_linked_layout_authority(
                         trust_model: &receipt.trust_model,
                         semantics_blake3: &receipt.semantics_blake3,
                         lean_binary_sha256: &receipt.lean_binary_sha256,
-                        ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
-                            IndRecheckFields {
-                                nanoda_passed: ind.nanoda_passed,
-                                leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                                nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                                nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                                export_blake3: &ind.export_blake3,
-                                leanexport_sha256: &ind.leanexport_sha256,
-                                nanoda_sha256: &ind.nanoda_sha256,
-                                leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                                axioms: &ind.axioms,
-                            }
-                        }),
+                        ind_recheck: receipt
+                            .independent_kernel_recheck
+                            .as_ref()
+                            .map(AsIndRecheckFields::as_ind_recheck),
                         v2_release_receipt,
                         authority,
                         require_independent_kernel,
@@ -3684,61 +3579,30 @@ fn verify_linked_layout_authority(
 
         // R34 P1-B: Enforce pinned independent-kernel provenance tier & `export_blake3` against
         // BOTH the pinned `CalleeRecord` AND the submitted receipt!
-        let rec_ind_verified = if !rec.independent_kernel_verified {
-            if require_independent_kernel {
-                last_prov_err = Some(PccElfError::new(
-                    "E_PCC_REPORT_PROVENANCE_UNPINNED",
-                    format!(
-                        "linked PCC receipt `{}` matched pinned store record with independent_kernel_verified=false under --require-independent-kernel",
-                        receipt.fn_name
-                    ),
-                ));
-                continue;
-            }
-            false
-        } else {
-            let strict_ok = enforce_receipt_provenance(&StrictProvenanceCheck {
-                receipt_kind: "linked PCC",
-                fn_name: &receipt.fn_name,
-                trust_model: &receipt.trust_model,
-                semantics_blake3: &receipt.semantics_blake3,
-                semantics_pinned: is_pinned_linked_semantics(&receipt.semantics_blake3),
-                lean_binary_sha256: &receipt.lean_binary_sha256,
-                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
-                    IndRecheckFields {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }
-                }),
-                v2_release_receipt,
-                require_independent_kernel: true,
-            });
-            if let Err(err) = strict_ok {
+        let rec_ind_verified = match verify_pinned_entry_ind_provenance(&PinnedEntryProvenanceCheck {
+            receipt_kind: "linked PCC",
+            pinned_label: "pinned store record",
+            fn_name: &receipt.fn_name,
+            trust_model: &receipt.trust_model,
+            semantics_blake3: &receipt.semantics_blake3,
+            semantics_pinned: is_pinned_linked_semantics(&receipt.semantics_blake3),
+            lean_binary_sha256: &receipt.lean_binary_sha256,
+            ind_recheck: receipt
+                .independent_kernel_recheck
+                .as_ref()
+                .map(AsIndRecheckFields::as_ind_recheck),
+            v2_release_receipt,
+            pinned_ind_verified: rec.independent_kernel_verified,
+            pinned_export_blake3: rec.export_blake3.as_deref(),
+            require_independent_kernel,
+            unpinned_code: "E_PCC_REPORT_PROVENANCE_UNPINNED",
+            export_mismatch_code: "E_PCC_REPORT_EXPORT_MISMATCH",
+        }) {
+            Ok(v) => v,
+            Err(err) => {
                 last_prov_err = Some(err);
                 continue;
             }
-            let receipt_export = receipt
-                .independent_kernel_recheck
-                .as_ref()
-                .map(|r| r.export_blake3.as_str());
-            if rec.export_blake3.is_none() || receipt_export != rec.export_blake3.as_deref() {
-                last_prov_err = Some(PccElfError::new(
-                    "E_PCC_REPORT_EXPORT_MISMATCH",
-                    format!(
-                        "linked PCC receipt `{}` independent_kernel_recheck.export_blake3 ({receipt_export:?}) disagrees with pinned store record export_blake3 ({:?})",
-                        receipt.fn_name, rec.export_blake3
-                    ),
-                ));
-                continue;
-            }
-            require_independent_kernel
         };
 
         // R32 P1-A: Derive caller static step bound directly from the pinned record's authenticated
@@ -3922,31 +3786,12 @@ fn verify_store_world_layout_authority(
     }
 
     // 2. Compute exact unmerged relative subranges from `verified_code_ranges`.
-    let mut computed_relative_subranges = Vec::with_capacity(verified_code_ranges.len());
-    for r in verified_code_ranges {
-        let start_offset = r.vaddr_start.checked_sub(vaddr_start).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_VERIFIED_RANGE",
-                format!(
-                    "StoreWorld PCC receipt `{}` verified_code_range start 0x{:x} < vaddr_start 0x{vaddr_start:x}",
-                    receipt.fn_name, r.vaddr_start
-                ),
-            )
-        })?;
-        let end_offset = r.vaddr_end.checked_sub(vaddr_start).ok_or_else(|| {
-            PccElfError::new(
-                "E_PCC_INVALID_VERIFIED_RANGE",
-                format!(
-                    "StoreWorld PCC receipt `{}` verified_code_range end 0x{:x} < vaddr_start 0x{vaddr_start:x}",
-                    receipt.fn_name, r.vaddr_end
-                ),
-            )
-        })?;
-        computed_relative_subranges.push(CodeBodySubrange {
-            start_offset,
-            end_offset,
-        });
-    }
+    let computed_relative_subranges = compute_relative_subranges(
+        "StoreWorld PCC",
+        &receipt.fn_name,
+        vaddr_start,
+        verified_code_ranges,
+    )?;
 
     let expected_caller_prefix = CodeBodySubrange {
         start_offset: 0,
@@ -4157,62 +4002,32 @@ fn verify_store_world_layout_authority(
             }
 
             // R34 P1-B: Enforce pinned independent-kernel provenance tier & export digest!
-            let entry_ind_verified = if !*independent_kernel_verified {
-                if require_independent_kernel {
-                    last_prov_err = Some(PccElfError::new(
-                        "E_PCC_REPORT_PROVENANCE_UNPINNED",
-                        format!(
-                            "StoreWorld built-in PCC receipt `{}` matched pinned manifest entry with independent_kernel_verified=false under --require-independent-kernel",
-                            receipt.fn_name
-                        ),
-                    ));
-                    continue;
-                }
-                false
-            } else {
-                let strict_ok = enforce_receipt_provenance(&StrictProvenanceCheck {
+            let entry_ind_verified =
+                match verify_pinned_entry_ind_provenance(&PinnedEntryProvenanceCheck {
                     receipt_kind: "StoreWorld PCC",
+                    pinned_label: "pinned manifest entry",
                     fn_name: &receipt.fn_name,
                     trust_model: &receipt.trust_model,
                     semantics_blake3: &receipt.semantics_blake3,
                     semantics_pinned: is_pinned_store_world_semantics(&receipt.semantics_blake3),
                     lean_binary_sha256: &receipt.lean_binary_sha256,
-                    ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
-                        IndRecheckFields {
-                            nanoda_passed: ind.nanoda_passed,
-                            leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                            nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                            nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                            export_blake3: &ind.export_blake3,
-                            leanexport_sha256: &ind.leanexport_sha256,
-                            nanoda_sha256: &ind.nanoda_sha256,
-                            leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                            axioms: &ind.axioms,
-                        }
-                    }),
+                    ind_recheck: receipt
+                        .independent_kernel_recheck
+                        .as_ref()
+                        .map(AsIndRecheckFields::as_ind_recheck),
                     v2_release_receipt,
-                    require_independent_kernel: true,
-                });
-                if let Err(err) = strict_ok {
-                    last_prov_err = Some(err);
-                    continue;
-                }
-                let receipt_export = receipt
-                    .independent_kernel_recheck
-                    .as_ref()
-                    .map(|r| r.export_blake3.as_str());
-                if export_blake3.is_none() || receipt_export != export_blake3.as_deref() {
-                    last_prov_err = Some(PccElfError::new(
-                        "E_PCC_REPORT_EXPORT_MISMATCH",
-                        format!(
-                            "StoreWorld built-in PCC receipt `{}` independent_kernel_recheck.export_blake3 ({receipt_export:?}) disagrees with pinned manifest export_blake3 ({export_blake3:?})",
-                            receipt.fn_name
-                        ),
-                    ));
-                    continue;
-                }
-                require_independent_kernel
-            };
+                    pinned_ind_verified: *independent_kernel_verified,
+                    pinned_export_blake3: export_blake3.as_deref(),
+                    require_independent_kernel,
+                    unpinned_code: "E_PCC_REPORT_PROVENANCE_UNPINNED",
+                    export_mismatch_code: "E_PCC_REPORT_EXPORT_MISMATCH",
+                }) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        last_prov_err = Some(err);
+                        continue;
+                    }
+                };
 
             if let Some(prev_ind) = authenticated_ind {
                 if prev_ind != entry_ind_verified {
@@ -4519,61 +4334,30 @@ fn verify_store_world_layout_authority(
         }
 
         // Stage 4 (R34 P1-B): Enforce pinned independent-kernel provenance tier & export digest!
-        let rec_ind_verified = if !rec.independent_kernel_verified {
-            if require_independent_kernel {
-                last_prov_err = Some(PccElfError::new(
-                    "E_PCC_REPORT_PROVENANCE_UNPINNED",
-                    format!(
-                        "StoreWorld PCC receipt `{}` matched pinned store record with independent_kernel_verified=false under --require-independent-kernel",
-                        receipt.fn_name
-                    ),
-                ));
-                continue;
-            }
-            false
-        } else {
-            let strict_ok = enforce_receipt_provenance(&StrictProvenanceCheck {
-                receipt_kind: "StoreWorld PCC",
-                fn_name: &receipt.fn_name,
-                trust_model: &receipt.trust_model,
-                semantics_blake3: &receipt.semantics_blake3,
-                semantics_pinned: is_pinned_store_world_semantics(&receipt.semantics_blake3),
-                lean_binary_sha256: &receipt.lean_binary_sha256,
-                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
-                    IndRecheckFields {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }
-                }),
-                v2_release_receipt,
-                require_independent_kernel: true,
-            });
-            if let Err(err) = strict_ok {
+        let rec_ind_verified = match verify_pinned_entry_ind_provenance(&PinnedEntryProvenanceCheck {
+            receipt_kind: "StoreWorld PCC",
+            pinned_label: "pinned store record",
+            fn_name: &receipt.fn_name,
+            trust_model: &receipt.trust_model,
+            semantics_blake3: &receipt.semantics_blake3,
+            semantics_pinned: is_pinned_store_world_semantics(&receipt.semantics_blake3),
+            lean_binary_sha256: &receipt.lean_binary_sha256,
+            ind_recheck: receipt
+                .independent_kernel_recheck
+                .as_ref()
+                .map(AsIndRecheckFields::as_ind_recheck),
+            v2_release_receipt,
+            pinned_ind_verified: rec.independent_kernel_verified,
+            pinned_export_blake3: rec.export_blake3.as_deref(),
+            require_independent_kernel,
+            unpinned_code: "E_PCC_REPORT_PROVENANCE_UNPINNED",
+            export_mismatch_code: "E_PCC_REPORT_EXPORT_MISMATCH",
+        }) {
+            Ok(v) => v,
+            Err(err) => {
                 last_prov_err = Some(err);
                 continue;
             }
-            let receipt_export = receipt
-                .independent_kernel_recheck
-                .as_ref()
-                .map(|r| r.export_blake3.as_str());
-            if rec.export_blake3.is_none() || receipt_export != rec.export_blake3.as_deref() {
-                last_prov_err = Some(PccElfError::new(
-                    "E_PCC_REPORT_EXPORT_MISMATCH",
-                    format!(
-                        "StoreWorld PCC receipt `{}` independent_kernel_recheck.export_blake3 ({receipt_export:?}) disagrees with pinned store record export_blake3 ({:?})",
-                        receipt.fn_name, rec.export_blake3
-                    ),
-                ));
-                continue;
-            }
-            require_independent_kernel
         };
 
         if let Some(prev_ind) = authenticated_ind {
@@ -4611,7 +4395,7 @@ fn verify_store_world_layout_authority(
 /// Enforce exact consistency between `VerifyMemPccReceipt`'s serialized ISA disclosure booleans
 /// (`requires_avx2_popcnt`, `requires_avx512bw`) and the canonical requirements of
 /// `receipt.proof_mode` (`R44-P2-3`, `R45-P2-2`).
-pub(crate) fn verify_mem_receipt_isa_consistency(
+pub fn verify_mem_receipt_isa_consistency(
     receipt: &VerifyMemPccReceipt,
 ) -> Result<(), PccElfError> {
     if receipt.requires_avx2_popcnt != receipt.proof_mode.requires_avx2_popcnt()
@@ -4890,64 +4674,33 @@ fn verify_mem_manifest_authority(
         }
 
         // R33 P1-3: Enforce pinned independent-kernel provenance tier & export digest!
-        let entry_ind_verified = if !entry.independent_kernel_verified {
-            if require_independent_kernel {
-                last_prov_err = Some(PccElfError::new(
-                    "E_PCC_REPORT_MEM_PROVENANCE_UNPINNED",
-                    format!(
-                        "mem PCC receipt `{}` matched pinned manifest entry with independent_kernel_verified=false under --require-independent-kernel",
-                        receipt.fn_name
-                    ),
-                ));
-                continue;
-            }
-            false
-        } else {
-            let strict_ok = enforce_receipt_provenance(&StrictProvenanceCheck {
-                receipt_kind: "mem PCC",
-                fn_name: &receipt.fn_name,
-                trust_model: &receipt.trust_model,
-                semantics_blake3: &receipt.semantics_blake3,
-                semantics_pinned: is_pinned_mem_semantics_for_mode(
-                    receipt.proof_mode,
-                    &receipt.semantics_blake3,
-                ),
-                lean_binary_sha256: &receipt.lean_binary_sha256,
-                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
-                    IndRecheckFields {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }
-                }),
-                v2_release_receipt: None,
-                require_independent_kernel: true,
-            });
-            if let Err(err) = strict_ok {
+        let entry_ind_verified = match verify_pinned_entry_ind_provenance(&PinnedEntryProvenanceCheck {
+            receipt_kind: "mem PCC",
+            pinned_label: "pinned manifest entry",
+            fn_name: &receipt.fn_name,
+            trust_model: &receipt.trust_model,
+            semantics_blake3: &receipt.semantics_blake3,
+            semantics_pinned: is_pinned_mem_semantics_for_mode(
+                receipt.proof_mode,
+                &receipt.semantics_blake3,
+            ),
+            lean_binary_sha256: &receipt.lean_binary_sha256,
+            ind_recheck: receipt
+                .independent_kernel_recheck
+                .as_ref()
+                .map(AsIndRecheckFields::as_ind_recheck),
+            v2_release_receipt: None,
+            pinned_ind_verified: entry.independent_kernel_verified,
+            pinned_export_blake3: entry.export_blake3.as_deref(),
+            require_independent_kernel,
+            unpinned_code: "E_PCC_REPORT_MEM_PROVENANCE_UNPINNED",
+            export_mismatch_code: "E_PCC_REPORT_MEM_EXPORT_MISMATCH",
+        }) {
+            Ok(v) => v,
+            Err(err) => {
                 last_prov_err = Some(err);
                 continue;
             }
-            let receipt_export = receipt
-                .independent_kernel_recheck
-                .as_ref()
-                .map(|r| r.export_blake3.as_str());
-            if receipt_export != entry.export_blake3.as_deref() {
-                last_prov_err = Some(PccElfError::new(
-                    "E_PCC_REPORT_MEM_EXPORT_MISMATCH",
-                    format!(
-                        "mem PCC receipt `{}` independent_kernel_recheck.export_blake3 ({receipt_export:?}) disagrees with pinned manifest export_blake3 ({:?})",
-                        receipt.fn_name, entry.export_blake3
-                    ),
-                ));
-                continue;
-            }
-            require_independent_kernel
         };
 
         let (step_b, bounded_b) = match entry.proof_mode {
@@ -5590,6 +5343,152 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_policy(
 }
 
 /// Parse and authenticate a `noble-pcc` verification receipt JSON under an explicit
+trait AsIndRecheckFields {
+    fn as_ind_recheck(&self) -> IndRecheckFields<'_>;
+}
+
+macro_rules! impl_as_ind_recheck {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl AsIndRecheckFields for $ty {
+                fn as_ind_recheck(&self) -> IndRecheckFields<'_> {
+                    IndRecheckFields {
+                        nanoda_passed: self.nanoda_passed,
+                        leanchecker_paranoid_passed: self.leanchecker_paranoid_passed,
+                        nanoda_declarations_checked: self.nanoda_declarations_checked,
+                        nanoda_stack_size_bytes: self.nanoda_stack_size_bytes,
+                        export_blake3: &self.export_blake3,
+                        leanexport_sha256: &self.leanexport_sha256,
+                        nanoda_sha256: &self.nanoda_sha256,
+                        leanchecker_paranoid_sha256: &self.leanchecker_paranoid_sha256,
+                        axioms: &self.axioms,
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_as_ind_recheck!(
+    crate::pcc_linked::LinkedNanodaReport,
+    crate::pcc_store_world::StoreWorldIndependentKernelReport,
+    crate::pcc_mem::IndependentKernelRecheckReport,
+    crate::pcc_leaf::LeafIndependentKernelReport,
+);
+
+fn check_receipt_verified_status(
+    receipt_kind: &str,
+    fn_name: &str,
+    verified: bool,
+    status: &str,
+) -> Result<(), PccElfError> {
+    if !verified || status != "verified" {
+        return Err(PccElfError::new(
+            "E_PCC_UNVERIFIED_RECEIPT",
+            format!(
+                "{receipt_kind} receipt for `{fn_name}` is not verified (status=`{status}`, verified={verified})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_receipt_hex_checked(
+    hex_str: &str,
+    field_label: &str,
+    expected_len: usize,
+    expected_text_blake3: &str,
+    expected_raw_blake3: Option<&str>,
+    receipt_kind: &str,
+    fn_name: &str,
+) -> Result<(Vec<u8>, String), PccElfError> {
+    let expected_bytes = hex_to_bytes(hex_str).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_UNVERIFIED_RECEIPT",
+            format!("invalid {field_label} in {receipt_kind} receipt: {e}"),
+        )
+    })?;
+    if expected_bytes.len() != expected_len {
+        return Err(PccElfError::new(
+            "E_PCC_UNVERIFIED_RECEIPT",
+            format!(
+                "{receipt_kind} receipt `{fn_name}` byte length ({expected_len}) != decoded hex len ({})",
+                expected_bytes.len()
+            ),
+        ));
+    }
+    let actual_raw_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
+    let raw_mismatch = expected_raw_blake3.is_some_and(|exp| actual_raw_blake3 != exp);
+    if raw_mismatch || hash_pcc_text_bytes(&expected_bytes) != expected_text_blake3 {
+        return Err(PccElfError::new(
+            "E_PCC_UNVERIFIED_RECEIPT",
+            format!("{receipt_kind} receipt `{fn_name}` internal BLAKE3 self-check failed"),
+        ));
+    }
+    Ok((expected_bytes, actual_raw_blake3))
+}
+
+fn verify_exec_slice_matches_receipt(
+    elf_bytes: &[u8],
+    exec_segments: &[ExecSegmentRange],
+    vaddr_start: u64,
+    vaddr_end: u64,
+    expected_bytes: &[u8],
+    receipt_kind: &str,
+    fn_name: &str,
+) -> Result<(), PccElfError> {
+    let elf_slice = slice_exec_vaddr_bytes(elf_bytes, exec_segments, vaddr_start, vaddr_end)?;
+    if elf_slice != expected_bytes {
+        return Err(PccElfError::new(
+            "E_PCC_RECEIPT_BYTES_MISMATCH",
+            format!(
+                "ELF PF_X bytes at [0x{vaddr_start:x}, 0x{vaddr_end:x}) disagree with verified {receipt_kind} receipt for `{fn_name}`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn reverify_dynamic_symbol_loader_view(
+    elf_bytes: &[u8],
+    kind_label: &str,
+    fn_name: &str,
+    max_text_bytes: usize,
+    vaddr_start: u64,
+    vaddr_end: u64,
+    expected_bytes: &[u8],
+) -> Result<(), PccElfError> {
+    let extracted =
+        extract_elf_dynamic_symbol_text_loader_view_only(elf_bytes, fn_name, max_text_bytes)
+            .map_err(|e| {
+                PccElfError::new(
+                    "E_PCC_REPORT_SYMBOL_MISMATCH",
+                    format!(
+                        "{kind_label} DynamicSymbol loader-view extraction failed for `{fn_name}`: {} ({})",
+                        e.code, e.message
+                    ),
+                )
+            })?;
+    let extracted_end = extracted.vaddr.checked_add(extracted.bytes.len() as u64);
+    if extracted.vaddr != vaddr_start
+        || extracted_end != Some(vaddr_end)
+        || extracted.bytes.len() != expected_bytes.len()
+        || extracted.bytes.as_slice() != expected_bytes
+    {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_SYMBOL_MISMATCH",
+            format!(
+                "{kind_label} DynamicSymbol `{fn_name}` loader-view slice [0x{:x}, {:?}) ({} B) disagrees with receipt [0x{vaddr_start:x}, 0x{vaddr_end:x}) ({} B)",
+                extracted.vaddr,
+                extracted_end,
+                extracted.bytes.len(),
+                expected_bytes.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// consumer-chosen `StoreWorldCoveragePolicy` and authoritative `PinnedLayoutAuthority`
 /// (`R30 P1-F`, narrowed to `pub(crate)` in `R34 P2-6`).
 pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
@@ -5633,55 +5532,53 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     format!("malformed VerifyLinkedPccReceipt JSON: {e}"),
                 )
             })?;
-            if !receipt.verified || receipt.status != "verified" {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "linked PCC receipt for `{}` is not verified (status=`{}`, verified={})",
-                        receipt.fn_name, receipt.status, receipt.verified
-                    ),
-                ));
+            check_receipt_verified_status(
+                "linked PCC",
+                &receipt.fn_name,
+                receipt.verified,
+                &receipt.status,
+            )?;
+            for (val, name) in [
+                (&receipt.ssa_blake3, "ssa_blake3"),
+                (&receipt.stmt_blake3, "stmt_blake3"),
+                (&receipt.semantics_blake3, "semantics_blake3"),
+                (&receipt.lean_binary_sha256, "lean_binary_sha256"),
+            ] {
+                validate_non_placeholder_digest(val, name)?;
             }
-            validate_non_placeholder_digest(&receipt.ssa_blake3, "ssa_blake3")?;
-            validate_non_placeholder_digest(&receipt.stmt_blake3, "stmt_blake3")?;
-            validate_non_placeholder_digest(&receipt.semantics_blake3, "semantics_blake3")?;
-            validate_non_placeholder_digest(&receipt.lean_binary_sha256, "lean_binary_sha256")?;
             validate_receipt_pure_axioms(&receipt.axioms, &receipt.fn_name)?;
 
-            let untrusted_v2 = parse_optional_untrusted_release_receipt(
+            let (expected_bytes, actual_raw_blake3) = decode_receipt_hex_checked(
+                &receipt.verified_linked_text_hex,
+                "verified_linked_text_hex",
+                receipt.linked_text_len,
+                &receipt.linked_text_blake3,
+                Some(&receipt.raw_linked_text_blake3),
+                "linked PCC",
+                &receipt.fn_name,
+            )?;
+
+            let v2_release_check = match parse_optional_untrusted_release_receipt(
                 raw_release_receipt,
                 receipt.release_receipt_blake3.as_deref(),
                 "linked PCC",
                 &receipt.fn_name,
-            )?;
-            let v2_release_check = match untrusted_v2 {
-                Some(untrusted) => {
-                    let v2_bytes =
-                        hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
-                            PccElfError::new(
-                                "E_PCC_UNVERIFIED_RECEIPT",
-                                format!("invalid verified_linked_text_hex in receipt: {e}"),
-                            )
-                        })?;
-                    let ssa_b3 = decode_hex_32(&receipt.ssa_blake3, "ssa_blake3")
-                        .map_err(PccElfError::from)?;
-                    let stmt_b3 = decode_hex_32(&receipt.stmt_blake3, "stmt_blake3")
-                        .map_err(PccElfError::from)?;
-                    let elf_text_blake3 = *blake3::hash(&v2_bytes).as_bytes();
-                    Some(build_v2_release_receipt_check(
-                        untrusted,
-                        receipt.release_receipt_blake3.clone(),
-                        receipt.axioms.clone(),
-                        ApprovedSourceClosure::Linked,
-                        Subject::Linked {
-                            fn_name: receipt.fn_name.clone(),
-                            ssa_blake3: ssa_b3,
-                            elf_text_blake3,
-                            stmt_blake3: stmt_b3,
-                            callee_count: receipt.callees.len(),
-                        },
-                    )?)
-                }
+            )? {
+                Some(untrusted) => Some(build_v2_release_receipt_check(
+                    untrusted,
+                    receipt.release_receipt_blake3.clone(),
+                    receipt.axioms.clone(),
+                    ApprovedSourceClosure::Linked,
+                    Subject::Linked {
+                        fn_name: receipt.fn_name.clone(),
+                        ssa_blake3: decode_hex_32(&receipt.ssa_blake3, "ssa_blake3")
+                            .map_err(PccElfError::from)?,
+                        elf_text_blake3: *blake3::hash(&expected_bytes).as_bytes(),
+                        stmt_blake3: decode_hex_32(&receipt.stmt_blake3, "stmt_blake3")
+                            .map_err(PccElfError::from)?,
+                        callee_count: receipt.callees.len(),
+                    },
+                )?),
                 None => None,
             };
 
@@ -5694,51 +5591,13 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     || (receipt.callees.is_empty()
                         && is_pinned_leaf_semantics(&receipt.fn_name, &receipt.semantics_blake3)),
                 lean_binary_sha256: &receipt.lean_binary_sha256,
-                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
-                    IndRecheckFields {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }
-                }),
+                ind_recheck: receipt
+                    .independent_kernel_recheck
+                    .as_ref()
+                    .map(AsIndRecheckFields::as_ind_recheck),
                 v2_release_receipt: v2_release_check.as_ref(),
                 require_independent_kernel,
             })?;
-
-            let expected_bytes = hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!("invalid verified_linked_text_hex in receipt: {e}"),
-                )
-            })?;
-            if expected_bytes.len() != receipt.linked_text_len {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "receipt linked_text_len ({}) != decoded hex len ({})",
-                        receipt.linked_text_len,
-                        expected_bytes.len()
-                    ),
-                ));
-            }
-            let actual_raw_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
-            if actual_raw_blake3 != receipt.raw_linked_text_blake3
-                || hash_pcc_text_bytes(&expected_bytes) != receipt.linked_text_blake3
-            {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "receipt `{}` internal BLAKE3 self-check failed",
-                        receipt.fn_name
-                    ),
-                ));
-            }
 
             let range = match (receipt.vaddr_start, receipt.vaddr_end) {
                 (Some(vs), Some(ve)) => {
@@ -5751,17 +5610,15 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                             ),
                         ));
                     }
-                    let elf_slice =
-                        slice_exec_vaddr_bytes(elf_bytes, &loader_view.exec_segments, vs, ve)?;
-                    if elf_slice != expected_bytes.as_slice() {
-                        return Err(PccElfError::new(
-                            "E_PCC_RECEIPT_BYTES_MISMATCH",
-                            format!(
-                                "ELF PF_X bytes at [0x{vs:x}, 0x{ve:x}) disagree with verified linked receipt for `{}`",
-                                receipt.fn_name
-                            ),
-                        ));
-                    }
+                    verify_exec_slice_matches_receipt(
+                        elf_bytes,
+                        &loader_view.exec_segments,
+                        vs,
+                        ve,
+                        &expected_bytes,
+                        "linked",
+                        &receipt.fn_name,
+                    )?;
                     VaddrRange {
                         vaddr_start: vs,
                         vaddr_end: ve,
@@ -5792,9 +5649,6 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 }
             };
 
-            // R26 P1-1: Reapply target-appropriate ELF loader policy (dynamic symbol extraction
-            // with full relocation/IFUNC/DT_* checks on dynamic ELFs, or static PVH physical
-            // placement policy `p_paddr == p_vaddr` on static PVH ELFs).
             enforce_target_elf_loader_policy(
                 elf_bytes,
                 "linked PCC",
@@ -5811,8 +5665,6 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 &receipt.callees,
             )?;
 
-            // R26 P1-2: Compute exact non-padding verified code ranges (caller body + each
-            // disjoint embedded callee body, excluding internal linker alignment padding).
             let callee_spans: Vec<LinkedCalleeSpan<'_>> = receipt
                 .callees
                 .iter()
@@ -5837,9 +5689,6 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 &callee_spans,
             )?;
 
-            // R30 P1-F + R31 P1-1 + R32 P1-A/P2-B + R34 P1-B: Anchor BOTH child `body_subranges`
-            // AND outer `caller_len`/layout/callee-set/call-sites/step-bound/provenance
-            // UNCONDITIONALLY against compiled-in atomic leaves + hash-pinned `PinnedCalleeStore`!
             let (outer_layout, pinned_ind_verified) = verify_linked_layout_authority(
                 &receipt,
                 &expected_bytes,
@@ -5850,21 +5699,13 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 require_independent_kernel,
             )?;
 
-            let mut callee_set: BTreeSet<String> = BTreeSet::new();
-            for c in &receipt.callees {
-                callee_set.insert(c.ssa_blake3.clone());
-            }
+            let callee_set: BTreeSet<String> =
+                receipt.callees.iter().map(|c| c.ssa_blake3.clone()).collect();
 
-            // R24 P1 #1 + R25 P1-1 + R31 P1-1 + R32 P1-A: NEVER copy an unauthenticated
-            // `static_step_bound` from offline JSON!
-            // - Built-in atomic leaves ALWAYS publish `(None, None)` (matching `VerifyLeafPccReceipt`).
-            // - Pinned `PinnedCalleeStore` records derive `derived_step_bound` directly from the
-            //   authenticated parsed SSA AST; when `inclusive_resource_verified == true`, require
-            //   exact equality with `receipt.static_step_bound` (`E_PCC_REPORT_STEP_BOUND_MISMATCH`)
-            //   and publish ONLY `derived_step_bound`.
             let (step_bound, caller_step_bound) = match outer_layout {
                 AuthenticatedOuterLayout::BuiltinAtomicLeaf => (None, None),
-                AuthenticatedOuterLayout::PinnedAtomicNoCallees { derived_step_bound } => {
+                AuthenticatedOuterLayout::PinnedAtomicNoCallees { derived_step_bound }
+                | AuthenticatedOuterLayout::PinnedCompositeWithCallees { derived_step_bound } => {
                     if receipt.inclusive_resource_verified {
                         if receipt.static_step_bound != derived_step_bound {
                             return Err(PccElfError::new(
@@ -5875,23 +5716,11 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                                 ),
                             ));
                         }
-                        (derived_step_bound, None)
-                    } else {
-                        (None, None)
-                    }
-                }
-                AuthenticatedOuterLayout::PinnedCompositeWithCallees { derived_step_bound } => {
-                    if receipt.inclusive_resource_verified {
-                        if receipt.static_step_bound != derived_step_bound {
-                            return Err(PccElfError::new(
-                                "E_PCC_REPORT_STEP_BOUND_MISMATCH",
-                                format!(
-                                    "linked PCC receipt `{}` static_step_bound ({:?}) disagrees with pinned AST-derived caller step bound ({:?})",
-                                    receipt.fn_name, receipt.static_step_bound, derived_step_bound
-                                ),
-                            ));
+                        if matches!(outer_layout, AuthenticatedOuterLayout::PinnedAtomicNoCallees { .. }) {
+                            (derived_step_bound, None)
+                        } else {
+                            (None, derived_step_bound)
                         }
-                        (None, derived_step_bound)
                     } else {
                         (None, None)
                     }
@@ -5927,18 +5756,19 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     format!("malformed VerifyStoreWorldPccReceipt JSON: {e}"),
                 )
             })?;
-            if !receipt.verified || receipt.status != "verified" {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "StoreWorld PCC receipt for `{}` is not verified (status=`{}`, verified={})",
-                        receipt.fn_name, receipt.status, receipt.verified
-                    ),
-                ));
+            check_receipt_verified_status(
+                "StoreWorld PCC",
+                &receipt.fn_name,
+                receipt.verified,
+                &receipt.status,
+            )?;
+            for (val, name) in [
+                (&receipt.stmt_blake3, "stmt_blake3"),
+                (&receipt.semantics_blake3, "semantics_blake3"),
+                (&receipt.lean_binary_sha256, "lean_binary_sha256"),
+            ] {
+                validate_non_placeholder_digest(val, name)?;
             }
-            validate_non_placeholder_digest(&receipt.stmt_blake3, "stmt_blake3")?;
-            validate_non_placeholder_digest(&receipt.semantics_blake3, "semantics_blake3")?;
-            validate_non_placeholder_digest(&receipt.lean_binary_sha256, "lean_binary_sha256")?;
             validate_receipt_pure_axioms(&receipt.axioms, &receipt.fn_name)?;
 
             let actual_elf_blake3 = blake3::hash(elf_bytes).to_hex().to_string();
@@ -5954,41 +5784,38 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 ));
             }
 
-            let untrusted_v2 = parse_optional_untrusted_release_receipt(
+            let (expected_bytes, actual_raw_blake3) = decode_receipt_hex_checked(
+                &receipt.verified_linked_text_hex,
+                "verified_linked_text_hex",
+                receipt.linked_text_len,
+                &receipt.linked_text_blake3,
+                Some(&receipt.raw_linked_text_blake3),
+                "StoreWorld",
+                &receipt.fn_name,
+            )?;
+
+            let v2_release_check = match parse_optional_untrusted_release_receipt(
                 raw_release_receipt,
                 receipt.release_receipt_blake3.as_deref(),
                 "StoreWorld PCC",
                 &receipt.fn_name,
-            )?;
-            let v2_release_check = match untrusted_v2 {
-                Some(untrusted) => {
-                    let v2_bytes =
-                        hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
-                            PccElfError::new(
-                                "E_PCC_UNVERIFIED_RECEIPT",
-                                format!("invalid verified_linked_text_hex in StoreWorld receipt: {e}"),
-                            )
-                        })?;
-                    let ssa_b3 = match receipt.ssa_blake3.as_deref() {
-                        Some(h) => decode_hex_32(h, "ssa_blake3").map_err(PccElfError::from)?,
-                        None => [0u8; 32],
-                    };
-                    let stmt_b3 = decode_hex_32(&receipt.stmt_blake3, "stmt_blake3")
-                        .map_err(PccElfError::from)?;
-                    let elf_text_blake3 = *blake3::hash(&v2_bytes).as_bytes();
-                    Some(build_v2_release_receipt_check(
-                        untrusted,
-                        receipt.release_receipt_blake3.clone(),
-                        receipt.axioms.clone(),
-                        ApprovedSourceClosure::StoreWorld,
-                        Subject::StoreWorld {
-                            fn_name: receipt.fn_name.clone(),
-                            ssa_blake3: ssa_b3,
-                            elf_text_blake3,
-                            stmt_blake3: stmt_b3,
+            )? {
+                Some(untrusted) => Some(build_v2_release_receipt_check(
+                    untrusted,
+                    receipt.release_receipt_blake3.clone(),
+                    receipt.axioms.clone(),
+                    ApprovedSourceClosure::StoreWorld,
+                    Subject::StoreWorld {
+                        fn_name: receipt.fn_name.clone(),
+                        ssa_blake3: match receipt.ssa_blake3.as_deref() {
+                            Some(h) => decode_hex_32(h, "ssa_blake3").map_err(PccElfError::from)?,
+                            None => [0u8; 32],
                         },
-                    )?)
-                }
+                        elf_text_blake3: *blake3::hash(&expected_bytes).as_bytes(),
+                        stmt_blake3: decode_hex_32(&receipt.stmt_blake3, "stmt_blake3")
+                            .map_err(PccElfError::from)?,
+                    },
+                )?),
                 None => None,
             };
 
@@ -5999,51 +5826,14 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 semantics_blake3: &receipt.semantics_blake3,
                 semantics_pinned: is_pinned_store_world_semantics(&receipt.semantics_blake3),
                 lean_binary_sha256: &receipt.lean_binary_sha256,
-                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
-                    IndRecheckFields {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }
-                }),
+                ind_recheck: receipt
+                    .independent_kernel_recheck
+                    .as_ref()
+                    .map(AsIndRecheckFields::as_ind_recheck),
                 v2_release_receipt: v2_release_check.as_ref(),
                 require_independent_kernel,
             })?;
 
-            let expected_bytes = hex_to_bytes(&receipt.verified_linked_text_hex).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!("invalid verified_linked_text_hex in StoreWorld receipt: {e}"),
-                )
-            })?;
-            if expected_bytes.len() != receipt.linked_text_len {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "StoreWorld receipt linked_text_len ({}) != decoded hex len ({})",
-                        receipt.linked_text_len,
-                        expected_bytes.len()
-                    ),
-                ));
-            }
-            let actual_raw_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
-            if actual_raw_blake3 != receipt.raw_linked_text_blake3
-                || hash_pcc_text_bytes(&expected_bytes) != receipt.linked_text_blake3
-            {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "StoreWorld receipt `{}` internal BLAKE3 self-check failed",
-                        receipt.fn_name
-                    ),
-                ));
-            }
             if receipt.vaddr_end.checked_sub(receipt.vaddr_start)
                 != Some(expected_bytes.len() as u64)
             {
@@ -6057,45 +5847,6 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     ),
                 ));
             }
-
-            // Consumer-enforced loader-policy verification (receipt's self-reported
-            // `extraction_mode` can NEVER bypass ELF loader checks!):
-            let reverify_dynamic_symbol = |fn_name: &str| -> Result<(), PccElfError> {
-                let extracted = extract_elf_dynamic_symbol_text_loader_view_only(
-                    elf_bytes,
-                    fn_name,
-                    MAX_PCC_LINKED_TEXT_BYTES,
-                )
-                .map_err(|e| {
-                    PccElfError::new(
-                        "E_PCC_REPORT_SYMBOL_MISMATCH",
-                        format!(
-                            "StoreWorld DynamicSymbol loader-view extraction failed for `{fn_name}`: {} ({})",
-                            e.code, e.message
-                        ),
-                    )
-                })?;
-                let extracted_end = extracted.vaddr.checked_add(extracted.bytes.len() as u64);
-                if extracted.vaddr != receipt.vaddr_start
-                    || extracted_end != Some(receipt.vaddr_end)
-                    || extracted.bytes.len() != expected_bytes.len()
-                    || extracted.bytes.as_slice() != expected_bytes.as_slice()
-                {
-                    return Err(PccElfError::new(
-                        "E_PCC_REPORT_SYMBOL_MISMATCH",
-                        format!(
-                            "StoreWorld DynamicSymbol `{fn_name}` loader-view slice [0x{:x}, {:?}) ({} B) disagrees with receipt [0x{:x}, 0x{:x}) ({} B)",
-                            extracted.vaddr,
-                            extracted_end,
-                            extracted.bytes.len(),
-                            receipt.vaddr_start,
-                            receipt.vaddr_end,
-                            expected_bytes.len()
-                        ),
-                    ));
-                }
-                Ok(())
-            };
 
             let enforce_static_len_cap = |len: usize, fn_name: &str| -> Result<(), PccElfError> {
                 if len == 0 {
@@ -6150,7 +5901,15 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                             ),
                         ));
                     }
-                    reverify_dynamic_symbol(&receipt.fn_name)?;
+                    reverify_dynamic_symbol_loader_view(
+                        elf_bytes,
+                        "StoreWorld",
+                        &receipt.fn_name,
+                        MAX_PCC_LINKED_TEXT_BYTES,
+                        receipt.vaddr_start,
+                        receipt.vaddr_end,
+                        &expected_bytes,
+                    )?;
                 }
                 None => {
                     if require_independent_kernel
@@ -6164,23 +5923,22 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                             ),
                         ));
                     }
-                    // Even in non-strict mode, NEVER allow `None` to bypass loader policy:
-                    // must satisfy either static PVH vaddr policy (including 256 KiB cap) or
-                    // exact dynamic symbol extraction.
                     if enforce_static_pvh_vaddr_policy(elf_bytes).is_ok() {
                         enforce_static_len_cap(expected_bytes.len(), &receipt.fn_name)?;
                     } else {
-                        reverify_dynamic_symbol(&receipt.fn_name)?;
+                        reverify_dynamic_symbol_loader_view(
+                            elf_bytes,
+                            "StoreWorld",
+                            &receipt.fn_name,
+                            MAX_PCC_LINKED_TEXT_BYTES,
+                            receipt.vaddr_start,
+                            receipt.vaddr_end,
+                            &expected_bytes,
+                        )?;
                     }
                 }
             }
 
-            // Under strict provenance (`require_independent_kernel`), enforce canonical built-in
-            // StoreWorld program invariants (minimum realistic code length and canonical
-            // frame/stack bounds) so impossible stub fixtures (e.g., 12-byte prologue/epilogue
-            // claiming `wire_echo_be`) cannot obtain `independent_kernel_verified`. Consumer
-            // `stmt_blake3` recomputation runs as defense-in-depth AFTER pinned-store outer layout
-            // authority succeeds in `verify_store_world_layout_authority` (`R31 P1-2`).
             if require_independent_kernel {
                 if let Some(builtin_prog) = StoreWorldProgram::parse_cli(&receipt.program)
                     .ok()
@@ -6248,34 +6006,22 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 }
             }
 
-            let elf_slice = slice_exec_vaddr_bytes(
+            verify_exec_slice_matches_receipt(
                 elf_bytes,
                 &loader_view.exec_segments,
                 receipt.vaddr_start,
                 receipt.vaddr_end,
+                &expected_bytes,
+                "StoreWorld",
+                &receipt.fn_name,
             )?;
-            if elf_slice != expected_bytes.as_slice() {
-                return Err(PccElfError::new(
-                    "E_PCC_RECEIPT_BYTES_MISMATCH",
-                    format!(
-                        "ELF PF_X bytes at [0x{:x}, 0x{:x}) disagree with verified StoreWorld receipt for `{}`",
-                        receipt.vaddr_start, receipt.vaddr_end, receipt.fn_name
-                    ),
-                ));
-            }
 
-            // R30 P2-B: Validate full bidirectional call-site consistency between
-            // `receipt.call_sites` and `receipt.callees` (rejecting empty/non-empty contradictions
-            // and mismatched/unreferenced callees fail-closed with `E_PCC_REPORT_CALL_SITE_MISMATCH`).
             validate_store_world_receipt_call_sites(
                 &receipt.fn_name,
                 &receipt.call_sites,
                 &receipt.callees,
             )?;
 
-            // R26 P1-2: Compute exact non-padding verified code ranges for StoreWorld composite
-            // images (caller body + each disjoint embedded callee body, excluding internal linker
-            // alignment padding).
             let sw_callee_spans: Vec<LinkedCalleeSpan<'_>> = receipt
                 .callees
                 .iter()
@@ -6300,10 +6046,6 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 &sw_callee_spans,
             )?;
 
-            // R30 P1-F + R31 P1-1/P1-2 + R34 P1-A/P1-B: Anchor BOTH child `body_subranges` AND
-            // outer `caller_len`/layout/callee-set/provenance UNCONDITIONALLY against compiled-in
-            // atomic leaves + physically disjoint `PinnedBuiltinStoreWorldManifest` (for built-ins)
-            // or `PinnedStoreWorldCalleeStore` (for `ssa:*`)!
             let pinned_ind_verified = verify_store_world_layout_authority(
                 &receipt,
                 &expected_bytes,
@@ -6314,10 +6056,8 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 require_independent_kernel,
             )?;
 
-            let mut callee_set: BTreeSet<String> = BTreeSet::new();
-            for c in &receipt.callees {
-                callee_set.insert(c.ssa_blake3.clone());
-            }
+            let callee_set: BTreeSet<String> =
+                receipt.callees.iter().map(|c| c.ssa_blake3.clone()).collect();
             let effective_ssa_blake3 = if let Some(ref ssa_hash) = receipt.ssa_blake3 {
                 validate_non_placeholder_digest(ssa_hash, "ssa_blake3")?;
                 ssa_hash.clone()
@@ -6352,19 +6092,20 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     format!("malformed VerifyMemPccReceipt JSON: {e}"),
                 )
             })?;
-            if !receipt.verified || receipt.status != "verified" {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "mem PCC receipt for `{}` is not verified (status=`{}`, verified={})",
-                        receipt.fn_name, receipt.status, receipt.verified
-                    ),
-                ));
+            check_receipt_verified_status(
+                "mem PCC",
+                &receipt.fn_name,
+                receipt.verified,
+                &receipt.status,
+            )?;
+            for (val, name) in [
+                (&receipt.ssa_blake3, "ssa_blake3"),
+                (&receipt.stmt_blake3, "stmt_blake3"),
+                (&receipt.semantics_blake3, "semantics_blake3"),
+                (&receipt.lean_binary_sha256, "lean_binary_sha256"),
+            ] {
+                validate_non_placeholder_digest(val, name)?;
             }
-            validate_non_placeholder_digest(&receipt.ssa_blake3, "ssa_blake3")?;
-            validate_non_placeholder_digest(&receipt.stmt_blake3, "stmt_blake3")?;
-            validate_non_placeholder_digest(&receipt.semantics_blake3, "semantics_blake3")?;
-            validate_non_placeholder_digest(&receipt.lean_binary_sha256, "lean_binary_sha256")?;
             validate_receipt_pure_axioms(&receipt.axioms, &receipt.fn_name)?;
             verify_mem_receipt_isa_consistency(&receipt)?;
 
@@ -6378,63 +6119,37 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     &receipt.semantics_blake3,
                 ),
                 lean_binary_sha256: &receipt.lean_binary_sha256,
-                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
-                    IndRecheckFields {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }
-                }),
+                ind_recheck: receipt
+                    .independent_kernel_recheck
+                    .as_ref()
+                    .map(AsIndRecheckFields::as_ind_recheck),
                 v2_release_receipt: None,
                 require_independent_kernel,
             })?;
 
-            let expected_bytes = hex_to_bytes(&receipt.verified_text_bytes_hex).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!("invalid verified_text_bytes_hex in receipt: {e}"),
-                )
-            })?;
-            if expected_bytes.len() != receipt.text_size_bytes
-                || hash_pcc_text_bytes(&expected_bytes) != receipt.text_blake3
-            {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "mem PCC receipt `{}` internal byte/hash self-check failed",
-                        receipt.fn_name
-                    ),
-                ));
-            }
+            let (expected_bytes, code_blake3) = decode_receipt_hex_checked(
+                &receipt.verified_text_bytes_hex,
+                "verified_text_bytes_hex",
+                receipt.text_size_bytes,
+                &receipt.text_blake3,
+                None,
+                "mem PCC",
+                &receipt.fn_name,
+            )?;
             let range = map_file_offset_to_exec_vaddr(
                 &loader_view.exec_segments,
                 receipt.text_file_offset,
                 expected_bytes.len() as u64,
             )?;
-            let elf_slice = slice_exec_vaddr_bytes(
+            verify_exec_slice_matches_receipt(
                 elf_bytes,
                 &loader_view.exec_segments,
                 range.vaddr_start,
                 range.vaddr_end,
+                &expected_bytes,
+                "mem PCC",
+                &receipt.fn_name,
             )?;
-            if elf_slice != expected_bytes.as_slice() {
-                return Err(PccElfError::new(
-                    "E_PCC_RECEIPT_BYTES_MISMATCH",
-                    format!(
-                        "ELF PF_X bytes at [0x{:x}, 0x{:x}) disagree with verified mem PCC receipt for `{}`",
-                        range.vaddr_start, range.vaddr_end, receipt.fn_name
-                    ),
-                ));
-            }
-            // R26 P1-1: Reapply target-appropriate ELF loader policy (dynamic symbol extraction
-            // with full relocation/IFUNC/DT_* checks on dynamic ELFs, or static PVH physical
-            // placement policy `p_paddr == p_vaddr` on static PVH ELFs).
             enforce_target_elf_loader_policy(
                 elf_bytes,
                 "mem PCC",
@@ -6444,11 +6159,6 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 MAX_PCC_TEXT_BYTES,
                 sw_policy,
             )?;
-            let code_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
-            // R32 P1-B + R33 P1-3 + R33 P2-2/P2-3: Authenticate `VerifyMemPccReceipt` against
-            // hash-pinned `PinnedMemProofManifest`, parsed SSA AST `has_loop` scope, bounded-length
-            // validity, consumer-recomputed Lean `stmt_blake3`, AND pinned independent-kernel
-            // provenance tier + `export_blake3` (ZERO self-reported schema/scope/fuel/provenance!).
             let (step_bound, bounded_step_bound, pinned_ind_verified) =
                 verify_mem_manifest_authority(
                     &receipt,
@@ -6468,8 +6178,6 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     &receipt.stmt_blake3,
                     &receipt.semantics_blake3,
                 ),
-                // Balanced RSP on return (`post.rsp = init.rsp0 + 8`) does NOT prove 0 peak stack:
-                // `X86_64MemSem.lean` allows functions that push/pop callee-saved registers.
                 stack_bound: None,
                 step_bound,
                 caller_step_bound: None,
@@ -6487,15 +6195,12 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     format!("malformed VerifyLeafPccReceipt JSON: {e}"),
                 )
             })?;
-            if !receipt.verified || receipt.status != "verified" {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "leaf PCC receipt for `{}` is not verified (status=`{}`, verified={})",
-                        receipt.fn_name, receipt.status, receipt.verified
-                    ),
-                ));
-            }
+            check_receipt_verified_status(
+                "leaf PCC",
+                &receipt.fn_name,
+                receipt.verified,
+                &receipt.status,
+            )?;
             let leaf = LeafKernel::parse_cli(&receipt.leaf_name).map_err(|e| {
                 PccElfError::new(
                     "E_PCC_UNVERIFIED_RECEIPT",
@@ -6515,44 +6220,46 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     ),
                 ));
             }
-            validate_non_placeholder_digest(&receipt.ssa_blake3, "ssa_blake3")?;
-            validate_non_placeholder_digest(&receipt.stmt_blake3, "stmt_blake3")?;
-            validate_non_placeholder_digest(&receipt.semantics_blake3, "semantics_blake3")?;
-            validate_non_placeholder_digest(&receipt.lean_binary_sha256, "lean_binary_sha256")?;
+            for (val, name) in [
+                (&receipt.ssa_blake3, "ssa_blake3"),
+                (&receipt.stmt_blake3, "stmt_blake3"),
+                (&receipt.semantics_blake3, "semantics_blake3"),
+                (&receipt.lean_binary_sha256, "lean_binary_sha256"),
+            ] {
+                validate_non_placeholder_digest(val, name)?;
+            }
             validate_receipt_pure_axioms(&receipt.axioms, &receipt.fn_name)?;
 
-            let untrusted_v2 = parse_optional_untrusted_release_receipt(
+            let (expected_bytes, code_blake3) = decode_receipt_hex_checked(
+                &receipt.text_bytes_hex,
+                "text_bytes_hex",
+                receipt.text_size_bytes,
+                &receipt.text_blake3,
+                None,
+                "leaf PCC",
+                &receipt.fn_name,
+            )?;
+
+            let v2_release_check = match parse_optional_untrusted_release_receipt(
                 raw_release_receipt,
                 receipt.release_receipt_blake3.as_deref(),
                 "leaf PCC",
                 &receipt.fn_name,
-            )?;
-            let v2_release_check = match untrusted_v2 {
-                Some(untrusted) => {
-                    let v2_bytes = hex_to_bytes(&receipt.text_bytes_hex).map_err(|e| {
-                        PccElfError::new(
-                            "E_PCC_UNVERIFIED_RECEIPT",
-                            format!("invalid text_bytes_hex in leaf receipt: {e}"),
-                        )
-                    })?;
-                    let ssa_b3 = decode_hex_32(&receipt.ssa_blake3, "ssa_blake3")
-                        .map_err(PccElfError::from)?;
-                    let stmt_b3 = decode_hex_32(&receipt.stmt_blake3, "stmt_blake3")
-                        .map_err(PccElfError::from)?;
-                    let elf_text_blake3 = *blake3::hash(&v2_bytes).as_bytes();
-                    Some(build_v2_release_receipt_check(
-                        untrusted,
-                        receipt.release_receipt_blake3.clone(),
-                        receipt.axioms.clone(),
-                        ApprovedSourceClosure::Leaf(leaf),
-                        Subject::Leaf {
-                            fn_name: receipt.fn_name.clone(),
-                            ssa_blake3: ssa_b3,
-                            elf_text_blake3,
-                            stmt_blake3: stmt_b3,
-                        },
-                    )?)
-                }
+            )? {
+                Some(untrusted) => Some(build_v2_release_receipt_check(
+                    untrusted,
+                    receipt.release_receipt_blake3.clone(),
+                    receipt.axioms.clone(),
+                    ApprovedSourceClosure::Leaf(leaf),
+                    Subject::Leaf {
+                        fn_name: receipt.fn_name.clone(),
+                        ssa_blake3: decode_hex_32(&receipt.ssa_blake3, "ssa_blake3")
+                            .map_err(PccElfError::from)?,
+                        elf_text_blake3: *blake3::hash(&expected_bytes).as_bytes(),
+                        stmt_blake3: decode_hex_32(&receipt.stmt_blake3, "stmt_blake3")
+                            .map_err(PccElfError::from)?,
+                    },
+                )?),
                 None => None,
             };
 
@@ -6566,27 +6273,14 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     &receipt.semantics_blake3,
                 ),
                 lean_binary_sha256: &receipt.lean_binary_sha256,
-                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
-                    IndRecheckFields {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }
-                }),
+                ind_recheck: receipt
+                    .independent_kernel_recheck
+                    .as_ref()
+                    .map(AsIndRecheckFields::as_ind_recheck),
                 v2_release_receipt: v2_release_check.as_ref(),
                 require_independent_kernel,
             })?;
 
-            // R34 P1-C: Unconditionally authenticate `receipt.semantics_blake3` against the
-            // compiled-in pinned semantics closure for `leaf`, even when
-            // `require_independent_kernel == false`! Never derive `expected_ssa` or
-            // `contract_hash` from an unpinned/forged `receipt.semantics_blake3`.
             let pinned_leaf_semantics = leaf.pinned_semantics_blake3();
             if !is_pinned_leaf_semantics(&receipt.leaf_name, &receipt.semantics_blake3)
                 || receipt.semantics_blake3 != pinned_leaf_semantics
@@ -6601,7 +6295,6 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     ),
                 ));
             }
-
             if receipt.text_size_bytes != leaf.expected_len() {
                 return Err(PccElfError::new(
                     "E_PCC_UNVERIFIED_RECEIPT",
@@ -6611,23 +6304,6 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                         receipt.text_size_bytes,
                         leaf.canonical_name(),
                         leaf.expected_len()
-                    ),
-                ));
-            }
-            let expected_bytes = hex_to_bytes(&receipt.text_bytes_hex).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!("invalid text_bytes_hex in leaf receipt: {e}"),
-                )
-            })?;
-            if expected_bytes.len() != receipt.text_size_bytes
-                || hash_pcc_text_bytes(&expected_bytes) != receipt.text_blake3
-            {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "leaf PCC receipt `{}` internal byte/hash self-check failed",
-                        receipt.fn_name
                     ),
                 ));
             }
@@ -6694,40 +6370,14 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 ));
             }
 
-            // R24 P1 #3: Re-apply the producer ELF placement policy (`static_pvh_vaddr` vs
-            // `dynamic_symbol`) so `p_paddr != p_vaddr` or dynamic-symbol mismatches can NEVER
-            // bypass coverage reporting.
-            let reverify_leaf_dynamic_symbol = |fn_name: &str| -> Result<(), PccElfError> {
-                let extracted = extract_elf_dynamic_symbol_text_loader_view_only(
-                    elf_bytes,
-                    fn_name,
-                    MAX_PCC_TEXT_BYTES,
-                )
-                .map_err(|e| {
-                    PccElfError::new(
-                        "E_PCC_REPORT_SYMBOL_MISMATCH",
-                        format!(
-                            "leaf DynamicSymbol loader-view extraction failed for `{fn_name}`: {} ({})",
-                            e.code, e.message
-                        ),
-                    )
-                })?;
-                let extracted_end = extracted.vaddr.checked_add(extracted.bytes.len() as u64);
-                if extracted.vaddr != receipt.vaddr_start
-                    || extracted_end != Some(receipt.vaddr_end)
-                    || extracted.bytes.len() != expected_bytes.len()
-                    || extracted.bytes.as_slice() != expected_bytes.as_slice()
-                {
+            let check_static_leaf_name = || -> Result<(), PccElfError> {
+                if receipt.fn_name != leaf.canonical_name() {
                     return Err(PccElfError::new(
-                        "E_PCC_REPORT_SYMBOL_MISMATCH",
+                        "E_PCC_REPORT_LEAF_NAME_MISMATCH",
                         format!(
-                            "leaf DynamicSymbol `{fn_name}` loader-view slice [0x{:x}, {:?}) ({} B) disagrees with receipt [0x{:x}, 0x{:x}) ({} B)",
-                            extracted.vaddr,
-                            extracted_end,
-                            extracted.bytes.len(),
-                            receipt.vaddr_start,
-                            receipt.vaddr_end,
-                            expected_bytes.len()
+                            "leaf PCC receipt `{}` under static_pvh_vaddr mode must use canonical leaf fn_name `{}`",
+                            receipt.fn_name,
+                            leaf.canonical_name()
                         ),
                     ));
                 }
@@ -6746,18 +6396,7 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                         ));
                     }
                     enforce_static_pvh_vaddr_policy(elf_bytes)?;
-                    // R34 P2-7: Static PVH has no ELF symbol table lookup, so forbid arbitrary
-                    // unauthenticated `fn_name` labels; require canonical leaf name!
-                    if receipt.fn_name != leaf.canonical_name() {
-                        return Err(PccElfError::new(
-                            "E_PCC_REPORT_LEAF_NAME_MISMATCH",
-                            format!(
-                                "leaf PCC receipt `{}` under static_pvh_vaddr mode must use canonical leaf fn_name `{}`",
-                                receipt.fn_name,
-                                leaf.canonical_name()
-                            ),
-                        ));
-                    }
+                    check_static_leaf_name()?;
                 }
                 Some(LEAF_EXTRACTION_MODE_DYNAMIC_SYMBOL) => {
                     if sw_policy == StoreWorldCoveragePolicy::RequireStaticPvhVaddr {
@@ -6778,7 +6417,15 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                             ),
                         ));
                     }
-                    reverify_leaf_dynamic_symbol(&receipt.fn_name)?;
+                    reverify_dynamic_symbol_loader_view(
+                        elf_bytes,
+                        "leaf",
+                        &receipt.fn_name,
+                        MAX_PCC_TEXT_BYTES,
+                        receipt.vaddr_start,
+                        receipt.vaddr_end,
+                        &expected_bytes,
+                    )?;
                 }
                 Some(other) => {
                     return Err(PccElfError::new(
@@ -6801,41 +6448,31 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                             ),
                         ));
                     }
-                    // Even in non-strict mode, NEVER allow `None` to bypass ELF loader policy:
-                    // must satisfy either static PVH vaddr policy (with canonical leaf name) or
-                    // exact dynamic-symbol extraction.
                     if enforce_static_pvh_vaddr_policy(elf_bytes).is_ok() {
-                        if receipt.fn_name != leaf.canonical_name() {
-                            return Err(PccElfError::new(
-                                "E_PCC_REPORT_LEAF_NAME_MISMATCH",
-                                format!(
-                                    "leaf PCC receipt `{}` under static_pvh_vaddr mode must use canonical leaf fn_name `{}`",
-                                    receipt.fn_name,
-                                    leaf.canonical_name()
-                                ),
-                            ));
-                        }
+                        check_static_leaf_name()?;
                     } else {
-                        reverify_leaf_dynamic_symbol(&receipt.fn_name)?;
+                        reverify_dynamic_symbol_loader_view(
+                            elf_bytes,
+                            "leaf",
+                            &receipt.fn_name,
+                            MAX_PCC_TEXT_BYTES,
+                            receipt.vaddr_start,
+                            receipt.vaddr_end,
+                            &expected_bytes,
+                        )?;
                     }
                 }
             }
 
-            let elf_slice = slice_exec_vaddr_bytes(
+            verify_exec_slice_matches_receipt(
                 elf_bytes,
                 &loader_view.exec_segments,
                 receipt.vaddr_start,
                 receipt.vaddr_end,
+                &expected_bytes,
+                "leaf PCC",
+                &receipt.fn_name,
             )?;
-            if elf_slice != expected_bytes.as_slice() {
-                return Err(PccElfError::new(
-                    "E_PCC_RECEIPT_BYTES_MISMATCH",
-                    format!(
-                        "ELF PF_X bytes at [0x{:x}, 0x{:x}) disagree with verified leaf PCC receipt for `{}`",
-                        receipt.vaddr_start, receipt.vaddr_end, receipt.fn_name
-                    ),
-                ));
-            }
             let pinned_leaf_ind_verified = verify_leaf_provenance_authority(&LeafProvenanceCheck {
                 leaf,
                 receipt_kind: "leaf PCC",
@@ -6844,25 +6481,15 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 trust_model: &receipt.trust_model,
                 semantics_blake3: &receipt.semantics_blake3,
                 lean_binary_sha256: &receipt.lean_binary_sha256,
-                ind_recheck: receipt.independent_kernel_recheck.as_ref().map(|ind| {
-                    IndRecheckFields {
-                        nanoda_passed: ind.nanoda_passed,
-                        leanchecker_paranoid_passed: ind.leanchecker_paranoid_passed,
-                        nanoda_declarations_checked: ind.nanoda_declarations_checked,
-                        nanoda_stack_size_bytes: ind.nanoda_stack_size_bytes,
-                        export_blake3: &ind.export_blake3,
-                        leanexport_sha256: &ind.leanexport_sha256,
-                        nanoda_sha256: &ind.nanoda_sha256,
-                        leanchecker_paranoid_sha256: &ind.leanchecker_paranoid_sha256,
-                        axioms: &ind.axioms,
-                    }
-                }),
+                ind_recheck: receipt
+                    .independent_kernel_recheck
+                    .as_ref()
+                    .map(AsIndRecheckFields::as_ind_recheck),
                 v2_release_receipt: v2_release_check.as_ref(),
                 authority,
                 require_independent_kernel,
             })?;
 
-            let code_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
             Ok(VerifiedFunctionRecord {
                 fn_name: receipt.fn_name,
                 vaddr_start: receipt.vaddr_start,
@@ -6895,18 +6522,19 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                     format!("malformed VerifyElfPccReceipt JSON: {e}"),
                 )
             })?;
-            if !receipt.verified || receipt.status != "verified" {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "scalar ELF PCC receipt for `{}` is not verified (status=`{}`, verified={})",
-                        receipt.fn_name, receipt.status, receipt.verified
-                    ),
-                ));
+            check_receipt_verified_status(
+                "scalar ELF PCC",
+                &receipt.fn_name,
+                receipt.verified,
+                &receipt.status,
+            )?;
+            for (val, name) in [
+                (&receipt.ssa_blake3, "ssa_blake3"),
+                (&receipt.proof_cache_key, "proof_cache_key"),
+                (&receipt.semantics_blake3, "semantics_blake3"),
+            ] {
+                validate_non_placeholder_digest(val, name)?;
             }
-            validate_non_placeholder_digest(&receipt.ssa_blake3, "ssa_blake3")?;
-            validate_non_placeholder_digest(&receipt.proof_cache_key, "proof_cache_key")?;
-            validate_non_placeholder_digest(&receipt.semantics_blake3, "semantics_blake3")?;
             validate_receipt_pure_axioms(&receipt.axioms, &receipt.fn_name)?;
 
             if require_independent_kernel {
@@ -6919,43 +6547,29 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 ));
             }
 
-            let expected_bytes = hex_to_bytes(&receipt.verified_text_bytes_hex).map_err(|e| {
-                PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!("invalid verified_text_bytes_hex in receipt: {e}"),
-                )
-            })?;
-            if expected_bytes.len() != receipt.text_size_bytes
-                || hash_pcc_text_bytes(&expected_bytes) != receipt.text_blake3
-            {
-                return Err(PccElfError::new(
-                    "E_PCC_UNVERIFIED_RECEIPT",
-                    format!(
-                        "scalar ELF PCC receipt `{}` internal byte/hash self-check failed",
-                        receipt.fn_name
-                    ),
-                ));
-            }
+            let (expected_bytes, code_blake3) = decode_receipt_hex_checked(
+                &receipt.verified_text_bytes_hex,
+                "verified_text_bytes_hex",
+                receipt.text_size_bytes,
+                &receipt.text_blake3,
+                None,
+                "scalar ELF PCC",
+                &receipt.fn_name,
+            )?;
             let range = map_file_offset_to_exec_vaddr(
                 &loader_view.exec_segments,
                 receipt.text_file_offset,
                 expected_bytes.len() as u64,
             )?;
-            let elf_slice = slice_exec_vaddr_bytes(
+            verify_exec_slice_matches_receipt(
                 elf_bytes,
                 &loader_view.exec_segments,
                 range.vaddr_start,
                 range.vaddr_end,
+                &expected_bytes,
+                "scalar PCC",
+                &receipt.fn_name,
             )?;
-            if elf_slice != expected_bytes.as_slice() {
-                return Err(PccElfError::new(
-                    "E_PCC_RECEIPT_BYTES_MISMATCH",
-                    format!(
-                        "ELF PF_X bytes at [0x{:x}, 0x{:x}) disagree with verified scalar PCC receipt for `{}`",
-                        range.vaddr_start, range.vaddr_end, receipt.fn_name
-                    ),
-                ));
-            }
             enforce_target_elf_loader_policy(
                 elf_bytes,
                 "scalar ELF PCC",
@@ -6965,10 +6579,6 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 MAX_PCC_TEXT_BYTES,
                 sw_policy,
             )?;
-            let code_blake3 = blake3::hash(&expected_bytes).to_hex().to_string();
-            // R33 P1-1: Require `PCC_PROOF_SCHEMA` (`VerifyElfPccReceipt`) to be anchored to a
-            // dedicated hash-pinned `PinnedScalarElfProofManifest` with recomputed
-            // `noble-pcc-ssa/v1` digest and producer `compute_proof_cache_key`!
             let (auth_ssa, auth_cache_key, auth_semantics) =
                 verify_scalar_elf_pcc_authority(&receipt, authority)?;
             Ok(VerifiedFunctionRecord {
@@ -6979,8 +6589,6 @@ pub(crate) fn extract_verified_record_from_receipt_json_with_authority(
                 code_blake3,
                 ssa_blake3: auth_ssa.clone(),
                 contract_hash: compute_contract_hash(&auth_ssa, &auth_cache_key, &auth_semantics),
-                // Balanced RSP on return does NOT prove 0 peak stack (`X86_64Sem.lean` permits
-                // functions that push/pop callee-saved registers).
                 stack_bound: None,
                 step_bound: None,
                 caller_step_bound: None,
@@ -9887,10 +9495,8 @@ pub(crate) fn run_verify_release_profile_with_spec(
 
 /// Authenticated `--r5-hw` (`58,007 B` unverified RX) predecessor baseline and ratchet policy
 /// for `ReleaseProfile::R5HwComposedAuthorizedNvme`.
-pub fn compiled_r5_hw_predecessor_baseline() -> PredecessorBaseline {
-    let profile_id = ReleaseProfile::R5HwComposedAuthorizedNvme
-        .as_str()
-        .to_string();
+fn compiled_r5_hw_predecessor_baseline_for_profile(profile: ReleaseProfile) -> PredecessorBaseline {
+    let profile_id = profile.as_str().to_string();
     let predecessor_image_blake3 = decode_const_hex_32(R5_HW_PREDECESSOR_IMAGE_BLAKE3);
     let witness_payload = format!(
         "profile=r5-hw-nvme-connected|image={R5_HW_PREDECESSOR_IMAGE_BLAKE3}|nvme_artifact={R5_NVME_ARTIFACT_BLAKE3}|total_rx={R5_HW_TOTAL_RX_BYTES}|proven={R5_NVME_LEN}|unverified={R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES}"
@@ -9920,17 +9526,40 @@ pub fn compiled_r5_hw_predecessor_baseline() -> PredecessorBaseline {
     }
 }
 
+pub fn compiled_r5_hw_predecessor_baseline() -> PredecessorBaseline {
+    compiled_r5_hw_predecessor_baseline_for_profile(ReleaseProfile::R5HwComposedAuthorizedNvme)
+}
+
 struct ComposedRoleAndAstBundle {
     catalog: ExactImportCatalog,
     child_progs: Vec<StoreWorldSsaProgram>,
     child_import_ids: Vec<SwImportId>,
+    cand_nvme_stack_bytes: usize,
+    root_peak_stack_bytes: usize,
     root_prog: StoreWorldSsaProgram,
     parsed_root_sites: Vec<ParsedCallSwSite>,
 }
 
+#[cfg(test)]
 fn load_and_check_r5_composed_ssa_and_roles(
     root_ssa_path: &Path,
 ) -> Result<ComposedRoleAndAstBundle, PccElfError> {
+    load_and_check_r5_composed_ssa_and_roles_unified(root_ssa_path, None)
+}
+
+#[cfg(test)]
+fn load_and_check_r5_composed_parametric_ssa_and_roles(
+    root_ssa_path: &Path,
+    cand_nvme_ssa_path: &Path,
+) -> Result<ComposedRoleAndAstBundle, PccElfError> {
+    load_and_check_r5_composed_ssa_and_roles_unified(root_ssa_path, Some(cand_nvme_ssa_path))
+}
+
+fn load_and_check_r5_composed_ssa_and_roles_unified(
+    root_ssa_path: &Path,
+    cand_nvme_ssa_path: Option<&Path>,
+) -> Result<ComposedRoleAndAstBundle, PccElfError> {
+    let is_parametric = cand_nvme_ssa_path.is_some();
     let ssa_dir = root_ssa_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -9957,8 +9586,13 @@ fn load_and_check_r5_composed_ssa_and_roles(
         writable: true,
     };
 
+    let pinned_children = if is_parametric {
+        &R5_COMPOSED_CHILDREN[..3]
+    } else {
+        &R5_COMPOSED_CHILDREN[..]
+    };
     let mut child_progs: Vec<StoreWorldSsaProgram> = Vec::with_capacity(4);
-    for child in &R5_COMPOSED_CHILDREN {
+    for child in pinned_children {
         let child_path = ssa_dir.join(child.ssa_filename);
         let child_src = fs::read_to_string(&child_path).map_err(|e| {
             PccElfError::new(
@@ -10003,1852 +9637,98 @@ fn load_and_check_r5_composed_ssa_and_roles(
         child_progs.push(prog);
     }
 
-    // Check ALL 4 child leaves against `os_roles::check_os_node` (`NodeRole::Primitive`).
-    let child_rules: [ProfileNodeRule; 4] = [
-        ProfileNodeRule {
-            node_name: "os_nvme_boot_init_exec".to_string(),
-            role: NodeRole::Primitive {
-                authority_id: "nvme_queue_authority".to_string(),
-                exclusive_state_region: nvme_spec.clone(),
-                allows_mmio_volatile: false,
-                allowed_imports: Vec::new(),
-                exported_permit_kind: None,
-            },
-            param_roles: vec![
-                ParamRole::ProtectedRegion(nvme_spec.clone()),
-                ParamRole::ScratchBuffer {
-                    len_bytes: 128,
-                    writable: true,
-                },
-                ParamRole::Scalar {
-                    min: 0,
-                    max: u64::MAX,
-                },
-                ParamRole::Scalar {
-                    min: 0,
-                    max: u64::MAX,
-                },
-            ],
-            allow_pure_builtins: false,
-        },
-        ProfileNodeRule {
-            node_name: "os_cap_arena_exec".to_string(),
-            role: NodeRole::Primitive {
-                authority_id: "cap_arena_authority".to_string(),
-                exclusive_state_region: cap_spec.clone(),
-                allows_mmio_volatile: false,
-                allowed_imports: Vec::new(),
-                exported_permit_kind: Some(PermitKind::CapabilityGrant),
-            },
-            param_roles: vec![
-                ParamRole::ProtectedRegion(cap_spec.clone()),
-                ParamRole::ScratchBuffer {
-                    len_bytes: 64,
-                    writable: true,
-                },
-                ParamRole::Scalar {
-                    min: 0,
-                    max: u64::MAX,
-                },
-                ParamRole::Scalar {
-                    min: 0,
-                    max: u64::MAX,
-                },
-            ],
-            allow_pure_builtins: false,
-        },
-        ProfileNodeRule {
-            node_name: "os_gpu_compositor_auth_exec".to_string(),
-            role: NodeRole::Primitive {
-                authority_id: "gpu_compositor_authority".to_string(),
-                exclusive_state_region: gpu_spec.clone(),
-                allows_mmio_volatile: false,
-                allowed_imports: Vec::new(),
-                exported_permit_kind: None,
-            },
-            param_roles: vec![
-                ParamRole::ProtectedRegion(gpu_spec.clone()),
-                ParamRole::ScratchBuffer {
-                    len_bytes: 64,
-                    writable: true,
-                },
-                ParamRole::Scalar {
-                    min: 0,
-                    max: u64::MAX,
-                },
-                ParamRole::Scalar {
-                    min: 0,
-                    max: u64::MAX,
-                },
-            ],
-            allow_pure_builtins: false,
-        },
-        ProfileNodeRule {
-            node_name: "os_nvme_queue_v2_exec".to_string(),
-            role: NodeRole::Primitive {
-                authority_id: "nvme_queue_authority".to_string(),
-                exclusive_state_region: nvme_spec.clone(),
-                allows_mmio_volatile: false,
-                allowed_imports: Vec::new(),
-                exported_permit_kind: None,
-            },
-            param_roles: vec![
-                ParamRole::ProtectedRegion(nvme_spec.clone()),
-                ParamRole::ScratchBuffer {
-                    len_bytes: 128,
-                    writable: true,
-                },
-                ParamRole::Scalar {
-                    min: 0,
-                    max: u64::MAX,
-                },
-                ParamRole::Scalar {
-                    min: 0,
-                    max: u64::MAX,
-                },
-            ],
-            allow_pure_builtins: false,
-        },
-    ];
-    for (idx, (prog, rule)) in child_progs.iter().zip(child_rules.iter()).enumerate() {
-        let checked = check_os_node(prog, rule, &empty_catalog).map_err(|e| {
-            PccElfError::new(
-                e.code(),
-                format!(
-                    "composed child[{}] `{}` failed os_roles::check_os_node: {}",
-                    idx,
-                    R5_COMPOSED_CHILDREN[idx].fn_name,
-                    e.message()
-                ),
-            )
-        })?;
-        if checked.role_kind() != CheckedNodeRoleKind::Primitive {
-            return Err(PccElfError::new(
-                "E_OS_INVALID_ROLE_RULE",
-                format!(
-                    "composed child `{}` checked role is not Primitive",
-                    R5_COMPOSED_CHILDREN[idx].fn_name
-                ),
-            ));
-        }
-    }
-
-    // Build strict permit-bearing `SwImportRolePolicy` and authenticated `ExactImportCatalog`.
-    let cap_binding = SwImportRoleBinding {
-        spec_id_override: None,
-        contract_name: Some("os.cap_arena.check_op2_permit_producer".to_string()),
-        param_kinds_override: Some(vec![
-            ParamContractKind::ProtectedRegion(cap_spec.clone()),
-            ParamContractKind::WritableBuffer { byte_len: 64 },
-            ParamContractKind::Scalar,
-            ParamContractKind::Scalar,
-        ]),
-        produces_permit: PermitProductionSpec::ReturnValue {
-            authority_id: "cap_arena_authority".to_string(),
-            permit_kind: PermitKind::CapabilityGrant,
-            success_pred: SuccessPredicate::ReturnEqZero,
-            required_op_const: Some((2, 2)),
-            required_mailbox_consts: vec![
-                MailboxWordInvariant::exact(1, 16, 5),
-                MailboxWordInvariant::in_range(1, 24, 1, 2),
-            ],
-            bound_request_arg_indices: vec![1],
-        },
-        consumes_permit: None,
-        owned_effects: OwnedEffectSet {
-            owned_regions: vec![cap_spec.clone()],
-            allows_mmio_volatile: false,
-            exported_permits: vec![PermitKind::CapabilityGrant],
-            consumed_permits: Vec::new(),
-            required_authorities: vec!["cap_arena_authority".to_string()],
-        },
-    };
-    let gpu_binding = SwImportRoleBinding {
-        spec_id_override: None,
-        contract_name: Some("os.gpu.compositor.auth".to_string()),
-        param_kinds_override: Some(vec![
-            ParamContractKind::ProtectedRegion(gpu_spec.clone()),
-            ParamContractKind::WritableBuffer { byte_len: 64 },
-            ParamContractKind::Scalar,
-            ParamContractKind::Scalar,
-        ]),
-        produces_permit: PermitProductionSpec::None,
-        consumes_permit: None,
-        owned_effects: OwnedEffectSet {
-            owned_regions: vec![gpu_spec.clone()],
-            allows_mmio_volatile: false,
-            exported_permits: Vec::new(),
-            consumed_permits: Vec::new(),
-            required_authorities: vec!["gpu_compositor_authority".to_string()],
-        },
-    };
-    let boot_init_binding = SwImportRoleBinding {
-        spec_id_override: None,
-        contract_name: Some("os.nvme.boot_init.event0_only".to_string()),
-        param_kinds_override: Some(vec![
-            ParamContractKind::ProtectedRegion(nvme_spec.clone()),
-            ParamContractKind::WritableBuffer { byte_len: 128 },
-            ParamContractKind::Scalar,
-            ParamContractKind::Scalar,
-        ]),
-        produces_permit: PermitProductionSpec::None,
-        consumes_permit: None,
-        owned_effects: OwnedEffectSet {
-            owned_regions: vec![nvme_spec.clone()],
-            allows_mmio_volatile: false,
-            exported_permits: Vec::new(),
-            consumed_permits: Vec::new(),
-            required_authorities: vec!["nvme_queue_authority".to_string()],
-        },
-    };
-
-    let mut role_policy = SwImportRolePolicy::strict();
-    let boot_import_id = role_policy
-        .bind_program(&child_progs[0], boot_init_binding)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-    let cap_import_id = role_policy
-        .bind_program(&child_progs[1], cap_binding)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-    let gpu_import_id = role_policy
-        .bind_program(&child_progs[2], gpu_binding)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-
-    let nvme_v2_binding = SwImportRoleBinding {
-        spec_id_override: None,
-        contract_name: Some("os.nvme.queue.permit_consumer_arg3".to_string()),
-        param_kinds_override: Some(vec![
-            ParamContractKind::ProtectedRegion(nvme_spec.clone()),
-            ParamContractKind::WritableBuffer { byte_len: 128 },
-            ParamContractKind::Scalar,
-            ParamContractKind::AffinePermit {
-                kind: PermitKind::CapabilityGrant,
-            },
-        ]),
-        produces_permit: PermitProductionSpec::None,
-        consumes_permit: Some(PermitConsumptionSpec {
-            permit_arg_idx: 3,
-            required_kind: PermitKind::CapabilityGrant,
-            required_authority_id: "cap_arena_authority".to_string(),
-            required_authority_import_id: Some(cap_import_id),
-            bound_request_arg_indices: vec![1],
-        }),
-        owned_effects: OwnedEffectSet {
-            owned_regions: vec![nvme_spec.clone()],
-            allows_mmio_volatile: false,
-            exported_permits: Vec::new(),
-            consumed_permits: vec![PermitKind::CapabilityGrant],
-            required_authorities: vec!["cap_arena_authority".to_string()],
-        },
-    };
-    let nvme_v2_import_id = role_policy
-        .bind_program(&child_progs[3], nvme_v2_binding)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-
-    let child_import_ids = vec![boot_import_id, cap_import_id, gpu_import_id, nvme_v2_import_id];
-    let mut catalog = ExactImportCatalog::new();
-    let mut import_to_impl_id: BTreeMap<SwImportId, String> = BTreeMap::new();
-    for idx in 0..4 {
-        let spec = &R5_COMPOSED_CHILDREN[idx];
-        let derived_id = child_import_ids[idx];
-        if derived_id.to_hex() != spec.sw_import_id_hex {
-            return Err(PccElfError::new(
-                "E_OS_INVALID_IMPORT_SELECTOR",
-                format!(
-                    "derived SwImportId `{}` for `{}` disagrees with compiled profile `{}`",
-                    derived_id.to_hex(),
-                    spec.fn_name,
-                    spec.sw_import_id_hex
-                ),
-            ));
-        }
-        let p_b3 = compute_portable_store_world_prog_blake3(&child_progs[idx])
-            .map_err(|e| PccElfError::new(e.code, e.message))?;
-        let binding = role_policy
-            .binding_for_portable_prog(&p_b3)
-            .ok_or_else(|| {
-                PccElfError::new(
-                    "E_OS_INVALID_ROLE_RULE",
-                    format!("missing SwImportRoleBinding for `{}`", spec.fn_name),
-                )
-            })?;
-        let (recheck_id, contract, effects) =
-            derive_sw_import_id_with_role_binding(&child_progs[idx], binding)?;
-        if recheck_id != derived_id {
-            return Err(PccElfError::new(
-                "E_OS_INVALID_IMPORT_SELECTOR",
-                format!("SwImportId re-derivation mismatch for `{}`", spec.fn_name),
-            ));
-        }
-        let reg_id = catalog
-            .register(spec.fn_name, &child_progs[idx], contract, effects)
-            .map_err(|e| PccElfError::new(e.code(), e.message().to_string()))?;
-        if reg_id != derived_id {
-            return Err(PccElfError::new(
-                "E_OS_INVALID_IMPORT_SELECTOR",
-                format!("ExactImportCatalog registration mismatch for `{}`", spec.fn_name),
-            ));
-        }
-        import_to_impl_id.insert(derived_id, spec.impl_id.to_string());
-    }
-
-    // Parse and permit-check the composed root `os_step_root_nvme_auth_v2.nssa`.
-    let root_src = fs::read_to_string(root_ssa_path).map_err(|e| {
-        PccElfError::new(
-            "E_IO",
-            format!(
-                "failed reading composed root SSA `{}`: {e}",
-                root_ssa_path.display()
-            ),
-        )
-    })?;
-    let root_prog = parse_store_world_ssa_with_exact_imports(&root_src, &builtins, &catalog)
-        .map_err(|e| {
-            PccElfError::new(
-                "E_PCC_SW_PARSE",
-                format!(
-                    "failed parsing composed root SSA `{}`: {e}",
-                    root_ssa_path.display()
-                ),
-            )
-        })?;
-    let root_rule = ProfileNodeRule {
-        node_name: "os_step_root_nvme_auth_exec".to_string(),
-        role: NodeRole::Root {
-            entry_event_dispatch: EventDispatchSpec {
-                event_arg_idx: 2,
-                required_event_ids: vec![0, 1, 2, 3],
-            },
-            allowed_imports: vec![
-                cap_import_id,
-                gpu_import_id,
-                boot_import_id,
-                nvme_v2_import_id,
-            ],
-            required_services: vec![
-                cap_import_id,
-                gpu_import_id,
-                boot_import_id,
-                nvme_v2_import_id,
-            ],
-        },
-        param_roles: vec![
-            ParamRole::WorldArena {
-                len_bytes: 16384,
-                subregions: vec![
-                    ArenaSubregion {
-                        start_offset: 0,
-                        len_bytes: 2048,
-                        kind: ArenaSubregionKind::Protected(cap_spec),
-                    },
-                    ArenaSubregion {
-                        start_offset: 2048,
-                        len_bytes: 2048,
-                        kind: ArenaSubregionKind::Scratch { writable: true },
-                    },
-                    ArenaSubregion {
-                        start_offset: 4096,
-                        len_bytes: 4096,
-                        kind: ArenaSubregionKind::Protected(gpu_spec),
-                    },
-                    ArenaSubregion {
-                        start_offset: 8192,
-                        len_bytes: 4096,
-                        kind: ArenaSubregionKind::Protected(nvme_spec),
-                    },
-                ],
-            },
-            ParamRole::ScratchBuffer {
-                len_bytes: 128,
-                writable: true,
-            },
-            ParamRole::Scalar {
-                min: 0,
-                max: u64::MAX,
-            },
-            ParamRole::Scalar {
-                min: 0,
-                max: u64::MAX,
-            },
-        ],
-        allow_pure_builtins: false,
-    };
-    let checked_root = check_os_node(&root_prog, &root_rule, &catalog).map_err(|e| {
-        PccElfError::new(
-            e.code(),
-            format!(
-                "composed root `{}` failed os_roles::check_os_node: {}",
-                root_prog.fn_name(),
-                e.message()
-            ),
-        )
-    })?;
-    if checked_root.role_kind() != CheckedNodeRoleKind::Root
-        || checked_root.consumed_permits().len() != 1
-        || checked_root.consumed_permits()[0].kind() != &PermitKind::CapabilityGrant
-    {
-        return Err(PccElfError::new(
-            "E_OS_MISSING_REQUIRED_SINK",
-            "composed root did not establish required Root role with 1 CapabilityGrant permit sink",
-        ));
-    }
-
-    let parsed_root_sites = ParsedCallSwSite::extract_from_store_world_ast_v2(
-        &root_prog,
-        &catalog,
-        &import_to_impl_id,
-        &BTreeMap::new(),
-    )
-    .map_err(|e| PccElfError::new(e.code, e.message))?;
-    if parsed_root_sites.len() != 14 {
-        return Err(PccElfError::new(
-            "E_GRAPH_THREE_WAY_SITE_MISMATCH",
-            format!(
-                "composed root expected exactly 14 v2 call_sw sites, got {}",
-                parsed_root_sites.len()
-            ),
-        ));
-    }
-
-    Ok(ComposedRoleAndAstBundle {
-        catalog,
-        child_progs,
-        child_import_ids,
-        root_prog,
-        parsed_root_sites,
-    })
-}
-
-fn build_consumer_composed_nvme_bridge_spec(
-    root_linked_vaddr: u64,
-    root_linked_len: u64,
-    root_caller_len: u64,
-    child_vaddr_lens: &[(u64, u64)],
-) -> ComposedNvmeBridgeSpec {
-    let admitted_nonroot_ranges: Vec<BridgeVaddrRange> = child_vaddr_lens
-        .iter()
-        .map(|&(va, len)| BridgeVaddrRange::new(va, len))
-        .collect();
-    let mut proven_body_ranges = Vec::with_capacity(1 + child_vaddr_lens.len());
-    proven_body_ranges.push(BridgeVaddrRange::new(root_linked_vaddr, root_caller_len));
-    for &(va, len) in child_vaddr_lens {
-        proven_body_ranges.push(BridgeVaddrRange::new(va, len));
-    }
-    ComposedNvmeBridgeSpec {
-        bridge_rx_range: BridgeVaddrRange::new(R5_COMPOSED_BOOT_ENTRY, R5_COMPOSED_BRIDGE_LEN),
-        os_step_vaddr: root_linked_vaddr,
-        root_rx_range: BridgeVaddrRange::new(root_linked_vaddr, root_linked_len),
-        admitted_nonroot_ranges,
-        proven_body_ranges,
-        allow_int3_trap_padding: true,
-        pml4_vaddr: R5_COMPOSED_PML4_VADDR,
-        page_tables_range: BridgeVaddrRange::new(
-            R5_COMPOSED_PML4_VADDR,
-            R5_COMPOSED_PAGE_TABLES_LEN,
-        ),
-        gdt_idt_range: BridgeVaddrRange::new(R5_COMPOSED_GDT_IDT_VADDR, R5_COMPOSED_GDT_IDT_LEN),
-        mmio_pt_pool_range: BridgeVaddrRange::new(
-            R5_COMPOSED_MMIO_PT_POOL_VADDR,
-            R5_COMPOSED_MMIO_PT_POOL_LEN,
-        ),
-        stack_guard_range: BridgeVaddrRange::new(R5_COMPOSED_GUARD_VADDR, PAGE_SIZE),
-        stack_range: BridgeVaddrRange::new(R5_COMPOSED_STACK_VADDR, R5_COMPOSED_STACK_LEN),
-        os_world_vaddr: R5_COMPOSED_OS_WORLD_VADDR,
-        io_buf_vaddr: R5_COMPOSED_IO_BUF_VADDR,
-        io_buf_len: R5_COMPOSED_IO_BUF_LEN,
-        bridge_state_range: BridgeVaddrRange::new(
-            R5_COMPOSED_BRIDGE_STATE_VADDR,
-            R5_COMPOSED_BRIDGE_STATE_LEN,
-        ),
-        runtime_dma_ranges: vec![BridgeVaddrRange::new(
-            R5_COMPOSED_DMA_BUF_VADDR,
-            R5_COMPOSED_DMA_BUF_LEN,
-        )],
-        nvme_iosq_vaddr: R5_COMPOSED_NVME_IOSQ_VADDR,
-        nvme_iocq_vaddr: R5_COMPOSED_NVME_IOCQ_VADDR,
-        nvme_admin_queues_range: BridgeVaddrRange::new(
-            R5_COMPOSED_NVME_ADMIN_QUEUES_VADDR,
-            R5_COMPOSED_NVME_ADMIN_QUEUES_LEN,
-        ),
-        runtime_loop_entry_vaddr: R5_COMPOSED_RUNTIME_LOOP_ENTRY_VADDR,
-        state_off_nvme_bar0: R5_COMPOSED_STATE_OFF_NVME_BAR0,
-        state_off_nvme_db_stride: R5_COMPOSED_STATE_OFF_NVME_DB_STRIDE,
-    }
-}
-
-fn summarize_composed_bridge(
-    receipt: &ComposedNvmeBridgeReceipt,
-) -> (
-    ReleaseProfileComposedBridgeSummary,
-    Vec<ReleaseProfileHardwareAssumption>,
-) {
-    let summary = ReleaseProfileComposedBridgeSummary {
-        receipt_blake3: bytes_to_hex(&receipt.receipt_blake3()),
-        elf_e_entry: receipt.elf_e_entry(),
-        derived_mode64_entry_vaddr: receipt.derived_mode64_entry_vaddr(),
-        derived_cr3_pml4_vaddr: receipt.derived_cr3_pml4_vaddr(),
-        derived_idt_vector_count: receipt.derived_idt_vector_count(),
-        boot_mmio_mapper_audited: receipt.boot_mmio_mapper_audited(),
-        boot_region_unreachable_from_runtime: receipt.boot_region_unreachable_from_runtime(),
-        runtime_loop_entry_vaddr: receipt.runtime_loop_entry_vaddr(),
-        os_step_vaddr: receipt.os_step_vaddr(),
-        decoded_bridge_insns: receipt.decoded_bridge_insns(),
-        boot_insns: receipt.boot_insns(),
-        runtime_insns: receipt.runtime_insns(),
-        idt_handler_insns: receipt.idt_handler_insns(),
-        verified_helper_count: receipt.verified_helper_count(),
-        verified_submit_tx_count: receipt.verified_submit_tx_count(),
-        verified_poll_tx_count: receipt.verified_poll_tx_count(),
-        bridge_to_root_edges: receipt.bridge_to_root_edges(),
-        bridge_to_nonroot_subsystem_edges: receipt.bridge_to_nonroot_subsystem_edges(),
-        total_exec_mapped_bytes: receipt.total_exec_mapped_bytes(),
-        proven_body_bytes: receipt.proven_body_bytes(),
-        unverified_rx_bytes: receipt.unverified_rx_bytes(),
-    };
-    let assumptions = receipt
-        .hardware_assumptions()
-        .iter()
-        .map(|a| ReleaseProfileHardwareAssumption {
-            id: a.id.clone(),
-            category: a.category.clone(),
-            statement: a.statement.clone(),
-        })
-        .collect();
-    (summary, assumptions)
-}
-
-fn summarize_ratchet_verdict(
-    verdict: &RatchetVerdict,
-    predecessor: &PredecessorBaseline,
-) -> ReleaseProfileRatchetSummary {
-    ReleaseProfileRatchetSummary {
-        verdict_blake3: bytes_to_hex(&verdict.verdict_blake3()),
-        profile_id: verdict.profile_id().to_string(),
-        predecessor_baseline_blake3: bytes_to_hex(&verdict.predecessor_baseline_blake3()),
-        predecessor_image_blake3: bytes_to_hex(&predecessor.predecessor_image_blake3),
-        predecessor_unverified_rx_bytes: verdict.predecessor_unverified_rx_bytes(),
-        candidate_unverified_rx_bytes: verdict.unverified_rx_bytes(),
-        frozen_ceiling: verdict.frozen_ceiling(),
-        delta_vs_predecessor: verdict.delta_vs_predecessor(),
-        strict_reduction_satisfied: verdict.strict_reduction_satisfied(),
-        bridge_to_nonroot_subsystem_edges: verdict.bridge_to_nonroot_subsystem_edges(),
-    }
-}
-
-fn summarize_certified_root_graph(graph: &CertifiedRootGraph) -> ReleaseProfileRootGraphSummary {
-    ReleaseProfileRootGraphSummary {
-        graph_blake3: bytes_to_hex(&graph.graph_blake3()),
-        linkset_blake3: graph.linkset_blake3().to_string(),
-        policy_blake3: graph.policy_blake3().to_string(),
-        root_impl_id: graph.root_impl_id().to_string(),
-        root_entry_vaddr: graph.root_entry_vaddr(),
-        node_count: graph.node_count(),
-        edge_count: graph.edge_count(),
-        verified_three_way_sites: graph.verified_three_way_sites(),
-        required_services_verified: graph.required_services_verified(),
-        proven_body_union_bytes: graph.proven_body_union_bytes(),
-        root_padding_bytes: graph.root_padding_bytes(),
-        root_peak_stack_bytes: graph.root_peak_stack_bytes(),
-        admitted: graph.admit_receipt().admitted,
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct ComposedRatchetTestOverride {
-    pub(crate) predecessor: PredecessorBaseline,
-    pub(crate) policy: RatchetPolicy,
-}
-
-#[cfg(not(test))]
-struct ComposedRatchetTestOverride {
-    predecessor: PredecessorBaseline,
-    policy: RatchetPolicy,
-}
-
-#[cfg(test)]
-pub(crate) fn run_verify_composed_nvme_profile_with_ratchet_override(
-    args: &VerifyReleaseProfileArgs,
-    spec: &CompiledReleaseProfile,
-    override_ratchet: ComposedRatchetTestOverride,
-) -> Result<ReleaseProfileReport, PccElfError> {
-    run_verify_composed_nvme_profile_inner(args, spec, Some(override_ratchet), None)
-}
-
-#[cfg(test)]
-pub(crate) fn run_verify_composed_nvme_profile_with_approval_path_for_test(
-    args: &VerifyReleaseProfileArgs,
-    spec: &CompiledReleaseProfile,
-    approval_path: &Path,
-) -> Result<ReleaseProfileReport, PccElfError> {
-    run_verify_composed_nvme_profile_inner(args, spec, None, Some(approval_path))
-}
-
-fn resolve_step2_dossier_approval_path(proof_dir: &Path, root_ssa_file: &Path) -> PathBuf {
-    for anchor in [proof_dir, root_ssa_file] {
-        for ancestor in anchor.ancestors() {
-            if ancestor.as_os_str().is_empty() {
-                continue;
-            }
-            let cand = ancestor.join(STEP2_COMPOSED_AUTH_NVME_APPROVAL_REL_PATH);
-            if cand.is_file() {
-                return cand;
-            }
-        }
-    }
-    PathBuf::from(STEP2_COMPOSED_AUTH_NVME_APPROVAL_REL_PATH)
-}
-
-/// Full Step 2 Wave 3 5-witness release-profile verifier for
-/// `ReleaseProfile::R5HwComposedAuthorizedNvme` (`"r5-hw-composed-authorized-nvme"`).
-///
-/// Consumes ALL 5 witnesses + verified detached human approval record + authenticated `58,007 B`
-/// `--r5-hw` predecessor ratchet + frozen `8,192 B` absolute ceiling on ONE immutable
-/// `LoaderImage<StaticPvh>` & generation.
-fn run_verify_composed_nvme_profile_inner(
-    args: &VerifyReleaseProfileArgs,
-    spec: &CompiledReleaseProfile,
-    ratchet_override: Option<ComposedRatchetTestOverride>,
-    approval_path_override: Option<&Path>,
-) -> Result<ReleaseProfileReport, PccElfError> {
-    let VerifyReleaseProfileArgs {
-        profile,
-        elf_path,
-        require_live_replay,
-        ssa_path,
-        candidate_nvme_ssa_path: _,
-        proof_dir,
-        lean_bin,
-        olean_dir,
-        timeout_ms,
-        generation,
-        trust,
-    } = args;
-
-    if spec.entries.len() != 1 {
-        return Err(PccElfError::new(
-            crate::loader_image::E_PROFILE_EMPTY_SPEC,
-            format!(
-                "profile `{}` requires exactly 1 root entry, got {}",
-                profile.as_str(),
-                spec.entries.len()
-            ),
-        ));
-    }
-
-    let root_entry = &spec.entries[0];
-    let ProfileEntry {
-        entry_symbol,
-        entry_vaddr,
-        expected_len,
-        expected_spec_id,
-        expected_contract_id,
-        expected_abi_id,
-        candidate_pin,
-        required_source_observation_model,
-        required_target_observation_model,
-        required_composition_theorem,
-        required_assumptions: _,
-        connected_proof_available,
-        missing_obligation_reason,
-    } = root_entry;
-
-    let (expected_root_ssa_blake3, expected_root_artifact_blake3) = match candidate_pin {
-        CandidatePinPolicy::PinnedCandidate {
-            expected_canonical_ssa_blake3,
-            expected_artifact_blake3,
-        } => (*expected_canonical_ssa_blake3, *expected_artifact_blake3),
-        CandidatePinPolicy::BehavioralContractOnly => {
-            return Err(PccElfError::new(
-                E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
-                format!(
-                    "profile `{}` entry `{entry_symbol}` uses unsupported CandidatePinPolicy::BehavioralContractOnly",
-                    profile.as_str()
-                ),
-            ));
-        }
-    };
-    if !*connected_proof_available {
-        let detail = missing_obligation_reason
-            .as_deref()
-            .unwrap_or("connected composed NVMe proof obligation is missing");
-        return Err(PccElfError::new(
-            E_PROFILE_MISSING_CONNECTED_OBLIGATION,
-            format!("profile `{}` denied: {detail}", profile.as_str()),
-        ));
-    }
-
-    // Read ELF ONCE into ONE immutable LoaderImage<StaticPvh> (zero disk TOCTOU!).
-    let elf_bytes = fs::read(elf_path).map_err(|e| {
-        PccElfError::new(
-            "E_IO",
-            format!("failed reading ELF `{}`: {e}", elf_path.display()),
-        )
-    })?;
-    let img = LoaderImage::<StaticPvh>::from_bytes(elf_bytes, *generation)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-
-    // Witness 1: Verus static PVH boot & initial embedded 4-level page-table audit.
-    let boot_audit = img
-        .audit_static_pvh_boot_bound(&R5_COMPOSED_BOOT_LAYOUT)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-    let facts = boot_audit.facts();
-    if facts.boot_entry_vaddr != spec.boot_entry_vaddr
-        || u64::from(facts.xen_phys32_entry) != spec.boot_entry_vaddr
-        || facts.pml4_vaddr != spec.pml4_vaddr
-        || facts.guard_vaddr != spec.guard_vaddr
-        || !facts.initial_embedded_mappings_only
-    {
-        return Err(PccElfError::new(
-            crate::loader_image::E_PROFILE_BOOT_POLICY_MISMATCH,
-            format!(
-                "Verus static PVH boot facts disagree with compiled profile `{}`",
-                profile.as_str()
-            ),
-        ));
-    }
-
-    // Extract & verify exact placed ELF RX byte ranges (linked root + caller body + 4 children).
-    let root_linked_rx = img
-        .rx_range(*entry_vaddr, *expected_len)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-    if root_linked_rx.range_blake3() != expected_root_artifact_blake3 {
-        return Err(PccElfError::new(
-            E_LOADER_RANGE_BLAKE3_MISMATCH,
-            format!(
-                "profile `{}` root `{entry_symbol}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile `{}`",
-                profile.as_str(),
-                root_linked_rx.vaddr(),
-                root_linked_rx.len(),
-                bytes_to_hex(&root_linked_rx.range_blake3()),
-                bytes_to_hex(&expected_root_artifact_blake3)
-            ),
-        ));
-    }
-    let root_caller_rx = img
-        .rx_range(*entry_vaddr, R5_COMPOSED_ROOT_CALLER_LEN)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-
-    let mut child_rx_ranges = Vec::with_capacity(4);
-    let mut child_vaddr_lens = Vec::with_capacity(4);
-    for child in &R5_COMPOSED_CHILDREN {
-        let rx = img
-            .rx_range(child.vaddr, child.len)
-            .map_err(|e| PccElfError::new(e.code, e.message))?;
-        let expected_child_b3 = decode_const_hex_32(child.raw_text_blake3);
-        if rx.range_blake3() != expected_child_b3 {
-            return Err(PccElfError::new(
-                E_LOADER_RANGE_BLAKE3_MISMATCH,
-                format!(
-                    "profile `{}` child `{}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile `{}`",
-                    profile.as_str(),
-                    child.fn_name,
-                    rx.vaddr(),
-                    rx.len(),
-                    bytes_to_hex(&rx.range_blake3()),
-                    child.raw_text_blake3
-                ),
-            ));
-        }
-        child_vaddr_lens.push((child.vaddr, child.len));
-        child_rx_ranges.push(rx);
-    }
-
-    // Verify all inter-function padding inside `root_linked_rx` is strictly `0xCC` (`34 B`).
-    let linked_slice = img
-        .rx_slice(&root_linked_rx)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-    let mut covered_in_root = vec![false; linked_slice.len()];
-    for b in &mut covered_in_root[..R5_COMPOSED_ROOT_CALLER_LEN as usize] {
-        *b = true;
-    }
-    for child in &R5_COMPOSED_CHILDREN {
-        let start = child.offset_in_root;
-        let end = start + child.len as usize;
-        for b in &mut covered_in_root[start..end] {
-            *b = true;
-        }
-    }
-    let mut pad_count = 0u64;
-    for (off, (&byte, &is_body)) in linked_slice.iter().zip(covered_in_root.iter()).enumerate() {
-        if !is_body {
-            if byte != 0xCC {
-                return Err(PccElfError::new(
-                    E_LOADER_RANGE_BLAKE3_MISMATCH,
-                    format!(
-                        "non-0xCC inter-function gap byte 0x{byte:02x} at root offset +{off}"
-                    ),
-                ));
-            }
-            pad_count += 1;
-        }
-    }
-    if pad_count != R5_COMPOSED_ROOT_PADDING_BYTES {
-        return Err(PccElfError::new(
-            E_LOADER_RANGE_BLAKE3_MISMATCH,
-            format!(
-                "root padding bytes ({pad_count}) disagrees with expected ({R5_COMPOSED_ROOT_PADDING_BYTES})"
-            ),
-        ));
-    }
-
-    // Compute exact non-padding RX coverage (`caller_body ∪ 4 child bodies`).
-    let mut non_padding_ranges = Vec::with_capacity(5);
-    non_padding_ranges.push(root_caller_rx);
-    non_padding_ranges.extend(child_rx_ranges.iter().copied());
-    let rx_coverage = img
-        .compute_rx_coverage(&non_padding_ranges)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-
-    // Witness 2: Hardened composed NVMe hardware-bridge audit on the SAME immutable LoaderImage
-    // & generation (Blocker #6: ZERO second LoaderImage construction!).
-    let bridge_spec = build_consumer_composed_nvme_bridge_spec(
-        *entry_vaddr,
-        *expected_len,
-        R5_COMPOSED_ROOT_CALLER_LEN,
-        &child_vaddr_lens,
-    );
-    let bridge_receipt = audit_composed_nvme_bridge_for_image(&img, &bridge_spec)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-    if bridge_receipt.image_blake3() != img.image_blake3()
-        || bridge_receipt.image_generation() != img.image_generation()
-        || bridge_receipt.proven_body_bytes() != rx_coverage.admitted_rx_union_bytes
-        || bridge_receipt.total_exec_mapped_bytes() != rx_coverage.total_exec_rx_bytes
-        || bridge_receipt.unverified_rx_bytes() != rx_coverage.unverified_rx_bytes
-    {
-        return Err(PccElfError::new(
-            crate::loader_image::E_PROFILE_COMPOSED_WITNESS_MISMATCH,
-            "ComposedNvmeBridgeReceipt accounting or generation disagrees with LoaderImage non-padding RX coverage",
-        ));
-    }
-
-    // Witness 5: Dual-gate monotonic RX ratchet (independently frozen ceiling + authenticated
-    // `58,007 B` `--r5-hw` predecessor baseline with strict reduction) on the SAME generation!
-    let (predecessor, ratchet_policy) = match ratchet_override {
-        Some(ov) => (ov.predecessor, ov.policy),
-        None => {
-            let pred = compiled_r5_hw_predecessor_baseline();
-            let expected_pred_b3 = decode_const_hex_32(R5_HW_PREDECESSOR_BASELINE_BLAKE3);
-            if pred.baseline_blake3 != expected_pred_b3 {
-                return Err(PccElfError::new(
-                    crate::bridge_audit::E_RATCHET_UNAUTHENTICATED_PREDECESSOR,
-                    format!(
-                        "compiled predecessor baseline digest `{}` disagrees with pinned `{R5_HW_PREDECESSOR_BASELINE_BLAKE3}`",
-                        bytes_to_hex(&pred.baseline_blake3)
-                    ),
-                ));
-            }
-            let pol = RatchetPolicy {
-                profile_id: profile.as_str().to_string(),
-                frozen_ceiling: spec.max_unverified_rx_bytes,
-                require_strict_reduction: true,
-                expected_predecessor_baseline_blake3: expected_pred_b3,
-            };
-            (pred, pol)
-        }
-    };
-    let ratchet_verdict =
-        evaluate_composed_nvme_ratchets(&bridge_receipt, &predecessor, &ratchet_policy)
-            .map_err(|e| PccElfError::new(e.code, e.message))?;
-    if ratchet_verdict.image_generation() != img.image_generation() {
-        return Err(PccElfError::new(
-            crate::loader_image::E_LOADER_IMAGE_MISMATCH,
-            format!(
-                "RatchetVerdict generation ({}) disagrees with LoaderImage generation ({})",
-                ratchet_verdict.image_generation(),
-                img.image_generation()
-            ),
-        ));
-    }
-
-    // Witness 3 (Permit-aware OS role check + `ExactImportCatalog` + 14-site v2 `call_sw` AST)
-    // AND Blocker #9 detached auditable human approval record over the frozen Step 2 dossier!
-    let root_ssa_file = ssa_path
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_R5_COMPOSED_ROOT_SSA_PATH));
-    let approval_path = match approval_path_override {
-        Some(p) => p.to_path_buf(),
-        None => resolve_step2_dossier_approval_path(proof_dir, &root_ssa_file),
-    };
-    let dossier_approval =
-        VerifiedDossierApproval::verify_step2_composed_nvme_approval_path(&approval_path)
-            .map_err(|e| PccElfError::new(e.code, e.message))?;
-    let dossier_approval_blake3_hex = bytes_to_hex(&dossier_approval.approval_blake3());
-    let role_bundle = load_and_check_r5_composed_ssa_and_roles(&root_ssa_file)?;
-    let expected_root_ssa_hex = bytes_to_hex(&expected_root_ssa_blake3);
-    if role_bundle.root_prog.ssa_blake3() != expected_root_ssa_hex {
-        return Err(PccElfError::new(
-            "E_PCC_SSA_HASH_MISMATCH",
-            format!(
-                "composed root SSA `{}` canonical_ssa_blake3 `{}` disagrees with compiled profile `{expected_root_ssa_hex}`",
-                root_ssa_file.display(),
-                role_bundle.root_prog.ssa_blake3()
-            ),
-        ));
-    }
-
-    let boot_summary = ReleaseProfileBootAuditSummary {
-        boot_entry_vaddr: facts.boot_entry_vaddr,
-        xen_phys32_entry: facts.xen_phys32_entry,
-        pml4_vaddr: facts.pml4_vaddr,
-        guard_vaddr: facts.guard_vaddr,
-        pt_load_count: facts.pt_load_count,
-        table_pages_visited: facts.table_pages_visited,
-        present_2m_leaves: facts.present_2m_leaves,
-        present_4k_leaves: facts.present_4k_leaves,
-        exec_leaf_count: facts.exec_leaf_count,
-        writable_leaf_count: facts.writable_leaf_count,
-        initial_embedded_mappings_only: facts.initial_embedded_mappings_only,
-    };
-    let (bridge_summary, hw_assumptions) = summarize_composed_bridge(&bridge_receipt);
-    let ratchet_summary = summarize_ratchet_verdict(&ratchet_verdict, &predecessor);
-
-    if !*require_live_replay {
-        let child_summaries: Vec<ReleaseProfileChildEntrySummary> = (0..4)
-            .map(|idx| {
-                let c = &R5_COMPOSED_CHILDREN[idx];
-                ReleaseProfileChildEntrySummary {
-                    impl_id: c.impl_id.to_string(),
-                    fn_name: c.fn_name.to_string(),
-                    sw_import_id: role_bundle.child_import_ids[idx].to_hex(),
-                    entry_vaddr: child_rx_ranges[idx].vaddr(),
-                    offset_in_root: c.offset_in_root,
-                    len: child_rx_ranges[idx].len(),
-                    raw_text_blake3: bytes_to_hex(&child_rx_ranges[idx].range_blake3()),
-                    canonical_ssa_blake3: role_bundle.child_progs[idx].ssa_blake3().to_string(),
-                    static_stack_bound_bytes: c.static_stack_bytes,
-                    live_replayed: false,
-                    release_receipt_blake3: None,
-                }
-            })
-            .collect();
-        let entry_summary = ReleaseProfileEntrySummary {
-            entry_symbol: entry_symbol.clone(),
-            entry_vaddr: root_linked_rx.vaddr(),
-            file_offset: root_linked_rx.file_offset(),
-            len: root_linked_rx.len(),
-            range_blake3: bytes_to_hex(&root_linked_rx.range_blake3()),
-            spec_id: bytes_to_hex(expected_spec_id),
-            contract_id: bytes_to_hex(expected_contract_id),
-            abi_id: bytes_to_hex(expected_abi_id),
-            canonical_ssa_blake3: expected_root_ssa_hex,
-            source_observation_model: required_source_observation_model.clone(),
-            target_observation_model: required_target_observation_model.clone(),
-            composition_theorem: required_composition_theorem.clone(),
-            live_replayed: false,
-            release_receipt_blake3: None,
-        };
-        return Ok(ReleaseProfileReport {
-            schema: PCC_RELEASE_PROFILE_REPORT_SCHEMA.to_string(),
-            profile: profile.as_str().to_string(),
-            status: "verified_static_unreplayed".to_string(),
-            passed: true,
-            admitted: false,
-            live_replayed: false,
-            authority_mode: "static-profile-check-unreplayed".to_string(),
-            image_blake3: bytes_to_hex(&img.image_blake3()),
-            image_generation: img.image_generation(),
-            admitted_os_image_digest: None,
-            boot_audit: boot_summary,
-            total_exec_rx_bytes: rx_coverage.total_exec_rx_bytes,
-            covered_rx_bytes: rx_coverage.admitted_rx_union_bytes,
-            unverified_rx_bytes: rx_coverage.unverified_rx_bytes,
-            max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
-            trailing_0xcc_padding_bytes: None,
-            entries: vec![entry_summary],
-            dossier_blake3: Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3.to_string()),
-            dossier_approval_blake3: Some(dossier_approval_blake3_hex),
-            release_receipt: None,
-            certified_root_graph: None,
-            composed_bridge_audit: Some(bridge_summary),
-            ratchet_verdict: Some(ratchet_summary),
-            child_entries: Some(child_summaries),
-            hardware_assumptions: Some(hw_assumptions),
-        });
-    }
-
-    // Witness 4: Live triple-kernel Lean 4.35 certification (`nanoda_bin` 8 MiB + `con-ron` +
-    // `leanchecker-paranoid --fresh`) for ALL 4 certified child leaves AND the composed root
-    // (`NobleComposedNvmeAuthE2E`), with fail-closed v2 `ReleaseReceipt` revalidation on ALL 5!
-    let verified_tc = resolve_and_verify_lean_toolchain(lean_bin, trust)?;
-    let pinned_tc = match PinnedToolchain::classify(&verified_tc.lean_bin, trust)? {
-        CustodyMode::PinnedRelease(tc) => tc,
-        CustodyMode::DevUnpinned {
-            reason,
-            lean_bin: _,
-            lean_binary_sha256: _,
-        } => {
-            return Err(PccElfError::new(
-                "E_RELEASE_UNPINNED_TOOLCHAIN",
-                format!(
-                    "--require-live-replay demands pinned Lean 4.35 triple-kernel custody: {reason}"
-                ),
-            ));
-        }
-    };
-    let canonical_proof_dir = canonicalize_store_world_proof_dir(proof_dir)?;
-    let checker = ReleaseChecker::new(pinned_tc, *timeout_ms, olean_dir.clone());
-
-    let child_slices: [&[u8]; 4] = [
-        img.rx_slice(&child_rx_ranges[0])
-            .map_err(|e| PccElfError::new(e.code, e.message))?,
-        img.rx_slice(&child_rx_ranges[1])
-            .map_err(|e| PccElfError::new(e.code, e.message))?,
-        img.rx_slice(&child_rx_ranges[2])
-            .map_err(|e| PccElfError::new(e.code, e.message))?,
-        img.rx_slice(&child_rx_ranges[3])
-            .map_err(|e| PccElfError::new(e.code, e.message))?,
-    ];
-    let empty_bindings = BTreeMap::new();
-    let mut obligations: Vec<BoundObligation<'_>> = Vec::with_capacity(5);
-    for idx in 0..4 {
-        let c = &R5_COMPOSED_CHILDREN[idx];
-        obligations.push(BoundObligation::for_store_world_ssa(
-            StoreWorldSsaObligationInput {
-                parsed: &role_bundle.child_progs[idx],
-                fn_name: c.fn_name,
-                caller_len: child_slices[idx].len(),
-                linked_image_bytes: child_slices[idx],
-                verified_callees: &[],
-                direct_sw_bindings: &empty_bindings,
-                sw_store: None,
-                admitted_sw_oleans: &[],
-                export_lifted: false,
-                static_stack_bound_bytes: c.static_stack_bytes,
-                proof_dir: &canonical_proof_dir,
-            },
-        )?);
-    }
-    obligations.push(BoundObligation::for_composed_nvme_auth_e2e(
-        ComposedNvmeAuthE2EObligationInput {
-            parsed: &role_bundle.root_prog,
-            fn_name: entry_symbol,
-            linked_root_bytes: linked_slice,
-            child_bytes: child_slices,
-            static_stack_bound_bytes: R5_COMPOSED_ROOT_STATIC_STACK_BOUND_BYTES,
-            proof_dir: &canonical_proof_dir,
-        },
-    )?);
-
-    let mut evidences = checker.certify_batch_sharing_cold_base(
-        ApprovedSourceClosure::ComposedNvmeAuthE2E,
-        &canonical_proof_dir,
-        obligations,
-    )?;
-    if evidences.len() != 5 {
-        return Err(PccElfError::new(
-            "E_RELEASE_GATE_FAILED",
-            format!(
-                "expected 5 certified evidences (4 children + composed root), got {}",
-                evidences.len()
-            ),
-        ));
-    }
-    let root_evidence = evidences.pop().ok_or_else(|| {
-        PccElfError::new("E_RELEASE_GATE_FAILED", "missing composed root evidence")
-    })?;
-    let child_evidences = evidences;
-
-    // Mint & independently revalidate v2 `ReleaseReceipt` for ALL 4 children + composed root.
-    let release_policy = ReleasePolicy::pinned_435();
-
-    let mut child_v2_receipts: Vec<ReleaseReceipt> = Vec::with_capacity(4);
-    for (idx, ev) in child_evidences.iter().enumerate() {
-        let v2_rec = ReleaseReceipt::from_evidence(ev);
-        let rec_json = serde_json::to_string(&v2_rec).map_err(|e| {
-            PccElfError::new(
-                "E_RELEASE_RECEIPT_INVALID",
-                format!("failed serializing child[{idx}] v2 ReleaseReceipt: {e}"),
-            )
-        })?;
-        let untrusted: UntrustedReceipt = serde_json::from_str(&rec_json).map_err(|e| {
-            PccElfError::new(
-                "E_RELEASE_RECEIPT_INVALID",
-                format!("failed parsing child[{idx}] v2 ReleaseReceipt: {e}"),
-            )
-        })?;
-        let reval =
-            untrusted.revalidate_against(&release_policy, *ev.artifact_blake3(), *ev.claim_id())?;
-        if reval.subject_kind() != ev.subject().kind_tag()
-            || reval.source_closure_blake3()
-                != ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3()
-        {
-            return Err(PccElfError::new(
-                "E_RELEASE_RECEIPT_INVALID",
-                format!("child[{idx}] v2 ReleaseReceipt subject/closure mismatch after revalidation"),
-            ));
-        }
-        child_v2_receipts.push(v2_rec);
-    }
-
-    let root_v2_receipt = ReleaseReceipt::from_evidence(&root_evidence);
-    {
-        let root_rec_json = serde_json::to_string(&root_v2_receipt).map_err(|e| {
-            PccElfError::new(
-                "E_RELEASE_RECEIPT_INVALID",
-                format!("failed serializing root v2 ReleaseReceipt: {e}"),
-            )
-        })?;
-        let untrusted_root: UntrustedReceipt =
-            serde_json::from_str(&root_rec_json).map_err(|e| {
-                PccElfError::new(
-                    "E_RELEASE_RECEIPT_INVALID",
-                    format!("failed parsing root v2 ReleaseReceipt: {e}"),
-                )
-            })?;
-        let reval_root = untrusted_root.revalidate_against(
-            &release_policy,
-            *root_evidence.artifact_blake3(),
-            *root_evidence.claim_id(),
-        )?;
-        if reval_root.subject_kind() != root_evidence.subject().kind_tag()
-            || reval_root.source_closure_blake3()
-                != ApprovedSourceClosure::ComposedNvmeAuthE2E.pinned_source_closure_blake3()
-        {
-            return Err(PccElfError::new(
-                "E_RELEASE_RECEIPT_INVALID",
-                "root v2 ReleaseReceipt subject/closure mismatch after revalidation",
-            ));
-        }
-    }
-
-    // Witness 3 (Full Live Graph): construct ALL 5 live `NodeReceiptAttestation`s HONESTLY directly
-    // from the live triple-kernel v2 `ReleaseEvidence` + `ReleaseReceipt` objects (ZERO legacy
-    // `VerifyStoreWorldPccReceipt` adapters, ZERO `Deserialize` structs, ZERO fabricated booleans!),
-    // then run `CertifiedRootGraph::validate_with_import_catalog`!
-    let mut child_raw_b3: Vec<String> = Vec::with_capacity(4);
-    let mut child_text_b3: Vec<String> = Vec::with_capacity(4);
-    let mut child_attestations: Vec<NodeReceiptAttestation> = Vec::with_capacity(4);
-    let mut child_summaries: Vec<ReleaseProfileChildEntrySummary> = Vec::with_capacity(4);
-
-    for idx in 0..4 {
-        let c = &R5_COMPOSED_CHILDREN[idx];
-        let ev = &child_evidences[idx];
-        let v2_rec = &child_v2_receipts[idx];
-        let bytes = child_slices[idx];
-        let raw_b3 = bytes_to_hex(&child_rx_ranges[idx].range_blake3());
-        let text_b3 = hash_pcc_text_bytes(bytes);
-
-        let att = NodeReceiptAttestation::from_live_release_evidence(
-            LiveReleaseEvidenceAttestationInput {
-                impl_id: c.impl_id,
-                evidence: ev,
-                receipt: v2_rec,
-                artifact_bytes: bytes,
-                caller_len: bytes.len(),
-                proved_stack_bound: c.static_stack_bytes as u64,
-                embedded_callees: Vec::new(),
-                call_sites: Vec::new(),
-            },
-        )
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-
-        child_summaries.push(ReleaseProfileChildEntrySummary {
-            impl_id: c.impl_id.to_string(),
-            fn_name: c.fn_name.to_string(),
-            sw_import_id: role_bundle.child_import_ids[idx].to_hex(),
-            entry_vaddr: child_rx_ranges[idx].vaddr(),
-            offset_in_root: c.offset_in_root,
-            len: child_rx_ranges[idx].len(),
-            raw_text_blake3: raw_b3.clone(),
-            canonical_ssa_blake3: role_bundle.child_progs[idx].ssa_blake3().to_string(),
-            static_stack_bound_bytes: c.static_stack_bytes,
-            live_replayed: true,
-            release_receipt_blake3: Some(v2_rec.receipt_blake3().to_string()),
-        });
-        child_raw_b3.push(raw_b3);
-        child_text_b3.push(text_b3);
-        child_attestations.push(att);
-    }
-
-    // Build root embedded callee descriptors & verified call-site descriptors strictly from the
-    // live-certified child slices + parsed v2 root AST, then mint the root `NodeReceiptAttestation`
-    // directly from sealed `root_evidence` + `root_v2_receipt` (`Subject::ComposedNvmeAuthE2E`).
-    let root_embedded_callees: Vec<VerifiedEmbeddedCallee> = (0..4)
-        .map(|idx| {
-            let c = &R5_COMPOSED_CHILDREN[idx];
-            VerifiedEmbeddedCallee {
-                fn_name: c.fn_name.to_string(),
-                code_blake3: child_raw_b3[idx].clone(),
-                text_blake3: child_text_b3[idx].clone(),
-                ssa_blake3: role_bundle.child_progs[idx].ssa_blake3().to_string(),
-                contract_blake3: None,
-                text_offset: Some(c.offset_in_root as u64),
-                text_size_bytes: Some(c.len as usize),
-                body_subranges: vec![CodeBodySubrange {
-                    start_offset: 0,
-                    end_offset: c.len,
-                }],
-            }
-        })
-        .collect();
-
-    let mut impl_id_to_child_idx: BTreeMap<&str, usize> = BTreeMap::new();
-    for (idx, c) in R5_COMPOSED_CHILDREN.iter().enumerate() {
-        impl_id_to_child_idx.insert(c.impl_id, idx);
-    }
-    let mut root_call_sites_info: Vec<VerifiedCallSiteInfo> =
-        Vec::with_capacity(role_bundle.parsed_root_sites.len());
-    for site in &role_bundle.parsed_root_sites {
-        let &cidx = impl_id_to_child_idx
-            .get(site.callee_impl_id.as_str())
-            .ok_or_else(|| {
-                PccElfError::new(
-                    "E_GRAPH_THREE_WAY_SITE_MISMATCH",
-                    format!(
-                        "unexpected parsed call_sw callee impl_id `{}` at site {}",
-                        site.callee_impl_id, site.site_id
-                    ),
-                )
-            })?;
-        let c = &R5_COMPOSED_CHILDREN[cidx];
-        root_call_sites_info.push(VerifiedCallSiteInfo {
-            site_id: format!("site_{}", site.site_id),
-            callee_index: cidx,
-            callee_fn: c.fn_name.to_string(),
-            callee_code_blake3: child_raw_b3[cidx].clone(),
-            callee_ssa_blake3: role_bundle.child_progs[cidx].ssa_blake3().to_string(),
-            callee_contract_blake3: None,
-        });
-    }
-
-    const ROOT_IMPL_ID: &str = "impl_os_step_root_nvme_auth";
-    let root_att = NodeReceiptAttestation::from_live_release_evidence(
-        LiveReleaseEvidenceAttestationInput {
-            impl_id: ROOT_IMPL_ID,
-            evidence: &root_evidence,
-            receipt: &root_v2_receipt,
-            artifact_bytes: linked_slice,
-            caller_len: R5_COMPOSED_ROOT_CALLER_LEN as usize,
-            proved_stack_bound: R5_COMPOSED_ROOT_STATIC_STACK_BOUND_BYTES as u64,
-            embedded_callees: root_embedded_callees,
-            call_sites: root_call_sites_info,
-        },
-    )
-    .map_err(|e| PccElfError::new(e.code, e.message))?;
-
-    // Assemble sorted 5-node LinksetManifest:
-    //   0: impl_cap_arena (child 1)
-    //   1: impl_gpu_compositor_auth (child 2)
-    //   2: impl_nvme_boot_init (child 0)
-    //   3: impl_nvme_queue_v2 (child 3)
-    //   4: impl_os_step_root_nvme_auth (root)
-    let clobbers = derive_sysv_x86_64_clobbers(&BTreeSet::new());
-    let mk_leaf_node = |cidx: usize, arena_bytes: u64| LinkNode {
-        impl_id: R5_COMPOSED_CHILDREN[cidx].impl_id.to_string(),
-        spec_id: None,
-        contract_id: child_attestations[cidx].contract_id().to_string(),
-        abi_id: child_attestations[cidx].abi_id().to_string(),
-        artifact_blake3: Some(child_attestations[cidx].artifact_blake3().to_string()),
-        receipt_blake3: Some(child_attestations[cidx].receipt_blake3().to_string()),
-        target_fabric: TargetFabric::X86_64,
-        tier: VerifyTier::T1NativeBytes,
-        isa_required: Vec::new(),
-        checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
-        max_stack_bytes: R5_COMPOSED_CHILDREN[cidx].static_stack_bytes as u64,
-        live_stack_bytes: R5_COMPOSED_CHILDREN[cidx].static_stack_bytes as u64,
-        clobbers: clobbers.clone(),
-        step_grade: None,
-        caps: Vec::new(),
-        oom_success_region: OomSuccessRegion::Scalar(0),
-        repr_id: None,
-        repr_descriptor: None,
-        rx_pages: Vec::new(),
-        rx_bytes: R5_COMPOSED_CHILDREN[cidx].len,
-        arena_bytes,
-        rank: 0,
-        callee_assumptions: Vec::new(),
-    };
-
-    let sorted_order: [(usize, u64); 4] = [
-        (1, 2048), // 0: impl_cap_arena
-        (2, 4096), // 1: impl_gpu_compositor_auth
-        (0, 4096), // 2: impl_nvme_boot_init
-        (3, 4096), // 3: impl_nvme_queue_v2
-    ];
-    let mut impl_to_node_idx: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut nodes: Vec<LinkNode> = Vec::with_capacity(5);
-    let mut attestations: Vec<NodeReceiptAttestation> = Vec::with_capacity(5);
-    let mut bindings: Vec<RootGraphNodeBinding> = Vec::with_capacity(5);
-
-    for (node_idx, &(cidx, arena_bytes)) in sorted_order.iter().enumerate() {
-        let c = &R5_COMPOSED_CHILDREN[cidx];
-        impl_to_node_idx.insert(c.impl_id, node_idx);
-        nodes.push(mk_leaf_node(cidx, arena_bytes));
-        attestations.push(child_attestations[cidx].clone());
-        let sw_entry = role_bundle
-            .catalog
-            .resolve_exact(&role_bundle.child_import_ids[cidx])
-            .map_err(|e| PccElfError::new(e.code(), e.message().to_string()))?
-            .clone();
-        bindings.push(RootGraphNodeBinding {
-            impl_id: c.impl_id.to_string(),
-            sw_import_entry: Some(sw_entry),
-            rx_range: child_rx_ranges[cidx],
-            entry_vaddr: c.vaddr,
-            caller_code_len: None,
-            parsed_call_sw_sites: Vec::new(),
-        });
-    }
-
-    let mut root_assumptions: Vec<CallSiteAssumption> =
-        Vec::with_capacity(role_bundle.parsed_root_sites.len());
-    let mut edges: Vec<LinkEdge> = Vec::with_capacity(role_bundle.parsed_root_sites.len());
-    for site in &role_bundle.parsed_root_sites {
-        let &callee_node_idx = impl_to_node_idx
-            .get(site.callee_impl_id.as_str())
-            .ok_or_else(|| {
-                PccElfError::new(
-                    "E_GRAPH_THREE_WAY_SITE_MISMATCH",
-                    format!("unknown callee impl_id `{}`", site.callee_impl_id),
-                )
-            })?;
-        let &cidx = impl_id_to_child_idx
-            .get(site.callee_impl_id.as_str())
-            .ok_or_else(|| {
-                PccElfError::new(
-                    "E_GRAPH_THREE_WAY_SITE_MISMATCH",
-                    format!("unknown callee child idx `{}`", site.callee_impl_id),
-                )
-            })?;
-        root_assumptions.push(CallSiteAssumption {
-            site_id: site.site_id,
-            expected_contract_id: child_attestations[cidx].contract_id().to_string(),
-            expected_spec_id: None,
-            assumed_abi_id: None,
-            target_fabric: TargetFabric::X86_64,
-            max_stack_bytes: R5_COMPOSED_CHILDREN[cidx].static_stack_bytes as u64,
-            allowed_clobbers: clobbers.clone(),
-            step_grade: None,
-            caps: Vec::new(),
-            oom_success_region: OomSuccessRegion::Scalar(0),
-            expected_repr_id: None,
-            caller_live_stack: R5_COMPOSED_ROOT_LIVE_STACK_BYTES,
-            call_overhead: 8,
-        });
-        edges.push(LinkEdge {
-            caller_idx: 4,
-            site_id: site.site_id,
-            callee_idx: callee_node_idx,
-            state_token: None,
-            subsumption_blake3: None,
-        });
-    }
-
-    nodes.push(LinkNode {
-        impl_id: ROOT_IMPL_ID.to_string(),
-        spec_id: None,
-        contract_id: root_att.contract_id().to_string(),
-        abi_id: root_att.abi_id().to_string(),
-        artifact_blake3: Some(root_att.artifact_blake3().to_string()),
-        receipt_blake3: Some(root_att.receipt_blake3().to_string()),
-        target_fabric: TargetFabric::X86_64,
-        tier: VerifyTier::T1NativeBytes,
-        isa_required: Vec::new(),
-        checker_id: PCC_CHECKER_ID_LEAN435_V1.to_string(),
-        max_stack_bytes: R5_COMPOSED_ROOT_STATIC_STACK_BOUND_BYTES as u64,
-        live_stack_bytes: R5_COMPOSED_ROOT_LIVE_STACK_BYTES,
-        clobbers,
-        step_grade: None,
-        caps: Vec::new(),
-        oom_success_region: OomSuccessRegion::Scalar(0),
-        repr_id: None,
-        repr_descriptor: None,
-        rx_pages: Vec::new(),
-        rx_bytes: R5_COMPOSED_ROOT_LINKED_LEN,
-        arena_bytes: 16384,
-        rank: 1,
-        callee_assumptions: root_assumptions,
-    });
-    attestations.push(root_att);
-    bindings.push(RootGraphNodeBinding {
-        impl_id: ROOT_IMPL_ID.to_string(),
-        sw_import_entry: None,
-        rx_range: root_linked_rx,
-        entry_vaddr: *entry_vaddr,
-        caller_code_len: Some(R5_COMPOSED_ROOT_CALLER_LEN),
-        parsed_call_sw_sites: role_bundle.parsed_root_sites.clone(),
-    });
-
-    let mut manifest = LinksetManifest {
-        schema: LINKSET_SCHEMA.to_string(),
-        root_idx: 4,
-        nodes,
-        edges,
-        rx_page_budget: 16,
-        rx_page_size: Some(DEFAULT_RX_PAGE_SIZE),
-        rx_byte_budget: Some(65_536),
-        heap_budget: 65_536,
-        max_instances: 16,
-        root_max_stack_bytes: Some(R5_COMPOSED_ROOT_ABI_MAX_STACK_BYTES),
-        state_token_aliases: Vec::new(),
-        linkset_blake3: None,
-    };
-    manifest.linkset_blake3 = Some(compute_linkset_blake3(&manifest));
-
-    // Find first site_id calling each of the 4 required services directly from parsed sites.
-    let find_site = |impl_id: &str| -> Result<u64, PccElfError> {
-        role_bundle
-            .parsed_root_sites
-            .iter()
-            .find(|s| s.callee_impl_id == impl_id)
-            .map(|s| s.site_id)
-            .ok_or_else(|| {
-                PccElfError::new(
-                    "E_GRAPH_DORMANT_OR_UNREACHABLE_SERVICE",
-                    format!("composed root has no parsed call_sw site calling `{impl_id}`"),
-                )
-            })
-    };
-    let graph_policy = RootGraphReleasePolicy {
-        declared_root_impl_ids: vec![ROOT_IMPL_ID.to_string()],
-        required_services: vec![
-            RequiredServiceEdge {
-                service_name: "nvme_boot_init".to_string(),
-                required_event_id: "EV_BOOT_INIT".to_string(),
-                root_event_site_id: find_site("impl_nvme_boot_init")?,
-                service_impl_id: "impl_nvme_boot_init".to_string(),
-                expected_contract_id: child_attestations[0].contract_id().to_string(),
-            },
-            RequiredServiceEdge {
-                service_name: "cap_arena".to_string(),
-                required_event_id: "EV_CAP_CHECK".to_string(),
-                root_event_site_id: find_site("impl_cap_arena")?,
-                service_impl_id: "impl_cap_arena".to_string(),
-                expected_contract_id: child_attestations[1].contract_id().to_string(),
-            },
-            RequiredServiceEdge {
-                service_name: "gpu_compositor_auth".to_string(),
-                required_event_id: "EV_GPU_OP".to_string(),
-                root_event_site_id: find_site("impl_gpu_compositor_auth")?,
-                service_impl_id: "impl_gpu_compositor_auth".to_string(),
-                expected_contract_id: child_attestations[2].contract_id().to_string(),
-            },
-            RequiredServiceEdge {
-                service_name: "nvme_queue_v2".to_string(),
-                required_event_id: "EV_NVME_OP".to_string(),
-                root_event_site_id: find_site("impl_nvme_queue_v2")?,
-                service_impl_id: "impl_nvme_queue_v2".to_string(),
-                expected_contract_id: child_attestations[3].contract_id().to_string(),
-            },
-        ],
-        admit_policy: AdmitPolicy {
-            allowed_tiers: vec![VerifyTier::T1NativeBytes],
-            banned_checkers: vec!["legacy-broken-checker-v0".to_string()],
-            revoked_impls: Vec::new(),
-            isa_profile: Vec::new(),
-        },
-        approved_subsumptions: BTreeMap::new(),
-        require_independent_kernel: true,
-    };
-
-    let certified_graph = CertifiedRootGraph::validate_with_import_catalog(
-        &img,
-        &manifest,
-        &graph_policy,
-        &attestations,
-        &bindings,
-        &role_bundle.catalog,
-    )
-    .map_err(|e| PccElfError::new(e.code, e.message))?;
-
-    // Construct sealed `ReplayedKernelClaim` + `AdmittedEntry` strictly from live `root_evidence`.
-    let replayed_claim = ReplayedKernelClaim::from_release_evidence(
-        &root_evidence,
-        ConnectedEvidenceIdentity {
-            entry_symbol: entry_symbol.clone(),
-            slot_vaddr: Some(*entry_vaddr),
-            spec_id: *expected_spec_id,
-            contract_id: *expected_contract_id,
-            abi_id: *expected_abi_id,
-            canonical_ssa_blake3: expected_root_ssa_blake3,
-            composition_theorem: required_composition_theorem.clone(),
-        },
-    )
-    .map_err(|e| PccElfError::new(e.code, e.message))?;
-    let root_admitted = img
-        .admit_entry(root_entry, &replayed_claim)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-
-    // Final sealed 5-witness + detached-approval admission on ONE immutable
-    // `LoaderImage<StaticPvh>` & generation!
-    let admitted_os = AdmittedOsImage::admit_composed_nvme_pvh(
-        &img,
-        &ComposedNvmePvhContract {
-            profile_name: profile.as_str(),
-            expected_boot_entry_vaddr: spec.boot_entry_vaddr,
-            expected_pml4_vaddr: spec.pml4_vaddr,
-            expected_guard_vaddr: spec.guard_vaddr,
-            expected_dossier_blake3: decode_const_hex_32(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3),
-            dossier_approval: &dossier_approval,
-            max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
-            root_entry,
-            expected_child_count: 4,
-        },
-        boot_audit,
-        root_admitted,
-        &certified_graph,
-        &bridge_receipt,
-        &ratchet_verdict,
-    )
-    .map_err(|e| PccElfError::new(e.code, e.message))?;
-
-    let root_v2_receipt_json = serde_json::to_value(&root_v2_receipt).map_err(|e| {
-        PccElfError::new(
-            "E_RELEASE_RECEIPT_INVALID",
-            format!("failed serializing root v2 ReleaseReceipt JSON: {e}"),
-        )
-    })?;
-
-    let root_entry_summary = ReleaseProfileEntrySummary {
-        entry_symbol: admitted_os.admitted_entries()[0].entry_symbol().to_string(),
-        entry_vaddr: admitted_os.admitted_entries()[0].entry_vaddr(),
-        file_offset: admitted_os.admitted_entries()[0].rx_range().file_offset(),
-        len: admitted_os.admitted_entries()[0].rx_range().len(),
-        range_blake3: bytes_to_hex(&admitted_os.admitted_entries()[0].rx_range().range_blake3()),
-        spec_id: bytes_to_hex(&admitted_os.admitted_entries()[0].spec_id()),
-        contract_id: bytes_to_hex(&admitted_os.admitted_entries()[0].contract_id()),
-        abi_id: bytes_to_hex(&admitted_os.admitted_entries()[0].abi_id()),
-        canonical_ssa_blake3: bytes_to_hex(
-            &admitted_os.admitted_entries()[0].canonical_ssa_blake3(),
-        ),
-        source_observation_model: admitted_os.admitted_entries()[0]
-            .source_observation_model()
-            .to_string(),
-        target_observation_model: admitted_os.admitted_entries()[0]
-            .target_observation_model()
-            .to_string(),
-        composition_theorem: admitted_os.admitted_entries()[0]
-            .composition_theorem_name()
-            .to_string(),
-        live_replayed: true,
-        release_receipt_blake3: Some(root_v2_receipt.receipt_blake3().to_string()),
-    };
-
-    Ok(ReleaseProfileReport {
-        schema: PCC_RELEASE_PROFILE_REPORT_SCHEMA.to_string(),
-        profile: profile.as_str().to_string(),
-        status: "admitted".to_string(),
-        passed: true,
-        admitted: true,
-        live_replayed: true,
-        authority_mode: "live-replayed-admitted-os-image".to_string(),
-        image_blake3: bytes_to_hex(&admitted_os.image_blake3()),
-        image_generation: admitted_os.image_generation(),
-        admitted_os_image_digest: Some(bytes_to_hex(&admitted_os.admitted_image_digest())),
-        boot_audit: boot_summary,
-        total_exec_rx_bytes: admitted_os.total_exec_rx_bytes(),
-        covered_rx_bytes: admitted_os.admitted_rx_union_bytes(),
-        unverified_rx_bytes: admitted_os.unverified_rx_bytes(),
-        max_unverified_rx_bytes: admitted_os.max_unverified_rx_bytes(),
-        trailing_0xcc_padding_bytes: None,
-        entries: vec![root_entry_summary],
-        dossier_blake3: Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3.to_string()),
-        dossier_approval_blake3: Some(
-            admitted_os
-                .dossier_approval_blake3()
-                .map(|b| bytes_to_hex(&b))
-                .unwrap_or(dossier_approval_blake3_hex),
-        ),
-        release_receipt: Some(root_v2_receipt_json),
-        certified_root_graph: Some(summarize_certified_root_graph(&certified_graph)),
-        composed_bridge_audit: Some(bridge_summary),
-        ratchet_verdict: Some(ratchet_summary),
-        child_entries: Some(child_summaries),
-        hardware_assumptions: Some(hw_assumptions),
-    })
-}
-
-/// Authenticated `--r5-hw` (`58,007 B` unverified RX) predecessor baseline for Step 3 parametric
-/// profile `ReleaseProfile::R5HwAuthorizedNvmeSubmit` (`"r5-hw-authorized-nvme-submit"`).
-pub fn compiled_r5_hw_parametric_predecessor_baseline() -> PredecessorBaseline {
-    let profile_id = ReleaseProfile::R5HwAuthorizedNvmeSubmit
-        .as_str()
-        .to_string();
-    let predecessor_image_blake3 = decode_const_hex_32(R5_HW_PREDECESSOR_IMAGE_BLAKE3);
-    let witness_payload = format!(
-        "profile=r5-hw-nvme-connected|image={R5_HW_PREDECESSOR_IMAGE_BLAKE3}|nvme_artifact={R5_NVME_ARTIFACT_BLAKE3}|total_rx={R5_HW_TOTAL_RX_BYTES}|proven={R5_NVME_LEN}|unverified={R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES}"
-    );
-    let predecessor_witness_blake3 = decode_const_hex_32(&blake3_domain(
-        "noble-r5-hw-nvme-connected-predecessor-witness/v1",
-        witness_payload.as_bytes(),
-    ));
-    let baseline_blake3 = PredecessorBaseline::compute_digest(
-        &profile_id,
-        &predecessor_image_blake3,
-        &predecessor_witness_blake3,
-        R5_HW_TOTAL_RX_BYTES,
-        R5_NVME_LEN,
-        R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES,
-        0,
-    );
-    PredecessorBaseline {
-        profile_id,
-        predecessor_image_blake3,
-        predecessor_witness_blake3,
-        total_exec_mapped_bytes: R5_HW_TOTAL_RX_BYTES,
-        proven_body_bytes: R5_NVME_LEN,
-        unverified_rx_bytes: R5_HW_NVME_CONNECTED_MAX_UNVERIFIED_RX_BYTES,
-        bridge_to_nonroot_subsystem_edges: 0,
-        baseline_blake3,
-    }
-}
-
-/// Zero-hint trailing-`0xCC` extraction of Child 3 from the immutable `16,384 B` kernel RX window
-/// (`[0x0020_1000..0x0020_5000)`), verifying exact `0xCC` padding across ALL 4 inter-function gaps
-/// (`2966..2976`, `3545..3552`, `6279..6288`, `10360..10368`) AND trailing `[10368+cand_len..16384)`.
-pub(crate) fn extract_parametric_child3_len_zero_hint(
-    kernel_window: &[u8],
-) -> Result<usize, PccElfError> {
-    if kernel_window.len() != R5_COMPOSED_KERNEL_RX_WINDOW_BYTES as usize {
-        return Err(PccElfError::new(
-            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-            format!(
-                "kernel RX window len {} != expected {}",
-                kernel_window.len(),
-                R5_COMPOSED_KERNEL_RX_WINDOW_BYTES
-            ),
-        ));
-    }
-
-    // 1. Verify ALL 4 inter-function gaps are strictly `0xCC` (`34 B` total).
-    const INTER_GAPS: [(usize, usize); 4] = [
-        (2_966, 2_976),
-        (3_545, 3_552),
-        (6_279, 6_288),
-        (10_360, 10_368),
-    ];
-    for (start, end) in INTER_GAPS {
-        for (rel, &byte) in kernel_window[start..end].iter().enumerate() {
-            if byte != 0xCC {
-                return Err(PccElfError::new(
-                    E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-                    format!(
-                        "non-0xCC inter-function gap byte 0x{byte:02x} at root offset +{}",
-                        start + rel
-                    ),
-                ));
-            }
-        }
-    }
-
-    // 2. Strip trailing `0xCC` bytes from `[10368..16384)` to recover exact `cand_len`.
-    let child3_slot = &kernel_window[COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET..];
-    let Some(last_non_cc) = child3_slot.iter().rposition(|&b| b != 0xCC) else {
-        return Err(PccElfError::new(
-            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-            "Child 3 slot [0x00203880..0x00205000) is entirely 0xCC padding (empty candidate)",
-        ));
-    };
-    let cand_len = last_non_cc + 1;
-    if cand_len == 0 || cand_len > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES {
-        return Err(PccElfError::new(
-            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-            format!(
-                "extracted Child 3 length {cand_len} B outside allowed range 1..={} B",
-                COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES
-            ),
-        ));
-    }
-    if child3_slot[0] == 0xCC {
-        return Err(PccElfError::new(
-            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-            "Child 3 entry at offset +10368 (0x00203880) starts with 0xCC padding (wrong Child 3 offset)",
-        ));
-    }
-    if child3_slot[cand_len - 1] != 0xC3 {
-        return Err(PccElfError::new(
-            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-            format!(
-                "extracted Child 3 last byte is 0x{:02x}, required 0xC3 (ret)",
-                child3_slot[cand_len - 1]
-            ),
-        ));
-    }
-    for (rel, &byte) in child3_slot[cand_len..].iter().enumerate() {
-        if byte != 0xCC {
-            return Err(PccElfError::new(
-                E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
-                format!(
-                    "non-0xCC trailing byte 0x{byte:02x} at root offset +{}",
-                    COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET + cand_len + rel
-                ),
-            ));
-        }
-    }
-    Ok(cand_len)
-}
-
-struct ParametricComposedRoleAndAstBundle {
-    catalog: ExactImportCatalog,
-    child_progs: Vec<StoreWorldSsaProgram>,
-    child_import_ids: Vec<SwImportId>,
-    cand_nvme_stack_bytes: usize,
-    root_peak_stack_bytes: usize,
-    root_prog: StoreWorldSsaProgram,
-    parsed_root_sites: Vec<ParsedCallSwSite>,
-}
-
-fn load_and_check_r5_composed_parametric_ssa_and_roles(
-    root_ssa_path: &Path,
-    cand_nvme_ssa_path: &Path,
-) -> Result<ParametricComposedRoleAndAstBundle, PccElfError> {
-    let ssa_dir = root_ssa_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let builtins = CalleeRegistry::with_builtin_proved_kernels();
-    let empty_catalog = ExactImportCatalog::new();
-
-    let cap_spec = ProtectedRegionSpec {
-        region_id: "cap_arena".to_string(),
-        authority_id: "cap_arena_authority".to_string(),
-        byte_len: 2048,
-        writable: true,
-    };
-    let gpu_spec = ProtectedRegionSpec {
-        region_id: "gpu_disp".to_string(),
-        authority_id: "gpu_compositor_authority".to_string(),
-        byte_len: 4096,
-        writable: true,
-    };
-    let nvme_spec = ProtectedRegionSpec {
-        region_id: "nvme_state".to_string(),
-        authority_id: "nvme_queue_authority".to_string(),
-        byte_len: 4096,
-        writable: true,
-    };
-
-    // Load and pin children 0..2 from the composed SSA directory.
-    let mut child_progs: Vec<StoreWorldSsaProgram> = Vec::with_capacity(4);
-    for child in &R5_COMPOSED_CHILDREN[..3] {
-        let child_path = ssa_dir.join(child.ssa_filename);
-        let child_src = fs::read_to_string(&child_path).map_err(|e| {
+    let (cand_nvme_stack_bytes, root_peak_stack_bytes) = if let Some(cand_path) = cand_nvme_ssa_path {
+        let cand_src = fs::read_to_string(cand_path).map_err(|e| {
             PccElfError::new(
                 "E_IO",
                 format!(
-                    "failed reading pinned composed child SSA `{}`: {e}",
-                    child_path.display()
+                    "failed reading candidate NVMe SSA `{}`: {e}",
+                    cand_path.display()
                 ),
             )
         })?;
-        let prog = parse_store_world_ssa(&child_src, &builtins).map_err(|e| {
+        let cand_prog = parse_store_world_ssa(&cand_src, &builtins).map_err(|e| {
             PccElfError::new(
                 "E_PCC_SW_PARSE",
                 format!(
-                    "failed parsing pinned composed child SSA `{}`: {e}",
-                    child_path.display()
+                    "failed parsing candidate NVMe SSA `{}`: {e}",
+                    cand_path.display()
                 ),
             )
         })?;
-        if prog.fn_name() != child.fn_name {
+        if cand_prog.arity() != 4 {
             return Err(PccElfError::new(
                 "E_PCC_SW_PARSE",
                 format!(
-                    "child SSA `{}` fn_name `{}` != expected `{}`",
-                    child_path.display(),
-                    prog.fn_name(),
-                    child.fn_name
+                    "candidate NVMe SSA `{}` arity {} != required 4",
+                    cand_prog.fn_name(),
+                    cand_prog.arity()
                 ),
             ));
         }
-        if prog.ssa_blake3() != child.canonical_ssa_blake3 {
+        if !cand_prog.callees().is_empty()
+            || !cand_prog.sw_callees().is_empty()
+            || !cand_prog.sw_imports().is_empty()
+        {
             return Err(PccElfError::new(
-                "E_PCC_SSA_HASH_MISMATCH",
+                "E_OS_INVALID_ROLE_RULE",
                 format!(
-                    "child SSA `{}` canonical_ssa_blake3 `{}` disagrees with compiled profile `{}`",
-                    child_path.display(),
-                    prog.ssa_blake3(),
-                    child.canonical_ssa_blake3
+                    "candidate NVMe SSA `{}` must be a call-free Primitive leaf",
+                    cand_prog.fn_name()
                 ),
             ));
         }
-        child_progs.push(prog);
-    }
-
-    // Snapshot & parse candidate Child 3 `<cand.nssa>` ONCE (zero disk TOCTOU!).
-    let cand_src = fs::read_to_string(cand_nvme_ssa_path).map_err(|e| {
-        PccElfError::new(
-            "E_IO",
-            format!(
-                "failed reading candidate NVMe SSA `{}`: {e}",
-                cand_nvme_ssa_path.display()
-            ),
+        let cand_pre = cand_prog.entry_pre();
+        if cand_pre.writable_const.len() != 2
+            || !cand_pre.writable_const.contains(&(0, 4096))
+            || !cand_pre.writable_const.contains(&(1, 128))
+            || !cand_pre.readable_const.is_empty()
+            || !cand_pre.readable_slices.is_empty()
+            || !cand_pre.writable_tables.is_empty()
+            || !cand_pre.arg_bounds.is_empty()
+            || !cand_pre.has_world_token
+        {
+            return Err(PccElfError::new(
+                "E_OS_INVALID_ROLE_RULE",
+                format!(
+                    "candidate NVMe SSA `{}` entry preconditions must match frozen childPre_3 (`@pre writable_const 0 4096`, `@pre writable_const 1 128`, hasWorldToken=true)",
+                    cand_prog.fn_name()
+                ),
+            ));
+        }
+        let cand_stack = cand_prog.static_stack_bound_bytes();
+        if cand_stack == 0
+            || cand_stack % 8 != 0
+            || cand_stack > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES
+        {
+            return Err(PccElfError::new(
+                "E_RELEASE_STACK_BOUND_INVALID",
+                format!(
+                    "candidate NVMe SSA `{}` static stack bound {cand_stack} B exceeds parametric budget {} B",
+                    cand_prog.fn_name(),
+                    COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES
+                ),
+            ));
+        }
+        let root_peak = COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES
+            + COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES.max(cand_stack);
+        if root_peak > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES {
+            return Err(PccElfError::new(
+                "E_RELEASE_STACK_BOUND_INVALID",
+                format!(
+                    "computed composed root peak stack {root_peak} B exceeds ABI budget {} B",
+                    COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES
+                ),
+            ));
+        }
+        child_progs.push(cand_prog);
+        (cand_stack, root_peak)
+    } else {
+        (
+            R5_COMPOSED_CHILDREN[3].static_stack_bytes,
+            R5_COMPOSED_ROOT_STATIC_STACK_BOUND_BYTES,
         )
-    })?;
-    let cand_prog = parse_store_world_ssa(&cand_src, &builtins).map_err(|e| {
-        PccElfError::new(
-            "E_PCC_SW_PARSE",
-            format!(
-                "failed parsing candidate NVMe SSA `{}`: {e}",
-                cand_nvme_ssa_path.display()
-            ),
-        )
-    })?;
-    if cand_prog.arity() != 4 {
-        return Err(PccElfError::new(
-            "E_PCC_SW_PARSE",
-            format!(
-                "candidate NVMe SSA `{}` arity {} != required 4",
-                cand_prog.fn_name(),
-                cand_prog.arity()
-            ),
-        ));
-    }
-    if !cand_prog.callees().is_empty()
-        || !cand_prog.sw_callees().is_empty()
-        || !cand_prog.sw_imports().is_empty()
-    {
-        return Err(PccElfError::new(
-            "E_OS_INVALID_ROLE_RULE",
-            format!(
-                "candidate NVMe SSA `{}` must be a call-free Primitive leaf",
-                cand_prog.fn_name()
-            ),
-        ));
-    }
-    let cand_pre = cand_prog.entry_pre();
-    if cand_pre.writable_const.len() != 2
-        || !cand_pre.writable_const.contains(&(0, 4096))
-        || !cand_pre.writable_const.contains(&(1, 128))
-        || !cand_pre.readable_const.is_empty()
-        || !cand_pre.readable_slices.is_empty()
-        || !cand_pre.writable_tables.is_empty()
-        || !cand_pre.arg_bounds.is_empty()
-        || !cand_pre.has_world_token
-    {
-        return Err(PccElfError::new(
-            "E_OS_INVALID_ROLE_RULE",
-            format!(
-                "candidate NVMe SSA `{}` entry preconditions must match frozen childPre_3 (`@pre writable_const 0 4096`, `@pre writable_const 1 128`, hasWorldToken=true)",
-                cand_prog.fn_name()
-            ),
-        ));
-    }
-    let cand_nvme_stack_bytes = cand_prog.static_stack_bound_bytes();
-    if cand_nvme_stack_bytes == 0
-        || cand_nvme_stack_bytes % 8 != 0
-        || cand_nvme_stack_bytes > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES
-    {
-        return Err(PccElfError::new(
-            "E_RELEASE_STACK_BOUND_INVALID",
-            format!(
-                "candidate NVMe SSA `{}` static stack bound {cand_nvme_stack_bytes} B exceeds parametric budget {} B",
-                cand_prog.fn_name(),
-                COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_STACK_BYTES
-            ),
-        ));
-    }
-    let root_peak_stack_bytes = COMPOSED_NVME_PARAMETRIC_ROOT_CALLER_OVERHEAD_STACK_BYTES
-        + COMPOSED_NVME_PARAMETRIC_PINNED_CHILDREN_MAX_STACK_BYTES.max(cand_nvme_stack_bytes);
-    if root_peak_stack_bytes > COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES {
-        return Err(PccElfError::new(
-            "E_RELEASE_STACK_BOUND_INVALID",
-            format!(
-                "computed composed root peak stack {root_peak_stack_bytes} B exceeds ABI budget {} B",
-                COMPOSED_NVME_PARAMETRIC_ROOT_MAX_STACK_BYTES
-            ),
-        ));
-    }
-    child_progs.push(cand_prog);
+    };
 
     // Check ALL 4 child leaves against `os_roles::check_os_node` (`NodeRole::Primitive`).
     let child_rules: [ProfileNodeRule; 4] = [
@@ -12096,7 +9976,7 @@ fn load_and_check_r5_composed_parametric_ssa_and_roles(
     for idx in 0..4 {
         let spec = &R5_COMPOSED_CHILDREN[idx];
         let derived_id = child_import_ids[idx];
-        if idx < 3 && derived_id.to_hex() != spec.sw_import_id_hex {
+        if (!is_parametric || idx < 3) && derived_id.to_hex() != spec.sw_import_id_hex {
             return Err(PccElfError::new(
                 "E_OS_INVALID_IMPORT_SELECTOR",
                 format!(
@@ -12146,61 +10026,69 @@ fn load_and_check_r5_composed_parametric_ssa_and_roles(
         import_to_impl_id.insert(derived_id, spec.impl_id.to_string());
     }
 
-    // Reconstruct the pinned composed root AST substituting ONLY Child 3's queue selector
-    // (`R5_COMPOSED_CHILDREN[3].sw_import_id_hex`) to `cand_nvme_import_id`!
-    // Fable 5.2 P2 hardening: hash-pin the composed root SSA template BEFORE substitution
-    // so any drift in the root template fails closed with `E_PROFILE_ROOT_TEMPLATE_MISMATCH`.
-    let root_template_src = fs::read_to_string(root_ssa_path).map_err(|e| {
-        PccElfError::new(
-            "E_IO",
-            format!(
-                "failed reading composed root SSA template `{}`: {e}",
-                root_ssa_path.display()
-            ),
-        )
-    })?;
-    let root_template_b3 = blake3::hash(root_template_src.as_bytes()).to_hex().to_string();
-    if root_template_b3 != PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3 {
-        return Err(PccElfError::new(
-            E_PROFILE_ROOT_TEMPLATE_MISMATCH,
-            format!(
-                "composed root SSA template `{}` BLAKE3 `{root_template_b3}` disagrees with pinned Step 2/3 template `{PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3}`",
-                root_ssa_path.display()
-            ),
-        ));
-    }
-    let default_child3_call = format!(
-        "call_sw @os_nvme_queue_v2_exec#{} (",
-        R5_COMPOSED_CHILDREN[3].sw_import_id_hex
-    );
-    let default_child3_call_compact = format!(
-        "call_sw @os_nvme_queue_v2_exec#{}(",
-        R5_COMPOSED_CHILDREN[3].sw_import_id_hex
-    );
-    let cand_hex = cand_nvme_import_id.to_hex();
-    let reconstructed_root_src = if root_template_src.matches(&default_child3_call_compact).count() == 1 {
-        let replacement = format!("call_sw @os_nvme_queue_v2_exec#{cand_hex}(");
-        root_template_src.replacen(&default_child3_call_compact, &replacement, 1)
-    } else if root_template_src.matches(&default_child3_call).count() == 1 {
-        let replacement = format!("call_sw @os_nvme_queue_v2_exec#{cand_hex} (");
-        root_template_src.replacen(&default_child3_call, &replacement, 1)
+    let root_src_effective = if is_parametric {
+        let root_template_src = fs::read_to_string(root_ssa_path).map_err(|e| {
+            PccElfError::new(
+                "E_IO",
+                format!(
+                    "failed reading composed root SSA template `{}`: {e}",
+                    root_ssa_path.display()
+                ),
+            )
+        })?;
+        let root_template_b3 = blake3::hash(root_template_src.as_bytes()).to_hex().to_string();
+        if root_template_b3 != PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3 {
+            return Err(PccElfError::new(
+                E_PROFILE_ROOT_TEMPLATE_MISMATCH,
+                format!(
+                    "composed root SSA template `{}` BLAKE3 `{root_template_b3}` disagrees with pinned Step 2/3 template `{PINNED_R5_COMPOSED_ROOT_TEMPLATE_BLAKE3}`",
+                    root_ssa_path.display()
+                ),
+            ));
+        }
+        let default_child3_call = format!(
+            "call_sw @os_nvme_queue_v2_exec#{} (",
+            R5_COMPOSED_CHILDREN[3].sw_import_id_hex
+        );
+        let default_child3_call_compact = format!(
+            "call_sw @os_nvme_queue_v2_exec#{}(",
+            R5_COMPOSED_CHILDREN[3].sw_import_id_hex
+        );
+        let cand_hex = cand_nvme_import_id.to_hex();
+        if root_template_src.matches(&default_child3_call_compact).count() == 1 {
+            let replacement = format!("call_sw @os_nvme_queue_v2_exec#{cand_hex}(");
+            root_template_src.replacen(&default_child3_call_compact, &replacement, 1)
+        } else if root_template_src.matches(&default_child3_call).count() == 1 {
+            let replacement = format!("call_sw @os_nvme_queue_v2_exec#{cand_hex} (");
+            root_template_src.replacen(&default_child3_call, &replacement, 1)
+        } else {
+            return Err(PccElfError::new(
+                "E_OS_INVALID_IMPORT_SELECTOR",
+                format!(
+                    "composed root SSA template `{}` must contain exactly one Child 3 call_sw site `{default_child3_call_compact}`",
+                    root_ssa_path.display()
+                ),
+            ));
+        }
     } else {
-        return Err(PccElfError::new(
-            "E_OS_INVALID_IMPORT_SELECTOR",
-            format!(
-                "composed root SSA template `{}` must contain exactly one Child 3 call_sw site `{default_child3_call_compact}`",
-                root_ssa_path.display()
-            ),
-        ));
+        fs::read_to_string(root_ssa_path).map_err(|e| {
+            PccElfError::new(
+                "E_IO",
+                format!(
+                    "failed reading composed root SSA `{}`: {e}",
+                    root_ssa_path.display()
+                ),
+            )
+        })?
     };
 
     let root_prog =
-        parse_store_world_ssa_with_exact_imports(&reconstructed_root_src, &builtins, &catalog)
+        parse_store_world_ssa_with_exact_imports(&root_src_effective, &builtins, &catalog)
             .map_err(|e| {
                 PccElfError::new(
                     "E_PCC_SW_PARSE",
                     format!(
-                        "failed parsing reconstructed parametric composed root SSA `{}`: {e}",
+                        "failed parsing composed root SSA `{}`: {e}",
                         root_ssa_path.display()
                     ),
                 )
@@ -12303,7 +10191,7 @@ fn load_and_check_r5_composed_parametric_ssa_and_roles(
         ));
     }
 
-    Ok(ParametricComposedRoleAndAstBundle {
+    Ok(ComposedRoleAndAstBundle {
         catalog,
         child_progs,
         child_import_ids,
@@ -12314,19 +10202,246 @@ fn load_and_check_r5_composed_parametric_ssa_and_roles(
     })
 }
 
-/// Full Step 3 Wave 2 Option A candidate-parametric 5-witness release-profile verifier for
-/// `ReleaseProfile::R5HwAuthorizedNvmeSubmit` (`"r5-hw-authorized-nvme-submit"`).
+fn build_consumer_composed_nvme_bridge_spec(
+    root_linked_vaddr: u64,
+    root_linked_len: u64,
+    root_caller_len: u64,
+    child_vaddr_lens: &[(u64, u64)],
+) -> ComposedNvmeBridgeSpec {
+    let admitted_nonroot_ranges: Vec<BridgeVaddrRange> = child_vaddr_lens
+        .iter()
+        .map(|&(va, len)| BridgeVaddrRange::new(va, len))
+        .collect();
+    let mut proven_body_ranges = Vec::with_capacity(1 + child_vaddr_lens.len());
+    proven_body_ranges.push(BridgeVaddrRange::new(root_linked_vaddr, root_caller_len));
+    for &(va, len) in child_vaddr_lens {
+        proven_body_ranges.push(BridgeVaddrRange::new(va, len));
+    }
+    ComposedNvmeBridgeSpec {
+        bridge_rx_range: BridgeVaddrRange::new(R5_COMPOSED_BOOT_ENTRY, R5_COMPOSED_BRIDGE_LEN),
+        os_step_vaddr: root_linked_vaddr,
+        root_rx_range: BridgeVaddrRange::new(root_linked_vaddr, root_linked_len),
+        admitted_nonroot_ranges,
+        proven_body_ranges,
+        allow_int3_trap_padding: true,
+        pml4_vaddr: R5_COMPOSED_PML4_VADDR,
+        page_tables_range: BridgeVaddrRange::new(
+            R5_COMPOSED_PML4_VADDR,
+            R5_COMPOSED_PAGE_TABLES_LEN,
+        ),
+        gdt_idt_range: BridgeVaddrRange::new(R5_COMPOSED_GDT_IDT_VADDR, R5_COMPOSED_GDT_IDT_LEN),
+        mmio_pt_pool_range: BridgeVaddrRange::new(
+            R5_COMPOSED_MMIO_PT_POOL_VADDR,
+            R5_COMPOSED_MMIO_PT_POOL_LEN,
+        ),
+        stack_guard_range: BridgeVaddrRange::new(R5_COMPOSED_GUARD_VADDR, PAGE_SIZE),
+        stack_range: BridgeVaddrRange::new(R5_COMPOSED_STACK_VADDR, R5_COMPOSED_STACK_LEN),
+        os_world_vaddr: R5_COMPOSED_OS_WORLD_VADDR,
+        io_buf_vaddr: R5_COMPOSED_IO_BUF_VADDR,
+        io_buf_len: R5_COMPOSED_IO_BUF_LEN,
+        bridge_state_range: BridgeVaddrRange::new(
+            R5_COMPOSED_BRIDGE_STATE_VADDR,
+            R5_COMPOSED_BRIDGE_STATE_LEN,
+        ),
+        runtime_dma_ranges: vec![BridgeVaddrRange::new(
+            R5_COMPOSED_DMA_BUF_VADDR,
+            R5_COMPOSED_DMA_BUF_LEN,
+        )],
+        nvme_iosq_vaddr: R5_COMPOSED_NVME_IOSQ_VADDR,
+        nvme_iocq_vaddr: R5_COMPOSED_NVME_IOCQ_VADDR,
+        nvme_admin_queues_range: BridgeVaddrRange::new(
+            R5_COMPOSED_NVME_ADMIN_QUEUES_VADDR,
+            R5_COMPOSED_NVME_ADMIN_QUEUES_LEN,
+        ),
+        runtime_loop_entry_vaddr: R5_COMPOSED_RUNTIME_LOOP_ENTRY_VADDR,
+        state_off_nvme_bar0: R5_COMPOSED_STATE_OFF_NVME_BAR0,
+        state_off_nvme_db_stride: R5_COMPOSED_STATE_OFF_NVME_DB_STRIDE,
+    }
+}
+
+fn summarize_composed_bridge(
+    receipt: &ComposedNvmeBridgeReceipt,
+) -> (
+    ReleaseProfileComposedBridgeSummary,
+    Vec<ReleaseProfileHardwareAssumption>,
+) {
+    let summary = ReleaseProfileComposedBridgeSummary {
+        receipt_blake3: bytes_to_hex(&receipt.receipt_blake3()),
+        elf_e_entry: receipt.elf_e_entry(),
+        derived_mode64_entry_vaddr: receipt.derived_mode64_entry_vaddr(),
+        derived_cr3_pml4_vaddr: receipt.derived_cr3_pml4_vaddr(),
+        derived_idt_vector_count: receipt.derived_idt_vector_count(),
+        boot_mmio_mapper_audited: receipt.boot_mmio_mapper_audited(),
+        boot_region_unreachable_from_runtime: receipt.boot_region_unreachable_from_runtime(),
+        runtime_loop_entry_vaddr: receipt.runtime_loop_entry_vaddr(),
+        os_step_vaddr: receipt.os_step_vaddr(),
+        decoded_bridge_insns: receipt.decoded_bridge_insns(),
+        boot_insns: receipt.boot_insns(),
+        runtime_insns: receipt.runtime_insns(),
+        idt_handler_insns: receipt.idt_handler_insns(),
+        verified_helper_count: receipt.verified_helper_count(),
+        verified_submit_tx_count: receipt.verified_submit_tx_count(),
+        verified_poll_tx_count: receipt.verified_poll_tx_count(),
+        bridge_to_root_edges: receipt.bridge_to_root_edges(),
+        bridge_to_nonroot_subsystem_edges: receipt.bridge_to_nonroot_subsystem_edges(),
+        total_exec_mapped_bytes: receipt.total_exec_mapped_bytes(),
+        proven_body_bytes: receipt.proven_body_bytes(),
+        unverified_rx_bytes: receipt.unverified_rx_bytes(),
+    };
+    let assumptions = receipt
+        .hardware_assumptions()
+        .iter()
+        .map(|a| ReleaseProfileHardwareAssumption {
+            id: a.id.clone(),
+            category: a.category.clone(),
+            statement: a.statement.clone(),
+        })
+        .collect();
+    (summary, assumptions)
+}
+
+fn summarize_ratchet_verdict(
+    verdict: &RatchetVerdict,
+    predecessor: &PredecessorBaseline,
+) -> ReleaseProfileRatchetSummary {
+    ReleaseProfileRatchetSummary {
+        verdict_blake3: bytes_to_hex(&verdict.verdict_blake3()),
+        profile_id: verdict.profile_id().to_string(),
+        predecessor_baseline_blake3: bytes_to_hex(&verdict.predecessor_baseline_blake3()),
+        predecessor_image_blake3: bytes_to_hex(&predecessor.predecessor_image_blake3),
+        predecessor_unverified_rx_bytes: verdict.predecessor_unverified_rx_bytes(),
+        candidate_unverified_rx_bytes: verdict.unverified_rx_bytes(),
+        frozen_ceiling: verdict.frozen_ceiling(),
+        delta_vs_predecessor: verdict.delta_vs_predecessor(),
+        strict_reduction_satisfied: verdict.strict_reduction_satisfied(),
+        bridge_to_nonroot_subsystem_edges: verdict.bridge_to_nonroot_subsystem_edges(),
+    }
+}
+
+fn summarize_certified_root_graph(graph: &CertifiedRootGraph) -> ReleaseProfileRootGraphSummary {
+    ReleaseProfileRootGraphSummary {
+        graph_blake3: bytes_to_hex(&graph.graph_blake3()),
+        linkset_blake3: graph.linkset_blake3().to_string(),
+        policy_blake3: graph.policy_blake3().to_string(),
+        root_impl_id: graph.root_impl_id().to_string(),
+        root_entry_vaddr: graph.root_entry_vaddr(),
+        node_count: graph.node_count(),
+        edge_count: graph.edge_count(),
+        verified_three_way_sites: graph.verified_three_way_sites(),
+        required_services_verified: graph.required_services_verified(),
+        proven_body_union_bytes: graph.proven_body_union_bytes(),
+        root_padding_bytes: graph.root_padding_bytes(),
+        root_peak_stack_bytes: graph.root_peak_stack_bytes(),
+        admitted: graph.admit_receipt().admitted,
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ComposedRatchetTestOverride {
+    pub(crate) predecessor: PredecessorBaseline,
+    pub(crate) policy: RatchetPolicy,
+}
+
+#[cfg(not(test))]
+struct ComposedRatchetTestOverride {
+    predecessor: PredecessorBaseline,
+    policy: RatchetPolicy,
+}
+
+#[cfg(test)]
+pub(crate) fn run_verify_composed_nvme_profile_with_ratchet_override(
+    args: &VerifyReleaseProfileArgs,
+    spec: &CompiledReleaseProfile,
+    override_ratchet: ComposedRatchetTestOverride,
+) -> Result<ReleaseProfileReport, PccElfError> {
+    run_verify_composed_nvme_profile_inner(args, spec, Some(override_ratchet), None)
+}
+
+#[cfg(test)]
+pub(crate) fn run_verify_composed_nvme_profile_with_approval_path_for_test(
+    args: &VerifyReleaseProfileArgs,
+    spec: &CompiledReleaseProfile,
+    approval_path: &Path,
+) -> Result<ReleaseProfileReport, PccElfError> {
+    run_verify_composed_nvme_profile_inner(args, spec, None, Some(approval_path))
+}
+
+fn resolve_step2_dossier_approval_path(proof_dir: &Path, root_ssa_file: &Path) -> PathBuf {
+    for anchor in [proof_dir, root_ssa_file] {
+        for ancestor in anchor.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            let cand = ancestor.join(STEP2_COMPOSED_AUTH_NVME_APPROVAL_REL_PATH);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from(STEP2_COMPOSED_AUTH_NVME_APPROVAL_REL_PATH)
+}
+
+/// Full Step 2 Wave 3 5-witness release-profile verifier for
+/// `ReleaseProfile::R5HwComposedAuthorizedNvme` (`"r5-hw-composed-authorized-nvme"`).
 ///
-/// Consumes ONE immutable `LoaderImage<StaticPvh>` (single generation!), zero-hint trailing-`0xCC`
-/// extraction, dynamic `StaticPvhBootLayout` + Verus boot audit, hardened composed NVMe bridge
-/// audit, permit-aware 5-node `CertifiedRootGraph` + `ExactImportCatalog`, triple-kernel Lean 4.35
-/// `ComposedNvmeAuthParametric` certification bound to untouched frozen dossier `c2ab0f53...` +
-/// detached approval `6a36014a...`, and dual-gate monotonic RX ratchet (`<= 8,192 B` and `< 58,007 B`).
+/// Consumes ALL 5 witnesses + verified detached human approval record + authenticated `58,007 B`
+/// `--r5-hw` predecessor ratchet + frozen `8,192 B` absolute ceiling on ONE immutable
+/// `LoaderImage<StaticPvh>` & generation.
+fn revalidate_v2_release_receipt_against_policy(
+    v2_rec: &ReleaseReceipt,
+    ev: &crate::release::check::ReleaseEvidence,
+    policy: &ReleasePolicy,
+    expected_closure: ApprovedSourceClosure,
+    label: &str,
+) -> Result<(), PccElfError> {
+    let rec_json = serde_json::to_string(v2_rec).map_err(|e| {
+        PccElfError::new(
+            "E_RELEASE_RECEIPT_INVALID",
+            format!("failed serializing {label} v2 ReleaseReceipt: {e}"),
+        )
+    })?;
+    let untrusted: UntrustedReceipt = serde_json::from_str(&rec_json).map_err(|e| {
+        PccElfError::new(
+            "E_RELEASE_RECEIPT_INVALID",
+            format!("failed parsing {label} v2 ReleaseReceipt: {e}"),
+        )
+    })?;
+    let reval = untrusted.revalidate_against(policy, *ev.artifact_blake3(), *ev.claim_id())?;
+    if reval.subject_kind() != ev.subject().kind_tag()
+        || reval.source_closure_blake3() != expected_closure.pinned_source_closure_blake3()
+    {
+        return Err(PccElfError::new(
+            "E_RELEASE_RECEIPT_INVALID",
+            format!("{label} v2 ReleaseReceipt subject/closure mismatch after revalidation"),
+        ));
+    }
+    Ok(())
+}
+
+fn run_verify_composed_nvme_profile_inner(
+    args: &VerifyReleaseProfileArgs,
+    spec: &CompiledReleaseProfile,
+    ratchet_override: Option<ComposedRatchetTestOverride>,
+    approval_path_override: Option<&Path>,
+) -> Result<ReleaseProfileReport, PccElfError> {
+    run_verify_composed_nvme_profile_unified(args, spec, ratchet_override, approval_path_override, false)
+}
+
 fn run_verify_composed_nvme_parametric_profile_inner(
     args: &VerifyReleaseProfileArgs,
     spec: &CompiledReleaseProfile,
     ratchet_override: Option<ComposedRatchetTestOverride>,
     approval_path_override: Option<&Path>,
+) -> Result<ReleaseProfileReport, PccElfError> {
+    run_verify_composed_nvme_profile_unified(args, spec, ratchet_override, approval_path_override, true)
+}
+
+fn run_verify_composed_nvme_profile_unified(
+    args: &VerifyReleaseProfileArgs,
+    spec: &CompiledReleaseProfile,
+    ratchet_override: Option<ComposedRatchetTestOverride>,
+    approval_path_override: Option<&Path>,
+    is_parametric: bool,
 ) -> Result<ReleaseProfileReport, PccElfError> {
     let VerifyReleaseProfileArgs {
         profile,
@@ -12342,21 +10457,25 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         trust,
     } = args;
 
-    if *profile != ReleaseProfile::R5HwAuthorizedNvmeSubmit {
-        return Err(PccElfError::new(
-            E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
-            format!(
-                "parametric verifier only serves `r5-hw-authorized-nvme-submit`, got `{}`",
-                profile.as_str()
-            ),
-        ));
-    }
-
-    let Some(cand_nvme_ssa_file) = candidate_nvme_ssa_path.as_deref() else {
-        return Err(PccElfError::new(
-            E_PROFILE_MISSING_CANDIDATE_SSA,
-            "profile `r5-hw-authorized-nvme-submit` requires `--candidate-nvme-ssa <PATH>`",
-        ));
+    let cand_nvme_ssa_file = if is_parametric {
+        if *profile != ReleaseProfile::R5HwAuthorizedNvmeSubmit {
+            return Err(PccElfError::new(
+                E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                format!(
+                    "parametric verifier only serves `r5-hw-authorized-nvme-submit`, got `{}`",
+                    profile.as_str()
+                ),
+            ));
+        }
+        let Some(f) = candidate_nvme_ssa_path.as_deref() else {
+            return Err(PccElfError::new(
+                E_PROFILE_MISSING_CANDIDATE_SSA,
+                "profile `r5-hw-authorized-nvme-submit` requires `--candidate-nvme-ssa <PATH>`",
+            ));
+        };
+        Some(f)
+    } else {
+        None
     };
 
     if spec.entries.len() != 1 {
@@ -12369,12 +10488,11 @@ fn run_verify_composed_nvme_parametric_profile_inner(
             ),
         ));
     }
-
     let root_entry = &spec.entries[0];
     let ProfileEntry {
         entry_symbol,
         entry_vaddr,
-        expected_len: _,
+        expected_len,
         expected_spec_id,
         expected_contract_id,
         expected_abi_id,
@@ -12387,22 +10505,41 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         missing_obligation_reason,
     } = root_entry;
 
-    if *candidate_pin != CandidatePinPolicy::BehavioralContractOnly {
-        return Err(PccElfError::new(
-            crate::loader_image::E_PROFILE_COMPOSED_WITNESS_MISMATCH,
-            format!(
-                "profile `{}` root entry must use CandidatePinPolicy::BehavioralContractOnly",
-                profile.as_str()
-            ),
-        ));
-    }
+    let fixed_root_pins = if is_parametric {
+        if *candidate_pin != CandidatePinPolicy::BehavioralContractOnly {
+            return Err(PccElfError::new(
+                crate::loader_image::E_PROFILE_COMPOSED_WITNESS_MISMATCH,
+                format!(
+                    "profile `{}` root entry must use CandidatePinPolicy::BehavioralContractOnly",
+                    profile.as_str()
+                ),
+            ));
+        }
+        None
+    } else {
+        match candidate_pin {
+            CandidatePinPolicy::PinnedCandidate {
+                expected_canonical_ssa_blake3,
+                expected_artifact_blake3,
+            } => Some((*expected_canonical_ssa_blake3, *expected_artifact_blake3)),
+            CandidatePinPolicy::BehavioralContractOnly => {
+                return Err(PccElfError::new(
+                    E_PROFILE_BEHAVIORAL_ONLY_UNSUPPORTED,
+                    format!(
+                        "profile `{}` entry `{entry_symbol}` uses unsupported CandidatePinPolicy::BehavioralContractOnly",
+                        profile.as_str()
+                    ),
+                ));
+            }
+        }
+    };
     if !*connected_proof_available {
-        let detail = missing_obligation_reason
+        let reason = missing_obligation_reason
             .as_deref()
-            .unwrap_or("connected parametric NVMe proof obligation is missing");
+            .unwrap_or("connected composed NVMe proof obligation is missing");
         return Err(PccElfError::new(
             E_PROFILE_MISSING_CONNECTED_OBLIGATION,
-            format!("profile `{}` denied: {detail}", profile.as_str()),
+            format!("profile `{}` denied: {reason}", profile.as_str()),
         ));
     }
 
@@ -12416,35 +10553,38 @@ fn run_verify_composed_nvme_parametric_profile_inner(
     let img = LoaderImage::<StaticPvh>::from_bytes(elf_bytes, *generation)
         .map_err(|e| PccElfError::new(e.code, e.message))?;
 
-    // Zero-hint trailing-`0xCC` extraction across `[0x0020_1000..0x0020_5000)` (`16,384 B`).
-    let kernel_window_rx = img
-        .rx_range(*entry_vaddr, R5_COMPOSED_KERNEL_RX_WINDOW_BYTES)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-    let kernel_window_slice = img
-        .rx_slice(&kernel_window_rx)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-    let cand_len = extract_parametric_child3_len_zero_hint(kernel_window_slice)?;
-    let cand_len_u64 = cand_len as u64;
-    let linked_len = COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET as u64 + cand_len_u64;
-    let trailing_0xcc_padding_bytes = R5_COMPOSED_KERNEL_RX_WINDOW_BYTES.saturating_sub(linked_len);
-
-    // Construct ONE checked dynamic `StaticPvhBootLayout` with exact Child 3 interval
-    // `[0x0020_3880 .. 0x0020_3880 + cand_len)` and run Witness 1 (Verus static PVH boot audit)!
-    let mut dynamic_boot_layout = R5_COMPOSED_BOOT_LAYOUT;
-    dynamic_boot_layout.exec_intervals[5] = ExecInterval {
-        start_vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR,
-        end_vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR + cand_len_u64,
+    let (linked_len, trailing_0xcc_opt, boot_layout) = if is_parametric {
+        let kernel_window_rx = img
+            .rx_range(*entry_vaddr, R5_COMPOSED_KERNEL_RX_WINDOW_BYTES)
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+        let kernel_window_slice = img
+            .rx_slice(&kernel_window_rx)
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+        let cand_len = extract_parametric_child3_len_zero_hint(kernel_window_slice)?;
+        let cand_len_u64 = cand_len as u64;
+        let dyn_linked_len = COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET as u64 + cand_len_u64;
+        let trailing_pad = R5_COMPOSED_KERNEL_RX_WINDOW_BYTES.saturating_sub(dyn_linked_len);
+        let mut dynamic_boot_layout = R5_COMPOSED_BOOT_LAYOUT;
+        dynamic_boot_layout.exec_intervals[5] = ExecInterval {
+            start_vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR,
+            end_vaddr: R5_COMPOSED_NVME_QUEUE_V2_VADDR + cand_len_u64,
+        };
+        if !is_valid_static_pvh_boot_layout(&dynamic_boot_layout) {
+            return Err(PccElfError::new(
+                E_LOADER_R5_BOOT_AUDIT,
+                format!(
+                    "dynamic StaticPvhBootLayout with Child 3 len {cand_len} B failed is_valid_static_pvh_boot_layout"
+                ),
+            ));
+        }
+        (dyn_linked_len, Some(trailing_pad), dynamic_boot_layout)
+    } else {
+        (*expected_len, None, R5_COMPOSED_BOOT_LAYOUT)
     };
-    if !is_valid_static_pvh_boot_layout(&dynamic_boot_layout) {
-        return Err(PccElfError::new(
-            E_LOADER_R5_BOOT_AUDIT,
-            format!(
-                "dynamic StaticPvhBootLayout with Child 3 len {cand_len} B failed is_valid_static_pvh_boot_layout"
-            ),
-        ));
-    }
+
+    // Witness 1: Verus static PVH boot & initial embedded 4-level page-table audit.
     let boot_audit = img
-        .audit_static_pvh_boot_bound(&dynamic_boot_layout)
+        .audit_static_pvh_boot_bound(&boot_layout)
         .map_err(|e| PccElfError::new(e.code, e.message))?;
     let facts = boot_audit.facts();
     if facts.boot_entry_vaddr != spec.boot_entry_vaddr
@@ -12462,27 +10602,46 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         ));
     }
 
-    // Extract exact placed ELF RX byte ranges from the SAME immutable `img`:
-    // dynamic linked root + pinned caller body + pinned children 0..2 + dynamic Child 3!
+    // Extract & verify exact placed ELF RX byte ranges from the SAME immutable `img`.
     let root_linked_rx = img
         .rx_range(*entry_vaddr, linked_len)
         .map_err(|e| PccElfError::new(e.code, e.message))?;
+    if let Some((_, expected_root_artifact_blake3)) = fixed_root_pins {
+        if root_linked_rx.range_blake3() != expected_root_artifact_blake3 {
+            return Err(PccElfError::new(
+                E_LOADER_RANGE_BLAKE3_MISMATCH,
+                format!(
+                    "profile `{}` root `{entry_symbol}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile `{}`",
+                    profile.as_str(),
+                    root_linked_rx.vaddr(),
+                    root_linked_rx.len(),
+                    bytes_to_hex(&root_linked_rx.range_blake3()),
+                    bytes_to_hex(&expected_root_artifact_blake3)
+                ),
+            ));
+        }
+    }
     let root_caller_rx = img
         .rx_range(*entry_vaddr, R5_COMPOSED_ROOT_CALLER_LEN)
         .map_err(|e| PccElfError::new(e.code, e.message))?;
 
     let mut child_rx_ranges = Vec::with_capacity(4);
     let mut child_vaddr_lens = Vec::with_capacity(4);
-    for child in &R5_COMPOSED_CHILDREN[..3] {
+    let pinned_children = if is_parametric {
+        &R5_COMPOSED_CHILDREN[..3]
+    } else {
+        &R5_COMPOSED_CHILDREN[..]
+    };
+    for child in pinned_children {
         let rx = img
             .rx_range(child.vaddr, child.len)
             .map_err(|e| PccElfError::new(e.code, e.message))?;
-        let expected_child_b3 = decode_const_hex_32(child.raw_text_blake3);
-        if rx.range_blake3() != expected_child_b3 {
+        let expected_b3 = decode_const_hex_32(child.raw_text_blake3);
+        if rx.range_blake3() != expected_b3 {
             return Err(PccElfError::new(
                 E_LOADER_RANGE_BLAKE3_MISMATCH,
                 format!(
-                    "profile `{}` pinned child `{}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile `{}`",
+                    "profile `{}` child `{}` [0x{:x}..+0x{:x}) BLAKE3 `{}` disagrees with compiled profile `{}`",
                     profile.as_str(),
                     child.fn_name,
                     rx.vaddr(),
@@ -12495,15 +10654,53 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         child_vaddr_lens.push((child.vaddr, child.len));
         child_rx_ranges.push(rx);
     }
-    let child3_rx = img
-        .rx_range(R5_COMPOSED_NVME_QUEUE_V2_VADDR, cand_len_u64)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-    child_vaddr_lens.push((R5_COMPOSED_NVME_QUEUE_V2_VADDR, cand_len_u64));
-    child_rx_ranges.push(child3_rx);
+    if is_parametric {
+        let cand_len_u64 = linked_len - COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET as u64;
+        let child3_rx = img
+            .rx_range(R5_COMPOSED_NVME_QUEUE_V2_VADDR, cand_len_u64)
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+        child_vaddr_lens.push((R5_COMPOSED_NVME_QUEUE_V2_VADDR, cand_len_u64));
+        child_rx_ranges.push(child3_rx);
+    }
 
     let linked_slice = img
         .rx_slice(&root_linked_rx)
         .map_err(|e| PccElfError::new(e.code, e.message))?;
+    if !is_parametric {
+        let mut covered_in_root = vec![false; linked_slice.len()];
+        for b in &mut covered_in_root[..R5_COMPOSED_ROOT_CALLER_LEN as usize] {
+            *b = true;
+        }
+        for child in &R5_COMPOSED_CHILDREN {
+            let start = child.offset_in_root;
+            let end = start + child.len as usize;
+            for b in &mut covered_in_root[start..end] {
+                *b = true;
+            }
+        }
+        let mut pad_count = 0u64;
+        for (off, (&byte, &is_body)) in linked_slice.iter().zip(covered_in_root.iter()).enumerate() {
+            if !is_body {
+                if byte != 0xCC {
+                    return Err(PccElfError::new(
+                        E_LOADER_RANGE_BLAKE3_MISMATCH,
+                        format!(
+                            "non-0xCC inter-function gap byte 0x{byte:02x} at root offset +{off}"
+                        ),
+                    ));
+                }
+                pad_count += 1;
+            }
+        }
+        if pad_count != R5_COMPOSED_ROOT_PADDING_BYTES {
+            return Err(PccElfError::new(
+                E_LOADER_RANGE_BLAKE3_MISMATCH,
+                format!(
+                    "root padding bytes ({pad_count}) disagrees with expected ({R5_COMPOSED_ROOT_PADDING_BYTES})"
+                ),
+            ));
+        }
+    }
 
     // Compute exact non-padding RX coverage (`caller_body ∪ 4 child bodies`).
     let mut non_padding_ranges = Vec::with_capacity(5);
@@ -12513,7 +10710,7 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         .compute_rx_coverage(&non_padding_ranges)
         .map_err(|e| PccElfError::new(e.code, e.message))?;
 
-    // Witness 2: Hardened composed NVMe hardware-bridge audit on the SAME `img` & intervals!
+    // Witness 2: Hardened composed NVMe hardware-bridge audit on the SAME immutable `img`!
     let bridge_spec = build_consumer_composed_nvme_bridge_spec(
         *entry_vaddr,
         linked_len,
@@ -12534,30 +10731,40 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         ));
     }
 
-    // Witness 5: Dual-gate monotonic RX ratchet (`<= 8,192 B` ceiling AND strictly `< 58,007 B`
-    // predecessor authenticated explicitly for `"r5-hw-authorized-nvme-submit"`).
+    // Witness 5: Dual-gate monotonic RX ratchet on the SAME generation!
     let (predecessor, ratchet_policy) = match ratchet_override {
         Some(ov) => (ov.predecessor, ov.policy),
         None => {
-            let pred = compiled_r5_hw_parametric_predecessor_baseline();
-            let expected_pred_b3 =
-                decode_const_hex_32(R5_HW_PARAMETRIC_PREDECESSOR_BASELINE_BLAKE3);
+            let (pred, expected_pred_hex) = if is_parametric {
+                (
+                    compiled_r5_hw_parametric_predecessor_baseline(),
+                    R5_HW_PARAMETRIC_PREDECESSOR_BASELINE_BLAKE3,
+                )
+            } else {
+                (
+                    compiled_r5_hw_predecessor_baseline(),
+                    R5_HW_PREDECESSOR_BASELINE_BLAKE3,
+                )
+            };
+            let expected_pred_b3 = decode_const_hex_32(expected_pred_hex);
             if pred.baseline_blake3 != expected_pred_b3 {
                 return Err(PccElfError::new(
                     crate::bridge_audit::E_RATCHET_UNAUTHENTICATED_PREDECESSOR,
                     format!(
-                        "compiled parametric predecessor baseline digest `{}` disagrees with pinned `{R5_HW_PARAMETRIC_PREDECESSOR_BASELINE_BLAKE3}`",
+                        "compiled predecessor baseline digest `{}` disagrees with pinned `{expected_pred_hex}`",
                         bytes_to_hex(&pred.baseline_blake3)
                     ),
                 ));
             }
-            let pol = RatchetPolicy {
-                profile_id: profile.as_str().to_string(),
-                frozen_ceiling: spec.max_unverified_rx_bytes,
-                require_strict_reduction: true,
-                expected_predecessor_baseline_blake3: expected_pred_b3,
-            };
-            (pred, pol)
+            (
+                pred,
+                RatchetPolicy {
+                    profile_id: profile.as_str().to_string(),
+                    frozen_ceiling: spec.max_unverified_rx_bytes,
+                    require_strict_reduction: true,
+                    expected_predecessor_baseline_blake3: expected_pred_b3,
+                },
+            )
         }
     };
     let ratchet_verdict =
@@ -12574,21 +10781,31 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         ));
     }
 
-    // Detached human approval record over the untouched frozen dossier (`c2ab0f53...` / `6a36014a...`)
-    // + single-snapshot candidate SSA parsing + reconstructed root AST + OS role check!
     let root_ssa_file = ssa_path
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_R5_COMPOSED_ROOT_SSA_PATH));
-    let approval_path = match approval_path_override {
-        Some(p) => p.to_path_buf(),
-        None => resolve_step2_dossier_approval_path(proof_dir, &root_ssa_file),
-    };
+    let approval_path = approval_path_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_step2_dossier_approval_path(proof_dir, &root_ssa_file));
     let dossier_approval =
         VerifiedDossierApproval::verify_step2_composed_nvme_approval_path(&approval_path)
             .map_err(|e| PccElfError::new(e.code, e.message))?;
     let dossier_approval_blake3_hex = bytes_to_hex(&dossier_approval.approval_blake3());
     let role_bundle =
-        load_and_check_r5_composed_parametric_ssa_and_roles(&root_ssa_file, cand_nvme_ssa_file)?;
+        load_and_check_r5_composed_ssa_and_roles_unified(&root_ssa_file, cand_nvme_ssa_file)?;
+    if let Some((expected_root_ssa_blake3, _)) = fixed_root_pins {
+        let expected_root_ssa_hex = bytes_to_hex(&expected_root_ssa_blake3);
+        if role_bundle.root_prog.ssa_blake3() != expected_root_ssa_hex {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_HASH_MISMATCH",
+                format!(
+                    "composed root SSA `{}` canonical_ssa_blake3 `{}` disagrees with compiled profile `{expected_root_ssa_hex}`",
+                    root_ssa_file.display(),
+                    role_bundle.root_prog.ssa_blake3()
+                ),
+            ));
+        }
+    }
 
     let child_stacks: [usize; 4] = [
         R5_COMPOSED_CHILDREN[0].static_stack_bytes,
@@ -12664,7 +10881,7 @@ fn run_verify_composed_nvme_parametric_profile_inner(
             covered_rx_bytes: rx_coverage.admitted_rx_union_bytes,
             unverified_rx_bytes: rx_coverage.unverified_rx_bytes,
             max_unverified_rx_bytes: spec.max_unverified_rx_bytes,
-            trailing_0xcc_padding_bytes: Some(trailing_0xcc_padding_bytes),
+            trailing_0xcc_padding_bytes: trailing_0xcc_opt,
             entries: vec![entry_summary],
             dossier_blake3: Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3.to_string()),
             dossier_approval_blake3: Some(dossier_approval_blake3_hex),
@@ -12677,10 +10894,7 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         });
     }
 
-    // Witness 4: Live triple-kernel Lean 4.35 certification (`nanoda_bin` 8 MiB +
-    // `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`) for ALL 4 child leaves
-    // AND the candidate-parametric composed root (`NobleNvmeQueueReflectiveSem`), with fail-closed
-    // v2 `ReleaseReceipt` revalidation on ALL 5!
+    // Witness 4: Live triple-kernel Lean 4.35 certification for ALL 4 child leaves AND composed root!
     let verified_tc = resolve_and_verify_lean_toolchain(lean_bin, trust)?;
     let pinned_tc = match PinnedToolchain::classify(&verified_tc.lean_bin, trust)? {
         CustodyMode::PinnedRelease(tc) => tc,
@@ -12712,24 +10926,26 @@ fn run_verify_composed_nvme_parametric_profile_inner(
     ];
     let cand_import_id_hex = role_bundle.child_import_ids[3].to_hex();
     let empty_bindings = BTreeMap::new();
-    // Place the candidate-parametric composed root FIRST so any crossed ELF/SSA mismatch,
-    // root-caller tamper, safety violation, or `checkNvmeV2QueueContract == false` behavioral
-    // failure rejects immediately before running the 4 per-child triple-kernel certifications!
     let mut obligations: Vec<BoundObligation<'_>> = Vec::with_capacity(5);
-    obligations.push(BoundObligation::for_composed_nvme_auth_parametric(
-        ComposedNvmeAuthParametricObligationInput {
-            cand_root_prog: &role_bundle.root_prog,
-            cand_nvme_prog: &role_bundle.child_progs[3],
-            cand_nvme_import_id_hex: &cand_import_id_hex,
-            fn_name: entry_symbol,
-            linked_root_bytes: linked_slice,
-            pinned_child_bytes: [child_slices[0], child_slices[1], child_slices[2]],
-            cand_nvme_bytes: child_slices[3],
-            cand_nvme_stack_bytes: role_bundle.cand_nvme_stack_bytes,
-            root_peak_stack_bytes: role_bundle.root_peak_stack_bytes,
-            proof_dir: &canonical_proof_dir,
-        },
-    )?);
+    let root_closure = if is_parametric {
+        obligations.push(BoundObligation::for_composed_nvme_auth_parametric(
+            ComposedNvmeAuthParametricObligationInput {
+                cand_root_prog: &role_bundle.root_prog,
+                cand_nvme_prog: &role_bundle.child_progs[3],
+                cand_nvme_import_id_hex: &cand_import_id_hex,
+                fn_name: entry_symbol,
+                linked_root_bytes: linked_slice,
+                pinned_child_bytes: [child_slices[0], child_slices[1], child_slices[2]],
+                cand_nvme_bytes: child_slices[3],
+                cand_nvme_stack_bytes: role_bundle.cand_nvme_stack_bytes,
+                root_peak_stack_bytes: role_bundle.root_peak_stack_bytes,
+                proof_dir: &canonical_proof_dir,
+            },
+        )?);
+        ApprovedSourceClosure::ComposedNvmeAuthParametric
+    } else {
+        ApprovedSourceClosure::ComposedNvmeAuthE2E
+    };
     for idx in 0..4 {
         obligations.push(BoundObligation::for_store_world_ssa(
             StoreWorldSsaObligationInput {
@@ -12747,86 +10963,60 @@ fn run_verify_composed_nvme_parametric_profile_inner(
             },
         )?);
     }
+    if !is_parametric {
+        obligations.push(BoundObligation::for_composed_nvme_auth_e2e(
+            ComposedNvmeAuthE2EObligationInput {
+                parsed: &role_bundle.root_prog,
+                fn_name: entry_symbol,
+                linked_root_bytes: linked_slice,
+                child_bytes: child_slices,
+                static_stack_bound_bytes: R5_COMPOSED_ROOT_STATIC_STACK_BOUND_BYTES,
+                proof_dir: &canonical_proof_dir,
+            },
+        )?);
+    }
 
     let mut evidences = checker.certify_batch_sharing_cold_base(
-        ApprovedSourceClosure::ComposedNvmeAuthParametric,
+        root_closure,
         &canonical_proof_dir,
         obligations,
     )?;
     if evidences.len() != 5 {
         return Err(PccElfError::new(
             "E_RELEASE_GATE_FAILED",
-            format!(
-                "expected 5 certified evidences (parametric composed root + 4 children), got {}",
-                evidences.len()
-            ),
+            format!("expected 5 certified evidences (composed root + 4 children), got {}", evidences.len()),
         ));
     }
-    let root_evidence = evidences.remove(0);
+    let root_evidence = if is_parametric {
+        evidences.remove(0)
+    } else {
+        evidences.pop().ok_or_else(|| {
+            PccElfError::new("E_RELEASE_GATE_FAILED", "missing composed root evidence")
+        })?
+    };
     let child_evidences = evidences;
 
-    // Mint & independently revalidate v2 `ReleaseReceipt` for ALL 4 children + parametric root.
     let release_policy = ReleasePolicy::pinned_435();
-
     let mut child_v2_receipts: Vec<ReleaseReceipt> = Vec::with_capacity(4);
     for (idx, ev) in child_evidences.iter().enumerate() {
         let v2_rec = ReleaseReceipt::from_evidence(ev);
-        let rec_json = serde_json::to_string(&v2_rec).map_err(|e| {
-            PccElfError::new(
-                "E_RELEASE_RECEIPT_INVALID",
-                format!("failed serializing child[{idx}] v2 ReleaseReceipt: {e}"),
-            )
-        })?;
-        let untrusted: UntrustedReceipt = serde_json::from_str(&rec_json).map_err(|e| {
-            PccElfError::new(
-                "E_RELEASE_RECEIPT_INVALID",
-                format!("failed parsing child[{idx}] v2 ReleaseReceipt: {e}"),
-            )
-        })?;
-        let reval =
-            untrusted.revalidate_against(&release_policy, *ev.artifact_blake3(), *ev.claim_id())?;
-        if reval.subject_kind() != ev.subject().kind_tag()
-            || reval.source_closure_blake3()
-                != ApprovedSourceClosure::StoreWorld.pinned_source_closure_blake3()
-        {
-            return Err(PccElfError::new(
-                "E_RELEASE_RECEIPT_INVALID",
-                format!("child[{idx}] v2 ReleaseReceipt subject/closure mismatch after revalidation"),
-            ));
-        }
+        revalidate_v2_release_receipt_against_policy(
+            &v2_rec,
+            ev,
+            &release_policy,
+            ApprovedSourceClosure::StoreWorld,
+            &format!("child[{idx}]"),
+        )?;
         child_v2_receipts.push(v2_rec);
     }
-
     let root_v2_receipt = ReleaseReceipt::from_evidence(&root_evidence);
-    {
-        let root_rec_json = serde_json::to_string(&root_v2_receipt).map_err(|e| {
-            PccElfError::new(
-                "E_RELEASE_RECEIPT_INVALID",
-                format!("failed serializing parametric root v2 ReleaseReceipt: {e}"),
-            )
-        })?;
-        let untrusted_root: UntrustedReceipt =
-            serde_json::from_str(&root_rec_json).map_err(|e| {
-                PccElfError::new(
-                    "E_RELEASE_RECEIPT_INVALID",
-                    format!("failed parsing parametric root v2 ReleaseReceipt: {e}"),
-                )
-            })?;
-        let reval_root = untrusted_root.revalidate_against(
-            &release_policy,
-            *root_evidence.artifact_blake3(),
-            *root_evidence.claim_id(),
-        )?;
-        if reval_root.subject_kind() != root_evidence.subject().kind_tag()
-            || reval_root.source_closure_blake3()
-                != ApprovedSourceClosure::ComposedNvmeAuthParametric.pinned_source_closure_blake3()
-        {
-            return Err(PccElfError::new(
-                "E_RELEASE_RECEIPT_INVALID",
-                "parametric root v2 ReleaseReceipt subject/closure mismatch after revalidation",
-            ));
-        }
-    }
+    revalidate_v2_release_receipt_against_policy(
+        &root_v2_receipt,
+        &root_evidence,
+        &release_policy,
+        root_closure,
+        "root",
+    )?;
 
     // Witness 3 (Full Live Graph): mint ALL 5 live `NodeReceiptAttestation`s directly from
     // `ReleaseEvidence` + `ReleaseReceipt` with dynamic Child 3 / root stack bounds & lengths!
@@ -13172,10 +11362,6 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         },
     )
     .map_err(|e| PccElfError::new(e.code, e.message))?;
-    let root_admitted = img
-        .admit_entry_parametric(root_entry, &replayed_claim, &root_evidence, linked_len)
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
-
     let contract = ComposedNvmePvhContract {
         profile_name: profile.as_str(),
         expected_boot_entry_vaddr: spec.boot_entry_vaddr,
@@ -13187,7 +11373,10 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         root_entry,
         expected_child_count: 4,
     };
-    let admitted_os =
+    let admitted_os = if is_parametric {
+        let root_admitted = img
+            .admit_entry_parametric(root_entry, &replayed_claim, &root_evidence, linked_len)
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
         AdmittedOsImage::admit_composed_nvme_parametric_pvh(ComposedNvmeParametricAdmissionInput {
             image: &img,
             contract: &contract,
@@ -13198,7 +11387,22 @@ fn run_verify_composed_nvme_parametric_profile_inner(
             bridge_receipt: &bridge_receipt,
             ratchet_verdict: &ratchet_verdict,
         })
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
+        .map_err(|e| PccElfError::new(e.code, e.message))?
+    } else {
+        let root_admitted = img
+            .admit_entry(root_entry, &replayed_claim)
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
+        AdmittedOsImage::admit_composed_nvme_pvh(
+            &img,
+            &contract,
+            boot_audit,
+            root_admitted,
+            &certified_graph,
+            &bridge_receipt,
+            &ratchet_verdict,
+        )
+        .map_err(|e| PccElfError::new(e.code, e.message))?
+    };
 
     let root_v2_receipt_json = serde_json::to_value(&root_v2_receipt).map_err(|e| {
         PccElfError::new(
@@ -13248,7 +11452,7 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         covered_rx_bytes: admitted_os.admitted_rx_union_bytes(),
         unverified_rx_bytes: admitted_os.unverified_rx_bytes(),
         max_unverified_rx_bytes: admitted_os.max_unverified_rx_bytes(),
-        trailing_0xcc_padding_bytes: Some(trailing_0xcc_padding_bytes),
+        trailing_0xcc_padding_bytes: trailing_0xcc_opt,
         entries: vec![root_entry_summary],
         dossier_blake3: Some(R5_COMPOSED_FROZEN_DOSSIER_BLAKE3.to_string()),
         dossier_approval_blake3: Some(
@@ -13265,6 +11469,99 @@ fn run_verify_composed_nvme_parametric_profile_inner(
         hardware_assumptions: Some(hw_assumptions),
     })
 }
+
+/// Authenticated `--r5-hw` (`58,007 B` unverified RX) predecessor baseline for Step 3 parametric
+/// profile `ReleaseProfile::R5HwAuthorizedNvmeSubmit` (`"r5-hw-authorized-nvme-submit"`).
+pub fn compiled_r5_hw_parametric_predecessor_baseline() -> PredecessorBaseline {
+    compiled_r5_hw_predecessor_baseline_for_profile(ReleaseProfile::R5HwAuthorizedNvmeSubmit)
+}
+
+/// Zero-hint trailing-`0xCC` extraction of Child 3 from the immutable `16,384 B` kernel RX window
+/// (`[0x0020_1000..0x0020_5000)`), verifying exact `0xCC` padding across ALL 4 inter-function gaps
+/// (`2966..2976`, `3545..3552`, `6279..6288`, `10360..10368`) AND trailing `[10368+cand_len..16384)`.
+pub(crate) fn extract_parametric_child3_len_zero_hint(
+    kernel_window: &[u8],
+) -> Result<usize, PccElfError> {
+    if kernel_window.len() != R5_COMPOSED_KERNEL_RX_WINDOW_BYTES as usize {
+        return Err(PccElfError::new(
+            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
+            format!(
+                "kernel RX window len {} != expected {}",
+                kernel_window.len(),
+                R5_COMPOSED_KERNEL_RX_WINDOW_BYTES
+            ),
+        ));
+    }
+
+    // 1. Verify ALL 4 inter-function gaps are strictly `0xCC` (`34 B` total).
+    const INTER_GAPS: [(usize, usize); 4] = [
+        (2_966, 2_976),
+        (3_545, 3_552),
+        (6_279, 6_288),
+        (10_360, 10_368),
+    ];
+    for (start, end) in INTER_GAPS {
+        for (rel, &byte) in kernel_window[start..end].iter().enumerate() {
+            if byte != 0xCC {
+                return Err(PccElfError::new(
+                    E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
+                    format!(
+                        "non-0xCC inter-function gap byte 0x{byte:02x} at root offset +{}",
+                        start + rel
+                    ),
+                ));
+            }
+        }
+    }
+
+    // 2. Strip trailing `0xCC` bytes from `[10368..16384)` to recover exact `cand_len`.
+    let child3_slot = &kernel_window[COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET..];
+    let Some(last_non_cc) = child3_slot.iter().rposition(|&b| b != 0xCC) else {
+        return Err(PccElfError::new(
+            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
+            "Child 3 slot [0x00203880..0x00205000) is entirely 0xCC padding (empty candidate)",
+        ));
+    };
+    let cand_len = last_non_cc + 1;
+    if cand_len == 0 || cand_len > COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES {
+        return Err(PccElfError::new(
+            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
+            format!(
+                "extracted Child 3 length {cand_len} B outside allowed range 1..={} B",
+                COMPOSED_NVME_PARAMETRIC_CHILD3_MAX_CODE_BYTES
+            ),
+        ));
+    }
+    if child3_slot[0] == 0xCC {
+        return Err(PccElfError::new(
+            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
+            "Child 3 entry at offset +10368 (0x00203880) starts with 0xCC padding (wrong Child 3 offset)",
+        ));
+    }
+    if child3_slot[cand_len - 1] != 0xC3 {
+        return Err(PccElfError::new(
+            E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
+            format!(
+                "extracted Child 3 last byte is 0x{:02x}, required 0xC3 (ret)",
+                child3_slot[cand_len - 1]
+            ),
+        ));
+    }
+    for (rel, &byte) in child3_slot[cand_len..].iter().enumerate() {
+        if byte != 0xCC {
+            return Err(PccElfError::new(
+                E_PROFILE_PARAMETRIC_LAYOUT_INVALID,
+                format!(
+                    "non-0xCC trailing byte 0x{byte:02x} at root offset +{}",
+                    COMPOSED_NVME_PARAMETRIC_CHILD3_OFFSET + cand_len + rel
+                ),
+            ));
+        }
+    }
+    Ok(cand_len)
+}
+
+
 
 #[cfg(test)]
 pub(crate) use tests::{

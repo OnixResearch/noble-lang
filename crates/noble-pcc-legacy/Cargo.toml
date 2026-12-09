@@ -1,0 +1,25 @@
+[package]
+name = "noble-pcc-legacy"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Legacy pre-StoreWorld PCC verifiers (scalar/mem BTV, Alive2 refinement store, FFI ELF cert verifier) extracted out of the core noble-pcc TCB."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_pcc_legacy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-pcc-legacy"
+path = "src/main.rs"
+
+[dependencies]
+noble-pcc = { path = "../noble-pcc" }
+noble-pcc-core = { path = "../noble-pcc-core" }
+noble-ssa = { path = "../noble-ssa" }
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

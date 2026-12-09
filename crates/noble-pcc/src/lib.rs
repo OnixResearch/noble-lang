@@ -26,7 +26,6 @@ pub mod pcc_store_world_regalloc;
 pub mod pqc_lms;
 pub mod refinement_store;
 pub mod release;
-pub mod verify_elf;
 
 #[cfg(test)]
 mod tcb_boundary_tests {
@@ -42,6 +41,10 @@ mod tcb_boundary_tests {
         assert!(
             !manifest.contains("noble-research") && !manifest.contains("noble_research"),
             "TCB VIOLATION: crates/noble-pcc/Cargo.toml MUST NEVER depend on noble-research!"
+        );
+        assert!(
+            !manifest.contains("noble-pcc-legacy") && !manifest.contains("noble_pcc_legacy"),
+            "TCB VIOLATION: crates/noble-pcc/Cargo.toml MUST NEVER depend on noble-pcc-legacy!"
         );
         // Also verify only allowed crate dependencies appear under [dependencies]
         let deps_section = manifest
