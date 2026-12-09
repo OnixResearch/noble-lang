@@ -1,0 +1,48 @@
+= Noble Wave 5 Receipts — Wave 4 Audit (`0 P0, 0 P1, 5 P2 -> 0 Open`), Phase 4 TCB Slimming (`69,818 -> 43,469` Prod LOC / `-61.25%` Cumulative), Full NIST FIPS 202 Keccak-f[1600]/SHA3/SHAKE256 `14,509 B` Machine-Byte Proof & `100.0%` Zero-Z3 Vermilion Verification Across All 3 Production `noble-pcc-core` TCB Modules (`680/680`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave5, audit, option-b, tcb-slimming, keccak-f1600, fips202, sha3, shake256, cnsa2, vermilion, zero-z3, receipts
+:updated: 2026-12-09
+
+== 1. Wave 5 Summary (5 Disjoint Tracks, Zero P0s / Zero P1s Found, Zero Formal-Proof Bypasses)
+
+Wave 5 achieved four major milestones in parallel: (1) a read-only adversarial audit of Wave 4 found **`0 P0, 0 P1`**, and `5 P2` defense-in-depth items — closing **100% (`5/5 -> 0 open`)** in the same wave; (2) Phase 4 TCB slimming shrank trusted `crates/noble-pcc/src/` by **`-26,349` prod LOC (`69,818 -> 43,469`, `-37.74%` in Wave 5 / `-61.25%` cumulative from Wave 1's `112,171`)**; (3) full NIST FIPS 202 **Keccak-f[1600] + SHA3-384 + SHA3-512 + SHAKE256** (`14,509 B` verbatim x86-64 binary) was formally proved under triple-kernel + live public `certify_option_b` façade replay, completing the entire CNSA 2.0 cryptographic foundation alongside ChaCha20 (`4,226 B`), ML-KEM-1024 (`7,171 B`), and ML-DSA-87 (`6,390 B`); and (4) upstream `brittonr/vermilion` (`fe61e28`) reached **`100.0%` zero-Z3 `#vrml_audit` verification (`680/680` obligations, `57/57` functions, `0` failed, `0` refused)** across **ALL 3 production `noble-pcc-core` TCB modules (`extent_math` + `interval_math` + `elf64_loader`)** while lifting 9-module `--all-modules` coverage by `+367` obligations to `1,377/2,738` (`92.7%` across all 8 compiling modules).
+
+[cols="1,2,3", options="header"]
+|===
+| Track | Commits & Scope | Verified Results
+
+| **Track 1 (`w5-audit-wave4`)**
+| Read-only adversarial audit of Wave 4 (`47e6d822..a754f85b` + `brittonr/vermilion` `9d615c0c..f95fe41`)
+| **`0 P0, 0 P1, 5 P2`** (monotonic convergence across 4 consecutive audits: Wave 1 `3 P0 / 4 P1` -> Wave 2 `1 P0 / 2 P1` -> Wave 3 `0 P0 / 3 P1` -> Wave 4 **`0 P0 / 0 P1`**): `P2-1` unbounded recursion in `safe_remove_private_tree` & predictable dir create; `P2-2` `swStepBound` unbound in `mldsa87_option_b_proof.rs`; `P2-3` 16 missing root prelude instances/types + 4-def parity in `option_b_facade.rs`; `P2-4` `Copy32` `dst_disp + span` `i32` overflow in `store_world_superopt.rs`; `P2-5` multi-goal `setGoals` traps in Vermilion `Obligations.lean`. Verified Option B façade, Phase 3 slimming, ML-KEM P1-3 bindings, ML-DSA-87 6,390 B proof, and Vermilion soundness clean.
+
+| **Track 3 (`w5-tcb-phase4-sub50k`)**
+| `25456b70` (`crates/noble-pcc/src/**`, `crates/noble-pcc-legacy/**`, `crates/noble-pcc/tests/option_b_facade.rs`, `scripts/check-tcb-hygiene.sh`)
+| Shrank trusted `crates/noble-pcc/src/` from **`69,818 -> 43,469` prod LOC (`-26,349` / `-37.74%` in Wave 5; `-68,702` / `-61.25%` cumulative from Wave 1's `112,171`)** (`total_loc` `103,571 -> 71,861`) by moving legacy CLI/runner/StoreWorld/regalloc orchestration into `crates/noble-pcc-legacy/` and deeply deduplicating `bridge_audit.rs` (`10,891 -> 5,072`), `pcc_elf.rs` (`5,646 -> 2,502`), `linkset.rs` (`5,667 -> 3,048`), `pcc_report.rs` (`4,382 -> 2,882`), and `release/*` with zero weakened checks, zero `#[allow(...)]`, and zero `..` wildcards. Closed **`P2-1`** (non-recursive BLAKE3-nonce dir create + iterative heap-worklist `safe_remove_private_tree` with depth cap `256`) and **`P2-3`** (16 missing prelude root instances/types + full 4-def `chacha20_binding` live-verified PASS). Tightened `PCC_LOC_CEILING=43469`.
+
+| **Track 5 (`w5-p2-closures`)**
+| `55059ee8` (`crates/noble-pcc/tests/mldsa87_option_b_proof.rs`, `crates/noble-lower/src/store_world_superopt.rs`)
+| Closed **`P2-2`** by conjoining exact universal `swStepBound` equality into `optb_mlDsa87NttProg_equiv` via pure definitional `optb_stepList_flat` (live ML-DSA-87 Option B triple-kernel PASS: `nanoda_bin=4,797` @ 8 MiB, `con-ron=4,335`, `leanchecker-paranoid=PASS`). Closed **`P2-4`** via checked `count.checked_mul(4).and_then(\|span\| disp_u64.checked_add(span))` + `i32::try_from` + `E_SUPEROPT_DISP_OVERFLOW` guard and regression test `p2_4_copy32_rejects_disp_plus_span_i32_overflow` (`7/7` `store_world_superopt` tests PASS).
+
+| **Track 2 (`w5-keccak-byte-proof`)**
+| `a2b53f98` (`verification/gpu-lower/proofs/NobleKeccakF1600FullByteProof.lean`, `crates/noble-pcc/tests/keccak_f1600_option_b_proof.rs`)
+| Proved **all 4 NIST FIPS 202 operations (`op=1` raw Keccak-f[1600], `op=2` SHA3-384, `op=3` SHA3-512, `op=4` SHAKE256) + invalid-length `-1` + unknown-op `-44` zero-mutation + 5 exact NIST FIPS 202 KAT vectors** (empty SHA3-384, empty SHA3-512, empty SHAKE256-32, `"abc"` SHA3-512, zero-state perm) directly on the **verbatim `14,509 B` x86-64 binary** (`artifact_blake3=23c1525c549b0e39b4d95afa3dabc95049796e0708b11396055ff2a0d112f3a7`, alpha-normalized `ssa_blake3=6c0404f02969ef520ef3e4a46057e2b787b4e0c40b4604122f1ab2fbaaf32096`). Pure Lean 4.35 (6,353 lines, 23 exported theorems, 14 `#noble_nonvacuous_check`s, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`, `0 sorryAx`/`native_decide`/`bv_decide`): **`nanoda_bin` 8 MiB `5,874` decls PASS**, **`con-ron --verified --jobs=1` `5,409` decls PASS**, **`leanchecker-paranoid --fresh --from-export` PASS**. Live public **`certify_option_b`** façade test with full P1-3+P2-2 consumer bindings + `UntrustedReceipt::revalidate_against` round-trip + 4 live negative controls **PASS** (`con_ron_decls=4,375`, `nanoda_stack=8,388,608 B`).
+
+| **Track 4 (`w5-vermilion-all-core`)**
+| Upstream `brittonr/vermilion` `fe61e28` (0 edits to `crates/noble-pcc-core/src/*.rs` or `noble-lang`)
+| Pure Rising-Tide upstream fixes in `brittonr/vermilion` (`lower.rs` return-ite, `Render.lean` rec-hyp unfold, `Obligations.lean` MetaM omega/Seq + **`P2-5`** multi-goal `origGoals` restore, `Prelude.lean` computable `Decidable inUnsignedRange/inSignedRange`, `Print.lean` `needsClassical` `lhs` recursion; `c285..c310` **`26/26` `100%` differential parity PASS**, `0` false acceptances): **`extent_math` `135/135` (`100.0%`), `interval_math` `307/307` (`100.0%`, `0` `Evidence.lean`), `elf64_loader` `238/238` (`100.0%`) -> `680/680` (`100.0%`, `57/57` functions `#vrml_audit`-clean, `fully_verified_lean4_zero_z3`, `all_target_modules_fully_verified: true`, ZERO Z3)**. Across all 9 modules (`--all-modules`): `1,010/2,739 -> 1,377/2,738` (`+367` obs; `1,377/1,486 = 92.7%` across 8 compiling modules: `sip_loader` `147/159`, `cap_arena` `236/268`, `mesh_proto` `113/134`, `linear_ring` `116/138`, `ca_fs` `85/107`, `0` refused). Verus gate remains **`400 verified, 0 errors`, `64/64` obligations PASS**.
+|===
+
+== 2. Full Workspace Verification Receipts (Wave 5 Head)
+
+* **Workspace Rust Tests (`cargo test --locked --workspace`):** **100% PASS** across all 7 workspace crates (`noble-embed`, `noble-lower`, `noble-pcc`, `noble-pcc-core`, `noble-pcc-legacy`, `noble-research`, `noble-ssa`).
+* **Workspace Clippy (`cargo clippy --locked --workspace --all-targets -- -D warnings`):** **PASS (`0` warnings)**.
+* **TCB Dependency Graph (`cargo tree -p noble-pcc --depth 2`):** Strictly `{blake3, noble-pcc-core, noble-ssa, serde, serde_json}` — zero dependency on `noble-lower`, `noble-research`, or `noble-pcc-legacy`.
+* **TCB Hygiene (`./scripts/check-tcb-hygiene.sh`):** **10/10 PASS** (`0` `.olean` files, `AGENTS.md` `13,743 <= 22,000` bytes, `prod_loc=43469 <= ceiling=43469`, `total_loc=71861` across 23 files).
+* **Verus + Vermilion Core:** `./scripts/verify-verus.sh` PASS (**`400 verified, 0 errors`, `64/64` obligations**); `./scripts/verify-vermilion-core.sh` PASS (**`fully_verified_lean4_zero_z3`**, `all_target_modules_fully_verified: true`, **`680/680` `100.0%`**, `57/57` functions `#vrml_audit`-clean, `z3_used_for_lean_verified_obligations=false`).
+* **Release Claims Gate:** `bun scripts/verify-release-claims.mjs --check-only`: **PASS**.
+
+== 3. Honest Remaining Boundaries & Upstream Friction Audit
+
+* **Vermilion `pvh_pt_audit` & Remaining 6 OS Modules (`1,377/2,738` total, `680/680` = `100.0%` on 3 production TCB modules):** All 3 production `noble-pcc` TCB modules (`extent_math`, `interval_math`, `elf64_loader`) are now **100.0% zero-Z3 verified in Lean 4**. Across the 6 OS/PVH modules in `noble-pcc-core`, `sip_loader` (`92.5%`), `cap_arena` (`88.1%`), `mesh_proto` (`84.3%`), `linear_ring` (`84.1%`), and `ca_fs` (`79.4%`) total `697/806` (`86.5%`), while `pvh_pt_audit` (`0/1,252`) is blocked by `Specs.lean` `spec_parse_pt_note_stream` `decreasing_by` because `elf : Seq Int` erases `u8` element nonnegativity from `paramRanges` (queued for Wave 6). Pinned Verus (`400/400`) remains mandatory in CI until all 9 modules clear `#vrml_audit`.
+* **Upstream Friction:** `brittonr/vermilion`: `lower.rs` return-ite, `Render.lean` rec-hyp unfold, `Obligations.lean` MetaM omega/Seq/P2-5, `Prelude.lean` computable `Decidable inUnsignedRange/inSignedRange`, `Print.lean` `needsClassical` `lhs` recursion -> fixed upstream in `brittonr/vermilion` `fe61e28` (with `c301..c310` differential parity tests); remaining `pvh_pt_audit` `Seq<u8>` `paramRanges` termination gap queued for Wave 6.
