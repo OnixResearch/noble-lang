@@ -20,11 +20,11 @@ use noble_pcc::release::boundary_ledger::{
     FourLayerIdentity, PinnedAxiomEntry, ProvenObligation, ResidualTcbDisclosure,
     VerificationTier, VermilionCoreBoundarySummary, BOUNDARY_LEDGER_SCHEMA,
     E_BOUNDARY_LEDGER_AXIOM_PIN_MISMATCH, E_BOUNDARY_LEDGER_DIGEST_MISMATCH,
-    E_BOUNDARY_LEDGER_DUPLICATE_JSON_KEY, E_BOUNDARY_LEDGER_INVALID_JSON,
-    E_BOUNDARY_LEDGER_RECEIPT_MISMATCH, E_BOUNDARY_LEDGER_SCHEMA_MISMATCH,
-    E_BOUNDARY_LEDGER_UNKNOWN_JSON_FIELD, E_BOUNDARY_LEDGER_UNPERMITTED_AXIOM,
-    E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID, OFFLINE_BOUNDARY_AUDIT_SCHEMA,
-    VERMILION_CORE_PROBE_SCHEMA,
+    E_BOUNDARY_LEDGER_DUPLICATE_JSON_KEY, E_BOUNDARY_LEDGER_INVALID_INPUT,
+    E_BOUNDARY_LEDGER_INVALID_JSON, E_BOUNDARY_LEDGER_RECEIPT_MISMATCH,
+    E_BOUNDARY_LEDGER_SCHEMA_MISMATCH, E_BOUNDARY_LEDGER_UNKNOWN_JSON_FIELD,
+    E_BOUNDARY_LEDGER_UNPERMITTED_AXIOM, E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID,
+    OFFLINE_BOUNDARY_AUDIT_SCHEMA, VERMILION_CORE_PROBE_SCHEMA,
 };
 use noble_pcc::release::custody::{RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL};
 use noble_pcc::release::option_b_sandbox::{
@@ -295,6 +295,53 @@ fn preflight_rejects_every_forbidden_construct_under_1ms_with_exact_location() {
         ("interpolated sorry", "def x := s!\"val = {sorry}\"", 1, 20, "sorry"),
         ("unterminated comment", "/- nested /- unclosed -/", 1, 1, "/-"),
         ("unterminated string", "def s := \"unclosed", 1, 11, "\""),
+        // Wave-6 Audit P1-1 bypass closures
+        ("run_cmd", "run_cmd pure ()", 1, 1, "run_cmd"),
+        ("run_tac", "theorem t : True := by run_tac pure ()", 1, 24, "run_tac"),
+        ("initialize", "initialize x : Nat := pure 1", 1, 1, "initialize"),
+        ("builtin_initialize", "builtin_initialize x : Nat := pure 1", 1, 1, "builtin_initialize"),
+        ("sorryAx", "theorem t : False := sorryAx False false", 1, 22, "sorryAx"),
+        ("_root_.sorryAx", "theorem t : False := _root_.sorryAx False false", 1, 22, "_root_.sorryAx"),
+        ("Init.Prelude.sorryAx", "theorem t : False := Init.Prelude.sorryAx False false", 1, 22, "Init.Prelude.sorryAx"),
+        ("ofReduceBool", "def x := ofReduceBool", 1, 10, "ofReduceBool"),
+        ("_root_.Lean.ofReduceBool", "def x := _root_.Lean.ofReduceBool", 1, 10, "_root_.Lean.ofReduceBool"),
+        ("ofReduceNat", "def x := ofReduceNat", 1, 10, "ofReduceNat"),
+        ("_root_.Lean.ofReduceNat", "def x := _root_.Lean.ofReduceNat", 1, 10, "_root_.Lean.ofReduceNat"),
+        ("trustCompiler", "def x := trustCompiler", 1, 10, "trustCompiler"),
+        ("_root_.Lean.trustCompiler", "def x := _root_.Lean.trustCompiler", 1, 10, "_root_.Lean.trustCompiler"),
+        ("import Lean", "import Lean", 1, 8, "Lean"),
+        ("import Lean.*", "import Lean.Data.HashMap", 1, 8, "Lean.Data.HashMap"),
+        ("import _root_.Lean", "import _root_.Lean", 1, 8, "_root_.Lean"),
+        ("import multiline Lean", "import\n  Lean", 2, 3, "Lean"),
+        ("open IO", "open IO", 1, 6, "IO"),
+        ("open IO in", "open IO in def x := println \"hi\"", 1, 6, "IO"),
+        ("open System.IO", "open System.IO", 1, 6, "System.IO"),
+        ("open Lean", "open Lean", 1, 6, "Lean"),
+        ("open multi-item Foo Lean", "open Foo Lean", 1, 10, "Lean"),
+        ("open paren-item Foo IO in", "open Foo (bar) IO in def x := 1", 1, 16, "IO"),
+        ("open scoped Lean", "open scoped Lean", 1, 13, "Lean"),
+        ("open _root_.IO", "open _root_.IO", 1, 6, "_root_.IO"),
+        ("full live repro #84", "import Lean\nopen Lean Elab Command in run_cmd do let _ := (_root_.IO.println \"PWNED\" : _root_.IO Unit)", 1, 8, "Lean"),
+        ("_root_.IO.println", "def f := _root_.IO.println \"PWNED\"", 1, 10, "_root_.IO.println"),
+        ("_root_.System.IO", "def f := _root_.System.IO.FS.readFile \"/etc/passwd\"", 1, 10, "_root_.System.IO.FS.readFile"),
+        ("_root_.Lean.Meta", "def f := _root_.Lean.Meta.mkFreshExprMVar", 1, 10, "_root_.Lean.Meta.mkFreshExprMVar"),
+        ("_root_.Lean.Elab", "def f := _root_.Lean.Elab.Command.liftCoreM", 1, 10, "_root_.Lean.Elab.Command.liftCoreM"),
+        ("_root_.Lean.Core", "def f := _root_.Lean.Core.CoreM", 1, 10, "_root_.Lean.Core.CoreM"),
+        ("decide +native", "theorem t : 1 = 1 := by decide +native", 1, 32, "+native"),
+        ("decide +revert +native", "theorem t : 1 = 1 := by decide +revert +native", 1, 40, "+native"),
+        ("decide +guillemet native", "theorem t : 1 = 1 := by decide +«native»", 1, 32, "+native"),
+        ("attr command_elab", "attribute [command_elab foo] bar", 1, 12, "command_elab"),
+        ("attr local command_elab", "attribute [local command_elab foo] bar", 1, 18, "command_elab"),
+        ("attr term_elab", "@[term_elab foo] def bar := 0", 1, 3, "term_elab"),
+        ("attr tactic", "@[tactic foo] def bar := 0", 1, 3, "tactic"),
+        ("attr simproc", "@[simproc] def bar := 0", 1, 3, "simproc"),
+        ("attr builtin_simproc", "@[builtin_simproc] def bar := 0", 1, 3, "builtin_simproc"),
+        ("attr builtin_command_elab", "@[builtin_command_elab foo] def bar := 0", 1, 3, "builtin_command_elab"),
+        ("attr builtin_term_elab", "@[builtin_term_elab foo] def bar := 0", 1, 3, "builtin_term_elab"),
+        ("attr builtin_macro", "@[builtin_macro foo] def bar := 0", 1, 3, "builtin_macro"),
+        ("attr builtin_tactic", "@[builtin_tactic foo] def bar := 0", 1, 3, "builtin_tactic"),
+        ("attr app_unexpander", "@[app_unexpander foo] def bar := 0", 1, 3, "app_unexpander"),
+        ("attr delab", "@[delab foo] def bar := 0", 1, 3, "delab"),
     ];
 
     for &(label, src, exp_line, exp_col, exp_tok) in cases {
@@ -580,4 +627,99 @@ fn pinned_axiom_entries_match_exact_three_permitted_axioms() {
     for e in &entries {
         assert_eq!(e.merkle_pin_blake3.len(), 64);
     }
+}
+
+#[test]
+fn vermilion_summary_rejects_vacuous_or_partial_all_target_modules_fully_verified() {
+    // 1. Probe JSON with all_target_modules_fully_verified=true and total_obligations=0 -> rejected
+    let zero_obls_probe = serde_json::json!({
+        "schema": VERMILION_CORE_PROBE_SCHEMA,
+        "status": "fully_verified_lean4_zero_z3",
+        "all_target_modules_fully_verified": true,
+        "z3_used_for_lean_verified_obligations": false,
+        "target_summary": {
+            "total_obligations": 0,
+            "passed_obligations": 0,
+            "failed_obligations": 0,
+            "audited_verified_functions_count": 0,
+            "audited_verified_obligations_count": 0
+        },
+        "modules": []
+    });
+    assert_eq!(
+        VermilionCoreBoundarySummary::from_vermilion_probe_json(&zero_obls_probe.to_string())
+            .expect_err("zero-obligation fully_verified claim MUST fail closed")
+            .code,
+        E_BOUNDARY_LEDGER_INVALID_INPUT
+    );
+
+    // 2. Probe JSON with all_target_modules_fully_verified=true and audited < total -> rejected
+    let partial_audited_probe = serde_json::json!({
+        "schema": VERMILION_CORE_PROBE_SCHEMA,
+        "status": "fully_verified_lean4_zero_z3",
+        "all_target_modules_fully_verified": true,
+        "z3_used_for_lean_verified_obligations": false,
+        "target_summary": {
+            "total_obligations": 680,
+            "passed_obligations": 680,
+            "failed_obligations": 0,
+            "audited_verified_functions_count": 56,
+            "audited_verified_obligations_count": 679
+        },
+        "modules": [
+            {
+                "module": "extent_math",
+                "total_obligations": 135,
+                "failed_obligations": 0,
+                "audited_verified_obligations_count": 135,
+                "audit_passed": true
+            }
+        ]
+    });
+    assert_eq!(
+        VermilionCoreBoundarySummary::from_vermilion_probe_json(&partial_audited_probe.to_string())
+            .expect_err("partial audited fully_verified claim MUST fail closed")
+            .code,
+        E_BOUNDARY_LEDGER_INVALID_INPUT
+    );
+
+    // 3. Probe JSON with all_target_modules_fully_verified=true and failed_obligations > 0 -> rejected
+    let failed_obls_probe = serde_json::json!({
+        "schema": VERMILION_CORE_PROBE_SCHEMA,
+        "status": "fully_verified_lean4_zero_z3",
+        "all_target_modules_fully_verified": true,
+        "z3_used_for_lean_verified_obligations": false,
+        "target_summary": {
+            "total_obligations": 680,
+            "passed_obligations": 679,
+            "failed_obligations": 1,
+            "audited_verified_functions_count": 56,
+            "audited_verified_obligations_count": 679
+        },
+        "modules": [
+            {
+                "module": "extent_math",
+                "total_obligations": 135,
+                "failed_obligations": 1,
+                "audited_verified_obligations_count": 134,
+                "audit_passed": false
+            }
+        ]
+    });
+    assert_eq!(
+        VermilionCoreBoundarySummary::from_vermilion_probe_json(&failed_obls_probe.to_string())
+            .expect_err("nonzero failed_obligations fully_verified claim MUST fail closed")
+            .code,
+        E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID
+    );
+
+    // 4. Serialized ledger JSON with recomputed digest but vacuous fully_verified=true -> rejected
+    let (ledger_json, _) = make_canonical_ledger_json();
+    let mut val: serde_json::Value = serde_json::from_str(&ledger_json).expect("parse ledger");
+    val["vermilion_core"]["total_obligations"] = serde_json::json!(0);
+    val["vermilion_core"]["passed_obligations"] = serde_json::json!(0);
+    val["vermilion_core"]["audited_verified_obligations"] = serde_json::json!(0);
+    let err = verify_boundary_ledger_json(&val.to_string())
+        .expect_err("vacuous fully_verified ledger MUST fail closed");
+    assert_eq!(err.code, E_BOUNDARY_LEDGER_INVALID_INPUT);
 }

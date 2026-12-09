@@ -77,9 +77,10 @@ is_allowed_skill() {
 
 skill_source_file() {
   local name="$1"
-  local skill_dir="$REPO_ROOT/skills/$name"
+  local skills_root="$REPO_ROOT/skills"
+  local skill_dir="$skills_root/$name"
   local skill_file="$skill_dir/SKILL.md"
-  if [ -L "$skill_dir" ] || [ ! -d "$skill_dir" ] || [ -L "$skill_file" ] || [ ! -f "$skill_file" ]; then
+  if [ -L "$skills_root" ] || [ ! -d "$skills_root" ] || [ -L "$skill_dir" ] || [ ! -d "$skill_dir" ] || [ -L "$skill_file" ] || [ ! -f "$skill_file" ]; then
     echo "ERROR: bundled skill file missing or invalid (must be non-symlink regular file): skills/$name/SKILL.md" >&2
     exit 1
   fi
@@ -124,7 +125,42 @@ cmd_skill_show() {
   fi
   local skill_file
   skill_file="$(skill_source_file "$name")"
-  cat "$skill_file"
+  cat -- "$skill_file"
+}
+
+check_no_symlink_ancestors() {
+  local raw_target="$1"
+  local walk_path
+  if [[ "$raw_target" == /* ]]; then
+    walk_path="$raw_target"
+  else
+    walk_path="$(pwd -P)/$raw_target"
+  fi
+  local IFS='/'
+  local parts=()
+  read -r -a parts <<< "$walk_path"
+  local cur=""
+  local comp
+  for comp in "${parts[@]}"; do
+    if [ -z "$comp" ] || [ "$comp" = "." ]; then
+      continue
+    fi
+    if [ "$comp" = ".." ]; then
+      if [ -n "$cur" ]; then
+        cur="${cur%/*}"
+      fi
+      continue
+    fi
+    cur="$cur/$comp"
+    if [ -L "$cur" ]; then
+      echo "ERROR: E_SKILL_SYMLINK_TARGET: refusing to traverse or install into symlink ancestor '$cur' (target '$raw_target')" >&2
+      exit 1
+    fi
+    if [ -e "$cur" ] && [ ! -d "$cur" ]; then
+      echo "ERROR: ancestor path exists and is not a directory: '$cur' (target '$raw_target')" >&2
+      exit 1
+    fi
+  done
 }
 
 cmd_skill_install() {
@@ -185,6 +221,17 @@ cmd_skill_install() {
     target_clean="${target_clean%/}"
   done
 
+  # Reject option-like targets (e.g. `-t`) cleanly to eliminate GNU option-injection vectors.
+  case "$target_clean" in
+    -*)
+      echo "ERROR: E_SKILL_INVALID_TARGET: refusing option-like target path '$target_dir' (prefix with './' for a literal relative directory)" >&2
+      exit 2
+      ;;
+  esac
+
+  # Walk EVERY existing ancestor path component before calling mkdir -p to prevent symlink traversal.
+  check_no_symlink_ancestors "$target_clean"
+
   if [ -L "$target_clean" ]; then
     echo "ERROR: E_SKILL_SYMLINK_TARGET: refusing to install into symlink target '$target_dir'" >&2
     exit 1
@@ -222,7 +269,7 @@ cmd_skill_install() {
     fi
   done
 
-  mkdir -p "$target_clean"
+  mkdir -p -- "$target_clean"
   if [ -L "$target_clean" ] || [ ! -d "$target_clean" ]; then
     echo "ERROR: E_SKILL_SYMLINK_TARGET: target directory invalid after creation: '$target_dir'" >&2
     exit 1
@@ -233,7 +280,7 @@ cmd_skill_install() {
     dest_dir="$target_clean/$s"
     dest_file="$dest_dir/SKILL.md"
 
-    mkdir -p "$dest_dir"
+    mkdir -p -- "$dest_dir"
     if [ -L "$dest_dir" ] || [ ! -d "$dest_dir" ]; then
       echo "ERROR: E_SKILL_SYMLINK_TARGET: destination skill dir invalid: '$dest_dir'" >&2
       exit 1
@@ -243,7 +290,7 @@ cmd_skill_install() {
       exit 1
     fi
 
-    install -m 0644 "$src_file" "$dest_file"
+    install -m 0644 -- "$src_file" "$dest_file"
     echo "installed $s -> $dest_file"
   done
 }

@@ -78,7 +78,7 @@ import glob, re, sys
 hits = []
 witness_re = re.compile(
     r'#\[derive\(([^)]*Deserialize[^)]*)\)\]\s*(?:#\[[^\]]+\]\s*)*pub\s+(?:struct|enum)\s+'
-    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf|R5BootAudit|SpecProfileManifest|LmsDossierApproval|LmsReceiptSignature|LmsSignature|ContractBinding|PccAdmission)[A-Za-z0-9_]*|Release(?:Receipt|Evidence)|FormatValidatedUnreplayed|LoaderImage|RxRange|Admitted(?:Entry|DispatchEntry|OsImage)|ReplayedKernelClaim|BridgeAuditWitness|ComposedNvmeBridgeReceipt|RatchetVerdict|CertifiedRootGraph|CheckedOsNode|SwImportId)'
+    r'((?:Validated|Checked)[A-Za-z0-9_]+|Verified(?:ImageRange|ExecutableImage|OleanBytes|StaticPvhElf|R5BootAudit|SpecProfileManifest|LmsDossierApproval|LmsReceiptSignature|LmsSignature|ContractBinding|PccAdmission|BoundaryLedger|WitnessCheck|ManifestWitness|ReceiptWitness|PackageSoWitness|OptionBExportWitness)[A-Za-z0-9_]*|Release(?:Receipt|Evidence)|FormatValidatedUnreplayed|LoaderImage|RxRange|Admitted(?:Entry|DispatchEntry|OsImage|CalleeOlean)|ReplayedKernelClaim|BridgeAuditWitness|ComposedNvmeBridgeReceipt|RatchetVerdict|CertifiedRootGraph|CheckedOsNode|SwImportId|BoundaryAuditLedger|OfflineBoundaryAuditReport|PreflightReport)'
 )
 paths = sorted(glob.glob("crates/*/src/**/*.rs", recursive=True))
 if not paths:
@@ -205,9 +205,9 @@ fi
 # 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
 #     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing;
 #     shrunk from 112,171 -> 110,257 (Wave 2) -> 90,046 (Wave 3) -> 69,818 (Wave 4) -> 43,469 (Wave 5)
-#     -> 44,992 (Wave 6: +475 Anneal Option B syntactic pre-flight gate, +574 BoundaryAuditLedger,
-#     +361 sealed P1-1 callee-olean authenticator moved back into TCB; net -67,179 / -59.89% from Wave 1))
-PCC_LOC_CEILING=44992
+#     -> 44,992 (Wave 6) -> 45,156 (Wave 6 audit P1-1 pre-flight hardening & P2-2 ledger closure/Vermilion
+#     checks; net -67,015 / -59.74% from Wave 1))
+PCC_LOC_CEILING=45156
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys

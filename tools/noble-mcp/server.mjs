@@ -18,7 +18,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -28,6 +27,8 @@ export const SERVER_NAME = 'noble-mcp';
 export const SERVER_VERSION = '1.0.0';
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
 export const TRUST_ROLE = 'untrusted-mcp-adapter';
+export const MAX_MCP_LINE_BYTES = 1_048_576;
+export const MAX_VERMILION_MODULES = 16;
 
 export const REPO_ROOT = fs.realpathSync(path.resolve(__dirname, '..', '..'));
 export const SKILLS_DIR = path.join(REPO_ROOT, 'skills');
@@ -169,11 +170,13 @@ export const MCP_TOOLS = Object.freeze([
         },
         modules: {
           type: 'array',
+          minItems: 1,
+          maxItems: MAX_VERMILION_MODULES,
           items: {
             type: 'string',
             enum: [...VERMILION_MODULE_ALLOWLIST],
           },
-          description: 'Optional explicit subset of noble-pcc-core modules to probe.',
+          description: 'Optional explicit subset of noble-pcc-core modules to probe (deduplicated, max 16).',
         },
       },
       additionalProperties: false,
@@ -338,12 +341,15 @@ function readBundledSkill(name, repoRootReal = REPO_ROOT) {
     );
   }
   const relPath = `skills/${name}/SKILL.md`;
-  const skillDir = path.join(repoRootReal, 'skills', name);
+  const skillsRootDir = repoRootReal === REPO_ROOT ? SKILLS_DIR : path.join(repoRootReal, 'skills');
+  const skillDir = path.join(skillsRootDir, name);
   const skillFile = path.join(skillDir, 'SKILL.md');
 
+  let skillsRootLstat;
   let dirLstat;
   let fileLstat;
   try {
+    skillsRootLstat = fs.lstatSync(skillsRootDir);
     dirLstat = fs.lstatSync(skillDir);
     fileLstat = fs.lstatSync(skillFile);
   } catch {
@@ -353,11 +359,18 @@ function readBundledSkill(name, repoRootReal = REPO_ROOT) {
       `Bundled skill file not found: ${relPath}`,
     );
   }
-  if (dirLstat.isSymbolicLink() || fileLstat.isSymbolicLink() || !fileLstat.isFile()) {
+  if (
+    skillsRootLstat.isSymbolicLink() ||
+    !skillsRootLstat.isDirectory() ||
+    dirLstat.isSymbolicLink() ||
+    !dirLstat.isDirectory() ||
+    fileLstat.isSymbolicLink() ||
+    !fileLstat.isFile()
+  ) {
     throw new McpRpcError(
       -32602,
       'E_MCP_SYMLINK_ESCAPE',
-      `Bundled skill must be a non-symlink regular file: ${relPath}`,
+      `Bundled skill must be a non-symlink regular file under non-symlink skills/: ${relPath}`,
     );
   }
   const confined = confineRepoPath(relPath, { repoRootReal, expectedExtensions: ['.md'] });
@@ -688,6 +701,15 @@ function toolVermilionStatus(args, repoRootReal) {
         '"modules" must be a non-empty array of allowed module names',
       );
     }
+    if (args.modules.length > MAX_VERMILION_MODULES) {
+      throw new McpRpcError(
+        -32602,
+        'E_MCP_TOO_MANY_MODULES',
+        `"modules" array length (${args.modules.length}) exceeds maximum (${MAX_VERMILION_MODULES})`,
+      );
+    }
+    const dedupedModules = [];
+    const seenModules = new Set();
     for (const mod of args.modules) {
       if (typeof mod !== 'string' || !VERMILION_MODULE_ALLOWLIST.includes(mod)) {
         throw new McpRpcError(
@@ -696,8 +718,12 @@ function toolVermilionStatus(args, repoRootReal) {
           `Unknown Vermilion module "${String(mod)}". Allowed: ${VERMILION_MODULE_ALLOWLIST.join(', ')}`,
         );
       }
+      if (!seenModules.has(mod)) {
+        seenModules.add(mod);
+        dedupedModules.push(mod);
+      }
     }
-    cliArgs.push('--modules', args.modules.join(','));
+    cliArgs.push('--modules', dedupedModules.join(','));
   }
 
   const run = runSubprocess('bash', cliArgs, { cwd: repoRootReal, timeoutMs: 300_000 });
@@ -752,6 +778,18 @@ function toolCaHashSsa(args, repoRootReal) {
     stdout: parsed ? undefined : run.stdout.trim() || undefined,
     stderr: run.stderr.trim() || undefined,
     spawn_error: run.spawnError || undefined,
+  };
+}
+
+function makeOversizedLineError(maxLineBytes = MAX_MCP_LINE_BYTES) {
+  return {
+    jsonrpc: '2.0',
+    id: null,
+    error: {
+      code: -32600,
+      message: `Invalid Request: JSON-RPC line exceeds maximum allowed size (${maxLineBytes} bytes)`,
+      data: { error_code: 'E_MCP_LINE_TOO_LARGE', max_line_bytes: maxLineBytes },
+    },
   };
 }
 
@@ -978,6 +1016,9 @@ export function createNobleMcpServer({ repoRootReal = REPO_ROOT } = {}) {
   }
 
   function handleJsonRpcLine(line) {
+    if (Buffer.byteLength(line, 'utf8') > MAX_MCP_LINE_BYTES) {
+      return makeOversizedLineError(MAX_MCP_LINE_BYTES);
+    }
     const trimmed = line.trim();
     if (trimmed === '') return null;
     let parsed;
@@ -1000,17 +1041,88 @@ export function createNobleMcpServer({ repoRootReal = REPO_ROOT } = {}) {
   };
 }
 
-function runStdioServer() {
+function runStdioServer({
+  input = process.stdin,
+  output = process.stdout,
+  maxLineBytes = MAX_MCP_LINE_BYTES,
+} = {}) {
   const server = createNobleMcpServer();
-  const rl = readline.createInterface({
-    input: process.stdin,
-    crlfDelay: Infinity,
+  let chunks = [];
+  let bufferedBytes = 0;
+  let droppingOversized = false;
+
+  const writeResponse = (response) => {
+    if (response !== null) {
+      output.write(`${JSON.stringify(response)}\n`);
+    }
+  };
+
+  const dispatchBuffer = (lineBuf) => {
+    const trimmedBuf =
+      lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
+        ? lineBuf.subarray(0, lineBuf.length - 1)
+        : lineBuf;
+    writeResponse(server.handleJsonRpcLine(trimmedBuf.toString('utf8')));
+  };
+
+  input.on('data', (rawChunk) => {
+    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, 'utf8');
+    let offset = 0;
+
+    while (offset < chunk.length) {
+      const nlIdx = chunk.indexOf(0x0a, offset);
+      if (nlIdx === -1) {
+        if (droppingOversized) {
+          break;
+        }
+        const rem = chunk.subarray(offset);
+        if (bufferedBytes + rem.length > maxLineBytes) {
+          chunks = [];
+          bufferedBytes = 0;
+          droppingOversized = true;
+          writeResponse(makeOversizedLineError(maxLineBytes));
+          break;
+        }
+        chunks.push(rem);
+        bufferedBytes += rem.length;
+        break;
+      }
+
+      const slice = chunk.subarray(offset, nlIdx);
+      offset = nlIdx + 1;
+
+      if (droppingOversized) {
+        droppingOversized = false;
+        chunks = [];
+        bufferedBytes = 0;
+        continue;
+      }
+
+      if (bufferedBytes + slice.length > maxLineBytes) {
+        chunks = [];
+        bufferedBytes = 0;
+        writeResponse(makeOversizedLineError(maxLineBytes));
+        continue;
+      }
+
+      const lineBuf =
+        chunks.length === 0 ? slice : Buffer.concat([...chunks, slice], bufferedBytes + slice.length);
+      chunks = [];
+      bufferedBytes = 0;
+      dispatchBuffer(lineBuf);
+    }
   });
 
-  rl.on('line', (line) => {
-    const response = server.handleJsonRpcLine(line);
-    if (response !== null) {
-      process.stdout.write(`${JSON.stringify(response)}\n`);
+  input.on('end', () => {
+    if (!droppingOversized && bufferedBytes > 0) {
+      const lineBuf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bufferedBytes);
+      chunks = [];
+      bufferedBytes = 0;
+      dispatchBuffer(lineBuf);
+    } else {
+      chunks = [];
+      bufferedBytes = 0;
+      droppingOversized = false;
     }
   });
 }

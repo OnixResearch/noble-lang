@@ -14,11 +14,13 @@
  *    malformed JSON (-32700), invalid JSON-RPC request (-32600), and zero host-local paths in skills/.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { createNobleMcpServer, MAX_MCP_LINE_BYTES, MAX_VERMILION_MODULES } from './server.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -518,7 +520,112 @@ async function runTests() {
       'conflicting all_modules + modules rejected with -32602',
     );
 
-    // 16. Trust boundary static assertion on server.mjs
+    // 16. Security Negative Control (P1-3): > 16 vermilion modules rejected fail-closed
+    const tooManyModsResp = await client.request({
+      jsonrpc: '2.0',
+      id: 25,
+      method: 'tools/call',
+      params: {
+        name: 'noble_vermilion_status',
+        arguments: { modules: Array(MAX_VERMILION_MODULES + 1).fill('extent_math') },
+      },
+    });
+    assert(
+      tooManyModsResp.error &&
+        tooManyModsResp.error.code === -32602 &&
+        tooManyModsResp.error.data.error_code === 'E_MCP_TOO_MANY_MODULES',
+      `> ${MAX_VERMILION_MODULES} vermilion modules rejected with E_MCP_TOO_MANY_MODULES`,
+    );
+
+    // 17. Security Negative Control (P1-3): oversized stdin line (> 1 MiB) rejected with -32600 + clean recovery
+    const oversizedPayload = `{"jsonrpc":"2.0","id":26,"method":"ping","params":{"pad":"${'A'.repeat(MAX_MCP_LINE_BYTES + 1024)}"}}`;
+    const oversizedResp = await client.requestRaw(oversizedPayload);
+    assert(
+      oversizedResp.jsonrpc === '2.0' &&
+        oversizedResp.id === null &&
+        oversizedResp.error &&
+        oversizedResp.error.code === -32600 &&
+        oversizedResp.error.data.error_code === 'E_MCP_LINE_TOO_LARGE',
+      'oversized (> 1 MiB) stdin JSON-RPC line rejected fail-closed with -32600 / E_MCP_LINE_TOO_LARGE',
+    );
+    const recoveryPing = await client.request({
+      jsonrpc: '2.0',
+      id: 27,
+      method: 'ping',
+    });
+    assert(
+      recoveryPing.id === 27 && recoveryPing.result && !recoveryPing.error,
+      'stdio server recovers cleanly after rejecting oversized line',
+    );
+
+    // 18. Security Negative Control (P2-3): symlinked skills/ root dir rejected fail-closed
+    const symSkillsTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'noble-mcp-symskills-'));
+    try {
+      fs.symlinkSync(path.join(REPO_ROOT, 'skills'), path.join(symSkillsTmp, 'skills'));
+      const symServer = createNobleMcpServer({ repoRootReal: fs.realpathSync(symSkillsTmp) });
+      const symSkillResp = symServer.handleJsonRpcMessage({
+        jsonrpc: '2.0',
+        id: 28,
+        method: 'tools/call',
+        params: { name: 'noble_skill_get', arguments: { name: 'noble-boundary-audit' } },
+      });
+      assert(
+        symSkillResp.error &&
+          symSkillResp.error.code === -32602 &&
+          symSkillResp.error.data.error_code === 'E_MCP_SYMLINK_ESCAPE',
+        'symlinked skills/ root dir rejected fail-closed with E_MCP_SYMLINK_ESCAPE',
+      );
+    } finally {
+      fs.rmSync(symSkillsTmp, { recursive: true, force: true });
+    }
+
+    // 19. Security Negative Control (P1-4): scripts/noble option-injection & ancestor-symlink rejection
+    const nobleCliTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'noble-cli-skill-smoke-'));
+    try {
+      const nobleBin = path.join(REPO_ROOT, 'scripts', 'noble');
+
+      // 19a. `--target -t` rejected cleanly (no GNU option injection)
+      const optInj = spawnSync('bash', [nobleBin, 'skill', 'install', '--target', '-t', '--skill', 'noble-boundary-audit'], {
+        cwd: nobleCliTmp,
+        encoding: 'utf8',
+      });
+      assert(
+        optInj.status !== 0 && optInj.stderr.includes('E_SKILL_INVALID_TARGET'),
+        `scripts/noble --target -t rejected with E_SKILL_INVALID_TARGET (status=${optInj.status}, stderr=${optInj.stderr})`,
+      );
+
+      // 19b. `--target ./-t` installs safely via `--` on mkdir/install
+      const dashLiteral = spawnSync('bash', [nobleBin, 'skill', 'install', '--target', './-t', '--skill', 'noble-boundary-audit'], {
+        cwd: nobleCliTmp,
+        encoding: 'utf8',
+      });
+      assert(
+        dashLiteral.status === 0 &&
+          fs.existsSync(path.join(nobleCliTmp, '-t', 'noble-boundary-audit', 'SKILL.md')),
+        `scripts/noble --target ./-t installs safely via -- (status=${dashLiteral.status}, stderr=${dashLiteral.stderr})`,
+      );
+
+      // 19c. `--target <tmp>/symlink_dir/new_sub` rejected before mkdir -p (ancestor symlink walk)
+      const realDir = path.join(nobleCliTmp, 'real_target');
+      const symDir = path.join(nobleCliTmp, 'symlink_dir');
+      fs.mkdirSync(realDir);
+      fs.symlinkSync(realDir, symDir);
+      const ancestorSym = spawnSync(
+        'bash',
+        [nobleBin, 'skill', 'install', '--target', path.join(symDir, 'new_sub'), '--skill', 'noble-boundary-audit'],
+        { cwd: nobleCliTmp, encoding: 'utf8' },
+      );
+      assert(
+        ancestorSym.status !== 0 &&
+          ancestorSym.stderr.includes('E_SKILL_SYMLINK_TARGET') &&
+          !fs.existsSync(path.join(realDir, 'new_sub')),
+        `scripts/noble rejects symlink ancestor before mkdir -p (status=${ancestorSym.status}, stderr=${ancestorSym.stderr})`,
+      );
+    } finally {
+      fs.rmSync(nobleCliTmp, { recursive: true, force: true });
+    }
+
+    // 20. Trust boundary static assertion on server.mjs
     const serverSrc = fs.readFileSync(SERVER_PATH, 'utf8');
     assert(
       !/independent_kernel_verified\s*:\s*true/.test(serverSrc),

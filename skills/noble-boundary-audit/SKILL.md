@@ -71,7 +71,7 @@ Inspect diffs line-by-line against these high-signal failure classes:
 - **Zero `Deserialize` on proof-witness types** (`Validated*`, `Checked*`, `Verified*`, `ReleaseReceipt`, `ReleaseEvidence`, `LoaderImage`, `RxRange`, `Admitted*`, `SwImportId` — `check-tcb-hygiene.sh` gate 3).
 - **Zero `unsafe` code** (`#![forbid(unsafe_code)]` at every workspace crate root — gate 2).
 - **Zero subprocess/compiler creep** inside `crates/noble-ssa/src/` (`Command::new`, `std::process`, `clang`).
-- **One-way downward TCB prod-LOC ratchet** (`crates/noble-pcc/src/` `<= 43,469` prod LOC — gate 10).
+- **One-way downward TCB prod-LOC ratchet** (`crates/noble-pcc/src/` `<= 45,156` prod LOC — gate 10).
 
 ### B. Option B Export DAG Prelude & Axiom Merkle-Pin Checks (`crates/noble-pcc/src/release/option_b_sandbox.rs`)
 - Verify every declared axiom in the exported NDJSON DAG is in `RELEASE_PERMITTED_AXIOMS` (`["propext", "Classical.choice", "Quot.sound"]`); any other axiom MUST fail closed with `E_OPTB_FORBIDDEN_AXIOM`.

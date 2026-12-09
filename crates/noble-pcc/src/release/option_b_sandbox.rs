@@ -916,14 +916,31 @@ impl<'a> LeanPreflightScanner<'a> {
 
 fn classify_standalone_forbidden(ident: &str) -> Option<&'static str> {
     match ident {
-        "sorry" | "admit" | "axiom" | "native_decide" | "bv_decide" => Some("proof/axiom cheat"),
-        "unsafe" | "partial" | "implemented_by" | "opaque" => Some("kernel/runtime bypass"),
-        "macro" | "macro_rules" | "elab" | "elab_rules" | "syntax" | "declare_syntax_cat" => {
-            Some("metaprogramming/tactic escape hatch")
-        }
+        "sorry" | "sorryAx" | "admit" | "axiom" | "native_decide" | "bv_decide"
+        | "ofReduceBool" | "ofReduceNat" | "trustCompiler" => Some("proof/axiom cheat"),
+        "unsafe" | "partial" | "implemented_by" | "opaque" | "initialize"
+        | "builtin_initialize" => Some("kernel/runtime bypass"),
+        "macro" | "macro_rules" | "elab" | "elab_rules" | "syntax" | "declare_syntax_cat"
+        | "run_cmd" | "run_tac" => Some("metaprogramming/tactic escape hatch"),
         _ => None,
     }
 }
+
+fn is_forbidden_attr(ident: &str) -> bool {
+    matches!(
+        ident,
+        "extern" | "csimp" | "implemented_by" | "command_elab" | "term_elab" | "macro"
+            | "tactic" | "simproc" | "builtin_simproc" | "builtin_command_elab"
+            | "builtin_term_elab" | "builtin_macro" | "builtin_tactic" | "elab"
+            | "app_unexpander" | "delab"
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportState { None, AwaitingModule }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenState { None, AwaitingFirst, Active }
 
 /// Default-deny syntactic pre-flight gate for untrusted Option B Lean 4 source.
 ///
@@ -940,6 +957,8 @@ pub fn preflight_check_option_b_lean_source(
     let mut expecting_attr_lbracket = false;
     let mut attr_bracket_depth: usize = 0;
     let mut pending_set_option: Option<(usize, usize)> = None;
+    let mut import_state = ImportState::None;
+    let mut open_state = OpenState::None;
     let mut interp_brace_stack: Vec<usize> = Vec::new();
     let mut segs: Vec<&str> = Vec::with_capacity(4);
 
@@ -961,6 +980,8 @@ pub fn preflight_check_option_b_lean_source(
         if b == b'r' && sc.try_skip_raw_string()? {
             expecting_attr_lbracket = false;
             pending_set_option = None;
+            import_state = ImportState::None;
+            open_state = OpenState::None;
             continue;
         }
         if b == b'"' {
@@ -968,11 +989,15 @@ pub fn preflight_check_option_b_lean_source(
             let _ = sc.scan_string_body(false)?;
             expecting_attr_lbracket = false;
             pending_set_option = None;
+            import_state = ImportState::None;
+            open_state = OpenState::None;
             continue;
         }
         if b == b'\'' && sc.try_skip_char_literal() {
             expecting_attr_lbracket = false;
             pending_set_option = None;
+            import_state = ImportState::None;
+            open_state = OpenState::None;
             continue;
         }
         if b == b'#' {
@@ -980,6 +1005,8 @@ pub fn preflight_check_option_b_lean_source(
             sc.bump_char();
             expecting_attr_lbracket = false;
             pending_set_option = None;
+            import_state = ImportState::None;
+            open_state = OpenState::None;
             if sc.is_ident_start_at(sc.pos) {
                 let seg = sc.read_ident_segment()?;
                 if matches!(seg, "eval" | "check_failure") {
@@ -993,10 +1020,30 @@ pub fn preflight_check_option_b_lean_source(
             }
             continue;
         }
+        if b == b'+' {
+            let (plus_line, plus_col) = (sc.line, sc.col);
+            sc.bump_char();
+            expecting_attr_lbracket = false;
+            pending_set_option = None;
+            import_state = ImportState::None;
+            open_state = OpenState::None;
+            if sc.is_ident_start_at(sc.pos) {
+                let saved = (sc.pos, sc.line, sc.col);
+                if sc.read_ident_segment()? == "native" {
+                    return Err(LeanPreflightScanner::reject(
+                        "+native", plus_line, plus_col, "native_decide tactic option",
+                    ));
+                }
+                (sc.pos, sc.line, sc.col) = saved;
+            }
+            continue;
+        }
         if b == b'@' {
             sc.bump_char();
             expecting_attr_lbracket = true;
             pending_set_option = None;
+            import_state = ImportState::None;
+            open_state = OpenState::None;
             continue;
         }
         if b == b'[' {
@@ -1008,6 +1055,8 @@ pub fn preflight_check_option_b_lean_source(
                 attr_bracket_depth += 1;
             }
             pending_set_option = None;
+            import_state = ImportState::None;
+            open_state = OpenState::None;
             continue;
         }
         if b == b']' {
@@ -1015,6 +1064,8 @@ pub fn preflight_check_option_b_lean_source(
             attr_bracket_depth = attr_bracket_depth.saturating_sub(1);
             expecting_attr_lbracket = false;
             pending_set_option = None;
+            import_state = ImportState::None;
+            open_state = OpenState::None;
             continue;
         }
         if b == b'{' {
@@ -1022,12 +1073,16 @@ pub fn preflight_check_option_b_lean_source(
             if let Some(top) = interp_brace_stack.last_mut() { *top += 1; }
             expecting_attr_lbracket = false;
             pending_set_option = None;
+            import_state = ImportState::None;
+            open_state = OpenState::None;
             continue;
         }
         if b == b'}' {
             sc.bump_char();
             expecting_attr_lbracket = false;
             pending_set_option = None;
+            import_state = ImportState::None;
+            open_state = OpenState::None;
             if let Some(top) = interp_brace_stack.last_mut() {
                 if *top == 0 {
                     interp_brace_stack.pop();
@@ -1048,9 +1103,11 @@ pub fn preflight_check_option_b_lean_source(
                 segs.push(sc.read_ident_segment()?);
             }
             let trailing_dot = sc.peek_byte() == Some(b'.');
+            let root_skip = segs.iter().take_while(|&&s| s == "_root_").count();
+            let norm = &segs[root_skip..];
 
             if let Some((opt_line, opt_col)) = pending_set_option.take() {
-                if segs.first() == Some(&"debug") {
+                if norm.first() == Some(&"debug") {
                     return Err(LeanPreflightScanner::reject(
                         &format!("set_option {}", segs.join(".")),
                         opt_line,
@@ -1060,50 +1117,118 @@ pub fn preflight_check_option_b_lean_source(
                 }
             }
 
-            if segs.len() == 1 {
-                let w = segs[0];
-                if w == "IO" && trailing_dot {
-                    return Err(LeanPreflightScanner::reject("IO.", tok_line, tok_col, "IO escape hatch"));
-                }
-                if let Some(reason) = classify_standalone_forbidden(w) {
-                    return Err(LeanPreflightScanner::reject(w, tok_line, tok_col, reason));
-                }
-                if attr_bracket_depth > 0 && matches!(w, "extern" | "csimp" | "implemented_by") {
+            if import_state == ImportState::AwaitingModule
+                && !(norm.len() == 1 && matches!(norm[0], "public" | "private" | "all" | "meta"))
+            {
+                import_state = ImportState::None;
+                if norm.first() == Some(&"Lean") {
                     return Err(LeanPreflightScanner::reject(
-                        w, tok_line, tok_col, "forbidden kernel/runtime attribute",
+                        &segs.join("."), tok_line, tok_col, "forbidden Lean compiler import",
                     ));
                 }
-                if w == "set_option" {
-                    pending_set_option = Some((tok_line, tok_col));
-                    expecting_attr_lbracket = false;
-                } else {
-                    expecting_attr_lbracket = w == "attribute";
+                if norm.first() == Some(&"IO") {
+                    return Err(LeanPreflightScanner::reject(
+                        &segs.join("."), tok_line, tok_col, "forbidden IO import",
+                    ));
                 }
-            } else {
+                if norm.len() >= 2 && norm[0] == "System" && norm[1] == "IO" {
+                    return Err(LeanPreflightScanner::reject(
+                        &segs.join("."), tok_line, tok_col, "System.IO escape hatch",
+                    ));
+                }
+            }
+
+            if open_state != OpenState::None {
+                let ends_open = norm.len() == 1
+                    && matches!(
+                        norm[0],
+                        "in" | "def" | "theorem" | "lemma" | "private" | "protected"
+                            | "structure" | "inductive" | "class" | "instance" | "abbrev"
+                            | "namespace" | "section" | "end" | "set_option" | "attribute"
+                            | "example" | "import" | "variable" | "universe" | "mutual"
+                            | "noncomputable" | "open" | "where" | "deriving"
+                    );
+                if ends_open {
+                    open_state = OpenState::None;
+                } else if !(open_state == OpenState::AwaitingFirst && norm == ["scoped"]) {
+                    open_state = OpenState::Active;
+                    if norm.first() == Some(&"IO") {
+                        return Err(LeanPreflightScanner::reject(
+                            &segs.join("."), tok_line, tok_col, "forbidden IO open",
+                        ));
+                    }
+                    if norm.len() >= 2 && norm[0] == "System" && norm[1] == "IO" {
+                        return Err(LeanPreflightScanner::reject(
+                            &segs.join("."), tok_line, tok_col, "System.IO escape hatch",
+                        ));
+                    }
+                    if norm.first() == Some(&"Lean") {
+                        return Err(LeanPreflightScanner::reject(
+                            &segs.join("."), tok_line, tok_col, "forbidden Lean open",
+                        ));
+                    }
+                }
+            }
+
+            if norm.len() == 1 {
+                let w = norm[0];
+                if w == "IO" && (trailing_dot || root_skip > 0) {
+                    let tok = if root_skip > 0 { segs.join(".") } else { "IO.".to_string() };
+                    return Err(LeanPreflightScanner::reject(&tok, tok_line, tok_col, "IO escape hatch"));
+                }
+                if let Some(reason) = classify_standalone_forbidden(w) {
+                    let tok = if root_skip > 0 { segs.join(".") } else { w.to_string() };
+                    return Err(LeanPreflightScanner::reject(&tok, tok_line, tok_col, reason));
+                }
+                if attr_bracket_depth > 0 && is_forbidden_attr(w) {
+                    let tok = if root_skip > 0 { segs.join(".") } else { w.to_string() };
+                    return Err(LeanPreflightScanner::reject(
+                        &tok, tok_line, tok_col, "forbidden kernel/runtime attribute",
+                    ));
+                }
+                if root_skip == 0 {
+                    match w {
+                        "set_option" => { pending_set_option = Some((tok_line, tok_col)); expecting_attr_lbracket = false; }
+                        "import" => { import_state = ImportState::AwaitingModule; expecting_attr_lbracket = false; }
+                        "open" => { open_state = OpenState::AwaitingFirst; expecting_attr_lbracket = false; }
+                        _ => { expecting_attr_lbracket = w == "attribute"; }
+                    }
+                } else {
+                    expecting_attr_lbracket = false;
+                }
+            } else if norm.len() >= 2 {
                 expecting_attr_lbracket = false;
-                if segs[0] == "IO" {
+                if norm[0] == "IO" {
                     return Err(LeanPreflightScanner::reject(&segs.join("."), tok_line, tok_col, "IO escape hatch"));
                 }
-                if segs[0] == "System" && segs[1] == "IO" {
+                if norm[0] == "System" && norm[1] == "IO" {
                     return Err(LeanPreflightScanner::reject(&segs.join("."), tok_line, tok_col, "System.IO escape hatch"));
                 }
-                if segs[0] == "Lean" && matches!(segs[1], "Meta" | "Elab" | "Core") {
+                if norm[0] == "Lean" && matches!(norm[1], "Meta" | "Elab" | "Core") {
                     return Err(LeanPreflightScanner::reject(
                         &segs.join("."), tok_line, tok_col, "Lean metaprogramming escape hatch",
                     ));
                 }
-                if let Some(&last) = segs.last() {
-                    if matches!(last, "sorry" | "admit" | "native_decide" | "bv_decide" | "implemented_by") {
+                if let Some(&last) = norm.last() {
+                    if matches!(
+                        last,
+                        "sorry" | "sorryAx" | "admit" | "native_decide" | "bv_decide"
+                            | "implemented_by" | "ofReduceBool" | "ofReduceNat"
+                            | "trustCompiler" | "run_cmd" | "run_tac" | "initialize"
+                            | "builtin_initialize"
+                    ) {
                         return Err(LeanPreflightScanner::reject(
                             &segs.join("."), tok_line, tok_col, "qualified forbidden construct",
                         ));
                     }
-                    if attr_bracket_depth > 0 && matches!(last, "extern" | "csimp" | "implemented_by") {
+                    if attr_bracket_depth > 0 && is_forbidden_attr(last) {
                         return Err(LeanPreflightScanner::reject(
                             &segs.join("."), tok_line, tok_col, "forbidden kernel/runtime attribute",
                         ));
                     }
                 }
+            } else {
+                expecting_attr_lbracket = false;
             }
 
             if sc.peek_byte() == Some(b'!') && sc.peek_byte_at(1) == Some(b'"') {
@@ -1114,9 +1239,13 @@ pub fn preflight_check_option_b_lean_source(
             continue;
         }
 
-        sc.bump_char();
+        let ch = sc.bump_char();
         expecting_attr_lbracket = false;
         pending_set_option = None;
+        import_state = ImportState::None;
+        if !matches!(ch, Some('(' | ')' | ',' | '→' | '-' | '>')) {
+            open_state = OpenState::None;
+        }
     }
 
     if !interp_brace_stack.is_empty() {

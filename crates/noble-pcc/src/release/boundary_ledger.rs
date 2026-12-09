@@ -152,6 +152,12 @@ impl VermilionCoreBoundarySummary {
         let summary = obj.get("target_summary").and_then(|v| v.as_object())
             .ok_or_else(|| bl_err(c, "missing object `target_summary`"))?;
         let req_u64 = |k: &str| summary.get(k).and_then(|v| v.as_u64()).ok_or_else(|| bl_err(c, format!("missing u64 `{k}`")));
+        if let Some(failed_val) = summary.get("failed_obligations") {
+            let failed_total = failed_val.as_u64().ok_or_else(|| bl_err(c, "invalid u64 `failed_obligations`"))?;
+            if all_target_modules_fully_verified && failed_total != 0 {
+                return Err(bl_err(c, "all_target_modules_fully_verified cannot be true when target_summary.failed_obligations > 0"));
+            }
+        }
         let modules = obj.get("modules").and_then(|v| v.as_array()).ok_or_else(|| bl_err(c, "missing array `modules`"))?;
         let mut zero_z3_set: BTreeSet<String> = BTreeSet::new();
         for m in modules {
@@ -161,6 +167,9 @@ impl VermilionCoreBoundarySummary {
             let failed = mo.get("failed_obligations").and_then(|v| v.as_u64()).unwrap_or(1);
             let total = mo.get("total_obligations").and_then(|v| v.as_u64()).unwrap_or(0);
             let audited = mo.get("audited_verified_obligations_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            if all_target_modules_fully_verified && failed != 0 {
+                return Err(bl_err(c, format!("module `{mname}` has failed_obligations={failed} while all_target_modules_fully_verified is true")));
+            }
             if !z3_used_for_lean_verified_obligations && audit_ok && failed == 0 && total > 0 && audited == total {
                 zero_z3_set.insert(mname.to_string());
             }
@@ -219,6 +228,17 @@ fn validate_vermilion_summary(v: &VermilionCoreBoundarySummary) -> Result<(), Re
     }
     if z3_used_for_lean_verified_obligations && (all_target_modules_fully_verified || !zero_z3_modules.is_empty()) {
         return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "vermilion_core cannot claim zero-Z3 verification when z3_used is true"));
+    }
+    if all_target_modules_fully_verified
+        && (total_obligations == 0
+            || passed_obligations != total_obligations
+            || audited_verified_obligations != total_obligations
+            || zero_z3_modules.is_empty())
+    {
+        return Err(bl_err(
+            E_BOUNDARY_LEDGER_INVALID_INPUT,
+            "vermilion_core cannot claim all_target_modules_fully_verified without >0 obligations, 100% passed & audited obligations, and non-empty zero_z3_modules",
+        ));
     }
     Ok(())
 }
@@ -337,8 +357,23 @@ impl BoundaryAuditLedger {
         let declared_axioms: Vec<String> = declared_set.into_iter().collect();
         let manifest_blake3 = match manifest {
             Some(m) => {
-                if *m.spec_id() != spec_id || *m.contract_id() != contract_id || *m.abi_id() != abi_id {
-                    return Err(bl_err(E_BOUNDARY_LEDGER_RECEIPT_MISMATCH, "4-layer identity disagrees with VerifiedSpecProfileManifest"));
+                let m_sem_hex = hex32(m.semantics_closure_blake3());
+                let closure_matches = if receipt.subject_kind() == "option_b_verified_export" {
+                    receipt.source_closure_blake3() == m_sem_hex
+                        && receipt.base_closure_blake3() == m_sem_hex
+                } else {
+                    receipt.source_closure_blake3() == m_sem_hex
+                        || receipt.base_closure_blake3() == m_sem_hex
+                };
+                if *m.spec_id() != spec_id
+                    || *m.contract_id() != contract_id
+                    || *m.abi_id() != abi_id
+                    || !closure_matches
+                {
+                    return Err(bl_err(
+                        E_BOUNDARY_LEDGER_RECEIPT_MISMATCH,
+                        "4-layer identity or semantics_closure_blake3 disagrees with VerifiedSpecProfileManifest",
+                    ));
                 }
                 Some(m.manifest_blake3_hex().to_string())
             }
@@ -584,12 +619,12 @@ mod tests {
         SpecProfileIdentityInput, UntrustedSpecProfileManifest, SPEC_PROFILE_MANIFEST_SCHEMA,
     };
 
-    fn make_valid_untrusted_receipt(artifact: [u8; 32], claim: [u8; 32]) -> UntrustedReceipt {
+    fn make_valid_untrusted_receipt(artifact: [u8; 32], claim: [u8; 32], sem_closure: [u8; 32]) -> UntrustedReceipt {
         let policy = ReleasePolicy::pinned_435();
         let artifact_hex = hex32(&artifact);
         let claim_hex = hex32(&claim);
-        let source_hex = hex32(blake3::hash(b"boundary-ledger-test-src").as_bytes());
-        let base_hex = hex32(blake3::hash(b"boundary-ledger-test-base").as_bytes());
+        let source_hex = hex32(&sem_closure);
+        let base_hex = hex32(&sem_closure);
         let export_hex = hex32(blake3::hash(b"boundary-ledger-test-export").as_bytes());
         let axioms = vec!["propext".to_string(), "Quot.sound".to_string()];
 
@@ -657,10 +692,10 @@ mod tests {
         let artifact = *blake3::hash(b"bl-artifact").as_bytes();
         let claim = *blake3::hash(b"bl-claim").as_bytes();
 
-        let receipt = ReleaseReceipt::from_untrusted_for_test(make_valid_untrusted_receipt(artifact, claim));
+        let sem_b3 = *blake3::hash(b"bl-sem").as_bytes();
+        let receipt = ReleaseReceipt::from_untrusted_for_test(make_valid_untrusted_receipt(artifact, claim, sem_b3));
 
         let mut kp = LmsKeypair::from_seed_deterministic([0x31u8; 16], *blake3::hash(b"bl-kp").as_bytes());
-        let sem_b3 = *blake3::hash(b"bl-sem").as_bytes();
         let ast_b3 = *blake3::hash(b"bl-ast").as_bytes();
         let manifest_b3 = compute_spec_profile_manifest_blake3(&SpecProfileIdentityInput {
             spec_id,
@@ -783,5 +818,83 @@ mod tests {
         )
         .expect_err("manifest mismatch must fail");
         assert_eq!(err.code, E_BOUNDARY_LEDGER_RECEIPT_MISMATCH);
+
+        // P2-2: Manifest semantics_closure_blake3 mismatch against receipt closure MUST fail closed!
+        let mismatched_sem_receipt = ReleaseReceipt::from_untrusted_for_test(
+            make_valid_untrusted_receipt(artifact, claim, *blake3::hash(b"wrong-sem").as_bytes()),
+        );
+        let good_ctx = BoundaryObligationContext {
+            spec_id,
+            contract_id,
+            abi_id,
+            ssa_blake3: ssa_b3,
+            target_theorem: "thm".to_string(),
+            verification_tier: VerificationTier::T1NativeBytes,
+            preflight_checked: true,
+        };
+        let err_sem = BoundaryAuditLedger::from_authenticated(
+            &mismatched_sem_receipt,
+            Some(&manifest),
+            good_ctx.clone(),
+            VermilionCoreBoundarySummary::none_reported(),
+            ResidualTcbDisclosure {
+                unverified_text_bytes: 0,
+                isa_required: vec![],
+                vermilion_core_zero_z3_modules: vec![],
+                residual_assumptions: vec![],
+            },
+        )
+        .expect_err("semantics_closure_blake3 mismatch must fail closed");
+        assert_eq!(err_sem.code, E_BOUNDARY_LEDGER_RECEIPT_MISMATCH);
+
+        // P2-2: validate_vermilion_summary rejects all_target_modules_fully_verified=true with 0 obligations
+        // or audited_verified_obligations < total_obligations.
+        for bad_vc in [
+            VermilionCoreBoundarySummary {
+                status: "fully_verified_lean4_zero_z3".to_string(),
+                all_target_modules_fully_verified: true,
+                z3_used_for_lean_verified_obligations: false,
+                zero_z3_modules: vec!["extent_math".to_string()],
+                total_obligations: 0,
+                passed_obligations: 0,
+                audited_verified_functions: 0,
+                audited_verified_obligations: 0,
+            },
+            VermilionCoreBoundarySummary {
+                status: "fully_verified_lean4_zero_z3".to_string(),
+                all_target_modules_fully_verified: true,
+                z3_used_for_lean_verified_obligations: false,
+                zero_z3_modules: vec!["extent_math".to_string()],
+                total_obligations: 100,
+                passed_obligations: 100,
+                audited_verified_functions: 10,
+                audited_verified_obligations: 99,
+            },
+            VermilionCoreBoundarySummary {
+                status: "fully_verified_lean4_zero_z3".to_string(),
+                all_target_modules_fully_verified: true,
+                z3_used_for_lean_verified_obligations: false,
+                zero_z3_modules: vec!["extent_math".to_string()],
+                total_obligations: 100,
+                passed_obligations: 99,
+                audited_verified_functions: 10,
+                audited_verified_obligations: 99,
+            },
+        ] {
+            let err_vc = BoundaryAuditLedger::from_authenticated(
+                &receipt,
+                Some(&manifest),
+                good_ctx.clone(),
+                bad_vc,
+                ResidualTcbDisclosure {
+                    unverified_text_bytes: 0,
+                    isa_required: vec![],
+                    vermilion_core_zero_z3_modules: vec!["extent_math".to_string()],
+                    residual_assumptions: vec![],
+                },
+            )
+            .expect_err("inconsistent all_target_modules_fully_verified must fail closed");
+            assert_eq!(err_vc.code, E_BOUNDARY_LEDGER_INVALID_INPUT);
+        }
     }
 }
