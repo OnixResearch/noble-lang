@@ -19,8 +19,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 VERMILION_ROOT_ARG="${VERMILION_ROOT:-${VERMILION_HOME:-}}"
 MODULES_CSV="extent_math,interval_math,elf64_loader"
+ALL_CORE_MODULES_CSV="extent_math,interval_math,elf64_loader,ca_fs,cap_arena,linear_ring,mesh_proto,pvh_pt_audit,sip_loader"
 RUNG_BUDGET="${VRML_RUNG_BUDGET:-5000}"
-SATURATE_BUDGET="${VRML_SATURATE_BUDGET:-20000}"
+SATURATE_BUDGET="${VRML_SATURATE_BUDGET:-160000}"
 SMT_BUDGET="${VRML_SMT_BUDGET:-2000}"
 SMT_TIMEOUT="${VRML_SMT_TIMEOUT:-2}"
 
@@ -42,6 +43,10 @@ while [[ $# -gt 0 ]]; do
             MODULES_CSV="$2"
             shift 2
             ;;
+        --all-modules)
+            MODULES_CSV="${ALL_CORE_MODULES_CSV}"
+            shift 1
+            ;;
         --rung-budget)
             RUNG_BUDGET="$2"; shift 2 ;;
         --saturate-budget)
@@ -51,7 +56,7 @@ while [[ $# -gt 0 ]]; do
         --smt-timeout)
             SMT_TIMEOUT="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--vermilion-root <dir>] [--modules m1,m2,...] [--rung-budget N] [--saturate-budget N] [--smt-budget N] [--smt-timeout SECS]" >&2
+            echo "Usage: $0 [--vermilion-root <dir>] [--modules m1,m2,... | --all-modules] [--rung-budget N] [--saturate-budget N] [--smt-budget N] [--smt-timeout SECS]" >&2
             exit 0
             ;;
         *)
