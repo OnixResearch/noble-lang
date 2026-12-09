@@ -810,14 +810,16 @@ fn store_world_entry_pre_to_optb_ast(pre: &StoreWorldEntryPre) -> OptionBExprAst
     )
 }
 
-/// Companion universal semantic-equivalence theorem statement tying
+/// Companion universal semantic-equivalence + step-bound-equivalence theorem statement tying
 /// `NobleMlDsa87FullByteProof.mlDsa87NttProg` to the exact consumer-derived `StoreWorldProg`
 /// AST parsed from `kernels/crypto/ml_dsa87_ntt.nssa` (invariant to `.pair` tree balancing,
-/// checked directly in the kernel over ALL `(rdi, rsi, rdx, rcx, mem)`).
+/// checked directly in the kernel over ALL `(rdi, rsi, rdx, rcx, mem)` and ALL `init` so a
+/// hostile producer cannot inflate `swStepBound` with dead loops).
 fn expected_mldsa87_prog_eq_ast(prog: &StoreWorldSsaProgram) -> OptionBExprAst {
     let bv64 = || app(c("BitVec"), vec![nat_lit("64")]);
     let nil_link = app(c("List.nil"), vec![c("X86_64CallLinkSem.LinkEntry")]);
     let spec_ty = prod_ty(bv64(), c("NobleMemSem.Mem"));
+    let parsed_prog = store_world_prog_to_optb_ast(prog);
     let forall_e = |ty: OptionBExprAst, body: OptionBExprAst| OptionBExprAst::ForallE {
         ty: Box::new(ty),
         body: Box::new(body),
@@ -837,8 +839,8 @@ fn expected_mldsa87_prog_eq_ast(prog: &StoreWorldSsaProgram) -> OptionBExprAst {
     let rhs = app(
         c("X86_64StoreWorldSem.evalStoreWorldProg"),
         vec![
-            store_world_prog_to_optb_ast(prog),
-            nil_link,
+            parsed_prog.clone(),
+            nil_link.clone(),
             OptionBExprAst::BVar(4),
             OptionBExprAst::BVar(3),
             OptionBExprAst::BVar(2),
@@ -846,17 +848,36 @@ fn expected_mldsa87_prog_eq_ast(prog: &StoreWorldSsaProgram) -> OptionBExprAst {
             OptionBExprAst::BVar(0),
         ],
     );
-    let body = app(c("Eq"), vec![spec_ty, lhs, rhs]);
-    forall_e(
+    let eval_eq = forall_e(
         bv64(),
         forall_e(
             bv64(),
             forall_e(
                 bv64(),
-                forall_e(bv64(), forall_e(c("NobleMemSem.Mem"), body)),
+                forall_e(
+                    bv64(),
+                    forall_e(c("NobleMemSem.Mem"), app(c("Eq"), vec![spec_ty, lhs, rhs])),
+                ),
             ),
         ),
-    )
+    );
+    let step_lhs = app(
+        c("X86_64StoreWorldSem.swStepBound"),
+        vec![
+            c("NobleMlDsa87FullByteProof.mlDsa87NttProg"),
+            nil_link.clone(),
+            OptionBExprAst::BVar(0),
+        ],
+    );
+    let step_rhs = app(
+        c("X86_64StoreWorldSem.swStepBound"),
+        vec![parsed_prog, nil_link, OptionBExprAst::BVar(0)],
+    );
+    let step_eq = forall_e(
+        c("X86_64MemSem.MemAbiInitState"),
+        app(c("Eq"), vec![c("Nat"), step_lhs, step_rhs]),
+    );
+    app(c("And"), vec![eval_eq, step_eq])
 }
 
 fn render_mldsa87_prog_eq_lean(prog: &StoreWorldSsaProgram) -> String {
@@ -970,21 +991,161 @@ private theorem optb_evalProg_congr
     rw [← optb_evalList_flat, ← optb_evalList_flat, hflat]
   rw [hstmt, hret]
 
+private def optb_stepList (lt : List X86_64CallLinkSem.LinkEntry) :
+    List X86_64StoreWorldSem.StoreWorldStmt → X86_64CallLinkSem.SlotEnv → X86_64StoreWorldSem.World →
+    Nat
+  | [], _, _ => 0
+  | s :: ss, e, w =>
+    let r := X86_64StoreWorldSem.evalStoreWorldStmt lt s e w
+    X86_64StoreWorldSem.evalSWStmtStepBound lt s e w + optb_stepList lt ss r.1 r.2
+
+private theorem optb_stepList_append (lt : List X86_64CallLinkSem.LinkEntry) :
+    ∀ (l1 l2 : List X86_64StoreWorldSem.StoreWorldStmt) e w,
+      optb_stepList lt (l1 ++ l2) e w =
+        optb_stepList lt l1 e w +
+        optb_stepList lt l2 (optb_evalList lt l1 e w).1 (optb_evalList lt l1 e w).2
+  | [], _, _, _ => (Nat.zero_add _).symm
+  | s :: ss, l2, e, w => by
+    show X86_64StoreWorldSem.evalSWStmtStepBound lt s e w +
+        optb_stepList lt (ss ++ l2)
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt s e w).1
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt s e w).2 =
+      (X86_64StoreWorldSem.evalSWStmtStepBound lt s e w +
+        optb_stepList lt ss
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt s e w).1
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt s e w).2) +
+      optb_stepList lt l2
+        (optb_evalList lt ss
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt s e w).1
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt s e w).2).1
+        (optb_evalList lt ss
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt s e w).1
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt s e w).2).2
+    rw [optb_stepList_append lt ss l2 _ _, Nat.add_assoc]
+
+private theorem optb_stepListToStmt (lt : List X86_64CallLinkSem.LinkEntry) :
+    ∀ (l : List X86_64StoreWorldSem.StoreWorldStmt) e w,
+      X86_64StoreWorldSem.evalSWStmtStepBound lt (optb_flat.optb_flatListToStmt l) e w =
+        optb_stepList lt l e w
+  | [], _, _ => rfl
+  | [_], _, _ => rfl
+  | s :: s' :: ss, e, w =>
+    congrArg (X86_64StoreWorldSem.evalSWStmtStepBound lt s e w + ·)
+      (optb_stepListToStmt lt (s' :: ss)
+        (X86_64StoreWorldSem.evalStoreWorldStmt lt s e w).1
+        (X86_64StoreWorldSem.evalStoreWorldStmt lt s e w).2)
+
+private theorem optb_evalForStepBound_congr
+    (lt : List X86_64CallLinkSem.LinkEntry) (iterSlot : Nat)
+    (b1 b2 : X86_64StoreWorldSem.StoreWorldStmt)
+    (f1 f2 : X86_64CallLinkSem.SlotEnv → X86_64StoreWorldSem.World → Nat)
+    (heval : ∀ e w, X86_64StoreWorldSem.evalStoreWorldStmt lt b1 e w =
+      X86_64StoreWorldSem.evalStoreWorldStmt lt b2 e w)
+    (hstep : ∀ e w, f1 e w = f2 e w) :
+    ∀ (base k : Nat) e w,
+      X86_64StoreWorldSem.evalSWForStepBound lt iterSlot b1 f1 base k e w =
+      X86_64StoreWorldSem.evalSWForStepBound lt iterSlot b2 f2 base k e w
+  | _, 0, _, _ => rfl
+  | base, k + 1, e, w => by
+    show 4 + f1 e w + 4 +
+        X86_64StoreWorldSem.evalSWForStepBound lt iterSlot b1 f1 (base + 1) k
+          (X86_64CallLinkSem.updateSlot (X86_64StoreWorldSem.evalStoreWorldStmt lt b1 e w).1 iterSlot (BitVec.ofNat 64 base + 1#64))
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt b1 e w).2 =
+      4 + f2 e w + 4 +
+        X86_64StoreWorldSem.evalSWForStepBound lt iterSlot b2 f2 (base + 1) k
+          (X86_64CallLinkSem.updateSlot (X86_64StoreWorldSem.evalStoreWorldStmt lt b2 e w).1 iterSlot (BitVec.ofNat 64 base + 1#64))
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt b2 e w).2
+    rw [hstep e w, heval e w,
+      optb_evalForStepBound_congr lt iterSlot b1 b2 f1 f2 heval hstep (base + 1) k]
+
+private theorem optb_stepList_flat (lt : List X86_64CallLinkSem.LinkEntry) :
+    ∀ (s : X86_64StoreWorldSem.StoreWorldStmt) e w,
+      optb_stepList lt (optb_flat s) e w = X86_64StoreWorldSem.evalSWStmtStepBound lt s e w
+  | .nop, _, _ => rfl
+  | .setConst _ _, _, _ => rfl
+  | .copy _ _, _, _ => rfl
+  | .binOp _ _ _ _, _, _ => rfl
+  | .load _ _ _ _ _, _, _ => rfl
+  | .loadBE _ _ _ _ _, _, _ => rfl
+  | .store _ _ _ _ _, _, _ => rfl
+  | .storeBE _ _ _ _ _, _, _ => rfl
+  | .call _ _ _ _, _, _ => rfl
+  | .callSW _ _ _ _, _, _ => rfl
+  | .pair a b, e, w => by
+    show optb_stepList lt (optb_flat a ++ optb_flat b) e w =
+      X86_64StoreWorldSem.evalSWStmtStepBound lt a e w +
+        X86_64StoreWorldSem.evalSWStmtStepBound lt b
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt a e w).1
+          (X86_64StoreWorldSem.evalStoreWorldStmt lt a e w).2
+    rw [optb_stepList_append, optb_evalList_flat lt a, optb_stepList_flat lt a, optb_stepList_flat lt b]
+  | .ifNz c t e0, e, w => by
+    show (if e c != 0#64 then
+        3 + (X86_64StoreWorldSem.evalSWStmtStepBound lt (optb_flat.optb_flatListToStmt (optb_flat t)) e w + 1)
+      else
+        3 + X86_64StoreWorldSem.evalSWStmtStepBound lt (optb_flat.optb_flatListToStmt (optb_flat e0)) e w) =
+      (if e c != 0#64 then
+        3 + (X86_64StoreWorldSem.evalSWStmtStepBound lt t e w + 1)
+      else
+        3 + X86_64StoreWorldSem.evalSWStmtStepBound lt e0 e w)
+    rw [optb_stepListToStmt, optb_stepList_flat lt t, optb_stepListToStmt, optb_stepList_flat lt e0]
+  | .forLoop cnt it b, e, w => by
+    show 2 + X86_64StoreWorldSem.evalSWForStepBound lt it (optb_flat.optb_flatListToStmt (optb_flat b))
+        (X86_64StoreWorldSem.evalSWStmtStepBound lt (optb_flat.optb_flatListToStmt (optb_flat b)))
+        0 (e cnt).toNat (X86_64CallLinkSem.updateSlot e it 0#64) w =
+      2 + X86_64StoreWorldSem.evalSWForStepBound lt it b
+        (X86_64StoreWorldSem.evalSWStmtStepBound lt b)
+        0 (e cnt).toNat (X86_64CallLinkSem.updateSlot e it 0#64) w
+    exact congrArg (2 + ·) (optb_evalForStepBound_congr lt it
+      (optb_flat.optb_flatListToStmt (optb_flat b)) b
+      (X86_64StoreWorldSem.evalSWStmtStepBound lt (optb_flat.optb_flatListToStmt (optb_flat b)))
+      (X86_64StoreWorldSem.evalSWStmtStepBound lt b)
+      (fun e1 w1 => (optb_evalListToStmt lt (optb_flat b) e1 w1).trans (optb_evalList_flat lt b e1 w1))
+      (fun e1 w1 => (optb_stepListToStmt lt (optb_flat b) e1 w1).trans (optb_stepList_flat lt b e1 w1))
+      0 (e cnt).toNat (X86_64CallLinkSem.updateSlot e it 0#64) w)
+
+private theorem optb_stepBound_congr
+    (p1 p2 : X86_64StoreWorldSem.StoreWorldProg)
+    (hflat : optb_flat p1.body = optb_flat p2.body)
+    (init : X86_64MemSem.MemAbiInitState) :
+    X86_64StoreWorldSem.swStepBound p1 [] init =
+    X86_64StoreWorldSem.swStepBound p2 [] init := by
+  show 6 + (X86_64StoreWorldSem.evalSWStmtStepBound [] p1.body
+      (X86_64CallLinkSem.initSlotEnv init.rdi init.rsi init.rdx init.rcx) {{ mem := init.mem0 }} + 4) =
+    6 + (X86_64StoreWorldSem.evalSWStmtStepBound [] p2.body
+      (X86_64CallLinkSem.initSlotEnv init.rdi init.rsi init.rdx init.rcx) {{ mem := init.mem0 }} + 4)
+  have hstep :
+      X86_64StoreWorldSem.evalSWStmtStepBound [] p1.body
+        (X86_64CallLinkSem.initSlotEnv init.rdi init.rsi init.rdx init.rcx) {{ mem := init.mem0 }} =
+      X86_64StoreWorldSem.evalSWStmtStepBound [] p2.body
+        (X86_64CallLinkSem.initSlotEnv init.rdi init.rsi init.rdx init.rcx) {{ mem := init.mem0 }} := by
+    rw [← optb_stepList_flat, ← optb_stepList_flat, hflat]
+  exact congrArg (fun n => 6 + (n + 4)) hstep
+
 private theorem optb_mlDsa87NttProg_flat_eq :
     optb_flat NobleMlDsa87FullByteProof.mlDsa87NttProg.body =
     optb_flat {body_lean} := rfl
 
 theorem {OPTB_MLDSA87_PROG_EQ_THM} :
-    ∀ (rdi rsi rdx rcx : BitVec 64) (mem : NobleMemSem.Mem),
+    (∀ (rdi rsi rdx rcx : BitVec 64) (mem : NobleMemSem.Mem),
       X86_64StoreWorldSem.evalStoreWorldProg NobleMlDsa87FullByteProof.mlDsa87NttProg [] rdi rsi rdx rcx mem =
       X86_64StoreWorldSem.evalStoreWorldProg
         (X86_64StoreWorldSem.StoreWorldProg.mk {num_slots} {frame_bytes} {body_lean} {ret_slot} {req_world})
-        [] rdi rsi rdx rcx mem :=
-  fun rdi rsi rdx rcx mem =>
-    optb_evalProg_congr
-      NobleMlDsa87FullByteProof.mlDsa87NttProg
-      (X86_64StoreWorldSem.StoreWorldProg.mk {num_slots} {frame_bytes} {body_lean} {ret_slot} {req_world})
-      rfl optb_mlDsa87NttProg_flat_eq rdi rsi rdx rcx mem
+        [] rdi rsi rdx rcx mem) ∧
+    (∀ (init : X86_64MemSem.MemAbiInitState),
+      X86_64StoreWorldSem.swStepBound NobleMlDsa87FullByteProof.mlDsa87NttProg [] init =
+      X86_64StoreWorldSem.swStepBound
+        (X86_64StoreWorldSem.StoreWorldProg.mk {num_slots} {frame_bytes} {body_lean} {ret_slot} {req_world})
+        [] init) :=
+  ⟨fun rdi rsi rdx rcx mem =>
+     optb_evalProg_congr
+       NobleMlDsa87FullByteProof.mlDsa87NttProg
+       (X86_64StoreWorldSem.StoreWorldProg.mk {num_slots} {frame_bytes} {body_lean} {ret_slot} {req_world})
+       rfl optb_mlDsa87NttProg_flat_eq rdi rsi rdx rcx mem,
+   fun init =>
+     optb_stepBound_congr
+       NobleMlDsa87FullByteProof.mlDsa87NttProg
+       (X86_64StoreWorldSem.StoreWorldProg.mk {num_slots} {frame_bytes} {body_lean} {ret_slot} {req_world})
+       optb_mlDsa87NttProg_flat_eq init⟩
 "#
     )
 }
@@ -1441,13 +1602,36 @@ fn mldsa87_ntt_ssa_digest_and_option_b_binding_structure() {
         "mlDsa87NttEntryPre must be bound by ExactDefValueAst"
     );
     assert_eq!(binding.expected_defs[2].name, OPTB_MLDSA87_PROG_EQ_THM);
-    assert!(
-        matches!(
-            binding.expected_defs[2].expected,
-            OptionBExpectedDefValue::CompanionTheoremAst(_)
+    match &binding.expected_defs[2].expected {
+        OptionBExpectedDefValue::CompanionTheoremAst(OptionBExprAst::App(func, arg)) => {
+            assert!(
+                matches!(
+                    func.as_ref(),
+                    OptionBExprAst::App(and_head, _)
+                        if matches!(
+                            and_head.as_ref(),
+                            OptionBExprAst::Const(name) if name == "And"
+                        )
+                ),
+                "optb_mlDsa87NttProg_equiv must conjoin evalStoreWorldProg eq AND swStepBound eq"
+            );
+            assert!(
+                matches!(
+                    arg.as_ref(),
+                    OptionBExprAst::ForallE { ty, body: _ }
+                        if matches!(
+                            ty.as_ref(),
+                            OptionBExprAst::Const(name)
+                                if name == "X86_64MemSem.MemAbiInitState"
+                        )
+                ),
+                "second conjunct of optb_mlDsa87NttProg_equiv must universally bind swStepBound over MemAbiInitState"
+            );
+        }
+        other => panic!(
+            "optb_mlDsa87NttProg_equiv must be bound by CompanionTheoremAst(And ..), got {other:?}"
         ),
-        "optb_mlDsa87NttProg_eq must be bound by CompanionTheoremAst"
-    );
+    }
     assert_eq!(
         binding.expected_defs[3].name,
         "NobleMlDsa87FullByteProof.mlDsa87Ntt_sw_pcc_sound_nonvacuous"

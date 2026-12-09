@@ -874,8 +874,12 @@ fn detect_simd_loop(
                         None
                     };
                     if let (Some(disp_u64), Some(mask2)) = (disp_opt, mask2_opt) {
-                        if let Some(disp_i32) = fits_i32(disp_u64) {
-                            let end_byte = disp_u64.saturating_add(count.saturating_mul(4));
+                        if let (Some(disp_i32), Some(end_byte)) = (
+                            fits_i32(disp_u64),
+                            count
+                                .checked_mul(4)
+                                .and_then(|span| disp_u64.checked_add(span)),
+                        ) {
                             let temps = [off_slot, *v, *d_off, *d_mask];
                             if *i1 == off_slot
                                 && *i2 == *d_mask
@@ -886,6 +890,7 @@ fn detect_simd_loop(
                                 && !temps.contains(src)
                                 && !temps.contains(dst)
                                 && disp_i32 >= 0
+                                && i32::try_from(end_byte).is_ok()
                                 && (disp_u64 & 3) == 0
                                 && mask2
                                     .checked_add(4)
@@ -3080,8 +3085,21 @@ impl<'a> SuperoptEmitter<'a> {
                     self.emit_forward_overlap_guard(dst_r, dst_disp, src_r, fallback_lbl);
                 }
                 for c in 0..chunks {
-                    let s_disp = (c * 32) as i32;
-                    let d_disp = dst_disp + s_disp;
+                    let s_disp = c
+                        .checked_mul(32)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            CallError::new(
+                                "E_SUPEROPT_DISP_OVERFLOW",
+                                "Copy32 source displacement exceeds i32",
+                            )
+                        })?;
+                    let d_disp = dst_disp.checked_add(s_disp).ok_or_else(|| {
+                        CallError::new(
+                            "E_SUPEROPT_DISP_OVERFLOW",
+                            "Copy32 destination displacement overflows i32",
+                        )
+                    })?;
                     emit_vmovdqu_load(&mut self.code.cur, Ymm::Ymm0, src_r, s_disp, &mut self.stats);
                     emit_vmovdqu_store(&mut self.code.cur, dst_r, d_disp, Ymm::Ymm0, &mut self.stats);
                 }
@@ -4907,6 +4925,124 @@ fn p2_1_unaligned_copy32(buf.u8 %dst, buf.u8 %src, %unused2: i64, %unused3: i64)
         assert!(
             run_case(false, 28, 0, overflow_mask).is_none(),
             "Copy32 MUST fail closed without overflow on mask2 == u64::MAX - 3"
+        );
+    }
+
+    #[test]
+    fn p2_4_copy32_rejects_disp_plus_span_i32_overflow() {
+        let dst_slot = 0usize;
+        let src_slot = 1usize;
+        let iter_slot = 4usize;
+        let shl_const_slot = 10usize;
+        let count_slot = 11usize;
+        let disp_slot = 12usize;
+        let mask2_slot = 13usize;
+
+        let body = [
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shl,
+                dst: 20,
+                lhs: iter_slot,
+                rhs: shl_const_slot,
+            },
+            StoreWorldStmt::Load {
+                rc: MemRegionClass::Ram,
+                width: LoadWidth::U32,
+                dst: 22,
+                base: src_slot,
+                idx: 20,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 23,
+                lhs: 20,
+                rhs: disp_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst: 24,
+                lhs: 23,
+                rhs: mask2_slot,
+            },
+            StoreWorldStmt::Store {
+                rc: MemRegionClass::Ram,
+                width: StoreWidth::U32,
+                base: dst_slot,
+                idx: 24,
+                val: 22,
+            },
+        ]
+        .into_iter()
+        .rev()
+        .reduce(|acc, st| StoreWorldStmt::Pair(Box::new(st), Box::new(acc)))
+        .expect("non-empty Copy32 body");
+
+        let mut reads = BTreeMap::new();
+        count_slot_reads(&body, &mut reads);
+
+        let run_case = |count: u64, disp: u64, mask2: u64| {
+            let mut consts = BTreeMap::new();
+            consts.insert(shl_const_slot, 2u64);
+            consts.insert(count_slot, count);
+            consts.insert(disp_slot, disp);
+            consts.insert(mask2_slot, mask2);
+            detect_simd_loop(count_slot, iter_slot, &body, &consts, &reads)
+        };
+
+        // Exact P2-4 repro: `disp_u64 = 0x7fff_fffc`, `count = 16`, `mask2 = 0xffff_fffc`.
+        // `disp_u64` alone fits in `i32`, and `mask2 + 4 = 2^32 >= 0x7fff_fffc + 64`,
+        // but chunk 1's `dst_disp + 32` would overflow signed `i32`!
+        assert!(
+            run_case(16, 0x7fff_fffc, 0xffff_fffc).is_none(),
+            "Copy32 MUST reject disp=0x7fff_fffc, count=16, mask2=0xffff_fffc (i32 overflow)"
+        );
+        // Tight boundary: `0x7fff_ffc0 + 64 = 0x8000_0000` (1 past i32::MAX) MUST reject.
+        assert!(
+            run_case(16, 0x7fff_ffc0, 0xffff_fffc).is_none(),
+            "Copy32 MUST reject disp+span == 0x8000_0000 (exceeds i32::MAX)"
+        );
+        // Tight positive control: `0x7fff_ffbc + 64 = 0x7fff_fffc <= i32::MAX` fits in i32.
+        assert_eq!(
+            run_case(16, 0x7fff_ffbc, 0x7fff_fffc),
+            Some(SimdLoopPlan::Copy32 {
+                dst_slot,
+                dst_disp: 0x7fff_ffbc,
+                src_slot,
+                iter_slot,
+                chunks: 2,
+            })
+        );
+
+        // End-to-end compile check: `disp = 0x7fff_fffc, count = 16, mask2 = 0xffff_fffc`
+        // MUST fail closed to scalar without panicking or wrapping signed `i32`.
+        const OVERFLOW_DISP_COPY32_NSSA: &str = r#"
+@pre writable_const 0 4294967296
+@pre writable_const 1 64
+fn p2_4_overflow_disp_copy32(buf.u8 %dst, buf.u8 %src, %unused2: i64, %unused3: i64) -> i64 {
+  %c2 = const 2
+  %c16 = const 16
+  %disp = const 2147483644
+  %mask2 = const 4294967292
+  for %i in 0..%c16 {
+    %off = i64.shl %i, %c2
+    %v = buf.load.u32 %src, %off
+    %doff = i64.add %off, %disp
+    %dmask = i64.and %doff, %mask2
+    buf.store.u32 %dst, %dmask, %v
+  }
+  %z = const 0
+  ret %z
+}
+"#;
+        let opt = compile_store_world_ssa_superopt(OVERFLOW_DISP_COPY32_NSSA, None)
+            .expect("compile overflow-disp Copy32 kernel without panic");
+        assert_eq!(
+            opt.witness.stats.avx2_copy32_loops, 0,
+            "overflow-disp Copy32 loop MUST NOT be vectorized"
+        );
+        assert!(
+            opt.witness.simd_sites.is_empty(),
+            "overflow-disp Copy32 loop MUST emit zero SIMD sites"
         );
     }
 }
