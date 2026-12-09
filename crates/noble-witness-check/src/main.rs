@@ -1,0 +1,193 @@
+#![forbid(unsafe_code)]
+//! Standalone Out-of-Tree PCC Witness Checker CLI (`noble-witness-check`).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+
+use noble_pcc::cli::{cli_arg_val_checked, cli_has_flag, parse_opt_u64_checked};
+use noble_pcc::pcc_elf::DEFAULT_LEAN_BIN;
+use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
+use noble_witness_check::{
+    parse_lms_pubkey_hex, self_disclosure, verify_lms_manifest_json,
+    verify_option_b_export_standalone, verify_package_so_bytes, verify_receipt_json,
+    LiveReplayConfig, OptionBStandaloneRequest, ReceiptCheckOptions, WitnessCheckError,
+};
+
+fn print_usage() {
+    eprintln!(
+        "noble-witness-check {} — Standalone Out-of-Tree Noble PCC Witness Checker\n\
+         Subcommands:\n\
+           verify-lms-manifest    Verify SP 800-208 LMS_SHAKE_M32_H5 SpecProfileManifest\n\
+           verify-receipt         Offline structural check of ReleaseReceipt (never fabricates live replay)\n\
+           verify-package-so      Static zero-unsafe ELF64 + LMS verification of noble-package .so\n\
+           verify-option-b-export Verify Option B NDJSON ExportDag (+ optional --live-replay)\n\
+           self-disclosure        Emit exact TCB self-disclosure JSON",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn exit_json_err(status: &str, code: &str, msg: &str, exit_code: i32) -> ! {
+    let payload = serde_json::json!({ "status": status, "verified": false, "error_code": code, "error": msg });
+    println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+    std::process::exit(exit_code);
+}
+
+fn emit_ok<T: serde::Serialize>(val: &T) {
+    println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+}
+
+fn check_flag_allowlist(rest: &[String], cmd: &str, value_flags: &[&str], bool_flags: &[&str]) -> Result<(), WitnessCheckError> {
+    let mut seen = BTreeSet::new();
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let tok = rest[idx].as_str();
+        if value_flags.contains(&tok) {
+            if idx + 1 >= rest.len() {
+                return Err(WitnessCheckError::new("E_USAGE", format!("{cmd}: flag `{tok}` requires a value")));
+            }
+            idx += 2;
+        } else if bool_flags.contains(&tok) {
+            if !seen.insert(tok) {
+                return Err(WitnessCheckError::new("E_USAGE", format!("{cmd}: duplicate flag `{tok}`")));
+            }
+            idx += 1;
+        } else {
+            return Err(WitnessCheckError::new("E_USAGE", format!("{cmd}: unknown argument `{tok}`")));
+        }
+    }
+    Ok(())
+}
+
+fn opt_arg(rest: &[String], flag: &str) -> Result<Option<String>, WitnessCheckError> {
+    cli_arg_val_checked(rest, flag).map_err(|e| WitnessCheckError::new("E_USAGE", e.message))
+}
+
+fn req_arg(rest: &[String], flag: &str, cmd: &str) -> Result<String, WitnessCheckError> {
+    opt_arg(rest, flag)?.ok_or_else(|| WitnessCheckError::new("E_USAGE", format!("{cmd} requires {flag} <VALUE>")))
+}
+
+fn read_text(path: &str, label: &str) -> Result<String, WitnessCheckError> {
+    fs::read_to_string(path).map_err(|e| WitnessCheckError::new("E_IO", format!("failed reading {label} `{path}`: {e}")))
+}
+
+fn read_bytes(path: &str, label: &str) -> Result<Vec<u8>, WitnessCheckError> {
+    fs::read(path).map_err(|e| WitnessCheckError::new("E_IO", format!("failed reading {label} `{path}`: {e}")))
+}
+
+fn handle_result(res: Result<(), WitnessCheckError>) {
+    if let Err(err) = res {
+        let code = if err.code == "E_USAGE" || err.code == "E_IO" { 2 } else { 1 };
+        exit_json_err(if code == 2 { "error" } else { "rejected" }, err.code, &err.message, code);
+    }
+}
+
+fn run_verify_lms_manifest(rest: &[String]) -> Result<(), WitnessCheckError> {
+    check_flag_allowlist(rest, "verify-lms-manifest", &["--manifest", "--lms-pubkey-hex", "--obligation-sexp"], &[])?;
+    let raw_manifest = read_text(&req_arg(rest, "--manifest", "verify-lms-manifest")?, "manifest")?;
+    let pubkey = parse_lms_pubkey_hex(&req_arg(rest, "--lms-pubkey-hex", "verify-lms-manifest")?)?;
+    let raw_sexp = match opt_arg(rest, "--obligation-sexp")? { Some(p) => Some(read_text(&p, "obligation-sexp")?), None => None };
+    emit_ok(&verify_lms_manifest_json(&raw_manifest, &pubkey, &[], raw_sexp.as_deref())?);
+    Ok(())
+}
+
+fn run_verify_receipt(rest: &[String]) -> Result<(), WitnessCheckError> {
+    check_flag_allowlist(
+        rest, "verify-receipt",
+        &["--receipt", "--manifest", "--lms-pubkey-hex", "--expected-claim-id", "--expected-artifact-blake3"], &[],
+    )?;
+    let raw_receipt = read_text(&req_arg(rest, "--receipt", "verify-receipt")?, "receipt")?;
+    let raw_manifest = match opt_arg(rest, "--manifest")? { Some(p) => Some(read_text(&p, "manifest")?), None => None };
+    let pubkey_hex = opt_arg(rest, "--lms-pubkey-hex")?;
+    let expected_claim = opt_arg(rest, "--expected-claim-id")?;
+    let expected_artifact = opt_arg(rest, "--expected-artifact-blake3")?;
+    let witness = verify_receipt_json(&raw_receipt, &ReceiptCheckOptions {
+        expected_claim_id_hex: expected_claim.as_deref(),
+        expected_artifact_blake3_hex: expected_artifact.as_deref(),
+        manifest_json: raw_manifest.as_deref(),
+        lms_pubkey_hex: pubkey_hex.as_deref(),
+        resolved_sw_imports: &[],
+    })?;
+    emit_ok(&witness);
+    Ok(())
+}
+
+fn run_verify_package_so(rest: &[String]) -> Result<(), WitnessCheckError> {
+    check_flag_allowlist(rest, "verify-package-so", &["--so", "--manifest", "--lms-pubkey-hex", "--symbol"], &[])?;
+    let so_bytes = read_bytes(&req_arg(rest, "--so", "verify-package-so")?, ".so")?;
+    let raw_manifest = read_text(&req_arg(rest, "--manifest", "verify-package-so")?, "manifest")?;
+    let pubkey = parse_lms_pubkey_hex(&req_arg(rest, "--lms-pubkey-hex", "verify-package-so")?)?;
+    let symbol = opt_arg(rest, "--symbol")?;
+    emit_ok(&verify_package_so_bytes(&so_bytes, &raw_manifest, &pubkey, symbol.as_deref())?);
+    Ok(())
+}
+
+fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> {
+    check_flag_allowlist(
+        rest, "verify-option-b-export",
+        &["--ndjson", "--manifest", "--lms-pubkey-hex", "--target-theorem", "--artifact-def", "--artifact-len", "--candidate-ssa-blake3", "--artifact-blake3", "--lean-bin", "--timeout-ms"],
+        &["--live-replay", "--artifact-chunked"],
+    )?;
+    let raw_ndjson = read_bytes(&req_arg(rest, "--ndjson", "verify-option-b-export")?, "ndjson")?;
+    let raw_manifest = read_text(&req_arg(rest, "--manifest", "verify-option-b-export")?, "manifest")?;
+    let pubkey = parse_lms_pubkey_hex(&req_arg(rest, "--lms-pubkey-hex", "verify-option-b-export")?)?;
+    let target_theorem = req_arg(rest, "--target-theorem", "verify-option-b-export")?;
+    let artifact_def = opt_arg(rest, "--artifact-def")?;
+    let artifact_len = match parse_opt_u64_checked(rest, "--artifact-len").map_err(|e| WitnessCheckError::new("E_USAGE", e.message))? {
+        Some(n) => Some(usize::try_from(n).map_err(|_| WitnessCheckError::new("E_USAGE", "--artifact-len exceeds usize"))?),
+        None => None,
+    };
+    let artifact_chunked = cli_has_flag(rest, "--artifact-chunked").then_some(true);
+    let candidate_ssa = opt_arg(rest, "--candidate-ssa-blake3")?;
+    let artifact_b3 = opt_arg(rest, "--artifact-blake3")?;
+    let lean_bin = opt_arg(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string());
+    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
+        .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
+        .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
+    let replay_cfg = cli_has_flag(rest, "--live-replay").then(|| LiveReplayConfig { lean_bin: PathBuf::from(lean_bin), timeout_ms });
+    let witness = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+        raw_ndjson: &raw_ndjson,
+        manifest_json: &raw_manifest,
+        pubkey: &pubkey,
+        resolved_sw_imports: &[],
+        target_theorem: &target_theorem,
+        artifact_def_override: artifact_def.as_deref(),
+        artifact_len_override: artifact_len,
+        artifact_chunked_override: artifact_chunked,
+        candidate_ssa_override: candidate_ssa.as_deref(),
+        artifact_blake3_override: artifact_b3.as_deref(),
+        live_replay: replay_cfg.as_ref(),
+    })?;
+    emit_ok(&witness);
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--version" {
+        println!("noble-witness-check {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
+        print_usage();
+        return;
+    }
+    let Some(sub) = args.get(1).map(String::as_str) else {
+        print_usage();
+        std::process::exit(2);
+    };
+    let rest = &args[2..];
+    match sub {
+        "verify-lms-manifest" => handle_result(run_verify_lms_manifest(rest)),
+        "verify-receipt" => handle_result(run_verify_receipt(rest)),
+        "verify-package-so" => handle_result(run_verify_package_so(rest)),
+        "verify-option-b-export" => handle_result(run_verify_option_b_export(rest)),
+        "self-disclosure" => {
+            if !rest.is_empty() {
+                exit_json_err("error", "E_USAGE", &format!("self-disclosure accepts no arguments, got `{}`", rest[0]), 2);
+            }
+            emit_ok(&self_disclosure());
+        }
+        other => exit_json_err("error", "E_USAGE", &format!("unknown subcommand `{other}`"), 2),
+    }
+}

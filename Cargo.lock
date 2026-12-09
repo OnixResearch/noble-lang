@@ -149,6 +149,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-witness-check"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-pcc",
+ "noble-pcc-core",
+ "noble-ssa",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
