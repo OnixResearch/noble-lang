@@ -1,0 +1,633 @@
+#![forbid(unsafe_code)]
+//! Real `iroh` 1.5.0 QUIC Transport Adapter (strictly outside Noble's TCB).
+//!
+//! Uses real `iroh::Endpoint` + TLS 1.3 QUIC streams with ALPN `noble-world-store/v1`
+//! to serve and fetch:
+//! - Demand-filtered `DocIndex` listings (`impl/<abi_id>/*`)
+//! - BLAKE3-verified `ImplBundle` blobs bounded strictly by `MAX_BUNDLE_BYTES`.
+//!
+//! Every peer is treated as Byzantine / untrusted: received blobs are size-capped
+//! on the wire, BLAKE3-verified against their requested hash, and handed to
+//! `WorldStoreSyncEngine` + `AdmissionVerifierPort` before any slot admission.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, EndpointId};
+use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
+
+use crate::core::{
+    reject_duplicate_json_keys, AbiId, AuthorId, BlobStorePort, BundleHash, CoreError,
+    DiscoveryPort, DocIndexEntry, DocIndexPort, DocKey, ImplBundle, MAX_BUNDLE_BYTES,
+    MAX_DOCS_PER_ABI,
+};
+
+/// ALPN protocol identifier for Noble's zero-trust world-store QUIC transport.
+pub const NOBLE_WORLD_STORE_ALPN: &[u8] = b"noble-world-store/v1";
+
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_INDEX_RESPONSE_BYTES: usize = 512 * 1024;
+const RESP_STATUS_OK: u8 = 0x00;
+const RESP_STATUS_ERR: u8 = 0x01;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum WireRequest {
+    ListImpls {
+        abi_id_hex: String,
+        max_entries: usize,
+    },
+    FetchBlob {
+        bundle_hash_hex: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireIndexEntry {
+    key: String,
+    author: String,
+    blob_hash_hex: String,
+    claimed_len: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireIndexResponse {
+    entries: Vec<WireIndexEntry>,
+}
+
+#[derive(Debug, Default)]
+struct PeerStoreState {
+    blobs: BTreeMap<BundleHash, Vec<u8>>,
+    entries: Vec<DocIndexEntry>,
+}
+
+/// Real Iroh QUIC peer serving an untrusted doc index and content-addressed blob store.
+#[derive(Clone)]
+pub struct IrohPeerNode {
+    endpoint: Endpoint,
+    state: Arc<RwLock<PeerStoreState>>,
+}
+
+impl IrohPeerNode {
+    /// Bind a real `iroh::Endpoint` using `presets::Minimal` (offline / loopback safe).
+    pub async fn bind_loopback() -> Result<Self, CoreError> {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .alpns(vec![NOBLE_WORLD_STORE_ALPN.to_vec()])
+            .bind()
+            .await
+            .map_err(|e| CoreError::Transport(format!("iroh endpoint bind failed: {e}")))?;
+        Ok(Self {
+            endpoint,
+            state: Arc::new(RwLock::new(PeerStoreState::default())),
+        })
+    }
+
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    /// Publish a self-consistent `ImplBundle` to this peer's blob store and doc index.
+    pub fn publish_bundle(
+        &self,
+        author: AuthorId,
+        bundle: &ImplBundle,
+    ) -> Result<BundleHash, CoreError> {
+        let wire_bytes = bundle.to_wire_bytes()?;
+        let blob_hash = BundleHash::of_bytes(&wire_bytes);
+        let entry = DocIndexEntry {
+            key: bundle.doc_key(),
+            author,
+            blob_hash: blob_hash.clone(),
+            claimed_len: wire_bytes.len() as u64,
+        };
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Transport("peer store lock poisoned".to_string()))?;
+        guard.blobs.insert(blob_hash.clone(), wire_bytes);
+        guard.entries.push(entry);
+        Ok(blob_hash)
+    }
+
+    /// Insert arbitrary raw bytes under an arbitrary `DocIndexEntry` (used for
+    /// hostile-peer tamper tests over real QUIC).
+    pub fn publish_raw_entry(&self, entry: DocIndexEntry, raw_bytes: Vec<u8>) -> Result<(), CoreError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Transport("peer store lock poisoned".to_string()))?;
+        guard.blobs.insert(entry.blob_hash.clone(), raw_bytes);
+        guard.entries.push(entry);
+        Ok(())
+    }
+
+    /// Spawn the background QUIC accept loop for this peer.
+    pub fn spawn_accept_loop(&self) -> JoinHandle<()> {
+        let endpoint = self.endpoint.clone();
+        let state = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let state_conn = Arc::clone(&state);
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            let state_stream = Arc::clone(&state_conn);
+                            tokio::spawn(async move {
+                                let _ = handle_bi_stream(&state_stream, &mut send, &mut recv).await;
+                            });
+                        }
+                    }
+                });
+            }
+        })
+    }
+
+    /// Gracefully close the underlying Iroh QUIC endpoint.
+    pub async fn close(self) {
+        self.endpoint.close().await;
+    }
+}
+
+async fn write_frame(
+    send: &mut iroh::endpoint::SendStream,
+    status: u8,
+    payload: &[u8],
+) -> Result<(), CoreError> {
+    let len_u32 = u32::try_from(payload.len())
+        .map_err(|_| CoreError::Transport("frame length overflows u32".to_string()))?;
+    send.write_all(&[status])
+        .await
+        .map_err(|e| CoreError::Transport(format!("QUIC write status failed: {e}")))?;
+    send.write_all(&len_u32.to_be_bytes())
+        .await
+        .map_err(|e| CoreError::Transport(format!("QUIC write len failed: {e}")))?;
+    send.write_all(payload)
+        .await
+        .map_err(|e| CoreError::Transport(format!("QUIC write payload failed: {e}")))?;
+    send.finish()
+        .map_err(|e| CoreError::Transport(format!("QUIC finish failed: {e}")))?;
+    Ok(())
+}
+
+async fn read_bounded_payload(
+    recv: &mut iroh::endpoint::RecvStream,
+    max_bytes: usize,
+) -> Result<(u8, Vec<u8>), CoreError> {
+    let mut header = [0u8; 5];
+    recv.read_exact(&mut header)
+        .await
+        .map_err(|e| CoreError::Transport(format!("QUIC read header failed: {e}")))?;
+    let status = header[0];
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len > max_bytes {
+        return Err(CoreError::BundleTooLarge {
+            actual: len,
+            max: max_bytes,
+        });
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| CoreError::Transport(format!("QUIC read body failed: {e}")))?;
+    Ok((status, buf))
+}
+
+async fn handle_bi_stream(
+    state: &Arc<RwLock<PeerStoreState>>,
+    send: &mut iroh::endpoint::SendStream,
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<(), CoreError> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(|e| CoreError::Transport(format!("read req len failed: {e}")))?;
+    let req_len = u32::from_be_bytes(len_buf) as usize;
+    if req_len > MAX_REQUEST_BYTES {
+        let _ = write_frame(send, RESP_STATUS_ERR, b"request too large").await;
+        return Ok(());
+    }
+    let mut req_buf = vec![0u8; req_len];
+    recv.read_exact(&mut req_buf)
+        .await
+        .map_err(|e| CoreError::Transport(format!("read req body failed: {e}")))?;
+
+    let req: WireRequest = match serde_json::from_slice(&req_buf) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("bad request JSON: {e}");
+            let _ = write_frame(send, RESP_STATUS_ERR, msg.as_bytes()).await;
+            return Ok(());
+        }
+    };
+
+    match req {
+        WireRequest::ListImpls {
+            abi_id_hex,
+            max_entries,
+        } => {
+            let abi_id = match AbiId::parse_hex(&abi_id_hex) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = write_frame(send, RESP_STATUS_ERR, e.to_string().as_bytes()).await;
+                    return Ok(());
+                }
+            };
+            let capped = max_entries.min(MAX_DOCS_PER_ABI + 1);
+            let entries: Vec<WireIndexEntry> = {
+                let guard = state
+                    .read()
+                    .map_err(|_| CoreError::Transport("peer store lock poisoned".to_string()))?;
+                guard
+                    .entries
+                    .iter()
+                    .filter(|e| match &e.key {
+                        DocKey::Impl { abi_id: a, .. } => a == &abi_id,
+                        DocKey::Spec { .. } | DocKey::Contract { .. } => false,
+                    })
+                    .take(capped)
+                    .map(|e| WireIndexEntry {
+                        key: e.key.to_key_string(),
+                        author: e.author.as_str().to_string(),
+                        blob_hash_hex: e.blob_hash.to_hex(),
+                        claimed_len: e.claimed_len,
+                    })
+                    .collect()
+            };
+            let resp = WireIndexResponse { entries };
+            let bytes = serde_json::to_vec(&resp)
+                .map_err(|e| CoreError::Transport(format!("encode index resp failed: {e}")))?;
+            write_frame(send, RESP_STATUS_OK, &bytes).await
+        }
+        WireRequest::FetchBlob { bundle_hash_hex } => {
+            let hash = match BundleHash::parse_hex(&bundle_hash_hex) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = write_frame(send, RESP_STATUS_ERR, e.to_string().as_bytes()).await;
+                    return Ok(());
+                }
+            };
+            let maybe_blob = {
+                let guard = state
+                    .read()
+                    .map_err(|_| CoreError::Transport("peer store lock poisoned".to_string()))?;
+                guard.blobs.get(&hash).cloned()
+            };
+            match maybe_blob {
+                Some(bytes) => write_frame(send, RESP_STATUS_OK, &bytes).await,
+                None => write_frame(send, RESP_STATUS_ERR, b"blob not found").await,
+            }
+        }
+    }
+}
+
+/// Real Iroh QUIC client implementing `DiscoveryPort`, `DocIndexPort`, and `BlobStorePort`
+/// across one or more remote `EndpointAddr`s.
+pub struct IrohRemoteClient {
+    endpoint: Endpoint,
+    peers: RwLock<Vec<EndpointAddr>>,
+    handle: Handle,
+}
+
+impl IrohRemoteClient {
+    /// Bind a local client `iroh::Endpoint` (`presets::Minimal`) attached to the active Tokio runtime.
+    pub async fn bind_loopback(initial_peers: Vec<EndpointAddr>) -> Result<Self, CoreError> {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .bind()
+            .await
+            .map_err(|e| CoreError::Transport(format!("iroh client bind failed: {e}")))?;
+        Ok(Self {
+            endpoint,
+            peers: RwLock::new(initial_peers),
+            handle: Handle::current(),
+        })
+    }
+
+    /// Add another remote peer address to query during sync.
+    pub fn add_peer(&self, addr: EndpointAddr) -> Result<(), CoreError> {
+        let mut guard = self
+            .peers
+            .write()
+            .map_err(|_| CoreError::Transport("peers lock poisoned".to_string()))?;
+        guard.push(addr);
+        Ok(())
+    }
+
+    pub async fn close(self) {
+        self.endpoint.close().await;
+    }
+
+    async fn rpc_peer(
+        &self,
+        addr: EndpointAddr,
+        req: &WireRequest,
+        max_resp_bytes: usize,
+    ) -> Result<Vec<u8>, CoreError> {
+        let conn = self
+            .endpoint
+            .connect(addr, NOBLE_WORLD_STORE_ALPN)
+            .await
+            .map_err(|e| CoreError::Transport(format!("iroh connect failed: {e}")))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| CoreError::Transport(format!("iroh open_bi failed: {e}")))?;
+
+        let req_bytes = serde_json::to_vec(req)
+            .map_err(|e| CoreError::Transport(format!("encode req failed: {e}")))?;
+        let req_len = u32::try_from(req_bytes.len())
+            .map_err(|_| CoreError::Transport("req too large".to_string()))?;
+        send.write_all(&req_len.to_be_bytes())
+            .await
+            .map_err(|e| CoreError::Transport(format!("write req len failed: {e}")))?;
+        send.write_all(&req_bytes)
+            .await
+            .map_err(|e| CoreError::Transport(format!("write req body failed: {e}")))?;
+        send.finish()
+            .map_err(|e| CoreError::Transport(format!("finish req stream failed: {e}")))?;
+
+        let (status, payload) = read_bounded_payload(&mut recv, max_resp_bytes).await?;
+        conn.close(0u32.into(), b"done");
+
+        if status != RESP_STATUS_OK {
+            let msg = String::from_utf8_lossy(&payload).to_string();
+            return Err(CoreError::Transport(format!("peer error: {msg}")));
+        }
+        Ok(payload)
+    }
+
+    fn peer_snapshot(&self) -> Result<Vec<EndpointAddr>, CoreError> {
+        let guard = self
+            .peers
+            .read()
+            .map_err(|_| CoreError::Transport("peers lock poisoned".to_string()))?;
+        Ok(guard.clone())
+    }
+}
+
+impl DiscoveryPort for IrohRemoteClient {
+    fn discovered_peers(&self) -> Vec<String> {
+        match self.peers.read() {
+            Ok(guard) => guard.iter().map(|p| p.id.to_string()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+impl DocIndexPort for IrohRemoteClient {
+    fn publish_entry(&self, _entry: DocIndexEntry) -> Result<(), CoreError> {
+        Err(CoreError::Transport(
+            "IrohRemoteClient is read-only; publish via IrohPeerNode".to_string(),
+        ))
+    }
+
+    fn list_impls_for_abi(
+        &self,
+        abi_id: &AbiId,
+        max_entries: usize,
+    ) -> Result<Vec<DocIndexEntry>, CoreError> {
+        let peers = self.peer_snapshot()?;
+        let req = WireRequest::ListImpls {
+            abi_id_hex: abi_id.to_hex(),
+            max_entries,
+        };
+        tokio::task::block_in_place(|| {
+            self.handle.block_on(async {
+                let mut combined = Vec::new();
+                for addr in peers {
+                    if combined.len() >= max_entries {
+                        break;
+                    }
+                    let raw = self.rpc_peer(addr, &req, MAX_INDEX_RESPONSE_BYTES).await?;
+                    reject_duplicate_json_keys(&raw)?;
+                    let resp: WireIndexResponse = serde_json::from_slice(&raw)
+                        .map_err(|e| CoreError::MalformedJson(format!("index response: {e}")))?;
+                    for item in resp.entries {
+                        if combined.len() >= max_entries {
+                            break;
+                        }
+                        let key = DocKey::parse(&item.key)?;
+                        let author = AuthorId::parse(&item.author)?;
+                        let blob_hash = BundleHash::parse_hex(&item.blob_hash_hex)?;
+                        combined.push(DocIndexEntry {
+                            key,
+                            author,
+                            blob_hash,
+                            claimed_len: item.claimed_len,
+                        });
+                    }
+                }
+                Ok(combined)
+            })
+        })
+    }
+}
+
+impl BlobStorePort for IrohRemoteClient {
+    fn put_blob(&self, _bytes: &[u8]) -> Result<BundleHash, CoreError> {
+        Err(CoreError::Transport(
+            "IrohRemoteClient is read-only; publish via IrohPeerNode".to_string(),
+        ))
+    }
+
+    fn get_blob(&self, hash: &BundleHash, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
+        let capped = max_bytes.min(MAX_BUNDLE_BYTES);
+        let peers = self.peer_snapshot()?;
+        let req = WireRequest::FetchBlob {
+            bundle_hash_hex: hash.to_hex(),
+        };
+        tokio::task::block_in_place(|| {
+            self.handle.block_on(async {
+                let mut last_err = CoreError::Transport("no peers configured".to_string());
+                for addr in peers {
+                    match self.rpc_peer(addr, &req, capped).await {
+                        Ok(bytes) => return Ok(bytes),
+                        Err(err) => last_err = err,
+                    }
+                }
+                Err(last_err)
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{
+        AdmissionReceipt, AdmissionVerdict, AdmissionVerifierPort, Blake3Hex32, CandidateOutcome,
+        ContractId, ImplBundleParams, InMemorySlotTable, IsaTarget, SlotTablePort, SpecId,
+        SyncRejectionReason, WorldStoreSyncEngine,
+    };
+
+    struct LoopbackStrictVerifier;
+
+    impl AdmissionVerifierPort for LoopbackStrictVerifier {
+        fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
+            if bundle.witness_payload() == "LIVE_TRIPLE_KERNEL_REPLAY_OK" {
+                AdmissionVerdict::Verified(AdmissionReceipt::from_live_verified_verdict(
+                    bundle.abi_id().clone(),
+                    bundle.artifact_blake3().clone(),
+                    bundle.bundle_blake3().clone(),
+                    bundle.claimed_step_bound(),
+                    bundle.claimed_stack_bytes(),
+                    "loopback-verified".to_string(),
+                ))
+            } else {
+                AdmissionVerdict::Rejected {
+                    code: "E_UNVERIFIED".to_string(),
+                    reason: "witness rejected".to_string(),
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_two_peer_iroh_quic_hotswap_and_hostile_tamper_rejection() {
+        let spec_id = SpecId::from_digest(Blake3Hex32::of_bytes(b"spec-chacha20"));
+        let contract_id = ContractId::from_digest(Blake3Hex32::of_bytes(b"contract-chacha20"));
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-chacha20-x86_64"));
+
+        // Peer A: honest publisher over real Iroh QUIC.
+        let peer_a = IrohPeerNode::bind_loopback().await.unwrap();
+        let peer_a_task = peer_a.spawn_accept_loop();
+
+        // v1 (slow: 200 steps, 128 stack).
+        let v1 = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Avx2,
+            claimed_step_bound: 200,
+            claimed_stack_bytes: 128,
+            artifact_bytes: vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3],
+            witness_payload: "LIVE_TRIPLE_KERNEL_REPLAY_OK".to_string(),
+        })
+        .unwrap();
+        peer_a
+            .publish_bundle(AuthorId::parse("peer-a").unwrap(), &v1)
+            .unwrap();
+
+        // Peer B: subscriber client over real Iroh QUIC.
+        let peer_b = IrohRemoteClient::bind_loopback(vec![peer_a.endpoint_addr()])
+            .await
+            .unwrap();
+        assert_eq!(peer_b.discovered_peers().len(), 1);
+
+        let mut engine = WorldStoreSyncEngine::new();
+        engine.subscribe(abi_id.clone());
+        let verifier = LoopbackStrictVerifier;
+        let mut slots = InMemorySlotTable::new();
+
+        // Sync 1: Peer B fetches v1 from Peer A over real Iroh QUIC and installs it.
+        let rep1 = engine
+            .sync_once(&peer_b, &peer_b, &verifier, &mut slots)
+            .unwrap();
+        assert_eq!(rep1.installed_or_swapped, 1);
+        assert_eq!(rep1.rejected, 0);
+        assert_eq!(
+            slots.current_slot(&abi_id).unwrap().artifact_blake3(),
+            v1.artifact_blake3()
+        );
+        assert_eq!(
+            slots.current_slot(&abi_id).unwrap().rank().proven_step_bound(),
+            200
+        );
+
+        // Peer A publishes v2 (faster: 80 steps, 64 stack) for exact same abi_id.
+        let v2 = ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Avx512,
+            claimed_step_bound: 80,
+            claimed_stack_bytes: 64,
+            artifact_bytes: vec![0x31, 0xc0, 0xc3],
+            witness_payload: "LIVE_TRIPLE_KERNEL_REPLAY_OK".to_string(),
+        })
+        .unwrap();
+        peer_a
+            .publish_bundle(AuthorId::parse("peer-a").unwrap(), &v2)
+            .unwrap();
+
+        // Sync 2: Peer B pulls v2 over real Iroh QUIC and atomically hot-swaps v1 -> v2!
+        let rep2 = engine
+            .sync_once(&peer_b, &peer_b, &verifier, &mut slots)
+            .unwrap();
+        assert_eq!(rep2.installed_or_swapped, 1);
+        assert_eq!(rep2.rejected, 0);
+        assert_eq!(
+            slots.current_slot(&abi_id).unwrap().artifact_blake3(),
+            v2.artifact_blake3()
+        );
+        assert_eq!(
+            slots.current_slot(&abi_id).unwrap().rank().proven_step_bound(),
+            80
+        );
+
+        // Peer C (hostile): advertises a 1-bit-tampered blob claiming 10x better bound (8 steps, 16 stack)!
+        let peer_c = IrohPeerNode::bind_loopback().await.unwrap();
+        let peer_c_task = peer_c.spawn_accept_loop();
+
+        let fake_fast = ImplBundle::build(ImplBundleParams {
+            spec_id,
+            contract_id,
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Avx512,
+            claimed_step_bound: 8,
+            claimed_stack_bytes: 16,
+            artifact_bytes: vec![0x90, 0xc3],
+            witness_payload: "LIVE_TRIPLE_KERNEL_REPLAY_OK".to_string(),
+        })
+        .unwrap();
+        let mut tampered_bytes = fake_fast.to_wire_bytes().unwrap();
+        let advertised_hash = BundleHash::of_bytes(&tampered_bytes);
+        // Flip 1 bit in the served blob bytes!
+        let flip_idx = tampered_bytes.len() / 2;
+        tampered_bytes[flip_idx] ^= 0x01;
+        peer_c
+            .publish_raw_entry(
+                DocIndexEntry {
+                    key: fake_fast.doc_key(),
+                    author: AuthorId::parse("peer-c-hostile").unwrap(),
+                    blob_hash: advertised_hash,
+                    claimed_len: tampered_bytes.len() as u64,
+                },
+                tampered_bytes,
+            )
+            .unwrap();
+
+        peer_b.add_peer(peer_c.endpoint_addr()).unwrap();
+
+        // Sync 3: Peer B pulls from Peer A + Hostile Peer C; rejects tampered blob fail-closed and retains v2!
+        let rep3 = engine
+            .sync_once(&peer_b, &peer_b, &verifier, &mut slots)
+            .unwrap();
+        assert_eq!(rep3.installed_or_swapped, 0);
+        assert!(rep3.rejected >= 1);
+        assert!(rep3.outcomes.iter().any(|o| matches!(
+            o,
+            CandidateOutcome::Rejected {
+                author,
+                reason: SyncRejectionReason::BlobIntegrityMismatch { .. },
+                ..
+            } if author == "peer-c-hostile"
+        )));
+        // Active slot MUST still be v2!
+        let active = slots.current_slot(&abi_id).unwrap();
+        assert_eq!(active.artifact_blake3(), v2.artifact_blake3());
+        assert_eq!(active.rank().proven_step_bound(), 80);
+
+        peer_b.close().await;
+        peer_a_task.abort();
+        peer_c_task.abort();
+        peer_a.close().await;
+        peer_c.close().await;
+    }
+}

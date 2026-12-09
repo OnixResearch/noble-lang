@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "noble-iroh-store"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Zero-trust distributed code/proof store adapter over Iroh QUIC (strictly outside Noble TCB)"
+
+[dependencies]
+blake3 = "1.8.9"
+hex = "0.4.3"
+iroh = { version = "1.5.0", default-features = false, features = ["tls-ring"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
+
+[lints.rust]
+unsafe_code = "forbid"
