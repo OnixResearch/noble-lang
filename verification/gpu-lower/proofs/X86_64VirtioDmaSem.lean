@@ -7369,4 +7369,551 @@ theorem neg_x86_forbidden_load_and_discard_refuted :
     intro hAll
     exact hRefute _ rfl (hAll _ (List.Mem.head _))
 
+/-! ### 9.6 Full-Cycle Real-x86_64 All-3-Tiers Theorem (`virtio_rx_full_cycle_x86_all_3tiers_device_mem_isolated`) -/
+
+/-- **Full-Cycle Real-x86_64 All-3-Tiers Device-Memory Isolation Theorem
+(`virtio_rx_full_cycle_x86_all_3tiers_device_mem_isolated`)**:
+Exposes ALL THREE memory-ownership tiers explicitly and separately on the real x86_64 binary
+`proc : VerifiedX86PktProcessor3Tier` executed via `execX86MemAbiLogged` between
+`virtio_rx_consume_validate` (`lfence`) and `virtio_rx_recycle_avail` (`sfence`):
+1. **Tier 1 (Write restriction)**: every byte outside `[bufPtr, bufPtr + pktLen)` is unchanged;
+   every device-owned descriptor buffer and `used_ring` are unmutated across all 3 stages;
+   full-cycle `memFramePreserved` holds.
+2. **Tier 2 (Read-dependence / non-interference on real `execX86MemAbiLogged`)**: for any
+   alternative memory `mAlt` agreeing on `[bufPtr, bufPtr + pktLen)` — and specifically for any
+   arbitrary mutation of any device-owned descriptor buffer `pktBuf j` (`owner1 j = .device`) —
+   `execX86MemAbiLogged` yields identical return value `rax`, identical post-state bytes inside
+   `[bufPtr, bufPtr + pktLen)`, and identical instruction-derived trace `procTrace`.
+3. **Tier 3 (Execution-level issued-access restriction)**: every access in the instruction-derived
+   `procTrace` lies strictly inside `[bufPtr, bufPtr + pktLen)` with zero touches to any
+   device-owned descriptor buffer, `used_ring`, `avail_ring`, `owner_table`, `shadow_avail_idx`,
+   or `state_out`. -/
+theorem virtio_rx_full_cycle_x86_all_3tiers_device_mem_isolated
+    (initConsume : MemAbiInitState)
+    (availBase shadowBase : BitVec 64)
+    (devOracle : Nat → BitVec 64 → UInt8)
+    (pollHyp : SingleCorePollModeHyp)
+    (layout : VirtioRxRingLayout initConsume.rdi availBase initConsume.rsi shadowBase initConsume.rdx)
+    (proc : VerifiedX86PktProcessor3Tier)
+    (hpreC : virtioConsumePrecond initConsume pollHyp)
+    (hWf0 : ownerTableWellFormed initConsume.mem0 initConsume.rsi)
+    (hCapFits : ∀ j : Fin 256, initConsume.rcx.toInt ≤ ((layout.pktBufCap j).toNat : Int))
+    (hnwA : noWrapB (availBase, AVAIL_RING_BYTES) = true)
+    (hnwSh : noWrapB (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdAO : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rsi, OWNER_TABLE_BYTES) = true)
+    (hdASh : rangesDisjointB (availBase, AVAIL_RING_BYTES) (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdOSh : rangesDisjointB (initConsume.rsi, OWNER_TABLE_BYTES) (shadowBase, SHADOW_IDX_BYTES) = true)
+    (hdARZ : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rsp0 - 128#64, 128#64) = true)
+    (hdShRZ : rangesDisjointB (shadowBase, SHADOW_IDX_BYTES) (initConsume.rsp0 - 128#64, 128#64) = true)
+    (hdAU : rangesDisjointB (availBase, AVAIL_RING_BYTES) (initConsume.rdi, USED_RING_BYTES) = true)
+    (hdShU : rangesDisjointB (shadowBase, SHADOW_IDX_BYTES) (initConsume.rdi, USED_RING_BYTES) = true)
+    (hNonEmpty : readU16 (devOracle 0) (initConsume.rdi + 2#64) ≠ readU16 initConsume.mem0 initConsume.rdx)
+    (hIdLt : (readU32 (devOracle 1) (initConsume.rdi + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))).toNat < 256)
+    (hDevOwned : initConsume.mem0 (initConsume.rsi + BitVec.zeroExtend 64 (readU32 (devOracle 1) (initConsume.rdi + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256))))) = 1)
+    (hLenOk : (BitVec.zeroExtend 64 (readU32 (devOracle 2) (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256))))).toInt ≤ initConsume.rcx.toInt) :
+    let usedBase := initConsume.rdi
+    let ownerBase := initConsume.rsi
+    let stateOutBase := initConsume.rdx
+    let elemId := readU32 (devOracle 1) (usedBase + BitVec.ofNat 64 (4 + 8 * ((readU16 initConsume.mem0 stateOutBase).toNat % 256)))
+    let d : Fin 256 := ⟨elemId.toNat, hIdLt⟩
+    let cfgC : DmaConfig :=
+      { usedRingBase := some usedBase, availRingBase := none,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let cfgR : DmaConfig :=
+      { usedRingBase := none, availRingBase := some availBase,
+        mmioNotifyAddr := none, devOracle := devOracle }
+    let writableC : List MemRange := [(ownerBase, OWNER_TABLE_BYTES), (stateOutBase, STATE_OUT_BYTES)]
+    let writableR : List MemRange :=
+      [(availBase, AVAIL_RING_BYTES), (ownerBase, OWNER_TABLE_BYTES), (shadowBase, SHADOW_IDX_BYTES)]
+    ∃ (postC postR : DmaPostState) (postP : MemAbiPostState) (procTrace : List IssuedAccess),
+      execVirtioDmaAbi cfgC virtioRxConsumeValidateBytes writableC 32 initConsume = some postC ∧
+      postC.abi.rax = 1#64 ∧
+      let pktLen := readU64 postC.abi.mem (stateOutBase + 16#64)
+      let bufPtr := layout.pktBufBase d
+      execX86MemAbiLogged proc.code (proc.writableOf bufPtr pktLen.toNat)
+        (proc.fuelOfLen pktLen.toNat) (mkX86PktInit bufPtr pktLen.toNat postC.abi.mem) =
+        some (postP, procTrace) ∧
+      let initRecycle : MemAbiInitState :=
+        { initConsume with
+          rdi := availBase, rsi := ownerBase, rdx := shadowBase,
+          rcx := readU64 postC.abi.mem (stateOutBase + 8#64),
+          mem0 := postP.mem }
+      execVirtioDmaAbi cfgR virtioRxRecycleAvailBytes writableR 24 initRecycle = some postR ∧
+      postR.abi.rax = 1#64 ∧
+      let owner0 := ownerTableOf initConsume.mem0 ownerBase
+      let owner1 := ownerTableOf postP.mem ownerBase
+      let owner2 := ownerTableOf postR.abi.mem ownerBase
+      -- Ownership conservation & DMA ordering
+      cpuOwnedCount owner0 + deviceOwnedCount owner0 = 256 ∧
+      cpuOwnedCount owner1 + deviceOwnedCount owner1 = 256 ∧
+      cpuOwnedCount owner2 + deviceOwnedCount owner2 = 256 ∧
+      owner0 d = .device ∧ owner1 d = .cpu ∧ owner2 d = .device ∧ owner2 = owner0 ∧
+      zeroDoubleFetch postC.trace ∧
+      dmaAcquireOrdered postC.trace ∧
+      dmaReleaseBarrierOrdered postR.trace ∧
+      -- Tier 1: write restriction
+      (∀ a : BitVec 64, ¬ byteInCpuBuf a bufPtr pktLen.toNat → postP.mem a = postC.abi.mem a) ∧
+      (∀ j : Fin 256, owner1 j = .device → ∀ a : BitVec 64,
+        inRange a (layout.pktBufBase j, layout.pktBufCap j) →
+          postC.abi.mem a = initConsume.mem0 a ∧
+          postP.mem a = initConsume.mem0 a ∧
+          postR.abi.mem a = initConsume.mem0 a) ∧
+      (∀ a : BitVec 64, inRange a (usedBase, USED_RING_BYTES) →
+        postC.abi.mem a = initConsume.mem0 a ∧
+        postP.mem a = initConsume.mem0 a ∧
+        postR.abi.mem a = initConsume.mem0 a) ∧
+      memFramePreserved initConsume.mem0 postR.abi.mem
+        [(ownerBase, OWNER_TABLE_BYTES), (stateOutBase, STATE_OUT_BYTES),
+         (layout.pktBufBase d, layout.pktBufCap d), (availBase, AVAIL_RING_BYTES),
+         (shadowBase, SHADOW_IDX_BYTES)] ∧
+      -- Tier 2: read-dependence / non-interference on real `execX86MemAbiLogged`
+      (∀ (mAlt : Mem) (postAlt : MemAbiPostState) (accAlt : List IssuedAccess),
+        (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat → mAlt a = postC.abi.mem a) →
+        execX86MemAbiLogged proc.code (proc.writableOf bufPtr pktLen.toNat)
+          (proc.fuelOfLen pktLen.toNat) (mkX86PktInit bufPtr pktLen.toNat mAlt) =
+          some (postAlt, accAlt) →
+        postAlt.rax = postP.rax ∧
+        (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat → postAlt.mem a = postP.mem a) ∧
+        accAlt = procTrace) ∧
+      (∀ (j : Fin 256), owner1 j = .device →
+        ∀ (mAlt : Mem) (postAlt : MemAbiPostState) (accAlt : List IssuedAccess),
+        (∀ a : BitVec 64, ¬ inRange a (layout.pktBufBase j, layout.pktBufCap j) →
+          mAlt a = postC.abi.mem a) →
+        execX86MemAbiLogged proc.code (proc.writableOf bufPtr pktLen.toNat)
+          (proc.fuelOfLen pktLen.toNat) (mkX86PktInit bufPtr pktLen.toNat mAlt) =
+          some (postAlt, accAlt) →
+        postAlt.rax = postP.rax ∧
+        (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat → postAlt.mem a = postP.mem a) ∧
+        accAlt = procTrace) ∧
+      -- Tier 3: execution-level instruction-derived issued-access restriction
+      (∀ acc ∈ procTrace, accessInsideCpuBuf acc bufPtr pktLen.toNat) ∧
+      (∀ j : Fin 256, owner1 j = .device → ∀ a : BitVec 64,
+        inRange a (layout.pktBufBase j, layout.pktBufCap j) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (usedBase, USED_RING_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (availBase, AVAIL_RING_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (ownerBase, OWNER_TABLE_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (shadowBase, SHADOW_IDX_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) ∧
+      (∀ a : BitVec 64, inRange a (stateOutBase, STATE_OUT_BYTES) →
+        ∀ acc ∈ procTrace, ¬ accessTouchesAddr acc a) := by
+  intro usedBase ownerBase stateOutBase elemId d cfgC cfgR writableC writableR
+  let proc3 : VerifiedPktProcessor3Tier := proc.toVerifiedPktProcessor3Tier
+  rcases virtio_rx_full_cycle_3tier_device_mem_isolated initConsume availBase shadowBase devOracle
+      pollHyp layout proc3 hpreC hWf0 hCapFits hnwA hnwSh hdAO hdASh hdOSh hdARZ hdShRZ hdAU hdShU
+      hNonEmpty hIdLt hDevOwned hLenOk with
+    ⟨postC, postR, hExecC, hRaxC, hExecR, hRaxR, hPktLenLe,
+     hCons0, hCons1, hCons2, hOwn0d, hOwn1d, hOwn2d, hOwn2Eq,
+     _, _, _, _, _, _,
+     hZdfC, hAcqC, hOrdR,
+     hT1, hDevIso, hUsedIso, hFullFrame, _, _,
+     hT3All, hT3Dev, hT3Used, hT3Avail, hT3Owner, hT3Shadow, hT3StateOut⟩
+  rcases virtio_rx_consume_validate_sound initConsume devOracle pollHyp hpreC with
+    ⟨postC2, hExecC2, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hC5⟩
+  have hPostC2Eq : postC2 = postC := Option.some.inj (hExecC2.symm.trans hExecC)
+  rw [hPostC2Eq] at hC5
+  rcases hC5 hNonEmpty hIdLt hDevOwned hLenOk with ⟨_, _, _, _, _, _, _, _, hOutLenC, _, _⟩
+  let pktLen := readU64 postC.abi.mem (stateOutBase + 16#64)
+  let bufPtr := layout.pktBufBase d
+  have hPktLenLt62 : pktLen.toNat < 2 ^ 62 := by
+    have hEq : pktLen = BitVec.zeroExtend 64 (readU32 (devOracle 2)
+        (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))) :=
+      hOutLenC
+    rw [hEq, BitVec.toNat_setWidth]
+    have hlt32 := (readU32 (devOracle 2)
+      (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))).isLt
+    have hmod : (readU32 (devOracle 2)
+      (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))).toNat % 2 ^ 64 =
+      (readU32 (devOracle 2)
+      (initConsume.rdi + BitVec.ofNat 64 (8 + 8 * ((readU16 initConsume.mem0 initConsume.rdx).toNat % 256)))).toNat :=
+      Nat.mod_eq_of_lt (by omega)
+    omega
+  have hBufNoWrap : bufPtr.toNat + pktLen.toNat ≤ 2 ^ 64 := by
+    have hCapNw := noWrapB_toNat_le (layout.pktBufBase d) (layout.pktBufCap d) (layout.pktBufNoWrap d)
+    have hLe : pktLen.toNat ≤ (layout.pktBufCap d).toNat := hPktLenLe
+    dsimp only [bufPtr]
+    omega
+  rcases proc.terminates bufPtr pktLen.toNat postC.abi.mem hBufNoWrap hPktLenLt62 with
+    ⟨postP, procTrace, hExecP⟩
+  have hRunEq : proc3.run bufPtr pktLen.toNat postC.abi.mem = (postP.rax, postP.mem, procTrace) := by
+    simp only [proc3, VerifiedX86PktProcessor3Tier.toVerifiedPktProcessor3Tier,
+      VerifiedX86PktProcessor3Tier.run, hBufNoWrap, hPktLenLt62, and_self, ↓reduceIte, hExecP]
+  rw [hRunEq] at hExecR hCons1 hOwn1d hT1 hDevIso hUsedIso hT3All hT3Dev hT3Used hT3Avail hT3Owner hT3Shadow hT3StateOut
+  have hT2Gen : ∀ (mAlt : Mem) (postAlt : MemAbiPostState) (accAlt : List IssuedAccess),
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat → mAlt a = postC.abi.mem a) →
+      execX86MemAbiLogged proc.code (proc.writableOf bufPtr pktLen.toNat)
+        (proc.fuelOfLen pktLen.toNat) (mkX86PktInit bufPtr pktLen.toNat mAlt) =
+        some (postAlt, accAlt) →
+      postAlt.rax = postP.rax ∧
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat → postAlt.mem a = postP.mem a) ∧
+      accAlt = procTrace :=
+    fun mAlt postAlt accAlt hAgree hExecAlt =>
+      proc.read_independent bufPtr pktLen.toNat mAlt postC.abi.mem postAlt postP accAlt procTrace
+        hBufNoWrap hPktLenLt62 hAgree hExecAlt hExecP
+  have hT2Dev : ∀ (j : Fin 256), ownerTableOf postP.mem ownerBase j = .device →
+      ∀ (mAlt : Mem) (postAlt : MemAbiPostState) (accAlt : List IssuedAccess),
+      (∀ a : BitVec 64, ¬ inRange a (layout.pktBufBase j, layout.pktBufCap j) →
+        mAlt a = postC.abi.mem a) →
+      execX86MemAbiLogged proc.code (proc.writableOf bufPtr pktLen.toNat)
+        (proc.fuelOfLen pktLen.toNat) (mkX86PktInit bufPtr pktLen.toNat mAlt) =
+        some (postAlt, accAlt) →
+      postAlt.rax = postP.rax ∧
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen.toNat → postAlt.mem a = postP.mem a) ∧
+      accAlt = procTrace := by
+    intro j hjDev mAlt postAlt accAlt hAltOut hExecAlt
+    have hne : j ≠ d := by
+      intro heq; rw [heq, hOwn1d] at hjDev; cases hjDev
+    apply hT2Gen mAlt postAlt accAlt _ hExecAlt
+    intro a ha
+    apply hAltOut a
+    have hInD : inRange a (layout.pktBufBase d, layout.pktBufCap d) :=
+      inRange_of_byteInCpuBuf_le hPktLenLe ha
+    exact rangesDisjointB_sound _ _ a (layout.pktBufNoWrap d) (layout.pktBufNoWrap j)
+      (layout.pktBufPairwiseDisjoint d j hne.symm) hInD
+  exact ⟨postC, postR, postP, procTrace,
+    hExecC, hRaxC, hExecP, hExecR, hRaxR,
+    hCons0, hCons1, hCons2, hOwn0d, hOwn1d, hOwn2d, hOwn2Eq,
+    hZdfC, hAcqC, hOrdR,
+    hT1, hDevIso, hUsedIso, hFullFrame,
+    hT2Gen, hT2Dev,
+    hT3All, hT3Dev, hT3Used, hT3Avail, hT3Owner, hT3Shadow, hT3StateOut⟩
+
+/-! ### 9.7 Negative Counterexample 2: Forbidden Device-Byte Read-Dependence Refuted
+    (`neg_forbidden_read_depend_refuted` & `neg_x86_forbidden_read_depend_refuted`) -/
+
+/-- Functional processor that reads a forbidden device-owned byte `m devAddr` and returns it
+(zero-extended to 64 bits), leaving memory untouched. Satisfies Tier 1 (write restriction),
+yet FAILS Tier 2 (read-dependence) AND Tier 3 (issued-access restriction). -/
+def forbiddenReadDependProc (devAddr : BitVec 64)
+    (_bufPtr : BitVec 64) (_pktLen : Nat) (m : Mem) :
+    BitVec 64 × Mem × List IssuedAccess :=
+  (BitVec.zeroExtend 64 (m devAddr).toBitVec, m, [IssuedAccess.read devAddr 1])
+
+/-- **Negative Control 2 (Functional — `neg_forbidden_read_depend_refuted`)**:
+Proves that a processor whose return value depends on a forbidden device-owned byte
+satisfies Tier 1 (`tier1WriteIsolated`), yet FAILS Tier 2 (`¬ tier2ReadIndependent`)
+and FAILS Tier 3 (`¬ tier3AccessesInCpuBuf`). -/
+theorem neg_forbidden_read_depend_refuted :
+    let devAddr : BitVec 64 := 0x50000#64
+    tier1WriteIsolated (forbiddenReadDependProc devAddr) ∧
+    ¬ tier2ReadIndependent (forbiddenReadDependProc devAddr) ∧
+    ¬ tier3AccessesInCpuBuf (forbiddenReadDependProc devAddr) ∧
+    (∃ run : BitVec 64 → Nat → Mem → BitVec 64 × Mem × List IssuedAccess,
+      tier1WriteIsolated run ∧ ¬ tier2ReadIndependent run ∧ ¬ tier3AccessesInCpuBuf run) := by
+  intro devAddr
+  let bufPtr : BitVec 64 := 0x40000#64
+  let pktLen : Nat := 64
+  have hForb : ¬ byteInCpuBuf devAddr bufPtr pktLen := by
+    intro ⟨_, hlt, _⟩; exact absurd hlt (by decide)
+  have hT1 : tier1WriteIsolated (forbiddenReadDependProc devAddr) := fun _ _ _ _ _ => rfl
+  have hNotT2 : ¬ tier2ReadIndependent (forbiddenReadDependProc devAddr) := by
+    intro hT2
+    let m1 : Mem := emptyMem
+    let m2 : Mem := writeU8 emptyMem devAddr 1
+    have hAgree : ∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen → m1 a = m2 a := by
+      intro a ha
+      have hne : a ≠ devAddr := fun heq => hForb (heq ▸ ha)
+      simp [m1, m2, writeU8, beq_false_of_ne hne]
+    have hEq := (hT2 bufPtr pktLen m1 m2 hAgree).1
+    have hVal : (forbiddenReadDependProc devAddr bufPtr pktLen m1).1 ≠
+                (forbiddenReadDependProc devAddr bufPtr pktLen m2).1 := by
+      simp [forbiddenReadDependProc, m1, m2, emptyMem, writeU8]
+    exact hVal hEq
+  have hNotT3 : ¬ tier3AccessesInCpuBuf (forbiddenReadDependProc devAddr) := by
+    intro hT3
+    have hAcc := hT3 bufPtr pktLen emptyMem (IssuedAccess.read devAddr 1) (List.Mem.head _)
+    have hTouch : accessTouchesAddr (IssuedAccess.read devAddr 1) devAddr :=
+      ⟨0, Nat.zero_lt_one, by simp⟩
+    exact hForb (accessInsideCpuBuf_byte_in_buf hAcc hTouch)
+  exact ⟨hT1, hNotT2, hNotT3, ⟨forbiddenReadDependProc devAddr, hT1, hNotT2, hNotT3⟩⟩
+
+/-- Real 4-byte x86_64 machine code that loads 1 byte from `(%rdx)` (forbidden device address)
+and returns it directly in `%eax`:
+```
+0x00: 0F B6 02    movzbl (%rdx), %eax
+0x03: C3          retq
+``` -/
+def forbiddenReadDependX86Bytes : List UInt8 :=
+  [0x0F, 0xB6, 0x02, 0xC3]
+
+def forbiddenReadDependDecodedProg : List DecodedMemInstr := [
+  ⟨0x00, 0x03, .loadZx8 .rax { base := some .rdx, index := none, disp := none }⟩,
+  ⟨0x03, 0x04, .ret⟩
+]
+
+private theorem dec_rdep_00 :
+    decodeOne 0x00 4 forbiddenReadDependX86Bytes =
+      some (⟨0x00, 0x03, .loadZx8 .rax { base := some .rdx, index := none, disp := none }⟩,
+        [0xC3]) := rfl
+private theorem dec_rdep_03 :
+    decodeOne 0x03 4 [0xC3] = some (⟨0x03, 0x04, .ret⟩, []) := rfl
+
+theorem decodeProgram_forbiddenReadDependX86Bytes :
+    decodeProgram forbiddenReadDependX86Bytes = some forbiddenReadDependDecodedProg := by
+  unfold decodeProgram forbiddenReadDependDecodedProg
+  refine decodeLoop_cons_step dec_rdep_00 ?_
+  refine decodeLoop_cons_step dec_rdep_03 rfl
+
+private theorem rdep_find_00 : findInstr forbiddenReadDependDecodedProg 0x00 =
+    some ⟨0x00, 0x03, .loadZx8 .rax { base := some .rdx, index := none, disp := none }⟩ := rfl
+private theorem rdep_find_03 : findInstr forbiddenReadDependDecodedProg 0x03 =
+    some ⟨0x03, 0x04, .ret⟩ := rfl
+
+theorem execX86MemAbiLogged_forbiddenReadDependX86
+    (bufPtr : BitVec 64) (pktLen : Nat) (devAddr : BitVec 64) (m : Mem) :
+    ∃ post : MemAbiPostState,
+      execX86MemAbiLogged forbiddenReadDependX86Bytes [] 3
+        (mkForbiddenLoadInit bufPtr pktLen devAddr m) =
+        some (post, [IssuedAccess.read devAddr 1]) ∧
+      post.rax = BitVec.zeroExtend 64 (m devAddr).toBitVec ∧
+      post.mem = m := by
+  have hSpan : inRangeSpanB devAddr 1 (devAddr, 1#64) = true := inRangeSpanB_self_1 devAddr
+  simp only [execX86MemAbiLogged, decodeProgram_forbiddenReadDependX86Bytes]
+  rw [stepLog_loadZx8 rdep_find_00]
+  have hAddr : evalMemAddr (initMemStateFromAbi [] (mkForbiddenLoadInit bufPtr pktLen devAddr m))
+      { base := some .rdx, index := none, disp := none } = devAddr := rfl
+  have hRead : readMem8Checked (initMemStateFromAbi [] (mkForbiddenLoadInit bufPtr pktLen devAddr m)) devAddr =
+      ((m devAddr).toBitVec, initMemStateFromAbi [] (mkForbiddenLoadInit bufPtr pktLen devAddr m)) := by
+    simp only [readMem8Checked, canReadCaller, inAnyRangeSpanB, readU8Bv,
+      initMemStateFromAbi, mkForbiddenLoadInit, defaultMemAbiInit, hSpan,
+      Bool.or_true, Bool.or_false, Bool.not_true]
+  rw [hAddr, hRead]
+  rw [stepLog_ret_ok (fuel := 1) rdep_find_03 rfl rfl rfl rfl]
+  exact ⟨_, rfl, rfl, rfl⟩
+
+/-- **Real x86_64 Machine-Code Negative Control 2 (`neg_x86_forbidden_read_depend_refuted`)**:
+Proves over the real 4-byte x86_64 binary `forbiddenReadDependX86Bytes` (`movzbl (%rdx), %eax; retq`)
+that it satisfies Tier 1 (write restriction: `post.mem = m`), yet:
+1. **FAILS Tier 2 (read-dependence restriction)**: there exist memories `m1`, `m2` agreeing on every
+   byte in `[0x40000#64, 0x40040#64)` whose real x86_64 executions return distinct `rax` values
+   (`0#64 ≠ 1#64`).
+2. **FAILS Tier 3 (issued-access restriction)**: its instruction-derived `execX86MemLogged` trace
+   forcibly emits `IssuedAccess.read 0x50000#64 1` outside `[0x40000#64, 0x40040#64)`. -/
+theorem neg_x86_forbidden_read_depend_refuted :
+    let devAddr : BitVec 64 := 0x50000#64
+    let bufPtr  : BitVec 64 := 0x40000#64
+    let pktLen  : Nat := 64
+    -- 1. Tier 1 holds (no memory writes):
+    (∀ (m : Mem) (post : MemAbiPostState) (acc : List IssuedAccess),
+      execX86MemAbiLogged forbiddenReadDependX86Bytes [] 3
+        (mkForbiddenLoadInit bufPtr pktLen devAddr m) = some (post, acc) →
+        post.mem = m) ∧
+    -- 2. Tier 2 FAILS (concrete read-dependence counterexample):
+    (¬ ∀ (m1 m2 : Mem) (p1 p2 : MemAbiPostState) (a1 a2 : List IssuedAccess),
+      (∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen → m1 a = m2 a) →
+      execX86MemAbiLogged forbiddenReadDependX86Bytes [] 3
+        (mkForbiddenLoadInit bufPtr pktLen devAddr m1) = some (p1, a1) →
+      execX86MemAbiLogged forbiddenReadDependX86Bytes [] 3
+        (mkForbiddenLoadInit bufPtr pktLen devAddr m2) = some (p2, a2) →
+      p1.rax = p2.rax) ∧
+    -- 3. Tier 3 FAILS (instruction-derived trace forcibly contains `IssuedAccess.read 0x50000#64 1`):
+    (∃ (n : Nat) (sRet : X86MemExecState) (acc : List IssuedAccess),
+      execX86MemLogged forbiddenReadDependX86Bytes n
+        (0, initMemStateFromAbi [] (mkForbiddenLoadInit bufPtr pktLen devAddr emptyMem)) sRet acc ∧
+      IssuedAccess.read devAddr 1 ∈ acc ∧
+      ¬ (∀ x ∈ acc, accessInsideCpuBuf x bufPtr pktLen)) := by
+  intro devAddr bufPtr pktLen
+  have hForb : ¬ byteInCpuBuf devAddr bufPtr pktLen := by
+    intro ⟨_, hlt, _⟩; exact absurd hlt (by decide)
+  refine ⟨?_, ?_, ?_⟩
+  · intro m post acc hExec
+    rcases execX86MemAbiLogged_forbiddenReadDependX86 bufPtr pktLen devAddr m with
+      ⟨p', hp', _, hMem'⟩
+    have hEq := Option.some.inj (hExec.symm.trans hp')
+    have hP : post = p' := congrArg Prod.fst hEq
+    rw [hP, hMem']
+  · intro hT2
+    let m1 : Mem := emptyMem
+    let m2 : Mem := writeU8 emptyMem devAddr 1
+    have hAgree : ∀ a : BitVec 64, byteInCpuBuf a bufPtr pktLen → m1 a = m2 a := by
+      intro a ha
+      have hne : a ≠ devAddr := fun heq => hForb (heq ▸ ha)
+      simp [m1, m2, writeU8, beq_false_of_ne hne]
+    rcases execX86MemAbiLogged_forbiddenReadDependX86 bufPtr pktLen devAddr m1 with
+      ⟨p1, hp1, hRax1, _⟩
+    rcases execX86MemAbiLogged_forbiddenReadDependX86 bufPtr pktLen devAddr m2 with
+      ⟨p2, hp2, hRax2, _⟩
+    have hRaxEq := hT2 m1 m2 p1 p2 _ _ hAgree hp1 hp2
+    rw [hRax1, hRax2] at hRaxEq
+    have hNe : BitVec.zeroExtend 64 (m1 devAddr).toBitVec ≠
+               BitVec.zeroExtend 64 (m2 devAddr).toBitVec := by
+      simp [m1, m2, emptyMem, writeU8]
+    exact hNe hRaxEq
+  · rcases execX86MemAbiLogged_forbiddenReadDependX86 bufPtr pktLen devAddr emptyMem with
+      ⟨post, hExec, _, _⟩
+    rcases execX86MemAbiLogged_to_execX86MemLogged hExec with ⟨n, sRet, _, hRel, _, _⟩
+    refine ⟨n, sRet, [IssuedAccess.read devAddr 1], hRel, List.Mem.head _, ?_⟩
+    intro hAll
+    have hIn := hAll _ (List.Mem.head _)
+    have hTouch : accessTouchesAddr (IssuedAccess.read devAddr 1) devAddr :=
+      ⟨0, Nat.zero_lt_one, by simp⟩
+    exact hForb (accessInsideCpuBuf_byte_in_buf hIn hTouch)
+
+/-! ### 9.8 Negative Counterexample 3: Forbidden Write Outside CPU Buffer Refuted
+    (`neg_forbidden_write_outside_refuted` & `neg_x86_forbidden_write_outside_refuted`) -/
+
+/-- Functional processor that writes `0xFF` to a forbidden device-owned byte `devAddr` outside
+`[bufPtr, bufPtr + pktLen)`. FAILS Tier 1 (write restriction) AND Tier 3 (issued-access restriction). -/
+def forbiddenWriteOutsideProc (devAddr : BitVec 64)
+    (_bufPtr : BitVec 64) (_pktLen : Nat) (m : Mem) :
+    BitVec 64 × Mem × List IssuedAccess :=
+  (0#64, writeU8 m devAddr 0xFF, [IssuedAccess.write devAddr 1])
+
+/-- **Negative Control 3 (Functional — `neg_forbidden_write_outside_refuted`)**:
+Proves that a processor writing outside `[bufPtr, bufPtr + pktLen)` FAILS Tier 1
+(`¬ tier1WriteIsolated`) AND FAILS Tier 3 (`¬ tier3AccessesInCpuBuf`). -/
+theorem neg_forbidden_write_outside_refuted :
+    let devAddr : BitVec 64 := 0x50000#64
+    ¬ tier1WriteIsolated (forbiddenWriteOutsideProc devAddr) ∧
+    ¬ tier3AccessesInCpuBuf (forbiddenWriteOutsideProc devAddr) := by
+  intro devAddr
+  let bufPtr : BitVec 64 := 0x40000#64
+  let pktLen : Nat := 64
+  have hForb : ¬ byteInCpuBuf devAddr bufPtr pktLen := by
+    intro ⟨_, hlt, _⟩; exact absurd hlt (by decide)
+  constructor
+  · intro hT1
+    have hEq := hT1 bufPtr pktLen emptyMem devAddr hForb
+    have hNe : (forbiddenWriteOutsideProc devAddr bufPtr pktLen emptyMem).2.1 devAddr ≠
+               emptyMem devAddr := by
+      simp [forbiddenWriteOutsideProc, writeU8, emptyMem]
+    exact hNe hEq
+  · intro hT3
+    have hAcc := hT3 bufPtr pktLen emptyMem (IssuedAccess.write devAddr 1) (List.Mem.head _)
+    have hTouch : accessTouchesAddr (IssuedAccess.write devAddr 1) devAddr :=
+      ⟨0, Nat.zero_lt_one, by simp⟩
+    exact hForb (accessInsideCpuBuf_byte_in_buf hAcc hTouch)
+
+/-- Real 6-byte x86_64 machine code that writes `0xFF` to `(%rdx)` (forbidden device address)
+and returns `0`:
+```
+0x00: C6 02 FF    movb  $0xff, (%rdx)
+0x03: 31 C0       xorl  %eax, %eax
+0x05: C3          retq
+``` -/
+def forbiddenWriteOutsideX86Bytes : List UInt8 :=
+  [0xC6, 0x02, 0xFF, 0x31, 0xC0, 0xC3]
+
+def forbiddenWriteOutsideDecodedProg : List DecodedMemInstr := [
+  ⟨0x00, 0x03, .store8Imm { base := some .rdx, index := none, disp := none } 0xFF#8⟩,
+  ⟨0x03, 0x05, .aluRR .w32 .xor .rax .rax⟩,
+  ⟨0x05, 0x06, .ret⟩
+]
+
+private theorem dec_wout_00 :
+    decodeOne 0x00 6 forbiddenWriteOutsideX86Bytes =
+      some (⟨0x00, 0x03, .store8Imm { base := some .rdx, index := none, disp := none } 0xFF#8⟩,
+        [0x31, 0xC0, 0xC3]) := rfl
+private theorem dec_wout_03 :
+    decodeOne 0x03 6 [0x31, 0xC0, 0xC3] =
+      some (⟨0x03, 0x05, .aluRR .w32 .xor .rax .rax⟩, [0xC3]) := rfl
+private theorem dec_wout_05 :
+    decodeOne 0x05 6 [0xC3] = some (⟨0x05, 0x06, .ret⟩, []) := rfl
+
+theorem decodeProgram_forbiddenWriteOutsideX86Bytes :
+    decodeProgram forbiddenWriteOutsideX86Bytes = some forbiddenWriteOutsideDecodedProg := by
+  unfold decodeProgram forbiddenWriteOutsideDecodedProg
+  refine decodeLoop_cons_step dec_wout_00 ?_
+  refine decodeLoop_cons_step dec_wout_03 ?_
+  refine decodeLoop_cons_step dec_wout_05 rfl
+
+private theorem wout_find_00 : findInstr forbiddenWriteOutsideDecodedProg 0x00 =
+    some ⟨0x00, 0x03, .store8Imm { base := some .rdx, index := none, disp := none } 0xFF#8⟩ := rfl
+private theorem wout_find_03 : findInstr forbiddenWriteOutsideDecodedProg 0x03 =
+    some ⟨0x03, 0x05, .aluRR .w32 .xor .rax .rax⟩ := rfl
+private theorem wout_find_05 : findInstr forbiddenWriteOutsideDecodedProg 0x05 =
+    some ⟨0x05, 0x06, .ret⟩ := rfl
+
+private theorem stepLog_store8Imm {fuel pc nextPc : Nat} {prog : List DecodedMemInstr}
+    {retAddr : BitVec 64} {st : MemState} {ea : MemAddr} {imm : BitVec 8}
+    (hf : findInstr prog pc = some ⟨pc, nextPc, .store8Imm ea imm⟩) :
+    let addr := evalMemAddr st ea
+    execMemLoopLogged (fuel + 1) prog pc retAddr st =
+      match execMemLoopLogged fuel prog nextPc retAddr (writeMem8Checked st addr imm) with
+      | none => none
+      | some (post, restAcc) => some (post, IssuedAccess.write addr 1 :: restAcc) := by
+  simp only [execMemLoopLogged, hf, execMemInstr, instrIssuedAccesses, List.cons_append, List.nil_append]
+
+theorem execX86MemAbiLogged_forbiddenWriteOutsideX86
+    (bufPtr : BitVec 64) (pktLen : Nat) (devAddr : BitVec 64) (m : Mem) :
+    ∃ post : MemAbiPostState,
+      execX86MemAbiLogged forbiddenWriteOutsideX86Bytes
+        [(bufPtr, BitVec.ofNat 64 pktLen), (devAddr, 1#64)] 4
+        (mkForbiddenLoadInit bufPtr pktLen devAddr m) =
+        some (post, [IssuedAccess.write devAddr 1]) ∧
+      post.rax = 0#64 ∧
+      post.mem = writeU8 m devAddr 0xFF := by
+  have hSpan : inRangeSpanB devAddr 1 (devAddr, 1#64) = true := inRangeSpanB_self_1 devAddr
+  simp only [execX86MemAbiLogged, decodeProgram_forbiddenWriteOutsideX86Bytes]
+  rw [stepLog_store8Imm wout_find_00]
+  have hAddr : evalMemAddr
+      (initMemStateFromAbi [(bufPtr, BitVec.ofNat 64 pktLen), (devAddr, 1#64)]
+        (mkForbiddenLoadInit bufPtr pktLen devAddr m))
+      { base := some .rdx, index := none, disp := none } = devAddr := rfl
+  have hWrite : writeMem8Checked
+      (initMemStateFromAbi [(bufPtr, BitVec.ofNat 64 pktLen), (devAddr, 1#64)]
+        (mkForbiddenLoadInit bufPtr pktLen devAddr m)) devAddr 0xFF#8 =
+      { initMemStateFromAbi [(bufPtr, BitVec.ofNat 64 pktLen), (devAddr, 1#64)]
+          (mkForbiddenLoadInit bufPtr pktLen devAddr m) with
+        mem := writeU8 m devAddr 0xFF } := by
+    simp only [writeMem8Checked, inAnyRangeSpanB, writeU8BvCond,
+      initMemStateFromAbi, mkForbiddenLoadInit, defaultMemAbiInit, hSpan,
+      Bool.or_true, Bool.or_false, Bool.not_true]
+    rfl
+  rw [hAddr, hWrite]
+  rw [stepLog_xor32_self wout_find_03]
+  rw [stepLog_ret_ok (fuel := 1) wout_find_05 rfl rfl rfl rfl]
+  exact ⟨_, rfl, rfl, rfl⟩
+
+/-- **Real x86_64 Machine-Code Negative Control 3 (`neg_x86_forbidden_write_outside_refuted`)**:
+Proves over the real 6-byte x86_64 binary `forbiddenWriteOutsideX86Bytes`
+(`movb $0xff, (%rdx); xorl %eax, %eax; retq`) at `devAddr = 0x50000#64 ∉ [0x40000#64, 0x40040#64)` that:
+1. **FAILS Tier 1 (write restriction)**: mutates `post.mem 0x50000#64 = 0xFF ≠ 0 = emptyMem 0x50000#64`,
+   refuting `∀ a, ¬ byteInCpuBuf a bufPtr pktLen → post.mem a = emptyMem a`.
+2. **FAILS Tier 3 (issued-access restriction)**: its instruction-derived `execX86MemLogged` trace
+   forcibly contains `IssuedAccess.write 0x50000#64 1` outside `[0x40000#64, 0x40040#64)`. -/
+theorem neg_x86_forbidden_write_outside_refuted :
+    let devAddr : BitVec 64 := 0x50000#64
+    let bufPtr  : BitVec 64 := 0x40000#64
+    let pktLen  : Nat := 64
+    let writable : List MemRange := [(bufPtr, BitVec.ofNat 64 pktLen), (devAddr, 1#64)]
+    -- 1. Tier 1 FAILS (device-owned byte is mutated):
+    (∀ (post : MemAbiPostState) (acc : List IssuedAccess),
+      execX86MemAbiLogged forbiddenWriteOutsideX86Bytes writable 4
+        (mkForbiddenLoadInit bufPtr pktLen devAddr emptyMem) = some (post, acc) →
+        post.mem devAddr = 0xFF ∧
+        ¬ (∀ a : BitVec 64, ¬ byteInCpuBuf a bufPtr pktLen → post.mem a = emptyMem a)) ∧
+    -- 2. Tier 3 FAILS (instruction-derived trace forcibly contains `IssuedAccess.write 0x50000#64 1`):
+    (∃ (n : Nat) (sRet : X86MemExecState) (acc : List IssuedAccess),
+      execX86MemLogged forbiddenWriteOutsideX86Bytes n
+        (0, initMemStateFromAbi writable (mkForbiddenLoadInit bufPtr pktLen devAddr emptyMem)) sRet acc ∧
+      IssuedAccess.write devAddr 1 ∈ acc ∧
+      ¬ (∀ x ∈ acc, accessInsideCpuBuf x bufPtr pktLen)) := by
+  intro devAddr bufPtr pktLen writable
+  have hForb : ¬ byteInCpuBuf devAddr bufPtr pktLen := by
+    intro ⟨_, hlt, _⟩; exact absurd hlt (by decide)
+  constructor
+  · intro post acc hExec
+    rcases execX86MemAbiLogged_forbiddenWriteOutsideX86 bufPtr pktLen devAddr emptyMem with
+      ⟨p', hp', _, hMem'⟩
+    have hEq := Option.some.inj (hExec.symm.trans hp')
+    have hP : post = p' := congrArg Prod.fst hEq
+    rw [hP, hMem']
+    refine ⟨by simp [writeU8], ?_⟩
+    intro hT1
+    have hPres := hT1 devAddr hForb
+    simp [writeU8, emptyMem] at hPres
+  · rcases execX86MemAbiLogged_forbiddenWriteOutsideX86 bufPtr pktLen devAddr emptyMem with
+      ⟨post, hExec, _, _⟩
+    rcases execX86MemAbiLogged_to_execX86MemLogged hExec with ⟨n, sRet, _, hRel, _, _⟩
+    refine ⟨n, sRet, [IssuedAccess.write devAddr 1], hRel, List.Mem.head _, ?_⟩
+    intro hAll
+    have hIn := hAll _ (List.Mem.head _)
+    have hTouch : accessTouchesAddr (IssuedAccess.write devAddr 1) devAddr :=
+      ⟨0, Nat.zero_lt_one, by simp⟩
+    exact hForb (accessInsideCpuBuf_byte_in_buf hIn hTouch)
+
 end X86_64VirtioDmaSem
