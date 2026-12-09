@@ -948,8 +948,8 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
               if %_t0 {
                 %_t0 = i64.sub %depth, %c1
                 %_t1 = i64.add %c64, %_t0
-                %_t2 = i64.and %_t1, %c511
-                %key_sp = buf.load.u8 %policy, %_t2
+                %_t1 = i64.and %_t1, %c511
+                %key_sp = buf.load.u8 %policy, %_t1
                 %depth = copy %_t0
                 %_t0 = i64.eq %depth, %c0
                 if %_t0 {

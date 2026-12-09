@@ -624,7 +624,7 @@ fn detect_simd_loop(
         else {
             return None;
         };
-        if *lhs != iter_slot || consts.get(rhs).copied() != Some(2) {
+        if *lhs != iter_slot || *raw_off == iter_slot || consts.get(rhs).copied() != Some(2) {
             return None;
         }
         if stmts.len() >= 2 {
@@ -635,7 +635,7 @@ fn detect_simd_loop(
                 rhs: m_rhs,
             } = stmts[1]
             {
-                if *m_lhs == *raw_off {
+                if *m_lhs == *raw_off && *masked_off != iter_slot {
                     if let Some(&mask) = consts.get(m_rhs) {
                         let span_bytes = count.saturating_mul(4);
                         if span_bytes > 0
@@ -744,12 +744,26 @@ fn detect_simd_loop(
                     if let Some((mirror_cond_slot, mirror_dst_slot)) = mirror_info {
                         let expected_off_reads = if mirror_cond_slot.is_some() { 4 } else { 3 };
                         let expected_out_reads = if mirror_cond_slot.is_some() { 2 } else { 1 };
+                        let iter_excluded = *s1 != iter_slot
+                            && *s2 != iter_slot
+                            && *dst != iter_slot
+                            && mirror_cond_slot != Some(iter_slot)
+                            && mirror_dst_slot != Some(iter_slot);
+                        let temps = [off_slot, *a, *b, *sum, *out_w];
+                        let temps_disjoint = !temps.contains(&iter_slot)
+                            && !temps.contains(s1)
+                            && !temps.contains(s2)
+                            && !temps.contains(dst)
+                            && mirror_cond_slot.is_none_or(|c| !temps.contains(&c))
+                            && mirror_dst_slot.is_none_or(|d| !temps.contains(&d));
                         if *i1 == off_slot
                             && *i2 == off_slot
                             && *i3 == off_slot
                             && add_uses_ab
                             && mask_is_u32
                             && *val == *out_w
+                            && iter_excluded
+                            && temps_disjoint
                             && single_use(off_slot, expected_off_reads)
                             && single_use(*a, 1)
                             && single_use(*b, 1)
@@ -796,6 +810,12 @@ fn detect_simd_loop(
                     if *i1 == off_slot
                         && *i2 == off_slot
                         && *val == *v
+                        && *src != iter_slot
+                        && *dst != iter_slot
+                        && *v != iter_slot
+                        && *src != off_slot
+                        && *dst != off_slot
+                        && *dst != *v
                         && single_use(off_slot, 2)
                         && single_use(*v, 1)
                     {
@@ -855,9 +875,15 @@ fn detect_simd_loop(
                     if let (Some(disp_u64), Some(mask2)) = (disp_opt, mask2_opt) {
                         if let Some(disp_i32) = fits_i32(disp_u64) {
                             let end_byte = disp_u64.saturating_add(count.saturating_mul(4));
+                            let temps = [off_slot, *v, *d_off, *d_mask];
                             if *i1 == off_slot
                                 && *i2 == *d_mask
                                 && *val == *v
+                                && *src != iter_slot
+                                && *dst != iter_slot
+                                && !temps.contains(&iter_slot)
+                                && !temps.contains(src)
+                                && !temps.contains(dst)
                                 && disp_i32 >= 0
                                 && (mask2 + 4).is_power_of_two()
                                 && mask2 + 4 >= end_byte
@@ -4603,5 +4629,140 @@ int main(int argc, char **argv) {
             "CALLS=1184 MISMATCHES=0 CLOBBERS=0"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p2_3_detect_simd_loop_rejects_iter_slot_as_mirror_cond_dst_or_src() {
+        let mut consts = BTreeMap::new();
+        consts.insert(10usize, 2u64);
+        consts.insert(11usize, 0xffff_ffffu64);
+        consts.insert(12usize, 16u64);
+        let count_slot = 12usize;
+        let iter_slot = 0usize;
+        let run_detect = |body: &StoreWorldStmt| {
+            let mut reads: BTreeMap<usize, usize> = BTreeMap::new();
+            count_slot_reads(body, &mut reads);
+            detect_simd_loop(count_slot, iter_slot, body, &consts, &reads)
+        };
+
+        let make_add_body = |s1: usize, s2: usize, dst: usize, mirror_cond: Option<usize>, mirror_dst: Option<usize>| {
+            let mut stmts = vec![
+                StoreWorldStmt::BinOp {
+                    op: ScalarBinOp::Shl,
+                    dst: 20,
+                    lhs: iter_slot,
+                    rhs: 10,
+                },
+                StoreWorldStmt::Load {
+                    rc: MemRegionClass::Ram,
+                    width: LoadWidth::U32,
+                    dst: 21,
+                    base: s1,
+                    idx: 20,
+                },
+                StoreWorldStmt::Load {
+                    rc: MemRegionClass::Ram,
+                    width: LoadWidth::U32,
+                    dst: 22,
+                    base: s2,
+                    idx: 20,
+                },
+                StoreWorldStmt::BinOp {
+                    op: ScalarBinOp::Add,
+                    dst: 23,
+                    lhs: 21,
+                    rhs: 22,
+                },
+                StoreWorldStmt::BinOp {
+                    op: ScalarBinOp::Band,
+                    dst: 24,
+                    lhs: 23,
+                    rhs: 11,
+                },
+                StoreWorldStmt::Store {
+                    rc: MemRegionClass::Ram,
+                    width: StoreWidth::U32,
+                    base: dst,
+                    idx: 20,
+                    val: 24,
+                },
+            ];
+            if let (Some(mc), Some(md)) = (mirror_cond, mirror_dst) {
+                stmts.push(StoreWorldStmt::IfNz {
+                    cond: mc,
+                    then_body: Box::new(StoreWorldStmt::Store {
+                        rc: MemRegionClass::Ram,
+                        width: StoreWidth::U32,
+                        base: md,
+                        idx: 20,
+                        val: 24,
+                    }),
+                    else_body: Box::new(StoreWorldStmt::Nop),
+                });
+            }
+            stmts
+                .into_iter()
+                .rev()
+                .reduce(|acc, st| StoreWorldStmt::Pair(Box::new(st), Box::new(acc)))
+                .unwrap()
+        };
+
+        // Positive control: distinct slots -> detected as Add32x8
+        let good = make_add_body(1, 2, 3, Some(4), Some(5));
+        assert!(matches!(run_detect(&good), Some(SimdLoopPlan::Add32x8 { .. })));
+
+        // Negative controls (P2-3): iter_slot as mirror_cond (`if %i { store ... }`), mirror_dst, dst, s1, s2 MUST fall back to scalar!
+        for (label, bad) in [
+            ("mirror_cond == iter_slot", make_add_body(1, 2, 3, Some(iter_slot), Some(5))),
+            ("mirror_dst == iter_slot", make_add_body(1, 2, 3, Some(4), Some(iter_slot))),
+            ("dst == iter_slot", make_add_body(1, 2, iter_slot, Some(4), Some(5))),
+            ("src1 == iter_slot", make_add_body(iter_slot, 2, 3, None, None)),
+            ("src2 == iter_slot", make_add_body(1, iter_slot, 3, None, None)),
+        ] {
+            assert!(
+                run_detect(&bad).is_none(),
+                "Add32x8 MUST fall back to scalar when {label}"
+            );
+        }
+
+        // Copy32 negative controls: iter_slot as src or dst MUST fall back to scalar!
+        let make_copy_body = |src: usize, dst: usize| {
+            StoreWorldStmt::Pair(
+                Box::new(StoreWorldStmt::BinOp {
+                    op: ScalarBinOp::Shl,
+                    dst: 20,
+                    lhs: iter_slot,
+                    rhs: 10,
+                }),
+                Box::new(StoreWorldStmt::Pair(
+                    Box::new(StoreWorldStmt::Load {
+                        rc: MemRegionClass::Ram,
+                        width: LoadWidth::U32,
+                        dst: 21,
+                        base: src,
+                        idx: 20,
+                    }),
+                    Box::new(StoreWorldStmt::Store {
+                        rc: MemRegionClass::Ram,
+                        width: StoreWidth::U32,
+                        base: dst,
+                        idx: 20,
+                        val: 21,
+                    }),
+                )),
+            )
+        };
+        assert!(matches!(
+            run_detect(&make_copy_body(1, 2)),
+            Some(SimdLoopPlan::Copy32 { .. })
+        ));
+        assert!(
+            run_detect(&make_copy_body(iter_slot, 2)).is_none(),
+            "Copy32 MUST fall back to scalar when src == iter_slot"
+        );
+        assert!(
+            run_detect(&make_copy_body(1, iter_slot)).is_none(),
+            "Copy32 MUST fall back to scalar when dst == iter_slot"
+        );
     }
 }

@@ -4216,7 +4216,13 @@ int main(int argc, char **argv) {
                 2 => format!(
                     "{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"params\":{{\"a\":{{\"k\":1}},\"b\":{{\"k\":2}}}}}}"
                 ).into_bytes(),
-                3..=5 => format!(
+                3 => format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{{}}}}"
+                ).into_bytes(),
+                4 => format!(
+                    "{{\"method\":\"{method}\",\"params\":{{\"a\":{{}},\"b\":{{}},\"c\":{{\"k\":1}},\"d\":{{\"k\":2}}}}}}"
+                ).into_bytes(),
+                5 => format!(
                     "{{\"id\":{id},\"params\":{{\"nested\":{{\"method\":\"inner\"}}}},\"jsonrpc\":\"2.0\",\"method\":\"{method}\"}}"
                 ).into_bytes(),
                 6 => format!("{{\"\\u006dethod\":\"{method}\",\"jsonrpc\":\"2.0\"}}").into_bytes(),

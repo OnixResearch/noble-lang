@@ -48,11 +48,11 @@
     ],
     "dual_spec_agreement": {
       "agreed": true,
-      "agreement_blake3": "e8d6e8a2de715b6c67c82a6a369034167fc418dc80042f5dd74fe113fb14aa29",
-      "cases_checked": 1564,
-      "exhaustive_cases": 64,
+      "agreement_blake3": "3f738b4d28fb45e5f8455ee494e655a2d47fd0ce1dc5d755a06a5a6a24b6d47c",
+      "cases_checked": 1567,
+      "exhaustive_cases": 67,
       "outcome_counts": {
-        "ok": 1564
+        "ok": 1567
       },
       "random_cases": 1500
     },
@@ -73,7 +73,7 @@
     },
     "mutation_kill_summary": {
       "kill_rate": 1,
-      "killed_count": 24,
+      "killed_count": 25,
       "results": [
         {
           "killed": true,
@@ -290,9 +290,18 @@
             "test_name": "deny_duplicate_nested_params_key",
             "violated_clause": "exact_rfc8259_mcp_json_gatekeeper_decision_and_audit_equality"
           }
+        },
+        {
+          "killed": true,
+          "killed_by": {
+            "expected_outcome": null,
+            "mutant_outcome": null,
+            "test_name": "allow_tools_list_empty_params",
+            "violated_clause": "exact_rfc8259_mcp_json_gatekeeper_decision_and_audit_equality"
+          }
         }
       ],
-      "total_mutants": 24
+      "total_mutants": 25
     },
     "oom_success_region": "no_dynamic_allocation",
     "oracle_vectors": [
@@ -1154,6 +1163,238 @@
         },
         "name": "allow_sibling_nested_same_key",
         "vector_blake3": "b4c44eba1039f29848341c22d54640b80960f034fae4e11ade00c4894efa226c"
+      },
+      {
+        "expected": {
+          "decision": 0,
+          "matched_method": 1,
+          "offending_offset": 0,
+          "scanned_bytes": 58
+        },
+        "input": {
+          "flags": "0",
+          "max_depth": "16",
+          "max_len": "4096",
+          "min_len": "2",
+          "req_bytes": [
+            123,
+            34,
+            106,
+            115,
+            111,
+            110,
+            114,
+            112,
+            99,
+            34,
+            58,
+            34,
+            50,
+            46,
+            48,
+            34,
+            44,
+            34,
+            105,
+            100,
+            34,
+            58,
+            49,
+            44,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            108,
+            105,
+            115,
+            116,
+            34,
+            44,
+            34,
+            112,
+            97,
+            114,
+            97,
+            109,
+            115,
+            34,
+            58,
+            123,
+            125,
+            125
+          ],
+          "req_len": "58"
+        },
+        "name": "allow_tools_list_empty_params",
+        "vector_blake3": "609067b7e0d6c4dd0ad76fce5ab9d35977af5760088519dbb1789907066f0d4a"
+      },
+      {
+        "expected": {
+          "decision": 0,
+          "matched_method": 5,
+          "offending_offset": 0,
+          "scanned_bytes": 29
+        },
+        "input": {
+          "flags": "0",
+          "max_depth": "16",
+          "max_len": "4096",
+          "min_len": "2",
+          "req_bytes": [
+            123,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            112,
+            105,
+            110,
+            103,
+            34,
+            44,
+            34,
+            112,
+            97,
+            114,
+            97,
+            109,
+            115,
+            34,
+            58,
+            123,
+            125,
+            125
+          ],
+          "req_len": "29"
+        },
+        "name": "allow_ping_empty_params",
+        "vector_blake3": "e79b460f1bcde35bde2b956bc8df3f55889f3efdb78d7c526010e3c812996a70"
+      },
+      {
+        "expected": {
+          "decision": 0,
+          "matched_method": 2,
+          "offending_offset": 0,
+          "scanned_bytes": 88
+        },
+        "input": {
+          "flags": "0",
+          "max_depth": "16",
+          "max_len": "4096",
+          "min_len": "2",
+          "req_bytes": [
+            123,
+            34,
+            106,
+            115,
+            111,
+            110,
+            114,
+            112,
+            99,
+            34,
+            58,
+            34,
+            50,
+            46,
+            48,
+            34,
+            44,
+            34,
+            109,
+            101,
+            116,
+            104,
+            111,
+            100,
+            34,
+            58,
+            34,
+            116,
+            111,
+            111,
+            108,
+            115,
+            47,
+            99,
+            97,
+            108,
+            108,
+            34,
+            44,
+            34,
+            112,
+            97,
+            114,
+            97,
+            109,
+            115,
+            34,
+            58,
+            123,
+            34,
+            97,
+            34,
+            58,
+            123,
+            125,
+            44,
+            34,
+            98,
+            34,
+            58,
+            123,
+            125,
+            44,
+            34,
+            99,
+            34,
+            58,
+            123,
+            34,
+            107,
+            34,
+            58,
+            49,
+            125,
+            44,
+            34,
+            100,
+            34,
+            58,
+            123,
+            34,
+            107,
+            34,
+            58,
+            50,
+            125,
+            125,
+            125
+          ],
+          "req_len": "88"
+        },
+        "name": "allow_nested_sibling_empty_objects",
+        "vector_blake3": "3fb583f26e62caeeaea97946c743d1ca17ae86af740b3d3a8c55b83352090704"
       },
       {
         "expected": {
@@ -4070,6 +4311,24 @@
         "offending_offset": 0
       },
       {
+        "decision": 0,
+        "matched_method": 1,
+        "name": "allow_tools_list_empty_params",
+        "offending_offset": 0
+      },
+      {
+        "decision": 0,
+        "matched_method": 5,
+        "name": "allow_ping_empty_params",
+        "offending_offset": 0
+      },
+      {
+        "decision": 0,
+        "matched_method": 2,
+        "name": "allow_nested_sibling_empty_objects",
+        "offending_offset": 0
+      },
+      {
         "decision": -1,
         "matched_method": -1,
         "name": "deny_len_too_short",
@@ -4390,6 +4649,6 @@
     ],
     "schema": "noble-spec-dossier/v1",
     "title": "RFC 8259 JSON-Aware MCP / JSON-RPC Agent Egress Gatekeeper (mcp_json_egress_gatekeeper)",
-    "dossier_blake3": "06284624bc5d133038ef4754ebdd79b7009731b3de0b1f6d8ed0196e6dc14200"
+    "dossier_blake3": "65938c19289e3b64281972fd222b6ced2e0e7fda7fbc630d232e942f10a1ecfd"
   }
 }

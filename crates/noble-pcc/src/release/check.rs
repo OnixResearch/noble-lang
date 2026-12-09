@@ -6274,8 +6274,7 @@ pub struct ReleaseEvidence {
     verified_theorems: Vec<String>,
     certified_max_stack_bytes: Option<u64>,
     base_olean_pins: BTreeMap<String, String>,
-    compiled_module_olean: VerifiedOleanBytes,
-    compiled_module_olean_present: bool,
+    compiled_module_olean: Option<VerifiedOleanBytes>,
     trust_model: &'static str,
 }
 
@@ -6550,14 +6549,15 @@ impl ReleaseEvidence {
             verified_theorems,
             certified_max_stack_bytes,
             base_olean_pins: BTreeMap::new(),
-            compiled_module_olean: VerifiedOleanBytes::from_authenticated_bytes(
-                dummy_olean,
-                &dummy_olean_b3,
-                "E_TEST_OLEAN",
-                "unit test olean",
-            )
-            .expect("authenticated dummy olean"),
-            compiled_module_olean_present: true,
+            compiled_module_olean: Some(
+                VerifiedOleanBytes::from_authenticated_bytes(
+                    dummy_olean,
+                    &dummy_olean_b3,
+                    "E_TEST_OLEAN",
+                    "unit test olean",
+                )
+                .expect("authenticated dummy olean"),
+            ),
             trust_model: RELEASE_TRUST_MODEL,
         }
     }
@@ -6566,15 +6566,24 @@ impl ReleaseEvidence {
         &self.base_olean_pins
     }
 
+    /// Option A convenience accessor returning the compiled `.olean` bytes.
+    ///
+    /// Prefer [`Self::compiled_module_olean_opt`] for code that may inspect Option B
+    /// zero-`.olean` evidence (`None`). Fails closed (panics) on Option B evidence rather than
+    /// fabricating an empty `VerifiedOleanBytes` sentinel (Invariant #16).
     pub fn compiled_module_olean(&self) -> &VerifiedOleanBytes {
-        &self.compiled_module_olean
+        match self.compiled_module_olean.as_ref() {
+            Some(olean) => olean,
+            None => panic!(
+                "compiled_module_olean() called on zero-.olean Option B ReleaseEvidence; use compiled_module_olean_opt()"
+            ),
+        }
     }
 
     /// Returns `Some(&VerifiedOleanBytes)` for Option A evidence and `None` for Option B
     /// zero-`.olean` export evidence.
     pub fn compiled_module_olean_opt(&self) -> Option<&VerifiedOleanBytes> {
-        self.compiled_module_olean_present
-            .then_some(&self.compiled_module_olean)
+        self.compiled_module_olean.as_ref()
     }
 
     pub const fn trust_model(&self) -> &'static str {
@@ -7104,8 +7113,7 @@ fn mint_release_evidence(input: MintEvidenceInput<'_>) -> Result<ReleaseEvidence
         verified_theorems,
         certified_max_stack_bytes,
         base_olean_pins: base_closure.module_digests_hex(),
-        compiled_module_olean,
-        compiled_module_olean_present: true,
+        compiled_module_olean: Some(compiled_module_olean),
         trust_model: RELEASE_TRUST_MODEL,
     })
 }
@@ -7204,14 +7212,6 @@ fn mint_option_b_release_evidence(
     let closure_b3 = verified_export.base_closure_blake3();
     let artifact_blake3 = subject.artifact_blake3();
     let claim_id = subject.claim_id(&closure_b3);
-    let empty_hash = blake3::hash(&[]).to_hex().to_string();
-    let empty_sentinel = VerifiedOleanBytes::from_authenticated_bytes(
-        Vec::new(),
-        &empty_hash,
-        "E_RELEASE_OPTB_SENTINEL",
-        "Option B zero-olean sentinel",
-    )
-    .map_err(|e| ReleaseDenial::new("E_RELEASE_OPTB_SENTINEL", e.message))?;
     Ok(ReleaseEvidence {
         subject,
         artifact_blake3,
@@ -7243,8 +7243,7 @@ fn mint_option_b_release_evidence(
         verified_theorems: vec![verified_export.binding().theorem_name.clone()],
         certified_max_stack_bytes: Some(manifest.max_stack_bytes()),
         base_olean_pins: BTreeMap::new(),
-        compiled_module_olean: empty_sentinel,
-        compiled_module_olean_present: false,
+        compiled_module_olean: None,
         trust_model: RELEASE_TRUST_MODEL,
     })
 }
@@ -9628,5 +9627,37 @@ theorem bogus_stack_lhs_zero
             .certify(bad_ob)
             .expect_err("tampered VEX opcode MUST fail closed in Lean kernel");
         assert_eq!(err.code, "E_PCC_REGALLOC_BYTES_MISMATCH", "err={err}");
+    }
+
+    #[test]
+    fn p2_2_option_b_evidence_has_no_fake_empty_olean_sentinel() {
+        let mut ev = ReleaseEvidence::for_unit_test_with_subject(
+            Subject::OptionBVerifiedExport {
+                spec_id: [0x11u8; 32],
+                contract_id: [0x22u8; 32],
+                abi_id: [0x33u8; 32],
+                candidate_ssa_blake3: [0x44u8; 32],
+                artifact_blake3: [0x55u8; 32],
+                theorem_name: "optb_thm".to_string(),
+                target_theorem_ast_blake3: [0x66u8; 32],
+            },
+            vec!["optb_thm".to_string()],
+        );
+        // Option A test fixture starts with Some(olean)
+        assert!(ev.compiled_module_olean_opt().is_some());
+        assert_eq!(
+            ev.compiled_module_olean().as_bytes(),
+            ev.compiled_module_olean_opt().unwrap().as_bytes()
+        );
+        // Genuine Option<VerifiedOleanBytes>::None for Option B zero-.olean evidence:
+        ev.compiled_module_olean = None;
+        assert!(ev.compiled_module_olean_opt().is_none());
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ev.compiled_module_olean();
+        }));
+        assert!(
+            panic_res.is_err(),
+            "compiled_module_olean() on Option B None evidence MUST fail closed rather than return an empty sentinel"
+        );
     }
 }

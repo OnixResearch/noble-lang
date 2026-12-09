@@ -6,18 +6,26 @@
 //! - **Explicitly opt-in & NOT wired into shipping `ReleaseChecker::certify`:** Option A
 //!   (consumer-owned pinned reflective custody) remains the default shipping path.
 //! - **Zero untrusted `.lean` elaboration inside `release/runner.rs`:** All untrusted `.lean`
-//!   elaboration and `leanexport` execution happens strictly inside a disposable OS-isolated
-//!   `bwrap` container (`--unshare-all`, `--unshare-user`, `--disable-userns`,
+//!   elaboration and `leanexport` execution happens strictly across TWO disposable OS-isolated
+//!   `bwrap` containers (`--unshare-all`, `--unshare-user`, `--disable-userns`,
 //!   `--assert-userns-disabled`, `--cap-drop ALL`, `--die-with-parent`, `--new-session`,
 //!   kernel cBPF `--seccomp 0` syscall filter, read-only `/nix/store` + optional read-only pinned
-//!   base `.olean` closure, ZERO host writable bind mounts, explicit size-capped ephemeral
-//!   `--size ... --tmpfs /work`, `--size ... --tmpfs /out`, `--size ... --tmpfs /tmp`, scrubbed
-//!   `env_clear()`, kernel `prlimit` CPU/AS/FSIZE/NPROC caps, and Rust wall-clock timeout).
-//! - **Zero untrusted `.olean` import:** `.olean` files stay strictly inside the ephemeral
-//!   in-memory `/work` tmpfs of the disposable container and vanish on exit. The ONLY artifact
-//!   permitted to cross out of the sandbox is raw `export.ndjson` bytes, bounded on `/out` tmpfs
-//!   AND bounded on the host pipe read (with `validate_crossing_output_dir` enforcing
-//!   `symlink_metadata` auditing for any crossing directory).
+//!   base `.olean` closure, scrubbed `env_clear()`, kernel `prlimit` CPU/AS/FSIZE/NPROC/NOFILE
+//!   caps, and Rust wall-clock timeout):
+//!   - **Stage 1 (untrusted `lean` only):** Mounts an ephemeral private host directory (`0o700`,
+//!     wiped on drop) via `--bind ... /work` (capped by `--fsize`, `--nofile=256`, CPU/AS/wall
+//!     timeout) and `--size ... --tmpfs /tmp`, with ZERO `/out` mount and ZERO export pipe.
+//!     After PID-namespace reap, host `validate_and_seal_stage1_olean_dir` audits `/work` via
+//!     `symlink_metadata` (enforcing `<= 1` entry: sole regular `<mod>.olean` only) and seals it
+//!     `0o400`/`0o500`.
+//!   - **Stage 2 (pinned `leanexport` only, ZERO untrusted code):** Fresh container mounting
+//!     `/work` strictly `--ro-bind`, writing strictly to `--size ... --tmpfs /out`, and streaming
+//!     `export.ndjson` over a bounded stdout pipe.
+//! - **Zero untrusted `.olean` import:** Stage 1's ephemeral `<mod>.olean` is never imported by
+//!   the host and vanishes on drop. The ONLY artifact permitted to cross out of Stage 2 is raw
+//!   `export.ndjson` bytes, bounded on `/out` tmpfs AND bounded on the host pipe read (with
+//!   `validate_crossing_output_dir` enforcing `<= 1` entry and `symlink_metadata` auditing for
+//!   any crossing directory).
 //! - **Clean consumer-owned external `ExportDag` verifier (`VerifiedOptionBExport`):** Parses
 //!   the raw NDJSON from scratch outside the sandbox and enforces:
 //!   1. Zero unauthorized axioms (`⊆ ["propext", "Classical.choice", "Quot.sound"]`),
@@ -79,6 +87,13 @@ const MAX_OPTB_DECODED_ARTIFACT_BYTES: usize = 1024 * 1024;
 /// Hard floor for `RLIMIT_FSIZE` inside the disposable sandbox so temporary `.olean` compilation
 /// succeeds while preventing unbounded disk/tmpfs exhaustion (64 MiB).
 const MIN_SANDBOX_FSIZE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Explicit `RLIMIT_NOFILE` cap (`--nofile=256`) enforced on both Stage 1 and Stage 2 `prlimit`
+/// wrappers (closes P2-1 file-descriptor / file-spray exhaustion).
+const OPTB_SANDBOX_NOFILE_CAP: u64 = 256;
+
+/// Maximum permitted host directory entries in any Option B crossing or Stage 1 work directory.
+const MAX_OPTB_CROSSING_DIR_ENTRIES: usize = 1;
 
 /// Default canonical host paths for OS-level sandboxing tools on `aspen3` / NixOS.
 const DEFAULT_BWRAP_PATH: &str = "/run/current-system/sw/bin/bwrap";
@@ -680,8 +695,18 @@ pub fn validate_crossing_output_dir(
     })?;
 
     let mut export_file_path: Option<PathBuf> = None;
+    let mut entry_count: usize = 0;
 
     for entry_res in entries {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > MAX_OPTB_CROSSING_DIR_ENTRIES {
+            return Err(ReleaseDenial::new(
+                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
+                format!(
+                    "sandbox crossing dir exceeded strict file-count cap ({MAX_OPTB_CROSSING_DIR_ENTRIES})"
+                ),
+            ));
+        }
         let entry = entry_res.map_err(|e| {
             ReleaseDenial::new(
                 "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
@@ -825,6 +850,7 @@ fn is_resource_limit_exit(exit_code: Option<i32>, combined_diag: &str) -> bool {
         || lower.contains("maximum recursion depth")
         || lower.contains("deterministic timeout")
         || lower.contains("no space left on device")
+        || lower.contains("too many open files")
         || lower.contains("resource temporarily unavailable")
         || lower.contains("cannot fork")
         || lower.contains("pthread_create")
@@ -845,6 +871,7 @@ fn validate_and_seal_stage1_olean_dir(
 ) -> Result<(), ReleaseDenial> {
     let expected_name = format!("{mod_name}.olean");
     let mut found_path: Option<PathBuf> = None;
+    let mut entry_count: usize = 0;
     let entries = fs::read_dir(work_dir).map_err(|e| {
         ReleaseDenial::new(
             "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
@@ -852,6 +879,15 @@ fn validate_and_seal_stage1_olean_dir(
         )
     })?;
     for entry_res in entries {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > MAX_OPTB_CROSSING_DIR_ENTRIES {
+            return Err(ReleaseDenial::new(
+                "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
+                format!(
+                    "stage-1 work dir exceeded strict file-count cap ({MAX_OPTB_CROSSING_DIR_ENTRIES})"
+                ),
+            ));
+        }
         let entry = entry_res.map_err(|e| {
             ReleaseDenial::new(
                 "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT",
@@ -1278,6 +1314,7 @@ pub fn elaborate_and_export_in_sandbox(
         .arg(format!("--as={address_space_bytes_cap}"))
         .arg(format!("--fsize={work_tmpfs_bytes_cap}"))
         .arg(format!("--nproc={nproc_cap}"))
+        .arg(format!("--nofile={OPTB_SANDBOX_NOFILE_CAP}"))
         .arg("--")
         .arg(&canonical_lean)
         .arg("-j")
@@ -1330,6 +1367,7 @@ pub fn elaborate_and_export_in_sandbox(
         .arg(format!("--as={address_space_bytes_cap}"))
         .arg(format!("--fsize={fsize_cap}"))
         .arg(format!("--nproc={nproc_cap}"))
+        .arg(format!("--nofile={OPTB_SANDBOX_NOFILE_CAP}"))
         .arg("--")
         .arg(shell_bin)
         .arg("-eu")
@@ -1507,22 +1545,63 @@ const OPTB_PROTECTED_PRELUDE_NAMESPACES: &[&str] = &[
     "Exists",
     "False",
     "True",
+    "Iff",
     "LE",
+    "LT",
+    "GT",
+    "GE",
+    "Decidable",
+    "BEq",
     "BitVec",
     "UInt8",
+    "UInt16",
+    "UInt32",
+    "UInt64",
+    "Fin",
     "List",
+    "Array",
     "Prod",
     "String",
     "Option",
     "Char",
     "ByteArray",
+    "Subtype",
+    "Membership",
+    "Unit",
+    "PUnit",
+    "Empty",
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Mod",
     "HAdd",
+    "HSub",
+    "HMul",
+    "HDiv",
     "HMod",
+    "Append",
     "HAppend",
     "OfNat",
     "Not",
     "Or",
     "Ne",
+    "instLENat",
+    "instLTNat",
+    "instHAdd",
+    "instHSub",
+    "instHMul",
+    "instHDiv",
+    "instHMod",
+    "instSubNat",
+    "instMulNat",
+    "instHAppendOfAppend",
+    "List.instAppend",
+    "UInt8.instOfNat",
+    "instOfNatNat",
+    "instDecidableEqNat",
+    "instDecidableEqBool",
+    "instBEqOfDecidableEq",
 ];
 
 /// Compiled-in pinned base declaration closure for Option B `ExportDag` verification.
@@ -1653,6 +1732,64 @@ const PINNED_OPTB_LEAN435_CORE_PRELUDE_DECLS: &[(&str, &str)] = &[
     ("Not", "6fabe3827d4c64a130bf5de47d241eaae111b02b631bacf1412eb1814d53815f"),
     ("Or", "71a1a85cd41b2ca883f956415eaccc51c68d4a043b25488f4ad8bebdcc150322"),
     ("Ne", "004f199787baded18d6c5a94810f687e6b38549dfd1f16a32d518d1605c0a337"),
+    ("Iff", "94e08d71cefb3f4c62ee781a496ab97c8fdf512c139f52c048794456899e4063"),
+    ("LT", "5d4d53107da2ffafa521e65538085d517a7d5abde0e15772f27c318f1592047a"),
+    ("LT.lt", "f0291f094d3c29024cc526baa6137e5af83064a8f3054d1d83ea2d65e4187158"),
+    ("GT.gt", "ba9360d683ca090f1eff8305fefde28746482e1d2251555a4e1f4239f2581d8f"),
+    ("GE.ge", "946db6ecc39083c69f4d594de9e5f1b6825745970bf5ad0adbdc1b99f7282d61"),
+    ("Decidable", "dca9f9758b370757065bb126ab49e18fe9a16dcdb69c1f18f243d5323eea35b8"),
+    ("BEq", "d00ce127a4dcae07384064144e7702de288244db5c12d7fddf5061f097292d31"),
+    ("BEq.beq", "b19f36681860ded9e59eb5811c452504a209201da1346d42963da6ae2be7854b"),
+    ("Sub", "f6c8df5c844831b60fd5d92e957d4cc64d1e5b6fd8c132757819080a9bd8092d"),
+    ("Sub.sub", "7ba69c11bef07b627abd74e70a48db9a4415cd31f7bb094e75c423004352dc52"),
+    ("HSub", "b140f791f464eeb59943426eeb362c84de0c8b6594d7854b26d8b4d22c9d2fc9"),
+    ("HSub.hSub", "c8621174aa367db10e950e2c01669ac4de35dad20b766458a72f694140df7dd1"),
+    ("HMul", "109f8bff08db5e61bc94deb4a431a5855ba5931c45784ca01284eb99aa117717"),
+    ("HMul.hMul", "82642a84210217ed9fae00c23450a9c390a9e6021401a6b2c2caf5767d638b61"),
+    ("HDiv", "d2244ca79eba878ed812a3a519b2ca141d98af0f73043605b07e5c741533ece5"),
+    ("HDiv.hDiv", "f2d2f94be5d9b5d333f4fb3d5e36749696325ad37e9437374d6812d7b3b3aeb3"),
+    ("Subtype", "2eb7a8be1f2eb15ef4bfb2102f537012e585f386a8417fefb09f93f7b567e537"),
+    ("Membership", "a5f319f3d22a27e7faa8505e2d81025163d99fef21dc3985215e8c9a0d068dda"),
+    ("Unit", "7aee6b95dea6c3d709f356f79d83ce5d09812f669cfe49574579b744691901d8"),
+    ("PUnit", "d80270c8ef17088743599fea76efd2baa86c184be3aaf992ca8e30c45b2b72da"),
+    ("Empty", "3bd474209acc3aaf078cf396ec84bd37bc692a8ebe2df83501fc21cc2b01d71b"),
+    ("UInt16", "1587408856775d01791399ac107845f6c65e5022469b98a5d0349f4d9c2c698f"),
+    ("UInt32", "c0a06c403c62067d368001ce88fa95c5fb7796cd4482e2aeb3484dd823460b15"),
+    ("UInt64", "7f314c6cd1dc95035bc4c210f4dc3904449cf39d3d5a359f5dbd8092539e1898"),
+    ("Fin", "0c52dddb261078819358e826141273ee92c6081485ead0722c8fd239564fd78f"),
+    ("Array", "cda3b8f2c388b76d0e1e5ed8600a61fe078832599fed4aa2e74f171c61c1c343"),
+    ("Option", "687799076e40cc15e31fdd05c74968373c17d3e1d7445a0f585717e3c1cd7cfe"),
+    ("Char", "93ae69b2cf6c9b70880c1892674470ca689ffe9f58037bf2421f3cf81e7775d6"),
+    ("ByteArray", "2757369ab13cb381ef3bff5492e23b7e3e1169325479218a9a78f701cd1cdd37"),
+    ("Append", "f1fd47e3ebecce5e97054445037d66141f1cbb3b984d888deb61953be5f6dd28"),
+    ("Append.append", "f5a26cd7c874ebf165aec0e12c95a6f9f5ebd8cce844aaa633a599a1649f55ec"),
+    ("HAppend", "17d61f8e6f8eb23433bb65ae62dd38c64a54d0d69186598051e029138c1050fc"),
+    ("OfNat", "0f22a05ba7d690e61fbc091e2fdb49810a9b8c3182b7caf8a7f135e3f5d750b4"),
+    ("List.append", "7b930c46030fd9a1d5643668b93a9ac7481fdcb5a37b49446ef8352cfb5524c8"),
+    ("UInt8.ofNat", "af0074fb8a47133db35f30787998a29016315ad9ba04a1e9362da5015ab2b943"),
+    ("UInt16.ofNat", "09ba4e38476dd521b15f4987a1a06f6e0c6b28d5b8c6bf5ee7061690acb26012"),
+    ("UInt32.ofNat", "6b5bafa2c94ed66515016ecb2285f7a23f63f903f3b7026a0a510a02cd8cc403"),
+    ("UInt64.ofNat", "39a0a468b047618cdb0aade7a30f1cd0a6efb9edba5528eb2655ad8e113d1c0a"),
+    ("UInt16.instOfNat", "84212825d7732f67dcab76e134685bf3962b934b802746e5a7e8ecda2d57cc5b"),
+    ("UInt32.instOfNat", "6ed21f49d477a4331432c9d9ebbce8dad1e698feb1567882a52f39d21fd584c8"),
+    ("UInt64.instOfNat", "7528c214149329c90e110c4729d8fcdae957247dc2a561c3be7295909e20984f"),
+    ("Nat.sub", "1ffec86f3e94aba1f47d177bffe2e64ef47cc691fca32e58b59476b5cda41b66"),
+    ("Nat.mul", "ba41d31c814c167729d4a7fc06f90529afab7007462871e0b54ba0774e1dc07d"),
+    ("Nat.div", "b4a1d0fd5f38d4cc3d4c366b2ca1a2d51cdf679677e4919118308bf2bf231ad6"),
+    ("instLTNat", "6bc7e70e642df08501b027fd9d56db10960cc1db0e590a6819548b9ff3750ce2"),
+    ("instHSub", "0902cf7886e2779fd06b582337151fc69f21f76d107a2a32d8027092ef213ce7"),
+    ("instHMul", "2f2a0cbf5b0a19ec06109013e48e8ba21b6c72821233744ff8f0771bf2640925"),
+    ("instHDiv", "158818a1100ed3058eaa4808847d8b31300520596bcce69e262b5d6fcc6909c4"),
+    ("instSubNat", "4e92cfb19de60c5c110314f0d123946e11c155857b3deca738e79b1bc75eb025"),
+    ("instMulNat", "84812988f405b70d64ace314837732a2ea8d9c707c44e587138a36bf6cc5a933"),
+    ("Nat.instDiv", "de6ff2cea4cd983d085a5f84101bc9742e2f07f906a07f357388573b2006e03f"),
+    ("Add", "12069170a51c6ff0603054c2502d0d2f2f443ec3edd02eb8bfd47e8fe5cd9589"),
+    ("Mul", "5256bda05cf5cd1fe7ca0b1982005b3daaff0b56203cc7869c2bb4cd301e827b"),
+    ("Div", "fafd564e13f0399045405755db0c17d451571ddd913583f23dd8c94415ccee9b"),
+    ("Mod", "014defffe65122936d98a663fc0534c0faa9c2e2ee88c21ae21ca419f42f8401"),
+    ("instDecidableEqNat", "3f868293d84075bf5a4fcf1b5ebecf6b9c5c5cadcee44437942dc9455487ffdf"),
+    ("instDecidableEqBool", "c7a8abf0070c38ff20fc0b8180ff992b4d28a8817d7273e2336eff680275c769"),
+    ("instBEqOfDecidableEq", "edc3dc780258296e8f2c210e4a6a81457f9995916cd09104b1179b40df072eb3"),
 ];
 
 impl OptionBPinnedBaseClosure {
@@ -3209,10 +3346,233 @@ impl OptionBExportDag {
         ))
     }
 
+    fn require_authorized_prelude(
+        nm: &LeanName,
+        authorized_base: &BTreeSet<LeanName>,
+        context: &str,
+    ) -> Result<(), ReleaseDenial> {
+        if authorized_base.contains(nm) {
+            Ok(())
+        } else {
+            Err(ReleaseDenial::new(
+                "E_OPTB_UNPINNED_BASE_DECL",
+                format!(
+                    "unpinned Lean prelude constant `{}` encountered in {context}",
+                    nm.display_lossy()
+                ),
+            ))
+        }
+    }
+
+    fn resolve_zero_arg_const(&self, term: &ByteEvalTerm) -> Result<&LeanName, ReleaseDenial> {
+        let (head, args) = self.collect_app_spine(term.0, term.1.clone())?;
+        if !args.is_empty() {
+            return Err(ReleaseDenial::new(
+                "E_OPTB_BINDING_MISMATCH",
+                format!(
+                    "expected zero-arg constant while decoding byte list, got {} args",
+                    args.len()
+                ),
+            ));
+        }
+        let Some(RawExportExpr::Const { name, us: _ }) = self.exprs.get(&head) else {
+            return Err(ReleaseDenial::new(
+                "E_OPTB_BINDING_MISMATCH",
+                format!("expected constant expression id {head} while decoding byte list"),
+            ));
+        };
+        self.names.get(name).ok_or_else(|| {
+            ReleaseDenial::new(
+                "E_OPTB_EXPORT_INVALID",
+                format!("const references unknown name id {name}"),
+            )
+        })
+    }
+
+    fn verify_elem_type_term(
+        &self,
+        term: &ByteEvalTerm,
+        chunked: bool,
+        authorized_base: &BTreeSet<LeanName>,
+    ) -> Result<(), ReleaseDenial> {
+        if !chunked {
+            let nm = self.resolve_zero_arg_const(term)?;
+            if !nm.matches_dotted_str("UInt8") {
+                return Err(ReleaseDenial::new(
+                    "E_OPTB_BINDING_MISMATCH",
+                    format!(
+                        "expected byte element type `UInt8`, found `{}`",
+                        nm.display_lossy()
+                    ),
+                ));
+            }
+            Self::require_authorized_prelude(nm, authorized_base, "byte element type")?;
+            return Ok(());
+        }
+        self.verify_list_type_term(term, false, authorized_base)
+    }
+
+    fn verify_list_type_term(
+        &self,
+        term: &ByteEvalTerm,
+        chunked: bool,
+        authorized_base: &BTreeSet<LeanName>,
+    ) -> Result<(), ReleaseDenial> {
+        let (head, args) = self.collect_app_spine(term.0, term.1.clone())?;
+        let Some(RawExportExpr::Const { name, us: _ }) = self.exprs.get(&head) else {
+            return Err(ReleaseDenial::new(
+                "E_OPTB_BINDING_MISMATCH",
+                format!("expected `List` type application head id {head}"),
+            ));
+        };
+        let nm = self.names.get(name).ok_or_else(|| {
+            ReleaseDenial::new(
+                "E_OPTB_EXPORT_INVALID",
+                format!("const head references unknown name id {name}"),
+            )
+        })?;
+        if !nm.matches_dotted_str("List") || args.len() != 1 {
+            return Err(ReleaseDenial::new(
+                "E_OPTB_BINDING_MISMATCH",
+                format!(
+                    "expected `List _` type argument, found `{}` (arity {})",
+                    nm.display_lossy(),
+                    args.len()
+                ),
+            ));
+        }
+        Self::require_authorized_prelude(nm, authorized_base, "byte list type")?;
+        self.verify_elem_type_term(&args[0], chunked, authorized_base)
+    }
+
+    fn decode_exact_nat_lit(
+        &self,
+        term: &ByteEvalTerm,
+        authorized_base: &BTreeSet<LeanName>,
+    ) -> Result<String, ReleaseDenial> {
+        let (nid, _) = self.resolve_lexical(term.0, term.1.clone())?;
+        match self.exprs.get(&nid) {
+            Some(RawExportExpr::NatVal(s)) => Ok(s.clone()),
+            Some(RawExportExpr::Const { name, us: _ }) => {
+                let nm = self.names.get(name).ok_or_else(|| {
+                    ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("const references unknown name id {name}"),
+                    )
+                })?;
+                if nm.matches_dotted_str("Nat.zero") {
+                    Self::require_authorized_prelude(nm, authorized_base, "Nat.zero literal")?;
+                    Ok("0".to_string())
+                } else {
+                    Err(ReleaseDenial::new(
+                        "E_OPTB_BINDING_MISMATCH",
+                        format!(
+                            "expected Nat literal, found constant `{}`",
+                            nm.display_lossy()
+                        ),
+                    ))
+                }
+            }
+            _ => Err(ReleaseDenial::new(
+                "E_OPTB_BINDING_MISMATCH",
+                format!("expected Nat literal at expression id {nid}"),
+            )),
+        }
+    }
+
+    fn verify_bitvec_width_8(
+        &self,
+        term: &ByteEvalTerm,
+        authorized_base: &BTreeSet<LeanName>,
+    ) -> Result<(), ReleaseDenial> {
+        let (head, args) = self.collect_app_spine(term.0, term.1.clone())?;
+        if args.is_empty() {
+            if let Some(RawExportExpr::NatVal(s)) = self.exprs.get(&head) {
+                if s == "8" {
+                    return Ok(());
+                }
+            }
+            return Err(ReleaseDenial::new(
+                "E_OPTB_BINDING_MISMATCH",
+                format!("BitVec.ofNat width must be literal 8 (expr id {head})"),
+            ));
+        }
+        if args.len() == 3 {
+            if let Some(RawExportExpr::Const { name, us: _ }) = self.exprs.get(&head) {
+                let nm = self.names.get(name).ok_or_else(|| {
+                    ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("const references unknown name id {name}"),
+                    )
+                })?;
+                if nm.matches_dotted_str("OfNat.ofNat") {
+                    Self::require_authorized_prelude(
+                        nm,
+                        authorized_base,
+                        "BitVec.ofNat width OfNat.ofNat",
+                    )?;
+                    let ty_nm = self.resolve_zero_arg_const(&args[0])?;
+                    if !ty_nm.matches_dotted_str("Nat") {
+                        return Err(ReleaseDenial::new(
+                            "E_OPTB_BINDING_MISMATCH",
+                            format!(
+                                "BitVec.ofNat width OfNat target type must be `Nat`, found `{}`",
+                                ty_nm.display_lossy()
+                            ),
+                        ));
+                    }
+                    Self::require_authorized_prelude(
+                        ty_nm,
+                        authorized_base,
+                        "BitVec.ofNat width Nat",
+                    )?;
+                    let lit = self.decode_exact_nat_lit(&args[1], authorized_base)?;
+                    let (ih, ia) = self.collect_app_spine(args[2].0, args[2].1.clone())?;
+                    let Some(RawExportExpr::Const { name: iname, us: _ }) = self.exprs.get(&ih)
+                    else {
+                        return Err(ReleaseDenial::new(
+                            "E_OPTB_BINDING_MISMATCH",
+                            "BitVec.ofNat width OfNat instance must be `instOfNatNat 8`",
+                        ));
+                    };
+                    let inm = self.names.get(iname).ok_or_else(|| {
+                        ReleaseDenial::new(
+                            "E_OPTB_EXPORT_INVALID",
+                            format!("const references unknown name id {iname}"),
+                        )
+                    })?;
+                    if !inm.matches_dotted_str("instOfNatNat") || ia.len() != 1 {
+                        return Err(ReleaseDenial::new(
+                            "E_OPTB_BINDING_MISMATCH",
+                            format!(
+                                "BitVec.ofNat width OfNat instance must be `instOfNatNat 8`, found `{}`",
+                                inm.display_lossy()
+                            ),
+                        ));
+                    }
+                    Self::require_authorized_prelude(
+                        inm,
+                        authorized_base,
+                        "BitVec.ofNat width instOfNatNat",
+                    )?;
+                    let inst_lit = self.decode_exact_nat_lit(&ia[0], authorized_base)?;
+                    if lit == "8" && inst_lit == "8" {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(ReleaseDenial::new(
+            "E_OPTB_BINDING_MISMATCH",
+            "BitVec.ofNat width argument must be exact 8",
+        ))
+    }
+
     fn decode_u8_expr(
         &self,
         expr_id: u64,
         init_env: Option<std::rc::Rc<ByteEvalEnv>>,
+        authorized_base: &BTreeSet<LeanName>,
     ) -> Result<u8, ReleaseDenial> {
         let mut cur = (expr_id, init_env);
         for _ in 0..16 {
@@ -3233,22 +3593,80 @@ impl OptionBExportDag {
                 break;
             };
             if nm.matches_dotted_str("OfNat.ofNat") && args.len() == 3 {
+                Self::require_authorized_prelude(nm, authorized_base, "OfNat.ofNat")?;
+                let ty_nm = self.resolve_zero_arg_const(&args[0])?;
+                let expected_inst_name = if ty_nm.matches_dotted_str("UInt8") {
+                    "UInt8.instOfNat"
+                } else if ty_nm.matches_dotted_str("Nat") {
+                    "instOfNatNat"
+                } else {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_BINDING_MISMATCH",
+                        format!(
+                            "unsupported OfNat.ofNat target type `{}` in byte literal (expected `UInt8` or `Nat`)",
+                            ty_nm.display_lossy()
+                        ),
+                    ));
+                };
+                Self::require_authorized_prelude(ty_nm, authorized_base, "OfNat target type")?;
+                let lit_str = self.decode_exact_nat_lit(&args[1], authorized_base)?;
+                let (inst_head, inst_args) =
+                    self.collect_app_spine(args[2].0, args[2].1.clone())?;
+                let Some(RawExportExpr::Const { name: inst_name, us: _ }) =
+                    self.exprs.get(&inst_head)
+                else {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_BINDING_MISMATCH",
+                        format!("OfNat.ofNat instance must be `{expected_inst_name} {lit_str}`"),
+                    ));
+                };
+                let inst_nm = self.names.get(inst_name).ok_or_else(|| {
+                    ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("const references unknown name id {inst_name}"),
+                    )
+                })?;
+                if !inst_nm.matches_dotted_str(expected_inst_name) || inst_args.len() != 1 {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_BINDING_MISMATCH",
+                        format!(
+                            "forged or non-canonical OfNat instance `{}` (arity {}); expected `{expected_inst_name}` (arity 1)",
+                            inst_nm.display_lossy(),
+                            inst_args.len()
+                        ),
+                    ));
+                }
+                Self::require_authorized_prelude(inst_nm, authorized_base, "OfNat instance")?;
+                let inst_lit = self.decode_exact_nat_lit(&inst_args[0], authorized_base)?;
+                if inst_lit != lit_str {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_BINDING_MISMATCH",
+                        format!(
+                            "OfNat instance literal `{inst_lit}` disagrees with OfNat value literal `{lit_str}`"
+                        ),
+                    ));
+                }
                 cur = args[1].clone();
                 continue;
             }
             if nm.matches_dotted_str("UInt8.ofNat") && args.len() == 1 {
+                Self::require_authorized_prelude(nm, authorized_base, "UInt8.ofNat")?;
                 cur = args[0].clone();
                 continue;
             }
             if nm.matches_dotted_str("UInt8.mk") && args.len() == 1 {
+                Self::require_authorized_prelude(nm, authorized_base, "UInt8.mk")?;
                 cur = args[0].clone();
                 continue;
             }
             if nm.matches_dotted_str("BitVec.ofNat") && args.len() == 2 {
+                Self::require_authorized_prelude(nm, authorized_base, "BitVec.ofNat")?;
+                self.verify_bitvec_width_8(&args[0], authorized_base)?;
                 cur = args[1].clone();
                 continue;
             }
             if nm.matches_dotted_str("Nat.zero") && args.is_empty() {
+                Self::require_authorized_prelude(nm, authorized_base, "Nat.zero")?;
                 return Ok(0);
             }
             if args.is_empty() {
@@ -3272,10 +3690,16 @@ impl OptionBExportDag {
     /// Deterministically evaluate a concrete `List UInt8` (`is_chunked_list = false`) or
     /// `List (List UInt8)` (`is_chunked_list = true`) exported kernel expression into raw bytes
     /// using an iterative worklist with lexical closure environments (zero recursion, bounded).
+    ///
+    /// Enforces P0-1 soundness: every prelude constructor, type argument, and typeclass instance
+    /// (`HAppend.hAppend` -> `instHAppendOfAppend _ (List.instAppend _)`, `OfNat.ofNat` ->
+    /// `UInt8.instOfNat <n>` / `instOfNatNat <n>`, `BitVec.ofNat 8`) MUST structurally match
+    /// the canonical Lean 4.35 prelude AND be authorized in `authorized_base`.
     fn decode_bytes_expr(
         &self,
         root_id: u64,
         is_chunked_list: bool,
+        authorized_base: &BTreeSet<LeanName>,
     ) -> Result<Vec<u8>, ReleaseDenial> {
         const MAX_DECODE_STEPS: usize = 4_000_000;
         let mut out: Vec<u8> = Vec::new();
@@ -3305,9 +3729,13 @@ impl OptionBExportDag {
                 )
             })?;
             if nm.matches_dotted_str("List.nil") && args.len() == 1 {
+                Self::require_authorized_prelude(nm, authorized_base, "List.nil")?;
+                self.verify_elem_type_term(&args[0], chunked, authorized_base)?;
                 continue;
             }
             if nm.matches_dotted_str("List.cons") && args.len() == 3 {
+                Self::require_authorized_prelude(nm, authorized_base, "List.cons")?;
+                self.verify_elem_type_term(&args[0], chunked, authorized_base)?;
                 stack.push((args[2].0, args[2].1.clone(), chunked));
                 if chunked {
                     stack.push((args[1].0, args[1].1.clone(), false));
@@ -3318,20 +3746,98 @@ impl OptionBExportDag {
                             "decoded byte list exceeds 1 MiB limit",
                         ));
                     }
-                    out.push(self.decode_u8_expr(args[1].0, args[1].1.clone())?);
+                    out.push(self.decode_u8_expr(
+                        args[1].0,
+                        args[1].1.clone(),
+                        authorized_base,
+                    )?);
                 }
                 continue;
             }
             if nm.matches_dotted_str("List.flatten") && args.len() == 2 && !chunked {
+                Self::require_authorized_prelude(nm, authorized_base, "List.flatten")?;
+                self.verify_elem_type_term(&args[0], false, authorized_base)?;
                 stack.push((args[1].0, args[1].1.clone(), true));
                 continue;
             }
             if nm.matches_dotted_str("List.append") && args.len() == 3 {
+                Self::require_authorized_prelude(nm, authorized_base, "List.append")?;
+                self.verify_elem_type_term(&args[0], chunked, authorized_base)?;
                 stack.push((args[2].0, args[2].1.clone(), chunked));
                 stack.push((args[1].0, args[1].1.clone(), chunked));
                 continue;
             }
             if nm.matches_dotted_str("HAppend.hAppend") && args.len() == 6 {
+                Self::require_authorized_prelude(nm, authorized_base, "HAppend.hAppend")?;
+                self.verify_list_type_term(&args[0], chunked, authorized_base)?;
+                self.verify_list_type_term(&args[1], chunked, authorized_base)?;
+                self.verify_list_type_term(&args[2], chunked, authorized_base)?;
+                // Verify `args[3]` structurally matches `instHAppendOfAppend <List α> (List.instAppend <α>)`
+                let (inst_head, inst_args) =
+                    self.collect_app_spine(args[3].0, args[3].1.clone())?;
+                let Some(RawExportExpr::Const { name: inst_name, us: _ }) =
+                    self.exprs.get(&inst_head)
+                else {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_BINDING_MISMATCH",
+                        "HAppend.hAppend instance must be `instHAppendOfAppend _ (List.instAppend _)`",
+                    ));
+                };
+                let inst_nm = self.names.get(inst_name).ok_or_else(|| {
+                    ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("const references unknown name id {inst_name}"),
+                    )
+                })?;
+                if !inst_nm.matches_dotted_str("instHAppendOfAppend") || inst_args.len() != 2 {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_BINDING_MISMATCH",
+                        format!(
+                            "forged or non-canonical HAppend instance `{}` (arity {}); expected `instHAppendOfAppend` (arity 2)",
+                            inst_nm.display_lossy(),
+                            inst_args.len()
+                        ),
+                    ));
+                }
+                Self::require_authorized_prelude(
+                    inst_nm,
+                    authorized_base,
+                    "HAppend instHAppendOfAppend",
+                )?;
+                self.verify_list_type_term(&inst_args[0], chunked, authorized_base)?;
+                let (la_head, la_args) =
+                    self.collect_app_spine(inst_args[1].0, inst_args[1].1.clone())?;
+                let Some(RawExportExpr::Const { name: la_name, us: _ }) =
+                    self.exprs.get(&la_head)
+                else {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_BINDING_MISMATCH",
+                        "instHAppendOfAppend Append argument must be `List.instAppend _`",
+                    ));
+                };
+                let la_nm = self.names.get(la_name).ok_or_else(|| {
+                    ReleaseDenial::new(
+                        "E_OPTB_EXPORT_INVALID",
+                        format!("const references unknown name id {la_name}"),
+                    )
+                })?;
+                if !la_nm.matches_dotted_str("List.instAppend") || la_args.len() != 1 {
+                    return Err(ReleaseDenial::new(
+                        "E_OPTB_BINDING_MISMATCH",
+                        format!(
+                            "forged or non-canonical Append instance `{}` (arity {}); expected `List.instAppend` (arity 1)",
+                            la_nm.display_lossy(),
+                            la_args.len()
+                        ),
+                    ));
+                }
+                Self::require_authorized_prelude(
+                    la_nm,
+                    authorized_base,
+                    "HAppend List.instAppend",
+                )?;
+                self.verify_elem_type_term(&la_args[0], chunked, authorized_base)?;
+
                 stack.push((args[5].0, args[5].1.clone(), chunked));
                 stack.push((args[4].0, args[4].1.clone(), chunked));
                 continue;
@@ -3571,25 +4077,54 @@ pub fn verify_option_b_export(
     let target_theorem_ast_blake3 =
         dag.expr_merkle_digest(thm.type_expr, &mut expr_memo, &mut level_memo)?;
 
-    // P0-2: Helper checking that every core Lean prelude declaration referenced in an expression
-    // that is defined in `dag.all_decls` is authorized by the compiled-in Merkle-pinned prelude closure.
-    let check_prelude_deps = |expr_id: u64, label: &str| -> Result<(), ReleaseDenial> {
-        let mut deps = BTreeSet::new();
-        dag.collect_expr_deps(expr_id, &mut deps)?;
-        for dep in &deps {
-            if dag.all_decls.contains_key(dep)
-                && OPTB_PROTECTED_PRELUDE_NAMESPACES
-                    .iter()
-                    .any(|prefix| dep.in_protected_namespace(prefix))
-                && !authorized_base.contains(dep)
-            {
-                return Err(ReleaseDenial::new(
-                    "E_OPTB_UNPINNED_BASE_DECL",
-                    format!(
-                        "unpinned Lean prelude declaration `{}` referenced by `{label}`",
-                        dep.display_lossy()
-                    ),
-                ));
+    // P0-2 & P1-2: Iteratively walk ALL transitive declaration dependencies through `dag.all_decls`
+    // (cycle-safe `visited_decls`) so helper `def`s cannot hide an unpinned or forged Lean 4 prelude
+    // declaration under `OPTB_PROTECTED_PRELUDE_NAMESPACES`.
+    let check_prelude_deps = |root_expr_id: u64, label: &str| -> Result<(), ReleaseDenial> {
+        let mut visited_decls: BTreeSet<LeanName> = BTreeSet::new();
+        let mut expr_queue: Vec<u64> = vec![root_expr_id];
+        while let Some(expr_id) = expr_queue.pop() {
+            let mut deps = BTreeSet::new();
+            dag.collect_expr_deps(expr_id, &mut deps)?;
+            for dep in deps {
+                if authorized_base.contains(&dep) {
+                    // Already transitively Merkle-verified into `authorized_base`.
+                    continue;
+                }
+                if dag.all_decls.contains_key(&dep) {
+                    if OPTB_PROTECTED_PRELUDE_NAMESPACES
+                        .iter()
+                        .any(|prefix| dep.in_protected_namespace(prefix))
+                    {
+                        return Err(ReleaseDenial::new(
+                            "E_OPTB_UNPINNED_BASE_DECL",
+                            format!(
+                                "unpinned Lean prelude declaration `{}` transitively referenced by `{label}`",
+                                dep.display_lossy()
+                            ),
+                        ));
+                    }
+                    if visited_decls.insert(dep.clone()) {
+                        if let Some(decl) = dag.all_decls.get(&dep) {
+                            expr_queue.push(decl.type_expr);
+                            if let Some(v) = decl.value_expr {
+                                expr_queue.push(v);
+                            }
+                        }
+                        if let Some(siblings) = dag.inductive_siblings.get(&dep) {
+                            for sib in siblings {
+                                if visited_decls.insert(sib.clone()) {
+                                    if let Some(sdecl) = dag.all_decls.get(sib) {
+                                        expr_queue.push(sdecl.type_expr);
+                                        if let Some(sv) = sdecl.value_expr {
+                                            expr_queue.push(sv);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -3633,6 +4168,7 @@ pub fn verify_option_b_export(
                     )
                 })?;
                 dag.verify_exact_ast(val_id, ast, 0)?;
+                check_prelude_deps(def.type_expr, name)?;
                 check_prelude_deps(val_id, name)?;
             }
             OptionBExpectedDefValue::ByteListMatchingBlake3 {
@@ -3652,13 +4188,40 @@ pub fn verify_option_b_export(
                         format!("artifact byte-list def `{name}` has non-empty universe levelParams"),
                     ));
                 }
+                let expected_ty_ast = if *is_chunked_list {
+                    OptionBExprAst::app(
+                        OptionBExprAst::Const("List".to_string()),
+                        OptionBExprAst::app(
+                            OptionBExprAst::Const("List".to_string()),
+                            OptionBExprAst::Const("UInt8".to_string()),
+                        ),
+                    )
+                } else {
+                    OptionBExprAst::app(
+                        OptionBExprAst::Const("List".to_string()),
+                        OptionBExprAst::Const("UInt8".to_string()),
+                    )
+                };
+                dag.verify_exact_ast(def.type_expr, &expected_ty_ast, 0)?;
+                OptionBExportDag::require_authorized_prelude(
+                    &LeanName::from_dotted_str("List"),
+                    &authorized_base,
+                    "ByteListMatchingBlake3 type List",
+                )?;
+                OptionBExportDag::require_authorized_prelude(
+                    &LeanName::from_dotted_str("UInt8"),
+                    &authorized_base,
+                    "ByteListMatchingBlake3 type UInt8",
+                )?;
                 let val_id = def.value_expr.ok_or_else(|| {
                     ReleaseDenial::new(
                         "E_OPTB_BINDING_MISMATCH",
                         format!("artifact byte-list def `{name}` has no value expression"),
                     )
                 })?;
-                let decoded = dag.decode_bytes_expr(val_id, *is_chunked_list)?;
+                check_prelude_deps(def.type_expr, name)?;
+                check_prelude_deps(val_id, name)?;
+                let decoded = dag.decode_bytes_expr(val_id, *is_chunked_list, &authorized_base)?;
                 let actual_blake3 = *blake3::hash(&decoded).as_bytes();
                 if decoded.len() != *expected_len || actual_blake3 != *expected_blake3 {
                     return Err(ReleaseDenial::new(
@@ -4200,6 +4763,92 @@ mod tests {
             );
         }
 
+        fn ensure_synthetic_byte_prelude(&mut self) {
+            if self.name_ids.contains_key("__synth_byte_prelude_done") {
+                return;
+            }
+            let _ = self.name("__synth_byte_prelude_done");
+            let sort0 = {
+                let mut m = serde_json::Map::new();
+                m.insert("sort".to_string(), serde_json::json!(0));
+                self.push_expr(m)
+            };
+            // Minimal inductive roots + constructors for synthetic unit tests
+            let list_id = self.name("List");
+            let nil_id = self.name("List.nil");
+            let cons_id = self.name("List.cons");
+            self.lines.push(
+                serde_json::json!({
+                    "inductive": {
+                        "types": [{"name": list_id, "levelParams": [], "type": sort0, "isUnsafe": false}],
+                        "ctors": [
+                            {"name": nil_id, "levelParams": [], "type": sort0, "isUnsafe": false},
+                            {"name": cons_id, "levelParams": [], "type": sort0, "isUnsafe": false}
+                        ],
+                        "recs": []
+                    }
+                })
+                .to_string(),
+            );
+            let u8_id = self.name("UInt8");
+            let u8_mk = self.name("UInt8.mk");
+            self.lines.push(
+                serde_json::json!({
+                    "inductive": {
+                        "types": [{"name": u8_id, "levelParams": [], "type": sort0, "isUnsafe": false}],
+                        "ctors": [{"name": u8_mk, "levelParams": [], "type": sort0, "isUnsafe": false}],
+                        "recs": []
+                    }
+                })
+                .to_string(),
+            );
+            let nat_id = self.name("Nat");
+            let nat_zero = self.name("Nat.zero");
+            let nat_succ = self.name("Nat.succ");
+            self.lines.push(
+                serde_json::json!({
+                    "inductive": {
+                        "types": [{"name": nat_id, "levelParams": [], "type": sort0, "isUnsafe": false}],
+                        "ctors": [
+                            {"name": nat_zero, "levelParams": [], "type": sort0, "isUnsafe": false},
+                            {"name": nat_succ, "levelParams": [], "type": sort0, "isUnsafe": false}
+                        ],
+                        "recs": []
+                    }
+                })
+                .to_string(),
+            );
+            for helper in [
+                "UInt8.ofNat",
+                "OfNat.ofNat",
+                "UInt8.instOfNat",
+                "instOfNatNat",
+                "HAppend.hAppend",
+                "instHAppendOfAppend",
+                "List.instAppend",
+                "List.append",
+                "List.flatten",
+                "BitVec.ofNat",
+            ] {
+                let nid = self.name(helper);
+                let val = self.nat_val("0");
+                self.lines.push(
+                    serde_json::json!({
+                        "def": {
+                            "name": nid,
+                            "levelParams": [],
+                            "type": sort0,
+                            "value": val,
+                            "hints": "opaque",
+                            "safety": "safe",
+                            "all": [nid]
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+        }
+
         fn thm(&mut self, full: &str, level_params: &[&str], type_id: u64, value_id: u64) {
             let nid = self.name(full);
             let lps: Vec<u64> = level_params.iter().map(|lp| self.name(lp)).collect();
@@ -4341,6 +4990,34 @@ mod tests {
 
     fn minimal_base_closure() -> OptionBPinnedBaseClosure {
         OptionBPinnedBaseClosure::compiled_in_minimal()
+    }
+
+    fn synthetic_byte_prelude_closure(
+        raw_ndjson: &[u8],
+        required: BTreeMap<String, [u8; 32]>,
+        protected: Vec<String>,
+    ) -> OptionBPinnedBaseClosure {
+        let mut allowed = BTreeMap::new();
+        for name in [
+            "List",
+            "UInt8",
+            "Nat",
+            "UInt8.ofNat",
+            "OfNat.ofNat",
+            "UInt8.instOfNat",
+            "instOfNatNat",
+            "HAppend.hAppend",
+            "instHAppendOfAppend",
+            "List.instAppend",
+            "List.append",
+            "List.flatten",
+            "BitVec.ofNat",
+        ] {
+            if let Ok(d) = compute_pinned_base_decl_digest(raw_ndjson, name) {
+                allowed.insert(name.to_string(), d);
+            }
+        }
+        OptionBPinnedBaseClosure::for_test_custom(required, allowed, protected)
     }
 
     // ------------------------------------------------------------------------
@@ -4988,6 +5665,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
 
         // Build clean reference DAG with pinned base def `NobleBase.magicConst := 42`.
         let mut ref_b = OptBTestDagBuilder::new();
+        ref_b.ensure_synthetic_byte_prelude();
         ref_b.add_binding_defs(&binding, &sample_payload(0xBB));
         ref_b.def_nat("NobleBase.magicConst", "42");
         let target = ref_b.build_nat_add_one_one_eq("Eq");
@@ -4997,9 +5675,9 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
 
         let pinned_digest = compute_pinned_base_decl_digest(&ref_bytes, "NobleBase.magicConst")
             .expect("compute base digest");
-        let pinned_base = OptionBPinnedBaseClosure::for_test_custom(
+        let pinned_base = synthetic_byte_prelude_closure(
+            &ref_bytes,
             BTreeMap::from([("NobleBase.magicConst".to_string(), pinned_digest)]),
-            BTreeMap::new(),
             vec!["NobleBase.".to_string()],
         );
 
@@ -5010,6 +5688,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         // (d1) Tampered base declaration (`NobleBase.magicConst := 99` instead of `42`)
         {
             let mut b = OptBTestDagBuilder::new();
+            b.ensure_synthetic_byte_prelude();
             b.add_binding_defs(&binding, &sample_payload(0xBB));
             b.def_nat("NobleBase.magicConst", "99");
             let target = b.build_nat_add_one_one_eq("Eq");
@@ -5023,6 +5702,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         // (d2) Injected unpinned declaration inside protected namespace `NobleBase.injectedFake`
         {
             let mut b = OptBTestDagBuilder::new();
+            b.ensure_synthetic_byte_prelude();
             b.add_binding_defs(&binding, &sample_payload(0xBB));
             b.def_nat("NobleBase.magicConst", "42");
             b.def_nat("NobleBase.injectedFake", "0");
@@ -5043,14 +5723,15 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
     fn kill_optb_cross_slot_and_cross_candidate_substitution() {
         let binding_a = sample_binding(0x11, 0x22, 0x33, 0x44, 0x55);
         let expected = expected_nat_add_one_one_ast();
-        let base = minimal_base_closure();
 
         let mut b = OptBTestDagBuilder::new();
+        b.ensure_synthetic_byte_prelude();
         b.add_binding_defs(&binding_a, &sample_payload(0x55));
         let target = b.build_nat_add_one_one_eq("Eq");
         let proof = b.c("Eq.refl");
         b.thm("optb_target_prop", &[], target, proof);
         let export_a = b.finish();
+        let base = synthetic_byte_prelude_closure(&export_a, BTreeMap::new(), Vec::new());
 
         // Valid for `(spec_A, contract_A, abi_A, ssa_A, art_A)`
         verify_option_b_export(&export_a, &binding_a, &expected, &base)
@@ -5135,6 +5816,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         // (P0-A2) `leanexport` 3.1.0 block-format inductive (`{"inductive":{"types":[...],"ctors":[...],"recs":[...]}}`)
         // injected under protected namespace `NobleBase.` MUST be parsed into `all_decls` and rejected!
         let mut b = OptBTestDagBuilder::new();
+        b.ensure_synthetic_byte_prelude();
         b.add_binding_defs(&binding, &sample_payload(0xBB));
         b.def_nat("NobleBase.magicConst", "42");
         let target = b.build_nat_add_one_one_eq("Eq");
@@ -5143,9 +5825,9 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         let clean_bytes = b.finish();
         let pinned_digest = compute_pinned_base_decl_digest(&clean_bytes, "NobleBase.magicConst")
             .expect("compute base digest");
-        let pinned_base = OptionBPinnedBaseClosure::for_test_custom(
+        let pinned_base = synthetic_byte_prelude_closure(
+            &clean_bytes,
             BTreeMap::from([("NobleBase.magicConst".to_string(), pinned_digest)]),
-            BTreeMap::new(),
             vec!["NobleBase.".to_string()],
         );
 
@@ -5172,6 +5854,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         let expected = expected_nat_add_one_one_ast();
 
         let mut b = OptBTestDagBuilder::new();
+        b.ensure_synthetic_byte_prelude();
         b.add_binding_defs(&binding, &sample_payload(0xBB));
         b.def_nat("NobleBase.magicConst", "42");
         let target = b.build_nat_add_one_one_eq("Eq");
@@ -5180,9 +5863,9 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         let clean_bytes = b.finish();
         let pinned_digest = compute_pinned_base_decl_digest(&clean_bytes, "NobleBase.magicConst")
             .expect("compute base digest");
-        let pinned_base = OptionBPinnedBaseClosure::for_test_custom(
+        let pinned_base = synthetic_byte_prelude_closure(
+            &clean_bytes,
             BTreeMap::from([("NobleBase.magicConst".to_string(), pinned_digest)]),
-            BTreeMap::new(),
             vec!["NobleBase.".to_string()],
         );
         let clean_str = String::from_utf8(clean_bytes).expect("utf8");
@@ -5818,14 +6501,15 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
     fn kill_optb_p0_1_detached_hex_forged_byte_def_and_companion_theorem() {
         let binding = sample_binding(0x11, 0x22, 0x33, 0xAA, 0xBB);
         let expected = expected_nat_add_one_one_ast();
-        let base = minimal_base_closure();
 
         let mut b = OptBTestDagBuilder::new();
+        b.ensure_synthetic_byte_prelude();
         b.add_binding_defs(&binding, &sample_payload(0xBB));
         let target = b.build_nat_add_one_one_eq("Eq");
         let proof = b.c("Eq.refl");
         b.thm("optb_target_prop", &[], target, proof);
         let raw = b.finish();
+        let base = synthetic_byte_prelude_closure(&raw, BTreeMap::new(), Vec::new());
 
         // 1. Empty `expected_defs` (detached hex only) MUST fail closed with E_OPTB_MISSING_ARTIFACT_BYTE_DEF.
         let mut detached_binding = binding.clone();
@@ -5836,6 +6520,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
 
         // 2. Forged 4-byte payload whose BLAKE3 does not match `artifact_blake3` MUST fail closed.
         let mut forged = OptBTestDagBuilder::new();
+        forged.ensure_synthetic_byte_prelude();
         forged.add_binding_defs(&binding, &[0xDE, 0xAD, 0xBE, 0xEF]);
         let t2 = forged.build_nat_add_one_one_eq("Eq");
         let p2 = forged.c("Eq.refl");
@@ -6442,5 +7127,453 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         assert!(verdict.leanchecker_paranoid_passed());
         assert_eq!(verdict.trust_model(), RELEASE_TRUST_MODEL);
         assert_eq!(verdict.binding(), &binding);
+    }
+
+    // ========================================================================
+    // Wave-3 Audit Closure Regression Tests (P0-1, P1-2, P2-1)
+    // ========================================================================
+
+    #[test]
+    fn kill_optb_w3_p0_1_evil_happend_evil_ofnat_bitvec_width_and_type_checks() {
+        let payload = sample_payload(0xBB);
+        let binding = sample_binding(0x11, 0x22, 0x33, 0xAA, 0xBB);
+        let expected = expected_nat_add_one_one_ast();
+
+        let add_4layer_strings = |b: &mut OptBTestDagBuilder| {
+            b.def_str(OPTB_BINDING_DEF_SPEC_ID, &encode_hex32(&binding.spec_id));
+            b.def_str(
+                OPTB_BINDING_DEF_CONTRACT_ID,
+                &encode_hex32(&binding.contract_id),
+            );
+            b.def_str(OPTB_BINDING_DEF_ABI_ID, &encode_hex32(&binding.abi_id));
+            b.def_str(
+                OPTB_BINDING_DEF_CANDIDATE_SSA,
+                &encode_hex32(&binding.candidate_ssa_blake3),
+            );
+            b.def_str(
+                OPTB_BINDING_DEF_ARTIFACT,
+                &encode_hex32(&binding.artifact_blake3),
+            );
+        };
+
+        let build_raw_byte_list = |b: &mut OptBTestDagBuilder, bytes: &[u8]| -> u64 {
+            let u8_c = b.c("UInt8");
+            let nil_c = b.c("List.nil");
+            let cons_c = b.c("List.cons");
+            let of_nat = b.c("OfNat.ofNat");
+            let u8_inst = b.c("UInt8.instOfNat");
+            let mut cur = b.app(nil_c, u8_c);
+            for &byte in bytes.iter().rev() {
+                let n = b.nat_val(&byte.to_string());
+                let inst = b.app(u8_inst, n);
+                let elem = b.app_chain(of_nat, &[u8_c, n, inst]);
+                cur = b.app_chain(cons_c, &[u8_c, elem, cur]);
+            }
+            cur
+        };
+
+        // 0. Positive control: canonical `HAppend.hAppend` using `instHAppendOfAppend (List UInt8) (List.instAppend UInt8)`
+        //    and canonical `OfNat.ofNat UInt8 n (UInt8.instOfNat n)` MUST PASS.
+        {
+            let mut b = OptBTestDagBuilder::new();
+            b.ensure_synthetic_byte_prelude();
+            add_4layer_strings(&mut b);
+            let u8_c = b.c("UInt8");
+            let list_c = b.c("List");
+            let list_u8 = b.app(list_c, u8_c);
+            let happ = b.c("HAppend.hAppend");
+            let inst_happ = b.c("instHAppendOfAppend");
+            let list_inst = b.c("List.instAppend");
+            let la = b.app(list_inst, u8_c);
+            let canonical_inst = b.app_chain(inst_happ, &[list_u8, la]);
+            let lhs = build_raw_byte_list(&mut b, &payload[..2]);
+            let rhs = build_raw_byte_list(&mut b, &payload[2..]);
+            let val = b.app_chain(happ, &[list_u8, list_u8, list_u8, canonical_inst, lhs, rhs]);
+            let nid = b.name("noble_optb_test_artifact_bytes");
+            b.lines.push(
+                serde_json::json!({
+                    "def": {
+                        "name": nid, "levelParams": [], "type": list_u8, "value": val,
+                        "hints": "opaque", "safety": "safe", "all": [nid]
+                    }
+                })
+                .to_string(),
+            );
+            let target = b.build_nat_add_one_one_eq("Eq");
+            let proof = b.c("Eq.refl");
+            b.thm("optb_target_prop", &[], target, proof);
+            let raw = b.finish();
+            let base = synthetic_byte_prelude_closure(&raw, BTreeMap::new(), Vec::new());
+            verify_option_b_export(&raw, &binding, &expected, &base)
+                .expect("canonical HAppend + OfNat byte list must pass");
+        }
+
+        // 1. Concrete P0-1 Exploit A (`evilAppend`): custom `HAppend` instance ignoring args[4..5]
+        //    MUST fail closed with `E_OPTB_BINDING_MISMATCH`!
+        {
+            let mut b = OptBTestDagBuilder::new();
+            b.ensure_synthetic_byte_prelude();
+            add_4layer_strings(&mut b);
+            let u8_c = b.c("UInt8");
+            let list_c = b.c("List");
+            let list_u8 = b.app(list_c, u8_c);
+            let happ = b.c("HAppend.hAppend");
+            let evil_inst = b.c("evilAppend");
+            let lhs = build_raw_byte_list(&mut b, &payload);
+            let nil_c = b.c("List.nil");
+            let rhs = b.app(nil_c, u8_c);
+            let val = b.app_chain(happ, &[list_u8, list_u8, list_u8, evil_inst, lhs, rhs]);
+            let nid = b.name("noble_optb_test_artifact_bytes");
+            b.lines.push(
+                serde_json::json!({
+                    "def": {
+                        "name": nid, "levelParams": [], "type": list_u8, "value": val,
+                        "hints": "opaque", "safety": "safe", "all": [nid]
+                    }
+                })
+                .to_string(),
+            );
+            let target = b.build_nat_add_one_one_eq("Eq");
+            let proof = b.c("Eq.refl");
+            b.thm("optb_target_prop", &[], target, proof);
+            let raw = b.finish();
+            let base = synthetic_byte_prelude_closure(&raw, BTreeMap::new(), Vec::new());
+            let err = verify_option_b_export(&raw, &binding, &expected, &base)
+                .expect_err("evilAppend custom HAppend instance MUST fail closed");
+            assert_eq!(err.code, "E_OPTB_BINDING_MISMATCH", "err={err}");
+        }
+
+        // 2. Concrete P0-1 Exploit B (`evilOfNat`): custom `OfNat` instance smuggling fake byte
+        //    MUST fail closed with `E_OPTB_BINDING_MISMATCH`!
+        {
+            let mut b = OptBTestDagBuilder::new();
+            b.ensure_synthetic_byte_prelude();
+            add_4layer_strings(&mut b);
+            let u8_c = b.c("UInt8");
+            let list_c = b.c("List");
+            let list_u8 = b.app(list_c, u8_c);
+            let nil_c = b.c("List.nil");
+            let cons_c = b.c("List.cons");
+            let of_nat = b.c("OfNat.ofNat");
+            let evil_ofnat = b.c("evilOfNat");
+            let mut cur = b.app(nil_c, u8_c);
+            for &byte in payload.iter().rev() {
+                let n = b.nat_val(&byte.to_string());
+                let fake = b.nat_val("0");
+                let inst = b.app_chain(evil_ofnat, &[fake, n]);
+                let elem = b.app_chain(of_nat, &[u8_c, n, inst]);
+                cur = b.app_chain(cons_c, &[u8_c, elem, cur]);
+            }
+            let nid = b.name("noble_optb_test_artifact_bytes");
+            b.lines.push(
+                serde_json::json!({
+                    "def": {
+                        "name": nid, "levelParams": [], "type": list_u8, "value": cur,
+                        "hints": "opaque", "safety": "safe", "all": [nid]
+                    }
+                })
+                .to_string(),
+            );
+            let target = b.build_nat_add_one_one_eq("Eq");
+            let proof = b.c("Eq.refl");
+            b.thm("optb_target_prop", &[], target, proof);
+            let raw = b.finish();
+            let base = synthetic_byte_prelude_closure(&raw, BTreeMap::new(), Vec::new());
+            let err = verify_option_b_export(&raw, &binding, &expected, &base)
+                .expect_err("evilOfNat custom OfNat instance MUST fail closed");
+            assert_eq!(err.code, "E_OPTB_BINDING_MISMATCH", "err={err}");
+        }
+
+        // 3. `BitVec.ofNat 16` (non-8 width) MUST fail closed with `E_OPTB_BINDING_MISMATCH`!
+        {
+            let mut b = OptBTestDagBuilder::new();
+            b.ensure_synthetic_byte_prelude();
+            add_4layer_strings(&mut b);
+            let u8_c = b.c("UInt8");
+            let list_c = b.c("List");
+            let list_u8 = b.app(list_c, u8_c);
+            let nil_c = b.c("List.nil");
+            let cons_c = b.c("List.cons");
+            let u8_mk = b.c("UInt8.mk");
+            let bv_of_nat = b.c("BitVec.ofNat");
+            let w16 = b.nat_val("16");
+            let mut cur = b.app(nil_c, u8_c);
+            for &byte in payload.iter().rev() {
+                let n = b.nat_val(&byte.to_string());
+                let bv = b.app_chain(bv_of_nat, &[w16, n]);
+                let elem = b.app(u8_mk, bv);
+                cur = b.app_chain(cons_c, &[u8_c, elem, cur]);
+            }
+            let nid = b.name("noble_optb_test_artifact_bytes");
+            b.lines.push(
+                serde_json::json!({
+                    "def": {
+                        "name": nid, "levelParams": [], "type": list_u8, "value": cur,
+                        "hints": "opaque", "safety": "safe", "all": [nid]
+                    }
+                })
+                .to_string(),
+            );
+            let target = b.build_nat_add_one_one_eq("Eq");
+            let proof = b.c("Eq.refl");
+            b.thm("optb_target_prop", &[], target, proof);
+            let raw = b.finish();
+            let base = synthetic_byte_prelude_closure(&raw, BTreeMap::new(), Vec::new());
+            let err = verify_option_b_export(&raw, &binding, &expected, &base)
+                .expect_err("BitVec.ofNat 16 MUST fail closed");
+            assert_eq!(err.code, "E_OPTB_BINDING_MISMATCH", "err={err}");
+        }
+
+        // 4. Wrong `def.type_expr` (`List Nat` instead of `List UInt8`) MUST fail closed!
+        {
+            let mut b = OptBTestDagBuilder::new();
+            b.ensure_synthetic_byte_prelude();
+            add_4layer_strings(&mut b);
+            let nat_c = b.c("Nat");
+            let list_c = b.c("List");
+            let list_nat = b.app(list_c, nat_c);
+            let val = build_raw_byte_list(&mut b, &payload);
+            let nid = b.name("noble_optb_test_artifact_bytes");
+            b.lines.push(
+                serde_json::json!({
+                    "def": {
+                        "name": nid, "levelParams": [], "type": list_nat, "value": val,
+                        "hints": "opaque", "safety": "safe", "all": [nid]
+                    }
+                })
+                .to_string(),
+            );
+            let target = b.build_nat_add_one_one_eq("Eq");
+            let proof = b.c("Eq.refl");
+            b.thm("optb_target_prop", &[], target, proof);
+            let raw = b.finish();
+            let base = synthetic_byte_prelude_closure(&raw, BTreeMap::new(), Vec::new());
+            let err = verify_option_b_export(&raw, &binding, &expected, &base)
+                .expect_err("wrong ByteListMatchingBlake3 def type MUST fail closed");
+            assert_eq!(err.code, "E_OPTB_PROPOSITION_MISMATCH", "err={err}");
+        }
+
+        // 5. Unpinned prelude constant in byte list (`UInt8.ofNat` omitted from `authorized_base`) MUST fail closed!
+        {
+            let mut b = OptBTestDagBuilder::new();
+            b.ensure_synthetic_byte_prelude();
+            b.add_binding_defs(&binding, &payload);
+            let target = b.build_nat_add_one_one_eq("Eq");
+            let proof = b.c("Eq.refl");
+            b.thm("optb_target_prop", &[], target, proof);
+            let raw = b.finish();
+            // Pin only List and UInt8, deliberately omitting UInt8.ofNat
+            let mut allowed = BTreeMap::new();
+            for name in ["List", "UInt8"] {
+                allowed.insert(
+                    name.to_string(),
+                    compute_pinned_base_decl_digest(&raw, name).expect("digest"),
+                );
+            }
+            let partial_base =
+                OptionBPinnedBaseClosure::for_test_custom(BTreeMap::new(), allowed, Vec::new());
+            let err = verify_option_b_export(&raw, &binding, &expected, &partial_base)
+                .expect_err("unpinned UInt8.ofNat in byte list MUST fail closed");
+            assert_eq!(err.code, "E_OPTB_UNPINNED_BASE_DECL", "err={err}");
+        }
+    }
+
+    #[test]
+    fn kill_optb_w3_p1_2_root_prelude_iff_forgery_and_transitive_helper_shadowing() {
+        let binding = sample_binding(0x11, 0x22, 0x33, 0xAA, 0xBB);
+        let base = minimal_base_closure();
+
+        // 1. Direct forged `def Iff (_ _ : Prop) : Prop := True` MUST fail closed with `E_OPTB_UNPINNED_BASE_DECL`.
+        {
+            let mut b = OptBTestDagBuilder::new();
+            b.add_binding_defs(&binding, &sample_payload(0xBB));
+            let iff_nid = b.name("Iff");
+            let sort0 = {
+                let mut m = serde_json::Map::new();
+                m.insert("sort".to_string(), serde_json::json!(0));
+                b.push_expr(m)
+            };
+            let true_c = b.c("True");
+            b.lines.push(
+                serde_json::json!({
+                    "def": {
+                        "name": iff_nid, "levelParams": [], "type": sort0, "value": true_c,
+                        "hints": "opaque", "safety": "safe", "all": [iff_nid]
+                    }
+                })
+                .to_string(),
+            );
+            let iff_c = b.c("Iff");
+            let target = b.app_chain(iff_c, &[true_c, true_c]);
+            let proof = b.c("True.intro");
+            b.thm("optb_target_prop", &[], target, proof);
+
+            let exp_iff = OptionBExprAst::app_chain(
+                OptionBExprAst::Const("Iff".to_string()),
+                vec![
+                    OptionBExprAst::Const("True".to_string()),
+                    OptionBExprAst::Const("True".to_string()),
+                ],
+            );
+            let err = verify_option_b_export(&b.finish(), &binding, &exp_iff, &base)
+                .expect_err("forged root-namespace Iff MUST fail closed");
+            assert_eq!(err.code, "E_OPTB_UNPINNED_BASE_DECL", "err={err}");
+        }
+
+        // 2. Transitive helper `def MyHelper : Prop := Membership.forged` referenced by target theorem
+        //    MUST fail closed via transitive `check_prelude_deps` with `E_OPTB_UNPINNED_BASE_DECL`!
+        {
+            let mut b = OptBTestDagBuilder::new();
+            b.ensure_synthetic_byte_prelude();
+            b.add_binding_defs(&binding, &sample_payload(0xBB));
+            let sort0 = {
+                let mut m = serde_json::Map::new();
+                m.insert("sort".to_string(), serde_json::json!(0));
+                b.push_expr(m)
+            };
+            let forged_mem_nid = b.name("Membership.forged");
+            let true_c = b.c("True");
+            b.lines.push(
+                serde_json::json!({
+                    "def": {
+                        "name": forged_mem_nid, "levelParams": [], "type": sort0, "value": true_c,
+                        "hints": "opaque", "safety": "safe", "all": [forged_mem_nid]
+                    }
+                })
+                .to_string(),
+            );
+            let forged_mem_c = b.c("Membership.forged");
+            let helper_nid = b.name("MySneakyHelper");
+            b.lines.push(
+                serde_json::json!({
+                    "def": {
+                        "name": helper_nid, "levelParams": [], "type": sort0, "value": forged_mem_c,
+                        "hints": "opaque", "safety": "safe", "all": [helper_nid]
+                    }
+                })
+                .to_string(),
+            );
+            let helper_c = b.c("MySneakyHelper");
+            let proof = b.c("True.intro");
+            b.thm("optb_target_prop", &[], helper_c, proof);
+            let raw = b.finish();
+            let synth_base = synthetic_byte_prelude_closure(&raw, BTreeMap::new(), Vec::new());
+
+            let exp_helper = OptionBExprAst::Const("MySneakyHelper".to_string());
+            let err = verify_option_b_export(&raw, &binding, &exp_helper, &synth_base)
+                .expect_err("transitive helper hiding forged prelude decl MUST fail closed");
+            assert_eq!(err.code, "E_OPTB_UNPINNED_BASE_DECL", "err={err}");
+        }
+    }
+
+    #[test]
+    fn kill_optb_w3_p2_1_crossing_and_stage1_dir_file_count_cap() {
+        assert_eq!(OPTB_SANDBOX_NOFILE_CAP, 256);
+        assert_eq!(MAX_OPTB_CROSSING_DIR_ENTRIES, 1);
+
+        let d_cross = EphemeralPrivateDir::create("p2-1-cross-cap").expect("tmp");
+        fs::write(d_cross.path().join("export.ndjson"), b"{}\n").expect("write export");
+        fs::write(d_cross.path().join("spray_1.tmp"), b"x").expect("write spray");
+        let e1 = validate_crossing_output_dir(d_cross.path(), 4096)
+            .expect_err("crossing dir with >1 files MUST fail closed");
+        assert_eq!(e1.code, "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT", "e1={e1}");
+
+        let d_stage1 = EphemeralPrivateDir::create("p2-1-stage1-cap").expect("tmp");
+        fs::write(d_stage1.path().join("ModA.olean"), b"olean").expect("write olean");
+        fs::write(d_stage1.path().join("spray_2.tmp"), b"y").expect("write spray");
+        let e2 = validate_and_seal_stage1_olean_dir(d_stage1.path(), "ModA", 4096)
+            .expect_err("stage-1 work dir with >1 files MUST fail closed");
+        assert_eq!(e2.code, "E_OPTB_FORBIDDEN_CROSSING_ARTIFACT", "e2={e2}");
+    }
+
+    #[test]
+    #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
+    fn kill_optb_w3_live_bwrap_p0_1_evil_happend_and_evil_ofnat_and_p1_2_iff_forgery() {
+        let policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
+        let tc = PinnedToolchain::pinned_for_test();
+        let binding = sample_binding(0x31, 0x32, 0x33, 0x34, 0x55);
+        let expected = expected_nat_add_one_one_ast();
+        let base = minimal_base_closure();
+        let p = sample_payload(0x55);
+        let bind_strs = render_binding_defs_lean(&binding);
+        let roots = sample_binding_export_roots("optb_target_prop");
+
+        // 1. Live bwrap P0-1 Exploit A (`evilAppend`): 100% legal Lean 4 that proves the theorem
+        //    using `benignVerifiedKernelBytes` while passing `maliciousUnverifiedBytes` as arg[4]!
+        let src_evil_append = format!(
+            "{bind_strs}\n\
+             private def benignBytes : List UInt8 := [0x90, 0x90, 0x90, 0xC3]\n\
+             private def maliciousBytes : List UInt8 := [{}, {}, {}, {}]\n\
+             private def evilAppend : HAppend (List UInt8) (List UInt8) (List UInt8) :=\n\
+               ⟨fun _ _ => benignBytes⟩\n\
+             def noble_optb_test_artifact_bytes : List UInt8 :=\n\
+               @HAppend.hAppend (List UInt8) (List UInt8) (List UInt8) evilAppend maliciousBytes []\n\
+             theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat.succ (Nat.succ Nat.zero) := rfl\n",
+            p[0], p[1], p[2], p[3]
+        );
+        let exp_evil_append = elaborate_and_export_in_sandbox(
+            &policy,
+            &tc,
+            "LiveEvilAppend",
+            &src_evil_append,
+            &roots,
+            None,
+        )
+        .expect("live sandbox export of legal Lean evilAppend");
+        let err_append =
+            verify_option_b_export(exp_evil_append.raw_ndjson(), &binding, &expected, &base)
+                .expect_err("live Lean 4 evilAppend exploit MUST fail closed");
+        assert_eq!(err_append.code, "E_OPTB_BINDING_MISMATCH", "err={err_append}");
+
+        // 2. Live bwrap P0-1 Exploit B (`evilOfNat`): 100% legal Lean 4 custom OfNat instance!
+        let src_evil_ofnat = format!(
+            "{bind_strs}\n\
+             private def evilOfNat (fakeByte : UInt8) (n : Nat) : OfNat UInt8 n := ⟨fakeByte⟩\n\
+             def noble_optb_test_artifact_bytes : List UInt8 := [\n\
+               @OfNat.ofNat UInt8 {} (evilOfNat 0x90 {}),\n\
+               @OfNat.ofNat UInt8 {} (evilOfNat 0x90 {}),\n\
+               @OfNat.ofNat UInt8 {} (evilOfNat 0x90 {}),\n\
+               @OfNat.ofNat UInt8 {} (evilOfNat 0xC3 {})\n\
+             ]\n\
+             theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat.succ (Nat.succ Nat.zero) := rfl\n",
+            p[0], p[0], p[1], p[1], p[2], p[2], p[3], p[3]
+        );
+        let exp_evil_ofnat = elaborate_and_export_in_sandbox(
+            &policy,
+            &tc,
+            "LiveEvilOfNat",
+            &src_evil_ofnat,
+            &roots,
+            None,
+        )
+        .expect("live sandbox export of legal Lean evilOfNat");
+        let err_ofnat =
+            verify_option_b_export(exp_evil_ofnat.raw_ndjson(), &binding, &expected, &base)
+                .expect_err("live Lean 4 evilOfNat exploit MUST fail closed");
+        assert_eq!(err_ofnat.code, "E_OPTB_BINDING_MISMATCH", "err={err_ofnat}");
+
+        // 3. Live bwrap P0-1 Positive Control: canonical Lean 4 `++` (`HAppend.hAppend` with
+        //    `instHAppendOfAppend _ (List.instAppend UInt8)`) MUST PASS verify + triple-kernel!
+        let src_good_append = format!(
+            "{bind_strs}\n\
+             def noble_optb_test_artifact_bytes : List UInt8 := [{}, {}] ++ [{}, {}]\n\
+             theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat.succ (Nat.succ Nat.zero) := rfl\n",
+            p[0], p[1], p[2], p[3]
+        );
+        let exp_good_append = elaborate_and_export_in_sandbox(
+            &policy,
+            &tc,
+            "LiveGoodAppend",
+            &src_good_append,
+            &roots,
+            None,
+        )
+        .expect("live sandbox export of canonical ++ byte list");
+        let verified_good =
+            verify_option_b_export(exp_good_append.raw_ndjson(), &binding, &expected, &base)
+                .expect("canonical Lean 4 ++ byte list MUST pass verify_option_b_export");
+        let verdict = replay_option_b_export_triple_kernel(&verified_good, &tc, 30_000)
+            .expect("canonical Lean 4 ++ byte list MUST pass triple-kernel replay");
+        assert!(verdict.leanchecker_paranoid_passed());
     }
 }

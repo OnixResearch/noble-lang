@@ -925,6 +925,9 @@ function buildHandCorpus() {
     mkCase('allow_backslash_non_strict', '{"method":"ping","esc":"a\\\\b"}', { flags: 0 }),
     mkCase('allow_require_jsonrpc_present', '{"method":"ping","jsonrpc":"2.0"}', { flags: 2 }),
     mkCase('allow_sibling_nested_same_key', '{"jsonrpc":"2.0","method":"tools/call","params":{"a":{"k":1},"b":{"k":2}}}'),
+    mkCase('allow_tools_list_empty_params', '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'),
+    mkCase('allow_ping_empty_params', '{"method":"ping","params":{}}'),
+    mkCase('allow_nested_sibling_empty_objects', '{"jsonrpc":"2.0","method":"tools/call","params":{"a":{},"b":{},"c":{"k":1},"d":{"k":2}}}'),
 
     // Bounds violations (-1)
     mkCase('deny_len_too_short', '{}', { min_len: 4 }),
@@ -1254,6 +1257,20 @@ function buildMutants() {
           const res = mcpJsonGatekeeperSpecA(inp);
           if (res.decision === -6) {
             return { decision: 0, offending_offset: 0, matched_method: 2, scanned_bytes: res.scanned_bytes };
+          }
+        }
+        return mcpJsonGatekeeperSpecA(inp);
+      },
+    },
+    {
+      name: 'mutant_reject_empty_nested_object',
+      fn: (inp) => {
+        const s = Buffer.from(bytesFromInput(inp.req_bytes)).toString('latin1');
+        const idx = s.indexOf('{}');
+        if (idx >= 0) {
+          const res = mcpJsonGatekeeperSpecA(inp);
+          if (res.decision === 0) {
+            return { decision: -2, offending_offset: idx + 1, matched_method: -1, scanned_bytes: idx + 2 };
           }
         }
         return mcpJsonGatekeeperSpecA(inp);
