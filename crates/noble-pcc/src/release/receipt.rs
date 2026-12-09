@@ -32,7 +32,7 @@ pub const RELEASE_RECEIPT_SCHEMA: &str = "noble-pcc-release-receipt/v2";
 /// Domain tag for canonical v2 `receipt_blake3` computation over EVERY field.
 pub const RELEASE_RECEIPT_DIGEST_DOMAIN: &str = "noble-pcc-release-receipt-digest/v2";
 
-const VALID_SUBJECT_KINDS: [&str; 8] = [
+const VALID_SUBJECT_KINDS: [&str; 10] = [
     "leaf",
     "linked",
     "store_world",
@@ -41,6 +41,8 @@ const VALID_SUBJECT_KINDS: [&str; 8] = [
     "composed_nvme_auth_e2e",
     "composed_nvme_auth_parametric",
     "transition_spec",
+    "option_b_verified_export",
+    "store_world_superopt",
 ];
 
 fn hex32(bytes: &[u8; 32]) -> String {
@@ -240,6 +242,26 @@ impl ReleaseReceipt {
 
     pub fn base_closure_blake3(&self) -> &str {
         &self.base_closure_blake3
+    }
+
+    pub fn export_blake3(&self) -> &str {
+        &self.export_blake3
+    }
+
+    pub fn lean_binary_sha256(&self) -> &str {
+        &self.lean_binary_sha256
+    }
+
+    pub fn nanoda_sha256(&self) -> &str {
+        &self.nanoda_sha256
+    }
+
+    pub fn nanoda_stack_size_bytes(&self) -> u64 {
+        self.nanoda_stack_size_bytes
+    }
+
+    pub fn leanchecker_paranoid_sha256(&self) -> &str {
+        &self.leanchecker_paranoid_sha256
     }
 
     pub fn con_ron_sha256(&self) -> &str {

@@ -6,7 +6,12 @@
 //! NEVER the other way around.
 
 pub mod cli;
+pub mod linkset_offline;
 pub mod pcc_elf_btv;
+pub mod pcc_leaf;
+pub mod pcc_linked;
 pub mod pcc_mem;
+pub mod pcc_mem_core;
+pub mod pcc_report;
 pub mod refinement_store;
 pub mod verify_elf;

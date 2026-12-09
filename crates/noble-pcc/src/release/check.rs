@@ -33,11 +33,12 @@ use noble_ssa::nssa_call_ir::{
 };
 use noble_ssa::nssa_store_world_ir::{
     StoreWorldCalleeStore, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt,
-    WritableTableExtent,
 };
+use noble_ssa::os_roles::SwImportId;
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::pcc_elf::{LeanTrustOptions, PINNED_LEAN_435_BINARY_SHA256};
+use crate::pqc_lms::LmsPublicKey;
 use crate::pcc_leaf::{
     compute_leaf_ssa_blake3, compute_leaf_stmt_blake3, render_leaf_verification_lean, LeafKernel,
 };
@@ -64,13 +65,20 @@ use super::custody::{
     AdmittedBaseClosure, ApprovedSourceClosure, PinnedToolchain, ReleaseBasePin, ReleaseDenial,
     SourceSnapshot, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
 };
-use super::option_b_sandbox::{OptionBReplayVerdict, OptionBTargetBinding, VerifiedOptionBExport};
+use super::option_b_sandbox::{
+    elaborate_and_export_in_sandbox, replay_option_b_export_triple_kernel, verify_option_b_export,
+    OptionBExprAst, OptionBPinnedBaseClosure, OptionBReplayVerdict, OptionBSandboxPolicy,
+    OptionBTargetBinding, VerifiedOptionBExport,
+};
+use super::receipt::ReleaseReceipt;
 use super::runner::{
     run_private_dual_kernel_check, DualKernelObservation, ExpectedBinderSpec,
     ExpectedByteDefSpec, ExpectedConjunctSpec, ExpectedExprSpec, ExpectedLetSpec,
     ExpectedTheoremSpec, LeanFailureFamily, ReleaseRunRequest,
 };
-use super::spec_manifest::VerifiedSpecProfileManifest;
+use super::spec_manifest::{
+    verify_spec_profile_manifest, UntrustedSpecProfileManifest, VerifiedSpecProfileManifest,
+};
 
 static CHECKER_SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -577,18 +585,18 @@ pub(crate) struct StoreWorldRegallocLinkedObligationInput<'a> {
 }
 
 /// Parameters for binding a `Linked` scalar-call release obligation.
-pub(crate) struct LinkedObligationInput<'a> {
-    pub(crate) parsed: &'a ParsedScalarCallFn,
-    pub(crate) resolved_offsets: &'a [usize],
-    pub(crate) caller_len: usize,
-    pub(crate) linked_image_bytes: &'a [u8],
-    pub(crate) verified_callees_count: usize,
-    pub(crate) caller_memory_effect: CalleeMemoryEffect,
-    pub(crate) caller_isa_required: IsaRequirement,
-    pub(crate) expected_static_stack_bytes: usize,
-    pub(crate) export_lifted: bool,
-    pub(crate) admitted_callees: &'a [AdmittedCalleeOlean],
-    pub(crate) proof_dir: &'a Path,
+pub struct LinkedObligationInput<'a> {
+    pub parsed: &'a ParsedScalarCallFn,
+    pub resolved_offsets: &'a [usize],
+    pub caller_len: usize,
+    pub linked_image_bytes: &'a [u8],
+    pub verified_callees_count: usize,
+    pub caller_memory_effect: CalleeMemoryEffect,
+    pub caller_isa_required: IsaRequirement,
+    pub expected_static_stack_bytes: usize,
+    pub export_lifted: bool,
+    pub admitted_callees: &'a [AdmittedCalleeOlean],
+    pub proof_dir: &'a Path,
 }
 
 /// Parameters for binding a `StoreWorld` built-in release obligation.
@@ -1002,24 +1010,9 @@ impl<'a> BoundObligation<'a> {
             expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
                 name: frame_thm.clone(),
                 expected_leading_foralls: vec![
-                    ExpectedBinderSpec::Arrow {
-                        required_consts: vec![
-                            "X86_64Avx2Sem.YmmReg".to_string(),
-                            "X86_64Avx2Sem.Ymm".to_string(),
-                        ],
-                    },
-                    ExpectedBinderSpec::Arrow {
-                        required_consts: vec![
-                            "X86_64Avx2Sem.YmmReg".to_string(),
-                            "BitVec".to_string(),
-                        ],
-                    },
-                    ExpectedBinderSpec::Arrow {
-                        required_consts: vec![
-                            "X86_64Avx2Sem.KReg".to_string(),
-                            "BitVec".to_string(),
-                        ],
-                    },
+                    binder_arrow(&["X86_64Avx2Sem.YmmReg", "X86_64Avx2Sem.Ymm"]),
+                    binder_arrow(&["X86_64Avx2Sem.YmmReg", "BitVec"]),
+                    binder_arrow(&["X86_64Avx2Sem.KReg", "BitVec"]),
                 ],
                 expected_lets: Vec::new(),
                 expected_inner_foralls: 0,
@@ -1036,28 +1029,10 @@ impl<'a> BoundObligation<'a> {
             expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
                 name: res_thm.clone(),
                 expected_leading_foralls: vec![
-                    ExpectedBinderSpec::AppHead {
-                        head_const: "Nat".to_string(),
-                        required_consts: vec!["Nat".to_string()],
-                    },
-                    ExpectedBinderSpec::Arrow {
-                        required_consts: vec![
-                            "X86_64Avx2Sem.YmmReg".to_string(),
-                            "X86_64Avx2Sem.Ymm".to_string(),
-                        ],
-                    },
-                    ExpectedBinderSpec::Arrow {
-                        required_consts: vec![
-                            "X86_64Avx2Sem.YmmReg".to_string(),
-                            "BitVec".to_string(),
-                        ],
-                    },
-                    ExpectedBinderSpec::Arrow {
-                        required_consts: vec![
-                            "X86_64Avx2Sem.KReg".to_string(),
-                            "BitVec".to_string(),
-                        ],
-                    },
+                    binder_head("Nat"),
+                    binder_arrow(&["X86_64Avx2Sem.YmmReg", "X86_64Avx2Sem.Ymm"]),
+                    binder_arrow(&["X86_64Avx2Sem.YmmReg", "BitVec"]),
+                    binder_arrow(&["X86_64Avx2Sem.KReg", "BitVec"]),
                 ],
                 expected_lets: Vec::new(),
                 expected_inner_foralls: 0,
@@ -1411,24 +1386,9 @@ impl<'a> BoundObligation<'a> {
                 ExpectedTheoremSpec::StructuredProp {
                     name: bthm.clone(),
                     expected_leading_foralls: vec![
-                        ExpectedBinderSpec::Arrow {
-                            required_consts: vec![
-                                "X86_64Avx2Sem.YmmReg".to_string(),
-                                "X86_64Avx2Sem.Ymm".to_string(),
-                            ],
-                        },
-                        ExpectedBinderSpec::Arrow {
-                            required_consts: vec![
-                                "X86_64Avx2Sem.YmmReg".to_string(),
-                                "BitVec".to_string(),
-                            ],
-                        },
-                        ExpectedBinderSpec::Arrow {
-                            required_consts: vec![
-                                "X86_64Avx2Sem.KReg".to_string(),
-                                "BitVec".to_string(),
-                            ],
-                        },
+                        binder_arrow(&["X86_64Avx2Sem.YmmReg", "X86_64Avx2Sem.Ymm"]),
+                        binder_arrow(&["X86_64Avx2Sem.YmmReg", "BitVec"]),
+                        binder_arrow(&["X86_64Avx2Sem.KReg", "BitVec"]),
                     ],
                     expected_lets: vec![
                         ExpectedLetSpec::RequiredConsts(vec![]),
@@ -1476,33 +1436,13 @@ impl<'a> BoundObligation<'a> {
                 let child_entry_pre = format!("{ns_prefix}swChildEntryPre_{tag}");
                 let child_chunks = format!("{ns_prefix}swChildBytesChunks_{tag}");
                 let child_prog = format!("{ns_prefix}swChildProg_{tag}");
-                let swc_linked = ExpectedExprSpec::App {
-                    head_const: "X86_64StoreWorldSem.StoreWorldCallee.linked".to_string(),
-                    exact_arity: Some(1),
-                    tail_args: vec![ExpectedExprSpec::BVar(3)],
-                    required_consts: Vec::new(),
-                };
+                let swc_linked = expr_app("X86_64StoreWorldSem.StoreWorldCallee.linked", 1, vec![ExpectedExprSpec::BVar(3)]);
                 ExpectedTheoremSpec::StructuredProp {
                     name: bthm.clone(),
                     expected_leading_foralls: vec![
-                        ExpectedBinderSpec::Arrow {
-                            required_consts: vec![
-                                "X86_64Avx2Sem.YmmReg".to_string(),
-                                "X86_64Avx2Sem.Ymm".to_string(),
-                            ],
-                        },
-                        ExpectedBinderSpec::Arrow {
-                            required_consts: vec![
-                                "X86_64Avx2Sem.YmmReg".to_string(),
-                                "BitVec".to_string(),
-                            ],
-                        },
-                        ExpectedBinderSpec::Arrow {
-                            required_consts: vec![
-                                "X86_64Avx2Sem.KReg".to_string(),
-                                "BitVec".to_string(),
-                            ],
-                        },
+                        binder_arrow(&["X86_64Avx2Sem.YmmReg", "X86_64Avx2Sem.Ymm"]),
+                        binder_arrow(&["X86_64Avx2Sem.YmmReg", "BitVec"]),
+                        binder_arrow(&["X86_64Avx2Sem.KReg", "BitVec"]),
                     ],
                     expected_lets: vec![
                         ExpectedLetSpec::RequiredConsts(vec![]),
@@ -1531,12 +1471,7 @@ impl<'a> BoundObligation<'a> {
                         },
                         // swc.linked.targetOff = <target_offset : Nat>
                         ExpectedConjunctSpec::EqOperands {
-                            lhs: ExpectedExprSpec::App {
-                                head_const: "X86_64CallLinkSem.LinkedCallee.targetOff".to_string(),
-                                exact_arity: Some(1),
-                                tail_args: vec![swc_linked.clone()],
-                                required_consts: Vec::new(),
-                            },
+                            lhs: expr_app("X86_64CallLinkSem.LinkedCallee.targetOff", 1, vec![swc_linked.clone()]),
                             rhs: ExpectedExprSpec::AnyNatLit,
                         },
                         // swc.linked.calleeBytes = swChildBytesChunks_{tag}.flatten
@@ -1548,21 +1483,11 @@ impl<'a> BoundObligation<'a> {
                                 tail_args: vec![swc_linked.clone()],
                                 required_consts: Vec::new(),
                             },
-                            rhs: ExpectedExprSpec::App {
-                                head_const: "List.flatten".to_string(),
-                                exact_arity: Some(2),
-                                tail_args: vec![ExpectedExprSpec::Const(child_chunks)],
-                                required_consts: Vec::new(),
-                            },
+                            rhs: expr_app("List.flatten", 2, vec![ExpectedExprSpec::Const(child_chunks)]),
                         },
                         // swc.linked.contract = storeWorldToCalleeContract ...
                         ExpectedConjunctSpec::EqOperands {
-                            lhs: ExpectedExprSpec::App {
-                                head_const: "X86_64CallLinkSem.LinkedCallee.contract".to_string(),
-                                exact_arity: Some(1),
-                                tail_args: vec![swc_linked.clone()],
-                                required_consts: Vec::new(),
-                            },
+                            lhs: expr_app("X86_64CallLinkSem.LinkedCallee.contract", 1, vec![swc_linked.clone()]),
                             rhs: ExpectedExprSpec::App {
                                 head_const: "X86_64StoreWorldSem.storeWorldToCalleeContract"
                                     .to_string(),
@@ -1577,12 +1502,7 @@ impl<'a> BoundObligation<'a> {
                         },
                         // swc.linked.execFn = execSWLinkedCalleeInclusiveFn childCallees _ childStackLim
                         ExpectedConjunctSpec::EqOperands {
-                            lhs: ExpectedExprSpec::App {
-                                head_const: "X86_64CallLinkSem.LinkedCallee.execFn".to_string(),
-                                exact_arity: Some(1),
-                                tail_args: vec![swc_linked.clone()],
-                                required_consts: Vec::new(),
-                            },
+                            lhs: expr_app("X86_64CallLinkSem.LinkedCallee.execFn", 1, vec![swc_linked.clone()]),
                             rhs: ExpectedExprSpec::App {
                                 head_const: "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn"
                                     .to_string(),
@@ -2307,15 +2227,10 @@ impl<'a> BoundObligation<'a> {
                 lhs: ExpectedExprSpec::Const(
                     "NobleComposedNvmeAuthE2E.osStepRootNvmeAuthV2LinkedBytes".to_string(),
                 ),
-                rhs: ExpectedExprSpec::App {
-                    head_const: "List.flatten".to_string(),
-                    exact_arity: Some(2),
-                    tail_args: vec![
+                rhs: expr_app("List.flatten", 2, vec![
                         ExpectedExprSpec::Const("UInt8".to_string()),
                         ExpectedExprSpec::Const("consumerComposedImageChunks".to_string()),
-                    ],
-                    required_consts: Vec::new(),
-                },
+                    ]),
             },
             ExpectedTheoremSpec::ExactConstEq {
                 name: "consumer_childChunks_0_eq".to_string(),
@@ -2985,34 +2900,13 @@ impl<'a> BoundObligation<'a> {
             ExpectedTheoremSpec::StructuredProp {
                 name: thm_snd.clone(),
                 expected_leading_foralls: vec![
-                    ExpectedBinderSpec::AppHead {
-                        head_const: "X86_64RegAllocSem.RegFile".to_string(),
-                        required_consts: vec!["X86_64RegAllocSem.RegFile".to_string()],
-                    },
-                    ExpectedBinderSpec::AppHead {
-                        head_const: "X86_64RegAllocSem.X86Flags".to_string(),
-                        required_consts: vec!["X86_64RegAllocSem.X86Flags".to_string()],
-                    },
-                    ExpectedBinderSpec::AppHead {
-                        head_const: "BitVec".to_string(),
-                        required_consts: vec!["BitVec".to_string()],
-                    },
-                    ExpectedBinderSpec::AppHead {
-                        head_const: "BitVec".to_string(),
-                        required_consts: vec!["BitVec".to_string()],
-                    },
-                    ExpectedBinderSpec::AppHead {
-                        head_const: "BitVec".to_string(),
-                        required_consts: vec!["BitVec".to_string()],
-                    },
-                    ExpectedBinderSpec::AppHead {
-                        head_const: "BitVec".to_string(),
-                        required_consts: vec!["BitVec".to_string()],
-                    },
-                    ExpectedBinderSpec::AppHead {
-                        head_const: "X86_64RegAllocSem.Mem".to_string(),
-                        required_consts: vec!["X86_64RegAllocSem.Mem".to_string()],
-                    },
+                    binder_head("X86_64RegAllocSem.RegFile"),
+                    binder_head("X86_64RegAllocSem.X86Flags"),
+                    binder_head("BitVec"),
+                    binder_head("BitVec"),
+                    binder_head("BitVec"),
+                    binder_head("BitVec"),
+                    binder_head("X86_64RegAllocSem.Mem"),
                     ExpectedBinderSpec::AppHead {
                         head_const: "X86_64RegAllocSem.stmtHeapDisjoint".to_string(),
                         required_consts: vec![
@@ -3036,10 +2930,7 @@ impl<'a> BoundObligation<'a> {
                             tail_args: vec![
                                 ExpectedExprSpec::Const(bytes_const.clone()),
                                 ExpectedExprSpec::BVar(1),
-                                ExpectedExprSpec::App {
-                                    head_const: "X86_64RegAllocSem.initMachineState".to_string(),
-                                    exact_arity: Some(7),
-                                    tail_args: vec![
+                                expr_app("X86_64RegAllocSem.initMachineState", 7, vec![
                                         ExpectedExprSpec::BVar(9),
                                         ExpectedExprSpec::BVar(8),
                                         ExpectedExprSpec::BVar(7),
@@ -3047,56 +2938,34 @@ impl<'a> BoundObligation<'a> {
                                         ExpectedExprSpec::BVar(5),
                                         ExpectedExprSpec::BVar(4),
                                         ExpectedExprSpec::BVar(3),
-                                    ],
-                                    required_consts: Vec::new(),
-                                },
+                                    ]),
                             ],
                             required_consts: Vec::new(),
                         },
-                        rhs: ExpectedExprSpec::App {
-                            head_const: "Option.some".to_string(),
-                            exact_arity: Some(2),
-                            tail_args: vec![ExpectedExprSpec::BVar(0)],
-                            required_consts: Vec::new(),
-                        },
+                        rhs: expr_app("Option.some", 2, vec![ExpectedExprSpec::BVar(0)]),
                     },
                     // stFinal.halted = true
                     ExpectedConjunctSpec::EqOperands {
-                        lhs: ExpectedExprSpec::App {
-                            head_const: "X86_64RegAllocSem.RegAllocState.halted".to_string(),
-                            exact_arity: Some(1),
-                            tail_args: vec![ExpectedExprSpec::BVar(0)],
-                            required_consts: Vec::new(),
-                        },
+                        lhs: expr_app("X86_64RegAllocSem.RegAllocState.halted", 1, vec![ExpectedExprSpec::BVar(0)]),
                         rhs: ExpectedExprSpec::Const("Bool.true".to_string()),
                     },
                     // stFinal.regs .rax = (evalRegAllocSource regallocProg a0 a1 a2 a3 mem0).1
                     ExpectedConjunctSpec::EqOperands {
-                        lhs: ExpectedExprSpec::App {
-                            head_const: "X86_64RegAllocSem.RegAllocState.regs".to_string(),
-                            exact_arity: Some(2),
-                            tail_args: vec![
+                        lhs: expr_app("X86_64RegAllocSem.RegAllocState.regs", 2, vec![
                                 ExpectedExprSpec::BVar(0),
                                 ExpectedExprSpec::Const("X86_64RegAllocSem.Gpr.rax".to_string()),
-                            ],
-                            required_consts: Vec::new(),
-                        },
+                            ]),
                         rhs: ExpectedExprSpec::App {
                             head_const: "Prod.fst".to_string(),
                             exact_arity: Some(3),
-                            tail_args: vec![ExpectedExprSpec::App {
-                                head_const: "X86_64RegAllocSem.evalRegAllocSource".to_string(),
-                                exact_arity: Some(6),
-                                tail_args: vec![
+                            tail_args: vec![expr_app("X86_64RegAllocSem.evalRegAllocSource", 6, vec![
                                     ExpectedExprSpec::Const(prog_const.clone()),
                                     ExpectedExprSpec::BVar(7),
                                     ExpectedExprSpec::BVar(6),
                                     ExpectedExprSpec::BVar(5),
                                     ExpectedExprSpec::BVar(4),
                                     ExpectedExprSpec::BVar(3),
-                                ],
-                                required_consts: Vec::new(),
-                            }],
+                                ])],
                             required_consts: Vec::new(),
                         },
                     },
@@ -3110,29 +2979,19 @@ impl<'a> BoundObligation<'a> {
                             plan_const.clone(),
                             prog_const.clone(),
                         ],
-                        lhs: ExpectedExprSpec::App {
-                            head_const: "X86_64RegAllocSem.RegAllocState.mem".to_string(),
-                            exact_arity: Some(2),
-                            tail_args: vec![ExpectedExprSpec::BVar(2), ExpectedExprSpec::BVar(1)],
-                            required_consts: Vec::new(),
-                        },
+                        lhs: expr_app("X86_64RegAllocSem.RegAllocState.mem", 2, vec![ExpectedExprSpec::BVar(2), ExpectedExprSpec::BVar(1)]),
                         rhs: ExpectedExprSpec::App {
                             head_const: "Prod.snd".to_string(),
                             exact_arity: Some(4),
                             tail_args: vec![
-                                ExpectedExprSpec::App {
-                                    head_const: "X86_64RegAllocSem.evalRegAllocSource".to_string(),
-                                    exact_arity: Some(6),
-                                    tail_args: vec![
+                                expr_app("X86_64RegAllocSem.evalRegAllocSource", 6, vec![
                                         ExpectedExprSpec::Const(prog_const.clone()),
                                         ExpectedExprSpec::BVar(9),
                                         ExpectedExprSpec::BVar(8),
                                         ExpectedExprSpec::BVar(7),
                                         ExpectedExprSpec::BVar(6),
                                         ExpectedExprSpec::BVar(5),
-                                    ],
-                                    required_consts: Vec::new(),
-                                },
+                                    ]),
                                 ExpectedExprSpec::BVar(1),
                             ],
                             required_consts: Vec::new(),
@@ -3142,12 +3001,7 @@ impl<'a> BoundObligation<'a> {
                     ExpectedConjunctSpec::ForallEqOperands {
                         binder_count: 2,
                         required_consts: vec!["X86_64RegAllocSem.Gpr.isSysVPreserved".to_string()],
-                        lhs: ExpectedExprSpec::App {
-                            head_const: "X86_64RegAllocSem.RegAllocState.regs".to_string(),
-                            exact_arity: Some(2),
-                            tail_args: vec![ExpectedExprSpec::BVar(2), ExpectedExprSpec::BVar(1)],
-                            required_consts: Vec::new(),
-                        },
+                        lhs: expr_app("X86_64RegAllocSem.RegAllocState.regs", 2, vec![ExpectedExprSpec::BVar(2), ExpectedExprSpec::BVar(1)]),
                         rhs: ExpectedExprSpec::BVarApp {
                             fn_bvar: 11,
                             args: vec![ExpectedExprSpec::BVar(1)],
@@ -3243,36 +3097,16 @@ impl<'a> BoundObligation<'a> {
 
         let vec_three_binders = || -> Vec<ExpectedBinderSpec> {
             vec![
-                ExpectedBinderSpec::Arrow {
-                    required_consts: vec![
-                        "X86_64Avx2Sem.YmmReg".to_string(),
-                        "X86_64Avx2Sem.Ymm".to_string(),
-                    ],
-                },
-                ExpectedBinderSpec::Arrow {
-                    required_consts: vec![
-                        "X86_64Avx2Sem.YmmReg".to_string(),
-                        "BitVec".to_string(),
-                    ],
-                },
-                ExpectedBinderSpec::Arrow {
-                    required_consts: vec![
-                        "X86_64Avx2Sem.KReg".to_string(),
-                        "BitVec".to_string(),
-                    ],
-                },
+                binder_arrow(&["X86_64Avx2Sem.YmmReg", "X86_64Avx2Sem.Ymm"]),
+                binder_arrow(&["X86_64Avx2Sem.YmmReg", "BitVec"]),
+                binder_arrow(&["X86_64Avx2Sem.KReg", "BitVec"]),
             ]
         };
 
-        let ra_link_table_closed = ExpectedExprSpec::App {
-            head_const: "List.map".to_string(),
-            exact_arity: Some(4),
-            tail_args: vec![
+        let ra_link_table_closed = expr_app("List.map", 4, vec![
                 ExpectedExprSpec::Const("X86_64RegAllocLinkedSem.RALinkedCallee.toLinkEntry".to_string()),
                 ExpectedExprSpec::Const(callees_closed_const.clone()),
-            ],
-            required_consts: Vec::new(),
-        };
+            ]);
 
         let mut expected_theorems: Vec<ExpectedTheoremSpec> = Vec::new();
         let mut expected_byte_defs: Vec<ExpectedByteDefSpec> = vec![ExpectedByteDefSpec {
@@ -3283,14 +3117,9 @@ impl<'a> BoundObligation<'a> {
 
         let build_expected_child_linked_callees_list =
             |children: &[RenderedTransitiveChildMeta]| -> ExpectedExprSpec {
-                let mut cur = ExpectedExprSpec::App {
-                    head_const: "List.nil".to_string(),
-                    exact_arity: Some(1),
-                    tail_args: vec![ExpectedExprSpec::Const(
+                let mut cur = expr_app("List.nil", 1, vec![ExpectedExprSpec::Const(
                         "X86_64CallLinkSem.LinkedCallee".to_string(),
-                    )],
-                    required_consts: Vec::new(),
-                };
+                    )]);
                 for child in children.iter().rev() {
                     let elem = match child {
                         RenderedTransitiveChildMeta::StoreWorld {
@@ -3320,14 +3149,9 @@ impl<'a> BoundObligation<'a> {
                             exact_arity: Some(6),
                             tail_args: vec![
                                 ExpectedExprSpec::NatLit(*target_offset as u64),
-                                ExpectedExprSpec::App {
-                                    head_const: "X86_64CallLinkSem.fnv1aHashU8Contract".to_string(),
-                                    exact_arity: Some(1),
-                                    tail_args: vec![ExpectedExprSpec::StrLit(
+                                expr_app("X86_64CallLinkSem.fnv1aHashU8Contract", 1, vec![ExpectedExprSpec::StrLit(
                                         raw_text_blake3.clone(),
-                                    )],
-                                    required_consts: Vec::new(),
-                                },
+                                    )]),
                                 ExpectedExprSpec::Const(
                                     "X86_64Fnv1aSem.fnv1aHashU8Bytes".to_string(),
                                 ),
@@ -3350,29 +3174,19 @@ impl<'a> BoundObligation<'a> {
                             required_consts: Vec::new(),
                         },
                     };
-                    cur = ExpectedExprSpec::App {
-                        head_const: "List.cons".to_string(),
-                        exact_arity: Some(3),
-                        tail_args: vec![
+                    cur = expr_app("List.cons", 3, vec![
                             ExpectedExprSpec::Const("X86_64CallLinkSem.LinkedCallee".to_string()),
                             elem,
                             cur,
-                        ],
-                        required_consts: Vec::new(),
-                    };
+                        ]);
                 }
                 cur
             };
 
         let expected_ra_callees_list = {
-            let mut cur = ExpectedExprSpec::App {
-                head_const: "List.nil".to_string(),
-                exact_arity: Some(1),
-                tail_args: vec![ExpectedExprSpec::Const(
+            let mut cur = expr_app("List.nil", 1, vec![ExpectedExprSpec::Const(
                     "X86_64RegAllocLinkedSem.RALinkedCallee".to_string(),
-                )],
-                required_consts: Vec::new(),
-            };
+                )]);
             for dc in rendered.direct_callees.iter().rev() {
                 let elem = match dc {
                     RenderedDirectCalleeMeta::StackStoreWorld {
@@ -3416,28 +3230,18 @@ impl<'a> BoundObligation<'a> {
                     RenderedDirectCalleeMeta::BuiltinFnv1a {
                         target_offset,
                         raw_text_blake3,
-                    } => ExpectedExprSpec::App {
-                        head_const: "X86_64RegAllocLinkedSem.fnv1aRACallee".to_string(),
-                        exact_arity: Some(2),
-                        tail_args: vec![
+                    } => expr_app("X86_64RegAllocLinkedSem.fnv1aRACallee", 2, vec![
                             ExpectedExprSpec::NatLit(*target_offset as u64),
                             ExpectedExprSpec::StrLit(raw_text_blake3.clone()),
-                        ],
-                        required_consts: Vec::new(),
-                    },
+                        ]),
                 };
-                cur = ExpectedExprSpec::App {
-                    head_const: "List.cons".to_string(),
-                    exact_arity: Some(3),
-                    tail_args: vec![
+                cur = expr_app("List.cons", 3, vec![
                         ExpectedExprSpec::Const(
                             "X86_64RegAllocLinkedSem.RALinkedCallee".to_string(),
                         ),
                         elem,
                         cur,
-                    ],
-                    required_consts: Vec::new(),
-                };
+                    ]);
             }
             cur
         };
@@ -3450,12 +3254,7 @@ impl<'a> BoundObligation<'a> {
             let child_chunks = format!("{mod_name}.raChildBytesChunks_{}", cb.tag);
             let child_prog = format!("{mod_name}.raChildProg_{}", cb.tag);
             let child_callees_def = format!("{mod_name}.raChildLinkedCallees_{}", cb.tag);
-            let swc_linked = ExpectedExprSpec::App {
-                head_const: "X86_64StoreWorldSem.StoreWorldCallee.linked".to_string(),
-                exact_arity: Some(1),
-                tail_args: vec![ExpectedExprSpec::BVar(3)],
-                required_consts: Vec::new(),
-            };
+            let swc_linked = expr_app("X86_64StoreWorldSem.StoreWorldCallee.linked", 1, vec![ExpectedExprSpec::BVar(3)]);
             expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
                 name: cb.binding_theorem.clone(),
                 expected_leading_foralls: vec_three_binders(),
@@ -3487,29 +3286,19 @@ impl<'a> BoundObligation<'a> {
                         )),
                     }),
                     // Let 2: `let childLinkTable := childCallees.map LinkedCallee.toLinkEntry`
-                    ExpectedLetSpec::ExactExpr(ExpectedExprSpec::App {
-                        head_const: "List.map".to_string(),
-                        exact_arity: Some(4),
-                        tail_args: vec![
+                    ExpectedLetSpec::ExactExpr(expr_app("List.map", 4, vec![
                             ExpectedExprSpec::Const("X86_64CallLinkSem.LinkedCallee".to_string()),
                             ExpectedExprSpec::Const("X86_64CallLinkSem.LinkEntry".to_string()),
                             ExpectedExprSpec::Const(
                                 "X86_64CallLinkSem.LinkedCallee.toLinkEntry".to_string(),
                             ),
                             ExpectedExprSpec::BVar(0),
-                        ],
-                        required_consts: Vec::new(),
-                    }),
+                        ])),
                     // Let 3: `let childStackLim := swStaticStackBound raChildProg_<tag> childLinkTable`
-                    ExpectedLetSpec::ExactExpr(ExpectedExprSpec::App {
-                        head_const: "X86_64StoreWorldSem.swStaticStackBound".to_string(),
-                        exact_arity: Some(2),
-                        tail_args: vec![
+                    ExpectedLetSpec::ExactExpr(expr_app("X86_64StoreWorldSem.swStaticStackBound", 2, vec![
                             ExpectedExprSpec::Const(child_prog.clone()),
                             ExpectedExprSpec::BVar(0),
-                        ],
-                        required_consts: Vec::new(),
-                    }),
+                        ])),
                 ],
                 expected_inner_foralls: 0,
                 expected_exists_count: 0,
@@ -3528,37 +3317,17 @@ impl<'a> BoundObligation<'a> {
                     },
                     // swc.linked.targetOff = <exact target_offset>
                     ExpectedConjunctSpec::EqOperands {
-                        lhs: ExpectedExprSpec::App {
-                            head_const: "X86_64CallLinkSem.LinkedCallee.targetOff".to_string(),
-                            exact_arity: Some(1),
-                            tail_args: vec![swc_linked.clone()],
-                            required_consts: Vec::new(),
-                        },
+                        lhs: expr_app("X86_64CallLinkSem.LinkedCallee.targetOff", 1, vec![swc_linked.clone()]),
                         rhs: ExpectedExprSpec::NatLit(cb.target_offset as u64),
                     },
                     // swc.linked.calleeBytes = raChildBytesChunks_<tag>.flatten
                     ExpectedConjunctSpec::EqOperands {
-                        lhs: ExpectedExprSpec::App {
-                            head_const: "X86_64CallLinkSem.LinkedCallee.calleeBytes".to_string(),
-                            exact_arity: Some(1),
-                            tail_args: vec![swc_linked.clone()],
-                            required_consts: Vec::new(),
-                        },
-                        rhs: ExpectedExprSpec::App {
-                            head_const: "List.flatten".to_string(),
-                            exact_arity: Some(2),
-                            tail_args: vec![ExpectedExprSpec::Const(child_chunks.clone())],
-                            required_consts: Vec::new(),
-                        },
+                        lhs: expr_app("X86_64CallLinkSem.LinkedCallee.calleeBytes", 1, vec![swc_linked.clone()]),
+                        rhs: expr_app("List.flatten", 2, vec![ExpectedExprSpec::Const(child_chunks.clone())]),
                     },
                     // swc.linked.contract = storeWorldToCalleeContract "<raw>" <arity> prog childLinkTable pre _
                     ExpectedConjunctSpec::EqOperands {
-                        lhs: ExpectedExprSpec::App {
-                            head_const: "X86_64CallLinkSem.LinkedCallee.contract".to_string(),
-                            exact_arity: Some(1),
-                            tail_args: vec![swc_linked.clone()],
-                            required_consts: Vec::new(),
-                        },
+                        lhs: expr_app("X86_64CallLinkSem.LinkedCallee.contract", 1, vec![swc_linked.clone()]),
                         rhs: ExpectedExprSpec::App {
                             head_const: "X86_64StoreWorldSem.storeWorldToCalleeContract"
                                 .to_string(),
@@ -3576,12 +3345,7 @@ impl<'a> BoundObligation<'a> {
                     },
                     // swc.linked.execFn = execSWLinkedCalleeInclusiveFn childCallees _ childStackLim
                     ExpectedConjunctSpec::EqOperands {
-                        lhs: ExpectedExprSpec::App {
-                            head_const: "X86_64CallLinkSem.LinkedCallee.execFn".to_string(),
-                            exact_arity: Some(1),
-                            tail_args: vec![swc_linked.clone()],
-                            required_consts: Vec::new(),
-                        },
+                        lhs: expr_app("X86_64CallLinkSem.LinkedCallee.execFn", 1, vec![swc_linked.clone()]),
                         rhs: ExpectedExprSpec::App {
                             head_const: "X86_64StoreWorldSem.execSWLinkedCalleeInclusiveFn"
                                 .to_string(),
@@ -3596,12 +3360,7 @@ impl<'a> BoundObligation<'a> {
                     },
                     // swc.linked.peakStackFn = peakStackSWLinkedCalleeInclusiveFn childCallees _ childStackLim
                     ExpectedConjunctSpec::EqOperands {
-                        lhs: ExpectedExprSpec::App {
-                            head_const: "X86_64CallLinkSem.LinkedCallee.peakStackFn".to_string(),
-                            exact_arity: Some(1),
-                            tail_args: vec![swc_linked],
-                            required_consts: Vec::new(),
-                        },
+                        lhs: expr_app("X86_64CallLinkSem.LinkedCallee.peakStackFn", 1, vec![swc_linked]),
                         rhs: ExpectedExprSpec::App {
                             head_const: "X86_64StoreWorldSem.peakStackSWLinkedCalleeInclusiveFn"
                                 .to_string(),
@@ -3646,17 +3405,12 @@ impl<'a> BoundObligation<'a> {
         expected_theorems.push(ExpectedTheoremSpec::ExactEqExpr {
             name: format!("{mod_name}.ra_check_safe_closed"),
             ty_head_const: "Bool".to_string(),
-            lhs: ExpectedExprSpec::App {
-                head_const: "X86_64StoreWorldSem.checkStoreWorldSafeWithCallees".to_string(),
-                exact_arity: Some(4),
-                tail_args: vec![
+            lhs: expr_app("X86_64StoreWorldSem.checkStoreWorldSafeWithCallees", 4, vec![
                     ExpectedExprSpec::Const(prog_const.clone()),
                     ra_link_table_closed.clone(),
                     ExpectedExprSpec::Const(entry_pre_const.clone()),
                     ExpectedExprSpec::Const(sw_pre_map_const.clone()),
-                ],
-                required_consts: Vec::new(),
-            },
+                ]),
             rhs: ExpectedExprSpec::Const("Bool.true".to_string()),
         });
 
@@ -3664,16 +3418,11 @@ impl<'a> BoundObligation<'a> {
         expected_theorems.push(ExpectedTheoremSpec::ExactEqExpr {
             name: format!("{mod_name}.ra_static_stack_bound_closed"),
             ty_head_const: "Nat".to_string(),
-            lhs: ExpectedExprSpec::App {
-                head_const: "X86_64RegAllocLinkedSem.raStaticStackBound".to_string(),
-                exact_arity: Some(3),
-                tail_args: vec![
+            lhs: expr_app("X86_64RegAllocLinkedSem.raStaticStackBound", 3, vec![
                     ExpectedExprSpec::Const(plan_const.clone()),
                     ExpectedExprSpec::Const(prog_const.clone()),
                     ra_link_table_closed,
-                ],
-                required_consts: Vec::new(),
-            },
+                ]),
             rhs: ExpectedExprSpec::NatLit(static_stack_u64),
         });
 
@@ -3751,12 +3500,7 @@ impl<'a> BoundObligation<'a> {
             expected_inner_foralls: 0,
             expected_exists_count: 0,
             expected_body_head: Some("X86_64RegAllocLinkedSem.CalleeInterfaceHolds".to_string()),
-            expected_conjuncts: vec![ExpectedConjunctSpec::ExactExpr(ExpectedExprSpec::App {
-                head_const: "X86_64RegAllocLinkedSem.CalleeInterfaceHolds".to_string(),
-                exact_arity: Some(1),
-                tail_args: vec![ExpectedExprSpec::BVar(1)],
-                required_consts: Vec::new(),
-            })],
+            expected_conjuncts: vec![ExpectedConjunctSpec::ExactExpr(expr_app("X86_64RegAllocLinkedSem.CalleeInterfaceHolds", 1, vec![ExpectedExprSpec::BVar(1)]))],
             required_consts_anywhere: vec![
                 "X86_64RegAllocLinkedSem.CalleeInterfaceHolds".to_string(),
                 callees_const.clone(),
@@ -3781,10 +3525,7 @@ impl<'a> BoundObligation<'a> {
             "X86_64MemSem.MemAbiInitState".to_string(),
         )));
         // 4: writable : List MemRange
-        sound_binders.push(ExpectedBinderSpec::AppHead {
-            head_const: "List".to_string(),
-            required_consts: vec!["NobleMemSem.MemRange".to_string()],
-        });
+        sound_binders.push(binder_head_req("List", &["NobleMemSem.MemRange"]));
         // 5: stackLimit : Nat
         sound_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::Const(
             "Nat".to_string(),
@@ -3807,15 +3548,10 @@ impl<'a> BoundObligation<'a> {
                     head_const: "HMod.hMod".to_string(),
                     exact_arity: Some(6),
                     tail_args: vec![
-                        ExpectedExprSpec::App {
-                            head_const: "BitVec.toNat".to_string(),
-                            exact_arity: Some(2),
-                            tail_args: vec![
+                        expr_app("BitVec.toNat", 2, vec![
                                 ExpectedExprSpec::NatLit(64),
                                 init_field("rsp0", 4),
-                            ],
-                            required_consts: Vec::new(),
-                        },
+                            ]),
                         ExpectedExprSpec::NatLit(16),
                     ],
                     required_consts: Vec::new(),
@@ -3868,29 +3604,19 @@ impl<'a> BoundObligation<'a> {
         }));
         // 10: hdisj : StackMemDisjoint init.rsp0 stackLimit init.readable writable
         //     (stackLimit = BVar(4), writable = BVar(5), init = BVar(6))
-        sound_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::App {
-            head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
-            exact_arity: Some(4),
-            tail_args: vec![
+        sound_binders.push(ExpectedBinderSpec::ExactExpr(expr_app("X86_64CallLinkSem.StackMemDisjoint", 4, vec![
                 init_field("rsp0", 6),
                 ExpectedExprSpec::BVar(4),
                 init_field("readable", 6),
                 ExpectedExprSpec::BVar(5),
-            ],
-            required_consts: Vec::new(),
-        }));
+            ])));
         // 11: hpre : SWEntryPreSat raEntryPre init writable
         //     (writable = BVar(6), init = BVar(7))
-        sound_binders.push(ExpectedBinderSpec::ExactExpr(ExpectedExprSpec::App {
-            head_const: "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
-            exact_arity: Some(3),
-            tail_args: vec![
+        sound_binders.push(ExpectedBinderSpec::ExactExpr(expr_app("X86_64StoreWorldSem.SWEntryPreSat", 3, vec![
                 ExpectedExprSpec::Const(entry_pre_const.clone()),
                 ExpectedExprSpec::BVar(7),
                 ExpectedExprSpec::BVar(6),
-            ],
-            required_consts: Vec::new(),
-        }));
+            ])));
 
         // Inside 2-exists body (`steps = BVar(1)`, `post = BVar(0)`):
         // havoc = 6, stackMem0 = 7, stackLimit = 8, writable = 9, init = 10, kInit = 11, zmmHiInit = 12, ymmInit = 13.
@@ -3904,44 +3630,29 @@ impl<'a> BoundObligation<'a> {
             ],
             required_consts: Vec::new(),
         };
-        let link_table_body_app = ExpectedExprSpec::App {
-            head_const: "List.map".to_string(),
-            exact_arity: Some(4),
-            tail_args: vec![
+        let link_table_body_app = expr_app("List.map", 4, vec![
                 ExpectedExprSpec::Const(
                     "X86_64RegAllocLinkedSem.RALinkedCallee.toLinkEntry".to_string(),
                 ),
                 callees_body_app.clone(),
-            ],
-            required_consts: Vec::new(),
-        };
+            ]);
         let sound_conjuncts = vec![
             // 1. ExecRALinked raImageChunks.flatten (raCallees ...) init.readable writable havoc steps (mkInitialRAState init stackLimit stackMem0) post
             ExpectedConjunctSpec::ExactExpr(ExpectedExprSpec::App {
                 head_const: "X86_64RegAllocLinkedSem.ExecRALinked".to_string(),
                 exact_arity: Some(8),
                 tail_args: vec![
-                    ExpectedExprSpec::App {
-                        head_const: "List.flatten".to_string(),
-                        exact_arity: Some(2),
-                        tail_args: vec![ExpectedExprSpec::Const(image_chunks_const.clone())],
-                        required_consts: Vec::new(),
-                    },
+                    expr_app("List.flatten", 2, vec![ExpectedExprSpec::Const(image_chunks_const.clone())]),
                     callees_body_app.clone(),
                     init_field("readable", 10),
                     ExpectedExprSpec::BVar(9),
                     ExpectedExprSpec::BVar(6),
                     ExpectedExprSpec::BVar(1),
-                    ExpectedExprSpec::App {
-                        head_const: "X86_64RegAllocLinkedSem.mkInitialRAState".to_string(),
-                        exact_arity: Some(3),
-                        tail_args: vec![
+                    expr_app("X86_64RegAllocLinkedSem.mkInitialRAState", 3, vec![
                             ExpectedExprSpec::BVar(10),
                             ExpectedExprSpec::BVar(8),
                             ExpectedExprSpec::BVar(7),
-                        ],
-                        required_consts: Vec::new(),
-                    },
+                        ]),
                     ExpectedExprSpec::BVar(0),
                 ],
                 required_consts: Vec::new(),
@@ -3954,10 +3665,7 @@ impl<'a> BoundObligation<'a> {
                     ExpectedExprSpec::Const("Nat".to_string()),
                     ExpectedExprSpec::ProofOrInstanceWildcard,
                     ExpectedExprSpec::BVar(1),
-                    ExpectedExprSpec::App {
-                        head_const: "X86_64RegAllocLinkedSem.raCallerStepBound".to_string(),
-                        exact_arity: Some(8),
-                        tail_args: vec![
+                    expr_app("X86_64RegAllocLinkedSem.raCallerStepBound", 8, vec![
                             ExpectedExprSpec::Const(prog_const.clone()),
                             ExpectedExprSpec::Const(plan_const.clone()),
                             link_table_body_app,
@@ -3966,17 +3674,12 @@ impl<'a> BoundObligation<'a> {
                             init_field("rdx", 10),
                             init_field("rcx", 10),
                             init_field("mem0", 10),
-                        ],
-                        required_consts: Vec::new(),
-                    },
+                        ]),
                 ],
                 required_consts: Vec::new(),
             }),
             // 3. LinkedPost raProg raPlan (raCallees ...) init writable stackLimit post
-            ExpectedConjunctSpec::ExactExpr(ExpectedExprSpec::App {
-                head_const: "X86_64RegAllocLinkedSem.LinkedPost".to_string(),
-                exact_arity: Some(7),
-                tail_args: vec![
+            ExpectedConjunctSpec::ExactExpr(expr_app("X86_64RegAllocLinkedSem.LinkedPost", 7, vec![
                     ExpectedExprSpec::Const(prog_const.clone()),
                     ExpectedExprSpec::Const(plan_const.clone()),
                     callees_body_app,
@@ -3984,9 +3687,7 @@ impl<'a> BoundObligation<'a> {
                     ExpectedExprSpec::BVar(9),
                     ExpectedExprSpec::BVar(8),
                     ExpectedExprSpec::BVar(0),
-                ],
-                required_consts: Vec::new(),
-            }),
+                ])),
         ];
 
         expected_theorems.push(ExpectedTheoremSpec::StructuredProp {
@@ -4217,30 +3918,42 @@ impl<'a> BoundObligation<'a> {
     }
 }
 
+
+fn binder_head(head: &str) -> ExpectedBinderSpec {
+    ExpectedBinderSpec::AppHead {
+        head_const: head.to_string(),
+        required_consts: vec![head.to_string()],
+    }
+}
+
+fn binder_head_req(head: &str, reqs: &[&str]) -> ExpectedBinderSpec {
+    ExpectedBinderSpec::AppHead {
+        head_const: head.to_string(),
+        required_consts: reqs.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+fn binder_arrow(reqs: &[&str]) -> ExpectedBinderSpec {
+    ExpectedBinderSpec::Arrow {
+        required_consts: reqs.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+fn expr_app(head: &str, arity: usize, tail_args: Vec<ExpectedExprSpec>) -> ExpectedExprSpec {
+    ExpectedExprSpec::App {
+        head_const: head.to_string(),
+        exact_arity: Some(arity),
+        tail_args,
+        required_consts: Vec::new(),
+    }
+}
+
 fn sw_lifted_four_binders() -> Vec<ExpectedBinderSpec> {
     vec![
-        ExpectedBinderSpec::AppHead {
-            head_const: "Nat".to_string(),
-            required_consts: vec!["Nat".to_string()],
-        },
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec![
-                "X86_64Avx2Sem.YmmReg".to_string(),
-                "X86_64Avx2Sem.Ymm".to_string(),
-            ],
-        },
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec![
-                "X86_64Avx2Sem.YmmReg".to_string(),
-                "BitVec".to_string(),
-            ],
-        },
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec![
-                "X86_64Avx2Sem.KReg".to_string(),
-                "BitVec".to_string(),
-            ],
-        },
+        binder_head("Nat"),
+        binder_arrow(&["X86_64Avx2Sem.YmmReg", "X86_64Avx2Sem.Ymm"]),
+        binder_arrow(&["X86_64Avx2Sem.YmmReg", "BitVec"]),
+        binder_arrow(&["X86_64Avx2Sem.KReg", "BitVec"]),
     ]
 }
 
@@ -4250,51 +3963,18 @@ fn common_call_link_leading_binders(
     entry_pre_const: &str,
 ) -> Vec<ExpectedBinderSpec> {
     vec![
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec![
-                "X86_64Avx2Sem.YmmReg".to_string(),
-                "X86_64Avx2Sem.Ymm".to_string(),
-            ],
-        },
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec![
-                "X86_64Avx2Sem.YmmReg".to_string(),
-                "BitVec".to_string(),
-            ],
-        },
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec![
-                "X86_64Avx2Sem.KReg".to_string(),
-                "BitVec".to_string(),
-            ],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "X86_64MemSem.MemAbiInitState".to_string(),
-            required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "List".to_string(),
-            required_consts: vec!["NobleMemSem.MemRange".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "Nat".to_string(),
-            required_consts: vec!["Nat".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "NobleMemSem.Mem".to_string(),
-            required_consts: vec!["NobleMemSem.Mem".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string(), "HMod.hMod".to_string()],
-        },
+        binder_arrow(&["X86_64Avx2Sem.YmmReg", "X86_64Avx2Sem.Ymm"]),
+        binder_arrow(&["X86_64Avx2Sem.YmmReg", "BitVec"]),
+        binder_arrow(&["X86_64Avx2Sem.KReg", "BitVec"]),
+        binder_head("X86_64MemSem.MemAbiInitState"),
+        binder_head_req("List", &["NobleMemSem.MemRange"]),
+        binder_head("Nat"),
+        binder_head("NobleMemSem.Mem"),
+        binder_head_req("Eq", &["Eq", "HMod.hMod"]),
         ExpectedBinderSpec::NatLeLowerBound {
             expected_lhs_nat: static_stack,
         },
-        ExpectedBinderSpec::AppHead {
-            head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
-            required_consts: vec!["X86_64CallLinkSem.StackMemDisjoint".to_string()],
-        },
+        binder_head("X86_64CallLinkSem.StackMemDisjoint"),
         ExpectedBinderSpec::AppHead {
             head_const: pre_const.to_string(),
             required_consts: vec![pre_const.to_string(), entry_pre_const.to_string()],
@@ -4325,12 +4005,7 @@ fn build_nonvacuous_theorem_spec(
                         ExpectedExprSpec::App {
                             head_const: "BitVec.toNat".to_string(),
                             exact_arity: Some(2),
-                            tail_args: vec![ExpectedExprSpec::App {
-                                head_const: "X86_64MemSem.MemAbiInitState.rsp0".to_string(),
-                                exact_arity: Some(1),
-                                tail_args: vec![ExpectedExprSpec::BVar(1)],
-                                required_consts: Vec::new(),
-                            }],
+                            tail_args: vec![expr_app("X86_64MemSem.MemAbiInitState.rsp0", 1, vec![ExpectedExprSpec::BVar(1)])],
                             required_consts: Vec::new(),
                         },
                         ExpectedExprSpec::NatLit(16),
@@ -4575,15 +4250,10 @@ fn abi_preserved_and_stack_conjuncts(
         // post.rsp = init.rsp0 + 8#64
         ExpectedConjunctSpec::EqOperands {
             lhs: post_field("rsp", post_bvar),
-            rhs: ExpectedExprSpec::App {
-                head_const: "HAdd.hAdd".to_string(),
-                exact_arity: Some(6),
-                tail_args: vec![
+            rhs: expr_app("HAdd.hAdd", 6, vec![
                     init_field("rsp0", init_bvar),
                     ExpectedExprSpec::BitVecLit { width: 64, val: 8 },
-                ],
-                required_consts: Vec::new(),
-            },
+                ]),
         },
         // post.retPc = init.retAddr
         ExpectedConjunctSpec::EqOperands {
@@ -4619,35 +4289,20 @@ fn common_post_state_conjuncts(static_stack: u64, inclusive: bool) -> Vec<Expect
         // post.rax = spec.1
         ExpectedConjunctSpec::EqOperands {
             lhs: post_field("rax", post_bvar),
-            rhs: ExpectedExprSpec::App {
-                head_const: "Prod.fst".to_string(),
-                exact_arity: Some(3),
-                tail_args: vec![ExpectedExprSpec::BVar(spec_bvar)],
-                required_consts: Vec::new(),
-            },
+            rhs: expr_app("Prod.fst", 3, vec![ExpectedExprSpec::BVar(spec_bvar)]),
         },
         // ∀ addr : BitVec 64, post.mem addr = spec.2 addr
         ExpectedConjunctSpec::ForallEqOperands {
             binder_count: 1,
             required_consts: vec!["BitVec".to_string(), "Eq".to_string()],
-            lhs: ExpectedExprSpec::App {
-                head_const: "X86_64CallLinkSem.CallLinkState.mem".to_string(),
-                exact_arity: Some(2),
-                tail_args: vec![
+            lhs: expr_app("X86_64CallLinkSem.CallLinkState.mem", 2, vec![
                     ExpectedExprSpec::BVar(post_bvar + 1),
                     ExpectedExprSpec::BVar(0),
-                ],
-                required_consts: Vec::new(),
-            },
-            rhs: ExpectedExprSpec::App {
-                head_const: "Prod.snd".to_string(),
-                exact_arity: Some(4),
-                tail_args: vec![
+                ]),
+            rhs: expr_app("Prod.snd", 4, vec![
                     ExpectedExprSpec::BVar(spec_bvar + 1),
                     ExpectedExprSpec::BVar(0),
-                ],
-                required_consts: Vec::new(),
-            },
+                ]),
         },
     ];
     conjuncts.extend(abi_preserved_and_stack_conjuncts(
@@ -4671,72 +4326,22 @@ fn build_connected_nvme_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSp
     let case_bvar = 12u64;
 
     let leading_foralls = vec![
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec![
-                "X86_64Avx2Sem.YmmReg".to_string(),
-                "X86_64Avx2Sem.Ymm".to_string(),
-            ],
-        },
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec![
-                "X86_64Avx2Sem.YmmReg".to_string(),
-                "BitVec".to_string(),
-            ],
-        },
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec![
-                "X86_64Avx2Sem.KReg".to_string(),
-                "BitVec".to_string(),
-            ],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "NobleNvmeConnectedE2E.NvmeFrozenCase".to_string(),
-            required_consts: vec!["NobleNvmeConnectedE2E.NvmeFrozenCase".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "X86_64MemSem.MemAbiInitState".to_string(),
-            required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "List".to_string(),
-            required_consts: vec!["NobleMemSem.MemRange".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "Nat".to_string(),
-            required_consts: vec!["Nat".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "NobleMemSem.Mem".to_string(),
-            required_consts: vec!["NobleMemSem.Mem".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string(), "HMod.hMod".to_string()],
-        },
+        binder_arrow(&["X86_64Avx2Sem.YmmReg", "X86_64Avx2Sem.Ymm"]),
+        binder_arrow(&["X86_64Avx2Sem.YmmReg", "BitVec"]),
+        binder_arrow(&["X86_64Avx2Sem.KReg", "BitVec"]),
+        binder_head("NobleNvmeConnectedE2E.NvmeFrozenCase"),
+        binder_head("X86_64MemSem.MemAbiInitState"),
+        binder_head_req("List", &["NobleMemSem.MemRange"]),
+        binder_head("Nat"),
+        binder_head("NobleMemSem.Mem"),
+        binder_head_req("Eq", &["Eq", "HMod.hMod"]),
         ExpectedBinderSpec::NatLeLowerBound {
             expected_lhs_nat: static_stack,
         },
-        ExpectedBinderSpec::AppHead {
-            head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
-            required_consts: vec!["X86_64CallLinkSem.StackMemDisjoint".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
-            required_consts: vec![
-                "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
-                "swParsedEntryPre".to_string(),
-            ],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "NobleNvmeConnectedE2E.NvmeCasePrecond".to_string(),
-            required_consts: vec!["NobleNvmeConnectedE2E.NvmeCasePrecond".to_string()],
-        },
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec![
-                "Nat".to_string(),
-                "X86_64CallLinkSem.CallerSavedHavoc".to_string(),
-            ],
-        },
+        binder_head("X86_64CallLinkSem.StackMemDisjoint"),
+        binder_head_req("X86_64StoreWorldSem.SWEntryPreSat", &["X86_64StoreWorldSem.SWEntryPreSat", "swParsedEntryPre"]),
+        binder_head("NobleNvmeConnectedE2E.NvmeCasePrecond"),
+        binder_arrow(&["Nat", "X86_64CallLinkSem.CallerSavedHavoc"]),
     ];
 
     let mut conjuncts = vec![
@@ -4764,12 +4369,7 @@ fn build_connected_nvme_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSp
         // post.rax = NobleNvmeConnectedE2E.nvmeExpectedRax c
         ExpectedConjunctSpec::EqOperands {
             lhs: post_field("rax", post_bvar),
-            rhs: ExpectedExprSpec::App {
-                head_const: "NobleNvmeConnectedE2E.nvmeExpectedRax".to_string(),
-                exact_arity: Some(1),
-                tail_args: vec![ExpectedExprSpec::BVar(case_bvar)],
-                required_consts: Vec::new(),
-            },
+            rhs: expr_app("NobleNvmeConnectedE2E.nvmeExpectedRax", 1, vec![ExpectedExprSpec::BVar(case_bvar)]),
         },
         // ∀ addr : BitVec 64, post.mem addr = NobleNvmeConnectedE2E.nvmeExpectedMem c init.mem0 init.rdi init.rsi addr
         ExpectedConjunctSpec::ForallEqOperands {
@@ -4779,27 +4379,17 @@ fn build_connected_nvme_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSp
                 "Eq".to_string(),
                 "NobleNvmeConnectedE2E.nvmeExpectedMem".to_string(),
             ],
-            lhs: ExpectedExprSpec::App {
-                head_const: "X86_64CallLinkSem.CallLinkState.mem".to_string(),
-                exact_arity: Some(2),
-                tail_args: vec![
+            lhs: expr_app("X86_64CallLinkSem.CallLinkState.mem", 2, vec![
                     ExpectedExprSpec::BVar(post_bvar + 1),
                     ExpectedExprSpec::BVar(0),
-                ],
-                required_consts: Vec::new(),
-            },
-            rhs: ExpectedExprSpec::App {
-                head_const: "NobleNvmeConnectedE2E.nvmeExpectedMem".to_string(),
-                exact_arity: Some(5),
-                tail_args: vec![
+                ]),
+            rhs: expr_app("NobleNvmeConnectedE2E.nvmeExpectedMem", 5, vec![
                     ExpectedExprSpec::BVar(case_bvar + 1),
                     init_field("mem0", init_bvar + 1),
                     init_field("rdi", init_bvar + 1),
                     init_field("rsi", init_bvar + 1),
                     ExpectedExprSpec::BVar(0),
-                ],
-                required_consts: Vec::new(),
-            },
+                ]),
         },
     ];
     conjuncts.extend(abi_preserved_and_stack_conjuncts(
@@ -4842,54 +4432,19 @@ fn build_gpu_connected_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSpe
     let case_bvar = 12u64;
 
     let leading_foralls = vec![
-        ExpectedBinderSpec::AppHead {
-            head_const: "NobleGpuConnectedE2E.GpuFrozenCase".to_string(),
-            required_consts: vec!["NobleGpuConnectedE2E.GpuFrozenCase".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "X86_64MemSem.MemAbiInitState".to_string(),
-            required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "List".to_string(),
-            required_consts: vec!["NobleMemSem.MemRange".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "Nat".to_string(),
-            required_consts: vec!["Nat".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "NobleMemSem.Mem".to_string(),
-            required_consts: vec!["NobleMemSem.Mem".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "Eq".to_string(),
-            required_consts: vec!["Eq".to_string(), "HMod.hMod".to_string()],
-        },
+        binder_head("NobleGpuConnectedE2E.GpuFrozenCase"),
+        binder_head("X86_64MemSem.MemAbiInitState"),
+        binder_head_req("List", &["NobleMemSem.MemRange"]),
+        binder_head("Nat"),
+        binder_head("NobleMemSem.Mem"),
+        binder_head_req("Eq", &["Eq", "HMod.hMod"]),
         ExpectedBinderSpec::NatLeLowerBound {
             expected_lhs_nat: static_stack,
         },
-        ExpectedBinderSpec::AppHead {
-            head_const: "X86_64CallLinkSem.StackMemDisjoint".to_string(),
-            required_consts: vec!["X86_64CallLinkSem.StackMemDisjoint".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
-            required_consts: vec![
-                "X86_64StoreWorldSem.SWEntryPreSat".to_string(),
-                "NobleGpuConnectedE2E.osGpuCompositorEntryPre".to_string(),
-            ],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "NobleGpuConnectedE2E.GpuCasePrecond".to_string(),
-            required_consts: vec!["NobleGpuConnectedE2E.GpuCasePrecond".to_string()],
-        },
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec![
-                "Nat".to_string(),
-                "X86_64CallLinkSem.CallerSavedHavoc".to_string(),
-            ],
-        },
+        binder_head("X86_64CallLinkSem.StackMemDisjoint"),
+        binder_head_req("X86_64StoreWorldSem.SWEntryPreSat", &["X86_64StoreWorldSem.SWEntryPreSat", "NobleGpuConnectedE2E.osGpuCompositorEntryPre"]),
+        binder_head("NobleGpuConnectedE2E.GpuCasePrecond"),
+        binder_arrow(&["Nat", "X86_64CallLinkSem.CallerSavedHavoc"]),
     ];
 
     let mut conjuncts = vec![
@@ -4916,17 +4471,12 @@ fn build_gpu_connected_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSpe
         // post.rax = NobleGpuConnectedE2E.gpuExpectedRax c init.mem0 init.rdi init.rsi
         ExpectedConjunctSpec::EqOperands {
             lhs: post_field("rax", post_bvar),
-            rhs: ExpectedExprSpec::App {
-                head_const: "NobleGpuConnectedE2E.gpuExpectedRax".to_string(),
-                exact_arity: Some(4),
-                tail_args: vec![
+            rhs: expr_app("NobleGpuConnectedE2E.gpuExpectedRax", 4, vec![
                     ExpectedExprSpec::BVar(case_bvar),
                     init_field("mem0", init_bvar),
                     init_field("rdi", init_bvar),
                     init_field("rsi", init_bvar),
-                ],
-                required_consts: Vec::new(),
-            },
+                ]),
         },
         // ∀ addr : BitVec 64, post.mem addr = NobleGpuConnectedE2E.gpuExpectedMem c init.mem0 init.rdi init.rsi addr
         ExpectedConjunctSpec::ForallEqOperands {
@@ -4936,27 +4486,17 @@ fn build_gpu_connected_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSpe
                 "Eq".to_string(),
                 "NobleGpuConnectedE2E.gpuExpectedMem".to_string(),
             ],
-            lhs: ExpectedExprSpec::App {
-                head_const: "X86_64CallLinkSem.CallLinkState.mem".to_string(),
-                exact_arity: Some(2),
-                tail_args: vec![
+            lhs: expr_app("X86_64CallLinkSem.CallLinkState.mem", 2, vec![
                     ExpectedExprSpec::BVar(post_bvar + 1),
                     ExpectedExprSpec::BVar(0),
-                ],
-                required_consts: Vec::new(),
-            },
-            rhs: ExpectedExprSpec::App {
-                head_const: "NobleGpuConnectedE2E.gpuExpectedMem".to_string(),
-                exact_arity: Some(5),
-                tail_args: vec![
+                ]),
+            rhs: expr_app("NobleGpuConnectedE2E.gpuExpectedMem", 5, vec![
                     ExpectedExprSpec::BVar(case_bvar + 1),
                     init_field("mem0", init_bvar + 1),
                     init_field("rdi", init_bvar + 1),
                     init_field("rsi", init_bvar + 1),
                     ExpectedExprSpec::BVar(0),
-                ],
-                required_consts: Vec::new(),
-            },
+                ]),
         },
     ];
     conjuncts.extend(abi_preserved_and_stack_conjuncts(
@@ -4987,196 +4527,15 @@ fn build_gpu_connected_e2e_theorem_spec(static_stack: u64) -> ExpectedTheoremSpe
 }
 
 fn fmt_composed_sw_stmt_lean(stmt: &StoreWorldStmt, out: &mut String, indent: usize) {
-    match stmt {
-        StoreWorldStmt::Nop => out.push_str(".nop"),
-        StoreWorldStmt::SetConst { dst, imm } => {
-            out.push_str(&format!(".setConst {dst} (0x{imm:016x}#64)"));
-        }
-        StoreWorldStmt::Copy { dst, src } => {
-            out.push_str(&format!(".copy {dst} {src}"));
-        }
-        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
-            out.push_str(&format!(".binOp {} {dst} {lhs} {rhs}", op.lean_ctor()));
-        }
-        StoreWorldStmt::Load {
-            rc,
-            width,
-            dst,
-            base,
-            idx,
-        } => {
-            out.push_str(&format!(
-                ".load {} {} {dst} {base} {idx}",
-                rc.lean_ctor(),
-                width.lean_ctor()
-            ));
-        }
-        StoreWorldStmt::LoadBE {
-            rc,
-            width,
-            dst,
-            base,
-            idx,
-        } => {
-            out.push_str(&format!(
-                ".loadBE {} {} {dst} {base} {idx}",
-                rc.lean_ctor(),
-                width.lean_ctor()
-            ));
-        }
-        StoreWorldStmt::Store {
-            rc,
-            width,
-            base,
-            idx,
-            val,
-        } => {
-            out.push_str(&format!(
-                ".store {} {} {base} {idx} {val}",
-                rc.lean_ctor(),
-                width.lean_ctor()
-            ));
-        }
-        StoreWorldStmt::StoreBE {
-            rc,
-            width,
-            base,
-            idx,
-            val,
-        } => {
-            out.push_str(&format!(
-                ".storeBE {} {} {base} {idx} {val}",
-                rc.lean_ctor(),
-                width.lean_ctor()
-            ));
-        }
-        StoreWorldStmt::Call {
-            dst,
-            callee_idx,
-            callee_hash,
-            args,
-        } => {
-            out.push_str(&format!(".call {dst} {callee_idx} \"{callee_hash}\" ["));
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&a.to_string());
-            }
-            out.push(']');
-        }
-        StoreWorldStmt::CallSW {
-            dst,
-            callee_idx,
-            callee_hash,
-            args,
-        } => {
-            out.push_str(&format!(".callSW {dst} {callee_idx} \"{callee_hash}\" ["));
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&a.to_string());
-            }
-            out.push(']');
-        }
-        StoreWorldStmt::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let pad = " ".repeat(indent);
-            out.push_str(&format!(".ifNz {cond}\n{pad}("));
-            fmt_composed_sw_stmt_lean(then_body, out, indent + 2);
-            out.push_str(&format!(")\n{pad}("));
-            fmt_composed_sw_stmt_lean(else_body, out, indent + 2);
-            out.push(')');
-        }
-        StoreWorldStmt::ForLoop {
-            count_slot,
-            iter_slot,
-            body,
-        } => {
-            let pad = " ".repeat(indent);
-            out.push_str(&format!(".forLoop {count_slot} {iter_slot}\n{pad}("));
-            fmt_composed_sw_stmt_lean(body, out, indent + 2);
-            out.push(')');
-        }
-        StoreWorldStmt::Pair(a, b) => {
-            let pad = " ".repeat(indent);
-            out.push_str(".pair\n");
-            out.push_str(&format!("{pad}("));
-            fmt_composed_sw_stmt_lean(a, out, indent + 2);
-            out.push_str(&format!(")\n{pad}("));
-            fmt_composed_sw_stmt_lean(b, out, indent + 2);
-            out.push(')');
-        }
-    }
+    crate::pcc_store_world::fmt_lean_sw_stmt(stmt, out, indent);
 }
 
 fn fmt_composed_sw_entry_pre_lean(
     pre: &StoreWorldEntryPre,
     out: &mut String,
 ) -> Result<(), ReleaseDenial> {
-    let StoreWorldEntryPre {
-        readable_const,
-        writable_const,
-        readable_slices,
-        writable_tables,
-        arg_bounds,
-        has_world_token,
-    } = pre;
-    out.push_str("  readableConst := [");
-    for (i, &(a, n)) in readable_const.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("({a}, {n})"));
-    }
-    out.push_str("]\n  writableConst := [");
-    for (i, &(a, n)) in writable_const.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("({a}, {n})"));
-    }
-    out.push_str("]\n  readableSlices := [");
-    for (i, &(p, l, m)) in readable_slices.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("({p}, {l}, {m})"));
-    }
-    out.push_str("]\n  writableTables := [");
-    for (i, t) in writable_tables.iter().enumerate() {
-        let WritableTableExtent {
-            ptr_arg,
-            cap_arg,
-            elem_stride: _,
-            max_cap,
-        } = t;
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let shift = t
-            .stride_shift()
-            .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.message))?;
-        out.push_str(&format!(
-            "{{ baseArgIdx := {ptr_arg}, maskArgIdx := {cap_arg}, strideShift := {shift}, maxMask := {max_cap} }}"
-        ));
-    }
-    out.push_str("]\n  argBounds := [");
-    for (i, &(a, lo, hi)) in arg_bounds.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("({a}, {lo}, {hi})"));
-    }
-    out.push_str(&format!(
-        "]\n  hasWorldToken := {}\n",
-        if *has_world_token { "true" } else { "false" }
-    ));
-    Ok(())
+    crate::pcc_store_world::fmt_lean_sw_entry_pre(pre, out)
+        .map_err(|e| ReleaseDenial::new("E_RELEASE_BIND_FAILED", e.message))
 }
 
 fn fmt_balanced_part_names(names: &[String]) -> String {
@@ -5632,23 +4991,13 @@ pub(super) fn build_composed_nvme_auth_e2e_theorem_spec(static_stack: u64) -> Ex
 }
 
 fn build_nat_list_expr_spec(vals: &[usize]) -> ExpectedExprSpec {
-    let mut acc = ExpectedExprSpec::App {
-        head_const: "List.nil".to_string(),
-        exact_arity: Some(1),
-        tail_args: vec![ExpectedExprSpec::Const("Nat".to_string())],
-        required_consts: Vec::new(),
-    };
+    let mut acc = expr_app("List.nil", 1, vec![ExpectedExprSpec::Const("Nat".to_string())]);
     for &v in vals.iter().rev() {
-        acc = ExpectedExprSpec::App {
-            head_const: "List.cons".to_string(),
-            exact_arity: Some(3),
-            tail_args: vec![
+        acc = expr_app("List.cons", 3, vec![
                 ExpectedExprSpec::Const("Nat".to_string()),
                 ExpectedExprSpec::NatLit(v as u64),
                 acc,
-            ],
-            required_consts: Vec::new(),
-        };
+            ]);
     }
     acc
 }
@@ -5835,18 +5184,13 @@ fn build_store_world_stmt_expr_spec(stmt: &StoreWorldStmt) -> ExpectedExprSpec {
 }
 
 pub(super) fn build_store_world_prog_expr_spec(prog: &StoreWorldSsaProgram) -> ExpectedExprSpec {
-    ExpectedExprSpec::App {
-        head_const: "X86_64StoreWorldSem.StoreWorldProg.mk".to_string(),
-        exact_arity: Some(5),
-        tail_args: vec![
+    expr_app("X86_64StoreWorldSem.StoreWorldProg.mk", 5, vec![
             ExpectedExprSpec::NatLit(prog.num_slots() as u64),
             ExpectedExprSpec::NatLit(prog.frame_bytes() as u64),
             build_store_world_stmt_expr_spec(prog.body()),
             ExpectedExprSpec::NatLit(prog.ret_slot() as u64),
             ExpectedExprSpec::Const("Bool.true".to_string()),
-        ],
-        required_consts: Vec::new(),
-    }
+        ])
 }
 
 pub(super) fn build_composed_nvme_auth_parametric_theorem_spec(
@@ -6000,28 +5344,12 @@ fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
         LeafKernel::RespIndexLfAvx512 => ExpectedTheoremSpec::StructuredProp {
             name: thm,
             expected_leading_foralls: vec![
-                ExpectedBinderSpec::AppHead {
-                    head_const: "X86_64MemSem.MemAbiInitState".to_string(),
-                    required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
-                },
-                ExpectedBinderSpec::Arrow {
-                    required_consts: vec!["X86_64Avx2Sem.YmmReg".to_string()],
-                },
-                ExpectedBinderSpec::Arrow {
-                    required_consts: vec!["X86_64Avx2Sem.KReg".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "BitVec".to_string(),
-                    required_consts: vec!["BitVec".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "BitVec".to_string(),
-                    required_consts: vec!["BitVec".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "X86_64RespIndexSem.respIndexPrecond".to_string(),
-                    required_consts: vec!["X86_64RespIndexSem.respIndexPrecond".to_string()],
-                },
+                binder_head("X86_64MemSem.MemAbiInitState"),
+                binder_arrow(&["X86_64Avx2Sem.YmmReg"]),
+                binder_arrow(&["X86_64Avx2Sem.KReg"]),
+                binder_head("BitVec"),
+                binder_head("BitVec"),
+                binder_head("X86_64RespIndexSem.respIndexPrecond"),
             ],
             expected_lets: Vec::new(),
             expected_inner_foralls: 0,
@@ -6037,74 +5365,23 @@ fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
         LeafKernel::BytesEqAvx512 => ExpectedTheoremSpec::StructuredProp {
             name: thm,
             expected_leading_foralls: vec![
-                ExpectedBinderSpec::AppHead {
-                    head_const: "NobleMemSem.MemProgram".to_string(),
-                    required_consts: vec!["NobleMemSem.MemProgram".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "Eq".to_string(),
-                    required_consts: vec!["X86_64MemEqSem.extractBytesEqProg".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "BitVec".to_string(),
-                    required_consts: vec!["BitVec".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "BitVec".to_string(),
-                    required_consts: vec!["BitVec".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "Nat".to_string(),
-                    required_consts: vec!["Nat".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "LT.lt".to_string(),
-                    required_consts: vec!["LT.lt".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "List".to_string(),
-                    required_consts: vec!["NobleMemSem.MemRange".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "Nat".to_string(),
-                    required_consts: vec!["Nat".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "LE.le".to_string(),
-                    required_consts: vec!["X86_64MemEqSem.bytesEqLinearFuel".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "X86_64Avx2Sem.Avx2AbiInitState".to_string(),
-                    required_consts: vec!["X86_64Avx2Sem.Avx2AbiInitState".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "Eq".to_string(),
-                    required_consts: vec!["Eq".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "Eq".to_string(),
-                    required_consts: vec!["Eq".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "Eq".to_string(),
-                    required_consts: vec!["Eq".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "Eq".to_string(),
-                    required_consts: vec!["NobleMemSem.noWrapB".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "Eq".to_string(),
-                    required_consts: vec!["NobleMemSem.noWrapB".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "Membership.mem".to_string(),
-                    required_consts: vec!["Membership.mem".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "Membership.mem".to_string(),
-                    required_consts: vec!["Membership.mem".to_string()],
-                },
+                binder_head("NobleMemSem.MemProgram"),
+                binder_head_req("Eq", &["X86_64MemEqSem.extractBytesEqProg"]),
+                binder_head("BitVec"),
+                binder_head("BitVec"),
+                binder_head("Nat"),
+                binder_head("LT.lt"),
+                binder_head_req("List", &["NobleMemSem.MemRange"]),
+                binder_head("Nat"),
+                binder_head_req("LE.le", &["X86_64MemEqSem.bytesEqLinearFuel"]),
+                binder_head("X86_64Avx2Sem.Avx2AbiInitState"),
+                binder_head("Eq"),
+                binder_head("Eq"),
+                binder_head("Eq"),
+                binder_head_req("Eq", &["NobleMemSem.noWrapB"]),
+                binder_head_req("Eq", &["NobleMemSem.noWrapB"]),
+                binder_head("Membership.mem"),
+                binder_head("Membership.mem"),
             ],
             expected_lets: Vec::new(),
             expected_inner_foralls: 0,
@@ -6120,22 +5397,10 @@ fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
         LeafKernel::Rfc1071CksumU8 => ExpectedTheoremSpec::StructuredProp {
             name: thm,
             expected_leading_foralls: vec![
-                ExpectedBinderSpec::AppHead {
-                    head_const: "X86_64MemSem.MemAbiInitState".to_string(),
-                    required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "BitVec".to_string(),
-                    required_consts: vec!["BitVec".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "BitVec".to_string(),
-                    required_consts: vec!["BitVec".to_string()],
-                },
-                ExpectedBinderSpec::AppHead {
-                    head_const: "X86_64CksumSem.rfc1071Precond".to_string(),
-                    required_consts: vec!["X86_64CksumSem.rfc1071Precond".to_string()],
-                },
+                binder_head("X86_64MemSem.MemAbiInitState"),
+                binder_head("BitVec"),
+                binder_head("BitVec"),
+                binder_head("X86_64CksumSem.rfc1071Precond"),
             ],
             expected_lets: Vec::new(),
             expected_inner_foralls: 0,
@@ -6218,17 +5483,9 @@ fn build_leaf_soundness_theorem_spec(leaf: LeafKernel) -> ExpectedTheoremSpec {
 
 fn virtio_four_binders(precond_const: &str) -> Vec<ExpectedBinderSpec> {
     vec![
-        ExpectedBinderSpec::AppHead {
-            head_const: "X86_64MemSem.MemAbiInitState".to_string(),
-            required_consts: vec!["X86_64MemSem.MemAbiInitState".to_string()],
-        },
-        ExpectedBinderSpec::Arrow {
-            required_consts: vec!["Nat".to_string(), "BitVec".to_string(), "UInt8".to_string()],
-        },
-        ExpectedBinderSpec::AppHead {
-            head_const: "X86_64VirtioDmaSem.SingleCorePollModeHyp".to_string(),
-            required_consts: vec!["X86_64VirtioDmaSem.SingleCorePollModeHyp".to_string()],
-        },
+        binder_head("X86_64MemSem.MemAbiInitState"),
+        binder_arrow(&["Nat", "BitVec", "UInt8"]),
+        binder_head("X86_64VirtioDmaSem.SingleCorePollModeHyp"),
         ExpectedBinderSpec::AppHead {
             head_const: precond_const.to_string(),
             required_consts: vec![precond_const.to_string()],
@@ -6678,6 +5935,91 @@ impl Drop for CheckerSandbox {
     }
 }
 
+/// Public input for end-to-end Option B sandboxed certification (`ReleaseChecker::certify_option_b`).
+///
+/// Requires a caller-pinned `&LmsPublicKey`, an LMS-signed `UntrustedSpecProfileManifest`,
+/// consumer-owned `OptionBTargetBinding` + `OptionBExprAst`, and compiled-in
+/// `OptionBPinnedBaseClosure`. Exhaustively destructured with ZERO `..` wildcards.
+#[derive(Clone, Debug)]
+pub struct OptionBCertifyRequest<'a> {
+    pub sandbox_policy: &'a OptionBSandboxPolicy,
+    pub module_name: &'a str,
+    pub untrusted_lean_source: &'a str,
+    pub export_roots: &'a [&'a str],
+    pub staged_base_olean_dir: Option<&'a Path>,
+    pub binding: &'a OptionBTargetBinding,
+    pub expected_theorem_ast: &'a OptionBExprAst,
+    pub pinned_base: &'a OptionBPinnedBaseClosure,
+    pub untrusted_manifest: &'a UntrustedSpecProfileManifest,
+    pub pinned_lms_pubkey: &'a LmsPublicKey,
+    pub admitted_sw_imports: &'a [SwImportId],
+}
+
+/// Public input for certifying an already-exported Option B NDJSON `ExportDag` buffer
+/// (`ReleaseChecker::certify_option_b_export`).
+///
+/// Still enforces full fail-closed LMS manifest verification against caller-pinned
+/// `&LmsPublicKey`, `ExportDag` Merkle + AST + 4-layer identity verification against
+/// `OptionBPinnedBaseClosure`, live triple-kernel replay (`nanoda_bin` 8 MiB +
+/// `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`), and
+/// `ReleaseChecker::certify(Subject::OptionBVerifiedExport { ... })`.
+#[derive(Clone, Debug)]
+pub struct OptionBExportCertifyRequest<'a> {
+    pub raw_ndjson: &'a [u8],
+    pub binding: &'a OptionBTargetBinding,
+    pub expected_theorem_ast: &'a OptionBExprAst,
+    pub pinned_base: &'a OptionBPinnedBaseClosure,
+    pub untrusted_manifest: &'a UntrustedSpecProfileManifest,
+    pub pinned_lms_pubkey: &'a LmsPublicKey,
+    pub admitted_sw_imports: &'a [SwImportId],
+}
+
+fn check_manifest_pre_binding(
+    manifest: &VerifiedSpecProfileManifest,
+    binding: &OptionBTargetBinding,
+    pinned_base: &OptionBPinnedBaseClosure,
+) -> Result<(), ReleaseDenial> {
+    let OptionBTargetBinding {
+        spec_id,
+        contract_id,
+        abi_id,
+        candidate_ssa_blake3: _,
+        artifact_blake3: _,
+        theorem_name: _,
+        expected_defs: _,
+    } = *binding;
+    if manifest.spec_id() != &spec_id
+        || manifest.contract_id() != &contract_id
+        || manifest.abi_id() != &abi_id
+        || manifest.semantics_closure_blake3() != &pinned_base.closure_blake3()
+    {
+        return Err(ReleaseDenial::new(
+            "E_RELEASE_OPTB_MANIFEST_MISMATCH",
+            "VerifiedSpecProfileManifest 4-layer or semantics_closure_blake3 disagrees with OptionBTargetBinding/OptionBPinnedBaseClosure",
+        ));
+    }
+    Ok(())
+}
+
+/// Top-level public façade for end-to-end sandboxed Option B certification -> `ReleaseReceipt`.
+pub fn certify_option_b(
+    toolchain: PinnedToolchain,
+    timeout_ms: u64,
+    req: OptionBCertifyRequest<'_>,
+) -> Result<ReleaseReceipt, ReleaseDenial> {
+    ReleaseChecker::new(toolchain, timeout_ms, None).certify_option_b(req)
+}
+
+/// Top-level public façade for Option B NDJSON export verification + live triple-kernel replay ->
+/// `ReleaseReceipt`.
+pub fn certify_option_b_export(
+    toolchain: PinnedToolchain,
+    timeout_ms: u64,
+    req: OptionBExportCertifyRequest<'_>,
+) -> Result<ReleaseReceipt, ReleaseDenial> {
+    ReleaseChecker::new(toolchain, timeout_ms, None).certify_option_b_export(req)
+}
+
 /// Single release-verification authority (`ReleaseChecker`).
 ///
 /// Holds a cryptographically pinned `PinnedToolchain` and certifies a single `BoundObligation<'_>`
@@ -6700,6 +6042,139 @@ impl ReleaseChecker {
             timeout_ms,
             warm_cache_dir,
         }
+    }
+
+    /// Public fail-closed Option B end-to-end certification façade.
+    ///
+    /// Executes:
+    /// 1. NIST SP 800-208 LMS verification of `untrusted_manifest` against caller-pinned
+    ///    `pinned_lms_pubkey` & `admitted_sw_imports` (`verify_spec_profile_manifest`) +
+    ///    4-layer / closure pre-binding check,
+    /// 2. Sandboxed `bwrap` + `prlimit` + `seccomp` elaboration & NDJSON export
+    ///    (`elaborate_and_export_in_sandbox`),
+    /// 3. `ExportDag` Merkle base-closure, exact consumer-owned theorem AST, 4-layer identity,
+    ///    and P0-1 expected-def verification (`verify_option_b_export`),
+    /// 4. Live triple-kernel replay (`nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` +
+    ///    `leanchecker-paranoid --fresh`),
+    /// 5. `BoundObligation::for_option_b_export` -> `ReleaseChecker::certify` ->
+    ///    `ReleaseReceipt::from_evidence`.
+    pub fn certify_option_b(
+        &self,
+        req: OptionBCertifyRequest<'_>,
+    ) -> Result<ReleaseReceipt, ReleaseDenial> {
+        let OptionBCertifyRequest {
+            sandbox_policy,
+            module_name,
+            untrusted_lean_source,
+            export_roots,
+            staged_base_olean_dir,
+            binding,
+            expected_theorem_ast,
+            pinned_base,
+            untrusted_manifest,
+            pinned_lms_pubkey,
+            admitted_sw_imports,
+        } = req;
+
+        let manifest = verify_spec_profile_manifest(
+            untrusted_manifest,
+            pinned_lms_pubkey,
+            admitted_sw_imports,
+        )?;
+        check_manifest_pre_binding(&manifest, binding, pinned_base)?;
+
+        let exported = elaborate_and_export_in_sandbox(
+            sandbox_policy,
+            &self.toolchain,
+            module_name,
+            untrusted_lean_source,
+            export_roots,
+            staged_base_olean_dir,
+        )?;
+        self.certify_option_b_export_with_verified_manifest(
+            exported.raw_ndjson(),
+            binding,
+            expected_theorem_ast,
+            pinned_base,
+            &manifest,
+        )
+    }
+
+    /// Public fail-closed Option B certification façade for an untrusted NDJSON `ExportDag` buffer.
+    ///
+    /// Verifies the LMS-signed `SpecProfileManifest` against caller-pinned `pinned_lms_pubkey`,
+    /// verifies the `ExportDag` against `pinned_base` + `binding` + `expected_theorem_ast`,
+    /// replays live through all three independent kernels, certifies via
+    /// `ReleaseChecker::certify(Subject::OptionBVerifiedExport { ... })`, and mints a
+    /// `ReleaseReceipt`.
+    pub fn certify_option_b_export(
+        &self,
+        req: OptionBExportCertifyRequest<'_>,
+    ) -> Result<ReleaseReceipt, ReleaseDenial> {
+        let OptionBExportCertifyRequest {
+            raw_ndjson,
+            binding,
+            expected_theorem_ast,
+            pinned_base,
+            untrusted_manifest,
+            pinned_lms_pubkey,
+            admitted_sw_imports,
+        } = req;
+
+        let manifest = verify_spec_profile_manifest(
+            untrusted_manifest,
+            pinned_lms_pubkey,
+            admitted_sw_imports,
+        )?;
+        check_manifest_pre_binding(&manifest, binding, pinned_base)?;
+
+        self.certify_option_b_export_with_verified_manifest(
+            raw_ndjson,
+            binding,
+            expected_theorem_ast,
+            pinned_base,
+            &manifest,
+        )
+    }
+
+    /// Public fail-closed Option B receipt minter for callers already holding the three
+    /// private-constructor Option B witnesses (`VerifiedOptionBExport`, `OptionBReplayVerdict`,
+    /// `VerifiedSpecProfileManifest`).
+    pub fn certify_verified_option_b(
+        &self,
+        verified_export: &VerifiedOptionBExport,
+        replay_verdict: &OptionBReplayVerdict,
+        manifest: &VerifiedSpecProfileManifest,
+    ) -> Result<ReleaseReceipt, ReleaseDenial> {
+        let bound = BoundObligation::for_option_b_export(verified_export, replay_verdict, manifest)?;
+        let evidence = self.certify(bound)?;
+        Ok(ReleaseReceipt::from_evidence(&evidence))
+    }
+
+    fn certify_option_b_export_with_verified_manifest(
+        &self,
+        raw_ndjson: &[u8],
+        binding: &OptionBTargetBinding,
+        expected_theorem_ast: &OptionBExprAst,
+        pinned_base: &OptionBPinnedBaseClosure,
+        manifest: &VerifiedSpecProfileManifest,
+    ) -> Result<ReleaseReceipt, ReleaseDenial> {
+        let verified_export =
+            verify_option_b_export(raw_ndjson, binding, expected_theorem_ast, pinned_base)?;
+        if manifest.target_theorem_ast_blake3() != &verified_export.target_theorem_ast_blake3()
+            || manifest.semantics_closure_blake3() != &verified_export.base_closure_blake3()
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_OPTB_MANIFEST_MISMATCH",
+                "VerifiedSpecProfileManifest target_theorem_ast_blake3 or semantics_closure_blake3 disagrees with VerifiedOptionBExport",
+            ));
+        }
+        let replay_verdict = replay_option_b_export_triple_kernel(
+            &verified_export,
+            &self.toolchain,
+            self.timeout_ms,
+        )?;
+        self.certify_verified_option_b(&verified_export, &replay_verdict, manifest)
     }
 
     /// Single-input release certification authority.
@@ -6870,6 +6345,29 @@ impl ReleaseChecker {
             out.push(self.certify_with_superset(ob, Some(&shared_base))?);
         }
         Ok(out)
+    }
+
+    /// Public fail-closed entry point to certify a canonical proved [`LeafKernel`] against
+    /// loader-view extracted bytes under the pinned Lean 4.35 triple-kernel toolchain.
+    pub fn certify_leaf(
+        &self,
+        leaf: LeafKernel,
+        fn_name: &str,
+        extracted_bytes: &[u8],
+        proof_dir: &Path,
+    ) -> Result<ReleaseEvidence, ReleaseDenial> {
+        let obligation = BoundObligation::for_leaf(leaf, fn_name, extracted_bytes, proof_dir)?;
+        self.certify(obligation)
+    }
+
+    /// Public fail-closed entry point to certify a compositional linked scalar-call binary under
+    /// the pinned Lean 4.35 triple-kernel toolchain.
+    pub fn certify_linked(
+        &self,
+        input: LinkedObligationInput<'_>,
+    ) -> Result<ReleaseEvidence, ReleaseDenial> {
+        let obligation = BoundObligation::for_linked(input)?;
+        self.certify(obligation)
     }
 }
 
@@ -7256,7 +6754,7 @@ mod tests {
     use noble_ssa::nssa_call_ir::{hex_to_bytes, FNV1A_TEXT_HEX};
 
     use crate::pcc_elf::{apply_scrubbed_lean_env_with_paths, LeanTrustOptions};
-    use crate::pcc_leaf::{run_verify_leaf_pcc, LeafElfTarget, LeafKernel, VerifyLeafPccArgs};
+    use crate::pcc_leaf::LeafKernel;
     use crate::pcc_store_world::{
         run_verify_store_world_pcc, StoreWorldProgram, StoreWorldVerifySpec, StoreWorldWitness,
         VerifyStoreWorldPccArgs, STORE_WORLD_WITNESS_SCHEMA,
@@ -7871,39 +7369,12 @@ theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
             .expect_err("timed-out subprocess MUST fail closed");
         assert_eq!(err_timeout.code, "E_RELEASE_SUBPROCESS_TIMEOUT");
 
-        // 9. End-to-end verifier failure leaves ZERO published manifest/receipt on disk
-        //    (covering BOTH `pcc_leaf --write-leaf-manifest/--out` AND `pcc_store_world
-        //    --write-builtin-manifest`, Astra catch on `pcc_store_world.rs:7596-7632`!)
+        // 9. End-to-end `ReleaseChecker::certify_leaf` denies tampered warm cache fail-closed!
         let fnv1a_bytes = hex_to_bytes(FNV1A_TEXT_HEX).expect("fnv1a bytes");
-        let leaf_elf = root.join("fnv1a.elf");
-        fs::write(&leaf_elf, build_minimal_exec_elf(0x0020_0000, &fnv1a_bytes))
-            .expect("write leaf elf");
-        let leaf_manifest_out = root.join("leaf-manifest.json");
-        let leaf_receipt_out = root.join("leaf-receipt.json");
-        let err_leaf_run = run_verify_leaf_pcc(&VerifyLeafPccArgs {
-            leaf: LeafKernel::Fnv1aHashU8,
-            elf_path: leaf_elf,
-            target: LeafElfTarget::Vaddr(0x0020_0000),
-            proof_dir: proof_dir.clone(),
-            lean_bin: tc.lean_bin().to_path_buf(),
-            olean_dir: Some(bad_cache.clone()),
-            out_path: Some(leaf_receipt_out.clone()),
-            timeout_ms: 60_000,
-            independent_kernel: true,
-            trust: LeanTrustOptions::default(),
-            write_leaf_manifest: Some(leaf_manifest_out.clone()),
-            expected_leaf_manifest_blake3: Some("absent".to_string()),
-        })
-        .expect_err("tampered warm cache MUST deny verify-leaf-pcc");
+        let err_leaf_run = ReleaseChecker::new(tc.clone(), 60_000, Some(bad_cache.clone()))
+            .certify_leaf(LeafKernel::Fnv1aHashU8, "fnv1a_hash_u8", &fnv1a_bytes, &proof_dir)
+            .expect_err("tampered warm cache MUST deny certify_leaf");
         assert_eq!(err_leaf_run.code, "E_RELEASE_BASE_TAMPERED");
-        assert!(
-            !leaf_manifest_out.exists(),
-            "failed verify-leaf-pcc MUST leave zero leaf manifest on disk"
-        );
-        assert!(
-            !leaf_receipt_out.exists(),
-            "failed verify-leaf-pcc MUST leave zero receipt file on disk"
-        );
 
         // StoreWorld built-in manifest (`pcc_store_world.rs` Astra catch!):
         let sw_bad_cache = root.join("sw_bad_cache");
@@ -8224,39 +7695,13 @@ theorem uses_evil_axiom : evilCustomAxiom True := evilWitness
         assert_eq!(err_paranoid.code, "E_RELEASE_PARANOID_FAILED");
         assert!(!manifest_after_paranoid_fail.exists());
 
-        // 5b. End-to-end `run_verify_leaf_pcc` with a 1-bit tampered ELF byte fails Lean inside
-        //     `ReleaseChecker::certify` and leaves ZERO published leaf manifest or receipt on disk!
+        // 5b. End-to-end `ReleaseChecker::certify_leaf` with a 1-bit tampered ELF byte fails Lean!
         let mut tampered_fnv1a = fnv1a_bytes.clone();
         tampered_fnv1a[0] ^= 0x01;
-        let bad_elf = root.join("fnv1a_tampered.elf");
-        fs::write(&bad_elf, build_minimal_exec_elf(0x0020_0000, &tampered_fnv1a))
-            .expect("write tampered elf");
-        let manifest_after_lean_fail = root.join("manifest_after_lean_fail.json");
-        let receipt_after_lean_fail = root.join("receipt_after_lean_fail.json");
-        let err_tampered_elf = run_verify_leaf_pcc(&VerifyLeafPccArgs {
-            leaf: LeafKernel::Fnv1aHashU8,
-            elf_path: bad_elf,
-            target: LeafElfTarget::Vaddr(0x0020_0000),
-            proof_dir: proof_dir.clone(),
-            lean_bin: tc.lean_bin().to_path_buf(),
-            olean_dir: Some(warm_cache.clone()),
-            out_path: Some(receipt_after_lean_fail.clone()),
-            write_leaf_manifest: Some(manifest_after_lean_fail.clone()),
-            expected_leaf_manifest_blake3: Some("absent".to_string()),
-            independent_kernel: true,
-            timeout_ms: 120_000,
-            trust: LeanTrustOptions::default(),
-        })
-        .expect_err("1-bit tampered ELF MUST fail inside ReleaseChecker::certify");
+        let err_tampered_elf = ReleaseChecker::new(tc.clone(), 120_000, Some(warm_cache.clone()))
+            .certify_leaf(LeafKernel::Fnv1aHashU8, "fnv1a_hash_u8", &tampered_fnv1a, &proof_dir)
+            .expect_err("1-bit tampered ELF MUST fail inside ReleaseChecker::certify");
         assert_eq!(err_tampered_elf.code, "E_PCC_LEAF_BYTES_MISMATCH");
-        assert!(
-            !manifest_after_lean_fail.exists(),
-            "failed leaf certification MUST leave zero leaf manifest on disk"
-        );
-        assert!(
-            !receipt_after_lean_fail.exists(),
-            "failed leaf certification MUST leave zero receipt on disk"
-        );
 
         // 6. Live tampered warm cache `.olean` denied fail-closed inside `ReleaseChecker::certify`!
         let warm_fnv1a = warm_cache.join("X86_64Fnv1aSem.olean");

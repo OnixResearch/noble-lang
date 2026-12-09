@@ -8,11 +8,16 @@ use std::path::PathBuf;
 use noble_ssa::ir::X86_64_TRIPLE;
 
 use noble_pcc::cli::{
-    cli_arg_val, cli_arg_val_checked, cli_has_flag, parse_lean_trust_options,
-    parse_opt_u32_checked, parse_opt_u64_checked, parse_opt_usize_checked,
+    cli_arg_val, cli_arg_val_checked, cli_arg_vals, cli_has_flag, parse_lean_trust_options, parse_opt_u64_checked,
 };
-use noble_pcc::pcc_leaf::parse_expected_manifest_pin;
-use noble_pcc::pcc_elf::{PccElfError, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR};
+use crate::pcc_report::{
+    run_check_coverage_gate_with_options, run_coverage_report, CoverageGateOptions,
+    CoverageReportArgs, StoreWorldCoveragePolicy,
+};
+use crate::pcc_leaf::parse_expected_manifest_pin;
+use noble_pcc::pcc_elf::{
+    PccElfError, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR,
+};
 
 use crate::pcc_elf_btv::{
     run_prove_elf_btv, run_verify_elf_pcc, ProveElfBtvArgs, VerifyElfPccArgs,
@@ -350,6 +355,84 @@ pub fn run_register_refinement_cli(rest: &[String]) {
 ///
 /// Returns `true` if `args[1]` matched a PCC subcommand (and was executed), or `false` if
 /// `args[1]` is not a `noble-pcc` subcommand.
+/// Strictly parse `verify-leaf-pcc` arguments.
+pub fn parse_verify_leaf_pcc_args(
+    rest: &[String],
+) -> Result<crate::pcc_leaf::VerifyLeafPccArgs, PccElfError> {
+    let leaf = crate::pcc_leaf::LeafKernel::parse_cli(
+        &cli_arg_val_checked(rest, "--leaf")?.ok_or_else(|| {
+            PccElfError::new(
+                "E_USAGE",
+                "verify-leaf-pcc requires --leaf <...> --elf <PATH> (--vaddr <HEX_OR_DEC> | --symbol <SYM>)",
+            )
+        })?,
+    )?;
+    let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf")?.ok_or_else(|| {
+        PccElfError::new("E_USAGE", "verify-leaf-pcc requires --elf <PATH>")
+    })?);
+    let vaddr_arg = cli_arg_val_checked(rest, "--vaddr")?;
+    let sym_arg = cli_arg_val_checked(rest, "--symbol")?;
+    let target = match (vaddr_arg, sym_arg) {
+        (Some(raw_v), None) => {
+            crate::pcc_leaf::LeafElfTarget::Vaddr(crate::pcc_leaf::parse_vaddr_dec_or_hex(&raw_v)?)
+        }
+        (None, Some(sym)) => crate::pcc_leaf::LeafElfTarget::Symbol(sym),
+        (Some(_), Some(_)) => {
+            return Err(PccElfError::new(
+                "E_USAGE",
+                "verify-leaf-pcc accepts either --vaddr or --symbol, not both",
+            ));
+        }
+        (None, None) => {
+            return Err(PccElfError::new(
+                "E_USAGE",
+                "verify-leaf-pcc requires either --vaddr <HEX_OR_DEC> or --symbol <SYM>",
+            ));
+        }
+    };
+    let proof_dir = PathBuf::from(
+        cli_arg_val_checked(rest, "--proof-dir")?.unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string()),
+    );
+    let lean_bin = PathBuf::from(
+        cli_arg_val_checked(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string()),
+    );
+    let olean_dir = cli_arg_val_checked(rest, "--olean-dir")?.map(PathBuf::from);
+    let out_path = cli_arg_val_checked(rest, "--out")?.map(PathBuf::from);
+    let write_leaf_manifest =
+        cli_arg_val_checked(rest, "--write-leaf-manifest")?.map(PathBuf::from);
+    let expected_leaf_manifest_blake3 =
+        cli_arg_val_checked(rest, "--expected-leaf-manifest-blake3")?;
+    let _ = crate::pcc_leaf::validate_leaf_manifest_write_gate(
+        write_leaf_manifest.as_deref(),
+        expected_leaf_manifest_blake3.as_deref(),
+    )?;
+    let independent_kernel = cli_has_flag(rest, "--independent-kernel");
+    let timeout_ms = match cli_arg_val_checked(rest, "--timeout-ms")? {
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            PccElfError::new(
+                "E_USAGE",
+                format!("verify-leaf-pcc --timeout-ms requires an unsigned integer, got `{raw}`"),
+            )
+        })?,
+        None => crate::pcc_leaf::DEFAULT_LEAF_LEAN_TIMEOUT_MS,
+    };
+    let trust = parse_lean_trust_options(rest)?;
+    Ok(crate::pcc_leaf::VerifyLeafPccArgs {
+        leaf,
+        elf_path,
+        target,
+        proof_dir,
+        lean_bin,
+        olean_dir,
+        out_path,
+        write_leaf_manifest,
+        expected_leaf_manifest_blake3,
+        independent_kernel,
+        timeout_ms,
+        trust,
+    })
+}
+
 /// Strictly parse `verify-elf-pcc` arguments, including `--cold-verify` / `--no-olean-cache`
 /// (R16 P2 hygiene so scalar verification supports clean cold builds from pinned `src_snapshot/`).
 pub fn parse_verify_elf_pcc_args(rest: &[String]) -> Result<VerifyElfPccArgs, PccElfError> {
@@ -494,6 +577,85 @@ pub fn parse_verify_mem_pcc_args(rest: &[String]) -> Result<VerifyMemPccArgs, Pc
         cold_verify,
         independent_kernel,
         trust,
+    })
+}
+
+
+fn legacy_req_cli_arg(rest: &[String], flag: &str, usage: &str) -> Result<String, PccElfError> {
+    cli_arg_val_checked(rest, flag)?.ok_or_else(|| PccElfError::new("E_USAGE", usage))
+}
+
+fn parse_paired_store_pin(
+    rest: &[String],
+    path_flag: &str,
+    hash_flag: &str,
+) -> Result<(Option<PathBuf>, Option<String>), PccElfError> {
+    let path = cli_arg_val_checked(rest, path_flag)?.map(PathBuf::from);
+    let hash = cli_arg_val_checked(rest, hash_flag)?;
+    if path.is_some() != hash.is_some() {
+        return Err(PccElfError::new(
+            "E_PCC_REPORT_UNPINNED_STORE",
+            format!("coverage-report requires {path_flag} and {hash_flag} to be supplied together"),
+        ));
+    }
+    Ok((path, hash))
+}
+
+
+/// Parse `noble-pcc coverage-report` CLI flags into a validated `CoverageReportArgs`.
+pub fn parse_coverage_report_args(rest: &[String]) -> Result<CoverageReportArgs, PccElfError> {
+    let elf_path = PathBuf::from(legacy_req_cli_arg(
+        rest,
+        "--elf",
+        "coverage-report requires --elf <PATH.elf> [--receipt <RECEIPT.json>]... [--out <REPORT.json>] [--require-independent-kernel] [--require-extraction-policy <strict-match-elf|static-pvh|dynamic-symbol>] [--callee-store <PATH> --expected-callee-store-blake3 <64-HEX>] [--store-world-callee-store <PATH> --expected-store-world-callee-store-blake3 <64-HEX>] [--builtin-sw-manifest <PATH> --expected-builtin-sw-manifest-blake3 <64-HEX>] [--mem-manifest <PATH> --expected-mem-manifest-blake3 <64-HEX>] [--scalar-manifest <PATH> --expected-scalar-manifest-blake3 <64-HEX>] [--leaf-manifest <PATH> --expected-leaf-manifest-blake3 <64-HEX>]",
+    )?);
+    let receipt_paths = cli_arg_vals(rest, "--receipt")
+        .map(|v| v.into_iter().map(PathBuf::from).collect())
+        .map_err(|msg| PccElfError::new("E_USAGE", msg))?;
+    let out_path = cli_arg_val_checked(rest, "--out")?.map(PathBuf::from);
+    let require_independent_kernel = cli_has_flag(rest, "--require-independent-kernel");
+    let extraction_policy = match cli_arg_val_checked(rest, "--require-extraction-policy")? {
+        Some(raw) => StoreWorldCoveragePolicy::parse_cli(&raw)?,
+        None => StoreWorldCoveragePolicy::StrictMatchElf,
+    };
+    let (callee_store, expected_callee_store_blake3) =
+        parse_paired_store_pin(rest, "--callee-store", "--expected-callee-store-blake3")?;
+    let (store_world_callee_store, expected_store_world_callee_store_blake3) =
+        parse_paired_store_pin(
+            rest,
+            "--store-world-callee-store",
+            "--expected-store-world-callee-store-blake3",
+        )?;
+    let (builtin_sw_manifest, expected_builtin_sw_manifest_blake3) = parse_paired_store_pin(
+        rest,
+        "--builtin-sw-manifest",
+        "--expected-builtin-sw-manifest-blake3",
+    )?;
+    let (mem_manifest, expected_mem_manifest_blake3) =
+        parse_paired_store_pin(rest, "--mem-manifest", "--expected-mem-manifest-blake3")?;
+    let (scalar_manifest, expected_scalar_manifest_blake3) =
+        parse_paired_store_pin(rest, "--scalar-manifest", "--expected-scalar-manifest-blake3")?;
+    let (leaf_manifest, expected_leaf_manifest_blake3) =
+        parse_paired_store_pin(rest, "--leaf-manifest", "--expected-leaf-manifest-blake3")?;
+
+    Ok(CoverageReportArgs {
+        elf_path,
+        receipt_paths,
+        out_path,
+        require_independent_kernel,
+        extraction_policy,
+        callee_store,
+        expected_callee_store_blake3,
+        store_world_callee_store,
+        expected_store_world_callee_store_blake3,
+        builtin_sw_manifest,
+        expected_builtin_sw_manifest_blake3,
+        mem_manifest,
+        expected_mem_manifest_blake3,
+        scalar_manifest,
+        expected_scalar_manifest_blake3,
+        leaf_manifest,
+        expected_leaf_manifest_blake3,
     })
 }
 
@@ -749,6 +911,130 @@ pub fn try_dispatch_legacy_pcc_cli(args: &[String]) -> bool {
             }
             true
         }
+        "list-contracts" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&crate::pcc_linked::list_contracts_json())
+                    .unwrap_or_default()
+            );
+            true
+        }
+        "verify-linked-pcc" => {
+            let ssa_path = match (
+                cli_arg_val_checked(rest, "--ssa").unwrap_or_else(|err| {
+                    println!("{}", serde_json::json!({"status":"error","verified":false,"error_code":err.code,"error":err.message}));
+                    std::process::exit(2);
+                }),
+                cli_arg_val_checked(rest, "--nssa").unwrap_or_else(|err| {
+                    println!("{}", serde_json::json!({"status":"error","verified":false,"error_code":err.code,"error":err.message}));
+                    std::process::exit(2);
+                }),
+            ) {
+                (Some(_), Some(_)) => {
+                    println!("{}", serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-linked-pcc: --ssa and --nssa are mutually exclusive"}));
+                    std::process::exit(2);
+                }
+                (Some(p), None) | (None, Some(p)) => PathBuf::from(p),
+                (None, None) => {
+                    println!("{}", serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-linked-pcc requires --ssa <FILE.nssa> --elf <LINKED.so> --witness <WITNESS.json>"}));
+                    std::process::exit(2);
+                }
+            };
+            let elf_path = PathBuf::from(cli_arg_val_checked(rest, "--elf").ok().flatten().unwrap_or_else(|| {
+                println!("{}", serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-linked-pcc requires --elf <LINKED.so>"}));
+                std::process::exit(2);
+            }));
+            let witness_path = PathBuf::from(cli_arg_val_checked(rest, "--witness").ok().flatten().unwrap_or_else(|| {
+                println!("{}", serde_json::json!({"status":"error","verified":false,"error_code":"E_USAGE","error":"verify-linked-pcc requires --witness <WITNESS.json>"}));
+                std::process::exit(2);
+            }));
+            let target_profile = match cli_arg_val_checked(rest, "--target-profile").ok().flatten() {
+                Some(s) => noble_ssa::nssa_call_ir::TargetIsaProfile::parse_cli(&s).unwrap_or_else(|err| {
+                    println!("{}", serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message}));
+                    std::process::exit(2);
+                }),
+                None => noble_ssa::nssa_call_ir::TargetIsaProfile::X86_64Avx512,
+            };
+            let timeout_ms = match cli_arg_val_checked(rest, "--timeout-ms").ok().flatten() {
+                Some(raw) => raw.parse::<u64>().unwrap_or(crate::pcc_linked::DEFAULT_LINKED_LEAN_TIMEOUT_MS),
+                None => crate::pcc_linked::DEFAULT_LINKED_LEAN_TIMEOUT_MS,
+            };
+            let trust = parse_lean_trust_options(rest).unwrap_or_else(|err| {
+                println!("{}", serde_json::json!({"status":"error","verified":false,"error_code":err.code,"error":err.message}));
+                std::process::exit(2);
+            });
+            let largs = crate::pcc_linked::VerifyLinkedPccArgs {
+                ssa_path,
+                elf_path,
+                witness_path,
+                elf_symbol: cli_arg_val_checked(rest, "--elf-symbol").ok().flatten(),
+                proof_dir: PathBuf::from(cli_arg_val_checked(rest, "--proof-dir").ok().flatten().unwrap_or_else(|| DEFAULT_PROOF_DIR.to_string())),
+                lean_bin: PathBuf::from(cli_arg_val_checked(rest, "--lean-bin").ok().flatten().unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string())),
+                olean_dir: cli_arg_val_checked(rest, "--olean-dir").ok().flatten().map(PathBuf::from),
+                callee_store: cli_arg_val_checked(rest, "--callee-store").ok().flatten().map(PathBuf::from),
+                expected_callee_store_blake3: cli_arg_val_checked(rest, "--expected-callee-store-blake3").ok().flatten(),
+                require_pinned_store: cli_has_flag(rest, "--require-pinned-store"),
+                allow_unpinned_callee_store: cli_has_flag(rest, "--allow-unpinned-callee-store"),
+                register_store: cli_arg_val_checked(rest, "--register-store").ok().flatten().map(PathBuf::from),
+                expected_dest_store_blake3: cli_arg_val_checked(rest, "--expected-dest-store-blake3").ok().flatten(),
+                independent_kernel: cli_has_flag(rest, "--independent-kernel"),
+                timeout_ms,
+                trust,
+            };
+            match crate::pcc_linked::run_verify_linked_pcc_with_profile(&largs, target_profile) {
+                Ok(receipt) => {
+                    let mut val = serde_json::to_value(&receipt).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("target_profile".to_string(), serde_json::Value::String(target_profile.as_str().to_string()));
+                        obj.insert("binding_model".to_string(), serde_json::Value::String("verified-late-binding".to_string()));
+                    }
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                }
+                Err(err) => {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"status":"rejected","verified":false,"error_code":err.code,"error":err.message,"lean_ms":err.lean_ms.unwrap_or(0),"axioms":err.axioms,"lean_output":err.lean_output})).unwrap_or_default());
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
+        "verify-leaf-pcc" => {
+            let largs = match parse_verify_leaf_pcc_args(rest) {
+                Ok(a) => a,
+                Err(err) => {
+                    let status = if err.code == "E_USAGE" { "error" } else { "rejected" };
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":status,"verified":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            match crate::pcc_leaf::run_verify_leaf_pcc(&largs) {
+                Ok(receipt) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "rejected",
+                            "verified": false,
+                            "error_code": err.code,
+                            "error": err.message,
+                            "lean_ms": err.lean_ms.unwrap_or(0),
+                            "axioms": err.axioms,
+                            "lean_output": err.lean_output,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
         "verify-elf-pcc" => {
             let vargs = match parse_verify_elf_pcc_args(rest) {
                 Ok(a) => a,
@@ -937,15 +1223,111 @@ pub fn try_dispatch_legacy_pcc_cli(args: &[String]) -> bool {
             }
             true
         }
+        "coverage-report" => {
+            let cargs = match parse_coverage_report_args(rest) {
+                Ok(a) => a,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"error","error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            };
+            match run_coverage_report(&cargs) {
+                Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default()),
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({"status":"rejected","error_code":err.code,"error":err.message})).unwrap_or_default()
+                    );
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
+        "check-coverage-gate" => {
+            let current_path = match cli_arg_val(rest, "--current") {
+                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+                _ => {
+                    println!("{}", serde_json::json!({"status":"error","passed":false,"error_code":"E_USAGE","error":"check-coverage-gate requires --current <REPORT.json> --baseline <BASELINE.json>"}));
+                    std::process::exit(2);
+                }
+            };
+            let baseline_path = match cli_arg_val(rest, "--baseline") {
+                Some(p) if !p.trim().is_empty() && !p.starts_with("--") => PathBuf::from(p),
+                _ => {
+                    println!("{}", serde_json::json!({"status":"error","passed":false,"error_code":"E_USAGE","error":"check-coverage-gate requires --baseline <BASELINE.json>"}));
+                    std::process::exit(2);
+                }
+            };
+            let require_verified_slots = match parse_opt_usize_checked(rest, "--require-verified-slots") {
+                Ok(v) => v,
+                Err(err) => {
+                    println!("{}", serde_json::json!({"status":"error","passed":false,"error_code":err.code,"error":err.message}));
+                    std::process::exit(2);
+                }
+            };
+            let min_verified_exec_bytes = match parse_opt_u64_checked(rest, "--min-verified-exec-bytes") {
+                Ok(v) => v,
+                Err(err) => {
+                    println!("{}", serde_json::json!({"status":"error","passed":false,"error_code":err.code,"error":err.message}));
+                    std::process::exit(2);
+                }
+            };
+            let gate_opts = CoverageGateOptions {
+                require_verified_slots,
+                min_verified_exec_bytes,
+                require_provenance: cli_has_flag(rest, "--require-provenance"),
+            };
+            match run_check_coverage_gate_with_options(&current_path, &baseline_path, &gate_opts) {
+                Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default()),
+                Err(fail) => {
+                    if let Some(ref gate_report) = fail.report {
+                        println!("{}", serde_json::to_string_pretty(gate_report).unwrap_or_default());
+                        std::process::exit(1);
+                    }
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"status":"rejected","passed":false,"error_code":fail.error.code,"error":fail.error.message})).unwrap_or_default());
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
         _ => false,
     }
 }
 
+
+// === Extracted in Phase 3 TCB slimming ===
+pub fn parse_opt_usize_checked(args: &[String], flag: &str) -> Result<Option<usize>, PccElfError> {
+    match cli_arg_val_checked(args, flag)? {
+        Some(raw) => raw.trim().parse::<usize>().map(Some).map_err(|_| {
+            PccElfError::new(
+                "E_USAGE",
+                format!("invalid {flag} `{raw}` (expected non-negative usize)"),
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+pub fn parse_opt_u32_checked(args: &[String], flag: &str) -> Result<Option<u32>, PccElfError> {
+    match cli_arg_val_checked(args, flag)? {
+        Some(raw) => raw.trim().parse::<u32>().map(Some).map_err(|_| {
+            PccElfError::new(
+                "E_USAGE",
+                format!("invalid {flag} `{raw}` (expected non-negative u32)"),
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noble_pcc::cli::parse_verify_leaf_pcc_args;
-    use noble_pcc::pcc_leaf::LeafElfTarget;
+    use crate::pcc_leaf::LeafElfTarget;
 
     fn to_args(slice: &[&str]) -> Vec<String> {
         slice.iter().map(|s| (*s).to_string()).collect()
@@ -1433,7 +1815,7 @@ mod tests {
         assert_eq!(reg_ok.fn_name, "scan_sigil_u8");
         assert_eq!(
             reg_ok.expected_prior_store_blake3,
-            noble_pcc::pcc_leaf::ExpectedManifestPin::Absent
+            crate::pcc_leaf::ExpectedManifestPin::Absent
         );
         assert!(!reg_opts.allow_unpinned_prover);
 
@@ -1521,4 +1903,492 @@ mod tests {
         assert_eq!(parsed_verify.max_unroll, Some(8));
         assert_eq!(parsed_verify.fuel, Some(5000));
     }
+}
+
+#[cfg(test)]
+mod coverage_cli_tests {
+    use super::*;
+    use noble_pcc::pcc_elf::{
+    PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
+};
+    use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
+    use noble_pcc::pcc_store_world::{
+        StoreWorldExtractionMode, StoreWorldIndependentKernelReport, VerifyStoreWorldPccReceipt,
+        PCC_STORE_WORLD_RECEIPT_SCHEMA, PINNED_STORE_WORLD_SEMANTICS_BLAKE3,
+    };
+
+    fn to_args(slice: &[&str]) -> Vec<String> {
+        slice.iter().map(|s| (*s).to_string()).collect()
+    }
+    #[test]
+    fn coverage_report_cli_parses_extraction_policy_and_rejects_invalid() {
+        let def = parse_coverage_report_args(&to_args(&["--elf", "a.elf"])).unwrap();
+        assert_eq!(def.extraction_policy, StoreWorldCoveragePolicy::StrictMatchElf);
+        assert_eq!(def.extraction_policy.as_str(), "strict-match-elf");
+
+        let p_strict = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+            "strict-match-elf",
+        ]))
+        .unwrap();
+        assert_eq!(
+            p_strict.extraction_policy,
+            StoreWorldCoveragePolicy::StrictMatchElf
+        );
+
+        let p_static = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+            "static-pvh",
+        ]))
+        .unwrap();
+        assert_eq!(
+            p_static.extraction_policy,
+            StoreWorldCoveragePolicy::RequireStaticPvhVaddr
+        );
+        assert_eq!(p_static.extraction_policy.as_str(), "static-pvh");
+
+        let p_dyn = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+            "dynamic-symbol",
+        ]))
+        .unwrap();
+        assert_eq!(
+            p_dyn.extraction_policy,
+            StoreWorldCoveragePolicy::RequireDynamicSymbol
+        );
+        assert_eq!(p_dyn.extraction_policy.as_str(), "dynamic-symbol");
+
+        let err_bad = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+            "bogus-policy",
+        ]))
+        .expect_err("invalid extraction policy must fail closed with E_USAGE");
+        assert_eq!(err_bad.code, "E_USAGE");
+
+        let err_missing = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+        ]))
+        .expect_err("missing extraction policy value must fail closed with E_USAGE");
+        assert_eq!(err_missing.code, "E_USAGE");
+
+        let err_flag_val = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "a.elf",
+            "--require-extraction-policy",
+            "--require-independent-kernel",
+        ]))
+        .expect_err("flag-like extraction policy value must fail closed with E_USAGE");
+        assert_eq!(err_flag_val.code, "E_USAGE");
+    }
+
+    #[test]
+    fn coverage_report_cli_static_pvh_policy_rejects_dynamic_symbol_receipt() {
+        // Minimal valid ET_DYN ELF64 with one RX PT_LOAD segment at vaddr 0x1000.
+        let fn_bytes = [
+            0x53u8, 0x48, 0x83, 0xec, 0x60, 0x48, 0x83, 0xc4, 0x60, 0x5b, 0xc3, 0x90,
+        ];
+        let text_off: usize = 0x1000;
+        let text_vaddr: u64 = 0x1000;
+        let mut elf = vec![0u8; text_off + fn_bytes.len()];
+        elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        // Single PT_LOAD PF_R|PF_X
+        let b = 64usize;
+        elf[b..b + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[b + 4..b + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        elf[b + 8..b + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+        elf[b + 16..b + 24].copy_from_slice(&text_vaddr.to_le_bytes());
+        elf[b + 24..b + 32].copy_from_slice(&text_vaddr.to_le_bytes());
+        elf[b + 32..b + 40].copy_from_slice(&(fn_bytes.len() as u64).to_le_bytes());
+        elf[b + 40..b + 48].copy_from_slice(&(fn_bytes.len() as u64).to_le_bytes());
+        elf[b + 48..b + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[text_off..text_off + fn_bytes.len()].copy_from_slice(&fn_bytes);
+
+        let receipt = VerifyStoreWorldPccReceipt {
+            schema: PCC_STORE_WORLD_RECEIPT_SCHEMA.to_string(),
+            status: "verified".to_string(),
+            verified: true,
+            trust_model: "lean4.35+nanoda-8MB+leanchecker-paranoid".to_string(),
+            program: "ssa:cli_policy_test".to_string(),
+            fn_name: "cli_policy_test".to_string(),
+            ssa_blake3: Some(blake3::hash(b"ssa:cli_policy_test").to_hex().to_string()),
+            stmt_blake3: blake3::hash(b"cli_policy_test:stmt").to_hex().to_string(),
+            semantics_blake3: PINNED_STORE_WORLD_SEMANTICS_BLAKE3.to_string(),
+            elf_blake3: blake3::hash(&elf).to_hex().to_string(),
+            extraction_mode: Some(StoreWorldExtractionMode::DynamicSymbol),
+            caller_len: fn_bytes.len(),
+            linked_text_len: fn_bytes.len(),
+            frame_bytes: 96,
+            static_stack_bound_bytes: 104,
+            linked_text_blake3: hash_pcc_text_bytes(&fn_bytes),
+            raw_linked_text_blake3: blake3::hash(&fn_bytes).to_hex().to_string(),
+            verified_linked_text_hex: bytes_to_hex(&fn_bytes),
+            vaddr_start: text_vaddr,
+            vaddr_end: text_vaddr + fn_bytes.len() as u64,
+            callees: Vec::new(),
+            call_sites: Vec::new(),
+            transitive_isa_required: Vec::new(),
+            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
+            lean_ms: 42,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            inclusive_resource_verified: true,
+            entry_pre_nonvacuous_verified: true,
+            base_olean_pins: std::collections::BTreeMap::new(),
+            authenticated_base_olean_pins: None,
+            independent_kernel_recheck: Some(StoreWorldIndependentKernelReport {
+                nanoda_passed: true,
+                nanoda_ms: 120,
+                nanoda_declarations_checked: 4100,
+                nanoda_stack_size_bytes: 8_388_608,
+                leanexport_ms: 30,
+                exported_bytes: 131072,
+                export_blake3: blake3::hash(b"cli-policy-export").to_hex().to_string(),
+                export_format_version: "3.1.0".to_string(),
+                axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
+                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
+                leanchecker_paranoid_passed: true,
+                leanchecker_paranoid_ms: 210,
+                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
+                exported_theorem_roots: Vec::new(),
+            }),
+            builtin_manifest_blake3: None,
+            base_cert_blake3: None,
+            release_receipt_blake3: None,
+            release_receipt: None,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-pcc-cli-policy-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let elf_path = tmp_dir.join("dyn.elf");
+        let receipt_path = tmp_dir.join("dyn_receipt.json");
+        std::fs::write(&elf_path, &elf).unwrap();
+        std::fs::write(&receipt_path, serde_json::to_string(&receipt).unwrap()).unwrap();
+
+        let args = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--receipt",
+            receipt_path.to_str().unwrap(),
+            "--require-extraction-policy",
+            "static-pvh",
+        ]))
+        .expect("parse coverage-report CLI args");
+        assert_eq!(
+            args.extraction_policy,
+            StoreWorldCoveragePolicy::RequireStaticPvhVaddr
+        );
+
+        let err = run_coverage_report(&args)
+            .expect_err("--require-extraction-policy static-pvh must reject DynamicSymbol receipt");
+        assert_eq!(err.code, "E_PCC_REPORT_POLICY_MISMATCH");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+
+
+    #[test]
+    fn r30_p1_f_coverage_report_cli_requires_paired_store_pins_and_rejects_mismatched_pin() {
+        let valid_pin = blake3::hash(b"r30-cli-pin").to_hex().to_string();
+
+        // 1. Scalar `--callee-store` without `--expected-callee-store-blake3` -> E_PCC_REPORT_UNPINNED_STORE
+        let err_scalar_no_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--callee-store",
+            "/tmp/scalar_store",
+        ]))
+        .expect_err("unpinned --callee-store MUST fail closed");
+        assert_eq!(err_scalar_no_pin.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        // 2. `--expected-callee-store-blake3` without `--callee-store` -> E_PCC_REPORT_UNPINNED_STORE
+        let err_scalar_pin_only = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--expected-callee-store-blake3",
+            &valid_pin,
+        ]))
+        .expect_err("orphan --expected-callee-store-blake3 MUST fail closed");
+        assert_eq!(err_scalar_pin_only.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        // 3. `--store-world-callee-store` without `--expected-store-world-callee-store-blake3`
+        let err_sw_no_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--store-world-callee-store",
+            "/tmp/sw_store",
+        ]))
+        .expect_err("unpinned --store-world-callee-store MUST fail closed");
+        assert_eq!(err_sw_no_pin.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        // 4. `--expected-store-world-callee-store-blake3` without `--store-world-callee-store`
+        let err_sw_pin_only = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--expected-store-world-callee-store-blake3",
+            &valid_pin,
+        ]))
+        .expect_err("orphan --expected-store-world-callee-store-blake3 MUST fail closed");
+        assert_eq!(err_sw_pin_only.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        // 5. Paired flags parse cleanly and mismatched store BLAKE3 fails closed in `run_coverage_report`!
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noble-pcc-cli-r30-pin-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let sw_store_dir = tmp_dir.join("sw_store");
+        std::fs::create_dir_all(&sw_store_dir).unwrap();
+        let sw_store = noble_ssa::nssa_store_world_ir::StoreWorldCalleeStore::new();
+        let actual_pin = sw_store
+            .commit_atomic_cas(
+                &sw_store_dir,
+                &noble_ssa::nssa_store_world_ir::StoreWorldPriorPin::Absent,
+            )
+            .expect("commit empty sw store");
+        let wrong_pin = blake3::hash(b"wrong-sw-store-pin").to_hex().to_string();
+        assert_ne!(actual_pin, wrong_pin);
+
+        let args_bad_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            tmp_dir.join("nonexistent.elf").to_str().unwrap(),
+            "--store-world-callee-store",
+            sw_store_dir.to_str().unwrap(),
+            "--expected-store-world-callee-store-blake3",
+            &wrong_pin,
+        ]))
+        .expect("paired store + pin flags must parse");
+        assert_eq!(args_bad_pin.store_world_callee_store, Some(sw_store_dir.clone()));
+        assert_eq!(
+            args_bad_pin.expected_store_world_callee_store_blake3.as_deref(),
+            Some(wrong_pin.as_str())
+        );
+
+        let err_mismatch = run_coverage_report(&args_bad_pin)
+            .expect_err("mismatched --expected-store-world-callee-store-blake3 MUST fail closed");
+        assert_eq!(err_mismatch.code, "E_PCC_REPORT_STORE_PIN_MISMATCH");
+
+        // 6. R32 P1-B: `--mem-manifest` and `--expected-mem-manifest-blake3` MUST be paired,
+        //    and mismatched manifest BLAKE3 MUST fail closed with `E_PCC_REPORT_STORE_PIN_MISMATCH`!
+        let err_mem_no_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--mem-manifest",
+            "/tmp/mem_manifest.json",
+        ]))
+        .expect_err("unpinned --mem-manifest MUST fail closed");
+        assert_eq!(err_mem_no_pin.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        let err_mem_pin_only = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--expected-mem-manifest-blake3",
+            &valid_pin,
+        ]))
+        .expect_err("orphan --expected-mem-manifest-blake3 MUST fail closed");
+        assert_eq!(err_mem_pin_only.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        let manifest_path = tmp_dir.join("mem-manifest.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "schema": crate::pcc_report::PCC_MEM_MANIFEST_SCHEMA,
+                "entries": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args_bad_mem_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            tmp_dir.join("nonexistent.elf").to_str().unwrap(),
+            "--mem-manifest",
+            manifest_path.to_str().unwrap(),
+            "--expected-mem-manifest-blake3",
+            &wrong_pin,
+        ]))
+        .expect("paired --mem-manifest + pin flags must parse");
+        let err_mem_mismatch = run_coverage_report(&args_bad_mem_pin)
+            .expect_err("mismatched --expected-mem-manifest-blake3 MUST fail closed");
+        assert_eq!(err_mem_mismatch.code, "E_PCC_REPORT_STORE_PIN_MISMATCH");
+
+        // 7. R33 P1-1: `--scalar-manifest` and `--expected-scalar-manifest-blake3` MUST be paired,
+        //    and mismatched manifest BLAKE3 MUST fail closed with `E_PCC_REPORT_STORE_PIN_MISMATCH`!
+        let err_scalar_manifest_no_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--scalar-manifest",
+            "/tmp/scalar_manifest.json",
+        ]))
+        .expect_err("unpinned --scalar-manifest MUST fail closed");
+        assert_eq!(
+            err_scalar_manifest_no_pin.code,
+            "E_PCC_REPORT_UNPINNED_STORE"
+        );
+
+        let err_scalar_manifest_pin_only = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--expected-scalar-manifest-blake3",
+            &valid_pin,
+        ]))
+        .expect_err("orphan --expected-scalar-manifest-blake3 MUST fail closed");
+        assert_eq!(
+            err_scalar_manifest_pin_only.code,
+            "E_PCC_REPORT_UNPINNED_STORE"
+        );
+
+        let scalar_manifest_path = tmp_dir.join("scalar-manifest.json");
+        std::fs::write(
+            &scalar_manifest_path,
+            serde_json::json!({
+                "schema": crate::pcc_report::PCC_SCALAR_ELF_MANIFEST_SCHEMA,
+                "entries": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args_bad_scalar_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            tmp_dir.join("nonexistent.elf").to_str().unwrap(),
+            "--scalar-manifest",
+            scalar_manifest_path.to_str().unwrap(),
+            "--expected-scalar-manifest-blake3",
+            &wrong_pin,
+        ]))
+        .expect("paired --scalar-manifest + pin flags must parse");
+        assert_eq!(
+            args_bad_scalar_pin.scalar_manifest,
+            Some(scalar_manifest_path)
+        );
+        assert_eq!(
+            args_bad_scalar_pin.expected_scalar_manifest_blake3.as_deref(),
+            Some(wrong_pin.as_str())
+        );
+        let err_scalar_mismatch = run_coverage_report(&args_bad_scalar_pin)
+            .expect_err("mismatched --expected-scalar-manifest-blake3 MUST fail closed");
+        assert_eq!(err_scalar_mismatch.code, "E_PCC_REPORT_STORE_PIN_MISMATCH");
+
+        // 8. R34 P1-A: `--builtin-sw-manifest` and `--expected-builtin-sw-manifest-blake3` MUST
+        //    be paired, and mismatched manifest BLAKE3 MUST fail closed!
+        let err_bsw_no_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--builtin-sw-manifest",
+            "/tmp/builtin_sw_manifest.json",
+        ]))
+        .expect_err("unpinned --builtin-sw-manifest MUST fail closed");
+        assert_eq!(err_bsw_no_pin.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        let err_bsw_pin_only = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/test.elf",
+            "--expected-builtin-sw-manifest-blake3",
+            &valid_pin,
+        ]))
+        .expect_err("orphan --expected-builtin-sw-manifest-blake3 MUST fail closed");
+        assert_eq!(err_bsw_pin_only.code, "E_PCC_REPORT_UNPINNED_STORE");
+
+        let bsw_manifest_path = tmp_dir.join("builtin-sw-manifest.json");
+        std::fs::write(
+            &bsw_manifest_path,
+            serde_json::json!({
+                "schema": crate::pcc_report::PCC_BUILTIN_SW_MANIFEST_SCHEMA,
+                "entries": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args_bad_bsw_pin = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            tmp_dir.join("nonexistent.elf").to_str().unwrap(),
+            "--builtin-sw-manifest",
+            bsw_manifest_path.to_str().unwrap(),
+            "--expected-builtin-sw-manifest-blake3",
+            &wrong_pin,
+        ]))
+        .expect("paired --builtin-sw-manifest + pin flags must parse");
+        assert_eq!(
+            args_bad_bsw_pin.builtin_sw_manifest,
+            Some(bsw_manifest_path)
+        );
+        assert_eq!(
+            args_bad_bsw_pin.expected_builtin_sw_manifest_blake3.as_deref(),
+            Some(wrong_pin.as_str())
+        );
+        let err_bsw_mismatch = run_coverage_report(&args_bad_bsw_pin)
+            .expect_err("mismatched --expected-builtin-sw-manifest-blake3 MUST fail closed");
+        assert_eq!(err_bsw_mismatch.code, "E_PCC_REPORT_STORE_PIN_MISMATCH");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+
+    #[test]
+    fn r35_p1_2_coverage_report_cli_leaf_manifest_flags_fail_closed_when_unpaired() {
+        let to_args = |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+        let pin_hex = blake3::hash(b"r35:cli:pin").to_hex().to_string();
+        // P1-2: coverage-report `--leaf-manifest` + `--expected-leaf-manifest-blake3`
+        assert_eq!(
+            parse_coverage_report_args(&to_args(&[
+                "--elf",
+                "/tmp/a.elf",
+                "--leaf-manifest",
+                "/tmp/leaf.json",
+            ]))
+            .expect_err("unpaired --leaf-manifest must fail")
+            .code,
+            "E_PCC_REPORT_UNPINNED_STORE"
+        );
+        assert_eq!(
+            parse_coverage_report_args(&to_args(&[
+                "--elf",
+                "/tmp/a.elf",
+                "--expected-leaf-manifest-blake3",
+                &pin_hex,
+            ]))
+            .expect_err("unpaired --expected-leaf-manifest-blake3 must fail")
+            .code,
+            "E_PCC_REPORT_UNPINNED_STORE"
+        );
+        let cov_args = parse_coverage_report_args(&to_args(&[
+            "--elf",
+            "/tmp/a.elf",
+            "--leaf-manifest",
+            "/tmp/leaf.json",
+            "--expected-leaf-manifest-blake3",
+            &pin_hex,
+        ]))
+        .expect("paired --leaf-manifest flags parse");
+        assert_eq!(cov_args.leaf_manifest, Some(PathBuf::from("/tmp/leaf.json")));
+        assert_eq!(
+            cov_args.expected_leaf_manifest_blake3.as_deref(),
+            Some(pin_hex.as_str())
+        );
+    }
+
+
 }

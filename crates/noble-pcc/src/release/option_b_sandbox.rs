@@ -144,28 +144,37 @@ impl EphemeralPrivateDir {
     }
 }
 
-impl Drop for EphemeralPrivateDir {
-    fn drop(&mut self) {
-        // Restore owner write bits on any read-only subdirectories/files so cleanup succeeds.
+fn safe_remove_private_tree(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    if ft.is_dir() {
         #[cfg(unix)]
         {
-            if let Ok(entries) = fs::read_dir(&self.path) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
-                    if let Ok(sub) = fs::read_dir(&p) {
-                        for sub_entry in sub.flatten() {
-                            let _ = fs::set_permissions(
-                                sub_entry.path(),
-                                fs::Permissions::from_mode(0o600),
-                            );
-                        }
-                    }
-                }
-            }
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
         }
-        let _ = fs::remove_dir_all(&self.path);
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                safe_remove_private_tree(&entry.path());
+            }
+        }
+        let _ = fs::remove_dir(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+impl Drop for EphemeralPrivateDir {
+    fn drop(&mut self) {
+        // P1-1: Recursively traverse using `symlink_metadata` ONLY (never following symlinks),
+        // unlinking symlinks directly via `remove_file` and restoring `0o700` strictly on real
+        // directories so nested `0o000` subdirs clean up cleanly with zero host symlink side-effects.
+        safe_remove_private_tree(&self.path);
     }
 }
 
@@ -1602,6 +1611,41 @@ const OPTB_PROTECTED_PRELUDE_NAMESPACES: &[&str] = &[
     "instDecidableEqNat",
     "instDecidableEqBool",
     "instBEqOfDecidableEq",
+    // Wave-3 P1-2 audit closure: cover remaining Lean 4.35 core prelude axioms & root namespaces.
+    "propext",
+    "Classical",
+    "Nonempty",
+    "Quot",
+    "Quotient",
+    "Int",
+    "USize",
+    "ISize",
+    "Int8",
+    "Int16",
+    "Int32",
+    "Int64",
+    "HEq",
+    "PProd",
+    "Sigma",
+    "PSigma",
+    "Sum",
+    "GetElem",
+    "ShiftLeft",
+    "HShiftLeft",
+    "ShiftRight",
+    "HShiftRight",
+    "AndOp",
+    "HAnd",
+    "OrOp",
+    "HOr",
+    "XorOp",
+    "HXor",
+    "Pow",
+    "HPow",
+    "Neg",
+    "DecidableEq",
+    "instAddNat",
+    "instOfNat",
 ];
 
 /// Compiled-in pinned base declaration closure for Option B `ExportDag` verification.
@@ -1692,6 +1736,7 @@ const PINNED_OPTB_STORE_WORLD_ALLOWED_DECLS: &[(&str, &str)] = &[
     ("NobleRfc8439Sem.rfc8439_2_3_2_chacha20_block_vector", "952fda0a14cd82482e059e314fdec6984f1159e59776424fb566f28d08d165e4"),
     ("NobleOptionBTactics.NobleNonVacuous", "37aaaf0d8f3cb562cdee6f92b490a6c7b13f0d0295f628c99ac35ea4bd08a11b"),
     ("NobleOptionBTactics.noble_nonvacuous_of_witness", "e2c2eb4bdf63f24858e07d532c0b4c08897263e279b131d5c14a546ede2831e9"),
+    ("X86_64MemSem.emptyMem", "61fb705e0c1430e805dbdf2f9abbd4fc982ddbbd697b31298bcd8f59181c2417"),
 ];
 
 /// Compiled-in Lean 4.35 core prelude allowed declaration structural digests (closes P0-2 prelude
@@ -1790,6 +1835,12 @@ const PINNED_OPTB_LEAN435_CORE_PRELUDE_DECLS: &[(&str, &str)] = &[
     ("instDecidableEqNat", "3f868293d84075bf5a4fcf1b5ebecf6b9c5c5cadcee44437942dc9455487ffdf"),
     ("instDecidableEqBool", "c7a8abf0070c38ff20fc0b8180ff992b4d28a8817d7273e2336eff680275c769"),
     ("instBEqOfDecidableEq", "edc3dc780258296e8f2c210e4a6a81457f9995916cd09104b1179b40df072eb3"),
+    // Wave-3 P1-2: exact Lean 4.35 Merkle digests for the 3 permitted axioms & transitive types.
+    ("propext", "058ed42bc1c2439945697caed0a1d80585771f64ffaf84e93b7e971ff334f97a"),
+    ("Classical.choice", "33f85606a192824cba6fbde975f0d53a9f4641e51331fe90d80fb2fd37b65b52"),
+    ("Nonempty", "a00e436f3e8dcdf02fc6a1a53f853321ce28cf134f03742596d1c867e604c109"),
+    ("Quot.sound", "a61d69833baf16308cb4655d5ee1ab263ffe73bd63f850f5f329e7b940ddd651"),
+    ("Quot", "c25cde99d25e003bff9dab921b912f42f37641e9c25c8751aa6863846c66fa45"),
 ];
 
 impl OptionBPinnedBaseClosure {
@@ -3972,7 +4023,9 @@ pub fn verify_option_b_export(
         )
     })?;
 
-    // 1. Audit axioms strictly against `RELEASE_PERMITTED_AXIOMS`.
+    // 1. Audit axioms strictly against `RELEASE_PERMITTED_AXIOMS` AND verify each axiom's
+    //    exact compiled-in Lean 4.35 Merkle digest (closes Wave-3 P1-2: `prelude` + `axiom propext : False`).
+    let mut ctx = DeclDigestCtx::new();
     for ax in &dag.axioms {
         if !RELEASE_PERMITTED_AXIOMS
             .iter()
@@ -3986,6 +4039,29 @@ pub fn verify_option_b_export(
                 ),
             ));
         }
+        let ax_name = ax.display_lossy();
+        let expected_digest = required_decl_digests
+            .get(&ax_name)
+            .or_else(|| allowed_base_decl_digests.get(&ax_name))
+            .ok_or_else(|| {
+                ReleaseDenial::new(
+                    "E_OPTB_UNPINNED_BASE_DECL",
+                    format!(
+                        "Option B export declares permitted axiom `{ax_name}` without a compiled-in Merkle pin"
+                    ),
+                )
+            })?;
+        let (actual_digest, _) = dag.compute_transitive_decl_digest(ax, &mut ctx, 0)?;
+        if actual_digest != *expected_digest {
+            return Err(ReleaseDenial::new(
+                "E_OPTB_UNPINNED_BASE_DECL",
+                format!(
+                    "permitted axiom `{ax_name}` Merkle digest `{}` disagrees with compiled-in Lean 4.35 pin `{}`",
+                    encode_hex32(&actual_digest),
+                    encode_hex32(expected_digest)
+                ),
+            ));
+        }
     }
     let ordered_axioms: Vec<String> = RELEASE_PERMITTED_AXIOMS
         .iter()
@@ -3995,7 +4071,6 @@ pub fn verify_option_b_export(
 
     // 2. Audit pinned base declarations via transitive Merkle roots & reject injected/tampered
     //    declarations under protected namespaces.
-    let mut ctx = DeclDigestCtx::new();
 
     for (req_name, expected_digest) in required_decl_digests {
         let req_key = LeanName::from_dotted_str(req_name);
@@ -7575,5 +7650,136 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         let verdict = replay_option_b_export_triple_kernel(&verified_good, &tc, 30_000)
             .expect("canonical Lean 4 ++ byte list MUST pass triple-kernel replay");
         assert!(verdict.leanchecker_paranoid_passed());
+    }
+
+    /// Wave-3 P1-1 regression test: `EphemeralPrivateDir::drop` MUST NEVER follow symlinks or
+    /// `chmod` symlink targets, and MUST cleanly remove nested `0o000` subdirectories.
+    #[test]
+    #[cfg(unix)]
+    fn kill_optb_w3_p1_1_ephemeral_drop_symlink_immunity_and_nested_000_cleanup() {
+        use std::os::unix::fs::symlink;
+
+        let outer = EphemeralPrivateDir::create("w3-p1-1-outer").expect("outer temp dir");
+        let victim_file = outer.path().join("host_victim_file");
+        fs::write(&victim_file, b"keep-readonly").expect("write victim");
+        fs::set_permissions(&victim_file, fs::Permissions::from_mode(0o444))
+            .expect("chmod 0o444 victim");
+
+        let victim_dir = outer.path().join("host_victim_dir");
+        fs::create_dir(&victim_dir).expect("mkdir victim_dir");
+        fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod 0o555 victim_dir");
+
+        let sandbox_path = {
+            let work = EphemeralPrivateDir::create("w3-p1-1-work").expect("work dir");
+            let p = work.path().to_path_buf();
+
+            // 1. Dangling symlink inside work/
+            symlink(
+                outer.path().join("nonexistent_dangling_target"),
+                p.join("dangling_link"),
+            )
+            .expect("create dangling symlink");
+
+            // 2. Live symlink pointing to host_victim_file (0o444) and host_victim_dir (0o555)
+            symlink(&victim_file, p.join("victim_file_link")).expect("create file symlink");
+            symlink(&victim_dir, p.join("victim_dir_link")).expect("create dir symlink");
+
+            // 3. Nested 0o000 subdirectories containing a file and a symlink
+            let nested_a = p.join("nested_a");
+            let nested_b = nested_a.join("nested_b");
+            fs::create_dir_all(&nested_b).expect("create nested dirs");
+            fs::write(nested_b.join("payload.bin"), b"data").expect("write payload");
+            symlink(&victim_file, nested_b.join("inner_link")).expect("create inner symlink");
+            fs::set_permissions(&nested_b, fs::Permissions::from_mode(0o000))
+                .expect("chmod 0o000 nested_b");
+            fs::set_permissions(&nested_a, fs::Permissions::from_mode(0o000))
+                .expect("chmod 0o000 nested_a");
+
+            p
+            // `work` drops here!
+        };
+
+        assert!(
+            !sandbox_path.exists(),
+            "EphemeralPrivateDir::drop MUST remove nested 0o000 dirs and symlinks cleanly"
+        );
+        let vf_mode = fs::metadata(&victim_file)
+            .expect("victim_file must still exist")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            vf_mode, 0o444,
+            "EphemeralPrivateDir::drop MUST NOT chmod host file symlink targets"
+        );
+        let vd_mode = fs::metadata(&victim_dir)
+            .expect("victim_dir must still exist")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            vd_mode, 0o555,
+            "EphemeralPrivateDir::drop MUST NOT chmod host dir symlink targets"
+        );
+        // Restore permissions so outer drops cleanly too.
+        fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o700)).expect("restore dir");
+        fs::set_permissions(&victim_file, fs::Permissions::from_mode(0o600)).expect("restore file");
+    }
+
+    /// Wave-3 P1-2 live kill test: an untrusted Lean 4 `prelude` file declaring
+    /// `axiom propext : False` MUST be rejected directly by `verify_option_b_export`
+    /// with `E_OPTB_UNPINNED_BASE_DECL` (Merkle digest mismatch against Lean 4.35 `propext`)!
+    #[test]
+    #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
+    fn live_kill_optb_w3_p1_2_forged_propext_axiom_rejected() {
+        let policy = OptionBSandboxPolicy::default_hardened().expect("hardened policy");
+        let tc = PinnedToolchain::pinned_for_test();
+        let payload = [0x90u8, 0x90u8, 0x90u8, 0xC3u8];
+        let payload_b3 = *blake3::hash(&payload).as_bytes();
+        let binding = OptionBTargetBinding {
+            spec_id: [0x11u8; 32],
+            contract_id: [0x22u8; 32],
+            abi_id: [0x33u8; 32],
+            candidate_ssa_blake3: [0x44u8; 32],
+            artifact_blake3: payload_b3,
+            theorem_name: "optb_boom".to_string(),
+            expected_defs: vec![OptionBExpectedDef {
+                name: "noble_optb_test_artifact_bytes".to_string(),
+                expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
+                    is_chunked_list: false,
+                    expected_blake3: payload_b3,
+                    expected_len: payload.len(),
+                },
+            }],
+        };
+
+        // Pure `prelude` module with forged `axiom propext : False`!
+        let forged_src = "prelude\n\
+             inductive False : Prop\n\
+             axiom propext : False\n\
+             theorem optb_boom : False := propext\n";
+        let export = elaborate_and_export_in_sandbox(
+            &policy,
+            &tc,
+            "LiveForgedPropext",
+            forged_src,
+            &["optb_boom"],
+            None,
+        )
+        .expect("forged prelude propext should elaborate in sandbox and reach verifier");
+
+        let expected = OptionBExprAst::Const("False".to_string());
+        let base = minimal_base_closure();
+        let err = verify_option_b_export(export.raw_ndjson(), &binding, &expected, &base)
+            .expect_err("forged `axiom propext : False` MUST fail closed in verify_option_b_export");
+        assert_eq!(
+            err.code, "E_OPTB_UNPINNED_BASE_DECL",
+            "expected E_OPTB_UNPINNED_BASE_DECL on forged propext axiom, got: {err}"
+        );
+        assert!(
+            err.message.contains("propext"),
+            "error message should name propext: {err}"
+        );
     }
 }

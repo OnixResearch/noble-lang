@@ -4,8 +4,11 @@
 //! Extracted from `crates/noble-pcc/src/pcc_elf.rs` so the core TCB keeps only the shared
 //! loader-view ELF64 extractor, toolchain pins, and sandbox primitives.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,18 +19,13 @@ use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
 
 use noble_pcc::pcc_elf::{
-    align_up, apply_scrubbed_lean_env_with_paths, compute_proof_cache_key,
-    create_exclusive_private_sandbox_dir, current_effective_uid, emit_lean_byte_list,
-    extract_elf_symbol_text, generate_audit_nonce_hex, hash_pcc_ssa_source, normalize_hash_64_hex,
-    parse_elf64_full, parse_pcc_ssa_function, read_u32_le,
-    resolve_and_verify_lean_binary, resolve_private_olean_cache_root, run_command_with_timeout,
-    set_mode_checked, verify_private_cache_dir, verify_private_cache_file, Elf64ShdrFull,
-    LeanSandbox, LeanTrustOptions, PccElfError, PccSsaFunction, PccSsaOperand,
-    PccSsaStmt, VerifyElfPccReceipt, DEFAULT_LEAN_TIMEOUT_MS, MAX_PCC_NOTE_BYTES,
-    MAX_PCC_SSA_BYTES, PCC_ASSURANCE_TIER, PCC_ASSURANCE_TIER_UNPINNED_DIAG,
-    PCC_AUDIT_MARKER_PREFIX, PCC_NOTE_OWNER, PCC_NOTE_SECTION, PCC_NOTE_TYPE_PROOF,
-    PCC_OLEAN_MANIFEST_SCHEMA, PCC_PROOF_SCHEMA, PCC_SEMANTICS_DOMAIN, PCC_THEOREM_NAME,
-    PINNED_LEAN_435_BINARY_SHA256, PINNED_SCALAR_SEMANTICS_BLAKE3, SHN_LORESERVE, SHT_NOTE,
+    align_up, apply_scrubbed_lean_env_with_paths, create_exclusive_private_sandbox_dir,
+    current_effective_uid, emit_lean_byte_list, extract_elf_symbol_text, hash_pcc_ssa_source,
+    normalize_hash_64_hex, parse_elf64_full, read_u32_le, resolve_and_verify_lean_toolchain,
+    resolve_private_olean_cache_root, run_command_with_timeout, set_mode_checked,
+    verify_private_cache_dir, Elf64ShdrFull, LeanSandbox, LeanTrustOptions, PccElfError,
+    DEFAULT_LEAN_TIMEOUT_MS, MAX_PCC_NOTE_BYTES, MAX_PCC_SSA_BYTES,
+    PINNED_LEAN_435_BINARY_SHA256, SHN_LORESERVE, SHT_NOTE,
 };
 
 /// Carries ZERO proof tactics or Lean source code. Any unknown field or legacy schema
@@ -1991,13 +1989,763 @@ pub(crate) fn build_synthetic_elf64_obj_for_test(fn_name: &str, text_bytes: &[u8
     tests::build_synthetic_elf64_obj(fn_name, text_bytes)
 }
 
+
+// === Extracted from noble_pcc::pcc_elf (Phase 3 TCB slimming) ===
+
+pub const PCC_NOTE_SECTION: &str = ".note.noble.proof";
+pub const PCC_NOTE_OWNER: &str = "NOBLE";
+pub const PCC_NOTE_TYPE_PROOF: u32 = 0x4e42_4c50; // "NBLP"
+pub const PCC_PROOF_SCHEMA: &str = "noble-pcc-btv/v2";
+pub const PCC_SEMANTICS_DOMAIN: &str = "noble-pcc-semantics/v2";
+pub const PCC_CACHE_KEY_DOMAIN: &str = "noble-pcc-cache-key/v2";
+pub const PCC_THEOREM_NAME: &str = "noble_btv_sound";
+pub const PCC_AUDIT_MARKER_PREFIX: &str = "NOBLE_PCC_AUDIT_OK:[";
+pub const PCC_AUDIT_NONCE_PREFIX: &str = "NOBLE_PCC_AUDIT_OK:";
+pub const PCC_OLEAN_MANIFEST_SCHEMA: &str = "noble-pcc-olean-manifest/v1";
+pub const PCC_TCB_DISCLOSURE_SCHEMA: &str = "noble-pcc-tcb-disclosure/v1";
+pub const PCC_ASSURANCE_TIER: &str = "Tier A (4-arg scalar leaf, System V ABI + poison flags, translation revalidation via Lean 4.35 ofReduceBool)";
+pub const PCC_ASSURANCE_TIER_UNPINNED_DIAG: &str = "Diagnostic (unpinned-dev: unauthenticated base .oleans or unpinned Lean/semantics — NOT production-admissible)";
+/// Compiled-in BLAKE3 anchor for the scalar semantics source closure
+/// (`NobleSsaSem.lean` + `X86_64Sem.lean` under `PCC_SEMANTICS_DOMAIN`).
+/// Enforced pre-elaboration (`E_PCC_SEMANTICS_PIN_MISMATCH`) unless `--expected-source-closure`
+/// or `--allow-unpinned-semantics` is explicitly passed.
+pub const PINNED_SCALAR_SEMANTICS_BLAKE3: &str =
+    "3746916619e75ed22b1d4b7cd77ed275f6f631d311fabd5aca3ebdb896529f59";
+
+/// Receipt returned by `verify-elf-pcc`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct VerifyElfPccReceipt {
+    pub status: String,
+    pub verified: bool,
+    pub schema: String,
+    pub error_code: Option<String>,
+    pub error: Option<String>,
+    pub fn_name: String,
+    pub elf_path: String,
+    pub text_section: String,
+    pub text_file_offset: u64,
+    pub text_size_bytes: usize,
+    pub text_bytes_hex: String,
+    pub verified_text_bytes_hex: String,
+    pub text_blake3: String,
+    pub ssa_blake3: String,
+    pub semantics_blake3: String,
+    pub proof_cache_key: String,
+    pub assurance_tier: String,
+    pub lean_version: String,
+    pub lean_ms: u64,
+    pub axioms: Vec<String>,
+    #[serde(default)]
+    pub base_oleans_authenticated: bool,
+    pub trust_model: String,
+}
+
+
+/// Operand in a pure-`i64` `noble-ssa/0` program (`NobleSsaSem.Operand`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PccSsaOperand {
+    Var(usize),
+    Imm(i64),
+}
+
+/// Binary scalar `i64` operations (`NobleSsaSem.BinOp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PccBinOp {
+    Add,
+    Sub,
+    Mul,
+    Xor,
+    And,
+    Or,
+    Shl,
+    Shr,
+    Lt,
+    Eq,
+}
+
+impl PccBinOp {
+    pub fn lean_ctor(self) -> &'static str {
+        match self {
+            PccBinOp::Add => ".add",
+            PccBinOp::Sub => ".sub",
+            PccBinOp::Mul => ".mul",
+            PccBinOp::Xor => ".xor",
+            PccBinOp::And => ".and",
+            PccBinOp::Or => ".or",
+            PccBinOp::Shl => ".shl",
+            PccBinOp::Shr => ".shr",
+            PccBinOp::Lt => ".lt",
+            PccBinOp::Eq => ".eq",
+        }
+    }
+}
+
+/// Structured SSA statement (`NobleSsaSem.Stmt`), preserving DAG sharing and nested `if`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PccSsaStmt {
+    Bin {
+        dst: usize,
+        op: PccBinOp,
+        lhs: PccSsaOperand,
+        rhs: PccSsaOperand,
+    },
+    Neg {
+        dst: usize,
+        arg: PccSsaOperand,
+    },
+    Ite {
+        dst: usize,
+        cond: PccSsaOperand,
+        then_stmts: Vec<PccSsaStmt>,
+        then_yield: PccSsaOperand,
+        else_stmts: Vec<PccSsaStmt>,
+        else_yield: PccSsaOperand,
+    },
+}
+
+/// Parsed pure-`i64` `noble-ssa/0` function matching `NobleSsaSem.Program`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PccSsaFunction {
+    pub name: String,
+    pub params: Vec<String>,
+    pub stmts: Vec<PccSsaStmt>,
+    pub ret: PccSsaOperand,
+}
+
+
+pub fn compute_proof_cache_key(
+    source_blake3: &str,
+    text_blake3: &str,
+    semantics_blake3: &str,
+    lean_version: &str,
+) -> String {
+    let mut buf = Vec::with_capacity(
+        source_blake3.len() + text_blake3.len() + semantics_blake3.len() + lean_version.len() + 3,
+    );
+    buf.extend_from_slice(source_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(text_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(semantics_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(lean_version.as_bytes());
+    blake3_domain(PCC_CACHE_KEY_DOMAIN, &buf)
+}
+
+
+// ============================================================================
+// Pure-i64 `noble-ssa/0` Parser (12 ops: add/sub/mul/neg/xor/and/or/shl/shr/lt/eq/if)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+enum SsaOperand {
+    Var(String),
+    Int(i64),
+}
+
+fn tokenize_pcc_ssa(src: &str) -> Vec<String> {
+    let mut toks = Vec::new();
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        let code = code.split('#').next().unwrap_or(code);
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let ch = bytes[i] as char;
+            if ch.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && &code[i..i + 2] == "->" {
+                toks.push("->".into());
+                i += 2;
+                continue;
+            }
+            if matches!(ch, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';') {
+                toks.push(ch.to_string());
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() {
+                let c = bytes[i] as char;
+                if c.is_ascii_whitespace()
+                    || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';')
+                {
+                    break;
+                }
+                if i + 1 < bytes.len() && &code[i..i + 2] == "->" {
+                    break;
+                }
+                i += 1;
+            }
+            toks.push(code[start..i].to_string());
+        }
+    }
+    toks
+}
+
+struct PccSsaParser<'a> {
+    toks: &'a [String],
+    pos: usize,
+    defined: BTreeSet<String>,
+    next_var_id: usize,
+}
+
+impl<'a> PccSsaParser<'a> {
+    fn peek(&self) -> Option<&str> {
+        self.toks.get(self.pos).map(String::as_str)
+    }
+
+    fn next(&mut self) -> Result<String, PccElfError> {
+        let t = self
+            .toks
+            .get(self.pos)
+            .ok_or_else(|| {
+                PccElfError::new("E_PCC_SSA_PARSE", "unexpected end of noble-ssa/0 input")
+            })?
+            .clone();
+        self.pos += 1;
+        Ok(t)
+    }
+
+    fn expect(&mut self, expected: &str) -> Result<(), PccElfError> {
+        let got = self.next()?;
+        if got != expected {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                format!("expected `{expected}`, got `{got}`"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn skip_semis(&mut self) {
+        while self.peek() == Some(";") {
+            self.pos += 1;
+        }
+    }
+
+    fn define_var(&mut self, name: &str) -> Result<usize, PccElfError> {
+        if !name.starts_with('%') {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                format!("SSA variable `{name}` must start with `%`"),
+            ));
+        }
+        if !self.defined.insert(name.to_string()) {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                format!("SSA variable `{name}` defined more than once"),
+            ));
+        }
+        let id = self.next_var_id;
+        self.next_var_id += 1;
+        Ok(id)
+    }
+
+    fn parse_operand(&mut self) -> Result<SsaOperand, PccElfError> {
+        let tok = self.next()?;
+        if tok.starts_with('%') {
+            return Ok(SsaOperand::Var(tok));
+        }
+        if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+            let u = u64::from_str_radix(hex, 16).map_err(|_| {
+                PccElfError::new("E_PCC_SSA_PARSE", format!("invalid hex literal `{tok}`"))
+            })?;
+            return Ok(SsaOperand::Int(u as i64));
+        }
+        if let Ok(v) = tok.parse::<i64>() {
+            return Ok(SsaOperand::Int(v));
+        }
+        Err(PccElfError::new(
+            "E_PCC_SSA_PARSE",
+            format!("unsupported or invalid i64 operand `{tok}`"),
+        ))
+    }
+
+    fn resolve_operand(
+        op: &SsaOperand,
+        env: &BTreeMap<String, usize>,
+    ) -> Result<PccSsaOperand, PccElfError> {
+        match op {
+            SsaOperand::Int(v) => Ok(PccSsaOperand::Imm(*v)),
+            SsaOperand::Var(name) => env
+                .get(name)
+                .copied()
+                .map(PccSsaOperand::Var)
+                .ok_or_else(|| {
+                    PccElfError::new(
+                        "E_PCC_SSA_PARSE",
+                        format!("undefined SSA variable `{name}`"),
+                    )
+                }),
+        }
+    }
+
+    fn parse_block(
+        &mut self,
+        parent_env: &BTreeMap<String, usize>,
+        expect_yield: bool,
+    ) -> Result<(Vec<PccSsaStmt>, PccSsaOperand), PccElfError> {
+        self.expect("{")?;
+        let mut env = parent_env.clone();
+        let mut stmts = Vec::new();
+        let mut result: Option<PccSsaOperand> = None;
+
+        loop {
+            self.skip_semis();
+            match self.peek() {
+                Some("}") => {
+                    self.next()?;
+                    break;
+                }
+                Some("yield") => {
+                    if !expect_yield {
+                        return Err(PccElfError::new(
+                            "E_PCC_SSA_PARSE",
+                            "unexpected `yield` outside `if` branch",
+                        ));
+                    }
+                    self.next()?;
+                    let op = self.parse_operand()?;
+                    result = Some(Self::resolve_operand(&op, &env)?);
+                    self.skip_semis();
+                    self.expect("}")?;
+                    break;
+                }
+                Some("ret") => {
+                    if expect_yield {
+                        return Err(PccElfError::new(
+                            "E_PCC_SSA_PARSE",
+                            "unexpected `ret` inside `if` branch (expected `yield`)",
+                        ));
+                    }
+                    self.next()?;
+                    let op = self.parse_operand()?;
+                    result = Some(Self::resolve_operand(&op, &env)?);
+                    self.skip_semis();
+                    self.expect("}")?;
+                    break;
+                }
+                Some(tok) if tok.starts_with('%') => {
+                    let dst = self.next()?;
+                    let dst_id = self.define_var(&dst)?;
+                    self.expect("=")?;
+                    let stmt = match self.peek() {
+                        Some("if") => {
+                            self.next()?;
+                            let cond_op = self.parse_operand()?;
+                            let cond = Self::resolve_operand(&cond_op, &env)?;
+                            let (then_stmts, then_yield) = self.parse_block(&env, true)?;
+                            self.expect("else")?;
+                            let (else_stmts, else_yield) = self.parse_block(&env, true)?;
+                            PccSsaStmt::Ite {
+                                dst: dst_id,
+                                cond,
+                                then_stmts,
+                                then_yield,
+                                else_stmts,
+                                else_yield,
+                            }
+                        }
+                        Some(_) => {
+                            let op = self.next()?;
+                            let mut args = vec![self.parse_operand()?];
+                            while self.peek() == Some(",") {
+                                self.next()?;
+                                args.push(self.parse_operand()?);
+                            }
+                            match (op.as_str(), args.as_slice()) {
+                                ("i64.neg", [a]) => PccSsaStmt::Neg {
+                                    dst: dst_id,
+                                    arg: Self::resolve_operand(a, &env)?,
+                                },
+                                (
+                                    bin_name @ ("i64.add" | "i64.sub" | "i64.mul" | "i64.xor"
+                                    | "i64.and" | "i64.or" | "i64.shl" | "i64.shr" | "i64.lt"
+                                    | "i64.eq"),
+                                    [a, b],
+                                ) => {
+                                    let bin_op = match bin_name {
+                                        "i64.add" => PccBinOp::Add,
+                                        "i64.sub" => PccBinOp::Sub,
+                                        "i64.mul" => PccBinOp::Mul,
+                                        "i64.xor" => PccBinOp::Xor,
+                                        "i64.and" => PccBinOp::And,
+                                        "i64.or" => PccBinOp::Or,
+                                        "i64.shl" => PccBinOp::Shl,
+                                        "i64.shr" => PccBinOp::Shr,
+                                        "i64.lt" => PccBinOp::Lt,
+                                        "i64.eq" => PccBinOp::Eq,
+                                        _ => unreachable!(),
+                                    };
+                                    PccSsaStmt::Bin {
+                                        dst: dst_id,
+                                        op: bin_op,
+                                        lhs: Self::resolve_operand(a, &env)?,
+                                        rhs: Self::resolve_operand(b, &env)?,
+                                    }
+                                }
+                                _ => {
+                                    return Err(PccElfError::new(
+                                        "E_PCC_UNSUPPORTED_SSA",
+                                        format!(
+                                            "unsupported noble-ssa/0 op `{op}` with {} arg(s)",
+                                            args.len()
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        None => {
+                            return Err(PccElfError::new(
+                                "E_PCC_SSA_PARSE",
+                                "unexpected EOF after `=`",
+                            ));
+                        }
+                    };
+                    env.insert(dst, dst_id);
+                    stmts.push(stmt);
+                }
+                other => {
+                    return Err(PccElfError::new(
+                        "E_PCC_SSA_PARSE",
+                        format!("unexpected token in noble-ssa/0 block: {other:?}"),
+                    ));
+                }
+            }
+        }
+
+        let ret_op = result.ok_or_else(|| {
+            PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                if expect_yield {
+                    "missing `yield` at end of `if` branch"
+                } else {
+                    "missing `ret` at end of function body"
+                },
+            )
+        })?;
+        Ok((stmts, ret_op))
+    }
+
+    fn parse_fn(&mut self) -> Result<PccSsaFunction, PccElfError> {
+        self.defined.clear();
+        self.next_var_id = 0;
+        self.expect("fn")?;
+        let name = self.next()?;
+        self.expect("(")?;
+        let mut params = Vec::new();
+        let mut env = BTreeMap::new();
+        while self.peek() != Some(")") {
+            if self.peek() == Some("buf") {
+                return Err(PccElfError::new(
+                    "E_PCC_UNSUPPORTED_SSA",
+                    "buffer parameters are outside the pure-i64 BTV subset",
+                ));
+            }
+            let pname = self.next()?;
+            let id = self.define_var(&pname)?;
+            self.expect(":")?;
+            let ty = self.next()?;
+            if ty != "i64" {
+                return Err(PccElfError::new(
+                    "E_PCC_UNSUPPORTED_SSA",
+                    format!("unsupported parameter type `{ty}` (expected `i64`)"),
+                ));
+            }
+            if id >= 4 {
+                return Err(PccElfError::new(
+                    "E_PCC_UNSUPPORTED_SSA",
+                    "functions with >4 scalar i64 parameters are outside the 4-arg System V BTV subset",
+                ));
+            }
+            env.insert(pname.clone(), id);
+            params.push(pname);
+            if self.peek() == Some(",") {
+                self.next()?;
+            }
+        }
+        self.expect(")")?;
+        self.expect("->")?;
+        let ret_ty = self.next()?;
+        if ret_ty != "i64" {
+            return Err(PccElfError::new(
+                "E_PCC_UNSUPPORTED_SSA",
+                format!("unsupported return type `{ret_ty}` (expected `i64`)"),
+            ));
+        }
+        let (stmts, ret) = self.parse_block(&env, false)?;
+        Ok(PccSsaFunction {
+            name,
+            params,
+            stmts,
+            ret,
+        })
+    }
+}
+
+/// Parses a `noble-ssa/0` source string and selects the requested function `<fn_name>`,
+/// enforcing the strict `MAX_PCC_SSA_BYTES` DoS cap.
+pub fn parse_pcc_ssa_function(
+    ssa_source: &str,
+    expected_fn_name: &str,
+) -> Result<PccSsaFunction, PccElfError> {
+    if ssa_source.len() > MAX_PCC_SSA_BYTES {
+        return Err(PccElfError::new(
+            "E_PCC_SSA_TOO_LARGE",
+            format!(
+                "SSA source ({} bytes) exceeds maximum allowed {MAX_PCC_SSA_BYTES} bytes",
+                ssa_source.len()
+            ),
+        ));
+    }
+    let toks = tokenize_pcc_ssa(ssa_source);
+    if toks.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_SSA_PARSE",
+            "empty noble-ssa/0 source",
+        ));
+    }
+    let mut parser = PccSsaParser {
+        toks: &toks,
+        pos: 0,
+        defined: BTreeSet::new(),
+        next_var_id: 0,
+    };
+    let mut found = Vec::new();
+    while parser.peek().is_some() {
+        parser.skip_semis();
+        if parser.peek().is_none() {
+            break;
+        }
+        found.push(parser.parse_fn()?);
+    }
+    let matches: Vec<PccSsaFunction> = found
+        .into_iter()
+        .filter(|f| f.name == expected_fn_name)
+        .collect();
+    match matches.len() {
+        0 => Err(PccElfError::new(
+            "E_PCC_SSA_FN_MISMATCH",
+            format!("function `{expected_fn_name}` not found in noble-ssa/0 source"),
+        )),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => Err(PccElfError::new(
+            "E_PCC_SSA_PARSE",
+            format!("duplicate function `{expected_fn_name}` in noble-ssa/0 source"),
+        )),
+    }
+}
+
+
+/// Candid Trusted Computing Base (TCB) disclosure embedded in every PCC JSON receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TcbDisclosure {
+    pub schema: String,
+    pub lean_kernel: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lean_binary_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub libleanshared_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub libinit_shared_sha256: String,
+    #[serde(default)]
+    pub nix_store_anchored: bool,
+    pub source_closure_anchored: bool,
+    pub olean_manifest_pinned: bool,
+    pub bv_decide_native_checker: String,
+    pub isa_semantics_model: String,
+    pub rust_verifier_frontend: String,
+    pub host_wx_execution_harness: String,
+    pub olean_cache_trust_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_kernel_recheck: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_mem_tcb_disclosure(
+    lean_version: &str,
+    lean_binary_sha256: &str,
+    libleanshared_sha256: &str,
+    libinit_shared_sha256: &str,
+    nix_store_anchored: bool,
+    source_closure_anchored: bool,
+    olean_manifest_pinned: bool,
+    cold_verify: bool,
+    unbounded: bool,
+    avx2_pure_kernel: bool,
+    avx512_pure_kernel: bool,
+    independent_kernel_verified: bool,
+) -> TcbDisclosure {
+    let pure_kernel = avx2_pure_kernel || avx512_pure_kernel;
+    TcbDisclosure {
+        schema: PCC_TCB_DISCLOSURE_SCHEMA.to_string(),
+        lean_kernel: format!(
+            "{lean_version} kernel typechecker (lean SHA-256 {lean_binary_sha256}, libleanshared.so SHA-256 {libleanshared_sha256}, libInit_shared.so SHA-256 {libinit_shared_sha256}, nix_store_anchored={nix_store_anchored}, scrubbed env)"
+        ),
+        lean_binary_sha256: lean_binary_sha256.to_string(),
+        libleanshared_sha256: libleanshared_sha256.to_string(),
+        libinit_shared_sha256: libinit_shared_sha256.to_string(),
+        nix_store_anchored,
+        source_closure_anchored,
+        olean_manifest_pinned,
+        bv_decide_native_checker: if pure_kernel {
+            "NONE (100% pure Lean 4.35 kernel proofs ONLY: [propext, Classical.choice, Quot.sound], ZERO bv_decide/ofReduceBool native axioms!)".to_string()
+        } else if unbounded {
+            "Lean 4.35 ofReduceBool native LRAT proof checker + Lean C/LLVM native codegen for consumer-theorem bv_decide ONLY (ZERO library native axioms allowed)".to_string()
+        } else {
+            "Lean 4.35 ofReduceBool native LRAT proof checker + Lean C/LLVM native codegen for bv_decide (audited strictly against exact enumerated theorem and library axioms)".to_string()
+        },
+        isa_semantics_model: if avx512_pure_kernel {
+            "NobleMemSem + X86_64MemSem + X86_64LoopInv + X86_64Avx2Sem 512-bit ZMM AVX-512BW + k-mask + POPCNT full-u8 (0..255) decoder, ISA semantics, and pure-kernel arbitrary-n nibble-LUT BTV tactic (silicon-fuzzed against host Zen 5 CPU)".to_string()
+        } else if avx2_pure_kernel {
+            "NobleMemSem + X86_64MemSem + X86_64LoopInv + X86_64Avx2Sem 256-bit YMM AVX2 + POPCNT decoder, ISA semantics, and pure-kernel arbitrary-n nibble-LUT BTV tactic (silicon-fuzzed against host Zen 5 CPU)".to_string()
+        } else if unbounded {
+            "NobleMemSem + X86_64MemSem + X86_64LoopInv x86_64 decoder, ISA semantics, and arbitrary-n inductive loop-invariant soundness lemmas (silicon-fuzzed against host x86_64 CPU)".to_string()
+        } else {
+            "NobleMemSem + X86_64MemSem x86_64 decoder and ISA semantics (silicon-fuzzed against host x86_64 CPU)".to_string()
+        },
+        rust_verifier_frontend: "Pure safe Rust (#![forbid(unsafe_code)]) pcc_mem.rs + pcc_elf.rs loader-view ELF64 parser, strict carrier grammar sanitizer, SSA parser, immutable /nix/store/ path-anchored lean + libleanshared.so + libInit_shared.so + leanexport + nanoda_bin + leanchecker-paranoid SHA-256 pinning, env_clear() child scrubbing, unified BLAKE3 text hash domain, and nonce-bound Lean audit verifier".to_string(),
+        host_wx_execution_harness: "Zero-dlopen post-mprotect(RX) reusable opaque checked handle (CPUID+XGETBV -> mmap(RW) -> INT3-fill -> memcpy -> mprotect(RX) -> BLAKE3 directly on finalized RX page -> live hardware rsp/scope/disjointness checked invoke)".to_string(),
+        olean_cache_trust_model: if cold_verify {
+            "--cold-verify: zero pre-existing .olean reuse; compiled fresh inside ephemeral 0700 directory".to_string()
+        } else if olean_manifest_pinned {
+            "Private 0700 user-owned directory with atomic publication, per-file BLAKE3 manifest authentication, AND pinned external/compiled-in .olean BLAKE3 verification (fail-closed E_PCC_OLEAN_MANIFEST_UNAUTHENTICATED / E_PCC_OLEAN_CACHE_TAMPERED)".to_string()
+        } else {
+            "Private 0700 user-owned directory ($NOBLE_PCC_CACHE_DIR -> $XDG_CACHE_HOME/noble-pcc-olean -> $HOME/.cache/noble-pcc-olean) with atomic publication and mandatory per-file BLAKE3 manifest authentication (fail-closed E_PCC_OLEAN_CACHE_TAMPERED on mismatch)".to_string()
+        },
+        independent_kernel_recheck: if independent_kernel_verified {
+            Some("Verified by independent third-party Rust Lean 4 kernel (`leanexport` -> `nanoda_bin` with permitted_axioms=[propext,Classical.choice,Quot.sound] & unpermitted_axiom_hard_error=true) AND `leanchecker-paranoid --fresh`".to_string())
+        } else {
+            None
+        },
+    }
+}
+
+
+
+
+// === Extracted in Phase 3 TCB slimming ===
+/// Resolves the actual `lean` executable file on disk, hashes its raw bytes (plus sibling
+/// `../lib/lean/libleanshared.so`) with SHA-256, and enforces fail-closed pinning BEFORE spawning
+/// `lean` (`E_PCC_LEAN_BINARY_MISMATCH` / `E_PCC_LIBLEANSHARED_MISMATCH`).
+///
+/// Defeats `PATH`-swapped fake `lean` scripts/binaries and sibling `libleanshared.so` hijacks.
+pub fn resolve_and_verify_lean_binary(
+    lean_bin: &Path,
+    trust: &LeanTrustOptions,
+) -> Result<(PathBuf, String), PccElfError> {
+    let tc = resolve_and_verify_lean_toolchain(lean_bin, trust)?;
+    Ok((tc.lean_bin, tc.lean_binary_sha256))
+}
+
+/// Generates a fresh 128-bit cryptographic random hex nonce (32 lowercase hex chars)
+/// by reading 16 bytes from `/dev/urandom` in pure safe Rust.
+pub fn generate_audit_nonce_hex() -> Result<String, PccElfError> {
+    let mut raw = [0u8; 16];
+    let mut f = fs::File::open("/dev/urandom").map_err(|e| {
+        PccElfError::new(
+            "E_PCC_ENTROPY_UNAVAILABLE",
+            format!("failed opening /dev/urandom for audit nonce: {e}"),
+        )
+    })?;
+    f.read_exact(&mut raw).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_ENTROPY_UNAVAILABLE",
+            format!("failed reading 16 bytes from /dev/urandom: {e}"),
+        )
+    })?;
+    let mut hex = String::with_capacity(32);
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Verifies `path` is a regular file (NEVER a symlink), owned by `expected_uid`,
+/// with `mode & 0o022 == 0` (not group- or world-writable).
+pub fn verify_private_cache_file(path: &Path, expected_uid: u32) -> Result<(), PccElfError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("missing or unreadable cached file {}: {e}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(PccElfError::new(
+            "E_PCC_CACHE_SYMLINK_FORBIDDEN",
+            format!("refusing symlinked PCC `.olean` cache file: {}", path.display()),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(PccElfError::new(
+            "E_PCC_OLEAN_CACHE_TAMPERED",
+            format!("cached `.olean` entry is not a regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        if meta.uid() != expected_uid {
+            return Err(PccElfError::new(
+                "E_PCC_CACHE_INSECURE_PERMS",
+                format!(
+                    "cached `.olean` file {} owned by uid {} (expected current uid {expected_uid})",
+                    path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+        let mode = meta.mode() & 0o7777;
+        if (mode & 0o022) != 0 {
+            return Err(PccElfError::new(
+                "E_PCC_CACHE_INSECURE_PERMS",
+                format!(
+                    "cached `.olean` file {} has insecure writable mode {:04o} (must satisfy mode & 0o022 == 0)",
+                    path.display(),
+                    mode
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates strict carrier grammar for function names (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`).
+/// Validates strict lowercase hex byte string (`^([0-9a-f]{2}){1,MAX_PCC_TEXT_BYTES}$`).
+pub fn validate_carrier_hex_bytes(hex: &str, max_bytes: usize) -> Result<(), PccElfError> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || (hex.len() / 2) > max_bytes {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            format!(
+                "invalid carrier hex bytes length {} (must be non-empty even hex up to {} bytes)",
+                hex.len(),
+                max_bytes
+            ),
+        ));
+    }
+    if !hex
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            "invalid carrier hex bytes: must contain only lowercase [0-9a-f] digits",
+        ));
+    }
+    Ok(())
+}
+
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use noble_pcc::pcc_elf::{
-        DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, ELF64_EHDR_SIZE, ELF64_SHDR_MIN_SIZE, ELFCLASS64,
-        ELFDATA2LSB, ELF_MAGIC, MAX_PCC_TEXT_BYTES,
-    };
+    DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, ELF64_EHDR_SIZE, ELF64_SHDR_MIN_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, MAX_PCC_TEXT_BYTES,
+};
 
     const ELF64_PHDR_MIN_SIZE: usize = 56;
     const ELF64_SYM_SIZE: usize = 24;

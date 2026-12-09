@@ -19,26 +19,24 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use noble_pcc::pcc_elf::{
-    apply_scrubbed_lean_env, apply_scrubbed_lean_env_with_paths, build_mem_tcb_disclosure,
-    compute_proof_cache_key, create_exclusive_private_sandbox_dir,
-    create_unique_private_sandbox_root, extract_elf_symbol_text, generate_audit_nonce_hex,
-    hash_pcc_ssa_source, normalize_hash_64_hex, resolve_and_verify_independent_kernel_tools,
-    resolve_and_verify_lean_toolchain, validate_carrier_fn_name, validate_carrier_hex_bytes,
-    validate_carrier_ssa_ident, LeanTrustOptions, PccElfError, TcbDisclosure,
-    DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, ELF64_EHDR_SIZE, ELF64_SHDR_MIN_SIZE, ELFCLASS64,
-    ELFDATA2LSB, ELF_MAGIC, MAX_PCC_NOTE_BYTES, MAX_PCC_SSA_BYTES, MAX_PCC_TEXT_BYTES,
-    PCC_AUDIT_NONCE_PREFIX, PCC_NOTE_OWNER, PCC_NOTE_SECTION, PCC_NOTE_TYPE_PROOF,
-    PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
-    PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256, SHN_LORESERVE, SHN_XINDEX, SHT_NOTE,
+    apply_scrubbed_lean_env, apply_scrubbed_lean_env_with_paths, create_exclusive_private_sandbox_dir, create_unique_private_sandbox_root, extract_elf_symbol_text, hash_pcc_ssa_source, normalize_hash_64_hex, resolve_and_verify_independent_kernel_tools, resolve_and_verify_lean_toolchain, validate_carrier_fn_name, validate_carrier_ssa_ident, LeanTrustOptions, PccElfError, DEFAULT_LEAN_BIN, DEFAULT_PROOF_DIR, ELF64_EHDR_SIZE, ELF64_SHDR_MIN_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, MAX_PCC_NOTE_BYTES, MAX_PCC_SSA_BYTES, MAX_PCC_TEXT_BYTES, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256, SHN_LORESERVE, SHN_XINDEX, SHT_NOTE,
 };
-use noble_pcc::pcc_report::{PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3, REQUIRED_NANODA_STACK_BYTES};
+use crate::pcc_elf_btv::{
+    generate_audit_nonce_hex, validate_carrier_hex_bytes,
+};
+use crate::pcc_elf_btv::{
+    build_mem_tcb_disclosure, compute_proof_cache_key, TcbDisclosure, PCC_AUDIT_NONCE_PREFIX, PCC_NOTE_OWNER, PCC_NOTE_SECTION, PCC_NOTE_TYPE_PROOF,
+};
+use noble_pcc::pcc_report::{
+    PINNED_RESP_INDEX_AVX512_SEMANTICS_BLAKE3, REQUIRED_NANODA_STACK_BYTES,
+};
 use noble_pcc::refinement_store::{ProofScope, DEFAULT_UNBOUNDED_MAX_ADMISSIBLE_LEN};
 
 use crate::pcc_elf_btv::{
     ensure_authenticated_oleans, EnsureOleansRequest, VerifyElfPccFailure,
 };
 
-pub use noble_pcc::pcc_mem::*;
+pub use crate::pcc_mem_core::*;
 
 /// Strictly data-only ELF `.note.noble.proof` JSON payload
 /// (`noble-pcc-mem-btv/v2` bounded or `noble-pcc-mem-btv/v3` scoped/unbounded).
@@ -3620,9 +3618,11 @@ pub fn default_mem_lean_bin() -> PathBuf {
 mod tests {
     use super::*;
     use noble_pcc::pcc_elf::{
-        current_effective_uid, hash_pcc_text_bytes, verify_private_cache_dir,
-        PCC_OLEAN_MANIFEST_SCHEMA,
-    };
+    current_effective_uid, hash_pcc_text_bytes, verify_private_cache_dir,
+};
+use crate::pcc_elf_btv::{
+    PCC_OLEAN_MANIFEST_SCHEMA,
+};
     use crate::pcc_elf_btv::{verify_authenticated_olean_entry, OleanCacheManifest};
 
     #[test]

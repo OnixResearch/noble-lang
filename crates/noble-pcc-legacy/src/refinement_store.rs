@@ -39,8 +39,7 @@ use noble_ssa::ssa_surface::{
 
 use noble_pcc::linkset::{PCC_TRUST_MODEL_DUAL_KERNEL, PCC_TRUST_MODEL_LEAN_ONLY};
 use noble_pcc::pcc_elf::{
-    hash_pcc_ssa_source, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
-    PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
+    hash_pcc_ssa_source, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
 };
 use noble_pcc::pcc_leaf::{ExpectedManifestPin, ManifestFileLock};
 use crate::pcc_mem::{
@@ -51,9 +50,9 @@ use crate::pcc_mem::{
     PCC_MEM_PROOF_SCHEMA_V3,
 };
 use noble_pcc::pcc_report::{
-    validate_non_placeholder_digest, PinnedMemProofEntry, PinnedMemProofManifest,
-    REQUIRED_NANODA_STACK_BYTES,
+    validate_non_placeholder_digest, REQUIRED_NANODA_STACK_BYTES,
 };
+use crate::pcc_report::{verify_mem_receipt_isa_consistency, PinnedMemProofEntry, PinnedMemProofManifest};
 
 pub const REFINEMENT_STORE_SCHEMA: &str = "noble-refinement-store/v1";
 pub const REFINEMENT_RECORD_DOMAIN: &str = "noble-refinement-record/v1";
@@ -2786,7 +2785,7 @@ impl NativePccContractBinding {
         // R45-P2-2: Share the exact `pcc_report::verify_mem_receipt_isa_consistency` check so
         // contradictory `requires_avx2_popcnt` / `requires_avx512bw` disclosures fail closed with
         // `E_PCC_REPORT_ISA_MISMATCH` rather than being silently ORed with `proof_mode`.
-        noble_pcc::pcc_report::verify_mem_receipt_isa_consistency(receipt)
+        verify_mem_receipt_isa_consistency(receipt)
             .map_err(|e| RefinementError::new(&e.code, &e.message))?;
 
         let native_max_admissible_len = match proof_scope {
@@ -7675,7 +7674,7 @@ mod tests {
         name: &str,
         entries: Vec<PinnedMemProofEntry>,
     ) -> PinnedMemProofManifest {
-        use noble_pcc::pcc_report::{PinnedMemProofManifestFile, PCC_MEM_MANIFEST_SCHEMA};
+        use crate::pcc_report::{PinnedMemProofManifestFile, PCC_MEM_MANIFEST_SCHEMA};
 
         let path = dir.join(format!("{name}.json"));
         let file = PinnedMemProofManifestFile {
@@ -7779,7 +7778,7 @@ mod tests {
                 nanoda_passed: true,
                 nanoda_ms: 12,
                 nanoda_declarations_checked: 64,
-                nanoda_stack_size_bytes: REQUIRED_NANODA_STACK_BYTES,
+                nanoda_stack_size_bytes: noble_pcc::pcc_report::REQUIRED_NANODA_STACK_BYTES,
                 leanchecker_paranoid_passed: true,
                 leanchecker_paranoid_ms: 34,
                 leanexport_ms: 8,
@@ -7841,7 +7840,7 @@ mod tests {
             stmt_blake3,
             olean_cache_mode: "pinned".to_string(),
             independent_kernel_recheck: ind,
-            tcb_disclosure: noble_pcc::pcc_elf::build_mem_tcb_disclosure(
+            tcb_disclosure: crate::pcc_elf_btv::build_mem_tcb_disclosure(
                 "Lean 4.35.0",
                 PINNED_LEAN_435_BINARY_SHA256,
                 "",

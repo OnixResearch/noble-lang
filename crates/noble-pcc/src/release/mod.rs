@@ -34,7 +34,10 @@ pub mod receipt;
 mod runner;
 pub mod spec_manifest;
 
-pub use check::{BoundObligation, DevDiagnostic, ReleaseChecker, ReleaseEvidence, Subject};
+pub use check::{
+    certify_option_b, certify_option_b_export, BoundObligation, DevDiagnostic,
+    OptionBCertifyRequest, OptionBExportCertifyRequest, ReleaseChecker, ReleaseEvidence, Subject,
+};
 pub use custody::{
     AdmittedBaseClosure, ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin,
     ReleaseDenial, SourceSnapshot, LEGACY_DUAL_KERNEL_TRUST_MODEL, RELEASE_NANODA_STACK_BYTES,
