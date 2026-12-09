@@ -23,6 +23,13 @@ Commands:
   verify [args...]             Invoke trusted `target/release/noble-pcc`
   lower [args...]              Invoke untrusted `target/release/noble-lower`
   package [args...]            Invoke untrusted `target/release/noble-package`
+  witness [args...]            Invoke `target/release/noble-witness-check`
+  boundary-audit [args...]     Invoke trusted `target/release/noble-pcc boundary-audit`
+  skill list                   List bundled AI agent skills (`skills/`)
+  skill show <name>            Print a bundled skill's `SKILL.md` (closed allowlist)
+  skill install --target <dir> [--skill <name>]
+                               Install bundled skills safely into `<dir>/<skill>/SKILL.md`
+  mcp [args...]                Run untrusted Noble MCP JSON-RPC 2.0 stdio server (`tools/noble-mcp/server.mjs`)
   pqc-silicon [args...]        Run CNSA 2.0 PQC Zen 5 PROT_NONE silicon parity (`./tools/pqc-silicon-harness/run-all.sh`)
   help                         Show this help message
 
@@ -48,6 +55,235 @@ run_release_bin() {
     exit 1
   fi
   exec "$bin_path" "$@"
+}
+
+SKILL_ALLOWLIST=(
+  "noble-spec-authoring"
+  "noble-nssa-synth"
+  "noble-proof-scaling"
+  "noble-boundary-audit"
+)
+
+is_allowed_skill() {
+  local candidate="$1"
+  local s
+  for s in "${SKILL_ALLOWLIST[@]}"; do
+    if [ "$s" = "$candidate" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+skill_source_file() {
+  local name="$1"
+  local skill_dir="$REPO_ROOT/skills/$name"
+  local skill_file="$skill_dir/SKILL.md"
+  if [ -L "$skill_dir" ] || [ ! -d "$skill_dir" ] || [ -L "$skill_file" ] || [ ! -f "$skill_file" ]; then
+    echo "ERROR: bundled skill file missing or invalid (must be non-symlink regular file): skills/$name/SKILL.md" >&2
+    exit 1
+  fi
+  printf '%s\n' "$skill_file"
+}
+
+skill_frontmatter_description() {
+  local skill_file="$1"
+  awk '
+    NR == 1 && $0 == "---" { in_fm = 1; next }
+    in_fm && $0 == "---" { exit }
+    in_fm && /^description:[[:space:]]*/ {
+      sub(/^description:[[:space:]]*/, "", $0)
+      print $0
+      exit
+    }
+  ' "$skill_file"
+}
+
+cmd_skill_list() {
+  if [ $# -ne 0 ]; then
+    echo "ERROR: 'noble skill list' takes no arguments" >&2
+    exit 2
+  fi
+  local s skill_file desc
+  for s in "${SKILL_ALLOWLIST[@]}"; do
+    skill_file="$(skill_source_file "$s")"
+    desc="$(skill_frontmatter_description "$skill_file")"
+    printf '%-24s %s\n' "$s" "$desc"
+  done
+}
+
+cmd_skill_show() {
+  if [ $# -ne 1 ]; then
+    echo "ERROR: usage: ./scripts/noble skill show <name>" >&2
+    exit 2
+  fi
+  local name="$1"
+  if ! is_allowed_skill "$name"; then
+    echo "ERROR: unknown skill '$name'. Allowed: ${SKILL_ALLOWLIST[*]}" >&2
+    exit 2
+  fi
+  local skill_file
+  skill_file="$(skill_source_file "$name")"
+  cat "$skill_file"
+}
+
+cmd_skill_install() {
+  local target_dir=""
+  local selected_skills=()
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target)
+        if [ $# -lt 2 ]; then
+          echo "ERROR: --target requires a directory argument" >&2
+          exit 2
+        fi
+        target_dir="$2"
+        shift 2
+        ;;
+      --target=*)
+        target_dir="${1#--target=}"
+        shift 1
+        ;;
+      --skill)
+        if [ $# -lt 2 ]; then
+          echo "ERROR: --skill requires a skill name argument" >&2
+          exit 2
+        fi
+        if ! is_allowed_skill "$2"; then
+          echo "ERROR: unknown skill '$2'. Allowed: ${SKILL_ALLOWLIST[*]}" >&2
+          exit 2
+        fi
+        selected_skills+=("$2")
+        shift 2
+        ;;
+      --skill=*)
+        local sname="${1#--skill=}"
+        if ! is_allowed_skill "$sname"; then
+          echo "ERROR: unknown skill '$sname'. Allowed: ${SKILL_ALLOWLIST[*]}" >&2
+          exit 2
+        fi
+        selected_skills+=("$sname")
+        shift 1
+        ;;
+      *)
+        echo "ERROR: unknown argument for 'noble skill install': $1" >&2
+        echo "Usage: ./scripts/noble skill install --target <dir> [--skill <name>]" >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  if [ -z "$target_dir" ]; then
+    echo "ERROR: usage: ./scripts/noble skill install --target <dir> [--skill <name>]" >&2
+    exit 2
+  fi
+
+  # Strip trailing slashes (except root "/") so -L tests the target itself rather than dereferencing.
+  local target_clean="$target_dir"
+  while [ "${#target_clean}" -gt 1 ] && [ "${target_clean%/}" != "$target_clean" ]; do
+    target_clean="${target_clean%/}"
+  done
+
+  if [ -L "$target_clean" ]; then
+    echo "ERROR: E_SKILL_SYMLINK_TARGET: refusing to install into symlink target '$target_dir'" >&2
+    exit 1
+  fi
+  if [ -e "$target_clean" ] && [ ! -d "$target_clean" ]; then
+    echo "ERROR: target path exists and is not a directory: '$target_dir'" >&2
+    exit 1
+  fi
+
+  if [ "${#selected_skills[@]}" -eq 0 ]; then
+    selected_skills=("${SKILL_ALLOWLIST[@]}")
+  fi
+
+  # Fail-closed preflight across ALL selected skills before mutating the target tree.
+  local s src_file dest_dir dest_file
+  for s in "${selected_skills[@]}"; do
+    src_file="$(skill_source_file "$s")"
+    dest_dir="$target_clean/$s"
+    dest_file="$dest_dir/SKILL.md"
+    if [ -L "$dest_dir" ]; then
+      echo "ERROR: E_SKILL_SYMLINK_TARGET: refusing to install into symlink directory '$dest_dir'" >&2
+      exit 1
+    fi
+    if [ -e "$dest_dir" ] && [ ! -d "$dest_dir" ]; then
+      echo "ERROR: destination path exists and is not a directory: '$dest_dir'" >&2
+      exit 1
+    fi
+    if [ -L "$dest_file" ]; then
+      echo "ERROR: E_SKILL_SYMLINK_TARGET: refusing to overwrite symlink file '$dest_file'" >&2
+      exit 1
+    fi
+    if [ -e "$dest_file" ] && [ ! -f "$dest_file" ]; then
+      echo "ERROR: destination file exists and is not a regular file: '$dest_file'" >&2
+      exit 1
+    fi
+  done
+
+  mkdir -p "$target_clean"
+  if [ -L "$target_clean" ] || [ ! -d "$target_clean" ]; then
+    echo "ERROR: E_SKILL_SYMLINK_TARGET: target directory invalid after creation: '$target_dir'" >&2
+    exit 1
+  fi
+
+  for s in "${selected_skills[@]}"; do
+    src_file="$(skill_source_file "$s")"
+    dest_dir="$target_clean/$s"
+    dest_file="$dest_dir/SKILL.md"
+
+    mkdir -p "$dest_dir"
+    if [ -L "$dest_dir" ] || [ ! -d "$dest_dir" ]; then
+      echo "ERROR: E_SKILL_SYMLINK_TARGET: destination skill dir invalid: '$dest_dir'" >&2
+      exit 1
+    fi
+    if [ -L "$dest_file" ]; then
+      echo "ERROR: E_SKILL_SYMLINK_TARGET: refusing to overwrite symlink file '$dest_file'" >&2
+      exit 1
+    fi
+
+    install -m 0644 "$src_file" "$dest_file"
+    echo "installed $s -> $dest_file"
+  done
+}
+
+cmd_skill() {
+  if [ $# -eq 0 ]; then
+    echo "ERROR: usage: ./scripts/noble skill <list|show <name>|install --target <dir>>" >&2
+    exit 2
+  fi
+  local sub="$1"
+  shift
+  case "$sub" in
+    list)
+      cmd_skill_list "$@"
+      ;;
+    show)
+      cmd_skill_show "$@"
+      ;;
+    install)
+      cmd_skill_install "$@"
+      ;;
+    *)
+      echo "ERROR: unknown 'noble skill' subcommand '$sub' (expected list, show, or install)" >&2
+      exit 2
+      ;;
+  esac
+}
+
+resolve_bun_bin() {
+  if command -v bun >/dev/null 2>&1; then
+    command -v bun
+    return 0
+  fi
+  local pinned="/nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun"
+  if [ -x "$pinned" ]; then
+    printf '%s\n' "$pinned"
+    return 0
+  fi
+  echo "ERROR: 'bun' not found in PATH or pinned Nix store path" >&2
+  exit 1
 }
 
 if [ $# -eq 0 ]; then
@@ -83,6 +319,19 @@ case "$cmd" in
     ;;
   package)
     run_release_bin "noble-package" "$@"
+    ;;
+  witness)
+    run_release_bin "noble-witness-check" "$@"
+    ;;
+  boundary-audit)
+    run_release_bin "noble-pcc" "boundary-audit" "$@"
+    ;;
+  skill)
+    cmd_skill "$@"
+    ;;
+  mcp)
+    BUN_BIN="$(resolve_bun_bin)"
+    exec "$BUN_BIN" "$REPO_ROOT/tools/noble-mcp/server.mjs" "$@"
     ;;
   pqc-silicon)
     cd "$REPO_ROOT"
