@@ -329,7 +329,7 @@ pub struct VerifyStoreWorldPccReceipt {
     pub lean_ms: u64,
     pub axioms: Vec<String>,
     /// Honest disclosure of whether `sw_inclusive_resource_sound` (`validateStoreWorldLinked_inclusive_sound`)
-    /// was generated, axiom-audited, and dual-kernel verified (`totalSteps ≤ swInclusiveStepBound`).
+    /// passed triple-kernel checks (`totalSteps ≤ swInclusiveStepBound`, modeled x86-64 instructions/steps, never OoO cycles).
     #[serde(default)]
     pub inclusive_resource_verified: bool,
     /// Honest disclosure of whether `sw_entry_pre_nonvacuous` (`checkSWEntryPreSat_sound_full`)

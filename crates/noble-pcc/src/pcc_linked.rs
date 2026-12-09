@@ -925,7 +925,7 @@ fn fmt_lean_chunks(def_name: &str, bytes: &[u8], out: &mut String) {
 /// theorem (either a built-in proved leaf kernel or a lifted `CertifiedCaller` exporting
 /// `caller_to_callee_contract_resource_sound`), allowing consumer statement generation to emit
 /// the companion `_inclusive_resource_sound` theorem invoking `validateLinkedBinary_inclusive_sound`
-/// (`totalSteps ≤ inclusiveStepBound`).
+/// (`totalSteps ≤ inclusiveStepBound`, unit: modeled x86-64 machine instructions / abstract steps, never OoO cycles).
 pub fn all_callees_support_inclusive_resource_sound(parsed: &ParsedScalarCallFn) -> bool {
     parsed.callees.iter().all(|c| {
         matches!(
@@ -1318,8 +1318,8 @@ pub fn render_consumer_linked_pcc_lean(
          \x20\x20exact hres\n\n"
     ));
 
-    // 7B. Companion inclusive resource-soundness theorem (`validateLinkedBinary_inclusive_sound`)
-    //     with non-vacuous concrete `lc.peakStackFn` and truly-inclusive Depth-3+ nested fuel!
+    // 7B. Companion inclusive resource-soundness theorem (`validateLinkedBinary_inclusive_sound`,
+    //     concrete `lc.peakStackFn`, Depth-3+ nested fuel; unit: modeled x86-64 instructions / abstract steps, never OoO cycles)
     if let Some(ref res_proofs) = resource_proofs {
         out.push_str(&format!(
             "theorem {mod_prefix}_callees_resource_sound\n\
