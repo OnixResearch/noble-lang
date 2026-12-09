@@ -1,8 +1,8 @@
 # Noble (`OnixResearch/noble-lang`)
 
-**Noble** is an **AI-authored, 100% BLAKE3 content-addressed Proof-Carrying Code (PCC) substrate** verified down to exact target machine bytes in **pure Lean 4.35** (`⊆ ["propext", "Classical.choice", "Quot.sound"]` — `0 sorryAx`, `0` native `bv_decide` / `native_decide` axioms), independently replayed across **three proof kernels** (`nanoda_bin` under strict `8 MiB` stack, `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh`), backed by a **Verus-verified `#![no_std]` TCB core** (`noble-pcc-core`, `400/400` verified obligations, `0` errors).
+**Noble** is an **AI-authored, 100% BLAKE3 content-addressed Proof-Carrying Code (PCC) substrate** verified down to exact target machine bytes in **pure Lean 4.35** (`⊆ ["propext", "Classical.choice", "Quot.sound"]` — `0 sorryAx`, `0` native `bv_decide` / `native_decide` axioms), independently replayed across **three proof kernels** (`nanoda_bin` under strict `8 MiB` stack, `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh`), backed by a **Verus-verified `#![no_std]` TCB core** (`noble-pcc-core`, `400/400` obligations, `0` errors) whose **3 production TCB modules are 100.0% Zero-Z3 Vermilion-verified** (`680/680` obligations, `57/57` functions `#vrml_audit`-clean).
 
-**Humans never write `.nssa`.** Humans freeze and approve target-agnostic behavioral specifications (`spec_id -> contract_id -> abi_id`) via Dual-Spec Dossiers (`100%` mutation kill rate) and consume verified foreign boundaries; AI agents author and optimize `.nssa` implementations, while the minimal trusted consumer (`noble-pcc`) admits or rejects exact machine bytes fail-closed.
+**Humans never write `.nssa`.** Humans freeze and approve target-agnostic behavioral specifications (`spec_id -> contract_id -> abi_id`) via Dual-Spec Dossiers (`100%` mutation kill rate + adversarial Spec-Breaker red-teaming) and consume verified foreign boundaries; AI agents author and optimize `.nssa` implementations and Lean proofs, while the minimal trusted consumer (`noble-pcc`) and standalone `noble-witness-check` admit or reject exact machine bytes fail-closed.
 
 > **Historical Notes:** Concatenative Noble v0 (`crates/noble-{kernel,contracts,wasm,cli,syndicate,ngraph*}`) is archived at git tag **`v0-final`** (`bf3f4403`). The `.ncore` surface frontend is deprecated/retired — all verified hot paths are authored directly in pure `Noble SSA` (`.nssa`).
 
@@ -10,66 +10,83 @@
 
 ## 1. Architecture: 4-Layer Content-Addressed Identity & Zero-Trust Separation
 
-Every specification, portable contract, target ABI, and verified artifact is identified across four decoupled BLAKE3 layers (`nssa_merkle`, `refinement_store`, `os_roles` v2 `SwImportId`, and `tools/noble-spec-dossier/`):
+Every specification, portable contract, target ABI, and verified artifact is identified across four decoupled BLAKE3 layers (`nssa_merkle`, `sw_merkle_bridge`, `refinement_store`, `os_roles` v2 `SwImportId`, and `tools/noble-spec-dossier/`):
 
 1. **`spec_id`** = `BLAKE3("noble-spec/v1", canon{pure_spec_ast, spec_sem_id})` — target- and ISA-agnostic behavioral spec, frozen via a Dual-Spec Dossier with `100%` mutation kill rate before implementation agents run.
 2. **`contract_id`** = `BLAKE3("noble-contract/v1", canon{spec_id, types, ownership, capabilities, sparse_grades, oom_success_region})` — portable capability/ownership/resource contract (sparse-grade invariant).
 3. **`abi_id`** = `BLAKE3("noble-abi/v1", canon{contract_id, target, calling_conv, max_stack_bytes, allowed_clobbers})` — concrete calling convention, stack bound, and clobber contract.
 4. **`impl_cert`** = `{ abi_id, artifact_blake3, core_sem_id, target_sem_id, checker_id, verification_tier, residual_assumptions, isa_required }` — exact verified artifact binding.
 
-Renaming variables, reformatting source, or moving files invalidates zero proofs. Untrusted compilers (`noble-lower`) NEVER author Lean theorem statements, proof tactics, or `ReleaseReceipt`s — `noble-pcc` owns statement generation, pins Lean sources/base `.olean`s in memory (`0o500`/`0o400` `src_snapshot/`), and checks exact loader-view ELF bytes from one immutable `LoaderImage`.
+Renaming variables, reformatting source, or moving files invalidates zero proofs. Untrusted compilers (`noble-lower`) and adapters (`tools/noble-mcp/`) NEVER author Lean theorem statements, proof tactics, or `ReleaseReceipt`s — `noble-pcc` owns statement generation, pins Lean sources/base closures in memory, enforces Option B confinement (`< 1 ms` pre-flight + `bwrap`+`prlimit`+`cBPF seccomp` + Merkle-pinned base & 3 standard axioms + triple-kernel replay), and checks exact loader-view ELF bytes from one immutable `LoaderImage`.
 
 ---
 
-## 2. 4-Crate Rust Workspace (`#![forbid(unsafe_code)]`)
+## 2. 8-Crate Rust Workspace (`#![forbid(unsafe_code)]`)
 
 ```text
 noble-lang/
-├── Cargo.toml                       # 4-crate workspace; workspace.lints.rust.unsafe_code = "forbid"
+├── Cargo.toml                       # 8-crate workspace; workspace.lints.rust.unsafe_code = "forbid"
 ├── crates/
 │   ├── noble-pcc-core/              # TRUSTED (Verus-verified #![no_std], 0 external deps):
-│   │                                #   ELF64 loader geometry, interval/extent math, 4-level PVH page-table audit (400/400)
-│   ├── noble-pcc/                   # TRUSTED (minimal consumer, ZERO dep on noble-lower):
-│   │                                #   LoaderImage<StaticPvh>, ReleaseChecker::certify, ExportDag AST verifier,
-│   │                                #   triple-kernel runner, bridge_audit, CertifiedRootGraph, ClaimRegistry,
-│   │                                #   and SP 800-208 LMS signature verification (`noble-pcc`)
+│   │                                #   ELF64 loader, interval/extent math (100% zero-Z3 Vermilion 680/680),
+│   │                                #   4-level PVH page-table & OS boot audit (400/400 Verus, 0 errors)
+│   ├── noble-pcc/                   # TRUSTED (minimal consumer: 44,992 prod LOC, -59.9% from 112,171;
+│   │                                #   ZERO dep on noble-lower/noble-research/noble-pcc-legacy/noble-embed):
+│   │                                #   LoaderImage<StaticPvh>, ReleaseChecker::certify, public certify_option_b
+│   │                                #   facade, <1 ms Option B syntactic pre-flight, bwrap+prlimit+cBPF seccomp
+│   │                                #   sandbox, parallel triple-kernel runner, SP 800-208 LMS manifests,
+│   │                                #   BoundObligationSexp, BoundaryAuditLedger, CertifiedRootGraph
+│   ├── noble-witness-check/         # TRUSTED (standalone out-of-tree witness checker, 1,457 prod LOC;
+│   │                                #   ZERO compiler/legacy/research/embed deps):
+│   │                                #   verify-lms-manifest, verify-receipt, verify-package-so,
+│   │                                #   verify-option-b-export, self-disclosure
 │   ├── noble-ssa/                   # MIXED (minimal parser/AST subset transitively in TCB):
-│   │                                #   .nssa StoreWorld/Call/BlockParam IR, alpha-normalized BLAKE3 Merkle hashing,
-│   │                                #   os_roles / v2 SwImportId, definite-assignment & linearity checks
-│   └── noble-lower/                 # UNTRUSTED (100% out of TCB):
-│                                    #   x86-64 StoreWorld & regalloc emitters, Pure Noble OS PVH builder,
-│                                    #   blind pre-screener (`noble-synth-check`), PIC `.so` packager (`noble-package`)
-├── kernels/                         # Pure .nssa kernels: os/, crypto/ (RFC 8439 + CNSA 2.0 PQC), gatekeeper/, nssa1/, nssa2/
+│   │                                #   .nssa StoreWorld/Call/BlockParam IR, noble-merkle-ssa/v1 alpha-normalized
+│   │                                #   BLAKE3 hashing, os_roles / v2 SwImportId, definite-assignment & linearity
+│   ├── noble-pcc-legacy/            # LEGACY (one-way dep ON noble-pcc): extracted pre-StoreWorld verifiers
+│   ├── noble-research/              # UNTRUSTED (out of TCB): experimental GPU/MLIR/MLX/RWKV-7/LSP prototypes
+│   ├── noble-lower/                 # UNTRUSTED (100% out of TCB): x86-64 StoreWorld/regalloc/AVX2 superopt
+│   │                                #   emitters, Pure Noble OS PVH builder, generic --dossier blind pre-screener
+│   │                                #   (`noble-synth-check`, 1-2 ms), PIC `.so` packager (`noble-package`)
+│   └── noble-embed/                 # CONSUMER BOUNDARY: hash-addressed Rust embedding (`noble_bind_contract!`)
+│                                    #   pinned to caller-supplied SP 800-208 LMS root public key
+├── kernels/                         # Pure .nssa kernels: os/, crypto/ (RFC 8439 + CNSA 2.0 PQC), gatekeeper/
 ├── verification/gpu-lower/proofs/   # Pure Lean 4.35 semantics & proofs (zero committed .olean files)
+├── skills/                          # 4 bundled AI agent skills (`./scripts/noble skill {list,show,install}`)
 ├── tools/
-│   ├── noble-spec-dossier/          # Frozen 4-layer Dual-Spec Dossiers (100% mutation kill rate)
-│   ├── pqc-silicon-harness/         # Reproducible AMD Zen 5 PROT_NONE + poisoned-stack PQC silicon parity runner
+│   ├── noble-mcp/                   # UNTRUSTED zero-dep JSON-RPC 2.0 stdio MCP server (`101/101` gate)
+│   ├── noble-spec-dossier/          # Frozen 4-layer Dual-Spec Dossiers (100% mutation kill) + Spec-Breaker
+│   ├── pqc-silicon-harness/         # Reproducible AMD Zen 5 PROT_NONE + poisoned-stack PQC silicon runner
 │   └── noble-wasm-unikernel/        # Direct .nssa -> .wasm compiler & browser WASM unikernel (T2)
-├── workflows/                       # Typed Lattice Nickel DAGs (`step3-build-admit-kvm.ncl`, `phase2-gatekeeper-package.ncl`)
-├── scripts/                         # `./scripts/noble` unified CLI, Verus/hygiene/KVM/PQC gates
-└── docs/                            # Architecture, workspace split audit, and source-first Mneme Vault (`docs/vault/*.adoc`)
+├── workflows/                       # Typed Lattice Nickel DAGs (`anneal-certify-pipeline.ncl`,
+│                                    #   `generic-synth-spec-breaker.ncl`, `step3-build-admit-kvm.ncl`,
+│                                    #   `phase2-gatekeeper-package.ncl`)
+├── scripts/                         # `./scripts/noble` thin CLI dispatcher, Verus/Vermilion/hygiene/KVM gates
+└── docs/                            # Architecture, workspace split audit, and source-first Mneme Vault (`docs/vault/`)
 ```
 
 **Strict One-Way TCB Dependency Graph** (enforced in CI via `cargo tree` + unit tests):
 - `noble-pcc-core` (**TRUSTED, Verus `#![no_std]`**) → *(zero dependencies)*
 - `noble-ssa` → `blake3`, `serde`, `serde_json`
-- `noble-pcc` (**TRUSTED**) → `noble-pcc-core`, `noble-ssa`, `blake3`, `serde`, `serde_json` *(NEVER depends on `noble-lower`)*
-- `noble-lower` (**UNTRUSTED**) → `noble-ssa`, `noble-pcc`, `blake3`, `serde`, `serde_json`
+- `noble-pcc` (**TRUSTED, `44,992` prod LOC**) → `noble-pcc-core`, `noble-ssa`, `blake3`, `serde`, `serde_json` *(NEVER depends on `noble-lower`, `noble-research`, `noble-pcc-legacy`, or `noble-embed`)*
+- `noble-witness-check` (**TRUSTED, `1,457` prod LOC**) → `noble-pcc`, `noble-pcc-core`, `noble-ssa`, `blake3`, `serde`, `serde_json` *(ZERO compiler, legacy, research, or embed dependencies)*
+- `noble-pcc-legacy`, `noble-research`, `noble-lower`, `noble-embed` → strictly outside `noble-pcc` and `noble-witness-check`
 
 ---
 
 ## 3. Headline Verified Results (Backed by Committed Vault Receipts)
 
-Every metric below is traced to committed receipts in [`docs/vault/05`..`09`](docs/vault/):
+Every metric below is traced to committed receipts in [`docs/vault/05`..`14`](docs/vault/) and current `main`:
 
 | Area | Artifact / Profile | Formal Verification & Empirical Parity | Receipt |
 |---|---|---|---|
-| **Step 2 Composed Authorized NVMe PVH** | `r5-hw-composed-authorized-nvme` (`45,056 B` PVH ELF, 5-node `CertifiedRootGraph`, `14` verified 3-way call sites, `0` direct non-root bridge edges) | Verus `400/400` 4-level PT audit + closed 4-child triple-kernel theorem `NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified` (`con-ron` `7,661` decls); unverified RX reduced **`58,007 B -> 6,623 B`** (**`-51,384 B` / `-88.58%`**); `13/13` live post-admission QEMU KVM `ObservedRun` checks (`1` authorized SQ1 doorbell, `0` post-revocation) | [Vault 06](docs/vault/06-step2-composed-auth-nvme-receipts.adoc) |
-| **Step 3 / 3B Blind Cross-Family AI Replacement** | `r5-hw-authorized-nvme-submit` (same frozen, unchanged `noble-pcc` admits Gemini 4 Neon Candidate A `3,523 B` AND blind clean-room Anthropic Fable 5.2 Candidate B `3,944 B`, `BLINDNESS_VIOLATIONS = 0`) | Option A parametric reflective checking (`NobleNvmeQueueReflectiveSem`, Step 3B `P1-2` hardened with zero external `cq_phase` antecedent, `con-ron` `9,120` decls); `0` per-candidate Lean files; `6,000`-call `PROT_NONE` + poisoned-stack AMD Zen 5 parity on both A & B; `14/14` post-admission QEMU KVM `ObservedRun` checks + crossed A/B negative controls | [Vault 07](docs/vault/07-step3-blind-ai-nvme-replacement-receipts.adoc), [Vault 08](docs/vault/08-step3b-phase2-optb-r5full-swarm-receipts.adoc) |
-| **`r5-hw-full` Connected NVMe + GPU PVH** | `ReleaseProfile::R5HwFull` (`os_nvme_queue_exec` `3,433 B` + `os_gpu_compositor_exec` `4,070 B`) | Frozen `r5-gpu-compositor.v1.json` (`2,010/2,010` dual-spec, `9/9` mutants killed) + `NobleGpuConnectedE2E.lean` (`17` triple-kernel theorems, `con-ron` `5,203` decls); `r5-hw-full` honestly GREEN with `7,503 B` covered (`53,937 B` unverified RX, `-4,070 B` vs `r5-hw-nvme-connected`) | [Vault 08](docs/vault/08-step3b-phase2-optb-r5full-swarm-receipts.adoc) |
-| **RFC 8439 ChaCha20-Poly1305 AEAD** | 4 pure-`.nssa` kernels (`chacha20_block`, `poly1305_mac`, `chacha20_poly1305_aead`, `rfc8439_ct_verify`, zero Clang/LLVM) | Frozen dossier (`512/512` cases, `10/10` mutants killed, exact RFC 8439 §2.3.2/§2.4.2/§2.5.2/§2.8.2 vectors) + `NobleRfc8439Sem.lean` (`16` triple-kernel theorems, incl. `436 B` `rfc8439_ct_verify` machine-byte proof) + **`12,020`** live Zen 5 `PROT_NONE` parity calls (`0` mismatches, `2,000/2,000` tamper rejections) | [Vault 08](docs/vault/08-step3b-phase2-optb-r5full-swarm-receipts.adoc) |
-| **CNSA 2.0 Post-Quantum Cryptography Suite + Trusted LMS** | 9 pure-`.nssa` kernels (FIPS 202 Keccak/SHA3-384/SHA3-512/SHAKE256, SP 800-208 LMS `LMS_SHAKE_M32_H5`/`LMOTS_SHAKE_N32_W8`, FIPS 203 ML-KEM-1024, FIPS 204 ML-DSA-87) + trusted `noble-pcc` LMS (`pqc_lms.rs`, `verify-lms-envelope`) | 3 frozen Dual-Spec Dossiers (`100%` mutation kill each) + **`62` triple-kernel Lean 4.35 theorems** (`15` LMS + `24` ML-KEM-1024 + `23` ML-DSA-87, incl. exact machine-byte proofs for all 3 CT decision gates: `700 B`, `922 B`, `1,536 B`) + **`17,820`** live AMD Zen 5 `PROT_NONE` + poisoned-stack parity calls via `tools/pqc-silicon-harness/run-all.sh` (`0` mismatches, `0` SIGSEGV, `0` ABI clobbers) | [Vault 09](docs/vault/09-cnsa2-pqc-lms-mlkem1024-receipts.adoc) |
-| **Pure-Noble Browser WASM Unikernel (`T2`)** | `tools/noble-wasm-unikernel/` (`nssa-to-wasm.mjs`, zero Clang/LLVM for Noble kernels) | Direct `.nssa -> .wasm` compilation, `NobleUnikernel.boot()` VM, terminable Web Worker peer isolation (`join/wasm-job-worker.mjs`) | [Vault 05](docs/vault/05-nssa2b-direction-and-open-boundaries.adoc) |
+| **TCB Shrinkage & Standalone Witness Checker** | `crates/noble-pcc/src/` (`112,171 -> 44,992` prod LOC, **`-59.9%`**) + standalone `crates/noble-witness-check` (`1,457` prod LOC, zero compiler/legacy deps) | Enforced by `./scripts/check-tcb-hygiene.sh` (`10/10` PASS, downward ceiling `PCC_LOC_CEILING=44992`), `cargo tree` zero-dep CI assertions, `#![forbid(unsafe_code)]`, zero `#[allow(...)]`, zero `Deserialize` on proof witnesses | [Vault 12](docs/vault/12-wave3-audit-tcb-slimming-mlkem-vermilion-receipts.adoc), [Vault 14](docs/vault/14-wave5-audit-keccak-sub50k-tcb-vermilion-100pct-core-receipts.adoc) |
+| **100.0% Zero-Z3 Vermilion Core Verification** | All 3 production `noble-pcc-core` TCB modules: `extent_math` (`135/135`), `interval_math` (`307/307`), `elf64_loader` (`238/238`) | **`680/680` obligations (`100.0%`), `57/57` functions `#vrml_audit`-clean** strictly on `["propext", "Classical.choice", "Quot.sound"]` with **zero Z3** (`all_target_modules_fully_verified: true` via `./scripts/verify-vermilion-core.sh`); pinned Verus (`400/400`, `0` errors) remains mandatory across all 9 modules | [Vault 14](docs/vault/14-wave5-audit-keccak-sub50k-tcb-vermilion-100pct-core-receipts.adoc) |
+| **Option B + Anneal AI-Native Upgrades** | `option_b_sandbox.rs`, `certify_option_b` façade, `BoundaryAuditLedger`, `skills/` (4 skills), `tools/noble-mcp/` (`101/101` gate) | `< 1 ms` default-deny syntactic pre-flight gate (`E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX`), `bwrap`+`prlimit`+`cBPF seccomp` (`Seccomp: 2`), Merkle-pinned 5,298-decl base + 3 standard axioms, parallel triple-kernel (`nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid`), LMS-signed `VerifiedSpecProfileManifest`, Serialize-only `BoundaryAuditLedger`, `101/101` MCP/skill confinement assertions | [Vault 10](docs/vault/10-100x-ai-native-swarm-receipts.adoc), [Vault 13](docs/vault/13-wave4-audit-mldsa87-phase3-tcb-vermilion-elf64-100-receipts.adoc) |
+| **CNSA 2.0 + RFC 8439 Machine-Byte Proofs** | Verbatim x86-64 binaries: **ChaCha20 (`4,226 B`)**, **ML-KEM-1024 NTT (`7,171 B`)**, **ML-DSA-87 NTT (`6,390 B`)**, **Keccak-f[1600]/SHA3/SHAKE256 (`14,509 B`)** | All 4 formally proved end-to-end (full algebraic specs, official KATs, universal `INTT(NTT(f)) = f` & convolution for ML-KEM/ML-DSA, exact machine bytes) across **all 3 proof kernels** AND replayed live through **Option B + LMS manifest bindings** (`0 sorryAx`, `0` native axioms); backed by `12,020` RFC 8439 + `17,820` PQC Zen 5 `PROT_NONE` calls | [Vault 11](docs/vault/11-wave2-audit-cutover-tcb-diet-vermilion-receipts.adoc), [Vault 12](docs/vault/12-wave3-audit-tcb-slimming-mlkem-vermilion-receipts.adoc), [Vault 13](docs/vault/13-wave4-audit-mldsa87-phase3-tcb-vermilion-elf64-100-receipts.adoc), [Vault 14](docs/vault/14-wave5-audit-keccak-sub50k-tcb-vermilion-100pct-core-receipts.adoc) |
+| **RFC 8259 JSON MCP Gatekeeper & AVX2 Superopt** | `mcp_json_egress_gatekeeper.nssa` (`20,366 B`, `808 B` stack) + `X86_64RegAllocSuperoptSem.lean` (`43` theorems) | `1,567` dual-spec cases, `25/25` (`100%`) mutants killed, live triple-kernel `noble-pcc` + `5,000/5,000` Zen 5 parity + W^X hot-swap; `Subject::StoreWorldSuperopt` wired in `ReleaseChecker::certify` + `6,000/6,000` Zen 5 parity (`os_nvme_queue_v2_ai_b` `-53.9%` size / `2.19x` faster) | [Vault 10](docs/vault/10-100x-ai-native-swarm-receipts.adoc), [Vault 11](docs/vault/11-wave2-audit-cutover-tcb-diet-vermilion-receipts.adoc), [Vault 12](docs/vault/12-wave3-audit-tcb-slimming-mlkem-vermilion-receipts.adoc) |
+| **Step 2 Composed NVMe & Step 3 Blind Cross-Family AI PVH** | `r5-hw-composed-authorized-nvme` (`6,623 B` unverified RX, `-88.58%`), `r5-hw-full` (`7,503 B` covered), `r5-hw-authorized-nvme-submit` (Candidate A `3,523 B` & blind AI Impl B `3,944 B` on identical frozen `noble-pcc`) | Verus `400/400` 4-level PT audit + triple-kernel Lean 4.35 (`NobleComposedNvmeAuthE2E`, `NobleNvmeQueueReflectiveSem`, `NobleGpuConnectedE2E`) + `6,000`-call `PROT_NONE` parity + `14/14` live post-admission QEMU KVM `ObservedRun` checks + crossed A/B negative controls | [Vault 06](docs/vault/06-step2-composed-auth-nvme-receipts.adoc), [Vault 07](docs/vault/07-step3-blind-ai-nvme-replacement-receipts.adoc), [Vault 08](docs/vault/08-step3b-phase2-optb-r5full-swarm-receipts.adoc) |
+| **Pure-Noble Browser WASM Unikernel (`T2`)** | `tools/noble-wasm-unikernel/` (`nssa-to-wasm.mjs`) | Direct `.nssa -> .wasm` compilation, `NobleUnikernel.boot()` VM, terminable Web Worker peer isolation (`join/wasm-job-worker.mjs`) | [Vault 05](docs/vault/05-nssa2b-direction-and-open-boundaries.adoc) |
 
 ---
 
@@ -78,61 +95,61 @@ Every metric below is traced to committed receipts in [`docs/vault/05`..`09`](do
 Noble strictly separates **triple-kernel native-byte release proofs (`T1_NATIVE_BYTES`)** from **standalone cryptographic/target prototypes**, **`T2`/`T3` tiers**, and **empirical `ObservedRun` hardware tests**:
 
 1. **Shipping PVH Hardware & Scope Assumptions (`T1_NATIVE_BYTES`):**
-   - Admitted PVH images carry explicit residual hardware/VMM assumptions: `HW_PVH_LOADER_INTEGRITY` (VMM loads `PT_LOAD`s verbatim at `p_paddr == p_vaddr`), `HW_X86_MMU_WX_ENFORCEMENT` (CPU/VMM enforces 4 KiB W^X + `P=0` guard page; Verus `audit_static_pvh_boot_image` verifies initial embedded boot mappings only, while one-shot BAR0 MMIO mapping is audited by `bridge_audit`), `HW_SINGLE_CORE_IF0_POLL_MODE` (single-core `IF=0` poll mode), and `HW_NVME_PCI_DMA_BOUNDARY` (hardware IOMMU isolation remains future work).
+   - Admitted PVH images carry explicit residual hardware/VMM assumptions: `HW_PVH_LOADER_INTEGRITY`, `HW_X86_MMU_WX_ENFORCEMENT` (Verus `audit_static_pvh_boot_image` verifies initial embedded boot mappings; one-shot BAR0 MMIO mapping is audited by `bridge_audit`), `HW_SINGLE_CORE_IF0_POLL_MODE`, and `HW_NVME_PCI_DMA_BOUNDARY` (hardware IOMMU isolation remains future work).
    - Step 3's parametric reflective profile currently parameterizes **Child 3 (`os_nvme_queue_v2*`)** inside the 5-node composed NVMe-auth root; children `0..2` remain pinned.
-   - `NobleGpuConnectedE2E.lean` proves exact behavioral semantics for `op == 1` (CREATE), `op == 2` (COMPOSITE), OOB/denied guards, and invalid-op rejection on `os_gpu_compositor_exec`; `op == 3` / `op == 4` do not yet have connected behavioral theorems.
-   - Cryptographic SP 800-208 LMS approval verification (`lms_shake_m32_h5_cnsa2`) is live in `noble-pcc`, while the historical Step 2/3 `r5-composed-auth-nvme.v1.approval.json` retains its pinned repository approval record (`detached_repository_approval_record_no_external_pk_key`) for backwards-compatible replay until rotated to an external LMS root key.
-2. **Standalone Crypto Modules vs Multi-Loop Native-Byte Refinement:**
-   - `NobleRfc8439Sem.lean`, `NoblePqcLmsSem.lean`, `NobleMlKem1024Sem.lean`, and `NobleMlDsa87Sem.lean` formally verify the full mathematical algorithms, official test vectors/invariants, AND exact x86-64 machine bytes for their constant-time decision gates (`436 B` `rfc8439_ct_verify`, `700 B` `lms_ct_root_eq`, `922 B` `mlkem1024_ct_select`, `1,536 B` `ml_dsa87_verify_gate`) as standalone Lean modules.
-   - Full machine-byte refinement of the multi-loop AEAD/Keccak/LMS/NTT/poly kernels is currently backed by live AMD Zen 5 `PROT_NONE` + poisoned-stack differential silicon parity (`12,020` RFC 8439 + `17,820` CNSA 2.0 PQC calls) and queued for loop-refined `StoreWorld` PCC wiring.
-3. **Option B OS-Sandboxed Proof Confinement (Hard-Disabled in Release Gate):**
-   - `crates/noble-pcc/src/release/option_b_sandbox.rs` implements `bwrap --unshare-all` + `prlimit` NDJSON `ExportDag` confinement with a 5-attack adversarial kill suite, but remains **hard-disabled in shipping `ReleaseChecker::certify`** until all production hardening blockers (`RLIMIT_NPROC`/bounded tmpfs, compiled-in base closure, 3rd-kernel `leanchecker-paranoid --fresh`, live `bwrap`+`leanexport` adversarial kills) are closed.
-4. **`T2`/`T3` Tiers & Pre-Production Prototypes:**
-   - **`T2_PORTABLE_BYTECODE` (Browser WASM):** Browser/host WASM JIT and full module linking remain explicitly outside the Lean TCB.
-   - **`T3_ACCEL_IR` (GPU/PTX/MLIR/MLX):** Vendor compilers/drivers remain outside the Lean TCB.
-   - **Phase 2 MCP Egress Prefilter & `noble-package`:** `kernels/gatekeeper/mcp_egress_filter.nssa` is a fixed-offset wire byte prefilter prototype (not a full RFC 8259 JSON parser), and `noble-package` `.so` manifests honestly report `"admission_status": "unverified-build-artifact"` until certified by `noble-pcc`.
-   - **Local Fixtures & Standalone Target Prototypes:** `kernels/os/os_pddb_basis.nssa`, `tools/noble-sandbox/wan-mesh-daemon.mjs`, and standalone target proof modules (`Riscv64InOrderSem`, `FpgaRtlPipelineSem`, `NobleCoreWasmT2Sem`, `NobleJsonPortableSem`, etc.) remain clearly labeled fixtures/prototypes outside shipping PVH release admission.
+   - `NobleGpuConnectedE2E.lean` proves exact behavioral semantics for `op == 1` (CREATE), `op == 2` (COMPOSITE), OOB/denied guards, and invalid-op rejection on `os_gpu_compositor_exec`; `op == 3` / `op == 4` remain queued.
+2. **Vermilion Zero-Z3 Core vs Full 9-Module Verus Gate:**
+   - All 3 production `noble-pcc` TCB modules (`extent_math`, `interval_math`, `elf64_loader`) are **100.0% zero-Z3 verified (`680/680` obligations, `57/57` functions `#vrml_audit`-clean)** in Vermilion. Across the 6 remaining OS/PVH modules in `noble-pcc-core`, `sip_loader`, `cap_arena`, `mesh_proto`, `linear_ring`, and `ca_fs` are partially discharged (`1,377/2,738` total across all 9 modules), while `pvh_pt_audit` remains in progress. **Pinned Verus (`400/400`, `0` errors) remains mandatory in CI for all 9 modules** until 100% clear `#vrml_audit`.
+3. **Machine-Byte Crypto Proofs vs Remaining Multi-Loop Kernels:**
+   - **ChaCha20 (`4,226 B`)**, **ML-KEM-1024 NTT (`7,171 B`)**, **ML-DSA-87 NTT (`6,390 B`)**, **Keccak-f[1600]/SHA3/SHAKE256 (`14,509 B`)**, and all 4 constant-time decision gates (`436 B`, `700 B`, `922 B`, `1,536 B`) carry full triple-kernel + Option B x86-64 machine-byte proofs.
+   - Remaining multi-loop kernels (Poly1305 MAC/AEAD, full ML-KEM/ML-DSA polynomial/sampling wrappers, full LMS hash tree loop) are backed by live AMD Zen 5 `PROT_NONE` + poisoned-stack parity (`12,020` RFC 8439 + `17,820` PQC calls) and queued for full machine-byte proof expansion.
+4. **Untrusted Adapters & Pre-Production Prototypes (`T2`/`T3`):**
+   - `tools/noble-mcp/server.mjs` is strictly untrusted (`trust_role: "untrusted-mcp-adapter"`), enforces repo-root path confinement and closed allowlists, and never mints `ReleaseReceipt`s or fabricates kernel claims.
+   - `noble-pcc boundary-audit` and `noble-witness-check verify-receipt` perform strict offline structural verification (`admitted: false, live_replayed: false`) unless backed by live triple-kernel replay.
+   - **`T2_PORTABLE_BYTECODE` (Browser WASM)** and **`T3_ACCEL_IR` (GPU/PTX/MLIR/MLX):** browser JITs and vendor drivers remain explicitly outside the Lean TCB.
 5. **Timing Bounds & Empirical Evidence Discipline:**
    - Out-of-order x86-64 resource bounds are stated strictly in **modeled instructions/steps and static stack bytes** — never fake x86 cycle-WCET.
    - Live QEMU KVM and AMD Zen 5 `PROT_NONE` runs are classified strictly as `"evidence_class": "ObservedRun"` — never conflated with formal `ByteRefinement` or `ImageComposition` proof authority.
 
 ---
 
-## 5. Quick Start (`./scripts/noble`)
+## 5. Quick Start (`./scripts/noble` & Lattice DAGs)
 
 ```sh
 # 1. Enter pinned Nix devShell (Rust toolchain, Bun 1.3.10, b3sum, gcc/binutils)
 nix develop
 
-# 2. Build all workspace release binaries (noble-pcc, noble-lower, noble-synth-check, noble-package)
+# 2. Build all 8-crate workspace release binaries
 cargo build --locked --release --workspace --bins
 
-# 3. Run full Rust workspace tests + static TCB hygiene gate
+# 3. Run full Rust workspace tests + 10/10 static TCB hygiene gate (prod_loc <= 44,992)
 ./scripts/noble check
 
-# 4. Run pinned Verus proof gate over crates/noble-pcc-core (400/400 obligations, self-hosted Nix)
+# 4. Run pinned Verus proof gate (400/400) & Vermilion zero-Z3 core gate (680/680)
 ./scripts/noble verus
+./scripts/verify-vermilion-core.sh
 
-# 5. Invoke individual binaries through the unified CLI
-./scripts/noble verify --help          # Trusted noble-pcc consumer
-./scripts/noble lower --help           # Untrusted noble-lower emitter
-./scripts/noble synth-check --ssa kernels/os/os_nvme_queue_v2_ai_b.nssa --json
-./scripts/noble package --help         # Standalone ET_DYN PIC .so packager
-
-# 6. Run reproducible 17,820-call CNSA 2.0 PQC Zen 5 PROT_NONE silicon parity suite
-./scripts/noble pqc-silicon
-
-# 7. Verify Pure-Noble Browser WASM Unikernel MVP (T2)
-bun tools/noble-wasm-unikernel/pure-noble-mvp/verify-pure-noble-mvp.mjs
+# 5. Invoke trusted & untrusted CLIs, skills, and untrusted MCP server
+./scripts/noble verify --help            # Trusted noble-pcc consumer
+./scripts/noble witness --help           # Standalone zero-compiler-dep noble-witness-check
+./scripts/noble boundary-audit --help    # Honest BoundaryAuditLedger offline/live auditor
+./scripts/noble skill list               # List all 4 bundled AI agent skills
+./scripts/noble mcp                      # Run untrusted JSON-RPC 2.0 stdio MCP server
+./scripts/noble synth-check --dossier tools/noble-spec-dossier/dossiers/mcp-json-gatekeeper.v1.json \
+  --ssa kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa --json
 ```
 
-Multi-stage pipelines (parallel candidate build → live triple-kernel admission → post-admission QEMU KVM → cross-A/B negative controls) are orchestrated via typed **Lattice Nickel DAGs** under [`workflows/`](workflows/) (e.g., [`workflows/step3-build-admit-kvm.ncl`](workflows/step3-build-admit-kvm.ncl)).
+Multi-stage pipelines are orchestrated as typed **Lattice Nickel DAGs** under [`workflows/`](workflows/):
+- [`workflows/anneal-certify-pipeline.ncl`](workflows/anneal-certify-pipeline.ncl) — AI-native Anneal+Noble boundary certification DAG (Spec-Breaker, MCP/skills, TCB hygiene, witness-check + `< 1 ms` pre-flight, Vermilion `680/680` zero-Z3 core → `Merge` → `Condition`).
+- [`workflows/generic-synth-spec-breaker.ncl`](workflows/generic-synth-spec-breaker.ncl) — Spec-Breaker → parallel `noble-synth-check --dossier` → Pareto selection → `noble-pcc` triple-kernel verification.
+- [`workflows/step3-build-admit-kvm.ncl`](workflows/step3-build-admit-kvm.ncl) — Parallel Candidate A / Blind AI B build → triple-kernel admission → post-admission QEMU KVM → cross-A/B negative controls.
+- [`workflows/phase2-gatekeeper-package.ncl`](workflows/phase2-gatekeeper-package.ncl) — Dossier check → `noble-package` `.so` → manifest & StoreWorld sibling PCC verification.
 
 ---
 
 ## 6. Documentation Map
 
-- [`docs/architecture-and-roadmap.md`](docs/architecture-and-roadmap.md) — Detailed architecture, current Integration Status Matrix, and active AI-native 100x roadmap
-- [`docs/noble-workspace-split-audit.md`](docs/noble-workspace-split-audit.md) — Empirical LOC/module audit and zero-breakage workspace split plan for `noble-pcc` and `noble-lower`
-- [`docs/vault/`](docs/vault/) — Source-first Mneme Vault receipts (`05` open boundaries, `06` Step 2 composed NVMe, `07` Step 3 blind AI replacement, `08` Step 3B / `r5-hw-full` / RFC 8439 / Option B, `09` CNSA 2.0 PQC)
+- [`docs/architecture-and-roadmap.md`](docs/architecture-and-roadmap.md) — Detailed architecture, current Integration Status Matrix, and active AI-native roadmap
+- [`docs/noble-workspace-split-audit.md`](docs/noble-workspace-split-audit.md) — Empirical LOC/module audit and phased workspace split plan
+- [`docs/vault/`](docs/vault/) — Source-first Mneme Vault receipts (`02` 18 Never-Regress TCB invariants, `05` open boundaries, `06`–`09` PVH & PQC foundation, `10`–`14` Waves 1–5 AI-native swarm, Option B, TCB slimming, CNSA 2.0 machine-byte proofs, and 100% Vermilion zero-Z3 core)
 - [`AGENTS.md`](AGENTS.md) — Agent operating rules, TCB invariants, and pinned toolchain reference

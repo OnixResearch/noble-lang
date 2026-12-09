@@ -2,16 +2,20 @@
 #
 # Jobs:
 #   1. `rust-workspace` (ubuntu-24.04):
-#      Builds & tests the entire locked Cargo workspace (`--locked`), enforces `clippy -D warnings`,
-#      enforces `noble-pcc` zero-dependency on `noble-lower`, builds release `noble-pcc` &
-#      `noble-lower`, and runs `bun scripts/verify-release-claims.mjs --check-only` (live
+#      Builds & tests the entire locked 8-crate Cargo workspace (`--locked`), enforces
+#      `clippy --workspace --all-targets -D warnings`, enforces `noble-pcc` and standalone
+#      `noble-witness-check` zero-dependency boundaries (`noble-lower`/`noble-research`/
+#      `noble-pcc-legacy`/`noble-embed`), runs Wave 3-6 Anneal pre-flight/Option B/CNSA 2.0
+#      integration tests, builds release `noble-pcc`, `noble-lower`, and `noble-witness-check`,
+#      and runs `bun scripts/verify-release-claims.mjs --check-only` (live
 #      `verify-release-profile --profile r5-hw-nvme-connected` & `r5-hw-full` positive controls,
 #      1-bit NVMe/GPU tamper DENY, and closed `ClaimRegistry` verification).
 #   2. `bun-and-hygiene` (ubuntu-24.04):
-#      Runs all fast Bun verification suites (Spec Dossier, D2 Linkset live JS<->Rust interop,
-#      Pure-Noble Browser WASM MVP, Dashboard, ULEB128/JSON AST regressions, Mneme vault hygiene,
-#      static TCB hygiene, zero `.olean` check, and Verus custody-script static audit). Never
-#      masks missing Verus with a silent `SKIP`.
+#      Runs all fast Bun verification suites (Spec Dossier, MCP server & 4-skill confinement
+#      101/101 gate, `./scripts/noble skill list` + zero host-local path check, D2 Linkset live
+#      JS<->Rust interop, Pure-Noble Browser WASM MVP, Dashboard, ULEB128/JSON AST regressions,
+#      Mneme vault hygiene, static TCB hygiene `prod_loc <= 44,992`, zero `.olean` check, and
+#      Verus custody-script static audit). Never masks missing Verus with a silent `SKIP`.
 #   3. `verus-pinned-proof-gate` (self-hosted Nix proof runner):
 #      Mandatory fail-closed Verus verification job executing `./scripts/verify-verus.sh` over
 #      the pinned immutable `/nix/store/` Verus + Rust 1.95.0 closure with ZERO `SKIP` fallback
@@ -105,20 +109,46 @@ jobs:
             fi
           done
 
-      - name: Enforce clippy -D warnings across all workspace targets
+      - name: Enforce clippy -D warnings across all 8 workspace crates and targets
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Enforce trusted noble-pcc zero dependency on untrusted noble-lower or noble-research
+      - name: Enforce trusted noble-pcc zero dependency on untrusted/legacy crates
         run: |
+          set -euo pipefail
           cargo test --locked -p noble-pcc -- --nocapture noble_pcc_has_zero_dependency_on_noble_lower
-          if cargo tree --locked -p noble-pcc | grep -qE 'noble-lower|noble-research'; then
-            echo "ERROR: TCB violation — noble-pcc depends on untrusted noble-lower or noble-research!"
+          if cargo tree --locked -p noble-pcc | grep -qE 'noble-lower|noble-research|noble-pcc-legacy|noble-embed'; then
+            echo "ERROR: TCB violation — noble-pcc depends on noble-lower, noble-research, noble-pcc-legacy, or noble-embed!" >&2
             exit 1
           fi
-          echo "PASS: noble-pcc has zero dependency on noble-lower and noble-research"
+          echo "PASS: noble-pcc has zero dependency on noble-lower, noble-research, noble-pcc-legacy, and noble-embed"
 
-      - name: Build release noble-pcc, noble-lower, and noble-synth-check binaries for release-profile & Step 3 gates
-        run: cargo build --locked --release -p noble-pcc -p noble-lower --bins
+      - name: Enforce standalone noble-witness-check tests & zero-compiler/legacy/embed dependency boundary (Wave 6 Anneal Upgrade #4)
+        run: |
+          set -euo pipefail
+          tree_out="$(cargo tree --locked -p noble-witness-check --depth 2 | tee /dev/stderr)"
+          if printf '%s\n' "$tree_out" | grep -qE 'noble-lower|noble-research|noble-pcc-legacy|noble-embed'; then
+            echo "ERROR: TCB violation — noble-witness-check depends on noble-lower, noble-research, noble-pcc-legacy, or noble-embed!" >&2
+            exit 1
+          fi
+          out_wc="$(cargo test --locked -p noble-witness-check 2>&1 | tee /dev/stderr)"
+          if ! printf '%s\n' "$out_wc" | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: noble-witness-check tests did not execute with >=1 passed, 0 failed, 0 ignored" >&2
+            exit 1
+          fi
+          echo "PASS: noble-witness-check passed all tests with zero compiler/legacy/embed dependencies"
+
+      - name: Enforce Wave 3-6 Anneal pre-flight, Option B facade & CNSA 2.0 machine-byte proof integration gates
+        run: |
+          set -euo pipefail
+          cargo test --locked -p noble-pcc \
+            --test anneal_preflight_boundary \
+            --test option_b_facade \
+            --test mlkem1024_option_b_proof \
+            --test mldsa87_option_b_proof \
+            --test keccak_f1600_option_b_proof
+
+      - name: Build release noble-pcc, noble-witness-check, noble-lower, and noble-synth-check binaries for release-profile & Step 3 gates
+        run: cargo build --locked --release -p noble-pcc -p noble-witness-check -p noble-lower --bins
 
       - name: Enforce Step 3 noble-synth-check zero-embedded-source blindness, 10,000-case differential parity & generic --dossier gate
         run: |
@@ -208,6 +238,40 @@ jobs:
       - name: Run Adversarial Spec-Breaker red-team self-test (adversarial trapdoors + all committed dossiers)
         run: bun tools/noble-spec-dossier/spec-breaker.mjs --self-test --json
 
+      - name: Run untrusted noble-mcp server & bundled AI skill confinement gate (101/101 assertions)
+        run: |
+          set -euo pipefail
+          MCP_OUT="$(bun tools/noble-mcp/server.test.mjs | tee /dev/stderr)"
+          printf '%s\n' "$MCP_OUT" | bun -e '
+            import assert from "node:assert/strict";
+            import fs from "node:fs";
+            const raw = fs.readFileSync(0, "utf8");
+            const start = raw.lastIndexOf("{");
+            assert.ok(start >= 0, "expected JSON report from tools/noble-mcp/server.test.mjs");
+            const report = JSON.parse(raw.slice(start));
+            assert.equal(report.schema, "noble-mcp-test-report/v1");
+            assert.equal(report.passed, true);
+            assert.ok(report.assertions_passed >= 101, `expected >= 101 MCP assertions, got ${report.assertions_passed}`);
+            assert.equal(report.skills_verified, 4);
+            console.log(`PASS: noble-mcp ${report.assertions_passed} assertions, ${report.tools_verified} tools, ${report.skills_verified} skills`);
+          '
+
+      - name: Enforce bundled AI skills CLI listing & zero host-local paths in skills/
+        run: |
+          set -euo pipefail
+          SKILL_LIST="$(./scripts/noble skill list | tee /dev/stderr)"
+          for s in noble-spec-authoring noble-nssa-synth noble-proof-scaling noble-boundary-audit; do
+            if ! printf '%s\n' "$SKILL_LIST" | grep -q "^${s}[[:space:]]"; then
+              echo "ERROR: bundled skill '${s}' missing from './scripts/noble skill list'" >&2
+              exit 1
+            fi
+          done
+          if grep -rnE '/home/|/Users/|/tmp/' skills/; then
+            echo "ERROR: forbidden host-local path found in skills/" >&2
+            exit 1
+          fi
+          echo "PASS: all 4 bundled skills listed cleanly with zero host-local paths"
+
       - name: Run D2 Linkset Solver verification suite (live JS<->Rust noble-pcc interop)
         env:
           NOBLE_PCC_BIN: ${{ github.workspace }}/target/release/noble-pcc
@@ -295,7 +359,7 @@ jobs:
           grep -q 'lib::pvh_pt_audit::audit_r5_boot_image' ./scripts/verify-verus.sh
           echo "PASS: Verus custody script pins closure digests, forbids release overrides, and requires audit_r5_boot_image (live Verus execution enforced fail-closed by verus-pinned-proof-gate)"
 
-      - name: Enforce static TCB hygiene & anti-regression gate
+      - name: Enforce static TCB hygiene & anti-regression gate (prod_loc <= 44,992)
         run: ./scripts/check-tcb-hygiene.sh
 
       - name: Enforce zero stray .olean files in proof directories
@@ -551,7 +615,7 @@ jobs:
         run: ./scripts/check-tcb-hygiene.sh
 
   lattice-workflow-dag-gate:
-    name: Typed Nickel Lattice DAG Gates (step3-build-admit-kvm + generic-synth-spec-breaker)
+    name: Typed Nickel Lattice DAG Gates (anneal-certify-pipeline + generic-synth-spec-breaker + step3-build-admit-kvm)
     runs-on: [self-hosted, linux, x64, lattice]
     timeout-minutes: 120
     steps:
@@ -562,6 +626,17 @@ jobs:
 
       - name: Build release noble-pcc, noble-lower, and noble-synth-check binaries for Lattice DAG
         run: cargo build --locked --release -p noble-pcc -p noble-lower --bins
+
+      - name: Typecheck, export, import, and inspect authority of Anneal+Noble Certification Pipeline Lattice DAG (workflows/anneal-certify-pipeline.ncl)
+        run: |
+          set -euo pipefail
+          nickel typecheck workflows/anneal-certify-pipeline.ncl
+          nickel export workflows/anneal-certify-pipeline.ncl > /dev/null
+          LDIR="$(mktemp -d)"
+          trap 'rm -rf "$LDIR"' EXIT
+          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" --init
+          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" import workflows/anneal-certify-pipeline.ncl
+          lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" authority inspect noble-anneal-certify-pipeline
 
       - name: Typecheck, export, import, and inspect authority of Generic AI Synthesis Funnel Lattice DAG (workflows/generic-synth-spec-breaker.ncl)
         run: |
