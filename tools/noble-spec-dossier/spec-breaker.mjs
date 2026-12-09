@@ -1001,6 +1001,7 @@ function listCommittedDossiers(dir = DEFAULT_DOSSIERS_DIR) {
       (f) =>
         f.endsWith('.json') &&
         !f.endsWith('.approval.json') &&
+        !f.endsWith('.lms-approval.json') &&
         !f.endsWith('.erratum.json'),
     )
     .sort()

@@ -1,0 +1,51 @@
+= Noble Wave 2 Receipts — Wave 1 Adversarial Audit Closures (`3 P0 + 4 P1 + 5 P2 -> 0 Open`), Full 20-Round ChaCha20 Algebraic+Byte Proof, `ReleaseChecker` Cutover, TCB/Research Split & Live Vermilion Zero-Z3 Core Verification
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave2, audit, option-b, chacha20, superopt, lms, tcb-diet, noble-research, vermilion, zero-z3, receipts
+:updated: 2026-12-08
+
+== 1. Wave 2 Summary (5 Disjoint Tracks, Zero Formal-Proof Bypasses)
+
+Wave 2 ran a strict read-only adversarial security audit over all Wave 1 work (`319aa805..aaf0a986`), closed every P0/P1/P2 finding before cutover, promoted Option B + LMS-signed `SpecProfileManifest` + `X86_64RegAllocSuperoptSem` into `ReleaseChecker::certify`, proved full 20-round algebraic + 4,226 B machine-byte ChaCha20 equivalence, shrank the `noble-pcc` TCB and `noble-lower` compile surface, fixed `parse_if_stmt` else-capture, wired Wave 1 gates into CI, and achieved the first live **Vermilion -> Lean 4 zero-Z3** verification of `crates/noble-pcc-core`.
+
+[cols="1,2,3", options="header"]
+|===
+| Track | Commits & Scope | Verified Results
+
+| **Track A (`wave2-audit`)**
+| Read-only adversarial audit of `bd4b1d46..aaf0a986`
+| Caught **3 P0, 4 P1, 5 P2** pre-cutover issues (`P0-1` Option B detached hex strings / unverified `def` values; `P0-2` sandbox `/proc/$PPID/fd/1` & `/out` TOCTOU + unpinned prelude; `P0-3` unpinned LMS `"triple-kernel-admitted"` forgery & `.so` extra `PF_X`; `P1-1` `OptionBExportDag` universe/binder/unsafe/dup-JSON drops; `P1-2` unverified `BoundObligationSexp::parse_canonical_sexp`; `P1-3` UTF-8/surrogate/nested dup-key bypasses in `mcp_json_egress_gatekeeper.nssa`; `P1-4` spilled `src2` skipped forward-overlap guard in `store_world_superopt.rs`; `P2-1..P2-5`). Explicitly verified parallel `runner.rs`, Intel SDM VEX encodings, and `X86_64RegAllocSuperoptSem.lean` clean.
+
+| **Track B (`cutover-ai-factory`)**
+| `301d9b38` (`NobleRfc8439FullAlgByteProof.lean`, `release/{check,custody,option_b_sandbox,spec_manifest}.rs`, `loader_image.rs`, `linkset.rs`, `r5-composed-auth-nvme.v1.lms-approval.json`)
+| Closed **P0-1, P0-2, P1-1, P1-2, P2-2, P2-3** (mandatory `ByteListMatchingBlake3` + `ExactDefValueAst` + 34 compiled-in Lean 4.35 prelude Merkle pins + strict dup-key NDJSON/unsafe checks + extended seccomp denylist + authenticated `BoundObligationSexp`). Proved **full 20-round algebraic + 4,226 B x86-64 machine-byte ChaCha20 equivalence** (`chacha20BlockProg_op1_eq_rfc8439`, `chacha20Block_x86_bytes_eq_rfc8439`, `chacha20Block_x86_bytes_rfc8439_2_3_2_vector`, `nanoda_bin` 8 MiB **`5,079` decls**, `con-ron` **`4,615` decls**, `leanchecker-paranoid --fresh --from-export` PASS, live Option B replay PASS). Wired `Subject::OptionBVerifiedExport` (LMS manifest + live triple-kernel verdict, zero `.olean`s) + `Subject::StoreWorldSuperopt` (live triple-kernel verified on `Avx2Xor32`/`Avx2Add32x8` + 1-byte tamper rejected) + real SP 800-208 `LMS_SHAKE_M32_H5` Step 2 approval JSON (`18/18` live `#[ignore]` tests PASS; net `noble-pcc` prod LOC shrank via `composed_nvme_ast` deduplication).
+
+| **Track C (`tcb-diet-ci`)**
+| `4c2c1238` (`nssa_store_world_ir.rs`, `crates/noble-research/`, `crates/noble-{pcc,lower}/`, `Cargo.{toml,lock}`, `scripts/check-tcb-hygiene.sh`, `.github/workflows/noble-ci.yml`)
+| Fixed `parse_if_stmt` single-branch else-capture bug via closed `BlockMode`/`BlockClose` enums + `else if` chains (`97/97` `noble-ssa` tests). Created `#![forbid(unsafe_code)]` workspace crate `crates/noble-research` reclaiming **`-1,011` prod LOC** from trusted `crates/noble-pcc/src/` (`certify.rs` + `equiv.rs`) and **`-21,055` LOC** from `crates/noble-lower/src/` (12 experimental RWKV-7/GPU/MLIR/MLX/GEMM/LSP modules). Wired all Wave 1 gates into `.github/workflows/noble-ci.yml`. Combined with Track B deduplication, `crates/noble-pcc/src/` dropped **`112,171 -> 110,257` prod LOC (`-1,914` LOC)** with tightened downward ratchet `PCC_LOC_CEILING=110257`.
+
+| **Track D (`vermilion-z3-elim`)**
+| `7fbaa2e9` (`scripts/verify-vermilion-core.sh`, `crates/noble-pcc-core/src/{extent_math,interval_math}.rs`) + upstream `brittonr/vermilion` `fef13ed`
+| Rising-Tide upstream fixes in `brittonr/vermilion` (`fef13ed`: `BitNot`, slice `usize` length invariant, repeatable `--module` filter, kernel-checked `Vermilion.Bits`/`SeqLib` lemmas, `c279–c284` differential parity tests). Upgraded `scripts/verify-vermilion-core.sh` to drive live 5-stage Vermilion -> Lean 4 verification (`VERUS_VIR_EXPORT -> vermilion_direct --module -> vrml_gen -> vrml_check -> vrml_sync + #vrml_audit`): **entire `noble-pcc-core` crate lowers `275/275` (`0` refusals)**, target `{extent_math, interval_math, elf64_loader}` lowers **`71/71` (`0` refusals)** with **`514/690` obligations (`74.5%`)** discharged in Lean 4 and **`32` full functions (`153` obligations)** passing `#vrml_audit` strictly on `["propext", "Classical.choice", "Quot.sound"]` (**zero Z3**). Pinned Verus gate remains **`400 verified, 0 errors`, `64/64` obligations PASS**.
+
+| **Track E (`audit-fixes-pkg-simd`)**
+| `9bbef7a9` (`crates/noble-embed/src/lib.rs`, `crates/noble-lower/src/{package_so,store_world_superopt}.rs`, `bin/{noble_package,noble_synth_check}.rs`, `kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa`, `tools/noble-spec-dossier/{freeze-mcp-json-gatekeeper-dossier,spec-breaker}.mjs`, `dossiers/mcp-json-gatekeeper.v1.json`)
+| Closed **P0-3, P1-3, P1-4, P2-1, P2-5** with fail-closed regression tests: caller-pinned `&LmsPublicKey` mandatory on all `noble-embed` / `noble-package` admission APIs with 368 B `"noble-lms-boundary-package/v1"` envelope + `unverified_text_bytes == 0` check on `.so` + strict duplicate-key JSON & mandatory `con_ron_passed == Some(true)`; strict ASCII-only (`>= 0x80` and non-ASCII `\uXXXX` rejected `-2`) + all-depth nested duplicate-key rejection (`-6`) in `mcp_json_egress_gatekeeper.nssa` (`1,564` dual-spec cases, **`24/24` `100%` mutants killed**, **`5,000/5,000` live Zen 5 `PROT_NONE` calls**); fixed spilled-`src2` forward-overlap guard in `store_world_superopt.rs` (**`1,184/1,184` live Zen 5 `PROT_NONE` calls**); fail-closed Layer 1/2/3 checks in `noble-synth-check` & `spec-breaker.mjs`.
+|===
+
+== 2. Key Cryptographic & Triple-Kernel Receipts
+
+* **Full 20-Round Algebraic + Machine-Byte RFC 8439 ChaCha20 (`NobleRfc8439FullAlgByteProof.lean`):**
+  ** Decoded 4,226 B `StoreWorld` x86-64 binary BLAKE3: `b04f52c48eb5bddd950d41f669854f601ebfeefd05a395250ad1876480fe8f4c` (also caught & fixed stale Wave-1 hash via P0-1 mandatory `ByteListMatchingBlake3` decoding!).
+  ** Triple-kernel verified: `nanoda_bin` 8 MiB **`5,079` decls**, `con-ron --verified --jobs=1` **`4,615` decls**, `leanchecker-paranoid --fresh --from-export --verbose` **PASS**, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`, live Option B replay PASS.
+* **`ReleaseChecker::certify` Cutover (`Subject::OptionBVerifiedExport` & `Subject::StoreWorldSuperopt`):**
+  ** `ApprovedSourceClosure::StoreWorldSuperopt`: `X86_64RegAllocSuperoptSem.lean` = `3d7e6306...25dc00`, source closure = `2566be59...81a540` (existing 14 pins untouched). Live triple-kernel verified on `Avx2Xor32` + `Avx2Add32x8`; 1-byte tampered VEX opcode rejected with `E_PCC_REGALLOC_BYTES_MISMATCH`.
+  ** Step 2 SP 800-208 `LMS_SHAKE_M32_H5` approval artifact (`tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.lms-approval.json`, BLAKE3 `201c554e...06272b`) verified alongside legacy detached approval compatibility.
+* **Hardened RFC 8259 ASCII-Strict All-Depth MCP JSON Gatekeeper (`mcp-json-gatekeeper.v1.json`):**
+  ** `dossier_blake3 = 06284624bc5d133038ef4754ebdd79b7009731b3de0b1f6d8ed0196e6dc14200`, `1,564` dual-spec cases, `24/24` (`100%`) mutants killed, `5,000/5,000` live Zen 5 `PROT_NONE` calls.
+
+== 3. Honest Remaining Boundaries & Upstream Friction Audit
+
+* **Vermilion Z3 Elimination (`32/57` functions, `514/690` obligations today):** `crates/noble-pcc-core` lowers `275/275` (`0` refusals) in Vermilion and proves `32` functions (`153` obligations) 100% `#vrml_audit`-clean in pure Lean 4 with zero Z3; the remaining `176/690` obligations across `{extent_math, interval_math, elf64_loader}` need interactive Lean twin lemmas or stronger Vermilion ladder automation before Verus/Z3 can be retired completely. Pinned Verus (`400/400`) remains mandatory in CI.
+* **Further TCB Shrinkage Queued:** `crates/noble-pcc/src/` dropped from `112,171` to `110,257` prod LOC (`-1,914` LOC); decoupling and retiring legacy pre-`StoreWorld` verifiers (`pcc_{elf,mem,leaf,linked}`, `verify_elf`) per `docs/noble-workspace-split-audit.md` Phase 2 remains the next major TCB-slimming wave.
+* **Upstream Friction:** `brittonr/vermilion`: lacked `BitNot`, slice `usize` length invariant, repeatable `--module` filter, and `Bits`/`SeqLib` lemmas needed by `noble-pcc-core` -> fixed upstream in `brittonr/vermilion` commit `fef13ed` (with `c279–c284` differential regression tests; local `main`, not pushed).

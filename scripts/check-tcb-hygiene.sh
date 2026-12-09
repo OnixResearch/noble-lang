@@ -146,6 +146,7 @@ required_files = [
     "verification/gpu-lower/proofs/NobleMlDsa87Sem.lean",
     "verification/gpu-lower/proofs/NobleOptionBTactics.lean",
     "verification/gpu-lower/proofs/NobleRfc8439LoopByteProof.lean",
+    "verification/gpu-lower/proofs/NobleRfc8439FullAlgByteProof.lean",
     "verification/gpu-lower/proofs/X86_64RegAllocSuperoptSem.lean",
 ]
 hits = []
@@ -194,9 +195,8 @@ fi
 
 # 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
 #     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing;
-#     shrunk from 112,171 -> 111,160 prod LOC after extracting certify.rs + equiv.rs to noble-research;
-#     temporary +600 headroom = 111,760 for concurrent Wave 2 Track B merge before final tighten)
-PCC_LOC_CEILING=111760
+#     shrunk from 112,171 -> 110,257 prod LOC across Wave 2 Track C extraction + Track B deduplication)
+PCC_LOC_CEILING=110257
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys
