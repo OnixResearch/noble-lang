@@ -124,22 +124,42 @@ fn run_verify_package_so(rest: &[String]) -> Result<(), WitnessCheckError> {
 
 fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> {
     check_flag_allowlist(
-        rest, "verify-option-b-export",
-        &["--ndjson", "--manifest", "--lms-pubkey-hex", "--target-theorem", "--artifact-def", "--artifact-len", "--candidate-ssa-blake3", "--artifact-blake3", "--lean-bin", "--timeout-ms"],
+        rest,
+        "verify-option-b-export",
+        &[
+            "--ndjson",
+            "--manifest",
+            "--lms-pubkey-hex",
+            "--target-theorem",
+            "--artifact-def",
+            "--artifact-len",
+            "--candidate-ssa-blake3",
+            "--artifact-blake3",
+            "--expected-prop-merkle",
+            "--obligation-sexp",
+            "--lean-bin",
+            "--timeout-ms",
+        ],
         &["--live-replay", "--artifact-chunked"],
     )?;
     let raw_ndjson = read_bytes(&req_arg(rest, "--ndjson", "verify-option-b-export")?, "ndjson")?;
     let raw_manifest = read_text(&req_arg(rest, "--manifest", "verify-option-b-export")?, "manifest")?;
     let pubkey = parse_lms_pubkey_hex(&req_arg(rest, "--lms-pubkey-hex", "verify-option-b-export")?)?;
     let target_theorem = req_arg(rest, "--target-theorem", "verify-option-b-export")?;
-    let artifact_def = opt_arg(rest, "--artifact-def")?;
-    let artifact_len = match parse_opt_u64_checked(rest, "--artifact-len").map_err(|e| WitnessCheckError::new("E_USAGE", e.message))? {
-        Some(n) => Some(usize::try_from(n).map_err(|_| WitnessCheckError::new("E_USAGE", "--artifact-len exceeds usize"))?),
+    let artifact_def = req_arg(rest, "--artifact-def", "verify-option-b-export")?;
+    let artifact_len_u64 = parse_opt_u64_checked(rest, "--artifact-len")
+        .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
+        .ok_or_else(|| WitnessCheckError::new("E_USAGE", "verify-option-b-export requires --artifact-len <VALUE>"))?;
+    let artifact_len = usize::try_from(artifact_len_u64)
+        .map_err(|_| WitnessCheckError::new("E_USAGE", "--artifact-len exceeds usize"))?;
+    let artifact_chunked = cli_has_flag(rest, "--artifact-chunked");
+    let candidate_ssa = req_arg(rest, "--candidate-ssa-blake3", "verify-option-b-export")?;
+    let artifact_b3 = req_arg(rest, "--artifact-blake3", "verify-option-b-export")?;
+    let expected_prop_merkle = opt_arg(rest, "--expected-prop-merkle")?;
+    let obligation_sexp = match opt_arg(rest, "--obligation-sexp")? {
+        Some(p) => Some(read_text(&p, "obligation-sexp")?),
         None => None,
     };
-    let artifact_chunked = cli_has_flag(rest, "--artifact-chunked").then_some(true);
-    let candidate_ssa = opt_arg(rest, "--candidate-ssa-blake3")?;
-    let artifact_b3 = opt_arg(rest, "--artifact-blake3")?;
     let lean_bin = opt_arg(rest, "--lean-bin")?.unwrap_or_else(|| DEFAULT_LEAN_BIN.to_string());
     let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
         .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
@@ -151,11 +171,13 @@ fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> 
         pubkey: &pubkey,
         resolved_sw_imports: &[],
         target_theorem: &target_theorem,
-        artifact_def_override: artifact_def.as_deref(),
-        artifact_len_override: artifact_len,
-        artifact_chunked_override: artifact_chunked,
-        candidate_ssa_override: candidate_ssa.as_deref(),
-        artifact_blake3_override: artifact_b3.as_deref(),
+        artifact_def_name: &artifact_def,
+        artifact_len,
+        artifact_chunked,
+        expected_candidate_ssa_blake3: &candidate_ssa,
+        expected_artifact_blake3: &artifact_b3,
+        expected_prop_merkle_blake3: expected_prop_merkle.as_deref(),
+        obligation_sexp: obligation_sexp.as_deref(),
         live_replay: replay_cfg.as_ref(),
     })?;
     emit_ok(&witness);

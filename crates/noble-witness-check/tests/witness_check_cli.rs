@@ -7,12 +7,16 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_pcc::pcc_elf::PINNED_LEAN_435_BINARY_SHA256;
+use noble_pcc::pcc_store_world::PCC_STORE_WORLD_RECEIPT_SCHEMA;
 use noble_pcc::pqc_lms::{
     canonical_receipt_signing_message, canonical_spec_manifest_signing_message, encode_hex,
     shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8,
     LMS_ALGORITHM_LABEL, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_MAX_LEAVES, LMS_SHAKE_M32_H5,
 };
-use noble_pcc::release::option_b_sandbox::OptionBPinnedBaseClosure;
+use noble_pcc::release::option_b_sandbox::{
+    OptionBExpectedDef, OptionBExpectedDefValue, OptionBExprAst, OptionBPinnedBaseClosure,
+    OptionBTargetBinding,
+};
 use noble_pcc::release::receipt::{
     LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, RELEASE_RECEIPT_DIGEST_DOMAIN,
 };
@@ -31,11 +35,12 @@ use noble_pcc_core::elf64_loader::{
 };
 use noble_witness_check::{
     canonical_boundary_package_signing_message, compute_impl_cert_blake3, self_disclosure,
-    verify_lms_manifest_json, verify_option_b_export_standalone, verify_package_so_bytes,
-    verify_receipt_json, BoundaryPackageSigningInputs, OptionBStandaloneRequest,
-    ReceiptCheckOptions, UntrustedBoundaryPackageLmsEnvelope,
-    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA, OFFLINE_STRUCTURAL_MODE,
-    SELF_DISCLOSURE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS,
+    verify_lms_manifest_json, verify_option_b_export_standalone, verify_option_b_export_with_binding,
+    verify_package_so_bytes, verify_receipt_json, BoundaryPackageSigningInputs,
+    OptionBStandaloneRequest, ReceiptCheckOptions, UntrustedBoundaryPackageLmsEnvelope,
+    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA,
+    OFFLINE_FORMAT_VALIDATED_STATUS, OFFLINE_STRUCTURAL_MODE, SELF_DISCLOSURE_SCHEMA,
+    TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS,
 };
 
 const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
@@ -617,11 +622,32 @@ fn verify_receipt_positive_and_corrupted_negative_controls() {
     ]);
     assert_eq!(out.status.code(), Some(0));
     let j = parse_stdout_json(&out);
-    assert_eq!(j["verified"], true);
+    assert_eq!(j["status"], OFFLINE_FORMAT_VALIDATED_STATUS);
+    assert_eq!(j["admitted"], false);
+    assert!(j.get("verified").is_none(), "offline receipt witness must not emit verified=true");
+    assert_eq!(j["all_expected_pins_supplied"], true);
     assert_eq!(j["verification_mode"], OFFLINE_STRUCTURAL_MODE);
     assert_eq!(j["live_replayed"], false);
     assert_eq!(j["independent_kernel_verified"], false);
     assert_eq!(j["nanoda_stack_size_bytes"], 8_388_608);
+
+    // 1b. Unpinned raw JSON receipt reports all_expected_pins_supplied=false, admitted=false
+    let w_unpinned = verify_receipt_json(
+        &rcpt_str,
+        &ReceiptCheckOptions {
+            expected_claim_id_hex: None,
+            expected_artifact_blake3_hex: None,
+            manifest_json: None,
+            lms_pubkey_hex: None,
+            resolved_sw_imports: &[],
+        },
+    )
+    .expect("format-valid unpinned receipt");
+    assert_eq!(w_unpinned.status(), OFFLINE_FORMAT_VALIDATED_STATUS);
+    assert!(!w_unpinned.admitted());
+    assert!(!w_unpinned.live_replayed());
+    assert!(!w_unpinned.independent_kernel_verified());
+    assert!(!w_unpinned.all_expected_pins_supplied());
 
     // 2. Positive LMS-signed receipt envelope
     let rcpt_b3_hex = rcpt["receipt_blake3"].as_str().expect("digest");
@@ -687,11 +713,12 @@ fn verify_receipt_positive_and_corrupted_negative_controls() {
     let dup_rcpt = rcpt_str.replacen("\"con_ron_declarations_checked\": 42,", "\"con_ron_declarations_checked\": 42, \"con_ron_declarations_checked\": 42,", 1);
     assert_eq!(verify_receipt_json(&dup_rcpt, &base_opts).expect_err("dup key").code, "E_WITNESS_DUPLICATE_JSON_KEY");
 
-    // 4. Wrapper receipt negative controls: missing con_ron_passed & leanchecker_paranoid_passed == false
+    // 4. Wrapper receipt negative controls: missing con_ron_passed, leanchecker_paranoid_passed == false,
+    //    arbitrary wrapper schema, and unknown field inside independent_kernel_recheck
     let policy = ReleasePolicy::pinned_435();
-    let make_wrapper = |con_ron_val: serde_json::Value, paranoid: bool| {
+    let make_wrapper = |schema_str: &str, con_ron_val: serde_json::Value, paranoid: bool| {
         serde_json::json!({
-            "schema": "noble-store-world-pcc-receipt/v1",
+            "schema": schema_str,
             "status": "verified",
             "verified": true,
             "trust_model": RELEASE_TRUST_MODEL,
@@ -710,10 +737,57 @@ fn verify_receipt_positive_and_corrupted_negative_controls() {
         })
         .to_string()
     };
-    let w_ok = verify_receipt_json(&make_wrapper(serde_json::json!(true), true), &base_opts).expect("valid wrapper");
+    let w_ok = verify_receipt_json(
+        &make_wrapper(PCC_STORE_WORLD_RECEIPT_SCHEMA, serde_json::json!(true), true),
+        &base_opts,
+    )
+    .expect("valid wrapper");
+    assert_eq!(w_ok.status(), OFFLINE_FORMAT_VALIDATED_STATUS);
+    assert!(!w_ok.admitted());
     assert!(!w_ok.independent_kernel_verified());
-    assert_eq!(verify_receipt_json(&make_wrapper(serde_json::Value::Null, true), &base_opts).expect_err("missing con_ron_passed").code, "E_WITNESS_CON_RON_REQUIRED");
-    assert_eq!(verify_receipt_json(&make_wrapper(serde_json::json!(true), false), &base_opts).expect_err("paranoid false").code, "E_WITNESS_KERNEL_FAILED");
+    assert!(!w_ok.all_expected_pins_supplied());
+    assert_eq!(
+        verify_receipt_json(
+            &make_wrapper(PCC_STORE_WORLD_RECEIPT_SCHEMA, serde_json::Value::Null, true),
+            &base_opts,
+        )
+        .expect_err("missing con_ron_passed")
+        .code,
+        "E_WITNESS_CON_RON_REQUIRED"
+    );
+    assert_eq!(
+        verify_receipt_json(
+            &make_wrapper(PCC_STORE_WORLD_RECEIPT_SCHEMA, serde_json::json!(true), false),
+            &base_opts,
+        )
+        .expect_err("paranoid false")
+        .code,
+        "E_WITNESS_KERNEL_FAILED"
+    );
+    // P2-1: arbitrary wrapper schema string must be rejected fail-closed
+    assert_eq!(
+        verify_receipt_json(
+            &make_wrapper("arbitrary-spoofed-wrapper/v1", serde_json::json!(true), true),
+            &base_opts,
+        )
+        .expect_err("arbitrary wrapper schema")
+        .code,
+        "E_RELEASE_RECEIPT_SCHEMA"
+    );
+    // P2-1: unknown field inside independent_kernel_recheck must fail closed (deny_unknown_fields)
+    let mut bad_recheck: serde_json::Value = serde_json::from_str(&make_wrapper(
+        PCC_STORE_WORLD_RECEIPT_SCHEMA,
+        serde_json::json!(true),
+        true,
+    ))
+    .expect("json");
+    bad_recheck["independent_kernel_recheck"]["smuggled_field"] = serde_json::json!(true);
+    assert_eq!(
+        verify_receipt_json(&bad_recheck.to_string(), &base_opts)
+            .expect_err("unknown field in UntrustedWrapperRecheck")
+            .code,
+        "E_WITNESS_RECEIPT_PARSE"
+    );
 }
 
 #[test]
@@ -879,6 +953,137 @@ fn verify_package_so_positive_and_tamper_negative_controls() {
     let non_elf = b"NOT_AN_ELF_BINARY_AT_ALL_0123456789";
     let non_elf_env = sign_boundary_lms_envelope(&signer, 8, non_elf, code, rcpt_b3, claim, impl_cert_b3);
     assert_eq!(verify_package_so_bytes(non_elf, &serde_json::to_string(&non_elf_env).expect("json"), &pubkey, None).expect_err("non-elf").code, "E_WITNESS_ELF_HEADER");
+
+    // 10. P2-1: pcc_admission.receipt_schema != RELEASE_RECEIPT_SCHEMA -> E_RELEASE_RECEIPT_SCHEMA
+    let mut bad_rcpt_schema = full_manifest.clone();
+    bad_rcpt_schema["pcc_admission"]["receipt_schema"] = serde_json::json!("noble-pcc-release-receipt/v1");
+    assert_eq!(
+        verify_package_so_bytes(&so_bytes, &bad_rcpt_schema.to_string(), &pubkey, None)
+            .expect_err("legacy pcc_admission.receipt_schema")
+            .code,
+        "E_RELEASE_RECEIPT_SCHEMA"
+    );
+}
+
+#[test]
+fn p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed() {
+    let signer = TestLmsSigner::from_seed([0x51u8; 16], *blake3::hash(b"p1-2-so-kp").as_bytes());
+    let pubkey = signer.public_key();
+    let code: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
+    let claim = *blake3::hash(b"p1-2-claim").as_bytes();
+    let rcpt_b3 = *blake3::hash(b"p1-2-rcpt").as_bytes();
+    let impl_cert_b3 = *blake3::hash(b"p1-2-impl").as_bytes();
+    let base_so = build_synthetic_so("test_kernel", code, &[0xCC, 0xCC, 0x90, 0xCC], false, false);
+
+    // Helper: find PT_DYNAMIC phdr offset in `base_so` (index 2 in phdrs: LOAD0, LOAD1, DYNAMIC, GNU_STACK)
+    let dyn_ph_off = ELF64_EHDR_SIZE + 2 * usize::from(ELF64_PHENTSIZE);
+    let gnu_stack_ph_off = ELF64_EHDR_SIZE + 3 * usize::from(ELF64_PHENTSIZE);
+    assert_eq!(u32::from_le_bytes(base_so[dyn_ph_off..dyn_ph_off + 4].try_into().expect("u32")), 2);
+    assert_eq!(
+        u32::from_le_bytes(base_so[gnu_stack_ph_off..gnu_stack_ph_off + 4].try_into().expect("u32")),
+        0x6474_e551
+    );
+
+    // (a) Exact #84 P1-2 exploit: split PT_DYNAMIC p_offset (unmapped clean {DT_NULL} at 0x2800)
+    //     vs PT_DYNAMIC p_vaddr (mapped inside PT_LOAD at 0x700 containing {DT_NEEDED, DT_INIT, DT_RELA})
+    let mut split_so = base_so.clone();
+    // Write clean { DT_NULL } at unmapped file offset 0x2800
+    split_so[0x2800..0x2900].fill(0);
+    // Point PT_DYNAMIC.p_offset to 0x2800 while keeping PT_DYNAMIC.p_vaddr = 0x700
+    split_so[dyn_ph_off + 8..dyn_ph_off + 16].copy_from_slice(&0x2800u64.to_le_bytes());
+    // Write malicious { DT_NEEDED, DT_INIT, DT_RELA, DT_NULL } at mapped vaddr 0x700
+    for (i, (tag, val)) in [(1i64, 1u64), (12, 0x1000), (7, 0x800), (0, 0)].iter().enumerate() {
+        let p = 0x700 + i * 16;
+        split_so[p..p + 8].copy_from_slice(&tag.to_le_bytes());
+        split_so[p + 8..p + 16].copy_from_slice(&val.to_le_bytes());
+    }
+    let split_env = sign_boundary_lms_envelope(&signer, 1, &split_so, code, rcpt_b3, claim, impl_cert_b3);
+    assert_eq!(
+        verify_package_so_bytes(&split_so, &serde_json::to_string(&split_env).expect("json"), &pubkey, None)
+            .expect_err("split PT_DYNAMIC p_offset vs p_vaddr must fail closed")
+            .code,
+        "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH"
+    );
+
+    // (a2) PT_DYNAMIC p_memsz != p_filesz -> E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH
+    let mut memsz_so = base_so.clone();
+    memsz_so[dyn_ph_off + 40..dyn_ph_off + 48].copy_from_slice(&0x120u64.to_le_bytes());
+    let memsz_env = sign_boundary_lms_envelope(&signer, 2, &memsz_so, code, rcpt_b3, claim, impl_cert_b3);
+    assert_eq!(
+        verify_package_so_bytes(&memsz_so, &serde_json::to_string(&memsz_env).expect("json"), &pubkey, None)
+            .expect_err("PT_DYNAMIC memsz != filesz must fail closed")
+            .code,
+        "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH"
+    );
+
+    // (a3) PT_DYNAMIC p_vaddr outside any PT_LOAD -> E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH
+    let mut unmapped_so = base_so.clone();
+    unmapped_so[dyn_ph_off + 16..dyn_ph_off + 24].copy_from_slice(&0x9000u64.to_le_bytes());
+    let unmapped_env = sign_boundary_lms_envelope(&signer, 3, &unmapped_so, code, rcpt_b3, claim, impl_cert_b3);
+    assert_eq!(
+        verify_package_so_bytes(&unmapped_so, &serde_json::to_string(&unmapped_env).expect("json"), &pubkey, None)
+            .expect_err("unmapped PT_DYNAMIC p_vaddr must fail closed")
+            .code,
+        "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH"
+    );
+
+    // (b) Forbidden dynamic tags: DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, DT_JMPREL, DT_RELR,
+    //     DT_RELRSZ, DT_FLAGS(DF_TEXTREL), DT_AUXILIARY, DT_FILTER, DT_AUDIT, DT_DEPAUDIT
+    let forbidden_cases: &[(i64, u64, &str)] = &[
+        (32, 0x780, "DT_PREINIT_ARRAY"),
+        (33, 8, "DT_PREINIT_ARRAYSZ"),
+        (23, 0x780, "DT_JMPREL"),
+        (36, 0x780, "DT_RELR"),
+        (35, 8, "DT_RELRSZ"),
+        (30, 0x4, "DT_FLAGS(DF_TEXTREL)"),
+        (0x7fff_fffd, 1, "DT_AUXILIARY"),
+        (0x7fff_ffff, 1, "DT_FILTER"),
+        (0x6fff_fefc, 1, "DT_AUDIT_ABI"),
+        (0x6fff_fefb, 1, "DT_DEPAUDIT_ABI"),
+        (0x6fff_fef9, 1, "DT_GNU_LIBLIST"),
+        (0x6fff_fef8, 1, "DT_GNU_CONFLICT"),
+    ];
+    for (idx, &(tag, val, label)) in forbidden_cases.iter().enumerate() {
+        let mut bad_so = base_so.clone();
+        // Overwrite entry 5 (currently DT_NULL) with forbidden tag, and put DT_NULL at entry 6
+        let p = 0x700 + 5 * 16;
+        bad_so[p..p + 8].copy_from_slice(&tag.to_le_bytes());
+        bad_so[p + 8..p + 16].copy_from_slice(&val.to_le_bytes());
+        let p_null = 0x700 + 6 * 16;
+        bad_so[p_null..p_null + 16].fill(0);
+        let q = u32::try_from(4 + idx).expect("small q");
+        let env = sign_boundary_lms_envelope(&signer, q, &bad_so, code, rcpt_b3, claim, impl_cert_b3);
+        let err = verify_package_so_bytes(&bad_so, &serde_json::to_string(&env).expect("json"), &pubkey, None)
+            .expect_err(&format!("{label} must fail closed"));
+        assert_eq!(err.code, "E_WITNESS_ELF_DYNAMIC_FORBIDDEN", "{label} got wrong error: {err}");
+    }
+
+    // (c) Forbidden PT_INTERP program header -> E_WITNESS_ELF_INTERP_FORBIDDEN
+    let mut interp_so = base_so.clone();
+    // Append a 5th phdr of type PT_INTERP (3) right after PT_GNU_STACK (space available up to 0x400)
+    let interp_ph_off = ELF64_EHDR_SIZE + 4 * usize::from(ELF64_PHENTSIZE);
+    interp_so[interp_ph_off..interp_ph_off + 4].copy_from_slice(&3u32.to_le_bytes());
+    interp_so[interp_ph_off + 4..interp_ph_off + 8].copy_from_slice(&PF_R.to_le_bytes());
+    interp_so[56..58].copy_from_slice(&5u16.to_le_bytes());
+    let interp_env = sign_boundary_lms_envelope(&signer, 20, &interp_so, code, rcpt_b3, claim, impl_cert_b3);
+    assert_eq!(
+        verify_package_so_bytes(&interp_so, &serde_json::to_string(&interp_env).expect("json"), &pubkey, None)
+            .expect_err("PT_INTERP must fail closed")
+            .code,
+        "E_WITNESS_ELF_INTERP_FORBIDDEN"
+    );
+
+    // (d) Executable PT_GNU_STACK (PF_R | PF_W | PF_X) -> E_WITNESS_ELF_EXEC_STACK_FORBIDDEN
+    let mut exec_stack_so = base_so;
+    exec_stack_so[gnu_stack_ph_off + 4..gnu_stack_ph_off + 8]
+        .copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes());
+    let exec_stack_env = sign_boundary_lms_envelope(&signer, 21, &exec_stack_so, code, rcpt_b3, claim, impl_cert_b3);
+    assert_eq!(
+        verify_package_so_bytes(&exec_stack_so, &serde_json::to_string(&exec_stack_env).expect("json"), &pubkey, None)
+            .expect_err("executable PT_GNU_STACK must fail closed")
+            .code,
+        "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN"
+    );
 }
 
 #[test]
@@ -887,8 +1092,12 @@ fn verify_option_b_export_fail_closed_controls() {
     let wrong_signer = TestLmsSigner::from_seed([0x77u8; 16], *blake3::hash(b"optb-wrong").as_bytes());
     let pubkey = signer.public_key();
     let sw_closure = OptionBPinnedBaseClosure::compiled_in_store_world().closure_blake3();
-    let manifest = sign_spec_manifest(&signer, 7, sw_closure, *blake3::hash(b"optb-ast").as_bytes());
+    let manifest_ast_b3 = *blake3::hash(b"optb-ast").as_bytes();
+    let manifest = sign_spec_manifest(&signer, 7, sw_closure, manifest_ast_b3);
     let manifest_str = serde_json::to_string_pretty(&manifest).expect("json");
+    let real_bytes: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
+    let real_art_hex = encode_hex(blake3::hash(real_bytes).as_bytes());
+    let real_ssa_hex = encode_hex(blake3::hash(b"optb-real-ssa").as_bytes());
 
     // 1. Wrong pubkey fails closed
     let err_pk = verify_option_b_export_standalone(&OptionBStandaloneRequest {
@@ -897,11 +1106,13 @@ fn verify_option_b_export_fail_closed_controls() {
         pubkey: &wrong_signer.public_key(),
         resolved_sw_imports: &[],
         target_theorem: "demo_thm",
-        artifact_def_override: None,
-        artifact_len_override: None,
-        artifact_chunked_override: None,
-        candidate_ssa_override: None,
-        artifact_blake3_override: None,
+        artifact_def_name: "realBytes",
+        artifact_len: real_bytes.len(),
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &real_ssa_hex,
+        expected_artifact_blake3: &real_art_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
         live_replay: None,
     })
     .expect_err("wrong pubkey");
@@ -915,11 +1126,13 @@ fn verify_option_b_export_fail_closed_controls() {
         pubkey: &pubkey,
         resolved_sw_imports: &[],
         target_theorem: "demo_thm",
-        artifact_def_override: None,
-        artifact_len_override: None,
-        artifact_chunked_override: None,
-        candidate_ssa_override: None,
-        artifact_blake3_override: None,
+        artifact_def_name: "realBytes",
+        artifact_len: real_bytes.len(),
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &real_ssa_hex,
+        expected_artifact_blake3: &real_art_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
         live_replay: None,
     })
     .expect_err("wrong semantics closure");
@@ -929,8 +1142,15 @@ fn verify_option_b_export_fail_closed_controls() {
     let sorry_ndjson = concat!(
         "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
         "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"sorryAx\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"demo_thm\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"realBytes\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"PropWrap\"}}\n",
         "{\"ie\":1,\"sort\":0}\n",
-        "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":1}}\n"
+        "{\"ie\":2,\"const\":{\"name\":3,\"us\":[]}}\n",
+        "{\"ie\":3,\"const\":{\"name\":4,\"us\":[]}}\n",
+        "{\"ie\":4,\"app\":{\"fn\":3,\"arg\":2}}\n",
+        "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":1}}\n",
+        "{\"thm\":{\"name\":2,\"levelParams\":[],\"type\":4,\"value\":1}}\n"
     );
     let dir = TempDir::new("optb");
     let nd_path = dir.write("sorry.ndjson", sorry_ndjson.as_bytes());
@@ -941,6 +1161,10 @@ fn verify_option_b_export_fail_closed_controls() {
         "--manifest", mf_path.to_str().expect("utf8"),
         "--lms-pubkey-hex", &pubkey.to_hex(),
         "--target-theorem", "demo_thm",
+        "--artifact-def", "realBytes",
+        "--artifact-len", "4",
+        "--artifact-blake3", &real_art_hex,
+        "--candidate-ssa-blake3", &real_ssa_hex,
     ]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(parse_stdout_json(&out)["error_code"], "E_OPTB_FORBIDDEN_AXIOM");
@@ -952,11 +1176,13 @@ fn verify_option_b_export_fail_closed_controls() {
         pubkey: &pubkey,
         resolved_sw_imports: &[],
         target_theorem: "demo_thm",
-        artifact_def_override: None,
-        artifact_len_override: None,
-        artifact_chunked_override: None,
-        candidate_ssa_override: None,
-        artifact_blake3_override: None,
+        artifact_def_name: "realBytes",
+        artifact_len: real_bytes.len(),
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &real_ssa_hex,
+        expected_artifact_blake3: &real_art_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
         live_replay: None,
     })
     .expect_err("empty ndjson");
@@ -967,8 +1193,15 @@ fn verify_option_b_export_fail_closed_controls() {
         "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
         "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"X86_64StoreWorldSem\"}}\n",
         "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"fake_decl\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"demo_thm\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"realBytes\"}}\n",
+        "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"PropWrap\"}}\n",
         "{\"ie\":1,\"sort\":0}\n",
-        "{\"def\":{\"name\":2,\"levelParams\":[],\"type\":1,\"value\":1,\"hints\":\"opaque\",\"safety\":\"safe\"}}\n"
+        "{\"ie\":2,\"const\":{\"name\":4,\"us\":[]}}\n",
+        "{\"ie\":3,\"const\":{\"name\":5,\"us\":[]}}\n",
+        "{\"ie\":4,\"app\":{\"fn\":3,\"arg\":2}}\n",
+        "{\"def\":{\"name\":2,\"levelParams\":[],\"type\":1,\"value\":1,\"hints\":\"opaque\",\"safety\":\"safe\"}}\n",
+        "{\"thm\":{\"name\":3,\"levelParams\":[],\"type\":4,\"value\":1}}\n"
     );
     let err_inj = verify_option_b_export_standalone(&OptionBStandaloneRequest {
         raw_ndjson: injected_ndjson.as_bytes(),
@@ -976,11 +1209,13 @@ fn verify_option_b_export_fail_closed_controls() {
         pubkey: &pubkey,
         resolved_sw_imports: &[],
         target_theorem: "demo_thm",
-        artifact_def_override: None,
-        artifact_len_override: None,
-        artifact_chunked_override: None,
-        candidate_ssa_override: None,
-        artifact_blake3_override: None,
+        artifact_def_name: "realBytes",
+        artifact_len: real_bytes.len(),
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &real_ssa_hex,
+        expected_artifact_blake3: &real_art_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
         live_replay: None,
     })
     .expect_err("protected namespace injection");
@@ -994,15 +1229,207 @@ fn verify_option_b_export_fail_closed_controls() {
         pubkey: &pubkey,
         resolved_sw_imports: &[],
         target_theorem: "demo_thm",
-        artifact_def_override: None,
-        artifact_len_override: None,
-        artifact_chunked_override: None,
-        candidate_ssa_override: None,
-        artifact_blake3_override: None,
+        artifact_def_name: "realBytes",
+        artifact_len: real_bytes.len(),
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &real_ssa_hex,
+        expected_artifact_blake3: &real_art_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
         live_replay: None,
     })
     .expect_err("duplicate ndjson key");
     assert_eq!(err_dup.code, "E_OPTB_EXPORT_INVALID");
+
+    // 7. Missing target_theorem fails closed immediately with E_OPTB_THEOREM_MISSING (ZERO Sort(0) sentinel)
+    let missing_thm_ndjson = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n";
+    let err_missing_thm = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+        raw_ndjson: missing_thm_ndjson.as_bytes(),
+        manifest_json: &manifest_str,
+        pubkey: &pubkey,
+        resolved_sw_imports: &[],
+        target_theorem: "demo_thm",
+        artifact_def_name: "realBytes",
+        artifact_len: real_bytes.len(),
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &real_ssa_hex,
+        expected_artifact_blake3: &real_art_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
+        live_replay: None,
+    })
+    .expect_err("missing target theorem");
+    assert_eq!(err_missing_thm.code, "E_OPTB_THEOREM_MISSING");
+}
+
+#[test]
+fn p0_1_option_b_decoy_a_spoofed_and_unpinned_cli_fail_closed() {
+    let signer = TestLmsSigner::from_seed([0x69u8; 16], *blake3::hash(b"p0-1-kp").as_bytes());
+    let pubkey = signer.public_key();
+    let sw_closure = OptionBPinnedBaseClosure::compiled_in_store_world().closure_blake3();
+    let ast_b3 = *blake3::hash(b"p0-1-ast").as_bytes();
+    let manifest = sign_spec_manifest(&signer, 9, sw_closure, ast_b3);
+    let manifest_str = serde_json::to_string_pretty(&manifest).expect("json");
+
+    // Exact #84 P0-1 attack payload:
+    // - `def a_spoofed : List UInt8 := [0xde, 0xad, 0xbe, 0xef]` (sorts lexicographically before `realBytes`)
+    // - `def realBytes : List UInt8 := [0x48, 0x31, 0xC0, 0xC3]`
+    // - `def noble_optb_artifact_blake3 := blake3([0xde, 0xad, 0xbe, 0xef])`
+    // - `def noble_optb_candidate_ssa_blake3 := <spoofed>`
+    // - `thm T : PropWrap realBytes` (references `realBytes`, NEVER `a_spoofed`!)
+    let spoofed_bytes: &[u8] = &[0xde, 0xad, 0xbe, 0xef];
+    let spoofed_art_hex = encode_hex(blake3::hash(spoofed_bytes).as_bytes());
+    let spoofed_ssa_hex = encode_hex(blake3::hash(b"spoofed-ssa").as_bytes());
+    let real_art_b3 = *blake3::hash(&[0x48, 0x31, 0xC0, 0xC3]).as_bytes();
+    let real_art_hex = encode_hex(&real_art_b3);
+    let decoy_ndjson = format!(
+        concat!(
+            "{{\"meta\":{{\"format\":{{\"version\":\"3.1.0\"}}}}}}\n",
+            "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n",
+            "{{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"realBytes\"}}}}\n",
+            "{{\"in\":3,\"str\":{{\"pre\":0,\"str\":\"a_spoofed\"}}}}\n",
+            "{{\"in\":4,\"str\":{{\"pre\":0,\"str\":\"PropWrap\"}}}}\n",
+            "{{\"in\":5,\"str\":{{\"pre\":0,\"str\":\"noble_optb_artifact_blake3\"}}}}\n",
+            "{{\"in\":6,\"str\":{{\"pre\":0,\"str\":\"noble_optb_candidate_ssa_blake3\"}}}}\n",
+            "{{\"in\":7,\"str\":{{\"pre\":0,\"str\":\"String\"}}}}\n",
+            "{{\"in\":8,\"str\":{{\"pre\":0,\"str\":\"List\"}}}}\n",
+            "{{\"in\":9,\"str\":{{\"pre\":0,\"str\":\"UInt8\"}}}}\n",
+            "{{\"ie\":1,\"sort\":0}}\n",
+            "{{\"ie\":2,\"const\":{{\"name\":2,\"us\":[]}}}}\n",
+            "{{\"ie\":3,\"const\":{{\"name\":4,\"us\":[]}}}}\n",
+            "{{\"ie\":4,\"app\":{{\"fn\":3,\"arg\":2}}}}\n",
+            "{{\"ie\":5,\"const\":{{\"name\":7,\"us\":[]}}}}\n",
+            "{{\"ie\":6,\"strVal\":\"{spoofed_art_hex}\"}}\n",
+            "{{\"ie\":7,\"strVal\":\"{spoofed_ssa_hex}\"}}\n",
+            "{{\"ie\":8,\"const\":{{\"name\":8,\"us\":[]}}}}\n",
+            "{{\"ie\":9,\"const\":{{\"name\":9,\"us\":[]}}}}\n",
+            "{{\"ie\":10,\"app\":{{\"fn\":8,\"arg\":9}}}}\n",
+            "{{\"def\":{{\"name\":3,\"levelParams\":[],\"type\":10,\"value\":1,\"hints\":\"opaque\",\"safety\":\"safe\"}}}}\n",
+            "{{\"def\":{{\"name\":2,\"levelParams\":[],\"type\":10,\"value\":1,\"hints\":\"opaque\",\"safety\":\"safe\"}}}}\n",
+            "{{\"def\":{{\"name\":5,\"levelParams\":[],\"type\":5,\"value\":6,\"hints\":\"opaque\",\"safety\":\"safe\"}}}}\n",
+            "{{\"def\":{{\"name\":6,\"levelParams\":[],\"type\":5,\"value\":7,\"hints\":\"opaque\",\"safety\":\"safe\"}}}}\n",
+            "{{\"thm\":{{\"name\":1,\"levelParams\":[],\"type\":4,\"value\":1}}}}\n"
+        ),
+        spoofed_art_hex = spoofed_art_hex,
+        spoofed_ssa_hex = spoofed_ssa_hex,
+    );
+
+    let dir = TempDir::new("p0-1");
+    let nd_path = dir.write("spoofed.ndjson", decoy_ndjson.as_bytes());
+    let mf_path = dir.write("real.manifest.json", manifest_str.as_bytes());
+    let pk_hex = pubkey.to_hex();
+
+    // 1. CLI omitting consumer-pinned artifact/SSA flags fails closed with exit code 2 (E_USAGE)
+    let omitted = run_cli(&[
+        "verify-option-b-export",
+        "--ndjson", nd_path.to_str().expect("utf8"),
+        "--manifest", mf_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--target-theorem", "T",
+    ]);
+    assert_eq!(omitted.status.code(), Some(2));
+    assert_eq!(parse_stdout_json(&omitted)["error_code"], "E_USAGE");
+
+    // 2. CLI passing decoy `--artifact-def a_spoofed` + spoofed metadata fails closed with
+    //    E_OPTB_ARTIFACT_DEF_UNREFERENCED because `T` only references `realBytes`!
+    let decoy_cli = run_cli(&[
+        "verify-option-b-export",
+        "--ndjson", nd_path.to_str().expect("utf8"),
+        "--manifest", mf_path.to_str().expect("utf8"),
+        "--lms-pubkey-hex", &pk_hex,
+        "--target-theorem", "T",
+        "--artifact-def", "a_spoofed",
+        "--artifact-len", "4",
+        "--artifact-blake3", &spoofed_art_hex,
+        "--candidate-ssa-blake3", &spoofed_ssa_hex,
+    ]);
+    assert_eq!(decoy_cli.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&decoy_cli)["error_code"], "E_OPTB_ARTIFACT_DEF_UNREFERENCED");
+
+    // 3. Direct library call `verify_option_b_export_with_binding` with unreferenced `a_spoofed`
+    //    also fails closed with E_OPTB_ARTIFACT_DEF_UNREFERENCED!
+    let spoofed_art_b3 = *blake3::hash(spoofed_bytes).as_bytes();
+    let direct_binding = OptionBTargetBinding {
+        spec_id: *blake3::hash(b"witness-test-spec-id").as_bytes(),
+        contract_id: *blake3::hash(b"witness-test-contract-id").as_bytes(),
+        abi_id: *blake3::hash(b"witness-test-abi-id").as_bytes(),
+        candidate_ssa_blake3: *blake3::hash(b"spoofed-ssa").as_bytes(),
+        artifact_blake3: spoofed_art_b3,
+        theorem_name: "T".to_string(),
+        expected_defs: vec![OptionBExpectedDef {
+            name: "a_spoofed".to_string(),
+            expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
+                is_chunked_list: false,
+                expected_blake3: spoofed_art_b3,
+                expected_len: 4,
+            },
+        }],
+    };
+    let expected_prop = OptionBExprAst::app(
+        OptionBExprAst::Const("PropWrap".to_string()),
+        OptionBExprAst::Const("realBytes".to_string()),
+    );
+    let err_direct = verify_option_b_export_with_binding(
+        decoy_ndjson.as_bytes(),
+        &manifest_str,
+        &pubkey,
+        &[],
+        &direct_binding,
+        &expected_prop,
+        None,
+    )
+    .expect_err("unreferenced decoy def must fail closed in verify_option_b_export_with_binding");
+    assert_eq!(err_direct.code, "E_OPTB_ARTIFACT_DEF_UNREFERENCED");
+
+    // 4. Mismatched `--expected-prop-merkle` fails closed with E_RELEASE_OPTB_MANIFEST_MISMATCH
+    let wrong_merkle_hex = encode_hex(blake3::hash(b"wrong-prop-merkle").as_bytes());
+    let err_merkle = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+        raw_ndjson: decoy_ndjson.as_bytes(),
+        manifest_json: &manifest_str,
+        pubkey: &pubkey,
+        resolved_sw_imports: &[],
+        target_theorem: "T",
+        artifact_def_name: "realBytes",
+        artifact_len: 4,
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &spoofed_ssa_hex,
+        expected_artifact_blake3: &real_art_hex,
+        expected_prop_merkle_blake3: Some(&wrong_merkle_hex),
+        obligation_sexp: None,
+        live_replay: None,
+    })
+    .expect_err("mismatched expected_prop_merkle must fail closed");
+    assert_eq!(err_merkle.code, "E_RELEASE_OPTB_MANIFEST_MISMATCH");
+
+    // 5. Verified `BoundObligationSexp` cross-check rejects mismatched `--artifact-blake3`
+    let verified_m = verify_spec_profile_manifest(&manifest, &pubkey, &[]).expect("verified manifest");
+    let ob = BoundObligationSexp::from_verified_manifest(
+        &verified_m,
+        real_art_b3,
+        vec![ObligationClauseSexp::TheoremTarget {
+            ast_blake3: ast_b3,
+            expr: ObligationExprSexp::Bool(true),
+        }],
+    )
+    .expect("valid obligation");
+    let ob_sexp = ob.to_canonical_sexp();
+    let err_ob = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+        raw_ndjson: decoy_ndjson.as_bytes(),
+        manifest_json: &manifest_str,
+        pubkey: &pubkey,
+        resolved_sw_imports: &[],
+        target_theorem: "T",
+        artifact_def_name: "realBytes",
+        artifact_len: 4,
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &spoofed_ssa_hex,
+        expected_artifact_blake3: &spoofed_art_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: Some(&ob_sexp),
+        live_replay: None,
+    })
+    .expect_err("artifact_blake3 disagreeing with obligation-sexp must fail closed");
+    assert_eq!(err_ob.code, "E_OPTB_BINDING_MISMATCH");
 }
 
 #[test]

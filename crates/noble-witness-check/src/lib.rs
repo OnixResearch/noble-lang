@@ -15,6 +15,10 @@ use noble_pcc::pcc_elf::{
     PINNED_LEAN_435_BINARY_SHA256, PINNED_LEAN_435_STORE_PREFIX, PINNED_LIBINIT_SHARED_435_SHA256,
     PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256,
 };
+use noble_pcc::pcc_leaf::PCC_LEAF_RECEIPT_SCHEMA;
+use noble_pcc::pcc_linked::PCC_LINKED_RECEIPT_SCHEMA;
+use noble_pcc::pcc_store_world::PCC_STORE_WORLD_RECEIPT_SCHEMA;
+use noble_pcc::pcc_store_world_regalloc::PCC_REGALLOC_RECEIPT_SCHEMA;
 use noble_pcc::pqc_lms::{
     decode_hex, encode_hex, LmsPublicKey, LMOTS_SHAKE_N32_W8, LMS_ALGORITHM_LABEL,
     LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_SHAKE_M32_H5,
@@ -49,8 +53,15 @@ pub use package_so::{
 
 pub const SELF_DISCLOSURE_SCHEMA: &str = "noble-witness-check-self-disclosure/v1";
 pub const OFFLINE_STRUCTURAL_MODE: &str = "offline_structural_check_only";
+pub const OFFLINE_FORMAT_VALIDATED_STATUS: &str = "format_validated_unreplayed";
 pub const EXPORT_DAG_UNREPLAYED_MODE: &str = "export_dag_checked_unreplayed";
 pub const TRIPLE_KERNEL_LIVE_REPLAYED_MODE: &str = "triple_kernel_live_replayed";
+pub const ALLOWED_WRAPPER_RECEIPT_SCHEMAS: &[&str] = &[
+    PCC_STORE_WORLD_RECEIPT_SCHEMA,
+    PCC_REGALLOC_RECEIPT_SCHEMA,
+    PCC_LEAF_RECEIPT_SCHEMA,
+    PCC_LINKED_RECEIPT_SCHEMA,
+];
 
 /// Fail-closed structured error emitted by `noble-witness-check`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,14 +227,16 @@ pub struct VerifiedManifestReceiptBinding {
 }
 
 /// Sealed offline structural receipt verdict (`Serialize` ONLY, ZERO `Deserialize`).
-/// `live_replayed` and `independent_kernel_verified` are ALWAYS `false`.
+/// `admitted`, `live_replayed`, and `independent_kernel_verified` are ALWAYS `false`,
+/// and `status` is ALWAYS `"format_validated_unreplayed"`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedReceiptWitness {
     status: &'static str,
-    verified: bool,
+    admitted: bool,
     verification_mode: &'static str,
     live_replayed: bool,
     independent_kernel_verified: bool,
+    all_expected_pins_supplied: bool,
     schema: String,
     subject_kind: String,
     trust_model: String,
@@ -242,9 +255,12 @@ pub struct VerifiedReceiptWitness {
 }
 
 impl VerifiedReceiptWitness {
+    pub const fn status(&self) -> &'static str { self.status }
+    pub const fn admitted(&self) -> bool { self.admitted }
     pub const fn verification_mode(&self) -> &'static str { self.verification_mode }
     pub const fn live_replayed(&self) -> bool { self.live_replayed }
     pub const fn independent_kernel_verified(&self) -> bool { self.independent_kernel_verified }
+    pub const fn all_expected_pins_supplied(&self) -> bool { self.all_expected_pins_supplied }
     pub fn claim_id(&self) -> &str { &self.claim_id }
     pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
     pub fn receipt_blake3(&self) -> &str { &self.receipt_blake3 }
@@ -252,6 +268,7 @@ impl VerifiedReceiptWitness {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UntrustedWrapperRecheck {
     nanoda_passed: bool,
     nanoda_stack_size_bytes: u64,
@@ -374,7 +391,7 @@ pub fn verify_receipt_json(
         let _sig = verify_lms_signed_release_receipt(&envelope, &pubkey, &policy, exp_art, exp_claim)
             .map_err(WitnessCheckError::from_denial)?;
         (validated, envelope.receipt.axioms, true)
-    } else if parsed_val.get("independent_kernel_recheck").is_some() && parsed_val.get("release_receipt").is_some() {
+    } else if ALLOWED_WRAPPER_RECEIPT_SCHEMAS.contains(&schema_str.as_str()) {
         let (validated, axioms) = verify_wrapper_receipt(&parsed_val, &policy, expected_artifact_blake3_hex, expected_claim_id_hex)?;
         (validated, axioms, false)
     } else {
@@ -405,12 +422,16 @@ pub fn verify_receipt_json(
         None => None,
     };
 
+    let all_expected_pins_supplied =
+        expected_artifact_blake3_hex.is_some() && expected_claim_id_hex.is_some();
+
     Ok(VerifiedReceiptWitness {
-        status: "verified",
-        verified: true,
+        status: OFFLINE_FORMAT_VALIDATED_STATUS,
+        admitted: false,
         verification_mode: OFFLINE_STRUCTURAL_MODE,
         live_replayed: false,
         independent_kernel_verified: false,
+        all_expected_pins_supplied,
         schema: schema_str,
         subject_kind: validated.subject_kind().to_string(),
         trust_model: validated.trust_model().to_string(),

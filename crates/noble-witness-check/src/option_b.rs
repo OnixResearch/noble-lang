@@ -20,9 +20,8 @@ use noble_pcc::release::custody::{
 use noble_pcc::release::option_b_sandbox::{
     replay_option_b_export_triple_kernel, verify_option_b_export, OptionBExpectedDef,
     OptionBExpectedDefValue, OptionBExprAst, OptionBPinnedBaseClosure, OptionBTargetBinding,
-    OPTB_BINDING_DEF_ARTIFACT, OPTB_BINDING_DEF_CANDIDATE_SSA,
 };
-use noble_pcc::release::spec_manifest::verify_spec_profile_manifest_json;
+use noble_pcc::release::spec_manifest::{verify_spec_profile_manifest_json, BoundObligationSexp};
 use noble_ssa::nssa_call_ir::parse_strict_json_object;
 use noble_ssa::os_roles::SwImportId;
 use serde::Serialize;
@@ -33,7 +32,6 @@ use crate::{
 };
 
 const MAX_AST_MATERIALIZE_DEPTH: usize = 512;
-const MAX_LIST_COUNT_STEPS: usize = 2_000_000;
 
 /// Configuration for optional live triple-kernel replay (`--live-replay`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +47,9 @@ impl LiveReplayConfig {
 }
 
 /// Standalone request for [`verify_option_b_export_standalone`].
+///
+/// All artifact, SSA, and theorem-def expectations are required consumer-pinned inputs;
+/// `verify_option_b_export_standalone` never infers or defaults them from untrusted NDJSON.
 #[derive(Clone, Debug)]
 pub struct OptionBStandaloneRequest<'a> {
     pub raw_ndjson: &'a [u8],
@@ -56,11 +57,13 @@ pub struct OptionBStandaloneRequest<'a> {
     pub pubkey: &'a LmsPublicKey,
     pub resolved_sw_imports: &'a [SwImportId],
     pub target_theorem: &'a str,
-    pub artifact_def_override: Option<&'a str>,
-    pub artifact_len_override: Option<usize>,
-    pub artifact_chunked_override: Option<bool>,
-    pub candidate_ssa_override: Option<&'a str>,
-    pub artifact_blake3_override: Option<&'a str>,
+    pub artifact_def_name: &'a str,
+    pub artifact_len: usize,
+    pub artifact_chunked: bool,
+    pub expected_candidate_ssa_blake3: &'a str,
+    pub expected_artifact_blake3: &'a str,
+    pub expected_prop_merkle_blake3: Option<&'a str>,
+    pub obligation_sexp: Option<&'a str>,
     pub live_replay: Option<&'a LiveReplayConfig>,
 }
 
@@ -104,6 +107,40 @@ impl VerifiedOptionBExportWitness {
     pub fn target_theorem_ast_blake3(&self) -> &str { &self.target_theorem_ast_blake3 }
 }
 
+fn expr_references_const(expr: &OptionBExprAst, target_const: &str) -> bool {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            OptionBExprAst::Const(name) => {
+                if name == target_const {
+                    return true;
+                }
+            }
+            OptionBExprAst::App(f, a) => {
+                stack.push(f);
+                stack.push(a);
+            }
+            OptionBExprAst::Lam { ty, body } | OptionBExprAst::ForallE { ty, body } => {
+                stack.push(ty);
+                stack.push(body);
+            }
+            OptionBExprAst::LetE { ty, val, body } => {
+                stack.push(ty);
+                stack.push(val);
+                stack.push(body);
+            }
+            OptionBExprAst::Proj { type_name: _, idx: _, struct_expr } => {
+                stack.push(struct_expr);
+            }
+            OptionBExprAst::BVar(_)
+            | OptionBExprAst::Sort(_)
+            | OptionBExprAst::NatVal(_)
+            | OptionBExprAst::StrVal(_) => {}
+        }
+    }
+    false
+}
+
 /// Authoritative Option B NDJSON export verifier against LMS manifest + `compiled_in_store_world()`.
 pub fn verify_option_b_export_with_binding(
     raw_ndjson: &[u8],
@@ -120,11 +157,36 @@ pub fn verify_option_b_export_with_binding(
     let closure_b3 = pinned_base.closure_blake3();
     let OptionBTargetBinding {
         spec_id, contract_id, abi_id, candidate_ssa_blake3, artifact_blake3,
-        ref theorem_name, expected_defs: _,
+        ref theorem_name, ref expected_defs,
     } = *binding;
 
     if manifest.spec_id() != &spec_id || manifest.contract_id() != &contract_id || manifest.abi_id() != &abi_id || manifest.semantics_closure_blake3() != &closure_b3 {
         return Err(werr("E_RELEASE_OPTB_MANIFEST_MISMATCH", "LMS manifest identity or semantics_closure_blake3 disagrees with compiled_in_store_world() / binding"));
+    }
+    let mut matched_referenced_artifact = false;
+    for OptionBExpectedDef { name, expected } in expected_defs {
+        if let OptionBExpectedDefValue::ByteListMatchingBlake3 {
+            is_chunked_list: _,
+            expected_blake3,
+            expected_len: _,
+        } = *expected
+        {
+            if !expr_references_const(expected_prop, name) {
+                return Err(werr(
+                    "E_OPTB_ARTIFACT_DEF_UNREFERENCED",
+                    format!("target theorem `{theorem_name}` type AST does not reference artifact byte-list def `{name}`"),
+                ));
+            }
+            if expected_blake3 == artifact_blake3 {
+                matched_referenced_artifact = true;
+            }
+        }
+    }
+    if !matched_referenced_artifact {
+        return Err(werr(
+            "E_OPTB_MISSING_ARTIFACT_BYTE_DEF",
+            "OptionBTargetBinding must include a referenced ByteListMatchingBlake3 expected_def matching artifact_blake3",
+        ));
     }
     let verified_export = verify_option_b_export(raw_ndjson, binding, expected_prop, &pinned_base).map_err(WitnessCheckError::from_denial)?;
     if manifest.target_theorem_ast_blake3() != &verified_export.target_theorem_ast_blake3() || manifest.semantics_closure_blake3() != &verified_export.base_closure_blake3() {
@@ -197,14 +259,13 @@ struct LiteNdjsonIndex {
     levels: BTreeMap<u64, LiteLevel>,
     exprs: BTreeMap<u64, LiteExpr>,
     theorems: BTreeMap<String, u64>,
-    defs: BTreeMap<String, (u64, u64)>,
 }
 
 impl LiteNdjsonIndex {
     fn scan(raw_bytes: &[u8]) -> Result<Self, WitnessCheckError> {
         let mut names = BTreeMap::from([(0u64, String::new())]);
         let mut levels = BTreeMap::from([(0u64, LiteLevel::Zero)]);
-        let (mut exprs, mut theorems, mut defs) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let (mut exprs, mut theorems) = (BTreeMap::new(), BTreeMap::new());
         for (idx, line_res) in BufReader::new(raw_bytes).lines().enumerate() {
             let line = line_res.map_err(|e| werr("E_OPTB_EXPORT_INVALID", format!("NDJSON read line {}: {e}", idx + 1)))?;
             let trimmed = line.trim();
@@ -228,19 +289,15 @@ impl LiteNdjsonIndex {
                 if let Some(e) = parse_lite_expr(&item) { exprs.insert(ie, e); }
             } else if let Some(thm) = item.get("thm") {
                 if let (Some(nid), Some(ty)) = (thm.get("name").and_then(serde_json::Value::as_u64), thm.get("type").and_then(serde_json::Value::as_u64)) {
-                    if let Some(name) = names.get(&nid) { theorems.insert(name.clone(), ty); }
-                }
-            } else if let Some(def) = item.get("def") {
-                if let (Some(nid), Some(ty), Some(val)) = (
-                    def.get("name").and_then(serde_json::Value::as_u64),
-                    def.get("type").and_then(serde_json::Value::as_u64),
-                    def.get("value").and_then(serde_json::Value::as_u64),
-                ) {
-                    if let Some(name) = names.get(&nid) { defs.insert(name.clone(), (ty, val)); }
+                    if let Some(name) = names.get(&nid) {
+                        if theorems.insert(name.clone(), ty).is_some() {
+                            return Err(werr("E_OPTB_EXPORT_INVALID", format!("duplicate theorem `{name}` in NDJSON")));
+                        }
+                    }
                 }
             }
         }
-        Ok(Self { names, levels, exprs, theorems, defs })
+        Ok(Self { names, levels, exprs, theorems })
     }
 
     fn strip_mdata(&self, mut id: u64) -> u64 {
@@ -262,10 +319,6 @@ impl LiteNdjsonIndex {
         None
     }
 
-    fn expr_as_str_val(&self, id: u64) -> Option<&str> {
-        match self.exprs.get(&self.strip_mdata(id)) { Some(LiteExpr::StrVal(s)) => Some(s.as_str()), _ => None }
-    }
-
     fn materialize_ast(&self, id: u64, depth: usize) -> Option<OptionBExprAst> {
         if depth > MAX_AST_MATERIALIZE_DEPTH {
             return None;
@@ -283,73 +336,6 @@ impl LiteNdjsonIndex {
             LiteExpr::StrVal(s) => Some(OptionBExprAst::StrVal(s.clone())),
             LiteExpr::MData(inner) => self.materialize_ast(*inner, depth + 1),
         }
-    }
-
-    fn is_const(&self, id: u64, expected: &str) -> bool {
-        matches!(self.exprs.get(&self.strip_mdata(id)), Some(LiteExpr::Const(nid)) if self.names.get(nid).map(String::as_str) == Some(expected))
-    }
-
-    fn is_list_u8(&self, id: u64) -> bool {
-        matches!(self.exprs.get(&self.strip_mdata(id)), Some(LiteExpr::App(f, a)) if self.is_const(*f, "List") && self.is_const(*a, "UInt8"))
-    }
-
-    fn is_chunked_list_u8(&self, id: u64) -> bool {
-        matches!(self.exprs.get(&self.strip_mdata(id)), Some(LiteExpr::App(f, a)) if self.is_const(*f, "List") && self.is_list_u8(*a))
-    }
-
-    fn app_spine(&self, mut id: u64) -> (u64, Vec<u64>) {
-        let mut args = Vec::new();
-        for _ in 0..16 {
-            let sid = self.strip_mdata(id);
-            if let Some(LiteExpr::App(f, a)) = self.exprs.get(&sid) {
-                args.push(*a);
-                id = *f;
-            } else {
-                id = sid;
-                break;
-            }
-        }
-        args.reverse();
-        (id, args)
-    }
-
-    fn count_list_elements(&self, root_val: u64, is_chunked: bool) -> Option<usize> {
-        let mut total = 0usize;
-        let mut queue = vec![(root_val, is_chunked)];
-        let mut steps = 0usize;
-        while let Some((mut cur, chunked)) = queue.pop() {
-            loop {
-                steps += 1;
-                if steps > MAX_LIST_COUNT_STEPS { return None; }
-                cur = self.strip_mdata(cur);
-                if let Some(LiteExpr::Const(nid)) = self.exprs.get(&cur) {
-                    if let Some(&(_, def_val)) = self.names.get(nid).and_then(|n| self.defs.get(n)) {
-                        cur = def_val;
-                        continue;
-                    }
-                }
-                let (head, args) = self.app_spine(cur);
-                if self.is_const(head, "List.nil") && args.len() == 1 { break; }
-                if self.is_const(head, "List.cons") && args.len() == 3 {
-                    if chunked { queue.push((args[1], false)); } else { total += 1; }
-                    cur = args[2];
-                } else {
-                    return None;
-                }
-            }
-        }
-        Some(total)
-    }
-
-    fn discover_artifact_def(&self) -> Option<(String, bool, usize)> {
-        for (name, &(ty, val)) in &self.defs {
-            if self.is_list_u8(ty) {
-                if let Some(len) = self.count_list_elements(val, false) { return Some((name.clone(), false, len)); }
-            } else if self.is_chunked_list_u8(ty) {
-                if let Some(len) = self.count_list_elements(val, true) { return Some((name.clone(), true, len)); }
-            }
-        }
-        None
     }
 }
 
@@ -369,14 +355,25 @@ fn parse_lite_expr(item: &serde_json::Value) -> Option<LiteExpr> {
 }
 
 /// Standalone CLI/library entrypoint verifying an Option B NDJSON export via LMS manifest +
-/// `OptionBPinnedBaseClosure::compiled_in_store_world()` + optional `--live-replay`.
+/// `OptionBPinnedBaseClosure::compiled_in_store_world()` + explicit consumer-pinned artifact/SSA
+/// expectations + optional `--live-replay`.
 pub fn verify_option_b_export_standalone(
     req: &OptionBStandaloneRequest<'_>,
 ) -> Result<VerifiedOptionBExportWitness, WitnessCheckError> {
     let OptionBStandaloneRequest {
-        raw_ndjson, manifest_json, pubkey, resolved_sw_imports, target_theorem,
-        artifact_def_override, artifact_len_override, artifact_chunked_override,
-        candidate_ssa_override, artifact_blake3_override, live_replay,
+        raw_ndjson,
+        manifest_json,
+        pubkey,
+        resolved_sw_imports,
+        target_theorem,
+        artifact_def_name,
+        artifact_len,
+        artifact_chunked,
+        expected_candidate_ssa_blake3,
+        expected_artifact_blake3,
+        expected_prop_merkle_blake3,
+        obligation_sexp,
+        live_replay,
     } = *req;
 
     let manifest = verify_spec_profile_manifest_json(manifest_json, pubkey, resolved_sw_imports)
@@ -385,38 +382,57 @@ pub fn verify_option_b_export_standalone(
     if manifest.semantics_closure_blake3() != &pinned_base.closure_blake3() {
         return Err(werr("E_RELEASE_OPTB_MANIFEST_MISMATCH", "manifest semantics_closure_blake3 disagrees with compiled_in_store_world()"));
     }
+    if target_theorem.trim().is_empty() {
+        return Err(werr("E_OPTB_BINDING_MISMATCH", "target_theorem must be non-empty"));
+    }
+    if artifact_def_name.trim().is_empty() {
+        return Err(werr("E_OPTB_BINDING_MISMATCH", "artifact_def_name must be non-empty"));
+    }
+
+    let candidate_ssa_blake3 = decode_strict_hex_32(expected_candidate_ssa_blake3, "candidate_ssa_blake3")?;
+    let artifact_blake3 = decode_strict_hex_32(expected_artifact_blake3, "artifact_blake3")?;
+    if let Some(prop_merkle_hex) = expected_prop_merkle_blake3 {
+        let expected_prop_merkle = decode_strict_hex_32(prop_merkle_hex, "expected_prop_merkle")?;
+        if &expected_prop_merkle != manifest.target_theorem_ast_blake3() {
+            return Err(werr(
+                "E_RELEASE_OPTB_MANIFEST_MISMATCH",
+                "expected_prop_merkle disagrees with LMS-signed manifest target_theorem_ast_blake3",
+            ));
+        }
+    }
+    if let Some(raw_sexp) = obligation_sexp {
+        let ob = BoundObligationSexp::parse_and_verify_against_manifest(raw_sexp, &manifest)
+            .map_err(|e| werr(e.code, e.message))?;
+        if ob.artifact_blake3() != &artifact_blake3 {
+            return Err(werr(
+                "E_OPTB_BINDING_MISMATCH",
+                "expected_artifact_blake3 disagrees with verified obligation-sexp artifact_blake3",
+            ));
+        }
+        if ob.target_theorem_ast_blake3() != manifest.target_theorem_ast_blake3() {
+            return Err(werr(
+                "E_RELEASE_OPTB_MANIFEST_MISMATCH",
+                "obligation-sexp target_theorem_ast_blake3 disagrees with LMS manifest",
+            ));
+        }
+    }
     if raw_ndjson.is_empty() {
         return Err(werr("E_OPTB_EXPORT_INVALID", "Option B export NDJSON is empty"));
     }
 
     let index = LiteNdjsonIndex::scan(raw_ndjson)?;
-    let resolve_hash = |ov: Option<&str>, def_name: &str| -> Result<[u8; 32], WitnessCheckError> {
-        match ov {
-            Some(hex) => decode_strict_hex_32(hex, def_name),
-            None => Ok(index.defs.get(def_name).and_then(|&(_, v)| index.expr_as_str_val(v))
-                .and_then(|h| decode_strict_hex_32(h, def_name).ok()).unwrap_or([0u8; 32])),
-        }
-    };
-    let candidate_ssa_blake3 = resolve_hash(candidate_ssa_override, OPTB_BINDING_DEF_CANDIDATE_SSA)?;
-    let artifact_blake3 = resolve_hash(artifact_blake3_override, OPTB_BINDING_DEF_ARTIFACT)?;
-    let expected_prop = index.theorems.get(target_theorem)
-        .and_then(|&ty| index.materialize_ast(ty, 0))
-        .unwrap_or(OptionBExprAst::Sort(0));
-
-    let (art_def_name, is_chunked, art_len) = match artifact_def_override {
-        Some(name) => {
-            let found = index.defs.get(name).and_then(|&(ty, val)| {
-                if index.is_list_u8(ty) { index.count_list_elements(val, false).map(|n| (false, n)) }
-                else if index.is_chunked_list_u8(ty) { index.count_list_elements(val, true).map(|n| (true, n)) }
-                else { None }
-            });
-            (name.to_string(), artifact_chunked_override.or_else(|| found.map(|(c, _)| c)).unwrap_or(false), artifact_len_override.or_else(|| found.map(|(_, n)| n)).unwrap_or(0))
-        }
-        None => match index.discover_artifact_def() {
-            Some((n, c, l)) => (n, artifact_chunked_override.unwrap_or(c), artifact_len_override.unwrap_or(l)),
-            None => ("__missing_artifact_byte_def__".to_string(), artifact_chunked_override.unwrap_or(false), artifact_len_override.unwrap_or(0)),
-        },
-    };
+    let thm_ty_id = *index.theorems.get(target_theorem).ok_or_else(|| {
+        werr("E_OPTB_THEOREM_MISSING", format!("target theorem `{target_theorem}` missing from Option B export NDJSON"))
+    })?;
+    let expected_prop = index.materialize_ast(thm_ty_id, 0).ok_or_else(|| {
+        werr("E_OPTB_EXPORT_INVALID", format!("failed to materialize type AST for target theorem `{target_theorem}`"))
+    })?;
+    if !expr_references_const(&expected_prop, artifact_def_name) {
+        return Err(werr(
+            "E_OPTB_ARTIFACT_DEF_UNREFERENCED",
+            format!("target theorem `{target_theorem}` type AST does not reference consumer-pinned artifact def `{artifact_def_name}`"),
+        ));
+    }
 
     let binding = OptionBTargetBinding {
         spec_id: *manifest.spec_id(),
@@ -426,11 +442,11 @@ pub fn verify_option_b_export_standalone(
         artifact_blake3,
         theorem_name: target_theorem.to_string(),
         expected_defs: vec![OptionBExpectedDef {
-            name: art_def_name,
+            name: artifact_def_name.to_string(),
             expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
-                is_chunked_list: is_chunked,
+                is_chunked_list: artifact_chunked,
                 expected_blake3: artifact_blake3,
-                expected_len: art_len,
+                expected_len: artifact_len,
             },
         }],
     };

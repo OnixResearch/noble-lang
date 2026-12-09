@@ -11,10 +11,12 @@ use noble_pcc::pqc_lms::{
     LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
 };
 use noble_pcc::release::{
-    ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL,
+    ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES, RELEASE_RECEIPT_SCHEMA,
+    RELEASE_TRUST_MODEL,
 };
 use noble_pcc_core::elf64_loader::{
-    parse_elf64_header, read_u32_le, read_u64_le, ELF64_PHENTSIZE, ET_DYN, PF_W, PF_X,
+    parse_elf64_header, read_u32_le, read_u64_le, PtLoadEntry, ELF64_PHENTSIZE, ET_DYN, PF_R,
+    PF_W, PF_X,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,15 +34,39 @@ pub const BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA: &str = "noble-lms-boundary-packa
 const MAX_BOUNDARY_TEXT_BYTES: usize = 262_144;
 const MAX_BOUNDARY_EXEC_PADDING_BYTES: usize = 63;
 const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_TLS: u32 = 7;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+
 const DT_NULL: i64 = 0;
 const DT_NEEDED: i64 = 1;
+const DT_PLTRELSZ: i64 = 2;
+const DT_PLTGOT: i64 = 3;
 const DT_RELA: i64 = 7;
 const DT_INIT: i64 = 12;
 const DT_FINI: i64 = 13;
 const DT_REL: i64 = 17;
+const DT_PLTREL: i64 = 20;
 const DT_TEXTREL: i64 = 22;
+const DT_JMPREL: i64 = 23;
+const DT_BIND_NOW: i64 = 24;
 const DT_INIT_ARRAY: i64 = 25;
 const DT_FINI_ARRAY: i64 = 26;
+const DT_INIT_ARRAYSZ: i64 = 27;
+const DT_FINI_ARRAYSZ: i64 = 28;
+const DT_FLAGS: i64 = 30;
+const DT_PREINIT_ARRAY: i64 = 32;
+const DT_PREINIT_ARRAYSZ: i64 = 33;
+const DT_RELRSZ: i64 = 35;
+const DT_RELR: i64 = 36;
+const DT_RELRENT: i64 = 37;
+const DT_GNU_CONFLICT: i64 = 0x6fff_fef8;
+const DT_GNU_LIBLIST: i64 = 0x6fff_fef9;
+const DT_DEPAUDIT: i64 = 0x6fff_fefb;
+const DT_AUDIT: i64 = 0x6fff_fefc;
+const DT_AUXILIARY: i64 = 0x7fff_fffd;
+const DT_FILTER: i64 = 0x7fff_ffff;
+const DF_TEXTREL: u64 = 0x4;
 
 fn validate_safe_filename(name: &str, field: &str) -> Result<(), WitnessCheckError> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") || name.contains('\0') {
@@ -235,26 +261,209 @@ struct AuditedSoExec {
     dt_needed_count: usize,
 }
 
-fn audit_pt_dynamic(so_bytes: &[u8], phoff: usize, phnum: usize) -> Result<usize, WitnessCheckError> {
-    let mut dt_needed = 0usize;
-    for idx in 0..phnum {
-        let base = phoff.checked_add(idx * usize::from(ELF64_PHENTSIZE)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR overflow"))?;
-        if read_u32_le(so_bytes, base).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR truncated"))? != PT_DYNAMIC { continue; }
-        let p_off = read_u64_le(so_bytes, base + 8).and_then(|v| usize::try_from(v).ok()).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC offset"))?;
-        let p_sz = read_u64_le(so_bytes, base + 32).and_then(|v| usize::try_from(v).ok()).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC filesz"))?;
-        let end = p_off.checked_add(p_sz).filter(|&e| e <= so_bytes.len()).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC OOB"))?;
-        let mut cur = p_off;
-        while cur + 16 <= end {
-            let tag = i64::from_le_bytes(read_u64_le(so_bytes, cur).ok_or_else(|| werr("E_WITNESS_ELF_DYNAMIC", "truncated DT"))?.to_le_bytes());
-            cur += 16;
-            if tag == DT_NULL { break; }
-            if tag == DT_NEEDED { dt_needed += 1; }
-            else if matches!(tag, DT_INIT | DT_FINI | DT_INIT_ARRAY | DT_FINI_ARRAY | DT_TEXTREL | DT_RELA | DT_REL) {
-                return Err(werr("E_WITNESS_ELF_DYNAMIC_FORBIDDEN", format!("forbidden dynamic tag {tag}")));
+fn map_vaddr_range_in_pt_loads<'a>(
+    so_bytes: &'a [u8],
+    pt_loads: &[PtLoadEntry],
+    vaddr: u64,
+    size: u64,
+) -> Result<&'a [u8], WitnessCheckError> {
+    let vaddr_end = vaddr
+        .checked_add(size)
+        .ok_or_else(|| werr("E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", "PT_DYNAMIC vaddr+filesz overflow"))?;
+    for seg in pt_loads {
+        let seg_file_end = seg
+            .p_vaddr
+            .checked_add(seg.p_filesz)
+            .ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_LOAD vaddr+filesz overflow"))?;
+        if vaddr >= seg.p_vaddr && vaddr_end <= seg_file_end {
+            if (seg.p_flags & PF_R) == 0 || (seg.p_flags & PF_X) != 0 {
+                return Err(werr(
+                    "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH",
+                    format!("covering PT_LOAD for PT_DYNAMIC has invalid flags 0x{:x}", seg.p_flags),
+                ));
             }
+            let delta = vaddr - seg.p_vaddr;
+            let mapped_off = seg
+                .p_offset
+                .checked_add(delta)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| werr("E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", "PT_DYNAMIC mapped offset overflow"))?;
+            let len = usize::try_from(size)
+                .map_err(|_| werr("E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", "PT_DYNAMIC size overflow"))?;
+            let mapped_end = mapped_off
+                .checked_add(len)
+                .filter(|&e| e <= so_bytes.len())
+                .ok_or_else(|| werr("E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", "PT_DYNAMIC mapped slice OOB"))?;
+            return Ok(&so_bytes[mapped_off..mapped_end]);
         }
     }
-    if dt_needed != 0 { return Err(werr("E_WITNESS_ELF_DYNAMIC_FORBIDDEN", format!("DT_NEEDED count {dt_needed} != 0"))); }
+    Err(werr(
+        "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH",
+        format!("PT_DYNAMIC range [0x{vaddr:x}, 0x{vaddr_end:x}) is not file-backed by any PT_LOAD segment"),
+    ))
+}
+
+fn audit_pt_dynamic(
+    so_bytes: &[u8],
+    phoff: usize,
+    phnum: usize,
+    pt_loads: &[PtLoadEntry],
+) -> Result<usize, WitnessCheckError> {
+    let mut pt_dynamic_count = 0usize;
+    let mut gnu_stack_count = 0usize;
+    let mut dt_needed = 0usize;
+    for idx in 0..phnum {
+        let base = idx
+            .checked_mul(usize::from(ELF64_PHENTSIZE))
+            .and_then(|o| phoff.checked_add(o))
+            .ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR overflow"))?;
+        let p_type = read_u32_le(so_bytes, base)
+            .ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR truncated"))?;
+        let p_flags = read_u32_le(so_bytes, base + 4)
+            .ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR flags truncated"))?;
+        if p_type == PT_INTERP {
+            return Err(werr("E_WITNESS_ELF_INTERP_FORBIDDEN", "ELF contains forbidden PT_INTERP program header"));
+        }
+        if p_type == PT_TLS {
+            return Err(werr("E_WITNESS_ELF_TLS_FORBIDDEN", "ELF contains forbidden PT_TLS program header"));
+        }
+        if p_type == PT_GNU_STACK {
+            if (p_flags & PF_X) != 0 {
+                return Err(werr(
+                    "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN",
+                    format!("PT_GNU_STACK segment has forbidden executable flag PF_X (flags=0x{p_flags:x})"),
+                ));
+            }
+            gnu_stack_count += 1;
+            continue;
+        }
+        if p_type != PT_DYNAMIC {
+            continue;
+        }
+        pt_dynamic_count += 1;
+        if pt_dynamic_count > 1 {
+            return Err(werr("E_WITNESS_ELF_PHDR", "ELF contains multiple PT_DYNAMIC program headers"));
+        }
+        let p_off_u64 = read_u64_le(so_bytes, base + 8)
+            .ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC offset"))?;
+        let p_vaddr = read_u64_le(so_bytes, base + 16)
+            .ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC vaddr"))?;
+        let p_filesz = read_u64_le(so_bytes, base + 32)
+            .ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC filesz"))?;
+        let p_memsz = read_u64_le(so_bytes, base + 40)
+            .ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC memsz"))?;
+        if p_memsz != p_filesz {
+            return Err(werr(
+                "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH",
+                format!("PT_DYNAMIC p_memsz ({p_memsz}) != p_filesz ({p_filesz})"),
+            ));
+        }
+        if p_filesz < 16 || !p_filesz.is_multiple_of(16) {
+            return Err(werr(
+                "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH",
+                format!("PT_DYNAMIC p_filesz ({p_filesz}) must be a non-zero multiple of 16"),
+            ));
+        }
+        let p_off = usize::try_from(p_off_u64)
+            .map_err(|_| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC offset overflow"))?;
+        let p_sz = usize::try_from(p_filesz)
+            .map_err(|_| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC filesz overflow"))?;
+        let end = p_off
+            .checked_add(p_sz)
+            .filter(|&e| e <= so_bytes.len())
+            .ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC OOB"))?;
+        let raw_dyn_slice = &so_bytes[p_off..end];
+
+        // Invariant #9: PT_DYNAMIC raw file slice MUST equal PT_LOAD-mapped bytes at p_vaddr.
+        let mapped_dyn_slice = map_vaddr_range_in_pt_loads(so_bytes, pt_loads, p_vaddr, p_filesz)?;
+        if mapped_dyn_slice != raw_dyn_slice {
+            return Err(werr(
+                "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH",
+                "PT_DYNAMIC file slice disagrees with PT_LOAD-mapped bytes at p_vaddr",
+            ));
+        }
+
+        let mut cur = 0usize;
+        let mut saw_dt_null = false;
+        while cur + 16 <= raw_dyn_slice.len() {
+            let tag = i64::from_le_bytes(
+                read_u64_le(raw_dyn_slice, cur)
+                    .ok_or_else(|| werr("E_WITNESS_ELF_DYNAMIC", "truncated DT"))?
+                    .to_le_bytes(),
+            );
+            let d_val = read_u64_le(raw_dyn_slice, cur + 8)
+                .ok_or_else(|| werr("E_WITNESS_ELF_DYNAMIC", "truncated DT val"))?;
+            cur += 16;
+            if tag == DT_NULL {
+                saw_dt_null = true;
+                break;
+            }
+            if tag == DT_NEEDED {
+                dt_needed += 1;
+            } else if tag == DT_FLAGS && (d_val & DF_TEXTREL) != 0 {
+                return Err(werr(
+                    "E_WITNESS_ELF_DYNAMIC_FORBIDDEN",
+                    format!("forbidden DT_FLAGS DF_TEXTREL bit set (d_val=0x{d_val:x})"),
+                ));
+            } else if matches!(
+                tag,
+                DT_PLTRELSZ
+                    | DT_PLTGOT
+                    | DT_RELA
+                    | DT_INIT
+                    | DT_FINI
+                    | DT_REL
+                    | DT_PLTREL
+                    | DT_TEXTREL
+                    | DT_JMPREL
+                    | DT_BIND_NOW
+                    | DT_INIT_ARRAY
+                    | DT_FINI_ARRAY
+                    | DT_INIT_ARRAYSZ
+                    | DT_FINI_ARRAYSZ
+                    | DT_PREINIT_ARRAY
+                    | DT_PREINIT_ARRAYSZ
+                    | DT_RELRSZ
+                    | DT_RELR
+                    | DT_RELRENT
+                    | DT_GNU_CONFLICT
+                    | DT_GNU_LIBLIST
+                    | DT_DEPAUDIT
+                    | DT_AUDIT
+                    | DT_AUXILIARY
+                    | DT_FILTER
+            ) {
+                return Err(werr(
+                    "E_WITNESS_ELF_DYNAMIC_FORBIDDEN",
+                    format!("forbidden dynamic tag {tag} (0x{tag:x})"),
+                ));
+            }
+        }
+        if !saw_dt_null {
+            return Err(werr(
+                "E_WITNESS_ELF_DYNAMIC",
+                "PT_DYNAMIC table exhausted without explicit DT_NULL terminator",
+            ));
+        }
+    }
+    if pt_dynamic_count != 1 {
+        return Err(werr(
+            "E_WITNESS_ELF_PHDR",
+            format!("ET_DYN .so must contain exactly 1 PT_DYNAMIC segment, found {pt_dynamic_count}"),
+        ));
+    }
+    if gnu_stack_count != 1 {
+        return Err(werr(
+            "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN",
+            format!("ET_DYN .so must contain exactly 1 non-executable PT_GNU_STACK segment, found {gnu_stack_count}"),
+        ));
+    }
+    if dt_needed != 0 {
+        return Err(werr(
+            "E_WITNESS_ELF_DYNAMIC_FORBIDDEN",
+            format!("DT_NEEDED count {dt_needed} != 0"),
+        ));
+    }
     Ok(dt_needed)
 }
 
@@ -268,7 +477,7 @@ fn audit_so_exec_zero_unverified(
     let loader_img = LoaderImage::<DynamicCarrier>::from_bytes(so_bytes.to_vec(), 0)
         .map_err(|e| werr("E_WITNESS_LOADER_IMAGE", format!("LoaderImage<DynamicCarrier> rejected .so: {e}")))?;
     let phoff = usize::try_from(ehdr.e_phoff).map_err(|_| werr("E_WITNESS_ELF_PHDR", "e_phoff overflow"))?;
-    let dt_needed_count = audit_pt_dynamic(so_bytes, phoff, usize::from(ehdr.e_phnum))?;
+    let dt_needed_count = audit_pt_dynamic(so_bytes, phoff, usize::from(ehdr.e_phnum), loader_img.pt_loads())?;
 
     let exec_segs: Vec<_> = loader_img.pt_loads().iter().filter(|s| (s.p_flags & PF_X) != 0).collect();
     if exec_segs.len() != 1 { return Err(werr("E_WITNESS_UNVERIFIED_EXEC_BYTES", format!("expected 1 PF_X PT_LOAD, found {}", exec_segs.len()))); }
@@ -441,7 +650,15 @@ pub fn verify_package_so_bytes(
         release_receipt, lms_envelope_filename, lms_envelope_blake3, lms_pubkey_hex,
         lms_leaf_index_q, lms_envelope,
     } = pcc;
-    if receipt_schema.trim().is_empty() || subject_kind.trim().is_empty() { return Err(werr("E_WITNESS_PACKAGE_PARSE", "pcc_admission receipt_schema/subject_kind empty")); }
+    if receipt_schema != RELEASE_RECEIPT_SCHEMA {
+        return Err(werr(
+            "E_RELEASE_RECEIPT_SCHEMA",
+            format!("pcc_admission.receipt_schema `{receipt_schema}` != `{RELEASE_RECEIPT_SCHEMA}`"),
+        ));
+    }
+    if subject_kind.trim().is_empty() {
+        return Err(werr("E_WITNESS_PACKAGE_PARSE", "pcc_admission.subject_kind empty"));
+    }
     validate_safe_filename(&pcc_receipt_filename, "pcc_receipt_filename")?;
     validate_safe_filename(&lms_envelope_filename, "lms_envelope_filename")?;
     for (hex, field) in [(&stmt_blake3, "stmt_blake3"), (&semantics_blake3, "semantics_blake3"), (&pcc_receipt_blake3, "pcc_receipt_blake3"), (&lms_envelope_blake3, "lms_envelope_blake3")] { let _ = decode_strict_hex_32(hex, field)?; }
