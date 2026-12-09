@@ -40,7 +40,9 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   crates/noble-pcc/tests/mldsa87_option_b_proof.rs \
   crates/noble-pcc/tests/keccak_f1600_option_b_proof.rs \
   crates/noble-pcc/tests/option_b_facade.rs \
+  crates/noble-pcc/tests/anneal_preflight_boundary.rs \
   crates/noble-pcc-core/src/ \
+  crates/noble-witness-check/src/ \
   crates/noble-ssa/src/block_params.rs \
   crates/noble-ssa/src/sw_merkle_bridge.rs \
   crates/noble-embed/src/ \
@@ -57,7 +59,7 @@ fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
 MISSING_FORBID=0
-for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs; do
+for f in crates/noble-pcc/src/lib.rs crates/noble-pcc-legacy/src/lib.rs crates/noble-witness-check/src/lib.rs crates/noble-witness-check/src/main.rs crates/noble-ssa/src/lib.rs crates/noble-lower/src/lib.rs crates/noble-pcc-core/src/lib.rs crates/noble-embed/src/lib.rs crates/noble-research/src/lib.rs; do
   if [ -f "$f" ] && ! grep -q '#!\[forbid(unsafe_code)\]' "$f"; then
     echo "  missing #![forbid(unsafe_code)] in $f" >&2
     MISSING_FORBID=1
@@ -202,11 +204,10 @@ fi
 
 # 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
 #     excludes `#[cfg(test)]` items via Rust-aware comment/string/raw-string lexing;
-#     shrunk from 112,171 -> 110,257 (Wave 2) -> 90,046 (Wave 3) -> 69,818 (Wave 4) -> 43,469 prod LOC
-#     (Wave 5: -26,349 / -37.74% Phase 4 TCB slimming via legacy CLI/runner extraction to noble-pcc-legacy
-#     + deep deduplication across bridge_audit, linkset, pcc_elf, pcc_report, release/*, store_world,
-#     loader_image + Wave-4 P2-1/P2-3 audit closures; cumulative -61.25% from Wave 1))
-PCC_LOC_CEILING=43469
+#     shrunk from 112,171 -> 110,257 (Wave 2) -> 90,046 (Wave 3) -> 69,818 (Wave 4) -> 43,469 (Wave 5)
+#     -> 44,992 (Wave 6: +475 Anneal Option B syntactic pre-flight gate, +574 BoundaryAuditLedger,
+#     +361 sealed P1-1 callee-olean authenticator moved back into TCB; net -67,179 / -59.89% from Wave 1))
+PCC_LOC_CEILING=44992
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys
