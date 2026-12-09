@@ -27,6 +27,7 @@
 //!   `AdmittedBaseClosure` (`compile_from_snapshot` / compiled-in `ReleaseBasePin`) or
 //!   cryptographically authenticated release callee stores are NEVER imported into `noble-pcc`.
 
+pub mod boundary_ledger;
 pub mod check;
 pub mod custody;
 pub mod option_b_sandbox;
@@ -34,6 +35,14 @@ pub mod receipt;
 mod runner;
 pub mod spec_manifest;
 
+pub use boundary_ledger::{
+    audit_untrusted_receipt_offline, compiled_in_permitted_axiom_entries,
+    compute_boundary_ledger_blake3, verify_boundary_ledger_json, BoundaryAuditLedger,
+    BoundaryLedgerDigestInput, BoundaryObligationContext, FourLayerIdentity,
+    OfflineBoundaryAuditReport, PinnedAxiomEntry, ProvenObligation, ResidualTcbDisclosure,
+    VerificationTier, VerifiedBoundaryLedger, VermilionCoreBoundarySummary,
+    BOUNDARY_LEDGER_DIGEST_DOMAIN, BOUNDARY_LEDGER_SCHEMA, OFFLINE_BOUNDARY_AUDIT_SCHEMA,
+};
 pub use check::{
     certify_option_b, certify_option_b_export, BoundObligation, DevDiagnostic,
     OptionBCertifyRequest, OptionBExportCertifyRequest, ReleaseChecker, ReleaseEvidence, Subject,
@@ -42,6 +51,10 @@ pub use custody::{
     AdmittedBaseClosure, ApprovedSourceClosure, CustodyMode, PinnedToolchain, ReleaseBasePin,
     ReleaseDenial, SourceSnapshot, LEGACY_DUAL_KERNEL_TRUST_MODEL, RELEASE_NANODA_STACK_BYTES,
     RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
+};
+pub use option_b_sandbox::{
+    preflight_check_option_b_lean_source, OptionBSandboxError, PreflightReport,
+    E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX, OPTB_PREFLIGHT_DIGEST_DOMAIN,
 };
 pub use receipt::{
     FormatValidatedUnreplayed, ReleasePolicy, ReleaseReceipt, UntrustedReceipt,

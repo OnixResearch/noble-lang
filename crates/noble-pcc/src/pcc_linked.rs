@@ -9,18 +9,21 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_call_ir::{
-    BuiltinCalleeKind, CalleeMemoryEffect, CalleeOrigin, EntryExtentPre, IsaRequirement,
-    LinkedCallWitness, ParsedScalarCallFn, ScalarCallStmt, LINKED_CALL_WITNESS_SCHEMA,
+    BuiltinCalleeKind, CalleeMemoryEffect, CalleeOrigin, CalleeRecord, CalleeRegistry,
+    CodeBodySubrange, EntryExtentPre, IsaRequirement, LinkedCallWitness, ParsedScalarCallFn,
+    ResolvedCallee, ScalarCallStmt, LINKED_CALL_WITNESS_SCHEMA,
 };
+use noble_ssa::nssa_store_world_ir::validate_code_body_subranges;
 use noble_ssa::pcc_ssa::PccElfError;
 
-use crate::pcc_elf::validate_carrier_fn_name;
+use crate::pcc_elf::{validate_carrier_fn_name, LeanTrustOptions};
+use crate::release::custody::{LEGACY_DUAL_KERNEL_TRUST_MODEL, RELEASE_TRUST_MODEL};
 
 /// Schema tag for `verify-linked-pcc` verification receipts.
 pub const PCC_LINKED_RECEIPT_SCHEMA: &str = "noble-pcc-linked-verify/v1";
@@ -459,30 +462,28 @@ pub fn compute_linked_module_name(
 
 /// Authenticated in-memory `.olean` payload for an explicitly admitted `CertifiedCaller`
 /// ready to be staged into the private read-only sandbox `staged_base/` directory (zero TOCTOU).
+///
+/// Strictly private fields — constructible ONLY via sealed sidecar/trust-model/store
+/// authentication inside `noble-pcc::pcc_linked` (`verify_and_read_certified_callee_olean_binding_with_trust`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedCalleeOlean {
-    pub lean_module: String,
+    lean_module: String,
     olean: VerifiedOleanBytes,
 }
 
 impl AdmittedCalleeOlean {
-    pub fn from_verified(lean_module: String, olean: VerifiedOleanBytes) -> Self {
-        Self { lean_module, olean }
+    pub(crate) fn from_verified(
+        canon_ids: &CanonicalCalleeIdentifiers,
+        olean: VerifiedOleanBytes,
+    ) -> Self {
+        Self {
+            lean_module: canon_ids.lean_module().to_string(),
+            olean,
+        }
     }
 
-    /// Construct an `AdmittedCalleeOlean` by authenticating `.olean` bytes against an explicit
-    /// 64-hex BLAKE3 pin fail-closed.
-    pub fn from_authenticated_bytes(
-        lean_module: String,
-        bytes: Vec<u8>,
-        expected_blake3: &str,
-        err_code: &'static str,
-        context: &str,
-    ) -> Result<Self, PccElfError> {
-        let normalized = crate::pcc_elf::normalize_hash_64_hex(expected_blake3, context)?;
-        let olean =
-            VerifiedOleanBytes::from_authenticated_bytes(bytes, &normalized, err_code, context)?;
-        Ok(Self { lean_module, olean })
+    pub fn lean_module(&self) -> &str {
+        &self.lean_module
     }
 
     pub fn olean(&self) -> &VerifiedOleanBytes {
@@ -496,6 +497,365 @@ impl AdmittedCalleeOlean {
     pub fn olean_bytes(&self) -> &[u8] {
         self.olean.as_bytes()
     }
+}
+
+/// Persisted consumer-owned cryptographic binding sidecar (`<lean_module>.olean.binding.json`)
+/// pinning a certified caller's `.olean` to `(ssa_blake3, text_blake3, contract_digest,
+/// semantics_closure_blake3)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalleeOleanBinding {
+    pub schema: String,
+    pub lean_module: String,
+    pub olean_blake3: String,
+    pub ssa_blake3: String,
+    pub text_blake3: String,
+    pub raw_text_blake3: String,
+    pub contract_digest: String,
+    pub semantics_closure_blake3: String,
+    #[serde(default)]
+    pub independent_kernel_verified: bool,
+    #[serde(default)]
+    pub trust_model: String,
+    pub binding_blake3: String,
+}
+
+fn combine_callee_memory_effects(
+    a: CalleeMemoryEffect,
+    b: CalleeMemoryEffect,
+) -> CalleeMemoryEffect {
+    match (a, b) {
+        (CalleeMemoryEffect::ReadOnly, other) | (other, CalleeMemoryEffect::ReadOnly) => other,
+        (CalleeMemoryEffect::WritesOutOffsetsU64, _)
+        | (_, CalleeMemoryEffect::WritesOutOffsetsU64) => CalleeMemoryEffect::WritesOutOffsetsU64,
+        (CalleeMemoryEffect::WritesOutStatsU64, CalleeMemoryEffect::WritesOutStatsU64) => {
+            CalleeMemoryEffect::WritesOutStatsU64
+        }
+    }
+}
+
+fn derive_resolved_callee_memory_effect_opt(
+    callee: &ResolvedCallee,
+    registry: Option<&CalleeRegistry>,
+) -> CalleeMemoryEffect {
+    if let Some(reg) = registry {
+        if let Some(rec) = reg.all().iter().find(|r| {
+            r.ssa_blake3 == callee.ssa_blake3 && r.raw_text_blake3 == callee.raw_text_blake3
+        }) {
+            return rec.memory_effect;
+        }
+    }
+    match &callee.origin {
+        CalleeOrigin::Builtin { kind } => match kind {
+            BuiltinCalleeKind::Fnv1aHashU8
+            | BuiltinCalleeKind::BytesEqAvx512
+            | BuiltinCalleeKind::Rfc1071CksumU8 => CalleeMemoryEffect::ReadOnly,
+            BuiltinCalleeKind::RespIndexLfAvx512 => CalleeMemoryEffect::WritesOutOffsetsU64,
+            BuiltinCalleeKind::K1BaseScalar
+            | BuiltinCalleeKind::K1FastBitmask
+            | BuiltinCalleeKind::K1Avx2Lut => CalleeMemoryEffect::WritesOutStatsU64,
+        },
+        CalleeOrigin::CertifiedCaller {
+            depth: _,
+            lean_module: _,
+            lean_linked_callee_fn: _,
+            lean_frame_theorem: _,
+            lean_resource_theorem: _,
+            olean_dir: _,
+            olean_blake3: _,
+            parsed_fn,
+        } => derive_caller_memory_effect_opt(parsed_fn, registry),
+    }
+}
+
+pub fn derive_caller_memory_effect_opt(
+    parsed: &ParsedScalarCallFn,
+    registry: Option<&CalleeRegistry>,
+) -> CalleeMemoryEffect {
+    parsed.callees.iter().fold(CalleeMemoryEffect::ReadOnly, |acc, c| {
+        combine_callee_memory_effects(acc, derive_resolved_callee_memory_effect_opt(c, registry))
+    })
+}
+
+/// Recompute the expected non-colliding `NoblePccLinked_<16hex>` module name for a persisted
+/// `CalleeOrigin::CertifiedCaller` record under `semantics_blake3`.
+pub fn compute_linked_module_name_for_record(
+    rec: &CalleeRecord,
+    semantics_blake3: &str,
+) -> Result<String, PccElfError> {
+    let CalleeOrigin::CertifiedCaller {
+        depth: _,
+        lean_module: _,
+        lean_linked_callee_fn: _,
+        lean_frame_theorem: _,
+        lean_resource_theorem: _,
+        olean_dir: _,
+        olean_blake3: _,
+        parsed_fn,
+    } = &rec.origin
+    else {
+        return Err(PccElfError::new(
+            "E_PCC_LINKED_OLEAN_HASH_MISMATCH",
+            "compute_linked_module_name_for_record called on non-CertifiedCaller",
+        ));
+    };
+    compute_linked_module_name(
+        parsed_fn,
+        rec.arity,
+        rec.static_stack_bytes,
+        rec.memory_effect,
+        rec.isa_required,
+        &rec.text_blake3,
+        semantics_blake3,
+    )
+}
+
+/// Compute a canonical domain-separated BLAKE3 digest of a certified callee's exported contract.
+/// Exhaustively destructures EVERY field (ZERO `..` wildcards).
+pub fn compute_callee_contract_digest(rec: &CalleeRecord) -> Result<String, PccElfError> {
+    let CalleeRecord {
+        origin,
+        canonical_name,
+        depth,
+        ssa_blake3,
+        stmt_blake3,
+        semantics_blake3,
+        raw_text_blake3,
+        lean_contract_ident,
+        lean_theorem,
+        canonical_ssa_source,
+        text_bytes,
+        text_hex,
+        text_blake3,
+        body_subranges,
+        arity,
+        static_stack_bytes,
+        memory_effect,
+        precond_summary,
+        isa_required,
+        independent_kernel_verified,
+        trust_model,
+        export_blake3,
+    } = rec;
+    let _ = (canonical_ssa_source, text_bytes, text_hex, precond_summary);
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(canonical_name.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(*depth as u64).to_le_bytes());
+    buf.extend_from_slice(&(*arity as u64).to_le_bytes());
+    buf.extend_from_slice(&(*static_stack_bytes as u64).to_le_bytes());
+    buf.push(memory_effect.canonical_tag());
+    buf.push(0);
+    for s in [
+        isa_required.as_str(),
+        ssa_blake3.as_str(),
+        stmt_blake3.as_str(),
+        semantics_blake3.as_str(),
+        raw_text_blake3.as_str(),
+        text_blake3.as_str(),
+    ] {
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+    }
+    buf.extend_from_slice(&(body_subranges.len() as u64).to_le_bytes());
+    for sub in body_subranges {
+        let CodeBodySubrange { start_offset, end_offset } = *sub;
+        buf.extend_from_slice(&start_offset.to_le_bytes());
+        buf.extend_from_slice(&end_offset.to_le_bytes());
+    }
+    buf.extend_from_slice(lean_contract_ident.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(lean_theorem.as_bytes());
+    buf.push(0);
+    buf.push(u8::from(*independent_kernel_verified));
+    buf.extend_from_slice(trust_model.as_bytes());
+    buf.push(0);
+    match export_blake3 {
+        Some(exp) => { buf.push(1); buf.extend_from_slice(exp.as_bytes()); }
+        None => buf.push(0),
+    }
+    buf.push(0);
+    match origin {
+        CalleeOrigin::Builtin { kind } => {
+            buf.push(0);
+            buf.extend_from_slice(format!("{kind:?}").as_bytes());
+        }
+        CalleeOrigin::CertifiedCaller {
+            depth: origin_depth,
+            lean_module,
+            lean_linked_callee_fn,
+            lean_frame_theorem,
+            lean_resource_theorem,
+            olean_dir,
+            olean_blake3,
+            parsed_fn,
+        } => {
+            buf.push(1);
+            buf.extend_from_slice(&(*origin_depth as u64).to_le_bytes());
+            for s in [lean_module.as_str(), lean_linked_callee_fn.as_str(), lean_frame_theorem.as_str()] {
+                buf.extend_from_slice(s.as_bytes());
+                buf.push(0);
+            }
+            match lean_resource_theorem {
+                Some(res_thm) => { buf.push(1); buf.extend_from_slice(res_thm.as_bytes()); }
+                None => buf.push(0),
+            }
+            buf.push(0);
+            let _ = (olean_dir, olean_blake3);
+            append_parsed_scalar_call_fn_canonical(&mut buf, parsed_fn)?;
+        }
+    }
+    Ok(blake3_domain(PCC_CALLEE_CONTRACT_DOMAIN, &buf))
+}
+
+/// Inputs for `compute_callee_olean_binding_blake3`.
+pub struct CalleeOleanBindingDigestInput<'a> {
+    pub olean_blake3: &'a str,
+    pub ssa_blake3: &'a str,
+    pub text_blake3: &'a str,
+    pub contract_digest: &'a str,
+    pub semantics_closure_blake3: &'a str,
+    pub lean_module: &'a str,
+    pub independent_kernel_verified: bool,
+    pub trust_model: &'a str,
+}
+
+pub fn compute_callee_olean_binding_blake3(input: CalleeOleanBindingDigestInput<'_>) -> String {
+    let CalleeOleanBindingDigestInput {
+        olean_blake3,
+        ssa_blake3,
+        text_blake3,
+        contract_digest,
+        semantics_closure_blake3,
+        lean_module,
+        independent_kernel_verified,
+        trust_model,
+    } = input;
+    let ind_flag = if independent_kernel_verified { "1" } else { "0" };
+    let mut buf = Vec::new();
+    for part in [
+        olean_blake3, ssa_blake3, text_blake3, contract_digest,
+        semantics_closure_blake3, lean_module, ind_flag, trust_model,
+    ] {
+        buf.extend_from_slice(part.as_bytes());
+        buf.push(0);
+    }
+    blake3_domain(PCC_CALLEE_OLEAN_BINDING_DOMAIN, &buf)
+}
+
+fn linked_hash_err(msg: impl Into<String>) -> PccElfError {
+    PccElfError::new("E_PCC_LINKED_OLEAN_HASH_MISMATCH", msg)
+}
+
+fn read_regular_callee_file(path: &Path, label: &str) -> Result<Vec<u8>, PccElfError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| linked_hash_err(format!("missing {label} {}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(linked_hash_err(format!("{label} {} must be a regular non-symlink file", path.display())));
+    }
+    fs::read(path).map_err(|e| linked_hash_err(format!("failed reading {label} {}: {e}", path.display())))
+}
+
+/// Sealed `noble-pcc` authenticator verifying a persisted `CertifiedCaller`'s `.olean` file,
+/// regular-file status, `CanonicalCalleeIdentifiers` (`validate_carrier_fn_name`), record
+/// integrity, trust model, and cryptographic `.olean.binding.json` sidecar BEFORE returning
+/// [`AdmittedCalleeOlean`] (closes Wave-5 audit `P1-1`).
+pub fn verify_and_read_certified_callee_olean_binding_with_trust(
+    rec: &CalleeRecord,
+    expected_semantics_blake3: &str,
+    trust: &LeanTrustOptions,
+) -> Result<(PathBuf, AdmittedCalleeOlean), PccElfError> {
+    let CalleeOrigin::CertifiedCaller {
+        depth: _, lean_module, lean_linked_callee_fn, lean_frame_theorem,
+        lean_resource_theorem, olean_dir, olean_blake3, parsed_fn,
+    } = &rec.origin else {
+        return Err(linked_hash_err("verify_certified_callee_olean_binding called on non-CertifiedCaller"));
+    };
+
+    // Enforces validate_carrier_fn_name(lean_module) + canonical theorem/callee names.
+    let canon_ids = CanonicalCalleeIdentifiers::derive_and_validate(
+        lean_module, lean_linked_callee_fn, lean_frame_theorem, lean_resource_theorem.as_deref(),
+    )?;
+    if rec.body_subranges.is_empty() {
+        return Err(PccElfError::new("E_PCC_LINKED_MISSING_BODY_SUBRANGES", format!("certified callee `{}` has empty body_subranges", rec.canonical_name)));
+    }
+    validate_code_body_subranges(&rec.body_subranges, rec.text_bytes.len() as u64, &format!("certified callee `{}`", rec.canonical_name))
+        .map_err(|e| PccElfError::new("E_PCC_LINKED_MISSING_BODY_SUBRANGES", e.message))?;
+    CalleeRegistry::verify_record_integrity(rec)
+        .map_err(|e| linked_hash_err(format!("certified callee `{}` record integrity failed: {e}", rec.canonical_name)))?;
+    if rec.semantics_blake3 != expected_semantics_blake3 {
+        return Err(linked_hash_err(format!("certified callee `{}` semantics_blake3 disagrees with expected", rec.canonical_name)));
+    }
+    if parsed_fn.canonical_ssa_blake3 != rec.ssa_blake3 {
+        return Err(linked_hash_err(format!("certified callee `{}` parsed_fn SSA hash disagrees with record", rec.canonical_name)));
+    }
+    let expected_isa = parsed_fn.callees.iter().map(|c| c.isa_required).max().unwrap_or(IsaRequirement::BaselineX86_64);
+    if rec.isa_required != expected_isa {
+        return Err(linked_hash_err(format!("certified callee `{}` isa_required disagrees with derived", rec.canonical_name)));
+    }
+    if rec.memory_effect != derive_caller_memory_effect_opt(parsed_fn, None) {
+        return Err(linked_hash_err(format!("certified callee `{}` memory_effect disagrees with derived", rec.canonical_name)));
+    }
+    if rec.raw_text_blake3.len() < 16 || canon_ids.lean_module() != compute_linked_module_name_for_record(rec, expected_semantics_blake3)? {
+        return Err(linked_hash_err(format!("certified callee `{}` lean_module disagrees with hash-bound module", rec.canonical_name)));
+    }
+    let (Some(dir), Some(expected_olean_hash)) = (olean_dir.as_deref(), olean_blake3.as_deref()) else {
+        return Err(linked_hash_err(format!("certified callee `{}` missing required olean_dir or olean_blake3 pin", rec.canonical_name)));
+    };
+    let expected_norm = crate::pcc_elf::normalize_hash_64_hex(expected_olean_hash, "certified callee olean_blake3")
+        .map_err(|e| linked_hash_err(e.message))?;
+    let olean_path = Path::new(dir).join(format!("{}.olean", canon_ids.lean_module()));
+    let olean_bytes = read_regular_callee_file(&olean_path, "certified callee olean")?;
+    let verified_olean = VerifiedOleanBytes::from_authenticated_bytes(
+        olean_bytes, &expected_norm, "E_PCC_LINKED_OLEAN_HASH_MISMATCH", &format!("certified callee `{}` olean", rec.canonical_name),
+    )?;
+    if trust.expected_olean_blake3.get(canon_ids.lean_module()).is_some_and(|p| p != verified_olean.blake3()) {
+        return Err(linked_hash_err(format!("certified callee `{}` olean hash disagrees with --expected-olean-blake3", canon_ids.lean_module())));
+    }
+    let binding_path = Path::new(dir).join(format!("{}.olean.binding.json", canon_ids.lean_module()));
+    let binding_raw = String::from_utf8(read_regular_callee_file(&binding_path, "callee olean binding sidecar")?)
+        .map_err(|e| linked_hash_err(format!("non-UTF8 sidecar {}: {e}", binding_path.display())))?;
+    let binding: CalleeOleanBinding = serde_json::from_str(&binding_raw)
+        .map_err(|e| linked_hash_err(format!("malformed sidecar {}: {e}", binding_path.display())))?;
+    if !rec.independent_kernel_verified || !binding.independent_kernel_verified {
+        return Err(PccElfError::new(
+            "E_PCC_REGISTER_REQUIRES_INDEPENDENT_KERNEL",
+            format!("certified callee `{}` lacks independent_kernel_verified=true provenance", rec.canonical_name),
+        ));
+    }
+    if rec.trust_model.is_empty() || binding.trust_model != rec.trust_model {
+        return Err(linked_hash_err(format!("certified callee `{}` trust_model mismatch", rec.canonical_name)));
+    }
+    if !(trust.allow_unpinned_semantics || trust.allow_unpinned_lean)
+        && rec.trust_model != RELEASE_TRUST_MODEL
+        && rec.trust_model != LEGACY_DUAL_KERNEL_TRUST_MODEL
+    {
+        return Err(PccElfError::new(
+            "E_PCC_UNPINNED_CALLEE_STORE_ENTRY",
+            format!("certified callee `{}` has non-pinned trust_model `{}`", rec.canonical_name, rec.trust_model),
+        ));
+    }
+    let expected_contract_digest = compute_callee_contract_digest(rec)?;
+    let expected_binding_blake3 = compute_callee_olean_binding_blake3(CalleeOleanBindingDigestInput {
+        olean_blake3: verified_olean.blake3(), ssa_blake3: &rec.ssa_blake3, text_blake3: &rec.text_blake3,
+        contract_digest: &expected_contract_digest, semantics_closure_blake3: expected_semantics_blake3,
+        lean_module: canon_ids.lean_module(), independent_kernel_verified: rec.independent_kernel_verified, trust_model: &rec.trust_model,
+    });
+    if binding.schema != CALLEE_OLEAN_BINDING_SCHEMA || binding.lean_module != canon_ids.lean_module()
+        || binding.olean_blake3 != verified_olean.blake3() || binding.ssa_blake3 != rec.ssa_blake3
+        || binding.text_blake3 != rec.text_blake3 || binding.raw_text_blake3 != rec.raw_text_blake3
+        || binding.contract_digest != expected_contract_digest || binding.semantics_closure_blake3 != expected_semantics_blake3
+        || !binding.independent_kernel_verified || binding.trust_model != rec.trust_model
+        || binding.binding_blake3 != expected_binding_blake3
+    {
+        return Err(linked_hash_err(format!("callee olean `{}.olean` cryptographic binding mismatch", canon_ids.lean_module())));
+    }
+    if let Some(rest) = rec.precond_summary.split("binding=").nth(1) {
+        if rest.split([')', ';', ' ']).next().unwrap_or("") != expected_binding_blake3 {
+            return Err(linked_hash_err(format!("callee `{}` precond_summary binding pin mismatch", rec.canonical_name)));
+        }
+    }
+    Ok((PathBuf::from(dir), AdmittedCalleeOlean::from_verified(&canon_ids, verified_olean)))
 }
 
 fn fmt_lean_stmt(stmt: &ScalarCallStmt, out: &mut String, indent: usize) {
@@ -1129,5 +1489,165 @@ pub fn render_linked_pcc_lean_and_canonical_stmt(
 // ============================================================================
 // Subprocess Sandbox, Olean Cache, Axiom Audit & Strict 8 MB `nanoda_bin` Runner
 // ============================================================================
+
+#[cfg(test)]
+mod p1_1_tests {
+    use super::*;
+    use noble_ssa::nssa_call_ir::parse_nssa_call_fn;
+    use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
+
+    #[test]
+    fn w5_p1_1_sealed_callee_olean_authenticator_enforces_module_name_sidecar_and_trust() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src = "\
+@pre readable_const 0 16
+@pre readable_slice 0 1 1024
+fn sealed_callee_p1_1(buf.u8 %buf, %n: i64, %salt: i64) -> i64 {
+  %h = call @fnv1a_hash_u8#4aff7e77c88a4e97(%buf, %n)
+  %b0 = buf.load.u8 %buf, 0
+  %x = i64.xor %h, %salt
+  %y = i64.add %x, %b0
+  ret %y
+}
+";
+        let parsed = parse_nssa_call_fn(src, &reg).expect("parse callee");
+        let text_bytes = vec![0x90u8; 64];
+        let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
+        let text_blake3 = hash_pcc_text_bytes(&text_bytes);
+        let sem_hash = "22".repeat(32);
+        let mod_name = compute_linked_module_name(
+            &parsed,
+            parsed.params.len(),
+            8 + parsed.prog.frame_bytes + 8,
+            CalleeMemoryEffect::ReadOnly,
+            IsaRequirement::BaselineX86_64,
+            &text_blake3,
+            &sem_hash,
+        )
+        .expect("compute mod name");
+
+        let tmp = std::env::temp_dir().join(format!("noble-pcc-p1-1-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let olean_bytes = b"SEALED_CALLEE_OLEAN_V1";
+        let olean_hash = blake3::hash(olean_bytes).to_hex().to_string();
+        fs::write(tmp.join(format!("{mod_name}.olean")), olean_bytes).expect("write olean");
+
+        let mut rec = CalleeRecord {
+            origin: CalleeOrigin::CertifiedCaller {
+                depth: parsed.depth,
+                lean_module: mod_name.clone(),
+                lean_linked_callee_fn: format!("{mod_name}_as_linked_callee"),
+                lean_frame_theorem: format!("{mod_name}_lifted_frame_preserving"),
+                lean_resource_theorem: Some(format!("{mod_name}_lifted_resource_sound")),
+                olean_dir: Some(tmp.display().to_string()),
+                olean_blake3: Some(olean_hash.clone()),
+                parsed_fn: Box::new(parsed.clone()),
+            },
+            canonical_name: parsed.fn_name.clone(),
+            depth: parsed.depth,
+            ssa_blake3: parsed.canonical_ssa_blake3.clone(),
+            stmt_blake3: blake3::hash(b"p1-1-stmt").to_hex().to_string(),
+            semantics_blake3: sem_hash.clone(),
+            raw_text_blake3: raw_text_blake3.clone(),
+            lean_contract_ident: format!("{mod_name}.{mod_name}_as_linked_callee"),
+            lean_theorem: format!("{mod_name}.{mod_name}_linked_binary_sound"),
+            canonical_ssa_source: src.to_string(),
+            body_subranges: vec![CodeBodySubrange { start_offset: 0, end_offset: 64 }],
+            text_hex: bytes_to_hex(&text_bytes),
+            text_bytes,
+            text_blake3: text_blake3.clone(),
+            arity: parsed.params.len(),
+            static_stack_bytes: 8 + parsed.prog.frame_bytes + 8,
+            memory_effect: CalleeMemoryEffect::ReadOnly,
+            precond_summary: format!("EntryExtentPre(depth={})", parsed.depth),
+            isa_required: IsaRequirement::BaselineX86_64,
+            independent_kernel_verified: true,
+            trust_model: RELEASE_TRUST_MODEL.to_string(),
+            export_blake3: Some(blake3::hash(b"p1-1-exp").to_hex().to_string()),
+        };
+        let contract_digest = compute_callee_contract_digest(&rec).expect("contract digest");
+        let binding_b3 = compute_callee_olean_binding_blake3(CalleeOleanBindingDigestInput {
+            olean_blake3: &olean_hash,
+            ssa_blake3: &rec.ssa_blake3,
+            text_blake3: &text_blake3,
+            contract_digest: &contract_digest,
+            semantics_closure_blake3: &sem_hash,
+            lean_module: &mod_name,
+            independent_kernel_verified: true,
+            trust_model: RELEASE_TRUST_MODEL,
+        });
+        let sidecar = CalleeOleanBinding {
+            schema: CALLEE_OLEAN_BINDING_SCHEMA.to_string(),
+            lean_module: mod_name.clone(),
+            olean_blake3: olean_hash,
+            ssa_blake3: rec.ssa_blake3.clone(),
+            text_blake3,
+            raw_text_blake3,
+            contract_digest,
+            semantics_closure_blake3: sem_hash.clone(),
+            independent_kernel_verified: true,
+            trust_model: RELEASE_TRUST_MODEL.to_string(),
+            binding_blake3: binding_b3.clone(),
+        };
+        fs::write(
+            tmp.join(format!("{mod_name}.olean.binding.json")),
+            serde_json::to_string_pretty(&sidecar).unwrap(),
+        )
+        .expect("write sidecar");
+        rec.precond_summary = format!("EntryExtentPre(depth={};binding={binding_b3})", parsed.depth);
+
+        // 1. Valid sealed authentication returns AdmittedCalleeOlean with read-only lean_module() getter
+        let (_dir, admitted) = verify_and_read_certified_callee_olean_binding_with_trust(
+            &rec,
+            &sem_hash,
+            &LeanTrustOptions::default(),
+        )
+        .expect("valid callee must authenticate");
+        assert_eq!(admitted.lean_module(), mod_name);
+        assert_eq!(admitted.olean_bytes(), olean_bytes);
+
+        // 2. Path-traversal lean_module fails closed via validate_carrier_fn_name
+        let mut bad_mod = rec.clone();
+        if let CalleeOrigin::CertifiedCaller {
+            depth: _,
+            ref mut lean_module,
+            lean_linked_callee_fn: _,
+            lean_frame_theorem: _,
+            lean_resource_theorem: _,
+            olean_dir: _,
+            olean_blake3: _,
+            parsed_fn: _,
+        } = bad_mod.origin
+        {
+            *lean_module = "../evil".to_string();
+        }
+        let err_mod = verify_and_read_certified_callee_olean_binding_with_trust(
+            &bad_mod,
+            &sem_hash,
+            &LeanTrustOptions::default(),
+        )
+        .expect_err("path-traversal lean_module must fail closed");
+        assert_eq!(err_mod.code, "E_PCC_CALLEE_BINDING_MISMATCH");
+
+        // 3. Tampered sidecar fails closed
+        let mut bad_sidecar = sidecar;
+        bad_sidecar.binding_blake3 = "00".repeat(32);
+        fs::write(
+            tmp.join(format!("{mod_name}.olean.binding.json")),
+            serde_json::to_string_pretty(&bad_sidecar).unwrap(),
+        )
+        .expect("write tampered sidecar");
+        let err_sc = verify_and_read_certified_callee_olean_binding_with_trust(
+            &rec,
+            &sem_hash,
+            &LeanTrustOptions::default(),
+        )
+        .expect_err("tampered sidecar must fail closed");
+        assert_eq!(err_sc.code, "E_PCC_LINKED_OLEAN_HASH_MISMATCH");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
 
 

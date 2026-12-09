@@ -818,6 +818,15 @@ impl<'a> BoundObligation<'a> {
             proof_dir,
         } = input;
 
+        if verified_callees_count != parsed.callees.len() {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_BIND_FAILED",
+                format!(
+                    "verified_callees_count ({verified_callees_count}) disagrees with parsed.callees.len() ({})",
+                    parsed.callees.len()
+                ),
+            ));
+        }
         if caller_len > linked_image_bytes.len() {
             return Err(ReleaseDenial::new(
                 "E_PCC_LINKED_VERIFICATION_FAILED",
@@ -873,7 +882,7 @@ impl<'a> BoundObligation<'a> {
             ssa_blake3: ssa_b3,
             elf_text_blake3: elf_b3,
             stmt_blake3: stmt_b3,
-            callee_count: verified_callees_count,
+            callee_count: parsed.callees.len(),
         };
 
         let stack_u64 = static_stack_bound_bytes as u64;
@@ -985,8 +994,8 @@ impl<'a> BoundObligation<'a> {
         });
         let extra_staged_callees: Vec<(String, Vec<u8>)> = admitted_callees
             .iter()
-            .filter(|c| parsed_imports_self || c.lean_module != mod_name)
-            .map(|c| (c.lean_module.clone(), c.olean_bytes().to_vec()))
+            .filter(|c| parsed_imports_self || c.lean_module() != mod_name)
+            .map(|c| (c.lean_module().to_string(), c.olean_bytes().to_vec()))
             .collect();
 
         Ok(Self {
@@ -7812,6 +7821,44 @@ theorem bogus_stack_lhs_zero
         assert!(
             panic_res.is_err(),
             "compiled_module_olean() on Option B None evidence MUST fail closed rather than return an empty sentinel"
+        );
+    }
+
+    #[test]
+    fn w5_p2_2_for_linked_rejects_mismatched_verified_callees_count() {
+        use noble_ssa::nssa_call_ir::{EntryExtentPre, ScalarCallProg, ScalarCallStmt};
+        let parsed = ParsedScalarCallFn {
+            fn_name: "p2_2_caller".to_string(),
+            params: Vec::new(),
+            entry_pre: EntryExtentPre::default(),
+            prog: ScalarCallProg {
+                num_slots: 1,
+                frame_bytes: 0,
+                body: ScalarCallStmt::Nop,
+                ret_slot: 0,
+            },
+            callees: Vec::new(),
+            depth: 1,
+            canonical_ssa_blake3: "11".repeat(32),
+        };
+        let err = BoundObligation::for_linked(LinkedObligationInput {
+            parsed: &parsed,
+            resolved_offsets: &[],
+            caller_len: 1,
+            linked_image_bytes: &[0xC3],
+            verified_callees_count: 1, // disagrees with parsed.callees.len() == 0!
+            caller_memory_effect: CalleeMemoryEffect::ReadOnly,
+            caller_isa_required: IsaRequirement::BaselineX86_64,
+            expected_static_stack_bytes: 0,
+            export_lifted: false,
+            admitted_callees: &[],
+            proof_dir: Path::new("verification/gpu-lower/proofs"),
+        })
+        .expect_err("mismatched verified_callees_count MUST fail closed");
+        assert_eq!(err.code, "E_RELEASE_BIND_FAILED", "err={err}");
+        assert!(
+            err.message.contains("verified_callees_count"),
+            "err should name verified_callees_count: {err}"
         );
     }
 }

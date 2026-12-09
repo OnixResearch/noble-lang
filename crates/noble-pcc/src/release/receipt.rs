@@ -32,7 +32,7 @@ pub const RELEASE_RECEIPT_SCHEMA: &str = "noble-pcc-release-receipt/v2";
 /// Domain tag for canonical v2 `receipt_blake3` computation over EVERY field.
 pub const RELEASE_RECEIPT_DIGEST_DOMAIN: &str = "noble-pcc-release-receipt-digest/v2";
 
-const VALID_SUBJECT_KINDS: [&str; 10] = [
+pub(crate) const VALID_SUBJECT_KINDS: [&str; 10] = [
     "leaf",
     "linked",
     "store_world",
@@ -718,6 +718,54 @@ pub fn verify_lms_signed_release_receipt(
         signature_kind: signature_kind.clone(),
         lms_signature: verified_sig,
     })
+}
+
+#[cfg(test)]
+impl ReleaseReceipt {
+    /// Test-only helper for unit tests inside `noble-pcc` verifying downstream consumers of
+    /// `&ReleaseReceipt` (e.g. `BoundaryAuditLedger::from_authenticated`) without spawning Lean.
+    pub(crate) fn from_untrusted_for_test(r: UntrustedReceipt) -> Self {
+        let UntrustedReceipt {
+            schema,
+            subject_kind,
+            trust_model,
+            artifact_blake3,
+            claim_id,
+            source_closure_blake3,
+            base_closure_blake3,
+            export_blake3,
+            lean_binary_sha256,
+            libleanshared_sha256,
+            leanexport_sha256,
+            nanoda_sha256,
+            nanoda_stack_size_bytes,
+            con_ron_sha256,
+            con_ron_declarations_checked,
+            leanchecker_paranoid_sha256,
+            axioms,
+            receipt_blake3,
+        } = r;
+        Self {
+            schema,
+            subject_kind,
+            trust_model,
+            artifact_blake3,
+            claim_id,
+            source_closure_blake3,
+            base_closure_blake3,
+            export_blake3,
+            lean_binary_sha256,
+            libleanshared_sha256,
+            leanexport_sha256,
+            nanoda_sha256,
+            nanoda_stack_size_bytes,
+            con_ron_sha256,
+            con_ron_declarations_checked,
+            leanchecker_paranoid_sha256,
+            axioms,
+            receipt_blake3,
+        }
+    }
 }
 
 #[cfg(test)]

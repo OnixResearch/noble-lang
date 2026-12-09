@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 
+use noble_ssa::nssa_call_ir::{parse_strict_json_object, StrictJsonError};
+
 use crate::loader_image::{
     verify_lms_signed_dossier_approval, UntrustedLmsDossierApproval,
 };
@@ -15,9 +17,15 @@ use crate::pcc_elf::{
 use crate::pqc_lms::{
     decode_hex, verify_lms_signature, LmsPublicKey, LmsSignature,
 };
+use crate::release::boundary_ledger::{
+    audit_untrusted_receipt_offline, OfflineBoundaryAuditReport, VermilionCoreBoundarySummary,
+    E_BOUNDARY_LEDGER_DUPLICATE_JSON_KEY, E_BOUNDARY_LEDGER_INVALID_JSON,
+    E_BOUNDARY_LEDGER_UNKNOWN_JSON_FIELD,
+};
 use crate::release::check::decode_hex_32;
 use crate::release::receipt::{
     verify_lms_signed_release_receipt, ReleasePolicy, UntrustedLmsSignedReceiptEnvelope,
+    UntrustedReceipt,
 };
 use crate::pcc_leaf::parse_vaddr_dec_or_hex;
 use crate::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
@@ -650,6 +658,69 @@ pub fn run_verify_lms_envelope(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundaryAuditArgs {
+    pub receipt_path: PathBuf,
+    pub vermilion_report_path: Option<PathBuf>,
+    pub out_path: Option<PathBuf>,
+    pub expected_artifact_blake3: Option<String>,
+    pub expected_claim_id: Option<String>,
+}
+
+pub fn parse_boundary_audit_args(rest: &[String]) -> Result<BoundaryAuditArgs, PccElfError> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--receipt", "--vermilion-report", "--out", "--expected-artifact-blake3", "--expected-claim-id",
+    ];
+    check_flag_allowlist(rest, "boundary-audit", VALUE_FLAGS, &[], E_CLI_UNKNOWN_FLAG)?;
+    Ok(BoundaryAuditArgs {
+        receipt_path: PathBuf::from(req_cli_arg(
+            rest, "--receipt",
+            "boundary-audit requires --receipt <RECEIPT.json> [--vermilion-report <PROBE.json>] [--out <PATH>]",
+        )?),
+        vermilion_report_path: cli_arg_val_checked(rest, "--vermilion-report")?.map(PathBuf::from),
+        out_path: cli_arg_val_checked(rest, "--out")?.map(PathBuf::from),
+        expected_artifact_blake3: cli_arg_val_checked(rest, "--expected-artifact-blake3")?,
+        expected_claim_id: cli_arg_val_checked(rest, "--expected-claim-id")?,
+    })
+}
+
+pub fn run_boundary_audit(args: &BoundaryAuditArgs) -> Result<OfflineBoundaryAuditReport, PccElfError> {
+    let BoundaryAuditArgs {
+        ref receipt_path, ref vermilion_report_path, ref out_path,
+        ref expected_artifact_blake3, ref expected_claim_id,
+    } = *args;
+    let raw_receipt = std::fs::read_to_string(receipt_path)
+        .map_err(|e| PccElfError::new("E_IO", format!("failed reading receipt `{}`: {e}", receipt_path.display())))?;
+    let val = parse_strict_json_object(&raw_receipt).map_err(|err| match err {
+        StrictJsonError::DuplicateKey(k) => PccElfError::new(E_BOUNDARY_LEDGER_DUPLICATE_JSON_KEY, format!("receipt JSON duplicate key `{k}`")),
+        StrictJsonError::NonObjectRoot => PccElfError::new(E_BOUNDARY_LEDGER_INVALID_JSON, "receipt JSON root must be an object"),
+        StrictJsonError::Syntax(m) => PccElfError::new(E_BOUNDARY_LEDGER_INVALID_JSON, format!("receipt JSON syntax error: {m}")),
+    })?;
+    let untrusted: UntrustedReceipt = serde_json::from_value(val).map_err(|e| {
+        let msg = e.to_string();
+        let code = if msg.contains("unknown field") { E_BOUNDARY_LEDGER_UNKNOWN_JSON_FIELD } else { E_BOUNDARY_LEDGER_INVALID_JSON };
+        PccElfError::new(code, format!("invalid UntrustedReceipt JSON: {msg}"))
+    })?;
+    let exp_artifact = expected_artifact_blake3.as_deref()
+        .map(|h| decode_hex_32(h, "--expected-artifact-blake3").map_err(PccElfError::from)).transpose()?;
+    let exp_claim = expected_claim_id.as_deref()
+        .map(|h| decode_hex_32(h, "--expected-claim-id").map_err(PccElfError::from)).transpose()?;
+    let vermilion = vermilion_report_path.as_ref().map(|p| {
+        let raw_v = std::fs::read_to_string(p)
+            .map_err(|e| PccElfError::new("E_IO", format!("failed reading vermilion report `{}`: {e}", p.display())))?;
+        VermilionCoreBoundarySummary::from_vermilion_probe_json(&raw_v).map_err(PccElfError::from)
+    }).transpose()?;
+    let report = audit_untrusted_receipt_offline(&untrusted, &ReleasePolicy::pinned_435(), exp_artifact, exp_claim, vermilion)
+        .map_err(PccElfError::from)?;
+    if let Some(out) = out_path {
+        let rendered = serde_json::to_string_pretty(&report)
+            .map_err(|e| PccElfError::new("E_IO", format!("failed serializing boundary audit report: {e}")))?;
+        std::fs::write(out, format!("{rendered}\n"))
+            .map_err(|e| PccElfError::new("E_IO", format!("failed writing `{}`: {e}", out.display())))?;
+    }
+    Ok(report)
+}
+
 fn cli_exit_json(
     status: &str,
     bool_keys: &[&str],
@@ -779,6 +850,24 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                     "rejected",
                     &["verified"],
                     &[("kind", largs.kind.as_str())],
+                    &err,
+                    false,
+                    true,
+                    1,
+                ),
+            }
+            true
+        }
+        "boundary-audit" => {
+            let bargs = parse_boundary_audit_args(rest).unwrap_or_else(|err| {
+                cli_exit_json("error", &["admitted", "live_replayed"], &[], &err, false, true, 2)
+            });
+            match run_boundary_audit(&bargs) {
+                Ok(report) => cli_print_ok(&report),
+                Err(err) => cli_exit_json(
+                    "rejected",
+                    &["admitted", "live_replayed"],
+                    &[],
                     &err,
                     false,
                     true,

@@ -13,6 +13,7 @@ fn print_usage() {
            verify-static-pvh-entry Verify a strictly file-backed, W^X-compliant StaticPvh ELF64 RX range via LoaderImage<StaticPvh>\n\
            verify-release-profile  Verify a compiled-in R5 static PVH release profile via Verus static PVH boot/PT audit, bridge/graph/ratchet gates & optional `--require-live-replay`\n\
            verify-lms-envelope     Verify a CNSA 2.0 NIST SP 800-208 LMS (`LMS_SHAKE_M32_H5`) signed envelope\n\
+           boundary-audit          Re-validate a ReleaseReceipt offline and emit an honest Proven/Assumed/Residual-TCB boundary audit report\n\
            check-claim-registry    Evaluate closed ClaimRegistry release-kernel gates & emit deterministic AsciiDoc vault claim table\n\
            (Legacy pre-Option-B CLI subcommands live in `noble-pcc-legacy`.)"
     );

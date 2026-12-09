@@ -56,6 +56,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use noble_ssa::nssa_call_ir::parse_strict_json_object;
+use serde::Serialize;
 
 use crate::pcc_elf::apply_scrubbed_lean_env_with_paths;
 
@@ -67,6 +68,23 @@ use super::runner::{
     classify_con_ron_outcome, parse_nanoda_checked_count, run_pinned_cmd_bounded,
     write_nanoda_8mb_config, MAX_RELEASE_DIAG_OUTPUT_BYTES,
 };
+
+/// Structured fail-closed error returned by the Option B pre-flight scanner and OS sandbox.
+pub type OptionBSandboxError = ReleaseDenial;
+
+/// Fail-closed error code emitted by [`preflight_check_option_b_lean_source`] when untrusted
+/// Lean source contains any forbidden cheat, kernel bypass, or metaprogramming escape hatch.
+pub const E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX: &str = "E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX";
+
+/// Domain separation tag for [`PreflightReport::preflight_blake3`].
+pub const OPTB_PREFLIGHT_DIGEST_DOMAIN: &str = "noble-optb-preflight/v1";
+
+/// Compiled-in Lean 4.35 Merkle structural digests for the exact 3 permitted kernel axioms.
+pub const PINNED_PERMITTED_AXIOM_MERKLE_PINS: [(&str, &str); 3] = [
+    ("propext", "058ed42bc1c2439945697caed0a1d80585771f64ffaf84e93b7e971ff334f97a"),
+    ("Classical.choice", "33f85606a192824cba6fbde975f0d53a9f4641e51331fe90d80fb2fd37b65b52"),
+    ("Quot.sound", "a61d69833baf16308cb4655d5ee1ab263ffe73bd63f850f5f329e7b940ddd651"),
+];
 
 /// Domain separation tag for Option B pinned base declaration structural digests.
 pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &str = "noble-pcc-optb-base-decl/v1";
@@ -688,9 +706,437 @@ fn build_x86_64_seccomp_bpf() -> Vec<u8> {
     out
 }
 
+/// Sealed pre-flight syntactic audit report minted ONLY by [`preflight_check_option_b_lean_source`].
+///
+/// Private fields, `Serialize` ONLY (**ZERO `Deserialize`**, **ZERO `Default`**).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PreflightReport {
+    checked_bytes: usize,
+    line_count: usize,
+    preflight_blake3: String,
+    #[serde(skip)]
+    preflight_blake3_bytes: [u8; 32],
+}
+
+impl PreflightReport {
+    pub const fn checked_bytes(&self) -> usize { self.checked_bytes }
+    pub const fn line_count(&self) -> usize { self.line_count }
+    pub const fn preflight_blake3(&self) -> &[u8; 32] { &self.preflight_blake3_bytes }
+    pub fn preflight_blake3_hex(&self) -> &str { &self.preflight_blake3 }
+}
+
+fn compute_preflight_blake3(source: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(OPTB_PREFLIGHT_DIGEST_DOMAIN.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(&(source.len() as u64).to_le_bytes());
+    hasher.update(source.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+struct LeanPreflightScanner<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+    col: usize,
+}
+
+impl<'a> LeanPreflightScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, bytes: src.as_bytes(), pos: 0, line: 1, col: 1 }
+    }
+
+    #[inline]
+    fn is_eof(&self) -> bool { self.pos >= self.bytes.len() }
+
+    #[inline]
+    fn peek_byte(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
+
+    #[inline]
+    fn peek_byte_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos.saturating_add(offset)).copied()
+    }
+
+    #[inline]
+    fn peek_char(&self) -> Option<char> { self.src[self.pos..].chars().next() }
+
+    #[inline]
+    fn bump_char(&mut self) -> Option<char> {
+        let &b = self.bytes.get(self.pos)?;
+        if b < 0x80 {
+            self.pos += 1;
+            if b == b'\n' { self.line += 1; self.col = 1; } else { self.col += 1; }
+            return Some(b as char);
+        }
+        let ch = self.src[self.pos..].chars().next()?;
+        self.pos += ch.len_utf8();
+        self.col += 1;
+        Some(ch)
+    }
+
+    #[inline]
+    fn is_ident_start_at(&self, idx: usize) -> bool {
+        let Some(&b) = self.bytes.get(idx) else { return false };
+        if b < 0x80 {
+            b.is_ascii_alphabetic() || b == b'_'
+        } else {
+            self.src[idx..].chars().next().is_some_and(|c| c == '«' || c.is_alphabetic())
+        }
+    }
+
+    #[inline]
+    fn is_ident_cont_at(&self, idx: usize) -> bool {
+        let Some(&b) = self.bytes.get(idx) else { return false };
+        if b < 0x80 {
+            if b == b'!' { return self.bytes.get(idx + 1) != Some(&b'"'); }
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'\'' || b == b'?'
+        } else {
+            self.src[idx..].chars().next().is_some_and(|c| c.is_alphanumeric() && c != '«' && c != '»')
+        }
+    }
+
+    fn reject(token: &str, line: usize, col: usize, reason: &str) -> OptionBSandboxError {
+        ReleaseDenial::new(
+            E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX,
+            format!("Option B Lean pre-flight rejected forbidden syntax `{token}` at line {line}, column {col} ({reason})"),
+        )
+    }
+
+    fn skip_block_comment(&mut self) -> Result<(), OptionBSandboxError> {
+        let (sl, sc) = (self.line, self.col);
+        self.bump_char();
+        self.bump_char();
+        let mut depth: usize = 1;
+        while !self.is_eof() && depth > 0 {
+            if self.peek_byte() == Some(b'/') && self.peek_byte_at(1) == Some(b'-') {
+                self.bump_char();
+                self.bump_char();
+                depth += 1;
+            } else if self.peek_byte() == Some(b'-') && self.peek_byte_at(1) == Some(b'/') {
+                self.bump_char();
+                self.bump_char();
+                depth -= 1;
+            } else {
+                self.bump_char();
+            }
+        }
+        if depth > 0 {
+            return Err(Self::reject("/-", sl, sc, "unterminated nested block comment"));
+        }
+        Ok(())
+    }
+
+    fn scan_string_body(&mut self, interpolated: bool) -> Result<bool, OptionBSandboxError> {
+        let (sl, sc) = (self.line, self.col);
+        while let Some(ch) = self.bump_char() {
+            match ch {
+                '\\' if self.bump_char().is_none() => {
+                    return Err(Self::reject("\"", sl, sc, "unterminated string escape"));
+                }
+                '"' => return Ok(false),
+                '{' if interpolated => return Ok(true),
+                _ => {}
+            }
+        }
+        Err(Self::reject("\"", sl, sc, "unterminated string literal"))
+    }
+
+    fn try_skip_raw_string(&mut self) -> Result<bool, OptionBSandboxError> {
+        if self.peek_byte() != Some(b'r') { return Ok(false); }
+        let mut off = 1usize;
+        while self.peek_byte_at(off) == Some(b'#') { off += 1; }
+        if self.peek_byte_at(off) != Some(b'"') { return Ok(false); }
+        let hashes = off - 1;
+        let (sl, sc) = (self.line, self.col);
+        for _ in 0..=off { self.bump_char(); }
+        while let Some(ch) = self.bump_char() {
+            if ch == '"' {
+                let mut matched = 0usize;
+                while matched < hashes && self.peek_byte_at(matched) == Some(b'#') { matched += 1; }
+                if matched == hashes {
+                    for _ in 0..hashes { self.bump_char(); }
+                    return Ok(true);
+                }
+            }
+        }
+        Err(Self::reject("r\"", sl, sc, "unterminated raw string literal"))
+    }
+
+    fn try_skip_char_literal(&mut self) -> bool {
+        if self.peek_byte() != Some(b'\'') { return false; }
+        let mut chars = self.src[self.pos + 1..].chars();
+        let Some(first) = chars.next() else { return false };
+        let consume = if first == '\\' {
+            let Some(esc) = chars.next() else { return false };
+            let extra = match esc {
+                'x' | 'u' => {
+                    let cap = if esc == 'x' { 2 } else { 4 };
+                    let mut n = 0usize;
+                    while n < cap && chars.clone().next().is_some_and(|c| c.is_ascii_hexdigit()) {
+                        chars.next();
+                        n += 1;
+                    }
+                    n
+                }
+                _ => 0,
+            };
+            if chars.next() != Some('\'') { return false; }
+            4 + extra
+        } else if first != '\n' && first != '\'' && chars.next() == Some('\'') {
+            3
+        } else {
+            return false;
+        };
+        for _ in 0..consume { self.bump_char(); }
+        true
+    }
+
+    fn read_ident_segment(&mut self) -> Result<&'a str, OptionBSandboxError> {
+        if self.peek_char() == Some('«') {
+            let (sl, sc) = (self.line, self.col);
+            self.bump_char();
+            let inner_start = self.pos;
+            while let Some(ch) = self.peek_char() {
+                if ch == '»' {
+                    let inner_end = self.pos;
+                    self.bump_char();
+                    return Ok(&self.src[inner_start..inner_end]);
+                }
+                self.bump_char();
+            }
+            return Err(Self::reject("«", sl, sc, "unterminated guillemet identifier"));
+        }
+        let start = self.pos;
+        self.bump_char();
+        while self.is_ident_cont_at(self.pos) { self.bump_char(); }
+        Ok(&self.src[start..self.pos])
+    }
+}
+
+fn classify_standalone_forbidden(ident: &str) -> Option<&'static str> {
+    match ident {
+        "sorry" | "admit" | "axiom" | "native_decide" | "bv_decide" => Some("proof/axiom cheat"),
+        "unsafe" | "partial" | "implemented_by" | "opaque" => Some("kernel/runtime bypass"),
+        "macro" | "macro_rules" | "elab" | "elab_rules" | "syntax" | "declare_syntax_cat" => {
+            Some("metaprogramming/tactic escape hatch")
+        }
+        _ => None,
+    }
+}
+
+/// Default-deny syntactic pre-flight gate for untrusted Option B Lean 4 source.
+///
+/// Deterministically scans `source` in a single pass with Lean line-comment (`-- ...`), nested
+/// block-comment (`/- ... -/`), char-literal (`'...'`), raw-string (`r#"..."#`), string-literal
+/// (`"..."`), guillemet-identifier (`«...»`), and interpolated-string (`s!"...{...}..."`)
+/// awareness — rejecting forbidden proof cheats, kernel/runtime bypasses, attributes, and
+/// metaprogramming/IO escape hatches in `< 1 ms` with [`E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX`]
+/// BEFORE creating any temporary directory or spawning `bwrap`/Lean 4.35.
+pub fn preflight_check_option_b_lean_source(
+    source: &str,
+) -> Result<PreflightReport, OptionBSandboxError> {
+    let mut sc = LeanPreflightScanner::new(source);
+    let mut expecting_attr_lbracket = false;
+    let mut attr_bracket_depth: usize = 0;
+    let mut pending_set_option: Option<(usize, usize)> = None;
+    let mut interp_brace_stack: Vec<usize> = Vec::new();
+    let mut segs: Vec<&str> = Vec::with_capacity(4);
+
+    while !sc.is_eof() {
+        let b = sc.bytes[sc.pos];
+        if b.is_ascii_whitespace() {
+            if b == b'\n' { sc.line += 1; sc.col = 1; } else { sc.col += 1; }
+            sc.pos += 1;
+            continue;
+        }
+        if b == b'-' && sc.peek_byte_at(1) == Some(b'-') {
+            while !sc.is_eof() && sc.bytes[sc.pos] != b'\n' { sc.bump_char(); }
+            continue;
+        }
+        if b == b'/' && sc.peek_byte_at(1) == Some(b'-') {
+            sc.skip_block_comment()?;
+            continue;
+        }
+        if b == b'r' && sc.try_skip_raw_string()? {
+            expecting_attr_lbracket = false;
+            pending_set_option = None;
+            continue;
+        }
+        if b == b'"' {
+            sc.bump_char();
+            let _ = sc.scan_string_body(false)?;
+            expecting_attr_lbracket = false;
+            pending_set_option = None;
+            continue;
+        }
+        if b == b'\'' && sc.try_skip_char_literal() {
+            expecting_attr_lbracket = false;
+            pending_set_option = None;
+            continue;
+        }
+        if b == b'#' {
+            let (cmd_line, cmd_col) = (sc.line, sc.col);
+            sc.bump_char();
+            expecting_attr_lbracket = false;
+            pending_set_option = None;
+            if sc.is_ident_start_at(sc.pos) {
+                let seg = sc.read_ident_segment()?;
+                if matches!(seg, "eval" | "check_failure") {
+                    return Err(LeanPreflightScanner::reject(
+                        &format!("#{seg}"),
+                        cmd_line,
+                        cmd_col,
+                        "metaprogramming/IO command",
+                    ));
+                }
+            }
+            continue;
+        }
+        if b == b'@' {
+            sc.bump_char();
+            expecting_attr_lbracket = true;
+            pending_set_option = None;
+            continue;
+        }
+        if b == b'[' {
+            sc.bump_char();
+            if expecting_attr_lbracket {
+                expecting_attr_lbracket = false;
+                attr_bracket_depth = 1;
+            } else if attr_bracket_depth > 0 {
+                attr_bracket_depth += 1;
+            }
+            pending_set_option = None;
+            continue;
+        }
+        if b == b']' {
+            sc.bump_char();
+            attr_bracket_depth = attr_bracket_depth.saturating_sub(1);
+            expecting_attr_lbracket = false;
+            pending_set_option = None;
+            continue;
+        }
+        if b == b'{' {
+            sc.bump_char();
+            if let Some(top) = interp_brace_stack.last_mut() { *top += 1; }
+            expecting_attr_lbracket = false;
+            pending_set_option = None;
+            continue;
+        }
+        if b == b'}' {
+            sc.bump_char();
+            expecting_attr_lbracket = false;
+            pending_set_option = None;
+            if let Some(top) = interp_brace_stack.last_mut() {
+                if *top == 0 {
+                    interp_brace_stack.pop();
+                    if sc.scan_string_body(true)? { interp_brace_stack.push(0); }
+                } else {
+                    *top -= 1;
+                }
+            }
+            continue;
+        }
+
+        if sc.is_ident_start_at(sc.pos) {
+            let (tok_line, tok_col) = (sc.line, sc.col);
+            segs.clear();
+            segs.push(sc.read_ident_segment()?);
+            while sc.peek_byte() == Some(b'.') && sc.is_ident_start_at(sc.pos + 1) {
+                sc.bump_char();
+                segs.push(sc.read_ident_segment()?);
+            }
+            let trailing_dot = sc.peek_byte() == Some(b'.');
+
+            if let Some((opt_line, opt_col)) = pending_set_option.take() {
+                if segs.first() == Some(&"debug") {
+                    return Err(LeanPreflightScanner::reject(
+                        &format!("set_option {}", segs.join(".")),
+                        opt_line,
+                        opt_col,
+                        "forbidden debug option",
+                    ));
+                }
+            }
+
+            if segs.len() == 1 {
+                let w = segs[0];
+                if w == "IO" && trailing_dot {
+                    return Err(LeanPreflightScanner::reject("IO.", tok_line, tok_col, "IO escape hatch"));
+                }
+                if let Some(reason) = classify_standalone_forbidden(w) {
+                    return Err(LeanPreflightScanner::reject(w, tok_line, tok_col, reason));
+                }
+                if attr_bracket_depth > 0 && matches!(w, "extern" | "csimp" | "implemented_by") {
+                    return Err(LeanPreflightScanner::reject(
+                        w, tok_line, tok_col, "forbidden kernel/runtime attribute",
+                    ));
+                }
+                if w == "set_option" {
+                    pending_set_option = Some((tok_line, tok_col));
+                    expecting_attr_lbracket = false;
+                } else {
+                    expecting_attr_lbracket = w == "attribute";
+                }
+            } else {
+                expecting_attr_lbracket = false;
+                if segs[0] == "IO" {
+                    return Err(LeanPreflightScanner::reject(&segs.join("."), tok_line, tok_col, "IO escape hatch"));
+                }
+                if segs[0] == "System" && segs[1] == "IO" {
+                    return Err(LeanPreflightScanner::reject(&segs.join("."), tok_line, tok_col, "System.IO escape hatch"));
+                }
+                if segs[0] == "Lean" && matches!(segs[1], "Meta" | "Elab" | "Core") {
+                    return Err(LeanPreflightScanner::reject(
+                        &segs.join("."), tok_line, tok_col, "Lean metaprogramming escape hatch",
+                    ));
+                }
+                if let Some(&last) = segs.last() {
+                    if matches!(last, "sorry" | "admit" | "native_decide" | "bv_decide" | "implemented_by") {
+                        return Err(LeanPreflightScanner::reject(
+                            &segs.join("."), tok_line, tok_col, "qualified forbidden construct",
+                        ));
+                    }
+                    if attr_bracket_depth > 0 && matches!(last, "extern" | "csimp" | "implemented_by") {
+                        return Err(LeanPreflightScanner::reject(
+                            &segs.join("."), tok_line, tok_col, "forbidden kernel/runtime attribute",
+                        ));
+                    }
+                }
+            }
+
+            if sc.peek_byte() == Some(b'!') && sc.peek_byte_at(1) == Some(b'"') {
+                sc.bump_char();
+                sc.bump_char();
+                if sc.scan_string_body(true)? { interp_brace_stack.push(0); }
+            }
+            continue;
+        }
+
+        sc.bump_char();
+        expecting_attr_lbracket = false;
+        pending_set_option = None;
+    }
+
+    if !interp_brace_stack.is_empty() {
+        return Err(LeanPreflightScanner::reject(
+            "s!\"", sc.line, sc.col, "unterminated interpolated string literal",
+        ));
+    }
+
+    let digest = compute_preflight_blake3(source);
+    Ok(PreflightReport {
+        checked_bytes: source.len(),
+        line_count: source.lines().count(),
+        preflight_blake3: encode_hex32(&digest),
+        preflight_blake3_bytes: digest,
+    })
+}
+
 /// Raw NDJSON export bytes that crossed out of the disposable OS sandbox after passing the
-/// crossing-artifact boundary check (still UNVERIFIED semantically until parsed into
-/// `VerifiedOptionBExport`).
+/// pre-flight syntactic gate and crossing-artifact boundary check (still UNVERIFIED semantically
+/// until parsed into `VerifiedOptionBExport`).
 ///
 /// Private fields, no `Deserialize`, no `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -698,6 +1144,7 @@ pub struct SandboxExportBytes {
     raw_ndjson: Vec<u8>,
     export_blake3: [u8; 32],
     elapsed_ms: u64,
+    preflight: PreflightReport,
 }
 
 impl SandboxExportBytes {
@@ -711,6 +1158,10 @@ impl SandboxExportBytes {
 
     pub fn elapsed_ms(&self) -> u64 {
         self.elapsed_ms
+    }
+
+    pub fn preflight(&self) -> &PreflightReport {
+        &self.preflight
     }
 }
 
@@ -1237,6 +1688,55 @@ pub fn elaborate_and_export_in_sandbox(
     export_roots: &[&str],
     read_only_base_olean_dir: Option<&Path>,
 ) -> Result<SandboxExportBytes, ReleaseDenial> {
+    // Default-deny syntactic pre-flight gate BEFORE any filesystem setup or sandbox spawn!
+    let preflight = preflight_check_option_b_lean_source(untrusted_lean_source)?;
+    elaborate_and_export_in_sandbox_inner(
+        policy,
+        toolchain,
+        mod_name,
+        untrusted_lean_source,
+        export_roots,
+        read_only_base_olean_dir,
+        preflight,
+    )
+}
+
+#[cfg(test)]
+fn elaborate_and_export_in_sandbox_bypass_preflight_for_test(
+    policy: &OptionBSandboxPolicy,
+    toolchain: &PinnedToolchain,
+    mod_name: &str,
+    untrusted_lean_source: &str,
+    export_roots: &[&str],
+    read_only_base_olean_dir: Option<&Path>,
+) -> Result<SandboxExportBytes, ReleaseDenial> {
+    let digest = compute_preflight_blake3(untrusted_lean_source);
+    let synthetic = PreflightReport {
+        checked_bytes: untrusted_lean_source.len(),
+        line_count: untrusted_lean_source.lines().count(),
+        preflight_blake3: encode_hex32(&digest),
+        preflight_blake3_bytes: digest,
+    };
+    elaborate_and_export_in_sandbox_inner(
+        policy,
+        toolchain,
+        mod_name,
+        untrusted_lean_source,
+        export_roots,
+        read_only_base_olean_dir,
+        synthetic,
+    )
+}
+
+fn elaborate_and_export_in_sandbox_inner(
+    policy: &OptionBSandboxPolicy,
+    toolchain: &PinnedToolchain,
+    mod_name: &str,
+    untrusted_lean_source: &str,
+    export_roots: &[&str],
+    read_only_base_olean_dir: Option<&Path>,
+    preflight: PreflightReport,
+) -> Result<SandboxExportBytes, ReleaseDenial> {
     let OptionBSandboxPolicy {
         cpu_seconds_cap,
         address_space_bytes_cap,
@@ -1453,6 +1953,7 @@ pub fn elaborate_and_export_in_sandbox(
         raw_ndjson: stdout_bytes,
         export_blake3,
         elapsed_ms,
+        preflight,
     })
 }
 
@@ -4532,7 +5033,13 @@ mod tests {
 #eval IO.FS.readFile "/etc/hostname"
 theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat.succ (Nat.succ Nat.zero) := rfl
 "#;
-        let err = elaborate_and_export_in_sandbox(
+        assert_eq!(
+            elaborate_and_export_in_sandbox(&policy, &tc, "EscapeEtc", src, &["optb_target_prop"], None)
+                .expect_err("pre-flight must reject #eval IO")
+                .code,
+            E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX
+        );
+        let err = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &policy,
             &tc,
             "EscapeEtc",
@@ -4561,7 +5068,13 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
             "#eval IO.FS.readFile \"{}\"\ntheorem optb_target_prop : True := trivial\n",
             secret_file.display()
         );
-        let err = elaborate_and_export_in_sandbox(
+        assert_eq!(
+            elaborate_and_export_in_sandbox(&policy, &tc, "EscapeHostFile", &src, &["optb_target_prop"], None)
+                .expect_err("pre-flight must reject #eval IO")
+                .code,
+            E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX
+        );
+        let err = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &policy,
             &tc,
             "EscapeHostFile",
@@ -4586,7 +5099,13 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
 #eval IO.FS.writeFile "/in/pwned.txt" "escape"
 theorem optb_target_prop : True := trivial
 "#;
-        let err = elaborate_and_export_in_sandbox(
+        assert_eq!(
+            elaborate_and_export_in_sandbox(&policy, &tc, "EscapeRoWrite", src, &["optb_target_prop"], None)
+                .expect_err("pre-flight must reject #eval IO")
+                .code,
+            E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX
+        );
+        let err = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &policy,
             &tc,
             "EscapeRoWrite",
@@ -4616,7 +5135,7 @@ theorem optb_target_prop : True := trivial
   | none => throw (IO.userError "HOST_ENV_SCRUBBED") : IO Unit)
 theorem optb_target_prop : True := trivial
 "#;
-        let err = elaborate_and_export_in_sandbox(
+        let err = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &policy,
             &tc,
             "EscapeEnv",
@@ -4647,7 +5166,7 @@ theorem optb_target_prop : True := trivial
     throw (IO.userError "NET_ISOLATED_ZERO_ROUTES") : IO Unit)
 theorem optb_target_prop : True := trivial
 "#;
-        let err = elaborate_and_export_in_sandbox(
+        let err = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &policy,
             &tc,
             "EscapeNet",
@@ -4714,7 +5233,7 @@ partial def spin (n : Nat) : Nat := spin (n + 1)
 #eval spin 0
 theorem optb_target_prop : True := trivial
 "#;
-        let err = elaborate_and_export_in_sandbox(
+        let err = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &tight,
             &tc,
             "DosCpu",
@@ -4743,7 +5262,7 @@ theorem optb_target_prop : True := trivial
   IO.println arr.size
 theorem optb_target_prop : True := trivial
 "#;
-        let err = elaborate_and_export_in_sandbox(
+        let err = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &tight,
             &tc,
             "DosMem",
@@ -4799,7 +5318,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
     pure () : IO Unit)
 theorem optb_target_prop : True := trivial
 "#;
-        let err = elaborate_and_export_in_sandbox(
+        let err = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &policy,
             &tc,
             "SeccompVerify",
@@ -4822,7 +5341,7 @@ theorem optb_target_prop : True := trivial
 #eval IO.FS.writeFile "/out/Evil.olean" "SMUGGLED"
 theorem optb_target_prop : True := trivial
 "#;
-        let err_out = elaborate_and_export_in_sandbox(
+        let err_out = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &policy,
             &tc,
             "OutUnmounted",
@@ -4840,7 +5359,7 @@ theorem optb_target_prop : True := trivial
 #eval IO.FS.writeFile "/work/Evil.olean" "SMUGGLED"
 theorem optb_target_prop : True := trivial
 "#;
-        let err_plant = elaborate_and_export_in_sandbox(
+        let err_plant = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &policy,
             &tc,
             "WorkTamper",
@@ -4874,7 +5393,7 @@ theorem optb_target_prop : True := trivial
   IO.println tasks.size : IO Unit)
 theorem optb_target_prop : True := trivial
 "#;
-        let err = elaborate_and_export_in_sandbox(
+        let err = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &tight,
             &tc,
             "DosNproc",
@@ -4905,7 +5424,7 @@ theorem optb_target_prop : True := trivial
   h.flush : IO Unit)
 theorem optb_target_prop : True := trivial
 "#;
-        let err_work = elaborate_and_export_in_sandbox(
+        let err_work = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
             &tight_work,
             &tc,
             "DosWorkTmpfs",
@@ -5106,35 +5625,71 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         let bind_defs = render_sample_binding_defs_lean(&binding, 0xBB);
         let roots = sample_binding_export_roots("optb_target_prop");
 
-        // (d1-live) `sorry` (`sorryAx`) elaborated live in bwrap+leanexport
+        // (d1-live) `sorry` (`sorryAx`): Layer 1 pre-flight rejects, AND Layer 2 verifier rejects!
         let src_sorry = format!(
             "{bind_defs}\ntheorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat.succ (Nat.succ Nat.zero) := sorry\n"
         );
-        let exp_sorry =
+        assert_eq!(
             elaborate_and_export_in_sandbox(&policy, &tc, "LiveSorry", &src_sorry, &roots, None)
-                .expect("live sandbox export of sorry theorem");
+                .expect_err("pre-flight must reject sorry")
+                .code,
+            E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX
+        );
+        let exp_sorry = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
+            &policy,
+            &tc,
+            "LiveSorry",
+            &src_sorry,
+            &roots,
+            None,
+        )
+        .expect("live sandbox export of sorry theorem");
         let err_sorry = verify_option_b_export(exp_sorry.raw_ndjson(), &binding, &expected, &base)
             .expect_err("live sorryAx must fail closed");
         assert_eq!(err_sorry.code, "E_OPTB_FORBIDDEN_AXIOM", "err={err_sorry}");
 
-        // (d2-live) Custom user axiom elaborated live in bwrap+leanexport
+        // (d2-live) Custom user axiom: Layer 1 pre-flight rejects, AND Layer 2 verifier rejects!
         let src_ax = format!(
             "{bind_defs}\naxiom evilCustomAx : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat.succ (Nat.succ Nat.zero)\ntheorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat.succ (Nat.succ Nat.zero) := evilCustomAx\n"
         );
-        let exp_ax =
+        assert_eq!(
             elaborate_and_export_in_sandbox(&policy, &tc, "LiveCustomAx", &src_ax, &roots, None)
-                .expect("live sandbox export of custom axiom theorem");
+                .expect_err("pre-flight must reject axiom")
+                .code,
+            E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX
+        );
+        let exp_ax = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
+            &policy,
+            &tc,
+            "LiveCustomAx",
+            &src_ax,
+            &roots,
+            None,
+        )
+        .expect("live sandbox export of custom axiom theorem");
         let err_ax = verify_option_b_export(exp_ax.raw_ndjson(), &binding, &expected, &base)
             .expect_err("live custom axiom must fail closed");
         assert_eq!(err_ax.code, "E_OPTB_FORBIDDEN_AXIOM", "err={err_ax}");
 
-        // (d3-live) `native_decide` (`Lean.ofReduceBool`) elaborated live in bwrap+leanexport
+        // (d3-live) `native_decide` (`Lean.ofReduceBool`): Layer 1 pre-flight rejects, AND Layer 2 verifier rejects!
         let src_nd = format!(
             "{bind_defs}\ntheorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat.succ (Nat.succ Nat.zero) := by native_decide\n"
         );
-        let exp_nd =
+        assert_eq!(
             elaborate_and_export_in_sandbox(&policy, &tc, "LiveNativeDec", &src_nd, &roots, None)
-                .expect("live sandbox export of native_decide theorem");
+                .expect_err("pre-flight must reject native_decide")
+                .code,
+            E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX
+        );
+        let exp_nd = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
+            &policy,
+            &tc,
+            "LiveNativeDec",
+            &src_nd,
+            &roots,
+            None,
+        )
+        .expect("live sandbox export of native_decide theorem");
         let err_nd = verify_option_b_export(exp_nd.raw_ndjson(), &binding, &expected, &base)
             .expect_err("live native_decide must fail closed");
         assert_eq!(err_nd.code, "E_OPTB_FORBIDDEN_AXIOM", "err={err_nd}");
@@ -7151,9 +7706,12 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         fs::set_permissions(&victim_file, fs::Permissions::from_mode(0o600)).expect("restore file");
     }
 
-    /// Wave-3 P1-2 live kill test: an untrusted Lean 4 `prelude` file declaring
-    /// `axiom propext : False` MUST be rejected directly by `verify_option_b_export`
-    /// with `E_OPTB_UNPINNED_BASE_DECL` (Merkle digest mismatch against Lean 4.35 `propext`)!
+    /// Wave-3 P1-2 + Wave-6 Upgrade #1 defense-in-depth live kill test:
+    /// 1. Pre-flight rejects forged `axiom propext : False` in `< 1 ms` with
+    ///    `E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX` BEFORE spawning `bwrap`/Lean.
+    /// 2. Even if an attacker bypasses elaboration and crafts/submits raw NDJSON exporting forged
+    ///    `axiom propext : False`, `verify_option_b_export` STILL rejects it fail-closed with
+    ///    `E_OPTB_UNPINNED_BASE_DECL` (Merkle digest mismatch against pinned Lean 4.35 `propext`)!
     #[test]
     #[ignore = "requires NixOS pinned Lean 4.35 + bwrap/prlimit self-hosted runner"]
     fn live_kill_optb_w3_p1_2_forged_propext_axiom_rejected() {
@@ -7183,7 +7741,10 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
              inductive False : Prop\n\
              axiom propext : False\n\
              theorem optb_boom : False := propext\n";
-        let export = elaborate_and_export_in_sandbox(
+
+        // Layer 1: Pre-flight MUST reject `axiom propext : False` in < 1 ms BEFORE sandbox spawn!
+        let t0 = Instant::now();
+        let preflight_err = elaborate_and_export_in_sandbox(
             &policy,
             &tc,
             "LiveForgedPropext",
@@ -7191,7 +7752,32 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
             &["optb_boom"],
             None,
         )
-        .expect("forged prelude propext should elaborate in sandbox and reach verifier");
+        .expect_err("pre-flight MUST reject `axiom propext : False` before sandbox spawn");
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            preflight_err.code, E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX,
+            "expected E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX, got: {preflight_err}"
+        );
+        assert!(
+            preflight_err.message.contains("axiom") && preflight_err.message.contains("line 3"),
+            "expected offending token + line 3 in error, got: {preflight_err}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "pre-flight rejection should run in sub-millisecond time without spawning bwrap (got {elapsed:?})"
+        );
+
+        // Layer 2 (defense-in-depth): even bypassing pre-flight elaboration, `verify_option_b_export`
+        // MUST STILL reject forged `propext` via Merkle-pin mismatch!
+        let export = elaborate_and_export_in_sandbox_bypass_preflight_for_test(
+            &policy,
+            &tc,
+            "LiveForgedPropext",
+            forged_src,
+            &["optb_boom"],
+            None,
+        )
+        .expect("bypass helper should elaborate forged prelude propext to test Layer-2 verifier");
 
         let expected = OptionBExprAst::Const("False".to_string());
         let base = minimal_base_closure();
@@ -7200,6 +7786,33 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         assert_eq!(
             err.code, "E_OPTB_UNPINNED_BASE_DECL",
             "expected E_OPTB_UNPINNED_BASE_DECL on forged propext axiom, got: {err}"
+        );
+        assert!(
+            err.message.contains("propext"),
+            "error message should name propext: {err}"
+        );
+    }
+
+    /// Non-ignored unit defense-in-depth kill test: raw forged NDJSON declaring `axiom propext : False`
+    /// bypassing elaboration MUST STILL be rejected by `verify_option_b_export` with
+    /// `E_OPTB_UNPINNED_BASE_DECL` (Merkle-pin mismatch).
+    #[test]
+    fn kill_optb_w3_p1_2_raw_ndjson_forged_propext_rejected_without_elaboration() {
+        let binding = sample_binding(0x11, 0x22, 0x33, 0xAA, 0xBB);
+        let base = minimal_base_closure();
+        let mut b = OptBTestDagBuilder::new();
+        b.add_binding_defs(&binding, &sample_payload(0xBB));
+        let false_c = b.c("False");
+        b.axiom("propext", false_c);
+        let proof = b.c("propext");
+        b.thm("optb_target_prop", &[], false_c, proof);
+
+        let expected = OptionBExprAst::Const("False".to_string());
+        let err = verify_option_b_export(&b.finish(), &binding, &expected, &base)
+            .expect_err("raw forged NDJSON `axiom propext : False` MUST fail closed");
+        assert_eq!(
+            err.code, "E_OPTB_UNPINNED_BASE_DECL",
+            "expected E_OPTB_UNPINNED_BASE_DECL on raw forged propext, got: {err}"
         );
         assert!(
             err.message.contains("propext"),

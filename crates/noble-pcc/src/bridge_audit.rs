@@ -1432,7 +1432,7 @@ enum ExtendKind { ZeroExtend, SignExtend }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailedOp {
     Nop, Cli, Sti, Cld, Std, Hlt, Ret, Iretq, Rdmsr, Wrmsr, Rdtsc, Fence, MulDiv,
-    CallRel32 { target: u64 },
+    CallRel32 { disp32: i32, target: u64 },
     JmpRel { target: u64 },
     Jcc { cond: JccCond, target: u64 },
     FarJmp32To64 { target: u64, selector: u16 },
@@ -1485,7 +1485,7 @@ impl DetailedInsn {
     fn next_vaddr(self) -> u64 { self.vaddr.wrapping_add(self.len as u64) }
     fn control(self) -> InsnControl {
         match self.op {
-            DetailedOp::CallRel32 { target } => InsnControl::DirectCall { disp32: (target as i64 - self.next_vaddr() as i64) as i32, target },
+            DetailedOp::CallRel32 { disp32, target } => InsnControl::DirectCall { disp32, target },
             DetailedOp::JmpRel { target } => InsnControl::DirectJump { target },
             DetailedOp::Jcc { cond: _, target } | DetailedOp::LoopRel8 { target } => InsnControl::ConditionalBranch { target },
             DetailedOp::FarJmp32To64 { target, selector } => InsnControl::FarJump32To64 { target, selector },
@@ -1654,7 +1654,7 @@ fn decode_detailed_insn(
             let disp32 = read_i32_le_checked(bytes, cur, vaddr)?;
             let end = cur + 4;
             let target = checked_rel_target(vaddr, end - start, i64::from(disp32))?;
-            (end, DetailedOp::CallRel32 { target })
+            (end, DetailedOp::CallRel32 { disp32, target })
         }
         0xE9 => {
             reject_unclassified(any_pfx, vaddr, "forbidden prefix on JMP rel32")?;
@@ -2688,7 +2688,7 @@ fn audit_mode64_boot_prologue_and_idt(
                 ensure_edge!(range_contains_span(spec.gdt_idt_range, idtr, 10), E_BRIDGE_BOOT_INVARIANT_VIOLATION, pc, idtr, "Mode64 lidt at 0x{pc:x} loads IDTR 0x{idtr:x} outside gdt_idt_range");
                 idtr_candidates.insert(idtr);
             }
-            DetailedOp::CallRel32 { target: _ } => {
+            DetailedOp::CallRel32 { disp32: _, target: _ } => {
                 for r in CALLER_SAVED_REGS { st.regs[usize::from(r)] = None; }
             }
             DetailedOp::MovExtendRegReg { dst, src: _, dst_width: _, src_width: _, extend: _, src_high8: _ }
@@ -3047,7 +3047,7 @@ fn audit_internal_helpers(ctx: &HelperAuditCtx<'_>) -> Result<BTreeMap<u64, BTre
                     ensure_edge!(st.reg_rsp_off[usize::from(REG_RDI)].is_none(), E_BRIDGE_UNSAFE_HELPER_RET, pc, h, "helper 0x{h:x} executes rep movs/stos targeting stack at 0x{pc:x}");
                     for r in [REG_RCX, REG_RSI, REG_RDI] { st.reg_rsp_off[usize::from(r)] = None; }
                 }
-                DetailedOp::CallRel32 { target: _ } => {
+                DetailedOp::CallRel32 { disp32: _, target: _ } => {
                     for r in CALLER_SAVED_REGS { st.reg_rsp_off[usize::from(r)] = None; }
                 }
                 DetailedOp::Ret => {
@@ -3595,7 +3595,7 @@ fn audit_boot_mmio_mapper(inp: &BootMmioAuditInput<'_>) -> Result<bool, BridgeAu
                     if width == 8 && !a_high8 && !b_high8 { st.regs.swap(usize::from(a), usize::from(b)); }
                     else { st.regs[usize::from(a)] = MmioSym::Unknown; st.regs[usize::from(b)] = MmioSym::Unknown; }
                 }
-                DetailedOp::CallRel32 { target: _ } => {
+                DetailedOp::CallRel32 { disp32: _, target: _ } => {
                     for r in CALLER_SAVED_REGS { st.regs[usize::from(r)] = MmioSym::Unknown; }
                     st.flags = MmioFlags::None;
                 }
@@ -4460,7 +4460,7 @@ fn audit_runtime_semantics(env: &RuntimeAuditEnv<'_>) -> Result<RuntimeAuditOutc
                 push_intra_edge(&mut states, &mut queue, pc, call_stack, target, st)?;
                 continue;
             }
-            DetailedOp::CallRel32 { target } => {
+            DetailedOp::CallRel32 { disp32: _, target } => {
                 if target == env.spec.os_step_vaddr {
                     ensure_edge!(
                         st.regs[usize::from(REG_RDI)] == SymVal::Const(env.spec.os_world_vaddr)
@@ -7745,5 +7745,27 @@ mod tests {
                 E_BRIDGE_BOOT_INVARIANT_VIOLATION
             );
         }
+    }
+
+    #[test]
+    fn w5_p2_1_call_rel32_crossing_2_pow_63_does_not_overflow() {
+        // Wave-5 audit P2-1 regression: 0xE8 CALL rel32 at vaddr = 0x7fff_ffff_ffff_fff8 with
+        // disp32 = +10 (next_vaddr = 0x7fff_ffff_ffff_fffd, target = 0x8000_0000_0000_0007)
+        // crosses the 2^63 signed boundary and MUST NOT panic with i64 subtraction overflow.
+        let vaddr: u64 = 0x7fff_ffff_ffff_fff8;
+        let disp32: i32 = 10;
+        let mut bytes = vec![0xE8u8];
+        bytes.extend_from_slice(&disp32.to_le_bytes());
+        let insn = decode_detailed_insn(&bytes, 0, vaddr, DecodeMode::Mode64)
+            .expect("CALL rel32 crossing 2^63 must decode cleanly");
+        assert_eq!(insn.len, 5);
+        assert_eq!(insn.next_vaddr(), 0x7fff_ffff_ffff_fffd);
+        assert_eq!(
+            insn.control(),
+            InsnControl::DirectCall {
+                disp32: 10,
+                target: 0x8000_0000_0000_0007,
+            }
+        );
     }
 }
