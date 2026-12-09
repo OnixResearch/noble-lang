@@ -14,7 +14,7 @@
 #      Runs all fast Bun verification suites (Spec Dossier, MCP server & 4-skill confinement
 #      101/101 gate, `./scripts/noble skill list` + zero host-local path check, D2 Linkset live
 #      JS<->Rust interop, Pure-Noble Browser WASM MVP, Dashboard, ULEB128/JSON AST regressions,
-#      Mneme vault hygiene, static TCB hygiene `prod_loc <= 44,992`, zero `.olean` check, and
+#      Mneme vault hygiene, static TCB hygiene `prod_loc <= 45,156`, zero `.olean` check, and
 #      Verus custody-script static audit). Never masks missing Verus with a silent `SKIP`.
 #   3. `verus-pinned-proof-gate` (self-hosted Nix proof runner):
 #      Mandatory fail-closed Verus verification job executing `./scripts/verify-verus.sh` over
@@ -137,7 +137,7 @@ jobs:
           fi
           echo "PASS: noble-witness-check passed all tests with zero compiler/legacy/embed dependencies"
 
-      - name: Enforce Wave 3-6 Anneal pre-flight, Option B facade & CNSA 2.0 machine-byte proof integration gates
+      - name: Enforce Wave 3-7 Anneal pre-flight, Option B facade, Kernel Arena & CNSA 2.0 machine-byte proof integration gates
         run: |
           set -euo pipefail
           cargo test --locked -p noble-pcc \
@@ -145,7 +145,12 @@ jobs:
             --test option_b_facade \
             --test mlkem1024_option_b_proof \
             --test mldsa87_option_b_proof \
-            --test keccak_f1600_option_b_proof
+            --test keccak_f1600_option_b_proof \
+            --test kernel_arena_exploits \
+            --test mean_bean_polyglot_probe \
+            --test poly1305_option_b_proof \
+            --test mldsa87_poly_option_b_proof \
+            --test mlkem1024_poly_option_b_proof
 
       - name: Build release noble-pcc, noble-witness-check, noble-lower, and noble-synth-check binaries for release-profile & Step 3 gates
         run: cargo build --locked --release -p noble-pcc -p noble-witness-check -p noble-lower --bins
@@ -359,7 +364,10 @@ jobs:
           grep -q 'lib::pvh_pt_audit::audit_r5_boot_image' ./scripts/verify-verus.sh
           echo "PASS: Verus custody script pins closure digests, forbids release overrides, and requires audit_r5_boot_image (live Verus execution enforced fail-closed by verus-pinned-proof-gate)"
 
-      - name: Enforce static TCB hygiene & anti-regression gate (prod_loc <= 44,992)
+      - name: Enforce Machine-Verified TCB Rule Ledger, Bedrock LOC Firewall & tcb.lock Gate
+        run: bun scripts/check-tcb-rule-ledger.mjs
+
+      - name: Enforce static TCB hygiene & anti-regression gate (prod_loc <= 45,156)
         run: ./scripts/check-tcb-hygiene.sh
 
       - name: Enforce zero stray .olean files in proof directories

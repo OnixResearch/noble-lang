@@ -20,9 +20,7 @@ use noble_pcc_core::elf64_loader::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError, OFFLINE_STRUCTURAL_MODE,
-};
+use crate::{decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError, OFFLINE_FORMAT_VALIDATED_STATUS, OFFLINE_STRUCTURAL_MODE};
 
 pub const BOUNDARY_PACKAGE_SCHEMA: &str = "boundary-package/v1";
 pub const UNVERIFIED_BUILD_ARTIFACT_STATUS: &str = "unverified-build-artifact";
@@ -224,6 +222,7 @@ struct UntrustedBoundaryManifest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedPackageSoWitness {
     status: &'static str,
+    admitted: bool,
     verified: bool,
     verification_mode: &'static str,
     live_replayed: bool,
@@ -246,6 +245,8 @@ pub struct VerifiedPackageSoWitness {
 }
 
 impl VerifiedPackageSoWitness {
+    pub const fn status(&self) -> &'static str { self.status }
+    pub const fn admitted(&self) -> bool { self.admitted }
     pub fn so_blake3(&self) -> &str { &self.so_blake3 }
     pub fn artifact_blake3(&self) -> &str { &self.artifact_blake3 }
     pub const fn unverified_text_bytes(&self) -> u64 { self.unverified_text_bytes }
@@ -564,11 +565,8 @@ fn build_package_verdict(
     lms_pubkey_blake3: String,
 ) -> VerifiedPackageSoWitness {
     VerifiedPackageSoWitness {
-        status: "verified",
-        verified: true,
-        verification_mode: OFFLINE_STRUCTURAL_MODE,
-        live_replayed: false,
-        independent_kernel_verified: false,
+        status: OFFLINE_FORMAT_VALIDATED_STATUS, admitted: false, verified: false,
+        verification_mode: OFFLINE_STRUCTURAL_MODE, live_replayed: false, independent_kernel_verified: false,
         static_only_no_dlopen: true,
         manifest_schema,
         spec_id: encode_hex(&inputs.spec_id),

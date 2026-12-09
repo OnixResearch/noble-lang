@@ -28,7 +28,7 @@ use serde::Serialize;
 
 use crate::{
     decode_strict_hex_32, werr, WitnessCheckError, EXPORT_DAG_UNREPLAYED_MODE,
-    TRIPLE_KERNEL_LIVE_REPLAYED_MODE,
+    OFFLINE_FORMAT_VALIDATED_STATUS, TRIPLE_KERNEL_LIVE_REPLAYED_MODE,
 };
 
 const MAX_AST_MATERIALIZE_DEPTH: usize = 512;
@@ -71,6 +71,7 @@ pub struct OptionBStandaloneRequest<'a> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedOptionBExportWitness {
     status: &'static str,
+    admitted: bool,
     verified: bool,
     verification_mode: &'static str,
     live_replayed: bool,
@@ -99,6 +100,8 @@ pub struct VerifiedOptionBExportWitness {
 }
 
 impl VerifiedOptionBExportWitness {
+    pub const fn status(&self) -> &'static str { self.status }
+    pub const fn admitted(&self) -> bool { self.admitted }
     pub const fn verification_mode(&self) -> &'static str { self.verification_mode }
     pub const fn live_replayed(&self) -> bool { self.live_replayed }
     pub const fn independent_kernel_verified(&self) -> bool { self.independent_kernel_verified }
@@ -205,23 +208,13 @@ pub fn verify_option_b_export_with_binding(
         None => None,
     };
 
-    let (verification_mode, live_replayed, independent_kernel_verified, trust_model, nan_stack, nan_decls, con_decls, par_ok) =
-        match replay_verdict {
-            Some(v) => (
-                TRIPLE_KERNEL_LIVE_REPLAYED_MODE, true, true, Some(v.trust_model()),
-                Some(v.nanoda_stack_size_bytes()), Some(v.nanoda_declarations_checked()),
-                Some(v.con_ron_declarations_checked()), Some(v.leanchecker_paranoid_passed()),
-            ),
-            None => (EXPORT_DAG_UNREPLAYED_MODE, false, false, None, None, None, None, None),
-        };
+    let (status, admitted, verified, verification_mode, live_replayed, independent_kernel_verified, trust_model, nan_stack, nan_decls, con_decls, par_ok) = match replay_verdict {
+        Some(v) => ("verified", true, true, TRIPLE_KERNEL_LIVE_REPLAYED_MODE, true, true, Some(v.trust_model()), Some(v.nanoda_stack_size_bytes()), Some(v.nanoda_declarations_checked()), Some(v.con_ron_declarations_checked()), Some(v.leanchecker_paranoid_passed())),
+        None => (OFFLINE_FORMAT_VALIDATED_STATUS, false, false, EXPORT_DAG_UNREPLAYED_MODE, false, false, None, None, None, None, None),
+    };
 
     Ok(VerifiedOptionBExportWitness {
-        status: "verified",
-        verified: true,
-        verification_mode,
-        live_replayed,
-        independent_kernel_verified,
-        trust_model,
+        status, admitted, verified, verification_mode, live_replayed, independent_kernel_verified, trust_model,
         target_theorem: theorem_name.clone(),
         spec_id: encode_hex(&spec_id),
         contract_id: encode_hex(&contract_id),

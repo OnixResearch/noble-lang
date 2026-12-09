@@ -899,7 +899,11 @@ fn verify_package_so_positive_and_tamper_negative_controls() {
     ]);
     assert_eq!(out.status.code(), Some(0));
     let j = parse_stdout_json(&out);
-    assert_eq!(j["verified"], true);
+    assert_eq!(j["status"], OFFLINE_FORMAT_VALIDATED_STATUS);
+    assert_eq!(j["admitted"], false);
+    assert_eq!(j["verified"], false);
+    assert_eq!(j["verification_mode"], OFFLINE_STRUCTURAL_MODE);
+    assert_eq!(j["live_replayed"], false);
     assert_eq!(j["static_only_no_dlopen"], true);
     assert_eq!(j["unverified_text_bytes"], 0);
     assert_eq!(j["independent_kernel_verified"], false);

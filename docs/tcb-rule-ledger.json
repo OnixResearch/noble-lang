@@ -561,6 +561,46 @@
       "path": "crates/noble-witness-check/src/package_so.rs",
       "max_prod_loc": 691,
       "tier": "witness_check_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/release/check.rs",
+      "max_prod_loc": 5469,
+      "tier": "pcc_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/pcc_elf.rs",
+      "max_prod_loc": 2502,
+      "tier": "pcc_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/loader_image.rs",
+      "max_prod_loc": 3178,
+      "tier": "pcc_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc-core/src/lib.rs",
+      "max_prod_loc": 1233,
+      "tier": "verus_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc-core/src/elf64_loader.rs",
+      "max_prod_loc": 996,
+      "tier": "verus_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc-core/src/extent_math.rs",
+      "max_prod_loc": 817,
+      "tier": "verus_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc-core/src/interval_math.rs",
+      "max_prod_loc": 922,
+      "tier": "verus_core_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs",
+      "max_prod_loc": 6097,
+      "tier": "verus_core_bedrock"
     }
   ]
 }

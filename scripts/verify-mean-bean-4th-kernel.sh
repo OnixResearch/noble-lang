@@ -143,11 +143,19 @@ done
 if [ -n "$KERNEL_NAME" ]; then
   RESOLVED_KERNEL="$KERNEL_NAME"
 elif [ -n "$BEAN_BIN" ]; then
-  base_name="$(basename "$BEAN_BIN")"
+  base_name="$(basename -- "$BEAN_BIN")"
   case "$base_name" in
     mean|mean.exe) RESOLVED_KERNEL="ocaml-mean" ;;
     *) RESOLVED_KERNEL="ocaml-bean" ;;
   esac
+fi
+
+# Reject leading '-' paths to prevent option-injection on external tools
+if [[ "$NDJSON_PATH" == -* ]]; then
+  fail_closed 1 1 "usage_error" "refusing leading '-' in --ndjson path"
+fi
+if [[ "$BEAN_BIN" == -* ]]; then
+  fail_closed 1 1 "usage_error" "refusing leading '-' in --bean-bin path"
 fi
 
 # Validate positive integer resource caps
@@ -170,7 +178,7 @@ if [ ! -s "$NDJSON_PATH" ]; then
 fi
 
 if command -v b3sum >/dev/null 2>&1; then
-  NDJSON_BLAKE3="$(b3sum --no-names "$NDJSON_PATH" | tr -d '[:space:]')"
+  NDJSON_BLAKE3="$(b3sum --no-names -- "$NDJSON_PATH" | tr -d '[:space:]')"
 else
   fail_closed 1 1 "missing_dependency" "required b3sum binary not found in PATH"
 fi
@@ -184,7 +192,7 @@ if [ ! -f "$BEAN_BIN" ] || [ ! -x "$BEAN_BIN" ]; then
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA256="$(sha256sum "$BEAN_BIN" | awk '{print tolower($1)}')"
+  ACTUAL_SHA256="$(sha256sum -- "$BEAN_BIN" | awk '{print tolower($1)}')"
 else
   fail_closed 1 1 "missing_dependency" "required sha256sum binary not found in PATH"
 fi
@@ -233,7 +241,7 @@ PY
     fail_closed 1 1 "malformed_ndjson" "${ndjson_err:0:256}"
   fi
 elif command -v jq >/dev/null 2>&1; then
-  if ! jq -e 'type == "object"' "$NDJSON_PATH" >/dev/null 2>&1; then
+  if ! jq -e 'type == "object"' -- "$NDJSON_PATH" >/dev/null 2>&1; then
     fail_closed 1 1 "malformed_ndjson" "NDJSON failed jq object validation"
   fi
 else
@@ -244,13 +252,13 @@ if ! command -v timeout >/dev/null 2>&1; then
   fail_closed 1 1 "missing_dependency" "required timeout binary not found in PATH"
 fi
 
-# Execute OCaml bean/mean under strict virtual memory cap (ulimit -v) and wall-clock timeout
+# Execute OCaml bean/mean under strict virtual memory cap (ulimit -v), clean env (-i), and wall-clock timeout
 err_capture=""
 rc=0
 set +e
 err_capture="$(
   timeout --kill-after=5 "$TIMEOUT_SECS" \
-    bash -c 'ulimit -v "$1" && exec "$2" "$3"' _ "$MAX_VMEM_KB" "$BEAN_BIN" "$NDJSON_PATH" \
+    bash -c 'ulimit -v "$1" && exec env -i -- "$2" "$3"' _ "$MAX_VMEM_KB" "$BEAN_BIN" "$NDJSON_PATH" \
     2>&1 >/dev/null
 )"
 rc=$?

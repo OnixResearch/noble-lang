@@ -286,7 +286,10 @@ function parseCargoDependenciesSection(tomlText) {
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (trimmed.startsWith("[")) {
-      inDeps = trimmed === "[dependencies]";
+      inDeps =
+        trimmed === "[dependencies]" ||
+        trimmed === "[build-dependencies]" ||
+        /^\[target\..*\.(?:build-)?dependencies\]$/.test(trimmed);
       continue;
     }
     if (!inDeps || trimmed.length === 0 || trimmed.startsWith("#")) {
@@ -590,36 +593,59 @@ if (tcbLock !== null) {
     }
 
     // Walk full transitive Cargo.lock closure of noble-pcc and noble-witness-check.
-    const queue = ["noble-pcc", "noble-witness-check"];
+    const queue = [
+      { name: "noble-pcc", version: null },
+      { name: "noble-witness-check", version: null },
+    ];
     const visited = new Set();
     while (queue.length > 0) {
-      const curName = queue.shift();
-      if (visited.has(curName)) continue;
-      visited.add(curName);
-      const candidates = byName.get(curName) ?? [];
+      const cur = queue.shift();
+      const candidates = byName.get(cur.name) ?? [];
       if (candidates.length === 0) {
-        fail(`${CARGO_LOCK_REL}: package "${curName}" not found during transitive closure walk`);
+        fail(`${CARGO_LOCK_REL}: package "${cur.name}" not found during transitive closure walk`);
         continue;
       }
-      const pkg = candidates[0];
+      let pkg = null;
+      if (cur.version) {
+        pkg = candidates.find((p) => p.version === cur.version) ?? null;
+        if (!pkg) {
+          fail(`${CARGO_LOCK_REL}: package "${cur.name}@${cur.version}" not found during transitive closure walk`);
+          continue;
+        }
+      } else if (candidates.length === 1) {
+        pkg = candidates[0];
+      } else if (allowedExternal.has(cur.name)) {
+        const expectedVer = allowedExternal.get(cur.name).version;
+        pkg = candidates.find((p) => p.version === expectedVer) ?? null;
+        if (!pkg) {
+          fail(`${CARGO_LOCK_REL}: package "${cur.name}@${expectedVer}" not found among multiple candidates`);
+          continue;
+        }
+      } else {
+        fail(`${CARGO_LOCK_REL}: ambiguous multiple versions for "${cur.name}" without explicit version`);
+        continue;
+      }
+      const visitKey = `${pkg.name}@${pkg.version}`;
+      if (visited.has(visitKey)) continue;
+      visited.add(visitKey);
       for (const dep of pkg.dependencies) {
         if (forbiddenDeps.has(dep.name)) {
-          fail(`${LOCK_REL}: forbidden transitive dependency "${dep.name}" reachable from "${curName}" in ${CARGO_LOCK_REL}`);
+          fail(`${LOCK_REL}: forbidden transitive dependency "${dep.name}" reachable from "${visitKey}" in ${CARGO_LOCK_REL}`);
           continue;
         }
         if (workspaceCrates.has(dep.name)) {
-          queue.push(dep.name);
+          queue.push({ name: dep.name, version: dep.version });
           continue;
         }
         const decl = allowedExternal.get(dep.name);
         if (!decl) {
-          fail(`${LOCK_REL}: undeclared transitive external crate "${dep.name}" reachable from "${curName}" in ${CARGO_LOCK_REL}`);
+          fail(`${LOCK_REL}: undeclared transitive external crate "${dep.name}" reachable from "${visitKey}" in ${CARGO_LOCK_REL}`);
           continue;
         }
         if (dep.version && dep.version !== decl.version) {
           fail(`${LOCK_REL}: transitive dep "${dep.name}" version "${dep.version}" disagrees with declared "${decl.version}"`);
         }
-        queue.push(dep.name);
+        queue.push({ name: dep.name, version: dep.version ?? decl.version });
       }
     }
   }
