@@ -1,5 +1,4 @@
 import Lean
-import Std.Tactic.BVDecide
 import NobleMemSem
 import X86_64MemSem
 
@@ -904,6 +903,24 @@ mathematical shift yields `0`):
 2. Unmasked mathematical shift `(mask >>> byte.toNat) &&& 1#64`
 3. x86_64 `shrq %cl, %r; cmpb $0x40, %cl; setb %r10b; andl %rd, %r10d`
 are ALL bit-for-bit identical! -/
+theorem forall_uint8_of_fin16 (P : UInt8 → Prop)
+    (h : ∀ (hi lo : Fin 16), P (UInt8.ofNat (hi.val * 16 + lo.val))) : ∀ b : UInt8, P b := by
+  intro b
+  have hb : b.toNat < 256 := b.toBitVec.isLt
+  have heq : UInt8.ofNat ((b.toNat / 16) * 16 + b.toNat % 16) = b := by
+    apply UInt8.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    change ((b.toNat / 16) * 16 + b.toNat % 16) % 256 = b.toBitVec.toNat
+    have hbn : b.toNat = b.toBitVec.toNat := rfl
+    omega
+  rw [← heq]
+  exact h ⟨b.toNat / 16, by omega⟩ ⟨b.toNat % 16, by omega⟩
+
+theorem bv8_extractLsb'_setWidth64 (v : BitVec 8) :
+    BitVec.extractLsb' 0 8 (BitVec.zeroExtend 64 v) = v := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.extractLsb'_toNat, BitVec.toNat_setWidth, Nat.mod_eq_of_lt v.isLt]
+
 theorem bitmask_shift_matches_x86_cl_and_unmasked (mask : BitVec 64) (byte : UInt8) :
     let b : BitVec 64 := BitVec.zeroExtend 64 byte.toBitVec
     let nobleGuarded := (mask >>> (b &&& 63#64)) &&& (cond (BitVec.slt b 64#64) 1#64 0#64)
@@ -913,7 +930,80 @@ theorem bitmask_shift_matches_x86_cl_and_unmasked (mask : BitVec 64) (byte : UIn
     let unmaskedMath := (mask >>> b) &&& 1#64
     nobleGuarded = x86ClAnd32 ∧ nobleGuarded = unmaskedMath := by
   dsimp only
-  constructor <;> bv_decide
+  have hbyte : byte.toBitVec.toNat < 256 := byte.toBitVec.isLt
+  have hb_toNat : (BitVec.zeroExtend 64 byte.toBitVec).toNat = byte.toBitVec.toNat := by
+    simp [BitVec.toNat_setWidth]
+  by_cases h64 : byte.toBitVec.toNat < 64
+  · have hslt : BitVec.slt (BitVec.zeroExtend 64 byte.toBitVec) 64#64 = true := by
+      simp only [BitVec.slt, BitVec.toInt, hb_toNat, BitVec.toNat_ofNat, decide_eq_true_eq]
+      omega
+    have hult : BitVec.ult byte.toBitVec 64#8 = true := by
+      simp only [BitVec.ult, BitVec.toNat_ofNat, decide_eq_true_eq]
+      omega
+    have hand : BitVec.zeroExtend 64 byte.toBitVec &&& 63#64 = BitVec.zeroExtend 64 byte.toBitVec := by
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_and, hb_toNat, BitVec.toNat_ofNat]
+      have h63 : (63 : Nat) % 2 ^ 64 = 2 ^ 6 - 1 := by decide
+      rw [h63, Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt (by omega)]
+    rw [hslt, hult, hand]
+    simp only [Bool.cond_true]
+    constructor
+    · apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_and, BitVec.toNat_setWidth, BitVec.extractLsb'_toNat,
+        BitVec.toNat_ofNat, Nat.shiftRight_zero]
+      have hmod1 : ∀ x : Nat, x &&& 1 = x % 2 := fun x => by
+        simp [Nat.and_two_pow_sub_one_eq_mod x 1]
+      rw [hmod1, hmod1]
+      omega
+    · trivial
+  · have hslt : BitVec.slt (BitVec.zeroExtend 64 byte.toBitVec) 64#64 = false := by
+      simp only [BitVec.slt, BitVec.toInt, hb_toNat, BitVec.toNat_ofNat, decide_eq_false_iff_not]
+      omega
+    have hult : BitVec.ult byte.toBitVec 64#8 = false := by
+      simp only [BitVec.ult, BitVec.toNat_ofNat, decide_eq_false_iff_not]
+      omega
+    rw [hslt, hult]
+    simp only [Bool.cond_false, BitVec.and_zero, BitVec.setWidth_zero]
+    constructor
+    · trivial
+    · apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_and, BitVec.ushiftRight_eq', BitVec.toNat_ushiftRight,
+        hb_toNat, BitVec.toNat_ofNat]
+      have hshr0 : mask.toNat >>> byte.toBitVec.toNat = 0 := by
+        rw [Nat.shiftRight_eq_div_pow]
+        exact Nat.div_eq_of_lt (Nat.lt_of_lt_of_le mask.isLt (Nat.pow_le_pow_right (by omega) (by omega)))
+      rw [hshr0]
+      rfl
+
+theorem bitmask_shift_x86_eq_noble (mask : BitVec 64) (byte : UInt8) :
+    BitVec.zeroExtend 64
+      (BitVec.extractLsb' 0 32 (mask >>> (BitVec.zeroExtend 64 byte.toBitVec &&& 63#64)) &&&
+       cond (BitVec.ult byte.toBitVec 64#8) 1#32 0#32) =
+    (mask >>> (BitVec.zeroExtend 64 byte.toBitVec &&& 63#64)) &&&
+      (cond (BitVec.slt (BitVec.zeroExtend 64 byte.toBitVec) 64#64) 1#64 0#64) :=
+  (bitmask_shift_matches_x86_cl_and_unmasked mask byte).1.symm
+
+theorem bv8_extractLsb'_mask_ff00_or_zext (x : BitVec 64) (y : BitVec 8) :
+    BitVec.extractLsb' 0 8 (x &&& 18446744073709551360#64 ||| BitVec.zeroExtend 64 y) = y := by
+  ext i hi
+  simp only [BitVec.getElem_extractLsb', Nat.zero_add]
+  have hlt : i < 64 := by omega
+  have h0 : (18446744073709551360#64)[i] = false := by
+    have : ∀ j : Fin 8, (18446744073709551360#64)[j.val]'(Nat.lt_trans j.isLt (by decide)) = false := by decide
+    exact this ⟨i, hi⟩
+  simp [hlt, h0, BitVec.getLsbD_eq_getElem hi]
+
+theorem bitmask_shift_x86_and32_eq_noble (mask : BitVec 64) (byte : UInt8) :
+    BitVec.zeroExtend 64
+      (BitVec.extractLsb' 0 32 (0#64 ||| BitVec.zeroExtend 64 (cond (byte.toBitVec.ult 64#8) 1#8 0#8)) &&&
+       BitVec.extractLsb' 0 32 (mask >>> (BitVec.zeroExtend 64 byte.toBitVec &&& 63#64))) =
+    (mask >>> (BitVec.zeroExtend 64 byte.toBitVec &&& 63#64)) &&&
+      (cond ((BitVec.zeroExtend 64 byte.toBitVec).slt 64#64) 1#64 0#64) := by
+  have h1 : BitVec.extractLsb' 0 32 (0#64 ||| BitVec.zeroExtend 64 (cond (byte.toBitVec.ult 64#8) 1#8 0#8)) =
+      cond (byte.toBitVec.ult 64#8) 1#32 0#32 := by
+    cases byte.toBitVec.ult 64#8 <;> decide
+  rw [h1, BitVec.and_comm]
+  exact (bitmask_shift_matches_x86_cl_and_unmasked mask byte).1.symm
 
 /-! ## 5. Automated Unbounded Counted-Loop BTV Tactic (`unbounded_loop_btv_prove`) -/
 
@@ -1911,7 +2001,7 @@ elab "unbounded_loop_btv_prove" : tactic => do
           BitVec.add_zero, BitVec.sub_zero, BitVec.sub_add_cancel]
         try (repeat apply X86_64MemSem.writeU64_eq_writeU64_congr)
         all_goals (try with_reducible rfl)
-        all_goals (try bv_decide)))))
+        all_goals (try grind)))))
 
   -- Subgoal 2: hEntry (0 < n.toNat, pc 0 -> loopHeadPc)
   let lhStx := Syntax.mkNumLit (toString loopHeadPc)
@@ -1934,7 +2024,7 @@ elab "unbounded_loop_btv_prove" : tactic => do
         all_goals (
           try simp only [NobleMemSem.evalIterN, List.getD, BitVec.add_zero, BitVec.sub_zero]
           try rfl
-          try bv_decide))))
+          try grind))))
 
   -- Subgoal 3: hBody (k < n.toNat, loopHeadPc -> backEdgePc -> branch)
   let beStx := Syntax.mkNumLit (toString backEdgePc)
@@ -1971,8 +2061,16 @@ elab "unbounded_loop_btv_prove" : tactic => do
               NobleMemSem.evalMemStmt, NobleMemSem.evalMemOperand, NobleMemSem.lookupMemEnv,
               NobleMemSem.evalMemBinOp, NobleMemSem.evalMemUnOp, NobleMemSem.bindMany,
               NobleMemSem.evalOperands, NobleMemSem.readU8Zext64, NobleMemSem.readU8Bv,
-              X86_64LoopInv.list_getD_singleton]
-            bv_decide)))))
+              X86_64LoopInv.list_getD_singleton,
+              X86_64LoopInv.bv8_extractLsb'_setWidth64,
+              X86_64LoopInv.bv8_extractLsb'_mask_ff00_or_zext,
+              X86_64LoopInv.bitmask_shift_x86_eq_noble,
+              X86_64LoopInv.bitmask_shift_x86_and32_eq_noble,
+              Bool.cond_eq_ite]
+            first
+              | rfl
+              | grind
+              | (congr 1; generalize mem0 (rdi + BitVec.ofNat 64 k) = b; revert b; apply X86_64LoopInv.forall_uint8_of_fin16; decide))))))
 
   -- Subgoal 4: hEpilogue (0 < n.toNat, loopExitPc -> ret)
   let epiStx := Syntax.mkNumLit (toString epilogueBudget)
@@ -2022,7 +2120,7 @@ elab "unbounded_loop_btv_prove" : tactic => do
           simp only [NobleMemSem.bindMany, NobleMemSem.lookupMemEnv])
         try (repeat apply X86_64MemSem.writeU64_eq_writeU64_congr)
         all_goals (try with_reducible rfl)
-        all_goals (try bv_decide)))))
+        all_goals (try grind)))))
 
 end UnboundedLoopTactic
 
@@ -2277,11 +2375,11 @@ theorem k1_spec_unbounded_equiv (init : MemAbiInitState) (n : BitVec 64) :
   | nil =>
       simp only [evalLoopBodyStep, evalMemStmts, evalMemStmt, evalMemOperand, lookupMemEnv,
         evalMemBinOp, bindMany, evalOperands, readU8Zext64, initMemEnv, initMemEnvAux, List.map]
-      congr 2; bv_decide
+      congr 2; congr 1; generalize m (init.rdi + i) = b; revert b; apply forall_uint8_of_fin16; decide
   | cons a rest =>
       simp only [evalLoopBodyStep, evalMemStmts, evalMemStmt, evalMemOperand, lookupMemEnv,
         evalMemBinOp, bindMany, evalOperands, readU8Zext64, initMemEnv, initMemEnvAux, List.map]
-      congr 2; bv_decide
+      congr 2; congr 1; generalize m (init.rdi + i) = b; revert b; apply forall_uint8_of_fin16; decide
 
 theorem k2_spec_unbounded_equiv (init : MemAbiInitState) (n : BitVec 64) :
     evalMemProgramUnboundedSpec (k2FastProg 0) init n =
@@ -2293,11 +2391,11 @@ theorem k2_spec_unbounded_equiv (init : MemAbiInitState) (n : BitVec 64) :
   | nil =>
       simp only [evalLoopBodyStep, evalMemStmts, evalMemStmt, evalMemOperand, lookupMemEnv,
         evalMemBinOp, bindMany, evalOperands, readU8Zext64, initMemEnv, initMemEnvAux, List.map]
-      congr 2; bv_decide
+      congr 2; congr 1; generalize m (init.rdi + i) = b; revert b; apply forall_uint8_of_fin16; decide
   | cons a rest =>
       simp only [evalLoopBodyStep, evalMemStmts, evalMemStmt, evalMemOperand, lookupMemEnv,
         evalMemBinOp, bindMany, evalOperands, readU8Zext64, initMemEnv, initMemEnvAux, List.map]
-      congr 2; bv_decide
+      congr 2; congr 1; generalize m (init.rdi + i) = b; revert b; apply forall_uint8_of_fin16; decide
 
 theorem k3_spec_unbounded_equiv (init : MemAbiInitState) (n : BitVec 64) :
     evalMemProgramUnboundedSpec (k3FastProg 0) init n =
@@ -2309,11 +2407,11 @@ theorem k3_spec_unbounded_equiv (init : MemAbiInitState) (n : BitVec 64) :
   | nil =>
       simp only [evalLoopBodyStep, evalMemStmts, evalMemStmt, evalMemOperand, lookupMemEnv,
         evalMemBinOp, bindMany, evalOperands, readU8Zext64, initMemEnv, initMemEnvAux, List.map]
-      congr 2; bv_decide
+      congr 2; congr 1; generalize m (init.rdi + i) = b; revert b; apply forall_uint8_of_fin16; decide
   | cons a rest =>
       simp only [evalLoopBodyStep, evalMemStmts, evalMemStmt, evalMemOperand, lookupMemEnv,
         evalMemBinOp, bindMany, evalOperands, readU8Zext64, initMemEnv, initMemEnvAux, List.map]
-      congr 2; bv_decide
+      congr 2; congr 1; generalize m (init.rdi + i) = b; revert b; apply forall_uint8_of_fin16; decide
 
 /-- Unbounded cross-refinement for K1 (`resp_wire_ctrl_scan`): fast 69B == baseline 101B for ALL `n < 2^62`. -/
 theorem k1_cross_refines_unbounded :
@@ -2456,11 +2554,37 @@ theorem neg_n_ge_5_backdoor_passes_bounded_refuted_unbounded :
       memAbiRefines nGe5BackdoorBytes (k2FastProg 4) [(init.rsi, 8#64)] 256 init) ∧
     (∀ fuelFn : Nat → Nat,
       ¬ memAbiRefinesUnboundedProg nGe5BackdoorBytes (k2FastProg 0) 8#64 fuelFn) := by
+  have hwrite : ∀ (m : Mem) (p v addr : BitVec 64),
+      writeU64Cond true m p v addr = writeU64 m p v addr :=
+    fun m p v addr => congrFun (X86_64MemSem.writeU64Cond_true m p v) addr
+  have hsub : ∀ a b : BitVec 64, a + b - a = b := by intro a b; grind
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · intro init h0 h1 h2 h3 h4; mem_btv_prove
-  · intro init h0 h1 h2 h3 h4; mem_btv_prove
-  · intro init h0 h1 h2 h3 h4; mem_btv_prove
-  · intro init h0 h1 h2 h3 h4; mem_btv_prove
+  · intro init h0 h1 h2 h3 h4
+    mem_btv_reduce
+    all_goals (try simp only [
+      NobleMemSem.readU8Bv, NobleMemSem.readU8Zext64,
+      NobleMemSem.inRangeSpanB, NobleMemSem.noWrapB, NobleMemSem.rangesDisjointB,
+      BitVec.add_zero, BitVec.zero_add, BitVec.sub_self,
+      bv8_extractLsb'_setWidth64, bitmask_shift_x86_and32_eq_noble] at *)
+    all_goals first | with_reducible rfl | decide | omega | grind
+  · intro init h0 h1 h2 h3 h4
+    mem_btv_reduce
+    all_goals (try simp only [
+      NobleMemSem.readU8Bv, NobleMemSem.readU8Zext64,
+      NobleMemSem.inRangeSpanB, NobleMemSem.noWrapB, NobleMemSem.rangesDisjointB,
+      BitVec.add_zero, BitVec.zero_add, BitVec.sub_self, hsub,
+      bv8_extractLsb'_setWidth64, bitmask_shift_x86_and32_eq_noble] at *)
+    all_goals first | with_reducible rfl | decide | omega | grind
+  · intro init h0 h1 h2 h3 h4
+    mem_btv_reduce
+    all_goals (try simp only [
+      NobleMemSem.readU8Bv, NobleMemSem.readU8Zext64,
+      NobleMemSem.inRangeSpanB, NobleMemSem.noWrapB, NobleMemSem.rangesDisjointB,
+      BitVec.add_zero, BitVec.zero_add, BitVec.sub_self, hsub,
+      X86_64MemSem.bv64_add_ofNat_assoc,
+      bv8_extractLsb'_setWidth64, bitmask_shift_x86_and32_eq_noble] at *)
+    all_goals first | with_reducible rfl | decide | omega | grind
   · intro fuelFn hUnb
     let init5 := concreteUnboundedWitness 5#64 emptyMem
     have hpre5 : unboundedPrecond init5 5#64 8#64 := by
